@@ -3266,12 +3266,13 @@ def simulate_entries_for_date(
     #   risk_score: market_risk.risk_score for `day` (0-100); None → skip delta
     l2_formula_cfg: Optional[dict] = None,
     risk_score: Optional[int] = None,
-    # 2026-04-20 #28 P4: SLTP risk-level add + dd scaling + bull align
+    # 2026-04-20 #28 P4: dd scaling + bull align (+ opt-in medium scale)
     #   risk_level: market_risk.risk_level for `day` (green|yellow|orange|red|black)
-    #     → drives compute_sltp_override (orange/red/black only modify SL/TP mults)
-    #     → levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
+    #     -> levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
+    #     -> no risk-level SL/TP add: Paper never consumes ml:adaptive_params.sl_tp_override,
+    #        so the replay applies none and Optuna does not search sltp_add_* (Wei 10/30 B).
     #   bull_align_pct: market_breadth.bull_alignment_pct for `day` (0-100 %)
-    #     → if < circuit.bullAlignmentThreshold → budget × 0.5 (paper.ts:347-352)
+    #     -> if < circuit.bullAlignmentThreshold -> budget x 0.5 (Paper's P4 still triggers on it)
     risk_level: Optional[str] = None,
     bull_align_pct: Optional[float] = None,
     # 2026-04-20 #28 P5: night drop (US leading) + PF quality blend
@@ -3378,21 +3379,6 @@ def simulate_entries_for_date(
         effective_clip_lo = float(l2_formula_cfg.get("confidence_effective_clip_lo", 0.45))
         effective_clip_hi = float(l2_formula_cfg.get("confidence_effective_clip_hi", 0.75))
 
-    # 2026-04-20 #28 P4: SLTP risk-level add (adaptive.compute_sltp_override port)
-    # Compute once per day — same risk_level modifies sl_mult_base / tp_mult_base
-    # for every candidate today. orange/red/black only; green/yellow return None.
-    # Source: paper.ts pollIntradayStopLoss SL/TP × ATR reads these post-override.
-    effective_sl_mult: float = sltp.sl_mult_base
-    effective_tp_mult: float = sltp.tp_mult_base
-    if (ml_predictions is not None
-            and l2_formula_cfg is not None
-            and risk_level in ("orange", "red", "black")):
-        from services.adaptive import compute_sltp_override
-        override = compute_sltp_override(risk_level, l2_formula_cfg)
-        if override:
-            effective_sl_mult = sltp.sl_mult_base + float(override.get("sl_add", 0.0))
-            effective_tp_mult = sltp.tp_mult_base + float(override.get("tp_add", 0.0))
-
     for cand in buy_candidates:
         # 2026-04-20 #31 Mode B: pull real ML confidence + apply buyConfThreshold
         # filter when ml_predictions cache is provided. Mode A (cache=None) keeps
@@ -3491,10 +3477,9 @@ def simulate_entries_for_date(
             atr14 = cand.close * 0.02
 
         # Synthesize stop/target from ATR × sltp params (Optuna-searchable)
-        # #28 P4: use effective_sl_mult / effective_tp_mult (includes L2 risk-level add)
         ml_entry = cand.close
         ml_stop, ml_tp1, _ = _synth_stop_target(
-            ml_entry, atr14, effective_sl_mult, effective_tp_mult
+            ml_entry, atr14, sltp.sl_mult_base, sltp.tp_mult_base
         )
 
         # Gap-aware adjustment
@@ -5227,7 +5212,7 @@ def replay_period(
                     if (mode == "B" and market_state is not None and market_state.get_risk(prev_decision_date))
                     else None
                 ),
-                # 2026-04-20 #28 P4 SLTP add + bull align
+                # 2026-04-20 #28 P4 bull align + opt-in medium scale (no SL/TP add, Wei 10/30 B)
                 risk_level=(
                     market_state.get_risk(prev_decision_date).risk_level
                     if (mode == "B" and market_state is not None and market_state.get_risk(prev_decision_date))

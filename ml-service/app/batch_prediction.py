@@ -925,7 +925,7 @@ def _model_pool_status(pool: dict | None) -> dict[str, str]:
             return "retired"
         raise ModelPoolUnavailable(f"model_pool status missing for {name}")
 
-    return {name: resolve(name) for name in _pool_model_order(pool_models)}
+    return {name: resolve(name) for name in _pool_model_order(pool_models, pool.get("model_order"))}
 
 
 def _require_model_status(model_status: dict[str, str], model_name: str) -> str:

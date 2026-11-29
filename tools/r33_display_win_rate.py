@@ -284,7 +284,7 @@ def main(argv=None) -> int:
     source, oof, pool = load_bundle_inputs(json.loads(raw), bucket=bucket, ops_query=_ops_query_via_wrangler(args.wrangler_dir))
     serving = build_serving_table(source=source, oof=oof, pool_by_date=pool,
                                   estimator=estimator_of(payload['serving_calibration']))
-    body = build_table(artifact_payload=payload, serving=serving, table=pool_score_table(oof, pool, variant=source['variant']),
+    body = build_table(artifact_payload=payload, serving=serving, table=pool_score_table(oof, pool, models=source['model_order'], variant=source['variant']),
                        built_from_source_sha=os.environ['STOCKVISION_SOURCE_SHA'])
     Path(args.out).write_text(json.dumps(body, ensure_ascii=False, indent=1, sort_keys=True) + '\n', encoding='utf-8')
     print(json.dumps({'out': args.out, 'table_sha256': body['table_sha256'],

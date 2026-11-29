@@ -336,6 +336,12 @@ def _r33_profiles() -> dict:
     profiles = _feature131_profiles(True)
     for name in R33_EXCLUDED_MODELS:
         profiles.pop(name)
+    # NF folds and full-fit train only complete horizons; the flag is also what makes the NF
+    # runtime write the fold's train_label_known_max attestation (G5 #3 PatchTST had none).
+    for name in ("PatchTST", "iTransformer"):
+        if name in profiles:
+            profiles[name]["payload_config"]["nf_require_complete_horizon"] = True
+            profiles[name]["required_effective_config"]["training_options"]["nf_require_complete_horizon"] = True
     return profiles
 
 

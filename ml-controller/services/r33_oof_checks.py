@@ -8,8 +8,8 @@
    (the allocator's own buy rule, no count limit) realize mean minus SE > 0. Net-of-cost
    line (C2, Wei 11/1): the same set's realized excess minus that cost has mean minus SE > 0.
    The day's top five by score are reported, never gated.
-3. Tail-fold guard (policy v5): a model whose last-three-fold daily IC has a 90% HAC
-   upper bound below zero fails hard for TabM and warns otherwise.
+3. Tail-fold guard (policy v5): a roster model whose last-three-fold daily IC has a 90% HAC
+   upper bound below zero fails hard for TabM (when TabM is in the roster) and warns otherwise.
 4. PIT vintage (C28-02): the capture's certification receipt re-derives
    point_in_time_vintage_certified=true; a missing or false receipt fails.
 Rows whose entry session opened limit-up are not buyable and are excluded from 2.
@@ -25,7 +25,6 @@ import polars as pl
 from scipy.stats import spearmanr
 
 from services.r33_calibration_job import crossfit_expected_excess, pool_score_table
-from services.r33_isotonic_calibration import MODELS
 
 SCHEMA = "r33-oof-checks-v3"  # v2: cost line (C1) gates inversion; v3: net of cost (C2) gates too
 LIMIT_UP_OPEN_GAP = 0.095
@@ -79,10 +78,11 @@ def _lower_bound_positive(stat: dict) -> bool:
     return stat["se"] is not None and stat["mean"] - stat["se"] > 0
 
 
-def run_checks(*, oof: pl.DataFrame, fold_receipts: list[dict], pool_by_date: dict[str, set[str]] | None,
+def run_checks(*, oof: pl.DataFrame, models, fold_receipts: list[dict], pool_by_date: dict[str, set[str]] | None,
                new_fold_from: str | None, round_trip_cost: float, pit_certification: dict | None = None,
                pit_contract: dict | None = None, pit_binding_reasons=()) -> dict:
-    """round_trip_cost is the trading:config.fees round trip serving charges (caller-owned)."""
+    """models is the roster under test and round_trip_cost the trading:config.fees round trip serving
+    charges (both caller-owned)."""
     from services.pit_certification import verify_receipt
     receipts = {str(r["fold_id"]): r for r in fold_receipts}
     leaking = sorted(f for f, r in receipts.items() if not str(r["train_label_known_max"]) < str(r["test_start"]))
@@ -91,7 +91,8 @@ def run_checks(*, oof: pl.DataFrame, fold_receipts: list[dict], pool_by_date: di
     leakage = dict(leaking_folds=leaking, unattested_folds=unattested, ancestor_influenced_rows=leaked_rows,
                    passed=leaked_rows == 0 and not leaking and not unattested)
 
-    table = pool_score_table(oof, pool_by_date)
+    table = pool_score_table(oof, pool_by_date, models=models)
+    models = table["models"]
     days = set(table["day_rows"])
     scored = _score_checks(table, days, round_trip_cost)
     ic = scored["daily_ic"]
@@ -103,20 +104,23 @@ def run_checks(*, oof: pl.DataFrame, fold_receipts: list[dict], pool_by_date: di
 
     folds = sorted(oof["fold_id"].unique().to_list(), key=lambda f: str(receipts.get(f, {}).get("test_start", f)))
     tail = oof.filter(pl.col("fold_id").is_in(folds[-3:]) & ~pl.col("entry_limit_up"))
+    # The hard set is TAIL_GUARD_HARD intersected with the roster under test: a hard model the
+    # roster left out has no rows to judge and must not fail the roster as "insufficient".
+    hard = tuple(name for name in TAIL_GUARD_HARD if name in models)
     guard = {}
-    for model in MODELS:
+    for model in models:
         part = tail.filter((pl.col("model_name") == model) & pl.col("raw_score").is_finite() & pl.col("target_return").is_finite())
         daily = [float(spearmanr(g["raw_score"], g["target_return"])[0])
                  for _, g in part.sort("prediction_date").group_by("prediction_date", maintain_order=True)
                  if g.height > 2]  # chronological: the HAC bound uses autocorrelation
         if len(daily) < 3:
-            guard[model] = dict(days=len(daily), status="insufficient", severity="hard" if model in TAIL_GUARD_HARD else "warn")
+            guard[model] = dict(days=len(daily), status="insufficient", severity="hard" if model in hard else "warn")
             continue
         lo, hi = _hac_bounds(daily)
         status = "fail" if hi < 0 else ("pass" if lo > 0 else "uncertain")
         guard[model] = dict(days=len(daily), mean=float(np.mean(daily)), bound90=[float(lo), float(hi)], status=status,
-                            severity="hard" if model in TAIL_GUARD_HARD else "warn")
-    hard_fail = sorted(m for m, g in guard.items() if g["severity"] == "hard" and g["status"] in ("fail", "insufficient"))
+                            severity="hard" if model in hard else "warn")
+    hard_fail = sorted(m for m in hard if guard[m]["status"] in ("fail", "insufficient"))
     tail_guard = dict(policy=TAIL_GUARD_POLICY, folds=folds[-3:], models=guard, hard_failures=hard_fail, passed=not hard_fail)
 
     new_folds = None

@@ -568,6 +568,16 @@ def _combine_tree_child_oos_artifacts(child_results: dict[str, dict], payload: d
         return None, str(exc)
 
 
+def _release_train_groups(verified_release_contract: dict, *, artifact_lifecycle_only: bool) -> list:
+    """The verified contract's train groups. A roster S without tree/sequence groups (e.g. TabM+GNN)
+    must run artifact-lifecycle only: an empty train_model_groups would fall back to the default
+    groups and train models the contract does not name."""
+    groups = list(verified_release_contract["train_groups"])
+    if not groups and not artifact_lifecycle_only:
+        raise RuntimeError("release_training_contract_lifecycle_only_required")
+    return groups
+
+
 # Modal functions called by Cloud Run Controller through `.map()` / `.remote()`.
 
 # Flow B retrain orchestrator: Cloud Run dispatches the Modal chain for prep,
@@ -695,7 +705,8 @@ def retrain_orchestrator(payload: dict) -> dict:
         verified_release_contract = validate_release_training_contract(release_training_contract)
         if str(verified_release_contract.get("run_date") or "") != str(run_date or ""):
             raise RuntimeError("release_training_contract_run_date_mismatch")
-        payload["train_model_groups"] = list(verified_release_contract["train_groups"])
+        payload["train_model_groups"] = _release_train_groups(
+            verified_release_contract, artifact_lifecycle_only=artifact_lifecycle_only)
         artifact_lifecycle_targets = list(verified_release_contract["artifact_lifecycle_targets"])
         payload["artifact_lifecycle_targets"] = artifact_lifecycle_targets
         result["stages"]["release_training_contract"] = {
@@ -4319,6 +4330,13 @@ def train_patchtst_universal(payload: dict) -> dict:
             patch_len=payload.get("patch_len"),
             stride=payload.get("stride"),
             revin=payload.get("revin"),
+            hidden_size=payload.get("hidden_size"),
+            encoder_layers=payload.get("encoder_layers"),
+            n_heads=payload.get("n_heads"),
+            linear_hidden_size=payload.get("linear_hidden_size"),
+            dropout=payload.get("dropout"),
+            # R33 attestation and complete-horizon training both key off this flag.
+            nf_require_complete_horizon=payload.get("nf_require_complete_horizon"),
             candidate_type=payload.get("candidate_type"),
             release_training_contract=payload.get("release_training_contract"),
             dataset_snapshot=payload.get("dataset_snapshot"),

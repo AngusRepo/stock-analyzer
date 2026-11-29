@@ -525,6 +525,12 @@ _ACTIVE8_LIFECYCLE_MODELS = {"GNN", "TabM", "PatchTST", "iTransformer"}
 _ACTIVE8_FULL_FIT_MODELS = _ACTIVE8_TREE_MODELS | _ACTIVE8_LIFECYCLE_MODELS | {"DLinear"}
 
 
+def _slot_ordered(names) -> list[str]:
+    from services.alpha_model_roster import LEGACY_MODELS, TIMEXER_MODELS
+    names = set(names)
+    return [name for name in (LEGACY_MODELS if "DLinear" in names else TIMEXER_MODELS) if name in names]
+
+
 def build_oof_full_fit_feature_consensus(manifest: dict[str, Any]) -> dict[str, Any]:
     """Build a deterministic majority-vote tree feature set from outer OOF folds."""
 
@@ -625,7 +631,10 @@ def _chronological_oof_windows(windows: Any) -> bool:
     return True
 
 
-def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any]) -> dict[str, Any]:
+def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models=None) -> dict[str, Any]:
+    """release_models is the roster S the caller selected from the cohort's candidates
+    (ROSTER-MANIFEST); omitted, the profile's whole candidate set trains. Only S needs outer-OOF
+    evidence and only S is fit; a deselected candidate is reported, never fit or required."""
     aggregate = manifest.get("aggregate") if isinstance(manifest.get("aggregate"), dict) else {}
     evidence_by_model = (
         aggregate.get("per_model_promotion_evidence")
@@ -635,14 +644,18 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any]) -> dict[str, Any]
     from services.alpha_model_roster import model_order
     from services.active8_release_model_profiles import MODEL_PROFILE_SCHEMA_VERSION, model_profiles
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
-    expected_models = set(model_order(model_profiles(schema_version=profile_schema),complete=True))
-    if manifest.get("model_set") and set(manifest["model_set"]) != expected_models:
+    from services.active8_release_training_contract import release_roster
+    profiles = model_profiles(schema_version=profile_schema)
+    candidate_models = set(model_order(profiles,complete=True))
+    if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
         raise ValueError("oof_full_fit_roster_profile_mismatch")
+    expected_models = set(release_roster(profiles, None if release_models is None else list(release_models)))
+    deselected_models = sorted(candidate_models - expected_models)
     release_models = sorted(expected_models)
     requested_promotion_models = sorted([
         str(name) for name in (aggregate.get("full_fit_eligible_models") or [])
     ])
-    unknown = sorted(set(requested_promotion_models) - expected_models)
+    unknown = sorted(set(requested_promotion_models) - candidate_models)
     promotion_eligible_models = sorted([
         name
         for name in requested_promotion_models
@@ -655,17 +668,15 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any]) -> dict[str, Any]
         if not isinstance(evidence_by_model.get(name), dict)
     )
     evidence_missing_or_failed = sorted(
-        set(requested_promotion_models) - set(promotion_eligible_models) - set(unknown)
+        set(requested_promotion_models) - set(promotion_eligible_models) - set(unknown) - set(deselected_models)
     )
+    # One release-evidence rule, shared with the roster's pre-seal check (release_evidence_gaps).
+    from services.r33_roster_selection import release_evidence_gap
     invalid_outer_evidence = sorted(
         name
         for name in release_models
         if isinstance(evidence_by_model.get(name), dict)
-        and (
-            evidence_by_model[name].get("schema_version") != "model-cpcv-evidence-v1"
-            or evidence_by_model[name].get("method") != "outer_purged_walk_forward_rank_ic"
-            or int(evidence_by_model[name].get("folds") or 0) < OOF_PROMOTION_MIN_FOLDS
-        )
+        and release_evidence_gap(evidence_by_model[name], OOF_PROMOTION_MIN_FOLDS) is not None
     )
     window_rows = manifest.get("windows") if isinstance(manifest.get("windows"), list) else []
     chronological_windows = _chronological_oof_windows(window_rows)
@@ -750,6 +761,7 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any]) -> dict[str, Any]
         "sequence_manifest": sequence,
         "prep_manifest": prep,
         "release_models": release_models,
+        **({"deselected_models": deselected_models} if deselected_models else {}),
         "model_profile_schema_version":profile_schema,
         "promotion_eligible_models": promotion_eligible_models,
         "tree_models": tree_models,
@@ -1184,8 +1196,11 @@ async def dispatch_oof_full_fit_training(
     signal_date_max: str | None = None,
     candidate_only: bool = False,
     pit_certification: dict[str, Any] | None = None,
+    release_models=None,
+    selection_stamp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    plan = build_oof_full_fit_dispatch_plan(manifest)
+    plan = (build_oof_full_fit_dispatch_plan(manifest) if release_models is None
+            else build_oof_full_fit_dispatch_plan(manifest, release_models=release_models))
     if plan["status"] != "ready":
         return plan
 
@@ -1199,7 +1214,8 @@ async def dispatch_oof_full_fit_training(
         if candidate_only:
             # Seven independent candidates for Wei; no learned ensemble or alias rows.
             from services.r33_monthly_lifecycle import register_candidates
-            return register_candidates(rows, release_models=plan["release_models"], expected_run_id=run_id)
+            return register_candidates(rows, release_models=plan["release_models"], expected_run_id=run_id,
+                                       selection_stamp=selection_stamp)
         return _materialize_completed_oof_release_aliases(
             manifest=manifest,
             registry_rows=rows,
@@ -1212,7 +1228,9 @@ async def dispatch_oof_full_fit_training(
 
     cohort_id = str(manifest.get("cohort_id") or "")
     feature_pool_contract: dict[str, Any] = {}
-    if plan["tree_models"]:
+    # A release roster without trees still binds the outer-fold consensus pool: the prep-lineage
+    # snapshot (and so the release contract) carries its checksum whatever the roster is.
+    if plan["tree_models"] or plan.get("feature_lineage_ready"):
         feature_consensus = dict(plan.get("feature_consensus") or {})
         feature_pool_path = (
             f"walk_forward/oof_cohorts/{cohort_id}/full_fit/feature_pool.json"
@@ -1433,6 +1451,11 @@ async def dispatch_oof_full_fit_training(
         return normalized
     attempt = int(receipt.get("attempt") or 0)
     prior_run_id = str(receipt.get("run_id") or "")
+    if prior_run_id and receipt_release_models and receipt_release_models != set(plan["release_models"]):
+        # That run trained under another roster's release contract; reusing its rows for this
+        # roster would seal artifacts whose contract never named it.
+        return {**plan, "status": "blocked", "reason": "full_fit_receipt_release_roster_mismatch",
+                "receipt_path": receipt_path, "training_dispatched": False}
     if prior_run_id:
         if release_registry and (
             release_registry.get("calibration_purge_policy") != "label_known_before_validation_start"
@@ -1803,6 +1826,8 @@ async def dispatch_oof_full_fit_training(
         pit_certification=pit_certification,
         candidate_type="oof_full_fit_release",
         drift_target_models=plan["release_models"],
+        # The selected subset S only; a whole-candidate release keeps today's request and contract.
+        release_roster=_slot_ordered(plan["release_models"]) if plan.get("deselected_models") else None,
         train_model_groups=plan["train_model_groups"],
         model_profile_schema_version=plan["model_profile_schema_version"],
         artifact_lifecycle_targets=plan["artifact_lifecycle_targets"],

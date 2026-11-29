@@ -122,11 +122,11 @@ PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
-    model_order, validate_order, is_complete_roster, R33_MODELS, SUPPORTED_MODELS,
+    model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS,
 )
 
 ACTIVE_ALPHA_MODEL_SET = set(SUPPORTED_MODELS)
-MODEL_POOL_REQUIRED_MODEL_SET = set(SUPPORTED_MODELS)
+MODEL_POOL_REQUIRED_MODEL_SET = set(SERVABLE_MODELS)  # R33 rosters may hold challengers
 TIMESFM_L2_SIDECAR_MODEL_SET = set(TIMESFM_L2_SIDECAR_MODELS)
 RETIRED_ALPHA_MODEL_SET = set(RETIRED_ALPHA_MODELS)
 MODEL_POOL_ALLOWED_STATUSES = {"active", "degraded", "challenger", "retired"}
@@ -1920,20 +1920,27 @@ def _load_model_pool_versions() -> tuple[dict[str, str], dict[str, str], dict[st
         raise RuntimeError(f"model_pool version load failed: {e}") from e
 
 
-def _pool_roster(models: dict) -> tuple[str, ...]:
-    """Slot order the pool must hold: the R33 roster (LightGBM/ExtraTrees/TabM/GNN, the set
-    is_complete_roster accepts besides the eight-model sets) as it is, else the eight names.
-    model_order() alone expands the R33 roster to the legacy eight."""
-    if set(models) & SUPPORTED_MODELS == set(R33_MODELS):
-        return R33_MODELS
-    return model_order(models)
+def _pool_roster(pool: dict) -> tuple[str, ...]:
+    """Slot order the pool must hold: the published roster the resolver stamped on the pool
+    (model_order), else the roster its supported entries form (an R33 roster or an eight-model
+    set). Never R33_MODELS: that constant is the training roster, serving holds what was
+    published. A set that is neither expands to the eight names, so the caller reports missing
+    entries (model_order() alone would also expand an R33 roster to the legacy eight)."""
+    models = pool["models"]
+    if pool.get("model_order") is not None:
+        # The published roster itself: the caller reports any roster model the pool lacks.
+        return serving_roster_order(pool["model_order"], published=pool["model_order"])
+    try:
+        return serving_roster_order(set(models) & SERVABLE_MODELS)
+    except ValueError:
+        return model_order(models)
 
 
 def _require_model_pool_required_contract(pool: dict, stage: str) -> None:
     models = pool.get("models") if isinstance(pool, dict) else None
     if not isinstance(models, dict):
         raise RuntimeError(f"model_pool_contract:{stage}:models must be an object")
-    roster = _pool_roster(models)
+    roster = _pool_roster(pool)
     missing = [
         name
         for name in roster
@@ -3811,7 +3818,7 @@ def _pipeline_modal_formal_slot_projection(
 
 def _pipeline_modal_registry_identity_rows(serving_pool: dict[str, Any]) -> list[dict[str, Any]]:
     pool_models = serving_pool.get("models") if isinstance(serving_pool.get("models"), dict) else {}
-    order = model_order(pool_models, complete=True)
+    order = serving_roster_order(pool_models, published=serving_pool.get("model_order"))
     artifact_ids = [
         str((pool_models.get(model_name) or {}).get("serving_artifact_id") or "").strip()
         for model_name in order
@@ -4010,11 +4017,16 @@ def _active8_observation_candidates_from_manifest(
             "status": "challenger",
             "effective_status": "challenger",
         }
-    if not is_complete_roster(candidates):
+    # Evidence-only means no promoted ensemble pointer, so the observation bundle is the legacy
+    # eight-model set (_pipeline_modal_active8_observation_models); never an R33 roster, so
+    # neither the R33_MODELS training constant nor a published order applies.
+    try:
+        serving_roster_order(candidates)  # without a published order: an eight-model set only
+    except ValueError:
         raise RuntimeError(
             "active8_observation_bundle:model_set_invalid:"
             f"missing={sorted(ACTIVE_ALPHA_MODEL_SET - set(candidates))}"
-        )
+        ) from None
     return candidates
 
 
@@ -4024,8 +4036,10 @@ def _stage_active8_observation_outputs(
     candidate_rows: dict[str, dict[str, Any]],
 ) -> None:
     """Mirror one inference pass into candidate evidence without a second model run."""
-    if not is_complete_roster(candidate_rows):
-        raise RuntimeError("active8_observation_bundle:stage_model_set_invalid")
+    try:
+        order = serving_roster_order(candidate_rows)  # the evidence-only bundle: eight models only
+    except ValueError:
+        raise RuntimeError("active8_observation_bundle:stage_model_set_invalid") from None
     feature_models = set(candidate_rows) - set(SUPPORTED_SEQUENCE_MODELS)
     for symbol, prediction in predictions.items():
         if not isinstance(prediction, dict) or prediction.get("error"):
@@ -4054,7 +4068,7 @@ def _stage_active8_observation_outputs(
         prediction["active8_observation_bundle"] = {
             "schema_version": "active8-immutable-observation-bundle-v1",
             "selection_role": ACTIVE8_ACTION_MODE_EVIDENCE_ONLY,
-            "models": list(model_order(candidate_rows, complete=True)),
+            "models": list(order),
             "production_effect": False,
             "vote_weight": 0.0,
         }
@@ -4383,9 +4397,17 @@ def _pipeline_modal_runtime_pool_from_manifest(
             entry["seq_len"] = schema["sequence_contract"].get("seq_len")
             entry["pred_len"] = schema["sequence_contract"].get("pred_len")
         runtime_models[model_name] = entry
-    if not is_complete_roster(runtime_models):
-        raise RuntimeError("pipeline_modal_runtime_pool:model_set_invalid")
+    try:
+        order = serving_roster_order(
+            runtime_models, published=(manifest.get("active8_ensemble") or {}).get("model_order"))
+    except ValueError as exc:
+        raise RuntimeError("pipeline_modal_runtime_pool:model_set_invalid") from exc
     runtime_pool["models"] = runtime_models
+    # Modal checks this pool against its own model_order (prediction_runtime._pool_model_order):
+    # the frozen manifest's published R33 roster, never one carried over from another read.
+    runtime_pool.pop("model_order", None)
+    if len(order) != 8:
+        runtime_pool["model_order"] = list(order)
     return runtime_pool
 
 

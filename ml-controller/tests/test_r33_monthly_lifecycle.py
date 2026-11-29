@@ -133,6 +133,39 @@ def test_candidate_only_full_fit_uses_latest_mature_signal_cutoff(monkeypatch):
     assert seen["request"].label_known_at_max == "2026-10-30"
 
 
+@pytest.mark.parametrize("plan_extra,roster,lifecycle_only", [
+    ({}, None, False),
+    ({"release_models": ["GNN", "LightGBM", "TabM"], "deselected_models": ["ExtraTrees"]},
+     ["LightGBM", "TabM", "GNN"], False),
+    ({"release_models": ["GNN", "TabM"], "deselected_models": ["ExtraTrees", "LightGBM"], "train_model_groups": [],
+      "artifact_lifecycle_targets": ["GNN", "TabM"], "feature_lineage_ready": True,
+      "feature_consensus": {"artifact_checksum": "d" * 64, "selected_count": 40, "fold_count": 7, "min_votes": 4}},
+     ["TabM", "GNN"], True),
+])
+def test_full_fit_request_carries_the_selected_roster_only_when_it_is_a_subset(monkeypatch, plan_extra, roster,
+                                                                              lifecycle_only):
+    wf = _patch_dispatch(monkeypatch)
+    monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda manifest, **_: {**_plan(), **plan_extra})
+    from routers import retrain_trigger
+    from services import training_source_preflight
+    monkeypatch.setattr(training_source_preflight, "require_single_adjustment_capture", lambda bucket, **kw: {})
+    seen = {}
+
+    async def trigger(req, request=None):
+        seen["request"] = req
+        return {"status": "triggered", "run_id": "run-1"}
+    monkeypatch.setattr(retrain_trigger, "trigger_universal_retrain", trigger)
+    asyncio.run(wf.dispatch_oof_full_fit_training(
+        manifest={"cohort_id": "c-r33", "end_date": "2026-10-20", "manifest_checksum": "m"},
+        knowledge_cutoff_date="2026-10-30", bucket=Bucket(), lifecycle_cadence="monthly",
+        signal_date_max="2026-10-23", candidate_only=True, release_models=roster or list(R33_MODELS)))
+    assert seen["request"].release_roster == roster
+    assert seen["request"].artifact_lifecycle_only is lifecycle_only
+    if plan_extra.get("feature_lineage_ready"):  # a roster without trees still binds the consensus pool
+        assert seen["request"].prebuilt_feature_pool_checksum == "d" * 64
+        assert seen["request"].prebuilt_feature_pool_path.endswith("/full_fit/feature_pool.json")
+
+
 def test_candidate_only_completion_registers_candidates_not_ensemble(monkeypatch):
     wf = _patch_dispatch(monkeypatch)
     from services import model_artifact_registry
@@ -164,7 +197,14 @@ def test_candidate_only_completion_registers_candidates_not_ensemble(monkeypatch
 
 def _manifest():
     return {"cohort_id": "c-r33", "model_set": list(R33_MODELS), "test_window_days": 21, "end_date": "2026-10-23",
-            "manifest_checksum": "m" * 64, "sequence_gcs_prefix": "seq", "windows": []}
+            "manifest_checksum": "m" * 64, "sequence_gcs_prefix": "seq", "windows": [],
+            "prep_gcs_prefix": "universal/prep-c/", "prep_manifest": {"manifest_checksum": "p" * 64},
+            "aggregate": {"per_model_promotion_evidence": {m: _release_evidence() for m in R33_MODELS}}}
+
+
+def _release_evidence(folds=7):
+    return {"schema_version": "model-cpcv-evidence-v1", "method": "outer_purged_walk_forward_rank_ic",
+            "folds": folds, "decision": "PASS"}
 
 
 FEES = {"commission": 0.001425, "tax": 0.003, "dayTradeTax": 0.0015, "minCommission": 20}
@@ -177,13 +217,58 @@ def _trading_config(*, degraded=False, fees=FEES, source="worker_admin_config"):
         source=source, raw_present=True, degraded=degraded, missing_sections=[], defaulted_sections=[]))
 
 
-def _patch_lifecycle(monkeypatch, *, checks_status="pass", full_fit=None, manifest=None, trading_config=None):
+class Learning:
+    """learning-db fake: the roster selection evidence row (INSERT ... ON CONFLICT DO NOTHING + read-back)."""
+
+    def __init__(self):
+        self.rows, self.sql = {}, []
+
+    def execute(self, sql, params=None, *args, **kwargs):
+        self.sql.append(sql)
+        if "INSERT INTO r33_roster_selection_v1" in sql:
+            assert "ON CONFLICT(cohort_id) DO NOTHING" in sql
+            self.rows.setdefault(params[0], list(params))
+        return {"success": True}
+
+    def query(self, sql, params=None, *args, **kwargs):
+        self.sql.append(sql)
+        if "FROM r33_roster_selection_v1" in sql:
+            row = self.rows.get(params[0])
+            return [{"receipt_checksum": row[8], "manifest_checksum": row[1], "status": row[4],
+                     "selected_json": row[5]}] if row else []
+        return []
+
+
+def _selection_receipt(kw, selected):
+    from services import r33_roster_selection as sel
+    status = "selected" if selected else "fail_closed"
+    return {"schema_version": sel.SCHEMA, "rule": sel.rule(), "seed": kw["seed"], "candidates": list(kw["candidates"]),
+            "folds": ["w0"], "gate": {"signal_days": 0, "rw_family": [],
+                                      "models": {m: {"model_name": m} for m in kw["candidates"]}},
+            "passed_per_model": list(selected), "selected": list(selected) if selected else [],
+            "composite": {"models": list(selected), "passed": bool(selected)}, "status": status,
+            "reasons": [] if selected else ["no_candidate_passed"], "serving_at_selection": kw["serving"],
+            "serving_kept": None if selected else kw["serving"], "nested_report": None}
+
+
+def _patch_lifecycle(monkeypatch, *, checks_status="pass", full_fit=None, manifest=None, trading_config=None,
+                     selected=None, precheck=None):
     from services import active8_oof_cohort_materializer as mat, l4_oof_index_receipt, l4_oof_lifecycle
     from services import r33_calibration_job, r33_monthly_lifecycle as life, r33_oof_checks, training_source_preflight
     from services import trading_config_loader
     import polars as pl
     import routers.walk_forward as wf
     calls = {"dispatch": [], "persist": 0}
+    seen_oof = {}
+
+    async def block_precheck(payload):
+        seen_oof.setdefault("precheck_payloads", []).append(payload)
+        if callable(precheck):
+            return await precheck(payload)
+        return {"schema_version": life.BLOCK_PRECHECK_SCHEMA, "through": payload["through"],
+                "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"], "gcs_bucket": "bucket",
+                "results": {alias: (precheck or {}).get(alias) for alias in payload["aliases"]}}
+    monkeypatch.setattr(life, "BLOCK_PRECHECK_CALL", block_precheck)
     monkeypatch.setattr(mat, "load_verified_oof_manifest", lambda path, **kw: (manifest or _manifest(), b""))
     monkeypatch.setattr(training_source_preflight, "require_oof_training_sources", lambda bucket, manifest: {})
     preds = [{"prediction_date": "2026-10-20", "symbol": "2330", "market_segment": "TWSE", "model_name": m,
@@ -199,11 +284,19 @@ def _patch_lifecycle(monkeypatch, *, checks_status="pass", full_fit=None, manife
     monkeypatch.setattr(life, "load_raw_open_close", lambda bucket, prefix, start: (
         pl.DataFrame({"date": ["2026-10-20", "2026-10-21"], "symbol": ["2330", "2330"], "open": [100.0, 111.0],
                       "close": [100.0, 110.0]}), {"rows": 2}))
-    monkeypatch.setattr(life, "fold_receipts", lambda manifest, bucket: [{"fold_id": "w0", "train_label_known_max": "2026-10-01", "test_start": "2026-10-02"}])
+    from services import r33_roster_selection as sel
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: ([], {}))
+    monkeypatch.setattr(sel, "family_attestations", lambda manifest, bucket: {
+        m: {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}} for m in R33_MODELS})
+
+    def select(**kw):
+        seen_oof["selection_runs"] = seen_oof.get("selection_runs", 0) + 1
+        seen_oof["selection_kwargs"] = kw
+        return _selection_receipt(kw, list(R33_MODELS) if selected is None else list(selected))
+    monkeypatch.setattr(sel, "select_roster", select)
     monkeypatch.setattr(r33_calibration_job, "load_l2_pool", lambda query, start, end: ({"2026-10-20": {"2330"}}, {"days": 1}))
     loaded = trading_config or _trading_config()
     monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: loaded)
-    seen_oof = {}
 
     from services import pit_certification
     receipt = {"receipt": {"capture": "c", "contract_version": "pit-availability-contract-v1"}, "receipt_sha256": "r" * 64}
@@ -242,12 +335,12 @@ def _patch_lifecycle(monkeypatch, *, checks_status="pass", full_fit=None, manife
     return calls, seen_oof
 
 
-def _run(bucket, cadence="monthly", poll_only=False, calendar=None):
+def _run(bucket, cadence="monthly", poll_only=False, calendar=None, learning=None):
     from services.r33_monthly_lifecycle import run_r33_monthly_lifecycle
     return asyncio.run(run_r33_monthly_lifecycle(
         manifest_path="walk_forward/oof_cohorts/c-r33/manifest.json", cohort_id="c-r33", as_of="2026-10-30",
         cadence=cadence, calendar={"mature_max_date": "2026-10-23"} if calendar is None else calendar, dry_run=False, poll_only=poll_only,
-        bucket=bucket, client=Recorder(), ops_query=lambda *a: []))
+        bucket=bucket, client=Recorder(), ops_query=lambda *a: [], learning_client=learning or Learning()))
 
 
 def test_non_monthly_cadence_is_skipped_without_work(monkeypatch):
@@ -306,6 +399,144 @@ def test_passing_checks_seal_a_candidate_bundle(monkeypatch):
     assert calls["dispatch"][0]["pit_certification"]["receipt_sha256"] == "r" * 64
     # The bundle records the gate that admitted it and the receipt it was verified against.
     assert bundle["oof_checks"]["status"] == "pass" and bundle["oof_checks"]["pit_certification_sha256"] == "r" * 64
+    # The roster is passed down explicitly (the selection will hand its S here), never read from R33_MODELS.
+    assert calls["dispatch"][0]["release_models"] == tuple(R33_MODELS)
+
+
+def test_a_fail_closed_selection_never_runs_checks_or_dispatches(monkeypatch):
+    calls, seen = _patch_lifecycle(monkeypatch, selected=[])
+    bucket, learning = Bucket(), Learning()
+    result = _run(bucket, learning=learning)
+    assert result["status"] == "failed" and result["reason"] == "r33_roster_selection_fail_closed"
+    assert calls["dispatch"] == [] and result["training_dispatched"] is False and "checks_runs" not in seen
+    assert result["full_fit_dispatch"] == {"status": "not_dispatched", "reason": "r33_roster_selection_fail_closed"}
+    assert "r33/monthly_candidates/c-r33/oof_checks.json" not in bucket.store
+    sealed = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])
+    assert sealed["status"] == "fail_closed" and sealed["selected"] == [] and sealed["reasons"] == ["no_candidate_passed"]
+    # The evidence row still lands, so Grafana shows why nothing was selected.
+    row = learning.rows["c-r33"]
+    assert row[4] == "fail_closed" and json.loads(row[5]) == [] and row[8] == result["r33_roster_selection"]["checksum"]
+
+
+@pytest.mark.parametrize("evidence", [None, {"folds": 7}])
+def test_a_candidate_without_release_evidence_stops_the_run_before_anything_is_sealed(monkeypatch, evidence):
+    """A cohort from a Modal build that wrote no challenger_promotion_evidence, and S has a challenger: the
+    full-fit release plan would block S after the receipt and checks were sealed (the month lost). The
+    lifecycle checks S before sealing it, seals nothing, and the cohort can be rebuilt."""
+    from services import r33_roster_selection as sel
+    manifest = _manifest()
+    if evidence is not None:
+        manifest["aggregate"]["challenger_promotion_evidence"] = {"LightGBM_MKT9": evidence}
+    calls, seen = _patch_lifecycle(monkeypatch, selected=["LightGBM", "LightGBM_MKT9"], manifest=manifest)
+    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT9", "raw_score": 0.2,
+             "target_return": 0.0, "fold_id": "w0"}]
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (rows, {
+        "LightGBM_MKT9": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
+    bucket, learning = Bucket(), Learning()
+    result = _run(bucket, learning=learning)
+    assert result["status"] == "failed" and result["reason"] == "r33_release_evidence_missing"
+    assert result["release_evidence_gaps"] == {
+        "LightGBM_MKT9": "release_evidence_missing" if evidence is None else "release_evidence_invalid"}
+    assert result["full_fit_dispatch"] == {"status": "not_dispatched", "reason": "r33_release_evidence_missing"}
+    unsealed = result["unsealed_selection"]
+    assert unsealed["selected"] == ["LightGBM", "LightGBM_MKT9"] and len(unsealed["receipt_sha256"]) == 64
+    assert unsealed["inputs"]["gate_cost"]["round_trip_cost"] == 0.00585
+    assert seen["selection_runs"] == 1 and "checks_runs" not in seen
+    assert calls["dispatch"] == [] and result["training_dispatched"] is False
+    assert not [k for k in bucket.store if k.startswith("r33/monthly_candidates/")] and learning.rows == {}
+
+
+def test_a_challenger_without_evidence_outside_s_does_not_stop_the_month(monkeypatch):
+    """Only S needs release evidence (as the full-fit plan): a ready challenger that failed the gate does not."""
+    from services import r33_roster_selection as sel
+    calls, seen = _patch_lifecycle(monkeypatch, checks_status="fail", selected=["LightGBM"])
+    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT9", "raw_score": 0.2,
+             "target_return": 0.0, "fold_id": "w0"}]
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (rows, {
+        "LightGBM_MKT9": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
+    bucket = Bucket()
+    result = _run(bucket)
+    assert result["reason"] == "r33_oof_checks_failed" and "release_evidence_gaps" not in result
+    assert "r33/monthly_candidates/c-r33/roster_selection.json" in bucket.store
+
+
+def test_the_selection_receipt_is_write_once_and_seeded_by_the_manifest(monkeypatch):
+    from services import r33_roster_selection as sel
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS
+    calls, seen = _patch_lifecycle(monkeypatch, checks_status="fail", selected=["LightGBM", "ExtraTrees"])
+    bucket, learning = Bucket(), Learning()
+    first = _run(bucket, learning=learning)
+    kw = seen["selection_kwargs"]
+    assert kw["candidates"] == R33_CANDIDATE_MODELS and kw["seed"] == sel.selection_seed("m" * 64)
+    assert kw["attestations"]["LightGBM"]["w0"]["train_label_known_max"] == "2026-10-01"
+    sealed = bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"]
+    assert first["r33_roster_selection"]["checksum"] == hashlib.sha256(sealed).hexdigest()
+    # A rerun reads the sealed receipt; the gate is not re-rolled even if the inputs moved.
+    _patch_lifecycle(monkeypatch, checks_status="fail", selected=["TabM"])
+    second = _run(bucket, learning=learning)
+    assert bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"] == sealed
+    assert second["r33_roster_selection"]["selected"] == ["LightGBM", "ExtraTrees"]
+    assert sum("INSERT INTO r33_roster_selection_v1" in q for q in learning.sql) == 2 and len(learning.rows) == 1
+
+
+def test_the_selected_roster_is_what_the_checks_and_full_fit_run_on(monkeypatch):
+    bucket = Bucket()
+    registry = _registry_with_metadata(bucket)
+    registry["artifacts"] = {m: a for m, a in registry["artifacts"].items() if m in ("LightGBM", "ExtraTrees")}
+    calls, seen = _patch_lifecycle(monkeypatch, selected=["LightGBM", "ExtraTrees"],
+                                   full_fit={"status": "completed", "retry_required": False, "release_registry": registry})
+    result = _run(bucket)
+    assert calls["dispatch"][0]["release_models"] == ("LightGBM", "ExtraTrees")
+    # The full-fit rows are registered under the sealed receipt (the registry's only performance gate).
+    sealed = bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"]
+    assert calls["dispatch"][0]["selection_stamp"] == {
+        "schema_version": "r33-roster-selection-stamp-v1", "cohort_id": "c-r33", "manifest_checksum": "m" * 64,
+        "receipt_path": "r33/monthly_candidates/c-r33/roster_selection.json",
+        "receipt_checksum": hashlib.sha256(sealed).hexdigest()}
+    report = json.loads(bucket.store["r33/monthly_candidates/c-r33/oof_checks.json"])
+    assert report["roster"] == ["LightGBM", "ExtraTrees"]
+    assert result["r33_roster_selection"]["status"] == "selected"
+
+
+def test_a_selection_evidence_row_for_another_receipt_fails(monkeypatch):
+    _patch_lifecycle(monkeypatch, checks_status="fail")
+    learning = Learning()
+    learning.rows["c-r33"] = ["c-r33", "m" * 64, "2026-10-23", "s", "selected", "[]", "{}", "p", "x" * 64]
+    with pytest.raises(ValueError, match="r33_roster_selection_evidence_row_mismatch"):
+        _run(Bucket(), learning=learning)
+    # Same receipt checksum, another decision stored: also a mismatch.
+    bucket, good = Bucket(), Learning()
+    _run(bucket, learning=good)
+    good.rows["c-r33"][4] = "fail_closed"
+    with pytest.raises(ValueError, match="r33_roster_selection_evidence_row_mismatch"):
+        _run(bucket, learning=good)
+
+
+def test_a_selection_receipt_for_another_manifest_fails(monkeypatch):
+    _patch_lifecycle(monkeypatch, checks_status="fail")
+    bucket = Bucket()
+    _run(bucket)
+    path = "r33/monthly_candidates/c-r33/roster_selection.json"
+    bucket.store[path] = json.dumps({**json.loads(bucket.store[path]), "manifest_checksum": "z" * 64}).encode()
+    with pytest.raises(ValueError, match="r33_roster_selection_receipt_mismatch"):
+        _run(bucket)
+
+
+def test_roster_fold_receipts_drop_folds_with_an_unattested_member():
+    from services.r33_monthly_lifecycle import roster_fold_receipts
+    att = {"A": {"w0": {"test_start": "2026-09-01", "train_label_known_max": "2026-08-20"},
+                 "w1": {"test_start": "2026-10-01", "train_label_known_max": "2026-09-20"}},
+           "B": {"w0": {"test_start": "2026-09-01", "train_label_known_max": "2026-08-25"},
+                 "w1": {"test_start": "2026-10-01", "train_label_known_max": None}},
+           "C": {"w0": {"test_start": "2026-09-01", "train_label_known_max": "2026-08-25", "status": "not_ready"}}}
+    got = roster_fold_receipts(att, ("A", "B"), ["w0", "w1"])
+    assert got == [{"fold_id": "w0", "test_start": "2026-09-01", "train_label_known_max": "2026-08-25",
+                    "per_model": {"A": "2026-08-20", "B": "2026-08-25"}}]
+    assert [r["fold_id"] for r in roster_fold_receipts(att, ("A",), ["w0", "w1"])] == ["w0", "w1"]
+    assert roster_fold_receipts(att, ("A", "C"), ["w0"]) == []
+    # Disagreeing test starts cannot share one receipt.
+    att["B"]["w0"]["test_start"] = "2026-09-02"
+    assert roster_fold_receipts(att, ("A", "B"), ["w0"]) == []
 
 
 @pytest.mark.parametrize("metadata", [{}, _pit_scope(point_in_time_vintage_certified=False),
@@ -378,7 +609,8 @@ def test_the_pit_gate_is_reverified_on_every_run(monkeypatch, change):
 
 @pytest.mark.parametrize("missing", ["receipt", "binding"])
 def test_a_failed_pit_check_is_sealed_and_recovers_once_the_receipt_binds(monkeypatch, missing):
-    windows = [{"source_prep_gcs_prefix": "universal/prep/w0"}, {"source_prep_gcs_prefix": "universal/prep/w1"}]
+    windows = [{"window_id": 0, "source_prep_gcs_prefix": "universal/prep/w0"},
+               {"window_id": 1, "source_prep_gcs_prefix": "universal/prep/w1"}]
     calls, seen = _patch_lifecycle(monkeypatch, full_fit={"status": "completed", "retry_required": False},
                                    manifest={**_manifest(), "prep_gcs_prefix": "universal/prep/full", "windows": windows})
     if missing == "receipt":
@@ -495,6 +727,52 @@ def _full_fit_metadata(**fit):
     return {"model_name": "LightGBM", "deployment_fit": {
         "method": "full_known_history_refit_after_validation", "label_known_date_max": "2026-11-05",
         "knowledge_cutoff_date": "2026-11-05", "input_scope": scope, "performed": True, **fit}}
+
+
+def _sequence_full_fit_metadata(model_name, **trainer):
+    """timexer_job / neuralforecast_sequence_runtime full-fit shapes: the scope is top level."""
+    scope = {"signal_date_max": "2026-10-29", "label_known_at_max": "2026-11-05", "scope": "explicit_full_fit_samples",
+             "point_in_time_vintage_certified": True, "pit_contract_version": "pit-availability-contract-v1",
+             "pit_certification_sha256": PIT}
+    if model_name == "TimeXer":
+        return {"model_name": model_name, "input_scope": scope, "deployment_fit": {
+            "performed": True, "method": "purged_inner_epoch_then_full_train_refit",
+            "training_label_known_max": "2026-11-04", **trainer}}
+    scope.update({"actual_signal_date_max": "2026-10-28", "actual_label_known_at_max": "2026-11-04", **trainer})
+    return {"model_name": model_name, "input_scope": scope, "deployment_fit": {
+        "performed": True, "method": "full_known_history_refit_after_chronological_validation", "series": 10}}
+
+
+@pytest.mark.parametrize("model", ["TimeXer", "PatchTST", "iTransformer"])
+def test_full_fit_label_attestation_reads_each_sequence_trainer_shape(model):
+    from services.r33_monthly_lifecycle import full_fit_label_known_max
+    meta = _sequence_full_fit_metadata(model)
+    assert full_fit_label_known_max(meta, model_name=model, knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT) == "2026-11-04"
+    key = "training_label_known_max" if model == "TimeXer" else "actual_label_known_at_max"
+    # The trainer value never exceeds the controller's scope ceiling.
+    over = _sequence_full_fit_metadata(model, **{key: "2026-11-06"})
+    with pytest.raises(ValueError, match="full_fit_label_known_max_after_cutoff"):
+        full_fit_label_known_max(over, model_name=model, knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT)
+    with pytest.raises(ValueError, match="full_fit_label_known_max_exceeds_scope:2026-11-06>2026-11-05"):
+        full_fit_label_known_max(over, model_name=model, knowledge_cutoff_date="2026-11-07", pit_certification_sha256=PIT)
+    # Uncertified or another receipt: fail closed.
+    meta["input_scope"]["point_in_time_vintage_certified"] = False
+    with pytest.raises(ValueError, match="full_fit_scope_not_pit_certified"):
+        full_fit_label_known_max(meta, model_name=model, knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT)
+    with pytest.raises(ValueError, match="full_fit_scope_pit_receipt_mismatch"):
+        full_fit_label_known_max(_sequence_full_fit_metadata(model), model_name=model, knowledge_cutoff_date="2026-11-05",
+                                 pit_certification_sha256="8" * 64)
+    # A sequence artifact read with the cross-sectional shape (scope inside deployment_fit) is not certified.
+    moved = _sequence_full_fit_metadata(model)
+    moved["deployment_fit"]["input_scope"] = moved.pop("input_scope")
+    with pytest.raises(ValueError, match="full_fit_scope_not_pit_certified"):
+        full_fit_label_known_max(moved, model_name=model, knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT)
+
+
+def test_full_fit_label_attestation_reads_challengers_like_their_base_trainer():
+    from services.r33_monthly_lifecycle import full_fit_label_known_max
+    meta = {**_full_fit_metadata(), "model_name": "LightGBM_MKT9"}
+    assert full_fit_label_known_max(meta, model_name="LightGBM_MKT9", knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT) == "2026-11-05"
 
 
 def test_full_fit_label_attestation_reads_deployment_fit():
@@ -897,3 +1175,201 @@ def test_exact_r33_continuation_seals_the_dispatched_cohort(monkeypatch):
         dispatch_full_fit=True, expected_cohort_id=cohort, continuation_attempt=1, continuation_only=True)))
     assert result["status"] == "sealed"
     assert (seen["cohort_id"], seen["manifest_path"], seen["poll_only"]) == (cohort, path, True)
+
+
+def test_checks_sealed_for_another_roster_never_admit_this_one(monkeypatch):
+    """The write-once checks judged their own roster's hard tail-guard set (ROSTER-MANIFEST)."""
+    from services import r33_oof_checks
+    calls, _ = _patch_lifecycle(monkeypatch, full_fit={"status": "completed", "retry_required": False})
+    bucket = Bucket()
+    gate = {name: {"passed": True} for name in ("leakage", "inversion", "tail_guard", "pit_vintage")}
+    bucket.store["r33/monthly_candidates/c-r33/oof_checks.json"] = json.dumps(
+        {"manifest_checksum": _manifest()["manifest_checksum"], "gate_cost": {"round_trip_cost": 0.00585},
+         "roster": ["LightGBM", "TabM", "GNN"],
+         "result": {"schema_version": r33_oof_checks.SCHEMA, "status": "pass", "checks": gate}}).encode()
+    with pytest.raises(ValueError, match="^r33_oof_checks_roster_mismatch$"):
+        _run(bucket)
+    assert calls["dispatch"] == []
+
+
+ALIASES = ("LightGBM_MKT0", "LightGBM_MKT9", "LightGBM_MKT16", "ExtraTrees_MKT0", "ExtraTrees_MKT9",
+           "ExtraTrees_MKT16", "TabM_MKT0", "TabM_MKT9", "TabM_MKT16")
+
+
+def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sealed(monkeypatch):
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS
+    refused = "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
+    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck={"TabM_MKT16": refused})
+    bucket = Bucket()
+    _run(bucket)
+    assert tuple(R33_CHALLENGER_MODELS) == ALIASES
+    assert seen["precheck_payloads"] == [{
+        "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
+        "through": "2026-10-23", "aliases": list(ALIASES)}]
+    assert seen["selection_kwargs"]["block_precheck"] == {"TabM_MKT16": refused}
+    sealed = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])
+    record = sealed["block_precheck_receipt"]
+    assert record["status"] == "ok" and record["reason"] is None and len(record["receipt_sha256"]) == 64
+    assert record["through"] == "2026-10-23" and record["prep_manifest_checksum"] == "p" * 64
+    assert record["results"]["TabM_MKT16"] == refused and record["results"]["LightGBM_MKT9"] is None
+    # A rerun reads the sealed selection: no second precheck.
+    _run(bucket)
+    assert len(seen["precheck_payloads"]) == 1
+
+
+def _refusing(exc):
+    async def call(payload):
+        raise exc
+    return call
+
+
+@pytest.mark.parametrize("precheck,detail", [
+    (_refusing(RuntimeError("Modal lookup failed")), "call_failed:RuntimeError"),
+    ("slow", "call_failed:TimeoutError"),
+    ({"prep_manifest_checksum": "q" * 64}, "receipt_invalid:prep_manifest_checksum_echo"),
+    ({"prep_manifest_checksum": None}, "receipt_invalid:prep_manifest_checksum_echo"),
+    ({"through": "2026-10-22"}, "receipt_invalid:through_echo"),
+    # A wrong bucket that exists answers "No such object" for every alias: not a fact about the prep.
+    ({"gcs_bucket": "another-bucket"}, "receipt_invalid:bucket_echo"),
+    ({"gcs_bucket": None}, "receipt_invalid:bucket_echo"),
+    ({"drop_field": "gcs_bucket"}, "receipt_invalid:bucket_echo"),
+    ({"schema_version": "v0"}, "receipt_invalid:schema_version"),
+    ({"drop": "TabM_MKT0"}, "receipt_invalid:alias_missing:TabM_MKT0"),
+    ({"results": None}, "receipt_invalid:results"),
+    ({"value": 3}, "receipt_invalid:result_type:LightGBM_MKT0"),
+    ({"value": "block_unavailable:mkt16"}, "receipt_invalid:result_type:LightGBM_MKT0"),
+    ({"value": True}, "receipt_invalid:result_type:LightGBM_MKT0"),
+    ({"extra": float("nan")}, "receipt_invalid:not_canonical"),
+    ("not_a_dict", "receipt_invalid:not_an_object"),
+])
+def test_a_precheck_that_fails_or_does_not_answer_seals_nothing_and_the_rerun_prechecks_again(
+        monkeypatch, precheck, detail):
+    """Wei 11/29: a call failure is not a fact about the prep. The run fails before the selection
+    (nothing sealed, no select_roster, no dispatch); the rerun calls the precheck again and seals once."""
+    from services import r33_monthly_lifecycle as life
+    import asyncio as aio
+    broken = {"on": True}
+
+    async def answer(payload):
+        receipt = {"schema_version": life.BLOCK_PRECHECK_SCHEMA, "through": payload["through"],
+                   "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"], "gcs_bucket": "bucket",
+                   "results": {alias: None for alias in payload["aliases"]}}
+        if not broken["on"]:
+            return receipt
+        if callable(precheck):
+            return await precheck(payload)
+        if precheck == "slow":
+            await aio.sleep(1)
+        if precheck == "not_a_dict":
+            return ["no"]
+        edits = dict(precheck)
+        receipt["results"].pop(edits.pop("drop", None), None)
+        receipt.pop(edits.pop("drop_field", None), None)
+        if "value" in edits:
+            receipt["results"]["LightGBM_MKT0"] = edits.pop("value")
+        return {**receipt, **edits}
+    calls, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck=answer)
+    monkeypatch.setattr(life, "BLOCK_PRECHECK_TIMEOUT_S", 0.05)
+    loads = []
+    read_prices = life.load_raw_open_close
+    monkeypatch.setattr(life, "load_raw_open_close", lambda *a, **kw: loads.append(1) or read_prices(*a, **kw))
+    bucket = Bucket()
+    result = _run(bucket)
+    assert loads == []
+    assert result["status"] == "failed" and result["reason"] == "r33_block_precheck_unavailable"
+    assert result["block_precheck"]["status"] == "unavailable" and result["block_precheck"]["detail"] == detail
+    assert result["full_fit_dispatch"] == {"status": "not_dispatched", "reason": "r33_block_precheck_unavailable"}
+    assert result["training_dispatched"] is False and calls["dispatch"] == []
+    assert "selection_runs" not in seen and "checks_runs" not in seen
+    assert not [key for key in bucket.store if key.startswith("r33/monthly_candidates/")]
+    # Rerun after the call recovers: a fresh precheck, sealed once.
+    broken["on"] = False
+    _run(bucket)
+    assert len(seen["precheck_payloads"]) == 2 and seen["selection_runs"] == 1
+    record = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])["block_precheck_receipt"]
+    assert record["status"] == "ok" and set(record["results"].values()) == {None}
+    _run(bucket)
+    assert len(seen["precheck_payloads"]) == 2 and seen["selection_runs"] == 1
+
+
+@pytest.mark.parametrize("code", [
+    "market_challenger_precheck_prep_unreadable:ValueError:market_challenger_release_prep_checksum_mismatch",
+    "market_challenger_precheck_dates_uncovered:mkt16:session=2026-10-23:missing=1",
+    "market_challenger_precheck_sessions_unreadable:NotFound:No such object",
+])
+def test_a_data_problem_in_a_valid_answer_refuses_that_alias_and_is_sealed(monkeypatch, code):
+    """A valid answer carrying a market_challenger_precheck_* code is a fact about the prep: that alias
+    is refused and the selection is sealed as usual (no rerun can change the prep)."""
+    calls, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck={"ExtraTrees_MKT9": code})
+    bucket = Bucket()
+    result = _run(bucket)
+    assert result["reason"] == "r33_oof_checks_failed" and seen["selection_runs"] == 1
+    assert seen["selection_kwargs"]["block_precheck"] == {"ExtraTrees_MKT9": code}
+    record = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])["block_precheck_receipt"]
+    assert record["status"] == "ok" and record["results"]["ExtraTrees_MKT9"] == code
+
+
+@pytest.mark.parametrize("name,sealed", [("test-bucket-b", True), ("", False)])
+def test_the_bucket_echo_is_compared_with_the_controllers_own_bucket(monkeypatch, name, sealed):
+    """The echo must equal the bucket this run reads and writes; a run without a bucket name cannot
+    verify the echo, so nothing is sealed."""
+    from services import r33_monthly_lifecycle as life
+
+    async def answer(payload):
+        return {"schema_version": life.BLOCK_PRECHECK_SCHEMA, "through": payload["through"],
+                "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"], "gcs_bucket": name,
+                "results": {alias: None for alias in payload["aliases"]}}
+    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck=answer)
+    bucket = Bucket()
+    bucket.name = name
+    result = _run(bucket)
+    assert ("r33/monthly_candidates/c-r33/roster_selection.json" in bucket.store) is sealed
+    if not sealed:
+        assert result["reason"] == "r33_block_precheck_unavailable"
+        assert result["block_precheck"]["detail"] == "receipt_invalid:bucket_echo"
+
+
+def test_without_a_mature_max_date_nothing_is_prechecked_or_sealed(monkeypatch):
+    _, seen = _patch_lifecycle(monkeypatch)
+    bucket = Bucket()
+    result = _run(bucket, calendar={})
+    assert result["reason"] == "r33_mature_max_date_missing" and "precheck_payloads" not in seen
+    assert "r33/monthly_candidates/c-r33/roster_selection.json" not in bucket.store
+
+
+def test_a_prep_without_a_bound_checksum_is_asked_as_is_and_its_answer_is_sealed(monkeypatch):
+    """No bound checksum is a property of the prep, so N13 answers it per alias (prep_unreadable);
+    the lifecycle passes the empty value through rather than inventing a call failure."""
+    refused = "market_challenger_precheck_prep_unreadable:ValueError:market_challenger_release_prep_binding_missing"
+    from services import r33_monthly_lifecycle as life
+    manifest = {**_manifest(), "prep_manifest": {}}
+
+    async def answer(payload):  # N13 echoes an empty payload checksum as None
+        return {"schema_version": life.BLOCK_PRECHECK_SCHEMA, "through": payload["through"],
+                "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"] or None, "gcs_bucket": "bucket",
+                "results": {alias: refused for alias in payload["aliases"]}}
+    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", manifest=manifest, precheck=answer)
+    bucket = Bucket()
+    _run(bucket)
+    assert seen["precheck_payloads"][0]["dataset_snapshot"]["manifest_checksum"] == ""
+    assert set(seen["selection_kwargs"]["block_precheck"].values()) == {refused}
+    record = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])["block_precheck_receipt"]
+    assert record["status"] == "ok" and record["prep_manifest_checksum"] is None
+
+
+def test_the_full_fit_trains_through_the_date_the_sealed_precheck_verified(monkeypatch):
+    """Sealed on day D with the precheck through X; a later run sees a mature watermark Y > X. The
+    full-fit still trains through X (a block checked through X says nothing about (X, Y]); a watermark
+    behind X stops before dispatch."""
+    pending = {"status": "pending", "retry_required": True, "reason": "modal_full_fit_still_running"}
+    calls, _ = _patch_lifecycle(monkeypatch, full_fit=pending)
+    bucket = Bucket()
+    _run(bucket, calendar={"mature_max_date": "2026-10-23"})
+    assert calls["dispatch"][-1]["signal_date_max"] == "2026-10-23"
+    later = _run(bucket, calendar={"mature_max_date": "2026-10-28"})
+    assert later["status"] == "pending" and calls["dispatch"][-1]["signal_date_max"] == "2026-10-23"
+    assert later["full_fit_dispatch"]["signal_date_max"] == "2026-10-23"
+    n = len(calls["dispatch"])
+    behind = _run(bucket, calendar={"mature_max_date": "2026-10-22"})
+    assert behind["status"] == "failed" and behind["reason"] == "r33_mature_max_date_behind_selection"
+    assert len(calls["dispatch"]) == n

@@ -246,13 +246,23 @@ class ModelPoolContractError(RuntimeError):
     """Raised when model_pool.json is incomplete for v2 serving."""
 
 
-def _pool_model_order(pool_models: dict) -> tuple[str, ...]:
-    # The controller sends the R33 roster (LightGBM/ExtraTrees/TabM/GNN) or an eight-model set
-    # (is_complete_roster); model_order() alone would expand the R33 roster to the legacy eight.
-    from .alpha_model_roster import R33_MODELS, model_order, SUPPORTED_MODELS
-    names = set(pool_models) & SUPPORTED_MODELS
-    if names == set(R33_MODELS):
-        return R33_MODELS
+def _pool_model_order(pool_models: dict, published=None) -> tuple[str, ...]:
+    # The controller sends the published roster: an R33 roster (any validate_r33_roster subset,
+    # read from the sealed ensemble, never R33_MODELS) or an eight-model set. A set that is
+    # neither expands to the eight names so the caller reports the missing entries
+    # (model_order() alone would also expand an R33 roster to the legacy eight).
+    from .alpha_model_roster import model_order, serving_roster_order, SERVABLE_MODELS
+    names = set(pool_models) & SERVABLE_MODELS
+    if published is not None:
+        # The published roster itself: the caller reports any roster model the pool lacks.
+        try:
+            return serving_roster_order(published, published=published)
+        except ValueError as exc:
+            raise ModelPoolContractError("model_pool model_order invalid: " + str(exc)) from exc
+    try:
+        return serving_roster_order(names)
+    except ValueError:
+        pass
     try:
         return model_order(names)
     except ValueError as exc:
@@ -263,7 +273,7 @@ def _require_model_pool_contract(pool: Any, *, stage: str = "predict_v2") -> tup
     if not isinstance(pool, dict) or not isinstance(pool.get("models"), dict):
         raise ModelPoolContractError(f"{stage}: model_pool.json unavailable")
     pool_models = pool.get("models") or {}
-    order = _pool_model_order(pool_models)
+    order = _pool_model_order(pool_models, pool.get("model_order"))
     missing = [
         name
         for name in order

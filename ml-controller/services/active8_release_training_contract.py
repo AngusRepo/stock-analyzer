@@ -8,7 +8,7 @@ import json
 import math
 from typing import Any, Iterable
 
-from .alpha_model_roster import model_order, validate_order
+from .alpha_model_roster import TIMEXER_MODELS, is_r33_roster, model_order, validate_order, validate_r33_roster
 from .active8_release_model_profiles import (
     ACTIVE8_RELEASE_MODEL_PROFILES,
     MODEL_PROFILE_SCHEMA_VERSION,
@@ -31,6 +31,7 @@ ACTIVE8_MODEL_NAMES = (
     "iTransformer",
 )
 RELEASE_TRAIN_GROUPS = ("tree", "dlinear", "patchtst")
+TREE_MODEL_NAMES = ("LightGBM", "XGBoost", "ExtraTrees")
 RELEASE_ARTIFACT_LIFECYCLE_TARGETS = ("GNN", "TabM", "iTransformer")
 RELEASE_CONTRACT_SCHEMA_VERSION = "active8-release-training-contract-v2"
 MODEL_CONFIG_ATTESTATION_SCHEMA_VERSION = "model-training-config-attestation-v2"
@@ -95,15 +96,36 @@ def _checksum(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def release_roster(profiles: dict[str, Any], models: Iterable[str] | None = None) -> tuple[str, ...]:
+    """The roster one release trains: the profile's whole candidate set, or `models`, the subset
+    S its caller selected (ROSTER-MANIFEST). S is a non-empty validate_r33_roster subset of the
+    candidates in slot order; an eight-model profile trains whole (it has no R33 subset)."""
+    candidates = model_order(profiles, complete=True)
+    if models is None:
+        return candidates
+    order = tuple(models) if isinstance(models, (list, tuple)) else ()
+    if order == candidates:
+        return candidates
+    try:
+        validate_r33_roster(order)
+    except ValueError as exc:
+        raise ValueError("release_training_roster_invalid") from exc
+    if len(candidates) == len(TIMEXER_MODELS) or not set(order) < set(candidates):
+        raise ValueError("release_training_roster_not_a_candidate_subset")
+    return order
+
+
 def release_execution_scope(order) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Train groups and artifact-lifecycle targets for one complete roster.
 
-    Trees always train as one group; the replacement slot picks timexer or dlinear; PatchTST has
-    its own group; TabM/GNN/iTransformer go through the artifact lifecycle. A roster without a
-    family (the 2026-11-07 four-model R33) simply has no group or target for it, so full_fit never
+    The roster's tree models train as one group; the replacement slot picks timexer or dlinear;
+    PatchTST has its own group; TabM/GNN/iTransformer go through the artifact lifecycle. A roster
+    without a family (the 2026-11-07 four-model R33, or an S without trees) simply has no group or target for it, so full_fit never
     dispatches a trainer the profile cannot configure."""
     names = set(order)
-    groups = ["tree"]
+    # No tree model in the roster (e.g. an S of TabM+GNN) means no tree group: an empty tree
+    # group would still dispatch the tree trainer.
+    groups = ["tree"] if names & set(TREE_MODEL_NAMES) else []
     if "TimeXer" in names:
         groups.append("timexer")
     elif "DLinear" in names:
@@ -118,12 +140,15 @@ def normalize_release_execution_scope(
     train_groups: Iterable[str] | None,
     artifact_targets: Iterable[str] | None,
     *, model_profile_schema_version: str = MODEL_PROFILE_SCHEMA_VERSION,
+    models: Iterable[str] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Return the one canonical execution scope; callers cannot silently omit a model."""
+    """Return the one canonical execution scope; callers cannot silently omit a model.
+
+    `models` is the release roster S (release_roster); omitted, the profile's whole candidate set."""
 
     requested_groups = {str(value).strip() for value in (train_groups or ()) if str(value).strip()}
     requested_targets = {str(value).strip() for value in (artifact_targets or ()) if str(value).strip()}
-    order = model_order(model_profiles(schema_version=model_profile_schema_version), complete=True)
+    order = release_roster(model_profiles(schema_version=model_profile_schema_version), models)
     groups, targets = release_execution_scope(order)
     # A caller cannot explicitly request the displaced DLinear trainer or an unrostered family.
     unknown_groups = requested_groups - set(groups)
@@ -142,7 +167,12 @@ def build_release_training_contract(
     producer_source_sha: str,
     execution_profile: str | None = None,
     model_profile_schema_version: str = MODEL_PROFILE_SCHEMA_VERSION,
+    models: Iterable[str] | None = None,
 ) -> dict[str, Any]:
+    """`models` is the release roster S the caller selected (release_roster). The contract binds
+    it as `models`, and train groups / lifecycle targets / model_specs follow it; model_profiles
+    stays the profile's whole candidate set (its own identity). Omitted, or equal to the candidate
+    set, the contract is byte-identical to a whole-profile release."""
     source_sha = str(producer_source_sha or "").strip().lower()
     if len(source_sha) != 40 or any(char not in "0123456789abcdef" for char in source_sha):
         raise ValueError("release_training_source_sha_missing_or_invalid")
@@ -179,7 +209,7 @@ def build_release_training_contract(
         ):
             raise ValueError("release_training_input_lineage_missing_or_invalid")
     profiles = model_profiles(execution_profile=execution_profile, schema_version=model_profile_schema_version)
-    order = model_order(profiles, complete=True)
+    order = release_roster(profiles, models)
     groups, targets = release_execution_scope(order)
     contract: dict[str, Any] = {
         "schema_version": RELEASE_CONTRACT_SCHEMA_VERSION,
@@ -222,7 +252,11 @@ def validate_release_training_contract(contract: dict[str, Any]) -> dict[str, An
     if str(contract.get("contract_checksum") or "") != _checksum(unsigned):
         raise ValueError("release_training_contract_checksum_mismatch")
     profiles = model_profiles(execution_profile=contract.get("execution_profile"), schema_version=contract.get("model_profile_schema_version"))
-    order = model_order(profiles, complete=True)
+    try:
+        # The contract's own roster: the candidate set, or a declared subset S of it.
+        order = release_roster(profiles, list(contract.get("models") or ()))
+    except ValueError as exc:
+        raise ValueError("release_training_contract_model_set_mismatch") from exc
     if contract.get("model_specs") != {name: _model_spec(name, contract.get("model_profile_schema_version")) for name in order}:
         raise ValueError("release_training_contract_model_specs_mismatch")
     if tuple(contract.get("models") or ()) != order:
@@ -442,10 +476,16 @@ def reconcile_release_artifact_receipts_from_immutable_metadata(
     expected_checksum = str(stage.get("checksum") or "").lower()
     if len(expected_checksum) != 64 or any(char not in "0123456789abcdef" for char in expected_checksum):
         raise ValueError("monthly_completion_reconciliation_contract_checksum_invalid")
+    # The receipts name the roster (the candidate set or a subset S); the rebuilt contract
+    # checksum below must still equal the verified one, so a receipt set that lost a model
+    # cannot pass as a smaller roster.
+    names = set(raw_receipts)
     try:
-        order = model_order(raw_receipts, complete=True)
-    except ValueError as exc:
-        raise ValueError("monthly_completion_reconciliation_model_set_mismatch") from exc
+        order = model_order(names, complete=True)
+    except ValueError:
+        order = tuple(name for name in TIMEXER_MODELS if name in names)
+        if names != set(order) or not is_r33_roster(order):
+            raise ValueError("monthly_completion_reconciliation_model_set_mismatch") from None
 
     receipts = {
         model: normalize_release_raw_artifact_receipt(raw_receipts.get(model))
@@ -476,6 +516,7 @@ def reconcile_release_artifact_receipts_from_immutable_metadata(
         producer_source_sha=next(iter(producer_source_shas)),
         execution_profile=next(iter(execution_profiles)),
         model_profile_schema_version=next(iter(profile_schemas)),
+        models=list(order),
     )
     if contract["contract_checksum"] != expected_checksum:
         raise ValueError("monthly_completion_reconciliation_contract_checksum_mismatch")

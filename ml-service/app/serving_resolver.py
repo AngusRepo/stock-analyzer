@@ -4,7 +4,7 @@ from .formal_feature_contract import metadata_feature_valid, FEATURE131_SEMANTIC
 import copy
 import hashlib
 import json
-from app.alpha_model_roster import model_order, SUPPORTED_MODELS
+from app.alpha_model_roster import model_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS
 import math
 import os
 import threading
@@ -292,7 +292,8 @@ def build_pool_from_frozen_manifest(
             duplicates.append(model_name)
         by_model[model_name] = row
     try:
-        order = model_order(by_model, complete=True)
+        # The digest-pinned manifest carries the published ensemble; its model_order is the roster.
+        order = serving_roster_order(by_model, published=(manifest.get("active8_ensemble") or {}).get("model_order"))
     except ValueError as exc:
         raise ServingPoolResolutionError("frozen_serving_manifest_model_set_invalid") from exc
     missing = sorted(set(order) - set(by_model))
@@ -316,6 +317,8 @@ def build_pool_from_frozen_manifest(
         "active8_action_authority": {},
         "serving_coverage": serving_manifest_coverage(manifest),
     }
+    if len(order) != 8:
+        pool["model_order"] = list(order)  # an R33 roster: prediction_runtime checks the pool against it
     for model_name in order:
         row = by_model[model_name]
         status = str(row.get("status") or "").strip()
@@ -857,7 +860,7 @@ def _artifact_block_reason(artifact: dict[str, Any] | None, *, model_name: str, 
     actual_ext = artifact_path.rsplit(".", 1)[-1].lower() if "." in artifact_path else ""
     if expected_ext and actual_ext != expected_ext:
         return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_ext}"
-    if model_name in SUPPORTED_MODELS:
+    if model_name in SERVABLE_MODELS:
         if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
             return "artifact_candidate_type_not_canonical_oof_release"
         metadata = _artifact_metadata(artifact)
@@ -1035,6 +1038,9 @@ def build_pool_from_champion_pointers(
         "models": {},
         "l2_feature_sidecars": {},
     }
+    from app.alpha_model_roster import is_r33_roster
+    if is_r33_roster(tuple(required_models)):
+        pool["model_order"] = list(required_models)  # the published R33 roster this pool serves
     pointer_by_model = {str(row.get("model_name")): row for row in pointers if row.get("model_name")}
     artifacts_by_id = {str(row.get("artifact_id")): row for row in artifacts if row.get("artifact_id")}
 

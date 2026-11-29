@@ -9,9 +9,8 @@ import json
 import pytest
 
 from graphs import daily_pipeline_v2 as P
-from services.alpha_model_roster import R33_MODELS
 from services.r33_serving_inputs import coverage_log
-from test_r33_node_day_outage import SYMBOLS, r33_day  # noqa: F401 - fixture
+from test_r33_node_day_outage import R33_MODELS, SYMBOLS, r33_day  # noqa: F401 - fixture; the served roster
 from test_pipeline_frozen_sequence_membership import dispatched  # noqa: F401 - the legacy (non-R33) day
 
 FEATURE_MODELS = ("LightGBM", "ExtraTrees", "TabM")

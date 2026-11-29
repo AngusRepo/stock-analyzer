@@ -63,12 +63,10 @@ def test_ml_service_and_ml_controller_rosters_are_one_file():
 
 
 def _calibration(monkeypatch, roster):
-    monkeypatch.setattr(calibration, "MODELS", roster)   # what a cohort trained on another roster sealed
     blocks = calibration.pava([-1.0, -0.2, 0.3, 1.0], [-0.01, 0.0, 0.004, 0.01], [1, 1, 1, 1])
-    payload = calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5,
+    payload = calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5, model_order=roster,
                                         inputs={"estimator": ESTIMATOR, "source_calibration_checksum": SOURCE},
                                         diagnostics={})
-    monkeypatch.setattr(calibration, "MODELS", R33_MODELS)
     return payload
 
 
@@ -175,7 +173,7 @@ def _table(scores, excess, days=8):
 
 def _serving(blocks_y):
     blocks = calibration.pava([-1.0, -0.2, 0.3, 1.0], list(blocks_y), [1, 1, 1, 1])
-    return calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5,
+    return calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5, model_order=R33_MODELS,
                                      inputs={"estimator": ESTIMATOR, "source_calibration_checksum": SOURCE},
                                      diagnostics={})
 
@@ -228,3 +226,55 @@ def test_the_cutover_admits_only_the_sealed_v3_oof_checks_receipt():
 def test_the_release_identity_covers_the_roster_owner():
     from services.paired_nav_recommendation_path import recommendation_source_identity
     assert "alpha_model_roster.py" in recommendation_source_identity()
+
+
+SERVED = [("LightGBM", "ExtraTrees", "TabM", "GNN"), ("LightGBM", "TabM", "GNN"), ("TabM", "GNN"), ("GNN",),
+          ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer"),
+          ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer")]
+
+
+@pytest.mark.parametrize("roster", SERVED)
+def test_serving_roster_order_is_the_published_roster_not_the_training_constant(roster, monkeypatch):
+    from services import alpha_model_roster as roster_owner
+    for constant in (roster, SERVED[-1], ("LightGBM",)):
+        monkeypatch.setattr(roster_owner, "R33_MODELS", constant)
+        assert roster_owner.serving_roster_order(set(roster), published=list(roster)) == roster
+    with pytest.raises(ValueError, match="alpha_roster_r33_published_order_required"):
+        roster_owner.serving_roster_order(roster)
+    with pytest.raises(ValueError, match="alpha_roster_serving_order_not_published"):
+        roster_owner.serving_roster_order(roster, published=list(reversed(roster)) if len(roster) > 1 else ["TabM"])
+    if len(roster) > 1:  # a pool that lost one published model is not the smaller roster
+        with pytest.raises(ValueError, match="alpha_roster_serving_order_not_published"):
+            roster_owner.serving_roster_order(roster[1:], published=list(roster))
+
+
+def test_serving_roster_order_keeps_the_eight_model_sets_and_rejects_the_rest():
+    from services.alpha_model_roster import LEGACY_MODELS, serving_roster_order
+    assert serving_roster_order(set(LEGACY_MODELS)) == LEGACY_MODELS
+    assert serving_roster_order(set(TIMEXER_MODELS)) == TIMEXER_MODELS
+    assert serving_roster_order(set(TIMEXER_MODELS), published=list(TIMEXER_MODELS)) == TIMEXER_MODELS
+    for names, error in (({"LightGBM", "XGBoost"}, "eight_models"), ({"LightGBM", "DLinear"}, "eight_models"),
+                         ({"DLinear", "TimeXer"}, "mixed_replacement"), (set(), "eight_models"),
+                         (set(LEGACY_MODELS) - {"GNN"}, "eight_models"), ({"LightGBM", "Bogus"}, "eight_models")):
+        with pytest.raises(ValueError, match=error):
+            serving_roster_order(names, published=sorted(names))
+
+
+@pytest.mark.parametrize("roster", SERVED)
+def test_registry_reads_an_r33_object_roster_from_the_object(roster):
+    from services.model_artifact_registry import _ensemble_model_order
+    from services.r33_ensemble import KIND
+    payload = {"kind": KIND, "model_order": list(roster), "observation_artifacts": {m: {} for m in roster}}
+    assert _ensemble_model_order(payload) == roster
+    payload["observation_artifacts"].pop(roster[0])
+    with pytest.raises(ValueError):
+        _ensemble_model_order(payload)
+
+
+@pytest.mark.parametrize("roster", SERVED)
+def test_resolver_stamps_the_published_r33_roster_on_the_pool(roster):
+    from services import model_serving_resolver as resolver
+    pool = resolver.build_pool_from_champion_pointers(pointers=[], artifacts=[], required_models=roster, sidecar_models=())
+    assert pool["model_order"] == list(roster)
+    legacy = resolver.build_pool_from_champion_pointers(pointers=[], artifacts=[], sidecar_models=())
+    assert "model_order" not in legacy

@@ -411,7 +411,8 @@ def test_the_prediction_request_forwards_research_only_to_the_pit_key():
 
 
 # ---- R33-NEW-11: the feature models and GNN read the prep of their own version ----
-R33_ENSEMBLE = {'kind': 'r33_roster_isotonic'}
+R33_ENSEMBLE = {'kind': 'r33_roster_isotonic',
+                'model_order': ['LightGBM', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'LightGBM_MKT9']}
 
 
 def test_r33_reads_the_feature_model_and_gnn_versions_too(monkeypatch):
@@ -434,6 +435,19 @@ def test_r33_reads_the_feature_model_and_gnn_versions_too(monkeypatch):
                                              't': {'model': 'TimeXer', 'metadata_path': 'tx/pit.json'}}}
     assert pds.required_versions(_state(shadows), query=lambda *a: pytest.fail('query'),
                                  bucket_factory=lambda: MetaBucket(META)) == [V]
+    # The roster is the sealed object's model_order: a challenger in it reads its prep, a family outside it does not.
+    assert pds.required_versions(_state({'models': [{'model': 'LightGBM_MKT9', 'metadata_path': 'tx/pit.json'}],
+                                         'active8_ensemble': R33_ENSEMBLE}),
+                                 query=None, bucket_factory=lambda: MetaBucket(META)) == [V]
+    small = {**R33_ENSEMBLE, 'model_order': ['LightGBM', 'TimeXer']}
+    assert pds.required_versions(_state({'models': [{'model': 'TabM', 'metadata_path': 'tx/ambiguous.json'}],
+                                         'active8_ensemble': small}),
+                                 query=None, bucket_factory=lambda: pytest.fail('bucket')) == []
+    # An R33 object without a valid roster fails closed instead of guessing one.
+    for broken in ({**R33_ENSEMBLE, 'model_order': None}, {**R33_ENSEMBLE, 'model_order': ['XGBoost']}):
+        with pytest.raises(ValueError, match='alpha_roster_r33_order_invalid'):
+            pds.required_versions(_state({'models': models, 'active8_ensemble': broken}),
+                                  query=None, bucket_factory=lambda: MetaBucket(META))
     # Outside R33 only TimeXer reads a prep.
     assert pds.required_versions(_state({'models': models[1:2], 'active8_ensemble': {'kind': 'other'}}),
                                  query=None, bucket_factory=lambda: pytest.fail('bucket')) == []

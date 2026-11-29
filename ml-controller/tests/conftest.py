@@ -9,6 +9,14 @@ def isolated_slate_artifacts(tmp_path):
         yield
 
 
+@pytest.fixture(autouse=True)
+def no_roster_selection_receipts(monkeypatch):
+    """R33 ROSTER-MANIFEST: registry reads of sealed roster receipts never reach GCS in tests; no
+    cohort has one unless a test installs its own loader (test_r33_roster_registry_gate)."""
+    from services import model_artifact_registry
+    monkeypatch.setattr(model_artifact_registry, "ROSTER_SELECTION_RECEIPT_LOADER", lambda cohort_id: None)
+
+
 @pytest.fixture
 def kv_position_risk(monkeypatch):
     """K16a: the trading:risk_config position contract replay entries read from KV."""

@@ -5,7 +5,12 @@
  * - mock:billing-* — rows as the BigQuery billing queries return them (build.mjs costPanels).
  * - mock:cloudflare-* — rows as the Cloudflare API queries of v6 ③ return them (build.mjs resources5).
  * - plan:cloudflare-* — the v4 page's Cloudflare panels, no source wired (fixture only).
+ * - plan:roster-selection — /v1/models/roster with latest_roster_selection (learning 0076, not applied yet): the roster
+ *   owner's fixture as its rosterSelection() serves it (roster-selection.sample.json).
  * Deterministic and dated back from the fixture evening, so the page reads like that evening. */
+import { readFileSync } from 'node:fs'
+
+const ROSTER_SELECTION = JSON.parse(readFileSync(new URL('./roster-selection.sample.json', import.meta.url), 'utf8'))
 const TW = 8 * 3600_000
 const DAY = 86_400_000
 const ARMS = ['base', 'diversified_alpha', 'diversified_all_eligible', 'liquidity_diversified', 'conservative_diversified', 'high_score_conservative']
@@ -141,6 +146,7 @@ export function mockResponses(nowIso) {
     'mock:billing-month-by-service': { rows: monthByService },
     'mock:billing-month-cumulative': { rows: cumulative },
     'plan:cloud-run-job-days': { rows: jobDays },
+    'plan:roster-selection': ROSTER_SELECTION,
     'mock:billing-by-service': { rows: billingRows },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },

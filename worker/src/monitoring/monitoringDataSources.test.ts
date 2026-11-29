@@ -52,8 +52,9 @@ async function seed() {
   const daily = (date: string) => STOCKS.map((stock_id) => ({ stock_id, date, source: 'finlab', lineage_json: '{}', as_of_date: date }))
   await insertRows(market, 'canonical_market_daily', [...daily(day(X, -1)), ...daily(X)])
   await insertRows(market, 'canonical_chip_daily', [...daily(day(X, -2)), ...daily(day(X, -1))])
-  await insertRows(market, 'canonical_revenue_monthly', [...STOCKS.map((stock_id) => ({ stock_id, revenue_month: '2026-09', source: 'finlab', lineage_json: '{}', as_of_date: '2026-10-10' })),
-    ...STOCKS.slice(0, 80).map((stock_id) => ({ stock_id, revenue_month: '2026-10', source: 'finlab', lineage_json: '{}', as_of_date: '2026-11-10' }))])
+  // revenue_month is the publication month: '2026-11' is October revenue, published by 11/10.
+  await insertRows(market, 'canonical_revenue_monthly', [...STOCKS.map((stock_id) => ({ stock_id, revenue_month: '2026-10', source: 'finlab', lineage_json: '{}', as_of_date: '2026-10-10' })),
+    ...STOCKS.slice(0, 80).map((stock_id) => ({ stock_id, revenue_month: '2026-11', source: 'finlab', lineage_json: '{}', as_of_date: '2026-11-10' }))])
   // Two backfill runs; only the newest one is read.
   await insertRows(ops, 'finlab_backfill_runs', [
     { run_id: 'run-a', generated_at: '2026-11-25T15:00:00Z', dataset_count: 9, finlab_rows: 100, gap_fill_rows: 50, value_conflicts: 4, checksum: 'a', status: 'ready' },
@@ -121,9 +122,9 @@ test('/v1/data-quality/sources: each source where it is stored, finlab folded to
   assert.deepEqual([by.company_ir_rss.status, by.company_ir_rss.reason], ['off', 'disabled_pending_allowlist'])
   assert.deepEqual([by.gdelt_events.status, by.gdelt_events.missing_rate, by.gdelt_events.reason], ['warn', 0.5, 'formal_shadow_fetch_failed'])
   assert.equal(body.status, undefined, 'no roll-up: d1_news would keep it red forever')
-  assert.equal(body.expected_revenue_month, '2026-10')
+  assert.equal(body.expected_revenue_month, '2026-11')
   assert.deepEqual(body.canonical.map((row: any) => [row.table, row.latest_date, row.rows_on_latest, row.status]), [
-    ['canonical_market_daily', X, 100, 'ok'], ['canonical_chip_daily', day(X, -1), 100, 'warn'], ['canonical_revenue_monthly', '2026-10', 80, 'ok']])
+    ['canonical_market_daily', X, 100, 'ok'], ['canonical_chip_daily', day(X, -1), 100, 'warn'], ['canonical_revenue_monthly', '2026-11', 80, 'ok']])
   assert.deepEqual(body.theme_signals, { latest_date: X, rows_on_latest: 30, lag_trading_days: 0, status: 'ok' })
   assert.deepEqual(body.gap_fill, { run_id: 'run-b', generated_at: '2026-11-26T15:00:00.000Z', status: 'ready', dataset_count: 9, finlab_rows: 120,
     gap_fill_rows: 5, value_conflicts: 1, candidates_total: 5, candidates: 3, quarantined: 2, diff_lanes: 2, diff_missing_in_stockvision: 12, diff_value_conflicts: 1 })
@@ -193,6 +194,6 @@ test('singleSource: a stopped writer turns amber then red; a disabled source sta
   assert.equal(singleSource([row('company_ir_rss', '2026-11-20', 'disabled_pending_allowlist')], 'company_ir_rss', CAL).status, 'off')
 })
 
-test('expectedRevenueMonth: due by the 10th of the next month', () => {
-  assert.deepEqual(['2026-11-29', '2026-11-10', '2026-11-11', '2026-01-05'].map(expectedRevenueMonth), ['2026-10', '2026-09', '2026-10', '2025-11'])
+test('expectedRevenueMonth: the publication month, due by the 10th', () => {
+  assert.deepEqual(['2026-11-29', '2026-11-10', '2026-11-11', '2026-01-05'].map(expectedRevenueMonth), ['2026-11', '2026-10', '2026-11', '2025-12'])
 })

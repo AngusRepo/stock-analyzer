@@ -56,10 +56,12 @@ export function tradingLag(latest: string | null, calendar: string[]): { status:
   return { lag_trading_days: lag, status: lag > 1 ? 'fail' : lag > 0 ? 'warn' : 'ok' }
 }
 
-/** Monthly revenue is due by the 10th of the next month: the month expected on today, as 'YYYY-MM'. */
+/** canonical_revenue_monthly.revenue_month is FinLab's publication month (finlab_canonical_materializer
+ * build_revenue_rows keeps FinLab's date: '2026-11' holds October revenue, published by 11/10; prod 11/29 had 2,356 rows
+ * in '2026-11'). Revenue is due by the 10th, so after the 10th this month is expected, before it last month. */
 export function expectedRevenueMonth(today: string): string {
   const [year, month, dayOfMonth] = today.split('-').map(Number)
-  const back = dayOfMonth > 10 ? 1 : 2
+  const back = dayOfMonth > 10 ? 0 : 1
   const expected = new Date(Date.UTC(year, month - 1 - back, 1))
   return expected.toISOString().slice(0, 7)
 }

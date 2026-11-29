@@ -1209,8 +1209,8 @@ const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
 /** Worker routes this checkout serves that prod does not yet: preview6live draws them over mock.mjs (示範資料).
  * Remove a path once the monitoring Worker that serves it is deployed (seal, ledger, serving, serving-guard and d1/overloaded
- * since monitoring ee37596f, 11/28). */
-const NOT_DEPLOYED = new Set(['/v1/data-quality/sources'])
+ * since monitoring ee37596f, 11/28; data-quality/sources since cdc173f6, 11/29). */
+const NOT_DEPLOYED = new Set([])
 /** '<tone>|<text>' cells: the tone picks the colour, the text is what the cell or tooltip shows. */
 const toneMappings = (pairs) => pairs.map(([key, color], index) => ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
 const TONE6 = toneMappings([['ok', CALM_OK], ['info', COOL.cat[1]], ['wait', C.idle], ['na', C.idle], ['warn', C.warn], ['bad', C.bad]])
@@ -1292,8 +1292,8 @@ function dataSources6(q, y) {
   const canon = JSON.stringify(CANONICAL_NAMES)
   const landed = table('FinLab 落地', q(DATA_SOURCES, { root: `$append($append(canonical.{ 'name': $lookup(${canon}, table),
       'state': ${SOURCE_TONE('status')}, 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ${MMDD('latest_date')}),
-      'rows': ${COUNT('rows_on_latest')}, 'note': $lookup(${canon}, table) & (table = 'canonical_revenue_monthly' ? '表最新月份的列數（應有 '
-        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月' : '—') & '）' : '表最新一天的列數') },
+      'rows': ${COUNT('rows_on_latest')}, 'note': $lookup(${canon}, table) & (table = 'canonical_revenue_monthly' ? '表最新公布月份的列數（應有 '
+        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' : '表最新一天的列數') },
     [{ 'name': '主題訊號', 'state': ${SOURCE_TONE('theme_signals.status')}, 'latest': ${MMDD('theme_signals.latest_date')},
       'rows': ${COUNT('theme_signals.rows_on_latest')}, 'note': '主題訊號表最新一天的列數' }]),
     gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',
@@ -1305,7 +1305,7 @@ function dataSources6(q, y) {
   columns: [S('name', '項目'), S('state', '狀態'), S('latest', '最新'), S('rows', '列數'), S('note', '說明')] }), 14, y, 10, tableUnits(7),
   { wd: { ...SOURCE_WD, 列數: 78 }, mw: { 項目: 50 }, hidden: ['說明'], details: { 項目: ['說明'] }, empty: '讀不到 FinLab 落地資料',
     desc: 'FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
-      + '月營收是最新月份的列數（每月 10 日前要有上個月，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。' })
+      + '月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。' })
   for (const panel of [sources, landed]) panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '狀態' }, properties: [
     { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
   const names6 = Object.values(SOURCE_NAMES)

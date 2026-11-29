@@ -233,7 +233,7 @@ function v6Responses({ now, today, date, weekday, head }) {
       rows: overloads },
     '/v1/data-quality/sources': (() => {
       const last = tradingDays.at(-2)
-      return { ...head(900), finlab_target_date: last, screener_target_date: last, expected_revenue_month: '2026-10',
+      return { ...head(900), finlab_target_date: last, screener_target_date: last, expected_revenue_month: '2026-11',
         rows: [
           { source: 'ptt', status: 'ok', rows: 500, latest_date: last, lag_trading_days: 0, missing_rate: null, duplicate_rate: null, dataset: 'concept_buzz', reason: null },
           { source: 'anue', status: 'off', rows: null, latest_date: null, lag_trading_days: null, missing_rate: null, duplicate_rate: null, dataset: null, reason: 'not_persisted' },
@@ -246,7 +246,7 @@ function v6Responses({ now, today, date, weekday, head }) {
         canonical: [
           { table: 'canonical_market_daily', latest_date: last, rows_on_latest: 2416, lag_trading_days: 0, status: 'ok' },
           { table: 'canonical_chip_daily', latest_date: last, rows_on_latest: 2408, lag_trading_days: 0, status: 'ok' },
-          { table: 'canonical_revenue_monthly', latest_date: '2026-10', rows_on_latest: 1983, lag_trading_days: null, status: 'ok' },
+          { table: 'canonical_revenue_monthly', latest_date: '2026-11', rows_on_latest: 2356, lag_trading_days: null, status: 'ok' },
         ],
         theme_signals: { latest_date: last, rows_on_latest: 504, lag_trading_days: 0, status: 'ok' },
         gap_fill: { run_id: `finlab-v4-daily-${last}`, generated_at: `${last}T15:00:00.000Z`, status: 'ready', dataset_count: 9, finlab_rows: 18000,

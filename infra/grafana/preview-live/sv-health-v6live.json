@@ -10388,8 +10388,8 @@
   },
   {
    "type": "table",
-   "title": "資料來源品質（示範資料）",
-   "description": "示範資料。各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。",
+   "title": "資料來源品質",
+   "description": "各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。",
    "gridPos": {
     "x": 0,
     "y": 38,
@@ -10398,7 +10398,7 @@
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
-    "uid": "grafanacloud-infinity"
+    "uid": "sv-monitoring"
    },
    "targets": [
     {
@@ -10437,10 +10437,14 @@
      "filters": [],
      "datasource": {
       "type": "yesoreyeram-infinity-datasource",
-      "uid": "grafanacloud-infinity"
+      "uid": "sv-monitoring"
      },
-     "source": "inline",
-     "data": "{\"generated_at\":\"2026-11-29T08:59:10.218Z\",\"rows_read\":0,\"queries\":0,\"cache_ttl_s\":900,\"finlab_target_date\":\"2026-11-26\",\"screener_target_date\":\"2026-11-26\",\"expected_revenue_month\":\"2026-10\",\"rows\":[{\"source\":\"ptt\",\"status\":\"ok\",\"rows\":500,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":\"concept_buzz\",\"reason\":null},{\"source\":\"anue\",\"status\":\"off\",\"rows\":null,\"latest_date\":null,\"lag_trading_days\":null,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":null,\"reason\":\"not_persisted\"},{\"source\":\"d1_news\",\"status\":\"fail\",\"rows\":null,\"latest_date\":\"2026-05-19\",\"lag_trading_days\":5,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":\"news\",\"reason\":null},{\"source\":\"finlab\",\"status\":\"ok\",\"rows\":20,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0,\"duplicate_rate\":0,\"dataset\":\"broker_flow_diversity\",\"reason\":null},{\"source\":\"official_rss\",\"status\":\"ok\",\"rows\":12,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0,\"duplicate_rate\":0,\"dataset\":\"official_event_evidence\",\"reason\":\"present\"},{\"source\":\"company_ir_rss\",\"status\":\"off\",\"rows\":0,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":1,\"duplicate_rate\":0,\"dataset\":\"company_first_party_feed\",\"reason\":\"disabled_pending_allowlist\"},{\"source\":\"gdelt_events\",\"status\":\"warn\",\"rows\":1,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0.5,\"duplicate_rate\":0,\"dataset\":\"global_event_pressure\",\"reason\":\"formal_shadow_fetch_failed\"}],\"canonical\":[{\"table\":\"canonical_market_daily\",\"latest_date\":\"2026-11-26\",\"rows_on_latest\":2416,\"lag_trading_days\":0,\"status\":\"ok\"},{\"table\":\"canonical_chip_daily\",\"latest_date\":\"2026-11-26\",\"rows_on_latest\":2408,\"lag_trading_days\":0,\"status\":\"ok\"},{\"table\":\"canonical_revenue_monthly\",\"latest_date\":\"2026-10\",\"rows_on_latest\":1983,\"lag_trading_days\":null,\"status\":\"ok\"}],\"theme_signals\":{\"latest_date\":\"2026-11-26\",\"rows_on_latest\":504,\"lag_trading_days\":0,\"status\":\"ok\"},\"gap_fill\":{\"run_id\":\"finlab-v4-daily-2026-11-26\",\"generated_at\":\"2026-11-26T15:00:00.000Z\",\"status\":\"ready\",\"dataset_count\":9,\"finlab_rows\":18000,\"gap_fill_rows\":9,\"value_conflicts\":0,\"candidates_total\":9,\"candidates\":9,\"quarantined\":0,\"diff_lanes\":9,\"diff_missing_in_stockvision\":700,\"diff_value_conflicts\":0}}"
+     "source": "url",
+     "url": "/v1/data-quality/sources",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
     }
    ],
    "transformations": [
@@ -10657,8 +10661,8 @@
   },
   {
    "type": "table",
-   "title": "FinLab 落地（示範資料）",
-   "description": "示範資料。FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；月營收是最新月份的列數（每月 10 日前要有上個月，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。",
+   "title": "FinLab 落地",
+   "description": "FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。",
    "gridPos": {
     "x": 14,
     "y": 38,
@@ -10667,7 +10671,7 @@
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
-    "uid": "grafanacloud-infinity"
+    "uid": "sv-monitoring"
    },
    "targets": [
     {
@@ -10675,7 +10679,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([$append($append(canonical.{ 'name': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table),\n      'state': (status = 'ok' ? 'ok|正常' : status = 'warn' ? 'warn|注意' : status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ($type(latest_date) = 'string' and $length(latest_date) >= 10 ? $substring(latest_date, 5, 2) & '/' & $substring(latest_date, 8, 2) : '—')),\n      'rows': ($type(rows_on_latest) = 'number' ? $formatNumber(rows_on_latest, '#,##0') : '—'), 'note': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table) & (table = 'canonical_revenue_monthly' ? '表最新月份的列數（應有 '\n        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月' : '—') & '）' : '表最新一天的列數') },\n    [{ 'name': '主題訊號', 'state': (theme_signals.status = 'ok' ? 'ok|正常' : theme_signals.status = 'warn' ? 'warn|注意' : theme_signals.status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': ($type(theme_signals.latest_date) = 'string' and $length(theme_signals.latest_date) >= 10 ? $substring(theme_signals.latest_date, 5, 2) & '/' & $substring(theme_signals.latest_date, 8, 2) : '—'),\n      'rows': ($type(theme_signals.rows_on_latest) = 'number' ? $formatNumber(theme_signals.rows_on_latest, '#,##0') : '—'), 'note': '主題訊號表最新一天的列數' }]),\n    gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',\n      'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),\n      'rows': ($type(gap_fill.candidates_total) = 'number' ? $formatNumber(gap_fill.candidates_total, '#,##0') : '—'),\n      'note': '最新一次 FinLab 回補：候選 ' & ($type(gap_fill.candidates) = 'number' ? $formatNumber(gap_fill.candidates, '#,##0') : '—') & '、隔離 ' & ($type(gap_fill.quarantined) = 'number' ? $formatNumber(gap_fill.quarantined, '#,##0') : '—')\n        & '；差異 ' & ($type(gap_fill.diff_lanes) = 'number' ? $formatNumber(gap_fill.diff_lanes, '#,##0') : '—') & ' 個 lane，StockVision 缺 ' & ($type(gap_fill.diff_missing_in_stockvision) = 'number' ? $formatNumber(gap_fill.diff_missing_in_stockvision, '#,##0') : '—') & ' 列、值衝突 '\n        & ($type(gap_fill.diff_value_conflicts) = 'number' ? $formatNumber(gap_fill.diff_value_conflicts, '#,##0') : '—') }] : [])])",
+     "root_selector": "([$append($append(canonical.{ 'name': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table),\n      'state': (status = 'ok' ? 'ok|正常' : status = 'warn' ? 'warn|注意' : status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ($type(latest_date) = 'string' and $length(latest_date) >= 10 ? $substring(latest_date, 5, 2) & '/' & $substring(latest_date, 8, 2) : '—')),\n      'rows': ($type(rows_on_latest) = 'number' ? $formatNumber(rows_on_latest, '#,##0') : '—'), 'note': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table) & (table = 'canonical_revenue_monthly' ? '表最新公布月份的列數（應有 '\n        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' : '表最新一天的列數') },\n    [{ 'name': '主題訊號', 'state': (theme_signals.status = 'ok' ? 'ok|正常' : theme_signals.status = 'warn' ? 'warn|注意' : theme_signals.status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': ($type(theme_signals.latest_date) = 'string' and $length(theme_signals.latest_date) >= 10 ? $substring(theme_signals.latest_date, 5, 2) & '/' & $substring(theme_signals.latest_date, 8, 2) : '—'),\n      'rows': ($type(theme_signals.rows_on_latest) = 'number' ? $formatNumber(theme_signals.rows_on_latest, '#,##0') : '—'), 'note': '主題訊號表最新一天的列數' }]),\n    gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',\n      'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),\n      'rows': ($type(gap_fill.candidates_total) = 'number' ? $formatNumber(gap_fill.candidates_total, '#,##0') : '—'),\n      'note': '最新一次 FinLab 回補：候選 ' & ($type(gap_fill.candidates) = 'number' ? $formatNumber(gap_fill.candidates, '#,##0') : '—') & '、隔離 ' & ($type(gap_fill.quarantined) = 'number' ? $formatNumber(gap_fill.quarantined, '#,##0') : '—')\n        & '；差異 ' & ($type(gap_fill.diff_lanes) = 'number' ? $formatNumber(gap_fill.diff_lanes, '#,##0') : '—') & ' 個 lane，StockVision 缺 ' & ($type(gap_fill.diff_missing_in_stockvision) = 'number' ? $formatNumber(gap_fill.diff_missing_in_stockvision, '#,##0') : '—') & ' 列、值衝突 '\n        & ($type(gap_fill.diff_value_conflicts) = 'number' ? $formatNumber(gap_fill.diff_value_conflicts, '#,##0') : '—') }] : [])])",
      "columns": [
       {
        "selector": "name",
@@ -10706,10 +10710,14 @@
      "filters": [],
      "datasource": {
       "type": "yesoreyeram-infinity-datasource",
-      "uid": "grafanacloud-infinity"
+      "uid": "sv-monitoring"
      },
-     "source": "inline",
-     "data": "{\"generated_at\":\"2026-11-29T08:59:10.218Z\",\"rows_read\":0,\"queries\":0,\"cache_ttl_s\":900,\"finlab_target_date\":\"2026-11-26\",\"screener_target_date\":\"2026-11-26\",\"expected_revenue_month\":\"2026-10\",\"rows\":[{\"source\":\"ptt\",\"status\":\"ok\",\"rows\":500,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":\"concept_buzz\",\"reason\":null},{\"source\":\"anue\",\"status\":\"off\",\"rows\":null,\"latest_date\":null,\"lag_trading_days\":null,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":null,\"reason\":\"not_persisted\"},{\"source\":\"d1_news\",\"status\":\"fail\",\"rows\":null,\"latest_date\":\"2026-05-19\",\"lag_trading_days\":5,\"missing_rate\":null,\"duplicate_rate\":null,\"dataset\":\"news\",\"reason\":null},{\"source\":\"finlab\",\"status\":\"ok\",\"rows\":20,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0,\"duplicate_rate\":0,\"dataset\":\"broker_flow_diversity\",\"reason\":null},{\"source\":\"official_rss\",\"status\":\"ok\",\"rows\":12,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0,\"duplicate_rate\":0,\"dataset\":\"official_event_evidence\",\"reason\":\"present\"},{\"source\":\"company_ir_rss\",\"status\":\"off\",\"rows\":0,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":1,\"duplicate_rate\":0,\"dataset\":\"company_first_party_feed\",\"reason\":\"disabled_pending_allowlist\"},{\"source\":\"gdelt_events\",\"status\":\"warn\",\"rows\":1,\"latest_date\":\"2026-11-26\",\"lag_trading_days\":0,\"missing_rate\":0.5,\"duplicate_rate\":0,\"dataset\":\"global_event_pressure\",\"reason\":\"formal_shadow_fetch_failed\"}],\"canonical\":[{\"table\":\"canonical_market_daily\",\"latest_date\":\"2026-11-26\",\"rows_on_latest\":2416,\"lag_trading_days\":0,\"status\":\"ok\"},{\"table\":\"canonical_chip_daily\",\"latest_date\":\"2026-11-26\",\"rows_on_latest\":2408,\"lag_trading_days\":0,\"status\":\"ok\"},{\"table\":\"canonical_revenue_monthly\",\"latest_date\":\"2026-10\",\"rows_on_latest\":1983,\"lag_trading_days\":null,\"status\":\"ok\"}],\"theme_signals\":{\"latest_date\":\"2026-11-26\",\"rows_on_latest\":504,\"lag_trading_days\":0,\"status\":\"ok\"},\"gap_fill\":{\"run_id\":\"finlab-v4-daily-2026-11-26\",\"generated_at\":\"2026-11-26T15:00:00.000Z\",\"status\":\"ready\",\"dataset_count\":9,\"finlab_rows\":18000,\"gap_fill_rows\":9,\"value_conflicts\":0,\"candidates_total\":9,\"candidates\":9,\"quarantined\":0,\"diff_lanes\":9,\"diff_missing_in_stockvision\":700,\"diff_value_conflicts\":0}}"
+     "source": "url",
+     "url": "/v1/data-quality/sources",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
     }
    ],
    "transformations": [

@@ -451,7 +451,7 @@ def test_serving_table_carries_a_reproducible_gate():
     assert payload["ehat_source"] == gate.EHAT_SOURCE
     # The gate's rows are the rows serving would admit: E-hat of the full-fit serving curve, the
     # function serving compares with E*, not the purged held-out estimate.
-    pool_table = serving.pool_score_table(oof, POOL, variant=source["variant"])
+    pool_table = serving.pool_score_table(oof, POOL, models=source["model_order"], variant=source["variant"])
     curve, _cv = serving.fit_hinge(pool_table)
     assert serving._extreme_vol_admission(pool_table, serving.hinge_value(curve, pool_table["score"]), oof,
                                           admission) == payload

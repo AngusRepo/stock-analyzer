@@ -10,7 +10,8 @@ import pytest
 from services import l4_opb_cutover_warm_start as warm
 from services.r33_crossfit_serving import fit_hinge, hinge_value
 from services.r33_ensemble import EVIDENCE_KEY
-from services.r33_isotonic_calibration import MODELS, pool_scores
+from services.r33_isotonic_calibration import pool_scores
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 from services.r33_rank_pool import validate_rank_pool
 from test_r33_rank_pool import IDENTITY, _book, _ensemble
 
@@ -92,7 +93,7 @@ def test_warm_rank_pool_scores_like_serving_with_the_past_only_hinge():
                                              ensemble=_ensemble(), l3_identity=IDENTITY, curve=curve,
                                              ehat_receipt={'estimator': warm.EHAT_SOURCE})
     raw = np.array([[raws[s][m] for m in MODELS] for s in symbols])
-    score, z, _ = pool_scores(raw, np.isfinite(raw), variant='mean_z')
+    score, z, _ = pool_scores(raw, np.isfinite(raw), variant='mean_z', models=MODELS)
     for i, s in enumerate(symbols):
         assert evidence[s]['score'] == pytest.approx(score[i])
         assert evidence[s]['expected_excess'] == pytest.approx(float(hinge_value(curve, score[i:i + 1])[0]))

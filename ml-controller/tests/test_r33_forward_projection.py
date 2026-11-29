@@ -35,15 +35,11 @@ def _serving_table(roster, estimator):
                                     model_order=list(roster), diagnostics={},
                                     score_quantiles=[-1.5 + 0.15 * i for i in range(21)],
                                     inputs={"estimator": HINGE_ESTIMATOR, "source_calibration_checksum": SOURCE})
-    saved = calibration.MODELS
-    calibration.MODELS = tuple(roster)   # what a cohort trained on this roster sealed
-    try:
-        blocks = calibration.pava([-1.0, -0.2, 0.3, 1.0], [-0.01, 0.0, 0.004, 0.01], [1, 1, 1, 1])
-        return calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5,
-                                         inputs={"estimator": ESTIMATOR, "source_calibration_checksum": SOURCE},
-                                         diagnostics={})
-    finally:
-        calibration.MODELS = saved
+    blocks = calibration.pava([-1.0, -0.2, 0.3, 1.0], [-0.01, 0.0, 0.004, 0.01], [1, 1, 1, 1])
+    # model_order is what a cohort trained on this roster sealed
+    return calibration.build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5, model_order=list(roster),
+                                     inputs={"estimator": ESTIMATOR, "source_calibration_checksum": SOURCE},
+                                     diagnostics={})
 
 
 def r33_context(roster=CORE4, *, signal_date=DAY, snapshot_id="r33", n=10, seed=7, holdings=(), unscored=(),
@@ -95,7 +91,7 @@ def test_r33_forward_projection_is_roster_size_invariant(monkeypatch, roster):
     frozen, identity = r33_context(roster)
     # The checkout's training roster is never read: change it and nothing moves.
     monkeypatch.setattr(alpha_model_roster, "R33_MODELS", ("GNN",))
-    monkeypatch.setattr(calibration, "MODELS", ("GNN",))
+    assert not hasattr(calibration, "MODELS")  # no module roster default left to read
     snapshot = refresh_module.project(deepcopy(frozen))
     assert snapshot["feature_schema"] == projection.FEATURE_SCHEMA
     assert snapshot["pool_contract"] == projection.POOL_CONTRACT

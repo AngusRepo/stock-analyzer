@@ -30,7 +30,7 @@ def _merged():
 
 
 def _bundle():
-    from services.r33_isotonic_calibration import MODELS
+    MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster
     from services.r33_monthly_lifecycle import BUNDLE_SCHEMA, PROMOTION_DECISION
     return {'schema_version': BUNDLE_SCHEMA, 'status': 'sealed', 'cohort_id': 'c1', 'manifest_checksum': 'f' * 64,
             'knowledge_cutoff_date': '2026-11-02', 'full_fit_signal_date_max': '2026-10-26',

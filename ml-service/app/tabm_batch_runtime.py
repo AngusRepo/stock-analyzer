@@ -43,15 +43,18 @@ def _get_bucket():
     return bucket
 
 
-def _active_tabm_entry(pool: dict | None = None) -> dict:
+def _active_tabm_entry(pool: dict | None = None, model_name: str = MODEL_NAME) -> dict:
+    """model_name: TabM, or a TabM market-conditioner challenger alias (its own pool entry)."""
     from .model_serving_contract import gcs_path_for, load_pool
 
     snapshot = pool or load_pool()
     if not snapshot:
         raise RuntimeError("model_pool.json unavailable; TabM torch runtime fails closed")
-    entry = (snapshot.get("models") or {}).get(MODEL_NAME)
+    entry = (snapshot.get("models") or {}).get(model_name)
     if not isinstance(entry, dict):
-        raise RuntimeError("TabM missing from model_pool.models")
+        raise RuntimeError(f"{model_name} missing from model_pool.models")
+    if model_name != MODEL_NAME and not str(entry.get("gcs_path") or "").strip():
+        raise RuntimeError(f"{model_name} active model_pool entry is missing gcs_path")
     status = str(entry.get("status") or "retired")
     if status not in {"active", "degraded"}:
         raise RuntimeError(f"TabM skipped by model_pool status={status}")
@@ -94,10 +97,10 @@ def _build_tabm_ranker(config: dict, metadata: dict):
         return TabM.make(n_num_features=n_features, d_out=1)
 
 
-def load_tabm_artifact(pool: dict | None = None) -> TabMArtifact:
-    """Load the active TabM torch artifact from model_pool.json."""
+def load_tabm_artifact(pool: dict | None = None, model_name: str = MODEL_NAME) -> TabMArtifact:
+    """Load the active TabM torch artifact (or a TabM challenger alias's) from model_pool.json."""
 
-    entry = _active_tabm_entry(pool)
+    entry = _active_tabm_entry(pool, model_name)
     artifact_path = str(entry["gcs_path"])
     version = str(entry["version"])
     metadata_path = str(entry.get("metadata_path") or "").strip()
@@ -142,8 +145,10 @@ def load_tabm_artifact(pool: dict | None = None) -> TabMArtifact:
         raise RuntimeError("TabM registry metadata model missing")
     if frozen_owner and not metadata_version:
         raise RuntimeError("TabM registry metadata version missing")
-    if metadata_model and metadata_model != MODEL_NAME:
+    if metadata_model and metadata_model != model_name:
         raise RuntimeError("TabM registry metadata model mismatch")
+    if model_name != MODEL_NAME and metadata_model != model_name:
+        raise RuntimeError("TabM challenger registry metadata model missing")
     if metadata_version and metadata_version != version:
         raise RuntimeError("TabM registry metadata version mismatch")
     if metadata_artifact_id and artifact_id and metadata_artifact_id != artifact_id:
@@ -160,7 +165,7 @@ def load_tabm_artifact(pool: dict | None = None) -> TabMArtifact:
         raise RuntimeError(f"TabM artifact integrity failed: {exc.report}") from exc
     metadata["serving_identity_report"] = {
         "status": "verified",
-        "model_name": MODEL_NAME,
+        "model_name": model_name,
         "version": version,
         "artifact_id": artifact_id or None,
         "artifact_path": artifact_path,

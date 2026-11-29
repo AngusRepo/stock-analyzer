@@ -11,7 +11,7 @@ from services import r33_rank_pool as rank_pool
 from services.ensemble_v2 import attach_ensemble_v2, build_formal_model_input_contract, validate_active8_ensemble_artifact
 from services.l4_distribution_runtime import run
 from services.r33_calibration_job import POOL_SOURCE
-from services.r33_isotonic_calibration import MODELS
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster
 from test_r33_l4_equal7 import DAY, IDENTITY, POOL, _ensemble, _prediction, fixture
 from test_recommendation_provenance import _payload, _screener_rec
 

@@ -123,7 +123,7 @@ def main(argv=None):
         clients['learning'] = DryRunLearning(clients['learning'])
     bucket = storage.Client().bucket(os.environ.get('GCS_BUCKET_NAME', 'stockvision-models'))
     source, oof, pool_by_date = load_bundle_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)
-    table = pool_score_table(oof, pool_by_date, variant=source['variant'])
+    table = pool_score_table(oof, pool_by_date, models=source['model_order'], variant=source['variant'])
     manifest, _ = load_verified_oof_manifest(bundle['manifest_path'], bucket=bucket, require_formal_lineage=True)
     windows = {f"w{w['window_id']}": {'train_end': str(w['train_range'][1]), 'test_start': str(w['test_range'][0]),
                                       'test_end': str(w['test_range'][1])} for w in manifest['windows']}

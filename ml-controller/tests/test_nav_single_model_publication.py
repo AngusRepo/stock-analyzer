@@ -27,9 +27,11 @@ def legacy_hotfix(monkeypatch, request):
                   'active8_ensemble_artifacts_v1', 'active8_ensemble_pointer_v1'):
         for row in tables[table]:
             db.insert(table, row)
+    # N13: a market-conditioner challenger has no frozen production row; its base family's stands in.
+    base = registry._CHALLENGER_BASE.get(model, (model, ''))[0]
     original = next(row for row in tables['model_artifact_registry']
-                    if row['model_name'] == model and row['state'] == 'production')
-    candidate = {**original, 'artifact_id': f'{model}:hotfix:manual_hotfix',
+                    if row['model_name'] == base and row['state'] == 'production')
+    candidate = {**original, 'model_name': model, 'artifact_id': f'{model}:hotfix:manual_hotfix',
         'version': 'hotfix', 'candidate_type': 'manual_hotfix', 'state': 'live_gate_passed',
         'artifact_path': 'test://LightGBM/hotfix.joblib', 'offline_gate_decision': 'STRONG_PASS',
         'live_gate_status': 'multi_evidence_passed', 'offline_evidence_json': PROMOTION_GRADE_OFFLINE_EVIDENCE,

@@ -1808,7 +1808,11 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     challenger_registrations: dict[str, dict] = {}
     artifact_registrations: dict[str, dict] = {}
     artifact_save_failures: list[str] = []
+    # A released market-conditioner challenger (app.market_conditioner_release) is its own model:
+    # registry name, metadata model_name, artifact folder and attestation all carry the alias.
+    release_alias = (market_conditioner or {}).get("alias") if market_conditioner and not walk_forward_mode else None
     for model_name, model_obj in trained_models.items():
+        registration_name = release_alias or model_name
         try:
             model_selection_evidence = {
                 "feature_pool_path": req.feature_pool_path or "universal/feature_pool.json",
@@ -1845,7 +1849,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 feature_policy_meta["feature_policy"] = feature_policy
                 model_selection_evidence["feature_release_mode"] = req.feature_release_mode
             training_config_attestation = build_model_training_config_attestation(
-                model_name,
+                registration_name,
                 req.model_dump(),
                 {
                     "estimator_params": (
@@ -1864,10 +1868,13 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             if training_config_attestation is not None:
                 feature_policy_meta["model_training_config_attestation"] = training_config_attestation
             model_extra_meta.update(feature_policy_meta)
+            if release_alias:
+                from .market_conditioner_release import artifact_conditioner_metadata
+                model_extra_meta["market_conditioner"] = artifact_conditioner_metadata(market_conditioner)
             if req.output_model_version:
                 saved_artifact = _save_universal_versioned_model(
                     bucket=bucket,
-                    model_name=model_name,
+                    model_name=registration_name,
                     model=model_obj,
                     feature_names=feature_names,
                     sample_count=fitted_rows,
@@ -1881,7 +1888,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                     ),
                 )
                 model_path = saved_artifact["artifact_path"]
-                artifact_registrations[model_name] = {
+                artifact_registrations[registration_name] = {
                     "status": "shadow_source" if walk_forward_mode else "registered",
                     "promotion_eligible": not walk_forward_mode,
                     "version": req.output_model_version,

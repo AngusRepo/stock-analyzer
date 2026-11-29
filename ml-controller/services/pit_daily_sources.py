@@ -61,10 +61,16 @@ def required_versions(state: dict, *, query, bucket_factory) -> list[str]:
     """
     manifest = (state.get("pipeline_modal_serving_context") or {}).get("serving_manifest") or {}
     from services.r33_ensemble import is_r33
-    # R33-NEW-11: under R33 the served feature models and GNN also read the prep of their own
-    # version. Shadow candidates stay TimeXer-only: a shadow's bad metadata must not stop the
-    # roster's PIT variants from being sealed (a shadow without its prep only fails itself).
-    r33_roster = {"LightGBM", "ExtraTrees", "TabM", "GNN"} if is_r33(manifest.get("active8_ensemble")) else set()
+    # R33-NEW-11: under R33 every served model that reads a daily feature prep reads the prep of its
+    # own version: the published roster (the sealed object's model_order: cross-sectional families,
+    # GNN, TimeXer, market-conditioner challengers), minus the neuralforecast families, which read
+    # sequence records only. Shadow candidates stay TimeXer-only: a shadow's bad metadata must not
+    # stop the roster's PIT variants from being sealed (a shadow without its prep only fails itself).
+    ensemble = manifest.get("active8_ensemble")
+    r33_roster = set()
+    if is_r33(ensemble):
+        from services.alpha_model_roster import NEURALFORECAST_MODELS, validate_r33_roster
+        r33_roster = set(validate_r33_roster(ensemble.get("model_order"))) - set(NEURALFORECAST_MODELS)
     paths = set()
     for section in ("models", "active8_shadow_candidates"):
         prep_models = {"TimeXer"} | (r33_roster if section == "models" else set())

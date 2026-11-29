@@ -294,7 +294,7 @@ def rebuild_and_check(bundle: dict, *, bucket, ops_query, round_trip_cost: float
     admission = admission_inputs_like(admission_of, bundle=bundle, bucket=bucket, oof=oof)
     rebuilt = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator,
                                   admission=admission)
-    table = pool_score_table(oof, pool, variant=source["variant"])
+    table = pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"])
     return rebuilt, serving_curve_sanity(rebuilt, table=table, round_trip_cost=round_trip_cost)
 
 
@@ -320,11 +320,11 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
     inputs = source["inputs"]
     cost, min_weight = inputs["round_trip_cost"], inputs["min_block_weight"]
     refit = fit_calibration(oof=oof, pool_by_date=pool_by_date, round_trip_cost=cost, variant=source["variant"],
-                            min_block_weight=min_weight,
+                            min_block_weight=min_weight, models=source["model_order"],
                             inputs={k: v for k, v in inputs.items() if k not in ("round_trip_cost", "min_block_weight")})
     if refit["payload_checksum"] != source["payload_checksum"]:
         raise ValueError("r33_crossfit_source_not_reproduced")
-    table = pool_score_table(oof, pool_by_date, variant=source["variant"])
+    table = pool_score_table(oof, pool_by_date, models=source["model_order"], variant=source["variant"])
     if estimator == HINGE_ESTIMATOR:
         curve, cv = fit_hinge(table)
         heldout, heldout_scores = hinge_heldout(table)
@@ -354,7 +354,7 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
                        crossfit_above_cost=_above_cost(table, predicted, cost),
                        serving_above_cost=_above_cost(table, serving, cost))
     return build_payload(blocks=blocks, variant=source["variant"], horizon_sessions=source["horizon_sessions"],
-                         inputs=dict(inputs, estimator=ESTIMATOR, source_calibration_checksum=source["payload_checksum"]),
+                         model_order=source["model_order"], inputs=dict(inputs, estimator=ESTIMATOR, source_calibration_checksum=source["payload_checksum"]),
                          diagnostics=diagnostics)
 
 
@@ -404,7 +404,13 @@ def load_bundle_inputs(bundle: dict, *, bucket, ops_query):
     for name, receipt in (("pool", pool_receipt), ("prices", price_receipt)):
         if _canonical(receipt) != _canonical(source["inputs"].get(name)):
             raise ValueError(f"r33_crossfit_{name}_receipt_mismatch")
-    return source, oof_frame(predictions, entry_limit_up_rows(prices)), pool
+    oof = oof_frame(predictions, entry_limit_up_rows(prices))
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    if any(name in R33_CHALLENGER_BASE for name in source.get("model_order") or ()):
+        # A challenger in S: the calibration was fit on the lifecycle's candidate frame, so read the same one.
+        from services.r33_roster_selection import candidate_oof
+        oof, _, _ = candidate_oof(manifest, bucket=bucket, family=oof)
+    return source, oof, pool
 
 
 # The gate's volatility needs closes before the first OOF date (vol_10d reads 11 closes).
@@ -491,7 +497,7 @@ def main(argv=None) -> int:
             handle.write(rebuilt)
         # B-1 sanity at the serving round trip (trading:config.fees); written for review either
         # way, exit 2 when it fails. The switch re-runs it and fails closed.
-        sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, variant=source["variant"]),
+        sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"]),
                                       round_trip_cost=cost)
         gate = serving.get("extreme_vol_admission") or {}
         print(json.dumps({"written": args.out, "payload_checksum": serving["payload_checksum"], "sanity": sanity,

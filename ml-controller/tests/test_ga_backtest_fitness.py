@@ -8,7 +8,7 @@ from services.ga_optimizer_service import GAOptimizerRequest, run_ga_optimizer, 
 
 def context(replay):
     split=split_dates([(date(2025,1,1)+timedelta(days=i)).isoformat() for i in range(120)])
-    return BacktestFitness(dataset=SimpleNamespace(trading_days=[(date(2025,1,1)+timedelta(days=i)).isoformat() for i in range(120)]), baseline={'fees':{'commission':0.001}},
+    return BacktestFitness(dataset=SimpleNamespace(trading_days=[(date(2025,1,1)+timedelta(days=i)).isoformat() for i in range(120)]), baseline={'fees':{'commission':0.001},'alphaFramework':{'riskOverlay':{'extremeVolThreshold':0.07}}},
         split=split, snapshot={'snapshot_id':'s','checksum':'x'}, replay=replay)
 
 
@@ -30,7 +30,7 @@ def test_every_generation_uses_backtest_and_elites_reuse_identical_fitness():
         score=kw['params']['alphaFramework']['riskOverlay']['highVolThreshold']*100
         return measured_fixture(kw,score)
     evaluator=context(replay)
-    result=run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=3,seed=7),evaluator=evaluator)
+    result=run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=3,seed=7,extreme_vol_threshold=0.07),evaluator=evaluator)
     history=[row['best_score'] for row in result['history']]
     assert history==sorted(history)
     assert 6<=len(calls)<18  # copied elites do not repeat the same expensive replay
@@ -42,7 +42,7 @@ def test_every_generation_uses_backtest_and_elites_reuse_identical_fitness():
 
 def test_cached_values_cannot_be_mutated_by_caller():
     evaluator=context(lambda **kw:measured_fixture(kw))
-    candidate=build_ga_candidate(None,generation=0,candidate_index=0)
+    candidate=build_ga_candidate(None,generation=0,candidate_index=0,extreme_vol_threshold=0.07)
     first=evaluator(candidate);original=first['score'];first['score']=999
     assert evaluator(candidate)['score']==original and evaluator.replays==1
 
@@ -50,7 +50,7 @@ def test_cached_values_cannot_be_mutated_by_caller():
 def test_source_errors_stop_search_without_fabricated_penalty():
     def replay(**kw):raise ValueError('backtest_corporate_source_missing:2026-06-16')
     with pytest.raises(ValueError,match='corporate_source_missing'):
-        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=3),evaluator=context(replay))
+        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=3,extreme_vol_threshold=0.07),evaluator=context(replay))
 
 
 def test_short_history_does_not_shrink_holdout_or_purge():
@@ -114,7 +114,7 @@ def test_history_preflight_blocks_incomplete_scope_without_changing_stock_univer
     monkeypatch.setattr('services.ga_backtest_fitness.preflight_corporate_tape',lambda *a,**kw:None)
     monkeypatch.setattr(backtest_engine.BacktestDataset,'load_from_snapshot_manifest',lambda **kw:dataset)
     monkeypatch.setattr(backtest_snapshot_state,'frozen_mode_b',lambda ds:None)
-    monkeypatch.setattr(trading_config_loader,'load_merged_trading_config_with_contract',lambda:SimpleNamespace(config={}))
+    monkeypatch.setattr(trading_config_loader,'load_merged_trading_config_with_contract',lambda:SimpleNamespace(config={'alphaFramework':{'riskOverlay':{'extremeVolThreshold':0.07}}}))
     monkeypatch.setattr('services.position_risk_owner.with_formal_position_risk',lambda cfg:cfg)
     import polars as pl
     dataset.market_risk=pl.DataFrame({'date':days})
@@ -133,7 +133,7 @@ def test_missing_held_evidence_aborts_population_and_preserves_exact_requirement
         raise CorporateHistoryGap(session_date='2025-02-03',blockers={'2330':['event_index_coverage_missing']})
     evaluator=context(replay)
     with pytest.raises(CorporateHistoryGap) as caught:
-        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=2),evaluator=evaluator)
+        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=2,extreme_vol_threshold=0.07),evaluator=evaluator)
     need=caught.value.requirements
     assert need['symbols']==['2330'] and need['session_date']=='2025-02-03'
     assert need['snapshot_id']=='s' and need['candidate_id']
@@ -192,7 +192,7 @@ def test_training_ranks_daily_account_nav_not_positive_trade_sharpe():
         result=measured_fixture(kw,-2.)
         result.sharpe=9.0  # Positive winning-trade statistic cannot hide account loss.
         return result
-    measured=context(replay)(build_ga_candidate(None,generation=0,candidate_index=0))
+    measured=context(replay)(build_ga_candidate(None,generation=0,candidate_index=0,extreme_vol_threshold=0.07))
     assert measured['total_return']<0 and measured['score']<0
     assert measured['trade_sharpe_diagnostic']==9.0
     assert measured['objective_metric']=='daily_nav_sharpe_zero_cash_benchmark_252'

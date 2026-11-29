@@ -2474,7 +2474,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     trading_cfg = cfg_result.config
     from services.paper_strategy_mode import single_b_policy
     single_b = single_b_policy(trading_cfg,signal_date=state['run_date'])
-    alpha_policy = trading_cfg.get("alphaFramework", {}) or trading_cfg.get("alpha_framework", {}) or {}
+    from services.alpha_framework import raw_alpha_framework
+    alpha_policy = raw_alpha_framework(trading_cfg)       # the Worker's alphaFramework ?? alpha_framework
     if trading_cfg.get('l4Distribution') is not None:
         alpha_policy = dict(alpha_policy or {})
         alpha_policy['l4Distribution'] = trading_cfg['l4Distribution']
@@ -3129,6 +3130,13 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
             alpha_selected_bucket_counts[allocation_bucket] = alpha_selected_bucket_counts.get(allocation_bucket, 0) + 1
         if (ctx.get("risk_overlay") or {}).get("skip"):
             alpha_skip_count += 1
+    from services.alpha_framework import raw_alpha_framework
+    extreme_vol_admission = extreme_vol_admission_summary(
+        final, state.get("predictions"),
+        policy=raw_alpha_framework(state.get("trading_config")))
+    logger.info(f"[Pipeline V2] extreme_vol_admission: {extreme_vol_admission}")
+    liquidity_gate = liquidity_gate_summary(final)
+    logger.info(f"[Pipeline V2] liquidity_gate: {liquidity_gate}")
 
     dispersion = state.get("prediction_dispersion") or {}
     prediction_output_models = int(dispersion.get("n_models_seen") or 0) if isinstance(dispersion, dict) else 0
@@ -3223,6 +3231,8 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         "alpha_bucket_counts": alpha_bucket_counts,
         "alpha_selected_bucket_counts": alpha_selected_bucket_counts,
         "alpha_skip_count": alpha_skip_count,
+        "extreme_vol_admission": extreme_vol_admission,
+        "liquidity_gate": liquidity_gate,
     }
     if dispersion:
         metrics["prediction_dispersion"] = {
@@ -3244,6 +3254,66 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 # Helpers
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
+
+def extreme_vol_admission_summary(rows, predictions=None, *, policy=None) -> dict:
+    """Daily extreme-vol counts under the E* gate (plan A) and the E* each serving table carried.
+
+    gate_admitted counts names whose E-hat cleared E*; admitted_not_skipped also excludes the ones
+    the overlay still skipped for low liquidity. The gates come from the predictions, so E* and
+    why it is (not) valid show on days without any extreme-vol name. A gate's status is the
+    verdict decide reaches under today's trading:config (l4_extreme_vol_admission.gate_block):
+    a sealed gate whose parameters no longer match shows invalid / params_changed, not valid."""
+    from services.l4_extreme_vol_admission import gate_block, policy_params_or_none
+    policy_params = policy_params_or_none(policy)
+    statuses: dict[str, int] = {}
+    admitted_not_skipped = 0
+    for row in rows or []:
+        overlay = (row.get("alpha_context") or {}).get("risk_overlay") or {}
+        record = overlay.get("extreme_vol_admission")
+        if not isinstance(record, dict):
+            continue
+        status = str(record.get("status"))
+        statuses[status] = statuses.get(status, 0) + 1
+        admitted_not_skipped += int(status == "admitted" and overlay.get("skip") is not True)
+    gates: dict[tuple, dict] = {}
+    for prediction in (predictions or {}).values():
+        view = prediction.get("extreme_vol_admission") if isinstance(prediction, dict) else None
+        if not isinstance(view, dict):
+            continue
+        blocked = gate_block(view, policy_params=policy_params)
+        item = {"source": "serving_calibration.extreme_vol_admission",
+                **{k: view.get(k) for k in ("ehat_floor", "calibration_checksum", "gate_checksum",
+                                            "params_checksum", "label_known_date_max")},
+                "status": "valid" if blocked is None else "invalid",
+                "reason": None if blocked is None else blocked.split(":", 1)[-1],
+                "sealed_status": view.get("status"), "sealed_reason": view.get("reason")}
+        gates.setdefault(tuple(sorted((k, str(v)) for k, v in item.items())), item)
+    extreme = sum(statuses.values())
+    return {"extreme_names": extreme, "gate_admitted": statuses.get("admitted", 0),
+            "admitted_not_skipped": admitted_not_skipped, "skipped": extreme - admitted_not_skipped,
+            "by_status": dict(sorted(statuses.items())), "gates": [gates[k] for k in sorted(gates)]}
+
+
+def liquidity_gate_summary(rows) -> dict:
+    """Daily counts of the relative liquidity ban (alpha_framework.liquidity_gate) by reason, and
+    the pool median and ratio the day was judged with (one value each unless the rows disagree)."""
+    reasons: dict[str, int] = {}
+    pools: dict[tuple, dict] = {}
+    judged = 0
+    for row in rows or []:
+        gate = ((row.get("alpha_context") or {}).get("risk_overlay") or {}).get("liquidity_gate")
+        if not isinstance(gate, dict):
+            continue
+        judged += 1
+        key = str(gate.get("reason") or gate.get("status"))
+        reasons[key] = reasons.get(key, 0) + 1
+        item = {k: gate.get(k) for k in ("schema_version", "ratio", "pool_median_lots20", "threshold_lots",
+                                         "pool_size", "pool_lots20_observed", "window_start", "window_end")}
+        pools.setdefault(tuple(sorted((k, str(v)) for k, v in item.items())), item)
+    blocked = judged - reasons.get("admitted", 0)
+    return {"judged": judged, "admitted": reasons.get("admitted", 0), "blocked": blocked,
+            "by_reason": dict(sorted(reasons.items())), "pools": [pools[k] for k in sorted(pools)]}
+
 
 def _snapshot_export_start_date(run_date: str) -> str:
     """Resolve the rolling research snapshot window from the pipeline run date."""

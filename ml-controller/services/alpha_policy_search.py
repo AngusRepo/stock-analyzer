@@ -170,14 +170,42 @@ def _rounded(value: float, digits: int = 4) -> float:
     return round(float(value), digits)
 
 
-def _build_risk_overlay_policy(outcomes: list[AlphaOutcome], min_numeric_samples: int) -> tuple[dict[str, Any], dict[str, Any]]:
+def kv_extreme_vol_threshold(trading_config: dict | None) -> float:
+    """trading:config.alphaFramework.riskOverlay.extremeVolThreshold as the overlay reads it.
+
+    Not searched (plan A, Wei 2026-11-29): the monthly calibration measures the E* gate at this
+    threshold, so a searched value would leave every sealed gate params_changed until the next
+    calibration. Searches keep highVolThreshold below it instead."""
+    from services.alpha_framework import raw_alpha_framework, raw_risk_overlay
+    from services.l4_extreme_vol_admission import params_from_policy
+    policy = raw_alpha_framework(trading_config)          # the Worker's alphaFramework ?? alpha_framework
+    overlay = raw_risk_overlay(policy)          # the Worker's riskOverlay ?? risk_overlay
+    stored = overlay.get("extremeVolThreshold")
+    if (overlay.get("extreme_vol_threshold") if stored is None else stored) is None:
+        # A search never runs on a default the stored config does not hold.
+        raise ValueError("alpha_policy_extreme_vol_threshold_missing")
+    return float(params_from_policy(policy)["extreme_vol_threshold"])     # invalid raises
+
+
+def _required_extreme_vol_threshold(value: Any) -> float:
+    # The stored value (kv_extreme_vol_threshold) is required: never the 0.07 default.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 0.50:
+        raise ValueError("alpha_policy_extreme_vol_threshold_required:" + repr(value)[:40])
+    return float(value)
+
+
+def _build_risk_overlay_policy(
+    outcomes: list[AlphaOutcome],
+    min_numeric_samples: int,
+    extreme_vol: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     default = DEFAULT_ALPHA_POLICY["risk_overlay"]
+    high_vol_max = max(0.005, min(0.30, extreme_vol - 0.005))
     overlay = {
         "volatilityExpansionRatio": default["volatility_expansion_ratio"],
         "volatilityExpansionMin3d": default["volatility_expansion_min_3d"],
-        "extremeVolThreshold": default["extreme_vol_threshold"],
-        "highVolThreshold": default["high_vol_threshold"],
-        "liquidityLowVolume": default["liquidity_low_volume"],
+        "highVolThreshold": _rounded(min(default["high_vol_threshold"], high_vol_max)),
+        # The low-liquidity buy ban (liquidityPoolMedianRatio) is pre-registered and never emitted.
         "liquidityThinVolume": default["liquidity_thin_volume"],
         "skipSizingCap": default["skip_sizing_cap"],
     }
@@ -205,14 +233,8 @@ def _build_risk_overlay_policy(outcomes: list[AlphaOutcome], min_numeric_samples
         ]
         safe_vol = _quantile(winning_vols, 0.75) or _quantile(vol_values, 0.50) or default["high_vol_threshold"]
         risk_vol = _quantile(losing_vols, 0.25) or _quantile(vol_values, 0.75) or default["high_vol_threshold"]
-        high_vol = _clamp((safe_vol + risk_vol) / 2.0, 0.005, 0.30)
-        extreme_vol = _clamp(
-            max(high_vol + 0.005, _quantile(losing_vols, 0.80) or _quantile(vol_values, 0.90) or default["extreme_vol_threshold"]),
-            high_vol + 0.005,
-            0.50,
-        )
-        overlay["highVolThreshold"] = _rounded(high_vol)
-        overlay["extremeVolThreshold"] = _rounded(extreme_vol)
+        # extremeVolThreshold stays the trading:config value (never emitted): high stays below it.
+        overlay["highVolThreshold"] = _rounded(_clamp((safe_vol + risk_vol) / 2.0, 0.005, high_vol_max))
 
     expansion_values = [outcome.expansion_ratio for outcome in outcomes if outcome.expansion_ratio is not None]
     losing_expansion = [
@@ -238,14 +260,14 @@ def _build_risk_overlay_policy(outcomes: list[AlphaOutcome], min_numeric_samples
         and (outcome.pnl_r < 0 or outcome.liquidity_level in {"low", "thin"})
     ]
     if len(volume_values) >= min_numeric_samples:
-        low_volume = max(
-            _quantile(volume_values, 0.25) or default["liquidity_low_volume"],
+        # The thin tier's floor (the illiquid quartile / risky median); no longer a ban threshold.
+        floor_volume = _clamp(max(
+            _quantile(volume_values, 0.25) or 0.0,
             _quantile(risky_volumes, 0.50) or 0.0,
-        )
+        ), 0.0, 5_000_000.0)
         liquid_volume = _quantile(volume_values, 0.75) or default["liquidity_thin_volume"]
-        thin_volume = max(low_volume, (low_volume + liquid_volume) / 2.0)
-        overlay["liquidityLowVolume"] = _rounded(_clamp(low_volume, 0.0, 5_000_000.0), 2)
-        overlay["liquidityThinVolume"] = _rounded(_clamp(thin_volume, overlay["liquidityLowVolume"], 20_000_000.0), 2)
+        thin_volume = max(floor_volume, (floor_volume + liquid_volume) / 2.0)
+        overlay["liquidityThinVolume"] = _rounded(_clamp(thin_volume, 0.0, 20_000_000.0), 2)
 
     skipped = [outcome.pnl_r for outcome in outcomes if outcome.skipped]
     if len(skipped) >= max(2, min_numeric_samples // 2):
@@ -275,6 +297,7 @@ def _build_risk_overlay_policy(outcomes: list[AlphaOutcome], min_numeric_samples
         },
         "adaptive_fields": adaptive_fields,
         "fallback_fields": fallback_fields,
+        "extreme_vol_threshold": {"owner": "trading:config", "value": extreme_vol, "searched": False},
         "default_fallback": default_camel,
     }
     return overlay, evidence
@@ -322,7 +345,9 @@ def build_alpha_policy_candidate(
     min_bucket_weight: float = 0.02,
     return_pct_per_r: float = 0.02,
     direction_correct_fallback_r: float = 0.25,
+    extreme_vol_threshold: float | None = None,
 ) -> dict[str, Any]:
+    extreme_vol = _required_extreme_vol_threshold(extreme_vol_threshold)      # trading:config's, passed by the caller
     outcomes = extract_alpha_outcomes(
         rows,
         return_pct_per_r=return_pct_per_r,
@@ -356,6 +381,7 @@ def build_alpha_policy_candidate(
     risk_overlay, risk_overlay_evidence = _build_risk_overlay_policy(
         outcomes,
         min_numeric_samples=min_bucket_samples,
+        extreme_vol=extreme_vol,
     )
     policy = {
         "riskOverlay": risk_overlay,

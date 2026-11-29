@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 
 import numpy as np
 
@@ -169,11 +169,107 @@ def warm_artifact(bundle, *, day, label_known_max):
     return {**deepcopy(bundle), 'training_label_known_max': label_known_max}
 
 
-def frozen_override(*, day, scores, pool, ensemble, l3_identity, curve, ehat_receipt):
+def redecide_extreme_vol(recommendations, *, day, evidence, calibration, alpha_policy, round_trip_cost):
+    """The frozen day's extreme-vol skips under the E* gate, as live serving decides them (plan A).
+
+    The frozen skip came from the rule in force that day; the warm day is judged by the new L3's
+    gate at the day's own signal date (alpha_framework.build_risk_overlay: skip unless admitted,
+    and always for low liquidity). That gate's OOF labels run past every warm day, so decide
+    blocks it (labels_not_before_signal) and every extreme-vol name is skipped: a gate is never
+    used on a day its labels did not precede. Returns the view attached to the predictions."""
+    from services.l4_extreme_vol_admission import decide, policy_params_or_none, serving_view
+    view = serving_view(calibration, round_trip_cost=round_trip_cost, signal_date=day)
+    params = policy_params_or_none(alpha_policy)
+    for row in recommendations:
+        overlay = (row.get('alpha_context') or {}).get('risk_overlay') if isinstance(row, dict) else None
+        if not isinstance(overlay, dict) or overlay.get('volatility_level') != 'extreme':
+            continue
+        record = decide(view, ehat=(evidence.get(row.get('symbol')) or {}).get('expected_excess'),
+                        policy_params=params)
+        overlay['extreme_vol_admission'] = record
+        overlay['skip'] = overlay.get('liquidity_level') == 'low' or record['status'] != 'admitted'
+    return view
+
+
+# Calendar days of volume read per warm day: 20 sessions plus the longest TW closure (Lunar New Year).
+WARM_LIQUIDITY_CALENDAR_DAYS = 60
+_WARM_BIND_CHUNK = 90
+
+
+def load_pool_volumes(market_query, symbols, *, day) -> list[dict]:
+    """The pool's FinLab volumes for the sessions up to the day, as payloads for build_liquidity_pool
+    (one per symbol, in order). PK (stock_id, date, source) range reads, no scan."""
+    start = (date.fromisoformat(day) - timedelta(days=WARM_LIQUIDITY_CALENDAR_DAYS)).isoformat()
+    bars: dict[str, list[dict]] = {symbol: [] for symbol in symbols}
+    ordered = list(symbols)
+    for i in range(0, len(ordered), _WARM_BIND_CHUNK):
+        chunk = ordered[i:i + _WARM_BIND_CHUNK]
+        rows = market_query(
+            "SELECT stock_id, date, volume FROM canonical_market_daily WHERE stock_id IN ("
+            + ",".join("?" * len(chunk)) + ") AND source='finlab.price' AND date>=? AND date<=? ORDER BY stock_id, date",
+            [*chunk, start, day])
+        for row in rows:
+            if str(row['stock_id']) in bars:
+                bars[str(row['stock_id'])].append({'date': str(row['date'])[:10], 'volume': row.get('volume')})
+    return [{'symbol': symbol, 'prices': bars[symbol]} for symbol in ordered]
+
+
+def redecide_liquidity(recommendations, *, day, pool_symbols, payloads, alpha_policy):
+    """The frozen day's low-liquidity skips under the relative ban, as live decides them (overlay A):
+    lots20 below liquidityPoolMedianRatio x the median of the day's scored pool (pool_symbols, the
+    frozen run's members with a warm score; payloads from load_pool_volumes). A name that was low only under the
+    retired absolute rule goes back to thin / normal on its frozen 1280-row median volume.
+    Level, penalty and flags follow alpha_framework.liquidity_tier; the rest of the frozen
+    alpha_context (score, confidence, sizing) stays the frozen day's, and L4 reads only skip."""
+    from services.alpha_framework import (LIQUIDITY_FLAGS, build_liquidity_pool, liquidity_gate, liquidity_tier,
+                                          normalize_alpha_policy)
+    overlay_policy = normalize_alpha_policy(alpha_policy)['risk_overlay']
+    tier_penalty = {'low': overlay_policy['low_liquidity_penalty'], 'thin': overlay_policy['thin_liquidity_penalty']}
+    by_symbol = {p['symbol']: p for p in payloads}
+    pool = build_liquidity_pool([by_symbol.get(s) for s in pool_symbols], signal_date=day)
+    for row in recommendations:
+        overlay = (row.get('alpha_context') or {}).get('risk_overlay') if isinstance(row, dict) else None
+        if not isinstance(overlay, dict):
+            continue
+        gate = liquidity_gate(by_symbol.get(row.get('symbol')), pool, overlay_policy['liquidity_pool_median_ratio'])
+        overlay['liquidity_gate'] = gate
+        before = overlay.get('liquidity_level')
+        median_volume = (overlay.get('liquidity_detail') or {}).get('median_volume')
+        if gate['status'] == 'admitted' and before in ('thin', 'normal') and not isinstance(median_volume, (int, float)):
+            # No frozen detail: keep its tier.
+            median_volume = 0.0 if before == 'thin' else float(overlay_policy['liquidity_thin_volume'])
+        level, penalty, flag = liquidity_tier(gate, median_volume, overlay_policy)
+        # Penalty and flags as live sets them: the frozen tier's share swapped for the new one's,
+        # the liquidity flag kept in live's place (after the volatility flags).
+        flags = list(overlay.get('flags') or [])
+        tier_flags = {f for f in LIQUIDITY_FLAGS.values() if f}
+        at = next((i for i, f in enumerate(flags) if f in tier_flags),
+                  next((i for i, f in enumerate(flags) if f in ('extended_above_fair_value', 'fragile_structure')),
+                       len(flags)))
+        flags = [f for f in flags if f not in tier_flags]
+        if flag:
+            flags.insert(min(at, len(flags)), flag)
+        overlay['flags'] = flags
+        overlay['penalty'] = round(float(overlay.get('penalty') or 0.0) - tier_penalty.get(before, 0.0) + penalty, 2)
+        overlay['liquidity_level'] = level
+        record = overlay.get('extreme_vol_admission')
+        overlay['skip'] = overlay['liquidity_level'] == 'low' or (
+            overlay.get('volatility_level') == 'extreme'
+            and not (isinstance(record, dict) and record.get('status') == 'admitted'))
+    return pool
+
+
+def frozen_override(*, day, scores, pool, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
+                    round_trip_cost=None, market_query=None):
     """runtime/recommendations of the frozen day -> the same day under the new L3.
 
     The rank pool is built against the frozen day's own holdings, and the frozen
-    plan's rank pool must come from the same L2 run (no re-screening)."""
+    plan's rank pool must come from the same L2 run (no re-screening). Extreme-vol
+    skips are re-decided under the new L3's E* gate (alpha_policy: trading:config
+    alphaFramework after the switch; round_trip_cost from its fees), and low-liquidity
+    skips under the relative ban over that L2 pool (market_query reads its volumes)."""
+    if market_query is None:
+        raise ValueError('l4_opb_warm_start_liquidity_volumes_unavailable')
     def apply(runtime, recommendations):
         holdings = [h['symbol'] for h in runtime['account']['holdings']]
         snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=pool, holdings=holdings, ensemble=ensemble,
@@ -190,13 +286,25 @@ def frozen_override(*, day, scores, pool, ensemble, l3_identity, curve, ehat_rec
             predictions[symbol] = body
         for symbol in set(evidence) - set(predictions):
             predictions[symbol] = {EVIDENCE_KEY: deepcopy(evidence[symbol])}
+        # The scored pool, as live forms it (alpha_framework.liquidity_pool_member).
+        from services.alpha_framework import liquidity_pool_member
+        pool_symbols = [s for s in pool[0] if liquidity_pool_member(evidence.get(s))]
+        symbols = sorted(set(pool_symbols) | {r.get('symbol') for r in recommendations if isinstance(r, dict)} - {None})
+        redecide_liquidity(recommendations, day=day, pool_symbols=pool_symbols,
+                           payloads=load_pool_volumes(market_query, symbols, day=day), alpha_policy=alpha_policy)
+        view = redecide_extreme_vol(recommendations, day=day, evidence=evidence,
+                                    calibration=ensemble['serving_calibration'], alpha_policy=alpha_policy,
+                                    round_trip_cost=round_trip_cost)
+        for body in predictions.values():
+            body['extreme_vol_admission'] = deepcopy(view)
         validate_rank_pool(snapshot, predictions)
         return {**runtime, 'l3_identity': dict(l3_identity), 'r33_rank_pool': snapshot,
                 'predictions': predictions}, recommendations
     return apply
 
 
-def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, pool, ensemble, clients, run=None):
+def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, pool, ensemble, clients, run=None,
+                    alpha_policy=None, round_trip_cost=None):
     """One pre-cutover day under the new context (row_kind cutover_warm_start)."""
     from services.l4_opb_arm_replay import replay_day_v3
     from services.l4_opb_selection import HORIZON_SESSIONS, ROW_CUTOVER_WARM_START, market_proxy
@@ -214,7 +322,9 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
                                          and r['model_name'] in models}), day, table)
     curve, receipt = past_only_curve(table, day)
     override = frozen_override(day=day, scores=fold_scores(oof_rows, day, windows, models),
-                               pool=pool, ensemble=ensemble, l3_identity=identity, curve=curve, ehat_receipt=receipt)
+                               pool=pool, ensemble=ensemble, l3_identity=identity, curve=curve, ehat_receipt=receipt,
+                               alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
+                               market_query=clients['market'].query)
     return replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
                          learning=clients['learning'], market=clients['market'], run=run,
                          row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',

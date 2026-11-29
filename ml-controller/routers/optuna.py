@@ -41,7 +41,7 @@ MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 from services.alpha_quality_policy import alpha_quality_policy
-from services.alpha_policy_search import build_alpha_policy_candidate, load_alpha_outcome_rows
+from services.alpha_policy_search import build_alpha_policy_candidate, kv_extreme_vol_threshold, load_alpha_outcome_rows
 from services.ga_optimizer_service import (
     GAOptimizerRequest,
     mark_ga_candidate_validation_unavailable,
@@ -923,6 +923,8 @@ def run_alpha_framework(req: AlphaFrameworkOptunaReq = Body(default=AlphaFramewo
     result = build_alpha_policy_candidate(
         rows,
         **policy.to_builder_kwargs(),
+        # Plan A: extremeVolThreshold is trading:config's (monthly E* calibration), never searched.
+        extreme_vol_threshold=kv_extreme_vol_threshold(cfg_result.config),
     )
     contract = _contract_meta(
         source="alpha_framework",
@@ -1028,6 +1030,7 @@ def run_ga_optimizer(req: GAOptimizerReq = Body(default=GAOptimizerReq())):
                 elite_count=req.elite_count,
                 seed=req.seed,
                 top_k=req.top_k,
+                extreme_vol_threshold=kv_extreme_vol_threshold(search_context.baseline),
             ), evaluator=search_context,
         )
     except Exception as exc:

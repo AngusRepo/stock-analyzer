@@ -104,7 +104,12 @@ def main(argv=None):
 
     packet = json.loads(Path(args.switch_packet).read_text())
     bundle = json.loads(Path(args.bundle).read_text())
-    live = json.loads(packet['writes']['kv-config']['after'])['l4Distribution']
+    after = json.loads(packet['writes']['kv-config']['after'])
+    live = after['l4Distribution']
+    from services.alpha_framework import raw_alpha_framework
+    from services.r33_ensemble import round_trip_cost
+    # Extreme-vol skips are re-decided under the new L3's E* gate with the switched config.
+    admission = dict(alpha_policy=raw_alpha_framework(after), round_trip_cost=round_trip_cost(after['fees']))
     ensemble = packet['ensemble']
     if not is_v3(live):
         raise SystemExit('policy after the switch is not OPB v3')
@@ -144,7 +149,8 @@ def main(argv=None):
             pool = load_serving_pool(clients['ops'].query, signal_date=day,
                                      screener_run_id=_frozen_screener_run(clients, plan_row))
             report[day] = replay_warm_day(live=live, day=day, cutover_business_date=business_date, oof_rows=oof_rows,
-                                          windows=windows, table=table, pool=pool, ensemble=ensemble, clients=clients)
+                                          windows=windows, table=table, pool=pool, ensemble=ensemble, clients=clients,
+                                          **admission)
         except Exception as exc:  # report every day; never guess
             report[day] = {'status': 'failed', 'error': f'{type(exc).__name__}:{str(exc)[:200]}'}
         if report[day].get('status') == 'materialized':

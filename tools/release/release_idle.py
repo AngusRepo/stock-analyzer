@@ -21,7 +21,7 @@ import sys
 
 import httpx
 
-from release_guard import BASE, access_token, compare, inventory
+from release_guard import BASE, access_token, compare, inventory, read_json
 
 # Answering the guard's own provenance read is not work in flight.
 READ_ONLY_FUNCTIONS = {'deployment_provenance'}
@@ -45,9 +45,7 @@ def running_executions(job_resources: list[str]) -> dict:
         def executions(resource):
             found, params = [], {'pageSize': 100}
             for _ in range(100):
-                response = client.get(BASE + '/' + resource + '/executions', params=params)
-                response.raise_for_status()
-                data = response.json()
+                data = read_json(client, BASE + '/' + resource + '/executions', params)
                 found.extend(e['name'] for e in data.get('executions', []) if not e.get('completionTime'))
                 if not data.get('nextPageToken'):
                     return resource, found

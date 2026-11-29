@@ -20,7 +20,7 @@ const first = async (db: D1Database, sql: string, ...binds: unknown[]): Promise<
  * count is reused while the dates and MAX(rowid) are unchanged. The TTL bounds what a delete could hide. */
 export const COUNT_MEMO_TTL_S = 6 * 3600
 
-async function unlessInserted<T>(db: D1Database, memo: Memo | undefined, table: string, dates: Array<string | null>, count: () => Promise<T>): Promise<T> {
+export async function unlessInserted<T>(db: D1Database, memo: Memo | undefined, table: string, dates: Array<string | null>, count: () => Promise<T>): Promise<T> {
   if (!memo) return count()
   const mark = (await first(db, `SELECT MAX(rowid) AS mark FROM ${table}`)).mark
   return memoized(memo, `count|${table}|${dates.join('|')}|${mark}`, COUNT_MEMO_TTL_S, count)

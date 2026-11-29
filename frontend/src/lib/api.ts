@@ -17,6 +17,7 @@ export const stocksApi = {
   remove:      (id: number) => del<any>(`/stocks/${id}`),
   refresh:     (id: number) => post<any>(`/stocks/${id}/refresh`),
   prices:      (id: number, days = 365) => get<any[]>(`/stocks/${id}/prices?days=${days}`),
+  dailyBars:   (symbols: string[], limit = 20) => get<{ since: string; bars: Record<string, Array<{ date: string; open: number; high: number; low: number; close: number }>> }>(`/stocks/daily-bars?symbols=${encodeURIComponent(symbols.join(','))}&limit=${limit}`),
   indicators:  (id: number, days = 365) => get<any[]>(`/stocks/${id}/indicators?days=${days}`),
   financials:  (id: number, limit = 12, asOf?: string) => {
     const params = new URLSearchParams({ limit: String(limit) })
@@ -333,6 +334,8 @@ export type SchedulerJob = {
   durationConcern?: 'expected_short' | 'suspicious_short' | null
   durationConcernReason?: string
   lastError?: string
+  /** FE-SUMMARY-KV-LABELS：Worker 依 job 把 lastError 解析成的中文句；認不得時沒有此欄。 */
+  lastErrorZh?: string
   runId?: string | null
   attemptId?: string | null
   attemptCount?: number | null
@@ -343,6 +346,8 @@ export type SchedulerJob = {
   history7d: SchedulerHistoryCell[]
   rate7d: string
   summary: string
+  /** FE-SUMMARY-KV-LABELS：Worker 依 job 把 summary 解析成的中文句；畫面優先顯示，沒有才退回 humanJobSummary(summary)。 */
+  summaryZh?: string
   details?: string[]
   accounting: {
     schedulerJobId: string | null
@@ -379,6 +384,7 @@ export type SchedulerJob = {
     requiredBeforeDisable: string[]
     operatorRisk: 'low' | 'medium' | 'high'
     recommendation: string
+    suggestionZh?: string
   } | null
 }
 
@@ -1930,10 +1936,16 @@ export type Active8ServingBundleReadModel = {
   promoted_at?: string | null
   selected_models: string[]
   model_order?: string[]
-  adoption_basis?: 'committed_paired_nav'
+  adoption_basis?: 'committed_paired_nav' | 'paper_experiment_unproven'
   nav_decision_checksum?: string
   qualifications?: EnsembleQualifications
   base_artifacts: Record<string, {
+    artifact_id?: string | null
+    version?: string | null
+    checksum?: string | null
+  }>
+  /** Paper admission: every observation model the controller serves (superset of selected_models). */
+  serving_artifacts?: Record<string, {
     artifact_id?: string | null
     version?: string | null
     checksum?: string | null
@@ -2025,8 +2037,70 @@ export type ModelPoolWorkbenchResponse = {
   overview: ModelPoolOverview | null
 }
 
+/** Which verified controller observation a workbench half came from (Worker snapshot cache). */
+// /api/paper/gate-calibration: one outcome per pending_buy check plus paper_orders buys over the
+// Taiwan trading-date window; total_events = filled + deferred + blocked + skipped.
+export type PaperGateCalibrationRow = {
+  outcome: 'deferred' | 'blocked' | 'skipped'
+  event_type: 'pending_buy'
+  status: string
+  reason: string
+  source: string | null
+  count: number
+  last_seen: string | null
+}
+
+export type PaperGateCalibrationResponse = {
+  status: 'success'
+  days: number
+  window_start: string
+  window_end: string
+  denominator_definition: string
+  total_events: number
+  filled_events: number
+  deferred_events: number
+  blocked_events: number
+  skipped_events: number
+  /** Subset of skipped_events. */
+  cancelled_events: number
+  rows: PaperGateCalibrationRow[]
+}
+
+export type ModelPoolWorkbenchSnapshotMeta = {
+  id: string
+  captured_at: string
+  age_seconds: number
+  cache: 'kv' | 'memory' | 'miss' | 'refresh'
+  stale: boolean
+  fresh_seconds: number
+  section_bytes: Record<string, number>
+  degraded?: 'overview_unavailable'
+}
+
+export type ModelPoolWorkbenchSummaryResponse = {
+  status: string
+  /** Absent from a pre-split Worker, which answers view=summary with the full payload. */
+  snapshot?: ModelPoolWorkbenchSnapshotMeta
+  lineage: ModelPoolLineage
+  champion_pointers: ModelChampionPointersResponse
+  overview: ModelPoolOverview | null
+  selection?: ModelArtifactSelectionResponse
+  promotion_queue?: ModelArtifactPromotionQueueResponse
+}
+
+export type ModelPoolWorkbenchEvidenceResponse = {
+  status: string
+  snapshot: ModelPoolWorkbenchSnapshotMeta
+  selection: ModelArtifactSelectionResponse
+  promotion_queue: ModelArtifactPromotionQueueResponse
+}
+
 export const modelPoolApi = {
   workbench: () => get<ModelPoolWorkbenchResponse>('/model-pool/workbench'),
+  workbenchSummary: (fresh = false) => get<ModelPoolWorkbenchSummaryResponse>(`/model-pool/workbench?view=summary${fresh ? '&fresh=1' : ''}`),
+  /** Background refresh of a stale snapshot; the Worker may answer with a newer one or a peer observation. */
+  workbenchRevalidate: (staleSnapshotId: string) => get<ModelPoolWorkbenchSummaryResponse>(`/model-pool/workbench?view=summary&revalidate=${encodeURIComponent(staleSnapshotId)}`),
+  workbenchEvidence: (snapshotId: string) => get<ModelPoolWorkbenchEvidenceResponse>(`/model-pool/workbench?view=evidence&snapshot=${encodeURIComponent(snapshotId)}`),
   overview: () => get<ModelPoolOverview>('/model-pool/overview'),
   status: () => get<any>('/model-pool/status'),
   lineage: () => get<ModelPoolLineage>('/model-pool/lineage'),
@@ -2084,7 +2158,7 @@ export const paperApi = {
   riskAudit:       (date?: string, options?: ApiRequestOptions) => get<any>(`/paper/quadrant-filter${date ? `?date=${date}` : ''}`, options),
   displayQuotes: (symbols: string[], options?: ApiRequestOptions) => get<any>('/paper/display-quotes?symbols=' + encodeURIComponent(symbols.join(',')), options),
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
-  gateCalibration: (days = 7) => get<any>(`/paper/gate-calibration?days=${days}`),
+  gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
 }
 
 export const adaptiveApi = {

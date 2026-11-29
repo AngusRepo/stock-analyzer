@@ -26,6 +26,7 @@ case "$suite" in
     mapfile -t files < <({ ls src/lib/*.test.ts | grep -vE 'strategyDiscovery(LocalE2E|RealModelE2E)\.test\.ts$'; ls src/monitoring/*.test.ts src/monitoring/judgment/*.test.ts; ls ../tools/*.test.ts 2>/dev/null || true; } | sort)
     node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
+      --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail.txt" \
       "${files[@]}" || true
     [ -f "$RUNNER_TEMP/node-fail.txt" ] && sort -u "$RUNNER_TEMP/node-fail.txt" >> "$out" || fail "worker: test runner produced no report"
@@ -63,6 +64,7 @@ case "$suite" in
       NAV_TEST_PYTHON="$(command -v python)" PYTHONPATH="$(cd .. && pwd):$(cd ../ml-controller && pwd)" \
         node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
         --test-reporter=dot --test-reporter-destination=stdout \
+        --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
         --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-py-fail.txt" \
         "${pyfiles[@]}" || true
       [ -f "$RUNNER_TEMP/node-py-fail.txt" ] && sed 's/^worker: /controller worker-python: /' "$RUNNER_TEMP/node-py-fail.txt" | sort -u >> "$out" \
@@ -78,6 +80,7 @@ case "$suite" in
     mapfile -t files < <(ls src/lib/*.test.ts | sort)
     NODE_FAILURE_SUITE=frontend node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
+      --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail-frontend.txt" \
       "${files[@]}" || true
     [ -f "$RUNNER_TEMP/node-fail-frontend.txt" ] && sort -u "$RUNNER_TEMP/node-fail-frontend.txt" >> "$out" || fail "frontend: test runner produced no report"

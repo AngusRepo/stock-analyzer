@@ -29,6 +29,11 @@ assert(page.includes('AdaptiveMetaPanel'), 'ObservabilityPage should keep adapti
 assert(page.includes("event.domain === 'ml_threshold_policy'"), 'OBS adaptive/meta panel must consume ml_threshold_policy events')
 assert(page.includes('Operational Drilldown'), 'ObservabilityPage should keep actionable operations evidence')
 assert(page.includes('Loading OBS evidence'), 'OBS should keep its loading transition')
+// 11/28 Wei：不得整頁等最慢的 API；各區塊只等自己的 query。
+assert(!page.includes('initialLoading'), 'OBS must not gate the whole page on every query')
+assert(!/absolute inset-0 z-20/.test(page), 'OBS must not cover the page with a loading mask')
+assert(page.includes('scheduler.isLoading ? ('), 'execution chain waits only for scheduler')
+assert(page.includes('observability.isLoading ? ('), 'adaptive evidence waits only for model events')
 
 assert(fs.existsSync(chainPath) && fs.existsSync(chainCssPath), 'OBS execution chain component and isolated CSS should exist')
 assert(page.includes('ExecutionChainPanel'), 'OBS should render the formal execution chain')
@@ -83,7 +88,7 @@ assert(fs.existsSync(standalonePath) && fs.existsSync(standaloneCssPath), 'stand
 assert(chain.includes('StandaloneJobRegistry') && chain.includes('MAPPED_JOB_IDS'), 'execution chain must account for jobs outside visual topology')
 // 9a2001cb excludes PAUSED / manual-only disable candidates from the registry; mapped count no longer derives from the filter.
 assert(standalone.includes('.filter((job) => !mappedJobIds.has(job.id) && !isRetiredRegistryJob(job))') && standalone.includes("job.accounting?.desiredState === 'PAUSED'") && standalone.includes('const mappedCount = jobs.filter(job => mappedJobIds.has(job.id)).length'), 'every unmapped, non-retired API job must enter the runtime registry')
-assert(standalone.includes('Standalone root') && standalone.includes('Unmapped dependency') && standalone.includes('Dependency reviewed') && standalone.includes('Internal logical ticket'), 'registry must distinguish reviewed, standalone, unmapped, and internal task accounting')
+assert(standalone.includes("label: '獨立根工作'") && standalone.includes("label: '相依未對應'") && standalone.includes("label: '相依已審查'") && standalone.includes("label: '內部邏輯票據'"), 'registry must distinguish reviewed, standalone, unmapped, and internal task accounting')
 assert(standalone.includes('logical accounted') && standalone.includes('ticket contract') && standalone.includes('observed') && standalone.includes('terminal'), 'registry must expose 52/52 logical accounting and contract/observed/terminal ticket coverage')
 assert(standalone.includes("job.accounting?.physicalRoot") && standalone.includes("ticketLabel(job.ticket)"), 'registry cards must identify physical roots and runtime ticket presence')
 assert(standalone.includes('function ticketLabel') && standalone.includes("ticket?.missing ? 'missing' : 'not required'"), 'registry must distinguish a required missing ticket from a manual task that does not require one')

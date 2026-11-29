@@ -724,3 +724,104 @@ def test_state_seal_refusal_is_409(monkeypatch):
     assert caught.value.status_code == 409
     monkeypatch.setattr(m, 'read_seal', lambda day, run_id: None)
     assert asyncio.run(ns['premarket_state'](object(), date='2026-09-11', run_id='r'))['status'] == 'waiting'
+
+
+def _calendar_case(monkeypatch, run_date, trade_date, **extra):
+    """A sealed L3 receipt and an 08:00 TW context for trade_date, with the clock at capture."""
+    monkeypatch.setenv('GCS_BUCKET_NAME','local-fixture')
+    now=datetime.fromisoformat(trade_date+'T00:00:00+00:00')
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None):return now
+    monkeypatch.setattr(m,'datetime',Clock)
+    s=Storage()
+    state={'run_date':run_date,'producer_run_id':'root','payloads':[{'symbol':'2330'}],
+        'predictions':{'2330':{'score':.5}},'metrics':{},'premarket_baseline':{
+          'signal_date':run_date,'available_at':run_date+'T14:00:00+00:00','sources':[]}}
+    receipt=m.seal_l3(state,client=s)
+    context={'trade_date':trade_date,'cutoff':trade_date+'T00:00:00+00:00',**extra}
+    context['checksum']=m.worker_digest(context)
+    return s,receipt,context
+
+
+def _written(storage):
+    return {path for path,blob in storage.blobs.items() if blob.raw is not None}
+
+
+def test_non_trading_day_resume_writes_no_claim(monkeypatch):
+    # Sunday 2026-11-29: a direct /premarket-resume call must not freeze the Friday seal.
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-29')
+    sealed=_written(s);j=Jobs()
+    with pytest.raises(ValueError,match='^premarket_non_trading_day$'):m.dispatch(r,c,jobs_client=j,client=s)
+    assert _written(s)==sealed and j.calls==[]
+    p=m.prefix(r['run_date'],r['run_id'])
+    assert not s.blob(p+'/morning-input.json').exists() and not s.blob(p+'/dispatch.json').exists()
+
+
+def test_weekday_holiday_is_not_a_trading_day(monkeypatch,tw_holiday_calendar):
+    tw_holiday_calendar.holidays['2026-12-01']='fixture closure'
+    s,r,c=_calendar_case(monkeypatch,'2026-11-30','2026-12-01')
+    with pytest.raises(ValueError,match='^premarket_non_trading_day$'):m.dispatch(r,c,jobs_client=Jobs(),client=s)
+    assert not s.blob(m.prefix(r['run_date'],r['run_id'])+'/morning-input.json').exists()
+    tw_holiday_calendar.holidays['2026-12-01']=''  # an empty value is not a closure (Worker truthiness)
+    m.validate_context(r,c)
+
+
+def test_friday_seal_resumes_on_monday(monkeypatch):
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-30')
+    j=Jobs();assert m.dispatch(r,c,jobs_client=j,client=s)['status']=='dispatched' and len(j.calls)==1
+
+
+def test_friday_seal_skips_monday_holiday(monkeypatch,tw_holiday_calendar):
+    tw_holiday_calendar.holidays['2026-11-30']='fixture closure'
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-12-01')
+    j=Jobs();assert m.dispatch(r,c,jobs_client=j,client=s)['status']=='dispatched'
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-30')
+    with pytest.raises(ValueError,match='^premarket_non_trading_day$'):m.dispatch(r,c,jobs_client=Jobs(),client=s)
+
+
+@pytest.mark.parametrize('run_date,trade_date',[('2026-11-26','2026-11-30'),('2026-11-25','2026-11-27')])
+def test_seal_older_than_previous_trading_day_is_rejected(monkeypatch,run_date,trade_date):
+    s,r,c=_calendar_case(monkeypatch,run_date,trade_date);sealed=_written(s)
+    with pytest.raises(ValueError,match='^premarket_signal_date_invalid$'):m.dispatch(r,c,jobs_client=Jobs(),client=s)
+    assert _written(s)==sealed
+
+
+def test_calendar_kv_transport_failure_fails_closed(monkeypatch,tw_holiday_calendar):
+    from services import kv_client,tw_trading_calendar
+    monkeypatch.setattr(tw_trading_calendar,'strict_kv_holiday',tw_holiday_calendar.real)
+    def remote(key,timeout=30.0,*,strict=False):
+        # kv_client's non-strict mode turns a transport error into "missing".
+        if strict:raise RuntimeError('kv_read_transport_failed')
+        return None
+    monkeypatch.setattr(kv_client,'_get_remote',remote)
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-30');sealed=_written(s)
+    with pytest.raises(RuntimeError,match='kv_read_transport_failed'):m.dispatch(r,c,jobs_client=Jobs(),client=s)
+    assert _written(s)==sealed
+
+
+def test_existing_non_trading_day_input_cannot_resume(monkeypatch):
+    # A morning input frozen before this check existed still cannot run L4.
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-29')
+    p=m.prefix(r['run_date'],r['run_id']);s.blob(p+'/morning-input.json').upload_from_string(m.json_bytes({'receipt':r,'context':c}))
+    ran=[]
+    async def l4(state):ran.append(state);return {}
+    with pytest.raises(ValueError,match='^premarket_non_trading_day$'):
+        asyncio.run(m.resume(f'gs://{s.name}/{p}/morning-input.json',nodes=[l4],merge=lambda st,up:st.update(up),client=s))
+    assert ran==[] and not s.blob(p+'/phases/l4.claim.json').exists()
+
+
+def test_resume_reads_each_calendar_key_once(monkeypatch):
+    from services import tw_trading_calendar
+    s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-30',us={},news={})
+    j=Jobs();m.dispatch(r,c,jobs_client=j,client=s)
+    # The information delta has its own tests; this one counts calendar reads only.
+    monkeypatch.setattr(m,'build_information_delta',lambda **_:{});monkeypatch.setattr(m,'source_records',lambda *a,**k:[])
+    monkeypatch.setattr(m,'taifex_night_max_age',lambda *a:0)
+    reads=[];fake=tw_trading_calendar.strict_kv_holiday
+    monkeypatch.setattr(tw_trading_calendar,'strict_kv_holiday',lambda key:reads.append(key) or fake(key))
+    async def a(state):return {}
+    async def b(state):return {}
+    asyncio.run(m.resume(j.calls[0]['env_overrides']['PIPELINE_PREMARKET_INPUT_GCS_URI'],
+        nodes=[a,b],merge=lambda st,up:st.update(up),client=s))
+    assert sorted(reads)==['holiday:2026-11-27','holiday:2026-11-30']

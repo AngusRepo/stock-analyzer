@@ -1300,12 +1300,13 @@ function dataSources6(q, y) {
       'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),
       'rows': ${COUNT('gap_fill.candidates_total')},
       'note': '最新一次 FinLab 回補：候選 ' & ${COUNT('gap_fill.candidates')} & '、隔離 ' & ${COUNT('gap_fill.quarantined')}
-        & '；差異 ' & ${COUNT('gap_fill.diff_lanes')} & ' 個 lane，StockVision 缺 ' & ${COUNT('gap_fill.diff_missing_in_stockvision')} & ' 列、值衝突 '
-        & ${COUNT('gap_fill.diff_value_conflicts')} }] : [])`,
+        & '；比對 ' & $formatNumber(gap_fill.diff_lanes - ($type(gap_fill.diff_unobserved_lanes) = 'number' ? gap_fill.diff_unobserved_lanes : 0), '#,##0')
+        & ' 個資料集，StockVision 缺 ' & ${COUNT('gap_fill.diff_missing_in_stockvision')} & ' 列、值衝突 ' & ${COUNT('gap_fill.diff_value_conflicts')}
+        & (gap_fill.diff_unobserved_lanes > 0 ? '；另 ' & ${COUNT('gap_fill.diff_unobserved_lanes')} & ' 個資料集沒有 StockVision 對照表，未比對' : '') }] : [])`,
   columns: [S('name', '項目'), S('state', '狀態'), S('latest', '最新'), S('rows', '列數'), S('note', '說明')] }), 14, y, 10, tableUnits(7),
   { wd: { ...SOURCE_WD, 列數: 78 }, mw: { 項目: 50 }, hidden: ['說明'], details: { 項目: ['說明'] }, empty: '讀不到 FinLab 落地資料',
     desc: 'FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
-      + '月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。' })
+      + '月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀），StockVision 缺幾列是回補寫完 D1 之後才數的；沒有對照表的資料集不算缺。點項目名稱看說明。列數只在有新寫入時重算。' })
   for (const panel of [sources, landed]) panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '狀態' }, properties: [
     { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
   const names6 = Object.values(SOURCE_NAMES)

@@ -167,14 +167,17 @@ async function gapFill(env: MonitoringEnv) {
     first(db, `SELECT COUNT(*) AS total, SUM(CASE WHEN decision = 'candidate' THEN 1 ELSE 0 END) AS candidates,
                       SUM(CASE WHEN decision = 'quarantine' THEN 1 ELSE 0 END) AS quarantined
                  FROM gap_fill_candidates WHERE run_id = ?`, run.run_id),
-    first(db, `SELECT COUNT(*) AS lanes, SUM(missing_in_stockvision) AS missing_in_stockvision, SUM(value_conflicts) AS value_conflicts
+    // summary.stockvision_observed=false: the lane has no StockVision counterpart (trading_restrictions,
+    // fundamental_factor_diversity) or its count was not read, so its zeros are not a comparison. Older rows lack the flag.
+    first(db, `SELECT COUNT(*) AS lanes, SUM(missing_in_stockvision) AS missing_in_stockvision, SUM(value_conflicts) AS value_conflicts,
+                      SUM(CASE WHEN json_extract(report_json, '$.summary.stockvision_observed') = 0 THEN 1 ELSE 0 END) AS unobserved
                  FROM source_diff_report WHERE run_id = ?`, run.run_id),
   ])
   return {
     run_id: String(run.run_id), generated_at: (run.generated_at as string | null) ?? null, status: (run.status as string | null) ?? null,
     dataset_count: num(run.dataset_count), finlab_rows: num(run.finlab_rows), gap_fill_rows: num(run.gap_fill_rows), value_conflicts: num(run.value_conflicts),
     candidates_total: Number(candidates.total ?? 0), candidates: Number(candidates.candidates ?? 0), quarantined: Number(candidates.quarantined ?? 0),
-    diff_lanes: Number(diff.lanes ?? 0), diff_missing_in_stockvision: num(diff.missing_in_stockvision), diff_value_conflicts: num(diff.value_conflicts),
+    diff_lanes: Number(diff.lanes ?? 0), diff_unobserved_lanes: Number(diff.unobserved ?? 0), diff_missing_in_stockvision: num(diff.missing_in_stockvision), diff_value_conflicts: num(diff.value_conflicts),
   }
 }
 

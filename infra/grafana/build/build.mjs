@@ -982,13 +982,13 @@ const JOB_DAY_MAPPINGS = [['ok', C.ok], ['fail', C.bad]].map(([key, color], inde
   ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
 /** OPB arms in the bubble chart, one query (frame) each so each keeps its colour. */
 const ARMS = Object.keys(ARM_COLORS).filter((arm) => arm !== 'arm_inert')
-/** A model's OOS IC against its own gate thresholds (ml-controller offline gate: FAIL at or below min_oos_ic_mean,
- * WEAK_PASS below weak_oos_ic_mean), as '<tier>|<IC to 3 places>'. Thresholds are read per row, never assumed. */
-const IC_CELL = `($ic := oos_ic; $lo := min_oos_ic_mean; $weak := weak_oos_ic_mean;
-  $tier := $type($ic) != 'number' ? '' : $type($lo) = 'number' and $type($weak) = 'number' ? ($ic <= $lo ? 'bad' : $ic < $weak ? 'warn' : 'ok') : 'none';
-  $tier ? $tier & '|' & $string($round($ic, 3)) : null)`
-const IC_TIER_MAPPINGS = [['ok', C.ok], ['warn', C.warn], ['bad', C.bad], ['none', C.idle]].map(([key, color], index) =>
-  ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
+/** OOS IC as a reference number (Wei 11/29: the monthly selection exam is the only performance gate; the registry's
+ * OOS IC and CPCV stay as reference, so they are not coloured against the old thresholds). */
+const IC_REF = `($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null)`
+const IC_REF_HEADER = 'IC'
+/** The IC cell in a muted grey: a number to read, not a status (no gate colour). */
+const IC_GREY = { matcher: { id: 'byName', options: IC_REF_HEADER }, properties: [
+  { id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'color', value: { mode: 'fixed', fixedColor: C.sub } }] }
 const CLOCK_NAMES = JSON.stringify({ shadow_a: 'Shadow A', rfs_allocator: 'RFS allocator', execution_parity: 'Execution parity' })
 /** v5 ④ words for internal names (Wei 11/26: no ids on the page). Gauge labels fit a 375 px phone (a third of it each). */
 const CLOCK_SHORT = JSON.stringify({ shadow_a: '影子 A', rfs_allocator: 'RFS 配置', execution_parity: '執行一致' })
@@ -1007,6 +1007,9 @@ const KV_NAMES = JSON.stringify({ 'trading:config': '交易基準設定', 'tradi
 /** model_artifact_registry states in words (as 最近一次月訓結果 shows them). */
 const REGISTRY_WORDS = JSON.stringify({ production: '上線', approved: '已核准', archived: '已封存', shadowing: '影子中', approval_required: '待核准',
   rejected: '被拒', offline_failed: '離線未過', registration_failed: '註冊失敗' })
+/** What 閘門 and IC mean since the monthly selection exam became the only performance gate (Wei 11/29). */
+const GATE_MEANING = '閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。'
+  + 'IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。'
 /** The offline gates a model can fail (model_artifact_registry.py evaluate_offline_gate); another name reads 其他閘門. */
 const GATE_WORDS = JSON.stringify({ artifact_registration_failed: '註冊失敗', model_cpcv_failed: 'CPCV 未過', oos_ic_below_policy_floor: 'OOS IC 低於門檻' })
 
@@ -1016,9 +1019,9 @@ const GATE_WORDS = JSON.stringify({ artifact_registration_failed: '註冊失敗'
  * work: Grafana gives every auto column the same share (computeColWidths) or its content width, so 4 floors on a phone
  * either cut 模型 at 83 px or overflow (413 px measured with the 11/26 floors). */
 const SHORT_TABLE = (last) => {
-  const wd = { 閘門: 70, IC: 64, [last]: 78 }
+  const wd = { 閘門: 70, [IC_REF_HEADER]: 64, [last]: 78 }
   fitColumn('模型表', '閘門', Object.values(GATE_VOCAB).map(([word]) => word), wd.閘門)
-  fitColumn('模型表', 'IC', ['-0.123'], wd.IC)
+  fitColumn('模型表', IC_REF_HEADER, ['-0.123'], wd[IC_REF_HEADER])
   fitColumn('模型表', last, ['未上線', '已核准', '已封存', '上線中'], wd[last], true)
   fitColumn('模型表', '模型', ['iTransformer', 'ExtraTrees', 'LightGBM', 'PatchTST', 'TimeXer'], PHONE_W - Object.values(wd).reduce((a, b) => a + b, 0), true)
   return { wd, mw: { 模型: 50 } }
@@ -1028,17 +1031,13 @@ function model5(q) {
   const v4 = model(q)
   const [ret, excess, drawdown, opb, models, nav, armDays] = v4
   const kv = v4.find((panel) => panel.title === 'KV 設定漂移（7 天）')
-  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_CELL},
-      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'),
-      'min': 'IC 門檻 ' & $string(min_oos_ic_mean) & '（弱 ' & $string(weak_oos_ic_mean) & '，強 ' & $string(strong_oos_ic_mean) & '）', 'version': '版本 ' & champion_version,
+  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
+      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,
       'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }`,
-    columns: [S('model', '模型'), S('gate', '閘門'), S('ic', 'IC'), S('state', '狀態'), S('min', 'IC 門檻'), S('version', '版本'), S('run', '訓練')] }),
-    0, 14, 14, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, ...SHORT_TABLE('狀態'), hidden: ['IC 門檻', '版本', '訓練'], details: { 模型: ['IC 門檻', '版本', '訓練'] },
-      desc: '上線中的模型名冊與各模型最近一次月訓的離線閘門。IC＝OOS IC，格子照該模型自己的閘門門檻上色：紅＝不高於最低門檻（未過），'
-        + '琥珀＝低於弱門檻（弱通過），綠＝達弱門檻以上；灰＝沒有門檻。狀態＝模型登錄表的狀態。點模型名稱看門檻、版本與訓練資料日。' })
-  // A cell filled with its tier's colour (the number is the magnitude), as the solid cells are.
-  roster.fieldConfig.overrides.push({ matcher: { id: 'byName', options: 'IC' }, properties: [
-    { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: IC_TIER_MAPPINGS }] })
+    columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('state', '狀態'), S('version', '版本'), S('run', '訓練')] }),
+    0, 14, 14, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, ...SHORT_TABLE('狀態'), hidden: ['版本', '訓練'], details: { 模型: ['版本', '訓練'] },
+      desc: `上線中的模型名冊與各模型最近一次月訓的上線判定。${GATE_MEANING}狀態＝模型登錄表的狀態。點模型名稱看版本與訓練資料日。` })
+  roster.fieldConfig.overrides.push(IC_GREY)
   // One bar per arm with a mean reward, in the arms' order; an arm without one (a new context: 0 samples) is no bar.
   const opbBars = q(OPB, { columns: [S('name', 'name'), N('reward', '平均 reward'), S('arm', 'arm')],
     root: `($names := ${JSON.stringify(ARM_NAMES)}; $order := ${JSON.stringify(ARMS)}; $stats := latest_arm_statistics[$type(mean) = 'number']; $share := arm_share;
@@ -1243,7 +1242,6 @@ const GATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ STR
 const REGISTRY_STATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ production: ['上線', C.txt], approved: ['已核准', C.txt], archived: ['已封存', C.sub],
   shadowing: ['影子中', C.txt], approval_required: ['待核准', C.warn], rejected: ['被拒', C.bad], offline_failed: ['離線未過', C.bad],
   registration_failed: ['註冊失敗', C.bad] }).map(([key, [text, color]], index) => [key, { text, color, index }])) }]
-const IC_TIER6 = toneMappings([['ok', CALM_OK], ['warn', C.warn], ['bad', C.bad], ['none', C.idle]])
 
 /** ④ v6: model5 moved down one strip; the strip answers is OPB learning, is today's plan sealed, is the serving guard
  * holding; the bottom row is each model's serving days and the latest monthly retrain. */
@@ -1280,19 +1278,18 @@ function model6(q) {
   { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: true, rowHeight: 0.8 }, empty: '沒有已發布的模型',
     desc: '上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、'
       + '紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。' })
-  const retrain = table('最近一次月訓結果', q(ROSTER, { root: `($run := latest_monthly_run; $run.models.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_CELL},
+  const retrain = table('最近一次月訓結果', q(ROSTER, { root: `($run := latest_monthly_run; $run.models.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
       'failed': $type(failed_gates) = 'array' and $count(failed_gates) > 0 ? $join([failed_gates.($w := $lookup(${GATE_WORDS}, $); $w ? $w : '其他閘門')], '、') : '—',
       'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'live': $run.is_live ? '上線中' : '未上線',
       'run': $run.source_run_date ? '訓練資料 ' & $run.source_run_date : '訓練資料 —', 'version': '版本 ' & version })`,
-  columns: [S('model', '模型'), S('gate', '閘門'), S('ic', 'IC'), S('failed', '未過的閘門'), S('state', '狀態'), S('live', '上線'), S('run', '訓練'), S('version', '版本')] }),
+  columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('failed', '未過的閘門'), S('state', '狀態'), S('live', '上線'), S('run', '訓練'), S('version', '版本')] }),
   // Phone width (375 px): model, gate, IC and 上線 fit; the failed gates and the registry state open from the model name.
   14, 29, 10, 7, { ...SHORT_TABLE('上線'), hidden: ['未過的閘門', '狀態', '訓練', '版本'], details: { 模型: ['未過的閘門', '狀態', '訓練', '版本'] }, empty: '近 62 天沒有月訓 run',
-    desc: '最近一次月訓（模型登錄表近 62 天最新的一次正式月訓）每個模型的離線閘門：閘門 青＝通過、琥珀＝弱通過、紅＝未過；'
-      + 'IC＝OOS IC，照該模型自己的門檻上色；上線＝這次月訓是不是目前上線的那一次。點模型名稱看未過的閘門（被拒原因）、登錄表狀態、訓練資料日與版本。' })
+    desc: `最近一次月訓（模型登錄表近 62 天最新的一次正式月訓）每個模型的上線判定：閘門 青＝通過、琥珀＝弱通過、紅＝未過。${GATE_MEANING}`
+      + '上線＝這次月訓是不是目前上線的那一次。點模型名稱看未過的閘門（被拒原因）、登錄表狀態、訓練資料日與版本。' })
   retrain.fieldConfig.overrides.push(
     { matcher: { id: 'byName', options: '閘門' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: GATE6 }] },
-    { matcher: { id: 'byName', options: 'IC' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: IC_TIER6 }] },
-    { matcher: { id: 'byName', options: '狀態' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'mappings', value: REGISTRY_STATE6 }] })
+    { matcher: { id: 'byName', options: '狀態' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'mappings', value: REGISTRY_STATE6 }] }, IC_GREY)
   return [ledger, seal, guard, sealDays, ...panels, serving, retrain, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
 }
 

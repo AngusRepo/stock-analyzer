@@ -1297,17 +1297,24 @@ function model6(q) {
 }
 
 /** The monthly roster selection (r33_roster_selection_v1, learning 0076): the 16 candidates sit one exam, the gates in order
- * 有沒有 OOF → 洩漏 → 訊號 → 尾段, and the ones passing all four are selected (equal-weight composite after that). Planned
+ * 預檢 (challengers: can the market block be full-fit) → 有沒有 OOF → 洩漏 → 訊號 → 尾段; the ones passing all of them
+ * (passed_all_gates) go into the roster (in_roster) when the equal-weight composite passes too. Planned
  * until 0076 is applied and the roster route serves latest_roster_selection; then 'plan:roster-selection' becomes ROSTER.
  * Reason codes are the roster owner's (stable, only added to); a code without words here reads 其他原因. */
 const ROSTER_SELECTION = 'plan:roster-selection'
 const SELECTION_WORDS = {
+  // block_precheck reasons are 'code:detail'; the code is the part before the first colon.
+  precheck: { market_challenger_precheck_not_servable: '不是可上線的挑戰者', market_challenger_precheck_failed: '預檢執行失敗',
+    market_challenger_precheck_prep_unreadable: '訓練資料讀不到', market_challenger_precheck_training_range_missing: '缺訓練日期範圍',
+    market_challenger_precheck_block_unavailable: '市場 block 建不出來', market_challenger_precheck_block_checksum_mismatch: '市場 block 校驗不符',
+    market_challenger_precheck_dates_uncovered: '市場 block 沒涵蓋訓練日' },
   leakage: { fold_missing: '缺這個 fold', fold_not_ready: 'fold 未完成', test_start_missing: '缺測試起日', train_label_known_max_missing: '缺標籤可知日',
     train_label_known_max_not_a_date: '標籤可知日格式錯',
     train_label_known_max_not_before_test_start: '標籤可知日未早於測試起日' },
   signal: { not_evaluated_no_oof: '沒有 OOF', not_in_rw_family_leakage_failed: '洩漏沒過', insufficient_signal_days: '天數不足',
-    rw_p_adj_above_alpha: 'p 值超過門檻', hac90_lower_not_positive: '下界不大於 0' },
-  tail: { not_evaluated_no_oof: '沒有 OOF', insufficient_days: '天數不足', hac90_upper_below_zero: '上界低於 0' },
+    rw_p_adj_above_alpha: 'p 值超過門檻', hac90_lower_not_positive: '下界不大於 0',
+    rw_hac_se_zero: 'HAC 標準誤為 0', not_evaluated_block_precheck: '預檢沒過' },
+  tail: { not_evaluated_no_oof: '沒有 OOF', not_evaluated_block_precheck: '預檢沒過', insufficient_days: '天數不足', hac90_upper_below_zero: '上界低於 0' },
   composite: { not_evaluated_empty_roster: '沒有入選模型', insufficient_days: '天數不足', not_above_threshold: '未高於門檻' },
 }
 const SEL = 'latest_roster_selection'
@@ -1316,12 +1323,15 @@ const round3 = (v) => `$string($round(${v}, 3))`
 /** A gate's number as '<tone>|<value>': judged by the gate's own pass flag; no number and failed reads its reason, else 沒考. */
 const gateCell = (value, passed, kind, reason) => `($type(${value}) = 'number' ? (${passed} = true ? 'ok|' : ${passed} = false ? 'bad|' : 'na|') & ${round3(value)}
   : ${passed} = false ? 'bad|' & ${words(kind, reason)} : 'na|沒考')`
-const CANDIDATE_WHY = `(model_name in $names ? '—' : selected = true ? '四關都過，組合驗收沒過' : first_failed_gate = 'no_oof' ? '沒有 OOF 預測' : $join([
+const PRECHECK_WORD = `${words('precheck', `$substringBefore(block_precheck_reason ? block_precheck_reason : '', ':')`)}`
+const CANDIDATE_WHY = `(in_roster = true ? '—' : passed_all_gates = true ? '各關都過，組合驗收沒過'
+    : first_failed_gate = 'block_precheck' ? '預檢：' & ${PRECHECK_WORD} : first_failed_gate = 'no_oof' ? '沒有 OOF 預測' : $join([
     leakage_passed = false ? '洩漏：' & $join([leakage_folds[passed = false].(fold_id & ' ' & ${words('leakage', 'reason')})], '、') : [],
     signal_passed = false ? '訊號：' & $join([$split(signal_reason ? signal_reason : '', '+').${words('signal', '$')}], '、') : [],
     tail_guard_passed = false ? '尾段：' & ${words('tail', 'tail_guard_reason')} : []], '；'))`
-const SELECTION_DESC = '每月 16 個候選（7 個主力模型＋9 個挑戰者）考同一套試，依序過四關：有沒有 OOF 預測 → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）'
-  + ' → 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0），四關都過就入選，再做入選模型等權組合的驗收。'
+const SELECTION_DESC = '每月 16 個候選（7 個主力模型＋9 個挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測'
+  + ' → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。'
+  + '各關都過、且這些模型等權組合的驗收也過，才進名冊（入選）。'
 function rosterSelection6(q, y) {
   const result = bgKpi('月訓選模', [q(ROSTER_SELECTION, { root: `($r := ${SEL}; $s := $r.selection; {
       'result': $exists($r) = false ? 'na|尚未接資料' : $r.available != true ? ($r.reason = 'no_selection_row' ? 'na|還沒有紀錄' : 'bad|讀取失敗')
@@ -1330,10 +1340,11 @@ function rosterSelection6(q, y) {
       'cutoff': $s.knowledge_cutoff_date ? $substring($s.knowledge_cutoff_date, 5, 2) & '/' & $substring($s.knowledge_cutoff_date, 8, 2) : '—',
       'days': ${orNone('$s.signal_days')} })`, columns: [S('result', '結果'), S('cutoff', '資料截止'), N('days', '訊號天數')] })], 0, y, 7, 5,
   [{ name: '結果', mappings: TONE6 }, { name: '資料截止', th: NEUTRAL }, { name: '訊號天數', th: NEUTRAL, mappings: noneMapping('—', C.idle) }],
-  `${SELECTION_DESC}結果：入選 n／候選數＝青；沒有候選四關都過、或入選模型的組合驗收沒過＝保守失敗（紅），線上繼續用原本那一版；紀錄的格式看不懂＝紀錄無法解讀（紅）。資料截止＝這次考試資料的最後可知日；訊號天數＝訊號關用了幾個交易日。`)
+  `${SELECTION_DESC}結果：入選 n／候選數＝青；沒有候選各關都過、或組合驗收沒過＝保守失敗（紅），線上繼續用原本那一版；紀錄的格式看不懂＝紀錄無法解讀（紅）。資料截止＝這次考試資料的最後可知日；訊號天數＝訊號關用了幾個交易日。`)
   const funnel = hbars('每關剩幾個', q(ROSTER_SELECTION, { root: `($c := ${SEL}.selection.candidates; [
-      { 'g': '候選', 'x': [] }, { 'g': '有 OOF', 'x': ['no_oof'] }, { 'g': '過洩漏', 'x': ['no_oof', 'leakage'] },
-      { 'g': '過訊號', 'x': ['no_oof', 'leakage', 'signal'] }, { 'g': '過尾段', 'x': ['no_oof', 'leakage', 'signal', 'tail_guard'] }
+      { 'g': '候選', 'x': [] }, { 'g': '過預檢', 'x': ['block_precheck'] }, { 'g': '有 OOF', 'x': ['block_precheck', 'no_oof'] },
+      { 'g': '過洩漏', 'x': ['block_precheck', 'no_oof', 'leakage'] }, { 'g': '過訊號', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal'] },
+      { 'g': '過尾段', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal', 'tail_guard'] }
     ][$count($c) > 0].($x := x; { 'g': g, 'n': $count($c[$not(first_failed_gate in $x)]) }))`, columns: [S('g', '關卡'), N('n', '個數')] }), '關卡', 7, y, 8, 5,
   { th: th([COOL.calm, null]), softMax: 16, empty: '還沒有月訓選模紀錄', desc: '依關卡順序，過到這一關還剩幾個候選：每個候選只算它第一個沒過的關，之後的關不再算它。' })
   const check = (name, pct) => `($x := $k[check = '${name}']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')
@@ -1343,8 +1354,9 @@ function rosterSelection6(q, y) {
   columns: [S('c0', 'C0 每日 IC'), S('iso', '校準前段'), S('c1', 'C1 扣成本前'), S('c2', 'C2 扣成本後')] })], 15, y, 9, 5,
   ['C0 每日 IC', '校準前段', 'C1 扣成本前', 'C2 扣成本後'].map((name) => ({ name, mappings: TONE6 })),
   '入選模型等權組合的四項驗收：C0＝每日 IC 平均要 > 0；校準前段、C1（交叉擬合預測超額報酬高於來回成本的股票，實際超額報酬，未扣成本）、C2（C1 再扣來回成本）三項是池內超額報酬，看「平均 − 標準誤」要 > 0。青＝通過、紅＝未過、灰＝沒有入選模型所以未算。')
-  const exam = table('各候選考試結果', q(ROSTER_SELECTION, { root: `($s := ${SEL}.selection; $names := [$s.selected]; $s.candidates.($short := $contains(signal_reason ? signal_reason : '', 'insufficient_signal_days'); { 'model': model_name, 'kind': is_challenger ? '挑戰者' : '主力',
-      'oof': first_failed_gate = 'no_oof' ? 'bad|沒有' : 'ok|有',
+  const exam = table('各候選考試結果', q(ROSTER_SELECTION, { root: `($s := ${SEL}.selection; $s.candidates.($short := $contains(signal_reason ? signal_reason : '', 'insufficient_signal_days'); { 'model': model_name, 'kind': is_challenger ? '挑戰者' : '主力',
+      'pre': is_challenger != true ? 'na|—' : block_precheck_passed = true ? 'ok|過' : block_precheck_passed = false ? 'bad|沒過' : 'na|沒考',
+      'oof': first_failed_gate = 'block_precheck' ? 'na|沒考' : first_failed_gate = 'no_oof' ? 'bad|沒有' : 'ok|有',
       'leak': leakage_passed = true ? 'ok|' & $string($count(leakage_folds)) & ' 個 fold 都過' : leakage_passed = false
         ? 'bad|' & $join([leakage_folds[passed = false].fold_id], '、') & ' 未過' : 'na|沒考',
       'ic': $type(ic_mean) = 'number' ? ${round3('ic_mean')} : '—',
@@ -1352,13 +1364,13 @@ function rosterSelection6(q, y) {
         : signal_passed = false ? 'bad|' & ${words('signal', `$split(signal_reason ? signal_reason : '', '+')[0]`)} : 'na|沒考'),
       'lower': $short ? 'bad|天數不足' : $type(hac90_lower) = 'number' ? (in_rw_family != true ? 'na|' : hac90_lower > hac90_lower_threshold ? 'ok|' : 'bad|') & ${round3('hac90_lower')} : 'na|沒考',
       'tail': ${gateCell('tail_guard_value', 'tail_guard_passed', 'tail', 'tail_guard_reason')},
-      'sel': model_name in $names ? 'ok|入選' : 'na|未入選', 'why': ${CANDIDATE_WHY} }))`,
-  columns: [S('model', '模型'), S('kind', '類別'), S('oof', 'OOF'), S('leak', '洩漏'), S('ic', '平均 IC'), S('padj', '校正後 p'), S('lower', 'HAC90 下界'),
+      'sel': in_roster = true ? 'ok|入選' : 'na|未入選', 'why': ${CANDIDATE_WHY} }))`,
+  columns: [S('model', '模型'), S('kind', '類別'), S('pre', '預檢'), S('oof', 'OOF'), S('leak', '洩漏'), S('ic', '平均 IC'), S('padj', '校正後 p'), S('lower', 'HAC90 下界'),
     S('tail', '尾段上界'), S('sel', '入選'), S('why', '沒過的原因')] }), 0, y + 5, 24, tableUnits(16),
-  { empty: '還沒有月訓選模紀錄', wd: { 類別: 72, OOF: 64, 洩漏: 120, '平均 IC': 84, '校正後 p': 96, 'HAC90 下界': 104, 尾段上界: 92, 入選: 72 },
-    desc: `${SELECTION_DESC}每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）。入選＝進了這次的名冊（四關都過、且組合驗收通過）。`
+  { empty: '還沒有月訓選模紀錄', wd: { 類別: 72, 預檢: 64, OOF: 64, 洩漏: 120, '平均 IC': 84, '校正後 p': 96, 'HAC90 下界': 104, 尾段上界: 92, 入選: 72 },
+    desc: `${SELECTION_DESC}每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、且組合驗收通過）。`
       + '平均 IC＝每日池內 Spearman IC 的平均；校正後 p＝Romano–Wolf 多重檢定校正後的 p 值（≤ 0.10 過）；HAC90 下界／尾段上界＝90% HAC 信賴區間的下界／上界。沒過的原因列出每一個沒過的關。' })
-  exam.fieldConfig.overrides.push(...['OOF', '洩漏', '校正後 p', 'HAC90 下界', '尾段上界', '入選'].map((name) => ({ matcher: { id: 'byName', options: name },
+  exam.fieldConfig.overrides.push(...['預檢', 'OOF', '洩漏', '校正後 p', 'HAC90 下界', '尾段上界', '入選'].map((name) => ({ matcher: { id: 'byName', options: name },
     properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })))
   const bars = (title, filter, value, steps, x, desc) => hbars(title, q(ROSTER_SELECTION, { root: `${SEL}.selection.candidates[${filter}].{ 'model': model_name, 'v': ${value} }`,
     columns: [S('model', '模型'), N('v', title)] }), '模型', x, y + 5 + tableUnits(16), 12, 7, { dec: 3, th: steps, softMin: -0.1, softMax: 0.1, empty: '沒有算出這個值的候選', desc })

@@ -250,7 +250,7 @@ function v6Responses({ now, today, date, weekday, head }) {
         ],
         theme_signals: { latest_date: last, rows_on_latest: 504, lag_trading_days: 0, status: 'ok' },
         gap_fill: { run_id: `finlab-v4-daily-${last}`, generated_at: `${last}T15:00:00.000Z`, status: 'ready', dataset_count: 9, finlab_rows: 18000,
-          gap_fill_rows: 9, value_conflicts: 0, candidates_total: 9, candidates: 9, quarantined: 0, diff_lanes: 9, diff_missing_in_stockvision: 700, diff_value_conflicts: 0 } }
+          gap_fill_rows: 9, value_conflicts: 0, candidates_total: 9, candidates: 9, quarantined: 0, diff_lanes: 9, diff_unobserved_lanes: 3, diff_missing_in_stockvision: 388, diff_value_conflicts: 0 } }
     })(),
   }
 }

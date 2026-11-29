@@ -1197,7 +1197,8 @@ function health6(q) {
   tail.fieldConfig.defaults.thresholds.steps = tail.fieldConfig.defaults.thresholds.steps.map((step) =>
     ({ ...step, color: step.color === C.bad ? C.warn : step.color === C.warn ? TONE.warn.text : step.color }))
   tail.description = tail.description.replace('紅區＝超過截止、琥珀＝截止前 15 分內。', '琥珀區＝超過截止、淡琥珀＝截止前 15 分內（晚到不算失敗，所以不用紅）。')
-  return panels
+  const bottom = Math.max(...panels.filter((panel) => panel.gridPos).map((panel) => panel.gridPos.y + panel.gridPos.h))
+  return [...panels, ...dataSources6(q, bottom)]
 }
 
 /* ---- v6 ④ and ① additions (11/26 Wei: 研究資料新鮮度 folded into ④ and ①, no new dashboard; worker/src/monitoring/modelOps.ts). ---- */
@@ -1207,9 +1208,9 @@ const SERVING = '/v1/models/serving'
 const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
 /** Worker routes this checkout serves that prod does not yet: preview6live draws them over mock.mjs (示範資料).
- * Remove a path once the monitoring Worker that serves it is deployed. Empty since monitoring ee37596f (c28e81c0, 11/28)
- * serves seal, ledger, serving, serving-guard and d1/overloaded. */
-const NOT_DEPLOYED = new Set([])
+ * Remove a path once the monitoring Worker that serves it is deployed (seal, ledger, serving, serving-guard and d1/overloaded
+ * since monitoring ee37596f, 11/28). */
+const NOT_DEPLOYED = new Set(['/v1/data-quality/sources'])
 /** '<tone>|<text>' cells: the tone picks the colour, the text is what the cell or tooltip shows. */
 const toneMappings = (pairs) => pairs.map(([key, color], index) => ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
 const TONE6 = toneMappings([['ok', CALM_OK], ['info', COOL.cat[1]], ['wait', C.idle], ['na', C.idle], ['warn', C.warn], ['bad', C.bad]])
@@ -1247,6 +1248,78 @@ const REGISTRY_STATE6 = [{ type: 'value', options: Object.fromEntries(Object.ent
  * holding; the bottom row is each model's serving days and the latest monthly retrain. */
 /** A model version as the date it was trained ('v20261109102955' → '2026/11/09 版'); another form is shown as it is. */
 const VERSION_WORDS = (field) => `($v := ${field}; $contains($v ? $v : '', /^v[0-9]{14}$/) ? $substring($v, 1, 4) & '/' & $substring($v, 5, 2) & '/' & $substring($v, 7, 2) & ' 版' : $v ? $v : '')`
+/* ---- ② 資料來源品質 (OBS-FINLABQ, Wei 11/29; worker/src/monitoring/dataSources.ts). Replaces the OBS「FinLab Dagster Data
+ * Quality」panel: each source read where it is stored, FinLab folded to its worst dataset, canonical tables by their newest date. ---- */
+const DATA_SOURCES = '/v1/data-quality/sources'
+const SOURCE_NAMES = { ptt: 'PTT 熱度', anue: '鉅亨新聞', d1_news: '個股新聞', finlab: 'FinLab', official_rss: '官方公告', company_ir_rss: '公司 IR',
+  gdelt_events: 'GDELT 事件' }
+/** The reason codes (writer states and root causes) in words; a code not listed reads 其他原因 (no ids on the page). */
+const SOURCE_REASON_WORDS = { not_persisted: '即時抓取，沒有存進 D1', disabled_pending_allowlist: '等白名單，未啟用', present: '有資料', ok: '正常',
+  formal_shadow_fetch_failed: '正式抓取失敗，只當背景參考', degraded_context_only: '降級，只當背景參考',
+  no_recent_quality_rows: '最近 120 筆品質紀錄裡沒有這個來源' }
+const CANONICAL_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_revenue_monthly: '月營收' }
+/** FinLab quality datasets in words (prod 11/27); one not listed reads 其他資料集 (no ids on the page). */
+const FINLAB_DATASET_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_institutional_amount_daily: '法人買賣金額',
+  canonical_market_index_daily: '大盤指數', canonical_futures_daily: '期貨', canonical_regime_context_daily: '盤勢背景',
+  canonical_broker_flow_daily: '分點進出', canonical_broker_rank_daily: '分點排行', trading_restrictions: '交易限制',
+  canonical_fundamental_features: '基本面特徵', daily_price: '日價格核對', chip_diversity: '籌碼覆蓋核對', broker_flow_diversity: '分點覆蓋核對',
+  institutional_amount_summary: '法人金額核對', fundamental_factor_diversity: '基本面覆蓋核對', regime_context: '盤勢背景核對',
+  tw_business_indicators: '景氣指標', tw_total_pmi: '製造業 PMI', tw_total_nmi: '非製造業 NMI', tw_monetary_aggregates: '貨幣供給' }
+/** ok／warn／fail／off as a cell: red only for a failure (Wei 11/26), a disabled source grey. */
+const SOURCE_TONE = (status) => `(${status} = 'ok' ? 'ok|正常' : ${status} = 'warn' ? 'warn|注意' : ${status} = 'fail' ? 'bad|失敗' : 'na|停用')`
+/** '2026-11-26' → '11/26'; anything else '—'. */
+const MMDD = (field) => `($type(${field}) = 'string' and $length(${field}) >= 10 ? $substring(${field}, 5, 2) & '/' & $substring(${field}, 8, 2) : '—')`
+const PCT = (field) => `($type(${field}) = 'number' ? $string($round(${field} * 100)) & '%' : '—')`
+const COUNT = (field) => `($type(${field}) = 'number' ? $formatNumber(${field}, '#,##0') : '—')`
+/** Phone (331 px inside): the three short columns fixed, the name takes the rest. */
+const SOURCE_WD = { 狀態: 66, 最新: 66 }
+function dataSources6(q, y) {
+  const names = JSON.stringify(SOURCE_NAMES)
+  const words = JSON.stringify(SOURCE_REASON_WORDS)
+  const datasets = JSON.stringify(FINLAB_DATASET_NAMES)
+  const sources = table('資料來源品質', q(DATA_SOURCES, { root: `rows.{ 'name': ($n := $lookup(${names}, source); $n ? $n : source),
+      'state': ${SOURCE_TONE('status')}, 'latest': ${MMDD('latest_date')}, 'missing': ${PCT('missing_rate')},
+      'note': reason ? ($w := $lookup(${words}, reason); $w ? $w : '其他原因')
+        : source = 'finlab' ? ${COUNT('rows')} & ' 個資料集；最差：' & ($d := $lookup(${datasets}, dataset); $d ? $d : '其他資料集')
+          & '，缺漏最高 ' & ${PCT('missing_rate')} & '，重複最高 ' & ${PCT('duplicate_rate')}
+        : source = 'ptt' ? '概念熱度表最新一天 ' & ${COUNT('rows')} & ' 列'
+        : source = 'd1_news' ? '新聞表最後一筆 ' & ${MMDD('latest_date')} : '—' }`,
+  columns: [S('name', '來源'), S('state', '狀態'), S('latest', '最新'), S('missing', '缺漏'), S('note', '說明')] }), 0, y, 14, tableUnits(7),
+  { wd: { ...SOURCE_WD, 缺漏: 78 }, mw: { 來源: 50 }, hidden: ['說明'], details: { 來源: ['說明'] }, empty: '讀不到資料來源品質',
+    desc: '各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；'
+      + 'FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。'
+      + '狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。' })
+  const canon = JSON.stringify(CANONICAL_NAMES)
+  const landed = table('FinLab 落地', q(DATA_SOURCES, { root: `$append($append(canonical.{ 'name': $lookup(${canon}, table),
+      'state': ${SOURCE_TONE('status')}, 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ${MMDD('latest_date')}),
+      'rows': ${COUNT('rows_on_latest')}, 'note': $lookup(${canon}, table) & (table = 'canonical_revenue_monthly' ? '表最新月份的列數（應有 '
+        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月' : '—') & '）' : '表最新一天的列數') },
+    [{ 'name': '主題訊號', 'state': ${SOURCE_TONE('theme_signals.status')}, 'latest': ${MMDD('theme_signals.latest_date')},
+      'rows': ${COUNT('theme_signals.rows_on_latest')}, 'note': '主題訊號表最新一天的列數' }]),
+    gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',
+      'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),
+      'rows': ${COUNT('gap_fill.candidates_total')},
+      'note': '最新一次 FinLab 回補：候選 ' & ${COUNT('gap_fill.candidates')} & '、隔離 ' & ${COUNT('gap_fill.quarantined')}
+        & '；差異 ' & ${COUNT('gap_fill.diff_lanes')} & ' 個 lane，StockVision 缺 ' & ${COUNT('gap_fill.diff_missing_in_stockvision')} & ' 列、值衝突 '
+        & ${COUNT('gap_fill.diff_value_conflicts')} }] : [])`,
+  columns: [S('name', '項目'), S('state', '狀態'), S('latest', '最新'), S('rows', '列數'), S('note', '說明')] }), 14, y, 10, tableUnits(7),
+  { wd: { ...SOURCE_WD, 列數: 78 }, mw: { 項目: 50 }, hidden: ['說明'], details: { 項目: ['說明'] }, empty: '讀不到 FinLab 落地資料',
+    desc: 'FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
+      + '月營收是最新月份的列數（每月 10 日前要有上個月，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀）。點項目名稱看說明。列數只在有新寫入時重算。' })
+  for (const panel of [sources, landed]) panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '狀態' }, properties: [
+    { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
+  const names6 = Object.values(SOURCE_NAMES)
+  fitColumn('資料來源品質', '來源', names6, PHONE_W - SOURCE_WD.狀態 - SOURCE_WD.最新 - 78, true)
+  fitColumn('資料來源品質', '狀態', ['正常', '注意', '失敗', '停用'], SOURCE_WD.狀態)
+  fitColumn('資料來源品質', '最新', ['11/26', '—'], SOURCE_WD.最新)
+  fitColumn('資料來源品質', '缺漏', ['100%'], 78, true)
+  fitColumn('FinLab 落地', '項目', ['主題訊號', '回補 run', '月營收'], PHONE_W - SOURCE_WD.狀態 - SOURCE_WD.最新 - 78, true)
+  fitColumn('FinLab 落地', '狀態', ['正常', '注意', '失敗', '有隔離'], SOURCE_WD.狀態)
+  fitColumn('FinLab 落地', '最新', ['11/26', '10 月'], SOURCE_WD.最新)
+  fitColumn('FinLab 落地', '列數', ['13,595'], 78, true)
+  return [sources, landed]
+}
+
 function model6(q) {
   const panels = model5(q).flat()
   for (const panel of panels) panel.gridPos = { ...panel.gridPos, y: panel.gridPos.y + 4 }

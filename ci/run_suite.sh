@@ -7,6 +7,10 @@ suite="$1"; out="$2"
 tools="$(cd "$(dirname "$0")" && pwd)"
 : > "$out"
 fail() { echo "$1" >> "$out"; }
+# One test file that never finishes (a stuck workerd, an open handle) must fail as its own id, not hold the
+# job until the 60-minute job timeout cancels it with no report (11/29 616e0473). node:test applies this per
+# file under process isolation; the whole worker suite takes 4-6 minutes in CI, so 10 minutes per file is a wide margin.
+node_test_timeout=--test-timeout=600000
 # tsc lines -> stable ids (drop line/col so unrelated edits do not churn ids)
 tsc_ids() { grep -E 'error TS[0-9]+' | sed -E 's/\([0-9]+,[0-9]+\)//' | sed "s|^|$1: |" >> "$out" || true; }
 
@@ -20,8 +24,9 @@ case "$suite" in
     # Repo tools tests (../tools/*.test.ts) run here too: they import Worker code and need its tsx.
     # The monitoring Worker (wrangler.monitoring.toml) shares this package; its tests run here as well.
     mapfile -t files < <({ ls src/lib/*.test.ts | grep -vE 'strategyDiscovery(LocalE2E|RealModelE2E)\.test\.ts$'; ls src/monitoring/*.test.ts src/monitoring/judgment/*.test.ts; ls ../tools/*.test.ts 2>/dev/null || true; } | sort)
-    node --import tsx --test --test-concurrency=4 \
+    node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
+      --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail.txt" \
       "${files[@]}" || true
     [ -f "$RUNNER_TEMP/node-fail.txt" ] && sort -u "$RUNNER_TEMP/node-fail.txt" >> "$out" || fail "worker: test runner produced no report"
@@ -57,8 +62,9 @@ case "$suite" in
       grep -rqF "$(basename "$f")" ../ml-controller/tests || echo "$f"; done)
     if [ "${#pyfiles[@]}" -gt 0 ]; then
       NAV_TEST_PYTHON="$(command -v python)" PYTHONPATH="$(cd .. && pwd):$(cd ../ml-controller && pwd)" \
-        node --import tsx --test --test-concurrency=4 \
+        node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
         --test-reporter=dot --test-reporter-destination=stdout \
+        --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
         --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-py-fail.txt" \
         "${pyfiles[@]}" || true
       [ -f "$RUNNER_TEMP/node-py-fail.txt" ] && sed 's/^worker: /controller worker-python: /' "$RUNNER_TEMP/node-py-fail.txt" | sort -u >> "$out" \
@@ -72,8 +78,9 @@ case "$suite" in
     npx vite build > "$RUNNER_TEMP/vite.txt" 2>&1 || { tail -40 "$RUNNER_TEMP/vite.txt"; fail "frontend: vite build"; }
     # Contract/unit tests under src/lib (node:test via the frontend's own pinned tsx).
     mapfile -t files < <(ls src/lib/*.test.ts | sort)
-    NODE_FAILURE_SUITE=frontend node --import tsx --test --test-concurrency=4 \
+    NODE_FAILURE_SUITE=frontend node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
+      --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail-frontend.txt" \
       "${files[@]}" || true
     [ -f "$RUNNER_TEMP/node-fail-frontend.txt" ] && sort -u "$RUNNER_TEMP/node-fail-frontend.txt" >> "$out" || fail "frontend: test runner produced no report"

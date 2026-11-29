@@ -65,7 +65,9 @@ async function seed() {
     ...[0, 1, 2].map((i) => candidate('run-b', 'candidate', i)), ...[3, 4].map((i) => candidate('run-b', 'quarantine', i))])
   const diff = (run_id: string, lane: string, missing: number, conflicts: number) => ({ run_id, dataset_lane: lane, generated_at: X, missing_in_stockvision: missing,
     value_conflicts: conflicts, report_json: '{}', checksum: lane })
-  await insertRows(ops, 'source_diff_report', [diff('run-a', 'p', 99, 9), diff('run-b', 'p', 5, 1), diff('run-b', 'c', 7, 0)])
+  // run-b's third lane has no StockVision counterpart: its zeros are flagged unobserved.
+  await insertRows(ops, 'source_diff_report', [diff('run-a', 'p', 99, 9), diff('run-b', 'p', 5, 1), diff('run-b', 'c', 7, 0),
+    { ...diff('run-b', 'r', 0, 0), report_json: JSON.stringify({ summary: { stockvision_observed: false } }) }])
 }
 
 /** Serves only memo entries, so every request misses the route cache and the memo is what is measured. */
@@ -127,7 +129,7 @@ test('/v1/data-quality/sources: each source where it is stored, finlab folded to
     ['canonical_market_daily', X, 100, 'ok'], ['canonical_chip_daily', day(X, -1), 100, 'warn'], ['canonical_revenue_monthly', '2026-11', 80, 'ok']])
   assert.deepEqual(body.theme_signals, { latest_date: X, rows_on_latest: 30, lag_trading_days: 0, status: 'ok' })
   assert.deepEqual(body.gap_fill, { run_id: 'run-b', generated_at: '2026-11-26T15:00:00.000Z', status: 'ready', dataset_count: 9, finlab_rows: 120,
-    gap_fill_rows: 5, value_conflicts: 1, candidates_total: 5, candidates: 3, quarantined: 2, diff_lanes: 2, diff_missing_in_stockvision: 12, diff_value_conflicts: 1 })
+    gap_fill_rows: 5, value_conflicts: 1, candidates_total: 5, candidates: 3, quarantined: 2, diff_lanes: 3, diff_unobserved_lanes: 1, diff_missing_in_stockvision: 12, diff_value_conflicts: 1 })
 })
 
 test('/v1/data-quality/sources: every query is an index or primary-key seek without a temp B-tree', async () => {

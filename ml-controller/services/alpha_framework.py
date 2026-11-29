@@ -20,7 +20,10 @@ DEFAULT_ALPHA_POLICY: dict[str, Any] = {
         "volatility_expansion_min_3d": 0.025,
         "extreme_vol_threshold": 0.07,
         "high_vol_threshold": 0.035,
-        "liquidity_low_volume": 50_000.0,
+        # Relative liquidity buy ban (overlay A, Wei 2026-11-29): a candidate whose lots20 is below
+        # this multiple of the day's pool median lots20 is skipped (liquidity_gate). Pre-registered
+        # (audits/l3-lowbeta-l4-lowmom-20261128 F15-F16), so never searched.
+        "liquidity_pool_median_ratio": 1.0,
         "liquidity_thin_volume": 250_000.0,
         "skip_sizing_cap": 0.35,
         "volatility_expansion_penalty": 1.5,
@@ -32,7 +35,14 @@ DEFAULT_ALPHA_POLICY: dict[str, Any] = {
         "fragile_structure_penalty": 2.0,
         "constructive_return_min": 0.015,
         "fragile_return_max": -0.04,
-        "extreme_vol_skip_confidence_min": 0.70,
+        # Extreme-vol admission floor E* (services.l4_extreme_vol_admission, plan A): one-sided
+        # confidence (Bonferroni over the candidate floors), sample floor, EWC bandwidth (B =
+        # floor(0.4 * days^(2/3)) cosine terms, LLSW 2018) and the E-hat row quantiles tried as floors.
+        "extreme_vol_admission_confidence": 0.95,
+        "extreme_vol_admission_min_days": 20,
+        "extreme_vol_admission_min_rows": 60,
+        "extreme_vol_admission_ewc_bandwidth": 0.4,
+        "extreme_vol_admission_quantiles": [0.0, 0.5, 0.75, 0.9],
         "fair_value_range_lookback": 10,
         "fair_value_atr_multiplier": 0.75,
         "fair_value_min_pct": 0.01,
@@ -41,7 +51,7 @@ DEFAULT_ALPHA_POLICY: dict[str, Any] = {
     "allocation": {
         "engine": "sparse_tangent_inverse_risk",
         "controller": "OnlinePortfolioBandit",
-        "buy_signal_count": 3,
+        "buy_signal_count": 5,          # worker DEFAULT_TRADING_CONFIG
         "slate_size": 10,
         "score_round_decimals": 1,
         "objective": "mean_variance_alpha_utility",
@@ -154,160 +164,268 @@ def _camel_or_snake(src: dict, camel: str, snake: str, default: Any) -> Any:
     return src.get(camel, src.get(snake, default))
 
 
+def _coalesce(src: dict, *keys: str) -> Any:
+    """The Worker merge's `camel ?? snake` (`a ?? b ?? c` for more keys): a null value falls
+    through to the next key; None when none holds a value (the caller's default)."""
+    for key in keys:
+        value = src.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _section(src: Any, *keys: str) -> dict:
+    """A config section as the Worker merge picks it (`raw.a ?? raw.b ?? {}`): an empty object is
+    kept, never replaced by the next key; a non-object reads every key as undefined there, so {}."""
+    value = _coalesce(src, *keys) if isinstance(src, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def raw_alpha_framework(config: Any) -> dict:
+    """trading:config.alphaFramework as the Worker picks it (`alphaFramework ?? alpha_framework`)."""
+    return _section(config, "alphaFramework", "alpha_framework")
+
+
+def raw_risk_overlay(policy: dict | None) -> dict:
+    """trading:config.alphaFramework.riskOverlay as the Worker merge picks it (`riskOverlay ??
+    risk_overlay ?? {}`): an empty riskOverlay object is kept, never replaced by risk_overlay. A
+    non-object (false, 0, "", a list) reads every key as undefined there: all defaults."""
+    return _section(policy, "riskOverlay", "risk_overlay")
+
+
+# Extreme-vol admission parameters: absent (or null, like the Worker's `??`) is the default; a
+# present value is only retyped (an integral number to int, a number to float) and otherwise kept
+# as stored, so l4_extreme_vol_admission._validate_params rejects it (gate invalid) instead of a
+# silent default the Worker's validateTradingConfig would have refused.
+def _admission_int(value: Any, default: int) -> Any:
+    if value is None:
+        return int(default)
+    if (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+            and float(value).is_integer()):
+        return int(value)
+    return value
+
+
+def _admission_float(value: Any, default: float) -> Any:
+    if value is None:
+        return float(default)
+    return float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else value
+
+
+LIQUIDITY_RATIO_MAX = 10.0
+
+
+def liquidity_pool_median_ratio(value: Any) -> float:
+    """The stored liquidityPoolMedianRatio: absent (or null) is the default 1.0; anything but a
+    finite number in (0, LIQUIDITY_RATIO_MAX] raises (never a silent default: a bad KV value would
+    otherwise change which names are banned)."""
+    if value is None:
+        return float(DEFAULT_ALPHA_POLICY["risk_overlay"]["liquidity_pool_median_ratio"])
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            or not 0.0 < float(value) <= LIQUIDITY_RATIO_MAX):
+        raise ValueError("alpha_policy_liquidity_pool_median_ratio_invalid:" + repr(value)[:40])
+    return float(value)
+
+
+def _valid_extreme_vol_threshold(value: Any) -> bool:
+    # The Worker's domain (validateTradingConfig); the high < extreme check is the gate's.
+    return (not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+            and 0.0 < float(value) <= 0.50)
+
+
+def _normalized_extreme_vol_threshold(value: Any) -> Any:
+    """The normalized policy keeps an out-of-domain stored value as stored (never coerced to a
+    number, never replaced by the default), so l4_extreme_vol_admission.params_from_policy still
+    rejects it when handed an already-normalized policy (backtest_engine)."""
+    if value is None:
+        return float(DEFAULT_ALPHA_POLICY["risk_overlay"]["extreme_vol_threshold"])
+    return float(value) if _valid_extreme_vol_threshold(value) else value
+
+
+def stored_extreme_vol_threshold(value: Any) -> float:
+    """The overlay's extreme-vol classification threshold. An out-of-domain value classifies at the
+    default 0.07, never at a coerced True->1.0, "0.2" or 0.9 that would silently stop every
+    extreme-vol skip; the gate rejects that same value (params_invalid), so every extreme-vol name
+    is skipped."""
+    if _valid_extreme_vol_threshold(value):
+        return float(value)
+    return float(DEFAULT_ALPHA_POLICY["risk_overlay"]["extreme_vol_threshold"])
+
+
+def _admission_quantiles(value: Any, default: list[float]) -> Any:
+    if value is None:
+        return [float(q) for q in default]
+    if isinstance(value, list) and all(isinstance(q, (int, float)) and not isinstance(q, bool) for q in value):
+        return [float(q) for q in value]
+    return value
+
+
 def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
-    raw = raw or {}
+    # Every section and key is read like the Worker's mergeAlphaFrameworkConfig (`??`).
+    raw = raw if isinstance(raw, dict) else {}
     default = DEFAULT_ALPHA_POLICY
-    raw_overlay = raw.get("riskOverlay") or raw.get("risk_overlay") or {}
+    raw_overlay = raw_risk_overlay(raw)
     overlay_default = default["risk_overlay"]
     overlay = {
         "volatility_expansion_ratio": _to_float(
-            _camel_or_snake(raw_overlay, "volatilityExpansionRatio", "volatility_expansion_ratio", overlay_default["volatility_expansion_ratio"]),
+            _coalesce(raw_overlay, "volatilityExpansionRatio", "volatility_expansion_ratio"),
             overlay_default["volatility_expansion_ratio"],
         ),
         "volatility_expansion_min_3d": _to_float(
-            _camel_or_snake(raw_overlay, "volatilityExpansionMin3d", "volatility_expansion_min_3d", overlay_default["volatility_expansion_min_3d"]),
+            _coalesce(raw_overlay, "volatilityExpansionMin3d", "volatility_expansion_min_3d"),
             overlay_default["volatility_expansion_min_3d"],
         ),
-        "extreme_vol_threshold": _to_float(
-            _camel_or_snake(raw_overlay, "extremeVolThreshold", "extreme_vol_threshold", overlay_default["extreme_vol_threshold"]),
-            overlay_default["extreme_vol_threshold"],
-        ),
+        "extreme_vol_threshold": _normalized_extreme_vol_threshold(
+            _coalesce(raw_overlay, "extremeVolThreshold", "extreme_vol_threshold")),
         "high_vol_threshold": _to_float(
-            _camel_or_snake(raw_overlay, "highVolThreshold", "high_vol_threshold", overlay_default["high_vol_threshold"]),
+            _coalesce(raw_overlay, "highVolThreshold", "high_vol_threshold"),
             overlay_default["high_vol_threshold"],
         ),
-        "liquidity_low_volume": _to_float(
-            _camel_or_snake(raw_overlay, "liquidityLowVolume", "liquidity_low_volume", overlay_default["liquidity_low_volume"]),
-            overlay_default["liquidity_low_volume"],
-        ),
+        "liquidity_pool_median_ratio": liquidity_pool_median_ratio(
+            _coalesce(raw_overlay, "liquidityPoolMedianRatio", "liquidity_pool_median_ratio")),
         "liquidity_thin_volume": _to_float(
-            _camel_or_snake(raw_overlay, "liquidityThinVolume", "liquidity_thin_volume", overlay_default["liquidity_thin_volume"]),
+            _coalesce(raw_overlay, "liquidityThinVolume", "liquidity_thin_volume"),
             overlay_default["liquidity_thin_volume"],
         ),
         "skip_sizing_cap": _to_float(
-            _camel_or_snake(raw_overlay, "skipSizingCap", "skip_sizing_cap", overlay_default["skip_sizing_cap"]),
+            _coalesce(raw_overlay, "skipSizingCap", "skip_sizing_cap"),
             overlay_default["skip_sizing_cap"],
         ),
         "volatility_expansion_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "volatilityExpansionPenalty", "volatility_expansion_penalty", overlay_default["volatility_expansion_penalty"]),
+            _coalesce(raw_overlay, "volatilityExpansionPenalty", "volatility_expansion_penalty"),
             overlay_default["volatility_expansion_penalty"],
         ),
         "high_vol_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "highVolPenalty", "high_vol_penalty", overlay_default["high_vol_penalty"]),
+            _coalesce(raw_overlay, "highVolPenalty", "high_vol_penalty"),
             overlay_default["high_vol_penalty"],
         ),
         "extreme_vol_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "extremeVolPenalty", "extreme_vol_penalty", overlay_default["extreme_vol_penalty"]),
+            _coalesce(raw_overlay, "extremeVolPenalty", "extreme_vol_penalty"),
             overlay_default["extreme_vol_penalty"],
         ),
         "thin_liquidity_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "thinLiquidityPenalty", "thin_liquidity_penalty", overlay_default["thin_liquidity_penalty"]),
+            _coalesce(raw_overlay, "thinLiquidityPenalty", "thin_liquidity_penalty"),
             overlay_default["thin_liquidity_penalty"],
         ),
         "low_liquidity_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "lowLiquidityPenalty", "low_liquidity_penalty", overlay_default["low_liquidity_penalty"]),
+            _coalesce(raw_overlay, "lowLiquidityPenalty", "low_liquidity_penalty"),
             overlay_default["low_liquidity_penalty"],
         ),
         "extended_above_fair_value_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "extendedAboveFairValuePenalty", "extended_above_fair_value_penalty", overlay_default["extended_above_fair_value_penalty"]),
+            _coalesce(raw_overlay, "extendedAboveFairValuePenalty", "extended_above_fair_value_penalty"),
             overlay_default["extended_above_fair_value_penalty"],
         ),
         "fragile_structure_penalty": _to_float(
-            _camel_or_snake(raw_overlay, "fragileStructurePenalty", "fragile_structure_penalty", overlay_default["fragile_structure_penalty"]),
+            _coalesce(raw_overlay, "fragileStructurePenalty", "fragile_structure_penalty"),
             overlay_default["fragile_structure_penalty"],
         ),
         "constructive_return_min": _to_float(
-            _camel_or_snake(raw_overlay, "constructiveReturnMin", "constructive_return_min", overlay_default["constructive_return_min"]),
+            _coalesce(raw_overlay, "constructiveReturnMin", "constructive_return_min"),
             overlay_default["constructive_return_min"],
         ),
         "fragile_return_max": _to_float(
-            _camel_or_snake(raw_overlay, "fragileReturnMax", "fragile_return_max", overlay_default["fragile_return_max"]),
+            _coalesce(raw_overlay, "fragileReturnMax", "fragile_return_max"),
             overlay_default["fragile_return_max"],
         ),
-        "extreme_vol_skip_confidence_min": _to_float(
-            _camel_or_snake(raw_overlay, "extremeVolSkipConfidenceMin", "extreme_vol_skip_confidence_min", overlay_default["extreme_vol_skip_confidence_min"]),
-            overlay_default["extreme_vol_skip_confidence_min"],
+        "extreme_vol_admission_confidence": _admission_float(
+            _coalesce(raw_overlay, "extremeVolAdmissionConfidence", "extreme_vol_admission_confidence"),
+            overlay_default["extreme_vol_admission_confidence"],
+        ),
+        "extreme_vol_admission_min_days": _admission_int(
+            _coalesce(raw_overlay, "extremeVolAdmissionMinDays", "extreme_vol_admission_min_days"),
+            overlay_default["extreme_vol_admission_min_days"],
+        ),
+        "extreme_vol_admission_min_rows": _admission_int(
+            _coalesce(raw_overlay, "extremeVolAdmissionMinRows", "extreme_vol_admission_min_rows"),
+            overlay_default["extreme_vol_admission_min_rows"],
+        ),
+        "extreme_vol_admission_ewc_bandwidth": _admission_float(
+            _coalesce(raw_overlay, "extremeVolAdmissionEwcBandwidth", "extreme_vol_admission_ewc_bandwidth"),
+            overlay_default["extreme_vol_admission_ewc_bandwidth"],
+        ),
+        "extreme_vol_admission_quantiles": _admission_quantiles(
+            _coalesce(raw_overlay, "extremeVolAdmissionQuantiles", "extreme_vol_admission_quantiles"),
+            overlay_default["extreme_vol_admission_quantiles"],
         ),
         "fair_value_range_lookback": int(max(1, min(60, _to_float(
-            _camel_or_snake(raw_overlay, "fairValueRangeLookback", "fair_value_range_lookback", overlay_default["fair_value_range_lookback"]),
+            _coalesce(raw_overlay, "fairValueRangeLookback", "fair_value_range_lookback"),
             overlay_default["fair_value_range_lookback"],
         )))),
         "fair_value_atr_multiplier": _to_float(
-            _camel_or_snake(raw_overlay, "fairValueAtrMultiplier", "fair_value_atr_multiplier", overlay_default["fair_value_atr_multiplier"]),
+            _coalesce(raw_overlay, "fairValueAtrMultiplier", "fair_value_atr_multiplier"),
             overlay_default["fair_value_atr_multiplier"],
         ),
         "fair_value_min_pct": _to_float(
-            _camel_or_snake(raw_overlay, "fairValueMinPct", "fair_value_min_pct", overlay_default["fair_value_min_pct"]),
+            _coalesce(raw_overlay, "fairValueMinPct", "fair_value_min_pct"),
             overlay_default["fair_value_min_pct"],
         ),
         "optimistic_value_atr_multiplier": _to_float(
-            _camel_or_snake(raw_overlay, "optimisticValueAtrMultiplier", "optimistic_value_atr_multiplier", overlay_default["optimistic_value_atr_multiplier"]),
+            _coalesce(raw_overlay, "optimisticValueAtrMultiplier", "optimistic_value_atr_multiplier"),
             overlay_default["optimistic_value_atr_multiplier"],
         ),
     }
 
-    raw_alloc = raw.get("allocation") or {}
+    raw_alloc = _section(raw, "allocation")
     alloc_default = default["allocation"]
     weights = {
         regime: dict(bucket_weights)
         for regime, bucket_weights in alloc_default["weights"].items()
     }
-    raw_weights = raw_alloc.get("weights") or {}
-    for regime, bucket_weights in raw_weights.items():
-        normalized_regime = normalize_regime(regime)
-        current = weights.setdefault(normalized_regime, dict(weights["sideways"]))
+    raw_weights = _section(raw_alloc, "weights")
+    for regime, current in weights.items():       # the Worker merges these four regimes only
+        bucket_weights = raw_weights.get(regime)
         if isinstance(bucket_weights, dict):
             for bucket in AlphaBucket:
                 value = bucket_weights.get(bucket.value)
                 if value is not None:
                     current[bucket.value] = max(0.0, _to_float(value, current.get(bucket.value, 0.0)))
     slate_size = int(max(1, min(30, _to_float(
-        _camel_or_snake(raw_alloc, "slateSize", "slate_size", alloc_default["slate_size"]),
+        _coalesce(raw_alloc, "slateSize", "slate_size"),
         alloc_default["slate_size"],
     ))))
     buy_signal_count = int(max(1, min(30, _to_float(
-        _camel_or_snake(raw_alloc, "buySignalCount", "buy_signal_count", alloc_default["buy_signal_count"]),
+        _coalesce(raw_alloc, "buySignalCount", "buy_signal_count"),
         alloc_default["buy_signal_count"],
     ))))
     allocation_engine = str(
-        _camel_or_snake(raw_alloc, "engine", "engine", alloc_default["engine"])
+        _coalesce(raw_alloc, "engine", "method")
         or alloc_default["engine"]
     ).strip()
     allocation_controller = str(
-        _camel_or_snake(raw_alloc, "controller", "controller", alloc_default["controller"])
+        _coalesce(raw_alloc, "controller")
         or alloc_default["controller"]
     ).strip()
     score_round_decimals = int(max(0, min(6, _to_float(
-        _camel_or_snake(raw_alloc, "scoreRoundDecimals", "score_round_decimals", alloc_default["score_round_decimals"]),
+        _coalesce(raw_alloc, "scoreRoundDecimals", "score_round_decimals"),
         alloc_default["score_round_decimals"],
     ))))
     allocation_objective = str(
-        _camel_or_snake(raw_alloc, "objective", "objective", alloc_default["objective"])
+        _coalesce(raw_alloc, "objective", "allocationObjective", "allocation_objective")
         or alloc_default["objective"]
     ).strip()
     alpha_strength = max(0.0, _to_float(
-        _camel_or_snake(raw_alloc, "alphaStrength", "alpha_strength", alloc_default["alpha_strength"]),
+        _coalesce(raw_alloc, "alphaStrength", "alpha_strength"),
         alloc_default["alpha_strength"],
     ))
     risk_aversion = max(0.0, _to_float(
-        _camel_or_snake(raw_alloc, "riskAversion", "risk_aversion", alloc_default["risk_aversion"]),
+        _coalesce(raw_alloc, "riskAversion", "risk_aversion"),
         alloc_default["risk_aversion"],
     ))
     turnover_penalty = max(0.0, _to_float(
-        _camel_or_snake(raw_alloc, "turnoverPenalty", "turnover_penalty", alloc_default["turnover_penalty"]),
+        _coalesce(raw_alloc, "turnoverPenalty", "turnover_penalty"),
         alloc_default["turnover_penalty"],
     ))
     l2_penalty = max(0.0, _to_float(
-        _camel_or_snake(raw_alloc, "l2Penalty", "l2_penalty", alloc_default["l2_penalty"]),
+        _coalesce(raw_alloc, "l2Penalty", "l2_penalty"),
         alloc_default["l2_penalty"],
     ))
     utility_iterations = int(max(40, min(500, _to_float(
-        _camel_or_snake(raw_alloc, "utilityIterations", "utility_iterations", alloc_default["utility_iterations"]),
+        _coalesce(raw_alloc, "utilityIterations", "utility_iterations"),
         alloc_default["utility_iterations"],
     ))))
-    raw_scoring = raw.get("scoring") or {}
+    raw_scoring = _section(raw, "scoring")
     scoring_default = default["scoring"]
-    raw_bucket_bonus = raw_scoring.get("bucketBonus") or raw_scoring.get("bucket_bonus") or {}
+    raw_bucket_bonus = _section(raw_scoring, "bucketBonus", "bucket_bonus")
     scoring = {
         "bucket_bonus": {
             bucket.value: max(0.0, _to_float(
@@ -317,51 +435,41 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
             for bucket in AlphaBucket
         },
         "regime_weight_impact": _to_float(
-            _camel_or_snake(raw_scoring, "regimeWeightImpact", "regime_weight_impact", scoring_default["regime_weight_impact"]),
+            _coalesce(raw_scoring, "regimeWeightImpact", "regime_weight_impact"),
             scoring_default["regime_weight_impact"],
         ),
         "overlay_penalty_impact": _to_float(
-            _camel_or_snake(raw_scoring, "overlayPenaltyImpact", "overlay_penalty_impact", scoring_default["overlay_penalty_impact"]),
+            _coalesce(raw_scoring, "overlayPenaltyImpact", "overlay_penalty_impact"),
             scoring_default["overlay_penalty_impact"],
         ),
-        "score_min": _to_float(_camel_or_snake(raw_scoring, "scoreMin", "score_min", scoring_default["score_min"]), scoring_default["score_min"]),
-        "score_max": _to_float(_camel_or_snake(raw_scoring, "scoreMax", "score_max", scoring_default["score_max"]), scoring_default["score_max"]),
+        "score_min": _to_float(_coalesce(raw_scoring, "scoreMin", "score_min"), scoring_default["score_min"]),
+        "score_max": _to_float(_coalesce(raw_scoring, "scoreMax", "score_max"), scoring_default["score_max"]),
         "confidence_weight_impact": _to_float(
-            _camel_or_snake(raw_scoring, "confidenceWeightImpact", "confidence_weight_impact", scoring_default["confidence_weight_impact"]),
+            _coalesce(raw_scoring, "confidenceWeightImpact", "confidence_weight_impact"),
             scoring_default["confidence_weight_impact"],
         ),
         "confidence_penalty_impact": _to_float(
-            _camel_or_snake(raw_scoring, "confidencePenaltyImpact", "confidence_penalty_impact", scoring_default["confidence_penalty_impact"]),
+            _coalesce(raw_scoring, "confidencePenaltyImpact", "confidence_penalty_impact"),
             scoring_default["confidence_penalty_impact"],
         ),
         "confidence_min": _to_float(
-            _camel_or_snake(raw_scoring, "confidenceMin", "confidence_min", scoring_default["confidence_min"]),
+            _coalesce(raw_scoring, "confidenceMin", "confidence_min"),
             scoring_default["confidence_min"],
         ),
         "confidence_max": _to_float(
-            _camel_or_snake(raw_scoring, "confidenceMax", "confidence_max", scoring_default["confidence_max"]),
+            _coalesce(raw_scoring, "confidenceMax", "confidence_max"),
             scoring_default["confidence_max"],
         ),
         "market_heat_impact": _to_float(
-            _camel_or_snake(raw_scoring, "marketHeatImpact", "market_heat_impact", scoring_default["market_heat_impact"]),
+            _coalesce(raw_scoring, "marketHeatImpact", "market_heat_impact"),
             scoring_default["market_heat_impact"],
         ),
         "market_heat_expected_return_max": max(0.0, _to_float(
-            _camel_or_snake(
-                raw_scoring,
-                "marketHeatExpectedReturnMax",
-                "market_heat_expected_return_max",
-                scoring_default["market_heat_expected_return_max"],
-            ),
+            _coalesce(raw_scoring, "marketHeatExpectedReturnMax", "market_heat_expected_return_max"),
             scoring_default["market_heat_expected_return_max"],
         )),
         "market_heat_expected_return_min_score": min(1.0, max(0.0, _to_float(
-            _camel_or_snake(
-                raw_scoring,
-                "marketHeatExpectedReturnMinScore",
-                "market_heat_expected_return_min_score",
-                scoring_default["market_heat_expected_return_min_score"],
-            ),
+            _coalesce(raw_scoring, "marketHeatExpectedReturnMinScore", "market_heat_expected_return_min_score"),
             scoring_default["market_heat_expected_return_min_score"],
         ))),
     }
@@ -370,92 +478,92 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
     if scoring["confidence_min"] > scoring["confidence_max"]:
         scoring["confidence_min"], scoring["confidence_max"] = scoring["confidence_max"], scoring["confidence_min"]
 
-    raw_execution = raw.get("executionOverlay") or raw.get("execution_overlay") or {}
+    raw_execution = _section(raw, "executionOverlay", "execution_overlay")
     execution_default = default["execution_overlay"]
     execution_overlay = {
-        "sizing_min": _to_float(_camel_or_snake(raw_execution, "sizingMin", "sizing_min", execution_default["sizing_min"]), execution_default["sizing_min"]),
-        "sizing_max": _to_float(_camel_or_snake(raw_execution, "sizingMax", "sizing_max", execution_default["sizing_max"]), execution_default["sizing_max"]),
+        "sizing_min": _to_float(_coalesce(raw_execution, "sizingMin", "sizing_min"), execution_default["sizing_min"]),
+        "sizing_max": _to_float(_coalesce(raw_execution, "sizingMax", "sizing_max"), execution_default["sizing_max"]),
         "high_vol_sizing_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "highVolSizingMultiplier", "high_vol_sizing_multiplier", execution_default["high_vol_sizing_multiplier"]),
+            _coalesce(raw_execution, "highVolSizingMultiplier", "high_vol_sizing_multiplier"),
             execution_default["high_vol_sizing_multiplier"],
         ),
         "extreme_vol_sizing_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "extremeVolSizingMultiplier", "extreme_vol_sizing_multiplier", execution_default["extreme_vol_sizing_multiplier"]),
+            _coalesce(raw_execution, "extremeVolSizingMultiplier", "extreme_vol_sizing_multiplier"),
             execution_default["extreme_vol_sizing_multiplier"],
         ),
         "thin_liquidity_sizing_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "thinLiquiditySizingMultiplier", "thin_liquidity_sizing_multiplier", execution_default["thin_liquidity_sizing_multiplier"]),
+            _coalesce(raw_execution, "thinLiquiditySizingMultiplier", "thin_liquidity_sizing_multiplier"),
             execution_default["thin_liquidity_sizing_multiplier"],
         ),
         "low_liquidity_sizing_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "lowLiquiditySizingMultiplier", "low_liquidity_sizing_multiplier", execution_default["low_liquidity_sizing_multiplier"]),
+            _coalesce(raw_execution, "lowLiquiditySizingMultiplier", "low_liquidity_sizing_multiplier"),
             execution_default["low_liquidity_sizing_multiplier"],
         ),
         "high_vol_stop_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "highVolStopMultiplier", "high_vol_stop_multiplier", execution_default["high_vol_stop_multiplier"]),
+            _coalesce(raw_execution, "highVolStopMultiplier", "high_vol_stop_multiplier"),
             execution_default["high_vol_stop_multiplier"],
         ),
         "extreme_vol_stop_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "extremeVolStopMultiplier", "extreme_vol_stop_multiplier", execution_default["extreme_vol_stop_multiplier"]),
+            _coalesce(raw_execution, "extremeVolStopMultiplier", "extreme_vol_stop_multiplier"),
             execution_default["extreme_vol_stop_multiplier"],
         ),
         "mean_reversion_stop_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "meanReversionStopMultiplier", "mean_reversion_stop_multiplier", execution_default["mean_reversion_stop_multiplier"]),
+            _coalesce(raw_execution, "meanReversionStopMultiplier", "mean_reversion_stop_multiplier"),
             execution_default["mean_reversion_stop_multiplier"],
         ),
         "bull_trend_target_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "bullTrendTargetMultiplier", "bull_trend_target_multiplier", execution_default["bull_trend_target_multiplier"]),
+            _coalesce(raw_execution, "bullTrendTargetMultiplier", "bull_trend_target_multiplier"),
             execution_default["bull_trend_target_multiplier"],
         ),
         "non_bull_trend_target_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "nonBullTrendTargetMultiplier", "non_bull_trend_target_multiplier", execution_default["non_bull_trend_target_multiplier"]),
+            _coalesce(raw_execution, "nonBullTrendTargetMultiplier", "non_bull_trend_target_multiplier"),
             execution_default["non_bull_trend_target_multiplier"],
         ),
         "defensive_risk_target_multiplier": _to_float(
-            _camel_or_snake(raw_execution, "defensiveRiskTargetMultiplier", "defensive_risk_target_multiplier", execution_default["defensive_risk_target_multiplier"]),
+            _coalesce(raw_execution, "defensiveRiskTargetMultiplier", "defensive_risk_target_multiplier"),
             execution_default["defensive_risk_target_multiplier"],
         ),
     }
     if execution_overlay["sizing_min"] > execution_overlay["sizing_max"]:
         execution_overlay["sizing_min"], execution_overlay["sizing_max"] = execution_overlay["sizing_max"], execution_overlay["sizing_min"]
 
-    raw_classification = raw.get("classification") or {}
+    raw_classification = _section(raw, "classification")
     classification_default = default["classification"]
     classification = {
         "breakout_near_high_ratio": _to_float(
-            _camel_or_snake(raw_classification, "breakoutNearHighRatio", "breakout_near_high_ratio", classification_default["breakout_near_high_ratio"]),
+            _coalesce(raw_classification, "breakoutNearHighRatio", "breakout_near_high_ratio"),
             classification_default["breakout_near_high_ratio"],
         ),
         "breakout_return_min": _to_float(
-            _camel_or_snake(raw_classification, "breakoutReturnMin", "breakout_return_min", classification_default["breakout_return_min"]),
+            _coalesce(raw_classification, "breakoutReturnMin", "breakout_return_min"),
             classification_default["breakout_return_min"],
         ),
         "breakout_volume_ratio_min": _to_float(
-            _camel_or_snake(raw_classification, "breakoutVolumeRatioMin", "breakout_volume_ratio_min", classification_default["breakout_volume_ratio_min"]),
+            _coalesce(raw_classification, "breakoutVolumeRatioMin", "breakout_volume_ratio_min"),
             classification_default["breakout_volume_ratio_min"],
         ),
         "breakout_forecast_min": _to_float(
-            _camel_or_snake(raw_classification, "breakoutForecastMin", "breakout_forecast_min", classification_default["breakout_forecast_min"]),
+            _coalesce(raw_classification, "breakoutForecastMin", "breakout_forecast_min"),
             classification_default["breakout_forecast_min"],
         ),
         "trend_return_min": _to_float(
-            _camel_or_snake(raw_classification, "trendReturnMin", "trend_return_min", classification_default["trend_return_min"]),
+            _coalesce(raw_classification, "trendReturnMin", "trend_return_min"),
             classification_default["trend_return_min"],
         ),
         "trend_forecast_min": _to_float(
-            _camel_or_snake(raw_classification, "trendForecastMin", "trend_forecast_min", classification_default["trend_forecast_min"]),
+            _coalesce(raw_classification, "trendForecastMin", "trend_forecast_min"),
             classification_default["trend_forecast_min"],
         ),
         "mean_reversion_rsi_max": _to_float(
-            _camel_or_snake(raw_classification, "meanReversionRsiMax", "mean_reversion_rsi_max", classification_default["mean_reversion_rsi_max"]),
+            _coalesce(raw_classification, "meanReversionRsiMax", "mean_reversion_rsi_max"),
             classification_default["mean_reversion_rsi_max"],
         ),
         "mean_reversion_return_max": _to_float(
-            _camel_or_snake(raw_classification, "meanReversionReturnMax", "mean_reversion_return_max", classification_default["mean_reversion_return_max"]),
+            _coalesce(raw_classification, "meanReversionReturnMax", "mean_reversion_return_max"),
             classification_default["mean_reversion_return_max"],
         ),
         "mean_reversion_forecast_min": _to_float(
-            _camel_or_snake(raw_classification, "meanReversionForecastMin", "mean_reversion_forecast_min", classification_default["mean_reversion_forecast_min"]),
+            _coalesce(raw_classification, "meanReversionForecastMin", "mean_reversion_forecast_min"),
             classification_default["mean_reversion_forecast_min"],
         ),
     }
@@ -464,23 +572,18 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
         classification_default["breakout_near_high_ratio"],
     )
 
-    raw_multipliers = raw.get("regimeBucketMultipliers") or raw.get("regime_bucket_multipliers") or {}
+    raw_multipliers = _section(raw, "regimeBucketMultipliers", "regime_bucket_multipliers")
     multiplier_default = default["regime_bucket_multipliers"]
     regime_bucket_multipliers = {
         regime: dict(bucket_weights)
         for regime, bucket_weights in multiplier_default.items()
     }
-    if isinstance(raw_multipliers, dict):
-        for regime, bucket_weights in raw_multipliers.items():
-            normalized_regime = normalize_regime(str(regime))
-            current = regime_bucket_multipliers.setdefault(
-                normalized_regime,
-                dict(multiplier_default["sideways"]),
-            )
-            if isinstance(bucket_weights, dict):
-                for bucket in AlphaBucket:
-                    if bucket.value in bucket_weights:
-                        current[bucket.value] = max(0.0, min(3.0, _to_float(bucket_weights[bucket.value], current[bucket.value])))
+    for regime, current in regime_bucket_multipliers.items():     # the Worker's four regimes only
+        bucket_weights = raw_multipliers.get(regime)
+        if isinstance(bucket_weights, dict):
+            for bucket in AlphaBucket:
+                if bucket.value in bucket_weights:
+                    current[bucket.value] = max(0.0, min(3.0, _to_float(bucket_weights[bucket.value], current[bucket.value])))
 
     allocator_ev_fusion = (
         raw.get("allocator_ev_fusion")
@@ -498,9 +601,9 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
         )
 
     # Match the canonical Worker owner: presence, not truthiness, determines
-    # precedence. Explicit null clears a prior; {} cannot revive a stale alias.
-    opb_arm_prior = _camel_or_snake(raw_alloc, "opbArmPrior", "opb_arm_prior",
-        _camel_or_snake(raw, "opbArmPrior", "opb_arm_prior", None))
+    # precedence. Explicit null clears a prior; {} cannot revive a stale alias. Only
+    # alphaFramework.allocation holds it: the Worker reads no top-level opbArmPrior.
+    opb_arm_prior = _camel_or_snake(raw_alloc, "opbArmPrior", "opb_arm_prior", None)
     if opb_arm_prior is not None and not isinstance(opb_arm_prior, dict):
         raise ValueError('opb_arm_prior_config_invalid')
 
@@ -540,6 +643,10 @@ class RiskOverlay:
     volatility_detail: dict[str, float]
     liquidity_detail: dict[str, float]
     structure_detail: dict[str, Any]
+    # Extreme-vol only: whether the E* evidence floor admitted the name (None otherwise).
+    extreme_vol_admission: dict[str, Any] | None = None
+    # The relative liquidity buy ban (liquidity_gate): lots20, the pool median, ratio and reason.
+    liquidity_gate: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -644,6 +751,14 @@ def _realized_volatility(closes: list[float], lookback: int = 10) -> float:
     return math.sqrt(max(0.0, variance))
 
 
+def overlay_volatility(closes: list[float]) -> tuple[float, dict[str, float]]:
+    """The volatility the risk overlay grades (extreme / high / normal) and its detail.
+
+    The single definition: build_risk_overlay and the E* gate (l4_extreme_vol_admission) read it."""
+    detail = _multi_horizon_volatility(closes)
+    return max(detail["vol_10d"], detail["vol_3d"] * 0.75), detail
+
+
 def _multi_horizon_volatility(closes: list[float]) -> dict[str, float]:
     vol_3d = _realized_volatility(closes, 3)
     vol_10d = _realized_volatility(closes, 10)
@@ -668,6 +783,122 @@ def _liquidity_detail(volumes: list[float]) -> dict[str, float]:
         "last_volume": round(last_volume, 2),
         "last_volume_ratio": round(last_volume_ratio, 4),
     }
+
+
+# lots20 (audits/l3-lowbeta-l4-lowmom-20261128 analyze.py LOTS20): the mean daily volume in lots
+# (1,000 shares) over the last 20 sessions up to the signal date, defined when at least 15 of them
+# have a volume. Part of the pre-registered rule's definition, not a tunable: changing any of these
+# invalidates the F16 evidence. The sessions are the pool's (every date a pool name has a bar), so a
+# suspended name has fewer observations instead of an older window.
+LOTS20_WINDOW_SESSIONS = 20
+LOTS20_MIN_SESSIONS = 15
+SHARES_PER_LOT = 1000.0
+LIQUIDITY_POOL_SCHEMA = "l4-liquidity-pool-median-v1"
+
+
+def _volume_by_date(payload: dict | None, signal_date: str | None) -> dict[str, float | None]:
+    """Each bar's volume (None when missing or not a finite number >= 0), latest row per date."""
+    out: dict[str, float | None] = {}
+    for row in (payload or {}).get("prices") or []:
+        if not isinstance(row, dict) or not row.get("date"):
+            continue
+        day = str(row["date"])[:10]
+        if signal_date is not None and day > signal_date:
+            continue
+        value = row.get("volume", row.get("Trading_Volume"))
+        ok = not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+        out[day] = float(value) if ok else None
+    return out
+
+
+def lots20(payload: dict | None, sessions: list[str], signal_date: str | None = None) -> tuple[float | None, int]:
+    """(lots20, observations) of one name over the pool's sessions; lots20 is None below the minimum."""
+    volumes = _volume_by_date(payload, signal_date)
+    observed = [volumes[d] for d in sessions if volumes.get(d) is not None]
+    if len(observed) < LOTS20_MIN_SESSIONS:
+        return None, len(observed)
+    return sum(v / SHARES_PER_LOT for v in observed) / len(observed), len(observed)
+
+
+def build_liquidity_pool(payloads: list[dict | None], signal_date: str | None = None) -> dict[str, Any]:
+    """The day's pool (one payload per member, None for a member without one; members per
+    liquidity_pool_member) and its median lots20 over the members that have one. Built once per
+    day, before any candidate is judged."""
+    if signal_date is not None:
+        signal_date = str(signal_date)[:10]
+    by_payload = [_volume_by_date(p, signal_date) for p in payloads]
+    sessions = sorted({d for volumes in by_payload for d in volumes})[-LOTS20_WINDOW_SESSIONS:]
+    values = [value for value, _ in (lots20(p, sessions, signal_date) for p in payloads) if value is not None]
+    return {
+        "schema_version": LIQUIDITY_POOL_SCHEMA,
+        "signal_date": signal_date,
+        "sessions": sessions,
+        "pool_size": len(payloads),
+        "pool_lots20_observed": len(values),
+        "pool_median_lots20": float(median(values)) if values else None,
+    }
+
+
+def liquidity_pool_member(evidence: dict | None) -> bool:
+    """A pool name the L3 rank pool scored (r33_rank_evidence role "pool", finite score): the names
+    L4 can buy, and the pool the research rule took its median over. Unscored L1 names (mostly new
+    listings) and held names outside the pool are judged against it but never set it."""
+    if not isinstance(evidence, dict) or evidence.get("role") != "pool":
+        return False
+    score = evidence.get("score")
+    return isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score)
+
+
+def _round_or_none(value: float | None, digits: int = 6) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def liquidity_gate(payload: dict | None, pool: dict | None, ratio: float) -> dict[str, Any]:
+    """Admit the name when lots20 >= ratio * pool median lots20; otherwise blocked with a reason:
+    liquidity_pool_missing (the caller built no pool), pool_median_unavailable (no pool name has a
+    lots20, or the median is not positive), lots20_unavailable (fewer than LOTS20_MIN_SESSIONS observations) or
+    lots20_below_pool_median_ratio. Never a default: an unjudged name is never bought."""
+    record: dict[str, Any] = {"schema_version": LIQUIDITY_POOL_SCHEMA, "ratio": ratio}
+    if not isinstance(pool, dict) or pool.get("schema_version") != LIQUIDITY_POOL_SCHEMA:
+        return {**record, "status": "blocked", "reason": "liquidity_pool_missing"}
+    sessions = list(pool.get("sessions") or [])
+    value, observations = lots20(payload, sessions, pool.get("signal_date"))
+    pool_median = pool.get("pool_median_lots20")
+    # A zero median (most of the pool with no volume: a data fault) would admit a dead name.
+    usable = (isinstance(pool_median, (int, float)) and not isinstance(pool_median, bool)
+              and math.isfinite(pool_median) and pool_median > 0)
+    threshold = ratio * pool_median if usable else None
+    record.update(
+        lots20=_round_or_none(value), lots20_observations=observations,
+        window_sessions=LOTS20_WINDOW_SESSIONS, min_sessions=LOTS20_MIN_SESSIONS,
+        window_start=sessions[0] if sessions else None, window_end=sessions[-1] if sessions else None,
+        pool_size=pool.get("pool_size"), pool_lots20_observed=pool.get("pool_lots20_observed"),
+        pool_median_lots20=_round_or_none(pool_median) if usable else None, threshold_lots=_round_or_none(threshold),
+        lots20_to_pool_median=(None if value is None or not usable else round(value / pool_median, 6)),
+    )
+    if threshold is None:    # a day fault, whatever the name: reported before the name's own
+        return {**record, "status": "blocked", "reason": "pool_median_unavailable"}
+    if value is None:
+        return {**record, "status": "blocked", "reason": "lots20_unavailable"}
+    if value < threshold:
+        return {**record, "status": "blocked", "reason": "lots20_below_pool_median_ratio"}
+    return {**record, "status": "admitted", "reason": None}
+
+
+LIQUIDITY_FLAGS = {"low": "low_liquidity", "thin": "thin_liquidity", "normal": None}
+
+
+def liquidity_tier(gate: dict, median_volume: Any, overlay_policy: dict) -> tuple[str, float, str | None]:
+    """(level, penalty, flag) of a judged name: low when the relative ban blocks it, else thin when
+    its 1280-row median volume is under liquidityThinVolume (or unknown), else normal. The one
+    rule build_risk_overlay and the OPB warm-start replay both apply."""
+    if gate.get("status") != "admitted":
+        return "low", float(overlay_policy["low_liquidity_penalty"]), LIQUIDITY_FLAGS["low"]
+    thin = (not isinstance(median_volume, (int, float)) or isinstance(median_volume, bool)
+            or not math.isfinite(median_volume) or median_volume < overlay_policy["liquidity_thin_volume"])
+    if thin:
+        return "thin", float(overlay_policy["thin_liquidity_penalty"]), LIQUIDITY_FLAGS["thin"]
+    return "normal", 0.0, None
 
 
 def _empty_structure_detail(status: str = "no_price_rows", **extra: Any) -> dict[str, Any]:
@@ -897,20 +1128,39 @@ def _regime_weight(bucket: AlphaBucket, regime: str, regime_surface: dict | None
     return sum(surface[name] * _to_float(table.get(name, table["sideways"]).get(bucket.value), 1.0) for name in surface)
 
 
+_FROM_POLICY = object()
+
+
 def build_risk_overlay(
     payload: dict | None,
-    confidence: float,
     policy: dict | None = None,
     expected_current_price: float | None = None,
+    *,
+    expected_excess: float | None = None,
+    extreme_vol_admission: dict | None = None,
+    admission_params: Any = _FROM_POLICY,
+    liquidity_pool: dict | None = None,
 ) -> RiskOverlay:
+    """Extreme vol is skipped unless the E* gate admits the name (E-hat >= E*, plan A); a
+    missing, stale or failed gate skips it. Confidence is never read (R33 has none).
+
+    admission_params: the gate parameters of the stored trading:config (None when a stored value
+    is invalid). Read from `policy` unless given: normalize_alpha_policy turns an invalid
+    extremeVolThreshold into its default, so a caller holding the stored policy passes them.
+
+    liquidity_pool (build_liquidity_pool over the day's scored pool, liquidity_pool_member): low liquidity, the buy
+    ban, is lots20 below liquidityPoolMedianRatio x the pool median (liquidity_gate); without a
+    pool every name is low. Thin is the 1280-row median volume tier (penalty and sizing only)."""
+    if admission_params is _FROM_POLICY:
+        from services.l4_extreme_vol_admission import policy_params_or_none
+        admission_params = policy_params_or_none(policy)
     policy = normalize_alpha_policy(policy)
     overlay_policy = policy["risk_overlay"]
     closes = _extract_closes(payload)
     volumes = _extract_volumes(payload)
-    volatility_detail = _multi_horizon_volatility(closes)
+    vol, volatility_detail = overlay_volatility(closes)
     liquidity_detail = _liquidity_detail(volumes)
     structure_detail = _structure_detail(payload, policy=policy, expected_current_price=expected_current_price)
-    vol = max(volatility_detail["vol_10d"], volatility_detail["vol_3d"] * 0.75)
     flags: list[str] = []
     penalty = 0.0
 
@@ -921,7 +1171,7 @@ def build_risk_overlay(
         penalty += overlay_policy["volatility_expansion_penalty"]
         flags.append("volatility_expansion")
 
-    if vol >= overlay_policy["extreme_vol_threshold"]:
+    if vol >= stored_extreme_vol_threshold(overlay_policy["extreme_vol_threshold"]):
         volatility_level = "extreme"
         penalty += overlay_policy["extreme_vol_penalty"]
         flags.append("extreme_volatility")
@@ -932,17 +1182,12 @@ def build_risk_overlay(
     else:
         volatility_level = "normal"
 
-    med_volume = liquidity_detail["median_volume"]
-    if med_volume < overlay_policy["liquidity_low_volume"]:
-        liquidity_level = "low"
-        penalty += overlay_policy["low_liquidity_penalty"]
-        flags.append("low_liquidity")
-    elif med_volume < overlay_policy["liquidity_thin_volume"]:
-        liquidity_level = "thin"
-        penalty += overlay_policy["thin_liquidity_penalty"]
-        flags.append("thin_liquidity")
-    else:
-        liquidity_level = "normal"
+    gate = liquidity_gate(payload, liquidity_pool, overlay_policy["liquidity_pool_median_ratio"])
+    liquidity_level, liquidity_penalty, liquidity_flag = liquidity_tier(
+        gate, liquidity_detail["median_volume"], overlay_policy)
+    penalty += liquidity_penalty
+    if liquidity_flag:
+        flags.append(liquidity_flag)
 
     ret_5d = _pct_change(closes, 5)
     structure = (
@@ -959,10 +1204,12 @@ def build_risk_overlay(
         penalty += overlay_policy["fragile_structure_penalty"]
         flags.append("fragile_structure")
 
-    skip = liquidity_level == "low" or (
-        volatility_level == "extreme"
-        and confidence < overlay_policy["extreme_vol_skip_confidence_min"]
-    )
+    admission = None
+    if volatility_level == "extreme":
+        from services.l4_extreme_vol_admission import decide
+        # An invalid KV parameter blocks every extreme-vol name (params_invalid), never a default.
+        admission = decide(extreme_vol_admission, ehat=expected_excess, policy_params=admission_params)
+    skip = liquidity_level == "low" or (admission is not None and admission["status"] != "admitted")
     return RiskOverlay(
         volatility_level=volatility_level,
         liquidity_level=liquidity_level,
@@ -973,6 +1220,8 @@ def build_risk_overlay(
         volatility_detail=volatility_detail,
         liquidity_detail=liquidity_detail,
         structure_detail=structure_detail,
+        extreme_vol_admission=admission,
+        liquidity_gate=gate,
     )
 
 
@@ -1039,18 +1288,24 @@ def build_alpha_context(
     regime_label: str | None = None,
     regime_surface: dict | None = None,
     policy: dict | None = None,
+    *,
+    liquidity_pool: dict | None = None,
 ) -> AlphaContext:
+    from services.l4_extreme_vol_admission import policy_params_or_none
+    admission_params = policy_params_or_none(policy)  # the stored values, before normalizing
     policy = normalize_alpha_policy(policy)
     bucket = classify_edge_bucket(rec, ml, payload, policy=policy)
     surface = normalize_regime_surface(regime_label, regime_surface)
     regime = dominant_regime(regime_label, surface)
     weight = _regime_weight(bucket, regime, surface, policy=policy)
-    confidence = _to_float((ml or {}).get("confidence"), _to_float(rec.get("confidence"), 0.0))
     overlay = build_risk_overlay(
         payload,
-        confidence,
         policy=policy,
         expected_current_price=_to_float(rec.get("current_price"), 0.0),
+        expected_excess=(ml or {}).get("r33_expected_excess"),
+        extreme_vol_admission=(ml or {}).get("extreme_vol_admission"),
+        admission_params=admission_params,
+        liquidity_pool=liquidity_pool,
     )
 
     scoring = policy["scoring"]

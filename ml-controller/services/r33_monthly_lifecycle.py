@@ -39,19 +39,26 @@ def gate_round_trip_cost() -> dict:
     result = load_merged_trading_config_with_contract()
     if result.contract.degraded:
         raise ValueError("r33_gate_cost_contract_degraded:" + str(result.contract.source))
+    cost = validated_round_trip_cost(result.config.get("fees"))
+    fees = result.config["fees"]
+    return {"round_trip_cost": cost, "owner": GATE_COST_OWNER, "source": result.contract.source,
+            "commission": fees["commission"], "tax": fees["tax"]}
+
+
+def validated_round_trip_cost(fees) -> float:
+    """buy commission + (sell commission + tax) from trading:config.fees, each rate a finite
+    non-negative number (the domain the Worker's paper fills accept) and the sum in (0, 1)."""
     try:
-        commission, tax = result.config["fees"]["commission"], result.config["fees"]["tax"]
+        commission, tax = fees["commission"], fees["tax"]
     except (KeyError, TypeError) as exc:
         raise ValueError("r33_gate_cost_fees_missing") from exc
-    # Same domain the Worker's paper fills accept: each rate a finite non-negative number.
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
                for v in (commission, tax)):
         raise ValueError("r33_gate_cost_fees_invalid")
     cost = float(commission + (commission + tax))
     if not 0 < cost < 1:
         raise ValueError("r33_round_trip_cost_invalid")
-    return {"round_trip_cost": cost, "owner": GATE_COST_OWNER, "source": result.contract.source,
-            "commission": commission, "tax": tax}
+    return cost
 
 
 def _canonical(value: Any) -> str:

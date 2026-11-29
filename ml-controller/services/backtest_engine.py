@@ -1151,6 +1151,11 @@ class Candidate:
     # 2026-04-20 #31 Mode B: real ML confidence loaded from D1 historical
     # predictions (None when running Mode A or no historical row available).
     confidence: Optional[float] = None
+    # Plan A extreme-vol E* gate: the R33 E-hat and the gate view of the serving table live on
+    # that date (l4_extreme_vol_admission.serving_view with signal_date = date). No loader fills
+    # them yet, so every extreme-vol candidate is skipped (a day without a gate, as in live).
+    r33_expected_excess: Optional[float] = None
+    extreme_vol_admission: Optional[dict[str, Any]] = None
     alpha_context: dict[str, Any] = field(default_factory=dict)
     alpha_allocation: dict[str, Any] = field(default_factory=dict)
 
@@ -1269,6 +1274,7 @@ def apply_alpha_framework_to_candidates(
     from services.alpha_framework import (
         apply_alpha_context,
         build_alpha_context,
+        build_liquidity_pool,
         normalize_alpha_policy,
         regime_aware_allocate,
     )
@@ -1276,6 +1282,10 @@ def apply_alpha_framework_to_candidates(
     policy = normalize_alpha_policy(alpha_policy)
     rows: list[dict[str, Any]] = []
     by_symbol = {candidate.symbol: candidate for candidate in candidates}
+    # The day's candidates are the pool the relative liquidity ban compares against (live: the scored pool).
+    liquidity_pool = build_liquidity_pool(
+        [(payload_by_symbol or {}).get(candidate.symbol) for candidate in candidates],
+        signal_date=max(str(candidate.date)[:10] for candidate in candidates))
     for candidate in candidates:
         row = {
             "symbol": candidate.symbol,
@@ -1288,7 +1298,9 @@ def apply_alpha_framework_to_candidates(
             "has_buy_signal": candidate.has_buy_signal,
             "watch_points": [],
         }
-        ml = {"confidence": row["confidence"], "forecast_pct": 0.0}
+        ml = {"confidence": row["confidence"], "forecast_pct": 0.0,
+              "r33_expected_excess": candidate.r33_expected_excess,
+              "extreme_vol_admission": candidate.extreme_vol_admission}
         ctx = build_alpha_context(
             row,
             ml,
@@ -1296,6 +1308,7 @@ def apply_alpha_framework_to_candidates(
             regime_label,
             regime_surface=regime_surface,
             policy=policy,
+            liquidity_pool=liquidity_pool,
         )
         apply_alpha_context(row, ml, ctx)
         candidate.alpha_context = row.get("alpha_context") or {}
@@ -2213,12 +2226,14 @@ def replay_screener_for_date(
             alpha_payload_by_symbol[symbol] = {
                 "prices": [
                     {
+                        "date": str(day)[:10],
                         "close": float(close),
                         "high": float(high),
                         "low": float(low),
                         "volume": float(volume),
                     }
-                    for close, high, low, volume in zip(
+                    for day, close, high, low, volume in zip(
+                        pnp["dates"],
                         pnp["close"],
                         pnp["high"],
                         pnp["low"],

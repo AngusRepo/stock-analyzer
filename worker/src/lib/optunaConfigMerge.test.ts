@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { L4_OPB_MARKET_PROXY_PATTERN } from './l4PolicySchema'
 import {
   COMPOSITE_OPTUNA_CONFIG_SOURCES,
   mergeCompositeOptunaCandidate,
@@ -103,4 +105,85 @@ assert.throws(
     { field: 'alphaFramework.allocation.alpha_strength', reason: 'l4_distribution_owns_allocation_params' },
   ])
   assert.deepEqual(candidate.skippedFields, [], 'v1 configs keep writing alphaFramework.allocation')
+}
+
+// Wei 11/28: l4Distribution.opb.market_proxy is owned by trading:config and never searched
+// by Optuna. No source may write it, whatever its params carry (config/kv/manifest.json
+// fields: optuna=false; ml-controller test_l4_opb_v3_replay locks the search spaces).
+{
+  const current = structuredClone(DEFAULT_TRADING_CONFIG) as any
+  current.l4Distribution = { policy_schema: 'l4-distribution-policy-v2', constraints: { risk_aversion: 2 },
+    opb: { schema_version: 'l4-opb-selection-arms-v3', market_proxy: '0050', arms: [{ id: 'base' }] } }
+  const before = JSON.stringify(current.l4Distribution)
+  const hostile = { market_proxy: '00999', marketProxy: '00999', opb: { market_proxy: '00999' },
+    l4Distribution: { opb: { market_proxy: '00999' } } }
+  const poisoned = Object.fromEntries(Object.entries(sources).map(([k, v]) => [k, { ...v, ...hostile }]))
+  poisoned.alpha_framework = { ...sources.alpha_framework, ...hostile,
+    alphaFramework: { ...(sources.alpha_framework.alphaFramework ?? {}), ...hostile } }
+  const merged = mergeCompositeOptunaCandidate(current, poisoned, mergeAlphaFrameworkConfig)
+  assert.equal(JSON.stringify(merged.config.l4Distribution), before, 'Optuna never touches l4Distribution')
+  assert.ok(!merged.updatedFields.some(field => /market_?proxy/i.test(field)), merged.updatedFields.join())
+  const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
+  const field = manifest.keys['trading:config'].fields['l4Distribution.opb.market_proxy']
+  assert.equal(field.optuna, false)
+  assert.equal(field.owner, 'trading:config')
+  assert.equal(new RegExp(field.pattern).source, L4_OPB_MARKET_PROXY_PATTERN.source)
+  for (const source of COMPOSITE_OPTUNA_CONFIG_SOURCES) assert.ok(!/market_?proxy/i.test(source))
+}
+
+// Plan A (Wei 11/29): the extreme-vol admission parameters are trading:config-owned and never
+// searched. Optuna's alpha_framework source keeps the live values and reports the skip.
+{
+  const current = structuredClone(DEFAULT_TRADING_CONFIG) as any
+  const live = { ...current.alphaFramework.riskOverlay }
+  const riskOverlay = { highVolThreshold: 0.041, extremeVolAdmissionConfidence: 0.6,
+    extreme_vol_admission_min_days: 2, extremeVolAdmissionQuantiles: [0], extremeVolAdmissionEwcBandwidth: 2,
+    // S2 (a), Wei 11/29: the threshold E* is measured at is not searched either.
+    extremeVolThreshold: 0.2, extreme_vol_threshold: 0.3 }
+  const merged = mergeCompositeOptunaCandidate(current, { ...sources, alpha_framework: { riskOverlay } }, mergeAlphaFrameworkConfig)
+  const overlay = merged.config.alphaFramework.riskOverlay
+  assert.equal(overlay.highVolThreshold, 0.041, 'other overlay fields still merge')
+  for (const key of ['extremeVolAdmissionConfidence', 'extremeVolAdmissionMinDays', 'extremeVolAdmissionMinRows',
+    'extremeVolAdmissionEwcBandwidth', 'extremeVolAdmissionQuantiles', 'extremeVolThreshold'] as const)
+    assert.deepEqual(overlay[key], live[key], key)
+  assert.deepEqual(merged.skippedFields.map(f => f.field).sort(), [
+    'alphaFramework.riskOverlay.extremeVolAdmissionConfidence',
+    'alphaFramework.riskOverlay.extremeVolAdmissionEwcBandwidth',
+    'alphaFramework.riskOverlay.extremeVolAdmissionQuantiles',
+    'alphaFramework.riskOverlay.extremeVolThreshold',
+    'alphaFramework.riskOverlay.extreme_vol_admission_min_days',
+    'alphaFramework.riskOverlay.extreme_vol_threshold',
+  ])
+  assert.ok(merged.skippedFields.every(f => f.reason === 'trading_config_owns_extreme_vol_admission'))
+  const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
+  const fields = manifest.keys['trading:config'].fields
+  for (const key of ['extremeVolAdmissionConfidence', 'extremeVolAdmissionMinDays', 'extremeVolAdmissionMinRows',
+    'extremeVolAdmissionEwcBandwidth', 'extremeVolAdmissionQuantiles', 'extremeVolThreshold'] as const) {
+    const field = fields[`alphaFramework.riskOverlay.${key}`]
+    assert.equal(field.optuna, false, key)
+    assert.equal(field.owner, 'trading:config', key)
+    assert.deepEqual(field.default, (DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay as any)[key], key)
+  }
+}
+
+// Overlay A (Wei 11/29): the relative liquidity ban is pre-registered (F15-F16) and never searched;
+// a legacy absolute threshold in an Optuna payload is dropped too.
+{
+  const current = structuredClone(DEFAULT_TRADING_CONFIG) as any
+  current.alphaFramework.riskOverlay.liquidityPoolMedianRatio = 0.9
+  const riskOverlay = { liquidityThinVolume: 300_000, liquidityPoolMedianRatio: 0.2, liquidity_pool_median_ratio: 3,
+    liquidityLowVolume: 1_000_000, liquidity_low_volume: 2 }
+  const merged = mergeCompositeOptunaCandidate(current, { ...sources, alpha_framework: { riskOverlay } }, mergeAlphaFrameworkConfig)
+  const overlay = merged.config.alphaFramework.riskOverlay as any
+  assert.equal(overlay.liquidityThinVolume, 300_000, 'the thin tier still merges')
+  assert.equal(overlay.liquidityPoolMedianRatio, 0.9, 'the live ratio is kept')
+  assert.ok(!('liquidityLowVolume' in overlay) && !('liquidity_low_volume' in overlay))
+  const skipped = merged.skippedFields.filter(f => f.reason === 'trading_config_owns_liquidity_ban').map(f => f.field).sort()
+  assert.deepEqual(skipped, ['alphaFramework.riskOverlay.liquidityLowVolume', 'alphaFramework.riskOverlay.liquidityPoolMedianRatio',
+    'alphaFramework.riskOverlay.liquidity_low_volume', 'alphaFramework.riskOverlay.liquidity_pool_median_ratio'])
+  const field = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
+    .keys['trading:config'].fields['alphaFramework.riskOverlay.liquidityPoolMedianRatio']
+  assert.equal(field.optuna, false)
+  assert.equal(field.owner, 'trading:config')
+  assert.equal(field.default, DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay.liquidityPoolMedianRatio)
 }

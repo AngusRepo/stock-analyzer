@@ -30,6 +30,8 @@ def recommendation_source_identity() -> dict[str, str]:
         'fundamental_quality.py', 'pit_sector_alpha.py', 'sector_flow_pit_history.py',
         'active8_score_semantics.py', 'r33_ensemble.py', 'r33_rank_pool.py', 'r33_isotonic_calibration.py',
         'r33_crossfit_serving.py', 'r33_calibration_job.py', 'r33_serving_inputs.py', 'r33_cutover.py',
+        # Plan A: the risk overlay's extreme-vol E* gate (alpha_framework.build_risk_overlay).
+        'l4_extreme_vol_admission.py',
         # The R33 training roster owner (G-I): a roster change is a new-grant release, never a reuse.
         'alpha_model_roster.py')}
 

@@ -57,6 +57,31 @@ def test_signal_is_ehat_against_cost_and_unscored_is_no_signal():
     assert {"BUY", "SELL"} <= signals            # the fixture table reaches both sides
 
 
+def test_every_r33_name_carries_the_gate_view_at_its_own_signal_date():
+    # attach_ensemble_v2 puts the E* view (plan A) beside ensemble_v2: the overlay reads it and
+    # checks the gate's labels precede signal_date. Scored names carry the rank-pool signal date;
+    # an unscored name has none, so its gate can never admit it.
+    from services import l4_extreme_vol_admission as gate
+    predictions, _snapshot = _chain(extra={"X9": _prediction(0.3)})
+    calibration = _ensemble()["serving_calibration"]
+    for symbol, prediction in predictions.items():
+        view = prediction["extreme_vol_admission"]
+        assert view["schema_version"] == gate.VIEW_SCHEMA, symbol
+        assert view["calibration_checksum"] == calibration["payload_checksum"], symbol
+        assert view["signal_date"] == (None if symbol == "X9" else DAY), symbol
+        assert view == gate.serving_view(calibration, round_trip_cost=COST, signal_date=view["signal_date"])
+    # Re-attaching never keeps a stale view.
+    again = deepcopy(predictions["P6"])
+    again["extreme_vol_admission"] = {"stale": True}
+    attach_ensemble_v2(again, _ensemble(), POOL_MODELS, round_trip_cost=COST)
+    assert again["extreme_vol_admission"] == predictions["P6"]["extreme_vol_admission"]
+    # A failed attach leaves no view from an earlier artifact behind (the overlay would read it).
+    failed = deepcopy(predictions["P6"])
+    with pytest.raises(ValueError, match="r33_round_trip_cost_invalid"):
+        attach_ensemble_v2(failed, _ensemble(), POOL_MODELS, round_trip_cost=None)
+    assert "extreme_vol_admission" not in failed and "ensemble_v2" not in failed
+
+
 def test_r33_ensemble_validates_whole_and_matches_serving_pool():
     validate_active8_ensemble_artifact(_ensemble(), POOL_MODELS)
     other = deepcopy(POOL_MODELS)

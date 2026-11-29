@@ -24,7 +24,17 @@ const MINIMUM_ECONOMIC_PAIRED_DELTA = 0.001
 const MIN_REPLACEMENT_POWER = 0.8
 const REPLACEMENT_FAMILYWISE_ALPHA = 0.05
 const ONE_SIDED_95_Z = 1.6448536269514722
-export const STRATEGY_REPLACEMENT_POLICY_VERSION_V7 = 'strategy-replacement-policy-v7-hac4-holm-planning-v2'
+// planning-v3: the absolute cost-net LCB gates (candidate and final portfolio) use EWC +
+// Student-t; under the real T+5 absolute series the Bartlett(4)+z gate rejected a zero mean
+// 14-24% of the time at 30-76 dates (nominal 5%). The paired-delta test is unchanged.
+export const STRATEGY_REPLACEMENT_POLICY_VERSION_V7 = 'strategy-replacement-policy-v7-hac4-ewcabs-holm-planning-v3'
+// Run ids carry the policy generation so a new policy never reuses an old policy's run row.
+const STRATEGY_MARGINAL_EDGE_RUN_GENERATION = 'planning-v3'
+// Equal-weighted cosine long-run variance (Lazarus, Lewis, Stock and Watson 2018, "HAR Inference:
+// Recommendations for Practice", JBES): nu = round(0.4 * T^(2/3)) cosine terms, Student-t(nu)
+// critical values. A statistical rule, not a trading parameter: no KV entry.
+const EWC_DEGREES_OF_FREEDOM_COEFFICIENT = 0.4
+const EWC_DEGREES_OF_FREEDOM_EXPONENT = 2 / 3
 
 export const STRATEGY_REPLACEMENT_POLICY_V6 = Object.freeze({
   schema_version: STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION_V6,
@@ -45,6 +55,8 @@ export const STRATEGY_REPLACEMENT_POLICY_V7 = Object.freeze({
   outcome_horizon_trading_days: T_PLUS_OUTCOME_HORIZON_TRADING_DAYS,
   dependence_adjustment: 'newey_west_bartlett' as const,
   hac_lag: REPLACEMENT_HAC_LAG,
+  absolute_dependence_adjustment: 'equal_weighted_cosine_student_t' as const,
+  absolute_ewc_degrees_of_freedom_rule: 'round(0.4*dates^(2/3))' as const,
   candidate_prefilter_min_observation_dates: MIN_EDGE_DATES,
   candidate_prefilter_min_marginal_edge_lcb90_exclusive: 0,
   candidate_prefilter_min_absolute_hit_return_mean_exclusive: 0,
@@ -236,6 +248,8 @@ export interface DependenceAdjustedConfidenceV7 {
   lcb95Hac: number | null
   oneSidedPValue: number | null
   powerAtMinimumEconomicDelta: number | null
+  longRunVarianceEstimator?: 'newey_west_bartlett' | 'equal_weighted_cosine'
+  degreesOfFreedom?: number | null
 }
 
 export interface HolmCorrectionInputV7 {
@@ -352,6 +366,71 @@ export function evaluateDependenceAdjustedMeanV7(
     lcb95Hac,
     oneSidedPValue,
     powerAtMinimumEconomicDelta,
+  }
+}
+
+// One-sided 95% Student-t quantiles, df 1..30 (scipy.stats.t.ppf(0.95, df), 6 d.p.).
+const ONE_SIDED_95_T_BY_DF = [
+  6.313752, 2.919986, 2.353363, 2.131847, 2.015048, 1.94318, 1.894579, 1.859548, 1.833113, 1.812461,
+  1.795885, 1.782288, 1.770933, 1.76131, 1.75305, 1.745884, 1.739607, 1.734064, 1.729133, 1.724718,
+  1.720743, 1.717144, 1.713872, 1.710882, 1.708141, 1.705618, 1.703288, 1.701131, 1.699127, 1.697261,
+]
+
+export function oneSided95StudentTCritical(degreesOfFreedom: number): number | null {
+  if (!Number.isInteger(degreesOfFreedom) || degreesOfFreedom < 1) return null
+  if (degreesOfFreedom <= ONE_SIDED_95_T_BY_DF.length) return ONE_SIDED_95_T_BY_DF[degreesOfFreedom - 1]
+  // Cornish-Fisher expansion of t(df) around the normal quantile; |error| < 1e-4 for df > 30.
+  const z = ONE_SIDED_95_Z
+  const df = degreesOfFreedom
+  return z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+    + (3 * z ** 7 + 19 * z ** 5 + 17 * z ** 3 - 15 * z) / (384 * df ** 3)
+}
+
+export function ewcDegreesOfFreedom(dates: number): number {
+  return Math.max(1, Math.min(dates - 1,
+    Math.round(EWC_DEGREES_OF_FREEDOM_COEFFICIENT * dates ** EWC_DEGREES_OF_FREEDOM_EXPONENT)))
+}
+
+/**
+ * One-sided 95% LCB of a chronological T+5 mean with an equal-weighted cosine (EWC)
+ * long-run variance and Student-t(nu) critical values. The t-statistic is
+ * asymptotically pivotal under weak dependence (fixed-b), so the overlap does not
+ * need a lag guess; no iid floor (it would break the t(nu) calibration).
+ */
+export function evaluateAbsoluteMeanEwcV7(input: number[]): DependenceAdjustedConfidenceV7 {
+  const values = input.filter((value) => Number.isFinite(value))
+  const dates = values.length
+  const average = mean(values)
+  const empty = {
+    dates, mean: average, hacLag: 0, hacLongRunVariance: null, hacStandardError: null, effectiveDates: null,
+    lcb95Hac: null, oneSidedPValue: null, powerAtMinimumEconomicDelta: null,
+    longRunVarianceEstimator: 'equal_weighted_cosine' as const, degreesOfFreedom: null,
+  }
+  if (average == null || dates < 2) return empty
+  const degreesOfFreedom = ewcDegreesOfFreedom(dates)
+  const centered = values.map((value) => value - average)
+  const gamma0 = centered.reduce((sum, value) => sum + value * value, 0) / dates
+  let longRunVariance = 0
+  for (let term = 1; term <= degreesOfFreedom; term += 1) {
+    let projection = 0
+    for (let index = 0; index < dates; index += 1) {
+      projection += centered[index] * Math.cos(Math.PI * term * (index + 0.5) / dates)
+    }
+    longRunVariance += 2 * projection * projection / dates
+  }
+  longRunVariance /= degreesOfFreedom
+  const critical = oneSided95StudentTCritical(degreesOfFreedom)!
+  const standardError = Math.sqrt(longRunVariance / dates)
+  const effectiveDates = gamma0 <= Number.EPSILON || longRunVariance <= Number.EPSILON
+    ? dates
+    : Math.max(1, Math.min(dates, dates * gamma0 / longRunVariance))
+  return {
+    ...empty,
+    hacLongRunVariance: longRunVariance,
+    hacStandardError: standardError,
+    effectiveDates,
+    lcb95Hac: average - critical * standardError,
+    degreesOfFreedom,
   }
 }
 
@@ -862,7 +941,7 @@ export function evaluatePairedStrategyReplacementsV7(
       const candidateTurnover = strategyTurnover(candidateSeries)
       const incumbentTurnover = strategyTurnover(incumbentSeries)
       const candidateAbsoluteMean = mean(candidateSeries.map((row) => row.absolute))
-      const candidateAbsoluteConfidence = evaluateDependenceAdjustedMeanV7(candidateSeries.map((row) => row.absolute))
+      const candidateAbsoluteConfidence = evaluateAbsoluteMeanEwcV7(candidateSeries.map((row) => row.absolute))
       const rejectionReasons: string[] = []
       if (paired.dates < MIN_EDGE_DATES) rejectionReasons.push('paired_dates_below_minimum')
       if (paired.effectiveDates == null || paired.effectiveDates < MIN_EFFECTIVE_PAIRED_DATES) {
@@ -985,7 +1064,7 @@ export function evaluatePairedStrategyReplacementsV7(
   const finalDates = evaluateStrategyPortfolioEdgeV4(cells, finalWeights)
   const globalPaired = pairedPortfolioSummaryV7(finalDates, baselineDates)
   const globalAbsoluteMean = mean(finalDates.map((row) => row.absoluteReturn))
-  const globalAbsoluteConfidence = evaluateDependenceAdjustedMeanV7(finalDates.map((row) => row.absoluteReturn))
+  const globalAbsoluteConfidence = evaluateAbsoluteMeanEwcV7(finalDates.map((row) => row.absoluteReturn))
   const baselineMdd = maxDrawdown(baselineDates.map((row) => row.absoluteReturn))
   const finalMdd = maxDrawdown(finalDates.map((row) => row.absoluteReturn))
   const baselineTurnover = strategyTurnover(strategyPortfolioSelections(cells, baselineWeights))
@@ -1202,7 +1281,7 @@ export async function refreshStrategyMarginalEdgeV4(
   const paired = replacement.globalPaired
   const finalOwnerKeys = new Set(replacement.finalWeights.keys())
 
-  const runId = `strategy-marginal-edge-v7-${asOfDate}-${fingerprint}-planning-v2`
+  const runId = `strategy-marginal-edge-v7-${asOfDate}-${fingerprint}-${STRATEGY_MARGINAL_EDGE_RUN_GENERATION}`
   const navOwnsRegistry = await navOwnsStrategyReplacement(db)
   if (!navOwnsRegistry && previousHead?.run_id === runId) {
     const existing = await db.prepare('SELECT status FROM strategy_marginal_edge_runs_v4 WHERE run_id=?')

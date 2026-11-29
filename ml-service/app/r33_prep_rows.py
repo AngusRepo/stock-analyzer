@@ -60,7 +60,10 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
             rows[symbol] = np.asarray(matrix[position], dtype=np.float64).reshape(1, -1)
     return {"schema_version": SCHEMA, "names": names, "rows": rows,
             "receipt_checksum": receipt["receipt_checksum"], "signal_date": signal_date,
-            "pit_contract_version": receipt.get("pit_contract_version")}
+            "pit_contract_version": receipt.get("pit_contract_version"),
+            # N13: the sealed captures this prep was built from; a market-conditioner challenger's
+            # block for the day is built from them (app.market_conditioner_release.serving_blocks).
+            "market_capture": {key: receipt.get(key) for key in ("price_capture", "institutional_capture", "global_capture")}}
 
 
 def load_views(bucket, sources: dict, *, signal_date: str, symbols) -> dict:

@@ -18,7 +18,7 @@
   "TabM_MKT16": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
  },
  "block_precheck_receipt": {
-  "schema_version": "market-challenger-block-precheck-v1",
+  "schema_version": "market-challenger-block-precheck-v2",
   "status": "ok",
   "reason": null,
   "through": "2026-12-04",

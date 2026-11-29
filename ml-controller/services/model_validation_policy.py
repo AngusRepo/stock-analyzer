@@ -22,6 +22,9 @@ MODEL_FAMILY_BY_NAME: dict[str, str] = {
     "iTransformer": "learned_sequence",
     "TimesFM": "l2_feature_sidecar",
 }
+# N13: a market-conditioner challenger is validated under its base family's policy.
+MODEL_FAMILY_BY_NAME.update({f"{family}_MKT{arm}": MODEL_FAMILY_BY_NAME[family]
+                             for family in ("LightGBM", "ExtraTrees", "TabM") for arm in ("0", "9", "16")})
 
 _RESEARCH_STAGE_NAMES = {"research", "research_benchmark", "benchmark", "model_upgrade"}
 _PROMOTION_STAGE_NAMES = {"promotion", "final_promotion", "champion_promotion"}

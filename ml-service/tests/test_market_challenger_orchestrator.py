@@ -248,7 +248,8 @@ def without_challengers(manifest):
         return {k: v for k, v in value.items() if k != "challenger_models"}
     windows = [{**{k: v for k, v in w.items() if k != "challenger_metrics"}, "model_coverage": coverage(w["model_coverage"])}
                for w in manifest["windows"]]
-    aggregate = {**{k: v for k, v in manifest["aggregate"].items() if k != "elapsed_s"},
+    # challenger_promotion_evidence (N13) is the challengers' own outer-OOF evidence, never the champion's.
+    aggregate = {**{k: v for k, v in manifest["aggregate"].items() if k not in ("elapsed_s", "challenger_promotion_evidence")},
                  "model_coverage": coverage(manifest["aggregate"]["model_coverage"])}
     rest = {k: v for k, v in manifest.items() if k not in ("windows", "aggregate")}
     return json.dumps({**rest, "windows": windows, "aggregate": aggregate}, sort_keys=True)
@@ -357,6 +358,9 @@ def test_champion_results_are_final_before_the_tail_and_identical_to_the_kill_sw
     assert all("challenger_metrics" in w for w in with_challengers["windows"])
     assert not any("challenger_metrics" in w for w in published["manifest"]["windows"])
     assert without_challengers(with_challengers) == without_challengers(published["manifest"])
+    assert "challenger_promotion_evidence" not in published["manifest"]["aggregate"]
+    assert set(with_challengers["aggregate"]["challenger_promotion_evidence"]) == {
+        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
     assert with_challengers["windows"][2]["GNN_result"] == {"error": "train_gnn_graphsage_universal failed"}
 
 

@@ -769,6 +769,85 @@ def _apply_tabm_torch_batch_predictions(
             _record_feature_error(ctx, f"TabM: {exc}")
 
 
+def _apply_market_challenger_predictions(
+    contexts: list[_FeatureBatchContext],
+    pool: dict | None,
+    model_status: dict[str, str],
+) -> None:
+    """N13: score each servable market-conditioner challenger the published roster holds.
+
+    Its row is the stock's sealed prep row (the artifact's PIT view) passed through the same
+    apply_block the trainer ran, with the day's block built from the serving prep's own sealed
+    captures (app.market_conditioner_release). A failure is that alias's error for the day or the
+    symbol, never another model's; nothing is median-filled."""
+    from .alpha_model_roster import R33_CHALLENGER_MODELS
+    aliases = [name for name in R33_CHALLENGER_MODELS if name in (model_status or {})]
+    if not aliases:
+        return
+    from . import market_conditioner_release as release
+    from .model_store import _get_bucket
+    from .r33_prep_rows import PREP_VIEWS
+    views = PREP_VIEWS.get()
+    for alias in aliases:
+        status = _require_model_status(model_status, alias)  # present: aliases come from model_status
+        if status in ("retired", "challenger"):  # the families' rule
+            for ctx in contexts:
+                _record_feature_error(ctx, f"{alias}: skipped by model_pool status={status}")
+            continue
+        try:
+            if views is None:
+                raise ValueError("market_conditioner_requires_r33_prep_views")
+            signal_date = str(views[None]["signal_date"])
+            family, arm = release.challenger_base(alias)
+            # An arm without added columns (mkt0) needs no capture, so it never fails on one.
+            blocks = release.serving_blocks(views, bucket_factory=_get_bucket) if release.arm_blocks(arm) else {}
+            conditioner = release.serving_conditioner(alias, blocks)
+            if family == "TabM":
+                from .tabm_batch_runtime import load_tabm_artifact, predict_tabm_scores
+                artifact = load_tabm_artifact(pool=pool, model_name=alias)
+                _require_runtime_artifact_identity(alias, artifact, pool or {})
+                meta = artifact.metadata
+
+                def predict(x_batch, artifact=artifact):
+                    return predict_tabm_scores(artifact, features=x_batch)
+            else:
+                identity = _active_model_artifact_identity(alias, pool or {})
+                model_obj, meta = _load_feature_artifact(
+                    alias,
+                    explicit_path=identity["artifact_path"],
+                    explicit_metadata_path=identity["metadata_path"],
+                    expected_version=identity["version"],
+                    expected_artifact_id=identity["artifact_id"],
+                    expected_checksum=identity["checksum"],
+                    require_governed_artifact=True,
+                )
+                if model_obj is None:
+                    raise ValueError("not found in GCS")
+
+                def predict(x_batch, model_obj=model_obj):
+                    return model_obj.predict(x_batch)
+        except Exception as exc:  # noqa: BLE001 - this alias only.
+            for ctx in contexts:
+                _record_feature_error(ctx, f"{alias}: {exc}")
+            continue
+        rows: list[tuple[_FeatureBatchContext, np.ndarray]] = []
+        for ctx in contexts:
+            try:
+                x_latest, feature_names = _feature_view(ctx, _artifact_pit_version(meta))
+                rows.append((ctx, release.serving_row(x_latest, feature_names, signal_date, conditioner, meta)))
+            except Exception as exc:  # noqa: BLE001
+                _record_feature_error(ctx, f"{alias}: {exc}")
+        if not rows:
+            continue
+        try:
+            preds = np.asarray(predict(np.vstack([row for _ctx, row in rows]))).reshape(-1)
+            for (ctx, _row), pred in zip(rows, preds):
+                _record_feature_score(ctx, alias, pred)
+        except Exception as exc:  # noqa: BLE001
+            for ctx, _row in rows:
+                _record_feature_error(ctx, f"{alias}: batch_contract_failed:{type(exc).__name__}: {exc}")
+
+
 def _apply_active8_shadow_feature_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict,
@@ -1045,6 +1124,7 @@ def _build_feature_model_batch_runtime_overrides(
                 _record_feature_error(ctx, f"{model_name}: not found in GCS")
             continue
         _apply_artifact_batch_predictions(contexts, model_name, model_obj, meta)
+    _apply_market_challenger_predictions(contexts, pool, model_status)
 
     if pool:
         for model_name in _shadow_challenger_names(pool):

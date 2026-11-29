@@ -344,8 +344,11 @@ def predict_stock_v2(req: PredictRequest) -> dict:
     r33 = (pool_snapshot.get("active8_ensemble") or {}).get("kind") == R33_KIND
     rank_scores: dict[str, float] = {}
     non_finite: list[str] = []
+    from .alpha_model_roster import R33_CHALLENGER_MODELS
+    # N13: an R33 roster's servable market-conditioner challengers are feature models too.
+    feature_models = set(_FEATURE_MODEL_NAMES_V2) | (set(R33_CHALLENGER_MODELS) if r33 else set())
     for model_name, raw_score in precomputed.items():
-        if model_name not in _FEATURE_MODEL_NAMES_V2:
+        if model_name not in feature_models:
             continue
         score = float(raw_score)
         if not np.isfinite(score):

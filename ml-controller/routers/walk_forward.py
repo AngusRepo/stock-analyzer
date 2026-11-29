@@ -53,7 +53,8 @@ class WalkForwardRequest(BaseModel):
     resume_manifest_path: str | None = None
     knowledge_cutoff_date: str | None = None
     expected_producer_source_sha: str | None = None
-    # OOF-only challengers: fold artifacts stay in GCS, outside model_set, D1 and full-fit.
+    # Fold-stage challengers: fold artifacts stay in GCS, outside model_set and D1. A servable
+    # market-conditioner challenger the roster selects full-fits later through the release (N13).
     challenger_models: list[str] = Field(default_factory=list)
     challenger_models_disabled: bool = False
 
@@ -526,9 +527,12 @@ _ACTIVE8_FULL_FIT_MODELS = _ACTIVE8_TREE_MODELS | _ACTIVE8_LIFECYCLE_MODELS | {"
 
 
 def _slot_ordered(names) -> list[str]:
-    from services.alpha_model_roster import LEGACY_MODELS, TIMEXER_MODELS
+    from services.alpha_model_roster import LEGACY_MODELS, r33_slot_order
     names = set(names)
-    return [name for name in (LEGACY_MODELS if "DLinear" in names else TIMEXER_MODELS) if name in names]
+    if "DLinear" in names:
+        return [name for name in LEGACY_MODELS if name in names]
+    # Families in slot order, then servable challengers (N13); an unknown name raises.
+    return list(r33_slot_order(names))
 
 
 def build_oof_full_fit_feature_consensus(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -642,20 +646,38 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
         else {}
     )
     from services.alpha_model_roster import model_order
-    from services.active8_release_model_profiles import MODEL_PROFILE_SCHEMA_VERSION, model_profiles
+    from services.active8_release_model_profiles import (
+        MODEL_PROFILE_SCHEMA_VERSION, challenger_profiles, model_profiles)
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
-    from services.active8_release_training_contract import release_roster
+    from services.active8_release_training_contract import release_challenger_models, release_roster
     profiles = model_profiles(schema_version=profile_schema)
+    challenger_pool = challenger_profiles(schema_version=profile_schema)
     candidate_models = set(model_order(profiles,complete=True))
     if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
         raise ValueError("oof_full_fit_roster_profile_mismatch")
-    expected_models = set(release_roster(profiles, None if release_models is None else list(release_models)))
+    release_order = release_roster(profiles, None if release_models is None else list(release_models),
+                                   challengers=challenger_pool)
+    expected_models = set(release_order)
+    challenger_models = list(release_challenger_models(release_order))
     deselected_models = sorted(candidate_models - expected_models)
     release_models = sorted(expected_models)
+    # N13: a servable challenger in S carries the same outer-OOF evidence as a family, from the
+    # cohort aggregate's own key (modal_app walk-forward aggregate); a family's evidence is untouched.
+    challenger_evidence = (
+        aggregate.get("challenger_promotion_evidence")
+        if isinstance(aggregate.get("challenger_promotion_evidence"), dict)
+        else {}
+    )
+    evidence_by_model = {
+        **evidence_by_model,
+        **{name: challenger_evidence[name] for name in challenger_models if name in challenger_evidence},
+    }
     requested_promotion_models = sorted([
-        str(name) for name in (aggregate.get("full_fit_eligible_models") or [])
+        *(str(name) for name in (aggregate.get("full_fit_eligible_models") or [])),
+        *(name for name in challenger_models
+          if isinstance(challenger_evidence.get(name), dict) and challenger_evidence[name].get("decision") == "PASS"),
     ])
-    unknown = sorted(set(requested_promotion_models) - candidate_models)
+    unknown = sorted(set(requested_promotion_models) - candidate_models - set(challenger_models))
     promotion_eligible_models = sorted([
         name
         for name in requested_promotion_models
@@ -762,6 +784,7 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
         "prep_manifest": prep,
         "release_models": release_models,
         **({"deselected_models": deselected_models} if deselected_models else {}),
+        **({"challenger_models": challenger_models} if challenger_models else {}),
         "model_profile_schema_version":profile_schema,
         "promotion_eligible_models": promotion_eligible_models,
         "tree_models": tree_models,
@@ -1003,6 +1026,7 @@ def _materialize_completed_oof_release_aliases(
     release_models: list[str],
     bucket: object | None = None,
 ) -> dict[str, Any]:
+    from services.r33_roster_selection import release_evidence_gap
     from services.active8_ensemble_artifact import (
         Active8EnsembleValidationError,
         build_active8_ensemble_artifact,
@@ -1068,11 +1092,10 @@ def _materialize_completed_oof_release_aliases(
             str(row.get("training_run_id") or "") == expected_run_id
             and str(row.get("artifact_id") or "") == f"{model_name}:{version}:oof_full_fit_release"
             and str(row.get("state") or "") not in {"registration_failed", "rejected"}
-            and evidence.get("schema_version") == "model-cpcv-evidence-v1"
-            and evidence.get("method") == "outer_purged_walk_forward_rank_ic"
+            # The release-evidence rule (release_evidence_gap) plus this row's recorded decision.
+            and release_evidence_gap(evidence, OOF_PROMOTION_MIN_FOLDS) is None
             and evidence.get("decision") in {"PASS", "FAIL"}
             and isinstance(evidence.get("passed"), bool)
-            and int(evidence.get("folds") or 0) >= 5
             and str(metadata.get("target_semantic_version") or "") == target_semantic
             and checksum_value.startswith("sha256:")
             and len(checksum_value.removeprefix("sha256:")) == 64
@@ -1827,7 +1850,8 @@ async def dispatch_oof_full_fit_training(
         candidate_type="oof_full_fit_release",
         drift_target_models=plan["release_models"],
         # The selected subset S only; a whole-candidate release keeps today's request and contract.
-        release_roster=_slot_ordered(plan["release_models"]) if plan.get("deselected_models") else None,
+        release_roster=(_slot_ordered(plan["release_models"])
+                        if plan.get("deselected_models") or plan.get("challenger_models") else None),
         train_model_groups=plan["train_model_groups"],
         model_profile_schema_version=plan["model_profile_schema_version"],
         artifact_lifecycle_targets=plan["artifact_lifecycle_targets"],

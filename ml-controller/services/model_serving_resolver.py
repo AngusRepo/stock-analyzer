@@ -71,6 +71,9 @@ ARTIFACT_EXTENSIONS = {
     "iTransformer": "zip",
     "TimesFM": "json",
 }
+# N13: a served market-conditioner challenger keeps its base family's runtime format.
+from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
+ARTIFACT_EXTENSIONS.update({alias: ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
 
 
 def _d1_env_configured() -> bool:
@@ -260,6 +263,17 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
                     f"artifact_gnn_graph_semantic_{graph_semantic or 'missing'}_"
                     f"expected_{FORMAL_GNN_GRAPH_SEMANTIC_VERSION}"
                 )
+    if model_name in _CHALLENGER_BASE:
+        if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
+            return "artifact_candidate_type_not_canonical_oof_release"
+        metadata = _artifact_metadata(artifact)
+        target_semantic = str(metadata.get("target_semantic_version") or "").strip()
+        if target_semantic != LABEL_SCHEMA_VERSION:
+            return f"artifact_target_semantic_{target_semantic or 'missing'}_expected_{LABEL_SCHEMA_VERSION}"
+        from services.active8_release_model_profiles import market_challenger_metadata_blocker
+        reason = market_challenger_metadata_blocker(model_name, metadata)
+        if reason:
+            return f"artifact_market_challenger_{reason}_invalid"
     if artifact_role == "l2_feature_sidecar":
         from services.timesfm_evidence_contract import verified_evidence
         if (str(artifact.get("candidate_type") or "") != "timesfm_l175_l2_feature_release"

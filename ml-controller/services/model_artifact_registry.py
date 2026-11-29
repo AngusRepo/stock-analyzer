@@ -108,8 +108,17 @@ PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
     "iTransformer": "zip",
     "TimesFM": "json",
 }
+# N13: a servable market-conditioner challenger the roster selection admitted is a release artifact
+# under its alias (universal/<alias lower>/), with its base family's runtime format.
+from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
+MARKET_CHALLENGER_ARTIFACT_NAMES = frozenset(_CHALLENGER_BASE)
+PRODUCTION_ARTIFACT_EXTENSIONS.update({
+    alias: PRODUCTION_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
 PRODUCTION_ARTIFACT_MODEL_NAMES = frozenset(PRODUCTION_ARTIFACT_EXTENSIONS)
 ACTIVE8_ARTIFACT_MODEL_NAMES = PRODUCTION_ARTIFACT_MODEL_NAMES - {"TimesFM"}
+# The legacy zero-weight per-model shadow slots (live shadow / observation selection) are the
+# families'; a challenger is served only inside its R33 roster bundle.
+ACTIVE8_SHADOW_MODEL_NAMES = ACTIVE8_ARTIFACT_MODEL_NAMES - MARKET_CHALLENGER_ARTIFACT_NAMES
 SEQUENCE_ARTIFACT_MODEL_NAMES = frozenset({"DLinear", "TimeXer", "PatchTST", "iTransformer"})
 ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION = "active8-family-feature-contract-v4"
 SUPPORTED_ACTIVE8_FAMILY_FEATURE_CONTRACTS = {
@@ -1980,7 +1989,14 @@ def artifact_promotion_blockers(row: dict[str, Any], *, champion_version: str | 
             "Regenerate a family-specific feature contract matching the trained model profile; do not infer parity from a column count.",
         )
 
-    if contract_required and model_name == "TabM" and feature_schema == ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION:
+    base_family = _CHALLENGER_BASE.get(model_name, (model_name, ""))[0]
+    if contract_required and model_name in MARKET_CHALLENGER_ARTIFACT_NAMES:
+        from services.active8_release_model_profiles import market_challenger_metadata_blocker
+        reason = market_challenger_metadata_blocker(model_name, metadata)
+        if reason:
+            add("market_challenger_artifact_contract_invalid", "Market-conditioner challenger arm is unattested",
+                f"Register the alias metadata the challenger full-fit wrote ({reason}); never relabel a family artifact.")
+    if contract_required and base_family == "TabM" and feature_schema == ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION:
         if (feature_contract.get("input_semantics") != "full_governed_tabular_universe"
                 or _nested_dict(metadata.get("feature_policy")).get("selection_required") is not False):
             add("tabm_full_feature_contract_mismatch", "TabM full-feature input is not attested",
@@ -2397,7 +2413,7 @@ def build_live_shadow_candidate_selection(
     }
     selected: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = list(selection.get("suppressed") or [])
-    for model_name in sorted(ACTIVE8_ARTIFACT_MODEL_NAMES):
+    for model_name in sorted(ACTIVE8_SHADOW_MODEL_NAMES):
         model_selection = (selection.get("models") or {}).get(model_name)
         if not isinstance(model_selection, dict):
             continue
@@ -2442,7 +2458,7 @@ def build_active8_observation_candidate_selection(
     selection = build_candidate_selection(rows)
     selected: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = list(selection.get("suppressed") or [])
-    for model_name in sorted(ACTIVE8_ARTIFACT_MODEL_NAMES):
+    for model_name in sorted(ACTIVE8_SHADOW_MODEL_NAMES):
         model_selection = (selection.get("models") or {}).get(model_name)
         if not isinstance(model_selection, dict):
             continue
@@ -2604,7 +2620,7 @@ def update_live_gate_from_ic(
         for candidate in (selection.get("selected") or [])
         if isinstance(candidate, dict)
         and candidate.get("artifact_id")
-        and str(candidate.get("model_name") or "") in ACTIVE8_ARTIFACT_MODEL_NAMES
+        and str(candidate.get("model_name") or "") in ACTIVE8_SHADOW_MODEL_NAMES
     }
 
     updates: list[dict[str, Any]] = []

@@ -345,6 +345,67 @@ def _r33_profiles() -> dict:
     return profiles
 
 
+# Market-conditioner challengers (ml-service app/market_conditioner.py): the base family's R33
+# profile plus its arm. Feature counts are data/feature_registry/market_conditioner_contract_v1.json
+# arms[*].feature_count (a test pins the two equal).
+MARKET_CONDITIONER_RELEASE_MODE = "market_conditioner_ablation_v1"
+MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {"mkt0": 129, "mkt9": 138, "mkt16": 145}
+
+
+def market_challenger_metadata_blocker(model_name: str, metadata: dict[str, Any]) -> str | None:
+    """Structural check of a challenger artifact's market_conditioner block (ml-service
+    market_conditioner_release.artifact_conditioner_metadata), for the registry and the serving
+    resolver: alias, base, arm, and the arm's feature names equal to the artifact's, bound by the
+    training receipt's sha256 and the arm's declared count. None when it holds."""
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    if model_name not in R33_CHALLENGER_BASE:
+        return "not_a_challenger"
+    family, arm = R33_CHALLENGER_BASE[model_name]
+    metadata = metadata if isinstance(metadata, dict) else {}
+    block = metadata.get("market_conditioner") if isinstance(metadata.get("market_conditioner"), dict) else {}
+    names = block.get("feature_names")
+    if (block.get("schema_version") != "market-conditioner-artifact-v1" or block.get("alias") != model_name
+            or block.get("base_model") != family or block.get("arm") != arm
+            or str(metadata.get("model_name") or "") != model_name):
+        return "identity"
+    if (not isinstance(names, list) or names != metadata.get("feature_names")
+            or len(names) != MARKET_CONDITIONER_ARM_FEATURE_COUNTS.get(arm)):
+        return "feature_names"
+    receipt = block.get("receipt") if isinstance(block.get("receipt"), dict) else {}
+    digest = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()
+    if receipt.get("feature_names_sha256") != digest or receipt.get("arm") != arm:
+        return "receipt"
+    return None
+
+
+def challenger_profiles(*, execution_profile: str | None = None,
+                        schema_version: str = MODEL_PROFILE_SCHEMA_VERSION) -> dict[str, dict[str, Any]]:
+    """{alias: profile} for the servable challengers of a profile schema; only R33 has them.
+
+    The fold OOF trained the alias on its base family's payload plus the arm (modal_app fold
+    challenger slot); the full-fit uses the same payload, so the served model is the validated one."""
+    if schema_version != R33_PROFILE:
+        return {}
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS
+    base = model_profiles(execution_profile=execution_profile, schema_version=schema_version)
+    out: dict[str, dict[str, Any]] = {}
+    for alias in R33_CHALLENGER_MODELS:
+        family, arm = R33_CHALLENGER_BASE[alias]
+        if family not in base:
+            continue
+        profile = copy.deepcopy(base[family])
+        profile["runtime"].update(challenger_base=family, market_conditioner_arm=arm)
+        profile["payload_config"].update(
+            feature_release_mode=MARKET_CONDITIONER_RELEASE_MODE, market_conditioner_arm=arm,
+            challenger_model=family, oof_model_alias=alias)
+        if family in {"LightGBM", "ExtraTrees"}:
+            profile["required_effective_config"].update(
+                feature_count=MARKET_CONDITIONER_ARM_FEATURE_COUNTS[arm],
+                feature_release_mode=MARKET_CONDITIONER_RELEASE_MODE)
+        out[alias] = profile
+    return out
+
+
 def _canonical(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(key): _canonical(item) for key, item in value.items()}
@@ -367,6 +428,8 @@ def model_profile(model_name: str, *, execution_profile: str | None = None,
                   schema_version: str = MODEL_PROFILE_SCHEMA_VERSION) -> dict[str, Any]:
     model = str(model_name or "").strip()
     profiles = model_profiles(execution_profile=execution_profile, schema_version=schema_version)
+    if model not in profiles:
+        profiles = challenger_profiles(execution_profile=execution_profile, schema_version=schema_version)
     if model not in profiles:
         raise ValueError(f"release_model_profile_missing:{model}")
     return profiles[model]

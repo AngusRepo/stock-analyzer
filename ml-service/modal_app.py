@@ -977,6 +977,45 @@ def retrain_orchestrator(payload: dict) -> dict:
             }
             print(f"[Orchestrator] Spawned group={group} models={spec['models']}")
 
+        # N13: the roster's servable market-conditioner challengers full-fit like a family, on their
+        # own functions (never the tree group's single container); collected after the groups.
+        market_challenger_handles: dict[str, object] = {}
+        market_challenger_results: dict[str, dict] = {}
+        release_challengers = []
+        if is_release_train:
+            from app import market_conditioner_release as market_release
+            release_challengers = market_release.release_challengers(verified_release_contract["models"])
+        if release_challengers:
+            try:
+                from google.cloud import storage as _gcs
+                from app.training_policy import build_group_train_payload as _group_payload
+                release_prep = market_release.release_prep_manifest(
+                    _gcs.Client().bucket(_get_gcs_bucket_name()), payload.get("dataset_snapshot"))
+                market_blocks = build_market_conditioner_block.remote({"prep_manifest": release_prep})
+                market_children = market_release.release_children(
+                    release_challengers, blocks=market_blocks,
+                    tree_payload=_group_payload(base_train_payload, "tree"),
+                    artifact_payload=_base_artifact_payload, model_payload=_release_model_payload)
+            except Exception as exc:  # noqa: BLE001 - each challenger then has no receipt; completion fails closed.
+                market_children = {alias: {"error": f"{type(exc).__name__}:{str(exc)[:300]}"}
+                                   for alias in release_challengers}
+            market_functions = {
+                market_release.TREE_RELEASE_FUNCTION: train_tree_market_challenger_release,
+                market_release.TABM_RELEASE_FUNCTION: train_tabm_market_challenger_release,
+            }
+            for alias, child in market_children.items():
+                if child.get("error"):
+                    market_challenger_results[alias] = {"model": alias, "error": child["error"]}
+                    continue
+                function = market_functions[child["function"]]
+                market_challenger_handles[alias] = (
+                    journal.spawn("challenger/" + alias, function.spawn, child["payload"])
+                    if journal is not None else function.spawn(child["payload"]))
+            coverage["market_challenger"] = {"status": "running", "models": release_challengers,
+                                             "mergeable": False, "note": "N13 servable market-conditioner challengers"}
+            print(f"[Orchestrator] Spawned market challengers={sorted(market_challenger_handles)} "
+                  f"blocked={sorted(market_challenger_results)}")
+
         # GNN/TabM are independent of the train groups' results; with a journal, start them
         # now and still collect them below, in target order, after the groups.
         lifecycle_dispatch.dispatch(
@@ -1032,6 +1071,23 @@ def retrain_orchestrator(payload: dict) -> dict:
         )
 
         artifact_registrations = dict(tree_result.get("artifact_registrations") or {})
+        for alias, handle in market_challenger_handles.items():
+            try:
+                market_challenger_results[alias] = market_release.release_result(alias, handle.get())
+            except Exception as exc:  # noqa: BLE001 - this challenger only.
+                market_challenger_results[alias] = {"model": alias, "error": f"{type(exc).__name__}:{str(exc)[:300]}"}
+        if release_challengers:
+            market_errors = {alias: outcome["error"] for alias, outcome in market_challenger_results.items()
+                             if outcome.get("error")}
+            coverage["market_challenger"] = {
+                **coverage.get("market_challenger", {}),
+                "status": "error" if market_errors else "ok",
+                "errors": market_errors,
+            }
+            for alias in release_challengers:
+                registration = (market_challenger_results.get(alias) or {}).get("registration")
+                if registration:
+                    artifact_registrations[alias] = registration
         for model_name, group_name in (("DLinear", "dlinear"), ("TimeXer", "timexer"), ("PatchTST", "patchtst")):
             aux_result = aux_train.get(group_name) or {}
             aux_saved = aux_result.get("saved") or {}
@@ -2864,6 +2920,19 @@ def build_market_conditioner_block(payload: dict) -> dict:
     return build_blocks(storage.Client().bucket(_get_gcs_bucket_name()), payload["prep_manifest"])
 
 
+@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+def precheck_market_conditioner_release(payload: dict) -> dict:
+    """N13 pre-seal precheck (read-only): can each servable challenger's arm build and cover its
+    full-fit block from the release prep? payload: dataset_snapshot {manifest_path, manifest_checksum},
+    through (the full-fit's last signal date), optional aliases. Never reads OOF performance."""
+    _setup_env()
+    from google.cloud import storage
+    from app.market_conditioner_release import market_challenger_block_precheck
+    return market_challenger_block_precheck(
+        storage.Client().bucket(_get_gcs_bucket_name()), payload.get("dataset_snapshot"),
+        through=str(payload.get("through") or ""), aliases=payload.get("aliases"))
+
+
 @app.function(
     volumes=TRAINING_INPUT_CACHE_VOLUMES,
     cpu=2,
@@ -2907,6 +2976,60 @@ def train_tabm_market_challenger(payload: dict) -> dict:
         return {**tabm_challenger_result(result, identity), "training_input_cache": cache_receipt}
     except Exception as e:
         return {"error": str(e)[:2000], "type": "tabm_market_challenger", "training_input_cache": cache_receipt}
+
+
+# N13: full-fit of a servable market-conditioner challenger the roster selection admitted. Own
+# functions, so a challenger never queues in the release tree group's one container.
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=2,
+    memory=16384,        # as train_wf_tree_market_challenger: apply_block copies the prep matrix.
+    timeout=5400,        # as train_tree_models (R33 full-fit tree: holdout fit + full-history refit).
+    scaledown_window=60,
+    max_containers=6,    # the six tree challengers of S in parallel.
+)
+def train_tree_market_challenger_release(payload: dict) -> dict:
+    """One tree challenger full-fit: the base family on the release payload plus its arm, saved
+    and registered under the alias (app.market_conditioner_release)."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.market_conditioner_release import release_identity, release_result
+    from app.use_cases import train_universal_from_gcs as _train, UniversalTrainRequest
+    alias = str(payload.get("oof_model_alias") or "")
+    try:
+        identity = release_identity(alias, payload.get("market_conditioner") or {})
+        fields = {key: value for key, value in payload.items() if key != "market_conditioner"}
+        result = _train(UniversalTrainRequest(**fields), market_conditioner=identity)
+        return {**release_result(alias, result), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"model": alias, "error": str(e)[:2000], "type": "tree_market_challenger_release",
+                "training_input_cache": cache_receipt}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=16384,
+    gpu="L4",
+    timeout=7200,        # as train_tabm_universal.
+    scaledown_window=60,
+    max_containers=3,    # the three TabM challengers of S in parallel.
+)
+def train_tabm_market_challenger_release(payload: dict) -> dict:
+    """TabM challenger full-fit under the alias (app.market_conditioner_release)."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.market_conditioner_release import release_identity, release_result
+    from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    alias = str(payload.get("oof_model_alias") or "")
+    try:
+        identity = release_identity(alias, payload.get("market_conditioner") or {})
+        fields = {key: value for key, value in payload.items() if key != "market_conditioner"}
+        result = _train_tabm_universal(fields, market_conditioner=identity)
+        return {**release_result(alias, result), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"model": alias, "error": str(e)[:2000], "type": "tabm_market_challenger_release",
+                "training_input_cache": cache_receipt}
 
 
 @app.function(
@@ -3852,6 +3975,12 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             evidence["artifact_contract_gap_folds"] = artifact_contract_gaps
         per_model_promotion_evidence[model_name] = evidence
 
+    # N13: a servable challenger the roster selection admits full-fits like a family, so it needs the
+    # same outer-OOF evidence; kept under its own key so the family aggregate (eligibility, readiness)
+    # is unchanged.
+    from app.market_conditioner_release import challenger_promotion_evidence
+    challenger_evidence = challenger_promotion_evidence(all_results, _date_cluster_ics, build_model_cpcv_evidence)
+
     # 2026-04-19 N2: aggregate per-window FS stats
     fs_stats = []
     for wr in all_results:
@@ -3895,6 +4024,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         "reused_folds": len(reused_windows),
         "new_folds": len(new_by_id),
         "per_model_promotion_evidence": per_model_promotion_evidence,
+        **({"challenger_promotion_evidence": challenger_evidence} if challenger_evidence else {}),
         "full_fit_eligible_models": [
             model_name
             for model_name, evidence in per_model_promotion_evidence.items()

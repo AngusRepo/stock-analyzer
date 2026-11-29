@@ -122,7 +122,7 @@ PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
-    model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS,
+    model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS, R33_CHALLENGER_BASE,
 )
 
 ACTIVE_ALPHA_MODEL_SET = set(SUPPORTED_MODELS)
@@ -4222,7 +4222,8 @@ def _build_pipeline_modal_serving_manifest(
         ).strip()
         if (
             serving_eligible
-            and model_name in {"LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"}
+            # N13: a market-conditioner challenger carries its base family's feature semantic.
+            and (model_name in {"LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"} or model_name in R33_CHALLENGER_BASE)
             and feature_semantic_version not in (LEGACY_SEMANTIC, FEATURE131_SEMANTIC)
         ):
             raise RuntimeError(
@@ -4406,7 +4407,8 @@ def _pipeline_modal_runtime_pool_from_manifest(
     # Modal checks this pool against its own model_order (prediction_runtime._pool_model_order):
     # the frozen manifest's published R33 roster, never one carried over from another read.
     runtime_pool.pop("model_order", None)
-    if len(order) != 8:
+    from services.alpha_model_roster import LEGACY_MODELS as _LEGACY8, TIMEXER_MODELS as _TIMEXER8
+    if order not in (_LEGACY8, _TIMEXER8):  # an R33 roster, eight names included (N13 challengers)
         runtime_pool["model_order"] = list(order)
     return runtime_pool
 

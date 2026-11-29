@@ -1,7 +1,8 @@
-"""Challenger models ride the purged OOF folds without joining the release roster.
+"""Challenger models ride the purged OOF folds without joining the fold release roster.
 
-Their fold OOF stays in GCS only: no manifest model_set entry, no D1 fold rows,
-no fold readiness vote and no full-fit. R33 schedules app.challenger_models.LIFECYCLE_SLOTS.
+Their fold OOF stays in GCS only: no manifest model_set entry, no D1 fold rows and no
+fold readiness vote. R33 schedules app.market_conditioner.LIFECYCLE_SLOTS. A servable
+challenger the roster selects into S full-fits in the release (app.market_conditioner_release).
 """
 from __future__ import annotations
 

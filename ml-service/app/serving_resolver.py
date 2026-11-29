@@ -99,6 +99,9 @@ ARTIFACT_EXTENSIONS = {
     "iTransformer": "zip",
     "TimesFM": "json",
 }
+# N13: a market-conditioner challenger artifact is its base family's artifact type.
+from app.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
+ARTIFACT_EXTENSIONS.update({alias: ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
 
 
 class ServingPoolResolutionError(RuntimeError):
@@ -317,8 +320,11 @@ def build_pool_from_frozen_manifest(
         "active8_action_authority": {},
         "serving_coverage": serving_manifest_coverage(manifest),
     }
-    if len(order) != 8:
-        pool["model_order"] = list(order)  # an R33 roster: prediction_runtime checks the pool against it
+    from app.alpha_model_roster import LEGACY_MODELS, TIMEXER_MODELS
+    # An R33 roster (prediction_runtime checks the pool against it); one of eight names that is not
+    # an eight-model set (e.g. four families + four challengers) is an R33 roster too.
+    if order not in (LEGACY_MODELS, TIMEXER_MODELS):
+        pool["model_order"] = list(order)
     for model_name in order:
         row = by_model[model_name]
         status = str(row.get("status") or "").strip()
@@ -874,6 +880,11 @@ def _artifact_block_reason(artifact: dict[str, Any] | None, *, model_name: str, 
                     f"artifact_feature_semantic_{feature_semantic or 'missing'}_"
                     f"expected_{FORMAL_FEATURE_SEMANTIC_VERSION}"
                 )
+        if model_name in _CHALLENGER_BASE:
+            from services.active8_release_model_profiles import market_challenger_metadata_blocker
+            blocker = market_challenger_metadata_blocker(model_name, metadata)
+            if blocker:
+                return f"artifact_market_challenger_{blocker}_invalid"
         if model_name == "GNN":
             graph = metadata.get("graph_context") if isinstance(metadata.get("graph_context"), dict) else {}
             graph_semantic = str(graph.get("semantic_version") or "").strip()

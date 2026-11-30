@@ -144,3 +144,38 @@ test('E5: an order-level risk block defers that order only; sector/corr caps sti
   assert.ok(!veto.includes('paper_order_risk_blocked'),'validateOrder blocks never request an L4 replan')
   assert.equal(entry.split('l4HardVetoes.add(').length,2,'one veto site')
 })
+
+test('E4(a): a holding quote older than the signal quote age is no live mark; the AUD-20 previous close values it',async()=>{
+  const { intradayQuoteObservedAtMs } = await import('./executionBookTiming')
+  const now=at('10:00')
+  const receipt=(sourceAgeMs:number,quoteAgeMs=sourceAgeMs)=>({requestStartedAtMs:now-200,responseReceivedAtMs:now-100,sourceAgeMs,quoteAgeMs})
+  // Receipt ages charge the whole round trip (200 ms) to the quote.
+  assert.equal(intradayQuoteObservedAtMs({timingReceipt:receipt(1_000)},now),now-1_200)
+  assert.equal(intradayQuoteObservedAtMs({timingReceipt:receipt(1_000,120_000),confirmationMode:'quote_session_static_book'},now),now-120_200)
+  assert.equal(intradayQuoteObservedAtMs({quoteTime:new Date(now-95_000).toISOString()},now),now-95_000)
+  assert.equal(intradayQuoteObservedAtMs({confirmationMode:'quote_session_static_book',confirmationTime:new Date(now-5_000).toISOString(),quoteTime:'x'},now),now-5_000)
+  assert.ok(Number.isNaN(intradayQuoteObservedAtMs({},now)),'no timestamp: not a live mark')
+  assert.ok(Number.isNaN(intradayQuoteObservedAtMs(null,now)))
+  const entry=readFileSync(new URL('./paperEntryTasks.ts',import.meta.url),'utf8')
+  assert.ok(entry.includes('const observedAtMs = intradayQuoteObservedAtMs(quote, holdingQuoteNowMs)'))
+  assert.ok(entry.includes('if (price != null && Number.isFinite(observedAtMs) && holdingQuoteNowMs - observedAtMs <= quoteMaxAgeMs.signal)'))
+  // The swing assessor reads observation time through the same helper.
+  const assessor=readFileSync(new URL('./paperSwingAssessment.ts',import.meta.url),'utf8')
+  assert.equal(assessor.split('intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())').length,3)
+})
+
+test('E5(b): a first entry is sized at its limit price, so G5 (checked at the limit) never blocks it on every tick',async()=>{
+  const { validateOrder } = await import('./validateOrder')
+  const { RISK_CONFIG_FIXTURE } = await import('./riskConfig.testSupport')
+  const { entrySizingLot } = await import('./paperEntryTasks')
+  const budget=100_000,fill=99,limit=101
+  const g5=async(shares:number)=>(await validateOrder({symbol:'2233',side:'buy',shares,limitPrice:limit,refClose:limit,avgVolume20d:10_000_000,
+    sizingAuthorization:{owner:'sparse_allocator',authorizedValue:budget,portfolioValue:1_000_000}},RISK_CONFIG_FIXTURE)).violations.some(v=>v.gate==='G5')
+  const atFill=entrySizingLot(budget,fill,null),atLimit=entrySizingLot(budget,limit,null)
+  assert.deepEqual(atFill,{shares:1000,isOddLot:false})
+  assert.equal(await g5(atFill.shares),true,'fill-price sizing: 101,000 at the limit exceeds the 100,000 budget')
+  assert.deepEqual(atLimit,{shares:990,isOddLot:true})
+  assert.equal(await g5(atLimit.shares),false)
+  const entry=readFileSync(new URL('./paperEntryTasks.ts',import.meta.url),'utf8')
+  assert.ok(entry.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, limitPrice, null)'))
+})

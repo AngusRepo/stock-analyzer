@@ -90,3 +90,21 @@
 - E5：`paper_order_risk_blocked` 不再 replan，該檔預算會閒置到截止，不會重新分配；每個 tick 重試一次（約 260 tick／天上限）。G5 以 fill 價算股數、以 limit 價檢查，limit 明顯高於 fill 時可能整天擋（swing limit≈ask，風險低）。
 - E3：runtime 已不讀 wrangler `FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS`，但 controller admission（`active8_paper_admission.py:133`、`postScreenerContinuation.ts:243`）仍以它為核准條件；今天值相同（10000），之後改 KV `l5OddLot` 走 E-7 manifest／drift 流程，不經 admission。建議後續清理 env 並改 admission。
 - 13:05 之後才出現的訊號：deadline 取 min(+30 分, 13:21) = 13:21（沿用原 cutoff）。
+
+## Wei 11/30 晚追加決定（AskUserQuestion）與實作
+- (a) 持股報價補時效檢查，用 90 秒：`paperEntryTasks.ts` AUD-20 迴圈只收 `observedAt` 在 `quoteMaxAgeMs.signal`（KV，預設 90 000 ms）內的報價，過期的改用昨收；觀測時點共用 `executionBookTiming.ts` `intradayQuoteObservedAtMs`（`paperSwingAssessment.ts` 兩處改用同一函式）。
+- (b) 維持延後＋修 G5：首筆以 limit 價定股數（`entrySizingLot(budget, limitPrice, null)`），G5 用同一價格檢查，不再出現 fill 價定量、limit 價檢查而整天擋。
+- (c) 今晚一次做完：刪 wrangler `FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS` 與 `types.ts` 宣告；controller 只允許這一個精確退役：
+  - `strategy_nav_runtime_approval.py` `RETIRED_EXECUTION_VARIABLES = {FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS: '10000'}`；manifest `retired_execution_variables` 必須非空且等於 grant 實際刪掉的（prior 釘 10000、grant 沒有），否則 `strategy_nav_runtime_source_release_invalid`；未宣告就刪 → `strategy_nav_runtime_economic_configuration_changed`。
+  - `release_admission.py` `new_grant`：不論 Worker 是否已部署，grant configuration 一律不含此變數（釘部署後狀態）；`source_only_normalized`／`match_live_step` 容許 live 已無此變數；identity-delta 記錄 `retired_execution_variables`。
+  - 空窗（已接受）：Worker 部署後到新 grant 生效前，serving 比對 live（無變數）vs 舊 grant（有）→ `active8_nav_current_configuration_changed_or_unverified` fail-closed。L4 policy 步驟（`activate_l4_policy`）要在 Worker 部署之後才啟用，P grants 由新 S grant 衍生，不含此變數。
+  - `postScreenerContinuation.ts:243` 是 9/29 歷史核准的檢查，不動。
+  - `release_build.py` guard：沒刪 controller 檔、requirements／constraints／Dockerfile 未改。
+  - 已知：`test_release_tools.py::test_main_manifest_matches_its_own_source_identities` 失敗，因 `strategy_nav_runtime_approval.py` 屬 L3 source identity，re-pin 更新 manifest 後才會過（re-pin 與第 3 階段一起）。
+- KV 注意：日後 M1-c 若真的寫入 `trading:config position.executionQuoteMaxAgeMs`，`trading_config` 屬 grant configuration，同樣需要新 grant；目前不寫（讀取端預設＝現值）。
+- Parent 要求（11/30 晚）：宣告獨立成新 block、不改既有宣告行；補「沒宣告就擋」的測試（`test_new_grant_blocks_a_dropped_variable_without_a_reviewed_retirement`：清單外變數、清單為空 → `live_step_unmatched`）。
+- Subagent 審查（11/30 晚）：
+  - [已修] Medium：`activate_l4_policy` 先寫 KV 才比對 live 設定 → 新增 `pinned_before_write`，在 dry-run／寫入前比對 trading/risk 以外欄位（sources、native owner、Worker variables），不一致 → `runtime_configuration_not_pinned_before_write`；附 2 個測試。
+  - [已修] Low：文件補空窗兩個方向，以及空窗內 pipeline 失敗不會自動重試，要手動補跑。
+  - [不改，後續] Low：時間戳在未來的報價（無 timingReceipt、quoteTime 在未來）age 為負，會被當新鮮；`paperSwingAssessment` 原本就這樣，嚴格 `<= now` 會因時鐘偏差誤丟報價。
+  - [不改] 測試強度：AUD-20 估值迴圈只有 source-string 測試，沒有行為測試。

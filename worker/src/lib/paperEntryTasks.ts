@@ -14,7 +14,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
 import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
-import { executionBookTimingAges } from './executionBookTiming'
+import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
@@ -840,9 +840,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     requireBrokerQuote: true,
   })
   const posQuotePriceMap = new Map<string, number>()
+  // PAPER-EXEC-FILL-GAP E4(a): a holding quote older than the signal quote age (trading:config) is no live mark; the
+  // holding is valued at the previous session's close below, as when its quote is missing.
+  const holdingQuoteNowMs = paperExecutionNow()
   for (const [symbol, quote] of posQuoteMap) {
     const price = positiveNumber(quote.last)
-    if (price != null) posQuotePriceMap.set(symbol, price)
+    const observedAtMs = intradayQuoteObservedAtMs(quote, holdingQuoteNowMs)
+    if (price != null && Number.isFinite(observedAtMs) && holdingQuoteNowMs - observedAtMs <= quoteMaxAgeMs.signal)
+      posQuotePriceMap.set(symbol, price)
   }
   const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
@@ -2382,12 +2387,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'or15_fill_below_structural_stop')
       continue
     }
-    // G5 checks an order's value at its limit price. A continuation's budget is what the original has left,
-    // so size it at the limit price; a fill-price size can exceed that budget and be blocked as a hard risk.
+    // G5 checks an order's value at its limit price, so every entry is sized at the limit price (PAPER-EXEC-FILL-GAP
+    // E5(b): a first entry sized at the fill price could exceed its budget at the limit and be blocked on every tick).
+    // A continuation's budget is what the original has left.
     // Its fees must also fit cash and the daily buy limit, or the final cost check skips it on every tick.
     const continuationLot = entryContinuation ? entryContinuationLot(budget, limitPrice, entryContinuation.remainingShares,
       Math.min(acc.cash, dailyRemaining), (value, n) => calcCommission(value, cfg, n)) : null
-    let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, fillPrice, null)
+    let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, limitPrice, null)
     if (shares < 1) {
       if (await completeCappedL4Entry(continuationLot?.feeLimited ? 'fees_exceed_cash_or_daily_limit' : 'budget_below_one_share', limitPrice)) continue
       console.log('[Intraday] shares<1, skip', pending.symbol)
@@ -2447,7 +2453,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     const lotType = isOddLot ? 'odd_lot' : 'board_lot'
     if (authoritativeSnapshot.lotType !== lotType) {
-      // AUD-5: the lot type is decided once, here, from the sized budget at the order (fill) price.
+      // AUD-5: the lot type is decided once, here, from the budget sized at the limit price (E5(b)).
       // When the book checked earlier is the other lot, fetch the matching book once and size under
       // the locked lot type; the decision price and the order price are then the same book's.
       const relock = await relockEntryLot({

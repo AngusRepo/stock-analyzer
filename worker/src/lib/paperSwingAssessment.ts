@@ -8,7 +8,7 @@ import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
 import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
 import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { paperExecutionNow, paperAccountId } from './paperExecutionScope'
-import { executionBookTimingAges } from './executionBookTiming'
+import { intradayQuoteObservedAtMs } from './executionBookTiming'
 import { getPrevTradingDay } from './paperMarketData'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -38,9 +38,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         // (E1: the entry deadline); within the original 30 minutes it bypasses the bar-minute gate (lateBypass below).
         const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow(),execution.entryDeadlineMs)
         if(savedSecond?.status==='passed' && !lateAuthorization) {
-          const timing=currentOhlc?.timingReceipt?executionBookTimingAges(currentOhlc.timingReceipt,paperExecutionNow()):null
-          const age=currentOhlc?.confirmationMode==='quote_session_static_book'?timing?.quoteAgeMs:timing?.sourceAgeMs
-          const observedAtMs=currentOhlc?.timingReceipt?paperExecutionNow()-(age??NaN):Date.parse(currentOhlc?.confirmationMode==='quote_session_static_book'?currentOhlc.confirmationTime??'':currentOhlc?.quoteTime??'')
+          const observedAtMs=intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())
           const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
           // L4-FILL-WINDOW-EXTEND: past the recovery window only an L4 continuation after a first fill may proceed;
           // its ledger is read only then, with the plan already read here.
@@ -73,18 +71,11 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
-        const observedTiming=currentOhlc?.timingReceipt
-          ? executionBookTimingAges(currentOhlc.timingReceipt,paperExecutionNow()) : null
-        const observedAge=currentOhlc?.confirmationMode === 'quote_session_static_book'
-          ? observedTiming?.quoteAgeMs : observedTiming?.sourceAgeMs
         const swingInput={tradeDate:today,nowMs:paperExecutionNow(),label:'start' as const,bars:minute.bars,
           benchmarkBars:benchmark.bars.bars,previousClose:reference,
           benchmarkPreviousClose:Number(benchmark.closes.find(r=>r.date===previousSession)?.close),
           benchmarkPriorCloses:benchmark.closes.map(r=>({date:r.date,close:Number(r.close)})),previousSession,
-          quote:{price,observedAtMs:currentOhlc?.timingReceipt
-            ? paperExecutionNow() - (observedAge ?? NaN)
-            : Date.parse(currentOhlc?.confirmationMode === 'quote_session_static_book'
-              ? currentOhlc.confirmationTime ?? '' : currentOhlc?.quoteTime ?? '')},
+          quote:{price,observedAtMs:intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())},
           limitUp:resolveTwEquityPriceBand(reference).limitUp ?? NaN,maxBuyPrice,
           boughtToday:false,alreadyHeld:false,planReady:dailyPlanOwner(env)&&Boolean((await readL4PortfolioPlan(env))?.execution_review),
           candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),

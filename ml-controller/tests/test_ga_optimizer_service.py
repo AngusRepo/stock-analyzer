@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from services.ga_optimizer_service import (
     GAOptimizerRequest,
     attach_ga_candidate_evidence,
@@ -37,6 +39,7 @@ def test_ga_candidate_is_alpha_framework_learning_state_not_predictor():
         {"allocation": {"weights": {"bull": {"trend_following": 0.62}}}},
         generation=3,
         candidate_index=7,
+        extreme_vol_threshold=0.07,
     )
 
     assert candidate["source"] == "ga_optimizer"
@@ -49,8 +52,8 @@ def test_ga_candidate_is_alpha_framework_learning_state_not_predictor():
 
 def test_evaluate_ga_population_uses_gate_and_plateau_not_raw_score_only():
     candidates = [
-        build_ga_candidate({"allocation": {"weights": {"bull": {"trend_following": 0.62}}}}, generation=0, candidate_index=0),
-        build_ga_candidate({"allocation": {"weights": {"bull": {"trend_following": 0.20}}}}, generation=0, candidate_index=1),
+        build_ga_candidate({"allocation": {"weights": {"bull": {"trend_following": 0.62}}}}, generation=0, candidate_index=0, extreme_vol_threshold=0.07),
+        build_ga_candidate({"allocation": {"weights": {"bull": {"trend_following": 0.20}}}}, generation=0, candidate_index=1, extreme_vol_threshold=0.07),
     ]
 
     result = evaluate_ga_population(candidates, evaluator=_score)
@@ -64,7 +67,7 @@ def test_evaluate_ga_population_uses_gate_and_plateau_not_raw_score_only():
 
 def test_run_ga_optimizer_generates_learning_state_without_prod_mutation():
     result = run_ga_optimizer(
-        GAOptimizerRequest(population_size=8, generations=3, seed=11, mutation_rate=0.35),
+        GAOptimizerRequest(population_size=8, generations=3, seed=11, mutation_rate=0.35, extreme_vol_threshold=0.07),
         evaluator=_score,
     )
 
@@ -78,7 +81,7 @@ def test_run_ga_optimizer_generates_learning_state_without_prod_mutation():
 
 
 def test_ga_without_real_evaluator_cannot_pass_promotion_evidence_gate():
-    candidate = build_ga_candidate(None, generation=0, candidate_index=0)
+    candidate = build_ga_candidate(None, generation=0, candidate_index=0, extreme_vol_threshold=0.07)
     result = evaluate_ga_population([candidate])
 
     assert result["best"]["metrics"]["evidence_semantic"] == "synthetic_parameter_prior_proxy"
@@ -90,7 +93,7 @@ def test_ga_without_real_evaluator_cannot_pass_promotion_evidence_gate():
 
 
 def test_attached_candidate_evidence_replaces_search_proxy_with_real_pit_gate():
-    candidate = build_ga_candidate(None, generation=0, candidate_index=0)
+    candidate = build_ga_candidate(None, generation=0, candidate_index=0, extreme_vol_threshold=0.07)
     search = evaluate_ga_population([candidate])
     evidence = {
         "backtest": {
@@ -137,7 +140,43 @@ def test_attached_candidate_evidence_replaces_search_proxy_with_real_pit_gate():
 def test_full_evolution_requires_fitness_instead_of_silently_using_parameter_prior():
     import pytest
     with pytest.raises(ValueError, match='ga_real_fitness_evaluator_required'):
-        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=1))
-    result=run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=1),evaluator=_score)
+        run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=1, extreme_vol_threshold=0.07))
+    result=run_ga_optimizer(GAOptimizerRequest(population_size=6,generations=1, extreme_vol_threshold=0.07),evaluator=_score)
     assert result['algorithm']=='genetic_algorithm'
     assert result['learning_method']=='selection_crossover_mutation'
+
+
+@pytest.mark.parametrize("value", [None, "0.07", True, float("nan"), 0, 0.6])
+def test_ga_requires_the_stored_extreme_vol_threshold(value):
+    # Never a silent 0.07: the router passes alpha_policy_search.kv_extreme_vol_threshold(baseline).
+    with pytest.raises(ValueError, match="ga_extreme_vol_threshold_required"):
+        build_ga_candidate(None, generation=0, candidate_index=0, extreme_vol_threshold=value)
+    with pytest.raises(ValueError, match="ga_extreme_vol_threshold_required"):
+        run_ga_optimizer(GAOptimizerRequest(population_size=6, generations=1, extreme_vol_threshold=value),
+                         evaluator=_score)
+    with pytest.raises(TypeError):
+        build_ga_candidate(None, generation=0, candidate_index=0)          # no default to fall back on
+
+
+def test_ga_never_searches_extreme_vol_threshold_and_keeps_high_below_it():
+    # Plan A (Wei 11/29, S2 a): the monthly E* calibration owns extremeVolThreshold. A GA
+    # candidate never carries it (the fitness merges the candidate over trading:config, so a
+    # default here would override the live value) and highVolThreshold stays below it - 0.005.
+    candidate = build_ga_candidate({"riskOverlay": {"extremeVolThreshold": 0.2, "extreme_vol_threshold": 0.2,
+                                                    "highVolThreshold": 0.3}},
+                                   generation=0, candidate_index=0, extreme_vol_threshold=0.06)
+    overlay = candidate["alphaFramework"]["riskOverlay"]
+    assert "extremeVolThreshold" not in overlay and "extreme_vol_threshold" not in overlay
+    assert overlay["highVolThreshold"] == 0.055
+    low = build_ga_candidate(None, generation=0, candidate_index=0, extreme_vol_threshold=0.03)
+    assert low["alphaFramework"]["riskOverlay"]["highVolThreshold"] == 0.025
+    seen = []
+
+    def evaluator(candidate):
+        seen.append(candidate["params"]["alphaFramework"]["riskOverlay"])
+        return _score(candidate)
+
+    run_ga_optimizer(GAOptimizerRequest(population_size=12, generations=3, seed=5, extreme_vol_threshold=0.05),
+                     evaluator=evaluator)
+    assert seen and all("extremeVolThreshold" not in o for o in seen)
+    assert max(o["highVolThreshold"] for o in seen) <= 0.045 + 1e-12

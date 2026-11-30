@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -88,7 +91,7 @@ def test_extract_alpha_outcomes_uses_policy_return_to_r_conversion():
 
 
 def test_build_alpha_policy_candidate_skips_until_enough_real_outcomes():
-    result = build_alpha_policy_candidate([_row("bull", "trend_following", 0.8)], min_samples=3)
+    result = build_alpha_policy_candidate([_row("bull", "trend_following", 0.8)], min_samples=3, extreme_vol_threshold=0.07)
 
     assert result["status"] == "skipped"
     assert result["reason"] == "insufficient_alpha_outcomes"
@@ -102,7 +105,8 @@ def test_build_alpha_policy_candidate_adjusts_regime_bucket_weights():
     rows.extend(_row("sideways", "breakout_vol_expansion", -0.4) for _ in range(6))
     rows.extend(_row("bear", "defensive_accumulation", 0.3) for _ in range(6))
 
-    result = build_alpha_policy_candidate(rows, min_samples=20, min_regime_samples=4, min_bucket_samples=3)
+    result = build_alpha_policy_candidate(rows, min_samples=20, min_regime_samples=4, min_bucket_samples=3,
+                                          extreme_vol_threshold=0.07)
 
     assert result["status"] == "completed"
     policy = result["alphaFramework"]
@@ -120,6 +124,7 @@ def test_build_alpha_policy_candidate_uses_posterior_regularization_controls():
 
     result = build_alpha_policy_candidate(
         rows,
+        extreme_vol_threshold=0.07,
         min_samples=8,
         min_regime_samples=4,
         min_bucket_samples=4,
@@ -185,18 +190,50 @@ def test_build_alpha_policy_candidate_adapts_risk_overlay_from_outcome_distribut
         for _ in range(8)
     )
 
-    result = build_alpha_policy_candidate(rows, min_samples=20, min_regime_samples=4, min_bucket_samples=4)
+    result = build_alpha_policy_candidate(rows, min_samples=20, min_regime_samples=4, min_bucket_samples=4,
+                                          extreme_vol_threshold=0.07)
 
     overlay = result["alphaFramework"]["riskOverlay"]
     default = DEFAULT_ALPHA_POLICY["risk_overlay"]
     assert result["status"] == "completed"
     assert overlay["highVolThreshold"] != default["high_vol_threshold"]
-    assert overlay["extremeVolThreshold"] > overlay["highVolThreshold"]
+    # Plan A (Wei 11/29, S2 a): extremeVolThreshold is trading:config's, never emitted; high stays below it.
+    assert "extremeVolThreshold" not in overlay and "extreme_vol_threshold" not in overlay
+    assert overlay["highVolThreshold"] <= default["extreme_vol_threshold"] - 0.005
+    assert result["risk_overlay_evidence"]["extreme_vol_threshold"] == {
+        "owner": "trading:config", "value": default["extreme_vol_threshold"], "searched": False}
+    capped = build_alpha_policy_candidate(rows, min_samples=20, min_regime_samples=4, min_bucket_samples=4,
+                                          extreme_vol_threshold=0.03)
+    assert capped["alphaFramework"]["riskOverlay"]["highVolThreshold"] == 0.025
+    assert "extremeVolThreshold" not in capped["alphaFramework"]["riskOverlay"]
     assert overlay["volatilityExpansionRatio"] != default["volatility_expansion_ratio"]
-    assert overlay["liquidityLowVolume"] != default["liquidity_low_volume"]
-    assert overlay["liquidityThinVolume"] >= overlay["liquidityLowVolume"]
+    # The low-liquidity ban (liquidityPoolMedianRatio) is pre-registered: never emitted, under any alias.
+    assert not {"liquidityPoolMedianRatio", "liquidity_pool_median_ratio", "liquidityLowVolume",
+                "liquidity_low_volume"} & set(overlay)
+    assert overlay["liquidityThinVolume"] != default["liquidity_thin_volume"] and overlay["liquidityThinVolume"] >= 0
     assert overlay["skipSizingCap"] < default["skip_sizing_cap"]
     evidence = result["risk_overlay_evidence"]
     assert evidence["method"] == "posterior_numeric_outcome_distribution"
     assert evidence["numeric_sample_counts"]["volatility"] == 32
     assert "alphaFramework.riskOverlay.highVolThreshold" in evidence["adaptive_fields"]
+
+
+def test_kv_extreme_vol_threshold_reads_trading_config():
+    from services.alpha_policy_search import kv_extreme_vol_threshold
+    # Never a silent 0.07: a config without the stored value, or with an invalid one, raises.
+    for missing in ({}, {"alphaFramework": {}}, {"alphaFramework": {"riskOverlay": {"extremeVolThreshold": None}}}):
+        with pytest.raises(ValueError, match="alpha_policy_extreme_vol_threshold_missing"):
+            kv_extreme_vol_threshold(missing)
+    for bad in ("0.09", True, 0.6, 0.03):          # 0.03: not above highVolThreshold
+        with pytest.raises(ValueError, match="extreme_vol_admission_params_invalid"):
+            kv_extreme_vol_threshold({"alphaFramework": {"riskOverlay": {"extremeVolThreshold": bad}}})
+    assert kv_extreme_vol_threshold({"alphaFramework": {"riskOverlay": {
+        "extremeVolThreshold": None, "extreme_vol_threshold": 0.08}}}) == 0.08       # the Worker's ??
+    assert kv_extreme_vol_threshold({"alphaFramework": {"riskOverlay": {"extremeVolThreshold": 0.09}}}) == 0.09
+    assert kv_extreme_vol_threshold({"alpha_framework": {"risk_overlay": {"extreme_vol_threshold": 0.12}}}) == 0.12
+
+
+@pytest.mark.parametrize("value", [None, "0.07", True, math.nan, 0, 0.6])
+def test_the_search_requires_the_stored_extreme_vol_threshold(value):
+    with pytest.raises(ValueError, match="alpha_policy_extreme_vol_threshold_required"):
+        build_alpha_policy_candidate([_row("bull", "trend_following", 0.8)], min_samples=3, extreme_vol_threshold=value)

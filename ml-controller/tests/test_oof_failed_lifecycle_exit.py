@@ -37,6 +37,10 @@ def run_job(monkeypatch):
     ({'status': 'failed', 'dependency_retry_required': True, 'nav_retry_required': True,
       'reason': 'paired_nav_daily_closure_incomplete'}, 'paired_nav_daily_closure_incomplete'),
     ({'status': 'failed', 'reason': 'l4_r2_pair_parent_changed'}, 'l4_r2_pair_parent_changed'),
+    # Wei 11/29: an unavailable block precheck ends the monthly run in error, nothing sealed.
+    ({'status': 'failed', 'reason': 'r33_block_precheck_unavailable', 'materialization_owner': 'r33_monthly_candidate',
+      'full_fit_dispatch': {'status': 'not_dispatched', 'reason': 'r33_block_precheck_unavailable'}},
+     'r33_block_precheck_unavailable'),
 ])
 def test_failed_lifecycle_exits_nonzero_and_settles_error(run_job, result, reason):
     code, callback = run_job(result)
@@ -44,6 +48,7 @@ def test_failed_lifecycle_exits_nonzero_and_settles_error(run_job, result, reaso
     assert callback['status'] == 'error'
     assert f'oof_lifecycle_failed:{reason}' in callback['error']
     assert callback['metadata']['lifecycle_status'] == 'failed'
+    assert f'reason={reason}' in callback['summary']
     if result.get('dependency_retry_required'):
         assert callback['metadata']['dependency_retry_reason'] == reason
 

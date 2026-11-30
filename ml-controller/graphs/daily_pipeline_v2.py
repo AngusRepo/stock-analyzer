@@ -122,11 +122,11 @@ PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
-    model_order, validate_order, is_complete_roster, R33_MODELS, SUPPORTED_MODELS,
+    model_order, validate_order, serving_roster_order, SUPPORTED_MODELS, SERVABLE_MODELS, R33_CHALLENGER_BASE,
 )
 
 ACTIVE_ALPHA_MODEL_SET = set(SUPPORTED_MODELS)
-MODEL_POOL_REQUIRED_MODEL_SET = set(SUPPORTED_MODELS)
+MODEL_POOL_REQUIRED_MODEL_SET = set(SERVABLE_MODELS)  # R33 rosters may hold challengers
 TIMESFM_L2_SIDECAR_MODEL_SET = set(TIMESFM_L2_SIDECAR_MODELS)
 RETIRED_ALPHA_MODEL_SET = set(RETIRED_ALPHA_MODELS)
 MODEL_POOL_ALLOWED_STATUSES = {"active", "degraded", "challenger", "retired"}
@@ -1920,20 +1920,27 @@ def _load_model_pool_versions() -> tuple[dict[str, str], dict[str, str], dict[st
         raise RuntimeError(f"model_pool version load failed: {e}") from e
 
 
-def _pool_roster(models: dict) -> tuple[str, ...]:
-    """Slot order the pool must hold: the R33 roster (LightGBM/ExtraTrees/TabM/GNN, the set
-    is_complete_roster accepts besides the eight-model sets) as it is, else the eight names.
-    model_order() alone expands the R33 roster to the legacy eight."""
-    if set(models) & SUPPORTED_MODELS == set(R33_MODELS):
-        return R33_MODELS
-    return model_order(models)
+def _pool_roster(pool: dict) -> tuple[str, ...]:
+    """Slot order the pool must hold: the published roster the resolver stamped on the pool
+    (model_order), else the roster its supported entries form (an R33 roster or an eight-model
+    set). Never R33_MODELS: that constant is the training roster, serving holds what was
+    published. A set that is neither expands to the eight names, so the caller reports missing
+    entries (model_order() alone would also expand an R33 roster to the legacy eight)."""
+    models = pool["models"]
+    if pool.get("model_order") is not None:
+        # The published roster itself: the caller reports any roster model the pool lacks.
+        return serving_roster_order(pool["model_order"], published=pool["model_order"])
+    try:
+        return serving_roster_order(set(models) & SERVABLE_MODELS)
+    except ValueError:
+        return model_order(models)
 
 
 def _require_model_pool_required_contract(pool: dict, stage: str) -> None:
     models = pool.get("models") if isinstance(pool, dict) else None
     if not isinstance(models, dict):
         raise RuntimeError(f"model_pool_contract:{stage}:models must be an object")
-    roster = _pool_roster(models)
+    roster = _pool_roster(pool)
     missing = [
         name
         for name in roster
@@ -2474,7 +2481,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     trading_cfg = cfg_result.config
     from services.paper_strategy_mode import single_b_policy
     single_b = single_b_policy(trading_cfg,signal_date=state['run_date'])
-    alpha_policy = trading_cfg.get("alphaFramework", {}) or trading_cfg.get("alpha_framework", {}) or {}
+    from services.alpha_framework import raw_alpha_framework
+    alpha_policy = raw_alpha_framework(trading_cfg)       # the Worker's alphaFramework ?? alpha_framework
     if trading_cfg.get('l4Distribution') is not None:
         alpha_policy = dict(alpha_policy or {})
         alpha_policy['l4Distribution'] = trading_cfg['l4Distribution']
@@ -2720,6 +2728,18 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     l4_phase_started = time.perf_counter()
     if distribution_policy is not None:
         from services.l4_distribution_context import prepare_runtime_policy
+        from services.l4_opb_arm_replay import refresh_before_plan
+        # v3 OPB: price the session that closed on run_date for days already solved, before
+        # the plan reads rewards. No snapshot read and no solve here (the nightly replay job
+        # owns those), and its own deadline stops it starting days, so nothing is left
+        # running in a thread after the plan moves on.
+        opb_refresh = await asyncio.to_thread(refresh_before_plan, trading_cfg, state['run_date'])
+        if opb_refresh['status'] not in ('ok', 'skipped'):
+            logger.warning("[Pipeline V2] L4 OPB pre-plan replay %s; plan uses booked evidence only: %s",
+                           opb_refresh['status'], opb_refresh.get('failed_dates') or opb_refresh.get('reason'))
+        if opb_refresh.get('rejected_dates'):
+            logger.warning("[Pipeline V2] L4 OPB replay rejected (input digest mismatch, terminal): %s",
+                           opb_refresh['rejected_dates'])
         alpha_policy = dict(alpha_policy or {})
         alpha_policy['l4Distribution'] = await asyncio.to_thread(prepare_runtime_policy,
             policy=distribution_policy, signal_date=state['run_date'],
@@ -3125,6 +3145,13 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
             alpha_selected_bucket_counts[allocation_bucket] = alpha_selected_bucket_counts.get(allocation_bucket, 0) + 1
         if (ctx.get("risk_overlay") or {}).get("skip"):
             alpha_skip_count += 1
+    from services.alpha_framework import raw_alpha_framework
+    extreme_vol_admission = extreme_vol_admission_summary(
+        final, state.get("predictions"),
+        policy=raw_alpha_framework(state.get("trading_config")))
+    logger.info(f"[Pipeline V2] extreme_vol_admission: {extreme_vol_admission}")
+    liquidity_gate = liquidity_gate_summary(final)
+    logger.info(f"[Pipeline V2] liquidity_gate: {liquidity_gate}")
 
     dispersion = state.get("prediction_dispersion") or {}
     prediction_output_models = int(dispersion.get("n_models_seen") or 0) if isinstance(dispersion, dict) else 0
@@ -3219,6 +3246,8 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         "alpha_bucket_counts": alpha_bucket_counts,
         "alpha_selected_bucket_counts": alpha_selected_bucket_counts,
         "alpha_skip_count": alpha_skip_count,
+        "extreme_vol_admission": extreme_vol_admission,
+        "liquidity_gate": liquidity_gate,
     }
     if dispersion:
         metrics["prediction_dispersion"] = {
@@ -3240,6 +3269,66 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 # Helpers
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
+
+def extreme_vol_admission_summary(rows, predictions=None, *, policy=None) -> dict:
+    """Daily extreme-vol counts under the E* gate (plan A) and the E* each serving table carried.
+
+    gate_admitted counts names whose E-hat cleared E*; admitted_not_skipped also excludes the ones
+    the overlay still skipped for low liquidity. The gates come from the predictions, so E* and
+    why it is (not) valid show on days without any extreme-vol name. A gate's status is the
+    verdict decide reaches under today's trading:config (l4_extreme_vol_admission.gate_block):
+    a sealed gate whose parameters no longer match shows invalid / params_changed, not valid."""
+    from services.l4_extreme_vol_admission import gate_block, policy_params_or_none
+    policy_params = policy_params_or_none(policy)
+    statuses: dict[str, int] = {}
+    admitted_not_skipped = 0
+    for row in rows or []:
+        overlay = (row.get("alpha_context") or {}).get("risk_overlay") or {}
+        record = overlay.get("extreme_vol_admission")
+        if not isinstance(record, dict):
+            continue
+        status = str(record.get("status"))
+        statuses[status] = statuses.get(status, 0) + 1
+        admitted_not_skipped += int(status == "admitted" and overlay.get("skip") is not True)
+    gates: dict[tuple, dict] = {}
+    for prediction in (predictions or {}).values():
+        view = prediction.get("extreme_vol_admission") if isinstance(prediction, dict) else None
+        if not isinstance(view, dict):
+            continue
+        blocked = gate_block(view, policy_params=policy_params)
+        item = {"source": "serving_calibration.extreme_vol_admission",
+                **{k: view.get(k) for k in ("ehat_floor", "calibration_checksum", "gate_checksum",
+                                            "params_checksum", "label_known_date_max")},
+                "status": "valid" if blocked is None else "invalid",
+                "reason": None if blocked is None else blocked.split(":", 1)[-1],
+                "sealed_status": view.get("status"), "sealed_reason": view.get("reason")}
+        gates.setdefault(tuple(sorted((k, str(v)) for k, v in item.items())), item)
+    extreme = sum(statuses.values())
+    return {"extreme_names": extreme, "gate_admitted": statuses.get("admitted", 0),
+            "admitted_not_skipped": admitted_not_skipped, "skipped": extreme - admitted_not_skipped,
+            "by_status": dict(sorted(statuses.items())), "gates": [gates[k] for k in sorted(gates)]}
+
+
+def liquidity_gate_summary(rows) -> dict:
+    """Daily counts of the relative liquidity ban (alpha_framework.liquidity_gate) by reason, and
+    the pool median and ratio the day was judged with (one value each unless the rows disagree)."""
+    reasons: dict[str, int] = {}
+    pools: dict[tuple, dict] = {}
+    judged = 0
+    for row in rows or []:
+        gate = ((row.get("alpha_context") or {}).get("risk_overlay") or {}).get("liquidity_gate")
+        if not isinstance(gate, dict):
+            continue
+        judged += 1
+        key = str(gate.get("reason") or gate.get("status"))
+        reasons[key] = reasons.get(key, 0) + 1
+        item = {k: gate.get(k) for k in ("schema_version", "ratio", "pool_median_lots20", "threshold_lots",
+                                         "pool_size", "pool_lots20_observed", "window_start", "window_end")}
+        pools.setdefault(tuple(sorted((k, str(v)) for k, v in item.items())), item)
+    blocked = judged - reasons.get("admitted", 0)
+    return {"judged": judged, "admitted": reasons.get("admitted", 0), "blocked": blocked,
+            "by_reason": dict(sorted(reasons.items())), "pools": [pools[k] for k in sorted(pools)]}
+
 
 def _snapshot_export_start_date(run_date: str) -> str:
     """Resolve the rolling research snapshot window from the pipeline run date."""
@@ -3819,7 +3908,7 @@ def _pipeline_modal_formal_slot_projection(
 
 def _pipeline_modal_registry_identity_rows(serving_pool: dict[str, Any]) -> list[dict[str, Any]]:
     pool_models = serving_pool.get("models") if isinstance(serving_pool.get("models"), dict) else {}
-    order = model_order(pool_models, complete=True)
+    order = serving_roster_order(pool_models, published=serving_pool.get("model_order"))
     artifact_ids = [
         str((pool_models.get(model_name) or {}).get("serving_artifact_id") or "").strip()
         for model_name in order
@@ -4018,11 +4107,16 @@ def _active8_observation_candidates_from_manifest(
             "status": "challenger",
             "effective_status": "challenger",
         }
-    if not is_complete_roster(candidates):
+    # Evidence-only means no promoted ensemble pointer, so the observation bundle is the legacy
+    # eight-model set (_pipeline_modal_active8_observation_models); never an R33 roster, so
+    # neither the R33_MODELS training constant nor a published order applies.
+    try:
+        serving_roster_order(candidates)  # without a published order: an eight-model set only
+    except ValueError:
         raise RuntimeError(
             "active8_observation_bundle:model_set_invalid:"
             f"missing={sorted(ACTIVE_ALPHA_MODEL_SET - set(candidates))}"
-        )
+        ) from None
     return candidates
 
 
@@ -4032,8 +4126,10 @@ def _stage_active8_observation_outputs(
     candidate_rows: dict[str, dict[str, Any]],
 ) -> None:
     """Mirror one inference pass into candidate evidence without a second model run."""
-    if not is_complete_roster(candidate_rows):
-        raise RuntimeError("active8_observation_bundle:stage_model_set_invalid")
+    try:
+        order = serving_roster_order(candidate_rows)  # the evidence-only bundle: eight models only
+    except ValueError:
+        raise RuntimeError("active8_observation_bundle:stage_model_set_invalid") from None
     feature_models = set(candidate_rows) - set(SUPPORTED_SEQUENCE_MODELS)
     for symbol, prediction in predictions.items():
         if not isinstance(prediction, dict) or prediction.get("error"):
@@ -4062,7 +4158,7 @@ def _stage_active8_observation_outputs(
         prediction["active8_observation_bundle"] = {
             "schema_version": "active8-immutable-observation-bundle-v1",
             "selection_role": ACTIVE8_ACTION_MODE_EVIDENCE_ONLY,
-            "models": list(model_order(candidate_rows, complete=True)),
+            "models": list(order),
             "production_effect": False,
             "vote_weight": 0.0,
         }
@@ -4216,7 +4312,8 @@ def _build_pipeline_modal_serving_manifest(
         ).strip()
         if (
             serving_eligible
-            and model_name in {"LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"}
+            # N13: a market-conditioner challenger carries its base family's feature semantic.
+            and (model_name in {"LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"} or model_name in R33_CHALLENGER_BASE)
             and feature_semantic_version not in (LEGACY_SEMANTIC, FEATURE131_SEMANTIC)
         ):
             raise RuntimeError(
@@ -4391,9 +4488,18 @@ def _pipeline_modal_runtime_pool_from_manifest(
             entry["seq_len"] = schema["sequence_contract"].get("seq_len")
             entry["pred_len"] = schema["sequence_contract"].get("pred_len")
         runtime_models[model_name] = entry
-    if not is_complete_roster(runtime_models):
-        raise RuntimeError("pipeline_modal_runtime_pool:model_set_invalid")
+    try:
+        order = serving_roster_order(
+            runtime_models, published=(manifest.get("active8_ensemble") or {}).get("model_order"))
+    except ValueError as exc:
+        raise RuntimeError("pipeline_modal_runtime_pool:model_set_invalid") from exc
     runtime_pool["models"] = runtime_models
+    # Modal checks this pool against its own model_order (prediction_runtime._pool_model_order):
+    # the frozen manifest's published R33 roster, never one carried over from another read.
+    runtime_pool.pop("model_order", None)
+    from services.alpha_model_roster import LEGACY_MODELS as _LEGACY8, TIMEXER_MODELS as _TIMEXER8
+    if order not in (_LEGACY8, _TIMEXER8):  # an R33 roster, eight names included (N13 challengers)
+        runtime_pool["model_order"] = list(order)
     return runtime_pool
 
 

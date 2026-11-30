@@ -481,10 +481,19 @@ def _reconcile_release_completion_payload(
         if isinstance(lifecycle.get("results"), dict)
         else {}
     )
-    from services.alpha_model_roster import SUPPORTED_MODELS, model_order
+    from services.alpha_model_roster import SERVABLE_MODELS, is_r33_roster, model_order
 
-    names = (set(registrations) | set(lifecycle_results)) & SUPPORTED_MODELS
-    order = model_order(names, complete=True)
+    names = (set(registrations) | set(lifecycle_results)) & SERVABLE_MODELS
+    try:
+        order = model_order(names, complete=True)
+    except ValueError:
+        # A subset release (ROSTER-MANIFEST): the verified contract stage names its roster S, and
+        # the rebuild below re-derives that contract's checksum from the receipts.
+        contract_models = (stages.get("release_training_contract") or {}).get("models")
+        if (not isinstance(contract_models, (list, tuple)) or set(contract_models) != names
+                or not is_r33_roster(tuple(contract_models))):
+            raise
+        order = tuple(contract_models)
     raw_receipts = {
         model: registrations.get(model) or lifecycle_results.get(model) or {}
         for model in order
@@ -596,8 +605,9 @@ async def retrain_followup_release_rebuild(req: RetrainFollowupReleaseRebuildReq
             "dry_run": False,
         }
         if release_completion_rebuild.get("status") == "complete":
-            from services.alpha_model_roster import model_order
-            expected_models = set(model_order([row.get("model_name") for row in artifact_records],complete=True))
+            # The rebuilt completion stage owns the roster (the candidate set or a contract-declared S).
+            completed_stage = (payload_dict.get("stages") or {}).get("release_model_completion") or {}
+            expected_models = set(completed_stage.get("receipts") or {})
             actual_models = {str(row.get("model_name") or "") for row in artifact_records}
             if actual_models != expected_models or len(artifact_records) != len(expected_models):
                 raise HTTPException(

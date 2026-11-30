@@ -7,7 +7,25 @@ const L4_OWNED_ALLOCATION_ALIASES = new Set(['alphaStrength', 'alpha_strength', 
   'maxWeight', 'max_weight', 'clusterEdgeThreshold', 'cluster_edge_threshold', 'clusterThresholdQuantile',
   'cluster_threshold_quantile', 'sectorConcentrationCap', 'sector_concentration_cap'])
 
-export interface SkippedOptunaField { field: string; reason: 'l4_distribution_owns_allocation_params' }
+// alphaFramework.riskOverlay fields of the extreme-vol admission gate (config/kv/manifest.json: optuna=false).
+export const EXTREME_VOL_ADMISSION_KEYS = new Set(['extremeVolAdmissionConfidence', 'extreme_vol_admission_confidence',
+  'extremeVolAdmissionMinDays', 'extreme_vol_admission_min_days', 'extremeVolAdmissionMinRows',
+  'extreme_vol_admission_min_rows', 'extremeVolAdmissionEwcBandwidth', 'extreme_vol_admission_ewc_bandwidth',
+  'extremeVolAdmissionQuantiles', 'extreme_vol_admission_quantiles',
+  // The threshold the monthly calibration measures E* at (Wei 11/29, S2 (a)): a searched value
+  // would leave every sealed gate params_changed until the next calibration.
+  'extremeVolThreshold', 'extreme_vol_threshold'])
+
+// The relative liquidity buy ban (pre-registered, audits/l3-lowbeta-l4-lowmom-20261128 F15-F16;
+// config/kv/manifest.json: optuna=false) and the absolute rule it replaced.
+export const LIQUIDITY_BAN_KEYS = new Set(['liquidityPoolMedianRatio', 'liquidity_pool_median_ratio',
+  'liquidityLowVolume', 'liquidity_low_volume'])
+
+export interface SkippedOptunaField {
+  field: string
+  reason: 'l4_distribution_owns_allocation_params' | 'trading_config_owns_extreme_vol_admission'
+    | 'trading_config_owns_liquidity_ban'
+}
 
 export const COMPOSITE_OPTUNA_CONFIG_SOURCES = [
   'barrier',
@@ -188,12 +206,23 @@ export function mergeOptunaConfigSource(
         for (const key of owned) delete requestedAllocation[key]
         skippedFields = owned.map(key => ({ field: `alphaFramework.allocation.${key}`, reason: 'l4_distribution_owns_allocation_params' }))
       }
+      // The extreme-vol admission parameters are statistical inference settings owned by
+      // trading:config and changed by hand; a search over them would tune the gate to the OOF it tests.
+      const requestedOverlay = { ...(alphaParams.riskOverlay ?? alphaParams.risk_overlay ?? {}) }
+      const admissionKeys = Object.keys(requestedOverlay).filter(key => EXTREME_VOL_ADMISSION_KEYS.has(key))
+      for (const key of admissionKeys) delete requestedOverlay[key]
+      skippedFields = [...skippedFields, ...admissionKeys.map(key => ({
+        field: `alphaFramework.riskOverlay.${key}`, reason: 'trading_config_owns_extreme_vol_admission' as const }))]
+      const liquidityKeys = Object.keys(requestedOverlay).filter(key => LIQUIDITY_BAN_KEYS.has(key))
+      for (const key of liquidityKeys) delete requestedOverlay[key]
+      skippedFields = [...skippedFields, ...liquidityKeys.map(key => ({
+        field: `alphaFramework.riskOverlay.${key}`, reason: 'trading_config_owns_liquidity_ban' as const }))]
       const alphaFramework = mergeAlphaFrameworkConfig({
         ...current.alphaFramework,
         ...alphaParams,
         riskOverlay: {
           ...current.alphaFramework.riskOverlay,
-          ...(alphaParams.riskOverlay ?? alphaParams.risk_overlay ?? {}),
+          ...requestedOverlay,
         },
         allocation: {
           ...current.alphaFramework.allocation,

@@ -4,7 +4,7 @@ import { validateR2Learning } from './l4R2LearningConfig'
 import { validL4FeatureSchema, l4ReleaseEvidenceError } from './l4ReleaseEvidence'
 import { evaluateBoundedLosses } from './riskChecks/p5Losses'
 import { circuitPositionScales } from './circuitPositionScales'
-import { L4_POLICY_V2, L4_V2_ALLOCATOR_KEYS, L4_V2_COST_OBJECTIVES } from './l4PolicySchema'
+import { L4_OPB_V2, L4_OPB_V3, L4_POLICY_V2, L4_V2_ALLOCATOR_KEYS, L4_V2_COST_OBJECTIVES, l4OpbV3Error } from './l4PolicySchema'
 import { paperExecutionNow, paperExecutionDate, privateL4ResearchAllowed } from './paperExecutionScope'
 /**
  * tradingConfig.ts — 統一交易參數管理
@@ -32,7 +32,10 @@ export interface AlphaFrameworkConfig {
     volatilityExpansionMin3d: number
     extremeVolThreshold: number
     highVolThreshold: number
-    liquidityLowVolume: number
+    // Relative liquidity buy ban (ml-controller alpha_framework.liquidity_gate, overlay A): lots20
+    // below this multiple of the day's scored-pool median lots20 is never bought. Pre-registered;
+    // never searched by Optuna (config/kv/manifest.json). Replaces liquidityLowVolume.
+    liquidityPoolMedianRatio: number
     liquidityThinVolume: number
     skipSizingCap: number
     volatilityExpansionPenalty: number
@@ -44,7 +47,13 @@ export interface AlphaFrameworkConfig {
     fragileStructurePenalty: number
     constructiveReturnMin: number
     fragileReturnMax: number
-    extremeVolSkipConfidenceMin: number
+    // Extreme-vol admission floor E* (ml-controller services/l4_extreme_vol_admission.py, plan A).
+    // Measured at monthly calibration; never searched by Optuna (config/kv/manifest.json fields).
+    extremeVolAdmissionConfidence: number
+    extremeVolAdmissionMinDays: number
+    extremeVolAdmissionMinRows: number
+    extremeVolAdmissionEwcBandwidth: number
+    extremeVolAdmissionQuantiles: number[]
     fairValueRangeLookback: number
     fairValueAtrMultiplier: number
     fairValueMinPct: number
@@ -724,7 +733,7 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       volatilityExpansionMin3d: 0.025,
       extremeVolThreshold: 0.07,
       highVolThreshold: 0.035,
-      liquidityLowVolume: 50_000,
+      liquidityPoolMedianRatio: 1.0,
       liquidityThinVolume: 250_000,
       skipSizingCap: 0.35,
       volatilityExpansionPenalty: 1.5,
@@ -736,7 +745,11 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       fragileStructurePenalty: 2.0,
       constructiveReturnMin: 0.015,
       fragileReturnMax: -0.04,
-      extremeVolSkipConfidenceMin: 0.70,
+      extremeVolAdmissionConfidence: 0.95,
+      extremeVolAdmissionMinDays: 20,
+      extremeVolAdmissionMinRows: 60,
+      extremeVolAdmissionEwcBandwidth: 0.4,
+      extremeVolAdmissionQuantiles: [0, 0.5, 0.75, 0.9],
       fairValueRangeLookback: 10,
       fairValueAtrMultiplier: 0.75,
       fairValueMinPct: 0.01,
@@ -910,7 +923,7 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       volatilityExpansionMin3d: rawOverlay.volatilityExpansionMin3d ?? rawOverlay.volatility_expansion_min_3d ?? d.riskOverlay.volatilityExpansionMin3d,
       extremeVolThreshold: rawOverlay.extremeVolThreshold ?? rawOverlay.extreme_vol_threshold ?? d.riskOverlay.extremeVolThreshold,
       highVolThreshold: rawOverlay.highVolThreshold ?? rawOverlay.high_vol_threshold ?? d.riskOverlay.highVolThreshold,
-      liquidityLowVolume: rawOverlay.liquidityLowVolume ?? rawOverlay.liquidity_low_volume ?? d.riskOverlay.liquidityLowVolume,
+      liquidityPoolMedianRatio: rawOverlay.liquidityPoolMedianRatio ?? rawOverlay.liquidity_pool_median_ratio ?? d.riskOverlay.liquidityPoolMedianRatio,
       liquidityThinVolume: rawOverlay.liquidityThinVolume ?? rawOverlay.liquidity_thin_volume ?? d.riskOverlay.liquidityThinVolume,
       skipSizingCap: rawOverlay.skipSizingCap ?? rawOverlay.skip_sizing_cap ?? d.riskOverlay.skipSizingCap,
       volatilityExpansionPenalty: rawOverlay.volatilityExpansionPenalty ?? rawOverlay.volatility_expansion_penalty ?? d.riskOverlay.volatilityExpansionPenalty,
@@ -922,7 +935,11 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       fragileStructurePenalty: rawOverlay.fragileStructurePenalty ?? rawOverlay.fragile_structure_penalty ?? d.riskOverlay.fragileStructurePenalty,
       constructiveReturnMin: rawOverlay.constructiveReturnMin ?? rawOverlay.constructive_return_min ?? d.riskOverlay.constructiveReturnMin,
       fragileReturnMax: rawOverlay.fragileReturnMax ?? rawOverlay.fragile_return_max ?? d.riskOverlay.fragileReturnMax,
-      extremeVolSkipConfidenceMin: rawOverlay.extremeVolSkipConfidenceMin ?? rawOverlay.extreme_vol_skip_confidence_min ?? d.riskOverlay.extremeVolSkipConfidenceMin,
+      extremeVolAdmissionConfidence: rawOverlay.extremeVolAdmissionConfidence ?? rawOverlay.extreme_vol_admission_confidence ?? d.riskOverlay.extremeVolAdmissionConfidence,
+      extremeVolAdmissionMinDays: rawOverlay.extremeVolAdmissionMinDays ?? rawOverlay.extreme_vol_admission_min_days ?? d.riskOverlay.extremeVolAdmissionMinDays,
+      extremeVolAdmissionMinRows: rawOverlay.extremeVolAdmissionMinRows ?? rawOverlay.extreme_vol_admission_min_rows ?? d.riskOverlay.extremeVolAdmissionMinRows,
+      extremeVolAdmissionEwcBandwidth: rawOverlay.extremeVolAdmissionEwcBandwidth ?? rawOverlay.extreme_vol_admission_ewc_bandwidth ?? d.riskOverlay.extremeVolAdmissionEwcBandwidth,
+      extremeVolAdmissionQuantiles: rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles ?? [...d.riskOverlay.extremeVolAdmissionQuantiles],
       fairValueRangeLookback: rawOverlay.fairValueRangeLookback ?? rawOverlay.fair_value_range_lookback ?? d.riskOverlay.fairValueRangeLookback,
       fairValueAtrMultiplier: rawOverlay.fairValueAtrMultiplier ?? rawOverlay.fair_value_atr_multiplier ?? d.riskOverlay.fairValueAtrMultiplier,
       fairValueMinPct: rawOverlay.fairValueMinPct ?? rawOverlay.fair_value_min_pct ?? d.riskOverlay.fairValueMinPct,
@@ -1703,7 +1720,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || !Number.isSafeInteger(c.return_history_lookback_sessions) || Number(c.return_history_lookback_sessions)<60
         || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0)
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
-      if (opb?.schema_version!=='l4-opb-relative-arms-v2' || !Array.isArray(opb.arms) || opb.arms[0]?.id!=='base'
+      if (opb?.schema_version===L4_OPB_V3) {
+        const error=l4OpbV3Error(opb)
+        if (error) errors.push(`l4Distribution v3 OPB selection arms are invalid: ${error}`)
+      } else if (opb?.schema_version!==L4_OPB_V2 || !Array.isArray(opb.arms) || opb.arms[0]?.id!=='base'
         || Object.keys(opb.arms[0]).length!==1 || 'exploration' in opb
         || !Number.isSafeInteger(opb.reward_window_observations) || opb.reward_window_observations<1
         || !isFiniteNumber(opb.reward_half_life_observations) || opb.reward_half_life_observations<=0
@@ -1711,6 +1731,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
           || ['exposure_fraction','name_fraction'].some(k=>arm[k]!==undefined && (!isFiniteNumber(arm[k]) || arm[k]<=0 || arm[k]>1))
           || arm.risk_aversion!==undefined && (!isFiniteNumber(arm.risk_aversion) || arm.risk_aversion<0)))
         errors.push('l4Distribution v2 OPB arms must be fractions of the risk envelope')
+      // The market proxy is the v3 reward's (l4_opb_selection.validate_arms rejects it on v2).
+      if (opb?.schema_version!==L4_OPB_V3 && opb && typeof opb==='object' && 'market_proxy' in opb)
+        errors.push('l4Distribution opb.market_proxy is a v3 OPB field')
       if (!config.circuit.positionScales) errors.push('l4Distribution v2 requires circuit.positionScales')
       if ('maxPctOfPortfolio' in (config.position as any))
         errors.push('l4Distribution v2 forbids position.maxPctOfPortfolio (risk_config owns the single-name cap)')
@@ -1804,10 +1827,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.riskOverlay.highVolThreshold must be >0 and <=0.30')
     if (!isFiniteNumber(overlay.extremeVolThreshold) || overlay.extremeVolThreshold <= overlay.highVolThreshold || overlay.extremeVolThreshold > 0.50)
       errors.push('alphaFramework.riskOverlay.extremeVolThreshold must be > highVolThreshold and <=0.50')
-    if (!isFiniteNumber(overlay.liquidityLowVolume) || overlay.liquidityLowVolume < 0)
-      errors.push('alphaFramework.riskOverlay.liquidityLowVolume must be >= 0')
-    if (!isFiniteNumber(overlay.liquidityThinVolume) || overlay.liquidityThinVolume < overlay.liquidityLowVolume)
-      errors.push('alphaFramework.riskOverlay.liquidityThinVolume must be >= liquidityLowVolume')
+    if (!isFiniteNumber(overlay.liquidityPoolMedianRatio) || overlay.liquidityPoolMedianRatio <= 0 || overlay.liquidityPoolMedianRatio > 10)
+      errors.push('alphaFramework.riskOverlay.liquidityPoolMedianRatio must be above 0 and at most 10')
+    if (!isFiniteNumber(overlay.liquidityThinVolume) || overlay.liquidityThinVolume < 0)
+      errors.push('alphaFramework.riskOverlay.liquidityThinVolume must be >= 0')
     if (!isFiniteNumber(overlay.skipSizingCap) || overlay.skipSizingCap < 0.05 || overlay.skipSizingCap > 1)
       errors.push('alphaFramework.riskOverlay.skipSizingCap must be 0.05-1')
     const penaltyKeys: (keyof AlphaFrameworkConfig['riskOverlay'])[] = [
@@ -1828,8 +1851,19 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.riskOverlay.constructiveReturnMin must be -0.50-0.50')
     if (!isFiniteNumber(overlay.fragileReturnMax) || overlay.fragileReturnMax < -0.50 || overlay.fragileReturnMax > 0.50)
       errors.push('alphaFramework.riskOverlay.fragileReturnMax must be -0.50-0.50')
-    if (!isFiniteNumber(overlay.extremeVolSkipConfidenceMin) || overlay.extremeVolSkipConfidenceMin < 0 || overlay.extremeVolSkipConfidenceMin > 1)
-      errors.push('alphaFramework.riskOverlay.extremeVolSkipConfidenceMin must be 0-1')
+    if (!isFiniteNumber(overlay.extremeVolAdmissionConfidence) || overlay.extremeVolAdmissionConfidence <= 0.5 || overlay.extremeVolAdmissionConfidence >= 1)
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionConfidence must be above 0.5 and below 1')
+    if (!Number.isInteger(overlay.extremeVolAdmissionMinDays) || overlay.extremeVolAdmissionMinDays < 2 || overlay.extremeVolAdmissionMinDays > 10_000)
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionMinDays must be an integer between 2 and 10000')
+    if (!Number.isInteger(overlay.extremeVolAdmissionMinRows) || overlay.extremeVolAdmissionMinRows < 1 || overlay.extremeVolAdmissionMinRows > 1_000_000)
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionMinRows must be an integer between 1 and 1000000')
+    if (!isFiniteNumber(overlay.extremeVolAdmissionEwcBandwidth) || overlay.extremeVolAdmissionEwcBandwidth <= 0 || overlay.extremeVolAdmissionEwcBandwidth > 2)
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionEwcBandwidth must be above 0 and at most 2')
+    const quantiles = overlay.extremeVolAdmissionQuantiles
+    if (!Array.isArray(quantiles) || quantiles.length === 0
+        || !quantiles.every(q => isFiniteNumber(q) && q >= 0 && q < 1)
+        || quantiles.some((q, i) => i > 0 && q <= quantiles[i - 1]))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionQuantiles must be strictly increasing numbers in [0, 1)')
     if (!Number.isInteger(overlay.fairValueRangeLookback) || overlay.fairValueRangeLookback < 1 || overlay.fairValueRangeLookback > 60)
       errors.push('alphaFramework.riskOverlay.fairValueRangeLookback must be an integer between 1 and 60')
     if (!isFiniteNumber(overlay.fairValueAtrMultiplier) || overlay.fairValueAtrMultiplier < 0 || overlay.fairValueAtrMultiplier > 10)

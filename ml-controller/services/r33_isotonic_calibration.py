@@ -16,9 +16,8 @@ import math
 import numpy as np
 from scipy.stats import rankdata
 
-from services.alpha_model_roster import R33_MODELS, is_r33_roster, validate_r33_roster
+from services.alpha_model_roster import is_r33_roster, validate_r33_roster
 
-MODELS = R33_MODELS  # the trained roster; serving reads each object's own model_order
 SCHEMA = "r33-roster-isotonic-excess-v2"  # v1 named seven models
 # mean_z follows R33 literally; mean_z_restandardized rescales the composite to
 # unit cross-sectional dispersion each day (D9 compares the two on OOF).
@@ -33,7 +32,7 @@ def checksum(value) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def pool_scores(ranks, available, *, variant, models=MODELS):
+def pool_scores(ranks, available, *, variant, models):
     """Score one day's pool over `models` (columns). Returns (score, z, uninformative_models)."""
     if variant not in VARIANTS:
         raise ValueError("r33_score_variant_unknown:" + str(variant))
@@ -107,8 +106,9 @@ def predict(blocks, scores):
     return mean[idx]
 
 
-def build_payload(*, blocks, variant, horizon_sessions, inputs, diagnostics):
-    payload = dict(schema_version=SCHEMA, variant=variant, model_order=list(MODELS),
+def build_payload(*, blocks, variant, horizon_sessions, inputs, diagnostics, model_order):
+    """model_order is the roster the blocks were fit on (caller-owned; no module default)."""
+    payload = dict(schema_version=SCHEMA, variant=variant, model_order=list(validate_r33_roster(model_order)),
                    horizon_sessions=int(horizon_sessions), target="daily_pool_centered_excess_return",
                    weighting="each_day_equal", blocks=blocks, inputs=inputs, diagnostics=diagnostics)
     validate_payload(dict(payload, payload_checksum=checksum(payload)))

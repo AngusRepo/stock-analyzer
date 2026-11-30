@@ -1,12 +1,18 @@
 /** Published model identity (eight-model active8 orders or an R33 roster); a research artifact never replaces a slot. */
 export const LEGACY_ALPHA_MODELS = ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'] as const
 export const TIMEXER_ALPHA_MODELS = LEGACY_ALPHA_MODELS.map(name => name === 'DLinear' ? 'TimeXer' : name)
-/** An R33 roster: non-empty, no repeats, TimeXer slot order, no DLinear, no XGBoost (retired, Q5); no minimum
- *  size (Wei 2026-11-12 Q3). Same rule as alpha_model_roster.validate_r33_roster: the published object owns the
- *  roster, not a constant. The full eight-model orders stay valid through validateAlphaModelOrder only. */
+/** N13: the servable market-conditioner challengers (alpha_model_roster.R33_CHALLENGER_MODELS); a monthly
+ *  roster selection may admit any of them, after the families in slot order (R33_SLOT_ORDER). */
+export const R33_CHALLENGER_ALPHA_MODELS = (['LightGBM', 'ExtraTrees', 'TabM'] as const)
+  .flatMap(family => ['0', '9', '16'].map(arm => `${family}_MKT${arm}`))
+export const R33_SLOT_ALPHA_MODELS = [...TIMEXER_ALPHA_MODELS, ...R33_CHALLENGER_ALPHA_MODELS]
+/** An R33 roster: non-empty, no repeats, R33 slot order (TimeXer slots, then challengers), no DLinear, no XGBoost
+ *  (retired, Q5); no minimum size (Wei 2026-11-12 Q3). Same rule as alpha_model_roster.validate_r33_roster: the
+ *  published object owns the roster, not a constant. The full eight-model orders stay valid through
+ *  validateAlphaModelOrder only. */
 export function isR33AlphaModelOrder(value: unknown): value is string[] {
   if (!Array.isArray(value) || !value.length || value.includes('XGBoost')) return false
-  const canonical = TIMEXER_ALPHA_MODELS.filter(name => value.includes(name))
+  const canonical = R33_SLOT_ALPHA_MODELS.filter(name => value.includes(name))
   return canonical.length === value.length && canonical.every((name, i) => name === value[i])
 }
 export function validateAlphaModelOrder(value: unknown): string[] {

@@ -43,7 +43,7 @@ def test_alpha_framework_route_returns_and_pushes_risk_overlay_evidence(monkeypa
     monkeypatch.setattr(
         trading_config_loader,
         "load_merged_trading_config_with_contract",
-        lambda: _cfg_result({"alphaFramework": {"quality": {
+        lambda: _cfg_result({"alphaFramework": {"riskOverlay": {"extremeVolThreshold": 0.09}, "quality": {
             "outcomeLimit": 900,
             "minSamples": 40,
             "minRegimeSamples": 7,
@@ -96,6 +96,7 @@ def test_alpha_framework_route_returns_and_pushes_risk_overlay_evidence(monkeypa
         "min_bucket_weight": 0.025,
         "return_pct_per_r": 0.03,
         "direction_correct_fallback_r": 0.125,
+        "extreme_vol_threshold": 0.09,   # plan A: the KV value, never searched
     }
 
 
@@ -105,7 +106,8 @@ def test_alpha_framework_route_uses_quality_outcome_limit_when_subset_omitted(mo
     monkeypatch.setattr(
         trading_config_loader,
         "load_merged_trading_config_with_contract",
-        lambda: _cfg_result({"alphaFramework": {"quality": {"outcomeLimit": 777, "minSamples": 3, "minBucketSamples": 2}}}),
+        lambda: _cfg_result({"alphaFramework": {"riskOverlay": {"extremeVolThreshold": 0.07},
+                                               "quality": {"outcomeLimit": 777, "minSamples": 3, "minBucketSamples": 2}}}),
     )
     def fake_load(limit):
         captured["limit"] = limit
@@ -167,7 +169,8 @@ def test_ga_optimizer_route_pushes_learning_state(monkeypatch):
 
     from types import SimpleNamespace
     monkeypatch.setattr('services.ga_backtest_fitness.prepare_ga_backtest',lambda **kw:SimpleNamespace(
-        split={'train_start':'2025-01-01','train_end':'2025-06-01'},replays=3,snapshot={'snapshot_id':'frozen'}))
+        split={'train_start':'2025-01-01','train_end':'2025-06-01'},replays=3,snapshot={'snapshot_id':'frozen'},
+        baseline={'alphaFramework': {'riskOverlay': {'extremeVolThreshold': 0.11}}}))
     monkeypatch.setattr('services.ga_candidate_validator.validate_ga_top_candidate',lambda result,**kw:result)
     monkeypatch.setattr(optuna, "run_ga_optimizer_service", fake_run)
     monkeypatch.setattr(optuna, "push_optuna_result", fake_push)
@@ -187,6 +190,7 @@ def test_ga_optimizer_route_pushes_learning_state(monkeypatch):
     assert out["contract"]["applies_to_production"] == "learning_state_only_until_gated_promotion"
     assert out["contract"]["push_target"] == "worker_kv_ga_optimizer_state"
     assert captured["source"] == "ga_optimizer"
+    assert captured["req"].extreme_vol_threshold == 0.11   # plan A: GA keeps high below the KV value
     assert captured["meta"]["run_id"].startswith("ga-optimizer:")
     assert captured["meta"]["run_date"]
     assert captured["meta"]["cadence"] == "direct"

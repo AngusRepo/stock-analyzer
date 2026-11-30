@@ -1,7 +1,10 @@
 """R33 roster monthly candidate lifecycle, run inside the durable OOF Cloud Run job.
 
-prep (job) -> fold OOF (Modal) -> D1 fold index -> OOF checks -> full-fit -> calibration
--> sealed candidate bundle. A failed check never dispatches full-fit. Full-fit trains
+prep (job) -> fold OOF (Modal; seven families + nine market-conditioner challengers) -> D1 fold
+index -> roster selection (every candidate that passes the absolute per-model gate is in S;
+services.r33_roster_selection, write-once receipt + D1 evidence row) -> OOF checks on S -> full-fit of
+S -> calibration -> sealed candidate bundle. A fail-closed selection or a failed check never
+dispatches full-fit. Full-fit trains
 through the latest mature signal date, not the fold-aligned manifest end. Full-fit also
 needs the capture's PIT vintage receipt, re-verified on every run, and carries it (C28-02).
 
@@ -11,6 +14,7 @@ registry rows wait for Wei with promotion_decision=r33_candidate_pending_wei.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -21,6 +25,7 @@ OWNER = "r33_monthly_candidate"
 PROMOTION_DECISION = "r33_candidate_pending_wei"
 REGISTRY_STATUS = "r33_candidates_registered"
 CHECKS_SCHEMA = "r33-monthly-oof-checks-receipt-v1"
+SELECTION_RECEIPT_SCHEMA = "r33-monthly-roster-selection-receipt-v1"
 BUNDLE_SCHEMA = "r33-monthly-candidate-bundle-v1"
 BUNDLE_PREFIX = "r33/monthly_candidates"
 # Same 18 bps round trip as the canonical prep (roundtrip_cost_bps); only fit_calibration's
@@ -39,19 +44,26 @@ def gate_round_trip_cost() -> dict:
     result = load_merged_trading_config_with_contract()
     if result.contract.degraded:
         raise ValueError("r33_gate_cost_contract_degraded:" + str(result.contract.source))
+    cost = validated_round_trip_cost(result.config.get("fees"))
+    fees = result.config["fees"]
+    return {"round_trip_cost": cost, "owner": GATE_COST_OWNER, "source": result.contract.source,
+            "commission": fees["commission"], "tax": fees["tax"]}
+
+
+def validated_round_trip_cost(fees) -> float:
+    """buy commission + (sell commission + tax) from trading:config.fees, each rate a finite
+    non-negative number (the domain the Worker's paper fills accept) and the sum in (0, 1)."""
     try:
-        commission, tax = result.config["fees"]["commission"], result.config["fees"]["tax"]
+        commission, tax = fees["commission"], fees["tax"]
     except (KeyError, TypeError) as exc:
         raise ValueError("r33_gate_cost_fees_missing") from exc
-    # Same domain the Worker's paper fills accept: each rate a finite non-negative number.
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
                for v in (commission, tax)):
         raise ValueError("r33_gate_cost_fees_invalid")
     cost = float(commission + (commission + tax))
     if not 0 < cost < 1:
         raise ValueError("r33_round_trip_cost_invalid")
-    return {"round_trip_cost": cost, "owner": GATE_COST_OWNER, "source": result.contract.source,
-            "commission": commission, "tax": tax}
+    return cost
 
 
 def _canonical(value: Any) -> str:
@@ -84,8 +96,154 @@ def _select_sources(rows: list[dict], release_models) -> dict[str, dict]:
     return _select_oof_full_fit_source_rows(rows, list(release_models))
 
 
-def register_candidates(rows: list[dict], *, release_models, expected_run_id: str, upsert=None) -> dict:
-    """Mark every roster model's full-fit row as a candidate awaiting Wei; no pointer is written."""
+# The registration gate's performance verdicts (model_artifact_registry.evaluate_offline_gate). Wei 11/29:
+# the selection exam is the only performance gate, so they do not fail a model of the sealed S.
+PERFORMANCE_FAILED_GATES = frozenset({"model_cpcv_failed", "oos_ic_below_policy_floor"})
+
+
+def _json(value):
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _selected_row(row: dict, stamp: dict) -> dict:
+    """A full-fit row of S under its sealed selection: the stamp the registry verifies against the
+    receipt, and the registration gate re-read with only its structural failures (the Modal verdict
+    is kept under modal_offline_gate). A structural failure keeps the row failed."""
+    from services.r33_roster_selection import STAMP_KEY
+    offline = _json(row.get("offline_evidence_json"))
+    offline = dict(offline) if isinstance(offline, dict) else {}
+    failed = _json(row.get("offline_gate_failed_gates"))
+    if not isinstance(failed, list):
+        # An unreadable failure list is kept as registered: stamped, never re-read.
+        offline.setdefault("modal_offline_gate", {key: row.get(key) for key in (
+            "state", "offline_gate_status", "offline_gate_decision", "offline_gate_failed_gates")})
+        offline[STAMP_KEY] = stamp
+        return {**row, "offline_evidence_json": json.dumps(offline, sort_keys=True)}
+    failed = [str(code) for code in failed]
+    # The Modal verdict as first registered: a re-registration (the dispatch re-reads D1 each poll)
+    # sees this row already re-read and must not overwrite it.
+    offline.setdefault("modal_offline_gate", {key: row.get(key) for key in (
+        "state", "offline_gate_status", "offline_gate_decision")} | {"failed_gates": failed})
+    offline[STAMP_KEY] = stamp
+    out = {**row, "offline_evidence_json": json.dumps(offline, sort_keys=True)}
+    structural = [code for code in failed if code not in PERFORMANCE_FAILED_GATES]
+    from services.model_artifact_registry import _cpcv_structural_failures
+    registration = offline.get("registration") if isinstance(offline.get("registration"), dict) else {}
+    # model_cpcv is what the registration gate read for model_cpcv_failed (the outer-OOF evidence when the
+    # cohort has one); without it the FAIL cannot be explained, so it stays.
+    cpcv = registration.get("model_cpcv")
+    if "model_cpcv_failed" in failed and (not isinstance(cpcv, dict) or _cpcv_structural_failures(cpcv)):
+        # The CPCV FAIL carries a structural cause (rows, coverage, folds, artifact contract): kept.
+        structural.append("model_cpcv_failed")
+    state = str(row.get("state") or "")
+    # offline_failed is re-read only when it lists its failures and every one is a performance verdict.
+    if not structural and ((state == "offline_failed" and failed) or state == "offline_passed_weak"):
+        out.update(state="offline_passed", offline_gate_status="passed", offline_gate_decision="PASS",
+                   offline_gate_failed_gates="[]")
+    elif not structural:
+        out.update(offline_gate_failed_gates="[]")
+    return out
+
+
+# N13 challenger block precheck (Wei 11/29): one challenger whose full-fit fails blocks the whole S
+# (fail-closed, write-once), so an alias whose market block cannot be full-fit from the release prep is
+# refused before the selection is sealed. Read-only Modal function (cpu 2, 4 GiB, timeout 900 s).
+BLOCK_PRECHECK_FUNCTION = "precheck_market_conditioner_release"
+BLOCK_PRECHECK_SCHEMA = "market-challenger-block-precheck-v2"
+# The bucket N13 actually read (echo). A wrong bucket that exists reads as "No such object", a data
+# code that would seal all nine aliases out of the month, so a mismatch is a failed call, not data.
+BLOCK_PRECHECK_BUCKET_FIELD = "gcs_bucket"
+BLOCK_PRECHECK_TIMEOUT_S = 960.0  # the function's 900 s plus lookup and transport
+BLOCK_PRECHECK_CALL = None  # tests: async callable(payload) -> receipt; production calls Modal
+
+
+def release_prep_snapshot(manifest: dict) -> dict:
+    """The full-fit prep the release contract binds: the prefix and checksum dispatch_oof_full_fit_training
+    passes as prebuilt_prep_gcs_prefix / prebuilt_prep_manifest_checksum (the trigger reads
+    <prefix>/prep/manifest.json and verifies that checksum)."""
+    prefix = str(manifest.get("prep_gcs_prefix") or "").strip().rstrip("/")
+    prep = manifest.get("prep_manifest") if isinstance(manifest.get("prep_manifest"), dict) else {}
+    return {"manifest_path": f"{prefix}/prep/manifest.json" if prefix else "",
+            "manifest_checksum": str(prep.get("manifest_checksum") or "")}
+
+
+async def _modal_block_precheck(payload: dict) -> dict:
+    from services.modal_client import _modal_remote_call
+    return await _modal_remote_call(BLOCK_PRECHECK_FUNCTION, payload, source="r33_block_precheck")
+
+
+BLOCK_PRECHECK_CODE_PREFIX = "market_challenger_precheck_"  # N13 PRECHECK_REASON_CODES, "<code>:<detail>"
+BLOCK_PRECHECK_UNAVAILABLE = "r33_block_precheck_unavailable"
+
+
+def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, bucket_name: str) -> str | None:
+    """Why `receipt` is not an answer to this request, or None. Every case here is the call's failure,
+    not a fact about the prep: prep_manifest_checksum, through and gcs_bucket are N13's echoes (the
+    prep's own identity is checked inside the precheck and comes back per alias as a data code)."""
+    if not isinstance(receipt, dict):
+        return "not_an_object"
+    if receipt.get("schema_version") != BLOCK_PRECHECK_SCHEMA:
+        return "schema_version"
+    if str(receipt.get("prep_manifest_checksum") or "") != snapshot["manifest_checksum"]:
+        return "prep_manifest_checksum_echo"
+    if str(receipt.get("through") or "")[:10] != through:
+        return "through_echo"
+    if not bucket_name or receipt.get(BLOCK_PRECHECK_BUCKET_FIELD) != bucket_name:
+        return "bucket_echo"
+    results = receipt.get("results")
+    if not isinstance(results, dict):
+        return "results"
+    for alias in aliases:
+        if alias not in results:
+            return f"alias_missing:{alias}"
+        value = results[alias]
+        if value is not None and (not isinstance(value, str) or not value.startswith(BLOCK_PRECHECK_CODE_PREFIX)):
+            return f"result_type:{alias}"
+    return None
+
+
+async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name: str) -> dict:
+    """The block precheck of this run's nine aliases.
+
+    status ok: N13 answered for this request; results{alias: None | "<market_challenger_precheck_*>:<detail>"}
+    are facts about the release prep (a refused alias is out; the record is sealed with the selection).
+    status unavailable (Wei 11/29): the call failed, timed out, or returned no valid answer
+    (reason r33_block_precheck_unavailable, detail says which). Nothing may be sealed on it: the lifecycle
+    fails before the selection and the next run prechecks again."""
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS
+    aliases = list(R33_CHALLENGER_MODELS)
+    snapshot = release_prep_snapshot(manifest)
+    record = {"schema_version": BLOCK_PRECHECK_SCHEMA, "through": through,
+              "prep_manifest_checksum": snapshot["manifest_checksum"] or None}
+
+    def unavailable(detail: str) -> dict:
+        return {**record, "status": "unavailable", "reason": BLOCK_PRECHECK_UNAVAILABLE, "detail": detail}
+    try:
+        receipt = await asyncio.wait_for((BLOCK_PRECHECK_CALL or _modal_block_precheck)(
+            {"dataset_snapshot": snapshot, "through": through, "aliases": aliases}), timeout=BLOCK_PRECHECK_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 - a failed or timed-out call is never an answer
+        return unavailable(f"call_failed:{type(exc).__name__}")
+    problem = _block_precheck_problem(receipt, snapshot=snapshot, through=through, aliases=aliases,
+                                      bucket_name=bucket_name)
+    if problem:
+        return unavailable(f"receipt_invalid:{problem}")
+    try:
+        digest = hashlib.sha256(_canonical(receipt).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError):  # NaN or keys that do not sort: not a sealable answer
+        return unavailable("receipt_invalid:not_canonical")
+    return {**record, "status": "ok", "reason": None, "receipt_sha256": digest,
+            "results": {alias: receipt["results"][alias] for alias in aliases}}
+
+
+def register_candidates(rows: list[dict], *, release_models, expected_run_id: str, upsert=None,
+                        selection_stamp: dict | None = None) -> dict:
+    """Mark every roster model's full-fit row as a candidate awaiting Wei; no pointer is written.
+    selection_stamp (r33_roster_selection.selection_stamp): the sealed S these rows were trained for."""
     if upsert is None:
         from services.model_artifact_registry import upsert_artifact_record as upsert
     sources = _select_sources(rows, release_models)
@@ -101,6 +259,8 @@ def register_candidates(rows: list[dict], *, release_models, expected_run_id: st
     artifacts = {}
     for name in release_models:
         row = {**sources[name], "promotion_decision": PROMOTION_DECISION, "approval_state": "required"}
+        if selection_stamp is not None:
+            row = _selected_row(row, selection_stamp)
         upsert(row)
         artifacts[name] = {key: row.get(key) for key in (
             "artifact_id", "version", "artifact_path", "metadata_path", "checksum", "state")}
@@ -167,21 +327,36 @@ def _artifact_train_label_known_max(metadata: dict) -> str | None:
     return None
 
 
+# Full-fit trainer shapes. Cross-sectional (universal_training / tabm_training / GNN; challengers train on
+# their base family's trainer): deployment_fit.label_known_date_max + deployment_fit.input_scope.
+# TimeXer (timexer_job): deployment_fit.training_label_known_max + top-level input_scope.
+# neuralforecast (PatchTST / iTransformer, complete_nf_window_scope): top-level input_scope, whose
+# actual_label_known_at_max is the aligned panel's last label (the trainer value).
+def _full_fit_attestation(metadata: dict, fit: dict, model_name: str) -> tuple[dict | None, object]:
+    """(input scope, trainer label maximum) where this model's trainer writes them."""
+    from services.alpha_model_roster import NEURALFORECAST_MODELS
+    if model_name == "TimeXer":
+        return metadata.get("input_scope"), fit.get("training_label_known_max")
+    if model_name in NEURALFORECAST_MODELS:
+        scope = metadata.get("input_scope")
+        return scope, scope.get("actual_label_known_at_max") if isinstance(scope, dict) else None
+    return fit.get("input_scope"), fit.get("label_known_date_max")
+
+
 def full_fit_label_known_max(metadata: dict, *, model_name: str, knowledge_cutoff_date: str,
                              pit_certification_sha256: str) -> str:
     """The latest label a deployment (full-fit) artifact trained on, or ValueError.
 
     Full-fit metadata has no split_metadata (that is the fold artifacts' attestation, read by
-    _artifact_train_label_known_max for the leakage check). The trainer's validate_full_history
-    writes deployment_fit.label_known_date_max; the controller-derived input scope writes
-    deployment_fit.input_scope.label_known_at_max (the scope ceiling). The trainer value may sit below
-    the ceiling (the last scoped dates can lack mature labels) but never above it; both present must
-    be on or before the cutoff, and the trainer value is returned. The scope must be
-    PIT-certified: that flag only comes from the controller's receipt, and the bundle pins the
-    artifact checksums but not the metadata file read here (so it must also name model_name and
-    the bundle's own PIT receipt, as artifacts_missing_pit_binding does at sealing).
-    Only the cross-sectional trainers' shape (tree/TabM/GNN) is read; TimeXer and the
-    neuralforecast runtime store theirs elsewhere and stay unattested here (fail closed).
+    _artifact_train_label_known_max for the leakage check). Each trainer shape is read where it
+    writes (_full_fit_attestation): the trainer's own label maximum and the controller-derived
+    input scope (full_fit_scope.bounds: label_known_at_max is the scope ceiling, plus the PIT flags).
+    The trainer value may sit below the ceiling (the last scoped dates can lack mature labels) but
+    never above it; both present must be on or before the cutoff, and the trainer value is
+    returned. The scope must be PIT-certified: that flag only comes from the controller's receipt,
+    and the bundle pins the artifact checksums but not the metadata file read here (so it must also
+    name model_name and the bundle's own PIT receipt, as artifacts_missing_pit_binding does at
+    sealing).
     """
     from datetime import date
 
@@ -197,13 +372,13 @@ def full_fit_label_known_max(metadata: dict, *, model_name: str, knowledge_cutof
         raise ValueError("full_fit_not_performed")
     if metadata.get("model_name") != model_name:
         raise ValueError("full_fit_metadata_model_mismatch")
-    scope = fit.get("input_scope")
+    scope, trainer = _full_fit_attestation(metadata, fit, model_name)
     if not isinstance(scope, dict) or scope.get("point_in_time_vintage_certified") is not True:
         raise ValueError("full_fit_scope_not_pit_certified")
     if (not isinstance(pit_certification_sha256, str) or not pit_certification_sha256
             or scope.get("pit_certification_sha256") != pit_certification_sha256):
         raise ValueError("full_fit_scope_pit_receipt_mismatch")
-    trainer, ceiling = fit.get("label_known_date_max"), scope.get("label_known_at_max")
+    ceiling = scope.get("label_known_at_max")
     present = [v for v in (trainer, ceiling) if v is not None]
     if not present:
         raise ValueError("full_fit_label_known_max_missing")
@@ -237,6 +412,47 @@ def fold_receipts(manifest: dict, bucket) -> list[dict]:
                              "test_start": str((window.get("test_range") or [None])[0])[:10],
                              "train_label_known_max": max(per_model.values()), "per_model": per_model})
     return receipts
+
+
+def roster_fold_receipts(attestations: dict[str, dict], roster, folds) -> list[dict]:
+    """fold_receipts for the roster S from per-model attestations (families and challengers): one
+    receipt per fold whose every S model attests; a fold with an unattested S model is left out, so
+    the leakage check fails it. For S == model_set this equals fold_receipts(manifest, bucket)."""
+    receipts = []
+    for fold in folds:
+        per_model = {}
+        for name in roster:
+            item = (attestations.get(name) or {}).get(fold) or {}
+            per_model[name] = item.get("train_label_known_max") if item.get("status", "ready") == "ready" else None
+        starts = {str((attestations.get(name) or {}).get(fold, {}).get("test_start") or "") for name in roster}
+        if all(per_model.values()) and len(starts) == 1:
+            receipts.append({"fold_id": fold, "test_start": starts.pop(),
+                             "train_label_known_max": max(per_model.values()), "per_model": per_model})
+    return receipts
+
+
+SELECTION_TABLE = "r33_roster_selection_v1"
+
+
+def publish_selection_evidence(*, execute, query, receipt: dict, receipt_path: str, receipt_checksum: str) -> dict:
+    """Idempotent D1 row for /v1/models/roster (Grafana): the receipt is the write-once owner; the row is
+    inserted once and read back, and a row for the same cohort with another checksum fails."""
+    from services.r33_roster_selection import evidence
+    body = evidence(receipt)
+    # Only the primary-key conflict is ignored (a replay); a CHECK violation raises instead of vanishing.
+    execute(f"INSERT INTO {SELECTION_TABLE} (cohort_id, manifest_checksum, knowledge_cutoff_date, "
+            "schema_version, status, selected_json, evidence_json, receipt_path, receipt_checksum) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cohort_id) DO NOTHING",
+            [receipt["cohort_id"], receipt["manifest_checksum"], receipt["knowledge_cutoff_date"],
+             body["schema_version"], body["status"], _canonical(body["selected"]), _canonical(body),
+             receipt_path, receipt_checksum])
+    rows = query(f"SELECT receipt_checksum, manifest_checksum, status, selected_json FROM {SELECTION_TABLE} "
+                 "WHERE cohort_id = ?", [receipt["cohort_id"]])
+    row = rows[0] if rows else {}
+    if (row.get("receipt_checksum") != receipt_checksum or row.get("manifest_checksum") != receipt["manifest_checksum"]
+            or row.get("status") != body["status"] or row.get("selected_json") != _canonical(body["selected"])):
+        raise ValueError("r33_roster_selection_evidence_row_mismatch")
+    return {"table": SELECTION_TABLE, "cohort_id": receipt["cohort_id"], "receipt_checksum": receipt_checksum}
 
 
 def load_raw_open_close(bucket, sequence_gcs_prefix: str, *, start: str):
@@ -283,7 +499,7 @@ def _coverage(index: dict, manifest: dict) -> dict:
 
 async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of: str, cadence: str,
                                     calendar: dict | None, dry_run: bool, poll_only: bool, bucket, client,
-                                    ops_query=None) -> dict:
+                                    ops_query=None, learning_client=None) -> dict:
     base = {"materialization_owner": OWNER, "cadence": cadence, "cohort_id": cohort_id,
             "knowledge_cutoff_date": as_of, "calendar": calendar or {}, "promoted": False,
             "promotion_allowed": False, "serving_pointer_changed": False}
@@ -291,12 +507,12 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         return {**base, "status": "skipped", "reason": "r33_cohort_monthly_owner_only",
                 "training_dispatched": False}
     from services.active8_oof_cohort_materializer import load_oof_prediction_rows, load_verified_oof_manifest
-    from services.alpha_model_roster import R33_MODELS
+    from services.alpha_model_roster import R33_CANDIDATE_MODELS, R33_MODELS
     from services.l4_oof_index_receipt import reuse_index, seal_index
     from services.l4_oof_lifecycle import persist_base_index
     from services.training_source_preflight import require_oof_training_sources
     from routers.walk_forward import R33_OOF_TEST_SESSIONS, dispatch_oof_full_fit_training
-    from services import r33_calibration_job, r33_oof_checks
+    from services import r33_calibration_job, r33_oof_checks, r33_roster_selection
     from services.pit_certification import verify_bound_receipt
 
     manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
@@ -323,8 +539,13 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             else:
                 query = ops_query
             pool, pool_receipt = r33_calibration_job.load_l2_pool(query, start=dates[0], end=dates[-1])
-            loaded.update(pool=pool, pool_receipt=pool_receipt, price_receipt=price_receipt,
-                          oof=oof_frame(predictions(), r33_oof_checks.entry_limit_up_rows(prices)))
+            family = oof_frame(predictions(), r33_oof_checks.entry_limit_up_rows(prices))
+            # Every candidate's OOF: the families' and the challengers' (GCS-only, checksum-verified).
+            oof, challenger_attest, challenger_rows = r33_roster_selection.candidate_oof(
+                manifest, bucket=bucket, family=family)
+            attestations = {**r33_roster_selection.family_attestations(manifest, bucket), **challenger_attest}
+            loaded.update(challenger_rows=challenger_rows, pool=pool, pool_receipt=pool_receipt,
+                          price_receipt=price_receipt, attestations=attestations, oof=oof)
         return loaded
 
     index = None if dry_run else reuse_index(manifest, bucket, client)
@@ -338,6 +559,71 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         return {**base, "status": "dry_run"}
 
     prefix = f"{BUNDLE_PREFIX}/{cohort_id}"
+    selection_blob = bucket.blob(prefix + "/roster_selection.json")
+    if learning_client is None:
+        from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+        learning_client = client_proxy_for_domain(D1DataDomain.LEARNING)
+    learning_query, learning_execute = learning_client.query, learning_client.execute
+    if selection_blob.exists():
+        selection, selection_checksum = _read(selection_blob)
+    else:
+        # The block precheck answers for the full-fit's last signal date; without it nothing can run,
+        # so the run stops before anything is sealed.
+        through = str((calendar or {}).get("mature_max_date") or "")[:10]
+        if len(through) != 10:
+            return {**base, "status": "failed", "reason": "r33_mature_max_date_missing",
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
+                    "training_dispatched": False}
+        precheck = await challenger_block_precheck(manifest, through=through, bucket_name=str(getattr(bucket, "name", "") or ""))
+        if precheck["status"] != "ok":
+            # Not an answer about the prep (Wei 11/29): nothing is sealed or dispatched, the job ends in
+            # error (oof_lifecycle_failed:r33_block_precheck_unavailable), and the rerun prechecks again.
+            return {**base, "status": "failed", "reason": BLOCK_PRECHECK_UNAVAILABLE, "block_precheck": precheck,
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": BLOCK_PRECHECK_UNAVAILABLE},
+                    "training_dispatched": False}
+        gate_cost = gate_round_trip_cost()
+        data = inputs()
+        receipt = r33_roster_selection.select_roster(
+            oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
+            candidates=R33_CANDIDATE_MODELS, round_trip_cost=gate_cost["round_trip_cost"],
+            seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
+            serving=r33_roster_selection.serving_snapshot(learning_query),
+            block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
+        receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
+                       manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
+                       inputs=r33_roster_selection.receipt_inputs(
+                           manifest=manifest, oof=data["oof"], attestations=data["attestations"],
+                           pool_receipt=data["pool_receipt"], gate_cost=gate_cost,
+                           challenger_rows_read=data["challenger_rows"][0], challenger_rows_dropped=data["challenger_rows"][1]))
+        from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS
+        gaps = r33_roster_selection.release_evidence_gaps(manifest=manifest, models=receipt["selected"],
+                                                          min_folds=OOF_PROMOTION_MIN_FOLDS)
+        if gaps:
+            # S cannot be full-fit without this evidence: nothing is sealed, so the cohort can be rebuilt.
+            return {**base, "status": "failed", "reason": "r33_release_evidence_missing", "release_evidence_gaps": gaps,
+                    # What would have been sealed (its sha256 equals the receipt checksum a seal would record).
+                    "unsealed_selection": {"selected": receipt["selected"], "receipt_sha256": hashlib.sha256(
+                        _canonical(receipt).encode("utf-8")).hexdigest(), "inputs": receipt["inputs"]},
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_release_evidence_missing"},
+                    "training_dispatched": False}
+        selection, selection_checksum = _write_once(selection_blob, receipt)
+    if (selection.get("manifest_checksum") != manifest["manifest_checksum"]
+            or selection.get("schema_version") != r33_roster_selection.SCHEMA):
+        raise ValueError("r33_roster_selection_receipt_mismatch")
+    selection_summary = {"path": selection_blob.name, "checksum": selection_checksum, "status": selection["status"],
+                         "selected": selection["selected"], "reasons": selection["reasons"]}
+    selection_summary["evidence"] = publish_selection_evidence(
+        execute=learning_execute, query=learning_query, receipt=selection,
+        receipt_path=selection_blob.name, receipt_checksum=selection_checksum)
+    base.update(r33_roster_selection=selection_summary)
+    if selection["status"] != "selected":
+        # Fail-closed: no full-fit, no calibration, no cutover; serving stays on the published object.
+        return {**base, "status": "failed", "reason": "r33_roster_selection_fail_closed",
+                "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_roster_selection_fail_closed"},
+                "training_dispatched": False}
+    # The roster the checks, full-fit dispatch, registration and calibration below run on: the sealed S.
+    roster = tuple(selection["selected"])
+
     checks_blob = bucket.blob(prefix + "/oof_checks.json")
     # The receipt must sit next to this capture and cover every prep the cohort trained on:
     # the full-fit prep and each window's source prep (a recovered pre-contract window fails).
@@ -355,18 +641,24 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     else:
         gate_cost = gate_round_trip_cost()
         data = inputs()
-        receipts = fold_receipts(manifest, bucket)
+        receipts = roster_fold_receipts(data["attestations"], roster, [f"w{w['window_id']}" for w in manifest["windows"]])
         report = {"schema_version": CHECKS_SCHEMA, "cohort_id": cohort_id,
                   "manifest_checksum": manifest["manifest_checksum"], "knowledge_cutoff_date": as_of,
                   "fold_receipts": receipts, "pool": data["pool_receipt"], "prices": data["price_receipt"],
                   "gate_cost": gate_cost,
                   "result": r33_oof_checks.run_checks(
-                      oof=data["oof"], fold_receipts=receipts, pool_by_date=data["pool"], new_fold_from=None,
+                      oof=data["oof"], models=roster, fold_receipts=receipts, pool_by_date=data["pool"], new_fold_from=None,
                       round_trip_cost=gate_cost["round_trip_cost"],
                       pit_certification=pit["attached"], pit_binding_reasons=pit.get("binding_reasons") or ())}
+        if roster != tuple(manifest["model_set"]):
+            # Recorded only for a subset roster, so a whole-candidate report keeps its bytes.
+            report["roster"] = list(roster)
         report, checks_checksum = _write_once(checks_blob, report)
     if report.get("manifest_checksum") != manifest["manifest_checksum"]:
         raise ValueError("r33_oof_checks_manifest_mismatch")
+    # Write-once checks judged another roster's hard tail-guard set; they cannot admit this one.
+    if tuple(report.get("roster") or manifest["model_set"]) != roster:
+        raise ValueError("r33_oof_checks_roster_mismatch")
     # A receipt sealed before the cost lines gated carries no C1 or C2; it must not admit full-fit.
     if (report.get("result") or {}).get("schema_version") != r33_oof_checks.SCHEMA or "gate_cost" not in report:
         raise ValueError("r33_oof_checks_schema_stale")
@@ -395,6 +687,15 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     # Wei: the full-fit learns through the latest mature signal, not the fold-aligned end.
     # No fallback: a missing mature watermark must not silently train through end_date.
     signal_date_max = str((calendar or {}).get("mature_max_date") or "")[:10]
+    sealed_through = str((selection.get("block_precheck_receipt") or {}).get("through") or "")[:10]
+    if len(signal_date_max) == 10 and len(sealed_through) == 10:
+        # The full-fit trains through the date the sealed block precheck verified, not a later
+        # watermark a rerun sees: a challenger block checked through X says nothing about (X, Y].
+        if signal_date_max < sealed_through:
+            return {**base, "status": "failed", "reason": "r33_mature_max_date_behind_selection",
+                    "r33_oof_checks": checks, "training_dispatched": False,
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_behind_selection"}}
+        signal_date_max = sealed_through
     if len(signal_date_max) != 10:
         return {**base, "status": "failed", "reason": "r33_mature_max_date_missing", "r33_oof_checks": checks,
                 "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
@@ -402,13 +703,15 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     full_fit = await dispatch_oof_full_fit_training(
         manifest=manifest, knowledge_cutoff_date=as_of, bucket=bucket, lifecycle_cadence=cadence,
         allow_new_dispatch=not poll_only, signal_date_max=signal_date_max, candidate_only=True,
-        pit_certification=pit_certification)
+        pit_certification=pit_certification, release_models=roster,
+        selection_stamp=r33_roster_selection.selection_stamp(
+            cohort_id=cohort_id, manifest_checksum=manifest["manifest_checksum"], receipt_checksum=selection_checksum))
     summary = {**full_fit, "signal_date_max": signal_date_max}  # continuation_limit reads modal_poll/dispatch.
     if full_fit.get("retry_required"):
         return {**base, "status": "pending", "dependency_retry_required": True, "r33_oof_checks": checks,
                 "reason": full_fit.get("reason") or "r33_full_fit_pending", "full_fit_dispatch": summary}
     registry = full_fit.get("release_registry")
-    if full_fit.get("status") != "completed" or not candidate_registry_complete(registry, R33_MODELS):
+    if full_fit.get("status") != "completed" or not candidate_registry_complete(registry, roster):
         return {**base, "status": "failed", "reason": full_fit.get("reason") or "r33_full_fit_incomplete",
                 "r33_oof_checks": checks, "full_fit_dispatch": summary}
     unbound = artifacts_missing_pit_binding(bucket, registry, receipt_sha256=pit["receipt_sha256"],
@@ -427,7 +730,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         min_block_days = float(r33_calibration_job.MIN_BLOCK_DAYS)
         calibration = r33_calibration_job.fit_calibration(
             oof=data["oof"], pool_by_date=data["pool"], round_trip_cost=ROUND_TRIP_COST,
-            min_block_weight=min_block_days,
+            min_block_weight=min_block_days, models=roster,
             inputs={"cohort_id": cohort_id, "manifest_checksum": manifest["manifest_checksum"],
                     "oof_checks_checksum": checks_checksum, "pool": data["pool_receipt"],
                     "prices": data["price_receipt"]})

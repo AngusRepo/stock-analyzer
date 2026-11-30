@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from services.active_model_policy import ACTIVE_ALPHA_MODELS
-from services.alpha_model_roster import SUPPORTED_MODELS, model_order
+from services.alpha_model_roster import SERVABLE_MODELS, model_order
 
 
 SCORE_FEATURE_VERSION = "score_v2"
@@ -19,7 +19,7 @@ RECONSTRUCTION_VERSION = "ev-point-in-time-lineage-reconstruction-v1"
 CHAMPION_HISTORY_SOURCE = "model_champion_history"
 ROW_MODEL_VERSION_SOURCE = "predictions.model_signal"
 ARTIFACT_REGISTRY_SOURCE = "model_artifact_registry"
-ACTIVE_ALPHA_MODEL_SET = SUPPORTED_MODELS
+ACTIVE_ALPHA_MODEL_SET = SERVABLE_MODELS  # an R33 prediction may carry challenger contributors
 TAIPEI_UTC_OFFSET = timedelta(hours=8)
 MAX_SAME_RUN_VERSION_EVIDENCE_AGE = timedelta(hours=12)
 CANONICAL_SCORE_WEIGHTS = {

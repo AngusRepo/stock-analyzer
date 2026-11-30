@@ -229,7 +229,7 @@ export function l4TargetExecutionDecision(input: {
   if(continuation) {
     const a=validateEntryAuthorization(continuation.authorization)
     if(a.planId!==p.plan_id || a.review!==p.execution_review?.checksum || a.symbol!==input.symbol
-      || paperExecutionNow()>=a.expiresAtMs
+      || paperExecutionNow()>=continuation.continuationUntilMs
       || continuation.filledShares!==held?.shares || continuation.remainingShares!==a.requestedShares-continuation.filledShares)
       throw new Error('l4_entry_continuation_identity_invalid')
   }

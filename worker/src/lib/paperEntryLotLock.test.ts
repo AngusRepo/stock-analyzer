@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { entrySizingLot, lockedEntryShares, relockEntryLot } from './paperEntryTasks'
+import { entryContinuationLot, entrySizingLot, lockedEntryShares, relockEntryLot } from './paperEntryTasks'
 import type { IntradayOHLC } from './paperIntradayData'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { validateOrder } from './validateOrder'
@@ -119,7 +119,31 @@ test('AUD-5 edge: an entry continuation below one board lot keeps an odd-lot ord
     sizingAuthorization: { owner: 'sparse_allocator', authorizedValue: 41_000, portfolioValue: 1_000_000 } }, RISK_CONFIG_FIXTURE)
   assert.equal(g5.violations.some((v) => v.gate === 'G5'), false)
   const src = readFileSync('src/lib/paperEntryTasks.ts', 'utf8')
-  assert.ok(src.includes('let { shares, isOddLot } = entrySizingLot(budget, fillPrice, entryContinuation?.remainingShares ?? null)'))
+  assert.ok(src.includes('const continuationLot = entryContinuation ? entryContinuationLot(budget, limitPrice, entryContinuation.remainingShares,'))
+  assert.ok(src.includes('Math.min(acc.cash, dailyRemaining), (value, n) => calcCommission(value, cfg, n)) : null'))
+  assert.ok(src.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, fillPrice, null)'))
   // The continuation clamp still caps the order at the remaining authorized shares.
-  assert.ok(src.indexOf('shares=Math.min(shares,entryContinuation.remainingShares)') > src.indexOf('entrySizingLot(budget, fillPrice'))
+  assert.ok(src.indexOf('shares=Math.min(shares,entryContinuation.remainingShares)') > src.indexOf('continuationLot ?? entrySizingLot('))
+  // L4-FILL-LOT-REMAINDER: the original authorizes the L4 target, not the first order's whole lots.
+  assert.ok(src.includes('requestedShares:l4EntryTargetShares({orderShares:requestedShares,grossBudget:budget,maxPrice:limitPrice,'))
+  assert.ok(src.includes('riskCapShares:g14ParticipationCapShares(avgVolume20dMap.get(pending.symbol), riskCfg.order.maxVolumeParticipation)}),'),
+    'a G14 cut is not bought back by a continuation')
+  // A continuation budget is what the original has left: sized at the fill price, G5 (value at the limit) would block it.
+  const contBudget = 19_190, fill = 19.95, limit = 20
+  const atFill = entrySizingLot(contBudget, fill, 960), atLimit = entrySizingLot(contBudget, limit, 960)
+  const g5Blocks = async (shares: number) => (await validateOrder({ symbol: '2330', side: 'buy', shares, limitPrice: limit, refClose: limit, avgVolume20d: 10_000_000,
+    sizingAuthorization: { owner: 'sparse_allocator', authorizedValue: contBudget, portfolioValue: 1_000_000 } }, RISK_CONFIG_FIXTURE)).violations.some((v) => v.gate === 'G5')
+  assert.deepEqual([atFill.shares, await g5Blocks(atFill.shares)], [960, true])
+  assert.deepEqual([atLimit.shares, await g5Blocks(atLimit.shares)], [959, false])
+  const noFee = () => 0
+  assert.deepEqual(entryContinuationLot(contBudget, limit, 960, contBudget, noFee), { ...atLimit, feeLimited: false })
+  // Fees count against cash and the daily buy limit: the order shrinks until value plus fee fits.
+  const fee = (value: number, n: number) => Math.max(Math.floor(value * 0.001425), n >= 1000 ? 20 : 1)
+  assert.deepEqual(entryContinuationLot(1000, 20, 54, 1000, fee), { shares: 49, isOddLot: true, feeLimited: false })
+  assert.deepEqual(entryContinuationLot(20_000, 20, 1000, 20_000, fee), { shares: 998, isOddLot: true, feeLimited: false })
+  assert.deepEqual(entryContinuationLot(20, 20, 54, 20, fee), { shares: 0, isOddLot: true, feeLimited: true })
+  assert.deepEqual(entryContinuationLot(19, 20, 54, 19, fee), { shares: 0, isOddLot: true, feeLimited: false })
+  // Board lots shrink one lot at a time, each with its own fee, before an odd lot: 1000 + NT$28 fits 20,040.
+  assert.deepEqual(entryContinuationLot(40_000, 20, 2000, 20_040, fee), { shares: 1000, isOddLot: false, feeLimited: false })
+  assert.deepEqual(entryContinuationLot(40_000, 20, 2000, 20_027, fee), { shares: 999, isOddLot: true, feeLimited: false })
 })

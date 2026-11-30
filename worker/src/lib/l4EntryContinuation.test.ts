@@ -3,11 +3,13 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
-import { readL4EntryContinuation, type L4EntryAuthorization } from './l4EntryContinuation'
+import { L4_ENTRY_CONTINUATION_UNTIL_NOTE, l4ContinuationUntilMs, readL4EntryContinuation, type L4EntryAuthorization } from './l4EntryContinuation'
+import { DEFAULT_TRADING_CONFIG, buildChampionTradingConfig, l4EntryContinuationDeadlineMs, validateTradingConfig } from './tradingConfig'
 import { l4TargetExecutionDecision, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { acquirePaperBuyIntent } from './paperOrderIntent'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { resolvePositionExit } from './positionExitArbiter'
+import { entrySizingLot, g14ParticipationCapShares, l4EntryTargetShares, lockedEntryShares } from './paperEntryTasks'
 
 const id='a'.repeat(64),day='2026-10-14'
 async function fixture() {
@@ -26,9 +28,9 @@ async function fixture() {
   const a:L4EntryAuthorization={schema:'l4-entry-authorization-v1',id:`${id}:${review.checksum}:${day}:2327`,
     planId:id,review:review.checksum,tradeDate:day,symbol:'2327',requestedShares:193,maxPrice:622,
     grossBudget:120247,expiresAtMs:Date.parse(`${day}T11:21:00+08:00`)}
-  const buy=(qty:number,auth=a)=>f.sqls.paper.prepare(`INSERT INTO paper_orders
-    (account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',?,622,?,?,'2026-10-14 03:20:00')`)
-    .run(qty,qty*622,JSON.stringify({l4_plan_id:id,entry_authorization:auth,paper_child_terminal:true}))
+  const buy=(qty:number,auth=a,price=622)=>f.sqls.paper.prepare(`INSERT INTO paper_orders
+    (account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',?,?,?,?,'2026-10-14 03:20:00')`)
+    .run(qty,price,qty*price,JSON.stringify({l4_plan_id:id,entry_authorization:auth,paper_child_terminal:true}))
   const read=()=>withPaperExecutionScope(f.ports,()=>readL4EntryContinuation(f.env,day,'2327',id,review.checksum))
   return {f,plan,a,buy,read}
 }
@@ -46,6 +48,63 @@ test('2327 original193:100 filled permits93; full193 never authorizes194 despite
     buy(93);c=(await read()).result!;assert.equal(c.remainingShares,0)
     assert.equal((await decide({...input,nav:2e6,holdings:[{symbol:'2327',shares:193,avgCost:622,lastPrice:622}],continuation:c})).budgetCap,0)
   } finally {f.close()}
+})
+test('L4-FILL-LOT-REMAINDER 9925: a whole-lot first fill leaves an odd-lot remainder within the original budget',async()=>{
+  const {f,plan,a,buy,read}=await fixture()
+  try {
+    // 11/27 9925: budget 59,261 at 39.8. The first order is one board lot; the original authorizes the L4 target.
+    const first=entrySizingLot(59_261,39.8,null)
+    assert.deepEqual(first,{shares:1000,isOddLot:false})
+    const target=l4EntryTargetShares({orderShares:first.shares,grossBudget:59_261,maxPrice:39.8})
+    assert.equal(target,1488) // floor(59,261 / 39.8); 1,489 shares would cost 59,262.2
+    const auth={...a,requestedShares:target,maxPrice:39.8,grossBudget:59_261}
+    buy(first.shares,auth,39.8)
+    let c=(await read()).result!
+    assert.deepEqual([c.filledShares,c.remainingShares],[1000,488])
+    const input={plan,symbol:'2327',holdings:[{symbol:'2327',shares:1000,avgCost:39.8,lastPrice:39.8}],
+      nav:961382.63,cash:8e5,dailyRemaining:8e5,riskExposureCap:.45,nameCap:.125,maxPositions:5,
+      hardVeto:false,feeRate:.001425,minCommission:20,continuation:c}
+    const decision=(await withPaperExecutionScope(f.ports,async()=>l4TargetExecutionDecision(input))).result
+    assert.equal(decision.action,'add')
+    assert.ok(Math.abs(decision.budgetCap-(59_261-39_800))<1e-6,'the continuation budget is what the original budget has left')
+    // Below one board lot the remainder is an odd-lot order (AUD-5), sized to the remainder.
+    const next=entrySizingLot(decision.budgetCap,39.8,c.remainingShares)
+    assert.deepEqual(next,{shares:488,isOddLot:true})
+    assert.equal(lockedEntryShares({lotType:'odd_lot',authorizedShares:next.shares,budget:decision.budgetCap,fillPrice:39.8}),488)
+    buy(next.shares,auth,39.8)
+    c=(await read()).result!
+    assert.deepEqual([c.filledShares,c.remainingShares],[1488,0])
+    assert.ok(c.grossSpent<=auth.grossBudget)
+    const done=(await withPaperExecutionScope(f.ports,async()=>l4TargetExecutionDecision({...input,
+      holdings:[{symbol:'2327',shares:1488,avgCost:39.8,lastPrice:39.8}],continuation:c}))).result
+    assert.equal(done.budgetCap,0)
+    // Past the original deadline the remainder is gone.
+    f.sqls.paper.exec('DELETE FROM paper_orders');buy(1000,auth,39.8)
+    f.ports.nowMs=auth.expiresAtMs;assert.equal((await read()).result,null)
+  } finally {f.close()}
+})
+test('L4-FILL-LOT-REMAINDER: whole-lot budgets leave no remainder; the target never exceeds the gross budget at max price',()=>{
+  // Exactly two lots at 39.8: no remainder, no continuation.
+  const lots=entrySizingLot(79_600,39.8,null)
+  assert.deepEqual(lots,{shares:2000,isOddLot:false})
+  assert.equal(l4EntryTargetShares({orderShares:lots.shares,grossBudget:79_600,maxPrice:39.8}),2000)
+  // A limit above the fill: the target is priced at the limit, so any fills at or below it fit the budget.
+  const target=l4EntryTargetShares({orderShares:1000,grossBudget:59_261,maxPrice:40.2})
+  assert.equal(target,1474);assert.ok(target*40.2<=59_261)
+  // A first lot the limit price would not fit in the budget is still covered by the authorization.
+  assert.equal(l4EntryTargetShares({orderShares:1000,grossBudget:40_000,maxPrice:40.5}),1000)
+  // An original odd-lot order is its own target.
+  assert.equal(l4EntryTargetShares({orderShares:500,grossBudget:10_000,maxPrice:20}),500)
+  // A G14 participation cap of 1,500 cut the first order to one lot: only 500 more shares, never the budget's 3,960.
+  assert.equal(l4EntryTargetShares({orderShares:1000,grossBudget:79_200,maxPrice:20,riskCapShares:1500}),1500)
+  assert.equal(l4EntryTargetShares({orderShares:999,grossBudget:79_200,maxPrice:20,riskCapShares:999}),999)
+  // A G14 cap above the budget's target does not raise it.
+  assert.equal(l4EntryTargetShares({orderShares:3000,grossBudget:79_200,maxPrice:20,riskCapShares:5000}),3960)
+  // G14 did not cut a 3,000-share first order, but the original with its continuation still stops at the cap.
+  assert.equal(g14ParticipationCapShares(70_000,.05),3500)
+  assert.equal(l4EntryTargetShares({orderShares:3000,grossBudget:79_200,maxPrice:20,riskCapShares:g14ParticipationCapShares(70_000,.05)}),3500)
+  assert.equal(g14ParticipationCapShares(null,.05),null)
+  assert.equal(g14ParticipationCapShares(0,.05),null)
 })
 test('expiry, changed review and an intervening sell cannot reopen a remainder',async()=>{
   const {f,plan,a,buy,read}=await fixture()
@@ -92,4 +151,44 @@ test('a partial portfolio cap reduction cannot suppress a full hard stop',()=>{
     positionDecision:{action:'full_sell',exitIntentKind:'risk_stop',reason:'Swing -8%'},
     riskDecision:{action:'partial_sell',exitIntentKind:'risk_stop',sellShares:71,reason:'cap8%'}})
   assert.equal(result.decision.action,'full_sell')
+})
+
+test('L4-FILL-WINDOW-EXTEND: the continuation deadline is fixed in the first order note; KV is validated and fails closed',async()=>{
+  const {f,a,read}=await fixture()
+  const until=Date.parse(`${day}T13:20:00+08:00`)
+  const order=(qty:number,extra:Record<string,unknown>)=>f.sqls.paper.prepare(`INSERT INTO paper_orders
+    (account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',?,622,?,?,'2026-10-14 03:20:00')`)
+    .run(qty,qty*622,JSON.stringify({l4_plan_id:id,entry_authorization:a,paper_child_terminal:true,...extra}))
+  try {
+    // The configured deadline, never earlier than the original expiry, never past the 13:21 limit.
+    assert.equal(l4ContinuationUntilMs(a,until),Math.max(a.expiresAtMs,until))
+    assert.equal(l4ContinuationUntilMs(a,Date.parse(`${day}T10:00:00+08:00`)),a.expiresAtMs)
+    assert.throws(()=>l4ContinuationUntilMs(a,null),/l4_entry_continuation_deadline_invalid/)
+    assert.throws(()=>l4ContinuationUntilMs({...a,tradeDate:'2026-10-13'},until),/l4_entry_continuation_deadline_invalid/)
+    order(100,{[L4_ENTRY_CONTINUATION_UNTIL_NOTE]:until})
+    // Past the original expiry the remainder still continues until the fixed deadline.
+    f.ports.nowMs=a.expiresAtMs+60_000
+    assert.equal((await read()).result?.continuationUntilMs,until)
+    f.ports.nowMs=until
+    assert.equal((await read()).result,null)
+    f.ports.nowMs=Date.parse(`${day}T11:20:20+08:00`)
+    // Every order of the entry carries the same deadline.
+    order(10,{[L4_ENTRY_CONTINUATION_UNTIL_NOTE]:until-60_000})
+    await assert.rejects(read(),/l4_entry_continuation_deadline_changed/)
+  } finally {f.close()}
+  const legacy=await fixture()
+  try {
+    // An order without the field (written before this change) keeps the original expiry.
+    legacy.buy(100)
+    assert.equal((await legacy.read()).result?.continuationUntilMs,legacy.a.expiresAtMs)
+    legacy.f.ports.nowMs=legacy.a.expiresAtMs
+    assert.equal((await legacy.read()).result,null)
+  } finally {legacy.f.close()}
+  // trading:config position.l4EntryContinuationDeadline: HH:MM Taiwan time, after 09:00, at most 13:21.
+  assert.equal(DEFAULT_TRADING_CONFIG.position.l4EntryContinuationDeadline,'13:20')
+  assert.equal(l4EntryContinuationDeadlineMs('2026-11-27','13:20'),Date.parse('2026-11-27T13:20:00+08:00'))
+  const invalid=(value:unknown)=>validateTradingConfig(buildChampionTradingConfig({position:{l4EntryContinuationDeadline:value}} as any))
+    .some(e=>e.startsWith('position.l4EntryContinuationDeadline'))
+  for(const value of ['13:20','13:21','09:01','11:00']) assert.equal(invalid(value),false,value)
+  for(const value of ['13:22','13:30','09:00','08:59','9:30','1320',1320,'13:60','24:00','',null]) assert.equal(invalid(value),true,String(value))
 })

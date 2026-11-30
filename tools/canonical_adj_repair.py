@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import sys
 import tempfile
 from collections import Counter
@@ -63,7 +64,10 @@ def fetch_vintage(location: str, workdir: Path) -> Path:
 
 
 def _differs(stored, current) -> bool:
-    return stored is None or abs(float(current) / float(stored) - 1.0) > ADJUSTED_REBASE_TOLERANCE
+    # A zero, negative or non-finite stored value is no basis to compare with: rewrite it.
+    if stored is None or not math.isfinite(float(stored)) or float(stored) <= 0:
+        return True
+    return abs(float(current) / float(stored) - 1.0) > ADJUSTED_REBASE_TOLERANCE
 
 
 def plan_repair(vintage: pl.DataFrame, canonical_rows: list[dict], legacy_rows: list[dict], identities: dict[str, int],
@@ -83,6 +87,8 @@ def plan_repair(vintage: pl.DataFrame, canonical_rows: list[dict], legacy_rows: 
             continue
         if stored.get("adj_close") is None:
             canonical["null_filled"] += 1
+        elif not (math.isfinite(float(stored["adj_close"])) and float(stored["adj_close"]) > 0):
+            canonical["invalid_replaced"] += 1
         else:
             canonical["rebased"] += 1
             rebased.setdefault(current["stock_id"], set()).add(round(current["adj_close"] / float(stored["adj_close"]), 9))

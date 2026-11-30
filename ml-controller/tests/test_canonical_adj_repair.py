@@ -47,3 +47,10 @@ def test_emitted_sql_inlines_every_parameter(tmp_path):
     lines = paths[0].read_text(encoding="utf-8").splitlines()
     assert lines[0] == "UPDATE t SET a=1.25, b=json('{\"k\":\"it''s\"}') WHERE id=7 AND d=NULL;"
     assert len(lines) == 2 and len(paths[1].read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_zero_stored_value_is_replaced_not_divided():
+    tool = _tool()
+    canonical = [dict(stock_id="2330", date="2026-09-24", adj_close=0.0)]
+    report, statements = tool.plan_repair(_vintage(), canonical, [], {"2330": 8}, capture_id="cap")
+    assert report["canonical"] == {"invalid_replaced": 1} and len(statements) == 1

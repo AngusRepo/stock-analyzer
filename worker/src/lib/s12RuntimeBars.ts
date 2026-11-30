@@ -1201,13 +1201,15 @@ export async function loadOr15ResearchSessionBars(
   if (!researchUrl || !token) throw new Error('or15_research_source_unconfigured')
   const minute = Math.floor(paperExecutionNow() / 60_000)
   // A per-run cache of the research source, never a shared source: the `paper:` prefix keeps it private in the
-  // sealed native scope (KV_READ_POLICY), where an unregistered prefix fails the whole run closed.
-  const cacheKey = `paper:or15-research-session:${tradeDate}:${symbol}:${minute}`
+  // sealed native scope (KV_READ_POLICY), where an unregistered prefix fails the whole run closed. One key per
+  // session and symbol, overwritten each minute: a per-minute key would leave one expired row per minute in the
+  // sealed state, which carries across sessions.
+  const cacheKey = `paper:or15-research-session:${tradeDate}:${symbol}`
   const cached = await env.KV.get(cacheKey)
   if (cached) {
     try {
-      const rows = JSON.parse(cached) as IntradayRollingBar[]
-      if (Array.isArray(rows)) return rows
+      const entry = JSON.parse(cached) as { minute?: number; bars?: IntradayRollingBar[] }
+      if (entry?.minute === minute && Array.isArray(entry.bars)) return entry.bars
     } catch {
       // A malformed cache entry must not prevent a fresh, authoritative read.
     }
@@ -1223,7 +1225,7 @@ export async function loadOr15ResearchSessionBars(
     .filter((bar): bar is IntradayRollingBar => bar != null)
     .filter((bar) => twDateText(bar.startMs) === tradeDate && isTwSessionTime(bar.startMs))
     .sort((a, b) => a.startMs - b.startMs)
-  await env.KV.put(cacheKey, JSON.stringify(bars), { expirationTtl: 90 })
+  await env.KV.put(cacheKey, JSON.stringify({ minute, bars }), { expirationTtl: 90 })
   return bars
 }
 

@@ -9,6 +9,9 @@ test('the OR15 research-session cache key is a registered private native-paper K
   const keys = [...src.matchAll(/const cacheKey = `([^$`]+)\$\{tradeDate\}/g)].map((m) => m[1])
   assert.deepEqual(keys, ['paper:or15-research-session:'])
   assert.equal(src.includes('or15:research-session:'), false)
+  // One row per session and symbol in the sealed state: the minute lives in the value, not the key.
+  assert.ok(src.includes('const cacheKey = `paper:or15-research-session:${tradeDate}:${symbol}`\n'))
+  assert.ok(src.includes('JSON.stringify({ minute, bars })') && src.includes('entry?.minute === minute'))
   const policy = readFileSync(new URL('../../../ml-controller/services/paired_native_runtime.py', import.meta.url), 'utf8')
   const block = policy.slice(policy.indexOf('KV_READ_POLICY = {'), policy.indexOf('}', policy.indexOf('KV_READ_POLICY = {')))
   const prefixes = (owner: string) => [...(block.match(new RegExp(`'${owner}': \\[([^\\]]*)\\]`))?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1])

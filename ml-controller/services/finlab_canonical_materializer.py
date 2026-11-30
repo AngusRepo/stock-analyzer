@@ -3386,13 +3386,14 @@ def build_adjusted_rebase_repair(
     the capture are rewritten from it (no pure-ratio assumption; rows older than
     the capture are out of reach); as_of_date is left untouched. Rows on or after
     canonical_before are left to the run's own upsert window. Rows are ordered by
-    date per stock, so the anchor row of a stock is its last canonical write.
+    date per stock, so a stock's latest anchor row is its last canonical write.
     """
     rows = adjusted_vintage_rows(vintage)
     anchor_dates = sorted({str(r["date"]) for r in anchor_rows})
     by_key = {(r["stock_id"], r["date"]): r["adj_close"]
               for r in rows.filter(pl.col("date").is_in(anchor_dates)).select("stock_id", "date", "adj_close").iter_rows(named=True)}
-    rebased, unmatched = [], 0
+    moved: dict[str, tuple[str, float | None]] = {}
+    unmatched = 0
     for row in anchor_rows:
         current = by_key.get((str(row["stock_id"]), str(row["date"])))
         stored = row.get("adj_close")
@@ -3403,8 +3404,13 @@ def build_adjusted_rebase_repair(
         # A zero, negative or non-finite stored price is no basis to compare with: rewrite it from the capture.
         ratio = float(current) / stored if math.isfinite(stored) and stored > 0 else None
         if ratio is None or not math.isfinite(ratio) or abs(ratio - 1.0) > ADJUSTED_REBASE_TOLERANCE:
-            rebased.append({"stock_id": str(row["stock_id"]), "k": ratio if ratio is not None and math.isfinite(ratio) else None})
-    symbols = sorted({r["stock_id"] for r in rebased})
+            # Several anchor dates per stock: keep the latest disagreeing one's factor.
+            stock_id = str(row["stock_id"])
+            k = ratio if ratio is not None and math.isfinite(ratio) else None
+            if stock_id not in moved or str(row["date"]) > moved[stock_id][0]:
+                moved[stock_id] = (str(row["date"]), k)
+    rebased = [{"stock_id": stock_id, "k": k} for stock_id, (_date, k) in moved.items()]
+    symbols = sorted(moved)
     repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
     canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
     lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase", "anchor_dates": anchor_dates})

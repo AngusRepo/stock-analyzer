@@ -4089,6 +4089,10 @@ def _unverified_rebase(status: str, stage: str, exc: Exception | None = None, **
 # instead of riding the daily batch.
 ADJUSTED_REBASE_MAX_STATEMENTS = 50_000
 CORE_IDENTITY_CHUNK = 90  # D1 binds at most 100 parameters per query
+# Each daily run rewrites its own window from its capture, and the window moves one trading date per run.
+# After n runs in a row skip or fail the check, the stale history still shows on the n-th trading date
+# before today's window, so comparing the last N dates finds it while fewer than N runs in a row missed.
+ADJUSTED_REBASE_ANCHOR_DATES = 20
 
 
 def plan_adjusted_rebase_repair(
@@ -4098,16 +4102,19 @@ def plan_adjusted_rebase_repair(
     start_date: str | None = None,
     query: Any = None,
 ) -> tuple[dict[str, Any], list[tuple[str, list[Any]]]]:
-    """Compare the last stored adjusted close before this run's upsert window with its sealed capture.
+    """Compare stored adjusted closes before this run's upsert window with its sealed capture.
 
     The window [start_date, end_date] is rewritten from this capture whatever the
-    check decides, so the anchor is the last stored date before it: a run that
-    skipped or failed the check leaves that row stale and the next sealed run
-    still repairs it. A stock whose anchor moved is rewritten in the legacy
-    stock_prices mirror (which only ever copies the current date) and then in
-    canonical_market_daily, anchor row last. Never raises: a failed read or plan
-    returns an unverified status and no statements, and the day's prices are
-    written as usual.
+    check decides, and consecutive daily windows overlap, so the anchors are the
+    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window: a run that
+    skipped or failed the check leaves its pre-window history stale, and the next
+    sealed runs still find it there while fewer than that many runs in a row
+    missed (each miss is warned in system_logs). A stock with any moved anchor is
+    rewritten in the legacy stock_prices mirror (which only ever copies the
+    current date) and then in canonical_market_daily, date ascending, so a write
+    that stops part way leaves the stock's latest anchor stale. Never raises: a
+    failed read or plan returns an unverified status and no statements, and the
+    day's prices are written as usual.
     """
     from services.finlab_canonical_materializer import build_adjusted_rebase_repair, load_adjusted_price_vintage
 
@@ -4124,11 +4131,12 @@ def plan_adjusted_rebase_repair(
     try:
         latest = query("SELECT MAX(date) AS max_date FROM canonical_market_daily "
                        "WHERE source='finlab.price' AND adj_close IS NOT NULL", [], domain="market")
+        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
+        anchor_dates = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
         anchor = query(
             "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
-            "AND adj_close IS NOT NULL AND date=(SELECT MAX(date) FROM canonical_market_daily "
-            "WHERE source='finlab.price' AND adj_close IS NOT NULL AND date<?)",
-            [window_start], domain="market")
+            f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(anchor_dates))})",
+            anchor_dates, domain="market") if anchor_dates else []
     except Exception as exc:
         return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
     stored_through = str((latest or [{}])[0].get("max_date") or "")
@@ -4144,8 +4152,9 @@ def plan_adjusted_rebase_repair(
     repair["window_start"] = window_start
     repair["canonical_rows"] = len(canonical)
     repair["legacy_mirror_rows"] = 0
-    if anchor and not repair["checked"]:
-        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", **repair), []
+    if (anchor and not repair["checked"]) or (not anchor and "" < stored_through < window_start):
+        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
+        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **repair), []
     symbols = [item["stock_id"] for item in repair["rebased"]]
     if not symbols:
         return {"status": "checked", **repair}, []
@@ -4175,6 +4184,7 @@ UNVERIFIED_ADJUSTED_REBASE_REASONS = {
     "unverified_anchor_not_in_capture": "has no capture rows for the stored anchor",
     "unverified_rebase_too_large": "found a rebase too large for the daily batch (use tools/canonical_adj_repair.py)",
     "repair_write_failed": "could not write the repair",
+    "skipped_not_latest": "is older than the stored history (a replayed capture)",
 }
 
 
@@ -4186,7 +4196,7 @@ def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase:
                f"{UNVERIFIED_ADJUSTED_REBASE_REASONS[status]}, the run continued without the anchor check")
     print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
     meta = {"run_id": run_id, "end_date": end_date, "status": status, "blocking": False,
-            **{key: rebase[key] for key in ("stage", "error", "anchor_dates", "window_start") if key in rebase},
+            **{key: rebase[key] for key in ("stage", "error", "anchor_dates", "window_start", "stored_through") if key in rebase},
             **({"rebased_count": len(rebase["rebased"])} if "rebased" in rebase else {})}
     try:
         result = ops_d1_batch_execute([(

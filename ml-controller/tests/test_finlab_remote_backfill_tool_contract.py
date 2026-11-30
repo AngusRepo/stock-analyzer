@@ -1479,7 +1479,7 @@ def test_rebased_anchor_rewrites_stock_outside_the_window_and_the_whole_legacy_m
         {"artifact_root": str(tmp_path), "run_id": "finlab-v4-daily-20260930-1"},
         start_date="2026-09-29", end_date="2026-09-30", query=_reader(anchor, ids={"2357": 77}, calls=calls))
     # The anchor is the last date before the upsert window, which this run rewrites anyway.
-    assert calls == [("market", []), ("market", ["2026-09-29"]), ("core", ["2357"])]
+    assert calls == [("market", []), ("market", ["2026-09-24"]), ("core", ["2357"])]
     assert receipt["status"] == "checked" and [r["stock_id"] for r in receipt["rebased"]] == ["2357"]
     assert abs(receipt["rebased"][0]["k"] - 1.4927) < 1e-9
     assert receipt["canonical_rows"] == 1 and receipt["legacy_mirror_rows"] == 3
@@ -1493,13 +1493,28 @@ def test_rebased_anchor_rewrites_stock_outside_the_window_and_the_whole_legacy_m
     assert json.loads(canonical[4])["reason"] == "vendor_adjustment_rebase"
 
 
-def test_check_skipped_by_one_run_is_still_repaired_by_the_next(monkeypatch, tmp_path):
-    """A run whose check was skipped still upserts its window from the new basis; the next sealed run
-    must find the stale history from a row outside its own window."""
+def _sealed_trading_days(tool, run_dir, monkeypatch, dates):
+    monkeypatch.setattr(tool, "start_date_for_years", lambda _years: dates[0])
+    index = pd.to_datetime(dates)
+    close = [100.0 + i for i in range(len(dates))]
+    raw = {"close": close, "open": close, "high": [c + 1 for c in close], "low": [c - 1 for c in close]}
+    frames = {field: pd.DataFrame({"2357": values}, index=index) for field, values in raw.items()}
+    frames["adj_close"] = frames["close"] * 2.0
+    frames["adj_open"] = frames["open"] * 2.0
+    frames = {field: tool.normalize_wide_index(frame) for field, frame in frames.items()}
+    tool.write_adjusted_price_vintage(frames, run_dir=run_dir, years=3, end_date=dates[-1])
+    return dict(zip(dates, close))
+
+
+@pytest.mark.parametrize("missed_runs", [1, 2])
+def test_runs_that_skipped_the_check_are_repaired_by_the_next_sealed_run(monkeypatch, tmp_path, missed_runs):
+    """Daily windows are 7 calendar days and overlap day by day: a run that skipped the check still
+    upserts its window on the new basis, so the next run must compare dates further back than one."""
     import sqlite3
 
     tool = _load_tool_module()
-    _sealed_vintage(tool, tmp_path, monkeypatch)
+    days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-09-01", "2026-10-09")]
+    close = _sealed_trading_days(tool, tmp_path, monkeypatch, days)
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.execute("CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, adj_open REAL, "
@@ -1507,25 +1522,46 @@ def test_check_skipped_by_one_run_is_still_repaired_by_the_next(monkeypatch, tmp
     db.execute("CREATE TABLE stock_prices (stock_id INTEGER, date TEXT, adj_close REAL)")
     db.execute("CREATE TABLE stocks (id INTEGER, symbol TEXT)")
     db.execute("INSERT INTO stocks VALUES (77, '2357')")
-    stale, fresh = 1 / 1.4927, 1.0
-    for date, close, basis in (("2026-09-24", 100.0, stale), ("2026-09-29", 102.0, fresh)):  # 09-29: the skipped run's window
-        db.execute("INSERT INTO canonical_market_daily VALUES ('2357', ?, 'finlab.price', 0, 0, 0, ?, '{}')", [date, 2 * close * basis])
-        db.execute("INSERT INTO stock_prices VALUES (77, ?, ?)", [date, 2 * close * basis])
+    stale = 1 / 1.4927
+
+    def upsert(start, end, basis):
+        for date in (d for d in days if start <= d <= end):
+            db.execute("DELETE FROM canonical_market_daily WHERE date=?", [date])
+            db.execute("INSERT INTO canonical_market_daily VALUES ('2357', ?, 'finlab.price', 0, 0, 0, ?, '{}')",
+                       [date, 2 * close[date] * basis])
+            db.execute("DELETE FROM stock_prices WHERE date=?", [date])
+            db.execute("INSERT INTO stock_prices VALUES (77, ?, ?)", [date, 2 * close[date] * basis])
+
+    def window(end):
+        return tool.default_canonical_window(generated_at=f"{end}T13:00:00+00:00", window_days=7)
 
     def query(sql, params, domain):
         return [dict(row) for row in db.execute(sql, params).fetchall()]
 
+    upsert(days[0], "2026-10-06", stale)  # history before the vendor correction
+    runs = ["2026-10-07", "2026-10-08", "2026-10-09"]
+    for end in runs[:missed_runs]:  # sealed runs whose check was skipped still rewrite their window
+        upsert(*window(end), 1.0)
+    end = runs[missed_runs]
+    start, _ = window(end)
     receipt, statements = tool.plan_adjusted_rebase_repair(
-        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30", query=query)
-    assert receipt["anchor_dates"] == ["2026-09-24"] and [r["stock_id"] for r in receipt["rebased"]] == ["2357"]
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date=start, end_date=end, query=query)
+    assert [r["stock_id"] for r in receipt["rebased"]] == ["2357"]
     for sql, params in statements:
         db.execute(sql, params)
-    assert db.execute("SELECT adj_close FROM canonical_market_daily WHERE date='2026-09-24'").fetchone()[0] == 200.0
-    assert db.execute("SELECT adj_close FROM stock_prices WHERE date='2026-09-24'").fetchone()[0] == 200.0
-    # Without a window the anchor is the day before end_date, which the skipped run already refreshed.
-    receipt, statements = tool.plan_adjusted_rebase_repair(
-        {"artifact_root": str(tmp_path), "run_id": "r"}, end_date="2026-09-30", query=query)
-    assert receipt["anchor_dates"] == ["2026-09-29"] and receipt["rebased"] == [] and statements == []
+    upsert(start, end, 1.0)
+    stored = {r["date"]: r["adj_close"] for r in query("SELECT date, adj_close FROM canonical_market_daily", [], "market")}
+    mirror = {r["date"]: r["adj_close"] for r in query("SELECT date, adj_close FROM stock_prices", [], "market")}
+    expected = {d: 2 * close[d] for d in days if d <= end}
+    assert stored == expected and mirror == expected
+    # One anchor date (the previous design) no longer reaches the stale history.
+    monkeypatch.setattr(tool, "ADJUSTED_REBASE_ANCHOR_DATES", 1)
+    upsert(days[0], "2026-10-06", stale)
+    for run_end in runs[:missed_runs]:
+        upsert(*window(run_end), 1.0)
+    receipt, _ = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date=start, end_date=end, query=query)
+    assert receipt["rebased"] == []
 
 
 def test_matching_anchor_writes_nothing_and_missing_capture_stays_unverified(monkeypatch, tmp_path):
@@ -1570,7 +1606,8 @@ def test_anchor_outside_the_capture_is_unverified_not_checked(monkeypatch, tmp_p
     receipt, statements = tool.plan_adjusted_rebase_repair(
         {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-01", end_date="2026-09-30",
         query=_reader(anchor, stored_through="2026-08-31"))
-    assert receipt["status"] == "unverified_anchor_not_in_capture" and receipt["unmatched"] == 1 and statements == []
+    assert receipt["status"] == "unverified_anchor_not_in_capture" and receipt["stored_through"] == "2026-08-31"
+    assert statements == []
 
 
 def test_oversized_rebase_is_reported_and_left_to_the_operator_tool(monkeypatch, tmp_path):

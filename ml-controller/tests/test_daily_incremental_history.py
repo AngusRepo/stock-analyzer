@@ -225,3 +225,79 @@ def test_daily_entry_loads_history_before_any_materialization(monkeypatch,tmp_pa
     with pytest.raises(ValueError,match='baseline_required'):
         tool.main()
     assert calls==['load_history']
+
+
+# FINLAB-CAL-RETRY-1130: on 11/30 21:45 the daily capture passed the no-retry official_json_get, one calendar
+# request returned None, and None was reported as training_calendar_response_month_mismatch (Modal ran 90 s).
+NOV30 = ['2026-10-30', '2026-11-27', '2026-11-30']
+
+
+def _nov30_fetch(replies):
+    """official_json_get stand-in: pops a scripted reply per call (None = failed request or non-JSON)."""
+    def official_json_get(url, *, label):
+        reply = replies.pop(0) if replies else 'ok'
+        if reply != 'ok':
+            return reply
+        if label.startswith('training_calendar_'):
+            market, month = label.removeprefix('training_calendar_').split('_')
+            return month_body(market, month, NOV30)
+        return breadth(label.removeprefix('training_breadth_'))
+    return official_json_get
+
+
+def test_nov30_calendar_none_is_fetch_failed_not_month_mismatch():
+    from services.training_session_calendar import official_month_sessions
+    with pytest.raises(ValueError, match='^training_calendar_official_fetch_failed:TWSE:2026-11$'):
+        official_month_sessions(None, 'TWSE', '2026-11')
+    with pytest.raises(ValueError, match='^training_calendar_response_not_object:TPEX:2026-11$'):
+        official_month_sessions([], 'TPEX', '2026-11')
+    with pytest.raises(ValueError, match='^training_calendar_response_month_mismatch:TWSE:2026-11:got=20261001$'):
+        official_month_sessions(month_body('TWSE', '2026-10', NOV30), 'TWSE', '2026-11')
+    assert official_month_sessions(month_body('TWSE', '2026-11', NOV30), 'TWSE', '2026-11') == ['2026-11-27', '2026-11-30']
+
+
+def test_nov30_daily_calendar_fetch_retries_a_failed_request(monkeypatch, tmp_path):
+    from test_finlab_remote_backfill_tool_contract import _load_tool_module
+    tool = _load_tool_module()
+    sleeps = []
+    monkeypatch.setattr(tool.time, 'sleep', sleeps.append)
+    # The first request (TWSE 2026-10) fails once, as at 21:45; the 30 s retry gets the month.
+    monkeypatch.setattr(tool, 'official_json_get', _nov30_fetch([None]))
+    write_prices(tmp_path/'retry', NOV30)
+    snapshot = update_official_history(run_dir=tmp_path/'retry', baseline=baseline_for(NOV30[:2]),
+                                       fetch=tool.official_history_json_get, pause=lambda _: None)
+    assert sleeps == [30]
+    assert snapshot['calendar']['TWSE-2026-11']['sessions'] == ['2026-11-27', '2026-11-30']
+
+
+def test_nov30_daily_calendar_fetch_exhausted_is_a_transient_transport_error(monkeypatch, tmp_path):
+    from test_finlab_remote_backfill_tool_contract import _load_tool_module
+    from test_finlab_capture_guard import _worker_classifier
+    from tools.finlab_capture_guard import callback_error
+    tool = _load_tool_module()
+    sleeps = []
+    monkeypatch.setattr(tool.time, 'sleep', sleeps.append)
+    replies = [None, None, None]
+    monkeypatch.setattr(tool, 'official_json_get', _nov30_fetch(replies))
+    write_prices(tmp_path/'down', NOV30)
+    with pytest.raises(ConnectionError, match='^official_fetch_failed:training_calendar_TWSE_2026-10:attempts=3$') as raised:
+        update_official_history(run_dir=tmp_path/'down', baseline=baseline_for(NOV30[:2]),
+                                fetch=tool.official_history_json_get, pause=lambda _: None)
+    # Bounded: two backoff sleeps (30 + 90 s) on top of at most three 30 s request timeouts.
+    assert sleeps == list(tool.OFFICIAL_HISTORY_RETRY_SLEEPS) == [30, 90]
+    assert replies == []  # all three scripted failures were fetched: attempts=3 is real, not just the label
+    # The Modal callback head is what the Worker reads: transient, so its watchdog resends once before 23:00.
+    head, _ = callback_error(raised.value)
+    assert head == 'ConnectionError: official_fetch_failed:training_calendar_TWSE_2026-10:attempts=3'
+    assert _worker_classifier()(head + ' dispatch_attempt=1 function_call_id=fc-1', head)
+    # The 11/30 head stays non-transient: a real month mismatch is a data error and is not resent.
+    assert not _worker_classifier()('ValueError: training_calendar_response_month_mismatch dispatch_attempt=1', '')
+
+
+def test_daily_capture_passes_the_retrying_official_fetch():
+    import inspect
+    from test_finlab_remote_backfill_tool_contract import _load_tool_module
+    source = inspect.getsource(_load_tool_module().materialize_specs)
+    assert 'update_official_history(run_dir=run_dir, baseline=daily_history,\n' in source
+    assert 'fetch=official_history_json_get, pause=time.sleep)' in source
+    assert 'fetch=official_json_get' not in source

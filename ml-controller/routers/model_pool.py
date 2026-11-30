@@ -215,6 +215,34 @@ class ComputeWeeklyICRequest(BaseModel):
     run_date: str | None = None
 
 
+def _load_registry_version_rows(pairs) -> dict[tuple[str, str], list[dict]]:
+    """Every registry row of each (model_name, version), one indexed lookup each
+    (idx_model_artifact_registry_identity_v3), not the route's lifecycle snapshot: that read is capped at 500 rows,
+    newest first, so past 500 it can drop a champion's row or a conflicting row of the same version."""
+    pairs = sorted(set(pairs))
+    if not pairs:
+        return {}
+    sql = "SELECT model_name, version, artifact_id, checksum FROM model_artifact_registry WHERE model_name = ? AND version = ?"
+    statements = [{"sql": sql, "params": [model_name, version]} for model_name, version in pairs]
+    database_id = getattr(LEARNING_D1_CLIENT, "database_id", None)
+    chunks = (read_raw_batch(statements, database_id=database_id) if database_id
+              else [LEARNING_D1_CLIENT.query(item["sql"], item["params"]) for item in statements])
+    if len(chunks) != len(statements):
+        raise RuntimeError("registry_version_read_incomplete")
+    return {pair: list(chunk or []) for pair, chunk in zip(pairs, chunks)}
+
+
+def _registry_binds_version(rows, artifact_id: str, checksum: str) -> bool:
+    """True when the version has registry rows and every one is the pool's artifact (same id and checksum), so a
+    row's artifact_version names that artifact. No rows, or any other id or checksum, is not bound and keeps the
+    per-row id + checksum check (fail closed). An artifact re-registered in place under the same id with a new
+    checksum is one row and still binds: the registry keeps no earlier checksum to tell them apart."""
+    return bool(rows) and all(
+        str(row.get("artifact_id") or "").strip() == artifact_id
+        and str(row.get("checksum") or "").strip().lower() == checksum
+        for row in rows)
+
+
 @router.post("/compute_weekly_ic")
 async def compute_weekly_ic(req: ComputeWeeklyICRequest):
     from services.model_artifact_registry import update_live_gate_from_ic
@@ -235,9 +263,15 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
 
     stage_started = time.time()
     pool, registry_rows, champion_pointers = await _read_in_threadpool(read_lifecycle)
+    champion_versions = [(str(name), str(entry.get("version") or "").strip())
+                         for name, entry in (pool.get("models") or {}).items()
+                         if isinstance(entry, dict) and str(entry.get("version") or "").strip()]
+    version_rows = await _read_in_threadpool(lambda: _load_registry_version_rows(champion_versions))
     stage_s["lifecycle_read"] = round(time.time() - stage_started, 1)
     expected_artifact_versions: dict[str, str] = {}
     expected_artifact_identities: dict[str, dict[str, str]] = {}
+    champion_identity_binding: dict[str, str] = {}
+    row_identity_required: set[str] = set()
     for name, entry in (pool.get("models") or {}).items():
         if not isinstance(entry, dict):
             continue
@@ -247,10 +281,27 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         if version:
             expected_artifact_versions[str(name)] = version
         if artifact_id and checksum:
+            # A champion row that attests an id + checksum is always held to it (model_ic_tracker).
             expected_artifact_identities[str(name)] = {
                 "artifact_id": artifact_id,
                 "checksum": checksum,
             }
+            if version and _registry_binds_version(version_rows.get((str(name), version)), artifact_id, checksum):
+                # Champion prediction rows carry only artifact_version (recommendation_service writes no id or
+                # checksum for them). The registry binds this version to the pool's artifact alone, so the
+                # version names that artifact and an unattested row counts.
+                champion_identity_binding[str(name)] = "registry_version"
+            else:
+                # The version is shared with another id or checksum, or missing from the registry: it does not
+                # name the serving artifact, so every row must attest the id + checksum (fail closed).
+                champion_identity_binding[str(name)] = "row_identity"
+                row_identity_required.add(str(name))
+        elif version:
+            # The pool names a version but no serving id + checksum (pointer artifact not in the registry, or a
+            # malformed checksum): nothing ties the version to an artifact, so no row can count (fail closed).
+            expected_artifact_identities[str(name)] = {"artifact_id": "", "checksum": ""}
+            champion_identity_binding[str(name)] = "identity_unavailable"
+            row_identity_required.add(str(name))
 
     registry_shadow_selection = build_live_shadow_candidate_selection(
         registry_rows,
@@ -278,8 +329,9 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         all_tracked=all_tracked,
         expected_artifact_versions=expected_artifact_versions,
         expected_artifact_identities=expected_artifact_identities,
+        row_identity_required=frozenset(row_identity_required),
     )
-    for info in per_model_ic.values():
+    for name, info in per_model_ic.items():
         contract = info.get("evaluation_contract")
         if isinstance(contract, dict):
             contract.update({
@@ -288,6 +340,8 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
                 "append_history": req.append_history,
                 "lifecycle_owner": "model_artifact_registry/model_champion_pointers",
             })
+            if name in champion_identity_binding:
+                contract["champion_identity_binding"] = champion_identity_binding[name]
     stage_started = time.time()
     try:
         registry_updates = update_live_gate_from_ic(

@@ -421,7 +421,7 @@ CREATE INDEX IF NOT EXISTS idx_model_champion_pointers_updated
 
 CREATE TABLE IF NOT EXISTS active8_ensemble_artifacts_v1 (
   artifact_id TEXT PRIMARY KEY CHECK(length(trim(artifact_id)) > 0),
-  cohort_id TEXT NOT NULL UNIQUE CHECK(length(trim(cohort_id)) > 0),
+  cohort_id TEXT NOT NULL CHECK(length(trim(cohort_id)) > 0),
   training_run_id TEXT NOT NULL CHECK(length(trim(training_run_id)) > 0),
   knowledge_cutoff_date TEXT NOT NULL CHECK(length(knowledge_cutoff_date) = 10),
   schema_version TEXT NOT NULL CHECK(schema_version = 'active8-oof-ensemble-serving-artifact-v1'),
@@ -443,6 +443,10 @@ CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_state
 
 CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_run
   ON active8_ensemble_artifacts_v1(training_run_id, knowledge_cutoff_date DESC);
+
+-- 0072: a cohort may hold more than one R33 object (same-cohort recalibration).
+CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_cohort
+  ON active8_ensemble_artifacts_v1(cohort_id, created_at);
 
 CREATE TABLE IF NOT EXISTS active8_ensemble_validation_attempts_v1 (
   attempt_id TEXT PRIMARY KEY CHECK(length(trim(attempt_id)) > 0),
@@ -870,12 +874,6 @@ CREATE TABLE IF NOT EXISTS strategy_decision_log (
 CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_date
   ON strategy_decision_log(date DESC, strategy_id, matched);
 
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_symbol
-  ON strategy_decision_log(symbol, date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_status
-  ON strategy_decision_log(strategy_status, matched, date DESC);
-
 CREATE TABLE IF NOT EXISTS selection_reference_snapshots_v1 (
   signal_date TEXT NOT NULL,
   symbol TEXT NOT NULL,
@@ -1028,17 +1026,20 @@ CREATE TABLE IF NOT EXISTS strategy_label_matrix_v4 (
 CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_v4_evaluable
   ON strategy_label_matrix_v4(signal_date, strategy_id, evaluable, strategy_hit);
 
-CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_v4_regime_veto
-  ON strategy_label_matrix_v4(signal_date, strategy_id, pre_regime_setup_hit, regime_eligible);
-
 CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_v4_symbol
   ON strategy_label_matrix_v4(symbol, signal_date DESC);
 
-CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_challenger_v1
-  ON strategy_label_matrix_v4(signal_date, strategy_id, evaluable, challenger_affinity);
-
 CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_challenger_v2
   ON strategy_label_matrix_v4(signal_date, challenger_affinity_version, strategy_id, evaluable, challenger_affinity);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_v4_profile_evidence
+  ON strategy_label_matrix_v4(strategy_id, strategy_version, strategy_hit, evaluable);
+
+-- Hit cells only, covering the mature OOF returns seek (learning migration 0069).
+CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_v4_oof_hits
+  ON strategy_label_matrix_v4(signal_date, strategy_id, producer_run_id, reference_contract_version, labeler_version, symbol,
+    evaluable, strategy_hit, counterfactual_production_effect)
+  WHERE evaluable=1 AND strategy_hit=1 AND counterfactual_production_effect=0;
 
 CREATE TABLE IF NOT EXISTS strategy_label_matrix_runs_v4 (
   producer_run_id TEXT PRIMARY KEY,
@@ -1056,7 +1057,15 @@ CREATE TABLE IF NOT EXISTS strategy_label_matrix_runs_v4 (
   promotion_attempt_id TEXT,
   error_code TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  summary_version TEXT,
+  summary_matrix_rows INTEGER,
+  summary_contract_rows INTEGER,
+  summary_evaluable_rows INTEGER,
+  summary_matched_rows INTEGER,
+  summary_threshold_evidence_rows INTEGER,
+  summary_challenger_projection_rows INTEGER,
+  summary_projected_threshold_rows INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_strategy_label_matrix_runs_v4_date
@@ -1997,6 +2006,10 @@ CREATE INDEX IF NOT EXISTS idx_pred_stock_generated
 
 CREATE INDEX IF NOT EXISTS idx_pred_model_verified_date
   ON predictions(model_name, verified_at, prediction_date);
+-- Snapshot export reads resolved predictions by generated_at (learning migration 0074).
+CREATE INDEX IF NOT EXISTS idx_pred_verified_generated
+  ON predictions(generated_at, direction_correct, verified_at, verification_label_known_date)
+  WHERE direction_correct IN (0, 1);
 
 CREATE INDEX IF NOT EXISTS idx_model_acc_period_model
   ON model_accuracy(period, model_name);
@@ -2006,6 +2019,10 @@ CREATE INDEX IF NOT EXISTS idx_meta_reward_ledger_policy
 
 CREATE INDEX IF NOT EXISTS idx_meta_shadow_decisions_policy_date
   ON meta_shadow_decisions(policy_id, business_date DESC, created_at DESC);
+-- Pending reward hydration seeks unresolved decisions by business_date (learning migration 0070).
+CREATE INDEX IF NOT EXISTS idx_meta_shadow_decisions_pending
+  ON meta_shadow_decisions(business_date, decision_id)
+  WHERE counterfactual_reward IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_strategy_threshold_artifacts_latest
   ON strategy_threshold_calibration_artifacts(strategy_id, strategy_version, target_key, status, approved_at DESC);
@@ -2032,7 +2049,22 @@ CREATE INDEX IF NOT EXISTS idx_s12_formal_ev_decisions_current
 CREATE INDEX IF NOT EXISTS idx_s12_formal_ev_decisions_symbol
   ON s12_formal_ev_decisions(symbol, observation_date DESC, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_evaluability ON strategy_decision_log(date DESC, strategy_id, evaluable, matched);
+-- Rows audit-json retention still has to process, one index per target predicate (learning migration 0069).
+CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_audit_json_pending
+  ON strategy_decision_log(date, decision_id)
+  WHERE context_id IS NOT NULL
+    AND evidence_artifact_id IS NOT NULL
+    AND ((LENGTH(COALESCE(context_json, '')) > 1024
+          AND COALESCE(context_json, '') NOT LIKE '%"archived_to_r2":true%')
+      OR (LENGTH(COALESCE(evidence_json, '')) > 1024
+          AND COALESCE(evidence_json, '') NOT LIKE '%"archived_to_r2":true%'));
+
+CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_ref_v2_pending
+  ON strategy_decision_log(date, decision_id)
+  WHERE COALESCE(context_json, '') NOT LIKE '%"schema_version":"strategy-decision-json-ref-v2"%'
+    AND COALESCE(evidence_json, '') NOT LIKE '%"schema_version":"strategy-decision-json-ref-v2"%'
+    AND ((CASE WHEN json_valid(context_json) THEN json_type(context_json) END)='object'
+      OR (CASE WHEN json_valid(evidence_json) THEN json_type(evidence_json) END)='object');
 
 CREATE TABLE IF NOT EXISTS strategy_route_versioned_evidence_v1 (
   route_version TEXT NOT NULL,

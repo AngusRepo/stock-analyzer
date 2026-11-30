@@ -3,6 +3,8 @@ import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, active8OofContinuationDelay } fr
 import type { Bindings, Variables } from '../types'
 import { hasServiceToken, requireAdminOrServiceToken } from '../lib/auth'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { resolveReportDeliveryChannel } from '../lib/reportDeliveryChannel'
+import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { writeSystemLog } from '../lib/notify'
 import { resolveFinLabDispatchFence, finLabCallbackSummary, finLabCompositionBlockerSuffix, finLabStartMarkerKey } from '../lib/finLabDispatchFence'
 import { classifyFinLabLateLaneNotReady, finLabLatePublicationFields, finLabLateRetryCutoffPassed, finLabLateRetryCutoffTw } from '../lib/finlabSourceContract'
@@ -17,7 +19,7 @@ import {
   LegacyEvidenceResolveError,
 } from '../lib/legacyEvidenceResolver'
 import { resolveScreenerEvidence } from '../lib/screenerEvidenceResolver'
-import { isTransientD1Reset } from '../lib/d1TransientRetry'
+import { isTransientD1Reset, withD1ReadRetry } from '../lib/d1TransientRetry'
 import {
   acceptPipelineExecutionCallback,
   isPipelineStageCanonicalState,
@@ -105,9 +107,13 @@ adminControlRoutes.post('/api/internal/d1/batch', async (c) => {
     return c.json({ error: e?.message ?? 'invalid statement' }, 400)
   }
 
-  const prepared = statements.map((s) => c.env.DB.prepare(s.sql).bind(...s.params))
+  // Legacy raw batch (controller module-level d1_client); domain traffic uses
+  // the domain routes. Fails closed once the legacy binding is removed.
+  const legacyDb = optionalLegacyDatabase(c.env)
+  if (!legacyDb) return c.json({ error: 'legacy_db_binding_retired:internal_d1_batch' }, 410)
+  const prepared = statements.map((s) => legacyDb.prepare(s.sql).bind(...s.params))
   const t0 = Date.now()
-  const results = await c.env.DB.batch(prepared)
+  const results = await legacyDb.batch(prepared)
   const changesTotal = results.reduce((sum: number, result: any) => {
     const meta = result?.meta ?? {}
     return sum + Number(meta.changes ?? meta.rows_written ?? 0)
@@ -389,21 +395,43 @@ adminControlRoutes.post('/api/internal/evidence-artifacts/retention/read', async
   if (!input || Object.keys(input).join(',') !== 'artifact_id'
     || typeof input.artifact_id !== 'string' || input.artifact_id.length > 400)
     return c.json({ error: 'retention_artifact_identity_invalid' }, 400)
-  const row = await databaseForDataDomain(c.env, 'ops').prepare(`
-    SELECT artifact_id, r2_key, checksum, byte_size FROM run_artifacts
-     WHERE artifact_id=? AND schema_version='d1-retention-hot-window-drain-v1'
-       AND retention_class='ten_year_cold_archive' AND status='ready'
-       AND checksum_verified_at IS NOT NULL AND payload_deleted_at IS NULL
-    LIMIT 1`).bind(input.artifact_id).first<{
-      artifact_id: string; r2_key: string; checksum: string; byte_size: number
-    }>()
+  // A D1 or R2 failure here is the reader's to retry: answer 503 with the failing stage instead of
+  // letting it escape to the default 500 handler.
+  const transient = (stage: 'ops_manifest' | 'r2_get' | 'r2_body', error: unknown) => {
+    console.error(`[retention/read] stage=${stage} artifact_id=${input.artifact_id} error=${String(error)}`)
+    return c.json({ error: 'retention_artifact_read_transient', stage }, 503)
+  }
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  let row: { artifact_id: string; r2_key: string; checksum: string; byte_size: number } | null
+  try {
+    row = await withD1ReadRetry('retention_artifact_manifest', 'run_artifacts', () => opsDb.prepare(`
+      SELECT artifact_id, r2_key, checksum, byte_size FROM run_artifacts
+       WHERE artifact_id=? AND schema_version='d1-retention-hot-window-drain-v1'
+         AND retention_class='ten_year_cold_archive' AND status='ready'
+         AND checksum_verified_at IS NOT NULL AND payload_deleted_at IS NULL
+      LIMIT 1`).bind(input.artifact_id).first<{
+        artifact_id: string; r2_key: string; checksum: string; byte_size: number
+      }>())
+  } catch (error) {
+    return transient('ops_manifest', error)
+  }
   if (!row) return c.json({ error: 'retention_artifact_manifest_missing' }, 404)
   if (!Number.isSafeInteger(row.byte_size) || row.byte_size < 1 || row.byte_size > 8 * 1024 * 1024)
     return c.json({ error: 'retention_artifact_requires_bounded_chunk' }, 413)
-  const object = await c.env.ARTIFACTS?.get(row.r2_key)
+  let object: { size: number; text(): Promise<string> } | null | undefined
+  try {
+    object = await c.env.ARTIFACTS?.get(row.r2_key)
+  } catch (error) {
+    return transient('r2_get', error)
+  }
   if (!object) return c.json({ error: 'retention_artifact_object_missing' }, 404)
   if (object.size !== row.byte_size) return c.json({ error: 'retention_artifact_size_mismatch' }, 409)
-  const text = await object.text()
+  let text: string
+  try {
+    text = await object.text()
+  } catch (error) {
+    return transient('r2_body', error)
+  }
   const { sha256Text } = await import('../lib/datasetSnapshots')
   if (await sha256Text(text) !== row.checksum)
     return c.json({ error: 'retention_artifact_checksum_mismatch' }, 409)
@@ -765,6 +793,7 @@ async function handleSchedulerCallback(c: any) {
   }
 
   let verifiedNativeL4Closure = false
+  let nativeL4ClosureTransient = false
   if (['active8-oof-daily', 'active8-oof-weekly', 'active8-oof-monthly'].includes(body.task)) {
     const hasSchedulerTicketIdentity = Boolean(callbackSchedulerTicketId || callbackSchedulerRunId)
     if (hasSchedulerTicketIdentity && !(callbackSchedulerTicketId && callbackSchedulerRunId)) {
@@ -776,13 +805,23 @@ async function handleSchedulerCallback(c: any) {
     }
     const nativeClosure=callbackMetadata?.native_l4_daily_closure as Record<string,unknown>|undefined
     if (nativeClosure && body.task==='active8-oof-daily') {
-      const { verifyL4DailyClosure }=await import('../lib/l4DistributionClosure')
+      const { verifyL4DailyClosureWithRetry }=await import('../lib/l4DistributionClosure')
       if (body.status==='success') {
-        try {
-          await verifyL4DailyClosure(c.env,nativeClosure,callbackRunDate ?? '')
+        const verification=await verifyL4DailyClosureWithRetry(c.env,nativeClosure,callbackRunDate ?? '')
+        if (verification.status==='verified') {
           verifiedNativeL4Closure = true
-        } catch {
-          body.status='error';body.error='new_l4_daily_closure_unverified'
+        } else {
+          // D1 capacity errors that outlast the bounded retries are answered with 200, not 503: the controller
+          // posts this callback once (no retry), so a non-200 fails the Cloud Run execution and the controller's
+          // daily dispatch guard then blocks the whole date until a Wei-signed repair. The daily job is
+          // dispatched by the last watchdog slot (07:55 TW), so no later tick re-runs this date; a transient
+          // error is continued below through the bounded active8_oof_continuation queue instead.
+          body.status='error'
+          nativeL4ClosureTransient = verification.status==='transient'
+          body.error=verification.status==='transient'
+            ? `new_l4_daily_closure_verification_transient:retryable:attempts=${verification.attempts}:${verification.reason}`
+            : `new_l4_daily_closure_unverified:${verification.reason}`
+          body.summary=`${String(body.summary ?? '')} ${body.error}`.trim()
         }
       }
     } else {
@@ -830,6 +869,14 @@ async function handleSchedulerCallback(c: any) {
     const continuationAttempt = Math.max(0, Number(callbackMetadata?.continuation_attempt ?? 0))
     const continuationMaxAttempts = Math.min(ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS,
       Math.max(1, Number(callbackMetadata?.continuation_max_attempts ?? 12)))
+    if (nativeL4ClosureTransient && callbackMetadata && callbackRunDate) {
+      // Same bounded continuation as active8_allocator_readiness_incomplete below; error only once exhausted.
+      body.status = continuationAttempt < continuationMaxAttempts ? 'triggered' : 'error'
+      if (body.status === 'triggered') {
+        callbackMetadata.lifecycle_status = 'pending'
+        callbackMetadata.dependency_retry_reason = 'new_l4_daily_closure_verification_transient'
+      }
+    }
     if (body.task === 'active8-oof-daily' && body.status === 'success'
       && active8FreshnessStatus === 'fresh' && callbackRunDate) {
       // The materialization callback must refresh its real serving consumer
@@ -1825,12 +1872,12 @@ async function handleSchedulerCallback(c: any) {
 
   if (body.task === 'weekly-audit' && body.status === 'success'
     && body.metadata?.source === 'weekly_operations'
-    && body.metadata?.audit_report && c.env.DISCORD_WEBHOOK_URL) {
+    && body.metadata?.audit_report && resolveReportDeliveryChannel(c.env) !== 'not_sent:no_channel_configured') {
     // Preserve the existing best-effort report notification after background completion.
     const key = `weekly-audit:notification:${callbackRunDate}:${callbackRunId}`
     if (!await c.env.KV.get(key)) {
-      const { sendDiscordNotification } = await import('../lib/notify')
-      await sendDiscordNotification(c.env.DISCORD_WEBHOOK_URL,
+      const { sendOperatorAlert } = await import('../lib/operatorAlert')
+      await sendOperatorAlert(c.env,
         `Weekly AI Audit Report (${body.metadata.audit_report_date})\n\n${body.metadata.audit_report}`.slice(0, 2000))
       await c.env.KV.put(key, 'attempted', { expirationTtl: 60 * 60 * 24 * 35 })
     }

@@ -23,7 +23,7 @@ test('daily pipeline view exits before full recommendation hydration', () => {
   const fullHydration = route.indexOf('const coreResult = await')
   assert(earlyReturn >= 0, 'daily recommendations must expose pipeline view')
   assert(fullHydration > earlyReturn, 'pipeline view must return before full recommendation hydration')
-  assert(route.includes("requestedView === 'card' || requestedView === 'pipeline'"))
+  assert(route.includes("const view = resolveDailyRecommendationView(c.req.query('view'))"))
   assert(route.includes('...pipelinePayload'))
 })
 
@@ -74,7 +74,7 @@ test('pipeline payload uses aggregate-only SQL and excludes heavy recommendation
 test('pipeline strategy summary projects strategy ids in SQL without full evidence blobs', () => {
   const summaryBuilder = section(routeSource, 'async function buildDailyPipelineSummaries(', 'type DailyPipelineSectorAggregateRow')
   const stageRows = fs.readFileSync(path.join(workerRoot, 'src/lib/funnelStageStrategyRows.ts'), 'utf8')
-  assert(summaryBuilder.includes("loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveChunks)"))
+  assert(summaryBuilder.includes("loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader)"))
   // Archived evidence that cannot be read back is surfaced, not silently dropped.
   assert(summaryBuilder.includes('archived_unresolved: archivedUnresolved'))
   assert(stageRows.includes('JOIN json_each('))
@@ -111,4 +111,14 @@ test('frontend requests pipeline aggregate with cancellation and independent loa
   assert(apiSource.includes('ApiRequestOptions'))
   assert(apiClientSource.includes('signal?: AbortSignal'))
   assert(apiClientSource.includes('timeoutMs?: number'))
+})
+
+test('strategy rows carry display_name from the same active-registry read (no extra query)', () => {
+  const summaries = section(routeSource, 'async function buildDailyPipelineSummaries(', 'function compactDailyPipelineStrategySummary(')
+  const registryReads = summaries.match(/FROM strategy_spec_registry/g) ?? []
+  assert.equal(registryReads.length, 1, 'one registry read feeds both active ids and names')
+  assert(summaries.includes('SELECT strategy_id, name\n      FROM strategy_spec_registry'))
+  assert(summaries.includes('display_name: strategyDisplayNames.get(strategy_id) ?? null'))
+  const compactStrategy = section(routeSource, 'function compactDailyPipelineStrategySummary(', 'async function buildDailyPipelineViewPayload(')
+  assert(compactStrategy.includes('display_name: row.display_name ?? null'))
 })

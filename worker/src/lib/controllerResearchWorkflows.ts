@@ -1,8 +1,10 @@
-import { isSingleBMode } from './paperStrategyMode'
+import { isSingleBMode, R33_ROSTER_ISOTONIC } from './paperStrategyMode'
+import { writeSystemLog } from './notify'
 import { publishedAlphaModelOrder } from './alphaModelRoster'
 import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS } from './active8OofContinuationPolicy'
 import type { Bindings } from '../types'
 import { controllerFetch, controllerJson, controllerPostJson } from './controllerClient'
+import { opsCorrelationHeaders } from './opsRuntimeScope'
 import { invalidateModelPoolReadCache } from './modelPoolReadCache'
 import { readCurrentExpectedReturnServingState, type ExpectedReturnOwner } from './expectedReturnServingState'
 import { nextTwTradingDate } from './schedulerPolicy'
@@ -110,6 +112,7 @@ async function runOptunaResearch(env: Bindings, options: OptunaResearchOptions) 
 
   const resp = await controllerFetch(env, '/optuna/research_sweep/run', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: buildOptunaSweepRequestBody(options),
     timeoutMs: 60_000,
   })
@@ -131,10 +134,8 @@ async function runOptunaResearch(env: Bindings, options: OptunaResearchOptions) 
     'callback expected',
   ].join(' ')
 
-  if ((env as any).DISCORD_WEBHOOK_URL) {
-    const { sendDiscordNotification } = await import('./notify')
-    await sendDiscordNotification((env as any).DISCORD_WEBHOOK_URL, `${options.cadence} Optuna research triggered\n${summary}`)
-  }
+  const { sendOperatorAlert } = await import('./operatorAlert')
+  await sendOperatorAlert(env, `${options.cadence} Optuna research triggered\n${summary}`)
 
   return `triggered ${summary}`
 }
@@ -198,6 +199,7 @@ export async function runGaProductionShadowDaily(
   requireController(env)
   const resp = await controllerFetch(env, '/optuna/ga_shadow/daily/run', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: {
       run_date: options.runDate,
       run_id: options.runId,
@@ -498,14 +500,23 @@ export async function runActive8OofLifecycle(
     throw new Error('active8_feature_semantic_unknown')
   }
   const feature131 = featureSemantic === 'formal131-without-unverified-daily-owners-v1'
-  // R33 monthly: seven-model candidates for Wei; never promotes or moves serving pointers.
+  // R33 monthly: roster candidates for Wei; never promotes or moves serving pointers.
   const modelProfile = cadence === 'monthly' && env.R33_MONTHLY_PROFILE === '1'
     ? R33_MONTHLY_MODEL_PROFILE
     : isSingleBMode(trading?.l4Distribution?.operating_mode)
       ? (feature131 ? 'active8-release-model-profiles-v6-timexer-exo131' : 'active8-release-model-profiles-v4-timexer-exo137')
       : (feature131 ? 'active8-release-model-profiles-v6-timexer-price131' : 'active8-release-model-profiles-v4-timexer-price')
+  if (trading?.l4Distribution?.operating_mode === R33_ROSTER_ISOTONIC && cadence !== 'daily' && modelProfile !== R33_MONTHLY_MODEL_PROFILE) {
+    // R33 has no residual L4 family: the exo137 cohort would only feed the native L4 refresh.
+    const reason = 'r33_has_no_native_l4_refresh'
+    console.warn(`[Active8Oof] ${cadence} lifecycle skipped: ${reason}`)
+    await writeSystemLog(databaseForDataDomain(env, 'ops'), 'warn', 'active8-oof-' + cadence,
+      'R33: native L4 refresh skipped', { reason, cadence, run_date: runDate ?? null, model_profile: modelProfile })
+    return `active8_oof_lifecycle status=skipped reason=${reason} job_dispatched=false cadence=${cadence}`
+  }
   const resp = await controllerFetch(env, '/walk_forward/oof/lifecycle', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: {
       model_profile_schema_version: modelProfile,
       cadence,
@@ -614,6 +625,7 @@ export async function runAllocatorEvFusionRefresh(env: Bindings, runDate?: strin
 
   const resp = await controllerFetch(env, '/allocator_ev_fusion/refresh', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: {
       cadence,
       evidence_mode: 'purged_oof',
@@ -738,6 +750,7 @@ export async function runAllocatorEvFeatureSnapshotBackfill(
 
   const resp = await controllerFetch(env, '/allocator_ev_fusion/feature_snapshots/backfill', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: {
       start_date: params.startDate,
       end_date: params.endDate,
@@ -774,7 +787,7 @@ export async function runAllocatorEvFeatureSnapshotBackfill(
       inspectAllocatorSnapshotClosure,
       recordAllocatorEvLifecycle,
     } = await import('./allocatorEvDailyLifecycle')
-    const closure = await inspectAllocatorSnapshotClosure(env.DB, params.startDate, {
+    const closure = await inspectAllocatorSnapshotClosure(databaseForDataDomain(env, 'learning'), params.startDate, {
       allowPointInTimeReconstruction: true,
       learningDb: databaseForDataDomain(env, 'learning'),
       opsDb: databaseForDataDomain(env, 'ops'),
@@ -835,6 +848,7 @@ export async function runMonthlyStrategyMining(
 
   const resp = await controllerFetch(env, '/strategy_mining/monthly_pymoo/run', {
     method: 'POST',
+    headers: opsCorrelationHeaders(),
     jsonBody: {
       run_id: runId,
       cadence: 'monthly',
@@ -988,6 +1002,7 @@ export async function runWeeklyBacktestResearchBundle(env: Bindings, runDate?: s
   try {
     resp = await controllerFetch(env, '/backtest/research-bundle/run', {
       method: 'POST',
+      headers: opsCorrelationHeaders(),
       jsonBody: buildBacktestResearchBundleRequestBody(resolvedRunDate, runId),
       timeoutMs: 60_000,
     })
@@ -1883,7 +1898,10 @@ async function awaitExternalEvidenceMaterializationReceipt(
 ): Promise<Record<string, unknown> | null> {
   for (const delayMs of [2_000, 5_000, 10_000, 15_000]) {
     await new Promise((resolve) => setTimeout(resolve, delayMs))
-    const receipt = await readExternalEvidenceMaterializationReceipt(env, targetDate, notBefore).catch(() => null)
+    const receipt = await readExternalEvidenceMaterializationReceipt(env, targetDate, notBefore).catch((error) => {
+      console.warn(`[external-evidence] 524 readback ${targetDate} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return null
+    })
     if (receipt) return receipt
   }
   return null

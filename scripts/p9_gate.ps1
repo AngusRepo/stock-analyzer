@@ -36,10 +36,13 @@ $RuntimeE2ETests = @(
   'strategyDiscoveryLocalE2E.test.ts',
   'strategyDiscoveryRealModelE2E.test.ts'
 )
-$WorkerTestSources = Get-ChildItem -Path (Join-Path (Get-Location) 'src\lib') -Filter '*.test.ts' |
+$WorkerTestSources = @(Get-ChildItem -Path (Join-Path (Get-Location) 'src\lib') -Filter '*.test.ts' |
   Sort-Object Name |
   Where-Object { $RuntimeE2ETests -notcontains $_.Name } |
-  ForEach-Object { "src/lib/$($_.Name)" }
+  ForEach-Object { "src/lib/$($_.Name)" })
+# The monitoring Worker (wrangler.monitoring.toml) shares this package: same list as ci/run_suite.sh.
+$WorkerTestSources += @(Get-ChildItem -Path (Join-Path (Get-Location) 'src\monitoring') -Filter '*.test.ts' -Recurse |
+  ForEach-Object { $_.FullName.Substring((Get-Location).Path.Length + 1).Replace('\', '/') } | Sort-Object)
 # Same runner and concurrency as the Linux ci worker suite (ci/run_suite.sh): one process per test
 # file, a file passes when its process exits 0. Batched so the file list stays under the Windows
 # command-line limit.
@@ -52,7 +55,7 @@ for ($offset = 0; $offset -lt $WorkerTestSources.Count; $offset += $WorkerTestBa
   $batch = @($WorkerTestSources[$offset..$last])
   $failureReport = Join-Path ([IO.Path]::GetTempPath()) "p9-worker-failures-$PID-$offset.txt"
   Remove-Item -LiteralPath $failureReport -ErrorAction SilentlyContinue
-  node --import tsx --test "--test-concurrency=$WorkerTestConcurrency" `
+  node --import tsx --test "--test-concurrency=$WorkerTestConcurrency" --test-timeout=600000 `
     --test-reporter=spec --test-reporter-destination=stdout `
     "--test-reporter=$FailureReporter" "--test-reporter-destination=$failureReport" `
     @batch

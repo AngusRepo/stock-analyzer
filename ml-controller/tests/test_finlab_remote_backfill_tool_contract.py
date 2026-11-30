@@ -1522,3 +1522,52 @@ def test_missing_capture_continues_and_warns_in_system_logs(monkeypatch, tmp_pat
     sql, params = logs[0]
     assert params[:2] == ["warn", "finlab-adjusted-rebase"] and "2026-09-30" in params[2]
     assert json.loads(params[3])["blocking"] is False
+
+
+def test_diff_recounts_stockvision_after_apply_and_marks_unmapped_lanes_unobserved(monkeypatch):
+    """11/27 run: diff counted D1 before its own canonical apply (every row read as missing) and
+    trading_restrictions / fundamental_factor_diversity, with no StockVision counterpart, counted as 0."""
+    tool = _load_tool_module()
+    calls: list[tuple[str, list]] = []
+    monkeypatch.setattr(tool, "d1_exec", lambda sql, params=None, **_k: calls.append((sql, list(params or []))) or {"success": True})
+
+    def unread(*_a, **_k):
+        raise RuntimeError("proxy 503")
+
+    monkeypatch.setattr(tool, "market_d1_query", unread)
+    monkeypatch.setattr(tool, "d1_unavailable", lambda _step: False)
+    assert tool.d1_counts("2026-11-27") == {}  # unread counts are absent, never 0
+    assert tool.stockvision_count_for_lane({}, "daily_price") is None
+    assert tool.stockvision_count_for_lane({"canonical_market_daily": 2416}, "daily_price") == 2416
+    assert tool.stockvision_count_for_lane({"canonical_broker_flow_daily": 2394, "canonical_broker_rank_daily": 13595},
+                                           "broker_flow_diversity") == 2394
+    assert tool.stockvision_count_for_lane({"canonical_chip_daily": 1}, "trading_restrictions") is None
+
+    def before_apply(lane, finlab_rows):
+        return {"dataset_lane": lane, "generated_at": "2026-11-27T22:55:08+00:00",
+                "summary": tool.aggregate_diff_summary(finlab_rows, 0, [])}
+
+    manifest = {
+        "run_id": "finlab-diff-after-apply", "generated_at": "2026-11-27T22:55:08+00:00", "source_end_date": "2026-11-27",
+        "lookback_years": 5, "checksum": "c", "mode": "m", "artifact_root": "gs://b/r",
+        "summary": {"dataset_count": 3, "finlab_rows": 101414, "gap_fill_rows": 3, "value_conflicts": 0, "missing_in_stockvision": 101414},
+        "diff_reports": [before_apply("broker_flow_diversity", 2394), before_apply("trading_restrictions", 99020),
+                         before_apply("daily_price", 2804)],
+    }
+    after = {"canonical_broker_flow_daily": 2394, "canonical_broker_rank_daily": 13595, "canonical_market_daily": 2416}
+    monkeypatch.setattr(tool, "d1_counts", lambda start: after if start == "2026-11-27" else pytest.fail(start))
+    tool.refresh_stockvision_diff_counts(manifest, start="2026-11-27")
+
+    by_lane = {diff["dataset_lane"]: diff["summary"] for diff in manifest["diff_reports"]}
+    assert by_lane["broker_flow_diversity"]["missing_in_stockvision"] == 0
+    assert by_lane["trading_restrictions"]["stockvision_observed"] is False
+    assert by_lane["trading_restrictions"]["missing_in_stockvision"] is None
+    assert by_lane["daily_price"]["missing_in_stockvision"] == 388
+    assert manifest["summary"]["missing_in_stockvision"] == 388 and manifest["summary"]["gap_fill_rows"] == 1
+
+    tool.insert_d1_summary(manifest)
+    diff_rows = {params[1]: params for sql, params in calls if "INSERT INTO source_diff_report" in sql}
+    assert diff_rows["trading_restrictions"][4:10] == [99020, 0, 0, 0, 0, 0]
+    assert json.loads(diff_rows["trading_restrictions"][11])["summary"]["stockvision_observed"] is False
+    gap_lanes = [params[1] for sql, params in calls if "INSERT INTO gap_fill_candidates" in sql]
+    assert gap_lanes == ["daily_price"]

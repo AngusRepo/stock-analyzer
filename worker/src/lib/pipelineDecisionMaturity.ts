@@ -33,6 +33,7 @@ import {
   STRATEGY_FORMAL_LABELER_VERSIONS,
 } from './strategySpec'
 import { nextTwTradingDate } from './schedulerPolicy'
+import { matrixRunSummaryUsableInline } from './strategyLabelMatrixRunSummary'
 import {
   projectStrategyRouteMaturity,
   type StrategyRouteBackfillEligibility,
@@ -229,6 +230,10 @@ export interface PipelineDecisionMaturityPacket {
   schema_version: 'pipeline-decision-maturity-v2'
   requested_date: string
   generated_at: string
+  /** Sub-reads that failed while building this packet (0 = complete read). */
+  source_query_error_count?: number
+  /** Fixed validation states (cached with the packet, logged on each rebuild). */
+  source_verification_failures?: string[]
   current_selection_signal_owner: 'allocator_opb_policy'
   current_expected_return_owner: 'l4_alpha_ev' | 'allocator_ev_fusion' | 'l4_distribution' | null
   current_allocation_utility_owner: 'expected_return_owner' | 'risk_abstention'
@@ -347,11 +352,38 @@ function safeError(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 220)
 }
 
-async function safeQuery<T>(work: () => Promise<T>): Promise<QueryResult<T>> {
+/**
+ * Fixed states (a stored receipt or plan that fails validation, a runtime-version mismatch) stay
+ * the same on every rebuild, so they are real packet content, not read failures: the packet
+ * still caches and the failure is logged. Only listed validation codes and bad stored JSON
+ * (SyntaxError) qualify. Everything else, including D1/KV/network failures and race codes such
+ * as nav_screener_observation_canonical_changed or l4_plan_concurrent_change_retry, counts as a
+ * transient source error and keeps the packet out of the cache.
+ */
+const FIXED_VERIFICATION_CODES = new Set(['strategy_route_nav_receipt_invalid', 'strategy_route_nav_runtime_version_unavailable'])
+// L4 plan validators (l4PortfolioPlan.ts) report contract violations with these suffixes.
+const FIXED_L4_PLAN_CODE = /^l4_[a-z0-9_]+_(invalid|missing|mismatch|exceeded|cannot_publish|cannot_execute)$/
+
+export function isFixedVerificationFailure(error: unknown): boolean {
+  if (error instanceof SyntaxError) return true
+  const message = error instanceof Error ? error.message : String(error)
+  return FIXED_VERIFICATION_CODES.has(message) || FIXED_L4_PLAN_CODE.test(message)
+}
+
+function recordSourceFailure(error: unknown, queryErrors: string[], verificationFailures: string[], context: string): string {
+  const message = safeError(error)
+  if (isFixedVerificationFailure(error)) verificationFailures.push(`${context}:${message}`)
+  else queryErrors.push(`${context}:${message}`)
+  return message
+}
+
+async function collectQuery<T>(work: () => Promise<T>, errors: string[], verificationFailures: string[] = errors): Promise<QueryResult<T>> {
   try {
     return { value: await work(), error: null }
   } catch (error) {
-    return { value: null, error: safeError(error) }
+    const message = safeError(error)
+    ;(isFixedVerificationFailure(error) ? verificationFailures : errors).push(message)
+    return { value: null, error: message }
   }
 }
 
@@ -489,11 +521,20 @@ function servingPointerScope(
 }
 
 
+// Summarised matrix runs answer their counts from the run header (alias r);
+// older runs count their cells (strategyLabelMatrixRunSummary.ts).
+const MATURITY_SUMMARY_USABLE = matrixRunSummaryUsableInline('r', STRATEGY_ROUTE_AFFINITY_VERSION)
+
 export async function buildPipelineDecisionMaturityPacket(
   env: Bindings,
   requestedDate: string,
 ): Promise<PipelineDecisionMaturityPacket> {
   if (!validDate(requestedDate)) throw new Error(`invalid_pipeline_maturity_date:${requestedDate}`)
+  // Failed sub-reads degrade their stage instead of failing the packet; their count is returned
+  // so the Worker read cache never stores a packet built during a D1 error.
+  const queryErrors: string[] = []
+  const verificationFailures: string[] = []
+  const safeQuery = <T,>(work: () => Promise<T>) => collectQuery(work, queryErrors, verificationFailures)
   const learningDb = databaseForDataDomain(env, 'learning')
 
   const distributionConfig = await env.KV.get('trading:config', 'json') as { l4Distribution?: {operating_mode?: string; artifact?:{model?:{residual_tabpack?:unknown;residual_mlp?:{schema_version?:string}};release?:{efficacy_status?:string;acceptance_mode?:string}}} } | null
@@ -559,16 +600,20 @@ export async function buildPipelineDecisionMaturityPacket(
     safeQuery(() => head ? learningDb.prepare(`
       SELECT r.status, r.reference_candidate_count, r.strategy_count,
              r.expected_cell_count, r.persisted_cell_count, r.labeler_version,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_matched_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
-               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1) matched_rows,
+               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1) END matched_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_threshold_evidence_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
                WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1
-                 AND m.affinity_evidence_count>0) raw_threshold_rows,
+                 AND m.affinity_evidence_count>0) END raw_threshold_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_projected_threshold_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
                WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1
-                 AND m.affinity_evidence_count>0 AND m.challenger_affinity_version=?) projected_threshold_rows,
+                 AND m.affinity_evidence_count>0 AND m.challenger_affinity_version=?) END projected_threshold_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_challenger_projection_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
-               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.challenger_affinity_version=?) challenger_projection_cells,
+               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.challenger_affinity_version=?) END challenger_projection_cells,
              r.updated_at
         FROM strategy_label_matrix_runs_v4 r
        WHERE r.signal_date=? AND r.producer_run_id=?
@@ -866,16 +911,20 @@ export async function buildPipelineDecisionMaturityPacket(
     const incumbentMatrix = await safeQuery(() => learningDb.prepare(`
       SELECT r.status, r.reference_candidate_count, r.strategy_count,
              r.expected_cell_count, r.persisted_cell_count, r.labeler_version,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_matched_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
-               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1) matched_rows,
+               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1) END matched_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_threshold_evidence_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
                WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1
-                 AND m.affinity_evidence_count>0) raw_threshold_rows,
+                 AND m.affinity_evidence_count>0) END raw_threshold_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_projected_threshold_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
                WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.evaluable=1 AND m.strategy_hit=1
-                 AND m.affinity_evidence_count>0 AND m.challenger_affinity_version=?) projected_threshold_rows,
+                 AND m.affinity_evidence_count>0 AND m.challenger_affinity_version=?) END projected_threshold_rows,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_challenger_projection_rows ELSE
              (SELECT COUNT(*) FROM strategy_label_matrix_v4 m
-               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.challenger_affinity_version=?) challenger_projection_cells,
+               WHERE m.signal_date=r.signal_date AND m.producer_run_id=r.producer_run_id AND m.labeler_version=r.labeler_version AND m.challenger_affinity_version=?) END challenger_projection_cells,
              r.updated_at
         FROM strategy_label_matrix_runs_v4 r
        WHERE r.signal_date=? AND r.producer_run_id=?
@@ -1093,9 +1142,10 @@ export async function buildPipelineDecisionMaturityPacket(
           evidence_semantics: 'Original costed paired NAV adoption receipt; not weekly route OOS calibration.',
           source: ROUTE_NAV_ARTIFACT_VERSION, updated_at: promotedRoute.promoted_at },
       })
-    } catch {
+    } catch (error) {
+      const detail = recordSourceFailure(error, queryErrors, verificationFailures, 'strategy_route_nav_publication_or_execution_unverified')
       stages.push(unavailableStage('route_score_v2', 'L1.5', '策略路由校準', requestedDate,
-        'strategy_route_calibration_head_v1', ['strategy_route_nav_publication_or_execution_unverified']))
+        'strategy_route_calibration_head_v1', ['strategy_route_nav_publication_or_execution_unverified', detail]))
     }
   } else if (!route) {
     stages.push(unavailableStage('route_score_v2', 'L1.5', '策略路由校準', requestedDate, 'strategy_route_calibration_runs_v1', [routeRun.error, routeHead.error]))
@@ -1756,18 +1806,32 @@ export async function buildPipelineDecisionMaturityPacket(
          WHERE runs.status = 'ready'
            AND runs.labeler_version IN (${formalLabelerPlaceholders})
       )
+      -- One latest run per date: a summarised run answers from its header,
+      -- older runs count their cells within the run's signal_date (the matrix
+      -- key prefix; a producer_run_id-only join scanned the whole matrix). A
+      -- run without labeler cells yields no row, as the former inner join did.
       SELECT run.signal_date evidence_date,
-             SUM(CASE WHEN matrix.evaluable=1 AND matrix.strategy_hit=1
-                       AND matrix.affinity_evidence_count>0
-                       AND matrix.challenger_affinity_version=? THEN 1 ELSE 0 END) value,
-             SUM(CASE WHEN matrix.evaluable=1 AND matrix.strategy_hit=1 THEN 1 ELSE 0 END) target
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_projected_threshold_rows ELSE (
+               SELECT COUNT(*) FROM strategy_label_matrix_v4 m
+                WHERE m.signal_date=run.signal_date AND m.producer_run_id=run.producer_run_id
+                  AND m.labeler_version=run.labeler_version
+                  AND m.evaluable=1 AND m.strategy_hit=1 AND m.affinity_evidence_count>0
+                  AND m.challenger_affinity_version=?
+             ) END value,
+             CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_matched_rows ELSE (
+               SELECT COUNT(*) FROM strategy_label_matrix_v4 m
+                WHERE m.signal_date=run.signal_date AND m.producer_run_id=run.producer_run_id
+                  AND m.labeler_version=run.labeler_version
+                  AND m.evaluable=1 AND m.strategy_hit=1
+             ) END target
         FROM ranked_runs run
-        JOIN strategy_label_matrix_v4 matrix
-          ON matrix.signal_date=run.signal_date
-         AND matrix.producer_run_id=run.producer_run_id
-         AND matrix.labeler_version=run.labeler_version
+        JOIN strategy_label_matrix_runs_v4 r ON r.producer_run_id=run.producer_run_id
        WHERE run.ordinal=1
-       GROUP BY run.signal_date
+         AND CASE WHEN ${MATURITY_SUMMARY_USABLE} THEN r.summary_matrix_rows>0 ELSE EXISTS (
+               SELECT 1 FROM strategy_label_matrix_v4 m
+                WHERE m.signal_date=run.signal_date AND m.producer_run_id=run.producer_run_id
+                  AND m.labeler_version=run.labeler_version
+             ) END
        ORDER BY run.signal_date DESC
        LIMIT 7
     `).bind(
@@ -1955,8 +2019,9 @@ export async function buildPipelineDecisionMaturityPacket(
       const plan = await readL4PortfolioPlan(env)
       distributionStatus = { status: !plan ? 'awaiting_first_plan' : plan.signal_date === requestedDate ? 'ready' : 'stale', plan,
           ...(plan && plan.signal_date !== requestedDate ? { reason: 'plan_date_differs_from_requested_date' } : {}) }
-    } catch {
-      distributionStatus = { status: 'failed', reason: 'portfolio_plan_unavailable' }
+    } catch (error) {
+      const detail = recordSourceFailure(error, queryErrors, verificationFailures, 'portfolio_plan_unavailable')
+      distributionStatus = { status: 'failed', reason: isFixedVerificationFailure(error) ? `portfolio_plan_unavailable:${detail}` : 'portfolio_plan_unavailable' }
     }
   }
   if (distributionStatus) {
@@ -1970,15 +2035,23 @@ export async function buildPipelineDecisionMaturityPacket(
   // Legacy evidence remains in its original storage; it is no longer a current-flow stage.
   const visibleStages=stages.filter(stage=>!['l4','fusion'].includes(stage.id))
   const mlVersion = await mlVersionPromise
+  const pairedNav = await pairedNavPromise
+  if (verificationFailures.length) {
+    // Cached like any packet; one line per rebuild keeps the fixed state visible in Workers Logs.
+    console.warn('[pipeline/maturity] source verification failed', JSON.stringify({ requested_date: requestedDate, failures: verificationFailures }))
+  }
   return {
     l4_distribution: distributionStatus,
     strategy_route_bundle: strategyRouteBundle,
     active_ml_ensemble: mlVersion.value ?? { status: 'error', artifact_id: null, cohort_id: null, validation_end_date: null, knowledge_cutoff_date: null, promoted_at: null },
 
-    paired_nav_shadow: await pairedNavPromise,
+    paired_nav_shadow: pairedNav,
     schema_version: 'pipeline-decision-maturity-v2',
     requested_date: requestedDate,
     generated_at: new Date().toISOString(),
+    // readPairedNav catches its own learning-db errors and reports status 'unavailable'.
+    source_query_error_count: queryErrors.length + (pairedNav?.status === 'unavailable' ? 1 : 0),
+    source_verification_failures: verificationFailures,
     current_selection_signal_owner: servingState?.selection_signal_owner ?? 'allocator_opb_policy',
     current_expected_return_owner: servingState?.expected_return_owner ?? null,
     current_allocation_utility_owner: servingState?.allocation_utility_owner ?? 'risk_abstention',

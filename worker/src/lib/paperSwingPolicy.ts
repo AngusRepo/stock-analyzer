@@ -1,5 +1,6 @@
 /** Pure candidate policy. Activation requires the versioned account/runtime adapter. */
 import type { Or15Bar } from './or15VwapEntry'
+import { R33_ROSTER_ISOTONIC } from './paperStrategyMode'
 export const SWING_POLICY_VERSION = 'or15-5m-orl8-20-v1' as const
 export const SWING_LAST_ENTRY_MINUTE_FROM_OPEN = 260 // 13:20; final signal starts 13:15.
 const MIN = 60_000
@@ -42,8 +43,9 @@ function normalize(rows: SwingMinute[], label: 'start' | 'end', open: number, en
 }
 export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   const conditions: Record<string, boolean | null> = { plan: input.planReady && input.candidateAllowed, position: !input.boughtToday && !input.alreadyHeld, window: null, ma60: null, bars: null, or_touch: null, vwap: null, relative_strength: null, opening_limit: null, quote: null, buy_limit: null, chase: null }
+  let marketEvidence: Partial<SwingEntryDecision> = {}
   const wait = (reason: string, detail: Partial<SwingEntryDecision> = {}): SwingEntryDecision =>
-    ({ action:'defer', reason, policy:SWING_POLICY_VERSION, conditions, ...detail })
+    ({ action:'defer', reason, policy:SWING_POLICY_VERSION, conditions, ...marketEvidence, ...detail })
   const open = time(input.tradeDate,'09:00')
   if (!Number.isFinite(input.nowMs) || !Number.isFinite(open)) return wait('swing_invalid_time')
   if (!input.planReady || !input.candidateAllowed) return wait('swing_plan_not_authorized')
@@ -56,13 +58,23 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   if (signalStart > open+(SWING_LAST_ENTRY_MINUTE_FROM_OPEN-5)*MIN) return wait('swing_entry_window_closed')
   // One minute for live scheduling/quote arrival, never catch up a stale prior bar.
   if (input.nowMs-signalMs >= MIN) return wait('swing_waiting_next_bar',{signalMs})
-  const closes=[...input.benchmarkPriorCloses].sort((a,b)=>a.date.localeCompare(b.date)).slice(-60)
-  if (closes.length!==60 || new Set(closes.map(r=>r.date)).size!==60 || closes.some(r=>r.date>=input.tradeDate || !positive(r.close))
-    || closes.at(-1)?.date!==input.previousSession || !positive(input.benchmarkPreviousClose)
-    || Math.abs(closes.at(-1)!.close-input.benchmarkPreviousClose)>1e-8) return wait('swing_ma60_evidence_missing')
-  const ma60=closes.reduce((s,r)=>s+r.close,0)/60
-  conditions.ma60 = input.benchmarkPreviousClose>ma60
-  if (input.benchmarkPreviousClose<=ma60) return wait('swing_market_below_ma60',{ma60,benchmarkPreviousClose:input.benchmarkPreviousClose})
+  // R2b (Wei 10/24): the 0050 MA60 trend is evidence only. It is recorded on every assessment and
+  // never defers an entry; market-level entry restrictions belong to canonical market risk.
+  const sorted=input.benchmarkPriorCloses.filter(r=>typeof r?.date==='string').sort((a,b)=>a.date.localeCompare(b.date))
+  // Relative strength still needs yesterday's 0050 close: the latest daily row, dated exactly
+  // previousSession, once. A wrong previousSession would compare against another day's base.
+  const latest=sorted.at(-1)
+  const referenceOk=positive(input.benchmarkPreviousClose) && latest?.date===input.previousSession
+    && latest.date<input.tradeDate && sorted.filter(r=>r.date===input.previousSession).length===1
+    && Math.abs(latest.close-input.benchmarkPreviousClose)<=1e-8
+  const closes=sorted.slice(-60)
+  const ma60Complete=referenceOk && closes.length===60 && new Set(closes.map(r=>r.date)).size===60
+    && closes.every(r=>positive(r.close))
+  const ma60=ma60Complete ? closes.reduce((s,r)=>s+r.close,0)/60 : undefined
+  conditions.ma60 = ma60==null ? null : input.benchmarkPreviousClose>ma60
+  marketEvidence={ma60,benchmarkPreviousClose:input.benchmarkPreviousClose}
+  if (!positive(input.benchmarkPreviousClose)) return wait('swing_benchmark_previous_close_missing')
+  if (!referenceOk) return wait('swing_benchmark_reference_inconsistent')
   if (!positive(input.previousClose) || !positive(input.maxBuyPrice) || !positive(input.limitUp)) return wait('swing_price_contract_missing')
   let bars:Map<number,SwingMinute>, benchmark:Map<number,SwingMinute>
   try { bars=normalize(input.bars,input.label,open,signalMs); benchmark=normalize(input.benchmarkBars,input.label,open,signalMs) }
@@ -111,38 +123,81 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
 export type SwingPositionState = {
   policy: typeof SWING_POLICY_VERSION; entryDate: string; entryPrice: number; entryOrLow: number;
   lastEvaluatedCloseDate?: string;
+  /** R33: the plan signal date whose E-hat was last checked for the decay exit. */
+  decayCheckedSignalDate?: string;
   priceAdjustments?: {effectiveDate:string;factor:number}[];
-  pendingExit?: {reason:'swing_daily_orl'|'swing_20_sessions'|'swing_hard_stop_8';notBeforeMs:number};
+  pendingExit?: {reason:'swing_daily_orl'|'swing_20_sessions'|'swing_hard_stop_8'|'swing_ehat_decay';notBeforeMs:number};
+}
+/** Exit rules. The ORL rules are the pre-R33 swing exit; under R33 the decay exit replaces the
+ * ORL and the stop and holding limit come from trading:config.exit.swingHardStopPct (NEW-H1d owner)
+ * and trading:config.exit.swingMaxHoldSessions. */
+export type SwingExitRules = {decay:boolean;hardStopMultiplier:number;maxHoldSessions:number}
+export const ORL_SWING_EXIT: SwingExitRules = {decay:false,hardStopMultiplier:.92,maxHoldSessions:20}
+export const SWING_DECAY_EXIT_POLICY = 'r33-ehat-decay-stop-age-v1' as const
+type SwingExitConfig={l4Distribution?:{operating_mode?:unknown}|null;exit?:{swingHardStopPct?:unknown;swingMaxHoldSessions?:unknown}|null}
+export function swingExitRules(cfg:SwingExitConfig):SwingExitRules {
+  if(cfg.l4Distribution?.operating_mode!==R33_ROSTER_ISOTONIC) return ORL_SWING_EXIT
+  const error=swingExitConfigError(cfg.exit)
+  if(error) throw new Error('swing_exit_rules_invalid:'+error)
+  const exit=cfg.exit as {swingHardStopPct:number;swingMaxHoldSessions:number}
+  return {decay:true,hardStopMultiplier:1+exit.swingHardStopPct,maxHoldSessions:exit.swingMaxHoldSessions}
+}
+export function swingExitConfigError(exit:SwingExitConfig['exit']):string|null {
+  const stop=exit?.swingHardStopPct, age=exit?.swingMaxHoldSessions
+  if(typeof stop!=='number' || !(stop>-1 && stop<0)) return 'swingHardStopPct'
+  if(!Number.isSafeInteger(age) || (age as number)<1) return 'swingMaxHoldSessions'
+  return null
+}
+export type SwingDecayEvidence = {ehat:number} | {skip:string}
+/** E-hat of a held name from the R33 plan for one signal date; a missing value is a skip, never a zero. */
+export function swingDecayEvidence(plan:{signal_date?:unknown;r33_projection?:unknown;targets?:Record<string,any>},symbol:string,signalDate:string):SwingDecayEvidence {
+  if(plan.signal_date!==signalDate) return {skip:'ehat_plan_signal_date_mismatch'}
+  if(!Object.hasOwn(plan,'r33_projection')) return {skip:'ehat_plan_not_r33'}
+  const target=plan.targets?.[symbol]
+  if(!target) return {skip:'ehat_target_missing'}
+  if(typeof target.ehat_missing_reason==='string' && target.ehat_missing_reason) return {skip:target.ehat_missing_reason}
+  const value=target.expected_return_gross
+  if(typeof value!=='number' || !Number.isFinite(value)) return {skip:'ehat_value_missing'}
+  return {ehat:value}
+}
+/** E-hat <= 0 (no expected return before costs) exits at the next session's open. */
+export function applySwingDecay(state:SwingPositionState,evidence:SwingDecayEvidence,input:{signalDate:string;openMs:number}):SwingPositionState {
+  const checked={...state,decayCheckedSignalDate:input.signalDate}
+  if(state.pendingExit || !('ehat' in evidence) || evidence.ehat>0) return checked
+  return {...checked,pendingExit:{reason:'swing_ehat_decay',notBeforeMs:input.openMs}}
 }
 function sessionAge(state:SwingPositionState,date:string,calendar:string[]) {
   if (calendar.some((d,i)=>i>0&&d<=calendar[i-1]) || !calendar.includes(state.entryDate) || !calendar.includes(date))
     throw new Error('swing_trading_calendar_incomplete')
   return calendar.indexOf(date)-calendar.indexOf(state.entryDate)
 }
-export function closeSwingSession(state:SwingPositionState,input:{date:string;close:number;observedAtMs:number;nextSession:string;calendar:string[]}):SwingPositionState {
+export function closeSwingSession(state:SwingPositionState,input:{date:string;close:number;observedAtMs:number;nextSession:string;calendar:string[]},rules:SwingExitRules=ORL_SWING_EXIT):SwingPositionState {
   if (!positive(input.close) || !Number.isFinite(input.observedAtMs) || input.observedAtMs<time(input.date,'13:30') || input.nextSession<=input.date)
     throw new Error('swing_daily_close_not_final')
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_close_before_entry')
   if(state.pendingExit) return state
-  if(age>=20) return {...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:time(input.date,'13:24')}}
-  if(input.close<state.entryOrLow) return {...state,pendingExit:{reason:'swing_daily_orl',notBeforeMs:time(input.nextSession,'09:05')}}
+  if(age>=rules.maxHoldSessions) return {...state,pendingExit:{reason:'swing_20_sessions',notBeforeMs:time(input.date,'13:24')}}
+  if(!rules.decay && input.close<state.entryOrLow) return {...state,pendingExit:{reason:'swing_daily_orl',notBeforeMs:time(input.nextSession,'09:05')}}
   return state
 }
-export function assessSwingExit(state:SwingPositionState,input:{date:string;nowMs:number;price:number;calendar:string[]}) {
+const exitIntentKind=(reason:NonNullable<SwingPositionState['pendingExit']>['reason'])=>
+  reason==='swing_20_sessions' ? 'time_stop' as const : reason==='swing_ehat_decay' ? 'model_exit' as const : 'risk_stop' as const
+export function assessSwingExit(state:SwingPositionState,input:{date:string;nowMs:number;price:number;calendar:string[]},rules:SwingExitRules=ORL_SWING_EXIT) {
   if(state.policy!==SWING_POLICY_VERSION || !positive(state.entryPrice) || !positive(state.entryOrLow) || !positive(input.price))
     throw new Error('swing_position_invalid')
   // Hard protection never waits for calendar or daily-close evidence.
-  if(input.price<=state.entryPrice*.92) return {action:'full_sell' as const,reason:'swing_hard_stop_8',exitIntentKind:'risk_stop' as const}
+  if(input.price<=state.entryPrice*rules.hardStopMultiplier) return {action:'full_sell' as const,reason:'swing_hard_stop_8',exitIntentKind:'risk_stop' as const}
   // Scheduled expiry never submits during the closing auction. Keep its intent for the next session.
   const expiryWindow=input.nowMs>=time(input.date,'09:05') && input.nowMs<time(input.date,'13:25')
   if(state.pendingExit?.reason==='swing_20_sessions' && !expiryWindow)
     return {action:'hold' as const,reason:'swing_expiry_outside_continuous_session'}
   if(state.pendingExit && input.nowMs>=state.pendingExit.notBeforeMs) return {action:'full_sell' as const,
-    reason:state.pendingExit.reason,exitIntentKind:state.pendingExit.reason==='swing_20_sessions' ? 'time_stop' as const : 'risk_stop' as const}
+    reason:state.pendingExit.reason,exitIntentKind:exitIntentKind(state.pendingExit.reason)}
   if (!Number.isFinite(input.nowMs)) throw new Error('swing_exit_clock_invalid')
   const age=sessionAge(state,input.date,input.calendar)
   if(age<0) throw new Error('swing_exit_before_entry')
-  if(age>=20 && expiryWindow && (age>20 || input.nowMs>=time(input.date,'13:24'))) return {action:'full_sell' as const,reason:'swing_20_sessions',exitIntentKind:'time_stop' as const}
+  const max=rules.maxHoldSessions
+  if(age>=max && expiryWindow && (age>max || input.nowMs>=time(input.date,'13:24'))) return {action:'full_sell' as const,reason:'swing_20_sessions',exitIntentKind:'time_stop' as const}
   return {action:'hold' as const,reason:'swing_hold'}
 }

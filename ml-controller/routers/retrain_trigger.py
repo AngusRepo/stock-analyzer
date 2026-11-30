@@ -223,6 +223,21 @@ def _verified_prep_only_receipt(bucket: object, prefix: str, run_date: str, *,
         raise ValueError("prep_only_feature_names_missing")
     return receipt
 
+
+_PREP_RECEIPT_REJECTIONS = (
+    "prep_only_sealed_receipt_invalid", "prep_only_sealed_inventory_missing",
+    "prep_only_sealed_batch_inventory_invalid", "prep_only_sealed_checksum_mismatch",
+    "prep_only_feature_names_missing",
+)
+
+
+def _rejection(exc: Exception, run_id: str, reason: str, known: tuple[str, ...] = ()) -> str:
+    """Response code for a caught exception: its reason code when listed in `known`, else `reason`.
+    The exception text goes only to the log (CodeQL py/stack-trace-exposure)."""
+    logger.warning("[retrain/universal] %s run_id=%s: %s: %s", reason, run_id, type(exc).__name__, exc)
+    code = str(exc).split(":", 1)[0]
+    return next((name for name in known if name == code), reason)
+
 def _exact_dataset_snapshot_rejection(
     *,
     require_exact: bool,
@@ -1010,8 +1025,20 @@ def _load_training_maps_from_snapshot(
         read_component("shareholding") if component_uris.get("shareholding") else []
     )
 
+    # A session without an observed close is absent, not a bar (same rule as
+    # payload_builder._bulk_load_prices); keeping it crashes float(close) downstream.
+    dropped_null_close = 0
+
+    def observed_prices_rows():
+        nonlocal dropped_null_close
+        for r in prices_rows:
+            if r.get("close") is None:
+                dropped_null_close += 1
+                continue
+            yield r
+
     prices_map = _group_rows_by_key(
-        prices_rows,
+        observed_prices_rows(),
         key="stock_id",
         allowed=stock_id_set,
         limit=prices_lookback,
@@ -1026,6 +1053,8 @@ def _load_training_maps_from_snapshot(
             "avg_price": r.get("avg_price"),
         },
     )
+    if dropped_null_close:
+        logger.warning("[retrain/universal] dropped %d snapshot price rows with NULL close", dropped_null_close)
     indicators_map = _group_rows_by_key(
         indicators_rows,
         key="stock_id",
@@ -1452,7 +1481,8 @@ async def trigger_universal_retrain(
         try:
             pit_variants = variant_specs(prep_output_gcs_prefix, req.pit_variant_versions)
         except ValueError as exc:
-            return {"status":"rejected", "error":str(exc)}
+            return {"status":"rejected", "error":_rejection(exc, run_id, "pit_variant_specs_invalid", ("pit_variant_version_unknown",)),
+                    "run_id":run_id}
     if req.pit_certification is not None and not req.prebuilt_prep_gcs_prefix:
         # Only an OOF full-fit from a verified prebuilt prep can carry a PIT receipt.
         return {"status":"rejected", "error":"pit_certification_requires_prebuilt_prep"}
@@ -1481,8 +1511,9 @@ async def trigger_universal_retrain(
         except (ValueError, json.JSONDecodeError) as exc:
             return {
                 "status": "rejected",
-                "error": str(exc),
+                "error": _rejection(exc, run_id, "prep_only_sealed_receipt_unreadable", _PREP_RECEIPT_REJECTIONS),
                 "output_gcs_prefix": prep_output_gcs_prefix,
+                "run_id": run_id,
             }
         if sealed is not None:
             if not sealed.get("global_capture"):
@@ -1504,6 +1535,12 @@ async def trigger_universal_retrain(
                 "status": "idempotent_ready",
                 "receipt_path": f"{prep_output_gcs_prefix}/prep/immutable_receipt.json",
             }
+    if req.prep_only and req.inference_only:
+        # Telemetry only: no sealed receipt, so this call builds the inference batches; that
+        # time belongs to the feature-batch stage card. A resumed input-event run never reaches
+        # the report in produce_inference_snapshot, and the consuming run returns above.
+        from services.pipeline_progress import report
+        await report('feature_preparation')
     # R33 training prep: per-field latest sealed auxiliary captures and a 252-session feature warmup.
     r33_prep = req.prep_only and not req.inference_only and req.model_profile_schema_version == R33_PROFILE
     if req.prep_only:
@@ -1514,8 +1551,8 @@ async def trigger_universal_retrain(
                 sequence_gcs_prefix=req.sequence_gcs_prefix, run_date=run_date, inference_only=req.inference_only,
                 **({"per_field_auxiliary": True, "require_aligned_history": True} if r33_prep else {}))
         except Exception as exc:
-            return {"status": "rejected", "error": "prep_source_inventory_unreadable",
-                    "detail": str(exc), "run_id": run_id}
+            return {"status": "rejected", "error": _rejection(exc, run_id, "prep_source_inventory_unreadable"),
+                    "run_id": run_id}
         if inventory["status"] != "inventory_ready":
             return {"status": "rejected", "error": "prep_source_inventory_incomplete",
                     "detail": json.dumps(inventory["issues"], sort_keys=True),
@@ -1595,8 +1632,7 @@ async def trigger_universal_retrain(
             )
             return {
                 "status": "rejected",
-                "error": "prebuilt_oof_full_fit_validation_or_dispatch_failed",
-                "detail": f"{type(exc).__name__}: {exc}",
+                "error": _rejection(exc, run_id, "prebuilt_oof_full_fit_validation_or_dispatch_failed"),
                 "run_id": run_id,
                 "lock_key": lock_key,
             }
@@ -1724,7 +1760,7 @@ async def trigger_universal_retrain(
             _upsert_retrain_status(run_id, status="prep_failed",
                 summary={"reason": "roster_sidecar_rejected", "error": str(exc)},
                 downstream_notes="aborted_before_batch_prep")
-            return {"status": "rejected", "error": "roster_sidecar_rejected", "detail": str(exc), "run_id": run_id}
+            return {"status": "rejected", "error": _rejection(exc, run_id, "roster_sidecar_rejected"), "run_id": run_id}
         stock_rows = [*stock_rows, *sidecar_rows]
         stock_ids = [r["id"] for r in stock_rows]
         symbols = [r["symbol"] for r in stock_rows]
@@ -1776,7 +1812,7 @@ async def trigger_universal_retrain(
             _upsert_retrain_status(run_id, status="prep_failed",
                 summary={"reason":"root_price_capture_rejected", "error":str(exc)},
                 downstream_notes="aborted_before_batch_prep")
-            return {"status":"rejected", "error":"root_price_capture_rejected", "detail":str(exc), "run_id":run_id}
+            return {"status":"rejected", "error":_rejection(exc, run_id, "root_price_capture_rejected"), "run_id":run_id}
         dataset_snapshot_info = {**(dataset_snapshot_info or {}), "price_capture":price_capture, "institutional_capture":institutional_capture, "market_cap_capture":market_cap_capture, "auxiliary_capture":auxiliary_capture, "long_source_capture":long_source_capture, "global_capture":global_capture}
 
     snapshot_components = set((dataset_snapshot_info or {}).get("components") or [])
@@ -1925,13 +1961,15 @@ async def trigger_universal_retrain(
         sym_to_sector[r["symbol"]] = r["tag"]
 
     # ?? 5. Build pooled payloads ????????????????????????????????????????????
+    # ROSTER-PREP-60: the same minimum the prep and the screener read (schemas/, one owner).
+    from services.price_history_contract import MIN_PRICE_ROWS
     per_stock_payloads = []
     skipped = []
     for row in stock_rows:
         sid, sym = row["id"], row["symbol"]
         px = prices_map.get(sid, [])
-        if len(px) < 60:
-            skipped.append(f"{sym}(prices={len(px)}<60)")
+        if len(px) < MIN_PRICE_ROWS:
+            skipped.append(f"{sym}(prices={len(px)}<{MIN_PRICE_ROWS})")
             continue
         sector_tag = sym_to_sector.get(sym, "")
         # market_env: lightweight per-stock (no history, no per_stock_ts)

@@ -96,7 +96,9 @@ const OR15_REASONS: Record<string, string> = {
   swing_waiting_next_bar: '等待下一根完整 5 分 K；本分鐘不在送單窗口',
   swing_next_bar_submission_missed: '已超過下一根 K 的送單窗口，等下一個完整 5 分訊號',
   swing_ma60_evidence_missing: '0050 昨收或前 60 個交易日資料不完整',
-  swing_market_below_ma60: '0050 昨收未高於 60 日均線，今日不建新倉',
+  swing_market_below_ma60: '0050 昨收未高於 60 日均線（舊紀錄；R2b 起僅記錄，不擋單）',
+  swing_benchmark_previous_close_missing: '缺 0050 昨收，尚不能比較相對強度',
+  swing_benchmark_reference_inconsistent: '0050 昨收日期與前一交易日不一致，尚不能比較相對強度',
   swing_price_contract_missing: '昨收、漲停價或追價上限缺資料',
   swing_minutes_missing: '等待 09:00 至訊號收盤的一分鐘 K 棒補齊',
   swing_benchmark_timestamp_missing: '等待同一時刻的 0050 K 棒，尚不能比較相對強度',
@@ -138,6 +140,11 @@ const OR15_REASONS: Record<string, string> = {
   or15_vwap_breakout: '開盤區間突破且站上 VWAP，等待即時報價與風控確認',
 }
 
+/** 已知的進場原因代碼 → 中文；不認得回傳 null（呼叫端決定 fallback，代碼只放 tooltip）。 */
+export function knownOr15Reason(reason: unknown): string | null {
+  return typeof reason === 'string' && Object.prototype.hasOwnProperty.call(OR15_REASONS, reason) ? OR15_REASONS[reason] : null
+}
+
 export function describeOr15Reason(reason: string): string {
   return OR15_REASONS[reason] ?? reason.replace(/^or15_/, '').replace(/_/g, ' ')
 }
@@ -158,7 +165,7 @@ export function buildPendingBuyTradeView(item: PendingBuyTradeInput): PendingBuy
     missing_executable_l1: '缺少可成交一檔報價',
     l5_depth_incomplete: '五檔深度不足',
   }
-  const l5Reasons = (preview?.allocator?.l5_reasons ?? []).map((reason) => l5ReasonLabels[reason] ?? reason)
+  const l5Reasons = (preview?.allocator?.l5_reasons ?? []).map((reason) => l5ReasonLabels[reason] ?? '其他五檔檢查未通過')
   const availableCash = nonnegative(preview?.allocator?.available_cash)
   const allocatorAction = preview?.allocator?.action
   const sizingPrice = s12Price ?? referencePrice

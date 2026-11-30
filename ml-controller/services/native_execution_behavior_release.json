@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:ef3dab2509d6e66f1ee441ee2ac11e0c7ff7d6152fead63fe0d76bc0c3a7dfde",
+  "execution_owner_version": "native-paper-v1:2d9ad9a6acb4e029b48912c51d2cdc2734399d6a1359aee351465e800b987151",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-11-12 20:38 TW in M1-c: 「今晚全上 (Recommended)」 - go for tonight's release from main, release id ldb-20261112: #168 (with re-pin) merge, admission, build, rollout (writes the new paper runtime grant to KV), verify, all with --publish; Worker deployed too",
+  "authorization": "Wei 2026-11-25 AskUserQuestion: 併入 #278，只做一次 re-pin（建議）; 開始第二輪 merge（建議）; OR15: commit＋PR＋上今晚的車（建議）",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:ldb-20261112"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:entry-20261125"
 }

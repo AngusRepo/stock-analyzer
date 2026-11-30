@@ -14,28 +14,39 @@ type Identity = {
 }
 type Receipt = {
   schema: 'post-verify-task-receipt-v1'; identity: Identity; task: string; predecessor: string
-  claim: string; leaseOwner: string; retrySafe?: boolean; result?: PostVerifyTaskResult; checksum?: string
+  claim: string; leaseOwner: string; retrySafe?: boolean; independentEffect?: boolean; result?: PostVerifyTaskResult; checksum?: string
 }
 type Row = { state: string; receipt_json: string }
 /** Idempotent post-verify producers: a closed claim may simply run again (the chain passes retrySafe from this).
  * The strategy-evidence pair qualifies because the metric snapshot publishes receipt and rows in one batch and a
  * rerun returns the published receipt, while calibration rows are keyed by the artifact checksum and the head
  * upsert is monotonic by cutoff (EC-F: a dead producer on 11/2 otherwise needed manual reconciliation).
+ * model-ic-rolling qualifies because /model_pool/compute_weekly_ic only reads predictions and its one write is
+ * update_live_gate_from_ic's UPDATE of the selected registry rows by artifact_id (no history append since 8/27;
+ * the Worker sends append_history:false). A Worker abort at the 120 s fetch limit while the controller still
+ * returned 200 (11/16) otherwise left an UNCERTAIN receipt that blocked every later claim of the date.
  * The list also releases RUNNING claims left by earlier revisions, so add a task only if every revision that could
  * have left such a claim was idempotent, or reconcile those claims first. */
 export const POST_VERIFY_RETRY_SAFE_TASKS: readonly string[] = ['price-horizon-projection', 'strategy-multi-horizon-outcomes',
-  'strategy-evidence-current', 'strategy-evidence-metric-backfill', 'linucb-reward-ledger']
+  'strategy-evidence-current', 'strategy-evidence-metric-backfill', 'linucb-reward-ledger', 'model-ic-rolling']
 const PREFIX = 'post_verify_task_v1:'
 const RUNNING = PREFIX + 'running'
 const SUCCESS = PREFIX + 'success'
 const ERROR = PREFIX + 'error'
 const UNCERTAIN = PREFIX + 'uncertain'
+/** D1-OVL-C: a later hop of one continuation trusts a SUCCESS receipt settled this recently. Every hop restarts the
+ * chain from the top, so without this each hop re-ran the full readback of every earlier receipt (the outcomes proof
+ * alone is three 120-day GROUP BYs). Hop 0 of every dispatch, redispatch and late-producer wake still verifies. */
+export const POST_VERIFY_FRESH_RECEIPT_SECONDS = 900
 
 /** The ERROR receipt that closes a running claim whose stage lease expired (also used by the operator reconcile). */
 export async function closeExpiredPostVerifyReceipt(receiptJson: string): Promise<{ task: string; leaseOwner: string; receiptJson: string }> {
   const stale = JSON.parse(receiptJson) as Receipt
+  // An independent effect replays this ERROR without rerunning, so it must stay optional (its only critical task,
+  // linucb-reward-ledger, is retry-safe and runs again instead).
   const closed: Receipt = { ...stale, result: { task: stale.task, status: 'error',
-    summary: `post_verify_checkpoint_lease_expired_reclaimed:${stale.task}:lease_owner=${stale.leaseOwner}` } }
+    summary: `post_verify_checkpoint_lease_expired_reclaimed:${stale.task}:lease_owner=${stale.leaseOwner}`,
+    ...(stale.independentEffect === true ? { critical: false } : {}) } }
   closed.checksum = await digest(closed)
   return { task: stale.task, leaseOwner: stale.leaseOwner, receiptJson: JSON.stringify(closed) }
 }
@@ -115,6 +126,8 @@ function scopedEnvironment(env: Bindings, assertActive: () => Promise<void>): Bi
 export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
   businessDate: string; canonicalRunId: string; leaseOwner: string; productionEligible: boolean
   assertStageLease: (boundary?: string) => Promise<void>
+  /** The continuation hop of this invocation (0 for a dispatch). */
+  hop?: number
 }) {
   const sourceSha = String(env.CF_VERSION_METADATA?.tag ?? '')
   const versionId = String(env.CF_VERSION_METADATA?.id ?? '')
@@ -150,7 +163,8 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
   // A running receipt belongs to the stage lease that claimed it. Once that
   // lease is no longer live, its producer can no longer write through the
   // scoped environment, so an idempotent claim closes as ERROR and may run
-  // again. Elapsed time alone never reclaims; other claims keep blocking.
+  // again, and an independent-effect claim closes as an ERROR that is never
+  // rerun. Elapsed time alone never reclaims; other claims keep blocking.
   const reclaimExpiredLeases = async (task: string, retrySafe: boolean) => {
     const rows = await db.prepare('SELECT receipt_key,receipt_json FROM post_verify_task_receipts_v1 WHERE business_date=? AND state=?')
       .bind(input.businessDate, RUNNING).all<{ receipt_key: string; receipt_json: string }>()
@@ -164,7 +178,10 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
       // flagged one from any task (NEW-1030-22: a dead outcomes producer must not block projection; EC-F: the
       // 11/2 strategy-evidence-current claim was stored as retrySafe:false).
       const listedRetrySafe = POST_VERIFY_RETRY_SAFE_TASKS.includes(stale.task)
-      if (stale.retrySafe !== true && !listedRetrySafe && !(retrySafe && stale.task === task)) {
+      // An independent-effect claim (LIVE-AUTH-B) has no dependent task, so closing it unblocks the date; the ERROR
+      // receipt is a settled optional error that the non-retry-safe path returns without running the producer again.
+      if (stale.retrySafe !== true && !listedRetrySafe && stale.independentEffect !== true
+          && !(retrySafe && stale.task === task)) {
         requiresReconciliation.push(stale.task)
         continue
       }
@@ -179,13 +196,17 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
     }
     return { reclaimed, requiresReconciliation }
   }
-  return {
+  const checkpoints = {
     async run(task: string, fn: (scoped: Bindings) => Promise<PostVerifyTaskResult>, options: {
       timeoutMs?: number; retrySafe?: boolean; critical?: boolean; verifyResult?: (result: PostVerifyTaskResult) => Promise<boolean>
+      /** No later task depends on this producer's effect: an unknown remote outcome settles as a never-rerun ERROR
+       * instead of an UNCERTAIN receipt that blocks every later claim of the date (LIVE-AUTH-B). */
+      independentEffect?: boolean
     } = {}): Promise<PostVerifyTaskResult> {
       await assertAuthority()
       const key = PREFIX + await digest({ identity, task, predecessor })
-      const old = await db.prepare('SELECT state,receipt_json FROM post_verify_task_receipts_v1 WHERE receipt_key=?').bind(key).first<Row>()
+      const old = await db.prepare(`SELECT state,receipt_json,CAST((julianday('now')-julianday(updated_at))*86400 AS INTEGER) AS age_seconds
+        FROM post_verify_task_receipts_v1 WHERE receipt_key=?`).bind(key).first<Row & { age_seconds: number | null }>()
       if (old && [SUCCESS, ERROR].includes(old.state)) {
         const receipt = JSON.parse(old.receipt_json) as Receipt
         if (JSON.stringify(receipt.identity) !== JSON.stringify(identity) || receipt.task !== task
@@ -193,7 +214,9 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
             || receipt.checksum !== await digest({ ...receipt, checksum: undefined })) {
           throw new Error(`post_verify_checkpoint_corrupt:${task}`)
         }
-        const verified = old.state !== SUCCESS || !options.verifyResult || await options.verifyResult(receipt.result)
+        const fresh = (input.hop ?? 0) > 0 && typeof old.age_seconds === 'number'
+          && old.age_seconds >= 0 && old.age_seconds < POST_VERIFY_FRESH_RECEIPT_SECONDS
+        const verified = old.state !== SUCCESS || !options.verifyResult || fresh || await options.verifyResult(receipt.result)
         if (!verified) {
           if (!options.retrySafe) {
             if(options.critical===false){
@@ -220,7 +243,8 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
         }
       }
       const receipt: Receipt = { schema: 'post-verify-task-receipt-v1', identity, task, predecessor,
-        claim: crypto.randomUUID(), leaseOwner: input.leaseOwner, retrySafe: options.retrySafe === true }
+        claim: crypto.randomUUID(), leaseOwner: input.leaseOwner, retrySafe: options.retrySafe === true,
+        ...(options.independentEffect === true ? { independentEffect: true } : {}) }
       const serialized = JSON.stringify(receipt)
       const claimOnce = () => db.prepare(`INSERT INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json)
         SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM pipeline_stage_runs
@@ -239,6 +263,8 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
       if (!claim) {
         const blocked = await reclaimExpiredLeases(task, options.retrySafe === true)
         if (blocked.reclaimed) claim = await claimOnce()
+        // This task's own independent-effect claim may be the one just closed: the lookup now settles on that ERROR.
+        if (!claim && blocked.reclaimed && options.independentEffect === true) return checkpoints.run(task, fn, options)
         if (!claim) throw new Error(`post_verify_checkpoint_unsettled_side_effect:${task}`
           + (blocked.requiresReconciliation.length ? `:expired_lease_requires_reconciliation:${blocked.requiresReconciliation.join(',')}` : ''))
       }
@@ -271,7 +297,7 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
           completed.checksum = await digest(completed)
           encoded = JSON.stringify(completed)
           if (new TextEncoder().encode(encoded).length > 32_768) throw new Error(`post_verify_checkpoint_receipt_too_large:${task}`)
-          const uncertain = result.status === 'error' && options.retrySafe !== true
+          const uncertain = result.status === 'error' && options.retrySafe !== true && options.independentEffect !== true
             && /timeout|timed out|abort|network|fetch failed|HTTP\s*5\d\d|socket|connection|unacknowledged/i.test(result.summary)
           state = result.status === 'error' ? uncertain ? UNCERTAIN : ERROR : SUCCESS
         } catch (error) {
@@ -332,4 +358,5 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
       }
     },
   }
+  return checkpoints
 }

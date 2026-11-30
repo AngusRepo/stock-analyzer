@@ -1,9 +1,10 @@
-import { recentMarketRowsScan } from './retentionMarketScan'
+import { recentMarketRowsArchiveDateBound, recentMarketRowsArchiveScan, recentMarketRowsScan } from './retentionMarketScan'
 import { recentMarketRows, fundamentalAnchorEligibility, EXECUTION_EVENT_ELIGIBILITY, EXECUTION_LEG_ELIGIBILITY, EXECUTION_INTENT_ELIGIBILITY } from './retentionSourceProtection'
 import type { Bindings } from '../types'
 import type { RetentionClass } from './evidenceArtifactContract'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain, type DataDomain } from './dataDomainRegistry'
+import { optionalLegacyDatabase, requireLegacyDatabase } from './legacyDatabase'
 import {
   beginRetentionRun,
   checkpointRetentionItem,
@@ -26,6 +27,10 @@ export const RETENTION_ARCHIVE_ONLY_POLICY_IDS = [
 export type RetentionArchiveOnlyPolicyId = typeof RETENTION_ARCHIVE_ONLY_POLICY_IDS[number]
 export type ArchiveSourceDomain = DataDomain | 'legacy'
 
+/** Query value that runs the one-time archive of the frozen legacy source to cycle_complete. */
+export const LEGACY_FINAL_ARCHIVE_CONFIRM_PHRASE = 'ARCHIVE-FROZEN-LEGACY-TO-CYCLE-COMPLETE'
+const LEGACY_FINAL_ARCHIVE_CUTOFF = '9999-12-31'
+
 export type RetentionArchiveSource = {
   datasetId: string
   sourceDomain: ArchiveSourceDomain
@@ -35,6 +40,11 @@ export type RetentionArchiveSource = {
   keyExpression: string
   eligibilitySql: string
   scanEligibilitySql?: string
+  /**
+   * Archive-only page predicate: `eligibilitySql` over date < min(cutoff,
+   * `dateBoundSql`) must select exactly the rows of the source eligibilitySql.
+   */
+  archiveScan?: { eligibilitySql: string; dateBoundSql: string }
   deleteTable?: string
   deleteKeyColumn?: string
 }
@@ -91,6 +101,10 @@ function marketSource(table: string, key: string): RetentionArchiveSource {
   return {
     ...tableSource('market', table, 'date', recentMarketRows(table, key)),
     scanEligibilitySql: recentMarketRowsScan(table, key),
+    archiveScan: {
+      eligibilitySql: recentMarketRowsArchiveScan(table, key),
+      dateBoundSql: recentMarketRowsArchiveDateBound(table, key),
+    },
   }
 }
 
@@ -126,6 +140,8 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       archiveOnlyTableSource('learning', 's12_structure_snapshots', 'trade_date'),
       archiveOnlyTableSource('learning', 'dataset_snapshots', 'business_date'),
       archiveOnlyTableSource('learning', 'selection_reference_snapshots_v1', 'signal_date'),
+      // Archive-only: deleting cells would leave strategy_label_matrix_runs_v4.summary_* overcounted;
+      // a delete path must clear summary_version for the touched runs (strategyLabelMatrixWriters.test.ts).
       archiveOnlyTableSource('learning', 'strategy_label_matrix_v4', 'signal_date'),
       archiveOnlyTableSource('learning', 'canonical_selection_labels_v4', 'signal_date'),
       archiveOnlyTableSource('learning', 'canonical_selection_outcomes_v1', 'signal_date'),
@@ -144,7 +160,10 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
         selectSql: 'i.*',
         dateExpression: 'i.date',
         keyExpression: 'i.rowid',
-        eligibilitySql: `NOT EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.run_id=i.run_id)
+        // canonical_run_heads has no run_id index; a correlated NOT EXISTS
+        // re-scans it for every item. NOT IN builds the head set once (both
+        // run_id columns are NOT NULL, so the result is the same).
+        eligibilitySql: `i.run_id NOT IN (SELECT h.run_id FROM canonical_run_heads h)
           AND i.run_id <> COALESCE((
             SELECT latest.run_id FROM screener_funnel_runs latest
              WHERE latest.date=i.date AND latest.status='success'
@@ -257,7 +276,9 @@ function cleanPart(value: unknown): string {
 }
 
 function sourceDatabase(env: Bindings, domain: ArchiveSourceDomain): D1Database {
-  return domain === 'legacy' ? env.DB : databaseForDataDomain(env, domain)
+  return domain === 'legacy'
+    ? requireLegacyDatabase(env, 'retention_archive_legacy_source')
+    : databaseForDataDomain(env, domain)
 }
 
 export function retentionSourceDatabase(
@@ -267,12 +288,31 @@ export function retentionSourceDatabase(
   return sourceDatabase(env, domain)
 }
 
+type ArchiveCursor = { cursor_date: string | null; cursor_key: string | null }
+
+function hasCursor(cursor: ArchiveCursor | null): cursor is { cursor_date: string; cursor_key: string } {
+  return Boolean(cursor?.cursor_date) && cursor?.cursor_key != null
+}
+
+// Legacy cursors may sit on substr(date) archive dates. The raw date is never
+// below its own 10-character prefix, so `raw >= cursor_date` is implied by the
+// cursor and lets the date index start at the cursor instead of the table head.
+// Market sources archive on their raw YYYY-MM-DD date column, so the same bound
+// is implied there too; without it every market page walked its date index
+// from the oldest row (7d to 2026-11-24: chip_data 4.19M rows per page).
+function boundsLegacyCursor(source: RetentionArchiveSource, cursor: ArchiveCursor | null): boolean {
+  return (source.sourceDomain === 'legacy' || source.archiveScan != null) && hasCursor(cursor)
+}
+
 export function buildRetentionArchiveOnlyQuery(
   source: RetentionArchiveSource,
-  cursor: { cursor_date: string | null; cursor_key: string | null } | null,
+  cursor: ArchiveCursor | null,
 ): string {
-  const cursorPredicate = cursor?.cursor_date && cursor.cursor_key != null
+  const cursorPredicate = hasCursor(cursor)
     ? 'AND (__archive_date, __cursor_key) > (?, ?)'
+    : ''
+  const legacyCursorBound = boundsLegacyCursor(source, cursor)
+    ? `AND ${source.dateExpression} >= ?`
     : ''
   // These source columns contain canonical YYYY-MM-DD business dates. Keep
   // their date index usable for both the cutoff and the acknowledged cursor.
@@ -289,6 +329,8 @@ export function buildRetentionArchiveOnlyQuery(
   }
   const archiveDate = indexedDates[source.datasetId] === source.dateExpression
     ? source.dateExpression : `substr(${source.dateExpression}, 1, 10)`
+  // One upper bound, so the date index range ends at the tighter of the two.
+  const upperBound = source.archiveScan ? `min(?, ${source.archiveScan.dateBoundSql})` : '?'
   return `
     SELECT * FROM (
       SELECT ${source.keyExpression} AS __cursor_key,
@@ -296,14 +338,27 @@ export function buildRetentionArchiveOnlyQuery(
              ${source.selectSql}
         FROM ${source.fromSql}
        WHERE ${source.dateExpression} IS NOT NULL
-         AND ${source.dateExpression} < ?
-         AND (${source.scanEligibilitySql ?? source.eligibilitySql})
+         AND ${source.dateExpression} < ${upperBound}
+         ${legacyCursorBound}
+         AND (${source.archiveScan?.eligibilitySql ?? source.scanEligibilitySql ?? source.eligibilitySql})
     ) archive_rows
    WHERE __archive_date IS NOT NULL
      ${cursorPredicate}
    ORDER BY __archive_date ASC, __cursor_key ASC
    LIMIT ?
   `
+}
+
+export function retentionArchiveOnlyBinds(
+  source: RetentionArchiveSource,
+  cutoffDate: string,
+  cursor: ArchiveCursor | null,
+  limit: number,
+): unknown[] {
+  if (!hasCursor(cursor)) return [cutoffDate, limit]
+  return boundsLegacyCursor(source, cursor)
+    ? [cutoffDate, cursor.cursor_date, cursor.cursor_date, cursor.cursor_key, limit]
+    : [cutoffDate, cursor.cursor_date, cursor.cursor_key, limit]
 }
 
 export function isRetryableRetentionArchiveD1Error(error: unknown): boolean {
@@ -316,16 +371,13 @@ async function loadRows(
   source: RetentionArchiveSource,
   cutoffDate: string,
   limit: number,
-  cursor: { cursor_date: string | null; cursor_key: string | null } | null,
+  cursor: ArchiveCursor | null,
 ): Promise<Record<string, unknown>[]> {
-  const cursorBinds = cursor?.cursor_date && cursor.cursor_key != null
-    ? [cursor.cursor_date, cursor.cursor_key]
-    : []
   const maxAttempts = 4
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       const result = await db.prepare(buildRetentionArchiveOnlyQuery(source, cursor))
-        .bind(cutoffDate, ...cursorBinds, limit)
+        .bind(...retentionArchiveOnlyBinds(source, cutoffDate, cursor, limit))
         .all<Record<string, unknown>>()
       return result.results ?? []
     } catch (error) {
@@ -336,6 +388,37 @@ async function loadRows(
     }
   }
   return []
+}
+
+// The domains owning every legacy source table (screener funnel and run heads:
+// ops; pending buys and execution events: paper; the rest: learning).
+const LEGACY_SOURCE_DOMAINS = ['ops', 'paper', 'learning'] as const
+
+// Every legacy source domain is in writer cutover: the writer-epoch triggers
+// abort writes, so legacy rows and the eligibility computed from them are
+// frozen. A missing domain row or a failed read keeps the old cursor meaning.
+async function legacyWritersCutOver(db: D1Database): Promise<boolean> {
+  try {
+    const row = await db.prepare(`
+      SELECT COUNT(*) AS cutover
+        FROM data_domain_writer_epochs
+       WHERE domain IN (${LEGACY_SOURCE_DOMAINS.map(() => '?').join(', ')})
+         AND writer_state='cutover'
+    `).bind(...LEGACY_SOURCE_DOMAINS).first<{ cutover?: number }>()
+    return Number(row?.cutover ?? 0) === LEGACY_SOURCE_DOMAINS.length
+  } catch {
+    return false
+  }
+}
+
+// A page shorter than the limit has judged every row below the cutoff. On a
+// frozen source those verdicts are final, so park the cursor at the cutoff
+// (rowids are positive) and later runs read only rows that newly cross it.
+// Without this, a source with nothing left to archive re-reads its whole
+// ineligible history on every run.
+function frozenSourceWatermark(cursor: ArchiveCursor | null, cutoffDate: string): { cursor_date: string; cursor_key: string } {
+  if (hasCursor(cursor) && cursor.cursor_date >= cutoffDate) return cursor
+  return { cursor_date: cutoffDate, cursor_key: '0' }
 }
 
 type PolicyRow = {
@@ -385,6 +468,7 @@ async function runR2Policy(
   config: R2PolicyConfig,
   businessDate: string,
   limit: number,
+  legacyFinalArchive = false,
 ): Promise<ArchivePolicyResult> {
   if (!env.ARTIFACTS) throw new Error('retention_archive_r2_binding_missing')
   const runId = `retention-archive-only:${policyId}:${businessDate}:${Date.now().toString(36)}`
@@ -394,21 +478,64 @@ async function runR2Policy(
   let archivedBytes = 0
   let backlogRemaining = false
   const errors: string[] = []
+  let legacyFrozen: Promise<boolean> | null = null
   await beginRetentionRun(opsDb, { runId, policyId, businessDate })
 
   for (const configured of config.sources) {
-    const source = retentionSourceAtCutoff(configured, cutoffDate)
-    const cursor = await loadRetentionCursor(opsDb, policyId, source.datasetId)
+    const cursor = await loadRetentionCursor(opsDb, policyId, configured.datasetId)
+    let sourceCutoff = cutoffDate
+    let finalArchive = false
+    let frozen = false
     try {
-      const rows = await loadRows(sourceDatabase(env, source.sourceDomain), source, cutoffDate, limit, cursor)
+      if (configured.sourceDomain === 'legacy') {
+        // Read the cutover state before the rows: once cut over, no write can
+        // change a row this page judges.
+        const legacyDb = optionalLegacyDatabase(env)
+        frozen = legacyDb != null && await (legacyFrozen ??= legacyWritersCutOver(legacyDb))
+        // Legacy rows exist only in the legacy DB, so a skip never touches the
+        // cursor: deletion readiness requires every legacy dataset to reach
+        // cycle_complete, which only the one-time final archive sets. Once it
+        // has, the reset cursor would make any run rescan the table from its
+        // head, so cycle_complete is final on its own: a failed cutover read
+        // (frozen=false) must not reopen it. A rollback that reopens legacy
+        // writers re-arms the cursor by hand.
+        const finalComplete = cursor?.status === 'cycle_complete'
+        const reason = !legacyDb ? 'legacy_db_binding_retired'
+          : finalComplete ? 'legacy_final_archive_complete'
+          : legacyFinalArchive && !frozen ? 'legacy_final_archive_requires_frozen_source'
+          : null
+        if (reason === 'legacy_final_archive_requires_frozen_source') throw new Error(reason)
+        if (reason) {
+          await checkpointRetentionItem(opsDb, {
+            runId, policyId, datasetId: configured.datasetId, status: 'skipped', deletedRows: 0,
+            backlogRemaining: false, preserveCursor: true,
+            evidence: { archive_only: true, archive_store: 'r2', cutoff_date: cutoffDate, reason,
+              legacy_final_archive_complete: finalComplete },
+          })
+          continue
+        }
+        // The frozen source gets no new rows, so the final archive ignores the hot window.
+        finalArchive = legacyFinalArchive
+        if (finalArchive) sourceCutoff = LEGACY_FINAL_ARCHIVE_CUTOFF
+      }
+      const source = retentionSourceAtCutoff(configured, sourceCutoff)
+      const rows = await loadRows(sourceDatabase(env, source.sourceDomain), source, sourceCutoff, limit, cursor)
       scannedRows += rows.length
+      const watermark = frozen && !finalArchive && rows.length < limit
+        ? frozenSourceWatermark(cursor, cutoffDate)
+        : null
       if (!rows.length) {
         await checkpointRetentionItem(opsDb, {
           runId, policyId, datasetId: source.datasetId, status: 'skipped', deletedRows: 0,
-          cursorDate: cursor?.cursor_date ?? null,
-          cursorKey: cursor?.cursor_key ?? null,
+          cursorDate: watermark?.cursor_date ?? cursor?.cursor_date ?? null,
+          cursorKey: watermark?.cursor_key ?? cursor?.cursor_key ?? null,
           backlogRemaining: false,
-          evidence: { archive_only: true, archive_store: 'r2', cutoff_date: cutoffDate, reason: 'no_new_eligible_rows' },
+          cycleComplete: finalArchive,
+          evidence: {
+            archive_only: true, archive_store: 'r2', cutoff_date: sourceCutoff, reason: 'no_new_eligible_rows',
+            ...(watermark ? { frozen_source_watermark: true } : {}),
+            ...(finalArchive ? { legacy_final_archive: true } : {}),
+          },
         })
         continue
       }
@@ -433,7 +560,7 @@ async function runR2Policy(
           deleted_rows: 0,
           hot_retention_days: Number(policy.hot_retention_days),
           cold_retention_days: policy.cold_retention_days == null ? null : Number(policy.cold_retention_days),
-          cutoff_date: cutoffDate,
+          cutoff_date: sourceCutoff,
           coverage_start: first.__archive_date,
           coverage_end: last.__archive_date,
           rows,
@@ -456,27 +583,32 @@ async function runR2Policy(
         runId, policyId, datasetId: source.datasetId, status: 'success',
         scannedRows: rows.length, archivedRows: rows.length, deletedRows: 0,
         archivedBytes: artifact.byte_size,
-        cursorDate: String(last.__archive_date ?? '') || null,
-        cursorKey: String(last.__cursor_key ?? '') || null,
+        cursorDate: watermark?.cursor_date ?? (String(last.__archive_date ?? '') || null),
+        cursorKey: watermark?.cursor_key ?? (String(last.__cursor_key ?? '') || null),
         backlogRemaining: sourceBacklog,
+        cycleComplete: finalArchive && !sourceBacklog,
         evidence: {
           archive_only: true,
           archive_store: 'r2',
+          ...(watermark ? { frozen_source_watermark: true } : {}),
           artifact_id: artifact.artifact_id,
           r2_key: artifact.r2_key,
           checksum: artifact.checksum,
           checksum_verified_at: artifact.checksum_verified_at,
           deleted_rows: 0,
-          cutoff_date: cutoffDate,
+          cutoff_date: sourceCutoff,
+          ...(finalArchive ? { legacy_final_archive: true } : {}),
         },
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      errors.push(`${source.datasetId}:${message}`)
+      errors.push(`${configured.datasetId}:${message}`)
       backlogRemaining = true
       await checkpointRetentionItem(opsDb, {
-        runId, policyId, datasetId: source.datasetId, status: 'error', deletedRows: 0,
+        runId, policyId, datasetId: configured.datasetId, status: 'error', deletedRows: 0,
         cursorDate: cursor?.cursor_date ?? null, cursorKey: cursor?.cursor_key ?? null,
+        // A legacy dataset's cursor (and its cycle_complete) is the deletion-readiness evidence.
+        preserveCursor: configured.sourceDomain === 'legacy',
         backlogRemaining: true, error: message,
         evidence: { archive_only: true, archive_store: 'r2', deleted_rows: 0 },
       })
@@ -572,6 +704,8 @@ export async function runRetentionArchiveOnly(
     businessDate?: string | null
     policyIds?: readonly RetentionArchiveOnlyPolicyId[]
     limitPerDataset?: number
+    /** One-time archive of the frozen legacy source to cycle_complete (Wei go; see LEGACY_FINAL_ARCHIVE_CONFIRM_PHRASE). */
+    legacyFinalArchive?: boolean
   } = {},
 ) {
   const businessDate = normalizeBusinessDate(options.businessDate)
@@ -586,7 +720,7 @@ export async function runRetentionArchiveOnly(
     const policy = await loadPolicy(opsDb, policyId)
     const config = POLICY_CONFIGS[policyId]
     results.push(config.store === 'r2'
-      ? await runR2Policy(env, opsDb, policyId, policy, config, businessDate, limit)
+      ? await runR2Policy(env, opsDb, policyId, policy, config, businessDate, limit, options.legacyFinalArchive === true)
       : await runGcsPreflightPolicy(env, opsDb, policyId, policy, config, businessDate))
   }
   const failed = results.filter((result) => result.status === 'error')

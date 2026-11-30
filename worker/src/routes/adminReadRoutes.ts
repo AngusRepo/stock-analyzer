@@ -3,6 +3,7 @@ import { Hono } from 'hono'
 import { twToday } from '../lib/dateUtils'
 import { requireAdminOrServiceToken } from '../lib/auth'
 import { activeDataDomains, databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { verifiedDataDomainControlPlaneDatabase } from '../lib/legacyDatabase'
 import type { Bindings, Variables } from '../types'
 
 export const adminReadRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -41,8 +42,12 @@ adminReadRoutes.get('/api/scheduler/status', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const { getSchedulerStatus } = await import('../lib/schedulerStatus')
-  const status = await getSchedulerStatus(c.env)
+  const [{ getSchedulerStatus }, { obsRecentRead }] = await Promise.all([
+    import('../lib/schedulerStatus'),
+    import('../lib/obsRecentReads'),
+  ])
+  // Always read fresh; the result is kept so a /obs UI poll can reuse it for up to 30s.
+  const status = await obsRecentRead(`scheduler:${twToday()}`, () => getSchedulerStatus(c.env), { reuse: false })
   return c.json(status)
 })
 
@@ -50,8 +55,16 @@ adminReadRoutes.get('/api/admin/data-quality/status', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const { buildDataQualityReport } = await import('../lib/dataQualityMonitor')
-  return c.json(await buildDataQualityReport(c.env, { date: c.req.query('date') }))
+  const [{ buildDataQualityReport }, { obsRecentRead }] = await Promise.all([
+    import('../lib/dataQualityMonitor'),
+    import('../lib/obsRecentReads'),
+  ])
+  const date = c.req.query('date')
+  return c.json(await obsRecentRead(
+    `data_quality:${date ?? `expected:${twToday()}`}`,
+    () => buildDataQualityReport(c.env, { date }),
+    { reuse: c.req.query('cache') === 'ui' },
+  ))
 })
 
 adminReadRoutes.get('/api/admin/expected-return/serving-state', async (c) => {
@@ -161,9 +174,24 @@ adminReadRoutes.get('/api/admin/gate/predeploy', async (c) => {
   if (authError) return authError
 
   const { buildDeployGateReport } = await import('../lib/deployGate')
-  return c.json(await buildDeployGateReport(c.env, {
-    date: c.req.query('date'),
-    includeLiveController: c.req.query('live') === '1',
+  const date = c.req.query('date')
+  const includeLiveController = c.req.query('live') === '1'
+  // CD and release callers (p9_gate.ps1 sends live=1) never pass cache=ui, so their gate reads fresh.
+  if (c.req.query('cache') !== 'ui' || includeLiveController) {
+    return c.json(await buildDeployGateReport(c.env, { date, includeLiveController }))
+  }
+  const [{ obsRecentRead }, { getSchedulerStatus }, { buildDataQualityReport }] = await Promise.all([
+    import('../lib/obsRecentReads'),
+    import('../lib/schedulerStatus'),
+    import('../lib/dataQualityMonitor'),
+  ])
+  return c.json(await buildDeployGateReport(c.env, { date }, {
+    scheduler: obsRecentRead(`scheduler:${twToday()}`, () => getSchedulerStatus(c.env), { reuse: true }),
+    dataQuality: obsRecentRead(
+      `data_quality:${date ?? `expected:${twToday()}`}`,
+      () => buildDataQualityReport(c.env, { date }),
+      { reuse: true },
+    ),
   }))
 })
 
@@ -171,21 +199,12 @@ adminReadRoutes.get('/api/admin/observability/events', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const { buildLiveObservabilityEventReport, listObservabilityAuditEvents } = await import('../lib/observabilityEvents')
-  const date = c.req.query('date')
-  const report = await buildLiveObservabilityEventReport(c.env, {
-    date,
+  const { buildLiveObservabilityEventReport } = await import('../lib/observabilityEvents')
+  return c.json(await buildLiveObservabilityEventReport(c.env, {
+    date: c.req.query('date'),
     live: c.req.query('live') === '1',
-  })
-  const recent = await listObservabilityAuditEvents(c.env, {
-    date: date ?? report.date,
-    limit: 20,
-  }).catch(() => [])
-
-  return c.json({
-    ...report,
-    audit: { recent },
-  })
+    reuseRecent: c.req.query('cache') === 'ui',
+  }))
 })
 
 adminReadRoutes.get('/api/admin/observability/evidence-clocks', async (c) => {
@@ -912,7 +931,8 @@ adminReadRoutes.get('/api/admin/costs/today', async (c) => {
   if (authError) return authError
 
   const date = c.req.query('date') ?? twToday()
-  const { results } = await c.env.DB.prepare(
+  // cost_daily is the Ops view over cost_events (same owner as /costs/month).
+  const { results } = await databaseForDataDomain(c.env, 'ops').prepare(
     `SELECT source, provider, model, calls, tokens_in_total, tokens_out_total,
             compute_sec_total, est_usd_total
      FROM cost_daily WHERE date = ? ORDER BY est_usd_total DESC`
@@ -975,7 +995,7 @@ adminReadRoutes.get('/api/admin/data-domains/cutover-readiness', async (c) => {
   ])
   const opsDb = databaseForDataDomain(c.env, 'ops')
   const [latestEveningChain, capacityRows, archivePolicyResult, capacityHistory, backfillBaselines] = await Promise.all([
-    inspectLatestEveningChainClosure(c.env.KV, c.env.DB),
+    inspectLatestEveningChainClosure(c.env.KV, c.env),
     inspectStorageCapacityTelemetry(c.env),
     opsDb.prepare(
       `WITH ranked_runs AS (
@@ -1043,9 +1063,10 @@ adminReadRoutes.get('/api/admin/data-domains/cutover-readiness', async (c) => {
     parityNotBefore: latestEveningChain.timestamp,
     learningTargetDb: c.env.LEARNING_DB,
   }
-  const report = await inspectDataDomainCutoverReadiness(c.env.DB, requestedDomain, readinessContext)
+  const controlPlaneDb = await verifiedDataDomainControlPlaneDatabase(c.env)
+  const report = await inspectDataDomainCutoverReadiness(controlPlaneDb, requestedDomain, readinessContext)
   const closureReport = requestedDomain
-    ? await inspectDataDomainCutoverReadiness(c.env.DB, null, readinessContext)
+    ? await inspectDataDomainCutoverReadiness(controlPlaneDb, null, readinessContext)
     : report
   const activeDomains = [...activeDataDomains(c.env)].sort()
   const capacityForecasts = capacityRows.map((row) => {
@@ -1102,5 +1123,5 @@ adminReadRoutes.get('/api/admin/data-domains/backfill-retirement-readiness', asy
   const { inspectDataDomainBackfillRetirementReadiness } = await import(
     '../lib/dataDomainBackfillRetirementReadiness'
   )
-  return c.json(await inspectDataDomainBackfillRetirementReadiness(c.env.DB, c.env.KV, databaseForDataDomain(c.env, 'ops')))
+  return c.json(await inspectDataDomainBackfillRetirementReadiness(await verifiedDataDomainControlPlaneDatabase(c.env), c.env.KV, databaseForDataDomain(c.env, 'ops')))
 })

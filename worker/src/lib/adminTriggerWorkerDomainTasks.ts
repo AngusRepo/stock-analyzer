@@ -1,4 +1,5 @@
 import type { SchedulerCallbackContext, TaskHandler, TriggerDeps } from './adminTriggerTaskMap'
+import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { DATA_DOMAINS, databaseForDataDomain, databaseForTable, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import type { DataDomain } from './dataDomainRegistry'
 import { runVerifyV2 } from './controllerWorkflows'
@@ -17,6 +18,7 @@ import {
 import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogger'
 import { activeDataDomainShadowBackfillRunId } from './dataDomainShadowSession'
 import { runEodExitUnderIntradayLease } from './eodExitLease'
+import { verifiedDataDomainControlPlaneDatabase, requireLegacyShadowSource } from './legacyDatabase'
 
 const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
   '0 2 * * 1-5': 'rescore-10',
@@ -25,8 +27,10 @@ const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
   '30 4 * * 1-5': 'rescore-1230',
 }
 const RESCORE_CRONS = new Set(Object.keys(RESCORE_SLOT_TASK_BY_CRON))
+// debate-memory-retention is not here: a bounded indexed delete on paper needs no lease (it was skipped
+// behind audit-json 11 of 14 nights).
 const D1_HEAVY_MAINTENANCE_TASKS = new Set([
-  'debate-memory-retention', 'audit-json-retention', 'retention-archive-only', 'retention-hot-window-drain', 'artifact-reconcile',
+  'audit-json-retention', 'retention-archive-only', 'retention-hot-window-drain', 'artifact-reconcile',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration',
   'legacy-hot-data-retirement', 'd1-evidence-scrub', 'r2-retention-sweep',
   'orphan-reachability-gc', 'cleanup-dlq-replay', 'weekly-cleanup',
@@ -80,8 +84,8 @@ type WarmupSummary = {
 async function paperShadowSourceMutationProtected(env: any): Promise<boolean> {
   const [active, cutover] = await Promise.all([
     env.KV.get(PAPER_SHADOW_BACKFILL_ACTIVE_KEY),
-    // multi-d1-intentional-legacy-source: cutover authority is anchored in source DB.
-    env.DB.prepare('SELECT status FROM data_domain_cutovers WHERE domain=?')
+    // Cutover authority lives in the control plane (DATA_DOMAIN_CONTROL_PLANE).
+    (await verifiedDataDomainControlPlaneDatabase(env)).prepare('SELECT status FROM data_domain_cutovers WHERE domain=?')
       .bind('paper').first(),
   ])
   const cutoverStatus = String((cutover as { status?: string } | null)?.status ?? 'legacy')
@@ -368,7 +372,11 @@ export function buildAdminWorkerDomainTaskMap(
           (_env, date, options) => deps.runScreenerV2!(date, options),
           screenerRunDate,
         ),
-        runStrategyLearningRecoveryWatchdog(c.env, explicitDate),
+        // PV1105: after midnight explicitDate is the previous evening's root, whose learning run is only
+        // created next afternoon; only an operator date pins the learning watchdog, otherwise it scans its window.
+        // A blocked terminal run throws (it is reported red); keep the screener half of this tick's summary.
+        runStrategyLearningRecoveryWatchdog(c.env, c.req.query('date') || undefined)
+          .catch((error) => `error ${error instanceof Error ? error.message : String(error)}`),
       ])
       const compositeStatuses = [
         classifySchedulerSummary(screenerSummary),
@@ -428,7 +436,8 @@ export function buildAdminWorkerDomainTaskMap(
         return `strategy_learning_finalize date=${runDate} already_finalized_authority_changed run_id=${runState.canonical_run_id}`
       }
 
-      if (runState.status === 'error') {
+      const repairRetry = runState.status === 'error'
+      if (repairRetry) {
         if (c.req.query('retry_after_repair') !== '1') {
           throw new Error(`strategy_learning_terminal_requires_explicit_repair_retry:${runDate}`)
         }
@@ -517,7 +526,7 @@ export function buildAdminWorkerDomainTaskMap(
         if (productionAuthorityIntent && !currentBusinessDateRun) {
           throw new Error(`strategy_learning_production_authority_denied:${runDate}:${authorityReason}`)
         }
-        const chainDurationMs = await resolveEveningChainClosureDurationMs(c.env.DB, runDate)
+        const chainDurationMs = await resolveEveningChainClosureDurationMs(databaseForDataDomain(c.env, 'ops'), runDate)
         const {
           auditEveningChainEvidenceClosure,
           resolveExpectedMatureSignalDate,
@@ -525,11 +534,25 @@ export function buildAdminWorkerDomainTaskMap(
         } = await import('./eveningChainEvidenceClosure')
         const historicalPriorityDate = await resolveExpectedMatureSignalDate(c.env, runDate)
         const { drainMatureSelectionEvidence } = await import('./matureSelectionEvidenceRecovery')
-        await assertFinalizerLease('mature_recovery')
-        const matureRecovery = await drainMatureSelectionEvidence(c.env, runDate, {
-          maxRecoveryDates: 4,
-          maxBatches: 3,
+        // Same stage checkpoint as the queue finalizer: a retry of either path resumes at the failed stage.
+        // A retry after repair recomputes every stage, since cached results predate the repaired rows.
+        const { openStrategyLearningFinalizerCache } = await import('./strategyLearningFinalizerCache')
+        const finalizerCache = await openStrategyLearningFinalizerCache(c.env.KV, {
+          runDate, canonicalRunId: runState.canonical_run_id, policyMutationAllowed: currentBusinessDateRun,
+          fresh: repairRetry,
         })
+        await assertFinalizerLease('mature_recovery')
+        let matureRecovery: Awaited<ReturnType<typeof drainMatureSelectionEvidence>>
+        if (Object.prototype.hasOwnProperty.call(finalizerCache.stages, 'mature_recovery')) {
+          matureRecovery = finalizerCache.stages.mature_recovery as typeof matureRecovery
+        } else {
+          matureRecovery = await drainMatureSelectionEvidence(c.env, runDate, {
+            maxRecoveryDates: 4,
+            maxBatches: 3,
+          })
+          await assertFinalizerLease('mature_recovery')
+          await finalizerCache.persist('mature_recovery', matureRecovery)
+        }
         await assertFinalizerLease('mature_recovery')
         let closureSummary = ''
         const { decisionEvidence, historicalEvidence, labels, marginalEdge, routeBackfillEligibility, rewards, policy, productionPolicy }
@@ -538,7 +561,9 @@ export function buildAdminWorkerDomainTaskMap(
             persistPolicy: currentBusinessDateRun,
             historicalPriorityDate,
             identityDb: databaseForDataDomain(c.env, 'core'),
+            cachedStageResults: finalizerCache.stages,
             assertLease: assertFinalizerLease,
+            onStageComplete: finalizerCache.persist,
             resolveCanonicalScreenerRunIds: async (asOfDate) => {
               const { loadCanonicalScreenerRunIds } = await import('./historicalScreenerArtifactEvidence')
               return loadCanonicalScreenerRunIds(c.env, asOfDate)
@@ -570,8 +595,12 @@ export function buildAdminWorkerDomainTaskMap(
                 { requireSectorBreadth: currentBusinessDateRun },
               )
               closureSummary = summarizeEveningChainEvidenceClosure(closureAudit)
+              return closureSummary
             },
           })
+        if (!closureSummary && typeof finalizerCache.stages.before_promotion === 'string') {
+          closureSummary = finalizerCache.stages.before_promotion
+        }
         if (!closureSummary) throw new Error('evening_chain_evidence_closure_callback_missing')
         if (currentBusinessDateRun && (!policy || !productionPolicy)) {
           throw new Error(`strategy_learning_live_policy_closure_missing:${runDate}`)
@@ -609,8 +638,8 @@ export function buildAdminWorkerDomainTaskMap(
         `reward_rows=${rewards.persisted_rows}`,
         `reward_stale_retired=${rewards.stale_rows_retired}`,
         `refresh_run_id=${rewards.refresh_run_id ?? 'none'}`,
-        `policy=${policy ? policy.policy_state.status : 'skipped_historical'}`,
-        `production_policy=${productionPolicy ? productionPolicy.state.status : 'skipped_historical'}`,
+        `policy=${policy ? policy.policy_state.status : R33_MONTHLY_PROMOTION_DESIGN_DISABLED}`,
+        `production_policy=${productionPolicy ? productionPolicy.state.status : R33_MONTHLY_PROMOTION_DESIGN_DISABLED}`,
         `evidence_closure=${closureSummary}`,
         `run_scope=${runScope}`,
         `production_authority=${authorityReason}`,
@@ -673,7 +702,7 @@ export function buildAdminWorkerDomainTaskMap(
         if (terminalPolicyClosureFailure || !materializationValidated) {
           await propagateStrategyLearningTerminalFailure(runStateDb, {
             businessDate: runDate, canonicalRunId: runState.canonical_run_id,
-          }, c.env.KV)
+          }, c.env.KV, { postVerifyEntryWrittenByCaller: true })
         }
         await Promise.allSettled([
           logSchedulerResult(c.env.KV, 'strategy-learning', {
@@ -719,7 +748,11 @@ export function buildAdminWorkerDomainTaskMap(
     'selection-reference-repair': async () => {
       const runDate = assertRunDate(requestedRunDate())
       const { repairHistoricalSelectionReferences } = await import('./selectionReferenceRepair')
-      const result = await repairHistoricalSelectionReferences(c.env.DB, runDate, {
+      const result = await repairHistoricalSelectionReferences({
+        opsDb: databaseForDataDomain(c.env, 'ops'),
+        coreDb: databaseForDataDomain(c.env, 'core'),
+        learningDb: databaseForDataDomain(c.env, 'learning'),
+      }, runDate, {
         dryRun: c.req.query('dry_run') === '1',
         archiveEnv: c.env,
       })
@@ -825,6 +858,9 @@ export function buildAdminWorkerDomainTaskMap(
     },
     'postclose-research-dispatch': async () => {
       const { runPostcloseResearch } = await import('./postcloseResearch')
+      // NEW-47: report pointer changes after the close; the alert never blocks the dispatch.
+      await import('./pointerChangeAlert').then((m) => m.alertPointerChangesGuarded(c.env))
+        .catch((error) => console.warn('[PointerChange] check failed: ' + String(error)))
       return runPostcloseResearch(c.env, requestedRunDate() || twToday())
     },
     'daily-snapshot': () => deps.runDailySnapshot(requestedRunDate()),
@@ -896,11 +932,8 @@ export function buildAdminWorkerDomainTaskMap(
       return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
     }),
     'debate-memory-retention': async () => {
-      const res = await databaseForTable(c.env, 'debate_memory').prepare(
-        `DELETE FROM debate_memory WHERE debate_date < DATE('now', '-180 days')`,
-      ).run()
-      const meta = (res as any)?.meta ?? {}
-      return `deleted=${meta.changes ?? 0} rows_read=${meta.rows_read ?? 0}`
+      const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
+      return deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
     },
     'audit-json-retention': async () => {
       const {
@@ -1311,7 +1344,7 @@ export function buildAdminWorkerDomainTaskMap(
             inspectLatestEveningChainClosure,
             runDataDomainShadowBackfillHttpStep,
           } = await import('./dataDomainShadowBackfillDrain')
-          const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env.DB)
+          const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env)
           if (!closure.terminalSuccess || !closure.timestamp) {
             return `skipped: data_domain_shadow_backfill direct_step ${closure.reason}`
           }
@@ -1328,7 +1361,7 @@ export function buildAdminWorkerDomainTaskMap(
           enqueueDataDomainShadowBackfill,
           inspectLatestEveningChainClosure,
         } = await import('./dataDomainShadowBackfillDrain')
-        const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env.DB)
+        const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env)
         if (!closure.terminalSuccess || !closure.timestamp) {
           return `skipped: data_domain_shadow_backfill durable ${closure.reason}`
         }
@@ -1362,11 +1395,11 @@ export function buildAdminWorkerDomainTaskMap(
         import('./dataDomainShadowBackfillDrain'),
         import('./dataDomainBackfillRetirementReadiness'),
       ])
-      const readiness = await inspectDataDomainBackfillRetirementReadiness(c.env.DB, c.env.KV, databaseForDataDomain(c.env, 'ops'))
+      const readiness = await inspectDataDomainBackfillRetirementReadiness(await verifiedDataDomainControlPlaneDatabase(c.env), c.env.KV, databaseForDataDomain(c.env, 'ops'))
       if (readiness.retirement_data_plane_ready) {
         return `data_domain_shadow_backfill_next all_domains_caught_up=true retirement_data_plane_ready=true observed_at=${readiness.observed_at}`
       }
-      const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env.DB)
+      const closure = await inspectLatestEveningChainClosure(c.env.KV, c.env)
       if (!closure.terminalSuccess) {
         return `skipped: data_domain_shadow_backfill_next ${closure.reason} run_date=${closure.runDate ?? 'missing'}`
       }
@@ -1376,7 +1409,7 @@ export function buildAdminWorkerDomainTaskMap(
         parityNotBefore: closure.timestamp,
       })
       if (next.caughtUp) {
-        const refreshedReadiness = await inspectDataDomainBackfillRetirementReadiness(c.env.DB, c.env.KV, databaseForDataDomain(c.env, 'ops'))
+        const refreshedReadiness = await inspectDataDomainBackfillRetirementReadiness(await verifiedDataDomainControlPlaneDatabase(c.env), c.env.KV, databaseForDataDomain(c.env, 'ops'))
         if (refreshedReadiness.retirement_data_plane_ready) {
           return `data_domain_shadow_backfill_next all_domains_caught_up=true retirement_data_plane_ready=true observed_at=${refreshedReadiness.observed_at}`
         }
@@ -1395,7 +1428,7 @@ export function buildAdminWorkerDomainTaskMap(
       const learningDb = shadowDatabaseForDataDomain(c.env, 'learning')
       if (!learningDb) throw new Error('data_domain_shadow_binding_missing:learning')
       const { installDataDomainControlRevisionTriggers } = await import('./dataDomainControlRevision')
-      const legacy = await installDataDomainControlRevisionTriggers(c.env.DB)
+      const legacy = await installDataDomainControlRevisionTriggers(requireLegacyShadowSource(c.env, 'data_domain_control_revision_trigger_install'))
       const learning = await installDataDomainControlRevisionTriggers(learningDb)
       return `data_domain_control_revision_trigger_install legacy=${JSON.stringify(legacy)} learning=${JSON.stringify(learning)}`
     },
@@ -1408,7 +1441,7 @@ export function buildAdminWorkerDomainTaskMap(
       }
       const requestedDomain = resolveCutoverProbeDomain(String(c.req.query('domain') ?? 'ops'))
       const { installDataDomainWriterEpochTriggers } = await import('./dataDomainWriterEpoch')
-      const installed = await installDataDomainWriterEpochTriggers(c.env.DB, requestedDomain)
+      const installed = await installDataDomainWriterEpochTriggers(requireLegacyShadowSource(c.env, 'data_domain_writer_epoch_trigger_install'), requestedDomain)
       return `data_domain_writer_epoch_trigger_install ${JSON.stringify(installed)}`
     },
     'data-domain-cutover-probe': async () => {
@@ -1421,8 +1454,9 @@ export function buildAdminWorkerDomainTaskMap(
       const requestedDomain = resolveCutoverProbeDomain(String(c.req.query('domain') ?? 'ops'))
       const targetDb = shadowDatabaseForDataDomain(c.env, requestedDomain)
       if (!targetDb) throw new Error(`data_domain_shadow_binding_missing:${requestedDomain}`)
-      // multi-d1-intentional-legacy-source: canary binds the source authority receipt.
-      const cutover = await c.env.DB.prepare(`
+      // Migration-era probe: the canary binds the legacy source authority receipt.
+      const legacySource = requireLegacyShadowSource(c.env, 'data_domain_cutover_probe')
+      const cutover = await legacySource.prepare(`
         SELECT status, parity_checked_at
           FROM data_domain_cutovers
          WHERE domain=?
@@ -1432,7 +1466,7 @@ export function buildAdminWorkerDomainTaskMap(
       }
       const { runDataDomainCutoverProbe } = await import('./dataDomainWriterEpoch')
       const receipt = await runDataDomainCutoverProbe({
-        sourceDb: c.env.DB,
+        sourceDb: legacySource,
         targetDb,
         domain: requestedDomain,
         parityCheckedAt: String(cutover.parity_checked_at ?? ''),
@@ -1458,7 +1492,22 @@ export function buildAdminWorkerDomainTaskMap(
     },
     'kv-config-drift': async () => {
       const { runKvConfigDriftCheck } = await import('./kvConfigDigest')
-      return runKvConfigDriftCheck(c.env.KV)
+      const { runStoredRiskV2DriftCheck } = await import('./marketRiskMaterialization')
+      const { getRiskConfig } = await import('./riskConfig')
+      const { twDaysAgo } = await import('./dateUtils')
+      // Both checks always run; either drift fails the task so the scheduler alerts.
+      const [kvResult, storedV2] = await Promise.allSettled([
+        runKvConfigDriftCheck(c.env.KV),
+        getRiskConfig(c.env.KV).then(config => runStoredRiskV2DriftCheck(
+          databaseForDataDomain(c.env, 'core'), config.portfolio, twDaysAgo(45))),
+      ])
+      const kvSummary = kvResult.status === 'fulfilled' ? kvResult.value : String((kvResult.reason as Error)?.message ?? kvResult.reason)
+      const v2Summary = storedV2.status === 'fulfilled'
+        ? storedV2.value.summary + (storedV2.value.ok ? '' : ' ' + JSON.stringify(storedV2.value.failures.slice(0, 10)))
+        : 'stored_risk_v2_drift_error ' + String((storedV2.reason as Error)?.message ?? storedV2.reason)
+      const summary = kvSummary + ' | ' + v2Summary
+      if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
+      return summary
     },
     'storage-integrity-audit': async () => {
       const { runArtifactIntegrityAudit } = await import('./artifactLifecycle')
@@ -1527,6 +1576,9 @@ export function buildAdminWorkerDomainTaskMap(
         const { status: forecastStatus, ...forecast } = estimate
         return {
           domain: row.domain,
+          // The frozen legacy rollback source is reported, never judged with the live domains.
+          role: row.domain === 'legacy' && health.legacy_capacity_role === 'frozen_rollback_source'
+            ? 'frozen_rollback_source' : 'live',
           binding: row.binding_name,
           used: row.used_bytes,
           max: row.max_bytes,
@@ -1536,7 +1588,19 @@ export function buildAdminWorkerDomainTaskMap(
           ...forecast,
         }
       })
-      return `storage_capacity_report observed_date=${observedDate} lineage_run_date=${lineageRunDate} health=${JSON.stringify(health)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
+      // M4: per-database days to 90%, labelled with the health check's own alert
+      // decision (live domains under the alert days; frozen legacy never judged).
+      // The runway rows leave the health echo so the summary carries them once;
+      // the system-log warning stays with storage-health-check.
+      const { capacityRunwayWarningPrefix, summarizeStorageCapacityRunway } = await import('./storageHealthSeverity')
+      const runway = summarizeStorageCapacityRunway(health)
+      const {
+        capacity_runway: _runwayRows,
+        capacity_runway_alert_days: _runwayAlertDays,
+        capacity_runway_alert_domains: _runwayAlertDomains,
+        ...healthEcho
+      } = health
+      return `storage_capacity_report ${capacityRunwayWarningPrefix(runway)}observed_date=${observedDate} lineage_run_date=${lineageRunDate} runway=${JSON.stringify(runway)} health=${JSON.stringify(healthEcho)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
     },
     'learning-retention-readiness': async () => {
       const { inspectLearningTenYearRetentionReadiness } = await import('./learningTenYearRetentionReadiness')
@@ -1549,10 +1613,15 @@ export function buildAdminWorkerDomainTaskMap(
     },
     'retention-archive-only': async () => {
       const {
+        LEGACY_FINAL_ARCHIVE_CONFIRM_PHRASE,
         RETENTION_ARCHIVE_ONLY_POLICY_IDS,
         runRetentionArchiveOnly,
         summarizeRetentionArchiveOnly,
       } = await import('./retentionArchiveOnly')
+      const legacyFinalArchiveQuery = c.req.query('legacy_final_archive')
+      if (legacyFinalArchiveQuery != null && legacyFinalArchiveQuery !== LEGACY_FINAL_ARCHIVE_CONFIRM_PHRASE) {
+        throw new Error('retention_archive_only_legacy_final_archive_confirm_mismatch')
+      }
       const requestedPolicies = (c.req.query('policies') ?? '')
         .split(',')
         .map((value: string) => value.trim())
@@ -1564,6 +1633,7 @@ export function buildAdminWorkerDomainTaskMap(
         businessDate: requestedRunDate() || twToday(),
         policyIds: requestedPolicies.length ? requestedPolicies as any : undefined,
         limitPerDataset: parseBoundedPositiveInt(c.req.query('limit_per_dataset'), 100, 250),
+        legacyFinalArchive: legacyFinalArchiveQuery === LEGACY_FINAL_ARCHIVE_CONFIRM_PHRASE,
       })
       if (result.status === 'error') {
         throw new Error(`retention archive only failed ${JSON.stringify(result)}`)
@@ -1600,9 +1670,10 @@ export function buildAdminWorkerDomainTaskMap(
     'legacy-learning-deletion-readiness': async () => {
       const { inspectLegacyLearningDeletionReadiness } = await import('./learningTenYearRetentionReadiness')
       const result = await inspectLegacyLearningDeletionReadiness(
-        c.env.DB,
+        await verifiedDataDomainControlPlaneDatabase(c.env),
         databaseForDataDomain(c.env, 'learning'),
         requestedRunDate() || twToday(),
+        databaseForDataDomain(c.env, 'ops'),
       )
       return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
     },
@@ -1671,10 +1742,14 @@ export function buildAdminWorkerDomainTaskMap(
       const result = taskName === 'audit-json-retention'
         ? await runWithMaintenanceLease(databaseForDataDomain(c.env, 'ops'), lease)
         : await runWithMaintenanceLeaseYielding(databaseForDataDomain(c.env, 'ops'), lease, MAINTENANCE_LEASE_YIELD_WAIT_MS)
-      // This job is the only daily cold-archive writer. A busy lease must
-      // retry, not close its scheduler ticket as a successful no-op.
+      // This job is the only daily cold-archive writer. A busy tick closes as skipped (not a 5xx
+      // that makes Scheduler redispatch into the same busy lease); the next tick retries, and the
+      // window's final tick fails when its business date archived nothing.
       if (taskName === 'retention-archive-only' && isMaintenanceLeaseBusy(result)) {
-        throw new Error(result.reason)
+        const { retentionArchiveDayStarved } = await import('./retentionArchiveDailyGuarantee')
+        if (await retentionArchiveDayStarved(databaseForDataDomain(c.env, 'ops'), schedulerContext.schedulerTicketId)) {
+          throw new Error(`retention_archive_only_no_success_for_business_date:${result.reason}`)
+        }
       }
       return summarizeMaintenanceLeaseResult(result)
     }

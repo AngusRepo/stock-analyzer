@@ -200,6 +200,8 @@ class BacktestDataset:
 
     # Optional sealed daily source component; absence is not proof of no action.
     corporate_sources: dict[str, dict] = field(default_factory=dict)
+    # Research-history datasets only: accounting assumption used when params carry none.
+    research_accounting: Optional[dict[str, str]] = None
     replay_frames: Optional[dict[str, pl.DataFrame]] = field(default=None, repr=False)
 
     # Lazy-computed universe cache — point-in-time tradable set per date
@@ -420,7 +422,44 @@ class BacktestDataset:
         symbols: Optional[list[str]] = None,
         business_date: Optional[str] = None,
         mode: ResearchDataMode | None = None,
+        corporate_history: bool = False,
     ) -> tuple["BacktestDataset", dict[str, Any]]:
+        """Research replay inputs.
+
+        corporate_history=True reads reconstructed economic history
+        (`ga_research_dataset` with `corporate_history_records`) instead of the
+        live Paper receipts, which only cover Paper's own holdings. It needs an
+        immutable snapshot (D1 has no history tape) and drops issuers whose
+        terms are unresolved; the exclusion report rides in the access dict.
+        """
+        if corporate_history:
+            if mode not in (None, "snapshot", "auto"):
+                # A configuration error, not a snapshot that may still arrive.
+                raise ValueError(f"corporate_history_requires_snapshot:{mode}")
+            from services.research_corporate_history import COMPONENT, RESEARCH_ACCOUNTING_DEFAULTS
+            from services.research_corporate_preflight import adopt_corporate_history
+            data_access = resolve_research_data_access(
+                lane=lane,
+                kind="ga_research_dataset",
+                business_date=business_date or end_date,
+                required_start_date=start_date,
+                required_end_date=end_date,
+                mode="snapshot",
+                required_components=("signals", COMPONENT),
+            )
+            dataset = cls.load_from_snapshot_manifest(
+                manifest=data_access.snapshot,
+                start_date=start_date,
+                end_date=end_date,
+                symbols=symbols,
+                allow_corporate_history=True,
+            )
+            exclusion = adopt_corporate_history(dataset, start_date, end_date)
+            access = data_access.to_dict()
+            access["corporate_source"] = COMPONENT
+            access["research_accounting_assumption"] = dict(RESEARCH_ACCOUNTING_DEFAULTS)
+            access["corporate_history_exclusion"] = exclusion
+            return dataset, access
         data_access = resolve_research_data_access(
             lane=lane,
             kind="backtest_dataset",
@@ -845,6 +884,11 @@ class BacktestDataset:
     # ─────────────────────────────────────────────────────────────────────────
     # Accessors (hot path — replay loop calls these every day for every stock)
     # ─────────────────────────────────────────────────────────────────────────
+    def exclude_symbols(self, symbols: set[str]) -> None:
+        """Remove symbols from the tradable universe; their price bars stay for reference reads."""
+        self.stocks = self.stocks.filter(~pl.col("symbol").is_in(sorted(symbols)))
+        self._universe_cache = {}
+
     def get_universe_at(self, date: str) -> set[str]:
         """
         Point-in-time tradable universe for a given date.
@@ -2596,13 +2640,20 @@ def position_risk_contract(params: Optional[dict]) -> Optional[dict]:
     return params.get('positionRiskDistribution') or params.get('position_risk_distribution')
 
 
+def _whole_number(value) -> int:
+    """A KV count is a whole number; anything else (20.5, '20', True) is 0 and fails validation, as in the Worker."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value) if float(value).is_integer() else 0
+
+
 @dataclass(frozen=True)
 class FormalPositionRiskParams:
     max_per_sector: int
     max_single_name_pct: float
     correlation_threshold: float
     correlation_window: int
-    min_correlation_overlap: int = 20
+    min_correlation_overlap: int
 
     @classmethod
     def from_config(cls, raw: Optional[dict]) -> Optional[FormalPositionRiskParams]:
@@ -2613,7 +2664,7 @@ class FormalPositionRiskParams:
             max_single_name_pct=float(raw.get('maxSingleNamePct') or raw.get('max_single_name_pct') or 0),
             correlation_threshold=float(raw.get('correlationThreshold') or raw.get('correlation_threshold') or 0),
             correlation_window=int(raw.get('correlationWindow') or raw.get('correlation_window') or 0),
-            min_correlation_overlap=int(raw.get('minCorrelationOverlap') or raw.get('min_correlation_overlap') or 20),
+            min_correlation_overlap=_whole_number(raw.get('minCorrelationOverlap', raw.get('min_correlation_overlap'))),
         )
         result.validate()
         return result
@@ -3203,7 +3254,7 @@ def simulate_entries_for_date(
     # 2026-04-20 #28 P4: SLTP risk-level add + dd scaling + bull align
     #   risk_level: market_risk.risk_level for `day` (green|yellow|orange|red|black)
     #     → drives compute_sltp_override (orange/red/black only modify SL/TP mults)
-    #     → 'yellow' maps to paper.ts 'medium' for medium_risk_scale (#28 P5)
+    #     → levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
     #   bull_align_pct: market_breadth.bull_alignment_pct for `day` (0-100 %)
     #     → if < circuit.bullAlignmentThreshold → budget × 0.5 (paper.ts:347-352)
     risk_level: Optional[str] = None,
@@ -3248,10 +3299,9 @@ def simulate_entries_for_date(
         return attempts
     filled_entry_symbols: set[str] = set()
     formal_position_risk = FormalPositionRiskParams.from_config(position_risk_distribution_cfg)
-    if formal_position_risk is not None:
-        pos = replace(pos, max_pct_of_portfolio=formal_position_risk.max_single_name_pct)
-    if pos.max_pct_of_portfolio is None:
+    if formal_position_risk is None:
         raise PositionRiskContractMissing('backtest_position_risk_contract_missing')
+    pos = replace(pos, max_pct_of_portfolio=formal_position_risk.max_single_name_pct)
 
     # ─── 2026-04-20 #28 P2: L2 circuit breakers (Layer 1 + 2) ────────────────
     # Only apply when Mode B is active (ml_predictions cache present) AND
@@ -3394,7 +3444,7 @@ def simulate_entries_for_date(
             ))
             continue
 
-        sector_limit = formal_position_risk.max_per_sector if formal_position_risk else 2
+        sector_limit = formal_position_risk.max_per_sector
         if industry_count.get(cand.industry, 0) >= sector_limit:
             attempts.append(EntryAttempt(
                 symbol=cand.symbol, decision_date=decision_date, entry_date=entry_date,
@@ -3403,23 +3453,13 @@ def simulate_entries_for_date(
             ))
             continue
 
-        correlation_skip = _correlation_dedup_skip(
+        correlation_skip = _formal_position_correlation_skip(
             dataset=dataset,
-            cand=cand,
-            account=account,
-            filled_entry_symbols=filled_entry_symbols,
+            candidate_symbol=cand.symbol,
+            existing_symbols=[*account.positions.keys(), *filled_entry_symbols],
             decision_date=decision_date,
-            pos=pos,
-            correlation_dedup_cfg=correlation_dedup_cfg,
+            risk=formal_position_risk,
         )
-        if formal_position_risk is not None:
-            correlation_skip = _formal_position_correlation_skip(
-                dataset=dataset,
-                candidate_symbol=cand.symbol,
-                existing_symbols=[*account.positions.keys(), *filled_entry_symbols],
-                decision_date=decision_date,
-                risk=formal_position_risk,
-            )
         if correlation_skip is not None:
             status, reason = correlation_skip
             attempts.append(EntryAttempt(
@@ -3544,13 +3584,17 @@ def simulate_entries_for_date(
         # 2026-04-20 #28 P5: medium_risk_scale + PF quality blend (Mode B only).
         # Both live under L2_formula, applied on budget AFTER circuit-level mults.
         if ml_predictions is not None and l2_formula_cfg is not None:
-            # medium_risk_scale: yellow is our D1 mapping of paper.ts's 'medium'
-            # (paper.ts runtime fetches from Shioaji proxy whose domain is
-            # 'low/medium/high/extreme'; we use D1 market_risk.risk_level whose
-            # yellow tier is the semantic equivalent of paper.ts 'medium').
-            if risk_level == "yellow":
-                medium_scale = float(l2_formula_cfg.get("medium_risk_scale", 0.5))
-                budget *= medium_scale
+            # medium_risk_scale applies on the levels in L2_formula.medium_risk_levels, the same field Paper
+            # reads (worker mediumRiskScaleFor). Default [] = not applied, which is what Paper has always done
+            # (its old 'medium' compare never matched); whether to enable yellow is Wei's decision.
+            # Parity is exact only at the default []: once a level is listed, backtest keys on the stored v1
+            # level and scales the whole budget, Paper on the canonical runtime level and only kelly / risk_pct.
+            # A non-numeric / non-finite scale leaves sizing unchanged, like the Worker.
+            medium_levels = l2_formula_cfg.get("medium_risk_levels") or []
+            if isinstance(medium_levels, list) and risk_level in medium_levels:
+                medium_scale = l2_formula_cfg.get("medium_risk_scale", 0.5)
+                if isinstance(medium_scale, (int, float)) and not isinstance(medium_scale, bool) and math.isfinite(medium_scale):
+                    budget *= min(1.0, max(0.0, float(medium_scale)))
 
             # PF quality blend: weight 30d + 90d rolling PF then clip.
             # Port of adaptive.compute_pf_quality_mults simplified for Mode B
@@ -5119,9 +5163,12 @@ def replay_period(
         attempts = []
         # Step 0: T+2 settle matured settlements
         account.settle_matured(day)
+        # Per key: an explicit params choice wins over the dataset's research default.
+        accounting = {**(getattr(dataset, 'research_accounting', None) or {}),
+                      **(params.get('researchAccounting') or {})}
         _apply_daily_corporate(account, dataset, day,
-            research_cash_mode=(params.get('researchAccounting') or {}).get('cashRoundingMode'),
-            research_subscription_policy=(params.get('researchAccounting') or {}).get('subscriptionPolicy'))
+            research_cash_mode=accounting.get('cashRoundingMode'),
+            research_subscription_policy=accounting.get('subscriptionPolicy'))
 
         # Step 1: exit sweep on existing positions
         trades_today = step_all_positions(account, dataset, day, exit_p, fees_p, replay_days)

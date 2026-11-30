@@ -1,4 +1,5 @@
 import { pipelineProgressForDisplay } from './pipelineProgress'
+import { isDesignDisabledSummary } from './designDisabledSteps'
 import { loadPipelineInputWork } from './pipelineInputWork'
 import { finlabProgressForDisplay } from './finlabStageProgress'
 /**
@@ -16,6 +17,7 @@ import { getNextRunApproxWithPolicy } from './schedulerPolicy'
 import { getSchedulerDependencySpec } from './schedulerDependencyMap'
 import { eodExitSchedule, manifestRepeatingWindow, schedulerGovernanceSummary, schedulerJobAccounting } from './schedulerManifestGovernance'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { schedulerLastErrorZh, schedulerSummaryZh } from './schedulerSummaryZh'
 import {
   loadSchedulerExecutionTickets,
   schedulerTicketClosureDefect,
@@ -65,6 +67,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'regime-compute', name: 'HMM Regime', schedule: 'After indicators, before screener', cron: '', group: 'pipeline_chain', chainIndex: 6 },
   { id: 'hmm-maintenance', name: 'HMM Model Maintenance', schedule: 'Daily 14:00 / 20:00', cron: '0 6,12 * * *', group: 'pipeline_chain' },
   { id: 'strategy-learning-mature-evidence', name: 'Strategy Maturity Evidence', schedule: 'After same-date HMM, before screener', cron: '', group: 'pipeline_chain', chainIndex: 6.5 },
+  { id: 'sector-flow-pre-screener', name: 'Sector Flow', schedule: 'After maturity evidence, before screener', cron: '', group: 'pipeline_chain', chainIndex: 6.6 },
   { id: 'screener', name: 'Screener', schedule: 'After same-date HMM regime', cron: '', group: 'pipeline_chain', chainIndex: 7 },
   { id: 'screener-v2-watchdog', name: 'Screener Callback Watchdog', schedule: manifestRepeatingWindow('screener-v2-watchdog').label, cron: manifestRepeatingWindow('screener-v2-watchdog').cron, group: 'pipeline_chain', chainIndex: 7 },
   { id: 'strategy-learning-watchdog', name: 'Strategy Learning Recovery Watchdog', schedule: 'Inside Screener Callback Watchdog', cron: '', group: 'pipeline_chain', chainIndex: 24 },
@@ -89,6 +92,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'strategy-learning', name: 'Strategy Learning', schedule: 'After meta shadow / historical reruns', cron: '', group: 'pipeline_chain', chainIndex: 24 },
 
   { id: 'us-leading', name: 'US Leading', schedule: 'Mon-Fri 06:30', cron: '30 22 * * SUN-THU', group: 'daily' },
+  { id: 'kv-config-drift', name: 'KV Config Drift', schedule: 'Daily 06:00', cron: '0 22 * * *', group: 'daily' },
   { id: 'news-analyst', name: 'News Analyst', schedule: 'Mon-Fri 06:45', cron: '45 22 * * SUN-THU', group: 'daily' },
   { id: 'morning-setup', name: 'Morning Setup / Debate', schedule: 'Mon-Fri 07:15', cron: '15 23 * * SUN-THU', group: 'daily' },
   { id: 'premarket-evidence-watchdog', name: 'Premarket Evidence Recovery', schedule: 'Mon-Fri 07:00-08:50', cron: '*/10 7-8 * * 1-5', timeZone: 'Asia/Taipei', group: 'daily' },
@@ -103,9 +107,9 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'data-domain-shadow-backfill', name: 'Multi-D1 Backfill Workers', schedule: 'Paused paper backfill watchdog', cron: '', group: 'daily' },
   { id: 'legacy-strategy-evidence-migration', name: 'Legacy Strategy Evidence Migration', schedule: 'Daily 01:50??5:50 hourly', cron: '50 17-21 * * *', group: 'daily' },
   { id: 'legacy-hot-data-retirement', name: 'Legacy Hot Data Retirement', schedule: 'Daily 01:10??5:10 hourly', cron: '10 17-21 * * *', group: 'daily' },
-  { id: 'r2-retention-sweep', name: 'R2 Retention Sweep', schedule: 'Daily 02:40', cron: '40 18 * * *', group: 'daily' },
+  { id: 'r2-retention-sweep', name: 'R2 Retention Sweep', schedule: 'Daily 02:40-05:40 hourly', cron: '40 18-21 * * *', group: 'daily' },
   { id: 'audit-json-retention', name: 'Audit JSON Retention', schedule: 'Daily 01:00-06:45 / 15m', cron: '*/15 17-22 * * *', group: 'daily' },
-  { id: 'orphan-reachability-gc', name: 'Orphan Reachability GC', schedule: 'Daily 03:00', cron: '0 19 * * *', group: 'daily' },
+  { id: 'orphan-reachability-gc', name: 'Orphan Reachability GC', schedule: 'Daily 03:20', cron: '20 19 * * *', group: 'daily' },
   { id: 'storage-health-check', name: 'Storage Health Check', schedule: 'Daily 06:45', cron: '45 22 * * *', group: 'daily' },
   { id: 'learning-retention-readiness', name: 'Learning Ten-Year Retention Readiness', schedule: 'Daily 02:20', cron: '20 18 * * *', group: 'daily' },
   { id: 'legacy-learning-deletion-readiness', name: 'Legacy Learning Deletion Readiness', schedule: 'Daily 06:50', cron: '50 22 * * *', group: 'daily' },
@@ -197,6 +201,7 @@ const SCHEDULER_STATUS_SCAN_DAYS = 7
 const SCHEDULER_STATUS_LEGACY_FALLBACK_DAYS = 2
 // Today and yesterday still change and the daily aggregate is a best-effort read-modify-write, so a displayed
 // job it lacks, or still holds as non-terminal, is filled from its per-task key (display only, bounded).
+// On older scanned days only the non-terminal rows are re-read, within the same limit.
 const SCHEDULER_STATUS_DIRECT_READ_DAYS = 2
 const SCHEDULER_STATUS_DIRECT_READ_LIMIT = 30
 const SCHEDULER_STATUS_NON_TERMINAL = new Set(['running', 'triggered', 'waiting'])
@@ -776,6 +781,8 @@ export function resolveSchedulerLogStatus(
 /** A skip that stands in for work which should have run for real; never a neutral no-op. */
 export function schedulerSkipAttentionReason(log?: CronLogEntry): string | null {
   const summary = log?.summary ?? ''
+  // Off by design (R33 monthly promotion owns it): the intended no-op, not missing work.
+  if (isDesignDisabledSummary(summary)) return null
   const replay = /non-production-authoritative callback run_date=(\d{4}-\d{2}-\d{2}); \S+ is live-canonical only/.exec(summary)
   if (replay) return `live-canonical task did not run: run_date=${replay[1]} only reached it as a historical replay`
   if (log?.task === 'strategy-learning-watchdog' && summary.includes('recoverable_run_missing')) {
@@ -1222,13 +1229,19 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
   // watchdogs (window-gated below). A missing row is read only for a job logged on another scanned day,
   // so jobs that do not run daily cost nothing, and today only once the job is due (its cron fired today,
   // or for an event-driven job its usual time passed); jobs that have not run yet would take every slot. Non-terminal rows first, then yesterday, then today.
-  const directGapReads = dates.slice(0, SCHEDULER_STATUS_DIRECT_READ_DAYS).flatMap((date, dayIndex) => JOB_DEFS
+  // Older scanned days are settled, so there only a row the aggregate still holds as non-terminal (a lost
+  // aggregate update, e.g. indicator-queue 11/17, 11/20, 11/23) is re-read. It shares the read limit but
+  // ranks after today's and yesterday's reads, since such a row never heals in the aggregate.
+  const directGapReads = dates.flatMap((date, dayIndex) => JOB_DEFS
     .filter((def) => !def.id.endsWith('-watchdog') && def.group !== 'weekly' && def.group !== 'monthly'
       && def.id !== 'evening-chain'
       && !(dayIndex === 0 && (def.id === 'market-close-refresh' || def.id === 'pre-market-warmup'))
       && !(date === chainDisplayDate && CHAIN_STEP_IDS.includes(def.id)))
     .flatMap((def) => {
       const log = getJobDisplayLog(allLogs[date], def)
+      if (dayIndex >= SCHEDULER_STATUS_DIRECT_READ_DAYS) {
+        return log && SCHEDULER_STATUS_NON_TERMINAL.has(log.status) ? [{ def, date, rank: 3 }] : []
+      }
       if (log ? !SCHEDULER_STATUS_NON_TERMINAL.has(log.status)
         : !dates.some((other) => other !== date && getJobDisplayLog(allLogs[other], def))) return []
       if (!log && dayIndex === 0 && !((firstScheduledRunMsOnTwDate(def, date) ?? usualRunMsOnTwDate(def, date)) <= nowMs)) return []
@@ -1498,7 +1511,7 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
     const successCount = history7d.filter((item) => item === 'success').length
     const totalCount = history7d.filter((item) => SLO_COUNTED_CELLS.has(item)).length
 
-    return {
+    const row = {
       id: def.id,
       name: def.name,
       schedule: def.schedule,
@@ -1559,6 +1572,12 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
       // never by the ticket runId, which differs from the canonical run whenever a ticket owns the display.
       canonicalRunId: durableState?.canonical_run_id ?? null,
       finlabRunId: def.id === 'finlab-v4-backfill' ? displayLog?.run_id ?? null : null,
+    }
+    // FE-SUMMARY-KV-LABELS: the display sentence is parsed from the final summary/lastError at read time; no extra reads.
+    return {
+      ...row,
+      summaryZh: schedulerSummaryZh(row.id, row.summary),
+      lastErrorZh: schedulerLastErrorZh(row.id, row.lastError),
     }
   }
   const jobs = await Promise.all(JOB_DEFS.map((def) => deriveJob(def, allLogs)))

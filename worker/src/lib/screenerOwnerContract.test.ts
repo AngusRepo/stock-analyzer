@@ -70,8 +70,8 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(
     // The SQL text lives in buildMatureStrategyOofReturnsSql so the seek form can be
     // tested for equivalence against the date scan; the bind order is the contract.
-    /buildMatureStrategyOofReturnsSql\(formalMatureCompatibility\)\)\.bind\(\s*asOfDate,\s*asOfDate,\s*asOfDate,\s*JSON\.stringify\(canonicalRunIds\),\s*CANONICAL_SELECTION_ADJUSTMENT_SOURCE,\s*\.\.\.formalMatureCompatibility\.binds,\s*\)\.all/.test(marketScreener),
-    'OOF redundancy bind order must match PIT dates, canonical run-id JSON, adjustment source, then paired mature compatibility placeholders',
+    /buildMatureStrategyOofReturnsSql\(formalMatureCompatibility\)\)\.bind\(\s*asOfDate,\s*asOfDate,\s*asOfDate,\s*JSON\.stringify\(canonicalRunIds\),\s*\.\.\.formalMatureCompatibility\.binds,\s*CANONICAL_SELECTION_ADJUSTMENT_SOURCE,\s*\)\.all/.test(marketScreener),
+    'OOF redundancy bind order must match PIT dates, canonical run-id JSON, paired mature compatibility placeholders, then adjustment source',
   )
   assert(
     marketScreener.includes("buildStrategyFormalMatureCompatibilitySql('mr')"),
@@ -237,9 +237,9 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(otherRoute.includes('layer4_sparse_allocation'), 'recommendation API must attach L4 sparse allocation evidence to the funnel summary')
   assert(otherRoute.includes('resolveRecommendationGovernance'), 'recommendation API must apply board hard gates after persisted recommendation fields')
   assert(otherRoute.includes('turnover_share_delta'), 'sector-flow API trend payload must expose turnover share delta')
-  assert(otherRoute.includes('latest_screener_run'), 'recommendation API must read funnel evidence from the latest screener run only')
+  assert(otherRoute.includes('resolveRecommendationFunnelRun(') && otherRoute.includes('.bind(recommendationFunnelRun.run_id, ...resultSymbolChunk)'), 'recommendation API must read funnel evidence from the successful producer screener run only')
   assert(screenerFunnelEvidence.includes('pit_residual_momentum_shadow'), 'funnel evidence summary must include PIT residual shadow evidence')
-  assert(screenerFunnelEvidence.includes('layer0_universe_features_summary_v2'), 'funnel evidence summary must expose stable L0/L0.5 liquidity-capacity schema')
+  assert(screenerFunnelEvidence.includes('layer0_universe_features_summary_v3'), 'funnel evidence summary must expose stable L0/L0.5 liquidity-capacity schema')
   assert(screenerFunnelEvidence.includes('feature_materialization_only_not_selector'), 'L0 features must stay materialization evidence, not selector/ranker evidence')
   assert(screenerFunnelEvidence.includes('no_topk_no_shrink'), 'L0 universe/features summary must explicitly reject top-k/shrink semantics')
   assert(screenerFunnelEvidence.includes('layer1_strategy_labeler_summary_v1'), 'funnel evidence summary must expose stable L1 strategy labeler schema')

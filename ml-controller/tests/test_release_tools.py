@@ -121,6 +121,34 @@ def test_plan_diffs_against_live_and_fails_closed_off_main(monkeypatch):
     assert release.plan('changed', live)['controller'] == 'false'
 
 
+def test_live_controller_sha_retries_once_past_a_cold_start(monkeypatch):
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({'provenance': {'sourceSha': SHA}}).encode()
+
+    def urlopen(request, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise TimeoutError('The read operation timed out')
+        return Response()
+
+    monkeypatch.setattr(release.urllib.request, 'urlopen', urlopen)
+    assert release.live_controller_sha() == SHA
+    assert calls == [30, 30]
+    calls.clear()
+    monkeypatch.setattr(release.urllib.request, 'urlopen', lambda request, timeout: (_ for _ in ()).throw(TimeoutError('down')))
+    with pytest.raises(TimeoutError):
+        release.live_controller_sha()
+
+
 def test_import_list_is_generated_from_source():
     native = (ROOT / 'ml-controller/services/native_paper_sandbox.py').read_text(encoding='utf-8')
     members = build.native_pipeline_members(native)
@@ -1010,3 +1038,112 @@ def test_deploy_controller_alerts_on_failure_and_reconciles_by_dispatch():
     block = text.split('\n  reverify:\n', 1)[1]
     assert "(inputs.mode == 'verify' || inputs.mode == 'reconcile')" in block
     assert 'reconcile=(--reconcile)' in block and '"${reconcile[@]}"' in block
+
+
+# CD-NEW-09: grant size warning, threshold from STOCKVISION_GRANT_SIZE_WARN_BYTES (default 20 MiB).
+def test_grant_size_warns_above_the_configured_threshold(monkeypatch, capsys):
+    inner = {'payload': 'x' * 1000, 'approval_checksum': 'a'}
+    grant = {'payload': 'y' * 1000, 'prior_runtime_approval': {'payload': 'z', 'prior_runtime_approval': inner}}
+    monkeypatch.delenv(admission.GRANT_SIZE_WARN_ENV, raising=False)
+    quiet = admission.grant_size(grant, 'k')
+    assert quiet['warn_bytes'] == 20 * 1024 * 1024 and quiet['over_warn'] is False and quiet['prior_depth'] == 2
+    assert quiet['bytes'] == len(json.dumps(grant, separators=(',', ':')).encode())
+    assert capsys.readouterr().err == ''
+    monkeypatch.setenv(admission.GRANT_SIZE_WARN_ENV, '1500')
+    loud = admission.grant_size(grant, 'ml:active8:paper_runtime_approval:v1:r')
+    assert loud['over_warn'] is True and loud['warn_bytes'] == 1500
+    assert '::warning::grant ml:active8:paper_runtime_approval:v1:r is' in capsys.readouterr().err
+    for bad in ('20MiB', '0', '²', str(26 * 1024 * 1024)):
+        monkeypatch.setenv(admission.GRANT_SIZE_WARN_ENV, bad)
+        with pytest.raises(SystemExit, match=admission.GRANT_SIZE_WARN_ENV):
+            admission.grant_size(grant, 'k')
+
+
+def test_grant_size_is_recorded_by_admission_and_checked_before_staging():
+    source = (ROOT / 'tools/release/release_admission.py').read_text(encoding='utf-8')
+    assert 'size = grant_size(grant, key)' in source and 'grant_size=size,' in source
+    staged = (ROOT / 'tools/release/release_rollout.py').read_text(encoding='utf-8')
+    assert "grant_size(grant, admission['new_key'], warn_bytes)" in staged and 'grant_size(policy_grant, key, warn_bytes)' in staged
+    # the threshold is read once at the start of rollout, before any wait, inventory or mutation
+    body = staged[staged.index('def rollout('):]
+    assert body.index('warn_bytes = grant_size_warn_bytes()') < body.index('out.mkdir(')
+
+
+def test_live_paper_authority_override_is_narrow():
+    receipt = 'a' * 64
+    assert admission.live_paper_authority({'http_status': 200, 'body': {'status': 'PASS',
+                                           'source_receipt_checksum': receipt}}) is None
+    fail = {'http_status': 200, 'body': {'status': 'FAIL', 'reason': 'canonical_serving_authority_unverified'}}
+    with pytest.raises(RuntimeError, match='live_paper_authority_not_verified'):
+        admission.live_paper_authority(fail)
+    assert admission.live_paper_authority(fail, 'wei-go-20261120-r33-view') == {
+        'authorization': 'wei-go-20261120-r33-view', 'live_status': 'FAIL',
+        'live_reason': 'canonical_serving_authority_unverified'}
+    for paper, override in (
+            (fail, 'yes'),
+            ({'http_status': 200, 'body': {'status': 'FAIL', 'reason': 'drift'}}, 'wei-go-20261120-r33-view'),
+            ({'http_status': 200, 'body': {'status': 'INSUFFICIENT', 'reason': 'canonical_serving_authority_unverified'}},
+             'wei-go-20261120-r33-view'),
+            ({'http_status': 500, 'body': {}}, 'wei-go-20261120-r33-view')):
+        with pytest.raises(RuntimeError, match='live_paper_authority_not_verified'):
+            admission.live_paper_authority(paper, override)
+    with pytest.raises(RuntimeError, match='live_paper_source_receipt_missing'):
+        admission.live_paper_authority({'http_status': 200, 'body': {'status': 'PASS'}}, 'wei-go-20261120-r33-view')
+
+
+def _scripted_client(answers):
+    """httpx client whose GETs answer from `answers` in order: an int status (JSON {'n': i}) or an exception."""
+    import httpx
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer, json={'n': len(calls)}, request=request)
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls
+
+
+def test_release_read_retries_a_transient_cloud_run_answer_then_returns_it():
+    """11/29 46258415853: one 503 on the idle check's executions GET stopped the rollout. A 429/5xx or a
+    transport error on these read-only GETs is retried (twice, with backoff); the answer that follows is used."""
+    import httpx
+    import release_guard as guard
+    for first in (503, 500, 502, 504, 429, httpx.ConnectError('reset')):
+        client, calls = _scripted_client([first, 200])
+        slept = []
+        assert guard.read_json(client, 'https://run.example/x', {'pageSize': 1}, sleep=slept.append) == {'n': 2}
+        assert len(calls) == 2 and slept == [guard.READ_BACKOFF_S[0]]
+    client, calls = _scripted_client([503, 503, 200])
+    slept = []
+    assert guard.read_json(client, 'https://run.example/x', sleep=slept.append) == {'n': 3}
+    assert slept == list(guard.READ_BACKOFF_S)
+
+
+def test_release_read_still_stops_on_a_persistent_or_non_transient_answer():
+    import httpx
+    import release_guard as guard
+    client, calls = _scripted_client([503, 503, 503, 200])
+    with pytest.raises(httpx.HTTPStatusError, match='503'):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    assert len(calls) == guard.READ_ATTEMPTS == 3
+    client, calls = _scripted_client([httpx.ReadTimeout('t')] * 3)
+    with pytest.raises(httpx.ReadTimeout):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    for status in (400, 401, 403, 404):
+        client, calls = _scripted_client([status, 200])
+        with pytest.raises(httpx.HTTPStatusError, match=str(status)):
+            guard.read_json(client, 'https://run.example/x', sleep=lambda s: (_ for _ in ()).throw(AssertionError('no retry')))
+        assert len(calls) == 1
+
+
+def test_release_idle_executions_and_inventory_reads_go_through_the_retrying_read():
+    """Both Cloud Run reads of the rollout's idle/drift checks use read_json, so neither stops on one 503."""
+    import inspect
+    import release_guard as guard
+    import release_idle as idle
+    assert 'raise_for_status' not in inspect.getsource(idle.running_executions)
+    assert 'read_json(client, BASE' in inspect.getsource(idle.running_executions)
+    inventory = inspect.getsource(guard.inventory)
+    assert 'raise_for_status' not in inventory and inventory.count('read_json(client, BASE') == 2

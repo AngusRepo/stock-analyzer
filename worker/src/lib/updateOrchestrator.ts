@@ -1,4 +1,5 @@
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
+import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { readOfficialRestrictionReadiness } from './tradingRestrictionReadiness'
 import { withIndicatorFinalizeLease } from './indicatorFinalizeLease'
 import { indicatorQueueDurationMs } from './indicatorQueueTiming'
@@ -9,6 +10,7 @@ import { ACTIVE8_OOF_CONTINUATION_MAX_ATTEMPTS, active8OofContinuationDelay } fr
 import type { Bindings, UpdateQueueMsg } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadActiveCoreStockIdentities, loadCoreStockIdentitiesBySymbols } from './stockIdentityMarketBridge'
+import { isTwEquityLimitDownClose } from './twEquityMarketContract'
 import {
   historicalLearningLineageBlockedMessage,
   historicalLearningLineageDecision,
@@ -52,7 +54,9 @@ import {
   finLabRequiredFieldsForLane,
   finLabSentinelFieldForLane,
   classifyFinLabLateLaneNotReady,
+  classifyFinLabTransientFailure,
   finLabLatePublicationFields,
+  finLabLatePublicationFieldsForLane,
   finLabLateRetryCutoffPassed,
   finLabLateRetryCutoffTw,
 } from './finlabSourceContract'
@@ -82,6 +86,10 @@ const SOURCE_READINESS_RETRY_DELAY_SECONDS = 10 * 60
 const SOURCE_READINESS_RETRY_MAX_ATTEMPTS = 9
 const SOURCE_READINESS_FINLAB_REFRESH_COOLDOWN_SECONDS = 45 * 60
 const FINLAB_PENDING_WATCHDOG_STALE_MS = 15 * 60_000
+// The FinLab Modal function keeps its container warm for scaledown_window=60s and works in /tmp/<run_id>; a resend
+// of the same run_id landing there finds the previous attempt's output and fails with output_already_exists.
+// Worst case after the record is written: three 30s callback POSTs with backoff, a progress POST, then 60s idle ≈ 160s.
+const FINLAB_TRANSIENT_RESEND_MIN_AGE_MS = 5 * 60_000
 const FINLAB_POST_CANONICAL_WATCHDOG_STALE_MS = 2 * 60_000
 const FINLAB_PENDING_WATCHDOG_MAX_ATTEMPTS = 3
 /**
@@ -360,7 +368,7 @@ async function countReadinessRows(
 }
 
 /**
- * One day of regime context is ~15k rows written in chunks, so a row per dataset does not show the
+ * One day of regime context is ~1k rows (large-trader rows kept to d1_category_scope) written in chunks, so a row per dataset does not show the
  * day was materialized. It counts as written once a FinLab daily run for that date left its OPS_DB
  * receipt (inserted only after the market write is acknowledged) and the table holds at least the
  * rows that receipt acknowledged.
@@ -765,11 +773,21 @@ function canonicalDatasetsForLanes(lanes: string[]): string | undefined {
   return csvJoin(datasets)
 }
 
+// C28-25 (ii): the tool upserts every canonical_chip_daily column, so a chip retry scoped to foreign_net alone would
+// NULL margin/short; the tool refuses that apply with finlab_source_not_ready. A scoped entry for a lane with
+// contract late_publication fields therefore always carries them, so the retry fetches them or, once they are ok
+// for the target date, reuses them. An empty field list already means every key of the lane.
+function withLatePublicationFields(entry: FinLabKeyScopeEntry): FinLabKeyScopeEntry {
+  const late = finLabLatePublicationFieldsForLane(entry.lane)
+  if (!late.length || !entry.fields.length) return entry
+  return { ...entry, fields: Array.from(new Set([...entry.fields, ...late])) }
+}
+
 function keyScopeJsonForLanes(sourceScope: FinLabRefreshScope, lanes: string[]): string | undefined {
   const allow = new Set(lanes)
   const entries = (sourceScope.keyScope ?? [])
     .filter((entry) => allow.has(entry.lane))
-    .map((entry) => ({ lane: entry.lane, fields: entry.fields }))
+    .map((entry) => withLatePublicationFields({ lane: entry.lane, fields: entry.fields }))
   return entries.some((entry) => entry.fields.length > 0) ? JSON.stringify(entries) : undefined
 }
 
@@ -896,7 +914,7 @@ function finLabSourceKeyQuotaBlocked(row: SourceKeyReportRow): boolean {
   return String(row.status ?? '').toLowerCase() === 'quota_blocked'
 }
 
-async function finLabRetryScopeForReadiness(
+export async function finLabRetryScopeForReadiness(
   env: Bindings,
   targetDate: string,
   readiness: SourceReadinessSnapshot,
@@ -920,7 +938,7 @@ async function finLabRetryScopeForReadiness(
       ...emptyFinLabRetryScope({
         lanes: csvJoin(retryLanes),
         canonicalDatasets: canonicalDatasetsForLanes(retryLanes),
-        keyScope: sourceScope.keyScope?.filter((entry) => retryLanes.includes(entry.lane)),
+        keyScope: sourceScope.keyScope?.filter((entry) => retryLanes.includes(entry.lane)).map(withLatePublicationFields),
         keyScopeJson: keyScopeJsonForLanes(sourceScope, retryLanes),
       }, requestedLanes),
       skippedFetchedLanes,
@@ -958,7 +976,7 @@ async function finLabRetryScopeForReadiness(
       const contractRequiredFields = finLabRequiredFieldsForLane(lane)
       if (!laneRows.length) {
         retryLanes.push(lane)
-        keyScope.push({ lane, fields: contractRequiredFields })
+        keyScope.push(withLatePublicationFields({ lane, fields: contractRequiredFields }))
         retryKeyCount += contractRequiredFields.length
         partialFailedLanes.push(lane)
         for (const dataset of finLabCanonicalDatasetsForLane(lane)) blockedDatasets.add(dataset)
@@ -988,7 +1006,7 @@ async function finLabRetryScopeForReadiness(
         for (const dataset of finLabCanonicalDatasetsForLane(lane)) materializedDatasets.add(dataset)
         if (finLabArtifactReuseEnabled(env)) {
           retryLanes.push(lane)
-          keyScope.push({ lane, fields: readyFields })
+          keyScope.push(withLatePublicationFields({ lane, fields: readyFields }))
         }
         continue
       }
@@ -1006,7 +1024,7 @@ async function finLabRetryScopeForReadiness(
 
       if (uniqueFields.length) {
         retryLanes.push(lane)
-        keyScope.push({ lane, fields: uniqueFields })
+        keyScope.push(withLatePublicationFields({ lane, fields: uniqueFields }))
         retryKeyCount += uniqueFields.length
         partialFailedLanes.push(lane)
         for (const dataset of finLabCanonicalDatasetsForLane(lane)) blockedDatasets.add(dataset)
@@ -1376,7 +1394,7 @@ export async function syncMarketBreadthFromFinLabCanonical(
   const identities = await loadActiveCoreStockIdentities(env)
   const { results } = await marketDb.prepare(`
     WITH current_prices AS (
-      SELECT stock_id, date, open, close
+      SELECT stock_id, date, close, source
         FROM canonical_market_daily
        WHERE date = ? AND source IN ('finlab.price', 'finlab.rotc_price')
          AND close IS NOT NULL AND close > 0
@@ -1389,7 +1407,7 @@ export async function syncMarketBreadthFromFinLabCanonical(
          AND prev.close IS NOT NULL AND prev.close > 0
        GROUP BY cur.stock_id
     )
-    SELECT cur.stock_id, cur.open, cur.close, prev.close AS prev_close
+    SELECT cur.stock_id, cur.close, cur.source, prev.close AS prev_close
       FROM current_prices cur
       JOIN prev_dates pd ON pd.stock_id = cur.stock_id
       JOIN canonical_market_daily prev
@@ -1403,13 +1421,13 @@ export async function syncMarketBreadthFromFinLabCanonical(
   let unchangedCount = 0
   let limitDownCount = 0
   for (const row of paired) {
-    const open = Number(row.open)
     const close = Number(row.close)
     const previous = Number(row.prev_close)
     if (close > previous) advanceCount++
     else if (close < previous) declineCount++
     else unchangedCount++
-    if (open > 0 && close >= open * 0.9 && close <= open * 0.905) limitDownCount++
+    // Limit-down = close at the previous-close band's down limit; emerging (ROTC) rows have no band.
+    if (isTwEquityLimitDownClose(close, previous, { unrestricted: row.source === 'finlab.rotc_price' })) limitDownCount++
   }
   if (sampleSize < 1000) return { rows: 0, sampleSize, advanceCount, declineCount, unchangedCount, limitDownCount }
   const result = await marketDb.prepare(`
@@ -2016,9 +2034,16 @@ async function runFinalizeContinuation(
   const matureStrategyEvidence = await refreshMatureStrategyEvidenceBeforeScreener(env, triggerTime, runId)
   console.log(`[Queue] Mature strategy evidence refreshed before screener: ${matureStrategyEvidence}`)
   await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
+  // Needs same-date market_risk from the regime step; the screener reads sector_flow(D).
+  const { ensureSameSessionSectorFlow } = await import('./sectorFlowPreScreener')
+  const sectorFlowSummary = await ensureSameSessionSectorFlow(env, triggerTime, runId)
+  console.log(`[Queue] Same-session sector flow before screener: ${sectorFlowSummary}`)
+  await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
 
   const runAsyncScreener = deps.runMarketScreenerAsync
   if (runAsyncScreener) {
+    // L1: queue-driven dispatch has no admitted ticket; carry the evening chain's root id instead.
+    await (await import('./opsRuntimeScope')).bindOpsRuntimeRootTicket(env, triggerTime)
     try {
       const { triggerCanonicalScreenerStage } = await import('./screenerRecoveryWatchdog')
       const screenerResult = await triggerCanonicalScreenerStage(env, {
@@ -2452,6 +2477,8 @@ async function continuePostScreenerPipeline(
 
   try {
     await guard('post_screener:pipeline_dispatch')
+    // L1: carry the evening chain's root id to ml-controller and the pipeline Cloud Run Job.
+    await (await import('./opsRuntimeScope')).bindOpsRuntimeRootTicket(env, triggerTime)
     const summary = await deps.runMLAndRiskV2(env, triggerTime, { prevalidatedEventChain: true })
     if (summary.trim().toUpperCase().startsWith('LOCKED')) {
       const lockedSummary = `pipeline already running for ${triggerTime}; existing run lock preserved`
@@ -2773,10 +2800,11 @@ async function finLabCanonicalCutoffTerminal(
  */
 async function logFinLabLateLaneFailureOnce(
   env: Bindings, twDate: string, kind: 'cutoff' | 'resend_failed', summary: string, runId: string,
+  source: 'late_lane' | 'transient' = 'late_lane',
 ): Promise<void> {
   let dedupError: string | null = null
   try {
-    const loggedKey = `finlab:late-lane-${kind}-logged:${twDate}`
+    const loggedKey = `finlab:${source === 'late_lane' ? 'late-lane' : source}-${kind}-logged:${twDate}`
     if (await env.KV.get(loggedKey)) return
     await env.KV.put(loggedKey, new Date().toISOString(), { expirationTtl: 2 * 86400 })
   } catch (error) {
@@ -2786,7 +2814,7 @@ async function logFinLabLateLaneFailureOnce(
   console.warn(`[FinLab] ${logged}`)
   try {
     await writeSystemLog(databaseForDataDomain(env, 'ops'), 'error', 'evening-chain', logged, {
-      run_date: twDate, run_id: runId, reason: `late_lane_${kind}`,
+      run_date: twDate, run_id: runId, reason: `${source}_${kind}`,
       ...(dedupError == null ? {} : { dedup_unavailable: dedupError }),
     })
   } catch (error) {
@@ -2804,6 +2832,12 @@ export async function runMarketCloseRefresh(env: Bindings, force = false, runDat
 
   const started = Date.now()
   const parts: string[] = []
+  // Observability: pre-create today's daily_readiness chain rows (trading days only) and trim
+  // retention. Never throws; the receipt is only a summary field.
+  {
+    const { precreateDailyReadinessChainForDate } = await import('./opsChainStageState')
+    parts.push(await precreateDailyReadinessChainForDate(env, twDate))
+  }
   let sourceWaiting = false
   const supplementalMode = officialSupplementalFetchMode(env)
   const shouldFetchOfficialPrices = supplementalMode !== 'disabled'
@@ -3199,13 +3233,20 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
   // A full capture still pending (dispatch_unconfirmed or no callback) is resent as a full capture.
   const fullCapturePending = finlabLog?.status === 'triggered'
     && /(?:^|\s)full_capture_retry=1(?:$|[\s;])/.test(finlabLog.summary ?? '')
-  const fullCaptureDispatch = fullCapture || fullCapturePending
   const lateLaneNotReady = finlabLog?.status === 'error' && !retriablePartialFailure
     && classifyFinLabLateLaneNotReady(`${finlabLog.summary ?? ''} ${finlabLog.error ?? ''}`)
+  // A capture that died on a transport failure is sent again at once as a full capture, once per date and only
+  // before the cutoff. Its own claim leaves the composition-driven full capture available.
+  const transientFailure = finlabLog?.status === 'error' && !retriablePartialFailure && !lateLaneNotReady
+    && classifyFinLabTransientFailure(`${finlabLog.summary ?? ''} ${finlabLog.error ?? ''}`)
+    // At the attempt cap the callback's own error stays the record instead of becoming "watchdog exhausted".
+    && Number.parseInt(schedulerSummaryField(finlabLog, 'dispatch_attempt') ?? '1', 10) < FINLAB_PENDING_WATCHDOG_MAX_ATTEMPTS
+    && !finLabLateRetryCutoffPassed(twDate) && !(await env.KV.get(finLabTransientRetryKey(twDate)))
+  const fullCaptureDispatch = fullCapture || fullCapturePending || transientFailure
   const lateLaneRetryPending = finlabLog?.status === 'triggered'
     && /(?:^|\s)late_lane_retry=1(?:$|[\s;])/.test(finlabLog.summary ?? '')
   const lateLane = lateLaneNotReady || lateLaneRetryPending
-  const retriableFailure = retriablePartialFailure || lateLaneNotReady
+  const retriableFailure = retriablePartialFailure || lateLaneNotReady || transientFailure
   // Past the cutoff the watchdog sends no FinLab (late lanes keep their own cutoff path) for a date closed at
   // the cutoff, a date whose one post-cutoff refetch is out, or a dispatch sent after 22:55 TW still pending
   // without a callback (one sent at or before 22:55 keeps its rescue resend).
@@ -3278,8 +3319,8 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
 
   const triggeredAt = Date.parse(finlabLog.timestamp)
   const ageMs = Number.isFinite(triggeredAt) ? Date.now() - triggeredAt : Number.POSITIVE_INFINITY
-  if (ageMs < FINLAB_PENDING_WATCHDOG_STALE_MS) {
-    return `skipped: FinLab ${lateLaneNotReady ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : 'trigger'} age=${Math.max(0, Math.floor(ageMs / 1000))}s below watchdog threshold`
+  if (ageMs < (transientFailure ? FINLAB_TRANSIENT_RESEND_MIN_AGE_MS : FINLAB_PENDING_WATCHDOG_STALE_MS)) {
+    return `skipped: FinLab ${lateLaneNotReady ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'trigger'} age=${Math.max(0, Math.floor(ageMs / 1000))}s below watchdog threshold`
   }
   if (lateLaneRetryPending && finLabLateRetryCutoffPassed(twDate)) return lateLaneCutoffFailure()
 
@@ -3314,6 +3355,7 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
   }
   await env.KV.put(retryKey, new Date().toISOString(), { expirationTtl: 3600 })
   if (fullCapture) await claimFinLabFullCapture(env, twDate)
+  if (transientFailure) await env.KV.put(finLabTransientRetryKey(twDate), new Date().toISOString(), { expirationTtl: 2 * 86400 })
 
   try {
     // Scope first: a run with nothing to refetch leaves the pending record and its attempt number as they are.
@@ -3328,6 +3370,7 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
     if (head?.status !== finlabLog.status || head?.timestamp !== finlabLog.timestamp) {
       await env.KV.delete(retryKey)
       if (fullCapture) await env.KV.delete(finLabFullCaptureKey(twDate))
+      if (transientFailure) await env.KV.delete(finLabTransientRetryKey(twDate))
       return `skipped: FinLab record changed during the watchdog readiness check run_id=${runId} status=${head?.status ?? 'missing'}`
     }
     // Reserve the attempt before cancellation/spawn so a late callback from the
@@ -3354,6 +3397,7 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
     }))
     const status = classifySchedulerSummary(summary)
     if (fullCapture && status !== 'triggered' && status !== 'success') await env.KV.delete(finLabFullCaptureKey(twDate))
+    if (transientFailure && status !== 'triggered' && status !== 'success') await env.KV.delete(finLabTransientRetryKey(twDate))
     // A start heartbeat that arrived during an unconfirmed (HTML 5xx) dispatch is newer than this outcome.
     const startObserved = await finLabTriggeredOutcomeSuperseded(env, twDate, runId, summary)
     if (!startObserved) await logSchedulerResult(env.KV, 'finlab-v4-backfill', {
@@ -3363,9 +3407,9 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
       run_id: runId,
       run_date: twDate,
     })
-    if (lateLane && status === 'error') {
+    if ((lateLane || transientFailure) && status === 'error') {
       // A definite resend failure leaves no callback to wait for: alert now instead of waiting for the cutoff.
-      const failed = `failed: FinLab watchdog late lane resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
+      const failed = `failed: FinLab watchdog ${lateLane ? 'late lane' : 'transient failure'} resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'error',
         summary: failed,
@@ -3379,12 +3423,12 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
         status: 'blocked', summary: `status=blocked blocked_by=finlab-v4-backfill executed=false; ${failed}`,
         duration_ms: 0, run_id: runId, run_date: twDate,
       })
-      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId)
+      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId, lateLane ? 'late_lane' : 'transient')
       return summary
     }
     await logSchedulerResult(env.KV, 'evening-chain', {
       status: 'triggered',
-      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : 'pending dispatch'} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
+      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'pending dispatch'} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
       duration_ms: 0,
       run_id: runId,
       run_date: twDate,
@@ -3394,6 +3438,7 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
   } catch (error) {
     await env.KV.delete(retryKey)
     if (fullCapture) await env.KV.delete(finLabFullCaptureKey(twDate))
+    if (transientFailure) await env.KV.delete(finLabTransientRetryKey(twDate))
     throw error
   }
 }
@@ -3407,6 +3452,10 @@ export function finLabRequiresFullCapture(text: string | null | undefined): bool
 
 function finLabFullCaptureKey(twDate: string): string {
   return `finlab:full-capture-retry:${twDate}`
+}
+
+function finLabTransientRetryKey(twDate: string): string {
+  return `finlab:transient-retry:${twDate}`
 }
 
 /** Claims the date's single Worker-initiated full capture; false when it was already used. */
@@ -4166,6 +4215,25 @@ export async function processUpdateBatch(
         console.warn(`[Queue] stale post-verify finalizer ignored date=${triggerTime} run_id=${runId}`)
         return
       }
+      if (status === 'waiting') {
+        // PV1105: the learning run may already have failed while this stage held its lease.
+        const { propagateStrategyLearningFailureAfterWaiting } = await import('./strategyLearningRunState')
+        const learningError = await propagateStrategyLearningFailureAfterWaiting(databaseForDataDomain(env, 'ops'), {
+          businessDate: triggerTime, canonicalRunId: runId,
+        }, env.KV, { postVerifyEntryWrittenByCaller: true })
+        if (learningError) {
+          await logSchedulerResult(env.KV, 'post-verify-chain', {
+            status: 'error',
+            summary: `strategy-learning failed before post-verify waited: ${learningError}`,
+            error: learningError,
+            duration_ms: 0,
+            run_id: runId,
+            run_date: triggerTime,
+          })
+          console.warn(`[Queue] post-verify closed as error: strategy-learning already failed date=${triggerTime} run_id=${runId}`)
+          return
+        }
+      }
       const chain = await env.KV.get(`scheduler:run:post-verify-chain:${triggerTime}`, 'json') as {
         status?: 'success' | 'error' | 'running'
         summary?: string
@@ -4753,25 +4821,12 @@ export async function processUpdateBatch(
         throw new Error(`strategy_learning_production_authority_denied:${triggerTime}:${authorityReason}`)
       }
       const policyMutationAllowed = productionAuthorityIntent && currentBusinessDateRun
-      const finalizerCacheMode = policyMutationAllowed ? 'policy-mutation' : 'evidence-only'
-      const finalizerCacheKey = `strategy-learning:finalizer:${triggerTime}:${canonicalRunId}:${finalizerCacheMode}:v5-known-date-publication-fence`
-      const cachedFinalizer = await env.KV.get(finalizerCacheKey, 'json') as {
-        canonical_run_id?: string
-        stages?: Record<string, unknown>
-      } | null
-      const finalizerStageResults: Record<string, unknown> = cachedFinalizer?.canonical_run_id === canonicalRunId
-        ? { ...(cachedFinalizer.stages ?? {}) }
-        : {}
-      const persistFinalizerStage = async (stage: string, result: unknown): Promise<void> => {
-        finalizerStageResults[stage] = result ?? null
-        await env.KV.put(finalizerCacheKey, JSON.stringify({
-          canonical_run_id: canonicalRunId,
-          run_date: triggerTime,
-          mode: finalizerCacheMode,
-          stages: finalizerStageResults,
-          updated_at: new Date().toISOString(),
-        }), { expirationTtl: 7 * 24 * 3600 })
-      }
+      const { openStrategyLearningFinalizerCache } = await import('./strategyLearningFinalizerCache')
+      const {
+        mode: finalizerCacheMode,
+        stages: finalizerStageResults,
+        persist: persistFinalizerStage,
+      } = await openStrategyLearningFinalizerCache(env.KV, { runDate: triggerTime, canonicalRunId, policyMutationAllowed })
       const logFinalizerStage = async (stage: string, status: 'running' | 'cached' | 'success' | 'error', reason?: string): Promise<void> => {
         await logSchedulerResult(env.KV, 'strategy-learning', {
           status: status === 'error' ? 'error' : 'running',
@@ -4892,8 +4947,8 @@ export async function processUpdateBatch(
       `route_backfill_pending=${routeBackfillEligibility.filter((row) => row.status === 'pending_maturity').length}`,
       `reward_source_rows=${rewards.source_rows}`,
       `reward_rows=${rewards.persisted_rows}`,
-      `policy=${policy ? policy.policy_state.status : 'skipped_historical'}`,
-      `production_policy=${productionPolicy ? productionPolicy.state.status : 'skipped_historical'}`,
+      `policy=${policy ? policy.policy_state.status : R33_MONTHLY_PROMOTION_DESIGN_DISABLED}`,
+      `production_policy=${productionPolicy ? productionPolicy.state.status : R33_MONTHLY_PROMOTION_DESIGN_DISABLED}`,
       `evidence_closure=${closureSummary}`,
       `run_scope=${runScope}`,
       `production_authority=${authorityReason}`,
@@ -4974,6 +5029,56 @@ export async function processUpdateBatch(
         const { isStrategyLearningTerminalFailure, propagateStrategyLearningTerminalFailure }
           = await import('./strategyLearningRunState')
         const terminalPolicyClosureFailure = isStrategyLearningTerminalFailure(error)
+      // PV1105: a page that hit D1 overload (11/17, 11/18) failed the whole run. Hand it back at its
+      // durable cursor and retry after a backoff; the budget is per run, counted once the release holds.
+      let failureMessage = errorMessage
+      if (!materializationValidated && !terminalPolicyClosureFailure) {
+        const {
+          isTransientD1Overload,
+          STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES: maxRetries,
+          strategyLearningMaterializeTransientDelaySeconds,
+        } = await import('./strategyLearningRecoveryWatchdog')
+        if (isTransientD1Overload(error)) {
+          const retryKey = `strategy-learning:materialize-transient-retries:${triggerTime}:${canonicalRunId}`
+          const retries = Number.parseInt((await env.KV.get(retryKey)) ?? '0', 10) || 0
+          if (retries < maxRetries) {
+            const retry = retries + 1
+            const delaySeconds = strategyLearningMaterializeTransientDelaySeconds(retry)
+            const { STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX, releaseStrategyLearningPageForRetry }
+              = await import('./strategyLearningRunState')
+            // released_at is kept in the error: later deliveries rewrite updated_at, the watchdog gate must not drift.
+            const released = await releaseStrategyLearningPageForRetry(runStateDb, {
+              ...leaseIdentity,
+              error: `${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX}${retry}/${maxRetries}:at=${Date.now()}:${errorMessage}`,
+            })
+            if (!released) {
+              console.warn(`[Queue] strategy-learning transient release fence lost; queue retry required date=${triggerTime} run_id=${canonicalRunId}`)
+              throw error
+            }
+            await env.KV.put(retryKey, String(retry), { expirationTtl: 7 * 86_400 })
+            await env.UPDATE_QUEUE.send({
+              type: 'strategy_learning_materialize',
+              cursor: 0,
+              cursorKey: durableCursor,
+              triggerTime,
+              runId: canonicalRunId,
+              force: Boolean(msg.force),
+              policyMutationAllowed: msg.policyMutationAllowed,
+              productionAuthorityIntent: state.production_authority_intent === 1,
+              leaseRetryAttempt: 0,
+            }, { delaySeconds } as any)
+            await logSchedulerResult(env.KV, 'strategy-learning', {
+              status: 'running',
+              summary: `transient D1 error; page released cursor=${durableCursor || 'start'} retry=${retry}/${maxRetries} delay_seconds=${delaySeconds}: ${errorMessage.slice(0, 300)}`,
+              duration_ms: 0,
+              run_id: canonicalRunId,
+              run_date: triggerTime,
+            })
+            return
+          }
+          failureMessage = `strategy_learning_materialize_transient_exhausted:retries=${retries}:${errorMessage}`
+        }
+      }
         const transitioned = materializationValidated && !terminalPolicyClosureFailure
           ? await deferStrategyLearningFinalizer(runStateDb, {
               ...leaseIdentity,
@@ -4981,7 +5086,7 @@ export async function processUpdateBatch(
           })
         : await failStrategyLearningRun(runStateDb, {
             ...leaseIdentity,
-          error: errorMessage,
+          error: failureMessage,
         })
       if (!transitioned) {
         console.warn(`[Queue] strategy-learning terminal fence lost; queue retry required date=${triggerTime} run_id=${canonicalRunId}`)
@@ -4990,7 +5095,7 @@ export async function processUpdateBatch(
       if (terminalPolicyClosureFailure || !materializationValidated) {
         await propagateStrategyLearningTerminalFailure(runStateDb, {
           businessDate: triggerTime, canonicalRunId,
-        }, env.KV)
+        }, env.KV, { postVerifyEntryWrittenByCaller: true })
       }
       await Promise.allSettled([
         logSchedulerResult(env.KV, 'strategy-learning', {
@@ -5012,7 +5117,7 @@ export async function processUpdateBatch(
       // finalizer on learning-db; the recovery watchdog owns deferred retries. Outside its
       // lookback nothing would retry, so a manual replay keeps the queue retry.
       const { isStrategyLearningRecoveryWindowDate } = await import('./strategyLearningRecoveryWatchdog')
-      if (!isStrategyLearningRecoveryWindowDate(triggerTime)) throw error
+      if (!(await isStrategyLearningRecoveryWindowDate(env, triggerTime))) throw error
       console.error(`[Queue] strategy-learning ${terminalPolicyClosureFailure || !materializationValidated ? 'failed' : 'deferred to watchdog'}; acknowledged date=${triggerTime} run_id=${canonicalRunId}: ${errorMessage}`)
       return
     } finally {

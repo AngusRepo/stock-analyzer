@@ -10,6 +10,7 @@ Common local commands:
 """
 import math
 import os
+import time
 import modal
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,38 @@ from app.callback_security import (
     sanitize_callback_error,
     sanitize_callback_url,
 )
+
+def _now() -> float:
+    return time.time()
+
+
+# container_elapsed_s: the container time Python can observe for one input, a lower bound
+# of what Modal bills. It starts at this module's import (the container's Python-side cold
+# start) for the first input, or at the previous input's end on a warm container, and stops
+# when the input returns or raises. Not seen: boot before the import (scheduling, image,
+# GPU attach) and the idle scaledown after the last input. Queueing is not billed.
+_CONTAINER_STARTED_AT = _now()
+_container_idle_since: float | None = None
+
+
+def _input_billing_start() -> float:
+    return _container_idle_since or _CONTAINER_STARTED_AT
+
+
+def _container_elapsed_s(billing_start: float) -> float:
+    global _container_idle_since
+    _container_idle_since = _now()
+    return round(_container_idle_since - billing_start, 3)
+
+
+def _tag_container_time(exc: BaseException, billing_start: float) -> None:
+    """A raising input still ends its container time; the caller reads it off the exception."""
+    elapsed = _container_elapsed_s(billing_start)
+    try:
+        exc.container_elapsed_s = elapsed
+    except Exception:
+        pass
+
 
 # Local code mounted into the Modal image during deploy.
 _LOCAL_APP_DIR     = Path(__file__).parent / "app"
@@ -167,6 +200,15 @@ except Exception:
     print("[modal_app] stockvision-retrain-callback secret not found, legacy retrain callback auth remains active")
     retrain_callback_secret = modal.Secret.from_dict({})
 
+# The public web app (fastapi_app) only. No from_dict fallback: a missing secret must fail
+# the deploy, never serve the HTTP routes with an empty token (app/main.py fails closed too).
+#   modal secret create stockvision-ml-service-token ML_SERVICE_SECRET=<token>
+ML_SERVICE_TOKEN_SECRET = "stockvision-ml-service-token"
+ml_service_token_secret = modal.Secret.from_name(
+    ML_SERVICE_TOKEN_SECRET,
+    required_keys=["ML_SERVICE_SECRET"],
+)
+
 runtime_env_secret = modal.Secret.from_dict({
     key: value
     for key, value in {
@@ -177,6 +219,8 @@ runtime_env_secret = modal.Secret.from_dict({
         "FINLAB_SESSION_ID": os.environ.get("FINLAB_SESSION_ID", "").strip(),
         # Chip PIT daily log (docs/chip-pit-contract.md): on for every deploy; deploy with =0 to turn it off.
         "CHIP_PIT_DAILY_RECORD": os.environ.get("CHIP_PIT_DAILY_RECORD", "1").strip(),
+        # Breeze2 remote-code pin (40-hex Hub commit); unset keeps model execution off.
+        "BREEZE2_REASON_MODEL_REVISION": os.environ.get("BREEZE2_REASON_MODEL_REVISION", "").strip(),
     }.items()
     if value
 })
@@ -739,6 +783,10 @@ def retrain_orchestrator(payload: dict) -> dict:
     if journal is not None:
         candidate_version = journal.pin_version(payload, candidate_version)
 
+    def _lifecycle_spawn(model_name, function, train_payload):
+        # Early dispatch only: LifecycleDispatch never spawns without a journal.
+        return journal.spawn("lifecycle/" + model_name, function.spawn, train_payload)
+
     def _lifecycle_call(model_name, function, train_payload):
         if journal is not None:
             return journal.call("lifecycle/" + model_name, function.spawn, train_payload)
@@ -831,6 +879,61 @@ def retrain_orchestrator(payload: dict) -> dict:
         },
     }
     predict_only_models = dict(PREDICT_ONLY_MODEL_NOTES)
+
+    def _base_artifact_payload(model_name: str) -> dict:
+        return {
+            **(_release_model_payload(model_name) if is_release_train else {}),
+            "gcs_prefix": gcs_prefix,
+            "batch_count": batch_count,
+            "output_model_version": candidate_version,
+            "run_date": run_date,
+            "candidate_type": payload.get("candidate_type"),
+            "release_training_contract": release_training_contract,
+            "dataset_snapshot": payload.get("dataset_snapshot"),
+            "as_of_date": payload.get("as_of_date"),
+            "signal_date_max": payload.get("signal_date_max"),
+            "label_known_at_max": payload.get("label_known_at_max"),
+            **({"pit_certification": payload["pit_certification"]} if payload.get("pit_certification") is not None else {}),
+            **({"pit_contract_version": payload["pit_contract_version"]} if payload.get("pit_contract_version") is not None else {}),
+            "max_prep_stale_days": payload.get("max_prep_stale_days"),
+            "label_horizon_days": label_horizon_days,
+        }
+    def _sequence_seq_len_for_target(model_name: str) -> int:
+        key = f"{model_name.lower()}_seq_len"
+        if payload.get(key):
+            return int(payload[key])
+        if payload.get("sequence_seq_len"):
+            return int(payload["sequence_seq_len"])
+        from app.neuralforecast_sequence_runtime import default_seq_len_for_model
+        return default_seq_len_for_model(model_name)
+
+    # Only these start alongside the train groups, and only when the lifecycle is
+    # journal-backed (Wei, 2026-11-18). The sequence targets, and every target of a run
+    # without a journal, keep the serial call at their place in the lifecycle loop.
+    LIFECYCLE_EARLY_SPAWN = ("GNN", "TabM")
+
+    def _lifecycle_spec(target: str):
+        """Child-backed lifecycle targets: (model, function, payload). Others run in-process."""
+        if target == "GNN":
+            return target, train_gnn_graphsage_universal, _base_artifact_payload(target)
+        if target == "TabM":
+            return target, train_tabm_universal, _base_artifact_payload(target)
+        if target in ("PatchTST", "iTransformer"):
+            if not sequence_records:
+                raise RuntimeError("missing_sequence_records_artifact")
+            function = train_patchtst_universal if target == "PatchTST" else train_itransformer_universal
+            return target, function, {
+                **_base_artifact_payload(target),
+                "sequence_records": sequence_records,
+                "seq_len": _sequence_seq_len_for_target(target),
+                "device": payload.get("sequence_device") or "cuda",
+                "sequence_gcs_prefix": sequence_gcs_prefix,
+                "sequence_batch_count": sequence_batch_count,
+            }
+        return None
+
+    from app.lifecycle_dispatch import LifecycleDispatch
+    lifecycle_dispatch = LifecycleDispatch(_lifecycle_spawn, journal_backed=journal is not None)
     try:
         # Spawn requested training groups in parallel
         handles: dict[str, object] = {}
@@ -862,6 +965,13 @@ def retrain_orchestrator(payload: dict) -> dict:
                 "note": spec["note"],
             }
             print(f"[Orchestrator] Spawned group={group} models={spec['models']}")
+
+        # GNN/TabM are independent of the train groups' results; with a journal, start them
+        # now and still collect them below, in target order, after the groups.
+        lifecycle_dispatch.dispatch(
+            artifact_lifecycle_targets,
+            lambda target: _lifecycle_spec(target) if target in LIFECYCLE_EARLY_SPAWN else None,
+        )
 
         tree_result = {}
         aux_train = {}
@@ -968,34 +1078,9 @@ def retrain_orchestrator(payload: dict) -> dict:
         if artifact_lifecycle_targets:
             lifecycle_results: dict[str, dict] = {}
             lifecycle_errors: dict[str, str] = {}
+            # Stage time is the orchestrator's wait after the train groups (the critical-path
+            # cost of lifecycle); per-target times below carry each child's own duration.
             lifecycle_t0 = time.time()
-
-            def _base_artifact_payload(model_name: str) -> dict:
-                return {
-                    **(_release_model_payload(model_name) if is_release_train else {}),
-                    "gcs_prefix": gcs_prefix,
-                    "batch_count": batch_count,
-                    "output_model_version": candidate_version,
-                    "run_date": run_date,
-                    "candidate_type": payload.get("candidate_type"),
-                    "release_training_contract": release_training_contract,
-                    "dataset_snapshot": payload.get("dataset_snapshot"),
-                    "as_of_date": payload.get("as_of_date"),
-                    "signal_date_max": payload.get("signal_date_max"),
-                    "label_known_at_max": payload.get("label_known_at_max"),
-                    **({"pit_certification": payload["pit_certification"]} if payload.get("pit_certification") is not None else {}),
-                    **({"pit_contract_version": payload["pit_contract_version"]} if payload.get("pit_contract_version") is not None else {}),
-                    "max_prep_stale_days": payload.get("max_prep_stale_days"),
-                    "label_horizon_days": label_horizon_days,
-                }
-            def _sequence_seq_len_for_target(model_name: str) -> int:
-                key = f"{model_name.lower()}_seq_len"
-                if payload.get(key):
-                    return int(payload[key])
-                if payload.get("sequence_seq_len"):
-                    return int(payload["sequence_seq_len"])
-                from app.neuralforecast_sequence_runtime import default_seq_len_for_model
-                return default_seq_len_for_model(model_name)
 
             def _validate_timesfm_config() -> dict:
                 import hashlib
@@ -1122,37 +1207,18 @@ def retrain_orchestrator(payload: dict) -> dict:
                 if not target:
                     continue
                 target_t0 = time.time()
+                collected = None
+
+                def _target_timing(error=None) -> dict:
+                    if not lifecycle_dispatch.dispatched(target):
+                        return {"elapsed_s": round(time.time() - target_t0, 3)}
+                    return {"elapsed_s": lifecycle_dispatch.elapsed_s(target, collected, error),
+                            "wall_since_dispatch_s": lifecycle_dispatch.wall_since_dispatch_s(target)}
                 try:
-                    if target == "GNN":
-                        train_payload = _base_artifact_payload(target)
-                        lifecycle_results[target] = _lifecycle_call(target, train_gnn_graphsage_universal, train_payload)
-                    elif target == "TabM":
-                        train_payload = _base_artifact_payload(target)
-                        lifecycle_results[target] = _lifecycle_call(target, train_tabm_universal, train_payload)
-                    elif target == "PatchTST":
-                        if not sequence_records:
-                            raise RuntimeError("missing_sequence_records_artifact")
-                        train_payload = {
-                            **_base_artifact_payload(target),
-                            "sequence_records": sequence_records,
-                            "seq_len": _sequence_seq_len_for_target(target),
-                            "device": payload.get("sequence_device") or "cuda",
-                            "sequence_gcs_prefix": sequence_gcs_prefix,
-                            "sequence_batch_count": sequence_batch_count,
-                        }
-                        lifecycle_results[target] = _lifecycle_call(target, train_patchtst_universal, train_payload)
-                    elif target == "iTransformer":
-                        if not sequence_records:
-                            raise RuntimeError("missing_sequence_records_artifact")
-                        train_payload = {
-                            **_base_artifact_payload(target),
-                            "sequence_records": sequence_records,
-                            "seq_len": _sequence_seq_len_for_target(target),
-                            "device": payload.get("sequence_device") or "cuda",
-                            "sequence_gcs_prefix": sequence_gcs_prefix,
-                            "sequence_batch_count": sequence_batch_count,
-                        }
-                        lifecycle_results[target] = _lifecycle_call(target, train_itransformer_universal, train_payload)
+                    if lifecycle_dispatch.dispatched(target):
+                        collected = lifecycle_results[target] = lifecycle_dispatch.collect(target)
+                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer"):
+                        lifecycle_results[target] = _lifecycle_call(*_lifecycle_spec(target))
                     elif target == "TimesFM":
                         lifecycle_results[target] = _validate_timesfm_config()
                     else:
@@ -1163,7 +1229,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                         }
                     if isinstance(lifecycle_results.get(target), dict) and lifecycle_results[target].get("error"):
                         raise RuntimeError(str(lifecycle_results[target].get("error")))
-                    lifecycle_results[target]["elapsed_s"] = round(time.time() - target_t0, 3)
+                    lifecycle_results[target].update(_target_timing())
                     print(f"[Orchestrator] Artifact lifecycle ok target={target}")
                 except Exception as e:
                     lifecycle_errors[target] = str(e)
@@ -1171,7 +1237,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                         "status": "error",
                         "model": target,
                         "error": str(e),
-                        "elapsed_s": round(time.time() - target_t0, 3),
+                        **_target_timing(e),
                     }
                     print(f"[Orchestrator] Artifact lifecycle failed target={target}: {e}")
 
@@ -1291,6 +1357,14 @@ def retrain_orchestrator(payload: dict) -> dict:
     except Exception as e:
         print(f"[Orchestrator] Train failed: {e}")
         result["stages"]["train"] = {"status": "error", "error": str(e)}
+        # The serial path never started lifecycle children on this failure; leave their
+        # stage as planned and adopt none of their results. Early children exist only with
+        # a journal, which keeps them recorded under this run_id (see abandon).
+        lifecycle_dispatch.abandon()
+    except BaseException:
+        # Input cancellation / interpreter exit: same rule, then let it propagate.
+        lifecycle_dispatch.abandon()
+        raise
 
     if is_release_train:
         try:
@@ -1857,6 +1931,44 @@ def _pipeline_runtime_expected_symbols(
     ]
 
 
+def _assert_pipeline_bundle_rows(model_name: str, rows: object, *, expected: list[str], feature_models: list[str],
+                                 require_rank: bool, r33: bool) -> None:
+    """Every expected symbol exactly once. Outside R33 any row error or missing feature rank
+    fails the bundle; under R33 they are that symbol's coverage (z=0 / prediction_missing,
+    same as the controller closure), and only the structure fails closed."""
+    model_expected_set = set(expected)
+    if not expected or len(model_expected_set) != len(expected):
+        raise ValueError(f"pipeline_modal_{model_name.lower()}_expected_symbol_contract_invalid")
+    if not isinstance(rows, list):
+        raise ValueError(f"pipeline_modal_{model_name.lower()}_results_not_list")
+    observed: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f"pipeline_modal_{model_name.lower()}_row_invalid")
+        symbol = str(row.get("symbol") or row.get("stock_id") or "").strip()
+        if not symbol or (row.get("error") and not r33):
+            raise ValueError(f"pipeline_modal_{model_name.lower()}_row_error:{symbol or '<missing>'}")
+        observed.append(symbol)
+        if require_rank and not r33:
+            rank_scores = row.get("rank_scores")
+            for feature_model in feature_models:
+                value = rank_scores.get(feature_model) if isinstance(rank_scores, dict) else None
+                try:
+                    valid = value is not None and math.isfinite(float(value))
+                except (TypeError, ValueError):
+                    valid = False
+                if not valid:
+                    raise ValueError(
+                        f"pipeline_modal_feature_rank_missing:{symbol}:{feature_model}"
+                    )
+    if (
+        len(rows) != len(expected)
+        or len(set(observed)) != len(observed)
+        or set(observed) != model_expected_set
+    ):
+        raise ValueError(f"pipeline_modal_{model_name.lower()}_cardinality_mismatch")
+
+
 def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
     """Same L3 engine without publication or callback side effects."""
     _setup_env()
@@ -1978,7 +2090,15 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             f"(required={contract.get('seq_len') or 'unknown'} usable=0)"
         )
 
+    from app.r33_prep_rows import stage_runner
+    from app.model_store import _get_bucket
+    # R33-NEW-11: the feature and GNN stages read the sealed prep rows, loaded once.
+    _with_r33_prep = stage_runner(frozen_pool, payload, payloads, bucket_factory=_get_bucket)
+
     def _feature() -> list[dict]:
+        return _with_r33_prep(_feature_rows)
+
+    def _feature_rows() -> list[dict]:
         raw_chunk_size = payload.get("predict_batch_v2_chunk_size")
         try:
             chunk_size = int(raw_chunk_size or len(payloads) or 1)
@@ -1995,7 +2115,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
     def _gnn() -> dict:
         if not _is_active("GNN"):
             return _skip("GNN retired by model_pool")
-        return predict_gnn_graphsage_batch(payloads, pool_snapshot=frozen_pool)
+        return _with_r33_prep(lambda: predict_gnn_graphsage_batch(payloads, pool_snapshot=frozen_pool))
 
     from app.pipeline_prediction_stages import SCOPE, namespace
     stage_journal = SCOPE.get()
@@ -2153,6 +2273,9 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         if _is_active(name)
     ]
 
+    from app.active8_ensemble_runtime import R33_KIND
+    r33_bundle = (frozen_pool.get("active8_ensemble") or {}).get("kind") == R33_KIND
+
     def _assert_exact_rows(
         model_name: str,
         rows: object,
@@ -2160,39 +2283,8 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         expected: list[str] | None = None,
         require_rank: bool = False,
     ) -> None:
-        model_expected = expected_symbols if expected is None else expected
-        model_expected_set = set(model_expected)
-        if not model_expected or len(model_expected_set) != len(model_expected):
-            raise ValueError(f"pipeline_modal_{model_name.lower()}_expected_symbol_contract_invalid")
-        if not isinstance(rows, list):
-            raise ValueError(f"pipeline_modal_{model_name.lower()}_results_not_list")
-        observed: list[str] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError(f"pipeline_modal_{model_name.lower()}_row_invalid")
-            symbol = str(row.get("symbol") or row.get("stock_id") or "").strip()
-            if not symbol or row.get("error"):
-                raise ValueError(f"pipeline_modal_{model_name.lower()}_row_error:{symbol or '<missing>'}")
-            observed.append(symbol)
-            if require_rank:
-                rank_scores = row.get("rank_scores")
-                for feature_model in feature_models:
-                    value = rank_scores.get(feature_model) if isinstance(rank_scores, dict) else None
-                    try:
-                        valid = value is not None and math.isfinite(float(value))
-                    except (TypeError, ValueError):
-                        valid = False
-                    if not valid:
-                        raise ValueError(
-                            f"pipeline_modal_feature_rank_missing:{symbol}:{feature_model}"
-                        )
-        if (
-            len(rows) != len(model_expected)
-            or len(observed) != len(model_expected)
-            or len(set(observed)) != len(observed)
-            or set(observed) != model_expected_set
-        ):
-            raise ValueError(f"pipeline_modal_{model_name.lower()}_cardinality_mismatch")
+        _assert_pipeline_bundle_rows(model_name, rows, expected=expected_symbols if expected is None else expected,
+                                     feature_models=feature_models, require_rank=require_rank, r33=r33_bundle)
 
     _assert_exact_rows("feature", feature_rows, require_rank=True)
     runtime_output_keys = {
@@ -2446,12 +2538,18 @@ def gnn_graphsage_universal_predict(payload: dict) -> dict:
 )
 def train_gnn_graphsage_universal(payload: dict) -> dict:
     """Formal GraphSAGE artifact training and model_pool registration."""
-    _setup_env()
-    cache_receipt = _prepare_training_input_cache_for_payload(payload)
-    from app.gnn_training import train_graphsage_universal
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.gnn_training import train_graphsage_universal
 
-    result = train_graphsage_universal(payload or {})
-    result["training_input_cache"] = cache_receipt
+        result = train_graphsage_universal(payload or {})
+        result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)  # still raised as before
+        raise
     return result
 
 
@@ -2466,17 +2564,24 @@ def train_gnn_graphsage_universal(payload: dict) -> dict:
 )
 def train_tabm_universal(payload: dict) -> dict:
     """Formal TabM torch artifact training and model_pool registration."""
-    _setup_env()
-    cache_receipt = _prepare_training_input_cache_for_payload(payload)
-    from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)  # still raised as before
+        raise
 
     try:
         result = _train_tabm_universal(payload or {})
         result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
         return result
     except Exception as e:
         import traceback
-        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_tabm_universal", "training_input_cache": cache_receipt}
+        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_tabm_universal",
+                "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
 
 
 @app.function(
@@ -4724,17 +4829,34 @@ def finlab_v4_backfill(payload: dict) -> dict:
     import contextlib
     import io
     import json
+    import shutil
     import sys
     import time
     import traceback
+    import uuid
+    from pathlib import Path
 
     for path in ("/root", "/root/tools"):
         if path not in sys.path:
             sys.path.insert(0, path)
+    from tools.finlab_capture_guard import callback_error, clear_deadline, install_deadline, redact
 
     started = time.time()
     run_id = str(payload.get("run_id") or "auto")
     dispatch_attempt = int(payload.get("dispatch_attempt") or 1)
+    # Daily captures took 20-30 min (11/11-11/17). A fetch still running after the budget stops and
+    # reports, instead of Modal killing the call at timeout=7200 without any callback.
+    daily_capture = bool(payload.get("daily_refresh") or payload.get("continue_evening_chain"))
+    deadline_seconds = 3600.0 if daily_capture else 6600.0
+    try:
+        deadline_seconds = float(payload.get("capture_deadline_seconds") or deadline_seconds)
+    except (TypeError, ValueError):
+        pass
+    install_deadline(min(max(deadline_seconds, 60.0), 6600.0))
+    # Each call writes its own directory. The run dir must stay named <run_id> (it is the capture_id),
+    # so a resend of the same run_id that lands on this warm container cannot find the previous
+    # attempt's output (daily_composition_output_already_exists).
+    output_root = Path(str(payload.get("output_dir") or "/tmp/finlab_remote_backfill")) / f"attempt-{dispatch_attempt}-{uuid.uuid4().hex[:12]}"
     controller_env = {
         "FINLAB_CONTROLLER_D1_QUERY_URL": payload.get("controller_d1_query_url"),
         "FINLAB_CONTROLLER_D1_BATCH_URL": payload.get("controller_d1_batch_url"),
@@ -4765,7 +4887,7 @@ def finlab_v4_backfill(payload: dict) -> dict:
         "finlab_v4_remote_backfill.py",
         "--years", str(int(payload.get("years") or 3)),
         "--run-id", run_id,
-        "--output-dir", str(payload.get("output_dir") or "/tmp/finlab_remote_backfill"),
+        "--output-dir", str(output_root),
         "--gcs-prefix", str(payload.get("gcs_prefix") or "finlab/v4/backfill"),
         "--canonical-window-days", str(int(payload.get("canonical_window_days") or 7)),
         "--canonical-d1-chunk-size", str(int(payload.get("canonical_d1_chunk_size") or 250)),
@@ -4898,25 +5020,33 @@ def finlab_v4_backfill(payload: dict) -> dict:
         return result
     except (Exception, SystemExit) as exc:
         duration_ms = int((time.time() - started) * 1000)
-        error = f"{type(exc).__name__}: {exc}"
+        # The summary keeps the `<type>: <message>` head the Worker classifier reads; the error adds
+        # the innermost frames so the run log shows where it failed.
+        error, error_detail = callback_error(exc)
+        trace = redact(traceback.format_exc())[-4000:]
+        print(f"[finlab_v4_backfill] error run_id={run_id} dispatch_attempt={dispatch_attempt} "
+              f"{error_detail}\n{trace}", file=sys.stderr, flush=True)
         result = {
             "status": "error",
             "run_id": run_id,
-            "error": error,
-            "trace": traceback.format_exc()[-4000:],
+            "error": error_detail,
+            "trace": trace,
             "stdout_tail": stdout.getvalue()[-4000:],
             "continue_evening_chain": bool(payload.get("continue_evening_chain")),
             "duration_ms": duration_ms,
             "dispatch_attempt": dispatch_attempt,
             "start_callback": start_callback,
         }
-        result["callback"] = _post_worker_scheduler_callback(payload, result, "error", error, duration_ms, error=error)
+        result["callback"] = _post_worker_scheduler_callback(payload, result, "error", error, duration_ms, error=error_detail)
         stage_progress.finish('failed')
         result['stage_progress'] = stage_progress.snapshot()
         return result
     finally:
         reset(stage_token)
+        clear_deadline()
         sys.argv = old_argv
+        # Only this call's directory. Artifacts are in GCS, where a later attempt's reuse finds them.
+        shutil.rmtree(output_root, ignore_errors=True)
 
 
 # Sealed R33 training capture (K15). Separate from finlab_v4_backfill so the
@@ -5027,6 +5157,7 @@ def finlab_v4_training_capture(payload: dict) -> dict:
     timeout=1800,     # Optuna signal/SLTP trials can take several minutes.
     scaledown_window=60,
     max_containers=2,
+    secrets=[ml_service_token_secret],
 )
 @modal.concurrent(max_inputs=4)
 @modal.asgi_app()

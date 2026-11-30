@@ -1,4 +1,5 @@
-import { validSingleBModel } from './paperStrategyMode'
+import { l4OperatingModeError, R33_ROSTER_ISOTONIC, validSingleBModel } from './paperStrategyMode'
+import { swingExitConfigError } from './paperSwingPolicy'
 import { validateR2Learning } from './l4R2LearningConfig'
 import { validL4FeatureSchema, l4ReleaseEvidenceError } from './l4ReleaseEvidence'
 import { evaluateBoundedLosses } from './riskChecks/p5Losses'
@@ -169,6 +170,9 @@ export interface TradingConfig {
     // S12 structural exits are primary; the fixed paper SL/TP cascade remains
     // the safety fallback. Dynamic priority is comparison-only and inert.
     dynamicExitPriorityEnabled: boolean
+    // Swing −8% stop (NEW-H1d owner) and R33 holding limit; no default, required under R33.
+    swingHardStopPct?: number
+    swingMaxHoldSessions?: number
   }
   position: {
     dailyBuyLimit: number        // 每日自動買入上限 NT$
@@ -260,6 +264,9 @@ export interface TradingConfig {
     // #16 Sector leader correlation bonus (2026-04-21, dannyquant_tw 啟發)
     sectorLeaderBonusPoints: number  // 加分點數（預設 5）
     sectorLeaderCorrThreshold: number // avg 60d corr 觸發門檻（預設 0.7）
+    // HL1-4#a DelistingMonitor：近 8 日成交 session 數 <= 此值即剔除（未設定時預設 2；長休市時由 holiday:* 自動下修）。
+    // 資料品質門檻，不是 alpha 參數 → 不屬於 Optuna search space。
+    delistingMonitorMaxRecentSessions?: number
   }
   rrg: {
     leadingBonus: number         // Leading 象限加分（預設 10）
@@ -368,6 +375,11 @@ export interface TradingConfig {
     // effective clip 套在 baseline + delta 上
     confidence_effective_clip_lo: number  // 預設 0.45（注意：原 hardcode 0.55）
     confidence_effective_clip_hi: number  // 預設 0.75
+    // FG-02/03: ml:adaptive_params 超過 N 個日曆天（台北日期）視為過期：
+    // confidence_delta 以 0 計（regime override 之後套用）、P2 不讀 recent_accuracy_30d
+    // 不放進 DEFAULT_TRADING_CONFIG：effective config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在；
+    // 缺值由 adaptiveParamsFreshness 用 ADAPTIVE_PARAMS_MAX_AGE_DAYS_DEFAULT（7，對齊 controller ML threshold overlay guard）
+    adaptive_params_max_age_days?: number
     // SL/TP 加碼（per market_risk_level）
     sltp_add_orange_sl: number     // 預設 0.3
     sltp_add_orange_tp: number     // 預設 0.3
@@ -391,7 +403,11 @@ export interface TradingConfig {
     night_drop_mild_pct: number        // 夜盤中度跌幅（預設 -0.8 = -0.8%）
     night_drop_severe_adjust: number   // 嚴重跌 entry 調整（預設 0.98 = -2%）
     night_drop_mild_adjust: number     // 中度跌 entry 調整（預設 0.99 = -1%）
-    medium_risk_scale: number          // market_risk=medium 時倉位縮放（預設 0.5）
+    medium_risk_scale: number          // medium_risk_levels 當日 kelly／risk_pct 倉位縮放（預設 0.5）
+    // 哪些 canonical market risk level 套用 medium_risk_scale。未設定／[] = 不套用，等於修正前實際行為
+    // （舊程式比對 'medium' 從未命中）。backtest 補上 canonical level parity 前 validator 只接受 []；Paper 與 backtest 共用這個欄位。
+    // 刻意不放進 DEFAULT_TRADING_CONFIG：加預設會改變 Worker merged config，與既有 release grant 的 trading_config digest 不符。
+    medium_risk_levels?: Array<'green' | 'yellow' | 'orange' | 'red' | 'black'>
   }
   // ── #28b T1.3/T1.4 (2026-04-21): Risk event trigger thresholds ────────────
   // Used by daily-report cron (lib/riskTriggers.ts) to decide when to enqueue
@@ -1654,6 +1670,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
           errors.push(`l4Distribution.sealedExecution requires measured ${checksum} and explicit sample minimum`)
     }
     if (policy.operating_mode != null && !validSingleBModel(policy)) errors.push('single B mode requires its matching complete Paper artifact')
+    if (l4OperatingModeError(policy)) errors.push('l4Distribution R33 feature schema and R33 operating_mode must appear together')
+    if (policy.operating_mode === R33_ROSTER_ISOTONIC && swingExitConfigError(config.exit))
+      errors.push('R33 operating_mode requires exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1)')
     if (policy.strategy_role != null && policy.operating_mode == null) errors.push('strategy_role requires an explicit operating_mode')
     const isolatedCandidate = privateResearch && policy.scope==='private_research'
     if ((!isolatedCandidate && policy.scope!=='paper') || a?.schema_version!=='l4-distribution-v1'
@@ -1734,6 +1753,19 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     if (l2.confidence_effective_clip_lo >= l2.confidence_effective_clip_hi)
       errors.push(`confidence clip lo (${l2.confidence_effective_clip_lo}) must be < hi (${l2.confidence_effective_clip_hi})`)
   }
+  if (l2?.medium_risk_levels !== undefined && (!Array.isArray(l2.medium_risk_levels)
+      || l2.medium_risk_levels.some((level: unknown) => !['green', 'yellow', 'orange', 'red', 'black'].includes(String(level)))))
+    errors.push('L2_formula.medium_risk_levels must be an array of green|yellow|orange|red|black')
+  // Not enableable until parity: backtest_engine keys on the stored v1 level and scales the whole budget, while
+  // Paper keys on the canonical runtime level and scales only kelly / risk_pct (L4 sparse untouched). The backtest
+  // has no canonical-level history, so a non-empty list would make Optuna / replay evidence diverge from Paper.
+  else if (Array.isArray(l2?.medium_risk_levels) && l2.medium_risk_levels.length > 0)
+    errors.push('L2_formula.medium_risk_levels must stay [] until backtest_engine has canonical-level parity with Paper (backtest uses v1 level and whole-budget scaling)')
+  if (l2?.medium_risk_scale !== undefined && !(typeof l2.medium_risk_scale === 'number' && l2.medium_risk_scale >= 0 && l2.medium_risk_scale <= 1))
+    errors.push('L2_formula.medium_risk_scale must be a number in [0, 1]')
+  if (l2?.adaptive_params_max_age_days !== undefined
+      && (!Number.isInteger(l2.adaptive_params_max_age_days) || l2.adaptive_params_max_age_days < 1 || l2.adaptive_params_max_age_days > 30))
+    errors.push('L2_formula.adaptive_params_max_age_days must be an integer 1-30')
   if (typeof config.mlPool?.useEnsembleV2 !== 'boolean')
     errors.push('mlPool.useEnsembleV2 must be boolean')
   if (!isFiniteNumber(config.mlPool?.degradedDampening) || config.mlPool.degradedDampening < 0 || config.mlPool.degradedDampening > 1)
@@ -1969,5 +2001,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     )
       errors.push('alphaFramework.quality.minRegimeSamples must be <= minSamples')
   }
+  // HL1-4#a: data-quality threshold, not an alpha parameter (outside the Optuna search space).
+  const delistingMax = config.screener?.delistingMonitorMaxRecentSessions
+  if (delistingMax != null && (!Number.isInteger(delistingMax) || delistingMax < 0))
+    errors.push('screener.delistingMonitorMaxRecentSessions must be an integer >= 0')
   return errors
 }

@@ -103,7 +103,7 @@ def _snapshot(*, prefixed_checksum: bool = False, business_date: str = "2026-07-
 
 
 def _market_query(_sql, params):
-    assert params == ["2026-07-25", "2026-07-25"]
+    assert params == ["2026-07-25"] * (2 if "canonical_market_index_daily" in _sql else 4)
     if "canonical_market_index_daily" in _sql:
         return [{"trading_date": date, "symbol":"TWOII", "source":"tpex.openapi.tpex_index"}
                 for date in ("2026-07-23","2026-07-24")]
@@ -455,3 +455,49 @@ def test_r33_dry_run_selects_full_window_vintage_other_profiles_unchanged(monkey
     for profile in (TIMEXER_EXO_PROFILE_SCHEMA, "active8-release-model-profiles-v6-timexer-exo131"):
         other = run(profile)
         assert other["sequence_gcs_prefix"] == daily and "r33_sequence_selection" not in other
+
+
+def test_session_price_rows_seek_the_date_index_and_match_the_substr_scan():
+    import sqlite3
+    from services import r33_readiness
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(
+        "CREATE TABLE stock_prices (id INTEGER PRIMARY KEY, stock_id INTEGER NOT NULL, date TEXT NOT NULL,"
+        " UNIQUE(stock_id, date));"
+        "CREATE INDEX idx_prices_stock_date ON stock_prices(stock_id, date);"
+        "CREATE INDEX idx_prices_date_stock ON stock_prices(date, stock_id);")
+    day = datetime(2025, 9, 1)
+    for i in range(500):
+        date = (day + timedelta(days=i)).strftime("%Y-%m-%d")
+        for stock in range(1 + i % 4):
+            # A few legacy timestamp-suffixed rows land on the same session day.
+            db.execute("INSERT INTO stock_prices(stock_id, date) VALUES (?, ?)",
+                       (stock, date + ("T00:00:00" if stock == 3 else "")))
+
+    def rows(sql, params):
+        return [dict(r) for r in db.execute(sql, params)]
+
+    former = """SELECT substr(date, 1, 10) trading_date, COUNT(*) price_rows FROM stock_prices
+                WHERE substr(date, 1, 10) BETWEEN date(?, '{span}') AND date(?)
+                GROUP BY substr(date, 1, 10) ORDER BY trading_date"""
+    seen = {}
+    r33_readiness_sql = []
+    for cutoff in ("2026-01-10", "2026-07-15", "2027-03-01"):
+        new = rows(lifecycle._SESSION_PRICE_ROWS_SQL, [cutoff] * 4)
+        assert new == rows(former.format(span="-45 days"), [cutoff, cutoff])
+        seen[cutoff] = new
+
+        def capture(sql, params):
+            assert params == [cutoff] * 4
+            r33_readiness_sql.append(sql)
+            return rows(sql, params)
+
+        r33_readiness._planned_prediction_dates(cutoff, capture, 10_000)
+        assert rows(r33_readiness_sql[-1], [cutoff] * 4) == rows(former.format(span="-400 days"), [cutoff, cutoff])
+    assert any(r["price_rows"] == 4 for r in seen["2026-01-10"])
+    for sql in (lifecycle._SESSION_PRICE_ROWS_SQL, r33_readiness_sql[-1]):
+        detail = "\n".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, ["2026-07-15"] * 4))
+        assert "SCAN stock_prices" not in detail, detail
+        assert "SEARCH stock_prices USING COVERING INDEX idx_prices_date_stock (date>? AND date<?)" in detail, detail

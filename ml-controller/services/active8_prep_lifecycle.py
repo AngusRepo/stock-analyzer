@@ -295,21 +295,28 @@ def _snapshot_metadata(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+# substr(date) alone cannot seek, so each call walked all of stock_prices (prod 2026-11-27:
+# ~1.07M rows, 3-4 calls a day). The raw range is a superset of the substr() range (a date's
+# first ten characters are its session day), the inner GROUP BY date follows the index order
+# and substr() stays the exact filter and key: 70,530 rows, identical sessions. All four
+# anonymous binds are the cutoff.
+_SESSION_PRICE_ROWS_SQL = """
+        SELECT substr(date, 1, 10) trading_date, SUM(n) price_rows
+          FROM (SELECT date, COUNT(*) n FROM stock_prices
+                 WHERE date >= date(?, '-45 days') AND date < date(?, '+1 day')
+                 GROUP BY date)
+         WHERE substr(date, 1, 10) BETWEEN date(?, '-45 days') AND date(?)
+         GROUP BY substr(date, 1, 10)
+         ORDER BY trading_date
+        """
+
+
 def _latest_market_session(
     cutoff: str,
     *,
     query_fn: Callable[..., list[dict[str, Any]]],
 ) -> tuple[str, dict[str, Any]]:
-    rows = query_fn(
-        """
-        SELECT substr(date, 1, 10) trading_date, COUNT(*) price_rows
-        FROM stock_prices
-        WHERE substr(date, 1, 10) BETWEEN date(?, '-45 days') AND date(?)
-        GROUP BY substr(date, 1, 10)
-        ORDER BY trading_date
-        """,
-        [cutoff, cutoff],
-    )
+    rows = query_fn(_SESSION_PRICE_ROWS_SQL, [cutoff] * 4)
     counts = [
         max(0, int(row.get("price_rows") or 0))
         for row in rows or []

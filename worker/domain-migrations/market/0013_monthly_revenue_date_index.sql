@@ -1,0 +1,12 @@
+-- The evening hot-window manifest (datasetSnapshots.hotWindowManifestSql, deferred to the next
+-- new-grant release in audits/d1-market-reads-20261201/manifest_deferred.patch) reads
+-- MAX(date) and that month's row count. monthly_revenue only had (stock_id, date) indexes, so
+-- both walked the whole table (prod 2026-11-30: 63,504 rows each; 127,008 for the new form
+-- without this index). With it: one seek plus one month (~2,000 rows).
+-- Size: 63,504 rows x ~20 B (7 B 'YYYY-MM' + stock_id + rowid + header) = ~1.3 MB; ~2,000
+-- monthly rows add ~40 KB a month. Write cost: one extra index entry per monthly_revenue insert.
+-- Number 0013: 0011_momentum_pool_definition and 0012_market_regime_factor_packet_revisions
+-- exist on unmerged branches.
+-- Not applied by this change: apply with the normal market migration flow before the Worker.
+-- Rollback: DROP INDEX IF EXISTS idx_monthly_revenue_date_stock;
+CREATE INDEX IF NOT EXISTS idx_monthly_revenue_date_stock ON monthly_revenue(date, stock_id);

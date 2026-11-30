@@ -3,7 +3,7 @@ import test from 'node:test'
 import { buildChampionTradingConfig,validateTradingConfig } from './tradingConfig'
 
 test('existing default policy validates without enabling guessed calibration',()=>{
-  const cfg=buildChampionTradingConfig(null)
+  const cfg=buildChampionTradingConfig({position:{maxPositions:5}})
   assert.deepEqual(validateTradingConfig(cfg),[])
   assert.equal(cfg.circuit.lossGuard,undefined)
   assert.equal(cfg.l4Distribution?.sealedExecution,undefined)

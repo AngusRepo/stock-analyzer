@@ -34,11 +34,21 @@ def test_position_correlation_uses_pairwise_observed_returns_and_positive_edges_
     x=np.sin(np.arange(60))*.01
     rows={s:{'sector':'X'} for s in ['A','B','C']}
     groups,pairs=position_constraints(['A','B','C'],rows,{}, {'A':x.tolist(),'B':x.tolist(),'C':(-x).tolist()},
-        {'max_per_sector':2,'correlation_threshold':.7,'correlation_window':60})
+        {'max_per_sector':2,'correlation_threshold':.7,'correlation_window':60,'min_correlation_overlap':20})
     assert groups['sector:X']['max_count']==2
     assert pairs==[['A','B']]
-    _,missing=position_constraints(['A','B'],rows,{}, {'A':[None]*60,'B':x.tolist()}, {'correlation_threshold':.7,'correlation_window':60})
+    _,missing=position_constraints(['A','B'],rows,{}, {'A':[None]*60,'B':x.tolist()}, {'correlation_threshold':.7,'correlation_window':60,'min_correlation_overlap':20})
     assert missing==[]
+    # The KV minimum overlap owns the rule: 25 shared returns pass at 20 and fail at 30. A context frozen before the
+    # Worker sent the key replays with the numeric contract minimum (20); a present but invalid value fails closed.
+    y=[None]*35+x[35:].tolist()
+    hard={'correlation_threshold':.7,'correlation_window':60}
+    assert position_constraints(['A','B'],rows,{}, {'A':y,'B':y}, {**hard,'min_correlation_overlap':20})[1]==[['A','B']]
+    assert position_constraints(['A','B'],rows,{}, {'A':y,'B':y}, {**hard,'min_correlation_overlap':30})[1]==[]
+    assert position_constraints(['A','B'],rows,{}, {'A':y,'B':y}, hard)[1]==[['A','B']]
+    for bad in (0,2,61,20.,None,'20'):
+        with pytest.raises(ValueError,match='l4_position_correlation_invalid'):
+            position_constraints(['A','B'],rows,{}, {'A':y,'B':y}, {**hard,'min_correlation_overlap':bad})
 
 def test_oos_uncertainty_requires_sealed_model_date_horizon_and_measured_coverage():
     config={'schema_version':SCHEMA,'rotation_mode':'selected_ready_or_filled','expiry':'retain_until_next_seal',

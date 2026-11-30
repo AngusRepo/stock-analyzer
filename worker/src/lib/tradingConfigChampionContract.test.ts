@@ -1,7 +1,9 @@
 import assert from 'node:assert'
 import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
 
-const champion = buildChampionTradingConfig(null)
+// NEW-H1f: trading:config owns maxPositions with no code default, so an empty KV document cannot validate.
+assert.deepEqual(validateTradingConfig(buildChampionTradingConfig(null)), ['position.maxPositions must be a positive integer (trading:config owns it; no default)'])
+const champion = buildChampionTradingConfig({ position: { maxPositions: 5 } })
 
 assert.deepEqual(validateTradingConfig(champion), [], 'default champion trading config must validate cleanly')
 assert.equal(
@@ -24,7 +26,7 @@ assert.equal(
   'mean_variance_alpha_utility',
   'champion allocation objective must blend alpha and risk in one utility',
 )
-assert.equal(champion.alphaFramework.allocation.riskAversion, 2.0)
+assert.equal(champion.alphaFramework.allocation.riskAversion, undefined, 'policy v2 owns riskAversion; no allocation default')
 assert.equal(champion.alphaFramework.scoring.marketHeatExpectedReturnMax, 0.006)
 assert.equal(champion.mlPool.useEnsembleV2, true, 'mlPool.useEnsembleV2 must default on for Modal contract')
 assert.equal(champion.mlPool.degradedDampening, 0.1, 'mlPool.degradedDampening must default to Modal contract baseline')
@@ -48,6 +50,7 @@ const restored = buildChampionTradingConfig({
   mlPool: {
     degradedDampening: 0.2,
   },
+  position: { maxPositions: 5 },
 })
 
 assert.deepEqual(validateTradingConfig(restored), [], 'restored champion config must fill missing nested defaults')

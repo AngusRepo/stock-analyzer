@@ -72,10 +72,12 @@ export interface AlphaFrameworkConfig {
     slateSize: number
     scoreRoundDecimals: number
     objective: string
-    alphaStrength: number
-    riskAversion: number
-    turnoverPenalty: number
-    l2Penalty: number
+    // NEW-H1f: policy v2 owns these in l4Distribution.constraints. A raw copy is read back only while it is
+    // still in KV (stage 1); no code default fills it, so the KV removal shows in the merged view.
+    alphaStrength?: number
+    riskAversion?: number
+    turnoverPenalty?: number
+    l2Penalty?: number
     utilityIterations: number
     weights: Record<AlphaFrameworkRegime, AlphaFrameworkBucketWeights>
   }
@@ -766,10 +768,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       slateSize: 10,
       scoreRoundDecimals: 1,
       objective: 'mean_variance_alpha_utility',
-      alphaStrength: 1.0,
-      riskAversion: 2.0,
-      turnoverPenalty: 0.0,
-      l2Penalty: 0.0,
       utilityIterations: 180,
       weights: {
         bull: {
@@ -976,10 +974,10 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       slateSize: rawAllocation.slateSize ?? rawAllocation.slate_size ?? d.allocation.slateSize,
       scoreRoundDecimals: rawAllocation.scoreRoundDecimals ?? rawAllocation.score_round_decimals ?? d.allocation.scoreRoundDecimals,
       objective: rawAllocation.objective ?? rawAllocation.allocationObjective ?? rawAllocation.allocation_objective ?? d.allocation.objective,
-      alphaStrength: rawAllocation.alphaStrength ?? rawAllocation.alpha_strength ?? d.allocation.alphaStrength,
-      riskAversion: rawAllocation.riskAversion ?? rawAllocation.risk_aversion ?? d.allocation.riskAversion,
-      turnoverPenalty: rawAllocation.turnoverPenalty ?? rawAllocation.turnover_penalty ?? d.allocation.turnoverPenalty,
-      l2Penalty: rawAllocation.l2Penalty ?? rawAllocation.l2_penalty ?? d.allocation.l2Penalty,
+      ...rawAllocationCopy('alphaStrength', rawAllocation.alphaStrength ?? rawAllocation.alpha_strength),
+      ...rawAllocationCopy('riskAversion', rawAllocation.riskAversion ?? rawAllocation.risk_aversion),
+      ...rawAllocationCopy('turnoverPenalty', rawAllocation.turnoverPenalty ?? rawAllocation.turnover_penalty),
+      ...rawAllocationCopy('l2Penalty', rawAllocation.l2Penalty ?? rawAllocation.l2_penalty),
       utilityIterations: rawAllocation.utilityIterations ?? rawAllocation.utility_iterations ?? d.allocation.utilityIterations,
       weights: {
         bull: mergeWeights('bull'),
@@ -1052,6 +1050,11 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
 }
 
 /** Deep merge: KV 值覆蓋 defaults，缺失欄位自動 fallback */
+/** A v2-owned allocation copy is kept only when raw KV still holds it (NEW-H1f stage 1). */
+function rawAllocationCopy(key: 'alphaStrength' | 'riskAversion' | 'turnoverPenalty' | 'l2Penalty', value: unknown) {
+  return value === undefined ? {} : { [key]: value }
+}
+
 function mergeConfig(partial: Partial<any>): TradingConfig {
   const d = DEFAULT_TRADING_CONFIG
   // position 有 2 層 nested sub-object（kelly + swapWeights），需要深層 merge
@@ -1060,6 +1063,8 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     ...partial.position,
     kelly: { ...d.position.kelly, ...(partial.position?.kelly ?? {}) },
     swapWeights: { ...d.position.swapWeights, ...(partial.position?.swapWeights ?? {}) },
+    // NEW-H1f: trading:config owns maxPositions; a missing value fails validation instead of taking a default.
+    maxPositions: partial.position?.maxPositions,
   }
   return {
     ...(partial.l4Distribution ? { l4Distribution: partial.l4Distribution } : {}),
@@ -1738,13 +1743,15 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || a?.release?.model_checksum!==a?.model_checksum
         || !/^[a-f0-9]{64}$/.test(a?.release?.validation_receipt_checksum ?? '')))) errors.push('l4Distribution requires a validated Paper release')
     const schema=(policy as any).policy_schema
-    if (schema!=null && schema!==L4_POLICY_V2) errors.push('l4Distribution.policy_schema is unknown')
-    if (schema===L4_POLICY_V2) {
+    // NEW-H1f: policy v1 is retired; v1 contexts survive only in frozen replays (ml-controller).
+    if (schema!==L4_POLICY_V2) errors.push('l4Distribution.policy_schema must be l4-distribution-policy-v2 (v1 is retired)')
+    else {
       // Risk owns the envelope (exposure/name/count/floor/fees); OPB arms only scale it.
       const opb=policy.opb as any
       if (!c || Object.keys(c).some(k=>!L4_V2_ALLOCATOR_KEYS.has(k)) || typeof c.cost_objective!=='string' || !L4_V2_COST_OBJECTIVES.has(c.cost_objective)
         || !Number.isSafeInteger(c.return_history_lookback_sessions) || Number(c.return_history_lookback_sessions)<60
-        || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0)
+        || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0
+        || ['alpha_strength','turnover_penalty','l2_penalty'].some(k=>!isFiniteNumber(c[k]) || c[k]<0))
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
       if (opb?.schema_version===L4_OPB_V3) {
         const error=l4OpbV3Error(opb)
@@ -1763,11 +1770,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       if (!config.circuit.positionScales) errors.push('l4Distribution v2 requires circuit.positionScales')
       if ('maxPctOfPortfolio' in (config.position as any))
         errors.push('l4Distribution v2 forbids position.maxPctOfPortfolio (risk_config owns the single-name cap)')
-    } else if (!c || !isFiniteNumber(c.exposure_cap) || c.exposure_cap<0 || c.exposure_cap>1
-      || !isFiniteNumber(c.name_cap) || c.name_cap<=0 || c.name_cap>1
-      || !isFiniteNumber(c.min_weight) || c.min_weight<0 || c.min_weight>c.name_cap
-      || !(c.max_positions===null || typeof c.max_positions==='number' && Number.isSafeInteger(c.max_positions) && c.max_positions>0))
-      errors.push('l4Distribution portfolio constraints are invalid')
+    }
     if (!isolatedCandidate) { const error=l4ReleaseEvidenceError(a); if (error) errors.push(error) }
     if (a?.l4plus?.enabled===true) errors.push('l4Distribution L4+ has not passed acceptance')
   }
@@ -1775,6 +1778,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('hardStopPct must be between -0.30 and 0')
   if (config.circuit.maxPositionPct < 0.01 || config.circuit.maxPositionPct > 0.50)
     errors.push('maxPositionPct must be 0.01-0.50')
+  if (!Number.isSafeInteger(config.position.maxPositions) || config.position.maxPositions < 1)
+    errors.push('position.maxPositions must be a positive integer (trading:config owns it; no default)')
   if (config.position.dailyBuyLimit < 0)
     errors.push('dailyBuyLimit must be >= 0')
   if (!isFiniteNumber(config.position.maxQuoteAgeMs) || config.position.maxQuoteAgeMs < 10_000 || config.position.maxQuoteAgeMs > 180_000)
@@ -1922,14 +1927,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.allocation.scoreRoundDecimals must be an integer between 0 and 6')
     if (!['mean_variance_alpha_utility', 'alpha_utility_sparse', 'sparse_tangent_inverse_risk'].includes(allocation.objective))
       errors.push('alphaFramework.allocation.objective must be mean_variance_alpha_utility, alpha_utility_sparse, or sparse_tangent_inverse_risk')
-    if (!isFiniteNumber(allocation.alphaStrength) || allocation.alphaStrength < 0 || allocation.alphaStrength > 10)
-      errors.push('alphaFramework.allocation.alphaStrength must be 0-10')
-    if (!isFiniteNumber(allocation.riskAversion) || allocation.riskAversion < 0 || allocation.riskAversion > 100)
-      errors.push('alphaFramework.allocation.riskAversion must be 0-100')
-    if (!isFiniteNumber(allocation.turnoverPenalty) || allocation.turnoverPenalty < 0 || allocation.turnoverPenalty > 1)
-      errors.push('alphaFramework.allocation.turnoverPenalty must be 0-1')
-    if (!isFiniteNumber(allocation.l2Penalty) || allocation.l2Penalty < 0 || allocation.l2Penalty > 1)
-      errors.push('alphaFramework.allocation.l2Penalty must be 0-1')
+    // NEW-H1f stage 1: the v2-owned copies may be absent; while present they keep their old ranges.
+    for (const [key, max] of [['alphaStrength', 10], ['riskAversion', 100], ['turnoverPenalty', 1], ['l2Penalty', 1]] as const)
+      if (allocation[key] !== undefined && (!isFiniteNumber(allocation[key]) || allocation[key]! < 0 || allocation[key]! > max))
+        errors.push(`alphaFramework.allocation.${key} must be 0-${max}`)
     if (!Number.isInteger(allocation.utilityIterations) || allocation.utilityIterations < 40 || allocation.utilityIterations > 500)
       errors.push('alphaFramework.allocation.utilityIterations must be an integer between 40 and 500')
     const regimes: AlphaFrameworkRegime[] = ['bull', 'bear', 'volatile', 'sideways']

@@ -97,6 +97,7 @@ void (async () => {
   }))
   kv.store.set('trading:config', JSON.stringify({
     signal: { buySignalScore: 0.51 },
+    position: { maxPositions: 5 },
     L2_formula: {
       confidence_risk_mult: 0.01,
       confidence_perf_mult: 0.01,

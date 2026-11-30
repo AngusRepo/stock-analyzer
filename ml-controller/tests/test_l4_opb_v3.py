@@ -12,7 +12,7 @@ from services.l4_opb_selection import (LEDGER_SCHEMA_V2, OPB_SCHEMA, OPB_SCHEMA_
 
 ENVELOPE = {'exposure_cap': .45, 'name_cap': .25, 'max_positions': 5, 'min_weight': .03,
             'buy_cost': .001425, 'sell_cost': .004425}
-CONSTRAINTS = {'risk_aversion': 2., 'alpha_strength': 1., 'return_history_lookback_sessions': 252,
+CONSTRAINTS = {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., 'return_history_lookback_sessions': 252,
                'cost_objective': 'entry_round_trip_v1'}
 
 
@@ -67,8 +67,8 @@ def select(rows, value=None, envelope=ENVELOPE, **kwargs):
 
 def test_v3_arms_override_selection_parameters_and_never_the_exposure():
     arms = {a['id']: a for a in arm_policies(policy(), ENVELOPE)}
-    assert arms['base']['constraints'] == {'risk_aversion': 2., 'alpha_strength': 1., **ENVELOPE}
-    assert arms['alpha_tilt']['constraints'] == {'risk_aversion': .5, 'alpha_strength': 1., **ENVELOPE}
+    assert arms['base']['constraints'] == {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., **ENVELOPE}
+    assert arms['alpha_tilt']['constraints'] == {'risk_aversion': .5, 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., **ENVELOPE}
     assert arms['ridge']['constraints']['l2_penalty'] == .02
     assert {a['constraints']['exposure_cap'] for a in arms.values()} == {.45}
     assert {a['constraints']['name_cap'] for a in arms.values()} == {.25}

@@ -813,6 +813,30 @@ async function lifecycleTickContext(env: Bindings, nowMs: number): Promise<Lifec
   return { newL4Distribution: config?.l4Distribution != null, dispatchedDate: null, nowMs }
 }
 
+type OutsideWindowFact = { date: string; run: string | null; state: string }
+
+function outsideWindowReportKey(row: OutsideWindowFact): string {
+  return `allocator-ev-lifecycle:outside-window-reported:${row.date}:${row.run || 'none'}:${row.state}`
+}
+
+/** The outside-window facts the window tick would list for this date once it leaves the window. */
+function outsideWindowFacts(
+  businessDate: string,
+  lifecycle: AllocatorEvLifecycleRow | null,
+  postPipelineStage: PostPipelineStageRow | null,
+): OutsideWindowFact[] {
+  const facts: OutsideWindowFact[] = []
+  if (lifecycle && NON_TERMINAL_LIFECYCLE_STATES.includes(lifecycle.state)) {
+    facts.push({ date: businessDate, run: lifecycle.upstream_run_id, state: String(lifecycle.state) })
+  }
+  const stageStatus = String(postPipelineStage?.status ?? '')
+  if (postPipelineStage && (POST_PIPELINE_INCOMPLETE_STATUSES as readonly string[]).includes(stageStatus)) {
+    facts.push({ date: businessDate, run: postPipelineStage.canonical_run_id ?? null, state: `post_pipeline_${stageStatus}` })
+  }
+  if (!lifecycle && !postPipelineStage) facts.push({ date: businessDate, run: null, state: 'post_pipeline_missing' })
+  return facts
+}
+
 /** Reports a fact once per key; a KV failure reports it again next tick instead of losing the tick.
  *  Only the first `maxFenced` fresh keys are fenced: a fact the report text cannot list is reported next tick. */
 async function reportOnce(kv: KVNamespace, keys: string[], nowMs: number, maxFenced = Infinity): Promise<{ fresh: boolean[]; fenceFailed: boolean }> {
@@ -971,8 +995,7 @@ async function runAllocatorEvLifecycleWindow(
     ...gapScan.gaps.map(date => ({ date, run: null, state: 'post_pipeline_missing' })),
   ].sort((a, b) => b.date.localeCompare(a.date) || a.state.localeCompare(b.state))
   // Fence only after the report text exists: a tick that dies before returning reports it again.
-  const { fresh, fenceFailed } = await reportOnce(env.KV, unowned.map(row =>
-    `allocator-ev-lifecycle:outside-window-reported:${row.date}:${row.run || 'none'}:${row.state}`), nowMs, OUTSIDE_WINDOW_LISTED_MAX)
+  const { fresh, fenceFailed } = await reportOnce(env.KV, unowned.map(outsideWindowReportKey), nowMs, OUTSIDE_WINDOW_LISTED_MAX)
   const newlyOutside = unowned.filter((_, index) => fresh[index])
   const failed = incomplete > 0 || newlyOutside.length > 0
   const listed = newlyOutside.slice(0, OUTSIDE_WINDOW_LISTED_MAX).map(row => `${row.date}:${row.state}`).join(',')
@@ -1243,11 +1266,18 @@ async function runAllocatorEvLifecycleDate(
     const head = await readL4PortfolioPlan(env)
     if (head && head.signal_date > businessDate) {
       // The closure only holds while the day's plan is the head. Once a later session's plan replaced
-      // it neither the chain nor this watchdog can close the day, so it is reported once with the
-      // post-pipeline's own cause rather than as a closure gap.
+      // it neither the chain nor this watchdog can close the day, so it is reported once per post-pipeline
+      // run with the post-pipeline's own cause rather than as a closure gap. The head plan is not in the
+      // key: the head moves every session, and keying on it re-reported 11-23 on 11/25, 11/26 and 11/27.
       const runId = postPipelineStage?.canonical_run_id ?? 'none'
       const { fresh } = await reportOnce(env.KV,
-        [`allocator-ev-lifecycle:head-advanced-reported:${businessDate}:${runId}:${head.plan_id}`], ctx.nowMs)
+        [`allocator-ev-lifecycle:head-advanced-reported:${businessDate}:${runId}`], ctx.nowMs)
+      // The date leaving the window in the state reported here is the same fact (11-23 red again on 11/30),
+      // so that state's outside-window keys are fenced with this report. A state reached after it (a manual
+      // redispatch left running) is a new fact and stays reported when the date leaves the window.
+      if (fresh[0]) {
+        await reportOnce(env.KV, outsideWindowFacts(businessDate, lifecycle, postPipelineStage).map(outsideWindowReportKey), ctx.nowMs)
+      }
       const text = `allocator EV lifecycle post-pipeline unrecoverable head_advanced date=${businessDate} `
         + `head_signal_date=${head.signal_date} post_pipeline_status=${postPipelineStage?.status ?? 'missing'} `
         + `post_pipeline_attempts=${Number(postPipelineStage?.attempt_count ?? 0)} `

@@ -290,6 +290,81 @@ test('(f) once the next session plan is the head, an unclosed past date is repor
   assert.equal(f.enqueued.length, 0)
 })
 
+const LEFT_WINDOW = Date.parse('2026-12-01T14:00:00Z')
+
+function headAdvancedPast1123({ postPipeline = true } = {}) {
+  const f = fixture()
+  const advance = (planId: string, signalDate: string) => {
+    const next = plan(planId, signalDate, { A: .02 })
+    f.paper.sqlite.prepare(`INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json)
+      VALUES(?,1,?,?,1,?,?)`).run(planId, next.signal_date, next.policy_identity, SNAPSHOT, JSON.stringify(next))
+    f.paper.sqlite.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(planId)
+  }
+  advance(id('4'), '2026-11-24')
+  if (postPipeline) f.stage('2026-11-23', 'post_pipeline_chain', 'error', { attempt_count: 2, last_error: 'D1_ERROR: overloaded' })
+  const leftWindow = () => runAllocatorEvLifecycleWatchdog(f.env, undefined, { nowMs: LEFT_WINDOW })
+  return { ...f, advance, leftWindow }
+}
+
+test('(f2) the head advancing again (a new plan_id each session) does not re-report the same date (11-23 red 11/25-27)', async () => {
+  const f = headAdvancedPast1123()
+  assert.match(await f.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced.*manual_review_required/)
+  f.advance(id('5'), '2026-11-25')
+  const next = await f.tick()
+  assert.match(next, /^status=success /)
+  assert.match(next, /2026-11-23=ok:.*head_advanced.*head_signal_date=2026-11-25.*already_reported/)
+  assert.equal(f.enqueued.length, 0)
+})
+
+test('(f3) a date reported head_advanced is not reported again when it leaves the window (11-23 red again 11/30)', async () => {
+  const f = headAdvancedPast1123()
+  assert.match(await f.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced/)
+  // 2026-12-01 (Tue) 22:00 TW: the window is 11-25..12-01, so 11-23 is outside with post_pipeline_error.
+  const left = await f.leftWindow()
+  assert.match(left, /window=2026-11-25\.\.2026-12-01 /)
+  assert.match(left, /outside_window_new=0 outside_window_known=1 /)
+  assert.doesNotMatch(left, /outside_window_unowned/)
+  assert.match(left, /^status=success /)
+  // A date that also carries a non-terminal lifecycle row (its own run, not the post-pipeline's) leaves the
+  // window with both facts fenced.
+  const g = headAdvancedPast1123()
+  g.learning.sqlite.prepare(`INSERT INTO allocator_ev_daily_lifecycle(business_date,state,upstream_run_id,attempt_count,updated_at)
+    VALUES('2026-11-23','snapshot_ready','pipeline-dispatch:2026-11-23:lifecycle-run',1,'2026-11-24 06:00:00')`).run()
+  assert.match(await g.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced/)
+  const both = await g.leftWindow()
+  assert.match(both, /outside_window_new=0 outside_window_known=2 /)
+  assert.doesNotMatch(both, /outside_window_unowned/)
+  // No post-pipeline row and no lifecycle row: the gap scan's post_pipeline_missing fact is the one fenced.
+  const h = headAdvancedPast1123({ postPipeline: false })
+  assert.match(await h.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced.*post_pipeline_status:missing/)
+  const missing = await h.leftWindow()
+  assert.match(missing, /outside_window_new=0 outside_window_known=1 /)
+  assert.doesNotMatch(missing, /outside_window_unowned/)
+})
+
+test('(f4) a state reached after the head_advanced report (a manual redispatch left running) is reported when the date leaves the window', async () => {
+  const f = headAdvancedPast1123()
+  assert.match(await f.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced.*post_pipeline_status:error/)
+  f.ops.sqlite.prepare(`UPDATE pipeline_stage_runs SET status='running', attempt_count=3, lease_expires_at='2026-11-24 00:00:00'
+    WHERE business_date='2026-11-23' AND stage='post_pipeline_chain'`).run()
+  assert.match(await f.tick(), /^status=success .*2026-11-23=ok:.*head_advanced.*post_pipeline_status:running.*already_reported/)
+  const left = await f.leftWindow()
+  assert.match(left, /^status=failed .*outside_window_new=1 /)
+  assert.match(left, /outside_window_unowned=2026-11-23:post_pipeline_running /)
+})
+
+test('(f5) a new post-pipeline run for the same date is reported again', async () => {
+  const f = headAdvancedPast1123()
+  assert.match(await f.tick(), /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced/)
+  f.ops.sqlite.prepare(`UPDATE pipeline_stage_runs SET canonical_run_id='pipeline-dispatch:2026-11-23:rerun', attempt_count=1
+    WHERE business_date='2026-11-23' AND stage='post_pipeline_chain'`).run()
+  const rerun = await f.tick()
+  assert.match(rerun, /^status=failed .*2026-11-23=failed:.*unrecoverable_head_advanced.*manual_review_required/)
+  assert.match(await f.tick(), /^status=success .*2026-11-23=ok:.*already_reported/)
+  // The new run's state was fenced with its own report.
+  assert.match(await f.leftWindow(), /outside_window_new=0 outside_window_known=1 /)
+})
+
 test('(g) a date that left the window with an unfinished post-pipeline and no lifecycle row is reported once', async () => {
   const f = fixture()
   f.stage('2026-11-12', 'pipeline_execution', 'success')

@@ -52,7 +52,8 @@ assert(
   'TXF change must use the source-reported move (prior settlement price), not close minus the prior close',
 )
 assert(
-  source.includes("session = 'night'") && source.includes('canonicalNightFallback'),
+  source.includes("session = 'night'") &&
+    source.includes('const bestTxfNight = chooseBestMarketSeries(finlabTxfNight, taifexNightSnapshot ? [taifexNightSnapshot] : [])'),
   'TXF night should fall back to canonical_futures_daily night when TAIFEX live night is unavailable',
 )
 

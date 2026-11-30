@@ -4,7 +4,7 @@
  * 只用後端已有欄位（pending-buys 的 execution_preview、planned_allocation、today_fills、market_price）；
  * 沒有資料的欄位（5 分 K 序列、盤後反事實、明日候選）不做也不編造。
  */
-import { checklistEvidence, checklistNumbers, checklistUnknownReason, evidenceTime } from './pendingEntryChecklist'
+import { checklistBullet, checklistEvidence, checklistNumbers, checklistUnknownReason, evidenceTime, type ChecklistBullet } from './pendingEntryChecklist'
 import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pendingBuyTradePreview'
 import { currentDisplayPrice } from './pendingBuyDisplay'
 import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, formatS12IntradayStructureBadge, formatS12IntradayStructureState, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
@@ -76,7 +76,8 @@ export const CONDITION_LABELS: Record<string, string> = {
 export const CONDITION_KEYS = CONDITION_GROUPS.flatMap((g) => g.keys)
 
 export type CondTone = 'ok' | 'warn' | 'fail' | 'na' | 'rec'
-export interface SimCondition { key: string; label: string; tone: CondTone; value: string; /** 原始代碼，只放 title。 */ raw?: string }
+export interface SimCondition { key: string; label: string; tone: CondTone; value: string; /** 原始代碼，只放 title。 */ raw?: string
+  /** 實際 vs 門檻（觸 ORH、≥VWAP、強於0050、ATR）；面板畫 bullet 條，完整文字留在 value。 */ bullet?: ChecklistBullet | null }
 
 /**
  * 五檔品質（Worker finlabL5MarketData L5QuoteQuality.status：pass／degraded／blocked，沒有報價時配置器寫 null）。
@@ -256,6 +257,7 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     const source = ['ma60', 'opening_limit', 'atr_once'].includes(key) && typeof evidence.conditions[key] !== 'boolean' ? daily : signal
     let value = v === null ? checklistUnknownReason(key, !!signal) : ''
     const numbers = checklistNumbers(key, key === 'atr_once' && or15?.atr_once ? or15 : source ?? null)
+    const bullet = v === null ? null : checklistBullet(key, key === 'atr_once' && or15?.atr_once ? or15 : source ?? null)
     if (numbers && numbers !== '等待原始檢查數值') value = numbers
     if (key === 'plan' && plan) value = `權重 ${(plan.target_weight * 100).toFixed(2)}% · 封存 ${evidenceTime(plan.finalized_at)}`
     if (key === 'position' && fills?.shares) value = partial
@@ -276,7 +278,7 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     let tone: CondTone = v === true ? 'ok' : v === false ? 'warn' : 'na'
     if (key === 'ma60') tone = 'rec'
     else if (v === false && (TERMINAL_KEYS.has(key) || (key === 'atr_once' && atrVeto))) tone = 'fail'
-    return { key, label: CONDITION_LABELS[key], tone, value }
+    return { key, label: CONDITION_LABELS[key], tone, value, bullet }
   })
   const firstBlocker = conds.findIndex((c) => c.tone === 'fail' || c.tone === 'warn')
 

@@ -168,7 +168,8 @@ async function buildMarketRiskFallback(env: Bindings, reason: string) {
     riskStatus: 'unavailable',
     riskUnavailableReason: reason,
     runtimeRisk,
-    riskSummary: `本機 market_risk 資料不可用，暫以 Yahoo VIX / TWII 20日波動率顯示。原因：${reason}`,
+    // The reason stays in riskUnavailableReason (admin-only); the public summary never carries a raw error.
+    riskSummary: '市場風險資料暫時讀不到，暫以 Yahoo VIX／加權指數 20 日波動率顯示。',
     calculatedAt: new Date().toISOString(),
     contextFactors: [],
     usMarketSignal: null,
@@ -214,6 +215,7 @@ import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
 import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
+import { publicMarketRisk } from '../lib/marketRiskPublic'
 import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
 import { rateLimitMiddleware } from '../lib/rateLimit'
 import { withCache, TTL } from '../lib/cache'
@@ -2028,13 +2030,6 @@ market.get('/indices', async (c) => {
       twoii,
       txfDay,
       txfNight,
-      futuresSources: {
-        finlabDaily: ['futures_price', 'canonical_futures_daily.day', 'canonical_futures_daily.night', 'futures_institutional_investors_trading_summary', 'tw_taifex_futures_large_trader'],
-        liveDayFallback: taifexDay ? 'TAIFEX MIS fetchTaifexDayClose' : null,
-        liveNight: taifexNightSnapshot ? 'TAIFEX MIS fetchTaifexNightClose' : null,
-        canonicalNightFallback: hasMarketSeriesData(finlabTxfNight) ? 'FinLab canonical_futures_daily night' : null,
-        dahuApiConfigured: false,
-      },
       updatedAt: new Date().toISOString(),
     }
   }, { freshSeconds: MARKET_INDICES_FRESH_SECONDS, staleSeconds: MARKET_INDICES_STALE_SECONDS, waitUntil: requestWaitUntil(c) })
@@ -2552,12 +2547,23 @@ ml.get('/predict/:stockId', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 
 // GET /api/market/risk — 取最新大盤風險（快取30分鐘）
+// Public: the market fields only (publicMarketRisk). The trading level, regime monitors and outlook are admin-only.
 market.get('/risk', async (c) => {
-  // Public; KV already holds the packet (invalidated by marketRiskMaterialization on a new row).
   c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
+  return c.json(publicMarketRisk(await loadMarketRiskPacket(c)))
+})
+
+// GET /api/market/risk/runtime — the full packet, including runtimeRisk (the level Paper buys/halts use).
+market.get('/risk/runtime', authMiddleware, adminMiddleware, async (c) => {
+  c.header('Cache-Control', 'private, no-store')
+  return c.json(await loadMarketRiskPacket(c))
+})
+
+// KV holds the full packet (invalidated by marketRiskMaterialization on a new row); both routes read it.
+async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string, any>> {
   const cacheKey = 'market:risk:latest:v21-runtime-level'
   const cached = await c.env.KV.get(cacheKey)
-  if (cached) return c.json(JSON.parse(cached))
+  if (cached) return JSON.parse(cached)
 
   // 從 D1 取最新一筆
   let row: any | null = null
@@ -2569,13 +2575,13 @@ market.get('/risk', async (c) => {
     const message = error instanceof Error ? error.message : String(error)
     const fallback = await buildMarketRiskFallback(c.env, message)
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   if (!row) {
     const fallback = await buildMarketRiskFallback(c.env, 'market_risk_empty')
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   const regimeState = await readMarketRegimeState(c.env.KV).catch(() => null)
@@ -2741,8 +2747,8 @@ market.get('/risk', async (c) => {
   const untilTwMidnight = 86400 - Math.floor(((Date.now() + 8 * 3600_000) % 86400_000) / 1000)
   const ttl = Math.max(60, Math.min(runtimeRisk?.status === 'ready' ? 1800 : 300, untilTwMidnight))
   await c.env.KV.put(cacheKey, JSON.stringify(data), { expirationTtl: ttl })
-  return c.json(data)
-})
+  return data
+}
 
 // GET /api/market/risk/history?days=30 — 歷史風險趨勢
 market.get('/risk/history', async (c) => {

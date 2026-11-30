@@ -1,3 +1,4 @@
+import { validateAlphaModelOrder } from '../../../worker/src/lib/alphaModelRoster'
 export type ModelUpgradeStage =
   | 'production_slot_member'
   | 'l2_feature_sidecar_member'
@@ -39,12 +40,14 @@ export const MODEL_POOL_ACTIVE_ALPHA_MODEL_IDS = [
 ] as const
 
 // Only the published ensemble owns the replacement slot. Research artifacts do not.
+// Same rule as the Worker and controller (eight-model orders or an R33 roster, e.g. the 4-model R33 release).
 export function formalModelSlots(order?: readonly string[]): string[] {
   if (!order) return [...MODEL_POOL_ACTIVE_ALPHA_MODEL_IDS]
-  const legacy = [...MODEL_POOL_ACTIVE_ALPHA_MODEL_IDS] as string[]
-  const timeXer = legacy.map(name => name === 'DLinear' ? 'TimeXer' : name)
-  if (![legacy, timeXer].some(expected => expected.length === order.length && expected.every((name, i) => name === order[i]))) return []
-  return [...order]
+  try {
+    return validateAlphaModelOrder([...order])
+  } catch {
+    return []
+  }
 }
 
 export const MODEL_POOL_FORMAL_L3_SLOT_IDS = MODEL_POOL_ACTIVE_ALPHA_MODEL_IDS

@@ -162,7 +162,8 @@ function GateProgress({ row, groups = CONDITION_GROUPS }: { row: SimRow; groups?
         const checked = conds.some(({ c }) => c.tone !== 'na' && c.tone !== 'rec')
         const done = checked && passed === required.length
         return (
-          <span key={g.title} className="gseg" style={{ width: g.keys.length * 12 + 30 }}>
+          <span key={g.title} className="gseg" style={{ width: g.keys.length * 17 + 40 }}>
+            <b className="gt">{g.title}</b>
             <span className="bar">
               {conds.map(({ c, i }) => <i key={c.key} className={`${c.tone} ${i === row.firstBlocker ? 'first' : ''}`} title={`${c.label}：${c.tone === 'na' ? '尚未檢查' : c.value}`} />)}
             </span>
@@ -175,7 +176,7 @@ function GateProgress({ row, groups = CONDITION_GROUPS }: { row: SimRow; groups?
 }
 
 function GateHeader({ groups = CONDITION_GROUPS }: { groups?: typeof CONDITION_GROUPS }) {
-  return <span className="gates">{groups.map((g) => <span key={g.title} className="gseg" style={{ width: g.keys.length * 12 + 30 }}>{g.title}</span>)}</span>
+  return <span className="gates">{groups.map((g) => <span key={g.title} className="gseg" style={{ width: g.keys.length * 17 + 40 }}>{g.title}</span>)}</span>
 }
 
 /** 卡在哪：第一個未通過或等待中的關卡＋實際數值；已結束寫結束原因；已成交不另寫。 */
@@ -206,12 +207,12 @@ function RefFlag({ row }: { row: SimRow }) {
 function Legend({ view }: { view: SimroomView }) {
   return (
     <div className="legend">
-      <span><i style={{ background: 'var(--ok)' }} />通過</span>
-      <span><i style={{ background: 'var(--warn)' }} />等待中</span>
-      <span><i style={{ background: 'var(--fail)' }} />未通過</span>
-      <span><i style={{ background: 'var(--na)' }} />{view === 'premarket' ? '開盤後檢查' : '尚未檢查'}</span>
-      <span><i style={{ background: 'repeating-linear-gradient(135deg,#3a4150 0 2px,#22262f 2px 4px)' }} />僅記錄</span>
-      <span><i style={{ outline: '2px solid #fff', outlineOffset: 1, background: 'var(--fail)' }} />第一個卡住的關卡</span>
+      <span><i className="sq ok" />通過</span>
+      <span><i className="sq warn" />等待中</span>
+      <span><i className="sq fail" />未通過</span>
+      <span><i className="sq" />{view === 'premarket' ? '開盤後檢查' : '尚未檢查'}</span>
+      <span><i className="sq rec" />僅記錄</span>
+      <span><i className="sq warn first" />第一個卡住的關卡</span>
       <span><b className="sr-up">▲</b> 漲 <b className="sr-down">▼</b> 跌</span>
       <span><b className="flag" style={{ margin: 0 }}>!</b> 參考價差 &gt;20%，不自動算股數</span>
     </div>
@@ -265,41 +266,19 @@ function SidePanel({ row, onOpenChart, orhPending, panelRef }: { row: SimRow; on
       <div className="px">{formatPrice(row.price ?? row.prevClose)}{row.price != null ? <small><Change row={row} /></small> : <small className="text-muted-foreground">{row.prevClose != null ? '昨收' : ''}</small>}</div>
       <PriceLadder row={row} width={290} height={34} orhPending={orhPending} showDistance />
       {row.blockerText && row.status !== 'filled' && (
-        <p className="mt-1 text-[11px] text-muted-foreground">{row.blockerText}</p>
+        <p className="mt-1 text-[13px] text-muted-foreground">{row.blockerText}</p>
       )}
-      {row.owner === 's12' && row.s12Text && <p className="mt-1 text-[11px] text-muted-foreground">S12 結構：{row.s12Text}</p>}
+      {row.owner === 's12' && row.s12Text && <p className="mt-1 text-[13px] text-muted-foreground">S12 結構：{row.s12Text}</p>}
       {(() => {
         // 實際執行狀態（item-aware）：execution_status＋最近執行註記，例如報價過期、已重報價、部分成交。
         const executionBadge = row.executionBadge
-        return <p className="mt-1 text-[11px] text-muted-foreground" title={executionBadge.description}>執行狀態：{executionBadge.label}</p>
+        return <p className="mt-1 text-[13px] text-muted-foreground" title={executionBadge.description}>執行狀態：{executionBadge.label}</p>
       })()}
-      {row.partial && <p className="mt-1 text-[11px] text-muted-foreground">{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</p>}
+      {row.partial && <p className="mt-1 text-[13px] text-muted-foreground">{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</p>}
       {row.riskSkip && <p className="mt-1 border-l-2 border-warn pl-2 text-[11px] text-warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</p>}
-      {row.debateLabel && <p className="mt-1 text-[11px] text-muted-foreground" title="辯論只做觀察，不影響進場">{row.debateLabel}</p>}
+      {row.debateLabel && <p className="mt-1 text-[13px] text-muted-foreground" title="辯論只做觀察，不影響進場">{row.debateLabel}</p>}
       {cells.length > 0 && <div className="vals">{cells.map((c) => <div key={c.k} className={`v ${c.tone ?? ''}`}><div className="k">{c.k}</div><div className="n">{c.v}</div></div>)}</div>}
       {emptyCells.length > 0 && <p className="pend">尚無數值：{emptyCells.join('、')}</p>}
-      {CONDITION_GROUPS.map((g) => {
-        // 還沒檢查的條件不畫空框，收成一行名稱；有結果的才畫格子。
-        const checked = g.keys.filter((key) => row.conditions[CONDITION_KEYS.indexOf(key)].tone !== 'na')
-        const pending = g.keys.filter((key) => row.conditions[CONDITION_KEYS.indexOf(key)].tone === 'na').map((key) => row.conditions[CONDITION_KEYS.indexOf(key)].label)
-        return (
-        <div key={g.title}>
-          <div className="vgroup">{g.title}{!checked.length && <span> · 尚未檢查：{pending.join('、')}</span>}</div>
-          {checked.length > 0 && <div className="vals cond">
-            {checked.map((key) => {
-              const i = CONDITION_KEYS.indexOf(key)
-              const c = row.conditions[i]
-              // 數值直接寫出來（手機沒有 hover）；左側色條＋符號表示狀態；還沒檢查的寫「—」。
-              return <div key={key} className={`v ${c.tone === 'na' ? '' : c.tone} ${i === row.firstBlocker ? 'first' : ''} ${c.tone !== 'na' && c.value.length > 8 ? 'wide' : ''}`} aria-label={`${c.label} ${COND_TEXT[c.tone]}`}>
-                <div className="k">{c.label}</div>
-                <div className="n">{c.tone === 'na' ? '—' : <>{c.tone === 'ok' ? '✓ ' : c.tone === 'fail' ? '✕ ' : c.tone === 'warn' ? '… ' : ''}{c.value}</>}</div>
-              </div>
-            })}
-          </div>}
-          {checked.length > 0 && pending.length > 0 && <p className="pend">尚未檢查：{pending.join('、')}</p>}
-        </div>
-        )
-      })}
     </div>
   )
 }
@@ -471,7 +450,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                   <td data-label="預估股數">{row.refFlag ? <span className="text-warn">待確認</span> : formatShares(row.estimatedShares)}</td>
                   <td className="l wide" data-label="20 日 K 線"><CandleSpark bars={bars[row.symbol] ?? []} /></td>
                   <td className="l wide" data-label="20 日區間 · 距高點"><RangeCell values={(bars[row.symbol] ?? []).map((b) => b.close)} /></td>
-                  <td className="l dotcell" data-label="進場關卡"><span className="sr-gate-head"><GateHeader groups={groups} /></span><GateProgress row={row} groups={groups} /><BlockerCell row={row} premarket />{row.debateLabel && <div className="why">{row.debateLabel}</div>}</td>
+                  <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} groups={groups} /><BlockerCell row={row} premarket />{row.debateLabel && <div className="why">{row.debateLabel}</div>}</td>
                 </tr>
               ))}
             </tbody>
@@ -509,7 +488,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                     <td className="px" data-label={post ? '最後價 · 漲跌' : '現價 · 漲跌'}>{formatPrice(row.price)}{row.price != null && <div className="chg"><Change row={row} /></div>}</td>
                     <td className="l ladder wide" data-label={post ? '價格梯' : '價格梯 · 距觸發'}>{row.completed ? <span className="text-muted-foreground">—</span> : <PriceLadder row={row} width={160} showDistance={!post} orhPending={orhPending} />}</td>
                     {post && <td data-label="成交">{row.fill ? `${formatPrice(row.fill.avgPrice)} × ${formatNumber(row.fill.shares, 0)}` : '—'}</td>}
-                    <td className="l dotcell" data-label="進場關卡"><span className="sr-gate-head"><GateHeader /></span><GateProgress row={row} /><BlockerCell row={row} /></td>
+                    <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} /><BlockerCell row={row} /></td>
                     <td data-label="配置"><AllocCell row={row} maxWeight={maxWeight} /></td>
                   </tr>
                 </FragmentRow>
@@ -531,13 +510,58 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
         {status && <div className="sr-meta">{status}</div>}
       </div>
       <div className={`sr-main ${withDetail && current ? '' : 'solo'}`} ref={mainRef}>
-        <div className="sr-panel">
+        <div className="sr-panel sr-tbl">
           {table}
           {rows.length > 0 && <Legend view={view} />}
         </div>
         {withDetail && current && <SidePanel row={current} onOpenChart={onOpenChart} orhPending={orhPending} panelRef={sideRef} />}
+        {withDetail && current && <ConditionPanel row={current} />}
       </div>
-      {view === 'premarket' && rows.length > 0 && <p className="mt-1 text-[11px] text-muted-foreground">資料日 {formatDateShort(dataDate ?? clock.date)}{dataDate && dataDate !== clock.date ? '（不是今天）' : ''} · 觸發價與追價上限 09:15 開盤 15 分鐘高點確定後才有值</p>}
+      {view === 'premarket' && rows.length > 0 && <p className="mt-1 text-[13px] text-muted-foreground">資料日 {formatDateShort(dataDate ?? clock.date)}{dataDate && dataDate !== clock.date ? '（不是今天）' : ''} · 觸發價與追價上限 09:15 開盤 15 分鐘高點確定後才有值</p>}
+    </div>
+  )
+}
+
+/** 選中個股的進場條件：放在表格正下方、三組並排（11/30 Wei：右側太長、左側一片空白）。 */
+function ConditionPanel({ row }: { row: SimRow }) {
+  return (
+    <div className="sr-panel sr-conds" aria-label={`${row.symbol} ${row.name} 進場條件`}>
+      <div className="sr-ttl"><b>進場條件</b><span>{row.symbol} {row.name}</span></div>
+      <div className="cgrid">
+      {CONDITION_GROUPS.map((g) => {
+        // 還沒檢查的條件不畫空框，收成一行名稱；有結果的才畫格子。
+        const checked = g.keys.filter((key) => row.conditions[CONDITION_KEYS.indexOf(key)].tone !== 'na')
+        const pending = g.keys.filter((key) => row.conditions[CONDITION_KEYS.indexOf(key)].tone === 'na').map((key) => row.conditions[CONDITION_KEYS.indexOf(key)].label)
+        return (
+        <div key={g.title}>
+          <div className="vgroup">{g.title}{!checked.length && <span> · 尚未檢查：{pending.join('、')}</span>}</div>
+          {checked.length > 0 && <ul className="conds">
+            {checked.map((key) => {
+              const i = CONDITION_KEYS.indexOf(key)
+              const c = row.conditions[i]
+              // 每條一列：狀態格（形狀＋顏色，同表格）｜名稱｜數值；數值直接寫出來（手機沒有 hover）。
+              return <li key={key} className={`${c.tone} ${i === row.firstBlocker ? 'first' : ''}`} aria-label={`${c.label} ${COND_TEXT[c.tone]}`}>
+                <i className={`sq ${c.tone === 'na' ? '' : c.tone}`} aria-hidden="true" />
+                <span className="k">{c.label}</span>
+                {c.bullet ? (
+                  // 實際 vs 門檻：白線＝門檻（置中），條長＝實際值，顏色＝狀態；完整說明在 title。
+                  <span className="n bul" title={c.value}>
+                    <svg viewBox="0 0 200 14" preserveAspectRatio="none" aria-hidden="true">
+                      <rect x="0" y="4" width="200" height="6" rx="3" className="trk" />
+                      <rect x="0" y="4" width={200 * c.bullet.fill} height="6" rx="3" className="bar" />
+                      <line x1="100" x2="100" y1="0" y2="14" className="thr" />
+                    </svg>
+                    <span className="bv">{c.bullet.actual} / {c.bullet.threshold} <em>{c.bullet.gap}</em></span>
+                  </span>
+                ) : <span className="n">{c.value}</span>}
+              </li>
+            })}
+          </ul>}
+          {checked.length > 0 && pending.length > 0 && <p className="pend">尚未檢查：{pending.join('、')}</p>}
+        </div>
+        )
+      })}
+      </div>
     </div>
   )
 }

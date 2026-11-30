@@ -186,10 +186,14 @@ export function humanOrderReason(order: any): OrderReasonView {
   const entry = money(note.ml_entry)
   if (entry) {
     const parts = [`計畫進場 ${entry}`]
-    const stop = money(note.ml_stop)
-    const t1 = money(note.ml_t1)
+    // Show the stop and target armed at the fill (effective_*). The ML plan prices stay in the raw
+    // note only: a swing position never exits on them.
+    const swing = typeof note.exit_input_source === 'string' && note.exit_input_source.startsWith('swing_')
+    const stop = money('effective_initial_stop' in note ? note.effective_initial_stop : note.ml_stop)
+    const t1 = swing ? null : money('effective_tp1' in note ? note.effective_tp1 : note.ml_t1)
     if (stop) parts.push(`停損 ${stop}`)
     if (t1) parts.push(`目標 ${t1}`)
+    if (swing) parts.push('無目標價')
     return { text: parts.join(' · '), raw }
   }
   if (note.reason) return { text: humanEntryReason(note.reason, fallback), raw }

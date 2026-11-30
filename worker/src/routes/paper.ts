@@ -16,6 +16,7 @@ import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4As
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
 import { displayQuoteSymbols, projectDisplayQuotes } from '../lib/paperDisplayQuotes'
 import { readSwingState } from '../lib/paperSwingLifecycle'
+import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { verifyJWT }  from '../lib/auth'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
@@ -865,6 +866,9 @@ paper.get('/positions', async (c) => {
   const l4Context = positions?.length
     ? await loadPositionL4Context(c.env, new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10))
     : { status: 'unavailable' as const, reason: 'no_positions' }
+  const swingCfg = positions?.length ? await getTradingConfig(c.env.KV).catch(() => null) : null
+  const swingClosed = closureMemo(c.env.KV)
+  const swingToday = twToday()
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
@@ -879,6 +883,9 @@ paper.get('/positions', async (c) => {
     const unrealizedPnlPct = costBasis > 0 ? (unrealizedPnl / costBasis * 100) : 0
     const rawCanonicalLifecycle = normalizeCanonicalTradeLifecycle(pos.trade_lifecycle_json) ?? canonicalLifecycleMap.get(pos.symbol) ?? null
     const swing=readSwingState(rawCanonicalLifecycle)
+    const swingExit = swing
+      ? swingCfg ? await swingExitView(swing, swingCfg, swingToday, swingClosed) : { error: 'trading_config_unavailable' }
+      : null
     const calibration = swing ? null : resolveS12TwCalibrationArtifact(s12CalibrationArtifacts, {
       entryCohort: s12TwEntryCohortFromState(rawCanonicalLifecycle?.entry?.s12?.state),
       marketSegment: marketBySymbol.get(pos.symbol) ?? 'UNKNOWN',
@@ -935,6 +942,7 @@ paper.get('/positions', async (c) => {
           }
         : null,
       canonical_trade_lifecycle: canonicalLifecycle,
+      swing_exit: swingExit,
       l4_assessment: positionL4Assessment(l4Context, pos.symbol),
     }
   }))

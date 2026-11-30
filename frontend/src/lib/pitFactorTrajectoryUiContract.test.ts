@@ -25,6 +25,10 @@ assert.doesNotMatch(componentSource, /window\.setTimeout\(\s*\(\) => setPlayback
 assert.match(componentSource, /writingMode: 'vertical-rl'/, 'Y-axis explanation must use upright vertical Chinese text')
 assert.doesNotMatch(componentSource, /rotate\(-90/, 'Y-axis explanation must not require the reader to tilt their head')
 assert.ok(componentSource.indexOf('四象限判讀說明') < componentSource.indexOf('<svg'), 'quadrant explanations must sit outside the XY plotting surface')
+// Trading-room stock view (a few points): half height, quadrant names in the plot corners instead of the four cards.
+assert.match(componentSource, /\{scope === 'group' && <div className="mb-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="四象限判讀說明">/, 'guide cards only on the homepage group view')
+assert.match(componentSource, /scope === 'stock' && QUADRANT_GUIDES\.map/, 'stock view writes quadrant names inside the plot')
+assert.match(componentSource, /const STOCK_HEIGHT = 320/, 'stock view plot is about half the group height')
 assert.doesNotMatch(homeSource, /xl:grid-cols-\[minmax\(0,3fr\)_minmax\(380px,2fr\)\]/, 'home trajectory panel must not remain constrained to the old 40% side column')
 assert.match(homeSource, /xl:grid-cols-2/, 'recommendations and trajectory must use a 1:1 desktop split')
 assert.match(homeSource, /data-home-boot-overlay/, 'homepage must mask unresolved initial API placeholders with one loading transition')

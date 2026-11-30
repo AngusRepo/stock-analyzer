@@ -179,6 +179,9 @@ test('an empty nightly hot-drain preflight computes no per-symbol anchors', () =
   const source = { ...configured,
    scanEligibilitySql: probeAnchors(configured.scanEligibilitySql!),
    archiveScan: { ...configured.archiveScan!, eligibilitySql: probeAnchors(configured.archiveScan!.eligibilitySql) } }
+  // The counter must be wired into both predicates, or "0 anchors" would pass vacuously.
+  assert.match(source.scanEligibilitySql, /anchor_probe\(newer\.date\)/)
+  assert.match(source.archiveScan.eligibilitySql, /anchor_probe\(newer\.date\)/)
   const cutoff = day(450)
   anchors = 0
   assert.equal(db.prepare(buildBoundedRetentionSelect(source, ['id','symbol','date'])).all(cutoff, 100, 1 << 30).length, 0)

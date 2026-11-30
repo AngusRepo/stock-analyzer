@@ -31,9 +31,9 @@ test('AUD-5/AUD-24 wiring: one relock to the sized lot book, fills annotated as 
   assert.ok(entry.includes("fill_model: 'authoritative_depth_vwap'") && !/\bslippage_ticks:/.test(entry), 'entry fill annotation')
   assert.equal(exit.split("fill_model: 'authoritative_depth_vwap'").length - 1, 3, 'exit depth fills (detail and both sell notes) are annotated')
   // Placement: only notes whose fill came from resolvePositionExitSellFill (depth VWAP) carry the annotation;
-  // the EOD paths fill through resolveExitSellFill (1-tick model) and stay unannotated.
+  // the EOD paths fill through resolveExitSellFill (KV fillSlippageTicks model) and stay unannotated.
   const eod = exit.slice(exit.indexOf('export async function runEODExit'), exit.indexOf('export async function pollIntradayStopLoss'))
-  assert.ok(eod.includes('resolveExitSellFill(quote)') && !eod.includes('fill_model'))
+  assert.ok(eod.includes('resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))') && !eod.includes('fill_model'))
   const intraday = exit.slice(exit.indexOf('export async function pollIntradayStopLoss'))
   const notes = intraday.split('buildSellOrderNote({').slice(1)
   assert.equal(notes.length, 2)

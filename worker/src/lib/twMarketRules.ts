@@ -52,6 +52,20 @@ export function normalizeTwLimitPrice(price: number, side: 'buy' | 'sell'): numb
   return snapToTwPriceTick(price, side === 'buy' ? 'floor' : 'ceil')
 }
 
+// Walks down one legal tick at a time, so a step that crosses a band boundary
+// uses the lower band's tick (50 -> 49.95, not 49.9). Never goes below one tick.
+export function stepDownTwPriceTicks(price: number, ticks: number): number {
+  let current = snapToTwPriceTick(price, 'floor')
+  const steps = Math.max(0, Math.floor(Number(ticks) || 0))
+  for (let step = 0; step < steps && current > 0; step += 1) {
+    const tickBelow = getTwTickSize(current - TW_TICK_SNAP_EPSILON)
+    const next = snapToTwPriceTick(Math.round((current - tickBelow) * 100) / 100, 'floor')
+    if (next <= 0) break
+    current = next
+  }
+  return current
+}
+
 export function buildTwOrderLegs(shares: number): TwOrderLeg[] {
   const normalizedShares = Math.max(0, Math.floor(Number(shares) || 0))
   const boardShares = Math.floor(normalizedShares / 1000) * 1000

@@ -7,7 +7,7 @@ import { batchGetClosingMarksByDomain, batchGetClosingPricesByDomain } from './p
 import { batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
 import { sessionMarkDateIssues } from './paperValuationDate'
-import { calcCommission, calcTax, resolveMarketSellFill } from './paperTradeMath'
+import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote } from './paperOrderAccounting'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { reconcilePendingBuyDebates, setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -307,7 +307,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     bestAsk: quote?.ask,
     intradayLow: quote?.low,
     intradayHigh: quote?.high,
-    slippageTicks: 1,
+    slippageTicks: resolveFillSlippageTicks(cfg),
     requireBestBid: true,
   })
   if (!fill.fillable || fill.fillPrice == null) {

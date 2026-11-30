@@ -1,6 +1,12 @@
 import type { TradingConfig } from './tradingConfig'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
-import { buildTwOrderLegs, getTwTickSize, normalizeTwLimitPrice, snapToTwPriceTick } from './twMarketRules'
+import { buildTwOrderLegs, getTwTickSize, normalizeTwLimitPrice, snapToTwPriceTick, stepDownTwPriceTicks } from './twMarketRules'
+
+/** trading:config.position.fillSlippageTicks as a non-negative integer (KV default 1). */
+export function resolveFillSlippageTicks(cfg: Pick<TradingConfig, 'position'>): number {
+  const raw = Number(cfg.position?.fillSlippageTicks ?? 1)
+  return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 1
+}
 
 export const PAPER_COMMISSION_CONTRACT = 'tw-equity-per-leg-floor-v1' as const
 
@@ -31,9 +37,11 @@ export function applySlippage(price: number, side: 'buy' | 'sell', ticks = 1, da
     if (dailyTurnover < 10_000_000) extraTicks = 3
     else if (dailyTurnover < 50_000_000) extraTicks = 1
   }
-  const slippage = tickSize * (ticks + extraTicks)
-  const slippedPrice = side === 'buy' ? price + slippage : Math.max(price - slippage, tickSize)
-  return snapToTwPriceTick(slippedPrice, side === 'buy' ? 'ceil' : 'floor')
+  const totalTicks = Math.max(0, Math.floor(Number(ticks) || 0)) + extraTicks
+  // Sell side walks legal ticks so a step across a band edge uses the lower band's tick (100 -> 99.9).
+  if (side === 'sell') return stepDownTwPriceTicks(price, totalTicks)
+  const slippedPrice = price + tickSize * totalTicks
+  return snapToTwPriceTick(slippedPrice, 'ceil')
 }
 
 export interface LimitBuyFillInput {

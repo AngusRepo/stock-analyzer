@@ -18,7 +18,7 @@ import { executionBookTimingAges } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { recordSellSettlement } from './paperMarketData'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
-import { calcCommission, calcTax, resolveLimitBuyFill, resolveMarketSellFill } from './paperTradeMath'
+import { calcCommission, calcTax, resolveFillSlippageTicks, resolveLimitBuyFill, resolveMarketSellFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { buildSellOrderNote } from './paperOrderAccounting'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
@@ -1130,7 +1130,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         bestAsk: weakQuote.ask,
         intradayLow: weakQuote.low,
         intradayHigh: weakQuote.high,
-        slippageTicks: 1,
+        slippageTicks: resolveFillSlippageTicks(cfg),
         requireBestBid: true,
       })
       if (!sellFill.fillable || sellFill.fillPrice == null) {
@@ -2727,6 +2727,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const twExecutionGate = resolveTwEquityExecutionGate({
       lotType,
       marketDataLotType: finLabL5Quote?.lotType ?? 'board_lot',
+      bookSourceTime: authoritativeSnapshot.selectedSourceTime,
+      bookConfirmedAt: authoritativeSnapshot.selectedReceivedAt,
+      bookConfirmationMode: authoritativeSnapshot.observations
+        .find((observation) => observation.source === authoritativeSnapshot.selectedSource)?.confirmationMode ?? null,
     })
     if (!twExecutionGate.allowed) {
       recordActiveExecutionStatus(

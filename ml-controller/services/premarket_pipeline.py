@@ -184,7 +184,7 @@ def load_state(receipt, *, client=None, postwrite_only=False):
     if hashlib.sha256(raw).hexdigest()!=receipt['checksum']:raise ValueError('premarket_state_checksum')
     return decode_pipeline_state_envelope(raw)['state']
 
-def validate_context(receipt, context, *, now=None):
+def validate_context(receipt, context, *, now=None, read_holiday=None):
     now=now or datetime.now(timezone.utc)
     tw=now.astimezone(timezone(timedelta(hours=8)))
     # Wei's one-day realtime-paper recovery keeps the actual capture time.
@@ -226,6 +226,13 @@ def validate_context(receipt, context, *, now=None):
     max_age_minutes = 105 if (paper_recovery or opening_recovery) else 120
     if now-cutoff>timedelta(minutes=max_age_minutes) and not (after_close_recovery or late_recovery):raise ValueError('premarket_context_stale')
     if context['checksum']!=worker_digest({k:v for k,v in context.items() if k!='checksum'}):raise ValueError('premarket_context_checksum')
+    # Same calendar owner as the Worker chain (weekend + holiday:YYYY-MM-DD KV).
+    # A closed day or a non-adjacent seal would write immutable claims that the
+    # next session's context can never match. Strict reads: KV failure raises.
+    from services.tw_trading_calendar import is_trading_day, previous_trading_day
+    if not is_trading_day(context['trade_date'],read_holiday=read_holiday):raise ValueError('premarket_non_trading_day')
+    if receipt['run_date']!=previous_trading_day(context['trade_date'],read_holiday=read_holiday):
+        raise ValueError('premarket_signal_date_invalid')
 
 def dispatch(receipt,context,*,jobs_client,client=None):
     validate_context(receipt,context)
@@ -373,6 +380,9 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
     b=bucket(client);root='gs://'+b.name+'/'
     if not input_uri.startswith(root):raise ValueError('premarket_input_bucket_mismatch')
     body=json.loads(b.blob(input_uri[len(root):]).download_as_bytes());receipt,context=body['receipt'],body['context']
+    # One calendar observation per resume; the per-node checks below only re-check the clock.
+    from services.tw_trading_calendar import memoized_reader
+    read_holiday=memoized_reader()
     completed_only=os.environ.get('PIPELINE_PREMARKET_COMPLETED_ONLY')=='1'
     if sum(map(bool,(serving_only,postwrite_only,postclose_only,completed_only)))>1:
         raise ValueError('premarket_execution_scope_conflict')
@@ -400,9 +410,9 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
         # Research cannot open a second allocation window. Validate the sealed
         # capture time, then require both serving phase receipts before work.
         captured=datetime.fromisoformat(context['cutoff'].replace('Z','+00:00'))
-        validate_context(receipt,context,now=captured+timedelta(seconds=1))
+        validate_context(receipt,context,now=captured+timedelta(seconds=1),read_holiday=read_holiday)
     else:
-        validate_context(receipt,context)
+        validate_context(receipt,context,read_holiday=read_holiday)
     if receipt != read_seal(receipt['run_date'],receipt['run_id'],client=client):
         raise ValueError('premarket_seal_mismatch')
     if postwrite_only:
@@ -480,7 +490,7 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
         from services.premarket_publication import record
         record(state,client=client)
     for node in nodes[completed:]:
-        if not (postwrite_only or postclose_only):validate_context(receipt,context)
+        if not (postwrite_only or postclose_only):validate_context(receipt,context,read_holiday=read_holiday)
         key=p+'/phases/'+node.__name__+'.json.gz'; blob=b.blob(key)
         try:
             if postwrite_only:

@@ -49,13 +49,16 @@ vendor value is kept:
 CLI (local files only, no network, no D1):
   python tools/finlab_rights_adjustment.py <capture>/raw/daily_price_full_vintage \
       --announcements dividend_announcement.parquet --out DIR [--stock-ids ids.json] \
-      [--replay [--replay-from canonical_market_daily=YYYY-MM-DD,stock_prices=YYYY-MM-DD]] \
-      [--allow-rebase-runs RUN_ID,...] [--preview-results preview_prod.json]
+      [--table-starts canonical_market_daily=YYYY-MM-DD,stock_prices=YYYY-MM-DD] [--replay] \
+      [--first-stored first_stored_prod.json] [--allow-rebase-runs RUN_ID,...] \
+      [--preview-results preview_prod.json]
 writes DIR/plan.csv, DIR/statements.csv, DIR/receipt.json and the D1 dry-run SQL
-(preview / explain / apply / rollback; one preview SELECT per line); --replay checks
-them on a local SQLite copy of the capture (from each table's production start
-date with --replay-from); --preview-results takes the preview run on production
-and writes apply_pending.sql / rollback_pending.sql with the pending statements only.
+(first_stored / preview / explain / apply / rollback; one SELECT per line in first_stored and
+preview). --first-stored takes first_stored.sql run on production and anchors the consistency
+guard at each stock's first stored row (without it, at --table-starts); --replay checks the
+statements on a local SQLite copy of the capture loaded from --table-starts; --preview-results
+takes the preview run on production and writes apply_pending.sql / rollback_pending.sql with the
+pending statements only.
 """
 from __future__ import annotations
 
@@ -167,7 +170,7 @@ def plan_rights_adjustment(close: pd.DataFrame, adj_close: pd.DataFrame, events:
     for e in events.itertuples(index=False):
         row = {**e._asdict(), "status": "applied", "prev_date": None, "prev_close": None, "open": None, "close": None,
                "ref": None, "ref_no_rights": None, "limit_low": None, "limit_high": None,
-               "k_vendor": None, "k_no_rights": None, "k_expect": None, "m": 1.0}
+               "adj_prev": None, "adj_ex": None, "k_vendor": None, "k_no_rights": None, "k_expect": None, "m": 1.0}
         rows.append(row)
         if e.terms != 1:
             row["status"] = "ambiguous_terms"; continue
@@ -185,7 +188,7 @@ def plan_rights_adjustment(close: pd.DataFrame, adj_close: pd.DataFrame, events:
         prev = dates[i - 1]
         p, x = c.iloc[i - 1], c.iloc[i]
         ap, ax = adj[e.symbol].get(prev), adj[e.symbol].get(e.ex_date)
-        row.update(prev_date=prev, prev_close=p, close=x)
+        row.update(prev_date=prev, prev_close=p, close=x, adj_prev=ap, adj_ex=ax)
         if not all(np.isfinite(v) and v > 0 for v in (p, ap, ax)):
             row["status"] = "gap_before_ex_date"; continue
         if e.price >= p:
@@ -210,7 +213,8 @@ def plan_rights_adjustment(close: pd.DataFrame, adj_close: pd.DataFrame, events:
             row["status"] = "negligible"; continue
         row["m"] = m
     return pd.DataFrame(rows, columns=[*events.columns, "status", "prev_date", "prev_close", "open", "close", "ref",
-                                       "ref_no_rights", "limit_low", "limit_high", "k_vendor", "k_no_rights",
+                                       "ref_no_rights", "limit_low", "limit_high", "adj_prev", "adj_ex",
+                                       "k_vendor", "k_no_rights",
                                        "k_expect", "m"])
 
 
@@ -299,20 +303,27 @@ def _lit(value) -> str:
     return repr(float(value))
 
 
-def _factor_ratio(table: str, key: str, key_value: str, prev: str, ex: str, extra: str = "") -> str:
-    """Stored factor(prev) / factor(ex) from two rows of the same stock (NULL when a row is missing)."""
-    one = lambda d: (f"(SELECT adj_close / close FROM {table} WHERE {key}={key_value}{extra} "
-                     f"AND date={_lit(d)} AND close > 0 AND adj_close > 0)")
-    return f"({one(prev)} / {one(ex)})"
+def _adj(table: str, key: str, key_value: str, day: str, extra: str = "") -> str:
+    return (f"(SELECT adj_close FROM {table} WHERE {key}={key_value}{extra} AND date={_lit(day)} "
+            f"AND adj_close > 0)")
+
+
+def _adj_ratio(table: str, key: str, key_value: str, a: str, b: str, extra: str = "") -> str:
+    """Stored adj_close(a) / adj_close(b) of one stock (NULL when a row is missing). Only adjusted
+    closes: the legacy stock_prices mirror has rows whose raw close is not FinLab's (e.g. a pre-ex
+    close stored net of the cash dividend), so a close-based factor would misread them."""
+    return f"({_adj(table, key, key_value, a, extra)} / {_adj(table, key, key_value, b, extra)})"
+
+
+def _near(expr: str, value: float) -> str:
+    return f"ABS({expr} / {_lit(value)} - 1) < {D1_RATIO_TOL}"
 
 
 REBASE_LINEAGE = "$.adjusted_rebase_repair"
 
 
 def _rebased(symbol: str, allow_runs: tuple[str, ...]) -> str:
-    """The stock has canonical rows rewritten by a daily adjusted-rebase repair (other than allowed runs).
-    A rebase writes the corrected capture date-ascending, so one that stopped part way leaves rows before
-    its stop corrected while the ex-date pair still reads as pending: applying m there would double it."""
+    """The stock has canonical rows marked by a daily adjusted-rebase repair (other than allowed runs)."""
     cond = f"json_type(lineage_json,'{REBASE_LINEAGE}') IS NOT NULL"
     if allow_runs:
         cond += (f" AND COALESCE(json_extract(lineage_json,'{REBASE_LINEAGE}.run_id'),'') "
@@ -321,42 +332,121 @@ def _rebased(symbol: str, allow_runs: tuple[str, ...]) -> str:
             f"AND source='finlab.price' AND {cond})")
 
 
-def d1_statements(plan: pd.DataFrame, stock_ids: dict | None = None,
-                  allow_rebase_runs: tuple[str, ...] = ()) -> dict[str, list]:
-    """Range UPDATEs per applied event and table, guarded by the stored factor ratio across the ex-date:
-    apply only while it equals FinLab's (k_vendor), rollback only while it equals k_expect, and neither on
-    a stock a daily rebase has rewritten (see _rebased). The ratio of two rows both before an ex-date is
-    unchanged by that event, so the statements are order independent and idempotent.
-    Preview states: rebased, no_rows (prev or ex-date row not stored, e.g. before the table's first
-    date), pending, applied, mismatch. Only pending statements are to be applied (select_pending)."""
+TABLES = {"canonical_market_daily": ("stock_id", " AND source='finlab.price'", ADJUSTED_FIELDS),
+          "stock_prices": ("stock_id", "", ("adj_close",))}
+
+
+def first_stored_statements(plan: pd.DataFrame, stock_ids: dict | None = None) -> list[str]:
+    """Read-only: each applied stock's first stored date per table, one SELECT per line (the rebase
+    writes date-ascending from there, so that row is the consistency guard's anchor)."""
+    out = []
+    for symbol in sorted(set(plan.loc[plan["status"] == "applied", "symbol"])):
+        targets = [("canonical_market_daily", _lit(symbol))]
+        if stock_ids is not None and symbol in stock_ids:
+            targets.append(("stock_prices", str(int(stock_ids[symbol]))))
+        for table, key_value in targets:
+            key, extra, _fields = TABLES[table]
+            out.append(f"SELECT '{table}' AS tbl, {_lit(symbol)} AS symbol, "
+                       f"(SELECT MIN(date) FROM {table} WHERE {key}={key_value}{extra}) AS first_date;")
+    return out
+
+
+def anchors(adj_close: pd.DataFrame, plan: pd.DataFrame, starts: dict | None = None,
+            first_stored: dict | None = None) -> dict:
+    """{table: {symbol: (date, FinLab adj_close)}}: each applied stock's first captured row on or after its
+    first stored date in that table (first_stored {table: {symbol: date or None}} from production; without
+    it the table's first stored date in starts, default the capture's first row). A stock with nothing
+    stored, or nothing captured from there, has no anchor: none of its rows are in reach."""
+    adj = _wide(adj_close)
+    out: dict = {}
+    for table in TABLES:
+        rows = {}
+        for symbol in sorted(set(plan.loc[plan["status"] == "applied", "symbol"])):
+            if first_stored is not None:
+                start = first_stored.get(table, {}).get(symbol)
+                if not start:
+                    continue
+            else:
+                start = (starts or {}).get(table, "")
+            series = adj[symbol][(adj.index >= start) & (adj[symbol] > 0)] if symbol in adj.columns else []
+            if len(series):
+                rows[symbol] = (series.index[0], float(series.iloc[0]))
+        out[table] = rows
+    return out
+
+
+def _consistent(table: str, key_value: str, events: pd.DataFrame, anchor) -> str:
+    """The stock's stored adjusted closes equal FinLab's up to this tool's own multipliers.
+
+    Each applied event's pair (prev, ex) must read FinLab's ratio or FinLab's x m, and each stretch
+    between two event boundaries (the anchor -> first prev, ex -> next prev) FinLab's ratio: these
+    statements scale such a stretch as a whole, so only a write that stopped inside it (a daily
+    adjusted-rebase repair killed part way: it writes the stock_prices mirror with no lineage, then
+    canonical, each date-ascending) can break it. NULL (a row not stored) counts as inconsistent."""
+    key, extra, _fields = TABLES[table]
+    checks = []
+    boundary = anchor
+    for e in events.itertuples(index=False):
+        v = e.adj_prev / e.adj_ex
+        r = _adj_ratio(table, key, key_value, e.prev_date, e.ex_date, extra)
+        checks.append(f"({_near(r, v)} OR {_near(r, v * e.m)})")
+        if boundary is not None and boundary[0] < e.prev_date:
+            checks.append(_near(_adj_ratio(table, key, key_value, boundary[0], e.prev_date, extra),
+                                boundary[1] / e.adj_prev))
+        boundary = (e.ex_date, e.adj_ex)
+    return "COALESCE(" + " AND ".join(checks) + ", 0)" if checks else "1"   # nothing stored in reach
+
+
+def d1_statements(plan: pd.DataFrame, stock_ids: dict | None = None, allow_rebase_runs: tuple[str, ...] = (),
+                  anchor_rows: dict | None = None) -> dict[str, list]:
+    """Range UPDATEs per applied event and table, guarded by the stored adj_close ratio across the
+    ex-date: apply only while it equals FinLab's (adj_prev / adj_ex), roll back only while it equals
+    FinLab's x m, and neither unless the stock's stored history is consistent (see _consistent; events
+    before the anchor, i.e. the table's first stored date, are out of reach and left out) and carries no
+    rebase lineage (_rebased). The ratio of two rows both before an ex-date is unchanged by that event,
+    so the statements are order independent and idempotent.
+    Preview states: rebased, no_rows (prev or ex-date row not stored), mismatch, inconsistent, pending,
+    applied. Only pending statements are to be applied (select_pending)."""
     out = {"keys": [], "preview": [], "explain": [], "apply": [], "rollback": []}
-    canonical = ("canonical_market_daily", "stock_id", " AND source='finlab.price'")
-    for e in plan[plan["status"] == "applied"].sort_values(["symbol", "ex_date"]).itertuples(index=False):
-        targets = [(canonical, _lit(e.symbol), ADJUSTED_FIELDS)]
-        if stock_ids is not None and e.symbol in stock_ids:
-            targets.append((("stock_prices", "stock_id", ""), str(int(stock_ids[e.symbol])), ("adj_close",)))
-        rebased = _rebased(e.symbol, tuple(allow_rebase_runs))
+    anchor_rows = anchor_rows or {}
+    applied = plan[plan["status"] == "applied"].sort_values(["symbol", "ex_date"])
+    for symbol, events in applied.groupby("symbol", sort=True):
+        rebased = _rebased(symbol, tuple(allow_rebase_runs))
         rebase_runs = (f"(SELECT group_concat(DISTINCT json_extract(lineage_json,'{REBASE_LINEAGE}.run_id')) "
-                       f"FROM canonical_market_daily WHERE stock_id={_lit(e.symbol)} AND source='finlab.price' "
+                       f"FROM canonical_market_daily WHERE stock_id={_lit(symbol)} AND source='finlab.price' "
                        f"AND json_type(lineage_json,'{REBASE_LINEAGE}') IS NOT NULL)")
-        for (table, key, extra), key_value, fields in targets:
-            ratio = _factor_ratio(table, key, key_value, e.prev_date, e.ex_date, extra)
-            where = f"{key}={key_value}{extra} AND date < {_lit(e.ex_date)}"
-            before = f"ABS({ratio} / {_lit(e.k_vendor)} - 1) < {D1_RATIO_TOL}"
-            after = f"ABS({ratio} / {_lit(e.k_vendor * e.m)} - 1) < {D1_RATIO_TOL}"
-            tag = f"-- {table} {e.symbol} ex {e.ex_date} m={e.m!r}"
-            out["keys"].append({"tbl": table, "symbol": e.symbol, "ex_date": e.ex_date, "m": float(e.m)})
-            out["preview"].append(
-                f"SELECT '{table}' AS tbl, {_lit(e.symbol)} AS symbol, {_lit(e.ex_date)} AS ex_date, "
-                f"{ratio} AS stored_ratio, {_lit(e.k_vendor)} AS k_vendor, {_lit(e.k_vendor * e.m)} AS k_expect, "
-                f"(SELECT COUNT(*) FROM {table} WHERE {where}) AS rows_before_ex, {rebase_runs} AS rebase_runs, "
-                f"CASE WHEN {rebased} THEN 'rebased' WHEN {ratio} IS NULL THEN 'no_rows' "
-                f"WHEN {before} THEN 'pending' WHEN {after} THEN 'applied' ELSE 'mismatch' END AS state;")
-            sets = ", ".join(f"{f} = {f} * {_lit(e.m)}" for f in fields)
-            unsets = ", ".join(f"{f} = {f} / {_lit(e.m)}" for f in fields)
-            out["apply"].append(f"{tag}\nUPDATE {table} SET {sets} WHERE {where} AND {before} AND NOT {rebased};")
-            out["rollback"].append(f"{tag}\nUPDATE {table} SET {unsets} WHERE {where} AND {after} AND NOT {rebased};")
-            out["explain"].append(f"EXPLAIN QUERY PLAN UPDATE {table} SET {sets} WHERE {where} AND {before} AND NOT {rebased};")
+        targets = [("canonical_market_daily", _lit(symbol))]
+        if stock_ids is not None and symbol in stock_ids:
+            targets.append(("stock_prices", str(int(stock_ids[symbol]))))
+        for table, key_value in targets:
+            key, extra, fields = TABLES[table]
+            anchor = anchor_rows.get(table, {}).get(symbol)
+            if anchor is not None:
+                in_reach = events[events["prev_date"] >= anchor[0]]
+            else:   # with anchors given, no anchor means nothing stored in reach; without, no anchor check
+                in_reach = events.iloc[0:0] if table in anchor_rows else events
+            consistent = _consistent(table, key_value, in_reach, anchor)
+            for e in events.itertuples(index=False):
+                v = e.adj_prev / e.adj_ex
+                ratio = _adj_ratio(table, key, key_value, e.prev_date, e.ex_date, extra)
+                where = f"{key}={key_value}{extra} AND date < {_lit(e.ex_date)}"
+                before, after = _near(ratio, v), _near(ratio, v * e.m)
+                tag = f"-- {table} {symbol} ex {e.ex_date} m={e.m!r}"
+                out["keys"].append({"tbl": table, "symbol": symbol, "ex_date": e.ex_date, "m": float(e.m)})
+                out["preview"].append(
+                    f"SELECT '{table}' AS tbl, {_lit(symbol)} AS symbol, {_lit(e.ex_date)} AS ex_date, "
+                    f"{ratio} AS stored_ratio, {_lit(v)} AS vendor_ratio, {_lit(v * e.m)} AS corrected_ratio, "
+                    f"(SELECT COUNT(*) FROM {table} WHERE {where}) AS rows_before_ex, {rebase_runs} AS rebase_runs, "
+                    f"{consistent} AS consistent, "
+                    f"CASE WHEN {rebased} THEN 'rebased' WHEN {ratio} IS NULL THEN 'no_rows' "
+                    f"WHEN NOT ({before} OR {after}) THEN 'mismatch' WHEN NOT {consistent} THEN 'inconsistent' "
+                    f"WHEN {before} THEN 'pending' ELSE 'applied' END AS state;")
+                sets = ", ".join(f"{f} = {f} * {_lit(e.m)}" for f in fields)
+                unsets = ", ".join(f"{f} = {f} / {_lit(e.m)}" for f in fields)
+                guard = f"AND {consistent} AND NOT {rebased}"
+                out["apply"].append(f"{tag}\nUPDATE {table} SET {sets} WHERE {where} AND {before} {guard};")
+                out["rollback"].append(f"{tag}\nUPDATE {table} SET {unsets} WHERE {where} AND {after} {guard};")
+                out["explain"].append(f"EXPLAIN QUERY PLAN UPDATE {table} SET {sets} WHERE {where} AND {before} {guard};")
     return out
 
 
@@ -450,6 +540,13 @@ def replay(root: Path, plan: pd.DataFrame, statements: dict, stock_ids: dict, re
     return result
 
 
+def _result_rows(raw: list) -> list[dict]:
+    """Rows from wrangler --json output (blocks with results) or a plain list of rows."""
+    if raw and isinstance(raw[0], dict) and "results" in raw[0]:
+        return [r for block in raw for r in block.get("results", [])]
+    return raw
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("root", type=Path, help="capture raw/daily_price_full_vintage directory")
@@ -458,11 +555,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end-date")
     ap.add_argument("--stock-ids", type=Path, help="JSON {symbol: stocks.id} for the legacy stock_prices mirror")
     ap.add_argument("--replay", action="store_true")
-    ap.add_argument("--replay-from", default="",
+    ap.add_argument("--table-starts", "--replay-from", dest="table_starts", default="",
                     help="table=YYYY-MM-DD,... first stored date per table in production, e.g. "
-                         "canonical_market_daily=2026-04-27,stock_prices=2024-12-31")
+                         "canonical_market_daily=2026-04-27,stock_prices=2024-12-31: anchors the "
+                         "consistency guard and the --replay copy")
     ap.add_argument("--allow-rebase-runs", default="",
                     help="comma-separated adjusted_rebase_repair run_ids confirmed to predate the capture fix")
+    ap.add_argument("--first-stored", type=Path,
+                    help="JSON of first_stored.sql run on production (wrangler --json output or a list of rows): "
+                         "anchors the consistency guard at each stock's first stored row")
     ap.add_argument("--preview-results", type=Path,
                     help="JSON of the preview run on production (wrangler --json output or a list of rows): "
                          "writes apply_pending.sql / rollback_pending.sql with the pending statements only")
@@ -478,27 +579,33 @@ def main(argv: list[str] | None = None) -> int:
     plan.to_csv(args.out / "plan.csv", index=False)
     stock_ids = json.loads(args.stock_ids.read_text()) if args.stock_ids else None
     allow = tuple(r for r in args.allow_rebase_runs.split(",") if r)
-    statements = d1_statements(plan, stock_ids, allow)
+    starts = dict(item.split("=", 1) for item in args.table_starts.split(",") if item)
+    first_stored = None
+    if args.first_stored:
+        first_stored = {}
+        for r in _result_rows(json.loads(args.first_stored.read_text())):
+            first_stored.setdefault(r["tbl"], {})[str(r["symbol"])] = r["first_date"]
+    anchor_rows = anchors(pd.read_parquet(args.root / "adj_close.parquet"), plan, starts, first_stored)
+    statements = d1_statements(plan, stock_ids, allow, anchor_rows)
     header = (f"-- {SCHEMA_VERSION} dry-run from capture {manifest.get('capture_id')} end {end_date}\n"
               f"-- plan_sha256 {hook.receipt['plan_sha256']}; applied events {hook.receipt['applied']}\n")
     pd.DataFrame(statements["keys"]).to_csv(args.out / "statements.csv", index=False)
     for kind in ("preview", "explain", "apply", "rollback"):
         (args.out / f"{kind}.sql").write_text(header + "\n".join(statements[kind]) + "\n")
+    (args.out / "first_stored.sql").write_text(header + "\n".join(first_stored_statements(plan, stock_ids)) + "\n")
     report = {**hook.receipt, "capture_id": manifest.get("capture_id"), "end_date": end_date,
               "statements": {k: len(statements[k]) for k in ("preview", "apply", "rollback")},
-              "stock_prices_included": stock_ids is not None, "allow_rebase_runs": list(allow)}
+              "stock_prices_included": stock_ids is not None, "allow_rebase_runs": list(allow),
+              "table_starts": starts, "first_stored": first_stored is not None}
     if args.preview_results:
-        raw = json.loads(args.preview_results.read_text())
-        rows = [r for block in raw for r in block.get("results", [])] if raw and isinstance(raw[0], dict) and "results" in raw[0] else raw
-        pending = select_pending(statements, rows)
+        pending = select_pending(statements, _result_rows(json.loads(args.preview_results.read_text())))
         for kind in ("apply", "rollback"):
             (args.out / f"{kind}_pending.sql").write_text(header + "\n".join(pending[kind]) + "\n")
         report["pending"] = {"statements": len(pending["keys"]), "by_table": pending["counts"]}
     if args.replay:
         repo = Path(__file__).resolve().parents[1]
         ids = stock_ids or {s: i + 1 for i, s in enumerate(sorted(set(plan.loc[plan.status == "applied", "symbol"])))}
-        replay_statements = statements if stock_ids else d1_statements(plan, ids, allow)
-        starts = dict(item.split("=", 1) for item in args.replay_from.split(",") if item)
+        replay_statements = statements if stock_ids else d1_statements(plan, ids, allow, anchor_rows)
         report["replay"] = {"from": starts, **replay(args.root, plan, replay_statements, ids, repo, starts)}
     (args.out / "receipt.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, default=str))
     print(json.dumps(report, ensure_ascii=False, indent=2, default=str))

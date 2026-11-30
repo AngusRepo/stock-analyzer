@@ -1,4 +1,4 @@
-# FINLAB-ADJ1106：FinLab adj 缺現增除權還原（2026-11-30，v2 審查修正版）
+# FINLAB-ADJ1106：FinLab adj 缺現增除權還原（2026-11-30，v3 審查修正版）
 
 一句話結論：FinLab `etl:adj_close`／`etl:adj_open` **從不**還原現金增資除權。11/5 月訓 capture 期間內，對得上交易所參考價、要修正的現增有 642 件（446 檔）。修正放在 capture 層（K15 與每日 capture 共用的 `tools/finlab_v4_remote_backfill.py`）。prod D1 只有近期的列受影響，另用一次性 SQL 補，由 M1-c 執行。
 
@@ -17,6 +17,14 @@ v2 相對 v1（PR #368 第一個 commit）的變更，來自獨立審查：
 | B4 rebase 寫一半 | 沒防 | 該股有 `$.adjusted_rebase_repair` lineage 就不套（`rebased`） |
 | fail-closed | 抓不到 dividend_announcement 時整個 `materialize_specs` 中斷 | 只扣住 daily_price 的 adj_* 欄位，逐欄寫 source_key_report；其他欄位與 lane 照常；vintage 不封存 |
 | sealed | 理由一律寫 sealed | 分 sealed／`adj_fields_not_in_key_scope`；`--sealed-raw-root` 與 `--apply-canonical-d1` 互斥 |
+
+v3（第二輪審查）再改三項：
+
+| 項目 | v2 | v3 |
+| --- | --- | --- |
+| D1 guard 比值 | adj factor 比（adj_close ÷ close），stock_prices 被除權前一日的錯 close 誤判成 mismatch | 只比 adj_close：stored adj(prev) ÷ adj(ex) 對 capture 的 FinLab 值 |
+| B4 rebase 寫一半 | 只看 canonical lineage；stock_prices mirror 沒 lineage，看不到 | 加一致性 guard（`inconsistent`）：該股在 D1 的錨點列與每段事件邊界之間的 adj 比值都要等於 FinLab 值，見 §4 |
+| adj 缺值的 upsert | `adj_close=excluded.adj_close` 會把 7 日視窗內正確的 adj_* 蓋成 NULL（既有路徑，v2 多一個觸發點） | canonical upsert 的 adj_open／high／low／close 改 `COALESCE(excluded.x, 舊值)` |
 
 ## 1. 資料流（已證實，讀過 code）
 
@@ -51,11 +59,13 @@ v2 相對 v1（PR #368 第一個 commit）的變更，來自獨立審查：
   - `exchange_reference_mismatch`：除權日開盤與收盤都要落在上面的不對稱 band 內。
   - `share_counts_missing`：股數缺或 ≤0。
   - `share_counts_inconsistent`（新，已證實）：股數比 ÷ 認股率必須在 [1.0, 1.6]。交易所有確認的事件都在 1.11–1.49（員工＋公開承銷保留 10–35%）。
+    - 上界 1.6 離 applied 事件的實測最大值 1.577 很近。超出時判 `share_counts_inconsistent`，保留 FinLab 值（安全失敗，不會套錯）。
     - 排除 6 件：特別股 2887E／2887F／2888A／2897A／6592A（股數是普通股的），以及 1475 2021-04-15。1475 的股數比 0.62，TWSE 參考價反推約 0.18，誤差 10.7%。
   - `subscription_not_below_close`（新，已證實）：認購價不低於前收的 15 件。
     - 7 件交易所有除權列，參考價移動 0～+1.5%。
     - 8 件交易所沒有除權列或只有除息列，套用會讓歷史移動到 +11%（1522 2021-06-23）。
     - 保留 FinLab 值誤差較小。
+    - **已知漏修**：1312 2026-06-11（認購價 14.0 ≥ 前收 13.20）交易所照算 ref，m 約 1.016，這件會留 FinLab 值。FINLAB-REFPRICE 改用官方參考價後一併修。
   - `ambiguous_terms`：同一 ex-date 有多組條件。
   - `gap_before_ex_date`：前一交易日沒有成交。
 - **Sealed raw source**：不含 dividend_announcement，所以不修正，manifest 寫 `rights_adjustment.reason = sealed_raw_source_has_no_dividend_announcement`。K15 不走 sealed（已查 `ml-service/app/finlab_training_capture.py` argv）。`--sealed-raw-root` 搭 `--apply-canonical-d1` 會直接 `SystemExit`，避免把 D1 修正值寫回 FinLab 基準。
@@ -64,6 +74,7 @@ v2 相對 v1（PR #368 第一個 commit）的變更，來自獨立審查：
   - close／open／volume 等其他欄位，以及其他 lane，照常寫。
   - vintage 缺 adj，不封存 `daily_price_full_vintage/manifest.json`，K15／每日 rebase 會看到 `unverified_no_full_vintage`，不會出現一半修正、一半 FinLab 的 capture。
   - FinLab quota 錯誤照舊整批中斷（與其他欄位一致）。
+  - **D1 不會被蓋成 NULL（v3，已證實）**：該次 run 的 canonical upsert 列 adj_* 是 NULL。原本 `adj_close=excluded.adj_close` 會把 7 日視窗內已存的正確值改成 NULL；v3 改成 `COALESCE(excluded.adj_x, canonical_market_daily.adj_x)`，保留舊值。新列（沒有舊值）照舊是 NULL。legacy stock_prices 的 Worker upsert 原本就是 COALESCE。
 - **仍未證實（推論，殘餘風險）**：642 件 applied 中，有 4 件在官方表查不到除權列：5871 2020-08-13、6592 2022-08-26、6592 2023-08-04、8112 2022-02-10，|m−1| 在 0.4%～2.5%。
   - 目前沒有 capture 內可用的訊號能排除它們。
   - FINLAB-REFPRICE（改用 `dividend_tse`／`dividend_otc` 官方參考價）會一併處理，Wei 已排在 12/6 後。
@@ -104,37 +115,50 @@ v2 相對 v1（PR #368 第一個 commit）的變更，來自獨立審查：
 - 檔案：
   - `plan.csv`、`statements.csv`、`receipt.json`；
   - `preview.sql`、`explain.sql`、`apply.sql`、`rollback.sql`：各 1,284 句，含 canonical 與 stock_prices；
-  - `preview_prod_20261130.json`：prod 實跑的 preview 結果；
-  - `apply_pending.sql`／`rollback_pending.sql`：只含 pending 的 133 句；
-  - `run_preview.py`：在 prod 分批跑 preview 的唯讀工具。
-- **每句的 guard**：
-  - apply 只在「該股 ex-date 前一日 ÷ ex-date 的 adj factor 比仍等於 FinLab 值（±1e-6）」時，把 `date < ex` 的 adj 乘上 m；rollback 只在該比值等於修正後值時除回去。
+  - `first_stored.sql`（v3 新增，892 句）：每檔每表在 D1 的最早日期（`MIN(date)`，唯讀）；`first_stored_prod_20261130.json` 是 prod 實跑結果；
+  - `preview_prod_20261130.json`：prod 實跑的 preview 結果（v3 guard）；
+  - `apply_pending.sql`／`rollback_pending.sql`：只含 pending 的句子（句數見下）；
+  - `run_preview.py`：在 prod 分批跑 SELECT 檔（preview 或 first_stored）的唯讀工具。
+- **每句的 guard（v3）**：
+  - **比值只用 adj_close**：apply 只在「D1 存的 adj_close(prev) ÷ adj_close(ex) 等於 capture 的 FinLab 值（±1e-6）」時，把 `date < ex` 的 adj 乘上 m；rollback 只在該比值等於 FinLab 值 × m 時除回去。
+    - v2 用 adj factor（adj_close ÷ close），stock_prices 有些除權前一日的 close 被存成減過股利的值，所以被誤判成 mismatch（見下方 103 件）。adj_close 本身是 FinLab 值，不受影響。
   - 兩列都在 ex-date 之前時，比值不受該事件影響，所以每句和順序無關、可以重跑。
-  - **B4**：該股 canonical 只要有任何 `$.adjusted_rebase_repair` lineage（`--allow-rebase-runs` 列出的 run 除外），apply／rollback 都不動，preview 回報 `rebased` 並列出 run_id。stock_prices 用同一檔的 canonical lineage 判斷。
-- **preview 狀態**：
-  - `rebased`：rebase 改寫過；
-  - `no_rows`：prev 或 ex-date 那天沒有列，例如早於該表起日；
+  - **B4-a lineage**：該股 canonical 只要有任何 `$.adjusted_rebase_repair` lineage（`--allow-rebase-runs` 列出的 run 除外），apply／rollback 都不動，preview 回報 `rebased` 並列出 run_id。stock_prices 用同一檔的 canonical lineage 判斷。
+  - **B4-b 一致性（v3 新增，機械式）**：rebase 依日期遞增寫入，stock_prices mirror 沒有 lineage，Modal 被 kill／timeout 也不會留下 `repair_write_failed`。所以每句再加一條：該股在這張表裡，
+    - 每個 applied 事件的 (prev, ex) 比值要等於 FinLab 值或 FinLab 值 × m；
+    - 每段「錨點 → 第一個 prev」「ex_j → 下一個 prev」之間的 adj_close 比值要等於 FinLab 值。錨點是該股在這張表的**最早一列**（`first_stored.sql` 從 prod 讀，rebase 就是從這列開始寫）。
+    - 本工具的 UPDATE 會把一整段一起乘，所以這些比值不會被自己改變；只有「寫到一半停在某一段中間」才會讓某段比值不對。這時 preview 回報 `inconsistent`，該股在這張表的 apply／rollback 全部不動。
+    - 任一列沒存（NULL）也當不一致，fail-closed。
+    - 測試涵蓋停在三個位置（錨點段、兩事件之間、第二事件 prev 之前），以及 rebase 寫完時讀成 `applied`。
+- **preview 狀態**（依判斷順序）：
+  - `rebased`：canonical 有 rebase lineage；
+  - `no_rows`：prev 或 ex-date 那天沒有列，例如早於該股在這張表的第一列；
+  - `mismatch`：比值既不是 FinLab 值也不是 FinLab 值 × m；
+  - `inconsistent`：該股在這張表的錨點／事件邊界比值不一致（B4-b）；
   - `pending`：要套；
-  - `applied`：已套；
-  - `mismatch`：比值既不是 FinLab 值也不是修正值。
-  - 只有 `pending` 進 `apply_pending.sql`。
+  - `applied`：已套。
+  - 只有 `pending` 進 `apply_pending.sql`。preview 另回傳 `consistent` 欄。
 
 ### prod 實測（2026-11-30，唯讀）
 
-- **EXPLAIN**（prod MARKET_DB，preview 與 apply 各取 canonical／stock_prices）：只有 `SEARCH … USING (COVERING) INDEX`、`SCAN CONSTANT ROW`，沒有任何表 SCAN。
-- **preview**（1,284 句，20 句一批，用 `wrangler --command`；`--file` 會走 import、不回傳 SELECT 結果）。rows_read 416,184。
+- **EXPLAIN**（prod MARKET_DB）：
+  - v3 apply 各表取最長的一句（一致性 guard 子查詢最多，31 行 plan）與 `first_stored.sql`：只有 `SEARCH … USING (COVERING) INDEX`、`SCAN CONSTANT ROW`，沒有任何表 SCAN。
+- **first_stored**（892 句，rows_read 892）：每檔每表的最早日期。有些股票在 stock_prices 的第一列比表起日晚（例：1256、1316 從 2025-01-02，3260、6182 從 2025-03-27）。
+  - 第一次 v3 preview 用表起日當錨點，這 4 檔判成 `inconsistent`；逐日比對 D1 與 capture 後，比值沒有任何斷點，原因只是錨點那天沒有列。所以錨點改用 first_stored。
+- **preview**（1,284 句，20 句一批，用 `wrangler --command`；`--file` 會走 import、不回傳 SELECT 結果）。rows_read 419,208。
 
-  | 表 | pending（列數） | no_rows | mismatch | rebased |
-  | --- | --- | ---: | ---: | ---: |
-  | canonical_market_daily | 62 件（4,200 列） | 580 | 0 | 0 |
-  | stock_prices | 71 件（25,160 列） | 468 | 103 | 0 |
+  | 表 | pending（列數） | no_rows | mismatch | inconsistent | rebased |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | canonical_market_daily | 62 件（4,200 列） | 580 | 0 | 0 | 0 |
+  | stock_prices | 174 件（40,052 列） | 468 | 0 | 0 | 0 |
 
-  - 審查者抽 22 句看到的「19 句 mismatch」，在 v2 是 `no_rows`。canonical 實際只會寫 4,200 列，不是 v1 寫的 982,290 列。
-  - **stock_prices 的 103 件 mismatch（已證實，既有資料問題，這次不修）**：ex-date 在 2025-01～2026-03。這段 stock_prices 的 `close` 不是原始收盤，而是被別的來源往回調整過。
-    - 例：3321 2025-12-04 存 19.51，FinLab 原始 23.0，比值 0.848；2024-12-31 存 29.09，FinLab 15.9。
-    - 這些列的 created_at 是 2026-03-27／2026-04-05，看起來是批次匯入。
-    - guard 判 mismatch，不會動這些列。stock_prices 這段資料的來源與讀者，另開卡查。
-- **本機重播（依 prod 起日載入：canonical 2026-04-27、stock_prices 2024-12-31）**：
+  - v2 的 stock_prices 是 71 pending＋103 mismatch，v3 這 174 件全部是 pending。
+  - stock_prices 有 2 句 no_rows 的 `consistent` 是 0（1449：該股 stock_prices 缺 247 個交易日，ex-date 那對列不在）；它們本來就是 no_rows，不會套。
+- **v2 的 103 件 mismatch（已證實，更正 v2 README）**：不是「2025-01～2026-03 整段 close 錯」，而是**除權息前一交易日**的 close 被存成減過現金股利的值；同一檔其他日期的 close 是原始價，adj_close 等於 FinLab 值。
+  - 例：1256 2025-10-03（ex 10-07）存 172.58，原始 174.00；2027 2025-07-10（ex 07-11）存 32.30 = 33.40 − 現金股利 1.10。兩例 created_at 都是 2026-03-27 13:16–13:17 同一批。
+  - v2 的 guard 用 adj_close ÷ close，被這個 close 帶偏；v3 只比 adj_close，所以這 103 件現在是 pending。
+  - 這批 close 的來源和讀者另開卡 `SP-PREEX-CLOSE1130`（owner M1-c，lane todo）。
+- **本機重播（依 prod 起日載入：canonical 2026-04-27、stock_prices 2024-12-31；錨點用 prod first_stored）**：
 
   | 步驟 | 結果 |
   | --- | --- |
@@ -144,8 +168,8 @@ v2 相對 v1（PR #368 第一個 commit）的變更，來自獨立審查：
   | 對修正後 capture | 最大相對差 0 |
   | rollback | 44,583 列；最大相對差 2.2e-16；key 全等；preview 回到原狀 |
 
-  - 本機 stock_prices 全部用 FinLab 值載入，沒有 prod 那 103 件 mismatch；所以本機 pending 239 件，比 prod 的 133 件多。
-- **寫入量（prod 實際）**：canonical 4,200 列（adj_open／high／low／close）＋ stock_prices 25,160 列（adj_close），共 133 句 UPDATE。
+  - 本機用整段 capture 載入，沒有 prod 的缺日，所以本機 pending 239 件，比 prod 的 236 件多 3 件。
+- **寫入量（prod 實際）**：canonical 4,200 列（adj_open／high／low／close）＋ stock_prices 40,052 列（adj_close），共 236 句 UPDATE（`apply_pending.sql`）。
 
 ### M1-c 執行步驟（每步要 Wei go）
 
@@ -157,18 +181,23 @@ OUT=<新的輸出目錄>
 # 1) 唯讀：core stocks.id 對照（symbol 取自新 plan.csv 的 applied 列），存成 ids.json {symbol: id}
 #    SELECT id, symbol FROM stocks WHERE symbol IN (...)   -- stockvision-core-db，SEARCH symbol 索引
 # 2) 用部署當下最新的 capture 與 dividend_announcement 重新產生（11/5 之後的新事件才會納入）
-python tools/finlab_rights_adjustment.py <capture>/raw/daily_price_full_vintage \
-  --announcements <dividend_announcement.parquet> --out $OUT --stock-ids ids.json \
-  --replay --replay-from canonical_market_daily=2026-04-27,stock_prices=2024-12-31
-# 3) prod EXPLAIN 抽樣（每表各 1 句 preview＋apply，用 wrangler --command），確認沒有表 SCAN
-# 4) prod preview（唯讀）：在 worker/ 下
+ARGS="<capture>/raw/daily_price_full_vintage --announcements <dividend_announcement.parquet> --out $OUT \
+  --stock-ids ids.json --table-starts canonical_market_daily=2026-04-27,stock_prices=2024-12-31"
+python tools/finlab_rights_adjustment.py $ARGS
+# 3) prod 唯讀：每檔每表的最早日期（一致性 guard 的錨點），在 worker/ 下
+python ../audits/finlab-adj1106-20261130/d1-dryrun/run_preview.py $OUT/first_stored.sql $OUT/first_stored_prod.json
+# 4) 帶錨點重產＋本機重播
+python tools/finlab_rights_adjustment.py $ARGS --first-stored $OUT/first_stored_prod.json --replay
+# 5) prod EXPLAIN 抽樣（每表各 1 句 preview＋apply，用 wrangler --command），確認沒有表 SCAN
+# 6) prod preview（唯讀）：在 worker/ 下
 python ../audits/finlab-adj1106-20261130/d1-dryrun/run_preview.py $OUT/preview.sql $OUT/preview_prod.json
 #    rebased > 0：先確認那些 run_id 是部署前的，再用 --allow-rebase-runs 重產；否則該股不套
-# 5) 篩 pending
-python tools/finlab_rights_adjustment.py <同上參數> --preview-results $OUT/preview_prod.json
-# 6) apply：$OUT/apply_pending.sql（wrangler --file 可，UPDATE 不需回傳）
-# 7) 再跑一次 preview：原 pending 應全部變 applied，其餘狀態不變；有差異列給 Wei
-# 8) 出事時跑 $OUT/rollback_pending.sql（逆序、有 guard）
+#    inconsistent > 0：列給 Wei，不套
+# 7) 篩 pending
+python tools/finlab_rights_adjustment.py $ARGS --first-stored $OUT/first_stored_prod.json --preview-results $OUT/preview_prod.json
+# 8) apply：$OUT/apply_pending.sql（wrangler --file 可，UPDATE 不需回傳）
+# 9) 再跑一次 preview：原 pending 應全部變 applied，其餘狀態不變；有差異列給 Wei
+# 10) 出事時跑 $OUT/rollback_pending.sql（逆序、有 guard）
 ```
 
 - **順序限制（重要，理由已改）**：最好在部署後、第一次每日 FinLab backfill 之前 apply。
@@ -176,7 +205,9 @@ python tools/finlab_rights_adjustment.py <同上參數> --preview-results $OUT/p
   - 真正的風險是 B4。部署後的每日 rebase 會改寫近期有現增的股票：先 stock_prices mirror，再 canonical。寫到一半失敗時：
     - canonical 部分：有 lineage，`rebased` guard 會擋。
     - stock_prices mirror：**沒有 lineage**，guard 看不到。
-  - 所以 apply 前要確認：部署後沒有任何每日 run；或者有 run，但它的 `adjusted_rebase` 狀態不是 `repair_write_failed`。若是 `repair_write_failed`，等下一次成功的 run 重寫完，再重跑 preview。
+  - v3 加了機械式 guard（B4-b `inconsistent`），寫一半的 stock_prices 也擋得住。即使如此，執行前檢查仍是：**部署後到 apply 之間沒有任何每日 FinLab run**（與 Wei 定的「部署後、下一次 backfill 前」一致）。
+    - 只看 `repair_write_failed` 不夠：Modal 被 kill 或 timeout 時不會留下紀錄。
+    - 若已經有 run 跑過：不要直接 apply，重跑步驟 3–7，`rebased`／`inconsistent` 的股票列給 Wei。
 - **長期限制（推論）**：未來的新現增事件，由每日 rebase 改寫 capture 期間內的列。prod 兩表起日都在 capture 期間內，所以目前不會漏。
 
 ## 5. 9105 2023-10-06
@@ -207,8 +238,9 @@ python tools/finlab_rights_adjustment.py <同上參數> --preview-results $OUT/p
 ## 7. identity／re-pin／L4
 
 - **程式 identity（已證實）**：
-  - 改動檔案：`tools/finlab_rights_adjustment.py`、`tools/finlab_v4_remote_backfill.py`、`tools/price_jump_check.py`，另有 tests 與 audits。
+  - 改動檔案：`tools/finlab_rights_adjustment.py`、`tools/finlab_v4_remote_backfill.py`、`tools/price_jump_check.py`、`ml-controller/services/finlab_canonical_materializer.py`（v3），另有 tests 與 audits。
   - 用 `tools/release/release_admission.native_identity_inputs(HEAD)` 實算：bundle 有／無兩種情況，這些檔案都不在 inputs 內（66／239 個）。
+  - v3 另查 `strategy_nav_source_release.json`（allocator／L3 source identity）與 `native_execution_behavior_release.json`：都沒有這些檔案。
   - 結論：不需要 re-pin。
 - **部署（推論）**：`tools/` 是 Modal `add_local_dir`，會觸發 controller／Modal CD，預期沿用現有 grant。目標仍是 12/4（五）controller＋Modal 班。
 - **資料 identity**：K15 manifest checksums、sequence manifest、prep receipt、PIT certification 都綁單一 capture，12/6 新 capture 自然產生新值，不用改 repo 內的 pin。要改的是 runbook 的 N16 期望值與 manifest 檢查。
@@ -223,15 +255,17 @@ python tools/finlab_rights_adjustment.py <同上參數> --preview-results $OUT/p
 ## 8. 測試與驗證
 
 - 新增或改寫：
-  - `ml-controller/tests/test_finlab_rights_adjustment.py`：27 個。涵蓋：
+  - `ml-controller/tests/test_finlab_rights_adjustment.py`：34 個（v3 加 7 個）。涵蓋：
     - 股數比、往回調整、同日現金、同日配股；
     - 10 種 guard；
     - 不對稱 band（6225）與開盤價（3321）；
-    - D1 重播冪等／rollback、`rebased`、`no_rows`、`select_pending`、`--replay-from`；
+    - D1 重播冪等／rollback、`rebased`、`no_rows`、`select_pending`、`--table-starts`；
+    - v3：兩事件任意順序 apply／rollback、stock_prices 除權前一日 close 減過股利仍判 pending、rebase 停在三個位置判 `inconsistent`、rebase 寫完判 `applied`、錨點取 first_stored；
     - capture hook；
     - `materialize_specs` 端到端修正與失敗範圍；
     - sealed 互斥。
   - `ml-controller/tests/test_price_jump_check.py`：6 個（含 `rights_ex_date`）。
+  - `ml-controller/tests/test_finlab_canonical_materializer.py`：加 1 個，canonical upsert 遇 adj NULL 保留舊值。
 - **mutation（審查要求，已重做）**：各自改壞後跑兩個測試檔，都有 1 個測試失敗，之後還原：
 
   | mutation | 抓到的測試 |
@@ -239,8 +273,10 @@ python tools/finlab_rights_adjustment.py <同上參數> --preview-results $OUT/p
   | 拿掉 `materialize_specs` 的 `rights.apply` | `test_materialize_entry_writes_corrected_adj_to_the_vintage` |
   | hook 失敗改 fail-open | `test_materialize_entry_withholds_only_adj_fields_when_the_source_fails` |
   | ref 分母拿掉配股 | `test_same_day_stock_dividend_is_part_of_the_reference_denominator` |
+  | v3：拿掉一致性 guard | `test_d1_a_rebase_killed_part_way_without_lineage_blocks_the_stock`（3 個參數全失敗） |
+  | v3：canonical upsert 不保留舊 adj | `test_canonical_upsert_keeps_stored_adjusted_prices_when_the_run_has_none` |
 
-- 引用 backfill／新工具的 32 個測試檔（本機暫時編好 worker-dist 後跑）：674 passed、1 failed。
+- 引用 backfill／新工具／canonical materializer 的 35 個測試檔（本機暫時編好 worker-dist 後跑，v3）：688 passed、1 failed。
   - 失敗的是 `test_daily_auxiliary_output::test_actual_daily_materializer_seals_pe_pb_and_broker_without_expanding_fetch`，在未修改的 HEAD 上一樣失敗（broker 斷言），是既有問題。
   - 沒編 worker-dist 時，indicator 相關的 7 個測試會因找不到 `technicalIndicators.js` 失敗，屬於本機環境；CI 會自己編。
 - 官方對照資料：TWSE `https://www.twse.com.tw/rwd/zh/exRight/TWT49U?startDate=YYYY0101&endDate=YYYY1231&response=json` 與 TPEx `https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php?l=zh-tw&d=ROC/01/01&ed=ROC/12/31`，2020–2026 共 15,489 列。這份資料只拿來驗證，不進 repo。

@@ -1,9 +1,10 @@
-"""Run preview.sql on production MARKET_DB (read-only SELECTs), 20 statements per wrangler call.
+"""Run a one-SELECT-per-line file (first_stored.sql or preview.sql) on production MARKET_DB
+(read-only), 20 statements per wrangler call.
 
 `wrangler d1 execute --file` imports the file and returns no SELECT results, so each batch goes
 through --command (multi-statement, one result set per statement). Run from worker/:
   python ../audits/finlab-adj1106-20261130/d1-dryrun/run_preview.py <OUT>/preview.sql <OUT>/preview_prod.json
-then feed preview_prod.json to tools/finlab_rights_adjustment.py --preview-results.
+then feed the JSON to tools/finlab_rights_adjustment.py --first-stored / --preview-results.
 """
 import json
 import subprocess

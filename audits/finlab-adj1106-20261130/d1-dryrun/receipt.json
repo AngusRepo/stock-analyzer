@@ -24,8 +24,13 @@
   },
   "stock_prices_included": true,
   "allow_rebase_runs": [],
+  "table_starts": {
+    "canonical_market_daily": "2026-04-27",
+    "stock_prices": "2024-12-31"
+  },
+  "first_stored": true,
   "pending": {
-    "statements": 133,
+    "statements": 236,
     "by_table": {
       "canonical_market_daily": {
         "no_rows": 580,
@@ -33,10 +38,9 @@
         "pending_rows": 4200
       },
       "stock_prices": {
-        "mismatch": 103,
-        "no_rows": 468,
-        "pending": 71,
-        "pending_rows": 25160
+        "pending": 174,
+        "pending_rows": 40052,
+        "no_rows": 468
       }
     }
   },
@@ -50,8 +54,20 @@
     "legacy_rows": 194646,
     "explain_details": [
       "SCALAR SUBQUERY 1",
+      "SCALAR SUBQUERY 10",
+      "SCALAR SUBQUERY 11",
+      "SCALAR SUBQUERY 12",
+      "SCALAR SUBQUERY 13",
+      "SCALAR SUBQUERY 14",
+      "SCALAR SUBQUERY 15",
       "SCALAR SUBQUERY 2",
       "SCALAR SUBQUERY 3",
+      "SCALAR SUBQUERY 4",
+      "SCALAR SUBQUERY 5",
+      "SCALAR SUBQUERY 6",
+      "SCALAR SUBQUERY 7",
+      "SCALAR SUBQUERY 8",
+      "SCALAR SUBQUERY 9",
       "SEARCH canonical_market_daily USING COVERING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=? AND date<?)",
       "SEARCH canonical_market_daily USING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=? AND date=? AND source=?)",
       "SEARCH canonical_market_daily USING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=?)",

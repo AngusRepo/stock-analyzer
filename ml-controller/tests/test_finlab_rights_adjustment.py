@@ -205,8 +205,13 @@ def _sqlite_with_capture(tool):
     return db, tool.d1_statements(plan)
 
 
-def _state(db, statements):
-    return db.execute(statements["preview"][0]).fetchone()[-1]
+def _state(db, statements, i=0):
+    return db.execute(statements["preview"][i]).fetchone()[-1]
+
+
+def _preview(db, statements, i=0):
+    cursor = db.execute(statements["preview"][i])
+    return dict(zip([c[0] for c in cursor.description], cursor.fetchone()))
 
 
 def test_d1_skips_stocks_a_daily_rebase_rewrote():
@@ -217,7 +222,7 @@ def test_d1_skips_stocks_a_daily_rebase_rewrote():
     db.execute("UPDATE canonical_market_daily SET adj_close = adj_close * 0.93, lineage_json = "
                "json_set(lineage_json,'$.adjusted_rebase_repair',json('{\"run_id\":\"daily-1205\"}')) WHERE date < '2026-07-15'")
     assert _state(db, st) == "rebased"
-    assert db.execute(st["preview"][0]).fetchone()[-2] == "daily-1205"
+    assert _preview(db, st)["rebase_runs"] == "daily-1205"
     assert db.execute(st["apply"][0].split("\n", 1)[1]).rowcount == 0
     allowed = tool.d1_statements(tool.plan_rights_adjustment(*_prices([92.0, 93.0, 92.5, 93.5, 79.6, 80.0]),
                                  tool.subscription_events(pd.DataFrame([_announcement()]))), allow_rebase_runs=("daily-1205",))
@@ -230,6 +235,107 @@ def test_d1_rows_before_a_table_starts_are_no_rows_not_mismatch():
     db.execute("DELETE FROM canonical_market_daily WHERE date < ?", (EX,))
     assert _state(db, st) == "no_rows"
     assert db.execute(st["apply"][0].split("\n", 1)[1]).rowcount == 0
+
+
+TWO_EX = ["2026-07-08", "2026-07-15"]
+TWO_DATES = ["2026-07-06", "2026-07-07", "2026-07-08", "2026-07-09", "2026-07-10", "2026-07-13", "2026-07-14",
+             "2026-07-15", "2026-07-16"]
+
+
+def _two_events(tool):
+    """One stock, two rights events, both tables stored from the first date; vendor factor 1.3 throughout."""
+    import sqlite3
+    closes = [100.0, 101.0, 92.0, 92.5, 93.0, 93.5, 94.0, 85.0, 85.5]
+    close = pd.DataFrame({"3149": closes}, index=TWO_DATES)
+    adj = close * 1.3
+    rows = [_announcement(ex=TWO_EX[0], price=60.0, ratio=0.2), _announcement(ex=TWO_EX[1], price=60.0, ratio=0.25)]
+    plan = tool.plan_rights_adjustment(close, adj, tool.subscription_events(pd.DataFrame(rows)))
+    assert plan["status"].tolist() == ["applied", "applied"]
+    db = sqlite3.connect(":memory:")
+    db.executescript(tool._schema_sql(ROOT))
+    db.executemany("INSERT INTO canonical_market_daily (stock_id,date,close,adj_open,adj_high,adj_low,adj_close,source,"
+                   "lineage_json,as_of_date) VALUES ('3149',?,?,?,?,?,?,'finlab.price','{}','2026-07-16')",
+                   [(d, c, a, a, a, a) for d, c, a in zip(TWO_DATES, close["3149"], adj["3149"])])
+    db.executemany("INSERT INTO stock_prices (stock_id,date,close,adj_close) VALUES (42,?,?,?)",
+                   list(zip(TWO_DATES, close["3149"], adj["3149"])))
+    st = tool.d1_statements(plan, {"3149": 42}, anchor_rows=tool.anchors(adj, plan))
+    return db, st, plan, adj
+
+
+def _run(db, sqls):
+    return sum(db.execute(sql.split("\n", 1)[1]).rowcount for sql in sqls)
+
+
+def _states(db, st):
+    return [_state(db, st, i) for i in range(len(st["preview"]))]
+
+
+def test_d1_two_events_apply_in_any_order_and_roll_back():
+    tool = _tool()
+    db, st, plan, adj = _two_events(tool)
+    order = [st["keys"].index(k) for k in sorted(st["keys"], key=lambda k: (k["tbl"], k["ex_date"]), reverse=True)]
+    assert _states(db, st) == ["pending"] * 4
+    assert _run(db, [st["apply"][i] for i in order]) == 2 * (2 + 7)
+    assert _states(db, st) == ["applied"] * 4 and _run(db, st["apply"]) == 0
+    expected = tool.apply_rights_adjustment(adj, plan)["3149"].tolist()
+    assert [r[0] for r in db.execute("SELECT adj_close FROM stock_prices ORDER BY date")] == pytest.approx(expected, rel=1e-12)
+    assert _run(db, st["rollback"]) == 18 and _states(db, st) == ["pending"] * 4
+
+
+def test_d1_stock_prices_guard_ignores_a_pre_ex_close_stored_net_of_cash():
+    """Legacy stock_prices stores some pre-ex closes net of the cash dividend (1256 2025-10-07, 2027
+    2025-07-11); its adjusted closes are FinLab's, so the guard reads only those."""
+    tool = _tool()
+    db, st, _plan, _adj = _two_events(tool)
+    db.execute("UPDATE stock_prices SET close = close - 1.1 WHERE date IN ('2026-07-07', '2026-07-14')")
+    assert _states(db, st) == ["pending"] * 4
+
+
+@pytest.mark.parametrize("stop", ["2026-07-06", "2026-07-09", "2026-07-13"])
+def test_d1_a_rebase_killed_part_way_without_lineage_blocks_the_stock(stop):
+    """A daily rebase writes the stock_prices mirror (no lineage) date-ascending with the corrected
+    capture; killed at `stop`, the rows up to it already carry the multipliers while some ex-date pair
+    still reads FinLab's ratio. Applying there would double them."""
+    tool = _tool()
+    db, st, plan, adj = _two_events(tool)
+    corrected = tool.apply_rights_adjustment(adj, plan)["3149"]
+    for d in TWO_DATES:
+        if d <= stop:
+            db.execute("UPDATE stock_prices SET adj_close=? WHERE date=?", (corrected[d], d))
+    tables = [k["tbl"] for k in st["keys"]]
+    states = _states(db, st)
+    assert {s for s, t in zip(states, tables) if t == "stock_prices"} == {"inconsistent"}
+    assert {s for s, t in zip(states, tables) if t == "canonical_market_daily"} == {"pending"}
+    assert _run(db, [a for a, t in zip(st["apply"], tables) if t == "stock_prices"]) == 0
+
+
+def test_d1_rebase_finished_reads_applied_not_inconsistent():
+    tool = _tool()
+    db, st, plan, adj = _two_events(tool)
+    corrected = tool.apply_rights_adjustment(adj, plan)["3149"]
+    db.executemany("UPDATE stock_prices SET adj_close=? WHERE date=?", [(corrected[d], d) for d in TWO_DATES])
+    states = _states(db, st)
+    assert [s for s, k in zip(states, st["keys"]) if k["tbl"] == "stock_prices"] == ["applied", "applied"]
+
+
+def test_d1_anchor_is_the_stocks_first_stored_row_not_the_table_start():
+    """A stock whose first stored row is after the table's start (listed later, or a gap) must not read
+    inconsistent: the anchor comes from first_stored.sql run on production."""
+    tool = _tool()
+    db, _st, plan, adj = _two_events(tool)
+    db.execute("DELETE FROM stock_prices WHERE date < '2026-07-07'")
+    by_table_start = tool.d1_statements(plan, {"3149": 42}, anchor_rows=tool.anchors(adj, plan, {"stock_prices": TWO_DATES[0]}))
+    assert [_state(db, by_table_start, i) for i in (2, 3)] == ["inconsistent", "inconsistent"]
+    stmts = tool.first_stored_statements(plan, {"3149": 42})
+    first = [dict(zip(("tbl", "symbol", "first_date"), db.execute(sql).fetchone())) for sql in stmts]
+    assert first == [{"tbl": "canonical_market_daily", "symbol": "3149", "first_date": TWO_DATES[0]},
+                     {"tbl": "stock_prices", "symbol": "3149", "first_date": "2026-07-07"}]
+    stored = {r["tbl"]: {r["symbol"]: r["first_date"]} for r in first}
+    by_first_row = tool.d1_statements(plan, {"3149": 42}, anchor_rows=tool.anchors(adj, plan, first_stored=stored))
+    assert _states(db, by_first_row) == ["pending"] * 4
+    # Nothing stored: no anchor, so nothing in reach blocks the stock; its pairs read no_rows on their own.
+    none = tool.anchors(adj, plan, first_stored={"canonical_market_daily": {"3149": None}})
+    assert none == {"canonical_market_daily": {}, "stock_prices": {}}
 
 
 def test_select_pending_keeps_only_pending_statements():

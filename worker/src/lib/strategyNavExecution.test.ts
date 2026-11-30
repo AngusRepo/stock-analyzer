@@ -3,10 +3,11 @@ import { test } from 'node:test'
 import { strategyNavExecution } from './strategyNavExecution'
 import { SINGLE_B_FULL_MLP_MEDIAN } from './paperStrategyMode'
 import { buildChampionTradingConfig } from './tradingConfig'
+import { SWING_EXIT_KV, withSwingExit } from './swingExitConfig.testSupport'
 import { L4_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 
 function configFixture() {
-  const config = buildChampionTradingConfig(null)
+  const config = withSwingExit(buildChampionTradingConfig(null))
   const checksum = 'a'.repeat(64)
   const receipt = { schema_version:'l4-paper-acceptance-v1', feature_schema:L4_FEATURE_SCHEMA,
     model_checksum:checksum, checks:Object.fromEntries(L4_ACCEPTANCE_CHECKS.map(k=>[k,true])),
@@ -56,5 +57,5 @@ test('strategy task calls only its authenticated isolated endpoint and rejects i
 })
 
 test('unsupported formal policy never wakes a comparison producer', async () => {
-  await assert.rejects(strategyNavExecution({ KV: { get: async () => ({}) } } as any), /requires_single_b/)
+  await assert.rejects(strategyNavExecution({ KV: { get: async () => ({ exit: SWING_EXIT_KV }) } } as any), /requires_single_b/)
 })

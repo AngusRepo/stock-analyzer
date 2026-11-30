@@ -77,9 +77,17 @@ def world(monkeypatch, tmp_path):
     from services import active8_paper_admission, worker_config_client
     granted = packet['approval']['configuration']['trading_config']
     live = {'config': inputs['merged_config']}
-    monkeypatch.setattr(worker_config_client, 'load_active_trading_config',
-                        lambda: deepcopy(granted if kv['trading:config'] == packet['writes']['kv-config']['after']
-                                         else live['config']))
+
+    def merged():
+        # The Worker merges raw KV over its defaults: swing exit fields in raw KV show in the merged config.
+        if kv['trading:config'] == packet['writes']['kv-config']['after']:
+            return deepcopy(granted)
+        config, raw_exit = deepcopy(live['config']), kv['trading:config'].get('exit') or {}
+        swing = {k: raw_exit[k] for k in r33_switch.EXIT_FIELDS if k in raw_exit}
+        if swing:
+            config['exit'] = {**config.get('exit', {}), **swing}
+        return config
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', merged)
     monkeypatch.setattr(active8_paper_admission, 'verify_active_approval',
                         lambda admission, **kw: deepcopy(kv[packet['writes']['grant']['key']]
                                                          if admission == kv.get(active8_paper_admission.KEY) else None))
@@ -89,10 +97,20 @@ def world(monkeypatch, tmp_path):
             learning.pointer.update({k: packet['ensemble_row'][k] for k in r33_switch.IDENTITY_KEYS})
         return {'status': 'ok'} if confirm else {'status': 'dry_run', 'can_promote': True}
     monkeypatch.setattr(tool, '_promote', promote)
-    run = lambda command, step, execute=False: tool.activate(
-        Namespace(out=tmp_path, step=step, execute=execute), undo=command == 'rollback')
+    # The fixture's kv-config `before` is pre-R33 (no swing exit fields), so its rollback names them.
+    run = lambda command, step, execute=False, swing=(None, None): tool.activate(
+        Namespace(out=tmp_path, step=step, execute=execute, swing_hard_stop_pct=swing[0],
+                  swing_max_hold_sessions=swing[1]), undo=command == 'rollback')
+    restored = deepcopy(packet['writes']['kv-config']['before'])
+    restored['exit'] = {**restored.get('exit', {}), **ORL}
     return types.SimpleNamespace(packet=packet, kv=kv, learning=learning, writes=writes, run=run, live=live,
+                                 restored=restored,
                                  out=tmp_path, blobs=blobs, deployed=deployed, head=head, dirty=dirty)
+
+
+# The pre-R33 ORL swing exit (stop -8%, 20 sessions), named explicitly on a pre-R33 kv-config rollback.
+ORL = {'swingHardStopPct': -.08, 'swingMaxHoldSessions': 20}
+ORL_ARGS = (-.08, 20)
 
 
 def _validate_at(validate):
@@ -137,13 +155,63 @@ def test_rollback_undoes_the_last_done_step_and_never_republishes_a_pointer(worl
         world.run('rollback', 'grant', execute=True)
     world.run('rollback', 'r33-row', execute=True)
     assert world.learning.rows == {}
-    for step in ('grant', 'admission', 'kv-config'):
+    for step in ('grant', 'admission'):
         world.run('rollback', step, execute=True)
-    assert world.kv == {w['key']: w['before'] for w in world.packet['writes'].values()}
+    world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
+    assert world.kv == {**{w['key']: w['before'] for w in world.packet['writes'].values()},
+                        'trading:config': world.restored}
+    # The restored config is not this packet's `before` any more: a new cutover needs a new prepare.
+    with pytest.raises(RuntimeError, match='live_state_drift:kv-config=drift'):
+        world.run('activate', 'kv-config', execute=True)
+
+
+def test_promotion_rollback_is_never_republished_by_the_tool(world):
     for step in r33_switch.STEPS:
         world.run('activate', step, execute=True)
     with pytest.raises(SystemExit, match='promotion rollback'):
         world.run('rollback', 'promotion', execute=True)
+
+
+def test_a_pre_r33_kv_config_rollback_writes_the_named_swing_exit_rules(world):
+    # The pre-cutover config kept the swing stop and age in code; the Worker now requires them in KV.
+    assert not {'swingHardStopPct', 'swingMaxHoldSessions'} & set(world.packet['writes']['kv-config']['before']['exit'])
+    world.run('activate', 'kv-config', execute=True)
+    for swing, error in (((None, None), 'rollback_exit_rules_required'), ((0.0, 20), 'rollback_exit_rules_invalid'),
+                         ((-.08, 0), 'rollback_exit_rules_invalid')):
+        with pytest.raises(RuntimeError, match=error):
+            world.run('rollback', 'kv-config', execute=True, swing=swing)
+    with pytest.raises(SystemExit, match='both --swing-hard-stop-pct and --swing-max-hold-sessions'):
+        world.run('rollback', 'kv-config', execute=True, swing=(-.08, None))
+    assert world.writes == ['trading:config']
+    world.run('rollback', 'kv-config', swing=ORL_ARGS)
+    plan = json.loads((world.out / 'rollback-kv-config-dry-run.json').read_text())
+    assert plan['write']['restored_exit_rules'] == ORL
+    assert world.writes == ['trading:config']
+    world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
+    restored = world.kv['trading:config']
+    before = world.packet['writes']['kv-config']['before']
+    # Only the two swing fields are added; every other byte is the recorded `before`.
+    assert restored['exit'] == {**before['exit'], 'swingHardStopPct': -.08, 'swingMaxHoldSessions': 20}
+    assert {k: v for k, v in restored.items() if k != 'exit'} == {k: v for k, v in before.items() if k != 'exit'}
+    receipt = json.loads((world.out / 'rollback-kv-config-01-receipt.json').read_text())
+    assert receipt['status'] == 'written_readback_verified' and receipt['write']['restored_exit_rules'] == ORL
+    assert 'Paper serving fails closed' in receipt['followup']
+
+
+def test_rollback_value_restores_a_recorded_before_exactly(world):
+    packet = deepcopy(world.packet)
+    # A packet prepared on an R33 config already records the swing fields: restored verbatim, inputs refused.
+    packet['writes']['kv-config']['before']['exit'].update(swingHardStopPct=-.1, swingMaxHoldSessions=10)
+    assert r33_switch.rollback_value(packet, 'kv-config') is packet['writes']['kv-config']['before']
+    with pytest.raises(RuntimeError, match='rollback_exit_rules_already_recorded'):
+        r33_switch.rollback_value(packet, 'kv-config', ORL)
+    del packet['writes']['kv-config']['before']['exit']['swingMaxHoldSessions']
+    with pytest.raises(RuntimeError, match='rollback_before_exit_rules_partial'):
+        r33_switch.rollback_value(packet, 'kv-config', ORL)
+    assert r33_switch.rollback_value(packet, 'grant') is packet['writes']['grant']['before']
+    with pytest.raises(RuntimeError, match='rollback_exit_rules_only_for_kv_config'):
+        r33_switch.rollback_value(packet, 'grant', ORL)
+    assert r33_switch.rollback_merged_config({'exit': {'hardStopPct': -.1}}, ORL) == {'exit': {'hardStopPct': -.1, **ORL}}
 
 
 def test_a_tampered_packet_is_refused(world):
@@ -205,8 +273,8 @@ def test_rollback_stays_available_after_a_new_controller_release(world):
     world.deployed['source_sha'] = world.head['sha'] = 'later'
     with pytest.raises(SystemExit, match='deployed controller source changed'):
         world.run('activate', 'admission', execute=True)
-    world.run('rollback', 'kv-config', execute=True)
-    assert world.kv['trading:config'] == world.packet['writes']['kv-config']['before']
+    world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
+    assert world.kv['trading:config'] == world.restored
 
 
 def test_a_step_whose_readback_failed_is_rechecked_before_the_next_step(world, monkeypatch):
@@ -255,12 +323,12 @@ def test_rollback_rechecks_and_reads_back(world, monkeypatch):
     world.run('activate', 'kv-config', execute=True)
     world.kv['trading:config'] = {'someone': 'else'}
     with pytest.raises(RuntimeError, match='drift'):
-        world.run('rollback', 'kv-config', execute=True)
+        world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
     world.kv['trading:config'] = deepcopy(world.packet['writes']['kv-config']['after'])
     granted = world.packet['approval']['configuration']['trading_config']
     monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda: deepcopy(granted))
     with pytest.raises(RuntimeError, match='worker_merged_config_not_the_prior_config'):
-        world.run('rollback', 'kv-config', execute=True)
+        world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
 
 
 def test_r33_row_needs_the_stored_table_and_the_row_readback(world, monkeypatch):
@@ -415,11 +483,11 @@ def test_a_dirty_checkout_blocks_rollback_too(world):
     world.run('activate', 'kv-config', execute=True)
     world.dirty.append('ml-controller/services/r33_switch.py')
     with pytest.raises(SystemExit, match='r33_cutover_checkout_dirty'):
-        world.run('rollback', 'kv-config', execute=True)
+        world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
     assert world.kv['trading:config'] == world.packet['writes']['kv-config']['after']
     world.dirty.clear()
-    world.run('rollback', 'kv-config', execute=True)
-    assert world.kv['trading:config'] == world.packet['writes']['kv-config']['before']
+    world.run('rollback', 'kv-config', execute=True, swing=ORL_ARGS)
+    assert world.kv['trading:config'] == world.restored
 
 
 def test_the_dirty_check_runs_before_the_environment_is_loaded(world, monkeypatch, tmp_path):

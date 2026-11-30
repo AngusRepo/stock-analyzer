@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { adminOptunaRoutes } from '../routes/adminOptunaRoutes'
 import type { Bindings } from '../types'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -56,7 +57,7 @@ const env = {
 
 void (async () => {
   ;(env.LEARNING_DB as any).sql.exec(readFileSync('domain-migrations/learning/0037_ga_optimizer_prospective_shadow_v1.sql', 'utf8'))
-  const originalTradingConfig = JSON.stringify(DEFAULT_TRADING_CONFIG)
+  const originalTradingConfig = JSON.stringify(withSwingExit(DEFAULT_TRADING_CONFIG))
   ;(env.KV as any).store.set('trading:config', originalTradingConfig)
 
   const res = await adminOptunaRoutes.request('/api/admin/optuna-push', {
@@ -184,7 +185,7 @@ const brokenEnv = {
 } as unknown as Bindings
 
 void (async () => {
-  ;(brokenEnv.KV as any).store.set('trading:config', JSON.stringify(DEFAULT_TRADING_CONFIG))
+  ;(brokenEnv.KV as any).store.set('trading:config', JSON.stringify(withSwingExit(DEFAULT_TRADING_CONFIG)))
 
   const res = await adminOptunaRoutes.request('/api/admin/optuna-push', {
     method: 'POST',

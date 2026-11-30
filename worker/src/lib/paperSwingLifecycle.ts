@@ -1,4 +1,4 @@
-import { ORL_SWING_EXIT, SWING_POLICY_VERSION, type SwingExitRules, type SwingPositionState } from './paperSwingPolicy'
+import { SWING_POLICY_VERSION, type SwingExitRules, type SwingPositionState } from './paperSwingPolicy'
 export function readSwingState(raw: unknown): SwingPositionState | null {
   let value: any
   try { value = typeof raw === 'string' ? JSON.parse(raw) : raw } catch { return null }
@@ -8,7 +8,7 @@ export function readSwingState(raw: unknown): SwingPositionState | null {
     || !/^\d{4}-\d{2}-\d{2}$/.test(state.entryDate)) throw new Error('swing_lifecycle_invalid')
   return state
 }
-export function writeSwingState(raw: unknown, state: SwingPositionState, rules: SwingExitRules = ORL_SWING_EXIT): string {
+export function writeSwingState(raw: unknown, state: SwingPositionState, rules: SwingExitRules): string {
   const stop = state.entryPrice*rules.hardStopMultiplier
   const value = typeof raw === 'string' ? JSON.parse(raw) : structuredClone(raw)
   return JSON.stringify({...value,swing:state,owners:{...(value as any)?.owners,

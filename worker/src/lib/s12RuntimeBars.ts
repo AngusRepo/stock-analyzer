@@ -1200,7 +1200,9 @@ export async function loadOr15ResearchSessionBars(
   const token = String(env.PROXY_SERVICE_TOKEN ?? '').trim()
   if (!researchUrl || !token) throw new Error('or15_research_source_unconfigured')
   const minute = Math.floor(paperExecutionNow() / 60_000)
-  const cacheKey = `or15:research-session:${tradeDate}:${symbol}:${minute}`
+  // A per-run cache of the research source, never a shared source: the `paper:` prefix keeps it private in the
+  // sealed native scope (KV_READ_POLICY), where an unregistered prefix fails the whole run closed.
+  const cacheKey = `paper:or15-research-session:${tradeDate}:${symbol}:${minute}`
   const cached = await env.KV.get(cacheKey)
   if (cached) {
     try {

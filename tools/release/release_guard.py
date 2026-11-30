@@ -10,12 +10,34 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import time
 
 import httpx
 
 from runtime_context import PROJECT, REGION, gc
 
 BASE = f'https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}'
+# One 503 from the Cloud Run Admin API stopped a rollout at its idle check (11/29 46258415853). These are
+# read-only GETs, so a transient 429/5xx or transport error is retried; any other status still stops.
+READ_ATTEMPTS = 3
+READ_BACKOFF_S = (2.0, 5.0)
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def read_json(client: httpx.Client, url: str, params: dict | None = None, sleep=time.sleep) -> dict:
+    for attempt in range(READ_ATTEMPTS):
+        last = attempt == READ_ATTEMPTS - 1
+        try:
+            response = client.get(url, params=params)
+        except httpx.TransportError:
+            if last:
+                raise
+        else:
+            if response.status_code not in RETRY_STATUS or last:
+                response.raise_for_status()
+                return response.json()
+        sleep(READ_BACKOFF_S[attempt])
+    raise AssertionError('unreachable')
 
 
 def access_token() -> str:
@@ -25,9 +47,7 @@ def access_token() -> str:
 def inventory() -> dict:
     with httpx.Client(headers={'Authorization': 'Bearer ' + access_token()}, timeout=30) as client:
         def read(resource):
-            response = client.get(BASE + '/' + resource)
-            response.raise_for_status()
-            item = response.json()
+            item = read_json(client, BASE + '/' + resource)
             template = item['template']
             if resource.startswith('jobs/'):
                 template = template['template']
@@ -39,9 +59,7 @@ def inventory() -> dict:
                         if e['name'] in ('STOCKVISION_SOURCE_SHA', 'STOCKVISION_SOURCE_TREE_SHA') and 'value' in e}})
             return resource, {'updateTime': item.get('updateTime'), 'containers': containers,
                               'traffic': item.get('traffic'), 'timeout': template.get('timeout')}
-        response = client.get(BASE + '/jobs', params={'pageSize': 1000})
-        response.raise_for_status()
-        jobs = response.json()
+        jobs = read_json(client, BASE + '/jobs', {'pageSize': 1000})
         if jobs.get('nextPageToken'):
             raise RuntimeError('release_inventory_pagination_incomplete')
         resources = ['services/ml-controller'] + ['jobs/' + j['name'].rsplit('/', 1)[-1] for j in jobs.get('jobs', [])]

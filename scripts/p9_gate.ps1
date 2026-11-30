@@ -55,7 +55,7 @@ for ($offset = 0; $offset -lt $WorkerTestSources.Count; $offset += $WorkerTestBa
   $batch = @($WorkerTestSources[$offset..$last])
   $failureReport = Join-Path ([IO.Path]::GetTempPath()) "p9-worker-failures-$PID-$offset.txt"
   Remove-Item -LiteralPath $failureReport -ErrorAction SilentlyContinue
-  node --import tsx --test "--test-concurrency=$WorkerTestConcurrency" `
+  node --import tsx --test "--test-concurrency=$WorkerTestConcurrency" --test-timeout=600000 `
     --test-reporter=spec --test-reporter-destination=stdout `
     "--test-reporter=$FailureReporter" "--test-reporter-destination=$failureReport" `
     @batch

@@ -2,10 +2,16 @@
  * - Worker routes not deployed yet, in the shapes of worker/src/monitoring/{paperNav,modelRoster,opb,schedulerTickets}.ts
  *   (branch feat/monitoring-model-health-endpoints): /v1/paper/nav, /v1/models/roster, /v1/opb, /v1/chain/failure-classes, /v1/kv-drift;
  *   the v6 routes (modelOps.ts, d1OverloadReport): /v1/policy/seal, /v1/opb/ledger, /v1/models/serving, /v1/serving-guard, /v1/d1/overloaded.
+ *   /v1/data-quality/sources (dataSources.ts, 11/29): the prod values of 11/27 (source_quality_metrics, concept_buzz, news, canonical tables).
  * - mock:billing-* — rows as the BigQuery billing queries return them (build.mjs costPanels).
  * - mock:cloudflare-* — rows as the Cloudflare API queries of v6 ③ return them (build.mjs resources5).
  * - plan:cloudflare-* — the v4 page's Cloudflare panels, no source wired (fixture only).
+ * - plan:roster-selection — /v1/models/roster with latest_roster_selection (learning 0076, not applied yet): the roster
+ *   owner's fixture as its rosterSelection() serves it (roster-selection.sample.json).
  * Deterministic and dated back from the fixture evening, so the page reads like that evening. */
+import { readFileSync } from 'node:fs'
+
+const ROSTER_SELECTION = JSON.parse(readFileSync(new URL('./roster-selection.sample.json', import.meta.url), 'utf8'))
 const TW = 8 * 3600_000
 const DAY = 86_400_000
 const ARMS = ['base', 'diversified_alpha', 'diversified_all_eligible', 'liquidity_diversified', 'conservative_diversified', 'high_score_conservative']
@@ -141,6 +147,7 @@ export function mockResponses(nowIso) {
     'mock:billing-month-by-service': { rows: monthByService },
     'mock:billing-month-cumulative': { rows: cumulative },
     'plan:cloud-run-job-days': { rows: jobDays },
+    'plan:roster-selection': ROSTER_SELECTION,
     'mock:billing-by-service': { rows: billingRows },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
@@ -224,5 +231,26 @@ function v6Responses({ now, today, date, weekday, head }) {
       summary: { count: overloads.length, tasks: 2, last_at: overloads[0].updated_at },
       by_task: [{ task: 'daily-snapshot', count: 2, last_at: overloads[0].updated_at }, { task: 'strategy-learning-watchdog', count: 1, last_at: overloads[2].updated_at }],
       rows: overloads },
+    '/v1/data-quality/sources': (() => {
+      const last = tradingDays.at(-2)
+      return { ...head(900), finlab_target_date: last, screener_target_date: last, expected_revenue_month: '2026-11',
+        rows: [
+          { source: 'ptt', status: 'ok', rows: 500, latest_date: last, lag_trading_days: 0, missing_rate: null, duplicate_rate: null, dataset: 'concept_buzz', reason: null },
+          { source: 'anue', status: 'off', rows: null, latest_date: null, lag_trading_days: null, missing_rate: null, duplicate_rate: null, dataset: null, reason: 'not_persisted' },
+          { source: 'd1_news', status: 'fail', rows: null, latest_date: '2026-05-19', lag_trading_days: 5, missing_rate: null, duplicate_rate: null, dataset: 'news', reason: null },
+          { source: 'finlab', status: 'ok', rows: 20, latest_date: last, lag_trading_days: 0, missing_rate: 0, duplicate_rate: 0, dataset: 'broker_flow_diversity', reason: null },
+          { source: 'official_rss', status: 'ok', rows: 12, latest_date: last, lag_trading_days: 0, missing_rate: 0, duplicate_rate: 0, dataset: 'official_event_evidence', reason: 'present' },
+          { source: 'company_ir_rss', status: 'off', rows: 0, latest_date: last, lag_trading_days: 0, missing_rate: 1, duplicate_rate: 0, dataset: 'company_first_party_feed', reason: 'disabled_pending_allowlist' },
+          { source: 'gdelt_events', status: 'warn', rows: 1, latest_date: last, lag_trading_days: 0, missing_rate: 0.5, duplicate_rate: 0, dataset: 'global_event_pressure', reason: 'formal_shadow_fetch_failed' },
+        ],
+        canonical: [
+          { table: 'canonical_market_daily', latest_date: last, rows_on_latest: 2416, lag_trading_days: 0, status: 'ok' },
+          { table: 'canonical_chip_daily', latest_date: last, rows_on_latest: 2408, lag_trading_days: 0, status: 'ok' },
+          { table: 'canonical_revenue_monthly', latest_date: '2026-11', rows_on_latest: 2356, lag_trading_days: null, status: 'ok' },
+        ],
+        theme_signals: { latest_date: last, rows_on_latest: 504, lag_trading_days: 0, status: 'ok' },
+        gap_fill: { run_id: `finlab-v4-daily-${last}`, generated_at: `${last}T15:00:00.000Z`, status: 'ready', dataset_count: 9, finlab_rows: 18000,
+          gap_fill_rows: 9, value_conflicts: 0, candidates_total: 9, candidates: 9, quarantined: 0, diff_lanes: 9, diff_unobserved_lanes: 3, diff_missing_in_stockvision: 388, diff_value_conflicts: 0 } }
+    })(),
   }
 }

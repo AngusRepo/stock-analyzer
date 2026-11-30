@@ -15,10 +15,12 @@ assert(fs.existsSync(workbenchPath), 'ModelPoolNewFlowWorkbench should exist')
 const page = fs.readFileSync(pagePath, 'utf8')
 const track = fs.readFileSync(trackPath, 'utf8')
 const workbench = fs.readFileSync(workbenchPath, 'utf8')
+const api = fs.readFileSync(path.join(root, 'src', 'lib', 'api.ts'), 'utf8')
 
 assert(page.includes('ModelPoolNewFlowWorkbench'), 'ModelPool page should render the active model cockpit')
 assert(!page.includes('<PromotionQueuePanelV2'), 'ModelPool page should not render one comparison card per promotion-queue artifact')
 assert(!workbench.includes('<PromotionReadinessPanel'), 'Candidate-vs-champion comparison should not be duplicated above the Evidence table')
+assert(!workbench.includes('5-fold purged OOF'), 'BASE CPCV header must not hard-code a fold count; each cell shows the artifact\'s real folds')
 assert(workbench.includes('Evidence table'), 'ModelPool should keep one dense evidence table')
 assert(workbench.includes('FULL OOF IC') && workbench.includes('不可直接和 ensemble 尾端 validation IC 比較'), 'Model Pool must distinguish full-window individual OOF IC from later-window ensemble validation')
 assert(workbench.includes('V5 serving bundle vs latest retrain'), 'Evidence table should separate the V5 serving bundle from latest retrain evidence')
@@ -33,7 +35,13 @@ assert(workbench.includes('registration.oof_promotion_evidence') && workbench.in
 assert(!workbench.includes('...notBetter.map((row) => String(row.artifact_id'), 'Candidate-not-better history must not be reinserted into the actionable archive queue')
 assert(workbench.includes("'待補證據'"), 'Base CPCV missing evidence must be explicit instead of cryptic N/R')
 assert(workbench.includes('selection risk：由 V5 ensemble') && !workbench.includes("label: 'PBO/CPCV'"), 'Per-model cells must not misreport missing PBO; selection risk belongs to V5 bundle validation')
-assert(workbench.includes('min-w-[300px] whitespace-normal'), 'Artifact comparison heading should reserve enough width and wrap instead of clipping')
+// 11/26 live fix：證據表改卡片列（任何寬度不橫捲）；比較欄標題是一般 <p>，不 truncate、自然換行。
+assert(
+  workbench.includes('<p className="sv-num text-[#70809b]">V5 serving bundle vs latest retrain</p>') &&
+    !workbench.includes('min-w-[1380px]') &&
+    !/V5 serving bundle vs latest retrain[^\n]*truncate|truncate[^\n]*V5 serving bundle vs latest retrain/.test(workbench),
+  'Artifact comparison heading should wrap instead of clipping, without a fixed-width table that needs horizontal scrolling',
+)
 assert(workbench.includes('{compare.candidate}') && workbench.includes('{compare.champion}'), 'Artifact comparison rows should render complete candidate and champion identifiers')
 assert(!workbench.includes('compactVersion(compare.candidate, 22)') && !workbench.includes('compactVersion(compare.champion, 22)'), 'Artifact comparison identifiers must not be truncated to 22 characters')
 assert(workbench.includes('function selectedPromotionRow'), 'ModelPool should reconcile the queue against the selected best artifact')
@@ -49,14 +57,25 @@ assert(workbench.includes('sv-model-pool-readable'), 'Model Pool should use the 
 assert(!workbench.includes('monthly_release_candidate') && !workbench.includes('weekly_drift_candidate'), 'Legacy monthly/weekly fallback fields must stay absent from the canonical OOF-only UI')
 assert(workbench.includes("url.searchParams.set('model', id)"), 'Model selection should remain URL-keyed')
 
-assert(page.includes('ModelPoolWorkbenchSnapshot'), 'ModelPool should render from a complete evidence snapshot')
-assert(page.includes('Promise.allSettled'), 'ModelPool refresh should hydrate evidence feeds together')
-assert(page.includes('modelPoolSnapshotReady'), 'ModelPool should wait for a complete snapshot')
+// 2026-11-26: the Worker keeps the last verified controller observation and serves it in two
+// halves tied by snapshot id (summary first, evidence by id), replacing the single 5 MB wait.
+assert(page.includes('modelPoolApi.workbenchSummary(false)') && page.includes('modelPoolApi.workbenchEvidence(snapshotId!)'), 'ModelPool should paint the summary half first and read evidence of the same snapshot')
+assert(page.includes("queryKey: ['model-pool', 'workbench', 'evidence', snapshotId]"), 'Evidence must be keyed by the summary snapshot id')
+assert(page.includes('evidenceQuery.data?.snapshot?.id === snapshotId'), 'Evidence from another snapshot must never be combined with the summary')
+assert(page.includes('model_pool_snapshot_expired'), 'An expired evidence snapshot should re-read the summary')
+assert(page.includes('evidencePending={evidencePending}'), 'Workbench should mark evidence cells as loading instead of rendering missing evidence')
 assert(!page.includes('refetchInterval: 60_000'), 'Independent query intervals should not stagger the UI')
 assert(!page.includes('window.setInterval'), 'ModelPool should not poll while the page remains mounted')
-// 8cea5d0b folded lineage/selection/promotion-queue/champion-pointers/overview into one workbench feed.
-assert((page.match(/refetchOnMount: 'always'/g) ?? []).length === 2 && page.includes("queryKey: ['model-pool', 'workbench']") && page.includes("queryKey: ['strategy-lab', 'model-upgrade-status']"), 'Each evidence feed (workbench + upgrade status) should refresh once whenever ModelPool mounts')
-assert(page.includes('await Promise.allSettled([refetch(), modelUpgradeStatus.refetch()])'), 'Manual snapshot refresh must refetch both evidence feeds')
+assert((page.match(/refetchOnMount: 'always'/g) ?? []).length === 2 && page.includes('MODEL_POOL_SUMMARY_KEY') && page.includes("queryKey: ['strategy-lab', 'model-upgrade-status']"), 'Summary and upgrade status refresh once whenever ModelPool mounts')
+assert(page.includes('modelPoolApi.workbenchSummary(true)') && page.includes('modelUpgradeStatus.refetch()'), 'Manual refresh must request a new controller observation and refetch upgrade status')
+assert(page.includes('summary?.snapshot?.stale') && page.includes('revalidatedSnapshot.current === snapshotId'), 'A stale cached snapshot is revalidated once per snapshot, not polled')
+assert(page.includes('modelPoolApi.workbenchRevalidate(snapshotId)') && api.includes('&revalidate=${encodeURIComponent(staleSnapshotId)}'), 'The background refresh of a stale snapshot is a revalidate request, distinct from an explicit fresh observation')
+assert(page.includes("const inlineEvidence = summary && ('selection' in summary || 'promotion_queue' in summary)") && page.includes('enabled: Boolean(snapshotId) && !inlineEvidence'), 'A degraded or pre-split Worker answer carries its evidence inline and must render it')
+assert(page.includes('if (generation === refreshGeneration.current) queryClient.setQueryData(MODEL_POOL_SUMMARY_KEY, next)'), 'An older refresh answering later must not replace the newer summary')
+assert(page.includes('const refreshing = refreshesInFlight > 0'), 'Refreshing tracks every request in flight, not the first one to finish')
+assert(page.includes('summary?.snapshot?.degraded'), 'A degraded observation shows a small marker')
+// Site rule: no folded sections; content is shown directly.
+assert(!page.includes('<details') && !workbench.includes('<details'), 'Model Pool must not hide content behind <details>')
 assert(page.includes('onClick={refreshModelPoolSnapshot}') && page.includes('> Refresh'), 'ModelPool should retain explicit manual snapshot refresh')
 assert(page.includes('onSuccess: async () =>') && page.includes('await refreshModelPoolSnapshot()'), 'Promotion success should refresh the complete model-pool snapshot')
 assert(page.includes('!isRetiredModelName(name)'), 'Retired models should stay outside the main evidence table')

@@ -4,13 +4,13 @@ import { after, before, test } from 'node:test'
 import { STRATEGY_ROUTE_CHALLENGER_VERSION } from '../lib/strategyRouteCalibration'
 import { CHAIN_ID, CHAIN_ROOT_STAGE, keyedHistorySql, keyedTimelineSql } from './chain'
 import { PROGRESS_SQL, PROGRESS_STAGES } from './chainSubStages'
-import { MATERIALIZATION_SOURCES } from './dataReadiness'
+import { CHIP_READY_MINUTE_TW, MATERIALIZATION_SOURCES, TECHNICAL_READY_MINUTE_TW } from './dataReadiness'
 import { periodKeys } from './judgment/chainCatalog'
 import { chainStageIds } from './judgment/chainPhases'
 import { STAGES as STAGES_DAG } from './judgment/executionChainDag'
 import { FINLAB_STAGE_CARDS } from './judgment/finlabStageCards'
 import { PIPELINE_STAGE_CARDS } from './judgment/pipelineStageCards'
-import { createMonitoringHandler, ROUTES, SLOW_TTL_S, TIMELINE_TTL_S } from './index'
+import { createMonitoringHandler, P4_ROUTES, ROUTES, SLOW_TTL_S, TIMELINE_TTL_S, V6_ROUTES } from './index'
 import { kvCache } from './kvCache'
 import { day, finishedProgress, insertRows, midRunProgress, seedStageProgress, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
@@ -267,13 +267,41 @@ test('/v1/chain/history?days=14: final state per stage per day, repeat failures;
       ['finlab-backfill-watchdog', 1, false, X, X],
     ])
     assert.equal(body.repeat_failures[0].last_error, 'FinLab margin dates missing')
+    // The panels show the short reason (errorBrief), never the raw error.
+    assert.deepEqual(body.repeat_failures.map((item: any) => item.last_error_brief), ['上游資料未就緒', '執行錯誤，細節見 log'])
     const alerts = await endpoint('/v1/chain/alerts?chain=daily_readiness', HISTORY_MAX_ROWS_READ)
+    assert.deepEqual(Object.fromEntries(alerts.rows.map((row: any) => [`${row.stage_id}:${row.kind}`, row.error_brief])), {
+      'finlab-v4-backfill:failed': '上游資料未就緒', 'finlab-backfill-watchdog:failed': '執行錯誤，細節見 log', 'regime-compute:overdue': null, 'update:stuck': null,
+    })
     assert.deepEqual(Object.fromEntries(alerts.rows.map((row: any) => [`${row.stage_id}:${row.kind}`, row.failures_14d])), {
       'finlab-v4-backfill:failed': 3, 'finlab-backfill-watchdog:failed': 1, 'regime-compute:overdue': 0, 'update:stuck': 0,
     })
   } finally {
     await set("UPDATE ops_chain_stage_state_v1 SET status = 'success', error = NULL WHERE stage_id = 'finlab-v4-backfill' AND business_date IN (?, ?)", '2026-11-19', '2026-11-20')
     await set("UPDATE ops_chain_stage_state_v1 SET attempt = 1 WHERE stage_id = 'update' AND business_date = ?", '2026-11-18')
+  }
+})
+
+test('/v1/chain/history: every row carries started_at, completed_at and expected_by as millisecond UTC stamps', async () => {
+  // Writers store three shapes: ISO without milliseconds (the fixture), Python microseconds with +00:00, SQLite datetime().
+  const set = (sql: string, ...binds: unknown[]) => fx.raw.OPS_DB.prepare(sql).bind(...binds).run()
+  const stamps = "UPDATE ops_chain_stage_state_v1 SET started_at = ?, completed_at = ?, expected_by = ? WHERE business_date = ? AND stage_id = ?"
+  await set(stamps, '2026-11-20T06:00:00.123456+00:00', '2026-11-20 06:15:00', '2026-11-20T23:00:00+08:00', '2026-11-20', 'update')
+  try {
+    const body = await endpoint('/v1/chain/history?days=14', HISTORY_MAX_ROWS_READ)
+    for (const row of body.rows) for (const field of ['started_at', 'completed_at', 'expected_by']) {
+      assert.ok(field in row, `${row.business_date} ${row.stage_id}: ${field}`)
+      if (row[field] != null) assert.match(row[field], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/, `${row.business_date} ${row.stage_id}: ${field}`)
+    }
+    const cell = (date: string, stage: string) => body.rows.find((row: any) => row.business_date === date && row.stage_id === stage)
+    const mixed = cell('2026-11-20', 'update')
+    assert.deepEqual([mixed.started_at, mixed.completed_at, mixed.expected_by], ['2026-11-20T06:00:00.123Z', '2026-11-20T06:15:00.000Z', '2026-11-20T15:00:00.000Z'])
+    // X: a stage that has not finished keeps completed_at null next to its deadline.
+    assert.deepEqual([cell(X, 'regime-compute').completed_at, cell(X, 'regime-compute').expected_by], [null, '2026-11-24T14:30:00.000Z'])
+    assert.deepEqual([cell(X, 'finlab-v4-backfill').completed_at, cell(X, 'finlab-v4-backfill').expected_by], ['2026-11-24T07:00:00.000Z', '2026-11-24T16:00:00.000Z'])
+  } finally {
+    const at = `2026-11-20T${String(6 + Math.floor(STAGES.indexOf('update') / 4)).padStart(2, '0')}:${String((STAGES.indexOf('update') % 4) * 15).padStart(2, '0')}:00Z`
+    await set(stamps, at, at, '2026-11-20T23:00:00Z', '2026-11-20', 'update')
   }
 })
 
@@ -426,8 +454,8 @@ test('/v1/chain/state: the 9 sub-stage cards from pipeline_stage_runs, only for 
     const failed = await stateAt(NOW)
     assert.deepEqual(cardsOf(failed, X, 'finlab-v4-backfill').map((row: any) => [row.status, row.visual_status, row.display_status, row.completed_at]), [
       ['success', 'completed', 'completed', '2026-11-24T14:45:00.000Z'], ['error', 'blocked', 'failed', '2026-11-24T14:55:00.000Z'], ['pending', 'waiting', 'waiting', null]])
-    assert.deepEqual(cardsOf(failed, X, 'pipeline').slice(4).map((row: any) => [row.stage_id, row.status, row.visual_status, row.display_status, row.error]), [
-      ['pipeline-l2', 'error', 'blocked', 'failed', 'pipeline_l2_failed'], ['pipeline-l3', 'blocked', 'blocked', 'blocked', null]])
+    assert.deepEqual(cardsOf(failed, X, 'pipeline').slice(4).map((row: any) => [row.stage_id, row.status, row.visual_status, row.display_status, row.error, row.error_brief]), [
+      ['pipeline-l2', 'error', 'blocked', 'failed', 'pipeline_l2_failed', '執行錯誤，細節見 log'], ['pipeline-l3', 'blocked', 'blocked', 'blocked', null, null]])
     assert.equal(failed.current[0].failed, 2, 'the pipeline row and the watchdog row; no card')
     await set("UPDATE ops_chain_stage_state_v1 SET status = 'running', error = NULL WHERE business_date = ? AND stage_id = 'pipeline'", X)
 
@@ -511,6 +539,20 @@ test('/v1/data-readiness: index seeks only, ≤ 20k rows on 2,346-stock sessions
   assert.equal(gdelt.length, 2)
   const gdelt14d = Math.ceil((14 * 24 * 60 + 12 * 60) / 12) + 2 // GDELT items since target−14d (one per 12 min) + range end; other sources add 5,000
   for (const q of gdelt) assert.ok(q.rowsRead <= gdelt14d, `GDELT read crossed sources: rows_read=${q.rowsRead} :: ${q.sql}`)
+})
+
+test('/v1/data-readiness: chip and technical data are due at their writing stage\'s deadline, not at the close refresh', async () => {
+  // The market fixture ends at X (Tuesday 11/24); on X+1 the close refresh makes X+1 the price target at 18:30.
+  const next = day(X, 1)
+  const at = async (tw: string) => {
+    const body = await stateAt(Date.parse(`${next}T${tw}:00+08:00`), null, '/v1/data-readiness')
+    const status = (id: string) => body.checks.find((check: any) => check.id === id).status
+    return [body.target_date, status('price_freshness'), status('chip_freshness'), status('technical_indicator_freshness')]
+  }
+  assert.deepEqual([CHIP_READY_MINUTE_TW, TECHNICAL_READY_MINUTE_TW], [22 * 60 + 50, 23 * 60], 'Market update and Indicator queue deadlines')
+  assert.deepEqual(await at('20:50'), [next, 'fail', 'ok', 'ok'], 'between the close refresh and the evening chain')
+  assert.deepEqual(await at('22:55'), [next, 'fail', 'fail', 'ok'])
+  assert.deepEqual(await at('23:10'), [next, 'fail', 'fail', 'fail'])
 })
 
 test('/v1/capacity: SELECT 1 per binding plus 45 days of history', async () => {
@@ -1068,8 +1110,8 @@ test('every query the endpoints ran is read-only and EXPLAINs without a table SC
     // A temp B-tree bills every sorted row twice; the one left is the RFS latest-observed_at tie-break (a handful of rows).
     if (!/FROM rfs_sparse_comparisons_v1/.test(query.sql)) assert.deepEqual(sorts, [], `temp sort: ${query.sql.replace(/\s+/g, ' ').slice(0, 160)}`)
   }
-  // Every route was exercised.
-  for (const path of Object.keys(ROUTES)) assert.ok(path === '/v1/trading-day' || measured[path] != null || measured[`${path}?days=14`] != null
+  // Every route was exercised (the p4 routes in monitoringP4Endpoints.test.ts, the v6 routes in monitoringV6Endpoints.test.ts).
+  for (const path of Object.keys(ROUTES).filter((path) => !(path in P4_ROUTES) && !(path in V6_ROUTES))) assert.ok(path === '/v1/trading-day' || measured[path] != null || measured[`${path}?days=14`] != null
     || Object.keys(measured).some((key) => key.startsWith(path)), path)
   console.log('monitoring rows_read', JSON.stringify(measured))
 })

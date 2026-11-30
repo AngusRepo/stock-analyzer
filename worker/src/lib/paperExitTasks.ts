@@ -65,6 +65,8 @@ import {
 } from './s12ProfitContinuationPolicy'
 import { persistS12StructureSnapshot } from './s12StructureSnapshots'
 import {
+  EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
+  executionQuoteMaxAgeMs,
   getCurrentRegime as getCurrentSltpRegime,
   getTradingConfig,
   resolveSltpForRegime,
@@ -1809,7 +1811,12 @@ export async function pollIntradayStopLoss(
     PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
     requireBrokerQuote: true,
   }
-  const executionMaxAgeMs = positiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS) ?? 1500
+  // PAPER-EXEC-FILL-GAP E3: one owner with the entry path. An exit never waits on a config error: an invalid
+  // KV value (rejected at write by validateTradingConfig) falls back to the default here and is logged.
+  let executionMaxAgeMs: number = EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.book
+  try { executionMaxAgeMs = executionQuoteMaxAgeMs(cfg).book } catch (error) {
+    console.warn('[Exit] execution quote max age invalid; using default', error instanceof Error ? error.message : String(error))
+  }
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
     batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
     batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),

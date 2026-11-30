@@ -542,8 +542,10 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       assert.deepEqual(blocked.result.missing_symbols,['2330'])
       const latest:any=f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE source=? ORDER BY id DESC LIMIT 1").get(SWING_POLICY_VERSION)
       assert.equal(JSON.parse(latest.detail_json).signal.signalMs,f.ports.nowMs,'holding 503 must not suppress the new complete-bar assessment')
-      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events ORDER BY id DESC LIMIT 1").get()?.reason,'holding_risk_evidence_unavailable')
-      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1,'no exposure increase with incomplete holding risk evidence')
+      // PAPER-EXEC-FILL-GAP E4: the held 2330 is marked at its previous close (AUD-20); only this buy waits, on its own
+      // unavailable odd-lot book, instead of a tick-wide holding-risk block.
+      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events ORDER BY id DESC LIMIT 1").get()?.reason,'l4_odd_lot_book_not_ready')
+      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1,'no exposure increase while the odd-lot book is unavailable')
       assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,31)
       holdingUnavailable=false
       f.ports.nowMs=Date.parse('2026-09-14T01:35:00Z')

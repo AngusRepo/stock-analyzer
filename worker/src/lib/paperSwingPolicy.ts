@@ -13,6 +13,8 @@ export type SwingEntryInput = {
   benchmarkPriorCloses: { date: string; close: number }[]; previousSession: string;
   quote: { price: number; observedAtMs: number }; limitUp: number; maxBuyPrice: number;
   boughtToday: boolean; alreadyHeld: boolean; planReady: boolean; candidateAllowed: boolean;
+  /** PAPER-EXEC-FILL-GAP E3: executionQuoteMaxAgeMs(cfg).signal. E1: l4EntryDeadlineMs(cfg), the authorization deadline. */
+  quoteMaxAgeMs: number; entryDeadlineMs: number | null;
 }
 export type SwingEntryDecision = {
   atrOnce?: import('./paperAtrOnce').AtrOnceEvidence | import('./paperSecondBreakout').SecondBreakoutEvidence;
@@ -102,7 +104,7 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   const relativeReturn=close/input.previousClose-benchmarkClose!/input.benchmarkPreviousClose
   const signalHigh=Math.max(...last.map(b=>b.high))
   Object.assign(conditions, { or_touch: signalHigh>=orHigh, vwap: close>=vwap, relative_strength: relativeReturn>=-1e-12, opening_limit: orHigh<input.limitUp,
-    quote: positive(input.quote.price) && Number.isFinite(input.quote.observedAtMs) && input.quote.observedAtMs<=input.nowMs && input.quote.observedAtMs>=signalMs && input.nowMs-input.quote.observedAtMs<=90_000,
+    quote: positive(input.quote.price) && Number.isFinite(input.quote.observedAtMs) && input.quote.observedAtMs<=input.nowMs && input.quote.observedAtMs>=signalMs && input.nowMs-input.quote.observedAtMs<=input.quoteMaxAgeMs,
     buy_limit: positive(input.quote.price) ? input.quote.price<input.limitUp : null, chase: positive(input.quote.price) ? input.quote.price<=input.maxBuyPrice : null })
   const detail={stockReturn:close/input.previousClose-1,benchmarkReturn:benchmarkClose!/input.benchmarkPreviousClose-1,
     previousClose:input.previousClose,benchmarkClose:benchmarkClose!,benchmarkPreviousClose:input.benchmarkPreviousClose,
@@ -113,7 +115,7 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   if (close<vwap) return wait('swing_waiting_vwap',detail)
   if (relativeReturn < -1e-12) return wait('swing_waiting_relative_strength',detail)
   if (!positive(input.quote.price) || !Number.isFinite(input.quote.observedAtMs) || input.quote.observedAtMs>input.nowMs
-    || input.quote.observedAtMs<signalMs || input.nowMs-input.quote.observedAtMs>90_000) return wait('swing_fresh_execution_quote_missing',detail)
+    || input.quote.observedAtMs<signalMs || input.nowMs-input.quote.observedAtMs>input.quoteMaxAgeMs) return wait('swing_fresh_execution_quote_missing',detail)
   if (input.quote.price>=input.limitUp) return wait('swing_buy_at_limit',detail)
   if (input.quote.price>input.maxBuyPrice) return wait('swing_chase_limit',detail)
   return {action:'pass',reason:'swing_or15_vwap_relative_strength',policy:SWING_POLICY_VERSION,conditions,...detail,

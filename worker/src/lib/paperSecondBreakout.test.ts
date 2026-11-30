@@ -13,7 +13,7 @@ function input(values:number[]):SwingEntryInput {
   const bars=values.flatMap((close,n)=>Array.from({length:5},(_,i)=>({startMs:open+(n*5+i)*MIN,open:close,high:close,low:close,close,volume:100})))
   return {tradeDate:date,nowMs:open+values.length*5*MIN,label:'start',bars,benchmarkBars:bars.map(b=>({...b,open:100,high:100,low:100,close:100})),
     previousClose:100,benchmarkPreviousClose:100,previousSession:'2026-10-14',benchmarkPriorCloses:Array.from({length:60},(_,i)=>({date:new Date(Date.UTC(2026,7,16+i)).toISOString().slice(0,10),close:i===59?100:98})),
-    quote:{price:101,observedAtMs:open+values.length*5*MIN},limitUp:110,maxBuyPrice:103,boughtToday:false,alreadyHeld:false,planReady:true,candidateAllowed:true}
+    quote:{price:101,observedAtMs:open+values.length*5*MIN},limitUp:110,maxBuyPrice:103,boughtToday:false,alreadyHeld:false,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000,entryDeadlineMs:null}
 }
 function actual(symbol:keyof typeof fixtures,clock:string):SwingEntryInput {
  const f=fixtures[symbol]
@@ -58,7 +58,7 @@ test('start/end labels agree and execution price guards remain independent',()=>
  assert.deepEqual(assessSecondBreakout({...x,label:'end',bars:x.bars.map(b=>({...b,startMs:b.startMs+MIN})),benchmarkBars:x.benchmarkBars.map(b=>({...b,startMs:b.startMs+MIN}))},0),r)
  assert.equal(applyAtrOnce(assessSwingEntry(x),r).action,'defer')
  const saved=authorizeSecondBreakout(x,r)
- const next={nowMs:x.nowMs+MIN,price:109,observedAtMs:x.nowMs+MIN,planReady:true,candidateAllowed:true}
+ const next={nowMs:x.nowMs+MIN,price:109,observedAtMs:x.nowMs+MIN,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000}
  assert.equal(recoverSecondBreakout(saved,next)?.reason,'swing_chase_limit')
  assert.equal(recoverSecondBreakout(saved,{...next,price:110})?.reason,'swing_buy_at_limit')
  assert.equal(recoverSecondBreakout(saved,{...next,price:101,observedAtMs:x.nowMs-1})?.reason,'swing_fresh_execution_quote_missing')
@@ -67,19 +67,19 @@ test('start/end labels agree and execution price guards remain independent',()=>
 test('shared recovery keeps signal/ceiling; expired, stale and unobserved signals cannot buy',()=>{
  for(const values of [[100,100,100,101],[100,100,100,100,102]]) {
   const x=input(values),r=authorizeSecondBreakout(x,assessSecondBreakout(x,0))
-  const now=x.nowMs+29*MIN,decision=recoverSecondBreakout(r,{nowMs:now,price:101,observedAtMs:now,planReady:true,candidateAllowed:true})!
+  const now=x.nowMs+29*MIN,decision=recoverSecondBreakout(r,{nowMs:now,price:101,observedAtMs:now,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})!
   assert.equal(decision.action,'pass');assert.equal(decision.signalMs,x.nowMs)
   const auth=swingExecutionAuthorization(decision)!
   assert.ok(auth);assert.equal(auth.maxBuyPrice,103)
   assert.equal(swingExecutionRejection(auth,{nowMs:now,fillPrice:104,limitPrice:103,limitUp:110}),'swing_chase_limit')
-  assert.equal(recoverSecondBreakout(r,{nowMs:x.nowMs+30*MIN,price:101,observedAtMs:x.nowMs+30*MIN,planReady:true,candidateAllowed:true})?.reason,'swing_recovery_expired')
+  assert.equal(recoverSecondBreakout(r,{nowMs:x.nowMs+30*MIN,price:101,observedAtMs:x.nowMs+30*MIN,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})?.reason,'swing_recovery_expired')
   // R14: a first observation after the trigger minute still authorizes, but only before the original deadline.
   const late=authorizeSecondBreakout({...x,nowMs:x.nowMs+MIN},assessSecondBreakout(x,0)).authorization
   assert.ok(late);assert.equal(late.submitUntilMs,x.nowMs+30*MIN);assert.equal(late.signalMs,x.nowMs)
   assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs+30*MIN},assessSecondBreakout(x,0)).authorization,undefined)
   assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs-1},assessSecondBreakout(x,0)).authorization,undefined)
  }
- assert.equal(recoveryDeadline(date,open+260*MIN),open+261*MIN)
+ assert.equal(recoveryDeadline(date,open+260*MIN,null),open+261*MIN)
  assert.equal(secondBreakoutEnabled('2026-10-14'),false);assert.equal(secondBreakoutEnabled(date),true)
 })
 test('durable weak -> passed is atomic, monotonic, restart-safe and account/date isolated',async()=>{
@@ -135,7 +135,7 @@ test('R14 replay: 4991 and 2337 first observed late are authorized until the ori
   const late=authorizeSecondBreakout({...actual(symbol,clock),nowMs:triggerMs+5*MIN},evidence).authorization
   assert.ok(late,symbol);assert.equal(late.submitUntilMs,deadlineMs);assert.equal(late.signalMs,triggerMs)
   // The same price checks still run on recovery.
-  const quote={nowMs:triggerMs+6*MIN,observedAtMs:triggerMs+6*MIN,planReady:true,candidateAllowed:true}
+  const quote={nowMs:triggerMs+6*MIN,observedAtMs:triggerMs+6*MIN,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000}
   assert.equal(recoverSecondBreakout({...evidence,authorization:late},{...quote,price:late.limitUp!})?.reason,'swing_buy_at_limit')
   assert.equal(authorizeSecondBreakout({...actual(symbol,clock),nowMs:deadlineMs},evidence).authorization,undefined)
  }
@@ -152,25 +152,25 @@ test('R14: a passed signal latched without authorization (plan arrived late) is 
   const later={...x,nowMs:x.nowMs+7*MIN}
   const first=authorizeSecondBreakout(later,latched)
   const second=authorizeSecondBreakout({...later,nowMs:later.nowMs+MIN},latched)
-  await Promise.all([authorizeLatchedSecondBreakout(db,1,date,'X',first,later.nowMs),authorizeLatchedSecondBreakout(db,1,date,'X',second,later.nowMs+MIN)])
+  await Promise.all([authorizeLatchedSecondBreakout(db,1,date,'X',first,later.nowMs,null),authorizeLatchedSecondBreakout(db,1,date,'X',second,later.nowMs+MIN,null)])
   const saved=await readSecondBreakout(db,1,date,'X')
   assert.ok(saved?.authorization);assert.equal(saved!.authorization!.submitUntilMs,x.nowMs+30*MIN)
   assert.ok([first,second].some(v=>JSON.stringify(v.authorization)===JSON.stringify(saved!.authorization)))
   // An existing authorization is never replaced, and a different trigger cannot write.
   const before=JSON.stringify(saved!.authorization)
-  await authorizeLatchedSecondBreakout(db,1,date,'X',{...second,authorization:{...second.authorization!,submitUntilMs:1}},later.nowMs+2*MIN)
+  await authorizeLatchedSecondBreakout(db,1,date,'X',{...second,authorization:{...second.authorization!,submitUntilMs:1}},later.nowMs+2*MIN,null)
   assert.equal(JSON.stringify((await readSecondBreakout(db,1,date,'X'))!.authorization),before)
-  await assert.rejects(authorizeLatchedSecondBreakout(db,1,date,'X',{...first,triggerMs:x.nowMs+5*MIN},later.nowMs),/first_signal_conflict/)
+  await assert.rejects(authorizeLatchedSecondBreakout(db,1,date,'X',{...first,triggerMs:x.nowMs+5*MIN},later.nowMs,null),/first_signal_conflict/)
   // Other accounts/dates are untouched.
   assert.equal(await readSecondBreakout(db,2,date,'X'),null)
   // Past the deadline nothing new is authorized.
   assert.equal(authorizeSecondBreakout({...x,nowMs:x.nowMs+30*MIN},unauthorized).authorization,undefined)
   // The UPDATE itself refuses a write at or after the original deadline, even with an authorization in hand.
   const other=await latchSecondBreakout(db,1,date,'Y',unauthorized)
-  const deadline=recoveryDeadline(date,other.triggerMs!)
-  const stale=await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline)
+  const deadline=recoveryDeadline(date,other.triggerMs!,null)
+  const stale=await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline,null)
   assert.equal(stale.authorization,undefined)
-  assert.ok((await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline-1)).authorization)
+  assert.ok((await authorizeLatchedSecondBreakout(db,1,date,'Y',authorizeSecondBreakout(later,other),deadline-1,null)).authorization)
  } finally {f.close()}
 })
 test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal off the bar minute until its deadline',()=>{
@@ -178,21 +178,23 @@ test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal 
  const saved={...assessSecondBreakout(input([100,100,100,101]),0),triggerMs}
  assert.equal(saved.status,'passed');assert.equal(saved.authorization,undefined)
  // Open from the trigger until the original deadline (exclusive), whatever the bar minute.
- assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,triggerMs+7*MIN+30_000),true)
- assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,recoveryDeadline(date,triggerMs)-1),true)
- assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,recoveryDeadline(date,triggerMs)),false)
+ assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,triggerMs+7*MIN+30_000,null),true)
+ assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,recoveryDeadline(date,triggerMs,null)-1,null),true)
+ assert.equal(secondBreakoutLateAuthorizationOpen(saved,date,recoveryDeadline(date,triggerMs,null),null),false)
  // Already authorized, not passed, no trigger, or nothing saved: the old saved-signal path.
- assert.equal(secondBreakoutLateAuthorizationOpen({...saved,authorization:{} as any},date,triggerMs+MIN),false)
- assert.equal(secondBreakoutLateAuthorizationOpen({...saved,status:'weak_waiting'},date,triggerMs+MIN),false)
- assert.equal(secondBreakoutLateAuthorizationOpen({...saved,triggerMs:undefined},date,triggerMs+MIN),false)
- assert.equal(secondBreakoutLateAuthorizationOpen(null,date,triggerMs+MIN),false)
+ assert.equal(secondBreakoutLateAuthorizationOpen({...saved,authorization:{} as any},date,triggerMs+MIN,null),false)
+ assert.equal(secondBreakoutLateAuthorizationOpen({...saved,status:'weak_waiting'},date,triggerMs+MIN,null),false)
+ assert.equal(secondBreakoutLateAuthorizationOpen({...saved,triggerMs:undefined},date,triggerMs+MIN,null),false)
+ assert.equal(secondBreakoutLateAuthorizationOpen(null,date,triggerMs+MIN,null),false)
  const src=readFileSync('src/lib/paperSwingAssessment.ts','utf8')
- const late=src.indexOf('const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow())')
+ const late=src.indexOf('const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow(),execution.entryDeadlineMs)')
  assert.ok(late>0)
  // It skips the saved-signal shortcut and the bar-minute gate, then authorizes the latched row once.
  assert.ok(src.indexOf("if(savedSecond?.status==='passed' && !lateAuthorization)")>late)
- assert.ok(src.indexOf('if(!lateAuthorization && (sinceOpen<20*60000')>late)
- const write=src.indexOf('atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs)')
+ // E1: the bar-minute bypass covers the original 30-minute recovery only.
+ assert.ok(src.indexOf('const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)')>late)
+ assert.ok(src.indexOf('if(!lateBypass && (sinceOpen<20*60000')>late)
+ const write=src.indexOf('atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs,execution.entryDeadlineMs)')
  assert.ok(write>src.indexOf('let atr=useSecond?savedSecond:'))
  assert.ok(src.slice(write-120,write).includes('if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY)'))
  assert.ok(write<src.indexOf('assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence'),'recovery still re-checks price after authorization')
@@ -208,7 +210,7 @@ test('L4-FILL-WINDOW-EXTEND 2072 11/27: past the 09:50 recovery deadline only a 
   const saved=authorizeSecondBreakout(shifted,assessSecondBreakout(shifted,0))
   assert.equal(saved.authorization?.submitUntilMs,Date.parse(day+'T09:50:00+08:00'))
   const at=(clock:string,extra:object={})=>{const nowMs=Date.parse(day+'T'+clock+':00+08:00')
-    return recoverSecondBreakout(saved,{nowMs,price:101,observedAtMs:nowMs,planReady:true,candidateAllowed:true,...extra})}
+    return recoverSecondBreakout(saved,{nowMs,price:101,observedAtMs:nowMs,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000,...extra})}
   // A first entry (no continuation) keeps its 30-minute window.
   assert.equal(at('09:50')?.reason,'swing_recovery_expired')
   assert.equal(at('10:00',{continuationUntilMs:null})?.reason,'swing_recovery_expired')

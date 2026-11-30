@@ -22,6 +22,7 @@ import { storeL4PortfolioPlan } from './l4PortfolioPlan'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { readSecondBreakout } from './paperSecondBreakoutState'
 import { SECOND_BREAKOUT_POLICY } from './paperSecondBreakout'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs } from './tradingConfig'
 
 const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 type Options = {
@@ -242,11 +243,12 @@ test('intraday_nav_marks_missing counter: the previous-session close marks the h
 })
 
 // R14 runs on a second-breakout trade date. The first ATR signal completes on the 09:20 bar, so it
-// triggers at 09:25 and its original recovery deadline is 09:55.
+// triggers at 09:25; PAPER-EXEC-FILL-GAP E1: its deadline is the KV L4 entry deadline (13:20), not 09:55.
 const R14 = { signalDate: '2026-10-16', tradeDate: '2026-10-19' }
 async function latchedWithoutAuthorization(x: Awaited<ReturnType<typeof nativeEntry>>) {
   x.at('09:25:00')
-  const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+  const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct,
+    { entryDeadlineMs: l4EntryDeadlineMs(x.T, x.f.cfg), quoteMaxAgeMs: executionQuoteMaxAgeMs(x.f.cfg).signal })
   await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
   // A passed signal latched without its authorization (e.g. by the pre-R14 code), identical otherwise.
   x.f.sqls.paper.prepare("UPDATE paper_second_breakout_state_v2 SET evidence_json=json_remove(evidence_json,'$.authorization') WHERE symbol='2330'").run()
@@ -264,7 +266,7 @@ test('R14 late: a passed signal latched without authorization is authorized off 
     x.at('09:27:00')
     await x.run()
     const saved = await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330')
-    assert.equal(saved?.authorization?.submitUntilMs, Date.parse(`${x.T}T09:55:00+08:00`))
+    assert.equal(saved?.authorization?.submitUntilMs, Date.parse(`${x.T}T13:20:00+08:00`))
     assert.equal(saved?.authorization?.signalMs, Date.parse(`${x.T}T09:25:00+08:00`))
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
     assert.equal(decision?.status, 'pass', JSON.stringify(x.events().map(e => [e.status, e.reason])))
@@ -276,11 +278,11 @@ test('R14 late: a passed signal latched without authorization is authorized off 
   } finally { x.f.close() }
 })
 
-test('R14 late counter: at the original deadline the unauthorized signal stays unauthorized and nothing is bought', { skip }, async () => {
+test('R14 late counter: at the deadline the unauthorized signal stays unauthorized and nothing is bought', { skip }, async () => {
   const x = await nativeEntry(R14)
   try {
     await latchedWithoutAuthorization(x)
-    x.at('09:55:00')
+    x.at('13:20:00')
     await x.run()
     assert.equal((await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330'))?.authorization, undefined)
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
@@ -291,8 +293,29 @@ test('R14 late counter: at the original deadline the unauthorized signal stays u
   } finally { x.f.close() }
 })
 
+// E1: after the original 30 minutes a late authorization waits for the bar minute (5x fewer re-reads). The fixture
+// serves minute bars for the opening only, so 10:35 shows the re-evaluation reaching the bar source; authorizing to
+// 13:20 and the price checks after it are covered in paperExecFillGap.test.ts.
+test('E1 R14 late after 09:55: off the bar minute it waits without re-reading bars; on the bar minute it re-evaluates', { skip }, async () => {
+  const x = await nativeEntry(R14)
+  try {
+    await latchedWithoutAuthorization(x)
+    const last = () => x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    x.at('10:31:00')
+    await x.run()
+    assert.equal((await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330'))?.authorization, undefined)
+    assert.equal(last()?.reason, 'swing_waiting_next_bar', JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    assert.equal(JSON.parse(last()!.detail_json).bar_source, 'unavailable')
+    x.at('10:35:00')
+    await x.run()
+    assert.notEqual(last()?.reason, 'swing_waiting_next_bar')
+    assert.notEqual(JSON.parse(last()!.detail_json).bar_source, 'saved_signal', 'a late authorization re-evaluates, not the saved-signal shortcut')
+    assert.deepEqual(x.buys(), [])
+  } finally { x.f.close() }
+})
+
 // L4-FILL-WINDOW-EXTEND (2072 11/27): the odd-lot book's 31 shares leave a remainder after the first fill at 09:25.
-// The signal's recovery deadline is 09:55; the continuation deadline is fixed at the first fill from KV (13:20).
+// E1: the signal's deadline is the KV entry deadline (13:20); the continuation deadline is fixed at the first fill from KV.
 const WINDOW = { ...R14, ...RELOCK }
 async function firstFill(x: Awaited<ReturnType<typeof nativeEntry>>) {
   x.at('09:25:00')
@@ -303,7 +326,7 @@ async function firstFill(x: Awaited<ReturnType<typeof nativeEntry>>) {
   const note = JSON.parse(buy.note), original = note.entry_authorization
   assert.equal(buy.shares, 31)
   assert.ok(x.events().some(e => e.status === 'partially_filled' && e.reason === 'l4_target_remaining'))
-  assert.equal(original.expiresAtMs, Date.parse(`${x.T}T09:55:00+08:00`), 'the authorization keeps the signal window')
+  assert.equal(original.expiresAtMs, Date.parse(`${x.T}T13:20:00+08:00`), 'the authorization keeps the signal deadline')
   assert.equal(note.entry_continuation_until_ms, Date.parse(`${x.T}T13:20:00+08:00`))
   return { note, original }
 }
@@ -336,7 +359,9 @@ test('L4-FILL-WINDOW-EXTEND: a continuation after the first fill buys past the 3
   } finally { x.f.close() }
 })
 
-test('L4-FILL-WINDOW-EXTEND counter: a first entry keeps its 30-minute window', { skip }, async () => {
+// PAPER-EXEC-FILL-GAP E1 (11/25 2233/6472): a first entry blocked only by its book through the old 30-minute
+// window now buys once the book is ready, at the authorization's price, until the KV entry deadline.
+test('E1: a first entry blocked past 09:55 buys when its book returns, within the authorized price', { skip }, async () => {
   const opts = { ...WINDOW, oddBookDown: true }
   const x = await nativeEntry(opts)
   try {
@@ -346,7 +371,25 @@ test('L4-FILL-WINDOW-EXTEND counter: a first entry keeps its 30-minute window', 
     opts.oddBookDown = false
     x.at('10:30:00')
     await x.run()
-    assert.deepEqual(x.buys(), [], 'no first fill, so no continuation past 09:55')
+    const [buy, ...rest] = x.buys()
+    assert.ok(buy, JSON.stringify(x.events().slice(-12).map(e => [e.status, e.reason])))
+    assert.equal(rest.length, 0)
+    const auth = JSON.parse(buy.note).entry_authorization
+    assert.equal(auth.expiresAtMs, Date.parse(`${x.T}T13:20:00+08:00`))
+    assert.ok(buy.price <= auth.maxPrice)
+  } finally { x.f.close() }
+})
+
+test('E1 counter: a first entry whose book stays down until the deadline buys nothing', { skip }, async () => {
+  const opts = { ...WINDOW, oddBookDown: true }
+  const x = await nativeEntry(opts)
+  try {
+    x.at('09:25:00')
+    await x.run()
+    opts.oddBookDown = false
+    x.at('13:20:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [], 'nothing at or after the 13:20 deadline')
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
     assert.equal(decision?.reason, 'swing_recovery_expired')
   } finally { x.f.close() }

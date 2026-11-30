@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, resolveSltpForRegime } from './tradingConfig'
+import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -695,9 +695,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const or15Sidecars = new Map<string, Or15VwapDecision>()
   const or15BarSources = new Map<string, string>()
   const or15BarErrors = new Map<string, string>()
+  // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
+  const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
+  const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
   if (paperSwingOwner) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
-    const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,async (pending,plan) => {
+    const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,
+      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async (pending,plan) => {
       if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
       const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
       return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
@@ -718,20 +722,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       })
     }))
   }
-  // Missing holding risk evidence blocks new exposure, never the independent signal receipt.
-  if (holdingPoll.status === 'partial' && holdingPoll.missing_symbols.length > 0) {
-    const reason = 'holding_risk_evidence_unavailable'
-    const detail = JSON.stringify({missing_symbols:holdingPoll.missing_symbols,quoted:holdingPoll.quoted,positions:holdingPoll.positions})
-    const transition=applyPendingBuyExecutionStatusUpdates(pendingBuys,pendingBuys.map(item=>({
-      symbol:item.symbol,status:'checked_waiting' as const,reason,detail,
-    })))
-    await persistPendingBuyActiveState(env,today,transition.activeItems as PendingBuy[],{stage:'holding_risk_gate',reason,detail})
-    await Promise.all(pendingBuys.map(item=>recordPaperExecutionEvent(env,{
-      tradeDate:today,symbol:item.symbol,side:'buy',eventType:'paper_order',status:'blocked',reason,
-      detail:{missing_symbols:holdingPoll.missing_symbols},pendingRunId,source:'holding_risk_gate',
-    })))
-    return holdingPoll
-  }
+  // PAPER-EXEC-FILL-GAP E4 / PAPER-HOLDING-QUOTE-GATE (Wei 11/30): a holding without a live quote no longer blocks
+  // every new buy here. The AUD-20 valuation below owns it: such a holding is marked at the previous session's exact
+  // close, and only a holding with neither mark blocks new exposure (intraday_nav_marks_missing).
 
   if (cb.halt) {
     const detail = [
@@ -1256,7 +1249,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       && !reason.startsWith('swing_waiting_') && !['swing_entry_window_not_open','swing_entry_window_closed'].includes(reason)) {
       recordExecutionNote(symbol,'execution_blocked',reason,detail)
     }
-    if (['position_sector_cap', 'position_correlation_cap', 'paper_order_risk_blocked'].includes(reason)) l4HardVetoes.add(symbol)
+    // PAPER-EXEC-FILL-GAP E5: an order-level block (validateOrder G5/G6/G7/G14) defers only this order and retries on
+    // the next tick; it never vetoes the symbol from the L4 plan for the rest of the day.
+    if (['position_sector_cap', 'position_correlation_cap'].includes(reason)) l4HardVetoes.add(symbol)
     if (!shouldPersistActiveExecutionStatus(status)) return
     const transition = applyPendingBuyExecutionStatusUpdates(pendingBuys, [{ symbol, status, reason, detail }])
     pendingBuys = transition.allItems as PendingBuy[]
@@ -1577,13 +1572,17 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const book=(await batchGetExecutionOrderbooks([pending.symbol],{
         SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'board_lot',
       })).get(pending.symbol)
-      finLabL5Quote=validatedBookL5(pending.symbol,book,optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS,1500))
+      finLabL5Quote=validatedBookL5(pending.symbol,book,quoteMaxAgeMs.book)
       if(book && finLabL5Quote)currentOhlc={...currentOhlc,...book}
     }
     const l5Thresholds={
-        maxQuoteAgeMs: optionalPositiveNumber(env.FINLAB_L5_MAX_QUOTE_AGE_MS, Math.min(cfg.position.maxQuoteAgeMs ?? 60_000, 3000)),
-        maxOddLotQuoteAgeMs: optionalPositiveNumber(env.FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS, 10_000),
+        maxQuoteAgeMs: quoteMaxAgeMs.l5Board,
+        maxOddLotQuoteAgeMs: quoteMaxAgeMs.l5OddLot,
         maxSpreadPct: optionalPositiveNumber(env.FINLAB_L5_MAX_SPREAD_PCT, 0.006),
+        // PAPER-EXEC-FILL-GAP E2 (Wei 11/30): under the swing owner an odd-lot book is not spread-gated; every fill and
+        // its limit stay at or below the authorization's maxBuyPrice (swingExecutionRejection), which bounds the price.
+        // Other owners have no such ceiling and keep the board-lot spread limit.
+        maxOddLotSpreadPct: paperSwingOwner ? null : undefined,
         minDepthLevels: Math.max(1, Math.floor(optionalPositiveNumber(env.FINLAB_L5_MIN_DEPTH_LEVELS, 5))),
         minTopAskVolume: optionalPositiveNumber(env.FINLAB_L5_MIN_TOP_ASK_VOLUME, 1),
         minOrderBookImbalance: Number.isFinite(Number(env.FINLAB_L5_MIN_ORDER_BOOK_IMBALANCE))
@@ -1597,7 +1596,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL, PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
         marketDataLotType: 'odd_lot',
       })).get(pending.symbol)
-      const oddL5 = odd?.lotType === 'odd_lot' ? validatedBookL5(pending.symbol,odd,optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS,1500)) : null
+      const oddL5 = odd?.lotType === 'odd_lot' ? validatedBookL5(pending.symbol,odd,quoteMaxAgeMs.book) : null
       return { odd, oddL5, quality: quoteQualityFromL5(oddL5, l5Thresholds) }
     }
     const fetchBoardLotL5 = async () => {
@@ -1606,7 +1605,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         marketDataLotType: 'board_lot',
       })).get(pending.symbol)
       const l5 = (book?.lotType ?? 'board_lot') === 'board_lot' && book
-        ? validatedBookL5(pending.symbol,book,optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS,1500)) : null
+        ? validatedBookL5(pending.symbol,book,quoteMaxAgeMs.book) : null
       return { book, l5, quality: quoteQualityFromL5(l5, l5Thresholds) }
     }
     let oddLotBookChecked = false
@@ -2164,7 +2163,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     let authoritativeSnapshot = resolveAuthoritativeBuyExecutionSnapshot({
       limitPrice,
       lotType: currentOhlc.lotType ?? 'board_lot',
-      maxAgeMs: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS, 1500),
+      maxAgeMs: quoteMaxAgeMs.book,
       maxDisagreementTicks: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_DISAGREEMENT_TICKS, 1),
       observations: [
         currentOhlc ? shioajiBookObservation(currentOhlc) : null,
@@ -2399,7 +2398,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       side: 'buy',
       shares,
       limitPrice,
-      refClose: prevCloseMap.get(pending.symbol) ?? null,
+      // PAPER-EXEC-FILL-GAP E5: for the swing owner, whose price ceiling is the authorization's maxBuyPrice, G6 is a
+      // fat-finger collar around the live ready ask, not the previous close: a breakout 7% above yesterday is the
+      // market. Other owners keep the previous-close reference as their only chase bound.
+      refClose: paperSwingOwner ? authoritativeSnapshot.ask : prevCloseMap.get(pending.symbol) ?? null,
       avgVolume20d: avgVolume20dMap.get(pending.symbol) ?? null,
       sizingAuthorization: {
         owner: 'sparse_allocator',
@@ -2451,7 +2453,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const relock = await relockEntryLot({
         lotType, previousLotType: authoritativeSnapshot.lotType, currentOhlc, price, limitPrice,
         authorizedShares: shares, budget, slippageTicks: cfg.position.fillSlippageTicks ?? 1,
-        maxAgeMs: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS, 1500),
+        maxAgeMs: quoteMaxAgeMs.book,
         maxDisagreementTicks: optionalPositiveNumber((env as any).EXECUTION_BOOK_MAX_DISAGREEMENT_TICKS, 1),
         fetchBook: (lot) => lot === 'odd_lot'
           ? fetchOddLotL5().then(({ odd, oddL5, quality }) => ({ book: odd, l5: oddL5, quality }))

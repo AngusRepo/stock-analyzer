@@ -22,6 +22,11 @@ export interface L5QuoteQualityThresholds {
   maxQuoteAgeMs: number
   maxOddLotQuoteAgeMs?: number
   maxSpreadPct: number
+  /**
+   * PAPER-EXEC-FILL-GAP E2: the odd-lot spread limit. null = no spread gate on an odd-lot book (an entry's price is
+   * bounded by its authorization's maxBuyPrice instead); undefined = the board-lot maxSpreadPct.
+   */
+  maxOddLotSpreadPct?: number | null
   minDepthLevels: number
   minTopAskVolume: number
   minOrderBookImbalance: number
@@ -235,7 +240,10 @@ export function quoteQualityFromL5(
     ? thresholds.maxOddLotQuoteAgeMs ?? thresholds.maxQuoteAgeMs
     : thresholds.maxQuoteAgeMs
   if (quote.quoteAgeMs != null && quote.quoteAgeMs > maxQuoteAgeMs) reasons.push('stale_l5_quote')
-  if (quote.spreadPct != null && quote.spreadPct > thresholds.maxSpreadPct) reasons.push('wide_l5_spread')
+  const maxSpreadPct = quote.lotType === 'odd_lot' && thresholds.maxOddLotSpreadPct !== undefined
+    ? thresholds.maxOddLotSpreadPct
+    : thresholds.maxSpreadPct
+  if (maxSpreadPct != null && quote.spreadPct != null && quote.spreadPct > maxSpreadPct) reasons.push('wide_l5_spread')
   if ((quote.askVolumes[0] ?? 0) < thresholds.minTopAskVolume) reasons.push('thin_top_ask')
   if (quote.orderBookImbalance != null && quote.orderBookImbalance < thresholds.minOrderBookImbalance) reasons.push('weak_l5_imbalance')
   if (quote.bestAsk == null || quote.bestBid == null) reasons.push('missing_executable_l1')

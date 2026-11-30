@@ -871,6 +871,7 @@ def build_materialization_receipt(
     *,
     theme_dates: list[str],
     feature_dates: list[str],
+    recommendation_symbols: int | None = None,
 ) -> dict[str, Any]:
     rows = d1(
         """
@@ -885,13 +886,17 @@ def build_materialization_receipt(
     actual_theme = count_generated_rows("theme_signals", theme_dates)
     actual_features = count_generated_rows("stock_theme_features", feature_dates)
     quality_rows = int(actual.get("quality_rows") or 0)
-    ready = (
+    written = (
         actual_theme == expected_theme_rows
         and actual_features == expected_feature_rows
         and quality_rows == 3
     )
+    # 0 recommendations means 0 expected stock_theme_features: every write matched, yet nothing was
+    # materialized for the target date (it read before the evening chain wrote daily_recommendations).
+    awaiting = written and recommendation_symbols == 0
     return {
-        "status": "ready" if ready else "incomplete",
+        "status": "awaiting_recommendations" if awaiting else "ready" if written else "incomplete",
+        "recommendation_symbols": recommendation_symbols,
         "target_date": TARGET_DATE,
         "as_of_date": AS_OF_DATE,
         "generated_at": GENERATED_AT,
@@ -984,8 +989,9 @@ def main() -> dict[str, Any]:
         expected_feature_rows,
         theme_dates=sorted({str(row.get("date")) for row in theme_rows}),
         feature_dates=sorted({str(row.get("date")) for row in feature_rows}),
+        recommendation_symbols=len(symbols),
     )
-    if materialization_receipt["status"] != "ready":
+    if materialization_receipt["status"] == "incomplete":
         raise RuntimeError(
             "external evidence materialization incomplete: "
             + json.dumps(materialization_receipt, ensure_ascii=False, sort_keys=True)
@@ -1013,7 +1019,7 @@ def main() -> dict[str, Any]:
         domain="market",
     )
     result = {
-        "status": "ok",
+        "status": "ok" if materialization_receipt["status"] == "ready" else materialization_receipt["status"],
         "target_date": TARGET_DATE,
         "as_of_date": AS_OF_DATE,
         "recommendation_symbols": len(symbols),

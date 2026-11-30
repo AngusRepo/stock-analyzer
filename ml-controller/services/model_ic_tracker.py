@@ -101,6 +101,8 @@ def prediction_artifact_identity(row: dict[str, Any]) -> dict[str, str | None]:
 
 CHALLENGER_SUFFIX = "::challenger"
 ARTIFACT_IDENTITY_POLICY = "challenger_exact_match;champion_exact_match_when_row_attests_identity"
+# A champion whose serving version the registry does not bind to one artifact: its rows must prove identity.
+ARTIFACT_IDENTITY_REQUIRED_POLICY = "exact_match_required"
 # Order is the gate order in compute_weekly_ic_from_rows and breaks count ties.
 _LINEAGE_REJECTION_CAUSES = (
     "artifact_version_mismatch",
@@ -109,10 +111,14 @@ _LINEAGE_REJECTION_CAUSES = (
 )
 
 
-def _row_must_match_identity(model_name: str, identity: dict[str, str | None]) -> bool:
-    """Challengers always prove identity; champions only when the row attests one."""
+def _row_must_match_identity(
+    model_name: str, identity: dict[str, str | None], *, identity_required: bool = False,
+) -> bool:
+    """Challengers always prove identity; champions only when the row attests one, unless the caller requires it
+    (the champion's version is not bound to one artifact, so the version alone does not name the artifact)."""
     return (
-        model_name.endswith(CHALLENGER_SUFFIX)
+        identity_required
+        or model_name.endswith(CHALLENGER_SUFFIX)
         or bool(identity.get("artifact_id"))
         or bool(identity.get("checksum"))
     )
@@ -235,8 +241,12 @@ def compute_weekly_ic_from_rows(
     all_tracked: tuple[str, ...] | None = None,
     expected_artifact_versions: dict[str, str] | None = None,
     expected_artifact_identities: dict[str, dict[str, str]] | None = None,
+    row_identity_required: frozenset[str] | set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Gate track (serving version only) plus a diagnostics-only `ic_by_version` per model.
+
+    `row_identity_required` names models whose rows must carry the expected artifact id + checksum even when
+    the row attests none (a champion whose version the registry does not bind to the serving artifact alone).
 
     `ic_by_version` reuses the same deduplicated rows in memory (no extra read) and
     the same label/target/identity/min_dates rules. No gate, promotion or registry
@@ -253,6 +263,7 @@ def compute_weekly_ic_from_rows(
         all_tracked=all_tracked,
         expected_artifact_versions=expected_artifact_versions,
         expected_artifact_identities=expected_artifact_identities,
+        row_identity_required=row_identity_required,
     )
     # One pass groups the same rows by (model, row artifact_version).
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -272,6 +283,7 @@ def compute_weekly_ic_from_rows(
             min_dates=min_dates,
             serving_version=(expected_artifact_versions or {}).get(name),
             serving_identity=(expected_artifact_identities or {}).get(name),
+            serving_identity_required=name in (row_identity_required or ()),
         )
     return out
 
@@ -311,6 +323,7 @@ def _ic_by_version(
     min_dates: int,
     serving_version: str | None,
     serving_identity: dict[str, str] | None,
+    serving_identity_required: bool = False,
 ) -> dict[str, dict[str, Any]]:
     serving = str(serving_version or "").strip()
     out: dict[str, dict[str, Any]] = {}
@@ -337,6 +350,7 @@ def _ic_by_version(
             all_tracked=(name,),
             expected_artifact_versions={name: version},
             expected_artifact_identities={name: identity} if identity is not None else {},
+            row_identity_required=frozenset({name}) if is_serving and serving_identity_required else None,
         )[name]
         contract = info.get("evaluation_contract") or {}
         out[version] = {
@@ -356,8 +370,10 @@ def _compute_ic(
     all_tracked: tuple[str, ...] | None = None,
     expected_artifact_versions: dict[str, str] | None = None,
     expected_artifact_identities: dict[str, dict[str, str]] | None = None,
+    row_identity_required: frozenset[str] | set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     rows, duplicate_rows_dropped = deduped
+    identity_required_models = frozenset(row_identity_required or ())
     tracked = all_tracked or tracked_model_names()
     by_model: dict[str, list[tuple[float, float]]] = {name: [] for name in tracked}
     by_model_segment: dict[str, dict[str, list[tuple[float, float]]]] = {name: {} for name in tracked}
@@ -409,7 +425,11 @@ def _compute_ic(
                 diag["prediction_target_semantic_mismatch_rows"] += 1
                 continue
         expected_identity = (expected_artifact_identities or {}).get(model_name)
-        if expected_identity is not None and not _row_must_match_identity(model_name, artifact_identity):
+        if expected_identity is None and model_name in identity_required_models:
+            # Identity is required but none is expected: no row can prove it (fail closed).
+            expected_identity = _UNVERIFIABLE_IDENTITY
+        if expected_identity is not None and not _row_must_match_identity(
+                model_name, artifact_identity, identity_required=model_name in identity_required_models):
             # Champion rows have never carried artifact_id/checksum (only the
             # challenger writer does); version + target semantic stay the gate.
             diag["artifact_identity_unattested_rows"] += 1
@@ -529,7 +549,8 @@ def _compute_ic(
             "artifact_version": (expected_artifact_versions or {}).get(name),
             "artifact_identity": (expected_artifact_identities or {}).get(name),
             "artifact_version_policy": "current_champion_or_registry_candidate_exact_match",
-            "artifact_identity_policy": ARTIFACT_IDENTITY_POLICY,
+            "artifact_identity_policy": (
+                ARTIFACT_IDENTITY_REQUIRED_POLICY if name in identity_required_models else ARTIFACT_IDENTITY_POLICY),
             "min_samples": int(min_samples),
             "min_dates": max(1, int(min_dates)),
             "n_samples": len(pairs),

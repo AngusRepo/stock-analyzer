@@ -7,6 +7,8 @@ import {
 } from './optunaConfigMerge'
 import {
   DEFAULT_TRADING_CONFIG,
+  EXTREME_VOL_ADMISSION_DEFAULTS,
+  LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT,
   mergeAlphaFrameworkConfig,
 } from './tradingConfig'
 
@@ -162,7 +164,8 @@ assert.throws(
     const field = fields[`alphaFramework.riskOverlay.${key}`]
     assert.equal(field.optuna, false, key)
     assert.equal(field.owner, 'trading:config', key)
-    assert.deepEqual(field.default, (DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay as any)[key], key)
+    assert.deepEqual(field.default, key === 'extremeVolThreshold' ? DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay.extremeVolThreshold
+      : EXTREME_VOL_ADMISSION_DEFAULTS[key], key)
   }
 }
 
@@ -177,7 +180,9 @@ assert.throws(
   const overlay = merged.config.alphaFramework.riskOverlay as any
   assert.equal(overlay.liquidityThinVolume, 300_000, 'the thin tier still merges')
   assert.equal(overlay.liquidityPoolMedianRatio, 0.9, 'the live ratio is kept')
-  assert.ok(!('liquidityLowVolume' in overlay) && !('liquidity_low_volume' in overlay))
+  // The deprecated absolute threshold keeps the live value (carried, unread, until its removal change).
+  assert.equal(overlay.liquidityLowVolume, 50_000)
+  assert.ok(!('liquidity_low_volume' in overlay))
   const skipped = merged.skippedFields.filter(f => f.reason === 'trading_config_owns_liquidity_ban').map(f => f.field).sort()
   assert.deepEqual(skipped, ['alphaFramework.riskOverlay.liquidityLowVolume', 'alphaFramework.riskOverlay.liquidityPoolMedianRatio',
     'alphaFramework.riskOverlay.liquidity_low_volume', 'alphaFramework.riskOverlay.liquidity_pool_median_ratio'])
@@ -185,5 +190,5 @@ assert.throws(
     .keys['trading:config'].fields['alphaFramework.riskOverlay.liquidityPoolMedianRatio']
   assert.equal(field.optuna, false)
   assert.equal(field.owner, 'trading:config')
-  assert.equal(field.default, DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay.liquidityPoolMedianRatio)
+  assert.equal(field.default, LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT)
 }

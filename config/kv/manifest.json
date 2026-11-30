@@ -33,7 +33,7 @@
           "range": "exclusive (0.5, 1)",
           "default": 0.95,
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:EXTREME_VOL_ADMISSION_DEFAULTS",
           "optuna": false,
           "note": "One-sided confidence of the EWC lower bound, Bonferroni-adjusted over the distinct candidate floors. Plan A (Wei 2026-11-29) extreme-vol admission floor E*: read at monthly calibration (r33_crossfit_serving --out) and recorded in the serving table's extreme_vol_admission; serving treats a gate whose recorded parameters differ from the live value as invalid and skips every extreme-vol name until the next calibration. Not in any Optuna search space (optunaConfigMerge strips it): tuning inference settings on the OOF they test would overstate the evidence."
         },
@@ -43,7 +43,7 @@
           "range": "[2, 10000]",
           "default": 20,
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:EXTREME_VOL_ADMISSION_DEFAULTS",
           "optuna": false,
           "note": "Minimum OOF pool days with at least one admitted extreme-vol name. Plan A (Wei 2026-11-29) extreme-vol admission floor E*: read at monthly calibration (r33_crossfit_serving --out) and recorded in the serving table's extreme_vol_admission; serving treats a gate whose recorded parameters differ from the live value as invalid and skips every extreme-vol name until the next calibration. Not in any Optuna search space (optunaConfigMerge strips it): tuning inference settings on the OOF they test would overstate the evidence."
         },
@@ -53,7 +53,7 @@
           "range": "[1, 1000000]",
           "default": 60,
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:EXTREME_VOL_ADMISSION_DEFAULTS",
           "optuna": false,
           "note": "Minimum admitted extreme-vol OOF rows. Plan A (Wei 2026-11-29) extreme-vol admission floor E*: read at monthly calibration (r33_crossfit_serving --out) and recorded in the serving table's extreme_vol_admission; serving treats a gate whose recorded parameters differ from the live value as invalid and skips every extreme-vol name until the next calibration. Not in any Optuna search space (optunaConfigMerge strips it): tuning inference settings on the OOF they test would overstate the evidence."
         },
@@ -63,7 +63,7 @@
           "range": "(0, 2]",
           "default": 0.4,
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:EXTREME_VOL_ADMISSION_DEFAULTS",
           "optuna": false,
           "note": "Equal-weighted cosine (EWC) long-run variance bandwidth: B = floor(value * days^(2/3)) cosine terms, t with B df (Lazarus, Lewis, Stock & Watson 2018, recommended 0.4). Replaced the Newey-West lag 4 (gate schema v2): on this daily series (five-session labels overlapping four sessions) a null simulation at nominal 5% rejected 8.8-11.6% (synthetic MA(4)) and 7.0-8.7% (block bootstrap of the served cohort's extreme-vol series) with Bartlett lag 4, 5.0-5.5% / 5.1-6.7% with EWC 0.4 over 60/120/250 days. Plan A (Wei 2026-11-29) extreme-vol admission floor E*: read at monthly calibration (r33_crossfit_serving --out) and recorded in the serving table's extreme_vol_admission; serving treats a gate whose recorded parameters differ from the live value as invalid and skips every extreme-vol name until the next calibration. Not in any Optuna search space (optunaConfigMerge strips it): tuning inference settings on the OOF they test would overstate the evidence."
         },
@@ -78,7 +78,7 @@
             0.9
           ],
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:EXTREME_VOL_ADMISSION_DEFAULTS",
           "optuna": false,
           "note": "Row quantiles of the full-fit serving hinge's E-hat on the extreme-vol OOF pool rows, tried as floors; E* is the lowest that passes. Full-fit, not purged held-out: serving compares a live name's full-fit E-hat with E*, so the floor is on that scale. The knot is chosen on the same OOF labels (in-sample); measured on the served cohort (2026-05-21..2026-10-29, 906 extreme rows over 97 days) both give no E*: full-fit puts every extreme row on the flat part (one candidate, mean net excess -2.38%, lower bound -4.19%), held-out gives four candidates, all with mean net excess -2.4% to -3.7%. Plan A (Wei 2026-11-29) extreme-vol admission floor E*: read at monthly calibration (r33_crossfit_serving --out) and recorded in the serving table's extreme_vol_admission; serving treats a gate whose recorded parameters differ from the live value as invalid and skips every extreme-vol name until the next calibration. Not in any Optuna search space (optunaConfigMerge strips it): tuning inference settings on the OOF they test would overstate the evidence."
         },
@@ -88,9 +88,9 @@
           "range": "(0, 10]",
           "default": 1.0,
           "optional": true,
-          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT",
           "optuna": false,
-          "note": "Relative liquidity buy ban (overlay A, Wei 2026-11-29): a candidate whose lots20 (mean daily volume in lots over the last 20 pool sessions up to the signal date, at least 15 observed) is below this multiple of the median lots20 of the day's scored pool (screener pool names the R33 rank pool scored, alpha_framework.liquidity_pool_member) is skipped by the risk overlay (alpha_framework.liquidity_gate; reason code, lots20, pool median, ratio and threshold recorded in risk_overlay.liquidity_gate and the pipeline metrics liquidity_gate). The single owner of the low-liquidity ban: it replaces alphaFramework.riskOverlay.liquidityLowVolume (absolute 50,000 shares on the 1280-row median, retired; a stored value is ignored and dropped by the Worker merge). Pre-registered at 1.0 and validated through the real L4 allocator (audits/l3-lowbeta-l4-lowmom-20261128 F15-F16: arm B - A +0.65pp per tranche, week-block CI [+0.10, +1.24], 106 OOF days), so not in any Optuna or GA search space (optunaConfigMerge strips it); changed by hand only. An invalid stored value raises in the controller (no silent default). liquidityThinVolume stays the penalty / sizing tier, never a ban."
+          "note": "Optional (Wei 2026-11-30): absent from the Worker merged config unless trading:config sets it; absent reads the default. Relative liquidity buy ban (overlay A, Wei 2026-11-29): a candidate whose lots20 (mean daily volume in lots over the last 20 pool sessions up to the signal date, at least 15 observed) is below this multiple of the median lots20 of the day's scored pool (screener pool names the R33 rank pool scored, alpha_framework.liquidity_pool_member) is skipped by the risk overlay (alpha_framework.liquidity_gate; reason code, lots20, pool median, ratio and threshold recorded in risk_overlay.liquidity_gate and the pipeline metrics liquidity_gate). The single owner of the low-liquidity ban: it replaces alphaFramework.riskOverlay.liquidityLowVolume (absolute 50,000 shares on the 1280-row median, retired; a stored value is ignored; it stays in the Worker merged config, unread, so the Paper grant config identity is unchanged, until a removal change, planned 12/1-12/5). Pre-registered at 1.0 and validated through the real L4 allocator (audits/l3-lowbeta-l4-lowmom-20261128 F15-F16: arm B - A +0.65pp per tranche, week-block CI [+0.10, +1.24], 106 OOF days), so not in any Optuna or GA search space (optunaConfigMerge strips it); changed by hand only. An invalid stored value raises in the controller (no silent default). liquidityThinVolume stays the penalty / sizing tier, never a ban."
         }
       }
     },

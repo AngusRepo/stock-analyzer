@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { L4_ENTRY_CONTINUATION_UNTIL_NOTE, l4ContinuationUntilMs, readL4EntryContinuation, type L4EntryAuthorization } from './l4EntryContinuation'
-import { DEFAULT_TRADING_CONFIG, buildChampionTradingConfig, l4EntryContinuationDeadlineMs, validateTradingConfig } from './tradingConfig'
+import { DEFAULT_TRADING_CONFIG, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, buildChampionTradingConfig, l4EntryContinuationDeadlineMs, validateTradingConfig } from './tradingConfig'
 import { l4TargetExecutionDecision, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { acquirePaperBuyIntent } from './paperOrderIntent'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
@@ -185,7 +185,11 @@ test('L4-FILL-WINDOW-EXTEND: the continuation deadline is fixed in the first ord
     assert.equal((await legacy.read()).result,null)
   } finally {legacy.f.close()}
   // trading:config position.l4EntryContinuationDeadline: HH:MM Taiwan time, after 09:00, at most 13:21.
-  assert.equal(DEFAULT_TRADING_CONFIG.position.l4EntryContinuationDeadline,'13:20')
+  // Optional (Wei 11/30): absent from the merged config unless trading:config sets it; readers use the default.
+  assert.ok(!('l4EntryContinuationDeadline' in DEFAULT_TRADING_CONFIG.position))
+  assert.equal(L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT,'13:20')
+  assert.ok(!('l4EntryContinuationDeadline' in buildChampionTradingConfig({}).position))
+  assert.deepEqual(validateTradingConfig(buildChampionTradingConfig({})).filter(e=>e.startsWith('position.l4EntryContinuationDeadline')),[])
   assert.equal(l4EntryContinuationDeadlineMs('2026-11-27','13:20'),Date.parse('2026-11-27T13:20:00+08:00'))
   const invalid=(value:unknown)=>validateTradingConfig(buildChampionTradingConfig({position:{l4EntryContinuationDeadline:value}} as any))
     .some(e=>e.startsWith('position.l4EntryContinuationDeadline'))

@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, l4EntryContinuationDeadlineMs, resolveSltpForRegime } from './tradingConfig'
+import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -2822,7 +2822,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         expiresAtMs:swingAuthorization?.submitUntilMs ?? Math.min(paperExecutionNow()+60000,Date.parse(`${today}T13:20:00+08:00`))}) : null
     // The first fill fixes the continuation deadline from KV once; continuations carry it unchanged.
     const entryContinuationUntilMs=entryAuthorization ? entryContinuation?.continuationUntilMs
-      ?? l4ContinuationUntilMs(entryAuthorization,l4EntryContinuationDeadlineMs(today,cfg.position.l4EntryContinuationDeadline)) : null
+      ?? l4ContinuationUntilMs(entryAuthorization,l4EntryContinuationDeadlineMs(today,cfg.position.l4EntryContinuationDeadline ?? L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT)) : null
     if(entryAuthorization && (paperExecutionNow()>=(entryContinuation?.continuationUntilMs ?? entryAuthorization.expiresAtMs) || fillPrice>entryAuthorization.maxPrice
       || shares+(entryContinuation?.filledShares ?? 0)>entryAuthorization.requestedShares)) throw new Error('l4_entry_fill_outside_original_authorization')
     const currentTargetPosition = targetPlanId ? await paperDomainDatabase(env).prepare('SELECT shares FROM paper_positions WHERE account_id=? AND symbol=?')

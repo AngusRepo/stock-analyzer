@@ -14,6 +14,10 @@ class AlphaBucket(StrEnum):
     DEFENSIVE_ACCUMULATION = "defensive_accumulation"
 
 
+# Deprecated (Worker merged trading:config): alphaFramework.riskOverlay.liquidityLowVolume and
+# extremeVolSkipConfidenceMin. 新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5
+# 用移除型 change type 拿掉。The optional fields below (liquidityPoolMedianRatio, extremeVolAdmission*)
+# are absent from the Worker merged config unless trading:config sets them; absent reads these defaults.
 DEFAULT_ALPHA_POLICY: dict[str, Any] = {
     "risk_overlay": {
         "volatility_expansion_ratio": 1.8,

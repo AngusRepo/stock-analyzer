@@ -115,7 +115,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     f.sqls.paper.exec("DELETE FROM paper_daily_snapshots WHERE date='2026-09-11'")
     f.sqls.paper.exec("DELETE FROM paper_orders WHERE id=900")
     // AUD-20: a holding with no broker quote and no previous-session (09-11) close never gets an older close
-    // (09-10) as its mark: new buys stop. In this chain the earlier holding-risk gate stops them first.
+    // (09-10) as its mark: new buys stop. PAPER-EXEC-FILL-GAP E4: this valuation is the only owner of that block.
     f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(2,'1101','stale','TWSE')")
     f.sqls.market.exec("INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(2,'2026-09-10',30,30,30,30,30,1000)")
     f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost) VALUES(1,'1101','stale',1000,30)")
@@ -123,7 +123,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,0)
     const blocked=f.sqls.paper.prepare("SELECT symbol,reason,detail_json FROM paper_execution_events WHERE event_type='paper_order' AND status='blocked'").all() as any[]
-    assert.deepEqual(blocked.map(row=>[row.symbol,row.reason]),[['2330','holding_risk_evidence_unavailable']])
+    assert.deepEqual(blocked.map(row=>[row.symbol,row.reason]),[['2330','intraday_nav_marks_missing']])
     assert.deepEqual(JSON.parse(blocked[0].detail_json).missing_symbols,['1101'])
     f.sqls.paper.exec("DELETE FROM paper_execution_events")
     f.sqls.paper.exec("DELETE FROM paper_positions WHERE symbol='1101'")

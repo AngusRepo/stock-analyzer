@@ -232,7 +232,11 @@ export interface TradingConfig {
     strongBreakoutMaxEntryChasePct: number // 量價確認突破追價上限（預設 0.018 = 1.8%）
     // L4 第一筆成交後續買截止（台灣時間 HH:MM，不晚於 13:21）。不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；
     // 缺值時讀取端用 L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT（13:20）。
+    // PAPER-EXEC-FILL-GAP E1：同一個截止時間也是 swing 訊號首筆授權的期限（l4EntryDeadlineMs），一個 owner。
     l4EntryContinuationDeadline?: string
+    // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
+    // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
+    executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -1697,6 +1701,39 @@ export function l4EntryContinuationDeadlineMs(tradeDate: string, hhmm: unknown):
     && ms <= Date.parse(`${tradeDate}T13:21:00+08:00`) ? ms : null
 }
 
+/**
+ * PAPER-EXEC-FILL-GAP E1: the L4 entry deadline on tradeDate. A passed swing signal stays authorized until it
+ * (never shorter than its 30-minute recovery), and a continuation after the first fill runs to it. Fails closed.
+ */
+export function l4EntryDeadlineMs(tradeDate: string, config: Pick<TradingConfig, 'position'>): number {
+  const ms = l4EntryContinuationDeadlineMs(tradeDate, config.position.l4EntryContinuationDeadline ?? L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT)
+  if (ms == null) throw new Error('l4_entry_deadline_invalid')
+  return ms
+}
+
+export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
+/** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
+  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 10_000, signal: 90_000 })
+/** Per-field bounds: an executable book is seconds old at most; the signal quote is a recovery price check. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQuoteMaxAgeMs, readonly [number, number]>> =
+  Object.freeze({ book: [500, 10_000], l5Board: [500, 30_000], l5OddLot: [500, 60_000], signal: [5_000, 180_000] })
+function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value).sort().join(',')
+  return keys === 'book,l5Board,l5OddLot,signal' && Object.entries(value).every(([k, v]) => {
+    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
+    return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
+  })
+}
+/** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
+export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+  const value = config.position.executionQuoteMaxAgeMs
+  if (value === undefined) return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
+  if (!validExecutionQuoteMaxAgeMs(value)) throw new Error('execution_quote_max_age_invalid')
+  return { ...value }
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
@@ -1786,6 +1823,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (config.position.l4EntryContinuationDeadline !== undefined
       && l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
     errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
+  if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
+    errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)
     errors.push('barrier.upperMult must be 0.5-10')
   if (config.barrier.lowerMult < 0.5 || config.barrier.lowerMult > 10)

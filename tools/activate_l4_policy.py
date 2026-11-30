@@ -190,6 +190,23 @@ def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
     return wait_for_worker_risk_view(fetch, before, declared, forward=forward, free=free, **poll)
 
 
+STEP_WRITTEN = ('trading_config', 'risk_config')
+
+
+def pinned_before_write(expected, current=None):
+    """Fail before any KV write unless the live configuration already equals `expected` outside the
+    fields this step writes."""
+    from services.active8_paper_admission import runtime_configuration_identity
+    from services.paired_nav_journal import digest
+    if current is None:
+        from services.active8_nav_adoption import current_execution_configuration
+        current = current_execution_configuration()
+    live, pinned = ({k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
+                    for config in (current, expected))
+    if digest(live) != digest(pinned):
+        raise RuntimeError('runtime_configuration_not_pinned_before_write')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'grant',
@@ -422,6 +439,10 @@ def main():
     paper = client_for_domain('paper')
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
+    # A step writes only trading/risk config; everything else the target grant pins (sources, native
+    # owner, Worker variables) must already be live, or the KV writes below land and the readback
+    # check fails after them (e.g. a Worker variable the release retires is still deployed).
+    pinned_before_write(grants[target - 1]['configuration'] if target else source_config)
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'from': label(start), 'to': label(target),
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],

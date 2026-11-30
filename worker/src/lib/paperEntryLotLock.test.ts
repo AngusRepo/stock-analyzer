@@ -121,7 +121,7 @@ test('AUD-5 edge: an entry continuation below one board lot keeps an odd-lot ord
   const src = readFileSync('src/lib/paperEntryTasks.ts', 'utf8')
   assert.ok(src.includes('const continuationLot = entryContinuation ? entryContinuationLot(budget, limitPrice, entryContinuation.remainingShares,'))
   assert.ok(src.includes('Math.min(acc.cash, dailyRemaining), (value, n) => calcCommission(value, cfg, n)) : null'))
-  assert.ok(src.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, fillPrice, null)'))
+  assert.ok(src.includes('let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, limitPrice, null)'))
   // The continuation clamp still caps the order at the remaining authorized shares.
   assert.ok(src.indexOf('shares=Math.min(shares,entryContinuation.remainingShares)') > src.indexOf('continuationLot ?? entrySizingLot('))
   // L4-FILL-LOT-REMAINDER: the original authorizes the L4 target, not the first order's whole lots.

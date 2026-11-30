@@ -5,10 +5,10 @@ import { assessSwingEntry, SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OP
 import { loadSwingMinuteBars, loadOr15ResearchSessionBars, loadAtrTickWarmupBars } from './s12RuntimeBars'
 import { assessAtrOnce, applyAtrOnce, previousAtrTR } from './paperAtrOnce'
 import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
-import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
+import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
 import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { paperExecutionNow, paperAccountId } from './paperExecutionScope'
-import { executionBookTimingAges } from './executionBookTiming'
+import { intradayQuoteObservedAtMs } from './executionBookTiming'
 import { getPrevTradingDay } from './paperMarketData'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -22,7 +22,10 @@ export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSou
 type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan>>>
 
 /** Signal evidence is independent of account valuation and executable-book availability. */
+// PAPER-EXEC-FILL-GAP: execution.entryDeadlineMs = l4EntryDeadlineMs(cfg) (E1), execution.quoteMaxAgeMs =
+// executionQuoteMaxAgeMs(cfg).signal (E3); both read once from trading:config by the caller.
 export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
+  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number },
   continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
@@ -31,13 +34,11 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         const useSecond=secondBreakoutEnabled(today)
         const db=paperDomainDatabase(env), account=paperAccountId()
         const savedSecond=useSecond?await readSecondBreakout(db,account,today,pending.symbol):null
-        // R14: a passed signal latched without authorization may still be authorized, once, before its
-        // original recovery deadline; it bypasses the bar-minute gate so a missed minute cannot cost it.
-        const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow())
+        // R14: a passed signal latched without authorization may still be authorized, once, before its deadline
+        // (E1: the entry deadline); within the original 30 minutes it bypasses the bar-minute gate (lateBypass below).
+        const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow(),execution.entryDeadlineMs)
         if(savedSecond?.status==='passed' && !lateAuthorization) {
-          const timing=currentOhlc?.timingReceipt?executionBookTimingAges(currentOhlc.timingReceipt,paperExecutionNow()):null
-          const age=currentOhlc?.confirmationMode==='quote_session_static_book'?timing?.quoteAgeMs:timing?.sourceAgeMs
-          const observedAtMs=currentOhlc?.timingReceipt?paperExecutionNow()-(age??NaN):Date.parse(currentOhlc?.confirmationMode==='quote_session_static_book'?currentOhlc.confirmationTime??'':currentOhlc?.quoteTime??'')
+          const observedAtMs=intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())
           const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
           // L4-FILL-WINDOW-EXTEND: past the recovery window only an L4 continuation after a first fill may proceed;
           // its ledger is read only then, with the plan already read here.
@@ -46,12 +47,15 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             && paperExecutionNow()<Date.parse(today+'T13:21:00+08:00') ? await continuationUntil(pending,plan) : null
           const assessment=recoverSecondBreakout(savedSecond,{nowMs:paperExecutionNow(),price,observedAtMs,
             planReady:Boolean(plan?.execution_review),candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
-            continuationUntilMs})
+            continuationUntilMs,quoteMaxAgeMs:execution.quoteMaxAgeMs})
             ?? {action:'defer' as const,reason:'swing_recovery_not_observed_live',policy:SWING_POLICY_VERSION,atrOnce:savedSecond}
           return {assessment,barSource:'saved_signal',barError:null}
         }
         const sinceOpen=paperExecutionNow()-Date.parse(today+'T09:00:00+08:00')
-        if(!lateAuthorization && (sinceOpen<20*60000 || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
+        // PAPER-EXEC-FILL-GAP E1: the bar-minute bypass covers the original 30-minute recovery only; a late authorization
+        // after that (up to the entry deadline) waits for the bar minute, so each latched symbol re-reads bars once per 5 minutes.
+        const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)
+        if(!lateBypass && (sinceOpen<20*60000 || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
           const reason=sinceOpen<20*60000?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
           let assessment:SwingEntryDecision={action:'defer',reason,policy:SWING_POLICY_VERSION,conditions:{window:false}}
           const atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
@@ -67,21 +71,15 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
-        const observedTiming=currentOhlc?.timingReceipt
-          ? executionBookTimingAges(currentOhlc.timingReceipt,paperExecutionNow()) : null
-        const observedAge=currentOhlc?.confirmationMode === 'quote_session_static_book'
-          ? observedTiming?.quoteAgeMs : observedTiming?.sourceAgeMs
         const swingInput={tradeDate:today,nowMs:paperExecutionNow(),label:'start' as const,bars:minute.bars,
           benchmarkBars:benchmark.bars.bars,previousClose:reference,
           benchmarkPreviousClose:Number(benchmark.closes.find(r=>r.date===previousSession)?.close),
           benchmarkPriorCloses:benchmark.closes.map(r=>({date:r.date,close:Number(r.close)})),previousSession,
-          quote:{price,observedAtMs:currentOhlc?.timingReceipt
-            ? paperExecutionNow() - (observedAge ?? NaN)
-            : Date.parse(currentOhlc?.confirmationMode === 'quote_session_static_book'
-              ? currentOhlc.confirmationTime ?? '' : currentOhlc?.quoteTime ?? '')},
+          quote:{price,observedAtMs:intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())},
           limitUp:resolveTwEquityPriceBand(reference).limitUp ?? NaN,maxBuyPrice,
           boughtToday:false,alreadyHeld:false,planReady:dailyPlanOwner(env)&&Boolean((await readL4PortfolioPlan(env))?.execution_review),
-          candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points))}
+          candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
+          quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {
@@ -120,10 +118,10 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             : await latchAtrOnce(db,account,today,pending.symbol,candidate)
         }
         if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY)
-          atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs)
+          atr=await authorizeLatchedSecondBreakout(db,account,today,pending.symbol,authorizeSecondBreakout(swingInput,atr),swingInput.nowMs,execution.entryDeadlineMs)
         assessment=applyAtrOnce(assessment,atr!)
         if(atr!.policy===SECOND_BREAKOUT_POLICY && atr!.status==='passed') {
-          assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence,{nowMs:swingInput.nowMs,price,observedAtMs:swingInput.quote.observedAtMs,planReady:swingInput.planReady,candidateAllowed:swingInput.candidateAllowed})
+          assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence,{nowMs:swingInput.nowMs,price,observedAtMs:swingInput.quote.observedAtMs,planReady:swingInput.planReady,candidateAllowed:swingInput.candidateAllowed,quoteMaxAgeMs:execution.quoteMaxAgeMs})
             ?? {...assessment,action:'defer',reason:'swing_recovery_not_observed_live'}
         }
         // This sidecar receives placeholders for position state; the allocator/intent gate owns that check.

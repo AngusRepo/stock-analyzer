@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
-import type { TradingConfig } from './tradingConfig'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs, type TradingConfig } from './tradingConfig'
 import type { CircuitBreakerState } from './riskTypes'
 import { paperAccountId,paperExecutionNow } from './paperExecutionScope'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -13,7 +13,7 @@ import { shioajiBookObservation } from './paperExecutionBook'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { normalizeTwLimitPrice } from './twMarketRules'
-import { loadMarketPriceHistoryBySymbols,loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
+import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { assessPositionCorrelation } from './positionRiskDistribution'
 import { validateOrder } from './validateOrder'
 import { getRiskConfig } from './riskConfig'
@@ -62,7 +62,11 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const pending=(await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})).pendingBuys
   // L4-FILL-WINDOW-EXTEND: a held replacement's continuation keeps the deadline fixed at its first fill.
   const continuationDeadlines=new Map<string,number>()
-  const assessor=createSwingEntryAssessor(env,date,cfg.position.maxEntryChasePct,async pending=>continuationDeadlines.get(pending.symbol)??null)
+  // PAPER-EXEC-FILL-GAP E3: the same chase cap, entry deadline and quote ages as the entry path. Both assessors latch
+  // one shared second-breakout authorization, so a different cap here would set that day's maxBuyPrice for both.
+  const entryDeadlineMs=l4EntryDeadlineMs(date,cfg),quoteMaxAgeMs=executionQuoteMaxAgeMs(cfg)
+  const assessor=createSwingEntryAssessor(env,date,cfg.position.strongBreakoutMaxEntryChasePct,
+    {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async pending=>continuationDeadlines.get(pending.symbol)??null)
   const after=input.positions.map(p=>({...p,shares:Number(p.shares)-(p.symbol===symbol?input.reduceShares:0)})).filter(p=>p.shares>0)
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
@@ -114,14 +118,14 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(!book || book.ask==null)continue
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType:quantity>=1000?'board_lot':'odd_lot',
-      maxAgeMs:Number((env as any).EXECUTION_BOOK_MAX_AGE_MS??1500),observations:[shioajiBookObservation(book)]})
+      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(book)]})
     if(snapshot.status!=='ready')continue
     const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
       priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked')continue
     const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
-    const prev=(await loadPreviousMarketCloseBySymbols(env,[replacement],date)).get(replacement)
-    const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:prev?.close??null,
+    // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
+    const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:snapshot.ask,
       avgVolume20d:avg.length?avg.reduce((n,r)=>n+Number(r.volume),0)/avg.length:null,
       sizingAuthorization:{owner:'sparse_allocator',authorizedValue:budget,portfolioValue:nav}},riskCfg)
     if(!validation.approved)continue
@@ -131,7 +135,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const fresh=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType})).get(replacement)
     if(!fresh)continue
     const current=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
-      maxAgeMs:Number((env as any).EXECUTION_BOOK_MAX_AGE_MS??1500),observations:[shioajiBookObservation(fresh)]})
+      maxAgeMs:quoteMaxAgeMs.book,observations:[shioajiBookObservation(fresh)]})
     if(current.status!=='ready')continue
     const depth=matchPaperOrderAgainstAuthoritativeDepth({snapshot:current,requestedShares:quantity,limitPrice})
     const expires=Math.min(continuation?.continuationUntilMs??auth.submitUntilMs,

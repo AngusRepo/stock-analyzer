@@ -33,3 +33,18 @@ def kv_position_risk(monkeypatch):
         'minCorrelationOverlap': 20}})
     monkeypatch.setattr(position_risk_owner, 'load_formal_position_risk', lambda **_: formal)
     return formal
+
+
+@pytest.fixture(autouse=True)
+def tw_holiday_calendar(monkeypatch):
+    """Tests never read live KV for the TW calendar: recorded 2026 holiday:* closures.
+
+    Mutate the returned dict to add a closure; `real` is the strict KV reader.
+    """
+    from types import SimpleNamespace
+    from services import tw_trading_calendar
+    holidays = {'2026-10-09': '國慶日補假', '2026-10-23': '颱風休市', '2026-10-26': '光復節補假'}
+    real = tw_trading_calendar.strict_kv_holiday
+    monkeypatch.setattr(tw_trading_calendar, 'strict_kv_holiday',
+                        lambda key: holidays.get(key.removeprefix('holiday:')))
+    return SimpleNamespace(holidays=holidays, real=real)

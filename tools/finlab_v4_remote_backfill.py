@@ -2022,8 +2022,11 @@ def d1_counts(start: str) -> dict[str, int] | None:
         "daily_price": "SELECT COUNT(*) AS n FROM stock_prices WHERE date >= ?",
         "chip_diversity": "SELECT COUNT(*) AS n FROM chip_data WHERE date >= ?",
         "revenue": "SELECT COUNT(*) AS n FROM monthly_revenue WHERE date >= ?",
-        "canonical_market_daily": "SELECT COUNT(*) AS n FROM canonical_market_daily WHERE date >= ?",
-        "canonical_chip_daily": "SELECT COUNT(*) AS n FROM canonical_chip_daily WHERE date >= ?",
+        # The daily_price / chip_diversity counterparts: listed FinLab rows only (emerging finlab.rotc_price, paper
+        # benchmark and the Worker margin fallback share these tables). Prod 11/27: SEARCH, 2,416 and 2,408 rows.
+        "canonical_market_daily": "SELECT COUNT(*) AS n FROM canonical_market_daily WHERE date >= ? AND source = 'finlab.price'",
+        "canonical_chip_daily": ("SELECT COUNT(*) AS n FROM canonical_chip_daily WHERE date >= ? "
+                                 "AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'"),
         "canonical_institutional_amount_daily": "SELECT COUNT(*) AS n FROM canonical_institutional_amount_daily WHERE date >= ?",
         "canonical_market_index_daily": "SELECT COUNT(*) AS n FROM canonical_market_index_daily WHERE date >= ?",
         "canonical_futures_daily": "SELECT COUNT(*) AS n FROM canonical_futures_daily WHERE date >= ?",
@@ -2038,33 +2041,72 @@ def d1_counts(start: str) -> dict[str, int] | None:
         try:
             rows = market_d1_query(sql, [start])
             counts[key] = int((rows[0] if rows else {}).get("n") or 0)
-        except Exception:
-            counts[key] = 0
+        except Exception as exc:
+            # An unread count is unobserved, not zero: a zero reads as every FinLab row missing.
+            print(f"[finlab-backfill] d1_counts {key} unread {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     return counts
 
 
-def stockvision_count_for_lane(counts: dict[str, int], lane: str) -> int:
-    if lane in {"daily_price", "emerging_price_diversity", "global_context"}:
-        return counts.get("daily_price", 0)
-    if lane in {"chip_diversity", "emerging_chip_diversity"}:
-        return counts.get("chip_diversity", 0)
-    if lane == "broker_flow_diversity":
-        return min(
-            counts.get("canonical_broker_flow_daily", 0),
-            counts.get("canonical_broker_rank_daily", 0),
-        )
-    if lane == "institutional_amount_summary":
-        return counts.get("canonical_institutional_amount_daily", 0)
-    if lane == "regime_context":
-        return max(
-            counts.get("canonical_market_index_daily", 0),
-            counts.get("canonical_futures_daily", 0),
-            counts.get("canonical_market_summary_daily", 0),
-            counts.get("canonical_regime_context_daily", 0),
-        )
-    if lane in {"revenue", "emerging_revenue_diversity"}:
-        return counts.get("revenue", 0)
-    return 0
+# lane -> (combine, StockVision count keys). daily_price and chip_diversity compare against the canonical
+# tables this run writes; stock_prices / chip_data are written later by the Worker (11/27: chip_data
+# 23:13 UTC, after the run's 23:07 canonical apply).
+STOCKVISION_COUNT_KEYS_BY_LANE: dict[str, tuple[Any, tuple[str, ...]]] = {
+    "daily_price": (min, ("canonical_market_daily",)),
+    "emerging_price_diversity": (min, ("daily_price",)),
+    "global_context": (min, ("daily_price",)),
+    "chip_diversity": (min, ("canonical_chip_daily",)),
+    "emerging_chip_diversity": (min, ("chip_diversity",)),
+    "broker_flow_diversity": (min, ("canonical_broker_flow_daily", "canonical_broker_rank_daily")),
+    "institutional_amount_summary": (min, ("canonical_institutional_amount_daily",)),
+    "regime_context": (max, ("canonical_market_index_daily", "canonical_futures_daily",
+                             "canonical_market_summary_daily", "canonical_regime_context_daily")),
+    "revenue": (min, ("revenue",)),
+    "emerging_revenue_diversity": (min, ("revenue",)),
+}
+
+
+def stockvision_count_for_lane(counts: dict[str, int], lane: str) -> int | None:
+    """None when the lane has no StockVision counterpart (trading_restrictions, fundamental_factor_diversity)
+    or one of its counts was not read: unobserved, never a fake zero."""
+    combine, keys = STOCKVISION_COUNT_KEYS_BY_LANE.get(lane, (None, ()))
+    values = [counts.get(key) for key in keys]
+    if not values or any(value is None for value in values):
+        return None
+    return int(combine(values))
+
+
+def aggregate_diff_summary(finlab_rows: int, stockvision_rows: int | None, schema_fields: Iterable[str]) -> dict[str, Any]:
+    observed = stockvision_rows is not None
+    return {
+        "finlab_rows": finlab_rows,
+        "stockvision_rows": stockvision_rows,
+        "stockvision_observed": observed,
+        "matched": min(finlab_rows, stockvision_rows) if observed else None,
+        "missing_in_stockvision": max(finlab_rows - stockvision_rows, 0) if observed else None,
+        "missing_in_finlab": max(stockvision_rows - finlab_rows, 0) if observed else None,
+        "value_conflicts": 0,
+        "schema_extra_fields": list(schema_fields),
+    }
+
+
+def refresh_stockvision_diff_counts(manifest: dict[str, Any], *, start: str) -> None:
+    """Recount the StockVision side after this run's canonical D1 apply. Counted before it, every row the
+    run was about to write read as missing (11/27 run: diff 22:55 UTC, canonical rows 23:07-23:08)."""
+    counts = d1_counts(start)
+    if counts is None:
+        return
+    diff_reports = manifest.get("diff_reports") or []
+    for diff in diff_reports:
+        summary = diff["summary"]
+        diff["summary"] = {**summary, **aggregate_diff_summary(
+            int(summary.get("finlab_rows") or 0),
+            stockvision_count_for_lane(counts, str(diff["dataset_lane"])),
+            summary.get("schema_extra_fields") or [],
+        )}
+        diff["stockvision_counted_after_apply"] = True
+    missing = [int(diff["summary"]["missing_in_stockvision"] or 0) for diff in diff_reports]
+    manifest["summary"]["gap_fill_rows"] = sum(1 for value in missing if value > 0)
+    manifest["summary"]["missing_in_stockvision"] = sum(missing)
 
 
 def table_rows(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -2428,6 +2470,7 @@ def materialize_specs(
     run_dir: Path,
     lanes: list[str] | None = None,
     source_start_date: str | None = None,
+    count_stockvision: bool = True,
     source_end_date: str | None = None,
     training_capture_start_date: str | None = None,
     daily_refresh: bool = False,
@@ -2568,7 +2611,8 @@ def materialize_specs(
                 selected_native, api_key_name=key, date_owners=date_owners, sessions=financial_sessions)
             if scope_proof is not None:
                 financial_frames[key].attrs["financial_availability_proof"]["request_scope"] = scope_proof
-    counts = d1_counts(start)
+    # A D1-writing run counts after its canonical apply instead (refresh_stockvision_diff_counts).
+    counts = d1_counts(start) if count_stockvision else None
     if financial_keys:
         owner_root = run_dir / "raw" / "financial_availability"
         bindings = {}
@@ -2629,6 +2673,9 @@ def materialize_specs(
             continue
         artifacts: list[dict[str, Any]] = []
         finlab_rows = 0
+        # wide_fields finlab_rows is dates x every column (symbols without a value included: 11/27 close has
+        # 2,804 columns, 2,365 with a close). The diff compares the stock-days that have a value.
+        finlab_stock_days: int | None = None
         latest = None
         schema_fields: list[str] = []
 
@@ -2668,6 +2715,7 @@ def materialize_specs(
                     if frame is None:
                         continue
                     finlab_rows = max(finlab_rows, int(frame.notna().any(axis=1).sum() * frame.shape[1]))
+                    finlab_stock_days = max(finlab_stock_days or 0, int(frame.notna().sum().sum()))
                     latest = max([x for x in [latest, latest_index(frame)] if x], default=None)
                     if field and field not in schema_fields:
                         schema_fields.append(field)
@@ -2715,6 +2763,7 @@ def materialize_specs(
                     continue
                 field_frames[field] = frame
                 finlab_rows = max(finlab_rows, int(frame.notna().any(axis=1).sum() * frame.shape[1]))
+                finlab_stock_days = max(finlab_stock_days or 0, int(frame.notna().sum().sum()))
                 latest = max([x for x in [latest, latest_index(frame)] if x], default=None)
                 schema_fields.append(field)
                 write_parquet(path, frame)
@@ -3206,8 +3255,6 @@ def materialize_specs(
 
         # Without D1 the StockVision side is unobserved: report None, never a fake zero.
         stockvision_rows = None if counts is None else stockvision_count_for_lane(counts, spec.lane)
-        missing = None if stockvision_rows is None else max(finlab_rows - stockvision_rows, 0)
-        conflicts = 0
         diff = {
             "schema_version": "finlab-remote-diff-aggregate-v1",
             "run_id": run_dir.name,
@@ -3217,15 +3264,8 @@ def materialize_specs(
             "primary_keys": ["stock_id", "date"],
             "compare_fields": schema_fields,
             "aggregate_diff": True,
-            "summary": {
-                "finlab_rows": finlab_rows,
-                "stockvision_rows": stockvision_rows,
-                "matched": None if stockvision_rows is None else min(finlab_rows, stockvision_rows),
-                "missing_in_stockvision": missing,
-                "missing_in_finlab": None if stockvision_rows is None else max(stockvision_rows - finlab_rows, 0),
-                "value_conflicts": conflicts,
-                "schema_extra_fields": schema_fields,
-            },
+            "summary": aggregate_diff_summary(
+                finlab_rows if finlab_stock_days is None else finlab_stock_days, stockvision_rows, schema_fields),
         }
         diff_reports.append(diff)
         dataset_summaries.append({
@@ -3320,18 +3360,15 @@ def insert_d1_summary(manifest: dict[str, Any]) -> None:
                 diff["dataset_lane"],
                 "finlab",
                 diff["generated_at"],
-                diff_summary["finlab_rows"],
-                diff_summary["stockvision_rows"],
-                diff_summary["matched"],
-                diff_summary["missing_in_stockvision"],
-                diff_summary["missing_in_finlab"],
-                diff_summary["value_conflicts"],
+                # NOT NULL columns: an unobserved lane writes 0 here; report_json summary.stockvision_observed=false tells them apart.
+                *(int(diff_summary.get(key) or 0) for key in (
+                    "finlab_rows", "stockvision_rows", "matched", "missing_in_stockvision", "missing_in_finlab", "value_conflicts")),
                 json.dumps(diff_summary["schema_extra_fields"], ensure_ascii=False),
                 json.dumps(diff, ensure_ascii=False, sort_keys=True, default=str),
                 f"{run_id}:{diff['dataset_lane']}",
             ],
         )
-        if diff_summary["missing_in_stockvision"] > 0:
+        if int(diff_summary.get("missing_in_stockvision") or 0) > 0:
             ops_d1_exec(
                 """
                 INSERT INTO gap_fill_candidates (
@@ -4408,12 +4445,16 @@ def main() -> int:
             run_date=source_end_date,capture_prefix=args.gcs_prefix,
             bootstrap_ref=json.loads(bootstrap) if bootstrap else None)
     chip_pit_window_errors: list[dict[str, Any]] = []
+    # The window materialize_specs fetches; the post-apply recount reuses it so a run crossing 00:00 UTC
+    # does not count StockVision from a day later than FinLab.
+    diff_count_start = source_start_date or start_date_for_years(args.years)
     dataset_summaries, diff_reports, source_key_reports, source_key_blockers = materialize_specs(
         years=args.years,
         run_dir=run_dir,
         lanes=requested_lanes,
         chip_pit_window_errors=chip_pit_window_errors,
-        source_start_date=source_start_date,
+        source_start_date=diff_count_start,
+        count_stockvision=not args.write_d1,
         training_capture_start_date=args.training_capture_start_date or None,
         daily_refresh=args.daily_refresh,
         daily_history=daily_history,
@@ -4577,6 +4618,7 @@ def main() -> int:
         write_json(run_dir / "manifest.json", manifest)
 
     if args.write_d1:
+        refresh_stockvision_diff_counts(manifest, start=diff_count_start)
         insert_d1_summary(manifest)
         print("[finlab-backfill] runtime_table_writeback start", file=sys.stderr, flush=True)
         manifest["runtime_table_writeback"] = insert_finlab_runtime_tables(manifest)

@@ -387,7 +387,11 @@ const BILLING_NOTE = 'BigQuery 帳單明細匯出（新台幣，已扣抵免）�
 /** Cost panels over the billing export; the fixture build reads `mock` (mock.mjs) in the same columns. Tables (format 1)
  * in both builds, so the panels and their transformations are the same. */
 /** A service keeps its colour whatever its rank; a service not listed here takes the 其他 grey (its name is still in the legend). */
-const SERVICE_COLORS = [['Cloud Run', COOL.cat[0]], ['Cloud Storage', COOL.cat[1]], ['Artifact Registry', COOL.cat[2]], ['Cloud Build', COOL.cat[3]]]
+/** Each service its colour on every page; 其他 (the rest, summed) and a service not named take their own, neither white
+ * (Wei 11/28: the bars were all white). */
+const SERVICE_COLORS = [['Cloud Run', COOL.cat[0]], ['Cloud Storage', COOL.cat[1]], ['Artifact Registry', COOL.cat[2]], ['Cloud Build', COOL.cat[3]],
+  ['Cloud Scheduler', COOL.service]]
+const SERVICE_OTHER = COOL.calm
 function costPanels(q, mode) {
   // Only the fixture build draws authored rows; the previews read the same BigQuery billing export as the live page.
   const real = mode !== 'fixture'
@@ -409,7 +413,7 @@ function costPanels(q, mode) {
         SELECT label AS svc, SUM(net) AS net FROM r GROUP BY label ORDER BY MIN(rk)`)
       : q('mock:billing-month-by-service', { root: `($r := rows; $append($r[[0..3]], $count($r) > 4 ? [{ 'svc': '其他', 'net': $sum($r[[4..999]].net) }] : []))`,
         columns: [S('svc', 'svc'), N('net', 'net')] }), 0, 10, 8, 8,
-    { byRow: ['svc', 'net'], unit: TWD, colors: [...SERVICE_COLORS, ['其他', COOL.other]], fallback: COOL.other,
+    { byRow: ['svc', 'net'], unit: TWD, colors: [...SERVICE_COLORS, ['其他', SERVICE_OTHER]], fallback: COOL.unnamed,
       desc: `本月 1 日至今各服務的 GCP 淨額占比：前四大服務，其餘併成「其他」。${BILLING_NOTE}` }), { timeFrom: MONTH, hideTimeOverride: true, gridPos: gp(8, 9, 7, 8) }),
     // Day of month on x (a trend panel), so the projection can run past today to the month's last day.
     cumulative: { type: 'trend', title: '本月累計成本', gridPos: gp(15, 9, 9, 8), timeFrom: MONTH, hideTimeOverride: true,
@@ -511,7 +515,7 @@ function model(q) {
     { mappings: ARM_MAPPINGS, legend: true, desc: '每個訊號日的計畫用了哪個 arm；灰＝風控把所有 arm 壓成同一組，那天學不到差別。' }),
     stackedBars('各 arm 累積樣本（最新有統計的計畫）', [q(OPB, { root: `latest_arm_statistics.{ 'arm': arm_id, 'samples': samples }`,
       columns: [S('arm', 'arm'), N('samples', '樣本數')] })], 'arm', 14, 8, 10, 5, [['樣本數', COOL.cat[0]]],
-    { horizontal: true, desc: '最新一筆有 arm 統計的計畫：每個 arm 累積多少樣本（v2 從 replay 學）。所有 arm 被壓成同一組或固定 arm 那天的計畫統計是空的，往前取；統計按 context 算，可能早於目前的 context。' }),
+    { horizontal: true, desc: '最新一筆有 arm 統計的計畫：每個 arm 累積多少樣本（v2 從回放學）。所有 arm 被壓成同一組或固定 arm 那天的計畫統計是空的，往前取；統計按情境算，可能早於目前的情境。' }),
     table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': oos_ic, 'min': min_oos_ic_mean, 'state': state,
       'version': '版本 ' & champion_version, 'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }`,
       columns: [S('model', '模型'), S('gate', '閘門'), N('ic', 'OOS IC'), N('min', 'IC 門檻'), S('state', '狀態'), S('version', '版本'), S('run', '訓練')] }),
@@ -844,8 +848,6 @@ const REQUESTS = ['resource.type', '=', 'cloud_run_revision', 'AND', 'metric.typ
 const LATENCIES = ['resource.type', '=', 'cloud_run_revision', 'AND', 'metric.type', '=', 'run.googleapis.com/request_latencies']
 const HOURS = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))
 
-/** The D1 databases by their Worker binding (worker/src/monitoring/env.ts D1_BINDINGS). */
-const D1_NAMES = lit({ DB: '主庫', CORE_DB: '核心', MARKET_DB: '行情', LEARNING_DB: '學習', OPS_DB: '營運', EXECUTION_DB: '執行', PAPER_DB: '模擬交易', RESEARCH_DB: '研究' })
 /** Workers Paid included usage per billing period (developers.cloudflare.com workers / d1 / kv pricing, read 2026-11-28):
  * Workers 10M requests; D1 25B rows read, 50M rows written, 5 GB stored (all databases summed); KV 10M reads, 1M writes, 1 GB. */
 const CF_INCLUDED = { requests: 1e7, rowsRead: 25e9, rowsWritten: 5e7, d1Bytes: 5e9, kvReads: 1e7, kvWrites: 1e6, kvBytes: 1e9 }
@@ -886,13 +888,6 @@ const cfD1GridRoot = (prefix, field) => `($h := data.viewer.accounts[0].d.{ 'ms'
 
 /** Cloudflare's charges per day and line item (USD, the account's billing currency; a day behind), this period and the one before. */
 const CF_USAGE = '/accounts/${cf_account}/billable-usage?from=${cf_usage_from}&to=${cf_usage_to}'
-/** Line items in words, matched by the start of Cloudflare's own name (every item name the account's billable usage listed
- * on 2026-11-28; the rest of a name states the included amount, which can change). An item not listed reads as its
- * product family (Workers AI, Artifacts), or its own name when it has none. */
-const CF_ITEM_NAMES = lit([['D1 - Storage', 'D1 儲存'], ['D1 - Rows Read', 'D1 讀取列'], ['D1 - Rows Written', 'D1 寫入列'], ['R2 Data Storage', 'R2 儲存'],
-  ['R2 Storage Class A', 'R2 寫入類操作'], ['R2 Storage Class B', 'R2 讀取類操作'], ['Workers Standard Requests', 'Workers 請求'], ['Workers CPU ms', 'Workers CPU 時間'],
-  ['KV Read Operations', 'KV 讀取'], ['KV Write Operations', 'KV 寫入'], ['KV Delete Operations', 'KV 刪除'], ['KV List Operations', 'KV 列出'], ['KV Storage', 'KV 儲存'],
-  ['Queues - ', 'Queues 操作']].map(([k, v]) => ({ k, v })))
 /** Periods by their start date (YYYY-MM-DD): `$sd` this one's ('' when the variable did not resolve), `$p` the previous
  * one's (the latest earlier start in the range; absent in an account's first period), `$fee` the plan fee (0 when its
  * variable did not resolve). No call here can throw on an unresolved variable. */
@@ -903,16 +898,6 @@ const CF_PERIODS = `$sd := ($d := '\${cf_period_start}'; $contains($d, /^[0-9]{4
  * period starts; the export runs a day behind) sum to 0, so the card reads the fee alone. No period, no row. */
 const cfPeriodTotal = (period) => `(${CF_PERIODS} $exists(${period}) and ${period} != '' ?
   { 'usd': $round($sum([$r[$substring(BillingPeriodStart, 0, 10) = ${period}].BilledCost]) + $fee, 2) } : {})`
-/** The previous period's charged items (credits and adjustments too: any amount but 0), largest first, with the plan fee
- * as one of them. No previous period, no rows (not a fee for a period that did not exist). The '-' row keeps the grouping
- * from ever running on nothing: Go JSONata then fails (object key item does not evaluate to a string; seen 2026-11-28). */
-const CF_ITEMS_ROOT = `(${CF_PERIODS} $names := ${CF_ITEM_NAMES};
-  $name := function($n, $family) { ($m := $filter($names, function($x) { $substring($n, 0, $length($x.k)) = $x.k })[0];
-    $m ? $m.v : $family ? $family : $n) };
-  $g := $append($r[$substring(BillingPeriodStart, 0, 10) = $p and BilledCost != 0].{ 'item': $name(ServiceName, ServiceFamilyName), 'usd': BilledCost },
-    [{ 'item': '-', 'usd': 0 }]){ item: $sum(usd) };
-  $exists($p) ? $sort($append($each($g, function($v, $k) { { 'item': $k, 'usd': $round($v, 2) } })[item != '-'], $fee ? [{ 'item': '方案月費', 'usd': $fee }] : []),
-    function($a, $b) { $a.usd < $b.usd }) : [])`
 const USD = 'prefix:US$'
 const CF_COST_NOTE = '來源：Cloudflare 帳單用量 API（美元，Cloudflare 以美元計費；GCP 面板是新台幣），資料到昨天。帳單週期從續約日起算（不是每月 1 日）。'
 
@@ -941,29 +926,32 @@ function resources5(q, mode) {
       desc: `本期到昨天的 Cloudflare 帳單金額，含方案月費。內含額度先扣，用完才開始計費，所以每期前幾天通常只有月費。${CF_COST_NOTE}` }),
     spark('Cloudflare 上期帳單', cfCost('mock:cloudflare-cost-last', cfPeriodTotal('$p'), usd), 18, 0, 6, 4, { line: false, unit: USD, dec: 2,
       desc: `上一個帳單週期的 Cloudflare 總額，含方案月費。${CF_COST_NOTE}` }),
-    ...spark('Cloud Run 請求', gcpSeries('A', REQUESTS, null, 'ALIGN_SUM', '+3600s', '請求'), 19, 4, 5, 5,
+    ...spark('Cloud Run 請求', gcpSeries('A', REQUESTS, null, 'ALIGN_SUM', '+3600s', '請求'), 19, 4, 5, 8,
       { calc: 'sum', unit: 'short', desc: '所選時間內所有 Cloud Run 服務的請求數合計；折線＝每小時。' }),
-    gauges('D1 各資料庫用量', q(CAPACITY, { root: `$sort(rows, function($a, $b) { $a.utilization_pct < $b.utilization_pct }).{ 'db': ($n := $lookup(${D1_NAMES}, binding_name); $n ? $n : '其他庫'), 'pct': utilization_pct }`,
-      columns: [S('db', 'db'), N('pct', 'pct')] }), 'db', 'pct', 0, 4, 19, 5,
-    { dec: 1, desc: '每個 D1 庫用了 10 GB 上限的幾成，最滿的在左；80% 起琥珀、90% 起紅（硬門檻）。' }),
-    hbars('Cloudflare 內含額度', quota, 'product', 0, 9, 6, 8,
+    // D1 databases by their Worker binding name in English, Wei's own words for them (11/28), less the _DB the title
+    // already says (LEARNING_DB → LEARNING). Fixed gauge size (sizing manual): a 375 px phone wraps them 3 to a row, each
+    // wide enough for EXECUTION; auto sizing kept 4 to a row there and cut the names (LEAR…). Text sizes auto so 91.3% fits.
+    gauges('D1 各資料庫用量', q(CAPACITY, { root: `$sort(rows, function($a, $b) { $a.utilization_pct < $b.utilization_pct }).{ 'db': $not($exists(binding_name)) ? 'UNKNOWN' : $contains(binding_name, '_DB') ? $substringBefore(binding_name, '_DB') : binding_name, 'pct': utilization_pct }`,
+      columns: [S('db', 'db'), N('pct', 'pct')] }), 'db', 'pct', 0, 4, 19, 8,
+    { dec: 1, minViz: [105, 80], autoText: true, desc: '每個 D1 庫用了 10 GB 上限的幾成，最滿的在左；80% 起琥珀、90% 起紅（硬門檻）。' }),
+    hbars('Cloudflare 內含額度', quota, 'product', 0, 12, 8, 8,
       { unit: 'percent', dec: 1, softMin: 0, softMax: 100, th: th([C.ok, null], [C.warn, 100]),
         desc: 'Workers Paid 方案每個帳單週期（依續約日，不是每月 1 日）內含的用量。請求、讀寫列＝照本期到目前的速度，到期末會用掉內含量的幾成；儲存＝最新一天的大小 ÷ 內含量。超過 100% 的部分照量計費（琥珀）。內含量：Workers 1,000 萬請求；D1 讀 250 億列、寫 5,000 萬列、存 5 GB；KV 讀 1,000 萬、寫 100 萬、存 1 GB。' }),
-    // Bars, not the donut: at the docked-menu width the donut's legend table cut the service names and scrolled sideways.
-    hbars('Cloudflare 上期各項', cfCost('mock:cloudflare-cost-items', CF_ITEMS_ROOT, [S('item', 'item'), N('usd', '金額')]), 'item', 6, 9, 6, 8,
-      // One decimal: with two, the axis's last tick (US$20.00) ran past the panel's edge at 1440.
-      { unit: USD, dec: 1, desc: `上一個帳單週期各收費項目的金額，最多的在上，只列有收費的項目。D1 與 R2 儲存依累計 GB-月計費，超過內含量後每 1 GB-月收一次。各項分別四捨五入，加總可能與上期帳單差 US$0.01。${CF_COST_NOTE}` }),
+    // No Cloudflare 上期各項 beside it since 11/28: a paid bill's items change no decision, and Cloudflare 內含額度 already
+    // shows what runs over. Each bar in its service's colour, as on the donut (SERVICE_COLORS).
     // BigQuery names the amount by its SQL alias; the tooltip shows the field's name.
-    Object.assign(hbars('GCP 本月各服務', cost.byServiceDonut.targets[0], 'svc', 12, 9, 6, 8, { unit: TWD, desc: cost.byServiceDonut.description }),
+    Object.assign(hbars('GCP 本月各服務', cost.byServiceDonut.targets[0], 'svc', 8, 12, 8, 8, { unit: TWD, desc: cost.byServiceDonut.description,
+      colorBy: 'svc', th: th([COOL.unnamed, null]), overrides: [{ matcher: { id: 'byName', options: 'svc' }, properties: [{ id: 'mappings', value: [{ type: 'value',
+        options: Object.fromEntries([...SERVICE_COLORS, ['其他', SERVICE_OTHER]].map(([name, color], index) => [name, { color, index }])) }] }] }] }),
       { timeFrom: MONTH, hideTimeOverride: true, transformations: [{ id: 'organize', options: { renameByName: { net: '淨額' } } }] }),
-    Object.assign(cost.cumulative, { title: 'GCP 本月累計成本', gridPos: gp(18, 9, 6, 8) }),
-    heatmap('D1 讀取列（日 × 時）', d1Grid('r', 'rowsRead'), 0, 17, 8, 8, { fill: COOL.seq.reads, steps: 5, unit: 'short', top: true,
+    Object.assign(cost.cumulative, { title: 'GCP 本月累計成本', gridPos: gp(16, 12, 8, 8) }),
+    heatmap('D1 讀取列（日 × 時）', d1Grid('r', 'rowsRead'), 0, 20, 8, 8, { fill: COOL.seq.reads, steps: 5, unit: 'short', top: true,
       desc: '一格＝一天的一個小時（台灣時間），所有 D1 庫讀取的列數合計，越亮越多（沒有讀取＝與背景同色）；看晚鏈 21:45–23:30 的尖峰是否變寬或變亮。來源：Cloudflare GraphQL Analytics。' }),
-    heatmap('D1 寫入列（日 × 時）', d1Grid('w', 'rowsWritten'), 8, 17, 8, 8, { fill: COOL.seq.writes, steps: 5, unit: 'short', top: true,
+    heatmap('D1 寫入列（日 × 時）', d1Grid('w', 'rowsWritten'), 8, 20, 8, 8, { fill: COOL.seq.writes, steps: 5, unit: 'short', top: true,
       desc: '一格＝一天的一個小時（台灣時間），所有 D1 庫寫入的列數合計，越亮越多。來源：Cloudflare GraphQL Analytics。' }),
     // Percentiles, not a bucket heatmap: the distribution has 103 buckets and about 22k requests in 30 days, so even daily
     // cells are 62 % empty and the 0 ms bucket alone holds 40 % of the requests (measured 2026-11-26).
-    { type: 'timeseries', title: 'Cloud Run 延遲 p50／p95', gridPos: gp(16, 17, 8, 8), datasource: GCP_DS,
+    { type: 'timeseries', title: 'Cloud Run 延遲 p50／p95', gridPos: gp(16, 20, 8, 8), datasource: GCP_DS,
       description: '所有 Cloud Run 服務每 6 小時的請求延遲中位數（p50）與 p95（Cloud Monitoring distribution 合併後取百分位）；縱軸是對數。看 p95 有沒有往上長、和 p50 差距有沒有拉大。',
       targets: [gcpSeries('A', LATENCIES, null, 'ALIGN_DELTA', '+21600s', 'p50', 'REDUCE_PERCENTILE_50'),
         gcpSeries('B', LATENCIES, null, 'ALIGN_DELTA', '+21600s', 'p95', 'REDUCE_PERCENTILE_95')],
@@ -971,20 +959,20 @@ function resources5(q, mode) {
       fieldConfig: { defaults: { unit: 'ms', decimals: 0, noValue: NO_SOURCE, custom: { drawStyle: 'line', lineWidth: 2, fillOpacity: 0, showPoints: 'never', spanNulls: true,
         scaleDistribution: { type: 'log', log: 10 } } },
       overrides: [['A', COOL.cat[0]], ['B', COOL.cat[2]]].map(([refId, color]) => ({ matcher: { id: 'byFrameRefID', options: refId }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) } },
-    gcpStates('Cloud Run 服務執行個體', gcpSeries('A', INSTANCES, 'resource.label.service_name', 'ALIGN_MAX', '+3600s', '{{resource.label.service_name}}'), 0, 25, 12, 7,
-      { on: '有執行個體', empty: '沒有', desc: '每個服務每小時有沒有執行個體醒著（scale-to-zero 下，藍＝那一小時有執行個體在跑）。滑鼠停在色段上看持續多久。' }),
+    gcpStates('Cloud Run 服務執行個體', gcpSeries('A', INSTANCES, 'resource.label.service_name', 'ALIGN_MAX', '+3600s', '{{resource.label.service_name}}'), 0, 28, 12, 7,
+      { on: '有執行個體', empty: '沒有', desc: '每個服務每小時有沒有執行個體醒著（沒有流量時會縮到 0 個；藍＝那一小時有執行個體在跑）。滑鼠停在色段上看持續多久。' }),
     // Cloud Run Jobs and Scheduler over Cloud Monitoring (moved from the old GCP 執行狀態 page, 11/28; the planned
     // per-run source never came).
-    gcpStates('Cloud Run Job 執行時段', gcpSeries('A', RUNNING, 'resource.label.job_name', 'ALIGN_MAX', '+3600s', '{{resource.label.job_name}}'), 12, 25, 12, 7,
+    gcpStates('Cloud Run Job 執行時段', gcpSeries('A', RUNNING, 'resource.label.job_name', 'ALIGN_MAX', '+3600s', '{{resource.label.job_name}}'), 12, 28, 12, 7,
       { on: '執行中', timeFrom: '14d', empty: '14 天內沒有 Job 執行', desc: '每個 Cloud Run Job 一列、每小時一格：藍＝那一小時有執行中的 Job。滑鼠停在色段上看持續多久。' }),
     Object.assign(gcpTimeseries('Cloud Run Job 每日成敗', [gcpSeries('A', jobRuns('succeeded'), null, 'ALIGN_SUM', '+86400s', '成功'),
       gcpSeries('B', jobRuns('failed'), null, 'ALIGN_SUM', '+86400s', '失敗')], { bars: true, legend: 'list', calcs: [], timeFrom: '14d',
       desc: '所有 Cloud Run Job 每天結束的執行次數：青＝成功、紅＝失敗。', overrides: [['A', C.ok], ['B', C.bad]].map(([refId, color]) =>
         ({ matcher: { id: 'byFrameRefID', options: refId }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) }),
-      { gridPos: gp(0, 32, 8, 9), hideTimeOverride: true }),
-    gcpTotals('失敗的 Job（14 天）', gcpSeries('A', jobRuns('failed'), 'resource.label.job_name', 'ALIGN_SUM', '+86400s', '{{resource.label.job_name}}'), 8, 32, 8, 9,
+      { gridPos: gp(0, 35, 8, 9), hideTimeOverride: true }),
+    gcpTotals('失敗的 Job（14 天）', gcpSeries('A', jobRuns('failed'), 'resource.label.job_name', 'ALIGN_SUM', '+86400s', '{{resource.label.job_name}}'), 8, 35, 8, 9,
       { name: 'Job', color: C.bad, empty: '14 天內沒有失敗', desc: '14 天內有失敗的 Cloud Run Job 與失敗次數，最多的在上。' }),
-    gcpTotals('Scheduler 錯誤日誌（14 天）', gcpSeries('A', SCHEDULER_ERRORS, 'resource.label.job_id', 'ALIGN_SUM', '+86400s', '{{resource.label.job_id}}'), 16, 32, 8, 9,
+    gcpTotals('Scheduler 錯誤日誌（14 天）', gcpSeries('A', SCHEDULER_ERRORS, 'resource.label.job_id', 'ALIGN_SUM', '+86400s', '{{resource.label.job_id}}'), 16, 35, 8, 9,
       { name: '排程', color: C.warn, empty: '14 天內沒有錯誤日誌', desc: '14 天內每個排程寫出的錯誤日誌筆數，最多的在上。錯誤日誌不一定是最終失敗（重試後成功也會留一筆），要看最終結果請對照 ② 執行品質。' }),
   ]
 }
@@ -994,13 +982,13 @@ const JOB_DAY_MAPPINGS = [['ok', C.ok], ['fail', C.bad]].map(([key, color], inde
   ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
 /** OPB arms in the bubble chart, one query (frame) each so each keeps its colour. */
 const ARMS = Object.keys(ARM_COLORS).filter((arm) => arm !== 'arm_inert')
-/** A model's OOS IC against its own gate thresholds (ml-controller offline gate: FAIL at or below min_oos_ic_mean,
- * WEAK_PASS below weak_oos_ic_mean), as '<tier>|<IC to 3 places>'. Thresholds are read per row, never assumed. */
-const IC_CELL = `($ic := oos_ic; $lo := min_oos_ic_mean; $weak := weak_oos_ic_mean;
-  $tier := $type($ic) != 'number' ? '' : $type($lo) = 'number' and $type($weak) = 'number' ? ($ic <= $lo ? 'bad' : $ic < $weak ? 'warn' : 'ok') : 'none';
-  $tier ? $tier & '|' & $string($round($ic, 3)) : null)`
-const IC_TIER_MAPPINGS = [['ok', C.ok], ['warn', C.warn], ['bad', C.bad], ['none', C.idle]].map(([key, color], index) =>
-  ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
+/** OOS IC as a reference number (Wei 11/29: the monthly selection exam is the only performance gate; the registry's
+ * OOS IC and CPCV stay as reference, so they are not coloured against the old thresholds). */
+const IC_REF = `($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null)`
+const IC_REF_HEADER = 'IC'
+/** The IC cell in a muted grey: a number to read, not a status (no gate colour). */
+const IC_GREY = { matcher: { id: 'byName', options: IC_REF_HEADER }, properties: [
+  { id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'color', value: { mode: 'fixed', fixedColor: C.sub } }] }
 const CLOCK_NAMES = JSON.stringify({ shadow_a: 'Shadow A', rfs_allocator: 'RFS allocator', execution_parity: 'Execution parity' })
 /** v5 ④ words for internal names (Wei 11/26: no ids on the page). Gauge labels fit a 375 px phone (a third of it each). */
 const CLOCK_SHORT = JSON.stringify({ shadow_a: '影子 A', rfs_allocator: 'RFS 配置', execution_parity: '執行一致' })
@@ -1019,6 +1007,9 @@ const KV_NAMES = JSON.stringify({ 'trading:config': '交易基準設定', 'tradi
 /** model_artifact_registry states in words (as 最近一次月訓結果 shows them). */
 const REGISTRY_WORDS = JSON.stringify({ production: '上線', approved: '已核准', archived: '已封存', shadowing: '影子中', approval_required: '待核准',
   rejected: '被拒', offline_failed: '離線未過', registration_failed: '註冊失敗' })
+/** What 閘門 and IC mean since the monthly selection exam became the only performance gate (Wei 11/29). */
+const GATE_MEANING = '閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。'
+  + 'IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。'
 /** The offline gates a model can fail (model_artifact_registry.py evaluate_offline_gate); another name reads 其他閘門. */
 const GATE_WORDS = JSON.stringify({ artifact_registration_failed: '註冊失敗', model_cpcv_failed: 'CPCV 未過', oos_ic_below_policy_floor: 'OOS IC 低於門檻' })
 
@@ -1028,9 +1019,9 @@ const GATE_WORDS = JSON.stringify({ artifact_registration_failed: '註冊失敗'
  * work: Grafana gives every auto column the same share (computeColWidths) or its content width, so 4 floors on a phone
  * either cut 模型 at 83 px or overflow (413 px measured with the 11/26 floors). */
 const SHORT_TABLE = (last) => {
-  const wd = { 閘門: 70, IC: 64, [last]: 78 }
+  const wd = { 閘門: 70, [IC_REF_HEADER]: 64, [last]: 78 }
   fitColumn('模型表', '閘門', Object.values(GATE_VOCAB).map(([word]) => word), wd.閘門)
-  fitColumn('模型表', 'IC', ['-0.123'], wd.IC)
+  fitColumn('模型表', IC_REF_HEADER, ['-0.123'], wd[IC_REF_HEADER])
   fitColumn('模型表', last, ['未上線', '已核准', '已封存', '上線中'], wd[last], true)
   fitColumn('模型表', '模型', ['iTransformer', 'ExtraTrees', 'LightGBM', 'PatchTST', 'TimeXer'], PHONE_W - Object.values(wd).reduce((a, b) => a + b, 0), true)
   return { wd, mw: { 模型: 50 } }
@@ -1040,17 +1031,13 @@ function model5(q) {
   const v4 = model(q)
   const [ret, excess, drawdown, opb, models, nav, armDays] = v4
   const kv = v4.find((panel) => panel.title === 'KV 設定漂移（7 天）')
-  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_CELL},
-      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'),
-      'min': 'IC 門檻 ' & $string(min_oos_ic_mean) & '（弱 ' & $string(weak_oos_ic_mean) & '，強 ' & $string(strong_oos_ic_mean) & '）', 'version': '版本 ' & champion_version,
+  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
+      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,
       'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }`,
-    columns: [S('model', '模型'), S('gate', '閘門'), S('ic', 'IC'), S('state', '狀態'), S('min', 'IC 門檻'), S('version', '版本'), S('run', '訓練')] }),
-    0, 14, 14, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, ...SHORT_TABLE('狀態'), hidden: ['IC 門檻', '版本', '訓練'], details: { 模型: ['IC 門檻', '版本', '訓練'] },
-      desc: '上線中的模型名冊與各模型最近一次月訓的離線閘門。IC＝OOS IC，格子照該模型自己的閘門門檻上色：紅＝不高於最低門檻（未過），'
-        + '琥珀＝低於弱門檻（弱通過），綠＝達弱門檻以上；灰＝沒有門檻。狀態＝模型登錄表的狀態。點模型名稱看門檻、版本與訓練資料日。' })
-  // A cell filled with its tier's colour (the number is the magnitude), as the solid cells are.
-  roster.fieldConfig.overrides.push({ matcher: { id: 'byName', options: 'IC' }, properties: [
-    { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: IC_TIER_MAPPINGS }] })
+    columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('state', '狀態'), S('version', '版本'), S('run', '訓練')] }),
+    0, 14, 14, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, ...SHORT_TABLE('狀態'), hidden: ['版本', '訓練'], details: { 模型: ['版本', '訓練'] },
+      desc: `上線中的模型名冊與各模型最近一次月訓的上線判定。${GATE_MEANING}狀態＝模型登錄表的狀態。點模型名稱看版本與訓練資料日。` })
+  roster.fieldConfig.overrides.push(IC_GREY)
   // One bar per arm with a mean reward, in the arms' order; an arm without one (a new context: 0 samples) is no bar.
   const opbBars = q(OPB, { columns: [S('name', 'name'), N('reward', '平均 reward'), S('arm', 'arm')],
     root: `($names := ${JSON.stringify(ARM_NAMES)}; $order := ${JSON.stringify(ARMS)}; $stats := latest_arm_statistics[$type(mean) = 'number']; $share := arm_share;
@@ -1079,11 +1066,11 @@ function model5(q) {
     // Bars, not the xychart bubbles: Grafana's xychart passes PanelDataErrorView its own "No data" warning, so its noValue never
     // shows; a barchart with no rows shows noValue centred (a new context: every arm has 0 samples and no mean reward).
     hbars('OPB arm：樣本數 × 平均 reward', opbBars, 'name', 14, 8, 10, 6, { unit: 'percentunit', dec: 2, colorBy: 'arm', labelMax: 20,
-      empty: '目前 context 還沒有 reward 樣本',
+      empty: '目前情境還沒有 reward 樣本',
       overrides: [{ matcher: { id: 'byName', options: 'arm' }, properties: [{ id: 'mappings', value: ARM_NAME_MAPPINGS }, { id: 'custom.hideFrom', value: { legend: true, tooltip: true, viz: false } }] }],
       desc: '一條＝一個 arm：長度＝平均 reward（往右＝正、往左＝負），名稱後＝累積樣本數與近 60 天被選用的比例，顏色同左邊「每天選到的 OPB arm」。'
         + '有在學的話，樣本多、選用比例高的 arm 會是 reward 較高的那幾條；每條都差不多長＝沒有在分辨 arm。'
-        + '樣本與 reward 取最新一筆有 arm 統計的計畫（所有 arm 被壓成同一組的那天不存統計）；換 context 後各 arm 還沒有 reward 時不畫，顯示「目前 context 還沒有 reward 樣本」。' }),
+        + '樣本與 reward 取最新一筆有 arm 統計的計畫（所有 arm 被壓成同一組的那天不存統計）；換情境後各 arm 還沒有 reward 時不畫，顯示「目前情境還沒有 reward 樣本」。' }),
     roster,
     // One cell per job and day (status-history): a run of minutes is invisible as a state-timeline segment over 14 days.
     // A state timeline, not a status history: the status history labels every sample on its time axis, so 14 dates overlap
@@ -1210,7 +1197,8 @@ function health6(q) {
   tail.fieldConfig.defaults.thresholds.steps = tail.fieldConfig.defaults.thresholds.steps.map((step) =>
     ({ ...step, color: step.color === C.bad ? C.warn : step.color === C.warn ? TONE.warn.text : step.color }))
   tail.description = tail.description.replace('紅區＝超過截止、琥珀＝截止前 15 分內。', '琥珀區＝超過截止、淡琥珀＝截止前 15 分內（晚到不算失敗，所以不用紅）。')
-  return panels
+  const bottom = Math.max(...panels.filter((panel) => panel.gridPos).map((panel) => panel.gridPos.y + panel.gridPos.h))
+  return [...panels, ...dataSources6(q, bottom)]
 }
 
 /* ---- v6 ④ and ① additions (11/26 Wei: 研究資料新鮮度 folded into ④ and ①, no new dashboard; worker/src/monitoring/modelOps.ts). ---- */
@@ -1220,8 +1208,8 @@ const SERVING = '/v1/models/serving'
 const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
 /** Worker routes this checkout serves that prod does not yet: preview6live draws them over mock.mjs (示範資料).
- * Remove a path once the monitoring Worker that serves it is deployed. Empty since monitoring ee37596f (c28e81c0, 11/28)
- * serves seal, ledger, serving, serving-guard and d1/overloaded. */
+ * Remove a path once the monitoring Worker that serves it is deployed (seal, ledger, serving, serving-guard and d1/overloaded
+ * since monitoring ee37596f, 11/28; data-quality/sources since cdc173f6, 11/29). */
 const NOT_DEPLOYED = new Set([])
 /** '<tone>|<text>' cells: the tone picks the colour, the text is what the cell or tooltip shows. */
 const toneMappings = (pairs) => pairs.map(([key, color], index) => ({ type: 'regex', options: { pattern: `^${key}\\|(.*)$`, result: { text: '$1', color, index } } }))
@@ -1237,8 +1225,8 @@ function bgKpi(title, targets, x, y, w, h, fields, desc, textMode = 'value_and_n
 /** The T+5 serving guard as one cell (expected_return_serving_forward_guard.py: 3 jointly inferior dates bypass, 3 passing recover). */
 const GUARD_CELL = `($s := summary.status; $s = 'not_applicable' ? 'na|未啟用' : $s = 'mismatch' ? 'bad|版本不符' : $s = 'bypass' ? 'bad|已旁路・恢復 ' & $string(summary.recovery_streak) & '／' & $string(thresholds.pass_streak_to_recover)
   : $s = 'warning' ? 'warn|惡化 ' & $string(summary.degraded_streak) & '／' & $string(thresholds.degraded_streak_to_bypass) & ' 日' : 'ok|正常')`
-const GUARD_DESC = 'Fusion 模型上線後的 T+5 前向檢查：連續 3 個預測日 IC 與價差都輸 L4 就旁路 residual，旁路後要連續 3 日通過才恢復（至少 5 個可評估日）。'
-  + '未啟用＝目前沒有 Fusion residual 在服務，不需要這道保護（灰）；正常＝青；惡化中＝琥珀；已旁路＝紅；'
+const GUARD_DESC = 'Fusion 模型上線後的 T+5 前向檢查：連續 3 個預測日 IC 與價差都輸 L4 就旁路殘差修正，旁路後要連續 3 日通過才恢復（至少 5 個可評估日）。'
+  + '未啟用＝目前沒有 Fusion 殘差修正在服務，不需要這道保護（灰）；正常＝青；惡化中＝琥珀；已旁路＝紅；'
   + '版本不符＝這道檢查綁的模型檔或版本指紋不是目前服務中的 Fusion（紅，日數不顯示）。'
 function guardCell(q, x, y, w, h) {
   return bgKpi('T+5 guard', [q(GUARD, { root: `{ 'g': ${GUARD_CELL} }`, columns: [S('g', 'guard')] })], x, y, w, h,
@@ -1255,26 +1243,98 @@ const GATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ STR
 const REGISTRY_STATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ production: ['上線', C.txt], approved: ['已核准', C.txt], archived: ['已封存', C.sub],
   shadowing: ['影子中', C.txt], approval_required: ['待核准', C.warn], rejected: ['被拒', C.bad], offline_failed: ['離線未過', C.bad],
   registration_failed: ['註冊失敗', C.bad] }).map(([key, [text, color]], index) => [key, { text, color, index }])) }]
-const IC_TIER6 = toneMappings([['ok', CALM_OK], ['warn', C.warn], ['bad', C.bad], ['none', C.idle]])
 
 /** ④ v6: model5 moved down one strip; the strip answers is OPB learning, is today's plan sealed, is the serving guard
  * holding; the bottom row is each model's serving days and the latest monthly retrain. */
 /** A model version as the date it was trained ('v20261109102955' → '2026/11/09 版'); another form is shown as it is. */
 const VERSION_WORDS = (field) => `($v := ${field}; $contains($v ? $v : '', /^v[0-9]{14}$/) ? $substring($v, 1, 4) & '/' & $substring($v, 5, 2) & '/' & $substring($v, 7, 2) & ' 版' : $v ? $v : '')`
+/* ---- ② 資料來源品質 (OBS-FINLABQ, Wei 11/29; worker/src/monitoring/dataSources.ts). Replaces the OBS「FinLab Dagster Data
+ * Quality」panel: each source read where it is stored, FinLab folded to its worst dataset, canonical tables by their newest date. ---- */
+const DATA_SOURCES = '/v1/data-quality/sources'
+const SOURCE_NAMES = { ptt: 'PTT 熱度', anue: '鉅亨新聞', d1_news: '個股新聞', finlab: 'FinLab', official_rss: '官方公告', company_ir_rss: '公司 IR',
+  gdelt_events: 'GDELT 事件' }
+/** The reason codes (writer states and root causes) in words; a code not listed reads 其他原因 (no ids on the page). */
+const SOURCE_REASON_WORDS = { not_persisted: '即時抓取，沒有存進 D1', disabled_pending_allowlist: '等白名單，未啟用', present: '有資料', ok: '正常',
+  formal_shadow_fetch_failed: '正式抓取失敗，只當背景參考', degraded_context_only: '降級，只當背景參考',
+  no_recent_quality_rows: '最近 120 筆品質紀錄裡沒有這個來源' }
+const CANONICAL_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_revenue_monthly: '月營收' }
+/** FinLab quality datasets in words (prod 11/27); one not listed reads 其他資料集 (no ids on the page). */
+const FINLAB_DATASET_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_institutional_amount_daily: '法人買賣金額',
+  canonical_market_index_daily: '大盤指數', canonical_futures_daily: '期貨', canonical_regime_context_daily: '盤勢背景',
+  canonical_broker_flow_daily: '分點進出', canonical_broker_rank_daily: '分點排行', trading_restrictions: '交易限制',
+  canonical_fundamental_features: '基本面特徵', daily_price: '日價格核對', chip_diversity: '籌碼覆蓋核對', broker_flow_diversity: '分點覆蓋核對',
+  institutional_amount_summary: '法人金額核對', fundamental_factor_diversity: '基本面覆蓋核對', regime_context: '盤勢背景核對',
+  tw_business_indicators: '景氣指標', tw_total_pmi: '製造業 PMI', tw_total_nmi: '非製造業 NMI', tw_monetary_aggregates: '貨幣供給' }
+/** ok／warn／fail／off as a cell: red only for a failure (Wei 11/26), a disabled source grey. */
+const SOURCE_TONE = (status) => `(${status} = 'ok' ? 'ok|正常' : ${status} = 'warn' ? 'warn|注意' : ${status} = 'fail' ? 'bad|失敗' : 'na|停用')`
+/** '2026-11-26' → '11/26'; anything else '—'. */
+const MMDD = (field) => `($type(${field}) = 'string' and $length(${field}) >= 10 ? $substring(${field}, 5, 2) & '/' & $substring(${field}, 8, 2) : '—')`
+const PCT = (field) => `($type(${field}) = 'number' ? $string($round(${field} * 100)) & '%' : '—')`
+const COUNT = (field) => `($type(${field}) = 'number' ? $formatNumber(${field}, '#,##0') : '—')`
+/** Phone (331 px inside): the three short columns fixed, the name takes the rest. */
+const SOURCE_WD = { 狀態: 66, 最新: 66 }
+function dataSources6(q, y) {
+  const names = JSON.stringify(SOURCE_NAMES)
+  const words = JSON.stringify(SOURCE_REASON_WORDS)
+  const datasets = JSON.stringify(FINLAB_DATASET_NAMES)
+  const sources = table('資料來源品質', q(DATA_SOURCES, { root: `rows.{ 'name': ($n := $lookup(${names}, source); $n ? $n : source),
+      'state': ${SOURCE_TONE('status')}, 'latest': ${MMDD('latest_date')}, 'missing': ${PCT('missing_rate')},
+      'note': reason ? ($w := $lookup(${words}, reason); $w ? $w : '其他原因')
+        : source = 'finlab' ? ${COUNT('rows')} & ' 個資料集；最差：' & ($d := $lookup(${datasets}, dataset); $d ? $d : '其他資料集')
+          & '，缺漏最高 ' & ${PCT('missing_rate')} & '，重複最高 ' & ${PCT('duplicate_rate')}
+        : source = 'ptt' ? '概念熱度表最新一天 ' & ${COUNT('rows')} & ' 列'
+        : source = 'd1_news' ? '新聞表最後一筆 ' & ${MMDD('latest_date')} : '—' }`,
+  columns: [S('name', '來源'), S('state', '狀態'), S('latest', '最新'), S('missing', '缺漏'), S('note', '說明')] }), 0, y, 14, tableUnits(7),
+  { wd: { ...SOURCE_WD, 缺漏: 78 }, mw: { 來源: 50 }, hidden: ['說明'], details: { 來源: ['說明'] }, empty: '讀不到資料來源品質',
+    desc: '各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；'
+      + 'FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。'
+      + '狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。' })
+  const canon = JSON.stringify(CANONICAL_NAMES)
+  const landed = table('FinLab 落地', q(DATA_SOURCES, { root: `$append($append(canonical.{ 'name': $lookup(${canon}, table),
+      'state': ${SOURCE_TONE('status')}, 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ${MMDD('latest_date')}),
+      'rows': ${COUNT('rows_on_latest')}, 'note': $lookup(${canon}, table) & (table = 'canonical_revenue_monthly' ? '表最新公布月份的列數（應有 '
+        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' : '表最新一天的列數') },
+    [{ 'name': '主題訊號', 'state': ${SOURCE_TONE('theme_signals.status')}, 'latest': ${MMDD('theme_signals.latest_date')},
+      'rows': ${COUNT('theme_signals.rows_on_latest')}, 'note': '主題訊號表最新一天的列數' }]),
+    gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',
+      'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),
+      'rows': ${COUNT('gap_fill.candidates_total')},
+      'note': '最新一次 FinLab 回補：候選 ' & ${COUNT('gap_fill.candidates')} & '、隔離 ' & ${COUNT('gap_fill.quarantined')}
+        & '；比對 ' & $formatNumber(gap_fill.diff_lanes - ($type(gap_fill.diff_unobserved_lanes) = 'number' ? gap_fill.diff_unobserved_lanes : 0), '#,##0')
+        & ' 個資料集，StockVision 缺 ' & ${COUNT('gap_fill.diff_missing_in_stockvision')} & ' 列、值衝突 ' & ${COUNT('gap_fill.diff_value_conflicts')}
+        & (gap_fill.diff_unobserved_lanes > 0 ? '；另 ' & ${COUNT('gap_fill.diff_unobserved_lanes')} & ' 個資料集沒有 StockVision 對照表，未比對' : '') }] : [])`,
+  columns: [S('name', '項目'), S('state', '狀態'), S('latest', '最新'), S('rows', '列數'), S('note', '說明')] }), 14, y, 10, tableUnits(7),
+  { wd: { ...SOURCE_WD, 列數: 78 }, mw: { 項目: 50 }, hidden: ['說明'], details: { 項目: ['說明'] }, empty: '讀不到 FinLab 落地資料',
+    desc: 'FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
+      + '月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀），StockVision 缺幾列是回補寫完 D1 之後才數的；沒有對照表的資料集不算缺。點項目名稱看說明。列數只在有新寫入時重算。' })
+  for (const panel of [sources, landed]) panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '狀態' }, properties: [
+    { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
+  const names6 = Object.values(SOURCE_NAMES)
+  fitColumn('資料來源品質', '來源', names6, PHONE_W - SOURCE_WD.狀態 - SOURCE_WD.最新 - 78, true)
+  fitColumn('資料來源品質', '狀態', ['正常', '注意', '失敗', '停用'], SOURCE_WD.狀態)
+  fitColumn('資料來源品質', '最新', ['11/26', '—'], SOURCE_WD.最新)
+  fitColumn('資料來源品質', '缺漏', ['100%'], 78, true)
+  fitColumn('FinLab 落地', '項目', ['主題訊號', '回補 run', '月營收'], PHONE_W - SOURCE_WD.狀態 - SOURCE_WD.最新 - 78, true)
+  fitColumn('FinLab 落地', '狀態', ['正常', '注意', '失敗', '有隔離'], SOURCE_WD.狀態)
+  fitColumn('FinLab 落地', '最新', ['11/26', '10 月'], SOURCE_WD.最新)
+  fitColumn('FinLab 落地', '列數', ['13,595'], 78, true)
+  return [sources, landed]
+}
+
 function model6(q) {
   const panels = model5(q).flat()
   for (const panel of panels) panel.gridPos = { ...panel.gridPos, y: panel.gridPos.y + 4 }
   const ledger = bgKpi('OPB reward 帳本落後', [q(LEDGER, { root: `{ 'lag': ${orNone('summary.lag_trading_days')}, 'ctx': summary.current_context_rows }`,
-    columns: [N('lag', '落後交易日'), N('ctx', '目前 context 樣本')] })], 0, 0, 6, 4,
+    columns: [N('lag', '落後交易日'), N('ctx', '目前情境樣本')] })], 0, 0, 6, 4,
   [{ name: '落後交易日', th: th([CALM_OK, null], [C.warn, 2]), mappings: noneMapping('帳本無資料', C.warn) },
-    { name: '目前 context 樣本', th: th([C.warn, null], [CALM_OK, 1]) }],
-  'OPB v2 只從 arm replay 帳本學。落後交易日＝帳本最新的 reward 可知日距「最近一次盤後收尾能補到的日期」（收尾日的前一個交易日）幾個交易日：'
-    + '0＝即時、≥2 琥珀（最多算到 20；落後不是失敗，所以不轉紅）；帳本沒有任何 replay 或算不出參考日＝「帳本無資料」（琥珀）。目前 context 樣本＝最新計畫的 context 已有幾筆 replay；0＝這個 context 還沒學到東西（換 L3 版本或風控設定會換 context，要等 5 個交易日後才有第一筆）。')
+    { name: '目前情境樣本', th: th([C.warn, null], [CALM_OK, 1]) }],
+  'OPB v2 只從 arm 回放帳本學。落後交易日＝帳本最新的 reward 可知日距「最近一次盤後收尾能補到的日期」（收尾日的前一個交易日）幾個交易日：'
+    + '0＝即時、≥2 琥珀（最多算到 20；落後不是失敗，所以不轉紅）；帳本沒有任何回放或算不出參考日＝「帳本無資料」（琥珀）。目前情境樣本＝最新計畫的情境已有幾筆回放；0＝這個情境還沒學到東西（換 L3 版本或風控設定會換情境，要等 5 個交易日後才有第一筆）。')
   const seal = bgKpi('今日正式政策', [q(SEAL, { root: `{ 'today': ($s := summary.today_status; $s = 'sealed' ? 'ok|已封存' : $s = 'waiting' ? 'wait|等待中'
       : $s = 'missing' ? 'bad|未封存' : 'na|休市'), 'at': summary.today_sealed_at ? $fromMillis($toMillis(summary.today_sealed_at), '[H01]:[m01]', '+0800') : '—',
       'miss': summary.missing_days }`, columns: [S('today', '今日'), S('at', '封存時間'), N('miss', '14 日未封存')] })], 6, 0, 6, 4,
   [{ name: '今日', mappings: TONE6 }, { name: '封存時間', th: NEUTRAL }, { name: '14 日未封存', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 3]) }],
-  '今天的正式計畫有沒有在盤前 08:45 cutoff 前封存：已封存＝青、cutoff 前還沒有＝灰（等待中）、過了 cutoff 還沒有＝紅；休市日不算。'
+  '今天的正式計畫有沒有在盤前 08:45 截止前封存：已封存＝青、截止前還沒有＝灰（等待中）、過了截止還沒有＝紅；休市日不算。'
     + '14 日未封存＝近 14 天的交易日裡沒封存的天數。')
   const guard = bgKpi('serving guard（T+5）', [q(GUARD, { root: `{ 'g': ${GUARD_CELL}, 'd': ${orNone('summary.degraded_streak')},
       'r': ${orNone('summary.recovery_streak')}, 'n': ${orNone('summary.evaluable_date_count')} }`, columns: [S('g', '狀態'), N('d', '連續惡化'), N('r', '連續恢復'), N('n', '可評估日')] })], 12, 0, 6, 4,
@@ -1285,27 +1345,111 @@ function model6(q) {
   const sealDays = states('state-timeline', '封存紀錄（14 日）', q(SEAL, { root: `rows.{ 'time': ${DAY_TIME('date')}, 'row': '封存',
       'cell': status = 'sealed' ? 'ok|' & $fromMillis($toMillis(sealed_at), '[H01]:[m01]', '+0800') & ' 封存' : status = 'waiting' ? 'wait|等待中' : 'bad|未封存' }`,
   columns: [T('time', 'time'), S('row', 'row'), S('cell', 'cell')] }), 'row', 18, 0, 6, 4,
-  { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: false, rowHeight: 0.8 }, empty: '14 天內沒有交易日', desc: '每個交易日一格：青＝盤前已封存（滑鼠停在格子上看封存時間）、紅＝過了 cutoff 沒有封存、灰＝今天還在 cutoff 前。' })
+  { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: false, rowHeight: 0.8 }, empty: '14 天內沒有交易日', desc: '每個交易日一格：青＝盤前已封存（滑鼠停在格子上看封存時間）、紅＝過了截止還沒有封存、灰＝今天還在截止前。' })
   const serving = states('state-timeline', '模型服務狀態（14 日）', q(SERVING, { root: `rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name,
       'cell': (state = 'serving' ? 'ok|' : state = 'switched' ? 'info|換版 ' : state = 'pending' ? 'wait|待寫入 ' : 'bad|缺 ') & ${VERSION_WORDS('version')} }`,
   columns: [T('time', 'time'), S('model', 'model'), S('cell', 'cell')] }), 'model', 0, 29, 14, 7,
   { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: true, rowHeight: 0.8 }, empty: '沒有已發布的模型',
     desc: '上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、'
       + '紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。' })
-  const retrain = table('最近一次月訓結果', q(ROSTER, { root: `($run := latest_monthly_run; $run.models.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_CELL},
+  const retrain = table('最近一次月訓結果', q(ROSTER, { root: `($run := latest_monthly_run; $run.models.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
       'failed': $type(failed_gates) = 'array' and $count(failed_gates) > 0 ? $join([failed_gates.($w := $lookup(${GATE_WORDS}, $); $w ? $w : '其他閘門')], '、') : '—',
       'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'live': $run.is_live ? '上線中' : '未上線',
       'run': $run.source_run_date ? '訓練資料 ' & $run.source_run_date : '訓練資料 —', 'version': '版本 ' & version })`,
-  columns: [S('model', '模型'), S('gate', '閘門'), S('ic', 'IC'), S('failed', '未過的閘門'), S('state', '狀態'), S('live', '上線'), S('run', '訓練'), S('version', '版本')] }),
+  columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('failed', '未過的閘門'), S('state', '狀態'), S('live', '上線'), S('run', '訓練'), S('version', '版本')] }),
   // Phone width (375 px): model, gate, IC and 上線 fit; the failed gates and the registry state open from the model name.
   14, 29, 10, 7, { ...SHORT_TABLE('上線'), hidden: ['未過的閘門', '狀態', '訓練', '版本'], details: { 模型: ['未過的閘門', '狀態', '訓練', '版本'] }, empty: '近 62 天沒有月訓 run',
-    desc: '最近一次月訓（模型登錄表近 62 天最新的一次正式月訓）每個模型的離線閘門：閘門 青＝通過、琥珀＝弱通過、紅＝未過；'
-      + 'IC＝OOS IC，照該模型自己的門檻上色；上線＝這次月訓是不是目前上線的那一次。點模型名稱看未過的閘門（被拒原因）、登錄表狀態、訓練資料日與版本。' })
+    desc: `最近一次月訓（模型登錄表近 62 天最新的一次正式月訓）每個模型的上線判定：閘門 青＝通過、琥珀＝弱通過、紅＝未過。${GATE_MEANING}`
+      + '上線＝這次月訓是不是目前上線的那一次。點模型名稱看未過的閘門（被拒原因）、登錄表狀態、訓練資料日與版本。' })
   retrain.fieldConfig.overrides.push(
     { matcher: { id: 'byName', options: '閘門' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: GATE6 }] },
-    { matcher: { id: 'byName', options: 'IC' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: IC_TIER6 }] },
-    { matcher: { id: 'byName', options: '狀態' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'mappings', value: REGISTRY_STATE6 }] })
-  return [ledger, seal, guard, sealDays, ...panels, serving, retrain]
+    { matcher: { id: 'byName', options: '狀態' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'mappings', value: REGISTRY_STATE6 }] }, IC_GREY)
+  return [ledger, seal, guard, sealDays, ...panels, serving, retrain, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
+}
+
+/** The monthly roster selection (r33_roster_selection_v1, learning 0076): the 16 candidates sit one exam, the gates in order
+ * 預檢 (challengers: can the market block be full-fit) → 有沒有 OOF → 洩漏 → 訊號 → 尾段; the ones passing all of them
+ * (passed_all_gates) go into the roster (in_roster) when the equal-weight composite passes too. Planned
+ * until 0076 is applied and the roster route serves latest_roster_selection; then 'plan:roster-selection' becomes ROSTER.
+ * Reason codes are the roster owner's (stable, only added to); a code without words here reads 其他原因. */
+const ROSTER_SELECTION = 'plan:roster-selection'
+const SELECTION_WORDS = {
+  // block_precheck reasons are 'code:detail'; the code is the part before the first colon.
+  precheck: { market_challenger_precheck_not_servable: '不是可上線的挑戰者', market_challenger_precheck_failed: '預檢執行失敗',
+    market_challenger_precheck_prep_unreadable: '訓練資料讀不到', market_challenger_precheck_training_range_missing: '缺訓練日期範圍',
+    market_challenger_precheck_block_unavailable: '市場 block 建不出來', market_challenger_precheck_block_checksum_mismatch: '市場 block 校驗不符',
+    market_challenger_precheck_dates_uncovered: '市場 block 沒涵蓋訓練日' },
+  leakage: { fold_missing: '缺這個 fold', fold_not_ready: 'fold 未完成', test_start_missing: '缺測試起日', train_label_known_max_missing: '缺標籤可知日',
+    train_label_known_max_not_a_date: '標籤可知日格式錯',
+    train_label_known_max_not_before_test_start: '標籤可知日未早於測試起日' },
+  signal: { not_evaluated_no_oof: '沒有 OOF', not_in_rw_family_leakage_failed: '洩漏沒過', insufficient_signal_days: '天數不足',
+    rw_p_adj_above_alpha: 'p 值超過門檻', hac90_lower_not_positive: '下界不大於 0',
+    rw_hac_se_zero: 'HAC 標準誤為 0', not_evaluated_block_precheck: '預檢沒過' },
+  tail: { not_evaluated_no_oof: '沒有 OOF', not_evaluated_block_precheck: '預檢沒過', insufficient_days: '天數不足', hac90_upper_below_zero: '上界低於 0' },
+  composite: { not_evaluated_empty_roster: '沒有入選模型', insufficient_days: '天數不足', not_above_threshold: '未高於門檻' },
+}
+const SEL = 'latest_roster_selection'
+const words = (kind, code) => `($w := $lookup(${lit(SELECTION_WORDS[kind])}, ${code}); $w ? $w : '其他原因')`
+const round3 = (v) => `$string($round(${v}, 3))`
+/** A gate's number as '<tone>|<value>': judged by the gate's own pass flag; no number and failed reads its reason, else 沒考. */
+const gateCell = (value, passed, kind, reason) => `($type(${value}) = 'number' ? (${passed} = true ? 'ok|' : ${passed} = false ? 'bad|' : 'na|') & ${round3(value)}
+  : ${passed} = false ? 'bad|' & ${words(kind, reason)} : 'na|沒考')`
+const PRECHECK_WORD = `${words('precheck', `$substringBefore(block_precheck_reason ? block_precheck_reason : '', ':')`)}`
+const CANDIDATE_WHY = `(in_roster = true ? '—' : passed_all_gates = true ? '各關都過，組合驗收沒過'
+    : first_failed_gate = 'block_precheck' ? '預檢：' & ${PRECHECK_WORD} : first_failed_gate = 'no_oof' ? '沒有 OOF 預測' : $join([
+    leakage_passed = false ? '洩漏：' & $join([leakage_folds[passed = false].(fold_id & ' ' & ${words('leakage', 'reason')})], '、') : [],
+    signal_passed = false ? '訊號：' & $join([$split(signal_reason ? signal_reason : '', '+').${words('signal', '$')}], '、') : [],
+    tail_guard_passed = false ? '尾段：' & ${words('tail', 'tail_guard_reason')} : []], '；'))`
+const SELECTION_DESC = '每月 16 個候選（7 個主力模型＋9 個挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測'
+  + ' → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。'
+  + '各關都過、且這些模型等權組合的驗收也過，才進名冊（入選）。'
+function rosterSelection6(q, y) {
+  const result = bgKpi('月訓選模', [q(ROSTER_SELECTION, { root: `($r := ${SEL}; $s := $r.selection; {
+      'result': $exists($r) = false ? 'na|尚未接資料' : $r.available != true ? ($r.reason = 'no_selection_row' ? 'na|還沒有紀錄' : 'bad|讀取失敗')
+        : $s.evidence_parse_error or $s.schema_supported = false ? 'bad|紀錄無法解讀' : $s.status = 'selected' ? 'ok|入選 ' & $string($count($s.selected)) & '／' & $string($count($s.candidates))
+        : 'bad|保守失敗' & ($s.serving_kept.cohort_id ? '，沿用 ' & $s.serving_kept.cohort_id : ''),
+      'cutoff': $s.knowledge_cutoff_date ? $substring($s.knowledge_cutoff_date, 5, 2) & '/' & $substring($s.knowledge_cutoff_date, 8, 2) : '—',
+      'days': ${orNone('$s.signal_days')} })`, columns: [S('result', '結果'), S('cutoff', '資料截止'), N('days', '訊號天數')] })], 0, y, 7, 5,
+  [{ name: '結果', mappings: TONE6 }, { name: '資料截止', th: NEUTRAL }, { name: '訊號天數', th: NEUTRAL, mappings: noneMapping('—', C.idle) }],
+  `${SELECTION_DESC}結果：入選 n／候選數＝青；沒有候選各關都過、或組合驗收沒過＝保守失敗（紅），線上繼續用原本那一版；紀錄的格式看不懂＝紀錄無法解讀（紅）。資料截止＝這次考試資料的最後可知日；訊號天數＝訊號關用了幾個交易日。`)
+  const funnel = hbars('每關剩幾個', q(ROSTER_SELECTION, { root: `($c := ${SEL}.selection.candidates; [
+      { 'g': '候選', 'x': [] }, { 'g': '過預檢', 'x': ['block_precheck'] }, { 'g': '有 OOF', 'x': ['block_precheck', 'no_oof'] },
+      { 'g': '過洩漏', 'x': ['block_precheck', 'no_oof', 'leakage'] }, { 'g': '過訊號', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal'] },
+      { 'g': '過尾段', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal', 'tail_guard'] }
+    ][$count($c) > 0].($x := x; { 'g': g, 'n': $count($c[$not(first_failed_gate in $x)]) }))`, columns: [S('g', '關卡'), N('n', '個數')] }), '關卡', 7, y, 8, 5,
+  { th: th([COOL.calm, null]), softMax: 16, empty: '還沒有月訓選模紀錄', desc: '依關卡順序，過到這一關還剩幾個候選：每個候選只算它第一個沒過的關，之後的關不再算它。' })
+  const check = (name, pct) => `($x := $k[check = '${name}']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')
+      & ($type($x.value) = 'number' ? ${pct ? `$string($round($x.value * 100, 2)) & '%'` : round3('$x.value')} : ${words('composite', '$x.reason')}) : 'na|未算')`
+  const composite = bgKpi('組合驗收', [q(ROSTER_SELECTION, { root: `($k := ${SEL}.selection.composite.checks; {
+      'c0': ${check('daily_ic', false)}, 'iso': ${check('isotonic_top', true)}, 'c1': ${check('crossfit_above_cost', true)}, 'c2': ${check('net_of_cost', true)} })`,
+  columns: [S('c0', 'C0 每日 IC'), S('iso', '校準前段'), S('c1', 'C1 扣成本前'), S('c2', 'C2 扣成本後')] })], 15, y, 9, 5,
+  ['C0 每日 IC', '校準前段', 'C1 扣成本前', 'C2 扣成本後'].map((name) => ({ name, mappings: TONE6 })),
+  '入選模型等權組合的四項驗收：C0＝每日 IC 平均要 > 0；校準前段、C1（交叉擬合預測超額報酬高於來回成本的股票，實際超額報酬，未扣成本）、C2（C1 再扣來回成本）三項是池內超額報酬，看「平均 − 標準誤」要 > 0。青＝通過、紅＝未過、灰＝沒有入選模型所以未算。')
+  const exam = table('各候選考試結果', q(ROSTER_SELECTION, { root: `($s := ${SEL}.selection; $s.candidates.($short := $contains(signal_reason ? signal_reason : '', 'insufficient_signal_days'); { 'model': model_name, 'kind': is_challenger ? '挑戰者' : '主力',
+      'pre': is_challenger != true ? 'na|—' : block_precheck_passed = true ? 'ok|過' : block_precheck_passed = false ? 'bad|沒過' : 'na|沒考',
+      'oof': first_failed_gate = 'block_precheck' ? 'na|沒考' : first_failed_gate = 'no_oof' ? 'bad|沒有' : 'ok|有',
+      'leak': leakage_passed = true ? 'ok|' & $string($count(leakage_folds)) & ' 個 fold 都過' : leakage_passed = false
+        ? 'bad|' & $join([leakage_folds[passed = false].fold_id], '、') & ' 未過' : 'na|沒考',
+      'ic': $type(ic_mean) = 'number' ? ${round3('ic_mean')} : '—',
+      'padj': $short ? 'bad|天數不足' : ($p := $type(rw_p_adj) = 'number'; $p ? (rw_p_adj <= rw_p_adj_threshold ? 'ok|' : 'bad|') & ${round3('rw_p_adj')}
+        : signal_passed = false ? 'bad|' & ${words('signal', `$split(signal_reason ? signal_reason : '', '+')[0]`)} : 'na|沒考'),
+      'lower': $short ? 'bad|天數不足' : $type(hac90_lower) = 'number' ? (in_rw_family != true ? 'na|' : hac90_lower > hac90_lower_threshold ? 'ok|' : 'bad|') & ${round3('hac90_lower')} : 'na|沒考',
+      'tail': ${gateCell('tail_guard_value', 'tail_guard_passed', 'tail', 'tail_guard_reason')},
+      'sel': in_roster = true ? 'ok|入選' : 'na|未入選', 'why': ${CANDIDATE_WHY} }))`,
+  columns: [S('model', '模型'), S('kind', '類別'), S('pre', '預檢'), S('oof', 'OOF'), S('leak', '洩漏'), S('ic', '平均 IC'), S('padj', '校正後 p'), S('lower', 'HAC90 下界'),
+    S('tail', '尾段上界'), S('sel', '入選'), S('why', '沒過的原因')] }), 0, y + 5, 24, tableUnits(16),
+  { empty: '還沒有月訓選模紀錄', wd: { 類別: 72, 預檢: 64, OOF: 64, 洩漏: 120, '平均 IC': 84, '校正後 p': 96, 'HAC90 下界': 104, 尾段上界: 92, 入選: 72 },
+    desc: `${SELECTION_DESC}每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、且組合驗收通過）。`
+      + '平均 IC＝每日池內 Spearman IC 的平均；校正後 p＝Romano–Wolf 多重檢定校正後的 p 值（≤ 0.10 過）；HAC90 下界／尾段上界＝90% HAC 信賴區間的下界／上界。沒過的原因列出每一個沒過的關。' })
+  exam.fieldConfig.overrides.push(...['預檢', 'OOF', '洩漏', '校正後 p', 'HAC90 下界', '尾段上界', '入選'].map((name) => ({ matcher: { id: 'byName', options: name },
+    properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })))
+  const bars = (title, filter, value, steps, x, desc) => hbars(title, q(ROSTER_SELECTION, { root: `${SEL}.selection.candidates[${filter}].{ 'model': model_name, 'v': ${value} }`,
+    columns: [S('model', '模型'), N('v', title)] }), '模型', x, y + 5 + tableUnits(16), 12, 7, { dec: 3, th: steps, softMin: -0.1, softMax: 0.1, empty: '沒有算出這個值的候選', desc })
+  const lower = bars('訊號關 HAC90 下界', `in_rw_family = true and $type(hac90_lower) = 'number'`, 'hac90_lower', th([C.bad, null], [CALM_OK, 1e-9]), 0,
+    '進入多重檢定的候選（洩漏過關、有 OOF）每日 IC 的 90% HAC 信賴區間下界：> 0 過（青）、≤ 0 沒過（紅）。')
+  const tail = bars('尾段關 HAC90 上界', `$type(tail_guard_value) = 'number'`, 'tail_guard_value', th([C.bad, null], [CALM_OK, 0]), 12,
+    '最後 3 個 fold 全市場每日 IC 的 90% HAC 信賴區間上界：≥ 0 過（青）、< 0 沒過（紅），代表最近這段明確變差。至少要 3 天才算。')
+  return [result, funnel, composite, exam, lower, tail]
 }
 
 const V5 = { 'sv-today': today5, 'sv-health': health5, 'sv-resources': resources5, 'sv-model': model5 }

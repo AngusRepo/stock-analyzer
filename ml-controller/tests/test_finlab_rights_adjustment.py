@@ -21,11 +21,19 @@ DATES = ["2026-07-13", "2026-07-14", "2026-07-15", "2026-07-16", "2026-07-17", "
 EX = "2026-07-17"
 
 
-def _announcement(symbol="3149", ratio_pct=21.217007178, price=61.0, ex=EX, cash=0.0, cash_date=None, stock=0.0):
-    return {"stock_id": symbol, "除權交易日": ex, "除息交易日": cash_date, "現金增資認股比率(%)": ratio_pct,
-            "現金增資認購價(元/股)": price, "盈餘分配之股東現金股利(元/股)": cash,
+def _announcement(symbol="3149", ratio=0.25, price=61.0, ex=EX, cash=0.0, cash_date=None, stock=0.0, rate=None,
+                  base=100_000_000.0):
+    """ratio: new shares per share entitled (現金增資總股數 / 參加分派總股數); rate: 認股率 (default ratio x 0.8,
+    i.e. 20% of the issue reserved for employees and the public)."""
+    return {"stock_id": symbol, "除權交易日": ex, "除息交易日": cash_date,
+            "現金增資認股比率(%)": (ratio * 0.8 if rate is None else rate) * 100, "現金增資總股數(股)": ratio * base,
+            "參加分派總股數": base, "現金增資認購價(元/股)": price, "盈餘分配之股東現金股利(元/股)": cash,
             "法定盈餘公積、資本公積發放之現金(元/股)": 0.0, "盈餘轉增資配股(元/股)": stock,
             "法定盈餘公積、資本公積轉增資配股(元/股)": 0.0}
+
+
+def _ref(prev, ratio=0.25, price=61.0, cash=0.0, stock=0.0):
+    return (prev - cash + ratio * price) / (1 + stock + ratio)
 
 
 def _prices(closes, vendor_factor_step=1.0, base=1.3):
@@ -51,12 +59,20 @@ def test_revisions_collapse_and_conflicting_terms_are_ambiguous():
     assert events.loc["4130", "terms"] == 2
 
 
+def test_share_count_ratio_is_the_exchange_ratio_not_the_subscription_rate():
+    tool = _tool()
+    # 2543 2024-05-30: TWSE reference 48.42; the subscription rate gives 49.00.
+    row = _announcement(symbol="2543", ratio=0.2, rate=0.15, price=40.0)
+    events = tool.subscription_events(pd.DataFrame([row]))
+    assert events.loc[0, "ratio"] == pytest.approx(0.2) and events.loc[0, "subscription_rate"] == pytest.approx(0.15)
+
+
 def test_missing_rights_are_applied_backward_and_only_the_ex_date_return_moves():
     tool = _tool()
     closes = [92.0, 93.0, 92.5, 93.5, 79.6, 80.0]
     plan, close, adj = _plan(tool, closes, [_announcement()])
     row = plan.iloc[0]
-    ref = (93.5 + 0.21217007178 * 61.0) / 1.21217007178
+    ref = _ref(93.5)
     assert row.status == "applied" and row.ref == pytest.approx(ref)
     assert row.m == pytest.approx(ref / 93.5)
     fixed = tool.apply_rights_adjustment(adj, plan)
@@ -70,24 +86,42 @@ def test_same_day_cash_dividend_is_part_of_the_reference_price():
     tool = _tool()
     closes = [50.0, 50.0, 50.0, 50.0, 46.0, 46.0]
     vendor = 50.0 / (50.0 - 1.0)   # FinLab applied the cash dividend only
-    plan, *_ = _plan(tool, closes, [_announcement(ratio_pct=10.0, price=40.0, cash=1.0, cash_date=EX)],
+    plan, *_ = _plan(tool, closes, [_announcement(ratio=0.1, price=40.0, cash=1.0, cash_date=EX)],
                      vendor_factor_step=vendor)
     row = plan.iloc[0]
     assert row.status == "applied"
     assert row.k_expect == pytest.approx((50.0 - 1.0 + 0.1 * 40.0) / 1.1 / 50.0)
 
 
+def test_same_day_stock_dividend_is_part_of_the_reference_denominator():
+    tool = _tool()
+    closes = [92.0, 93.0, 92.5, 93.5, 80.0, 80.5]
+    # 1 元 stock dividend per share = 0.1 new shares; FinLab applied the stock dividend only.
+    plan, *_ = _plan(tool, closes, [_announcement(stock=1.0)], vendor_factor_step=1.1)
+    row = plan.iloc[0]
+    assert row.status == "applied"
+    assert row.k_expect == pytest.approx(_ref(93.5, stock=0.1) / 93.5)
+    assert row.m == pytest.approx(_ref(93.5, stock=0.1) / 93.5 * 1.1)
+
+
+CLOSES = [92.0, 93.0, 92.5, 93.5, 79.6, 80.0]
+
+
 @pytest.mark.parametrize("kw, rows, closes, status", [
     # FinLab already applied the rights: never double-apply.
-    ({"vendor_factor_step": 93.5 / ((93.5 + 0.21217007178 * 61.0) / 1.21217007178)}, [_announcement()],
-     [92.0, 93.0, 92.5, 93.5, 79.6, 80.0], "vendor_factor_unexpected"),
-    # The close is limit-up from the previous close, so the exchange did not use ref that day.
-    ({}, [_announcement(ratio_pct=73.1459, price=18.5)], [38.0, 38.5, 38.9, 38.9, 42.75, 43.0],
-     "exchange_reference_mismatch"),
-    ({}, [_announcement(), _announcement(price=60.0)], [92.0, 93.0, 92.5, 93.5, 79.6, 80.0], "ambiguous_terms"),
+    ({"vendor_factor_step": 93.5 / _ref(93.5)}, [_announcement()], CLOSES, "vendor_factor_unexpected"),
+    # Above the limit-up of the no-rights reference (1.1 x 93.5 + tick = 102.95).
+    ({}, [_announcement()], [92.0, 93.0, 92.5, 93.5, 103.0, 103.0], "exchange_reference_mismatch"),
+    # Below the limit-down of the rights reference (0.9 x 87.0 - tick = 78.2).
+    ({}, [_announcement()], [92.0, 93.0, 92.5, 93.5, 78.1, 78.0], "exchange_reference_mismatch"),
+    ({}, [_announcement(), _announcement(price=60.0)], CLOSES, "ambiguous_terms"),
     ({}, [_announcement()], [92.0, 93.0, 92.5, float("nan"), 79.6, 80.0], "gap_before_ex_date"),
-    ({}, [_announcement(symbol="9999")], [92.0, 93.0, 92.5, 93.5, 79.6, 80.0], "symbol_not_captured"),
-    ({}, [_announcement(price=93.5)], [92.0, 93.0, 92.5, 93.5, 93.0, 93.0], "negligible"),
+    ({}, [_announcement(symbol="9999")], CLOSES, "symbol_not_captured"),
+    ({}, [_announcement(ratio=0.00002, price=80.0)], [92.0, 93.0, 92.5, 93.5, 93.0, 93.0], "negligible"),
+    ({}, [{**_announcement(), "現金增資總股數(股)": 0.0}], CLOSES, "share_counts_missing"),
+    # 1475 2021-04-15: share counts 0.62 against a 13.4% subscription rate (TWSE ratio 0.18).
+    ({}, [_announcement(ratio=0.624346, rate=0.133889)], CLOSES, "share_counts_inconsistent"),
+    ({}, [_announcement(price=95.0)], [92.0, 93.0, 92.5, 93.5, 93.0, 93.0], "subscription_not_below_close"),
 ])
 def test_guards_keep_vendor_values(kw, rows, closes, status):
     tool = _tool()
@@ -96,18 +130,34 @@ def test_guards_keep_vendor_values(kw, rows, closes, status):
     pd.testing.assert_frame_equal(tool.apply_rights_adjustment(adj, plan), adj)
 
 
-def test_open_beyond_the_reference_limit_keeps_vendor_values():
+def test_rights_ex_date_limits_are_asymmetric():
     tool = _tool()
-    # 3321 2025-12-05: close fits the announced ratio, but the open is above its limit-up.
+    # 6225 2026-08-18 (TPEx): ref 30.04 with the rights, 44.40 without; the close 48.80 is the limit-up
+    # 1.1 x 44.40 = 48.84 -> 48.80, so the exchange priced the day off ref although close / ref - 1 = +62%.
+    dates = ["2026-08-14", "2026-08-17", "2026-08-18"]
+    events = tool.subscription_events(pd.DataFrame([_announcement(symbol="6225", ratio=1.158273, rate=0.868705,
+                                                                  price=17.65, ex="2026-08-18")]))
+    for close_ex, status in ((48.80, "applied"), (49.00, "exchange_reference_mismatch")):
+        close = pd.DataFrame({"6225": [44.0, 44.4, close_ex]}, index=dates)
+        plan = tool.plan_rights_adjustment(close, close * 0.5, events)
+        assert plan["status"].tolist() == [status]
+    assert plan.iloc[0].limit_high == pytest.approx(1.1 * 44.4 + 0.05)
+    assert plan.iloc[0].limit_low == pytest.approx(0.9 * plan.iloc[0].ref - 0.05)
+
+
+def test_open_beyond_the_limits_keeps_vendor_values():
+    tool = _tool()
+    # 3321 2025-12-05: open 21.75 and close 20.65 are inside [17.03, 25.35]; an open above 25.35 is not.
     dates = ["2025-12-03", "2025-12-04", "2025-12-05"]
     close = pd.DataFrame({"3321": [20.95, 23.0, 20.65]}, index=dates)
     adj = close * 0.2
+    events = tool.subscription_events(pd.DataFrame([_announcement(symbol="3321", ratio=0.621308, rate=0.497046,
+                                                                  price=12.5, ex="2025-12-05")]))
     opens = pd.DataFrame({"3321": [20.9, 22.0, 21.75]}, index=dates) * 0.2
-    events = tool.subscription_events(pd.DataFrame([_announcement(symbol="3321", ratio_pct=49.7046, price=12.5,
-                                                                  ex="2025-12-05")]))
-    assert tool.plan_rights_adjustment(close, adj, events)["status"].tolist() == ["applied"]
+    assert tool.plan_rights_adjustment(close, adj, events, opens)["status"].tolist() == ["applied"]
+    opens.loc["2025-12-05", "3321"] = 25.5 * 0.2
     plan = tool.plan_rights_adjustment(close, adj, events, opens)
-    assert plan["status"].tolist() == ["exchange_reference_mismatch"] and plan["open"].iloc[0] == pytest.approx(21.75)
+    assert plan["status"].tolist() == ["exchange_reference_mismatch"] and plan["open"].iloc[0] == pytest.approx(25.5)
 
 
 def _capture(tmp_path, tool):
@@ -140,6 +190,70 @@ def test_d1_dry_run_replays_idempotent_and_rolls_back(tmp_path):
     assert not any("SCAN" in detail for detail in replay["explain_details"])
     for kind in ("apply", "rollback"):
         assert all("ABS(" in sql for sql in (out / f"{kind}.sql").read_text().split(";\n") if "UPDATE" in sql)
+
+
+def _sqlite_with_capture(tool):
+    import sqlite3
+    closes = [92.0, 93.0, 92.5, 93.5, 79.6, 80.0]
+    close, adj = _prices(closes)
+    db = sqlite3.connect(":memory:")
+    db.executescript(tool._schema_sql(ROOT))
+    db.executemany("INSERT INTO canonical_market_daily (stock_id,date,close,adj_open,adj_high,adj_low,adj_close,source,"
+                   "lineage_json,as_of_date) VALUES ('3149',?,?,?,?,?,?,'finlab.price','{}','2026-07-20')",
+                   [(d, c, a, a, a, a) for d, c, a in zip(DATES, close["3149"], adj["3149"])])
+    plan = tool.plan_rights_adjustment(close, adj, tool.subscription_events(pd.DataFrame([_announcement()])))
+    return db, tool.d1_statements(plan)
+
+
+def _state(db, statements):
+    return db.execute(statements["preview"][0]).fetchone()[-1]
+
+
+def test_d1_skips_stocks_a_daily_rebase_rewrote():
+    tool = _tool()
+    db, st = _sqlite_with_capture(tool)
+    assert _state(db, st) == "pending"
+    # A rebase stopped part way: rows before 07-15 are corrected, the ex-date pair still reads as pending.
+    db.execute("UPDATE canonical_market_daily SET adj_close = adj_close * 0.93, lineage_json = "
+               "json_set(lineage_json,'$.adjusted_rebase_repair',json('{\"run_id\":\"daily-1205\"}')) WHERE date < '2026-07-15'")
+    assert _state(db, st) == "rebased"
+    assert db.execute(st["preview"][0]).fetchone()[-2] == "daily-1205"
+    assert db.execute(st["apply"][0].split("\n", 1)[1]).rowcount == 0
+    allowed = tool.d1_statements(tool.plan_rights_adjustment(*_prices([92.0, 93.0, 92.5, 93.5, 79.6, 80.0]),
+                                 tool.subscription_events(pd.DataFrame([_announcement()]))), allow_rebase_runs=("daily-1205",))
+    assert _state(db, allowed) == "pending"
+
+
+def test_d1_rows_before_a_table_starts_are_no_rows_not_mismatch():
+    tool = _tool()
+    db, st = _sqlite_with_capture(tool)
+    db.execute("DELETE FROM canonical_market_daily WHERE date < ?", (EX,))
+    assert _state(db, st) == "no_rows"
+    assert db.execute(st["apply"][0].split("\n", 1)[1]).rowcount == 0
+
+
+def test_select_pending_keeps_only_pending_statements():
+    tool = _tool()
+    st = {"keys": [{"tbl": "t", "symbol": "1", "ex_date": "d1"}, {"tbl": "t", "symbol": "2", "ex_date": "d2"}],
+          "apply": ["a1", "a2"], "rollback": ["r1", "r2"]}
+    rows = [{"tbl": "t", "symbol": "2", "ex_date": "d2", "state": "pending", "rows_before_ex": 7},
+            {"tbl": "t", "symbol": "1", "ex_date": "d1", "state": "no_rows", "rows_before_ex": 0}]
+    out = tool.select_pending(st, rows)
+    assert out["apply"] == ["a2"] and out["rollback"] == ["r2"]
+    assert out["counts"] == {"t": {"pending": 1, "pending_rows": 7, "no_rows": 1}}
+    with pytest.raises(ValueError, match="preview_rows_missing"):
+        tool.select_pending(st, rows[:1])
+
+
+def test_replay_from_production_start_dates(tmp_path):
+    tool = _tool()
+    root, ann = _capture(tmp_path, tool)
+    out = tmp_path / "out"
+    assert tool.main([str(root), "--announcements", str(ann), "--out", str(out), "--replay",
+                      "--replay-from", f"canonical_market_daily={EX}", "--stock-ids", str(_ids(tmp_path))]) == 0
+    replay = json.loads((out / "receipt.json").read_text())["replay"]
+    assert replay["preview_before"] == {"no_rows": 1, "pending": 1}
+    assert replay["apply_rows"] == 4 and replay["max_rel_diff_vs_corrected_capture"] < 1e-12
 
 
 def _ids(tmp_path):
@@ -189,3 +303,77 @@ def test_capture_hook_fails_closed_without_source():
     with pytest.raises(ValueError, match="rights_adjustment_source_empty"):
         tool.daily_price_rights_hook(Empty(), spec=spec, frames={"close": pd.DataFrame({"3149": [1.0]}, index=["2026-07-13"])},
                                      end_date=None, sealed=False)
+
+
+def _materialize(monkeypatch, tmp_path, dividend_announcement):
+    """The real daily materialize entry on a two-day FinLab session (daily_price lane only)."""
+    from types import SimpleNamespace
+    tool = _backfill_tool()
+    days = pd.to_datetime(["2026-09-28", "2026-09-29"])
+    source = pd.DataFrame({str(symbol): [100., 101.] for symbol in range(3000, 3100)}, index=days)
+    source["3001"] = [100., 92.]          # 現增 ex-date 09-29: ref (100 + 0.2 x 50) / 1.2 = 91.67
+
+    def get(key):
+        if key == "dividend_announcement":
+            return dividend_announcement()
+        return source.copy()
+    monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=get), login=lambda: None))
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda start: {})
+    monkeypatch.setattr(tool, "start_date_for_years", lambda years: "2026-09-01")
+    from test_training_session_calendar import calendar_fixture
+    calendar, _ = calendar_fixture()
+
+    def official(url, **kwargs):
+        if "type=MS" in url:
+            from urllib.parse import urlparse, parse_qs
+            day = parse_qs(urlparse(url).query)["date"][0]
+            return {"stat": "OK", "date": day, "tables": [{"fields": ["類型", "整體市場", "股票"],
+                                                         "data": [["上漲", "90", "60"], ["下跌", "90", "40"]]}]}
+        market = "TWSE" if "twse.com" in url else "TPEX"
+        return json.loads(calendar.data[f"capture/raw/daily_price_full_vintage/official_calendar/{market}-2026-09.json"])
+    monkeypatch.setattr(tool, "official_json_get", official)
+    from services import training_us_capture
+    monkeypatch.setattr(training_us_capture, "write_us_quote_capture", lambda **kw: None)
+    monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
+    result = tool.materialize_specs(years=4, run_dir=tmp_path, lanes=["daily_price"],
+                                    source_start_date="2026-09-29", source_end_date="2026-09-29")
+    return tool, result
+
+
+def test_materialize_entry_writes_corrected_adj_to_the_vintage(monkeypatch, tmp_path):
+    _tool_, _ = _materialize(monkeypatch, tmp_path, lambda: pd.DataFrame(
+        [_announcement(symbol="3001", ratio=0.2, price=50.0, ex="2026-09-29")]))
+    m = (100 + 0.2 * 50) / 1.2 / 100
+    vintage = tmp_path / "raw/daily_price_full_vintage"
+    manifest = json.loads((vintage / "manifest.json").read_text())
+    assert manifest["rights_adjustment"]["applied"] == 1
+    for name in ("adj_close", "adj_open"):
+        full = pd.read_parquet(vintage / f"{name}.parquet")
+        assert full["3001"].tolist() == pytest.approx([100. * m, 92.])
+        assert full["3002"].tolist() == [100., 101.]
+    assert pd.read_parquet(vintage / "close.parquet")["3001"].tolist() == [100., 92.]   # raw prices untouched
+    assert (vintage / "rights_adjustment_plan.csv").exists()
+
+
+def test_materialize_entry_withholds_only_adj_fields_when_the_source_fails(monkeypatch, tmp_path):
+    def broken():
+        raise ConnectionError("dividend_announcement timed out")
+    tool, (_summaries, _diffs, reports, _blockers) = _materialize(monkeypatch, tmp_path, broken)
+    lane = tmp_path / "raw/daily_price"
+    by_field = {r["field"]: r for r in reports if r.get("lane") == "daily_price"}
+    for field in ("adj_close", "adj_open"):
+        assert not (lane / f"{field}.parquet").exists()
+        assert by_field[field]["status"] == "failed"
+        assert "rights_adjustment_unavailable" in json.dumps(by_field[field], ensure_ascii=False, default=str)
+    assert (lane / "close.parquet").exists() and by_field["close"]["status"] != "failed"
+    assert not (tmp_path / "raw/daily_price_full_vintage/manifest.json").exists()   # no half-corrected capture
+
+
+def test_sealed_raw_source_cannot_apply_canonical_d1(monkeypatch):
+    tool = _backfill_tool()
+    monkeypatch.setattr(sys, "argv", ["finlab_v4_remote_backfill.py", "--years", "3", "--run-id", "t",
+                                      "--sealed-raw-root", "/tmp/sealed", "--apply-canonical-d1"])
+    monkeypatch.setattr(tool, "materialize_specs", lambda **kwargs: pytest.fail("must exit before fetching"))
+    with pytest.raises(SystemExit, match="cannot be combined with --apply-canonical-d1"):
+        tool.main()

@@ -69,3 +69,14 @@ def test_other_digest_matches_runbook_formula():
     count, digest, keys = tool.other_digest(tool.classify(tool.returns(wide, wide)))
     assert keys == [f"2208:{DATES[7]}", f"9105:{DATES[6]}"]
     assert (count, digest) == (2, hashlib.sha256(",".join(keys).encode()).hexdigest()[:12])
+
+
+def test_applied_rights_ex_dates_are_their_own_kind(tmp_path):
+    tool = _tool()
+    wide = _wide({"6225": _path((6, 0.6)), "2208": _path((7, -0.15))})
+    (tmp_path / "rights_adjustment_plan.csv").write_text(
+        f"symbol,ex_date,status\n6225,{DATES[6]},applied\n2208,{DATES[7]},exchange_reference_mismatch\n")
+    bad = tool.classify(tool.returns(wide, wide), tool.rights_ex_dates(tmp_path))
+    kinds = {(r["symbol"], r["date"]): r["kind"] for r in bad.iter_rows(named=True)}
+    assert kinds == {("6225", DATES[6]): "rights_ex_date", ("2208", DATES[7]): "other"}
+    assert tool.rights_ex_dates(tmp_path / "missing") == set()

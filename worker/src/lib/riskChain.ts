@@ -4,7 +4,8 @@
  * Runs all 7 Level-2 portfolio checkers in parallel (no early-return) and
  * merges via strict semantics:
  *   halt              = OR across layers
- *   maxPositionPct    = MIN across layers (strictest wins)
+ *   maxPositionPct    = MIN across layers (diagnostic gauge; no sizing consumer since merge A)
+ *   targetExposurePct = E: market level target x strictest P1/P5/P6 scale (mergeTotalExposure)
  *   buyConfThreshold  = MAX across layers (most conservative threshold)
  *   sellConfThreshold = MAX
  *   momentumZone      = last-set zone (P6 only sets this)
@@ -38,10 +39,68 @@ import { getRiskConfig } from './riskConfig'
 import { resolveCanonicalMarketRisk } from './marketRiskRuntime'
 import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionNow } from './paperExecutionScope'
+import { isTwIntradayTradingMinute } from './twMarketSession'
 
 export interface AggregatedPortfolioState extends CircuitBreakerState {
   triggeredLayers: string[]
   haltReasons: string[]
+}
+
+/** Account layers whose sizing scale reaches the total exposure E (merge A, Wei 11/30). P3/P4 are the market
+ * weakness the level target already carries; P2/P8/S1 only halt or move thresholds. P7 stays out of E until
+ * it is replayed (Wei 11/30: "先拿掉 P7，重播後再加"); it shrinks new buys only (NEW_BUY_SCALE_LAYERS). */
+export const EXPOSURE_SCALE_LAYERS = ['P1', 'P5', 'P6'] as const
+export const EXPOSURE_OWNER = 'risk_chain_merge_a_v2'
+/** Layers that shrink only the single-name cap of new buys (the entry sizing and the rotation gate), never E,
+ * the L4 plan's name_cap or a de-risk target. P7 keeps its pre-merge-A strength: the cap times layer7ScaleRatio. */
+export const NEW_BUY_SCALE_LAYERS = ['P7'] as const
+
+/** The strictest new-buy scale on the circuit gauge. A halting layer is not read: halt already closes new buys. */
+export function mergeNewBuyNameScale(layers: Array<[string, CircuitBreakerState | null]>, gaugeBaseline: number): number {
+  if (!Number.isFinite(gaugeBaseline) || gaugeBaseline <= 0) throw new Error('risk_exposure_gauge_baseline_invalid')
+  let scale = 1
+  for (const [id, r] of layers) {
+    if (!r || r.halt || !(NEW_BUY_SCALE_LAYERS as readonly string[]).includes(id)) continue
+    const ratio = Number(r.maxPositionPct) / gaugeBaseline
+    if (!Number.isFinite(ratio) || ratio < 0) throw new Error(`risk_new_buy_scale_invalid:${id}`)
+    scale = Math.min(scale, ratio)
+  }
+  return scale
+}
+
+/**
+ * The one total-exposure merge rule. Each non-halting account layer reports its maxPositionPct on the circuit
+ * gauge (circuit.maxPositionPct = scale 1); the strictest ratio scales the market level target. A halting
+ * layer stops new buys through `halt`. It reaches E only when it states the scale it implies
+ * (`haltExposureScale`: the P1 drawdown halt is the floor of its own scale, so a deeper drawdown never raises E);
+ * a fail-closed halt states none and stays out, so missing data never turns into "sell everything".
+ */
+export function mergeTotalExposure(
+  marketTarget: number | null | undefined,
+  layers: Array<[string, CircuitBreakerState | null]>,
+  gaugeBaseline: number,
+): { exposure: number | null; scale: number; inputs: Record<string, number> } {
+  if (!Number.isFinite(gaugeBaseline) || gaugeBaseline <= 0) throw new Error('risk_exposure_gauge_baseline_invalid')
+  const inputs: Record<string, number> = {}
+  let scale = 1
+  for (const [id, r] of layers) {
+    if (!r || !(EXPOSURE_SCALE_LAYERS as readonly string[]).includes(id)) continue
+    if (r.halt && r.haltExposureScale === undefined) continue
+    const ratio = r.halt ? Number(r.haltExposureScale) : Number(r.maxPositionPct) / gaugeBaseline
+    if (!Number.isFinite(ratio) || ratio < 0) throw new Error(`risk_exposure_scale_invalid:${id}`)
+    inputs[id] = Math.min(1, ratio)
+    scale = Math.min(scale, inputs[id])
+  }
+  return { exposure: marketTarget == null ? null : marketTarget * scale, scale, inputs }
+}
+
+/** Account-layer inputs in session stop at today's 09:00 open (sells: UTC created_at; snapshots: TW date);
+ * outside the session they run up to now (evening plan capture sees the day's sells). */
+export function accountRiskCutoff(nowMs: number): { sellsBefore: string | null; snapshotsBefore: string | null } {
+  if (!isTwIntradayTradingMinute(new Date(nowMs))) return { sellsBefore: null, snapshotsBefore: null }
+  const today = new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10)
+  return { sellsBefore: new Date(`${today}T09:00:00+08:00`).toISOString().replace('T', ' ').slice(0, 19),
+    snapshotsBefore: today }
 }
 
 export interface PortfolioRiskDatabases {
@@ -68,6 +127,9 @@ export async function runPortfolioChecks(
     market: databases.market,
   }, kv, riskCfg)
   const sessions=[new Date(paperExecutionNow()+8*3600000).toISOString().slice(0,10)]
+  // Wei 11/30 "帳戶層只在盤前定 E": in session the account layers read only what existed at today's open, so
+  // every poll that day gets the pre-open scale; an intraday stop-out reaches E at the next pre-open run.
+  const accountRiskAsOf = accountRiskCutoff(paperExecutionNow())
   if(cfg.circuit.lossGuard) {
     const count=cfg.circuit.lossGuard.lookbackSessions
     if(!Number.isSafeInteger(count) || count<1 || count>60) throw new Error('p5_window_policy_invalid')
@@ -77,10 +139,11 @@ export async function runPortfolioChecks(
   // Run 9 checks in parallel — none depend on each other's output.
   const [s1, p1, p2, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
-    checkP1Mdd(databases.paper, cfg, deps),
+    checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore),
     checkP2Accuracy(databases.learning, kv, cfg, deps),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
-    checkP5Losses(databases.paper, deps,cfg.circuit.lossGuard ? {policy:cfg.circuit.lossGuard,sessions} : undefined,cfg.circuit),
+    checkP5Losses(databases.paper, deps,cfg.circuit.lossGuard ? {policy:cfg.circuit.lossGuard,sessions} : undefined,cfg.circuit,
+      accountRiskAsOf.sellsBefore),
     checkP6Momentum(databases.market, deps, cfg.circuit),
     checkP7Streak(databases.learning, cfg, deps),
     checkP8DailyPnl(databases.paper, riskCfg, deps),
@@ -120,10 +183,13 @@ export async function runPortfolioChecks(
     if (r.reason && !r.halt) reasons.push(`[${id}] ${r.reason}`)
   }
 
+  const exposure = mergeTotalExposure(marketRisk.targetExposureCap, entries, d.maxPositionPct)
+  const newBuyNameScale = mergeNewBuyNameScale(entries, d.maxPositionPct)
+
   if (triggeredLayers.length > 0) {
     console.log(
       `[RiskChain] triggered ${triggeredLayers.join('+')} → ` +
-      `halt=${halt} posPct=${(minPosPct * 100).toFixed(1)}% ` +
+      `halt=${halt} posPct=${(minPosPct * 100).toFixed(1)}% E=${exposure.exposure ?? 'na'} ` +
       `buyConf=${maxBuyConf.toFixed(3)} sellConf=${maxSellConf.toFixed(3)}`
     )
   }
@@ -138,7 +204,13 @@ export async function runPortfolioChecks(
     triggeredLayers,
     ...(evidenceNotes.length ? { evidenceNotes } : {}),
     reason: halt ? haltReasons.join(' | ') : reasons.join(' | '),
-    targetExposurePct: marketRisk.targetExposureCap,
+    targetExposurePct: exposure.exposure,
+    marketTargetExposurePct: marketRisk.targetExposureCap,
+    accountExposureScale: exposure.scale,
+    exposureInputs: exposure.inputs,
+    exposureOwner: EXPOSURE_OWNER,
+    newBuyNameScale,
+    accountRiskAsOf,
     deRiskExistingPositions: marketRisk.deRiskExistingPositions,
     marketRiskLevel: marketRisk.level,
     marketRiskScore: marketRisk.score,

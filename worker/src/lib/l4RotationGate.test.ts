@@ -167,11 +167,11 @@ test('L4-FILL-WINDOW-EXTEND: a held replacement continues past the 30-minute rec
   // 3374's sale needs 301,000 of 2327: the 101,000 filled plus the 2,000-share remainder prepared at 101.
   const plan={...base,execution_review:review,sealed_execution:{schema_version:'l4-sealed-execution-v1',rotation_mode:'selected_ready_or_filled',expiry:'retain_until_next_seal',
     exit_rules:{'3374':{mode:'selected_ready_or_filled',reason:'synthetic_sealed_rotation',credits:[{symbol:'2327',credit_start:0,credit_end:301_000}]}}}}
-  const check=(clock:string,held=true)=>{f.ports.nowMs=at(clock)
+  const check=(clock:string,held=true,riskOverride:Record<string,unknown>={})=>{f.ports.nowMs=at(clock)
     return withPaperExecutionScope(f.ports,()=>checkL4RotationGate(f.env,{plan,symbol:'3374',reduceShares:30,nav:4e6,cfg:f.cfg,
       positions:[{symbol:'3374',shares:30,entry_date:'2026-10-15'},...held?[{symbol:'2327',shares:1000,entry_date:day}]:[]],
       prices:new Map([['3374',20],['2327',101]]),
-      risk:{halt:false,maxPositionPct:f.cfg.circuit.maxPositionPct,buyConfThreshold:.6,sellConfThreshold:.65,targetExposurePct:.8} as any})).then(r=>r.result)
+      risk:{halt:false,maxPositionPct:f.cfg.circuit.maxPositionPct,buyConfThreshold:.6,sellConfThreshold:.65,targetExposurePct:.8,...riskOverride} as any})).then(r=>r.result)
   }
   try {
     // (a) 10:00 is past 09:50 but before 13:20: the remainder is prepared, and its readiness is live now.
@@ -180,6 +180,17 @@ test('L4-FILL-WINDOW-EXTEND: a held replacement continues past the 30-minute rec
     assert.equal(late.evidence!['2327'].grossCredit,101_000)
     assert.equal(late.evidence!['2327'].preparedGross,2000*101)
     assert.ok(late.validUntilMs!>at('10:00') && late.validUntilMs!<=until,'readiness expires with the book, never after the continuation deadline')
+    // The single-name cap reaches the replacement buy (l4RotationGate nameCap): 0.25 x 4,000,000 leaves the 2,000-share
+    // remainder. A 0.075 cap leaves 300,000 - 101,000 held = 199,000, one board lot, so 3374's 301,000 credit is short.
+    // Both owners of that cap: risk_config maxSingleNamePct, and the new-buy P7 scale (Wei 11/30: P7 shrinks new buys only).
+    const p7=await check('10:00',true,{newBuyNameScale:.3})
+    assert.equal(p7.satisfied,false,JSON.stringify(p7))
+    assert.equal(p7.evidence!['2327'].preparedGross,1000*101)
+    f.kvs.set('trading:risk_config',JSON.stringify({...RISK_CONFIG_FIXTURE,position:{...RISK_CONFIG_FIXTURE.position,maxSingleNamePct:.075}}))
+    const capped=await check('10:00')
+    assert.equal(capped.satisfied,false,JSON.stringify(capped))
+    assert.equal(capped.evidence!['2327'].preparedGross,1000*101)
+    f.kvs.set('trading:risk_config',JSON.stringify(RISK_CONFIG_FIXTURE))
     // A second before the deadline the readiness ends at 13:20, not when the book ages out.
     const last=await check('13:19:59')
     assert.equal(last.satisfied,true,JSON.stringify(last))

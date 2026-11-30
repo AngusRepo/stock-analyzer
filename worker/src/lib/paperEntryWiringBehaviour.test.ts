@@ -13,7 +13,9 @@ import { runIntradayCheck } from './paperEntryTasks'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+// The allocator adapter plans from the frozen v1 source policy, then migrates it to v2.
+const V1_SOURCE_CONSTRAINTS={exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5}
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -33,6 +35,10 @@ type Options = {
   last?: number; recrossAt?: string
   held?: { symbol: string; shares: number; previousClose: number | null }
   marketLevel?: { level: 'red' | 'black'; score: number }
+  // P5: three losing stops booked on the signal date, before the account capture.
+  p5Stops?: boolean
+  // P7: five disjoint matured cohorts of the active ensemble, all wrong.
+  p7Streak?: boolean
 }
 
 async function nativeEntry(opts: Options = {}) {
@@ -118,12 +124,27 @@ async function nativeEntry(opts: Options = {}) {
   f.sqls.learning.exec('CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
   const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
   f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-  f.cfg.l4Distribution = { scope: 'private_research', constraints: { exposure_cap: .8, name_cap: .08, min_weight: .03, max_positions: 5 },
-    artifact: { schema_version: 'l4-distribution-v1', feature_schema: 'full-l3-30-all-available-signals-v3', model_checksum: 'c'.repeat(64), l3_identity: l3 } } as any
+  if (opts.p7Streak) for (const [date, end] of [['2026-08-03', '2026-08-07'], ['2026-08-10', '2026-08-14'], ['2026-08-17', '2026-08-21'],
+    ['2026-08-24', '2026-08-28'], ['2026-08-31', '2026-09-04']])
+    f.sqls.learning.prepare(`INSERT INTO predictions(stock_id,model_name,prediction_date,generated_at,verified_at,direction_correct,
+      verification_label_schema_version,verification_label_end_date,verification_label_known_date,forecast_data)
+      VALUES(1,'ensemble',?,'2026-08-01 00:00:00','2026-09-05 00:00:00',0,?,?,?,?)`).run(date,
+      'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4', end, end,
+      JSON.stringify({ ensemble_v2: { artifact_id: l3.artifact_id, cohort_id: l3.cohort_id, artifact_checksum: l3.payload_checksum,
+        base_artifact_set_checksum: l3.base_artifact_set_checksum, forecast_horizon_bars: 5 } }))
+  useV2PrivatePolicy(f.cfg,{ schema_version: 'l4-distribution-v1', feature_schema: 'full-l3-30-all-available-signals-v3', model_checksum: 'c'.repeat(64), l3_identity: l3 })
   f.kvs.set('trading:config', JSON.stringify(f.cfg))
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','fixture','TWSE'),(2,'0050','benchmark','TWSE')")
   for (const d of dates) f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(2,?,?)').run(d, d === dates.at(-1) ? 100 : 98)
   f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(1,?,20,20.5,19.5,20,20,1000000)').run(S)
+  if (opts.p5Stops) {
+    for (const t of ['02:00:00', '03:00:00', '04:00:00'])
+      f.sqls.paper.prepare("INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'9999','sell',1,20,20,?,?)")
+        .run(JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop' }), `${S} ${t}`)
+    // An account with order history has its previous-session close (P8 fails closed without it).
+    const cash = opts.cash ?? 1_000_000
+    f.sqls.paper.prepare('INSERT INTO paper_daily_snapshots(account_id,date,cash,positions_value,total_value,pnl,pnl_pct) VALUES(1,?,?,0,?,0,0)').run(S, cash, cash)
+  }
   const account = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, S))).result
   assert.equal(account.risk_limits.buys_halted, false)
   f.sqls.core.prepare(`INSERT INTO daily_recommendations(stock_id,symbol,name,date,rank,score,reason,signal,confidence,has_buy_signal,eligible_for_ml,eligible_for_pending_buy,alpha_allocation)
@@ -132,7 +153,7 @@ async function nativeEntry(opts: Options = {}) {
   const script = fileURLToPath(new URL('../../../ml-controller/tests/l4_native_chain_allocator.py', import.meta.url))
   const allocated = spawnSync(process.env.NAV_TEST_PYTHON!, ['-B', script], { input: JSON.stringify({ account, identity: l3,
     hmm_lineage: hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!)), reward_ledger: [],
-    constraints: { ...f.cfg.l4Distribution!.constraints, buy_cost: .001425, sell_cost: .004425, name_cap: .08 } }), encoding: 'utf8' })
+    constraints: { ...V1_SOURCE_CONSTRAINTS, buy_cost: .001425, sell_cost: .004425, name_cap: .08 } }), encoding: 'utf8' })
   assert.equal(allocated.status, 0, allocated.stderr)
   const parsed = JSON.parse(allocated.stdout.split('\n').find(line => line.startsWith('{"policy"'))!)
   f.cfg.l4Distribution = parsed.policy
@@ -427,6 +448,47 @@ test('OR15-L4 red: the plan sized under the red cap buys; no or15_market_risk_gu
     const [buy, ...rest] = x.buys()
     assert.ok(buy, JSON.stringify(marketEvents(x)))
     assert.equal(rest.length, 0)
+  } finally { x.f.close() }
+})
+
+// B2 (merge A): under RED and a P5 loss streak the entry consumer sizes the name off the fixed risk_config cap
+// (maxSingleNamePct), not the circuit gauge. The old gauge conversion capped this buy at 0.08 x 0.5 = 4% of NAV.
+test('B2 entry: RED + P5 keeps name_cap at maxSingleNamePct and targets above the old 4% gauge size', { skip }, async () => {
+  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p5Stops: true })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    assert.equal(account.risk_limits.name_cap, RISK_CONFIG_FIXTURE.position.maxSingleNamePct)
+    assert.equal(account.risk_limits.exposure_cap, RISK_CONFIG_FIXTURE.portfolio.redTargetExposure * .5)
+    x.at('09:25:00')
+    await x.run()
+    assert.ok(x.buys().length > 0, JSON.stringify(marketEvents(x)))
+    // The fixture book is one lot deep per level, so the fill is partial; the sizing is the allocator's target.
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    assert.match(detail, new RegExp(`max_pct_portfolio=${RISK_CONFIG_FIXTURE.position.maxSingleNamePct}(;|$)`))
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(target > .04 * account.nav, `target ${target} vs NAV ${account.nav}`)
+    assert.ok(target <= Math.min(.08, account.risk_limits.exposure_cap) * account.nav + 1e-6, `target ${target}`)
+  } finally { x.f.close() }
+})
+
+// Wei 11/30 "P7 維持現行做法（只影響新買）": P7 scales the new-buy name cap by layer7ScaleRatio (0.25 x 0.3); the
+// account context the plan and the de-risk owner read keeps E and name_cap without it.
+test('P7 entry: a fired P7 sizes the new buy at maxSingleNamePct x layer7ScaleRatio; the account E and name_cap do not move', { skip }, async () => {
+  const x = await nativeEntry({ p7Streak: true })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    assert.equal(account.risk_limits.name_cap, RISK_CONFIG_FIXTURE.position.maxSingleNamePct)
+    assert.equal(account.risk_limits.exposure_cap, RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure)
+    x.at('09:25:00')
+    await x.run()
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    assert.ok(allocator, JSON.stringify(marketEvents(x)))
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    const p7Cap = RISK_CONFIG_FIXTURE.position.maxSingleNamePct * x.f.cfg.circuit.layer7ScaleRatio
+    assert.match(detail, new RegExp(`max_pct_portfolio=${p7Cap}(;|$)`))
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(Math.abs(target - p7Cap * account.nav) < 1e-6, `target ${target} vs ${p7Cap} x NAV ${account.nav}`)
   } finally { x.f.close() }
 })
 

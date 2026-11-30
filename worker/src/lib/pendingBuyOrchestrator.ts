@@ -1100,7 +1100,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
         watch_points: [
           ...parseWatchPoints(rec.watch_points),
           ...(allocationPlanId ? [`l4_plan:${allocationPlanId}`] : []),
-          `portfolio_risk:owner=canonical_market_risk_runtime_v1;date=${cb.marketRiskDate ?? 'missing'};status=${cb.marketRiskStatus ?? 'blocked'};level=${cb.marketRiskLevel ?? 'unknown'};score=${cb.marketRiskScore ?? 'na'};max_position_pct=${cb.maxPositionPct};target_exposure=${cb.targetExposurePct ?? 'na'}`,
+          `portfolio_risk:owner=canonical_market_risk_runtime_v1;date=${cb.marketRiskDate ?? 'missing'};status=${cb.marketRiskStatus ?? 'blocked'};level=${cb.marketRiskLevel ?? 'unknown'};score=${cb.marketRiskScore ?? 'na'};max_position_pct=${cb.maxPositionPct};target_exposure=${cb.targetExposurePct ?? 'na'};market_target_exposure=${cb.marketTargetExposurePct ?? 'na'}`,
           ...([
             alphaWatchPoint(alphaContext),
             buildMarketStructureWatchPoint(alphaContext),
@@ -1148,6 +1148,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       market_risk_score: cb.marketRiskScore ?? null,
       market_risk_max_position_pct: cb.maxPositionPct,
       market_risk_target_exposure: cb.targetExposurePct ?? null,
+      market_risk_market_target_exposure: cb.marketTargetExposurePct ?? null,
       market_risk_reasons: cb.marketRiskReasons ?? [],
       market_risk_blockers: cb.marketRiskBlockers ?? [],
     })

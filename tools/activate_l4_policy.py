@@ -13,6 +13,10 @@
                   --opb-file (every v3 knob written out in the file; nothing defaulted here; the
                   policy identity is recomputed). Starts at the live step / appends / continues
                   like prepare-risk
+  prepare-allocation  link that removes the alphaFramework.allocation copies of the allocator knobs
+                  policy v2 owns (alphaStrength, riskAversion, turnoverPenalty, l2Penalty and their
+                  snake_case aliases; NEW-H1f). Only trading:config is written; the Worker must no
+                  longer default these keys first. Starts / appends / continues like prepare-opb
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
@@ -207,10 +211,13 @@ def pinned_before_write(expected, current=None):
         raise RuntimeError('runtime_configuration_not_pinned_before_write')
 
 
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-allocation')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'grant',
-                                            'activate'))
+    parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb',
+                                            'prepare-allocation', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -230,8 +237,8 @@ def main():
     parser.add_argument('--step', type=int, help='with --continue-from: the activated step k (1..n)')
     args = parser.parse_args()
     if ((args.continue_from is None) != (args.step is None)
-            or args.continue_from and args.command not in ('prepare-change', 'prepare-risk', 'prepare-opb')):
-        raise SystemExit('--continue-from and --step go together, with prepare-change / prepare-risk / prepare-opb only')
+            or args.continue_from and args.command not in LINK_COMMANDS):
+        raise SystemExit('--continue-from and --step go together, with ' + ' / '.join(LINK_COMMANDS) + ' only')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
     out = args.out.resolve()
@@ -254,7 +261,7 @@ def main():
         os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
         headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout))
 
-    if args.command in ('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb') and (not args.engineering_receipt or not args.source_reference):
+    if args.command in ('prepare', *LINK_COMMANDS) and (not args.engineering_receipt or not args.source_reference):
         raise SystemExit(args.command + ' needs --engineering-receipt and --source-reference')
     if args.command == 'prepare':
         if not args.cost_objective:
@@ -304,11 +311,11 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-opb') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-allocation') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
-        previous = chain[-1] if args.command in ('prepare-change', 'prepare-risk', 'prepare-opb') else None
+        previous = chain[-1] if args.command in LINK_COMMANDS else None
     if args.command == 'prepare-risk':
         from services.l4_release_packet import prepare_policy_risk_packet
         fields = {}
@@ -360,6 +367,29 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'opb_schema_version': opb['schema_version'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-allocation':
+        from services.l4_release_packet import prepare_policy_allocation_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_allocation_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_allocation_keys': packet['activation']['removed_allocation_keys'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
     if args.command == 'prepare-change':

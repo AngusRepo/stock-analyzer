@@ -1226,7 +1226,7 @@ async function runPostExitDiscipline(
         exitAction: stage,
         accountId: paperAccountId(),
       },
-      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions ?? 5 },
+      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions },
     )
     console.log(
       `[${logPrefix}] post-exit ${symbol}: category=${outcome.category} cooldown=${outcome.cooldown_days}d freeze=${outcome.freeze_applied} rerank=${outcome.rerank_queued} (${outcome.reason ?? ''})`,
@@ -1455,6 +1455,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
       eodDeRiskPlan = buildPortfolioDeRiskPlan({
         totalPortfolio,
         targetExposure: cb.targetExposurePct,
+        minTradeValue: cfg.position.minPositionValue,
         holdings: exitPositions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),
@@ -1912,6 +1913,7 @@ export async function pollIntradayStopLoss(
       intradayDeRiskPlan = buildPortfolioDeRiskPlan({
         totalPortfolio,
         targetExposure: effectivePortfolioRisk.targetExposurePct,
+        minTradeValue: cfg.position.minPositionValue,
         holdings: positions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),

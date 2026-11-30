@@ -31,7 +31,7 @@ import type { PendingBuyExecutionEvent, PendingBuyTerminalExecutionStatus } from
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { mergeIntradayPortfolioRisk, readP9IntradayHalt, checkP9IntradayDrawdown } from './intradayPortfolioRisk'
 import { checkP8DailyPnl } from './riskChecks/p8DailyPnl'
-import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
+import { riskNameCap } from './riskPositionSizing'
 import { acquirePaperBuyIntent, completePaperBuyIntent, l4BuySettlementStatements } from './paperOrderIntent'
 import { L4_ENTRY_CONTINUATION_UNTIL_NOTE, l4ContinuationUntilMs, readL4EntryContinuation, recordL4EntryCappedCompletion, validateEntryAuthorization, type L4EntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
 import { evaluatePreTradeExecution, type PreTradeMomentumContext, type PreTradeOhlcvTradePlan } from './preTradeExecutionPolicy'
@@ -549,8 +549,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })
     if(dailyPlanOwner(env) && !latest)return holdingPoll
     if (!dailyPlanOwner(env) && latest && latest.signal_date===signalDate) {
-      const nameCap=resolveCircuitAdjustedSingleNameCap({configuredSingleNameCap:configuredMaxSingleNamePct,
-        circuitBaselinePositionPct:cfg.circuit.maxPositionPct,circuitEffectivePositionPct:baseCb.maxPositionPct})
+      const nameCap=riskNameCap(configuredMaxSingleNamePct,baseCb.halt)
       if (latest.constraints.exposure_cap>(baseCb.targetExposurePct ?? 0)+1e-8 || latest.constraints.name_cap>nameCap+1e-8) {
         await requestL4Replan(env,latest.plan_id,[],'account_risk_changed')
         return holdingPoll
@@ -579,11 +578,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       effectiveSell: baseCb.sellConfThreshold,
     }),
   )
-  const effectiveMaxPositionPct = resolveCircuitAdjustedSingleNameCap({
-    configuredSingleNameCap: configuredMaxSingleNamePct,
-    circuitBaselinePositionPct: cfg.circuit.maxPositionPct,
-    circuitEffectivePositionPct: cb.maxPositionPct,
-  })
+  // New-buy sizing: P7 shrinks it here only (cb.newBuyNameScale); E and the plan's name_cap stay without P7.
+  const effectiveMaxPositionPct = riskNameCap(configuredMaxSingleNamePct, cb.halt, cb.newBuyNameScale ?? 1)
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_holding_poll')
   }
@@ -938,7 +934,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const currentPositionCount = (positions ?? []).length
 
-  const maxPos = cfg.position.maxPositions ?? 5
+  const maxPos = cfg.position.maxPositions
 
   const marketRisk: { risk_level: string; change_rate?: number | null; risk_reasons?: string[]; [key: string]: unknown } = {
     risk_level: cb.marketRiskLevel ?? 'unknown',

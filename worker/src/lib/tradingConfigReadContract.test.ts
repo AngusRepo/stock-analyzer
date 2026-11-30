@@ -38,6 +38,14 @@ async function run(): Promise<void> {
   }
 
   {
+    // NEW-H1f: trading:config owns maxPositions; a document without it fails closed instead of taking 5.
+    invalidateConfigCache()
+    const kv = new FakeKV()
+    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.51 } }))
+    await assert.rejects(() => getTradingConfig(kv as unknown as KVNamespace), /position\.maxPositions must be a positive integer/)
+  }
+
+  {
     invalidateConfigCache()
     const kv = new FakeKV()
     kv.failRead = true
@@ -51,10 +59,10 @@ async function run(): Promise<void> {
   {
     invalidateConfigCache()
     const kv = new FakeKV()
-    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.51 } }))
+    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.51 }, position: { maxPositions: 5 } }))
     const cfg = await getTradingConfig(kv as unknown as KVNamespace)
     assert.equal(cfg.signal.buySignalScore, 0.51)
-    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.61 } }))
+    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.61 }, position: { maxPositions: 5 } }))
     assert.equal((await getTradingConfig(kv as unknown as KVNamespace)).signal.buySignalScore, 0.51)
     assert.equal((await getTradingConfig(kv as unknown as KVNamespace, { bypassCache: true })).signal.buySignalScore, 0.61)
     kv.failRead = true
@@ -73,7 +81,7 @@ async function run(): Promise<void> {
     await assert.rejects(
       () => setTradingConfig(
         kv as unknown as KVNamespace,
-        buildChampionTradingConfig({ signal: { buySignalScore: 0.61 } }),
+        buildChampionTradingConfig({ signal: { buySignalScore: 0.61 }, position: { maxPositions: 5 } }),
         { source: 'contract_test' },
       ),
       /snapshot failed; main config write blocked/,
@@ -86,12 +94,12 @@ async function run(): Promise<void> {
     // prev_hash and the no-op check use the value in KV, not a cold or stale cache.
     invalidateConfigCache()
     const kv = new FakeKV()
-    const before = buildChampionTradingConfig({ signal: { buySignalScore: 0.61 } })
+    const before = buildChampionTradingConfig({ signal: { buySignalScore: 0.61 }, position: { maxPositions: 5 } })
     kv.store.set('trading:config', JSON.stringify(before))
     const same = await setTradingConfig(kv as unknown as KVNamespace, before, { source: 'contract_test' })
     assert.equal(same.skipped, true, 'rewriting the stored value must be a no-op snapshot')
     invalidateConfigCache()
-    const next = buildChampionTradingConfig({ signal: { buySignalScore: 0.62 } })
+    const next = buildChampionTradingConfig({ signal: { buySignalScore: 0.62 }, position: { maxPositions: 5 } })
     const written = await setTradingConfig(kv as unknown as KVNamespace, next, { source: 'contract_test' })
     const snapshot = JSON.parse(kv.store.get(written.snapshotId!)!)
     assert.equal(typeof snapshot.meta.prev_hash, 'string', 'snapshot must hash the stored predecessor')

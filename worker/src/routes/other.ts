@@ -3385,6 +3385,15 @@ export async function buildDailyPipelineSummaries(
        AND symbol IN (SELECT value FROM json_each(?))
   `).bind(date, seedSymbols?.symbols ?? '[]').first<any>().catch(() => null)
   }
+  // A failed matrix read must not pass for "no canonical matrix": record which read failed so the
+  // summary says read_failed (and the log names the error) instead of silently falling back.
+  const matrixReadErrors: string[] = []
+  const noteMatrixReadError = (read: string, error: unknown): null => {
+    const message = error instanceof Error ? error.message : String(error)
+    matrixReadErrors.push(`${read}: ${message.slice(0, 200)}`)
+    console.warn(`[daily-pipeline-summary] ${read} read failed:`, message)
+    return null
+  }
   // Learning-db reads start here (in flight together with the ops/core reads below). Named so the
   // matrix/labeler contract tests can extract the exact SQL.
   // Cells carry their run header's signal_date; keying on it uses the matrix
@@ -3408,7 +3417,7 @@ export async function buildDailyPipelineSummaries(
     runId,
     runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).all<any>().catch(() => ({ results: [] as any[] }))
+  ).all<any>().catch((error: unknown) => { noteMatrixReadError('raw_matrix_rows', error); return null })
   const referenceCountRead = learningDb.prepare(`
     SELECT COUNT(*) AS candidate_count
       FROM selection_reference_snapshots_v1
@@ -3424,7 +3433,7 @@ export async function buildDailyPipelineSummaries(
   `).bind(
     runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('reference_count', error))
   const matrixRunRead = learningDb.prepare(`
     SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -3434,12 +3443,12 @@ export async function buildDailyPipelineSummaries(
   `).bind(
     runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('matrix_run', error))
   const [
     { results: stageRows },
     signalCounts,
     reasonRows,
-    { results: rawMatrixRows },
+    rawMatrixRead,
     referenceCount,
     matrixRun,
     [routerStage, finalStage],
@@ -3506,8 +3515,9 @@ export async function buildDailyPipelineSummaries(
     }
     return out
   }
+  const rawMatrixRows = rawMatrixRead?.results ?? []
   const rawStrategySymbols = new Map<string, Set<string>>()
-  for (const row of rawMatrixRows ?? []) {
+  for (const row of rawMatrixRows) {
     const symbol = String(row.symbol ?? '').trim()
     const strategyId = String(row.strategy_id ?? '').trim()
     if (!symbol || !strategyId) continue
@@ -3517,7 +3527,8 @@ export async function buildDailyPipelineSummaries(
   }
   const routerStrategySymbols = setsFromStrategyRows(routerRows ?? [])
   const finalStrategySymbols = setsFromStrategyRows(finalRows ?? [])
-  const hasCanonicalRawMatrix = matrixRun?.status === 'ready'
+  const hasCanonicalRawMatrix = rawMatrixRead != null
+    && matrixRun?.status === 'ready'
     && Number(matrixRun.reference_candidate_count ?? -1) === Number(referenceCount?.candidate_count ?? -2)
     && Number(matrixRun.expected_cell_count ?? -1) === Number(matrixRun.persisted_cell_count ?? -2)
   const strategySymbols = hasCanonicalRawMatrix ? rawStrategySymbols : routerStrategySymbols
@@ -3618,7 +3629,8 @@ export async function buildDailyPipelineSummaries(
       source_of_truth: hasCanonicalRawMatrix
         ? 'strategy_label_matrix_v4 + selection_reference_snapshots_v1'
         : 'legacy_fallback:screener_funnel_items.l1_candidate_seed_after_overlay',
-      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : 'legacy_fallback',
+      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : matrixReadErrors.length ? 'read_failed' : 'legacy_fallback',
+      raw_matrix_read_errors: matrixReadErrors,
       raw_matrix_coverage: matrixRun ? {
         status: matrixRun.status,
         reference_candidates: Number(matrixRun.reference_candidate_count ?? 0),
@@ -3712,6 +3724,7 @@ function compactDailyPipelineStrategySummary(summary: Record<string, any> | null
     source_of_truth: summary.source_of_truth,
     raw_matrix_status: summary.raw_matrix_status,
     raw_matrix_coverage: summary.raw_matrix_coverage,
+    raw_matrix_read_errors: summary.raw_matrix_read_errors ?? [],
     run_id: summary.run_id,
     candidate_count: summary.candidate_count,
     active_strategy_count: summary.active_strategy_count,

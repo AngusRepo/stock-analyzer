@@ -3340,3 +3340,94 @@ def build_market_domain_insert_statements(
         [],
         required_columns=["knowledge_time", "observation_run_id", "payload_checksum"],
     )
+
+
+ADJUSTED_REBASE_TOLERANCE = 1e-9
+ADJUSTED_VINTAGE_FIELDS = ("adj_close", "adj_open", "open", "high", "low", "close")
+
+
+def load_adjusted_price_vintage(artifact_root: Path, *, end_date: str | None) -> pl.DataFrame:
+    """The run's single adjusted-price capture; empty when the run sealed none."""
+    root = Path(artifact_root) / "raw" / "daily_price_full_vintage"
+    if not (root / "manifest.json").exists():
+        return pl.DataFrame()
+    return _join_wide_fields(root, ADJUSTED_VINTAGE_FIELDS, start_date=None, end_date=end_date)
+
+
+def adjusted_vintage_rows(vintage: pl.DataFrame) -> pl.DataFrame:
+    """Vintage rows with all four adjusted prices. The capture has no adjusted
+    high/low; one day's OHLC share one factor, so they take adj_close/close."""
+    if vintage.is_empty():
+        return pl.DataFrame({"stock_id": [], "date": [], "adj_open": [], "adj_high": [], "adj_low": [], "adj_close": []})
+    return (
+        vintage
+        .filter(pl.col("adj_close").is_not_null() & pl.col("adj_open").is_not_null()
+                & (pl.col("close") > 0) & pl.col("high").is_not_null() & pl.col("low").is_not_null())
+        .with_columns((pl.col("adj_close") / pl.col("close")).alias("_factor"))
+        .with_columns((pl.col("high") * pl.col("_factor")).alias("adj_high"),
+                      (pl.col("low") * pl.col("_factor")).alias("adj_low"))
+        .select("stock_id", "date", "adj_open", "adj_high", "adj_low", "adj_close")
+    )
+
+
+def build_adjusted_rebase_repair(
+    vintage: pl.DataFrame,
+    anchor_rows: list[dict[str, Any]],
+    *,
+    run_id: str,
+    source: str = "finlab.price",
+    canonical_before: str | None = None,
+) -> dict[str, Any]:
+    """Rewrite the stored adjusted prices of every stock whose anchor disagrees with this capture.
+
+    FinLab adjusts backward from a fixed series start, so any retroactive vendor
+    correction moves the stored rows on the old basis. A disagreeing anchor
+    therefore means the stored history is on a stale basis. Each stock's rows in
+    the capture are rewritten from it (no pure-ratio assumption; rows older than
+    the capture are out of reach); as_of_date is left untouched. Rows on or after
+    canonical_before are left to the run's own upsert window. Rows are ordered by
+    date per stock, so a stock's latest anchor row is its last canonical write.
+    """
+    rows = adjusted_vintage_rows(vintage)
+    anchor_dates = sorted({str(r["date"]) for r in anchor_rows})
+    by_key = {(r["stock_id"], r["date"]): r["adj_close"]
+              for r in rows.filter(pl.col("date").is_in(anchor_dates)).select("stock_id", "date", "adj_close").iter_rows(named=True)}
+    moved: dict[str, tuple[str, float | None]] = {}
+    unmatched = 0
+    for row in anchor_rows:
+        current = by_key.get((str(row["stock_id"]), str(row["date"])))
+        stored = row.get("adj_close")
+        if current is None or stored is None:
+            unmatched += 1
+            continue
+        stored = float(stored)
+        # A zero, negative or non-finite stored price is no basis to compare with: rewrite it from the capture.
+        ratio = float(current) / stored if math.isfinite(stored) and stored > 0 else None
+        if ratio is None or not math.isfinite(ratio) or abs(ratio - 1.0) > ADJUSTED_REBASE_TOLERANCE:
+            # Several anchor dates per stock: keep the latest disagreeing one's factor.
+            stock_id = str(row["stock_id"])
+            k = ratio if ratio is not None and math.isfinite(ratio) else None
+            if stock_id not in moved or str(row["date"]) > moved[stock_id][0]:
+                moved[stock_id] = (str(row["date"]), k)
+    rebased = [{"stock_id": stock_id, "k": k} for stock_id, (_date, k) in moved.items()]
+    symbols = sorted(moved)
+    repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
+    canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
+    lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase",
+                     "anchor_first": anchor_dates[0] if anchor_dates else None,
+                     "anchor_last": anchor_dates[-1] if anchor_dates else None, "anchor_count": len(anchor_dates)})
+    statements = [(
+        "UPDATE canonical_market_daily SET adj_open=?, adj_high=?, adj_low=?, adj_close=?, "
+        "lineage_json=json_set(COALESCE(lineage_json,'{}'),'$.adjusted_rebase_repair',json(?)) "
+        "WHERE stock_id=? AND date=? AND source=?",
+        [r["adj_open"], r["adj_high"], r["adj_low"], r["adj_close"], lineage, r["stock_id"], r["date"], source],
+    ) for r in canonical_rows.iter_rows(named=True)]
+    return {
+        "anchor_dates": anchor_dates,
+        "capture_start": rows.get_column("date").min() if rows.height else None,
+        "checked": len(anchor_rows) - unmatched,
+        "unmatched": unmatched,
+        "rebased": sorted(rebased, key=lambda r: r["stock_id"]),
+        "statements": statements,
+        "repair_rows": repair_rows,
+    }

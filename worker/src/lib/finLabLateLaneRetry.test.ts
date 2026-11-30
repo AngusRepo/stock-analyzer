@@ -558,3 +558,51 @@ test('FinLab PR1 counter: a non-transient error keeps the old path', async (t) =
   assert.match(await f.watchdogAt('22:20'), /^skipped: no pending FinLab trigger/)
   assert.equal(f.dispatches.length, 0)
 })
+
+// FINLAB-CAL-RETRY-1130: the Modal head once its official fetch exhausted the in-process retries (30 s, 90 s).
+const OFFICIAL_FETCH_FAILED = 'ConnectionError: official_fetch_failed:training_calendar_TWSE_2026-11:attempts=3'
+
+test('FINLAB-CAL-RETRY-1130: an exhausted official fetch gets the one transient full capture; a month mismatch does not', async (t) => {
+  const f = fixture(t)
+  f.setLog('finlab-v4-backfill', { status: 'error', timestamp: new Date(at('21:47')).toISOString(),
+    summary: `${OFFICIAL_FETCH_FAILED} dispatch_attempt=1 function_call_id=fc-1`, error: OFFICIAL_FETCH_FAILED })
+  assert.match(await f.watchdogAt('21:50'), /^skipped: FinLab transient failure age=180s below watchdog threshold/)
+  assert.match(await f.watchdogAt('22:00'), /^triggered finlab-v4-backfill/)
+  assert.equal(f.dispatches.length, 1)
+  assert.equal(f.dispatches[0].dispatch_attempt, 2)
+  assert.equal(f.dispatches[0].reuse_successful_artifacts, false)
+  assert.match(f.log('evening-chain').summary, /^FinLab watchdog retriggered transient failure run_id=.* dispatch_attempt=2/)
+
+  // 11/30 as it was reported: the misleading month-mismatch head is a data error, never resent.
+  const g = fixture(t)
+  g.setLog('finlab-v4-backfill', { status: 'error', timestamp: new Date(at('21:47')).toISOString(),
+    summary: 'ValueError: training_calendar_response_month_mismatch dispatch_attempt=1 function_call_id=fc-1' })
+  assert.match(await g.watchdogAt('22:00'), /^skipped: no pending FinLab trigger/)
+  assert.equal(g.dispatches.length, 0)
+})
+
+// NEW-1030-21: a rescue resend the controller refuses used to write evening-chain `triggered ... awaiting callback`;
+// the next watchdog run read a plain error and returned "no pending FinLab trigger", so nothing owned the chain.
+for (const [name, entry] of [
+  ['pending dispatch', { status: 'triggered', summary: `triggered finlab-v4-backfill run_id=${runId} function_call_id=fc-1 dispatch_attempt=1 callback expected` }],
+  ['partial failure', { status: 'error', summary: `FinLab V4 backfill run_id=${runId} status=partial_failed source_key_blockers=1 dispatch_attempt=1 function_call_id=fc-1` }],
+] as const) {
+  test(`NEW-1030-21: a refused ${name} rescue resend closes the chain instead of leaving it triggered`, async (t) => {
+    const f = fixture(t)
+    f.controller.appError = true
+    f.setLog('finlab-v4-backfill', { ...entry, timestamp: new Date(at('21:45')).toISOString() })
+    f.setLog('evening-chain', { status: 'triggered', timestamp: new Date(at('21:45')).toISOString(),
+      summary: 'triggered evening-chain: awaiting FinLab canonical callback' })
+    assert.match(await f.watchdogAt('22:10'), /^failed \(422\)/)
+    assert.equal(f.dispatches.length, 1)
+    assert.equal(f.log('evening-chain').status, 'error')
+    assert.match(f.log('evening-chain').summary,
+      new RegExp(`^failed: FinLab watchdog ${name} resend failed run_id=${runId} dispatch_attempt=2; failed \\(422\\)`))
+    assert.equal(f.log('update').status, 'blocked')
+    assert.equal(f.syslogs.filter((entry) => entry.meta?.reason === 'rescue_resend_failed').length, 1)
+    // Closed, and bounded: nothing is resent after the refusal.
+    assert.match(await f.watchdogAt('22:30'), /^skipped: no pending FinLab trigger/)
+    assert.equal(f.dispatches.length, 1)
+    assert.equal(f.log('evening-chain').status, 'error')
+  })
+}

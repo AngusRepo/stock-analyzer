@@ -2800,7 +2800,7 @@ async function finLabCanonicalCutoffTerminal(
  */
 async function logFinLabLateLaneFailureOnce(
   env: Bindings, twDate: string, kind: 'cutoff' | 'resend_failed', summary: string, runId: string,
-  source: 'late_lane' | 'transient' = 'late_lane',
+  source: 'late_lane' | 'transient' | 'rescue' = 'late_lane',
 ): Promise<void> {
   let dedupError: string | null = null
   try {
@@ -3407,9 +3407,12 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
       run_id: runId,
       run_date: twDate,
     })
-    if ((lateLane || transientFailure) && status === 'error') {
+    const resendKind = lateLane ? 'late lane'
+      : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'pending dispatch'
+    if (status === 'error') {
       // A definite resend failure leaves no callback to wait for: alert now instead of waiting for the cutoff.
-      const failed = `failed: FinLab watchdog ${lateLane ? 'late lane' : 'transient failure'} resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
+      // NEW-1030-21: every class, or the chain stays `triggered` while the next run sees a plain error.
+      const failed = `failed: FinLab watchdog ${resendKind} resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'error',
         summary: failed,
@@ -3423,12 +3426,13 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
         status: 'blocked', summary: `status=blocked blocked_by=finlab-v4-backfill executed=false; ${failed}`,
         duration_ms: 0, run_id: runId, run_date: twDate,
       })
-      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId, lateLane ? 'late_lane' : 'transient')
+      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId,
+        lateLane ? 'late_lane' : transientFailure ? 'transient' : 'rescue')
       return summary
     }
     await logSchedulerResult(env.KV, 'evening-chain', {
       status: 'triggered',
-      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'pending dispatch'} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
+      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : resendKind} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
       duration_ms: 0,
       run_id: runId,
       run_date: twDate,

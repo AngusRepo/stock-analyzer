@@ -9,7 +9,9 @@ from services.r33_calibration_job import POOL_SOURCE
 from services.r33_crossfit_serving import ESTIMATOR
 from services.r33_ensemble import build_ensemble, validate_ensemble
 from services.r33_isotonic_calibration import checksum
-from services.r33_isotonic_calibration import MODELS, build_payload, pava, pool_scores, predict
+from services.r33_isotonic_calibration import build_payload, pava, pool_scores, predict
+
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 
 DAY = "2026-11-09"
 SOURCE = "5" * 64
@@ -17,7 +19,7 @@ SOURCE = "5" * 64
 
 def _calibration(variant="mean_z"):
     blocks = pava([-1.0, -0.2, 0.3, 1.0], [-0.01, 0.0, 0.004, 0.01], [1, 1, 1, 1])
-    return build_payload(blocks=blocks, variant=variant, horizon_sessions=5,
+    return build_payload(model_order=MODELS, blocks=blocks, variant=variant, horizon_sessions=5,
                          inputs={"estimator": ESTIMATOR, "source_calibration_checksum": SOURCE}, diagnostics={})
 
 
@@ -65,7 +67,7 @@ def test_pool_rows_use_78_pool_scores_and_serving_table():
     snapshot = rank_pool.build_rank_pool(signal_date=DAY, pool=_pool(symbols), predictions=predictions,
                                          holdings=[], ensemble=_ensemble(), l3_identity=IDENTITY)
     raw = np.array([[raws[s].get(m, np.nan) for m in MODELS] for s in symbols])
-    score, z, _ = pool_scores(raw, np.isfinite(raw), variant="mean_z")
+    score, z, _ = pool_scores(raw, np.isfinite(raw), variant="mean_z", models=MODELS)
     expected = predict(_calibration()["blocks"], score)
     for i, s in enumerate(symbols):
         evidence = predictions[s]["r33_rank_evidence"]
@@ -244,7 +246,7 @@ def _reseal(ensemble, **changes):
     (lambda e: e.update(artifact_id="r33-roster:c1:0000000000000000"), "r33_ensemble_payload_checksum"),
     (lambda e: e["source_bundle"].update(sha256="0" * 64), "r33_ensemble_payload_checksum"),
     (lambda e: e.update(serving_calibration=build_payload(
-        blocks=pava([-1.0, 1.0], [0.0, 0.01], [1, 1]), variant="mean_z", horizon_sessions=5,
+        model_order=MODELS, blocks=pava([-1.0, 1.0], [0.0, 0.01], [1, 1]), variant="mean_z", horizon_sessions=5,
         inputs={"source_calibration_checksum": SOURCE}, diagnostics={})), "r33_serving_calibration_not_crossfit"),
 ])
 def test_rank_pool_validates_the_whole_ensemble_not_its_claimed_identity(mutate, error):
@@ -389,7 +391,7 @@ def test_hinge_serving_table_flows_through_the_rank_pool_and_serving_view():
     rank_pool.build_rank_pool(signal_date=DAY, pool=_pool(symbols), predictions=predictions, holdings=[],
                               ensemble=ensemble, l3_identity=_identity(ensemble))
     raw = np.array([[raws[s][m] for m in MODELS] for s in symbols])
-    score, _, _ = pool_scores(raw, np.isfinite(raw), variant="mean_z")
+    score, _, _ = pool_scores(raw, np.isfinite(raw), variant="mean_z", models=MODELS)
     curve = ensemble["serving_calibration"]["curve"]
     ehat = [predictions[s]["r33_rank_evidence"]["expected_excess"] for s in symbols]
     assert ehat == pytest.approx(list(hinge_value(curve, score)))

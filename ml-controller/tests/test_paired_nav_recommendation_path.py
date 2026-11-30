@@ -37,6 +37,8 @@ def recommendation_inputs():
                                    contributing_models=list(ACTIVE_ALPHA_MODELS))
         if symbol == '2317':
             pred['ensemble_v2']['signal'] = 'SELL'
+        # Both names are in the day's scored pool (the relative liquidity ban's median).
+        pred['r33_rank_evidence'] = {'role': 'pool', 'score': 0.5}
         predictions[symbol] = pred
         row = _screener_rec(symbol)
         row.update(stock_id=index, date='2026-09-07')
@@ -46,6 +48,8 @@ def recommendation_inputs():
         for field in ('prices', 'indicators', 'chips'):
             for item in payload[field]:
                 item['date'] = '2026-09-07'
+        # 20 sessions of equal volume: lots20 is defined and both names sit at the pool median.
+        payload['prices'] = [{**payload['prices'][0], 'date': f'2026-08-{day:02d}'} for day in range(12, 31)] + payload['prices']
         payloads.append(payload)
     return dict(screener_recs=rows, predictions=predictions, payloads=payloads,
         filter_options=dict(persona_opinions={}, persona_weight=0, regime_label='bull',

@@ -27,6 +27,9 @@ const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs
 type Options = {
   signalDate?: string; tradeDate?: string; cash?: number
   boardAsk?: number; oddAsk?: number; oddBookDown?: boolean
+  // OR15 owner: the last trade price, and a minute ('HH:MM') whose bar re-crosses the opening range, after a dip in the minute before;
+  // the opening range then reaches down to 19, so the structural stop leaves a net reward-risk the OR15 plan accepts.
+  last?: number; recrossAt?: string
   held?: { symbol: string; shares: number; previousClose: number | null }
   marketLevel?: { level: 'red' | 'black'; score: number }
 }
@@ -54,6 +57,8 @@ async function nativeEntry(opts: Options = {}) {
       last: 20, price: 20, open: 20, high: 20.5, low: 19.5, reference_price: 20, total_volume: 100000,
       bid: 19.95, ask: 20, bid_prices: [19.95, 19.9, 19.85, 19.8, 19.75], ask_prices: [20, 20.05, 20.1, 20.15, 20.2],
       bid_volume: 10, ask_volume: 1, bid_volumes: [10, 10, 10, 10, 10], ask_volumes: [1, 1, 1, 1, 1] }
+    if (opts.last != null) Object.assign(quote, { last: opts.last, price: opts.last, high: Math.max(20.5, opts.last), bid: opts.last - .05,
+      bid_prices: [1, 2, 3, 4, 5].map(i => Math.round((opts.last! - i * .05) * 100) / 100) })
     // The board book passes L5 quality, so no odd-lot book is read before sizing.
     const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
     if (!odd && opts.boardAsk != null) Object.assign(quote, { ask: opts.boardAsk,
@@ -84,10 +89,11 @@ async function nativeEntry(opts: Options = {}) {
     if (url.includes('/kbars/')) {
       const px = url.includes('/0050') ? 100 : 20
       const open = Date.parse(T + 'T09:00:00+08:00')
-      const close = (i: number) => px + (px === 20 ? (i >= 20 ? .1 : i >= 15 ? -.01 : 0) : 0)
+      const recross = opts.recrossAt ? (Date.parse(`${T}T${opts.recrossAt}:00+08:00`) - open) / 60000 : null
+      const close = (i: number) => px + (px === 20 ? (i === (recross ?? 0) - 1 ? -.01 : i >= 20 ? .1 : i >= 15 ? -.01 : 0) : 0)
       return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true,
-        data: Array.from({ length: 25 }, (_, i) => ({ ts: new Date(open + i * 60000).toISOString(),
-          open: close(i), high: close(i), low: close(i), close: close(i), volume: 100 })) })
+        data: Array.from({ length: recross != null && px === 20 ? recross + 1 : 25 }, (_, i) => ({ ts: new Date(open + i * 60000).toISOString(),
+          open: close(i), high: close(i), low: recross != null && px === 20 && i < 15 ? 19 : close(i), close: close(i), volume: 100 })) })
     }
     if (url.includes('taifex')) return new Response('', { status: 503 })
     throw new Error('unseeded_native_source:' + url)
@@ -285,6 +291,78 @@ test('R14 late counter: at the original deadline the unauthorized signal stays u
   } finally { x.f.close() }
 })
 
+// L4-FILL-WINDOW-EXTEND (2072 11/27): the odd-lot book's 31 shares leave a remainder after the first fill at 09:25.
+// The signal's recovery deadline is 09:55; the continuation deadline is fixed at the first fill from KV (13:20).
+const WINDOW = { ...R14, ...RELOCK }
+async function firstFill(x: Awaited<ReturnType<typeof nativeEntry>>) {
+  x.at('09:25:00')
+  await x.run()
+  const [buy, ...rest] = x.buys()
+  assert.ok(buy, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+  assert.equal(rest.length, 0)
+  const note = JSON.parse(buy.note), original = note.entry_authorization
+  assert.equal(buy.shares, 31)
+  assert.ok(x.events().some(e => e.status === 'partially_filled' && e.reason === 'l4_target_remaining'))
+  assert.equal(original.expiresAtMs, Date.parse(`${x.T}T09:55:00+08:00`), 'the authorization keeps the signal window')
+  assert.equal(note.entry_continuation_until_ms, Date.parse(`${x.T}T13:20:00+08:00`))
+  return { note, original }
+}
+const setDeadline = (x: Awaited<ReturnType<typeof nativeEntry>>, value: unknown) => {
+  (x.f.cfg.position as any).l4EntryContinuationDeadline = value
+  x.f.kvs.set('trading:config', JSON.stringify(x.f.cfg))
+}
+
+test('L4-FILL-WINDOW-EXTEND: a continuation after the first fill buys past the 30-minute window, to the deadline fixed at the first fill', { skip }, async () => {
+  const x = await nativeEntry(WINDOW)
+  try {
+    const { note, original } = await firstFill(x)
+    // An intraday KV change does not move the deadline fixed at the first fill.
+    setDeadline(x, '10:00')
+    x.at('10:30:00')
+    await x.run()
+    const orders = x.buys()
+    assert.deepEqual(orders.map(o => o.shares), [31, 31], JSON.stringify(x.events().slice(-12).map(e => [e.status, e.reason])))
+    assert.ok(orders[1].price <= original.maxPrice)
+    for (const o of orders) {
+      assert.deepEqual(JSON.parse(o.note).entry_authorization, original, 'the original authorization is never rewritten')
+      assert.equal(JSON.parse(o.note).entry_continuation_until_ms, note.entry_continuation_until_ms)
+    }
+    // Nothing at or after the fixed 13:20 deadline.
+    x.at('13:20:00')
+    await x.run()
+    assert.equal(x.buys().length, 2)
+    const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    assert.equal(decision?.reason, 'swing_recovery_expired')
+  } finally { x.f.close() }
+})
+
+test('L4-FILL-WINDOW-EXTEND counter: a first entry keeps its 30-minute window', { skip }, async () => {
+  const opts = { ...WINDOW, oddBookDown: true }
+  const x = await nativeEntry(opts)
+  try {
+    x.at('09:25:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [])
+    opts.oddBookDown = false
+    x.at('10:30:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [], 'no first fill, so no continuation past 09:55')
+    const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    assert.equal(decision?.reason, 'swing_recovery_expired')
+  } finally { x.f.close() }
+})
+
+test('L4-FILL-WINDOW-EXTEND counter: an invalid KV deadline fails the trading config closed', { skip }, async () => {
+  const x = await nativeEntry(WINDOW)
+  try {
+    await firstFill(x)
+    setDeadline(x, '13:30')
+    x.at('10:30:00')
+    await assert.rejects(x.run(), /l4EntryContinuationDeadline/)
+    assert.equal(x.buys().length, 1)
+  } finally { x.f.close() }
+})
+
 // OR15-L4 single owner (11/25 6472/2233): the canonical market risk reaches entries only through the L4 plan cap
 // (riskExposureCap) and the black halt; OR15 and the pre-trade policy repeat no level gate.
 const marketEvents = (x: Awaited<ReturnType<typeof nativeEntry>>) => x.events().map(e => [e.event_type, e.status, e.reason])
@@ -329,5 +407,50 @@ for (const blackHaltsNewBuys of [true, false]) test(`OR15-L4 black (blackHaltsNe
       assert.equal(skipped?.reason, 'l4_target_met_or_cash_reserved', JSON.stringify(marketEvents(x)))
       assert.match(JSON.parse(skipped!.detail_json).detail, /market_risk_level=black/)
     }
+  } finally { x.f.close() }
+})
+
+// L4-FILL-WINDOW-EXTEND, non-swing owner (or15_vwap_v1): the authorization expires 60 seconds after the first order,
+// but the first fill fixes the same KV continuation deadline (13:20). Each continuation order still needs the owner's own
+// fresh OR15 signal; only the remainder's size and price cap come from the original authorization.
+test('L4-FILL-WINDOW-EXTEND non-swing owner: after the first fill a continuation buys on a fresh OR15 signal until the KV deadline', { skip }, async () => {
+  const opts: Options = { ...R14, cash: 250_000, last: 20.1, boardAsk: 20.1, oddAsk: 20.1, recrossAt: '09:20' }
+  const x = await nativeEntry(opts)
+  try {
+    x.f.env.PAPER_INTRADAY_ENTRY_OWNER = 'or15_vwap_v1'
+    x.at('09:22:00')
+    await x.run()
+    const [first, ...none] = x.buys()
+    assert.ok(first, JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    assert.equal(none.length, 0)
+    const note = JSON.parse(first.note), original = note.entry_authorization
+    assert.equal(first.shares, 31)
+    assert.equal(original.expiresAtMs, Date.parse(`${x.T}T09:23:00+08:00`), 'a non-swing authorization keeps its 60-second order window')
+    assert.equal(note.entry_continuation_until_ms, Date.parse(`${x.T}T13:20:00+08:00`))
+    // Without a fresh OR15 signal (the bars end at 09:20) the remainder waits; the continuation does not bypass the owner.
+    x.at('10:30:00')
+    await x.run()
+    assert.equal(x.buys().length, 1)
+    // A fresh OR15 crossover at 10:28 buys the remainder past the authorization's 60 seconds, under the original price cap.
+    opts.recrossAt = '10:28'
+    await x.run()
+    const orders = x.buys()
+    assert.deepEqual(orders.map(o => o.shares), [31, 31], JSON.stringify(x.events().slice(-12).map(e => [e.status, e.reason])))
+    assert.ok(orders[1].price <= original.maxPrice)
+    assert.ok(x.events().some(e => e.status === 'allocator_add' && e.reason === 'l4_target_reconciliation'))
+    for (const o of orders) {
+      assert.deepEqual(JSON.parse(o.note).entry_authorization, original)
+      assert.equal(JSON.parse(o.note).entry_continuation_until_ms, note.entry_continuation_until_ms)
+    }
+    // At 13:20 a fresh signal no longer reopens the remainder.
+    opts.recrossAt = '13:18'
+    x.at('13:20:00')
+    const before = x.events().length
+    await x.run()
+    assert.equal(x.buys().length, 2)
+    const late = x.events().slice(before)
+    assert.equal(late.filter(e => e.event_type === 'intraday_technical_decision').at(-1)?.reason, 'or15_vwap_breakout')
+    assert.ok(late.some(e => e.status === 'allocator_skip' && e.reason === 'daily_plan_existing_position'),
+      'the signal passed; past the deadline the holding is no longer a continuation')
   } finally { x.f.close() }
 })

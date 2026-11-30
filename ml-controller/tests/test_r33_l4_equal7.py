@@ -13,14 +13,16 @@ from services.l4_distribution_runtime import run
 from services.r33_calibration_job import POOL_SOURCE
 from services.r33_crossfit_serving import ESTIMATOR
 from services.r33_ensemble import build_ensemble
-from services.r33_isotonic_calibration import MODELS, build_payload, pava
+from services.r33_isotonic_calibration import build_payload, pava
+
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 
 DAY = "2026-11-10"
 POOL = ["P1", "P2", "P3", "P4", "P5", "P6"]
 
 
 def _calibration(xs=(-1.0, -0.2, 0.3, 1.0), ys=(-0.02, 0.0, 0.01, 0.03)):
-    return build_payload(blocks=pava(list(xs), list(ys), [1] * len(xs)), variant="mean_z", horizon_sessions=5,
+    return build_payload(model_order=MODELS, blocks=pava(list(xs), list(ys), [1] * len(xs)), variant="mean_z", horizon_sessions=5,
                          inputs={"estimator": ESTIMATOR, "source_calibration_checksum": "5" * 64}, diagnostics={})
 
 

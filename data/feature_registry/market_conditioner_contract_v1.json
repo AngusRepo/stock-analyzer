@@ -1,7 +1,7 @@
 {
   "schema_version": "market-conditioner-contract-v1",
-  "purpose": "W4(a) OOF-only ablation: market-level columns as a conditioner block on the tabular challengers. Never a release model input; FEATURES131, the PIT contract and the formal137 registry are unchanged.",
-  "decision_effect": "oof_challenger_evidence_only",
+  "purpose": "W4(a) market-level columns as a conditioner block on the tabular challengers: fold OOF evidence, and (N13) a servable challenger the monthly roster selects full-fits, registers and serves under its own alias (app.market_conditioner_release). The families' FEATURES131, the PIT contract and the formal137 registry are unchanged.",
+  "decision_effect": "servable_challenger_when_selected",
   "formal_feature_count": 137,
   "formal_feature_names_sha256": "c5967f08a269cae3be76e29e370bf61fea21d3a84c2897d49ed333dc1499cc37",
   "formal_feature_names_sha256_semantic": "sha256(json.dumps(FEATURE_COLS, separators=(',', ':'))) in registry order",

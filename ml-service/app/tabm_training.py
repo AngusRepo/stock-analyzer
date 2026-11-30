@@ -211,11 +211,11 @@ def _date_fold_metrics(dates: np.ndarray, pred: np.ndarray, y_actual: np.ndarray
     }]
 
 
-def _save_artifact(*, bucket, model, version: str, metadata: dict) -> dict:
+def _save_artifact(*, bucket, model, version: str, metadata: dict, folder: str = "tabm") -> dict:
     import torch
 
-    artifact_path = f"universal/tabm/{version}.pt"
-    metadata_path = f"universal/tabm/metadata_{version}.json"
+    artifact_path = f"universal/{folder}/{version}.pt"
+    metadata_path = f"universal/{folder}/metadata_{version}.json"
     payload = {
         "state_dict": model.state_dict(),
         "architecture": metadata["architecture"],
@@ -456,6 +456,10 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         stage_timings["full_refit_s"] = round(time.time() - stage_t0, 3)
         print(f"[TabMTrain] stage=full_refit rows={len(y)} elapsed_s={stage_timings['full_refit_s']}", flush=True)
 
+    # A released market-conditioner challenger is its own model (app.market_conditioner_release):
+    # attestation, metadata model_name and artifact folder carry the alias; a fold keeps TabM's.
+    release_alias = (market_conditioner or {}).get("alias") if market_conditioner and generation_mode != "purged_oof" else None
+    artifact_model = release_alias or MODEL_NAME
     trained_at = datetime.now(timezone.utc).isoformat()
     training_params = {
         "epochs": epochs,
@@ -469,7 +473,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "output_contract": MEMBER_CONTRACT,
     }
     training_config_attestation = build_model_training_config_attestation(
-        MODEL_NAME,
+        artifact_model,
         payload,
         {
             **training_params,
@@ -487,7 +491,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "artifact_schema": "torch_tabm_ranker_v2",
         "output_contract": MEMBER_CONTRACT,
         "version": version,
-        "model_name": MODEL_NAME,
+        "model_name": artifact_model,
         "model_type": "tabular_neural_tabm",
         "family": "tabular_neural",
         "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
@@ -537,7 +541,11 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "market_lanes": sorted({str(value) for value in sectors.tolist()})[:20],
     }, prep_lineage)
     stage_t0 = time.time()
-    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata)
+    if release_alias:
+        from .market_conditioner_release import artifact_conditioner_metadata
+        metadata["market_conditioner"] = artifact_conditioner_metadata(market_conditioner)
+    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
+                           folder=artifact_model.lower())
     oof_artifact = None
     if generation_mode == "purged_oof":
         from .oof_lineage import save_oof_prediction_artifact
@@ -563,7 +571,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
     print(f"[TabMTrain] stage=save path={saved['artifact_path']} elapsed_s={stage_timings['save_s']}", flush=True)
     return {
         "status": "ok",
-        "model": MODEL_NAME,
+        "model": artifact_model,
         "version": version,
         "artifact_path": saved["artifact_path"],
         "metadata_path": saved["metadata_path"],
@@ -572,7 +580,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "metrics": saved["metadata"]["metrics"],
         "model_cpcv": saved["metadata"]["model_cpcv"],
         "ic_tracking": {
-            MODEL_NAME: {
+            artifact_model: {
                 "oos_ic": saved["metadata"]["oos_ic"],
                 "oos_samples": saved["metadata"]["validation_sample_count"],
                 "passed": float(saved["metadata"]["oos_ic"] or 0.0) > 0.0,

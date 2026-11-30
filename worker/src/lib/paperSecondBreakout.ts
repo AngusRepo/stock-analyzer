@@ -93,11 +93,13 @@ export function authorizeSecondBreakout(input:SwingEntryInput,evidence:SecondBre
 }
 
 /** No new ATR/structural signal during recovery. Refresh price/plan checks; all allocator/order guards still run. */
-export function recoverSecondBreakout(evidence:SecondBreakoutEvidence,input:{nowMs:number;price:number;observedAtMs:number;planReady:boolean;candidateAllowed:boolean}):SwingEntryDecision|null {
+// L4-FILL-WINDOW-EXTEND: continuationUntilMs (an L4 entry continuation after its first fill) extends only the
+// window; the saved authorization, its submitUntilMs and every price check are unchanged.
+export function recoverSecondBreakout(evidence:SecondBreakoutEvidence,input:{nowMs:number;price:number;observedAtMs:number;planReady:boolean;candidateAllowed:boolean;continuationUntilMs?:number|null}):SwingEntryDecision|null {
   const saved=evidence.authorization
   if(!saved || evidence.status!=='passed') return null
   const conditions={...saved.conditions,plan:input.planReady&&input.candidateAllowed,position:null,
-    window:input.nowMs>=saved.signalMs! && input.nowMs<saved.submitUntilMs!,
+    window:input.nowMs>=saved.signalMs! && input.nowMs<Math.max(saved.submitUntilMs!,input.continuationUntilMs ?? 0),
     quote:Number.isFinite(input.price)&&input.price>0&&Number.isFinite(input.observedAtMs)&&input.observedAtMs>=saved.signalMs!
       &&input.observedAtMs<=input.nowMs&&input.nowMs-input.observedAtMs<=90_000,
     buy_limit:input.price<saved.limitUp!,chase:input.price<=saved.maxBuyPrice!,atr_once:true}

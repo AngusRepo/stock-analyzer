@@ -183,6 +183,7 @@ const EXECUTION_REASON_LABELS: Record<string, string> = {
   broker_quote_required: '需要券商即時報價',
   rod_cancelled: 'ROD 委託已取消',
   paper_order_created: '模擬委託已建立',
+  l4_target_capped: 'L4 目標受預算或上限限制，進場完成',
   paper_order_partial_fill: '模擬委託部分成交',
   already_filled_today: '今日已成交',
   duplicate_buy_intent: '重複買進意圖',

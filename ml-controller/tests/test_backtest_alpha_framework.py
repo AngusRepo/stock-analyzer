@@ -63,3 +63,26 @@ def test_alpha_framework_allocation_changes_backtest_candidate_selection():
     assert out[0].alpha_allocation["selected"] is True
     assert out[0].alpha_context["edge_bucket"] == "defensive_accumulation"
     assert out[1].has_buy_signal == 0
+
+
+def test_backtest_extreme_vol_follows_the_e_star_gate_not_confidence():
+    # Plan A: same judgment as live. Without a gate on the candidate (no loader yet) every
+    # extreme-vol name is skipped whatever its confidence; with the date's gate view, E-hat decides.
+    from test_l4_extreme_vol_admission import _extreme_payload, _fit, _table, _view
+    view = _view(_fit(*_table()), signal_date="2026-12-07")  # E* = 0.01
+    payload = _extreme_payload()
+    no_gate = _candidate("3265", 10.0)
+    no_gate.confidence = 0.99
+    admitted = _candidate("3265", 10.0)
+    admitted.r33_expected_excess, admitted.extreme_vol_admission = 0.02, view
+    below = _candidate("3265", 10.0)
+    below.r33_expected_excess, below.extreme_vol_admission = 0.0, view
+    for candidate in (no_gate, admitted, below):
+        candidate.date = "2026-12-07"   # on or after the payload's bars (the liquidity pool's window)
+    for candidate, skip, status in ((no_gate, True, "blocked_gate_missing"), (admitted, False, "admitted"),
+                                    (below, True, "blocked_below_floor")):
+        apply_alpha_framework_to_candidates([candidate], alpha_policy={"allocation": {"slateSize": 1}},
+                                            regime_label="bull", payload_by_symbol={"3265": payload}, slate_size=1)
+        overlay = candidate.alpha_context["risk_overlay"]
+        assert overlay["volatility_level"] == "extreme"
+        assert overlay["skip"] is skip and overlay["extreme_vol_admission"]["status"] == status, status

@@ -41,7 +41,9 @@ import { premarketPublicationDisplayMeta, projectExpiredRunHistory } from '../li
 import { computePaperTotalValue, getUnsettledSettlementSummary } from '../lib/paperAccountValue'
 import { corporateAccountRiskBounds } from '../lib/paperCorporateActions'
 import { isTwIntradayTradingMinute } from '../lib/twMarketSession'
-import { normalizeTwLimitPrice } from '../lib/twMarketRules'
+import { buildTwOrderLegs, normalizeTwLimitPrice } from '../lib/twMarketRules'
+import { twLotFirstMatchMinute } from '../lib/twEquityMarketContract'
+import { paperExecutionNow } from '../lib/paperExecutionScope'
 import { buildStockVisionOrderIntent, buildStockVisionSellOrderIntent } from '../lib/stockvisionOrderIntent'
 import {
   extractTwEquityExitFusionAnchorsFromOrderNote,
@@ -1563,6 +1565,15 @@ paper.post('/sell', async (c) => {
 
   if (!symbol) return c.json({ error: '缺少 symbol' }, 400)
   if (!sharesRaw || sharesRaw <= 0) return c.json({ error: 'shares 必須為正整數' }, 400)
+  // M2: a manual sell has no book time, so the lot's first-match minute alone gates it (odd lot 09:10 until 2026-12-07).
+  const sellNowMs = paperExecutionNow()
+  const sellTw = new Date(sellNowMs + 8 * 3600_000)
+  const sellMinute = sellTw.getUTCHours() * 60 + sellTw.getUTCMinutes()
+  const preMatchLeg = buildTwOrderLegs(sharesRaw).find((leg) => sellMinute < twLotFirstMatchMinute(leg.lotType, sellNowMs))
+  if (preMatchLeg) {
+    const reason = preMatchLeg.lotType === 'odd_lot' ? 'tw_equity_odd_lot_waiting_first_match' : 'tw_equity_board_lot_waiting_open_match'
+    return c.json({ error: '首撮前不成交，請在該 lot 首次撮合後再賣出', reason }, 409)
+  }
 
   // Check available position before selling.
   const pos = await paperDomainDatabase(c.env).prepare(

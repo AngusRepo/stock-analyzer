@@ -177,6 +177,8 @@ def prepare(args):
     from services.active8_paper_admission import KEY, verify_active_approval
     from services.d1_domain_client import client_for_domain
     from services.r33_crossfit_serving import estimator_of, rebuild_and_check, table_bytes, table_name
+    from services.alpha_framework import raw_alpha_framework
+    from services.l4_extreme_vol_admission import cutover_preflight
     from services.r33_ensemble import round_trip_cost
     from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
     from services.r33_monthly_lifecycle import BUNDLE_PREFIX, full_fit_label_known_max
@@ -214,7 +216,7 @@ def prepare(args):
     # (not only a file whose labels match); B-1: its sanity at the serving round trip.
     rebuilt, sanity = rebuild_and_check(bundle, bucket=bucket, ops_query=client_proxy_for_domain(D1DataDomain.OPS).query,
                                         round_trip_cost=round_trip_cost(merged['fees']),
-                                        estimator=estimator_of(serving_table))
+                                        estimator=estimator_of(serving_table), admission_of=serving_table)
     if table_bytes(rebuilt) != table_bytes(serving_table):
         raise RuntimeError('serving_table_not_rebuilt_from_archived_oof')
     if not sanity['passed']:
@@ -254,6 +256,9 @@ def prepare(args):
                       'economics_change_scope': packet['approval']['approved_r33_cutover']['economics_change_scope'],
                       'roster': packet['roster'], 'serving_sanity': {k: sanity[k] for k in ('passed', 'reasons', 'top_block_mean_excess')},
                       'recalibration': packet['recalibration'] and {k: packet['recalibration'][k] for k in ('from', 'to')},
+                      # Plan A: whether serving will admit extreme-vol names under today's config.
+                      'extreme_vol_admission': cutover_preflight(serving_table, policy=raw_alpha_framework(merged),
+                                                                 round_trip_cost=round_trip_cost(merged['fees'])),
                       'steps': list(r33_switch.STEPS)}))
 
 

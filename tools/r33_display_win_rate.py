@@ -274,17 +274,20 @@ def main(argv=None) -> int:
                                                                    capture_output=True, text=True, check=True).stdout.strip())
     from google.cloud import storage
     from services.r33_calibration_job import pool_score_table
-    from services.r33_crossfit_serving import build_serving_table, estimator_of, load_bundle_inputs
+    from services.r33_crossfit_serving import admission_inputs_like, build_serving_table, estimator_of, load_bundle_inputs
 
     payload = json.loads(Path(args.artifact_payload).read_text(encoding='utf-8'))
     bucket = storage.Client().bucket(args.bucket)
     raw = bucket.blob(payload['source_bundle']['path']).download_as_bytes()
     if hashlib.sha256(raw).hexdigest() != payload['source_bundle']['sha256']:
         raise ValueError('r33_display_win_rate_bundle_checksum_mismatch')
-    source, oof, pool = load_bundle_inputs(json.loads(raw), bucket=bucket, ops_query=_ops_query_via_wrangler(args.wrangler_dir))
+    bundle = json.loads(raw)
+    source, oof, pool = load_bundle_inputs(bundle, bucket=bucket, ops_query=_ops_query_via_wrangler(args.wrangler_dir))
     serving = build_serving_table(source=source, oof=oof, pool_by_date=pool,
-                                  estimator=estimator_of(payload['serving_calibration']))
-    body = build_table(artifact_payload=payload, serving=serving, table=pool_score_table(oof, pool, variant=source['variant']),
+                                  estimator=estimator_of(payload['serving_calibration']),
+                                  admission=admission_inputs_like(payload['serving_calibration'], bundle=bundle,
+                                                                  bucket=bucket, oof=oof))
+    body = build_table(artifact_payload=payload, serving=serving, table=pool_score_table(oof, pool, models=source['model_order'], variant=source['variant']),
                        built_from_source_sha=os.environ['STOCKVISION_SOURCE_SHA'])
     Path(args.out).write_text(json.dumps(body, ensure_ascii=False, indent=1, sort_keys=True) + '\n', encoding='utf-8')
     print(json.dumps({'out': args.out, 'table_sha256': body['table_sha256'],

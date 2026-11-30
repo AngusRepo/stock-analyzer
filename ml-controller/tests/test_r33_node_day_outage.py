@@ -13,11 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ml-service"))
 from graphs import daily_pipeline_v2 as P
 from app import serving_resolver as R
 from services import d1_domain_client, paired_nav_collection, r33_rank_pool
-from services.alpha_model_roster import R33_MODELS
 from services.paired_nav_journal import digest
 from services.r33_calibration_job import POOL_SOURCE
 from services.r33_serving_inputs import COVERAGE_LOG_CRON
 from test_r33_l4_equal7 import _ensemble
+# The served roster is the sealed object's model_order (live core4), never the training constant R33_MODELS.
+R33_MODELS = tuple(_ensemble()["model_order"])
 from test_pipeline_frozen_sequence_membership import dispatched  # noqa: F401 - the legacy (non-R33) day
 
 DAY = "2026-09-09"

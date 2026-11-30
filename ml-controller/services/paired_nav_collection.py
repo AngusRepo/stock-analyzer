@@ -57,7 +57,9 @@ def allocator_runtime_source_identity() -> dict[str, str]:
              'l4_position_constraints.py','l4_sealed_execution.py','l4_execution_evidence.py',
              'l4_opb_selection.py','l4_numeric_contract.py','l4_opb_arm_replay.py','forward_net_return.py',
              'l3_equal_weight_bundle.py','r33_rank_pool.py','r33_isotonic_calibration.py','r33_crossfit_serving.py',
-             'r33_ensemble.py')
+             'r33_ensemble.py',
+             # The overlay's extreme-vol E* gate decides forbidden_buys (plan A).
+             'l4_extreme_vol_admission.py')
     return {name: hashlib.sha256((base / name).read_bytes()).hexdigest() for name in names}
 
 

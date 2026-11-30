@@ -191,3 +191,13 @@ test('an empty nightly hot-drain preflight computes no per-symbol anchors', () =
   assert.equal(anchors, 0)
  } finally { db.close() }
 })
+
+test('retention pilot day and remaining-row probes use the bounded candidate scan', async () => {
+ const { readFileSync } = await import('node:fs')
+ const src = readFileSync(new URL('./retentionHotWindowDrain.ts', import.meta.url), 'utf8')
+ const pilot = src.slice(src.indexOf('async function pilotCutoff'), src.indexOf('function normalizeBusinessDate'))
+ // A manual canonical_market_hot_v1 pilot must not fall back to the per-symbol anchor scan (4.24M rows on chip_data).
+ assert.equal(pilot.includes('scanEligibilitySql ?? source.eligibilitySql'), false)
+ assert.equal(pilot.split('retentionCandidateScan(source)').length - 1, 2)
+ assert.equal(pilot.split('${scan.upperBound}').length - 1, 2)
+})

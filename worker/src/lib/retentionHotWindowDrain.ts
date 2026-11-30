@@ -8,7 +8,7 @@ import type { Bindings } from '../types'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
-import { buildBoundedRetentionSelect, RETENTION_CHUNK_MAX_BYTES, buildRetentionBacklogProbe } from './retentionExactRows'
+import { buildBoundedRetentionSelect, RETENTION_CHUNK_MAX_BYTES, buildRetentionBacklogProbe, retentionCandidateScan } from './retentionExactRows'
 import {
   retentionR2PolicyConfig,
   retentionSourceAtCutoff,
@@ -156,8 +156,10 @@ async function pilotCutoff(db: D1Database, source: RetentionArchiveSource, cutof
   const key = `${source.sourceDomain}:${source.datasetId}`
   const pinned = pilot.get(key)
   if (pinned) return pinned
+  // Same bounded scan as the candidate select (market sources: archive-only form, not per-symbol anchors).
+  const scan = retentionCandidateScan(source)
   const row = await db.prepare(`SELECT MIN(${source.dateExpression}) AS oldest FROM ${source.fromSql}
-    WHERE (${source.scanEligibilitySql ?? source.eligibilitySql}) AND ${source.dateExpression}<?`)
+    WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}<${scan.upperBound}`)
     .bind(cutoffDate).first<{ oldest: string | null }>()
   const oldest = String(row?.oldest ?? '').slice(0, 10)
   const next = /^\d{4}-\d{2}-\d{2}$/.test(oldest) ? dateOffset(oldest, 1) : cutoffDate
@@ -168,8 +170,9 @@ async function pilotCutoff(db: D1Database, source: RetentionArchiveSource, cutof
 
 async function rowsRemainBefore(db: D1Database, source: RetentionArchiveSource, from: string, cutoffDate: string) {
   if (from >= cutoffDate) return false
-  return await db.prepare(`SELECT 1 FROM ${source.fromSql} WHERE (${source.scanEligibilitySql ?? source.eligibilitySql})
-    AND ${source.dateExpression}>=? AND ${source.dateExpression}<? LIMIT 1`).bind(from, cutoffDate).first() != null
+  const scan = retentionCandidateScan(source)
+  return await db.prepare(`SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
+    AND ${source.dateExpression}>=? AND ${source.dateExpression}<${scan.upperBound} LIMIT 1`).bind(from, cutoffDate).first() != null
 }
 
 function normalizeBusinessDate(value?: string | null): string {

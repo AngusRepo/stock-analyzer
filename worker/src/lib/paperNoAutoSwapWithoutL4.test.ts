@@ -58,19 +58,24 @@ test('without l4Distribution a full book with pending buys is never rotated: no 
   }
   const pending: PendingBuy = { symbol: '1101', name: 'candidate', signal: 'BUY', confidence: .9, ml_entry_price: 20.1,
     ml_stop_loss: 18, ml_target1: 23, ml_target2: 25, reason: 'fixture', watch_points: [], debate_verdict: 'approve',
-    risk_pct: .02, kelly_pct: null }
+    // risk_pct .2 ranks the candidate (0.9*20 + 0.2*500 = 118) far above 2330's weakness (61 x 1.15),
+    // so the removed auto-swap sold a holding for it (on 648cdcaa it sold 2303).
+    risk_pct: .2, kelly_pct: null }
   f.ports.nowMs = Date.parse(DAY + 'T10:00:00+08:00')
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
-    tradeDate: DAY, sourceRecoDate: '2026-09-11', status: 'ready', pendingBuys: [pending] }))
-  await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env)).catch((error) => {
-    // Whatever stops the tick later, the replacement decision runs first; report it for the asserts below.
-    console.warn('[test] intraday tick ended:', String(error))
-  })
+    tradeDate: DAY, sourceRecoDate: '2026-09-11', status: 'ready',
+    // 2317 is already held: an add is the allocator's call, not a replacement, so it gets no skip record.
+    pendingBuys: [pending, { ...pending, symbol: '2317', name: '2317' }] }))
+  await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+  // A second tick the same day records nothing new.
+  f.ports.nowMs = Date.parse(DAY + 'T10:01:00+08:00')
+  await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
   assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='sell'").get()?.n, 0)
-  assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_positions WHERE shares=1000').get()?.n, maxPos)
+  // Every holding is still there (the held 2317 may have been added to; nothing was sold).
+  assert.deepEqual((f.sqls.paper.prepare('SELECT symbol FROM paper_positions WHERE shares>=1000 ORDER BY symbol').all() as any[]).map((row) => row.symbol), [...held].sort())
   const skipped = f.sqls.paper.prepare("SELECT symbol, status, reason FROM paper_execution_events WHERE reason='l4_distribution_required_for_replacement'").all() as any[]
   assert.deepEqual(skipped.map((row) => [row.symbol, row.status]), [['1101', 'skipped']])
-  assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n, 0)
+  assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy' AND symbol='1101'").get()?.n, 0)
   f.close()
 })
 

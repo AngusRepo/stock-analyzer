@@ -972,16 +972,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     throw new Error('l4_distribution_pending_plan_missing')
   }
   // Wei 2026-11-30: the legacy auto-swap (sell the weakest holding to make room) is removed. Without an
-  // L4 distribution plan a full book is never rotated: the pending buys are recorded as skipped and the
-  // position cap below keeps them from filling. No sell is issued on this path.
+  // L4 distribution plan a full book is never rotated and no sell is issued here. A pending buy for a
+  // name not yet held is recorded as skipped once per trade date (the position cap below keeps it from
+  // filling); an add to a held name is left to the allocator as before.
   if (!distributionEnabled && currentPositionCount >= maxPos && pendingBuys.length > 0) {
-    console.warn(`[Intraday] position cap ${currentPositionCount}/${maxPos} without l4Distribution: no replacement`)
-    await Promise.all(pendingBuys.map(item => recordPaperExecutionEvent(env, {
-      tradeDate: today, symbol: item.symbol, side: 'buy', eventType: 'pending_buy', status: 'skipped',
-      reason: 'l4_distribution_required_for_replacement',
-      detail: { position_count: currentPositionCount, max_positions: maxPos },
-      source: 'intraday_entry',
-    })))
+    const heldSymbols = new Set((positions ?? []).map((pos: any) => String(pos.symbol)))
+    const newNames = pendingBuys.filter((item) => !heldSymbols.has(item.symbol))
+    if (newNames.length > 0) {
+      console.warn(`[Intraday] position cap ${currentPositionCount}/${maxPos} without l4Distribution: no replacement`)
+      const { results: recorded } = await paperDomainDatabase(env).prepare(
+        `SELECT symbol FROM paper_execution_events
+         WHERE account_id=? AND event_type='pending_buy' AND trade_date=? AND reason='l4_distribution_required_for_replacement'`,
+      ).bind(paperAccountId(), today).all<{ symbol: string }>()
+      const alreadyRecorded = new Set((recorded ?? []).map((row) => String(row.symbol)))
+      await Promise.all(newNames.filter((item) => !alreadyRecorded.has(item.symbol)).map((item) => recordPaperExecutionEvent(env, {
+        tradeDate: today, symbol: item.symbol, side: 'buy', eventType: 'pending_buy', status: 'skipped',
+        reason: 'l4_distribution_required_for_replacement',
+        detail: { position_count: currentPositionCount, max_positions: maxPos },
+        pendingRunId,
+        source: 'intraday_entry',
+      })))
+    }
   }
 
   const atrMap = await batchGetAtrByDomain(env, pendingSymbols, today)

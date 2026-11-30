@@ -3319,7 +3319,7 @@ function binaryCorr(left: Set<string>, right: Set<string>, universeSize: number)
   return ((both * neither) - (leftOnly * rightOnly)) / denom
 }
 
-async function buildDailyPipelineSummaries(
+export async function buildDailyPipelineSummaries(
   opsDb: Bindings['DB'],
   coreDb: Bindings['DB'],
   learningDb: Bindings['DB'],
@@ -3394,9 +3394,18 @@ async function buildDailyPipelineSummaries(
   const holdCount = finiteNumber(signalCounts?.hold_count)
   const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts)
 
+  // A failed matrix read must not pass for "no canonical matrix": record which read failed so the
+  // summary says read_failed (and the log names the error) instead of silently falling back.
+  const matrixReadErrors: string[] = []
+  const noteMatrixReadError = (read: string, error: unknown): null => {
+    const message = error instanceof Error ? error.message : String(error)
+    matrixReadErrors.push(`${read}: ${message.slice(0, 200)}`)
+    console.warn(`[daily-pipeline-summary] ${read} read failed:`, message)
+    return null
+  }
   // Cells carry their run header's signal_date; keying on it uses the matrix
   // key prefix instead of scanning the whole matrix. rowid keeps the former order.
-  const { results: rawMatrixRows } = await learningDb.prepare(`
+  const rawMatrixRead = await learningDb.prepare(`
     SELECT symbol, strategy_id
       FROM strategy_label_matrix_v4
      WHERE signal_date = (SELECT signal_date FROM strategy_label_matrix_runs_v4 WHERE producer_run_id = ?)
@@ -3415,7 +3424,7 @@ async function buildDailyPipelineSummaries(
     latestRun.run_id,
     latestRun.run_id,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).all<any>().catch(() => ({ results: [] as any[] }))
+  ).all<any>().catch((error: unknown) => { noteMatrixReadError('raw_matrix_rows', error); return null })
   const referenceCount = await learningDb.prepare(`
     SELECT COUNT(*) AS candidate_count
       FROM selection_reference_snapshots_v1
@@ -3431,7 +3440,7 @@ async function buildDailyPipelineSummaries(
   `).bind(
     latestRun.run_id,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('reference_count', error))
   const matrixRun = await learningDb.prepare(`
     SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -3441,7 +3450,7 @@ async function buildDailyPipelineSummaries(
   `).bind(
     latestRun.run_id,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('matrix_run', error))
   // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
   // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
   const [routerStage, finalStage] = await Promise.all([
@@ -3466,8 +3475,9 @@ async function buildDailyPipelineSummaries(
     }
     return out
   }
+  const rawMatrixRows = rawMatrixRead?.results ?? []
   const rawStrategySymbols = new Map<string, Set<string>>()
-  for (const row of rawMatrixRows ?? []) {
+  for (const row of rawMatrixRows) {
     const symbol = String(row.symbol ?? '').trim()
     const strategyId = String(row.strategy_id ?? '').trim()
     if (!symbol || !strategyId) continue
@@ -3477,7 +3487,8 @@ async function buildDailyPipelineSummaries(
   }
   const routerStrategySymbols = setsFromStrategyRows(routerRows ?? [])
   const finalStrategySymbols = setsFromStrategyRows(finalRows ?? [])
-  const hasCanonicalRawMatrix = matrixRun?.status === 'ready'
+  const hasCanonicalRawMatrix = rawMatrixRead != null
+    && matrixRun?.status === 'ready'
     && Number(matrixRun.reference_candidate_count ?? -1) === Number(referenceCount?.candidate_count ?? -2)
     && Number(matrixRun.expected_cell_count ?? -1) === Number(matrixRun.persisted_cell_count ?? -2)
   const strategySymbols = hasCanonicalRawMatrix ? rawStrategySymbols : routerStrategySymbols
@@ -3585,7 +3596,8 @@ async function buildDailyPipelineSummaries(
       source_of_truth: hasCanonicalRawMatrix
         ? 'strategy_label_matrix_v4 + selection_reference_snapshots_v1'
         : 'legacy_fallback:screener_funnel_items.l1_candidate_seed_after_overlay',
-      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : 'legacy_fallback',
+      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : matrixReadErrors.length ? 'read_failed' : 'legacy_fallback',
+      raw_matrix_read_errors: matrixReadErrors,
       raw_matrix_coverage: matrixRun ? {
         status: matrixRun.status,
         reference_candidates: Number(matrixRun.reference_candidate_count ?? 0),
@@ -3679,6 +3691,7 @@ function compactDailyPipelineStrategySummary(summary: Record<string, any> | null
     source_of_truth: summary.source_of_truth,
     raw_matrix_status: summary.raw_matrix_status,
     raw_matrix_coverage: summary.raw_matrix_coverage,
+    raw_matrix_read_errors: summary.raw_matrix_read_errors ?? [],
     run_id: summary.run_id,
     candidate_count: summary.candidate_count,
     active_strategy_count: summary.active_strategy_count,

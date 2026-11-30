@@ -232,7 +232,7 @@ test('exit call sites pass the KV slippage and record the protective limit in th
   assert.ok(!/fillPrice: sellFillPrice/.test(exit), 'intent limit is never back-derived from the fill')
   assert.equal(exit.split('limitPrice: sellFill.limitPrice,').length - 1, 2)
   assert.equal(exit.split('sellFill.legLimitPrices,').length - 1, 2, 'shadow snapshots use per-leg protective limits')
-  for (const file of ['src/lib/paperEntryTasks.ts', 'src/lib/paperWorkerTasks.ts']) {
+  for (const file of ['src/lib/paperWorkerTasks.ts']) {
     const sells = readFileSync(file, 'utf8').split('resolveMarketSellFill({').slice(1)
     assert.ok(sells.length >= 1)
     for (const call of sells) assert.ok(call.slice(0, 400).includes('slippageTicks: resolveFillSlippageTicks(cfg)'), file)

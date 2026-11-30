@@ -16,11 +16,9 @@ import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, l4EntryCont
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
-import { recordSellSettlement } from './paperMarketData'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
-import { calcCommission, calcTax, resolveFillSlippageTicks, resolveLimitBuyFill, resolveMarketSellFill } from './paperTradeMath'
+import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
-import { buildSellOrderNote } from './paperOrderAccounting'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
 import {
   loadPendingBuySnapshot,
@@ -48,7 +46,7 @@ import {
   type L5QuoteQuality,
 } from './finlabL5MarketData'
 import { fetchFinLabExecutionPreview } from './finlabExecutionPreviewClient'
-import { buildStockVisionOrderIntent, buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
+import { buildStockVisionOrderIntent } from './stockvisionOrderIntent'
 import { buildPaperBrokerReconciliation } from './paperBrokerReconciliation'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { buildTwOrderLegs, getTwTickSize, normalizeTwFilledSharesForRequestedOrder, normalizeTwLimitPrice } from './twMarketRules'
@@ -111,7 +109,6 @@ import { readScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   buildFiveSlotCapitalPlan,
   buildFiveSlotExecutionDecision,
-  fiveSlotHoldingWeaknessScore,
   formatFiveSlotDecisionWatchPoint,
   type FiveSlotDecision,
   type FiveSlotCandidate,
@@ -944,8 +941,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const currentPositionCount = (positions ?? []).length
 
   const maxPos = cfg.position.maxPositions ?? 5
-  let dailySwaps = 0
-  const maxSwaps = cfg.position.maxDailySwaps ?? 1
 
   const marketRisk: { risk_level: string; change_rate?: number | null; risk_reasons?: string[]; [key: string]: unknown } = {
     risk_level: cb.marketRiskLevel ?? 'unknown',
@@ -976,275 +971,17 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   if (distributionEnabled && pendingBuys.some(item => !planIdFromWatchPoints(item.watch_points))) {
     throw new Error('l4_distribution_pending_plan_missing')
   }
-  if (!distributionEnabled && !pendingBuys.some(item => planIdFromWatchPoints(item.watch_points)) && currentPositionCount >= maxPos && pendingBuys.length > 0) {
-    console.log(`[Intraday] Position cap ${currentPositionCount}/${maxPos} reached, evaluating replacements...`)
-
-    const { results: fullPositions } = await withD1ReadRetry(
-      'replacement_position_snapshot',
-      'paper_positions_full',
-      () => paperDomainDatabase(env).prepare(`
-        SELECT symbol, name, shares, avg_cost, entry_date, entry_price,
-               initial_stop, trailing_stop, tp1_price, tp1_hit, highest_since_entry
-        FROM paper_positions WHERE account_id=? AND shares>0
-      `).bind(paperAccountId()).all<any>(),
-    )
-
-    const weaknessScores: { symbol: string; score: number }[] = []
-    for (const pos of fullPositions ?? []) {
-      const daysHeld = pos.entry_date
-        ? Math.floor((paperExecutionNow() + 8 * 3600_000 - new Date(pos.entry_date + 'T00:00:00+08:00').getTime()) / 86400_000)
-        : 0
-      const score = fiveSlotHoldingWeaknessScore({
-        symbol: String(pos.symbol),
-        shares: Number(pos.shares ?? 0),
-        avgCost: Number(pos.avg_cost ?? 0),
-        lastPrice: posValueMap.get(pos.symbol) ?? Number(pos.avg_cost ?? 0),
-        initialStop: finiteNumber(pos.initial_stop),
-        trailingStop: finiteNumber(pos.trailing_stop),
-        highestSinceEntry: finiteNumber(pos.highest_since_entry),
-        daysHeld,
-        tp1Hit: Boolean(pos.tp1_hit),
-      })
-      weaknessScores.push({ symbol: pos.symbol, score })
-    }
-    weaknessScores.sort((a, b) => b.score - a.score)
-
-    const minHoldDays = cfg.position.swapMinHoldDays ?? 3
-    const autoSwapPlan = buildFiveSlotCapitalPlan({
-      account: {
-        cash: Number((acc as any).cash ?? 0),
-        totalPortfolio,
-        dailyRemaining: cfg.position.dailyBuyLimit,
-      },
-      marketRiskLevel: marketRisk.risk_level,
-      marketContext: allocatorMarketContext,
-      config: {
-        maxPositions: maxPos,
-        maxPctOfPortfolio: effectiveMaxPositionPct,
-        maxPctOfCash: cfg.position.maxPctOfCash,
-        dailyBuyLimit: cfg.position.dailyBuyLimit,
-        minPositionValue: cfg.position.minPositionValue ?? 30_000,
-        swapThreshold: cfg.position.swapThreshold,
-      },
-      holdings: (fullPositions ?? []).map((pos: any) => ({
-        symbol: String(pos.symbol),
-        shares: Number(pos.shares ?? 0),
-        avgCost: Number(pos.avg_cost ?? 0),
-        lastPrice: posValueMap.get(pos.symbol) ?? Number(pos.avg_cost ?? 0),
-        initialStop: finiteNumber(pos.initial_stop),
-        trailingStop: finiteNumber(pos.trailing_stop),
-        highestSinceEntry: finiteNumber(pos.highest_since_entry),
-        daysHeld: pos.entry_date
-          ? Math.floor((paperExecutionNow() + 8 * 3600_000 - new Date(String(pos.entry_date).slice(0, 10) + 'T00:00:00+08:00').getTime()) / 86400_000)
-          : 0,
-        tp1Hit: Boolean(pos.tp1_hit),
-      })),
-      candidates: pendingBuys.map((pending) => ({
-        symbol: pending.symbol,
-        confidence: pending.confidence,
-        score_v2: pending.score_v2 ?? null,
-        riskPct: pending.risk_pct,
-      })),
-    })
-
-    const soldSwapSymbols = new Set<string>()
-    for (const pending of [...pendingBuys]) {
-      if (dailySwaps >= maxSwaps) break
-      if ((fullPositions ?? []).length === 0) break
-
-      const replacementDecision = autoSwapPlan.decisions.get(pending.symbol)
-      if (replacementDecision?.action !== 'replace' || !replacementDecision.replaceSymbol) {
-        console.log(`[Swap] ${pending.symbol} allocator decision=${replacementDecision?.action ?? 'none'}, skip replacement`)
-        continue
-      }
-      const weakest = {
-        symbol: replacementDecision.replaceSymbol,
-        score: replacementDecision.replaceWeaknessScore ?? 0,
-      }
-      if (soldSwapSymbols.has(weakest.symbol)) continue
-      const weakPos = (fullPositions ?? []).find((p: any) => p.symbol === weakest.symbol)
-      if (!weakPos) continue
-
-      const replacementQuote = ohlcMap.get(pending.symbol)
-      const replacementPrice = priceMap.get(pending.symbol)
-      const replacementFill = resolveLimitBuyFill({
-        currentPrice: Number(replacementPrice ?? 0),
-        limitPrice: Number(pending.ml_entry_price ?? 0),
-        bestAsk: replacementQuote?.ask,
-        bestBid: replacementQuote?.bid,
-        intradayLow: replacementQuote?.low,
-        intradayHigh: replacementQuote?.high,
-        slippageTicks: cfg.position.fillSlippageTicks ?? 1,
-        requireBestAsk: true,
-      })
-      if (replacementQuote?.source !== 'shioaji' || !replacementFill.fillable || replacementFill.fillPrice == null) {
-        await recordPaperExecutionEvent(env, {
-          tradeDate: today,
-          symbol: pending.symbol,
-          eventType: 'pending_buy',
-          status: 'allocator_skip',
-          reason: 'auto_swap_replacement_not_executable',
-          detail: {
-            sell_symbol: weakest.symbol,
-            replacement_source: replacementQuote?.source ?? 'missing',
-            replacement_price: replacementPrice ?? null,
-            replacement_entry: pending.ml_entry_price ?? null,
-            fill_reason: replacementFill.reason,
-          },
-          source: 'auto_swap',
-        })
-        continue
-      }
-
-      const daysHeld = weakPos.entry_date
-        ? Math.floor((paperExecutionNow() + 8 * 3600_000 - new Date(weakPos.entry_date).getTime()) / 86400_000)
-        : 0
-      if (daysHeld < minHoldDays) {
-        console.log(`[Swap] ${weakest.symbol} held only ${daysHeld}d < ${minHoldDays}d, skip swap`)
-        continue
-      }
-
-      const weakPx = posValueMap.get(weakest.symbol) ?? weakPos.avg_cost
-      if (weakPos.tp1_price && weakPx >= weakPos.tp1_price * cfg.position.tp1ProximityRatio) {
-        console.log(`[Swap] ${weakest.symbol} near TP1 (${weakPx}/${weakPos.tp1_price}), skip swap`)
-        continue
-      }
-
-      const weakQuote = posQuoteMap.get(weakest.symbol)
-      if (!weakQuote) {
-        await recordPaperExecutionEvent(env, {
-          tradeDate: today,
-          symbol: weakest.symbol,
-          side: 'sell',
-          eventType: 'paper_order',
-          status: 'skipped',
-          reason: 'auto_swap_quote_unavailable',
-          detail: { replaced_by: pending.symbol, weakness_score: Math.round(weakest.score * 10) / 10 },
-          source: 'auto_swap',
-        })
-        continue
-      }
-      const sellFill = resolveMarketSellFill({
-        currentPrice: weakQuote.last,
-        bestBid: weakQuote.bid,
-        bestAsk: weakQuote.ask,
-        intradayLow: weakQuote.low,
-        intradayHigh: weakQuote.high,
-        slippageTicks: resolveFillSlippageTicks(cfg),
-        requireBestBid: true,
-      })
-      if (!sellFill.fillable || sellFill.fillPrice == null) {
-        await recordPaperExecutionEvent(env, {
-          tradeDate: today,
-          symbol: weakest.symbol,
-          side: 'sell',
-          eventType: 'paper_order',
-          status: 'skipped',
-          reason: 'auto_swap_sell_unfillable',
-          detail: {
-            replaced_by: pending.symbol,
-            weakness_score: Math.round(weakest.score * 10) / 10,
-            fill_reason: sellFill.reason,
-            quote_last: weakQuote.last,
-            quote_bid: weakQuote.bid ?? null,
-            quote_ask: weakQuote.ask ?? null,
-            quote_low: weakQuote.low ?? null,
-            quote_high: weakQuote.high ?? null,
-            quote_time: weakQuote.quoteTime ?? null,
-          },
-          source: 'auto_swap',
-        })
-        continue
-      }
-      const sellPrice = sellFill.fillPrice
-      const sellOrderIntent = buildStockVisionSellOrderIntent({
-        accountId: paperAccountId(),
-        tradeDate: today,
-        symbol: weakest.symbol,
-        limitPrice: sellPrice,
-        currentPrice: weakQuote.last,
-        shares: weakPos.shares,
-        reason: 'auto_swap',
-        strategyType: 'auto_swap',
-        marketRiskLevel: marketRisk.risk_level,
-        quote: {
-          bestBid: weakQuote.bid ?? null,
-          bestAsk: weakQuote.ask ?? null,
-          source: weakQuote.source ?? null,
-          quoteAgeMs: quoteAgeMs(weakQuote.quoteTime),
-        },
-      })
-      console.log(`[Swap] Replacing ${weakest.symbol}(weakness=${weakest.score.toFixed(1)}) with ${pending.symbol}(rank=${replacementDecision.candidateRank ?? 'na'})`)
-      const sellValue = sellPrice * weakPos.shares
-      const sellTax = calcTax(sellValue, cfg)
-      const sellComm = calcCommission(sellValue, cfg, weakPos.shares)
-      const sellProceeds = sellValue - sellTax - sellComm
-      const sellNote = buildSellOrderNote({
-        reason: 'auto_swap',
-        weakness_score: Math.round(weakest.score * 10) / 10,
-        candidate_rank: replacementDecision.candidateRank ?? null,
-        allocator_reason: replacementDecision.reason,
-        replaced_by: pending.symbol,
-        entry_date: weakPos.entry_date ?? null,
-        order_intent: sellOrderIntent,
-        order_legs: sellOrderIntent.orderLegs,
-      }, {
-        entryPrice: weakPos.entry_price ?? weakPos.avg_cost,
-        exitPrice: sellPrice,
-        shares: weakPos.shares,
-        commission: sellComm,
-        tax: sellTax,
-      })
-
-      await executeContinuousPaperBatch(env,[
-        paperDomainDatabase(env).prepare(`
-          INSERT INTO paper_orders (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, note, created_at)
-          VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, 'auto_swap', ?, datetime('now'))
-        `).bind(
-          paperAccountId(),
-          weakest.symbol,
-          weakPos.name ?? weakest.symbol,
-          weakPos.shares,
-          sellPrice,
-          sellComm,
-          sellTax,
-          sellProceeds,
-          sellNote,
-        ),
-        paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), weakest.symbol),
-      ])
-      const swapOrderId = await recordSellSettlement(paperDomainDatabase(env), env.KV, paperAccountId(), weakest.symbol, sellProceeds)
-      await recordPaperExecutionEvent(env, {
-        tradeDate: today,
-        symbol: weakest.symbol,
-        side: 'sell',
-        eventType: 'paper_order',
-        status: 'filled',
-        reason: 'auto_swap',
-        detail: {
-          replaced_by: pending.symbol,
-          weakness_score: Math.round(weakest.score * 10) / 10,
-          candidate_rank: replacementDecision.candidateRank ?? null,
-          allocator_reason: replacementDecision.reason,
-          fill_reason: sellFill.reason,
-          order_intent: sellOrderIntent,
-          order_legs: sellOrderIntent.orderLegs,
-          quote_last: weakQuote.last,
-          quote_bid: weakQuote.bid ?? null,
-          quote_ask: weakQuote.ask ?? null,
-          quote_low: weakQuote.low ?? null,
-          quote_high: weakQuote.high ?? null,
-          quote_time: weakQuote.quoteTime ?? null,
-        },
-        orderId: swapOrderId,
-        source: 'auto_swap',
-      })
-      acc.cash += sellProceeds
-
-      weaknessScores.shift()
-      soldSwapSymbols.add(weakest.symbol)
-      dailySwaps++
-    }
+  // Wei 2026-11-30: the legacy auto-swap (sell the weakest holding to make room) is removed. Without an
+  // L4 distribution plan a full book is never rotated: the pending buys are recorded as skipped and the
+  // position cap below keeps them from filling. No sell is issued on this path.
+  if (!distributionEnabled && currentPositionCount >= maxPos && pendingBuys.length > 0) {
+    console.warn(`[Intraday] position cap ${currentPositionCount}/${maxPos} without l4Distribution: no replacement`)
+    await Promise.all(pendingBuys.map(item => recordPaperExecutionEvent(env, {
+      tradeDate: today, symbol: item.symbol, side: 'buy', eventType: 'pending_buy', status: 'skipped',
+      reason: 'l4_distribution_required_for_replacement',
+      detail: { position_count: currentPositionCount, max_positions: maxPos },
+      source: 'intraday_entry',
+    })))
   }
 
   const atrMap = await batchGetAtrByDomain(env, pendingSymbols, today)

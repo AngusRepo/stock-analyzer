@@ -597,6 +597,14 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       f.ports.nowMs=Date.parse(sessions[2]+'T09:05:00+08:00')
       await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env,{halt:false,forceLiquidate:false,targetExposurePct:1,maxPositionPct:.2} as any))
     }
+    if(scenario==='odd_lot_fee') {
+      // 09:05 is before the odd-lot first match (09:10 until 2026-12-07): the 31-share hard stop waits, as in 2072.
+      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='sell'").get()?.n,0)
+      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE side='sell' ORDER BY id DESC LIMIT 1").get()?.reason,'tw_equity_odd_lot_waiting_first_match')
+      assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,31)
+      f.ports.nowMs=Date.parse(exitDay+'T09:15:00+08:00')
+      await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env,{halt:false,forceLiquidate:false,targetExposurePct:1,maxPositionPct:.2} as any))
+    }
     const exits:any[]=f.sqls.paper.prepare("SELECT * FROM paper_orders WHERE side='sell'").all()
     assert.equal(exits.length,1,JSON.stringify(f.sqls.paper.prepare("SELECT reason,detail_json FROM paper_execution_events WHERE side='sell'").all()))
     assert.match(exits[0].note,new RegExp('swing_'+(['closing_auction','clock_domain','odd_lot_fee'].includes(scenario)?'hard_stop':scenario)))

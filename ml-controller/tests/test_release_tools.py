@@ -1089,3 +1089,61 @@ def test_live_paper_authority_override_is_narrow():
             admission.live_paper_authority(paper, override)
     with pytest.raises(RuntimeError, match='live_paper_source_receipt_missing'):
         admission.live_paper_authority({'http_status': 200, 'body': {'status': 'PASS'}}, 'wei-go-20261120-r33-view')
+
+
+def _scripted_client(answers):
+    """httpx client whose GETs answer from `answers` in order: an int status (JSON {'n': i}) or an exception."""
+    import httpx
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer, json={'n': len(calls)}, request=request)
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls
+
+
+def test_release_read_retries_a_transient_cloud_run_answer_then_returns_it():
+    """11/29 46258415853: one 503 on the idle check's executions GET stopped the rollout. A 429/5xx or a
+    transport error on these read-only GETs is retried (twice, with backoff); the answer that follows is used."""
+    import httpx
+    import release_guard as guard
+    for first in (503, 500, 502, 504, 429, httpx.ConnectError('reset')):
+        client, calls = _scripted_client([first, 200])
+        slept = []
+        assert guard.read_json(client, 'https://run.example/x', {'pageSize': 1}, sleep=slept.append) == {'n': 2}
+        assert len(calls) == 2 and slept == [guard.READ_BACKOFF_S[0]]
+    client, calls = _scripted_client([503, 503, 200])
+    slept = []
+    assert guard.read_json(client, 'https://run.example/x', sleep=slept.append) == {'n': 3}
+    assert slept == list(guard.READ_BACKOFF_S)
+
+
+def test_release_read_still_stops_on_a_persistent_or_non_transient_answer():
+    import httpx
+    import release_guard as guard
+    client, calls = _scripted_client([503, 503, 503, 200])
+    with pytest.raises(httpx.HTTPStatusError, match='503'):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    assert len(calls) == guard.READ_ATTEMPTS == 3
+    client, calls = _scripted_client([httpx.ReadTimeout('t')] * 3)
+    with pytest.raises(httpx.ReadTimeout):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    for status in (400, 401, 403, 404):
+        client, calls = _scripted_client([status, 200])
+        with pytest.raises(httpx.HTTPStatusError, match=str(status)):
+            guard.read_json(client, 'https://run.example/x', sleep=lambda s: (_ for _ in ()).throw(AssertionError('no retry')))
+        assert len(calls) == 1
+
+
+def test_release_idle_executions_and_inventory_reads_go_through_the_retrying_read():
+    """Both Cloud Run reads of the rollout's idle/drift checks use read_json, so neither stops on one 503."""
+    import inspect
+    import release_guard as guard
+    import release_idle as idle
+    assert 'raise_for_status' not in inspect.getsource(idle.running_executions)
+    assert 'read_json(client, BASE' in inspect.getsource(idle.running_executions)
+    inventory = inspect.getsource(guard.inventory)
+    assert 'raise_for_status' not in inventory and inventory.count('read_json(client, BASE') == 2

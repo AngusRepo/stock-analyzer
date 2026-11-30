@@ -40,9 +40,10 @@ def _champion_rows(days: int = 12, stocks: int = 8, **attested) -> list[dict]:
     return rows
 
 
-def _run(monkeypatch, registry_rows, snapshot=None, rows=None):
+def _run(monkeypatch, registry_rows, snapshot=None, rows=None, pool_entry=None):
     """`registry_rows`: the whole registry the indexed version lookup sees; `snapshot`: the capped lifecycle read."""
-    pool = {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT, "checksum": CHECKSUM.upper()}}}
+    entry = {"version": VERSION, "serving_artifact_id": ARTIFACT, "checksum": CHECKSUM.upper()}
+    pool = {"models": {MODEL: pool_entry if pool_entry is not None else entry}}
     looked_up = []
 
     def version_rows(pairs):
@@ -132,6 +133,26 @@ def test_unbound_version_ic_by_version_agrees_with_the_gate(monkeypatch):
     assert serving["serving_version"] is True
     assert serving["status"] == info["status"] != "computed"
     assert serving["root_cause"] == "artifact_identity_mismatch"
+
+
+def test_same_id_with_another_checksum_fails_closed_and_checksum_case_does_not_matter(monkeypatch):
+    info = _run(monkeypatch, [_registry(checksum="sha256:other")])
+    assert info["evaluation_contract"]["champion_identity_binding"] == "row_identity"
+    assert info["status"] != "computed"
+    assert info["diagnostics"]["artifact_identity_mismatch_rows"] == 12 * 8
+    info = _run(monkeypatch, [_registry(checksum=CHECKSUM.upper())])
+    assert info["evaluation_contract"]["champion_identity_binding"] == "registry_version"
+    assert info["status"] == "computed"
+
+
+def test_champion_without_a_serving_identity_fails_closed(monkeypatch):
+    # The pointer's artifact is missing from the registry or its checksum is malformed: the pool entry has a
+    # version but no id + checksum, so no row (attested or not) can count.
+    for rows in (_champion_rows(), _champion_rows(artifact_id="lgbm-art-other", artifact_checksum="sha256:other")):
+        info = _run(monkeypatch, [_registry()], rows=rows, pool_entry={"version": VERSION})
+        assert info["evaluation_contract"]["champion_identity_binding"] == "identity_unavailable"
+        assert info["status"] != "computed"
+        assert info["diagnostics"]["artifact_identity_mismatch_rows"] == 12 * 8
 
 
 def test_registry_version_lookup_is_one_index_search_per_champion(monkeypatch):

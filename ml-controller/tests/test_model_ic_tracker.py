@@ -818,3 +818,31 @@ def test_live_gate_decision_ignores_ic_by_version():
     without = _live_gate_decision(model_name="LightGBM", per_model_ic=stripped, min_samples=4)
     assert with_track == without
     assert with_track["metrics"]["production_ic"] is None
+
+
+def test_row_identity_required_holds_unattested_champion_rows_to_the_identity():
+    rows = _two_day_rows("LightGBM")
+    required = compute_weekly_ic_from_rows(
+        rows, min_samples=4, min_dates=2, all_tracked=("LightGBM",),
+        expected_artifact_versions={"LightGBM": "vServed"},
+        expected_artifact_identities={"LightGBM": {"artifact_id": _CHAMPION_ID, "checksum": _CHAMPION_CHECKSUM}},
+        row_identity_required=frozenset({"LightGBM"}),
+    )["LightGBM"]
+    assert required["root_cause"] == "artifact_identity_mismatch"
+    assert required["diagnostics"]["artifact_identity_mismatch_rows"] == 6
+    assert required["evaluation_contract"]["artifact_identity_policy"] == "exact_match_required"
+    assert required["ic_by_version"]["vServed"]["status"] == required["status"]
+    # Required with no expected identity: nothing can be proven, so every row is rejected.
+    no_identity = compute_weekly_ic_from_rows(
+        rows, min_samples=4, min_dates=2, all_tracked=("LightGBM",),
+        expected_artifact_versions={"LightGBM": "vServed"}, expected_artifact_identities={},
+        row_identity_required=frozenset({"LightGBM"}),
+    )["LightGBM"]
+    assert no_identity["diagnostics"]["artifact_identity_mismatch_rows"] == 6
+    attested = _two_day_rows("LightGBM", artifact_id=_CHAMPION_ID, checksum=_CHAMPION_CHECKSUM)
+    assert compute_weekly_ic_from_rows(
+        attested, min_samples=4, min_dates=2, all_tracked=("LightGBM",),
+        expected_artifact_versions={"LightGBM": "vServed"},
+        expected_artifact_identities={"LightGBM": {"artifact_id": _CHAMPION_ID, "checksum": _CHAMPION_CHECKSUM}},
+        row_identity_required=frozenset({"LightGBM"}),
+    )["LightGBM"]["status"] == "computed"

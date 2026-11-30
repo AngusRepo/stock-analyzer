@@ -293,6 +293,12 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
                 # name the serving artifact, so every row must attest the id + checksum (fail closed).
                 champion_identity_binding[str(name)] = "row_identity"
                 row_identity_required.add(str(name))
+        elif version:
+            # The pool names a version but no serving id + checksum (pointer artifact not in the registry, or a
+            # malformed checksum): nothing ties the version to an artifact, so no row can count (fail closed).
+            expected_artifact_identities[str(name)] = {"artifact_id": "", "checksum": ""}
+            champion_identity_binding[str(name)] = "identity_unavailable"
+            row_identity_required.add(str(name))
 
     registry_shadow_selection = build_live_shadow_candidate_selection(
         registry_rows,

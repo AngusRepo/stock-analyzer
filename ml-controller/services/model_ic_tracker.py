@@ -425,6 +425,9 @@ def _compute_ic(
                 diag["prediction_target_semantic_mismatch_rows"] += 1
                 continue
         expected_identity = (expected_artifact_identities or {}).get(model_name)
+        if expected_identity is None and model_name in identity_required_models:
+            # Identity is required but none is expected: no row can prove it (fail closed).
+            expected_identity = _UNVERIFIABLE_IDENTITY
         if expected_identity is not None and not _row_must_match_identity(
                 model_name, artifact_identity, identity_required=model_name in identity_required_models):
             # Champion rows have never carried artifact_id/checksum (only the

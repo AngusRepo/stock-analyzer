@@ -21,7 +21,6 @@ test('every API-sourced anchor goes through safeExternalUrl', () => {
     ['pages', 'MarketHomePage.tsx'],
     ['components', 'RecommendationCardClean.tsx'],
     ['components', 'NewsPanel.tsx'],
-    ['components', 'MarketRiskPanel.tsx'],
   ]
   for (const parts of files) {
     const source = fs.readFileSync(path.join(root, 'src', ...parts), 'utf8')

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { isFixedVerificationFailure, maturityProgress, routeCalibrationSplitCounts } from './pipelineDecisionMaturity'
+import { isFixedVerificationFailure, maturityProgress, pipelineSourceErrorKind, routeCalibrationSplitCounts, unavailableStage } from './pipelineDecisionMaturity'
 import {
   STRATEGY_ROUTE_MIN_TOTAL_DATES,
   STRATEGY_ROUTE_MIN_TRAIN_DATES,
@@ -286,4 +286,18 @@ test('sector readiness accepts three immutable layers, rejects future or incompl
     db.exec("UPDATE sector_flow_pit_generations_v1 SET available_at='2026-09-08T15:00:00Z'; UPDATE sector_taxonomy_snapshot_runs_v1 SET status='pending' WHERE snapshot_id='industry'")
     assert.equal(db.prepare(sql).get('2026-09-09')?.signal_dates, 0)
   } finally { db.close() }
+})
+
+test('maturity: a read failure is a source error kind, never a gate blocker carrying the raw message', () => {
+  const overloaded = 'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+  assert.equal(pipelineSourceErrorKind(overloaded), 'd1_overloaded')
+  assert.equal(pipelineSourceErrorKind('D1_ERROR: no such table: x'), 'query_failed')
+  const stage = unavailableStage('threshold_margin_affinity_v2', 'L1', 'T', '2026-11-27', 'src',
+    [overloaded, null, 'D1_ERROR: no such column: y', 'canonical_run_head_missing'])
+  assert.deepEqual(stage.blockers, ['canonical_run_head_missing'])
+  assert.deepEqual(stage.source_errors, ['d1_overloaded', 'query_failed'])
+  assert.ok(!JSON.stringify(stage).includes('D1_ERROR'), 'the raw message stays out of the packet')
+  const clean = unavailableStage('oof_redundancy', 'L1.25', 'O', '2026-11-27', 'src', ['strategy_route_nav_publication_or_execution_unverified'])
+  assert.deepEqual(clean.blockers, ['strategy_route_nav_publication_or_execution_unverified'])
+  assert.equal('source_errors' in clean, false)
 })

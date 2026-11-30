@@ -815,12 +815,12 @@ function TradeHistory() {
 
 function BotStatusPanel() {
   const { data: risk, isError: riskError, refetch: refetchRisk } = useQuery({
-    queryKey: ['market', 'risk'],
-    queryFn: marketApi.risk,
+    queryKey: ['market', 'risk', 'runtime'],
+    queryFn: marketApi.riskRuntime,
     staleTime: 5 * 60_000,
   })
 
-  // The level Paper buys/halts use (GET /market/risk runtimeRisk); the UI applies no score cuts.
+  // The level Paper buys/halts use (GET /market/risk/runtime runtimeRisk); the UI applies no score cuts.
   const trading = tradingMarketRisk(risk)
   const ShieldIcon = { alert: ShieldAlert, check: ShieldCheck, neutral: Shield }[marketRiskShield(trading)]
 

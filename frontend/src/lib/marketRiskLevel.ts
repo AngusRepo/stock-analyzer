@@ -50,7 +50,7 @@ function finiteOrNull(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-/** The level Paper buys/halts use, from GET /market/risk `runtimeRisk` (never the factor packet level). */
+/** The level Paper buys/halts use, from GET /market/risk/runtime `runtimeRisk` (never the factor packet level). */
 export function tradingMarketRisk(payload: any): TradingMarketRisk {
   const runtime = payload?.runtimeRisk
   const status = runtime?.status

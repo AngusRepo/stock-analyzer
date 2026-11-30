@@ -15,6 +15,7 @@ import {
   TrendingDown,
 } from 'lucide-react'
 import AppShell from '@/components/AppShell'
+import { useAuth } from '@/_core/hooks/useAuth'
 import { DeferredRender } from '@/components/DeferredRender'
 import { GroupFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import { MarketRiskDetailBreakdown } from '@/components/MarketRiskDetailBreakdown'
@@ -1437,19 +1438,32 @@ function HomeBootOverlay() {
   )
 }
 
+// /api/recommendations/* needs a login (401 otherwise): signed-out visitors get one sign-in row, no requests.
+function HomeSignInRow({ onLogin }: { onLogin: () => void }) {
+  return (
+    <section data-home-signin className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-slate-950/60 px-4 py-3">
+      <p className="text-sm text-slate-300">選股推薦名單與產業資金動向需要登入後查看。</p>
+      <button type="button" onClick={onLogin} className="rounded-md border border-cyan-300/40 px-3 py-1.5 text-sm text-cyan-100 hover:bg-cyan-300/10">登入</button>
+    </section>
+  )
+}
+
 export default function MarketHomePage() {
   const [recoDetailSlot, setRecoDetailSlot] = useState<HTMLDivElement | null>(null)
+  const { isAuthenticated, loading: authLoading, login } = useAuth()
   useQuery({
     queryKey: recommendationDailyKey(),
     queryFn: () => recommendationsApi.daily(undefined, { view: 'card' }),
     staleTime: queryTtl.dailyDecision,
     retry: 1,
+    enabled: isAuthenticated,
   })
   useQuery({
     queryKey: ['recommendations', 'factor-flow-map', 'groups', 10, 'industry_theme', null],
     queryFn: () => recommendationsApi.factorFlowMap({ days: 10, includeMovers: 0, layer: 'industry_theme' }),
     staleTime: 30 * 60_000,
     retry: 1,
+    enabled: isAuthenticated,
   })
 
   return (
@@ -1461,7 +1475,12 @@ export default function MarketHomePage() {
           <h1 className="text-lg font-bold text-slate-100" title="資料來源：FinLab、證交所、櫃買中心、期交所">市場總覽</h1>
 
           <MarketOverviewBlock />
-          {/* DeferredRender shows a labelled loading skeleton until the section nears the viewport. */}
+          {!isAuthenticated ? (
+            authLoading
+              ? <DataState kind="loading" title="確認登入狀態" />
+              : <HomeSignInRow onLogin={login} />
+          ) : (
+          /* DeferredRender shows a labelled loading skeleton until the section nears the viewport. */
           <DeferredRender className="sv-home-deferred-section" minHeight={760}>
             {/* 桌機 1:1 並排；當天沒有推薦（名單只剩空狀態一行）時改上下排，避免左欄下方整片空白。 */}
             <HomeRecoDetailSlot.Provider value={recoDetailSlot}>
@@ -1476,6 +1495,7 @@ export default function MarketHomePage() {
             />
             </HomeRecoDetailSlot.Provider>
           </DeferredRender>
+          )}
         </main>
       </div>
     </AppShell>

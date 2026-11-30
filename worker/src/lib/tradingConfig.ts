@@ -215,6 +215,7 @@ export interface TradingConfig {
     maxQuoteAgeMs: number        // broker quote 最大可接受延遲（預設 60000ms）
     maxEntryChasePct: number     // 強勢股盤中追價上限（預設 0.006 = 0.6%）
     strongBreakoutMaxEntryChasePct: number // 量價確認突破追價上限（預設 0.018 = 1.8%）
+    l4EntryContinuationDeadline: string // L4 第一筆成交後續買截止（台灣時間 HH:MM，預設 13:20，不晚於 13:21）
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -533,6 +534,7 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
     maxQuoteAgeMs: 60_000,
     maxEntryChasePct: 0.006,
     strongBreakoutMaxEntryChasePct: 0.018,
+    l4EntryContinuationDeadline: '13:20',
     // 2026-04-18 #36
     riskPctBaseline: 0.01,
     riskPctBuy: 0.015,
@@ -1641,6 +1643,17 @@ export async function restoreSnapshot(
 
 // ─── C4: Config Validation ──────────────────────────────────────────────────
 
+/**
+ * L4-FILL-WINDOW-EXTEND: position.l4EntryContinuationDeadline on tradeDate, or null when it is not
+ * HH:MM Taiwan time after the 09:00 open and no later than the 13:21 entry-authorization limit.
+ */
+export function l4EntryContinuationDeadlineMs(tradeDate: string, hhmm: unknown): number | null {
+  if (typeof hhmm !== 'string' || !/^\d{2}:\d{2}$/.test(hhmm) || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return null
+  const ms = Date.parse(`${tradeDate}T${hhmm}:00+08:00`)
+  return Number.isFinite(ms) && ms > Date.parse(`${tradeDate}T09:00:00+08:00`)
+    && ms <= Date.parse(`${tradeDate}T13:21:00+08:00`) ? ms : null
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
@@ -1721,6 +1734,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.maxEntryChasePct must be 0-0.03')
   if (!isFiniteNumber(config.position.strongBreakoutMaxEntryChasePct) || config.position.strongBreakoutMaxEntryChasePct < 0 || config.position.strongBreakoutMaxEntryChasePct > 0.03)
     errors.push('position.strongBreakoutMaxEntryChasePct must be 0-0.03')
+  if (l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
+    errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)
     errors.push('barrier.upperMult must be 0.5-10')
   if (config.barrier.lowerMult < 0.5 || config.barrier.lowerMult > 10)

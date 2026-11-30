@@ -27,10 +27,11 @@ export function swingExecutionAuthorization(decision: SwingEntryDecision | undef
 export type SwingExecutionAuthorization = NonNullable<ReturnType<typeof swingExecutionAuthorization>>
 
 export function swingExecutionRejection(authorization: SwingExecutionAuthorization | null,
-  input: { nowMs: number; fillPrice: number; limitPrice: number; limitUp: number }) {
+  input: { nowMs: number; fillPrice: number; limitPrice: number; limitUp: number; continuationUntilMs?: number | null }) {
   if (!authorization) return 'swing_execution_window_or_price_changed'
+  // An L4 entry continuation's deadline is fixed at its first fill (L4-FILL-WINDOW-EXTEND).
   if (!Number.isFinite(input.nowMs) || input.nowMs < authorization.signalMs
-    || input.nowMs >= authorization.submitUntilMs) return 'swing_next_bar_submission_missed'
+    || input.nowMs >= (input.continuationUntilMs ?? authorization.submitUntilMs)) return 'swing_next_bar_submission_missed'
   if (![input.fillPrice, input.limitPrice, input.limitUp].every(v => Number.isFinite(v) && v > 0))
     return 'swing_execution_window_or_price_changed'
   if (Math.max(input.fillPrice, input.limitPrice) > authorization.maxBuyPrice) return 'swing_chase_limit'

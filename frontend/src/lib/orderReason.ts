@@ -67,6 +67,7 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   l4_target_missing: '缺 L4 目標權重',
   l4_target_reconciliation: 'L4 目標與持倉對帳中',
   l4_target_remaining: 'L4 目標尚有剩餘股數',
+  l4_target_capped: 'L4 目標受預算或上限限制，進場完成',
   l4_sparse_weight: 'L4 權重過小，不進場',
   l4_distribution_execution_plan_expired: 'L4 執行計畫已過期',
   l4_distribution_execution_plan_not_found: '找不到 L4 執行計畫',

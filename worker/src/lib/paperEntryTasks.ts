@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from './tradingConfig'
+import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, l4EntryContinuationDeadlineMs, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -35,7 +35,7 @@ import { mergeIntradayPortfolioRisk, readP9IntradayHalt, checkP9IntradayDrawdown
 import { checkP8DailyPnl } from './riskChecks/p8DailyPnl'
 import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
 import { acquirePaperBuyIntent, completePaperBuyIntent, l4BuySettlementStatements } from './paperOrderIntent'
-import { readL4EntryContinuation, validateEntryAuthorization, type L4EntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
+import { L4_ENTRY_CONTINUATION_UNTIL_NOTE, l4ContinuationUntilMs, readL4EntryContinuation, recordL4EntryCappedCompletion, validateEntryAuthorization, type L4EntryAuthorization, type L4EntryContinuation } from './l4EntryContinuation'
 import { evaluatePreTradeExecution, type PreTradeMomentumContext, type PreTradeOhlcvTradePlan } from './preTradeExecutionPolicy'
 import { resolveAdaptiveExecutionPolicy } from './executionAdaptivePolicy'
 import {
@@ -699,7 +699,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const or15BarSources = new Map<string, string>()
   const or15BarErrors = new Map<string, string>()
   if (paperSwingOwner) {
-    const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct)
+    // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
+    const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,async (pending,plan) => {
+      if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
+      const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
+      return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
+    })
     await Promise.all(pendingBuys.map(async pending => {
       const receipt = await assess(pending,priceMap.get(pending.symbol) ?? NaN,ohlcMap.get(pending.symbol))
       const a = receipt.assessment
@@ -1478,6 +1483,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   let stateChanged = false
   const l4HardVetoes = new Set<string>()
   const executionEvents: PendingBuyExecutionEvent[] = []
+  const cappedL4Completions: { symbol: string; detail: string }[] = []
   const executionAuditEvents: { symbol: string; status: string; reason: string; detail?: string | null }[] = []
   const recordExecutionEvent = (
     symbol: string,
@@ -1856,9 +1862,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       return { book, l5, quality: quoteQualityFromL5(l5, l5Thresholds) }
     }
     let oddLotBookChecked = false
+    let sizingReason: string | null = null
+    let sizingBudgetCap: number | null = null
     if (l4PlanId && finLabL5Quality?.status !== 'pass') {
       // Size the L4 target without the board-lot L5 veto; this decision cannot execute.
       const sizing = await buildExecutionAllocatorPlan(pending, s12Sidecar, finLabL5Quality, true)
+      sizingReason = sizing.decision?.reason ?? null
+      sizingBudgetCap = sizing.decision && ['buy', 'add'].includes(sizing.decision.action) ? sizing.decision.budgetCap : null
       if (sizing.decision && ['buy', 'add'].includes(sizing.decision.action)
         && sizing.decision.budgetCap < pending.ml_entry_price * 1000) {
         const { odd, oddL5, quality } = await fetchOddLotL5()
@@ -1871,8 +1881,33 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const allocatorPlan = await buildExecutionAllocatorPlan(pending, s12Sidecar, finLabL5Quality)
     const allocatorDecision = allocatorPlan.decision
     if (allocatorDecision) recordAllocatorDecision(pending.symbol, allocatorDecision, allocatorPlan.context)
+    // L4-FILL-LOT-REMAINDER: a continuation whose price and deadline still hold, but whose budget or caps
+    // (name cap, G14, fees, cash) cannot buy one more share, is a completed entry, not a waiting remainder.
+    // A price above the original max price or a passed deadline keeps the original behaviour.
+    const entryContinuation = allocatorPlan.context.l4_entry_continuation as L4EntryContinuation | null
+    const completeCappedL4Entry = async (cause: string, entryPrice: number) => {
+      const continuation = entryContinuation
+      if (!continuation || continuation.remainingShares <= 0 || !(entryPrice > 0)
+        || entryPrice > continuation.authorization.maxPrice || paperExecutionNow() >= continuation.continuationUntilMs) return false
+      const detail = l4CappedEntryDetail(continuation, cause)
+      recordExecutionEvent(pending.symbol, 'filled', L4_TARGET_CAPPED_REASON, detail)
+      // The rotation gate's evidence is written only after this terminal state is persisted (end of tick).
+      cappedL4Completions.push({ symbol: pending.symbol, detail })
+      stateChanged = true
+      return true
+    }
+    // A budget cap below one share at the current price (at most the limit price) cannot buy at any book,
+    // so a spent continuation completes here, before odd-lot books or other gates can hold it waiting.
+    const budgetCapBeforeBooks = allocatorDecision && ['buy', 'add'].includes(allocatorDecision.action)
+      ? allocatorDecision.budgetCap : sizingBudgetCap
+    if (budgetCapBeforeBooks != null && price > 0 && Math.floor(budgetCapBeforeBooks / price) < 1
+      && await completeCappedL4Entry('budget_below_one_share', price)) continue
     if (!allocatorDecision || allocatorDecision.action === 'skip' || allocatorDecision.action === 'hold') {
       const reason = allocatorDecision?.reason ?? 'allocator_no_plan'
+      // A board-lot L5 veto must not hide a spent budget: that entry is complete whatever the book shows.
+      const budgetSpent = reason === 'l4_target_met_or_cash_reserved'
+        || (reason === 'l4_hard_risk_veto' && sizingReason === 'l4_target_met_or_cash_reserved')
+      if (budgetSpent && await completeCappedL4Entry('l4_target_met_or_cash_reserved', price)) continue
       recordActiveExecutionStatus(
         pending.symbol,
         'checked_waiting',
@@ -2268,7 +2303,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       paperOr15Owner ? 0 : s12AssistEntryOverlay?.maxEntryChasePct != null
         ? Math.max(adaptivePolicy.policy.strongBreakoutMaxEntryChasePct, s12AssistEntryOverlay.maxEntryChasePct)
         : adaptivePolicy.policy.strongBreakoutMaxEntryChasePct
-    if (paperSwingOwner && paperExecutionNow() >= (swingSidecars.get(pending.symbol)?.submitUntilMs ?? 0)) {
+    // An L4 entry continuation's deadline was fixed at its first fill; a first entry keeps the signal's window.
+    if (paperSwingOwner && paperExecutionNow() >= (entryContinuation?.continuationUntilMs ?? swingSidecars.get(pending.symbol)?.submitUntilMs ?? 0)) {
       recordActiveExecutionStatus(pending.symbol,'checked_waiting','swing_next_bar_submission_missed')
       continue
     }
@@ -2464,7 +2500,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'risk_kill_switch_active', 'trading:risk_config')
       continue
     }
-    const entryContinuation=allocatorPlan.context.l4_entry_continuation as L4EntryContinuation|null
     if (dailyBuyOrderCount >= riskCfg.order.maxDailyBuyOrders && !entryContinuation) {
       recordActiveExecutionStatus(
         pending.symbol,
@@ -2474,8 +2509,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       )
       break
     }
-    if (dailyBuyTotal >= DAILY_BUY_LIMIT) break
-    if (acc.cash < cfg.position.minCashToTrade) break
+    if (dailyBuyTotal >= DAILY_BUY_LIMIT) {
+      if (await completeCappedL4Entry('daily_buy_limit_reached', limitPrice)) continue
+      break
+    }
+    if (acc.cash < cfg.position.minCashToTrade) {
+      if (await completeCappedL4Entry('cash_below_min_to_trade', limitPrice)) continue
+      break
+    }
 
     const recSector = (await databaseForDataDomain(env, 'core').prepare('SELECT sector FROM stocks WHERE symbol=?').bind(pending.symbol).first<any>())?.sector ?? 'UNKNOWN'
     if ((sectorCountMap.get(recSector) ?? 0) >= riskCfg.position.maxPerSector && allocatorDecision.action!=='add') {
@@ -2594,8 +2635,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'or15_fill_below_structural_stop')
       continue
     }
-    let { shares, isOddLot } = entrySizingLot(budget, fillPrice, entryContinuation?.remainingShares ?? null)
+    // G5 checks an order's value at its limit price. A continuation's budget is what the original has left,
+    // so size it at the limit price; a fill-price size can exceed that budget and be blocked as a hard risk.
+    // Its fees must also fit cash and the daily buy limit, or the final cost check skips it on every tick.
+    const continuationLot = entryContinuation ? entryContinuationLot(budget, limitPrice, entryContinuation.remainingShares,
+      Math.min(acc.cash, dailyRemaining), (value, n) => calcCommission(value, cfg, n)) : null
+    let { shares, isOddLot } = continuationLot ?? entrySizingLot(budget, fillPrice, null)
     if (shares < 1) {
+      if (await completeCappedL4Entry(continuationLot?.feeLimited ? 'fees_exceed_cash_or_daily_limit' : 'budget_below_one_share', limitPrice)) continue
       console.log('[Intraday] shares<1, skip', pending.symbol)
       continue
     }
@@ -2623,10 +2670,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     if (paperRiskValidation.adjustedOrder) {
       const cappedShares = Math.min(shares, paperRiskValidation.adjustedOrder.shares)
+      // A continuation cut below one board lot by G14 continues as an odd lot (AUD-5), not a completion.
+      if (entryContinuation && !isOddLot && cappedShares >= 1 && cappedShares < 1000) isOddLot = true
       // This execution path consumes one authoritative lot book at a time.
       // Preserve the selected lot type when applying G14 participation caps.
       shares = isOddLot ? Math.min(999, cappedShares) : Math.floor(cappedShares / 1000) * 1000
       if (shares < 1) {
+        if (await completeCappedL4Entry('paper_order_risk_adjustment_below_lot', limitPrice)) continue
         recordActiveExecutionStatus(
           pending.symbol,
           'checked_waiting',
@@ -2637,7 +2687,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       }
     }
     if(entryContinuation) {
-      if(limitPrice>entryContinuation.authorization.maxPrice || paperExecutionNow()>=entryContinuation.authorization.expiresAtMs) {
+      if(limitPrice>entryContinuation.authorization.maxPrice || paperExecutionNow()>=entryContinuation.continuationUntilMs) {
         recordActiveExecutionStatus(pending.symbol,'checked_waiting','l4_original_entry_price_or_deadline')
         continue
       }
@@ -2660,6 +2710,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           : fetchBoardLotL5(),
       })
       if (relock.status !== 'locked') {
+        if (relock.reason === 'entry_lot_locked_budget_below_odd_share' && await completeCappedL4Entry(relock.reason, limitPrice)) continue
         recordActiveExecutionStatus(pending.symbol, relock.status, relock.reason, relock.detail)
         continue
       }
@@ -2983,6 +3034,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const swingRejection = paperSwingOwner ? swingExecutionRejection(swingAuthorization, {
       nowMs: paperExecutionNow(), fillPrice, limitPrice,
       limitUp: resolveTwEquityPriceBand(Number(currentOhlc?.referencePrice ?? prevCloseMap.get(pending.symbol))).limitUp ?? 0,
+      continuationUntilMs: entryContinuation?.continuationUntilMs ?? null,
     }) : null
     if (swingRejection) {
       recordActiveExecutionStatus(pending.symbol,'checked_waiting',swingRejection,
@@ -3012,9 +3064,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const entryAuthorization:L4EntryAuthorization|null=targetPlanId && review ?
       entryContinuation?.authorization ?? validateEntryAuthorization({schema:'l4-entry-authorization-v1',
         id:`${targetPlanId}:${review}:${today}:${pending.symbol}`,planId:targetPlanId,review,tradeDate:today,
-        symbol:pending.symbol,requestedShares,maxPrice:limitPrice,grossBudget:budget,
+        symbol:pending.symbol,requestedShares:l4EntryTargetShares({orderShares:requestedShares,grossBudget:budget,maxPrice:limitPrice,
+          riskCapShares:g14ParticipationCapShares(avgVolume20dMap.get(pending.symbol), riskCfg.order.maxVolumeParticipation)}),
+        maxPrice:limitPrice,grossBudget:budget,
         expiresAtMs:swingAuthorization?.submitUntilMs ?? Math.min(paperExecutionNow()+60000,Date.parse(`${today}T13:20:00+08:00`))}) : null
-    if(entryAuthorization && (paperExecutionNow()>=entryAuthorization.expiresAtMs || fillPrice>entryAuthorization.maxPrice
+    // The first fill fixes the continuation deadline from KV once; continuations carry it unchanged.
+    const entryContinuationUntilMs=entryAuthorization ? entryContinuation?.continuationUntilMs
+      ?? l4ContinuationUntilMs(entryAuthorization,l4EntryContinuationDeadlineMs(today,cfg.position.l4EntryContinuationDeadline)) : null
+    if(entryAuthorization && (paperExecutionNow()>=(entryContinuation?.continuationUntilMs ?? entryAuthorization.expiresAtMs) || fillPrice>entryAuthorization.maxPrice
       || shares+(entryContinuation?.filledShares ?? 0)>entryAuthorization.requestedShares)) throw new Error('l4_entry_fill_outside_original_authorization')
     const currentTargetPosition = targetPlanId ? await paperDomainDatabase(env).prepare('SELECT shares FROM paper_positions WHERE account_id=? AND symbol=?')
       .bind(paperAccountId(),pending.symbol).first<{shares:number}>() : null
@@ -3128,6 +3185,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             exit_input_source: fillExit.inputSource,
             l4_plan_id: targetPlanId,
             entry_authorization: entryAuthorization,
+            ...(entryContinuationUntilMs != null ? { [L4_ENTRY_CONTINUATION_UNTIL_NOTE]: entryContinuationUntilMs } : {}),
             // Native Paper depth matching is terminal: no broker ROD remains.
             paper_child_terminal: true,
             execution_policy: paperSwingOwner ? SWING_POLICY_VERSION : env.PAPER_INTRADAY_ENTRY_OWNER,
@@ -3176,7 +3234,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         // Publish shares, the order, T+2 liability and completion atomically.
         ...(targetPlanId ? l4BuySettlementStatements(env, {symbol:pending.symbol,totalCost,tradeDate:today,
           settlementDate:settleDate,intentKey:intent.intentKey,status:isPartialFill ? 'partial' : 'filled'}) : []),
-      ],paperSwingOwner ? swingAuthorization?.submitUntilMs : undefined)
+      ],paperSwingOwner ? entryContinuation?.continuationUntilMs ?? swingAuthorization?.submitUntilMs : undefined)
     } catch (error) {
       await completePaperBuyIntent(
         env,
@@ -3326,6 +3384,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   if (executionEvents.length > 0) {
     await markPendingBuyExecutionEvents(env, today, pendingBuys, executionEvents, { stage: 'intraday_check', execution_events: executionAuditEvents })
+    // L4-FILL-LOT-REMAINDER: a failed write only withholds the rotation allowance; it never reopens the entry.
+    for (const completion of cappedL4Completions) await recordL4EntryCappedCompletion(env, today, completion.symbol, completion.detail)
   } else if (stateChanged) {
     await persistPendingBuyActiveState(env, today, pendingBuys, { stage: 'intraday_check', execution_events: executionAuditEvents })
   } else if (executionAuditEvents.length > 0) {
@@ -3355,6 +3415,24 @@ export type EntryLotRelock =
  * its lot type; a board lot cannot be bought for fewer than 1000 shares). A continuation is sized to
  * its remaining shares here, before the order risk check sees it.
  */
+/**
+ * An entry continuation's lot, sized at its limit price, whose value plus commission fits spendCap (cash and
+ * the daily buy limit, which count fees). Every fill is at or below the limit price, so the order's final
+ * cost check passes. feeLimited: the budget buys a share, but not with its fees.
+ */
+export function entryContinuationLot(budget: number, limitPrice: number, remainingShares: number, spendCap: number,
+  commission: (value: number, shares: number) => number) {
+  const fits = (shares: number) => shares >= 1 && limitPrice * shares + commission(limitPrice * shares, shares) <= spendCap
+  const lot = entrySizingLot(budget, limitPrice, remainingShares)
+  if (lot.shares < 1 || fits(lot.shares)) return { ...lot, feeLimited: false }
+  if (!lot.isOddLot) for (let shares = lot.shares - 1000; shares >= 1000; shares -= 1000)
+    if (fits(shares)) return { shares, isOddLot: false, feeLimited: false }
+  // Below one board lot: the most odd shares whose value plus fee fits (each step lowers the fee too).
+  let shares = Math.min(999, remainingShares, Math.floor(Math.min(budget, spendCap) / limitPrice))
+  while (shares >= 1 && !fits(shares)) shares = Math.min(shares - 1, Math.floor((spendCap - commission(limitPrice * shares, shares)) / limitPrice))
+  return shares >= 1 ? { shares, isOddLot: true, feeLimited: false } : { shares: 0, isOddLot: true, feeLimited: true }
+}
+
 export function entrySizingLot(budget: number, fillPrice: number, continuationRemainingShares: number | null) {
   const remaining = continuationRemainingShares
   const fullLots = Math.floor(budget / (fillPrice * 1000))
@@ -3364,6 +3442,32 @@ export function entrySizingLot(budget: number, fillPrice: number, continuationRe
   }
   const shares = Math.floor(budget / fillPrice)
   return { shares: remaining == null ? shares : Math.min(shares, remaining), isOddLot: true }
+}
+
+/**
+ * An original L4 entry authorizes the L4 target, not the first order's whole lots: the most shares the
+ * gross budget buys at the authorization's max price. Every fill is at or below maxPrice, so fills up to
+ * the target stay within grossBudget. The first order (whole lots when the budget buys one) leaves the
+ * remainder to the continuation, which entrySizingLot sends as an odd lot below 1000 shares. Never below
+ * the first order, which the authorization must cover (no remainder then). G14 checks each order against the
+ * 20d participation cap, so the target is capped there too: a continuation never buys back a G14 cut, and the
+ * original with its continuations never adds up past the cap.
+ */
+export function l4EntryTargetShares(input: { orderShares: number; grossBudget: number; maxPrice: number; riskCapShares?: number | null }): number {
+  const budgetShares = input.grossBudget > 0 && input.maxPrice > 0 ? Math.floor(input.grossBudget / input.maxPrice) : 0
+  return Math.max(input.orderShares, Math.min(budgetShares, input.riskCapShares ?? Infinity))
+}
+
+/** validateOrder's G14 cap in shares; null when no 20d volume (G14 does not apply). */
+export function g14ParticipationCapShares(avgVolume20d: number | null | undefined, maxVolumeParticipation: number): number | null {
+  return avgVolume20d != null && avgVolume20d > 0 ? Math.floor(avgVolume20d * maxVolumeParticipation) : null
+}
+
+export const L4_TARGET_CAPPED_REASON = 'l4_target_capped'
+/** Terminal detail of a capped L4 entry; the rotation gate matches it to the original authorization by id. */
+export function l4CappedEntryDetail(continuation: L4EntryContinuation, cause: string): string {
+  const a = continuation.authorization
+  return `authorization=${a.id};requested=${a.requestedShares};filled=${continuation.filledShares};remaining=${continuation.remainingShares};cause=${cause}`
 }
 
 /**

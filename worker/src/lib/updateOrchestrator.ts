@@ -2542,28 +2542,21 @@ async function markShardComplete(
   const shardIndex = Number.isFinite(msg.shardIndex) ? Number(msg.shardIndex) : 0
   const shardCount = Number.isFinite(msg.shardCount) && Number(msg.shardCount) > 0 ? Number(msg.shardCount) : 1
   const runId = msg.runId || `${triggerTime}-single`
-  const donePrefix = `cron:indicator-queue:${triggerTime}:${runId}:done:`
-  const doneKey = `${donePrefix}${shardIndex}`
+  const { recordIndicatorShardDone } = await import('./indicatorShardLedger')
+  // Ops D1 is the count; the shard that completes the set finalizes, so no shard polls with finalize_update.
+  const { doneCount, finalizeOwner } = await recordIndicatorShardDone(env, triggerTime, runId, shardIndex, shardCount)
+  // Unread now; kept after the ledger row so a rollback to the KV.list readers still sees finished shards.
+  await env.KV.put(`cron:indicator-queue:${triggerTime}:${runId}:done:${shardIndex}`, '1', { expirationTtl: 7 * 86400 })
 
-  await env.KV.put(doneKey, '1', { expirationTtl: 7 * 86400 })
-  const done = await env.KV.list({ prefix: donePrefix })
-  const doneCount = new Set(done.keys.map((k) => k.name)).size
-
-  if (doneCount < shardCount) {
+  if (!finalizeOwner) {
+    // A full set here belongs to the owner shard, whose finalizer may already have logged its result.
+    if (doneCount >= shardCount) return
     await logSchedulerResult(env.KV, 'indicator-queue', {
       status: 'running',
       summary: `indicator queue shards ${doneCount}/${shardCount} complete for ${triggerTime}; run_id=${runId}`,
       duration_ms: 0,
       run_id: runId,
       run_date: triggerTime,
-    })
-    await env.UPDATE_QUEUE.send({
-      type: 'finalize_update',
-      cursor: 0,
-      triggerTime,
-      runId,
-      shardCount,
-      attempt: 1,
     })
     return
   }
@@ -3766,6 +3759,12 @@ export async function processUpdateBatch(
   if (msg.type === 'active8_oof_after_snapshot') {
     const { processActive8AfterDatasetSnapshot } = await import('./active8SnapshotReadyContinuation')
     await processActive8AfterDatasetSnapshot(msg, env)
+    return
+  }
+
+  if (msg.type === 'active8_callback_settlement') {
+    const { processActive8CallbackSettlement } = await import('./active8CallbackSettlement')
+    await processActive8CallbackSettlement(msg, env)
     return
   }
 
@@ -5244,9 +5243,8 @@ export async function processUpdateBatch(
     const continuationAttempt = Number.isFinite(msg.continuationAttempt)
       ? Number(msg.continuationAttempt)
       : 1
-    const donePrefix = `cron:indicator-queue:${triggerTime}:${runId}:done:`
-    const done = await env.KV.list({ prefix: donePrefix })
-    const doneCount = new Set(done.keys.map((k) => k.name)).size
+    const { readIndicatorShardsDone } = await import('./indicatorShardLedger')
+    const doneCount = (await readIndicatorShardsDone(env, triggerTime, runId, shardCount)).length
 
     if (doneCount >= shardCount) {
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt)

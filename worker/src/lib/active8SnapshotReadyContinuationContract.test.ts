@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { parseBacktestSnapshotId } from './active8SnapshotReadyContinuation'
 
-const callback = fs.readFileSync('src/routes/adminControlRoutes.ts', 'utf8')
 const continuation = fs.readFileSync('src/lib/active8SnapshotReadyContinuation.ts', 'utf8')
 const orchestrator = fs.readFileSync('src/lib/updateOrchestrator.ts', 'utf8')
 const types = fs.readFileSync('src/types.ts', 'utf8')
@@ -12,9 +11,6 @@ assert.equal(
   'backtest_dataset:2026-08-28:x',
 )
 assert.equal(parseBacktestSnapshotId('backtest=None rows=0'), null)
-assert.match(callback, /body\.task === 'dataset-snapshot-export' && body\.status === 'success'/)
-assert.match(callback, /enqueueActive8AfterDatasetSnapshot/)
-assert.match(callback, /active8_snapshot_continuation_ticket_settlement_failed/)
 assert.match(continuation, /kind='backtest_dataset' AND access_tier='compute' AND status='ready'/)
 assert.match(continuation, /schedulerJobId: 'evening-chain'/)
 assert.match(continuation, /childKey: `dataset-snapshot-ready:active8-oof-daily:/)

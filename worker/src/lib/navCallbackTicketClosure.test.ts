@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { test } from 'node:test'
 import { Miniflare } from 'miniflare'
+import worker from '../index'
 import { processUpdateBatch } from './updateOrchestrator'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
 import { processActive8AfterDatasetSnapshot, settleActive8SnapshotContinuationTicket } from './active8SnapshotReadyContinuation'
@@ -74,14 +75,14 @@ async function fixture(run: (value: any) => Promise<void>) {
         status, summary: `fixture terminal ${status}`, error: status === 'error' ? 'nav_failed' : undefined })
     const terminalChild = (status: 'success' | 'error') => updateSchedulerExecutionTicket(ops as any, {
       ticketId: child.ticket_id, runId: child.run_id, status, authority: 'scheduler_http', summary: `fixture ${status}` })
-    const postError = () => adminControlRoutes.request('https://local.test/api/admin/cron-callback', {
+    const postError = (ctx?: any) => adminControlRoutes.request('https://local.test/api/admin/cron-callback', {
       method: 'POST', headers: { Authorization: 'Bearer isolated-nav-token', 'Content-Type': 'application/json' },
       body: JSON.stringify({ task: 'active8-oof-daily', status: 'error', run_date: day, run_id: callbackRunId,
         attempt_id: 'fixture-exhausted', scheduler_ticket_id: child.ticket_id, scheduler_run_id: child.run_id,
         summary: 'NAV incomplete', error: 'paired_nav_daily_closure_incomplete',
         metadata: { cadence: 'daily', lifecycle_status: 'pending', continuation_attempt: 12,
           continuation_max_attempts: 12, nav_retry_required: true } }),
-    }, env)
+    }, env, ctx)
     await run({ ops, learning, kv, env, day, canonical, root, snapshot, callbackRunId, child, row, settle, terminalChild, postError })
   } finally { await mf.dispose() }
 }
@@ -107,18 +108,105 @@ test('actual callback ticket pre-settlement must not skip root error closure', a
   assert.equal((await f.row(f.root.ticket_id)).status, 'error')
 }))
 
-test('child commit then root write failure must recover on the same callback', async () => fixture(async f => {
+// The OOF job posts once (--max-retries=0): a non-200 would fail its execution and lock the date in the
+// controller's daily dispatch guard. A settlement failure is acknowledged and retried by the update queue.
+test('child commit then root write failure is acknowledged and settled by the queued retry', async () => fixture(async f => {
+  const queued: any[] = []
+  f.env.UPDATE_QUEUE.send = async (message: any, options: any) => { queued.push({ message, options }) }
   await f.ops.prepare(`CREATE TRIGGER fixture_root_write_down BEFORE UPDATE ON scheduler_execution_tickets_v1
     WHEN OLD.task='evening-chain' BEGIN SELECT RAISE(ABORT,'fixture_root_write_down'); END`).run()
   const failed = await f.postError()
-  assert.equal(failed.status, 503)
+  assert.equal(failed.status, 200)
+  assert.equal((await failed.json() as any).ticket_settlement, 'queued')
   assert.equal((await f.row(f.child.ticket_id)).status, 'error')
   assert.equal((await f.row(f.root.ticket_id)).status, 'triggered')
+  assert.equal(queued.length, 1)
+  assert.equal(queued[0].message.type, 'active8_callback_settlement')
+  assert.equal(queued[0].options.delaySeconds, 30)
+  assert.match(JSON.parse(await f.kv.get(`scheduler:run:active8-oof-daily:${f.day}`)).summary, /ticket_settlement=queued/)
+  const delivery = JSON.parse(JSON.stringify(queued[0].message))
+  await assert.rejects(processUpdateBatch(delivery, f.env, {} as any), /fixture_root_write_down/,
+    'a still-failing settlement throws so the queue redelivers it')
+  // Through the real queue handler: every failed delivery is retried; the one that exhausts max_retries=8
+  // (attempt 9, next stop the consumer-less DLQ) reports the open ticket to the operator, once.
+  const alerts = await captureOperatorAlerts(f, async ({ alerts, release }) => {
+    release()
+    // [attempt, alerts after it]: silent before the last delivery, one alert on it, deduplicated after.
+    for (const [attempts, expected] of [[7, 0], [8, 0], [9, 1], [9, 1]]) {
+      assert.deepEqual(await deliverSettlement(f, delivery, attempts), ['retry'], `attempt ${attempts}`)
+      assert.equal(alerts.length, expected, `alerts after attempt ${attempts}`)
+    }
+  })
+  assert.equal(alerts.length, 1)
+  assert.match(alerts[0], /Active-8 ticket settlement dead_lettered \(`active8-oof-daily`\)/)
+  assert.match(alerts[0], /fixture_root_write_down.*; attempts=9/)
   await f.ops.prepare('DROP TRIGGER fixture_root_write_down').run()
-  const retry = await f.postError()
-  assert.equal(retry.status, 200, await retry.text())
+  await processUpdateBatch(delivery, f.env, {} as any)
+  assert.equal((await f.row(f.child.ticket_id)).status, 'error')
   assert.equal((await f.row(f.root.ticket_id)).status, 'error')
 }))
+
+test('a settlement the queue also refuses is still acknowledged and marked unsettled', async () => fixture(async f => {
+  await f.ops.prepare(`CREATE TRIGGER fixture_root_write_down BEFORE UPDATE ON scheduler_execution_tickets_v1
+    WHEN OLD.task='evening-chain' BEGIN SELECT RAISE(ABORT,'fixture_root_write_down'); END`).run()
+  const refused: any[] = []
+  f.env.UPDATE_QUEUE.send = async (message: any) => { refused.push(message); throw new Error('fixture_queue_unavailable') }
+  const alerts = await captureOperatorAlerts(f, async ({ alerts, ctx, release, drain }) => {
+    // The job's one POST has a 15 s budget: the callback answers while the alert is still in flight.
+    const failed = await Promise.race([f.postError(ctx),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('callback waited for the operator alert')), 2000))])
+    assert.equal(failed.status, 200)
+    assert.equal((await failed.json() as any).ticket_settlement, 'unsettled')
+    assert.match(JSON.parse(await f.kv.get(`scheduler:run:active8-oof-daily:${f.day}`)).summary, /ticket_settlement=unsettled/)
+    assert.equal(alerts.length, 0, 'the alert is still waiting on its channel')
+    release(); await drain()
+    assert.equal(alerts.length, 1)
+    assert.equal((await f.postError(ctx)).status, 200, 'a replayed callback is still acknowledged')
+    await drain()
+    assert.equal(alerts.length, 1, 'the open ticket reaches the operator once per outcome')
+    // The same ticket later dead-lettered (a queued copy exhausting its deliveries) is a second outcome.
+    assert.equal(refused[0]?.type, 'active8_callback_settlement')
+    assert.deepEqual(await deliverSettlement(f, refused[0], 9), ['retry'])
+    assert.equal(alerts.length, 2)
+  })
+  assert.match(alerts[0], /Active-8 ticket settlement unsettled \(`active8-oof-daily`\)/)
+  assert.match(alerts[0], /stays open/)
+  assert.match(alerts[1], /Active-8 ticket settlement dead_lettered \(`active8-oof-daily`\)/)
+}))
+
+/** One delivery through the real queue handler; returns its ack/retry calls. */
+async function deliverSettlement(f: any, body: any, attempts: number): Promise<string[]> {
+  const calls: string[] = []
+  await worker.queue({ messages: [{ id: `m-${attempts}`, attempts, body: JSON.parse(JSON.stringify(body)),
+    ack: () => { calls.push('ack') }, retry: () => { calls.push('retry') } }] } as any, f.env, {} as any)
+  return calls
+}
+
+/**
+ * Operator alerts through the existing scheduler-failure sender (Discord channel in this fixture). The
+ * webhook is held until release(); ctx collects waitUntil work, and drain() awaits it.
+ */
+async function captureOperatorAlerts(f: any, run: (h: { alerts: string[]; ctx: any; release: () => void;
+  drain: () => Promise<void> }) => Promise<void>): Promise<string[]> {
+  const alerts: string[] = []
+  const pending: Promise<unknown>[] = []
+  let release = () => {}
+  const held = new Promise<void>(resolve => { release = resolve })
+  const previous = globalThis.fetch
+  f.env.DISCORD_WEBHOOK_URL = 'https://discord.invalid/fixture-webhook'
+  globalThis.fetch = (async (url: any, init?: any) => {
+    if (String(url) !== f.env.DISCORD_WEBHOOK_URL) throw new Error(`unexpected fetch ${url}`)
+    await held
+    alerts.push(JSON.parse(String(init?.body)).content)
+    return new Response(null, { status: 204 })
+  }) as typeof fetch
+  const ctx = { waitUntil: (task: Promise<unknown>) => { pending.push(task) }, passThroughOnException() {} }
+  const drain = async () => { while (pending.length) await pending.shift() }
+  try { await run({ alerts, ctx, release: () => release(), drain }) } finally {
+    release(); await drain(); globalThis.fetch = previous; delete f.env.DISCORD_WEBHOOK_URL
+  }
+  return alerts
+}
 
 test('wrong callback identity or conflicting terminal result cannot close the root', async () => fixture(async f => {
   await f.terminalChild('error')
@@ -174,7 +262,7 @@ test('verified later native L4 plan can satisfy a stale snapshot continuation wi
   assert.equal((await f.kv.get(`scheduler:run:evening-chain:${f.day}`, 'json')).status, 'success')
 }))
 
-test('root D1 commit without KV projection is retryable and replays its log', async () => fixture(async f => {
+test('root D1 commit without KV projection is queued and its log replayed', async () => fixture(async f => {
   const originalKv = f.env.KV
   f.env.KV = {
     get: (...args: any[]) => originalKv.get(...args),
@@ -185,14 +273,16 @@ test('root D1 commit without KV projection is retryable and replays its log', as
       return originalKv.put(key, ...args)
     },
   }
+  const queued: any[] = []
+  f.env.UPDATE_QUEUE.send = async (message: any) => { queued.push(message) }
   const failed = await f.postError()
-  assert.equal(failed.status, 503, 'root KV failure must not be acknowledged as complete')
+  assert.equal(failed.status, 200, 'the job result is acknowledged; the root projection is retried by the queue')
+  assert.equal((await failed.json() as any).ticket_settlement, 'queued')
   assert.equal((await f.row(f.child.ticket_id)).status, 'error')
   assert.equal((await f.row(f.root.ticket_id)).status, 'error', 'durable commit is preserved')
   assert.equal(await originalKv.get(`scheduler:run:evening-chain:${f.day}`, 'json'), null)
   f.env.KV = originalKv
-  const retry = await f.postError()
-  assert.equal(retry.status, 200, await retry.text())
+  await processUpdateBatch(queued[0], f.env, {} as any)
   const log = await originalKv.get(`scheduler:run:evening-chain:${f.day}`, 'json')
   assert.equal(log.status, 'error')
   assert.equal(log.run_id, f.canonical)

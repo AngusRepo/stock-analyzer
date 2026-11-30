@@ -519,6 +519,10 @@ export async function runActive8OofLifecycle(
       'R33: native L4 refresh skipped', { reason, cadence, run_date: runDate ?? null, model_profile: modelProfile })
     return `active8_oof_lifecycle status=skipped reason=${reason} job_dispatched=false cadence=${cadence}`
   }
+  if (cadence === 'daily' && runDate) {
+    const { assertActive8DailyClosureRedispatchable } = await import('./active8DailyClosureFence')
+    await assertActive8DailyClosureRedispatchable(env, runDate)
+  }
   const resp = await controllerFetch(env, '/walk_forward/oof/lifecycle', {
     method: 'POST',
     headers: opsCorrelationHeaders(),

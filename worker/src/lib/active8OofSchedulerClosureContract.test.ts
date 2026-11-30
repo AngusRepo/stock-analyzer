@@ -7,8 +7,12 @@ function assert(condition: unknown, message: string): void {
 const manifest = JSON.parse(fs.readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
 const workflows = fs.readFileSync('src/lib/controllerResearchWorkflows.ts', 'utf8')
 const adminTasks = fs.readFileSync('src/lib/adminTriggerGcpTasks.ts', 'utf8')
-const adminControlRoutes = fs.readFileSync('src/routes/adminControlRoutes.ts', 'utf8')
 const updateOrchestrator = fs.readFileSync('src/lib/updateOrchestrator.ts', 'utf8')
+// The Active-8 scheduler-callback route is executed in active8CallbackRoute.test.ts (continuations, readiness,
+// freshness, closure fence, snapshot hand-off) and navCallbackTicketClosure.test.ts (ticket settlement).
+// Only the readiness knowledge cutoff, not observable without the full serving fixture, stays a source check.
+const adminControlRoutes = fs.readFileSync('src/routes/adminControlRoutes.ts', 'utf8')
+assert(adminControlRoutes.includes('knowledgeCutoffDate: callbackRunDate'), 'post-midnight OOF follow-up must inspect evidence using the callback knowledge cutoff')
 const snapshotContinuation = fs.readFileSync('src/lib/active8SnapshotReadyContinuation.ts', 'utf8')
 const policies = fs.readFileSync('src/lib/schedulerPolicy.ts', 'utf8')
 const triggerRoutes = fs.readFileSync('src/routes/adminTriggerRoutes.ts', 'utf8')
@@ -51,22 +55,10 @@ for (const task of ['active8-oof-daily', 'active8-oof-weekly', 'active8-oof-mont
 assert(adminTasks.includes("runActive8OofLifecycle(c.env, requestedRunDate(), 'weekly', schedulerContext)"), 'weekly Active8 scheduler identity must enter the lifecycle call path')
 assert(adminTasks.includes("runActive8OofLifecycle(c.env, requestedRunDate(), 'monthly', schedulerContext)"), 'monthly Active8 scheduler identity must enter the lifecycle call path')
 assert(policies.includes("'active8-oof-daily': { kind: 'maintenance', holidayGated: false"), 'post-midnight daily OOF continuation must not be skipped by the next calendar day weekend/holiday gate')
-assert(adminControlRoutes.includes("body.task === 'active8-oof-daily'"), 'daily OOF callback must own an event-driven follow-up')
-assert(adminControlRoutes.includes("body.task === 'dataset-snapshot-export' && body.status === 'success'"), 'ready dataset snapshot callback must own the primary daily Active-8 continuation')
-assert(adminControlRoutes.includes('enqueueActive8AfterDatasetSnapshot'), 'snapshot success callback must enqueue the durable Active-8 child ticket')
 assert(snapshotContinuation.includes("type: 'active8_oof_after_snapshot'"), 'snapshot-ready event must use a dedicated durable queue message')
 assert(snapshotContinuation.includes('claimSchedulerExecutionTicket'), 'at-least-once queue delivery must be protected by a ticket CAS claim')
 assert(/runActive8OofLifecycle\(env, businessDate, 'daily', \{\s*schedulerTicketId: ticketId,\s*schedulerRunId: runId,/.test(snapshotContinuation),
   'snapshot-ready continuation must use the existing daily owner with exact scheduler identity')
-assert(
-  adminControlRoutes.includes("['pending', 'spawned', 'materialized', 'shadow_evaluated'].includes(lifecycleStatus)"),
-  'daily/weekly/monthly callbacks must continue polling while a durable lifecycle dependency is still active',
-)
-assert(adminControlRoutes.includes("active8FreshnessStatus === 'fresh'"), 'Allocator follow-up must run only after the durable OOF freshness audit passes')
-assert(adminControlRoutes.includes('readinessRunDate = active8FreshnessBusinessDate ?? callbackRunDate'), 'fresh daily OOF callback must prefer immutable prep business date over the post-midnight scheduler date')
-assert(adminControlRoutes.includes('runDailyAllocatorEvReadiness(c.env, readinessRunDate, {'), 'fresh daily OOF callback must re-evaluate Allocator readiness for the immutable prep business date')
-assert(adminControlRoutes.includes('knowledgeCutoffDate: callbackRunDate'), 'post-midnight OOF follow-up must inspect evidence using the callback knowledge cutoff')
-assert(adminControlRoutes.includes('attemptId: callbackAttemptId'), 'OOF follow-up must preserve the materialization attempt identity')
 assert(updateOrchestrator.includes('inspectExpectedReturnLifecycleHealth(env, knowledgeCutoffDate)'), 'Allocator lifecycle health must use the callback knowledge cutoff')
 assert(updateOrchestrator.includes('refreshExpectedReturnServingState(env, knowledgeCutoffDate)'), 'Allocator serving state must use the callback knowledge cutoff')
 assert(updateOrchestrator.includes('const schedulerRunId = options.runId ??'), 'each readiness inspection must have an explicit scheduler run identity')
@@ -76,14 +68,6 @@ assert(updateOrchestrator.includes('const operationallyHealthy = hardAlerts.leng
 assert(/!safeProductionLane\s+\? 'safe_abstain'/.test(updateOrchestrator), 'missing quality-qualified owner must abstain without fabricating an execution error')
 assert(updateOrchestrator.includes("status: state === 'fatal' ? 'error' : 'success'"), 'safe abstention must close Scheduler green while preserving fatal infrastructure errors')
 assert(updateOrchestrator.includes('action_ready=${safeProductionLane ? 1 : 0}'), 'Allocator summary must separate job completion from BUY/allocation readiness')
-assert(!adminControlRoutes.includes("active8FreshnessStatus === 'fresh'\n    && callbackRunDate\n    &&"), 'OOF follow-up must not silently add an unrelated promotion or training condition')
-assert(adminControlRoutes.includes("['daily', 'weekly', 'monthly'].includes(cadence)"), 'daily dependency closure must use the same bounded durable continuation path')
-assert(adminControlRoutes.includes("type: 'active8_oof_continuation'"), 'triggered lifecycle dependencies must enqueue a delayed durable continuation')
-assert(adminControlRoutes.includes('oofExpectedCohortId: expectedCohortId'), 'continuation must stay pinned to the exact immutable cohort identity')
-assert(adminControlRoutes.includes('schedulerTicketId: callbackSchedulerTicketId || undefined'), 'triggered callback continuations must retain their exact D1 ticket')
-assert(adminControlRoutes.includes('schedulerRunId: callbackSchedulerRunId || undefined'), 'triggered callback continuations must retain the immutable scheduler run')
-assert(adminControlRoutes.includes('active8_scheduler_ticket_settlement_failed'), 'terminal Active8 callback must fail retryably if exact-ticket CAS settlement fails')
-assert(adminControlRoutes.includes('active8OofContinuationDelay(continuationAttempt + 1)'), 'continuation retries must use bounded backoff instead of hot-looping')
 assert(updateOrchestrator.includes("if (msg.type === 'active8_oof_continuation')"), 'update queue must consume the durable OOF continuation')
 assert(updateOrchestrator.includes('continuationOnly: Boolean(expectedCohortId)'), 'exact-cohort continuation must be materialization-only while pre-cohort daily prep remains safely retryable')
 assert(updateOrchestrator.includes('schedulerTicketId: msg.schedulerTicketId'), 'durable continuation must pass the exact scheduler ticket back to the controller')

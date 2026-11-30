@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { L4_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 import { inspectL4DistributionClosure, verifyL4DailyClosure, verifyL4DailyClosureWithRetry } from './l4DistributionClosure'
+import { active8DailyClosureFenceKey } from './active8DailyClosureFence'
 
 const id=(c:string)=>c.repeat(64)
 const l3={artifact_id:'l3-A',cohort_id:'cohort-A',payload_checksum:id('d'),base_artifact_set_checksum:id('e')}
@@ -339,18 +340,6 @@ test('closure callback retries D1 capacity errors with bounded backoff, and only
   }
 })
 
-test('the active8-oof-daily callback uses the bounded retry and records an exhausted retry as a retryable error (200)', ()=>{
-  const routes=readFileSync(new URL('../routes/adminControlRoutes.ts',import.meta.url),'utf8')
-  const start=routes.indexOf("const { verifyL4DailyClosureWithRetry }=await import('../lib/l4DistributionClosure')")
-  assert.ok(start>0)
-  const block=routes.slice(start,routes.indexOf('} else {\n    const { persistActive8OofFreshnessAudit }',start))
-  // Exhausted transient is a recorded retryable error on the 200 path, never a 503 (see the handler comment).
-  assert.doesNotMatch(block,/c\.json\([\s\S]*?503\)/)
-  assert.match(block,/new_l4_daily_closure_verification_transient:retryable:attempts=\$\{verification\.attempts\}:\$\{verification\.reason\}/)
-  assert.match(block,/: `new_l4_daily_closure_unverified:\$\{verification\.reason\}`/)
-  assert.doesNotMatch(routes,/await verifyL4DailyClosure\(c\.env/)
-})
-
 test('11-23: a seed row that went missing is not mistaken for a holding outside the seed', async()=>{
   const cases:Array<[string,(f:ReturnType<typeof unscoredFixture>)=>void]>=[
     // A is held and locked but was a seed candidate (candidate_count still counts it): its row is required.
@@ -386,7 +375,8 @@ test('closure callback stops retrying once the next delay would pass its time bu
 })
 
 /** Runs the real scheduler-callback handler for one active8-oof-daily callback carrying the native L4 closure. */
-async function nativeClosureCallback(failure:string|null,continuationAttempt:number,continuationMaxAttempts=12) {
+async function nativeClosureCallback(failure:string|null,continuationAttempt:number,continuationMaxAttempts=12,
+  prepare:(f:ReturnType<typeof unscoredFixture>,kv:Map<string,any>)=>void=()=>{}) {
   const {adminControlRoutes}=await import('../routes/adminControlRoutes')
   const f=unscoredFixture()
   if (failure) flakyCore(f,99,failure)
@@ -401,6 +391,7 @@ async function nativeClosureCallback(failure:string|null,continuationAttempt:num
     VALUES(?,?,?,'active8-oof-daily','2026-11-23',?,?,'physical_root','running','scheduler_http',1,?,'dispatched','2026-11-24 23:55:05')`)
     .run(ticket,ticket,ticket,'ticket-run','ticket-run:attempt:1',id('b'))
   const kv=new Map<string,any>(), sent:Array<{message:any,options:any}>=[]
+  prepare(f,kv)
   const config=await f.env.KV.get('trading:config')
   f.env.KV={get:async(key:string,type?:string)=>key==='trading:config'?config:kv.has(key)?(type==='json'?kv.get(key):JSON.stringify(kv.get(key))):null,
     put:async(key:string,value:string)=>{kv.set(key,JSON.parse(value))},delete:async(key:string)=>{kv.delete(key)},list:async()=>({keys:[],list_complete:true})}
@@ -416,7 +407,7 @@ async function nativeClosureCallback(failure:string|null,continuationAttempt:num
         native_l4_daily_closure:closure('2026-11-23',P1123)}}),
   },env,{waitUntil:()=>{}} as any)
   const row=ops.prepare('SELECT status,last_error FROM scheduler_execution_tickets_v1 WHERE ticket_id=?').get(ticket) as any
-  return {status:response.status,sent,ticket:row,log:kv.get('scheduler:run:active8-oof-daily:2026-11-23')}
+  return {status:response.status,sent,ticket:row,log:kv.get('scheduler:run:active8-oof-daily:2026-11-23'),kv,f,env}
 }
 
 test('a transient closure verification continues through the bounded active8_oof_continuation queue, and errors once exhausted', async()=>{
@@ -458,8 +449,61 @@ test('a transient closure verification continues through the bounded active8_oof
     assert.match(String(r.ticket.last_error),/^new_l4_daily_closure_unverified:D1_ERROR: no such column: symbol/)
   }
   {
-    // A verified closure settles success and queues nothing.
-    const r=await nativeClosureCallback(null,0)
+    // A verified closure settles success, queues nothing and clears an earlier closure fence of the day.
+    const fenceKey=active8DailyClosureFenceKey('2026-11-23')
+    const r=await nativeClosureCallback(null,0,12,(_f,kv)=>kv.set(fenceKey,{schema_version:'active8-daily-closure-unverified-v1'}))
     assert.equal(r.status,200);assert.equal(r.sent.length,0);assert.equal(r.ticket.status,'success')
+    assert.equal(r.kv.has(fenceKey),false)
   }
+})
+
+test('a deterministic closure failure fences the remaining watchdog slots until its recorded receipt verifies', async()=>{
+  const {runActive8OofLifecycle}=await import('./controllerResearchWorkflows')
+  const buy=(on:0|1)=>(f:ReturnType<typeof unscoredFixture>)=>f.sql.exec(`UPDATE daily_recommendations SET has_buy_signal=${on} WHERE date='2026-11-23' AND symbol='3718'`)
+  const r=await nativeClosureCallback(null,0,12,buy(1))
+  assert.equal(r.status,200);assert.equal(r.sent.length,0);assert.equal(r.ticket.status,'error')
+  assert.match(String(r.ticket.last_error),/^new_l4_daily_closure_unverified:l4_daily_recommendations_incomplete/)
+  const fence=r.kv.get(active8DailyClosureFenceKey('2026-11-23'))
+  assert.deepEqual({reason:fence.reason,run:fence.run_id,attempt:fence.attempt_id,receipt:fence.receipt},
+    {reason:'l4_daily_recommendations_incomplete',run:'active8-oof-daily:2026-11-23',attempt:'execution-1',receipt:closure('2026-11-23',P1123)})
+  assert.equal(fence.closure_inputs,`head=${P1123}@2026-11-23;model=${model}`)
+  const fenceKey=active8DailyClosureFenceKey('2026-11-23')
+  const previous=globalThis.fetch;let dispatches=0
+  globalThis.fetch=async()=>{dispatches++;return Response.json({status:'spawned'})}
+  const env:any={...r.env,ML_CONTROLLER_URL:'https://isolated-controller.test'}
+  try {
+    // Unchanged inputs: the slot re-checks the receipt and spends no Cloud Run execution.
+    await assert.rejects(runActive8OofLifecycle(env,'2026-11-23','daily'),
+      /active8_daily_blocked:new_l4_daily_closure_unverified:2026-11-23:l4_daily_recommendations_incomplete:recorded_run=active8-oof-daily:2026-11-23:awaiting=closure_input_change/)
+    assert.equal(dispatches,0)
+    // A transient re-check cannot tell, so the slot dispatches rather than skip.
+    const core=env.CORE_DB;flakyCore({env} as any,99,'D1_ERROR: D1 DB is overloaded.')
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,1);env.CORE_DB=core
+    // Repaired inputs verify, so the next slot dispatches again.
+    buy(0)(r.f)
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,2)
+    // An unreadable fence never blocks.
+    buy(1)(r.f);r.kv.set(fenceKey,{schema_version:'other'})
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,3)
+    // Same inputs, but the receipt now fails for another reason: the recorded outcome no longer holds.
+    r.kv.set(fenceKey,{...fence,reason:'l4_daily_serving_identity_mismatch'})
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,4)
+    // Control: the recorded fence itself still blocks.
+    r.kv.set(fenceKey,fence)
+    await assert.rejects(runActive8OofLifecycle(env,'2026-11-23','daily'),/active8_daily_blocked:/)
+    assert.equal(dispatches,4)
+    // D+1 is activated after D failed: a remedial D run (which writes a superseded receipt) must dispatch,
+    // although the old receipt now fails for good on l4_daily_identity_mismatch.
+    r.f.sql.exec(`UPDATE l4_portfolio_head_v1 SET plan_id='${P1124}'`)
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,5)
+    // Even a fence recorded on that very reason does not hold once the head has moved past it.
+    r.kv.set(fenceKey,{...fence,reason:'l4_daily_identity_mismatch'})
+    await runActive8OofLifecycle(env,'2026-11-23','daily')
+    assert.equal(dispatches,6)
+  } finally { globalThis.fetch=previous }
 })

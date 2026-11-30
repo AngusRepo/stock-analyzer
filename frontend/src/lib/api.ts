@@ -1034,6 +1034,7 @@ export type StrategyLearningResponse = {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      rolling_daily_series?: Array<{ date: string; date_return: number; samples: number; hits: number }>
       latest_decision_date: string | null
       latest_reward_date: string | null
       first_decision_date: string | null
@@ -1044,6 +1045,7 @@ export type StrategyLearningResponse = {
       status: 'learning' | 'pending_maturity' | 'no_matches' | 'reward_join_missing' | 'no_decisions' | 'unavailable'
     }
   }>
+  rolling_window?: { sessions: number; start_date: string | null; end_date: string }
   promotion_gate: StrategyPromotionGate[]
   replacement_gate: StrategyReplacementGateSummary
   policy_state_preview: StrategyAdaptivePolicyState

@@ -1,4 +1,4 @@
-import { buildDailyFunnelLayers, buildFinalSignalLayer } from '../lib/dailyFunnelSummary'
+import { buildDailyFunnelLayers, buildFinalSignalLayer, type StageReasonRow } from '../lib/dailyFunnelSummary'
 import { Hono } from 'hono'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -3319,7 +3319,7 @@ function binaryCorr(left: Set<string>, right: Set<string>, universeSize: number)
   return ((both * neither) - (leftOnly * rightOnly)) / denom
 }
 
-async function buildDailyPipelineSummaries(
+export async function buildDailyPipelineSummaries(
   opsDb: Bindings['DB'],
   coreDb: Bindings['DB'],
   learningDb: Bindings['DB'],
@@ -3359,27 +3359,22 @@ async function buildDailyPipelineSummaries(
     }
   }
 
-  const { results: stageRows } = await opsDb.prepare(`
-    SELECT stage,
-           COUNT(DISTINCT symbol) AS total_count,
-           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
-           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
-           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
-           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
-      FROM screener_funnel_items
-     WHERE run_id = ?
-     GROUP BY stage
-  `).bind(latestRun.run_id).all<any>()
-  const seedSymbols = await opsDb.prepare(`
+  // Every read below depends only on latestRun: one parallel fan-out instead of ~9 sequential
+  // D1 round trips. Only signalCounts must wait, for the seed list from ops-db (cross-DB IN).
+  const runId = latestRun.run_id
+  const seedSignalCounts = async () => {
+    // GROUP BY +symbol keeps the (run_id, stage, decision) index; DISTINCT ... ORDER BY symbol made the
+    // planner walk the run's whole (run_id, symbol, ...) index instead (5.6k vs 1.2k rows, 2026-11-27 run).
+    const seedSymbols = await opsDb.prepare(`
     SELECT json_group_array(symbol) AS symbols FROM (
-      SELECT DISTINCT symbol FROM screener_funnel_items
+      SELECT symbol FROM screener_funnel_items
        WHERE run_id=? AND stage='l1_candidate_seed_after_overlay' AND decision='selected'
-       ORDER BY symbol
+       GROUP BY +symbol
     )
-  `).bind(latestRun.run_id).first<any>()
-  // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
-  // Scope by date and exact seed membership, and do not claim immutable run lineage.
-  const signalCounts = await coreDb.prepare(`
+  `).bind(runId).first<any>()
+    // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
+    // Scope by date and exact seed membership, and do not claim immutable run lineage.
+    return coreDb.prepare(`
     SELECT COUNT(DISTINCT symbol) AS recommendation_count,
            COUNT(DISTINCT CASE WHEN signal IN ('BUY','STRONG_BUY') THEN symbol END) AS buy_signal_count,
            COUNT(DISTINCT CASE WHEN signal='HOLD' THEN symbol END) AS hold_count,
@@ -3389,14 +3384,12 @@ async function buildDailyPipelineSummaries(
      WHERE date=?
        AND symbol IN (SELECT value FROM json_each(?))
   `).bind(date, seedSymbols?.symbols ?? '[]').first<any>().catch(() => null)
-  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
-  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
-  const holdCount = finiteNumber(signalCounts?.hold_count)
-  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts)
-
+  }
+  // Learning-db reads start here (in flight together with the ops/core reads below). Named so the
+  // matrix/labeler contract tests can extract the exact SQL.
   // Cells carry their run header's signal_date; keying on it uses the matrix
   // key prefix instead of scanning the whole matrix. rowid keeps the former order.
-  const { results: rawMatrixRows } = await learningDb.prepare(`
+  const rawMatrixRowsRead = learningDb.prepare(`
     SELECT symbol, strategy_id
       FROM strategy_label_matrix_v4
      WHERE signal_date = (SELECT signal_date FROM strategy_label_matrix_runs_v4 WHERE producer_run_id = ?)
@@ -3412,11 +3405,11 @@ async function buildDailyPipelineSummaries(
        )
      ORDER BY strategy_label_matrix_v4.rowid
   `).bind(
-    latestRun.run_id,
-    latestRun.run_id,
+    runId,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
   ).all<any>().catch(() => ({ results: [] as any[] }))
-  const referenceCount = await learningDb.prepare(`
+  const referenceCountRead = learningDb.prepare(`
     SELECT COUNT(*) AS candidate_count
       FROM selection_reference_snapshots_v1
      WHERE producer_run_id = ?
@@ -3429,25 +3422,72 @@ async function buildDailyPipelineSummaries(
             AND mr.labeler_version=selection_reference_snapshots_v1.strategy_labeler_version
        )
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
   ).first<any>().catch(() => null)
-  const matrixRun = await learningDb.prepare(`
+  const matrixRunRead = learningDb.prepare(`
     SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
       FROM strategy_label_matrix_runs_v4
      WHERE producer_run_id=?
        AND status='ready'
        AND labeler_version IN (${STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')})
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
   ).first<any>().catch(() => null)
-  // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
-  // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
-  const [routerStage, finalStage] = await Promise.all([
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveReader),
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader),
+  const [
+    { results: stageRows },
+    signalCounts,
+    reasonRows,
+    { results: rawMatrixRows },
+    referenceCount,
+    matrixRun,
+    [routerStage, finalStage],
+    registryActiveRows,
+  ] = await Promise.all([
+    opsDb.prepare(`
+    SELECT stage,
+           COUNT(DISTINCT symbol) AS total_count,
+           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
+           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
+           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
+           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+     GROUP BY stage
+  `).bind(runId).all<any>(),
+    seedSignalCounts(),
+    // Elimination reasons of the formal ML gate (non-pass rows only); L0 reasons come from the run's
+    // conservation receipt, L1/signals from counters already read.
+    opsDb.prepare(`
+    SELECT stage, decision, reason_code, COUNT(DISTINCT symbol) AS symbol_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+       AND stage = 'layer3_formal_ml_gate'
+       AND decision != 'pass'
+     GROUP BY stage, decision, reason_code
+  `).bind(runId).all<StageReasonRow>().then((res) => res.results ?? [], () => [] as StageReasonRow[]),
+    rawMatrixRowsRead,
+    referenceCountRead,
+    matrixRunRead,
+    // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
+    // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
+    Promise.all([
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveReader),
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader),
+    ]),
+    // name rides on the same active-registry read (display label for the flow-tracking table).
+    learningDb.prepare(`
+    SELECT strategy_id, name
+      FROM strategy_spec_registry
+     WHERE status = 'active'
+     ORDER BY strategy_id, updated_at DESC
+  `).all<any>().catch(() => ({ results: [] as any[] })),
   ])
+  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
+  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
+  const holdCount = finiteNumber(signalCounts?.hold_count)
+  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts, reasonRows)
   const routerRows = routerStage.rows
   const finalRows = finalStage.rows
   const archivedUnresolved = {
@@ -3484,13 +3524,6 @@ async function buildDailyPipelineSummaries(
   const candidateCount = hasCanonicalRawMatrix
     ? Number(referenceCount?.candidate_count ?? 0)
     : new Set((routerRows ?? []).map((row: any) => String(row.symbol ?? '').trim()).filter(Boolean)).size
-  // name rides on the same active-registry read (display label for the flow-tracking table).
-  const registryActiveRows = await learningDb.prepare(`
-    SELECT strategy_id, name
-      FROM strategy_spec_registry
-     WHERE status = 'active'
-     ORDER BY strategy_id, updated_at DESC
-  `).all<any>().catch(() => ({ results: [] as any[] }))
   const registryActiveIds = new Set(
     (registryActiveRows.results ?? [])
       .map((row: any) => String(row.strategy_id ?? '').trim())

@@ -9,7 +9,8 @@ const pipelinePage = readFileSync('src/pages/PipelinePage.tsx', 'utf8')
 
 // 29770e60 replaced the aggregate L1.25 health badge with L4-executability badges, and
 // 53e7474b removed the daily-recommendation fallback from BotDashboard entirely: the
-// paper room renders pending buys only, so L1.25 evidence lives in the Pipeline trace.
+// paper room renders pending buys only. (The Pipeline L1.25 trace was never rendered — StockListDetail had no
+// caller — and was removed with the 2026-12-01 v3 flow page; L1 evidence there is the strategy-usage table.)
 assert(
   !botDashboard.includes('function FallbackRecommendations') &&
     !botDashboard.includes('recommendationsApi.daily') &&
@@ -18,8 +19,7 @@ assert(
 )
 
 assert(
-  pipelinePage.includes('evidence.layer125_finlab_portfolio_intelligence') &&
-    pipelinePage.includes("layer: 'L1.25'") &&
-    pipelinePage.includes("l125 ? textMetric(l125.portfolio_metric_status ?? 'available') : 'no evidence'"),
-  'Pipeline layer trace must display L1.25 metric status and distinguish missing evidence',
+  pipelinePage.includes('<StrategyUsage summary={recData?.strategy_summary}') &&
+    pipelinePage.includes('命中檔數未知（不是 0）'),
+  'Pipeline strategy usage must show which strategies fed L1 and distinguish a missing matrix from zero hits',
 )

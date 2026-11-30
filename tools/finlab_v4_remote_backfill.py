@@ -4077,6 +4077,147 @@ def require_finlab_write_ack(result: dict[str, Any], expected: int, *, phase: st
         raise RuntimeError(f"finlab_canonical_{phase}_write_incomplete_before_receipt")
 
 
+def _unverified_rebase(status: str, stage: str, exc: Exception | None = None, **extra: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {"status": status, "stage": stage, **extra}
+    if exc is not None:
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    return out
+
+
+# One vendor correction touches a few stocks (~2.5k statements each over 5 years). A rebase past
+# this size is a vendor-wide recalculation: it is reported and left to tools/canonical_adj_repair.py
+# instead of riding the daily batch.
+ADJUSTED_REBASE_MAX_STATEMENTS = 50_000
+CORE_IDENTITY_CHUNK = 90  # D1 binds at most 100 parameters per query
+# Each daily run rewrites its own window from its capture, and the window moves one trading date per run.
+# After n runs in a row skip or fail the check, the stale history still shows on the n-th trading date
+# before today's window, so comparing the last N dates finds it while fewer than N runs in a row missed.
+ADJUSTED_REBASE_ANCHOR_DATES = 20
+
+
+def plan_adjusted_rebase_repair(
+    manifest: dict[str, Any],
+    *,
+    end_date: str | None,
+    start_date: str | None = None,
+    query: Any = None,
+) -> tuple[dict[str, Any], list[tuple[str, list[Any]]]]:
+    """Compare stored adjusted closes before this run's upsert window with its sealed capture.
+
+    The window [start_date, end_date] is rewritten from this capture whatever the
+    check decides, and consecutive daily windows overlap, so the anchors are the
+    last ADJUSTED_REBASE_ANCHOR_DATES capture dates before the window: a run that
+    skipped or failed the check leaves its pre-window history stale, and the next
+    sealed runs still find it there while fewer than that many runs in a row
+    missed (each miss is warned in system_logs). A stock with any moved anchor is
+    rewritten in the legacy stock_prices mirror (which only ever copies the
+    current date) and then in canonical_market_daily, date ascending, so a write
+    that stops part way leaves the stock's latest anchor stale. Never raises: a
+    failed read or plan returns an unverified status and no statements, and the
+    day's prices are written as usual.
+    """
+    from services.finlab_canonical_materializer import build_adjusted_rebase_repair, load_adjusted_price_vintage
+
+    query = query or d1_query
+    if not end_date:
+        return {"status": "not_requested", "reason": "end_date_missing"}, []
+    window_start = min(start_date or end_date, end_date)
+    try:
+        vintage = load_adjusted_price_vintage(Path(manifest["artifact_root"]), end_date=end_date)
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "vintage_load", exc), []
+    if vintage.is_empty():
+        return {"status": "unverified_no_full_vintage"}, []
+    try:
+        latest = query("SELECT MAX(date) AS max_date FROM canonical_market_daily "
+                       "WHERE source='finlab.price' AND adj_close IS NOT NULL", [], domain="market")
+        capture_dates = sorted({str(d) for d in vintage.get_column("date").to_list()})
+        anchor_dates = [d for d in capture_dates if d < window_start][-ADJUSTED_REBASE_ANCHOR_DATES:]
+        anchor = query(
+            "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
+            f"AND adj_close IS NOT NULL AND date IN ({','.join('?' * len(anchor_dates))})",
+            anchor_dates, domain="market") if anchor_dates else []
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "market_anchor", exc), []
+    stored_through = str((latest or [{}])[0].get("max_date") or "")
+    if stored_through > end_date:
+        # A replayed older capture would put newer, already repaired history back on its old basis.
+        return {"status": "skipped_not_latest", "stored_through": stored_through}, []
+    try:
+        repair = build_adjusted_rebase_repair(vintage, anchor, run_id=manifest["run_id"], canonical_before=window_start)
+    except Exception as exc:
+        return _unverified_rebase("unverified_plan_failed", "plan", exc), []
+    canonical = list(repair.pop("statements"))
+    rows = repair.pop("repair_rows")
+    repair["window_start"] = window_start
+    repair["canonical_rows"] = len(canonical)
+    repair["legacy_mirror_rows"] = 0
+    if (anchor and not repair["checked"]) or (not anchor and stored_through):
+        # Nothing stored on the compared dates although older history exists: that history goes unchecked.
+        return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **repair), []
+    symbols = [item["stock_id"] for item in repair["rebased"]]
+    if not symbols:
+        return {"status": "checked", **repair}, []
+    if len(canonical) + rows.height > ADJUSTED_REBASE_MAX_STATEMENTS:
+        return _unverified_rebase("unverified_rebase_too_large", "plan", **repair), []
+    ids: dict[str, Any] = {}
+    try:
+        for i in range(0, len(symbols), CORE_IDENTITY_CHUNK):
+            chunk = symbols[i:i + CORE_IDENTITY_CHUNK]
+            identities = query(f"SELECT id, symbol FROM stocks WHERE symbol IN ({','.join('?' * len(chunk))})",
+                               chunk, domain="core")
+            ids.update({str(item["symbol"]): item["id"] for item in identities})
+    except Exception as exc:
+        return _unverified_rebase("unverified_anchor_read_failed", "core_identity", exc), []
+    mirror = [("UPDATE stock_prices SET adj_close=? WHERE stock_id=? AND date=?",
+               [row["adj_close"], ids[row["stock_id"]], row["date"]])
+              for row in rows.iter_rows(named=True) if row["stock_id"] in ids]
+    repair["legacy_mirror_rows"] = len(mirror)
+    repair["legacy_mirror_unmapped"] = sorted(set(symbols) - set(ids))
+    return {"status": "checked", **repair}, mirror + canonical
+
+
+UNVERIFIED_ADJUSTED_REBASE_REASONS = {
+    "unverified_no_full_vintage": "has no full vintage",
+    "unverified_anchor_read_failed": "could not read the stored anchor",
+    "unverified_plan_failed": "could not plan the repair",
+    "unverified_anchor_not_in_capture": "has no capture rows for the stored anchor",
+    "unverified_rebase_too_large": "found a rebase too large for the daily batch (use tools/canonical_adj_repair.py)",
+    "repair_write_failed": "could not write the repair",
+    "skipped_not_latest": "is older than the stored history (a replayed capture)",
+}
+
+
+def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any] | None = None) -> str:
+    """Record a run whose anchor check or repair did not complete in ops system_logs; warn-only, never raises."""
+    rebase = rebase or {"status": "unverified_no_full_vintage"}
+    status = rebase["status"]
+    message = (f"finlab adjusted rebase unverified for {end_date}: run {run_id} "
+               f"{UNVERIFIED_ADJUSTED_REBASE_REASONS[status]}, the run continued without the anchor check")
+    if status != "skipped_not_latest":
+        # Past this many missed runs in a row the stale rows leave the compared dates and the check goes quiet.
+        message += (f"; a stale basis stays detectable only while fewer than {ADJUSTED_REBASE_ANCHOR_DATES} "
+                    "sealed runs in a row miss the check (tools/canonical_adj_repair.py repairs it after that)")
+    print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
+    meta = {"run_id": run_id, "end_date": end_date, "status": status, "blocking": False,
+            **{key: rebase[key] for key in ("stage", "error", "window_start", "stored_through") if key in rebase},
+            **({"rebased_count": len(rebase["rebased"])} if "rebased" in rebase else {}),
+            **({"anchor_first": rebase["anchor_dates"][0], "anchor_last": rebase["anchor_dates"][-1]}
+               if rebase.get("anchor_dates") else {})}
+    try:
+        result = ops_d1_batch_execute([(
+            "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, datetime('now'))",
+            ["warn", "finlab-adjusted-rebase", message, json.dumps(meta, sort_keys=True)],
+        )], timeout=60.0)
+        if int((result or {}).get("error_count") or 0):
+            print("[finlab-adjusted-rebase] alert_failed system_logs write errors", file=sys.stderr)
+            return "failed"
+        return "system_logs"
+    except Exception as exc:
+        print(f"[finlab-adjusted-rebase] alert_failed {type(exc).__name__}: {exc}", file=sys.stderr)
+        return "failed"
+
+
 def materialize_canonical_to_d1(
     manifest: dict[str, Any],
     *,
@@ -4087,6 +4228,7 @@ def materialize_canonical_to_d1(
     chunk_size: int = 250,
     dry_run: bool = False,
     canonical_outputs: Any | None = None,
+    rebase_query: Any = None,
 ) -> dict[str, Any]:
     from services.finlab_canonical_materializer import (
         build_d1_upsert_statements,
@@ -4117,8 +4259,16 @@ def materialize_canonical_to_d1(
     # Calendar observations precede canonical prices. A partial data write must
     # leave a visible session gap, not erase the date from the checking calendar.
     market_statements = build_market_domain_insert_statements(outputs) + routed_market_statements
-    apply_result = {"total": len(statements) + len(core_statements) + len(ops_statements) + len(market_statements), "success_count": 0, "error_count": 0, "changes_total": 0, "dry_run": True}
+    # The anchor is read before today's rows land; a dry run checks only with an injected reader.
+    adjusted_rebase: dict[str, Any] = {"status": "not_requested"}
+    rebase_statements: list[tuple[str, list[Any]]] = []
+    if "canonical_market_daily" in datasets and (not dry_run or rebase_query is not None):
+        adjusted_rebase, rebase_statements = plan_adjusted_rebase_repair(
+            manifest, start_date=start_date, end_date=end_date, query=rebase_query)
+    apply_result = {"total": len(statements) + len(core_statements) + len(ops_statements) + len(market_statements) + len(rebase_statements), "success_count": 0, "error_count": 0, "changes_total": 0, "dry_run": True}
     writes_by_domain = {"legacy": len(statements), "ops": len(ops_statements), "market": len(market_statements)}
+    if rebase_statements:
+        writes_by_domain["market_rebase_repair"] = len(rebase_statements)
     if core_statements:
         writes_by_domain['core'] = len(core_statements)
     if not dry_run:
@@ -4151,25 +4301,17 @@ def materialize_canonical_to_d1(
         require_finlab_write_ack(legacy_result, len(statements), phase="data")
         apply_result = {key: int(apply_result.get(key) or 0) + int(legacy_result.get(key) or 0)
                         for key in ('total', 'success_count', 'error_count', 'changes_total')}
-    if not dry_run and market_statements:
+    def market_batch(batch: list[tuple[str, list[Any]]]) -> dict[str, Any]:
         if market_domain_active():
-            market_result = d1_batch_execute(
-                market_statements,
-                timeout=120.0,
-                chunk_size=chunk_size,
-                domain="market",
-                retry_transient=True,
-            )
-        else:
-            from services import d1_client
-            from services.d1_domain_client import D1DataDomain, shadow_database_id_for_domain
+            return d1_batch_execute(batch, timeout=120.0, chunk_size=chunk_size, domain="market", retry_transient=True)
+        from services import d1_client
+        from services.d1_domain_client import D1DataDomain, shadow_database_id_for_domain
 
-            market_result = d1_client._raw_batch_execute(
-                market_statements,
-                timeout=120.0,
-                chunk_size=chunk_size,
-                database_id=shadow_database_id_for_domain(D1DataDomain.MARKET),
-            )
+        return d1_client._raw_batch_execute(
+            batch, timeout=120.0, chunk_size=chunk_size, database_id=shadow_database_id_for_domain(D1DataDomain.MARKET))
+
+    if not dry_run and market_statements:
+        market_result = market_batch(market_statements)
         require_finlab_write_ack(market_result, len(market_statements), phase="data")
         apply_result = {
             "total": int(apply_result.get("total") or 0) + int(market_result.get("total") or 0),
@@ -4181,6 +4323,17 @@ def materialize_canonical_to_d1(
         report_taxonomy_prune_skips(outputs.generated_at)
         if not dry_run and outputs.finlab_taxonomy_tags else []
     )
+    # The repair rides its own batch after today's rows: a failed repair never costs the day's prices or
+    # receipts, and its anchor rows, written last, stay stale for the next sealed run to find.
+    if not dry_run and rebase_statements:
+        try:
+            repair_result = market_batch(rebase_statements)
+            require_finlab_write_ack(repair_result, len(rebase_statements), phase="rebase_repair")
+            adjusted_rebase["apply_result"] = repair_result
+        except Exception as exc:
+            adjusted_rebase.update(_unverified_rebase("repair_write_failed", "write", exc, checked_status=adjusted_rebase["status"]))
+    if not dry_run and adjusted_rebase.get("status") in UNVERIFIED_ADJUSTED_REBASE_REASONS:
+        adjusted_rebase["alert"] = report_unverified_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
     # Publish metadata only after all data-domain writes have succeeded.
     if not dry_run and ops_statements:
         require_finlab_write_ack(apply_result, len(statements) + len(core_statements) + len(market_statements), phase="data")
@@ -4199,9 +4352,10 @@ def materialize_canonical_to_d1(
         "datasets": datasets,
         "row_counts": outputs.manifest.get("row_counts", {}),
         "taxonomy_prune_skips": taxonomy_prune_skips,
-        "statement_count": len(statements) + len(core_statements) + len(ops_statements) + len(market_statements),
+        "statement_count": len(statements) + len(core_statements) + len(ops_statements) + len(market_statements) + len(rebase_statements),
         "writes_by_domain": writes_by_domain,
         "apply_result": apply_result,
+        "adjusted_rebase": adjusted_rebase,
         "checksum": outputs.manifest.get("checksum"),
     }
 

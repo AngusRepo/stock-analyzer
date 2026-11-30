@@ -40,6 +40,12 @@ test('target in an entry/gate code is not take-profit; entry and exit use separa
 test('buy notes keep the plan summary', () => {
   const view = humanOrderReason({ side: 'buy', note: JSON.stringify({ ml_entry: 2100, ml_stop: 1995, ml_t1: 2300 }) })
   assert.equal(view.text, '計畫進場 $2100 · 停損 $1995 · 目標 $2300')
+  // A swing fill shows the armed stop, never the ML plan prices it does not exit on.
+  const swing = humanOrderReason({ side: 'buy', note: JSON.stringify({ ml_entry: 62.8, ml_stop: 59.4, ml_t1: 67.9,
+    effective_initial_stop: 56.76946695095949, effective_tp1: null, exit_input_source: 'swing_hard_stop_8' }) })
+  assert.match(swing.text, /停損 \$56\.7/)
+  assert.ok(!swing.text.includes('59.4') && !swing.text.includes('67.9'), swing.text)
+  assert.ok(swing.text.endsWith('無目標價'))
 })
 
 test('R2-4: gate reasons the Worker writes most often have Chinese labels; unknown codes stay 其他原因', () => {

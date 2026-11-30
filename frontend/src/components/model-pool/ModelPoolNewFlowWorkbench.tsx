@@ -17,6 +17,7 @@ import type {
   ModelPoolOverview,
   ModelUpgradeResearchStatusRow,
 } from '@/lib/api'
+import { DataState } from '@/components/ui/data-state'
 import {
   WorkstationPanel,
   type WorkstationTone,
@@ -993,7 +994,7 @@ function GrafanaDashboardHeader({ records, pointers, promotionCount, capturedAt,
   return (
     <div className="border-b border-[#2d3a49] bg-[#0b1118] p-4">
       <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-        <div><p className="text-sm text-[#f0c365]">正式 ensemble · 八模型觀測池</p><h2 className="mt-1 text-2xl font-semibold text-[#f4efe4]">模型池</h2></div>
+        <div><p className="text-sm text-[#f0c365]">正式 ensemble · {records.length} 個模型</p><h2 className="mt-1 text-2xl font-semibold text-[#f4efe4]">模型池</h2></div>
         <p className="text-sm text-[#a7b5c8]">{stale ? '快照更新失敗 · 以下為上次成功資料' : '成功讀取'} {presentationTime(capturedAt)} · 台北時間</p>
       </div>
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
@@ -1062,7 +1063,9 @@ function observationRowView(record: GrafanaModelRecord, overview: ModelPoolOverv
 }
 
 function ModelObservationTable({ records, overview, evidencePending }: { records: GrafanaModelRecord[]; overview?: ModelPoolOverview; evidencePending?: boolean }) {
-  return <GrafanaPanel title="八模型觀測池" kicker="角色、服務與證據分開判斷">
+  return <GrafanaPanel title={`模型觀測池 · ${records.length} 個`} kicker="角色、服務與證據分開判斷">
+    {/* The header can say serviceable while the published order maps to no slot: say so instead of an empty table. */}
+    {records.length === 0 ? <DataState kind="empty" title="正式名單沒有可對應的模型" hint="頁首服務狀態和名單來源不一致，請重新整理快照" className="p-3" /> : null}
     {/* md 以上表格；窄螢幕改成卡片列，不需要橫向捲動（Wei：全站不准內捲軸）。 */}
     <table className="hidden w-full text-left text-sm text-[#c6d2e2] md:table">
       <thead className="border-b border-[#2d3a49] bg-[#0b1118] text-[#a7b5c8]"><tr>{['模型', '本輪角色', 'Rank 係數', '個別 OOF', 'Live 證據'].map(label => <th key={label} scope="col" className="whitespace-nowrap p-3">{label}</th>)}</tr></thead>
@@ -1077,7 +1080,7 @@ function ModelObservationTable({ records, overview, evidencePending }: { records
         </tr>
       })}</tbody>
     </table>
-    <ul className="space-y-2 p-3 md:hidden" aria-label="八模型觀測資料">
+    <ul className="space-y-2 p-3 md:hidden" aria-label="模型觀測資料">
       {records.map(record => {
         const view = observationRowView(record, overview, evidencePending)
         return <li key={record.candidate.id} className="rounded-lg border border-[#263247] p-2.5 text-sm text-[#c6d2e2]">

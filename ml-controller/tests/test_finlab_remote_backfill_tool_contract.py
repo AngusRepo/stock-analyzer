@@ -1571,3 +1571,60 @@ def test_diff_recounts_stockvision_after_apply_and_marks_unmapped_lanes_unobserv
     assert json.loads(diff_rows["trading_restrictions"][11])["summary"]["stockvision_observed"] is False
     gap_lanes = [params[1] for sql, params in calls if "INSERT INTO gap_fill_candidates" in sql]
     assert gap_lanes == ["daily_price"]
+
+
+@pytest.mark.parametrize("failing_domain", ["market", "core"])
+def test_anchor_read_failure_skips_the_repair_without_raising(monkeypatch, tmp_path, failing_domain):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+
+    def query(sql, params, domain):
+        if domain == failing_domain:
+            raise RuntimeError("controller_d1_query:market HTTP 503 after retries")
+        if domain == "market":
+            return [{"stock_id": "2357", "date": "2026-09-29", "adj_close": 204.0 / 1.4927}]
+        return [{"id": 77, "symbol": "2357"}]
+
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, end_date="2026-09-30", query=query)
+    # A failed identity read drops the canonical repair too, so the next sealed run still sees the stale anchor.
+    assert statements == []
+    assert receipt == {"status": "unverified_anchor_read_failed",
+                       "stage": "market_anchor" if failing_domain == "market" else "core_identity",
+                       "error": "RuntimeError: controller_d1_query:market HTTP 503 after retries"}
+
+
+def test_anchor_read_failure_still_writes_prices_and_warns(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    logs, market_batches = [], []
+
+    def ack(statements, *args, **kwargs):
+        if any("INTO system_logs" in sql for sql, _ in statements):
+            logs.extend(statements)
+        elif kwargs.get("domain") == "market":
+            market_batches.append(statements)
+        n = len(statements)
+        return {"total": n, "success_count": n, "error_count": 0, "changes_total": n}
+
+    def unreadable(sql, params=None, *, domain=None):
+        raise RuntimeError("proxy 503")
+
+    today = ("INSERT INTO canonical_market_daily (stock_id, date) VALUES (?, ?)", ["2330", "2026-09-30"])
+    monkeypatch.setattr(tool, "d1_query", unreadable)
+    monkeypatch.setattr(tool, "market_domain_active", lambda: True)
+    monkeypatch.setattr(tool, "ops_d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "controller_d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "partition_finlab_canonical_statements", lambda _all: ([], [], [today]))
+    result = tool.materialize_canonical_to_d1(
+        {"run_id": "finlab-v4-daily-20260930-1", "artifact_root": str(tmp_path), "generated_at": "2026-09-30T13:00:00Z"},
+        start_date="2026-09-30", end_date="2026-09-30", datasets=["canonical_market_daily"])
+    assert result["adjusted_rebase"]["status"] == "unverified_anchor_read_failed"
+    assert result["adjusted_rebase"]["alert"] == "system_logs"
+    assert any(today in batch for batch in market_batches)
+    assert len(logs) == 1
+    params = logs[0][1]
+    assert params[:2] == ["warn", "finlab-adjusted-rebase"] and "could not read the stored anchor" in params[2]
+    meta = json.loads(params[3])
+    assert meta["blocking"] is False and meta["stage"] == "market_anchor" and meta["status"] == "unverified_anchor_read_failed"

@@ -4077,6 +4077,11 @@ def require_finlab_write_ack(result: dict[str, Any], expected: int, *, phase: st
         raise RuntimeError(f"finlab_canonical_{phase}_write_incomplete_before_receipt")
 
 
+def _anchor_read_failed(stage: str, exc: Exception) -> dict[str, Any]:
+    return {"status": "unverified_anchor_read_failed", "stage": stage,
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
 def plan_adjusted_rebase_repair(
     manifest: dict[str, Any],
     *,
@@ -4098,11 +4103,14 @@ def plan_adjusted_rebase_repair(
     vintage = load_adjusted_price_vintage(Path(manifest["artifact_root"]), end_date=end_date)
     if vintage.is_empty():
         return {"status": "unverified_no_full_vintage"}, []
-    anchor = query(
-        "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
-        "AND adj_close IS NOT NULL AND date=(SELECT MAX(date) FROM canonical_market_daily "
-        "WHERE source='finlab.price' AND adj_close IS NOT NULL AND date<?)",
-        [end_date], domain="market")
+    try:
+        anchor = query(
+            "SELECT stock_id, date, adj_close FROM canonical_market_daily WHERE source='finlab.price' "
+            "AND adj_close IS NOT NULL AND date=(SELECT MAX(date) FROM canonical_market_daily "
+            "WHERE source='finlab.price' AND adj_close IS NOT NULL AND date<?)",
+            [end_date], domain="market")
+    except Exception as exc:
+        return _anchor_read_failed("market_anchor", exc), []
     repair = build_adjusted_rebase_repair(vintage, anchor, run_id=manifest["run_id"])
     statements = list(repair.pop("statements"))
     rows = repair.pop("repair_rows")
@@ -4111,7 +4119,11 @@ def plan_adjusted_rebase_repair(
     symbols = [item["stock_id"] for item in repair["rebased"]]
     if symbols:
         placeholders = ",".join("?" * len(symbols))
-        identities = query(f"SELECT id, symbol FROM stocks WHERE symbol IN ({placeholders})", symbols, domain="core")
+        try:
+            identities = query(f"SELECT id, symbol FROM stocks WHERE symbol IN ({placeholders})", symbols, domain="core")
+        except Exception as exc:
+            # Repairing canonical without its mirror would hide the stale mirror from the next anchor check.
+            return _anchor_read_failed("core_identity", exc), []
         ids = {str(item["symbol"]): item["id"] for item in identities}
         mirror = [("UPDATE stock_prices SET adj_close=? WHERE stock_id=? AND date=?",
                    [row["adj_close"], ids[row["stock_id"]], row["date"]])
@@ -4122,17 +4134,26 @@ def plan_adjusted_rebase_repair(
     return {"status": "checked", **repair}, statements
 
 
-def report_unverified_adjusted_rebase(run_id: str, end_date: str | None) -> str:
-    """Record a run that skipped the anchor check for lack of a sealed capture in ops system_logs; warn-only, never raises."""
-    message = (f"finlab adjusted rebase unverified for {end_date}: run {run_id} has no full vintage, "
-               "the run continued without the anchor check")
+UNVERIFIED_ADJUSTED_REBASE_REASONS = {
+    "unverified_no_full_vintage": "has no full vintage",
+    "unverified_anchor_read_failed": "could not read the stored anchor",
+}
+
+
+def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase: dict[str, Any] | None = None) -> str:
+    """Record a run that skipped the anchor check (no sealed capture, or the anchor read failed) in ops
+    system_logs; warn-only, never raises."""
+    rebase = rebase or {"status": "unverified_no_full_vintage"}
+    status = rebase["status"]
+    message = (f"finlab adjusted rebase unverified for {end_date}: run {run_id} "
+               f"{UNVERIFIED_ADJUSTED_REBASE_REASONS[status]}, the run continued without the anchor check")
     print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
+    meta = {"run_id": run_id, "end_date": end_date, "status": status, "blocking": False,
+            **{key: rebase[key] for key in ("stage", "error") if key in rebase}}
     try:
         result = ops_d1_batch_execute([(
             "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, datetime('now'))",
-            ["warn", "finlab-adjusted-rebase", message,
-             json.dumps({"run_id": run_id, "end_date": end_date, "status": "unverified_no_full_vintage",
-                         "blocking": False}, sort_keys=True)],
+            ["warn", "finlab-adjusted-rebase", message, json.dumps(meta, sort_keys=True)],
         )], timeout=60.0)
         if int((result or {}).get("error_count") or 0):
             print("[finlab-adjusted-rebase] alert_failed system_logs write errors", file=sys.stderr)
@@ -4253,8 +4274,8 @@ def materialize_canonical_to_d1(
         report_taxonomy_prune_skips(outputs.generated_at)
         if not dry_run and outputs.finlab_taxonomy_tags else []
     )
-    if not dry_run and adjusted_rebase.get("status") == "unverified_no_full_vintage":
-        adjusted_rebase["alert"] = report_unverified_adjusted_rebase(manifest["run_id"], end_date)
+    if not dry_run and adjusted_rebase.get("status") in UNVERIFIED_ADJUSTED_REBASE_REASONS:
+        adjusted_rebase["alert"] = report_unverified_adjusted_rebase(manifest["run_id"], end_date, adjusted_rebase)
     # Publish metadata only after all data-domain writes have succeeded.
     if not dry_run and ops_statements:
         require_finlab_write_ack(apply_result, len(statements) + len(core_statements) + len(market_statements), phase="data")

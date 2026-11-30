@@ -1490,7 +1490,8 @@ def test_rebased_anchor_rewrites_stock_outside_the_window_and_the_whole_legacy_m
     canonical = statements[-1][1]
     # adj_open, adj_high, adj_low, adj_close, lineage, stock_id, date, source
     assert canonical[:4] == [198.0, 202.0, 196.0, 200.0] and canonical[5:] == ["2357", "2026-09-24", "finlab.price"]
-    assert json.loads(canonical[4])["reason"] == "vendor_adjustment_rebase"
+    assert json.loads(canonical[4]) == {"run_id": "finlab-v4-daily-20260930-1", "reason": "vendor_adjustment_rebase",
+                                        "anchor_first": "2026-09-24", "anchor_last": "2026-09-24", "anchor_count": 1}
 
 
 def _sealed_trading_days(tool, run_dir, monkeypatch, dates):
@@ -1811,7 +1812,9 @@ def test_repair_rides_its_own_batch_after_the_prices(monkeypatch, tmp_path, fail
     if fail_repair:
         assert rebase["status"] == "repair_write_failed" and rebase["checked_status"] == "checked"
         assert rebase["alert"] == "system_logs" and "could not write the repair" in logs[0][1][2]
-        assert json.loads(logs[0][1][3])["rebased_count"] == 1
+        meta = json.loads(logs[0][1][3])
+        assert meta["rebased_count"] == 1 and meta["anchor_first"] == meta["anchor_last"] == "2026-09-24"
+        assert "fewer than 20 sealed runs in a row" in logs[0][1][2]
     else:
         assert rebase["status"] == "checked" and rebase["apply_result"]["success_count"] == 4 and logs == []
         assert [sql.split()[1] for sql, _ in market_batches[-1]] == ["stock_prices"] * 3 + ["canonical_market_daily"]

@@ -3413,7 +3413,9 @@ def build_adjusted_rebase_repair(
     symbols = sorted(moved)
     repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
     canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
-    lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase", "anchor_dates": anchor_dates})
+    lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase",
+                     "anchor_first": anchor_dates[0] if anchor_dates else None,
+                     "anchor_last": anchor_dates[-1] if anchor_dates else None, "anchor_count": len(anchor_dates)})
     statements = [(
         "UPDATE canonical_market_daily SET adj_open=?, adj_high=?, adj_low=?, adj_close=?, "
         "lineage_json=json_set(COALESCE(lineage_json,'{}'),'$.adjusted_rebase_repair',json(?)) "

@@ -4152,7 +4152,7 @@ def plan_adjusted_rebase_repair(
     repair["window_start"] = window_start
     repair["canonical_rows"] = len(canonical)
     repair["legacy_mirror_rows"] = 0
-    if (anchor and not repair["checked"]) or (not anchor and "" < stored_through < window_start):
+    if (anchor and not repair["checked"]) or (not anchor and stored_through):
         # Nothing stored on the compared dates although older history exists: that history goes unchecked.
         return _unverified_rebase("unverified_anchor_not_in_capture", "plan", stored_through=stored_through, **repair), []
     symbols = [item["stock_id"] for item in repair["rebased"]]
@@ -4194,10 +4194,16 @@ def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase:
     status = rebase["status"]
     message = (f"finlab adjusted rebase unverified for {end_date}: run {run_id} "
                f"{UNVERIFIED_ADJUSTED_REBASE_REASONS[status]}, the run continued without the anchor check")
+    if status != "skipped_not_latest":
+        # Past this many missed runs in a row the stale rows leave the compared dates and the check goes quiet.
+        message += (f"; a stale basis stays detectable only while fewer than {ADJUSTED_REBASE_ANCHOR_DATES} "
+                    "sealed runs in a row miss the check (tools/canonical_adj_repair.py repairs it after that)")
     print(f"[finlab-adjusted-rebase] {message}", file=sys.stderr)
     meta = {"run_id": run_id, "end_date": end_date, "status": status, "blocking": False,
-            **{key: rebase[key] for key in ("stage", "error", "anchor_dates", "window_start", "stored_through") if key in rebase},
-            **({"rebased_count": len(rebase["rebased"])} if "rebased" in rebase else {})}
+            **{key: rebase[key] for key in ("stage", "error", "window_start", "stored_through") if key in rebase},
+            **({"rebased_count": len(rebase["rebased"])} if "rebased" in rebase else {}),
+            **({"anchor_first": rebase["anchor_dates"][0], "anchor_last": rebase["anchor_dates"][-1]}
+               if rebase.get("anchor_dates") else {})}
     try:
         result = ops_d1_batch_execute([(
             "INSERT INTO system_logs (level, cron_name, message, meta, created_at) VALUES (?, ?, ?, ?, datetime('now'))",

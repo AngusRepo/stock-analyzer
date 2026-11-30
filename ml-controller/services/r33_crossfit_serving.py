@@ -168,11 +168,14 @@ def hinge_heldout(table: dict) -> tuple[np.ndarray, dict]:
 
 
 def _build_hinge_payload(*, curve, variant, horizon_sessions, model_order, inputs, diagnostics,
-                         score_quantiles) -> dict:
+                         score_quantiles, extreme_vol_admission=None) -> dict:
     body = dict(schema_version=HINGE_SCHEMA, variant=variant, model_order=list(model_order),
                 horizon_sessions=int(horizon_sessions), target="daily_pool_centered_excess_return",
                 weighting="each_day_equal", curve=curve, score_quantiles=list(score_quantiles),
                 inputs=inputs, diagnostics=diagnostics)
+    if extreme_vol_admission is not None:
+        # Absent on tables built before plan A: serving then skips every extreme-vol name.
+        body["extreme_vol_admission"] = extreme_vol_admission
     payload = dict(body, payload_checksum=checksum(body))
     _validate_hinge(payload)
     return payload
@@ -201,6 +204,10 @@ def _validate_hinge(payload: dict) -> dict:
             or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in quantiles)
             or any(b < a for a, b in zip(quantiles, quantiles[1:])) or quantiles[-1] > curve["score_cap"]):
         raise ValueError("r33_serving_score_quantiles_invalid")
+    # The gate is checked where it is read (l4_extreme_vol_admission.serving_view): a gate this
+    # code cannot read leaves only extreme-vol names skipped, never the whole R33 table unservable.
+    if "extreme_vol_admission" in payload and not isinstance(payload["extreme_vol_admission"], dict):
+        raise ValueError("extreme_vol_admission_not_object")
     return payload
 
 
@@ -278,28 +285,46 @@ def serving_curve_sanity(payload: dict, *, table: dict, round_trip_cost: float) 
 
 
 def rebuild_and_check(bundle: dict, *, bucket, ops_query, round_trip_cost: float,
-                      estimator: str = HINGE_ESTIMATOR) -> tuple[dict, dict]:
+                      estimator: str = HINGE_ESTIMATOR, admission_of: dict | None = None) -> tuple[dict, dict]:
     """B-7 + B-1: the serving table rebuilt from the bundle's archived OOF and pool receipt, and
     its sanity at the serving cost. Callers compare the rebuilt bytes with the table they hold
-    (pass that table's estimator to re-verify a legacy step table)."""
+    (pass that table's estimator to re-verify a legacy step table, and the table itself as
+    admission_of to rebuild its extreme-vol gate with the parameters it recorded)."""
     source, oof, pool = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
-    rebuilt = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator)
-    table = pool_score_table(oof, pool, variant=source["variant"])
+    admission = admission_inputs_like(admission_of, bundle=bundle, bucket=bucket, oof=oof)
+    rebuilt = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator,
+                                  admission=admission)
+    table = pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"])
     return rebuilt, serving_curve_sanity(rebuilt, table=table, round_trip_cost=round_trip_cost)
 
 
-def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HINGE_ESTIMATOR) -> dict:
+def _extreme_vol_admission(table: dict, ehat, oof, admission: dict) -> dict:
+    from services.l4_extreme_vol_admission import fit_admission, row_volatility
+    dates = oof["prediction_date"].to_numpy().astype(str)
+    cohort = dict(prediction_date_min=str(min(dates))[:10], prediction_date_max=str(max(dates))[:10],
+                  label_known_date_max=str(max(oof["label_known_date"].to_numpy().astype(str)))[:10])
+    return fit_admission(table=table, ehat=ehat, vol=row_volatility(table["dates"], table["symbols"], admission["prices"]),
+                         params=admission["params"], round_trip_cost=admission["round_trip_cost"], cohort=cohort,
+                         price_receipt=admission["price_receipt"], serving_estimator=HINGE_ESTIMATOR)
+
+
+def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HINGE_ESTIMATOR,
+                        admission: dict | None = None) -> dict:
+    """`admission` (prices, price_receipt, params, round_trip_cost) adds the extreme-vol E* gate,
+    measured on the rows the serving curve admits; None builds the table as before plan A."""
     if estimator not in ESTIMATORS:
         raise ValueError("r33_serving_estimator_unknown:" + str(estimator))
+    if admission is not None and estimator != HINGE_ESTIMATOR:
+        raise ValueError("extreme_vol_admission_requires_hinge")
     validate_payload(source)
     inputs = source["inputs"]
     cost, min_weight = inputs["round_trip_cost"], inputs["min_block_weight"]
     refit = fit_calibration(oof=oof, pool_by_date=pool_by_date, round_trip_cost=cost, variant=source["variant"],
-                            min_block_weight=min_weight,
+                            min_block_weight=min_weight, models=source["model_order"],
                             inputs={k: v for k, v in inputs.items() if k not in ("round_trip_cost", "min_block_weight")})
     if refit["payload_checksum"] != source["payload_checksum"]:
         raise ValueError("r33_crossfit_source_not_reproduced")
-    table = pool_score_table(oof, pool_by_date, variant=source["variant"])
+    table = pool_score_table(oof, pool_by_date, models=source["model_order"], variant=source["variant"])
     if estimator == HINGE_ESTIMATOR:
         curve, cv = fit_hinge(table)
         heldout, heldout_scores = hinge_heldout(table)
@@ -311,6 +336,9 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
         return _build_hinge_payload(
             curve=curve, variant=source["variant"], horizon_sessions=source["horizon_sessions"],
             model_order=source["model_order"], diagnostics=diagnostics,
+            # Serving compares E* with this curve's E-hat, so the gate selects OOF rows by it too.
+            extreme_vol_admission=None if admission is None else _extreme_vol_admission(
+                table, hinge_value(curve, table["score"]), oof, admission),
             score_quantiles=_weighted_quantiles(table["score"][every], table["weight"][every], SCORE_QUANTILE_PROBS),
             inputs=dict(inputs, estimator=HINGE_ESTIMATOR, source_calibration_checksum=source["payload_checksum"],
                         knot_quantiles=list(KNOT_QUANTILES), cv_folds=CV_FOLDS))
@@ -326,7 +354,7 @@ def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HIN
                        crossfit_above_cost=_above_cost(table, predicted, cost),
                        serving_above_cost=_above_cost(table, serving, cost))
     return build_payload(blocks=blocks, variant=source["variant"], horizon_sessions=source["horizon_sessions"],
-                         inputs=dict(inputs, estimator=ESTIMATOR, source_calibration_checksum=source["payload_checksum"]),
+                         model_order=source["model_order"], inputs=dict(inputs, estimator=ESTIMATOR, source_calibration_checksum=source["payload_checksum"]),
                          diagnostics=diagnostics)
 
 
@@ -376,7 +404,43 @@ def load_bundle_inputs(bundle: dict, *, bucket, ops_query):
     for name, receipt in (("pool", pool_receipt), ("prices", price_receipt)):
         if _canonical(receipt) != _canonical(source["inputs"].get(name)):
             raise ValueError(f"r33_crossfit_{name}_receipt_mismatch")
-    return source, oof_frame(predictions, entry_limit_up_rows(prices)), pool
+    oof = oof_frame(predictions, entry_limit_up_rows(prices))
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    if any(name in R33_CHALLENGER_BASE for name in source.get("model_order") or ()):
+        # A challenger in S: the calibration was fit on the lifecycle's candidate frame, so read the same one.
+        from services.r33_roster_selection import candidate_oof
+        oof, _, _ = candidate_oof(manifest, bucket=bucket, family=oof)
+    return source, oof, pool
+
+
+# The gate's volatility needs closes before the first OOF date (vol_10d reads 11 closes).
+ADMISSION_PRICE_LOOKBACK_DAYS = 45
+
+
+def load_admission_prices(bundle: dict, *, bucket, oof, start: str | None = None) -> tuple:
+    """Raw closes from the cohort's sealed capture, from before the first OOF date (a rebuild
+    passes the start its table recorded)."""
+    from datetime import date, timedelta
+    from services.active8_oof_cohort_materializer import load_verified_oof_manifest
+    from services.r33_monthly_lifecycle import load_raw_open_close
+    manifest, _ = load_verified_oof_manifest(bundle["manifest_path"], bucket=bucket, require_formal_lineage=True)
+    if start is None:
+        first = date.fromisoformat(str(min(oof["prediction_date"].to_numpy().astype(str)))[:10])
+        start = (first - timedelta(days=ADMISSION_PRICE_LOOKBACK_DAYS)).isoformat()
+    prices, receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=start)
+    return prices.select("date", "symbol", "close"), dict(receipt, start=start)
+
+
+def admission_inputs_like(table: dict | None, *, bundle, bucket, oof) -> dict | None:
+    """Inputs that rebuild `table`'s extreme-vol gate (its recorded parameters and cost)."""
+    gate = (table or {}).get("extreme_vol_admission")
+    if gate is None:
+        return None
+    prices, receipt = load_admission_prices(bundle, bucket=bucket, oof=oof,
+                                            start=(gate.get("price_receipt") or {}).get("start"))
+    if receipt != gate["price_receipt"]:
+        raise ValueError("extreme_vol_admission_price_receipt_mismatch")
+    return dict(prices=prices, price_receipt=receipt, params=gate["params"], round_trip_cost=gate["round_trip_cost"])
 
 
 def main(argv=None) -> int:
@@ -403,17 +467,41 @@ def main(argv=None) -> int:
     bundle = json.loads(bucket.blob(args.bundle).download_as_bytes())
     source, oof, pool = load_bundle_inputs(bundle, bucket=bucket,
                                            ops_query=client_proxy_for_domain(D1DataDomain.OPS).query)
-    serving = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator)
+    if stored is not None:
+        admission = admission_inputs_like(json.loads(stored), bundle=bundle, bucket=bucket, oof=oof)
+    else:
+        # One trading:config read for the sanity cost and the gate (cost, threshold, parameters).
+        from services.r33_ensemble import round_trip_cost
+        from services.r33_monthly_lifecycle import validated_round_trip_cost
+        from services.trading_config_loader import load_merged_trading_config_with_contract
+        loaded = load_merged_trading_config_with_contract()
+        if loaded.contract.degraded:
+            raise ValueError("r33_gate_cost_contract_degraded:" + str(loaded.contract.source))
+        # Fee types and the (0, 1) bound as gate_round_trip_cost checks them; the value is the one
+        # serving computes (r33_ensemble.round_trip_cost), which the gate compares exactly.
+        validated_round_trip_cost(loaded.config.get("fees"))
+        cost = round_trip_cost(loaded.config["fees"])
+        admission = None
+        if estimator == HINGE_ESTIMATOR:
+            # Plan A: the E* gate is measured at the serving round trip with today's
+            # trading:config.alphaFramework parameters, and recorded in the table.
+            from services.alpha_framework import raw_alpha_framework
+            from services.l4_extreme_vol_admission import params_from_policy
+            prices, receipt = load_admission_prices(bundle, bucket=bucket, oof=oof)
+            admission = dict(prices=prices, price_receipt=receipt, round_trip_cost=cost,
+                             params=params_from_policy(raw_alpha_framework(loaded.config)))
+    serving = build_serving_table(source=source, oof=oof, pool_by_date=pool, estimator=estimator, admission=admission)
     rebuilt = table_bytes(serving)
     if args.out:
         with open(args.out, "wb") as handle:
             handle.write(rebuilt)
         # B-1 sanity at the serving round trip (trading:config.fees); written for review either
         # way, exit 2 when it fails. The switch re-runs it and fails closed.
-        from services.r33_monthly_lifecycle import gate_round_trip_cost
-        sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, variant=source["variant"]),
-                                      round_trip_cost=gate_round_trip_cost()["round_trip_cost"])
-        print(json.dumps({"written": args.out, "payload_checksum": serving["payload_checksum"], "sanity": sanity}))
+        sanity = serving_curve_sanity(serving, table=pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"]),
+                                      round_trip_cost=cost)
+        gate = serving.get("extreme_vol_admission") or {}
+        print(json.dumps({"written": args.out, "payload_checksum": serving["payload_checksum"], "sanity": sanity,
+                          "extreme_vol_admission": {k: gate.get(k) for k in ("status", "ehat_floor", "subset")}}))
         return 0 if sanity["passed"] else 2
     identical = stored == rebuilt
     print(json.dumps({"verify": args.verify, "estimator": estimator, "byte_identical": identical}))

@@ -157,6 +157,21 @@ def timexer_roster(monkeypatch):
     return seven
 
 
+@pytest.fixture
+def core4_roster(monkeypatch):
+    """The 2026-11 cohort's core4 roster (no sequence family; GNN is the last champion GPU call). The
+    training roster is the seven families since 11/29; this pins the core4 gate scenario."""
+    import app.alpha_model_roster as service_roster
+    import services.alpha_model_roster as controller_roster
+    for module in (service_roster, controller_roster):
+        monkeypatch.setattr(module, "R33_EXCLUDED_MODELS", ("XGBoost", "TimeXer", "PatchTST", "iTransformer"))
+        monkeypatch.setattr(module, "R33_MODELS", controller_roster.R33_CORE4_MODELS)
+        monkeypatch.setattr(module, "R33_CANDIDATE_MODELS",
+                            (*controller_roster.R33_CORE4_MODELS, *controller_roster.R33_CHALLENGER_MODELS))
+        monkeypatch.setattr(module, "R33_COHORT_MODEL_SETS", (controller_roster.R33_CORE4_MODELS,))
+    return controller_roster.R33_CORE4_MODELS
+
+
 def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_failures=None,
             gnn_fail=lambda payload: False, backlog=lambda clock: 0, tree_seconds=0.01, cap=1.0, cancel_hangs=False):
     import google.cloud.storage as storage
@@ -233,7 +248,8 @@ def without_challengers(manifest):
         return {k: v for k, v in value.items() if k != "challenger_models"}
     windows = [{**{k: v for k, v in w.items() if k != "challenger_metrics"}, "model_coverage": coverage(w["model_coverage"])}
                for w in manifest["windows"]]
-    aggregate = {**{k: v for k, v in manifest["aggregate"].items() if k != "elapsed_s"},
+    # challenger_promotion_evidence (N13) is the challengers' own outer-OOF evidence, never the champion's.
+    aggregate = {**{k: v for k, v in manifest["aggregate"].items() if k not in ("elapsed_s", "challenger_promotion_evidence")},
                  "model_coverage": coverage(manifest["aggregate"]["model_coverage"])}
     rest = {k: v for k, v in manifest.items() if k not in ("windows", "aggregate")}
     return json.dumps({**rest, "windows": windows, "aggregate": aggregate}, sort_keys=True)
@@ -271,7 +287,7 @@ def test_one_l4_challenger_at_a_time_until_the_champion_is_final_then_the_tail_c
     assert 0 < published["at"] - done < mc.TAIL_CAP_S
 
 
-def test_on_the_core4_roster_the_l4_challengers_start_while_gnn_still_runs(monkeypatch):
+def test_on_the_core4_roster_the_l4_challengers_start_while_gnn_still_runs(monkeypatch, core4_roster):
     """X-DEC-W4A-FU (11/9): GNN, one container and the cohort's last GPU family, no longer holds the gate, so
     the TabM challengers run one at a time beside it instead of all landing in the capped tail."""
     clock = Clock()
@@ -342,6 +358,9 @@ def test_champion_results_are_final_before_the_tail_and_identical_to_the_kill_sw
     assert all("challenger_metrics" in w for w in with_challengers["windows"])
     assert not any("challenger_metrics" in w for w in published["manifest"]["windows"])
     assert without_challengers(with_challengers) == without_challengers(published["manifest"])
+    assert "challenger_promotion_evidence" not in published["manifest"]["aggregate"]
+    assert set(with_challengers["aggregate"]["challenger_promotion_evidence"]) == {
+        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
     assert with_challengers["windows"][2]["GNN_result"] == {"error": "train_gnn_graphsage_universal failed"}
 
 

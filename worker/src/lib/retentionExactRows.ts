@@ -56,10 +56,33 @@ export function buildExactRetentionDelete(
 
 export const RETENTION_CHUNK_MAX_BYTES = 1024 * 1024
 
+/**
+ * Candidate/backlog scan predicate with ONE `?` for the cutoff. Market sources
+ * use their archive-only form (same rows, see `archiveScan`): the date range
+ * ends at min(cutoff, global 500th date), so an empty scan reads ~500 index
+ * entries instead of every symbol's anchor (prod 11/30: chip_data 4.24M rows
+ * per probe, twice per nightly preflight per market table).
+ */
+export function retentionCandidateScan(source: RetentionArchiveSource): { eligibilitySql: string; upperBound: string } {
+  return source.archiveScan
+    ? { eligibilitySql: source.archiveScan.eligibilitySql, upperBound: `min(?, ${source.archiveScan.dateBoundSql})` }
+    : { eligibilitySql: source.scanEligibilitySql ?? source.eligibilitySql, upperBound: '?' }
+}
+
+/** Backlog probe after a candidate page; binds cutoff, then (date, date, key) of the page's last row. */
+export function buildRetentionBacklogProbe(source: RetentionArchiveSource, afterCursor: boolean): string {
+  const scan = retentionCandidateScan(source)
+  const after = afterCursor
+    ? `AND (${source.dateExpression}>? OR (${source.dateExpression}=? AND ${source.keyExpression}>?))` : ''
+  return `SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
+    AND ${source.dateExpression}<${scan.upperBound} ${after} LIMIT 1`
+}
+
 export function buildBoundedRetentionSelect(source: RetentionArchiveSource, columns: string[]): string {
   if (!source.deleteTable || source.deleteKeyColumn !== 'rowid' || !columns.length)
     throw new Error('retention_bounded_select_contract_invalid')
   const table = identifier(source.deleteTable)
+  const scan = retentionCandidateScan(source)
   // D1 caps SQL functions at 32 arguments; wide prediction tables exceed that.
   // Sum JSON scalar lengths instead of constructing one 76-argument json_object.
   const fields = columns.map(column => {
@@ -69,7 +92,7 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
   return `WITH candidates AS MATERIALIZED (
     SELECT rowid AS row_key, ${source.dateExpression} AS source_date, substr(${source.dateExpression},1,10) AS archive_date,
            (${fields}) + 256 AS row_bytes
-      FROM ${table} WHERE (${source.scanEligibilitySql ?? source.eligibilitySql}) AND ${source.dateExpression} < ?
+      FROM ${table} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression} < ${scan.upperBound}
      ORDER BY source_date,row_key LIMIT ?
   ), budgeted AS MATERIALIZED (
     SELECT *,SUM(row_bytes) OVER (ORDER BY source_date,row_key) AS total_bytes FROM candidates

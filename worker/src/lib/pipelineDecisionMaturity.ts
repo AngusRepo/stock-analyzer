@@ -94,6 +94,8 @@ export interface PipelineMaturityStage {
   contribution: string
   production_effect: string
   blockers: string[]
+  // A read failure is a system state, not an unmet gate: its kind only, the raw message stays in Workers Logs.
+  source_errors?: PipelineSourceErrorKind[]
   blocker_groups?: PipelineMaturityBlockerGroup[]
   metrics: PipelineMaturityMetric[]
   history?: Array<{
@@ -205,7 +207,17 @@ export interface PipelineMaturityStage {
     }
   }
 }
+export type PipelineSourceErrorKind = 'd1_overloaded' | 'query_failed'
+
+export function pipelineSourceErrorKind(message: string): PipelineSourceErrorKind {
+  return /D1 DB is overloaded|Too many resources consumed/i.test(message) ? 'd1_overloaded' : 'query_failed'
+}
+
+// Reason codes (canonical_run_head_missing, strategy_route_nav_publication_or_execution_unverified, ...) stay blockers.
+const REASON_CODE = /^[a-z0-9_]+$/
+
 export interface StrategyRouteBundleMaturity {
+  source_errors?: PipelineSourceErrorKind[]
   version: string
   status: PipelineMaturityStatus
   contribution_mode: PipelineContributionMode
@@ -442,7 +454,7 @@ function gateMetric(
   })
 }
 
-function unavailableStage(
+export function unavailableStage(
   id: PipelineMaturityStage['id'],
   layer: string,
   title: string,
@@ -450,6 +462,8 @@ function unavailableStage(
   source: string,
   errors: Array<string | null>,
 ): PipelineMaturityStage {
+  const present = errors.filter((item): item is string => Boolean(item))
+  const rawErrors = present.filter((item) => !REASON_CODE.test(item))
   return {
     id,
     layer,
@@ -462,7 +476,8 @@ function unavailableStage(
     decision: '沒有可驗證的正式 evidence，不能推定成熟或通過。',
     contribution: '本階段不提供 production 決策貢獻。',
     production_effect: 'fail closed；不把缺資料當成 0 分或負樣本。',
-    blockers: errors.filter((item): item is string => Boolean(item)).map((item) => `query_failed:${item}`),
+    blockers: present.filter((item) => REASON_CODE.test(item)),
+    ...(rawErrors.length ? { source_errors: [...new Set(rawErrors.map(pipelineSourceErrorKind))] } : {}),
     metrics: [],
     lineage: { requested_date: requestedDate, evidence_date: null, source },
   }
@@ -1982,6 +1997,7 @@ export async function buildPipelineDecisionMaturityPacket(
     ...(routeStage?.blockers ?? []),
     ...(route?.status === 'pass' && !routePromoted ? ['joint_promotion_not_committed'] : []),
   ])]
+  const bundleSourceErrors = [...new Set([...(thresholdStage?.source_errors ?? []), ...(routeStage?.source_errors ?? [])])]
   const strategyRouteBundle: StrategyRouteBundleMaturity = {
     version: STRATEGY_ROUTE_CHALLENGER_VERSION,
     status: routePromoted && routeUseObserved && thresholdCoverageReady && currentRouteCoverageComplete
@@ -2009,6 +2025,7 @@ export async function buildPipelineDecisionMaturityPacket(
       ? routeStage?.progress?.required ?? null : STRATEGY_ROUTE_MIN_TOTAL_DATES,
     promoted_run_id: routePromoted ? promotedRoute.run_id : null,
     blockers: bundleBlockers,
+    ...(bundleSourceErrors.length ? { source_errors: bundleSourceErrors } : {}),
     maturity_projection: routeMaturityProjection,
   }
 
@@ -2036,6 +2053,10 @@ export async function buildPipelineDecisionMaturityPacket(
   const visibleStages=stages.filter(stage=>!['l4','fusion'].includes(stage.id))
   const mlVersion = await mlVersionPromise
   const pairedNav = await pairedNavPromise
+  if (queryErrors.length) {
+    // The page shows only the error kind; the raw messages are kept here.
+    console.warn('[pipeline/maturity] source query failed', JSON.stringify({ requested_date: requestedDate, errors: queryErrors }))
+  }
   if (verificationFailures.length) {
     // Cached like any packet; one line per rebuild keeps the fixed state visible in Workers Logs.
     console.warn('[pipeline/maturity] source verification failed', JSON.stringify({ requested_date: requestedDate, failures: verificationFailures }))

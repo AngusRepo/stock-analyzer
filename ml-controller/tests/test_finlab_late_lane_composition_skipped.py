@@ -393,3 +393,43 @@ def test_worker_chip_scope_fetches_only_the_late_fields_not_yet_ready(monkeypatc
     statuses, blockers = run(WORKER_CHIP_SCOPE)
     assert statuses == {"foreign_net": "skipped_reused", "margin_balance": "ok", "short_balance": "ok"}
     assert len(fetched) == 2 and blockers == []
+
+
+def test_evening_write_d1_run_counts_stockvision_once_after_the_canonical_apply(monkeypatch, tmp_path):
+    """The evening FinLab run (--write-d1 --apply-canonical-d1): the StockVision side is counted after this
+    run's canonical apply and right before the diff summary is written, not inside materialize_specs."""
+    scope = json.dumps([{"lane": "chip_diversity", "fields": ["foreign_net", *LATE_FIELDS]},
+                        {"lane": "daily_price", "fields": ["close"]}])
+    tool, calls = run_main(monkeypatch, tmp_path, blockers=[DAILY_PRICE_BLOCKER], late="published", write_d1=True,
+                           extra_args=["--key-scope-json", scope])
+    order: list[str] = []
+    windows: list[str] = []
+    specs, apply = tool.materialize_specs, tool.materialize_canonical_to_d1
+
+    def recording_specs(**kwargs):
+        assert kwargs["count_stockvision"] is False
+        windows.append(kwargs["source_start_date"])
+        summaries, _diffs, reports, blockers = specs(**kwargs)
+        diff = {"dataset_lane": "chip_diversity", "generated_at": "g",
+                "summary": tool.aggregate_diff_summary(2724, None, [])}
+        return summaries, [diff], reports, blockers
+
+    def recording_apply(*args, **kwargs):
+        order.append("apply")
+        return apply(*args, **kwargs)
+
+    def counts(start):
+        order.append("count")
+        windows.append(start)
+        return {"canonical_chip_daily": 2408}
+
+    summaries: list[dict] = []
+    monkeypatch.setattr(tool, "materialize_specs", recording_specs)
+    monkeypatch.setattr(tool, "materialize_canonical_to_d1", recording_apply)
+    monkeypatch.setattr(tool, "d1_counts", counts)
+    monkeypatch.setattr(tool, "insert_d1_summary", lambda manifest: (order.append("summary"),
+                        summaries.append(manifest["diff_reports"][0]["summary"])))
+    assert tool.main() == 2
+    assert order == ["apply", "count", "summary"]
+    assert len(windows) == 2 and windows[0] == windows[1] and windows[0]  # one window, computed once
+    assert summaries[0]["stockvision_rows"] == 2408 and summaries[0]["missing_in_stockvision"] == 316

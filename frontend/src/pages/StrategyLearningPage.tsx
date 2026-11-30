@@ -6,7 +6,7 @@ import { Activity, Loader2, RefreshCw, ShieldCheck } from 'lucide-react'
 import AppShell from '@/components/AppShell'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DataState } from '@/components/ui/data-state'
 import { StatusBadge, StatusIcon, StatusText } from '@/components/ui/status'
 import { STATUS_CHIP, type StatusTone } from '@/lib/colorTokens'
@@ -1638,6 +1638,34 @@ function StrategyLineageInspector({
   )
 }
 
+// Each one writes production data (dry_run: false): the click opens a confirm that says what it writes.
+type StrategyWriteAction = { key: string; label: string; effect: string; success: string; run: () => Promise<unknown> }
+const STRATEGY_WRITE_ACTIONS: StrategyWriteAction[] = [
+  { key: 'decision log', label: '物化決策紀錄', effect: '把最近最多 500 筆推薦決策寫進決策紀錄。', success: '決策紀錄已更新。',
+    run: () => strategyLabApi.materializeDecisionLog({ limit: 500, dry_run: false, confirm: true }) },
+  { key: 'reward ledger', label: '更新報酬帳本', effect: '用最近最多 5,000 筆結果重算策略報酬帳本。', success: '報酬帳本已更新。',
+    run: () => strategyLabApi.refreshStrategyRewardLedger({ limit: 5000, dry_run: false, confirm: true }) },
+  { key: 'adaptive policy', label: '重算待買政策', effect: '重算自適應待買政策，之後哪些推薦能進待買會跟著改變。', success: '自適應策略政策已更新。',
+    run: () => strategyLabApi.refreshStrategyPolicyState({ dry_run: false, confirm: true }) },
+]
+
+function StrategyWriteConfirm({ action, onCancel, onConfirm }: { action: StrategyWriteAction | null; onCancel: () => void; onConfirm: (action: StrategyWriteAction) => void }) {
+  return (
+    <Dialog open={action != null} onOpenChange={(open) => { if (!open) onCancel() }}>
+      <DialogContent className="border-slate-700 bg-slate-950 text-slate-100">
+        <DialogHeader>
+          <DialogTitle>確認執行：{action?.label}</DialogTitle>
+          <DialogDescription className="text-left text-sm leading-6 text-slate-300">這會寫入正式資料。{action?.effect}</DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button size="sm" variant="outline" onClick={onCancel}>取消</Button>
+          <Button size="sm" onClick={() => { if (action) onConfirm(action) }}>確認執行</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
 export default function StrategyLearningPage() {
   const [learning, setLearning] = useState<StrategyLearningResponse | null>(null)
   const [profiles, setProfiles] = useState<StrategyEvidenceProfile[]>([])
@@ -1646,6 +1674,7 @@ export default function StrategyLearningPage() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  const [pendingWrite, setPendingWrite] = useState<StrategyWriteAction | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [result, setResult] = useState<string | null>(null)
@@ -1937,10 +1966,18 @@ export default function StrategyLearningPage() {
             <footer className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/70 p-4">
               <p className="max-w-2xl cursor-help text-xs leading-5 text-muted-foreground" title="Decision log → verify/paper outcome → reward ledger → allocation policy。選股與 evaluation 不受 allocation=0 影響；所有 pending-buy 入口都必須取得明確 execution eligibility。">決策紀錄 → 結果驗證 → 報酬帳本 → 待買政策。權重 0 不影響選股與評估。</p>
               <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" disabled={busy != null} onClick={() => void runAction('decision log', () => strategyLabApi.materializeDecisionLog({ limit: 500, dry_run: false, confirm: true }), '決策紀錄已更新。')}>物化決策紀錄</Button>
-                <Button size="sm" variant="outline" disabled={busy != null} onClick={() => void runAction('reward ledger', () => strategyLabApi.refreshStrategyRewardLedger({ limit: 5000, dry_run: false, confirm: true }), '報酬帳本已更新。')}>更新報酬帳本</Button>
-                <Button size="sm" variant="outline" disabled={busy != null} onClick={() => void runAction('adaptive policy', () => strategyLabApi.refreshStrategyPolicyState({ dry_run: false, confirm: true }), '自適應策略政策已更新。')}>重算待買政策</Button>
+                {STRATEGY_WRITE_ACTIONS.map((item) => (
+                  <Button key={item.key} size="sm" variant="outline" disabled={busy != null} onClick={() => setPendingWrite(item)}>{item.label}</Button>
+                ))}
               </div>
+              <StrategyWriteConfirm
+                action={pendingWrite}
+                onCancel={() => setPendingWrite(null)}
+                onConfirm={(item) => {
+                  setPendingWrite(null)
+                  void runAction(item.key, item.run, item.success)
+                }}
+              />
             </footer>
           </>
         )}

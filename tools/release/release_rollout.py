@@ -68,6 +68,10 @@ PREPARE_BUDGET = timedelta(minutes=10)       # build/ownership/bootstrap/IAM pro
 START_BUDGET = IDLE_WAIT + PREPARE_BUDGET + MUTATION_BUDGET
 BUILD_BUDGET = timedelta(minutes=46)         # release_build.wait: 180 polls x 15 s, plus submit
 BOOTSTRAP_ANCHOR = 'finlab_daily_history_bootstrap_ref_sha256'
+# A grant key is read (404) just before it is written. Cloudflare KV may keep serving that 404 for
+# up to about 60 s after the write (2026-11-30: 404 at +20 s, exact value at +35 s).
+KV_READBACK_WINDOW = timedelta(seconds=90)
+KV_READBACK_INTERVAL = timedelta(seconds=5)
 
 
 def now():
@@ -96,6 +100,20 @@ def save(name, value, *, durable=False, strict=True):
             if strict:
                 raise
             print(f'::warning::receipt copy failed for {name}: {type(error).__name__}', flush=True)
+
+
+def kv_readback_matches(read, key, expected, *, window=KV_READBACK_WINDOW, interval=KV_READBACK_INTERVAL,
+                        clock=lambda: datetime.now(timezone.utc), sleep=time.sleep) -> bool:
+    """True once read(key) returns exactly `expected`. Only a 404 is read again, until `window`
+    has passed; any other reply that is not `expected` fails at once."""
+    deadline = clock() + window
+    while True:
+        reply = read(key)
+        if reply == {'http_status': 200, 'body': expected}:
+            return True
+        if reply.get('http_status') != 404 or clock() >= deadline:
+            return False
+        sleep(interval.total_seconds())
 
 
 def blocked_until(at: datetime, budget: timedelta = MUTATION_BUDGET) -> datetime | None:
@@ -728,7 +746,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             kv_put(admission['new_key'], grant, 'new_source_grant')
         elif existing != {'http_status': 200, 'body': grant}:
             raise RuntimeError('new_source_grant_collision')
-        if kv_get(admission['new_key']) != {'http_status': 200, 'body': grant}:
+        if not kv_readback_matches(kv_get, admission['new_key'], grant):
             raise RuntimeError('new_source_grant_readback_mismatch')
         grant_staged = True
         unchanged_policies(full_grants=True)
@@ -740,7 +758,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 kv_put(key, policy_grant, 'policy_grant')
             elif existing != {'http_status': 200, 'body': policy_grant}:
                 raise RuntimeError('policy_grant_collision:' + key)
-            if kv_get(key) != {'http_status': 200, 'body': policy_grant}:
+            if not kv_readback_matches(kv_get, key, policy_grant):
                 raise RuntimeError('policy_grant_readback_mismatch:' + key)
             policy_staged += 1
             unchanged_policies(full_grants=True)

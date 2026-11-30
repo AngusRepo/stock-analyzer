@@ -10385,6 +10385,552 @@
     ]
    },
    "id": 15
+  },
+  {
+   "type": "table",
+   "title": "資料來源品質",
+   "description": "各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。",
+   "gridPos": {
+    "x": 0,
+    "y": 38,
+    "w": 14,
+    "h": 10
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([rows.{ 'name': ($n := $lookup({\"ptt\":\"PTT 熱度\",\"anue\":\"鉅亨新聞\",\"d1_news\":\"個股新聞\",\"finlab\":\"FinLab\",\"official_rss\":\"官方公告\",\"company_ir_rss\":\"公司 IR\",\"gdelt_events\":\"GDELT 事件\"}, source); $n ? $n : source),\n      'state': (status = 'ok' ? 'ok|正常' : status = 'warn' ? 'warn|注意' : status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': ($type(latest_date) = 'string' and $length(latest_date) >= 10 ? $substring(latest_date, 5, 2) & '/' & $substring(latest_date, 8, 2) : '—'), 'missing': ($type(missing_rate) = 'number' ? $string($round(missing_rate * 100)) & '%' : '—'),\n      'note': reason ? ($w := $lookup({\"not_persisted\":\"即時抓取，沒有存進 D1\",\"disabled_pending_allowlist\":\"等白名單，未啟用\",\"present\":\"有資料\",\"ok\":\"正常\",\"formal_shadow_fetch_failed\":\"正式抓取失敗，只當背景參考\",\"degraded_context_only\":\"降級，只當背景參考\",\"no_recent_quality_rows\":\"最近 120 筆品質紀錄裡沒有這個來源\"}, reason); $w ? $w : '其他原因')\n        : source = 'finlab' ? ($type(rows) = 'number' ? $formatNumber(rows, '#,##0') : '—') & ' 個資料集；最差：' & ($d := $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_institutional_amount_daily\":\"法人買賣金額\",\"canonical_market_index_daily\":\"大盤指數\",\"canonical_futures_daily\":\"期貨\",\"canonical_regime_context_daily\":\"盤勢背景\",\"canonical_broker_flow_daily\":\"分點進出\",\"canonical_broker_rank_daily\":\"分點排行\",\"trading_restrictions\":\"交易限制\",\"canonical_fundamental_features\":\"基本面特徵\",\"daily_price\":\"日價格核對\",\"chip_diversity\":\"籌碼覆蓋核對\",\"broker_flow_diversity\":\"分點覆蓋核對\",\"institutional_amount_summary\":\"法人金額核對\",\"fundamental_factor_diversity\":\"基本面覆蓋核對\",\"regime_context\":\"盤勢背景核對\",\"tw_business_indicators\":\"景氣指標\",\"tw_total_pmi\":\"製造業 PMI\",\"tw_total_nmi\":\"非製造業 NMI\",\"tw_monetary_aggregates\":\"貨幣供給\"}, dataset); $d ? $d : '其他資料集')\n          & '，缺漏最高 ' & ($type(missing_rate) = 'number' ? $string($round(missing_rate * 100)) & '%' : '—') & '，重複最高 ' & ($type(duplicate_rate) = 'number' ? $string($round(duplicate_rate * 100)) & '%' : '—')\n        : source = 'ptt' ? '概念熱度表最新一天 ' & ($type(rows) = 'number' ? $formatNumber(rows, '#,##0') : '—') & ' 列'\n        : source = 'd1_news' ? '新聞表最後一筆 ' & ($type(latest_date) = 'string' and $length(latest_date) >= 10 ? $substring(latest_date, 5, 2) & '/' & $substring(latest_date, 8, 2) : '—') : '—' }])",
+     "columns": [
+      {
+       "selector": "name",
+       "text": "來源",
+       "type": "string"
+      },
+      {
+       "selector": "state",
+       "text": "狀態",
+       "type": "string"
+      },
+      {
+       "selector": "latest",
+       "text": "最新",
+       "type": "string"
+      },
+      {
+       "selector": "missing",
+       "text": "缺漏",
+       "type": "string"
+      },
+      {
+       "selector": "note",
+       "text": "說明",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/data-quality/sources",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "來源": 0,
+       "狀態": 1,
+       "最新": 2,
+       "缺漏": 3,
+       "說明": 4
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "讀不到資料來源品質"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 66
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "最新"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 66
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "缺漏"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 78
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "來源"
+      },
+      "properties": [
+       {
+        "id": "custom.minWidth",
+        "value": 50
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "說明"
+      },
+      "properties": [
+       {
+        "id": "custom.hidden",
+        "value": true
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "來源"
+      },
+      "properties": [
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "${__data.fields[\"說明\"]}",
+          "url": "/d/${__dashboard.uid}?${__url_time_range}",
+          "targetBlank": false
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 16
+  },
+  {
+   "type": "table",
+   "title": "FinLab 落地",
+   "description": "FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀），StockVision 缺幾列是回補寫完 D1 之後才數的；沒有對照表的資料集不算缺。點項目名稱看說明。列數只在有新寫入時重算。",
+   "gridPos": {
+    "x": 14,
+    "y": 38,
+    "w": 10,
+    "h": 10
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([$append($append(canonical.{ 'name': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table),\n      'state': (status = 'ok' ? 'ok|正常' : status = 'warn' ? 'warn|注意' : status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ($type(latest_date) = 'string' and $length(latest_date) >= 10 ? $substring(latest_date, 5, 2) & '/' & $substring(latest_date, 8, 2) : '—')),\n      'rows': ($type(rows_on_latest) = 'number' ? $formatNumber(rows_on_latest, '#,##0') : '—'), 'note': $lookup({\"canonical_market_daily\":\"價格\",\"canonical_chip_daily\":\"籌碼\",\"canonical_revenue_monthly\":\"月營收\"}, table) & (table = 'canonical_revenue_monthly' ? '表最新公布月份的列數（應有 '\n        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' : '表最新一天的列數') },\n    [{ 'name': '主題訊號', 'state': (theme_signals.status = 'ok' ? 'ok|正常' : theme_signals.status = 'warn' ? 'warn|注意' : theme_signals.status = 'fail' ? 'bad|失敗' : 'na|停用'), 'latest': ($type(theme_signals.latest_date) = 'string' and $length(theme_signals.latest_date) >= 10 ? $substring(theme_signals.latest_date, 5, 2) & '/' & $substring(theme_signals.latest_date, 8, 2) : '—'),\n      'rows': ($type(theme_signals.rows_on_latest) = 'number' ? $formatNumber(theme_signals.rows_on_latest, '#,##0') : '—'), 'note': '主題訊號表最新一天的列數' }]),\n    gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',\n      'latest': ($type(gap_fill.generated_at) = 'string' ? $fromMillis($toMillis(gap_fill.generated_at) + 28800000, '[M01]/[D01]') : '—'),\n      'rows': ($type(gap_fill.candidates_total) = 'number' ? $formatNumber(gap_fill.candidates_total, '#,##0') : '—'),\n      'note': '最新一次 FinLab 回補：候選 ' & ($type(gap_fill.candidates) = 'number' ? $formatNumber(gap_fill.candidates, '#,##0') : '—') & '、隔離 ' & ($type(gap_fill.quarantined) = 'number' ? $formatNumber(gap_fill.quarantined, '#,##0') : '—')\n        & '；比對 ' & $formatNumber(gap_fill.diff_lanes - ($type(gap_fill.diff_unobserved_lanes) = 'number' ? gap_fill.diff_unobserved_lanes : 0), '#,##0')\n        & ' 個資料集，StockVision 缺 ' & ($type(gap_fill.diff_missing_in_stockvision) = 'number' ? $formatNumber(gap_fill.diff_missing_in_stockvision, '#,##0') : '—') & ' 列、值衝突 ' & ($type(gap_fill.diff_value_conflicts) = 'number' ? $formatNumber(gap_fill.diff_value_conflicts, '#,##0') : '—')\n        & (gap_fill.diff_unobserved_lanes > 0 ? '；另 ' & ($type(gap_fill.diff_unobserved_lanes) = 'number' ? $formatNumber(gap_fill.diff_unobserved_lanes, '#,##0') : '—') & ' 個資料集沒有 StockVision 對照表，未比對' : '') }] : [])])",
+     "columns": [
+      {
+       "selector": "name",
+       "text": "項目",
+       "type": "string"
+      },
+      {
+       "selector": "state",
+       "text": "狀態",
+       "type": "string"
+      },
+      {
+       "selector": "latest",
+       "text": "最新",
+       "type": "string"
+      },
+      {
+       "selector": "rows",
+       "text": "列數",
+       "type": "string"
+      },
+      {
+       "selector": "note",
+       "text": "說明",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/data-quality/sources",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "項目": 0,
+       "狀態": 1,
+       "最新": 2,
+       "列數": 3,
+       "說明": 4
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "讀不到 FinLab 落地資料"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 66
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "最新"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 66
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "列數"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 78
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "項目"
+      },
+      "properties": [
+       {
+        "id": "custom.minWidth",
+        "value": 50
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "說明"
+      },
+      "properties": [
+       {
+        "id": "custom.hidden",
+        "value": true
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "項目"
+      },
+      "properties": [
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "${__data.fields[\"說明\"]}",
+          "url": "/d/${__dashboard.uid}?${__url_time_range}",
+          "targetBlank": false
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 17
   }
  ]
 }

@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import shutil
@@ -24,7 +25,10 @@ def test_rotation_helper_keeps_tokens_out_of_native_argv_and_disk() -> None:
     assert "[switch]$Apply" in source
     assert "[switch]$DryRun" in source
     assert "[switch]$DrainVerified" in source
-    assert "[int]$ExpectedSchedulerCount = 54" in source
+    # The default count follows the scheduler manifest; a new job must bump both together.
+    manifest = json.loads((ROOT / "infra" / "gcp-scheduler-jobs.json").read_text(encoding="utf-8"))
+    jobs = manifest["jobs"] if isinstance(manifest, dict) else manifest
+    assert f"[int]$ExpectedSchedulerCount = {len(jobs)}" in source
     assert "Get-SchedulerOptionalValue -Object $job -Name 'desiredState'" in source
     assert "if ($job.desiredState)" not in source
     # The create allow-list has no default ids; each release passes the jobs it creates.

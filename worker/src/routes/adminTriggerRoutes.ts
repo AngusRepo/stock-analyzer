@@ -50,6 +50,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'allocator-ev-feature-snapshot-backfill',
   'monthly-optuna', 'monthly-l4-alpha-ev-refresh', 'monthly-allocator-ev-fusion-refresh', 'monthly-opb-arm-prior-refresh', 'monthly-strategy-mining',
   'finlab-v4-backfill',
+  'finlab-taxonomy-refresh',
   'finlab-backfill-watchdog',
   'indicator-queue-watchdog',
   'allocator-ev-readiness',
@@ -63,7 +64,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'retention-archive-only',
   'retention-hot-window-drain',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration', 'legacy-hot-data-retirement', 'artifact-reconcile', 'd1-evidence-scrub', 'r2-retention-sweep',
-  'orphan-reachability-gc', 'cleanup-dlq-replay', 'storage-health-check', 'storage-health-gate',
+  'orphan-reachability-gc', 'storage-health-check', 'storage-health-gate',
   'storage-integrity-audit', 'storage-capacity-report',
   'learning-retention-readiness', 'legacy-learning-deletion-readiness',
   'data-domain-shadow-backfill',
@@ -375,7 +376,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'd1-evidence-scrub',
       'r2-retention-sweep',
       'orphan-reachability-gc',
-      'cleanup-dlq-replay',
       'storage-health-check',
       'storage-health-gate',
       'storage-integrity-audit',
@@ -610,5 +610,7 @@ async function finLabOwnsRunLog(env: Bindings, task: string, runDate: string | u
 
 /** The FinLab scheduler log is keyed by the FinLab run_id (the watchdog resend and the callback fence read it), not the ticket id. */
 function finLabRunLogId(task: string, summary: string): string | null {
-  return task === 'finlab-v4-backfill' ? summary.match(/(?:^|\s)run_id=([^\s;]+)/)?.[1] ?? null : null
+  return task === 'finlab-v4-backfill' || task === 'finlab-taxonomy-refresh'
+    ? summary.match(/(?:^|\s)run_id=([^\s;]+)/)?.[1] ?? null
+    : null
 }

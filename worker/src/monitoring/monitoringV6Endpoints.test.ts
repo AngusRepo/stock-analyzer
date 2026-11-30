@@ -274,6 +274,8 @@ test('every v6 query is read-only and EXPLAINs without a table SCAN or temp B-tr
     assert.deepEqual(await tableScans(fx.raw[query.db], query), [], label)
     assert.deepEqual(await tempSorts(fx.raw[query.db], query), [], label)
   }
-  for (const path of Object.keys(V6_ROUTES)) assert.ok(measured[path] != null, path)
+  // Routes with their own fixture and EXPLAIN test: /v1/data-quality/sources (monitoringDataSources.test.ts).
+  const ownTests = new Set(['/v1/data-quality/sources'])
+  for (const path of Object.keys(V6_ROUTES)) if (!ownTests.has(path)) assert.ok(measured[path] != null, path)
   console.log('v6 rows_read', JSON.stringify(measured))
 })

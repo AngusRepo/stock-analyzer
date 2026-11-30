@@ -6,7 +6,9 @@ import pytest
 
 from services import r33_crossfit_serving as serving
 from services.r33_calibration_job import MIN_BLOCK_DAYS, crossfit_expected_excess, fit_calibration, pool_score_table
-from services.r33_isotonic_calibration import MODELS, build_payload, pava, predict, validate_payload
+from services.r33_isotonic_calibration import build_payload, pava, predict, validate_payload
+
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 
 DATES = [f"2026-{m:02d}-{d:02d}" for m in (6, 7, 8) for d in range(1, 29)][:60]
 SYMBOLS = [str(2000 + i) for i in range(24)]
@@ -30,7 +32,7 @@ POOL = {d: set(SYMBOLS[:20]) for d in DATES}
 
 
 def _source(oof, pool=POOL):
-    return fit_calibration(oof=oof, pool_by_date=pool, round_trip_cost=0.0018, min_block_weight=MIN_BLOCK_DAYS,
+    return fit_calibration(models=MODELS, oof=oof, pool_by_date=pool, round_trip_cost=0.0018, min_block_weight=MIN_BLOCK_DAYS,
                            inputs={"cohort_id": "c1", "manifest_checksum": "m" * 64})
 
 
@@ -50,7 +52,7 @@ def test_serving_table_is_g_of_f_full_on_f_full_edges():
     means = [b["mean_excess"] for b in table["blocks"]]
     assert means == sorted(means) and len(set(means)) == len(means)
     # G is fit on the purged leave-one-day-out prediction, nothing else.
-    pooled = pool_score_table(oof, POOL)
+    pooled = pool_score_table(oof, POOL, models=MODELS)
     predicted, _ = crossfit_expected_excess(pooled, min_block_weight=MIN_BLOCK_DAYS)
     rows = np.concatenate([pooled["day_rows"][d] for d in sorted(pooled["day_rows"])])
     assert honest == pava(predicted[rows], pooled["excess"][rows], pooled["weight"][rows], min_block_weight=MIN_BLOCK_DAYS)
@@ -85,7 +87,8 @@ def test_source_that_does_not_reproduce_fails_closed():
     forged = {k: v for k, v in source.items() if k != "payload_checksum"}
     forged["blocks"] = [dict(b) for b in forged["blocks"]]
     forged["blocks"][-1]["mean_excess"] += 0.01
-    forged = build_payload(**{k: forged[k] for k in ("blocks", "variant", "horizon_sessions", "inputs", "diagnostics")})
+    forged = build_payload(model_order=forged["model_order"],
+                           **{k: forged[k] for k in ("blocks", "variant", "horizon_sessions", "inputs", "diagnostics")})
     with pytest.raises(ValueError, match="r33_crossfit_source_not_reproduced"):
         serving.build_serving_table(source=forged, oof=oof, pool_by_date=POOL)
 
@@ -128,7 +131,7 @@ def _patch_loaders(monkeypatch, oof, *, pool_receipt, price_receipt, manifest_ch
 def test_bundle_inputs_must_match_the_sealed_receipts(monkeypatch):
     oof = _oof()
     receipts = {"pool": {"membership_sha256": "p" * 64}, "prices": {"manifest_sha256": "q" * 64}}
-    source = fit_calibration(oof=oof, pool_by_date=POOL, round_trip_cost=0.0018, min_block_weight=MIN_BLOCK_DAYS,
+    source = fit_calibration(models=MODELS, oof=oof, pool_by_date=POOL, round_trip_cost=0.0018, min_block_weight=MIN_BLOCK_DAYS,
                              inputs={"manifest_checksum": "m" * 64, **receipts})
     _patch_loaders(monkeypatch, oof, pool_receipt=receipts["pool"], price_receipt=receipts["prices"])
     loaded_source, loaded_oof, pool = serving.load_bundle_inputs(_bundle(source), bucket=None, ops_query=None)
@@ -144,6 +147,32 @@ def test_bundle_inputs_must_match_the_sealed_receipts(monkeypatch):
                    manifest_checksum="z" * 64)
     with pytest.raises(ValueError, match="r33_crossfit_manifest_mismatch"):
         serving.load_bundle_inputs(_bundle(source), bucket=None, ops_query=None)
+
+
+def test_a_bundle_with_a_challenger_rebuilds_from_the_lifecycle_candidate_frame(monkeypatch):
+    """S with a challenger: the lifecycle fit the calibration on family + challenger OOF
+    (r33_roster_selection.candidate_oof), so the rebuild reads the same frame and reproduces it."""
+    from services import r33_roster_selection as sel
+    family = _oof().with_columns(pl.lit("TWSE").alias("market_segment"), pl.lit("w0").alias("fold_id"))
+    challenger = (family.filter(pl.col("model_name") == "LightGBM")
+                  .with_columns(pl.lit("LightGBM_MKT9").alias("model_name"), (pl.col("raw_score") * 0.5).alias("raw_score")))
+    models = (*MODELS, "LightGBM_MKT9")
+    receipts = {"pool": {"membership_sha256": "p" * 64}, "prices": {"manifest_sha256": "q" * 64}}
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (
+        challenger.drop("label_known_date", "market_segment", "entry_limit_up").to_dicts(), {}))
+    oof, _, counts = sel.candidate_oof({}, bucket=None, family=family)
+    assert counts == (challenger.height, 0)
+    source = fit_calibration(models=models, oof=oof, pool_by_date=POOL, round_trip_cost=0.0018,
+                             min_block_weight=MIN_BLOCK_DAYS, inputs={"manifest_checksum": "m" * 64, **receipts})
+    _patch_loaders(monkeypatch, family, pool_receipt=receipts["pool"], price_receipt=receipts["prices"])
+    loaded_source, loaded_oof, pool = serving.load_bundle_inputs(_bundle(source), bucket=None, ops_query=None)
+    assert set(loaded_oof["model_name"].unique()) == set(models)
+    assert serving.build_serving_table(source=loaded_source, oof=loaded_oof, pool_by_date=pool)
+    # Without the challenger rows the refit is another calibration: the rebuild refuses it.
+    monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: ([], {}))
+    loaded_source, loaded_oof, pool = serving.load_bundle_inputs(_bundle(source), bucket=None, ops_query=None)
+    with pytest.raises(ValueError, match="r33_crossfit_source_not_reproduced"):
+        serving.build_serving_table(source=loaded_source, oof=loaded_oof, pool_by_date=pool)
 
 
 # ---- L3-EV-STEP: purged-CV hinge serving curve (default estimator) ----
@@ -172,7 +201,7 @@ def test_default_serving_table_is_the_hinge_and_unties_the_top():
     assert table["inputs"]["source_calibration_checksum"] == source["payload_checksum"]
     assert table["inputs"]["knot_quantiles"] == list(serving.KNOT_QUANTILES) and table["inputs"]["cv_folds"] == serving.CV_FOLDS
     assert table["model_order"] == source["model_order"] and table["horizon_sessions"] == source["horizon_sessions"]
-    pooled = pool_score_table(oof, POOL)
+    pooled = pool_score_table(oof, POOL, models=MODELS)
     rows = np.concatenate(list(pooled["day_rows"].values()))
     scores = pooled["score"][rows]
     ehat = serving.serving_expected_excess(table, scores)
@@ -304,7 +333,7 @@ def test_sanity_reads_the_hinge_curve():
     oof = _oof()
     source = _source(oof)
     table = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL)
-    pooled = pool_score_table(oof, POOL)
+    pooled = pool_score_table(oof, POOL, models=MODELS)
     sanity = serving.serving_curve_sanity(table, table=pooled, round_trip_cost=0.00585)
     assert sanity["estimator"] == serving.HINGE_ESTIMATOR and sanity["blocks"] is None
     assert sanity["top_block_mean_excess"] == serving.serving_range(table)[1]
@@ -320,7 +349,7 @@ def test_a_hinge_without_out_of_sample_edge_fails_its_sanity():
     oof = _oof(signal=0.0)
     source = _source(oof)
     table = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL)
-    sanity = serving.serving_curve_sanity(table, table=pool_score_table(oof, POOL), round_trip_cost=0.00585)
+    sanity = serving.serving_curve_sanity(table, table=pool_score_table(oof, POOL, models=MODELS), round_trip_cost=0.00585)
     assert sanity["passed"] is False
     assert "crossfit_net_of_cost_lower_bound_not_positive" in sanity["reasons"]
 
@@ -333,7 +362,7 @@ def test_each_estimator_has_its_own_table_path_and_display_quantiles():
     oof = _oof()
     source = _source(oof)
     table = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL)
-    pooled = pool_score_table(oof, POOL)
+    pooled = pool_score_table(oof, POOL, models=MODELS)
     q = table["score_quantiles"]
     assert len(q) == 21 and q == sorted(q) and q[0] == pooled["score"].min() and q[-1] == table["curve"]["score_cap"]
     position = serving.score_position(table, pooled["score"])

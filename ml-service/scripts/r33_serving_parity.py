@@ -202,6 +202,30 @@ for names in inputs["rosters"]:
         except Exception as e: out[f"model_order:{','.join(names)}:{complete}"] = "error:" + str(e)
     try: out[f"validate_order:{','.join(names)}"] = list(roster.validate_order(names))
     except Exception as e: out[f"validate_order:{','.join(names)}"] = "error:" + str(e)
+# Pool slot order exactly as each tree's _require_model_pool_contract computes it.
+import inspect
+from app import prediction_runtime as pr
+takes_published = len(inspect.signature(pr._pool_model_order).parameters) > 1
+for label, pool in inputs["pools"].items():
+    args = (pool["models"], pool.get("model_order")) if takes_published else (pool["models"],)
+    try: out[f"pool_order:{label}"] = list(pr._pool_model_order(*args))
+    except Exception as e: out[f"pool_order:{label}"] = "error:" + str(e)
+# Changed by design (R33 monthly roster: sequence families and challengers): run in each tree, never
+# compared base-vs-branch; the parent checks the branch against BY_DESIGN_EXPECTED.
+def _call(fn, *a, **k):
+    try: return list(fn(*a, **k))
+    except Exception as e: return "error:" + str(e)
+for label, names in inputs["r33_rosters"].items():
+    out[f"by_design:model_order:{label}:False"] = _call(roster.model_order, names)
+    out[f"by_design:model_order:{label}:True"] = _call(roster.model_order, names, complete=True)
+    out[f"by_design:validate_order:{label}"] = _call(roster.validate_order, names)
+    sro = getattr(roster, "serving_roster_order", None)
+    out[f"by_design:serving_roster_order:{label}"] = _call(sro, names, published=names) if sro else "error:absent"
+    servable = getattr(roster, "SERVABLE_MODELS", roster.SUPPORTED_MODELS)
+    out[f"by_design:servable:{label}"] = sorted(set(names) & set(servable))
+for label, pool in inputs["by_design_pools"].items():
+    args = (pool["models"], pool.get("model_order")) if takes_published else (pool["models"],)
+    out[f"by_design:pool_order:{label}"] = _call(pr._pool_model_order, *args)
 for profile in inputs["profiles"]:
     out[f"profile131:{profile}"] = profile in ffc.PROFILES131
 out["FEATURES131"] = hashlib.sha256(json.dumps(list(ffc.FEATURES131)).encode()).hexdigest()
@@ -322,13 +346,57 @@ def load_manifest(manifest: str | None) -> dict:
     return json.loads(storage.Client().bucket(bucket_name).blob(blob).download_as_bytes())
 
 
+# R33 monthly roster (Wei 2026-11-29: every family but XGBoost trains; the gate admits any candidate,
+# challengers included). These rosters cannot exist on the base, so they are checked against what
+# the branch must return, not against the base.
+_SEVEN = ["LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
+_EIGHT = ["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
+_SLOTS = [*_EIGHT, *(f"{m}_{a}" for m in ("LightGBM", "ExtraTrees", "TabM") for a in ("MKT0", "MKT9", "MKT16"))]
+BY_DESIGN_ROSTERS = {"seven_families": _SEVEN, "sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
+                     "challenger": ["LightGBM", "ExtraTrees", "LightGBM_MKT9", "ExtraTrees_MKT16"]}
+_CHALLENGER_COMPLETE = "error:alpha_roster_challenger_requires_r33_roster"
+BY_DESIGN_EXPECTED = {
+    "by_design:model_order:seven_families:False": _EIGHT,
+    "by_design:model_order:seven_families:True": _SEVEN,
+    "by_design:validate_order:seven_families": _SEVEN,
+    "by_design:serving_roster_order:seven_families": _SEVEN,
+    "by_design:servable:seven_families": sorted(_SEVEN),
+    "by_design:model_order:sequence_subset:False": _EIGHT,
+    "by_design:model_order:sequence_subset:True": "error:alpha_roster_requires_exactly_eight_models",
+    "by_design:validate_order:sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
+    "by_design:serving_roster_order:sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
+    "by_design:servable:sequence_subset": ["LightGBM", "PatchTST", "TimeXer"],
+    "by_design:model_order:challenger:False": _SLOTS,
+    "by_design:model_order:challenger:True": _CHALLENGER_COMPLETE,
+    "by_design:validate_order:challenger": BY_DESIGN_ROSTERS["challenger"],
+    "by_design:serving_roster_order:challenger": BY_DESIGN_ROSTERS["challenger"],
+    "by_design:servable:challenger": sorted(BY_DESIGN_ROSTERS["challenger"]),
+    # An unpublished R33 pool expands to the eight names, so the caller reports the missing entries
+    # (the base guessed core4 from R33_MODELS); every branch builder publishes model_order (proven_by_code).
+    "by_design:pool_order:core4_unpublished": ["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN", "DLinear",
+                                                "PatchTST", "iTransformer"],
+    "by_design:pool_order:challenger_published": BY_DESIGN_ROSTERS["challenger"],
+}
+
+
 def run_dynamic(base: str, manifest: str | None) -> dict:
-    from app.alpha_model_roster import LEGACY_MODELS, TIMEXER_MODELS
+    from app.alpha_model_roster import LEGACY_MODELS, R33_CORE4_MODELS, TIMEXER_MODELS
     from app.formal_feature_contract import EXO131_PROFILE, PRICE131_PROFILE
     production = load_manifest(manifest)
+    core4 = list(R33_CORE4_MODELS)  # the roster published 2026-11-24 (served until the next cutover)
+    pool = lambda names, order=None: {"models": {m: {"version": "v"} for m in names},
+                                      **({"model_order": order} if order is not None else {})}
     inputs = {
         "rosters": [list(LEGACY_MODELS), list(TIMEXER_MODELS), list(reversed(TIMEXER_MODELS)),
-                    [m for m in TIMEXER_MODELS if m != "GNN"]],
+                    [m for m in TIMEXER_MODELS if m != "GNN"], core4],
+        # Pools the serving builders hand _require_model_pool_contract today; the branch builders
+        # (serving_resolver.build_pool_from_frozen_manifest / build_pool_from_champion_pointers) add
+        # model_order for an R33 roster, which the base runtime ignores.
+        "pools": {"legacy8": pool(LEGACY_MODELS), "timexer8": pool(TIMEXER_MODELS),
+                  "core4_published": pool(core4, core4)},
+        "r33_rosters": {label: names for label, names in BY_DESIGN_ROSTERS.items()},
+        "by_design_pools": {"core4_unpublished": pool(core4),
+                            "challenger_published": pool(BY_DESIGN_ROSTERS["challenger"], BY_DESIGN_ROSTERS["challenger"])},
         "profiles": [EXO131_PROFILE, PRICE131_PROFILE, "active8-release-model-profiles-v4-timexer-exo137"],
         "windows": list(production.get("windows") or []),
         "cohort_id": production.get("cohort_id") or "",
@@ -350,10 +418,14 @@ def run_dynamic(base: str, manifest: str | None) -> dict:
                 raise RuntimeError(f"{label} probe failed: {proc.stderr[-2000:]}")
             results[label] = json.loads(proc.stdout.strip().splitlines()[-1])
     diffs = sorted(k for k in set(results["base"]) | set(results["branch"])
-                   if results["base"].get(k) != results["branch"].get(k))
+                   if not k.startswith("by_design:") and results["base"].get(k) != results["branch"].get(k))
+    by_design = {k: {"base": results["base"].get(k), "branch": v} for k, v in results["branch"].items()
+                 if k.startswith("by_design:")}
+    unexpected = sorted(k for k in set(BY_DESIGN_EXPECTED) | set(by_design)
+                        if (by_design.get(k) or {}).get("branch") != BY_DESIGN_EXPECTED.get(k))
     return {"checks": len(results["branch"]), "windows_checked": len(inputs["windows"]),
-            "differences": diffs,
-            "status": "pass" if not diffs and all(results["branch"][k] for k in (
+            "differences": diffs, "by_design": by_design, "by_design_unexpected": unexpected,
+            "status": "pass" if not diffs and not unexpected and all(results["branch"][k] for k in (
                 "prep_warmup_noop", "prep_pit_contract_none", "predict_pit_contract_none")) else "fail",
             "sha256": {k: hashlib.sha256(json.dumps(v, sort_keys=True, default=str).encode()).hexdigest()
                        for k, v in results.items()}}
@@ -384,6 +456,11 @@ def main() -> int:
               "entrypoints": list(INFERENCE_ENTRYPOINTS)}
     dynamic = run_dynamic(args.base, args.manifest or None)
     covered = {"model_order", "validate_order", "PROFILES131", "R33_PROFILE", "R33_MODELS",
+               # R33 monthly roster: production rosters/pools compared, new rosters checked by design.
+               "R33_EXCLUDED_MODELS", "R33_CORE4_MODELS", "R33_COHORT_MODEL_SETS", "R33_CHALLENGER_ARMS",
+               "R33_CHALLENGER_BASE", "R33_CHALLENGER_MODELS", "R33_CHALLENGER_SLOTS", "R33_SLOT_ORDER",
+               "R33_CANDIDATE_MODELS", "SERVABLE_MODELS", "NEURALFORECAST_MODELS", "serving_roster_order",
+               "r33_slot_order", "_pool_model_order", "_require_model_pool_contract",
                # K20 Slice A: validate_order runs these on every frozen roster above.
                "validate_r33_roster", "is_r33_roster",
                "assess_fold_forward_sources", "UniversalPrepRequest",
@@ -463,6 +540,20 @@ def main() -> int:
                 "records a PIT version (ml-controller/services/pit_daily_sources.required_versions).")
     proven.update({name: variants for name in ("prep_universal_batch_with_variants", "prep_universal_batch_event")})
     proven["prep_universal_batch"] += " The Modal wrapper of the same name: " + variants
+    servable = ("SERVABLE_MODELS = SUPPORTED_MODELS | R33_CHALLENGER_MODELS (alpha_model_roster.py); the membership "
+                "test differs only for a challenger alias, which no base pool, manifest or registry row names "
+                "(probe by_design:servable:*). ")
+    proven["_artifact_block_reason"] = "ml-service/app/serving_resolver.py:863 " + servable
+    proven["_model_pool_status"] = ("ml-service/app/batch_prediction.py:928 passes pool.get('model_order') to "
+                                    "_pool_model_order, as _require_model_pool_contract does (probe pool_order:*).")
+    proven["build_pool_from_frozen_manifest"] = (
+        "ml-service/app/serving_resolver.py:295-296 orders by serving_roster_order with the manifest's own "
+        "active8_ensemble.model_order: an eight-model manifest returns the same order as model_order(complete=True) "
+        "(probe rosters model_order:*), an R33 manifest must equal its published roster; :320-321 adds "
+        "pool.model_order only for a non-eight roster, which the base runtime ignores (probe pool_order:core4_published).")
+    proven["build_pool_from_champion_pointers"] = (
+        "ml-service/app/serving_resolver.py:1041-1043 adds pool.model_order only when required_models is an R33 "
+        "roster; an eight-model pool is unchanged (probe pool_order:legacy8/timexer8).")
     uncovered = [row for row in reachable_changes if row["symbol"] not in covered | set(proven)]
     report = {"schema_version": "r33-serving-parity-v1", "base": args.base, "static": static,
               "dynamic": dynamic, "proven_by_code": proven, "uncovered_reachable_changes": uncovered,

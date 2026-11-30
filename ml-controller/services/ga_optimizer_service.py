@@ -23,6 +23,10 @@ class GAOptimizerRequest:
     seed: int = 42
     top_k: int = 5
     plateau_tolerance: float = 0.03
+    # trading:config.alphaFramework.riskOverlay.extremeVolThreshold: never searched (plan A, the
+    # monthly E* calibration owns it); highVolThreshold is kept below it. Required: the caller
+    # passes the stored value (alpha_policy_search.kv_extreme_vol_threshold), never a default.
+    extreme_vol_threshold: float | None = None
 
 
 Evaluator = Callable[[dict[str, Any]], dict[str, Any]]
@@ -89,9 +93,7 @@ def _default_alpha_framework() -> dict[str, Any]:
         "riskOverlay": {
             "volatilityExpansionRatio": default["risk_overlay"]["volatility_expansion_ratio"],
             "volatilityExpansionMin3d": default["risk_overlay"]["volatility_expansion_min_3d"],
-            "extremeVolThreshold": default["risk_overlay"]["extreme_vol_threshold"],
             "highVolThreshold": default["risk_overlay"]["high_vol_threshold"],
-            "liquidityLowVolume": default["risk_overlay"]["liquidity_low_volume"],
             "liquidityThinVolume": default["risk_overlay"]["liquidity_thin_volume"],
             "skipSizingCap": default["risk_overlay"]["skip_sizing_cap"],
         },
@@ -110,8 +112,21 @@ def _default_alpha_framework() -> dict[str, Any]:
     }
 
 
-def _merge_alpha_framework(overrides: dict[str, Any] | None) -> dict[str, Any]:
+def _required_extreme_vol_threshold(value: Any) -> float:
+    # Same domain as the Worker validator's upper bound; missing or invalid raises, no 0.07 default.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 0.50:
+        raise ValueError("ga_extreme_vol_threshold_required:" + repr(value)[:40])
+    return float(value)
+
+
+def _high_vol_max(extreme_vol_threshold: float) -> float:
+    return max(0.005, min(0.30, _required_extreme_vol_threshold(extreme_vol_threshold) - 0.005))
+
+
+def _merge_alpha_framework(overrides: dict[str, Any] | None, *, extreme_vol_threshold: float) -> dict[str, Any]:
     policy = _default_alpha_framework()
+    high_max = _high_vol_max(extreme_vol_threshold)
+    policy["riskOverlay"]["highVolThreshold"] = _round(min(policy["riskOverlay"]["highVolThreshold"], high_max))
     if not isinstance(overrides, dict):
         return policy
 
@@ -121,18 +136,14 @@ def _merge_alpha_framework(overrides: dict[str, Any] | None) -> dict[str, Any]:
         key_bounds = {
             "volatilityExpansionRatio": (1.0, 5.0),
             "volatilityExpansionMin3d": (0.0, 0.30),
-            "extremeVolThreshold": (0.01, 0.50),
-            "highVolThreshold": (0.005, 0.30),
-            "liquidityLowVolume": (0.0, 5_000_000.0),
+            "highVolThreshold": (0.005, high_max),
             "liquidityThinVolume": (0.0, 20_000_000.0),
             "skipSizingCap": (0.10, 0.70),
         }
         aliases = {
             "volatility_expansion_ratio": "volatilityExpansionRatio",
             "volatility_expansion_min_3d": "volatilityExpansionMin3d",
-            "extreme_vol_threshold": "extremeVolThreshold",
             "high_vol_threshold": "highVolThreshold",
-            "liquidity_low_volume": "liquidityLowVolume",
             "liquidity_thin_volume": "liquidityThinVolume",
             "skip_sizing_cap": "skipSizingCap",
         }
@@ -142,10 +153,6 @@ def _merge_alpha_framework(overrides: dict[str, Any] | None) -> dict[str, Any]:
                 continue
             lo, hi = key_bounds[key]
             overlay[key] = _round(_clamp(_to_float(raw_value, overlay[key]), lo, hi))
-        if overlay["extremeVolThreshold"] <= overlay["highVolThreshold"]:
-            overlay["extremeVolThreshold"] = _round(min(0.50, overlay["highVolThreshold"] + 0.005))
-        if overlay["liquidityThinVolume"] < overlay["liquidityLowVolume"]:
-            overlay["liquidityThinVolume"] = overlay["liquidityLowVolume"]
 
     allocation = overrides.get("allocation")
     if isinstance(allocation, dict):
@@ -179,8 +186,9 @@ def _merge_alpha_framework(overrides: dict[str, Any] | None) -> dict[str, Any]:
     return policy
 
 
-def build_ga_candidate(overrides: dict[str, Any] | None, *, generation: int, candidate_index: int) -> dict[str, Any]:
-    alpha_framework = _merge_alpha_framework(overrides)
+def build_ga_candidate(overrides: dict[str, Any] | None, *, generation: int, candidate_index: int,
+                       extreme_vol_threshold: float) -> dict[str, Any]:
+    alpha_framework = _merge_alpha_framework(overrides, extreme_vol_threshold=extreme_vol_threshold)
     candidate_id = f"ga_optimizer:g{generation}:c{candidate_index}"
     return {
         "id": candidate_id,
@@ -425,8 +433,7 @@ def _random_overrides(rng: random.Random) -> dict[str, Any]:
         "riskOverlay": {
             "volatilityExpansionRatio": rng.uniform(1.20, 2.80),
             "volatilityExpansionMin3d": rng.uniform(0.005, 0.06),
-            "highVolThreshold": rng.uniform(0.02, 0.08),
-            "extremeVolThreshold": rng.uniform(0.07, 0.16),
+            "highVolThreshold": rng.uniform(0.02, 0.08),  # build_ga_candidate caps it below extreme - 0.005
             "skipSizingCap": rng.uniform(0.20, 0.55),
         },
         "scoring": {
@@ -448,10 +455,6 @@ def _mutate(overrides: dict[str, Any], rng: random.Random, mutation_rate: float)
     overlay = child["riskOverlay"]
     if rng.random() < mutation_rate:
         overlay["highVolThreshold"] = _clamp(overlay["highVolThreshold"] + rng.uniform(-0.015, 0.015), 0.005, 0.30)
-    if rng.random() < mutation_rate:
-        overlay["extremeVolThreshold"] = _clamp(overlay["extremeVolThreshold"] + rng.uniform(-0.025, 0.025), 0.01, 0.50)
-    if overlay["extremeVolThreshold"] <= overlay["highVolThreshold"]:
-        overlay["extremeVolThreshold"] = min(0.50, overlay["highVolThreshold"] + 0.005)
     if rng.random() < mutation_rate:
         overlay["skipSizingCap"] = _clamp(overlay["skipSizingCap"] + rng.uniform(-0.08, 0.08), 0.10, 0.70)
     return child
@@ -490,7 +493,8 @@ def run_ga_optimizer(req: GAOptimizerRequest, *, evaluator: Evaluator | None = N
 
     for generation in range(generations):
         candidates = [
-            build_ga_candidate(overrides, generation=generation, candidate_index=index)
+            build_ga_candidate(overrides, generation=generation, candidate_index=index,
+                               extreme_vol_threshold=req.extreme_vol_threshold)
             for index, overrides in enumerate(population)
         ]
         evaluated = evaluate_ga_population(

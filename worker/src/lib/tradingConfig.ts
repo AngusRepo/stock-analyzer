@@ -4,7 +4,7 @@ import { validateR2Learning } from './l4R2LearningConfig'
 import { validL4FeatureSchema, l4ReleaseEvidenceError } from './l4ReleaseEvidence'
 import { evaluateBoundedLosses } from './riskChecks/p5Losses'
 import { circuitPositionScales } from './circuitPositionScales'
-import { L4_POLICY_V2, L4_V2_ALLOCATOR_KEYS, L4_V2_COST_OBJECTIVES } from './l4PolicySchema'
+import { L4_OPB_V2, L4_OPB_V3, L4_POLICY_V2, L4_V2_ALLOCATOR_KEYS, L4_V2_COST_OBJECTIVES, l4OpbV3Error } from './l4PolicySchema'
 import { paperExecutionNow, paperExecutionDate, privateL4ResearchAllowed } from './paperExecutionScope'
 /**
  * tradingConfig.ts — 統一交易參數管理
@@ -32,6 +32,12 @@ export interface AlphaFrameworkConfig {
     volatilityExpansionMin3d: number
     extremeVolThreshold: number
     highVolThreshold: number
+    // Relative liquidity buy ban (ml-controller alpha_framework.liquidity_gate, overlay A): lots20
+    // below this multiple of the day's scored-pool median lots20 is never bought. Pre-registered;
+    // never searched by Optuna (config/kv/manifest.json). Replaces liquidityLowVolume.
+    // 不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；缺值時 controller 用 1.0（LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT）。
+    liquidityPoolMedianRatio?: number
+    // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
     liquidityLowVolume: number
     liquidityThinVolume: number
     skipSizingCap: number
@@ -44,6 +50,15 @@ export interface AlphaFrameworkConfig {
     fragileStructurePenalty: number
     constructiveReturnMin: number
     fragileReturnMax: number
+    // Extreme-vol admission floor E* (ml-controller services/l4_extreme_vol_admission.py, plan A).
+    // Measured at monthly calibration; never searched by Optuna (config/kv/manifest.json fields).
+    // 不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；缺值時用 EXTREME_VOL_ADMISSION_DEFAULTS（與 controller DEFAULT_ALPHA_POLICY 相同）。
+    extremeVolAdmissionConfidence?: number
+    extremeVolAdmissionMinDays?: number
+    extremeVolAdmissionMinRows?: number
+    extremeVolAdmissionEwcBandwidth?: number
+    extremeVolAdmissionQuantiles?: number[]
+    // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
     extremeVolSkipConfidenceMin: number
     fairValueRangeLookback: number
     fairValueAtrMultiplier: number
@@ -215,6 +230,9 @@ export interface TradingConfig {
     maxQuoteAgeMs: number        // broker quote 最大可接受延遲（預設 60000ms）
     maxEntryChasePct: number     // 強勢股盤中追價上限（預設 0.006 = 0.6%）
     strongBreakoutMaxEntryChasePct: number // 量價確認突破追價上限（預設 0.018 = 1.8%）
+    // L4 第一筆成交後續買截止（台灣時間 HH:MM，不晚於 13:21）。不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；
+    // 缺值時讀取端用 L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT（13:20）。
+    l4EntryContinuationDeadline?: string
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -722,6 +740,7 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       volatilityExpansionMin3d: 0.025,
       extremeVolThreshold: 0.07,
       highVolThreshold: 0.035,
+      // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
       liquidityLowVolume: 50_000,
       liquidityThinVolume: 250_000,
       skipSizingCap: 0.35,
@@ -734,6 +753,7 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       fragileStructurePenalty: 2.0,
       constructiveReturnMin: 0.015,
       fragileReturnMax: -0.04,
+      // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
       extremeVolSkipConfidenceMin: 0.70,
       fairValueRangeLookback: 10,
       fairValueAtrMultiplier: 0.75,
@@ -869,6 +889,20 @@ const CACHE_TTL_MS = 300_000  // 5 min in-memory cache
 
 let configCache = new WeakMap<KVNamespace, { value: TradingConfig; at: number }>()
 
+/** Readers' fallbacks for the optional overlay fields (same values as ml-controller DEFAULT_ALPHA_POLICY). */
+export const LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT = 1.0
+export const EXTREME_VOL_ADMISSION_DEFAULTS = Object.freeze({
+  extremeVolAdmissionConfidence: 0.95,
+  extremeVolAdmissionMinDays: 20,
+  extremeVolAdmissionMinRows: 60,
+  extremeVolAdmissionEwcBandwidth: 0.4,
+  extremeVolAdmissionQuantiles: Object.freeze([0, 0.5, 0.75, 0.9]) as readonly number[],
+})
+
+// An optional field stays absent from the merged config unless trading:config sets it (null is absent).
+const optionalOverlayField = <K extends string>(key: K, value: unknown): Partial<Record<K, any>> =>
+  value === undefined || value === null ? {} : ({ [key]: value } as Record<K, any>)
+
 export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig> | any): AlphaFrameworkConfig {
   const d = DEFAULT_TRADING_CONFIG.alphaFramework
   const raw = partial ?? {}
@@ -908,6 +942,7 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       volatilityExpansionMin3d: rawOverlay.volatilityExpansionMin3d ?? rawOverlay.volatility_expansion_min_3d ?? d.riskOverlay.volatilityExpansionMin3d,
       extremeVolThreshold: rawOverlay.extremeVolThreshold ?? rawOverlay.extreme_vol_threshold ?? d.riskOverlay.extremeVolThreshold,
       highVolThreshold: rawOverlay.highVolThreshold ?? rawOverlay.high_vol_threshold ?? d.riskOverlay.highVolThreshold,
+      ...optionalOverlayField('liquidityPoolMedianRatio', rawOverlay.liquidityPoolMedianRatio ?? rawOverlay.liquidity_pool_median_ratio),
       liquidityLowVolume: rawOverlay.liquidityLowVolume ?? rawOverlay.liquidity_low_volume ?? d.riskOverlay.liquidityLowVolume,
       liquidityThinVolume: rawOverlay.liquidityThinVolume ?? rawOverlay.liquidity_thin_volume ?? d.riskOverlay.liquidityThinVolume,
       skipSizingCap: rawOverlay.skipSizingCap ?? rawOverlay.skip_sizing_cap ?? d.riskOverlay.skipSizingCap,
@@ -920,6 +955,13 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       fragileStructurePenalty: rawOverlay.fragileStructurePenalty ?? rawOverlay.fragile_structure_penalty ?? d.riskOverlay.fragileStructurePenalty,
       constructiveReturnMin: rawOverlay.constructiveReturnMin ?? rawOverlay.constructive_return_min ?? d.riskOverlay.constructiveReturnMin,
       fragileReturnMax: rawOverlay.fragileReturnMax ?? rawOverlay.fragile_return_max ?? d.riskOverlay.fragileReturnMax,
+      ...optionalOverlayField('extremeVolAdmissionConfidence', rawOverlay.extremeVolAdmissionConfidence ?? rawOverlay.extreme_vol_admission_confidence),
+      ...optionalOverlayField('extremeVolAdmissionMinDays', rawOverlay.extremeVolAdmissionMinDays ?? rawOverlay.extreme_vol_admission_min_days),
+      ...optionalOverlayField('extremeVolAdmissionMinRows', rawOverlay.extremeVolAdmissionMinRows ?? rawOverlay.extreme_vol_admission_min_rows),
+      ...optionalOverlayField('extremeVolAdmissionEwcBandwidth', rawOverlay.extremeVolAdmissionEwcBandwidth ?? rawOverlay.extreme_vol_admission_ewc_bandwidth),
+      ...optionalOverlayField('extremeVolAdmissionQuantiles', Array.isArray(rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles)
+        ? [...(rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles)]
+        : rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles),
       extremeVolSkipConfidenceMin: rawOverlay.extremeVolSkipConfidenceMin ?? rawOverlay.extreme_vol_skip_confidence_min ?? d.riskOverlay.extremeVolSkipConfidenceMin,
       fairValueRangeLookback: rawOverlay.fairValueRangeLookback ?? rawOverlay.fair_value_range_lookback ?? d.riskOverlay.fairValueRangeLookback,
       fairValueAtrMultiplier: rawOverlay.fairValueAtrMultiplier ?? rawOverlay.fair_value_atr_multiplier ?? d.riskOverlay.fairValueAtrMultiplier,
@@ -1641,6 +1683,20 @@ export async function restoreSnapshot(
 
 // ─── C4: Config Validation ──────────────────────────────────────────────────
 
+/** position.l4EntryContinuationDeadline when trading:config does not set it (the field is optional). */
+export const L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT = '13:20'
+
+/**
+ * L4-FILL-WINDOW-EXTEND: position.l4EntryContinuationDeadline on tradeDate, or null when it is not
+ * HH:MM Taiwan time after the 09:00 open and no later than the 13:21 entry-authorization limit.
+ */
+export function l4EntryContinuationDeadlineMs(tradeDate: string, hhmm: unknown): number | null {
+  if (typeof hhmm !== 'string' || !/^\d{2}:\d{2}$/.test(hhmm) || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return null
+  const ms = Date.parse(`${tradeDate}T${hhmm}:00+08:00`)
+  return Number.isFinite(ms) && ms > Date.parse(`${tradeDate}T09:00:00+08:00`)
+    && ms <= Date.parse(`${tradeDate}T13:21:00+08:00`) ? ms : null
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
@@ -1690,7 +1746,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || !Number.isSafeInteger(c.return_history_lookback_sessions) || Number(c.return_history_lookback_sessions)<60
         || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0)
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
-      if (opb?.schema_version!=='l4-opb-relative-arms-v2' || !Array.isArray(opb.arms) || opb.arms[0]?.id!=='base'
+      if (opb?.schema_version===L4_OPB_V3) {
+        const error=l4OpbV3Error(opb)
+        if (error) errors.push(`l4Distribution v3 OPB selection arms are invalid: ${error}`)
+      } else if (opb?.schema_version!==L4_OPB_V2 || !Array.isArray(opb.arms) || opb.arms[0]?.id!=='base'
         || Object.keys(opb.arms[0]).length!==1 || 'exploration' in opb
         || !Number.isSafeInteger(opb.reward_window_observations) || opb.reward_window_observations<1
         || !isFiniteNumber(opb.reward_half_life_observations) || opb.reward_half_life_observations<=0
@@ -1698,6 +1757,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
           || ['exposure_fraction','name_fraction'].some(k=>arm[k]!==undefined && (!isFiniteNumber(arm[k]) || arm[k]<=0 || arm[k]>1))
           || arm.risk_aversion!==undefined && (!isFiniteNumber(arm.risk_aversion) || arm.risk_aversion<0)))
         errors.push('l4Distribution v2 OPB arms must be fractions of the risk envelope')
+      // The market proxy is the v3 reward's (l4_opb_selection.validate_arms rejects it on v2).
+      if (opb?.schema_version!==L4_OPB_V3 && opb && typeof opb==='object' && 'market_proxy' in opb)
+        errors.push('l4Distribution opb.market_proxy is a v3 OPB field')
       if (!config.circuit.positionScales) errors.push('l4Distribution v2 requires circuit.positionScales')
       if ('maxPctOfPortfolio' in (config.position as any))
         errors.push('l4Distribution v2 forbids position.maxPctOfPortfolio (risk_config owns the single-name cap)')
@@ -1721,6 +1783,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.maxEntryChasePct must be 0-0.03')
   if (!isFiniteNumber(config.position.strongBreakoutMaxEntryChasePct) || config.position.strongBreakoutMaxEntryChasePct < 0 || config.position.strongBreakoutMaxEntryChasePct > 0.03)
     errors.push('position.strongBreakoutMaxEntryChasePct must be 0-0.03')
+  if (config.position.l4EntryContinuationDeadline !== undefined
+      && l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
+    errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)
     errors.push('barrier.upperMult must be 0.5-10')
   if (config.barrier.lowerMult < 0.5 || config.barrier.lowerMult > 10)
@@ -1789,6 +1854,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.riskOverlay.highVolThreshold must be >0 and <=0.30')
     if (!isFiniteNumber(overlay.extremeVolThreshold) || overlay.extremeVolThreshold <= overlay.highVolThreshold || overlay.extremeVolThreshold > 0.50)
       errors.push('alphaFramework.riskOverlay.extremeVolThreshold must be > highVolThreshold and <=0.50')
+    if (overlay.liquidityPoolMedianRatio !== undefined
+        && (!isFiniteNumber(overlay.liquidityPoolMedianRatio) || overlay.liquidityPoolMedianRatio <= 0 || overlay.liquidityPoolMedianRatio > 10))
+      errors.push('alphaFramework.riskOverlay.liquidityPoolMedianRatio must be above 0 and at most 10')
+    // Deprecated liquidityLowVolume keeps the live validation (the merged config must stay what live serves).
     if (!isFiniteNumber(overlay.liquidityLowVolume) || overlay.liquidityLowVolume < 0)
       errors.push('alphaFramework.riskOverlay.liquidityLowVolume must be >= 0')
     if (!isFiniteNumber(overlay.liquidityThinVolume) || overlay.liquidityThinVolume < overlay.liquidityLowVolume)
@@ -1815,6 +1884,24 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.riskOverlay.fragileReturnMax must be -0.50-0.50')
     if (!isFiniteNumber(overlay.extremeVolSkipConfidenceMin) || overlay.extremeVolSkipConfidenceMin < 0 || overlay.extremeVolSkipConfidenceMin > 1)
       errors.push('alphaFramework.riskOverlay.extremeVolSkipConfidenceMin must be 0-1')
+    // The extreme-vol admission fields are optional: validated only when trading:config sets them.
+    if (overlay.extremeVolAdmissionConfidence !== undefined
+        && (!isFiniteNumber(overlay.extremeVolAdmissionConfidence) || overlay.extremeVolAdmissionConfidence <= 0.5 || overlay.extremeVolAdmissionConfidence >= 1))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionConfidence must be above 0.5 and below 1')
+    if (overlay.extremeVolAdmissionMinDays !== undefined
+        && (!Number.isInteger(overlay.extremeVolAdmissionMinDays) || overlay.extremeVolAdmissionMinDays < 2 || overlay.extremeVolAdmissionMinDays > 10_000))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionMinDays must be an integer between 2 and 10000')
+    if (overlay.extremeVolAdmissionMinRows !== undefined
+        && (!Number.isInteger(overlay.extremeVolAdmissionMinRows) || overlay.extremeVolAdmissionMinRows < 1 || overlay.extremeVolAdmissionMinRows > 1_000_000))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionMinRows must be an integer between 1 and 1000000')
+    if (overlay.extremeVolAdmissionEwcBandwidth !== undefined
+        && (!isFiniteNumber(overlay.extremeVolAdmissionEwcBandwidth) || overlay.extremeVolAdmissionEwcBandwidth <= 0 || overlay.extremeVolAdmissionEwcBandwidth > 2))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionEwcBandwidth must be above 0 and at most 2')
+    const quantiles = overlay.extremeVolAdmissionQuantiles
+    if (quantiles !== undefined && (!Array.isArray(quantiles) || quantiles.length === 0
+        || !quantiles.every(q => isFiniteNumber(q) && q >= 0 && q < 1)
+        || quantiles.some((q, i) => i > 0 && q <= quantiles[i - 1])))
+      errors.push('alphaFramework.riskOverlay.extremeVolAdmissionQuantiles must be strictly increasing numbers in [0, 1)')
     if (!Number.isInteger(overlay.fairValueRangeLookback) || overlay.fairValueRangeLookback < 1 || overlay.fairValueRangeLookback > 60)
       errors.push('alphaFramework.riskOverlay.fairValueRangeLookback must be an integer between 1 and 60')
     if (!isFiniteNumber(overlay.fairValueAtrMultiplier) || overlay.fairValueAtrMultiplier < 0 || overlay.fairValueAtrMultiplier > 10)

@@ -43,6 +43,8 @@ export const stocksApi = {
 export const marketApi = {
   indices: () => get<any>('/market/indices'),
   risk:    () => get<any>('/market/risk'),
+  // Admin-only: the full packet with runtimeRisk (the level Paper buys/halts use).
+  riskRuntime: () => get<any>('/market/risk/runtime'),
   riskHistory: (days = 30) => get<any>(`/market/risk/history?days=${days}`),
   news:    () => get<any[]>('/market/news'),
   exDividend: () => get<any[]>('/market/ex-dividend'),

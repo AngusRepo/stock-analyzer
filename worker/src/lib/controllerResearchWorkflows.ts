@@ -1314,6 +1314,8 @@ export interface ExternalEvidenceMaterializeResult {
   receipt: Record<string, unknown>
   d1Stats: Record<string, unknown>
   controllerDurationMs: number
+  /** The target date had no daily_recommendations when the materializer read it: 0 symbols, not ready. */
+  awaitingRecommendations?: boolean
 }
 
 export async function runExternalEvidenceMaterializeDetailed(
@@ -1369,6 +1371,21 @@ export async function runExternalEvidenceMaterializeDetailed(
   const d1Stats = result.d1_stats && typeof result.d1_stats === 'object'
     ? result.d1_stats as Record<string, unknown>
     : {}
+  // A run that read no recommendations writes no stock_theme_features yet its receipt (0 expected = 0
+  // written) used to say ready. The controller now reports awaiting_recommendations; recommendation_symbols
+  // covers a controller that predates that receipt status.
+  const recommendationSymbols = result.summary?.recommendation_symbols
+  if (receipt.status === 'awaiting_recommendations'
+    || (typeof recommendationSymbols === 'number' && recommendationSymbols <= 0)) {
+    return {
+      summary: `external evidence receipt=awaiting_recommendations target=${targetDate} recommendation_symbols=0`,
+      targetDate,
+      receipt: { ...receipt, status: 'awaiting_recommendations' },
+      d1Stats,
+      controllerDurationMs: Number(result.duration_ms ?? 0),
+      awaitingRecommendations: true,
+    }
+  }
   if (receipt.status !== 'ready') {
     throw new Error(
       'external evidence materialization receipt incomplete: '
@@ -1399,7 +1416,10 @@ export async function runExternalEvidenceMaterializeDetailed(
 }
 
 export async function runExternalEvidenceMaterialize(env: Bindings, runDate?: string): Promise<string> {
-  return (await runExternalEvidenceMaterializeDetailed(env, runDate)).summary
+  const result = await runExternalEvidenceMaterializeDetailed(env, runDate)
+  // Direct (non-durable) callers have no re-check: a run without recommendations is a failure, not success.
+  if (result.awaitingRecommendations) throw new Error(result.summary)
+  return result.summary
 }
 
 

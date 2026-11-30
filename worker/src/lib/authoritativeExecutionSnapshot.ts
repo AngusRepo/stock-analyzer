@@ -68,10 +68,20 @@ function normalizeObservation(observation: ExecutionBookObservation, nowMs: numb
     .map((value) => Number(value))
     .filter((value) => Number.isFinite(value) && value > 0)
     .slice(0, 5)
-  const bidPrices = normalizePrices(observation.bidPrices)
-  const askPrices = normalizePrices(observation.askPrices)
-  const bidVolumes = normalizeVolumes(observation.bidVolumes)
-  const askVolumes = normalizeVolumes(observation.askVolumes)
+  // Filter price/volume levels as pairs: dropping one side alone shifts volumes onto the wrong price.
+  const normalizeLevels = (prices: number[] | undefined, volumes: number[] | undefined): [number[], number[]] => {
+    if (!volumes?.length || !prices?.length) return [normalizePrices(prices), normalizeVolumes(volumes)]
+    const levels: Array<[number, number]> = []
+    for (let index = 0; index < Math.min(prices.length, volumes.length); index += 1) {
+      const price = positive(prices[index])
+      const volume = Number(volumes[index])
+      if (price != null && Number.isFinite(volume) && volume > 0) levels.push([price, volume])
+    }
+    const kept = levels.slice(0, 5)
+    return [kept.map(([price]) => price), kept.map(([, volume]) => volume)]
+  }
+  const [bidPrices, bidVolumes] = normalizeLevels(observation.bidPrices, observation.bidVolumes)
+  const [askPrices, askVolumes] = normalizeLevels(observation.askPrices, observation.askVolumes)
   const bid = positive(observation.bid) ?? bidPrices[0] ?? null
   const ask = positive(observation.ask) ?? askPrices[0] ?? null
   const bidVolume = positive(observation.bidVolume) ?? bidVolumes[0] ?? null

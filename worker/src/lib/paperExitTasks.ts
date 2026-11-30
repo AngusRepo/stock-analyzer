@@ -20,13 +20,13 @@ import {
 import { batchGetAtrByDomain } from './paperMarketDomainData'
 import { loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { calcCommission, calcTax, resolveMarketSellFill } from './paperTradeMath'
+import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote, calcRealizedPnlSnapshot } from './paperOrderAccounting'
 import { putIntradayPrice } from './paperIntradayPriceCache'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { buildStockVisionSellOrderIntent } from './stockvisionOrderIntent'
-import { resolveTwEquityPriceBand } from './twEquityMarketContract'
-import { buildTwOrderLegs } from './twMarketRules'
+import { resolveTwEquityPriceBand, resolveTwLotFirstMatchGate } from './twEquityMarketContract'
+import { buildTwOrderLegs, stepDownTwPriceTicks } from './twMarketRules'
 import { resolveAuthoritativeSellExecutionSnapshot, type AuthoritativeExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { runLiveExecutionShadow } from './liveExecutionShadow'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
@@ -277,7 +277,8 @@ function buildPaperSellOrderIntent(params: {
   tradeDate: string
   symbol: string
   shares: number
-  fillPrice: number
+  // The protective sell limit actually used for matching (never back-derived from the fill).
+  limitPrice: number
   quote: IntradayOHLC
   reason: string
   strategyType: string
@@ -286,7 +287,7 @@ function buildPaperSellOrderIntent(params: {
     accountId: paperAccountId(),
     tradeDate: params.tradeDate,
     symbol: params.symbol,
-    limitPrice: params.fillPrice,
+    limitPrice: params.limitPrice,
     currentPrice: params.quote.last,
     shares: params.shares,
     reason: params.reason,
@@ -361,6 +362,7 @@ async function persistExitPositionUpdate(
 
 function resolveExitSellFill(
   quote: IntradayOHLC,
+  slippageTicks: number,
 ): { fillable: boolean; price?: number; reason: string; detail: Record<string, unknown> } {
   const fill = resolveMarketSellFill({
     currentPrice: quote.last,
@@ -368,7 +370,7 @@ function resolveExitSellFill(
     bestAsk: quote.ask,
     intradayLow: quote.low,
     intradayHigh: quote.high,
-    slippageTicks: 1,
+    slippageTicks,
     requireBestBid: true,
   })
   return {
@@ -377,6 +379,7 @@ function resolveExitSellFill(
     reason: fill.reason,
     detail: {
       fill_reason: fill.reason,
+      slippage_ticks: slippageTicks,
       quote_last: quote.last,
       quote_bid: quote.bid ?? null,
       quote_ask: quote.ask ?? null,
@@ -394,14 +397,14 @@ function resolveExitSellFill(
 function buildSellShadowSnapshots(
   shares: number,
   books: { boardLot?: IntradayOHLC | null; oddLot?: IntradayOHLC | null },
-  limitPrice: number,
+  legLimitPrices: Partial<Record<'board_lot' | 'odd_lot', number>>,
   maxAgeMs: number,
 ): Partial<Record<'board_lot' | 'odd_lot', AuthoritativeExecutionSnapshot>> {
   const snapshots: Partial<Record<'board_lot' | 'odd_lot', AuthoritativeExecutionSnapshot>> = {}
   for (const leg of buildTwOrderLegs(shares)) {
     const quote = leg.lotType === 'odd_lot' ? books.oddLot : books.boardLot
     snapshots[leg.lotType] = resolveAuthoritativeSellExecutionSnapshot({
-      limitPrice,
+      limitPrice: legLimitPrices[leg.lotType] ?? 0,
       lotType: leg.lotType,
       maxAgeMs,
       observations: quote
@@ -434,15 +437,30 @@ function buildSellShadowSnapshots(
 export function resolvePositionExitSellFill(
   shares: number,
   books: { boardLot?: IntradayOHLC | null; oddLot?: IntradayOHLC | null },
-  options: { maxAgeMs?: number; nowMs?: number } = {},
-): { fillable: boolean; price?: number; filledShares?: number; complete?: boolean; reason: string; detail: Record<string, unknown> } {
+  // slippageTicks is required: callers pass trading:config.position.fillSlippageTicks.
+  // limitDown (when the band is known) floors the protective limit: no sell below the down-limit price.
+  options: { slippageTicks: number; limitDown?: number | null; maxAgeMs?: number; nowMs?: number },
+): {
+  fillable: boolean
+  price?: number
+  filledShares?: number
+  complete?: boolean
+  // Lowest protective limit among the filled legs; per-leg limits are in legLimitPrices.
+  limitPrice?: number
+  legLimitPrices: Partial<Record<'board_lot' | 'odd_lot', number>>
+  reason: string
+  detail: Record<string, unknown>
+} {
   const legs = buildTwOrderLegs(shares)
-  if (legs.length === 0) return { fillable: false, reason: 'invalid_exit_shares', detail: { shares } }
+  if (legs.length === 0) return { fillable: false, legLimitPrices: {}, reason: 'invalid_exit_shares', detail: { shares } }
 
   const nowMs = options.nowMs ?? paperExecutionNow()
   const maxAgeMs = Math.max(100, Number(options.maxAgeMs ?? 1500))
-  const fills: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; price: number; reason: string; match: unknown; snapshot: AuthoritativeExecutionSnapshot }> = []
-  const unfilled: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; reason: string; snapshot?: AuthoritativeExecutionSnapshot }> = []
+  const rawTicks = Number(options.slippageTicks)
+  const slippageTicks = Number.isFinite(rawTicks) ? Math.max(0, Math.floor(rawTicks)) : 1
+  const legLimitPrices: Partial<Record<'board_lot' | 'odd_lot', number>> = {}
+  const fills: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; price: number; limit_price: number; reason: string; match: unknown; snapshot: AuthoritativeExecutionSnapshot }> = []
+  const unfilled: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; reason: string; limit_price?: number; snapshot?: AuthoritativeExecutionSnapshot }> = []
   for (const leg of legs) {
     const quote = leg.lotType === 'odd_lot' ? books.oddLot : books.boardLot
     if (!quote || quote.lotType !== leg.lotType) {
@@ -453,8 +471,34 @@ export function resolvePositionExitSellFill(
       })
       continue
     }
-    const visibleBidPrices = [...(quote.bidPrices ?? []), quote.bid ?? 0].filter((price) => price > 0)
-    const limitPrice = visibleBidPrices.length > 0 ? Math.min(...visibleBidPrices) : 0
+    // Pre-match guard: before the lot's first match, or on a book last updated before it, the
+    // visible bids are a call-auction queue (e.g. 2072 odd lot at 09:00:59), so nothing fills.
+    const firstMatch = resolveTwLotFirstMatchGate({
+      lotType: leg.lotType, nowMs, bookSourceTime: quote.quoteTime ?? null,
+      bookConfirmationMode: quote.confirmationMode ?? null, bookConfirmedAt: quote.confirmationTime ?? null,
+    })
+    if (!firstMatch.allowed) {
+      unfilled.push({ lot_type: leg.lotType, shares: leg.shares, reason: firstMatch.reason })
+      continue
+    }
+    // Protective limit: best bid minus fillSlippageTicks legal ticks. Bids below it never fill;
+    // the unfilled remainder stays in the position for the next poll to retry.
+    const bestBid = Number(quote.bid)
+    if (!Number.isFinite(bestBid) || bestBid <= 0) {
+      unfilled.push({ lot_type: leg.lotType, shares: leg.shares, reason: 'tw_equity_exit_best_bid_missing' })
+      continue
+    }
+    const topBid = Number(quote.bidPrices?.[0])
+    if (Number.isFinite(topBid) && topBid > 0 && Math.abs(topBid - bestBid) > 1e-9) {
+      unfilled.push({ lot_type: leg.lotType, shares: leg.shares, reason: 'tw_equity_exit_best_bid_depth_mismatch' })
+      continue
+    }
+    // Floor at the down-limit price; a bid below it means the band is not this stock's (no-limit
+    // listing, wrong reference), so the floor is skipped rather than freezing the exit.
+    const limitDown = Number(options.limitDown)
+    const floor = Number.isFinite(limitDown) && limitDown > 0 && limitDown <= bestBid ? limitDown : 0
+    const limitPrice = Math.max(stepDownTwPriceTicks(bestBid, slippageTicks), floor)
+    legLimitPrices[leg.lotType] = limitPrice
     const snapshot = resolveAuthoritativeSellExecutionSnapshot({
       limitPrice,
       lotType: leg.lotType,
@@ -468,7 +512,7 @@ export function resolvePositionExitSellFill(
         bidVolumes: quote.bidVolumes ?? [], askVolumes: quote.askVolumes ?? [],
         volumeUnit: quote.volumeUnit, sourceTime: quote.quoteTime ?? null,
         receivedAt: quote.confirmationTime ?? null,
-        ageMs: quote.confirmationTime ? Math.max(0, paperExecutionNow() - (parseTimeMs(quote.confirmationTime) ?? paperExecutionNow())) : quote.quoteAgeMs ?? null,
+        ageMs: quote.confirmationTime ? Math.max(0, nowMs - (parseTimeMs(quote.confirmationTime) ?? nowMs)) : quote.quoteAgeMs ?? null,
         sessionEpoch: quote.sessionEpoch ?? null,
         confirmationMode: quote.confirmationMode ?? null,
         streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
@@ -477,19 +521,26 @@ export function resolvePositionExitSellFill(
     })
     const match = matchPaperOrderAgainstAuthoritativeDepth({ snapshot, requestedShares: leg.shares, limitPrice })
     if (!['filled', 'partial'].includes(match.status) || match.averageFillPrice == null || match.filledShares <= 0) {
-      unfilled.push({ lot_type: leg.lotType, shares: leg.shares, reason: match.reason, snapshot })
+      unfilled.push({ lot_type: leg.lotType, shares: leg.shares, reason: match.reason, limit_price: limitPrice, snapshot })
       continue
     }
-    fills.push({ lot_type: leg.lotType, shares: match.filledShares, price: match.averageFillPrice, reason: match.reason, match, snapshot })
-    if (match.restingShares > 0) unfilled.push({ lot_type: leg.lotType, shares: match.restingShares, reason: match.reason, snapshot })
+    fills.push({ lot_type: leg.lotType, shares: match.filledShares, price: match.averageFillPrice, limit_price: limitPrice, reason: match.reason, match, snapshot })
+    if (match.restingShares > 0) unfilled.push({ lot_type: leg.lotType, shares: match.restingShares, reason: match.reason, limit_price: limitPrice, snapshot })
+  }
+  const limitDetail = {
+    limit_price_policy: 'best_bid_minus_fill_slippage_ticks_floored_at_limit_down',
+    slippage_ticks: slippageTicks,
+    limit_down: Number.isFinite(Number(options.limitDown)) && Number(options.limitDown) > 0 ? Number(options.limitDown) : null,
+    leg_limit_prices: legLimitPrices,
   }
 
   const totalShares = fills.reduce((sum, fill) => sum + fill.shares, 0)
   if (totalShares <= 0) {
     return {
       fillable: false,
+      legLimitPrices,
       reason: unfilled[0]?.reason ?? 'no_visible_exit_depth',
-      detail: { shares, order_legs: legs, unfilled_legs: unfilled, execution_snapshot_at: new Date(nowMs).toISOString(), max_age_ms: maxAgeMs },
+      detail: { shares, order_legs: legs, unfilled_legs: unfilled, ...limitDetail, execution_snapshot_at: new Date(nowMs).toISOString(), max_age_ms: maxAgeMs },
     }
   }
   const weightedPrice = fills.reduce((sum, fill) => sum + fill.price * fill.shares, 0) / totalShares
@@ -499,6 +550,8 @@ export function resolvePositionExitSellFill(
     filledShares: totalShares,
     complete,
     price: weightedPrice,
+    limitPrice: Math.min(...fills.map((fill) => fill.limit_price)),
+    legLimitPrices,
     reason: complete ? (fills.length > 1 ? 'tw_equity_split_lot_sell_fill' : `${fills[0].lot_type}_sell_fill`) : 'tw_equity_visible_depth_partial_exit',
     detail: {
       // AUD-24: exit fills are the authoritative book's depth VWAP (annotation only).
@@ -509,6 +562,7 @@ export function resolvePositionExitSellFill(
       order_legs: legs,
       leg_fills: fills,
       unfilled_legs: unfilled,
+      ...limitDetail,
       execution_snapshot_at: new Date(nowMs).toISOString(),
       max_age_ms: maxAgeMs,
     },
@@ -1261,7 +1315,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       })
       continue
     }
-    const sellFill = resolveExitSellFill(quote)
+    const sellFill = resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))
     if (!sellFill.fillable || sellFill.price == null) {
       await recordPaperExecutionEvent(env, {
         tradeDate: today,
@@ -1280,7 +1334,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       tradeDate: today,
       symbol: pos.symbol,
       shares,
-      fillPrice,
+      limitPrice: fillPrice, // single-price model: fills at the protective limit
       quote,
       reason: decision.reason,
       strategyType: 'daytrade_force_close',
@@ -1544,7 +1598,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
         })
         continue
       }
-      const sellFill = resolveExitSellFill(quote)
+      const sellFill = resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))
       if (!sellFill.fillable || sellFill.price == null) {
         await recordPaperExecutionEvent(env, {
           tradeDate: eodToday,
@@ -1563,7 +1617,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
         tradeDate: eodToday,
         symbol: pos.symbol,
         shares,
-        fillPrice,
+        limitPrice: fillPrice, // single-price model: fills at the protective limit
         quote,
         reason: decision.reason,
         strategyType: 'eod_exit',
@@ -1625,7 +1679,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
       await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'EODExit')
     } else if (decision.action === 'partial_sell' && decision.sellShares) {
       const sellShares = decision.sellShares
-      const sellFill = resolveExitSellFill(quote)
+      const sellFill = resolveExitSellFill(quote, resolveFillSlippageTicks(cfg))
       if (!sellFill.fillable || sellFill.price == null) {
         await recordPaperExecutionEvent(env, {
           tradeDate: eodToday,
@@ -1644,7 +1698,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
         tradeDate: eodToday,
         symbol: pos.symbol,
         shares: sellShares,
-        fillPrice,
+        limitPrice: fillPrice, // single-price model: fills at the protective limit
         quote,
         reason: decision.reason,
         strategyType: 'eod_tp1',
@@ -2075,10 +2129,13 @@ export async function pollIntradayStopLoss(
       const freshExecutionBooks = await fetchFreshPositionExitBooks(pos.symbol, requestedExitShares, quoteEnv)
       const executionSnapshotAtMs = paperExecutionNow()
       const sellFill = resolvePositionExitSellFill(requestedExitShares, freshExecutionBooks, {
+        slippageTicks: resolveFillSlippageTicks(cfg),
+        limitDown: resolveTwEquityPriceBand(Number((freshExecutionBooks.boardLot ?? freshExecutionBooks.oddLot)?.referencePrice
+          ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
         maxAgeMs: executionMaxAgeMs,
         nowMs: executionSnapshotAtMs,
       })
-      if (!sellFill.fillable || sellFill.price == null) {
+      if (!sellFill.fillable || sellFill.price == null || sellFill.limitPrice == null) {
         await recordPendingExitAttempt(env, {
           tradeDate: intradayToday,
           symbol: pos.symbol,
@@ -2097,7 +2154,7 @@ export async function pollIntradayStopLoss(
         tradeDate: intradayToday,
         symbol: pos.symbol,
         shares,
-        fillPrice: sellFillPrice,
+        limitPrice: sellFill.limitPrice,
         quote: executionQuote,
         reason: decision.reason,
         strategyType: 'intraday_exit',
@@ -2114,7 +2171,7 @@ export async function pollIntradayStopLoss(
             boardLot: freshExecutionBooks.boardLot,
             oddLot: freshExecutionBooks.oddLot,
           },
-          sellFillPrice,
+          sellFill.legLimitPrices,
           executionMaxAgeMs,
         ),
         referencePrice: shadowBand.referencePrice,
@@ -2134,7 +2191,7 @@ export async function pollIntradayStopLoss(
       const sellNote = buildSellOrderNote({
         execution_policy:readSwingState(pos.trade_lifecycle_json)?.policy ?? 'legacy',
         l4_rotation:rotationDecision(decision.reason,pos,currentPrice),
-        reason: `[intraday] ${decision.reason} (mkt=${currentPrice}, -1 tick fill)`,
+        reason: `[intraday] ${decision.reason} (mkt=${currentPrice}, limit=${sellFill.limitPrice} depth fill)`,
         exit_intent_kind:decision.exitIntentKind,exit_category:exitCategory(decision),
         is_day_trade: dayTradeSell,
         entry_date: pos.entry_date,
@@ -2218,10 +2275,13 @@ export async function pollIntradayStopLoss(
       const freshExecutionBooks = await fetchFreshPositionExitBooks(pos.symbol, requestedSellShares, quoteEnv)
       const executionSnapshotAtMs = paperExecutionNow()
       const sellFill = resolvePositionExitSellFill(requestedSellShares, freshExecutionBooks, {
+        slippageTicks: resolveFillSlippageTicks(cfg),
+        limitDown: resolveTwEquityPriceBand(Number((freshExecutionBooks.boardLot ?? freshExecutionBooks.oddLot)?.referencePrice
+          ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? 0)).limitDown,
         maxAgeMs: executionMaxAgeMs,
         nowMs: executionSnapshotAtMs,
       })
-      if (!sellFill.fillable || sellFill.price == null) {
+      if (!sellFill.fillable || sellFill.price == null || sellFill.limitPrice == null) {
         await recordPendingExitAttempt(env, {
           tradeDate: intradayToday,
           symbol: pos.symbol,
@@ -2241,7 +2301,7 @@ export async function pollIntradayStopLoss(
         tradeDate: intradayToday,
         symbol: pos.symbol,
         shares: sellShares,
-        fillPrice,
+        limitPrice: sellFill.limitPrice,
         quote: executionQuote,
         reason: decision.reason,
         strategyType: partialSource,
@@ -2258,7 +2318,7 @@ export async function pollIntradayStopLoss(
             boardLot: freshExecutionBooks.boardLot,
             oddLot: freshExecutionBooks.oddLot,
           },
-          fillPrice,
+          sellFill.legLimitPrices,
           executionMaxAgeMs,
         ),
         referencePrice: shadowBand.referencePrice,

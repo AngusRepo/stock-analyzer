@@ -268,6 +268,7 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
     expected_artifact_versions: dict[str, str] = {}
     expected_artifact_identities: dict[str, dict[str, str]] = {}
     champion_identity_binding: dict[str, str] = {}
+    row_identity_required: set[str] = set()
     for name, entry in (pool.get("models") or {}).items():
         if not isinstance(entry, dict):
             continue
@@ -277,18 +278,21 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         if version:
             expected_artifact_versions[str(name)] = version
         if artifact_id and checksum:
+            # A champion row that attests an id + checksum is always held to it (model_ic_tracker).
+            expected_artifact_identities[str(name)] = {
+                "artifact_id": artifact_id,
+                "checksum": checksum,
+            }
             if version and _registry_binds_version(version_rows.get((str(name), version)), artifact_id, checksum):
                 # Champion prediction rows carry only artifact_version (recommendation_service writes no id or
-                # checksum for them), so a per-row identity check skipped every row and model-ic-rolling was
-                # `none` 10/16-11/26. The registry binds this version to the pool's artifact alone, so the
-                # per-row version check stands in for the id + checksum check.
+                # checksum for them). The registry binds this version to the pool's artifact alone, so the
+                # version names that artifact and an unattested row counts.
                 champion_identity_binding[str(name)] = "registry_version"
             else:
+                # The version is shared with another id or checksum, or missing from the registry: it does not
+                # name the serving artifact, so every row must attest the id + checksum (fail closed).
                 champion_identity_binding[str(name)] = "row_identity"
-                expected_artifact_identities[str(name)] = {
-                    "artifact_id": artifact_id,
-                    "checksum": checksum,
-                }
+                row_identity_required.add(str(name))
 
     registry_shadow_selection = build_live_shadow_candidate_selection(
         registry_rows,
@@ -316,6 +320,7 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         all_tracked=all_tracked,
         expected_artifact_versions=expected_artifact_versions,
         expected_artifact_identities=expected_artifact_identities,
+        row_identity_required=frozenset(row_identity_required),
     )
     for name, info in per_model_ic.items():
         contract = info.get("evaluation_contract")

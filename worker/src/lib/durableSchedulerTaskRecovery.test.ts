@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   durableTaskRecoveryDelaySeconds,
+  externalEvidenceRecommendationWait,
   processDurableSchedulerTask,
+  runExternalEvidenceDurableTask,
   scheduleDurableTaskLeaseRecovery,
 } from './durableSchedulerTask'
 import type { MaintenanceLeaseBusy } from './maintenanceLease'
@@ -368,4 +370,142 @@ test('continuation send failure is retryable, retains running and does not ackno
   queue.fail=false
   await processDurableSchedulerTask(message,setup.bindings,{runTask:runner})
   assert.equal(queue.sent.length,1)
+})
+// External evidence waits for daily_recommendations (11/26-27: the 23:15 TW tick ran before the
+// evening chain wrote them, materialized 0 stock_theme_features and reported ready).
+const evidenceMessage: UpdateQueueMsg = {
+  type: 'scheduled_admin_task',
+  cursor: 0,
+  triggerTime: '2026-11-26',
+  runId: 'external-evidence-run-1126',
+  scheduledTask: 'external-evidence',
+}
+const tick2315Tw = Date.parse('2026-11-26T15:15:05.000Z')
+
+test('external evidence re-checks recommendations at 00:00, 02:00 and 08:00 TW, then stops', () => {
+  const at = (iso: string) => externalEvidenceRecommendationWait('2026-11-26', Date.parse(iso))?.leaseExpiresAt ?? null
+  assert.equal(at('2026-11-26T15:15:05.000Z'), '2026-11-26 16:00:00')
+  assert.equal(at('2026-11-26T16:00:05.000Z'), '2026-11-26 18:00:00')
+  assert.equal(at('2026-11-26T18:00:05.000Z'), '2026-11-27 00:00:00')
+  assert.equal(at('2026-11-27T00:00:05.000Z'), null)
+  const first = externalEvidenceRecommendationWait('2026-11-26', tick2315Tw)!
+  assert.equal(durableTaskRecoveryDelaySeconds(first.leaseExpiresAt, tick2315Tw), 2700)
+  assert.match(first.reason, /^awaiting_daily_recommendations:2026-11-26:next_check=2026-11-26T16:00:00Z$/)
+})
+
+test('external evidence without recommendations waits instead of materializing', async () => {
+  let materialized = 0
+  const materialize = async () => {
+    materialized += 1
+    return { summary: 'external evidence receipt=ready', targetDate: '2026-11-26', receipt: { status: 'ready' },
+      d1Stats: {}, controllerDurationMs: 0 }
+  }
+  const waiting = await runExternalEvidenceDurableTask({} as Bindings, '2026-11-26', {
+    countRecommendations: async () => 0, materialize, nowMs: tick2315Tw,
+  })
+  assert.equal((waiting as MaintenanceLeaseBusy).skipped, true)
+  assert.equal(materialized, 0)
+
+  const raced = await runExternalEvidenceDurableTask({} as Bindings, '2026-11-26', {
+    countRecommendations: async () => 651,
+    materialize: async () => ({ ...(await materialize()), awaitingRecommendations: true }),
+    nowMs: tick2315Tw,
+  })
+  assert.equal((raced as MaintenanceLeaseBusy).skipped, true)
+
+  const ready = await runExternalEvidenceDurableTask({} as Bindings, '2026-11-26', {
+    countRecommendations: async () => 651, materialize, nowMs: tick2315Tw,
+  })
+  assert.equal((ready as { summary: string }).summary, 'external evidence receipt=ready')
+
+  await assert.rejects(runExternalEvidenceDurableTask({} as Bindings, '2026-11-26', {
+    countRecommendations: async () => 0, materialize, nowMs: Date.parse('2026-11-27T02:00:00.000Z'),
+  }), /daily_recommendations missing past last checkpoint target=2026-11-26/)
+})
+
+test('external evidence wait is a running ticket with one delayed successor, never success', async () => {
+  const db = new RecoveryDb(Date.now())
+  const queue = new RecoveryQueue()
+  const setup = env(db, queue)
+  await processDurableSchedulerTask(evidenceMessage, setup.bindings, {
+    runTask: async (_task, scoped, runDate) => runExternalEvidenceDurableTask(scoped, runDate, {
+      countRecommendations: async () => 0, nowMs: tick2315Tw,
+    }),
+  })
+  assert.equal(queue.sent.length, 1)
+  assert.equal(queue.sent[0].body.durableTaskRecoveryAttempt, 1)
+  assert.equal(queue.sent[0].body.durableTaskExpectedLeaseOwner, 'daily_recommendations:2026-11-26')
+  const running = JSON.parse(String(setup.kv.values.get('scheduler:run:external-evidence:2026-11-26')))
+  assert.equal(running.status, 'running')
+  assert.match(running.summary, /^durable_dependency_wait awaiting_daily_recommendations:2026-11-26/)
+  assert.equal(setup.kv.values.has('scheduler:terminal:external-evidence:2026-11-26'), false)
+
+  // Third re-check still without recommendations: bounded, terminal error.
+  await processDurableSchedulerTask({ ...queue.sent[0].body, durableTaskRecoveryAttempt: 3 }, setup.bindings, {
+    runTask: async (_task, scoped, runDate) => runExternalEvidenceDurableTask(scoped, runDate, {
+      countRecommendations: async () => 0, nowMs: Date.parse('2026-11-26T23:00:00.000Z'),
+    }),
+  })
+  const terminal = JSON.parse(String(setup.kv.values.get('scheduler:run:external-evidence:2026-11-26')))
+  assert.equal(terminal.status, 'error')
+  assert.match(terminal.summary, /durable_recovery_exhausted awaiting_daily_recommendations/)
+  assert.equal(setup.kv.values.has('scheduler:terminal:external-evidence:2026-11-26'), false)
+})
+
+test('a second delivery the same night joins the existing wait instead of scheduling its own re-check', async () => {
+  const db = new RecoveryDb(Date.now())
+  const queue = new RecoveryQueue()
+  const setup = env(db, queue)
+  const waitAt2315 = async (_task: unknown, scoped: Bindings, date: string) =>
+    runExternalEvidenceDurableTask(scoped, date, { countRecommendations: async () => 0, nowMs: tick2315Tw })
+  await processDurableSchedulerTask(evidenceMessage, setup.bindings, { runTask: waitAt2315 })
+  await processDurableSchedulerTask({ ...evidenceMessage, runId: 'external-evidence-manual-1126' }, setup.bindings, {
+    runTask: waitAt2315,
+  })
+  assert.equal(queue.sent.length, 1)
+  assert.equal(queue.sent[0].body.runId, 'external-evidence-run-1126')
+  const second = JSON.parse(String(setup.kv.values.get('scheduler:manual:external-evidence:external-evidence-manual-1126')))
+  assert.equal(second.status, 'running')
+  assert.match(second.summary, /recovery=deduplicated/)
+  assert.equal(setup.kv.values.has('scheduler:terminal:external-evidence:2026-11-26'), false)
+})
+
+test('the 08:00 TW re-check without recommendations ends in error with no further re-check', async () => {
+  const db = new RecoveryDb(Date.now())
+  const queue = new RecoveryQueue()
+  const setup = env(db, queue)
+  const last = { ...evidenceMessage, durableTaskRecoveryAttempt: 3, durableTaskExpectedLeaseOwner: 'daily_recommendations:2026-11-26' }
+  await assert.rejects(processDurableSchedulerTask(last, setup.bindings, {
+    runTask: async (_task, scoped, date) => runExternalEvidenceDurableTask(scoped, date, {
+      countRecommendations: async () => 0, nowMs: Date.parse('2026-11-27T00:00:05.000Z'),
+    }),
+  }), /daily_recommendations missing past last checkpoint target=2026-11-26/)
+  assert.equal(queue.sent.length, 0)
+  const terminal = JSON.parse(String(setup.kv.values.get('scheduler:run:external-evidence:2026-11-26')))
+  assert.equal(terminal.status, 'error')
+  assert.equal(setup.kv.values.has('scheduler:terminal:external-evidence:2026-11-26'), false)
+})
+
+test('a Friday wait re-checks on Saturday for the Friday date; the consumer has no holiday gate', async () => {
+  const friday2315 = Date.parse('2026-11-27T15:15:05.000Z')
+  assert.equal(externalEvidenceRecommendationWait('2026-11-27', friday2315)?.leaseExpiresAt, '2026-11-27 16:00:00')
+  const db = new RecoveryDb(Date.now())
+  const queue = new RecoveryQueue()
+  const setup = env(db, queue)
+  const counted: string[] = []
+  await processDurableSchedulerTask({
+    ...evidenceMessage, triggerTime: '2026-11-27', runId: 'external-evidence-run-1127',
+    durableTaskRecoveryAttempt: 1, durableTaskExpectedLeaseOwner: 'daily_recommendations:2026-11-27',
+  }, setup.bindings, {
+    runTask: async (_task, scoped, date) => runExternalEvidenceDurableTask(scoped, date, {
+      countRecommendations: async (_env, day) => { counted.push(day); return 594 },
+      materialize: async () => ({ summary: 'external evidence receipt=ready target=2026-11-27', targetDate: '2026-11-27',
+        receipt: { status: 'ready' }, d1Stats: {}, controllerDurationMs: 0 }),
+      nowMs: Date.parse('2026-11-27T16:00:05.000Z'),
+    }),
+  })
+  assert.deepEqual(counted, ['2026-11-27'])
+  const done = JSON.parse(String(setup.kv.values.get('scheduler:run:external-evidence:2026-11-27')))
+  assert.equal(done.status, 'success')
+  assert.equal(setup.kv.values.has('scheduler:terminal:external-evidence:2026-11-27'), true)
 })

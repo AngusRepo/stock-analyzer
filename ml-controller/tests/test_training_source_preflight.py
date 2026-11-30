@@ -207,6 +207,9 @@ def _spawn_ready(monkeypatch,prep,seq):
     def unused_market_env(*a,**k):
         raise AssertionError("KD-14: walk-forward dispatch must not read market_env")
     monkeypatch.setattr(payload_builder,"load_market_env",unused_market_env)
+    from services import hmm_market_inputs
+    monkeypatch.setattr(hmm_market_inputs,"load_hmm_window_envs",lambda ends,out:out.update({
+        str(wid):{"env":{"requested_run_date":end},"hmm_input_date":end,"history_days":1} for wid,end in ends.items()}))
     spawn=AsyncMock(return_value=SimpleNamespace(object_id="fc-1"))
     monkeypatch.setattr(modal_client,"spawn_walk_forward_orchestrator",spawn)
     return wf,spawn
@@ -220,6 +223,31 @@ def test_paid_orchestrator_gets_sealed_batch_counts_not_defaults(monkeypatch):
     payload=spawn.call_args.args[0]
     assert (payload["batch_count"],payload["sequence_batch_count"])==(len(prep["batch_rows"]),3)
     assert payload["market_env"]=={}
+    # KD-03: the window's HMM env is cut at that window's train_end; the response omits the env itself.
+    assert payload["hmm_windows"]=={"0":{"env":{"requested_run_date":"2026-03-01"},"hmm_input_date":"2026-03-01","history_days":1}}
+
+
+def test_hung_hmm_env_load_cannot_hold_paid_dispatch(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from services import hmm_market_inputs
+    prep,seq=_counted({"batch_count":3,"batch_rows":[1,1,1]})
+    wf,spawn=_spawn_ready(monkeypatch,prep,seq)
+    two=[SimpleNamespace(window_id=i,train_start="2026-01-01",train_end=f"2026-03-0{i+1}",test_start="2026-03-05",test_end="2026-04-01") for i in (0,1)]
+    monkeypatch.setattr(wf,"_walk_forward_calendar_and_windows",lambda req:([],{},two))
+    def hung(ends,out):
+        out["0"]={"env":{"requested_run_date":"2026-03-01"},"hmm_input_date":"2026-03-01","history_days":1}
+        time.sleep(1.0)  # window 1's D1 reads hang
+        out["1"]={"env":{"late":True}}
+    monkeypatch.setattr(hmm_market_inputs,"load_hmm_window_envs",hung)
+    monkeypatch.setattr(wf,"HMM_WINDOW_ENV_DEADLINE_S",0.2)
+    req=wf.WalkForwardRequest(start_date="2026-01-01",end_date="2026-04-01",confirm=True,prep_gcs_prefix="prep",sequence_gcs_prefix="seq")
+    started=time.monotonic();response=asyncio.run(wf.walk_forward_run(req))
+    hmm=spawn.call_args.args[0]["hmm_windows"]
+    assert hmm["0"]["history_days"]==1  # loaded before the deadline: kept
+    assert hmm["1"]=={"status":"not_trained","reason":"hmm_env_deadline_exceeded:0.2s","history_days":0}
+    assert response["hmm_windows"]["1"]["reason"].startswith("hmm_env_deadline_exceeded")
+    assert time.monotonic()-started<5
 
 
 @pytest.mark.parametrize("seq_fields,explicit,reason",[

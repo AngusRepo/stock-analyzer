@@ -110,3 +110,21 @@ def load_hmm_market_env(run_date):
                 env["us_"+key]=float(value)
         env["global_return_source"]={"table":"us_market_signals","business_date":us[0]["date"],"captured_at":us[0]["created_at"],"cutoff":run_date+"T00:00:00Z"}
     return env
+
+def load_hmm_window_envs(train_ends, out=None):
+    """KD-03: one contract env per walk-forward window, cut at the last qualified session <= train_end.
+
+    Each env comes from the live producer called as of that cut, so no window sees a later session.
+    A window without enough verified sessions is reported, never padded: verified risk starts 2026-07-27.
+    `out` is filled window by window, so a caller that stops waiting keeps the windows already loaded.
+    """
+    out = {} if out is None else out
+    for window_id, train_end in train_ends.items():
+        try:
+            cut = latest_hmm_input_date(train_end)
+            env = load_hmm_market_env(cut)
+            out[str(window_id)] = {"env": env, "hmm_input_date": cut, "history_days": len(env["history"])}
+        except Exception as exc:  # noqa: BLE001 - per-window HMM is record-only; dispatch must not fail on it.
+            out[str(window_id)] = {"status": "not_trained", "reason": f"{type(exc).__name__}:{str(exc)[:200]}",
+                                   "history_days": 0}
+    return out

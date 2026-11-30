@@ -3043,19 +3043,34 @@ def train_wf_hmm_window(payload: dict) -> dict:
     """Train HMM on historical window and save snapshot to walk_forward/w{id}/."""
     _setup_env()
     from app.regime import RegimeDetector, build_market_feature_matrix
+    from app.hmm_input_contract import CONTRACT_HASH, validate_environment
     try:
         window_id = payload["window_id"]
         train_end = payload["train_end"]
         market_env = payload["market_env"]
+        # KD-03: the env is cut at the window's last qualified session; anything later is lookahead.
+        input_date = str(market_env.get("requested_run_date") or "")
+        if input_date and input_date > train_end:
+            return {"error": f"HMM_WINDOW_LOOKAHEAD:{input_date}>{train_end}", "window_id": window_id}
+        # A broken contract (version, checksum, missing field) is an error, never "too little history":
+        # build_market_feature_matrix swallows these and would report them as got 0.
+        try:
+            validate_environment(market_env)
+        except (ValueError, KeyError, TypeError) as exc:
+            return {"error": f"HMM_INPUT_INVALID:{type(exc).__name__}:{exc}", "window_id": window_id}
 
         feat_mat = build_market_feature_matrix(market_env)
         if feat_mat is None or len(feat_mat) < 30:
             return {
-                "error": f"insufficient history: got {len(feat_mat) if feat_mat is not None else 0}, need >=30",
+                "status": "not_trained",
+                "reason": f"insufficient_pit_history:got {len(feat_mat) if feat_mat is not None else 0}, need >=30",
+                "history_days": len(feat_mat) if feat_mat is not None else 0,
+                "hmm_input_date": input_date or None,
                 "window_id": window_id,
             }
 
-        detector = RegimeDetector().fit(feat_mat)
+        detector = RegimeDetector().fit(feat_mat, input_contract=CONTRACT_HASH,
+                                        training_input_checksum=market_env["hmm_input_checksum"])
         if not detector._trained:
             return {"error": "HMM fit did not converge", "window_id": window_id}
 
@@ -3065,6 +3080,7 @@ def train_wf_hmm_window(payload: dict) -> dict:
             extra_metadata={
                 "window_id": window_id,
                 "train_end": train_end,
+                "hmm_input_date": input_date,
                 "history_days": len(feat_mat),
             },
         )
@@ -3073,6 +3089,7 @@ def train_wf_hmm_window(payload: dict) -> dict:
             "gcs_prefix": gcs_prefix,
             "n_components": detector.n_components,
             "history_days": len(feat_mat),
+            "hmm_input_date": input_date,
             "saved": saved,
         }
     except Exception as e:
@@ -3331,7 +3348,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
 
     payload:
         windows: list of {window_id, train_start, train_end, test_start, test_end}
-        market_env: dict (full history; each window filters locally)
+        hmm_windows: {window_id: {"env": HMM contract env cut at train_end} | {"status": "not_trained", ...}}
         batch_count: int - number of prep batches.
         models: list[str]
         concurrent_windows: int (default 2)
@@ -3350,7 +3367,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
 
     t0 = time.time()
     windows = payload["windows"]
-    market_env = payload["market_env"]
+    hmm_windows = payload.get("hmm_windows") or {}
     batch_count = payload.get("batch_count", 5)
     profile_schema = payload.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
     from app.formal_feature_contract import semantic_for_profile, FEATURE131_SEMANTIC, prep_feature_names, predeclared_full_release
@@ -3573,14 +3590,6 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         window for window in windows if int(window["window_id"]) not in reused_windows
     ]
 
-    def _filter_env(end_str: str) -> dict:
-        hist = market_env.get("history", {})
-        filtered = {d: v for d, v in hist.items() if d <= end_str}
-        if not filtered:
-            return market_env
-        latest_date = max(filtered.keys())
-        return {"history": filtered, **filtered[latest_date]}
-
     market_state: dict = {}
 
     async def _market_blocks() -> dict:
@@ -3665,14 +3674,18 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             print(f"[WF-Orchestrator] w{wid} FS crashed: {e}")
             result["fs_result"] = {"error": str(e)}
 
-        # Step 1: HMM
+        # Step 1: HMM (record-only). KD-03: the controller cuts one contract env per window.
         try:
-            hmm_payload = {
-                "window_id": wid,
-                "train_end": window["train_end"],
-                "market_env": _filter_env(window["train_end"]),
-            }
-            result["hmm_result"] = await train_wf_hmm_window.remote.aio(hmm_payload)
+            hmm_window = hmm_windows.get(str(wid)) or {
+                "status": "not_trained", "reason": "hmm_window_env_missing", "history_days": 0}
+            if "env" not in hmm_window:
+                result["hmm_result"] = {**hmm_window, "window_id": wid}
+            else:
+                result["hmm_result"] = await train_wf_hmm_window.remote.aio({
+                    "window_id": wid,
+                    "train_end": window["train_end"],
+                    "market_env": hmm_window["env"],
+                })
         except Exception as e:
             print(f"[WF-Orchestrator] w{wid} HMM crashed: {e}")
             result["hmm_result"] = {"error": str(e)}

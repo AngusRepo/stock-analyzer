@@ -530,6 +530,31 @@ async function deleteRejectedLabels(db: D1Database, priceDate: string, stockIds:
   await executeStatementBatches(db, statements)
 }
 
+/**
+ * Signal/entry/exit sessions; binds start, end, outcome-as-of, limit. session_date is the
+ * table's PRIMARY KEY, so the former `SELECT DISTINCT` CTE was a no-op that hid the index:
+ * prod 2026-11-30: 1.84M rows read per call vs 6.5K for the same 361 rows.
+ */
+export function priceHorizonSessionsSql(exitOffset: number): string {
+  if (!Number.isSafeInteger(exitOffset) || exitOffset < 0) throw new Error('price_horizon_exit_offset_invalid')
+  return `
+      WITH horizons AS (
+        SELECT s.session_date AS signal_date,
+               (SELECT e.session_date FROM finlab_source_sessions_v1 e
+                 WHERE e.session_date > s.session_date ORDER BY e.session_date LIMIT 1) AS entry_date,
+               (SELECT x.session_date FROM finlab_source_sessions_v1 x
+                 WHERE x.session_date > s.session_date ORDER BY x.session_date LIMIT 1 OFFSET ${exitOffset}) AS exit_date
+          FROM finlab_source_sessions_v1 s
+         WHERE s.session_date >= ? AND s.session_date <= ?
+      )
+      SELECT signal_date, entry_date, exit_date
+        FROM horizons
+       WHERE entry_date IS NOT NULL AND exit_date IS NOT NULL AND exit_date <= ?
+       ORDER BY signal_date DESC
+       LIMIT ?
+    `
+}
+
 export async function materializePriceHorizonLabels(
   env: Bindings,
   options: {
@@ -587,22 +612,7 @@ export async function materializePriceHorizonLabels(
       maxSignalDates,
     )
 
-    const { results: horizonRows } = await marketDb.prepare(`
-      WITH source_sessions AS (SELECT DISTINCT session_date FROM finlab_source_sessions_v1), horizons AS (
-        SELECT s.session_date AS signal_date,
-               (SELECT e.session_date FROM source_sessions e
-                 WHERE e.session_date > s.session_date ORDER BY e.session_date LIMIT 1) AS entry_date,
-               (SELECT x.session_date FROM source_sessions x
-                 WHERE x.session_date > s.session_date ORDER BY x.session_date LIMIT 1 OFFSET 4) AS exit_date
-          FROM source_sessions s
-         WHERE s.session_date >= ? AND s.session_date <= ?
-      )
-      SELECT signal_date, entry_date, exit_date
-        FROM horizons
-       WHERE entry_date IS NOT NULL AND exit_date IS NOT NULL AND exit_date <= ?
-       ORDER BY signal_date DESC
-       LIMIT ?
-    `).bind(startDate, endDate, outcomeAsOfDate, maxSignalDates).all<{
+    const { results: horizonRows } = await marketDb.prepare(priceHorizonSessionsSql(4)).bind(startDate, endDate, outcomeAsOfDate, maxSignalDates).all<{
       signal_date: string
       entry_date: string
       exit_date: string
@@ -856,22 +866,7 @@ export async function materializeStrategyMultiHorizonPriceLabels(
 
   for (const horizonDays of STRATEGY_EVIDENCE_HORIZON_DAYS) {
     const exitOffset = horizonDays - 1
-    const horizonResult = await marketDb.prepare(`
-      WITH source_sessions AS (SELECT DISTINCT session_date FROM finlab_source_sessions_v1), horizons AS (
-        SELECT s.session_date AS signal_date,
-               (SELECT e.session_date FROM source_sessions e
-                 WHERE e.session_date > s.session_date ORDER BY e.session_date LIMIT 1) AS entry_date,
-               (SELECT x.session_date FROM source_sessions x
-                 WHERE x.session_date > s.session_date ORDER BY x.session_date LIMIT 1 OFFSET ${exitOffset}) AS exit_date
-          FROM source_sessions s
-         WHERE s.session_date >= ? AND s.session_date <= ?
-      )
-      SELECT signal_date, entry_date, exit_date
-        FROM horizons
-       WHERE entry_date IS NOT NULL AND exit_date IS NOT NULL AND exit_date <= ?
-       ORDER BY signal_date DESC
-       LIMIT ?
-    `).bind(startDate, endDate, outcomeAsOfDate, maxSignalDates).all<PriceHorizonRow>()
+    const horizonResult = await marketDb.prepare(priceHorizonSessionsSql(exitOffset)).bind(startDate, endDate, outcomeAsOfDate, maxSignalDates).all<PriceHorizonRow>()
     const horizons = (horizonResult.results ?? []).filter((row) => candidateSignalDates.has(row.signal_date))
     eligibleSignalDates += horizons.length
     const statusResult = horizons.length

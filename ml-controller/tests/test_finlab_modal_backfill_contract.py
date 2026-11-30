@@ -113,3 +113,33 @@ def test_finlab_modal_no_write_and_partial_failure_contracts() -> None:
     assert 'backfill_ready = str(result.get("backfill_status")' in modal_app
     assert "and backfill_ready and not macro_error" in modal_app
     assert 'return 0 if manifest.get("backfill_status") == "ready" else 2' in tool
+
+
+def test_m6_taxonomy_refresh_skips_the_daily_post_writebacks() -> None:
+    """M6: post_writebacks=false skips the macro-context and external-evidence writebacks; the default keeps them."""
+    modal_app = (ROOT / "ml-service" / "modal_app.py").read_text(encoding="utf-8")
+    start = modal_app.index('payload.get("post_writebacks", True) is False', modal_app.index("def finlab_v4_backfill"))
+    end = modal_app.index('result["continue_evening_chain"]', start)
+    block = modal_app[start:end]
+    skip_end = block.index("elif payload.get(\"write_d1\", True):")
+    skipped = block[:skip_end]
+    assert '"reason": "post_writebacks_false"' in skipped
+    assert "_write_finlab_macro_context_to_d1" not in skipped
+    assert "_write_external_evidence_to_d1" not in skipped
+    assert "_write_finlab_macro_context_to_d1()" in block[skip_end:]
+
+
+def test_m6_controller_forwards_post_writebacks_to_modal(monkeypatch) -> None:
+    from routers.finlab import FinLabBackfillRunRequest, build_finlab_backfill_modal_payload
+
+    for name in ("STOCKVISION_WORKER_URL", "STOCKVISION_AUTH_TOKEN", "CF_D1_MARKET_DB_ID", "CF_D1_CORE_DB_ID", "MULTI_D1_ACTIVE_DOMAINS"):
+        monkeypatch.delenv(name, raising=False)
+    taxonomy = build_finlab_backfill_modal_payload(FinLabBackfillRunRequest(
+        run_id="finlab-v4-taxonomy-weekly-20261206-1", lanes="security_master,taxonomy_expansion",
+        canonical_datasets="finlab_taxonomy_tags", callback_task="finlab-taxonomy-refresh", post_writebacks=False))
+    assert taxonomy["post_writebacks"] is False
+    assert taxonomy["callback_task"] == "finlab-taxonomy-refresh"
+    assert taxonomy["canonical_datasets"] == "finlab_taxonomy_tags"
+    assert "canonical_limit_per_dataset" not in taxonomy
+    daily = build_finlab_backfill_modal_payload(FinLabBackfillRunRequest(run_id="finlab-v4-daily-20261206-1"))
+    assert daily["post_writebacks"] is True

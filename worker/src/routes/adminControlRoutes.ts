@@ -1246,6 +1246,12 @@ async function handleSchedulerCallback(c: any) {
     }
   }
 
+  if (body.task === 'finlab-taxonomy-refresh' && body.status === 'success') {
+    // M6: the refreshed owner reaches stocks.sector before the run is logged as done.
+    const { completeFinLabTaxonomyRefresh } = await import('../lib/finlabTaxonomy')
+    Object.assign(body, await completeFinLabTaxonomyRefresh(c.env, String(body.summary ?? '')))
+  }
+
   const logAcceptedCallbackTask = () => logSchedulerResult(c.env.KV, String(body.task), {
     supersedePrevious: acceptedPipelineL3Seal,
     status: body.status,

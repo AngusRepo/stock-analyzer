@@ -5128,7 +5128,11 @@ def finlab_v4_backfill(payload: dict) -> dict:
             if isinstance(parsed, dict):
                 result.update(parsed)
                 break
-        if payload.get("write_d1", True):
+        if payload.get("write_d1", True) and payload.get("post_writebacks", True) is False:
+            # M6: a taxonomy-only refresh owns neither the daily macro context nor that day's evidence.
+            result["macro_context_writeback"] = {"status": "skipped", "reason": "post_writebacks_false"}
+            result["external_evidence_writeback"] = {"status": "skipped", "reason": "post_writebacks_false"}
+        elif payload.get("write_d1", True):
             try:
                 result["macro_context_writeback"] = _write_finlab_macro_context_to_d1()
             except Exception as exc:

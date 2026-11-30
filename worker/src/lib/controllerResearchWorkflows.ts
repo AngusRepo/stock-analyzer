@@ -1286,16 +1286,7 @@ export async function runFinLabV4Backfill(
   requireController(env)
 
   const jsonBody = buildFinLabBackfillRequestBody(env, runDate, force, options)
-  const retryDelaysMs = options.platformRetryDelaysMs ?? FINLAB_DISPATCH_PLATFORM_RETRY_DELAYS_MS
-  let resp: Response
-  let text: string
-  for (let attempt = 0; ; attempt++) {
-    resp = await controllerFetch(env, '/finlab/backfill/run', { method: 'POST', jsonBody, timeoutMs: 60_000 })
-    text = await resp.text().catch(() => '')
-    const delayMs = retryDelaysMs[attempt]
-    if (resp.ok || delayMs === undefined || !isCloudRunPlatformError(resp.status, text)) break
-    await new Promise((resolve) => setTimeout(resolve, delayMs))
-  }
+  const { resp, text } = await postFinLabRun(env, jsonBody, options.platformRetryDelaysMs)
   // An exhausted "no available instance" proves no spawn, even inside an HTML page: it stays a plain failure.
   if (!resp.ok && !isCloudRunPlatformError(resp.status, text) && isFinLabDispatchOutcomeUnknown(resp.status, text)) {
     return `triggered finlab-v4-backfill dispatch_unconfirmed run_id=${jsonBody.run_id} function_call_id=unknown `
@@ -1311,6 +1302,61 @@ export async function runFinLabV4Backfill(
   const functionCallId = String(result.function_call_id ?? result.execution_id ?? 'unknown')
   const dispatchAttempt = Number(result.dispatch_attempt ?? options.dispatchAttempt ?? 1)
   return `triggered finlab-v4-backfill run_id=${runId} function_call_id=${functionCallId} dispatch_attempt=${dispatchAttempt} callback expected`
+}
+
+async function postFinLabRun(env: Bindings, jsonBody: Record<string, unknown>, platformRetryDelaysMs?: number[]) {
+  const retryDelaysMs = platformRetryDelaysMs ?? FINLAB_DISPATCH_PLATFORM_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt++) {
+    const resp = await controllerFetch(env, '/finlab/backfill/run', { method: 'POST', jsonBody, timeoutMs: 60_000 })
+    const text = await resp.text().catch(() => '')
+    const delayMs = retryDelaysMs[attempt]
+    if (resp.ok || delayMs === undefined || !isCloudRunPlatformError(resp.status, text)) return { resp, text }
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+  }
+}
+
+// M6: the FinLab industry owner (finlab_taxonomy_tags) has no daily lane, so this weekly run refreshes it
+// alone. Lanes and datasets are fixed here, not read from the archive env: the remote tool's default
+// dataset list includes `stocks`, which has its own staged allowlist apply. No limit_per_dataset, so the
+// taxonomy write is a full snapshot under the Q02 prune guard. Its own callback task keeps it off the
+// daily FinLab head, fence and completion outbox; the callback projects the owner onto stocks.sector.
+export const FINLAB_TAXONOMY_REFRESH_TASK = 'finlab-taxonomy-refresh'
+
+export function buildFinLabTaxonomyRefreshRequestBody(env: Bindings, runDate: string): Record<string, unknown> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) throw new Error('FinLab taxonomy refresh requires YYYY-MM-DD runDate')
+  const runId = `finlab-v4-taxonomy-weekly-${runDate.replace(/-/g, '')}-${Date.now()}`
+  return {
+    years: finLabBackfillYears(env),
+    run_id: runId,
+    run_date: runDate,
+    write_d1: true,
+    apply_canonical_d1: true,
+    lanes: 'security_master,taxonomy_expansion',
+    canonical_datasets: 'finlab_taxonomy_tags',
+    gcs_bucket: optionalString((env as any).FINLAB_BACKFILL_GCS_BUCKET),
+    gcs_prefix: optionalString((env as any).FINLAB_BACKFILL_GCS_PREFIX) ?? 'finlab/v4/backfill',
+    callback_task: FINLAB_TAXONOMY_REFRESH_TASK,
+    trigger_source: 'worker_scheduler',
+    trigger_id: runId,
+    // The macro-context and external-evidence writebacks belong to the daily refresh; on a Sunday
+    // run_date they would write a non-trading day's evidence.
+    post_writebacks: false,
+  }
+}
+
+export async function runFinLabTaxonomyRefresh(env: Bindings, runDate: string): Promise<string> {
+  if (!finLabBackfillModalTriggerEnabled(env)) {
+    throw new Error('FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab taxonomy refresh is blocked')
+  }
+  requireController(env)
+  const jsonBody = buildFinLabTaxonomyRefreshRequestBody(env, runDate)
+  const { resp, text } = await postFinLabRun(env, jsonBody)
+  // No watchdog resends this run, so an unconfirmed dispatch is a plain failure for the operator to read.
+  if (!resp.ok) return `failed (${resp.status}): ${text.slice(0, 200)} run_id=${jsonBody.run_id}`
+  const result = text ? JSON.parse(text) as Record<string, any> : {}
+  if (result.status === 'failed' || result.status === 'error') return `failed: ${result.error ?? result.status}`
+  const functionCallId = String(result.function_call_id ?? result.execution_id ?? 'unknown')
+  return `triggered ${FINLAB_TAXONOMY_REFRESH_TASK} run_id=${String(result.run_id ?? jsonBody.run_id)} function_call_id=${functionCallId} callback expected`
 }
 
 export interface ExternalEvidenceMaterializeResult {

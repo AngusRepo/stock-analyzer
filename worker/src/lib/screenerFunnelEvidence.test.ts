@@ -519,3 +519,53 @@ function assert(condition: unknown, message: string): void {
   assert((summary?.evidence.layer15_ml_slate_queue as any)?.downstream_stage === 'layer2_timesfm_enrichment', 'L1.5 slate queue should expose the downstream L2 owner')
   assert((summary?.evidence.layer2_queue_seed as any)?.worker_seed_only === true, 'worker seed should stay visible as queue seed evidence')
 }
+
+// REC-TEACHER-LEGACY8: the L1.5 teacher roster is the same run's L3 roster, never the legacy eight.
+{
+  const seed = {
+    symbol: '1808',
+    stage: 'l1_candidate_seed_after_overlay',
+    decision: 'pass',
+    reason_code: 'l15_ple_router_selected_by_strategy_portfolio_evidence',
+    rank: 1,
+    score_after: 80,
+    evidence: JSON.stringify({
+      strategy_router_version: 'l15-router-v2',
+      candidate_route_score: 0.8,
+      runtime_teacher_evidence: { ExtraTrees: 0.638, GNN: 0.633, LightGBM: 0.446, TabM: 0.556 },
+      runtime_teacher_evidence_source: 'historical_verified_cache',
+    }),
+  }
+  const r33 = summarizeScreenerFunnelRows([seed, {
+    symbol: '1808',
+    stage: 'layer3_formal_ml_gate',
+    decision: 'pass',
+    reason_code: 'formal_family_evidence_pass',
+    rank: 1,
+    score_after: 0.7,
+    evidence: JSON.stringify({
+      schema_version: 'layer3_r33_coverage_audit_v1',
+      active_model_contract: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'],
+      contributing_models: ['LightGBM', 'ExtraTrees', 'TabM', 'GNN'],
+    }),
+  }]).get('1808')?.evidence as any
+  const router = r33?.layer15_multi_strategy_router
+  assert(router?.expected_teacher_models.join(',') === 'LightGBM,ExtraTrees,TabM,GNN', 'R33 date must list the published R33 roster as teachers')
+  assert(router?.expected_teacher_count === 4, 'R33 teacher count must follow the roster')
+  assert(!router?.expected_teacher_models.includes('DLinear') && !router?.expected_teacher_models.includes('XGBoost'), 'retired DLinear/XGBoost must not be listed on an R33 date')
+  assert(router?.expected_teacher_models.join(',') === r33?.layer3_8ml_formal?.expected_models.join(','), 'L1.5 teacher roster and L3 roster share one owner')
+  assert(router?.teacher_label_count === 4, 'all four R33 teacher labels are counted')
+
+  const timexer = summarizeScreenerFunnelRows([seed, {
+    symbol: '1808',
+    stage: 'layer3_formal_ml_gate',
+    decision: 'pass',
+    reason_code: 'formal_family_evidence_pass',
+    evidence: JSON.stringify({ ensemble_v2: { model_order: ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'iTransformer'] } }),
+  }]).get('1808')?.evidence as any
+  assert(timexer?.layer15_multi_strategy_router?.expected_teacher_models.join(',') === 'LightGBM,XGBoost,ExtraTrees,TabM,GNN,TimeXer,PatchTST,iTransformer', 'TimeXer date must list TimeXer, not DLinear')
+
+  const noL3 = summarizeScreenerFunnelRows([seed]).get('1808')?.evidence as any
+  assert(Array.isArray(noL3?.layer15_multi_strategy_router?.expected_teacher_models) && noL3.layer15_multi_strategy_router.expected_teacher_models.length === 0, 'without an L3 step the teacher roster is unknown, not legacy 8')
+  assert(noL3?.layer15_multi_strategy_router?.expected_teacher_count === null, 'unknown roster must not claim a teacher count')
+}

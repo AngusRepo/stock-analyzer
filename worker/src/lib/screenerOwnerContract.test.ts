@@ -159,6 +159,11 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(marketScreener.includes("legacy_alias_stage: 'final_selection'"), 'screener must mark final_selection as a legacy alias, not the semantic post-ML final')
   assert(marketScreener.includes('SCREENER_FUNNEL_MAX_ITEMS = 5000'), 'screener funnel audit cap must keep strategy/final stages, not truncate at universe+scoring')
   assert(marketScreener.includes('SCREENER_FUNNEL_PIPELINE_SEED_STAGES'), 'screener funnel persistence must prioritize pipeline seed stages before large audit evidence')
+  assert(marketScreener.includes("SCREENER_FUNNEL_UNCAPPED_STAGES = new Set(['universe'])"), 'FUNNEL-BACKFILL-16191: only the universe stage may bypass the screener funnel soft cap')
+  assert(
+    marketScreener.includes('SCREENER_FUNNEL_MAX_ITEMS - pipelineSeed.length - auditCritical.length - uncapped.length'),
+    'uncapped universe rows must still count against the non-critical budget so large-evidence stages keep their allowance',
+  )
   assert(
     marketScreener.includes("const initialStatus = input.status === 'success' ? 'error' : input.status"),
     'screener funnel persistence must use a non-success FK anchor until required item evidence is persisted',

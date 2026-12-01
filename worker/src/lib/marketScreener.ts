@@ -125,6 +125,10 @@ const SCREENER_FUNNEL_AUDIT_CRITICAL_STAGES = new Set([
   'pit_residual_momentum_shadow_base',
   'pit_residual_momentum_shadow',
 ])
+// FUNNEL-BACKFILL-16191 (1b): L0/L0.5 universe rows (~2k/day, small evidence) are exempt from the
+// soft cap. They still count against the non-critical budget, so every other stage keeps exactly
+// the allowance it had while universe was truncated (large-evidence stages stay capped).
+const SCREENER_FUNNEL_UNCAPPED_STAGES = new Set(['universe'])
 
 function isEtfHardGateSymbol(symbol: string, info?: { market?: string }): boolean {
   const market = String(info?.market ?? '').trim().toUpperCase()
@@ -1031,15 +1035,23 @@ export function selectScreenerFunnelItemsForPersistence(items: ScreenerFunnelIte
         !SCREENER_FUNNEL_PIPELINE_SEED_STAGES.has(item.stage) &&
         SCREENER_FUNNEL_AUDIT_CRITICAL_STAGES.has(item.stage)
       )
+      const uncapped = items.filter((item) =>
+        !SCREENER_FUNNEL_PIPELINE_SEED_STAGES.has(item.stage) &&
+        !SCREENER_FUNNEL_AUDIT_CRITICAL_STAGES.has(item.stage) &&
+        SCREENER_FUNNEL_UNCAPPED_STAGES.has(item.stage)
+      )
       const nonCritical = items.filter((item) =>
         !SCREENER_FUNNEL_PIPELINE_SEED_STAGES.has(item.stage) &&
-        !SCREENER_FUNNEL_AUDIT_CRITICAL_STAGES.has(item.stage)
+        !SCREENER_FUNNEL_AUDIT_CRITICAL_STAGES.has(item.stage) &&
+        !SCREENER_FUNNEL_UNCAPPED_STAGES.has(item.stage)
       )
+      const nonCriticalBudget = SCREENER_FUNNEL_MAX_ITEMS - pipelineSeed.length - auditCritical.length - uncapped.length
       const persistedItems = [
         ...pipelineSeed,
         ...auditCritical,
-        ...nonCritical.slice(0, Math.max(0, SCREENER_FUNNEL_MAX_ITEMS - pipelineSeed.length - auditCritical.length)),
-      ] // The soft cap must never discard required seed or native PIT evidence.
+        ...uncapped,
+        ...nonCritical.slice(0, Math.max(0, nonCriticalBudget)),
+      ] // The soft cap must never discard required seed, native PIT evidence or the universe block.
       return persistedItems
 }
 

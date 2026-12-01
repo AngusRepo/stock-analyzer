@@ -26,7 +26,8 @@ type Row = { state: string; receipt_json: string }
  * the Worker sends append_history:false). A Worker abort at the 120 s fetch limit while the controller still
  * returned 200 (11/16) otherwise left an UNCERTAIN receipt that blocked every later claim of the date.
  * The list also releases RUNNING claims left by earlier revisions, so add a task only if every revision that could
- * have left such a claim was idempotent, or reconcile those claims first. */
+ * have left such a claim was idempotent, or reconcile those claims first. linucb-reward-ledger no longer runs (LinUCB
+ * retired 12/1) and stays listed only so a claim an earlier revision left is still released. */
 export const POST_VERIFY_RETRY_SAFE_TASKS: readonly string[] = ['price-horizon-projection', 'strategy-multi-horizon-outcomes',
   'strategy-evidence-current', 'strategy-evidence-metric-backfill', 'linucb-reward-ledger', 'model-ic-rolling']
 const PREFIX = 'post_verify_task_v1:'
@@ -42,8 +43,8 @@ export const POST_VERIFY_FRESH_RECEIPT_SECONDS = 900
 /** The ERROR receipt that closes a running claim whose stage lease expired (also used by the operator reconcile). */
 export async function closeExpiredPostVerifyReceipt(receiptJson: string): Promise<{ task: string; leaseOwner: string; receiptJson: string }> {
   const stale = JSON.parse(receiptJson) as Receipt
-  // An independent effect replays this ERROR without rerunning, so it must stay optional (its only critical task,
-  // linucb-reward-ledger, is retry-safe and runs again instead).
+  // An independent effect replays this ERROR without rerunning, so it must stay optional (every such task is
+  // non-critical since linucb-reward-ledger left the chain on 12/1).
   const closed: Receipt = { ...stale, result: { task: stale.task, status: 'error',
     summary: `post_verify_checkpoint_lease_expired_reclaimed:${stale.task}:lease_owner=${stale.leaseOwner}`,
     ...(stale.independentEffect === true ? { critical: false } : {}) } }

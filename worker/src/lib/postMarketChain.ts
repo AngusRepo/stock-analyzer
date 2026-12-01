@@ -4,7 +4,7 @@ import { inspectPostPipelineActionAuthority } from './postPipelineActionAuthorit
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { optionalLegacyDatabase } from './legacyDatabase'
-import { runAdaptiveUpdate, runLinUcbRewardLedgerRefresh } from './adaptiveEngine'
+import { runAdaptiveUpdate } from './adaptiveEngine'
 import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runObsidianDaily, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
 import { generateDailyReport } from './dailyReport'
 import { ensureMetaLearningResearchRegistry } from './metaLearningResearchTrack'
@@ -13,7 +13,7 @@ import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDeci
 import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
-import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
+import { LINUCB_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
 import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkflows'
 import {
@@ -198,12 +198,15 @@ export async function logChainedTask(
 }
 
 async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: string,
-  designDisabled = false): Promise<ChainedTask> {
+  designDisabled: false | 'r33_monthly_promotion' | 'linucb_retired' = false): Promise<ChainedTask> {
   await assertChainStageAuthority(ctx, `${task}:before_skipped_log`)
   // Same skip either way; a design-disabled step must not match the live-canonical attention summary.
-  const summary = designDisabled
+  const summary = designDisabled === 'r33_monthly_promotion'
     ? `${R33_MONTHLY_PROMOTION_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
       + ` (no serving pointer write); run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
+    : designDisabled === 'linucb_retired'
+    ? `${LINUCB_RETIRED_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
+      + `; run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
     : `skipped non-production-authoritative callback run_date=${ctx.runDate ?? 'unknown'}; ${task} is live-canonical only`
   await logSchedulerResult(env.KV, task, {
     status: 'skipped',
@@ -812,7 +815,7 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
  * chose C: retire; it would write ml:adaptive_params and may trip frozen_policy_identity), and so does
  * ga-shadow-daily (its active challenger fails every day on the 9/10 corporate gap). No later task reads their
  * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning. */
-export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear', 'linucb-reward-ledger',
+export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear',
   'daily-report', 'paper-active-postmarket', 'meta-learning-shadow']
 
 export async function runPostVerifyCallbackChain(
@@ -866,7 +869,7 @@ export async function runPostVerifyCallbackChain(
       // a later lease check. A timeout is not cancellation; a late original
       // return must remain available to the next canonical attempt.
       try {
-        const adaptiveTask=task==='linucb-reward-ledger'||task==='adapt'
+        const adaptiveTask=task==='adapt'
         if(adaptiveTask)enablePostVerifyAdaptiveEvidence(scoped,task)
         const raw=await fn(scoped,budget)
         const structured=raw&&typeof raw==='object'&&'summary' in raw&&'evidence' in raw?raw as {summary:string;evidence:Record<string,unknown>}:null
@@ -894,7 +897,7 @@ export async function runPostVerifyCallbackChain(
         if(task==='price-horizon-projection')return verifyPostVerifyLabelEvidencePointer(env,result.evidence as any)
         if(task==='strategy-multi-horizon-outcomes')return verifyPostVerifyLabelEvidence(env,result.evidence as any)
         if(['strategy-evidence-current','strategy-evidence-metric-backfill'].includes(task))return verifyPostVerifyMetricEvidence(env,result.evidence as any)
-        if(task==='linucb-reward-ledger'||task==='adapt')return verifyPostVerifyAdaptiveEvidence(env,task,String(ctx.runDate),result.evidence as any)
+        if(task==='adapt')return verifyPostVerifyAdaptiveEvidence(env,task,String(ctx.runDate),result.evidence as any)
         if(task==='model-ic-rolling'||task==='artifact-auto-promotion')return verifyPostVerifyControllerEvidence(env,result.evidence as any)
         return verifyPostVerifyOwnerEvidence(env,task,String(ctx.runDate),result)
       } })
@@ -994,7 +997,7 @@ export async function runPostVerifyCallbackChain(
   if (productionEligible) {
     results.push(await runTask('artifact-auto-promotion', env => runArtifactAutoPromotion(env), { critical: false }))
   } else {
-    results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', true))
+    results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'r33_monthly_promotion'))
   }
   results.push(await runTask('s12-replay-backfill', env => enqueueS12ReplayBackfillTask(env, ctx), {
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
@@ -1007,7 +1010,8 @@ export async function runPostVerifyCallbackChain(
       ? runTask(task, fn, options)
       : logSkippedHistoricalTask(env, ctx, task)
   results.push(await liveTask('paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache(env), { critical: false }))
-  results.push(await liveTask('linucb-reward-ledger', env => runLinUcbRewardLedgerRefresh(env, ctx.runDate)))
+  // LinUCB retired (Wei 12/1, option C): no ledger refresh; the skip receipt settles the stage in every scope.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired'))
   results.push(await liveTask('adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })))
   // No trading reader (flow-gap A §2.3): a failed report must not fail the post-verify chain.
   results.push(await liveTask('daily-report', env => generateDailyReport(env, ctx.runDate), { critical: false }))

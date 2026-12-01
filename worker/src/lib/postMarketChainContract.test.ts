@@ -244,14 +244,12 @@ assert(
   'post-verify chain must enqueue S12 replay after model IC and before current-date report tasks',
 )
 assert(
-  postMarketChain.indexOf("'paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache") <
-    postMarketChain.indexOf("'linucb-reward-ledger', env => runLinUcbRewardLedgerRefresh"),
-  'LinUCB reward ledger must run after rolling IC evidence refresh',
-)
-assert(
-  postMarketChain.indexOf("'linucb-reward-ledger', env => runLinUcbRewardLedgerRefresh") <
-    postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate"),
-  'adaptive params must run after LinUCB reward ledger is refreshed',
+  !postMarketChain.includes('runLinUcbRewardLedgerRefresh') &&
+    postMarketChain.indexOf("'paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache") <
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired')") &&
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired')") <
+    postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })"),
+  'LinUCB is retired (12/1): the chain records a skip receipt in its old slot and never refreshes the ledger',
 )
 assert(
   postMarketChain.indexOf("'obsidian-sync', env => runObsidianDaily") <

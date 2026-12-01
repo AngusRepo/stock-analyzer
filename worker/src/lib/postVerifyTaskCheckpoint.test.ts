@@ -18,7 +18,7 @@ import { classifySchedulerSummary } from './schedulerRunLogger'
 const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
   'strategy-evidence-metric-backfill','model-ic-rolling','artifact-auto-promotion','s12-replay-backfill',
-  'paper-intraday-cache-clear','linucb-reward-ledger','adapt','daily-report','paper-active-postmarket',
+  'paper-intraday-cache-clear','adapt','daily-report','paper-active-postmarket',
   'obsidian-sync','meta-learning-shadow','ga-shadow-daily','strategy-learning']
 
 function fixture() {
@@ -123,10 +123,10 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
   f.sqlite.close()
 })
 
-test('LIVE-AUTH-B: the post-close window runs only the five live-effect tasks; promotion, adapt and GA stay historical',async()=>{
+test('LIVE-AUTH-B: the post-close window runs only the four live-effect tasks; promotion, adapt and GA stay historical',async()=>{
   const scopes=[
     {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','obsidian-sync','ga-shadow-daily']},
-    {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','linucb-reward-ledger','adapt',
+    {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','adapt',
       'daily-report','paper-active-postmarket','obsidian-sync','meta-learning-shadow','ga-shadow-daily']},
   ]
   for(const scope of scopes){
@@ -151,6 +151,11 @@ test('LIVE-AUTH-B: the post-close window runs only the five live-effect tasks; p
     const chainLog=await f.env.KV.get(`scheduler:run:post-verify-chain:${date}`,'json')
     assert.match(chainLog.summary,/artifact-auto-promotion:disabled_by_design/)
     assert.match(chainLog.summary,/adapt:skipped/)
+    // LinUCB retired (Wei 12/1): never handed to a producer, settled by a design-disabled skip in every scope.
+    const linucb=await f.env.KV.get(`scheduler:run:linucb-reward-ledger:${date}`,'json')
+    assert.equal(linucb.status,'skipped')
+    assert.match(linucb.summary,/^disabled_by_design:linucb_retired; linucb-reward-ledger does not run/)
+    assert.match(chainLog.summary,/linucb-reward-ledger:disabled_by_design/)
     f.sqlite.close()
   }
 })

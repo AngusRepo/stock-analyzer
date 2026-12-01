@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
+import { LINUCB_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
+import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { schedulerSkipAttentionReason } from './schedulerStatus'
 import { finalizeStrategyLearningEvidenceV5 } from './strategyLearning'
 
@@ -17,6 +18,14 @@ test('a design-disabled skip is not an attention skip; a live-canonical replay s
   assert.match(String(schedulerSkipAttentionReason({ task: 'adapt', status: 'skipped',
     summary: 'skipped non-production-authoritative callback run_date=2026-11-17; adapt is live-canonical only' } as any)),
   /live-canonical task did not run/)
+})
+
+test('LinUCB retired (Wei 12/1): the ledger skip receipt is design-disabled, not an attention skip', () => {
+  const retired = `${LINUCB_RETIRED_DESIGN_DISABLED}; linucb-reward-ledger does not run in the post-close chain`
+    + '; run_date=2026-12-01 run_scope=live_canonical'
+  assert.equal(isDesignDisabledSummary(retired), true)
+  assert.equal(schedulerSkipAttentionReason({ task: 'linucb-reward-ledger', status: 'skipped', summary: retired } as any), null)
+  assert.match(String(schedulerSummaryZh('linucb-reward-ledger', retired)), /LinUCB 已退役/)
 })
 
 const cachedBeforePolicy = {

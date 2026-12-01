@@ -2,6 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import assert from 'node:assert/strict'
 
+// 2026-12-01 Wei 核准的策略實驗室 mock（audits/uiux-3pages-20261130/mock/src/strategy-lab.html）：
+// 兩個可見分頁、KPI 列、警示列、一張策略主表（正式在上、候選在下）＋右側明細。
+// 健康分流牆、三欄工作區、名詞 chip、路由樣本外診斷卡、Legacy V7 三段、Preview weight 已依 mock 移除；
+// 下面守的是同一組性質（分流規則、正式 lineage fail-closed、id:version 對齊、寫入要確認）。
+
 const root = process.cwd()
 const appPath = path.join(root, 'src', 'App.tsx')
 const routeModulesPath = path.join(root, 'src', 'lib', 'routeModules.ts')
@@ -18,117 +23,90 @@ const api = fs.readFileSync(apiPath, 'utf8')
 assert(routeModules.includes("strategyLab: () => import('@/pages/StrategyLearningPage')"), '/strategy-lab should load the focused learning page')
 assert(app.includes('const StrategyLabPage = lazy(loadStrategyLabPage)'), '/strategy-lab should remain lazy loaded')
 assert(page.includes('策略學習與報酬帳本'), 'Strategy Lab should expose the production learning and reward-ledger mission')
-assert(page.includes('StrategyHealthBoard'), 'Strategy Lab should expose an always-visible strategy health board')
-assert(page.includes('StrategyLineageInspector'), 'Strategy Lab should expose a production lineage inspector')
-assert(page.includes('ACTIVE_STRATEGY_HEALTH_SECTIONS') && page.includes('CANDIDATE_STRATEGY_HEALTH_SECTIONS') && page.includes('group.rows.length'), 'Health board must use lane-specific buckets and show each count')
-assert(page.includes('STRATEGY_LIFECYCLE_LANES') && page.includes("key: 'active'") && page.includes("key: 'candidate'"), 'Health board must split Active from Candidate before applying health buckets')
-const activeSections = page.slice(page.indexOf('const ACTIVE_STRATEGY_HEALTH_SECTIONS'), page.indexOf('const CANDIDATE_STRATEGY_HEALTH_SECTIONS'))
-const candidateSections = page.slice(page.indexOf('const CANDIDATE_STRATEGY_HEALTH_SECTIONS'), page.indexOf('const STRATEGY_HEALTH_SECTIONS_BY_LANE'))
-assert(activeSections.includes("key: 'performance_cooldown'") && activeSections.includes('連續兩次 OOS promoted primary-horizon 分數為負') && activeSections.includes('diversity sleeve') && !activeSections.includes("key: 'promotion_pending'"), 'Active cooldown must be owned by consecutive promoted primary-horizon evidence and never show promotion pending')
-assert(candidateSections.includes("key: 'promotion_pending'") && !candidateSections.includes("key: 'performance_cooldown'"), 'Only Candidate may expose promotion pending')
-assert(candidateSections.includes("key: 'prefilter_failed'") && page.includes("String(gate.activation_gate.status) === 'prefilter_failed'"), 'Candidate prefilter failure must have its own bucket instead of promotion pending')
-assert(candidateSections.includes("key: 'atomic_not_applicable'") && page.includes("String(gate.activation_gate.status) === 'not_applicable'"), 'Non-selection Candidate owners must have an explicit Atomic-not-applicable bucket')
-assert(page.includes('strategyLifecycleLane(row) === lane.key') && page.includes('xl:grid-cols-2'), 'Active and Candidate lanes must stay in visible left/right columns')
-assert(page.includes('沒有額外的 Shadow 策略 stage'), 'Candidate must be the evidence accumulation lifecycle state')
-assert(page.includes('rows={orderedRows}'), 'Health board must render every non-retired strategy without a hidden filter')
+
+// 分頁：可見的 tab，預設策略現況；研究驗證工作台整個移到第二個分頁（不是收合）。
+assert(page.includes('role="tablist"') && page.includes('role="tab"') && page.includes('aria-selected={tab === key}'), 'Page tabs must be visible, accessible tabs')
+assert(page.includes("useState<PageTab>('status')") && page.includes("['status', '策略現況']") && page.includes("['research', '研究驗證（參數搜尋・前視檢查）']"), 'Strategy status must be the default tab; research validation is the second tab')
+const researchPanel = page.slice(page.indexOf('id="strategy-lab-research"'), page.indexOf('id="strategy-lab-status"'))
+assert(researchPanel.includes("hidden={tab !== 'research'}") && researchPanel.includes('<ResearchValidationWorkbench />'), 'The research workbench must live only in the research tab')
+assert(page.split('<ResearchValidationWorkbench').length === 2, 'The research workbench must render exactly once')
+assert(!page.includes('<details'), 'No disclosure/collapse may hide strategy content')
+
+// KPI：不寫死策略數。
+assert(!page.includes('13 個正式策略'), 'The formal strategy count must come from data, not a hard-coded 13')
+assert(page.includes('{activeItems.length}') && page.includes("formalPolicy ? affecting.length : '—'") && page.includes('top3Share') && page.includes('candidateMature') && page.includes('repairItems.length'), 'KPI row must show formal count, pending-buy count and weight, top-3 share, candidates, and repair count from data')
+assert(page.includes('item.gate?.allocation_eligible === true && (item.weight ?? 0) > 0'), 'Pending-buy influence requires both the allocation gate and a positive formal weight')
+
+// 主表：正式在上、候選在下，不藏列。
+assert(page.includes("row.status !== 'retired'"), 'Retired strategies should stay outside the table')
+assert(page.includes('visibleRows.map((row) =>') && page.includes('groups.flatMap((group) => group.rows)'), 'Every non-retired strategy must appear in the table without a hidden filter')
 assert(!page.includes('StrategyViewFilter') && !page.includes('queueRows'), 'The old filtered queue must not hide strategy rows')
-assert(page.includes("row.status !== 'retired'"), 'Retired strategies should stay outside the workspace')
-assert(page.includes('rows={[selectedRow]}'), 'The evidence workspace must render one selected strategy instead of every card at once')
-assert(page.includes('xl:grid-cols-[minmax(0,10fr)_minmax(0,7fr)_minmax(0,3fr)]'), 'Desktop workspace, stage transition, and lineage inspector must use the requested 5:3.5:1.5 ratio')
-assert(page.includes('共用 hard gate 只管 Candidate 的資料可比性與成熟度') && page.includes('Active 不再用共用勝率或 MDD hard gate'), 'Stage transition must separate Candidate maturity gates from Active per-strategy cooldown evidence')
-assert(page.includes('primary-horizon OOS promoted calibration') && page.includes('連續兩個不同 knowledge cutoff 負分才降溫') && page.includes('連續兩個正分才恢復'), 'Active cooldown copy must describe the formal promoted-owner hysteresis')
-assert(!page.includes('v3 依每個策略自己的成熟報酬、成熟日期與 rolling date-return 分配 contribution'), 'Retired rolling date-return contribution copy must not return')
-assert(page.includes('sv-readable-card-content rounded-2xl') && page.includes('<h2 className="truncate text-[15px] font-bold text-slate-100">Stage transition</h2>'), 'Stage transition must use the homepage 15px bold title role and readable body typography')
-assert(page.includes('共用成熟度門檻') && page.includes('觀察指標（不判定通過／失敗）'), 'Hard gates and diagnostics must render as separate semantic groups')
-assert(page.includes('Active 權重輸入 · 非門檻') && page.includes('僅供診斷 · 非門檻'), 'Diagnostic values must state their non-gating role')
-assert(!page.includes("if (pass == null) return '待累積'") && !page.includes('不設共用 hard gate'), 'Diagnostic metrics must not inherit a pending gate label')
-assert(page.includes('不代表每天或每筆交易都不會出現負報酬'), 'LCB90 copy must describe an average-confidence statistic rather than impossible loss prevention')
-assert(page.includes('不是單一股票一天的漲跌幅'), 'MDD copy must distinguish the date-portfolio alpha curve from a single-stock daily limit move')
-assert(page.includes('Atomic V7 相對替換'), 'Candidate activation must expose the practical paired replacement gate')
-assert(page.indexOf('<StrategyStageTransitionCard') < page.indexOf('<StrategyLineageInspector'), 'Stage transition must sit between the strategy workspace and lineage inspector')
-assert(page.indexOf('formalPolicyWeight == null') > page.indexOf('missing.length ? missing'), 'Formal pending-buy contribution must follow the current gate result in the inspector')
-assert(page.includes('className="grid grid-cols-1 gap-px bg-slate-900"'), 'A single selected strategy must fill the complete ledger workspace')
-assert(page.includes('aria-pressed={selected}') && page.includes('focus-visible:ring-2'), 'Strategy selectors must expose selection state and keyboard focus')
-assert(!page.includes('正式策略健康分流詳情'), 'Strategy health routing must stay visible without a disclosure arrow')
-assert(!page.includes('xl:grid-cols-2 xl:items-start'), 'The old all-strategies two-column wall must not return')
-assert(page.includes('row.learning.today_matched'), 'strategy cards must expose daily matched count instead of forcing users to infer it from reward or policy fields')
-assert(page.includes('strategyLabApi.learning()'), 'The focused page should load the canonical reward ledger response')
-assert(page.includes('Promise.allSettled') && page.includes('strategyLabApi.specs()') && page.includes('strategyLabApi.evidenceProfiles()'), 'Strategy Lab must load all three production read models without making one failure erase the others')
-assert(page.includes('registryLearningRow'), 'Strategy Lab must keep registry rows visible when the reward-ledger endpoint is unavailable')
-assert(!page.includes("reason.includes('missing')"), 'Strategy health routing must not treat every metric name containing missing as a broken data pipeline')
+assert(page.includes("{ key: 'active' as const, label: '正式策略', rows: active }") && page.includes("{ key: 'candidate' as const, label: '候選策略', rows: candidate }"), 'Formal strategies sit above candidates')
+assert(page.includes('aria-selected={selected}') && page.includes('focus-visible:ring-2') && page.includes("event.key === 'Enter'"), 'Table rows must expose selection state and keyboard access')
+for (const label of ['正式・全額', '正式・降溫', '需修復']) assert(page.includes(`label: '${label}'`), 'Row state label must be translated: ' + label)
+assert(page.includes('<StatusText tone={state.tone}'), 'Row state must use shape + colour + text, not colour alone')
+
+// 單一口徑：勝率／Alpha／MDD 只用 rolling_*（gate.evidence 與 rolling 是同一窗，但不再並列兩份）。
+assert(page.includes('rolling_hit_rate') && page.includes('rolling_avg_return_pct') && page.includes('rolling_max_drawdown_pct'), 'Hit rate, alpha and MDD must use the rolling window')
+assert(!/evidence\.(hit_rate|avg_return_pct|max_drawdown_pct|date_return_lcb90)/.test(page), 'gate.evidence must not be shown as a second caliber next to rolling values')
+assert(!page.includes('learning.hit_rate') && !page.includes('learning.avg_return_pct') && !page.includes('learning.max_drawdown_pct'), 'Lifetime metrics must not be mixed into the rolling caliber')
+assert(page.includes('learning?.rolling_window?.sessions'), 'The rolling window length must come from the API, not a hard-coded 20')
+
+// 關卡點：門檻只取 API；沒門檻的診斷指標標「不適用」，不自訂門檻。
+assert(page.includes('const t = gate?.thresholds') && page.includes('診斷指標，沒有門檻'), 'Gate dots must use API thresholds and mark threshold-less diagnostics as not applicable')
+for (const label of ["'樣本'", "'成熟'", "'勝率'", "'Alpha LCB'", "'MDD'", "'Holm p'", "label: '相關性'"]) assert(page.includes(label), 'Gate dot missing: ' + label)
+
+// 分流規則（保留原本的健康判定）。
+assert(page.includes("String(gate.activation_gate.status) === 'prefilter_failed'") && page.includes("String(gate.activation_gate.status) === 'not_applicable'"), 'Candidate prefilter failure and non-selection owners keep their own buckets')
 assert(page.includes("row.learning.reward_state === 'no_matches'") && page.includes("row.learning.reward_state === 'reward_join_missing'"), 'No-match accumulation and true reward-join repair must remain distinct')
-assert(page.includes('gate.strategy_id') && page.includes('profile.strategy_id') && page.includes('strategy_version'), 'All joins must preserve exact id:version identity')
-assert(!page.includes('StrategyLifecycleSwimlane'), 'The focused page should not repeat lifecycle experiment navigation')
-assert(!page.includes('MetaLearningDecisionDesk'), 'The focused page should not repeat meta-learning experiment controls')
-assert(!page.includes('ModelUpgradeLaunchpad'), 'Model research controls belong in Model Pool, not the reward ledger page')
-assert(!page.includes('Pre-trade Spec + Dry-run'), 'Strategy Lab should not repeat pre-trade spec/dry-run UI')
-assert(page.includes('previewPolicy?.evidence.production_effect') && page.includes('不是 formal production policy'), 'Adaptive preview must be labeled diagnostic and must not impersonate formal policy')
-assert(page.includes('currentDecisionPending'), 'Strategy cards must distinguish a not-yet-produced day from a real 0/0/0 decision batch')
-assert(page.includes('latestBatchInvalid'), 'Strategy cards must distinguish a corrupt decision batch from real per-strategy PIT unavailability')
-assert(page.includes('不歸因為各策略 PIT 缺欄'), 'A batch parity failure must not be presented as identical PIT missing fields on every strategy')
-assert(page.includes('最新有效 decision date'), 'Pending current date must disclose the latest valid decision date')
-assert(page.includes('StrategyGateDetails'), 'Selected strategy must retain its own readiness thresholds and evidence')
-assert(page.includes('replacement_gate'), 'Strategy cards must consume canonical replacement evidence from the API')
-assert(page.includes('CandidateAtomicV7Dialog') && page.includes('<Dialog open={open}') && page.includes('原始替換評估'), 'Original replacement evidence must open in a modal')
-assert(page.includes('onClick={() => onSelect(key)}') && !page.includes("if (lane.key === 'candidate') onOpenAtomicV7(key)"), 'Clicking an upper Candidate card must only select the strategy')
-assert(page.includes('<StrategyStageTransitionCard') && page.includes("aria-label={isNavOwner ? '原始配對 NAV 替換指標'") && page.includes('查看原始 NAV') && page.includes('if (selectedRow) setAtomicV7StrategyKey'), 'The lower indicator opens candidate or incumbent original evidence')
-assert(page.includes('enabled: open && row != null && date != null') && page.includes("['strategy-nav-evidence', row?.id, row?.version, date]"), 'Read original evidence only for the open selected identity/date')
-assert(page.includes("sm:max-w-[96vw] xl:max-w-[1500px]") && page.includes("grid-rows-[auto_minmax(0,1fr)]") && page.includes("phase === 'prefilter'") && page.includes("phase === 'pair'") && page.includes("phase === 'cutover'"), 'Wide modal keeps original NAV and collapsible legacy phases in one scroll container')
-assert(page.includes('prefilter.strategy_id === row.id') && page.includes('prefilter.strategy_version === row.version') && page.includes('decision.candidate_strategy_id === row.id') && page.includes('decision.candidate_strategy_version === row.version'), 'Atomic modal must preserve exact Candidate id:version identity for prefilter and pair decisions')
-assert(page.includes('A. Candidate prefilter actual / target / pass') && page.includes('B. Candidate vs Active pair actual / target / pass') && page.includes('C. 最終 cutover firewall actual / target / pass'), 'Candidate modal must expose all V7 phases with actual, target, and pass')
-assert(page.includes('notEvaluatedPairMetrics') && page.includes("value: '未評估'") && page.includes('尚無判定') && page.includes('不等於未通過'), 'Unexecuted pair gates must still list every target and remain explicitly not evaluated')
-assert(page.includes('notEvaluatedCutoverMetrics') && page.includes('candidateCutoverEvaluated') && page.includes('不拿其他 Candidate 的 run-level portfolio actual 冒充'), 'Final cutover gates must remain Candidate-specific and fail closed when the run has no promotion identity for this Candidate')
-assert(page.includes('目前沒有此 Candidate 的 prefilter evidence') && page.includes('三道 target 仍完整保留'), 'Candidate modal must keep every prefilter target visible even when actual evidence is missing')
-assert(!page.includes('AtomicReplacementSummary') && !page.includes('共享 Portfolio Firewall') && !page.includes('Atomic V7 完整門檻總表（固定顯示）'), 'The standalone shared Portfolio block must be deleted')
-const healthBucket = page.slice(page.indexOf('function strategyHealthBucket'), page.indexOf('function strategyHealthLabel'))
+assert(!page.includes("reason.includes('missing')"), 'Health routing must not treat every metric name containing missing as a broken pipeline')
+const healthBucket = page.slice(page.indexOf('function strategyHealthBucket'), page.indexOf('/** 狀態一律'))
 assert(healthBucket.indexOf("strategyLifecycleLane(row) === 'active'") < healthBucket.indexOf("row.learning.reward_state === 'pending_maturity'"), 'Active formal contribution routing must run before generic evidence accumulation')
 assert(healthBucket.includes("ownerDecision?.performance_state === 'cooldown'") && healthBucket.includes("return 'performance_cooldown'"), 'Active performance cooldown must come from the persisted formal owner decision')
-assert(healthBucket.includes("return gate.missing_evidence.length > 0") && healthBucket.includes("? 'accumulating' : 'evidence_repair'"), 'Readiness deficits must not be mislabeled as performance cooldown')
+assert(healthBucket.includes('return gate.missing_evidence.length > 0') && healthBucket.includes("? 'accumulating' : 'evidence_repair'"), 'Readiness deficits must not be mislabeled as performance cooldown')
 assert(healthBucket.includes("return 'formal_policy_pending'") && !healthBucket.includes("if (formalWeight == null) return 'evidence_repair'"), 'A missing or zero formal weight after data gates pass must be policy-pending rather than data repair')
-assert(page.includes('gate?.allocation_eligible === true && formalPolicyWeight != null && formalPolicyWeight > 0'), 'Pending-buy health requires both the allocation gate and a positive formal weight')
-assert(page.includes('formal_policy_lineage') && page.includes('formalPolicyWeights') && page.includes("formalPolicy ? executionEligibleCount : '-'"), 'Formal lineage must own weight display and execution-eligible counts, failing closed when unavailable')
-assert(page.includes('const formalPolicy = strategyLanes?.formal.production_effect === true') && page.includes('const formalPolicy = lanes?.formal.production_effect === true'), 'Formal weights and inspector must require both production effect and formal lineage')
-assert(api.includes('owner_strategy_decisions') && api.includes('performance_reason') && page.includes('formalPolicy.base_policy_version === formalBasePolicyVersion') && page.includes('formalPolicy.base_policy_as_of_date === formalBasePolicyAsOfDate'), 'Cooldown reasons must come from the exact persisted formal owner policy lineage')
-assert(page.includes('formalOwnerDecisions[row.id]') && page.includes('正式 policy 降溫原因') && page.includes('為什麼被排入績效降溫') && page.includes('formalCooldownReasons.map'), 'Active cooldown cards and inspector must expose every persisted formal owner reason')
-assert(page.includes('為什麼正式 contribution 尚未大於 0') && page.includes('不代表 reward、PIT 或 decision 資料損壞') && !page.includes('formalCooldown || formalContributionZero'), 'Zero contribution must have a policy/firewall explanation and must not render the cooldown panel')
-assert(page.includes('production_firewall_allocation_gate_blocked_reason_not_archived') && page.includes('formalQuarantinedStrategyIds.includes(row.id)'), 'A quarantined Active without adaptive failure reasons must disclose the production firewall layer and archival limitation')
-assert(page.includes('不拿 preview 原因冒充正式降溫原因'), 'Formal cooldown reasons must fail closed on lineage mismatch')
-assert(page.includes('正式 contribution') && page.includes('Preview weight（診斷）'), 'Formal and preview weights must be visibly separate')
-assert(page.includes('activationGateStatusLabel') && page.includes("return 'not-evaluated'") && page.includes('activationGatePass'), 'Activation state must preserve proposed/rejected/accepted and expose no evaluation explicitly')
-const activationHelpers = page.slice(page.indexOf('function activationGateStatusLabel'), page.indexOf('function atomicV7InapplicabilityLabel'))
-assert(!activationHelpers.includes("status === 'pending'") && activationHelpers.includes("status === 'prefilter_failed'") && activationHelpers.includes("status === 'not_evaluated'"), 'Activation helpers must use explicit evidence/prefilter/evaluation states and reject generic pending')
+
+// 正式 lineage：production_effect＋封存 lineage 才顯示權重；原因只取正式 owner，不拿預覽代替。
+assert(page.includes('const formalPolicy = strategyLanes?.formal.production_effect === true') && page.includes('formal_policy_lineage'), 'Formal weights require production effect and formal lineage')
+assert(page.includes('formalPolicy.base_policy_version === formalBasePolicyVersion') && page.includes('formalPolicy.base_policy_as_of_date === formalBasePolicyAsOfDate'), 'Cooldown reasons must come from the exact persisted formal owner policy lineage')
+assert(page.includes('formalOwnerDecisions[row.id]') && page.includes('formalCooldownReasonCodes(formalRecommendation, formalQuarantined, ownerDecision)'), 'Cooldown reasons come from the persisted formal owner decision')
+assert(page.includes('production_firewall_allocation_gate_blocked_reason_not_archived') && page.includes('formalQuarantinedStrategyIds.includes(selected.row.id)'), 'A quarantined Active without adaptive reasons must disclose the production firewall layer')
+assert(page.includes('不拿預覽原因代替') && !page.includes('previewPolicyWeights') && !page.includes('Preview weight'), 'Preview weights are removed and never impersonate formal reasons')
+assert(page.includes("'為什麼還不能升級'") && page.includes("'為什麼降溫'") && page.includes("'為什麼是這個權重'"), 'Detail panel must answer why this weight / why cooldown / why not promoted')
+assert(page.includes('不是績效降溫，也不代表資料壞掉'), 'Zero formal weight must not be presented as cooldown or data damage')
+assert(page.includes('正式 policy 待下一輪封存') && page.includes('下一次盤後鏈完整成功才會換新'), 'Formal policy materialization lag must stay visible')
+assert(page.includes('const policyTitle') && page.includes('知識截止日'), 'Policy id and knowledge cutoff move into a tooltip')
+
+// 警示列：需修復策略＋原因＋原本的重算動作。
+assert(page.includes('repairItems.map((item) =>') && page.includes("alertAction(item.row.learning.reward_state === 'unavailable' ? 'decision log' : 'reward ledger')"), 'Repair alerts must name the strategy, the reason and the existing recompute action')
+assert(page.includes('不歸因為各策略 PIT 缺欄') && page.includes('最新有效決策日'), 'Decision batch invalid/pending states stay distinct from per-strategy PIT gaps')
+
+// NAV：只讀被選取的那一個 id:version／日期；其他列只用快取，不一次全打。
+assert(page.includes("queryKey: ['strategy-nav-evidence', selected?.row.id, selected?.row.version, snapshotDate]") && page.includes('enabled: selected != null && snapshotDate != null && navRequestedKey === selected.key'), 'Read original NAV evidence only for the row the user picked (auto-selected first row does not call the controller)')
+assert(page.includes("queryKey: ['strategy-nav-evidence', item.row.id, item.row.version, snapshotDate]") && page.includes('enabled: false'), 'Other table rows reuse cached NAV evidence without fetching')
+assert(page.includes('<StrategyNavEvidence') && page.includes('原始替換評估'), 'Full original NAV evidence remains reachable')
+
+// 趨勢圖：只畫 API 日序列；缺欄位時明說需要後端。
+assert(page.includes('learning.rolling_daily_series') && page.includes('需後端提供策略日序列'), 'Trend chart draws only the API series and says when the backend has not provided it')
+assert(api.includes('rolling_daily_series?: Array<{ date: string; date_return: number; samples: number; hits: number }>') && api.includes('rolling_window?: { sessions: number; start_date: string | null; end_date: string }'), 'API types expose the rolling series and window')
+
+// 已移除區塊不得回來。
+for (const removed of ['原 Shadow A', '原 Shadow B', 'STRATEGY_GLOSSARY', 'Candidate → Active', 'PHASE A', 'Atomic V7 相對替換', 'Legacy V7 門檻', 'StrategyHealthBoard', 'StrategyLineageInspector', 'Stage transition']) {
+  assert(!page.includes(removed), 'Removed block must not return: ' + removed)
+}
+assert(!page.includes('StrategyLifecycleSwimlane') && !page.includes('MetaLearningDecisionDesk') && !page.includes('ModelUpgradeLaunchpad') && !page.includes('Pre-trade Spec + Dry-run'), 'Unrelated experiment controls stay out of the page')
+
+// 資料載入：三個 read model 各自容錯，id:version 對齊。
+assert(page.includes('Promise.allSettled') && page.includes('strategyLabApi.learning()') && page.includes('strategyLabApi.specs()') && page.includes('strategyLabApi.evidenceProfiles()'), 'Strategy Lab must load all three read models without one failure erasing the others')
+assert(page.includes('registryLearningRow'), 'Registry rows stay visible when the reward-ledger endpoint is unavailable')
+assert(page.includes('gate.strategy_id') && page.includes('profile.strategy_id') && page.includes('strategy_version'), 'All joins must preserve exact id:version identity')
+
+// API 型別（不因頁面改版而退化）。
 const activationGateType = api.slice(api.indexOf('activation_gate:'), api.indexOf('missing_evidence:', api.indexOf('activation_gate:')))
 assert(!activationGateType.includes("| 'pending'") && activationGateType.includes("'evidence_pending'") && activationGateType.includes("'prefilter_failed'") && activationGateType.includes("'not_evaluated'"), 'Activation API union must not expose generic pending')
-assert(page.includes('Pair verdict：not-evaluated') && !page.includes("value: gate.activation_gate.status === 'accepted' ? 'accepted' : 'pending'"), 'Missing pairs and non-accepted decisions must not collapse into generic pending')
-assert(page.includes('full_portfolio_positive_cost_net_lcb95_hac') && page.includes('full_portfolio_absolute_cost_net_lcb95_hac') && !page.includes('full_portfolio_positive_cost_net_lcb)'), 'Full-portfolio paired and absolute cost-net gates must use the distinct V7 LCB95 HAC keys')
-assert(page.includes('Full portfolio MDD baseline / final') && page.includes('Full portfolio turnover baseline / final') && page.includes('Full portfolio return correlation'), 'Per-Candidate modal cutover phase must expose run-level risk actuals against targets')
-assert(page.includes('Holm-accepted replacement exists') && page.includes('Atomic one-in-one-out contract') && page.includes('Full portfolio all gates'), 'Per-Candidate modal cutover phase must expose statistical, atomic-cutover, and composite verdicts')
-assert(api.includes('candidate_prefilters') && page.includes('candidatePrefilters'), 'Atomic V7 must project and consume Candidate prefilter evidence')
-assert(page.includes('Candidate prefilter actual / target / pass') && page.includes('prefilter-failed') && page.includes('不會誤標成 pending pair 或 failed'), 'Candidate prefilter must expose explicit pass/fail/no-evidence states')
-assert(!page.includes('Active 正式 contribution 分配') && !page.includes('raw score = max(0, rolling date-return mean)'), 'The standalone Active contribution formula block must be deleted')
-assert(page.includes('正式 policy 待下一輪封存') && page.includes('current-business-date authoritative evening chain'), 'Strategy Lab must explain formal policy materialization lag and its evening-chain closure condition')
-assert(page.includes("!row.learning.evidence_available") && page.includes('成熟度未取得') && page.includes('0 dates · 0 samples · 無型態命中'), 'Candidate maturity must distinguish unavailable API evidence from a genuine zero-match strategy')
-assert(!page.includes('單一推薦資料流：'), 'The removed single recommendation-flow copy must not return')
-assert(page.includes("const evidenceReady = prefilter.evidence_status === 'ready'") && page.includes('prefilter.production_eligible === false') && page.includes('evidence-missing（持續累積）'), 'Missing Candidate prefilter evidence must remain pending/missing; only ready plus production_eligible=false may fail')
-assert(!page.includes("prefilter.production_eligible ? 'prefilter-pass' : 'prefilter-failed'"), 'Nullable Candidate eligibility must not collapse missing evidence into prefilter failure')
-assert(page.includes('Candidate observation dates') && page.includes('Candidate marginal-edge LCB90') && page.includes('Candidate absolute hit-return mean'), 'Candidate prefilter must render every actual against its versioned target')
-assert(api.includes("'not_applicable'") && api.includes('applicability_reason') && page.includes('atomicV7InapplicabilityLabel'), 'Atomic API and modal must distinguish owner-boundary not-applicable from missing evidence')
-assert(page.includes('Prefilter verdict：通過') && page.includes('未通過：{metric.label}') && page.includes('actual {metric.value}；target {metric.target}'), 'S8-style prefilter failures must expose a visible passed/failed count and each failed actual versus target')
-for (const field of [
-  'effective_paired_dates',
-  'paired_delta_hac_standard_error',
-  'paired_delta_lcb95_hac',
-  'paired_delta_one_sided_p_value',
-  'paired_delta_power_at_minimum_economic_delta',
-  'candidate_absolute_cost_net_lcb95_hac',
-  'holm_local_alpha',
-  'holm_adjusted_p_value',
-  'holm_rejected',
-]) {
-  assert(api.includes(field) && page.includes(field), 'Atomic V7 field must be typed and rendered: ' + field)
-}
-assert(page.includes('MDD Candidate / incumbent') && page.includes('Turnover Candidate / incumbent') && page.includes('Return correlation'), 'Pair inspector must render Candidate/incumbent risk comparisons')
-assert(page.includes('actual / target / pass') && page.includes('GateMetric key={metric.label}'), 'Atomic inspector must expose actual, target, and pass for run and pair metrics')
-assert(page.includes('materializeDecisionLog') && page.includes('refreshStrategyRewardLedger') && page.includes('refreshStrategyPolicyState'), 'Operational actions must survive the readability refactor')
+assert(api.includes('owner_strategy_decisions') && api.includes('performance_reason'), 'Formal owner decisions stay typed')
+
+// 寫入動作保留（行為不變，只改位置）。
+assert(page.includes('materializeDecisionLog') && page.includes('refreshStrategyRewardLedger') && page.includes('refreshStrategyPolicyState'), 'Operational actions must survive the layout change')
 
 console.log('strategyLabNewFlowContract: OK')

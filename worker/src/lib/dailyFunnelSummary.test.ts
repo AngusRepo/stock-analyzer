@@ -65,3 +65,35 @@ test('complete zero population is available', () => {
   Object.assign(f.signals, { recommendation_count: 0, hold_count: 0 })
   assert(build(f).every(l => l.availability === 'available'))
 })
+test('reason_counts carry each layer split only when it conserves the layer loss', () => {
+  const f = fixture()
+  Object.assign(f.run.metadata.strategyCandidatePool.layer1_telemetry, {
+    strategy_matrix_matched_candidate_count: 650, strategy_matrix_active_labeled_candidate_count: 627 })
+  Object.assign(f.signals, { buy_signal_count: 2, hold_count: 600, sell_count: 20, other_count: 5 })
+  const layers = build(f)
+  assert.deepEqual(layers[0].reason_counts, { restricted: 14, liquidity: 856, price: 263 })
+  // 806 L0 pass: 156 hit no strategy, 23 hit only non-production strategies = 179 observe only.
+  assert.deepEqual(layers[1].reason_counts, { no_strategy_hit: 156, non_production_strategy_only: 23 })
+  assert.deepEqual(layers[2].reason_counts, {})
+  assert.deepEqual(layers[3].reason_counts, {})
+  assert.deepEqual(layers[4].reason_counts, { HOLD: 600, SELL: 20, OTHER: 5 })
+})
+test('L1 falls back to a single observe-only reason when the matrix split does not reconcile', () => {
+  const f = fixture()
+  Object.assign(f.run.metadata.strategyCandidatePool.layer1_telemetry, {
+    strategy_matrix_matched_candidate_count: 650, strategy_matrix_active_labeled_candidate_count: 600 })
+  assert.deepEqual(build(f)[1].reason_counts, { l15_observe_only: 179 })
+})
+test('formal ML gate reasons come from same-run non-pass rows and must sum to the unqualified count', () => {
+  const f = fixture(); f.stages[3].pass_count = 620; f.stages[3].drop_count = 7
+  const rows = [
+    { stage: 'layer3_formal_ml_gate', decision: 'drop', reason_code: 'missing_features', symbol_count: 5 },
+    { stage: 'layer3_formal_ml_gate', decision: 'fail', reason_code: null as string | null, symbol_count: 2 },
+  ]
+  assert.deepEqual(buildDailyFunnelLayers(f.run, f.stages, f.signals, rows)[3].reason_counts, { missing_features: 5, unknown: 2 })
+  assert.equal(buildDailyFunnelLayers(f.run, f.stages, f.signals, rows.slice(0, 1))[3].reason_counts, null)
+})
+test('unavailable layers publish no reason split', () => {
+  const f = fixture(); f.run.status = 'running'
+  assert(build(f).every(l => l.reason_counts === null))
+})

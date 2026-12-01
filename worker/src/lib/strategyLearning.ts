@@ -432,6 +432,8 @@ export interface StrategyLearningSummary {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      /** Per-date series behind rolling_* (same window, same rows); read-only display input. */
+      rolling_daily_series?: StrategyRollingDailyPoint[]
       latest_decision_date: string | null
       latest_reward_date: string | null
       first_decision_date: string | null
@@ -442,10 +444,39 @@ export interface StrategyLearningSummary {
       status: 'learning' | 'pending_maturity' | 'no_matches' | 'reward_join_missing' | 'no_decisions' | 'unavailable'
     }
   }>
+  rolling_window?: { sessions: number; start_date: string | null; end_date: string }
   promotion_gate: StrategyPromotionGateRow[]
   replacement_gate: StrategyReplacementGateSummary
   policy_state_preview: StrategyAdaptivePolicyState
   decision_evidence_health?: StrategyDecisionEvidenceHealth
+}
+
+/** One mature reward date of a strategy: cost-net date-portfolio return and its sample counts. */
+export interface StrategyRollingDailyPoint {
+  date: string
+  date_return: number
+  samples: number
+  hits: number
+}
+
+/** Same rows and order the rolling_* metrics use; compounding date_return reproduces rolling MDD. */
+export function buildStrategyRollingDailySeries(rows: Array<{
+  date: string
+  date_return: unknown
+  samples: unknown
+  hits: unknown
+}>): StrategyRollingDailyPoint[] {
+  return rows
+    .map((row) => ({
+      date: String(row.date ?? ''),
+      date_return: finiteNumber(row.date_return),
+      samples: Number(row.samples ?? 0),
+      hits: Number(row.hits ?? 0),
+    }))
+    .filter((row): row is StrategyRollingDailyPoint => /^\d{4}-\d{2}-\d{2}$/.test(row.date)
+      && row.date_return != null && Number.isFinite(row.samples) && row.samples > 0)
+    .sort((left, right) => left.date.localeCompare(right.date))
+    .map((row) => ({ ...row, date_return: round6(row.date_return) as number }))
 }
 
 export interface StrategyDecisionEvidenceHealth {
@@ -3725,6 +3756,7 @@ interface S12ExecutionLearningMetrics {
   rollingRewardDates: number
   rollingDateReturnMean: number | null
   rollingDateReturnLcb90: number | null
+  rollingSeries: StrategyRollingDailyPoint[]
   latestRewardDate: string | null
 }
 
@@ -3758,6 +3790,9 @@ async function loadS12ExecutionLearningMetrics(
     rollingRewardDates: rolling.length,
     rollingDateReturnMean: rollingStats.mean,
     rollingDateReturnLcb90: rollingStats.lcb90,
+    rollingSeries: buildStrategyRollingDailySeries(rolling.map((row) => ({
+      date: row.date, date_return: row.dateReturn, samples: row.samples, hits: row.hits,
+    }))),
     latestRewardDate: normalized.map((row) => row.outcomeKnownDate).filter((value): value is string => Boolean(value)).at(-1) ?? null,
   }
 }
@@ -4455,6 +4490,11 @@ export async function buildStrategyLearningSummary(
           rolling_reward_dates: usesS12ExecutionReward ? s12ExecutionMetrics.rollingRewardDates : rewardRows.length,
           rolling_date_return_mean: usesS12ExecutionReward ? s12ExecutionMetrics.rollingDateReturnMean : selectionDateReturnStats.mean,
           rolling_date_return_lcb90: usesS12ExecutionReward ? s12ExecutionMetrics.rollingDateReturnLcb90 : selectionDateReturnStats.lcb90,
+          rolling_daily_series: usesS12ExecutionReward
+            ? s12ExecutionMetrics.rollingSeries
+            : buildStrategyRollingDailySeries(rewardRows.map((row) => ({
+              date: row.date, date_return: row.date_portfolio_return, samples: row.reward_samples, hits: row.reward_hits,
+            }))),
           latest_decision_date: head?.latest_decision_date ?? null,
           latest_reward_date: latestRewardDate,
           first_decision_date: firstDecisionDate,
@@ -4477,6 +4517,7 @@ export async function buildStrategyLearningSummary(
       }
     }),
     promotion_gate: [],
+    rolling_window: { sessions: STRATEGY_LEARNING_ROLLING_SESSIONS, start_date: windowStart, end_date: date },
     replacement_gate: replacementGate,
     policy_state_preview: {} as StrategyAdaptivePolicyState,
     decision_evidence_health: decisionEvidenceHealth,

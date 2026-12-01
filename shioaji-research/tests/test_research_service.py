@@ -166,3 +166,151 @@ def test_warmup_endpoint_requires_auth_and_a_completed_previous_session(monkeypa
     with pytest.raises(HTTPException) as exc:
         research.atr_warmup_endpoint("3004", research.datetime.now(research.TW_TZ).date().isoformat(), authorization="Bearer test-token")
     assert exc.value.status_code == 400
+
+
+class ShioajiConnectionError(Exception):
+    """Same class name as the SDK error raised after a broker-side session reset."""
+
+
+class DeadSessionApi(FakeApi):
+    @staticmethod
+    def usage():
+        raise ShioajiConnectionError("SessionNotEstablished")
+
+
+def _dead_session(monkeypatch: pytest.MonkeyPatch, logins: list[str], *, login_ok: bool = True) -> None:
+    monkeypatch.setattr(research, "api", DeadSessionApi())
+    monkeypatch.setattr(research, "connected", True)
+    monkeypatch.setattr(research, "_usage_cache", None)
+    monkeypatch.setattr(research, "_usage_cache_at", 0.0)
+    monkeypatch.setattr(research, "_last_reconnect_at", -research.math.inf)
+
+    def fake_init() -> None:
+        logins.append("login")
+        if not login_ok:
+            raise ConnectionError("broker login refused")
+        research.api = FakeApi()
+        research.connected = True
+
+    monkeypatch.setattr(research, "init_shioaji", fake_init)
+
+
+def test_dead_session_reconnects_once_and_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    rows = research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert logins == ["login"]
+    assert rows[0]["close"] == 144.5
+    assert research.connected is True
+
+
+def test_failed_relogin_answers_503_not_500(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins, login_ok=False)
+    with pytest.raises(HTTPException) as caught:
+        research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert caught.value.status_code == 503
+    assert "shioaji_research_session_unavailable" in str(caught.value.detail)
+    assert research.connected is False
+
+
+def test_relogin_is_rate_limited_by_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins, login_ok=False)
+    for _ in range(3):
+        with pytest.raises(HTTPException) as caught:
+            research.get_kbars("2441", "2026-07-07", "2026-07-14")
+        assert caught.value.status_code == 503
+    assert logins == ["login"]
+
+
+def test_non_session_errors_do_not_trigger_relogin(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    monkeypatch.setattr(research, "api", FakeApi())
+
+    def missing_contract(symbol: str, start: str, end: str):
+        raise LookupError(f"stock_contract_not_found:{symbol}")
+
+    monkeypatch.setattr(research, "_query_kbars", missing_contract)
+    with pytest.raises(LookupError):
+        research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert logins == []
+
+
+def test_warmup_recovers_a_dead_session_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    monkeypatch.setattr(research, "_query_warmup_ticks", lambda symbol, date: {"ok": True})
+    monkeypatch.setattr(research, "warmup_bars_from_ticks", lambda payload, date: [{"seen": payload}])
+    assert research.get_atr_warmup("2441", "2026-07-13") == [{"seen": {"ok": True}}]
+    assert logins == ["login"]
+
+
+def test_login_in_progress_answers_503_without_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    assert research._session_lock.acquire(blocking=False)  # another request is mid-login
+    try:
+        with pytest.raises(HTTPException) as caught:
+            research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    finally:
+        research._session_lock.release()
+    assert caught.value.status_code == 503
+    assert logins == []
+
+
+def test_usage_probe_heals_a_dead_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    monkeypatch.setattr(research, "SERVICE_TOKEN", "test-token")
+    body = research.usage_endpoint("Bearer test-token")
+    assert body["status"] == "ok"
+    assert logins == ["login"]
+
+
+def test_usage_probe_with_no_session_reconnects(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    monkeypatch.setattr(research, "api", None)
+    monkeypatch.setattr(research, "connected", False)
+    monkeypatch.setattr(research, "SERVICE_TOKEN", "test-token")
+    assert research.usage_endpoint("Bearer test-token")["status"] == "ok"
+    assert logins == ["login"]
+
+
+def test_half_open_login_is_logged_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    logged_out: list[bool] = []
+
+    class HalfOpen:
+        def __init__(self, simulation: bool) -> None:
+            pass
+
+        def login(self, **_: object) -> None:
+            raise ShioajiConnectionError("login failed after session opened")
+
+        def logout(self) -> None:
+            logged_out.append(True)
+
+    monkeypatch.setitem(sys.modules, "shioaji", types.SimpleNamespace(Shioaji=HalfOpen))
+    monkeypatch.setattr(research, "API_KEY", "k")
+    monkeypatch.setattr(research, "SECRET_KEY", "s")
+    monkeypatch.setattr(research, "api", None)
+    monkeypatch.setattr(research, "connected", False)
+    with pytest.raises(ShioajiConnectionError):
+        research.init_shioaji()
+    assert logged_out == [True]
+    assert research.api is None
+
+
+def test_cooldown_starts_when_the_attempt_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins, login_ok=False)
+    clock = iter([0.0, 100.0, 110.0])  # attempt starts at 0, ends at 100, next check at 110
+    monkeypatch.setattr(research.time, "monotonic", lambda: next(clock))
+    assert research._reconnect_session() is False
+    assert research._reconnect_session() is False  # 10 s after the end: still cooling down
+    assert logins == ["login"]

@@ -28,6 +28,87 @@ _query_capacity = threading.BoundedSemaphore(1)
 _usage_lock = threading.Lock()
 _usage_cache: dict | None = None
 _usage_cache_at = 0.0
+_session_lock = threading.Lock()
+_last_reconnect_at = -math.inf
+_SESSION_ERROR_MARKERS = ("sessionnotestablished", "session down", "not established", "shioaji_research_disconnected")
+
+
+def reconnect_cooldown_seconds() -> float:
+    try:
+        value = float(os.environ.get("SHIOAJI_RESEARCH_RECONNECT_COOLDOWN_SECONDS", "30"))
+    except ValueError:
+        return 30.0
+    return max(5.0, min(value, 600.0))
+
+
+def _is_session_error(exc: BaseException) -> bool:
+    # A broker-side reset leaves the SDK client logged out; every call then raises
+    # ShioajiConnectionError(SessionNotEstablished) until a new login (11/06, 11/30).
+    if "ShioajiConnectionError" in type(exc).__name__:
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _SESSION_ERROR_MARKERS)
+
+
+def _reconnect_session() -> bool:
+    """Log in again at most once per cooldown (measured from the end of the last attempt).
+
+    A login already in progress answers False at once, so a hung broker login never
+    queues every request behind it; those callers get a fast 503 instead.
+    """
+    global _last_reconnect_at, _usage_cache
+    if not _session_lock.acquire(blocking=False):
+        return False
+    attempted = False
+    try:
+        if time.monotonic() - _last_reconnect_at < reconnect_cooldown_seconds():
+            return connected
+        attempted = True
+        shutdown_shioaji()
+        with _usage_lock:
+            _usage_cache = None
+        try:
+            init_shioaji()
+        except Exception as exc:  # noqa: BLE001 - a failed login is reported as 503 by the caller.
+            print(f"[shioaji-research] reconnect login failed: {type(exc).__name__}: {exc}", flush=True)
+            shutdown_shioaji()
+            return False
+        print(f"[shioaji-research] session reconnected (connected={connected})", flush=True)
+        return connected
+    finally:
+        if attempted:
+            _last_reconnect_at = time.monotonic()
+        _session_lock.release()
+
+
+def _require_usage(*, force: bool = False) -> dict:
+    """Usage for an explicit probe; a missing session is a session error so it can recover."""
+    usage = _usage_status(force=force)
+    if usage is None:
+        raise RuntimeError("shioaji_research_disconnected")
+    return usage
+
+
+def _with_session_recovery(operation):
+    """Run a broker call; on a dead session reconnect once and retry, else answer 503."""
+    try:
+        return operation()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if not _is_session_error(exc):
+            raise
+        first = exc
+    if not _reconnect_session():
+        raise HTTPException(503, f"shioaji_research_session_unavailable:{type(first).__name__}") from first
+    try:
+        return operation()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if _is_session_error(exc):
+            raise HTTPException(503, f"shioaji_research_session_unavailable:{type(exc).__name__}") from exc
+        raise
 
 
 def _usage_status(*, force: bool = False) -> dict | None:
@@ -89,7 +170,15 @@ def init_shioaji() -> None:
     import shioaji as sj
 
     client = sj.Shioaji(simulation=True)
-    client.login(api_key=API_KEY, secret_key=SECRET_KEY)
+    try:
+        client.login(api_key=API_KEY, secret_key=SECRET_KEY)
+    except Exception:
+        # A login can fail after the broker session opened; never leak that connection.
+        try:
+            client.logout()
+        except Exception:
+            pass
+        raise
     api = client
     connected = True
 
@@ -247,6 +336,10 @@ def warmup_bars_from_ticks(payload: object, date: str) -> list[dict]:
 
 
 def get_atr_warmup(symbol: str, date: str) -> list[dict]:
+    return _with_session_recovery(lambda: _get_atr_warmup_once(symbol, date))
+
+
+def _get_atr_warmup_once(symbol: str, date: str) -> list[dict]:
     usage = _usage_status()
     if _bandwidth_exhausted(usage):
         _raise_bandwidth_exhausted(usage)
@@ -272,6 +365,10 @@ def get_atr_warmup(symbol: str, date: str) -> list[dict]:
 
 
 def get_kbars(symbol: str, start: str, end: str, limit: int = 5000) -> list[dict]:
+    return _with_session_recovery(lambda: _get_kbars_once(symbol, start, end, limit))
+
+
+def _get_kbars_once(symbol: str, start: str, end: str, limit: int = 5000) -> list[dict]:
     usage = _usage_status()
     if _bandwidth_exhausted(usage):
         _raise_bandwidth_exhausted(usage)
@@ -356,9 +453,8 @@ def health():
 @app.get("/usage")
 def usage_endpoint(authorization: str | None = Header(default=None)):
     verify_token(authorization)
-    usage = _usage_status(force=True)
-    if usage is None:
-        raise HTTPException(503, "shioaji_research_usage_unavailable")
+    # The manual research-recovery task probes /usage first, so it must heal a dead session too.
+    usage = _with_session_recovery(lambda: _require_usage(force=True))
     return {
         "status": "exhausted" if _bandwidth_exhausted(usage) else "ok",
         **usage,

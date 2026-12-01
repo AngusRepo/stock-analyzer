@@ -242,7 +242,8 @@ test('the predictions drain job is the only confirmed hot-window job; the all-po
   assert.equal(query.get('confirm_drain'), RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)
   assert.equal(query.get('policies'), 'learning_lineage_v1')
   assert.equal(query.get('pilot'), null)
-  assert.equal(job.desiredState, 'PAUSED') // enabled only after learning 0073, ops 0029 and the >= 20 MB pilot
+  // Enabled 2026-12-01 after learning 0073, ops 0029 and the pilot (6 passes, 15,000 rows, 28.21 MB >= 20 MB).
+  assert.equal(job.desiredState ?? scheduler.governance.defaults.desiredState, 'ENABLED')
   assert.ok(Number(query.get('budget_ms')) <= 120_000 && Number(query.get('max_rounds')) <= 10)
   assert.equal(job.attemptDeadline, '300s')
   assert.equal(job.timeZone ?? scheduler.timeZone, 'UTC')

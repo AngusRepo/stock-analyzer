@@ -24,6 +24,13 @@ def _load_tool_module():
     return module
 
 
+def _load_rights_tool():
+    spec = importlib.util.spec_from_file_location("finlab_rights_adjustment_fake", TOOL_PATH.with_name("finlab_rights_adjustment.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_adjusted_vintage_keeps_history_separate_from_daily_canonical(monkeypatch, tmp_path):
     import hashlib
     tool = _load_tool_module()
@@ -1121,7 +1128,9 @@ def test_actual_daily_materialize_entry_seals_full_market_cap_history(monkeypatc
     tool=_load_tool_module()
     days=pd.to_datetime(["2026-09-28","2026-09-29"])
     source=pd.DataFrame({str(symbol):[100.,101.] for symbol in range(3000,3100)},index=days)
-    monkeypatch.setitem(sys.modules,"finlab",SimpleNamespace(data=SimpleNamespace(get=lambda key:source.copy()),login=lambda:None))
+    announcement=_load_rights_tool().no_rights_announcement()
+    monkeypatch.setitem(sys.modules,"finlab",SimpleNamespace(data=SimpleNamespace(
+        get=lambda key:announcement if key=="dividend_announcement" else source.copy()),login=lambda:None))
     monkeypatch.setattr(tool,"login_finlab_sdk",lambda login:None)
     monkeypatch.setattr(tool,"d1_counts",lambda start:{})
     monkeypatch.setattr(tool,"start_date_for_years",lambda years:"2026-09-01")

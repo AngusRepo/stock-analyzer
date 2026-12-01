@@ -1,0 +1,43 @@
+capture finlab-v4-3y-r33full-20261105 2020-05-04 .. 2026-11-05 stock-days 3348897
+events in window 807 status {'applied': 642, 'symbol_not_captured': 79, 'ex_date_not_traded': 61, 'subscription_not_below_close': 15, 'share_counts_inconsistent': 6, 'ambiguous_terms': 3, 'vendor_factor_unexpected': 1}
+applied 642 symbols 446 | last 3y (ex>=2023-11-06): 302 | ex>=2026-04-27: 62
+|m-1| quantiles {0.25: 0.0096, 0.5: 0.018, 0.75: 0.0326, 0.9: 0.0531} max 0.3233
+|m-1| buckets <1% 163 1-3% 299 3-5% 105 >=5% 75 >=10% 8
+label rows changed: 2568 (0.077%)
+feature lookback   3: rows    1926 (0.058%)
+feature lookback   5: rows    3210 (0.096%)
+feature lookback  10: rows    6415 (0.192%)
+feature lookback  14: rows    8972 (0.268%)
+feature lookback  20: rows   12799 (0.382%)
+feature lookback  21: rows   13432 (0.401%)
+feature lookback  90: rows   55429 (1.655%)
+feature lookback 130: rows   78319 (2.339%)
+feature lookback 189: rows  111058 (3.316%)
+feature lookback 252: rows  143184 (4.276%)
+excluded by the new guards (kept vendor):
+symbol    ex_date                       status    ratio  subscription_rate  price  prev_close  close       ref
+  1312 2026-06-11 subscription_not_below_close 0.361461           0.284035  14.00       13.20  12.85       NaN
+  1475 2021-04-15    share_counts_inconsistent 0.624346           0.133889  26.80         NaN    NaN       NaN
+  1522 2021-06-23 subscription_not_below_close 0.095878           0.071908  50.00       21.70  22.20       NaN
+  2348 2021-07-30     vendor_factor_unexpected 0.309970           0.247976  40.00      106.50  93.60 90.764522
+  2836 2020-12-10 subscription_not_below_close 0.037006           0.029605  25.00       10.15  10.20       NaN
+  2887 2022-06-28 subscription_not_below_close 0.026294           0.019657  17.65       16.85  16.90       NaN
+ 2887E 2022-06-28    share_counts_inconsistent 0.600000           0.019657  17.65         NaN    NaN       NaN
+ 2887F 2022-06-28    share_counts_inconsistent 1.000000           0.019657  17.65         NaN    NaN       NaN
+  2888 2020-08-05 subscription_not_below_close 0.017095           0.012748  45.00        8.49   8.16       NaN
+ 2888A 2020-08-05    share_counts_inconsistent 2.960000           0.012748  45.00         NaN    NaN       NaN
+  2897 2024-08-29 subscription_not_below_close 0.089402           0.066114  12.00       10.25  10.20       NaN
+ 2897A 2024-08-29    share_counts_inconsistent 1.093039           0.066114  12.00         NaN    NaN       NaN
+  3028 2026-07-17              ambiguous_terms 0.099999           0.080000  62.00         NaN    NaN       NaN
+  3036 2020-08-24 subscription_not_below_close 0.171390           0.137112  50.00       41.65  39.25       NaN
+  3138 2022-04-27 subscription_not_below_close 0.042807           0.034245 160.00      158.00 158.50       NaN
+  3713 2025-07-18              ambiguous_terms 0.128057           0.096043  20.00         NaN    NaN       NaN
+  4726 2021-01-12 subscription_not_below_close 0.194926           0.146195  30.50       30.50  30.90       NaN
+  5213 2024-09-13 subscription_not_below_close 0.094477           0.075582  37.45       37.45  38.00       NaN
+  6111 2024-06-25              ambiguous_terms 0.050353           0.040282  65.00         NaN    NaN       NaN
+ 6592A 2023-08-04    share_counts_inconsistent 1.000000           0.064882 100.00         NaN    NaN       NaN
+  6846 2025-04-10 subscription_not_below_close 0.059273           0.047418  65.00       63.30  69.70       NaN
+  6958 2025-11-11 subscription_not_below_close 0.099184           0.079347  25.00       16.50  16.15       NaN
+  8112 2020-10-13 subscription_not_below_close 0.132102           0.099076  50.00       29.90  29.90       NaN
+  8444 2024-12-12 subscription_not_below_close 0.100030           0.080024  33.00       30.75  31.45       NaN
+  8932 2021-03-31 subscription_not_below_close 0.230533           0.172910  18.00       18.00  18.80       NaN

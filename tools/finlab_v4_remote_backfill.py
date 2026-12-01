@@ -1400,8 +1400,39 @@ def sealed_raw_source_binding(run_dir: Path) -> dict[str, Any]:
     return {"sealed_raw_source": json.loads(raw), "sealed_raw_source_sha256": hashlib.sha256(raw).hexdigest()}
 
 
+RIGHTS_ADJUSTED_FIELDS = ("adj_open", "adj_high", "adj_low", "adj_close")
+RIGHTS_NOT_APPLIED_SEALED = {"status": "not_applied", "reason": "sealed_raw_source_has_no_dividend_announcement"}
+RIGHTS_NOT_APPLIED_OUT_OF_SCOPE = {"status": "not_applied", "reason": "adj_fields_not_in_key_scope"}
+
+
+class RightsAdjustmentUnavailable(RuntimeError):
+    """The 現增 correction could not be planned: the adj_* fields are withheld, the lane's other fields still write."""
+
+
+def _rights_module():
+    import importlib.util
+
+    path = Path(__file__).resolve().with_name("finlab_rights_adjustment.py")
+    spec = importlib.util.spec_from_file_location("finlab_rights_adjustment", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def daily_price_rights_hook(data, *, spec: DatasetSpec, frames: dict[str, pd.DataFrame], end_date: str | None, sealed: bool):
+    """FinLab etl:adj_* omits 現增 ex-rights; plan the correction once from the vendor's own close/adj_close.
+    A sealed raw source carries no dividend_announcement, so it keeps vendor values and says so in the manifest."""
+    if sealed:
+        return None
+    return _rights_module().capture_rights(
+        data, close_key=spec.keys["close"], adj_close_key=spec.keys["adj_close"], adj_open_key=spec.keys["adj_open"], frames=frames,
+        normalize=normalize_finlab_wide_field, end_date=end_date, sealed=False)
+
+
 def write_adjusted_price_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Path,
-                                 years: int, end_date: str | None, start_date: str | None = None) -> None:
+                                 years: int, end_date: str | None, start_date: str | None = None,
+                                 rights_adjustment: dict | None = None, rights_plan: pd.DataFrame | None = None) -> None:
     """Seal one complete SDK capture separately from canonical daily rows."""
     required = ("adj_close", "adj_open")
     if not all(field in frames for field in required):
@@ -1419,8 +1450,11 @@ def write_adjusted_price_vintage(frames: dict[str, pd.DataFrame], *, run_dir: Pa
         "capture_id": run_dir.name,
         "end_date": end_date,
         "checksums": checksums,
+        **({"rights_adjustment": rights_adjustment} if rights_adjustment is not None else {}),
         **sealed_raw_source_binding(run_dir),
     })
+    if rights_plan is not None:
+        rights_plan.to_csv(root / "rights_adjustment_plan.csv", index=False)
 
 
 def write_official_training_calendar(*, run_dir: Path, allow_historical_fetch: bool = True) -> None:
@@ -2719,11 +2753,29 @@ def materialize_specs(
                     latest = max([x for x in [latest, latest_index(frame)] if x], default=None)
                     if field and field not in schema_fields:
                         schema_fields.append(field)
+            rights, rights_error = None, None
+            rights_receipt = RIGHTS_NOT_APPLIED_SEALED if sealed_source is not None else RIGHTS_NOT_APPLIED_OUT_OF_SCOPE
+            if spec.lane == "daily_price" and sealed_source is None and set(RIGHTS_ADJUSTED_FIELDS) & set(spec_keys):
+                # Never write vendor adj_* without the correction (a capture must not mix bases): a failed plan
+                # withholds only the adj_* fields, each reported below, and the vintage is not sealed.
+                try:
+                    rights = daily_price_rights_hook(data, spec=spec, frames=unsliced_frames, end_date=source_end_date,
+                                                     sealed=False)
+                    rights_receipt = rights.receipt
+                except Exception as exc:
+                    if is_finlab_quota_error(exc):
+                        raise
+                    rights_error = exc
+                    print(f"[finlab-backfill] rights_adjustment_unavailable lane={spec.lane} "
+                          f"error={type(exc).__name__}:{exc}", file=sys.stderr, flush=True)
             for field, api_key_name in spec_keys.items():
                 if field in field_frames:
                     continue
                 path = lane_dir / f"{field}.parquet"
                 try:
+                    if rights_error is not None and field in RIGHTS_ADJUSTED_FIELDS:
+                        raise RightsAdjustmentUnavailable(
+                            f"rights_adjustment_unavailable: {type(rights_error).__name__}: {rights_error}") from rights_error
                     source_frame = unsliced_frames.get(field)
                     if source_frame is None:
                         if api_key_name in financial_frames:
@@ -2734,6 +2786,8 @@ def materialize_specs(
                                 source_frame.attrs["monthly_availability_proof"] = {
                                     **sealed_source.monthly_proofs[api_key_name],
                                     "contract": sealed_source.binding["monthly_contract"]}
+                    if rights is not None and field in RIGHTS_ADJUSTED_FIELDS:
+                        source_frame = rights.apply(source_frame)
                     if spec.lane == "daily_price" and field in {"adj_close", "adj_open", "open", "high", "low", "close", "volume", "value", "market_value"}:
                         unsliced_frames[field] = source_frame
                     if ((spec.lane == "chip_diversity" and field in {"foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net"})
@@ -2798,7 +2852,9 @@ def materialize_specs(
                     },
                 ))
             if spec.lane == "daily_price":
-                write_adjusted_price_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date)
+                write_adjusted_price_vintage(unsliced_frames, run_dir=run_dir, years=years, end_date=source_end_date, start_date=training_capture_start_date,
+                                             rights_adjustment=rights_receipt,
+                                             rights_plan=rights.plan if rights is not None else None)
                 if price_venue_scope_manifest:
                     from services.training_price_venue_scope import write_scope_manifest
                     write_scope_manifest(run_dir, price_venue_scope_manifest, price_venue_scope_sha256)
@@ -4559,6 +4615,10 @@ def main() -> int:
     required_env = [] if args.sealed_raw_root else ["FINLAB_API_KEY"]
     # D1 credentials are required only when this run writes D1; read-only D1 steps
     # skip cleanly without them and are listed under manifest["d1_unavailable"].
+    if args.sealed_raw_root and args.apply_canonical_d1:
+        # A sealed raw source has no dividend_announcement, so its adj_* keep FinLab's 現增 omission and
+        # would put corrected canonical history back on the vendor basis.
+        raise SystemExit("--sealed-raw-root cannot be combined with --apply-canonical-d1")
     if (args.write_d1 or args.apply_canonical_d1) and not controller_d1_proxy_configured():
         required_env.extend(CF_D1_ENV)
     missing = [key for key in required_env if not os.environ.get(key)]

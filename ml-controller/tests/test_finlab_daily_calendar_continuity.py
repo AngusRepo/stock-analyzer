@@ -11,10 +11,16 @@ def load_tool(monkeypatch):
     tool=importlib.util.module_from_spec(spec);monkeypatch.setitem(sys.modules,spec.name,tool);spec.loader.exec_module(tool)
     return tool
 
+def load_rights_tool():
+    spec=importlib.util.spec_from_file_location('finlab_rights_adjustment_fake',ROOT/'tools/finlab_rights_adjustment.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
 def test_real_daily_collector_keeps_full_calendar_before_single_date_slice(monkeypatch,tmp_path):
     tool=load_tool(monkeypatch)
     source=pd.DataFrame({str(i):[10.,11.,12.] for i in range(100)},index=pd.to_datetime(['2026-08-19','2026-08-20','2026-08-21']))
-    monkeypatch.setitem(sys.modules,'finlab',types.SimpleNamespace(data=types.SimpleNamespace(get=lambda key:source),login=lambda *args:None))
+    announcement=load_rights_tool().no_rights_announcement()
+    monkeypatch.setitem(sys.modules,'finlab',types.SimpleNamespace(data=types.SimpleNamespace(get=lambda key:announcement if key=='dividend_announcement' else source),login=lambda *args:None))
     monkeypatch.setattr(tool,'login_finlab_sdk',lambda *args:None)
     monkeypatch.setattr(tool,'d1_counts',lambda start:{})
     monkeypatch.setattr(tool,'CORE_SPECS',[tool.CORE_SPECS[0]])

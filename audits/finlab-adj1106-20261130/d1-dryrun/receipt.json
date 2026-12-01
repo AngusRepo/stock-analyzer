@@ -1,0 +1,96 @@
+{
+  "schema_version": "finlab-rights-adjustment-v2",
+  "source": "finlab.dividend_announcement",
+  "source_sha256": "4bb287276e0ba3dd2ef78dd7782e0d5cefd863a5e31e542af642f82cb81091a1",
+  "events": 807,
+  "applied": 642,
+  "applied_symbols": 446,
+  "status_counts": {
+    "ambiguous_terms": 3,
+    "applied": 642,
+    "ex_date_not_traded": 61,
+    "share_counts_inconsistent": 6,
+    "subscription_not_below_close": 15,
+    "symbol_not_captured": 79,
+    "vendor_factor_unexpected": 1
+  },
+  "plan_sha256": "a9230dcd17743ee3f2d631784e8a853e4c2f0c09a1d6d2bfc1c9d98aabb1597c",
+  "capture_id": "finlab-v4-3y-r33full-20261105",
+  "end_date": "2026-11-05",
+  "statements": {
+    "preview": 1284,
+    "apply": 1284,
+    "rollback": 1284
+  },
+  "stock_prices_included": true,
+  "allow_rebase_runs": [],
+  "table_starts": {
+    "canonical_market_daily": "2026-04-27",
+    "stock_prices": "2024-12-31"
+  },
+  "first_stored": true,
+  "pending": {
+    "statements": 236,
+    "by_table": {
+      "canonical_market_daily": {
+        "no_rows": 580,
+        "pending": 62,
+        "pending_rows": 4200
+      },
+      "stock_prices": {
+        "pending": 174,
+        "pending_rows": 40052,
+        "no_rows": 468
+      }
+    }
+  },
+  "replay": {
+    "from": {
+      "canonical_market_daily": "2026-04-27",
+      "stock_prices": "2024-12-31"
+    },
+    "symbols": 446,
+    "canonical_rows": 57062,
+    "legacy_rows": 194646,
+    "explain_details": [
+      "SCALAR SUBQUERY 1",
+      "SCALAR SUBQUERY 10",
+      "SCALAR SUBQUERY 11",
+      "SCALAR SUBQUERY 12",
+      "SCALAR SUBQUERY 13",
+      "SCALAR SUBQUERY 14",
+      "SCALAR SUBQUERY 15",
+      "SCALAR SUBQUERY 2",
+      "SCALAR SUBQUERY 3",
+      "SCALAR SUBQUERY 4",
+      "SCALAR SUBQUERY 5",
+      "SCALAR SUBQUERY 6",
+      "SCALAR SUBQUERY 7",
+      "SCALAR SUBQUERY 8",
+      "SCALAR SUBQUERY 9",
+      "SEARCH canonical_market_daily USING COVERING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=? AND date<?)",
+      "SEARCH canonical_market_daily USING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=? AND date=? AND source=?)",
+      "SEARCH canonical_market_daily USING INDEX sqlite_autoindex_canonical_market_daily_1 (stock_id=?)",
+      "SEARCH stock_prices USING COVERING INDEX idx_prices_stock_date (stock_id=? AND date<?)",
+      "SEARCH stock_prices USING INDEX sqlite_autoindex_stock_prices_1 (stock_id=? AND date=?)"
+    ],
+    "preview_before": {
+      "no_rows": 1045,
+      "pending": 239
+    },
+    "apply_rows": 44583,
+    "preview_after_apply": {
+      "no_rows": 1045,
+      "applied": 239
+    },
+    "apply_again_rows": 0,
+    "max_rel_diff_vs_corrected_capture": 0.0,
+    "rollback_rows": 44583,
+    "max_rel_diff_after_rollback": 2.220446049250313e-16,
+    "rollback_keys_equal": true,
+    "preview_after_rollback": {
+      "no_rows": 1045,
+      "pending": 239
+    }
+  }
+}

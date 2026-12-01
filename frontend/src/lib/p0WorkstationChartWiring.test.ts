@@ -38,22 +38,21 @@ assert(!modelPoolPage.includes('UpgradeTrackPanelV2'), 'ModelPool page should no
 assert(modelPoolPage.includes('!isRetiredModelName(name)'), 'ModelPool page should filter retired ML')
 assert(!modelPoolPage.includes('{false &&'), 'ModelPool page should not hide legacy UI in false branches')
 assert(!modelPoolPage.includes('<Model' + 'PoolHealthChart'), 'ModelPool page should not render a duplicate health chart')
-// eba146b5 rewrote the page description in zh-TW around the ensemble / serving-vs-maturity split.
-assert(modelPoolPage.includes('description="正式 ensemble、八模型角色、證據成熟度與下一個 cohort。模型選擇與服務狀態分開呈現。"'), 'ModelPool copy should describe the active model flow')
+// 2026-12-01 Wei 核准的 mock 版面：頁首一句話講這頁回答的三個問題（取代 eba146b5 的長描述）。
+assert(modelPoolPage.includes('正式組合能不能服務、哪個模型在變弱、有沒有要我處理的事'), 'ModelPool copy should describe the active model flow')
 
 const strategyLabPage = fs.readFileSync(strategyLabPagePath, 'utf8')
 const viteConfig = fs.readFileSync(viteConfigPath, 'utf8')
 assert(strategyLabPage.includes('策略學習與報酬帳本'), 'Strategy Lab should be a focused production reward-ledger surface')
-assert(strategyLabPage.includes('StrategyHealthBoard'), 'Strategy Lab should expose an always-visible strategy health board')
-assert(strategyLabPage.includes('STRATEGY_LIFECYCLE_LANES') && strategyLabPage.includes('strategyLifecycleLane(row) === lane.key'), 'Strategy health board should separate formal and Shadow/Learning lifecycles before health routing')
-assert(strategyLabPage.includes('rows={orderedRows}'), 'Strategy Lab health board should render every non-retired strategy')
-assert(strategyLabPage.includes('rows={[selectedRow]}'), 'Strategy Lab should render one selected strategy workspace')
-assert(strategyLabPage.includes('StrategyLineageInspector'), 'Strategy Lab should preserve production lineage in a compact inspector')
+// 2026-12-01 Wei 核准的策略實驗室 mock：一張策略主表（正式在上、候選在下）＋右側明細，取代健康分流＋三欄工作區。
+assert(strategyLabPage.includes('function StrategyTable') && strategyLabPage.includes("label: '正式策略'") && strategyLabPage.includes("label: '候選策略'") && strategyLabPage.includes("strategyLifecycleLane(item.row) === 'active'"), 'Strategy table should separate formal and candidate lifecycles before health routing')
+assert(strategyLabPage.includes('visibleRows.map((row) =>') && strategyLabPage.includes('groups.flatMap((group) => group.rows)'), 'Strategy table should render every non-retired strategy')
+assert(strategyLabPage.includes('<StrategyDetailPanel') && strategyLabPage.includes('item={selected}'), 'Strategy Lab should render one selected strategy detail panel')
 assert(!strategyLabPage.includes('Action Lanes'), 'Strategy Lab should remove unrelated experiment action lanes')
 assert(!strategyLabPage.includes('Registry / Evidence Inspector'), 'Strategy Lab should remove unrelated registry inspector UI')
 assert(!strategyLabPage.includes('Pre-trade Spec + Dry-run'), 'Strategy Lab should remove pre-trade spec and dry-run duplication')
-// 40cb11ea split the read-time preview (previewPolicy) from the formal lane production-effect owner.
-assert(strategyLabPage.includes('previewPolicy?.evidence.production_effect') && strategyLabPage.includes('strategyLanes?.formal.production_effect'), 'Strategy adaptive state must render the backend production-effect contract')
+// 40cb11ea split the read-time preview from the formal lane production-effect owner; the 12-01 mock drops preview weights entirely.
+assert(strategyLabPage.includes('strategyLanes?.formal.production_effect') && !strategyLabPage.includes('previewPolicyWeights'), 'Strategy weights must come only from the backend production-effect contract, never the read-time preview')
 assert(viteConfig.includes("devOptions: { enabled: process.env.VITE_PWA_DEV === '1' }"), 'Vite PWA dev service worker should remain opt-in')
 
 console.log('p0WorkstationChartWiring: OK')

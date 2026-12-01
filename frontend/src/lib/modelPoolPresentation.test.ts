@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { ensembleQualificationPresentation, modelPoolHealth, modelMembership, presentationTime } from './modelPoolPresentation.ts'
+import {
+  artifactStateLabel, bundleAdoptionLabel, cpcvFoldIcs, ensembleQualificationPresentation, gateLabel, metricStatusLabel, modelPoolHealth, modelMembership,
+  pointerReadinessLabel, presentationTime, promotionDecisionLabel, registryStatusLabel, retrainDelta, signed, weeklyIcWindow,
+} from './modelPoolPresentation.ts'
 import type { ModelChampionPointersResponse } from './api'
 
 const names = ['TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer']
@@ -84,4 +87,41 @@ const invalidPaper = structuredClone(paperAdmission)
 invalidPaper.active8_bundle.status = 'validation_failed'
 assert.equal(modelMembership('LightGBM', invalidPaper), 'unknown', 'unknown is only for a missing/invalid bundle')
 assert.equal(modelMembership('NotInPool', paperAdmission), 'unknown')
+
+// 2026-12-01 mock 版面：英文 enum 一律翻成中文；沒對照到的值保留原字並標「未對照」，不會被翻錯。
+assert.deepEqual(pointerReadinessLabel('v5_serving'), { label: '可服務', tone: 'ok' })
+assert.equal(pointerReadinessLabel('evidence_only_no_action').tone, 'na')
+assert.equal(pointerReadinessLabel('validation_failed').tone, 'fail')
+assert.equal(pointerReadinessLabel('serving_contract_blocked').label, '服務受阻')
+assert.equal(pointerReadinessLabel(undefined).label, '尚無資料')
+assert.equal(pointerReadinessLabel('brand_new_state').label, '未對照：brand_new_state')
+assert.equal(registryStatusLabel('experiment_missing').label, '缺實驗')
+assert.equal(registryStatusLabel('track_only').label, '只追蹤')
+assert.equal(artifactStateLabel('offline_failed').tone, 'fail')
+assert.equal(promotionDecisionLabel('approval_required').label, '待 Wei 核准')
+assert.equal(metricStatusLabel('candidate_not_better').label, '沒比正式版好')
+assert.equal(gateLabel('cpcv_positive_fold_ratio'), '正 IC 折數比例不足')
+assert.equal(bundleAdoptionLabel(paperAdmission.active8_bundle), 'Paper 實驗採用（NAV 尚未證實）')
+assert.equal(bundleAdoptionLabel(undefined), '尚無有效正式組合')
+
+// 週 IC：取最近 12 週、舊→新，不足補 null；非數字當無資料。
+assert.deepEqual(weeklyIcWindow([0.01, -0.02], 4), [null, null, 0.01, -0.02])
+assert.deepEqual(weeklyIcWindow(Array.from({ length: 14 }, (_, i) => i), 12)[0], 2)
+assert.deepEqual(weeklyIcWindow([Number.NaN, 0.03], 2), [null, 0.03])
+assert.equal(weeklyIcWindow(undefined).length, 12)
+
+// CPCV 每折：只讀 fold_metrics 的 oos_ic，沒有就不編折序。
+assert.deepEqual(cpcvFoldIcs({ fold_metrics: [{ oos_ic: 0.02 }, { oos_ic: -0.01 }, { fold_id: 'x' }] }), [0.02, -0.01])
+assert.deepEqual(cpcvFoldIcs({ folds: 5, positive_fold_ratio: 0.6 }), [])
+
+// retrain vs 正式：同版不算差、缺一邊不編數字。
+assert.deepEqual(retrainDelta({ version: 'b', oosIc: 0.09 }, { version: 'a', oosIc: 0.1 }).kind, 'delta')
+assert.ok(Math.abs((retrainDelta({ version: 'b', oosIc: 0.09 }, { version: 'a', oosIc: 0.1 }) as { value: number }).value + 0.01) < 1e-12)
+assert.equal(retrainDelta({ version: 'a', oosIc: 0.1 }, { version: 'a', oosIc: 0.1 }).kind, 'same')
+assert.equal(retrainDelta({ version: null, oosIc: null }, { version: 'a', oosIc: 0.1 }).kind, 'no_retrain')
+assert.equal(retrainDelta({ version: 'b', oosIc: 0.1 }, { version: null, oosIc: null }).kind, 'no_serving')
+assert.equal(retrainDelta({ version: 'b', oosIc: null }, { version: 'a', oosIc: 0.1 }).kind, 'missing_metric')
+assert.equal(signed(0.0123), '+0.012')
+assert.equal(signed(-0.0123), '−0.012')
+assert.equal(signed(null), '—')
 console.log('modelPoolPresentation: OK')

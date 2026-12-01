@@ -176,20 +176,13 @@ assert(!scoreBreakdown.includes('項目：'), 'Trade plan rows should not render
 assert(!scoreBreakdown.includes('判讀：'), 'Trade plan rows should keep item note as a structured column, not duplicated prose')
 assert(!recommendationCard.includes('<AlphaContextBlock'), 'AlphaContextBlock should not render separately from recommendation reason')
 
-assert(
-  pipelinePage.includes('buildScoreBreakdownViewModel'),
-  'pipeline page should consume Score V2 through the shared view model',
-)
-for (const text of [
-  'function LayerTracePanel',
-  'function layerTraceRowsFromRec',
-  'L0-L4 / screener_funnel_evidence',
-  'layer0_universe_features',
-  'layer2_timesfm_enrichment',
-  'layer3_8ml_formal',
-  'layer4_sparse_allocation',
-]) {
-  assert(pipelinePage.includes(text), `pipeline page should render flow-tracking layer evidence: ${text}`)
+// 2026-12-01: /paper/pending-buys strips the legacy score fields (paper.ts removeLegacyPendingBuyScoreFields),
+// so a score built from them through buildScoreBreakdownViewModel read 0 on the flow page. The page must not
+// compute pending-buy scores from stripped fields; the L3 column reads the R33 core family score instead.
+assert(!pipelinePage.includes('buildScoreBreakdownViewModel'), 'pipeline page must not rebuild scores from stripped pending-buy fields')
+assert(pipelinePage.includes('summary?.coreFamilyEvidence?.family_score'), 'pipeline L3 score must come from the R33 core family evidence')
+for (const text of ['function passTrail', "label: 'L0–L3'", "label: '訊號'", "label: 'L4'", "label: '辯論'", "label: '風控'"]) {
+  assert(pipelinePage.includes(text), `pipeline page should render the per-stock pass trail: ${text}`)
 }
 assert(
   pipelineTemplate.includes('Score V2 canonical view')

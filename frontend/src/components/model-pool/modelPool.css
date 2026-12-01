@@ -1,0 +1,107 @@
+/* 模型池（依 audits/uiux-3pages-20261130/mock/src/model-pool.html，Wei 12/1 核准「可以，接真資料」）。
+   只在模型池載入，不進主 CSS；顏色走 index.css 的 --ok/--warn/--fail/--na。
+   全站表格樣式（.sv-stockintelli-page table 的 border-spacing、tbody tr 漸層）在這裡壓回 mock 的密表格。 */
+.mpool { --mp-card: #15161c; --mp-muted: #1c1e27; --mp-border: #292c37; --mp-fg: #e8ecf3; --mp-sub: #8992a3;
+  font-size: 12px; line-height: 1.4; color: var(--mp-fg); font-variant-numeric: tabular-nums; }
+.mpool .mp-panel { background: var(--mp-card); border: 1px solid var(--mp-border); border-radius: 8px; min-width: 0; }
+.mpool .mp-ph { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 8px 12px; border-bottom: 1px solid var(--mp-border); }
+.mpool .mp-ph h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.mpool .mp-ph span { font-size: 12px; color: var(--mp-sub); }
+
+/* KPI 條 */
+.mpool .mp-kpis { display: flex; flex-wrap: wrap; gap: 6px; }
+.mpool .mp-kpi { display: flex; align-items: center; gap: 6px; background: var(--mp-card); border: 1px solid var(--mp-border); border-radius: 6px; padding: 4px 10px; font-size: 12px; color: var(--mp-sub); white-space: nowrap; }
+.mpool .mp-kpi b { font-size: 15px; color: var(--mp-fg); font-weight: 600; }
+.mpool .mp-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; color: var(--mp-sub); margin-top: 6px; }
+.mpool .mp-meta b { color: var(--mp-fg); font-weight: 500; word-break: break-all; }
+
+/* 提示列 */
+.mpool .mp-alert { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; background: var(--mp-card); border: 1px solid var(--mp-border); border-left: 3px solid var(--fail); border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+.mpool .mp-alert.warn { border-left-color: var(--warn); }
+.mpool .mp-alert .act { margin-left: auto; display: inline-flex; gap: 6px; align-items: center; }
+.mpool .mp-link { color: var(--ok); font-size: 12px; background: none; border: 0; padding: 0; cursor: pointer; }
+.mpool .mp-btn { border: 1px solid var(--mp-border); border-radius: 5px; padding: 2px 9px; font-size: 12px; color: var(--mp-fg); background: var(--mp-muted); cursor: pointer; }
+.mpool .mp-btn:disabled { opacity: .5; cursor: default; }
+.mpool .mp-btn.warn { border-color: var(--warn); color: var(--warn); }
+
+/* 主區：表格＋右側明細；1400 以下明細移到表格下方 */
+.mpool .mp-main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 10px; align-items: start; }
+@media (max-width: 1399px) { .mpool .mp-main { grid-template-columns: minmax(0, 1fr); } }
+
+.sv-stockintelli-page .mpool table.mp-rows { border-collapse: collapse; border-spacing: 0; width: 100%; }
+.sv-stockintelli-page .mpool table.mp-rows tbody tr { background: transparent !important; box-shadow: none; }
+.mpool table.mp-rows th { font-weight: 400; color: var(--mp-sub); font-size: 11px; text-align: right; padding: 6px 6px 4px; vertical-align: bottom; white-space: nowrap; }
+.mpool table.mp-rows td { padding: 0 6px; height: 42px; text-align: right; border-top: 1px solid var(--mp-border); white-space: nowrap; }
+.mpool table.mp-rows th.l, .mpool table.mp-rows td.l { text-align: left; }
+.mpool tr.mp-row { cursor: pointer; }
+.mpool tr.mp-row:hover td, .mpool tr.mp-row:focus-visible td { background: #191b23; outline: none; }
+.mpool tr.mp-row.sel td { background: #1b2130; }
+.mpool tr.mp-row.sel td:first-child { box-shadow: inset 2px 0 0 var(--ok); }
+.mpool td.mdl b { font-weight: 600; font-size: 13px; }
+.mpool td.mdl small { display: block; color: var(--mp-sub); font-size: 11px; }
+.mpool .dim { color: var(--mp-sub); }
+.mpool .neg { color: var(--fail); }
+.mpool .warnc { color: var(--warn); }
+
+/* 狀態形狀：顏色＋形狀同時區分（同 StatusIcon：ok 圓、warn 三角、fail 菱形、na 空心圓） */
+.mpool .st { display: inline-flex; align-items: center; gap: 5px; }
+.mpool .shape { display: inline-block; width: 9px; height: 9px; flex: none; }
+.mpool .shape.ok { background: var(--ok); border-radius: 50%; }
+.mpool .shape.warn { background: var(--warn); clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.mpool .shape.fail { background: var(--fail); transform: rotate(45deg) scale(.85); }
+.mpool .shape.na { border: 1px solid var(--mp-sub); border-radius: 50%; }
+
+/* 小圖元 */
+.mpool .bar { display: inline-block; height: 6px; border-radius: 2px; background: var(--mp-muted); position: relative; vertical-align: middle; overflow: hidden; }
+.mpool .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ok); border-radius: 2px; }
+.mpool .heat { display: inline-flex; gap: 1px; vertical-align: middle; }
+.mpool .heat i { display: block; width: 10px; height: 16px; border-radius: 1px; background: var(--na); }
+.mpool .fold { display: inline-flex; gap: 3px; vertical-align: middle; align-items: center; }
+.mpool .fold i { display: block; width: 8px; height: 8px; }
+.mpool .fold i.ok { background: var(--ok); border-radius: 50%; }
+.mpool .fold i.fail { background: var(--fail); transform: rotate(45deg) scale(.85); }
+.mpool .delta { display: inline-block; position: relative; width: 64px; height: 10px; vertical-align: middle; }
+.mpool .delta::before { content: ""; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--mp-sub); }
+.mpool .delta i { position: absolute; top: 2px; height: 6px; border-radius: 1px; }
+.mpool .prog { display: inline-flex; gap: 2px; vertical-align: middle; }
+.mpool .prog i { display: block; width: 9px; height: 9px; border-radius: 2px; background: var(--na); }
+.mpool .prog i.ok { background: var(--ok); }
+.mpool .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 3px; font-size: 12px; background: var(--mp-muted); color: var(--mp-sub); }
+.mpool .chip.ok { background: rgba(91, 155, 255, .16); color: #a9c8ff; }
+.mpool .chip.warn { background: rgba(245, 165, 36, .16); color: var(--warn); }
+.mpool .chip.fail { background: rgba(240, 91, 176, .16); color: #f7a6d3; }
+.mpool .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11px; color: var(--mp-sub); padding: 6px 10px; border-top: 1px solid var(--mp-border); }
+.mpool .legend span { display: inline-flex; align-items: center; gap: 4px; }
+
+/* 右側明細 */
+.mpool .mp-side { padding: 10px 12px; }
+.mpool .mp-side h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.mpool .mp-side h2 span { font-size: 12px; color: var(--mp-sub); font-weight: 400; margin-left: 6px; }
+.mpool .vgroup { font-size: 11px; color: var(--mp-sub); margin: 10px 0 2px; }
+.mpool .vals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
+.mpool .v { background: var(--mp-muted); border-radius: 4px; padding: 4px 6px 4px 8px; position: relative; }
+.mpool .v .k { font-size: 11px; color: var(--mp-sub); }
+.mpool .v .n { font-size: 13px; }
+.mpool .v::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2px; border-radius: 1px; background: var(--na); }
+.mpool .v.ok::before { background: var(--ok); } .mpool .v.warn::before { background: var(--warn); } .mpool .v.fail::before { background: var(--fail); }
+.mpool .wk { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px 8px; font-size: 11px; margin-top: 2px; }
+.mpool .wk div { white-space: nowrap; }
+.mpool .wk span { color: var(--mp-sub); margin-right: 3px; }
+.mpool .ver { display: grid; grid-template-columns: 96px minmax(0, 1fr) 52px; gap: 6px; align-items: center; font-size: 12px; padding: 3px 0; }
+.mpool .ver .k { color: var(--mp-sub); }
+.mpool .ver .id { grid-column: 1 / -1; font-size: 11px; color: var(--mp-sub); word-break: break-all; margin-top: -2px; }
+
+/* 窄螢幕：每個模型一張卡，欄位照樣直接顯示（不橫捲、不收合） */
+.mpool .mp-cards { display: none; }
+@media (max-width: 1023px) {
+  .mpool table.mp-rows { display: none; }
+  .mpool .mp-cards { display: block; }
+  .mpool .mp-card { padding: 8px 10px; border-top: 1px solid var(--mp-border); cursor: pointer; }
+  .mpool .mp-card.sel { background: #1b2130; box-shadow: inset 2px 0 0 var(--ok); }
+  .mpool .mp-card dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; margin: 6px 0 0; }
+  .mpool .mp-card dt { font-size: 11px; color: var(--mp-sub); }
+  .mpool .mp-card dd { margin: 0; }
+  .mpool .vals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mpool .mp-alert .act { margin-left: 0; }
+  .mpool .mp-kpi { white-space: normal; }
+}

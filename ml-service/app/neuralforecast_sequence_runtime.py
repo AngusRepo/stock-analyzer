@@ -697,9 +697,14 @@ def _train_dense_purged_oof(
     oof_artifact = None
     asof_artifact = None
     fold_model_artifact = None
+    # A research arm (app.research_arms) writes under its own prefix and alias; a formal fold keeps its paths.
+    from . import research_arms
+    research = research_arms.spec_of(payload)
+    out_prefix = research_arms.oof_output_prefix(payload, gcs_prefix)
+    out_name = research_arms.oof_model_name(payload, model_name)
     if persist_oof_artifact:
         fold_prefix = (
-            f"{gcs_prefix.rstrip('/')}/oof/{str(payload.get('cohort_id') or '')}/"
+            f"{out_prefix.rstrip('/')}/oof/{str(payload.get('cohort_id') or '')}/"
             f"{str(payload.get('fold_id') or payload.get('window_id') or '')}"
         )
         # Content addressing makes research recovery possible without overwriting
@@ -709,7 +714,7 @@ def _train_dense_purged_oof(
             nf.save(path=str(model_dir), overwrite=True, save_dataset=False)
             raw_model = _zip_dir(model_dir)
         model_checksum = hashlib.sha256(raw_model).hexdigest()
-        model_path = f"{fold_prefix}/{model_name.lower()}.{model_checksum}.zip"
+        model_path = f"{fold_prefix}/{out_name.lower()}.{model_checksum}.zip"
         model_blob = bucket.blob(model_path)
         if not model_blob.exists():
             try:
@@ -721,7 +726,7 @@ def _train_dense_purged_oof(
             raise ValueError("oof_fold_model_checksum_mismatch")
         fold_model_artifact = {"path": model_path, "checksum": model_checksum}
         asof_artifact = _save_immutable_oof_fold_evidence(
-            bucket, path=f"{fold_prefix}/{model_name.lower()}.asof-predictions.json",
+            bucket, path=f"{fold_prefix}/{out_name.lower()}.asof-predictions.json",
             evidence={
                 "schema_version": "sequence-asof-predictions-v1",
                 "score_semantic_version": "forecast-t5-over-signal-close-gross-v1",
@@ -734,10 +739,10 @@ def _train_dense_purged_oof(
         oof_artifact = save_oof_prediction_artifact(
             feature_semantic_version=payload_semantic(payload),
             bucket=bucket,
-            gcs_prefix=gcs_prefix,
+            gcs_prefix=out_prefix,
             cohort_id=str(payload.get("cohort_id") or ""),
             fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            model_name=model_name,
+            model_name=out_name,
             artifact_version=version,
             raw_scores=np.asarray([row["raw_score"] for row in all_rows]),
             targets=np.asarray([row["target"] for row in all_rows]),
@@ -761,9 +766,11 @@ def _train_dense_purged_oof(
     cohort_id = str(payload.get("cohort_id") or "")
     fold_id = str(payload.get("fold_id") or payload.get("window_id") or "")
     evidence_path = (
-        f"{gcs_prefix.rstrip('/')}/oof/{cohort_id}/{fold_id}/"
-        f"{model_name.lower()}.evidence.json"
+        f"{out_prefix.rstrip('/')}/oof/{cohort_id}/{fold_id}/"
+        f"{out_name.lower()}.evidence.json"
     )
+    # T5 (NEW-64): the training image's library versions (record only).
+    packages = research_arms.runtime_packages()
     fold_evidence = _save_immutable_oof_fold_evidence(
         bucket,
         path=evidence_path,
@@ -772,9 +779,11 @@ def _train_dense_purged_oof(
             "generation_mode": "purged_oof",
             "cohort_id": cohort_id,
             "fold_id": fold_id,
-            "model_name": model_name,
+            "model_name": out_name,
             "version": version,
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
+            "runtime_packages": packages,
+            **({"research_arm": research, "training_options": training_options} if research is not None else {}),
             "model_cpcv": model_cpcv,
             "oos_ic": round(oos_ic, 6),
             "oos_samples": len(all_rows),
@@ -804,6 +813,7 @@ def _train_dense_purged_oof(
             "panel_report": panel_report,
             "validation_design": model_cpcv["validation_design"],
             "model_cpcv": model_cpcv,
+            "runtime_packages": packages,
         },
         "ic_tracking": {
             model_name: {
@@ -1324,6 +1334,9 @@ def train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_nam
 
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     payload.setdefault("batch_count", int(payload.get("batch_count") or DEFAULT_BATCH_COUNT))
+    from .research_arms import spec_of as _research_spec
+    if _research_spec(payload) is not None and generation_mode != "purged_oof":
+        raise ValueError("research_arm_requires_purged_oof_fold")
 
     dataset_source = load_sequence_dataset(payload)
     from .full_fit_scope import sequence_records as scoped_sequence_records

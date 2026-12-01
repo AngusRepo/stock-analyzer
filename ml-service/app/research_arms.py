@@ -188,3 +188,71 @@ def enabled_arms(payload: dict | None) -> list[str]:
     if unknown:
         raise ValueError("research_arm_unknown:" + ",".join(unknown))
     return list(dict.fromkeys(names)) if names else list(arms)
+
+
+# T5 (NEW-64): the training image's library versions, recorded (never checked) next to the evidence.
+RUNTIME_PACKAGES = ("neuralforecast", "torch", "pytorch-lightning", "torch-geometric", "numpy", "pandas",
+                    "polars", "scikit-learn", "lightgbm")
+
+
+def runtime_packages() -> dict[str, str | None]:
+    from importlib.metadata import PackageNotFoundError, version
+    out: dict[str, str | None] = {}
+    for name in RUNTIME_PACKAGES:
+        try:
+            out[name] = version(name)
+        except PackageNotFoundError:
+            out[name] = None
+    return out
+
+
+# ------------------------------------------------------------------------------------------ trainer options
+# C28-10: GraphSAGE conv2 activation. "relu" is the formal default and is never written into an artifact,
+# so a formal artifact keeps its bytes; serving (gnn_batch_runtime) reads architecture.conv2_activation and
+# treats a missing key as relu.
+GNN_CONV2_ACTIVATIONS = ("relu", "leaky_relu_0.01")
+# C28-11 T2 (HL3-3): what replaces a zero IQR. None is the formal behaviour (scale 1).
+SCALE_FALLBACKS = ("mad_std",)
+SCALE_EPS = 1e-9
+
+
+def gnn_conv2_activation(payload: dict | None) -> str:
+    value = str((payload or {}).get("gnn_conv2_activation") or "relu")
+    if value not in GNN_CONV2_ACTIVATIONS:
+        raise ValueError(f"gnn_conv2_activation_invalid:{value}")
+    return value
+
+
+def scale_fallback_mode(payload: dict | None) -> str | None:
+    value = (payload or {}).get("standardization_scale_fallback")
+    if value is None:
+        return None
+    if value not in SCALE_FALLBACKS:
+        raise ValueError(f"standardization_scale_fallback_invalid:{value}")
+    return str(value)
+
+
+def fallback_scales(x_train, medians, scales, mode: str | None):
+    """Replace the scale of every column whose IQR is not usable (<= SCALE_EPS or non-finite):
+    1.4826 * MAD, else the std, else 1 (a constant column). Only those columns are read.
+    Returns (scales, report); mode None returns the scales untouched and no report.
+    (An IQR of 0 puts half the mass on one value, so the MAD is usually 0 too and the std decides.)"""
+    import numpy as np
+    if mode is None:
+        return scales, None
+    scales = np.asarray(scales, dtype=np.float32).copy()
+    bad = np.flatnonzero(~(np.isfinite(scales) & (np.abs(scales) > SCALE_EPS)))
+    used: dict[str, list[int]] = {"mad": [], "std": [], "constant": []}
+    for col in bad.tolist():
+        column = np.asarray(x_train[:, col], dtype=np.float64)
+        column = column[np.isfinite(column)]
+        mad = float(np.median(np.abs(column - float(medians[col])))) * 1.4826 if column.size else 0.0
+        std = float(np.std(column)) if column.size else 0.0
+        if mad > SCALE_EPS:
+            scales[col], kind = mad, "mad"
+        elif std > SCALE_EPS:
+            scales[col], kind = std, "std"
+        else:
+            scales[col], kind = 1.0, "constant"
+        used[kind].append(int(col))
+    return scales.astype(np.float32), {"mode": mode, "iqr_zero_columns": [int(c) for c in bad.tolist()], **used}

@@ -117,11 +117,18 @@ def _robust_standardize(
     x_all: np.ndarray,
     *,
     clip_value: float | None = DEFAULT_STANDARDIZATION_CLIP,
+    scale_fallback: str | None = None,
+    fallback_report: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     medians = np.nanmedian(x_train, axis=0).astype(np.float32)
     q75 = np.nanpercentile(x_train, 75, axis=0).astype(np.float32)
     q25 = np.nanpercentile(x_train, 25, axis=0).astype(np.float32)
     scales = (q75 - q25).astype(np.float32)
+    if scale_fallback is not None:  # research arm only (C28-11 T2); the formal path never enters here
+        from .research_arms import fallback_scales
+        scales, report = fallback_scales(x_train, medians, scales, scale_fallback)
+        if fallback_report is not None:
+            fallback_report.update(report)
     scales = np.where(np.isfinite(scales) & (np.abs(scales) > 1e-9), scales, 1.0).astype(np.float32)
     medians = np.nan_to_num(medians, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     # One full-size buffer, updated in place: the same element-wise operations as out-of-place, so the same
@@ -211,11 +218,12 @@ def _date_fold_metrics(dates: np.ndarray, pred: np.ndarray, y_actual: np.ndarray
     }]
 
 
-def _save_artifact(*, bucket, model, version: str, metadata: dict, folder: str = "tabm") -> dict:
+def _save_artifact(*, bucket, model, version: str, metadata: dict, folder: str = "tabm",
+                   root: str = "universal") -> dict:
     import torch
 
-    artifact_path = f"universal/{folder}/{version}.pt"
-    metadata_path = f"universal/{folder}/metadata_{version}.json"
+    artifact_path = f"{root}/{folder}/{version}.pt"
+    metadata_path = f"{root}/{folder}/metadata_{version}.json"
     payload = {
         "state_dict": model.state_dict(),
         "architecture": metadata["architecture"],
@@ -276,12 +284,32 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
 
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     payload.setdefault("batch_count", int(payload.get("batch_count") or DEFAULT_BATCH_COUNT))
+    from . import research_arms
+    research = research_arms.spec_of(payload)  # None on every formal run
+    scale_fallback = research_arms.scale_fallback_mode(payload)
+    if research is None and scale_fallback is not None:
+        raise ValueError("tabm_research_option_outside_research_arm")
+    if research is not None and (market_conditioner is not None or full_fit or generation_mode != "purged_oof"):
+        raise ValueError("research_arm_requires_purged_oof_fold")
 
-    # A market challenger container runs one fold after another on one sealed prep: build its dataset once.
-    dataset = (load_tabular_dataset(payload) if market_conditioner is None
+    # A market challenger (or research arm) container runs one fold after another on one sealed prep:
+    # build its dataset once.
+    dataset = (load_tabular_dataset(payload) if market_conditioner is None and research is None
                else load_tabular_dataset_reused(payload))
+    transform = research_arms.data_transform(payload)
+    research_transform_receipt = None
+    if transform is not None:  # data-side research arm, right after the prep load (as apply_block)
+        arrays = transform(dict(X=dataset.X, target_returns=dataset.target_returns, dates=dataset.dates,
+                                sectors=dataset.sectors, symbols=dataset.symbols, markets=dataset.markets,
+                                label_known_dates=dataset.label_known_dates,
+                                feature_names=list(dataset.feature_names)), payload=payload)
+        (dataset.X, dataset.target_returns, dataset.dates, dataset.sectors, dataset.symbols, dataset.markets,
+         dataset.label_known_dates) = (arrays[key] for key in (
+            "X", "target_returns", "dates", "sectors", "symbols", "markets", "label_known_dates"))
+        dataset.feature_names, research_transform_receipt = list(arrays["feature_names"]), arrays.get("receipt")
     feature_semantic = payload_semantic(payload)
-    if feature_semantic == FEATURE131_SEMANTIC and list(dataset.feature_names) != list(FEATURES131):
+    if (feature_semantic == FEATURE131_SEMANTIC and list(dataset.feature_names) != list(FEATURES131)
+            and research_transform_receipt is None):
         raise ValueError("formal131_training_inventory_mismatch")
     base_finite = None
     if market_conditioner is not None:
@@ -371,7 +399,9 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         if 0 < max_rows < len(y):
             raise ValueError("deployment_refit_row_truncation_forbidden")
     train_fit_idx = _subsample_indices(train_idx, max_rows=max_rows)
-    x, medians, scales = _robust_standardize(x_raw[train_fit_idx], x_raw, clip_value=standardization_clip)
+    scale_fallback_report: dict = {}
+    x, medians, scales = _robust_standardize(x_raw[train_fit_idx], x_raw, clip_value=standardization_clip,
+                                             scale_fallback=scale_fallback, fallback_report=scale_fallback_report)
 
     import torch
 
@@ -508,6 +538,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
             "medians": [float(value) for value in medians.tolist()],
             "scales": [float(value) for value in scales.tolist()],
             "clip_value": standardization_clip,
+            **({"scale_fallback": scale_fallback_report} if scale_fallback is not None else {}),
         },
         "architecture": architecture,
         "output_transform": "sigmoid",
@@ -539,13 +570,17 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         **({"model_training_config_attestation": training_config_attestation} if training_config_attestation else {}),
         "training_params": training_params,
         "market_lanes": sorted({str(value) for value in sectors.tolist()})[:20],
+        **({"research_arm": {**research, "data_transform_receipt": research_transform_receipt}}
+           if research is not None else {}),
     }, prep_lineage)
     stage_t0 = time.time()
     if release_alias:
         from .market_conditioner_release import artifact_conditioner_metadata
         metadata["market_conditioner"] = artifact_conditioner_metadata(market_conditioner)
-    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
-                           folder=artifact_model.lower())
+    saved = (_save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
+                            folder=artifact_model.lower()) if research is None else
+             _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
+                            root=research_arms.artifact_folder(payload, ""), folder="fold"))
     oof_artifact = None
     if generation_mode == "purged_oof":
         from .oof_lineage import save_oof_prediction_artifact
@@ -553,10 +588,10 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         oof_artifact = save_oof_prediction_artifact(
             feature_semantic_version=feature_semantic,
             bucket=bucket,
-            gcs_prefix=gcs_prefix,
+            gcs_prefix=research_arms.oof_output_prefix(payload, gcs_prefix),
             cohort_id=str(payload.get("cohort_id") or ""),
             fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            model_name=(market_conditioner or {}).get("alias") or MODEL_NAME,
+            model_name=(market_conditioner or {}).get("alias") or research_arms.oof_model_name(payload, MODEL_NAME),
             artifact_version=version,
             raw_scores=pred,
             targets=target_returns[test_idx],

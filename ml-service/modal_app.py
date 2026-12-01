@@ -3314,6 +3314,163 @@ def _oof_coverage_contract(model_cpcv: object) -> dict | None:
     }
 
 
+def _wf_fold_train_payload(payload: dict, window: dict, *, cohort_id: str, batch_count, full137, feature_semantic: str,
+                           generation_mode: str) -> dict:
+    """The payload every fold trainer of one walk-forward window starts from (formal families, market
+    challengers and research arms alike)."""
+    from app.formal_feature_contract import FEATURE131_SEMANTIC
+    wid = window["window_id"]
+    return {
+        "window_id": wid,
+        "train_start": window["train_start"],
+        "train_end": window["train_end"],
+        "test_start": window["test_start"],
+        "test_end": window["test_end"],
+        "batch_count": batch_count,
+        "skip_feature_pool": full137,
+        "feature_release_mode": ("approved_full131_v1" if feature_semantic == FEATURE131_SEMANTIC else "accepted_ab_full137") if full137 else None,
+        "feature_semantic_version": feature_semantic,
+        "generation_mode": generation_mode,
+        "cohort_id": cohort_id,
+        "fold_id": f"w{wid}",
+        "output_model_version": f"{cohort_id}-w{wid}",
+        "version": f"{cohort_id}-w{wid}",
+        "prep_gcs_prefix": str(payload.get("prep_gcs_prefix") or "universal"),
+        "gcs_prefix": str(payload.get("prep_gcs_prefix") or "universal"),
+        "sequence_gcs_prefix": str(payload.get("sequence_gcs_prefix") or payload.get("prep_gcs_prefix") or "universal"),
+        "sequence_batch_count": int(payload.get("sequence_batch_count") or 5),
+        "validation_folds": int(payload.get("sequence_validation_folds") or 8),
+
+        "register_challengers": False,
+    }
+
+
+def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manifest_path: str, profile_schema: str,
+                         fold_cohort_id: str, batch_count, full137, feature_semantic: str, generation_mode: str):
+    """Spawn research_arm_orchestrator for an R33 cohort; returns the call id or None. Never raises: a research
+    arm must not fail or delay the formal walk-forward (its outcome lives under research_ab/ only)."""
+    try:
+        from app.formal_feature_contract import R33_PROFILE
+        from app.research_arms import enabled_arms
+        if profile_schema != R33_PROFILE:
+            return None
+        arms = enabled_arms(payload)
+        if not arms:
+            print("[WF-Orchestrator] research arms disabled")
+            return None
+        from services.active8_release_model_profiles import release_model_payload
+        from app.research_arms import RESEARCH_ARMS
+        families = {RESEARCH_ARMS[name].base_model for name in arms}
+        request = {
+            "cohort_id": str(manifest["cohort_id"]),
+            "manifest_path": manifest_path,
+            "manifest_checksum": manifest.get("manifest_checksum"),
+            "arms": arms,
+            "fold_payloads": [_wf_fold_train_payload(payload, window, cohort_id=fold_cohort_id, batch_count=batch_count,
+                                                     full137=full137, feature_semantic=feature_semantic,
+                                                     generation_mode=generation_mode) for window in windows],
+            "family_payloads": {name: release_model_payload(name, schema_version=profile_schema) for name in sorted(families)},
+            **{key: payload[key] for key in ("research_arms_deadline_utc", "research_arms_gpu_parallel",
+                                             "research_arms_max_wait_s") if payload.get(key) is not None},
+        }
+        call = research_arm_orchestrator.spawn(request)
+        call_id = getattr(call, "object_id", None)
+        print(f"[WF-Orchestrator] research arms spawned call={call_id} arms={arms}")
+        return call_id
+    except Exception as exc:  # noqa: BLE001 - research only; the formal result is already published.
+        print(f"[WF-Orchestrator] research arms not spawned: {type(exc).__name__}: {str(exc)[:300]}")
+        return None
+
+
+# Research A/B arms (app.research_arms, C28-11 / KD-10 / KD-11): own functions and container pools, so a
+# research input never queues in a formal family's pool (GNN / TabM / PatchTST / iTransformer each run on one
+# container); the runner starts them only once the formal full-fit is settled. Fold OOF only, never released.
+@app.function(cpu=1, memory=4096, timeout=86400, scaledown_window=60, max_containers=1)
+def research_arm_orchestrator(request: dict) -> dict:
+    """Waits for the formal full-fit, trains every (arm, fold), writes receipts and the pairwise report under
+    research_ab/<cohort_id>/ (app.research_ab_runner). Never touches the manifest, S, full-fit or a pointer."""
+    _setup_env()
+    import asyncio
+    from google.cloud import storage
+    from app.research_ab_runner import run
+    bucket = storage.Client().bucket(_get_gcs_bucket_name())
+    functions = {"train_research_arm_gpu": train_research_arm_gpu, "train_research_arm_cpu": train_research_arm_cpu}
+
+    async def launch(name: str, payload: dict):
+        return await functions[name].spawn.aio(payload)
+    return asyncio.run(run(request, bucket=bucket, launch=launch))
+
+
+def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
+    from app.research_arms import spec_of
+    try:
+        spec = spec_of(payload)
+        if spec is None:
+            raise ValueError("research_arm_spec_missing")
+        base = spec["base_model"]
+        if gpu and base == "GNN":
+            from app.gnn_training import train_graphsage_universal
+            _prepare_training_input_cache_for_payload(payload)
+            return train_graphsage_universal(payload)
+        if gpu and base == "TabM":
+            from app.tabm_training import train_tabm_universal as _train_tabm
+            _prepare_training_input_cache_for_payload(payload)
+            return _train_tabm(payload)
+        if gpu and base == "PatchTST":
+            # The formal entrypoint's own body (same kwargs), run in this container.
+            return train_patchtst_universal.local(payload)
+        if gpu and base == "iTransformer":
+            from app.itransformer_training import train_itransformer_universal as _train_itr
+            return _train_itr(payload)
+        if not gpu and base in ("LightGBM", "ExtraTrees"):
+            # Tree arms (data side): app.research_tree.train_research_tree_fold(payload) owns the tree fold.
+            from app.research_tree import train_research_tree_fold
+            _prepare_training_input_cache_for_payload(payload)
+            return train_research_tree_fold(payload)
+        raise ValueError(f"research_arm_base_unsupported:{base}:gpu={gpu}")
+    except Exception as e:  # noqa: BLE001 - a research fold reports, never raises (its receipt records it)
+        import traceback
+        return {"error": f"{type(e).__name__}:{str(e)[:1500]}", "trace": traceback.format_exc()[-2000:],
+                "model": ((payload or {}).get("research_arm") or {}).get("alias")}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=16384,
+    gpu="L4",
+    timeout=7200,
+    scaledown_window=60,
+    max_containers=2,   # research_ab_runner.DEFAULT_GPU_PARALLEL: at most two research L4s at a time.
+)
+def train_research_arm_gpu(payload: dict) -> dict:
+    """One research arm, one fold, on a GNN / TabM / PatchTST / iTransformer base."""
+    billing_start = _input_billing_start()
+    _setup_env()
+    result = _research_arm_fold(payload, gpu=True)
+    result = result if isinstance(result, dict) else {"error": "research_arm_result_invalid"}
+    result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+    return result
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=2,
+    memory=16384,
+    timeout=7200,
+    scaledown_window=60,
+    max_containers=4,
+)
+def train_research_arm_cpu(payload: dict) -> dict:
+    """One research arm, one fold, on a LightGBM / ExtraTrees base."""
+    billing_start = _input_billing_start()
+    _setup_env()
+    result = _research_arm_fold(payload, gpu=False)
+    result = result if isinstance(result, dict) else {"error": "research_arm_result_invalid"}
+    result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+    return result
+
+
 @app.function(
     cpu=1,
     memory=2048,
@@ -3678,29 +3835,9 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             result["hmm_result"] = {"error": str(e)}
 
         # Step 2+3: active tree family
-        train_payload = {
-            "window_id": wid,
-            "train_start": window["train_start"],
-            "train_end": window["train_end"],
-            "test_start": window["test_start"],
-            "test_end": window["test_end"],
-            "batch_count": batch_count,
-            "skip_feature_pool": full137,
-            "feature_release_mode": ("approved_full131_v1" if feature_semantic == FEATURE131_SEMANTIC else "accepted_ab_full137") if full137 else None,
-            "feature_semantic_version": feature_semantic,
-            "generation_mode": generation_mode,
-            "cohort_id": cohort_id,
-            "fold_id": f"w{wid}",
-            "output_model_version": f"{cohort_id}-w{wid}",
-            "version": f"{cohort_id}-w{wid}",
-            "prep_gcs_prefix": str(payload.get("prep_gcs_prefix") or "universal"),
-            "gcs_prefix": str(payload.get("prep_gcs_prefix") or "universal"),
-            "sequence_gcs_prefix": str(payload.get("sequence_gcs_prefix") or payload.get("prep_gcs_prefix") or "universal"),
-            "sequence_batch_count": int(payload.get("sequence_batch_count") or 5),
-            "validation_folds": int(payload.get("sequence_validation_folds") or 8),
-
-            "register_challengers": False,
-        }
+        train_payload = _wf_fold_train_payload(
+            payload, window, cohort_id=cohort_id, batch_count=batch_count, full137=full137,
+            feature_semantic=feature_semantic, generation_mode=generation_mode)
 
         requested = set(models)
         need_tree = bool(requested.intersection({"LightGBM", "XGBoost", "ExtraTrees"}))
@@ -4092,6 +4229,13 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         print(f"[WF-Orchestrator] Persist failed: {e}")
         raise RuntimeError(f"active8_oof_manifest_persist_failed:{e}") from e
 
+    # Research A/B arms (app.research_arms): only after the formal manifest exists, fire-and-forget, and
+    # nothing they do (or fail to do) is written into the manifest or this return value.
+    _spawn_research_arms(payload, windows, manifest=manifest, manifest_path=gcs_path, profile_schema=profile_schema,
+                         fold_cohort_id=str(payload.get("cohort_id") or f"active8-oof-{start_date}-{end_date}"),
+                         batch_count=batch_count, full137=full137, feature_semantic=feature_semantic,
+                         generation_mode=generation_mode)
+
     return {
         "gcs_path": gcs_path,
         "aggregate": aggregate,
@@ -4477,6 +4621,8 @@ def train_patchtst_universal(payload: dict) -> dict:
             test_start=payload.get("test_start"),
             test_end=payload.get("test_end"),
             label_horizon_days=payload.get("label_horizon_days") or 5,
+            # Research arms only (app.research_arms); a formal payload never carries the key.
+            **({"research_arm": payload["research_arm"]} if payload.get("research_arm") is not None else {}),
         )
         if result.get("error"):
             return result

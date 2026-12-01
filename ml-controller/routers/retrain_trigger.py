@@ -969,6 +969,7 @@ def _load_training_maps_from_snapshot(
     as_of_business_date: str | None = None,
     verify_source: bool = False,
     require_full_stock_roster: bool = False,
+    capture_replaces_prices: bool = False,
 ) -> tuple[
     dict[int, list[dict]],
     dict[int, list[dict]],
@@ -1042,24 +1043,32 @@ def _load_training_maps_from_snapshot(
                 continue
             yield r
 
+    # capture_replaces_prices (prep_only): the sealed price capture replaces snapshot prices
+    # and node rebuilds every indicator. Snapshot prices are only compared by date and
+    # count, and snapshot indicators are never read, so neither is expanded (OOM-1106).
+    price_mapper = (lambda r: {"date": r.get("date")}) if capture_replaces_prices else (lambda r: {
+        "date": r.get("date"),
+        "open": r.get("open"),
+        "high": r.get("high"),
+        "low": r.get("low"),
+        "close": r.get("close"),
+        "volume": r.get("volume"),
+        "adj_close": r.get("adj_close"),
+        "avg_price": r.get("avg_price"),
+    })
     prices_map = _group_rows_by_key(
         observed_prices_rows(),
         key="stock_id",
         allowed=stock_id_set,
         limit=prices_lookback,
-        mapper=lambda r: {
-            "date": r.get("date"),
-            "open": r.get("open"),
-            "high": r.get("high"),
-            "low": r.get("low"),
-            "close": r.get("close"),
-            "volume": r.get("volume"),
-            "adj_close": r.get("adj_close"),
-            "avg_price": r.get("avg_price"),
-        },
+        mapper=price_mapper,
     )
     if dropped_null_close:
         logger.warning("[retrain/universal] dropped %d snapshot price rows with NULL close", dropped_null_close)
+    if capture_replaces_prices:
+        # Still read the component once so its integrity check runs as before.
+        next(iter(indicators_rows), None)
+        indicators_rows = ()
     indicators_map = _group_rows_by_key(
         indicators_rows,
         key="stock_id",
@@ -1718,6 +1727,7 @@ async def trigger_universal_retrain(
             as_of_business_date=run_date,
             verify_source=req.prep_only,
             require_full_stock_roster=req.model_profile_schema_version in (*PROFILES131, "active8-release-model-profiles-v4-timexer-price", "active8-release-model-profiles-v4-timexer-exo137"),
+            capture_replaces_prices=req.prep_only,
         )
     except Exception as snapshot_err:  # noqa: BLE001 - D1 fallback keeps retrain available.
         logger.warning("[retrain/universal] GCS snapshot load failed, falling back to D1: %s", snapshot_err)
@@ -1749,6 +1759,8 @@ async def trigger_universal_retrain(
 
     if snapshot_maps:
         prices_map, indicators_map, chips_map, sentiment_map, per_stock_ts_map, dataset_snapshot_info = snapshot_maps
+        # The tuple must not keep the snapshot maps alive after the captures replace them (OOM-1106).
+        snapshot_maps = None
         logger.info(
             "[retrain/universal] GCS snapshot bulk load done: "
             f"snapshot={dataset_snapshot_info.get('snapshot_id')} "
@@ -1790,13 +1802,13 @@ async def trigger_universal_retrain(
             prices_map, indicators_map, price_capture = load_training_price_capture(
                 prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
                 prices_lookback=prices_lookback, run_date=run_date,
-                prior_prices=prices_map, prior_indicators=indicators_map)
+                prior_prices=prices_map, prior_indicators=indicators_map, compact=True)
             chips_map, institutional_capture = load_training_institutional_capture(
                 prep_bucket, price_capture=price_capture, run_date=run_date,
                 stock_rows=stock_rows, prices_map=prices_map, prior_chips=chips_map)
             per_stock_ts_map, market_cap_capture = load_training_market_cap_capture(
                 prep_bucket, price_capture=price_capture, stock_rows=stock_rows,
-                prices_map=prices_map, prior_ts=per_stock_ts_map)
+                prices_map=prices_map, prior_ts=per_stock_ts_map, in_place=True)
             from services.training_auxiliary_capture import load_training_auxiliary_capture
             from services.daily_inference_composition import load_composition
             composition = load_composition(prep_bucket,price_capture=price_capture,run_date=run_date) if req.inference_only else None
@@ -1808,12 +1820,12 @@ async def trigger_universal_retrain(
             per_stock_ts_map, chips_map, auxiliary_capture = load_training_auxiliary_capture(
                 prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
                 prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                **aux_options)
+                in_place=True, **aux_options)
             from services.training_long_sources import bind_long_sources
             per_stock_ts_map, chips_map, long_source_capture = bind_long_sources(
                 prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
                 prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                **({"historical_broker": True} if r33_prep else {}))
+                in_place=True, **({"historical_broker": True} if r33_prep else {}))
             from services.training_global_capture import read_market_history
             verified_market_history, global_capture = read_market_history(prep_bucket,price_capture=price_capture,
                 us_component=dataset_snapshot_info["source_integrity"]["component_meta"]["us_market_signals"])
@@ -1914,6 +1926,14 @@ async def trigger_universal_retrain(
         f"[retrain/universal] Per-stock TS: {len(per_stock_ts_map)} stocks with history, "
         f"{len(rev_rows or [])} revenue rows, margin+shareholding chunked"
     )
+    from services.prep_compact_rows import CompactRowsMap, compact_mapping, materialize_prep_payload, rows_for_payload
+    if isinstance(prices_map, CompactRowsMap):
+        # OOM-1106 B: prices and indicators are already packed by the capture; pack the
+        # last two per-stock sources too. Each batch is expanded only when it is sent.
+        chips_map = compact_mapping(chips_map)
+        per_stock_ts_map = compact_mapping(per_stock_ts_map)
+        logger.info("[retrain/universal] packed prep rows bytes=%d",
+                    sum(m.nbytes for m in (prices_map, indicators_map, chips_map, per_stock_ts_map)))
 
     # ?? 4. Sector encoding ??????????????????????????????????????????????????
     timesfm_l175_feature_release_requested = _timesfm_l175_feature_release_requested(req)
@@ -1998,9 +2018,10 @@ async def trigger_universal_retrain(
             # R33 label venue is per date (C28-02 C3): rows before the current venue's
             # listing date carry no ranked market.
             **({"market_since": row["listed_date"]} if r33_prep and row.get("listed_date") else {}),
-            "prices": px,
-            "indicators": indicators_map.get(sid, []),
-            "chips": chips_map.get(sym, []),
+            "prices": rows_for_payload(prices_map, sid) if isinstance(prices_map, CompactRowsMap) else px,
+            "_sector_px": px[-6:],  # the sector pass reads only the last six bars; removed there
+            "indicators": rows_for_payload(indicators_map, sid),
+            "chips": rows_for_payload(chips_map, sym),
             "sentiment_scores": sentiment_map.get(sid, []),
             "market_env": me_lite,
             "stock_meta": {
@@ -2059,7 +2080,7 @@ async def trigger_universal_retrain(
     # MI-LSTM ?嚗?蝞??Ｘ平撟喳??梢嚗釣??stock_meta
     sector_returns: dict[str, list[tuple[float, float]]] = {}  # tag ??[(return_1d, return_5d), ...]
     for p in per_stock_payloads:
-        px = p["prices"]
+        px = p.pop("_sector_px")
         if len(px) < 6:
             continue
         close_last = float(px[-1].get("close", 0))
@@ -2109,7 +2130,10 @@ async def trigger_universal_retrain(
     # Shared data: pass once per batch, not per stock (saves ~2.5GB memory)
     shared_history = verified_market_history if verified_market_history is not None else asdict(market_env).get("history", {})
     # per_stock_ts: convert int keys to str for JSON serialization
-    ps_ts_str = {str(k): v for k, v in per_stock_ts_map.items()} if per_stock_ts_map else {}
+    if isinstance(per_stock_ts_map, CompactRowsMap):
+        ps_ts_str = {str(k): per_stock_ts_map.packed(k) for k in per_stock_ts_map}
+    else:
+        ps_ts_str = {str(k): v for k, v in per_stock_ts_map.items()} if per_stock_ts_map else {}
 
     prep_semaphore = asyncio.Semaphore(prep_concurrency)
 
@@ -2141,7 +2165,7 @@ async def trigger_universal_retrain(
                 prep_payload["active_features"] = active_features
             if pit_variants:
                 prep_payload["pit_variants"] = pit_variants
-            result = await prep_universal_batch(prep_payload)
+            result = await prep_universal_batch(materialize_prep_payload(prep_payload))
             if not isinstance(result, dict):
                 return {"batch_index": idx, "error": f"invalid prep result type: {type(result).__name__}"}
             result.setdefault("batch_index", idx)

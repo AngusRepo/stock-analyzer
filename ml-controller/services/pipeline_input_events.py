@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from google.api_core.exceptions import NotFound, PreconditionFailed
 from google.cloud import storage
@@ -212,8 +213,15 @@ def defer_prep(*, payloads, receipt_template, lock_key, lock_run_id, pit_variant
     log = logging.getLogger(__name__)
     started = time.monotonic()
 
+    from services.prep_compact_rows import materialize_prep_payload
+    encode_lock = threading.Lock()
+
     def persist(payload):
-        raw = gzip.compress(encoded(payload), mtime=0)
+        # OOM-1106: json.dumps holds the GIL, so encoding one batch at a time costs no
+        # throughput, and only one batch's rows are expanded to Python objects at once.
+        with encode_lock:
+            raw = encoded(materialize_prep_payload(payload))
+        raw = gzip.compress(raw, mtime=0)
         path = PREFIX + 'batches/' + digest(raw) + '.json.gz'
         blob = store.blob(path)
         try:

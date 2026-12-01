@@ -56,6 +56,8 @@ class FinLabBackfillRunRequest(BaseModel):
     key_scope_json: str | None = None
     reuse_successful_artifacts: bool = False
     skip_diff_counts: bool = False
+    # M6: false skips the daily macro-context and external-evidence writebacks (taxonomy-only refresh).
+    post_writebacks: bool = True
     dispatch_attempt: int = Field(1, ge=1, le=5)
     supersede_function_call_id: str | None = None
     dry_run: bool = False

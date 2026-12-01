@@ -7,6 +7,8 @@ export type ActiveMlEnsembleVersion = {
 
 import type { IpoShadowReadModel } from './ipoShadowContract'
 
+export type PipelineSourceErrorKind = 'd1_overloaded' | 'query_failed'
+
 export type CandidateVersionSummary = {
   artifact_id: string | null; checksum: string | null; cohort_id: string | null
   model_version: string | null; trained_until: string | null; generated_date: string | null
@@ -73,6 +75,8 @@ export type PipelineMaturityStage = {
   contribution: string
   production_effect: string
   blockers: string[]
+  // Read failures (a system state, not an unmet gate); kind only.
+  source_errors?: PipelineSourceErrorKind[]
   blocker_groups?: Array<{
     scope: 'offline_candidate' | 'prospective_forward' | 'serving_pointer' | 'frozen_forward' | 'runtime_guard'
     title: string
@@ -211,6 +215,7 @@ export type StrategyRouteBundleMaturity = {
   route_required_dates: number | null
   promoted_run_id: string | null
   blockers: string[]
+  source_errors?: PipelineSourceErrorKind[]
   maturity_projection?: StrategyRouteMaturityProjection
 }
 

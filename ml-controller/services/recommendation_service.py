@@ -40,6 +40,8 @@ from services._predictions_schema import (
 from services.alpha_framework import (
     apply_alpha_context,
     build_alpha_context,
+    build_liquidity_pool,
+    liquidity_pool_member,
     normalize_alpha_policy,
     regime_aware_allocate,
 )
@@ -49,7 +51,7 @@ from services.active_model_policy import (
     gnn_return_history_lookback,
 )
 from services.ensemble_v2 import ENSEMBLE_V2_SEMANTIC_VERSION, build_formal_model_input_contract
-from services.r33_ensemble import RUNTIME_SCHEMA as R33_RUNTIME_SCHEMA
+from services.r33_ensemble import EVIDENCE_KEY as R33_EVIDENCE_KEY, RUNTIME_SCHEMA as R33_RUNTIME_SCHEMA
 from services.fundamental_quality import score_fundamental_quality
 from services.market_segment_policy import is_explicitly_enabled, normalize_segment, policy_for_segment
 from services.decision_owner_contract import resolve_decision_owner_contract
@@ -502,6 +504,9 @@ def _effective_prediction_view(ml: dict | None, use_ensemble_v2: bool = True) ->
         "l4_alpha_ev": ev2.get("l4_alpha_ev") or ml.get("l4_alpha_ev"),
         "signal_source": ev2.get("signal_source") or "active8_ensemble_artifact",
         "signal_raw": ev2.get("signal"),
+        # The risk overlay's extreme-vol gate: E-hat against the serving table's E* (plan A).
+        "r33_expected_excess": (ev2.get("r33") or {}).get("expected_excess"),
+        "extreme_vol_admission": ml.get("extreme_vol_admission"),
     }
 
 def _effective_signal(ml: dict | None, use_ensemble_v2: bool = True) -> str | None:
@@ -1536,6 +1541,17 @@ def filter_and_score_recommendations(
       - Opinion-less symbols contribute 0 (NEUTRAL default)
     """
     payload_by_sym = {p["symbol"]: p for p in payloads}
+    # The relative liquidity ban's pool: the day's screener names the R33 rank pool scored (the
+    # names L4 can buy), taken before any is filtered. Every name is judged against it.
+    liquidity_pool = build_liquidity_pool(
+        [payload_by_sym.get(rec["symbol"]) for rec in screener_recs
+         if isinstance(predictions.get(rec["symbol"]), dict)
+         and liquidity_pool_member(predictions[rec["symbol"]].get(R33_EVIDENCE_KEY))], signal_date=run_date)
+    if screener_recs and not (liquidity_pool["pool_median_lots20"] or 0) > 0:
+        # Fail-closed, not silent: every name is blocked (pool_median_unavailable) today.
+        logger.warning("[Recommendation] liquidity ban: no pool median (scored pool %s of %s names, %s with lots20); "
+                       "every buy is blocked", liquidity_pool["pool_size"], len(screener_recs),
+                       liquidity_pool["pool_lots20_observed"])
     final: list[dict] = []
     filtered_diagnostics: dict[str, dict[str, Any]] = {}
     sell_count = 0
@@ -1840,7 +1856,8 @@ def filter_and_score_recommendations(
         if existing_score_components:
             row["score_components"] = existing_score_components
         if regime_label:
-            alpha_context = build_alpha_context(row, eff_ml, payload, regime_label, regime_surface=regime_surface, policy=alpha_policy)
+            alpha_context = build_alpha_context(row, eff_ml, payload, regime_label, regime_surface=regime_surface,
+                                                policy=alpha_policy, liquidity_pool=liquidity_pool)
             apply_alpha_context(row, ml, alpha_context)
         market_context = build_runtime_market_context(
             signal_date=str(rec.get("date") or run_date or "")[:10],

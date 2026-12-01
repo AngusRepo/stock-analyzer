@@ -101,6 +101,25 @@ export async function loadPrimaryFinLabIndustries(
   return new Map((results ?? []).map((row) => [String(row.symbol), String(row.tag)]))
 }
 
+/** M6: once a weekly taxonomy refresh has written the owner, project it onto core stocks.sector. */
+export async function completeFinLabTaxonomyRefresh(env: Bindings, summary: string): Promise<{
+  status: 'success' | 'error'
+  summary: string
+  error?: string
+}> {
+  try {
+    const projection = await syncFinLabIndustryProjection(env)
+    return {
+      status: 'success',
+      summary: `${summary} projection canonical_symbols=${projection.canonical_symbols} `
+        + `core_symbols=${projection.core_symbols} updated=${projection.updated} cleared=${projection.cleared}`,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return { status: 'error', summary: `${summary} projection=failed`, error: `sector_projection_failed: ${message}` }
+  }
+}
+
 export async function syncFinLabIndustryProjection(env: Bindings): Promise<{
   owner: typeof FINLAB_TAXONOMY_OWNER
   canonical_symbols: number

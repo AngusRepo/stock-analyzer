@@ -6,6 +6,16 @@ from services.l4_distribution import digest
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 
 SCHEMA='l4-sealed-execution-v1'
+# A reduction worth at most this much NAV (NT$) is not an exit: no rule is sealed for it, and the
+# stress scenarios treat it as held. One predicate for both, so a 1-ulp target below current
+# (11/27 9925 at a 2.8 fee discount: NT$6.6e-12) can never reach a missing rule.
+REDUCTION_TOLERANCE=1e-8
+
+def reduction_value(current_weight, target_weight, nav):
+    return max(0.,current_weight-target_weight)*nav
+
+def is_reduction(current_weight, target_weight, nav):
+    return reduction_value(current_weight,target_weight,nav)>REDUCTION_TOLERANCE
 
 def execution_inputs(policy, runtime, symbols, model_checksum, signal_date, covariance_horizon):
     config=policy.get('sealedExecution')
@@ -123,8 +133,8 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     buy_capacity={s:max(0.,targets[i]-current[i])*nav for i,s in enumerate(symbols)}
     used={s:0. for s in symbols};rules={}
     for i,s in enumerate(symbols):
-        reduction=max(0.,current[i]-targets[i])*nav
-        if reduction<=1e-8:continue
+        if not is_reduction(current[i],targets[i],nav):continue
+        reduction=reduction_value(current[i],targets[i],nav)
         # Hard infeasibility and cash-preferred exits never wait for replacement.
         if not hold['feasible'] or mu[i]<=0 or hold['utility']<=cash['utility']:
             rules[s]={'mode':'unconditional','reason':'cash_or_risk_preferred'};continue
@@ -151,7 +161,7 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         ('missing_'+s,{v:float(v!=s) for v in symbols}) for s in symbols if buy_capacity[s]>0]:
         w=current+np.maximum(targets-current,0)*np.array([fills.get(s,0.) for s in symbols])
         for i,s in enumerate(symbols):
-            if targets[i]>=current[i]:continue
+            if not is_reduction(current[i],targets[i],nav):continue
             rule=rules[s]
             passed=rule['mode']=='unconditional' or rule['mode']=='selected_ready_or_filled' and all(
                 buy_capacity[r['symbol']]*fills.get(r['symbol'],0.)>=r['credit_end']-1e-8 for r in rule['credits'])

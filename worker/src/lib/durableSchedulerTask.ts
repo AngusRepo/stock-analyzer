@@ -274,14 +274,74 @@ export type DurableSchedulerTaskRunner = (
   runDate: string,
 ) => Promise<DurableTaskResult | MaintenanceLeaseBusy>
 
+// The 23:15 TW external-evidence tick reads the day's daily_recommendations. When the evening chain
+// lands them later (10/22, 10/27, 10/29, 10/30, 11/10, 11/16, 11/26, 11/27) the run used to
+// materialize 0 stock_theme_features and still report ready. It now waits for them through the bounded
+// durable recovery (one re-check per TW checkpoint, DURABLE_TASK_RECOVERY_MAX_ATTEMPTS in all), then errors.
+const EXTERNAL_EVIDENCE_RECOMMENDATION_CHECKPOINT_HOURS_TW = [24, 26, 32] // 00:00, 02:00, 08:00 TW next day
+
+function utcLeaseTimestamp(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+/** Next recommendation re-check for runDate, or null once the last checkpoint has passed. */
+export function externalEvidenceRecommendationWait(runDate: string, nowMs = Date.now()): MaintenanceLeaseBusy | null {
+  const dayStartMs = Date.parse(`${runDate}T00:00:00+08:00`)
+  if (!Number.isFinite(dayStartMs)) throw new Error(`external_evidence_run_date_invalid:${runDate}`)
+  const next = EXTERNAL_EVIDENCE_RECOMMENDATION_CHECKPOINT_HOURS_TW
+    .map((hours) => dayStartMs + hours * 3600_000)
+    .find((checkpointMs) => checkpointMs > nowMs + 60_000)
+  if (next === undefined) return null
+  const leaseExpiresAt = utcLeaseTimestamp(next)
+  return {
+    skipped: true,
+    reason: `awaiting_daily_recommendations:${runDate}:next_check=${leaseExpiresAt.replace(' ', 'T')}Z`,
+    leaseGroup: `external_evidence:${runDate}`,
+    holderTaskName: 'daily-recommendations',
+    holderOwnerId: `daily_recommendations:${runDate}`,
+    leaseExpiresAt,
+  }
+}
+
+async function countDailyRecommendations(env: Bindings, runDate: string): Promise<number> {
+  const row = await databaseForDataDomain(env, 'core')
+    .prepare('SELECT COUNT(*) AS n FROM daily_recommendations WHERE date = ?')
+    .bind(runDate)
+    .first<{ n?: number | null }>()
+  return Number(row?.n ?? 0)
+}
+
+function awaitDailyRecommendations(runDate: string, nowMs?: number): MaintenanceLeaseBusy {
+  const wait = externalEvidenceRecommendationWait(runDate, nowMs)
+  if (!wait) {
+    throw new Error(`external evidence daily_recommendations missing past last checkpoint target=${runDate}`)
+  }
+  return wait
+}
+
+export async function runExternalEvidenceDurableTask(
+  env: Bindings,
+  runDate: string,
+  deps: {
+    countRecommendations?: (env: Bindings, runDate: string) => Promise<number>
+    materialize?: typeof runExternalEvidenceMaterializeDetailed
+    nowMs?: number
+  } = {},
+): Promise<DurableTaskResult | MaintenanceLeaseBusy> {
+  const recommendations = await (deps.countRecommendations ?? countDailyRecommendations)(env, runDate)
+  if (recommendations <= 0) return awaitDailyRecommendations(runDate, deps.nowMs)
+  const result = await (deps.materialize ?? runExternalEvidenceMaterializeDetailed)(env, runDate)
+  if (result.awaitingRecommendations) return awaitDailyRecommendations(runDate, deps.nowMs)
+  return { summary: result.summary, receipt: result.receipt, d1Stats: result.d1Stats }
+}
+
 async function runDurableTask(
   task: NonNullable<UpdateQueueMsg['scheduledTask']>,
   env: Bindings,
   runDate: string,
 ): Promise<DurableTaskResult | MaintenanceLeaseBusy> {
   if (task === 'external-evidence') {
-    const result = await runExternalEvidenceMaterializeDetailed(env, runDate)
-    return { summary: result.summary, receipt: result.receipt, d1Stats: result.d1Stats }
+    return runExternalEvidenceDurableTask(env, runDate)
   }
   if (task === 's12-smcvwap-calibration') {
     const [
@@ -488,7 +548,7 @@ export async function processDurableSchedulerTask(
       const result = {
         status: 'running' as const,
         summary: [
-          'durable_duplicate_ack',
+          taskResult.reason.startsWith('awaiting_') ? 'durable_dependency_wait' : 'durable_duplicate_ack',
           taskResult.reason,
           `owner=${taskResult.holderOwnerId}`,
           `recovery=${recovery.reason}`,

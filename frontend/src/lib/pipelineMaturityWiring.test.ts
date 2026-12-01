@@ -20,22 +20,22 @@ test('NAV panel exposes preserved pre-outcome separately and renders optional di
   assert.equal(panel.match(/metrics=\{offlineDiagnosticMetrics\}/g)?.length, 1)
 })
 
-test('Pipeline page renders maturity evidence after the daily flow', () => {
+test('Pipeline page reads the L4 plan from maturity but no longer renders the maturity sections', () => {
+  // 2026-12-01 v3 (Wei-approved mock): the maturity contribution block and the L4 detail panel left the flow page.
+  // The maturity component file stays (ml-controller test_nav_candidate_decision still renders it); L4DistributionPanel had no other user and was deleted.
+  assert(!page.includes('PipelineMaturityContribution'))
+  assert(!page.includes('L4DistributionPanel'))
+  assert(!fs.existsSync(path.join(root, 'components/L4DistributionPanel.tsx')))
+  // L4 targets still come from today's maturity packet (independent of the recommendation fallback date).
   assert(page.includes('dashboardV4Api.pipelineMaturity(today)'))
   assert(!page.includes('dashboardV4Api.pipelineMaturity(recDate)'))
-  assert(page.includes('<PipelineMaturityContribution'))
-  assert(page.indexOf('<PipelineMaturityContribution') > page.indexOf('<ExecutionFlowColumn'))
+  assert(page.includes('maturityData?.l4_distribution'))
   assert(!page.includes('RecommendationSummaryColumn'))
-  assert(!page.includes('title="今日推薦股票"'))
+  assert(!page.includes('<details'))
   // Each stage spans the full width (metrics | blockers+lineage inside); no narrow 3-column grid with nested columns.
   assert(!panel.includes('lg:grid-cols-[minmax(0,32fr)_minmax(0,32fr)_minmax(0,36fr)]'))
   assert(panel.includes('lg:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]'))
   assert(panel.includes('upstreamStages.map'))
-  assert(page.includes('<L4DistributionPanel data={l4Distribution} />'))
-  // L4 allocation renders in place as a full-width section instead of a collapsed block inside the narrow funnel column.
-  assert(page.includes('L4 · 配置詳情</h2>'))
-  assert(!page.includes('<details'))
-  assert(page.includes('l4Distribution={maturityData?.l4_distribution}'))
   assert(!panel.includes('L4DistributionPanel'))
   assert(!panel.includes('NavCollectionSummary'))
   assert(!panel.includes('expectedReturnStages.map'), 'single L4 owner replaces legacy duplicate EV cards')
@@ -59,8 +59,8 @@ test('maturity panel exposes independent maturity owners without pretending to b
   assert(panel.includes('完整 L3 訊號 → 三頭 L4 → sparse＋OPB'))
   assert(!panel.includes('B 主策略帳務'))
   assert(!panel.includes('尚未正式採用'))
-  assert(page.includes("title: 'L1.5 ↔ L3 Conflict Audit'"))
-  assert(page.includes('telemetry only, never a serving gate'))
+  // The flow page's never-rendered layer trace (incl. the L3.5 conflict audit row) was removed 2026-12-01.
+  assert(!page.includes('L1.5 ↔ L3 Conflict Audit'))
 })
 
 test('maturity lineage labels cadence, role, availability, and comparable contract explicitly', () => {
@@ -112,12 +112,11 @@ test('maturity lineage labels cadence, role, availability, and comparable contra
   assert(panel.includes("每一日仍須完整 V5 carrier、T+5 outcome、canonical identity 與 re-audit 全部通過"))
 })
 
-test('L4 panel never formats missing loss-distribution fields as NaN%', () => {
-  // 2026-11-28: r33-roster-isotonic-v1 distribution carries only the mean (no p_loss/gain/loss) → live page showed NaN%.
-  const l4 = fs.readFileSync(path.join(root, 'components/L4DistributionPanel.tsx'), 'utf8')
-  assert(!/pct\(target\.distribution\.(p_loss|gain|loss)\)/.test(l4), 'loss fields must go through the finite guard')
-  assert(l4.includes('Number.isFinite(value)'))
-  assert(l4.includes('hasLossDistribution &&'))
-  assert(l4.includes('只輸出五日預期收益，不提供虧損機率與獲利／虧損幅度'))
+test('L4 numbers on the flow page never format missing values as NaN%', () => {
+  // 2026-11-28: r33-roster-isotonic-v1 carries only the mean → the old L4 panel showed NaN%.
+  // The flow page formats every L4 percentage through one finite guard and shows "—" otherwise.
+  assert(page.includes("return n == null ? '—' : `${(n * 100).toFixed(digits)}%`"))
+  assert(page.includes('signedPctText(row.target?.expected_return_gross, 2)'))
+  assert(!/\(target\.(weight|expected_return_gross)\s*\*\s*100\)/.test(page))
   assert(contract.includes('p_loss?:number'))
 })

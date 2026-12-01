@@ -139,6 +139,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'weekly-drift-retrain', name: 'Weekly Drift Candidate', schedule: 'Manual, approval-gated shadow candidate', cron: '', group: 'weekly' },
 
   { id: 'sector-leaders', name: 'Sector Leaders', schedule: 'Sunday 06:30', cron: '30 22 * * 6', group: 'weekly' },
+  { id: 'finlab-taxonomy-refresh', name: 'FinLab Taxonomy Refresh', schedule: 'Sunday 07:00', cron: '0 23 * * 6', group: 'weekly' },
   { id: 'monthly-optuna', name: 'Monthly Optuna', schedule: 'First Sat 16:00', cron: 'first saturday of month 16:00 taipei', group: 'monthly' },
   { id: 'active8-oof-monthly', name: 'Active-8 Monthly Release Train', schedule: 'First Sunday 02:00', cron: 'first sunday of month 02:00 taipei', group: 'monthly' },
 

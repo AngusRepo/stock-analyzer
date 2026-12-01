@@ -7,6 +7,7 @@ import { authorize } from './auth'
 import { capacityReport } from './capacity'
 import { chainAlertsReport, chainHistoryReport, chainStateReport, chainTimelineReport, isoStamp } from './chain'
 import { dataReadinessReport } from './dataReadiness'
+import { dataSourcesReport } from './dataSources'
 import { readOnlyEnv, isIsoDate, twDate, type Memo, type MonitoringEnv } from './env'
 import { CHAIN_IDS, isChainId, type ChainId } from './judgment/chainCatalog'
 import { evidenceClocksReport } from './evidenceClocks'
@@ -111,6 +112,8 @@ const V6_SOURCES: Record<string, Route> = {
   '/v1/opb/ledger': { ttl: OPB_TTL_S, params: [], page: '④ OPB reward 帳本（arm replay）落後交易日數', run: (env, nowMs) => opbLedgerReport(env, nowMs) },
   '/v1/models/serving': { ttl: OPB_TTL_S, params: [], page: '④ 模型服務狀態 14 日（每模型每交易日）', run: (env, nowMs) => modelServingReport(env, nowMs) },
   '/v1/serving-guard': { ttl: OPB_TTL_S, params: [], page: '④ ① serving guard（T+5 連續惡化／恢復日數）', run: (env, nowMs) => servingGuardReport(env, nowMs) },
+  '/v1/data-quality/sources': { ttl: OPB_TTL_S, params: [], page: '② 頁底資料來源品質、FinLab 落地（FinLab、PTT、新聞、RSS、GDELT；取代 OBS FinLab Dagster 面板）',
+    run: (env, nowMs) => dataSourcesReport(env, nowMs) },
   '/v1/d1/overloaded': { ttl: SLOW_TTL_S, params: [], page: '① D1 overloaded 次數（24h，scheduler tickets）', run: (env, nowMs) => d1OverloadReport(env, nowMs) },
 }
 export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)

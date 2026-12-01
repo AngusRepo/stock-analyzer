@@ -128,6 +128,7 @@ class UniversalRetrainTriggerRequest(BaseModel):
     pit_certification: dict | None = Field(default=None, description="{receipt, receipt_sha256} from services.pit_certification; forwarded to trainers.")
     force_monthly: bool = Field(default=False, description="Explicit execution lineage. weekly_drift callers must remain false.")
     drift_target_models: list[str] = Field(default_factory=list)
+    release_roster: list[str] | None = Field(default=None, description="Release roster S (slot order) when a subset of the profile's candidates is fit; omitted, the whole profile.")
     drift_target_families: list[str] = Field(default_factory=list)
     train_model_groups: list[str] = Field(default_factory=lambda: ["tree", "dlinear", "patchtst"])
     artifact_lifecycle_targets: list[str] = Field(default_factory=list)
@@ -885,6 +886,10 @@ def _load_timesfm_l175_history(
         run_dt = datetime.now(timezone.utc)
     start_date = (run_dt - timedelta(days=max(1, int(lookback_days)))).strftime("%Y-%m-%d")
     end_date = run_dt.strftime("%Y-%m-%d")
+    # 420 days reach past the 120-day predictions hot window, and the R2 archive is not merged here
+    # (TimesFM L1.75 is retired). Stop with a reason instead of training on a silently cut window.
+    from services.retention_prediction_reads import require_hot_predictions
+    require_hot_predictions(start_date, end_date, "timesfm_l175_history")
 
     history: dict[int, dict[str, dict[str, float]]] = {}
     rows_scanned = 0
@@ -1332,7 +1337,10 @@ async def _dispatch_prebuilt_oof_full_fit(
     if not str(req.prebuilt_prep_source_cohort_id or "").strip():
         raise ValueError("prebuilt_canonical_prep_source_cohort_missing")
     feature_pool_verified: dict[str, object] = {}
-    if "tree" in {str(group).strip().lower() for group in req.train_model_groups}:
+    if (
+        "tree" in {str(group).strip().lower() for group in req.train_model_groups}
+        or req.prebuilt_feature_pool_path
+    ):
         feature_pool_verified = _verify_prebuilt_feature_pool(
             bucket=bucket,
             path=str(req.prebuilt_feature_pool_path or ""),
@@ -1348,6 +1356,7 @@ async def _dispatch_prebuilt_oof_full_fit(
         req.train_model_groups,
         req.artifact_lifecycle_targets,
         model_profile_schema_version=req.model_profile_schema_version,
+        models=req.release_roster,
     )
     req.train_model_groups = release_groups
     req.artifact_lifecycle_targets = release_targets
@@ -1407,6 +1416,7 @@ async def _dispatch_prebuilt_oof_full_fit(
             ),
             producer_source_sha=_runtime_source_sha(),
             model_profile_schema_version=req.model_profile_schema_version,
+            models=req.release_roster,
         ),
         "timesfm_l175_feature_release": {"requested": False},
         "followup_webhook_url": followup_webhook_url,

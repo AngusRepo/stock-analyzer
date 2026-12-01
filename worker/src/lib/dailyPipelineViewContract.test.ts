@@ -89,19 +89,23 @@ test('pipeline strategy summary projects strategy ids in SQL without full eviden
 })
 test('complete counters and same-run signals feed semantic UI metrics', () => {
   const helper = section(routeSource, 'async function buildDailyPipelineSummaries(', 'type DailyPipelineSectorAggregateRow')
-  assert(helper.includes('buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts)'))
+  // Per-layer elimination reasons ride on the same layers (formal ML gate reasons from the same run).
+  assert(helper.includes('buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts, reasonRows)'))
+  assert(helper.includes("AND stage = 'layer3_formal_ml_gate'"))
   assert(helper.includes('emerging_count, metadata, created_at'))
   assert(helper.includes('.bind(date, seedSymbols?.symbols'))
   assert(!helper.includes('created_at>=?'))
   assert(helper.includes('symbol IN (SELECT value FROM json_each(?))'))
-  assert(frontendSource.includes('Array.isArray(row.metrics)'))
+  // v3 flow page consumes the layers (counts + reason_counts) through the convergence builder.
+  assert(frontendSource.includes('funnelSteps(layers)'))
+  assert(frontendSource.includes("Array.isArray(funnelSummary?.layers)"))
 })
 
 test('frontend requests pipeline aggregate with cancellation and independent loading boundaries', () => {
   assert(frontendSource.includes("view: 'pipeline', signal, timeoutMs: 15_000"))
   assert(frontendSource.includes('queryTtl.dailyDecision'))
-  assert(frontendSource.includes('PipelineColumnLoading'))
-  assert(frontendSource.includes('PipelineColumnError'))
+  assert(frontendSource.includes('PipelinePanelLoading'))
+  assert(frontendSource.includes('PipelinePanelError'))
   assert(frontendSource.includes('pbIsError'))
   assert(frontendSource.includes('recIsError'))
   assert(frontendSource.includes('riskAuditIsError'))
@@ -121,4 +125,26 @@ test('strategy rows carry display_name from the same active-registry read (no ex
   assert(summaries.includes('display_name: strategyDisplayNames.get(strategy_id) ?? null'))
   const compactStrategy = section(routeSource, 'function compactDailyPipelineStrategySummary(', 'async function buildDailyPipelineViewPayload(')
   assert(compactStrategy.includes('display_name: row.display_name ?? null'))
+})
+
+test('pipeline summary reads fan out in parallel after the run lookup', () => {
+  const summaries = section(routeSource, 'async function buildDailyPipelineSummaries(', 'type DailyPipelineSectorAggregateRow')
+  const afterRun = summaries.slice(summaries.indexOf('if (!latestRun?.run_id)'))
+  // One Promise.all for the run header, one for everything that depends on it; signalCounts is the
+  // only chained read (seed list from ops-db, then core-db).
+  assert.equal((afterRun.match(/await Promise\.all\(/g) ?? []).length, 1)
+  const fanOut = afterRun.slice(afterRun.indexOf('await Promise.all('))
+  for (const read of ['FROM screener_funnel_items\n     WHERE run_id = ?\n     GROUP BY stage', 'seedSignalCounts()',
+    'rawMatrixRowsRead,', 'referenceCountRead,', 'matrixRunRead,', "'final_selection', archiveReader", 'FROM strategy_spec_registry']) {
+    assert(fanOut.includes(read), `parallel fan-out missing ${read}`)
+  }
+  // The learning-db reads are named (their SQL is extracted by contract tests) but started un-awaited,
+  // so they are in flight together with the rest of the fan-out.
+  for (const name of ['rawMatrixRowsRead', 'referenceCountRead', 'matrixRunRead']) {
+    assert(afterRun.includes(`const ${name} = learningDb.prepare(\``), `${name} must start un-awaited`)
+    assert(afterRun.indexOf(`const ${name} =`) < afterRun.indexOf('await Promise.all('))
+  }
+  assert(afterRun.includes('FROM strategy_label_matrix_v4') && afterRun.includes('FROM selection_reference_snapshots_v1'))
+  // Seed list stays on the (run_id, stage, decision) index.
+  assert(summaries.includes('GROUP BY +symbol'))
 })

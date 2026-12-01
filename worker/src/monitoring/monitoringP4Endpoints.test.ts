@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { createMonitoringHandler, KV_DRIFT_TTL_S, OPB_TTL_S, P4_ROUTES, ROSTER_TTL_S, SLOW_TTL_S, TIMELINE_TTL_S } from './index'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
-import { MONTHLY_JOB_ID, nextFirstWeekdayRun } from './modelRoster'
+import { MONTHLY_JOB_ID, nextFirstWeekdayRun, rosterSelection, selectionCandidateRow } from './modelRoster'
+import selectionFixture from './r33RosterSelection.fixture.json'
 import schedulerManifest from '../../../infra/gcp-scheduler-jobs.json'
 import { latestArmStatistics } from './opb'
 import { parseKvDriftSummary } from './schedulerTickets'
@@ -17,7 +18,7 @@ const P4_TABLES: Record<string, { binding: string; tables: string[] }> = {
   paper: { binding: 'PAPER_DB', tables: ['paper_accounts', 'paper_daily_snapshots', 'paper_positions', 'paper_orders', 'l4_policy_account_rewards_v1'] },
   core: { binding: 'CORE_DB', tables: ['market_risk'] },
   learning: { binding: 'LEARNING_DB', tables: ['active8_ensemble_artifacts_v1', 'active8_ensemble_pointer_v1', 'model_artifact_registry',
-    'model_champion_pointers', 'l4_opb_arm_replay_v1', 'meta_reward_ledger'] },
+    'model_champion_pointers', 'l4_opb_arm_replay_v1', 'meta_reward_ledger', 'r33_roster_selection_v1'] },
   ops: { binding: 'OPS_DB', tables: ['scheduler_execution_tickets_v1'] },
 }
 const R33 = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
@@ -92,6 +93,22 @@ async function seedModels(db: D1Database) {
   await insertRows(db, 'model_champion_pointers', [...R33.map((model) => ({ model_name: model, champion_version: 'v-run-nov',
     champion_artifact_id: `${model}:run-nov:oof_full_fit_release`, promoted_at: '2026-11-24 10:55:24', promotion_reason: 'r33_cutover' })),
     ...LEGACY.map((model) => ({ model_name: model, champion_version: 'v-run-oct', champion_artifact_id: `${model}:run-oct:oof_full_fit_release` }))])
+  // The lifecycle's evidence rows (learning 0076): an older fail-closed month and the newest selection
+  // (the fixture is services.r33_roster_selection.evidence() output, pinned by test_r33_roster_selection.py).
+  const failClosed = { ...selectionFixture, cohort_id: 'c-r33-nov', status: 'fail_closed', selected: [], reasons: ['no_candidate_passed'] }
+  await insertRows(db, 'r33_roster_selection_v1', [
+    { cohort_id: 'c-r33-nov', manifest_checksum: hex('n'), knowledge_cutoff_date: '2026-11-01', schema_version: selectionFixture.schema_version,
+      status: 'fail_closed', selected_json: '[]', evidence_json: JSON.stringify(failClosed), receipt_path: 'r33/monthly_candidates/c-r33-nov/roster_selection.json',
+      receipt_checksum: hex('1'), created_at: '2026-11-01 18:30:00' },
+    { cohort_id: selectionFixture.cohort_id, manifest_checksum: selectionFixture.manifest_checksum, knowledge_cutoff_date: '2026-11-22',
+      schema_version: selectionFixture.schema_version, status: selectionFixture.status, selected_json: JSON.stringify(selectionFixture.selected),
+      evidence_json: JSON.stringify(selectionFixture), receipt_path: `r33/monthly_candidates/${selectionFixture.cohort_id}/roster_selection.json`,
+      receipt_checksum: hex('2'), created_at: '2026-11-22 10:00:00' },
+    // Dated after NOW (11/25): not the latest as of today.
+    { cohort_id: 'c-r33-future', manifest_checksum: hex('f'), knowledge_cutoff_date: '2026-12-06', schema_version: selectionFixture.schema_version,
+      status: 'fail_closed', selected_json: '[]', evidence_json: JSON.stringify(failClosed), receipt_path: 'r33/monthly_candidates/c-r33-future/roster_selection.json',
+      receipt_checksum: hex('3'), created_at: '2026-12-06 10:00:00' },
+  ])
 }
 
 const ARMS = ['base', 'diversified_alpha', 'diversified_all_eligible', 'liquidity_diversified', 'conservative_diversified', 'high_score_conservative']
@@ -266,6 +283,67 @@ test('/v1/models/roster: published core4, live gate thresholds, latest monthly r
   // The repo manifest pauses the monthly job, so no run date is promised (nextFirstWeekdayRun is tested below).
   assert.equal(body.next_monthly_run.repo_desired_state, 'PAUSED')
   assert.equal(body.next_monthly_run.next_run_at, null)
+})
+
+test('/v1/models/roster: latest roster selection serves every candidate and gate, nulls with reason codes', async () => {
+  const body = await endpoint('/v1/models/roster', 100, ROSTER_TTL_S)
+  const latest = body.latest_roster_selection
+  assert.equal(latest.available, true)
+  const sel = latest.selection
+  assert.deepEqual([sel.cohort_id, sel.status, sel.schema_supported, sel.knowledge_cutoff_date], ['c-r33-dec', 'selected', true, '2026-11-22'])
+  assert.deepEqual(sel.selected, ['LightGBM', 'LightGBM_MKT9'])
+  assert.equal(sel.created_at, '2026-11-22T10:00:00.000Z')
+  // Every candidate, slot order, the same keys on every row.
+  assert.deepEqual(sel.candidates.map((row: any) => row.model_name), selectionFixture.candidates.map((row) => row.model_name))
+  assert.equal(sel.candidates.length, 16)
+  const keys = Object.keys(sel.candidates[0]).sort()
+  for (const row of sel.candidates) assert.deepEqual(Object.keys(row).sort(), keys)
+  const by = Object.fromEntries(sel.candidates.map((row: any) => [row.model_name, row]))
+  const lgbm = by.LightGBM
+  assert.deepEqual([lgbm.passed_all_gates, lgbm.in_roster, lgbm.first_failed_gate, lgbm.family, lgbm.is_challenger, lgbm.market_block], [true, true, null, 'LightGBM', false, null])
+  assert.ok(lgbm.rw_p_adj <= lgbm.rw_p_adj_threshold && lgbm.rw_p_adj_threshold === 0.1 && lgbm.hac90_lower > 0)
+  assert.equal(lgbm.leakage_folds.length, 4)
+  assert.deepEqual([by.LightGBM_MKT9.family, by.LightGBM_MKT9.market_block, by.LightGBM_MKT9.is_challenger], ['LightGBM', 'mkt9', true])
+  assert.deepEqual([by.ExtraTrees.first_failed_gate, by.ExtraTrees.failed_gates_text, by.ExtraTrees.tail_guard_reason],
+    ['signal', 'signal,tail_guard', 'hac90_upper_below_zero'])
+  assert.ok(by.ExtraTrees.tail_guard_value < by.ExtraTrees.tail_guard_limit)
+  assert.equal(by.TabM.leakage_failed_folds, 'w2:train_label_known_max_not_before_test_start')
+  assert.deepEqual([by.TabM.signal_passed, by.TabM.signal_reason, by.TabM.rw_p_adj], [null, 'not_in_rw_family_leakage_failed', null])
+  // No OOF: every value null, each with its reason code.
+  // A challenger the block precheck refused: out with its reason, every later gate null with a reason.
+  const blocked = by.TabM_MKT16
+  assert.deepEqual([blocked.first_failed_gate, blocked.block_precheck_passed, blocked.block_precheck_reason, blocked.in_roster],
+    ['block_precheck', false, 'market_challenger_precheck_block_unavailable:mkt16:capture_missing', false])
+  assert.deepEqual([blocked.leakage_passed, blocked.leakage_reason, blocked.leakage_failed_folds, blocked.signal_reason, blocked.rw_p_adj],
+    [null, 'not_evaluated_block_precheck', '', 'not_evaluated_block_precheck', null])
+  assert.deepEqual(sel.block_precheck, { TabM_MKT16: 'market_challenger_precheck_block_unavailable:mkt16:capture_missing' })
+  assert.equal(sel.block_precheck_receipt.prep_manifest_checksum, 'p'.repeat(64))
+  assert.equal(by.LightGBM.block_precheck_passed, true)
+  const none = by.ExtraTrees_MKT0
+  assert.deepEqual([none.first_failed_gate, none.leakage_reason, none.signal_reason, none.tail_guard_reason, none.ic_mean, none.rw_p_adj, none.tail_guard_value],
+    ['no_oof', 'not_evaluated_no_oof', 'not_evaluated_no_oof', 'not_evaluated_no_oof', null, null, null])
+  assert.deepEqual(sel.composite.checks.map((row: any) => row.check), ['daily_ic', 'isotonic_top', 'crossfit_above_cost', 'net_of_cost'])
+  assert.deepEqual(sel.composite.checks.map((row: any) => row.label), ['C0_daily_ic', 'isotonic_top', 'C1_crossfit_above_cost', 'C2_net_of_cost'])
+  assert.ok(sel.composite.passed && sel.composite.checks.every((row: any) => row.passed && row.value > row.threshold))
+  assert.equal(sel.serving_kept, null)
+  assert.equal(sel.serving_at_selection.ensemble_artifact_id, 'ens-nov')
+  assert.ok(queries.some((q) => /FROM r33_roster_selection_v1/.test(q.sql) && q.rowsRead <= 2), 'one index step')
+})
+
+test('rosterSelection: a missing table, no row and a fail-closed month keep every field', () => {
+  assert.deepEqual(rosterSelection(null, 'D1_ERROR: no such table: r33_roster_selection_v1'),
+    { available: false, reason: 'selection_read_failed', error: 'D1_ERROR: no such table: r33_roster_selection_v1', selection: null })
+  assert.deepEqual(rosterSelection(null, null), { available: false, reason: 'no_selection_row', error: null, selection: null })
+  const closed = { ...selectionFixture, status: 'fail_closed', selected: [], reasons: ['composite_net_of_cost_failed'],
+    serving_kept: selectionFixture.serving_at_selection }
+  const got = rosterSelection({ cohort_id: 'c', manifest_checksum: hex('m'), knowledge_cutoff_date: '2026-12-06', schema_version: closed.schema_version,
+    status: 'fail_closed', selected_json: '[]', evidence_json: JSON.stringify(closed), receipt_path: 'p', receipt_checksum: hex('r'),
+    created_at: '2026-12-06 10:00:00' }, null)
+  assert.deepEqual([got.selection!.status, got.selection!.selected, got.selection!.reasons], ['fail_closed', [], ['composite_net_of_cost_failed']])
+  assert.equal(got.selection!.serving_kept.ensemble_artifact_id, 'ens-nov')
+  // A malformed candidate still yields every column.
+  assert.deepEqual(Object.keys(selectionCandidateRow({})).sort(), Object.keys(selectionCandidateRow(selectionFixture.candidates[0])).sort())
+  assert.equal(rosterSelection({ ...got.selection!, selected_json: '[]', evidence_json: 'oops' } as any, null).selection!.evidence_parse_error, 'evidence_json_not_json')
 })
 
 test('nextFirstWeekdayRun: Taipei first Sunday, same-day before and after the run, as a millisecond Z stamp', () => {

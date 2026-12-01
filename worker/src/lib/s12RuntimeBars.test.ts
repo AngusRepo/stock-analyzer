@@ -60,8 +60,12 @@ void (async () => {
     },
   } as unknown as Parameters<typeof loadOr15ResearchSessionBars>[0]
   const originalFetch = globalThis.fetch
+  // The cache entry carries the current minute; a wall clock crossing a minute between the two loads made this flaky.
+  const originalNow = Date.now
   let requests = 0
   try {
+    const pinnedNow = Date.parse('2026-10-01T09:05:30+08:00')
+    Date.now = () => pinnedNow
     globalThis.fetch = async (input) => {
       requests += 1
       assert(String(input).includes('/kbars/1101?start=2026-10-01&end=2026-10-01'),
@@ -77,8 +81,15 @@ void (async () => {
       'current-session research bars must retain their Taiwan minute labels')
     assert(cached.length === 2 && requests === 1,
       'same-minute Paper checks must reuse the quota-aware research cache')
+    // The next minute refetches and overwrites the same key: one cache row per session and symbol.
+    Date.now = () => pinnedNow + 60_000
+    const nextMinute = await loadOr15ResearchSessionBars(env, '1101', '2026-10-01')
+    assert(nextMinute.length === 2 && requests === 2, 'a new minute must read the research source again')
+    assert(JSON.stringify([...cache.keys()]) === JSON.stringify(['paper:or15-research-session:2026-10-01:1101']),
+      'the minute lives in the cached value, not in the key')
   } finally {
     globalThis.fetch = originalFetch
+    Date.now = originalNow
   }
 })().catch((error) => { console.error(error); process.exitCode = 1 })
 

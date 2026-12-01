@@ -3,6 +3,7 @@ import type {
   PipelineMaturityMetric,
   PipelineMaturityStage,
   PipelineMaturityStatus,
+  PipelineSourceErrorKind,
 } from '@/lib/pipelineMaturityContract'
 import { Badge } from '@/components/ui/badge'
 import CandidateVersionPanel from '@/components/CandidateVersionPanel'
@@ -281,7 +282,14 @@ function MetricSection({
   )
 }
 
-function StageRow({ stage }: { stage: PipelineMaturityStage }) {
+// A read failure is shown as a system state with a retry, never as an unmet gate.
+function SourceErrorNotice({ errors, onRetry }: { errors?: PipelineSourceErrorKind[]; onRetry: () => void }) {
+  if (!errors?.length) return null
+  const title = errors.includes('d1_overloaded') ? '資料庫忙碌，稍後重試' : '部分資料讀取失敗，稍後重試'
+  return <DataState kind="error" title={title} hint="這是系統讀取狀態，不是門檻沒過" code={errors.join(',')} onRetry={onRetry} className="mt-2" />
+}
+
+function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: () => void }) {
   const status = STATUS_STYLE[stage.status]
   const mode = MODE_STYLE[stage.contribution_mode]
   const progress = stage.progress
@@ -583,6 +591,7 @@ function StageRow({ stage }: { stage: PipelineMaturityStage }) {
                   只決定候選能否升級，不代表正式流程被擋。
                 </p>
               ) : null}
+              <SourceErrorNotice errors={stage.source_errors} onRetry={onRetry} />
               {blockerGroups.some((group) => group.blockers.length) ? (
                 <div className="mt-2 space-y-3">
                   {blockerGroups.map((group) => (
@@ -599,7 +608,7 @@ function StageRow({ stage }: { stage: PipelineMaturityStage }) {
                     </div>
                   ))}
                 </div>
-              ) : (
+              ) : stage.source_errors?.length ? null : (
                 <StatusText tone="ok" className="mt-2 text-xs">目前沒有阻擋條件</StatusText>
               )}
             </div>
@@ -807,6 +816,7 @@ export default function PipelineMaturityContribution({
               <p className="text-[11px] leading-4 text-muted-foreground sm:col-span-2 xl:col-span-4">未來日期僅為最佳情境投影；每一日仍須完整 V5 carrier、T+5 outcome、canonical identity 與 re-audit 全部通過，才會真正計入。</p>
             </div>
           ) : null}
+          <SourceErrorNotice errors={strategyRouteBundle.source_errors} onRetry={onRetry} />
           {strategyRouteBundle.blockers.length ? (
             <div className="mt-3 flex flex-wrap gap-2">
               {strategyRouteBundle.blockers.map((blocker) => <StatusBadge key={blocker} tone="fail" className="whitespace-normal">{blockerText(blocker)}</StatusBadge>)}
@@ -818,11 +828,11 @@ export default function PipelineMaturityContribution({
       <div className="space-y-3 p-4">
         {/* 每個階段佔整列：卡片內再分「指標｜阻擋與 lineage」兩欄，不在窄欄裡再套欄。 */}
         <div className="grid items-start gap-3">
-          {upstreamStages.map((stage) => <StageRow key={stage.id} stage={stage} />)}
+          {upstreamStages.map((stage) => <StageRow key={stage.id} stage={stage} onRetry={onRetry} />)}
         </div>
         {otherStages.length ? (
           <div className="grid items-start gap-3">
-            {otherStages.map((stage) => <StageRow key={stage.id} stage={stage} />)}
+            {otherStages.map((stage) => <StageRow key={stage.id} stage={stage} onRetry={onRetry} />)}
           </div>
         ) : null}
       </div>

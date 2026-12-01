@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Literal
 from services.ensemble_qualification import assess_ensemble_qualifications
 
-from services.alpha_model_roster import model_order, is_complete_roster
+from services.alpha_model_roster import model_order, is_complete_roster, serving_roster_order
 from services.active8_release_training_contract import (
     ACTIVE8_MODEL_NAMES,
     validate_model_training_config_attestation,
@@ -20,6 +20,23 @@ from services.d1_domain_client import D1DataDomain, DomainD1Client, client_for_d
 from services.evidence_contracts import LABEL_SCHEMA_VERSION
 from services.model_validation_policy import resolve_model_validation_policy
 from services.ensemble_qualification import assess_ensemble_qualifications
+
+
+def _declared_release_roster(models) -> bool:
+    """A release contract's own roster: an exact eight-model set, or the R33 roster (any
+    validate_r33_roster subset S, ROSTER-MANIFEST) the contract declared and Modal verified
+    against the profile. Never compared with the R33_MODELS training constant alone."""
+    from services.alpha_model_roster import is_r33_roster
+    return isinstance(models, (list, tuple)) and (is_complete_roster(models) or is_r33_roster(models))
+
+
+def _ensemble_model_order(payload: dict) -> tuple[str, ...]:
+    """An R33 object serves its own sealed roster (model_order, any validate_r33_roster subset);
+    a legacy ensemble stays an exact eight-model set."""
+    from services.r33_ensemble import is_r33
+    if is_r33(payload):
+        return serving_roster_order(payload["observation_artifacts"], published=payload.get("model_order"))
+    return model_order(payload["observation_artifacts"], complete=True)
 
 
 class _LearningArtifactRegistryD1Client:
@@ -91,8 +108,17 @@ PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
     "iTransformer": "zip",
     "TimesFM": "json",
 }
+# N13: a servable market-conditioner challenger the roster selection admitted is a release artifact
+# under its alias (universal/<alias lower>/), with its base family's runtime format.
+from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
+MARKET_CHALLENGER_ARTIFACT_NAMES = frozenset(_CHALLENGER_BASE)
+PRODUCTION_ARTIFACT_EXTENSIONS.update({
+    alias: PRODUCTION_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
 PRODUCTION_ARTIFACT_MODEL_NAMES = frozenset(PRODUCTION_ARTIFACT_EXTENSIONS)
 ACTIVE8_ARTIFACT_MODEL_NAMES = PRODUCTION_ARTIFACT_MODEL_NAMES - {"TimesFM"}
+# The legacy zero-weight per-model shadow slots (live shadow / observation selection) are the
+# families'; a challenger is served only inside its R33 roster bundle.
+ACTIVE8_SHADOW_MODEL_NAMES = ACTIVE8_ARTIFACT_MODEL_NAMES - MARKET_CHALLENGER_ARTIFACT_NAMES
 SEQUENCE_ARTIFACT_MODEL_NAMES = frozenset({"DLinear", "TimeXer", "PatchTST", "iTransformer"})
 ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION = "active8-family-feature-contract-v4"
 SUPPORTED_ACTIVE8_FAMILY_FEATURE_CONTRACTS = {
@@ -596,7 +622,7 @@ def _artifact_record_from_registration(
         and release_completion_stage.get("models_completed") == len(release_contract_stage.get("models") or ())
         and release_completion_stage.get("models_required") == len(release_contract_stage.get("models") or ())
         and str(release_completion_stage.get("contract_checksum") or "").lower() == release_contract_checksum
-        and is_complete_roster(_nested_dict(release_completion_stage.get("receipts")))
+        and _declared_release_roster(release_contract_stage.get("models"))
         and set(_nested_dict(release_completion_stage.get("receipts"))) == set(release_contract_stage.get("models") or [])
     )
     owns_root_lifecycle = owns_release_lifecycle
@@ -1215,9 +1241,125 @@ def _promotion_ready(row: dict[str, Any] | None) -> bool:
     }
 
 
+# Tests replace this with a callable(cohort_id) -> bytes | None | ROSTER_SELECTION_UNREADABLE.
+ROSTER_SELECTION_RECEIPT_LOADER = None
+# A receipt lookup that failed (transport error): neither "no receipt" nor a receipt. A row whose
+# cohort cannot be checked is not admitted by the legacy rule either (fail-closed).
+ROSTER_SELECTION_UNREADABLE = object()
+_ROSTER_SELECTION_MISS_TTL_S = 600.0
+_ROSTER_SELECTION_ERROR_TTL_S = 60.0
+_ROSTER_SELECTION_RECEIPTS: dict[str, tuple[float, Any]] = {}
+_ROSTER_SELECTION_CLIENT: list[Any] = []
+
+
+def _load_roster_selection_receipt(cohort_id: str) -> Any:
+    """The sealed selection receipt of a cohort: bytes, None (no receipt) or ROSTER_SELECTION_UNREADABLE.
+    A found receipt is write-once and cached for the process; a miss is cached for 10 min and a
+    transport error for 1 min, so a registry page reads GCS once per cohort, not once per row."""
+    if ROSTER_SELECTION_RECEIPT_LOADER is not None:
+        return ROSTER_SELECTION_RECEIPT_LOADER(cohort_id)
+    import time
+    now = time.monotonic()
+    cached = _ROSTER_SELECTION_RECEIPTS.get(cohort_id)
+    if cached is not None and (isinstance(cached[1], bytes) or cached[0] > now):
+        return cached[1]
+    from services.r33_roster_selection import RECEIPT_PATH
+    if not str(cohort_id or "").strip():
+        return None
+    bucket_name = str(os.environ.get("GCS_BUCKET_NAME") or "").strip()
+    if not bucket_name:
+        # A controller that cannot reach the receipt store cannot tell a roster cohort from an
+        # earlier one: fail-closed, never the CPCV rule.
+        return ROSTER_SELECTION_UNREADABLE
+    try:
+        from google.cloud import storage
+
+        if not _ROSTER_SELECTION_CLIENT:
+            _ROSTER_SELECTION_CLIENT.append(storage.Client())
+        blob = _ROSTER_SELECTION_CLIENT[0].bucket(bucket_name).blob(RECEIPT_PATH.format(cohort_id=cohort_id))
+        raw = blob.download_as_bytes() if blob.exists() else None
+        ttl = _ROSTER_SELECTION_MISS_TTL_S
+    except Exception:
+        raw, ttl = ROSTER_SELECTION_UNREADABLE, _ROSTER_SELECTION_ERROR_TTL_S
+    _ROSTER_SELECTION_RECEIPTS[cohort_id] = (now + ttl, raw)
+    return raw
+
+
+def _roster_selection_stamp(row: dict[str, Any]) -> Any:
+    """What registration stamped on a full-fit row of a sealed S (R33 ROSTER-MANIFEST), or None."""
+    from services.r33_roster_selection import STAMP_KEY
+    return _artifact_offline_evidence(row).get(STAMP_KEY)
+
+
+def _roster_selected(row: dict[str, Any]) -> bool:
+    """The sealed roster selection is this row's performance gate: the row is stamped, or its cohort
+    sealed a selection receipt (so an unstamped row of such a cohort, e.g. a model outside S,
+    is judged by the receipt and not by its CPCV decision)."""
+    if _roster_selection_stamp(row) is not None:
+        return True
+    if str(row.get("candidate_type") or "") != "oof_full_fit_release":
+        return False
+    cohort_id = str(_nested_dict(_artifact_registration(row).get("oof_lifecycle_resume")).get("cohort_id") or "")
+    # A receipt, or a lookup that failed: judged (and, unreadable, refused) by the receipt rule.
+    return bool(cohort_id.strip()) and _load_roster_selection_receipt(cohort_id) is not None
+
+
+def _roster_selection_block_reason(row: dict[str, Any]) -> str | None:
+    """Wei 11/29: for a roster-selected cohort the selection exam is the only performance gate. The
+    model must be in the S of the receipt its own cohort sealed (re-read and checksum-verified)."""
+    from services.r33_roster_selection import selection_admission
+    registration = _artifact_registration(row)
+    resume = _nested_dict(registration.get("oof_lifecycle_resume"))
+    contract = _nested_dict(registration.get("release_training_contract"))
+    loaded = _load_roster_selection_receipt(str(resume.get("cohort_id") or ""))
+    if loaded is ROSTER_SELECTION_UNREADABLE:
+        return "roster_selection_receipt_unavailable"
+    return selection_admission(
+        model_name=str(row.get("model_name") or ""), stamp=_roster_selection_stamp(row), resume=resume,
+        contract_models=contract.get("models"), receipt_bytes=loaded if isinstance(loaded, bytes) else None)
+
+
 def _offline_oof_full_fit_base_artifact(row: dict[str, Any] | None) -> bool:
+    """A full-fit base artifact: the structural and anti-leakage contract, plus the performance gate.
+    The performance gate is the sealed roster selection for a roster-selected row (stamped at
+    registration) and the per-model CPCV evidence for every earlier cohort (unchanged)."""
     if not row:
         return False
+    if not _offline_oof_full_fit_structure(row):
+        return False
+    if _roster_selected(row):
+        return _roster_selection_block_reason(row) is None
+    evidence = _nested_dict(_artifact_registration(row).get("oof_promotion_evidence"))
+    return (
+        evidence.get("decision") == "PASS"
+        and evidence.get("passed") is True
+        and not evidence.get("failed_gates")
+    )
+
+
+# The outer-OOF evidence gates that judge performance (ml-service model_validation / model_cpcv_evidence):
+# IC level, sign consistency and stability, overall, in the tail folds and per segment. The roster
+# selection replaces them for a roster-selected row. Every other evidence gate is structural and still
+# blocks: cpcv_fold_count, cpcv_test_rows, cpcv_coverage, cpcv_tail_fold_count,
+# cpcv_tail_uncertainty_evidence, cpcv_actual_return_*, oof_fold_artifact_contract, and any new code.
+CPCV_PERFORMANCE_GATES = frozenset({"cpcv_oos_ic", "cpcv_positive_fold_ratio", "cpcv_ic_instability",
+                                    "cpcv_tail_oos_ic", "cpcv_segment_ic"})
+
+
+def _cpcv_structural_failures(evidence: dict[str, Any]) -> list[str]:
+    """The structural failures in the outer-OOF evidence. A FAIL that lists no gate is unexplained,
+    so it counts as structural (fail-closed)."""
+    failed = evidence.get("failed_gates")
+    failed = [] if failed is None else failed
+    if not isinstance(failed, list):
+        return ["cpcv_failed_gates_unreadable"]
+    structural = [str(code) for code in failed if str(code) not in CPCV_PERFORMANCE_GATES]
+    if not failed and str(evidence.get("decision") or "").upper() not in {"", "PASS"}:
+        structural.append("cpcv_failed_without_gates")
+    return structural
+
+
+def _offline_oof_full_fit_structure(row: dict[str, Any]) -> bool:
     registration = _artifact_registration(row)
     evidence = _nested_dict(registration.get("oof_promotion_evidence"))
     resume = _nested_dict(registration.get("oof_lifecycle_resume"))
@@ -1227,7 +1369,6 @@ def _offline_oof_full_fit_base_artifact(row: dict[str, Any] | None) -> bool:
     release_contract = _nested_dict(registration.get("release_training_contract"))
     release_contract_validation = _nested_dict(release_contract.get("validation"))
     release_completion = _nested_dict(registration.get("release_model_completion"))
-    failed_gates = evidence.get("failed_gates")
     return (
         str(row.get("candidate_type") or "") == "oof_full_fit_release"
         and str(row.get("state") or "") not in {
@@ -1238,17 +1379,17 @@ def _offline_oof_full_fit_base_artifact(row: dict[str, Any] | None) -> bool:
         }
         and evidence.get("schema_version") == "model-cpcv-evidence-v1"
         and evidence.get("method") == "outer_purged_walk_forward_rank_ic"
-        and evidence.get("decision") == "PASS"
-        and evidence.get("passed") is True
-        and not failed_gates
         and int(_as_float(evidence.get("folds")) or 0) >= 5
+        # Data sufficiency and the evidence's own structural gates hold for every row; only the
+        # performance verdict is replaced by the roster selection for a roster-selected row.
         and int(_as_float(evidence.get("min_test_rows")) or 0) >= 90
         and float(_as_float(evidence.get("coverage_mean")) or 0.0) >= 0.8
+        and not _cpcv_structural_failures(evidence)
         and validation_design.get("refit_each_fold") is True
         and validation_design.get("chronological") is True
         and int(_as_float(validation_design.get("purge_horizon_sessions")) or 0) >= 5
         and release_contract.get("status") == "verified"
-        and is_complete_roster(release_contract.get("models") or [])
+        and _declared_release_roster(release_contract.get("models"))
         and int(_as_float(release_contract_validation.get("minimum_outer_folds")) or 0) >= 5
         and release_contract_validation.get("refit_each_fold") is True
         and release_contract_validation.get("promotion_requires_immutable_oof") is True
@@ -1274,6 +1415,8 @@ def _offline_oof_full_fit_base_artifact(row: dict[str, Any] | None) -> bool:
 def _offline_oof_full_fit_release_candidate(row: dict[str, Any] | None) -> bool:
     if not _offline_oof_full_fit_base_artifact(row):
         return False
+    if _roster_selected(row or {}):
+        return True  # the sealed roster selection is the selection authority (no cohort CSCV/PBO)
     registration = _artifact_registration(row or {})
     release_validation = _nested_dict(registration.get("oof_release_validation"))
     selection = _nested_dict(release_validation.get("selection_authority"))
@@ -1312,6 +1455,16 @@ def _offline_oof_full_fit_release_blockers(
             "dsr_mc_missing",
         }
     ]
+    if (_roster_selected(row) and _offline_oof_full_fit_structure(row)
+            and (reason := _roster_selection_block_reason(row))):
+        filtered.append({
+            "code": "roster_selection_not_admitted",
+            "reason": reason,
+            "label": "The model is not in the S its cohort's sealed roster selection admitted",
+            "next_action": "Do not patch the registry; the sealed roster_selection.json is the only performance gate.",
+            "severity": "blocker",
+        })
+        return filtered
     if not _offline_oof_full_fit_base_artifact(row):
         filtered.append({
             "code": "oof_release_contract_invalid",
@@ -1836,7 +1989,14 @@ def artifact_promotion_blockers(row: dict[str, Any], *, champion_version: str | 
             "Regenerate a family-specific feature contract matching the trained model profile; do not infer parity from a column count.",
         )
 
-    if contract_required and model_name == "TabM" and feature_schema == ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION:
+    base_family = _CHALLENGER_BASE.get(model_name, (model_name, ""))[0]
+    if contract_required and model_name in MARKET_CHALLENGER_ARTIFACT_NAMES:
+        from services.active8_release_model_profiles import market_challenger_metadata_blocker
+        reason = market_challenger_metadata_blocker(model_name, metadata)
+        if reason:
+            add("market_challenger_artifact_contract_invalid", "Market-conditioner challenger arm is unattested",
+                f"Register the alias metadata the challenger full-fit wrote ({reason}); never relabel a family artifact.")
+    if contract_required and base_family == "TabM" and feature_schema == ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION:
         if (feature_contract.get("input_semantics") != "full_governed_tabular_universe"
                 or _nested_dict(metadata.get("feature_policy")).get("selection_required") is not False):
             add("tabm_full_feature_contract_mismatch", "TabM full-feature input is not attested",
@@ -2253,7 +2413,7 @@ def build_live_shadow_candidate_selection(
     }
     selected: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = list(selection.get("suppressed") or [])
-    for model_name in sorted(ACTIVE8_ARTIFACT_MODEL_NAMES):
+    for model_name in sorted(ACTIVE8_SHADOW_MODEL_NAMES):
         model_selection = (selection.get("models") or {}).get(model_name)
         if not isinstance(model_selection, dict):
             continue
@@ -2298,7 +2458,7 @@ def build_active8_observation_candidate_selection(
     selection = build_candidate_selection(rows)
     selected: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = list(selection.get("suppressed") or [])
-    for model_name in sorted(ACTIVE8_ARTIFACT_MODEL_NAMES):
+    for model_name in sorted(ACTIVE8_SHADOW_MODEL_NAMES):
         model_selection = (selection.get("models") or {}).get(model_name)
         if not isinstance(model_selection, dict):
             continue
@@ -2460,7 +2620,7 @@ def update_live_gate_from_ic(
         for candidate in (selection.get("selected") or [])
         if isinstance(candidate, dict)
         and candidate.get("artifact_id")
-        and str(candidate.get("model_name") or "") in ACTIVE8_ARTIFACT_MODEL_NAMES
+        and str(candidate.get("model_name") or "") in ACTIVE8_SHADOW_MODEL_NAMES
     }
 
     updates: list[dict[str, Any]] = []
@@ -3334,7 +3494,7 @@ def load_active8_ensemble_serving_bundle(*, include_observability: bool = False)
             "validation": payload.get("validation") or {},
         }} if include_observability else {}),
         "selected_models": list(selected_models),
-        "model_order": list(model_order(payload["observation_artifacts"], complete=True)),
+        "model_order": list(_ensemble_model_order(payload)),
         "base_artifacts": dict(base_artifacts),
         "blockers": [],
         **({'adoption_basis': 'paper_experiment_unproven',
@@ -3379,7 +3539,9 @@ def _active8_base_artifact_blocker(
         and (
             not require_individual_pass
             or (
-                oof.get("decision") == "PASS"
+                # A roster-selected row passes on the sealed selection, every other on its CPCV decision.
+                (_roster_selection_block_reason(row) is None if _roster_selected(row)
+                 else oof.get("decision") == "PASS")
                 and str(row.get("state") or "") in {"offline_passed", "offline_strong_pass", "production"}
             )
         )
@@ -3468,7 +3630,7 @@ def run_active8_ensemble_bundle_promotion_controller(
         # sealed bundle is full-fit releases, the only candidate_type base_rows admits below.
         expected_observation = {name: {**(item if isinstance(item, dict) else {}), "candidate_type": "oof_full_fit_release"}
                                 for name, item in expected_observation.items()}
-    expected_models = set(model_order(expected_observation, complete=True))
+    expected_models = set(_ensemble_model_order({**ensemble_payload, "observation_artifacts": expected_observation}))
     base_rows = [
         row for row in registry_rows
         if str(row.get("candidate_type") or "") == "oof_full_fit_release"

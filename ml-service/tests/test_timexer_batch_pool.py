@@ -5,8 +5,11 @@ from app.prediction_runtime import _require_model_pool_contract,ModelPoolContrac
 from app.batch_prediction import _model_pool_status
 
 def pool(order):
-    return {'models':{n:{'status':'active'} for n in order},
-            'l2_feature_sidecars':{'TimesFM':{'status':'challenger'}}}
+    p={'models':{n:{'status':'active'} for n in order},
+       'l2_feature_sidecars':{'TimesFM':{'status':'challenger'}}}
+    if len(order)!=8:
+        p['model_order']=list(order)  # an R33 pool carries its published roster (serving_resolver)
+    return p
 
 @pytest.mark.parametrize('order',[LEGACY_MODELS,TIMEXER_MODELS])
 def test_exact_eight_model_pool_reaches_native_feature_status_resolution(order):
@@ -79,3 +82,36 @@ def test_r33_roster_preload_skips_models_outside_the_roster(monkeypatch):
     out=batch_prediction.preload_batch_artifacts([{'symbol':'X'}],pool_snapshot=pool(R33_MODELS))
     assert loaded==['LightGBM','ExtraTrees']
     assert out['errors']==[] and out['active_attempted']==3 and out['active_loaded']==3
+
+
+CORE4=('LightGBM','ExtraTrees','TabM','GNN')
+SUBSETS=[CORE4,('LightGBM','TabM','GNN'),('LightGBM','ExtraTrees','TabM','GNN','TimeXer'),('TabM','GNN'),
+         ('LightGBM','ExtraTrees','TabM','GNN','TimeXer','PatchTST','iTransformer')]
+
+@pytest.mark.parametrize('order',SUBSETS)
+def test_published_r33_roster_pool_keeps_its_order_whatever_r33_models_says(order,monkeypatch):
+    # The served roster is the published one (pool model_order), never the training constant.
+    from app import alpha_model_roster
+    monkeypatch.setattr(alpha_model_roster,'R33_MODELS',SUBSETS[-1])
+    p=pool(order)
+    _require_model_pool_contract(p)
+    assert tuple(_model_pool_status(p))==order
+    for name in order:
+        q=pool(order);del q['models'][name]
+        with pytest.raises(ModelPoolContractError,match='missing model_pool.models entries: '+name):
+            _model_pool_status(q)
+
+@pytest.mark.parametrize('order',SUBSETS)
+def test_r33_pool_without_its_published_order_fails_closed(order):
+    # A three-model pool that lost TabM must not pass as a smaller roster.
+    p=pool(order);del p['model_order']
+    with pytest.raises(ModelPoolContractError,match='missing model_pool.models entries'):
+        _model_pool_status(p)
+
+def test_r33_pool_order_must_be_a_valid_roster():
+    p=pool(CORE4);p['model_order']=['GNN','LightGBM','ExtraTrees','TabM']
+    with pytest.raises(ModelPoolContractError,match='model_order invalid'):
+        _model_pool_status(p)
+    p['model_order']=['LightGBM','XGBoost']
+    with pytest.raises(ModelPoolContractError,match='model_order invalid'):
+        _model_pool_status(p)

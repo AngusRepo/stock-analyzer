@@ -6,6 +6,7 @@ import {
   runObsidianDaily,
   runPaperActivePostmarketPromotion,
   runFinLabV4Backfill,
+  runFinLabTaxonomyRefresh,
   runRegimeCompute,
   runHmmMaintenance,
   runVerifyV2Repair,
@@ -46,6 +47,7 @@ export function buildAdminGcpTriggerTaskMap(
         ? `failed (dispatch_unconfirmed): ${summary}; archive dispatch is not resent by the watchdog`
         : summary
     },
+    'finlab-taxonomy-refresh': async () => runFinLabTaxonomyRefresh(c.env, requestedRunDate() ?? twToday()),
     'finlab-backfill-watchdog': async () => {
       const { runFinLabBackfillWatchdog } = await import('./updateOrchestrator')
       return runFinLabBackfillWatchdog(c.env, requestedRunDate())

@@ -284,12 +284,19 @@ def attach_ensemble_v2(
 ) -> None:
     pred.pop('ensemble_v2', None)
     pred.pop('ensemble_v2_error', None)
+    pred.pop('extreme_vol_admission', None)
     validate_active8_ensemble_artifact(artifact, pool_models, nav_authority=nav_authority)
-    from services.r33_ensemble import is_r33, serving_view
+    from services.r33_ensemble import EVIDENCE_KEY, is_r33, serving_view
     if is_r33(artifact):
         if round_trip_cost is None:
             raise ValueError('r33_round_trip_cost_invalid')
         pred['ensemble_v2'] = serving_view(pred, artifact, cost=round_trip_cost)
+        # The risk overlay's extreme-vol E* (plan A), from the serving table that made this E-hat.
+        # Beside ensemble_v2, not in it: forecast_data persists ensemble_v2 for every name.
+        from services.l4_extreme_vol_admission import serving_view as admission_view
+        evidence = pred.get(EVIDENCE_KEY) if isinstance(pred.get(EVIDENCE_KEY), dict) else {}
+        pred['extreme_vol_admission'] = admission_view(artifact['serving_calibration'], round_trip_cost=round_trip_cost,
+                                                       signal_date=evidence.get('signal_date'))
         pred['formal_layer3_contract'] = pred['ensemble_v2']['formal_model_input_contract']
         if nav_authority is not None:
             pred['ensemble_v2'].update(adoption_basis='committed_paired_nav',

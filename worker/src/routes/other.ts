@@ -1,4 +1,4 @@
-import { buildDailyFunnelLayers, buildFinalSignalLayer } from '../lib/dailyFunnelSummary'
+import { buildDailyFunnelLayers, buildFinalSignalLayer, type StageReasonRow } from '../lib/dailyFunnelSummary'
 import { Hono } from 'hono'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -168,7 +168,8 @@ async function buildMarketRiskFallback(env: Bindings, reason: string) {
     riskStatus: 'unavailable',
     riskUnavailableReason: reason,
     runtimeRisk,
-    riskSummary: `本機 market_risk 資料不可用，暫以 Yahoo VIX / TWII 20日波動率顯示。原因：${reason}`,
+    // The reason stays in riskUnavailableReason (admin-only); the public summary never carries a raw error.
+    riskSummary: '市場風險資料暫時讀不到，暫以 Yahoo VIX／加權指數 20 日波動率顯示。',
     calculatedAt: new Date().toISOString(),
     contextFactors: [],
     usMarketSignal: null,
@@ -214,6 +215,7 @@ import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
 import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
+import { publicMarketRisk } from '../lib/marketRiskPublic'
 import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
 import { rateLimitMiddleware } from '../lib/rateLimit'
 import { withCache, TTL } from '../lib/cache'
@@ -247,6 +249,7 @@ import { loadMarketRegimeFactorPacket } from '../lib/marketRegimeFactorPacket'
 import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { getRiskConfig } from '../lib/riskConfig'
 import { runtimeMarketRiskDisplay } from '../lib/marketRiskDisplay'
+import { readDailyRecommendationPredictions, readPredictionTradeHistory } from '../lib/retentionPredictionsReader'
 import { buildMarketOptimisticOutlook } from '../lib/marketOutlook'
 import { loadRecommendationEvidenceLinks } from '../lib/recommendationEvidenceLinks'
 import { SCORE_V2_VERSION } from '../lib/scoreV2Taxonomy'
@@ -2027,13 +2030,6 @@ market.get('/indices', async (c) => {
       twoii,
       txfDay,
       txfNight,
-      futuresSources: {
-        finlabDaily: ['futures_price', 'canonical_futures_daily.day', 'canonical_futures_daily.night', 'futures_institutional_investors_trading_summary', 'tw_taifex_futures_large_trader'],
-        liveDayFallback: taifexDay ? 'TAIFEX MIS fetchTaifexDayClose' : null,
-        liveNight: taifexNightSnapshot ? 'TAIFEX MIS fetchTaifexNightClose' : null,
-        canonicalNightFallback: hasMarketSeriesData(finlabTxfNight) ? 'FinLab canonical_futures_daily night' : null,
-        dahuApiConfigured: false,
-      },
       updatedAt: new Date().toISOString(),
     }
   }, { freshSeconds: MARKET_INDICES_FRESH_SECONDS, staleSeconds: MARKET_INDICES_STALE_SECONDS, waitUntil: requestWaitUntil(c) })
@@ -2551,12 +2547,23 @@ ml.get('/predict/:stockId', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 
 // GET /api/market/risk — 取最新大盤風險（快取30分鐘）
+// Public: the market fields only (publicMarketRisk). The trading level, regime monitors and outlook are admin-only.
 market.get('/risk', async (c) => {
-  // Public; KV already holds the packet (invalidated by marketRiskMaterialization on a new row).
   c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
+  return c.json(publicMarketRisk(await loadMarketRiskPacket(c)))
+})
+
+// GET /api/market/risk/runtime — the full packet, including runtimeRisk (the level Paper buys/halts use).
+market.get('/risk/runtime', authMiddleware, adminMiddleware, async (c) => {
+  c.header('Cache-Control', 'private, no-store')
+  return c.json(await loadMarketRiskPacket(c))
+})
+
+// KV holds the full packet (invalidated by marketRiskMaterialization on a new row); both routes read it.
+async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string, any>> {
   const cacheKey = 'market:risk:latest:v21-runtime-level'
   const cached = await c.env.KV.get(cacheKey)
-  if (cached) return c.json(JSON.parse(cached))
+  if (cached) return JSON.parse(cached)
 
   // 從 D1 取最新一筆
   let row: any | null = null
@@ -2568,13 +2575,13 @@ market.get('/risk', async (c) => {
     const message = error instanceof Error ? error.message : String(error)
     const fallback = await buildMarketRiskFallback(c.env, message)
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   if (!row) {
     const fallback = await buildMarketRiskFallback(c.env, 'market_risk_empty')
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   const regimeState = await readMarketRegimeState(c.env.KV).catch(() => null)
@@ -2740,8 +2747,8 @@ market.get('/risk', async (c) => {
   const untilTwMidnight = 86400 - Math.floor(((Date.now() + 8 * 3600_000) % 86400_000) / 1000)
   const ttl = Math.max(60, Math.min(runtimeRisk?.status === 'ready' ? 1800 : 300, untilTwMidnight))
   await c.env.KV.put(cacheKey, JSON.stringify(data), { expirationTtl: ttl })
-  return c.json(data)
-})
+  return data
+}
 
 // GET /api/market/risk/history?days=30 — 歷史風險趨勢
 market.get('/risk/history', async (c) => {
@@ -2959,19 +2966,7 @@ ml.get('/trade-history/:stockId', async (c) => {
   const stockId = parseId(c.req.param('stockId'))
   if (!stockId) return c.json({ error: '無效 ID' }, 400)
   const limit   = parsePosInt(c.req.query('limit'), 50)
-  const { results } = await databaseForDataDomain(c.env, 'learning').prepare(`
-    SELECT generated_at, model_name, trade_signal,
-           predicted_direction, actual_direction, direction_correct,
-           entry_price, stop_loss, target1, target2,
-           trade_outcome, trade_pnl_pct, trade_pnl_r,
-           max_favorable_pct, max_adverse_pct,
-           actual_return_pct, market_risk_level, verified_at
-    FROM predictions
-    WHERE stock_id=? AND trade_pnl_pct IS NOT NULL
-    ORDER BY generated_at DESC
-    LIMIT ?
-  `).bind(stockId, limit).all<any>()
-  return c.json(results ?? [])
+  return c.json(await readPredictionTradeHistory(c.env, stockId, limit))
 })
 
 // ─── ML 準確率查詢 ────────────────────────────────────────────────────────────
@@ -3324,7 +3319,7 @@ function binaryCorr(left: Set<string>, right: Set<string>, universeSize: number)
   return ((both * neither) - (leftOnly * rightOnly)) / denom
 }
 
-async function buildDailyPipelineSummaries(
+export async function buildDailyPipelineSummaries(
   opsDb: Bindings['DB'],
   coreDb: Bindings['DB'],
   learningDb: Bindings['DB'],
@@ -3364,27 +3359,22 @@ async function buildDailyPipelineSummaries(
     }
   }
 
-  const { results: stageRows } = await opsDb.prepare(`
-    SELECT stage,
-           COUNT(DISTINCT symbol) AS total_count,
-           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
-           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
-           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
-           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
-      FROM screener_funnel_items
-     WHERE run_id = ?
-     GROUP BY stage
-  `).bind(latestRun.run_id).all<any>()
-  const seedSymbols = await opsDb.prepare(`
+  // Every read below depends only on latestRun: one parallel fan-out instead of ~9 sequential
+  // D1 round trips. Only signalCounts must wait, for the seed list from ops-db (cross-DB IN).
+  const runId = latestRun.run_id
+  const seedSignalCounts = async () => {
+    // GROUP BY +symbol keeps the (run_id, stage, decision) index; DISTINCT ... ORDER BY symbol made the
+    // planner walk the run's whole (run_id, symbol, ...) index instead (5.6k vs 1.2k rows, 2026-11-27 run).
+    const seedSymbols = await opsDb.prepare(`
     SELECT json_group_array(symbol) AS symbols FROM (
-      SELECT DISTINCT symbol FROM screener_funnel_items
+      SELECT symbol FROM screener_funnel_items
        WHERE run_id=? AND stage='l1_candidate_seed_after_overlay' AND decision='selected'
-       ORDER BY symbol
+       GROUP BY +symbol
     )
-  `).bind(latestRun.run_id).first<any>()
-  // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
-  // Scope by date and exact seed membership, and do not claim immutable run lineage.
-  const signalCounts = await coreDb.prepare(`
+  `).bind(runId).first<any>()
+    // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
+    // Scope by date and exact seed membership, and do not claim immutable run lineage.
+    return coreDb.prepare(`
     SELECT COUNT(DISTINCT symbol) AS recommendation_count,
            COUNT(DISTINCT CASE WHEN signal IN ('BUY','STRONG_BUY') THEN symbol END) AS buy_signal_count,
            COUNT(DISTINCT CASE WHEN signal='HOLD' THEN symbol END) AS hold_count,
@@ -3394,14 +3384,21 @@ async function buildDailyPipelineSummaries(
      WHERE date=?
        AND symbol IN (SELECT value FROM json_each(?))
   `).bind(date, seedSymbols?.symbols ?? '[]').first<any>().catch(() => null)
-  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
-  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
-  const holdCount = finiteNumber(signalCounts?.hold_count)
-  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts)
-
+  }
+  // A failed matrix read must not pass for "no canonical matrix": record which read failed so the
+  // summary says read_failed (and the log names the error) instead of silently falling back.
+  const matrixReadErrors: string[] = []
+  const noteMatrixReadError = (read: string, error: unknown): null => {
+    const message = error instanceof Error ? error.message : String(error)
+    matrixReadErrors.push(`${read}: ${message.slice(0, 200)}`)
+    console.warn(`[daily-pipeline-summary] ${read} read failed:`, message)
+    return null
+  }
+  // Learning-db reads start here (in flight together with the ops/core reads below). Named so the
+  // matrix/labeler contract tests can extract the exact SQL.
   // Cells carry their run header's signal_date; keying on it uses the matrix
   // key prefix instead of scanning the whole matrix. rowid keeps the former order.
-  const { results: rawMatrixRows } = await learningDb.prepare(`
+  const rawMatrixRowsRead = learningDb.prepare(`
     SELECT symbol, strategy_id
       FROM strategy_label_matrix_v4
      WHERE signal_date = (SELECT signal_date FROM strategy_label_matrix_runs_v4 WHERE producer_run_id = ?)
@@ -3417,11 +3414,11 @@ async function buildDailyPipelineSummaries(
        )
      ORDER BY strategy_label_matrix_v4.rowid
   `).bind(
-    latestRun.run_id,
-    latestRun.run_id,
+    runId,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).all<any>().catch(() => ({ results: [] as any[] }))
-  const referenceCount = await learningDb.prepare(`
+  ).all<any>().catch((error: unknown) => { noteMatrixReadError('raw_matrix_rows', error); return null })
+  const referenceCountRead = learningDb.prepare(`
     SELECT COUNT(*) AS candidate_count
       FROM selection_reference_snapshots_v1
      WHERE producer_run_id = ?
@@ -3434,25 +3431,72 @@ async function buildDailyPipelineSummaries(
             AND mr.labeler_version=selection_reference_snapshots_v1.strategy_labeler_version
        )
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
-  const matrixRun = await learningDb.prepare(`
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('reference_count', error))
+  const matrixRunRead = learningDb.prepare(`
     SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
       FROM strategy_label_matrix_runs_v4
      WHERE producer_run_id=?
        AND status='ready'
        AND labeler_version IN (${STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')})
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
-  // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
-  // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
-  const [routerStage, finalStage] = await Promise.all([
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveReader),
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader),
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('matrix_run', error))
+  const [
+    { results: stageRows },
+    signalCounts,
+    reasonRows,
+    rawMatrixRead,
+    referenceCount,
+    matrixRun,
+    [routerStage, finalStage],
+    registryActiveRows,
+  ] = await Promise.all([
+    opsDb.prepare(`
+    SELECT stage,
+           COUNT(DISTINCT symbol) AS total_count,
+           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
+           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
+           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
+           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+     GROUP BY stage
+  `).bind(runId).all<any>(),
+    seedSignalCounts(),
+    // Elimination reasons of the formal ML gate (non-pass rows only); L0 reasons come from the run's
+    // conservation receipt, L1/signals from counters already read.
+    opsDb.prepare(`
+    SELECT stage, decision, reason_code, COUNT(DISTINCT symbol) AS symbol_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+       AND stage = 'layer3_formal_ml_gate'
+       AND decision != 'pass'
+     GROUP BY stage, decision, reason_code
+  `).bind(runId).all<StageReasonRow>().then((res) => res.results ?? [], () => [] as StageReasonRow[]),
+    rawMatrixRowsRead,
+    referenceCountRead,
+    matrixRunRead,
+    // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
+    // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
+    Promise.all([
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveReader),
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader),
+    ]),
+    // name rides on the same active-registry read (display label for the flow-tracking table).
+    learningDb.prepare(`
+    SELECT strategy_id, name
+      FROM strategy_spec_registry
+     WHERE status = 'active'
+     ORDER BY strategy_id, updated_at DESC
+  `).all<any>().catch(() => ({ results: [] as any[] })),
   ])
+  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
+  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
+  const holdCount = finiteNumber(signalCounts?.hold_count)
+  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts, reasonRows)
   const routerRows = routerStage.rows
   const finalRows = finalStage.rows
   const archivedUnresolved = {
@@ -3471,8 +3515,9 @@ async function buildDailyPipelineSummaries(
     }
     return out
   }
+  const rawMatrixRows = rawMatrixRead?.results ?? []
   const rawStrategySymbols = new Map<string, Set<string>>()
-  for (const row of rawMatrixRows ?? []) {
+  for (const row of rawMatrixRows) {
     const symbol = String(row.symbol ?? '').trim()
     const strategyId = String(row.strategy_id ?? '').trim()
     if (!symbol || !strategyId) continue
@@ -3482,20 +3527,14 @@ async function buildDailyPipelineSummaries(
   }
   const routerStrategySymbols = setsFromStrategyRows(routerRows ?? [])
   const finalStrategySymbols = setsFromStrategyRows(finalRows ?? [])
-  const hasCanonicalRawMatrix = matrixRun?.status === 'ready'
+  const hasCanonicalRawMatrix = rawMatrixRead != null
+    && matrixRun?.status === 'ready'
     && Number(matrixRun.reference_candidate_count ?? -1) === Number(referenceCount?.candidate_count ?? -2)
     && Number(matrixRun.expected_cell_count ?? -1) === Number(matrixRun.persisted_cell_count ?? -2)
   const strategySymbols = hasCanonicalRawMatrix ? rawStrategySymbols : routerStrategySymbols
   const candidateCount = hasCanonicalRawMatrix
     ? Number(referenceCount?.candidate_count ?? 0)
     : new Set((routerRows ?? []).map((row: any) => String(row.symbol ?? '').trim()).filter(Boolean)).size
-  // name rides on the same active-registry read (display label for the flow-tracking table).
-  const registryActiveRows = await learningDb.prepare(`
-    SELECT strategy_id, name
-      FROM strategy_spec_registry
-     WHERE status = 'active'
-     ORDER BY strategy_id, updated_at DESC
-  `).all<any>().catch(() => ({ results: [] as any[] }))
   const registryActiveIds = new Set(
     (registryActiveRows.results ?? [])
       .map((row: any) => String(row.strategy_id ?? '').trim())
@@ -3590,7 +3629,8 @@ async function buildDailyPipelineSummaries(
       source_of_truth: hasCanonicalRawMatrix
         ? 'strategy_label_matrix_v4 + selection_reference_snapshots_v1'
         : 'legacy_fallback:screener_funnel_items.l1_candidate_seed_after_overlay',
-      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : 'legacy_fallback',
+      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : matrixReadErrors.length ? 'read_failed' : 'legacy_fallback',
+      raw_matrix_read_errors: matrixReadErrors,
       raw_matrix_coverage: matrixRun ? {
         status: matrixRun.status,
         reference_candidates: Number(matrixRun.reference_candidate_count ?? 0),
@@ -3684,6 +3724,7 @@ function compactDailyPipelineStrategySummary(summary: Record<string, any> | null
     source_of_truth: summary.source_of_truth,
     raw_matrix_status: summary.raw_matrix_status,
     raw_matrix_coverage: summary.raw_matrix_coverage,
+    raw_matrix_read_errors: summary.raw_matrix_read_errors ?? [],
     run_id: summary.run_id,
     candidate_count: summary.candidate_count,
     active_strategy_count: summary.active_strategy_count,
@@ -4250,26 +4291,7 @@ recommendations.get('/daily', async (c) => {
   if (stockIds.length > 0 && view !== 'card') {
     const learningDb = databaseForDataDomain(c.env, 'learning')
     for (const stockIdChunk of d1SafeInChunks(stockIds)) {
-      const placeholders = stockIdChunk.map(() => '?').join(',')
-      const [ensembleRows, perModelRows] = await Promise.all([
-      learningDb.prepare(`
-        SELECT stock_id, forecast_data
-          FROM predictions
-         WHERE stock_id IN (${placeholders})
-           AND model_name = 'ensemble'
-           AND prediction_date = ?
-         ORDER BY stock_id, generated_at DESC, id DESC
-      `).bind(...stockIdChunk, date).all<any>().catch(() => ({ results: [] as any[] })),
-      learningDb.prepare(`
-        SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
-          FROM predictions
-         WHERE stock_id IN (${placeholders})
-           AND model_name != 'ensemble'
-           AND model_name NOT LIKE '%::challenger'
-           AND prediction_date = ?
-         ORDER BY stock_id, model_name
-      `).bind(...stockIdChunk, date).all<any>().catch(() => ({ results: [] as any[] })),
-    ])
+      const { ensembleRows, perModelRows } = await readDailyRecommendationPredictions(c.env, learningDb, date, stockIdChunk)
       for (const row of ensembleRows.results ?? []) {
       if (!ensembleByStock.has(Number(row.stock_id))) ensembleByStock.set(Number(row.stock_id), row)
     }

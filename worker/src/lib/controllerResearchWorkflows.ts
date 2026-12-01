@@ -470,6 +470,11 @@ export async function runActive8OofLifecycle(
             WHERE ticket_id=? AND run_id=?`).bind(options.schedulerTicketId, options.schedulerRunId)
             .first<{ticket_kind: string}>() : null
       const park = waitingOwner?.ticket_kind === 'logical_child' || options.continuationAttempt != null
+      // The OPB arm replay rides the OOF job; without the job tonight, book it on its own
+      // (2026-11-19: a pipeline error stopped the replay ledger for 3.5 days).
+      const { dispatchIndependentOpbReplay } = await import('./opbIndependentReplay')
+      // Never changes the task status; terminal rejections surface as `attention=` only.
+      const opbAttention = / attention=\S+/.exec(await dispatchIndependentOpbReplay(env, runDate))?.[0] ?? ''
       if (park && options.schedulerTicketId && options.schedulerRunId) {
         await parkActive8PremarketTicket(env, {
           type: 'active8_oof_continuation', cursor: 0, triggerTime: runDate,
@@ -479,7 +484,7 @@ export async function runActive8OofLifecycle(
         }, wait)
       }
       return `${park ? wait : wait.replace('status=pending', 'status=skipped')} signal_date=${runDate}`
-        + (premarket ? '' : ` pipeline_status=${stage?.status ?? 'missing'}`)
+        + (premarket ? '' : ` pipeline_status=${stage?.status ?? 'missing'}`) + opbAttention
     }
   }
 
@@ -1281,16 +1286,7 @@ export async function runFinLabV4Backfill(
   requireController(env)
 
   const jsonBody = buildFinLabBackfillRequestBody(env, runDate, force, options)
-  const retryDelaysMs = options.platformRetryDelaysMs ?? FINLAB_DISPATCH_PLATFORM_RETRY_DELAYS_MS
-  let resp: Response
-  let text: string
-  for (let attempt = 0; ; attempt++) {
-    resp = await controllerFetch(env, '/finlab/backfill/run', { method: 'POST', jsonBody, timeoutMs: 60_000 })
-    text = await resp.text().catch(() => '')
-    const delayMs = retryDelaysMs[attempt]
-    if (resp.ok || delayMs === undefined || !isCloudRunPlatformError(resp.status, text)) break
-    await new Promise((resolve) => setTimeout(resolve, delayMs))
-  }
+  const { resp, text } = await postFinLabRun(env, jsonBody, options.platformRetryDelaysMs)
   // An exhausted "no available instance" proves no spawn, even inside an HTML page: it stays a plain failure.
   if (!resp.ok && !isCloudRunPlatformError(resp.status, text) && isFinLabDispatchOutcomeUnknown(resp.status, text)) {
     return `triggered finlab-v4-backfill dispatch_unconfirmed run_id=${jsonBody.run_id} function_call_id=unknown `
@@ -1308,12 +1304,69 @@ export async function runFinLabV4Backfill(
   return `triggered finlab-v4-backfill run_id=${runId} function_call_id=${functionCallId} dispatch_attempt=${dispatchAttempt} callback expected`
 }
 
+async function postFinLabRun(env: Bindings, jsonBody: Record<string, unknown>, platformRetryDelaysMs?: number[]) {
+  const retryDelaysMs = platformRetryDelaysMs ?? FINLAB_DISPATCH_PLATFORM_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt++) {
+    const resp = await controllerFetch(env, '/finlab/backfill/run', { method: 'POST', jsonBody, timeoutMs: 60_000 })
+    const text = await resp.text().catch(() => '')
+    const delayMs = retryDelaysMs[attempt]
+    if (resp.ok || delayMs === undefined || !isCloudRunPlatformError(resp.status, text)) return { resp, text }
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+  }
+}
+
+// M6: the FinLab industry owner (finlab_taxonomy_tags) has no daily lane, so this weekly run refreshes it
+// alone. Lanes and datasets are fixed here, not read from the archive env: the remote tool's default
+// dataset list includes `stocks`, which has its own staged allowlist apply. No limit_per_dataset, so the
+// taxonomy write is a full snapshot under the Q02 prune guard. Its own callback task keeps it off the
+// daily FinLab head, fence and completion outbox; the callback projects the owner onto stocks.sector.
+export const FINLAB_TAXONOMY_REFRESH_TASK = 'finlab-taxonomy-refresh'
+
+export function buildFinLabTaxonomyRefreshRequestBody(env: Bindings, runDate: string): Record<string, unknown> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) throw new Error('FinLab taxonomy refresh requires YYYY-MM-DD runDate')
+  const runId = `finlab-v4-taxonomy-weekly-${runDate.replace(/-/g, '')}-${Date.now()}`
+  return {
+    years: finLabBackfillYears(env),
+    run_id: runId,
+    run_date: runDate,
+    write_d1: true,
+    apply_canonical_d1: true,
+    lanes: 'security_master,taxonomy_expansion',
+    canonical_datasets: 'finlab_taxonomy_tags',
+    gcs_bucket: optionalString((env as any).FINLAB_BACKFILL_GCS_BUCKET),
+    gcs_prefix: optionalString((env as any).FINLAB_BACKFILL_GCS_PREFIX) ?? 'finlab/v4/backfill',
+    callback_task: FINLAB_TAXONOMY_REFRESH_TASK,
+    trigger_source: 'worker_scheduler',
+    trigger_id: runId,
+    // The macro-context and external-evidence writebacks belong to the daily refresh; on a Sunday
+    // run_date they would write a non-trading day's evidence.
+    post_writebacks: false,
+  }
+}
+
+export async function runFinLabTaxonomyRefresh(env: Bindings, runDate: string): Promise<string> {
+  if (!finLabBackfillModalTriggerEnabled(env)) {
+    throw new Error('FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab taxonomy refresh is blocked')
+  }
+  requireController(env)
+  const jsonBody = buildFinLabTaxonomyRefreshRequestBody(env, runDate)
+  const { resp, text } = await postFinLabRun(env, jsonBody)
+  // No watchdog resends this run, so an unconfirmed dispatch is a plain failure for the operator to read.
+  if (!resp.ok) return `failed (${resp.status}): ${text.slice(0, 200)} run_id=${jsonBody.run_id}`
+  const result = text ? JSON.parse(text) as Record<string, any> : {}
+  if (result.status === 'failed' || result.status === 'error') return `failed: ${result.error ?? result.status}`
+  const functionCallId = String(result.function_call_id ?? result.execution_id ?? 'unknown')
+  return `triggered ${FINLAB_TAXONOMY_REFRESH_TASK} run_id=${String(result.run_id ?? jsonBody.run_id)} function_call_id=${functionCallId} callback expected`
+}
+
 export interface ExternalEvidenceMaterializeResult {
   summary: string
   targetDate: string
   receipt: Record<string, unknown>
   d1Stats: Record<string, unknown>
   controllerDurationMs: number
+  /** The target date had no daily_recommendations when the materializer read it: 0 symbols, not ready. */
+  awaitingRecommendations?: boolean
 }
 
 export async function runExternalEvidenceMaterializeDetailed(
@@ -1369,6 +1422,21 @@ export async function runExternalEvidenceMaterializeDetailed(
   const d1Stats = result.d1_stats && typeof result.d1_stats === 'object'
     ? result.d1_stats as Record<string, unknown>
     : {}
+  // A run that read no recommendations writes no stock_theme_features yet its receipt (0 expected = 0
+  // written) used to say ready. The controller now reports awaiting_recommendations; recommendation_symbols
+  // covers a controller that predates that receipt status.
+  const recommendationSymbols = result.summary?.recommendation_symbols
+  if (receipt.status === 'awaiting_recommendations'
+    || (typeof recommendationSymbols === 'number' && recommendationSymbols <= 0)) {
+    return {
+      summary: `external evidence receipt=awaiting_recommendations target=${targetDate} recommendation_symbols=0`,
+      targetDate,
+      receipt: { ...receipt, status: 'awaiting_recommendations' },
+      d1Stats,
+      controllerDurationMs: Number(result.duration_ms ?? 0),
+      awaitingRecommendations: true,
+    }
+  }
   if (receipt.status !== 'ready') {
     throw new Error(
       'external evidence materialization receipt incomplete: '
@@ -1399,7 +1467,10 @@ export async function runExternalEvidenceMaterializeDetailed(
 }
 
 export async function runExternalEvidenceMaterialize(env: Bindings, runDate?: string): Promise<string> {
-  return (await runExternalEvidenceMaterializeDetailed(env, runDate)).summary
+  const result = await runExternalEvidenceMaterializeDetailed(env, runDate)
+  // Direct (non-durable) callers have no re-check: a run without recommendations is a failure, not success.
+  if (result.awaitingRecommendations) throw new Error(result.summary)
+  return result.summary
 }
 
 

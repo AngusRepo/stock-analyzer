@@ -99,6 +99,12 @@ test('R33 feature schema is accepted only with the feature order of the bundle r
   const seven=r33Fixture();seven.model.model_order=['LightGBM','ExtraTrees','TabM','GNN','TimeXer','PatchTST','iTransformer']
   seven.model.feature_names=r33FeatureNames(seven.model.model_order)
   assert.equal(validL4FeatureSchema(seven),true)
+  // N13: a roster S holding servable market-conditioner challengers (slot order: families, then challengers).
+  const withChallengers=r33Fixture();withChallengers.model.model_order=['LightGBM','GNN','ExtraTrees_MKT9','TabM_MKT16']
+  withChallengers.model.feature_names=r33FeatureNames(withChallengers.model.model_order)
+  assert.equal(validL4FeatureSchema(withChallengers),true)
+  assert.deepEqual(withChallengers.model.feature_names.slice(4,6),['ExtraTrees_MKT9_z','ExtraTrees_MKT9_available'])
+  assert.equal(r33FeatureNames(['TabM_MKT16','LightGBM']),null)
   const namesOnly=r33Fixture();delete namesOnly.model.model_order
   assert.equal(l4ReleaseEvidenceError(namesOnly),'l4_release_feature_schema_mismatch')
   for (const order of [[],['GNN','LightGBM'],['LightGBM','DLinear'],['LightGBM','LightGBM']]) {

@@ -3,7 +3,10 @@ import fs from 'node:fs'
 import {
   STRATEGY_REPLACEMENT_POLICY_V7,
   applyHolmCorrectionV7,
+  evaluateAbsoluteMeanEwcV7,
   evaluateDependenceAdjustedMeanV7,
+  ewcDegreesOfFreedom,
+  oneSided95StudentTCritical,
   evaluatePowerAtMinimumEconomicDeltaV7,
   evaluatePairedStrategyReplacementsV6,
   evaluatePairedStrategyReplacementsV7,
@@ -246,5 +249,70 @@ assert.equal(noisyAbsoluteV7.accepted.length, 0)
 assert(noisyAbsoluteV7.proposals[0].rejectionReasons.includes(
   'candidate_absolute_cost_net_lcb95_hac_not_positive',
 ), 'positive absolute mean with a non-positive HAC LCB must remain shadow-only')
+
+// planning-v3: absolute cost-net LCB gates use EWC + Student-t; the paired test stays Bartlett(4) + z.
+assert.equal(STRATEGY_REPLACEMENT_POLICY_V7.policy_version, 'strategy-replacement-policy-v7-hac4-ewcabs-holm-planning-v3')
+assert.equal(STRATEGY_REPLACEMENT_POLICY_V7.absolute_dependence_adjustment, 'equal_weighted_cosine_student_t')
+assert.equal(STRATEGY_REPLACEMENT_POLICY_V7.dependence_adjustment, 'newey_west_bartlett')
+{
+  // The run id generation moves with the policy version: a v3 run never reuses a v2 run row.
+  const source = fs.readFileSync(new URL('./strategyMarginalEdgeV4.ts', import.meta.url), 'utf8')
+  assert.match(source, /strategy-marginal-edge-v7-\$\{asOfDate\}-\$\{fingerprint\}-\$\{STRATEGY_MARGINAL_EDGE_RUN_GENERATION\}`/)
+  const generation = /STRATEGY_MARGINAL_EDGE_RUN_GENERATION = '([^']+)'/.exec(source)?.[1]
+  assert(generation && STRATEGY_REPLACEMENT_POLICY_V7.policy_version.endsWith('-' + generation))
+}
+// LLSW (2018) rule nu = round(0.4 T^(2/3)), capped at T - 1.
+assert.deepEqual([2, 10, 30, 60, 76, 120, 250, 380].map(ewcDegreesOfFreedom), [1, 2, 4, 6, 7, 10, 16, 21])
+// t(0.95, df) against scipy.stats.t.ppf; Cornish-Fisher beyond the table.
+for (const [df, value] of [[1, 6.313752], [4, 2.131847], [6, 1.94318], [7, 1.894579], [30, 1.697261],
+  [31, 1.695519], [40, 1.683851], [60, 1.670649], [100, 1.660234]] as const) {
+  assert(Math.abs(oneSided95StudentTCritical(df)! - value) < 2e-5, `t critical df=${df}`)
+}
+assert.equal(oneSided95StudentTCritical(0), null)
+// EWC long-run variance by hand: x = [1, 2, 3, 4, 5], nu = 1 (round(0.4 * 5^(2/3)) = 1).
+{
+  const x = [1, 2, 3, 4, 5]
+  const c = x.map((v) => v - 3)
+  const lambda = Math.sqrt(2 / 5) * c.reduce((sum, v, i) => sum + v * Math.cos(Math.PI * (i + 0.5) / 5), 0)
+  const stats = evaluateAbsoluteMeanEwcV7(x)
+  assert.equal(stats.degreesOfFreedom, 1)
+  assert(Math.abs(stats.hacLongRunVariance! - lambda * lambda) < 1e-12)
+  assert(Math.abs(stats.lcb95Hac! - (3 - 6.313752 * Math.sqrt(lambda * lambda / 5))) < 1e-9)
+  assert.equal(stats.longRunVarianceEstimator, 'equal_weighted_cosine')
+}
+assert.equal(evaluateAbsoluteMeanEwcV7([0.01]).lcb95Hac, null)
+// A slow cycle with a small positive mean: Bartlett(4) + z under-covers it and passes, EWC does not.
+const slowCycle = Array.from({ length: 60 }, (_, t) => 0.008 + 0.02 * Math.sin(2 * Math.PI * t / 30) + 0.004 * ((t * 7) % 5 - 2))
+assert(evaluateDependenceAdjustedMeanV7(slowCycle).lcb95Hac! > 0)
+assert(evaluateAbsoluteMeanEwcV7(slowCycle).lcb95Hac! <= 0, 'EWC must not pass a slow-cycle zero-edge absolute series')
+// Size: zero-mean T+5 overlapping (MA(4)) absolute series, 60 dates, seeded.
+{
+  let seed = 12345
+  const uniform = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296 }
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - uniform())) * Math.cos(2 * Math.PI * uniform())
+  let bartlett = 0, ewc = 0, ewcIid = 0
+  const reps = 2000
+  for (let rep = 0; rep < reps; rep += 1) {
+    const eps = Array.from({ length: 64 }, gauss)
+    const overlap = Array.from({ length: 60 }, (_, t) => eps.slice(t, t + 5).reduce((sum, v) => sum + v, 0))
+    if (evaluateDependenceAdjustedMeanV7(overlap).lcb95Hac! > 0) bartlett += 1
+    if (evaluateAbsoluteMeanEwcV7(overlap).lcb95Hac! > 0) ewc += 1
+    if (evaluateAbsoluteMeanEwcV7(eps.slice(0, 60)).lcb95Hac! > 0) ewcIid += 1
+  }
+  assert(bartlett / reps > 0.09, 'the Bartlett(4)+z reference must still show the overlap over-rejection')
+  assert(Math.abs(ewc / reps - 0.05) < 0.02, `EWC size under T+5 overlap ${ewc / reps}`)
+  assert(Math.abs(ewcIid / reps - 0.05) < 0.02, `EWC size under iid ${ewcIid / reps}`)
+}
+// Gate wiring: both absolute gates read EWC; the paired test keeps Bartlett(4).
+{
+  const proposal = matureV7.accepted[0]
+  const candidateAbsolute = evaluateStrategyPortfolioEdgeV4(matureCells, new Map([['MATURE|v1', 1]])).map((row) => row.absoluteReturn)
+  assert(Math.abs(proposal.candidateAbsoluteLcb95Hac! - evaluateAbsoluteMeanEwcV7(candidateAbsolute).lcb95Hac!) < 1e-12)
+  assert.equal(matureV7.globalAbsoluteConfidence.longRunVarianceEstimator, 'equal_weighted_cosine')
+  assert(Math.abs(matureV7.globalAbsoluteConfidence.lcb95Hac!
+    - evaluateAbsoluteMeanEwcV7(matureV7.finalDates.map((row) => row.absoluteReturn)).lcb95Hac!) < 1e-12)
+  assert.equal(proposal.hacLag, 4)
+  assert.equal(matureV7.globalPaired.hacLag, 4)
+}
 
 console.log('strategyMarginalEdgeV4 tests passed')

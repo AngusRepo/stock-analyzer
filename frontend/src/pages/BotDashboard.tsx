@@ -18,6 +18,7 @@ import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
+import { SwingExitAxis } from '@/components/SwingExitAxis'
 import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan, formatS12HoldingDefenseBadge } from '@/lib/pendingBuyExecutionUi'
 import { formatTwDateTimeShort } from '@/lib/twTime'
 import { marketRiskShield, tradingMarketRisk } from '@/lib/marketRiskLevel'
@@ -552,9 +553,10 @@ function PositionsTable() {
           const pnlAmt = (current - entry) * shares
           const costBasis = entry * shares
           const s12HoldingDefense = formatS12HoldingDefenseBadge(p.s12_holding_defense)
-          const lifecycleBadge = formatCanonicalTradeLifecycleBadge(p.canonical_trade_lifecycle)
+          const lifecycleBadge = formatCanonicalTradeLifecycleBadge(p.canonical_trade_lifecycle, p.swing_exit)
           const riskPlan = formatPositionRiskPlan(p)
           const l4 = positionL4View(p.l4_assessment)
+          const swingView = riskPlan.swingExit?.ok ? riskPlan.swingExit : null
           const riskContractBadge = riskPlan.primaryS12 ? null : lifecycleBadge
           totalUnrealized += pnlAmt
           totalCostBasis += costBasis
@@ -569,7 +571,7 @@ function PositionsTable() {
               <div className="flex flex-wrap items-start gap-x-6 gap-y-1.5">
                 <div className="min-w-[8.5rem]">
                   <span className="sv-num font-medium text-foreground">{p.symbol}</span> <span className="text-foreground">{p.name}</span>
-                  {daysHeld != null && <div className="text-[11px] text-muted-foreground">持有 {daysHeld} 天</div>}
+                  {!swingView && daysHeld != null && <div className="text-[11px] text-muted-foreground">持有 {daysHeld} 天</div>}
                 </div>
                 <PosCell label="股數"><span className="sv-num">{lots}</span></PosCell>
                 <PosCell label="含費均成本"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
@@ -591,6 +593,11 @@ function PositionsTable() {
                   {l4.weights && <div className="mt-0.5 sv-num">{l4.weights}</div>}
                   <div className="mt-0.5 text-muted-foreground">{l4.detail}</div>
                 </PosCell>
+                {swingView ? (
+                  <PosCell label="出場價格軸" className="sm:col-span-2">
+                    <SwingExitAxis view={swingView} cost={entry} current={current} />
+                  </PosCell>
+                ) : <>
                 <PosCell label="防守價">
                   {riskPlan.stop ? (
                     <>
@@ -613,6 +620,7 @@ function PositionsTable() {
                   {riskPlan.tpSource && <div className="mt-0.5 text-muted-foreground">{riskPlan.tpSource}</div>}
                   {!riskPlan.tp1 && !riskPlan.tp2 && !riskPlan.tp3 && !riskPlan.tp4 && !riskPlan.tpSource && !riskPlan.nearPressure && <span className="text-muted-foreground">—</span>}
                 </PosCell>
+                </>}
               </div>
               {(s12HoldingDefense || riskContractBadge) && (
                 <div className="mt-2 grid grid-cols-1 gap-1.5">
@@ -807,12 +815,12 @@ function TradeHistory() {
 
 function BotStatusPanel() {
   const { data: risk, isError: riskError, refetch: refetchRisk } = useQuery({
-    queryKey: ['market', 'risk'],
-    queryFn: marketApi.risk,
+    queryKey: ['market', 'risk', 'runtime'],
+    queryFn: marketApi.riskRuntime,
     staleTime: 5 * 60_000,
   })
 
-  // The level Paper buys/halts use (GET /market/risk runtimeRisk); the UI applies no score cuts.
+  // The level Paper buys/halts use (GET /market/risk/runtime runtimeRisk); the UI applies no score cuts.
   const trading = tradingMarketRisk(risk)
   const ShieldIcon = { alert: ShieldAlert, check: ShieldCheck, neutral: Shield }[marketRiskShield(trading)]
 

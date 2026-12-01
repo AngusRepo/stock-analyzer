@@ -19,9 +19,11 @@ import { normalizeTwLimitPrice } from './twMarketRules'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 
 export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null }
+type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan>>>
 
 /** Signal evidence is independent of account valuation and executable-book availability. */
-export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number) {
+export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
+  continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
     let barError: string | null = null
@@ -36,8 +38,15 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           const timing=currentOhlc?.timingReceipt?executionBookTimingAges(currentOhlc.timingReceipt,paperExecutionNow()):null
           const age=currentOhlc?.confirmationMode==='quote_session_static_book'?timing?.quoteAgeMs:timing?.sourceAgeMs
           const observedAtMs=currentOhlc?.timingReceipt?paperExecutionNow()-(age??NaN):Date.parse(currentOhlc?.confirmationMode==='quote_session_static_book'?currentOhlc.confirmationTime??'':currentOhlc?.quoteTime??'')
+          const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+          // L4-FILL-WINDOW-EXTEND: past the recovery window only an L4 continuation after a first fill may proceed;
+          // its ledger is read only then, with the plan already read here.
+          const continuationUntilMs=continuationUntil && plan?.execution_review && savedSecond.authorization
+            && paperExecutionNow()>=savedSecond.authorization.submitUntilMs!
+            && paperExecutionNow()<Date.parse(today+'T13:21:00+08:00') ? await continuationUntil(pending,plan) : null
           const assessment=recoverSecondBreakout(savedSecond,{nowMs:paperExecutionNow(),price,observedAtMs,
-            planReady:dailyPlanOwner(env)&&Boolean((await readL4PortfolioPlan(env))?.execution_review),candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points))})
+            planReady:Boolean(plan?.execution_review),candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
+            continuationUntilMs})
             ?? {action:'defer' as const,reason:'swing_recovery_not_observed_live',policy:SWING_POLICY_VERSION,atrOnce:savedSecond}
           return {assessment,barSource:'saved_signal',barError:null}
         }

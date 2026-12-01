@@ -13,6 +13,7 @@ from services.alpha_framework import (  # noqa: E402
     AlphaBucket,
     apply_alpha_context,
     build_alpha_context,
+    build_liquidity_pool,
     build_risk_overlay,
     regime_aware_allocate,
     normalize_alpha_policy,
@@ -66,11 +67,11 @@ def _payload_with_volumes(symbol: str, closes: list[float], volumes: list[float]
 
 
 def test_build_alpha_context_classifies_breakout_and_applies_bull_regime_weight():
-    payload = _payload("2330", [90, 91, 92, 93, 94, 95, 96, 98, 100, 106], rsi=64)
+    payload = _payload("2330", [90] * 10 + [90, 91, 92, 93, 94, 95, 96, 98, 100, 106], rsi=64)
     rec = {"chip_score": 18.0, "tech_score": 18.0}
     ml = {"signal": "BUY", "confidence": 0.74, "forecast_pct": 0.045}
 
-    ctx = build_alpha_context(rec, ml, payload, "bull")
+    ctx = build_alpha_context(rec, ml, payload, "bull", liquidity_pool=build_liquidity_pool([payload]))
 
     assert ctx.edge_bucket == AlphaBucket.BREAKOUT_VOL_EXPANSION
     assert ctx.regime_weight > 1.0
@@ -143,7 +144,7 @@ def test_market_structure_uses_recent_value_area_not_full_history_vwap():
     volumes = [2_000_000] * len(old_prices) + [800_000] * len(recent_prices)
     payload = _payload_with_volumes("5292", closes, volumes)
 
-    overlay = build_risk_overlay(payload, confidence=0.8)
+    overlay = build_risk_overlay(payload)
     structure = overlay.structure_detail
 
     assert structure["volume_weighted_price"] == pytest.approx(252.7, abs=3.0)
@@ -156,7 +157,7 @@ def test_market_structure_value_area_uses_volume_profile_bins():
     volumes = [100_000, 100_000, 100_000, 5_000_000, 6_000_000, 5_500_000, 5_200_000, 5_100_000, 5_000_000, 4_900_000]
     payload = _payload_with_volumes("3037", closes, volumes)
 
-    overlay = build_risk_overlay(payload, confidence=0.8)
+    overlay = build_risk_overlay(payload)
     structure = overlay.structure_detail
 
     assert structure["structure_method"] == "volume_profile_value_area"
@@ -176,7 +177,7 @@ def test_market_structure_sorts_price_rows_by_date_before_recent_window():
     payload = _payload_with_volumes("2330", closes, volumes)
     payload["prices"] = list(reversed(payload["prices"]))
 
-    overlay = build_risk_overlay(payload, confidence=0.8)
+    overlay = build_risk_overlay(payload)
     structure = overlay.structure_detail
 
     assert structure["volume_weighted_price"] == pytest.approx(252.7, abs=3.0)
@@ -193,7 +194,7 @@ def test_market_structure_rejects_price_source_mismatch():
     volumes = [2_000_000] * len(old_prices) + [800_000] * len(recent_prices)
     payload = _payload_with_volumes("2330", closes, volumes)
 
-    overlay = build_risk_overlay(payload, confidence=0.8, expected_current_price=120.0)
+    overlay = build_risk_overlay(payload, expected_current_price=120.0)
     structure = overlay.structure_detail
 
     assert structure["structure_status"] == "price_mismatch"
@@ -480,7 +481,7 @@ def test_normalize_alpha_policy_preserves_sparse_allocator_defaults():
 
     assert policy["allocation"]["engine"] == "sparse_tangent_inverse_risk"
     assert policy["allocation"]["controller"] == "OnlinePortfolioBandit"
-    assert policy["allocation"]["buy_signal_count"] == 3
+    assert policy["allocation"]["buy_signal_count"] == 5      # worker DEFAULT_TRADING_CONFIG
     assert policy["allocation"]["objective"] == "mean_variance_alpha_utility"
     assert policy["allocation"]["risk_aversion"] > 0
     assert policy["scoring"]["market_heat_impact"] > 0
@@ -760,26 +761,35 @@ def test_regime_aware_allocate_does_not_mutate_predictive_score():
 
 
 def test_build_alpha_context_uses_policy_overlay_thresholds():
-    payload = _payload("2317", [100, 82, 110, 76, 118, 72, 121, 69, 116, 70], rsi=48, volume=80_000)
-    policy = normalize_alpha_policy({
-        "riskOverlay": {
-            "liquidityLowVolume": 100_000,
-            "liquidityThinVolume": 300_000,
-            "extremeVolThreshold": 0.5,
-            "highVolThreshold": 0.4,
-        }
-    })
+    closes = [100, 82, 110, 76, 118, 72, 121, 69, 116, 70] * 2
+    payload = _payload("2317", closes, rsi=48, volume=80_000)
+    pool = build_liquidity_pool([payload, _payload("2330", closes, volume=1_000_000)])   # median 540 lots
 
-    ctx = build_alpha_context(
-        {"chip_score": 8.0, "tech_score": 9.0},
-        {"signal": "BUY", "confidence": 0.75, "forecast_pct": 0.02},
-        payload,
-        "bear",
-        policy=policy,
-    )
+    def ctx(ratio):
+        policy = normalize_alpha_policy({
+            "riskOverlay": {
+                "liquidityPoolMedianRatio": ratio,
+                "liquidityThinVolume": 300_000,
+                "extremeVolThreshold": 0.5,
+                "highVolThreshold": 0.4,
+            }
+        })
+        return build_alpha_context(
+            {"chip_score": 8.0, "tech_score": 9.0},
+            {"signal": "BUY", "confidence": 0.75, "forecast_pct": 0.02},
+            payload,
+            "bear",
+            policy=policy,
+            liquidity_pool=pool,
+        )
 
-    assert ctx.risk_overlay.liquidity_level == "low"
-    assert ctx.risk_overlay.skip is True
+    banned = ctx(0.5)      # 80 lots < 0.5 x 540
+    assert banned.risk_overlay.liquidity_level == "low"
+    assert banned.risk_overlay.skip is True
+    assert banned.risk_overlay.liquidity_gate["threshold_lots"] == 270.0
+    kept = ctx(0.1)        # 80 lots >= 0.1 x 540: thin (80,000 shares < 300,000), never a ban
+    assert kept.risk_overlay.liquidity_level == "thin"
+    assert kept.risk_overlay.liquidity_gate["status"] == "admitted"
 
 
 def test_risk_overlay_uses_policy_penalties_and_structure_thresholds():
@@ -789,7 +799,6 @@ def test_risk_overlay_uses_policy_penalties_and_structure_thresholds():
             "volatilityExpansionRatio": 99.0,
             "highVolThreshold": 0.001,
             "extremeVolThreshold": 0.5,
-            "liquidityLowVolume": 100_000,
             "liquidityThinVolume": 300_000,
             "highVolPenalty": 7.0,
             "lowLiquidityPenalty": 9.0,
@@ -798,10 +807,13 @@ def test_risk_overlay_uses_policy_penalties_and_structure_thresholds():
         }
     })
 
-    overlay = build_risk_overlay(payload, confidence=0.80, policy=policy)
+    # 10 of the pool's 20 sessions: fewer than the 15 lots20 needs, so the relative ban blocks the name.
+    pool = build_liquidity_pool([payload, _payload("2330", [100.0] * 20, volume=1_000_000)])
+    overlay = build_risk_overlay(payload, policy=policy, liquidity_pool=pool)
 
     assert overlay.volatility_level == "high"
     assert overlay.liquidity_level == "low"
+    assert overlay.liquidity_gate["reason"] == "lots20_unavailable"
     assert overlay.structure == "fragile"
     assert overlay.penalty == 20.0
 
@@ -824,8 +836,8 @@ def test_risk_overlay_uses_policy_fair_value_zone_width():
         }
     })
 
-    narrow_overlay = build_risk_overlay(payload, confidence=0.80, policy=narrow)
-    wide_overlay = build_risk_overlay(payload, confidence=0.80, policy=wide)
+    narrow_overlay = build_risk_overlay(payload, policy=narrow)
+    wide_overlay = build_risk_overlay(payload, policy=wide)
 
     assert narrow_overlay.structure_detail["price_location"] == "above_fair_value"
     assert wide_overlay.structure_detail["price_location"] == "in_fair_value"

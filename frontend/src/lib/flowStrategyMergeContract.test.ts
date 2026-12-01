@@ -99,10 +99,11 @@ test('today hits join on strategy_id and never turn unknown into 0', () => {
   assert(truncated.kind === 'canonical' && truncated.truncated && truncated.totalCount === 80 && truncated.listedCount === 3)
 })
 
-test('write actions still need a confirm on the merged page', () => {
-  assert(lab.includes('onClick={() => setPendingWrite(item)}') && lab.includes('<StrategyWriteConfirm'))
-  assert(lab.includes('void runAction(item.key, item.run, item.success)'))
-  assert(!/onClick=\{\(\) => void runAction\(/.test(lab) && !page.includes('runAction('))
+test('the merged page has no production write buttons (M1-c reruns via worker routes)', () => {
+  for (const source of [lab, page]) {
+    assert(!source.includes('runAction(') && !source.includes('setPendingWrite') && !source.includes('<StrategyWriteConfirm'))
+    assert(!/dry_run:\s*false/.test(source), 'no production write call from the page')
+  }
 })
 
 test('page rules: rem font sizes, no collapse, funnel bars replace the ribbon', () => {

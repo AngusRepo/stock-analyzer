@@ -1094,14 +1094,8 @@ export type StrategyPromotionGate = {
   missing_evidence: string[]
   thresholds: {
     min_evaluable_decisions: number
-    min_match_rate: number | null
     min_reward_samples: number
-    min_hit_rate: number | null
-    active_retention_min_hit_rate: number | null
-    min_avg_cost_net_return_exclusive: number | null
-    min_max_drawdown: number | null
     min_mature_dates: number
-    min_date_return_lcb90_exclusive: number | null
   }
   evidence: {
     decisions: number
@@ -1281,15 +1275,6 @@ export type StrategyAdaptivePolicyState = {
     missing_evidence: Record<string, string[]>
   }
   updated_at: string
-}
-
-export type StrategyPolicyStateResponse = {
-  success: boolean
-  mode: 'read_only'
-  date: string
-  latest: StrategyAdaptivePolicyState | null
-  preview: StrategyAdaptivePolicyState
-  promotion_gate: StrategyPromotionGate[]
 }
 
 export type ResearchExperiment = {
@@ -1550,31 +1535,10 @@ export type ResearchGateResponse = {
 }
 
 export const strategyLabApi = {
-  navEvidence: (strategyId: string, strategyVersion: string, date: string) =>
-    get<import('./strategyNavContract').StrategyNavEvidence>(`/admin/strategy/nav-evidence?${new URLSearchParams({ strategy_id: strategyId, strategy_version: strategyVersion, date })}`),
   specs: () => get<StrategySpecsResponse>('/admin/strategy/specs'),
   evidenceProfiles: () => get<StrategyEvidenceProfilesResponse>('/admin/strategy/evidence-profiles'),
   dryRun: (date?: string) => post<StrategyDryRunResponse>(`/admin/strategy/dry-run${date ? `?date=${date}` : ''}`),
   learning: (date?: string) => get<StrategyLearningResponse>(`/admin/strategy/learning${date ? `?date=${date}` : ''}`),
-  policyState: (date?: string) => get<StrategyPolicyStateResponse>(`/admin/strategy/policy-state${date ? `?date=${date}` : ''}`),
-  materializeDecisionLog: (body?: { date?: string; limit?: number; dry_run?: boolean; confirm?: boolean }) => req<any>(
-    'POST',
-    '/admin/strategy/decision-log/materialize',
-    { ...body, dry_run: body?.dry_run ?? false },
-    body?.confirm !== false ? { 'X-Confirm-Strategy-Learning': 'true' } : undefined,
-  ),
-  refreshStrategyRewardLedger: (body?: { start_date?: string; end_date?: string; limit?: number; dry_run?: boolean; confirm?: boolean }) => req<any>(
-    'POST',
-    '/admin/strategy/reward-ledger/refresh',
-    { ...body, dry_run: body?.dry_run ?? false },
-    body?.confirm !== false ? { 'X-Confirm-Strategy-Learning': 'true' } : undefined,
-  ),
-  refreshStrategyPolicyState: (body?: { date?: string; dry_run?: boolean; confirm?: boolean }) => req<any>(
-    'POST',
-    '/admin/strategy/policy-state/refresh',
-    { ...body, dry_run: body?.dry_run ?? false },
-    body?.confirm !== false ? { 'X-Confirm-Strategy-Learning': 'true' } : undefined,
-  ),
   experiments: () => get<ResearchExperimentsResponse>('/admin/research/experiments'),
   modelUpgradeStatus: () => get<ModelUpgradeResearchStatusResponse>('/admin/research/model-upgrade/status'),
   seedModelUpgradeRegistry: (body?: { dry_run?: boolean; confirm?: boolean }) => req<any>(

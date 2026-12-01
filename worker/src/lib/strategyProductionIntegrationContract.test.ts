@@ -148,7 +148,9 @@ assert.match(policyStoreSource, /knowledge_cutoff_date < \?/)
 assert.doesNotMatch(policyStoreSource, /knowledge_cutoff_date <= \?/)
 assert.match(policyStoreSource, /PRIMARY KEY\(policy_id, knowledge_cutoff_date, checksum\)/)
 assert.match(policyStoreSource, /knowledge_cutoff_date=\? AND checksum=\?/)
-assert.match(learningSource, /knowledge_cutoff_date < \?/)
+// 2026-12-01：learning 端的 adaptive history 日期讀取（getStrategyPolicyStateBeforeDate，唯一的 `knowledge_cutoff_date < ?`）
+// 沒有 caller 已刪；只剩寫入。守住：learning 不再讀 adaptive history 去改 spec，也不得出現非嚴格 PIT（<=）。
+assert.doesNotMatch(learningSource, /FROM strategy_adaptive_policy_history_v2\s+WHERE/)
 assert.doesNotMatch(learningSource, /knowledge_cutoff_date <= \?/)
 
 console.log('strategy production finalizer/screener/PIT integration contract tests passed')

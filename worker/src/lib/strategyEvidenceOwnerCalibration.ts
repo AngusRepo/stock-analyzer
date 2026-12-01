@@ -386,7 +386,6 @@ export async function refreshStrategyEvidenceOwnerCalibration(
   const db = databaseForDataDomain(env, 'learning')
   const { specs } = await listStrategySpecsForLearning(db, {
     asOfDate: input.knowledgeCutoffDate,
-    applyAdaptivePolicy: false,
   })
   const profiles: StrategyEvidenceCalibrationProfile[] = listStrategyEvidenceProfiles(
     specs.filter((spec) => spec.status !== 'retired'),

@@ -123,7 +123,7 @@ def test_original_atomic_nav_pass_native_publication(allocated, environment, mon
     assert {name: db.query(f'SELECT * FROM {name}', []) for name in names} == tables
     fixture = tmp_path / 'atomic-nav-original-pass.json'
     fixture.write_text(json.dumps({'payload': payload, 'payloads': [item['payload'] for item in candidates], 'tables': tables, 'schema': schema,
-        'strategy_evidence': evidence, 'read_seconds': read_seconds,
+        'read_seconds': read_seconds,
         'next_payloads': next_payloads, 'next_now': stamp(next_day).isoformat(),
         'config': plan['configuration'], 'now': stamp(days[-1]).isoformat()}, ensure_ascii=False), encoding='utf-8')
     _assert_original_atomic_publication(root, fixture, monkeypatch)
@@ -146,12 +146,7 @@ def _assert_original_atomic_publication(root, fixture, monkeypatch):
         env={**child_env, 'NAV_ATOMIC_PUBLICATION_FIXTURE': str(fixture)},
         capture_output=True, text=True, encoding='utf-8', timeout=180)
     assert worker.returncode == 0, worker.stdout + worker.stderr
-    assert '# pass 13' in worker.stdout and '# fail 0' in worker.stdout
-    rendered = subprocess.run(['node', '--import', (root / 'worker/node_modules/tsx/dist/loader.mjs').as_uri(),
-        'tests/strategy-nav.render.test.tsx'], cwd=root / 'frontend',
-        env={**child_env, 'NAV_ATOMIC_PUBLICATION_FIXTURE': str(fixture)},
-        capture_output=True, text=True, encoding='utf-8', timeout=60)
-    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    assert '# pass 12' in worker.stdout and '# fail 0' in worker.stdout
     published, = [json.loads(line.removeprefix('NAV_ATOMIC_PUBLICATION_RESULT='))
         for line in (line.removeprefix('# ') for line in worker.stdout.splitlines())
         if line.startswith('NAV_ATOMIC_PUBLICATION_RESULT=')]

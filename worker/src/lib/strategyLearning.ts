@@ -189,14 +189,8 @@ export type StrategyLearningStage =
 
 export interface StrategyPromotionThresholds {
   min_evaluable_decisions: number
-  min_match_rate: number | null
   min_reward_samples: number
-  min_hit_rate: number | null
-  active_retention_min_hit_rate: number | null
-  min_avg_cost_net_return_exclusive: number | null
-  min_max_drawdown: number | null
   min_mature_dates: number
-  min_date_return_lcb90_exclusive: number | null
 }
 
 export interface StrategyReplacementDecisionSummary {
@@ -507,14 +501,8 @@ const PROMOTION_MIN_SAMPLES = STRATEGY_WEIGHT_MIN_SAMPLES
 const PROMOTION_MIN_MATURE_DATES = STRATEGY_WEIGHT_MIN_MATURE_DATES
 export const STRATEGY_PROMOTION_THRESHOLDS = Object.freeze({
   min_evaluable_decisions: PROMOTION_MIN_DECISIONS,
-  min_match_rate: null,
   min_reward_samples: PROMOTION_MIN_SAMPLES,
-  min_hit_rate: null,
-  active_retention_min_hit_rate: null,
-  min_avg_cost_net_return_exclusive: null,
-  min_max_drawdown: null,
   min_mature_dates: PROMOTION_MIN_MATURE_DATES,
-  min_date_return_lcb90_exclusive: null,
 }) satisfies StrategyPromotionThresholds
 const STRATEGY_LEARNING_ROLLING_SESSIONS = 60
 const STRATEGY_DAILY_RECONCILIATION_CALENDAR_DAYS = 21
@@ -1258,7 +1246,7 @@ export const demoteStaleActiveDiscoveryStrategySpecs = retireGeneratedDiscoveryS
 
 export async function listStrategySpecsForLearning(
   db: D1Database,
-  options: { asOfDate?: string; applyAdaptivePolicy?: boolean; includeRetired?: boolean } = {},
+  options: { asOfDate?: string; includeRetired?: boolean } = {},
 ): Promise<{ specs: StrategySpec[]; source: 'registry'; registryRowCount: number; activeCount: number }> {
   assertOwnerCanOwn('strategy', 'strategy_spec')
   await ensureStrategyLearningTables(db)
@@ -1312,16 +1300,10 @@ export async function listStrategySpecsForLearning(
   if (registrySpecs.length === 0) {
     throw new Error('strategy_spec_registry_empty_seed_required')
   }
-  // Strategy label semantics are immutable by default. Historical adaptive
-  // threshold states remain readable, but may only be applied by an explicit
-  // research/replay caller; daily production reads never rewrite a versioned spec.
-  const adaptiveState = options.applyAdaptivePolicy === true && options.asOfDate
-    ? await getStrategyPolicyStateBeforeDate(db, options.asOfDate)
-    : null
-  const policyAdjustedSpecs = applyStrategyAdaptivePolicyThresholds(registrySpecs, adaptiveState)
+  // Strategy label semantics are immutable: reads never rewrite a versioned spec.
   const specs = options.includeRetired
-    ? policyAdjustedSpecs
-    : policyAdjustedSpecs.filter((spec) => spec.status !== 'retired')
+    ? registrySpecs
+    : registrySpecs.filter((spec) => spec.status !== 'retired')
   if (specs.length === 0) {
     throw new Error('strategy_spec_registry_no_runtime_specs_seed_required')
   }
@@ -3454,73 +3436,6 @@ export function evaluateStrategyPromotionGate(summary: StrategyLearningSummary):
   })
 }
 
-function clampPolicyValue(value: number, minimum: number, maximum: number): number {
-  return Math.min(maximum, Math.max(minimum, value))
-}
-
-function applyOptionalThresholdDelta(
-  baseline: number | undefined,
-  delta: number | undefined,
-  minimum: number,
-  maximum: number,
-): number | undefined {
-  if (baseline == null || delta == null || !Number.isFinite(baseline) || !Number.isFinite(delta)) return baseline
-  return round6(clampPolicyValue(baseline + delta, minimum, maximum)) ?? baseline
-}
-
-export function applyStrategyAdaptivePolicyThresholds(
-  specs: readonly StrategySpec[],
-  state: StrategyAdaptivePolicyState | null,
-): StrategySpec[] {
-  if (
-    !state ||
-    state.status !== 'active' ||
-    state.policy_id !== STRATEGY_POLICY_ID ||
-    state.version !== STRATEGY_ADAPTIVE_POLICY_VERSION
-  ) return [...specs]
-  return specs.map((spec) => {
-    if (spec.status !== 'active') return spec
-    const delta = state.threshold_deltas[spec.id]
-    if (!delta) return spec
-    const weightedScore = spec.thresholds.featureRefs?.weightedScore
-    const calibration = weightedScore?.calibration?.status === 'active'
-      ? weightedScore.calibration
-      : null
-    const weightedBaseline = calibration?.calibratedMin ?? weightedScore?.min
-    const weightedEffective = weightedBaseline == null
-      ? null
-      : applyOptionalThresholdDelta(weightedBaseline, delta.weightedScoreMin, 0, 1) ?? weightedBaseline
-    return {
-      ...spec,
-      thresholds: {
-        ...spec.thresholds,
-        minCloseAboveMa20Pct: applyOptionalThresholdDelta(spec.thresholds.minCloseAboveMa20Pct, delta.minCloseAboveMa20Pct, -0.15, 0.15),
-        minVolumeExpansion20: applyOptionalThresholdDelta(spec.thresholds.minVolumeExpansion20, delta.minVolumeExpansion20, 0.5, 2),
-        minBrokerCount: applyOptionalThresholdDelta(spec.thresholds.minBrokerCount, delta.minBrokerCount, 1, 20),
-        minRevenueGrowthYoY: applyOptionalThresholdDelta(spec.thresholds.minRevenueGrowthYoY, delta.minRevenueGrowthYoY, -50, 100),
-        maxReturn20d: applyOptionalThresholdDelta(spec.thresholds.maxReturn20d, delta.maxReturn20d, -0.3, 0.3),
-        maxPe: applyOptionalThresholdDelta(spec.thresholds.maxPe, delta.maxPe, 5, 60),
-        maxPb: applyOptionalThresholdDelta(spec.thresholds.maxPb, delta.maxPb, 0.5, 10),
-        featureRefs: weightedScore && weightedEffective != null
-          ? {
-            ...spec.thresholds.featureRefs,
-            weightedScore: {
-              ...weightedScore,
-              adaptivePolicy: {
-                policyId: state.policy_id,
-                policyVersion: state.version,
-                knowledgeCutoffDate: state.evidence.date,
-                baselineMin: weightedBaseline ?? weightedScore.min,
-                effectiveMin: weightedEffective,
-              },
-            },
-          }
-          : spec.thresholds.featureRefs,
-      },
-    }
-  })
-}
-
 export function buildStrategyAdaptivePolicyState(
   summary: StrategyLearningSummary,
   options: { nowIso?: string } = {},
@@ -3580,81 +3495,6 @@ export function buildStrategyAdaptivePolicyState(
     },
     updated_at: nowIso,
   }
-}
-
-interface StrategyPolicyStateRow {
-  policy_id: string
-  version: string
-  status: StrategyAdaptivePolicyState['status']
-  strategy_weights_json: string
-  threshold_deltas_json: string
-  lifecycle_recommendations_json?: string | null
-  evidence_json: string
-  updated_at: string
-}
-
-function parseStrategyPolicyStateRow(row: StrategyPolicyStateRow): StrategyAdaptivePolicyState {
-  const evidence = parseJson(row.evidence_json, {}) as Partial<StrategyAdaptivePolicyState['evidence']> & {
-    lifecycle_recommendations?: Record<string, StrategyAdaptiveLifecycleRecommendation>
-  }
-  return {
-    policy_id: row.policy_id,
-    version: row.version,
-    status: row.status,
-    strategy_weights: parseJson(row.strategy_weights_json, {}),
-    threshold_deltas: parseJson(row.threshold_deltas_json, {}),
-    lifecycle_recommendations: row.lifecycle_recommendations_json
-      ? parseJson(row.lifecycle_recommendations_json, evidence.lifecycle_recommendations ?? {})
-      : evidence.lifecycle_recommendations ?? {},
-    evidence: {
-      version: evidence.version ?? row.version,
-      date: evidence.date ?? '',
-      source: 'strategy_reward_ledger',
-      production_effect: evidence.production_effect === true,
-      requires_approval_to_activate: evidence.requires_approval_to_activate !== false,
-      threshold_owner: evidence.threshold_owner === 'adaptive_strategy_policy'
-        ? 'adaptive_strategy_policy'
-        : 'versioned_strategy_spec',
-      pit_rule: 'knowledge_cutoff_lt_signal_date',
-      weight_semantics: 'relative_pending_buy_gate_share_not_capital_allocation',
-      selection_participation_semantics: 'all_non_retired_strategies_single_evaluation_stream',
-      eligible_strategy_count: evidence.eligible_strategy_count ?? 0,
-      missing_evidence: evidence.missing_evidence ?? {},
-    },
-    updated_at: row.updated_at,
-  }
-}
-
-export async function getLatestStrategyPolicyState(db: D1Database): Promise<StrategyAdaptivePolicyState | null> {
-  await ensureStrategyLearningTables(db)
-  const row = await db.prepare(`
-    SELECT policy_id, version, status, strategy_weights_json, threshold_deltas_json,
-           json_extract(evidence_json, '$.lifecycle_recommendations') AS lifecycle_recommendations_json,
-           evidence_json, updated_at
-      FROM strategy_policy_state
-     WHERE policy_id = ?
-     LIMIT 1
-  `).bind(STRATEGY_POLICY_ID).first<StrategyPolicyStateRow>()
-  return row ? parseStrategyPolicyStateRow(row) : null
-}
-
-export async function getStrategyPolicyStateBeforeDate(
-  db: D1Database,
-  signalDate: string,
-): Promise<StrategyAdaptivePolicyState | null> {
-  await ensureStrategyLearningTables(db)
-  const row = await db.prepare(`
-    SELECT policy_id, version, status, strategy_weights_json, threshold_deltas_json,
-           lifecycle_recommendations_json, evidence_json, created_at AS updated_at
-      FROM strategy_adaptive_policy_history_v2
-     WHERE policy_id = ?
-       AND status = 'active'
-       AND knowledge_cutoff_date < ?
-       AND datetime(created_at) < datetime(?, '-8 hours')
-     ORDER BY knowledge_cutoff_date DESC, created_at DESC
-     LIMIT 1
-  `).bind(STRATEGY_POLICY_ID, signalDate, signalDate).first<StrategyPolicyStateRow>()
-  return row ? parseStrategyPolicyStateRow(row) : null
 }
 
 export async function persistStrategyPolicyState(db: D1Database, state: StrategyAdaptivePolicyState): Promise<number> {
@@ -5780,7 +5620,7 @@ export async function finalizeStrategyLearningEvidenceV5(
         'production_policy',
         async () => {
           const [{ specs }, { refreshStrategyProductionContributionPolicy }] = await Promise.all([
-            listStrategySpecsForLearning(db, { applyAdaptivePolicy: false }),
+            listStrategySpecsForLearning(db),
             import('./strategyProductionPolicyService'),
           ])
           const { strategyPolicyPublicationCutoff } = await import('./strategyMetricSnapshots')

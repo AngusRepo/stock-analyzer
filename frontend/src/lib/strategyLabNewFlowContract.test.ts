@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 // 同日 Wei 核准合併（mock flow-strategy.html）：策略實驗室併入 /pipeline「流程與策略」③，
 // 策略邏輯搬到 components/strategy/StrategyLab.tsx；分頁、路由斷言改看 PipelinePage／App。
 // 健康分流牆、三欄工作區、名詞 chip、路由樣本外診斷卡、Legacy V7 三段、Preview weight 已依 mock 移除；
-// 下面守的是同一組性質（分流規則、正式 lineage fail-closed、id:version 對齊、寫入要確認）。
+// 下面守的是同一組性質（分流規則、正式 lineage fail-closed、id:version 對齊、頁面不寫 prod）。
 
 const root = process.cwd()
 const appPath = path.join(root, 'src', 'App.tsx')
@@ -62,9 +62,29 @@ assert(!/evidence\.(hit_rate|avg_return_pct|max_drawdown_pct|date_return_lcb90)/
 assert(!page.includes('learning.hit_rate') && !page.includes('learning.avg_return_pct') && !page.includes('learning.max_drawdown_pct'), 'Lifetime metrics must not be mixed into the rolling caliber')
 assert(page.includes('learning?.rolling_window?.sessions'), 'The rolling window length must come from the API, not a hard-coded 20')
 
-// 關卡點：門檻只取 API；沒門檻的診斷指標標「不適用」，不自訂門檻。
-assert(page.includes('const t = gate?.thresholds') && page.includes('診斷指標，沒有門檻'), 'Gate dots must use API thresholds and mark threshold-less diagnostics as not applicable')
-for (const label of ["'樣本'", "'成熟'", "'勝率'", "'Alpha LCB'", "'MDD'", "'Holm p'", "label: '相關性'"]) assert(page.includes(label), 'Gate dot missing: ' + label)
+// 關卡：2026-12-01 Wei 核准只留真的有門檻的三項（決策／樣本／成熟），門檻只取 API，不自訂門檻；
+// 勝率／Alpha／MDD 是沒有門檻的診斷指標，數值照舊顯示，但不畫成關卡。
+assert(page.includes('const t = gate?.thresholds') && page.includes('診斷指標，沒有門檻'), 'Gates must use API thresholds; threshold-less diagnostics stay labelled as such')
+const gateBlock = page.slice(page.indexOf('function gateCells'), page.indexOf('const GATE_TEXT'))
+const gateLabels = [...gateBlock.matchAll(/cell\('([^']+)'/g)].map((match) => match[1])
+assert.deepEqual(gateLabels, ['決策', '樣本', '成熟'], 'The table shows exactly three gates: decisions, samples, maturity')
+assert(gateBlock.includes('t?.min_evaluable_decisions') && gateBlock.includes('t?.min_reward_samples') && gateBlock.includes('t?.min_mature_dates'), 'Each gate reads its threshold from the API')
+assert(gateBlock.includes('learning.rolling_evaluable_decisions') && gateBlock.includes('learning.rolling_samples') && gateBlock.includes('learning.rolling_reward_dates'), 'Gates use the same rolling window as the diagnostics')
+for (const removed of ["'Alpha LCB'", "'Holm p'", "'相關性'", 'GateDots', '關卡 7 項']) assert(!page.includes(removed), 'Threshold-less gate dot must not return: ' + removed)
+for (const header of ['>決策</th>', '>樣本</th>', '>成熟</th>', '>勝率</th>', '>Alpha</th>', '>MDD</th>']) assert(page.includes(header), 'Strategy table column missing: ' + header)
+
+// 2026-12-02 Wei：任何寬度都不得有橫向捲軸；窄於 900px 改卡片列表（CSS 切換，不用 JS 量寬）。
+const tableBlock = page.slice(page.indexOf('function StrategyTable('), page.indexOf('function StrategyCards('))
+const cardBlock = page.slice(page.indexOf('function StrategyCards('), page.indexOf('function SideSection('))
+assert(tableBlock.includes('<div className="hidden overflow-x-auto min-[900px]:block">') && !tableBlock.includes('min-w-['), 'Below 900px the table is not displayed; at 900px+ it has no forced minimum width')
+assert(cardBlock.includes('min-[900px]:hidden') && cardBlock.includes('aria-label="策略卡片"') && !cardBlock.includes('<table'), 'Below 900px each strategy renders as a card, not a table')
+assert(page.includes('<StrategyTable groups={groups}') && page.includes('<StrategyCards groups={groups}'), 'Both layouts render from the same grouped rows (formal above candidate)')
+for (const piece of ['<WeightValue', '<HitValue', 'gateCells(row, gate, bucket)', 'diagnosticValues(row.learning)', 'ROW_STATE[bucket]', 'row.name']) {
+  assert(tableBlock.includes(piece) && cardBlock.includes(piece), 'Card and table show the same field: ' + piece)
+}
+assert(cardBlock.includes('onClick={() => onSelect(key)}') && cardBlock.includes('onKeyDown={selectKeys(key, onSelect)}') && cardBlock.includes('aria-pressed={selected}'), 'Clicking a card selects the strategy like a table row')
+assert(cardBlock.includes('group.label') && cardBlock.includes('groups.map((group)'), 'Cards keep the formal/candidate grouping')
+assert(!/innerWidth|matchMedia|ResizeObserver/.test(page), 'Layout switch is CSS-only')
 
 // 分流規則（保留原本的健康判定）。
 assert(page.includes("String(gate.activation_gate.status) === 'prefilter_failed'") && page.includes("String(gate.activation_gate.status) === 'not_applicable'"), 'Candidate prefilter failure and non-selection owners keep their own buckets')
@@ -84,17 +104,23 @@ assert(page.includes('production_firewall_allocation_gate_blocked_reason_not_arc
 assert(page.includes('不拿預覽原因代替') && !page.includes('previewPolicyWeights') && !page.includes('Preview weight'), 'Preview weights are removed and never impersonate formal reasons')
 assert(page.includes("'為什麼還不能升級'") && page.includes("'為什麼降溫'") && page.includes("'為什麼是這個權重'"), 'Detail panel must answer why this weight / why cooldown / why not promoted')
 assert(page.includes('不是績效降溫，也不代表資料壞掉'), 'Zero formal weight must not be presented as cooldown or data damage')
-assert(page.includes('正式 policy 待下一輪封存') && page.includes('下一次盤後鏈完整成功才會換新'), 'Formal policy materialization lag must stay visible')
+assert(page.includes('正式 policy 待下一輪封存') && page.includes('正式權重由月度升級流程更新'), 'Formal policy materialization lag must stay visible, attributed to the R33 monthly owner')
+assert(!page.includes('下一次盤後鏈完整成功才會換新'), 'The evening chain no longer refreshes formal weights')
 assert(page.includes('const policyTitle') && page.includes('知識截止日'), 'Policy id and knowledge cutoff move into a tooltip')
 
-// 警示列：需修復策略＋原因＋原本的重算動作。
-assert(page.includes('repairItems.map((item) =>') && page.includes("alertAction(item.row.learning.reward_state === 'unavailable' ? 'decision log' : 'reward ledger')"), 'Repair alerts must name the strategy, the reason and the existing recompute action')
+// 警示列：需修復策略＋原因＋誰補跑（頁面沒有寫入按鈕，補跑由 M1-c 執行）。
+assert(page.includes('repairItems.map((item) =>') && page.includes("請通知 M1-c 補跑{item.row.learning.reward_state === 'unavailable' ? '決策紀錄' : '報酬帳本'}"), 'Repair alerts must name the strategy, the reason and who reruns the repair')
+assert(page.includes('請通知 M1-c 補跑報酬帳本（POST /api/admin/strategy/reward-ledger/refresh）'), 'reward_join_missing names the M1-c rerun route instead of a page button')
 assert(page.includes('不歸因為各策略 PIT 缺欄') && page.includes('最新有效決策日'), 'Decision batch invalid/pending states stay distinct from per-strategy PIT gaps')
 
-// NAV：只讀被選取的那一個 id:version／日期；其他列只用快取，不一次全打。
-assert(page.includes("queryKey: ['strategy-nav-evidence', selected?.row.id, selected?.row.version, snapshotDate]") && page.includes('enabled: selected != null && snapshotDate != null && navRequestedKey === selected.key'), 'Read original NAV evidence only for the row the user picked (auto-selected first row does not call the controller)')
-assert(page.includes("queryKey: ['strategy-nav-evidence', item.row.id, item.row.version, snapshotDate]") && page.includes('enabled: false'), 'Other table rows reuse cached NAV evidence without fetching')
-assert(page.includes('<StrategyNavEvidence') && page.includes('原始替換評估'), 'Full original NAV evidence remains reachable')
+// NAV 比較顯示鏈已退役（R33 single-B 後 controller 不再產出）：頁面不讀 nav-evidence、不呼叫 controller；
+// 候選升級文案照實說「分層評估＋Wei 核准，未開放自動升級」，不再提 NAV。
+for (const removed of ['nav-evidence', 'navEvidence', 'StrategyNavEvidence', 'NavEvidenceDialog', 'NAV_STALE_MS', 'navByKey', 'NAV 比較', '候選・NAV 審查', 'policy-state', 'policyState', 'refreshStrategyPolicyState']) {
+  assert(!page.includes(removed), 'Retired NAV/policy-state chain must not return: ' + removed)
+}
+assert(!fs.existsSync(path.join(root, 'src', 'components', 'StrategyNavEvidence.tsx')) && !fs.existsSync(path.join(root, 'src', 'lib', 'strategyNavContract.ts')), 'NAV display component and contract are deleted')
+assert(!api.includes('/admin/strategy/nav-evidence') && !api.includes('/admin/strategy/policy-state'), 'API client no longer exposes the retired routes')
+assert(page.includes("const CANDIDATE_PROMOTION_NOTE = '升級需分層評估＋Wei 核准；目前未開放自動升級。'") && page.includes("label: '候選・待審核', hint: CANDIDATE_PROMOTION_NOTE"), 'Candidate promotion copy states the real gate: layered evaluation plus Wei approval')
 
 // 趨勢圖：只畫 API 日序列；缺欄位時明說需要後端。
 assert(page.includes('learning.rolling_daily_series') && page.includes('需後端提供策略日序列'), 'Trend chart draws only the API series and says when the backend has not provided it')
@@ -116,13 +142,15 @@ const activationGateType = api.slice(api.indexOf('activation_gate:'), api.indexO
 assert(!activationGateType.includes("| 'pending'") && activationGateType.includes("'evidence_pending'") && activationGateType.includes("'prefilter_failed'") && activationGateType.includes("'not_evaluated'"), 'Activation API union must not expose generic pending')
 assert(api.includes('owner_strategy_decisions') && api.includes('performance_reason'), 'Formal owner decisions stay typed')
 
-// 寫入動作保留（行為不變，只改位置）。
-assert(page.includes('materializeDecisionLog') && page.includes('refreshStrategyRewardLedger') && page.includes('refreshStrategyPolicyState'), 'Operational actions must survive the layout change')
+// 2026-12-01 Wei 核准：頁面不放 prod 寫入按鈕（物化決策紀錄／更新報酬帳本／重算待買政策全刪）；
+// 補跑由 M1-c 打 worker POST 路由，路由本身保留。
+assert(!page.includes('materializeDecisionLog') && !page.includes('refreshStrategyRewardLedger') && !page.includes('dry_run: false'), 'The strategy block must not call production write routes')
+assert(!api.includes('materializeDecisionLog:') && !api.includes('refreshStrategyRewardLedger:'), 'Unused write clients are removed from the API module')
 
 console.log('strategyLabNewFlowContract: OK')
 
-// 2026-12-01 Wei：策略實驗室字級跟交易室同比例（根字級 17px），不得用固定 px 小字。
-for (const file of ['src/components/strategy/StrategyLab.tsx', 'src/pages/PipelinePage.tsx', 'src/components/pipeline/FunnelBars.tsx', 'src/components/StrategyNavEvidence.tsx', 'src/components/ResearchValidationWorkbench.tsx']) {
+// 2026-12-01 Wei：策略實驗室字級跟交易室同比例（根字級 18px），不得用固定 px 小字。
+for (const file of ['src/components/strategy/StrategyLab.tsx', 'src/pages/PipelinePage.tsx', 'src/components/pipeline/FunnelBars.tsx', 'src/components/ResearchValidationWorkbench.tsx']) {
   const source = fs.readFileSync(path.join(root, file), 'utf8')
   assert(!/text-\[[\d.]+px\]/.test(source), `${file} font sizes scale with the root (rem), not fixed px`)
 }

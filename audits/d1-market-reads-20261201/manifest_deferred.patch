@@ -1,0 +1,96 @@
+diff --git a/worker/src/lib/datasetSnapshots.ts b/worker/src/lib/datasetSnapshots.ts
+index 4ef9c659..071182a1 100644
+--- a/worker/src/lib/datasetSnapshots.ts
++++ b/worker/src/lib/datasetSnapshots.ts
+@@ -217,6 +217,19 @@ const D1_RETENTION_TABLES: D1ManifestSpec[] = [
+   { kind: 'fundamental_pit_hot_window', table: 'canonical_fundamental_features', dateColumn: 'available_date', archiveRequired: true },
+ ]
+ 
++/**
++ * Latest date plus that date's row count. A whole-table COUNT(*) walked every index entry
++ * (prod 2026-11-28: chip_data 1,842,083 rows, stock_prices 1,001,987 per evening finalize)
++ * and no reader uses the total; MAX seeks the date-leading index, the count reads one session.
++ */
++export function hotWindowManifestSql(spec: Pick<D1ManifestSpec, 'table' | 'dateColumn' | 'where'>): string {
++  const { table, dateColumn: date } = spec
++  const where = spec.where ? ` WHERE ${spec.where}` : ''
++  const latest = `(SELECT MAX(${date}) FROM ${table}${where})`
++  return `SELECT ${latest} AS latest_date,
++       (SELECT COUNT(*) FROM ${table} WHERE ${date} = ${latest}${spec.where ? ` AND (${spec.where})` : ''}) AS row_count`
++}
++
+ function d1ServingChecksum(kind: string, businessDate: string, rowCount: number, maxDate: string | null): string {
+   return `d1:${kind}:${businessDate}:${maxDate ?? 'none'}:${rowCount}`
+ }
+@@ -357,10 +370,8 @@ export async function recordD1HotWindowDatasetManifests(
+   const written: Array<DatasetSnapshotManifest & { latest_date: string | null }> = []
+ 
+   for (const spec of D1_HOT_WINDOW_MANIFESTS) {
+-    const where = spec.where ? `WHERE ${spec.where}` : ''
+-    const row = await databaseForTable(env, spec.table).prepare(
+-      `SELECT MAX(${spec.dateColumn}) AS latest_date, COUNT(*) AS row_count FROM ${spec.table} ${where}`,
+-    ).first<{ latest_date: string | null; row_count: number }>()
++    const row = await databaseForTable(env, spec.table).prepare(hotWindowManifestSql(spec))
++      .first<{ latest_date: string | null; row_count: number }>()
+ 
+     const latestDate = row?.latest_date ?? null
+     const rowCount = Number(row?.row_count ?? 0)
+@@ -369,7 +380,7 @@ export async function recordD1HotWindowDatasetManifests(
+       kind: spec.kind,
+       business_date: businessDate,
+       market_segment: null,
+-      schema_version: 'd1-hot-window-v1',
++      schema_version: 'd1-hot-window-v2',
+       row_count: rowCount,
+       checksum: d1ServingChecksum(spec.kind, businessDate, rowCount, latestDate),
+       primary_store: 'd1',
+@@ -382,6 +393,7 @@ export async function recordD1HotWindowDatasetManifests(
+         table: spec.table,
+         date_column: spec.dateColumn,
+         latest_date: latestDate,
++        row_count_scope: 'latest_date',
+         role: 'd1_hot_window_serving_manifest',
+       }),
+     }
+diff --git a/worker/src/lib/hotWindowManifestSql.test.ts b/worker/src/lib/hotWindowManifestSql.test.ts
+new file mode 100644
+--- /dev/null
++++ b/worker/src/lib/hotWindowManifestSql.test.ts
+@@ -0,0 +1,37 @@
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import { DatabaseSync } from 'node:sqlite'
++import { test } from 'node:test'
++import { hotWindowManifestSql } from './datasetSnapshots'
++
++function plan(db: DatabaseSync, sql: string): string {
++  return db.prepare('EXPLAIN QUERY PLAN ' + sql).all().map(row => String(row.detail)).join('\n')
++}
++
++test('hot-window manifests seek the latest date and count only that session', () => {
++  const db = new DatabaseSync(':memory:')
++  try {
++    db.exec(readFileSync('domain-schemas/market.sql', 'utf8')) // includes market migration 0013
++    const specs = [
++      { table: 'stock_prices', key: 'stock_id', dates: ['2026-11-26', '2026-11-27', '2026-11-30'] },
++      { table: 'technical_indicators', key: 'stock_id', dates: ['2026-11-26', '2026-11-27', '2026-11-30'] },
++      { table: 'chip_data', key: 'symbol', dates: ['2026-11-26', '2026-11-27', '2026-11-30'] },
++      { table: 'margin_data', key: 'stock_id', dates: ['2026-11-26', '2026-11-27', '2026-11-30'] },
++      { table: 'monthly_revenue', key: 'stock_id', dates: ['2026-08', '2026-09', '2026-10'] },
++    ]
++    for (const { table, key, dates } of specs) {
++      const sql = hotWindowManifestSql({ table, dateColumn: 'date' })
++      assert.deepEqual({ ...db.prepare(sql).get() }, { latest_date: null, row_count: 0 }, table)
++      const extra = table === 'monthly_revenue' ? ', revenue' : ''
++      const put = db.prepare(`INSERT INTO ${table}(${key}, date${extra}) VALUES(?, ?${extra ? ', 1' : ''})`)
++      dates.forEach((date, i) => { for (let s = 0; s < 20 + i * 3; s++) put.run(key === 'symbol' ? String(2000 + s) : 2000 + s, date) })
++      assert.deepEqual({ ...db.prepare(sql).get() }, { latest_date: dates.at(-1), row_count: 26 }, table)
++      const detail = plan(db, sql)
++      assert.doesNotMatch(detail, new RegExp(`SCAN ${table}\\b`), table)
++      assert.match(detail, new RegExp(`SEARCH ${table} USING COVERING INDEX \\w+ \\(date=\\?\\)`), table)
++      assert.equal(detail.match(new RegExp(`SEARCH ${table} USING COVERING INDEX \\w+$`, 'gm'))?.length, 2, table)
++    }
++    const filtered = hotWindowManifestSql({ table: 'stock_prices', dateColumn: 'date', where: 'stock_id < 2010' })
++    assert.deepEqual({ ...db.prepare(filtered).get() }, { latest_date: '2026-11-30', row_count: 10 })
++  } finally { db.close() }
++})

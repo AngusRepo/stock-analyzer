@@ -844,6 +844,8 @@ CREATE INDEX IF NOT EXISTS idx_stock_tags_tag ON stock_tags(tag);
 CREATE INDEX IF NOT EXISTS idx_concept_buzz_date ON concept_buzz(date DESC);
 
 CREATE INDEX IF NOT EXISTS idx_monthly_revenue_stock_date ON monthly_revenue(stock_id, date);
+-- Hot-window manifest MAX(date) and latest-month count (market migration 0013).
+CREATE INDEX IF NOT EXISTS idx_monthly_revenue_date_stock ON monthly_revenue(date, stock_id);
 
 CREATE INDEX IF NOT EXISTS idx_margin_data_stock_date ON margin_data(stock_id, date);
 

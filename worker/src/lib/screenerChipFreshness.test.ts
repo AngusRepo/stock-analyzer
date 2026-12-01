@@ -11,11 +11,14 @@ const sessions = ['2026-10-26', '2026-10-27', '2026-10-28']
 function alertEnv(t: any, options: { webhook?: boolean, syslogFails?: boolean } = {}) {
   const store = new Map<string, string>()
   const syslogs: { level: string, cron: string, message: string, meta: any }[] = []
+  // ALERT-CH: undelivered operator alerts are their own ops rows (cron_name operator-alert).
+  const notSent: { level: string, message: string, meta: any }[] = []
   const DB = { prepare: (sql: string) => { let args: any[] = []; const st: any = {
     bind: (...values: any[]) => { args = values; return st },
     run: async () => {
       assert.match(sql, /INSERT INTO system_logs/)
       if (options.syslogFails) throw new Error('D1_ERROR: ops unavailable')
+      if (args[1] === 'operator-alert') { notSent.push({ level: args[0], message: args[2], meta: JSON.parse(args[3]) }); return { success: true } }
       syslogs.push({ level: args[0], cron: args[1], message: args[2], meta: args[3] ? JSON.parse(args[3]) : null })
       return { success: true }
     } }; return st } }
@@ -27,7 +30,7 @@ function alertEnv(t: any, options: { webhook?: boolean, syslogFails?: boolean } 
   t.mock.method(globalThis, 'fetch', async (url: string) => { fetched.push(String(url)); return new Response(null, { status: 204 }) })
   const warns: string[] = []
   t.mock.method(console, 'warn', (...args: unknown[]) => { warns.push(args.map(String).join(' ')) })
-  return { env, store, syslogs, fetched, warns }
+  return { env, store, syslogs, notSent, fetched, warns }
 }
 
 test('C28-18: chips are stale when their latest date trails the latest price session', () => {
@@ -49,7 +52,7 @@ test('C28-18: chips are stale when their latest date trails the latest price ses
   assert.equal(screenerChipFreshness([], []).stale, false, 'no price session: nothing to compare')
 })
 
-test('C28-18: one ops warn per business date, none when fresh, no Discord, never throws', async (t) => {
+test('C28-18: one ops warn and one operator alert per business date, none when fresh, never throws', async (t) => {
   const f = alertEnv(t)
   const stale = screenerChipFreshness([chip('2026-10-27', 'foreign'), chip('2026-10-28', 'broker_flow')], sessions)
   const fresh = screenerChipFreshness([chip('2026-10-28', 'foreign'), chip('2026-10-28', 'broker_flow')], sessions)
@@ -64,7 +67,8 @@ test('C28-18: one ops warn per business date, none when fresh, no Discord, never
   assert.deepEqual(f.syslogs[0], { level: 'warn', cron: 'screener-chip-stale', message, meta: { run_date: '2026-10-28', ...stale } })
   assert.deepEqual(f.warns, [`[screener-chip-stale] ${message}`])
   assert.equal(f.store.has('cron:alert:screener-chip-stale:2026-10-28'), true)
-  assert.deepEqual(f.fetched, [], 'a configured webhook is not used')
+  // ALERT-CH: the claimed date also reaches the configured operator channel, once.
+  assert.deepEqual(f.fetched, ['https://discord.invalid/webhook'])
   // Another date is its own alert.
   assert.equal(await alertScreenerChipStale(f.env, '2026-10-29', stale), true)
   assert.equal(f.syslogs.length, 2)
@@ -78,6 +82,9 @@ test('C28-18: without a Discord webhook the stale warn still reaches the ops log
   assert.equal(f.syslogs.length, 1)
   assert.match(f.syslogs[0].message, /broker flow missing \(3 sessions behind\)/)
   assert.equal(f.warns.length, 1)
+  // ALERT-CH: no channel configured is itself an ops row, so OBS sees the alert reached no one.
+  assert.deepEqual(f.notSent.map((row) => [row.level, row.message]),
+    [['warn', 'operator alert not sent (not_sent:no_channel_configured) source=screener-chip-stale']])
   assert.equal(await alertScreenerChipStale(f.env, '2026-10-28', stale), false)
   assert.equal(f.syslogs.length, 1)
   assert.equal(f.warns.length, 1)

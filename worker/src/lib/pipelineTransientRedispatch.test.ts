@@ -190,7 +190,7 @@ test('pipeline recovery alerts write one ops warn per date and kind', async () =
     const queued = { queued: true, canonicalRunId: `pipeline-transient-recovery:${DATE}`, reason: TRANSIENT_REDISPATCH_REASON, lastError: D1_OVERLOADED }
     const blocked = { queued: false, canonicalRunId: 'root', reason: 'pipeline_error_not_provenance_mismatch', lastError: 'pipeline_stage_gpu_attempts_exhausted' }
     for (const recovery of [queued, queued, blocked, blocked]) await alertPipelineRecovery(env, DATE, recovery)
-    const rows = await db.prepare(`SELECT level, cron_name, meta FROM system_logs ORDER BY id`).all<{ level: string; cron_name: string; meta: string }>()
+    const rows = await db.prepare(`SELECT level, cron_name, meta FROM system_logs WHERE cron_name != 'operator-alert' ORDER BY id`).all<{ level: string; cron_name: string; meta: string }>()
     assert.deepEqual(rows.results.map((row) => [row.level, row.cron_name]),
       [['warn', 'pipeline-auto-redispatch'], ['warn', 'pipeline-error-no-auto-redispatch']])
     assert.equal(JSON.parse(rows.results[1].meta).reason, 'pipeline_error_not_provenance_mismatch')

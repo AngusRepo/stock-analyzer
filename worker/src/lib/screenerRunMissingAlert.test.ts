@@ -44,7 +44,7 @@ function fixture(t: any, options: { webhook?: boolean, syslogFails?: boolean } =
     KV, ...(options.webhook === false ? {} : { DISCORD_WEBHOOK_URL: 'https://discord.invalid/webhook' }),
     DB: db, CORE_DB: db, MARKET_DB: db, LEARNING_DB: db, OPS_DB: db, EXECUTION_DB: db, PAPER_DB: db, RESEARCH_DB: db,
   } as unknown as Bindings
-  // Any fetch (Discord or otherwise) is recorded; the alert never sends one.
+  // Any fetch (Discord or otherwise) is recorded; ALERT-CH sends one operator alert per claimed date.
   const alerts: string[] = []
   t.mock.method(globalThis, 'fetch', async (url: string) => {
     alerts.push(String(url))
@@ -94,12 +94,13 @@ test('NEW-86: a trading day without a screener run writes one ops warn from 23:3
     meta: { run_date: date, evening_chain: 'error' } }])
   assert.deepEqual(f.warns.filter((line) => line.startsWith('[screener-v2-missing]')), [`[screener-v2-missing] ${missingMessage('error')}`])
   assert.equal(f.store.has(`cron:alert:screener-v2-missing:${date}`), true)
-  // A webhook is configured here, yet nothing is sent to Discord.
-  assert.deepEqual(f.alerts, [])
+  // ALERT-CH: the configured operator channel gets the same message once.
+  assert.deepEqual(f.alerts, ['https://discord.invalid/webhook'])
   // The next tick still reports the error but does not log or warn again.
   assert.equal(await f.watchdogAt('23:40'), summary)
   assert.equal(f.missingLogs().length, 1)
   assert.equal(f.warns.filter((line) => line.startsWith('[screener-v2-missing]')).length, 1)
+  assert.equal(f.alerts.length, 1, 'later ticks of the same date do not page again')
 })
 
 test('NEW-86: without a Discord webhook the missing run still reaches the ops log and console.warn, once per date', async (t) => {
@@ -188,7 +189,7 @@ test('NEW-86: an active evening chain defers the alert to the last same-day tick
   f.chain('waiting')
   assert.equal(await f.watchdogAt('23:50'), `status=error screener_run_missing:${date} evening_chain=waiting`)
   assert.deepEqual(f.missingLogs().map((entry) => entry.message), [missingMessage('waiting')])
-  assert.equal(f.alerts.length, 0)
+  assert.equal(f.alerts.length, 1, 'deferred ticks send nothing; the 23:50 alert is sent once')
 })
 
 test('NEW-86: after midnight the evening root selects the prior business date, which is still reported', async (t) => {
@@ -199,5 +200,5 @@ test('NEW-86: after midnight the evening root selects the prior business date, w
   assert.equal(businessDate, date)
   assert.equal(await f.watchdogAt('00:10', '2026-10-23', businessDate), `status=error screener_run_missing:${date} evening_chain=waiting`)
   assert.deepEqual(f.missingLogs().map((entry) => entry.meta.run_date), [date])
-  assert.equal(f.alerts.length, 0)
+  assert.equal(f.alerts.length, 1)
 })

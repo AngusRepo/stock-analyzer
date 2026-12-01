@@ -140,9 +140,11 @@ async function fixture(t: any, market: Market = {}) {
       VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`)
       .bind(date, name, `${date}:finlab-completion-v1`, status, JSON.stringify({ runId, force: false }), attempt,
         lease, lease ? '2999-01-01 00:00:00' : null).run()
-  const systemLogs = async () => (await ops.prepare('SELECT level,cron_name,message FROM system_logs').all<any>()).results ?? []
+  const systemLogs = async () => (await ops.prepare("SELECT level,cron_name,message FROM system_logs WHERE cron_name != 'operator-alert'").all<any>()).results ?? []
+  /** ALERT-CH: undelivered operator alerts (their own ops rows). */
+  const notSentAlerts = async () => (await ops.prepare("SELECT message FROM system_logs WHERE cron_name = 'operator-alert' ORDER BY id").all<any>()).results ?? []
   const clock = (ms: number) => t.mock.timers.enable({ apis: ['Date'], now: ms })
-  return { env, ops, sent, dispatches, log, setLog, kvSet, stage, seedStage, systemLogs, clock, store }
+  return { env, ops, sent, dispatches, log, setLog, kvSet, stage, seedStage, systemLogs, notSentAlerts, clock, store }
 }
 
 const deps = {
@@ -1046,10 +1048,20 @@ test('M1 boundary: past the cutoff no resend once the attempts are spent, nor fo
 
 test('M1 warn (Wei 10/30): a lost callback with canonical lanes ready writes one ops warn in the date\'s last watchdog run', async (t) => {
   const f = await fixture(t)
+  ;(f.env as any).DISCORD_WEBHOOK_URL = 'https://discord.invalid/webhook'
+  const paged = () => (globalThis.fetch as any).mock.calls
+    .filter((call: any) => String(call.arguments[0]) === 'https://discord.invalid/webhook')
+    .map((call: any) => JSON.parse(String(call.arguments[1]?.body)).content as string)
   f.setLog('finlab-v4-backfill', pendingDispatch('23:42'))
   f.clock(at('23:50'))
   assert.match(await runFinLabBackfillWatchdog(f.env, date), /canonical lanes ready; no post-cutoff resend$/)
   t.mock.timers.reset()
+  // ALERT-CH: the stall has no scheduler error, so the operator channel gets the warn itself. The fixture's
+  // webhook answers 503: the send is recorded as not sent and left due for the next run.
+  assert.equal(paged().length, 1)
+  assert.match(paged()[0], new RegExp(`^\\[evening-chain\\] FinLab run_id=${finlabRunId} past the 23:00 TW cutoff`))
+  assert.deepEqual((await f.notSentAlerts()).map((row: any) => row.message),
+    ['operator alert not sent (not_sent:delivery_failed) source=evening-chain'])
   const warns = async () => (await f.systemLogs()).filter((row: any) => row.level === 'warn')
   assert.equal((await f.systemLogs()).length, 1)
   assert.equal((await warns()).length, 1)
@@ -1058,11 +1070,13 @@ test('M1 warn (Wei 10/30): a lost callback with canonical lanes ready writes one
   assert.equal(f.dispatches.length, 0)
   assert.notEqual(f.log('evening-chain')?.status, 'error')
   assert.equal(f.store.has(`source-readiness:canonical-cutoff-logged:${date}`), false)
-  // A second watchdog run of the same date (manual, still in the last window) writes no second warn.
+  // A second watchdog run of the same date (manual, still in the last window) writes no second warn, but
+  // retries the undelivered alert.
   f.clock(at('23:55'))
   await runFinLabBackfillWatchdog(f.env, date)
   t.mock.timers.reset()
   assert.equal((await f.systemLogs()).length, 1)
+  assert.equal(paged().length, 2)
   // Counter: a canonical lane still missing takes the terminal path, with no lost-callback warn.
   const g = await fixture(t, { twoiiMissing: true })
   g.setLog('finlab-v4-backfill', pendingDispatch('23:42'))

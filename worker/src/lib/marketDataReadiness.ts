@@ -2,6 +2,7 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadCoreStockIdentitiesByIds } from './stockIdentityMarketBridge'
 import { writeSystemLog } from './notify'
+import { sendOperatorAlertOnce } from './operatorAlert'
 
 export interface MarketDataReadinessStats {
   targetDate: string
@@ -288,7 +289,8 @@ export async function assertMarketDataReady(
 
 /**
  * One alert per business date and warning kind across all readiness callers; never blocks readiness.
- * The alert is the ops system_logs record plus the console line; no notify channel is used.
+ * The alert is the ops system_logs record plus the console line, and one operator alert (ALERT-CH; none
+ * without KV, where every readiness call would page). A failed send is retried by a later readiness call.
  */
 async function alertMarketDataCoverage(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
@@ -298,16 +300,27 @@ async function alertMarketDataCoverage(
   console.warn(`[MarketDataReadiness] coverage_warn ${targetDate}: ${warnings.join('; ')}`)
   const kinds = [...new Set(warnings.map((warning) => warning.split(' ')[0]))].sort().join(',')
   const dedupKey = `cron:alert:market-data-coverage:${targetDate}:${kinds}`
-  // A failed dedup read counts as not yet recorded, so it never costs the record.
-  const claimed = await Promise.resolve().then(() => env.KV?.get(dedupKey)).catch(() => null)
-  if (claimed) return
+  // A failed dedup read counts as not yet recorded, so it never costs the record (but sends no alert).
+  let dedupReadFailed = false
+  const claimed = await Promise.resolve().then(() => env.KV?.get(dedupKey)).catch(() => { dedupReadFailed = true; return null })
+  const message = `market data coverage below the recent baseline for ${targetDate}: ${warnings.join('; ')}`
+  if (claimed) {
+    await sendOperatorAlertOnce(env, dedupKey, 'market-data-coverage', message, { retryOnly: true })
+    return
+  }
+  let deduped = false
   try {
     // Record before the dedup claim. writeSystemLog swallows insert errors, so a failed insert still claims the date.
-    await writeSystemLog(databaseForDataDomain(env, 'ops'), 'warn', 'market-data-coverage',
-      `market data coverage below the recent baseline for ${targetDate}: ${warnings.join('; ')}`,
+    await writeSystemLog(databaseForDataDomain(env, 'ops'), 'warn', 'market-data-coverage', message,
       { target_date: targetDate, warnings, blocking: false })
-    await env.KV?.put(dedupKey, '1', { expirationTtl: 86400 })
+    if (env.KV) {
+      await env.KV.put(dedupKey, '1', { expirationTtl: 86400 })
+      deduped = true
+    }
   } catch {
     // Alerting must never block readiness.
   }
+  // A new event only with a working dedup (as screener / FinLab): a failed read could re-page a
+  // delivered alert, a failed write would page on every readiness call.
+  if (deduped && !dedupReadFailed) await sendOperatorAlertOnce(env, dedupKey, 'market-data-coverage', message, { newEvent: true })
 }

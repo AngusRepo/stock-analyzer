@@ -58,6 +58,7 @@ type Counts = { prices: Record<string, number>; margin: Record<string, number> }
 function fakeEnv(counts: Counts, extra: Record<string, unknown> = {}, failBaseline = false, failLog = false) {
   const store = new Map<string, string>()
   const logs: { level: string; cron: string; message: string; meta: any }[] = []
+  const notSent: string[] = []
   const tableCounts = (sql: string) => /margin_data/.test(sql) ? counts.margin : /stock_prices/.test(sql) ? counts.prices : {}
   const db = {
     prepare(sql: string) {
@@ -67,6 +68,7 @@ function fakeEnv(counts: Counts, extra: Record<string, unknown> = {}, failBaseli
         async run() {
           if (!/INSERT INTO system_logs/.test(sql)) throw new Error(`unexpected run(): ${sql}`)
           if (failLog) throw new Error('D1_ERROR: system_logs insert')
+          if (String(binds[1]) === 'operator-alert') { notSent.push(String(binds[2])); return { success: true } }
           logs.push({ level: String(binds[0]), cron: String(binds[1]), message: String(binds[2]), meta: JSON.parse(String(binds[3])) })
           return { success: true }
         },
@@ -99,6 +101,7 @@ function fakeEnv(counts: Counts, extra: Record<string, unknown> = {}, failBaseli
   return {
     store,
     logs,
+    notSent,
     env: {
       DB: db,
       KV: { get: async (k: string) => store.get(k) ?? null, put: async (k: string, v: string) => { store.set(k, v) } },
@@ -162,9 +165,9 @@ test('HL3-4#a: late-published margin that lands partially on the target date is 
   assert.deepEqual((await assertMarketDataReady(tuned, '2026-10-28', { requireIndicators: false })).warnings, [])
 })
 
-test('DQ alerts leave a system_logs record and call no notify channel', async (t) => {
+test('DQ alerts leave a system_logs record and, with no channel configured, call no notify channel', async (t) => {
   const fetchMock = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }))
-  const { env, logs, store } = fakeEnv(
+  const { env, logs, store, notSent } = fakeEnv(
     { prices: { '2026-10-27': 2204, '2026-10-28': 1900 }, margin: { '2026-10-28': 2102 } },
   )
   const result = await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false, requireMargin: true })
@@ -178,6 +181,8 @@ test('DQ alerts leave a system_logs record and call no notify channel', async (t
   assert.equal(store.has('cron:alert:market-data-coverage:2026-10-28:price'), true)
   await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false, requireMargin: true })
   assert.equal(logs.length, 1, 'repeat readiness calls of the same date and kind are not re-recorded')
+  assert.deepEqual(notSent, ['operator alert not sent (not_sent:no_channel_configured) source=market-data-coverage'],
+    'ALERT-CH: no configured channel is recorded once, not on every readiness call')
   // Without KV there is no dedup, so every trigger is recorded.
   const { env: noKv, logs: noKvLogs } = fakeEnv(
     { prices: { '2026-10-27': 2204, '2026-10-28': 1900 }, margin: {} }, { KV: undefined })
@@ -191,6 +196,52 @@ test('DQ alerts leave a system_logs record and call no notify channel', async (t
     assert.equal((await assertMarketDataReady(kvDown, '2026-10-28', { requireIndicators: false })).ok, true)
     assert.equal(kvDownLogs.length, 1)
   }
+})
+
+test('ALERT-CH: a configured operator channel gets one coverage alert per date and kind, only with a working dedup', async (t) => {
+  const paged: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    paged.push(`${String(url)} ${JSON.parse(String(init?.body)).content}`)
+    return new Response(null, { status: 204 })
+  })
+  const data = { prices: { '2026-10-27': 2204, '2026-10-28': 1900 }, margin: {} }
+  const { env } = fakeEnv(data, { DISCORD_WEBHOOK_URL: 'https://discord.invalid/webhook' })
+  await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false })
+  await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false })
+  assert.equal(paged.length, 1)
+  assert.match(paged[0], /^https:\/\/discord\.invalid\/webhook \[market-data-coverage\] market data coverage below the recent baseline for 2026-10-28: price coverage=1900\/2204/)
+  // Without KV every readiness call would page, so it records only.
+  const { env: noKv, logs } = fakeEnv(data, { KV: undefined, DISCORD_WEBHOOK_URL: 'https://discord.invalid/webhook' })
+  await assertMarketDataReady(noKv, '2026-10-28', { requireIndicators: false })
+  assert.equal(logs.length, 1)
+  assert.equal(paged.length, 1)
+})
+
+test('R4-3: coverage: a dedup key that cannot be written sends nothing (bounded); a failed read never re-pages a sent alert', async (t) => {
+  let sends = 0
+  t.mock.method(globalThis, 'fetch', async () => { sends += 1; return new Response(null, { status: 204 }) })
+  t.mock.method(console, 'warn', () => {})
+  const data = { prices: { '2026-10-27': 2204, '2026-10-28': 1900 }, margin: {} }
+  const hook = { DISCORD_WEBHOOK_URL: 'https://discord.invalid/webhook' }
+  // KV writes keep failing: every readiness call records, none pages.
+  const failingPut = fakeEnv(data, hook)
+  failingPut.env.KV.put = async () => { throw new Error('KV PUT failed: 429') }
+  for (let i = 0; i < 4; i++) await assertMarketDataReady(failingPut.env, '2026-10-28', { requireIndicators: false })
+  assert.equal(failingPut.logs.length, 4)
+  assert.equal(sends, 0)
+  // Delivered once; then the dedup read fails: the call records again but does not page or touch the marker.
+  const { env, store, logs } = fakeEnv(data, hook)
+  await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false })
+  assert.equal(sends, 1)
+  const markerKey = 'operator-alert:cron:alert:market-data-coverage:2026-10-28:price'
+  const sent = store.get(markerKey)
+  assert.equal(JSON.parse(sent!).state, 'sent')
+  const get = env.KV.get
+  env.KV.get = async (key: string) => { if (key.startsWith('cron:alert:')) throw new Error('KV down'); return get(key) }
+  await assertMarketDataReady(env, '2026-10-28', { requireIndicators: false })
+  assert.equal(logs.length, 2, 'a failed read still records')
+  assert.equal(sends, 1)
+  assert.equal(store.get(markerKey), sent)
 })
 
 test('HL1-4#c: a loss that persists keeps warning against the fullest recent session', async () => {

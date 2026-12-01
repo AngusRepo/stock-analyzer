@@ -25,6 +25,9 @@ from services.active_model_policy import daily_price_history_limit, daily_price_
 from services.market_regime_state import resolve_market_regime_contract
 from services.market_segment_policy import is_explicitly_enabled, policy_for_segment
 from services.model_serving_resolver import load_d1_champion_pool
+# A TW date takes US values at most this many calendar days old. The sealed training capture owns the
+# bound: it is the train/serve date contract, not a tunable trading parameter.
+from services.training_us_capture import US_QUOTE_MAX_STALE_DAYS as US_SESSION_MAX_STALE_DAYS
 
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
@@ -250,6 +253,51 @@ def _load_market_symbol_price_rows(
     )
 
 
+class UsSessionAsOf:
+    """us_market_signals rows read as of a TW business date D.
+
+    A row is visible to D when it holds a US session strictly before D (us_session_date < D) and
+    was captured for a TW date no later than D (date <= D; the backfilled US-keyed rows always
+    satisfy this). D takes the latest visible session. Several rows can hold one ^GSPC session
+    (weekend and US-holiday TW keys, a stale vendor bar): the latest capture visible to D wins.
+    A capture keyed after D is never used for D even when its ^GSPC bar is old, because its
+    ^VIX, DXY and HY may already carry a later session (2026-08-31 DXY was US 08-28).
+    """
+
+    def __init__(self, rows: list[dict]):
+        by_session: dict[str, list[dict]] = {}
+        for row in rows:
+            session = str(row.get("us_session_date") or "")
+            if not session:
+                continue
+            date.fromisoformat(session)
+            by_session.setdefault(session, []).append(row)
+        for captures in by_session.values():
+            captures.sort(key=lambda r: (str(r.get("date") or ""), str(r.get("available_at") or "")))
+        self.sessions = sorted(by_session)
+        self._rows = by_session
+
+    def _lookup(self, tw_date: str) -> tuple[str, dict] | None:
+        import bisect
+        day = date.fromisoformat(tw_date)
+        for i in range(bisect.bisect_left(self.sessions, tw_date) - 1, -1, -1):
+            session = self.sessions[i]
+            if (day - date.fromisoformat(session)).days > US_SESSION_MAX_STALE_DAYS:
+                return None
+            visible = [r for r in self._rows[session] if str(r.get("date") or "") <= tw_date]
+            if visible:
+                return session, visible[-1]
+        return None
+
+    def session_for(self, tw_date: str) -> str | None:
+        found = self._lookup(tw_date)
+        return None if found is None else found[0]
+
+    def at(self, tw_date: str) -> dict | None:
+        found = self._lookup(tw_date)
+        return None if found is None else found[1]
+
+
 def load_market_env(
     run_date: str, *, include_pipeline_context: bool = True
 ) -> tuple[MarketEnv, dict, dict, dict[str, float], dict]:
@@ -357,22 +405,19 @@ def load_market_env(
             "adl_trend_numeric": adl_trend_map.get(str(row.get("adl_trend") or "")),
         }
         valid_twii_closes.append(close)
-    us_history_by_date: dict[str, dict] = {}
+    # US-DATE-ALIGN: us_market_signals.date is the US trading date up to 2026-03-26 and the TW
+    # pre-open date from 2026-03-28, so a same-date merge shifted the old history by one session.
+    # Join as of the recorded US session instead: TW date D sees the last session strictly before D
+    # (the rule of training_us_capture.read_us_quote_history), from captures keyed no later than D.
+    # Rows without us_session_date are not yet backfilled and are left out rather than guessed.
     us_rows = MARKET_D1_CLIENT.query(
-        "SELECT date, vix_close, hy_spread, hy_spread_chg, sox_return, gspc_return, dxy_return, sentiment "
-        "FROM us_market_signals WHERE date <= ? ORDER BY date ASC",
-        [run_date],
+        "SELECT date, us_session_date, available_at, vix_close, hy_spread, hy_spread_chg, "
+        "sox_return, gspc_return, dxy_return, sentiment "
+        "FROM us_market_signals WHERE us_session_date < ? AND date <= ? "
+        "ORDER BY us_session_date ASC, available_at ASC",
+        [run_date, run_date],
     )
-    for r in (us_rows or []):
-        us_history_by_date[r["date"]] = {
-            "vix_close": r.get("vix_close"),
-            "hy_spread": r.get("hy_spread"),
-            "hy_spread_chg": r.get("hy_spread_chg"),
-            "sox_return": r.get("sox_return"),
-            "gspc_return": r.get("gspc_return"),
-            "dxy_return": r.get("dxy_return"),
-            "sentiment": r.get("sentiment"),
-        }
+    us_asof = UsSessionAsOf(us_rows or [])
 
     # 3b. 0050 ETF fallback + ADL from full market prices
     # 3c. ADL (Advance/Decline Line) ??瘥銝撞摰嗆 - 銝?摰嗆?敞蝛?
@@ -460,7 +505,7 @@ def load_market_env(
                 continue
 
             risk_score = 0
-            vix = us_history_by_date.get(date_str, {}).get("vix_close")
+            vix = (us_asof.at(date_str) or {}).get("vix_close")
             if vix is not None:
                 if vix >= 40: risk_score += 35
                 elif vix >= 30: risk_score += 25
@@ -505,8 +550,9 @@ def load_market_env(
     # ?? 3e. Merge US signals + advance_ratio into history_map (Wave 2 time-series) ??
     us_sent_map = {"bullish": 1.0, "neutral": 0.0, "bearish": -1.0}
     merged_us = 0
-    for date_str, us_data in us_history_by_date.items():
-        if date_str not in history_map:
+    for date_str in history_map:
+        us_data = us_asof.at(date_str)
+        if us_data is None:
             continue
         history_map[date_str]["us_sox_return"] = us_data.get("sox_return") or 0.0
         history_map[date_str]["us_gspc_return"] = us_data.get("gspc_return") or 0.0
@@ -524,6 +570,8 @@ def load_market_env(
             history_map[date_str]["advance_ratio"] = ar_val
     if merged_us:
         logger.info(f"[payload_builder] Merged {merged_us} US signal dates + {len(advance_ratio_by_date)} advance_ratio dates into history_map")
+    logger.info("[payload_builder] US as-of join: sessions=%s latest_session=%s tw_dates_with_us=%s",
+                len(us_asof.sessions), us_asof.sessions[-1] if us_asof.sessions else None, merged_us)
 
     # ?? 4. US leading signals (KV us:leading:{date}) ????????????????????????
     us_signal = kv_client.get_json(f"us:leading:{run_date}", default={}) or {}

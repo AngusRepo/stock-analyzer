@@ -73,7 +73,7 @@ assert(summary.physicalRoots === 57, 'summary physical root count mismatch')
 assert(summary.uniqueLogicalTasks === 52 && summary.accountedLogicalTasks === 52, 'logical task accounting must be 52/52')
 assert(summary.reviewedDependencies === 34, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, finlab-taxonomy-refresh and corporate-history-weekly and exclude retired jobs')
 assert(summary.unmappedDependencies === 18 && summary.unmappedTasks.length === 18, 'unreviewed non-daily dependency debt must remain fail-visible')
-assert(summary.pausedPhysicalRoots === 6, 'the weekly/monthly Active-8 OOF cohorts, the weekly/monthly Optuna sweeps, the predictions drain (until its pilot) and the taxonomy refresh (until Q01) stay paused')
+assert(summary.pausedPhysicalRoots === 7, 'the weekly/monthly Active-8 OOF cohorts, the weekly/monthly Optuna sweeps, the predictions drain (until its pilot), the taxonomy refresh (until Q01) and the retired LinUCB multiplier replay stay paused')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
@@ -82,6 +82,7 @@ assert(
     'active8-oof-monthly',
     'active8-oof-weekly',
     'finlab-taxonomy-refresh',
+    'linucb-multiplier-replay',
     'monthly-optuna',
     'retention-hot-window-drain-predictions',
     'weekly-optuna',

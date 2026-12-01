@@ -1,5 +1,5 @@
 /**
- * 流程追蹤「母體怎麼收斂」：把 API 回傳的各層數量轉成階梯帶的段落。
+ * 流程與策略「① 今天怎麼收斂」：把 API 回傳的各層數量轉成逐層橫條的段落。
  * 層別與數字全部來自 API；不可用的層略過並列出，不補 0。
  */
 
@@ -38,6 +38,8 @@ type Step = {
   reasonCounts?: Record<string, number> | null
   /** 這一步自己的母體說明；母體與上一段不同時顯示。 */
   population?: string
+  /** 母體是這一步自己的（例如待買批次含 L4 以外的股票），即使數量剛好相同也不當成上一段的延續。 */
+  ownPopulation?: boolean
 }
 
 export const DROP_REASON_LABELS: Record<string, string> = {
@@ -143,7 +145,7 @@ export function buildConvergenceSegments(steps: Step[]): { segments: Convergence
       segments.push({ key: step.key, names: [step.name], count: step.count, input: null, drop: null, reasons: [], gap: false, gapNote: null })
       continue
     }
-    const gap = step.input == null || step.input !== prev.count
+    const gap = step.ownPopulation === true || step.input == null || step.input !== prev.count
     const drop = gap ? (step.input == null ? null : step.input - step.count) : prev.count - step.count
     if (!gap && drop === 0) {
       prev.names.push(step.name)
@@ -205,15 +207,29 @@ export function downstreamSteps(input: {
   batchCount: number | null
   batchReasonCounts: Record<string, number> | null
   batchPopulation?: string
+  /** 待買批次不是 L4 選中的子集（含 L4 以外的股票或訊號日不同）：母體改成批次自己，不算成 L4 的減少。 */
+  batchOwnPopulation?: boolean
 }): Step[] {
   return [
     { key: 'l4', name: 'L4 配置', count: input.l4Selected, input: input.l4Pool, population: 'L4 候選池（與 L3 合格數不同）', reasonCounts: input.l4ReasonCounts ?? null },
-    { key: 'pending', name: '明日待買', count: input.batchCount, input: input.l4Selected, reasonCounts: input.batchReasonCounts, population: input.batchPopulation },
+    input.batchOwnPopulation
+      ? { key: 'pending', name: '明日待買', count: input.batchCount, input: input.batchCount, reasonCounts: null, population: input.batchPopulation, ownPopulation: true }
+      : { key: 'pending', name: '明日待買', count: input.batchCount, input: input.l4Selected, reasonCounts: input.batchReasonCounts, population: input.batchPopulation },
   ]
 }
 
-/** 平方根刻度高度（2000 檔與 4 檔能同框）。 */
-export function ribbonHeight(count: number, max: number, maxHeight: number, minHeight = 12): number {
-  if (!(max > 0)) return minHeight
-  return Math.max(minHeight, Math.sqrt(Math.max(0, count) / max) * maxHeight)
+/** 逐層橫條長度（%）：平方根刻度、相對第一段，最小 0.6%（2000 檔與 4 檔能同框）。 */
+export function funnelBarWidthPct(count: number, max: number, minPct = 0.6): number {
+  if (!(max > 0)) return minPct
+  return Math.min(100, Math.max(minPct, Math.sqrt(Math.max(0, count) / max) * 100))
+}
+
+/** 留 %：本段 count / 本段母體（input）；連續段母體＝上一段 count。第一段、母體未知的換母體段沒有比較對象。 */
+export function funnelKeepText(segment: ConvergenceSegment, prev: ConvergenceSegment | null): string {
+  if (!prev) return '—'
+  if (segment.gap && segment.input == null) return '—'
+  const base = segment.input ?? prev.count
+  if (!(base > 0)) return '—'
+  const ratio = segment.count / base
+  return ratio > 0 && ratio < 0.005 ? '<1%' : `${Math.round(ratio * 100)}%`
 }

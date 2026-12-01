@@ -521,7 +521,7 @@ function ReadinessFlowMap({ stages }: { stages: ReadinessStage[] }) {
             <div key={stage.id} className="min-w-0">
               <div className={`min-h-[148px] rounded-2xl border p-3 ${statusRingClass(stage.tone)}`}>
                 <div className="flex items-start justify-between gap-3">
-                  <span className="grid h-8 w-8 place-items-center rounded-xl border border-white/10 bg-black/20 sv-num text-[12px] text-[#ffd87f]">{index + 1}</span>
+                  <span className="grid h-8 w-8 place-items-center rounded-xl border border-white/10 bg-black/20 sv-num text-[0.8125rem] text-[#ffd87f]">{index + 1}</span>
                   <WorkstationStatusPill tone={stage.tone}>{readinessLabel(stage.status)}</WorkstationStatusPill>
                 </div>
                 <p className="mt-3 text-base font-semibold text-[#f8efe0]">{stage.label}</p>
@@ -1430,7 +1430,7 @@ function AdaptiveMetaPanel({
           </Button>
         </>
       )}
-      <a href="/strategy-lab" className="inline-flex items-center gap-1 sv-num text-xs normal-case text-sky-200 hover:text-sky-100">
+      <a href="/pipeline" className="inline-flex items-center gap-1 sv-num text-xs normal-case text-sky-200 hover:text-sky-100">
         Review GA candidate <ExternalLink className="h-3 w-3" />
       </a>
     </>

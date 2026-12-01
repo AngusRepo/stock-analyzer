@@ -745,7 +745,7 @@ export default function ModelPoolNewFlowWorkbench({
       </div>
 
       <div className="mp-panel">
-        <div className="mp-ph"><h2>研究候選</h2><span>{modelUpgradeStatusReady ? `${researchRows.length} 個；只列狀態，細節在策略實驗室的研究頁` : '只列狀態，細節在策略實驗室的研究頁'}</span></div>
+        <div className="mp-ph"><h2>研究候選</h2><span>{modelUpgradeStatusReady ? `${researchRows.length} 個；只列狀態，細節在「流程與策略」的研究驗證分頁` : '只列狀態，細節在「流程與策略」的研究驗證分頁'}</span></div>
         {modelUpgradeStatusError && !modelUpgradeStatusReady ? (
           <DataState kind="error" title="研究候選讀取失敗" code={modelUpgradeStatusError.message} onRetry={onRetryModelUpgradeStatus} />
         ) : !modelUpgradeStatusReady ? (

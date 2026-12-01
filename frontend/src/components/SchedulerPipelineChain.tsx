@@ -43,9 +43,9 @@ export function pipelinePreparationLabel(job?: SchedulerJob): string {
 }
 export function PipelinePhaseDetails({ job }: { job?: SchedulerJob }) {
   const p = job?.pipelineProgress
-  if (!p) return <p className="mt-2 text-[11px] text-slate-400">此執行尚無階段回報；不能由 waiting 判定 Job 尚未啟動。</p>
+  if (!p) return <p className="mt-2 text-xs text-slate-400">此執行尚無階段回報；不能由 waiting 判定 Job 尚未啟動。</p>
   return <div className="mt-3 space-y-2" aria-label="Pipeline 階段紀錄">
-    <p className="text-[11px] text-slate-400">階段回報時間：{new Date(p.observed_at).toLocaleTimeString('zh-TW', {timeZone:'Asia/Taipei',hour12:false})}</p>
+    <p className="text-xs text-slate-400">階段回報時間：{new Date(p.observed_at).toLocaleTimeString('zh-TW', {timeZone:'Asia/Taipei',hour12:false})}</p>
     <ol className="grid gap-2 sm:grid-cols-3 lg:grid-cols-4">
       {p.completed.map((row,index) => <li key={`${index}-${row.phase}`} className="rounded border border-[#263247] p-2 text-xs">
         <span>{pipelinePhaseName(row.phase)}</span>
@@ -78,15 +78,15 @@ export function SchedulerStageCard({ id, title, job, timingJob, detail, onSelect
       {leading}
       <span className="readiness-task__copy"><strong>{title}</strong>
         <span className="readiness-task__meta"><span className="readiness-task__status" title={statusText}>{statusText?.replace(/^Historical replay · [^·]+ · /, '') || label(job?.lastStatus)}</span><span>{stageReceiptDateLabel(id, job?.statusRunDate)}</span></span>
-        {phaseLabel && <span className="readiness-task__phase text-[10px] text-slate-400">{phaseLabel}</span>}
+        {phaseLabel && <span className="readiness-task__phase text-xs text-slate-400">{phaseLabel}</span>}
         <JobRunTiming job={timingJob ?? job} />
       </span>
     </> : <>
     <p className="text-xs text-slate-100">{title}</p>
     <div className="mt-2"><WorkstationStatusPill tone={statusTone ?? (attentionSkipReason(job) ? 'warn' : tone(job?.lastStatus))}>{statusText || label(job?.lastStatus)}</WorkstationStatusPill></div>
-    <p className="mt-2 text-[10px] text-[#8a92a6]">{stageReceiptDateLabel(id, job?.statusRunDate)}</p>
-    {detail && <p className="mt-1 text-[10px] leading-4 text-[#8a92a6]">{detail}</p>}
-    {job?.summary && <p className="mt-2 break-all text-[10px] leading-4 text-[#70809b]">{jobSummaryText(job)}</p>}
+    <p className="mt-2 text-xs text-[#8a92a6]">{stageReceiptDateLabel(id, job?.statusRunDate)}</p>
+    {detail && <p className="mt-1 text-xs leading-4 text-[#8a92a6]">{detail}</p>}
+    {job?.summary && <p className="mt-2 break-all text-xs leading-4 text-[#70809b]">{jobSummaryText(job)}</p>}
     </>}
   </Element>
 }
@@ -102,7 +102,7 @@ export default function SchedulerPipelineChain({ jobs, loading, error }: {
   return <div className="space-y-4 p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><p className="text-xs text-slate-100">每日流程鏈 · 業務日 {root?.statusRunDate || pipeline?.statusRunDate || '—'}</p>
-        <p className="mt-1 text-[11px] leading-5 text-[#8a92a6]">資料更新 → 指標 → 當日風險品質／HMM → 成熟策略證據 → 初篩 → 配置前置檢查</p></div>
+        <p className="mt-1 text-xs leading-5 text-[#8a92a6]">資料更新 → 指標 → 當日風險品質／HMM → 成熟策略證據 → 初篩 → 配置前置檢查</p></div>
       {root && <WorkstationStatusPill tone={tone(root.lastStatus)}>整體流程：{label(root.lastStatus)}</WorkstationStatusPill>}
     </div>
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
@@ -115,7 +115,7 @@ export default function SchedulerPipelineChain({ jobs, loading, error }: {
         <WorkstationStatusPill tone={tone(pipeline?.lastStatus)}>{label(pipeline?.lastStatus)}</WorkstationStatusPill>
       </div>
       <p className="mt-2 text-xs text-[#b9b1a1]">{pipelinePreparationLabel(pipeline)}</p>
-      <p className="mt-1 text-[11px] leading-5 text-[#8a92a6]">資料準備 → ML Predict／L3 封存 → 次交易日盤前資訊 → Recommendation／L4。共用業務日與 run ID；等待上游的階段不表示正在計算。</p>
+      <p className="mt-1 text-xs leading-5 text-[#8a92a6]">資料準備 → ML Predict／L3 封存 → 次交易日盤前資訊 → Recommendation／L4。共用業務日與 run ID；等待上游的階段不表示正在計算。</p>
       <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_auto_1fr] sm:items-start">
         <SchedulerStageCard id="ml-predict" title="ML Predict · 模型預測" job={byId.get('ml-predict')} />
         <ArrowRight aria-hidden="true" className="hidden h-4 w-4 self-center text-amber-300 sm:block" />

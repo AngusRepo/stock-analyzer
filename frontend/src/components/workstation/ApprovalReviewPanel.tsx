@@ -77,7 +77,7 @@ export function ApprovalReviewPanel({
       <div className="border-b border-[#263247] bg-[#08111a] px-3 py-2">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
-            <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">{kicker}</p>
+            <p className="sv-num text-xs normal-case text-[#8a9ab0]">{kicker}</p>
             <p className="mt-1 text-sm font-semibold text-[#f2ead8]">{title}</p>
           </div>
           <WorkstationStatusPill tone={statusTone}>{status}</WorkstationStatusPill>
@@ -88,11 +88,11 @@ export function ApprovalReviewPanel({
       {(candidate || champion) && (
         <div className="grid gap-px bg-[#263247] md:grid-cols-2">
           <div className="bg-[#070a10] p-3">
-            <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">Candidate / 這次要批准</p>
+            <p className="sv-num text-xs normal-case text-[#8a9ab0]">Candidate / 這次要批准</p>
             <div className="mt-2 text-xs leading-5 text-slate-200">{candidate ?? '-'}</div>
           </div>
           <div className="bg-[#070a10] p-3">
-            <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">Current / 現行基準</p>
+            <p className="sv-num text-xs normal-case text-[#8a9ab0]">Current / 現行基準</p>
             <div className="mt-2 text-xs leading-5 text-slate-200">{champion ?? '-'}</div>
           </div>
         </div>
@@ -100,18 +100,18 @@ export function ApprovalReviewPanel({
 
       {metricRows.length > 0 && (
         <div className="border-t border-[#263247] p-3">
-          <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">數據比較</p>
+          <p className="sv-num text-xs normal-case text-[#8a9ab0]">數據比較</p>
           <div className="mt-2 grid gap-2 md:grid-cols-2 xl:grid-cols-4">
             {metricRows.map((metric) => (
               <div key={metric.label} className="border-l-2 border-border p-2">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">{metric.label}</p>
+                  <p className="sv-num text-xs normal-case text-[#8a9ab0]">{metric.label}</p>
                   {metric.tone && <WorkstationStatusPill tone={metric.tone} />}
                 </div>
                 {metric.value != null ? (
                   <div className="mt-2 sv-num text-lg text-[#fff1cf]">{metric.value}</div>
                 ) : (
-                  <div className="mt-2 grid grid-cols-3 gap-2 break-all sv-num text-[12px]">
+                  <div className="mt-2 grid grid-cols-3 gap-2 break-all sv-num text-[0.8125rem]">
                     <div>
                       <p className="text-[#657489]">候選</p>
                       <p className="mt-1 text-slate-100">{metric.candidate ?? '-'}</p>
@@ -126,7 +126,7 @@ export function ApprovalReviewPanel({
                     </div>
                   </div>
                 )}
-                {metric.detail && <p className="mt-2 text-[11px] leading-4 text-[#8a9ab0]">{metric.detail}</p>}
+                {metric.detail && <p className="mt-2 text-xs leading-4 text-[#8a9ab0]">{metric.detail}</p>}
               </div>
             ))}
           </div>
@@ -135,13 +135,13 @@ export function ApprovalReviewPanel({
 
       {gateRows.length > 0 && (
         <div className="border-t border-[#263247] p-3">
-          <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">Promotion gate checklist</p>
+          <p className="sv-num text-xs normal-case text-[#8a9ab0]">Promotion gate checklist</p>
           <div className="mt-2 grid gap-2 md:grid-cols-2">
             {gateRows.map((gate) => (
               <div key={gate.label} className="flex items-start justify-between gap-3 border-l-2 border-border p-2">
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-slate-100">{gate.label}</p>
-                  {gate.detail && <p className="mt-1 text-[11px] leading-4 text-[#8a9ab0]">{gate.detail}</p>}
+                  {gate.detail && <p className="mt-1 text-xs leading-4 text-[#8a9ab0]">{gate.detail}</p>}
                 </div>
                 <WorkstationStatusPill tone={gateTone(gate.status)}>{gateLabel(gate.status)}</WorkstationStatusPill>
               </div>
@@ -152,16 +152,16 @@ export function ApprovalReviewPanel({
 
       {impactRows.length > 0 && (
         <div className="border-t border-[#263247] p-3">
-          <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">批准後影響範圍</p>
+          <p className="sv-num text-xs normal-case text-[#8a9ab0]">批准後影響範圍</p>
           <div className="mt-2 grid gap-2 md:grid-cols-3">
             {impactRows.map((impact) => (
               <div key={impact.label} className="border-l-2 border-border p-2">
                 <div className="flex items-start justify-between gap-2">
-                  <p className="sv-num text-[11px] normal-case text-[#8a9ab0]">{impact.label}</p>
+                  <p className="sv-num text-xs normal-case text-[#8a9ab0]">{impact.label}</p>
                   {impact.tone && <WorkstationStatusPill tone={impact.tone} />}
                 </div>
                 <div className="mt-2 text-xs font-semibold text-slate-100">{impact.value}</div>
-                {impact.detail && <p className="mt-1 text-[11px] leading-4 text-[#8a9ab0]">{impact.detail}</p>}
+                {impact.detail && <p className="mt-1 text-xs leading-4 text-[#8a9ab0]">{impact.detail}</p>}
               </div>
             ))}
           </div>

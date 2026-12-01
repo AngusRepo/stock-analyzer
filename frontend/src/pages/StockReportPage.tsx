@@ -158,12 +158,12 @@ export default function StockReportPage() {
             </button>
           </Link>
           <div className="flex-1">
-            <p className="text-[10px] font-semibold normal-case text-[#d6a85f]">Stock note</p>
+            <p className="text-xs font-semibold normal-case text-[#d6a85f]">Stock note</p>
             <div className="flex items-center gap-3">
               <h1 className="text-2xl font-bold text-[#fff7e8]">{stock?.name ?? symbol}</h1>
               <span className="text-lg text-[#8f877a] sv-num">{symbol}</span>
               {stock?.market && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-[#3a3125] text-[#b9b1a1]">
+                <span className="text-xs px-1.5 py-0.5 rounded-full border border-[#3a3125] text-[#b9b1a1]">
                   {stock.market}
                 </span>
               )}
@@ -273,7 +273,7 @@ export default function StockReportPage() {
                     { label: '目標 2',   value: ml.target2,     cls: 'text-up' },
                   ].map(item => (
                     <div key={item.label} className="rounded-lg border border-white/[0.08] bg-muted/20 p-3 text-center">
-                      <p className="text-[10px] text-muted-foreground mb-1">{item.label}</p>
+                      <p className="text-xs text-muted-foreground mb-1">{item.label}</p>
                       <p className={cn('text-sm font-bold sv-num', item.cls)}>
                         {typeof item.value === 'number' ? `$${item.value.toFixed(2)}` : '—'}
                       </p>
@@ -290,7 +290,7 @@ export default function StockReportPage() {
                   {ml.models.map((m: any) => (
                     <div key={m.name} className="flex items-center gap-2 text-xs">
                       <span
-                        className="w-20 text-[10px] font-medium px-2 py-0.5 rounded-full text-black text-center shrink-0"
+                        className="w-20 text-xs font-medium px-2 py-0.5 rounded-full text-black text-center shrink-0"
                         style={{ backgroundColor: MODEL_COLORS[m.name] ?? '#888' }}
                       >
                         {modelDisplayName(m.name)}
@@ -334,7 +334,7 @@ export default function StockReportPage() {
                   </div>
                 ) : <p className="text-xs text-muted-foreground">尚未分類</p>}
                 {profile?.business_desc && (
-                  <p className="mt-3 text-[11px] text-muted-foreground leading-relaxed border-t border-white/[0.05] pt-3">
+                  <p className="mt-3 text-xs text-muted-foreground leading-relaxed border-t border-white/[0.05] pt-3">
                     {profile.business_desc.replace(/\*\*/g, '').slice(0, 300)}
                   </p>
                 )}
@@ -410,7 +410,7 @@ export default function StockReportPage() {
             </div>
 
             {/* ═══ Footer ═══ */}
-            <div className="text-center text-[10px] text-muted-foreground py-6 border-t border-white/[0.05]">
+            <div className="text-center text-xs text-muted-foreground py-6 border-t border-white/[0.05]">
               <p>⚠ AI 分析僅供參考，不構成投資建議。投資有風險，請獨立判斷。</p>
               <p className="mt-1">StockVision AI Report · Generated {formatTwDateTimeShort(new Date().toISOString())}</p>
             </div>

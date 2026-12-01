@@ -10,7 +10,9 @@ const packageJsonPath = path.join(root, 'package.json')
 const lockPath = path.join(root, 'package-lock.json')
 const modelChartPath = path.join(root, 'src', 'components', 'charts', 'ModelPoolHealthChart.tsx')
 const modelPoolPagePath = path.join(root, 'src', 'pages', 'ModelPoolPage.tsx')
-const strategyLabPagePath = path.join(root, 'src', 'pages', 'StrategyLearningPage.tsx')
+// 2026-12-01：策略實驗室併入「流程與策略」（/pipeline ③），策略表與明細在 StrategyLab 元件。
+const strategyLabPagePath = path.join(root, 'src', 'components', 'strategy', 'StrategyLab.tsx')
+const pipelinePagePath = path.join(root, 'src', 'pages', 'PipelinePage.tsx')
 const viteConfigPath = path.join(root, 'vite.config.ts')
 
 const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8')) as { dependencies?: Record<string, string> }
@@ -43,7 +45,7 @@ assert(modelPoolPage.includes('正式組合能不能服務、哪個模型在變�
 
 const strategyLabPage = fs.readFileSync(strategyLabPagePath, 'utf8')
 const viteConfig = fs.readFileSync(viteConfigPath, 'utf8')
-assert(strategyLabPage.includes('策略學習與報酬帳本'), 'Strategy Lab should be a focused production reward-ledger surface')
+assert(fs.readFileSync(pipelinePagePath, 'utf8').includes('策略：今天用了誰、可不可信') && strategyLabPage.includes('export function StrategyLabBoard'), 'Strategy Lab should stay a focused production strategy surface (section ③ of the flow page)')
 // 2026-12-01 Wei 核准的策略實驗室 mock：一張策略主表（正式在上、候選在下）＋右側明細，取代健康分流＋三欄工作區。
 assert(strategyLabPage.includes('function StrategyTable') && strategyLabPage.includes("label: '正式策略'") && strategyLabPage.includes("label: '候選策略'") && strategyLabPage.includes("strategyLifecycleLane(item.row) === 'active'"), 'Strategy table should separate formal and candidate lifecycles before health routing')
 assert(strategyLabPage.includes('visibleRows.map((row) =>') && strategyLabPage.includes('groups.flatMap((group) => group.rows)'), 'Strategy table should render every non-retired strategy')

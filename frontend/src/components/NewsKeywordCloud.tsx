@@ -58,7 +58,7 @@ export default function NewsKeywordCloud({ stockId, days = 30 }: { stockId: numb
             title={`出現 ${kw.count} 次`}
           >
             {kw.word}
-            <span className="opacity-60 text-[10px]">{kw.count}</span>
+            <span className="opacity-60 text-xs">{kw.count}</span>
           </span>
         ))}
       </div>

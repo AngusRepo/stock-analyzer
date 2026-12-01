@@ -128,11 +128,11 @@ function EmptyWorkbench({ message }: { message: string }) {
     <section className="overflow-hidden border border-[#263247] bg-[#0f151d]/96">
       <header className="grid gap-3 border-b border-[#263247] bg-[#070a10] p-4 lg:grid-cols-[minmax(0,1fr)_300px] lg:items-center">
         <div>
-          <p className="sv-num text-[10px] normal-case text-amber-300">Scheduler Visual Workbench</p>
+          <p className="sv-num text-xs normal-case text-amber-300">Scheduler Visual Workbench</p>
           <h2 className="mt-1 text-xl font-semibold text-[#f2ead8]">排程節奏圖面等待 jobs</h2>
           <p className="mt-2 text-xs leading-5 text-[#9badbf]">{message}</p>
         </div>
-        <div className="grid grid-cols-3 gap-2 sv-num text-[11px]">
+        <div className="grid grid-cols-3 gap-2 sv-num text-xs">
           <div className={`border px-3 py-2 ${STATUS_CHIP.na}`}>jobs 0</div>
           <div className={`border px-3 py-2 ${STATUS_CHIP.na}`}>7d SLO N/A</div>
           <div className={`inline-flex items-center gap-1 border px-3 py-2 ${STATUS_CHIP.fail}`} title="api degraded"><StatusIcon tone="fail" size={10} />API 異常</div>
@@ -151,7 +151,7 @@ function EmptyWorkbench({ message }: { message: string }) {
             </div>
           ))}
         </div>
-        <div className="relative mt-3 flex items-center justify-between sv-num text-[10px] normal-case text-[#70809b]">
+        <div className="relative mt-3 flex items-center justify-between sv-num text-xs normal-case text-[#70809b]">
           <span>7d cadence</span>
           <span>failed density</span>
           <span>duration risk</span>
@@ -222,13 +222,13 @@ export default function SchedulerCadenceChart({ status, loading, error }: Schedu
     <section className="overflow-hidden border border-[#263247] bg-[#0f151d]/96 shadow-[0_18px_60px_rgba(0,0,0,0.20)]">
       <header className="grid gap-3 border-b border-[#263247] bg-[#070a10] p-4 lg:grid-cols-[minmax(0,1fr)_460px] lg:items-center">
         <div>
-          <p className="sv-num text-[10px] normal-case text-amber-300">Scheduler Visual Workbench</p>
+          <p className="sv-num text-xs normal-case text-amber-300">Scheduler Visual Workbench</p>
           <h2 className="mt-1 text-xl font-semibold text-[#f2ead8]">排程健康度 cadence surface</h2>
           <p className="mt-2 max-w-2xl text-xs leading-5 text-[#9badbf]">
             這張圖把每個 job 的 history7d、failed density 與 suspicious duration 轉成可掃描的 SLO 曲線；下方長條越高，代表當天失敗或 callback/duration 風險越高。
           </p>
         </div>
-        <div className="grid grid-cols-4 gap-2 sv-num text-[11px]">
+        <div className="grid grid-cols-4 gap-2 sv-num text-xs">
           <div className="border border-sky-400/20 bg-sky-400/10 px-3 py-2 text-sky-200">jobs {status?.stats.total ?? jobs.length}</div>
           <div className="border border-slate-500/25 bg-slate-500/10 px-3 py-2 text-foreground">7d SLO {status?.stats.successRate7d ?? latestPoint?.slo ?? 0}%</div>
           <div className="border border-sky-400/20 bg-sky-400/10 px-3 py-2 text-sky-200">執行中 {activeJobs}</div>
@@ -239,7 +239,7 @@ export default function SchedulerCadenceChart({ status, loading, error }: Schedu
       <div className="grid gap-px bg-[#263247] lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.55fr)]">
         <div ref={containerRef} className="min-h-[340px] w-full bg-[#0a0b0f]" />
         <aside className="bg-[#070a10] p-4">
-          <p className="sv-num text-[10px] normal-case text-[#d6a85f]">run focus</p>
+          <p className="sv-num text-xs normal-case text-[#d6a85f]">run focus</p>
           <div className="mt-3 space-y-2 text-xs">
             {focusJobs.length ? focusJobs.map((job) => (
               <a
@@ -249,9 +249,9 @@ export default function SchedulerCadenceChart({ status, loading, error }: Schedu
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="min-w-0 break-words font-semibold">{job.name}</span>
-                  <span className={`inline-flex shrink-0 items-center gap-1 text-[10px] ${job.lastStatus === 'failed' ? 'text-fail' : 'text-warn'}`} title={job.lastStatus}><StatusIcon tone={job.lastStatus === 'failed' ? 'fail' : 'warn'} size={10} />{job.lastStatus === 'failed' ? '失敗' : '耗時異常'}</span>
+                  <span className={`inline-flex shrink-0 items-center gap-1 text-xs ${job.lastStatus === 'failed' ? 'text-fail' : 'text-warn'}`} title={job.lastStatus}><StatusIcon tone={job.lastStatus === 'failed' ? 'fail' : 'warn'} size={10} />{job.lastStatus === 'failed' ? '失敗' : '耗時異常'}</span>
                 </div>
-                <p className="mt-1 sv-num text-[10px] text-[#70809b]">{job.group.replace(/_/g, ' ')} / {job.lastDuration || '-'}</p>
+                <p className="mt-1 sv-num text-xs text-[#70809b]">{job.group.replace(/_/g, ' ')} / {job.lastDuration || '-'}</p>
                 <p className="mt-1 break-all text-[#8b9bab]">{job.durationConcernReason ? humanJobSummary(job.durationConcernReason) : jobSummaryText(job, job.schedule)}</p>
               </a>
             )) : (

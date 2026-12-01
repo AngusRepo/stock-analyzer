@@ -191,7 +191,7 @@ export default function FinancialSummary({ stockId }: { stockId: number }) {
       {peRiverData.length > 2 && (
         <div>
           <h4 className="text-xs font-semibold text-muted-foreground normal-case mb-1">本益比河流圖</h4>
-          <p className="text-[10px] text-muted-foreground mb-2">
+          <p className="text-xs text-muted-foreground mb-2">
             近 {peRiverData.length} 季 P/E 估值區間
             {latest?.pe != null && (
               <span className="ml-2 sv-num">
@@ -241,7 +241,7 @@ export default function FinancialSummary({ stockId }: { stockId: number }) {
             {/* Legend */}
             <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-1.5 px-1">
               {PE_ZONES.map(z => (
-                <div key={z.key} className="flex items-center gap-1 text-[9px] text-muted-foreground">
+                <div key={z.key} className="flex items-center gap-1 text-xs text-muted-foreground">
                   <span className="inline-block w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: z.color, opacity: 0.7 }} />
                   {z.label}
                 </div>
@@ -255,7 +255,7 @@ export default function FinancialSummary({ stockId }: { stockId: number }) {
       {revenueChartData.length > 0 && (
         <div>
           <h4 className="text-xs font-semibold text-muted-foreground normal-case mb-1">月營收趨勢</h4>
-          <p className="text-[10px] text-muted-foreground mb-2">
+          <p className="text-xs text-muted-foreground mb-2">
             {latestRevStr && <>最新月營收：<span className="sv-num">{latestRevStr}</span></>}
             {latestYoY != null && (
               <span className={`ml-2 sv-num ${pctClass(latestYoY)}`}>

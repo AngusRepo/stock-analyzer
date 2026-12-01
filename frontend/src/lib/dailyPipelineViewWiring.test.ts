@@ -48,18 +48,22 @@ test('daily flow requests are abortable and bounded', () => {
 })
 
 test('strategy summary separates registry-active strategies from observed ones', () => {
+  // 2026-12-01 合併頁：原「今天選股用到的策略」併進 ③ 策略表的「今日命中」欄（StrategyLab）。
+  const lab = fs.readFileSync(path.join(sourceRoot, 'components/strategy/StrategyLab.tsx'), 'utf8')
+  const hits = fs.readFileSync(path.join(sourceRoot, 'lib/strategyHits.ts'), 'utf8')
   // active_strategy_count (registry) and strategies.length (active + observed) were both labelled 活躍.
-  assert(!page.includes('>活躍策略<'))
-  assert(page.includes("row.status === 'observed'"))
-  assert(page.includes('觀察（非正式）') && page.includes('正式'))
+  assert(!page.includes('>活躍策略<') && !lab.includes('>活躍策略<'))
+  assert(hits.includes("observed: row.status === 'observed'"))
+  assert(lab.includes("hit.observed ? '（觀察）' : ''"))
   // 2026-12-01 v3: pairwise top-4 / Jaccard averages removed (Wei-approved mock).
-  assert(!page.includes('個策略兩兩平均'))
-  assert(!page.includes('strongestPairs'))
+  assert(!page.includes('個策略兩兩平均') && !lab.includes('個策略兩兩平均'))
+  assert(!page.includes('strongestPairs') && !lab.includes('strongestPairs'))
   // Worker display_name wins; the mechanical id label is only the fallback.
-  assert(page.includes('strategyDisplayLabel(row.strategy_id, row.display_name)'))
+  assert(hits.includes('strategyDisplayLabel(id, row.display_name)'))
   // Legacy fallback shows "—" for the count (not 0) and draws no share bar.
-  assert(page.includes("{canonical ? countText(row.selected_count) : '—'}"))
-  assert(page.includes('命中檔數未知（不是 0）'))
+  assert(lab.includes("if (!canonical) return { count: null"))
+  assert(lab.includes('{canonical && canonical.totalHits > 0 ? ('))
+  assert(lab.includes('命中檔數未知（不是 0）'))
   // Share is of total hits (one stock can hit several strategies) — the label must say so.
-  assert(page.includes('占命中總數'))
+  assert(lab.includes('占比以命中總數'))
 })

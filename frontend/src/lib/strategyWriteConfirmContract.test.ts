@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-const page = readFileSync('src/pages/StrategyLearningPage.tsx', 'utf8')
+const page = readFileSync('src/components/strategy/StrategyLab.tsx', 'utf8')
 
+// 2026-12-01：策略實驗室併入「流程與策略」，寫入動作搬到 StrategyLab（頁首右側），行為不變。
 test('strategy lab write buttons open a confirm before writing production data', () => {
   // A button only selects the action; runAction runs from the confirm.
   assert.ok(page.includes('onClick={() => setPendingWrite(item)}'))

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 
-const page = fs.readFileSync('src/pages/StrategyLearningPage.tsx', 'utf8')
+const page = fs.readFileSync('src/components/strategy/StrategyLab.tsx', 'utf8')
 const api = fs.readFileSync('src/lib/api.ts', 'utf8')
 const worker = fs.readFileSync('../worker/src/lib/strategyLearning.ts', 'utf8')
 const profilesRoute = fs.readFileSync('../worker/src/routes/adminReadRoutes.ts', 'utf8')
@@ -21,7 +21,8 @@ assert.match(worker, /relative_pending_buy_gate_share_not_capital_allocation/)
 assert.match(api, /all_non_retired_strategies_single_evaluation_stream/)
 // 2026-12-01 Wei 核准的 mock 版面：KPI 改成正式策略數／目前影響待買；名詞 chip、Candidate → Active 卡、
 // 三張治理卡（原 Shadow A／B）與逐指標 evidence 契約卡移除，多週期證據縮成右側一行。
-assert.match(page, /正式策略 <b/)
+// 2026-12-01 合併頁：KPI 改用流程頁同一個 Kpi 樣式。
+assert.match(page, /<Kpi label="正式策略"/)
 assert.match(page, /目前影響待買/)
 assert.match(page, /不是資金比例/)
 assert.match(page, /待買資格過度集中/)

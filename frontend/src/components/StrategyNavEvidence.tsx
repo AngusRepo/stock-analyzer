@@ -61,13 +61,13 @@ export default function StrategyNavEvidence({ data, loading, error, onRetry }: {
               <p className="mt-1 text-xs text-slate-400">目前查看策略在此比較是：{entry.strategy_roles.includes('candidate') ? '候選方' : '現行比較方'}</p></div>
             <div className="flex items-center gap-1.5">
               <StatusBadge tone={decisionTone} title={nav?.decision ?? 'UNAVAILABLE'}>{decisionLabel}</StatusBadge>
-              <span title={identity} className="cursor-help rounded border border-white/10 px-1.5 py-0.5 text-[11px] text-muted-foreground">身分</span>
+              <span title={identity} className="cursor-help rounded border border-white/10 px-1.5 py-0.5 text-xs text-muted-foreground">身分</span>
             </div>
           </div>
           <p className="mt-2 break-words text-xs text-slate-300">原始原因：{nav?.reason ?? entry.error}</p>
           <dl className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{values.map(([label, value, target, tone]) => <div key={label} className="min-w-0">
             <dt className="text-xs text-slate-400">{label}</dt><dd className={`mt-1 break-words text-sm ${tone && delta != null && delta !== 0 ? tone : 'text-slate-100'}`}>{value}</dd>
-            <dd className="mt-1 text-[11px] text-muted-foreground">{target}</dd>
+            <dd className="mt-1 text-xs text-muted-foreground">{target}</dd>
           </div>)}</dl>
           <p className="mt-3 text-xs text-slate-300">{entry.publication ? `有已驗證的歷史發布 · policy cutoff ${formatDate(entry.publication.knowledge_cutoff_date)}；不等於目前比較已發布` : '沒有此 artifact 的已驗證歷史發布紀錄'}</p>
         </article>

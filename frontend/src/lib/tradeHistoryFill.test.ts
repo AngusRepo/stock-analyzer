@@ -93,4 +93,6 @@ assert.match(page, /disabled=\{isPlaceholderData \|\| currentPage <= 1\}/, 'page
 assert.ok(page.indexOf('title="帳戶"') < page.indexOf('title="持倉"') && page.indexOf('title="持倉"') < page.indexOf('title="成交明細"'), 'left column: account, holdings, then trade history')
 assert.ok(page.indexOf('title="市場風險與進場卡控"') < page.indexOf('title="績效比較"') && page.indexOf('title="績效比較"') < page.indexOf('<TrajectorySection />'), 'right column: risk, small performance chart, then trajectory')
 
+const trajectory = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PitFactorTrajectoryPanel.tsx'), 'utf8')
+assert(!/<section className="[^"]*\bh-full\b/.test(trajectory), 'trajectory panel must not stretch to the full column height (blank block + second scrollbar on the trading room)')
 console.log('trade history fill contract passed')

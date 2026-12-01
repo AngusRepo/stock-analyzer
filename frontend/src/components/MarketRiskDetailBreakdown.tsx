@@ -146,7 +146,7 @@ function FuturesOpenInterestBar({ rows }: { rows: FuturesInstitutionalRow[] }) {
 
   return (
     <div>
-      <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground" title="三大法人未平倉口數絕對值占比">未平倉分布</div>
+      <div className="mb-1.5 text-xs font-semibold text-muted-foreground" title="三大法人未平倉口數絕對值占比">未平倉分布</div>
       <div className="flex h-2.5 overflow-hidden rounded-full bg-white/[0.07]">
         {segments.map((segment) => (
           <span
@@ -159,7 +159,7 @@ function FuturesOpenInterestBar({ rows }: { rows: FuturesInstitutionalRow[] }) {
       <div className="mt-2 grid grid-cols-3 gap-2">
         {segments.map((segment) => (
           <div key={segment.label} className="min-w-0">
-            <div className="truncate text-[10px] font-semibold text-muted-foreground">{segment.label}</div>
+            <div className="truncate text-xs font-semibold text-muted-foreground">{segment.label}</div>
             <div className={`mt-0.5 whitespace-nowrap text-xs font-bold tabular-nums ${TONE_TEXT[segment.tone]}`}>
               {segment.value ? `${formatNumber(segment.value, 0)}${NBSP}口` : '—'}
             </div>
@@ -183,7 +183,7 @@ function FuturesMetricCell({
 }) {
   return (
     <div className="min-w-0">
-      <div className="text-[10px] font-semibold text-muted-foreground sm:hidden">{label}</div>
+      <div className="text-xs font-semibold text-muted-foreground sm:hidden">{label}</div>
       <div className={`mt-1 whitespace-nowrap text-sm font-bold leading-tight tabular-nums sm:mt-0 ${TONE_TEXT[tone]}`}>{value}</div>
       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.07]">
         <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${clamp(intensity, 6)}%` }} />
@@ -284,7 +284,7 @@ export function MarketRiskDetailBreakdown({ risk }: { risk: any }) {
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {view.preview && <StatusBadge tone="warn" title="部分欄位尚未入庫">資料不全</StatusBadge>}
-            <span className="text-[11px] text-muted-foreground" title="資料來源">{humanSource(view.source, '期交所')}</span>
+            <span className="text-xs text-muted-foreground" title="資料來源">{humanSource(view.source, '期交所')}</span>
           </div>
         </div>
 
@@ -292,7 +292,7 @@ export function MarketRiskDetailBreakdown({ risk }: { risk: any }) {
           <FuturesOpenInterestBar rows={view.rows} />
         </div>
 
-        <div className="mt-3 hidden grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] gap-2 px-1 text-[11px] font-semibold text-muted-foreground sm:grid">
+        <div className="mt-3 hidden grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] gap-2 px-1 text-xs font-semibold text-muted-foreground sm:grid">
           <span>法人</span>
           <span>未平倉</span>
           <span>未平倉差</span>

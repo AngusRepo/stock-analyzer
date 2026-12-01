@@ -5,7 +5,7 @@ import test from 'node:test'
 
 const root = path.resolve(process.cwd(), 'src')
 const css = fs.readFileSync(path.join(root, 'index.css'), 'utf8')
-const strategy = fs.readFileSync(path.join(root, 'pages/StrategyLearningPage.tsx'), 'utf8')
+const strategy = fs.readFileSync(path.join(root, 'components/strategy/StrategyLab.tsx'), 'utf8')
 const maturity = fs.readFileSync(path.join(root, 'components/PipelineMaturityContribution.tsx'), 'utf8')
 
 test('dense decision cards share homepage readable typography', () => {

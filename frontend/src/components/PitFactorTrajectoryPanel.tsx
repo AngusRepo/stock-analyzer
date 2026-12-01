@@ -259,7 +259,7 @@ function TrajectoryChart({
           onClick={() => setFocusKey(null)}
           aria-pressed={focusKey == null}
           className={cx(
-            'rounded-full border px-2.5 py-1 text-[11px] font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
+            'rounded-full border px-2.5 py-1 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
             focusKey == null ? 'border-cyan-300/35 bg-cyan-300/10 text-cyan-100' : 'border-white/10 text-slate-400 hover:text-slate-200',
           )}
         >
@@ -276,7 +276,7 @@ function TrajectoryChart({
             aria-pressed={focusKey === item.key}
             aria-label={onSeriesSelect ? `查看 ${item.label} 的產業主題` : undefined}
             className={cx(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
+              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
               focusKey === item.key ? 'border-white/25 bg-white/10 text-white' : 'border-white/[0.07] text-slate-400 hover:border-white/15 hover:text-slate-200',
             )}
           >
@@ -285,14 +285,14 @@ function TrajectoryChart({
           </button>
         ))}
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          <span data-playback-date className="rounded-full border border-cyan-300/20 bg-cyan-400/[0.07] px-2.5 py-1 text-[11px] font-semibold tabular-nums text-cyan-100">
+          <span data-playback-date className="rounded-full border border-cyan-300/20 bg-cyan-400/[0.07] px-2.5 py-1 text-xs font-semibold tabular-nums text-cyan-100">
             {currentDate ? `播放至 ${currentDate}` : '等待交易日'}
           </span>
           <button
             type="button"
             onClick={togglePlayback}
             disabled={timeline.length <= 1}
-            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-xs font-semibold text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {isPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
             {isPlaying ? '暫停' : playbackPosition >= lastPlaybackIndex ? '從頭播放' : '繼續播放'}
@@ -301,7 +301,7 @@ function TrajectoryChart({
             type="button"
             onClick={() => setReplayKey((value) => value + 1)}
             disabled={timeline.length <= 1 || Boolean(prefersReducedMotion)}
-            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-1 text-xs font-semibold text-slate-300 transition hover:border-cyan-300/30 hover:text-cyan-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <RotateCcw className="h-3 w-3" />重播
           </button>
@@ -312,16 +312,16 @@ function TrajectoryChart({
         {QUADRANT_GUIDES.map((guide) => (
           <div key={guide.corner} data-quadrant-guide className={cx('rounded-xl border px-3 py-2', guide.className)}>
             <div className="flex items-baseline gap-2">
-              <span className="text-[10px] font-bold tracking-[0.16em] opacity-60">{guide.corner}</span>
+              <span className="text-xs font-bold tracking-[0.16em] opacity-60">{guide.corner}</span>
               <strong className="text-xs">{guide.title}</strong>
             </div>
-            <p className="mt-1 text-[11px] leading-4 opacity-70">{guide.detail}</p>
+            <p className="mt-1 text-xs leading-4 opacity-70">{guide.detail}</p>
           </div>
         ))}
       </div>}
 
       <div className="relative rounded-2xl border border-white/[0.07] bg-[#090d14] pl-9 sm:pl-12">
-        <div data-y-axis-guide className="absolute inset-y-0 left-1.5 flex items-center gap-1 text-[11px] font-semibold text-slate-400 sm:left-3" aria-hidden="true">
+        <div data-y-axis-guide className="absolute inset-y-0 left-1.5 flex items-center gap-1 text-xs font-semibold text-slate-400 sm:left-3" aria-hidden="true">
           <span className="text-cyan-300">↑</span>
           <span style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }} className="tracking-[0.18em]">越上方，股票與資金支持越廣</span>
         </div>
@@ -465,13 +465,13 @@ function TrajectoryChart({
             <p className="mt-1 leading-5 text-slate-400">{formatPoint(hovered.point, scope)}</p>
           </div>
         ) : null}
-        <div data-x-axis-guide className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-white/[0.06] px-4 py-2.5 text-[11px] font-semibold text-slate-400">
+        <div data-x-axis-guide className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-white/[0.06] px-4 py-2.5 text-xs font-semibold text-slate-400">
           <span className="text-left">← 比原本預期弱</span>
           <span className="text-center text-slate-300">{scope === 'group' ? '族群表現' : '個股表現'}</span>
           <span className="text-right">比原本預期強 →</span>
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
         {scope === 'stock' ? <span>點越大＝訊號越明顯；外圈越粗＝資金參與越多（當天相對，非金額）</span> : <>
         <span>圓點越大＝當天的強弱或支持訊號越明顯</span>
         <span>外圈越大、越粗＝相對更多資金參與（只比較當天族群，不是實際金額）</span>
@@ -519,8 +519,9 @@ function PanelShell({
       ? `${selectedTheme} · 次產業動向 × 資金確認`
       : '產業題材動向 × 資金確認'
     : '持倉／待買個股強弱軌跡'
+  // 不加 h-full：交易室右欄被拉成左欄高度時，h-full 會把這塊撐到整欄高、留大片空白並超出頁面（12/01 雙捲軸）。
   return (
-    <section className="h-full overflow-hidden rounded-2xl border border-[#2a3446] bg-[#111722]/90 p-4 shadow-[0_18px_60px_rgba(0,0,0,0.18)] sm:p-5">
+    <section className="overflow-hidden rounded-2xl border border-[#2a3446] bg-[#111722]/90 p-4 shadow-[0_18px_60px_rgba(0,0,0,0.18)] sm:p-5">
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -540,7 +541,7 @@ function PanelShell({
             <button
               type="button"
               onClick={onThemeClear}
-              className="rounded-full border border-cyan-300/25 bg-cyan-300/[0.07] px-3 py-1 text-[11px] font-bold text-cyan-100 transition hover:border-cyan-300/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70"
+              className="rounded-full border border-cyan-300/25 bg-cyan-300/[0.07] px-3 py-1 text-xs font-bold text-cyan-100 transition hover:border-cyan-300/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70"
             >
               ← 回到全部產業題材
             </button>
@@ -553,7 +554,7 @@ function PanelShell({
                 onClick={() => onDaysChange(option)}
                 aria-pressed={days === option}
                 className={cx(
-                  'rounded-full border px-2.5 py-1 text-[10px] font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
+                  'rounded-full border px-2.5 py-1 text-xs font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
                   days === option
                     ? 'border-cyan-300/35 bg-cyan-300/10 text-cyan-100'
                     : 'border-white/10 text-muted-foreground hover:text-slate-300',
@@ -563,7 +564,7 @@ function PanelShell({
               </button>
             ))}
           </div>
-          <div className="flex flex-wrap justify-end gap-2 text-[10px] font-bold">
+          <div className="flex flex-wrap justify-end gap-2 text-xs font-bold">
             {scope === 'group' && onShowAllGroupsChange && Number(totalGroupCount ?? 0) > DEFAULT_GROUP_LIMIT ? (
               <button
                 type="button"
@@ -592,7 +593,7 @@ function PanelShell({
             scope={scope}
             onSeriesSelect={scope === 'group' && groupLayer === 'industry_theme' ? onThemeSelect : undefined}
           />
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>已累積 {data?.session_count ?? 0}/{data?.requested_sessions ?? 10} 個實際 session</span>
             {scope === 'group' ? (
               <span>

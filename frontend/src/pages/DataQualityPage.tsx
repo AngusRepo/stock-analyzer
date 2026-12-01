@@ -68,7 +68,7 @@ function DataQualityMetric({ label, value, tone, detail }: { label: string; valu
   return (
     <div className="rounded-xl border border-[#263247] bg-[#05070c] p-3">
       <div className="flex items-center justify-between gap-2">
-        <p className="sv-num text-[10px] normal-case text-muted-foreground">{label}</p>
+        <p className="sv-num text-xs normal-case text-muted-foreground">{label}</p>
         <WorkstationToneIcon tone={tone} size={12} />
       </div>
       <p className={`mt-2 sv-num text-2xl font-semibold ${tone === 'ok' ? 'text-ok' : tone === 'warn' ? 'text-warn' : tone === 'error' ? 'text-fail' : 'text-slate-200'}`}>
@@ -116,15 +116,15 @@ function DataRuntimeSourcePanel({ runtime }: { runtime?: V41DataRuntimeStatus })
             return (
               <div key={source} className="bg-[#05070c] p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="min-w-0 break-words sv-num text-[11px] normal-case text-slate-100">{plainId(source)}</p>
+                  <p className="min-w-0 break-words sv-num text-xs normal-case text-slate-100">{plainId(source)}</p>
                   <DqStatusPill tone={tone} raw={row?.freshness_status} />
                 </div>
                 <MiniBar tone={tone} value={row ? Math.max(0, 100 - missing) : 0} />
-                <p className="mt-2 text-[10px] leading-4 text-muted-foreground">
+                <p className="mt-2 text-xs leading-4 text-muted-foreground">
                   rows {row?.rows ?? 0} / missing {missing}% / dup {duplicate}%
                 </p>
-                <p className="mt-1 break-words text-[10px] text-muted-foreground">{plainId(row?.role ?? 'not wired')} / {plainId(row?.decision_effect ?? 'no effect')}</p>
-                <p className="mt-1 break-all text-[10px] text-muted-foreground">{plainId(row?.latest_materialization ?? 'no materialization')}</p>
+                <p className="mt-1 break-words text-xs text-muted-foreground">{plainId(row?.role ?? 'not wired')} / {plainId(row?.decision_effect ?? 'no effect')}</p>
+                <p className="mt-1 break-all text-xs text-muted-foreground">{plainId(row?.latest_materialization ?? 'no materialization')}</p>
               </div>
             )
           })}
@@ -191,15 +191,15 @@ function MarketMaterializationPanel({ checks }: { checks: DataQualityCheck[] }) 
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <p className="break-words text-sm font-semibold text-slate-100">{item.label}</p>
-                  <p className="mt-1 break-words text-[11px] text-muted-foreground">{plainId(item.scope)}</p>
+                  <p className="mt-1 break-words text-xs text-muted-foreground">{plainId(item.scope)}</p>
                 </div>
                 <DqStatusPill tone={itemTone} raw={item.status} />
               </div>
               <p className={`mt-3 sv-num text-xl font-semibold ${colorClass}`}>{item.rows}</p>
               <MiniBar tone={itemTone} value={itemTone === 'ok' ? 92 : itemTone === 'warn' ? 58 : 100} />
-              <p className="mt-2 break-words sv-num text-[11px] normal-case text-slate-400">{item.latest_date ?? 'no date'} / {freshness}</p>
-              <p className="mt-1 break-words text-[11px] text-muted-foreground">{humanSource(item.source, '正式日資料')}</p>
-              {item.root_cause && <p className="mt-1 break-words text-[11px] text-warn">{humanStatus(item.root_cause, plainId(item.root_cause))}</p>}
+              <p className="mt-2 break-words sv-num text-xs normal-case text-slate-400">{item.latest_date ?? 'no date'} / {freshness}</p>
+              <p className="mt-1 break-words text-xs text-muted-foreground">{humanSource(item.source, '正式日資料')}</p>
+              {item.root_cause && <p className="mt-1 break-words text-xs text-warn">{humanStatus(item.root_cause, plainId(item.root_cause))}</p>}
             </div>
           )
         })}
@@ -228,12 +228,12 @@ function CheckRow({ check, focused }: { check: DataQualityCheck; focused?: boole
           <DqStatusPill tone={tone} raw={check.status} />
           <p className="min-w-0 break-words text-sm font-semibold text-slate-100">{check.label}</p>
         </div>
-        <p className="mt-1 break-all sv-num text-[10px] normal-case text-muted-foreground">{plainId(check.id)}</p>
+        <p className="mt-1 break-all sv-num text-xs normal-case text-muted-foreground">{plainId(check.id)}</p>
         <MiniBar tone={tone} value={check.status === 'ok' ? 96 : check.status === 'warn' ? 62 : 100} />
       </div>
       <p className="break-words leading-5 text-slate-400">{plainId(check.summary)}</p>
-      <p className="break-all sv-num text-[10px] leading-5 text-muted-foreground">{metricSummary(check)}</p>
-      <a href={`/data-quality?focus=${check.id}`} className="inline-flex items-start justify-end gap-1 sv-num text-[10px] normal-case text-sky-300 hover:text-sky-200">
+      <p className="break-all sv-num text-xs leading-5 text-muted-foreground">{metricSummary(check)}</p>
+      <a href={`/data-quality?focus=${check.id}`} className="inline-flex items-start justify-end gap-1 sv-num text-xs normal-case text-sky-300 hover:text-sky-200">
         Inspect <ExternalLink className="h-3 w-3" />
       </a>
     </div>
@@ -282,13 +282,13 @@ export default function DataQualityPage() {
           description="專注 freshness、schema、train/serve parity；OBS 看總覽，這頁看每一個檢查項目的證據。"
           action={
             <div className="flex flex-wrap gap-2">
-              <a href="/obs" className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-[10px] normal-case text-[#f1c16f]">
+              <a href="/obs" className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-xs normal-case text-[#f1c16f]">
                 OBS <ExternalLink className="h-3 w-3" />
               </a>
               <button
                 type="button"
                 onClick={() => void quality.refetch()}
-                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-[10px] normal-case text-[#f1c16f]"
+                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-xs normal-case text-[#f1c16f]"
               >
                 <RefreshCw className={`h-3 w-3 ${quality.isFetching ? 'animate-spin' : ''}`} />
                 Refresh

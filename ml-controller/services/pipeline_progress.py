@@ -9,6 +9,9 @@ import httpx
 
 _started = None
 _completed = []
+_current = None  # (name, started_at) of the open node phase
+_substage = None  # the armed sub-stage inside that phase, see substage()
+_nested_ms = 0.0  # sub-stage time; each node phase excludes what ran inside it
 
 
 def report_batches(stage, path, results):
@@ -73,9 +76,11 @@ async def report(phase, *, status='running', phase_started_at=None):
 
 @asynccontextmanager
 async def phase(name, *, deferred_exception=()):
+    global _current
     started_at = datetime.now(timezone.utc).isoformat()
     await report(name, phase_started_at=started_at)
-    started = time.monotonic()
+    started, nested_before, outer = time.monotonic(), _nested_ms, _current
+    _current = (name, started_at)
     outcome = {'status': 'completed'}
     try:
         yield outcome
@@ -83,6 +88,45 @@ async def phase(name, *, deferred_exception=()):
         outcome['status'] = 'waiting' if isinstance(exc, deferred_exception) else 'failed'
         raise
     finally:
+        _current = outer
         status = outcome['status']
-        completed(name, (time.monotonic()-started)*1000, status=status, started_at=started_at)
+        # A sub-stage already has its own receipt; counting it here too would show it on two cards.
+        elapsed = (time.monotonic()-started)*1000 - (_nested_ms-nested_before)
+        completed(name, max(0.0, elapsed), status=status, started_at=started_at)
         await report(name, status=status, phase_started_at=started_at)
+
+
+@asynccontextmanager
+async def substage(name, *, deferred_exception=()):
+    """Arm a stage that may run inside the current node phase. Only begin(name) inside starts
+    it, so a call that does no such work (e.g. one returning a sealed receipt) records nothing.
+    Once begun, its time becomes its own receipt and is excluded from the enclosing phase."""
+    global _substage, _nested_ms
+    # Keep our own reference: the exit never reads the global back, so whatever another
+    # caller left there cannot make this receipt wrong or raise.
+    armed = {'name': name}
+    outer, _substage = _substage, armed
+    status = 'completed'
+    try:
+        yield
+    except BaseException as exc:
+        status = 'waiting' if isinstance(exc, deferred_exception) else 'failed'
+        raise
+    finally:
+        if _substage is armed:
+            _substage = outer
+        if 'started' in armed:
+            elapsed = (time.monotonic()-armed['started'])*1000
+            _nested_ms += elapsed
+            completed(name, elapsed, status=status, started_at=armed['started_at'])
+            if status == 'completed' and _current is not None:
+                # The enclosing phase resumes; its running clock restarts after the sub-stage.
+                await report(_current[0])
+
+
+async def begin(name):
+    """Report `name` as the running phase; inside an armed substage(name) also start its clock."""
+    started_at = datetime.now(timezone.utc).isoformat()
+    if _substage is not None and _substage['name'] == name and 'started' not in _substage:
+        _substage.update(started=time.monotonic(), started_at=started_at)
+    await report(name, phase_started_at=started_at)

@@ -195,6 +195,40 @@ test('resuming after the feature wait runs in the feature card and leaves input 
   assert.match(cards[3].summary,/L2 前輸入重新驗證/)
 })
 
+// UI-STAGE-SPLIT-FU2: the controller records the batch build as its own feature_preparation
+// receipt and leaves it out of node_build_payloads, so each card counts it once.
+test('batch build time sums into the feature-batch card and never into assembly',()=>{
+  const p=parent(),progress=p.pipelineProgress!
+  const at=(phase:string,status:string,s:number,start:string)=>({phase,status,elapsed_ms:s*1000,started_at:start,
+    completed_at:new Date(Date.parse(start)+s*1000).toISOString()})
+  progress.executions={a:[row('node_load_inputs'),row('node_load_market_env'),at('node_build_payloads','waiting',10,'2026-10-16T14:00:20Z')],
+    b:[at('input_snapshot','completed',600,'2026-10-16T14:00:30Z'),at('node_resume_l2_inputs','completed',10,'2026-10-16T14:10:30Z'),
+      at('feature_preparation','waiting',450,'2026-10-16T14:11:00Z'),at('node_build_payloads','waiting',60,'2026-10-16T14:10:40Z')],
+    c:[at('input_prep','completed',900,'2026-10-16T14:18:30Z'),at('node_resume_l2_inputs','completed',10,'2026-10-16T14:33:30Z'),
+      at('node_build_payloads','completed',90,'2026-10-16T14:33:40Z')]} as any
+  progress.phase='node_prepare_sequence_inputs';progress.status='running';delete p.pipelineBatches
+  progress.phase_started_at='2026-10-16T14:35:10Z';progress.observed_at='2026-10-16T14:35:10Z'
+  const cards=pipelineStageCards(p,Date.parse('2026-10-16T14:35:20Z'))
+  assert.deepEqual(cards.slice(2,4).map(c=>[c.stageVisualStatus,c.lastDuration]),
+    [['completed','22分30秒'],['completed','3分0秒']])
+  // The feature-batch wall clock starts at the build, not at the later batch registration.
+  assert.equal(cards[2].lastRunAt,'2026-10-16T14:11:00Z')
+})
+
+test('an in-process batch build completes the feature-batch card; a deferred one waits for input_prep',()=>{
+  const p=parent(),progress=p.pipelineProgress!
+  const build=(status:string)=>({phase:'feature_preparation',status,elapsed_ms:300000,
+    started_at:'2026-10-16T14:00:30Z',completed_at:'2026-10-16T14:05:30Z'})
+  progress.executions={a:[row('node_load_inputs'),row('node_load_market_env'),build('completed'),
+    {...row('node_build_payloads'),completed_at:'2026-10-16T14:06:00Z'}]} as any
+  progress.phase='node_prepare_sequence_inputs';progress.status='running';delete p.pipelineBatches
+  progress.phase_started_at='2026-10-16T14:06:00Z';progress.observed_at='2026-10-16T14:06:00Z'
+  const inline=pipelineStageCards(p,Date.parse('2026-10-16T14:06:10Z'))
+  assert.deepEqual([inline[2].stageVisualStatus,inline[2].lastDuration,inline[2].stageElapsed],['completed','5分0秒','5分0秒'])
+  progress.executions.a[2]=build('waiting') as any
+  assert.notEqual(pipelineStageCards(p,Date.parse('2026-10-16T14:06:10Z'))[2].stageVisualStatus,'completed')
+})
+
 test('sequence input preparation runs in the L2 card instead of leaving it unstarted',()=>{
   const p=parent(),progress=p.pipelineProgress!
   progress.executions={a:[row('node_load_inputs'),row('node_load_market_env'),row('node_attach_serving_context'),

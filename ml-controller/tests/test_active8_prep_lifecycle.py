@@ -322,6 +322,51 @@ def test_inference_rechecks_produced_snapshot_before_prep_without_training(monke
     assert len(produced) == int(behind)
 
 
+@pytest.mark.parametrize('outcome', ['deferred', 'sealed', 'busy'])
+def test_inference_batch_build_time_moves_from_assembly_to_feature_batch_receipt(monkeypatch, outcome):
+    """UI-STAGE-SPLIT-FU2: the build is one feature_preparation receipt, never also node_build_payloads."""
+    from services import pipeline_progress as progress
+    from services.pipeline_input_events import InputDeferred
+    bucket = _Bucket()
+    _seal_sequence(bucket)
+    monkeypatch.setattr(lifecycle, 'latest_dataset_snapshot', lambda **_: _snapshot(start_date='2023-01-01'))
+    monkeypatch.setattr(walk_forward_retrain, '_get_bucket', lambda: bucket)
+    now = [1000.0]
+    monkeypatch.setattr(progress.time, 'monotonic', lambda: now[0])
+    async def report(*a, **kw): pass
+    monkeypatch.setattr(progress, 'report', report)
+    monkeypatch.setattr(progress, '_completed', [])
+    async def prep(req, request):
+        now[0] += 2  # receipt check
+        if outcome == 'sealed':
+            return {'status': 'idempotent_ready', 'receipt_checksum': 'b' * 64}
+        await progress.begin('feature_preparation')
+        now[0] += 400
+        if outcome == 'busy':
+            return {'status': 'skipped'}
+        raise InputDeferred('stage/request.json', 'prep')
+    monkeypatch.setattr(retrain_trigger, 'trigger_universal_retrain', prep)
+    async def node():
+        async with progress.phase('node_build_payloads', deferred_exception=InputDeferred):
+            now[0] += 60
+            await lifecycle.ensure_active8_daily_prep(end_date='2026-07-25', feature_only=True,
+                model_profile_schema_version='active8-release-model-profiles-v4-timexer-price', query_fn=_market_query)
+    if outcome == 'deferred':
+        with pytest.raises(InputDeferred):
+            asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms'], r['status']) for r in progress._completed] == [
+            ('feature_preparation', 400000, 'waiting'), ('node_build_payloads', 62000, 'waiting')]
+    elif outcome == 'busy':
+        # Only InputDeferred is a deferral; a busy lock is not counted as waiting on batches.
+        with pytest.raises(lifecycle.Active8PrepDependencyPending):
+            asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms'], r['status']) for r in progress._completed] == [
+            ('feature_preparation', 400000, 'failed'), ('node_build_payloads', 62000, 'failed')]
+    else:
+        asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms']) for r in progress._completed] == [('node_build_payloads', 62000)]
+
+
 @pytest.mark.parametrize("corrupt_latest", [False, True])
 def test_sequence_selection_reads_only_newest_valid_batches(monkeypatch, corrupt_latest):
     bucket = _Bucket()

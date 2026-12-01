@@ -67,7 +67,9 @@ PINNED_PATHS: tuple[str, ...] = (
         "forecast_calibration_sample_count", "forecast_calibration_bin_samples",
         "forecast_calibration_bin", "allocator_learning_ledger", "family_vote", "signal_policy",
         "ml_threshold_policy", "validation", "model_set_signature", "generation_mode",
-        "artifact_versions")),
+        "artifact_versions",
+        # Worker P7 (riskChecks/p7Streak.ts, FG-11c) reads the R33 pool role and Ê in SQL.
+        "r33.role", "forecast_return_5bar")),
 )
 # Substrings that SQL LIKE readers test on the whole blob; a value containing one stays inline.
 LIKE_TOKENS: tuple[str, ...] = (

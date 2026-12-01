@@ -10,7 +10,7 @@ import { test } from 'node:test'
 const codec = readFileSync('../ml-controller/services/predictions_run_contract.py', 'utf8')
 const pinnedStart = codec.indexOf('PINNED_PATHS: tuple[str, ...] = (')
 const pinnedBlock = codec.slice(pinnedStart, codec.indexOf('\nLIKE_TOKENS', pinnedStart))
-const ensembleKeys = [...pinnedBlock.slice(pinnedBlock.indexOf('*(f"ensemble_v2.')).matchAll(/"(\w+)"/g)].map((m) => `ensemble_v2.${m[1]}`)
+const ensembleKeys = [...pinnedBlock.slice(pinnedBlock.indexOf('*(f"ensemble_v2.')).matchAll(/"([\w.]+)"/g)].map((m) => `ensemble_v2.${m[1]}`)
 const PINNED = new Set([...[...pinnedBlock.slice(0, pinnedBlock.indexOf('*(f"ensemble_v2.')).matchAll(/"([\w.]+)"/g)].map((m) => m[1]), ...ensembleKeys])
 const pinned = (path: string) => [...PINNED].some((p) => path === p || path.startsWith(`${p}.`))
 
@@ -24,7 +24,7 @@ const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions'> = 
   'src/lib/runtimeTeacherEvidence.ts': 'pinned_only', // rank_score
   'src/lib/recommendationContext.ts': 'pinned_only', // rank_score of per-model rows; other helpers get hydrated rows
   'src/lib/retentionPredictionsReader.ts': 'pinned_only', // rank_score, ensemble_v2.avg_rank; whole rows go to hydrating callers
-  'src/lib/riskChecks/p7Streak.ts': 'pinned_only',
+  'src/lib/riskChecks/p7Streak.ts': 'pinned_only', // ensemble_v2.{r33.role,forecast_return_5bar,signal_policy,semantic_version,...}
   'src/lib/s12ReplaySplitReadModels.ts': 'pinned_only',
   'src/lib/s12ReplayTradeOutcome.ts': 'pinned_only',
   'src/lib/metaLearningRewardLedger.ts': 'pinned_only',
@@ -78,8 +78,9 @@ test('GET /ml/predict reads only pinned keys, so its compact row needs no contra
 })
 
 test('pinned path list parsed from the codec', () => {
-  for (const path of ['signal', 'models', 'forecasts', 'rank_score', 'alpha_context', 'ensemble_v2.avg_rank', 'ensemble_v2.signal_policy']) {
+  for (const path of ['signal', 'models', 'forecasts', 'rank_score', 'alpha_context', 'ensemble_v2.avg_rank', 'ensemble_v2.signal_policy',
+    'ensemble_v2.r33.role', 'ensemble_v2.forecast_return_5bar']) {
     assert.ok(PINNED.has(path), path)
   }
-  assert.ok(!pinned('alpha_allocation') && !pinned('dispersion_diagnostics'))
+  assert.ok(!pinned('alpha_allocation') && !pinned('dispersion_diagnostics') && !pinned('ensemble_v2.r33.z'))
 })

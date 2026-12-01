@@ -12,6 +12,7 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
+import { P7_ARTIFACT_A, seedP7Streak } from './p7R33Fixture.testSupport'
 
 type Fixture = ReturnType<typeof l4NativeFixture>
 const deps = {
@@ -144,18 +145,11 @@ for (const [name, level, score, stops] of [['P5 loss streak', 'green', 10, 3], [
   })
 }
 
-/** Five disjoint, matured ensemble cohorts all wrong: P7 fires (riskEvidenceWindows.test.ts seeding). */
-function seedP7Streak(f: Fixture, identity = { artifact_id: 'current', cohort_id: 'cohort', artifact_checksum: 'checksum', base_artifact_set_checksum: 'base' }) {
+/** Five disjoint, matured R33 cohorts whose picks trail the pool: P7 fires (FG-11c). */
+function seedP7(f: Fixture) {
   if (!f.sqls.learning.prepare('SELECT 1 FROM active8_ensemble_pointer_v1 WHERE singleton_id=1').get())
-    f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1 VALUES(1,?,?,?,?)')
-      .run(identity.artifact_id, identity.cohort_id, identity.artifact_checksum, identity.base_artifact_set_checksum)
-  for (const [date, end] of [['2026-08-03', '2026-08-07'], ['2026-08-10', '2026-08-14'], ['2026-08-17', '2026-08-21'],
-    ['2026-08-24', '2026-08-28'], ['2026-08-31', '2026-09-04']])
-    f.sqls.learning.prepare(`INSERT INTO predictions(stock_id,model_name,prediction_date,generated_at,verified_at,
-      direction_correct,verification_label_schema_version,verification_label_end_date,verification_label_known_date,forecast_data)
-      VALUES(1,'ensemble',?,'2026-08-01 00:00:00','2026-09-05 00:00:00',0,?,?,?,?)`).run(date,
-      'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4', end, end,
-      JSON.stringify({ ensemble_v2: { ...identity, forecast_horizon_bars: 5 } }))
+    f.sqls.learning.prepare("INSERT INTO active8_ensemble_pointer_v1 VALUES(1,?,'cohort','checksum','base')").run(P7_ARTIFACT_A)
+  seedP7Streak(f.sqls.learning)
 }
 
 // Wei 11/30 "P7 維持現行做法（只影響新買）": P7 scales the new-buy single-name cap by layer7ScaleRatio, as the
@@ -165,7 +159,7 @@ test('P7 shrinks only the new-buy name cap; E and the de-risk target do not move
     const f = l4NativeFixture()
     try {
       seedRisk(f)
-      if (p7) seedP7Streak(f)
+      if (p7) seedP7(f)
       at(f, '10:30:00')
       return await chain(f)
     } finally { f.close() }

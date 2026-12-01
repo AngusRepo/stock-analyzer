@@ -1,7 +1,8 @@
 /**
  * riskChain.ts — RiskFramework R2 Chain merge (2026-04-21)
  *
- * Runs all 7 Level-2 portfolio checkers in parallel (no early-return) and
+ * Runs the Level-2 portfolio checkers in parallel (no early-return) and
+ * (P2 model accuracy retired, FG-11c-P2: its evidence froze at 10/07 and R33 has no confidence lever)
  * merges via strict semantics:
  *   halt              = OR across layers
  *   maxPositionPct    = MIN across layers (diagnostic gauge; no sizing consumer since merge A)
@@ -28,7 +29,6 @@ import type {
   MomentumZone,
 } from './riskTypes'
 import { checkP1Mdd } from './riskChecks/p1Mdd'
-import { checkP2Accuracy } from './riskChecks/p2Accuracy'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
 import { checkP5Losses } from './riskChecks/p5Losses'
 import { checkP6Momentum } from './riskChecks/p6Momentum'
@@ -47,7 +47,7 @@ export interface AggregatedPortfolioState extends CircuitBreakerState {
 }
 
 /** Account layers whose sizing scale reaches the total exposure E (merge A, Wei 11/30). P3/P4 are the market
- * weakness the level target already carries; P2/P8/S1 only halt or move thresholds. P7 stays out of E until
+ * weakness the level target already carries; P8/S1 only halt. P7 stays out of E until
  * it is replayed (Wei 11/30: "先拿掉 P7，重播後再加"); it shrinks new buys only (NEW_BUY_SCALE_LAYERS). */
 export const EXPOSURE_SCALE_LAYERS = ['P1', 'P5', 'P6'] as const
 export const EXPOSURE_OWNER = 'risk_chain_merge_a_v2'
@@ -136,21 +136,20 @@ export async function runPortfolioChecks(
     while(sessions.length<count) sessions.push(await getPrevTradingDay(databases.core,kv,sessions.at(-1)!))
   }
 
-  // Run 9 checks in parallel — none depend on each other's output.
-  const [s1, p1, p2, marketRestriction, p5, p6, p7, p8] = await Promise.all([
+  // Run the checks in parallel — none depend on each other's output.
+  const [s1, p1, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
     checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore),
-    checkP2Accuracy(databases.learning, kv, cfg, deps),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
     checkP5Losses(databases.paper, deps,cfg.circuit.lossGuard ? {policy:cfg.circuit.lossGuard,sessions} : undefined,cfg.circuit,
       accountRiskAsOf.sellsBefore),
     checkP6Momentum(databases.market, deps, cfg.circuit),
-    checkP7Streak(databases.learning, cfg, deps),
+    checkP7Streak(databases.learning, cfg, deps, kv),
     checkP8DailyPnl(databases.paper, riskCfg, deps),
   ])
 
   const entries: Array<[string, CircuitBreakerState | null]> = [
-    ['S1', s1], ['P1', p1], ['P2', p2], ['P3', marketRestriction],
+    ['S1', s1], ['P1', p1], ['P3', marketRestriction],
     ['P5', p5], ['P6', p6], ['P7', p7], ['P8', p8],
   ]
 

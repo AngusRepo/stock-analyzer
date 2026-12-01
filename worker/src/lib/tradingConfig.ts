@@ -155,7 +155,8 @@ export interface TradingConfig {
     drawdownHalt: number         // 30 日回撤暫停閾值（預設 0.15）
     drawdownReducedPosPct: number // 回撤時縮減部位（預設 0.04）
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
-    lowAccuracyThreshold: number // 模型準確率警戒線（預設 0.45）
+    // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
+    lowAccuracyThreshold: number
     highVolReducedPosPct: number // 大盤高波動時縮減部位（預設 0.04）
     bullAlignmentThreshold: number // Layer4 多頭排列警戒線（預設 20）
     // ── Sprint 4-1: L2 drawdown scaling 常數 ───────────────────────────────
@@ -166,7 +167,10 @@ export interface TradingConfig {
     lockedVolRatio: number             // 鎖股低量判定（預設 0.1 = 10% 前日量）
     drawdownConfTriggerRatio: number   // drawdown 超過 halt × N 時提高 conf 門檻（預設 0.5 = halt 一半）
     defaultAccuracy: number            // 無歷史時預設準確率 fallback（預設 0.5）
-    layer7ScaleRatio: number           // Layer7 SCALE（連 4/5 錯）maxPositionPct 縮減倍數（預設 0.3）
+    layer7ScaleRatio: number           // P7 觸發時新買單檔上限的倍數（預設 0.3；riskChain NEW_BUY_SCALE_LAYERS）
+    // P7 R33 cohort policy (FG-11c). 不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，
+    // KV 沒設時欄位必須不存在（同 0c14f71f）；缺值時用 P7_COHORT_POLICY_DEFAULTS。Never searched by Optuna (config/kv/manifest.json).
+    layer7?: Partial<P7CohortPolicy>
     preMarketGapThreshold: number      // 盤前隱含 gap 觸發 risk gate（預設 0.05）
     limitUpPct: number                 // Legacy telemetry only; execution uses official reference-price band + TW tick.
     limitDownPct: number               // Legacy telemetry only; execution uses official reference-price band + TW tick.
@@ -882,6 +886,44 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       directionCorrectFallbackRBps: 2500,
     },
   },
+}
+
+/** P7 (FG-11c): realized R33 excess of the Ê>cost picks over the scored pool, per prediction-date cohort. */
+export interface P7CohortPolicy {
+  cohorts: number               // non-overlapping cohorts the rule reads
+  minNegativeCohorts: number    // fires when at least this many of them have excess < excessThreshold (D1=B)
+  excessThreshold: number       // decimal 5-session excess
+  minPicksPerCohort: number     // a cohort with fewer Ê>cost picks is skipped (Wei 12/1 Q1: 3)
+  minPoolRowsPerCohort: number  // a cohort with fewer verified pool rows is skipped
+  minVerifiedCoverage: number   // verified pool rows / all pool rows of that date
+  maxEvidenceAgeSessions: number // ensemble verification not advanced for more sessions -> neutral
+  lookbackCalendarDays: number  // lower bound of the verified_at index range
+}
+export const P7_COHORT_POLICY_DEFAULTS: Readonly<P7CohortPolicy> = Object.freeze({
+  cohorts: 5, minNegativeCohorts: 4, excessThreshold: 0, minPicksPerCohort: 3, minPoolRowsPerCohort: 100,
+  minVerifiedCoverage: 0.9, maxEvidenceAgeSessions: 10, lookbackCalendarDays: 75,
+})
+
+/** trading:config circuit.layer7 over the code defaults; the errors name each out-of-range field. */
+export function resolveP7CohortPolicy(circuit: { layer7?: unknown }): { policy: P7CohortPolicy; errors: string[] } {
+  const raw = circuit.layer7
+  const errors: string[] = []
+  if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) errors.push('circuit.layer7 must be an object')
+  const policy = { ...P7_COHORT_POLICY_DEFAULTS, ...(errors.length ? {} : raw as Partial<P7CohortPolicy>) }
+  const int = (key: keyof P7CohortPolicy, lo: number, hi: number) => {
+    if (!Number.isInteger(policy[key]) || policy[key] < lo || policy[key] > hi) errors.push(`circuit.layer7.${key} must be an integer ${lo}-${hi}`)
+  }
+  int('cohorts', 3, 10)
+  int('minNegativeCohorts', 1, Number.isInteger(policy.cohorts) ? policy.cohorts : 10)
+  int('minPicksPerCohort', 1, 50)
+  int('minPoolRowsPerCohort', 20, 100_000)
+  int('maxEvidenceAgeSessions', 2, 30)
+  int('lookbackCalendarDays', 30, 120)
+  if (typeof policy.excessThreshold !== 'number' || !(policy.excessThreshold >= -0.05 && policy.excessThreshold <= 0.05))
+    errors.push('circuit.layer7.excessThreshold must be in [-0.05, 0.05]')
+  if (typeof policy.minVerifiedCoverage !== 'number' || !(policy.minVerifiedCoverage > 0 && policy.minVerifiedCoverage <= 1))
+    errors.push('circuit.layer7.minVerifiedCoverage must be in (0, 1]')
+  return { policy, errors }
 }
 
 // ─── KV 讀取（300s cache）──────────────────────────────────────────────────
@@ -1749,6 +1791,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     try {evaluateBoundedLosses([],[],[],config.circuit.lossGuard)} catch {errors.push('circuit.lossGuard requires valid explicit session windows and loss categories')}
   }
   try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW}/lossStreak in (0,1]')}
+  if (config.circuit.layer7 !== undefined) errors.push(...resolveP7CohortPolicy(config.circuit).errors)
+  if (!(typeof config.circuit.layer7ScaleRatio === 'number' && config.circuit.layer7ScaleRatio >= 0 && config.circuit.layer7ScaleRatio <= 1))
+    errors.push('circuit.layer7ScaleRatio must be in [0, 1]')
   if (config.l4Distribution!=null) {
     const policy=config.l4Distribution
     const c=policy.constraints

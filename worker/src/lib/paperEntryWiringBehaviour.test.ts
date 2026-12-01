@@ -25,6 +25,7 @@ import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { readSecondBreakout } from './paperSecondBreakoutState'
 import { SECOND_BREAKOUT_POLICY } from './paperSecondBreakout'
 import { executionQuoteMaxAgeMs, l4EntryDeadlineMs } from './tradingConfig'
+import { P7_ARTIFACT_A, seedP7Streak } from './p7R33Fixture.testSupport'
 
 const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 type Options = {
@@ -37,7 +38,7 @@ type Options = {
   marketLevel?: { level: 'red' | 'black'; score: number }
   // P5: three losing stops booked on the signal date, before the account capture.
   p5Stops?: boolean
-  // P7: five disjoint matured cohorts of the active ensemble, all wrong.
+  // P7: five disjoint matured R33 cohorts whose Ê>cost picks trail the pool mean.
   p7Streak?: boolean
 }
 
@@ -122,16 +123,10 @@ async function nativeEntry(opts: Options = {}) {
   f.kvs.set('market_regime_state', JSON.stringify(buildMarketRegimeState({ label: 'bull_market', runDate: S, computedAt: S + 'T14:00:00Z' })))
   f.seedRiskQuality(S)
   f.sqls.learning.exec('CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
-  const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
+  // P7 reads only an R33 population (FG-11c): its case publishes an r33-roster pointer.
+  const l3 = { artifact_id: opts.p7Streak ? P7_ARTIFACT_A : 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
   f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-  if (opts.p7Streak) for (const [date, end] of [['2026-08-03', '2026-08-07'], ['2026-08-10', '2026-08-14'], ['2026-08-17', '2026-08-21'],
-    ['2026-08-24', '2026-08-28'], ['2026-08-31', '2026-09-04']])
-    f.sqls.learning.prepare(`INSERT INTO predictions(stock_id,model_name,prediction_date,generated_at,verified_at,direction_correct,
-      verification_label_schema_version,verification_label_end_date,verification_label_known_date,forecast_data)
-      VALUES(1,'ensemble',?,'2026-08-01 00:00:00','2026-09-05 00:00:00',0,?,?,?,?)`).run(date,
-      'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4', end, end,
-      JSON.stringify({ ensemble_v2: { artifact_id: l3.artifact_id, cohort_id: l3.cohort_id, artifact_checksum: l3.payload_checksum,
-        base_artifact_set_checksum: l3.base_artifact_set_checksum, forecast_horizon_bars: 5 } }))
+  if (opts.p7Streak) seedP7Streak(f.sqls.learning, -0.01, l3.artifact_id)
   useV2PrivatePolicy(f.cfg,{ schema_version: 'l4-distribution-v1', feature_schema: 'full-l3-30-all-available-signals-v3', model_checksum: 'c'.repeat(64), l3_identity: l3 })
   f.kvs.set('trading:config', JSON.stringify(f.cfg))
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','fixture','TWSE'),(2,'0050','benchmark','TWSE')")

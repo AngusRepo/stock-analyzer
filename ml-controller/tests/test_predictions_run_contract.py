@@ -137,7 +137,9 @@ def test_pinned_sql_paths_stay_inline(monkeypatch, chain, d1):  # noqa: F811
              "$.ensemble_v2.base_artifact_set_checksum", "$.ensemble_v2.avg_rank", "$.ensemble_v2.signal_policy",
              "$.ensemble_v2.validation", "$.ensemble_v2.target_semantic_version", "$.models",
              "$.model_score_lineage.target_semantic_version", "$.alpha_context", "$.stock_meta.market_segment",
-             "$.nav_inference_execution.receipt.execution_checksum", "$.signal"]
+             "$.nav_inference_execution.receipt.execution_checksum", "$.signal",
+             "$.ensemble_v2.r33.role", "$.ensemble_v2.forecast_return_5bar", "$.ensemble_v2.semantic_version",
+             "$.ensemble_v2.signal_policy.round_trip_cost", "$.ensemble_v2.signal_policy.schema_version"]
     got = [[conn.execute(f"SELECT json_extract(forecast_data, '{p}') FROM predictions WHERE id=?", [r["id"]]).fetchone()[0]
             for p in paths] for r in _rows(conn)]
     ref = sqlite_extract(full, paths)

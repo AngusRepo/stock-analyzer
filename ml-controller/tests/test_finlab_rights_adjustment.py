@@ -436,7 +436,8 @@ def _materialize(monkeypatch, tmp_path, dividend_announcement):
             day = parse_qs(urlparse(url).query)["date"][0]
             return {"stat": "OK", "date": day, "tables": [{"fields": ["類型", "整體市場", "股票"],
                                                          "data": [["上漲", "90", "60"], ["下跌", "90", "40"]]}]}
-        market = "TWSE" if "twse.com" in url else "TPEX"
+        from urllib.parse import urlparse
+        market = "TWSE" if urlparse(url).hostname == "www.twse.com.tw" else "TPEX"
         return json.loads(calendar.data[f"capture/raw/daily_price_full_vintage/official_calendar/{market}-2026-09.json"])
     monkeypatch.setattr(tool, "official_json_get", official)
     from services import training_us_capture

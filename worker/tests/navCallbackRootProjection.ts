@@ -232,6 +232,8 @@ async function main() {
     const committedChild = await row(identity.ticket_id)
     rootKvDown = false
     await processUpdateBatch(settlement, env, {} as any)
+    // The queued settlement itself projects the root log, before any callback replay.
+    assert.equal((await kv.get(`scheduler:run:evening-chain:${day}`, 'json') as any)?.status, 'success')
     for (const callback of callbacks.slice(1)) assert.equal((await post(callback)).status, 200)
     assert.deepEqual(await row(identity.ticket_id), committedChild)
     assert.equal(queued.length, 6)

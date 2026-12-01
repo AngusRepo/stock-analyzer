@@ -3,8 +3,9 @@
 Spawned by walk_forward_orchestrator after the formal OOF manifest is published. It
 
 1. waits until the formal monthly full-fit is settled (the cohort's candidate bundle is sealed, or the
-   sealed roster selection / OOF checks say no full-fit will run), or until max_wait_s, so a research
-   L4 never competes with a formal full-fit for the workspace's GPUs;
+   sealed roster selection / OOF checks say no full-fit will run), so a research L4 never competes with
+   a formal full-fit for the workspace's GPUs; a formal run still unsettled at the deadline (or at the
+   optional max_wait_s) trains nothing and every job is recorded skipped_formal_not_settled;
 2. trains every (arm, fold) in registry order (whole arms first) on the arm's own Modal function, at most
    gpu_parallel / cpu_parallel at a time, each under the run's hard deadline (cancelled at the deadline);
 3. writes one receipt per (arm, fold) and a pairwise report (arm vs its formal family's fold OOF), all
@@ -32,9 +33,9 @@ REPORT_SCHEMA = "research-ab-modal-report-v1"
 RUN_SCHEMA = "research-ab-run-v1"
 DEFAULT_GPU_PARALLEL = 2
 DEFAULT_CPU_PARALLEL = 4
-# How long the runner waits for the formal full-fit to settle before it starts anyway (the 11/9 core4
-# cohort: OOF checks sealed 04:23Z, bundle 12:21Z).
-DEFAULT_MAX_WAIT_S = 10 * 3600
+# How long the runner waits for the formal full-fit to settle (the 11/9 core4 cohort: OOF checks sealed
+# 04:23Z, bundle 12:21Z): up to the deadline. Unsettled, nothing trains.
+DEFAULT_MAX_WAIT_S = float("inf")
 # The run's hard stop when the request names none: 12:00 TW (04:00 UTC) of the first weekday at least
 # MIN_RUNTIME_S after spawn, never later than spawn + DEFAULT_RUNTIME_S (Modal caps a function at 24 h).
 # Every research input still queued or running then is cancelled and the report is written partial, so a
@@ -191,12 +192,16 @@ def result_receipt_fields(result: Any) -> dict:
             "runtime_packages": metadata.get("runtime_packages")}
 
 
-async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float, clock) -> dict:
-    """One (arm, fold): spawn, wait until the deadline, cancel past it. Writes and returns its receipt."""
+async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float, clock,
+                   blocked: str | None = None) -> dict:
+    """One (arm, fold): spawn, wait until the deadline, cancel past it. Writes and returns its receipt.
+    `blocked` (the formal full-fit never settled) records the job without starting it."""
     started = clock()
     call = None
     try:
-        if clock() >= deadline:
+        if blocked:
+            fields = {"status": "skipped_formal_not_settled", "error": blocked}
+        elif clock() >= deadline:
             fields = {"status": "skipped_deadline", "error": "deadline_before_start"}
         else:
             call = await asyncio.wait_for(launch(job["function"], job["payload"]), max(1.0, deadline - clock()))
@@ -239,6 +244,9 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
     gate = await wait_for_formal(bucket, cohort_id, max_wait_s=float(request.get("research_arms_max_wait_s") or DEFAULT_MAX_WAIT_S),
                                  deadline=deadline, clock=clock, sleep=sleep)
     run_record["formal_gate"] = gate
+    # A research GPU never competes with a formal full-fit that may still need one: no settled
+    # formal run, no training (every job is recorded skipped and the report is partial).
+    blocked = None if gate["status"] == "settled" else "formal_full_fit_not_settled"
     jobs = plan(request)
     _put(bucket, run_path(cohort_id), {**run_record, "status": "training", "jobs": len(jobs)})
     limits = {research_arms.GPU_FUNCTION: asyncio.Semaphore(int(request.get("research_arms_gpu_parallel") or DEFAULT_GPU_PARALLEL)),
@@ -249,7 +257,8 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
         if existing and existing.get("status") == "ready":
             return {**existing, "reused": True}
         async with limits[job["function"]]:
-            return await _run_job(job, launch=launch, cohort_id=cohort_id, bucket=bucket, deadline=deadline, clock=clock)
+            return await _run_job(job, launch=launch, cohort_id=cohort_id, bucket=bucket, deadline=deadline, clock=clock,
+                                  blocked=blocked)
     receipts = await asyncio.gather(*[one(job) for job in jobs])
     report = build_report(request, receipts, bucket=bucket, load_family_oof=load_family_oof)
     report.update(run={**run_record, "finished_at": _now_iso(clock), "elapsed_s": round(clock() - t0, 1),

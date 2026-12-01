@@ -223,6 +223,17 @@ def test_default_deadline_is_the_next_weekday_taiwan_noon():
     assert rr.default_deadline(at("2026-12-04T10:00:00+00:00")) == at("2026-12-05T08:00:00+00:00")  # Fri: cap
 
 
+def test_a_formal_run_that_never_settles_trains_nothing():
+    bucket, clock = Bucket(), Clock()
+    deadline = rr.datetime.fromtimestamp(clock.t + 5 * rr.POLL_S, tz=rr.timezone.utc).isoformat()
+    launch, calls, _ = launcher(bucket, clock)
+    out = go(request(folds=("w0", "w1"), research_arms_deadline_utc=deadline), bucket, clock, launch)
+    assert calls == [] and out["receipt_status"] == {"skipped_formal_not_settled": 2}
+    report = json.loads(bucket.values[rr.report_path("c")])
+    assert report["run"]["formal_gate"]["status"] == "max_wait_elapsed" and report["run"]["partial"] is True
+    assert all(name.startswith("research_ab/c/") for name in bucket.writes)
+
+
 def test_plan_orders_whole_arms_first_in_registry_order():
     jobs = rr.plan(request(arms=("TabM_SCALEMAD", "GNN_LEAKY"), folds=("w0", "w1"))
                    | {"family_payloads": {"GNN": {}, "TabM": {}}})

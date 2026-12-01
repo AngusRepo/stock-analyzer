@@ -656,6 +656,10 @@ export async function buildPipelineDecisionMaturityPacket(
        ORDER BY as_of_date DESC, created_at DESC
        LIMIT 1
     `).bind(requestedDate).first<any>()),
+    // mature_outcome_max_date：只對選中的那一個 run 算一次，沿 idx_canonical_selection_labels_v4_known 倒序走，
+    // 第一筆同時有 challenger reference 與 eligible 日期的標籤就是 MAX。原本 JOIN 全部 eligible 日期的標籤，
+    // 每次 9.4 萬列／3.4 s（還因 ORDER BY 在 LIMIT 前算兩次），cache miss 時吃滿 learning-db 的 10 秒額度，
+    // 同頁其他讀取被 D1 overloaded 拒絕（2026-12-01）；新寫法實測 3 列／2 ms、結果相同。
     safeQuery(() => learningDb.prepare(`
       SELECT route_run.run_id, route_run.artifact_version, route_run.as_of_date, route_run.status, route_run.candidate_route_version,
              route_run.route_floor, route_run.sample_count, route_run.date_count, route_run.train_start_date, route_run.train_end_date,
@@ -667,31 +671,40 @@ export async function buildPipelineDecisionMaturityPacket(
              route_run.brier_score, route_run.climatology_brier_score, route_run.log_loss,
              route_run.gate_json, route_run.created_at,
              (
-               SELECT MAX(label.outcome_known_date)
-                 FROM selection_reference_snapshots_v1 reference
-                 JOIN canonical_selection_labels_v4 label
-                   ON label.signal_date=reference.signal_date
-                  AND label.symbol=reference.symbol
-                  AND label.producer_run_id=reference.producer_run_id
-                 JOIN strategy_route_backfill_eligibility_v1 eligibility
-                   ON eligibility.signal_date=reference.signal_date
-                  AND eligibility.route_version=?
-                  AND eligibility.affinity_version=?
-                  AND eligibility.producer_run_id=reference.producer_run_id
-                  AND eligibility.status='eligible'
-                WHERE reference.strategy_challenger_route_version=?
-                  AND reference.strategy_challenger_route_score IS NOT NULL
-                  AND label.outcome_known_date<=route_run.as_of_date
+               SELECT label.outcome_known_date
+                 FROM canonical_selection_labels_v4 label
+                WHERE label.outcome_known_date<=route_run.as_of_date
+                  AND EXISTS (
+                    SELECT 1
+                      FROM selection_reference_snapshots_v1 reference
+                     WHERE reference.signal_date=label.signal_date
+                       AND reference.symbol=label.symbol
+                       AND reference.producer_run_id=label.producer_run_id
+                       AND reference.strategy_challenger_route_version=?
+                       AND reference.strategy_challenger_route_score IS NOT NULL
+                       AND EXISTS (
+                         SELECT 1
+                           FROM strategy_route_backfill_eligibility_v1 eligibility
+                          WHERE eligibility.signal_date=reference.signal_date
+                            AND eligibility.route_version=?
+                            AND eligibility.affinity_version=?
+                            AND eligibility.producer_run_id=reference.producer_run_id
+                            AND eligibility.status='eligible'))
+                ORDER BY label.outcome_known_date DESC
+                LIMIT 1
              ) mature_outcome_max_date
-        FROM strategy_route_calibration_runs_v1 route_run
-       WHERE route_run.as_of_date<=?
-         AND route_run.candidate_route_version=?
-       ORDER BY route_run.as_of_date DESC, route_run.created_at DESC
-       LIMIT 1
+        FROM (
+          SELECT route_run.*
+            FROM strategy_route_calibration_runs_v1 route_run
+           WHERE route_run.as_of_date<=?
+             AND route_run.candidate_route_version=?
+           ORDER BY route_run.as_of_date DESC, route_run.created_at DESC
+           LIMIT 1
+        ) route_run
     `).bind(
       STRATEGY_ROUTE_CHALLENGER_VERSION,
-      STRATEGY_ROUTE_AFFINITY_VERSION,
       STRATEGY_ROUTE_CHALLENGER_VERSION,
+      STRATEGY_ROUTE_AFFINITY_VERSION,
       requestedDate,
       STRATEGY_ROUTE_CHALLENGER_VERSION,
     ).first<any>()),

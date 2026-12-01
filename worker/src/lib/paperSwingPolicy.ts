@@ -128,19 +128,19 @@ export type SwingPositionState = {
   priceAdjustments?: {effectiveDate:string;factor:number}[];
   pendingExit?: {reason:'swing_daily_orl'|'swing_20_sessions'|'swing_hard_stop_8'|'swing_ehat_decay';notBeforeMs:number};
 }
-/** Exit rules. The ORL rules are the pre-R33 swing exit; under R33 the decay exit replaces the
- * ORL and the stop and holding limit come from trading:config.exit.swingHardStopPct (NEW-H1d owner)
- * and trading:config.exit.swingMaxHoldSessions. */
-export type SwingExitRules = {decay:boolean;hardStopMultiplier:number;maxHoldSessions:number}
-export const ORL_SWING_EXIT: SwingExitRules = {decay:false,hardStopMultiplier:.92,maxHoldSessions:20}
+/** Exit rules. In every mode the stop and holding limit come from trading:config.exit.swingHardStopPct
+ * (NEW-H1d owner) and trading:config.exit.swingMaxHoldSessions; a missing or invalid value fails closed.
+ * Under R33 the E-hat decay exit replaces the daily ORL exit. hardStopPct is the KV value itself
+ * (negative); entry sizing reads it so its stop distance is the armed stop. */
+export type SwingExitRules = {decay:boolean;hardStopPct:number;hardStopMultiplier:number;maxHoldSessions:number}
 export const SWING_DECAY_EXIT_POLICY = 'r33-ehat-decay-stop-age-v1' as const
 type SwingExitConfig={l4Distribution?:{operating_mode?:unknown}|null;exit?:{swingHardStopPct?:unknown;swingMaxHoldSessions?:unknown}|null}
 export function swingExitRules(cfg:SwingExitConfig):SwingExitRules {
-  if(cfg.l4Distribution?.operating_mode!==R33_ROSTER_ISOTONIC) return ORL_SWING_EXIT
   const error=swingExitConfigError(cfg.exit)
   if(error) throw new Error('swing_exit_rules_invalid:'+error)
   const exit=cfg.exit as {swingHardStopPct:number;swingMaxHoldSessions:number}
-  return {decay:true,hardStopMultiplier:1+exit.swingHardStopPct,maxHoldSessions:exit.swingMaxHoldSessions}
+  return {decay:cfg.l4Distribution?.operating_mode===R33_ROSTER_ISOTONIC,hardStopPct:exit.swingHardStopPct,
+    hardStopMultiplier:1+exit.swingHardStopPct,maxHoldSessions:exit.swingMaxHoldSessions}
 }
 export function swingExitConfigError(exit:SwingExitConfig['exit']):string|null {
   const stop=exit?.swingHardStopPct, age=exit?.swingMaxHoldSessions
@@ -171,7 +171,7 @@ function sessionAge(state:SwingPositionState,date:string,calendar:string[]) {
     throw new Error('swing_trading_calendar_incomplete')
   return calendar.indexOf(date)-calendar.indexOf(state.entryDate)
 }
-export function closeSwingSession(state:SwingPositionState,input:{date:string;close:number;observedAtMs:number;nextSession:string;calendar:string[]},rules:SwingExitRules=ORL_SWING_EXIT):SwingPositionState {
+export function closeSwingSession(state:SwingPositionState,input:{date:string;close:number;observedAtMs:number;nextSession:string;calendar:string[]},rules:SwingExitRules):SwingPositionState {
   if (!positive(input.close) || !Number.isFinite(input.observedAtMs) || input.observedAtMs<time(input.date,'13:30') || input.nextSession<=input.date)
     throw new Error('swing_daily_close_not_final')
   const age=sessionAge(state,input.date,input.calendar)
@@ -183,7 +183,7 @@ export function closeSwingSession(state:SwingPositionState,input:{date:string;cl
 }
 const exitIntentKind=(reason:NonNullable<SwingPositionState['pendingExit']>['reason'])=>
   reason==='swing_20_sessions' ? 'time_stop' as const : reason==='swing_ehat_decay' ? 'model_exit' as const : 'risk_stop' as const
-export function assessSwingExit(state:SwingPositionState,input:{date:string;nowMs:number;price:number;calendar:string[]},rules:SwingExitRules=ORL_SWING_EXIT) {
+export function assessSwingExit(state:SwingPositionState,input:{date:string;nowMs:number;price:number;calendar:string[]},rules:SwingExitRules) {
   if(state.policy!==SWING_POLICY_VERSION || !positive(state.entryPrice) || !positive(state.entryOrLow) || !positive(input.price))
     throw new Error('swing_position_invalid')
   // Hard protection never waits for calendar or daily-close evidence.

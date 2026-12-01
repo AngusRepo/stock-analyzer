@@ -478,6 +478,55 @@ def next_step(packet, observed):
     return next((name for name in STEPS if states[name] == 'pending'), None), states
 
 
+def valid_exit_rules(exit_rules):
+    """trading:config.exit swing stop in (-1, 0) and holding limit an integer >= 1 (Worker swingExitConfigError)."""
+    if not isinstance(exit_rules, dict) or set(exit_rules) != set(EXIT_FIELDS):
+        return False
+    stop, age = exit_rules['swingHardStopPct'], exit_rules['swingMaxHoldSessions']
+    return type(stop) in (int, float) and -1 < stop < 0 and type(age) is int and age >= 1
+
+
+def rollback_value(packet, step, exit_rules=None):
+    """The value a rollback of `step` writes: its recorded `before`.
+
+    The Worker requires trading:config.exit.swingHardStopPct / swingMaxHoldSessions in every
+    operating mode (the swing exit's only owner). A kv-config `before` recorded while the pre-R33
+    swing exit kept its stop and age in code has neither field, and restoring it verbatim would
+    leave a config the Worker refuses to load. The operator then names both values explicitly
+    (the pre-R33 ORL rules were -0.08 / 20) and they are written into the restored raw config;
+    nothing here supplies them. A `before` that already carries both is restored exactly and
+    refuses the inputs, so a recorded value is never overridden."""
+    before = packet['writes'][step]['before'] if step in packet['writes'] else None
+    if step != 'kv-config':
+        if exit_rules is not None:
+            raise _fail('rollback_exit_rules_only_for_kv_config')
+        return before
+    recorded = [k for k in EXIT_FIELDS if k in (before.get('exit') or {})]
+    if len(recorded) == len(EXIT_FIELDS):
+        if exit_rules is not None:
+            raise _fail('rollback_exit_rules_already_recorded')
+        return before
+    if recorded:
+        raise _fail('rollback_before_exit_rules_partial')
+    if exit_rules is None:
+        raise _fail('rollback_exit_rules_required')
+    if not valid_exit_rules(exit_rules):
+        raise _fail('rollback_exit_rules_invalid')
+    restored = deepcopy(before)
+    restored['exit'] = {**(before.get('exit') or {}), **exit_rules}
+    return restored
+
+
+def rollback_merged_config(prior_config, exit_rules):
+    """The Worker-merged config a kv-config rollback must read back: the prior grant's, plus the
+    explicitly restored exit rules when the recorded `before` lacked them."""
+    if exit_rules is None:
+        return prior_config
+    expected = deepcopy(prior_config)
+    expected['exit'] = {**(prior_config.get('exit') or {}), **exit_rules}
+    return expected
+
+
 def rollback_step(packet, observed):
     """The last done step; undoing it is its write reversed (promotion: the atomic publisher back to baseline)."""
     states = step_states(packet, observed)

@@ -449,6 +449,12 @@ test(`HTTP enqueue receipt cannot downgrade a queue terminal ticket, and duplica
     assert.equal(JSON.parse(f.values.get(logKey)!).status, 'success')
     assert.equal(JSON.parse(f.values.get(logKey)!).summary, 'actual queue complete')
     assert.equal(JSON.parse(f.values.get(logKey)!).run_id, body.run_id)
+    // The settled run no longer owns the slot; a duplicate is skipped only behind a live owner.
+    await admitSchedulerExecutionTicket(f.db as any, {
+      identity: { schedulerJobId: null, scheduledAt: null, ticketKind: 'manual' },
+      task: 'audit-json-retention', requestedRunDate: businessDate, proposedRunId: 'live-owner',
+    })
+    f.values.set(activeKey, 'live-owner')
     const duplicate = await routes.request('https://stockvision.invalid/api/admin/trigger/audit-json-retention?force=1&sync=1&durable=1', { method: 'POST' }, f.env)
     const duplicateBody = await duplicate.json() as any
     assert.equal(f.ticketRow(duplicateBody.ticket_id).status, 'skipped')
@@ -612,4 +618,63 @@ test('a D1 overload cools down for one slot instead of the rest of the night', (
   assert.equal(auditJsonFailureCooldownSeconds('audit_json_durable_unknown_target'), 6 * 3600)
   assert.equal(auditJsonFailureCooldownSeconds('maintenance_lease_deferrals_exhausted:maintenance_lease_busy:audit-json-retention:queue:2026-11-24 18:28:40'), 20 * 60)
   assert.equal(auditJsonFailureCooldownSeconds('maintenance_chunk_retry_exhausted; last_chunk_error=maintenance_lease_deferrals_exhausted:x'), 6 * 3600)
+})
+
+// 11/29 and 11/30: the 17:15 run finished 20-30 s after the 17:00 run released the key,
+// its release read the predecessor's id from the KV location cache, kept its own key,
+// and every later slot skipped as `active` until the 6 h TTL closed the window.
+async function admitTicket(f: ReturnType<typeof fixture>, runId: string) {
+  const { ticket } = await admitSchedulerExecutionTicket(f.db as any, {
+    identity: { schedulerJobId: null, scheduledAt: null, ticketKind: 'manual' },
+    task: 'audit-json-retention', requestedRunDate: '2026-09-29', proposedRunId: runId,
+  })
+  return ticket
+}
+
+test('a leaked active key whose run already settled does not block the next slot', async () => {
+  const f = fixture()
+  try {
+    const done = await admitTicket(f, 'audit-run-1715')
+    f.sql.prepare("UPDATE scheduler_execution_tickets_v1 SET status='success' WHERE ticket_id=?").run(done.ticket_id)
+    f.values.set(activeKey, 'audit-run-1715') // release skipped on a stale KV read
+    const next = await f.enqueue('audit-run-1730')
+    assert.equal(f.values.get(activeKey), 'audit-run-1730')
+    assert.equal(f.messages.length, 1)
+    assert.equal(f.ticketRow(next.ticket_id).status, 'running')
+  } finally { f.sql.close() }
+})
+
+test('a delivery is not superseded by a leaked key whose run already settled', async () => {
+  const f = fixture()
+  try {
+    const live = await f.enqueue('audit-run-1730')
+    const done = await admitTicket(f, 'audit-run-1715')
+    f.sql.prepare("UPDATE scheduler_execution_tickets_v1 SET status='success' WHERE ticket_id=?").run(done.ticket_id)
+    f.values.set(activeKey, 'audit-run-1715') // a location still caches the predecessor
+    await processMaintenanceBacklogDrain(f.env, f.messages[0], openWindow)
+    assert.doesNotMatch(String(f.ticketRow(live.ticket_id).last_summary), /owner_superseded/)
+    assert.notEqual(f.ticketRow(live.ticket_id).status, 'skipped')
+  } finally { f.sql.close() }
+})
+
+test('an active key whose run is still running keeps blocking the next slot', async () => {
+  const f = fixture()
+  try {
+    await f.enqueue('audit-run-1700')
+    const next = await enqueueMaintenanceBacklogDrain(f.env, { task: 'audit-json-retention', runDate: '2026-09-29', runId: 'audit-run-1715', auditJsonOptions: options })
+    assert.deepEqual(next, { queued: false, runId: 'audit-run-1700', reason: 'active' })
+    assert.equal(f.messages.length, 1)
+  } finally { f.sql.close() }
+})
+
+test('an unreadable ticket keeps honouring the KV owner', async () => {
+  const f = fixture()
+  try {
+    const done = await admitTicket(f, 'audit-run-1715')
+    f.sql.prepare("UPDATE scheduler_execution_tickets_v1 SET status='success' WHERE ticket_id=?").run(done.ticket_id)
+    f.values.set(activeKey, 'audit-run-1715')
+    const env = { ...f.env, OPS_DB: { prepare() { throw new Error('D1 DB is overloaded') } }, DB: { prepare() { throw new Error('D1 DB is overloaded') } } }
+    const next = await enqueueMaintenanceBacklogDrain(env, { task: 'audit-json-retention', runDate: '2026-09-29', runId: 'audit-run-1730', auditJsonOptions: options })
+    assert.deepEqual(next, { queued: false, runId: 'audit-run-1715', reason: 'active' })
+  } finally { f.sql.close() }
 })

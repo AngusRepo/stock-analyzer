@@ -172,6 +172,8 @@ def test_actual_worker_native_rescore_writes_only_the_correct_arms_private_warni
     from services.paired_native_runtime import KV_READ_POLICY
     p = packet(owner)
     p['configuration']['trading_config']['intraday']['rescoreEnabled'] = True
+    # The Worker requires the swing exit stop and age in KV in every mode (no Worker default).
+    p['configuration']['trading_config']['exit'] = {'swingHardStopPct': -.08, 'swingMaxHoldSessions': 20}
     raw = base_state()
     with sqlite3.connect(':memory:') as db:
         db.executescript(raw)

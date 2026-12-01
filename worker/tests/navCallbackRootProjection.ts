@@ -218,15 +218,25 @@ async function main() {
     assert.equal((await row(identity.root_ticket_id)).status, 'triggered')
     readinessReceiptDown = false
     rootKvDown = true
-    assert.equal((await post(callbacks[1])).status, 503)
+    // The OOF job posts once (--max-retries=0): a root projection failure is acknowledged and its
+    // settlement retried by the update queue, never answered with a 503 that locks the date.
+    const acknowledged = await post(callbacks[1])
+    assert.equal(acknowledged.status, 200)
+    assert.equal((await acknowledged.json() as any).ticket_settlement, 'queued')
+    assert.equal(queued.length, 6, 'root projection failure must queue its settlement')
+    const settlement = queued[5]
+    assert.equal(settlement.type, 'active8_callback_settlement')
     assert.equal((await row(identity.ticket_id)).status, 'success')
     assert.equal((await row(identity.root_ticket_id)).status, 'success')
     assert.equal(await kv.get(`scheduler:run:evening-chain:${day}`), null)
     const committedChild = await row(identity.ticket_id)
     rootKvDown = false
+    await processUpdateBatch(settlement, env, {} as any)
+    // The queued settlement itself projects the root log, before any callback replay.
+    assert.equal((await kv.get(`scheduler:run:evening-chain:${day}`, 'json') as any)?.status, 'success')
     for (const callback of callbacks.slice(1)) assert.equal((await post(callback)).status, 200)
     assert.deepEqual(await row(identity.ticket_id), committedChild)
-    assert.equal(queued.length, 5)
+    assert.equal(queued.length, 6)
     const log = await kv.get(`scheduler:run:evening-chain:${day}`, 'json') as any
     assert.equal(log.status, 'success')
     assert.equal(log.run_id, canonical)

@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { L4_FEATURE_SCHEMA, L4_TIMEXER_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import { officialTradingRestrictionsRefreshComplete, runDailyAllocatorEvReadiness } from './updateOrchestrator'
 import { runL4DistributionRefresh, runActive8OofLifecycle } from './controllerResearchWorkflows'
 
 function fixture() {
-  const config=buildChampionTradingConfig(null)
+  const config=withSwingExit(buildChampionTradingConfig(null))
   const identity={artifact_id:'synthetic',cohort_id:'test',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
   const model='c'.repeat(64)
   const receipt={schema_version:'l4-paper-acceptance-v1',feature_schema:L4_FEATURE_SCHEMA,model_checksum:model,
@@ -168,7 +169,9 @@ test('R33 config validates only with its operating mode, and the mode only with 
   a.model={schema_version:'r33-roster-equal-z-isotonic-v1',model_order:order,
     feature_names:order.flatMap(m=>[`${m}_z`,`${m}_available`]).concat('score')}
   Object.assign(f.config.l4Distribution!, {operating_mode:'r33_roster_isotonic_v1',strategy_role:'B'})
-  const swingError='R33 operating_mode requires exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1)'
+  const swingError='exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner'
+  const {swingHardStopPct:_stop,swingMaxHoldSessions:_age,...noSwing}=f.config.exit
+  f.config.exit=noSwing as any
   assert.deepEqual(validateTradingConfig(f.config),[swingError])
   for(const bad of [{swingHardStopPct:0,swingMaxHoldSessions:20},{swingHardStopPct:-1,swingMaxHoldSessions:20},
     {swingHardStopPct:-.08,swingMaxHoldSessions:0},{swingHardStopPct:-.08,swingMaxHoldSessions:20.5},{swingHardStopPct:-.08}]) {
@@ -179,4 +182,20 @@ test('R33 config validates only with its operating mode, and the mode only with 
   assert.deepEqual(validateTradingConfig(f.config),[])
   delete (f.config.l4Distribution as any).operating_mode; delete (f.config.l4Distribution as any).strategy_role
   assert.ok(validateTradingConfig(f.config).includes('l4Distribution R33 feature schema and R33 operating_mode must appear together'))
+})
+
+test('the swing exit stop and age are required in every operating mode, with no built-in default', () => {
+  const swingError='exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner'
+  for (const mode of [undefined,'single_b_tabpack_v1']) {
+    const f=fixture(), a:any=f.artifact
+    a.model={residual_tabpack:{schema_version:'l4-three-head-residual-tabpack-official-v2'}}
+    if (mode) Object.assign(f.config.l4Distribution!, {operating_mode:mode,strategy_role:'B'})
+    assert.deepEqual(validateTradingConfig(f.config),[])
+    const {swingHardStopPct:_stop,swingMaxHoldSessions:_age,...noSwing}=f.config.exit
+    assert.deepEqual(validateTradingConfig({...f.config,exit:noSwing} as any),[swingError])
+    assert.deepEqual(validateTradingConfig({...f.config,exit:{...f.config.exit,swingMaxHoldSessions:0}}),[swingError])
+  }
+  // The Worker merge adds no default, so a config built from defaults alone carries neither field.
+  assert.equal(buildChampionTradingConfig(null).exit.swingHardStopPct,undefined)
+  assert.equal(buildChampionTradingConfig(null).exit.swingMaxHoldSessions,undefined)
 })

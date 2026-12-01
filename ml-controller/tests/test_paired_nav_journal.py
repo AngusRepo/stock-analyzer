@@ -41,7 +41,8 @@ NOW = datetime(2026, 9, 9, 8, tzinfo=timezone.utc)
 
 
 def packet(day='2026-09-08', previous=None):
-    config = {'trading_config': {'fees': FEES}, 'risk_config': {'position': {'maxSingleNamePct': 0.25}},
+    # exit.swing*: the Worker validates trading:config with the swing exit owner fields (no default).
+    config = {'trading_config': {'fees': FEES, 'exit': {'swingHardStopPct': -0.08, 'swingMaxHoldSessions': 20}}, 'risk_config': {'position': {'maxSingleNamePct': 0.25}},
               'allocator_source_identity': {'source.py': 'a' * 64}, 'fees': FEES}
     return {'pair_id': 'candidate-pair', 'candidate_checksum': 'c' * 64, 'baseline_checksum': 'b' * 64,
             'execution_owner_version': 'fixture-execution-only', 'configuration': config,

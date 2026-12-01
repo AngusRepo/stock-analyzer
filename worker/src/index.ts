@@ -229,6 +229,12 @@ export default {
             })
             const shardIndex = Number.isFinite(msg.body.shardIndex) ? Number(msg.body.shardIndex) : 0
             msg.retry({ delaySeconds: indicatorQueueRetryDelaySeconds(attempts, shardIndex) })
+          } else if (msg.body.type === 'active8_callback_settlement') {
+            const { recordActive8CallbackSettlementFailure } = await import('./lib/active8CallbackSettlement')
+            await recordActive8CallbackSettlementFailure(env, msg.body, e, attempts).catch((alertError) => {
+              console.error('[Queue] Active-8 settlement failure alert failed:', alertError)
+            })
+            msg.retry()
           } else {
             msg.retry()
           }

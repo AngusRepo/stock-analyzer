@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 function learning() {
   const ref = {path:'l4_distribution/release/test.json',sha256:'a'.repeat(64)}
@@ -11,7 +12,7 @@ function learning() {
 test('merged settings preserve a complete explicit learning configuration',()=>{
   const value=learning(),config=buildChampionTradingConfig({l4R2Learning:value})
   assert.deepEqual(config.l4R2Learning,value)
-  assert.deepEqual(validateTradingConfig(config),[])
+  assert.deepEqual(validateTradingConfig(withSwingExit(config)),[])
   assert.equal(buildChampionTradingConfig(null).l4R2Learning,undefined)
 })
 test('partial setup, mismatched classification and trading activation fail validation',()=>{

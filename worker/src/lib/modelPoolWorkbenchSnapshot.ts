@@ -19,7 +19,7 @@
 // observation that started later. KV has no compare-and-set, so two observations finishing at
 // nearly the same time can still leave the older pointer; the next revalidate replaces it.
 
-type KvLike = Pick<KVNamespace, 'get' | 'put'>
+type KvLike = Pick<KVNamespace, 'get' | 'put' | 'delete'>
 
 export type WorkbenchPayload = {
   status?: string
@@ -50,10 +50,11 @@ export type WorkbenchLoadMode = 'cached' | 'fresh' | 'revalidate'
 export const MODEL_POOL_WORKBENCH_LATEST_KEY = 'cache:read:v1:model-pool:workbench:latest'
 export const modelPoolWorkbenchSnapshotKey = (id: string) => `cache:read:v1:model-pool:workbench:snapshot:${id}`
 // Younger than this the snapshot is served as current; older it is served marked stale and the
-// page revalidates once in the background. Kept 6 h so a visit never waits 50 s cold
-// unless nobody opened the page for 6 h.
+// page revalidates once in the background. Kept 7 days: with 6 h the first visit of the day
+// (nobody opened it overnight) waited ~50 s for a controller observation. The pool changes on
+// training / promotion, and a promotion reads fresh, so a day-old snapshot marked stale is fine.
 export const MODEL_POOL_WORKBENCH_FRESH_SECONDS = 600
-export const MODEL_POOL_WORKBENCH_RETAIN_SECONDS = 6 * 3600
+export const MODEL_POOL_WORKBENCH_RETAIN_SECONDS = 7 * 24 * 3600
 // Latest plus the one before it, so an evidence read for the previous id still hits memory.
 const MEMORY_MAX_SNAPSHOTS = 2
 
@@ -148,7 +149,7 @@ async function observe(
   console.log('[model-pool/workbench] snapshot', JSON.stringify({ id: pointer.id, total_bytes: serialized.length, section_bytes: pointer.section_bytes, observe_ms: now() - started }))
   // The controller degrades a failed optional overview to status ok + overview null. That
   // observation is shown to this request but never published: one controller timeout would
-  // otherwise hide the overview for everyone for up to 6 h.
+  // otherwise hide the overview for everyone until the next observation.
   if (payload?.overview == null) {
     console.warn('[model-pool/workbench] overview unavailable; observation not cached', JSON.stringify({ id: pointer.id }))
     return { stored, degraded: true }
@@ -160,6 +161,18 @@ async function observe(
       const current = await readLatestPointer(kv)
       if (!current || startedMs(current) <= started) {
         await kv.put(MODEL_POOL_WORKBENCH_LATEST_KEY, JSON.stringify(pointer), { expirationTtl: MODEL_POOL_WORKBENCH_RETAIN_SECONDS })
+        // Each snapshot is ~5 MB and lives 7 days: drop the one this replaces. A page still holding
+        // its id gets model_pool_snapshot_expired on the evidence read and re-reads the summary.
+        if (current && current.id !== pointer.id) {
+          // Two observers can publish back and forth (ids are content hashes, so an older content
+          // can come back as the latest): only delete when the pointer does not name it now.
+          const latestNow = await readLatestPointer(kv)
+          if (latestNow?.id !== current.id) {
+            await kv.delete(modelPoolWorkbenchSnapshotKey(current.id)).catch((error) => {
+              console.warn('[model-pool/workbench] superseded snapshot delete failed', JSON.stringify({ id: current.id }), error)
+            })
+          }
+        }
       } else {
         console.log('[model-pool/workbench] newer observation already published; latest pointer kept', JSON.stringify({ id: pointer.id, latest: current.id }))
       }

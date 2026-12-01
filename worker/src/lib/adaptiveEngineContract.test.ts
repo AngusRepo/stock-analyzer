@@ -1,6 +1,7 @@
 import { invalidateAdaptiveCache } from './adaptiveConfig'
 import { runAdaptiveUpdate } from './adaptiveEngine'
 import { invalidateConfigCache } from './tradingConfig'
+import { SWING_EXIT_KV } from './swingExitConfig.testSupport'
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -97,6 +98,7 @@ void (async () => {
   }))
   kv.store.set('trading:config', JSON.stringify({
     signal: { buySignalScore: 0.51 },
+    exit: SWING_EXIT_KV,
     L2_formula: {
       confidence_risk_mult: 0.01,
       confidence_perf_mult: 0.01,

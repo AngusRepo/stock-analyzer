@@ -9,6 +9,8 @@ import {
 
 class FakeKv {
   values = new Map<string, string>()
+  // Ops D1 shard ledger rows (scheduler_locks lock_key); KV done markers are not the count.
+  ledger = new Set<string>()
 
   async get(key: string, type?: string): Promise<any> {
     const value = this.values.get(key)
@@ -35,13 +37,33 @@ class FakeKv {
   }
 }
 
+function markShardDone(kv: FakeKv, date: string, runId: string, shard: number) {
+  kv.ledger.add(`indicator-shard-done:${date}:${runId}:${shard}`)
+}
+
+function fakeDb(kv: FakeKv, first: (sql: string) => any) {
+  return { prepare(sql: string) { return { bind(...args: any[]) { return {
+    async first() { return first(sql) },
+    async all() {
+      assert.match(sql, /FROM scheduler_locks WHERE lock_key IN/)
+      return { results: args.filter((key) => kv.ledger.has(key)).map((lock_key) => ({ lock_key })) }
+    },
+    async run() {
+      assert.match(sql, /INSERT INTO scheduler_locks/)
+      const changes = kv.ledger.has(args[0]) ? 0 : 1
+      kv.ledger.add(args[0])
+      return { meta: { changes } }
+    },
+  } } } } }
+}
+
 function fakeEnv(kv: FakeKv, activeLease = false) {
   const sent: any[] = []
   const batches: any[][] = []
   return {
     env: {
       KV: kv,
-      DB: { prepare() { return { bind() { return { async first() { return activeLease ? { expires_at: new Date(Date.now() + 60_000).toISOString() } : null } } } } } },
+      DB: fakeDb(kv, () => activeLease ? { expires_at: new Date(Date.now() + 60_000).toISOString() } : null),
       UPDATE_QUEUE: {
         async send(body: any) {
           sent.push(body)
@@ -96,7 +118,7 @@ const staleReceipt = {
   const kv = new FakeKv()
   kv.values.set(`scheduler:run:indicator-queue:${date}`, JSON.stringify(staleReceipt))
   for (let shard = 0; shard < 4; shard += 1) {
-    kv.values.set(`${prefix}:done:${shard}`, '1')
+    markShardDone(kv, date, runId, shard)
   }
   const { env, sent } = fakeEnv(kv)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, date)
@@ -113,7 +135,7 @@ const staleReceipt = {
     JSON.stringify({ ...staleReceipt, status: 'success' }),
   )
   for (let shard = 0; shard < 4; shard += 1) {
-    kv.values.set(`${prefix}:done:${shard}`, '1')
+    markShardDone(kv, date, runId, shard)
   }
   const { env, sent } = fakeEnv(kv)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, date)
@@ -162,7 +184,7 @@ const staleReceipt = {
   const kv = new FakeKv()
   kv.values.set(`scheduler:run:indicator-queue:${date}`, JSON.stringify(staleReceipt))
   kv.values.set(`${prefix}:watchdog-recoveries`, '6')
-  for (let shard = 0; shard < 4; shard++) kv.values.set(`${prefix}:done:${shard}`, '1')
+  for (let shard = 0; shard < 4; shard++) markShardDone(kv, date, runId, shard)
   const { env, sent, batches } = fakeEnv(kv, true)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, date)
   assert.match(summary, /lease.*active|active.*lease/i)
@@ -191,7 +213,7 @@ test('watchdog: a finalized marker is convergence even while the KV receipt stil
   const kv = new FakeKv()
   kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
   kv.values.set(`${watchdogPrefix}:finalized`, '1')
-  for (let shard = 0; shard < 4; shard++) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+  for (let shard = 0; shard < 4; shard++) markShardDone(kv, watchdogDate, watchdogRunId, shard)
   const { env, sent, batches } = fakeEnv(kv)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
   assert.match(summary, /^skipped: .*finali[sz]e/)
@@ -200,15 +222,13 @@ test('watchdog: a finalized marker is convergence even while the KV receipt stil
 })
 
 function withScreenerHandoff(env: any, canonicalRunId: string) {
-  env.DB = { prepare(sql: string) { return { bind() { return { async first() {
-    return sql.includes("stage='screener_v2'") ? { canonical_run_id: canonicalRunId } : null
-  } } } } } }
+  env.DB = fakeDb(env.KV, (sql) => sql.includes("stage='screener_v2'") ? { canonical_run_id: canonicalRunId } : null)
 }
 
 test('watchdog: the durable screener producer owns recovery after this run handed off', async () => {
   const kv = new FakeKv()
   kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
-  for (let shard = 0; shard < 4; shard++) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+  for (let shard = 0; shard < 4; shard++) markShardDone(kv, watchdogDate, watchdogRunId, shard)
   const { env, sent, batches } = fakeEnv(kv)
   withScreenerHandoff(env, watchdogRunId)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
@@ -224,7 +244,7 @@ test('watchdog: a stuck shard, or a screener cursor from another run, is still r
   ] as const) {
     const kv = new FakeKv()
     kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
-    for (let shard = 0; shard < doneShards; shard++) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+    for (let shard = 0; shard < doneShards; shard++) markShardDone(kv, watchdogDate, watchdogRunId, shard)
     const { env, sent, batches } = fakeEnv(kv)
     withScreenerHandoff(env, screenerRun)
     const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
@@ -240,7 +260,7 @@ test('watchdog: a finalizer between deferred retries spends no recovery budget a
   kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
   kv.values.set(`${watchdogPrefix}:watchdog-recoveries`, '2')
   kv.values.set(`${watchdogPrefix}:finalize-deferred`, JSON.stringify({ continuation_attempt: 3 }))
-  for (let shard = 0; shard < 4; shard++) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+  for (let shard = 0; shard < 4; shard++) markShardDone(kv, watchdogDate, watchdogRunId, shard)
   const { env, sent, batches } = fakeEnv(kv)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
   assert.match(summary, /^skipped: .*deferred/)
@@ -262,4 +282,33 @@ test('watchdog: exhaustion alerts once; later ticks neither rewrite evening-chai
   assert.match(summary, /^skipped: .*exhausted already reported/)
   assert.equal(await kv.get(`scheduler:run:evening-chain:${watchdogDate}`), null)
   assert.equal(kv.values.get(`scheduler:run:indicator-queue:${watchdogDate}`), indicatorBefore)
+})
+
+test('watchdog: shards a pre-ledger Worker finished (KV marker only) are adopted into the ledger, not re-run', async () => {
+  const ledgerKey = (shard: number) => `indicator-shard-done:${watchdogDate}:${watchdogRunId}:${shard}`
+  {
+    // Deploy mid-run: shards 0, 1 and 3 finished before the ledger existed, shard 2 after.
+    const kv = new FakeKv()
+    kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
+    for (const shard of [0, 1, 3]) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+    markShardDone(kv, watchdogDate, watchdogRunId, 2)
+    const { env, sent, batches } = fakeEnv(kv)
+    await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
+    assert.deepEqual([0, 1, 2, 3].map(shard => kv.ledger.has(ledgerKey(shard))), [true, true, true, true],
+      'the finalizer, which reads only the ledger, confirms the same full set')
+    assert.deepEqual(sent.map(message => message.type), ['finalize_update'])
+    assert.deepEqual(batches, [], 'no finished shard is re-run')
+  }
+  {
+    // A shard with neither a ledger row nor a marker is still unfinished.
+    const kv = new FakeKv()
+    kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
+    for (const shard of [0, 1]) kv.values.set(`${watchdogPrefix}:done:${shard}`, '1')
+    markShardDone(kv, watchdogDate, watchdogRunId, 2)
+    const { env, sent, batches } = fakeEnv(kv)
+    const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
+    assert.match(summary, /stale shards re-enqueued.*done=3\/4/)
+    assert.equal(sent.length, 0, 'no finalize_update the finalizer could not confirm')
+    assert.deepEqual(batches[0].map((message: any) => message.body.shardIndex), [3])
+  }
 })

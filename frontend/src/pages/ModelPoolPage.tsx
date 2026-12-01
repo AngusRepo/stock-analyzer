@@ -162,15 +162,15 @@ export default function ModelPoolPage() {
     <AppShell>
       <div className="mx-auto max-w-[1440px] space-y-2 px-4 py-3">
         <header className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <h1 className="text-[16px] font-semibold text-[#e8ecf3]">模型池</h1>
-          <span className="text-[12px] text-[#8992a3]">正式組合能不能服務、哪個模型在變弱、有沒有要我處理的事</span>
-          <div className="ml-auto flex flex-wrap items-center gap-2 text-[12px] text-[#8992a3]">
+          <h1 className="text-[1.125rem] font-semibold text-[#e8ecf3]">模型池</h1>
+          <span className="text-[0.8125rem] text-[#8992a3]">正式組合能不能服務、哪個模型在變弱、有沒有要我處理的事</span>
+          <div className="ml-auto flex flex-wrap items-center gap-2 text-[0.8125rem] text-[#8992a3]">
             {summary?.snapshot?.captured_at && <span>快照 {presentationTime(summary.snapshot.captured_at)}（台北）</span>}
             {modelPoolSnapshotReady && refreshing && <span role="status">更新快照中…</span>}
             {summary?.snapshot?.degraded && <span className="text-warn">組合驗證資料缺（controller overview 讀取失敗；這份快照不快取）</span>}
             <button
               type="button"
-              className="inline-flex items-center gap-1 rounded-[5px] border border-[#292c37] bg-[#1c1e27] px-2.5 py-1 text-[12px] text-[#e8ecf3] disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-[5px] border border-[#292c37] bg-[#1c1e27] px-2.5 py-1 text-[0.8125rem] text-[#e8ecf3] disabled:opacity-50"
               onClick={refreshModelPoolSnapshot}
               disabled={refreshing}
             >

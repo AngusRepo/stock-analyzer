@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:de994b365b7843deeae23d90e6696112eb55b99fe587c3465467e9f6cdeb9eaf",
+  "execution_owner_version": "native-paper-v1:9d4960c05e73c2d77ac1772056f65b9d9b447de0cd63d7625c999d46420c3ddc",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-11-28 AskUserQuestion: 併 #321 一起; 本 session 修＋準備（建議）; 11/30（一）盤後（建議）; commit＋re-pin＋push（建議）; 併 #293",
+  "authorization": "Wei 2026-12-01 AskUserQuestion: 9 個今晚全上; 照順序做（建議）; 合成一個車次 PR（建議）",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:quote-twii-20261130"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:swing-exit-20261201"
 }

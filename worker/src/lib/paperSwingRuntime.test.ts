@@ -3,13 +3,14 @@ import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope,advancePaperExecutionClock } from './paperExecutionScope'
 import { writeSwingState,readSwingState } from './paperSwingLifecycle'
-import { SWING_POLICY_VERSION } from './paperSwingPolicy'
+import { SWING_POLICY_VERSION, swingExitRules } from './paperSwingPolicy'
 import { swingExitEvaluator } from './paperSwingRuntime'
 import { checkExitConditions } from './paperExitPolicy'
 import { preparePositionTakeProfit } from './positionExitArbiter'
 import { adjustCanonicalCorporatePriceBasis } from './canonicalTradeLifecycle'
 const lifecycle=writeSwingState({version:'canonical_trade_lifecycle_v1'},
-  {policy:SWING_POLICY_VERSION,entryDate:'2026-10-02',entryPrice:100,entryOrLow:97})
+  {policy:SWING_POLICY_VERSION,entryDate:'2026-10-02',entryPrice:100,entryOrLow:97},
+  swingExitRules({exit:{swingHardStopPct:-.08,swingMaxHoldSessions:20}}))
 const position={symbol:'2340',shares:1000,avg_cost:100,entry_price:100,initial_stop:92,trailing_stop:105,
   highest_since_entry:115,tp1_price:103,tp2_price:106,tp1_hit:1,original_shares:1000,entry_date:'2026-10-02',
   stop_multiplier:2,trade_lifecycle_json:lifecycle}

@@ -8,6 +8,7 @@ import { withPaperExecutionScope, recordPaperExecutionFailure, paperExecutionDat
 import { runNativePaperExecutionFrame } from './nativePaperExecutionFrame'
 import { executeRescoreSell } from './paperWorkerTasks'
 import { buildChampionTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 class Statement {
   constructor(readonly db: DatabaseSync, readonly sql: string, readonly args: any[] = []) {}
@@ -53,7 +54,7 @@ function fixture() {
     try { const rows = []; for (const s of statements) rows.push(await s.run()); sql.exec('RELEASE native_batch'); return rows }
     catch (error) { sql.exec('ROLLBACK TO native_batch; RELEASE native_batch'); throw error }
   } } as unknown as D1Database
-  const kvData = new Map([['trading:config', JSON.stringify(buildChampionTradingConfig(null))]])
+  const kvData = new Map([['trading:config', JSON.stringify(withSwingExit(buildChampionTradingConfig(null)))]])
   const kv = { get: async (key: string, type?: string) => {
     const value = kvData.get(key) ?? null; return type === 'json' && value != null ? JSON.parse(value) : value
   }, put: async (key: string, value: string) => { kvData.set(key, value) } } as unknown as KVNamespace

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import {assessSwingEntry,assessSwingExit,closeSwingSession,SWING_POLICY_VERSION,type SwingEntryInput,type SwingMinute} from './paperSwingPolicy'
+import {assessSwingEntry,assessSwingExit,closeSwingSession,swingExitRules,SWING_POLICY_VERSION,type SwingEntryInput,type SwingMinute} from './paperSwingPolicy'
 const date='2026-10-02',open=Date.parse(date+'T09:00:00+08:00'),minute=60_000
 const bars:SwingMinute[]=Array.from({length:20},(_,i)=>({startMs:open+i*minute,open:i<15?100:101,high:101,low:99,close:i<15?100:101,volume:100}))
 const prior=Array.from({length:60},(_,i)=>({date:new Date(Date.UTC(2026,7,3+i)).toISOString().slice(0,10),close:i===59?100:98}))
@@ -75,29 +75,31 @@ const same=assessSwingEntry({...base,bars:[...bars,{...bars[19],startMs:base.now
 assert.deepEqual(same,assessSwingEntry(base),'unclosed next bar cannot change signal')
 const calendar=Array.from({length:40},(_,i)=>new Date(Date.UTC(2026,9,2+i))).filter(d=>![0,6].includes(d.getUTCDay())).map(d=>d.toISOString().slice(0,10)).filter(d=>d!=='2026-10-09').slice(0,22) // synthetic exchange calendar includes an explicit closure
 const state={policy:SWING_POLICY_VERSION,entryDate:date,entryPrice:100,entryOrLow:99}
-assert.equal(assessSwingExit(state,{date,nowMs:base.nowMs,price:92,calendar:[]}).reason,'swing_hard_stop_8')
-assert.equal(assessSwingExit(state,{date,nowMs:base.nowMs,price:150,calendar}).action,'hold','no implicit TP')
-const pending=closeSwingSession(state,{date,close:98,observedAtMs:Date.parse(date+'T13:30:00+08:00'),nextSession:calendar[1],calendar})
+// The ORL exit's -8% stop and 20-session age are trading:config.exit values, not built-in defaults.
+const orl=swingExitRules({exit:{swingHardStopPct:-.08,swingMaxHoldSessions:20}})
+assert.equal(assessSwingExit(state,{date,nowMs:base.nowMs,price:92,calendar:[]},orl).reason,'swing_hard_stop_8')
+assert.equal(assessSwingExit(state,{date,nowMs:base.nowMs,price:150,calendar},orl).action,'hold','no implicit TP')
+const pending=closeSwingSession(state,{date,close:98,observedAtMs:Date.parse(date+'T13:30:00+08:00'),nextSession:calendar[1],calendar},orl)
 const due=Date.parse(calendar[1]+'T09:05:00+08:00')
-assert.equal(assessSwingExit(pending,{date:calendar[1],nowMs:due-1,price:105,calendar}).action,'hold')
-assert.equal(assessSwingExit(pending,{date:calendar[1],nowMs:due,price:105,calendar}).reason,'swing_daily_orl','rebound does not cancel queued exit')
-assert.equal(assessSwingExit(pending,{date:calendar[2],nowMs:due+86400000,price:95,calendar}).action,'full_sell','unfilled intent persists')
+assert.equal(assessSwingExit(pending,{date:calendar[1],nowMs:due-1,price:105,calendar},orl).action,'hold')
+assert.equal(assessSwingExit(pending,{date:calendar[1],nowMs:due,price:105,calendar},orl).reason,'swing_daily_orl','rebound does not cancel queued exit')
+assert.equal(assessSwingExit(pending,{date:calendar[2],nowMs:due+86400000,price:95,calendar},orl).action,'full_sell','unfilled intent persists')
 const twentieth=calendar[20],closeTime=Date.parse(twentieth+'T13:24:00+08:00')
-assert.equal(assessSwingExit(state,{date:twentieth,nowMs:closeTime-1,price:103,calendar}).action,'hold')
-assert.equal(assessSwingExit(state,{date:twentieth,nowMs:closeTime,price:103,calendar}).reason,'swing_20_sessions')
-assert.throws(()=>closeSwingSession(state,{date,close:98,observedAtMs:base.nowMs,nextSession:calendar[1],calendar}),/not_final/)
+assert.equal(assessSwingExit(state,{date:twentieth,nowMs:closeTime-1,price:103,calendar},orl).action,'hold')
+assert.equal(assessSwingExit(state,{date:twentieth,nowMs:closeTime,price:103,calendar},orl).reason,'swing_20_sessions')
+assert.throws(()=>closeSwingSession(state,{date,close:98,observedAtMs:base.nowMs,nextSession:calendar[1],calendar},orl),/not_final/)
 console.log('paperSwingPolicy: entry timing, freshness, filters, no-TP, queued ORL and session expiry passed')
 
 assert.equal(assessSwingEntry({...base,bars:bars.map(b=>({...b,amount:b.close*b.volume*1000}))}).reason,'swing_turnover_volume_units_invalid')
-assert.throws(()=>closeSwingSession(state,{date,close:98,observedAtMs:NaN,nextSession:calendar[1],calendar}),/not_final/)
+assert.throws(()=>closeSwingSession(state,{date,close:98,observedAtMs:NaN,nextSession:calendar[1],calendar},orl),/not_final/)
 assert.equal(calendar[1],'2026-10-05','weekend is excluded from age')
 assert.ok(Date.parse(calendar[20])-Date.parse(date)>20*86400000,'20 trading sessions exceeds 20 calendar days')
 
 const expiry={...state,pendingExit:{reason:'swing_20_sessions' as const,notBeforeMs:closeTime}}
-for(const clock of ['13:25','13:30']) assert.equal(assessSwingExit(expiry,{date:twentieth,nowMs:Date.parse(twentieth+'T'+clock+':00+08:00'),price:103,calendar:[]}).action,'hold')
-assert.equal(assessSwingExit(expiry,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:04:00+08:00'),price:103,calendar:[]}).action,'hold')
-assert.equal(assessSwingExit(expiry,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:05:00+08:00'),price:103,calendar:[]}).reason,'swing_20_sessions')
-assert.equal(assessSwingExit(state,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:05:00+08:00'),price:103,calendar}).reason,'swing_20_sessions','missed expiry poll catches up next session')
+for(const clock of ['13:25','13:30']) assert.equal(assessSwingExit(expiry,{date:twentieth,nowMs:Date.parse(twentieth+'T'+clock+':00+08:00'),price:103,calendar:[]},orl).action,'hold')
+assert.equal(assessSwingExit(expiry,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:04:00+08:00'),price:103,calendar:[]},orl).action,'hold')
+assert.equal(assessSwingExit(expiry,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:05:00+08:00'),price:103,calendar:[]},orl).reason,'swing_20_sessions')
+assert.equal(assessSwingExit(state,{date:calendar[21],nowMs:Date.parse(calendar[21]+'T09:05:00+08:00'),price:103,calendar},orl).reason,'swing_20_sessions','missed expiry poll catches up next session')
 
 // First-minute touch is not sufficient: the completed fifth-minute close controls VWAP.
 const reverted=bars.map((b,i)=>i===19?{...b,low:98,close:98}:b)

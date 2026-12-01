@@ -1,5 +1,6 @@
 import { indicatorFinalizeLeaseActive } from './indicatorFinalizeLease'
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
+import { reconcileIndicatorShardsDone } from './indicatorShardLedger'
 import type { Bindings, UpdateQueueMsg } from '../types'
 import { twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
@@ -33,8 +34,9 @@ export async function continueCompletedIndicatorFinalizer(
   const recovery = await env.KV.get(`${prefix}:watchdog-recoveries`)
   if (recovery !== String(expectedRecoveries)) throw Error('indicator_operator_recovery_count_changed')
   const shardCount = schedulerShardCount(entry)
-  const done = await Promise.all(Array.from({ length: shardCount }, (_, i) => env.KV.get(`${prefix}:done:${i}`)))
-  if (done.some(value => value == null)) throw Error('indicator_operator_incomplete_shards')
+  if ((await reconcileIndicatorShardsDone(env, date, expectedRunId, shardCount)).length < shardCount) {
+    throw Error('indicator_operator_incomplete_shards')
+  }
   const db = databaseForDataDomain(env, 'ops')
   const handedOff = await db.prepare(`SELECT canonical_run_id FROM pipeline_stage_runs
     WHERE business_date=? AND stage='screener_v2' AND cursor_key IS NOT NULL AND cursor_key<>''
@@ -197,10 +199,10 @@ export async function runIndicatorQueueRecoveryWatchdog(
   if (await env.KV.get(indicatorFinalizeDeferredKey(triggerTime, runId))) {
     return `skipped: indicator finalizer continuation deferred for ${triggerTime}; run_id=${runId}`
   }
-  const done = await env.KV.list({ prefix: `${prefix}:done:` })
-  const doneShards = new Set(done.keys
-    .map((key) => Number(key.name.slice(key.name.lastIndexOf(':') + 1)))
-    .filter((index) => Number.isInteger(index) && index >= 0 && index < shardCount))
+  // Same Ops D1 count as the finalizer (indicatorShardLedger), so a finalize_update queued here is one
+  // the finalizer can confirm; a shard missing there (and without a pre-ledger KV done marker to adopt) is
+  // re-run from its cursor and records itself.
+  const doneShards = new Set(await reconcileIndicatorShardsDone(env, triggerTime, runId, shardCount))
   // Every shard is done and this same run already handed off to screener_v2: the finalizer closed it.
   // A stuck shard, or a screener cursor from another run, still needs recovery.
   if (doneShards.size >= shardCount && await closeHandedOffIndicatorRun(env, triggerTime, runId, { sameRunOnly: true })) {

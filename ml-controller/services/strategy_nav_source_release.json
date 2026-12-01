@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "11fae31fce27b893028668d9fdc0a2df7e925abf",
+  "production_baseline_source": "1ff0f10ffb1872ecbda1fe59365c36e857a1fb8d",
   "production_baseline_receipt_checksum": "669abd8095444f4a56893ca7ceed9e5a41ab32f7a7f2da99625b83bcef1ad913",
-  "prior_approval_checksum": "eaf28e7a753d11f6fb604c3d4f5e728e996447de466d7c76c259744bc806e6bf",
-  "prior_configuration_checksum": "aa5c281520f58626dd7225b735f9889eafff3acaf9b645b8322a9f039301d9d1",
+  "prior_approval_checksum": "50fad78ae86065f4353465ca7b295aa497039d91313f82a24074118d99e14672",
+  "prior_configuration_checksum": "b0bb807c188b1e85422697fd74916ebdc18165c6de75ca8374bbbe435a5254fd",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "44e550a9506200f7e1628a07797ce6b1cd6ae0d9cc6acbacf6704b026b8176ae",
@@ -101,6 +101,6 @@
       "alpha_model_roster.py": "923ce168088291a372ba9d274d6f40f3ae1a2452e167915ccc933e537619e2bd"
     }
   },
-  "execution_owner_version": "native-paper-v1:de994b365b7843deeae23d90e6696112eb55b99fe587c3465467e9f6cdeb9eaf",
+  "execution_owner_version": "native-paper-v1:9d4960c05e73c2d77ac1772056f65b9d9b447de0cd63d7625c999d46420c3ddc",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
 }

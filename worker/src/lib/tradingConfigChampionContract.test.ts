@@ -1,9 +1,14 @@
 import assert from 'node:assert'
 import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 const champion = buildChampionTradingConfig(null)
 
-assert.deepEqual(validateTradingConfig(champion), [], 'default champion trading config must validate cleanly')
+// The swing exit stop and age are KV-only (no Worker default); everything else validates from defaults.
+assert.deepEqual(validateTradingConfig(champion),
+  ['exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner'],
+  'default champion trading config lacks only the KV-owned swing exit fields')
+assert.deepEqual(validateTradingConfig(withSwingExit(champion)), [], 'default champion trading config must validate cleanly')
 assert.equal(
   champion.alphaFramework.allocation.engine,
   'sparse_tangent_inverse_risk',
@@ -50,7 +55,7 @@ const restored = buildChampionTradingConfig({
   },
 })
 
-assert.deepEqual(validateTradingConfig(restored), [], 'restored champion config must fill missing nested defaults')
+assert.deepEqual(validateTradingConfig(withSwingExit(restored)), [], 'restored champion config must fill missing nested defaults')
 assert.equal(restored.alphaFramework.allocation.buySignalCount, 5)
 assert.equal(restored.alphaFramework.allocation.slateSize, 12)
 assert.equal(restored.alphaFramework.allocation.scoreRoundDecimals, 2)

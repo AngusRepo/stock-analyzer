@@ -355,6 +355,7 @@ export interface UpdateQueueMsg {
     | 'strategy_evidence_rebuild'
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
+    | 'active8_callback_settlement'
   premarketStage?: string
   newsStocks?: Array<{
     id: number
@@ -406,6 +407,21 @@ export interface UpdateQueueMsg {
   oofContinuationAttempt?: number
   active8SnapshotId?: string
   active8PipelineWaitAttempt?: number // defer NAV census until the same-day pipeline has published its allocation context
+  active8CallbackSettlement?: Active8CallbackSettlement // terminal Active-8 callback settlement handed to the queue
+}
+
+/** Terminal Active-8 job callback result, settled onto its exact scheduler ticket and snapshot-ready child. */
+export interface Active8CallbackSettlement {
+  task: 'active8-oof-daily' | 'active8-oof-weekly' | 'active8-oof-monthly'
+  status: 'success' | 'error' | 'skipped'
+  summary: string
+  businessDate?: string
+  callbackRunId?: string
+  schedulerTicketId?: string
+  schedulerRunId?: string
+  ticketError?: string // error text of the physical scheduler ticket
+  childError?: string // error text of the snapshot-ready logical child
+  verifiedNativeL4Closure: boolean
 }
 
 // MLQueueMsg removed in Phase 3 — ML batch predict now goes through Controller

@@ -2302,7 +2302,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     // The canonical levels in L2_formula.medium_risk_levels (default none) scale the kelly / risk_pct path;
     // backtest_engine reads the same field. The L4 sparse-weight path is not scaled.
     const mediumRiskDampen = mediumRiskScaleFor(marketRisk.risk_level, cfg.L2_formula)
-    const stopPct = paperSwingOwner ? .08 : Math.max(
+    // Swing: the sizing stop distance is the armed stop (trading:config.exit.swingHardStopPct), so the
+    // recorded stop_pct is the stop the position carries.
+    const swingRules = paperSwingOwner ? swingExitRules(cfg) : null
+    const stopPct = swingRules ? -swingRules.hardStopPct : Math.max(
       cfg.position.minStopPct,
       paperOr15Owner && executionStopLoss != null
         ? (executionEntryPrice - executionStopLoss) / executionEntryPrice
@@ -2694,7 +2697,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const twPriceBand = currentOhlc?.referencePrice
       ? resolveTwEquityPriceBand(currentOhlc.referencePrice)
       : null
-    const effectiveInitialStop = paperSwingOwner ? fillPrice*swingExitRules(cfg).hardStopMultiplier : or15PricePlan?.stop ?? normalizeTwEquityStopPrice(effectiveExitInputs.initialStop, twPriceBand)
+    const effectiveInitialStop = swingRules ? fillPrice*swingRules.hardStopMultiplier : or15PricePlan?.stop ?? normalizeTwEquityStopPrice(effectiveExitInputs.initialStop, twPriceBand)
     let effectiveTp1Price = normalizeTwEquityTargetPrice(effectiveExitInputs.tp1, twPriceBand)
     let effectiveTp2Price = normalizeTwEquityTargetPrice(effectiveExitInputs.tp2, twPriceBand)
     if (or15PricePlan) {
@@ -2793,8 +2796,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         `fill=${fillPrice};limit=${limitPrice};max_buy=${swingMaxBuyPrice};submit_until=${swingAuthorization?.submitUntilMs ?? 'missing'}`)
       continue
     }
-    const canonicalTradeLifecycleJson=paperSwingOwner ? writeSwingState(legacyLifecycleJson,{policy:SWING_POLICY_VERSION,
-      entryDate:today,entryPrice:fillPrice,entryOrLow:swingAuthorization!.orLow},swingExitRules(cfg)) : legacyLifecycleJson
+    const canonicalTradeLifecycleJson=swingRules ? writeSwingState(legacyLifecycleJson,{policy:SWING_POLICY_VERSION,
+      entryDate:today,entryPrice:fillPrice,entryOrLow:swingAuthorization!.orLow},swingRules) : legacyLifecycleJson
     let fillExit = readSwingFillExit(canonicalTradeLifecycleJson) ?? {
       initialStop: effectiveInitialStop, tp1: effectiveTp1Price, tp2: effectiveTp2Price,
       owner: canonicalTradeLifecycle.owners.exit, fallbackOwner: canonicalTradeLifecycle.owners.fallbackExit,

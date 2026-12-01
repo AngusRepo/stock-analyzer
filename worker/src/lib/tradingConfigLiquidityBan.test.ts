@@ -7,12 +7,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DEFAULT_TRADING_CONFIG, LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT, mergeAlphaFrameworkConfig, validateTradingConfig } from './tradingConfig'
+// #364 made the swing exit fields required in trading:config (no default).
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 const defaults = DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay
 assert.ok(!('liquidityPoolMedianRatio' in defaults))
 assert.equal(LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT, 1.0)
 assert.equal(defaults.liquidityLowVolume, 50_000)
-assert.deepEqual(validateTradingConfig(structuredClone(DEFAULT_TRADING_CONFIG)), [])
+assert.deepEqual(validateTradingConfig(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))), [])
 
 const controller = readFileSync(new URL('../../../ml-controller/services/alpha_framework.py', import.meta.url), 'utf8')
 assert.ok(controller.includes('"liquidity_pool_median_ratio": 1.0,'))
@@ -25,7 +27,7 @@ assert.equal(legacy.riskOverlay.liquidityLowVolume, 40_000)
 assert.ok(!('liquidity_low_volume' in legacy.riskOverlay) && !('liquidityPoolMedianRatio' in legacy.riskOverlay))
 
 const errors = (riskOverlay: Record<string, unknown>) => validateTradingConfig({
-  ...structuredClone(DEFAULT_TRADING_CONFIG),
+  ...withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG)),
   alphaFramework: mergeAlphaFrameworkConfig({ riskOverlay }),
 } as any).filter(e => e.includes('liquidity'))
 for (const bad of [0, -1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, '1', true, null])

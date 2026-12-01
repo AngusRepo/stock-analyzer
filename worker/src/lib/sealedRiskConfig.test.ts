@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildChampionTradingConfig,validateTradingConfig } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 test('existing default policy validates without enabling guessed calibration',()=>{
-  const cfg=buildChampionTradingConfig(null)
+  const cfg=withSwingExit(buildChampionTradingConfig(null))
   assert.deepEqual(validateTradingConfig(cfg),[])
   assert.equal(cfg.circuit.lossGuard,undefined)
   assert.equal(cfg.l4Distribution?.sealedExecution,undefined)

@@ -2542,28 +2542,21 @@ async function markShardComplete(
   const shardIndex = Number.isFinite(msg.shardIndex) ? Number(msg.shardIndex) : 0
   const shardCount = Number.isFinite(msg.shardCount) && Number(msg.shardCount) > 0 ? Number(msg.shardCount) : 1
   const runId = msg.runId || `${triggerTime}-single`
-  const donePrefix = `cron:indicator-queue:${triggerTime}:${runId}:done:`
-  const doneKey = `${donePrefix}${shardIndex}`
+  const { recordIndicatorShardDone } = await import('./indicatorShardLedger')
+  // Ops D1 is the count; the shard that completes the set finalizes, so no shard polls with finalize_update.
+  const { doneCount, finalizeOwner } = await recordIndicatorShardDone(env, triggerTime, runId, shardIndex, shardCount)
+  // Unread now; kept after the ledger row so a rollback to the KV.list readers still sees finished shards.
+  await env.KV.put(`cron:indicator-queue:${triggerTime}:${runId}:done:${shardIndex}`, '1', { expirationTtl: 7 * 86400 })
 
-  await env.KV.put(doneKey, '1', { expirationTtl: 7 * 86400 })
-  const done = await env.KV.list({ prefix: donePrefix })
-  const doneCount = new Set(done.keys.map((k) => k.name)).size
-
-  if (doneCount < shardCount) {
+  if (!finalizeOwner) {
+    // A full set here belongs to the owner shard, whose finalizer may already have logged its result.
+    if (doneCount >= shardCount) return
     await logSchedulerResult(env.KV, 'indicator-queue', {
       status: 'running',
       summary: `indicator queue shards ${doneCount}/${shardCount} complete for ${triggerTime}; run_id=${runId}`,
       duration_ms: 0,
       run_id: runId,
       run_date: triggerTime,
-    })
-    await env.UPDATE_QUEUE.send({
-      type: 'finalize_update',
-      cursor: 0,
-      triggerTime,
-      runId,
-      shardCount,
-      attempt: 1,
     })
     return
   }
@@ -2800,7 +2793,7 @@ async function finLabCanonicalCutoffTerminal(
  */
 async function logFinLabLateLaneFailureOnce(
   env: Bindings, twDate: string, kind: 'cutoff' | 'resend_failed', summary: string, runId: string,
-  source: 'late_lane' | 'transient' = 'late_lane',
+  source: 'late_lane' | 'transient' | 'rescue' = 'late_lane',
 ): Promise<void> {
   let dedupError: string | null = null
   try {
@@ -3407,9 +3400,12 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
       run_id: runId,
       run_date: twDate,
     })
-    if ((lateLane || transientFailure) && status === 'error') {
+    const resendKind = lateLane ? 'late lane'
+      : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'pending dispatch'
+    if (status === 'error') {
       // A definite resend failure leaves no callback to wait for: alert now instead of waiting for the cutoff.
-      const failed = `failed: FinLab watchdog ${lateLane ? 'late lane' : 'transient failure'} resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
+      // NEW-1030-21: every class, or the chain stays `triggered` while the next run sees a plain error.
+      const failed = `failed: FinLab watchdog ${resendKind} resend failed run_id=${runId} dispatch_attempt=${nextAttempt}; ${summary}`
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'error',
         summary: failed,
@@ -3423,12 +3419,13 @@ export async function runFinLabBackfillWatchdog(env: Bindings, runDate?: string)
         status: 'blocked', summary: `status=blocked blocked_by=finlab-v4-backfill executed=false; ${failed}`,
         duration_ms: 0, run_id: runId, run_date: twDate,
       })
-      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId, lateLane ? 'late_lane' : 'transient')
+      await logFinLabLateLaneFailureOnce(env, twDate, 'resend_failed', failed, runId,
+        lateLane ? 'late_lane' : transientFailure ? 'transient' : 'rescue')
       return summary
     }
     await logSchedulerResult(env.KV, 'evening-chain', {
       status: 'triggered',
-      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : retriablePartialFailure ? 'partial failure' : transientFailure ? 'transient failure' : 'pending dispatch'} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
+      summary: `FinLab watchdog retriggered ${lateLane ? 'late lane not ready' : resendKind} run_id=${runId} dispatch_attempt=${nextAttempt}; awaiting callback`,
       duration_ms: 0,
       run_id: runId,
       run_date: twDate,
@@ -3766,6 +3763,12 @@ export async function processUpdateBatch(
   if (msg.type === 'active8_oof_after_snapshot') {
     const { processActive8AfterDatasetSnapshot } = await import('./active8SnapshotReadyContinuation')
     await processActive8AfterDatasetSnapshot(msg, env)
+    return
+  }
+
+  if (msg.type === 'active8_callback_settlement') {
+    const { processActive8CallbackSettlement } = await import('./active8CallbackSettlement')
+    await processActive8CallbackSettlement(msg, env)
     return
   }
 
@@ -5244,9 +5247,8 @@ export async function processUpdateBatch(
     const continuationAttempt = Number.isFinite(msg.continuationAttempt)
       ? Number(msg.continuationAttempt)
       : 1
-    const donePrefix = `cron:indicator-queue:${triggerTime}:${runId}:done:`
-    const done = await env.KV.list({ prefix: donePrefix })
-    const doneCount = new Set(done.keys.map((k) => k.name)).size
+    const { readIndicatorShardsDone } = await import('./indicatorShardLedger')
+    const doneCount = (await readIndicatorShardsDone(env, triggerTime, runId, shardCount)).length
 
     if (doneCount >= shardCount) {
       await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt)

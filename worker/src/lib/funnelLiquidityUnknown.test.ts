@@ -212,7 +212,7 @@ test('compact receipt is small, rounded and degrades to unknown when malformed',
   assert.equal(expandL05LiquidityCapacityCompactReceipt([]), null)
 })
 
-test('capacity verdict survives the D1 persistence cap that truncates universe rows', () => {
+test('capacity verdict survives universe rows truncated by the pre-1b D1 persistence cap', () => {
   const symbols = Array.from({ length: 2600 }, (_, i) => String(1000 + i))
   const items = [
     ...symbols.map((symbol) => ({
@@ -230,7 +230,14 @@ test('capacity verdict survives the D1 persistence cap that truncates universe r
       evidence: { l05_liquidity_capacity: compactL05LiquidityCapacityReceipt(passingReceipt) } as Record<string, unknown>,
     })),
   ]
-  const persisted = selectScreenerFunnelItemsForPersistence(items)
+  // FUNNEL-BACKFILL-16191 (1b): new runs persist every universe row ...
+  const current = selectScreenerFunnelItemsForPersistence(items)
+  assert.equal(current.filter((item) => item.stage === 'universe').length, symbols.length)
+  // ... but historical runs written before 1b lost the universe rows past the 5000 cap
+  // (scoring was persisted first, universe got the remaining 5000 - 2600 slots).
+  const legacyUniverseSlots = 5000 - symbols.length
+  let universeSeen = 0
+  const persisted = current.filter((item) => item.stage !== 'universe' || universeSeen++ < legacyUniverseSlots)
   const persistedUniverse = new Set(persisted.filter((item) => item.stage === 'universe').map((item) => item.symbol))
   const capped = symbols.filter((symbol) => !persistedUniverse.has(symbol))
   assert(capped.length > 0, 'fixture must exercise universe truncation')

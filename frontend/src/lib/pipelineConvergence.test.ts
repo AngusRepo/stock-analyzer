@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildConvergenceSegments, downstreamSteps, dropReasonLabel, funnelSteps, ribbonHeight } from './pipelineConvergence'
+import { buildConvergenceSegments, downstreamSteps, dropReasonLabel, funnelSteps, l4AllocationBreakdown, ribbonHeight } from './pipelineConvergence'
 
 // 2026-11-27 prod run (screener-v2-1795822195-a0802d60) as served by view=pipeline after reason_counts.
 const layers1127 = () => [
@@ -18,9 +18,16 @@ test('layers come from the API; equal adjacent layers merge into one segment', (
   const { segments } = buildConvergenceSegments(steps)
   assert.deepEqual(skipped, [])
   // L1 入選＝L2 入列＝L3 評估＝L3 合格（594）：沒刷掉的層併進 L1 那段，刷掉數仍是 L1 的 251。
-  assert.deepEqual(segments.map((s) => s.names.join('・')), ['L0 母體', 'L0 通過', 'L1 入選 ML・L2 入列・L3 評估・L3 合格', '訊號 BUY'])
-  assert.deepEqual(segments.map((s) => s.count), [1958, 845, 594, 4])
-  assert.deepEqual(segments.map((s) => s.drop), [null, 1113, 251, 590])
+  // 舊交易訊號（daily_recommendations）L4 不使用，不在主線。
+  assert.deepEqual(segments.map((s) => s.names.join('・')), ['L0 母體', 'L0 通過', 'L1 入選 ML・L2 入列・L3 評估・L3 合格'])
+  assert.deepEqual(segments.map((s) => s.count), [1958, 845, 594])
+  assert.deepEqual(segments.map((s) => s.drop), [null, 1113, 251])
+})
+
+test('the legacy trading signal is a side note, never a step between L3 and L4', () => {
+  const { steps, signal } = funnelSteps(layers1127())
+  assert(!steps.some((s) => s.key === 'signal'))
+  assert.deepEqual(signal, { buy: 4, population: 594 })
 })
 
 test('every drop carries its reason split only when it adds up', () => {
@@ -39,37 +46,60 @@ test('unavailable layers are skipped and listed, never drawn as zero', () => {
   const layers = layers1127()
   Object.assign(layers[3], { availability: 'unavailable', passed: null, evaluated: null })
   Object.assign(layers[4], { availability: 'unavailable', passed: null })
-  const { steps, skipped } = funnelSteps(layers)
+  const { steps, skipped, signal } = funnelSteps(layers)
   assert.deepEqual(skipped, ['L3 正式 ML 證據', '交易訊號'])
+  assert.equal(signal, null)
   assert(!steps.some((s) => s.count === 0))
 })
 
-test('a layer whose population is not the previous segment is a dashed step with its own drop', () => {
+// 2026-11-30 prod：L3 合格 606＝final_selection＝L4 evaluated_candidate_count 606，配置 1 檔（既有持股）。
+const plan1130 = () => {
+  const targets: Record<string, { weight: number; current_weight: number }> = {}
+  const forbidden: string[] = []
+  targets['9925'] = { weight: 0.2, current_weight: 0.2 }; forbidden.push('9925')
+  targets['2072'] = { weight: 0, current_weight: 0.1 }; forbidden.push('2072')
+  for (let i = 0; i < 441; i += 1) { targets[`F${i}`] = { weight: 0, current_weight: 0 }; forbidden.push(`F${i}`) }
+  for (let i = 0; i < 163; i += 1) targets[`N${i}`] = { weight: 0, current_weight: 0 }
+  return { targets, forbidden_buys: forbidden }
+}
+
+test('L4 follows L3 qualified directly and explains the unallocated names from the plan', () => {
+  const layers = layers1127()
+  Object.assign(layers[1], { passed: 606, reason_counts: { no_strategy_hit: 239 } })
+  Object.assign(layers[2], { input_count: 606, passed: 606 })
+  Object.assign(layers[3], { input_count: 606, evaluated: 606, passed: 606 })
+  Object.assign(layers[4], { input_count: 606, passed: 1, reason_counts: { HOLD: 605 } })
+  const plan = plan1130()
+  const breakdown = l4AllocationBreakdown(plan)
+  assert.deepEqual(breakdown, { reasonCounts: { l4_held_not_kept: 1, l4_forbidden_buy: 441, l4_not_allocated: 163 }, kept: 1, added: 0 })
   const steps = [
-    ...funnelSteps(layers1127()).steps,
-    ...downstreamSteps({ l4Pool: 594, l4Selected: 6, batchCount: 4, batchReasonCounts: { already_held: 2, not_in_pending_batch: 0 } }),
+    ...funnelSteps(layers).steps,
+    ...downstreamSteps({ l4Pool: 606, l4Selected: 1, l4ReasonCounts: breakdown.reasonCounts, batchCount: 0, batchReasonCounts: { already_held: 1, not_in_pending_batch: 0 } }),
   ]
   const { segments } = buildConvergenceSegments(steps)
   const l4 = segments.find((s) => s.key === 'l4')!
-  assert.equal(l4.gap, true)
-  assert.equal(l4.drop, 588)
-  assert.match(l4.gapNote ?? '', /L4 完整候選池（594 檔）/)
+  assert.equal(l4.gap, false, 'L4 input is L3 qualified: continuous, not a population switch')
+  assert.equal(l4.drop, 605)
+  assert.deepEqual(l4.reasons?.map((r) => [r.label, r.count]), [['禁買清單', 441], ['未禁買，最佳化未配置', 163], ['既有持股，L4 未續配', 1]])
   const pending = segments.find((s) => s.key === 'pending')!
   assert.equal(pending.gap, false)
-  assert.equal(pending.drop, 2)
   assert.deepEqual(pending.reasons?.map((r) => r.label), ['已持有，不需新買'])
-  // L0 母體 → 訊號 BUY are continuous for this run (signal population = L1 seed = L3 evaluated).
-  assert.equal(segments.find((s) => s.key === 'signal')!.gap, false)
 })
 
-test('signal population differing from L3 qualified is flagged as a population switch', () => {
-  const layers = layers1127()
-  Object.assign(layers[3], { passed: 251, reason_counts: { low: 343 } })
-  const { segments } = buildConvergenceSegments(funnelSteps(layers).steps)
-  const signal = segments.find((s) => s.key === 'signal')!
-  assert.equal(signal.gap, true)
-  assert.equal(signal.drop, 590)
-  assert.match(signal.gapNote ?? '', /L1 seed/)
+test('a plan without forbidden_buys leaves the L4 reasons unknown instead of guessing', () => {
+  const { forbidden_buys: _drop, ...plan } = plan1130()
+  assert.equal(l4AllocationBreakdown(plan).reasonCounts, null)
+})
+
+test('an L4 pool that differs from L3 qualified is still flagged as a population switch', () => {
+  const { segments } = buildConvergenceSegments([
+    ...funnelSteps(layers1127()).steps,
+    ...downstreamSteps({ l4Pool: 596, l4Selected: 6, batchCount: null, batchReasonCounts: null }),
+  ])
+  const l4 = segments.find((s) => s.key === 'l4')!
+  assert.equal(l4.gap, true)
+  assert.equal(l4.drop, 590)
+  assert.match(l4.gapNote ?? '', /596 檔/)
 })
 
 test('reason codes are shown in Chinese, unknown codes stay visible', () => {

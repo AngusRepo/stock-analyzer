@@ -25,7 +25,7 @@ export type ConvergenceSegment = {
   drop: number | null
   /** null＝原因分布未知（後端沒給或對不上總數）；[]＝沒有刷掉。 */
   reasons: ConvergenceReason[] | null
-  /** 母體不是上一段的延續（例如訊號層用 L1 seed、L4 用完整候選池）。 */
+  /** 母體不是上一段的延續（例如明日待買用另一天的推薦批次）。 */
   gap: boolean
   gapNote: string | null
 }
@@ -57,6 +57,10 @@ export const DROP_REASON_LABELS: Record<string, string> = {
   HOLD: '觀望（HOLD）',
   SELL: '賣出（SELL）',
   OTHER: '未決／無訊號',
+  // L4 未配置（前端由 L4 計畫 targets／forbidden_buys 算）
+  l4_held_not_kept: '既有持股，L4 未續配',
+  l4_forbidden_buy: '禁買清單',
+  l4_not_allocated: '未禁買，最佳化未配置',
   // 明日待買（前端由 L4 目標與待買批次比對）
   already_held: '已持有，不需新買',
   not_in_pending_batch: '未列入待買批次',
@@ -79,10 +83,14 @@ function reasonList(counts: Record<string, number> | null | undefined): Converge
     .sort((a, b) => b.count - a.count || a.code.localeCompare(b.code))
 }
 
-/** 把 funnel_summary.layers 轉成步驟；不可用的層回傳在 skipped。 */
-export function funnelSteps(layers: FunnelLayerInput[]): { steps: Step[]; skipped: string[] } {
+/** 舊交易訊號（daily_recommendations）：L4 不使用，不畫在主線，只在圖下註記。 */
+export type SignalSideNote = { buy: number; population: number | null }
+
+/** 把 funnel_summary.layers 轉成步驟；不可用的層回傳在 skipped，交易訊號另外回傳。 */
+export function funnelSteps(layers: FunnelLayerInput[]): { steps: Step[]; skipped: string[]; signal: SignalSideNote | null } {
   const steps: Step[] = []
   const skipped: string[] = []
+  let signal: SignalSideNote | null = null
   for (const layer of layers) {
     const available = layer.availability === 'available'
     const input = finiteCount(layer.input_count)
@@ -109,13 +117,14 @@ export function funnelSteps(layers: FunnelLayerInput[]): { steps: Step[]; skippe
         break
       }
       case '交易訊號':
-        steps.push({ key: 'signal', name: '訊號 BUY', count: passed, input, reasonCounts: layer.reason_counts, population: 'L1 seed 名單的當日訊號' })
+        // L4 的母體是 L3 合格（final_selection），不是這份訊號；排進主線會在 L3→L4 之間造出假斷層。
+        signal = { buy: passed, population: input }
         break
       default:
         steps.push({ key: `layer-${layer.layer}`, name: layer.label ? `${layer.layer} ${layer.label}` : layer.layer, count: passed, input, reasonCounts: layer.reason_counts })
     }
   }
-  return { steps, skipped }
+  return { steps, skipped, signal }
 }
 
 /**
@@ -161,16 +170,44 @@ export function buildConvergenceSegments(steps: Step[]): { segments: Convergence
   return { segments, skipped }
 }
 
-/** L4 配置與明日待買兩步（資料來自 L4 計畫與待買批次，不在 pipeline view 內）。 */
+type L4PlanLike = {
+  targets: Record<string, { weight: number; current_weight: number }>
+  forbidden_buys?: string[] | null
+}
+
+export const L4_SELECTED_MIN_WEIGHT = 1e-7
+
+/**
+ * L4 候選池（plan.targets）中沒配置的檔、各自原因，以及配置裡有幾檔是維持既有持股。
+ * 既有持股也在 forbidden_buys（不能再加碼），所以先判「既有持股未續配」再判禁買。
+ * Ê 與決策成本的比較要後端給門檻，前端不寫死，先歸在「未禁買，最佳化未配置」。
+ */
+export function l4AllocationBreakdown(plan: L4PlanLike): { reasonCounts: Record<string, number> | null; kept: number; added: number } {
+  const forbidden = Array.isArray(plan.forbidden_buys) ? new Set(plan.forbidden_buys) : null
+  const counts = { l4_held_not_kept: 0, l4_forbidden_buy: 0, l4_not_allocated: 0 }
+  let kept = 0, added = 0
+  for (const [symbol, target] of Object.entries(plan.targets)) {
+    const held = target.current_weight > 0
+    if (target.weight > L4_SELECTED_MIN_WEIGHT) { if (held) kept += 1; else added += 1; continue }
+    if (held) counts.l4_held_not_kept += 1
+    else if (forbidden?.has(symbol)) counts.l4_forbidden_buy += 1
+    else counts.l4_not_allocated += 1
+  }
+  // 計畫沒帶 forbidden_buys（舊版）就分不出禁買：原因未知，不畫局部分布。
+  return { reasonCounts: forbidden ? counts : null, kept, added }
+}
+
+/** L4 配置與明日待買兩步（資料來自 L4 計畫與待買批次，不在 pipeline view 內）。L4 的母體是 L3 合格。 */
 export function downstreamSteps(input: {
   l4Pool: number | null
   l4Selected: number | null
+  l4ReasonCounts?: Record<string, number> | null
   batchCount: number | null
   batchReasonCounts: Record<string, number> | null
   batchPopulation?: string
 }): Step[] {
   return [
-    { key: 'l4', name: 'L4 配置', count: input.l4Selected, input: input.l4Pool, population: 'L4 完整候選池', reasonCounts: null },
+    { key: 'l4', name: 'L4 配置', count: input.l4Selected, input: input.l4Pool, population: 'L4 候選池（與 L3 合格數不同）', reasonCounts: input.l4ReasonCounts ?? null },
     { key: 'pending', name: '明日待買', count: input.batchCount, input: input.l4Selected, reasonCounts: input.batchReasonCounts, population: input.batchPopulation },
   ]
 }

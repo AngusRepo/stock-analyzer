@@ -241,6 +241,8 @@ export type PipelineDecisionMaturityPacket = {
     prediction_coverage?: { available: number; candidate_count: number; unavailable: Record<string, string[]> };
     targets: Record<string, { weight: number; expected_return_gross: number | null; current_weight: number; locked: boolean; distribution?: {p_loss?:number;gain?:number;loss?:number;mean_policy?:string}|null }>;
     proof: { evaluated_candidate_count: number; absolute_objective_gap: number };
+    /** 不可新買的檔（風控 veto＋既有持股不加碼）；舊計畫可能沒有。 */
+    forbidden_buys?: string[];
     constraints: { max_positions: number | null; exposure_cap: number };
     opb: { status: string; arm_id: string; samples?: number };
   } | null }

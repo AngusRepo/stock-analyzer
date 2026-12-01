@@ -403,8 +403,8 @@ function WeeklyIcChart({ values }: { values: Array<number | null> }) {
         const barHeight = Math.abs(value) / max * (height / 2 - 6)
         return <rect key={index} x={x} y={value >= 0 ? height / 2 - barHeight : height / 2} width={slot - 3} height={barHeight} fill={value >= 0 ? 'var(--ok)' : 'var(--fail)'} />
       })}
-      <text x={width - 2} y="10" fontSize="11" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
-      <text x={width - 2} y={height - 2} fontSize="11" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
+      <text x={width - 2} y="10" fontSize="12" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
+      <text x={width - 2} y={height - 2} fontSize="12" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
     </svg>
   )
 }
@@ -471,7 +471,7 @@ function ModelDetail({ record, healthBlockers, overlays, evidencePending }: {
           <span className="chip"><Shape tone={record.cpcv.tone} />{record.cpcv.label}</span>
         </div>
       ) : <div style={{ marginTop: 2 }}><FoldDots cpcv={record.cpcv} /></div>}
-      <div className="dim" style={{ fontSize: 11, marginTop: 3 }}>selection risk：由 V5 ensemble 的組合驗證（rank IC／spread LCB90）把關，單一模型不重複填 PBO。</div>
+      <div className="dim" style={{ fontSize: '0.75rem', marginTop: 3 }}>selection risk：由 V5 ensemble 的組合驗證（rank IC／spread LCB90）把關，單一模型不重複填 PBO。</div>
 
       <div className="vgroup">阻擋項</div>
       {evidencePending && !blockers.length ? <span className="dim">…</span> : blockers.length ? (
@@ -625,7 +625,7 @@ export default function ModelPoolNewFlowWorkbench({
         <div className="mp-kpi">最近 retrain <b>{evidencePending ? '…' : shortDate(retrainDates[retrainDates.length - 1])}</b>{evidencePending ? '' : ` · ${notBetter} 個沒比正式好`}</div>
         <div className="mp-kpi"><Shape tone={approvals ? 'warn' : 'ok'} />待核准 <b>{evidencePending ? '…' : approvals}</b></div>
         <div className="mp-kpi"><Shape tone={blockedCount ? 'fail' : 'ok'} />阻擋 <b>{evidencePending ? '…' : blockedCount}</b></div>
-        <div className="mp-kpi">資格 <b style={{ fontSize: 12 }}>{qualification.ranking} · {qualification.calibration} · {qualification.direction}</b></div>
+        <div className="mp-kpi">資格 <b style={{ fontSize: '0.8125rem' }}>{qualification.ranking} · {qualification.calibration} · {qualification.direction}</b></div>
       </div>
       <div className="mp-meta">
         <span>正式成員 <b>{bundle?.selected_models?.join(' · ') || '—'}</b></span>
@@ -716,7 +716,7 @@ export default function ModelPoolNewFlowWorkbench({
                   onKeyDown={onActivate(() => selectModel(record.id))}
                 >
                   <div className="st" style={{ flexWrap: 'wrap', gap: '4px 10px' }}>
-                    <b style={{ fontSize: 13 }}>{record.id}</b><span className="dim">{modelFamilyLabel(record.family)}</span>
+                    <b style={{ fontSize: '0.875rem' }}>{record.id}</b><span className="dim">{modelFamilyLabel(record.family)}</span>
                     <Status value={roleView(record.membership)} /><Status value={record.service} />
                   </div>
                   <div style={{ marginTop: 6 }}><WeeklyHeat values={record.weekly} id={record.id} /></div>

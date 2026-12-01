@@ -29,6 +29,9 @@ export const P7_POINTER_PREFIX = 'r33-roster:'
 export const P7_CACHE_KEY = 'risk:p7:cohorts:v1'
 const P7_CACHE_TTL_SECONDS = 3 * 86400
 const MAX_SKIP_NOTES = 10
+// verify writes in batches with second-resolution timestamps: a verification younger than this may still be landing,
+// so its evaluation is computed but not cached (cache mechanics only, not a trading parameter).
+const P7_CACHE_SETTLE_MS = 15 * 60_000
 
 /** Verified R33 pool cohorts, newest first. Pinned to the model index with a verified_at lower bound:
  * the range covers lookbackCalendarDays of verified ensemble rows, never other models. */
@@ -52,14 +55,15 @@ SELECT date, MAX(end_date) AS end_date, COUNT(*) AS pool_n, SUM(eh>cost) AS pick
 FROM e WHERE n=1 AND role='pool' AND eh IS NOT NULL AND cost>0
 GROUP BY date ORDER BY date DESC LIMIT 100`
 
-/** All R33 pool rows of one prediction date, verified or not (coverage denominator). */
+/** All scored R33 pool rows of one prediction date, verified or not (coverage denominator; unscored rows are not coverage gaps). */
 export const P7_POOL_COVERAGE_SQL = `
 WITH e AS (
   SELECT json_extract(forecast_data,'$.ensemble_v2.r33.role') AS role,
+    json_extract(forecast_data,'$.ensemble_v2.forecast_return_5bar') AS eh,
     ROW_NUMBER() OVER(PARTITION BY stock_id ORDER BY generated_at DESC,id DESC) AS n
   FROM predictions INDEXED BY idx_pred_date_model_stock
   WHERE prediction_date=? AND model_name='ensemble' AND datetime(generated_at)<=datetime(?)${R33_FAMILY}
-) SELECT COUNT(*) AS total FROM e WHERE n=1 AND role='pool'`
+) SELECT COUNT(*) AS total FROM e WHERE n=1 AND role='pool' AND eh IS NOT NULL`
 
 /** Covering-index seek of the newest ensemble verification (1 row): the cache key and the staleness clock. */
 export const P7_VERIFIED_PROBE_SQL =
@@ -167,7 +171,7 @@ export async function checkP7Streak(
       const lastVerified = live ? newest : (await db.prepare(P7_VERIFIED_AS_OF_SQL)
         .bind(new Date(nowMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10), nowIso).first<{ verified_at: string | null }>())?.verified_at ?? null
       evaluation = await evaluateP7(db, kv, policy, nowIso, today, lastVerified)
-      if (live && kv) {
+      if (live && kv && (newest == null || nowMs - utcMs(newest) >= P7_CACHE_SETTLE_MS)) {
         try { await kv.put(P7_CACHE_KEY, JSON.stringify({ key, evaluation }), { expirationTtl: P7_CACHE_TTL_SECONDS }) }
         catch (error) { console.warn('[CircuitBreaker] Layer7 cache write failed:', error) }
       }

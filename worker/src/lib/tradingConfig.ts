@@ -910,6 +910,8 @@ export function resolveP7CohortPolicy(circuit: { layer7?: unknown }): { policy: 
   const errors: string[] = []
   if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) errors.push('circuit.layer7 must be an object')
   const policy = { ...P7_COHORT_POLICY_DEFAULTS, ...(errors.length ? {} : raw as Partial<P7CohortPolicy>) }
+  for (const key of errors.length || raw === undefined ? [] : Object.keys(raw as object))
+    if (!(key in P7_COHORT_POLICY_DEFAULTS)) errors.push(`circuit.layer7.${key} is not a P7 policy field`)
   const int = (key: keyof P7CohortPolicy, lo: number, hi: number) => {
     if (!Number.isInteger(policy[key]) || policy[key] < lo || policy[key] > hi) errors.push(`circuit.layer7.${key} must be an integer ${lo}-${hi}`)
   }

@@ -51,6 +51,7 @@ test('the code defaults are the plan §8 values with Wei 12/1 Q1 minPicksPerCoho
     [{ maxEvidenceAgeSessions: 1 }, 'maxEvidenceAgeSessions'], [{ lookbackCalendarDays: 200 }, 'lookbackCalendarDays']] as const)
     assert.ok(validateTradingConfig(buildChampionTradingConfig({ circuit: { layer7 } } as any)).some(e => e.includes(`circuit.layer7.${field}`)), field)
   assert.ok(validateTradingConfig(buildChampionTradingConfig({ circuit: { layer7ScaleRatio: 1.5 } } as any)).some(e => e.includes('layer7ScaleRatio')))
+  assert.ok(validateTradingConfig(buildChampionTradingConfig({ circuit: { layer7: { minPick: 1 } } } as any)).some(e => e.includes('circuit.layer7.minPick is not')))
 })
 
 test('fewer than five cohorts: neutral pass with the insufficient note', async () => {
@@ -101,6 +102,9 @@ test('a cohort below minPicks, minPool or the verified coverage is skipped and t
     seedP7Cohort(f.sqls.learning, { date: d2, end: e2, excess: -.01, unverified: 30, verifiedAt: '2026-09-05 06:21:00' }) // 120/150 = 0.8
     seedP7Cohort(f.sqls.learning, { date: d1, end: e1, excess: -.01, picks: 3, unverified: 10, verifiedAt: '2026-09-05 06:21:00' }) // 120/130 ≥ 0.9
     seedP7Cohort(f.sqls.learning, { date: d0, end: e0, excess: -.01, verifiedAt: '2026-09-05 06:21:00' })
+    // Unscored pool rows (Ê null) of a passing cohort are not coverage gaps.
+    for (let i = 0; i < 40; i++) f.sqls.learning.prepare(`INSERT INTO predictions(stock_id,model_name,prediction_date,generated_at,verification_label_schema_version,
+      verification_label_end_date,verification_label_known_date,forecast_data) VALUES(?,'ensemble',?,?,?,?,?,?)`).run(900 + i, d0, `${d0} 07:00:00`, P7_LABEL, e0, e0, r33Forecast({ eh: null }))
     const r = await p7(f)
     neutral(r)
     assert.deepEqual(r.evidenceNotes, [
@@ -220,6 +224,18 @@ test('manifest registers circuit.layer7.* with the code defaults, never in an Op
   assert.equal(fields['circuit.layer7ScaleRatio'].default, DEFAULT_TRADING_CONFIG.circuit.layer7ScaleRatio)
   const l2 = readFileSync(new URL('../../../ml-controller/optuna_scripts/optuna_l2_sensitivity.py', import.meta.url), 'utf8')
   assert.doesNotMatch(l2, /layer7/)
+})
+
+test('a verification younger than the settle window is evaluated but not cached', async () => {
+  const f = fixture()
+  try {
+    weeks(f, [-.01, -.01, -.01, -.01, -.01], { verifiedAt: '2026-09-13 23:55:00' }) // 5 minutes before 09-14 08:00 Taipei
+    assert.ok(Math.abs((await p7(f)).maxPositionPct - .024) < 1e-12)
+    assert.equal(f.kvs.has(P7_CACHE_KEY), false)
+    f.ports.nowMs += 20 * 60_000
+    await p7(f)
+    assert.equal(f.kvs.has(P7_CACHE_KEY), true)
+  } finally { f.close() }
 })
 
 test('P7 reads neither model_accuracy nor ml:adaptive_params', async () => {

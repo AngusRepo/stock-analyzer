@@ -43,7 +43,7 @@ const between = (text: string, start: string, end: string) => {
 }
 
 test('every Worker forecast_data reader is classified', () => {
-  const files = execFileSync('git', ['grep', '-l', '-w', 'forecast_data', '--', 'src', ':!*.test.ts', ':!src/lib/predictionsRunContract.ts'], { encoding: 'utf8' })
+  const files = execFileSync('git', ['grep', '-l', '-w', 'forecast_data', '--', 'src', ':!*.test.ts', ':!*.testSupport.ts', ':!src/lib/predictionsRunContract.ts'], { encoding: 'utf8' })
     .split('\n').filter(Boolean).sort()
   assert.deepEqual(files, Object.keys(READERS).sort())
 })

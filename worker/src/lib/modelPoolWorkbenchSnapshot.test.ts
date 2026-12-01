@@ -19,6 +19,7 @@ class FakeKv {
     return type === 'json' ? JSON.parse(raw) : raw
   }
   async put(key: string, value: string) { this.puts.push(key); this.store.set(key, value) }
+  async delete(key: string) { this.store.delete(key) }
 }
 
 const payload = (tag: string) => ({
@@ -57,22 +58,65 @@ test('first read observes the controller once and stores snapshot plus latest po
   assert.equal(cached.meta.stale, true, 'older than fresh_seconds is served but marked stale')
 })
 
-test('fresh asks the controller and moves the latest pointer; old ids stay readable until they expire', async () => {
+test('fresh moves the latest pointer and deletes the snapshot it replaces from KV', async () => {
   const kv = new FakeKv()
   const first = await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { nowMs: now })
   const second = await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('two'), { mode: 'fresh', nowMs: now })
   assert.equal(second.meta.cache, 'refresh')
   assert.notEqual(second.meta.id, first.meta.id)
   assert.equal(JSON.parse(kv.store.get(MODEL_POOL_WORKBENCH_LATEST_KEY)!).id, second.meta.id)
+  assert.equal(kv.store.has(modelPoolWorkbenchSnapshotKey(first.meta.id)), false, 'replaced snapshot does not linger 7 days')
+  assert.equal(kv.store.has(modelPoolWorkbenchSnapshotKey(second.meta.id)), true)
+  // This isolate still answers the old id from memory; another isolate gets a miss (route: 409, page re-reads summary).
   const old = await loadModelPoolWorkbenchSnapshotById(kv as any, first.meta.id, now)
   assert.equal((old!.payload.lineage as any).tag, 'one')
+  resetModelPoolWorkbenchSnapshotMemory()
+  assert.equal(await loadModelPoolWorkbenchSnapshotById(kv as any, first.meta.id, now), null)
+})
+
+test('a superseded snapshot is kept when another observer has pointed latest back at it', async () => {
+  const kv = new FakeKv()
+  const first = await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { nowMs: now })
+  // Simulate a peer re-publishing the first content right after this observer read the pointer.
+  const realGet = kv.get.bind(kv)
+  let pointerReads = 0
+  kv.get = async (key: string, type?: 'json') => {
+    if (key === MODEL_POOL_WORKBENCH_LATEST_KEY && ++pointerReads === 2) {
+      kv.store.set(MODEL_POOL_WORKBENCH_LATEST_KEY, JSON.stringify({ ...JSON.parse(kv.store.get(MODEL_POOL_WORKBENCH_LATEST_KEY)!), id: first.meta.id }))
+    }
+    return realGet(key, type)
+  }
+  await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('two'), { mode: 'fresh', nowMs: now })
+  assert.equal(JSON.parse(kv.store.get(MODEL_POOL_WORKBENCH_LATEST_KEY)!).id, first.meta.id)
+  assert.equal(kv.store.has(modelPoolWorkbenchSnapshotKey(first.meta.id)), true, 'the snapshot latest names is never deleted')
+})
+
+test('re-observing identical content keeps its own snapshot', async () => {
+  const kv = new FakeKv()
+  const first = await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { nowMs: now })
+  const again = await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { mode: 'fresh', nowMs: now })
+  assert.equal(again.meta.id, first.meta.id)
+  assert.equal(kv.store.has(modelPoolWorkbenchSnapshotKey(first.meta.id)), true)
+})
+
+test('an overnight snapshot (older than fresh, inside retention) is served stale without waiting on the controller', async () => {
+  const kv = new FakeKv()
+  await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { nowMs: now })
+  resetModelPoolWorkbenchSnapshotMemory()
+  clock += 16 * 3600 * 1000
+  let calls = 0
+  const loaded = await loadModelPoolWorkbenchSnapshot(kv as any, async () => { calls += 1; return payload('two') }, { nowMs: now })
+  assert.equal(calls, 0)
+  assert.equal(loaded.meta.cache, 'kv')
+  assert.equal(loaded.meta.stale, true, 'the page revalidates it in the background')
+  assert.equal((loaded.payload.lineage as any).tag, 'one')
 })
 
 test('snapshot older than the retention window is not served', async () => {
   const kv = new FakeKv()
   await loadModelPoolWorkbenchSnapshot(kv as any, async () => payload('one'), { nowMs: now })
   resetModelPoolWorkbenchSnapshotMemory()
-  clock += 7 * 3600 * 1000
+  clock += 8 * 24 * 3600 * 1000
   let calls = 0
   const loaded = await loadModelPoolWorkbenchSnapshot(kv as any, async () => { calls += 1; return payload('two') }, { nowMs: now })
   assert.equal(calls, 1)

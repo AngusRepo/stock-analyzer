@@ -43,6 +43,78 @@ def verify_paper_runtime(payload: dict[str, Any]) -> None:
         raise ValueError('candidate_paper_runtime_unverified')
 
 
+# CD-PAPER-TRANSIENT-1130 (11/29 46282694257): the live view answered 200 + FAIL
+# canonical_serving_authority_unverified once at before-traffic and PASSed when re-read. That reason is the
+# router's exception fallback: it can be a transient read failure, or a persistent state change raised as an
+# exception (active8_nav_*_changed and the like) rather than reported as drift. Either way it is re-read with
+# backoff, as are a 429/5xx and a transport error; a persistent one fails every read and still stops. A drift,
+# INSUFFICIENT or any other answer is returned at once, and the caller's checks run on the last answer unchanged.
+PAPER_READ_ATTEMPTS = 3
+PAPER_READ_BACKOFF_S = (10.0, 30.0)
+PAPER_UNREAD_REASON = 'canonical_serving_authority_unverified'
+PAPER_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def paper_read_transient(result: dict[str, Any], *, retry_unread: bool = True) -> bool:
+    body = result.get('body')
+    if result.get('http_status') in PAPER_RETRY_STATUS:
+        return True
+    return (retry_unread and result.get('http_status') == 200 and isinstance(body, dict)
+            and body.get('status') == 'FAIL' and body.get('reason') == PAPER_UNREAD_REASON
+            and not body.get('drift_fields'))
+
+
+def paper_attempt_record(attempt: int, result: dict[str, Any] | None = None, error: BaseException | None = None) -> dict:
+    """What a receipt keeps of one read: status, verdict, reason and the router's error class/code."""
+    if error is not None:
+        return {'attempt': attempt, 'error_type': type(error).__name__}
+    body = result.get('body')
+    if not isinstance(body, dict):
+        return {'attempt': attempt, 'http_status': result.get('http_status'), 'body_type': type(body).__name__}
+    return {'attempt': attempt, 'http_status': result.get('http_status'),
+            **{key: body.get(key) for key in ('status', 'reason', 'error_type', 'error_code', 'missing_components')},
+            'drift_fields': [row.get('field') if isinstance(row, dict) else row for row in body.get('drift_fields') or []]}
+
+
+PAPER_VERDICT_KEYS = ('schema_version', 'adoption_basis', 'promotion_authority', 'real_order_writes')
+
+
+def paper_final_summary(result: dict[str, Any], attempts: list) -> dict:
+    """The answer the checks actually ran on (not an earlier retried read), compact for a receipt error.
+    attempt = how many reads it took: the non-PASS reads recorded, plus the final one when it was a PASS."""
+    body = result.get('body')
+    passed = result.get('http_status') == 200 and isinstance(body, dict) and body.get('status') == 'PASS'
+    summary = paper_attempt_record(len(attempts) + passed, result)
+    if isinstance(body, dict):
+        summary.update({key: body.get(key) for key in PAPER_VERDICT_KEYS})
+    return {key: value for key, value in summary.items() if value not in (None, [])}
+
+
+def read_paper_runtime(fetch, *, retry_unread: bool = True, sleep=time.sleep, attempts: list | None = None) -> dict:
+    """fetch() -> {'http_status', 'body'}. Returns the PASS or the last answer; re-raises the last transport
+    error. Every non-PASS answer is appended to attempts so a stop can be traced to its cause."""
+    import httpx
+    for attempt in range(PAPER_READ_ATTEMPTS):
+        last = attempt == PAPER_READ_ATTEMPTS - 1
+        try:
+            result = fetch()
+        except httpx.TransportError as error:
+            if attempts is not None:
+                attempts.append(paper_attempt_record(attempt + 1, error=error))
+            if last:
+                raise
+        else:
+            body = result.get('body')
+            if result.get('http_status') == 200 and isinstance(body, dict) and body.get('status') == 'PASS':
+                return result
+            if attempts is not None:
+                attempts.append(paper_attempt_record(attempt + 1, result))
+            if last or not paper_read_transient(result, retry_unread=retry_unread):
+                return result
+        sleep(PAPER_READ_BACKOFF_S[attempt])
+    raise AssertionError('unreachable')
+
+
 def verify_modal_runtime(payload: dict[str, Any], source_sha: str) -> dict:
     import sys
     from pathlib import Path

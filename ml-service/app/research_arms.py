@@ -84,12 +84,32 @@ _ARMS = (
     ResearchArm("iTransformer_ROBUST", "iTransformer", "C28-11 T3/HL3-2",
                 "neuralforecast scaler_type=robust instead of identity (loss off the price level)",
                 payload_config={"scaler_type": "robust"}),
+    # Data side (app.research_data_arms). NEW-52 / NEW-70 / NEW-75 are already in the champion prep and
+    # NEW-46 has no missing advance_ratio day in the R33 training window, so none of them is an arm.
+    ResearchArm("LightGBM_NOETF", "LightGBM", "C28-11 T1/NEW-53",
+                "ETF rows (codes starting 00) excluded from train and test",
+                data_transform="exclude_etf", owner="data"),
+    ResearchArm("LightGBM_SUSPLABEL", "LightGBM", "C28-11 T1/NEW-54",
+                "decision-day suspension excluded; a suspension inside the holding window takes the first "
+                "tradable price after resumption (rows the formal prep drops come back)",
+                data_transform="suspension_label", owner="data"),
+    ResearchArm("LightGBM_ADJTECH", "LightGBM", "C28-11 T4/NEW-73",
+                "scale-free technical columns rebuilt from adjusted OHLC",
+                data_transform="adjusted_technicals", owner="data"),
 )
 RESEARCH_ARMS: dict[str, ResearchArm] = {arm.alias: arm for arm in _ARMS}
 
 # Data-side transforms: name -> callable. Signature is owned by the data side; the fold trainer
 # calls it right after the prep is loaded (see module docstring).
 DATA_TRANSFORMS: dict[str, Callable[..., Any]] = {}
+
+
+def _register_data_transforms() -> None:
+    from .research_data_arms import TRANSFORMS
+    DATA_TRANSFORMS.update(TRANSFORMS)
+
+
+_register_data_transforms()
 
 
 def validate_registry(arms: dict[str, ResearchArm] | None = None) -> dict[str, ResearchArm]:

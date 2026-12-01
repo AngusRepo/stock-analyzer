@@ -174,10 +174,9 @@ export async function updateResearchExperimentStatus(
 
 export async function listResearchExperiments(kv: KVNamespace, limit = 50): Promise<ResearchExperimentRecord[]> {
   const listed = await kv.list({ prefix: RESEARCH_EXPERIMENT_PREFIX, limit: Math.max(1, Math.min(limit, 100)) })
-  const records: ResearchExperimentRecord[] = []
-  for (const key of listed.keys) {
-    const record = await kv.get(key.name, 'json') as ResearchExperimentRecord | null
-    if (record?.version === RESEARCH_REGISTRY_VERSION) records.push(record)
-  }
+  const fetched = await Promise.all(
+    listed.keys.map((key) => kv.get(key.name, 'json') as Promise<ResearchExperimentRecord | null>),
+  )
+  const records = fetched.filter((record): record is ResearchExperimentRecord => record?.version === RESEARCH_REGISTRY_VERSION)
   return records.sort((a, b) => b.updated_at.localeCompare(a.updated_at))
 }

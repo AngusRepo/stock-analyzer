@@ -12,15 +12,13 @@ import {
 } from '@/lib/api'
 import { activePaperTrajectorySymbols } from '@/lib/paperPayload'
 import { buildFactorTrajectoryTimeline, factorTrajectoryPlaybackInterval } from '@/lib/pitFactorTrajectoryPlayback'
-import { useNarrow } from '@/lib/useNarrow'
 
 const WIDTH = 1040
 const HEIGHT = 560
-// 交易室個股版只有幾個點：高度約減半，象限名寫在圖內角落（首頁族群版不變）。
-const STOCK_HEIGHT = 320
+// 交易室個股版放在右側窄欄（約 1/3 寬）：用較窄的座標系，字才不會被縮到看不清；象限名寫在圖內角落（首頁族群版不變）。
+const STOCK_WIDTH = 560
+const STOCK_HEIGHT = 440
 const PAD = { left: 68, right: 34, top: 28, bottom: 46 }
-const PLOT_WIDTH = WIDTH - PAD.left - PAD.right
-const PLOT_MID_X = PAD.left + PLOT_WIDTH / 2
 const COLORS = ['#67e8f9', '#fbbf24', '#c084fc', '#a78bfa', '#94a3b8', '#60a5fa', '#f97316', '#e879f9', '#fde68a', '#d8b4fe', '#22d3ee', '#c4b5fd']
 const WINDOW_OPTIONS = [3, 5, 10, 20, 60] as const
 const MAX_DEFAULT_LABELS = 12
@@ -37,15 +35,15 @@ function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ')
 }
 
-function coordinate(point: FactorTrajectoryPoint, height = HEIGHT) {
-  const x = PAD.left + (Math.max(0, Math.min(100, Number(point.x))) / 100) * PLOT_WIDTH
+function coordinate(point: FactorTrajectoryPoint, height = HEIGHT, width = WIDTH) {
+  const x = PAD.left + (Math.max(0, Math.min(100, Number(point.x))) / 100) * (width - PAD.left - PAD.right)
   const yValue = Math.max(0, Math.min(100, Number(point.y)))
   const y = height - PAD.bottom - (yValue / 100) * (height - PAD.top - PAD.bottom)
   return { x, y }
 }
 
-function smoothPath(points: FactorTrajectoryPoint[], height = HEIGHT): string {
-  const nodes = points.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y)).map((point) => coordinate(point, height))
+function smoothPath(points: FactorTrajectoryPoint[], height = HEIGHT, width = WIDTH): string {
+  const nodes = points.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y)).map((point) => coordinate(point, height, width))
   if (!nodes.length) return ''
   if (nodes.length === 1) return `M ${nodes[0].x} ${nodes[0].y}`
   let path = `M ${nodes[0].x} ${nodes[0].y}`
@@ -137,17 +135,18 @@ function sameCoordinate(left: FactorTrajectoryPoint, right: FactorTrajectoryPoin
     && Math.abs(Number(left.y) - Number(right.y)) < 0.001
 }
 
-function defaultLabeledSeriesKeys(series: FactorTrajectorySeries[], currentDate: string | null, plotHeight = HEIGHT) {
+function defaultLabeledSeriesKeys(series: FactorTrajectorySeries[], currentDate: string | null, plotHeight = HEIGHT, plotWidth = WIDTH) {
+  const midX = PAD.left + (plotWidth - PAD.left - PAD.right) / 2
   const candidates = series
     .map((item) => {
       const revealed = revealedTrajectoryPoints(item.points, currentDate)
       const current = revealed[revealed.length - 1]
       const salience = current == null ? -1 : Math.hypot(Number(current.x) - 50, Number(current.y) - 50)
       if (!current) return null
-      const position = coordinate(current, plotHeight)
+      const position = coordinate(current, plotHeight, plotWidth)
       const width = Math.max(42, [...item.label].length * 12.5)
       const height = 18
-      const left = position.x > PLOT_MID_X ? position.x - 10 - width : position.x + 10
+      const left = position.x > midX ? position.x - 10 - width : position.x + 10
       const top = position.y < PAD.top + 34 ? position.y + 7 : position.y - 26
       return { key: item.key, salience, box: { left, right: left + width, top, bottom: top + height } }
     })
@@ -193,12 +192,13 @@ function TrajectoryChart({
   const timelineKey = timeline.join('|')
   const lastPlaybackIndex = Math.max(0, timeline.length - 1)
   const currentDate = timeline[Math.min(Math.floor(playbackPosition), lastPlaybackIndex)] ?? null
-  // 手機上圖被寬度限制，縮高只會更扁，維持原高度。
-  const narrow = useNarrow()
-  const H = scope === 'stock' && !narrow ? STOCK_HEIGHT : HEIGHT
+  const W = scope === 'stock' ? STOCK_WIDTH : WIDTH
+  const H = scope === 'stock' ? STOCK_HEIGHT : HEIGHT
+  const PLOT_WIDTH = W - PAD.left - PAD.right
+  const PLOT_MID_X = PAD.left + PLOT_WIDTH / 2
   const PH = H - PAD.top - PAD.bottom
   const MIDY = PAD.top + PH / 2
-  const labeledSeriesKeys = defaultLabeledSeriesKeys(visible, currentDate, H)
+  const labeledSeriesKeys = defaultLabeledSeriesKeys(visible, currentDate, H, W)
 
   useEffect(() => {
     if (focusKey && !series.some((item) => item.key === focusKey)) setFocusKey(null)
@@ -326,7 +326,7 @@ function TrajectoryChart({
           <span style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }} className="tracking-[0.18em]">越上方，股票與資金支持越廣</span>
         </div>
         <div className="overflow-hidden rounded-r-2xl">
-        <svg data-trajectory-plot viewBox={`0 0 ${WIDTH} ${H}`} className={cx('block w-full', scope === 'group' ? 'min-h-[480px]' : 'min-h-[390px] sm:min-h-0')} role="img" aria-label="PIT residual 與族群廣度資金擴散的近期軌跡圖">
+        <svg data-trajectory-plot viewBox={`0 0 ${W} ${H}`} className={cx('block w-full', scope === 'group' ? 'min-h-[480px]' : null)} role="img" aria-label="PIT residual 與族群廣度資金擴散的近期軌跡圖">
           <rect x={PAD.left} y={PAD.top} width={PLOT_WIDTH / 2} height={PH / 2} fill="#0f172a" opacity="0.42" />
           <rect x={PLOT_MID_X} y={PAD.top} width={PLOT_WIDTH / 2} height={PH / 2} fill="#0b2a2b" opacity="0.40" />
           <rect x={PAD.left} y={MIDY} width={PLOT_WIDTH / 2} height={PH / 2} fill="#241721" opacity="0.34" />
@@ -335,7 +335,7 @@ function TrajectoryChart({
           {scope === 'stock' && QUADRANT_GUIDES.map((guide) => {
             const right = guide.corner.startsWith('右'), top = guide.corner.endsWith('上')
             return (
-              <text key={guide.corner} data-quadrant-corner x={right ? WIDTH - PAD.right - 12 : PAD.left + 12} y={top ? PAD.top + 22 : H - PAD.bottom - 12}
+              <text key={guide.corner} data-quadrant-corner x={right ? W - PAD.right - 12 : PAD.left + 12} y={top ? PAD.top + 22 : H - PAD.bottom - 12}
                 textAnchor={right ? 'end' : 'start'} fontSize="13" fontWeight="700" fill={guide.svgFill}>
                 <title>{guide.detail}</title>{guide.title}
               </text>
@@ -348,7 +348,7 @@ function TrajectoryChart({
             return (
               <g key={tick}>
                 <line x1={x} x2={x} y1={PAD.top} y2={H - PAD.bottom} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
-                <line x1={PAD.left} x2={WIDTH - PAD.right} y1={y} y2={y} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
+                <line x1={PAD.left} x2={W - PAD.right} y1={y} y2={y} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
                 <text x={x} y={H - PAD.bottom + 25} textAnchor="middle" fontSize="13" fontWeight="600" fill="#94a3b8">{tick}</text>
                 <text x={PAD.left - 14} y={y + 5} textAnchor="end" fontSize="13" fontWeight="600" fill="#94a3b8">{tick}</text>
               </g>
@@ -358,7 +358,7 @@ function TrajectoryChart({
             const sourceIndex = series.findIndex((candidate) => candidate.key === item.key)
             const color = COLORS[Math.max(0, sourceIndex) % COLORS.length]
             const revealedPoints = trajectoryPointsAtPosition(item.points, timeline, playbackPosition)
-            const path = smoothPath(revealedPoints, H)
+            const path = smoothPath(revealedPoints, H, W)
             const latest = revealedPoints[revealedPoints.length - 1]
             if (!path || !latest) return null
             const sourcePoints = item.points
@@ -368,7 +368,7 @@ function TrajectoryChart({
                 return index >= 0 && index <= playbackPosition
               })
             const firstSourcePoint = item.points.find((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
-            const latestPosition = coordinate(latest, H)
+            const latestPosition = coordinate(latest, H, W)
             const labelOnLeft = latestPosition.x > PLOT_MID_X
             const labelBelow = latestPosition.y < PAD.top + 34
             const showLabel = focusKey != null || labeledSeriesKeys.has(item.key)
@@ -386,7 +386,7 @@ function TrajectoryChart({
                 />
                 {sourcePoints.map((point) => {
                   if (sameCoordinate(point, latest)) return null
-                  const position = coordinate(point, H)
+                  const position = coordinate(point, H, W)
                   const isStart = point === firstSourcePoint
                   if (!isStart) {
                     return (
@@ -472,8 +472,10 @@ function TrajectoryChart({
         </div>
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
+        {scope === 'stock' ? <span>點越大＝訊號越明顯；外圈越粗＝資金參與越多（當天相對，非金額）</span> : <>
         <span>圓點越大＝當天的強弱或支持訊號越明顯</span>
         <span>外圈越大、越粗＝相對更多資金參與（只比較當天族群，不是實際金額）</span>
+        </>}
         {focusKey == null && series.length > 1 ? <span>為避免文字打架，預設最多標示離中心最遠且互不重疊的 {MAX_DEFAULT_LABELS} 類；點上方族群可單獨查看</span> : null}
       </div>
     </div>
@@ -523,15 +525,15 @@ function PanelShell({
         <div>
           <div className="flex items-center gap-2">
             <Radar className="h-4 w-4 text-cyan-300" />
-            <h2 className="font-bold text-slate-100">{title}</h2>
+            <h2 className="font-bold text-slate-100" title={scope === 'stock' ? '只顯示實際持倉與 active pending buys；每個節點都是實際交易日資料，曲線只做視覺平滑。' : undefined}>{title}</h2>
           </div>
-          <p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">
+          {scope === 'group' ? <p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">
             {scope === 'group'
               ? groupLayer === 'subindustry'
                 ? `目前展開「${selectedTheme ?? ''}」底下由 FinLab 定義的次產業。往右代表表現比原本預期強，往上代表成分股與資金支持較廣。`
                 : '以清理後的 FinLab 產業題材呈現市場主線；同一股票屬於多個題材時會等權分攤，點擊題材可展開其 FinLab 次產業。這是 StockVision 的殘差動向圖，不是 RRG。'
-              : '只顯示實際持倉與 active pending buys；每個節點都是實際交易日資料，曲線只做視覺平滑。'}
-          </p>
+              : null}
+          </p> : null}
         </div>
         <div className="flex flex-col items-end gap-2">
           {scope === 'group' && groupLayer === 'subindustry' && selectedTheme && onThemeClear ? (
@@ -597,7 +599,7 @@ function PanelShell({
                 圖層：{data?.governance.taxonomy_layer === 'subindustry' ? '次產業' : '產業題材'} · 顯示 {series.length}/{totalGroupCount ?? series.length} 類 · 分類 owner：FinLab
               </span>
             ) : null}
-            <span>這是觀察圖；股票與資金支持度只用來確認，不會直接改變選股、持倉或下單</span>
+            <span>{scope === 'stock' ? '觀察圖，不影響選股、持倉或下單' : '這是觀察圖；股票與資金支持度只用來確認，不會直接改變選股、持倉或下單'}</span>
           </div>
         </>
       )}

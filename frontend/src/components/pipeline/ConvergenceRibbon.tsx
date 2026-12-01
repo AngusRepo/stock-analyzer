@@ -14,19 +14,22 @@ function colorAt(index: number, total: number): string {
 
 const fmt = (n: number) => n.toLocaleString('en-US')
 
-// CJK 字約 1 個字寬、其餘約 0.62；用來估 pill 寬度。
+// CJK 字與箭頭約 1 個字寬、其餘約 0.62；用來估 pill 寬度。
 function textWidth(text: string, fontSize: number): number {
   let w = 0
-  for (const ch of text) w += /[　-鿿＀-￯]/.test(ch) ? fontSize : fontSize * 0.62
+  for (const ch of text) w += /[←-⇿　-鿿＀-￯]/.test(ch) ? fontSize : fontSize * 0.62
   return w
 }
 
-function Pill({ x, y, text, fg, bg, fontSize = 12 }: { x: number; y: number; text: string; fg: string; bg: string; fontSize?: number }) {
+function Pill({ x: cx, y, text, fg, bg, fontSize = 12, maxX }: { x: number; y: number; text: string; fg: string; bg: string; fontSize?: number; maxX?: number }) {
   const w = textWidth(text, fontSize) + 18
+  // 最後一段的 pill 靠右緣：整顆留在圖內，不被 svg 邊界切掉。
+  const x = maxX == null ? cx : Math.min(Math.max(cx, w / 2), maxX - w / 2)
+  const h = Math.round(fontSize + 10)
   return (
     <g>
-      <rect x={x - w / 2} y={y - 11} width={w} height={22} rx={11} fill={bg} />
-      <text x={x} y={y + 4} textAnchor="middle" fontSize={fontSize} fontWeight={600} fill={fg}>{text}</text>
+      <rect x={x - w / 2} y={y - h / 2} width={w} height={h} rx={h / 2} fill={bg} />
+      <text x={x} y={y + fontSize * 0.35} textAnchor="middle" fontSize={fontSize} fontWeight={600} fill={fg}>{text}</text>
     </g>
   )
 }
@@ -57,14 +60,15 @@ export default function ConvergenceRibbon({ segments }: { segments: ConvergenceS
   const max = segments[0].count
   const heights = segments.map((s) => ribbonHeight(s.count, max, MAX_BAND))
   const narrow = segW < 110
-  const nameSize = narrow ? 10.5 : 12
+  const nameSize = narrow ? 10.5 : 13.5
+  const lineStep = narrow ? 14 : 17
   // 合併段的名稱：放得下就一行「・」相連，否則逐行。
   const nameLines = segments.map((s) => {
     const joined = s.names.join('・')
     return textWidth(joined, nameSize) <= segW - 8 ? [joined] : s.names
   })
   const labelTop = CENTER + MAX_BAND / 2 + 38
-  const height = labelTop + Math.max(...nameLines.map((lines) => lines.length)) * 14 + 14
+  const height = labelTop + Math.max(...nameLines.map((lines) => lines.length)) * lineStep + 16
 
   // 第 i 段：左緣是上一段高度，以 S 曲線過渡到本段高度；pad 用來畫外圍光暈。
   const path = (i: number, pad: number) => {
@@ -113,8 +117,8 @@ export default function ConvergenceRibbon({ segments }: { segments: ConvergenceS
                 stroke={s.gap ? '#f5a524' : '#07080b'} strokeWidth={2} strokeDasharray={s.gap ? '4 3' : undefined} />
               {/* 母體換掉的台階不是接續上一段，改標「重選 母體→留下」，避免 4→4 卻寫 −590 */}
               {s.gap
-                ? <Pill x={x} y={CENTER - hp / 2 - 40} text={s.input == null ? '重選' : `重選 ${fmt(s.input)}→${fmt(s.count)}`} fg="#ffe2b0" bg="#3a2a10" fontSize={narrow ? 10.5 : 12} />
-                : s.drop != null && <Pill x={x} y={CENTER - hp / 2 - 40} text={`−${fmt(s.drop)}`} fg="#ffd1ea" bg="#3a1830" fontSize={narrow ? 10.5 : 12} />}
+                ? <Pill x={x} y={CENTER - hp / 2 - 40} text={s.input == null ? '重選' : `重選 ${fmt(s.input)}→${fmt(s.count)}`} fg="#ffe2b0" bg="#3a2a10" fontSize={narrow ? 10.5 : 13} maxX={width} />
+                : s.drop != null && <Pill x={x} y={CENTER - hp / 2 - 40} text={`−${fmt(s.drop)}`} fg="#ffd1ea" bg="#3a1830" fontSize={narrow ? 10.5 : 13} maxX={width} />}
             </g>
           )
         })}
@@ -126,11 +130,11 @@ export default function ConvergenceRibbon({ segments }: { segments: ConvergenceS
           const keep = !prev ? '起點' : keepBase ? `留 ${Math.round((s.count / keepBase) * 100)}%` : '—'
           return (
             <g key={`label-${s.key}`}>
-              <Pill x={xm} y={CENTER} text={fmt(s.count)} fg="#fff" bg="#000" fontSize={narrow ? 11 : 13} />
+              <Pill x={xm} y={CENTER} text={fmt(s.count)} fg="#fff" bg="#000" fontSize={narrow ? 11 : 15} maxX={width} />
               {nameLines[i].map((name, k) => (
-                <text key={name} x={i * segW + segW / 2} y={labelTop + k * 14} textAnchor="middle" fontSize={nameSize} fill="#cfd6e3">{name}</text>
+                <text key={name} x={i * segW + segW / 2} y={labelTop + k * lineStep} textAnchor="middle" fontSize={nameSize} fill="#cfd6e3">{name}</text>
               ))}
-              <text x={i * segW + segW / 2} y={labelTop + nameLines[i].length * 14 + 2} textAnchor="middle" fontSize={10.5} fill="#7a8394">
+              <text x={i * segW + segW / 2} y={labelTop + nameLines[i].length * lineStep + 2} textAnchor="middle" fontSize={narrow ? 10.5 : 12} fill="#7a8394">
                 {keep}{s.gap && prev ? '（自身母體）' : ''}
               </text>
             </g>

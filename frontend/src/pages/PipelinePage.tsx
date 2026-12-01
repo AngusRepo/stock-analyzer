@@ -23,6 +23,7 @@ import {
   buildConvergenceSegments,
   downstreamSteps,
   funnelSteps,
+  l4AllocationBreakdown,
   type ConvergenceSegment,
   type FunnelLayerInput,
 } from '@/lib/pipelineConvergence'
@@ -130,8 +131,8 @@ function Panel({ title, sub, right, children, className = '' }: { title: string;
   return (
     <section className={`min-w-0 rounded-lg border border-[#283140] bg-[#111319]/95 ${className}`}>
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 border-b border-white/[0.06] px-3 py-2">
-        <h2 className="text-[13px] font-semibold text-[#f5f7fb]">{title}</h2>
-        {sub && <span className="min-w-0 text-[11px] text-[#8f9bb0]">{sub}</span>}
+        <h2 className="text-[0.875rem] font-semibold text-[#f5f7fb]">{title}</h2>
+        {sub && <span className="min-w-0 text-xs text-[#8f9bb0]">{sub}</span>}
         {right && <span className="ml-auto">{right}</span>}
       </div>
       {children}
@@ -153,11 +154,11 @@ function PipelinePanelError({ title, message, onRetry }: { title: string; messag
 
 function Kpi({ tone, label, children, sub }: { tone?: StatusTone; label: string; children: ReactNode; sub?: ReactNode }) {
   return (
-    <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-[#9aa4b7]">
+    <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-[#9aa4b7]">
       {tone && <StatusIcon tone={tone} size={10} />}
       <span>{label}</span>
-      <b className="sv-num text-[13px] font-semibold text-[#f5f7fb]">{children}</b>
-      {sub && <span className="text-[10.5px] text-[#7f8da3]">{sub}</span>}
+      <b className="sv-num text-[0.875rem] font-semibold text-[#f5f7fb]">{children}</b>
+      {sub && <span className="text-xs text-[#7f8da3]">{sub}</span>}
     </div>
   )
 }
@@ -182,10 +183,10 @@ function DropColumns({ segments }: { segments: ConvergenceSegment[] }) {
         const top = s.reasons?.slice(0, 3) ?? []
         const max = top[0]?.count ?? 0
         return (
-          <div key={s.key} className={`min-h-[58px] min-w-0 px-2 pt-1.5 text-[10.5px] leading-[1.55] text-[#7f8da3] ${i ? 'border-l border-white/[0.08]' : ''}`}>
+          <div key={s.key} className={`min-h-[58px] min-w-0 px-2 pt-1.5 text-xs leading-[1.55] text-[#7f8da3] ${i ? 'border-l border-white/[0.08]' : ''}`}>
             {!i ? <span className="text-[#9aa4b7]">起點</span> : <>
-              {s.gap && s.gapNote && <div className="flex items-start gap-1 text-[10px] text-warn"><StatusIcon tone="warn" size={9} /><span>{s.gapNote}</span></div>}
-              <div className="text-[#9aa4b7]">{DROP_VERB[s.key] ?? '減少'} <b className={`sv-num text-[12px] font-semibold ${s.key === 'l0-pass' ? 'text-fail' : 'text-slate-100'}`}>{countText(s.drop)}</b></div>
+              {s.gap && s.gapNote && <div className="flex items-start gap-1 text-xs text-warn"><StatusIcon tone="warn" size={9} /><span>{s.gapNote}</span></div>}
+              <div className="text-[#9aa4b7]">{DROP_VERB[s.key] ?? '減少'} <b className={`sv-num text-[0.8125rem] font-semibold ${s.key === 'l0-pass' ? 'text-fail' : 'text-slate-100'}`}>{countText(s.drop)}</b></div>
               {s.reasons == null
                 ? <div className="text-[#7f8da3]">原因分布：未知（後端未提供完整分布）</div>
                 : top.map((r) => (
@@ -197,7 +198,7 @@ function DropColumns({ segments }: { segments: ConvergenceSegment[] }) {
                     </span>
                   </div>
                 ))}
-              {s.reasons != null && s.reasons.length > 3 && <div className="text-[10px]">另 {s.reasons.length - 3} 類 {formatNumber(s.reasons.slice(3).reduce((sum, r) => sum + r.count, 0), 0)} 檔</div>}
+              {s.reasons != null && s.reasons.length > 3 && <div className="text-xs">另 {s.reasons.length - 3} 類 {formatNumber(s.reasons.slice(3).reduce((sum, r) => sum + r.count, 0), 0)} 檔</div>}
             </>}
           </div>
         )
@@ -279,9 +280,9 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
   return (
     <>
       {/* md 以上用表格；窄螢幕改卡片列，不需要橫向捲動。 */}
-      <table className="hidden w-full text-[11.5px] md:table [&_td]:px-2 [&_td]:py-1.5 [&_th]:px-2 [&_th]:py-1.5 [&_th]:font-normal">
+      <table className="hidden w-full text-[0.8125rem] md:table [&_td]:px-2 [&_td]:py-1.5 [&_th]:px-2 [&_th]:py-1.5 [&_th]:font-normal">
         <thead>
-          <tr className="border-b border-white/10 text-left text-[10.5px] text-[#7f8da3]">
+          <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
             <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th><th>價格梯（停損・限價・目標）</th>
             <th className="text-right">五日 EV</th><th>辯論 2 輪</th><th>風控</th><th>狀態</th>
           </tr>
@@ -313,7 +314,7 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
                   <span className="mr-1.5 inline-flex gap-[3px] align-middle" title="方塊＝該輪有保存發言">
                     {rounds.map((has, k) => <i key={k} className={`block h-2.5 w-2.5 rounded-sm ${has ? 'bg-slate-300/70' : 'border border-white/15'}`} />)}
                   </span>
-                  <StatusIcon tone={verdict.tone} size={10} /> <span className="text-[10.5px]">{verdict.label}</span>
+                  <StatusIcon tone={verdict.tone} size={10} /> <span className="text-xs">{verdict.label}</span>
                 </td>
                 <td><StatusIcon tone={riskTone(row.risk, riskLoaded)} size={11} /></td>
                 <td className="whitespace-nowrap"><StatusIcon tone={status.tone} size={10} /> {status.label}</td>
@@ -328,12 +329,12 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
           return (
             <li key={row.symbol}>
               <button type="button" onClick={() => onSelect(row.symbol)}
-                className={`w-full rounded border px-2.5 py-1.5 text-left text-[11.5px] ${row.symbol === selected ? 'border-white/25 bg-white/[0.06]' : 'border-white/10'}`}>
+                className={`w-full rounded border px-2.5 py-1.5 text-left text-[0.8125rem] ${row.symbol === selected ? 'border-white/25 bg-white/[0.06]' : 'border-white/10'}`}>
                 <div className="flex items-baseline justify-between gap-2">
                   <span><b className="sv-num">{row.symbol}</b> <span className="text-[#9aa4b7]">{row.name ?? ''}</span></span>
                   <span className="sv-num">{pctText(row.target?.weight ?? 0)}</span>
                 </div>
-                <div className="mt-0.5 flex flex-wrap gap-x-3 text-[10.5px] text-[#9aa4b7]">
+                <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-[#9aa4b7]">
                   <span>L3 {l3FamilyScore(row.item)?.toFixed(2) ?? '—'}</span>
                   <span>五日 EV {signedPctText(row.target?.expected_return_gross, 2)}</span>
                   <span>辯論 {verdictOf(row.item).label}</span>
@@ -357,13 +358,13 @@ function DebateTurnsList({ turns, verdict, status }: { turns: any[]; verdict: st
   const judge = cleanTurns.find((turn) => ['judge', 'fulcrum'].includes(String(turn.agent).toLowerCase()))
   if (!cleanTurns.length) {
     return (
-      <p className="text-[11px] leading-5 text-[#9aa4b7]">
+      <p className="text-xs leading-5 text-[#9aa4b7]">
         {status === 'completed' ? '這次裁決沒有保存兩輪發言原文，無法還原；裁決結果仍保留。' : '辯論尚未完成，暫無逐輪發言。'}
       </p>
     )
   }
   return (
-    <div className="space-y-1.5 text-[11px] leading-5">
+    <div className="space-y-1.5 text-xs leading-5">
       {[1, 2].map((round) => {
         const roundTurns = cleanTurns.filter((turn) => Number(turn.round) === round && ['bull', 'zealot', 'bear', 'reaper'].includes(String(turn.agent).toLowerCase()))
         return (
@@ -410,27 +411,27 @@ function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolea
     ['五日 EV', signedPctText(row.target?.expected_return_gross, 2), row.target?.expected_return_gross == null ? 'text-[#f5f7fb]' : priceToneClass(row.target.expected_return_gross)],
   ]
   return (
-    <div className="space-y-2.5 px-3 py-2.5 text-[11.5px]">
-      <p className="text-[13px] font-semibold text-[#f5f7fb]">
+    <div className="space-y-2.5 px-3 py-2.5 text-[0.8125rem]">
+      <p className="text-[0.875rem] font-semibold text-[#f5f7fb]">
         <span className="sv-num">{row.symbol}</span> {row.name ?? ''}
-        <span className="ml-2 text-[11px] font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)}</span>
+        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)}</span>
       </p>
       <div className="grid grid-cols-4 gap-1.5">
         {values.map(([label, value, cls]) => (
           <div key={label} className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-1">
-            <p className="text-[10px] text-[#7f8da3]">{label}</p>
-            <p className={`sv-num text-[13px] font-semibold ${cls}`}>{value}</p>
+            <p className="text-xs text-[#7f8da3]">{label}</p>
+            <p className={`sv-num text-[0.875rem] font-semibold ${cls}`}>{value}</p>
           </div>
         ))}
       </div>
       <div>
-        <p className="mb-1 text-[10.5px] text-[#7f8da3]">辯論</p>
+        <p className="mb-1 text-xs text-[#7f8da3]">辯論</p>
         {item
           ? <DebateTurnsList turns={item.debate_turns ?? item.debateTurns ?? []} verdict={String(item.debate_verdict ?? 'PENDING').toUpperCase()} status={String(item.debate_status ?? 'pending').toLowerCase()} />
           : <p className="text-[#7f8da3]">未進待買批次，沒有辯論。</p>}
       </div>
       <div>
-        <p className="mb-1 text-[10.5px] text-[#7f8da3]">風控</p>
+        <p className="mb-1 text-xs text-[#7f8da3]">風控</p>
         {!riskLoaded ? <p className="text-[#7f8da3]">晨間風控紀錄讀不到（未知）</p>
           : row.risk.length ? (
             <ul className="space-y-0.5">
@@ -448,7 +449,7 @@ function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolea
           ) : <p className="text-[#9aa4b7]">無</p>}
       </div>
       <div>
-        <p className="mb-1 text-[10.5px] text-[#7f8da3]">各層經過</p>
+        <p className="mb-1 text-xs text-[#7f8da3]">各層經過</p>
         <ul className="grid grid-cols-2 gap-x-3 gap-y-0.5">
           {passTrail(row, riskLoaded).map((step) => (
             <li key={step.label} className="flex min-w-0 items-center gap-1.5">
@@ -478,7 +479,7 @@ function StrategyUsage({ summary, l0Passed }: { summary: any; l0Passed: number |
   return (
     <div className="pb-2">
       {!canonical && (
-        <p className="mx-3 mt-2 flex items-start gap-1.5 text-[11px] text-[#d7deea]">
+        <p className="mx-3 mt-2 flex items-start gap-1.5 text-xs text-[#d7deea]">
           <StatusIcon tone="warn" size={10} />
           <span>今日正式策略矩陣尚未就緒：命中檔數未知（不是 0），下方只列策略名單。</span>
         </p>
@@ -487,16 +488,16 @@ function StrategyUsage({ summary, l0Passed }: { summary: any; l0Passed: number |
         <div className="mx-3 mt-2 flex h-[30px] overflow-hidden rounded" role="img" aria-label="各策略命中占比">
           {hit.map((row, i) => (
             <div key={row.strategy_id} title={`${name(row)}：${row.selected_count} 檔（${((row.selected_count / totalHits) * 100).toFixed(0)}%）`}
-              className="flex min-w-0 items-center overflow-hidden whitespace-nowrap border-r border-[#111319] px-1.5 text-[10.5px] text-[#e8ecf3]"
+              className="flex min-w-0 items-center overflow-hidden whitespace-nowrap border-r border-[#111319] px-1.5 text-xs text-[#e8ecf3]"
               style={{ flex: row.selected_count, background: STRATEGY_PALETTE[i % STRATEGY_PALETTE.length] }}>
               {row.selected_count / totalHits >= 0.08 ? row.selected_count : ''}
             </div>
           ))}
         </div>
       )}
-      <table className="mt-1 w-full text-[11.5px] [&_td]:px-3 [&_td]:py-1 [&_th]:px-3 [&_th]:py-1 [&_th]:font-normal">
+      <table className="mt-1 w-full text-[0.8125rem] [&_td]:px-3 [&_td]:py-1 [&_th]:px-3 [&_th]:py-1 [&_th]:font-normal">
         <thead>
-          <tr className="border-b border-white/10 text-left text-[10.5px] text-[#7f8da3]">
+          <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
             <th>策略</th><th className="text-right">命中檔數</th><th>占命中總數</th><th className="text-right">正式權重</th><th>狀態</th>
           </tr>
         </thead>
@@ -520,9 +521,9 @@ function StrategyUsage({ summary, l0Passed }: { summary: any; l0Passed: number |
         </tbody>
       </table>
       {canonical && idle.length > 0 && (
-        <p className="px-3 pt-1.5 text-[10.5px] leading-5 text-[#7f8da3]">今日 0 命中的正式策略（{idle.length}）：{idle.map(name).join('、')}</p>
+        <p className="px-3 pt-1.5 text-xs leading-5 text-[#7f8da3]">今日 0 命中的正式策略（{idle.length}）：{idle.map(name).join('、')}</p>
       )}
-      <p className="px-3 pt-1 text-[10.5px] text-[#7f8da3]">
+      <p className="px-3 pt-1 text-xs text-[#7f8da3]">
         命中數＝L0 通過 {countText(l0Passed ?? summary?.candidate_count)} 檔中，各正式／觀察策略命中的檔數；一檔可被多個策略命中，占比以命中總數 {formatNumber(totalHits, 0)} 計。
         {summary?.strategies_truncated ? ` 只列命中數前 ${strategies.length} 個（共 ${countText(summary?.strategies_total_count)} 個）。` : ''}
       </p>
@@ -652,18 +653,20 @@ export default function PipelinePage() {
   } : null
   const planDateMismatch = Boolean(plan && pendingSourceRecoDate && plan.signal_date !== pendingSourceRecoDate)
 
+  const l4Breakdown = useMemo(() => (plan ? l4AllocationBreakdown(plan) : null), [plan])
   const convergence = useMemo(() => {
-    const { steps, skipped } = funnelSteps(layers)
+    const { steps, skipped, signal } = funnelSteps(layers)
     const tail = downstreamSteps({
       l4Pool: plan ? finite(plan.proof?.evaluated_candidate_count) : null,
       l4Selected: plan ? l4Selected.length : null,
+      l4ReasonCounts: l4Breakdown?.reasonCounts ?? null,
       batchCount: pbLoading || pbIsError ? null : (batchOutsideL4 || planDateMismatch ? batch.size : batchInL4),
       batchReasonCounts: batchOutsideL4 || planDateMismatch ? null : batchReasonCounts,
       batchPopulation: planDateMismatch ? `${formatDate(pendingSourceRecoDate)} 推薦的待買批次（L4 訊號日 ${formatDate(plan?.signal_date)}）` : '待買批次',
     })
     const built = buildConvergenceSegments([...steps, ...tail])
-    return { segments: built.segments, skipped: [...skipped, ...built.skipped] }
-  }, [layers, plan, l4Selected, pbLoading, pbIsError, batch, batchInL4, batchOutsideL4, batchReasonCounts, planDateMismatch, pendingSourceRecoDate])
+    return { segments: built.segments, skipped: [...skipped, ...built.skipped], signal }
+  }, [layers, plan, l4Selected, l4Breakdown, pbLoading, pbIsError, batch, batchInL4, batchOutsideL4, batchReasonCounts, planDateMismatch, pendingSourceRecoDate])
   const l0Passed = finite(layers.find((layer) => layer.layer === 'L0')?.passed)
 
   if (!isAuthenticated) {
@@ -691,8 +694,8 @@ export default function PipelinePage() {
     <AppShell>
       <div className="space-y-2.5 p-3 text-sm lg:p-4">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <h1 className="text-[15px] font-semibold text-foreground">每日流程</h1>
-          <span className="text-[11px] text-muted-foreground">今天跑完了嗎、每層掉多少、最後要買哪些</span>
+          <h1 className="text-[1.0625rem] font-semibold text-foreground">每日流程</h1>
+          <span className="text-xs text-muted-foreground">今天跑完了嗎、每層掉多少、最後要買哪些</span>
         </div>
 
         {/* KPI 列 */}
@@ -724,12 +727,15 @@ export default function PipelinePage() {
               <div className="px-3 pt-2"><ConvergenceRibbon segments={convergence.segments} /></div>
               <DropColumns segments={convergence.segments} />
             </> : <DataState kind="empty" title="今日各層統計尚未完整" />}
-            <div className="space-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-[10.5px] leading-5 text-[#7f8da3]">
+            <div className="space-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-xs leading-5 text-[#7f8da3]">
               {convergence.skipped.length > 0 && <p className="flex items-start gap-1"><StatusIcon tone="warn" size={9} /><span>未畫入（本批次沒有完整統計，不是 0）：{convergence.skipped.join('、')}</span></p>}
               {maturityLoading && <p>L4 配置讀取中…</p>}
               {maturityError ? <p className="flex items-center gap-1"><StatusIcon tone="fail" size={9} />L4 配置讀取失敗，L4 與明日待買兩段未畫入 <button className="underline" onClick={() => { void refetchMaturity() }}>重試</button></p> : null}
               {l4?.status === 'stale' && <p className="flex items-center gap-1"><StatusIcon tone="warn" size={9} />L4 為歷史配置（訊號日 {formatDate(plan?.signal_date)}），不代表當日已完成配置。</p>}
-              <p>虛線台階＝這層的母體不是上一段的延續（例如訊號層用 L1 seed 名單、L4 用完整候選池），減少數以這層自己的母體計。數量相同的相鄰層合併成一段。</p>
+              {l4Breakdown && l4Selected.length > 0 && <p>L4 配置 {l4Selected.length} 檔：維持既有持股 {l4Breakdown.kept}、新進 {l4Breakdown.added}。</p>}
+              {plan && !l4Breakdown?.reasonCounts && <p>這份 L4 計畫沒有禁買清單，未配置原因分不出來。</p>}
+              {convergence.signal && <p>舊交易訊號（每日推薦 BUY／HOLD）：BUY {convergence.signal.buy.toLocaleString()} 檔{convergence.signal.population != null ? `／${convergence.signal.population.toLocaleString()} 檔` : ''}。L4 不使用，不畫在主線。</p>}
+              <p>L4 的母體就是 L3 合格。虛線台階＝這層的母體不是上一段的延續（例如明日待買用另一天的推薦批次），減少數以這層自己的母體計。數量相同的相鄰層合併成一段。</p>
             </div>
           </Panel>
         )}
@@ -748,7 +754,7 @@ export default function PipelinePage() {
                     maxWeight={l4Selected[0]?.[1].weight ?? 0} riskLoaded={riskLoaded} />
                 ) : <DataState kind="empty" title={plan ? 'L4 沒有配置目標，也沒有待買' : '尚未取得 L4 配置與待買'} hint="已略過、取消或過期的單請到模擬交易室查看" />}
                 {riskAuditIsError ? <DataState kind="error" title="晨間風控紀錄暫時讀不到；風控欄顯示未知" onRetry={() => { void refetchRiskAudit() }} /> : null}
-                <div className="flex flex-wrap gap-x-3 gap-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-[10.5px] text-[#7f8da3]">
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-xs text-[#7f8da3]">
                   <span><StatusIcon tone="ok" size={9} /> 通過</span><span><StatusIcon tone="warn" size={9} /> 注意／保留</span>
                   <span><StatusIcon tone="fail" size={9} /> 否決／擋下</span><span><StatusIcon tone="na" size={9} /> 未知或尚未檢查</span>
                   <span><i className="mr-1 inline-block h-2.5 w-[2px] bg-fail align-middle" />停損</span><span><i className="mr-1 inline-block h-2.5 w-[2px] bg-slate-400 align-middle" />限價</span>
@@ -756,7 +762,7 @@ export default function PipelinePage() {
                   <span>L3 分數＝R33 core family score；五日 EV＝L4 成本前預期收益</span>
                 </div>
                 {plan && (
-                  <p className="border-t border-white/[0.06] px-3 py-1.5 text-[10.5px] leading-5 text-[#7f8da3] [overflow-wrap:anywhere]">
+                  <p className="border-t border-white/[0.06] px-3 py-1.5 text-xs leading-5 text-[#7f8da3] [overflow-wrap:anywhere]">
                     L4 計畫 {plan.plan_id} · 訊號日 {formatDate(plan.signal_date)} · 完整候選池 {countText(plan.proof?.evaluated_candidate_count)} 檔
                     {plan.prediction_coverage ? ` · 有效 L3 預測 ${plan.prediction_coverage.available}／${plan.prediction_coverage.candidate_count}` : ''}
                     {' '}· 目標現金 {pctText(plan.cash_weight)} · 曝險上限 {pctText(plan.constraints?.exposure_cap)}
@@ -768,7 +774,7 @@ export default function PipelinePage() {
 
             {recIsError ? null : recLoading ? <PipelinePanelLoading title="今天選股用到的策略" /> : (
               <Panel title="今天選股用到的策略" sub="L0 通過的標的被哪些策略命中；可信度與升級在策略實驗室"
-                right={<Link href="/strategy-lab" className="rounded border border-white/15 px-2 py-0.5 text-[11px] text-[#d7deea] hover:bg-white/[0.06]">策略實驗室 →</Link>}>
+                right={<Link href="/strategy-lab" className="rounded border border-white/15 px-2 py-0.5 text-xs text-[#d7deea] hover:bg-white/[0.06]">策略實驗室 →</Link>}>
                 <StrategyUsage summary={recData?.strategy_summary} l0Passed={l0Passed} />
               </Panel>
             )}

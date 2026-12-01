@@ -431,3 +431,53 @@ def adjusted_technicals(data: dict, *, ctx: dict, columns: tuple[str, ...] | Non
 
 TRANSFORMS = {"exclude_etf": exclude_etf, "suspension_label": suspension_label,
               "adjusted_technicals": adjusted_technicals}
+
+
+# ── NEW-46: HMM regime split of a paired comparison (report side) ────────────────────────────────
+# No NEW-46 arm: advance_ratio has no missing (0-filled) day in the R33 training window, so an arm
+# would equal its control. The report instead splits every pair by the HMM regime (D1
+# market_regime_state_history_v1, the only regime source); days without a regime row are "unlabeled".
+UNLABELED = "unlabeled"
+
+
+def _daily_ic(scores: np.ndarray, targets: np.ndarray, dates: np.ndarray) -> dict[str, float]:
+    out = {}
+    for day in np.unique(dates):
+        at = dates == day
+        if at.sum() < 3:
+            continue
+        a = np.argsort(np.argsort(scores[at])).astype(float)
+        b = np.argsort(np.argsort(targets[at])).astype(float)
+        if a.std() > 0 and b.std() > 0:
+            out[str(day)] = float(np.corrcoef(a, b)[0, 1])
+    return out
+
+
+def regime_split_metrics(arm: dict, control: dict, regime_by_date: dict[str, str]) -> dict:
+    """Mean daily rank IC per HMM regime for the arm and its control: on each side's own rows, and on
+    the (symbol, date) rows both scored (the like-for-like pair). arm / control: OOF arrays
+    {raw_scores, targets, dates, symbols}."""
+    def side(oof):
+        dates = np.asarray([str(d)[:10] for d in oof["dates"]])
+        return (np.asarray(oof["raw_scores"], dtype=float), np.asarray(oof["targets"], dtype=float), dates,
+                np.asarray(oof["symbols"]).astype(str))
+    a_s, a_t, a_d, a_sym = side(arm)
+    c_s, c_t, c_d, c_sym = side(control)
+    c_index = {key: k for k, key in enumerate(zip(c_sym.tolist(), c_d.tolist()))}
+    pairs = [(k, c_index[key]) for k, key in enumerate(zip(a_sym.tolist(), a_d.tolist())) if key in c_index]
+    ai = np.asarray([p[0] for p in pairs], dtype=np.int64)
+    ci = np.asarray([p[1] for p in pairs], dtype=np.int64)
+    series = {"arm_own": _daily_ic(a_s, a_t, a_d), "control_own": _daily_ic(c_s, c_t, c_d),
+              "arm_paired": _daily_ic(a_s[ai], a_t[ai], a_d[ai]),
+              "control_paired": _daily_ic(c_s[ci], c_t[ci], c_d[ci])}
+    regimes = sorted({regime_by_date.get(day, UNLABELED) for daily in series.values() for day in daily})
+    table = {}
+    for regime in regimes:
+        row = {}
+        for name, daily in series.items():
+            values = [v for day, v in daily.items() if regime_by_date.get(day, UNLABELED) == regime]
+            row[name] = {"days": len(values), "mean_ic": float(np.mean(values)) if values else None}
+        table[regime] = row
+    return {"schema_version": SCHEMA, "item": "NEW-46",
+            "rows": {"arm": len(a_s), "control": len(c_s), "paired": len(ai)},
+            "regime_source": "market_regime_state_history_v1", "by_regime": table}

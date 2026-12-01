@@ -309,3 +309,22 @@ def test_research_arm_refuses_anything_but_a_one_model_walk_forward_fold(monkeyp
 def test_research_arm_spec_outside_the_research_prefix_is_rejected(monkeypatch):
     with pytest.raises(ValueError, match="research_arm_spec_invalid"):
         _run(monkeypatch, Bucket(), research_arm={**SPEC, "output_prefix": "universal"})
+
+
+def test_regime_split_reports_own_and_paired_rows_per_regime():
+    rng = np.random.default_rng(3)
+    days = DAYS[:6]
+    syms = [str(1100 + i) for i in range(10)]
+    dates = np.repeat(days, len(syms))
+    symbols = np.tile(syms, len(days))
+    targets = rng.normal(size=len(dates))
+    control = {"raw_scores": targets, "targets": targets, "dates": dates, "symbols": symbols}
+    keep = symbols != "1100"
+    arm = {"raw_scores": -targets[keep], "targets": targets[keep], "dates": dates[keep], "symbols": symbols[keep]}
+    out = rda.regime_split_metrics(arm, control, {days[0]: "bull", days[1]: "bull", days[2]: "bear"})
+    assert out["rows"] == {"arm": 54, "control": 60, "paired": 54}
+    table = out["by_regime"]
+    assert set(table) == {"bull", "bear", rda.UNLABELED}
+    assert table["bull"]["control_paired"] == {"days": 2, "mean_ic": pytest.approx(1.0)}
+    assert table["bull"]["arm_paired"]["mean_ic"] == pytest.approx(-1.0)
+    assert table[rda.UNLABELED]["arm_own"]["days"] == 3

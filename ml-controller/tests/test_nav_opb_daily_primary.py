@@ -425,7 +425,7 @@ def test_original_ten_session_opb_nav_reaches_worker_verifier(environment, monke
         root_result, = [json.loads(line.removeprefix('NAV_ROOT_RESULT='))
             for line in root('verify', str(root_input)).splitlines() if line.startswith('NAV_ROOT_RESULT=')]
         assert root_result['child_status'] == root_result['root_status'] == 'success'
-        assert root_result['dispatch_calls'] == 1 and root_result['queue_count'] == 5
+        assert root_result['dispatch_calls'] == 1 and root_result['queue_count'] == 6
         assert root_result['production_effect'] is False
 
     # Next original capture actually starts the new contrast. Keep all ten OLD

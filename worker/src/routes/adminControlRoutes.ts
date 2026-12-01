@@ -794,6 +794,7 @@ async function handleSchedulerCallback(c: any) {
 
   let verifiedNativeL4Closure = false
   let nativeL4ClosureTransient = false
+  let active8TicketSettlement: string | undefined
   if (['active8-oof-daily', 'active8-oof-weekly', 'active8-oof-monthly'].includes(body.task)) {
     const hasSchedulerTicketIdentity = Boolean(callbackSchedulerTicketId || callbackSchedulerRunId)
     if (hasSchedulerTicketIdentity && !(callbackSchedulerTicketId && callbackSchedulerRunId)) {
@@ -808,9 +809,18 @@ async function handleSchedulerCallback(c: any) {
       const { verifyL4DailyClosureWithRetry }=await import('../lib/l4DistributionClosure')
       if (body.status==='success') {
         const verification=await verifyL4DailyClosureWithRetry(c.env,nativeClosure,callbackRunDate ?? '')
+        const closureFence = await import('../lib/active8DailyClosureFence')
         if (verification.status==='verified') {
           verifiedNativeL4Closure = true
+          if (callbackRunDate) await closureFence.clearActive8DailyClosureUnverified(c.env.KV, callbackRunDate)
+            .catch(error => console.warn('[scheduler-callback] closure fence clear failed:', error))
         } else {
+          if (verification.status==='failed' && callbackRunDate) {
+            // Deterministic: the remaining watchdog slots re-check this receipt instead of re-running the job.
+            await closureFence.recordActive8DailyClosureUnverified(c.env, callbackRunDate, {
+              receipt: nativeClosure, reason: verification.reason, runId: callbackRunId, attemptId: callbackAttemptId,
+            }).catch(error => console.warn('[scheduler-callback] closure fence write failed:', error))
+          }
           // D1 capacity errors that outlast the bounded retries are answered with 200, not 503: the controller
           // posts this callback once (no retry), so a non-200 fails the Cloud Run execution and the controller's
           // daily dispatch guard then blocks the whole date until a Wei-signed repair. The daily job is
@@ -932,59 +942,29 @@ async function handleSchedulerCallback(c: any) {
         oofContinuationAttempt: continuationAttempt + 1,
       }, { delaySeconds: active8OofContinuationDelay(continuationAttempt + 1) })
     }
-    if (
-      callbackSchedulerTicketId
-      && callbackSchedulerRunId
-      && ['success', 'error', 'skipped'].includes(String(body.status))
-    ) {
-      try {
-        const { updateSchedulerExecutionTicket } = await import('../lib/schedulerExecutionTickets')
-        await updateSchedulerExecutionTicket(databaseForDataDomain(c.env, 'ops'), {
-          ticketId: callbackSchedulerTicketId,
-          runId: callbackSchedulerRunId,
-          status: body.status as 'success' | 'error' | 'skipped',
-          authority: 'scheduler_http',
-          summary: String(body.summary ?? body.status),
-          error: body.status === 'error' ? String(body.error ?? body.summary ?? body.status) : undefined,
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        return c.json({
-          ok: false,
-          retryable: true,
-          error: 'active8_scheduler_ticket_settlement_failed',
-          detail: message,
-        }, 503)
-      }
-    }
-  }
-
-  if (
-    body.task === 'active8-oof-daily'
-    && ['success', 'error', 'skipped'].includes(String(body.status))
-    && callbackRunDate
-    && callbackRunId
-  ) {
-    try {
-      const { settleActive8SnapshotContinuationTicket } = await import('../lib/active8SnapshotReadyContinuation')
-      await settleActive8SnapshotContinuationTicket(c.env, {
+    if (['success', 'error', 'skipped'].includes(String(body.status))) {
+      // Never answered with a non-200: see settleOrQueueActive8CallbackTickets (one POST, --max-retries=0,
+      // date-wide dispatch guard). A failed settlement is retried by the update queue instead.
+      const { settleOrQueueActive8CallbackTickets } = await import('../lib/active8CallbackSettlement')
+      const settled = await settleOrQueueActive8CallbackTickets(c.env, {
+        task: body.task,
+        status: body.status,
+        summary: String(body.summary ?? body.status),
         businessDate: callbackRunDate,
         callbackRunId,
         schedulerTicketId: callbackSchedulerTicketId || undefined,
         schedulerRunId: callbackSchedulerRunId || undefined,
+        ticketError: body.status === 'error' ? String(body.error ?? body.summary ?? body.status) : undefined,
+        childError: body.error != null ? String(body.error) : undefined,
         verifiedNativeL4Closure,
-        status: body.status as 'success' | 'error' | 'skipped',
-        summary: String(body.summary ?? body.status),
-        error: body.error != null ? String(body.error) : undefined,
+      }, (alert) => {
+        // Without an ExecutionContext (local harness) the alert still runs; it only loses its lifetime extension.
+        try { c.executionCtx.waitUntil(alert) } catch { /* no ExecutionContext */ }
       })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      return c.json({
-        ok: false,
-        retryable: true,
-        error: 'active8_snapshot_continuation_ticket_settlement_failed',
-        detail: message,
-      }, 503)
+      active8TicketSettlement = settled.settlement
+      if (settled.settlement !== 'settled') {
+        body.summary = `${String(body.summary ?? '')} ticket_settlement=${settled.settlement}`.trim()
+      }
     }
   }
 
@@ -1896,7 +1876,8 @@ async function handleSchedulerCallback(c: any) {
     `run_id=${body.run_id ?? '-'} duration=${body.duration_ms}ms`,
   )
 
-  return c.json({ ok: true, task: body.task, status: body.status })
+  return c.json({ ok: true, task: body.task, status: body.status,
+    ...(active8TicketSettlement ? { ticket_settlement: active8TicketSettlement } : {}) })
 }
 
 adminControlRoutes.post('/api/admin/scheduler-callback', handleSchedulerCallback)

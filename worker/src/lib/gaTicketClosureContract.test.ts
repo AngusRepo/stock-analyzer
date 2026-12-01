@@ -40,7 +40,7 @@ assert(
 )
 assert(
   control.includes('optuna_callback_missing_scheduler_ticket_identity')
-    && control.includes('updateSchedulerExecutionTicket')
+    && control.includes('settleResearchCallback(')
     && control.includes('optuna_scheduler_ticket_settlement_failed'),
   'weekly/monthly Optuna callback must fail closed and durably settle its exact ticket',
 )

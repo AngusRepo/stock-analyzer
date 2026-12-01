@@ -18,8 +18,8 @@ const DECISION_LABEL: Record<string, [StatusTone, string]> = {
 export default function StrategyNavEvidence({ data, loading, error, onRetry }: {
   data?: Evidence; loading: boolean; error?: Error | null; onRetry: () => void
 }) {
-  return <section className="mx-5 space-y-3 rounded-xl border border-cyan-400/25 bg-cyan-400/[0.04] p-4" aria-label="Atomic 原始 NAV 評估">
-    <h3 className="text-sm font-semibold text-cyan-100" title="同一策略的全部凍結比較逐一顯示原始判定，不是挑最好的一組。淨報酬已含成本；PASS 與歷史發布都不等於今日已成交或必然獲利。">Atomic 原始 NAV 評估</h3>
+  return <section className="mx-5 space-y-3 rounded-xl border border-cyan-400/25 bg-cyan-400/[0.04] p-4" aria-label="原始配對 NAV 評估">
+    <h3 className="text-sm font-semibold text-cyan-100" title="同一策略的全部凍結比較逐一顯示原始判定，不是挑最好的一組。淨報酬已含成本；PASS 與歷史發布都不等於今日已成交或必然獲利。">原始配對 NAV 評估</h3>
     {loading ? <DataState kind="loading" title="讀取原始 NAV 證據中" /> : null}
     {error && !loading ? <DataState kind="error" title="原始 NAV 證據讀取失敗" hint="不能當成未通過或 0 日" code={error.message} onRetry={onRetry} /> : null}
     {data?.status === 'display_unavailable' && !error && !loading ? <DataState

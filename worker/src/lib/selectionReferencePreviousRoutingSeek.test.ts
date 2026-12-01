@@ -45,7 +45,7 @@ test('previous routing read is an index SEARCH on the migrated and the bootstrap
 test('daily pipeline summary reference count is an index SEARCH', () => {
   // routes/other.ts counts the latest run's references by producer_run_id alone; it scanned too.
   const source = readFileSync(new URL('../routes/other.ts', import.meta.url), 'utf8')
-  const match = source.match(/const referenceCount = await learningDb\.prepare\(`([\s\S]*?)`\)/)
+  const match = source.match(/const referenceCountRead = learningDb\.prepare\(`([\s\S]*?)`\)/)
   assert.ok(match)
   const sql = match[1].replaceAll("${STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')}", '?, ?')
   assert.ok(!sql.includes('${'))

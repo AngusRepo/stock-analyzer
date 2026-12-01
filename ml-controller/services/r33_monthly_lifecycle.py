@@ -28,11 +28,13 @@ CHECKS_SCHEMA = "r33-monthly-oof-checks-receipt-v1"
 SELECTION_RECEIPT_SCHEMA = "r33-monthly-roster-selection-receipt-v1"
 BUNDLE_SCHEMA = "r33-monthly-candidate-bundle-v1"
 BUNDLE_PREFIX = "r33/monthly_candidates"
-# Same 18 bps round trip as the canonical prep (roundtrip_cost_bps); only fit_calibration's
-# crossfit_above_cost diagnostic and the bundle's calibration_contract use it. It is NOT the
-# admission cost: the OOF checks' cost line reads trading:config.fees (gate_round_trip_cost).
-ROUND_TRIP_COST = 0.0018
 GATE_COST_OWNER = "trading:config.fees(buy_cost+sell_cost)"
+# The calibration's round trip (Wei 12/1): commission net of the broker discount, which is billed
+# in full and refunded at month end, so it is the economic cost, not what a fill is charged.
+# Only fit_calibration's crossfit_above_cost diagnostic and the bundle's calibration_contract use
+# it; the OOF gate, serving and the L4 allocator keep the full fees (gate_round_trip_cost).
+CALIBRATION_COST_OWNER = ("trading:config.fees(2*commission*discount_factor+tax);"
+                          "discount_factor=services.strategy_ab.FEE_TERMS")
 OOF_COLUMNS = ("prediction_date", "symbol", "market_segment", "model_name", "raw_score",
                "target_return", "label_known_date", "fold_id")
 
@@ -48,6 +50,32 @@ def gate_round_trip_cost() -> dict:
     fees = result.config["fees"]
     return {"round_trip_cost": cost, "owner": GATE_COST_OWNER, "source": result.contract.source,
             "commission": fees["commission"], "tax": fees["tax"]}
+
+
+def calibration_round_trip_cost() -> dict:
+    """Buy and sell commission at the broker discount (the fraction kept after the month-end
+    refund; a 2.5 discount is 0.25) plus the sell tax. The discount's single owner is the Paper
+    rebate terms (strategy_ab.FEE_TERMS); commission and tax come from trading:config.fees as for
+    the gate. No fallback to the full commission: a missing or invalid factor fails closed."""
+    from services.strategy_ab import FEE_TERMS
+    from services.trading_config_loader import load_merged_trading_config_with_contract
+    try:
+        factor = FEE_TERMS["discount_factor"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("r33_calibration_cost_discount_missing") from exc
+    if not (isinstance(factor, (int, float)) and not isinstance(factor, bool) and math.isfinite(factor)
+            and 0 < factor <= 1):
+        raise ValueError("r33_calibration_cost_discount_invalid")
+    result = load_merged_trading_config_with_contract()
+    if result.contract.degraded:
+        raise ValueError("r33_gate_cost_contract_degraded:" + str(result.contract.source))
+    fees = result.config.get("fees")
+    validated_round_trip_cost(fees)
+    cost = float(2 * fees["commission"] * factor + fees["tax"])
+    if not 0 < cost < 1:
+        raise ValueError("r33_round_trip_cost_invalid")
+    return {"round_trip_cost": cost, "owner": CALIBRATION_COST_OWNER, "source": result.contract.source,
+            "commission": fees["commission"], "tax": fees["tax"], "discount_factor": factor}
 
 
 def validated_round_trip_cost(fees) -> float:
@@ -557,6 +585,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     base.update(persistence=index, physical_prediction_coverage=_coverage(index, manifest))
     if dry_run:
         return {**base, "status": "dry_run"}
+    # Read before any sealed step, so a missing discount factor stops the run before the full-fit.
+    calibration_cost = calibration_round_trip_cost()
 
     prefix = f"{BUNDLE_PREFIX}/{cohort_id}"
     selection_blob = bucket.blob(prefix + "/roster_selection.json")
@@ -729,7 +759,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         # owner is r33_calibration_job.MIN_BLOCK_DAYS (the OOF checks' crossfit reads the same).
         min_block_days = float(r33_calibration_job.MIN_BLOCK_DAYS)
         calibration = r33_calibration_job.fit_calibration(
-            oof=data["oof"], pool_by_date=data["pool"], round_trip_cost=ROUND_TRIP_COST,
+            oof=data["oof"], pool_by_date=data["pool"], round_trip_cost=calibration_cost["round_trip_cost"],
             min_block_weight=min_block_days, models=roster,
             inputs={"cohort_id": cohort_id, "manifest_checksum": manifest["manifest_checksum"],
                     "oof_checks_checksum": checks_checksum, "pool": data["pool_receipt"],
@@ -743,7 +773,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
             "artifacts": registry["artifacts"], "calibration": calibration, "oof_checks": checks,
             "calibration_contract": {"min_block_days": min_block_days,
                                      "owner": "services.r33_calibration_job.MIN_BLOCK_DAYS",
-                                     "round_trip_cost": ROUND_TRIP_COST},
+                                     "round_trip_cost": calibration_cost["round_trip_cost"],
+                                     "round_trip_cost_receipt": calibration_cost},
             "serving_pointer_changed": False})
     if (bundle.get("schema_version") != BUNDLE_SCHEMA or bundle.get("manifest_checksum") != manifest["manifest_checksum"]
             or bundle.get("artifacts") != registry["artifacts"]

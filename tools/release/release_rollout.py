@@ -312,6 +312,21 @@ def source_sha(spec):
     return env_map(spec).get('STOCKVISION_SOURCE_SHA', {}).get('value')
 
 
+def serve_restored_revision(gc, service, revision):
+    """Route all traffic to the rollback's restored-template revision and prove Cloud Run reports it
+    as the latest ready one. An untagged --no-traffic revision is never started (Retired), so without
+    this latestReady stayed on the failed release revision and the next admission refused
+    (2026-10-16, 11-13, 11-29; 11-30 fixed by hand with this same update-traffic)."""
+    from verify_cloud_run_release import verify_traffic
+    gc('run', 'services', 'update-traffic', 'ml-controller', '--region=asia-east1',
+       '--to-revisions=' + revision + '=100', '--quiet')
+    restored = service()
+    verify_traffic(restored, revision)
+    if restored['status'].get('latestReadyRevisionName') != revision:
+        raise RuntimeError('service_rollback_latest_ready_not_routed')
+    return restored
+
+
 def live_source_state(gc, rollback):
     """The controller template, every revision serving traffic and every application Job template,
     read fresh and compared with the source SHAs rollback.json restores. Jobs: those rollback.json
@@ -340,6 +355,12 @@ def live_source_state(gc, rollback):
         routed = [row['revisionName'] for row in current['status']['traffic'] if int(row.get('percent') or 0) > 0]
         if not routed:
             raise RuntimeError('no_revision_serving_traffic')
+        # A latest ready revision that does not serve (a Retired -rb left latestReady on the failed
+        # release revision) blocks the next admission even with every SHA restored.
+        state['latest_ready'] = current['status'].get('latestReadyRevisionName')
+        if routed != [state['latest_ready']]:
+            state['mismatches'].append(dict(component='services/ml-controller/latest_ready',
+                                            expected=','.join(routed), actual=state['latest_ready']))
         for name in routed:
             containers = describe('revisions', 'describe', name)['spec']['containers']
             if len(containers) != 1:
@@ -945,6 +966,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 errors.append(dict(component='modal/stockvision-ml', error_type=type(exc).__name__, reason=str(exc)[:160]))
         try:
             current = service()
+            serving_revision = rollback['service_revision']
             if configuration(current, 'service', traffic=False) != configuration(before, 'service', traffic=False):
                 assert_source_only(before, current, 'service', image, updates)
                 gc('run', 'services', 'update', 'ml-controller', '--region=asia-east1',
@@ -953,6 +975,10 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 if configuration(restored, 'service', traffic=False) != configuration(before, 'service', traffic=False):
                     raise RuntimeError('service_rollback_configuration_mismatch')
                 verify_traffic(restored, rollback['service_revision'])
+                serving_revision = 'ml-controller-' + suffix + '-rb'
+                restored = serve_restored_revision(gc, service, serving_revision)
+                verify_health(request(restored['status']['url'] + '/health')['body'],
+                              {'sourceSha': rollback['service_source'].get('STOCKVISION_SOURCE_SHA')})
                 reverted.append('service-template')
             # Remove only this attempt's tag; preserve the previously observed
             # tags and routing. An unrelated tag is a concurrent owner change.
@@ -966,7 +992,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                     raise RuntimeError('concurrent_release_tag_retarget_blocks_rollback')
                 gc('run', 'services', 'update-traffic', 'ml-controller', '--region=asia-east1', '--remove-tags=' + tag, '--quiet')
             restored = service()
-            verify_traffic(restored, rollback['service_revision'])
+            verify_traffic(restored, serving_revision)
             if canonical_container(container(restored, 'service')) != canonical_container(container(before, 'service')):
                 raise RuntimeError('final_service_rollback_container_mismatch')
             if restored.get('metadata', {}).get('labels', {}) != before.get('metadata', {}).get('labels', {}):

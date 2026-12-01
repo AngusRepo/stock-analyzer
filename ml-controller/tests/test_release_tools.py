@@ -835,7 +835,7 @@ def live_rollback(sha=OLD):
             'jobs': {name: {'source': {'STOCKVISION_SOURCE_SHA': sha}} for name in rollout.JOBS}}
 
 
-def live_gc(controller=OLD, serving=OLD, jobs=None, broken=()):
+def live_gc(controller=OLD, serving=OLD, jobs=None, broken=(), latest_ready='ml-controller-old'):
     """Fake gcloud describes of the live controller, its serving revision and every Job."""
     jobs = jobs or {}
     described = []
@@ -850,7 +850,8 @@ def live_gc(controller=OLD, serving=OLD, jobs=None, broken=()):
             raise subprocess.CalledProcessError(1, ['gcloud', kind, 'describe', name])
         if kind == 'services':
             return json.dumps({'spec': {'template': {'spec': {'containers': [{'image': 'img', 'env': env(controller)}]}}},
-                               'status': {'traffic': [{'revisionName': 'ml-controller-old', 'percent': 100},
+                               'status': {'latestReadyRevisionName': latest_ready,
+                                          'traffic': [{'revisionName': 'ml-controller-old', 'percent': 100},
                                                       {'revisionName': 'ml-controller-new', 'tag': 'perf-x'}]}})
         if kind == 'revisions':
             return json.dumps({'spec': {'containers': [{'image': 'img', 'env': env(serving)}]}})
@@ -929,6 +930,111 @@ def test_post_rollback_read_failure_is_recorded_and_never_aligned(tmp_path, monk
     assert source.count('raise close_failed_rollout(') == 1 and 'post = live_source_state(' in source
     # The rollback detail is durable before the live read starts.
     assert source.index("receipt.update(rollback_status='requires_reconciliation', reverted=reverted") < source.index('post = live_source_state(')
+
+
+def test_post_rollback_read_flags_a_latest_ready_revision_that_does_not_serve(tmp_path, monkeypatch):
+    # 2026-11-29: every SHA was restored, but the untagged -rb revision was Retired and latestReady
+    # stayed on the failed release revision; the rollback read 'verified' and the next admission refused.
+    monkeypatch.setattr(rollout, 'OUT', tmp_path)
+    monkeypatch.setattr(rollout, 'PUBLISH', None)
+    post = rollout.live_source_state(live_gc(latest_ready='ml-controller-new'), live_rollback())
+    assert post['status'] == 'mismatch' and post['latest_ready'] == 'ml-controller-new'
+    assert post['mismatches'] == [{'component': 'services/ml-controller/latest_ready',
+                                   'expected': 'ml-controller-old', 'actual': 'ml-controller-new'}]
+    receipt = failed_receipt()
+    error = rollout.close_failed_rollout(receipt, errors=[], reverted=['service-template'], post=post, grant_staged=False)
+    assert str(error) == 'controller_modal_release_failed_see_receipt:post_rollback_controller_job_sha_mismatch'
+    assert receipt['rollback_status'] == 'requires_reconciliation' and receipts.unreconciled(receipt)
+    # Reconcile refuses it even when every SHA is on a verified release.
+    monkeypatch.setattr(receipts, 'current', lambda sha: {'status': 'verified'})
+    with pytest.raises(RuntimeError, match='reconcile_live_state_not_coherent:services/ml-controller/latest_ready'):
+        release.reconcile_attempt(reconcile_out(tmp_path), NEW, publish=False, gc=live_gc(latest_ready='ml-controller-new'))
+    assert release.reconcile_attempt(reconcile_out(tmp_path / 'b'), NEW, publish=False, gc=live_gc())['basis'] == (
+        'rollback_restored_every_component')
+
+
+def rb_service(routed, latest_ready):
+    return {'status': {'latestReadyRevisionName': latest_ready, 'url': 'https://ml-controller.example',
+                       'traffic': [{'revisionName': routed, 'percent': 100},
+                                   {'revisionName': 'ml-controller-perf-x', 'tag': 'perf-x'}]}}
+
+
+def test_rollback_serves_the_restored_template_revision():
+    calls, state = [], {'now': rb_service('ml-controller-old', 'ml-controller-perf-x')}
+
+    def gc(*argv):
+        calls.append(argv)
+        state['now'] = state['after']
+    state['after'] = rb_service('ml-controller-perf-x-rb', 'ml-controller-perf-x-rb')
+    restored = rollout.serve_restored_revision(gc, lambda: state['now'], 'ml-controller-perf-x-rb')
+    assert restored['status']['latestReadyRevisionName'] == 'ml-controller-perf-x-rb'
+    assert calls == [('run', 'services', 'update-traffic', 'ml-controller', '--region=asia-east1',
+                      '--to-revisions=ml-controller-perf-x-rb=100', '--quiet')]
+    # Traffic moved but Cloud Run still reports another latest ready revision, or traffic did not move.
+    for after, reason in ((rb_service('ml-controller-perf-x-rb', 'ml-controller-perf-x'), 'service_rollback_latest_ready_not_routed'),
+                          (rb_service('ml-controller-old', 'ml-controller-perf-x'), 'production_traffic_not_on_exact_release_revision')):
+        state['after'] = after
+        with pytest.raises((RuntimeError, ValueError), match=reason):
+            rollout.serve_restored_revision(gc, lambda: state['now'], 'ml-controller-perf-x-rb')
+    # The rollback routes the -rb revision it creates and checks the end state against it.
+    source = (ROOT / 'tools/release/release_rollout.py').read_text(encoding='utf-8')
+    branch = source.split("'--revision-suffix=' + suffix + '-rb', '--no-traffic', '--quiet')", 1)[1].split('# Remove only', 1)[0]
+    assert "serving_revision = 'ml-controller-' + suffix + '-rb'" in branch
+    assert 'serve_restored_revision(gc, service, serving_revision)' in branch
+    assert 'verify_traffic(restored, serving_revision)' in source.split('# Remove only', 1)[1]
+
+
+def routed_template_fixture():
+    template = {'metadata': {'name': 'ml-controller-perf-x-rb', 'annotations': {
+                    'autoscaling.knative.dev/maxScale': '4', 'run.googleapis.com/client-version': '550.0.0'}},
+                'spec': {'containerConcurrency': 8, 'serviceAccountName': 'sa@example.com', 'timeoutSeconds': 900,
+                         'containers': [{'image': 'img@sha256:' + 'a' * 64,
+                                         'env': [{'name': 'STOCKVISION_SOURCE_SHA', 'value': OLD}]}]}}
+    revision = {'metadata': {'name': 'ml-controller-old', 'annotations': {
+                    'autoscaling.knative.dev/maxScale': '4', 'run.googleapis.com/client-version': '549.0.0',
+                    'run.googleapis.com/operation-id': 'op', 'serving.knative.dev/creator': 'cd@example.com'}},
+                'spec': {**json.loads(json.dumps(template['spec'])),
+                         'containers': [{**template['spec']['containers'][0], 'name': 'ml-controller-1'}]}}
+    service = {'spec': {'template': template}}
+    live = {'traffic': [{'revisionName': 'ml-controller-old', 'percent': 100}],
+            'latest_ready_revision': 'ml-controller-perf-x'}
+    return live, service, revision
+
+
+def test_admission_accepts_a_routed_revision_that_runs_the_template_whatever_latest_ready_says():
+    live, service, revision = routed_template_fixture()
+    described = []
+
+    def describe(name):
+        described.append(name)
+        return revision
+    # The 11-29 state: -rb template restored, latestReady on the failed release revision, old revision serves.
+    assert admission.routed_template_revision(live, service, describe) == 'ml-controller-old'
+    assert described == ['ml-controller-old']
+    # The usual state needs no revision read.
+    assert admission.routed_template_revision({**live, 'latest_ready_revision': 'ml-controller-old'}, service,
+                                              lambda name: pytest.fail('read')) == 'ml-controller-old'
+    drifts = []
+    for path in (('spec', 'containers', 0, 'image'), ('spec', 'timeoutSeconds'), ('metadata', 'annotations', 'autoscaling.knative.dev/maxScale')):
+        changed = json.loads(json.dumps(revision))
+        target = changed
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = 'other'
+        drifts.append(changed)
+    env = json.loads(json.dumps(revision))
+    env['spec']['containers'][0]['env'][0]['value'] = NEW
+    for changed in (*drifts, env):
+        with pytest.raises(RuntimeError, match='live_revision_not_single_verified_template'):
+            admission.routed_template_revision(live, service, lambda name: changed)
+    for traffic in ([{'revisionName': 'ml-controller-old', 'percent': 50}, {'revisionName': 'ml-controller-perf-x', 'percent': 50}],
+                    [{'revisionName': 'ml-controller-old', 'percent': 99}]):
+        with pytest.raises(RuntimeError, match='live_revision_not_single_verified_template'):
+            admission.routed_template_revision({**live, 'traffic': traffic}, service, describe)
+    source = (ROOT / 'tools/release/release_admission.py').read_text(encoding='utf-8')
+    baseline = source.split('def runtime_baseline(', 1)[1].split('\ndef ', 1)[0]
+    assert 'routed = routed_template_revision(live, service,' in baseline and "'revision': routed," in baseline
+    assert "live['latest_ready_revision']" not in baseline
 
 
 def test_unreconciled_attempt_of_another_commit_refuses_the_rollout(monkeypatch):

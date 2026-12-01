@@ -811,9 +811,11 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
 /** LIVE-AUTH-B (Wei 11/16, plan B): tasks also run in the post-close live-effects window. adapt stays out (Wei
  * chose C: retire; it would write ml:adaptive_params and may trip frozen_policy_identity), and so does
  * ga-shadow-daily (its active challenger fails every day on the 9/10 corporate gap). No later task reads their
- * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning. */
+ * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning.
+ * obsidian-sync (FG-11g) writes business_date's vault notes at date-keyed paths, so the window's single run per
+ * newest closed date is the daily note and a rerun overwrites the same files; older replays stay skipped. */
 export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear', 'linucb-reward-ledger',
-  'daily-report', 'paper-active-postmarket', 'meta-learning-shadow']
+  'daily-report', 'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow']
 
 export async function runPostVerifyCallbackChain(
   env: Bindings,

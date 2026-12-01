@@ -123,9 +123,10 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
   f.sqlite.close()
 })
 
-test('LIVE-AUTH-B: the post-close window runs only the five live-effect tasks; promotion, adapt and GA stay historical',async()=>{
+test('LIVE-AUTH-B: the post-close window runs only the six live-effect tasks; promotion, adapt and GA stay historical',async()=>{
   const scopes=[
-    {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','obsidian-sync','ga-shadow-daily']},
+    // FG-11g: obsidian-sync writes the newest closed date's vault note in the window.
+    {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','ga-shadow-daily']},
     {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','linucb-reward-ledger','adapt',
       'daily-report','paper-active-postmarket','obsidian-sync','meta-learning-shadow','ga-shadow-daily']},
   ]
@@ -356,9 +357,10 @@ test('LIVE-AUTH-B: an independent effect with an unknown outcome settles as a ne
   const g=fixture(), seen:string[]=[]
   const authority=async()=>({...await g.authority(),allowed:false,runScope:'historical_replay' as const,
     reason:'next_executable_session_opened_use_snapshot_only_repair',liveEffectsAllowed:true,liveEffectsReason:'post_close_next_session_window'})
-  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket','daily-report'].includes(task)
+  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket','daily-report','obsidian-sync'].includes(task)
     ?{...success(task),status:'error' as const,summary:'Controller HTTP 504: timeout'}:success(task)}
   assert.equal(await runPostVerifyCallbackChain(g.env,g.ctx,{productionAuthority:authority,taskRunner}),'success')
+  assert.ok(seen.includes('obsidian-sync'),'the vault note runs in the post-close window')
   assert.equal(seen.at(-1),'strategy-learning')
   assert.equal((g.sqlite.prepare(`SELECT COUNT(*) n FROM post_verify_task_receipts_v1 WHERE state='post_verify_task_v1:uncertain'`).get() as any).n,0)
   f.sqlite.close(); g.sqlite.close()

@@ -103,6 +103,34 @@ async function releaseActiveRun(kv: KVNamespace, task: MaintenanceBacklogTask, r
   if (await kv.get(activeKey(task)) === runId) await kv.delete(activeKey(task))
 }
 
+const AUDIT_TERMINAL_TICKET_STATUSES = ['success', 'error', 'skipped', 'blocked']
+
+// KV reads are cached per location for up to ~60 s, so releaseActiveRun can read a
+// predecessor's id and skip deleting its own key. On 11/29 and 11/30 the 17:15 run
+// finished 20-30 s after the 17:00 run released, kept the key, and every later slot
+// skipped as `active` until the 6 h TTL closed the window. The D1 ticket is
+// strongly consistent: an owner whose ticket is already terminal is stale.
+async function auditOwnerIsTerminal(
+  env: Pick<Bindings, 'KV'> & Partial<Bindings>, ownerRunId: string, businessDate: string,
+): Promise<boolean> {
+  try {
+    const row = await databaseForDataDomain(env as Bindings, 'ops').prepare(
+      `SELECT status FROM scheduler_execution_tickets_v1 WHERE business_date=? AND task=? AND run_id=? LIMIT 1`,
+    ).bind(businessDate, 'audit-json-retention', ownerRunId).first<{ status: string }>()
+    return Boolean(row && AUDIT_TERMINAL_TICKET_STATUSES.includes(row.status))
+  } catch {
+    return false // Unreadable ticket: keep honouring the KV owner.
+  }
+}
+
+async function liveAuditOwner(
+  env: Pick<Bindings, 'KV'> & Partial<Bindings>, task: MaintenanceBacklogTask,
+  owner: string | null, runId: string, businessDate: string,
+): Promise<string | null> {
+  if (!owner || owner === runId || task !== 'audit-json-retention') return owner
+  return await auditOwnerIsTerminal(env, owner, businessDate) ? null : owner
+}
+
 function auditFailureKey(): string {
   return 'maintenance:backlog-drain:audit-json-retention:failure'
 }
@@ -261,7 +289,7 @@ export async function sendMaintenanceContinuation(
     phase: MaintenanceContinuationPhase
   },
 ): Promise<boolean> {
-  const existing = await env.KV.get(activeKey(input.task))
+  const existing = await liveAuditOwner(env, input.task, await env.KV.get(activeKey(input.task)), input.runId, input.runDate)
   if (existing && existing !== input.runId) {
     await closeSupersededAuditTicket(env, { ...input.message, runId: input.runId })
     return false
@@ -314,7 +342,8 @@ export async function enqueueMaintenanceBacklogDrain(
     const failure = await env.KV.get(auditFailureKey(), 'json') as { run_id: string; worker_version: string | null } | null
     if (failure && failure.worker_version === (env.CF_VERSION_METADATA?.id ?? null)) return { queued: false, runId: failure.run_id, reason: 'failure_cooldown' }
   }
-  if (existing) return { queued: false, runId: existing, ...(input.task === 'audit-json-retention' ? { reason: 'active' as const } : {}) }
+  const liveOwner = await liveAuditOwner(env, input.task, existing, runId, input.runDate)
+  if (liveOwner) return { queued: false, runId: liveOwner, ...(input.task === 'audit-json-retention' ? { reason: 'active' as const } : {}) }
 
   await env.KV.put(key, runId, { expirationTtl: ACTIVE_TTL_SECONDS })
   try {
@@ -514,7 +543,7 @@ export async function processMaintenanceBacklogDrain(
   const ownedMessage = { ...msg, runId }
   if (task === 'audit-json-retention') {
     if (Boolean(msg.schedulerTicketId) !== Boolean(msg.schedulerRunId) || (msg.schedulerRunId && msg.schedulerRunId !== runId)) throw new Error('maintenance_scheduler_identity_mismatch')
-    const owner = await env.KV.get(activeKey(task))
+    const owner = await liveAuditOwner(env, task, await env.KV.get(activeKey(task)), runId, msg.triggerTime)
     if (owner && owner !== runId) {
       await closeSupersededAuditTicket(env, ownedMessage)
       return // Stale delivery cannot mutate or release a successor.

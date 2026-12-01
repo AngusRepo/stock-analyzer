@@ -213,7 +213,7 @@ async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float
             fields = {"status": "skipped_deadline", "error": "function_timeout_does_not_fit_before_deadline"}
         else:
             call = await asyncio.wait_for(launch(job["function"], job["payload"]), SPAWN_TIMEOUT_S)
-            result = await asyncio.wait_for(call.get.aio(), max(1.0, deadline - clock()))
+            result = await asyncio.wait_for(call.get.aio(), max(1.0, deadline - CANCEL_TIMEOUT_S - clock()))
             fields = result_receipt_fields(result)
     except asyncio.TimeoutError:
         fields = {"status": "timeout_deadline", "error": "hard_deadline_reached"}
@@ -250,7 +250,8 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
                   "started_at": _now_iso(clock), "deadline_utc": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat(),
                   "runtime_packages": research_arms.runtime_packages()}
     try:  # what a manual rerun spawns again (ready receipts are reused, never retrained)
-        _put(bucket, f"{research_arms.cohort_prefix(cohort_id)}/request.json", request)
+        _put(bucket, f"{research_arms.cohort_prefix(cohort_id)}/request.json",  # a rerun gets its own window
+             {k: v for k, v in request.items() if k != "spawned_at"})
     except Exception:  # noqa: BLE001
         pass
     _put(bucket, run_path(cohort_id), {**run_record, "status": "waiting_for_formal_full_fit"})

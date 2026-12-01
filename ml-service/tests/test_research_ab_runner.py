@@ -202,7 +202,7 @@ def test_hang_is_cancelled_at_the_deadline(monkeypatch):
     out = asyncio.run(rr.run(request(), bucket=bucket, launch=launch, clock=clock, sleep=clock.sleep,
                              load_family_oof=family_loader()))
     # spawn under its own bound; the result wait runs exactly to the deadline (Mon 12:00 TW, 16 h out).
-    assert timeouts[:2] == [rr.SPAWN_TIMEOUT_S, 16 * 3600]
+    assert timeouts[:2] == [rr.SPAWN_TIMEOUT_S, 16 * 3600 - rr.CANCEL_TIMEOUT_S]
     receipt = json.loads(bucket.values[rr.receipt_path("c", "GNN_LEAKY", "w0")])
     assert receipt["status"] == "timeout_deadline" and cancels == [("GNN_LEAKY", "w0", True)]
     assert out["receipt_status"] == {"timeout_deadline": 1}
@@ -256,6 +256,19 @@ def test_the_deadline_counts_from_the_spawn_not_a_queued_start():
     assert calls == []
     go(request(), bucket, clock, launch)  # the same start without a spawn time runs to Wed 12:00 TW
     assert len(calls) == 1
+
+
+def test_the_stored_request_reruns_in_a_window_of_its_own():
+    spawn = rr.datetime.fromisoformat("2026-12-07T03:00:00+00:00").timestamp()  # Mon 11:00 TW
+    bucket, clock = Bucket(), Clock(spawn)
+    launch, calls, _ = launcher(bucket, clock)
+    go(request(spawned_at=spawn, research_arms_deadline_utc=None), bucket, clock, launch)  # never settles
+    stored = json.loads(bucket.values["research_ab/c/request.json"])
+    assert "spawned_at" not in stored and calls == []
+    bucket.values["r33/monthly_candidates/c/bundle.json"] = b"{}"
+    clock.t = SUNDAY_20_TW + 86400 * 6  # the next Saturday
+    out = go(stored, bucket, clock, launch)
+    assert out["receipt_status"] == {"ready": 1} and len(calls) == 1
 
 
 def test_a_formal_run_that_never_settles_trains_nothing():

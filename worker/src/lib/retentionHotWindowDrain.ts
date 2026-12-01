@@ -5,6 +5,7 @@ import { reconcileRetentionReleases } from './retentionReleaseReconciliation'
 import { retireRecentUnreleasedArchives, retireUnreleasedArchive } from './retentionOrphanArchives'
 import { releaseArchivedRows } from './retentionSourceRelease'
 import type { Bindings } from '../types'
+import { LEARNING_DRAIN_POLICY_ID, learningDatasetHotDays, loadLearningDrainGates, resolveLearningDrainSource, type LearningDrainGate } from './retentionLearningDrainGates'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
@@ -136,6 +137,7 @@ type DrainPolicyResult = {
   policy_id: RetentionHotWindowDrainPolicyId
   status: 'dry_run' | 'success' | 'error'
   cutoff_date: string
+  dataset_cutoffs: Record<string, string>
   scanned_rows: number
   archived_rows: number
   deleted_rows: number
@@ -351,6 +353,7 @@ async function runPolicy(
   let archivedBytes = 0
   const errors: string[] = []
   const blockedDatasets: string[] = []
+  const datasetCutoffs: Record<string, string> = {}
 
   // Ledger writes are lazy: a pass that archives nothing and changes no cursor writes no OPS row,
   // except one compact heartbeat a UTC day (readiness wants a drain cursor updated within 2 days;
@@ -364,12 +367,29 @@ async function runPolicy(
   }
   const deferred: DeferredCheckpoint[] = []
 
-  const drainSources = config.sources.filter(source => source.deleteTable && source.deleteKeyColumn)
-  for (const source of config.sources.filter(source => !source.deleteTable || !source.deleteKeyColumn)) {
-    const message = `cold_reader_not_verified:${source.datasetId}`
+  // D1-M3: archive-only Learning sources drain only through an active OPS dataset gate.
+  // A failed gate read keeps every gated dataset blocked; predictions and the other policies still run.
+  let gates = new Map<string, LearningDrainGate>(), gateReadFailed = false
+  if (policyId === LEARNING_DRAIN_POLICY_ID) {
+    try { gates = await loadLearningDrainGates(opsDb) } catch (error) {
+      gateReadFailed = true
+      console.error('retention_learning_gate_read_failed', error instanceof Error ? error.message.slice(0, 160) : 'unknown')
+    }
+  }
+  const resolved = config.sources.map(source => {
+    const item = resolveLearningDrainSource(source, gates)
+    return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
+  })
+  const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
+  for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
+    const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
     blockedDatasets.push(source.datasetId)
+    // Show the window this dataset would drain at (45 days for decision_log / label_matrix).
+    const blockedCutoff = policyId === LEARNING_DRAIN_POLICY_ID
+      ? dateOffset(businessDate, -learningDatasetHotDays(source.datasetId, Number(policy.hot_retention_days))) : cutoffDate
+    datasetCutoffs[source.datasetId] = blockedCutoff
     datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
-      cutoff_date: cutoffDate, candidates: 0, archived_rows: 0, deleted_rows: 0,
+      cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
       archived_bytes: 0, artifact_id: null, checksum: null, backlog_remaining: true,
       status: 'blocked', error: message })
     if (!dryRun) deferred.push({ blocked: true, cursorStatus: 'running', input: {
@@ -378,8 +398,12 @@ async function runPolicy(
       evidence: { delete_executor: false, candidate_count_known: false, dry_run: false, blocked: true, reason: message },
     } })
   }
-  for (const configured of drainSources) {
-    const floorCutoff = retentionHotDrainCutoff(businessDate, Number(policy.hot_retention_days), configured.datasetId)
+  for (const { source: configured, hotRetentionDays: datasetHotDays } of drainSources) {
+    // A gated dataset carries its own hot window (e.g. 45 days); others use the policy window.
+    // The reader floor (predictions: 120 + 7 days) still bounds either one.
+    const hotDays = datasetHotDays ?? Number(policy.hot_retention_days)
+    const floorCutoff = retentionHotDrainCutoff(businessDate, hotDays, configured.datasetId)
+    datasetCutoffs[configured.datasetId] = floorCutoff
     const sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
     // Set between the R2 archive write and a committed delete; a failure in between leaves an orphan.
     let unreleased: { artifact_id: string; checksum: string } | null = null
@@ -464,7 +488,7 @@ async function runPolicy(
           dataset_id: source.datasetId,
           source_domain: source.sourceDomain,
           cutoff_date: sourceCutoff,
-          hot_retention_days: Number(policy.hot_retention_days),
+          hot_retention_days: hotDays,
           cold_retention_days: Number(policy.cold_retention_days),
           source_schema_sql: schema.sql,
           row_checksum: await sha256Text(JSON.stringify(rows)),
@@ -616,6 +640,8 @@ async function runPolicy(
     policy_id: policyId,
     status: errors.length ? 'error' : dryRun ? 'dry_run' : 'success',
     cutoff_date: cutoffDate,
+    // Per-dataset cutoffs; cutoff_date above is the policy default window.
+    dataset_cutoffs: datasetCutoffs,
     scanned_rows: scannedRows,
     archived_rows: archivedRows,
     deleted_rows: deletedRows,

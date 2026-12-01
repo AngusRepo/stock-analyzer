@@ -18,8 +18,6 @@ import { refreshStrategyMarginalEdgeV4 } from '../src/lib/strategyMarginalEdgeV4
 import { adminConfigCoreRoutes } from '../src/routes/adminConfigCoreRoutes'
 import { reconcileAtomicNavCandidates as reconcileOriginalAtomic } from '../src/lib/strategyAtomicNavLifecycle'
 import { registryRowToStrategySpec } from '../src/lib/strategyLearning'
-import { readStrategyNavEvidence } from '../src/lib/strategyNavEvidence'
-import { adminReadRoutes } from '../src/routes/adminReadRoutes'
 import { loadPromotedStrategyRouteCalibration, STRATEGY_ROUTE_CALIBRATION_ARTIFACT_VERSION,
   STRATEGY_ROUTE_CHALLENGER_VERSION } from '../src/lib/strategyRouteCalibration'
 
@@ -36,7 +34,7 @@ const reconciliationRequest = { business_date: original.payload.evaluation_busin
   candidates: original.payloads.map((payload: any) => ({ artifact_id: payload.artifact_id,
     artifact_checksum: payload.artifact_checksum, baseline_checksum: payload.prospective_validation.nav_validation.baseline_checksum })) }
 async function fixture(run: (db: D1Database, refreshSource: () => Promise<void>) => Promise<void>,
-  controllerObservedAt = () => original.now, strategyResponse = (value: any) => value) {
+  controllerObservedAt = () => original.now) {
   const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("private") } }', d1Databases: ['LEARNING'] })
   try {
     const db = await mf.getD1Database('LEARNING') as unknown as D1Database
@@ -133,14 +131,6 @@ async function fixture(run: (db: D1Database, refreshSource: () => Promise<void>)
     }
     await withPaperExecutionScope({ accountId: 1, nowMs: now.getTime(), environment: env,
       databases: { learning: db, ops: db, market: db }, fetchFrozen: async (url, init) => {
-        if (String(url) === 'https://controller.invalid/nav/strategy-evidence') {
-          assert.equal(new Headers(init?.headers).get('X-Controller-Token'), env.ML_CONTROLLER_SECRET)
-          const request = JSON.parse(String(init?.body))
-          const selected = original.strategy_evidence.find((e: any) => e.strategy_id === request.strategy_id
-            && e.strategy_version === request.strategy_version && e.as_of_date === request.business_date)
-          assert(selected, 'only original strategy evidence may be displayed')
-          return Response.json(strategyResponse(structuredClone(selected)))
-        }
         assert.equal(String(url), 'https://controller.invalid/nav/policy-decision')
         assert.equal(new Headers(init?.headers).get('X-Controller-Token'), env.ML_CONTROLLER_SECRET)
         const request = JSON.parse(String(init?.body))
@@ -156,25 +146,6 @@ async function fixture(run: (db: D1Database, refreshSource: () => Promise<void>)
 }
 
 const publish = (db: D1Database) => adoptNavAtomicStrategy(db, env, original.payload, readConfig, now)
-test('strategy evidence rejects altered identity, omitted comparisons and changed original NAV bytes', async () => {
-  let mutate = (value: any) => value
-  await fixture(async db => {
-    const source = original.strategy_evidence[0]
-    const input = { strategy_id: source.strategy_id, strategy_version: source.strategy_version, business_date: source.as_of_date }
-    const before = await state(db)
-    for (const change of [
-      (v: any) => { v.strategy_version = 'wrong' },
-      (v: any) => { v.entries.pop() },
-      (v: any) => { v.entries[0].nav.decision_payload_json += ' ' },
-      (v: any) => { v.entries[0].nav.mean_daily_nav_delta = -99 },
-      (v: any) => { v.entries[0].artifact_checksum = '0'.repeat(64) },
-    ]) {
-      mutate = value => { change(value); return value }
-      await assert.rejects(() => readStrategyNavEvidence(env, input), /strategy_nav_original_evidence_invalid/)
-      assert.deepEqual(await state(db), before)
-    }
-  }, () => original.now, value => mutate(value))
-})
 const readOnly = (db: D1Database) => new Proxy(db, { get(target, key) {
   if (key === 'prepare') return (sql: string) => { assert.match(sql, /^\s*SELECT\b/i); return target.prepare(sql) }
   if (key === 'batch' || key === 'exec') return () => assert.fail('lifecycle reconciliation must not write')
@@ -206,12 +177,6 @@ test('Atomic publication uses request clock after receipt lookup, not the earlie
 
 test('Atomic admin API requires real service authentication before any data access', async () => {
   const bindings = { STOCKVISION_AUTH_TOKEN: 'atomic-local-test-service-token', ENVIRONMENT: 'production' } as any
-  for (const headers of [{}, { authorization: 'Bearer wrong-token' }]) {
-    const response = await adminReadRoutes.request('https://fixture.invalid/api/admin/strategy/nav-evidence', { headers }, bindings)
-    assert.equal(response.status, 401)
-  }
-  assert.equal((await adminReadRoutes.request('https://fixture.invalid/api/admin/strategy/nav-evidence', {
-    headers: { authorization: 'Bearer atomic-local-test-service-token' } }, bindings)).status, 400)
   for (const route of ['promote', 'reconcile']) {
   const path = 'https://fixture.invalid/api/admin/config/strategy-atomic/' + route
   for (const headers of [{}, { authorization: 'Bearer wrong-token' }]) {
@@ -231,16 +196,6 @@ const state = async (db: D1Database) => ({
 
 test('original numerical NAV PASS atomically publishes original registry, weights and immutable receipt', async () => fixture(async db => {
   const before = await state(db)
-  const readEvidence = async () => Promise.all(original.strategy_evidence.map(async (source: any) => {
-    const displayed = await readStrategyNavEvidence(env, { strategy_id: source.strategy_id,
-      strategy_version: source.strategy_version, business_date: source.as_of_date })
-    assert.deepEqual(displayed.entries.map(({ publication, ...entry }: any) => entry), source.entries)
-    return displayed
-  }))
-  const shadow = await readEvidence()
-  assert(shadow.every(e => e.current_replacement_owner === 'legacy_atomic_v7'))
-  assert(shadow.every(e => e.entries.every((entry: any) => entry.publication === null)))
-  assert.deepEqual(await state(db), before)
   const uncommitted = await reconcileAtomicNavCandidates(readOnly(db), env, reconciliationRequest, now)
   assert(uncommitted.entries.every(row => row.state === 'candidate'))
   assert.deepEqual(await state(db), before)
@@ -248,11 +203,6 @@ test('original numerical NAV PASS atomically publishes original registry, weight
   assert.equal(result.complete, true)
   assert.equal(result.serving_activation_verified, false)
   const after = await state(db), replacement = original.payload.policy_definition.replacement
-  const adoptedEvidence = await readEvidence()
-  assert(adoptedEvidence.every(e => e.current_replacement_owner === 'original_paired_daily_nav'))
-  assert(adoptedEvidence.some(e => e.entries.some((entry: any) => entry.publication?.historical_publication_verified)))
-  assert.deepEqual(await state(db), after)
-  fs.writeFileSync(process.env.NAV_ATOMIC_PUBLICATION_FIXTURE! + '.strategy.json', JSON.stringify({ shadow, adopted: adoptedEvidence }))
   assert.equal(after.registry!.find((row: any) => row.strategy_id === replacement.candidateId)!.status, 'active')
   assert.equal(after.registry!.find((row: any) => row.strategy_id === replacement.incumbentId)!.status, 'candidate')
   assert.equal(result.policy.weights[replacement.candidateId], 1)

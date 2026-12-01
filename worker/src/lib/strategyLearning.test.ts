@@ -5,7 +5,6 @@ import {
 } from './strategySpec'
 import * as fs from 'node:fs'
 import {
-  applyStrategyAdaptivePolicyThresholds,
   buildStrategyAdaptivePolicyState,
   buildStrategyDecisionRows,
   buildStrategyRewardDailyStatsRows,
@@ -1480,8 +1479,6 @@ runStrategyCandidateDailyFeatureHydrationTest().catch((error) => {
   assert(policy.threshold_deltas[spec.id] == null, 'performance evidence must not rewrite immutable strategy label thresholds')
   assert(policy.lifecycle_recommendations[spec.id].automatic_effect === 'weight_only', 'adaptive policy may only change contribution weight')
   assert(policy.lifecycle_recommendations[spec.id].recommended_status === 'active', 'five-day diagnostics alone must neither demote nor zero the incumbent')
-  const applied = applyStrategyAdaptivePolicyThresholds([spec], policy)
-  assert(applied[0].thresholds.minVolumeExpansion20 === spec.thresholds.minVolumeExpansion20, 'immutable strategy thresholds must remain unchanged')
 }
 
 {

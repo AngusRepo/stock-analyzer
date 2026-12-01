@@ -1143,35 +1143,6 @@ adminWriteRoutes.post('/api/admin/strategy/reward-ledger/refresh', async (c) => 
   })
 })
 
-adminWriteRoutes.post('/api/admin/strategy/policy-state/refresh', async (c) => {
-  const authError = await requireAdminOrServiceToken(c)
-  if (authError) return authError
-
-  type Body = {
-    date?: string
-    dry_run?: boolean
-  }
-  const body = await c.req.json<Body>().catch(() => ({} as Body))
-  const dryRun = body.dry_run !== false
-  if (!dryRun && c.req.header('X-Confirm-Strategy-Learning') !== 'true') {
-    return c.json({
-      error: 'Strategy adaptive policy refresh requires header X-Confirm-Strategy-Learning: true',
-      hint: 'Run dry_run first. This persists shadow policy state only; it never changes production strategy, model vote, deploy or trading.',
-    }, 400)
-  }
-  const { refreshStrategyAdaptivePolicyState } = await import('../lib/strategyLearning')
-  const report = await refreshStrategyAdaptivePolicyState(databaseForDataDomain(c.env, 'learning'), {
-    date: body.date ?? c.req.query('date') ?? twToday(),
-    dryRun,
-  })
-  return c.json({
-    ...report,
-    note: dryRun
-      ? 'dry_run only; POST dry_run=false with X-Confirm-Strategy-Learning:true to persist shadow adaptive policy state'
-      : 'Strategy adaptive policy shadow state persisted; production strategy remains unchanged until explicit Wei approval and promotion wiring.',
-  })
-})
-
 adminWriteRoutes.post('/api/admin/strategy/production-policy/recover', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
@@ -1257,7 +1228,7 @@ adminWriteRoutes.post('/api/admin/strategy/production-policy/recover', async (c)
   ])
   const [policy, specsResult] = await Promise.all([
     refreshStrategyAdaptivePolicyState(learningDb, { date, dryRun: true }),
-    listStrategySpecsForLearning(learningDb, { applyAdaptivePolicy: false }),
+    listStrategySpecsForLearning(learningDb),
   ])
   const eligibleStrategyIds = policy.promotion_gate
     .filter((gate) => gate.allocation_eligible === true)

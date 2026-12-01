@@ -335,6 +335,32 @@ def test_scaler_window_wait_covers_idle_wait_and_mutation_budget():
     assert not rollout.same_tw_day('2026-10-27T15:59:00+00:00', datetime(2026, 10, 27, 16, 1, tzinfo=timezone.utc))
 
 
+def test_grant_readback_waits_out_a_stale_404_and_nothing_else():
+    grant = {'approval_checksum': 'a' * 64}
+    start = datetime(2026, 11, 30, 9, 5, tzinfo=timezone.utc)
+
+    def run(replies):
+        clock, reads, slept = [start], [], []
+
+        def read(key):
+            reads.append(key)
+            return replies[min(len(reads), len(replies)) - 1]
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += timedelta(seconds=seconds)
+        return rollout.kv_readback_matches(read, 'k', grant, clock=lambda: clock[0], sleep=sleep), len(reads), slept
+    found = {'http_status': 200, 'body': grant}
+    missing = {'http_status': 404, 'body': {}}
+    # 2026-11-30: the key read 404 just before the write, and again 20 s after it.
+    assert run([missing, missing, missing, missing, found]) == (True, 5, [5.0] * 4)
+    assert run([found]) == (True, 1, [])
+    matched, reads, slept = run([missing])
+    assert not matched and sum(slept) >= rollout.KV_READBACK_WINDOW.total_seconds() and reads == len(slept) + 1
+    assert run([{'http_status': 200, 'body': {'approval_checksum': 'b' * 64}}]) == (False, 1, [])
+    assert run([{'http_status': 500, 'body': {}}, found]) == (False, 1, [])
+
+
 def gate(at, **overrides):
     values = dict(observed_at=tw('2026-10-27T10:00').isoformat(), deadline=None, remote_sha=SHA, release_sha=SHA)
     values.update(overrides)

@@ -572,7 +572,9 @@ def _held_table_world(prepare_world, monkeypatch, estimator):
     prepare_world.args.serving_table.write_text(json.dumps(held))
     seen = []
 
-    def rebuild(bundle, *, bucket, ops_query, round_trip_cost, estimator):
+    def rebuild(bundle, *, bucket, ops_query, round_trip_cost, estimator, admission_of):
+        # Plan A: the table's own extreme-vol gate (its recorded parameters) is what gets rebuilt.
+        assert admission_of == held
         seen.append(estimator)
         return held, {'passed': True}
     monkeypatch.setattr(serving, 'rebuild_and_check', rebuild)

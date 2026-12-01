@@ -1,4 +1,4 @@
-import { predictionModelOrder } from './alphaModelRoster'
+import { predictionModelOrder, R33_CHALLENGER_ALPHA_MODELS } from './alphaModelRoster'
 export interface MlVoteSummary {
   bullish: number
   bearish: number
@@ -192,7 +192,8 @@ export const ALPHA_PREDICTION_MODEL_NAMES = [
   ...TIMESFM_SIDECAR_MODEL_NAMES,
 ] as const
 
-const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES]
+// A published R33 roster may also hold the servable market-conditioner challengers (N13).
+const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES, ...R33_CHALLENGER_ALPHA_MODELS]
 const TRACKED_MODEL_NAME_SET = new Set<string>(TRACKED_MODEL_NAMES)
 const DEFAULT_SPARSE_ALLOCATION_CONTROLLER = 'OnlinePortfolioBandit'
 

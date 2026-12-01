@@ -2,10 +2,12 @@
  * and thresholds, the latest monthly training run, and the next monthly run from the Scheduler manifest
  * (p4_sources.md §2A). The roster check is the main Worker's publishedAlphaModelOrderProjected; the roster is never
  * read from model_champion_pointers or ACTIVE_ALPHA_MODELS, which still list retired models (p4 F2).
- * Models excluded from training (R33_EXCLUDED_MODELS) have no registry rows: only what was trained is shown. */
+ * Models excluded from training (R33_EXCLUDED_MODELS) have no registry rows: only what was trained is shown.
+ * latest_roster_selection: the newest monthly roster selection (r33_roster_selection_v1, learning 0076), every
+ * candidate's per-gate evidence including the ones the gate kept out (they never get a registry row). */
 import schedulerManifest from '../../../infra/gcp-scheduler-jobs.json'
 import { publishedAlphaModelOrderProjected } from '../lib/alphaModelRoster'
-import { addDays, TW_OFFSET_MS, type MonitoringEnv } from './env'
+import { addDays, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
 
 export const MONTHLY_JOB_ID = 'active8-oof-monthly'
 /** Two monthly cycles: the latest run is still found after one skipped (or paused) month. */
@@ -38,6 +40,15 @@ type GateRow = { artifact_id: string; model_name: string; version: string; state
   promotion_decision: string; updated_at: string; oos_ic: number | null; min_oos_ic_mean: number | null
   weak_oos_ic_mean: number | null; strong_oos_ic_mean: number | null; max_pbo: number | null }
 type RunRow = { training_run_id: string | null; source_run_date: string | null; updated_at: string }
+type SelectionRow = { cohort_id: string; manifest_checksum: string; knowledge_cutoff_date: string; schema_version: string
+  status: string; selected_json: string; evidence_json: string; receipt_path: string; receipt_checksum: string; created_at: string }
+
+export const SELECTION_TABLE = 'r33_roster_selection_v1'
+export const SELECTION_EVIDENCE_SCHEMA = 'r33-roster-selection-evidence-v1'
+// The newest selection as of the TW date: a SEARCH on idx_r33_roster_selection_latest, one row.
+const SELECTION_SQL = `SELECT cohort_id, manifest_checksum, knowledge_cutoff_date, schema_version, status, selected_json,
+       evidence_json, receipt_path, receipt_checksum, created_at FROM ${SELECTION_TABLE}
+ WHERE knowledge_cutoff_date <= ? ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 1`
 
 function parseJson(text: string | null): unknown {
   if (text == null) return null
@@ -52,6 +63,80 @@ const gate = (row: GateRow | undefined) => ({
   strong_oos_ic_mean: row?.strong_oos_ic_mean ?? null, max_pbo: row?.max_pbo ?? null,
   live_gate_status: row?.live_gate_status ?? null, promotion_decision: row?.promotion_decision ?? null,
 })
+
+type Obj = Record<string, any>
+const obj = (value: unknown): Obj => value && typeof value === 'object' && !Array.isArray(value) ? value as Obj : {}
+const val = <T = unknown>(value: T | undefined): T | null => value === undefined ? null : value
+
+/** One flat row per candidate (Grafana table): every field present, an uncomputed value null next to its reason code. */
+export function selectionCandidateRow(candidate: unknown) {
+  const row = obj(candidate)
+  const leakage = obj(row.leakage)
+  const signal = obj(row.signal)
+  const tail = obj(row.tail_guard)
+  const block = obj(row.block_precheck)
+  const folds = Array.isArray(leakage.folds) ? leakage.folds.map(obj) : []
+  return {
+    model_name: val(row.model_name), family: val(row.family), is_challenger: val(row.is_challenger), market_block: val(row.market_block),
+    // passed_all_gates: the candidate's own gates (block_precheck, no_oof, leakage, signal, tail_guard);
+    // in_roster: in the S that was sealed (false when fail_closed).
+    passed_all_gates: val(row.passed_all_gates), in_roster: val(row.in_roster), first_failed_gate: val(row.first_failed_gate),
+    failed_gates: Array.isArray(row.failed_gates) ? row.failed_gates : [],
+    failed_gates_text: Array.isArray(row.failed_gates) ? row.failed_gates.join(',') : '',
+    // block_precheck: the challenger's market block cannot be full-fit; every later gate is null with a reason.
+    block_precheck_passed: val(block.passed), block_precheck_reason: val(block.reason),
+    leakage_passed: val(leakage.passed), leakage_reason: val(leakage.reason),
+    leakage_failed_folds: folds.filter((fold) => fold.passed === false).map((fold) => `${fold.fold_id}:${fold.reason}`).join(','),
+    leakage_folds: folds.map((fold) => ({ fold_id: val(fold.fold_id), passed: val(fold.passed), reason: val(fold.reason),
+      test_start: val(fold.test_start), train_label_known_max: val(fold.train_label_known_max), source_reason: val(fold.source_reason) })),
+    signal_passed: val(signal.passed), signal_reason: val(signal.reason), ic_mean: val(signal.mean_ic),
+    rw_p_adj: val(signal.rw_p_adj), rw_p_adj_threshold: val(signal.rw_p_adj_threshold),
+    hac90_lower: val(signal.hac90_lower), hac90_lower_threshold: val(signal.hac90_lower_threshold), hac90_upper: val(signal.hac90_upper),
+    signal_days: val(signal.signal_days), own_signal_days: val(signal.own_signal_days), in_rw_family: val(signal.in_rw_family),
+    rw_family_size: val(signal.rw_family_size),
+    tail_guard_passed: val(tail.passed), tail_guard_reason: val(tail.reason), tail_guard_value: val(tail.hac90_upper),
+    tail_guard_limit: val(tail.threshold), tail_guard_days: val(tail.days), tail_guard_min_days: val(tail.min_days),
+    tail_guard_folds: Array.isArray(tail.folds) ? tail.folds : [],
+  }
+}
+
+/** The selection row as served: parsed evidence, flat candidate rows in slot order, composite checks as rows. */
+export function rosterSelection(row: SelectionRow | null, error: string | null) {
+  if (error) return { available: false, reason: 'selection_read_failed', error, selection: null }
+  if (!row) return { available: false, reason: 'no_selection_row', error: null, selection: null }
+  const parsed = parseJson(row.evidence_json)
+  const evidence = obj(parsed)
+  const composite = obj(evidence.composite)
+  const checks = obj(composite.checks)
+  return {
+    available: true, reason: null, error: null,
+    selection: {
+      cohort_id: row.cohort_id, manifest_checksum: row.manifest_checksum, knowledge_cutoff_date: row.knowledge_cutoff_date,
+      schema_version: row.schema_version, schema_supported: row.schema_version === SELECTION_EVIDENCE_SCHEMA,
+      status: row.status, selected: parseJson(row.selected_json), reasons: Array.isArray(evidence.reasons) ? evidence.reasons : [],
+      passed_per_model: Array.isArray(evidence.passed_per_model) ? evidence.passed_per_model : [],
+      // Challenger block precheck (before selection): {alias: reason} refused, and the precheck receipt summary.
+      block_precheck: val(evidence.block_precheck), block_precheck_receipt: val(evidence.block_precheck_receipt),
+      receipt_path: row.receipt_path, receipt_checksum: row.receipt_checksum, created_at: row.created_at,
+      rule: val(evidence.rule), folds: Array.isArray(evidence.folds) ? evidence.folds : [],
+      signal_days: val(evidence.signal_days), rw_family: Array.isArray(evidence.rw_family) ? evidence.rw_family : [],
+      candidates: (Array.isArray(evidence.candidates) ? evidence.candidates : []).map(selectionCandidateRow),
+      composite: {
+        models: Array.isArray(composite.models) ? composite.models : [], passed: val(composite.passed), reason: val(composite.reason),
+        round_trip_cost: val(composite.round_trip_cost), pool_days: val(composite.pool_days),
+        checks: Object.entries(checks).map(([check, item]) => {
+          const c = obj(item)
+          return { check, label: val(c.label), statistic: val(c.statistic), value: val(c.value), mean: val(c.mean), se: val(c.se),
+            n: val(c.n), threshold: val(c.threshold), passed: val(c.passed), reason: val(c.reason) }
+        }),
+      },
+      serving_at_selection: val(evidence.serving_at_selection), serving_kept: val(evidence.serving_kept),
+      // Nested walk-forward is report-only: it never decides S.
+      nested_report: val(evidence.nested_report),
+      evidence_parse_error: typeof parsed === 'string' ? 'evidence_json_not_json' : null,
+    },
+  }
+}
 
 const DOWS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
 
@@ -76,11 +161,14 @@ export function nextFirstWeekdayRun(schedule: string, timeZone: string | undefin
 export async function modelRosterReport(env: MonitoringEnv, nowMs: number) {
   const db = env.LEARNING_DB
   const since = addDays(new Date(nowMs).toISOString().slice(0, 10), -REGISTRY_WINDOW_DAYS)
-  const [order, pointer, runs] = await Promise.all([
+  const [order, pointer, runs, selection] = await Promise.all([
     publishedAlphaModelOrderProjected(db).then((models) => ({ models, error: null as string | null }),
       (error: unknown) => ({ models: [] as string[], error: error instanceof Error ? error.message : String(error) })),
     db.prepare(POINTER_SQL).first<Pointer>(),
     db.prepare(RUNS_SQL).bind(...REGISTRY_STATES, since).all<RunRow>(),
+    // Its own failure (e.g. the table before learning 0076 is applied) never takes down the roster report.
+    db.prepare(SELECTION_SQL).bind(twDate(nowMs)).first<SelectionRow>().then((row) => ({ row, error: null as string | null }),
+      (error: unknown) => ({ row: null, error: error instanceof Error ? error.message : String(error) })),
   ])
   // No pointer row: publishedAlphaModelOrderProjected falls back to the legacy eight; say so instead of showing them as live.
   const rosterStatus = order.error ? 'invalid' : pointer ? 'published' : 'no_pointer_legacy_default'
@@ -126,6 +214,7 @@ export async function modelRosterReport(env: MonitoringEnv, nowMs: number) {
       models: gateRows.filter((row) => row.training_run_id === latestRun.training_run_id)
         .sort((a, b) => a.model_name.localeCompare(b.model_name)).map((row) => ({ model_name: row.model_name, artifact_id: row.artifact_id, ...gate(row) })),
     } : null,
+    latest_roster_selection: rosterSelection(selection.row, selection.error),
     // The repo manifest's schedule and desiredState; the live Cloud Scheduler state (ENABLED/PAUSED) is not visible here.
     next_monthly_run: job ? {
       job_id: job.id, schedule: job.schedule, time_zone: job.timeZone ?? null, repo_desired_state: job.desiredState ?? 'ENABLED',

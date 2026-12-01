@@ -16,6 +16,7 @@ import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4As
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
 import { displayQuoteSymbols, projectDisplayQuotes } from '../lib/paperDisplayQuotes'
 import { readSwingState } from '../lib/paperSwingLifecycle'
+import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { verifyJWT }  from '../lib/auth'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
@@ -40,7 +41,9 @@ import { premarketPublicationDisplayMeta, projectExpiredRunHistory } from '../li
 import { computePaperTotalValue, getUnsettledSettlementSummary } from '../lib/paperAccountValue'
 import { corporateAccountRiskBounds } from '../lib/paperCorporateActions'
 import { isTwIntradayTradingMinute } from '../lib/twMarketSession'
-import { normalizeTwLimitPrice } from '../lib/twMarketRules'
+import { buildTwOrderLegs, normalizeTwLimitPrice } from '../lib/twMarketRules'
+import { twLotFirstMatchMinute } from '../lib/twEquityMarketContract'
+import { paperExecutionNow } from '../lib/paperExecutionScope'
 import { buildStockVisionOrderIntent, buildStockVisionSellOrderIntent } from '../lib/stockvisionOrderIntent'
 import {
   extractTwEquityExitFusionAnchorsFromOrderNote,
@@ -863,6 +866,9 @@ paper.get('/positions', async (c) => {
   const l4Context = positions?.length
     ? await loadPositionL4Context(c.env, new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10))
     : { status: 'unavailable' as const, reason: 'no_positions' }
+  const swingCfg = positions?.length ? await getTradingConfig(c.env.KV).catch(() => null) : null
+  const swingClosed = closureMemo(c.env.KV)
+  const swingToday = twToday()
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
@@ -877,6 +883,9 @@ paper.get('/positions', async (c) => {
     const unrealizedPnlPct = costBasis > 0 ? (unrealizedPnl / costBasis * 100) : 0
     const rawCanonicalLifecycle = normalizeCanonicalTradeLifecycle(pos.trade_lifecycle_json) ?? canonicalLifecycleMap.get(pos.symbol) ?? null
     const swing=readSwingState(rawCanonicalLifecycle)
+    const swingExit = swing
+      ? swingCfg ? await swingExitView(swing, swingCfg, swingToday, swingClosed) : { error: 'trading_config_unavailable' }
+      : null
     const calibration = swing ? null : resolveS12TwCalibrationArtifact(s12CalibrationArtifacts, {
       entryCohort: s12TwEntryCohortFromState(rawCanonicalLifecycle?.entry?.s12?.state),
       marketSegment: marketBySymbol.get(pos.symbol) ?? 'UNKNOWN',
@@ -933,6 +942,7 @@ paper.get('/positions', async (c) => {
           }
         : null,
       canonical_trade_lifecycle: canonicalLifecycle,
+      swing_exit: swingExit,
       l4_assessment: positionL4Assessment(l4Context, pos.symbol),
     }
   }))
@@ -1555,6 +1565,15 @@ paper.post('/sell', async (c) => {
 
   if (!symbol) return c.json({ error: '缺少 symbol' }, 400)
   if (!sharesRaw || sharesRaw <= 0) return c.json({ error: 'shares 必須為正整數' }, 400)
+  // M2: a manual sell has no book time, so the lot's first-match minute alone gates it (odd lot 09:10 until 2026-12-07).
+  const sellNowMs = paperExecutionNow()
+  const sellTw = new Date(sellNowMs + 8 * 3600_000)
+  const sellMinute = sellTw.getUTCHours() * 60 + sellTw.getUTCMinutes()
+  const preMatchLeg = buildTwOrderLegs(sharesRaw).find((leg) => sellMinute < twLotFirstMatchMinute(leg.lotType, sellNowMs))
+  if (preMatchLeg) {
+    const reason = preMatchLeg.lotType === 'odd_lot' ? 'tw_equity_odd_lot_waiting_first_match' : 'tw_equity_board_lot_waiting_open_match'
+    return c.json({ error: '首撮前不成交，請在該 lot 首次撮合後再賣出', reason }, 409)
+  }
 
   // Check available position before selling.
   const pos = await paperDomainDatabase(c.env).prepare(

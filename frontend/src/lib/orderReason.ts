@@ -67,6 +67,7 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   l4_target_missing: '缺 L4 目標權重',
   l4_target_reconciliation: 'L4 目標與持倉對帳中',
   l4_target_remaining: 'L4 目標尚有剩餘股數',
+  l4_target_capped: 'L4 目標受預算或上限限制，進場完成',
   l4_sparse_weight: 'L4 權重過小，不進場',
   l4_distribution_execution_plan_expired: 'L4 執行計畫已過期',
   l4_distribution_execution_plan_not_found: '找不到 L4 執行計畫',
@@ -185,10 +186,14 @@ export function humanOrderReason(order: any): OrderReasonView {
   const entry = money(note.ml_entry)
   if (entry) {
     const parts = [`計畫進場 ${entry}`]
-    const stop = money(note.ml_stop)
-    const t1 = money(note.ml_t1)
+    // Show the stop and target armed at the fill (effective_*). The ML plan prices stay in the raw
+    // note only: a swing position never exits on them.
+    const swing = typeof note.exit_input_source === 'string' && note.exit_input_source.startsWith('swing_')
+    const stop = money('effective_initial_stop' in note ? note.effective_initial_stop : note.ml_stop)
+    const t1 = swing ? null : money('effective_tp1' in note ? note.effective_tp1 : note.ml_t1)
     if (stop) parts.push(`停損 ${stop}`)
     if (t1) parts.push(`目標 ${t1}`)
+    if (swing) parts.push('無目標價')
     return { text: parts.join(' · '), raw }
   }
   if (note.reason) return { text: humanEntryReason(note.reason, fallback), raw }

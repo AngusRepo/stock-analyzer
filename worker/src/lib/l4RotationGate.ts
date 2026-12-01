@@ -19,7 +19,7 @@ import { validateOrder } from './validateOrder'
 import { getRiskConfig } from './riskConfig'
 import { getAvailableCash } from './dateUtils'
 import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
-import { readL4EntryContinuation } from './l4EntryContinuation'
+import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryContinuation'
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
 
 export interface RotationCandidateEvidence {grossCredit:number;preparedGross:number;validUntilMs?:number}
@@ -50,8 +50,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     // Credits disappear if the replacement has since exited. Price appreciation is not a fill.
     const retained=Math.min(qty,Number(holding?.shares ?? 0))
     evidence[replacement]={grossCredit:qty>0?gross*retained/qty:0,preparedGross:0}
-    const auth=fills.length?parsePaperOrderNote(fills[0].note).entry_authorization as {requestedShares:number;maxPrice:number}|undefined:null
-    if(auth && retained===qty && qty===auth.requestedShares)
+    const auth=fills.length?parsePaperOrderNote(fills[0].note).entry_authorization as {id:string;requestedShares:number;maxPrice:number}|undefined:null
+    // A completed entry (its whole target, or a target capped short by budget or caps) earns the allowance.
+    if(auth && retained===qty && (qty===auth.requestedShares || await readL4EntryCappedCompletion(env,date,replacement,auth.id,qty)))
       evidence[replacement].grossCredit+=Number(auth.maxPrice) // One legal-share rounding allowance, once per leg.
   }
   if(rotationCreditsSatisfied(rule.credits!,evidence,paperExecutionNow()))return {satisfied:true,reason:'selected_fills_confirmed'}
@@ -59,7 +60,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const riskCfg=await getRiskConfig(env.KV)
   if(riskCfg.system.killSwitch)return {satisfied:false,reason:'kill_switch'}
   const pending=(await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})).pendingBuys
-  const assessor=createSwingEntryAssessor(env,date,cfg.position.maxEntryChasePct)
+  // L4-FILL-WINDOW-EXTEND: a held replacement's continuation keeps the deadline fixed at its first fill.
+  const continuationDeadlines=new Map<string,number>()
+  const assessor=createSwingEntryAssessor(env,date,cfg.position.maxEntryChasePct,async pending=>continuationDeadlines.get(pending.symbol)??null)
   const after=input.positions.map(p=>({...p,shares:Number(p.shares)-(p.symbol===symbol?input.reduceShares:0)})).filter(p=>p.shares>0)
   const simulationPrices=new Map(input.prices)
   let afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
@@ -82,6 +85,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const held=after.find(p=>p.symbol===replacement)
     const continuation=held?await readL4EntryContinuation(env,date,replacement,plan.plan_id,plan.execution_review.checksum):null
     if(held && !continuation)continue
+    if(continuation && continuation.remainingShares>0)continuationDeadlines.set(replacement,continuation.continuationUntilMs)
     if(!held && (after.length>=Math.min(cfg.position.maxPositions,plan.constraints.max_positions??Infinity) || entryCount>=riskCfg.order.maxDailyBuyOrders))continue
     const sector=sectors.get(replacement)??'UNKNOWN'
     if(!held && after.filter(p=>(sectors.get(p.symbol)??'UNKNOWN')===sector).length>=riskCfg.position.maxPerSector)continue
@@ -89,7 +93,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     let book=books.get(replacement)
     if(!book || book.ask==null || book.last<=0)continue
     const assessment=(await assessor(candidate,book.last,book)).assessment,auth=swingExecutionAuthorization(assessment)
-    if(!auth || paperExecutionNow()>=auth.submitUntilMs || book.ask>auth.maxBuyPrice)continue
+    if(!auth || paperExecutionNow()>=(continuation?.continuationUntilMs??auth.submitUntilMs) || book.ask>auth.maxBuyPrice)continue
     book=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
     if(!book || book.ask==null || book.ask>auth.maxBuyPrice)continue
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
@@ -130,7 +134,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       maxAgeMs:Number((env as any).EXECUTION_BOOK_MAX_AGE_MS??1500),observations:[shioajiBookObservation(fresh)]})
     if(current.status!=='ready')continue
     const depth=matchPaperOrderAgainstAuthoritativeDepth({snapshot:current,requestedShares:quantity,limitPrice})
-    const expires=Math.min(auth.submitUntilMs,continuation?.authorization.expiresAtMs??Infinity,
+    const expires=Math.min(continuation?.continuationUntilMs??auth.submitUntilMs,
       paperExecutionNow()+current.maxAgeMs-(current.ageMs??current.maxAgeMs))
     evidence[replacement].preparedGross=depth.filledShares*(depth.averageFillPrice??0)
     evidence[replacement].validUntilMs=expires;deadline=Math.min(deadline,expires)

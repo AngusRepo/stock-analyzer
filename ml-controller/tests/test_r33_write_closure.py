@@ -11,7 +11,7 @@ import pytest
 from graphs import daily_pipeline_v2 as pipeline
 from services import r33_rank_pool as rank_pool
 from services.r33_calibration_job import POOL_SOURCE
-from services.r33_isotonic_calibration import MODELS
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster
 from services.r33_serving_inputs import COVERAGE_LOG_CRON, coverage_log, write_coverage_log
 from test_r33_l4_equal7 import DAY, IDENTITY, POOL, _ensemble, _prediction
 

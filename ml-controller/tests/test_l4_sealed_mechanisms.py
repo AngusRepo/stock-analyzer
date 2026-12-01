@@ -67,6 +67,28 @@ def test_preseal_comparisons_and_3374_conditional_exit_use_only_chosen_legs():
     assert saved['scenario_probability_policy']=='stress_only_no_invented_probabilities'
     assert result['proof']['within_tolerance']
 
+def test_a_reduction_within_tolerance_is_held_in_rules_and_stress_scenarios_alike():
+    # 11/27 9925 at a 2.8 fee discount: target 1 ulp below current (NT$6.6e-12 of NAV). No rule is
+    # sealed for it, and the stress scenarios must not look one up (KeyError aborted the whole run).
+    args,result=allocation(excluded_pairs=[['3374','2327']])
+    config={'schema_version':SCHEMA,'rotation_mode':'selected_ready_or_filled','expiry':'retain_until_next_seal'}
+    def seal(weight_3374,nav=946427.23):
+        return seal_execution_evidence(config,args['symbols'],args['current_weights'],args['expected_gross'],args['covariance'],
+            {**result,'weights':{**result['weights'],'3374':weight_3374},'_buy_cost':args['buy_cost'],'_sell_cost':args['sell_cost']},
+            nav,np.zeros(2))
+    current=args['current_weights'][0]
+    ulp=np.nextafter(current,0.)
+    assert 0<(current-ulp)*946427.23<=1e-8
+    saved=seal(ulp)
+    assert '3374' not in saved['exit_rules']
+    for name in ('no_new_fills','all_new_fills','missing_2327'):
+        assert saved['decision_comparisons'][name]['exposure']==pytest.approx(current+(result['weights']['2327'] if name=='all_new_fills' else 0.))
+    # Just above the tolerance it is a reduction again: a rule is sealed and the scenarios apply it.
+    above=current-2e-8/946427.23
+    assert '3374' in seal(above)['exit_rules']
+    # The normal reduction keeps its conditional rule unchanged.
+    assert seal(result['weights']['3374'])['exit_rules']['3374']['mode']=='selected_ready_or_filled'
+
 def test_conditional_policy_does_not_delay_cash_preferred_or_risk_required_exit():
     args,result=allocation(exposure_cap=.05,name_cap=.05)
     saved=seal_execution_evidence({'rotation_mode':'selected_ready_or_filled','expiry':'retain_until_next_seal'},

@@ -43,6 +43,8 @@ export const stocksApi = {
 export const marketApi = {
   indices: () => get<any>('/market/indices'),
   risk:    () => get<any>('/market/risk'),
+  // Admin-only: the full packet with runtimeRisk (the level Paper buys/halts use).
+  riskRuntime: () => get<any>('/market/risk/runtime'),
   riskHistory: (days = 30) => get<any>(`/market/risk/history?days=${days}`),
   news:    () => get<any[]>('/market/news'),
   exDividend: () => get<any[]>('/market/ex-dividend'),
@@ -1032,6 +1034,7 @@ export type StrategyLearningResponse = {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      rolling_daily_series?: Array<{ date: string; date_return: number; samples: number; hits: number }>
       latest_decision_date: string | null
       latest_reward_date: string | null
       first_decision_date: string | null
@@ -1042,6 +1045,7 @@ export type StrategyLearningResponse = {
       status: 'learning' | 'pending_maturity' | 'no_matches' | 'reward_join_missing' | 'no_decisions' | 'unavailable'
     }
   }>
+  rolling_window?: { sessions: number; start_date: string | null; end_date: string }
   promotion_gate: StrategyPromotionGate[]
   replacement_gate: StrategyReplacementGateSummary
   policy_state_preview: StrategyAdaptivePolicyState

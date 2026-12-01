@@ -47,6 +47,7 @@ export {
   runExternalEvidenceMaterialize,
   runOptunaQueueProcessor,
   runFinLabV4Backfill,
+  runFinLabTaxonomyRefresh,
   runWeeklyAudit,
   runWeeklyAlphaQuality,
   runWeeklyBacktest,

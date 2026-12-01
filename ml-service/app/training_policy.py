@@ -871,7 +871,10 @@ def build_model_training_config_attestation(
     config = _canonical_contract_value(dict(effective_config or {}))
     if not config:
         raise ValueError(f"monthly_training_effective_config_missing:{model}")
-    profile = dict((contract.get("model_profiles") or {}).get(model) or {})
+    # A market-conditioner challenger's profile lives in challenger_profiles (controller
+    # active8_release_training_contract.contract_model_profile), never in model_profiles.
+    profile = dict((contract.get("model_profiles") or {}).get(model)
+                   or (contract.get("challenger_profiles") or {}).get(model) or {})
     if not profile:
         raise ValueError(f"release_training_model_profile_missing:{model}")
 

@@ -2,7 +2,7 @@ import { normalizeAdaptiveParams } from './adaptiveConfig'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
-import { LEGACY_ALPHA_MODELS, PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL, TIMEXER_ALPHA_MODELS, isR33AlphaModelOrder, publishedAlphaModelOrder, publishedAlphaModelOrderProjected, validateAlphaModelOrder } from './alphaModelRoster'
+import { LEGACY_ALPHA_MODELS, PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL, R33_CHALLENGER_ALPHA_MODELS, TIMEXER_ALPHA_MODELS, isR33AlphaModelOrder, publishedAlphaModelOrder, publishedAlphaModelOrderProjected, validateAlphaModelOrder } from './alphaModelRoster'
 import { buildMlVoteSummary, buildMlDiagnostics } from './recommendationContext'
 import { checkP2Accuracy } from './riskChecks/p2Accuracy'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
@@ -50,6 +50,22 @@ test('an R33 roster is any non-empty TimeXer-slot-ordered subset without DLinear
   assert.throws(() => validateAlphaModelOrder(['LightGBM','XGBoost']))
   assert.equal(isR33AlphaModelOrder(TIMEXER_ALPHA_MODELS),false)
   assert.deepEqual(validateAlphaModelOrder(TIMEXER_ALPHA_MODELS),TIMEXER_ALPHA_MODELS)
+})
+
+test('N13: an R33 roster may hold servable market-conditioner challengers after the families', async () => {
+  assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, ['LightGBM_MKT0','LightGBM_MKT9','LightGBM_MKT16','ExtraTrees_MKT0',
+    'ExtraTrees_MKT9','ExtraTrees_MKT16','TabM_MKT0','TabM_MKT9','TabM_MKT16'])
+  const roster=['LightGBM','TabM','GNN','ExtraTrees_MKT9','TabM_MKT16']
+  assert.equal(isR33AlphaModelOrder(roster),true)
+  assert.equal(isR33AlphaModelOrder(['TabM_MKT0']),true)
+  assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
+  for (const bad of [['TabM_MKT9','LightGBM'],['LightGBM_MKT16','LightGBM_MKT9'],['LightGBM_MKT1'],['lightgbm_mkt9'],['TabM_MKT9','TabM_MKT9']]) {
+    assert.equal(isR33AlphaModelOrder(bad),false)
+    assert.throws(() => validateAlphaModelOrder(bad))
+  }
+  const forecast={ensemble_v2:{model_order:roster}}
+  const result=buildMlVoteSummary(forecast,roster.map(model_name=>({model_name,direction_accuracy:.8})))
+  assert.equal(result?.total,5);assert.equal(result?.reported,5)
 })
 
 test('the /obs projected pointer read returns only model_order, checks like the full read, and never scans', async () => {

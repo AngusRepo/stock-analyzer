@@ -28,7 +28,7 @@ import { latchAtrOnce } from './paperAtrOnceState'
 import { ATR_ONCE_POLICY } from './paperAtrOnce'
 import { checkL4RotationGate } from './l4RotationGate'
 
-for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_sector_reservation','hold_owner_consistency','hold_owner_repair','owner_price_622','owner_price_626','owner_limit_changed','p5_small_trial','daily_orl','hard_stop','20_sessions','closing_auction','atr_veto','missing_book','unchanged_stream_book','atr_sparse_warmup','atr_sparse_missing','clock_domain','clock_domain_stale','clock_domain_dead_heartbeat','odd_lot_fee','holding_503_recovery','all_books_missing','controller_static_book','wide_live_book','submit_expired']) test(
+for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_remainder_expired','l4_lot_remainder_g14','l4_lot_remainder_daily_cap','l4_lot_remainder_daily_cap_l5_veto','l4_lot_remainder_fee_cap','l4_lot_remainder_odd_book_down','l4_lot_remainder_g14_cut','rotation_readiness','rotation_sector_reservation','hold_owner_consistency','hold_owner_repair','owner_price_622','owner_price_626','owner_limit_changed','p5_small_trial','daily_orl','hard_stop','20_sessions','closing_auction','atr_veto','missing_book','unchanged_stream_book','atr_sparse_warmup','atr_sparse_missing','clock_domain','clock_domain_stale','clock_domain_dead_heartbeat','odd_lot_fee','holding_503_recovery','all_books_missing','controller_static_book','wide_live_book','submit_expired']) test(
   scenario==='missing_book'?'native swing missing broker book updates baseline without entry'
     : scenario==='unchanged_stream_book'?'native swing enters on unchanged live stream book'
       :`native swing full entry / ${scenario} exit through broker adapter`,{ skip: process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps' },async()=>{
@@ -45,14 +45,14 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
   }
   f.env.ML_CONTROLLER_URL='https://fixture.invalid'
   f.env.FINLAB_L5_MARKET_DATA_ENABLED='true'
-  let quotePrice=20
+  let quotePrice=20,boardBidVolume=100
   let limitedExitDepth=false
   let oddExitDepth=true
   let initialStaticBookMissing=true
   let warmupRequests=0
   let l5Returned=false
   let boardReads=0
-  let holdingUnavailable=false
+  let holdingUnavailable=false,oddBookDown=false
   let rotationBookMissing=false
   const preparePaper=f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
   f.env.PAPER_DB.prepare=(query:string)=>{
@@ -100,10 +100,12 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
       Object.assign(quote,{last:px,price:px,open:599,high:Math.max(625,px),low:593,reference_price:scenario==='owner_limit_changed' && refresh?560:599,
         bid:px-1,ask:px,bid_prices:[px-1,px-2,px-3,px-4,px-5],ask_prices:[px,px+1,px+2,px+3,px+4]})
     }
+    // Deep board book: the first whole-lot order fills completely; the remainder is the L4 target's odd lot.
+    if(!odd && scenario.startsWith('l4_lot_remainder') && scenario!=='l4_lot_remainder_g14_cut')Object.assign(quote,{bid_volume:boardBidVolume,ask_volume:100,bid_volumes:Array(5).fill(boardBidVolume),ask_volumes:[100,100,100,100,100]})
     if(odd && ['odd_lot_fee','holding_503_recovery'].includes(scenario))Object.assign(quote,{ask_volume:31,ask_volumes:[31,0,0,0,0]})
     if(scenario==='wide_live_book')Object.assign(quote,{ask:20.5,ask_prices:[20.5,20.55,20.6,20.65,20.7]})
     if(rotationBookMissing)Object.assign(quote,{ask:null,bid:null,ask_prices:[],bid_prices:[],ask_volumes:[],bid_volumes:[]})
-    if(holdingUnavailable && odd && url.includes('orderbook'))return new Response('odd lot unavailable',{status:503})
+    if((holdingUnavailable || oddBookDown) && odd && url.includes('orderbook'))return new Response('odd lot unavailable',{status:503})
     if(url.includes('orderbook') && !url.includes('watchlist') && !odd) {
       boardReads++
       if(boardReads===3 && (scenario.startsWith('clock_domain') || scenario==='submit_expired'))l5Returned=true
@@ -159,6 +161,12 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
     }
     // A non-default KV stop: the armed stop and the sizing stop distance both follow it.
     if(scenario==='odd_lot_fee') f.cfg.exit={...f.cfg.exit,swingHardStopPct:-.05}
+    // 8% of 990k is 79.2k: three whole lots at 20 and a 960-share remainder, not a whole-lot budget.
+    if(scenario.startsWith('l4_lot_remainder'))f.sqls.paper.exec('UPDATE paper_accounts SET cash=990000,initial_cash=990000 WHERE id=1')
+    // The day's buy limit is exactly the first order's cost: the remainder has no budget left at all.
+    if(scenario.startsWith('l4_lot_remainder_daily_cap'))f.cfg.position.dailyBuyLimit=60085
+    // NT$1,000 of the day's buy limit is left after the first order: 50 shares at 20 cost 1,001 with the NT$1 fee.
+    if(scenario==='l4_lot_remainder_fee_cap')f.cfg.position.dailyBuyLimit=61085
     f.kvs.set('trading:risk_config',JSON.stringify(RISK_CONFIG_FIXTURE))
     f.kvs.set('ml:adaptive_params',JSON.stringify({...DEFAULT_ADAPTIVE_PARAMS,recent_accuracy_30d:.6,computed_at:'2026-09-11T14:40:00+08:00',provenance:{...DEFAULT_ADAPTIVE_PARAMS.provenance,source:'ml-controller',fallback:false}}))
     f.sqls.core.exec("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('2026-09-11',30000,10,'green'),('2026-09-10',30000,10,'green')")
@@ -187,6 +195,8 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
       if(![0,6].includes(new Date(ms).getUTCDay()))dates.unshift(new Date(ms).toISOString().slice(0,10))
     for(const d of dates)f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(2,?,?)').run(d,d===dates.at(-1)?100:98)
     f.sqls.market.exec("INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(1,'2026-09-11',20,20.5,19.5,20,20,1000000)")
+    // G14: 5% of a 50,000-share 20d average caps every order, and so the L4 target, at 2,500 shares.
+    if(scenario==='l4_lot_remainder_g14')f.sqls.market.exec("UPDATE stock_prices SET volume=50000 WHERE stock_id=1")
     if(ownerPriceCase)f.sqls.market.exec("UPDATE stock_prices SET open=599,high=610,low=590,close=599,avg_price=599 WHERE stock_id=1")
     f.sqls.core.prepare(`INSERT INTO daily_recommendations(stock_id,symbol,name,date,rank,score,reason,signal,confidence,has_buy_signal,eligible_for_ml,eligible_for_pending_buy,alpha_allocation)
       VALUES(1,'2330','fixture','2026-09-11',1,50,'synthetic fixture','HOLD',.5,0,1,1,?)`).run(JSON.stringify({engine:'sparse_tangent_inverse_risk',selected:false,hmm_lineage:hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!))}))
@@ -269,6 +279,116 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
     }
     const result=await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))
     assert.equal(result.production_effect,false)
+    if(scenario.startsWith('l4_lot_remainder')) {
+      // L4-FILL-LOT-REMAINDER: the first order buys whole lots; the original authorization is the L4 target.
+      const buys=()=>f.sqls.paper.prepare("SELECT shares,price,note FROM paper_orders WHERE side='buy' ORDER BY id").all() as any[]
+      const reasons=()=>f.sqls.paper.prepare("SELECT status,reason,detail_json FROM paper_execution_events WHERE event_type='pending_buy' ORDER BY id").all() as any[]
+      const capped=()=>reasons().filter(e=>e.reason==='l4_target_capped')
+      const expectCapped=(detail:string)=>{
+        // The terminal pending-buy event is persisted first, then the rotation gate's evidence; both name the original authorization.
+        assert.deepEqual(capped().map(e=>[e.status,JSON.parse(e.detail_json).detail]),[['filled',detail],['l4_entry_completed',detail]])
+      }
+      const tick=async()=>{f.ports.nowMs+=10_000;await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))}
+      const [first]=buys(),original=JSON.parse(first.note).entry_authorization
+      assert.equal(buys().length,1)
+      assert.equal(original.grossBudget,scenario.startsWith('l4_lot_remainder_daily_cap')?60085:scenario==='l4_lot_remainder_fee_cap'?61085:79200)
+      assert.equal(original.maxPrice,20)
+      assert.ok(reasons().some(e=>e.status==='partially_filled' && e.reason==='l4_target_remaining'),'a remainder is not a filled entry')
+      if(scenario==='l4_lot_remainder_g14_cut') {
+        // The board book fills one lot of the three-lot order; the remainder continues as board lots.
+        assert.equal(first.shares,1000)
+        assert.equal(original.requestedShares,3960)
+        // G14 (5% of a 10,000-share 20d average) now cuts the 2,000-share board continuation to 500 shares:
+        // a smaller order still fits, so it continues as an odd lot, never a capped completion.
+        f.sqls.market.exec("UPDATE stock_prices SET volume=10000 WHERE stock_id=1")
+        await tick()
+        assert.deepEqual(buys().map(o=>o.shares),[1000,500])
+        assert.equal(JSON.parse(buys()[1].note).order_intent.orderLegs[0].lotType,'odd_lot')
+        assert.equal(capped().length,0)
+        return
+      }
+      if(scenario==='l4_lot_remainder_g14') {
+        // G14 cut the 3,000-share order to 2,500, then to two board lots; the target is the cap, not the budget.
+        assert.equal(first.shares,2000)
+        assert.match(JSON.stringify(JSON.parse(first.note).paper_risk_validation),/G14 cap to 2500 shares/)
+        assert.equal(original.requestedShares,2500)
+        for(let i=0;i<3;i++)await tick()
+        const orders=buys()
+        assert.deepEqual(orders.map(o=>o.shares),[2000,500],'the cut is never bought back')
+        assert.ok(reasons().some(e=>e.status==='filled' && e.reason==='paper_order_created'))
+        assert.equal(capped().length,0)
+        return
+      }
+      assert.equal(first.shares,3000)
+      assert.equal(original.requestedShares,Math.floor(original.grossBudget/original.maxPrice))
+      if(scenario.startsWith('l4_lot_remainder_daily_cap')) {
+        assert.deepEqual([original.grossBudget,original.requestedShares],[60085,3004])
+        // A failing board-lot L5 book vetoes an order, but it cannot hide that no budget is left.
+        if(scenario==='l4_lot_remainder_daily_cap_l5_veto')boardBidVolume=10
+        await tick()
+        if(scenario==='l4_lot_remainder_daily_cap_l5_veto')assert.ok(reasons().some(e=>e.reason==='l4_hard_risk_veto'),'the board book fails L5')
+        assert.equal(buys().length,1)
+        expectCapped(`authorization=${original.id};requested=3004;filled=3000;remaining=4;cause=l4_target_met_or_cash_reserved`)
+        return
+      }
+      if(scenario==='l4_lot_remainder_fee_cap') {
+        assert.equal(original.requestedShares,3054)
+        await tick()
+        // Sized with its fee: 49 shares (980 + NT$1) fit the NT$1,000 left; 50 would be skipped on every tick.
+        assert.deepEqual(buys().map(o=>o.shares),[3000,49])
+        await tick()
+        expectCapped(`authorization=${original.id};requested=3054;filled=3049;remaining=5;cause=budget_below_one_share`)
+        return
+      }
+      assert.equal(original.requestedShares,3960)
+      if(scenario==='l4_lot_remainder_expired') {
+        f.ports.nowMs=original.expiresAtMs
+        await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))
+        assert.equal(buys().length,1,'no continuation after the original deadline')
+        assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,3000)
+        assert.equal(capped().length,0,'a passed deadline keeps the original behaviour')
+        return
+      }
+      // Above the original max price: no continuation order, and not a capped completion.
+      quotePrice=20.05
+      await tick()
+      assert.equal(buys().length,1)
+      assert.ok(reasons().some(e=>e.reason==='l4_original_entry_price_or_deadline'))
+      assert.equal(capped().length,0)
+      quotePrice=20
+      await tick()
+      const orders=buys(),total=orders.reduce((n,o)=>n+o.shares,0)
+      assert.equal(orders.length,2)
+      // The remainder below one board lot continues as an odd-lot order on the odd-lot book.
+      assert.ok(orders[1].shares>0 && orders[1].shares<1000)
+      assert.equal(JSON.parse(orders[1].note).order_intent.orderLegs[0].lotType,'odd_lot')
+      const reconciliation=JSON.parse(String(f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE event_type='paper_broker_reconciliation' ORDER BY id DESC LIMIT 1").get()?.detail_json))
+      const matched=JSON.parse(f.artifacts.get(reconciliation.evidence_pointer.r2_key)!).payload.detail
+      assert.equal(matched.authoritative_execution_snapshot.lotType,'odd_lot','priced on the odd-lot book')
+      assert.equal(matched.paper_depth_match.filledShares,orders[1].shares)
+      // Fees reduce current NAV: the 8% name cap leaves one original share unaffordable.
+      assert.equal(total,original.requestedShares-1)
+      assert.ok(orders.reduce((n,o)=>n+o.shares*o.price,0)<=original.grossBudget)
+      for(const o of orders)assert.deepEqual(JSON.parse(o.note).entry_authorization,original)
+      assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,total)
+      assert.deepEqual(f.sqls.paper.prepare("SELECT intent_key FROM paper_order_intents ORDER BY intent_key").all().map((r:any)=>r.intent_key.split(':from:')[1]),['0','3000'])
+      assert.equal(capped().length,0)
+      // An unaffordable share above the original max price is not a completion: the price may come back.
+      quotePrice=20.05
+      await tick()
+      assert.equal(capped().length,0)
+      quotePrice=20
+      // The unaffordable share completes the entry on the next tick: filled, never a lasting partial,
+      // even when the odd-lot book is unavailable (the budget cap below one share needs no book).
+      if(scenario==='l4_lot_remainder_odd_book_down')oddBookDown=true
+      await tick()
+      expectCapped(`authorization=${original.id};requested=3960;filled=3959;remaining=1;cause=budget_below_one_share`)
+      const after=reasons().length
+      await tick()
+      assert.equal(buys().length,2)
+      assert.equal(reasons().length,after,'a completed entry is no longer checked')
+      return
+    }
     if(['owner_price_626','owner_limit_changed'].includes(scenario)) {
       assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,0)
       const events=JSON.stringify(f.sqls.paper.prepare('SELECT reason,detail_json FROM paper_execution_events').all())
@@ -437,8 +557,13 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
       assert.deepEqual(recovered.result.missing_symbols,[])
       const recoveredSignal:any=f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE source=? ORDER BY id DESC LIMIT 1").get(SWING_POLICY_VERSION)
       assert.equal(JSON.parse(recoveredSignal.detail_json).signal.signalMs,f.ports.nowMs)
-      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE status='allocator_skip' ORDER BY id DESC LIMIT 1").get()?.reason,'daily_plan_existing_position')
-      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1)
+      // L4-FILL-WINDOW-EXTEND: the 31-share partial entry is a continuation until the 13:20 deadline fixed at its
+      // first fill, not an existing daily position; once holding risk evidence recovers it continues under the
+      // original authorization (same id, max price and budget).
+      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE status='allocator_add' ORDER BY id DESC LIMIT 1").get()?.reason,'l4_target_reconciliation')
+      const orders=f.sqls.paper.prepare("SELECT note FROM paper_orders WHERE side='buy' ORDER BY id").all() as any[]
+      assert.equal(orders.length,2)
+      assert.deepEqual(JSON.parse(orders[1].note).entry_authorization,JSON.parse(orders[0].note).entry_authorization)
       return
     }
     if(scenario==='p5_small_trial') {
@@ -475,6 +600,14 @@ for(const scenario of ['l4_partial_continuation','rotation_readiness','rotation_
       assert.equal(JSON.parse(blocked.trade_lifecycle_json).swing.pendingExit.reason,'swing_hard_stop_8')
       quotePrice=20 // A rebound must not erase the deferred disaster exit.
       f.ports.nowMs=Date.parse(sessions[2]+'T09:05:00+08:00')
+      await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env,{halt:false,forceLiquidate:false,targetExposurePct:1,maxPositionPct:.2} as any))
+    }
+    if(scenario==='odd_lot_fee') {
+      // 09:05 is before the odd-lot first match (09:10 until 2026-12-07): the 31-share hard stop waits, as in 2072.
+      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='sell'").get()?.n,0)
+      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events WHERE side='sell' ORDER BY id DESC LIMIT 1").get()?.reason,'tw_equity_odd_lot_waiting_first_match')
+      assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,31)
+      f.ports.nowMs=Date.parse(exitDay+'T09:15:00+08:00')
       await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env,{halt:false,forceLiquidate:false,targetExposurePct:1,maxPositionPct:.2} as any))
     }
     const exits:any[]=f.sqls.paper.prepare("SELECT * FROM paper_orders WHERE side='sell'").all()

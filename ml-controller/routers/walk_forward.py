@@ -431,6 +431,9 @@ async def walk_forward_run(req: WalkForwardRequest):
             "fs_force_refresh": req.fs_force_refresh,
             **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
             **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
+            # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request
+            # fields win over it.
+            **_r33_research_arm_options(),
             **({"research_arms": list(req.research_arms)} if req.research_arms is not None else {}),
             **({"research_arms_disabled": True} if req.research_arms_disabled else {}),
             **({"research_arms_deadline_utc": req.research_arms_deadline_utc}
@@ -4201,7 +4204,6 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                                    if req.model_profile_schema_version == R33_PROFILE else []),
                 challenger_models_disabled=(req.model_profile_schema_version == R33_PROFILE
                                             and _r33_challengers_disabled()),
-                **(_r33_research_arm_options() if req.model_profile_schema_version == R33_PROFILE else {}),
             )
             if req.dry_run:
                 preview = await walk_forward_dry_run(plan)

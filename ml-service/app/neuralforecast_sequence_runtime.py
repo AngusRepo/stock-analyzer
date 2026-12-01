@@ -782,8 +782,10 @@ def _train_dense_purged_oof(
             "model_name": out_name,
             "version": version,
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
-            "runtime_packages": packages,
-            **({"research_arm": research, "training_options": training_options} if research is not None else {}),
+            # The formal evidence is immutable per (cohort, fold): library versions go into the returned
+            # metadata (T5), never into a formal evidence body a resumed fold must reproduce byte for byte.
+            **({"research_arm": research, "training_options": training_options, "runtime_packages": packages}
+               if research is not None else {}),
             "model_cpcv": model_cpcv,
             "oos_ic": round(oos_ic, 6),
             "oos_samples": len(all_rows),

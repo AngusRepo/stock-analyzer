@@ -129,7 +129,12 @@ def test_monthly_dispatch_switch_is_on_by_default_and_reaches_the_payload_only_w
     assert walk_forward._r33_research_arm_options() == {"research_arms_disabled": True}
     source = inspect.getsource(walk_forward)
     assert '**({"research_arms_disabled": True} if req.research_arms_disabled else {})' in source
-    assert "**(_r33_research_arm_options() if req.model_profile_schema_version == R33_PROFILE else {})" in source
+    # The env switch is read where the Modal payload is built, so it covers the monthly lifecycle and a
+    # direct /walk_forward/run alike; explicit request fields come after it and win.
+    payload_block = source[source.index("spawn_walk_forward_orchestrator({"):]
+    payload_block = payload_block[:payload_block.index("\n        })")]
+    assert payload_block.index("**_r33_research_arm_options(),") < payload_block.index(
+        '**({"research_arms_disabled": True} if req.research_arms_disabled else {})')
 
 
 # ------------------------------------------------------------------------------------------------ report

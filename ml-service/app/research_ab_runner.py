@@ -36,15 +36,16 @@ DEFAULT_CPU_PARALLEL = 4
 # How long the runner waits for the formal full-fit to settle (the 11/9 core4 cohort: OOF checks sealed
 # 04:23Z, bundle 12:21Z): up to the deadline. Unsettled, nothing trains.
 DEFAULT_MAX_WAIT_S = float("inf")
-# The run's hard stop when the request names none: 12:00 TW (04:00 UTC) of the first weekday at least
-# MIN_RUNTIME_S after spawn, never later than spawn + DEFAULT_RUNTIME_S (Modal caps a function at 24 h).
-# Every research input still queued or running then is cancelled and the report is written partial, so a
-# research arm never holds a Modal input open into a weekday's post-close rollout window (release_idle
-# refuses a Modal rollout while any function has a running input). Holidays are not looked up: a holiday
-# only makes the stop earlier than it needs to be.
+# Rollout window: Monday-Friday 12:00-23:00 TW (04:00-15:00 UTC), the span in which a post-close Modal
+# rollout may run (release_idle refuses one while any Modal function has a running input). No research input
+# (this orchestrator included) is ever running inside it: the run's hard stop is the next window start after
+# spawn, capped at spawn + DEFAULT_RUNTIME_S (Modal caps a function at 24 h); a run spawned inside a window
+# stops at once. A fold starts only when FUNCTION_TIMEOUT_S still fits before the stop, so even an input the
+# runner lost ends by then. Holidays are not looked up: a holiday only makes the stop earlier than needed.
 DEFAULT_RUNTIME_S = 22 * 3600
-MIN_RUNTIME_S = 3600
-DEADLINE_UTC_HOUR = 4
+ROLLOUT_WINDOW_UTC = (4, 15)  # [start hour, end hour) UTC, Monday-Friday
+LAUNCH_MARGIN_S = 300         # spawn + queue + cold start, on top of the function timeout
+SPAWN_TIMEOUT_S = 120
 POLL_S = 120
 CANCEL_TIMEOUT_S = 60
 BUNDLE_PREFIX = "r33/monthly_candidates"
@@ -57,15 +58,22 @@ HAC_LAGS = 4
 Z90 = 1.6448536269514722
 
 
+def in_rollout_window(t: float) -> bool:
+    at = datetime.fromtimestamp(t, tz=timezone.utc)
+    return at.weekday() < 5 and ROLLOUT_WINDOW_UTC[0] <= at.hour < ROLLOUT_WINDOW_UTC[1]
+
+
 def default_deadline(start: float) -> float:
-    """DEADLINE_UTC_HOUR:00 UTC (12:00 TW, same calendar day) of the first Monday-Friday at least
-    MIN_RUNTIME_S after start, capped at start + DEFAULT_RUNTIME_S."""
+    """The next rollout-window start after `start` (start itself when inside one), capped at
+    start + DEFAULT_RUNTIME_S."""
     from datetime import timedelta
-    earliest = datetime.fromtimestamp(start + MIN_RUNTIME_S, tz=timezone.utc)
-    noon = earliest.replace(hour=DEADLINE_UTC_HOUR, minute=0, second=0, microsecond=0)
-    while noon < earliest or noon.weekday() >= 5:
-        noon += timedelta(days=1)
-    return min(noon.timestamp(), start + DEFAULT_RUNTIME_S)
+    if in_rollout_window(start):
+        return start
+    at = datetime.fromtimestamp(start, tz=timezone.utc)
+    nxt = at.replace(hour=ROLLOUT_WINDOW_UTC[0], minute=0, second=0, microsecond=0)
+    while nxt <= at or nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    return min(nxt.timestamp(), start + DEFAULT_RUNTIME_S)
 
 
 def _now_iso(clock: Callable[[], float]) -> str:
@@ -201,10 +209,10 @@ async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float
     try:
         if blocked:
             fields = {"status": "skipped_formal_not_settled", "error": blocked}
-        elif clock() >= deadline:
-            fields = {"status": "skipped_deadline", "error": "deadline_before_start"}
+        elif deadline - clock() < research_arms.FUNCTION_TIMEOUT_S + LAUNCH_MARGIN_S:
+            fields = {"status": "skipped_deadline", "error": "function_timeout_does_not_fit_before_deadline"}
         else:
-            call = await asyncio.wait_for(launch(job["function"], job["payload"]), max(1.0, deadline - clock()))
+            call = await asyncio.wait_for(launch(job["function"], job["payload"]), SPAWN_TIMEOUT_S)
             result = await asyncio.wait_for(call.get.aio(), max(1.0, deadline - clock()))
             fields = result_receipt_fields(result)
     except asyncio.TimeoutError:
@@ -232,17 +240,23 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
     (.get.aio(), .cancel.aio(terminate_containers=True))."""
     cohort_id = str(request["cohort_id"])
     t0 = clock()
-    deadline = default_deadline(t0)
-    if request.get("research_arms_deadline_utc"):
-        deadline = min(t0 + DEFAULT_RUNTIME_S, datetime.fromisoformat(
+    # From the spawn, not this start: an input that queued behind another cohort gets no fresh window.
+    deadline = default_deadline(min(t0, float(request.get("spawned_at") or t0)))
+    if request.get("research_arms_deadline_utc"):  # can only bring the stop earlier
+        deadline = min(deadline, datetime.fromisoformat(
             str(request["research_arms_deadline_utc"]).replace("Z", "+00:00")).timestamp())
     run_record = {"schema_version": RUN_SCHEMA, "cohort_id": cohort_id, "manifest_path": request.get("manifest_path"),
                   "manifest_checksum": request.get("manifest_checksum"), "arms": list(request.get("arms") or []),
                   "started_at": _now_iso(clock), "deadline_utc": datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat(),
                   "runtime_packages": research_arms.runtime_packages()}
+    try:  # what a manual rerun spawns again (ready receipts are reused, never retrained)
+        _put(bucket, f"{research_arms.cohort_prefix(cohort_id)}/request.json", request)
+    except Exception:  # noqa: BLE001
+        pass
     _put(bucket, run_path(cohort_id), {**run_record, "status": "waiting_for_formal_full_fit"})
     gate = await wait_for_formal(bucket, cohort_id, max_wait_s=float(request.get("research_arms_max_wait_s") or DEFAULT_MAX_WAIT_S),
-                                 deadline=deadline, clock=clock, sleep=sleep)
+                                 deadline=deadline - research_arms.FUNCTION_TIMEOUT_S - LAUNCH_MARGIN_S,
+                                 clock=clock, sleep=sleep)
     run_record["formal_gate"] = gate
     # A research GPU never competes with a formal full-fit that may still need one: no settled
     # formal run, no training (every job is recorded skipped and the report is partial).
@@ -253,14 +267,24 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
               research_arms.CPU_FUNCTION: asyncio.Semaphore(DEFAULT_CPU_PARALLEL)}
 
     async def one(job: dict) -> dict:
-        existing = _get(bucket, receipt_path(cohort_id, job["alias"], job["fold_id"]))
+        try:
+            existing = _get(bucket, receipt_path(cohort_id, job["alias"], job["fold_id"]))
+        except Exception:  # noqa: BLE001
+            existing = None
         if existing and existing.get("status") == "ready":
             return {**existing, "reused": True}
         async with limits[job["function"]]:
             return await _run_job(job, launch=launch, cohort_id=cohort_id, bucket=bucket, deadline=deadline, clock=clock,
                                   blocked=blocked)
-    receipts = await asyncio.gather(*[one(job) for job in jobs])
-    report = build_report(request, receipts, bucket=bucket, load_family_oof=load_family_oof)
+    outcomes = await asyncio.gather(*[one(job) for job in jobs], return_exceptions=True)
+    receipts = [o if isinstance(o, dict) else _receipt(job, cohort_id=cohort_id, status="failed", started=t0, clock=clock,
+                                                        error=f"runner:{type(o).__name__}:{str(o)[:300]}")
+                for job, o in zip(jobs, outcomes)]
+    try:
+        report = build_report(request, receipts, bucket=bucket, load_family_oof=load_family_oof)
+    except Exception as exc:  # noqa: BLE001 - the receipts stand; the report says why it is missing
+        report = {"schema_version": REPORT_SCHEMA, "cohort_id": cohort_id,
+                  "error": f"report:{type(exc).__name__}:{str(exc)[:500]}", "receipts": receipts}
     report.update(run={**run_record, "finished_at": _now_iso(clock), "elapsed_s": round(clock() - t0, 1),
                        "partial": any(r.get("status") != "ready" for r in receipts)})
     _put(bucket, report_path(cohort_id), report)

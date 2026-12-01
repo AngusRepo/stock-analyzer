@@ -3354,6 +3354,9 @@ def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manife
         from app.research_arms import enabled_arms
         if profile_schema != R33_PROFILE:
             return None
+        if manifest.get("status") != "ready":
+            print("[WF-Orchestrator] research arms not spawned: manifest not ready")
+            return None
         arms = enabled_arms(payload)
         if not arms:
             print("[WF-Orchestrator] research arms disabled")
@@ -3365,6 +3368,7 @@ def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manife
             "cohort_id": str(manifest["cohort_id"]),
             "manifest_path": manifest_path,
             "manifest_checksum": manifest.get("manifest_checksum"),
+            "spawned_at": time.time(),
             "arms": arms,
             "fold_payloads": [_wf_fold_train_payload(payload, window, cohort_id=fold_cohort_id, batch_count=batch_count,
                                                      full137=full137, feature_semantic=feature_semantic,
@@ -3373,7 +3377,13 @@ def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manife
             **{key: payload[key] for key in ("research_arms_deadline_utc", "research_arms_gpu_parallel",
                                              "research_arms_max_wait_s") if payload.get(key) is not None},
         }
-        call = research_arm_orchestrator.spawn(request)
+        # Bounded: a hung spawn RPC must not hold the formal walk-forward's return.
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            call = pool.submit(research_arm_orchestrator.spawn, request).result(timeout=60)
+        finally:
+            pool.shutdown(wait=False)
         call_id = getattr(call, "object_id", None)
         print(f"[WF-Orchestrator] research arms spawned call={call_id} arms={arms}")
         return call_id
@@ -3439,9 +3449,10 @@ def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
     cpu=4,
     memory=16384,
     gpu="L4",
-    timeout=7200,
+    timeout=3600,       # app.research_arms.FUNCTION_TIMEOUT_S
     scaledown_window=60,
     max_containers=2,   # research_ab_runner.DEFAULT_GPU_PARALLEL: at most two research L4s at a time.
+    single_use_containers=True,  # one fold per container: no cache build-up across families
 )
 def train_research_arm_gpu(payload: dict) -> dict:
     """One research arm, one fold, on a GNN / TabM / PatchTST / iTransformer base."""
@@ -3457,9 +3468,10 @@ def train_research_arm_gpu(payload: dict) -> dict:
     volumes=TRAINING_INPUT_CACHE_VOLUMES,
     cpu=2,
     memory=16384,
-    timeout=7200,
+    timeout=3600,       # app.research_arms.FUNCTION_TIMEOUT_S
     scaledown_window=60,
     max_containers=4,
+    single_use_containers=True,
 )
 def train_research_arm_cpu(payload: dict) -> dict:
     """One research arm, one fold, on a LightGBM / ExtraTrees base."""

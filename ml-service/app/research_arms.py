@@ -31,6 +31,9 @@ from typing import Any, Callable
 
 SCHEMA = "research-arm-registry-v1"
 PAYLOAD_KEY = "research_arm"
+# Modal timeout of train_research_arm_gpu / _cpu. The runner starts a fold only when this much time is left
+# before its deadline, so even an input the runner lost (crash, spawn timeout) ends before the deadline.
+FUNCTION_TIMEOUT_S = 3600
 # GCS: <RESEARCH_PREFIX>/<cohort_id>/... (fold OOF: oof/<cohort_id>/<fold>/<alias>.npz, written by
 # app.oof_lineage.save_oof_prediction_artifact with gcs_prefix=<RESEARCH_PREFIX>/<cohort_id>).
 RESEARCH_PREFIX = "research_ab"

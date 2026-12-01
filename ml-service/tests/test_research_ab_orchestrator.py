@@ -25,6 +25,15 @@ def _run(monkeypatch, *, spawn=None, **extra):
     import modal_app
     clock = Clock()
     published = install(monkeypatch, clock, windows=SEVEN)
+    # The fake folds leave the cohort not ready; research spawns only for a ready manifest, so the
+    # publication the orchestrator reads back says ready (the recorded `published` manifest is untouched).
+    import app.oof_manifest_publisher as publisher
+    fake_publish = publisher.publish_oof_manifest
+
+    def publish_ready(bucket, manifest):
+        out = fake_publish(bucket, manifest)
+        return {**out, "manifest": {**out["manifest"], "status": "ready"}}
+    monkeypatch.setattr(publisher, "publish_oof_manifest", publish_ready)
     seen = {"gnn": {}, "spawns": [], "published_at_spawn": []}
     real = modal_app.train_gnn_graphsage_universal.remote.aio
 
@@ -92,6 +101,34 @@ def test_non_r33_profile_never_spawns(monkeypatch):
                                           fold_cohort_id="c", batch_count=1, full137=True, feature_semantic="x",
                                           generation_mode="purged_oof") is None
     assert calls == []
+
+
+def test_a_manifest_that_is_not_ready_spawns_nothing(monkeypatch):
+    import modal_app
+    from app.formal_feature_contract import R33_PROFILE
+    calls = []
+    monkeypatch.setattr(modal_app, "research_arm_orchestrator", SimpleNamespace(spawn=calls.append))
+    assert modal_app._spawn_research_arms({}, [], manifest={"cohort_id": "c", "status": "failed"}, manifest_path="m",
+                                          profile_schema=R33_PROFILE, fold_cohort_id="c", batch_count=1, full137=True,
+                                          feature_semantic="x", generation_mode="purged_oof") is None
+    assert calls == []
+
+
+def test_a_hung_spawn_is_abandoned_without_raising(monkeypatch):
+    import threading
+    import modal_app
+    from app.formal_feature_contract import R33_PROFILE
+    release = threading.Event()
+    monkeypatch.setattr(modal_app, "research_arm_orchestrator", SimpleNamespace(spawn=lambda request: release.wait(5)))
+    import concurrent.futures
+    real_result = concurrent.futures.Future.result
+    monkeypatch.setattr(concurrent.futures.Future, "result", lambda self, timeout=None: real_result(self, 0.05))
+    try:
+        assert modal_app._spawn_research_arms({}, [], manifest={"cohort_id": "c", "status": "ready"}, manifest_path="m",
+                                              profile_schema=R33_PROFILE, fold_cohort_id="c", batch_count=1,
+                                              full137=True, feature_semantic="x", generation_mode="purged_oof") is None
+    finally:
+        release.set()
 
 
 @pytest.fixture

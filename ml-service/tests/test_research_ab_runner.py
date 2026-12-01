@@ -71,8 +71,11 @@ def request(arms=("GNN_LEAKY",), folds=("w0",), **extra):
             "fold_payloads": fold_payloads, "family_payloads": {"GNN": {"epochs": 36}}, **extra}
 
 
+SUNDAY_20_TW = 1796558400.0  # 2026-12-06T12:00:00Z, outside every rollout window; next one Mon 04:00Z
+
+
 class Clock:
-    def __init__(self, start=1_800_000_000.0):
+    def __init__(self, start=SUNDAY_20_TW):
         self.t = start
 
     def __call__(self):
@@ -164,9 +167,10 @@ def test_a_formal_run_that_will_not_full_fit_releases_the_gate(artifact, reason)
                                        json.dumps({"status": "selected"}).encode()}), "c") is None
 
 
-def test_failures_are_receipts_and_past_the_deadline_nothing_starts():
+def test_failures_are_receipts_and_a_fold_whose_timeout_does_not_fit_never_starts():
     bucket, clock = Bucket({"r33/monthly_candidates/c/bundle.json": b"{}"}), Clock()
-    deadline = rr.datetime.fromtimestamp(clock.t + 25, tz=rr.timezone.utc).isoformat()
+    fits = research_arms.FUNCTION_TIMEOUT_S + rr.LAUNCH_MARGIN_S
+    deadline = rr.datetime.fromtimestamp(clock.t + fits + 25, tz=rr.timezone.utc).isoformat()
     outcomes = {("GNN_LEAKY", "w0"): "raise", ("GNN_LEAKY", "w1"): "error"}
     launch, calls, cancels = launcher(bucket, clock, outcome=outcomes, seconds=10)
     req = request(folds=("w0", "w1", "w2", "w3", "w4"), research_arms_deadline_utc=deadline, research_arms_gpu_parallel=1)
@@ -175,8 +179,9 @@ def test_failures_are_receipts_and_past_the_deadline_nothing_starts():
     receipts = {f: json.loads(bucket.values[rr.receipt_path("c", "GNN_LEAKY", f)]) for f in ("w0", "w1", "w2", "w3", "w4")}
     assert receipts["w0"]["status"] == "failed" and "preempted" in receipts["w0"]["error"]
     assert receipts["w1"]["status"] == "failed" and receipts["w1"]["error"] == "CUDA out of memory"
-    assert receipts["w2"]["status"] == "ready"  # started at t+20, before the deadline
+    assert receipts["w2"]["status"] == "ready"  # started at t+20: its full timeout still fits
     assert receipts["w3"]["status"] == receipts["w4"]["status"] == "skipped_deadline"
+    assert receipts["w3"]["error"] == "function_timeout_does_not_fit_before_deadline"
     assert [c[2] for c in calls] == ["w0", "w1", "w2"] and cancels == []
     assert out["receipt_status"] == {"failed": 2, "ready": 1, "skipped_deadline": 2}
     report = json.loads(bucket.values[rr.report_path("c")])
@@ -187,12 +192,17 @@ def test_hang_is_cancelled_at_the_deadline(monkeypatch):
     bucket, clock = Bucket({"r33/monthly_candidates/c/bundle.json": b"{}"}), Clock()
     real_wait_for = asyncio.wait_for
 
+    timeouts = []
+
     async def short_wait_for(aw, timeout):  # the fake clock does not advance while a call hangs
+        timeouts.append(timeout)
         return await real_wait_for(aw, min(timeout, 0.05))
     monkeypatch.setattr(rr.asyncio, "wait_for", short_wait_for)
     launch, _, cancels = launcher(bucket, clock, outcome={("GNN_LEAKY", "w0"): "hang"}, seconds=0)
     out = asyncio.run(rr.run(request(), bucket=bucket, launch=launch, clock=clock, sleep=clock.sleep,
                              load_family_oof=family_loader()))
+    # spawn under its own bound; the result wait runs exactly to the deadline (Mon 12:00 TW, 16 h out).
+    assert timeouts[:2] == [rr.SPAWN_TIMEOUT_S, 16 * 3600]
     receipt = json.loads(bucket.values[rr.receipt_path("c", "GNN_LEAKY", "w0")])
     assert receipt["status"] == "timeout_deadline" and cancels == [("GNN_LEAKY", "w0", True)]
     assert out["receipt_status"] == {"timeout_deadline": 1}
@@ -211,16 +221,41 @@ def test_an_artifact_outside_the_research_prefix_is_not_ready():
     assert fields["status"] == "failed" and "outside_research_prefix" in fields["error"]
 
 
-def test_default_deadline_is_the_next_weekday_taiwan_noon():
+def test_default_deadline_is_the_next_rollout_window_start():
     def at(iso):
         return rr.datetime.fromisoformat(iso).timestamp()
-    noon_mon = at("2026-12-07T04:00:00+00:00")  # Mon 12/7 12:00 TW
-    assert rr.default_deadline(at("2026-12-06T12:00:00+00:00")) == noon_mon   # Sun 20:00 TW spawn
-    assert rr.default_deadline(at("2026-12-06T08:00:00+00:00")) == noon_mon   # Sun 16:00 TW spawn: 20 h
+    mon_noon = at("2026-12-07T04:00:00+00:00")  # Mon 12/7 12:00 TW
+    assert rr.default_deadline(at("2026-12-06T12:00:00+00:00")) == mon_noon   # Sun 20:00 TW
+    assert rr.default_deadline(at("2026-12-06T08:00:00+00:00")) == mon_noon   # Sun 16:00 TW: 20 h
     assert rr.default_deadline(at("2026-12-06T02:00:00+00:00")) == at("2026-12-07T00:00:00+00:00")  # 22 h cap
-    assert rr.default_deadline(at("2026-12-06T23:00:00+00:00")) == noon_mon   # Mon 07:00 TW spawn: 5 h
-    assert rr.default_deadline(at("2026-12-07T03:30:00+00:00")) == at("2026-12-08T01:30:00+00:00")  # cap
-    assert rr.default_deadline(at("2026-12-04T10:00:00+00:00")) == at("2026-12-05T08:00:00+00:00")  # Fri: cap
+    assert rr.default_deadline(at("2026-12-06T23:00:00+00:00")) == mon_noon   # Mon 07:00 TW
+    # Inside a weekday window (Mon 11:30-23:00 TW): stop at once, never across the post-close rollout.
+    for inside in ("2026-12-07T04:00:00+00:00", "2026-12-07T12:21:00+00:00", "2026-12-07T14:59:00+00:00"):
+        assert rr.default_deadline(at(inside)) == at(inside)
+    # Mon 23:00 TW (window end) runs to Tue 12:00 TW.
+    assert rr.default_deadline(at("2026-12-07T15:00:00+00:00")) == at("2026-12-08T04:00:00+00:00")
+    # Fri 23:30 TW: the weekend has no window; the 22 h cap stops it Sat 21:30 TW.
+    assert rr.default_deadline(at("2026-12-04T15:30:00+00:00")) == at("2026-12-05T13:30:00+00:00")
+    assert not rr.in_rollout_window(at("2026-12-05T06:00:00+00:00"))  # Saturday
+
+
+def test_spawned_inside_a_rollout_window_runs_nothing_and_exits():
+    start = rr.datetime.fromisoformat("2026-12-07T06:00:00+00:00").timestamp()  # Mon 14:00 TW
+    bucket, clock = Bucket({"r33/monthly_candidates/c/bundle.json": b"{}"}), Clock(start)
+    launch, calls, _ = launcher(bucket, clock)
+    out = go(request(folds=("w0", "w1")), bucket, clock, launch)
+    assert calls == [] and out["receipt_status"] == {"skipped_deadline": 2} and clock.t == start
+    assert json.loads(bucket.values["research_ab/c/request.json"])["arms"] == ["GNN_LEAKY"]
+
+
+def test_the_deadline_counts_from_the_spawn_not_a_queued_start():
+    spawn = rr.datetime.fromisoformat("2026-12-07T03:00:00+00:00").timestamp()  # Mon 11:00 TW
+    bucket, clock = Bucket({"r33/monthly_candidates/c/bundle.json": b"{}"}), Clock(SUNDAY_20_TW + 86400 * 2 + 4 * 3600)
+    launch, calls, _ = launcher(bucket, clock)
+    go(request(spawned_at=spawn), bucket, clock, launch)  # started Wed 00:00 TW (outside a window), queued since Mon
+    assert calls == []
+    go(request(), bucket, clock, launch)  # the same start without a spawn time runs to Wed 12:00 TW
+    assert len(calls) == 1
 
 
 def test_a_formal_run_that_never_settles_trains_nothing():

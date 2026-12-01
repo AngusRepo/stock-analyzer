@@ -8,6 +8,26 @@ import polars as pl
 from services.training_source_preflight import _sealed_manifest
 
 PRICE_FIELDS = ("open", "high", "low", "close", "volume", "value", "adj_close", "adj_open")
+_JSON_HASH_ROWS = 100_000
+
+
+def frame_json_sha256(frame, chunk_rows=_JSON_HASH_ROWS):
+    """sha256 of frame.write_json().encode() without one whole-frame JSON string.
+
+    write_json emits a row array: '[' + rows joined by ',' + ']'. Hashing each slice's
+    rows in order gives the same digest (OOM-1106: the full string was GB-sized)."""
+    if frame.height <= chunk_rows:
+        return hashlib.sha256(frame.write_json().encode()).hexdigest()
+    digest = hashlib.sha256(b"[")
+    for offset in range(0, frame.height, chunk_rows):
+        raw = frame.slice(offset, chunk_rows).write_json().encode()
+        if raw[:1] != b"[" or raw[-1:] != b"]":
+            raise ValueError("frame_json_row_array_expected")
+        if offset:
+            digest.update(b",")
+        digest.update(raw[1:-1])
+    digest.update(b"]")
+    return digest.hexdigest()
 
 
 def prefetched_blobs(bucket, paths):
@@ -31,7 +51,8 @@ def prefetched_blobs(bucket, paths):
 
 def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows: list[dict],
                                 prices_lookback: int, run_date: str, prior_prices: dict,
-                                prior_indicators: dict) -> tuple[dict, dict, dict]:
+                                prior_indicators: dict, compact: bool = False) -> tuple[dict, dict, dict]:
+    """compact=True (controller prep): prices and indicators come back as CompactRowsMap."""
     # ROSTER-PREP-60 owner (schemas/); loaded here so a missing contract fails this capture only.
     from services.price_history_contract import MIN_PRICE_ROWS
     seq=_sealed_manifest(bucket,sequence_gcs_prefix,"sequence_manifest.json",compact=True)
@@ -81,6 +102,7 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
     frame=frames[3]  # raw close is the bar-presence owner; no old rows resurrected.
     for index,part in enumerate(frames):
         if index!=3:frame=frame.join(part,on=["date","symbol"],how="left",validate="1:1")
+    frames.clear()  # OOM-1106: the per-field long frames are not needed after the join.
     frame=frame.filter(pl.col("close").is_finite() & (pl.col("close")>0))
     if frame.is_empty() or frame.filter(~pl.col("adj_close").is_finite() | pl.col("adj_close").is_null() | (pl.col("adj_close")<=0)).height:
         raise ValueError("root_price_capture_adjustment_incomplete")
@@ -88,7 +110,8 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
     frame=frame.sort("symbol","date").group_by("symbol",maintain_order=True).tail(prices_lookback)
     grouped=frame.partition_by("symbol",as_dict=True)
     sessions=set(frame["date"].to_list())
-    prices={};indicators=dict(prior_indicators);recomputed=[];unavailable=[]
+    from services.prep_compact_rows import CompactRowsMap
+    prices=CompactRowsMap() if compact else {};indicators=dict(prior_indicators);recomputed=[];unavailable=[]
     for symbol,stock_id in ids.items():
         part=grouped.get((symbol,))
         rows=part.drop("symbol").to_dicts() if part is not None else []
@@ -101,15 +124,17 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
         if previous_count>=MIN_PRICE_ROWS and len(rows)<MIN_PRICE_ROWS:
             raise ValueError(f"root_price_capture_lost_eligible_symbol:{symbol}")
         if not rows:unavailable.append(symbol)
-        prices[stock_id]=rows
+        if compact:prices.put(stock_id,rows)
+        else:prices[stock_id]=rows
         recomputed.append(symbol)
+    grouped=part=rows=None  # release the per-symbol partitions before the node owners run
     from services.training_indicator_capture import rebuild_capture_indicators
-    indicators,indicator_proof=rebuild_capture_indicators(prices)
+    indicators,indicator_proof=rebuild_capture_indicators(prices,compact=compact)
     value_rows=frame.select("symbol","date",*PRICE_FIELDS).sort("symbol","date")
     proof={"schema_version":"training-price-capture-binding-v1","capture_id":source["capture_id"],
         "capture_manifest_path":f"{prefix}/manifest.json","capture_manifest_sha256":hashlib.sha256(raw_manifest).hexdigest(),
         "checksums":checksums,"sequence_manifest_checksum":seq["manifest_checksum"],
-        "actual_price_values_sha256":hashlib.sha256(value_rows.write_json().encode()).hexdigest(),
+        "actual_price_values_sha256":frame_json_sha256(value_rows),
         "rows":frame.height,"symbols":frame["symbol"].n_unique(),"requested_symbols":len(ids),
         "date_min":frame["date"].min(),"date_max":frame["date"].max(),
         "source_null_counts":{k:frame[k].null_count() for k in PRICE_FIELDS},
@@ -122,6 +147,16 @@ def load_training_price_capture(bucket, *, sequence_gcs_prefix: str, stock_rows:
 INSTITUTIONAL_FIELDS = ("foreign_net", "trust_net", "dealer_self_net", "dealer_hedge_net")
 
 
+def _price_key_frame(pairs):
+    """The (symbol, date) key frame pl.DataFrame([{"symbol":..,"date":..}, ...]) builds,
+    from two columns instead of one dict per price row (OOM-1106)."""
+    symbols,dates=[],[]
+    for symbol,day in pairs:
+        symbols.append(symbol);dates.append(day)
+    if not symbols:return pl.DataFrame([])
+    return pl.DataFrame({"symbol":symbols,"date":dates})
+
+
 def load_training_institutional_capture(bucket, *, price_capture: dict, run_date: str,
                                         stock_rows: list[dict], prices_map: dict, prior_chips: dict):
     root=price_capture["capture_manifest_path"].rsplit("/daily_price_full_vintage/",1)[0]+"/chip_diversity_full_vintage"
@@ -129,9 +164,9 @@ def load_training_institutional_capture(bucket, *, price_capture: dict, run_date
     if (manifest.get("schema_version")!="finlab-institutional-single-capture-v1"
             or manifest.get("capture_id")!=price_capture["capture_id"] or manifest.get("end_date")!=run_date):
         raise ValueError("root_institutional_capture_identity_mismatch")
-    keys=[{"symbol":str(s["symbol"]),"date":row["date"]} for s in stock_rows for row in prices_map.get(s["id"],[])]
-    if not keys:raise ValueError("root_institutional_price_keys_empty")
-    frame=pl.DataFrame(keys);symbols=set(frame["symbol"].to_list());checksums={}
+    frame=_price_key_frame((str(s["symbol"]),row["date"]) for s in stock_rows for row in prices_map.get(s["id"],[]))
+    if not frame.height:raise ValueError("root_institutional_price_keys_empty")
+    symbols=set(frame["symbol"].to_list());checksums={}
     downloads=prefetched_blobs(bucket,[f"{root}/{field}.parquet" for field in INSTITUTIONAL_FIELDS])
     for field in INSTITUTIONAL_FIELDS:
         expected=manifest.get("checksums",{}).get(field)
@@ -156,13 +191,16 @@ def load_training_institutional_capture(bucket, *, price_capture: dict, run_date
         chips[symbol]=[{**old.get(row["date"],{}),**row} for row in part.drop("symbol").to_dicts()]
     proof={"schema_version":"training-institutional-capture-binding-v1","capture_id":manifest["capture_id"],
         "capture_manifest_path":f"{root}/manifest.json","capture_manifest_sha256":hashlib.sha256(raw).hexdigest(),
-        "checksums":checksums,"actual_values_sha256":hashlib.sha256(frame.write_json().encode()).hexdigest(),
+        "checksums":checksums,"actual_values_sha256":frame_json_sha256(frame),
         "rows":frame.height,"source_null_counts":{k:frame[k].null_count() for k in INSTITUTIONAL_FIELDS},
         "missing_value_policy":"preserve vendor nulls; never resurrect old root values or reinterpret zero"}
     return chips,proof
 
-def load_training_market_cap_capture(bucket, *, price_capture, stock_rows, prices_map, prior_ts):
-    """Use dated vendor market value; never a current scalar for historical rows."""
+def load_training_market_cap_capture(bucket, *, price_capture, stock_rows, prices_map, prior_ts, in_place=False):
+    """Use dated vendor market value; never a current scalar for historical rows.
+
+    in_place=True updates and returns prior_ts itself instead of a full copy (OOM-1106);
+    the caller must not read the old values afterwards."""
     manifest_path=price_capture["capture_manifest_path"]
     raw=bucket.blob(manifest_path).download_as_bytes()
     if hashlib.sha256(raw).hexdigest()!=price_capture["capture_manifest_sha256"]:
@@ -184,17 +222,22 @@ def load_training_market_cap_capture(bucket, *, price_capture, stock_rows, price
             .with_columns(pl.col("market_cap_proxy").cast(pl.Float64,strict=True).fill_nan(None)))
     if values.filter(pl.col("market_cap_proxy").is_infinite() | (pl.col("market_cap_proxy")<0)).height:
         raise ValueError("root_market_cap_values_invalid")
-    keys=pl.DataFrame([{"symbol":s,"date":r["date"]} for s,sid in ids.items() for r in prices_map.get(sid,[])])
+    keys=_price_key_frame((s,r["date"]) for s,sid in ids.items() for r in prices_map.get(sid,[]))
     frame=keys.join(values,on=["symbol","date"],how="left",validate="1:1").sort("symbol","date")
     if not frame.height:raise ValueError("root_market_cap_price_keys_empty")
     # Remove stale cap values, while preserving unrelated dated financial fields.
-    result={sid:{d:{k:v for k,v in row.items() if k!="market_cap_proxy"} for d,row in dates.items()}
-            for sid,dates in prior_ts.items()}
+    if in_place:
+        result=prior_ts
+        for dates in result.values():
+            for row in dates.values():row.pop("market_cap_proxy",None)
+    else:
+        result={sid:{d:{k:v for k,v in row.items() if k!="market_cap_proxy"} for d,row in dates.items()}
+                for sid,dates in prior_ts.items()}
     for symbol,day,value in zip(frame["symbol"].to_list(),frame["date"].to_list(),frame["market_cap_proxy"].to_list()):
         result.setdefault(ids[symbol],{}).setdefault(day,{})["market_cap_proxy"]=value
     proof={"schema_version":"training-market-cap-capture-binding-v1","capture_id":price_capture["capture_id"],
            "capture_manifest_sha256":price_capture["capture_manifest_sha256"],"market_value_sha256":expected,
-           "actual_values_sha256":hashlib.sha256(frame.write_json().encode()).hexdigest(),"rows":frame.height,
+           "actual_values_sha256":frame_json_sha256(frame),"rows":frame.height,
            "source_null_count":frame["market_cap_proxy"].null_count(),
            "vendor_absent_symbol_columns":vendor_absent_symbols,
            "missing_value_policy":"sealed vendor absent columns and nulls retained; no scalar or zero backfill",

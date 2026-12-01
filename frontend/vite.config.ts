@@ -10,7 +10,7 @@ function resolveBuildId() {
   if (envBuildId) return envBuildId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16)
   try {
     return execSync('git rev-parse --short HEAD', {
-      cwd: path.resolve(__dirname, '..'),
+      cwd: path.resolve(import.meta.dirname, '..'),
       stdio: ['ignore', 'pipe', 'ignore'],
     }).toString().trim().replace(/[^a-zA-Z0-9_-]/g, '')
   } catch {
@@ -24,12 +24,7 @@ const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' 
 const MANUAL_CHUNK_GROUPS: Record<string, string[]> = {
   'vendor-react': ['react', 'react-dom', 'react-router-dom'],
   'vendor-query': ['@tanstack/react-query'],
-  'vendor-ui': [
-    '@radix-ui/react-tabs',
-    '@radix-ui/react-dialog',
-    '@radix-ui/react-dropdown-menu',
-    '@radix-ui/react-tooltip',
-  ],
+  'vendor-ui': ['@radix-ui/react-dialog'],
 }
 
 function resolveManualChunk(id: string) {
@@ -133,7 +128,7 @@ export default defineConfig({
     }),
   ],
   resolve: {
-    alias: { '@': path.resolve(__dirname, './src') },
+    alias: { '@': path.resolve(import.meta.dirname, './src') },
   },
   build: {
     outDir: 'dist',

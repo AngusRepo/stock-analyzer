@@ -21,7 +21,7 @@ from .prep_lineage import (
     validate_prep_lineage_for_registration,
 )
 from .model_validation import build_model_cpcv_evidence
-from .research_benchmarks.common import direction_accuracy, load_tabular_dataset, rank_ic
+from .research_benchmarks.common import direction_accuracy, load_tabular_dataset, load_tabular_dataset_reused, rank_ic
 
 from .target_rank_scope import GLOBAL_CROSS_SECTIONAL_RANK_VERSION, recompute_global_cross_sectional_rank
 from .training_policy import (
@@ -91,6 +91,27 @@ def _subsample_indices(indices: np.ndarray, *, max_rows: int) -> np.ndarray:
     return indices[keep]
 
 
+class _RowBatches:
+    """torch TensorDataset whose batches are one gather per tensor: the DataLoader's sampler (and so its RNG draws)
+    is unchanged, and t[indices] holds the rows default collation stacks one by one, so the batches are equal."""
+
+    def __init__(self, *tensors):
+        self.tensors = tensors
+
+    def __len__(self) -> int:
+        return len(self.tensors[0])
+
+    def __getitem__(self, index):
+        return tuple(tensor[index] for tensor in self.tensors)
+
+    def __getitems__(self, indices):
+        return tuple(tensor[indices] for tensor in self.tensors)
+
+
+def _as_batch(batch):
+    return batch
+
+
 def _robust_standardize(
     x_train: np.ndarray,
     x_all: np.ndarray,
@@ -103,10 +124,14 @@ def _robust_standardize(
     scales = (q75 - q25).astype(np.float32)
     scales = np.where(np.isfinite(scales) & (np.abs(scales) > 1e-9), scales, 1.0).astype(np.float32)
     medians = np.nan_to_num(medians, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
-    x_scaled = np.nan_to_num((x_all - medians.reshape(1, -1)) / scales.reshape(1, -1), nan=0.0, posinf=0.0, neginf=0.0)
+    # One full-size buffer, updated in place: the same element-wise operations as out-of-place, so the same
+    # values, without the second full-size temporary the chained expression held at its peak.
+    x_scaled = x_all - medians.reshape(1, -1)
+    np.divide(x_scaled, scales.reshape(1, -1), out=x_scaled)
+    np.nan_to_num(x_scaled, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     if clip_value is not None and float(clip_value) > 0:
-        x_scaled = np.clip(x_scaled, -float(clip_value), float(clip_value))
-    return x_scaled.astype(np.float32), medians, scales
+        np.clip(x_scaled, -float(clip_value), float(clip_value), out=x_scaled)
+    return x_scaled.astype(np.float32, copy=False), medians, scales
 
 
 def _build_tabm_ranker(n_features: int):
@@ -186,11 +211,11 @@ def _date_fold_metrics(dates: np.ndarray, pred: np.ndarray, y_actual: np.ndarray
     }]
 
 
-def _save_artifact(*, bucket, model, version: str, metadata: dict) -> dict:
+def _save_artifact(*, bucket, model, version: str, metadata: dict, folder: str = "tabm") -> dict:
     import torch
 
-    artifact_path = f"universal/tabm/{version}.pt"
-    metadata_path = f"universal/tabm/metadata_{version}.json"
+    artifact_path = f"universal/{folder}/{version}.pt"
+    metadata_path = f"universal/{folder}/metadata_{version}.json"
     payload = {
         "state_dict": model.state_dict(),
         "architecture": metadata["architecture"],
@@ -252,7 +277,9 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     payload.setdefault("batch_count", int(payload.get("batch_count") or DEFAULT_BATCH_COUNT))
 
-    dataset = load_tabular_dataset(payload)
+    # A market challenger container runs one fold after another on one sealed prep: build its dataset once.
+    dataset = (load_tabular_dataset(payload) if market_conditioner is None
+               else load_tabular_dataset_reused(payload))
     feature_semantic = payload_semantic(payload)
     if feature_semantic == FEATURE131_SEMANTIC and list(dataset.feature_names) != list(FEATURES131):
         raise ValueError("formal131_training_inventory_mismatch")
@@ -281,6 +308,9 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
     symbols = np.asarray(dataset.symbols[finite_mask]).astype(str)
     markets = np.asarray(dataset.markets[finite_mask]).astype(str)
     label_known_dates = np.asarray(dataset.label_known_dates[finite_mask]).astype(str)
+    if market_conditioner is not None:
+        # Copied above. The reused prep stays resident for the next fold, so free this fold's arm matrix now.
+        dataset.X = dataset.y = None
     if len(y) < 1000:
         raise ValueError(f"TabM training requires at least 1000 finite rows, got {len(y)}")
     gcs_prefix = str(payload.get("gcs_prefix") or payload.get("data_slice", {}).get("gcs_prefix") or "universal").strip().rstrip("/")
@@ -360,9 +390,10 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         x_train = torch.tensor(fit_x[fit_indices], dtype=torch.float32)
         y_train = torch.tensor(y[fit_indices], dtype=torch.float32)
         loader = torch.utils.data.DataLoader(
-            torch.utils.data.TensorDataset(x_train, y_train),
+            _RowBatches(x_train, y_train),
             batch_size=batch_size,
             shuffle=True,
+            collate_fn=_as_batch,
         )
         train_losses: list[float] = []
         model.train()
@@ -382,8 +413,15 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
                 print(f"[TabMTrain] epoch={_epoch + 1}/{epochs} loss={train_losses[-1]} device={device}", flush=True)
         return model, train_losses
 
+    # Wall-clock only: these reads never touch RNG state, inputs or the persisted artifact.
+    stage_timings: dict[str, float] = {"load_s": round(time.time() - t0, 3)}
+    print(f"[TabMTrain] stage=load rows={len(y)} elapsed_s={stage_timings['load_s']}", flush=True)
+    stage_t0 = time.time()
     model, train_losses = fit_model(x, train_fit_idx)
+    stage_timings["holdout_fit_s"] = round(time.time() - stage_t0, 3)
+    print(f"[TabMTrain] stage=holdout_fit rows={len(train_fit_idx)} elapsed_s={stage_timings['holdout_fit_s']}", flush=True)
 
+    stage_t0 = time.time()  # holdout_predict covers prediction plus its fold metrics / CPCV evidence
     pred = _predict_tabm_batches(model, x[test_idx], batch_size=eval_batch_size, device=device)
     y_test = y[test_idx]
     fold_metrics = _date_fold_metrics(dates[test_idx], pred, y_test)
@@ -403,16 +441,25 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "loss_last": train_losses[-1] if train_losses else None,
         "model_cpcv_decision": model_cpcv.get("decision"),
     }
+    stage_timings["holdout_predict_s"] = round(time.time() - stage_t0, 3)
+    print(f"[TabMTrain] stage=holdout_predict rows={len(test_idx)} elapsed_s={stage_timings['holdout_predict_s']}", flush=True)
 
     fitted_rows = len(train_fit_idx)
     if deployment_fit is not None:
         # OOS predictions/metrics above remain exclusively from the validation model.
+        stage_t0 = time.time()
         configure_training_reproducibility(seed)
         x, medians, scales = _robust_standardize(x_raw, x_raw, clip_value=standardization_clip)
         model, deployment_losses = fit_model(x, np.arange(len(y)))
         fitted_rows = len(y)
         deployment_fit.update(performed=True, epochs=epochs, loss_history=deployment_losses)
+        stage_timings["full_refit_s"] = round(time.time() - stage_t0, 3)
+        print(f"[TabMTrain] stage=full_refit rows={len(y)} elapsed_s={stage_timings['full_refit_s']}", flush=True)
 
+    # A released market-conditioner challenger is its own model (app.market_conditioner_release):
+    # attestation, metadata model_name and artifact folder carry the alias; a fold keeps TabM's.
+    release_alias = (market_conditioner or {}).get("alias") if market_conditioner and generation_mode != "purged_oof" else None
+    artifact_model = release_alias or MODEL_NAME
     trained_at = datetime.now(timezone.utc).isoformat()
     training_params = {
         "epochs": epochs,
@@ -426,7 +473,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "output_contract": MEMBER_CONTRACT,
     }
     training_config_attestation = build_model_training_config_attestation(
-        MODEL_NAME,
+        artifact_model,
         payload,
         {
             **training_params,
@@ -444,7 +491,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "artifact_schema": "torch_tabm_ranker_v2",
         "output_contract": MEMBER_CONTRACT,
         "version": version,
-        "model_name": MODEL_NAME,
+        "model_name": artifact_model,
         "model_type": "tabular_neural_tabm",
         "family": "tabular_neural",
         "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
@@ -493,7 +540,12 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "training_params": training_params,
         "market_lanes": sorted({str(value) for value in sectors.tolist()})[:20],
     }, prep_lineage)
-    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata)
+    stage_t0 = time.time()
+    if release_alias:
+        from .market_conditioner_release import artifact_conditioner_metadata
+        metadata["market_conditioner"] = artifact_conditioner_metadata(market_conditioner)
+    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
+                           folder=artifact_model.lower())
     oof_artifact = None
     if generation_mode == "purged_oof":
         from .oof_lineage import save_oof_prediction_artifact
@@ -515,9 +567,11 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
             split_metadata=({**split_meta, "market_conditioner": market_conditioner["receipt"]}
                             if market_conditioner is not None else split_meta),
         )
+    stage_timings["save_s"] = round(time.time() - stage_t0, 3)
+    print(f"[TabMTrain] stage=save path={saved['artifact_path']} elapsed_s={stage_timings['save_s']}", flush=True)
     return {
         "status": "ok",
-        "model": MODEL_NAME,
+        "model": artifact_model,
         "version": version,
         "artifact_path": saved["artifact_path"],
         "metadata_path": saved["metadata_path"],
@@ -526,7 +580,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "metrics": saved["metadata"]["metrics"],
         "model_cpcv": saved["metadata"]["model_cpcv"],
         "ic_tracking": {
-            MODEL_NAME: {
+            artifact_model: {
                 "oos_ic": saved["metadata"]["oos_ic"],
                 "oos_samples": saved["metadata"]["validation_sample_count"],
                 "passed": float(saved["metadata"]["oos_ic"] or 0.0) > 0.0,
@@ -540,6 +594,7 @@ def train_tabm_universal(payload: dict | None = None, *, research_device=None, e
         "feature_count": len(dataset.feature_names),
 
         "oof_artifact": oof_artifact,
+        "stage_timings": stage_timings,
         "elapsed_s": round(time.time() - t0, 3),
         **({"market_conditioner": market_conditioner["receipt"]} if market_conditioner is not None else {}),
     }

@@ -2,6 +2,7 @@ import {
   buildExpandedMetaLearningContext,
   hashExpandedMetaLearningContext,
 } from './metaLearningContext'
+import { archivedPredictionsCouldChangeLatest, mergeArchivedLatestPredictions, predictionRankScore, sqliteOrder, type ArchivedPredictionsEnv } from './retentionPredictionsReader'
 
 export interface LinUcbRewardSourceRow {
   date?: string | null
@@ -50,6 +51,8 @@ export interface LinUcbRewardRefreshOptions {
   limit?: number
   nowIso?: string
   requireOutcome?: boolean
+  /** R2 archive of rows past the 120-day hot window; production callers always pass it. */
+  coldEnv?: ArchivedPredictionsEnv
 }
 
 export interface LinUcbRewardRefreshReport {
@@ -351,7 +354,6 @@ export async function listLinUcbRewardSourceRows(
   }
   const whereClause = clauses.length > 0 ? clauses.join(' AND ') : '1 = 1'
   binds.push(limit)
-
   const { results } = await db.prepare(`
     SELECT dr.date,
            dr.stock_id,
@@ -433,6 +435,13 @@ export async function listLinUcbRewardSourceRows(
      ORDER BY dr.date DESC, dr.rank ASC
      LIMIT ?
   `).bind(...binds).all<LinUcbRewardSourceRow>()
+  // The single-database join has no archived equivalent; never return a silently shorter window.
+  if (options.coldEnv && await archivedPredictionsCouldChangeLatest(options.coldEnv, {
+    hotDates: (results ?? []).map((row) => String(row.date ?? '').slice(0, 10)), limit,
+    start: options.startDate, end: options.endDate,
+    query: { filter: (row) => options.requireOutcome === false || row.trade_pnl_pct != null || row.actual_return_pct != null },
+  }))
+    throw new Error('linucb_source_archived_predictions_require_split_domains')
   return results ?? []
 }
 
@@ -455,6 +464,19 @@ function linUcbScalar(...values: unknown[]): string | number | null {
   return typeof value === 'string' && value.trim() ? value : null
 }
 
+// The bound is compared as a bare string, so it must be the YYYY-MM-DD that SQLite date(?) produced.
+// A time suffix is dropped as date() did; a value date() turned into NULL (silently an empty window)
+// now throws instead.
+function normalizeLinUcbSourceDate(value: string, field: 'startDate' | 'endDate'): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?$/.exec(String(value).trim())
+  if (match) {
+    const day = `${match[1]}-${match[2]}-${match[3]}`
+    const parsed = new Date(`${day}T00:00:00Z`)
+    if (!Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === day) return day
+  }
+  throw new Error(`linucb_source_invalid_${field}:${String(value)}`)
+}
+
 export async function listLinUcbRewardSourceRowsAcrossDomains(
   predictionDb: D1Database,
   recommendationDb: D1Database,
@@ -465,13 +487,18 @@ export async function listLinUcbRewardSourceRowsAcrossDomains(
     ? []
     : ['(p.trade_pnl_pct IS NOT NULL OR p.actual_return_pct IS NOT NULL)']
   const binds: unknown[] = []
+  // Bare prediction_date range so the read SEARCHes idx_pred_date_stock_model_generated; the
+  // date(p.prediction_date) form was SCAN p + TEMP B-TREE (~25 s, ~0.67M rows on learning-db).
+  // Same rows and order: every stored prediction_date is canonical YYYY-MM-DD (date(x) IS x on all
+  // rows, checked 2026-11-23), the binds are normalized below, and '< end + 1 day' keeps the
+  // end date inclusive.
   if (options.startDate) {
-    clauses.push('date(p.prediction_date) >= date(?)')
-    binds.push(options.startDate)
+    clauses.push('p.prediction_date >= ?')
+    binds.push(normalizeLinUcbSourceDate(options.startDate, 'startDate'))
   }
   if (options.endDate) {
-    clauses.push('date(p.prediction_date) <= date(?)')
-    binds.push(options.endDate)
+    clauses.push("p.prediction_date < date(?, '+1 day')")
+    binds.push(normalizeLinUcbSourceDate(options.endDate, 'endDate'))
   }
   binds.push(limit)
   const whereClause = clauses.length ? clauses.join(' AND ') : '1=1'
@@ -486,10 +513,22 @@ export async function listLinUcbRewardSourceRowsAcrossDomains(
            p.market_risk_score, p.trade_pnl_pct, p.actual_return_pct
       FROM predictions p
      WHERE ${whereClause}
-     ORDER BY date(p.prediction_date) DESC, p.stock_id DESC, p.model_name DESC
+     ORDER BY p.prediction_date DESC, p.stock_id DESC, p.model_name DESC
      LIMIT ?
   `).bind(...binds).all<LinUcbRewardSourceRow & { market_risk_score?: number | string | null }>()
-  const predictions = predictionResult.results ?? []
+  const hotPredictions = predictionResult.results ?? []
+  const predictions = options.coldEnv ? await mergeArchivedLatestPredictions(options.coldEnv, {
+    hotRows: hotPredictions, limit,
+    start: options.startDate ? normalizeLinUcbSourceDate(options.startDate, 'startDate') : null,
+    end: options.endDate ? normalizeLinUcbSourceDate(options.endDate, 'endDate') : null,
+    dateOf: (row) => String(row.date ?? '').slice(0, 10),
+    order: sqliteOrder<typeof hotPredictions[number]>([(row) => row.date, 'desc'], [(row) => row.stock_id, 'desc'], [(row) => row.model_name, 'desc']),
+    query: { filter: (row) => options.requireOutcome === false || row.trade_pnl_pct != null || row.actual_return_pct != null },
+    project: (row) => ({ date: row.prediction_date as string, stock_id: row.stock_id as any, model_name: row.model_name as string,
+      direction_correct: row.direction_correct as any, rank_score: predictionRankScore(row) as any,
+      market_risk_score: row.market_risk_score as any, trade_pnl_pct: row.trade_pnl_pct as any,
+      actual_return_pct: row.actual_return_pct as any }),
+  }) : hotPredictions
   if (!predictions.length) return []
 
   const contextPairs = [...new Map(predictions.map((row) => ({

@@ -14,6 +14,20 @@ import polars as pl
 
 
 SCHEMA_VERSION = "finlab-canonical-materializer-v1"
+_SOURCE_CONTRACT = "finlab_source_contract.json"
+
+
+def regime_context_d1_category_scope() -> dict[str, tuple[str, ...]]:
+    """lanes.regime_context.d1_category_scope of data/finlab_source_contract.json: for each listed dataset,
+    D1 keeps only rows whose category contains one of the substrings (the categories its readers select).
+    The full FinLab capture stays in the run's GCS raw artifact (raw/regime_context/<dataset>.parquet)."""
+    here = Path(__file__).resolve()
+    # /app/services and /root/services (images) ship data/ beside services/; the repo has it one level up.
+    for path in (here.parents[1] / "data" / _SOURCE_CONTRACT, here.parents[2] / "data" / _SOURCE_CONTRACT):
+        if path.is_file():
+            scope = json.loads(path.read_text(encoding="utf-8"))["lanes"]["regime_context"]["d1_category_scope"]
+            return {dataset: tuple(parts) for dataset, parts in scope.items()}
+    raise RuntimeError("finlab_source_contract_missing")
 
 
 @dataclass(frozen=True)
@@ -1144,6 +1158,11 @@ def build_regime_context_rows(
             end_date=end_date,
         ))
 
+    scope = {dataset: [part.casefold() for part in parts] for dataset, parts in regime_context_d1_category_scope().items()}
+    rows = [
+        row for row in rows
+        if row["dataset"] not in scope or any(part in row["category"].casefold() for part in scope[row["dataset"]])
+    ]
     deduped: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     for row in rows:
         deduped[(row["date"], row["dataset"], row["field"], row["category"], row["source"])] = row
@@ -2151,11 +2170,21 @@ def materialize_finlab_canonical_outputs(
     generated_at: str | None = None,
     datasets: Iterable[str] | None = None,
     include_emerging: bool = True,
+    symbols: Iterable[str] | None = None,
 ) -> FinLabCanonicalOutputs:
     root = Path(artifact_root)
     timestamp = generated_at or utc_now()
     rid = run_id or root.name
     dataset_filter = {str(name).strip() for name in datasets or [] if str(name).strip()}
+    # A symbol allowlist scopes only the stocks upsert; other datasets ignore it.
+    symbol_filter = None if symbols is None else {str(s).strip() for s in symbols if str(s).strip()}
+    if symbol_filter is not None:
+        if not symbol_filter:
+            raise ValueError("finlab_security_master_symbols_empty")
+        if dataset_filter != {"stocks"}:
+            raise ValueError("finlab_security_master_symbols_require_stocks_only")
+        if limit_per_dataset:
+            raise ValueError("finlab_security_master_symbols_conflict_with_limit")
 
     def wants(name: str) -> bool:
         return not dataset_filter or name in dataset_filter
@@ -2319,6 +2348,7 @@ def materialize_finlab_canonical_outputs(
     taxonomy = build_taxonomy_rows(root, generated_at=timestamp, limit=limit_per_dataset) if wants("finlab_taxonomy_tags") else []
     security_master = []
     venue_arbitration: dict[str, Any] | None = None
+    symbol_scope: dict[str, int] | None = None
     if wants("stocks"):
         from services.finlab_security_master import (normalize_security_master, normalize_etf_master,
             merge_security_masters, official_board_index)
@@ -2338,6 +2368,16 @@ def materialize_finlab_canonical_outputs(
             normalize_etf_master(etf_frame, etf_frame['__observed_at'][0]))
         if limit_per_dataset:
             security_master = security_master[:limit_per_dataset]
+        if symbol_filter is not None:
+            # Fail closed: every requested symbol must be in this capture.
+            missing = sorted(symbol_filter - {row["symbol"] for row in security_master})
+            if missing:
+                raise ValueError("finlab_security_master_symbols_missing:" + ",".join(missing))
+            source_rows = len(security_master)
+            security_master = [row for row in security_master if row["symbol"] in symbol_filter]
+            symbol_scope = {
+                "requested": len(symbol_filter), "written": len(security_master),
+                "skipped": source_rows - len(security_master), "source_rows": source_rows}
 
     output_rows: dict[str, list[dict[str, Any]]] = {}
     if wants("stocks"):
@@ -2380,11 +2420,15 @@ def materialize_finlab_canonical_outputs(
             "limit_per_dataset": limit_per_dataset,
             "datasets": sorted(dataset_filter) if dataset_filter else None,
             "include_emerging": include_emerging,
+            # Only when set: default filters (and receipt identities hashed from them) stay unchanged.
+            **({"symbols": sorted(symbol_filter)} if symbol_filter is not None else {}),
         },
         "row_counts": row_counts,
     }
     if venue_arbitration is not None:
         manifest["venue_arbitration"] = venue_arbitration
+    if symbol_scope is not None:
+        manifest["symbol_filter"] = symbol_scope
     manifest["checksum"] = sha256_json(manifest)
     return FinLabCanonicalOutputs(
         run_id=rid,
@@ -3296,3 +3340,94 @@ def build_market_domain_insert_statements(
         [],
         required_columns=["knowledge_time", "observation_run_id", "payload_checksum"],
     )
+
+
+ADJUSTED_REBASE_TOLERANCE = 1e-9
+ADJUSTED_VINTAGE_FIELDS = ("adj_close", "adj_open", "open", "high", "low", "close")
+
+
+def load_adjusted_price_vintage(artifact_root: Path, *, end_date: str | None) -> pl.DataFrame:
+    """The run's single adjusted-price capture; empty when the run sealed none."""
+    root = Path(artifact_root) / "raw" / "daily_price_full_vintage"
+    if not (root / "manifest.json").exists():
+        return pl.DataFrame()
+    return _join_wide_fields(root, ADJUSTED_VINTAGE_FIELDS, start_date=None, end_date=end_date)
+
+
+def adjusted_vintage_rows(vintage: pl.DataFrame) -> pl.DataFrame:
+    """Vintage rows with all four adjusted prices. The capture has no adjusted
+    high/low; one day's OHLC share one factor, so they take adj_close/close."""
+    if vintage.is_empty():
+        return pl.DataFrame({"stock_id": [], "date": [], "adj_open": [], "adj_high": [], "adj_low": [], "adj_close": []})
+    return (
+        vintage
+        .filter(pl.col("adj_close").is_not_null() & pl.col("adj_open").is_not_null()
+                & (pl.col("close") > 0) & pl.col("high").is_not_null() & pl.col("low").is_not_null())
+        .with_columns((pl.col("adj_close") / pl.col("close")).alias("_factor"))
+        .with_columns((pl.col("high") * pl.col("_factor")).alias("adj_high"),
+                      (pl.col("low") * pl.col("_factor")).alias("adj_low"))
+        .select("stock_id", "date", "adj_open", "adj_high", "adj_low", "adj_close")
+    )
+
+
+def build_adjusted_rebase_repair(
+    vintage: pl.DataFrame,
+    anchor_rows: list[dict[str, Any]],
+    *,
+    run_id: str,
+    source: str = "finlab.price",
+    canonical_before: str | None = None,
+) -> dict[str, Any]:
+    """Rewrite the stored adjusted prices of every stock whose anchor disagrees with this capture.
+
+    FinLab adjusts backward from a fixed series start, so any retroactive vendor
+    correction moves the stored rows on the old basis. A disagreeing anchor
+    therefore means the stored history is on a stale basis. Each stock's rows in
+    the capture are rewritten from it (no pure-ratio assumption; rows older than
+    the capture are out of reach); as_of_date is left untouched. Rows on or after
+    canonical_before are left to the run's own upsert window. Rows are ordered by
+    date per stock, so a stock's latest anchor row is its last canonical write.
+    """
+    rows = adjusted_vintage_rows(vintage)
+    anchor_dates = sorted({str(r["date"]) for r in anchor_rows})
+    by_key = {(r["stock_id"], r["date"]): r["adj_close"]
+              for r in rows.filter(pl.col("date").is_in(anchor_dates)).select("stock_id", "date", "adj_close").iter_rows(named=True)}
+    moved: dict[str, tuple[str, float | None]] = {}
+    unmatched = 0
+    for row in anchor_rows:
+        current = by_key.get((str(row["stock_id"]), str(row["date"])))
+        stored = row.get("adj_close")
+        if current is None or stored is None:
+            unmatched += 1
+            continue
+        stored = float(stored)
+        # A zero, negative or non-finite stored price is no basis to compare with: rewrite it from the capture.
+        ratio = float(current) / stored if math.isfinite(stored) and stored > 0 else None
+        if ratio is None or not math.isfinite(ratio) or abs(ratio - 1.0) > ADJUSTED_REBASE_TOLERANCE:
+            # Several anchor dates per stock: keep the latest disagreeing one's factor.
+            stock_id = str(row["stock_id"])
+            k = ratio if ratio is not None and math.isfinite(ratio) else None
+            if stock_id not in moved or str(row["date"]) > moved[stock_id][0]:
+                moved[stock_id] = (str(row["date"]), k)
+    rebased = [{"stock_id": stock_id, "k": k} for stock_id, (_date, k) in moved.items()]
+    symbols = sorted(moved)
+    repair_rows = rows.filter(pl.col("stock_id").is_in(symbols)).sort(["stock_id", "date"])
+    canonical_rows = repair_rows if canonical_before is None else repair_rows.filter(pl.col("date") < canonical_before)
+    lineage = _json({"run_id": run_id, "reason": "vendor_adjustment_rebase",
+                     "anchor_first": anchor_dates[0] if anchor_dates else None,
+                     "anchor_last": anchor_dates[-1] if anchor_dates else None, "anchor_count": len(anchor_dates)})
+    statements = [(
+        "UPDATE canonical_market_daily SET adj_open=?, adj_high=?, adj_low=?, adj_close=?, "
+        "lineage_json=json_set(COALESCE(lineage_json,'{}'),'$.adjusted_rebase_repair',json(?)) "
+        "WHERE stock_id=? AND date=? AND source=?",
+        [r["adj_open"], r["adj_high"], r["adj_low"], r["adj_close"], lineage, r["stock_id"], r["date"], source],
+    ) for r in canonical_rows.iter_rows(named=True)]
+    return {
+        "anchor_dates": anchor_dates,
+        "capture_start": rows.get_column("date").min() if rows.height else None,
+        "checked": len(anchor_rows) - unmatched,
+        "unmatched": unmatched,
+        "rebased": sorted(rebased, key=lambda r: r["stock_id"]),
+        "statements": statements,
+        "repair_rows": repair_rows,
+    }

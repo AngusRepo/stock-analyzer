@@ -2,6 +2,10 @@
  * schedulerRunLogger.ts - Scheduler run result persistence and alerting
  */
 
+import { resolveReportDeliveryChannel, type ReportDeliveryEnv } from './reportDeliveryChannel'
+import { opsRuntimeEnv, opsRuntimeTicket } from './opsRuntimeScope'
+import { recordSchedulerRunChainStage } from './opsChainStageState'
+
 export type SchedulerRunStatus = 'success' | 'error' | 'blocked' | 'skipped' | 'triggered' | 'running' | 'waiting'
 
 export interface SchedulerRunLogEntry {
@@ -83,7 +87,6 @@ const TASK_NAMES: Record<string, string> = {
   'd1-evidence-scrub': 'D1 Evidence Scrub',
   'r2-retention-sweep': 'R2 Retention Sweep',
   'orphan-reachability-gc': 'Orphan Reachability GC',
-  'cleanup-dlq-replay': 'Cleanup DLQ Replay',
   'storage-health-check': 'Storage Health Check',
   'storage-health-gate': 'Storage Health Check (Legacy Alias)',
   'storage-integrity-audit': 'Storage Integrity Audit',
@@ -125,6 +128,7 @@ const TASK_NAMES: Record<string, string> = {
   'allocator-ev-fusion-refresh': 'Allocator EV Fusion Refresh',
   'monthly-opb-arm-prior-refresh': 'Monthly OPB Arm Prior Refresh',
   'sector-leaders': 'Sector Leaders',
+  'finlab-taxonomy-refresh': 'FinLab Taxonomy Refresh',
   'monthly-optuna': 'Monthly Optuna',
   'monthly-l4-alpha-ev-refresh': 'Monthly L4 Alpha EV Refresh',
   'monthly-allocator-ev-fusion-refresh': 'Monthly Allocator EV Fusion Refresh',
@@ -323,8 +327,12 @@ export async function logSchedulerRunResult(
   kv: KVNamespace,
   task: string,
   result: SchedulerRunResultInput,
-  env?: { DISCORD_WEBHOOK_URL?: string },
+  envArg?: ReportDeliveryEnv,
 ): Promise<void> {
+  // Most call sites pass no env; the entrypoint's request scope supplies it, so failures still alert
+  // (pipeline, morning-setup, the evening chain) and chain stage state is recorded.
+  const scopeEnv = opsRuntimeEnv()
+  const env: ReportDeliveryEnv | undefined = envArg ?? scopeEnv
   const requestedDate = String(result.run_date ?? result.date ?? '').trim()
   const today = /^\d{4}-\d{2}-\d{2}$/.test(requestedDate)
     ? requestedDate
@@ -376,13 +384,30 @@ export async function logSchedulerRunResult(
     if (result.strict) throw error
   }
 
-  if (result.status === 'error' && env?.DISCORD_WEBHOOK_URL) {
+  const ticket = opsRuntimeTicket()
+  if (ticket) {
+    // L1 correlation: the same root_ticket_id is sent to ml-controller and its Cloud Run Jobs.
+    console.log(JSON.stringify({ event: 'scheduler_run', task, status: result.status, run_date: today,
+      run_id: result.run_id ?? null, root_ticket_id: ticket.rootTicketId,
+      ticket_id: ticket.task === task ? ticket.ticketId : null }))
+  }
+  // Observability only, after the KV receipt; never throws.
+  if (scopeEnv) await recordSchedulerRunChainStage(task, incoming, scopeEnv)
+
+  // Callers that never passed env (alert source new with the request-scope env) get dedup on every
+  // task, critical ones included (per run when the entry names one), and never alert on a replay.
+  const scopeOnlyEnv = !envArg
+  if (result.status === 'error' && env && !(scopeOnlyEnv && incoming.run_scope === 'historical_replay')
+    && resolveReportDeliveryChannel(env) !== 'not_sent:no_channel_configured') {
     const critical = new Set(['pipeline', 'ml-predict', 'ml', 'recommendation', 'morning-setup', 'paper-trade', 'verify-v2'])
-    const dedupKey = `cron:alert:${task}:${today}`
+    const runKey = incoming.attempt_id ?? incoming.run_id
+    const dedupKey = scopeOnlyEnv && critical.has(task) && runKey
+      ? `cron:alert:${task}:${today}:${runKey}`
+      : `cron:alert:${task}:${today}`
 
     try {
       const already = await kv.get(dedupKey)
-      if (!already || critical.has(task)) {
+      if (!already || (critical.has(task) && !scopeOnlyEnv)) {
         const displayName = getTaskDisplayName(task)
         const message = [
           `Scheduler Fail: ${displayName} (\`${task}\`)`,
@@ -392,12 +417,8 @@ export async function logSchedulerRunResult(
           incoming.error ? `Error: \`${String(incoming.error).slice(0, 300)}\`` : null,
         ].filter(Boolean).join('\n')
 
-        await fetch(env.DISCORD_WEBHOOK_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ content: message }),
-          signal: AbortSignal.timeout(5000),
-        }).catch(() => {})
+        const { sendOperatorAlert } = await import('./operatorAlert')
+        await sendOperatorAlert(env, message).catch(() => {})
 
         await kv.put(dedupKey, '1', { expirationTtl: 86400 }).catch(() => {})
       }

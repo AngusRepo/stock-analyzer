@@ -1,6 +1,8 @@
 import { mergePendingExitAttemptDetail, resolvePositionExitSellFill } from './paperExitTasks'
 
-const quoteTime = new Date().toISOString()
+// Fixed mid-session clock (after the odd-lot first match) so the pre-match guard is deterministic.
+const NOW_MS = Date.parse('2026-11-30T09:20:00+08:00')
+const quoteTime = new Date(NOW_MS - 200).toISOString()
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -22,7 +24,7 @@ const oddLotExit = resolvePositionExitSellFill(331, {
     askVolumes: [500],
     volumeUnit: 'shares',
   },
-})
+}, { slippageTicks: 1, nowMs: NOW_MS })
 assert(oddLotExit.fillable, '331-share position must be executable against a dedicated odd-lot book')
 assert(oddLotExit.price === 139, 'odd-lot sell must consume the visible odd-lot bid')
 assert(oddLotExit.reason === 'odd_lot_sell_fill', 'odd-lot execution reason must preserve lot provenance')
@@ -36,7 +38,7 @@ const wrongBook = resolvePositionExitSellFill(331, {
     source: 'shioaji',
     quoteTime,
   },
-})
+}, { slippageTicks: 1, nowMs: NOW_MS })
 assert(!wrongBook.fillable, 'board-lot book must not execute an odd-lot position')
 assert(wrongBook.reason === 'tw_equity_odd_lot_book_required', 'missing dedicated odd-lot book must be explicit')
 
@@ -67,7 +69,7 @@ const splitExit = resolvePositionExitSellFill(1331, {
     askVolumes: [500],
     volumeUnit: 'shares',
   },
-})
+}, { slippageTicks: 1, nowMs: NOW_MS })
 assert(splitExit.fillable, 'mixed position must split across board-lot and odd-lot books')
 assert(splitExit.reason === 'tw_equity_split_lot_sell_fill', 'split-lot execution must be auditable')
 
@@ -85,13 +87,13 @@ const depthLimitedExit = resolvePositionExitSellFill(500, {
     askVolumes: [500],
     volumeUnit: 'shares',
   },
-})
+}, { slippageTicks: 1, nowMs: NOW_MS })
 assert(depthLimitedExit.fillable, 'visible odd-lot depth must allow a partial exit')
 assert(depthLimitedExit.filledShares === 200, 'partial exit must not fill more shares than visible depth')
 assert(depthLimitedExit.complete === false, 'depth-limited exit must remain incomplete for retry')
 assert(depthLimitedExit.reason === 'tw_equity_visible_depth_partial_exit', 'partial exit reason must preserve depth evidence')
 
-const staleConfirmationTime = new Date(Date.now() - 5_000).toISOString()
+const staleConfirmationTime = new Date(NOW_MS - 5_000).toISOString()
 const staleBook = resolvePositionExitSellFill(1000, {
   boardLot: {
     last: 71.7,
@@ -107,7 +109,7 @@ const staleBook = resolvePositionExitSellFill(1000, {
     askVolumes: [2],
     volumeUnit: 'lots',
   },
-}, { maxAgeMs: 1500 })
+}, { slippageTicks: 1, maxAgeMs: 1500, nowMs: NOW_MS })
 assert(!staleBook.fillable, 'execution matcher must fail closed on a stale refreshed book')
 assert(staleBook.reason.includes('execution_book_stale_or_incomplete'), 'stale execution reason must remain diagnostic')
 

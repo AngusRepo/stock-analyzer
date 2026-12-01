@@ -7,6 +7,8 @@ export type ActiveMlEnsembleVersion = {
 
 import type { IpoShadowReadModel } from './ipoShadowContract'
 
+export type PipelineSourceErrorKind = 'd1_overloaded' | 'query_failed'
+
 export type CandidateVersionSummary = {
   artifact_id: string | null; checksum: string | null; cohort_id: string | null
   model_version: string | null; trained_until: string | null; generated_date: string | null
@@ -73,6 +75,8 @@ export type PipelineMaturityStage = {
   contribution: string
   production_effect: string
   blockers: string[]
+  // Read failures (a system state, not an unmet gate); kind only.
+  source_errors?: PipelineSourceErrorKind[]
   blocker_groups?: Array<{
     scope: 'offline_candidate' | 'prospective_forward' | 'serving_pointer' | 'frozen_forward' | 'runtime_guard'
     title: string
@@ -211,6 +215,7 @@ export type StrategyRouteBundleMaturity = {
   route_required_dates: number | null
   promoted_run_id: string | null
   blockers: string[]
+  source_errors?: PipelineSourceErrorKind[]
   maturity_projection?: StrategyRouteMaturityProjection
 }
 
@@ -234,7 +239,7 @@ export type PipelineDecisionMaturityPacket = {
     plan_id: string; signal_date: string; model_checksum: string; nav_at_decision: number;
     weights: Record<string, number>; cash_weight: number;
     prediction_coverage?: { available: number; candidate_count: number; unavailable: Record<string, string[]> };
-    targets: Record<string, { weight: number; expected_return_gross: number | null; current_weight: number; locked: boolean; distribution?: {p_loss:number;gain:number;loss:number}|null }>;
+    targets: Record<string, { weight: number; expected_return_gross: number | null; current_weight: number; locked: boolean; distribution?: {p_loss?:number;gain?:number;loss?:number;mean_policy?:string}|null }>;
     proof: { evaluated_candidate_count: number; absolute_objective_gap: number };
     constraints: { max_positions: number | null; exposure_cap: number };
     opb: { status: string; arm_id: string; samples?: number };

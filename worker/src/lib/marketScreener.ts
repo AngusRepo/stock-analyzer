@@ -42,6 +42,7 @@ import { applyScreenerNewsSentiment, applyScreenerBuzz, applyScreenerExternalRis
 import { readScreenerNewsSentiment, readScreenerForeignFlow } from './screenerOverlayReads'
 import { ADJUSTED_GAP_BAR_SOURCE, loadAdjustedGapBars, loadMarketDataFromD1, type CanonicalScreenerChip, type CanonicalScreenerPrice, type ScreenerChipFreshness } from './screenerMarketData'
 import { adjustedGapDown, volaCv90dFromCloses, type AdjustedGapBar } from './screenerPriceSignals'
+import { evaluatePriceHistoryGate, loadPrepPriceHistoryCounts, MIN_PRICE_ROWS_FOR_SELECTION } from './priceHistoryEligibility'
 import {
   annotateCandidatesWithStrategySpecs,
 } from './screenerStrategyConsumer'
@@ -89,7 +90,9 @@ import { buildL0DropReasonConservation, compactL0DropReasonConservationReceipt }
 import {
   L05_LIQUIDITY_CAPACITY_POLICY,
   L05_LIQUIDITY_CAPACITY_POLICY_CHECKSUM,
+  compactL05LiquidityCapacityReceipt,
   evaluateL05LiquidityCapacity,
+  type L05LiquidityCapacityReceipt,
 } from './l05LiquidityCapacity'
 import { buildStrategyRouteRecoveryPacket } from "./strategyRouteRecoveryPacket"
 import { buildLayer1WithAtomicSource, sealAtomicPostOverlaySource, type AtomicStrategySource } from './atomicStrategyShadow'
@@ -3773,21 +3776,28 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
 
   // ?? Step 1: Universe hard filter ??
-  const universe: { stockId: string; prices: CanonicalScreenerPrice[] }[] = []
+  const universe: { stockId: string; prices: CanonicalScreenerPrice[]; liquidityCapacity: L05LiquidityCapacityReceipt }[] = []
   let skipPriceHistory = 0, skipPrice = 0, skipLiquidity = 0, skipPunish = 0, skipVolZero = 0, skipEtf = 0
 
+  // ROSTER-PREP-60: the R33 prep gives a symbol below the contract minimum no row, so it is never
+  // selected. Counted in the prep's own source up to the run date (not stock_prices); a stale source or
+  // a failed read throws. The latest primary session must already be in the prep source.
+  const historySessions = [...new Set(allPrices.map((row) => row.date))].sort()
+  const prepHistoryCounts = await loadPrepPriceHistoryCounts(env, [...data.prices.keys()], endDate,
+    historySessions[historySessions.length - 1] ?? endDate)
+  debugLog.push(`[Universe] prep price history: symbols=${prepHistoryCounts.size} ` +
+    `below_${MIN_PRICE_ROWS_FOR_SELECTION}=${[...prepHistoryCounts.values()].filter((n) => n < MIN_PRICE_ROWS_FOR_SELECTION).length}`)
+
   for (const [stockId, prices] of data.prices) {
-    if (prices.length < 3) {
+    const historyGate = evaluatePriceHistoryGate(prices.length, prepHistoryCounts.get(stockId) ?? 0)
+    if (!historyGate.passed) {
       skipPriceHistory++
       pushFunnelItem(funnelItems, {
         symbol: stockId,
         stage: 'universe',
         decision: 'drop',
         reasonCode: 'insufficient_price_history',
-        evidence: {
-          price_row_count: prices.length,
-          minimum_required_price_rows: 3,
-        },
+        evidence: historyGate.evidence,
       })
       continue
     }
@@ -3829,7 +3839,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       continue
     }
 
-    universe.push({ stockId, prices })
+    universe.push({ stockId, prices, liquidityCapacity })
     pushFunnelItem(funnelItems, {
       symbol: stockId,
       stage: 'universe',
@@ -3897,7 +3907,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
   const scored: ScoredCandidate[] = []
 
-  for (const { stockId, prices } of universe) {
+  for (const { stockId, prices, liquidityCapacity } of universe) {
     const latest = prices[prices.length - 1]
     const chipDates = data.chips.get(stockId)
     const { base_score, chip_score, tech_score, momentum_score, score_components, reasons } = scoreMultiFactor(
@@ -3906,7 +3916,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
     const info = sectorMap[stockId]
     const taxonomy = taxonomyProfiles.get(stockId)
-    const industry = taxonomyDisplay(taxonomy, industryMap.get(stockId) ?? '?嗡?')
+    const industry = taxonomyDisplay(taxonomy, industryMap.get(stockId) ?? '未分類')
 
     const raw_signals = deriveStrategyRawSignals(
       prices,
@@ -3939,7 +3949,10 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       decision: 'pass',
       reasonCode: 'base_score_computed',
       scoreAfter: base_score,
-      evidence: { chip_score, tech_score, momentum_score, score_components, reasons, taxonomy, raw_signals },
+      evidence: {
+        chip_score, tech_score, momentum_score, score_components, reasons, taxonomy, raw_signals,
+        l05_liquidity_capacity: compactL05LiquidityCapacityReceipt(liquidityCapacity),
+      },
     })
   }
 
@@ -4972,7 +4985,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
         )
         const info = sectorMap[stockId]
         const taxonomy = taxonomyProfiles.get(stockId)
-        const industry = taxonomyDisplay(taxonomy, industryMap.get(stockId) ?? '?嗡?')
+        const industry = taxonomyDisplay(taxonomy, industryMap.get(stockId) ?? '未分類')
         emergingScored.push({
           symbol: stockId,
           name: info?.name ?? stockId,
@@ -5438,12 +5451,12 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // Discord ?
   try {
-    const { sendDiscordNotification } = await import('./notify')
+    const { sendOperatorAlert } = await import('./operatorAlert')
     // Sector rotation stays outside screener authority; notification keeps no leading-industry inference.
     const leadingIndustries = ''
     const topCands = finalCandidates.slice(0, 5).map(c => `${c.symbol}${c.name}(${c.score.toFixed(0)})`).join(' ')
     const pttTop = combinedBuzz.slice(0, 3).map(b => `${b.concept}(${b.mentionCount})`).join(', ')
-    void sendDiscordNotification(env.DISCORD_WEBHOOK_URL,
+    void sendOperatorAlert(env,
       `**Bottom-up screener**\n` +
       `> candidates=${finalCandidates.length}/${maxCandidates}\n` +
       `> leading=${leadingIndustries || 'n/a'}\n` +
@@ -5552,7 +5565,6 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
 // ????????????????????????????????????????????????????????????????????????????????
 // P2-7: IC嚗nformation Coefficient嚗?霅???
-// P3-8: MAE ????
 // P3-6: Z-score 撌亙
 // ????????????????????????????????????????????????????????????????????????????????
 
@@ -5686,73 +5698,4 @@ export async function calcFactorIC(env: Bindings): Promise<{
   }
 
   return { factors: results }
-}
-
-/**
- * P3-8: MAE ???? ????predictions 銵函? max_adverse_pct ???雿喳???
- */
-export async function analyzeMAE(env: Bindings): Promise<{
-  summary: {
-    total_trades: number
-    winning_trades: number
-    losing_trades: number
-    winning_mae_p75: number   // ?脣鈭斗???75 ?曉?雿?MAE
-    losing_mae_p25: number    // ?扳?鈭斗???25 ?曉?雿?MAE
-    suggested_stop: number    // 撱箄降?? %
-  }
-  distribution: { bucket: string; winning: number; losing: number }[]
-}> {
-  const { results: trades } = await databaseForDataDomain(env, 'learning').prepare(`
-    SELECT max_adverse_pct, actual_return_pct, trade_outcome
-    FROM predictions
-    WHERE max_adverse_pct IS NOT NULL AND actual_return_pct IS NOT NULL
-    ORDER BY generated_at DESC LIMIT 500
-  `).all<{ max_adverse_pct: number; actual_return_pct: number; trade_outcome: string | null }>()
-
-  if (!trades?.length) return {
-    summary: { total_trades: 0, winning_trades: 0, losing_trades: 0, winning_mae_p75: 0, losing_mae_p25: 0, suggested_stop: -0.10 },
-    distribution: [],
-  }
-
-  const winning = trades.filter(t => t.actual_return_pct > 0)
-  const losing = trades.filter(t => t.actual_return_pct <= 0)
-
-  // MAE ??嚗? 2% 銝??bucket嚗?
-  const buckets = ['-2%', '-4%', '-6%', '-8%', '-10%', '-12%', '-15%', '-20%', '>-20%']
-  const thresholds = [-0.02, -0.04, -0.06, -0.08, -0.10, -0.12, -0.15, -0.20, -1]
-  const distribution = buckets.map((bucket, i) => {
-    const lo = i === 0 ? 0 : thresholds[i - 1]
-    const hi = thresholds[i]
-    return {
-      bucket,
-      winning: winning.filter(t => t.max_adverse_pct >= hi && t.max_adverse_pct < lo).length,
-      losing: losing.filter(t => t.max_adverse_pct >= hi && t.max_adverse_pct < lo).length,
-    }
-  })
-
-  // ?曉?雿?蝞?
-  const percentile = (arr: number[], p: number) => {
-    const sorted = [...arr].sort((a, b) => a - b)
-    const idx = Math.floor(sorted.length * p)
-    return sorted[Math.min(idx, sorted.length - 1)] ?? 0
-  }
-
-  const winMAEs = winning.map(t => t.max_adverse_pct)
-  const loseMAEs = losing.map(t => t.max_adverse_pct)
-
-  // 撱箄降??嚗?拐漱??75 ?曉?雿?MAE嚗??之?典??脣鈭斗?嚗?
-  const winP75 = winMAEs.length ? percentile(winMAEs, 0.25) : -0.05  // 25th percentile of MAE (most negative)
-  const suggestedStop = Math.min(winP75 * 1.2, -0.03)  // 憭? 20% buffer嚗?撠?-3%
-
-  return {
-    summary: {
-      total_trades: trades.length,
-      winning_trades: winning.length,
-      losing_trades: losing.length,
-      winning_mae_p75: +(winP75 * 100).toFixed(2),
-      losing_mae_p25: loseMAEs.length ? +(percentile(loseMAEs, 0.25) * 100).toFixed(2) : 0,
-      suggested_stop: +suggestedStop.toFixed(4),
-    },
-    distribution,
-  }
 }

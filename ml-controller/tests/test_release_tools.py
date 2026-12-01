@@ -121,6 +121,34 @@ def test_plan_diffs_against_live_and_fails_closed_off_main(monkeypatch):
     assert release.plan('changed', live)['controller'] == 'false'
 
 
+def test_live_controller_sha_retries_once_past_a_cold_start(monkeypatch):
+    calls = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return json.dumps({'provenance': {'sourceSha': SHA}}).encode()
+
+    def urlopen(request, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise TimeoutError('The read operation timed out')
+        return Response()
+
+    monkeypatch.setattr(release.urllib.request, 'urlopen', urlopen)
+    assert release.live_controller_sha() == SHA
+    assert calls == [30, 30]
+    calls.clear()
+    monkeypatch.setattr(release.urllib.request, 'urlopen', lambda request, timeout: (_ for _ in ()).throw(TimeoutError('down')))
+    with pytest.raises(TimeoutError):
+        release.live_controller_sha()
+
+
 def test_import_list_is_generated_from_source():
     native = (ROOT / 'ml-controller/services/native_paper_sandbox.py').read_text(encoding='utf-8')
     members = build.native_pipeline_members(native)
@@ -305,6 +333,32 @@ def test_scaler_window_wait_covers_idle_wait_and_mutation_budget():
                                             deadline=tw('2026-10-27T09:30'))
     assert rollout.same_tw_day('2026-10-27T15:59:00+00:00', datetime(2026, 10, 27, 15, 0, tzinfo=timezone.utc))
     assert not rollout.same_tw_day('2026-10-27T15:59:00+00:00', datetime(2026, 10, 27, 16, 1, tzinfo=timezone.utc))
+
+
+def test_grant_readback_waits_out_a_stale_404_and_nothing_else():
+    grant = {'approval_checksum': 'a' * 64}
+    start = datetime(2026, 11, 30, 9, 5, tzinfo=timezone.utc)
+
+    def run(replies):
+        clock, reads, slept = [start], [], []
+
+        def read(key):
+            reads.append(key)
+            return replies[min(len(reads), len(replies)) - 1]
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += timedelta(seconds=seconds)
+        return rollout.kv_readback_matches(read, 'k', grant, clock=lambda: clock[0], sleep=sleep), len(reads), slept
+    found = {'http_status': 200, 'body': grant}
+    missing = {'http_status': 404, 'body': {}}
+    # 2026-11-30: the key read 404 just before the write, and again 20 s after it.
+    assert run([missing, missing, missing, missing, found]) == (True, 5, [5.0] * 4)
+    assert run([found]) == (True, 1, [])
+    matched, reads, slept = run([missing])
+    assert not matched and sum(slept) >= rollout.KV_READBACK_WINDOW.total_seconds() and reads == len(slept) + 1
+    assert run([{'http_status': 200, 'body': {'approval_checksum': 'b' * 64}}]) == (False, 1, [])
+    assert run([{'http_status': 500, 'body': {}}, found]) == (False, 1, [])
 
 
 def gate(at, **overrides):
@@ -1061,3 +1115,61 @@ def test_live_paper_authority_override_is_narrow():
             admission.live_paper_authority(paper, override)
     with pytest.raises(RuntimeError, match='live_paper_source_receipt_missing'):
         admission.live_paper_authority({'http_status': 200, 'body': {'status': 'PASS'}}, 'wei-go-20261120-r33-view')
+
+
+def _scripted_client(answers):
+    """httpx client whose GETs answer from `answers` in order: an int status (JSON {'n': i}) or an exception."""
+    import httpx
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        answer = answers[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer, json={'n': len(calls)}, request=request)
+    return httpx.Client(transport=httpx.MockTransport(handler)), calls
+
+
+def test_release_read_retries_a_transient_cloud_run_answer_then_returns_it():
+    """11/29 46258415853: one 503 on the idle check's executions GET stopped the rollout. A 429/5xx or a
+    transport error on these read-only GETs is retried (twice, with backoff); the answer that follows is used."""
+    import httpx
+    import release_guard as guard
+    for first in (503, 500, 502, 504, 429, httpx.ConnectError('reset')):
+        client, calls = _scripted_client([first, 200])
+        slept = []
+        assert guard.read_json(client, 'https://run.example/x', {'pageSize': 1}, sleep=slept.append) == {'n': 2}
+        assert len(calls) == 2 and slept == [guard.READ_BACKOFF_S[0]]
+    client, calls = _scripted_client([503, 503, 200])
+    slept = []
+    assert guard.read_json(client, 'https://run.example/x', sleep=slept.append) == {'n': 3}
+    assert slept == list(guard.READ_BACKOFF_S)
+
+
+def test_release_read_still_stops_on_a_persistent_or_non_transient_answer():
+    import httpx
+    import release_guard as guard
+    client, calls = _scripted_client([503, 503, 503, 200])
+    with pytest.raises(httpx.HTTPStatusError, match='503'):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    assert len(calls) == guard.READ_ATTEMPTS == 3
+    client, calls = _scripted_client([httpx.ReadTimeout('t')] * 3)
+    with pytest.raises(httpx.ReadTimeout):
+        guard.read_json(client, 'https://run.example/x', sleep=lambda s: None)
+    for status in (400, 401, 403, 404):
+        client, calls = _scripted_client([status, 200])
+        with pytest.raises(httpx.HTTPStatusError, match=str(status)):
+            guard.read_json(client, 'https://run.example/x', sleep=lambda s: (_ for _ in ()).throw(AssertionError('no retry')))
+        assert len(calls) == 1
+
+
+def test_release_idle_executions_and_inventory_reads_go_through_the_retrying_read():
+    """Both Cloud Run reads of the rollout's idle/drift checks use read_json, so neither stops on one 503."""
+    import inspect
+    import release_guard as guard
+    import release_idle as idle
+    assert 'raise_for_status' not in inspect.getsource(idle.running_executions)
+    assert 'read_json(client, BASE' in inspect.getsource(idle.running_executions)
+    inventory = inspect.getsource(guard.inventory)
+    assert 'raise_for_status' not in inventory and inventory.count('read_json(client, BASE') == 2

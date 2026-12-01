@@ -1,3 +1,5 @@
+import { resolveReportDeliveryChannel, type ReportDeliveryEnv } from './reportDeliveryChannel'
+
 type SchedulerPolicyKind = 'trading_day' | 'trading_week' | 'maintenance' | 'research' | 'queue'
 
 export interface SchedulerTaskPolicy {
@@ -86,7 +88,6 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'd1-evidence-scrub': { kind: 'maintenance', holidayGated: false, description: 'scrub only explicitly queued D1 blobs backed by verified R2 artifacts' },
   'r2-retention-sweep': { kind: 'maintenance', holidayGated: false, description: 'apply lineage-aware R2 retention policies' },
   'orphan-reachability-gc': { kind: 'maintenance', holidayGated: false, description: 'remove unreachable staging objects after grace period' },
-  'cleanup-dlq-replay': { kind: 'maintenance', holidayGated: false, description: 'replay blocked artifact cleanup work' },
   'storage-health-check': { kind: 'maintenance', holidayGated: false, description: 'fail-close integrity and producer admission health assertion; trading paths remain exempt' },
   'storage-health-gate': { kind: 'maintenance', holidayGated: false, description: 'deprecated compatibility alias for storage-health-check' },
   'storage-integrity-audit': { kind: 'maintenance', holidayGated: false, description: 'manifest to R2 checksum and lineage audit' },
@@ -113,6 +114,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'adaptive-meta-policy-replay': { kind: 'research', holidayGated: false, description: 'weekly guarded dynamic active-8 Meta policy replay with bounded canary and rollback' },
   'linucb-multiplier-replay': { kind: 'research', holidayGated: false, description: 'weekly evidence-only LinUCB bandit multiplier replay' },
   'sector-leaders': { kind: 'research', holidayGated: false, description: 'weekly sector leader refresh' },
+  'finlab-taxonomy-refresh': { kind: 'maintenance', holidayGated: false, description: 'weekly FinLab industry taxonomy owner refresh, projected onto stocks.sector by its callback' },
   'monthly-optuna': { kind: 'research', holidayGated: false, description: 'monthly Optuna research sweep' },
   'monthly-l4-alpha-ev-refresh': { kind: 'research', holidayGated: false, description: 'monthly production-gated L4 alpha EV artifact refresh' },
   'monthly-allocator-ev-fusion-refresh': { kind: 'research', holidayGated: false, description: 'monthly production-gated allocator EV fusion artifact refresh' },
@@ -477,9 +479,7 @@ export interface TwTradingSession {
   adHocCheck: 'closed' | 'cached_closed' | 'open' | 'cached_open' | 'unavailable' | 'not_needed'
 }
 
-export interface TradingSessionAlertEnv {
-  DISCORD_WEBHOOK_URL?: string
-}
+export type TradingSessionAlertEnv = ReportDeliveryEnv
 
 async function alertAdHocCheckUnavailable(
   kv: KVNamespace,
@@ -487,25 +487,19 @@ async function alertAdHocCheckUnavailable(
   error: unknown,
   env: TradingSessionAlertEnv | undefined,
 ): Promise<void> {
-  if (!env?.DISCORD_WEBHOOK_URL) return
+  if (!env || resolveReportDeliveryChannel(env) === 'not_sent:no_channel_configured') return
   const dedupKey = `cron:alert:twse-adhoc-closure-check:${twDate}`
   try {
     if (await kv.get(dedupKey)) return
     // Claim before sending: a failing webhook must not re-alert on every run.
     await kv.put(dedupKey, '1', { expirationTtl: 86400 })
-    await fetch(env.DISCORD_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        content: [
-          `Scheduler Warn: TWSE ad-hoc closure check unavailable (\`twse-adhoc-closure-check\`)`,
-          `Date: ${twDate}`,
-          `Error: \`${String(error instanceof Error ? error.message : error).slice(0, 300)}\``,
-          `Runs continue as a trading day. If TWSE announced a closure, set holiday:${twDate}.`,
-        ].join('\n'),
-      }),
-      signal: AbortSignal.timeout(5000),
-    })
+    const { sendOperatorAlert } = await import('./operatorAlert')
+    await sendOperatorAlert(env, [
+      `Scheduler Warn: TWSE ad-hoc closure check unavailable (\`twse-adhoc-closure-check\`)`,
+      `Date: ${twDate}`,
+      `Error: \`${String(error instanceof Error ? error.message : error).slice(0, 300)}\``,
+      `Runs continue as a trading day. If TWSE announced a closure, set holiday:${twDate}.`,
+    ].join('\n'))
   } catch {
     // Alerting must never block the run.
   }

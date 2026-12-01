@@ -1441,3 +1441,380 @@ def test_lane_first_seen_records_observed_wall_clock_per_field():
     assert list(seen) == ["margin:margin_balance"]
     assert seen["margin:margin_balance"]["observed_at"] == "2026-10-30T13:05:00+00:00"
     assert seen["margin:margin_balance"]["target_rows"] == 2
+
+
+def _sealed_vintage(tool, run_dir, monkeypatch, fields=("close", "open", "high", "low")):
+    monkeypatch.setattr(tool, "start_date_for_years", lambda _years: "2026-09-01")
+    dates = pd.to_datetime(["2026-09-24", "2026-09-29", "2026-09-30"])
+    raw = {"close": [100.0, 102.0, 101.0], "open": [99.0, 101.0, 102.0], "high": [101.0, 103.0, 104.0], "low": [98.0, 100.0, 100.5]}
+    frames = {field: pd.DataFrame({"2357": values, "2330": values}, index=dates) for field, values in raw.items()}
+    frames["adj_close"] = frames["close"] * 2.0
+    frames["adj_open"] = frames["open"] * 2.0
+    frames = {field: tool.normalize_wide_index(frame) for field, frame in frames.items()
+              if field in fields or field.startswith("adj_")}
+    tool.write_adjusted_price_vintage(frames, run_dir=run_dir, years=3, end_date="2026-09-30")
+
+
+def _reader(anchor, *, stored_through="2026-09-29", ids=None, calls=None):
+    """A D1 reader for the rebase planner: latest stored date, anchor rows, stock identities."""
+    def query(sql, params, domain):
+        if calls is not None:
+            calls.append((domain, list(params)))
+        if domain == "core":
+            return [{"id": ids[s], "symbol": s} for s in params if s in (ids or {})]
+        if "AS max_date" in sql:
+            return [{"max_date": stored_through}]
+        return anchor
+    return query
+
+
+def test_rebased_anchor_rewrites_stock_outside_the_window_and_the_whole_legacy_mirror(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    calls = []
+    # 2330 was stored on this capture's basis; 2357 on a stale one.
+    anchor = [{"stock_id": "2330", "date": "2026-09-24", "adj_close": 200.0},
+              {"stock_id": "2357", "date": "2026-09-24", "adj_close": 200.0 / 1.4927}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "finlab-v4-daily-20260930-1"},
+        start_date="2026-09-29", end_date="2026-09-30", query=_reader(anchor, ids={"2357": 77}, calls=calls))
+    # The anchor is the last date before the upsert window, which this run rewrites anyway.
+    assert calls == [("market", []), ("market", ["2026-09-24"]), ("core", ["2357"])]
+    assert receipt["status"] == "checked" and [r["stock_id"] for r in receipt["rebased"]] == ["2357"]
+    assert abs(receipt["rebased"][0]["k"] - 1.4927) < 1e-9
+    assert receipt["canonical_rows"] == 1 and receipt["legacy_mirror_rows"] == 3
+    assert all("as_of_date" not in sql for sql, _ in statements)
+    # Mirror first, canonical after it, so a write that stops part way leaves the canonical anchor stale.
+    assert [sql.split()[1] for sql, _ in statements] == ["stock_prices"] * 3 + ["canonical_market_daily"]
+    assert statements[0][1] == [200.0, 77, "2026-09-24"]
+    canonical = statements[-1][1]
+    # adj_open, adj_high, adj_low, adj_close, lineage, stock_id, date, source
+    assert canonical[:4] == [198.0, 202.0, 196.0, 200.0] and canonical[5:] == ["2357", "2026-09-24", "finlab.price"]
+    assert json.loads(canonical[4]) == {"run_id": "finlab-v4-daily-20260930-1", "reason": "vendor_adjustment_rebase",
+                                        "anchor_first": "2026-09-24", "anchor_last": "2026-09-24", "anchor_count": 1}
+
+
+def _sealed_trading_days(tool, run_dir, monkeypatch, dates):
+    monkeypatch.setattr(tool, "start_date_for_years", lambda _years: dates[0])
+    index = pd.to_datetime(dates)
+    close = [100.0 + i for i in range(len(dates))]
+    raw = {"close": close, "open": close, "high": [c + 1 for c in close], "low": [c - 1 for c in close]}
+    frames = {field: pd.DataFrame({"2357": values}, index=index) for field, values in raw.items()}
+    frames["adj_close"] = frames["close"] * 2.0
+    frames["adj_open"] = frames["open"] * 2.0
+    frames = {field: tool.normalize_wide_index(frame) for field, frame in frames.items()}
+    tool.write_adjusted_price_vintage(frames, run_dir=run_dir, years=3, end_date=dates[-1])
+    return dict(zip(dates, close))
+
+
+@pytest.mark.parametrize("missed_runs", [1, 2])
+def test_runs_that_skipped_the_check_are_repaired_by_the_next_sealed_run(monkeypatch, tmp_path, missed_runs):
+    """Daily windows are 7 calendar days and overlap day by day: a run that skipped the check still
+    upserts its window on the new basis, so the next run must compare dates further back than one."""
+    import sqlite3
+
+    tool = _load_tool_module()
+    days = [d.strftime("%Y-%m-%d") for d in pd.bdate_range("2026-09-01", "2026-10-09")]
+    close = _sealed_trading_days(tool, tmp_path, monkeypatch, days)
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, adj_open REAL, "
+               "adj_high REAL, adj_low REAL, adj_close REAL, lineage_json TEXT)")
+    db.execute("CREATE TABLE stock_prices (stock_id INTEGER, date TEXT, adj_close REAL)")
+    db.execute("CREATE TABLE stocks (id INTEGER, symbol TEXT)")
+    db.execute("INSERT INTO stocks VALUES (77, '2357')")
+    stale = 1 / 1.4927
+
+    def upsert(start, end, basis):
+        for date in (d for d in days if start <= d <= end):
+            db.execute("DELETE FROM canonical_market_daily WHERE date=?", [date])
+            db.execute("INSERT INTO canonical_market_daily VALUES ('2357', ?, 'finlab.price', 0, 0, 0, ?, '{}')",
+                       [date, 2 * close[date] * basis])
+            db.execute("DELETE FROM stock_prices WHERE date=?", [date])
+            db.execute("INSERT INTO stock_prices VALUES (77, ?, ?)", [date, 2 * close[date] * basis])
+
+    def window(end):
+        return tool.default_canonical_window(generated_at=f"{end}T13:00:00+00:00", window_days=7)
+
+    def query(sql, params, domain):
+        return [dict(row) for row in db.execute(sql, params).fetchall()]
+
+    upsert(days[0], "2026-10-06", stale)  # history before the vendor correction
+    runs = ["2026-10-07", "2026-10-08", "2026-10-09"]
+    for end in runs[:missed_runs]:  # sealed runs whose check was skipped still rewrite their window
+        upsert(*window(end), 1.0)
+    end = runs[missed_runs]
+    start, _ = window(end)
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date=start, end_date=end, query=query)
+    assert [r["stock_id"] for r in receipt["rebased"]] == ["2357"]
+    for sql, params in statements:
+        db.execute(sql, params)
+    upsert(start, end, 1.0)
+    stored = {r["date"]: r["adj_close"] for r in query("SELECT date, adj_close FROM canonical_market_daily", [], "market")}
+    mirror = {r["date"]: r["adj_close"] for r in query("SELECT date, adj_close FROM stock_prices", [], "market")}
+    expected = {d: 2 * close[d] for d in days if d <= end}
+    assert stored == expected and mirror == expected
+    # One anchor date (the previous design) no longer reaches the stale history.
+    monkeypatch.setattr(tool, "ADJUSTED_REBASE_ANCHOR_DATES", 1)
+    upsert(days[0], "2026-10-06", stale)
+    for run_end in runs[:missed_runs]:
+        upsert(*window(run_end), 1.0)
+    receipt, _ = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date=start, end_date=end, query=query)
+    assert receipt["rebased"] == []
+
+
+def test_matching_anchor_writes_nothing_and_missing_capture_stays_unverified(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, end_date="2026-09-30", query=lambda *a, **k: [])
+    assert receipt == {"status": "unverified_no_full_vintage"} and statements == []
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    anchor = [{"stock_id": s, "date": "2026-09-29", "adj_close": 204.0} for s in ("2330", "2357")]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, end_date="2026-09-30", query=_reader(anchor))
+    assert receipt["status"] == "checked" and receipt["rebased"] == [] and statements == []
+    assert receipt["checked"] == 2
+
+
+def test_zero_stored_anchor_is_rewritten_not_divided(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    anchor = [{"stock_id": "2357", "date": "2026-09-24", "adj_close": 0.0},
+              {"stock_id": "2330", "date": "2026-09-24", "adj_close": 200.0}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30",
+        query=_reader(anchor, ids={"2357": 77}))
+    assert receipt["status"] == "checked" and receipt["rebased"] == [{"stock_id": "2357", "k": None}]
+    assert len(statements) == 4
+
+
+def test_replayed_older_capture_never_rewrites_newer_history(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    anchor = [{"stock_id": "2357", "date": "2026-09-29", "adj_close": 1.0}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, end_date="2026-09-30",
+        query=_reader(anchor, stored_through="2026-10-02", ids={"2357": 77}))
+    assert receipt == {"status": "skipped_not_latest", "stored_through": "2026-10-02"} and statements == []
+
+
+def test_anchor_outside_the_capture_is_unverified_not_checked(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    anchor = [{"stock_id": "2357", "date": "2026-08-31", "adj_close": 1.0}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-01", end_date="2026-09-30",
+        query=_reader(anchor, stored_through="2026-08-31"))
+    assert receipt["status"] == "unverified_anchor_not_in_capture" and receipt["stored_through"] == "2026-08-31"
+    assert statements == []
+
+
+def test_oversized_rebase_is_reported_and_left_to_the_operator_tool(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    monkeypatch.setattr(tool, "ADJUSTED_REBASE_MAX_STATEMENTS", 3)
+    anchor = [{"stock_id": "2357", "date": "2026-09-24", "adj_close": 1.0}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30",
+        query=_reader(anchor, ids={"2357": 77}))
+    assert receipt["status"] == "unverified_rebase_too_large" and statements == []
+
+
+def test_identity_lookup_is_chunked_under_the_d1_parameter_limit(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    monkeypatch.setattr(tool, "CORE_IDENTITY_CHUNK", 1)
+    calls = []
+    anchor = [{"stock_id": s, "date": "2026-09-24", "adj_close": 1.0} for s in ("2330", "2357")]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30",
+        query=_reader(anchor, ids={"2330": 8, "2357": 77}, calls=calls))
+    assert [params for domain, params in calls if domain == "core"] == [["2330"], ["2357"]]
+    assert receipt["legacy_mirror_rows"] == 6 and receipt["legacy_mirror_unmapped"] == []
+
+
+def test_capture_missing_ohlc_is_unverified_not_raised(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch, fields=("close",))
+    anchor = [{"stock_id": "2357", "date": "2026-09-24", "adj_close": 1.0}]
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30",
+        query=_reader(anchor))
+    assert receipt["status"] == "unverified_plan_failed" and receipt["stage"] in {"vintage_load", "plan"}
+    assert statements == []
+
+
+def _ack_recorder(logs, market_batches, *, fail_repair=False):
+    def ack(statements, *args, **kwargs):
+        if any("INTO system_logs" in sql for sql, _ in statements):
+            logs.extend(statements)
+        elif kwargs.get("domain") == "market":
+            if fail_repair and any(sql.startswith("UPDATE") for sql, _ in statements):
+                raise RuntimeError("proxy 503")
+            market_batches.append(statements)
+        n = len(statements)
+        return {"total": n, "success_count": n, "error_count": 0, "changes_total": n}
+    return ack
+
+
+@pytest.mark.parametrize("alert_fails", [False, True])
+def test_missing_capture_continues_and_warns_in_system_logs(monkeypatch, tmp_path, alert_fails):
+    tool = _load_tool_module()
+    logs = []
+
+    def ack(statements, *args, **kwargs):
+        if any("INTO system_logs" in sql for sql, _ in statements):
+            logs.extend(statements)
+            if alert_fails:
+                raise RuntimeError("ops down")
+        n = len(statements)
+        return {"total": n, "success_count": n, "error_count": 0, "changes_total": n}
+
+    monkeypatch.setattr(tool, "market_domain_active", lambda: True)
+    monkeypatch.setattr(tool, "ops_d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "controller_d1_batch_execute", ack)
+    result = tool.materialize_canonical_to_d1(
+        {"run_id": "finlab-v4-daily-20260930-1", "artifact_root": str(tmp_path), "generated_at": "2026-09-30T13:00:00Z"},
+        start_date="2026-09-30", end_date="2026-09-30", datasets=["canonical_market_daily"])
+    assert result["adjusted_rebase"] == {"status": "unverified_no_full_vintage",
+                                         "alert": "failed" if alert_fails else "system_logs"}
+    assert len(logs) == 1
+    sql, params = logs[0]
+    assert params[:2] == ["warn", "finlab-adjusted-rebase"] and "2026-09-30" in params[2]
+    assert json.loads(params[3])["blocking"] is False
+
+
+def test_diff_recounts_stockvision_after_apply_and_marks_unmapped_lanes_unobserved(monkeypatch):
+    """11/27 run: diff counted D1 before its own canonical apply (every row read as missing) and
+    trading_restrictions / fundamental_factor_diversity, with no StockVision counterpart, counted as 0."""
+    tool = _load_tool_module()
+    calls: list[tuple[str, list]] = []
+    monkeypatch.setattr(tool, "d1_exec", lambda sql, params=None, **_k: calls.append((sql, list(params or []))) or {"success": True})
+
+    def unread(*_a, **_k):
+        raise RuntimeError("proxy 503")
+
+    monkeypatch.setattr(tool, "market_d1_query", unread)
+    monkeypatch.setattr(tool, "d1_unavailable", lambda _step: False)
+    assert tool.d1_counts("2026-11-27") == {}  # unread counts are absent, never 0
+    assert tool.stockvision_count_for_lane({}, "daily_price") is None
+    assert tool.stockvision_count_for_lane({"canonical_market_daily": 2416}, "daily_price") == 2416
+    assert tool.stockvision_count_for_lane({"canonical_broker_flow_daily": 2394, "canonical_broker_rank_daily": 13595},
+                                           "broker_flow_diversity") == 2394
+    assert tool.stockvision_count_for_lane({"canonical_chip_daily": 1}, "trading_restrictions") is None
+
+    def before_apply(lane, finlab_rows):
+        return {"dataset_lane": lane, "generated_at": "2026-11-27T22:55:08+00:00",
+                "summary": tool.aggregate_diff_summary(finlab_rows, 0, [])}
+
+    manifest = {
+        "run_id": "finlab-diff-after-apply", "generated_at": "2026-11-27T22:55:08+00:00", "source_end_date": "2026-11-27",
+        "lookback_years": 5, "checksum": "c", "mode": "m", "artifact_root": "gs://b/r",
+        "summary": {"dataset_count": 3, "finlab_rows": 101414, "gap_fill_rows": 3, "value_conflicts": 0, "missing_in_stockvision": 101414},
+        "diff_reports": [before_apply("broker_flow_diversity", 2394), before_apply("trading_restrictions", 99020),
+                         before_apply("daily_price", 2804)],
+    }
+    after = {"canonical_broker_flow_daily": 2394, "canonical_broker_rank_daily": 13595, "canonical_market_daily": 2416}
+    monkeypatch.setattr(tool, "d1_counts", lambda start: after if start == "2026-11-27" else pytest.fail(start))
+    tool.refresh_stockvision_diff_counts(manifest, start="2026-11-27")
+
+    by_lane = {diff["dataset_lane"]: diff["summary"] for diff in manifest["diff_reports"]}
+    assert by_lane["broker_flow_diversity"]["missing_in_stockvision"] == 0
+    assert by_lane["trading_restrictions"]["stockvision_observed"] is False
+    assert by_lane["trading_restrictions"]["missing_in_stockvision"] is None
+    assert by_lane["daily_price"]["missing_in_stockvision"] == 388
+    assert manifest["summary"]["missing_in_stockvision"] == 388 and manifest["summary"]["gap_fill_rows"] == 1
+
+    tool.insert_d1_summary(manifest)
+    diff_rows = {params[1]: params for sql, params in calls if "INSERT INTO source_diff_report" in sql}
+    assert diff_rows["trading_restrictions"][4:10] == [99020, 0, 0, 0, 0, 0]
+    assert json.loads(diff_rows["trading_restrictions"][11])["summary"]["stockvision_observed"] is False
+    gap_lanes = [params[1] for sql, params in calls if "INSERT INTO gap_fill_candidates" in sql]
+    assert gap_lanes == ["daily_price"]
+
+
+@pytest.mark.parametrize("failing_domain", ["market", "core"])
+def test_anchor_read_failure_skips_the_repair_without_raising(monkeypatch, tmp_path, failing_domain):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    healthy = _reader([{"stock_id": "2357", "date": "2026-09-24", "adj_close": 1.0}], ids={"2357": 77})
+
+    def query(sql, params, domain):
+        if domain == failing_domain:
+            raise RuntimeError("controller_d1_query:market HTTP 503 after retries")
+        return healthy(sql, params, domain)
+
+    receipt, statements = tool.plan_adjusted_rebase_repair(
+        {"artifact_root": str(tmp_path), "run_id": "r"}, start_date="2026-09-29", end_date="2026-09-30", query=query)
+    assert statements == []
+    assert receipt == {"status": "unverified_anchor_read_failed",
+                       "stage": "market_anchor" if failing_domain == "market" else "core_identity",
+                       "error": "RuntimeError: controller_d1_query:market HTTP 503 after retries"}
+
+
+def _materialize_with(tool, tmp_path, monkeypatch, *, reader, fail_repair=False):
+    logs, market_batches, ops_batches = [], [], []
+    ack = _ack_recorder(logs, market_batches, fail_repair=fail_repair)
+
+    def ops(statements, *args, **kwargs):
+        if not any("INTO system_logs" in sql for sql, _ in statements):
+            ops_batches.append(statements)
+        return ack(statements, *args, **kwargs)
+
+    today = ("INSERT INTO canonical_market_daily (stock_id, date) VALUES (?, ?)", ["2330", "2026-09-30"])
+    receipt = ("INSERT INTO finlab_receipt (run_id) VALUES (?)", ["finlab-v4-daily-20260930-1"])
+    monkeypatch.setattr(tool, "d1_query", reader)
+    monkeypatch.setattr(tool, "market_domain_active", lambda: True)
+    monkeypatch.setattr(tool, "ops_d1_batch_execute", ops)
+    monkeypatch.setattr(tool, "d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "controller_d1_batch_execute", ack)
+    monkeypatch.setattr(tool, "partition_finlab_canonical_statements", lambda _all: ([], [receipt], [today]))
+    result = tool.materialize_canonical_to_d1(
+        {"run_id": "finlab-v4-daily-20260930-1", "artifact_root": str(tmp_path), "generated_at": "2026-09-30T13:00:00Z"},
+        start_date="2026-09-29", end_date="2026-09-30", datasets=["canonical_market_daily"])
+    assert any(today in batch for batch in market_batches)  # the day's prices land
+    assert any(receipt in batch for batch in ops_batches)  # and so do its receipts
+    return result, logs, market_batches
+
+
+def test_anchor_read_failure_still_writes_prices_and_warns(monkeypatch, tmp_path):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+
+    def unreadable(sql, params=None, *, domain=None):
+        raise RuntimeError("proxy 503")
+
+    result, logs, _ = _materialize_with(tool, tmp_path, monkeypatch, reader=unreadable)
+    assert result["adjusted_rebase"]["status"] == "unverified_anchor_read_failed"
+    assert result["adjusted_rebase"]["alert"] == "system_logs"
+    assert len(logs) == 1
+    params = logs[0][1]
+    assert params[:2] == ["warn", "finlab-adjusted-rebase"] and "could not read the stored anchor" in params[2]
+    meta = json.loads(params[3])
+    assert meta["blocking"] is False and meta["stage"] == "market_anchor" and meta["status"] == "unverified_anchor_read_failed"
+
+
+@pytest.mark.parametrize("fail_repair", [False, True])
+def test_repair_rides_its_own_batch_after_the_prices(monkeypatch, tmp_path, fail_repair):
+    tool = _load_tool_module()
+    _sealed_vintage(tool, tmp_path, monkeypatch)
+    reader = _reader([{"stock_id": "2357", "date": "2026-09-24", "adj_close": 1.0}], ids={"2357": 77})
+
+    def d1_query(sql, params=None, *, domain=None):
+        return reader(sql, params or [], domain)
+
+    result, logs, market_batches = _materialize_with(tool, tmp_path, monkeypatch, reader=d1_query, fail_repair=fail_repair)
+    rebase = result["adjusted_rebase"]
+    assert result["writes_by_domain"]["market_rebase_repair"] == 4
+    if fail_repair:
+        assert rebase["status"] == "repair_write_failed" and rebase["checked_status"] == "checked"
+        assert rebase["alert"] == "system_logs" and "could not write the repair" in logs[0][1][2]
+        meta = json.loads(logs[0][1][3])
+        assert meta["rebased_count"] == 1 and meta["anchor_first"] == meta["anchor_last"] == "2026-09-24"
+        assert "fewer than 20 sealed runs in a row" in logs[0][1][2]
+    else:
+        assert rebase["status"] == "checked" and rebase["apply_result"]["success_count"] == 4 and logs == []
+        assert [sql.split()[1] for sql, _ in market_batches[-1]] == ["stock_prices"] * 3 + ["canonical_market_daily"]

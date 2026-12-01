@@ -41,6 +41,8 @@ function fixture(learningTables: string[]) {
   sql.exec(readFileSync('domain-migrations/ops/0025_learning_m3_dataset_drain_gates.sql', 'utf8'))
   for (const table of ['predictions', ...learningTables]) sql.exec(tableDdl(learning, table))
   sql.exec(readFileSync('domain-migrations/learning/0050_retention_source_release.sql', 'utf8'))
+  // The predictions drain writes its cold stats in the delete batch (learning 0073, from main).
+  sql.exec(readFileSync('domain-migrations/learning/0073_prediction_cold_stats.sql', 'utf8'))
   const objects = new Map<string, string>()
   const queries = new Set<string>()
   function prepare(query: string, params: unknown[] = []) {

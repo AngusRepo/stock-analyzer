@@ -9,28 +9,33 @@ const panel = fs.readFileSync(path.join(root, 'components/PipelineMaturityContri
 const api = fs.readFileSync(path.join(root, 'lib/api.ts'), 'utf8')
 const contract = fs.readFileSync(path.join(root, 'lib/pipelineMaturityContract.ts'), 'utf8')
 
-test('NAV panel exposes preserved pre-outcome separately and collapses only optional diagnostics', () => {
+test('NAV panel exposes preserved pre-outcome separately and renders optional diagnostics in place (no collapse)', () => {
   assert(panel.includes('NAV 審查進度（非 pre-outcome 成熟度）'))
   assert(panel.includes('原鎖定候選 pre-outcome 持續累積'))
   assert(panel.includes('retainedEvidenceSummary ? <p'))
   assert.match(panel, /title="原鎖定候選 pre-outcome 持續累積"[^]*?metrics=\{retainedPreoutcomeMetrics\}\s*\/>/)
-  assert.match(panel, /metrics=\{monitoringMetrics\}\s*collapsible/)
+  // 2026-11-26 design review: no <details> collapse; optional diagnostics stay visible with lower visual weight.
+  assert.match(panel, /metrics=\{monitoringMetrics\}\s*secondary/)
+  assert(!panel.includes('<details'), 'maturity panel must not hide content in collapsible details')
   assert.equal(panel.match(/metrics=\{offlineDiagnosticMetrics\}/g)?.length, 1)
 })
 
-test('Pipeline page renders maturity evidence after the daily flow', () => {
+test('Pipeline page reads the L4 plan from maturity but no longer renders the maturity sections', () => {
+  // 2026-12-01 v3 (Wei-approved mock): the maturity contribution block and the L4 detail panel left the flow page.
+  // The maturity component file stays (ml-controller test_nav_candidate_decision still renders it); L4DistributionPanel had no other user and was deleted.
+  assert(!page.includes('PipelineMaturityContribution'))
+  assert(!page.includes('L4DistributionPanel'))
+  assert(!fs.existsSync(path.join(root, 'components/L4DistributionPanel.tsx')))
+  // L4 targets still come from today's maturity packet (independent of the recommendation fallback date).
   assert(page.includes('dashboardV4Api.pipelineMaturity(today)'))
   assert(!page.includes('dashboardV4Api.pipelineMaturity(recDate)'))
-  assert(page.includes('<PipelineMaturityContribution'))
-  assert(page.indexOf('<PipelineMaturityContribution') > page.indexOf('<ExecutionFlowColumn'))
+  assert(page.includes('maturityData?.l4_distribution'))
   assert(!page.includes('RecommendationSummaryColumn'))
-  assert(!page.includes('title="今日推薦股票"'))
-  assert(panel.includes('grid items-start gap-3 lg:grid-cols-[minmax(0,32fr)_minmax(0,32fr)_minmax(0,36fr)]'))
-  assert(panel.includes('grid items-start gap-3 lg:grid-cols-2'))
+  assert(!page.includes('<details'))
+  // Each stage spans the full width (metrics | blockers+lineage inside); no narrow 3-column grid with nested columns.
+  assert(!panel.includes('lg:grid-cols-[minmax(0,32fr)_minmax(0,32fr)_minmax(0,36fr)]'))
+  assert(panel.includes('lg:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]'))
   assert(panel.includes('upstreamStages.map'))
-  assert(page.includes('<L4DistributionPanel data={l4Distribution} />'))
-  assert(page.includes('L4 · 配置詳情</summary>'))
-  assert(page.includes('l4Distribution={maturityData?.l4_distribution}'))
   assert(!panel.includes('L4DistributionPanel'))
   assert(!panel.includes('NavCollectionSummary'))
   assert(!panel.includes('expectedReturnStages.map'), 'single L4 owner replaces legacy duplicate EV cards')
@@ -54,8 +59,8 @@ test('maturity panel exposes independent maturity owners without pretending to b
   assert(panel.includes('完整 L3 訊號 → 三頭 L4 → sparse＋OPB'))
   assert(!panel.includes('B 主策略帳務'))
   assert(!panel.includes('尚未正式採用'))
-  assert(page.includes("title: 'L1.5 ↔ L3 Conflict Audit'"))
-  assert(page.includes('telemetry only, never a serving gate'))
+  // The flow page's never-rendered layer trace (incl. the L3.5 conflict audit row) was removed 2026-12-01.
+  assert(!page.includes('L1.5 ↔ L3 Conflict Audit'))
 })
 
 test('maturity lineage labels cadence, role, availability, and comparable contract explicitly', () => {
@@ -71,14 +76,14 @@ test('maturity lineage labels cadence, role, availability, and comparable contra
     '目前正式服務中的產物（Production pointer）',
     '${evidenceScopes.offline_candidate.cadence} 離線候選來源（只建立／排隊 candidate）',
     'Rolling cohort 日更診斷（非升級門檻）',
-    'First comparable',
+    '首筆可比較證據',
   ]) {
     assert(panel.includes(label), `missing explicit maturity label: ${label}`)
   }
   assert(!panel.includes("return metric.note ? 'Pending' : 'Unavailable'"))
   assert(panel.includes("metric.availability === 'pending'"))
   assert(panel.includes('point.artifact_contract_version === latestHistory?.artifact_contract_version'))
-  assert(panel.includes('Current evidence unavailable or identity-blocked'))
+  assert(panel.includes('目前證據不可用或身分受阻'))
   assert(panel.includes('每日鎖定候選正式升級門檻'))
   assert(panel.includes('離線候選生成與入場門檻'))
   assert(panel.includes('Production 物化覆蓋與下一批候選 readiness'))
@@ -105,4 +110,13 @@ test('maturity lineage labels cadence, role, availability, and comparable contra
   assert(contract.includes("maturity_projection"))
   assert(panel.includes("最佳情境達 11 日"))
   assert(panel.includes("每一日仍須完整 V5 carrier、T+5 outcome、canonical identity 與 re-audit 全部通過"))
+})
+
+test('L4 numbers on the flow page never format missing values as NaN%', () => {
+  // 2026-11-28: r33-roster-isotonic-v1 carries only the mean → the old L4 panel showed NaN%.
+  // The flow page formats every L4 percentage through one finite guard and shows "—" otherwise.
+  assert(page.includes("return n == null ? '—' : `${(n * 100).toFixed(digits)}%`"))
+  assert(page.includes('signedPctText(row.target?.expected_return_gross, 2)'))
+  assert(!/\(target\.(weight|expected_return_gross)\s*\*\s*100\)/.test(page))
+  assert(contract.includes('p_loss?:number'))
 })

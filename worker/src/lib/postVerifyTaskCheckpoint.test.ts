@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { createPostVerifyTaskCheckpoints, POST_VERIFY_RETRY_SAFE_TASKS, postVerifyOwnerAckEvidence, postVerifyAckDescriptor, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
+import { createPostVerifyTaskCheckpoints, POST_VERIFY_FRESH_RECEIPT_SECONDS, POST_VERIFY_RETRY_SAFE_TASKS, postVerifyOwnerAckEvidence, postVerifyAckDescriptor, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
 import { POST_VERIFY_HEAVY_TASKS, POST_VERIFY_MAX_HOPS, runPostVerifyCallbackChain } from './postMarketChain'
 import { controllerFetch } from './controllerClient'
 import { claimPipelineStage, markPipelineStageFenced, requeuePipelineStageFenced } from './pipelineStageLease'
@@ -12,6 +12,8 @@ import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from '.
 import { recordPaperActivePostmarketReport } from './paperActiveChallenger'
 import { verifyPostVerifyLabelEvidence } from './postVerifyLabelEvidence'
 import { reconcileStatements } from '../../scripts/postVerifyReceiptReconcile'
+import { summarizeRollingIc } from './controllerDailyWorkflows'
+import { classifySchedulerSummary } from './schedulerRunLogger'
 
 const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
@@ -33,11 +35,13 @@ function fixture() {
     VALUES(?,?,?,'evening-chain','evening-chain',?,?,'attempt','physical_root','running','scheduler_http','checksum',?)`)
     .run(id,id,id,date,run,updated)
   root('root-A','2026-10-16 01:00:00')
-  let queries = 0
+  let queries = 0, wakeChecks = 0
   const db = { prepare(sql:string) {
     let args:any[]=[]
     const statement = { bind(...values:any[]) { args=values;return statement },
-      async first(column?:string) { queries++; const row=sqlite.prepare(sql).get(...args) as any;return column ? row?.[column] ?? null:row ?? null },
+      async first(column?:string) { queries++; const row=sqlite.prepare(sql).get(...args) as any
+        if(WAKE_CHECK.test(sql))wakeChecks++
+        return column ? row?.[column] ?? null:row ?? null },
       async all() { queries++;return {results:sqlite.prepare(sql).all(...args),success:true} },
       async raw() { queries++;return sqlite.prepare(sql).all(...args).map(row=>Object.values(row)) },
       async run() { queries++;return {success:true,meta:{changes:Number(sqlite.prepare(sql).run(...args).changes)}} } }
@@ -55,7 +59,18 @@ function fixture() {
   const ctx={runDate:date,upstreamRunId:run,stageLeaseOwner:'lease-A',assertStageLease:async()=>{}}
   const authority=async()=>({allowed:true,runScope:'live_canonical' as const,reason:'fixture',queuedAt:'now',queuedTaipeiDate:date,nextSessionOpenUtc:null,liveEffectsAllowed:true,liveEffectsReason:'fixture'})
   const manager=()=>createPostVerifyTaskCheckpoints(env,{businessDate:date,canonicalRunId:run,leaseOwner:'lease-A',productionEligible:true,assertStageLease:ctx.assertStageLease})
-  return {sqlite,env,ctx,authority,manager,root,enqueued,effects,queries:()=>queries}
+  return {sqlite,env,ctx,authority,manager,root,enqueued,effects,queries:()=>queries,wakeChecks:()=>wakeChecks}
+}
+/** The timed-out producer's last step after it settles: the wake check, then (for a current root) the queue send. */
+const WAKE_CHECK=/^SELECT 1 AS ok FROM pipeline_stage_runs\s+WHERE business_date=\? AND stage='post_verify_chain'/
+/** Wait for a released late producer to finish. A fixed 10 ms sleep raced its async receipt digest when the suite ran
+ * loaded (flaky 11/28); this waits for the wake check instead, bounded so a producer that never settles still fails. */
+const lateProducerSettled=async(f:{wakeChecks:()=>number},before:number)=>{
+  for(const end=Date.now()+5_000;f.wakeChecks()<=before;){
+    if(Date.now()>end)throw new Error('late producer never reached its wake check')
+    await new Promise(resolve=>setTimeout(resolve,1))
+  }
+  await new Promise(resolve=>setImmediate(resolve))
 }
 const success=(task:string):PostVerifyTaskResult=>({task,status:'success',summary:`${task} validated`,critical:true})
 
@@ -72,6 +87,26 @@ test('actual post-verify owner preserves order and reuses successful phases afte
   const before=calls.length
   await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner})
   assert.equal(calls.length,before)
+  f.sqlite.close()
+})
+
+test('model-ic-rolling with no computed IC stays success with the attention summary and never stops the chain',async()=>{
+  const f=fixture(), calls:string[]=[]
+  const summary=summarizeRollingIc({n_rows_total:1,per_model_ic:{LightGBM:{status:'insufficient_samples',root_cause:'artifact_version_mismatch'}}},date)
+  const taskRunner=async(task:string)=>{calls.push(task)
+    return task==='model-ic-rolling'?{...success(task),status:classifySchedulerSummary(summary),summary}:success(task)}
+  assert.equal(await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner}),'success')
+  assert.deepEqual(calls,tasks)
+  const receipt=f.sqlite.prepare(`SELECT state,receipt_json FROM post_verify_task_receipts_v1 WHERE json_extract(receipt_json,'$.task')=? LIMIT 1`).get('model-ic-rolling') as any
+  assert.equal(receipt.state,'post_verify_task_v1:success')
+  const result=JSON.parse(receipt.receipt_json).result
+  assert.equal(result.status,'success')
+  assert.match(result.summary,/computed=0\/1 attention=no_model_ic_computed root_causes=artifact_version_mismatch=1/)
+  const chainLog=await f.env.KV.get(`scheduler:run:post-verify-chain:${date}`,'json')
+  assert.equal(chainLog.status,'success')
+  assert.match(chainLog.summary,/model-ic-rolling:success/)
+  await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner})
+  assert.deepEqual(calls,tasks,'the settled receipt is terminal: the rerun does not call the producer again')
   f.sqlite.close()
 })
 
@@ -203,8 +238,9 @@ test('timeout is unresolved until original producer settles; duplicate root cann
   let repeated=0
   await assert.rejects(second.run('slow',async()=>{repeated++;return success('slow')}),/unsettled_side_effect/)
   assert.equal(repeated,0)
+  const wakeChecks=f.wakeChecks()
   release(success('slow'))
-  await new Promise(resolve=>setTimeout(resolve,10))
+  await lateProducerSettled(f,wakeChecks)
   assert.equal(f.enqueued[0]?.runId,run)
   assert.equal((await second.run('slow',async()=>{repeated++;return success('slow')})).status,'success')
   assert.equal(repeated,0)
@@ -258,8 +294,9 @@ test('actual owner timeout survives real stage error/lease clear and late origin
   await assert.rejects(runPostVerifyCallbackChain(f.env,ctx,{productionAuthority:f.authority,taskRunner,taskTimeoutMs:2}),/timeout_unsettled/)
   assert.equal(await markPipelineStageFenced(f.env.OPS_DB,{businessDate:date,stage:'post_verify_chain',canonicalRunId:run,
     leaseOwner:'lease-A',status:'error',error:'outer timeout'}),true)
+  const wakeChecks=f.wakeChecks()
   finish(success(tasks[0]))
-  await new Promise(resolve=>setTimeout(resolve,10))
+  await lateProducerSettled(f,wakeChecks)
   assert.equal(f.enqueued[0]?.runId,run)
   f.sqlite.prepare("UPDATE pipeline_stage_runs SET status='queued' WHERE business_date=?").run(date)
   const claimed=await claimPipelineStage(f.env.OPS_DB,{businessDate:date,stage:'post_verify_chain',canonicalRunId:run,ownerId:'lease-A'})
@@ -350,8 +387,9 @@ test('stale old-root producer cannot write new data or wake a new root',async()=
     return success('old')
   },{timeoutMs:2}),/timeout_unsettled/)
   f.root('root-new','2026-10-16 04:00:00')
+  const wakeChecks=f.wakeChecks()
   release()
-  await new Promise(resolve=>setTimeout(resolve,10))
+  await lateProducerSettled(f,wakeChecks)
   assert.equal((f.sqlite.prepare('SELECT COUNT(*) n FROM writes').get() as any).n,0)
   assert.equal(f.enqueued.length,0)
   const old=f.sqlite.prepare('SELECT receipt_json FROM post_verify_task_receipts_v1').get() as any
@@ -398,6 +436,37 @@ test('unavailable readback does not invalidate receipt or allocate another produ
   await assert.rejects((await f.manager()).run('artifact',produce,{retrySafe:true,verifyResult:async()=>{throw new Error('fixture readback network unavailable')}}),/network unavailable/)
   assert.equal(calls,1)
   assert.equal((f.sqlite.prepare('SELECT state FROM post_verify_task_receipts_v1').get() as any).state,'post_verify_task_v1:success')
+  f.sqlite.close()
+})
+
+test('a later hop trusts a receipt settled within the fresh window and hop 0 re-verifies it (D1-OVL-C)',async()=>{
+  const f=fixture();let calls=0,checks=0
+  const produce=async()=>{calls++;return success('artifact')}
+  const options={retrySafe:true,verifyResult:async()=>{checks++;return true}}
+  const at=(hop:number)=>createPostVerifyTaskCheckpoints(f.env,{businessDate:date,canonicalRunId:run,leaseOwner:'lease-A',
+    productionEligible:true,assertStageLease:async()=>{},hop})
+  await (await at(0)).run('artifact',produce,options)
+  assert.equal((await (await at(2)).run('artifact',produce,options)).status,'success')
+  assert.equal(checks,0)
+  await (await at(0)).run('artifact',produce,options)
+  assert.equal(checks,1)
+  // Past the window a later hop takes the full readback again.
+  f.sqlite.prepare(`UPDATE post_verify_task_receipts_v1 SET updated_at=datetime('now',?)`).run(`-${POST_VERIFY_FRESH_RECEIPT_SECONDS+1} seconds`)
+  await (await at(3)).run('artifact',produce,options)
+  assert.equal(checks,2)
+  assert.equal(calls,1)
+  f.sqlite.close()
+})
+
+test('the fresh-receipt skip stays behind the identity and checksum checks',async()=>{
+  const f=fixture();let checks=0
+  const produce=async()=>success('artifact')
+  const at=(hop:number)=>createPostVerifyTaskCheckpoints(f.env,{businessDate:date,canonicalRunId:run,leaseOwner:'lease-A',
+    productionEligible:true,assertStageLease:async()=>{},hop})
+  await (await at(0)).run('artifact',produce)
+  f.sqlite.exec(`UPDATE post_verify_task_receipts_v1 SET receipt_json=json_set(receipt_json,'$.result.summary','tampered')`)
+  await assert.rejects((await at(1)).run('artifact',produce,{verifyResult:async()=>{checks++;return true}}),/post_verify_checkpoint_corrupt:artifact/)
+  assert.equal(checks,0)
   f.sqlite.close()
 })
 
@@ -633,8 +702,9 @@ test('expired stage lease reclaims an idempotent running receipt; the stale prod
     calls++;await env.DB.prepare("INSERT INTO writes VALUES(2,'fresh')").run();return success('projection')
   },{retrySafe:true})
   assert.equal(result.status,'success');assert.equal(calls,2)
+  const wakeChecks=f.wakeChecks()
   release()
-  await new Promise(resolve=>setTimeout(resolve,10))
+  await lateProducerSettled(f,wakeChecks)
   assert.deepEqual(f.sqlite.prepare('SELECT id FROM writes').all().map((row:any)=>row.id),[2])
   assert.equal((f.sqlite.prepare('SELECT state FROM post_verify_task_receipts_v1').get() as any).state,'post_verify_task_v1:success')
   f.sqlite.close()
@@ -688,15 +758,18 @@ test('LIVE-AUTH-B: in the chain a daily-report claim left by a dead invocation i
   let hang=true
   const taskRunner=async(task:string)=>{seen.push(task)
     return task==='daily-report'&&hang?new Promise<PostVerifyTaskResult>(()=>{}):success(task)}
-  await assert.rejects(runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:authority,taskRunner,taskTimeoutMs:5}),/timeout_unsettled/)
+  // Earlier tasks settle immediately; the budget only has to expire on the hanging daily-report.
+  await assert.rejects(runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:authority,taskRunner,taskTimeoutMs:200}),
+    /timeout_unsettled:daily-report/)
   hang=false
   await takeover(f,'lease-B')
   const next={...f.ctx,stageLeaseOwner:'lease-B'}
-  assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:5}),'success')
+  // Replays settle immediately; a 5 ms budget times out under a loaded CI runner.
+  assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:10_000}),'success')
   assert.equal(seen.filter(task=>task==='daily-report').length,1,'the report is not sent again')
   assert.equal(seen.at(-1),'strategy-learning')
   // A further delivery replays the same settled receipts and still succeeds.
-  assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:5}),'success')
+  assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:10_000}),'success')
   assert.equal(seen.filter(task=>task==='daily-report').length,1)
   f.sqlite.close()
 })
@@ -975,5 +1048,41 @@ test('EC-F counter: a retry-safe task with a legacy uncertain receipt takes only
   await assert.rejects(reconcileStatements(rows,deadStage,[{receipt_key:rows[0].receipt_key,verdict:'keep-error',reason:'x'}],'20261115'),
     /verdict_keep_error_on_retry_safe_task/)
   assert.equal((await reconcileStatements(rows,deadStage,[{receipt_key:rows[0].receipt_key,verdict:'no-effect',reason:'x'}],'20261115')).statements.length,1)
+  f.sqlite.close()
+})
+
+// 11/16: compute_weekly_ic answered 200 at 119.6 s, the Worker fetch aborted at 120 s, and the UNCERTAIN receipt blocked
+// every later claim of the date. Its only write is a keyed registry UPDATE, so the abort now settles as a rerunnable ERROR.
+test('model-ic-rolling fetch abort settles as a rerunnable ERROR and the next delivery completes the chain',async()=>{
+  assert.ok(POST_VERIFY_RETRY_SAFE_TASKS.includes('model-ic-rolling'))
+  const f=fixture(), calls=new Map<string,number>()
+  let abort=true
+  const taskRunner=async(task:string)=>{calls.set(task,(calls.get(task)??0)+1)
+    if(task==='model-ic-rolling'&&abort)return {...success(task),status:'error' as const,summary:'The operation was aborted due to timeout'}
+    return success(task)}
+  await assert.rejects(runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner}),/post_verify_chain_failed/)
+  assert.deepEqual(dumpRows(f),[])
+  abort=false
+  assert.equal(await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner}),'success')
+  assert.equal(calls.get('model-ic-rolling'),2)
+  for(const task of tasks.slice(0,tasks.indexOf('model-ic-rolling')))assert.equal(calls.get(task),1,task)
+  f.sqlite.close()
+  // Counter: without the retry-safe flag the same abort is the 11/16 UNCERTAIN receipt that blocks the next task.
+  const g=fixture()
+  await (await g.manager()).run('model-ic-rolling',async()=>({...success('model-ic-rolling'),status:'error',summary:'The operation was aborted due to timeout'}))
+  assert.equal(dumpRows(g)[0].state,'post_verify_task_v1:uncertain')
+  await assert.rejects((await g.manager()).run('artifact-auto-promotion',async()=>success('artifact-auto-promotion')),
+    /unsettled_side_effect:artifact-auto-promotion/)
+  g.sqlite.close()
+})
+
+test('a dead model-ic-rolling claim stored as retrySafe:false is reclaimed once its stage lease expires',async()=>{
+  const f=fixture();let calls=0
+  await assert.rejects((await f.manager()).run('model-ic-rolling',async()=>{calls++;return new Promise<PostVerifyTaskResult>(()=>{})},{timeoutMs:2}),/timeout_unsettled/)
+  assert.equal(JSON.parse(dumpRows(f)[0].receipt_json).retrySafe,false)
+  const next=await takeover(f,'lease-B')
+  const result=await next.run('model-ic-rolling',async()=>{calls++;return success('model-ic-rolling')},{retrySafe:true})
+  assert.equal(result.status,'success');assert.equal(calls,2)
+  assert.deepEqual(dumpRows(f),[])
   f.sqlite.close()
 })

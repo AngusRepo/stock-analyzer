@@ -54,12 +54,8 @@ assert(
   'daily snapshot reruns must support explicit business dates and exclude stale same-date rows from metrics',
 )
 assert(
-  entryTasks.includes('resolveMarketSellFill'),
-  'auto-swap sells must use the shared bid-aware fill policy',
-)
-assert(
-  !entryTasks.includes('const sellPrice = weakPx'),
-  'auto-swap must not use last/current price directly as sell fill price',
+  !entryTasks.includes('resolveMarketSellFill') && !entryTasks.includes("'sell', ?, ?"),
+  'paper entry must not sell: the legacy auto-swap is removed (Wei 2026-11-30)',
 )
 assert(
   entryTasks.includes('recordActiveExecutionStatus') && entryTasks.includes("'partially_filled'"),
@@ -86,8 +82,7 @@ assert(
   exitTasks.includes('requireBestBid: true') &&
     exitTasks.includes('resolvePositionExitSellFill(requestedSellShares') &&
     exitTasks.includes('batchGetExecutionOrderbooks') &&
-    workerTasks.includes('requireBestBid: true') &&
-    entryTasks.includes('requireBestBid: true'),
+    workerTasks.includes('requireBestBid: true'),
   'automatic sell execution paths must refresh the execution-only best bid and consume authoritative depth',
 )
 assert(

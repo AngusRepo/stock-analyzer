@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 
-from services.r33_isotonic_calibration import MODELS, build_payload, expected_excess, pava, pool_scores, predict, validate_payload
+from services.r33_isotonic_calibration import build_payload, expected_excess, pava, pool_scores, predict, validate_payload
+
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 
 
 def _pool(n=6):
@@ -12,7 +14,7 @@ def _pool(n=6):
 def test_unavailable_model_contributes_zero_and_denominator_stays_the_roster_size():
     ranks, available = _pool()
     available[:, 0] = False
-    score, z, uninformative = pool_scores(ranks, available, variant="mean_z")
+    score, z, uninformative = pool_scores(ranks, available, variant="mean_z", models=MODELS)
     assert (z[:, 0] == 0).all() and uninformative == []
     assert np.allclose(score, z[:, 1:].sum(axis=1) / len(MODELS))
 
@@ -21,7 +23,7 @@ def test_rank_is_reranked_among_available_pool_stocks_only():
     ranks, available = _pool()
     available[0, 2] = False
     ranks[0, 2] = 1e9  # an unavailable value must not move anyone's position
-    _, z, _ = pool_scores(ranks, available, variant="mean_z")
+    _, z, _ = pool_scores(ranks, available, variant="mean_z", models=MODELS)
     expected = np.arange(1, 6, dtype=float)
     assert np.allclose(z[1:, 2], (expected - expected.mean()) / expected.std()) and z[0, 2] == 0
 
@@ -29,7 +31,7 @@ def test_rank_is_reranked_among_available_pool_stocks_only():
 def test_model_without_dispersion_is_uninformative_not_fatal():
     ranks, available = _pool()
     ranks[:, 3] = 0.4
-    _, z, uninformative = pool_scores(ranks, available, variant="mean_z")
+    _, z, uninformative = pool_scores(ranks, available, variant="mean_z", models=MODELS)
     assert uninformative == ["GNN"] and (z[:, 3] == 0).all()
 
 
@@ -37,8 +39,8 @@ def test_restandardized_variant_has_unit_dispersion_and_same_order():
     rng = np.random.default_rng(7)
     ranks = rng.random((40, len(MODELS)))
     available = rng.random(ranks.shape) > 0.2
-    raw, _, _ = pool_scores(ranks, available, variant="mean_z")
-    rescaled, _, _ = pool_scores(ranks, available, variant="mean_z_restandardized")
+    raw, _, _ = pool_scores(ranks, available, variant="mean_z", models=MODELS)
+    rescaled, _, _ = pool_scores(ranks, available, variant="mean_z_restandardized", models=MODELS)
     assert np.isclose(rescaled.std(), 1.0) and np.isclose(rescaled.mean(), 0.0)
     assert (np.argsort(raw, kind="stable") == np.argsort(rescaled, kind="stable")).all()
 
@@ -47,7 +49,7 @@ def test_flat_pool_fails_closed_when_restandardizing():
     ranks, available = _pool()
     ranks[:] = 1.0
     with pytest.raises(ValueError, match="r33_pool_no_score_dispersion"):
-        pool_scores(ranks, available, variant="mean_z_restandardized")
+        pool_scores(ranks, available, variant="mean_z_restandardized", models=MODELS)
 
 
 def test_pava_is_monotone_weighted_and_merges_equal_scores():
@@ -66,7 +68,7 @@ def test_predict_is_a_step_lookup_clipped_at_both_ends():
 
 def _payload():
     blocks = pava([0, 1, 2], [0.0, 0.01, 0.02], [1, 1, 1])
-    return build_payload(blocks=blocks, variant="mean_z", horizon_sessions=5, inputs={"oof": "x"}, diagnostics={})
+    return build_payload(blocks=blocks, model_order=MODELS, variant="mean_z", horizon_sessions=5, inputs={"oof": "x"}, diagnostics={})
 
 
 def test_payload_round_trips_and_rejects_tampering():
@@ -81,7 +83,7 @@ def test_payload_round_trips_and_rejects_tampering():
 
 def test_payload_rejects_unknown_variant():
     with pytest.raises(ValueError, match="r33_score_variant_unknown"):
-        pool_scores(*_pool(), variant="mean_rank")
+        pool_scores(*_pool(), variant="mean_rank", models=MODELS)
 
 
 def test_min_block_weight_merges_thin_tail_blocks_and_stays_monotone():

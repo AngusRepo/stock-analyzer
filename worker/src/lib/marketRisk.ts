@@ -17,6 +17,10 @@
  *   black  86+   → 極端風險，保留現金
  */
 
+import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { parseTwseOfficialDate, parseTwseOfficialNumber } from './twseOfficialParse'
+import { scoreToRiskLevel, validRiskLevelThresholds } from './marketRiskStressV2'
+
 // ── 型別 ───────────────────────────────────────────────────────────────────────
 export interface MarketRiskResult {
   date: string
@@ -78,18 +82,6 @@ interface TwiiHistoryRow {
   date: string
   close: number
   source: string
-}
-
-function parseTwseOfficialNumber(value: unknown): number | null {
-  const parsed = Number(String(value ?? '').replace(/,/g, '').trim())
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-function parseTwseOfficialDate(value: unknown): string | null {
-  const match = String(value ?? '').trim().match(/^(\d{2,3})\/(\d{2})\/(\d{2})$/)
-  if (!match) return null
-  const year = Number(match[1]) + 1911
-  return `${year}-${match[2]}-${match[3]}`
 }
 
 function ymd(date: Date): string {
@@ -244,17 +236,28 @@ async function fetchMarginRatio(db:D1Database,runDate:string,controllerUrl?:stri
 async function fetchADL(db: D1Database, runDate: string): Promise<{
   adlValue: number | null
   adlTrend: 'up' | 'down' | 'flat' | null
+  limitDownCount: number | null
+  limitDownPct: number | null
 }> {
+  const empty = { adlValue: null, adlTrend: null, limitDownCount: null, limitDownPct: null }
   try {
     const { results } = await db.prepare(`
-      SELECT date, advance_count, decline_count
+      SELECT date, advance_count, decline_count, unchanged_count, sample_size, limit_down_count
       FROM market_breadth
       WHERE date IN (SELECT session_date FROM market_trading_sessions WHERE session_date<=? ORDER BY session_date DESC LIMIT 5)
       ORDER BY date DESC
       LIMIT 5
-    `).bind(runDate).all<{ date: string; advance_count: number; decline_count: number }>()
+    `).bind(runDate).all<{ date: string; advance_count: number; decline_count: number; unchanged_count?: number | null; sample_size?: number | null; limit_down_count?: number | null }>()
 
-    if (!results?.length || results.length < 5 || results[0].date !== runDate || results.some(row=>row.advance_count==null||row.decline_count==null||!Number.isFinite(Number(row.advance_count))||!Number.isFinite(Number(row.decline_count)))) return { adlValue: null, adlTrend: null }
+    // Same-day limit-down from market_breadth; pct is a fraction of the breadth sample (payload_builder unit).
+    const today = results?.[0]?.date === runDate ? results[0] : null
+    const limitDownCount = today?.limit_down_count == null ? null : Number(today.limit_down_count)
+    const breadthSample = Number(today?.sample_size ?? (Number(today?.advance_count) + Number(today?.decline_count) + Number(today?.unchanged_count)))
+    const limitDown = limitDownCount != null && Number.isFinite(limitDownCount) && limitDownCount >= 0
+      ? { limitDownCount, limitDownPct: Number.isFinite(breadthSample) && breadthSample > 0 ? Math.round(limitDownCount / breadthSample * 10000) / 10000 : null }
+      : { limitDownCount: null, limitDownPct: null }
+
+    if (!results?.length || results.length < 5 || results[0].date !== runDate || results.some(row=>row.advance_count==null||row.decline_count==null||!Number.isFinite(Number(row.advance_count))||!Number.isFinite(Number(row.decline_count)))) return { ...empty, ...limitDown }
 
     const sorted = [...results].sort((a, b) => a.date.localeCompare(b.date))
 
@@ -273,8 +276,8 @@ async function fetchADL(db: D1Database, runDate: string): Promise<{
       else if (diff < -50) adlTrend = 'down'
     }
 
-    return { adlValue, adlTrend }
-  } catch { return { adlValue: null, adlTrend: null } }
+    return { adlValue, adlTrend, ...limitDown }
+  } catch { return empty }
 }
 
 // ── 7. 多空排列家數（D1 stock_prices 計算 MA5/MA20/MA60）───────────────────
@@ -392,14 +395,6 @@ export function calcRiskScore(data: Omit<MarketRiskResult, 'riskScore' | 'riskLe
   return { score: Math.min(100, score), triggers }
 }
 
-// ── 風險等級 ───────────────────────────────────────────────────────────────────
-function scoreToLevel(score: number): 'green' | 'yellow' | 'orange' | 'red' | 'black' {
-  if (score <= 25) return 'green'
-  if (score <= 45) return 'yellow'
-  if (score <= 65) return 'orange'
-  if (score <= 85) return 'red'
-  return 'black'
-}
 
 // ── 主函式：計算今日大盤風險 ──────────────────────────────────────────────────
 export async function calcMarketRisk(
@@ -407,7 +402,10 @@ export async function calcMarketRisk(
   controllerUrl?: string,
   controllerSecret?: string,
   runDate?: string,
+  // v1 cuts come from trading:risk_config.portfolio.riskLevelThresholds.storedV1 (single owner).
+  levelThresholds: readonly number[] = DEFAULT_RISK_CONFIG.portfolio.riskLevelThresholds.storedV1,
 ): Promise<MarketRiskResult> {
+  if (!validRiskLevelThresholds(levelThresholds)) throw new Error('market_risk_level_thresholds_invalid')
   const today = runDate || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 
 
@@ -440,8 +438,8 @@ export async function calcMarketRisk(
     foreignConsecutiveSell: foreignChip.consecutiveSell,
     foreignNet5d: foreignChip.net5d,
     marginRatio,
-    limitDownCount: null,   // 需要付費資料，先留 null
-    limitDownPct: null,
+    limitDownCount: adlData.limitDownCount,
+    limitDownPct: adlData.limitDownPct,
     adlValue: adlData.adlValue,
     adlTrend: adlData.adlTrend,
     bullAlignmentCount: bullAlignment.count,
@@ -456,7 +454,7 @@ export async function calcMarketRisk(
   const {triggers}=calcRiskScore(partial)
   const score=quality.upper_score
   if(quality.missing.length)triggers.push(`資料缺少：${quality.missing.join(',')}；已知分數 ${quality.known_score}，保守上界 ${score}`)
-  const level = scoreToLevel(score)
+  const level = scoreToRiskLevel(score, levelThresholds)
 
   // 依同一風險分數與警示產生規則摘要
   const summary = generateRiskSummary(score, level, triggers)

@@ -33,7 +33,7 @@ assert.doesNotMatch(adminControl, /closeOptunaRunD1Lock\(c\.env\.DB/)
 assert.match(fs.readFileSync('src/lib/adaptiveEngine.ts', 'utf8'), /evaluateGaPromotion\(latest\)/)
 
 const lifecycle = fs.readFileSync('src/lib/artifactLifecycle.ts', 'utf8')
-assert.match(lifecycle, /frozenDomainReceipt = await env\.DB\.prepare/)
+assert.match(lifecycle, /const legacyFrozenRollbackSource = await legacyDatabaseFrozen\(env\)/)
 assert.match(lifecycle, /\(!legacyRetentionStalled \|\| legacyFrozenRollbackSource\)/)
 
 const twse = fs.readFileSync('src/lib/twseApi.ts', 'utf8')
@@ -63,6 +63,6 @@ assert.match(recommendations, /symbolsForHydration\.length && view !== 'card'/)
 assert.equal((recommendations.match(/resultSymbols\.length > 0 && view !== 'card'/g) ?? []).length, 2)
 assert.match(recommendations, /const evidenceLinksBySymbol = view === 'card'/)
 assert.match(recommendations, /if \(view !== 'card'\) \{\s*try \{\s*pipelineSummaries = await buildDailyPipelineSummaries/)
-assert.match(recommendations, /market:indices:finlab-clean:v17-taifex-controller-live-night/)
+assert.match(recommendations, /market:indices:finlab-clean:v18-futures-settlement-change/)
 
 console.log('aug25 operations closure tests passed')

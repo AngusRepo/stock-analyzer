@@ -17,6 +17,7 @@ export const stocksApi = {
   remove:      (id: number) => del<any>(`/stocks/${id}`),
   refresh:     (id: number) => post<any>(`/stocks/${id}/refresh`),
   prices:      (id: number, days = 365) => get<any[]>(`/stocks/${id}/prices?days=${days}`),
+  dailyBars:   (symbols: string[], limit = 20) => get<{ since: string; bars: Record<string, Array<{ date: string; open: number; high: number; low: number; close: number }>> }>(`/stocks/daily-bars?symbols=${encodeURIComponent(symbols.join(','))}&limit=${limit}`),
   indicators:  (id: number, days = 365) => get<any[]>(`/stocks/${id}/indicators?days=${days}`),
   financials:  (id: number, limit = 12, asOf?: string) => {
     const params = new URLSearchParams({ limit: String(limit) })
@@ -42,6 +43,8 @@ export const stocksApi = {
 export const marketApi = {
   indices: () => get<any>('/market/indices'),
   risk:    () => get<any>('/market/risk'),
+  // Admin-only: the full packet with runtimeRisk (the level Paper buys/halts use).
+  riskRuntime: () => get<any>('/market/risk/runtime'),
   riskHistory: (days = 30) => get<any>(`/market/risk/history?days=${days}`),
   news:    () => get<any[]>('/market/news'),
   exDividend: () => get<any[]>('/market/ex-dividend'),
@@ -300,7 +303,7 @@ export type SchedulerJob = {
   stageCard?: boolean
   stageElapsed?: string
   pipelineBatches?: Array<{stage_id:string;phase:string;completed:number;total:number;observed_at:string}>
-  stageVisualStatus?: 'completed'|'blocked'|'running'|'waiting'|'not_started'|'stale'
+  stageVisualStatus?: 'completed'|'noop'|'blocked'|'running'|'waiting'|'not_started'|'stale'
   finlabPhase?: 'acquire'|'validate'|'publish'
   finlabProgress?: {run_id:string;run_date:string;dispatch_attempt:number;sequence:number;observed_at:string;
     phases:Array<{phase:'acquire'|'validate'|'publish';status:'running'|'completed'|'failed'|'waiting';
@@ -333,6 +336,8 @@ export type SchedulerJob = {
   durationConcern?: 'expected_short' | 'suspicious_short' | null
   durationConcernReason?: string
   lastError?: string
+  /** FE-SUMMARY-KV-LABELS：Worker 依 job 把 lastError 解析成的中文句；認不得時沒有此欄。 */
+  lastErrorZh?: string
   runId?: string | null
   attemptId?: string | null
   attemptCount?: number | null
@@ -343,6 +348,8 @@ export type SchedulerJob = {
   history7d: SchedulerHistoryCell[]
   rate7d: string
   summary: string
+  /** FE-SUMMARY-KV-LABELS：Worker 依 job 把 summary 解析成的中文句；畫面優先顯示，沒有才退回 humanJobSummary(summary)。 */
+  summaryZh?: string
   details?: string[]
   accounting: {
     schedulerJobId: string | null
@@ -379,6 +386,7 @@ export type SchedulerJob = {
     requiredBeforeDisable: string[]
     operatorRisk: 'low' | 'medium' | 'high'
     recommendation: string
+    suggestionZh?: string
   } | null
 }
 
@@ -452,7 +460,14 @@ export type DeployGateReport = {
 }
 
 export const dataQualityApi = {
-  status: (date?: string) => get<DataQualityReport>(`/admin/data-quality/status${date ? `?date=${date}` : ''}`),
+  // reuseRecent: a /obs poll accepts a report another request read in the last 30s.
+  status: (date?: string, opts?: { reuseRecent?: boolean }) => {
+    const params = new URLSearchParams()
+    if (date) params.set('date', date)
+    if (opts?.reuseRecent) params.set('cache', 'ui')
+    const query = params.toString()
+    return get<DataQualityReport>(`/admin/data-quality/status${query ? `?${query}` : ''}`)
+  },
   v41RuntimeStatus: (date?: string) => get<V41DataRuntimeStatus>(`/dashboard/v4/data-runtime/status${date ? `?date=${date}` : ''}`),
 }
 
@@ -526,10 +541,12 @@ export const dashboardV4Api = {
 }
 
 export const deployGateApi = {
-  predeploy: (opts?: { date?: string; live?: boolean }) => {
+  // reuseRecent is for the /obs pill only; the CD gate calls the route without it and reads fresh.
+  predeploy: (opts?: { date?: string; live?: boolean; reuseRecent?: boolean }) => {
     const params = new URLSearchParams()
     if (opts?.date) params.set('date', opts.date)
     if (opts?.live) params.set('live', '1')
+    if (opts?.reuseRecent) params.set('cache', 'ui')
     const query = params.toString()
     return get<DeployGateReport>(`/admin/gate/predeploy${query ? `?${query}` : ''}`)
   },
@@ -581,12 +598,6 @@ export type ObservabilityEventReport = {
     responsibility: string
     source_of_truth: string
   }>
-  audit?: {
-    recent: Array<ObservabilityEvent & {
-      event_id?: string
-      created_at?: string
-    }>
-  }
 }
 
 export type ObservabilityIncident = {
@@ -700,10 +711,11 @@ export type ShadowEvidenceClockReport = {
 
 export const observabilityApi = {
   evidenceClocks: () => get<ShadowEvidenceClockReport>('/admin/observability/evidence-clocks'),
-  events: (opts?: { date?: string; live?: boolean }) => {
+  events: (opts?: { date?: string; live?: boolean; reuseRecent?: boolean }) => {
     const params = new URLSearchParams()
     if (opts?.date) params.set('date', opts.date)
     if (opts?.live) params.set('live', '1')
+    if (opts?.reuseRecent) params.set('cache', 'ui')
     const query = params.toString()
     return get<ObservabilityEventReport>(`/admin/observability/events${query ? `?${query}` : ''}`)
   },
@@ -1022,6 +1034,7 @@ export type StrategyLearningResponse = {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      rolling_daily_series?: Array<{ date: string; date_return: number; samples: number; hits: number }>
       latest_decision_date: string | null
       latest_reward_date: string | null
       first_decision_date: string | null
@@ -1032,6 +1045,7 @@ export type StrategyLearningResponse = {
       status: 'learning' | 'pending_maturity' | 'no_matches' | 'reward_join_missing' | 'no_decisions' | 'unavailable'
     }
   }>
+  rolling_window?: { sessions: number; start_date: string | null; end_date: string }
   promotion_gate: StrategyPromotionGate[]
   replacement_gate: StrategyReplacementGateSummary
   policy_state_preview: StrategyAdaptivePolicyState
@@ -1926,10 +1940,16 @@ export type Active8ServingBundleReadModel = {
   promoted_at?: string | null
   selected_models: string[]
   model_order?: string[]
-  adoption_basis?: 'committed_paired_nav'
+  adoption_basis?: 'committed_paired_nav' | 'paper_experiment_unproven'
   nav_decision_checksum?: string
   qualifications?: EnsembleQualifications
   base_artifacts: Record<string, {
+    artifact_id?: string | null
+    version?: string | null
+    checksum?: string | null
+  }>
+  /** Paper admission: every observation model the controller serves (superset of selected_models). */
+  serving_artifacts?: Record<string, {
     artifact_id?: string | null
     version?: string | null
     checksum?: string | null
@@ -2021,8 +2041,70 @@ export type ModelPoolWorkbenchResponse = {
   overview: ModelPoolOverview | null
 }
 
+/** Which verified controller observation a workbench half came from (Worker snapshot cache). */
+// /api/paper/gate-calibration: one outcome per pending_buy check plus paper_orders buys over the
+// Taiwan trading-date window; total_events = filled + deferred + blocked + skipped.
+export type PaperGateCalibrationRow = {
+  outcome: 'deferred' | 'blocked' | 'skipped'
+  event_type: 'pending_buy'
+  status: string
+  reason: string
+  source: string | null
+  count: number
+  last_seen: string | null
+}
+
+export type PaperGateCalibrationResponse = {
+  status: 'success'
+  days: number
+  window_start: string
+  window_end: string
+  denominator_definition: string
+  total_events: number
+  filled_events: number
+  deferred_events: number
+  blocked_events: number
+  skipped_events: number
+  /** Subset of skipped_events. */
+  cancelled_events: number
+  rows: PaperGateCalibrationRow[]
+}
+
+export type ModelPoolWorkbenchSnapshotMeta = {
+  id: string
+  captured_at: string
+  age_seconds: number
+  cache: 'kv' | 'memory' | 'miss' | 'refresh'
+  stale: boolean
+  fresh_seconds: number
+  section_bytes: Record<string, number>
+  degraded?: 'overview_unavailable'
+}
+
+export type ModelPoolWorkbenchSummaryResponse = {
+  status: string
+  /** Absent from a pre-split Worker, which answers view=summary with the full payload. */
+  snapshot?: ModelPoolWorkbenchSnapshotMeta
+  lineage: ModelPoolLineage
+  champion_pointers: ModelChampionPointersResponse
+  overview: ModelPoolOverview | null
+  selection?: ModelArtifactSelectionResponse
+  promotion_queue?: ModelArtifactPromotionQueueResponse
+}
+
+export type ModelPoolWorkbenchEvidenceResponse = {
+  status: string
+  snapshot: ModelPoolWorkbenchSnapshotMeta
+  selection: ModelArtifactSelectionResponse
+  promotion_queue: ModelArtifactPromotionQueueResponse
+}
+
 export const modelPoolApi = {
   workbench: () => get<ModelPoolWorkbenchResponse>('/model-pool/workbench'),
+  workbenchSummary: (fresh = false) => get<ModelPoolWorkbenchSummaryResponse>(`/model-pool/workbench?view=summary${fresh ? '&fresh=1' : ''}`),
+  /** Background refresh of a stale snapshot; the Worker may answer with a newer one or a peer observation. */
+  workbenchRevalidate: (staleSnapshotId: string) => get<ModelPoolWorkbenchSummaryResponse>(`/model-pool/workbench?view=summary&revalidate=${encodeURIComponent(staleSnapshotId)}`),
+  workbenchEvidence: (snapshotId: string) => get<ModelPoolWorkbenchEvidenceResponse>(`/model-pool/workbench?view=evidence&snapshot=${encodeURIComponent(snapshotId)}`),
   overview: () => get<ModelPoolOverview>('/model-pool/overview'),
   status: () => get<any>('/model-pool/status'),
   lineage: () => get<ModelPoolLineage>('/model-pool/lineage'),
@@ -2080,7 +2162,7 @@ export const paperApi = {
   riskAudit:       (date?: string, options?: ApiRequestOptions) => get<any>(`/paper/quadrant-filter${date ? `?date=${date}` : ''}`, options),
   displayQuotes: (symbols: string[], options?: ApiRequestOptions) => get<any>('/paper/display-quotes?symbols=' + encodeURIComponent(symbols.join(',')), options),
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
-  gateCalibration: (days = 7) => get<any>(`/paper/gate-calibration?days=${days}`),
+  gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
 }
 
 export const adaptiveApi = {

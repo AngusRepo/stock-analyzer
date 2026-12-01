@@ -41,7 +41,7 @@ export function checklistNumbers(key:string,s:PendingBuyExecutionPreview['or15']
     }
     return `首次訊號 ${evidenceTime(a.firstSignalMs)} · 差額 ${num(a.delta)?a.delta!.toFixed(4):'待補'} ／ 1.5 × ATR5 ${num(a.threshold)?a.threshold!.toFixed(4):'待補'} · ${a.status==='veto'?'當日不再進場':a.status==='passed'?'當日動能資格已通過':'首次訊號資料待補，不改用後續訊號'}`
   }
-  if(key==='ma60') return `0050 昨收 ${price(s.benchmark_previous_close)} ＞ MA60 ${price(s.ma60)}`
+  if(key==='ma60') return `0050 昨收 ${price(s.benchmark_previous_close)} ${num(s.benchmark_previous_close)&&num(s.ma60)?(s.benchmark_previous_close!>s.ma60!?'＞':'≤'):'／'} MA60 ${price(s.ma60)}（市場趨勢僅記錄，不擋單）`
   if(key==='opening_limit') return `ORH ${price(s.or_high)} ／ 漲停 ${price(s.limit_up)}`
   if(key==='or_touch') return `當根最高 ${price(s.signal_high)} ／ ORH ${price(s.or_high)}`
   if(key==='vwap') return `訊號收盤 ${price(s.signal_close)} ／ 累積 VWAP ${price(s.vwap)}${s.vwap_basis==='five_minute_typical'?'（5 分 K 典型價近似）':''}`
@@ -54,6 +54,41 @@ export function checklistNumbers(key:string,s:PendingBuyExecutionPreview['or15']
   if(key==='buy_limit') return `檢查價 ${price(s.quote_price)} ／ 漲停 ${price(s.limit_up)}`
   if(key==='window' && s.latest_bar_ms) return `訊號根 ${evidenceTime(s.latest_bar_ms-300000)}～${evidenceTime(s.latest_bar_ms)}；送單窗口 ${evidenceTime(s.latest_bar_ms)}～${evidenceTime(s.atr_once?.authorization?.submitUntilMs??s.latest_bar_ms+60000)}（不含終點）`
   return ''
+}
+
+/** Actual vs threshold for the conditions whose question is "how far from passing". Yes/no and
+ * time-window conditions have none. `fill` is the bar length (0..1) with the threshold at 0.5. */
+export type ChecklistBullet = { actual: string; threshold: string; gap: string; pass: boolean; fill: number }
+export function checklistBullet(key:string,s:PendingBuyExecutionPreview['or15']):ChecklistBullet|null {
+  if(!s) return null
+  // gap is relative (price/ratio) or in percentage points (relative strength); the window keeps the
+  // threshold mid-bar and widens with the gap so a far miss still shows as far.
+  const make=(a:number,t:number,gap:number,minWindow:number,actual:string,threshold:string,gapText:string,pass:boolean)=>{
+    const w=Math.max(Math.abs(gap)*2,minWindow)
+    return {actual,threshold,gap:gapText,pass,fill:Math.min(1,Math.max(.02,.5+gap/w*.5))}
+  }
+  const p2=(v:number)=>v.toFixed(2)
+  const rel=(a:number,t:number)=>{const g=a/t-1;return `${g>=0?'+':'−'}${Math.abs(g*100).toFixed(2)}%`}
+  if(key==='or_touch' && num(s.signal_high) && num(s.or_high)) {
+    const a=s.signal_high!,t=s.or_high!
+    return make(a,t,a/t-1,.01,p2(a),p2(t),a>=t?'已觸及':`差 ${Math.abs((a/t-1)*100).toFixed(2)}%`,a>=t)
+  }
+  if(key==='vwap' && num(s.signal_close) && num(s.vwap)) {
+    const a=s.signal_close!,t=s.vwap!
+    return make(a,t,a/t-1,.01,p2(a),p2(t),rel(a,t),a>=t)
+  }
+  if(key==='relative_strength' && num(s.stock_return) && num(s.benchmark_return)) {
+    const a=s.stock_return!,t=s.benchmark_return!,g=a-t
+    return make(a,t,g,.01,percent(a),percent(t),`${g>=0?'+':'差 '}${Math.abs(g*100).toFixed(2)} pt`,g>0)
+  }
+  if(key==='atr_once' && s.atr_once) {
+    const x=s.atr_once
+    const passed=x.status==='passed'
+    const a=passed ? x.delta : x.firstDelta ?? x.delta, t=passed ? x.threshold : x.firstThreshold ?? x.threshold
+    if(!num(a) || !num(t) || t!<=0) return null
+    return make(a!,t!,a!/t!-1,.1,a!.toFixed(2),t!.toFixed(2),`${Math.round(a!/t!*100)}%`,passed)
+  }
+  return null
 }
 
 export function lastEntryBlocker(preview?: PendingBuyExecutionPreview | null): string | null {

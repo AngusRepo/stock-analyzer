@@ -70,7 +70,7 @@ function currentMaturitySql(): string[] {
 
 function currentTrackingSql(): string {
   const source = read('../routes/other.ts')
-  const match = source.match(/const \{ results: rawMatrixRows \} = await learningDb\.prepare\(`([\s\S]*?)`\)/)
+  const match = source.match(/const rawMatrixRowsRead = learningDb\.prepare\(`([\s\S]*?)`\)/)
   assert.ok(match)
   const sql = match[1].replaceAll("${STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')}", PLACEHOLDERS)
   assert.ok(!sql.includes('${'))

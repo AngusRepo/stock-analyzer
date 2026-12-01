@@ -19,6 +19,15 @@ function actual(symbol:keyof typeof fixtures,clock:string):SwingEntryInput {
  const f=fixtures[symbol]
  return {...input([]),...f,nowMs:Date.parse(f.tradeDate+'T'+clock+':00+08:00'),limitUp:f.previousClose*1.1,maxBuyPrice:f.previousClose*1.1}
 }
+test('R2b: 0050 below MA60 still allows the second breakout and its authorization',()=>{
+ const below=(x:SwingEntryInput)=>({...x,benchmarkPriorCloses:x.benchmarkPriorCloses.map((r,i,a)=>({...r,close:i===a.length-1?100:101}))})
+ const x=below(input([100,100,100,100,102,104]))
+ const s=assessSecondBreakout(x,0)
+ assert.equal(s.status,'passed');assert.equal(s.triggerKind,'second');assert.equal(s.triggerMs,open+25*MIN)
+ assert.deepEqual(s,assessSecondBreakout(input([100,100,100,100,102,104]),0))
+ const auth=authorizeSecondBreakout({...x,nowMs:open+25*MIN+1},s).authorization
+ assert.equal(auth?.action,'pass');assert.equal(auth?.conditions?.ma60,false);assert.ok(auth!.ma60!>100)
+})
 test('first strong remains unchanged; first weak waits and later S uses recomputed ATR',()=>{
  const strong=input([100,100,100,101]);const r=assessSecondBreakout(strong,0)
  assert.equal(r.triggerKind,'first');assert.equal(r.triggerMs,open+20*MIN)
@@ -187,4 +196,33 @@ test('R14 wiring: the swing assessor re-evaluates an unauthorized passed signal 
  assert.ok(write>src.indexOf('let atr=useSecond?savedSecond:'))
  assert.ok(src.slice(write-120,write).includes('if(lateAuthorization && atr?.policy===SECOND_BREAKOUT_POLICY)'))
  assert.ok(write<src.indexOf('assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence'),'recovery still re-checks price after authorization')
+})
+
+test('L4-FILL-WINDOW-EXTEND 2072 11/27: past the 09:50 recovery deadline only a continuation proceeds, to 13:20, under the same cap',()=>{
+  // 2072 on 11/27: signal 09:20, recovery deadline 09:50; odd-lot remainder blocked by swing_recovery_expired until 13:19.
+  const day='2026-11-27',signalMs=Date.parse(day+'T09:20:00+08:00'),until=Date.parse(day+'T13:20:00+08:00')
+  const x={...input([100,100,100,101]),tradeDate:day}
+  const shift=signalMs-x.nowMs
+  const shifted={...x,nowMs:signalMs,bars:x.bars.map(b=>({...b,startMs:b.startMs+shift})),benchmarkBars:x.benchmarkBars.map(b=>({...b,startMs:b.startMs+shift})),
+    quote:{price:101,observedAtMs:signalMs}}
+  const saved=authorizeSecondBreakout(shifted,assessSecondBreakout(shifted,0))
+  assert.equal(saved.authorization?.submitUntilMs,Date.parse(day+'T09:50:00+08:00'))
+  const at=(clock:string,extra:object={})=>{const nowMs=Date.parse(day+'T'+clock+':00+08:00')
+    return recoverSecondBreakout(saved,{nowMs,price:101,observedAtMs:nowMs,planReady:true,candidateAllowed:true,...extra})}
+  // A first entry (no continuation) keeps its 30-minute window.
+  assert.equal(at('09:50')?.reason,'swing_recovery_expired')
+  assert.equal(at('10:00',{continuationUntilMs:null})?.reason,'swing_recovery_expired')
+  // A continuation after the first fill proceeds past 09:50 at a price within the cap, until 13:20.
+  const late=at('10:00',{continuationUntilMs:until})!
+  assert.equal(late.action,'pass')
+  const auth=swingExecutionAuthorization(late)!
+  assert.equal(auth.submitUntilMs,saved.authorization!.submitUntilMs,'the saved authorization is unchanged')
+  const nowMs=Date.parse(day+'T10:00:00+08:00')
+  assert.equal(swingExecutionRejection(auth,{nowMs,fillPrice:101,limitPrice:101,limitUp:110}),'swing_next_bar_submission_missed')
+  assert.equal(swingExecutionRejection(auth,{nowMs,fillPrice:101,limitPrice:101,limitUp:110,continuationUntilMs:until}),null)
+  assert.equal(at('10:00',{continuationUntilMs:until,price:104})?.reason,'swing_chase_limit','the price cap is unchanged')
+  assert.equal(swingExecutionRejection(auth,{nowMs,fillPrice:104,limitPrice:104,limitUp:110,continuationUntilMs:until}),'swing_chase_limit')
+  // Nothing after 13:20.
+  assert.equal(at('13:20',{continuationUntilMs:until})?.reason,'swing_recovery_expired')
+  assert.equal(swingExecutionRejection(auth,{nowMs:until,fillPrice:101,limitPrice:101,limitUp:110,continuationUntilMs:until}),'swing_next_bar_submission_missed')
 })

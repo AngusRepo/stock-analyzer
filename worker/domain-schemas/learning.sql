@@ -41,6 +41,56 @@ CREATE TABLE IF NOT EXISTS predictions (
 
 CREATE INDEX IF NOT EXISTS idx_pred_stock    ON predictions(stock_id, model_name);
 
+-- L-2: totals of archived predictions rows, written with each exact delete (migration 0073).
+CREATE TABLE IF NOT EXISTS prediction_cold_stats_v1 (
+  stock_id INTEGER NOT NULL,
+  model_name TEXT NOT NULL,
+  d_total INTEGER NOT NULL DEFAULT 0,
+  d_correct INTEGER NOT NULL DEFAULT 0,
+  d_err_sum REAL,
+  d_err_n INTEGER NOT NULL DEFAULT 0,
+  d_low_total INTEGER NOT NULL DEFAULT 0,
+  d_low_correct INTEGER NOT NULL DEFAULT 0,
+  d_high_total INTEGER NOT NULL DEFAULT 0,
+  d_high_correct INTEGER NOT NULL DEFAULT 0,
+  d_win_sum REAL,
+  d_win_n INTEGER NOT NULL DEFAULT 0,
+  d_loss_sum REAL,
+  d_loss_n INTEGER NOT NULL DEFAULT 0,
+  d_pnl_sum REAL,
+  d_pnl_n INTEGER NOT NULL DEFAULT 0,
+  d_r_sum REAL,
+  d_r_n INTEGER NOT NULL DEFAULT 0,
+  d_gross_profit REAL,
+  d_gross_loss REAL,
+  d_hit_target INTEGER NOT NULL DEFAULT 0,
+  d_hit_stop INTEGER NOT NULL DEFAULT 0,
+  t_total INTEGER NOT NULL DEFAULT 0,
+  t_wins INTEGER NOT NULL DEFAULT 0,
+  t_losses INTEGER NOT NULL DEFAULT 0,
+  t_pnl_sum REAL,
+  t_win_sum REAL,
+  t_loss_sum REAL,
+  t_max REAL,
+  t_min REAL,
+  t_gross_profit REAL,
+  t_gross_loss REAL,
+  t_r_sum REAL,
+  t_r_n INTEGER NOT NULL DEFAULT 0,
+  t_hit_t1 INTEGER NOT NULL DEFAULT 0,
+  t_hit_t2 INTEGER NOT NULL DEFAULT 0,
+  t_hit_stop INTEGER NOT NULL DEFAULT 0,
+  t_expired INTEGER NOT NULL DEFAULT 0,
+  t_mfe_sum REAL,
+  t_mfe_n INTEGER NOT NULL DEFAULT 0,
+  t_mae_sum REAL,
+  t_mae_n INTEGER NOT NULL DEFAULT 0,
+  label_v4_violations INTEGER NOT NULL DEFAULT 0,
+  archived_rows INTEGER NOT NULL DEFAULT 0 CHECK(archived_rows >= 0),
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(stock_id, model_name)
+);
+
 CREATE INDEX IF NOT EXISTS idx_pred_verify   ON predictions(stock_id, verified_at);
 
 CREATE INDEX IF NOT EXISTS idx_pred_unverify ON predictions(stock_id, direction_correct) WHERE direction_correct IS NULL;
@@ -421,7 +471,7 @@ CREATE INDEX IF NOT EXISTS idx_model_champion_pointers_updated
 
 CREATE TABLE IF NOT EXISTS active8_ensemble_artifacts_v1 (
   artifact_id TEXT PRIMARY KEY CHECK(length(trim(artifact_id)) > 0),
-  cohort_id TEXT NOT NULL UNIQUE CHECK(length(trim(cohort_id)) > 0),
+  cohort_id TEXT NOT NULL CHECK(length(trim(cohort_id)) > 0),
   training_run_id TEXT NOT NULL CHECK(length(trim(training_run_id)) > 0),
   knowledge_cutoff_date TEXT NOT NULL CHECK(length(knowledge_cutoff_date) = 10),
   schema_version TEXT NOT NULL CHECK(schema_version = 'active8-oof-ensemble-serving-artifact-v1'),
@@ -443,6 +493,10 @@ CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_state
 
 CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_run
   ON active8_ensemble_artifacts_v1(training_run_id, knowledge_cutoff_date DESC);
+
+-- 0072: a cohort may hold more than one R33 object (same-cohort recalibration).
+CREATE INDEX IF NOT EXISTS idx_active8_ensemble_artifacts_cohort
+  ON active8_ensemble_artifacts_v1(cohort_id, created_at);
 
 CREATE TABLE IF NOT EXISTS active8_ensemble_validation_attempts_v1 (
   attempt_id TEXT PRIMARY KEY CHECK(length(trim(attempt_id)) > 0),
@@ -869,12 +923,6 @@ CREATE TABLE IF NOT EXISTS strategy_decision_log (
 
 CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_date
   ON strategy_decision_log(date DESC, strategy_id, matched);
-
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_symbol
-  ON strategy_decision_log(symbol, date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_status
-  ON strategy_decision_log(strategy_status, matched, date DESC);
 
 CREATE TABLE IF NOT EXISTS selection_reference_snapshots_v1 (
   signal_date TEXT NOT NULL,
@@ -2008,6 +2056,10 @@ CREATE INDEX IF NOT EXISTS idx_pred_stock_generated
 
 CREATE INDEX IF NOT EXISTS idx_pred_model_verified_date
   ON predictions(model_name, verified_at, prediction_date);
+-- Snapshot export reads resolved predictions by generated_at (learning migration 0074).
+CREATE INDEX IF NOT EXISTS idx_pred_verified_generated
+  ON predictions(generated_at, direction_correct, verified_at, verification_label_known_date)
+  WHERE direction_correct IN (0, 1);
 
 CREATE INDEX IF NOT EXISTS idx_model_acc_period_model
   ON model_accuracy(period, model_name);
@@ -2046,8 +2098,6 @@ CREATE INDEX IF NOT EXISTS idx_s12_formal_ev_decisions_current
 
 CREATE INDEX IF NOT EXISTS idx_s12_formal_ev_decisions_symbol
   ON s12_formal_ev_decisions(symbol, observation_date DESC, created_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_evaluability ON strategy_decision_log(date DESC, strategy_id, evaluable, matched);
 
 -- Rows audit-json retention still has to process, one index per target predicate (learning migration 0069).
 CREATE INDEX IF NOT EXISTS idx_strategy_decision_log_audit_json_pending

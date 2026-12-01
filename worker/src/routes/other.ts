@@ -1,4 +1,4 @@
-import { buildDailyFunnelLayers, buildFinalSignalLayer } from '../lib/dailyFunnelSummary'
+import { buildDailyFunnelLayers, buildFinalSignalLayer, type StageReasonRow } from '../lib/dailyFunnelSummary'
 import { Hono } from 'hono'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -124,10 +124,27 @@ function annualizedVolPct(closes: number[]): number | null {
   const variance = returns.reduce((sum, value) => sum + Math.pow(value - mean, 2), 0) / Math.max(1, returns.length - 1)
   return Math.round(Math.sqrt(variance) * Math.sqrt(252) * 1000) / 10
 }
-async function buildMarketRiskFallback(reason: string) {
-  const [vixCloses, twiiCloses] = await Promise.all([
+// The level Paper buys/halts use (riskChain → P3), not the factor packet level; null only if it cannot be built.
+function loadRuntimeMarketRisk(env: Bindings) {
+  // One clock for the runtime's decision date and the display's awaiting check.
+  const computedAt = new Date().toISOString()
+  return getRiskConfig(env.KV)
+    .then(riskConfig => resolveCanonicalMarketRisk({
+      core: databaseForDataDomain(env, 'core'),
+      market: databaseForDataDomain(env, 'market'),
+    }, env.KV, riskConfig))
+    .then(context => runtimeMarketRiskDisplay(context, computedAt))
+    .catch((error) => {
+      console.warn('[market/risk] canonical runtime level failed', error)
+      return null
+    })
+}
+
+async function buildMarketRiskFallback(env: Bindings, reason: string) {
+  const [vixCloses, twiiCloses, runtimeRisk] = await Promise.all([
     fetchYahooCloses('^VIX', '5d'),
     fetchYahooCloses('^TWII', '3mo'),
+    loadRuntimeMarketRisk(env),
   ])
   const vix = vixCloses.length ? Math.round(vixCloses[vixCloses.length - 1] * 10) / 10 : null
   const twiiVol20 = annualizedVolPct(twiiCloses)
@@ -144,9 +161,15 @@ async function buildMarketRiskFallback(reason: string) {
     marginRatio: null,
     limitDownCount: null,
     limitDownPct: null,
-    riskScore: 50,
-    riskLevel: 'local_fallback',
-    riskSummary: `本機 market_risk 資料不可用，暫以 Yahoo VIX / TWII 20日波動率顯示。原因：${reason}`,
+    // No market_risk row: score and level are unknown, never a placeholder value.
+    riskScore: null,
+    riskLevel: null,
+    riskOwner: 'market_risk_unavailable',
+    riskStatus: 'unavailable',
+    riskUnavailableReason: reason,
+    runtimeRisk,
+    // The reason stays in riskUnavailableReason (admin-only); the public summary never carries a raw error.
+    riskSummary: '市場風險資料暫時讀不到，暫以 Yahoo VIX／加權指數 20 日波動率顯示。',
     calculatedAt: new Date().toISOString(),
     contextFactors: [],
     usMarketSignal: null,
@@ -189,8 +212,11 @@ async function buildMarketRiskFallback(reason: string) {
 
 import type { Bindings, Variables } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
-import { loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
-import { authMiddleware, adminMiddleware } from '../lib/auth'
+import { optionalLegacyDatabase } from '../lib/legacyDatabase'
+import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
+import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
+import { publicMarketRisk } from '../lib/marketRiskPublic'
+import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
 import { rateLimitMiddleware } from '../lib/rateLimit'
 import { withCache, TTL } from '../lib/cache'
 import { fetchAndStoreStockData } from './stocks'
@@ -206,17 +232,30 @@ import {
   resolveMlVoteSummary,
 } from '../lib/recommendationContext'
 import { getTradingConfig } from '../lib/tradingConfig'
+import {
+  CONFIDENCE_SORT_MODES,
+  confidenceForSymbol,
+  loadConfidenceContext,
+  parseConfidenceSort,
+  sortRecommendationsByConfidence,
+} from '../lib/recommendationConfidence'
 import { classifyBoard, resolveRecommendationGovernance } from '../lib/boardTradability'
 import { summarizeScreenerFunnelRows, summarizeStrategyPortfolioIntelligenceHealth } from '../lib/screenerFunnelEvidence'
-import { type FunnelArchiveChunkCache, isAuditPointerEvidence, restoreArchivedFunnelEvidence } from '../lib/screenerEvidenceResolver'
+import { resolveRecommendationFunnelRun } from '../lib/recommendationFunnelRun'
+import { FunnelArchiveReader, isAuditPointerEvidence, visitArchivedFunnelEvidence } from '../lib/screenerEvidenceResolver'
 import { loadFunnelStageStrategyRows } from '../lib/funnelStageStrategyRows'
 import { readMarketRegimeState } from '../lib/marketRegimeState'
 import { loadMarketRegimeFactorPacket } from '../lib/marketRegimeFactorPacket'
+import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
+import { getRiskConfig } from '../lib/riskConfig'
+import { runtimeMarketRiskDisplay } from '../lib/marketRiskDisplay'
+import { readDailyRecommendationPredictions, readPredictionTradeHistory } from '../lib/retentionPredictionsReader'
 import { buildMarketOptimisticOutlook } from '../lib/marketOutlook'
 import { loadRecommendationEvidenceLinks } from '../lib/recommendationEvidenceLinks'
 import { SCORE_V2_VERSION } from '../lib/scoreV2Taxonomy'
 import { getAdaptiveParamsForRegime } from '../lib/adaptiveConfig'
 import { fetchTaifexDayClose, fetchTaifexNightClose } from '../lib/twseApi'
+import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate } from '../lib/finlabSourceContract'
 
 // ════════════════════════════════════════════════════════════════════════════
 // MARKET routes
@@ -232,6 +271,9 @@ type MarketSeriesCandidate = {
 type MarketSeriesPoint = {
   date: string
   close: number
+  // Source-reported move; futures quote it against the prior settlement price, not the prior close.
+  reportedChange?: number | null
+  reportedChangePct?: number | null
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -288,20 +330,22 @@ function buildIndexSnapshot(
   points: MarketSeriesPoint[],
   source: string,
 ) {
-  const byDate = new Map<string, number>()
+  const byDate = new Map<string, MarketSeriesPoint>()
   for (const point of points) {
-    if (Number.isFinite(point.close)) byDate.set(point.date, point.close)
+    if (Number.isFinite(point.close)) byDate.set(point.date, point)
   }
-  const series = [...byDate.entries()]
-    .map(([date, close]) => ({ date, close }))
-    .filter((point) => Number.isFinite(point.close))
+  const series = [...byDate.values()]
     .sort((a, b) => a.date.localeCompare(b.date))
     .slice(-30)
-  const current = series.at(-1)?.close ?? null
-  const date = series.at(-1)?.date ?? null
+  const latest = series.at(-1)
+  const current = latest?.close ?? null
+  const date = latest?.date ?? null
   const prev = series.length >= 2 ? series.at(-2)?.close ?? null : null
-  const change = current != null && prev != null ? current - prev : null
-  const changePct = current != null && prev ? (change! / prev) * 100 : null
+  const reportedChange = numberOrNull(latest?.reportedChange)
+  const reportedChangePct = numberOrNull(latest?.reportedChangePct)
+  const hasReported = reportedChange != null && reportedChangePct != null
+  const change = hasReported ? reportedChange : current != null && prev != null ? current - prev : null
+  const changePct = hasReported ? reportedChangePct : current != null && prev ? (change! / prev) * 100 : null
 
   return {
     symbol,
@@ -374,10 +418,12 @@ async function loadFinlabSeries(
         ? await query.bind(...candidate.binds).all<any>()
         : await query.all<any>()
       const points = (result.results ?? [])
-        .map((row: any) => {
+        .map((row: any): MarketSeriesPoint | null => {
           const date = String(row.date ?? row.trading_date ?? row.data_date ?? '').slice(0, 10)
           const close = numberOrNull(row.close ?? row.value ?? row.current ?? row.price)
-          return date && close != null ? { date, close } : null
+          return date && close != null
+            ? { date, close, reportedChange: numberOrNull(row.change), reportedChangePct: numberOrNull(row.change_pct) }
+            : null
         })
         .filter((point): point is MarketSeriesPoint => Boolean(point))
 
@@ -1288,7 +1334,8 @@ function cycleSignalLabel(score: number | null): string {
 function businessCycleFromFactorPacket(factorPacket: any, fallbackDate: string) {
   const factors = Array.isArray(factorPacket?.factors) ? factorPacket.factors : []
   const businessFactor = factors.find((item: any) => (
-    String(item?.id ?? '').toLowerCase().includes('breadth')
+    String(item?.id ?? '').toLowerCase() === 'business_cycle'
+    || String(item?.id ?? '').toLowerCase().includes('breadth')
     || String(item?.label ?? '').includes('景氣對策')
     || String(item?.source ?? '').includes('tw_business_indicators')
   ))
@@ -1375,6 +1422,11 @@ function derivePutCallOpenInterestRatio(rows: CanonicalRegimeContextRow[]): Cano
 }
 
 const LARGE_TRADER_MIN_INDEX_OI = 50_000
+const LARGE_TRADER_INDEX_CATEGORY = new RegExp(
+  (finLabRegimeContextD1CategoryScope().tw_taifex_futures_large_trader ?? [])
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') || '(?!)',
+  'i',
+)
 
 function largeTraderCategoryPriority(category: string) {
   if (/所有契約|all contracts|total/i.test(category)) return 0
@@ -1401,7 +1453,7 @@ function selectLargeTraderScope(rows: CanonicalRegimeContextRow[], topN: 5 | 10)
 
   for (const date of dates) {
     const dateRows = rows.filter((row) => row.date === date)
-    const indexRows = dateRows.filter((row) => /臺股期貨|台股期貨|TX\+MTX|台指|臺指/i.test(row.category))
+    const indexRows = dateRows.filter((row) => LARGE_TRADER_INDEX_CATEGORY.test(row.category))
     const scopedRows = indexRows.length ? indexRows : dateRows
     const groups = new Map<string, CanonicalRegimeContextRow[]>()
     for (const row of scopedRows) {
@@ -1481,6 +1533,7 @@ function contextFactor(
 
 async function loadCanonicalRegimeContext(db: D1Database) {
   try {
+    const regimeScope = finLabRegimeContextScopePredicate()
     const { results } = await db.prepare(
       `SELECT date, dataset, field, category, value, text_value, source
        FROM canonical_regime_context_daily
@@ -1492,17 +1545,10 @@ async function loadCanonicalRegimeContext(db: D1Database) {
          'world_index',
          'margin_context'
        )
-       AND (
-         dataset NOT IN ('tw_taifex_futures_large_trader', 'tw_taifex_option_large_trader')
-         OR category LIKE '%臺股期貨%'
-         OR category LIKE '%台股期貨%'
-         OR category LIKE '%TX+MTX%'
-         OR category LIKE '%台指%'
-         OR category LIKE '%臺指%'
-       )
+       AND ${regimeScope.sql}
        ORDER BY date DESC
        LIMIT 720`
-    ).all<any>()
+    ).bind(...regimeScope.binds).all<any>()
     const rows: CanonicalRegimeContextRow[] = (results ?? [])
       .map((row: any) => ({
         date: String(row.date ?? '').slice(0, 10),
@@ -1880,8 +1926,17 @@ async function loadCanonicalRegimeRiskDetail(db: D1Database) {
   }
 }
 
+// Public homepage packets. A cold rebuild of indices calls TWSE/TAIFEX plus seven market-db
+// reads (2 s+ per Grok's IAD sample), so expired copies are served at once while one background
+// refresh runs; only a copy older than the stale window is rebuilt inline. Intraday freshness:
+// indices 60 s fresh / 10 min stale; the packet carries updatedAt for display.
+const MARKET_INDICES_FRESH_SECONDS = 60
+const MARKET_INDICES_STALE_SECONDS = 600
+const MARKET_NEWS_FRESH_SECONDS = TTL.NEWS
+const MARKET_NEWS_STALE_SECONDS = 3600
+
 market.get('/indices', async (c) => {
-  const data = await withCache(c.env.KV, 'market:indices:finlab-clean:v17-taifex-controller-live-night', async () => {
+  const cached = await readStaleWhileRevalidate(c.env.KV, workerReadCacheKey('market:indices:finlab-clean:v18-futures-settlement-change'), async () => {
     const [canonicalTwii, finlabTwoii, finlabTxfDay, finlabTxfNight, taifexDay, taifexNight, twseOfficialTwii] = await Promise.all([
       loadCanonicalTwiiSeries(databaseForDataDomain(c.env, 'market')),
       loadFinlabSeries(databaseForDataDomain(c.env, 'market'), 'TWOII', '櫃買指數', [
@@ -1903,7 +1958,7 @@ market.get('/indices', async (c) => {
       ]),
       loadFinlabSeries(databaseForDataDomain(c.env, 'market'), 'TXF', '台指期貨', [
         {
-          sql: "SELECT date, close FROM canonical_futures_daily WHERE symbol IN (?, ?) AND session = 'day' AND close > 1000 ORDER BY date DESC, contract_month ASC LIMIT 30",
+          sql: "SELECT date, close, change, change_pct FROM canonical_futures_daily WHERE symbol IN (?, ?) AND session = 'day' AND close > 1000 ORDER BY date DESC, contract_month ASC LIMIT 30",
           binds: ['TXF', 'TX'],
           source: 'FinLab canonical_futures_daily',
         },
@@ -1925,7 +1980,7 @@ market.get('/indices', async (c) => {
       ]),
       loadFinlabSeries(databaseForDataDomain(c.env, 'market'), 'TXF', '台指期貨夜盤', [
         {
-          sql: "SELECT date, close FROM canonical_futures_daily WHERE symbol IN (?, ?) AND session = 'night' AND close > 1000 ORDER BY date DESC, contract_month ASC LIMIT 30",
+          sql: "SELECT date, close, change, change_pct FROM canonical_futures_daily WHERE symbol IN (?, ?) AND session = 'night' AND close > 1000 ORDER BY date DESC, contract_month ASC LIMIT 30",
           binds: ['TXF', 'TX'],
           source: 'FinLab canonical_futures_daily night',
         },
@@ -1975,22 +2030,18 @@ market.get('/indices', async (c) => {
       twoii,
       txfDay,
       txfNight,
-      futuresSources: {
-        finlabDaily: ['futures_price', 'canonical_futures_daily.day', 'canonical_futures_daily.night', 'futures_institutional_investors_trading_summary', 'tw_taifex_futures_large_trader'],
-        liveDayFallback: taifexDay ? 'TAIFEX MIS fetchTaifexDayClose' : null,
-        liveNight: taifexNightSnapshot ? 'TAIFEX MIS fetchTaifexNightClose' : null,
-        canonicalNightFallback: hasMarketSeriesData(finlabTxfNight) ? 'FinLab canonical_futures_daily night' : null,
-        dahuApiConfigured: false,
-      },
       updatedAt: new Date().toISOString(),
     }
-  }, TTL.MARKET)
-  return c.json(data)
+  }, { freshSeconds: MARKET_INDICES_FRESH_SECONDS, staleSeconds: MARKET_INDICES_STALE_SECONDS, waitUntil: requestWaitUntil(c) })
+  c.header('Cache-Control', `public, max-age=30, stale-while-revalidate=${MARKET_INDICES_STALE_SECONDS}`)
+  c.header('X-SV-Cache', cached.revalidating ? `${cached.status}-stale` : cached.status)
+  c.header('X-SV-Cache-Age', String(cached.ageSeconds))
+  return c.json(cached.value)
 })
 
 market.get('/news', async (c) => {
   const limitPerSource = Math.min(parsePosInt(c.req.query('perSource'), 3), 6)
-  const data = await withCache(c.env.KV, `market:news:v6:rss-expanded:${limitPerSource}`, async () => {
+  const cached = await readStaleWhileRevalidate(c.env.KV, workerReadCacheKey(`market:news:v6:rss-expanded:${limitPerSource}`), async () => {
     const feeds = [
       { source: '經濟日報', url: 'https://money.udn.com/rssfeed/news/1001/5591' },
       { source: '經濟日報', url: 'https://money.udn.com/rssfeed/news/1001/5588' },
@@ -2061,9 +2112,11 @@ market.get('/news', async (c) => {
       })
 
     return balanced
-  }, 15 * 60)
-
-  return c.json(data)
+  }, { freshSeconds: MARKET_NEWS_FRESH_SECONDS, staleSeconds: MARKET_NEWS_STALE_SECONDS, waitUntil: requestWaitUntil(c) })
+  c.header('Cache-Control', `public, max-age=300, stale-while-revalidate=${MARKET_NEWS_STALE_SECONDS}`)
+  c.header('X-SV-Cache', cached.revalidating ? `${cached.status}-stale` : cached.status)
+  c.header('X-SV-Cache-Age', String(cached.ageSeconds))
+  return c.json(cached.value)
 })
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -2306,6 +2359,14 @@ news.get('/:stockId/keywords', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 export const ml = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
+// A session without an observed close is absent, not a bar: never send it to ml-service.
+export function observedClosePriceRows<T extends { close?: unknown }>(rows: T[]): T[] {
+  return rows.filter((row) => {
+    const close = Number(row.close)
+    return row.close != null && Number.isFinite(close) && close > 0
+  })
+}
+
 ml.use('/*', authMiddleware)
 
 // POST /api/ml/predict/:stockId
@@ -2331,7 +2392,7 @@ ml.post('/predict/:stockId', async (c) => {
   ])
 
   // ── Step 2：新股票自動初始化（資料不足 60 筆時）───────────────────────────
-  let priceRows = prices.results ?? []
+  let priceRows = observedClosePriceRows(prices.results ?? [])
   let indRows   = indicators.results ?? []
 
   if (priceRows.length < 60) {
@@ -2347,7 +2408,7 @@ ml.post('/predict/:stockId', async (c) => {
         databaseForDataDomain(c.env, 'market').prepare('SELECT date, close, high, low, open, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 500').bind(stockId).all<any>(),
         databaseForDataDomain(c.env, 'market').prepare('SELECT date, ma5, ma10, ma20, ma60, rsi14, macd_hist as macdHist, bb_upper, bb_lower, atr14, plus_di14 as plusDi14, minus_di14 as minusDi14, adx14, parabolic_sar as parabolicSar, cci20, volume_weighted_rsi14 as volumeWeightedRsi14, volume_momentum_divergence_13_27_10 as volumeMomentumDivergence132710 FROM technical_indicators WHERE stock_id=? ORDER BY date DESC LIMIT 500').bind(stockId).all<any>(),
       ])
-      priceRows = p2.results ?? []
+      priceRows = observedClosePriceRows(p2.results ?? [])
       indRows   = i2.results ?? []
     } catch (e) {
       console.error(`[ML predict] 自動初始化失敗 ${stock.symbol}:`, e)
@@ -2486,10 +2547,23 @@ ml.get('/predict/:stockId', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 
 // GET /api/market/risk — 取最新大盤風險（快取30分鐘）
+// Public: the market fields only (publicMarketRisk). The trading level, regime monitors and outlook are admin-only.
 market.get('/risk', async (c) => {
-  const cacheKey = 'market:risk:latest:v20-finlab-risk-detail-oi-delta'
+  c.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300')
+  return c.json(publicMarketRisk(await loadMarketRiskPacket(c)))
+})
+
+// GET /api/market/risk/runtime — the full packet, including runtimeRisk (the level Paper buys/halts use).
+market.get('/risk/runtime', authMiddleware, adminMiddleware, async (c) => {
+  c.header('Cache-Control', 'private, no-store')
+  return c.json(await loadMarketRiskPacket(c))
+})
+
+// KV holds the full packet (invalidated by marketRiskMaterialization on a new row); both routes read it.
+async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string, any>> {
+  const cacheKey = 'market:risk:latest:v21-runtime-level'
   const cached = await c.env.KV.get(cacheKey)
-  if (cached) return c.json(JSON.parse(cached))
+  if (cached) return JSON.parse(cached)
 
   // 從 D1 取最新一筆
   let row: any | null = null
@@ -2499,15 +2573,15 @@ market.get('/risk', async (c) => {
     ).first<any>()
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    const fallback = await buildMarketRiskFallback(message)
+    const fallback = await buildMarketRiskFallback(c.env, message)
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   if (!row) {
-    const fallback = await buildMarketRiskFallback('market_risk_empty')
+    const fallback = await buildMarketRiskFallback(c.env, 'market_risk_empty')
     await c.env.KV.put(cacheKey, JSON.stringify(fallback), { expirationTtl: 300 }).catch(() => {})
-    return c.json(fallback)
+    return fallback
   }
 
   const regimeState = await readMarketRegimeState(c.env.KV).catch(() => null)
@@ -2530,7 +2604,9 @@ market.get('/risk', async (c) => {
   const twiiBias = numberOrNull(row.twii_bias)
   const foreignNet5d = numberOrNull(row.foreign_net_5d)
   const marginRatio = numberOrNull(row.margin_ratio)
-  const limitDownPct = numberOrNull(row.limit_down_pct)
+  // market_risk.limit_down_pct is a fraction of the breadth sample; the factor shows percent.
+  const limitDownFraction = numberOrNull(row.limit_down_pct)
+  const limitDownPct = limitDownFraction == null ? null : limitDownFraction * 100
   const regimeSurface = regimeState?.regime_surface ?? {}
   const monitors = regimeState?.monitors ?? {}
   const transitionGuard = regimeState?.transition_guard ?? {}
@@ -2549,7 +2625,7 @@ market.get('/risk', async (c) => {
     databaseForDataDomain(c.env, 'market'),
     row.date,
   ).catch(() => null)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail] = await Promise.all([
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2557,6 +2633,7 @@ market.get('/risk', async (c) => {
     loadLatestUsMarketSignal(databaseForDataDomain(c.env, 'market')),
     loadGdeltGlobalEventContext(databaseForDataDomain(c.env, 'market')),
     loadMarketRiskDetailBreakdown(databaseForDataDomain(c.env, 'market')),
+    loadRuntimeMarketRisk(c.env),
   ])
   const creditTrading = creditTradingBase
   const businessCycle = regimeContext?.businessCycle ?? businessCycleFromFactorPacket(factorPacket, row.date)
@@ -2608,6 +2685,7 @@ market.get('/risk', async (c) => {
     riskLevel:              factorPacket?.level ?? row.risk_level,
     riskOwner:              factorPacket ? 'market_regime_factor_packets' : 'market_risk_fallback',
     riskStatus:             factorPacket ? 'ready' : 'degraded',
+    runtimeRisk,
     riskSummary:            packetSummary,
     calculatedAt:           row.calculated_at,
     breadthSnapshot:        canonicalOverview?.breadthSnapshot ?? null,
@@ -2665,9 +2743,12 @@ market.get('/risk', async (c) => {
     contextFactors,
   }
 
-  await c.env.KV.put(cacheKey, JSON.stringify(data), { expirationTtl: 1800 })
-  return c.json(data)
-})
+  // The runtime level flips at the TW date change, and a non-ready one when a late receipt lands: re-read sooner.
+  const untilTwMidnight = 86400 - Math.floor(((Date.now() + 8 * 3600_000) % 86400_000) / 1000)
+  const ttl = Math.max(60, Math.min(runtimeRisk?.status === 'ready' ? 1800 : 300, untilTwMidnight))
+  await c.env.KV.put(cacheKey, JSON.stringify(data), { expirationTtl: ttl })
+  return data
+}
 
 // GET /api/market/risk/history?days=30 — 歷史風險趨勢
 market.get('/risk/history', async (c) => {
@@ -2885,19 +2966,7 @@ ml.get('/trade-history/:stockId', async (c) => {
   const stockId = parseId(c.req.param('stockId'))
   if (!stockId) return c.json({ error: '無效 ID' }, 400)
   const limit   = parsePosInt(c.req.query('limit'), 50)
-  const { results } = await databaseForDataDomain(c.env, 'learning').prepare(`
-    SELECT generated_at, model_name, trade_signal,
-           predicted_direction, actual_direction, direction_correct,
-           entry_price, stop_loss, target1, target2,
-           trade_outcome, trade_pnl_pct, trade_pnl_r,
-           max_favorable_pct, max_adverse_pct,
-           actual_return_pct, market_risk_level, verified_at
-    FROM predictions
-    WHERE stock_id=? AND trade_pnl_pct IS NOT NULL
-    ORDER BY generated_at DESC
-    LIMIT ?
-  `).bind(stockId, limit).all<any>()
-  return c.json(results ?? [])
+  return c.json(await readPredictionTradeHistory(c.env, stockId, limit))
 })
 
 // ─── ML 準確率查詢 ────────────────────────────────────────────────────────────
@@ -2967,9 +3036,25 @@ notifications.post('/read-all', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 export const system = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
+// Ops freshness counters are not public: no page reaches this without a login (only /obs uses
+// it, as an admin), so unauthenticated callers get 401 instead of DB row counts. The packet is
+// shared across admins and cached for 2 minutes; /obs polls it every minute.
 system.get('/status', async (c) => {
-  const marketDb = databaseForDataDomain(c.env, 'market')
-  const coreDb = databaseForDataDomain(c.env, 'core')
+  const authError = await requireValidToken(c)
+  if (authError) return authError
+  const ttlSeconds = 120
+  const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('system:status:v1'), () => buildSystemStatusPacket(c.env), {
+    ttlSeconds,
+    bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
+    waitUntil: requestWaitUntil(c),
+  })
+  for (const [name, value] of Object.entries(workerReadCacheHeaders(cached, ttlSeconds))) c.header(name, value)
+  return c.json(cached.value)
+})
+
+async function buildSystemStatusPacket(env: Bindings) {
+  const marketDb = databaseForDataDomain(env, 'market')
+  const coreDb = databaseForDataDomain(env, 'core')
 
   // 查各資料表最新一筆的日期
   const [
@@ -2990,11 +3075,14 @@ system.get('/status', async (c) => {
     `).first<any>(),
     marketDb.prepare('SELECT MAX(date) as d FROM chip_data').first<any>(),
     marketDb.prepare('SELECT MAX(published_at) as d, COUNT(*) as cnt FROM news').first<any>(),
-    databaseForDataDomain(c.env, 'learning').prepare('SELECT MAX(generated_at) as d FROM predictions').first<any>(),
+    // MAX(generated_at) walked idx_pred_stock_generated end to end (~392K learning rows per call,
+    // 7.06M rows on 2026-11-25); prediction_date leads idx_pred_date_model_stock, so MAX is one seek.
+    databaseForDataDomain(env, 'learning').prepare('SELECT MAX(prediction_date) as d FROM predictions').first<any>(),
     coreDb.prepare('SELECT date, risk_level, risk_score, calculated_at FROM market_risk ORDER BY date DESC LIMIT 1').first<any>(),
     coreDb.prepare('SELECT COUNT(*) as cnt FROM stocks WHERE in_current_watchlist=1').first<any>(),
     marketDb.prepare('SELECT COUNT(*) as cnt FROM news').first<any>(),
-    c.env.DB.prepare("SELECT SUM(pgsize * ncell) as sz FROM dbstat").first<any>().catch(() => null),
+    // Size of the frozen legacy DB while it is still bound; null after retirement.
+    (optionalLegacyDatabase(env)?.prepare("SELECT SUM(pgsize * ncell) as sz FROM dbstat").first<any>() ?? Promise.resolve(null)).catch(() => null),
   ])
 
   // 判斷各資料是否為今日（台灣交易日）
@@ -3022,7 +3110,7 @@ system.get('/status', async (c) => {
   const allOk    = priceOk && chipOk
   const hasWarn  = !priceOk || !chipOk
 
-  return c.json({
+  return {
     overall: allOk ? 'ok' : hasWarn ? 'warning' : 'stale',
     updatedAt: new Date().toISOString(),
     data: {
@@ -3057,8 +3145,8 @@ system.get('/status', async (c) => {
       activeStocks: totalStocks?.cnt ?? 0,
       dbSizeBytes:  dbSize?.sz ?? null,
     },
-  })
-})
+  }
+}
 
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -3231,49 +3319,62 @@ function binaryCorr(left: Set<string>, right: Set<string>, universeSize: number)
   return ((both * neither) - (leftOnly * rightOnly)) / denom
 }
 
-async function buildDailyPipelineSummaries(
+export async function buildDailyPipelineSummaries(
   opsDb: Bindings['DB'],
   coreDb: Bindings['DB'],
   learningDb: Bindings['DB'],
   date: string,
   archiveEnv: Pick<Bindings, 'DB' | 'ARTIFACTS'> | null = null,
-  archiveChunks: FunnelArchiveChunkCache = new Map(),
+  archiveReader: FunnelArchiveReader | null = archiveEnv ? new FunnelArchiveReader(archiveEnv) : null,
 ): Promise<Record<string, any>> {
-  const latestRun = await opsDb.prepare(`
+  // Same run as the recommendation evidence (resolveRecommendationFunnelRun): the latest
+  // successful run. A rerun still writing (status='error') or failed is reported only as
+  // latest_attempt, never mixed into the summary counts.
+  const [latestRun, latestAttempt] = await Promise.all([
+    opsDb.prepare(`
     SELECT run_id, date, status, universe_count, candidate_count, final_count, emerging_count, metadata, created_at
+      FROM screener_funnel_runs
+     WHERE date = ?
+       AND status = 'success'
+     ORDER BY created_at DESC
+     LIMIT 1
+  `).bind(date).first<any>(),
+    opsDb.prepare(`
+    SELECT run_id, status, created_at
       FROM screener_funnel_runs
      WHERE date = ?
      ORDER BY created_at DESC
      LIMIT 1
-  `).bind(date).first<any>()
+  `).bind(date).first<any>(),
+  ])
+  // Equal to the summary run normally; a newer run_id here is a rerun still writing or failed.
+  const latestFunnelAttempt = latestAttempt?.run_id
+    ? { run_id: latestAttempt.run_id, status: latestAttempt.status, created_at: latestAttempt.created_at }
+    : null
   if (!latestRun?.run_id) {
     return {
       funnel_summary: null,
       strategy_summary: null,
+      latest_funnel_attempt: latestFunnelAttempt,
     }
   }
 
-  const { results: stageRows } = await opsDb.prepare(`
-    SELECT stage,
-           COUNT(DISTINCT symbol) AS total_count,
-           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
-           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
-           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
-           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
-      FROM screener_funnel_items
-     WHERE run_id = ?
-     GROUP BY stage
-  `).bind(latestRun.run_id).all<any>()
-  const seedSymbols = await opsDb.prepare(`
+  // Every read below depends only on latestRun: one parallel fan-out instead of ~9 sequential
+  // D1 round trips. Only signalCounts must wait, for the seed list from ops-db (cross-DB IN).
+  const runId = latestRun.run_id
+  const seedSignalCounts = async () => {
+    // GROUP BY +symbol keeps the (run_id, stage, decision) index; DISTINCT ... ORDER BY symbol made the
+    // planner walk the run's whole (run_id, symbol, ...) index instead (5.6k vs 1.2k rows, 2026-11-27 run).
+    const seedSymbols = await opsDb.prepare(`
     SELECT json_group_array(symbol) AS symbols FROM (
-      SELECT DISTINCT symbol FROM screener_funnel_items
+      SELECT symbol FROM screener_funnel_items
        WHERE run_id=? AND stage='l1_candidate_seed_after_overlay' AND decision='selected'
-       ORDER BY symbol
+       GROUP BY +symbol
     )
-  `).bind(latestRun.run_id).first<any>()
-  // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
-  // Scope by date and exact seed membership, and do not claim immutable run lineage.
-  const signalCounts = await coreDb.prepare(`
+  `).bind(runId).first<any>()
+    // Recommendations are a mutable daily snapshot; created_at is not a run watermark.
+    // Scope by date and exact seed membership, and do not claim immutable run lineage.
+    return coreDb.prepare(`
     SELECT COUNT(DISTINCT symbol) AS recommendation_count,
            COUNT(DISTINCT CASE WHEN signal IN ('BUY','STRONG_BUY') THEN symbol END) AS buy_signal_count,
            COUNT(DISTINCT CASE WHEN signal='HOLD' THEN symbol END) AS hold_count,
@@ -3283,14 +3384,21 @@ async function buildDailyPipelineSummaries(
      WHERE date=?
        AND symbol IN (SELECT value FROM json_each(?))
   `).bind(date, seedSymbols?.symbols ?? '[]').first<any>().catch(() => null)
-  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
-  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
-  const holdCount = finiteNumber(signalCounts?.hold_count)
-  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts)
-
+  }
+  // A failed matrix read must not pass for "no canonical matrix": record which read failed so the
+  // summary says read_failed (and the log names the error) instead of silently falling back.
+  const matrixReadErrors: string[] = []
+  const noteMatrixReadError = (read: string, error: unknown): null => {
+    const message = error instanceof Error ? error.message : String(error)
+    matrixReadErrors.push(`${read}: ${message.slice(0, 200)}`)
+    console.warn(`[daily-pipeline-summary] ${read} read failed:`, message)
+    return null
+  }
+  // Learning-db reads start here (in flight together with the ops/core reads below). Named so the
+  // matrix/labeler contract tests can extract the exact SQL.
   // Cells carry their run header's signal_date; keying on it uses the matrix
   // key prefix instead of scanning the whole matrix. rowid keeps the former order.
-  const { results: rawMatrixRows } = await learningDb.prepare(`
+  const rawMatrixRowsRead = learningDb.prepare(`
     SELECT symbol, strategy_id
       FROM strategy_label_matrix_v4
      WHERE signal_date = (SELECT signal_date FROM strategy_label_matrix_runs_v4 WHERE producer_run_id = ?)
@@ -3306,11 +3414,11 @@ async function buildDailyPipelineSummaries(
        )
      ORDER BY strategy_label_matrix_v4.rowid
   `).bind(
-    latestRun.run_id,
-    latestRun.run_id,
+    runId,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).all<any>().catch(() => ({ results: [] as any[] }))
-  const referenceCount = await learningDb.prepare(`
+  ).all<any>().catch((error: unknown) => { noteMatrixReadError('raw_matrix_rows', error); return null })
+  const referenceCountRead = learningDb.prepare(`
     SELECT COUNT(*) AS candidate_count
       FROM selection_reference_snapshots_v1
      WHERE producer_run_id = ?
@@ -3323,25 +3431,72 @@ async function buildDailyPipelineSummaries(
             AND mr.labeler_version=selection_reference_snapshots_v1.strategy_labeler_version
        )
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
-  const matrixRun = await learningDb.prepare(`
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('reference_count', error))
+  const matrixRunRead = learningDb.prepare(`
     SELECT status, reference_candidate_count, expected_cell_count, persisted_cell_count
       FROM strategy_label_matrix_runs_v4
      WHERE producer_run_id=?
        AND status='ready'
        AND labeler_version IN (${STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')})
   `).bind(
-    latestRun.run_id,
+    runId,
     ...STRATEGY_FORMAL_LABELER_VERSIONS,
-  ).first<any>().catch(() => null)
-  // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
-  // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
-  const [routerStage, finalStage] = await Promise.all([
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveChunks),
-    loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveChunks),
+  ).first<any>().catch((error: unknown) => noteMatrixReadError('matrix_run', error))
+  const [
+    { results: stageRows },
+    signalCounts,
+    reasonRows,
+    rawMatrixRead,
+    referenceCount,
+    matrixRun,
+    [routerStage, finalStage],
+    registryActiveRows,
+  ] = await Promise.all([
+    opsDb.prepare(`
+    SELECT stage,
+           COUNT(DISTINCT symbol) AS total_count,
+           COUNT(DISTINCT CASE WHEN decision = 'pass' THEN symbol END) AS pass_count,
+           COUNT(DISTINCT CASE WHEN decision = 'selected' THEN symbol END) AS selected_count,
+           COUNT(DISTINCT CASE WHEN decision = 'observe' THEN symbol END) AS observe_count,
+           COUNT(DISTINCT CASE WHEN decision = 'drop' THEN symbol END) AS drop_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+     GROUP BY stage
+  `).bind(runId).all<any>(),
+    seedSignalCounts(),
+    // Elimination reasons of the formal ML gate (non-pass rows only); L0 reasons come from the run's
+    // conservation receipt, L1/signals from counters already read.
+    opsDb.prepare(`
+    SELECT stage, decision, reason_code, COUNT(DISTINCT symbol) AS symbol_count
+      FROM screener_funnel_items
+     WHERE run_id = ?
+       AND stage = 'layer3_formal_ml_gate'
+       AND decision != 'pass'
+     GROUP BY stage, decision, reason_code
+  `).bind(runId).all<StageReasonRow>().then((res) => res.results ?? [], () => [] as StageReasonRow[]),
+    rawMatrixRowsRead,
+    referenceCountRead,
+    matrixRunRead,
+    // Archived (pointer) evidence of older dates is read back from R2 for display; rows it
+    // cannot read back are reported in strategy_summary.archived_unresolved, not hidden.
+    Promise.all([
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'l1_candidate_seed_after_overlay', archiveReader),
+      loadFunnelStageStrategyRows(opsDb, archiveEnv, latestRun.run_id, 'final_selection', archiveReader),
+    ]),
+    // name rides on the same active-registry read (display label for the flow-tracking table).
+    learningDb.prepare(`
+    SELECT strategy_id, name
+      FROM strategy_spec_registry
+     WHERE status = 'active'
+     ORDER BY strategy_id, updated_at DESC
+  `).all<any>().catch(() => ({ results: [] as any[] })),
   ])
+  const recommendationCount = finiteNumber(signalCounts?.recommendation_count)
+  const buySignalCount = finiteNumber(signalCounts?.buy_signal_count)
+  const holdCount = finiteNumber(signalCounts?.hold_count)
+  const layers = buildDailyFunnelLayers(latestRun, stageRows ?? [], signalCounts, reasonRows)
   const routerRows = routerStage.rows
   const finalRows = finalStage.rows
   const archivedUnresolved = {
@@ -3360,8 +3515,9 @@ async function buildDailyPipelineSummaries(
     }
     return out
   }
+  const rawMatrixRows = rawMatrixRead?.results ?? []
   const rawStrategySymbols = new Map<string, Set<string>>()
-  for (const row of rawMatrixRows ?? []) {
+  for (const row of rawMatrixRows) {
     const symbol = String(row.symbol ?? '').trim()
     const strategyId = String(row.strategy_id ?? '').trim()
     if (!symbol || !strategyId) continue
@@ -3371,24 +3527,30 @@ async function buildDailyPipelineSummaries(
   }
   const routerStrategySymbols = setsFromStrategyRows(routerRows ?? [])
   const finalStrategySymbols = setsFromStrategyRows(finalRows ?? [])
-  const hasCanonicalRawMatrix = matrixRun?.status === 'ready'
+  const hasCanonicalRawMatrix = rawMatrixRead != null
+    && matrixRun?.status === 'ready'
     && Number(matrixRun.reference_candidate_count ?? -1) === Number(referenceCount?.candidate_count ?? -2)
     && Number(matrixRun.expected_cell_count ?? -1) === Number(matrixRun.persisted_cell_count ?? -2)
   const strategySymbols = hasCanonicalRawMatrix ? rawStrategySymbols : routerStrategySymbols
   const candidateCount = hasCanonicalRawMatrix
     ? Number(referenceCount?.candidate_count ?? 0)
     : new Set((routerRows ?? []).map((row: any) => String(row.symbol ?? '').trim()).filter(Boolean)).size
-  const registryActiveRows = await learningDb.prepare(`
-    SELECT strategy_id
-      FROM strategy_spec_registry
-     WHERE status = 'active'
-     ORDER BY strategy_id
-  `).all<any>().catch(() => ({ results: [] as any[] }))
   const registryActiveIds = new Set(
     (registryActiveRows.results ?? [])
       .map((row: any) => String(row.strategy_id ?? '').trim())
       .filter(Boolean),
   )
+  const strategyDisplayNames = new Map<string, string>()
+  for (const spec of DEFAULT_STRATEGY_SPECS) if (spec.name) strategyDisplayNames.set(spec.id, spec.name)
+  // Registry rows win over the built-in defaults; the newest active version of an id comes first.
+  const registryNamed = new Set<string>()
+  for (const row of registryActiveRows.results ?? []) {
+    const id = String(row.strategy_id ?? '').trim()
+    const name = String(row.name ?? '').trim()
+    if (!id || !name || registryNamed.has(id)) continue
+    registryNamed.add(id)
+    strategyDisplayNames.set(id, name)
+  }
   const defaultActiveIds = DEFAULT_STRATEGY_SPECS
     .filter((spec) => spec.status === 'active')
     .map((spec) => spec.id)
@@ -3405,6 +3567,7 @@ async function buildDailyPipelineSummaries(
       const symbols = strategySymbols.get(strategy_id) ?? new Set<string>()
       return {
       strategy_id,
+      display_name: strategyDisplayNames.get(strategy_id) ?? null,
       selected_count: symbols.size,
       symbols: [...symbols].sort(),
       status: activeStrategyIds.has(strategy_id) ? 'active' : 'observed',
@@ -3459,13 +3622,15 @@ async function buildDailyPipelineSummaries(
       emerging_count: finiteNumber(latestRun.emerging_count),
       layers,
       stage_counts: stageRows ?? [],
+      latest_attempt: latestFunnelAttempt,
     },
     strategy_summary: {
       schema_version: 'daily_active_strategy_summary_v2',
       source_of_truth: hasCanonicalRawMatrix
         ? 'strategy_label_matrix_v4 + selection_reference_snapshots_v1'
         : 'legacy_fallback:screener_funnel_items.l1_candidate_seed_after_overlay',
-      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : 'legacy_fallback',
+      raw_matrix_status: hasCanonicalRawMatrix ? 'canonical_v4' : matrixReadErrors.length ? 'read_failed' : 'legacy_fallback',
+      raw_matrix_read_errors: matrixReadErrors,
       raw_matrix_coverage: matrixRun ? {
         status: matrixRun.status,
         reference_candidates: Number(matrixRun.reference_candidate_count ?? 0),
@@ -3528,6 +3693,7 @@ function compactDailyPipelineStrategySummary(summary: Record<string, any> | null
   const strategies = rawStrategies
     .map((row: Record<string, any>) => ({
       strategy_id: row.strategy_id,
+      display_name: row.display_name ?? null,
       selected_count: row.selected_count,
       status: row.status,
       source: row.source,
@@ -3558,6 +3724,7 @@ function compactDailyPipelineStrategySummary(summary: Record<string, any> | null
     source_of_truth: summary.source_of_truth,
     raw_matrix_status: summary.raw_matrix_status,
     raw_matrix_coverage: summary.raw_matrix_coverage,
+    raw_matrix_read_errors: summary.raw_matrix_read_errors ?? [],
     run_id: summary.run_id,
     candidate_count: summary.candidate_count,
     active_strategy_count: summary.active_strategy_count,
@@ -3658,6 +3825,7 @@ async function buildDailyPipelineViewPayload(
       ...counts, sell_count: null, other_count: null,
     })],
     stage_counts: [],
+    latest_attempt: pipelineSummaries.latest_funnel_attempt ?? null,
   }
   const funnelSummary = pipelineSummaries.funnel_summary
     ? pipelineSummaries.funnel_summary
@@ -3819,11 +3987,15 @@ function mergeEmergingBrokerWatchPoints(points: unknown, evidence: Record<string
   return Array.from(new Set(filtered))
 }
 
-// GET /api/recommendations/daily?date=YYYY-MM-DD
+// The full view of one day exceeds the Worker's 128 MB, so it is served only when asked for by name.
+export function resolveDailyRecommendationView(requestedView: string | undefined): 'card' | 'full' | 'pipeline' {
+  return requestedView === 'full' || requestedView === 'pipeline' ? requestedView : 'card'
+}
+
+// GET /api/recommendations/daily?date=YYYY-MM-DD[&view=card|full|pipeline]（預設 card）
 // 不帶 date → 先查今天，沒資料則查上一個交易日（D1 最新有推薦的日期）
 recommendations.get('/daily', async (c) => {
-  const requestedView = c.req.query('view')
-  const view = requestedView === 'card' || requestedView === 'pipeline' ? requestedView : 'full'
+  const view = resolveDailyRecommendationView(c.req.query('view'))
   let date = c.req.query('date')
   const requestedDate = date
   let resolvedFrom: 'requested' | 'today' | 'fallback_prev' = date ? 'requested' : 'today'
@@ -3939,8 +4111,8 @@ recommendations.get('/daily', async (c) => {
   const screenerFunnelBySymbol = new Map<string, any>()
   // Per symbol: funnel rows whose archived evidence could not be read back (still pointers).
   const screenerFunnelArchivedUnresolved = new Map<string, number>()
-  // Request-scoped: symbol chunks and both pipeline stages share verified R2 chunks.
-  const archiveChunks: FunnelArchiveChunkCache = new Map()
+  // Request-scoped: one read per R2 chunk for all symbol slices and both pipeline stages.
+  const archiveReader = new FunnelArchiveReader(c.env)
   const resultSymbols = [...new Set((results ?? [])
     .map((r: any) => String(r.symbol ?? '').trim())
     .filter(Boolean))]
@@ -4039,21 +4211,26 @@ recommendations.get('/daily', async (c) => {
       }
     }
   }
-  if (resultSymbols.length > 0 && view !== 'card') {
+  // Evidence comes from the canonical successful screener run that produced these
+  // recommendations, never from a later rerun that is still writing or failed.
+  const recommendationFunnelRun = resultSymbols.length > 0 && view !== 'card'
+    ? await resolveRecommendationFunnelRun(databaseForDataDomain(c.env, 'ops'), date).catch((e) => {
+        console.warn('[recommendations/daily] canonical screener run unavailable:', e)
+        return null
+      })
+    : null
+  if (recommendationFunnelRun && !recommendationFunnelRun.is_canonical_head) {
+    console.warn(`[recommendations/daily] producer screener run ${recommendationFunnelRun.run_id} is not the canonical head for ${date}`)
+  }
+  if (recommendationFunnelRun) {
+    const archivedFunnelRows: any[] = []
     for (const resultSymbolChunk of d1SafeInChunks(resultSymbols)) {
       try {
         const placeholders = resultSymbolChunk.map(() => '?').join(',')
       const { results: funnelRows } = await databaseForDataDomain(c.env, 'ops').prepare(`
-        WITH latest_screener_run AS (
-          SELECT run_id
-            FROM screener_funnel_runs
-           WHERE date = ?
-           ORDER BY created_at DESC
-           LIMIT 1
-        )
         SELECT id, run_id, symbol, stage, decision, reason_code, score_before, score_after, rank, evidence
           FROM screener_funnel_items
-         WHERE run_id = (SELECT run_id FROM latest_screener_run)
+         WHERE run_id = ?
            AND symbol IN (${placeholders})
            AND stage IN (
              'universe',
@@ -4072,22 +4249,38 @@ recommendations.get('/daily', async (c) => {
              'final_selection'
            )
          ORDER BY symbol ASC, created_at ASC
-      `).bind(date, ...resultSymbolChunk).all<any>()
-      // Dates past audit-json retention keep pointers in D1; show the verified R2 originals.
-      const traceRows = await restoreArchivedFunnelEvidence(c.env, funnelRows ?? [], { chunks: archiveChunks }).catch((e) => {
-        console.warn('[recommendations/daily] archived screener funnel evidence unavailable:', e)
-        for (const row of funnelRows ?? []) {
-          if (!isAuditPointerEvidence(row.evidence)) continue
-          const symbol = String(row.symbol ?? '').trim()
-          screenerFunnelArchivedUnresolved.set(symbol, (screenerFunnelArchivedUnresolved.get(symbol) ?? 0) + 1)
-        }
-        return funnelRows ?? []
-      })
-      for (const [symbol, summary] of summarizeScreenerFunnelRows(traceRows)) {
+      `).bind(recommendationFunnelRun.run_id, ...resultSymbolChunk).all<any>()
+      // Dates past audit-json retention keep pointers in D1: those slices are restored together
+      // below, so each R2 chunk is read once for all slices instead of once per slice.
+      if ((funnelRows ?? []).some((row: any) => isAuditPointerEvidence(row.evidence))) {
+        archivedFunnelRows.push(...(funnelRows ?? []))
+        continue
+      }
+      for (const [symbol, summary] of summarizeScreenerFunnelRows(funnelRows ?? [])) {
         screenerFunnelBySymbol.set(symbol, summary)
       }
       } catch (e) {
         console.warn('[recommendations/daily] screener funnel evidence unavailable:', e)
+      }
+    }
+    if (archivedFunnelRows.length) {
+      // Verified R2 originals, one chunk at a time; only the parsed evidence of these rows is kept.
+      let traceRows: any[] = archivedFunnelRows.slice()
+      try {
+        await visitArchivedFunnelEvidence(c.env, archivedFunnelRows, (index, row, _text, evidence) => {
+          traceRows[index] = { ...row, evidence }
+        }, { reader: archiveReader })
+      } catch (e) {
+        console.warn('[recommendations/daily] archived screener funnel evidence unavailable:', e)
+        traceRows = archivedFunnelRows
+        for (const row of archivedFunnelRows) {
+          if (!isAuditPointerEvidence(row.evidence)) continue
+          const symbol = String(row.symbol ?? '').trim()
+          screenerFunnelArchivedUnresolved.set(symbol, (screenerFunnelArchivedUnresolved.get(symbol) ?? 0) + 1)
+        }
+      }
+      for (const [symbol, summary] of summarizeScreenerFunnelRows(traceRows)) {
+        screenerFunnelBySymbol.set(symbol, summary)
       }
     }
   }
@@ -4098,26 +4291,7 @@ recommendations.get('/daily', async (c) => {
   if (stockIds.length > 0 && view !== 'card') {
     const learningDb = databaseForDataDomain(c.env, 'learning')
     for (const stockIdChunk of d1SafeInChunks(stockIds)) {
-      const placeholders = stockIdChunk.map(() => '?').join(',')
-      const [ensembleRows, perModelRows] = await Promise.all([
-      learningDb.prepare(`
-        SELECT stock_id, forecast_data
-          FROM predictions
-         WHERE stock_id IN (${placeholders})
-           AND model_name = 'ensemble'
-           AND prediction_date = ?
-         ORDER BY stock_id, generated_at DESC, id DESC
-      `).bind(...stockIdChunk, date).all<any>().catch(() => ({ results: [] as any[] })),
-      learningDb.prepare(`
-        SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
-          FROM predictions
-         WHERE stock_id IN (${placeholders})
-           AND model_name != 'ensemble'
-           AND model_name NOT LIKE '%::challenger'
-           AND prediction_date = ?
-         ORDER BY stock_id, model_name
-      `).bind(...stockIdChunk, date).all<any>().catch(() => ({ results: [] as any[] })),
-    ])
+      const { ensembleRows, perModelRows } = await readDailyRecommendationPredictions(c.env, learningDb, date, stockIdChunk)
       for (const row of ensembleRows.results ?? []) {
       if (!ensembleByStock.has(Number(row.stock_id))) ensembleByStock.set(Number(row.stock_id), row)
     }
@@ -4197,6 +4371,7 @@ recommendations.get('/daily', async (c) => {
       medianDailyTradedValueTwd: layer0UniverseFeatures?.median_daily_traded_value_twd,
       minMedianDailyTradedValueTwd: layer0UniverseFeatures?.min_median_daily_traded_value_twd,
       liquidityCapacityPassed: layer0UniverseFeatures?.liquidity_capacity_passed,
+      universePassed: layer0UniverseFeatures?.universe_passed,
       maturityImpact: layer0UniverseFeatures?.maturity_impact,
     })
     const screenerFunnelEvidence = screenerFunnelEvidenceBase
@@ -4234,6 +4409,25 @@ recommendations.get('/daily', async (c) => {
       watch_points: watchPoints,
     }
   })
+  // Display-only confidence (percentile + roster agreement, calibrated win rate) and card order;
+  // `rank` stays the legacy screener rank and is only the last tie-break.
+  const confidenceSort = parseConfidenceSort(c.req.query('sort'))
+  const confidenceContext = await loadConfidenceContext(c.env, String(date), recs)
+  for (const rec of recs) rec.r33_confidence = confidenceForSymbol(confidenceContext, String(rec.symbol ?? '').trim())
+  const orderedRecs = sortRecommendationsByConfidence(recs, confidenceSort)
+  recs.splice(0, recs.length, ...orderedRecs)
+  const confidenceSummary = {
+    sort: confidenceSort,
+    sort_options: [...CONFIDENCE_SORT_MODES],
+    plan_id: confidenceContext.header?.plan_id ?? null,
+    signal_date: confidenceContext.header?.signal_date ?? null,
+    pool_size: confidenceContext.sortedScores.length,
+    unavailable_reason: confidenceContext.unavailableReason,
+    win_rate_status: confidenceContext.winRateReason ? 'unavailable' : 'available',
+    win_rate_reason: confidenceContext.winRateReason,
+    win_rate_table_sha256: confidenceContext.table?.table_sha256 ?? null,
+    win_rate_cohort_id: confidenceContext.table?.identity?.cohort_id ?? null,
+  }
   const evidenceLinksBySymbol = view === 'card'
     ? new Map<string, any[]>()
     : await loadRecommendationEvidenceLinks(
@@ -4269,7 +4463,7 @@ recommendations.get('/daily', async (c) => {
       databaseForDataDomain(c.env, 'learning'),
       String(date),
       c.env,
-      archiveChunks,
+      archiveReader,
     )
     } catch (e) {
       console.warn('[recommendations/daily] daily pipeline summaries unavailable:', e)
@@ -4293,7 +4487,9 @@ recommendations.get('/daily', async (c) => {
       research_only: { count: researchOnlyRecs.length },
     },
     strategy_portfolio_intelligence_health: strategyPortfolioIntelligenceHealth,
+    confidence: confidenceSummary,
     funnel_summary: pipelineSummaries.funnel_summary,
+    latest_funnel_attempt: pipelineSummaries.latest_funnel_attempt ?? null,
     strategy_summary: pipelineSummaries.strategy_summary,
     generated_at: recs[0]?.created_at ?? null,
   })
@@ -4399,16 +4595,29 @@ recommendations.get('/factor-flow-map', async (c) => {
     .map((symbol) => symbol.trim())
     .filter(Boolean)
   try {
-    const payload = await loadPitFactorFlowMap(c.env, {
+    const query = {
       requestedDate,
       days: Math.min(parsePosInt(c.req.query('days'), 10), 60),
       symbols,
       includeMovers: Math.max(0, Math.min(Number(c.req.query('include_movers') ?? 0) || 0, 12)),
       layer: requestedLayer as 'industry_theme' | 'subindustry',
-      parentLayer: parentLayer === 'industry_theme' ? 'industry_theme' : undefined,
+      parentLayer: parentLayer === 'industry_theme' ? 'industry_theme' as const : undefined,
       parent: parent || undefined,
+    }
+    // Diagnostic-only chart over completed screener runs; the inputs change at most once per
+    // evening chain, so a 10-minute shared copy is fresh enough and avoids re-reading ops/market.
+    const ttlSeconds = 600
+    const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('recommendations:factor-flow-map:v1', {
+      // Request order matters: the loader keeps the first PIT_FACTOR_MAX_SYMBOLS distinct symbols.
+      date: query.requestedDate, days: query.days, symbols: [...new Set(query.symbols)].slice(0, PIT_FACTOR_MAX_SYMBOLS).join(','),
+      movers: query.includeMovers, layer: query.layer, parent: query.parent,
+    }), () => loadPitFactorFlowMap(c.env, query), {
+      ttlSeconds,
+      bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
+      waitUntil: requestWaitUntil(c),
     })
-    return c.json(payload)
+    for (const [name, value] of Object.entries(workerReadCacheHeaders(cached, ttlSeconds))) c.header(name, value)
+    return c.json(cached.value)
   } catch (error) {
     console.warn('[recommendations/factor-flow-map] unavailable:', error)
     return c.json({

@@ -1,3 +1,4 @@
+import { jobErrorText, jobSummaryText } from '@/lib/humanLabels'
 import { eveningClosureDisplay } from './eveningClosureDisplay'
 import { postcloseDispatchLabel, withPostcloseDispatchWait } from './postcloseDispatchWait'
 import { isMissedWatchdog } from './missedWatchdog'
@@ -46,6 +47,7 @@ import { dailyPhaseForStage, PREMARKET_READINESS_IDS } from './dailyReadinessPha
 import { FINLAB_STAGE_CARDS, expandFinlabStages, finlabStageCards } from '@/lib/finlabStageCards'
 import { PIPELINE_STAGE_CARDS, expandPipelineStages, pipelineStageCards, pipelineRunSummary } from '@/lib/pipelineStageCards'
 import './ExecutionChainPanel.css'
+import { clipErrorText } from '@/lib/errorPreview'
 
 type VisualStatus = 'completed' | 'noop' | 'running' | 'waiting' | 'blocked' | 'out_of_window' | 'not_started' | 'skipped' | 'stale' | 'attention'
 
@@ -129,7 +131,6 @@ const STAGES: Record<string, StageDefinition> = {
   'd1-evidence-scrub': { id: 'd1-evidence-scrub', label: 'D1 scrub', icon: Wrench, optional: true },
   'r2-retention-sweep': { id: 'r2-retention-sweep', label: 'R2 retention', icon: Archive, optional: true },
   'orphan-reachability-gc': { id: 'orphan-reachability-gc', label: 'Reachability GC', icon: Wrench, optional: true },
-  'cleanup-dlq-replay': { id: 'cleanup-dlq-replay', label: 'DLQ replay', icon: RefreshCw, optional: true },
   'storage-health-check': { id: 'storage-health-check', label: 'Storage health', icon: ShieldCheck },
   'weekly-backtest': { id: 'weekly-backtest', label: 'Validation / MC', icon: BarChart3 },
   'alpha-quality': { id: 'alpha-quality', label: 'Alpha quality', icon: Activity },
@@ -482,10 +483,10 @@ function formatUpdatedAt(value: number): string {
 function statusSummary(job?: SchedulerJob): string {
   if (!job) return '正式 API 尚未回傳此 job。'
   if (isAllocatorSafeAbstention(job)) {
-    return `No validated Fusion owner; BUY/allocation remains fail-closed. ${job?.summary ?? ''}`.trim()
+    return `No validated Fusion owner; BUY/allocation remains fail-closed. ${jobSummaryText(job)}`.trim()
   }
-  if (job.lastError) return job.lastError
-  if (job.summary) return job.summary
+  if (job.lastError) return jobErrorText(job)
+  if (job.summary) return jobSummaryText(job)
   if (job.lastStatus === 'running') return '已收到 start/trigger evidence，等待 final callback。'
   if (job.lastStatus === 'waiting') return '等待 upstream callback 或 readiness gate。'
   if (job.lastStatus === 'success') return 'Final callback 已完成並寫入 scheduler log。'
@@ -499,11 +500,11 @@ function JobStatusSummary({ job, fallback }: { job?: SchedulerJob; fallback?: st
   if (isAllocatorSafeAbstention(job)) return <p className="obs-chain__summary">{summary}</p>
 
   return (
-    <details className="obs-chain__error-disclosure">
-      <summary><strong>Error log</strong><span aria-hidden="true" /></summary>
-      <p className="obs-chain__error-preview">{summary}</p>
-      <p className="obs-chain__error-full">{summary}</p>
-    </details>
+    // 長錯誤：600 字內全文換行顯示（手機可讀）；超過才截斷並註明全文字數，全文在 title。不收合、不開內捲軸。
+    <div className="obs-chain__error-log" role="group" aria-label="Error log">
+      <strong>Error log</strong>
+      <p className="obs-chain__error-preview" title={summary}>{clipErrorText(summary).text}</p>
+    </div>
   )
 }
 
@@ -560,6 +561,7 @@ export default function ExecutionChainPanel({
         ...job,
         lastStatus: 'waiting',
         summary: `Waiting for ${definition.dependsOn} terminal callback`,
+        summaryZh: undefined,
         statusScope: upstream.statusScope,
         statusRunDate: upstream.statusRunDate,
         displayNote: 'Callback-owned downstream stage has not started because its upstream owner is not complete.',
@@ -798,10 +800,10 @@ export default function ExecutionChainPanel({
         </section>
 
       {scope.id !== 'daily_readiness' && scope.branches && scope.branches.length > 0 && (
-        <details className="obs-chain__branch-disclosure" open>
-        <summary>獨立排程 · {(scope.branches ?? []).flatMap(branch=>branch.columns.flat()).length} 項
+        <section className="obs-chain__branch-group" aria-labelledby={`${scope.id}-branch-group-title`}>
+        <h3 className="obs-chain__branch-group-title" id={`${scope.id}-branch-group-title`}>獨立排程 · {(scope.branches ?? []).flatMap(branch=>branch.columns.flat()).length} 項
           <span>{(scope.branches ?? []).flatMap(branch=>branch.columns.flat()).filter(id=>visualStatus(scopedJobMap.get(id))==='blocked').length} 項異常</span>
-        </summary>
+        </h3>
         <div className="obs-chain__branches" aria-label="Execution branches">
           {scope.branches.map((branch) => (
             <section className="obs-chain__branch" key={branch.id} aria-labelledby={`${branch.id}-title`}>
@@ -859,7 +861,7 @@ export default function ExecutionChainPanel({
             </section>
           ))}
         </div>
-        </details>
+        </section>
       )}
       </div>
 

@@ -1,4 +1,4 @@
-import { predictionModelOrder } from './alphaModelRoster'
+import { predictionModelOrder, R33_CHALLENGER_ALPHA_MODELS } from './alphaModelRoster'
 export interface MlVoteSummary {
   bullish: number
   bearish: number
@@ -121,6 +121,7 @@ export interface HardGateSummary {
   median_daily_traded_value_twd: number | null
   min_median_daily_traded_value_twd: number | null
   liquidity_capacity_passed: boolean | null
+  universe_passed: boolean | null
   maturity_impact: string | null
   notes: string[]
 }
@@ -141,6 +142,7 @@ export interface HardGateSummaryInput {
   medianDailyTradedValueTwd?: unknown
   minMedianDailyTradedValueTwd?: unknown
   liquidityCapacityPassed?: unknown
+  universePassed?: unknown
   maturityImpact?: unknown
 }
 
@@ -190,7 +192,8 @@ export const ALPHA_PREDICTION_MODEL_NAMES = [
   ...TIMESFM_SIDECAR_MODEL_NAMES,
 ] as const
 
-const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES]
+// A published R33 roster may also hold the servable market-conditioner challengers (N13).
+const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES, ...R33_CHALLENGER_ALPHA_MODELS]
 const TRACKED_MODEL_NAME_SET = new Set<string>(TRACKED_MODEL_NAMES)
 const DEFAULT_SPARSE_ALLOCATION_CONTROLLER = 'OnlinePortfolioBandit'
 
@@ -615,10 +618,14 @@ export function buildHardGateSummary(input: HardGateSummaryInput): HardGateSumma
   const liquidityCapacityPassed = input.liquidityCapacityPassed == null
     ? null
     : boolFromUnknown(input.liquidityCapacityPassed)
+  // A persisted L0 universe drop (restriction, zero volume, price range) blocks even though
+  // L0.5 never ran; a missing universe row (null) is unknown and blocks nothing.
+  const universePassed = input.universePassed == null ? null : boolFromUnknown(input.universePassed)
   const hardBlocked = tradabilityTier === 'blocked'
     || boardType === 'ETF'
     || boardType === 'UNKNOWN'
     || liquidityCapacityPassed === false
+    || universePassed === false
     || (recommendationLane === 'research_only' && !eligibleForMl && !eligibleForPendingBuy)
   const notes = [
     eligibleForMl ? 'ml_evaluation_allowed' : 'ml_evaluation_blocked',
@@ -629,6 +636,7 @@ export function buildHardGateSummary(input: HardGateSummaryInput): HardGateSumma
       : liquidityCapacityPassed
         ? 'liquidity_capacity_passed'
         : 'liquidity_capacity_blocked',
+    ...(universePassed === false ? ['universe_dropped_at_l0'] : []),
   ]
 
   return {
@@ -654,6 +662,7 @@ export function buildHardGateSummary(input: HardGateSummaryInput): HardGateSumma
     median_daily_traded_value_twd: finiteOrNull(input.medianDailyTradedValueTwd),
     min_median_daily_traded_value_twd: finiteOrNull(input.minMedianDailyTradedValueTwd),
     liquidity_capacity_passed: liquidityCapacityPassed,
+    universe_passed: universePassed,
     maturity_impact: cleanTextOrNull(input.maturityImpact),
     notes,
   }

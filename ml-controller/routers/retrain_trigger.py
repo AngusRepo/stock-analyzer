@@ -128,6 +128,7 @@ class UniversalRetrainTriggerRequest(BaseModel):
     pit_certification: dict | None = Field(default=None, description="{receipt, receipt_sha256} from services.pit_certification; forwarded to trainers.")
     force_monthly: bool = Field(default=False, description="Explicit execution lineage. weekly_drift callers must remain false.")
     drift_target_models: list[str] = Field(default_factory=list)
+    release_roster: list[str] | None = Field(default=None, description="Release roster S (slot order) when a subset of the profile's candidates is fit; omitted, the whole profile.")
     drift_target_families: list[str] = Field(default_factory=list)
     train_model_groups: list[str] = Field(default_factory=lambda: ["tree", "dlinear", "patchtst"])
     artifact_lifecycle_targets: list[str] = Field(default_factory=list)
@@ -885,6 +886,10 @@ def _load_timesfm_l175_history(
         run_dt = datetime.now(timezone.utc)
     start_date = (run_dt - timedelta(days=max(1, int(lookback_days)))).strftime("%Y-%m-%d")
     end_date = run_dt.strftime("%Y-%m-%d")
+    # 420 days reach past the 120-day predictions hot window, and the R2 archive is not merged here
+    # (TimesFM L1.75 is retired). Stop with a reason instead of training on a silently cut window.
+    from services.retention_prediction_reads import require_hot_predictions
+    require_hot_predictions(start_date, end_date, "timesfm_l175_history")
 
     history: dict[int, dict[str, dict[str, float]]] = {}
     rows_scanned = 0
@@ -1025,8 +1030,20 @@ def _load_training_maps_from_snapshot(
         read_component("shareholding") if component_uris.get("shareholding") else []
     )
 
+    # A session without an observed close is absent, not a bar (same rule as
+    # payload_builder._bulk_load_prices); keeping it crashes float(close) downstream.
+    dropped_null_close = 0
+
+    def observed_prices_rows():
+        nonlocal dropped_null_close
+        for r in prices_rows:
+            if r.get("close") is None:
+                dropped_null_close += 1
+                continue
+            yield r
+
     prices_map = _group_rows_by_key(
-        prices_rows,
+        observed_prices_rows(),
         key="stock_id",
         allowed=stock_id_set,
         limit=prices_lookback,
@@ -1041,6 +1058,8 @@ def _load_training_maps_from_snapshot(
             "avg_price": r.get("avg_price"),
         },
     )
+    if dropped_null_close:
+        logger.warning("[retrain/universal] dropped %d snapshot price rows with NULL close", dropped_null_close)
     indicators_map = _group_rows_by_key(
         indicators_rows,
         key="stock_id",
@@ -1318,7 +1337,10 @@ async def _dispatch_prebuilt_oof_full_fit(
     if not str(req.prebuilt_prep_source_cohort_id or "").strip():
         raise ValueError("prebuilt_canonical_prep_source_cohort_missing")
     feature_pool_verified: dict[str, object] = {}
-    if "tree" in {str(group).strip().lower() for group in req.train_model_groups}:
+    if (
+        "tree" in {str(group).strip().lower() for group in req.train_model_groups}
+        or req.prebuilt_feature_pool_path
+    ):
         feature_pool_verified = _verify_prebuilt_feature_pool(
             bucket=bucket,
             path=str(req.prebuilt_feature_pool_path or ""),
@@ -1334,6 +1356,7 @@ async def _dispatch_prebuilt_oof_full_fit(
         req.train_model_groups,
         req.artifact_lifecycle_targets,
         model_profile_schema_version=req.model_profile_schema_version,
+        models=req.release_roster,
     )
     req.train_model_groups = release_groups
     req.artifact_lifecycle_targets = release_targets
@@ -1393,6 +1416,7 @@ async def _dispatch_prebuilt_oof_full_fit(
             ),
             producer_source_sha=_runtime_source_sha(),
             model_profile_schema_version=req.model_profile_schema_version,
+            models=req.release_roster,
         ),
         "timesfm_l175_feature_release": {"requested": False},
         "followup_webhook_url": followup_webhook_url,
@@ -1521,6 +1545,12 @@ async def trigger_universal_retrain(
                 "status": "idempotent_ready",
                 "receipt_path": f"{prep_output_gcs_prefix}/prep/immutable_receipt.json",
             }
+    if req.prep_only and req.inference_only:
+        # Telemetry only: no sealed receipt, so this call builds the inference batches; that
+        # time belongs to the feature-batch stage card. A resumed input-event run never reaches
+        # the report in produce_inference_snapshot, and the consuming run returns above.
+        from services.pipeline_progress import report
+        await report('feature_preparation')
     # R33 training prep: per-field latest sealed auxiliary captures and a 252-session feature warmup.
     r33_prep = req.prep_only and not req.inference_only and req.model_profile_schema_version == R33_PROFILE
     if req.prep_only:
@@ -1941,13 +1971,15 @@ async def trigger_universal_retrain(
         sym_to_sector[r["symbol"]] = r["tag"]
 
     # ?? 5. Build pooled payloads ????????????????????????????????????????????
+    # ROSTER-PREP-60: the same minimum the prep and the screener read (schemas/, one owner).
+    from services.price_history_contract import MIN_PRICE_ROWS
     per_stock_payloads = []
     skipped = []
     for row in stock_rows:
         sid, sym = row["id"], row["symbol"]
         px = prices_map.get(sid, [])
-        if len(px) < 60:
-            skipped.append(f"{sym}(prices={len(px)}<60)")
+        if len(px) < MIN_PRICE_ROWS:
+            skipped.append(f"{sym}(prices={len(px)}<{MIN_PRICE_ROWS})")
             continue
         sector_tag = sym_to_sector.get(sym, "")
         # market_env: lightweight per-stock (no history, no per_stock_ts)

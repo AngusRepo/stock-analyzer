@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { maturityProgress, routeCalibrationSplitCounts } from './pipelineDecisionMaturity'
+import { isFixedVerificationFailure, maturityProgress, pipelineSourceErrorKind, routeCalibrationSplitCounts, unavailableStage } from './pipelineDecisionMaturity'
 import {
   STRATEGY_ROUTE_MIN_TOTAL_DATES,
   STRATEGY_ROUTE_MIN_TRAIN_DATES,
@@ -192,7 +192,33 @@ test('pipeline maturity API preserves canonical lineage and explicit evidence fi
   const routeStart = routes.indexOf("/api/dashboard/v4/pipeline/maturity")
   assert(routeStart >= 0)
   assert(routes.slice(routeStart, routeStart + 360).includes('requireValidToken'))
-  assert(routes.slice(routeStart, routeStart + 420).includes("Cache-Control', 'no-store, max-age=0"))
+  // 2026-11-26: one shared Worker copy (5 min, ?fresh=1 rebuilds); browsers still never keep it and
+  // a packet built during a failed sub-read is not shared.
+  const routeBody = routes.slice(routeStart, routes.indexOf('dashboardReadRoutes.get(', routeStart + 1))
+  assert(routeBody.includes("Cache-Control', 'no-store, max-age=0"))
+  assert(routeBody.includes("workerReadCacheKey('pipeline:maturity:v1', { date })"))
+  assert(routeBody.includes('cacheable: (packet) => !packet.source_query_error_count'))
+  assert.match(source, /source_query_error_count: queryErrors\.length \+ \(pairedNav\?\.status === 'unavailable'/)
+  // Fixed validation states stay cacheable but visible; transient read failures keep the packet out of the cache.
+  assert.match(source, /recordSourceFailure\(error, queryErrors, verificationFailures, 'strategy_route_nav_publication_or_execution_unverified'\)/)
+  assert.match(source, /recordSourceFailure\(error, queryErrors, verificationFailures, 'portfolio_plan_unavailable'\)/)
+  assert.match(source, /console\.warn\('\[pipeline\/maturity\] source verification failed'/)
+  assert.match(source, /source_verification_failures: verificationFailures/)
+})
+test('maturity: only free-text read failures count as transient source errors', () => {
+  assert.equal(isFixedVerificationFailure(new Error('strategy_route_nav_receipt_invalid')), true)
+  assert.equal(isFixedVerificationFailure(new Error('strategy_route_nav_runtime_version_unavailable')), true)
+  assert.equal(isFixedVerificationFailure(new Error('l4_plan_contract_invalid')), true)
+  let parseError: unknown
+  try { JSON.parse('{bad') } catch (error) { parseError = error }
+  assert.equal(isFixedVerificationFailure(parseError), true)
+  assert.equal(isFixedVerificationFailure(new Error('D1_ERROR: Network connection lost.')), false)
+  assert.equal(isFixedVerificationFailure(new Error('D1 DB is overloaded. Requests queued for too long.')), false)
+  assert.equal(isFixedVerificationFailure(new TypeError('fetch failed')), false)
+  // Race / retry codes are transient even though they are bare codes.
+  assert.equal(isFixedVerificationFailure(new Error('nav_screener_observation_canonical_changed')), false)
+  assert.equal(isFixedVerificationFailure(new Error('nav_screener_observation_canonical_ambiguous')), false)
+  assert.equal(isFixedVerificationFailure(new Error('l4_plan_concurrent_change_retry')), false)
 })
 test('shadow maturity SQL selects one deterministic successor and projects v2 identity', () => {
   const source = fs.readFileSync(path.join(process.cwd(), 'src/lib/pipelineDecisionMaturity.ts'), 'utf8')
@@ -260,4 +286,18 @@ test('sector readiness accepts three immutable layers, rejects future or incompl
     db.exec("UPDATE sector_flow_pit_generations_v1 SET available_at='2026-09-08T15:00:00Z'; UPDATE sector_taxonomy_snapshot_runs_v1 SET status='pending' WHERE snapshot_id='industry'")
     assert.equal(db.prepare(sql).get('2026-09-09')?.signal_dates, 0)
   } finally { db.close() }
+})
+
+test('maturity: a read failure is a source error kind, never a gate blocker carrying the raw message', () => {
+  const overloaded = 'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'
+  assert.equal(pipelineSourceErrorKind(overloaded), 'd1_overloaded')
+  assert.equal(pipelineSourceErrorKind('D1_ERROR: no such table: x'), 'query_failed')
+  const stage = unavailableStage('threshold_margin_affinity_v2', 'L1', 'T', '2026-11-27', 'src',
+    [overloaded, null, 'D1_ERROR: no such column: y', 'canonical_run_head_missing'])
+  assert.deepEqual(stage.blockers, ['canonical_run_head_missing'])
+  assert.deepEqual(stage.source_errors, ['d1_overloaded', 'query_failed'])
+  assert.ok(!JSON.stringify(stage).includes('D1_ERROR'), 'the raw message stays out of the packet')
+  const clean = unavailableStage('oof_redundancy', 'L1.25', 'O', '2026-11-27', 'src', ['strategy_route_nav_publication_or_execution_unverified'])
+  assert.deepEqual(clean.blockers, ['strategy_route_nav_publication_or_execution_unverified'])
+  assert.equal('source_errors' in clean, false)
 })

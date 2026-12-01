@@ -3,6 +3,7 @@ import { paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { twNow, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { writerDeadlineMinuteTw } from './opsChainStageCatalog'
 
 export type DataQualityStatus = 'ok' | 'warn' | 'fail'
 
@@ -58,6 +59,8 @@ interface CountRow {
   distinct_feature_versions?: number
   run_trade_date?: string | null
   source_reco_date?: string | null
+  run_status?: string | null
+  run_error_message?: string | null
   candidate_count?: number
   active_count?: number
   l4_sparse_final_buy_count?: number
@@ -142,6 +145,32 @@ export const EXPECTED_V2_MODELS = [
 ] as const
 
 export const DATA_QUALITY_EOD_READY_MINUTE_TW = 18 * 60 + 30
+/** Chip data, technical indicators and the market dashboard sources are written by the evening chain, not by the
+ * 18:10 close refresh: chip_data by Market update, technical_indicators by Indicator queue, the canonical dashboard
+ * tables by FinLab canonical (22:45) and the start of Market update. Today becomes their target only at the
+ * writing stage's deadline in the stage catalog (the monitoring Worker's /v1/data-readiness uses the same minutes). */
+export const DATA_QUALITY_CHIP_READY_MINUTE_TW = writerDeadlineMinuteTw('update')
+export const DATA_QUALITY_TECHNICAL_READY_MINUTE_TW = writerDeadlineMinuteTw('indicator-queue')
+export const DATA_QUALITY_MARKET_DASHBOARD_READY_MINUTE_TW = writerDeadlineMinuteTw('update')
+
+export type DataQualityTargetDates = { price: string; chip: string; technical: string; marketDashboard: string }
+
+/** The date each group of checks is judged against. A requested date is judged as is for every group; otherwise
+ * each group's latest date that should be complete by now (prices at 18:30, the evening-chain data at its writer's
+ * deadline). */
+export async function resolveDataQualityTargetDates(
+  kv: KVNamespace,
+  requested?: string,
+  startDate: string = twToday(),
+  nowTw: Date = twNow(),
+): Promise<DataQualityTargetDates> {
+  if (requested) return { price: requested, chip: requested, technical: requested, marketDashboard: requested }
+  const [price, chip, technical, marketDashboard] = await Promise.all([
+    DATA_QUALITY_EOD_READY_MINUTE_TW, DATA_QUALITY_CHIP_READY_MINUTE_TW,
+    DATA_QUALITY_TECHNICAL_READY_MINUTE_TW, DATA_QUALITY_MARKET_DASHBOARD_READY_MINUTE_TW,
+  ].map((minute) => resolveExpectedCompletedDataDate(kv, startDate, nowTw, minute)))
+  return { price, chip, technical, marketDashboard }
+}
 
 const UNCLASSIFIED_LABEL = '\u672a\u5206\u985e'
 const UNCLASSIFIED_EN_LABEL = 'Unclassified'
@@ -736,6 +765,8 @@ export function buildPendingBuyDateSanityCheck(input: {
   sourceRecoDate?: string | null
   candidateCount?: number | null
   activeCount?: number | null
+  runStatus?: string | null
+  errorMessage?: string | null
 }): DataQualityCheck {
   const runTradeDate = input.runTradeDate ?? null
   const sourceRecoDate = input.sourceRecoDate ?? null
@@ -766,6 +797,19 @@ export function buildPendingBuyDateSanityCheck(input: {
       status: 'fail',
       summary: `pending-buy run trade_date=${runTradeDate} does not match target=${input.targetDate}`,
       metrics: baseMetrics,
+    }
+  }
+
+  // The day's decision is the latest non-superseded run: an error run (setup failure or
+  // premarket_no_decision) means the trading day had no executable plan.
+  if (input.runStatus === 'error') {
+    const reason = String(input.errorMessage ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown'
+    return {
+      id: 'pending_buy_date_sanity',
+      label: 'Pending-buy date sanity',
+      status: 'fail',
+      summary: `pending-buy run ${runTradeDate} status=error: ${reason}`,
+      metrics: { ...baseMetrics, run_status: 'error' },
     }
   }
 
@@ -1150,6 +1194,8 @@ interface PendingBuyAuditRunRow {
   trade_date: string
   source_reco_date?: string | null
   candidate_count?: number | null
+  status?: string | null
+  error_message?: string | null
 }
 
 interface PendingBuyAuditItemRow {
@@ -1246,13 +1292,13 @@ function parseJsonRecord(value: unknown): Record<string, unknown> | null {
   }
 }
 
-async function loadPendingBuyStats(
+export async function loadPendingBuyStats(
   coreDb: D1Database,
   paperDb: D1Database,
   targetDate: string,
 ): Promise<CountRow> {
   const run = await paperDb.prepare(`
-    SELECT id, trade_date, source_reco_date, candidate_count
+    SELECT id, trade_date, source_reco_date, candidate_count, status, error_message
       FROM pending_buy_runs
      WHERE trade_date = ?
        AND COALESCE(status, '') <> 'superseded'
@@ -1302,6 +1348,8 @@ async function loadPendingBuyStats(
     run_trade_date: run.trade_date,
     source_reco_date: run.source_reco_date ?? null,
     candidate_count: Number(run.candidate_count ?? 0),
+    run_status: run.status ?? null,
+    run_error_message: run.error_message ?? null,
     active_count: items.length,
     l4_sparse_final_buy_count: l4SparseFinalBuyCount,
     pending_buy_invalid_allocator_count: invalidAllocatorCount,
@@ -1411,7 +1459,9 @@ export async function loadBoardLaneStats(
 }
 
 export async function buildDataQualityReport(env: Bindings, options: { date?: string } = {}) {
-  const targetDate = options.date ?? await resolveExpectedCompletedDataDate(env.KV, twToday())
+  const targets = await resolveDataQualityTargetDates(env.KV, options.date)
+  // The report's date: everything but the evening-chain data groups below is judged against it.
+  const targetDate = targets.price
   const expectedModels = await publishedAlphaModelOrder(databaseForDataDomain(env, 'learning'))
   const expectedModelPlaceholders = expectedModels.map(() => '?').join(',')
   const coreDb = databaseForDataDomain(env, 'core')
@@ -1837,7 +1887,7 @@ export async function buildDataQualityReport(env: Bindings, options: { date?: st
       id: 'chip_freshness',
       label: 'Chip data',
       latestDate: chipStats.latest_date,
-      targetDate,
+      targetDate: targets.chip,
       rowsOnLatest: chipStats.rows_on_latest,
       warnLagDays: 0,
       failLagDays: 0,
@@ -1847,14 +1897,14 @@ export async function buildDataQualityReport(env: Bindings, options: { date?: st
       id: 'technical_indicator_freshness',
       label: 'Technical indicators',
       latestDate: tiStats.latest_date,
-      targetDate,
+      targetDate: targets.technical,
       rowsOnLatest: tiStats.rows_on_latest,
       warnLagDays: 0,
       failLagDays: 0,
       minRows: 1000,
     }),
     buildMarketDashboardMaterializationCheck({
-      targetDate,
+      targetDate: targets.marketDashboard,
       sources: [
         {
           key: 'twii_index',
@@ -2047,6 +2097,8 @@ export async function buildDataQualityReport(env: Bindings, options: { date?: st
       sourceRecoDate: pendingBuyStats.source_reco_date,
       candidateCount: Number(pendingBuyStats.candidate_count ?? 0),
       activeCount: Number(pendingBuyStats.active_count ?? 0),
+      runStatus: pendingBuyStats.run_status == null ? null : String(pendingBuyStats.run_status),
+      errorMessage: pendingBuyStats.run_error_message == null ? null : String(pendingBuyStats.run_error_message),
     }),
     buildPendingBuyAllocatorOwnerCheck({
       activeCount: Number(pendingBuyStats.active_count ?? 0),

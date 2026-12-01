@@ -67,7 +67,7 @@ def test_validator_maps_ga_params_into_exact_snapshot_mode_b_replay(monkeypatch)
         captured["access"] = access
         return _completed_evidence()
 
-    candidate = build_ga_candidate(None, generation=0, candidate_index=0)
+    candidate = build_ga_candidate(None, generation=0, candidate_index=0, extreme_vol_threshold=0.07)
     search = evaluate_ga_population([candidate])
     result = ga_candidate_validator.validate_ga_top_candidate(
         search,
@@ -117,7 +117,7 @@ def test_missing_holdout_signal_days_never_promote_a_passing_fake_packet(monkeyp
         dataset=SimpleNamespace(replay_frames={},trading_days=['2026-09-01','2026-09-02','2026-09-03']))
     monkeypatch.setattr('services.backtest_snapshot_state.frozen_mode_b',
         lambda ds:(SimpleNamespace(_dates={'2026-09-01'}),None,None))
-    search=evaluate_ga_population([build_ga_candidate(None,generation=0,candidate_index=0)])
+    search=evaluate_ga_population([build_ga_candidate(None,generation=0,candidate_index=0,extreme_vol_threshold=0.07)])
     out=validate_ga_top_candidate(search,as_of_date='2026-10-03',search_context=context,
         evidence_runner=lambda *a,**kw:_completed_evidence())
     assert out['validation']['status']=='completed'
@@ -139,5 +139,5 @@ def test_validator_passes_daily_nav_sharpe_to_evidence_not_trade_sharpe():
         metric=kwargs['replay_fn']()
         assert metric.sharpe<0 and metric.trade_sharpe_diagnostic==9.
         return _completed_evidence()
-    search=evaluate_ga_population([build_ga_candidate(None,generation=0,candidate_index=0)])
+    search=evaluate_ga_population([build_ga_candidate(None,generation=0,candidate_index=0,extreme_vol_threshold=0.07)])
     validate_ga_top_candidate(search,search_context=context,evidence_runner=evidence)

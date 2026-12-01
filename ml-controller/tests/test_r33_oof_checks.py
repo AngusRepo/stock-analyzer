@@ -3,7 +3,9 @@ import pytest
 import polars as pl
 
 from services.r33_calibration_job import fit_calibration, load_l2_pool, pool_score_table
-from services.r33_isotonic_calibration import MODELS, validate_payload
+from services.r33_isotonic_calibration import validate_payload
+
+MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")  # the live core4 roster (callers pass it; no module default)
 from services.pit_certification import load_contract
 from services import r33_oof_checks
 from services.r33_oof_checks import entry_limit_up_rows, run_checks
@@ -41,29 +43,29 @@ def _receipts(oof, leak=None):
 def test_informative_scores_pass_and_inverted_scores_fail():
     oof = _oof()
     attached, contract = certified()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=DATES[30],
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=DATES[30],
                         round_trip_cost=COST, pit_certification=attached, pit_contract=contract)
     assert report["status"] == "pass", report["checks"]
     assert report["checks"]["pit_vintage"]["receipt_sha256"] == attached["receipt_sha256"]
     assert report["scope"]["horizon_sessions"] == 5 and report["new_folds_report"]["days"] > 0
     inverted = _oof(sign=-1.0)
-    report = run_checks(oof=inverted, fold_receipts=_receipts(inverted), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
+    report = run_checks(models=MODELS, oof=inverted, fold_receipts=_receipts(inverted), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
     assert report["status"] == "fail" and not report["checks"]["inversion"]["passed"]
     assert report["checks"]["tail_guard"]["hard_failures"] == ["TabM"]
 
 
 def test_pit_vintage_fails_closed_without_a_certified_receipt():
     oof = _oof()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
     assert report["status"] == "fail" and report["checks"]["pit_vintage"]["reasons"] == ["receipt_missing"]
     assert all(report["checks"][name]["passed"] for name in ("leakage", "inversion", "tail_guard"))
     unapproved, contract = certified(contract=pending(load_contract()))
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None,
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None,
                         round_trip_cost=COST, pit_certification=unapproved, pit_contract=contract)
     assert report["status"] == "fail" and report["checks"]["pit_vintage"]["reasons"] == ["contract_not_approved"]
     # A certified receipt that does not bind to this capture/prep fails the same check.
     attached, approved = certified()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None,
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None,
                         round_trip_cost=COST, pit_certification=attached, pit_contract=approved,
                         pit_binding_reasons=["prep_not_built_under_contract:adj"])
     pit = report["checks"]["pit_vintage"]
@@ -73,19 +75,19 @@ def test_pit_vintage_fails_closed_without_a_certified_receipt():
 
 def test_fold_whose_training_labels_reach_its_test_start_fails_leakage():
     oof = _oof()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof, leak="w1"), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof, leak="w1"), pool_by_date=None, new_fold_from=None, round_trip_cost=COST)
     leakage = report["checks"]["leakage"]
     assert report["status"] == "fail" and leakage["leaking_folds"] == ["w1"]
     assert leakage["ancestor_influenced_rows"] == oof.filter(pl.col("fold_id") == "w1").height
     missing = [r for r in _receipts(oof) if r["fold_id"] != "w0"]
-    assert run_checks(oof=oof, fold_receipts=missing, pool_by_date=None, new_fold_from=None, round_trip_cost=COST)["checks"]["leakage"]["unattested_folds"] == ["w0"]
+    assert run_checks(models=MODELS, oof=oof, fold_receipts=missing, pool_by_date=None, new_fold_from=None, round_trip_cost=COST)["checks"]["leakage"]["unattested_folds"] == ["w0"]
 
 
 def test_limit_up_entry_rows_keep_rank_but_leave_fit_and_baseline():
     oof = _oof().with_columns(
         pl.when((pl.col("symbol") == "1000") & (pl.col("prediction_date") == DATES[0]))
         .then(pl.lit(True)).otherwise(pl.col("entry_limit_up")).alias("entry_limit_up"))
-    table = pool_score_table(oof, None)
+    table = pool_score_table(oof, None, models=MODELS)
     row = np.flatnonzero((table["dates"] == DATES[0]) & (table["symbols"] == "1000"))[0]
     assert np.isfinite(table["score"][row]) and np.isnan(table["excess"][row])
     assert row not in table["day_rows"][DATES[0]] and table["entry_limit_up_rows"] == 1
@@ -94,9 +96,9 @@ def test_limit_up_entry_rows_keep_rank_but_leave_fit_and_baseline():
 def test_pool_restricts_rank_domain_and_excludes_xgboost():
     oof = _oof()
     pool = {d: set(SYMBOLS[:10]) for d in DATES}
-    table = pool_score_table(oof, pool)
+    table = pool_score_table(oof, pool, models=MODELS)
     assert set(table["symbols"]) == set(SYMBOLS[:10]) and len(table["day_rows"][DATES[0]]) == 10
-    payload = fit_calibration(oof=oof, pool_by_date=pool, round_trip_cost=0.00585, inputs={"oof": "fixture"})
+    payload = fit_calibration(models=MODELS, oof=oof, pool_by_date=pool, round_trip_cost=0.00585, inputs={"oof": "fixture"})
     assert validate_payload(payload)["model_order"] == list(MODELS)
     assert payload["inputs"]["round_trip_cost"] == 0.00585
 
@@ -142,21 +144,21 @@ def _pit():
 def test_cost_line_gates_on_names_whose_crossfit_expected_excess_clears_the_cost():
     oof = _weak(_oof())
     # Costs retuned 2026-11-07 for the four-model roster's synthetic composite (see _oof noise scaling).
-    passing = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.009, **_pit())
+    passing = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.009, **_pit())
     inv = passing["checks"]["inversion"]
     assert passing["status"] == "pass" and inv["gates"] == dict(daily_ic=True, isotonic_top=True, crossfit_above_cost=True,
                                                                 net_of_cost=True)
     assert inv["crossfit_above_cost"]["round_trip_cost"] == 0.009 and inv["crossfit_above_cost"]["n"] > 1
     # A little higher: the few names still expected to clear it realize above the cost (C1), but not
     # by more than a standard error once the cost is paid (C2), so admission fails on C2 alone.
-    thin = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.0096, **_pit())
+    thin = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.0096, **_pit())
     inv = thin["checks"]["inversion"]
     assert thin["status"] == "fail" and inv["passed"] is False
     assert inv["gates"] == dict(daily_ic=True, isotonic_top=True, crossfit_above_cost=True, net_of_cost=False)
     assert inv["net_of_cost"]["mean"] > 0 and inv["net_of_cost"]["mean"] - inv["net_of_cost"]["se"] < 0
     # Same scores, a cost no held-out name is expected to clear: IC, isotonic top and the top five
     # are all still positive, and admission fails on the cost line alone.
-    failing = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.012, **_pit())
+    failing = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=0.012, **_pit())
     inv = failing["checks"]["inversion"]
     assert failing["status"] == "fail" and inv["passed"] is False
     assert inv["gates"] == dict(daily_ic=True, isotonic_top=True, crossfit_above_cost=False, net_of_cost=False)
@@ -176,7 +178,7 @@ def test_cost_line_needs_mean_minus_se_above_zero(monkeypatch):
         return []
     _force_picks(monkeypatch, choose)
     oof = _oof()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
     above = report["checks"]["inversion"]["crossfit_above_cost"]
     assert above["n"] == 2 and above["mean"] > 0 and above["mean"] - above["se"] < 0
     assert report["checks"]["inversion"]["gates"]["crossfit_above_cost"] is False and report["status"] == "fail"
@@ -186,7 +188,7 @@ def test_cost_line_with_a_single_pick_day_fails_closed(monkeypatch):
     # One day with a strong pick has no SE: mean > 0 is not enough.
     _force_picks(monkeypatch, lambda i, excess: [int(np.argmax(excess))] if i == 0 else [])
     oof = _oof()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
     above = report["checks"]["inversion"]["crossfit_above_cost"]
     assert above["n"] == 1 and above["mean"] > 0 and above["se"] is None
     assert report["checks"]["inversion"]["gates"]["crossfit_above_cost"] is False and report["status"] == "fail"
@@ -197,7 +199,7 @@ def test_net_of_cost_gates_when_the_cost_line_alone_would_pass(monkeypatch):
     # C1 passes on its own; C2 (the same set net of cost) fails and admission fails with it (Wei 11/1).
     _force_picks(monkeypatch, lambda i, excess: np.flatnonzero((excess > 0.0005) & (excess < 0.003)))
     oof = _weak(_oof())
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
     inv = report["checks"]["inversion"]
     above, net = inv["crossfit_above_cost"], inv["net_of_cost"]
     assert above["mean"] - above["se"] > 0 and net["gate"] is True
@@ -217,7 +219,7 @@ def test_net_of_cost_needs_mean_minus_se_above_zero(monkeypatch):
         return []
     _force_picks(monkeypatch, choose)
     oof = _oof()
-    report = run_checks(oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
+    report = run_checks(models=MODELS, oof=oof, fold_receipts=_receipts(oof), pool_by_date=None, new_fold_from=None, round_trip_cost=COST, **_pit())
     net = report["checks"]["inversion"]["net_of_cost"]
     assert net["n"] == 2 and net["mean"] > 0 and net["mean"] - net["se"] < 0
     assert report["checks"]["inversion"]["gates"]["net_of_cost"] is False and report["status"] == "fail"

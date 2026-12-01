@@ -85,6 +85,11 @@ CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_symbol ON screener_funnel_i
 
 CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_date_id ON screener_funnel_items(date, id);
 
+CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_audit_json_pending
+  ON screener_funnel_items(date, id)
+  WHERE LENGTH(COALESCE(evidence, '')) > 1024
+    AND COALESCE(evidence, '') NOT LIKE '%"archived_to_r2":true%';
+
 CREATE TABLE IF NOT EXISTS pit_residual_funnel_enrichment_runs_v1 (
   business_date TEXT NOT NULL,
   screener_run_id TEXT NOT NULL,
@@ -972,6 +977,13 @@ CREATE INDEX IF NOT EXISTS idx_artifact_retention_coverage
 ON run_artifacts(domain,schema_version,
  COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.coverage_end') END,'9999-12-31'),
  COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.coverage_start') END,'0000-01-01'),
+ artifact_id)
+WHERE retention_class='ten_year_cold_archive' AND status='ready' AND payload_deleted_at IS NULL;
+
+-- Latest-N archived predictions by generated_at page manifests newest first (ops 0029).
+CREATE INDEX IF NOT EXISTS idx_artifact_retention_generated_coverage
+ON run_artifacts(domain,schema_version,
+ COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.generated_coverage_end') END,'9999-12-31'),
  artifact_id)
 WHERE retention_class='ten_year_cold_archive' AND status='ready' AND payload_deleted_at IS NULL;
 

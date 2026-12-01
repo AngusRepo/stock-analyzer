@@ -53,6 +53,10 @@ const domainMigrationTransientTables = new Set([
   // D1-M3 per-dataset drain gates (ops/0025): read through databaseForDataDomain(env,'ops') by the
   // hot-window drain only. Registering it in dataDomainRegistry.ts changes the native bundle; next re-pin.
   'data_retention_dataset_gates',
+  // Chain stage state (ops/0027, observability P2): written through env.OPS_DB directly for the same
+  // reason (dataDomainRegistry.ts is a native bundle input); register at the next re-pin.
+  'ops_chain_stage_state_v1',
+  'ops_chain_stage_transitions_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

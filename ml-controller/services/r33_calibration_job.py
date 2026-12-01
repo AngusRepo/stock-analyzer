@@ -10,7 +10,8 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
-from services.r33_isotonic_calibration import MODELS, build_payload, checksum, pava, pool_scores, predict
+from services.alpha_model_roster import validate_r33_roster
+from services.r33_isotonic_calibration import build_payload, checksum, pava, pool_scores, predict
 
 POOL_SOURCE = "ops.screener_funnel_items:final_selection"
 # Every isotonic block must carry at least one full day of evidence (days weigh
@@ -56,17 +57,20 @@ def measured_horizon(dates, label_known) -> tuple[int, dict[str, int]]:
     return gaps.pop(), index
 
 
-def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None, *, variant: str = "mean_z") -> dict:
-    """Wide per (date, symbol) table scored inside each day's pool (whole universe when pool is None)."""
+def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None, *, models,
+                     variant: str = "mean_z") -> dict:
+    """Wide per (date, symbol) table of the `models` roster score inside each day's pool (whole universe
+    when pool is None). `models` is caller-owned: the roster under test, never a module constant."""
+    models = validate_r33_roster(models)
     horizon, calendar_index = measured_horizon(oof["prediction_date"].to_numpy().astype(str),
                                                oof["label_known_date"].to_numpy().astype(str))
-    wide = (oof.filter(pl.col("model_name").is_in(MODELS))
+    wide = (oof.filter(pl.col("model_name").is_in(list(models)))
             .pivot(on="model_name", index=["prediction_date", "symbol"], values="raw_score", aggregate_function="first")
             .join(oof.group_by(["prediction_date", "symbol"]).agg(
                 pl.col("target_return").first(), pl.col("label_known_date").first(),
                 pl.col("entry_limit_up").any()), on=["prediction_date", "symbol"])
             .sort(["prediction_date", "symbol"]))
-    for model in MODELS:
+    for model in models:
         if model not in wide.columns:
             wide = wide.with_columns(pl.lit(None, dtype=pl.Float64).alias(model))
     if pool_by_date is not None:
@@ -74,7 +78,7 @@ def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None
                                schema=["prediction_date", "symbol"], orient="row")
         wide = wide.join(members, on=["prediction_date", "symbol"], how="semi")
     dates = wide["prediction_date"].to_numpy().astype(str)
-    ranks = wide.select(MODELS).to_numpy().astype(float)
+    ranks = wide.select(list(models)).to_numpy().astype(float)
     available = np.isfinite(ranks)
     target = wide["target_return"].to_numpy().astype(float)
     buyable = ~wide["entry_limit_up"].to_numpy().astype(bool) & np.isfinite(target)
@@ -84,7 +88,7 @@ def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None
     day_rows, uninformative = {}, {}
     for day in sorted(set(dates)):
         rows = np.flatnonzero(dates == day)
-        score[rows], _, dropped = pool_scores(ranks[rows], available[rows], variant=variant)
+        score[rows], _, dropped = pool_scores(ranks[rows], available[rows], variant=variant, models=models)
         if dropped:
             uninformative[day] = dropped
         kept = rows[buyable[rows]]
@@ -92,7 +96,7 @@ def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None
             excess[kept] = target[kept] - target[kept].mean()
             weight[kept] = 1.0 / len(kept)
             day_rows[day] = kept
-    return dict(dates=dates, symbols=wide["symbol"].to_numpy().astype(str), score=score, excess=excess,
+    return dict(models=models, dates=dates, symbols=wide["symbol"].to_numpy().astype(str), score=score, excess=excess,
                 weight=weight, day_rows=day_rows, horizon=horizon, calendar_index=calendar_index,
                 uninformative_model_days=uninformative,
                 entry_limit_up_rows=int((~buyable & np.isfinite(target)).sum()))
@@ -116,9 +120,9 @@ def crossfit_expected_excess(table: dict, *, min_block_weight: float = MIN_BLOCK
     return out, top_edge
 
 
-def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, inputs: dict,
+def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, inputs: dict, models,
                     variant: str = "mean_z", min_block_weight: float = MIN_BLOCK_DAYS) -> dict:
-    table = pool_score_table(oof, pool_by_date, variant=variant)
+    table = pool_score_table(oof, pool_by_date, models=models, variant=variant)
     if not table["day_rows"]:
         raise ValueError("r33_calibration_no_pool_days")
     rows = np.concatenate(list(table["day_rows"].values()))
@@ -131,6 +135,6 @@ def fit_calibration(*, oof: pl.DataFrame, pool_by_date, round_trip_cost: float, 
                        crossfit_above_cost=dict(days_with_picks=int(len(realized)),
                                                 picks_per_day=float(np.mean([len(a) for a in above])),
                                                 realized_excess_mean=float(realized.mean()) if len(realized) else None))
-    return build_payload(blocks=blocks, variant=variant, horizon_sessions=table["horizon"],
+    return build_payload(blocks=blocks, variant=variant, horizon_sessions=table["horizon"], model_order=table["models"],
                          inputs=dict(inputs, round_trip_cost=round_trip_cost, min_block_weight=min_block_weight),
                          diagnostics=diagnostics)

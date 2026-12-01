@@ -1,4 +1,5 @@
 import { Hono } from 'hono'
+import { readDailyRecommendationPredictions, readStockLatestPredictions } from '../lib/retentionPredictionsReader'
 import { mergeArchivedMarketHistory } from '../lib/retentionMarketReader'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { loadPrimaryFinLabIndustries } from '../lib/finlabTaxonomy'
@@ -169,6 +170,35 @@ stocks.get('/search', async (c) => {
     `SELECT * FROM stocks WHERE (symbol LIKE ? OR name LIKE ?) ORDER BY in_current_watchlist DESC, symbol LIMIT ?`
   ).bind(`%${q}%`, `%${q}%`, limit).all()
   return c.json(results)
+})
+
+// ─── GET /api/stocks/daily-bars?symbols=2330,2317&days=45&limit=20 ───────────
+// 交易室盤前 20 日 K 線：一次帶多檔，symbol 走 stocks 唯一索引、價格走 idx_prices_stock_date，
+// 取代逐檔 search（LIKE 全表掃）＋prices。只讀近期熱資料，不合併封存。
+const DAILY_BARS_MAX_SYMBOLS = 30
+stocks.get('/daily-bars', async (c) => {
+  const symbols = [...new Set(String(c.req.query('symbols') ?? '').split(',').map((s) => s.trim().toUpperCase()).filter((s) => /^[0-9A-Z]{1,10}$/.test(s)))]
+  if (!symbols.length) return c.json({ error: '請提供 symbols' }, 400)
+  if (symbols.length > DAILY_BARS_MAX_SYMBOLS) return c.json({ error: `symbols 最多 ${DAILY_BARS_MAX_SYMBOLS} 檔` }, 400)
+  const days = Math.min(parsePosInt(c.req.query('days'), 45), 120)
+  const limit = Math.min(parsePosInt(c.req.query('limit'), 20), 60)
+  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
+  const { results: ids } = await databaseForDataDomain(c.env, 'core').prepare(
+    `SELECT id, symbol FROM stocks WHERE symbol IN (${symbols.map(() => '?').join(',')})`
+  ).bind(...symbols).all<{ id: number; symbol: string }>()
+  const bars: Record<string, Array<{ date: string; open: number; high: number; low: number; close: number }>> = Object.fromEntries(symbols.map((s) => [s, []]))
+  if (ids?.length) {
+    const symbolById = new Map(ids.map((r) => [r.id, r.symbol]))
+    const { results } = await databaseForDataDomain(c.env, 'market').prepare(
+      `SELECT stock_id, date, open, high, low, close FROM stock_prices WHERE stock_id IN (${ids.map(() => '?').join(',')}) AND date>=? ORDER BY stock_id, date`
+    ).bind(...ids.map((r) => r.id), since).all<{ stock_id: number; date: string; open: number; high: number; low: number; close: number }>()
+    for (const r of results ?? []) {
+      const symbol = symbolById.get(r.stock_id)
+      if (symbol) bars[symbol].push({ date: r.date, open: r.open, high: r.high, low: r.low, close: r.close })
+    }
+    for (const s of symbols) bars[s] = bars[s].slice(-limit)
+  }
+  return c.json({ since, bars })
 })
 
 // ─── GET /api/stocks/:id ──────────────────────────────────────────────────────
@@ -391,10 +421,7 @@ stocks.get('/:id/news', async (c) => {
 stocks.get('/:id/predictions', async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
-  const { results } = await databaseForDataDomain(c.env, 'learning').prepare(
-    'SELECT * FROM predictions WHERE stock_id=? ORDER BY generated_at DESC LIMIT 10'
-  ).bind(id).all()
-  return c.json(results)
+  return c.json(await readStockLatestPredictions(c.env, id, 10))
 })
 
 // ─── GET /api/stocks/:id/factors ─────────────────────────────────────────────
@@ -587,26 +614,20 @@ stocks.get('/:id/ai-summary', async (c) => {
 
   let recommendation = recRow
   if (recRow) {
-    const [ensembleRow, perModelRows] = await Promise.all([
-      databaseForDataDomain(c.env, 'learning').prepare(`
-        SELECT forecast_data
-         FROM predictions
-         WHERE stock_id = ?
-           AND model_name = 'ensemble'
-           AND prediction_date = ?
-         ORDER BY generated_at DESC, id DESC
-         LIMIT 1
-      `).bind(id, recRow.date).first<any>().catch(() => null),
-      databaseForDataDomain(c.env, 'learning').prepare(`
-        SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
-          FROM predictions
-         WHERE stock_id = ?
-           AND model_name != 'ensemble'
-           AND model_name NOT LIKE '%::challenger'
-           AND prediction_date = ?
-         ORDER BY model_name
-      `).bind(id, recRow.date).all<any>().then((r) => r.results ?? []).catch(() => []),
-    ])
+    // Same hot queries as before; a recommendation date older than the predictions hot window
+    // reads its R2 archive (no archive read for a hot date). A failed archive read is reported as
+    // predictions_status='unavailable' instead of an empty, normal-looking vote summary.
+    let predictionsStatus: 'ok' | 'unavailable' = 'ok'
+    let predictionsError: string | null = null
+    const { ensembleRows, perModelRows: perModel } = await readDailyRecommendationPredictions(
+      c.env, databaseForDataDomain(c.env, 'learning'), recRow.date, [id],
+    ).catch((error: unknown) => {
+      predictionsStatus = 'unavailable'
+      predictionsError = error instanceof Error ? error.message : String(error)
+      return { ensembleRows: { results: [] as any[] }, perModelRows: { results: [] as any[] } }
+    })
+    const ensembleRow = ensembleRows.results[0] ?? null
+    const perModelRows = perModel.results
     const forecastData = parsePredictionForecastData(ensembleRow?.forecast_data) ?? {}
     const mlVoteSummary = resolveMlVoteSummary(recRow.ml_vote_summary, buildMlVoteSummary(forecastData, perModelRows))
     const watchPoints = (() => {
@@ -629,6 +650,8 @@ stocks.get('/:id/ai-summary', async (c) => {
       alpha_allocation: forecastData.alpha_allocation ?? null,
       ml_vote_summary: mlVoteSummary,
       watch_points: enrichedWatchPoints,
+      predictions_status: predictionsStatus,
+      ...(predictionsError ? { predictions_error: predictionsError } : {}),
     }
   }
 

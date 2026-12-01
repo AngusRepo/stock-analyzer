@@ -1,0 +1,1498 @@
+{
+ "schema_version": "r33-roster-selection-evidence-v1",
+ "selection_schema_version": "r33-roster-selection-v1",
+ "cohort_id": "c-r33-dec",
+ "manifest_checksum": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
+ "knowledge_cutoff_date": "2026-12-06",
+ "status": "selected",
+ "reasons": [],
+ "selected": [
+  "LightGBM",
+  "LightGBM_MKT9"
+ ],
+ "passed_per_model": [
+  "LightGBM",
+  "LightGBM_MKT9"
+ ],
+ "block_precheck": {
+  "TabM_MKT16": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
+ },
+ "block_precheck_receipt": {
+  "schema_version": "market-challenger-block-precheck-v2",
+  "status": "ok",
+  "reason": null,
+  "through": "2026-12-04",
+  "prep_manifest_checksum": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+  "receipt_sha256": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+  "results": {
+   "LightGBM_MKT0": null,
+   "LightGBM_MKT9": null,
+   "LightGBM_MKT16": null,
+   "ExtraTrees_MKT0": null,
+   "ExtraTrees_MKT9": null,
+   "ExtraTrees_MKT16": null,
+   "TabM_MKT0": null,
+   "TabM_MKT9": null,
+   "TabM_MKT16": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
+  }
+ },
+ "rule": {
+  "rule": "absolute-per-model-gate-v1",
+  "signal": "pool_daily_spearman_ic",
+  "fwer": "studentized_romano_wolf_stepdown",
+  "alpha": 0.1,
+  "hac_level": 0.9,
+  "rw_bootstrap": 2000,
+  "rw_block_length": 5.0,
+  "rw_family": "testable_candidates_common_days",
+  "min_signal_days": 3,
+  "tail_guard": {
+   "folds": 3,
+   "statistic": "universe_daily_ic_hac90_upper",
+   "fail_below": 0.0,
+   "min_days": 3
+  },
+  "composite": "equal_weight_mean_z",
+  "composite_checks": "r33_oof_checks.inversion",
+  "gates": [
+   "block_precheck",
+   "no_oof",
+   "leakage",
+   "signal",
+   "tail_guard"
+  ]
+ },
+ "folds": [
+  "w0",
+  "w1",
+  "w2",
+  "w3"
+ ],
+ "signal_days": 80,
+ "rw_family": [
+  "LightGBM",
+  "ExtraTrees",
+  "LightGBM_MKT9"
+ ],
+ "candidates": [
+  {
+   "model_name": "LightGBM",
+   "family": "LightGBM",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": true,
+   "in_roster": true,
+   "first_failed_gate": null,
+   "failed_gates": [],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": true,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": "2026-06-01",
+      "train_label_known_max": "2026-05-20",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w1",
+      "test_start": "2026-06-29",
+      "train_label_known_max": "2026-06-26",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w2",
+      "test_start": "2026-07-27",
+      "train_label_known_max": "2026-07-24",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w3",
+      "test_start": "2026-08-24",
+      "train_label_known_max": "2026-08-21",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     }
+    ],
+    "reason": null
+   },
+   "signal": {
+    "passed": true,
+    "reason": null,
+    "mean_ic": 0.659109,
+    "rw_p_adj": 0.0,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": 0.648082,
+    "hac90_upper": 0.670137,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": 76.596207,
+    "signal_days": 80,
+    "own_signal_days": 80,
+    "in_rw_family": true,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": true,
+    "reason": null,
+    "hac90_upper": 0.6679,
+    "threshold": 0.0,
+    "days": 60,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "ExtraTrees",
+   "family": "ExtraTrees",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "signal",
+   "failed_gates": [
+    "signal",
+    "tail_guard"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": true,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": "2026-06-01",
+      "train_label_known_max": "2026-05-20",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w1",
+      "test_start": "2026-06-29",
+      "train_label_known_max": "2026-06-26",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w2",
+      "test_start": "2026-07-27",
+      "train_label_known_max": "2026-07-24",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w3",
+      "test_start": "2026-08-24",
+      "train_label_known_max": "2026-08-21",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     }
+    ],
+    "reason": null
+   },
+   "signal": {
+    "passed": false,
+    "reason": "rw_p_adj_above_alpha+hac90_lower_not_positive",
+    "mean_ic": -0.672287,
+    "rw_p_adj": 1.0,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": -0.687812,
+    "hac90_upper": -0.656762,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": -55.495845,
+    "signal_days": 80,
+    "own_signal_days": 80,
+    "in_rw_family": true,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": false,
+    "reason": "hac90_upper_below_zero",
+    "hac90_upper": -0.666523,
+    "threshold": 0.0,
+    "days": 60,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "TabM",
+   "family": "TabM",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "leakage",
+   "failed_gates": [
+    "leakage"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": false,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": "2026-06-01",
+      "train_label_known_max": "2026-05-20",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w1",
+      "test_start": "2026-06-29",
+      "train_label_known_max": "2026-06-26",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w2",
+      "test_start": "2026-07-27",
+      "train_label_known_max": "2026-07-27",
+      "status": "ready",
+      "source_reason": null,
+      "passed": false,
+      "reason": "train_label_known_max_not_before_test_start"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": "2026-08-24",
+      "train_label_known_max": "2026-08-21",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     }
+    ],
+    "reason": "fold_attestation_failed"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_in_rw_family_leakage_failed",
+    "mean_ic": 0.685245,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": 0.675017,
+    "hac90_upper": 0.695474,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 80,
+    "own_signal_days": 80,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": true,
+    "reason": null,
+    "hac90_upper": 0.700946,
+    "threshold": 0.0,
+    "days": 60,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "GNN",
+   "family": "GNN",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "TimeXer",
+   "family": "TimeXer",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "PatchTST",
+   "family": "PatchTST",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "iTransformer",
+   "family": "iTransformer",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "LightGBM_MKT0",
+   "family": "LightGBM",
+   "is_challenger": true,
+   "market_block": "mkt0",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "LightGBM_MKT9",
+   "family": "LightGBM",
+   "is_challenger": true,
+   "market_block": "mkt9",
+   "passed_all_gates": true,
+   "in_roster": true,
+   "first_failed_gate": null,
+   "failed_gates": [],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": true,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": "2026-06-01",
+      "train_label_known_max": "2026-05-20",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w1",
+      "test_start": "2026-06-29",
+      "train_label_known_max": "2026-06-26",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w2",
+      "test_start": "2026-07-27",
+      "train_label_known_max": "2026-07-24",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     },
+     {
+      "fold_id": "w3",
+      "test_start": "2026-08-24",
+      "train_label_known_max": "2026-08-21",
+      "status": "ready",
+      "source_reason": null,
+      "passed": true,
+      "reason": null
+     }
+    ],
+    "reason": null
+   },
+   "signal": {
+    "passed": true,
+    "reason": null,
+    "mean_ic": 0.576971,
+    "rw_p_adj": 0.0,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": 0.559631,
+    "hac90_upper": 0.594311,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": 42.642537,
+    "signal_days": 80,
+    "own_signal_days": 80,
+    "in_rw_family": true,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": true,
+    "reason": null,
+    "hac90_upper": 0.604984,
+    "threshold": 0.0,
+    "days": 60,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "LightGBM_MKT16",
+   "family": "LightGBM",
+   "is_challenger": true,
+   "market_block": "mkt16",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "ExtraTrees_MKT0",
+   "family": "ExtraTrees",
+   "is_challenger": true,
+   "market_block": "mkt0",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "ExtraTrees_MKT9",
+   "family": "ExtraTrees",
+   "is_challenger": true,
+   "market_block": "mkt9",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "ExtraTrees_MKT16",
+   "family": "ExtraTrees",
+   "is_challenger": true,
+   "market_block": "mkt16",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "TabM_MKT0",
+   "family": "TabM",
+   "is_challenger": true,
+   "market_block": "mkt0",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "TabM_MKT9",
+   "family": "TabM",
+   "is_challenger": true,
+   "market_block": "mkt9",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  },
+  {
+   "model_name": "TabM_MKT16",
+   "family": "TabM",
+   "is_challenger": true,
+   "market_block": "mkt16",
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "block_precheck",
+   "failed_gates": [
+    "block_precheck"
+   ],
+   "block_precheck": {
+    "passed": false,
+    "reason": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [],
+    "reason": "not_evaluated_block_precheck"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_block_precheck",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_block_precheck",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   }
+  }
+ ],
+ "composite": {
+  "models": [
+   "LightGBM",
+   "LightGBM_MKT9"
+  ],
+  "round_trip_cost": 0.00585,
+  "pool_days": 80,
+  "checks": {
+   "daily_ic": {
+    "label": "C0_daily_ic",
+    "statistic": "mean",
+    "value": 0.729705,
+    "mean": 0.729705,
+    "se": 0.009527,
+    "n": 80,
+    "threshold": 0.0,
+    "passed": true,
+    "reason": null
+   },
+   "isotonic_top": {
+    "label": "isotonic_top",
+    "statistic": "mean_minus_se",
+    "value": 0.042371,
+    "mean": 0.043994,
+    "se": 0.001623,
+    "n": 60,
+    "threshold": 0.0,
+    "passed": true,
+    "reason": null
+   },
+   "crossfit_above_cost": {
+    "label": "C1_crossfit_above_cost",
+    "statistic": "mean_minus_se",
+    "value": 0.022606,
+    "mean": 0.02316,
+    "se": 0.000554,
+    "n": 80,
+    "threshold": 0.0,
+    "passed": true,
+    "reason": null,
+    "round_trip_cost": 0.00585
+   },
+   "net_of_cost": {
+    "label": "C2_net_of_cost",
+    "statistic": "mean_minus_se",
+    "value": 0.016756,
+    "mean": 0.01731,
+    "se": 0.000554,
+    "n": 80,
+    "threshold": 0.0,
+    "passed": true,
+    "reason": null,
+    "round_trip_cost": 0.00585
+   }
+  },
+  "passed": true,
+  "reason": null,
+  "diagnostics": {
+   "top_k": {
+    "n": 80,
+    "mean": 0.036383,
+    "se": 0.0011,
+    "k": 5,
+    "diagnostic_only": true
+   },
+   "picks_per_day": 14.925,
+   "days_with_picks": 80
+  }
+ },
+ "serving_at_selection": {
+  "ensemble_artifact_id": "ens-nov",
+  "cohort_id": "core4",
+  "training_run_id": "run-nov",
+  "state": "production",
+  "model_order": [
+   "LightGBM",
+   "ExtraTrees",
+   "TabM",
+   "GNN"
+  ]
+ },
+ "serving_kept": null,
+ "nested_report": null
+}

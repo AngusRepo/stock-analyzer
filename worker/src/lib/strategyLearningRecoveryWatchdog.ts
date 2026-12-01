@@ -2,9 +2,16 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { twToday } from './dateUtils'
 import { logSchedulerResult } from './schedulerRunLogger'
+import { isD1CapacityError } from './d1CapacityErrors'
 
+// Trading days (strategyLearningRecoveryWindowStart): a weekend must not consume the lookback.
 export const RECOVERY_LOOKBACK_DAYS = 4
 const DISPATCH_FENCE_TTL_SECONDS = 15 * 60
+// A run older than the lookback whose producer died mid-lease keeps its post-verify waiting with
+// no owner (10-29: 843/843 and 21918/21918 written, lease expired 11-23 14:21Z). One such date per
+// tick is redispatched through the normal materialize message, which goes straight to the finalizer
+// when the counts are complete; dispatches share the deferred-failure backoff and cap.
+const STALE_RUNNING_OUTSIDE_WINDOW_PER_TICK = 1
 // A deferred finalizer failure used to be resumed on every 15-minute fence expiry, so
 // one deterministic or overload failure reran the learning-db finalizer all night
 // (11/10–11/11). Its redispatches back off and stop at a cap; counted in KV because a
@@ -16,6 +23,11 @@ const DEFERRED_FAILURE_BACKOFF_CAP_MINUTES = 160
 const DEFERRED_FAILURE_DISPATCH_TTL_SECONDS = 7 * 86_400
 const SIMILARITY_ARTIFACT_INCOMPLETE = 'evening_chain_similarity_artifact_incomplete'
 const SIMILARITY_ARTIFACT_OVERDUE_MS = 6 * 3_600_000
+// A materialize page released after D1 overload retries itself through a delayed queue message;
+// the watchdog only redispatches it once that message is overdue (lost).
+export const STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES = 6
+const MATERIALIZE_TRANSIENT_RETRY = /^strategy_learning_materialize_transient_retry:(\d+)\/\d+:at=(\d+):/
+const MATERIALIZE_TRANSIENT_GRACE_MS = 15 * 60_000
 
 export type StrategyLearningRecoveryRow = {
   business_date: string
@@ -103,6 +115,18 @@ export function strategyLearningDeferredBackoffMinutes(dispatch: number): number
   return Math.min(DEFERRED_FAILURE_BACKOFF_CAP_MINUTES, DEFERRED_FAILURE_BACKOFF_BASE_MINUTES * 2 ** (dispatch - 2))
 }
 
+/** D1 capacity errors only (d1CapacityErrors.ts; same class as isRetryableRetentionArchiveD1Error). Unlike isTransientD1Reset,
+ * a deterministic D1_ERROR (bad SQL, constraint) does not match, so it stays terminal. Kept here, not in
+ * d1TransientRetry.ts, which is a native paper identity input. */
+export function isTransientD1Overload(error: unknown): boolean {
+  return isD1CapacityError(error instanceof Error ? error.message : String(error ?? ''))
+}
+
+/** Queue delay before materialize transient retry n (1-based): 1, 20, 40, 80, 160, 160 minutes. */
+export function strategyLearningMaterializeTransientDelaySeconds(retry: number): number {
+  return Math.max(60, strategyLearningDeferredBackoffMinutes(retry) * 60)
+}
+
 export function strategyLearningDeferredRetryGate(
   row: StrategyLearningRecoveryRow,
   dispatches: number,
@@ -138,17 +162,32 @@ const RECOVERY_RUN_COLUMNS = `
   production_authority_intent, policy_closure_status,
   completed_at, policy_closure_completed_at`
 
-export function strategyLearningRecoveryWindowStart(today = twToday()): string {
-  return new Date(Date.parse(`${today}T00:00:00Z`) - RECOVERY_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
+/** RECOVERY_LOOKBACK_DAYS trading days before today (weekends and holiday:* closures do not count). */
+export async function strategyLearningRecoveryWindowStart(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  today = twToday(),
+): Promise<string> {
+  const { getPrevTradingDay } = await import('./paperMarketData')
+  const core = databaseForDataDomain(env, 'core')
+  let start = today
+  for (let day = 0; day < RECOVERY_LOOKBACK_DAYS; day += 1) {
+    start = await getPrevTradingDay(core, env.KV, start)
+  }
+  return start
 }
 
 /** Dates the watchdog's lookback reaches; a failure outside it has no automatic retry owner. */
-export function isStrategyLearningRecoveryWindowDate(businessDate: string, today = twToday()): boolean {
-  return businessDate >= strategyLearningRecoveryWindowStart(today) && businessDate <= today
+export async function isStrategyLearningRecoveryWindowDate(
+  env: Pick<Bindings, 'DB' | 'KV'>,
+  businessDate: string,
+  today = twToday(),
+): Promise<boolean> {
+  return businessDate >= await strategyLearningRecoveryWindowStart(env, today) && businessDate <= today
 }
 
 async function loadRecoveryCandidates(
   db: D1Database,
+  windowStart: string,
   requestedDate?: string,
 ): Promise<StrategyLearningRecoveryRow[]> {
   if (requestedDate) {
@@ -161,34 +200,69 @@ async function loadRecoveryCandidates(
     return row ? [row] : []
   }
   const cutoffDate = twToday()
+  // PV1105: a failed run whose post-verify still waits (its propagation lost the race with the
+  // post-verify lease, 11/17–11/18) sorts first, so blockTerminalRun closes it.
   const { results } = await db.prepare(`
     SELECT ${RECOVERY_RUN_COLUMNS}
       FROM strategy_learning_runs
-     WHERE business_date BETWEEN date(?, ?) AND ?
+     WHERE business_date BETWEEN ? AND ?
        AND (
          (status='queued' AND lease_owner IS NULL AND lease_expires_at IS NULL)
          OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at<=CURRENT_TIMESTAMP))
          OR status='success'
+         OR (status='error' AND EXISTS (
+           SELECT 1 FROM pipeline_stage_runs p
+            WHERE p.business_date=strategy_learning_runs.business_date
+              AND p.stage='post_verify_chain'
+              AND p.canonical_run_id=strategy_learning_runs.canonical_run_id
+              AND p.status='waiting' AND p.lease_owner IS NULL
+         ))
        )
-     ORDER BY CASE WHEN status IN ('queued','running') THEN 0 ELSE 1 END,
+     ORDER BY CASE WHEN status='error' THEN 0 WHEN status IN ('queued','running') THEN 1 ELSE 2 END,
               business_date DESC
      LIMIT ?
-  `).bind(cutoffDate, `-${RECOVERY_LOOKBACK_DAYS} days`, cutoffDate, RECOVERY_LOOKBACK_DAYS + 1)
+  `).bind(windowStart, cutoffDate, RECOVERY_LOOKBACK_DAYS + 1)
     .all<StrategyLearningRecoveryRow>()
-  return results ?? []
+  // Seeks idx_strategy_learning_runs_status (status='running', business_date<windowStart), so only
+  // running rows are read however old. Queued/error rows outside the window stay manual, and the
+  // progress terms keep an invalid old row away from blockTerminalRun.
+  const { results: staleRunning } = await db.prepare(`
+    SELECT ${RECOVERY_RUN_COLUMNS}
+      FROM strategy_learning_runs
+     WHERE status='running' AND business_date<?
+       AND (lease_expires_at IS NULL OR lease_expires_at<=CURRENT_TIMESTAMP)
+       AND expected_candidates>0 AND processed_candidates BETWEEN 0 AND expected_candidates
+       AND expected_decision_rows>0 AND persisted_decision_rows BETWEEN 0 AND expected_decision_rows
+       AND EXISTS (
+         SELECT 1 FROM pipeline_stage_runs p
+          WHERE p.business_date=strategy_learning_runs.business_date
+            AND p.stage='post_verify_chain'
+            AND p.canonical_run_id=strategy_learning_runs.canonical_run_id
+            AND p.status='waiting' AND p.lease_owner IS NULL
+       )
+     ORDER BY business_date DESC
+     LIMIT ?
+  `).bind(windowStart, STALE_RUNNING_OUTSIDE_WINDOW_PER_TICK)
+    .all<StrategyLearningRecoveryRow>()
+  // After the window's own queued/running work, before its success rows (closed only when first).
+  const inWindow = results ?? []
+  const successAt = inWindow.findIndex((row) => row.status === 'success')
+  const split = successAt < 0 ? inWindow.length : successAt
+  return [...inWindow.slice(0, split), ...(staleRunning ?? []), ...inWindow.slice(split)]
 }
 
+// No lower bound: a redispatched run older than the window holds a live lease too.
 async function loadActiveLeaseDate(db: D1Database): Promise<string | null> {
   const cutoffDate = twToday()
   const row = await db.prepare(`
     SELECT business_date
       FROM strategy_learning_runs
-     WHERE business_date BETWEEN date(?, ?) AND ?
+     WHERE business_date<=?
        AND status IN ('queued','running')
        AND lease_expires_at>CURRENT_TIMESTAMP
      ORDER BY business_date DESC
      LIMIT 1
-  `).bind(cutoffDate, `-${RECOVERY_LOOKBACK_DAYS} days`, cutoffDate)
+  `).bind(cutoffDate)
     .first<{ business_date: string }>()
   return row?.business_date ?? null
 }
@@ -241,7 +315,7 @@ async function logWatchdog(
 }
 
 type CandidateOutcome =
-  | { dispatch: true; deferredFailure: boolean; deferredDispatches: number; deferredKey: string }
+  | { dispatch: true; deferredFailure: boolean; outsideWindow: boolean; deferredDispatches: number; deferredKey: string }
   | { dispatch: false; status: 'running' | 'error'; token: string; detail: string }
 
 async function blockTerminalRun(
@@ -265,6 +339,7 @@ async function evaluateRecoveryCandidate(
   row: StrategyLearningRecoveryRow,
   options: StrategyLearningRecoveryOptions,
   first: boolean,
+  outsideWindow = false,
 ): Promise<CandidateOutcome> {
   const blocked = (status: 'running' | 'error', token: string, detail: string): CandidateOutcome => (
     { dispatch: false, status, token, detail }
@@ -289,12 +364,33 @@ async function evaluateRecoveryCandidate(
     return blocked('running', 'dispatch_fenced', `date=${row.business_date} reason=dispatch_fenced`)
   }
 
+  const transient = row.status === 'queued' ? MATERIALIZE_TRANSIENT_RETRY.exec(String(row.last_error ?? '')) : null
+  const transientRetry = Number(transient?.[1] ?? 0)
+  const transientReleasedMs = Number(transient?.[2] ?? 0)
+  if (transientRetry > 0 && transientReleasedMs > 0 && !options.overrideBackoff) {
+    const dueMs = transientReleasedMs + strategyLearningMaterializeTransientDelaySeconds(transientRetry) * 1000
+      + MATERIALIZE_TRANSIENT_GRACE_MS
+    if (Date.now() < dueMs) {
+      return blocked('running', 'materialize_transient_backoff', [
+        `date=${row.business_date}`,
+        'reason=materialize_transient_backoff',
+        `next_due=${new Date(dueMs).toISOString()}`,
+        `retry=${transientRetry}/${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES}`,
+      ].join(' '))
+    }
+  }
+
   const deferredFailure = isStrategyLearningDeferredFailure(row)
-  const deferredKey = `strategy-learning:watchdog-deferred-dispatches:${row.business_date}:${row.canonical_run_id}`
-  const deferredDispatches = deferredFailure
+  // A stale run outside the window is counted like a deferred failure: a finalizer that keeps dying
+  // must not be relaunched on every fence expiry.
+  const counted = deferredFailure || outsideWindow
+  const deferredKey = outsideWindow
+    ? `strategy-learning:watchdog-stale-running-dispatches:${row.business_date}:${row.canonical_run_id}`
+    : `strategy-learning:watchdog-deferred-dispatches:${row.business_date}:${row.canonical_run_id}`
+  const deferredDispatches = counted
     ? Number.parseInt((await env.KV.get(deferredKey)) ?? '0', 10) || 0
     : 0
-  if (deferredFailure && !options.overrideBackoff) {
+  if (counted && !options.overrideBackoff) {
     const gate = strategyLearningDeferredRetryGate(row, deferredDispatches)
     if (gate.action === 'exhausted') {
       const lastError = String(row.last_error).replace(/status=/gi, 'status:').replace(/\s+/g, '_').slice(0, 300)
@@ -328,7 +424,7 @@ async function evaluateRecoveryCandidate(
       : blocked('running', 'awaiting_similarity_artifact',
         `date=${row.business_date} reason=awaiting_similarity_artifact attempts=${deferredDispatches}`)
   }
-  return { dispatch: true, deferredFailure, deferredDispatches, deferredKey }
+  return { dispatch: true, deferredFailure, outsideWindow, deferredDispatches, deferredKey }
 }
 
 function dispatchFenceKey(row: StrategyLearningRecoveryRow): string {
@@ -344,7 +440,8 @@ export async function runStrategyLearningRecoveryWatchdog(
     throw new Error(`invalid_strategy_learning_watchdog_date:${requestedDate}`)
   }
   const opsDb = databaseForDataDomain(env, 'ops')
-  const candidates = await loadRecoveryCandidates(opsDb, requestedDate)
+  const windowStart = await strategyLearningRecoveryWindowStart(env)
+  const candidates = await loadRecoveryCandidates(opsDb, windowStart, requestedDate)
   const row = candidates[0] ?? null
   const decision = strategyLearningRecoveryDecision(row)
   if (!row) {
@@ -415,7 +512,8 @@ export async function runStrategyLearningRecoveryWatchdog(
     const candidateDecision = first ? decision : strategyLearningRecoveryDecision(candidate)
     if (!candidateDecision.resume) {
       if (candidateDecision.reason.startsWith('run_error:') || candidateDecision.reason === 'recoverable_progress_invalid') {
-        // Recorded only: walk rows are queued/running, so the propagation's guarded UPDATE
+        // Recorded only: walk rows are queued/running (error rows sort first and stop at
+        // blockTerminalRun above), so the propagation's guarded UPDATE
         // (learning status='error') would be a no-op that still rewrites the root receipt.
         blockedCandidates.push({ row: candidate, outcome: {
           dispatch: false, status: 'error', token: candidateDecision.reason,
@@ -429,7 +527,8 @@ export async function runStrategyLearningRecoveryWatchdog(
       } })
       continue
     }
-    const outcome = await evaluateRecoveryCandidate(env, opsDb, candidate, options, first)
+    const outcome = await evaluateRecoveryCandidate(env, opsDb, candidate, options, first,
+      !requestedDate && candidate.business_date < windowStart)
     if ('token' in outcome) {
       blockedCandidates.push({ row: candidate, outcome })
       continue
@@ -456,7 +555,7 @@ async function dispatchRecovery(
   outcome: Extract<CandidateOutcome, { dispatch: true }>,
   options: StrategyLearningRecoveryOptions,
 ): Promise<string> {
-  if (outcome.deferredFailure) {
+  if (outcome.deferredFailure || outcome.outsideWindow) {
     await env.KV.put(outcome.deferredKey, String(outcome.deferredDispatches + 1), {
       expirationTtl: DEFERRED_FAILURE_DISPATCH_TTL_SECONDS,
     })
@@ -482,6 +581,7 @@ async function dispatchRecovery(
     `reason=${decision.reason}`,
     `attempts=${Number(row.attempt_count ?? 0)}`,
     ...(outcome.deferredFailure ? [`deferred_dispatch=${outcome.deferredDispatches + 1}/${DEFERRED_FAILURE_MAX_DISPATCHES}`] : []),
+    ...(outcome.outsideWindow ? [`outside_window_dispatch=${outcome.deferredDispatches + 1}/${DEFERRED_FAILURE_MAX_DISPATCHES}`] : []),
     ...(options.overrideBackoff ? ['override_backoff=true'] : []),
     `cursor=${row.cursor_symbol ?? ''}`,
     `production_authority_intent=${Number(row.production_authority_intent ?? 0) === 1}`,

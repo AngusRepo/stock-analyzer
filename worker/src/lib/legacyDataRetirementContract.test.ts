@@ -5,6 +5,7 @@ const strategy = readFileSync('src/lib/legacyStrategyEvidenceMigration.ts', 'utf
 const retirement = readFileSync('src/lib/legacyHotDataRetirement.ts', 'utf8')
 const archive = readFileSync('src/lib/auditJsonArchive.ts', 'utf8')
 const dashboard = readFileSync('src/routes/dashboardReadRoutes.ts', 'utf8')
+const predictionsReader = readFileSync('src/lib/retentionPredictionsReader.ts', 'utf8')
 const manifest = readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')
 
 assert.match(strategy, /writeEvidenceArtifact/)
@@ -29,7 +30,7 @@ assert.match(retirement, /destructive_step_requires_verified_artifact: true/)
 assert.match(retirement, /LEGACY_HOT_DATA_RETIREMENT_CONFIRM_PHRASE/)
 assert.match(retirement, /const dryRun = options\.dryRun !== false/)
 assert.ok(
-  retirement.indexOf('await archiveRows') < retirement.indexOf("deleteLegacyCutoverRows(env.DB, input.table"),
+  retirement.indexOf('await archiveRows') < retirement.indexOf("deleteLegacyCutoverRows(legacyShadowSource(env), input.table"),
   'archive/readback must precede generic D1 retirement deletes',
 )
 assert.match(retirement, /prediction_date_inference_forbidden: true/)
@@ -68,13 +69,17 @@ assert.match(archive, /strategy_decision_log\.context_id IS NOT NULL/)
 assert.match(archive, /strategy_decision_log\.evidence_artifact_id IS NOT NULL/)
 assert.match(archive, /cursor\?\.backlog_remaining/)
 assert.match(archive, /loadCandidateRows\(targetDb, target, cutoffDate, limitPerTable, minBlobBytes, null\)/)
-assert.match(dashboard, /prediction_date IS NOT NULL/)
+assert.match(dashboard, /readStockModelSignals\(c\.env, id, signalLimit\)/)
+assert.match(predictionsReader, /prediction_date IS NOT NULL/)
 assert.doesNotMatch(dashboard, /COALESCE\(prediction_date, substr\(generated_at/)
-assert.match(manifest, /"id": "legacy-strategy-evidence-migration"/)
-assert.match(manifest, /"id": "legacy-hot-data-retirement"/)
-const scheduledRetirement = JSON.parse(manifest).jobs.find((job: { id?: string }) => (
-  job.id === 'legacy-hot-data-retirement'
-))
-assert.ok(scheduledRetirement)
-assert.doesNotMatch(String(scheduledRetirement.query ?? ''), /confirm_retirement=/)
-assert.match(String(scheduledRetirement.description ?? ''), /read-only/)
+assert.doesNotMatch(predictionsReader, /COALESCE\(prediction_date, substr\(generated_at/)
+// D9 step 4: the scheduled read-only audit root is retired; the task stays manual-only.
+const parsedManifest = JSON.parse(manifest)
+// The strategy migration cursor completed on 11/07 and its job was deleted; a scheduler sync must not recreate it.
+assert.ok(parsedManifest.deleteJobIds.includes('legacy-strategy-evidence-migration'))
+assert.ok(!parsedManifest.jobs.some((job: { id?: string }) => job.id === 'legacy-strategy-evidence-migration'))
+assert.ok(parsedManifest.deleteJobIds.includes('legacy-hot-data-retirement'))
+assert.ok(!parsedManifest.jobs.some((job: { id?: string }) => job.id === 'legacy-hot-data-retirement'))
+assert.ok(!parsedManifest.jobs.some((job: { task?: string; query?: string }) => (
+  job.task === 'legacy-hot-data-retirement' || /confirm_retirement=/.test(String(job.query ?? ''))
+)))

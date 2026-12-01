@@ -2,7 +2,7 @@ from __future__ import annotations
 from .formal_feature_contract import metadata_feature_valid, FEATURE131_SEMANTIC, LEGACY_SEMANTIC
 
 import json
-from services.alpha_model_roster import model_order, SUPPORTED_MODELS
+from services.alpha_model_roster import model_order, SERVABLE_MODELS
 import os
 import re
 from datetime import datetime, timezone
@@ -71,6 +71,9 @@ ARTIFACT_EXTENSIONS = {
     "iTransformer": "zip",
     "TimesFM": "json",
 }
+# N13: a served market-conditioner challenger keeps its base family's runtime format.
+from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
+ARTIFACT_EXTENSIONS.update({alias: ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
 
 
 def _d1_env_configured() -> bool:
@@ -238,7 +241,7 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
         return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_ext}"
     if _artifact_checksum(artifact) is None:
         return "artifact_checksum_missing_or_invalid"
-    if model_name in SUPPORTED_MODELS:
+    if model_name in SERVABLE_MODELS:
         if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
             return "artifact_candidate_type_not_canonical_oof_release"
         metadata = _artifact_metadata(artifact)
@@ -260,6 +263,17 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
                     f"artifact_gnn_graph_semantic_{graph_semantic or 'missing'}_"
                     f"expected_{FORMAL_GNN_GRAPH_SEMANTIC_VERSION}"
                 )
+    if model_name in _CHALLENGER_BASE:
+        if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
+            return "artifact_candidate_type_not_canonical_oof_release"
+        metadata = _artifact_metadata(artifact)
+        target_semantic = str(metadata.get("target_semantic_version") or "").strip()
+        if target_semantic != LABEL_SCHEMA_VERSION:
+            return f"artifact_target_semantic_{target_semantic or 'missing'}_expected_{LABEL_SCHEMA_VERSION}"
+        from services.active8_release_model_profiles import market_challenger_metadata_blocker
+        reason = market_challenger_metadata_blocker(model_name, metadata)
+        if reason:
+            return f"artifact_market_challenger_{reason}_invalid"
     if artifact_role == "l2_feature_sidecar":
         from services.timesfm_evidence_contract import verified_evidence
         if (str(artifact.get("candidate_type") or "") != "timesfm_l175_l2_feature_release"
@@ -400,6 +414,11 @@ def build_pool_from_champion_pointers(
         "models": {},
         "l2_feature_sidecars": {},
     }
+    from services.alpha_model_roster import is_r33_roster
+    if is_r33_roster(tuple(required_models)):
+        # The published R33 roster this pool was resolved for; consumers check the pool against
+        # it (daily_pipeline_v2._pool_roster) instead of the training constant R33_MODELS.
+        pool["model_order"] = list(required_models)
     pointer_by_model = {str(row.get("model_name")): row for row in pointers if row.get("model_name")}
     artifacts_by_id = {str(row.get("artifact_id")): row for row in artifacts if row.get("artifact_id")}
 

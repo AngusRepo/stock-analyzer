@@ -15,6 +15,7 @@ const workbench = fs.readFileSync(
   path.join(frontend, 'components', 'model-pool', 'ModelPoolNewFlowWorkbench.tsx'),
   'utf8',
 )
+const presentation = fs.readFileSync(path.join(frontend, 'lib', 'modelPoolPresentation.ts'), 'utf8')
 const dashboardReadRoutes = fs.readFileSync(
   path.join(root, 'worker', 'src', 'routes', 'dashboardReadRoutes.ts'),
   'utf8',
@@ -29,13 +30,16 @@ const migration = fs.readFileSync(
 )
 
 assert(page.includes('ModelPoolNewFlowWorkbench'), 'Model Pool must render the canonical V5 cockpit')
-assert(page.includes('ModelPoolWorkbenchSnapshot'), 'Model Pool must hydrate one complete evidence snapshot')
-assert(page.includes('Promise.allSettled'), 'Model Pool evidence feeds must refresh together')
+// 2026-11-26: one verified controller observation, served as summary + evidence of the same snapshot id.
+assert(page.includes('ModelPoolWorkbenchSummaryResponse') && page.includes('evidenceQuery.data?.snapshot?.id === snapshotId'), 'Model Pool must hydrate both halves of one complete evidence snapshot')
+assert(page.includes('modelPoolApi.workbenchSummary(true)') && page.includes('modelUpgradeStatus.refetch()'), 'Model Pool evidence feeds must refresh together')
 assert(!page.includes('<PromotionQueuePanelV2'), 'Legacy per-artifact promotion queue must stay retired')
 
-assert(workbench.includes('V5 serving bundle vs latest retrain'), 'Model Pool must separate serving bundle from retrain evidence')
+// 2026-12-01 mock 版面：主表「retrain vs 正式」欄＋明細「三個版本的 OOS IC」（正式／最新 retrain／候選）。
+assert(workbench.includes('retrain vs 正式') && workbench.includes('三個版本的 OOS IC'), 'Model Pool must separate serving bundle from retrain evidence')
 assert(workbench.includes('row?.oof_full_fit_release_candidate ?? null'), 'Base evidence must use immutable OOF releases only')
-assert(workbench.includes("readiness === 'validation_failed'"), 'Failed V5 bundle validation must be explicit')
+// 2026-12-01：pointer readiness 的中文對照集中在 modelPoolPresentation；validation_failed 顯示為失敗（菱形＋fail 色）。
+assert(presentation.includes("validation_failed: { label: '組合驗證未過', tone: 'fail' }") && workbench.includes('pointerReadinessLabel(pointer?.readiness)'), 'Failed V5 bundle validation must be explicit')
 assert(!workbench.includes('row?.serving_release_artifact ?? selectionCandidate(row)'), 'Legacy serving pointers must not enter V5 evidence')
 
 assert(api.includes('latest_validation_attempt?:'), 'Frontend API must expose the immutable validation attempt')

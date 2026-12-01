@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { scopedPaperDatabase } from './paperExecutionScope'
+import { dataDomainControlPlaneDatabase, requireLegacyDatabase, requireLegacyShadowSource } from './legacyDatabase'
 
 export type DataDomain = 'core' | 'market' | 'learning' | 'ops' | 'execution' | 'paper' | 'research'
 
@@ -72,7 +73,7 @@ export function dataDomainProjectionContractReady(domain: DataDomain): boolean {
 }
 const DOMAIN_TABLES: Record<DataDomain, ReadonlySet<string>> = {
   core: new Set([
-    'users', 'stocks', 'watchlist', 'risk_metrics', 'alert_rules', 'market_risk', 'market_risk_quality_v1',
+    'users', 'stocks', 'watchlist', 'risk_metrics', 'alert_rules', 'market_risk', 'market_risk_quality_v1', 'market_risk_stress_v2',
     'chat_sessions', 'chat_messages', 'alert_notifications', 'daily_recommendations',
   ]),
   market: new Set([
@@ -83,7 +84,7 @@ const DOMAIN_TABLES: Record<DataDomain, ReadonlySet<string>> = {
     'sector_taxonomy_membership_snapshots_v1', 'sector_taxonomy_snapshot_runs_v1',
   ]),
   learning: new Set([
-    'rfs_sparse_comparisons_v1', 'rfs_sparse_outcomes_v1', 'l4_opb_arm_replay_v1',
+    'rfs_sparse_comparisons_v1', 'rfs_sparse_outcomes_v1', 'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'l4_opb_arm_replay_verdicts_v1', 'l4_opb_arm_replay_runs_v1', 'l4_opb_arm_replay_retry_v1', 'r33_roster_selection_v1',
     'predictions', 's12_replay_trade_outcomes', 's12_structure_snapshots',
     's12_tw_calibration_runs', 's12_tw_calibration_artifacts', 'state_space_shadow_results',
     'state_space_v2_runs', 'state_space_v2_observations', 'state_space_v2_evaluations',
@@ -253,6 +254,7 @@ const EXTENDED_PRODUCTION_TABLE_OWNERSHIP: readonly TableOwnershipMetadata[] = [
   { table: 's12_replay_cold_batches_v1', domain: 'learning', disposition: 'compact_projection', route_ready: true, shadow_ready: false },
   { table: 's12_replay_cold_identities_v1', domain: 'learning', disposition: 'compact_projection', route_ready: true, shadow_ready: false },
   { table: 's12_replay_cold_rewards_v1', domain: 'learning', disposition: 'compact_projection', route_ready: true, shadow_ready: false },
+  { table: 'prediction_cold_stats_v1', domain: 'learning', disposition: 'compact_projection', route_ready: true, shadow_ready: false },
   { table: 's12_calibration_work_v1', domain: 'learning', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 's12_calibration_work_current_v1', domain: 'learning', disposition: 'full_scalar', route_ready: true, shadow_ready: false },
   { table: 's12_calibration_work_rows_v1', domain: 'learning', disposition: 'active_window', route_ready: true, shadow_ready: false },
@@ -312,7 +314,7 @@ export const POST_CUTOVER_NATIVE_TABLES: Partial<Record<DataDomain, ReadonlySet<
   // populated only after the split, so routing/schema readiness includes them
   // while the legacy-to-domain backfill drain must skip them.
   learning: new Set([
-    'rfs_sparse_comparisons_v1', 'rfs_sparse_outcomes_v1', 'l4_opb_arm_replay_v1',
+    'rfs_sparse_comparisons_v1', 'rfs_sparse_outcomes_v1', 'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'l4_opb_arm_replay_verdicts_v1', 'l4_opb_arm_replay_runs_v1', 'l4_opb_arm_replay_retry_v1', 'r33_roster_selection_v1',
     'entry_model_replay_reports',
     'price_horizon_labels_v2',
     'price_horizon_label_rejections_v2',
@@ -339,7 +341,7 @@ export const POST_CUTOVER_NATIVE_TABLES: Partial<Record<DataDomain, ReadonlySet<
     'ga_optimizer_shadow_runs_v1',
     'strategy_evidence_gap_dispositions_v1',
   ]),
-  core: new Set(['market_risk_quality_v1']),
+  core: new Set(['market_risk_quality_v1', 'market_risk_stress_v2']),
   market: new Set([
     // Append-only knowledge-time rows start at domain creation; mutable legacy revenue cannot seed them.
     'canonical_revenue_observations_v2',
@@ -581,7 +583,10 @@ export function databaseForDataDomain(
     strictRequested: String(env.MULTI_D1_STRICT ?? '').toLowerCase() === 'true',
     routingReady: dataDomainRoutingContractReady(domain),
   })
-  if (route === 'legacy') return env.DB
+  // Inactive/non-strict routing (production runs all seven domains strict, so this is
+  // only reachable from partial envs). It reads the legacy DB while bound and
+  // fails closed once the binding is gone, never handing back a null database.
+  if (route === 'legacy') return requireLegacyDatabase(env, `data_domain_inactive_route:${domain}`)
   const selected = bindings[domain]
   if (selected) return selected
   throw new Error(`data_domain_binding_missing:${domain}`)
@@ -592,10 +597,15 @@ export function databaseForTable(
   tableName: string,
 ): D1Database {
   const table = tableName.trim().toLowerCase()
-  if (LEGACY_CONTROL_PLANE_TABLES.has(table)) return env.DB
+  if (LEGACY_CONTROL_PLANE_TABLES.has(table)) {
+    // control_revisions + its triggers exist only in legacy (migration-era).
+    return table === 'data_domain_control_revisions'
+      ? requireLegacyShadowSource(env, 'data_domain_control_revisions')
+      : dataDomainControlPlaneDatabase(env)
+  }
   const ownership = tableOwnershipMetadata(table)
   if (!ownership) throw new Error(`unowned_data_domain_table:${table}`)
-  if (!ownership.route_ready) return env.DB
+  if (!ownership.route_ready) return requireLegacyDatabase(env, `table_not_route_ready:${table}`)
   return databaseForDataDomain(env, ownership.domain)
 }
 export function assertSingleDomainOwnership(tableNames: string[]): void {

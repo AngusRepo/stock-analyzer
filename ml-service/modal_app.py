@@ -10,6 +10,7 @@ Common local commands:
 """
 import math
 import os
+import time
 import modal
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,38 @@ from app.callback_security import (
     sanitize_callback_error,
     sanitize_callback_url,
 )
+
+def _now() -> float:
+    return time.time()
+
+
+# container_elapsed_s: the container time Python can observe for one input, a lower bound
+# of what Modal bills. It starts at this module's import (the container's Python-side cold
+# start) for the first input, or at the previous input's end on a warm container, and stops
+# when the input returns or raises. Not seen: boot before the import (scheduling, image,
+# GPU attach) and the idle scaledown after the last input. Queueing is not billed.
+_CONTAINER_STARTED_AT = _now()
+_container_idle_since: float | None = None
+
+
+def _input_billing_start() -> float:
+    return _container_idle_since or _CONTAINER_STARTED_AT
+
+
+def _container_elapsed_s(billing_start: float) -> float:
+    global _container_idle_since
+    _container_idle_since = _now()
+    return round(_container_idle_since - billing_start, 3)
+
+
+def _tag_container_time(exc: BaseException, billing_start: float) -> None:
+    """A raising input still ends its container time; the caller reads it off the exception."""
+    elapsed = _container_elapsed_s(billing_start)
+    try:
+        exc.container_elapsed_s = elapsed
+    except Exception:
+        pass
+
 
 # Local code mounted into the Modal image during deploy.
 _LOCAL_APP_DIR     = Path(__file__).parent / "app"
@@ -167,6 +200,15 @@ except Exception:
     print("[modal_app] stockvision-retrain-callback secret not found, legacy retrain callback auth remains active")
     retrain_callback_secret = modal.Secret.from_dict({})
 
+# The public web app (fastapi_app) only. No from_dict fallback: a missing secret must fail
+# the deploy, never serve the HTTP routes with an empty token (app/main.py fails closed too).
+#   modal secret create stockvision-ml-service-token ML_SERVICE_SECRET=<token>
+ML_SERVICE_TOKEN_SECRET = "stockvision-ml-service-token"
+ml_service_token_secret = modal.Secret.from_name(
+    ML_SERVICE_TOKEN_SECRET,
+    required_keys=["ML_SERVICE_SECRET"],
+)
+
 runtime_env_secret = modal.Secret.from_dict({
     key: value
     for key, value in {
@@ -177,6 +219,8 @@ runtime_env_secret = modal.Secret.from_dict({
         "FINLAB_SESSION_ID": os.environ.get("FINLAB_SESSION_ID", "").strip(),
         # Chip PIT daily log (docs/chip-pit-contract.md): on for every deploy; deploy with =0 to turn it off.
         "CHIP_PIT_DAILY_RECORD": os.environ.get("CHIP_PIT_DAILY_RECORD", "1").strip(),
+        # Breeze2 remote-code pin (40-hex Hub commit); unset keeps model execution off.
+        "BREEZE2_REASON_MODEL_REVISION": os.environ.get("BREEZE2_REASON_MODEL_REVISION", "").strip(),
     }.items()
     if value
 })
@@ -524,6 +568,16 @@ def _combine_tree_child_oos_artifacts(child_results: dict[str, dict], payload: d
         return None, str(exc)
 
 
+def _release_train_groups(verified_release_contract: dict, *, artifact_lifecycle_only: bool) -> list:
+    """The verified contract's train groups. A roster S without tree/sequence groups (e.g. TabM+GNN)
+    must run artifact-lifecycle only: an empty train_model_groups would fall back to the default
+    groups and train models the contract does not name."""
+    groups = list(verified_release_contract["train_groups"])
+    if not groups and not artifact_lifecycle_only:
+        raise RuntimeError("release_training_contract_lifecycle_only_required")
+    return groups
+
+
 # Modal functions called by Cloud Run Controller through `.map()` / `.remote()`.
 
 # Flow B retrain orchestrator: Cloud Run dispatches the Modal chain for prep,
@@ -651,7 +705,8 @@ def retrain_orchestrator(payload: dict) -> dict:
         verified_release_contract = validate_release_training_contract(release_training_contract)
         if str(verified_release_contract.get("run_date") or "") != str(run_date or ""):
             raise RuntimeError("release_training_contract_run_date_mismatch")
-        payload["train_model_groups"] = list(verified_release_contract["train_groups"])
+        payload["train_model_groups"] = _release_train_groups(
+            verified_release_contract, artifact_lifecycle_only=artifact_lifecycle_only)
         artifact_lifecycle_targets = list(verified_release_contract["artifact_lifecycle_targets"])
         payload["artifact_lifecycle_targets"] = artifact_lifecycle_targets
         result["stages"]["release_training_contract"] = {
@@ -738,6 +793,10 @@ def retrain_orchestrator(payload: dict) -> dict:
     candidate_version = payload.get("candidate_version") or datetime.now(timezone.utc).strftime("v%Y%m%d%H%M%S")
     if journal is not None:
         candidate_version = journal.pin_version(payload, candidate_version)
+
+    def _lifecycle_spawn(model_name, function, train_payload):
+        # Early dispatch only: LifecycleDispatch never spawns without a journal.
+        return journal.spawn("lifecycle/" + model_name, function.spawn, train_payload)
 
     def _lifecycle_call(model_name, function, train_payload):
         if journal is not None:
@@ -831,6 +890,61 @@ def retrain_orchestrator(payload: dict) -> dict:
         },
     }
     predict_only_models = dict(PREDICT_ONLY_MODEL_NOTES)
+
+    def _base_artifact_payload(model_name: str) -> dict:
+        return {
+            **(_release_model_payload(model_name) if is_release_train else {}),
+            "gcs_prefix": gcs_prefix,
+            "batch_count": batch_count,
+            "output_model_version": candidate_version,
+            "run_date": run_date,
+            "candidate_type": payload.get("candidate_type"),
+            "release_training_contract": release_training_contract,
+            "dataset_snapshot": payload.get("dataset_snapshot"),
+            "as_of_date": payload.get("as_of_date"),
+            "signal_date_max": payload.get("signal_date_max"),
+            "label_known_at_max": payload.get("label_known_at_max"),
+            **({"pit_certification": payload["pit_certification"]} if payload.get("pit_certification") is not None else {}),
+            **({"pit_contract_version": payload["pit_contract_version"]} if payload.get("pit_contract_version") is not None else {}),
+            "max_prep_stale_days": payload.get("max_prep_stale_days"),
+            "label_horizon_days": label_horizon_days,
+        }
+    def _sequence_seq_len_for_target(model_name: str) -> int:
+        key = f"{model_name.lower()}_seq_len"
+        if payload.get(key):
+            return int(payload[key])
+        if payload.get("sequence_seq_len"):
+            return int(payload["sequence_seq_len"])
+        from app.neuralforecast_sequence_runtime import default_seq_len_for_model
+        return default_seq_len_for_model(model_name)
+
+    # Only these start alongside the train groups, and only when the lifecycle is
+    # journal-backed (Wei, 2026-11-18). The sequence targets, and every target of a run
+    # without a journal, keep the serial call at their place in the lifecycle loop.
+    LIFECYCLE_EARLY_SPAWN = ("GNN", "TabM")
+
+    def _lifecycle_spec(target: str):
+        """Child-backed lifecycle targets: (model, function, payload). Others run in-process."""
+        if target == "GNN":
+            return target, train_gnn_graphsage_universal, _base_artifact_payload(target)
+        if target == "TabM":
+            return target, train_tabm_universal, _base_artifact_payload(target)
+        if target in ("PatchTST", "iTransformer"):
+            if not sequence_records:
+                raise RuntimeError("missing_sequence_records_artifact")
+            function = train_patchtst_universal if target == "PatchTST" else train_itransformer_universal
+            return target, function, {
+                **_base_artifact_payload(target),
+                "sequence_records": sequence_records,
+                "seq_len": _sequence_seq_len_for_target(target),
+                "device": payload.get("sequence_device") or "cuda",
+                "sequence_gcs_prefix": sequence_gcs_prefix,
+                "sequence_batch_count": sequence_batch_count,
+            }
+        return None
+
+    from app.lifecycle_dispatch import LifecycleDispatch
+    lifecycle_dispatch = LifecycleDispatch(_lifecycle_spawn, journal_backed=journal is not None)
     try:
         # Spawn requested training groups in parallel
         handles: dict[str, object] = {}
@@ -862,6 +976,52 @@ def retrain_orchestrator(payload: dict) -> dict:
                 "note": spec["note"],
             }
             print(f"[Orchestrator] Spawned group={group} models={spec['models']}")
+
+        # N13: the roster's servable market-conditioner challengers full-fit like a family, on their
+        # own functions (never the tree group's single container); collected after the groups.
+        market_challenger_handles: dict[str, object] = {}
+        market_challenger_results: dict[str, dict] = {}
+        release_challengers = []
+        if is_release_train:
+            from app import market_conditioner_release as market_release
+            release_challengers = market_release.release_challengers(verified_release_contract["models"])
+        if release_challengers:
+            try:
+                from google.cloud import storage as _gcs
+                from app.training_policy import build_group_train_payload as _group_payload
+                release_prep = market_release.release_prep_manifest(
+                    _gcs.Client().bucket(_get_gcs_bucket_name()), payload.get("dataset_snapshot"))
+                market_blocks = build_market_conditioner_block.remote({"prep_manifest": release_prep})
+                market_children = market_release.release_children(
+                    release_challengers, blocks=market_blocks,
+                    tree_payload=_group_payload(base_train_payload, "tree"),
+                    artifact_payload=_base_artifact_payload, model_payload=_release_model_payload)
+            except Exception as exc:  # noqa: BLE001 - each challenger then has no receipt; completion fails closed.
+                market_children = {alias: {"error": f"{type(exc).__name__}:{str(exc)[:300]}"}
+                                   for alias in release_challengers}
+            market_functions = {
+                market_release.TREE_RELEASE_FUNCTION: train_tree_market_challenger_release,
+                market_release.TABM_RELEASE_FUNCTION: train_tabm_market_challenger_release,
+            }
+            for alias, child in market_children.items():
+                if child.get("error"):
+                    market_challenger_results[alias] = {"model": alias, "error": child["error"]}
+                    continue
+                function = market_functions[child["function"]]
+                market_challenger_handles[alias] = (
+                    journal.spawn("challenger/" + alias, function.spawn, child["payload"])
+                    if journal is not None else function.spawn(child["payload"]))
+            coverage["market_challenger"] = {"status": "running", "models": release_challengers,
+                                             "mergeable": False, "note": "N13 servable market-conditioner challengers"}
+            print(f"[Orchestrator] Spawned market challengers={sorted(market_challenger_handles)} "
+                  f"blocked={sorted(market_challenger_results)}")
+
+        # GNN/TabM are independent of the train groups' results; with a journal, start them
+        # now and still collect them below, in target order, after the groups.
+        lifecycle_dispatch.dispatch(
+            artifact_lifecycle_targets,
+            lambda target: _lifecycle_spec(target) if target in LIFECYCLE_EARLY_SPAWN else None,
+        )
 
         tree_result = {}
         aux_train = {}
@@ -911,6 +1071,23 @@ def retrain_orchestrator(payload: dict) -> dict:
         )
 
         artifact_registrations = dict(tree_result.get("artifact_registrations") or {})
+        for alias, handle in market_challenger_handles.items():
+            try:
+                market_challenger_results[alias] = market_release.release_result(alias, handle.get())
+            except Exception as exc:  # noqa: BLE001 - this challenger only.
+                market_challenger_results[alias] = {"model": alias, "error": f"{type(exc).__name__}:{str(exc)[:300]}"}
+        if release_challengers:
+            market_errors = {alias: outcome["error"] for alias, outcome in market_challenger_results.items()
+                             if outcome.get("error")}
+            coverage["market_challenger"] = {
+                **coverage.get("market_challenger", {}),
+                "status": "error" if market_errors else "ok",
+                "errors": market_errors,
+            }
+            for alias in release_challengers:
+                registration = (market_challenger_results.get(alias) or {}).get("registration")
+                if registration:
+                    artifact_registrations[alias] = registration
         for model_name, group_name in (("DLinear", "dlinear"), ("TimeXer", "timexer"), ("PatchTST", "patchtst")):
             aux_result = aux_train.get(group_name) or {}
             aux_saved = aux_result.get("saved") or {}
@@ -968,34 +1145,9 @@ def retrain_orchestrator(payload: dict) -> dict:
         if artifact_lifecycle_targets:
             lifecycle_results: dict[str, dict] = {}
             lifecycle_errors: dict[str, str] = {}
+            # Stage time is the orchestrator's wait after the train groups (the critical-path
+            # cost of lifecycle); per-target times below carry each child's own duration.
             lifecycle_t0 = time.time()
-
-            def _base_artifact_payload(model_name: str) -> dict:
-                return {
-                    **(_release_model_payload(model_name) if is_release_train else {}),
-                    "gcs_prefix": gcs_prefix,
-                    "batch_count": batch_count,
-                    "output_model_version": candidate_version,
-                    "run_date": run_date,
-                    "candidate_type": payload.get("candidate_type"),
-                    "release_training_contract": release_training_contract,
-                    "dataset_snapshot": payload.get("dataset_snapshot"),
-                    "as_of_date": payload.get("as_of_date"),
-                    "signal_date_max": payload.get("signal_date_max"),
-                    "label_known_at_max": payload.get("label_known_at_max"),
-                    **({"pit_certification": payload["pit_certification"]} if payload.get("pit_certification") is not None else {}),
-                    **({"pit_contract_version": payload["pit_contract_version"]} if payload.get("pit_contract_version") is not None else {}),
-                    "max_prep_stale_days": payload.get("max_prep_stale_days"),
-                    "label_horizon_days": label_horizon_days,
-                }
-            def _sequence_seq_len_for_target(model_name: str) -> int:
-                key = f"{model_name.lower()}_seq_len"
-                if payload.get(key):
-                    return int(payload[key])
-                if payload.get("sequence_seq_len"):
-                    return int(payload["sequence_seq_len"])
-                from app.neuralforecast_sequence_runtime import default_seq_len_for_model
-                return default_seq_len_for_model(model_name)
 
             def _validate_timesfm_config() -> dict:
                 import hashlib
@@ -1122,37 +1274,18 @@ def retrain_orchestrator(payload: dict) -> dict:
                 if not target:
                     continue
                 target_t0 = time.time()
+                collected = None
+
+                def _target_timing(error=None) -> dict:
+                    if not lifecycle_dispatch.dispatched(target):
+                        return {"elapsed_s": round(time.time() - target_t0, 3)}
+                    return {"elapsed_s": lifecycle_dispatch.elapsed_s(target, collected, error),
+                            "wall_since_dispatch_s": lifecycle_dispatch.wall_since_dispatch_s(target)}
                 try:
-                    if target == "GNN":
-                        train_payload = _base_artifact_payload(target)
-                        lifecycle_results[target] = _lifecycle_call(target, train_gnn_graphsage_universal, train_payload)
-                    elif target == "TabM":
-                        train_payload = _base_artifact_payload(target)
-                        lifecycle_results[target] = _lifecycle_call(target, train_tabm_universal, train_payload)
-                    elif target == "PatchTST":
-                        if not sequence_records:
-                            raise RuntimeError("missing_sequence_records_artifact")
-                        train_payload = {
-                            **_base_artifact_payload(target),
-                            "sequence_records": sequence_records,
-                            "seq_len": _sequence_seq_len_for_target(target),
-                            "device": payload.get("sequence_device") or "cuda",
-                            "sequence_gcs_prefix": sequence_gcs_prefix,
-                            "sequence_batch_count": sequence_batch_count,
-                        }
-                        lifecycle_results[target] = _lifecycle_call(target, train_patchtst_universal, train_payload)
-                    elif target == "iTransformer":
-                        if not sequence_records:
-                            raise RuntimeError("missing_sequence_records_artifact")
-                        train_payload = {
-                            **_base_artifact_payload(target),
-                            "sequence_records": sequence_records,
-                            "seq_len": _sequence_seq_len_for_target(target),
-                            "device": payload.get("sequence_device") or "cuda",
-                            "sequence_gcs_prefix": sequence_gcs_prefix,
-                            "sequence_batch_count": sequence_batch_count,
-                        }
-                        lifecycle_results[target] = _lifecycle_call(target, train_itransformer_universal, train_payload)
+                    if lifecycle_dispatch.dispatched(target):
+                        collected = lifecycle_results[target] = lifecycle_dispatch.collect(target)
+                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer"):
+                        lifecycle_results[target] = _lifecycle_call(*_lifecycle_spec(target))
                     elif target == "TimesFM":
                         lifecycle_results[target] = _validate_timesfm_config()
                     else:
@@ -1163,7 +1296,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                         }
                     if isinstance(lifecycle_results.get(target), dict) and lifecycle_results[target].get("error"):
                         raise RuntimeError(str(lifecycle_results[target].get("error")))
-                    lifecycle_results[target]["elapsed_s"] = round(time.time() - target_t0, 3)
+                    lifecycle_results[target].update(_target_timing())
                     print(f"[Orchestrator] Artifact lifecycle ok target={target}")
                 except Exception as e:
                     lifecycle_errors[target] = str(e)
@@ -1171,7 +1304,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                         "status": "error",
                         "model": target,
                         "error": str(e),
-                        "elapsed_s": round(time.time() - target_t0, 3),
+                        **_target_timing(e),
                     }
                     print(f"[Orchestrator] Artifact lifecycle failed target={target}: {e}")
 
@@ -1291,6 +1424,14 @@ def retrain_orchestrator(payload: dict) -> dict:
     except Exception as e:
         print(f"[Orchestrator] Train failed: {e}")
         result["stages"]["train"] = {"status": "error", "error": str(e)}
+        # The serial path never started lifecycle children on this failure; leave their
+        # stage as planned and adopt none of their results. Early children exist only with
+        # a journal, which keeps them recorded under this run_id (see abandon).
+        lifecycle_dispatch.abandon()
+    except BaseException:
+        # Input cancellation / interpreter exit: same rule, then let it propagate.
+        lifecycle_dispatch.abandon()
+        raise
 
     if is_release_train:
         try:
@@ -2464,12 +2605,18 @@ def gnn_graphsage_universal_predict(payload: dict) -> dict:
 )
 def train_gnn_graphsage_universal(payload: dict) -> dict:
     """Formal GraphSAGE artifact training and model_pool registration."""
-    _setup_env()
-    cache_receipt = _prepare_training_input_cache_for_payload(payload)
-    from app.gnn_training import train_graphsage_universal
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.gnn_training import train_graphsage_universal
 
-    result = train_graphsage_universal(payload or {})
-    result["training_input_cache"] = cache_receipt
+        result = train_graphsage_universal(payload or {})
+        result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)  # still raised as before
+        raise
     return result
 
 
@@ -2484,17 +2631,24 @@ def train_gnn_graphsage_universal(payload: dict) -> dict:
 )
 def train_tabm_universal(payload: dict) -> dict:
     """Formal TabM torch artifact training and model_pool registration."""
-    _setup_env()
-    cache_receipt = _prepare_training_input_cache_for_payload(payload)
-    from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)  # still raised as before
+        raise
 
     try:
         result = _train_tabm_universal(payload or {})
         result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
         return result
     except Exception as e:
         import traceback
-        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_tabm_universal", "training_input_cache": cache_receipt}
+        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_tabm_universal",
+                "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
 
 
 @app.function(
@@ -2766,6 +2920,19 @@ def build_market_conditioner_block(payload: dict) -> dict:
     return build_blocks(storage.Client().bucket(_get_gcs_bucket_name()), payload["prep_manifest"])
 
 
+@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+def precheck_market_conditioner_release(payload: dict) -> dict:
+    """N13 pre-seal precheck (read-only): can each servable challenger's arm build and cover its
+    full-fit block from the release prep? payload: dataset_snapshot {manifest_path, manifest_checksum},
+    through (the full-fit's last signal date), optional aliases. Never reads OOF performance."""
+    _setup_env()
+    from google.cloud import storage
+    from app.market_conditioner_release import market_challenger_block_precheck
+    return market_challenger_block_precheck(
+        storage.Client().bucket(_get_gcs_bucket_name()), payload.get("dataset_snapshot"),
+        through=str(payload.get("through") or ""), aliases=payload.get("aliases"))
+
+
 @app.function(
     volumes=TRAINING_INPUT_CACHE_VOLUMES,
     cpu=2,
@@ -2809,6 +2976,60 @@ def train_tabm_market_challenger(payload: dict) -> dict:
         return {**tabm_challenger_result(result, identity), "training_input_cache": cache_receipt}
     except Exception as e:
         return {"error": str(e)[:2000], "type": "tabm_market_challenger", "training_input_cache": cache_receipt}
+
+
+# N13: full-fit of a servable market-conditioner challenger the roster selection admitted. Own
+# functions, so a challenger never queues in the release tree group's one container.
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=2,
+    memory=16384,        # as train_wf_tree_market_challenger: apply_block copies the prep matrix.
+    timeout=5400,        # as train_tree_models (R33 full-fit tree: holdout fit + full-history refit).
+    scaledown_window=60,
+    max_containers=6,    # the six tree challengers of S in parallel.
+)
+def train_tree_market_challenger_release(payload: dict) -> dict:
+    """One tree challenger full-fit: the base family on the release payload plus its arm, saved
+    and registered under the alias (app.market_conditioner_release)."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.market_conditioner_release import release_identity, release_result
+    from app.use_cases import train_universal_from_gcs as _train, UniversalTrainRequest
+    alias = str(payload.get("oof_model_alias") or "")
+    try:
+        identity = release_identity(alias, payload.get("market_conditioner") or {})
+        fields = {key: value for key, value in payload.items() if key != "market_conditioner"}
+        result = _train(UniversalTrainRequest(**fields), market_conditioner=identity)
+        return {**release_result(alias, result), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"model": alias, "error": str(e)[:2000], "type": "tree_market_challenger_release",
+                "training_input_cache": cache_receipt}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=16384,
+    gpu="L4",
+    timeout=7200,        # as train_tabm_universal.
+    scaledown_window=60,
+    max_containers=3,    # the three TabM challengers of S in parallel.
+)
+def train_tabm_market_challenger_release(payload: dict) -> dict:
+    """TabM challenger full-fit under the alias (app.market_conditioner_release)."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.market_conditioner_release import release_identity, release_result
+    from app.tabm_training import train_tabm_universal as _train_tabm_universal
+    alias = str(payload.get("oof_model_alias") or "")
+    try:
+        identity = release_identity(alias, payload.get("market_conditioner") or {})
+        fields = {key: value for key, value in payload.items() if key != "market_conditioner"}
+        result = _train_tabm_universal(fields, market_conditioner=identity)
+        return {**release_result(alias, result), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"model": alias, "error": str(e)[:2000], "type": "tabm_market_challenger_release",
+                "training_input_cache": cache_receipt}
 
 
 @app.function(
@@ -3754,6 +3975,12 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             evidence["artifact_contract_gap_folds"] = artifact_contract_gaps
         per_model_promotion_evidence[model_name] = evidence
 
+    # N13: a servable challenger the roster selection admits full-fits like a family, so it needs the
+    # same outer-OOF evidence; kept under its own key so the family aggregate (eligibility, readiness)
+    # is unchanged.
+    from app.market_conditioner_release import challenger_promotion_evidence
+    challenger_evidence = challenger_promotion_evidence(all_results, _date_cluster_ics, build_model_cpcv_evidence)
+
     # 2026-04-19 N2: aggregate per-window FS stats
     fs_stats = []
     for wr in all_results:
@@ -3797,6 +4024,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         "reused_folds": len(reused_windows),
         "new_folds": len(new_by_id),
         "per_model_promotion_evidence": per_model_promotion_evidence,
+        **({"challenger_promotion_evidence": challenger_evidence} if challenger_evidence else {}),
         "full_fit_eligible_models": [
             model_name
             for model_name, evidence in per_model_promotion_evidence.items()
@@ -4232,6 +4460,13 @@ def train_patchtst_universal(payload: dict) -> dict:
             patch_len=payload.get("patch_len"),
             stride=payload.get("stride"),
             revin=payload.get("revin"),
+            hidden_size=payload.get("hidden_size"),
+            encoder_layers=payload.get("encoder_layers"),
+            n_heads=payload.get("n_heads"),
+            linear_hidden_size=payload.get("linear_hidden_size"),
+            dropout=payload.get("dropout"),
+            # R33 attestation and complete-horizon training both key off this flag.
+            nf_require_complete_horizon=payload.get("nf_require_complete_horizon"),
             candidate_type=payload.get("candidate_type"),
             release_training_contract=payload.get("release_training_contract"),
             dataset_snapshot=payload.get("dataset_snapshot"),
@@ -4893,7 +5128,11 @@ def finlab_v4_backfill(payload: dict) -> dict:
             if isinstance(parsed, dict):
                 result.update(parsed)
                 break
-        if payload.get("write_d1", True):
+        if payload.get("write_d1", True) and payload.get("post_writebacks", True) is False:
+            # M6: a taxonomy-only refresh owns neither the daily macro context nor that day's evidence.
+            result["macro_context_writeback"] = {"status": "skipped", "reason": "post_writebacks_false"}
+            result["external_evidence_writeback"] = {"status": "skipped", "reason": "post_writebacks_false"}
+        elif payload.get("write_d1", True):
             try:
                 result["macro_context_writeback"] = _write_finlab_macro_context_to_d1()
             except Exception as exc:
@@ -5070,6 +5309,7 @@ def finlab_v4_training_capture(payload: dict) -> dict:
     timeout=1800,     # Optuna signal/SLTP trials can take several minutes.
     scaledown_window=60,
     max_containers=2,
+    secrets=[ml_service_token_secret],
 )
 @modal.concurrent(max_inputs=4)
 @modal.asgi_app()

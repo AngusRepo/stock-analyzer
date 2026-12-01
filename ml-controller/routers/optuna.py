@@ -19,6 +19,7 @@ GCP Scheduler monthly groc `first saturday of month 16:00` 會 call 這個路徑
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import logging
+import math
 import os
 import re
 import sys
@@ -40,7 +41,7 @@ MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 from services.alpha_quality_policy import alpha_quality_policy
-from services.alpha_policy_search import build_alpha_policy_candidate, load_alpha_outcome_rows
+from services.alpha_policy_search import build_alpha_policy_candidate, kv_extreme_vol_threshold, load_alpha_outcome_rows
 from services.ga_optimizer_service import (
     GAOptimizerRequest,
     mark_ga_candidate_validation_unavailable,
@@ -310,6 +311,12 @@ def _optuna_data_access_meta(
     return resolve_research_data_access(lane=lane, kind=kind, mode=mode).to_dict()
 
 
+def _observed_closes(values: list[Any]) -> list[float]:
+    """Drop sessions without an observed close (NULL/NaN) instead of crashing or feeding NaN."""
+    closes = [float(v) for v in values if v is not None]
+    return [c for c in closes if math.isfinite(c)]
+
+
 def _load_rrg_inputs_from_snapshot(
     manifest: dict[str, Any],
     *,
@@ -340,7 +347,7 @@ def _load_rrg_inputs_from_snapshot(
     )
     prices_by_stock: dict[str, list[float]] = {}
     for symbol in counts.get_column("symbol").to_list():
-        closes = (
+        closes = _observed_closes(
             prices
             .filter(pl.col("symbol") == symbol)
             .sort("date")
@@ -873,10 +880,13 @@ def run_rrg(req: OptunaReq = Body(default=OptunaReq())):
             top_n=policy.rrg_top_stock_count,
             limit_per_stock=policy.rrg_stock_price_limit,
         )
-        prices_by_stock = {
-            str(stock["symbol"]): [float(row["close"]) for row in stock["rows"]]
+        observed = {
+            str(stock["symbol"]): _observed_closes([row.get("close") for row in stock["rows"]])
             for stock in top_stocks
-            if len(stock["rows"]) >= policy.rrg_top_stock_min_rows
+        }
+        prices_by_stock = {
+            symbol: closes for symbol, closes in observed.items()
+            if len(closes) >= policy.rrg_top_stock_min_rows
         }
 
     if not prices_by_stock:
@@ -913,6 +923,8 @@ def run_alpha_framework(req: AlphaFrameworkOptunaReq = Body(default=AlphaFramewo
     result = build_alpha_policy_candidate(
         rows,
         **policy.to_builder_kwargs(),
+        # Plan A: extremeVolThreshold is trading:config's (monthly E* calibration), never searched.
+        extreme_vol_threshold=kv_extreme_vol_threshold(cfg_result.config),
     )
     contract = _contract_meta(
         source="alpha_framework",
@@ -1018,6 +1030,7 @@ def run_ga_optimizer(req: GAOptimizerReq = Body(default=GAOptimizerReq())):
                 elite_count=req.elite_count,
                 seed=req.seed,
                 top_k=req.top_k,
+                extreme_vol_threshold=kv_extreme_vol_threshold(search_context.baseline),
             ), evaluator=search_context,
         )
     except Exception as exc:
@@ -1622,7 +1635,17 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
         search_space = DEFAULT_SEARCH_SPACE
 
     # ── Resolve date range ──────────────────────────────────────────────────
-    end_date = req.end_date or datetime.now(TW).strftime("%Y-%m-%d")
+    # The replay reads research corporate history, so the default window ends
+    # at the latest ga_research_dataset snapshot, never at a calendar day.
+    # The owner cap fails closed before any data lookup.
+    from services.position_risk_owner import with_formal_position_risk
+    baseline_config = with_formal_position_risk(baseline_config)
+    from services.research_data_access import resolve_research_end_date
+    try:
+        end_date = resolve_research_end_date(kind="ga_research_dataset",
+            as_of_date=datetime.now(TW).strftime("%Y-%m-%d"), explicit_end_date=req.end_date)
+    except ResearchSnapshotNotReadyError as e:
+        raise HTTPException(409, f"l2_corporate_history_snapshot_not_ready: {e}")
     start_date = req.start_date or (
         datetime.fromisoformat(end_date) - timedelta(days=90)
     ).strftime("%Y-%m-%d")
@@ -1634,12 +1657,11 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
     )
 
     # ── Run search ──────────────────────────────────────────────────────────
-    from services.position_risk_owner import with_formal_position_risk
     result = run_l2_sensitivity_search(
         search_space=search_space,
         start_date=start_date,
         end_date=end_date,
-        baseline_config=with_formal_position_risk(baseline_config),
+        baseline_config=baseline_config,
         n_trials=req.n_trials,
         dd_penalty=req.dd_penalty,
         sampler_name=req.sampler,

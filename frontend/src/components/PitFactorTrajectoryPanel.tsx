@@ -1,3 +1,4 @@
+import { DataState } from '@/components/ui/data-state'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Pause, Play, Radar, RotateCcw } from 'lucide-react'
@@ -11,39 +12,40 @@ import {
 } from '@/lib/api'
 import { activePaperTrajectorySymbols } from '@/lib/paperPayload'
 import { buildFactorTrajectoryTimeline, factorTrajectoryPlaybackInterval } from '@/lib/pitFactorTrajectoryPlayback'
+import { useNarrow } from '@/lib/useNarrow'
 
 const WIDTH = 1040
 const HEIGHT = 560
+// 交易室個股版只有幾個點：高度約減半，象限名寫在圖內角落（首頁族群版不變）。
+const STOCK_HEIGHT = 320
 const PAD = { left: 68, right: 34, top: 28, bottom: 46 }
 const PLOT_WIDTH = WIDTH - PAD.left - PAD.right
-const PLOT_HEIGHT = HEIGHT - PAD.top - PAD.bottom
 const PLOT_MID_X = PAD.left + PLOT_WIDTH / 2
-const PLOT_MID_Y = PAD.top + PLOT_HEIGHT / 2
-const COLORS = ['#67e8f9', '#fbbf24', '#fb7185', '#a78bfa', '#34d399', '#60a5fa', '#f97316', '#e879f9', '#a3e635', '#fda4af', '#22d3ee', '#c4b5fd']
+const COLORS = ['#67e8f9', '#fbbf24', '#c084fc', '#a78bfa', '#94a3b8', '#60a5fa', '#f97316', '#e879f9', '#fde68a', '#d8b4fe', '#22d3ee', '#c4b5fd']
 const WINDOW_OPTIONS = [3, 5, 10, 20, 60] as const
 const MAX_DEFAULT_LABELS = 12
 const DEFAULT_GROUP_LIMIT = 12
 
 const QUADRANT_GUIDES = [
-  { corner: '左上', title: '資金先卡位', detail: '表現仍偏弱，但參與開始增加', className: 'border-slate-400/25 bg-slate-500/[0.07] text-slate-200' },
-  { corner: '右上', title: '強勢擴散', detail: '表現優於預期，且股票與資金同步', className: 'border-emerald-300/25 bg-emerald-400/[0.07] text-emerald-100' },
-  { corner: '左下', title: '弱勢退潮', detail: '表現偏弱，資金參與也較少', className: 'border-rose-300/25 bg-rose-400/[0.07] text-rose-100' },
-  { corner: '右下', title: '強但未擴散', detail: '表現偏強，但支持面仍偏窄', className: 'border-amber-300/25 bg-amber-400/[0.07] text-amber-100' },
+  { corner: '左上', title: '資金先卡位', detail: '表現仍偏弱，但參與開始增加', className: 'border-slate-400/25 bg-slate-500/[0.07] text-slate-200', svgFill: '#cbd5e1' },
+  { corner: '右上', title: '強勢擴散', detail: '表現優於預期，且股票與資金同步', className: 'border-up/25 bg-up/[0.07] text-up', svgFill: 'var(--up)' },
+  { corner: '左下', title: '弱勢退潮', detail: '表現偏弱，資金參與也較少', className: 'border-down/25 bg-down/[0.07] text-down', svgFill: 'var(--down)' },
+  { corner: '右下', title: '強但未擴散', detail: '表現偏強，但支持面仍偏窄', className: 'border-amber-300/25 bg-amber-400/[0.07] text-amber-100', svgFill: '#fcd34d' },
 ] as const
 
 function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ')
 }
 
-function coordinate(point: FactorTrajectoryPoint) {
+function coordinate(point: FactorTrajectoryPoint, height = HEIGHT) {
   const x = PAD.left + (Math.max(0, Math.min(100, Number(point.x))) / 100) * PLOT_WIDTH
   const yValue = Math.max(0, Math.min(100, Number(point.y)))
-  const y = HEIGHT - PAD.bottom - (yValue / 100) * PLOT_HEIGHT
+  const y = height - PAD.bottom - (yValue / 100) * (height - PAD.top - PAD.bottom)
   return { x, y }
 }
 
-function smoothPath(points: FactorTrajectoryPoint[]): string {
-  const nodes = points.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y)).map(coordinate)
+function smoothPath(points: FactorTrajectoryPoint[], height = HEIGHT): string {
+  const nodes = points.filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y)).map((point) => coordinate(point, height))
   if (!nodes.length) return ''
   if (nodes.length === 1) return `M ${nodes[0].x} ${nodes[0].y}`
   let path = `M ${nodes[0].x} ${nodes[0].y}`
@@ -135,14 +137,14 @@ function sameCoordinate(left: FactorTrajectoryPoint, right: FactorTrajectoryPoin
     && Math.abs(Number(left.y) - Number(right.y)) < 0.001
 }
 
-function defaultLabeledSeriesKeys(series: FactorTrajectorySeries[], currentDate: string | null) {
+function defaultLabeledSeriesKeys(series: FactorTrajectorySeries[], currentDate: string | null, plotHeight = HEIGHT) {
   const candidates = series
     .map((item) => {
       const revealed = revealedTrajectoryPoints(item.points, currentDate)
       const current = revealed[revealed.length - 1]
       const salience = current == null ? -1 : Math.hypot(Number(current.x) - 50, Number(current.y) - 50)
       if (!current) return null
-      const position = coordinate(current)
+      const position = coordinate(current, plotHeight)
       const width = Math.max(42, [...item.label].length * 12.5)
       const height = 18
       const left = position.x > PLOT_MID_X ? position.x - 10 - width : position.x + 10
@@ -191,7 +193,12 @@ function TrajectoryChart({
   const timelineKey = timeline.join('|')
   const lastPlaybackIndex = Math.max(0, timeline.length - 1)
   const currentDate = timeline[Math.min(Math.floor(playbackPosition), lastPlaybackIndex)] ?? null
-  const labeledSeriesKeys = defaultLabeledSeriesKeys(visible, currentDate)
+  // 手機上圖被寬度限制，縮高只會更扁，維持原高度。
+  const narrow = useNarrow()
+  const H = scope === 'stock' && !narrow ? STOCK_HEIGHT : HEIGHT
+  const PH = H - PAD.top - PAD.bottom
+  const MIDY = PAD.top + PH / 2
+  const labeledSeriesKeys = defaultLabeledSeriesKeys(visible, currentDate, H)
 
   useEffect(() => {
     if (focusKey && !series.some((item) => item.key === focusKey)) setFocusKey(null)
@@ -301,7 +308,7 @@ function TrajectoryChart({
         </div>
       </div>
 
-      <div className="mb-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="四象限判讀說明">
+      {scope === 'group' && <div className="mb-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4" aria-label="四象限判讀說明">
         {QUADRANT_GUIDES.map((guide) => (
           <div key={guide.corner} data-quadrant-guide className={cx('rounded-xl border px-3 py-2', guide.className)}>
             <div className="flex items-baseline gap-2">
@@ -311,7 +318,7 @@ function TrajectoryChart({
             <p className="mt-1 text-[11px] leading-4 opacity-70">{guide.detail}</p>
           </div>
         ))}
-      </div>
+      </div>}
 
       <div className="relative rounded-2xl border border-white/[0.07] bg-[#090d14] pl-9 sm:pl-12">
         <div data-y-axis-guide className="absolute inset-y-0 left-1.5 flex items-center gap-1 text-[11px] font-semibold text-slate-400 sm:left-3" aria-hidden="true">
@@ -319,20 +326,30 @@ function TrajectoryChart({
           <span style={{ writingMode: 'vertical-rl', textOrientation: 'upright' }} className="tracking-[0.18em]">越上方，股票與資金支持越廣</span>
         </div>
         <div className="overflow-hidden rounded-r-2xl">
-        <svg data-trajectory-plot viewBox={`0 0 ${WIDTH} ${HEIGHT}`} className={cx('block w-full', scope === 'group' ? 'min-h-[480px]' : 'min-h-[390px]')} role="img" aria-label="PIT residual 與族群廣度資金擴散的近期軌跡圖">
-          <rect x={PAD.left} y={PAD.top} width={PLOT_WIDTH / 2} height={PLOT_HEIGHT / 2} fill="#0f172a" opacity="0.42" />
-          <rect x={PLOT_MID_X} y={PAD.top} width={PLOT_WIDTH / 2} height={PLOT_HEIGHT / 2} fill="#0b2a2b" opacity="0.40" />
-          <rect x={PAD.left} y={PLOT_MID_Y} width={PLOT_WIDTH / 2} height={PLOT_HEIGHT / 2} fill="#241721" opacity="0.34" />
-          <rect x={PLOT_MID_X} y={PLOT_MID_Y} width={PLOT_WIDTH / 2} height={PLOT_HEIGHT / 2} fill="#2a220d" opacity="0.31" />
+        <svg data-trajectory-plot viewBox={`0 0 ${WIDTH} ${H}`} className={cx('block w-full', scope === 'group' ? 'min-h-[480px]' : 'min-h-[390px] sm:min-h-0')} role="img" aria-label="PIT residual 與族群廣度資金擴散的近期軌跡圖">
+          <rect x={PAD.left} y={PAD.top} width={PLOT_WIDTH / 2} height={PH / 2} fill="#0f172a" opacity="0.42" />
+          <rect x={PLOT_MID_X} y={PAD.top} width={PLOT_WIDTH / 2} height={PH / 2} fill="#0b2a2b" opacity="0.40" />
+          <rect x={PAD.left} y={MIDY} width={PLOT_WIDTH / 2} height={PH / 2} fill="#241721" opacity="0.34" />
+          <rect x={PLOT_MID_X} y={MIDY} width={PLOT_WIDTH / 2} height={PH / 2} fill="#2a220d" opacity="0.31" />
+
+          {scope === 'stock' && QUADRANT_GUIDES.map((guide) => {
+            const right = guide.corner.startsWith('右'), top = guide.corner.endsWith('上')
+            return (
+              <text key={guide.corner} data-quadrant-corner x={right ? WIDTH - PAD.right - 12 : PAD.left + 12} y={top ? PAD.top + 22 : H - PAD.bottom - 12}
+                textAnchor={right ? 'end' : 'start'} fontSize="13" fontWeight="700" fill={guide.svgFill}>
+                <title>{guide.detail}</title>{guide.title}
+              </text>
+            )
+          })}
 
           {[0, 25, 50, 75, 100].map((tick) => {
             const x = PAD.left + (tick / 100) * PLOT_WIDTH
-            const y = HEIGHT - PAD.bottom - (tick / 100) * PLOT_HEIGHT
+            const y = H - PAD.bottom - (tick / 100) * PH
             return (
               <g key={tick}>
-                <line x1={x} x2={x} y1={PAD.top} y2={HEIGHT - PAD.bottom} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
+                <line x1={x} x2={x} y1={PAD.top} y2={H - PAD.bottom} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
                 <line x1={PAD.left} x2={WIDTH - PAD.right} y1={y} y2={y} stroke={tick === 50 ? '#64748b' : '#334155'} strokeOpacity={tick === 50 ? 0.62 : 0.32} strokeDasharray={tick === 50 ? '5 5' : '2 7'} />
-                <text x={x} y={HEIGHT - PAD.bottom + 25} textAnchor="middle" fontSize="13" fontWeight="600" fill="#94a3b8">{tick}</text>
+                <text x={x} y={H - PAD.bottom + 25} textAnchor="middle" fontSize="13" fontWeight="600" fill="#94a3b8">{tick}</text>
                 <text x={PAD.left - 14} y={y + 5} textAnchor="end" fontSize="13" fontWeight="600" fill="#94a3b8">{tick}</text>
               </g>
             )
@@ -341,7 +358,7 @@ function TrajectoryChart({
             const sourceIndex = series.findIndex((candidate) => candidate.key === item.key)
             const color = COLORS[Math.max(0, sourceIndex) % COLORS.length]
             const revealedPoints = trajectoryPointsAtPosition(item.points, timeline, playbackPosition)
-            const path = smoothPath(revealedPoints)
+            const path = smoothPath(revealedPoints, H)
             const latest = revealedPoints[revealedPoints.length - 1]
             if (!path || !latest) return null
             const sourcePoints = item.points
@@ -351,7 +368,7 @@ function TrajectoryChart({
                 return index >= 0 && index <= playbackPosition
               })
             const firstSourcePoint = item.points.find((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
-            const latestPosition = coordinate(latest)
+            const latestPosition = coordinate(latest, H)
             const labelOnLeft = latestPosition.x > PLOT_MID_X
             const labelBelow = latestPosition.y < PAD.top + 34
             const showLabel = focusKey != null || labeledSeriesKeys.has(item.key)
@@ -369,7 +386,7 @@ function TrajectoryChart({
                 />
                 {sourcePoints.map((point) => {
                   if (sameCoordinate(point, latest)) return null
-                  const position = coordinate(point)
+                  const position = coordinate(point, H)
                   const isStart = point === firstSourcePoint
                   if (!isStart) {
                     return (
@@ -454,7 +471,7 @@ function TrajectoryChart({
           <span className="text-right">比原本預期強 →</span>
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-500">
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
         <span>圓點越大＝當天的強弱或支持訊號越明顯</span>
         <span>外圈越大、越粗＝相對更多資金參與（只比較當天族群，不是實際金額）</span>
         {focusKey == null && series.length > 1 ? <span>為避免文字打架，預設最多標示離中心最遠且互不重疊的 {MAX_DEFAULT_LABELS} 類；點上方族群可單獨查看</span> : null}
@@ -477,10 +494,12 @@ function PanelShell({
   totalGroupCount,
   showAllGroups,
   onShowAllGroupsChange,
+  onRetry,
 }: {
   data?: FactorFlowMapResponse
   isLoading: boolean
   error: Error | null
+  onRetry?: () => void
   scope: 'group' | 'stock'
   days: number
   onDaysChange: (days: number) => void
@@ -506,7 +525,7 @@ function PanelShell({
             <Radar className="h-4 w-4 text-cyan-300" />
             <h2 className="font-bold text-slate-100">{title}</h2>
           </div>
-          <p className="mt-1 max-w-3xl text-xs leading-5 text-slate-500">
+          <p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">
             {scope === 'group'
               ? groupLayer === 'subindustry'
                 ? `目前展開「${selectedTheme ?? ''}」底下由 FinLab 定義的次產業。往右代表表現比原本預期強，往上代表成分股與資金支持較廣。`
@@ -535,7 +554,7 @@ function PanelShell({
                   'rounded-full border px-2.5 py-1 text-[10px] font-bold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70',
                   days === option
                     ? 'border-cyan-300/35 bg-cyan-300/10 text-cyan-100'
-                    : 'border-white/10 text-slate-500 hover:text-slate-300',
+                    : 'border-white/10 text-muted-foreground hover:text-slate-300',
                 )}
               >
                 {option}日
@@ -561,9 +580,9 @@ function PanelShell({
       {isLoading ? (
         <div className={cx('animate-pulse rounded-2xl border border-white/[0.06] bg-white/[0.025]', scope === 'group' ? 'h-[620px]' : 'h-[480px]')} />
       ) : error ? (
-        <div className="rounded-xl border border-amber-300/15 bg-amber-400/[0.055] p-4 text-sm text-amber-100">PIT factor map 暫時無法讀取：{error.message}</div>
+        <DataState kind="error" title="個股強弱軌跡讀取失敗" code={error.message} onRetry={onRetry} />
       ) : series.length === 0 ? (
-        <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] p-5 text-sm text-slate-500">尚無 prospective PIT residual 軌跡；正式選股、倉位與下單維持原狀。</div>
+        <div className="rounded-xl border border-white/[0.06] bg-white/[0.025] p-5 text-sm text-muted-foreground">尚無 prospective PIT residual 軌跡；正式選股、倉位與下單維持原狀。</div>
       ) : (
         <>
           <TrajectoryChart
@@ -571,7 +590,7 @@ function PanelShell({
             scope={scope}
             onSeriesSelect={scope === 'group' && groupLayer === 'industry_theme' ? onThemeSelect : undefined}
           />
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
             <span>已累積 {data?.session_count ?? 0}/{data?.requested_sessions ?? 10} 個實際 session</span>
             {scope === 'group' ? (
               <span>
@@ -616,6 +635,7 @@ export function GroupFactorTrajectoryPanel() {
       data={displayData}
       isLoading={query.isLoading}
       error={query.error as Error | null}
+      onRetry={() => { void query.refetch() }}
       scope="group"
       days={days}
       onDaysChange={setDays}
@@ -651,5 +671,5 @@ export function StockFactorTrajectoryPanel() {
     staleTime: 5 * 60_000,
     retry: 1,
   })
-  return <PanelShell data={query.data} isLoading={query.isLoading || pending.isLoading || positions.isLoading} error={query.error as Error | null} scope="stock" days={days} onDaysChange={setDays} />
+  return <PanelShell data={query.data} isLoading={query.isLoading || pending.isLoading || positions.isLoading} error={query.error as Error | null} onRetry={() => { void query.refetch() }} scope="stock" days={days} onDaysChange={setDays} />
 }

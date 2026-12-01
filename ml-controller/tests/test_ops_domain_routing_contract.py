@@ -34,7 +34,8 @@ def test_obsidian_writer_routes_core_paper_and_ops_reads() -> None:
     for table in ("paper_daily_snapshots", "paper_positions", "decision_logs"):
         line = next(l for l in source.splitlines() if f"FROM {table}" in l)
         assert "domain=D1DataDomain.PAPER" in line, table
-    assert "DATE(created_at, '+8 hours')=? ORDER BY created_at\", [date], domain=D1DataDomain.PAPER" in source
+    # FG-11g: one indexed range read from date's TW open; orders after date roll positions back.
+    assert "created_at>=datetime(?, '-8 hours') ORDER BY created_at, id\", [date], domain=D1DataDomain.PAPER" in source
     assert "domain=D1DataDomain.OPS" in source
 
 def test_finlab_ops_metadata_uses_domain_proxy() -> None:

@@ -83,7 +83,8 @@
       "stockvision-finlab-exec-shioaji-cert-password",
       "stockvision-finlab-exec-shioaji-cert-pfx",
       "stockvision-shioaji-proxy-service-token",
-      "stockvision-execution-gateway-service-token"
+      "stockvision-execution-gateway-service-token",
+      "stockvision-obsidian-vault-github-token"
     ],
     "pipeline": [
       "finlab-api-key",

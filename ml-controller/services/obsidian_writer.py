@@ -22,7 +22,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from services.d1_domain_client import D1DataDomain, client_for_domain
 from services.model_pool_health import read_model_pool_health_rows
-from services.obsidian_position_valuation import hydrate_position_valuations
+from services.obsidian_position_valuation import hydrate_position_valuations, positions_at_close
 
 logger = logging.getLogger("obsidian")
 
@@ -32,8 +32,9 @@ CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
 CF_D1_DB_ID   = os.environ.get("CF_D1_DB_ID", "").strip()
 CF_API_TOKEN  = os.environ.get("CF_API_TOKEN",   "")
 GITHUB_TOKEN  = os.environ.get("GITHUB_TOKEN",   "")
+# The only repo this writer commits to. It never writes GITHUB_REPO_MAIN: that is the public
+# application repo, where a direct push to main overwrites the hand-kept progress.md and runs CD.
 GITHUB_REPO_VAULT = os.environ.get("GITHUB_REPO_VAULT", "")  # e.g. "AngusRepo/stockvision-brain"
-GITHUB_REPO_MAIN  = os.environ.get("GITHUB_REPO_MAIN",  "")  # e.g. "AngusRepo/stock-analyzer"
 
 D1_API = (
     f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/d1/database/{CF_D1_DB_ID}/query"
@@ -179,6 +180,58 @@ _jinja_env.globals.update(
 )
 
 
+# The notes read only the Score V2 summary; the stored payload is ~11 KB a row over ~600 rows a day.
+DAILY_RECOMMENDATIONS_SQL = """
+SELECT symbol, name, sector, signal, confidence, reason, score,
+       ml_score, chip_score, tech_score, momentum_score,
+       CASE WHEN json_valid(score_components) THEN json_object(
+         'version', json_extract(score_components, '$.version'),
+         'components', json(json_extract(score_components, '$.components')),
+         'total', json_extract(score_components, '$.total'),
+         'finalScore', json_extract(score_components, '$.finalScore'),
+         'alphaAdjustment', json_extract(score_components, '$.alphaAdjustment')
+       ) END AS score_components
+  FROM daily_recommendations
+ WHERE date=?
+ ORDER BY score DESC
+"""
+
+
+def _order_note(order: dict) -> dict:
+    note = order.get("note")
+    if isinstance(note, str):
+        try:
+            note = json.loads(note or "{}")
+        except json.JSONDecodeError:
+            return {}
+    return note if isinstance(note, dict) else {}
+
+
+def _order_tw_date(order: dict) -> str:
+    """Taipei trading date of a paper order; created_at is stored in UTC."""
+    raw = str(order.get("created_at") or "").replace("T", " ")[:19]
+    try:
+        created = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return ""
+    return (created + timedelta(hours=8)).strftime("%Y-%m-%d")
+
+
+def _calendar_days(start: Any, end: str) -> int:
+    try:
+        return (datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(str(start)[:10], "%Y-%m-%d")).days
+    except ValueError:
+        return 0
+
+
+def _attach_order_plan(order: dict) -> None:
+    """Entry/stop/target of an auto_ml buy live in its note, not in paper_orders columns."""
+    note = _order_note(order)
+    for field, key in (("ml_entry_price", "ml_entry"), ("ml_stop_loss", "ml_stop"), ("ml_target1", "ml_t1")):
+        if order.get(field) is None and note.get(key) is not None:
+            order[field] = note[key]
+
+
 # ── D1 Helpers (same pattern as backtest_service.py) ─────────────────────────
 
 async def _d1_query(
@@ -290,16 +343,24 @@ class ObsidianWriter:
             async def read(sql, params=None, *, domain):
                 async with semaphore:
                     return await _d1_query(client, sql, params, domain=domain)
-            risk_rows, recommendations, snapshot_rows, orders, positions, decisions = await asyncio.gather(
-                read("SELECT * FROM market_risk ORDER BY date DESC LIMIT 1", domain=D1DataDomain.CORE),
-                read("SELECT * FROM daily_recommendations WHERE date=? ORDER BY score DESC", [date], domain=D1DataDomain.CORE),
+            # The post-verify chain writes date's note in the next session's post-close window, so
+            # every read is pinned to date: market_risk and orders by date, positions rolled back
+            # to date's close through the orders placed after it.
+            risk_rows, recommendations, snapshot_rows, orders_since, positions, decisions = await asyncio.gather(
+                read("SELECT * FROM market_risk WHERE date<=? ORDER BY date DESC LIMIT 1", [date], domain=D1DataDomain.CORE),
+                read(DAILY_RECOMMENDATIONS_SQL, [date], domain=D1DataDomain.CORE),
                 read("SELECT * FROM paper_daily_snapshots WHERE account_id=1 AND date=? LIMIT 1", [date], domain=D1DataDomain.PAPER),
-                read("SELECT * FROM paper_orders WHERE account_id=1 AND DATE(created_at, '+8 hours')=? ORDER BY created_at", [date], domain=D1DataDomain.PAPER),
+                read("SELECT * FROM paper_orders WHERE account_id=1 AND created_at>=datetime(?, '-8 hours') ORDER BY created_at, id", [date], domain=D1DataDomain.PAPER),
                 read("SELECT symbol, name, shares, avg_cost, entry_price FROM paper_positions WHERE account_id=1 AND shares>0 ORDER BY symbol", domain=D1DataDomain.PAPER),
                 read("SELECT * FROM decision_logs WHERE date=? ORDER BY total_score DESC", [date], domain=D1DataDomain.PAPER),
             )
             risk = risk_rows[0] if risk_rows else {}
             snapshot = snapshot_rows[0] if snapshot_rows else {}
+            orders = [order for order in orders_since if _order_tw_date(order) == date]
+            later_orders = [order for order in orders_since if _order_tw_date(order) > date]
+            positions = positions_at_close(positions, later_orders)
+            for order in orders:
+                _attach_order_plan(order)
             positions = await hydrate_position_valuations(
                 _d1_query, client, positions, as_of_date=date,
                 core_domain=D1DataDomain.CORE, market_domain=D1DataDomain.MARKET,
@@ -322,6 +383,7 @@ class ObsidianWriter:
 
             # ── Generate Trade notes ──
             decision_map = {d.get("symbol", ""): d for d in decisions}
+            trade_paths: set[str] = set()
             for order in orders:
                 sym = order.get("symbol", "")
                 decision = decision_map.get(sym, {})
@@ -334,13 +396,20 @@ class ObsidianWriter:
                 exit_reason = ""
                 if side == "sell":
                     try:
-                        note = json.loads(order.get("note", "{}")) if isinstance(order.get("note"), str) else (order.get("note") or {})
-                        hold_days = note.get("hold_days", 0)
+                        note = _order_note(order)
                         entry_price = note.get("entry_price", order.get("price", 0))
-                        realized_pnl = (order["price"] - entry_price) * order.get("shares", 0)
-                        realized_pnl_pct = ((order["price"] - entry_price) / entry_price * 100) if entry_price > 0 else 0
-                        exit_reason = note.get("exit_reason", "")
-                    except (json.JSONDecodeError, TypeError):
+                        # Paper sells record the fee-inclusive outcome; recompute only for older notes.
+                        realized_pnl = note.get("realized_pnl")
+                        if realized_pnl is None:
+                            realized_pnl = (order["price"] - entry_price) * order.get("shares", 0)
+                        realized_pnl_pct = note.get("realized_pnl_pct")
+                        if realized_pnl_pct is None:
+                            realized_pnl_pct = ((order["price"] - entry_price) / entry_price * 100) if entry_price > 0 else 0
+                        exit_reason = note.get("exit_reason") or note.get("reason") or ""
+                        hold_days = note.get("hold_days")
+                        if hold_days is None:
+                            hold_days = _calendar_days(note.get("entry_date"), date)
+                    except (TypeError, ValueError, KeyError):
                         pass
 
                 trade_content = _render("trade.md.j2",
@@ -352,10 +421,12 @@ class ObsidianWriter:
                     realized_pnl_pct=realized_pnl_pct,
                     exit_reason=exit_reason,
                 )
-                files.append({
-                    "path": f"Trades/{side.upper()}-{sym}-{date}.md",
-                    "content": trade_content,
-                })
+                # Split fills give one symbol several orders a day; a Git tree takes each path once.
+                path = f"Trades/{side.upper()}-{sym}-{date}.md"
+                if path in trade_paths:
+                    path = f"Trades/{side.upper()}-{sym}-{date}-{order.get('id')}.md"
+                trade_paths.add(path)
+                files.append({"path": path, "content": trade_content})
 
             # ── Generate Pipeline note ──
             pipeline_content = _render("pipeline.md.j2",
@@ -472,7 +543,7 @@ class ObsidianWriter:
         recommendations: list, positions: list, orders: list, t2_buys: list,
         *, daily_files: list | None = None,
     ) -> dict:
-        """Compress daily data into progress.md and push to main repo."""
+        """Compress daily data into the vault's Current-State.md, committed with the daily notes."""
         buy_orders = [o for o in orders if o.get("side") == "buy"]
         sell_orders = [o for o in orders if o.get("side") == "sell"]
         ml_buys = [r for r in recommendations if r.get("signal") in ("BUY", "STRONG_BUY")]
@@ -517,12 +588,7 @@ class ObsidianWriter:
             action_items=[],
         )
 
-        files = [{"path": "progress.md", "content": progress_content}]
-
+        # Current-State.md in the vault is the progress summary; nothing is pushed to the application repo.
         vault_files = [*(daily_files or []), {"path": "Current-State.md", "content": progress_content}]
-        targets = [(GITHUB_REPO_VAULT, vault_files, f"auto: daily {date}")]
-        if GITHUB_REPO_MAIN:
-            targets.append((GITHUB_REPO_MAIN, files, f"auto: progress {date}"))
-        results = await asyncio.gather(*(
-            _push_to_github(client, repo, payload, message) for repo, payload, message in targets))
-        return {"vault": results[0], "progress": all(results)}
+        pushed = await _push_to_github(client, GITHUB_REPO_VAULT, vault_files, f"auto: daily {date}")
+        return {"vault": pushed, "progress": pushed}

@@ -17,7 +17,8 @@ tags: [daily, auto-generated]
 - Risk Level: {{ risk.risk_level | default('N/A') }} ({{ risk.risk_score | default('?') }}/100)
 - TWII: {{ risk.twii_close | default('?') | int }} (bias {{ risk.twii_bias | default('?') }}%)
 - VIX: {{ risk.vix | default('?') }}
-- Foreign Flow: {% if risk.foreign_consecutive_sell is defined and risk.foreign_consecutive_sell < 0 %}Consecutive Sell {{ risk.foreign_consecutive_sell | abs }} days{% elif risk.foreign_consecutive_sell is defined and risk.foreign_consecutive_sell > 0 %}Consecutive Buy {{ risk.foreign_consecutive_sell }} days{% else %}Neutral{% endif %}
+- Foreign Flow: {% if risk.foreign_consecutive_sell is number and risk.foreign_consecutive_sell < 0 %}Consecutive Sell {{ risk.foreign_consecutive_sell | abs }} days{% elif risk.foreign_consecutive_sell is number and risk.foreign_consecutive_sell > 0 %}Consecutive Buy {{ risk.foreign_consecutive_sell }} days{% else %}Neutral{% endif %}
+
 - Summary: {{ risk.risk_summary | default('') }}
 
 ## Pipeline Results
@@ -29,7 +30,7 @@ tags: [daily, auto-generated]
 {% if t2_buys %}
 ### T2 Pending Orders
 {% for b in t2_buys %}
-- **{{ b.symbol }}** {{ b.name | default('') }} — {{ b.signal }} (conf {{ (b.confidence * 100) | round(0) | int }}%) — Entry ${{ b.ml_entry_price | default('?') }} / SL ${{ b.ml_stop_loss | default('?') }} / TP ${{ b.ml_target1 | default('?') }}
+- **{{ b.symbol }}** {{ b.name | default('') }} — {{ b.signal }} (conf {{ ((b.confidence or 0) * 100) | round(0) | int }}%) — Entry ${{ b.ml_entry_price | default('?') }} / SL ${{ b.ml_stop_loss | default('?') }} / TP ${{ b.ml_target1 | default('?') }}
 {% endfor %}
 {% endif %}
 

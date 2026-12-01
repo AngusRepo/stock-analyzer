@@ -299,13 +299,26 @@ def price_bars(bucket, manifest: dict):
             .sort("symbol", "date"))
 
 
+def _positive(value) -> bool:
+    return value is not None and np.isfinite(value) and value > 0
+
+
 def adjusted_rows(rows: list[dict]) -> list[dict]:
     """OHLC (and the value/volume price) on the adjusted scale: open = adj_open, close = adj_close,
-    high/low/avg_price times the same-day adj_close/close factor. Volume and value stay raw."""
+    high/low/avg_price times the same-day adj_close/close factor. Volume and value stay raw.
+    A bar without a usable adjusted close carries the previous bar's factor (1.0 before the first);
+    a missing adj_open is open times the factor (carried_factor_bars counts both)."""
     out = []
+    factor = 1.0
     for row in rows:
-        factor = row["adj_close"] / row["close"]
-        out.append({**row, "open": row["adj_open"], "close": row["adj_close"],
+        if _positive(row.get("adj_close")) and _positive(row.get("close")):
+            factor, close = row["adj_close"] / row["close"], row["adj_close"]
+        else:
+            close = row["close"] * factor
+        adj_open = row.get("adj_open")
+        if not _positive(adj_open):
+            adj_open = None if row.get("open") is None else row["open"] * factor
+        out.append({**row, "open": adj_open, "close": close,
                     "high": None if row.get("high") is None else row["high"] * factor,
                     "low": None if row.get("low") is None else row["low"] * factor,
                     "avg_price": None if row.get("avg_price") is None else row["avg_price"] * factor})
@@ -320,6 +333,7 @@ def _technical_frames(job: tuple) -> dict:
     out = {}
     for symbol, frame in chunk:
         rows = frame.to_dicts()
+        carried = sum(1 for r in rows if not (_positive(r.get("adj_close")) and _positive(r.get("adj_open"))))
         built = {}
         for kind, payload in (("adj", adjusted_rows(rows)), ("raw", rows)):
             if kind == "raw" and symbol not in raw_symbols:
@@ -328,7 +342,7 @@ def _technical_frames(job: tuple) -> dict:
                                       pit_contract_version=version)
             built[kind] = df.select([pl.col(c).cast(pl.Float64) for c in columns]).to_numpy()
             dates = df["date"].cast(pl.String).to_list()
-        out[symbol] = (dates, built["adj"], built.get("raw"))
+        out[symbol] = (dates, built["adj"], built.get("raw"), carried)
     return out
 
 
@@ -386,7 +400,7 @@ def adjusted_technicals(data: dict, *, ctx: dict, columns: tuple[str, ...] | Non
     kept_nonfinite = np.zeros(len(columns), dtype=np.int64)
     parity_hits = np.zeros(len(columns))
     parity_rows = np.zeros(len(columns))
-    no_bars = 0
+    no_bars = carried_bars = 0
     order = np.argsort(symbols, kind="stable")
     bounds = np.searchsorted(symbols[order], wanted + ["\uffff"])
     for index, symbol in enumerate(wanted):
@@ -394,7 +408,8 @@ def adjusted_technicals(data: dict, *, ctx: dict, columns: tuple[str, ...] | Non
         if symbol not in results:
             no_bars += len(rows_of)
             continue
-        built_dates, adj, raw = results[symbol]
+        built_dates, adj, raw, *extra = results[symbol]
+        carried_bars += int(extra[0]) if extra else 0
         at = {day: k for k, day in enumerate(built_dates)}
         hits = np.asarray([at.get(day, -1) for day in dates[rows_of]])
         found = hits >= 0
@@ -422,6 +437,7 @@ def adjusted_technicals(data: dict, *, ctx: dict, columns: tuple[str, ...] | Non
         "rule": "scale-free technical columns rebuilt from adjusted OHLC (adj_open/adj_close; high/low x "
                 "adj_close/close); volume, labels and all other columns are the prep's",
         "columns": list(columns), "rows_in": rows, "rows_out": rows, "rows_without_bar": int(no_bars),
+        "carried_factor_bars": int(carried_bars),
         "cells_changed": {name: int(changed[k]) for k, name in enumerate(columns)},
         "cells_kept_nonfinite": {name: int(kept_nonfinite[k]) for k, name in enumerate(columns) if kept_nonfinite[k]},
         "raw_parity_sample_symbols": len(sample), "raw_parity": parity,
@@ -441,13 +457,14 @@ UNLABELED = "unlabeled"
 
 
 def _daily_ic(scores: np.ndarray, targets: np.ndarray, dates: np.ndarray) -> dict[str, float]:
+    from scipy.stats import rankdata
     out = {}
     for day in np.unique(dates):
         at = dates == day
         if at.sum() < 3:
             continue
-        a = np.argsort(np.argsort(scores[at])).astype(float)
-        b = np.argsort(np.argsort(targets[at])).astype(float)
+        # Average ranks (tie-neutral, as the repo's rank IC); a constant side has no IC that day.
+        a, b = rankdata(scores[at]), rankdata(targets[at])
         if a.std() > 0 and b.std() > 0:
             out[str(day)] = float(np.corrcoef(a, b)[0, 1])
     return out

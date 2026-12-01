@@ -118,6 +118,18 @@ def test_adjusted_rows_scale_high_low_and_vwap_by_the_close_factor():
     assert rows[0]["close"] == 100.0
 
 
+def test_adjusted_rows_carry_the_last_factor_over_a_missing_adjusted_price():
+    base = {"high": 22.0, "low": 18.0, "volume": 1.0, "value": 20.0, "avg_price": 20.0}
+    rows = [{**base, "date": "d0", "open": 20.0, "close": 20.0, "adj_open": 10.0, "adj_close": 10.0},
+            {**base, "date": "d1", "open": 20.0, "close": 20.0, "adj_open": None, "adj_close": None},
+            {**base, "date": "d2", "open": 20.0, "close": 20.0, "adj_open": float("nan"), "adj_close": 20.0}]
+    out = rda.adjusted_rows(rows)
+    assert [(r["open"], r["close"], r["high"]) for r in out] == [(10.0, 10.0, 11.0), (10.0, 10.0, 11.0),
+                                                                 (20.0, 20.0, 22.0)]
+    first = rda.adjusted_rows([{**rows[1]}])[0]
+    assert (first["open"], first["close"]) == (20.0, 20.0)  # no factor yet: raw scale
+
+
 def test_adj_columns_are_declared_scale_free_features():
     assert len(rda.ADJ_TECH_COLUMNS) == len(set(rda.ADJ_TECH_COLUMNS)) > 0
     assert set(rda.ADJ_TECH_COLUMNS) <= set(FEATURES131)
@@ -328,3 +340,15 @@ def test_regime_split_reports_own_and_paired_rows_per_regime():
     assert table["bull"]["control_paired"] == {"days": 2, "mean_ic": pytest.approx(1.0)}
     assert table["bull"]["arm_paired"]["mean_ic"] == pytest.approx(-1.0)
     assert table[rda.UNLABELED]["arm_own"]["days"] == 3
+
+
+def test_regime_split_constant_scores_have_no_ic():
+    dates = np.repeat(DAYS[:2], 50)
+    symbols = np.tile([str(1100 + i) for i in range(50)], 2)
+    targets = np.tile(np.arange(50.0), 2)
+    constant = {"raw_scores": np.ones(100), "targets": targets, "dates": dates, "symbols": symbols}
+    tied = {"raw_scores": np.tile(np.repeat([0.0, 1.0], 25), 2), "targets": targets, "dates": dates,
+            "symbols": symbols}
+    table = rda.regime_split_metrics(constant, tied, {})["by_regime"][rda.UNLABELED]
+    assert table["arm_own"] == {"days": 0, "mean_ic": None}
+    assert table["control_own"]["mean_ic"] == pytest.approx(12.5 / np.sqrt((50 ** 2 - 1) / 12), abs=1e-9)

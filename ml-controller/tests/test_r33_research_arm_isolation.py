@@ -195,4 +195,40 @@ def test_controller_report_refuses_an_artifact_outside_the_research_prefix():
     arm = rab.build_report(manifest=manifest, bucket=bucket, family_oof=oof, pool_by_date=pool,
                            round_trip_cost=0.00585)["arms"]["TabM_SCALEMAD"]
     assert arm["folds"]["w1"] == {"status": "refused", "error": "oof_artifact_outside_research_prefix"}
-    assert arm["ready_folds"] == 3
+    assert arm["ready_folds"] == 3 and arm["status"] == "failed" and arm["failed_folds"] == ["w1"]
+
+
+@pytest.mark.parametrize("gap", ["oof_object", "receipt"])
+def test_controller_report_fails_an_arm_whose_research_oof_is_missing(gap):
+    """A fold without its research_ab OOF (object gone behind a ready receipt, or no receipt at all)
+    fails the arm and the report; it is never scored as a complete arm."""
+    from services import r33_research_ab as rab
+    oof, _, pool = _cohort()
+    manifest = {"cohort_id": "c1", "windows": [{"window_id": i} for i in range(4)]}
+    store = _arm_store(oof)
+    prefix = rab.cohort_prefix("c1")
+    if gap == "oof_object":
+        del store[f"{prefix}/oof/c1/w2/tabm_scalemad.npz"]
+    else:
+        del store[f"{prefix}/receipts/tabm_scalemad/w2.json"]
+    report = rab.build_report(manifest=manifest, bucket=ExistsBucket(store), family_oof=oof, pool_by_date=pool,
+                              round_trip_cost=0.00585)
+    arm = report["arms"]["TabM_SCALEMAD"]
+    assert arm["status"] == "failed" and arm["failed_folds"] == ["w2"] and arm["ready_folds"] == 3
+    assert arm["folds"]["w2"]["status"] == ("failed" if gap == "oof_object" else "missing")
+    assert report["status"] == "failed" and report["failed_arms"] == ["TabM_SCALEMAD"]
+
+
+def test_controller_report_is_complete_only_when_every_arm_fold_is_read():
+    from services import r33_research_ab as rab
+    oof, _, pool = _cohort()
+    manifest = {"cohort_id": "c1", "windows": [{"window_id": i} for i in range(4)]}
+    report = rab.build_report(manifest=manifest, bucket=ExistsBucket(_arm_store(oof)), family_oof=oof,
+                              pool_by_date=pool, round_trip_cost=0.00585)
+    assert report["status"] == "complete" and report["failed_arms"] == []
+    empty = rab.build_report(manifest=manifest, bucket=ExistsBucket({}), family_oof=oof, pool_by_date=pool,
+                             round_trip_cost=0.00585)
+    assert empty["status"] == "failed" and empty["error"] == "no_research_arms"
+    no_receipt = rab.build_report(manifest=manifest, bucket=ExistsBucket({}), family_oof=oof, pool_by_date=pool,
+                                  round_trip_cost=0.00585, aliases=["TabM_SCALEMAD"])
+    assert no_receipt["arms"]["TabM_SCALEMAD"]["status"] == "failed" and no_receipt["status"] == "failed"

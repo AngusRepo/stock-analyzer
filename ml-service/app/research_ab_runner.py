@@ -287,7 +287,9 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
         report = {"schema_version": REPORT_SCHEMA, "cohort_id": cohort_id,
                   "error": f"report:{type(exc).__name__}:{str(exc)[:500]}", "receipts": receipts}
     report.update(run={**run_record, "finished_at": _now_iso(clock), "elapsed_s": round(clock() - t0, 1),
-                       "partial": any(r.get("status") != "ready" for r in receipts)})
+                       # A ready receipt whose OOF cannot be read (missing object, checksum) is partial too.
+                       "partial": (any(r.get("status") != "ready" for r in receipts) or "error" in report
+                                   or any(arm.get("errors") for arm in (report.get("arms") or {}).values()))})
     _put(bucket, report_path(cohort_id), report)
     _put(bucket, run_path(cohort_id), {**run_record, "status": "reported", "report": report_path(cohort_id),
                                        "receipt_status": _count(receipts)})

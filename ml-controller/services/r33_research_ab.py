@@ -57,7 +57,11 @@ def arm_rows(bucket, cohort_id: str, alias: str, folds) -> tuple[list[dict], dic
         if not path.startswith(RESEARCH_PREFIX + "/"):
             status[fold] = {"status": "refused", "error": "oof_artifact_outside_research_prefix"}
             continue
-        raw = bucket.blob(path).download_as_bytes()
+        try:
+            raw = bucket.blob(path).download_as_bytes()
+        except Exception as exc:  # noqa: BLE001 - a ready receipt without its OOF object fails that fold
+            status[fold] = {"status": "failed", "error": f"oof_artifact_missing:{type(exc).__name__}"}
+            continue
         if receipt.get("artifact_checksum") and hashlib.sha256(raw).hexdigest() != receipt["artifact_checksum"]:
             status[fold] = {"status": "refused", "error": "artifact_checksum_mismatch"}
             continue
@@ -144,13 +148,22 @@ def build_report(*, manifest: dict, bucket, family_oof: pl.DataFrame, pool_by_da
         receipts = [_json(bucket, f"{cohort_prefix(cohort_id)}/receipts/{alias.lower()}/{f}.json") or {} for f in folds]
         base = next((r.get("compare_to") or r.get("base_model") for r in receipts if r.get("compare_to") or r.get("base_model")), None)
         if base is None:
-            arms[alias] = {"status": "no_receipt", "folds": status}
+            arms[alias] = {"status": "failed", "error": "no_receipt", "folds": status}
             continue
-        arms[alias] = {"compare_to": base, "folds": status,
-                       "ready_folds": sum(s["status"] == "ready" for s in status.values()),
-                       **score_pair(family_oof, rows, alias=alias, base=base, pool_by_date=pool_by_date,
-                                    round_trip_cost=round_trip_cost)}
+        entry = {"compare_to": base, "folds": status,
+                 "ready_folds": sum(s["status"] == "ready" for s in status.values()),
+                 **score_pair(family_oof, rows, alias=alias, base=base, pool_by_date=pool_by_date,
+                              round_trip_cost=round_trip_cost)}
+        # An arm counts only with every fold's OOF read: a missing, refused or failed fold fails the arm
+        # (the scores of the folds that were read stay in the entry as partial evidence).
+        not_ready = sorted(fold for fold, s in status.items() if s["status"] != "ready")
+        if not_ready or entry.get("status") != "scored":
+            entry.update(status="failed", score_status=entry.get("status"), failed_folds=not_ready)
+        arms[alias] = entry
+    failed = sorted(alias for alias, entry in arms.items() if entry.get("status") != "scored")
     return {"schema_version": SCHEMA, "cohort_id": cohort_id, "manifest_checksum": manifest.get("manifest_checksum"),
+            "status": "failed" if failed or not arms else "complete", "failed_arms": failed,
+            **({} if arms else {"error": "no_research_arms"}),
             "round_trip_cost": round_trip_cost, "pool": pool_by_date is not None, "report_only": True, "arms": arms}
 
 
@@ -209,7 +222,7 @@ def main(argv=None) -> int:
     if args.write_gcs:
         bucket.blob(f"{cohort_prefix(args.cohort_id)}/report_controller.json").upload_from_string(
             body, content_type="application/json")
-    return 0
+    return 0 if report["status"] == "complete" else 1
 
 
 if __name__ == "__main__":

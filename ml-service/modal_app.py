@@ -2870,31 +2870,9 @@ def train_wf_tree_window(payload: dict) -> dict:
     cache_receipt = _prepare_training_input_cache_for_payload(payload)
     from app.use_cases import train_universal_from_gcs as _train, UniversalTrainRequest
     try:
-        gcs_prefix = str(payload.get("prep_gcs_prefix") or "universal").strip().rstrip("/")
-        # 2026-04-19 N2: default to per-window pool path; orchestrator now writes
-        # {gcs_prefix}/feature_pool.json before calling this fn.
-        feature_pool_path = payload.get("feature_pool_path") or f"{gcs_prefix}/feature_pool.json"
-        from app.formal_feature_contract import payload_semantic
-        req = UniversalTrainRequest(
-            feature_semantic_version=payload_semantic(payload),
-            batch_count=payload.get("batch_count", 5),
-            models_filter=payload.get("tree_models") or ["XGBoost", "ExtraTrees", "LightGBM"],
-            skip_feature_pool=payload.get("skip_feature_pool", False),
-            feature_release_mode=payload.get("feature_release_mode"),
-            train_start=payload["train_start"],
-            train_end=payload["train_end"],
-            test_start=payload["test_start"],
-            test_end=payload["test_end"],
-            gcs_prefix=gcs_prefix,
-            window_id=payload["window_id"],
-            skip_weekly_backup=True,
-            feature_pool_path=feature_pool_path,
-            generation_mode=str(payload.get("generation_mode") or "native"),
-            cohort_id=payload.get("cohort_id"),
-            fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            output_model_version=payload.get("output_model_version"),
-            fold_model_cpcv=str(payload.get("fold_model_cpcv") or "nested_cpcv"),
-        )
+        # app.wf_tree_fold: the same request fields a research tree arm (app.research_tree) trains on.
+        from app.wf_tree_fold import wf_tree_request_fields
+        req = UniversalTrainRequest(**wf_tree_request_fields(payload))
         result = _train(req)
         result["training_input_cache"] = cache_receipt
         return result
@@ -3466,11 +3444,14 @@ def train_research_arm_gpu(payload: dict) -> dict:
 
 @app.function(
     volumes=TRAINING_INPUT_CACHE_VOLUMES,
-    cpu=2,
-    memory=16384,
+    # The 11/5 cohort's w6 LightGBM fold peaked at 11.0-13.0 GiB RSS per data arm locally (ADJTECH reads the
+    # raw prices too; SUSPLABEL brings dropped rows back); 24 GiB leaves room for a longer expanding fold.
+    # 8 CPUs: more headroom under FUNCTION_TIMEOUT_S than the formal fold's 2 (SUSPLABEL took 374 s locally).
+    cpu=8,
+    memory=24576,
     timeout=3600,       # app.research_arms.FUNCTION_TIMEOUT_S
     scaledown_window=60,
-    max_containers=4,
+    max_containers=4,   # research_ab_runner.DEFAULT_CPU_PARALLEL
     single_use_containers=True,
 )
 def train_research_arm_cpu(payload: dict) -> dict:
@@ -3776,7 +3757,7 @@ def walk_forward_orchestrator(payload: dict) -> dict:
     async def _run_one(window: dict) -> dict:
         """Run feature selection, HMM, and tree training for one window."""
         wid = window["window_id"]
-        gcs_prefix = f"walk_forward/oof_cohorts/{cohort_id}/w{wid}"
+        gcs_prefix = f"walk_forward/oof_cohorts/{cohort_id}/w{wid}"  # app.wf_tree_fold.wf_fold_gcs_prefix
         result = {
             "window_id": wid,
             "train_range": [window["train_start"], window["train_end"]],
@@ -3856,15 +3837,12 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         tasks = []
         if need_tree:
             if fs_ok:
-                tree_payload = dict(train_payload)
-                # explicit per-window pool path; train_wf_tree_window also defaults
-                # to walk_forward/w{id}/feature_pool.json so this is belt-and-suspenders
-                tree_payload["feature_pool_path"] = f"{gcs_prefix}/feature_pool.json"
-                fold_tree_models = [m for m in ("XGBoost", "ExtraTrees", "LightGBM") if m in requested]
-                if len(fold_tree_models) != 3:
-                    tree_payload["tree_models"] = fold_tree_models
-                if _r33_outer_test_fold_evidence(profile_schema):
-                    tree_payload["fold_model_cpcv"] = "outer_test_date_panel"
+                # Explicit per-window pool path (<gcs_prefix>/feature_pool.json), the tree subset and the
+                # R33 outer-test evidence; a research tree arm builds its fold payload the same way.
+                from app.wf_tree_fold import wf_tree_fold_payload
+                tree_payload = wf_tree_fold_payload(
+                    train_payload, models=requested,
+                    outer_test_evidence=_r33_outer_test_fold_evidence(profile_schema))
                 tasks.append(("tree", train_wf_tree_window.remote.aio(tree_payload)))
             else:
                 result["tree_result"] = {

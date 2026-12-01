@@ -149,11 +149,18 @@ def _robust_standardize(
     x_all: np.ndarray,
     *,
     clip_value: float | None = DEFAULT_STANDARDIZATION_CLIP,
+    scale_fallback: str | None = None,
+    fallback_report: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     medians = np.nanmedian(x_train, axis=0).astype(np.float32)
     q75 = np.nanpercentile(x_train, 75, axis=0).astype(np.float32)
     q25 = np.nanpercentile(x_train, 25, axis=0).astype(np.float32)
     scales = (q75 - q25).astype(np.float32)
+    if scale_fallback is not None:  # research arm only (C28-11 T2); the formal path never enters here
+        from .research_arms import fallback_scales
+        scales, report = fallback_scales(x_train, medians, scales, scale_fallback)
+        if fallback_report is not None:
+            fallback_report.update(report)
     scales = np.where(np.isfinite(scales) & (np.abs(scales) > 1e-9), scales, 1.0).astype(np.float32)
     medians = np.nan_to_num(medians, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     x_scaled = np.nan_to_num((x_all - medians.reshape(1, -1)) / scales.reshape(1, -1), nan=0.0, posinf=0.0, neginf=0.0)
@@ -228,9 +235,14 @@ def _build_graph_snapshots(
     }
 
 
-def _build_model(*, n_features: int, hidden_dim: int, dropout: float):
+def _build_model(*, n_features: int, hidden_dim: int, dropout: float, conv2_activation: str = "relu"):
     import torch.nn as nn
+    import torch.nn.functional as F
     from torch_geometric.nn import SAGEConv
+
+    if conv2_activation not in ("relu", "leaky_relu_0.01"):
+        raise ValueError(f"gnn_conv2_activation_invalid:{conv2_activation}")
+    leaky = conv2_activation == "leaky_relu_0.01"
 
     class GraphSAGERankModel(nn.Module):
         def __init__(self):
@@ -243,7 +255,9 @@ def _build_model(*, n_features: int, hidden_dim: int, dropout: float):
         def forward(self, x, edge_index):
             h = self.conv1(x, edge_index).relu()
             h = self.dropout(h)
-            h = self.conv2(h, edge_index).relu()
+            h = self.conv2(h, edge_index)
+            # C28-10: leaky conv2 only when the payload asks for it (research arm); relu stays the default.
+            h = F.leaky_relu(h, 0.01) if leaky else h.relu()
             return self.head(h).reshape(-1)
 
     return GraphSAGERankModel()
@@ -361,11 +375,12 @@ def _save_artifact(
     model,
     version: str,
     metadata: dict,
+    folder: str = "universal/gnn",
 ) -> dict:
     import torch
 
-    artifact_path = f"universal/gnn/{version}.pt"
-    metadata_path = f"universal/gnn/metadata_{version}.json"
+    artifact_path = f"{folder}/{version}.pt"
+    metadata_path = f"{folder}/metadata_{version}.json"
     payload = {
         "state_dict": model.state_dict(),
         "architecture": metadata["architecture"],
@@ -409,10 +424,18 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     )
     seed = int(payload.get("seed") or 42)
     reproducibility = configure_training_reproducibility(seed)
+    from . import research_arms
+    research = research_arms.spec_of(payload)  # None on every formal run
+    conv2_activation = research_arms.gnn_conv2_activation(payload)
+    scale_fallback = research_arms.scale_fallback_mode(payload)
+    if research is None and (conv2_activation != "relu" or scale_fallback is not None):
+        raise ValueError("gnn_research_option_outside_research_arm")
 
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     from .deployment_refit import requested, validate_full_history
     full_fit = requested(payload)
+    if research is not None and (full_fit or generation_mode != "purged_oof"):
+        raise ValueError("research_arm_requires_purged_oof_fold")
     stage_timings: dict[str, float] = {}
     stage_t0 = time.time()
     x_raw, batch_local_y, target_returns, dates, sectors, symbols, markets, label_known_dates, io_report = _load_npz_batches(
@@ -422,6 +445,16 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     )
     if len(batch_local_y) != len(target_returns):
         raise ValueError("prep_batch_rank_alignment_incomplete")
+    feature_names = _load_feature_names(bucket, gcs_prefix=gcs_prefix, n_features=x_raw.shape[1])
+    transform = research_arms.data_transform(payload)
+    research_transform_receipt = None
+    if transform is not None:  # data-side research arm, right after the prep load (as apply_block)
+        arrays = transform(dict(X=x_raw, target_returns=target_returns, dates=dates, sectors=sectors,
+                                symbols=symbols, markets=markets, label_known_dates=label_known_dates,
+                                feature_names=list(feature_names)), payload=payload)
+        x_raw, target_returns, dates, sectors, symbols, markets, label_known_dates = (arrays[key] for key in (
+            "X", "target_returns", "dates", "sectors", "symbols", "markets", "label_known_dates"))
+        feature_names, research_transform_receipt = list(arrays["feature_names"]), arrays.get("receipt")
     y = recompute_global_cross_sectional_rank(target_returns, dates, markets)
     stage_timings["load_batches_s"] = round(time.time() - stage_t0, 3)
     print(
@@ -429,9 +462,9 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         f"batches={batch_count} elapsed_s={stage_timings['load_batches_s']}",
         flush=True,
     )
-    feature_names = _load_feature_names(bucket, gcs_prefix=gcs_prefix, n_features=x_raw.shape[1])
     feature_semantic = payload_semantic(payload)
-    if feature_semantic == FEATURE131_SEMANTIC and list(feature_names) != list(FEATURES131):
+    if (feature_semantic == FEATURE131_SEMANTIC and list(feature_names) != list(FEATURES131)
+            and research_transform_receipt is None):
         raise ValueError("formal131_training_inventory_mismatch")
     from .full_fit_scope import row_mask
     finite_mask = np.isfinite(y) & np.isfinite(target_returns) & row_mask(payload, dates, label_known_dates)
@@ -494,7 +527,9 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         from .full_fit_scope import bounds
         deployment_fit["input_scope"] = bounds(payload)
     stage_t0 = time.time()
-    x, medians, scales = _robust_standardize(x_raw[train_idx], x_raw, clip_value=standardization_clip)
+    scale_fallback_report: dict = {}
+    x, medians, scales = _robust_standardize(x_raw[train_idx], x_raw, clip_value=standardization_clip,
+                                             scale_fallback=scale_fallback, fallback_report=scale_fallback_report)
     stage_timings["standardize_s"] = round(time.time() - stage_t0, 3)
     train_groups = _group_by_date(train_idx, dates)
     test_groups = _group_by_date(test_idx, dates)
@@ -534,7 +569,8 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     def fit_model(fit_x, fit_graphs):
-        model = _build_model(n_features=x.shape[1], hidden_dim=hidden_dim, dropout=dropout).to(device)
+        model = _build_model(n_features=x.shape[1], hidden_dim=hidden_dim, dropout=dropout,
+                             conv2_activation=conv2_activation).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
         rng = np.random.default_rng(seed)
         train_losses: list[float] = []
@@ -636,6 +672,8 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         "n_features": int(x.shape[1]),
         "hidden_dim": hidden_dim,
         "dropout": dropout,
+        # C28-10: written only when not relu, so a formal artifact keeps its bytes (serving: missing = relu).
+        **({"conv2_activation": conv2_activation} if conv2_activation != "relu" else {}),
     }
     training_params = {
         "epochs": epochs,
@@ -683,6 +721,7 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
             "medians": [float(v) for v in medians.tolist()],
             "scales": [float(v) for v in scales.tolist()],
             "clip_value": standardization_clip,
+            **({"scale_fallback": scale_fallback_report} if scale_fallback is not None else {}),
         },
         "architecture": architecture,
         "graph_context": {
@@ -736,9 +775,12 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         **({"model_training_config_attestation": training_config_attestation} if training_config_attestation else {}),
         "training_params": training_params,
         "stage_timings": stage_timings,
+        **({"research_arm": {**research, "data_transform_receipt": research_transform_receipt}}
+           if research is not None else {}),
     }, prep_lineage)
     stage_t0 = time.time()
-    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata)
+    saved = _save_artifact(bucket=bucket, model=model.cpu(), version=version, metadata=metadata,
+                           folder=research_arms.artifact_folder(payload, "universal/gnn"))
     oof_artifact = None
     if generation_mode == "purged_oof":
         from .oof_lineage import save_oof_prediction_artifact
@@ -746,10 +788,10 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
         oof_artifact = save_oof_prediction_artifact(
             feature_semantic_version=feature_semantic,
             bucket=bucket,
-            gcs_prefix=gcs_prefix,
+            gcs_prefix=research_arms.oof_output_prefix(payload, gcs_prefix),
             cohort_id=str(payload.get("cohort_id") or ""),
             fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            model_name=MODEL_NAME,
+            model_name=research_arms.oof_model_name(payload, MODEL_NAME),
             artifact_version=version,
             raw_scores=oof_predictions,
             targets=target_returns[oof_indices],

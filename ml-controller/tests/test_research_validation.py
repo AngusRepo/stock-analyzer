@@ -165,3 +165,28 @@ def test_variants_keep_the_research_accounting_assumption():
         variant,_=dataset_variant(ds,cutoff='2026-01-04',perturb=perturb)
         assert variant.research_accounting==RESEARCH_ACCOUNTING_DEFAULTS
         assert variant.research_accounting is not ds.research_accounting
+
+
+def test_production_bundle_unread_answer_names_its_exception(monkeypatch, caplog):
+    """CD-PAPER-TRANSIENT-1130: the fallback FAIL keeps its reason (the live-authority override matches
+    it) and now carries the class and code-style message, also logged; free text is not echoed."""
+    import logging
+    from routers import research_validation as router
+    from services import research_canonical_bundle_view as view
+    monkeypatch.setattr(router, 'DomainD1Client', lambda *a, **k: type('C', (), {'query': None})())
+    for error, code in ((RuntimeError('native_worker_context_http_failed:503'), 'native_worker_context_http_failed:503'),
+                        (KeyError('observed_at'), 'observed_at'), (ValueError('free text with spaces'), None),
+                        (TypeError(), None)):
+        def fail(*, query, error=error):
+            raise error
+        monkeypatch.setattr(view, 'canonical_bundle_view', fail)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=router.__name__):
+            body = router.production_bundle()
+        assert body == {'status': 'FAIL', 'reason': 'canonical_serving_authority_unverified',
+                        'promotion_authority': False, 'drift_fields': [],
+                        'error_type': type(error).__name__, 'error_code': code}
+        logged = [r for r in caplog.records if 'production_bundle_unverified' in r.getMessage()]
+        assert len(logged) == 1 and 'error_type=' + type(error).__name__ in logged[0].getMessage()
+        # No traceback: it would carry Worker / D1 response fragments.
+        assert logged[0].exc_info is None and 'free text' not in logged[0].getMessage()

@@ -1223,6 +1223,30 @@ def test_live_paper_authority_override_is_narrow():
         admission.live_paper_authority({'http_status': 200, 'body': {'status': 'PASS'}}, 'wei-go-20261120-r33-view')
 
 
+def test_rollout_paper_checks_go_through_the_retrying_read_and_keep_every_cause():
+    """CD-PAPER-TRANSIENT-1130: every Paper read of the rollout (candidate, the boundaries' live view, the
+    override branch and the post-traffic live view) uses read_paper_runtime; non-PASS reads are saved."""
+    import inspect
+    body = inspect.getsource(rollout.rollout)
+    assert body.count("+ '/research_validation/production_bundle'") == 1
+    assert 'read_paper_runtime(lambda: request(' in body and "save('paper-reads.json', paper_reads)" in body
+    assert "read_paper(serving['url'], label, retry_unread=False)" in body and "paper(serving['url'], label)" in body
+    assert "paper(candidate, 'candidate', 'candidate-paper.json')" in body
+    assert "paper(live_after['status']['url'], 'live', 'live-paper.json')" in body
+    assert "unchanged_policies(full_grants=label in ('initial', 'before-traffic', 'final'), label=label)" in body
+    # The error names the answer the checks ran on, not the last recorded non-PASS read.
+    assert 'json.dumps(paper_final_summary(result, attempts)' in body and 'attempts[-1]' not in body
+    # paper-reads.json is written in a finally, so three transport errors in a row still leave their reads.
+    import ast
+    import textwrap
+    tree = ast.parse(textwrap.dedent(body))
+    read_paper = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'read_paper')
+    guarded = [node for node in ast.walk(read_paper) if isinstance(node, ast.Try) and node.finalbody]
+    assert len(guarded) == 1
+    assert "save('paper-reads.json', paper_reads)" in ast.unparse(ast.Module(body=guarded[0].finalbody, type_ignores=[]))
+    assert 'read_paper_runtime(' in ast.unparse(ast.Module(body=guarded[0].body, type_ignores=[]))
+
+
 def _scripted_client(answers):
     """httpx client whose GETs answer from `answers` in order: an int status (JSON {'n': i}) or an exception."""
     import httpx

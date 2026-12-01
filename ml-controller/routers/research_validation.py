@@ -4,6 +4,8 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import json
+import logging
+import re
 import uuid
 import anyio
 from fastapi import APIRouter, HTTPException, Query
@@ -14,6 +16,7 @@ from services.research_validation import robustness_report, bundle, bundle_drift
 from services.worker_config_client import worker_fetch
 
 router=APIRouter(prefix='/research_validation',tags=['research_validation'])
+logger=logging.getLogger(__name__)
 
 
 def research_client():return DomainD1Client(D1DataDomain.RESEARCH,require_specific=True)
@@ -128,11 +131,24 @@ async def drift(run_key: str=Query(min_length=1,max_length=240)):
             'drift':bundle_drift(saved,components(current)),'promotion_authority':False}
 
 
+def unverified_error(exc):
+    """Class name plus the code-style message ('native_worker_context_http_failed:503'); free text is dropped."""
+    code=exc.args[0] if exc.args and isinstance(exc.args[0],str) else None
+    return {'error_type':type(exc).__name__,
+            'error_code':code if code and re.fullmatch(r'[A-Za-z0-9_.:\-]{1,160}',code) else None}
+
+
 @router.get('/production_bundle')
 def production_bundle():
     from services.research_canonical_bundle_view import canonical_bundle_view
     client=DomainD1Client(D1DataDomain.LEARNING,require_specific=True)
     try:return canonical_bundle_view(query=client.query)
-    except (ValueError,RuntimeError,KeyError,TypeError):
+    except (ValueError,RuntimeError,KeyError,TypeError) as exc:
+        # CD-PAPER-TRANSIENT-1130: this answer stopped a controller rollout with nothing to trace it by.
+        # The reason stays the same (release_admission's live-authority override matches it exactly).
+        error=unverified_error(exc)
+        # No traceback: it would carry Worker / D1 response fragments (d1_client logs neither URL nor body).
+        logger.warning('production_bundle_unverified error_type=%s error_code=%s',
+                       error['error_type'],error['error_code'])
         return {'status':'FAIL','reason':'canonical_serving_authority_unverified',
-                'promotion_authority':False,'drift_fields':[]}
+                'promotion_authority':False,'drift_fields':[],**error}

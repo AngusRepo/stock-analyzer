@@ -41,6 +41,7 @@ import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogg
 import { schedulerTicketStatusForRunLog } from './schedulerExecutionTickets'
 import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCompletion } from './finlabCompletionOutbox'
 import { writeSystemLog } from './notify'
+import { sendOperatorAlertOnce } from './operatorAlert'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import {
   resolveEveningChainClosureDurationMs,
@@ -2724,9 +2725,13 @@ async function warnFinLabLostCallbackCanonicalReadyOnce(env: Bindings, twDate: s
     + `last watchdog run of ${twDate} while the canonical lanes are ready; the watchdog neither closes nor continues the chain`
   // Never throws: a KV or ops-log outage must not fail the watchdog run (same as logFinLabLateLaneFailureOnce).
   let dedupError: string | null = null
+  const key = `finlab:lost-callback-canonical-ready-warned:${twDate}`
   try {
-    const key = `finlab:lost-callback-canonical-ready-warned:${twDate}`
-    if (await env.KV.get(key)) return
+    if (await env.KV.get(key)) {
+      // Already logged: only an operator alert that failed to send is retried (ALERT-CH).
+      await sendOperatorAlertOnce(env, key, 'evening-chain', summary, { retryOnly: true })
+      return
+    }
     await env.KV.put(key, new Date().toISOString(), { expirationTtl: 2 * 86400 })
   } catch (error) {
     dedupError = error instanceof Error ? error.message : String(error)
@@ -2738,6 +2743,8 @@ async function warnFinLabLostCallbackCanonicalReadyOnce(env: Bindings, twDate: s
   } catch (error) {
     console.warn(`[FinLab] ${logged}; ops log failed: ${error instanceof Error ? error.message : String(error)}`)
   }
+  // The chain is stalled with no scheduler error to alert on; only on a claimed key (a KV outage would page every run).
+  if (dedupError == null) await sendOperatorAlertOnce(env, key, 'evening-chain', summary, { newEvent: true })
 }
 
 /** A FinLab dispatch writes a reservation with a new run_id first; a skip without one is no dispatch. */

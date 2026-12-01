@@ -13,7 +13,11 @@ function fixture(metadata: Record<string, string>) {
   const opsDb: any = { prepare: (sql: string) => { let args: unknown[] = []; const st: any = {
     bind: (...a: unknown[]) => { args = a; return st },
     first: async () => (metadata[String(args[1])] != null ? { metadata: metadata[String(args[1])] } : null),
-    run: async () => { assert.match(sql, /INSERT INTO system_logs/); logs.push(args); return { success: true } },
+    run: async () => {
+      assert.match(sql, /INSERT INTO system_logs/)
+      if (args[1] !== 'operator-alert') logs.push(args)   // ALERT-CH not-sent rows are covered in operatorAlert.test.ts
+      return { success: true }
+    },
   }; return st } }
   // The ops system log is the env's ops domain (legacy DB binding here), the same database as the funnel read.
   const env: any = { KV: { get: async (k: string) => store.get(k) ?? null, put: async (k: string, v: string) => { store.set(k, v) } }, DB: opsDb }

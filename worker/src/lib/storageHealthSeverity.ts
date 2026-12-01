@@ -2,6 +2,7 @@ import type { Bindings } from '../types'
 import type { StorageHealthResult } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
+import { sendOperatorAlertOnce } from './operatorAlert'
 
 export type StorageHealthSeverity = 'healthy' | 'warning' | 'unhealthy'
 
@@ -75,6 +76,10 @@ export async function reportStorageHealthSeverity(
     runway_alert_domains: health.runway_alert_domains,
     capacity_domains: result.capacity_domains,
   })
+  // One alert per TW day across the scheduled task, its legacy alias and manual triggers (a failed send is
+  // retried by the next run). Unhealthy fails the run and alerts via the scheduler.
+  const twDate = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  await sendOperatorAlertOnce(env, `storage-health-warning:${twDate}`, task, message)
   return `warning ${parts.join(' ')} `
 }
 

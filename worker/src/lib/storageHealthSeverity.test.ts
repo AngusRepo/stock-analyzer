@@ -126,6 +126,28 @@ test('a warning is written to the ops system log; an unhealthy result is left to
   }
 })
 
+test('ALERT-CH: a warning also reaches the operator channel; healthy and unhealthy send nothing here', async (t) => {
+  const paged: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    paged.push(`${String(url)} ${JSON.parse(String(init?.body)).content}`)
+    return new Response(null, { status: 204 })
+  })
+  t.mock.method(console, 'warn', () => {})
+  const store = new Map<string, string>()
+  const KV = { get: async (k: string) => (store.has(k) ? JSON.parse(store.get(k)!) : null), put: async (k: string, v: string) => { store.set(k, v) } }
+  const env = { DB: new MockDb() as any, KV: KV as any, DISCORD_WEBHOOK_URL: 'https://discord.invalid/webhook' }
+  assert.equal(await reportStorageHealthSeverity(env, 'storage-health-check', await health(8_201_020_000)), 'warning capacity_drain=learning ')
+  assert.deepEqual(paged, ['https://discord.invalid/webhook [storage-health-check] storage health warning capacity_drain=learning'])
+  // Same TW day: a manual rerun and the legacy alias do not page again.
+  await reportStorageHealthSeverity(env, 'storage-health-check', await health(8_201_020_000))
+  await reportStorageHealthSeverity(env, 'storage-health-gate', await health(8_201_020_000))
+  await reportStorageHealthSeverity(env, 'storage-health-check', await health(9_100_000_000))
+  await reportStorageHealthSeverity(env, 'storage-health-check', await health(1_000_000_000))
+  assert.equal(paged.length, 1, 'one alert per day; unhealthy fails the run (the scheduler alerts); healthy is silent')
+  const twDate = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  assert.equal(JSON.parse(store.get(`operator-alert:storage-health-warning:${twDate}`)!).state, 'sent')
+})
+
 test('the classifier mirrors every gate of `healthy` (update storageHealthSeverity.ts when this changes)', () => {
   const source = readFileSync(new URL('./artifactLifecycle.ts', import.meta.url), 'utf8')
   const expression = source.match(/\n {4}healthy: ([\s\S]*?),\n {4}integrity_blocked:/)?.[1].replace(/\s+/g, ' ')

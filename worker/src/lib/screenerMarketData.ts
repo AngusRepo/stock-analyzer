@@ -1,5 +1,6 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
+import { sendOperatorAlertOnce } from './operatorAlert'
 import type { Bindings } from '../types'
 import { classifyBoard } from './boardTradability'
 import { loadCoreStockIdentitiesByIds, resolveVenue } from './stockIdentityMarketBridge'
@@ -618,21 +619,28 @@ export async function logScreenerAlertOnce(
 ): Promise<boolean> {
   let dedupError: string | null = null
   try {
-    if (await env.KV.get(dedupKey)) return false
+    if (await env.KV.get(dedupKey)) {
+      // Already logged: only an operator alert that failed to send is retried (ALERT-CH).
+      await sendOperatorAlertOnce(env, dedupKey, cron, message, { retryOnly: true })
+      return false
+    }
     await env.KV.put(dedupKey, new Date().toISOString(), { expirationTtl: 2 * 86400 })
   } catch (error) {
     dedupError = error instanceof Error ? error.message : String(error)
   }
   const logged = dedupError == null ? message : `${message}; dedup unavailable: ${dedupError}`
   console.warn(`[${cron}] ${logged}`)
+  let written = false
   try {
     await writeSystemLog(databaseForDataDomain(env, 'ops'), 'warn', cron, logged,
       dedupError == null ? meta : { ...meta, dedup_unavailable: dedupError })
-    return true
+    written = true
   } catch (error) {
     console.warn(`[${cron}] ${logged}; ops log failed: ${error instanceof Error ? error.message : String(error)}`)
-    return false
   }
+  // Only on a claimed key (a KV outage would otherwise page every tick); a failed ops log still alerts.
+  if (dedupError == null) await sendOperatorAlertOnce(env, dedupKey, cron, message, { newEvent: true })
+  return written
 }
 
 /** One ops warn per business date (screener attempts and manual reruns share the key); never blocks the run. */

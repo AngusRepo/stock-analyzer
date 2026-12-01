@@ -114,8 +114,6 @@ export interface StrategyPortfolioIntelligenceHealth {
 }
 
 const L2_TIMESFM_MODELS = ['TimesFM'] as const
-const L3_FORMAL_MODELS = ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'] as const
-const ACTIVE_8_DIRECT_ALPHA_TEACHER_MODELS = [...L3_FORMAL_MODELS] as const
 const LEGACY_L2_COARSE_MODELS = ['LightGBM', 'XGBoost', 'ExtraTrees'] as const
 
 function parseEvidence(raw: unknown): Record<string, unknown> {
@@ -862,9 +860,12 @@ function buildLayer3FormalMlSummary(layer3: ScreenerFunnelStep | null): Record<s
   }
 }
 
+/** expectedTeacherModels: the roster of the same run's L3 step (the L3 summary's expected_models); runtime teacher
+ *  labels are that roster's earlier predictions. Without an L3 step the roster is unknown and stays empty. */
 function buildLayer15MultiStrategyRouterSummary(
   layer1: ScreenerFunnelStep | null,
   candidateSeed: ScreenerFunnelStep | null,
+  expectedTeacherModels: string[] | null,
 ): Record<string, unknown> | null {
   const source = layer1 ?? candidateSeed
   if (!source) return null
@@ -935,8 +936,8 @@ function buildLayer15MultiStrategyRouterSummary(
     runtime_teacher_evidence_policy: evidence.runtime_teacher_evidence_policy
       ?? 'previous_trading_day_or_latest_verified_cache_no_same_day_l2_l3_dependency',
     runtime_teacher_evidence_source: evidence.runtime_teacher_evidence_source ?? null,
-    expected_teacher_models: [...ACTIVE_8_DIRECT_ALPHA_TEACHER_MODELS],
-    expected_teacher_count: ACTIVE_8_DIRECT_ALPHA_TEACHER_MODELS.length,
+    expected_teacher_models: expectedTeacherModels ? [...expectedTeacherModels] : [],
+    expected_teacher_count: expectedTeacherModels ? expectedTeacherModels.length : null,
     teacher_models: teacherModelIds,
     teacher_label_count: teacherModelIds.length,
     formal_l2_queue: formalL2Queue,
@@ -1012,7 +1013,8 @@ function summarizeEvidence(steps: ScreenerFunnelStep[]): Record<string, unknown>
   const layer3Summary = buildLayer3FormalMlSummary(layer3)
   const layer1Labeler = buildLayer1StrategyLabelerSummary(layer1, candidateSeed)
   const layer125 = buildLayer125FinLabPortfolioIntelligenceSummary(layer1, candidateSeed)
-  const layer15 = buildLayer15MultiStrategyRouterSummary(layer1, candidateSeed)
+  const layer15 = buildLayer15MultiStrategyRouterSummary(
+    layer1, candidateSeed, (layer3Summary?.expected_models as string[] | undefined) ?? null)
   const layer35 = buildLayer35EvidenceFusion(layer1, layer3)
   const pitResidualShadow = pickLastByStage(steps, 'pit_residual_momentum_shadow')
   const buzz = pickLastByStage(steps, 'buzz_evidence')

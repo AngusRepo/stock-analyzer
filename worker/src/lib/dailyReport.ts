@@ -12,6 +12,7 @@ import {
 } from './scoreV2Taxonomy'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountId } from './paperExecutionScope'
 
 function twDateToday(): string {
   return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
@@ -73,6 +74,60 @@ function directionLabel(direction: string | undefined): string {
   if (direction === 'up') return '看多'
   if (direction === 'down') return '看空'
   return '中性'
+}
+
+export interface PaperReportPerformance {
+  total_value: number
+  /** Fractions, as fmtPct expects. */
+  cumulative_return: number | null
+  daily_return: number | null
+  max_drawdown: number | null
+  sharpe_30d: number | null
+  trade_count: number
+}
+
+function finiteOrNull(value: unknown): number | null {
+  if (value == null || value === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+/** paper_daily_snapshots stores pnl_pct (percent of initial cash) and max_drawdown_to_date (fraction); the day
+ *  return comes from the previous snapshot and the order count from paper_orders, whose created_at is UTC, so the
+ *  TW business date is [date-1 16:00, date 16:00) UTC. Null when the date has no snapshot. */
+export async function loadPaperReportPerformance(
+  db: D1Database,
+  reportDate: string,
+  accountId: number,
+): Promise<PaperReportPerformance | null> {
+  const { results } = await db.prepare(`
+    SELECT date, total_value, pnl_pct, max_drawdown_to_date, sharpe_30d
+      FROM paper_daily_snapshots
+     WHERE account_id=? AND date<=?
+     ORDER BY date DESC
+     LIMIT 2
+  `).bind(accountId, reportDate).all<Record<string, unknown>>()
+  const [current, previous] = results ?? []
+  if (!current || current.date !== reportDate) return null
+  const totalValue = finiteOrNull(current.total_value)
+  if (totalValue == null) throw new Error(`paper_daily_snapshots.total_value missing for ${reportDate}`)
+  const previousValue = finiteOrNull(previous?.total_value)
+  const pnlPct = finiteOrNull(current.pnl_pct)
+  const orders = await db.prepare(`
+    SELECT COUNT(*) AS cnt
+      FROM paper_orders
+     WHERE account_id=?
+       AND created_at >= datetime(?, '-8 hours')
+       AND created_at < datetime(?, '+16 hours')
+  `).bind(accountId, reportDate, reportDate).first<{ cnt: number }>()
+  return {
+    total_value: totalValue,
+    cumulative_return: pnlPct == null ? null : pnlPct / 100,
+    daily_return: previousValue != null && previousValue > 0 ? totalValue / previousValue - 1 : null,
+    max_drawdown: finiteOrNull(current.max_drawdown_to_date),
+    sharpe_30d: finiteOrNull(current.sharpe_30d),
+    trade_count: Number(orders?.cnt ?? 0),
+  }
 }
 
 /** reportDate: the business date being closed; the post-close post-verify of D runs on D+1. */
@@ -224,25 +279,34 @@ export async function generateDailyReport(env: Bindings, reportDate = twDateToda
     embeds.push({ title: '每日推薦摘要', color: 0xf39c12, description: recText })
   }
 
-  const snapshot = await paperDomainDatabase(env).prepare(`
-    SELECT total_value, cumulative_return, daily_return, max_drawdown, sharpe_30d, trade_count
-      FROM paper_daily_snapshots
-     WHERE date=?
-     LIMIT 1
-  `).bind(reportDate).first<any>().catch(() => null)
+  let snapshot: PaperReportPerformance | null = null
+  let snapshotError: string | null = null
+  try {
+    snapshot = await loadPaperReportPerformance(paperDomainDatabase(env), reportDate, paperAccountId())
+    if (!snapshot) console.warn(`[DailyReport] paper_daily_snapshots has no row for ${reportDate}`)
+  } catch (error) {
+    snapshotError = String(error).slice(0, 200)
+    console.error(`[DailyReport] Paper performance read failed for ${reportDate}: ${snapshotError}`)
+  }
 
   if (snapshot) {
     embeds.push({
       title: 'Paper Trading 績效',
       color: Number(snapshot.cumulative_return ?? 0) >= 0 ? 0x27ae60 : 0xc0392b,
       fields: [
-        { name: '總資產', value: `NT$${Math.round(snapshot.total_value ?? 0).toLocaleString()}`, inline: true },
+        { name: '總資產', value: `NT$${Math.round(snapshot.total_value).toLocaleString()}`, inline: true },
         { name: '累積報酬', value: fmtPct(snapshot.cumulative_return), inline: true },
         { name: '日報酬', value: fmtPct(snapshot.daily_return), inline: true },
-        { name: '最大回撤', value: snapshot.max_drawdown != null ? `${(Number(snapshot.max_drawdown) * 100).toFixed(1)}%` : 'N/A', inline: true },
-        { name: 'Sharpe(30d)', value: snapshot.sharpe_30d?.toFixed(2) ?? 'N/A', inline: true },
-        { name: '交易次數', value: `${snapshot.trade_count ?? 0}`, inline: true },
+        { name: '最大回撤', value: snapshot.max_drawdown != null ? `${(snapshot.max_drawdown * 100).toFixed(1)}%` : 'N/A', inline: true },
+        { name: 'Sharpe(30d)', value: fmtNumber(snapshot.sharpe_30d, 2), inline: true },
+        { name: '交易次數', value: `${snapshot.trade_count}`, inline: true },
       ],
+    })
+  } else {
+    embeds.push({
+      title: 'Paper Trading 績效',
+      color: 0x95a5a6,
+      description: snapshotError ? `讀取失敗：${snapshotError}` : `${reportDate} 尚無 Paper snapshot`,
     })
   }
 

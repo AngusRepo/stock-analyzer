@@ -6,8 +6,9 @@ import { visiblePendingBuys, debateObservationLabel, positionL4View } from '@/li
  * Design: Dark Mode + Mobile-first, inspired by FreqUI + 3Commas
  * Sections: Portfolio Summary → Signals → Positions → Trade History → Bot Status
  */
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
 import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
 import { Badge } from '@/components/ui/badge'
@@ -668,9 +669,9 @@ function PosCell({ label, className = '', children }: { label: string; className
 }
 
 /** 本頁區塊外框：和交易室同一種標題（14px 標題＋11px 副標同一行）。 */
-function BotSection({ title, kicker, children }: { title: string; kicker?: string; children?: ReactNode }) {
+function BotSection({ title, kicker, children, className }: { title: string; kicker?: string; children?: ReactNode; className?: string }) {
   return (
-    <section className="min-w-0 rounded-lg border border-border bg-card">
+    <section className={`min-w-0 rounded-lg border border-border bg-card ${className ?? ''}`}>
       <header className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-2 ${children ? 'border-b border-border' : ''}`}>
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
         {kicker && <span className="text-[11px] text-muted-foreground">{kicker}</span>}
@@ -718,14 +719,71 @@ function TrajectorySection() {
 
 function TradeHistory() {
   const [page, setPage] = useState(1)
-  const pageSize = 10
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['paper', 'orders', 'history', page],
+  const [pageSize, setPageSize] = useState(TRADE_HISTORY_MIN_PAGE_SIZE)
+  const { data, isLoading, isError, isPlaceholderData, refetch } = useQuery({
+    queryKey: ['paper', 'orders', 'history', page, pageSize],
     queryFn: () => paperApi.orders(pageSize, page),
     staleTime: 60_000,
+    // 調整每頁筆數時沿用上一頁畫面，不閃載入中。
+    placeholderData: (previous) => previous,
   })
-
   const orders = paperOrdersFromPayload(data)
+  const hasRows = orders.length > 0
+  // 桌機寬（xl）左欄與右欄等高：表格區塊吃掉剩下的高度，筆數跟著空間走；手機與平板固定 10 筆。
+  const fillRef = useRef<HTMLDivElement | null>(null)
+  const tableRef = useRef<HTMLTableElement | null>(null)
+  // 上一次因放不下而減列時的可用高度：同一個高度下不再加回去，避免筆數來回跳。
+  const growBlockedAt = useRef<number | null>(null)
+  const [fitTick, setFitTick] = useState(0)
+  // 右欄較矮時左欄也至少放得下 10 筆：用量到的列高撐出最小高度（只在 xl 套用）。
+  const [minFillHeight, setMinFillHeight] = useState<number | undefined>(undefined)
+  useEffect(() => {
+    const box = fillRef.current
+    if (!box || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => setFitTick((tick) => tick + 1))
+    observer.observe(box)
+    // 視窗變窄時原因欄換行、列變高，外框高度不一定變：表格本身也要看。
+    if (tableRef.current) observer.observe(tableRef.current)
+    return () => observer.disconnect()
+  }, [hasRows])
+  useLayoutEffect(() => {
+    const box = fillRef.current, table = tableRef.current
+    if (!box || !table) return
+    const applySize = (next: number) => {
+      if (next === pageSize) return
+      setPage((current) => pageKeepingFirstRow(current, pageSize, next))
+      setPageSize(next)
+    }
+    if (!window.matchMedia('(min-width: 1280px)').matches) {
+      growBlockedAt.current = null
+      applySize(TRADE_HISTORY_MIN_PAGE_SIZE)
+      return
+    }
+    // 換頁或換筆數的資料還沒回來時，畫面上是上一份資料，量了也不準。
+    if (isPlaceholderData) return
+    const head = table.tHead?.offsetHeight ?? 0
+    // sv-stack-table 列與列之間有 border-spacing（約 8.5px），每列實際佔的高度要算進去。
+    const spacing = table.ownerDocument.defaultView?.getComputedStyle(table).borderSpacing.split(' ') ?? []
+    const rowGap = Number.parseFloat(spacing[1] ?? spacing[0] ?? '0') || 0
+    const rowHeights = Array.from(table.tBodies[0]?.rows ?? [], (row) => row.offsetHeight + rowGap)
+    if (rowHeights.length === 0) return
+    const rowsHeight = rowHeights.reduce((sum, height) => sum + height, 0)
+    // 表格本身的上下框與間距也算進去（只量列會少 20 多 px，最後一列被切）。
+    const chromeHeight = Math.max(0, table.offsetHeight - head - rowsHeight)
+    const wanted = tradeHistoryMinFillHeight({ rowHeights, headHeight: head, chromeHeight })
+    if (wanted !== minFillHeight) setMinFillHeight(wanted)
+    const availableHeight = box.clientHeight - head
+    const { pageSize: next, shrank } = nextFillPageSize({
+      pageSize,
+      rowHeights,
+      chromeHeight,
+      availableHeight,
+      growBlockedAt: growBlockedAt.current,
+    })
+    if (shrank) growBlockedAt.current = availableHeight
+    applySize(next)
+  }, [data, fitTick, pageSize, minFillHeight, isPlaceholderData])
+
   const total = Number(data?.total ?? orders.length)
   const totalPages = Math.max(1, Number(data?.totalPages ?? Math.ceil(total / pageSize)))
   const currentPage = Number(data?.page ?? page)
@@ -742,10 +800,10 @@ function TradeHistory() {
   }
 
   return (
-    <div className="space-y-2 pt-1">
+    <div className="flex grow flex-col gap-2 pt-1">
       {listState === 'list-stale' && <DataState kind="stale" title="更新失敗，顯示上次的資料" onRetry={() => { void refetch() }} className="px-3 py-1" />}
-      <div>
-      <table className="sv-stack-table w-full text-[13px] [--sv-stack-pad-x:1rem]">
+      <div ref={fillRef} className="min-h-0 xl:min-h-[var(--sv-fill-min,0px)] xl:grow xl:basis-0 xl:overflow-hidden" style={minFillHeight ? ({ '--sv-fill-min': `${minFillHeight}px` } as CSSProperties) : undefined}>
+      <table ref={tableRef} className="sv-stack-table w-full text-[13px] [--sv-stack-pad-x:1rem]">
         <thead>
           <tr className="text-muted-foreground text-[11px] border-b border-border">
             <th className="font-normal text-left px-1 py-1.5 sm:px-2">時間</th>
@@ -803,8 +861,8 @@ function TradeHistory() {
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-3 text-xs text-muted-foreground">
         <span>第 {currentPage} / {totalPages} 頁 · 共 {total} 筆，每頁 {pageSize} 筆</span>
         <div className="flex items-center gap-2">
-          <button type="button" className="rounded border border-border px-3 py-1.5 disabled:opacity-40" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>上一頁</button>
-          <button type="button" className="rounded border border-border px-3 py-1.5 disabled:opacity-40" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>下一頁</button>
+          <button type="button" className="rounded border border-border px-3 py-1.5 disabled:opacity-40" disabled={isPlaceholderData || currentPage <= 1} onClick={() => { growBlockedAt.current = null; setPage(currentPage - 1) }}>上一頁</button>
+          <button type="button" className="rounded border border-border px-3 py-1.5 disabled:opacity-40" disabled={isPlaceholderData || currentPage >= totalPages} onClick={() => { growBlockedAt.current = null; setPage(currentPage + 1) }}>下一頁</button>
         </div>
       </div>
     </div>
@@ -1219,14 +1277,27 @@ export default function BotDashboard() {
           <SignalTable onSelectSymbol={setSelectedSymbol} />
         </section>
 
-        <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12">
-          {/* 左 8 欄：帳戶與持倉 → 績效比較圖 → 成交明細 */}
-          <div className="min-w-0 space-y-3 xl:col-span-8">
-            <BotSection title="帳戶與持倉" kicker={holdingCount > 0 ? `持倉 ${holdingCount} 檔 · 停利停損與 L4 判斷` : '持倉 0 檔'}>
+        {/* 左欄（主）：帳戶 → 持倉 → 成交明細；右欄：風險卡控 → 績效比較（小圖）→ 強弱軌跡。
+            兩欄等高，成交明細依左欄剩下的高度多顯示幾筆，不留空白。 */}
+        <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
+          <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
+            <BotSection title="帳戶" kicker="總資產、報酬與風險指標">
               <PortfolioSummary />
-              <div className="border-t border-border">
-                <PositionsTable />
-              </div>
+            </BotSection>
+            <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
+              <PositionsTable />
+            </BotSection>
+            {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
+            <DeferredRender minHeight={420} className="flex flex-col xl:grow">
+              <BotSection title="成交明細" kicker="委託與成交" className="flex flex-col xl:grow">
+                <TradeHistory />
+              </BotSection>
+            </DeferredRender>
+          </div>
+
+          <div className="min-w-0 space-y-3 xl:col-span-4">
+            <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
+              <BotStatusPanel />
             </BotSection>
             <DeferredRender minHeight={340}>
               <BotSection title="績效比較" kicker="與大盤 TWII、0050 同起點比較">
@@ -1237,27 +1308,17 @@ export default function BotDashboard() {
                 </div>
               </BotSection>
             </DeferredRender>
-            <DeferredRender minHeight={420}>
-              <BotSection title="成交明細" kicker="委託與成交">
-                <TradeHistory />
-              </BotSection>
-            </DeferredRender>
-          </div>
-
-          {/* 右 4 欄：狀態與檢查 */}
-          <div className="min-w-0 space-y-3 xl:col-span-4">
-            <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
-              <BotStatusPanel />
-            </BotSection>
+            <TrajectorySection />
             <RotationAudit />
-            <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值">
-              <BacktestCard />
-              <AdaptiveParamsCard />
-            </BotSection>
           </div>
         </div>
 
-        <TrajectorySection />
+        <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值">
+          <div className="grid grid-cols-1 xl:grid-cols-2 xl:divide-x xl:divide-border xl:[&>*]:border-b-0">
+            <BacktestCard />
+            <AdaptiveParamsCard />
+          </div>
+        </BotSection>
 
         {/* K-Line Dialog (popup on stock click) */}
         <Dialog open={!!selectedStockId} onOpenChange={(open) => { if (!open) setSelectedSymbol(null) }}>

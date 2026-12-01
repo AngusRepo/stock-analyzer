@@ -5,6 +5,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DEFAULT_TRADING_CONFIG, EXTREME_VOL_ADMISSION_DEFAULTS, mergeAlphaFrameworkConfig, validateTradingConfig } from './tradingConfig'
+// #364 made the swing exit fields required in trading:config (no default).
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 const defaults = DEFAULT_TRADING_CONFIG.alphaFramework.riskOverlay
 for (const key of ['extremeVolAdmissionConfidence', 'extremeVolAdmissionMinDays', 'extremeVolAdmissionMinRows',
@@ -16,7 +18,7 @@ assert.equal(EXTREME_VOL_ADMISSION_DEFAULTS.extremeVolAdmissionMinRows, 60)
 assert.equal(EXTREME_VOL_ADMISSION_DEFAULTS.extremeVolAdmissionEwcBandwidth, 0.4)
 assert.deepEqual(EXTREME_VOL_ADMISSION_DEFAULTS.extremeVolAdmissionQuantiles, [0, 0.5, 0.75, 0.9])
 assert.equal(defaults.extremeVolSkipConfidenceMin, 0.7)
-assert.deepEqual(validateTradingConfig(structuredClone(DEFAULT_TRADING_CONFIG)), [])
+assert.deepEqual(validateTradingConfig(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))), [])
 
 // The controller's defaults are the same numbers (one value, two runtimes).
 const controller = readFileSync(new URL('../../../ml-controller/services/alpha_framework.py', import.meta.url), 'utf8')
@@ -40,7 +42,7 @@ mergeAlphaFrameworkConfig({ riskOverlay: { extremeVolAdmissionQuantiles: stored 
 assert.deepEqual(stored, [0, 0.8], 'merged config never aliases the stored array')
 
 const invalid = (riskOverlay: Record<string, unknown>) => validateTradingConfig({
-  ...structuredClone(DEFAULT_TRADING_CONFIG),
+  ...withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG)),
   alphaFramework: mergeAlphaFrameworkConfig({ riskOverlay }),
 } as any).filter(e => e.includes('extremeVolAdmission'))
 assert.equal(invalid({ extremeVolAdmissionConfidence: 0.5 }).length, 1)

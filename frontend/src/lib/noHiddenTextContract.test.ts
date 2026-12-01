@@ -16,9 +16,12 @@ test('NAV research panels render in place without <details> or desktop inner scr
 })
 
 test('identifiers are shown in full, not 12-char prefixes or hover-only titles', () => {
-  const l4 = src('components/L4DistributionPanel.tsx')
-  assert(!l4.includes('slice(0,12)'))
-  assert(l4.includes('模型版本 {plan.model_checksum} · 配置 {plan.plan_id}'))
+  // 2026-12-01: L4DistributionPanel was deleted; the flow page shows the plan identity in full.
+  const pipeline = src('pages/PipelinePage.tsx')
+  assert(!/slice\(0, ?12\)/.test(pipeline))
+  assert(pipeline.includes('L4 計畫 {plan.plan_id}') && pipeline.includes('模型版本 {plan.model_checksum}'))
+  assert(pipeline.includes('`批次 ${latestAttempt.run_id}`'))
+  assert(!/className="[^"]*\btruncate\b/.test(pipeline), 'flow page must not cut text short')
   assert(!src('components/StrategyAbLive.tsx').includes('{id.slice(0, 12)}</option>'))
   const candidate = src('components/CandidateVersionPanel.tsx')
   assert(!candidate.includes('slice(0, 12)'))

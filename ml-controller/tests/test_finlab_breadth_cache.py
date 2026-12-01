@@ -120,6 +120,6 @@ def test_history_fetch_retries_a_throttled_reply_then_fails_closed(monkeypatch, 
     monkeypatch.setattr(tool, 'official_json_get', lambda url, *, label: None)
     sleeps.clear()
     capture(tmp_path / 'down', days)
-    with pytest.raises(ValueError, match='official_history_fetch_failed:training_breadth_2021-02-19:attempts=3'):
+    with pytest.raises(ConnectionError, match='official_fetch_failed:training_breadth_2021-02-19:attempts=3'):
         tool.write_training_breadth_capture(run_dir=tmp_path / 'down')
     assert sleeps == [30, 90]

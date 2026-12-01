@@ -1625,7 +1625,8 @@ def official_json_get(url: str, *, label: str, timeout: float = 30.0) -> Any:
 
 
 # A full training capture fetches ~1600 uncached history days; one throttled
-# non-JSON reply used to abort it. Bounded backoff, then fail closed.
+# non-JSON reply used to abort it, and on 11/30 one failed calendar request ended
+# the daily capture. Bounded backoff (at most 3 x 30 s timeout + 120 s), then fail closed.
 OFFICIAL_HISTORY_RETRY_SLEEPS = (30, 90)
 
 
@@ -1636,7 +1637,9 @@ def official_history_json_get(url: str, *, label: str) -> Any:
             return body
         if pause is not None:
             time.sleep(pause)
-    raise ValueError(f"official_history_fetch_failed:{label}:attempts={len(OFFICIAL_HISTORY_RETRY_SLEEPS) + 1}")
+    # A transport error, not a data error: the Worker (classifyFinLabTransientFailure) reads the
+    # `ConnectionError:` head and its FinLab watchdog sends the date's one transient resend before the cutoff.
+    raise ConnectionError(f"official_fetch_failed:{label}:attempts={len(OFFICIAL_HISTORY_RETRY_SLEEPS) + 1}")
 
 
 def parse_official_number(value: Any) -> float | None:
@@ -2864,7 +2867,7 @@ def materialize_specs(
                 if daily_history is not None:
                     from services.daily_history_capture import update_official_history
                     updated_history = update_official_history(run_dir=run_dir, baseline=daily_history,
-                        fetch=official_json_get, pause=time.sleep)
+                        fetch=official_history_json_get, pause=time.sleep)
                 else:
                     write_official_training_calendar(run_dir=run_dir, allow_historical_fetch=not daily_refresh)
                     write_training_breadth_capture(run_dir=run_dir, allow_historical_fetch=not daily_refresh)

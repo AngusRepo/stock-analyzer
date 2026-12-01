@@ -8,8 +8,14 @@ import polars as pl
 
 
 def official_month_sessions(body, market, month):
-    if not isinstance(body, dict) or body.get("date") != month.replace("-", "") + "01":
-        raise ValueError("training_calendar_response_month_mismatch")
+    # official_json_get returns None for a failed request or a non-JSON reply; that is not a wrong month.
+    if body is None:
+        raise ValueError("training_calendar_official_fetch_failed:" + market + ":" + month)
+    if not isinstance(body, dict):
+        raise ValueError("training_calendar_response_not_object:" + market + ":" + month)
+    if body.get("date") != month.replace("-", "") + "01":
+        raise ValueError("training_calendar_response_month_mismatch:" + market + ":" + month
+                         + ":got=" + str(body.get("date"))[:16])
     if market == "TWSE":
         if body.get("stat") != "OK": raise ValueError("training_calendar_official_unavailable")
         rows = body.get("data") or []

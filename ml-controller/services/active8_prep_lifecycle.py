@@ -563,35 +563,40 @@ async def ensure_active8_daily_prep(
         if registered is not None:
             return registered
 
-    prep_result = await trigger_universal_retrain(
-        UniversalRetrainTriggerRequest(
-            limit=2500,
-            run_date=business_date,
-            require_exact_dataset_snapshot=True,
-            prep_only=True,
-            inference_only=feature_only,
-            sequence_gcs_prefix=sequence_prefix,
-            sequence_batch_count=int(sequence_manifest.get("batch_count") or 0),
-            model_profile_schema_version=model_profile_schema_version,
-            prep_output_gcs_prefix=source_prefix,
-            train_model_groups=[],
-            pit_variant_versions=list(pit_variant_versions),
-        ),
-        request=None,
-    )
-    prep_status = str(prep_result.get("status") or "").lower()
-    if prep_status in {"skipped", "pending"}:
-        raise Active8PrepDependencyPending(
-            "immutable_feature_prep_busy",
-            {"prep_status": prep_status, "prep_result": prep_result},
+    from services.pipeline_input_events import InputDeferred
+    from services.pipeline_progress import substage
+    # The feature-batch build runs inside node_build_payloads; this gives it its own receipt
+    # (feature-batch card) instead of the assembly card's. A sealed-receipt return records none.
+    async with substage("feature_preparation", deferred_exception=InputDeferred):
+        prep_result = await trigger_universal_retrain(
+            UniversalRetrainTriggerRequest(
+                limit=2500,
+                run_date=business_date,
+                require_exact_dataset_snapshot=True,
+                prep_only=True,
+                inference_only=feature_only,
+                sequence_gcs_prefix=sequence_prefix,
+                sequence_batch_count=int(sequence_manifest.get("batch_count") or 0),
+                model_profile_schema_version=model_profile_schema_version,
+                prep_output_gcs_prefix=source_prefix,
+                train_model_groups=[],
+                pit_variant_versions=list(pit_variant_versions),
+            ),
+            request=None,
         )
-    if prep_status not in {"ready", "idempotent_ready"}:
-        raise RuntimeError(
-            f"immutable feature prep failed: {prep_result.get('error') or prep_status or 'unknown'}"
-            f"; detail={prep_result.get('detail') or 'not_provided'}"
-            # An exception's text is only in the controller log, under this run_id.
-            f"; run_id={prep_result.get('run_id') or 'not_provided'}"
-        )
+        prep_status = str(prep_result.get("status") or "").lower()
+        if prep_status in {"skipped", "pending"}:
+            raise Active8PrepDependencyPending(
+                "immutable_feature_prep_busy",
+                {"prep_status": prep_status, "prep_result": prep_result},
+            )
+        if prep_status not in {"ready", "idempotent_ready"}:
+            raise RuntimeError(
+                f"immutable feature prep failed: {prep_result.get('error') or prep_status or 'unknown'}"
+                f"; detail={prep_result.get('detail') or 'not_provided'}"
+                # An exception's text is only in the controller log, under this run_id.
+                f"; run_id={prep_result.get('run_id') or 'not_provided'}"
+            )
 
     if feature_only:
         # Inference needs observable features, including the latest unlabeled

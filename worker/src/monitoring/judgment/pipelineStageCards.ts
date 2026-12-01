@@ -7,7 +7,9 @@ export const PIPELINE_STAGE_CARDS = [
   // Detached sub-jobs: the controller execution that consumes one records it as a receipt
   // (registration -> consumption). A run that dispatches none leaves these cards empty.
   { id: 'pipeline-snapshot', label: '輸入快照匯出', phases: ['input_snapshot'], end: 'input_snapshot', subJob: true },
-  { id: 'pipeline-feature-batches', label: '特徵批次', phases: ['input_prep','feature_preparation'], end: 'input_prep', subJob: true },
+  // inlineEnd: a build that ran its batches in-process ends with a completed build receipt and no
+  // input_prep; a deferred build's receipt is 'waiting', so only input_prep can end that one.
+  { id: 'pipeline-feature-batches', label: '特徵批次', phases: ['input_prep','feature_preparation'], end: 'input_prep', inlineEnd: 'feature_preparation', subJob: true },
   // node_resume_l2_inputs re-verifies frozen inputs after a sub-job; it never reopens the first card.
   { id: 'pipeline-features', label: '特徵與推論輸入組裝', phases: ['node_build_payloads','node_resume_l2_inputs'], end: 'node_build_payloads' },
   // node_prepare_sequence_inputs owns the L2 sub-phases below; while it runs the L2 card is active, not unstarted.
@@ -75,6 +77,7 @@ export function pipelineStageCards(parent?: SchedulerJob, now=Date.now()): Sched
       && !['node_attach_serving_context','node_prepare_l2_inputs'].includes(progress?.phase ?? '')
       ? card.legacyEnd : undefined
     const end=[...rows].reverse().find(row=>row.phase===card.end || row.phase===legacyEnd)
+      ?? ('inlineEnd' in card ? [...rows].reverse().find(row=>row.phase===card.inlineEnd && row.status==='completed') : undefined)
     const enrichment=[...rows].filter(row=>row.phase==='node_l2_timesfm_enrich')
       .sort((a,b)=>Date.parse(b.completed_at??'')-Date.parse(a.completed_at??''))[0]
     // Preparing a downstream request does not prove the optional sidecar ran.

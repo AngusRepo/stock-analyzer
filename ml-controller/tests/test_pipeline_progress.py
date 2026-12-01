@@ -58,3 +58,91 @@ def test_expected_dependency_keeps_original_exception_and_waiting_telemetry(monk
     with pytest.raises(DependencyPending,match='same dependency'):
         asyncio.run(run())
     assert progress._completed[0]['status']=='waiting'
+
+
+def _clock(monkeypatch):
+    now=[100.0]
+    monkeypatch.setattr(progress.time,'monotonic',lambda: now[0])
+    return now
+
+
+def test_feature_batch_build_is_its_own_receipt_and_leaves_assembly(monkeypatch):
+    # UI-STAGE-SPLIT-FU2: node_build_payloads 550 s, 450 s of it building feature batches.
+    class Deferred(Exception): pass
+    events=[]
+    async def report(name, **kwargs): events.append(name)
+    monkeypatch.setattr(progress,'report',report)
+    monkeypatch.setattr(progress,'_completed',[])
+    now=_clock(monkeypatch)
+    async def run():
+        async with progress.phase('node_build_payloads',deferred_exception=Deferred):
+            now[0]+=100
+            async with progress.substage('feature_preparation',deferred_exception=Deferred):
+                await progress.begin('feature_preparation')
+                now[0]+=450
+                raise Deferred('batches dispatched')
+    with pytest.raises(Deferred):
+        asyncio.run(run())
+    rows={r['phase']:r for r in progress._completed}
+    assert (rows['feature_preparation']['elapsed_ms'],rows['feature_preparation']['status'])==(450000,'waiting')
+    assert (rows['node_build_payloads']['elapsed_ms'],rows['node_build_payloads']['status'])==(100000,'waiting')
+    assert events==['node_build_payloads','feature_preparation','node_build_payloads']
+
+
+def test_completed_build_hands_the_running_phase_back_to_assembly(monkeypatch):
+    events=[]
+    async def report(name, **kwargs): events.append(name)
+    monkeypatch.setattr(progress,'report',report)
+    monkeypatch.setattr(progress,'_completed',[])
+    now=_clock(monkeypatch)
+    async def run():
+        async with progress.phase('node_build_payloads'):
+            async with progress.substage('feature_preparation'):
+                await progress.begin('feature_preparation')
+                now[0]+=30
+            now[0]+=20
+    asyncio.run(run())
+    assert [(r['phase'],r['elapsed_ms']) for r in progress._completed]==[('feature_preparation',30000),('node_build_payloads',20000)]
+    assert events==['node_build_payloads','feature_preparation','node_build_payloads','node_build_payloads']
+
+
+def test_substage_without_build_records_nothing(monkeypatch):
+    # A sealed receipt returns before begin(): the consuming run's assembly keeps all its time.
+    async def report(name, **kwargs): pass
+    monkeypatch.setattr(progress,'report',report)
+    monkeypatch.setattr(progress,'_completed',[])
+    now=_clock(monkeypatch)
+    async def run():
+        async with progress.phase('node_build_payloads'):
+            async with progress.substage('feature_preparation'):
+                now[0]+=5
+    asyncio.run(run())
+    assert [(r['phase'],r['elapsed_ms']) for r in progress._completed]==[('node_build_payloads',5000)]
+
+
+def test_substage_exit_ignores_a_global_cleared_by_another_caller(monkeypatch):
+    async def report(name, **kwargs): pass
+    monkeypatch.setattr(progress,'report',report)
+    monkeypatch.setattr(progress,'_completed',[])
+    now=_clock(monkeypatch)
+    async def run():
+        async with progress.phase('node_build_payloads'):
+            with pytest.raises(ValueError):
+                async with progress.substage('feature_preparation'):
+                    await progress.begin('feature_preparation')
+                    now[0]+=7
+                    progress._substage=None
+                    raise ValueError('build failed')
+    asyncio.run(run())
+    assert [(r['phase'],r['elapsed_ms'],r['status']) for r in progress._completed]==[
+        ('feature_preparation',7000,'failed'),('node_build_payloads',0,'completed')]
+    assert progress._substage is None
+
+
+def test_begin_outside_a_substage_only_reports(monkeypatch):
+    events=[]
+    async def report(name, **kwargs): events.append(name)
+    monkeypatch.setattr(progress,'report',report)
+    monkeypatch.setattr(progress,'_completed',[])
+    asyncio.run(progress.begin('feature_preparation'))
+    assert events==['feature_preparation'] and progress._completed==[]

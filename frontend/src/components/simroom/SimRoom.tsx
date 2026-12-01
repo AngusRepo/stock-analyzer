@@ -275,7 +275,7 @@ function SidePanel({ row, onOpenChart, orhPending, panelRef }: { row: SimRow; on
         return <p className="mt-1 text-[13px] text-muted-foreground" title={executionBadge.description}>執行狀態：{executionBadge.label}</p>
       })()}
       {row.partial && <p className="mt-1 text-[13px] text-muted-foreground">{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</p>}
-      {row.riskSkip && <p className="mt-1 border-l-2 border-warn pl-2 text-[11px] text-warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</p>}
+      {row.riskSkip && <p className="mt-1 border-l-2 border-warn pl-2 text-xs text-warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</p>}
       {row.debateLabel && <p className="mt-1 text-[13px] text-muted-foreground" title="辯論只做觀察，不影響進場">{row.debateLabel}</p>}
       {cells.length > 0 && <div className="vals">{cells.map((c) => <div key={c.k} className={`v ${c.tone ?? ''}`}><div className="k">{c.k}</div><div className="n">{c.v}</div></div>)}</div>}
       {emptyCells.length > 0 && <p className="pend">尚無數值：{emptyCells.join('、')}</p>}

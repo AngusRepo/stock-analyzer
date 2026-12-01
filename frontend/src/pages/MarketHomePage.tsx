@@ -222,7 +222,7 @@ function DateIfDiffers({ date, panelDate }: { date: unknown; panelDate: string |
   const own = isoDate(date)
   if (!own || !panelDate || own === panelDate) return null
   return (
-    <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] tabular-nums text-warn" title="與區塊標題的資料日不同">
+    <span className="inline-flex items-center gap-1 whitespace-nowrap text-xs tabular-nums text-warn" title="與區塊標題的資料日不同">
       <StatusIcon tone="warn" size={10} />
       {formatDate(own)}
     </span>
@@ -250,7 +250,7 @@ function SectionHeader({
 }
 
 function HeaderMeta({ children }: { children: ReactNode }) {
-  return <span className="whitespace-nowrap text-[11px] tabular-nums text-muted-foreground">{children}</span>
+  return <span className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">{children}</span>
 }
 
 function isoDate(value: unknown): string | null {
@@ -333,7 +333,7 @@ function factorDisplay(factor: RiskFactor | null, fallback = MISSING) {
 }
 
 function Sparkline({ values, tone }: { values: number[]; tone: Tone }) {
-  if (values.length < 2) return <span className="text-[11px] text-muted-foreground">無走勢</span>
+  if (values.length < 2) return <span className="text-xs text-muted-foreground">無走勢</span>
 
   const min = Math.min(...values)
   const max = Math.max(...values)
@@ -374,9 +374,9 @@ function IndexTileCard({ tile, panelDate }: { tile: IndexTile; panelDate: string
         <div className="min-w-0">
           <p className="flex items-center gap-2 truncate text-sm font-bold text-slate-100">
             {tile.label}
-            {isNight && tile.date && <span className="text-[11px] font-normal tabular-nums text-muted-foreground">{formatDateShort(tile.date)}</span>}
+            {isNight && tile.date && <span className="text-xs font-normal tabular-nums text-muted-foreground">{formatDateShort(tile.date)}</span>}
             {dateDiffers && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-normal tabular-nums text-warn" title="與區塊標題的資料日不同">
+              <span className="inline-flex items-center gap-1 text-xs font-normal tabular-nums text-warn" title="與區塊標題的資料日不同">
                 <StatusIcon tone="warn" size={10} />
                 {formatDateShort(tile.date)}
               </span>
@@ -430,7 +430,7 @@ function SegmentScale({ value, bands, min = 0 }: { value: number | null; bands: 
           <span key={band.label} style={{ width: `${width}%` }} className={isActive ? toneBar(band.tone) : 'bg-white/[0.1]'} />
         ))}
       </div>
-      <div className="mt-1.5 flex gap-0.5 text-[10px] leading-4">
+      <div className="mt-1.5 flex gap-0.5 text-xs leading-4">
         {cells.map(({ band, width, isActive }) => (
           <span key={band.label} style={{ width: `${width}%` }} className={cx('truncate text-center', isActive ? cx('font-semibold', toneText(band.tone)) : 'text-muted-foreground')}>
             {band.label}
@@ -482,7 +482,7 @@ function Metric({ label, value, valueClass = 'text-slate-100', sub, title }: { l
     <div className="min-w-0" title={title}>
       <p className="text-xs text-muted-foreground">{label}</p>
       <p className={cx('mt-1 whitespace-nowrap text-base font-bold tabular-nums 2xl:text-lg', valueClass)}>{typeof value === 'string' ? <WithUnit text={value} /> : value}</p>
-      {sub && <p className="whitespace-nowrap text-[11px] tabular-nums text-muted-foreground">{sub}</p>}
+      {sub && <p className="whitespace-nowrap text-xs tabular-nums text-muted-foreground">{sub}</p>}
     </div>
   )
 }
@@ -722,7 +722,7 @@ function HedgeFactor({ label, value, note, tone = 'slate' }: { label: string; va
       <p className="text-xs text-muted-foreground">{label}</p>
       {/* 純數字不含空白不會斷；「S&P 500 -0.25% / SOX -0.65%」這類組合值在窄欄換行而不是被截。 */}
       <p className={cx('mt-1 text-base font-bold leading-snug tabular-nums', toneText(tone))}>{value}</p>
-      {showNote && <p className="mt-0.5 text-[11px] text-muted-foreground">{cleanNote}</p>}
+      {showNote && <p className="mt-0.5 text-xs text-muted-foreground">{cleanNote}</p>}
     </div>
   )
 }
@@ -1011,12 +1011,12 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
                 'bg-[#111216] transition-colors hover:bg-[#151823]',
               )}
             >
-              <div className="flex items-center justify-between gap-3 text-[11px] text-muted-foreground">
+              <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
                 <span className="truncate font-semibold">{item.source ?? '新聞'}</span>
                 <span className="shrink-0 tabular-nums">{formatDateShort(item.published_at ?? item.publishedAt, '')}</span>
               </div>
               <p className={cx('font-semibold text-slate-100', embedded ? 'mt-1 text-sm leading-[1.45]' : 'mt-3 text-sm leading-6')}>{item.title}</p>
-              {item.stock_symbol && <p className="mt-1 text-[11px] text-sky-300">{item.stock_symbol} {item.stock_name ?? ''}</p>}
+              {item.stock_symbol && <p className="mt-1 text-xs text-sky-300">{item.stock_symbol} {item.stock_name ?? ''}</p>}
             </a>
           ))}
         </div>
@@ -1084,9 +1084,9 @@ function GlobalEventContextCard({ risk }: { risk: any }) {
             >
               <div className="flex items-start justify-between gap-3">
                 <p className="text-sm font-semibold leading-5 text-slate-200">{event.title}</p>
-                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatDateShort(event.publishedAt, '')}</span>
+                <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{formatDateShort(event.publishedAt, '')}</span>
               </div>
-              {themes.length > 0 && <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{themes.join(' / ')}</p>}
+              {themes.length > 0 && <p className="mt-0.5 truncate text-xs text-muted-foreground">{themes.join(' / ')}</p>}
             </a>
           )
         }) : (
@@ -1269,7 +1269,7 @@ function RecommendationPanel() {
       <div className="border-t border-white/[0.06] bg-[#101116] px-5 py-4">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
               <CountStat label="買進" value={buyCount} />
               <CountStat label="潛在買進" value={potentialBuyCount} />
               <CountStat label="可交易" value={tradable.length} />
@@ -1277,7 +1277,7 @@ function RecommendationPanel() {
               <CountStat label="平均熱度" value={avgHeat == null ? MISSING : formatNumber(avgHeat, 1)} />
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="推薦排序">
-              <span className="text-[11px] text-muted-foreground" title="預設依 L4 EV 排序（同 EV 再依 R33 分數）；信心度＝R33 排名百分位與校準勝率，僅供顯示、不影響下單。">排序</span>
+              <span className="text-xs text-muted-foreground" title="預設依 L4 EV 排序（同 EV 再依 R33 分數）；信心度＝R33 排名百分位與校準勝率，僅供顯示、不影響下單。">排序</span>
               {CONFIDENCE_SORT_OPTIONS.map((option) => (
                 <button
                   key={option.value}
@@ -1286,8 +1286,8 @@ function RecommendationPanel() {
                   aria-pressed={sortMode === option.value}
                   onClick={() => setSortMode(option.value)}
                   className={sortMode === option.value
-                    ? 'rounded-full border border-amber-300/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100'
-                    : 'rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-muted-foreground hover:bg-white/[0.07]'}
+                    ? 'rounded-full border border-amber-300/40 bg-amber-400/15 px-2.5 py-1 text-xs font-semibold text-amber-100'
+                    : 'rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:bg-white/[0.07]'}
                 >
                   {option.label}
                 </button>

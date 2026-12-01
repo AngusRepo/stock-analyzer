@@ -203,7 +203,7 @@ export default function StockAIReport({ stockId }: { stockId: number }) {
               { label: '目標 2',   value: ml.target2,     cls: 'text-up' },
             ].map(item => (
               <div key={item.label} className="rounded-lg border border-white/[0.08] bg-muted/20 p-2.5 text-center">
-                <p className="text-[10px] text-muted-foreground mb-1">{item.label}</p>
+                <p className="text-xs text-muted-foreground mb-1">{item.label}</p>
                 <p className={cn('text-sm font-bold sv-num', item.cls)}>
                   {typeof item.value === 'number' ? `$${item.value.toFixed(2)}` : '—'}
                 </p>
@@ -219,7 +219,7 @@ export default function StockAIReport({ stockId }: { stockId: number }) {
           <div className="space-y-2.5">
             {ml.models.map((m: any) => (
               <div key={m.name} className="flex items-center gap-2 text-xs">
-                <span className="w-20 text-[10px] font-medium px-2 py-0.5 rounded-full text-black text-center shrink-0"
+                <span className="w-20 text-xs font-medium px-2 py-0.5 rounded-full text-black text-center shrink-0"
                   style={{ backgroundColor: MODEL_COLORS[m.name] ?? '#888' }}>
                   {modelDisplayName(m.name)}
                 </span>
@@ -253,7 +253,7 @@ export default function StockAIReport({ stockId }: { stockId: number }) {
             </div>
           ) : <p className="text-xs text-muted-foreground">尚未分類</p>}
           {profile?.business_desc && (
-            <p className="mt-2 text-[11px] text-muted-foreground leading-relaxed border-t border-white/[0.05] pt-2">
+            <p className="mt-2 text-xs text-muted-foreground leading-relaxed border-t border-white/[0.05] pt-2">
               {profile.business_desc.replace(/\*\*/g, '').slice(0, 200)}
             </p>
           )}
@@ -305,7 +305,7 @@ export default function StockAIReport({ stockId }: { stockId: number }) {
         </Section>
       )}
 
-      <p className="text-[10px] text-muted-foreground text-center py-2">⚠ AI 分析僅供參考，不構成投資建議</p>
+      <p className="text-xs text-muted-foreground text-center py-2">⚠ AI 分析僅供參考，不構成投資建議</p>
     </div>
   )
 }

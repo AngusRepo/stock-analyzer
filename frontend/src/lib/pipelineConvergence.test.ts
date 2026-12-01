@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildConvergenceSegments, downstreamSteps, dropReasonLabel, funnelSteps, l4AllocationBreakdown, ribbonHeight } from './pipelineConvergence'
+import { buildConvergenceSegments, downstreamSteps, dropReasonLabel, funnelSteps, l4AllocationBreakdown, funnelBarWidthPct, funnelKeepText } from './pipelineConvergence'
 
 // 2026-11-27 prod run (screener-v2-1795822195-a0802d60) as served by view=pipeline after reason_counts.
 const layers1127 = () => [
@@ -108,7 +108,48 @@ test('reason codes are shown in Chinese, unknown codes stay visible', () => {
 })
 
 test('square-root heights keep thousands and single digits in one frame', () => {
-  assert.equal(ribbonHeight(1958, 1958, 210), 210)
-  assert(ribbonHeight(4, 1958, 210) >= 12)
-  assert(ribbonHeight(594, 1958, 210) > ribbonHeight(4, 1958, 210))
+  assert.equal(funnelBarWidthPct(1958, 1958), 100)
+  assert.equal(funnelBarWidthPct(0, 1958), 0.6)
+  assert(funnelBarWidthPct(4, 1958) >= 0.6)
+  assert(funnelBarWidthPct(594, 1958) > funnelBarWidthPct(4, 1958))
+  assert.equal(Math.round(funnelBarWidthPct(489, 1956)), 50, 'square-root scale: a quarter of the count is half the bar')
+})
+
+// 12/01 審查 #2：母體未知的換母體段不能拿上一段當分母算留 %。
+test('keep % is blank when a switched population has no known size', () => {
+  const { segments } = buildConvergenceSegments([
+    { key: 'l3-pass', name: 'L3 合格', count: 30, input: 594 },
+    { key: 'pending', name: '明日待買', count: 8, input: null },
+  ] as any)
+  const pending = segments.find((s) => s.key === 'pending')!
+  assert.equal(pending.gap, true)
+  assert.equal(pending.drop, null)
+  assert.equal(funnelKeepText(pending, segments[0]), '—')
+})
+
+// 12/01 審查 #3：待買批次含 L4 以外的股票（或訊號日不同）時，母體是批次自己：不得出現負減少或 >100%。
+test('a pending batch with stocks outside L4 is its own population, never a negative drop', () => {
+  for (const batchCount of [12, 10]) {
+    const { segments } = buildConvergenceSegments([
+      ...funnelSteps(layers1127()).steps,
+      ...downstreamSteps({ l4Pool: 251, l4Selected: 10, batchCount, batchReasonCounts: null, batchPopulation: '待買批次（含 L4 以外的股票）', batchOwnPopulation: true }),
+    ])
+    const pending = segments.find((s) => s.key === 'pending')!
+    assert.equal(pending.gap, true, `batch ${batchCount} must be flagged as its own population`)
+    assert.equal(pending.drop, 0)
+    assert.match(pending.gapNote ?? '', /含 L4 以外的股票/)
+    const prev = segments[segments.indexOf(pending) - 1]
+    assert.equal(funnelKeepText(pending, prev), '100%')
+  }
+})
+
+test('a pending batch inside L4 keeps the continuous keep %', () => {
+  const { segments } = buildConvergenceSegments([
+    ...funnelSteps(layers1127()).steps,
+    ...downstreamSteps({ l4Pool: 251, l4Selected: 6, batchCount: 4, batchReasonCounts: { already_held: 1, not_in_pending_batch: 1 } }),
+  ])
+  const pending = segments.find((s) => s.key === 'pending')!
+  assert.equal(pending.gap, false)
+  assert.equal(pending.drop, 2)
+  assert.equal(funnelKeepText(pending, segments[segments.indexOf(pending) - 1]), '67%')
 })

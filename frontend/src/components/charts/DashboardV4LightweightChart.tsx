@@ -71,7 +71,7 @@ function EmptyPanel({ message }: { message: string }) {
   return (
     <div className="grid min-h-[460px] place-items-center rounded-[20px] border border-white/[0.08] bg-[#0a0b0f] px-4 text-center">
       <div>
-        <p className="inline-flex items-center gap-1 text-[11px] text-warn"><StatusIcon tone="warn" size={10} />圖表無法顯示</p>
+        <p className="inline-flex items-center gap-1 text-xs text-warn"><StatusIcon tone="warn" size={10} />圖表無法顯示</p>
         <p className="mt-2 text-sm text-muted-foreground">{message}</p>
       </div>
     </div>
@@ -145,18 +145,18 @@ export default function DashboardV4LightweightChart({ packet, loading, error }: 
     <section className="overflow-hidden rounded-[22px] border border-white/[0.09] bg-[linear-gradient(180deg,rgba(22,23,30,0.96),rgba(10,11,15,0.985))] shadow-[inset_0_1px_0_rgba(255,255,255,0.045),0_18px_52px_rgba(0,0,0,0.34)]">
       <header className="grid gap-3 border-b border-white/[0.07] bg-[#101116] p-3 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
         <div className="min-w-0">
-          <p className="sv-num text-[10px] normal-case text-[#d6a85f]">Dashboard V4 / Lightweight Charts</p>
+          <p className="sv-num text-xs normal-case text-[#d6a85f]">Dashboard V4 / Lightweight Charts</p>
           <h2 className="mt-1 truncate text-lg font-semibold text-[#f2ead8]">{viewModel.title}</h2>
-          <p className="mt-1 sv-num text-[11px] text-[#8b9bab]">{viewModel.subtitle}</p>
+          <p className="mt-1 sv-num text-xs text-[#8b9bab]">{viewModel.subtitle}</p>
         </div>
-        <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-3 lg:min-w-[520px]">
+        <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 lg:min-w-[520px]">
           {viewModel.lanes.map((lane) => (
             <div key={lane.id} className={`border px-2.5 py-2 ${STATUS_CHIP[laneTone(lane.status)]}`}>
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex min-w-0 items-center gap-1 sv-num normal-case" title={lane.status}><StatusIcon tone={laneTone(lane.status)} size={10} title={STATUS_LABEL[laneTone(lane.status)]} />{lane.label}</span>
                 <span className="sv-num text-xs">{lane.value}</span>
               </div>
-              <p className="mt-1 truncate text-[10px] text-muted-foreground" title={lane.detail}>{lane.detail}</p>
+              <p className="mt-1 truncate text-xs text-muted-foreground" title={lane.detail}>{lane.detail}</p>
             </div>
           ))}
         </div>
@@ -164,7 +164,7 @@ export default function DashboardV4LightweightChart({ packet, loading, error }: 
 
       <div ref={containerRef} className="h-[430px] min-h-[430px] max-h-[430px] w-full overflow-hidden bg-[#0a0b0f]" />
 
-      <footer className="grid gap-2 border-t border-white/[0.07] bg-[#101116] p-3 text-[11px] text-[#8b9bab] lg:grid-cols-[minmax(0,1fr)_auto]">
+      <footer className="grid gap-2 border-t border-white/[0.07] bg-[#101116] p-3 text-xs text-[#8b9bab] lg:grid-cols-[minmax(0,1fr)_auto]">
         <div className="min-w-0">
           <span className="text-[#d6a85f]">regime</span> {viewModel.regimeLabel}
           <span className="mx-2 text-muted-foreground">/</span>

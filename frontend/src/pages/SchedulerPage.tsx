@@ -93,7 +93,7 @@ function MetricCell({ label, value, tone = 'neutral', detail }: {
   return (
     <div className="border-r border-[#263247] bg-[#070a10] p-3 last:border-r-0">
       <div className="flex items-center justify-between gap-2">
-        <p className="sv-num text-[10px] normal-case text-[#8a92a6]">{label}</p>
+        <p className="sv-num text-xs normal-case text-[#8a92a6]">{label}</p>
         <WorkstationToneIcon tone={tone} size={12} />
       </div>
       <p className={`mt-2 sv-num text-xl font-semibold ${tone === 'ok' ? 'text-ok' : tone === 'warn' ? 'text-warn' : tone === 'error' ? 'text-fail' : 'text-slate-100'}`}>
@@ -121,7 +121,7 @@ function JobRow({ job }: { job: SchedulerJob }) {
   const attention = attentionSkipReason(job)
   const replay = historicalReplayLabel(job)
   return (
-    <div className="grid grid-cols-1 gap-2 border-b border-[#263247] px-3 py-2 sv-num text-[11px] sm:grid-cols-[minmax(0,1fr)_96px_92px_112px] sm:items-center">
+    <div className="grid grid-cols-1 gap-2 border-b border-[#263247] px-3 py-2 sv-num text-xs sm:grid-cols-[minmax(0,1fr)_96px_92px_112px] sm:items-center">
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2">
           <WorkstationStatusPill tone={jobTone(job)}>{statusLabel(job.lastStatus)}</WorkstationStatusPill>
@@ -188,16 +188,16 @@ export default function SchedulerPage() {
           description="用 SLO、7 日狀態條、duration 與 next run 判斷：排程有沒有跑、是不是假成功、下一個卡點在哪。"
           action={
             <div className="flex flex-wrap gap-2">
-              <a href="/obs" className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-[10px] normal-case text-[#f1c16f]">
+              <a href="/obs" className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-xs normal-case text-[#f1c16f]">
                 OBS <ExternalLink className="h-3 w-3" />
               </a>
-              <a href="/data-quality" className="inline-flex items-center gap-1 rounded-full border border-[#3a3125] px-2 py-1 sv-num text-[10px] normal-case text-[#b9b1a1]">
+              <a href="/data-quality" className="inline-flex items-center gap-1 rounded-full border border-[#3a3125] px-2 py-1 sv-num text-xs normal-case text-[#b9b1a1]">
                 Data Quality <ExternalLink className="h-3 w-3" />
               </a>
               <button
                 type="button"
                 onClick={() => void scheduler.refetch()}
-                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-[10px] normal-case text-[#f1c16f]"
+                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 sv-num text-xs normal-case text-[#f1c16f]"
               >
                 <RefreshCw className={`h-3 w-3 ${scheduler.isFetching ? 'animate-spin' : ''}`} />
                 Refresh
@@ -248,7 +248,7 @@ export default function SchedulerPage() {
                 <div key={job.id} className="px-4 py-3">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <p className="break-words sv-num text-[11px] normal-case text-slate-100">{job.name}</p>
+                      <p className="break-words sv-num text-xs normal-case text-slate-100">{job.name}</p>
                       <p className="mt-1 break-all text-xs leading-5 text-[#8a92a6]">{attentionSkipReason(job) ? `${attentionSkipReason(job)} · ` : ''}{jobSummaryText(job, job.schedule)}</p>
                       {job.consolidation && (
                         <p className="mt-1 text-xs leading-5 text-[#70809b]">
@@ -258,7 +258,7 @@ export default function SchedulerPage() {
                     </div>
                     <WorkstationStatusPill tone={jobTone(job)}>{statusLabel(job.lastStatus)}</WorkstationStatusPill>
                   </div>
-                  <p className="mt-2 sv-num text-[10px] text-[#70809b]">last {job.lastRun}{historicalReplayLabel(job) ? ` / 補跑日 ${historicalReplayLabel(job)}` : ''} / duration {job.lastDuration} / next {job.nextRun}</p>
+                  <p className="mt-2 sv-num text-xs text-[#70809b]">last {job.lastRun}{historicalReplayLabel(job) ? ` / 補跑日 ${historicalReplayLabel(job)}` : ''} / duration {job.lastDuration} / next {job.nextRun}</p>
                 </div>
               ))}
               {!suspiciousJobs.length && (

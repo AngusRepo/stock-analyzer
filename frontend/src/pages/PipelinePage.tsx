@@ -1,22 +1,25 @@
 ﻿/**
- * PipelinePage — 每日流程（流程追蹤）
+ * PipelinePage — 流程與策略（/pipeline；舊 /strategy-lab 轉址到這裡）
  *
- * Wei 核准的 v3 版面（audits/uiux-3pages-20261130/mock/src/pipeline.html）：
- * KPI 列 → 全寬「母體怎麼收斂」彩色階梯帶＋每層淘汰原因 → 明日要買表＋今天用到的策略｜右側點列明細。
- * 層別與數字全部來自 API；API 沒有的欄位顯示「—」，不補值。
+ * Wei 2026-12-01 核准的合併版面（audits/uiux-3pages-20261130/mock/src/flow-strategy.html，① 採 A 逐層橫條）：
+ * 頁首分頁「今日｜研究驗證」＋寫入動作 → KPI（流程｜策略）→ 策略警示 →
+ * ① 今天怎麼收斂（FunnelBars）→ ② 明日要買｜點列明細 → ③ 策略：今天用了誰、可不可信（今日命中＋策略表｜策略明細）。
+ * 流程與策略資料各自載入、各自失敗；層別與數字全部來自 API，API 沒有的欄位顯示「—」，不補值。
  */
 import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Filter } from 'lucide-react'
-import { Link } from 'wouter'
 import { dashboardV4Api, recommendationsApi, paperApi, type DailyPipelineView } from '@/lib/api'
 import { queryTtl } from '@/lib/queryPolicy'
 import AppShell from '@/components/AppShell'
-import ConvergenceRibbon from '@/components/pipeline/ConvergenceRibbon'
+import FunnelBars from '@/components/pipeline/FunnelBars'
+import ResearchValidationWorkbench from '@/components/ResearchValidationWorkbench'
+import { StrategyLabActions, StrategyLabAlerts, StrategyLabBoard, StrategyLabKpis, useStrategyLab } from '@/components/strategy/StrategyLab'
+import { strategyHitsFromSummary } from '@/lib/strategyHits'
 import { DataState } from '@/components/ui/data-state'
 import { StatusIcon } from '@/components/ui/status'
 import { formatDate, formatDateShort, formatNumber, formatTime } from '@/lib/format'
-import { humanizeId, looksInternal, strategyDisplayLabel } from '@/lib/humanLabels'
+import { humanizeId, looksInternal } from '@/lib/humanLabels'
 import { priceToneClass, type StatusTone } from '@/lib/colorTokens'
 import { useAuth } from '@/_core/hooks/useAuth'
 import {
@@ -24,7 +27,6 @@ import {
   downstreamSteps,
   funnelSteps,
   l4AllocationBreakdown,
-  type ConvergenceSegment,
   type FunnelLayerInput,
 } from '@/lib/pipelineConvergence'
 import type { PipelineDecisionMaturityPacket } from '@/lib/pipelineMaturityContract'
@@ -152,9 +154,9 @@ function PipelinePanelError({ title, message, onRetry }: { title: string; messag
   )
 }
 
-function Kpi({ tone, label, children, sub }: { tone?: StatusTone; label: string; children: ReactNode; sub?: ReactNode }) {
+function Kpi({ tone, label, children, sub, title }: { tone?: StatusTone; label: string; children: ReactNode; sub?: ReactNode; title?: string }) {
   return (
-    <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-[#9aa4b7]">
+    <div title={title} className="flex min-w-0 items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1.5 text-xs text-[#9aa4b7]">
       {tone && <StatusIcon tone={tone} size={10} />}
       <span>{label}</span>
       <b className="sv-num text-[0.875rem] font-semibold text-[#f5f7fb]">{children}</b>
@@ -163,46 +165,13 @@ function Kpi({ tone, label, children, sub }: { tone?: StatusTone; label: string;
   )
 }
 
-// ─── 收斂帶下方：每段少了幾檔＋前 3 原因 ───────────────────────────────────
-// 用後端語意命名：L1「僅觀察」、L3 evidence_only、訊號層 HOLD 都不是淘汰；只有 L0 過濾是硬性刷掉。
-const DROP_VERB: Record<string, string> = {
-  'l0-pass': '刷掉',
-  l1: '未入選 ML（仍觀察）',
-  l2: '未入列',
-  'l3-evaluated': '未評估',
-  'l3-pass': '證據未合格（不淘汰）',
-  signal: '非 BUY（HOLD 不是淘汰）',
-  l4: '未配置',
-  pending: '未進待買',
-}
-
-function DropColumns({ segments }: { segments: ConvergenceSegment[] }) {
+/** 區塊標題（帶編號）＋右側細線。 */
+function SectionTitle({ n, title, sub }: { n: string; title: string; sub: string }) {
   return (
-    <div className="grid px-3 pb-2" style={{ gridTemplateColumns: `repeat(${segments.length}, minmax(0, 1fr))` }}>
-      {segments.map((s, i) => {
-        const top = s.reasons?.slice(0, 3) ?? []
-        const max = top[0]?.count ?? 0
-        return (
-          <div key={s.key} className={`min-h-[58px] min-w-0 px-2 pt-1.5 text-xs leading-[1.55] text-[#7f8da3] ${i ? 'border-l border-white/[0.08]' : ''}`}>
-            {!i ? <span className="text-[#9aa4b7]">起點</span> : <>
-              {s.gap && s.gapNote && <div className="flex items-start gap-1 text-xs text-warn"><StatusIcon tone="warn" size={9} /><span>{s.gapNote}</span></div>}
-              <div className="text-[#9aa4b7]">{DROP_VERB[s.key] ?? '減少'} <b className={`sv-num text-[0.8125rem] font-semibold ${s.key === 'l0-pass' ? 'text-fail' : 'text-slate-100'}`}>{countText(s.drop)}</b></div>
-              {s.reasons == null
-                ? <div className="text-[#7f8da3]">原因分布：未知（後端未提供完整分布）</div>
-                : top.map((r) => (
-                  <div key={r.code} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-1">
-                    <span className="min-w-0 break-words">{r.label}</span>
-                    <span className="sv-num text-right text-[#9aa4b7]">{formatNumber(r.count, 0)}</span>
-                    <span className="col-span-2 block h-[3px] rounded-sm bg-[#3a2234]">
-                      <span className="block h-[3px] rounded-sm bg-fail/70" style={{ width: `${max ? (r.count / max) * 100 : 0}%` }} />
-                    </span>
-                  </div>
-                ))}
-              {s.reasons != null && s.reasons.length > 3 && <div className="text-xs">另 {s.reasons.length - 3} 類 {formatNumber(s.reasons.slice(3).reduce((sum, r) => sum + r.count, 0), 0)} 檔</div>}
-            </>}
-          </div>
-        )
-      })}
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-1.5 text-xs text-[#8f9bb0]">
+      <h2 className="text-[0.875rem] font-semibold text-[#f5f7fb]">{n} {title}</h2>
+      <span className="min-w-0">{sub}</span>
+      <span className="hidden h-px min-w-[1rem] flex-1 bg-white/[0.08] md:block" aria-hidden="true" />
     </div>
   )
 }
@@ -464,78 +433,35 @@ function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolea
   )
 }
 
-// ─── 今天選股用到的策略 ─────────────────────────────────────────────────────
-const STRATEGY_PALETTE = ['#1d4ed8', '#0e7490', '#3730a3', '#155e75', '#2563eb', '#0891b2', '#4338ca', '#1e40af', '#0f766e', '#334155', '#3f3f46', '#374151', '#4b5563']
-
-function StrategyUsage({ summary, l0Passed }: { summary: any; l0Passed: number | null }) {
-  const strategies: any[] = Array.isArray(summary?.strategies) ? summary.strategies : []
-  const canonical = summary?.raw_matrix_status === 'canonical_v4'
-  const hit = strategies.filter((row) => Number(row?.selected_count ?? 0) > 0)
-  const idle = strategies.filter((row) => Number(row?.selected_count ?? 0) === 0 && row?.status !== 'observed')
-  const totalHits = hit.reduce((sum, row) => sum + Number(row.selected_count ?? 0), 0)
-  const top = Number(hit[0]?.selected_count ?? 0)
-  const name = (row: any) => strategyDisplayLabel(row.strategy_id, row.display_name)
-  if (!strategies.length) return <DataState kind="empty" title="策略彙總尚未產生" />
-  return (
-    <div className="pb-2">
-      {!canonical && (
-        <p className="mx-3 mt-2 flex items-start gap-1.5 text-xs text-[#d7deea]">
-          <StatusIcon tone="warn" size={10} />
-          <span>今日正式策略矩陣尚未就緒：命中檔數未知（不是 0），下方只列策略名單。</span>
-        </p>
-      )}
-      {canonical && totalHits > 0 && (
-        <div className="mx-3 mt-2 flex h-[30px] overflow-hidden rounded" role="img" aria-label="各策略命中占比">
-          {hit.map((row, i) => (
-            <div key={row.strategy_id} title={`${name(row)}：${row.selected_count} 檔（${((row.selected_count / totalHits) * 100).toFixed(0)}%）`}
-              className="flex min-w-0 items-center overflow-hidden whitespace-nowrap border-r border-[#111319] px-1.5 text-xs text-[#e8ecf3]"
-              style={{ flex: row.selected_count, background: STRATEGY_PALETTE[i % STRATEGY_PALETTE.length] }}>
-              {row.selected_count / totalHits >= 0.08 ? row.selected_count : ''}
-            </div>
-          ))}
-        </div>
-      )}
-      <table className="mt-1 w-full text-[0.8125rem] [&_td]:px-3 [&_td]:py-1 [&_th]:px-3 [&_th]:py-1 [&_th]:font-normal">
-        <thead>
-          <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
-            <th>策略</th><th className="text-right">命中檔數</th><th>占命中總數</th><th className="text-right">正式權重</th><th>狀態</th>
-          </tr>
-        </thead>
-        <tbody>
-          {(canonical ? hit : strategies).map((row, i) => (
-            <tr key={row.strategy_id} className="border-b border-white/[0.05]">
-              <td className="break-words text-[#d7deea]"><span className="mr-1.5 inline-block h-[9px] w-[9px] rounded-sm align-[-1px]" style={{ background: canonical ? STRATEGY_PALETTE[i % STRATEGY_PALETTE.length] : '#334155' }} />{name(row)}</td>
-              <td className="sv-num text-right">{canonical ? countText(row.selected_count) : '—'}</td>
-              <td className="sv-num whitespace-nowrap">
-                {canonical && totalHits ? <><span className="mr-1 inline-block h-1.5 w-[90px] rounded bg-white/10 align-middle"><span className="block h-1.5 rounded bg-sky-400/70" style={{ width: `${top ? (row.selected_count / top) * 100 : 0}%` }} /></span>{((row.selected_count / totalHits) * 100).toFixed(0)}%</> : '—'}
-              </td>
-              {/* 正式權重：pipeline API 沒有回傳，不編造。 */}
-              <td className="sv-num text-right text-[#5b6272]">—</td>
-              <td className="whitespace-nowrap">
-                {row.status === 'observed'
-                  ? <><StatusIcon tone="na" size={10} /> 觀察（非正式）</>
-                  : <><StatusIcon tone="ok" size={10} /> 正式</>}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {canonical && idle.length > 0 && (
-        <p className="px-3 pt-1.5 text-xs leading-5 text-[#7f8da3]">今日 0 命中的正式策略（{idle.length}）：{idle.map(name).join('、')}</p>
-      )}
-      <p className="px-3 pt-1 text-xs text-[#7f8da3]">
-        命中數＝L0 通過 {countText(l0Passed ?? summary?.candidate_count)} 檔中，各正式／觀察策略命中的檔數；一檔可被多個策略命中，占比以命中總數 {formatNumber(totalHits, 0)} 計。
-        {summary?.strategies_truncated ? ` 只列命中數前 ${strategies.length} 個（共 ${countText(summary?.strategies_total_count)} 個）。` : ''}
-      </p>
-    </div>
-  )
-}
-
 // ─── Main Pipeline Page ────────────────────────────────────────────────────
+type PageTab = 'today' | 'research'
+
 export default function PipelinePage() {
   const { isAuthenticated, login } = useAuth()
+  if (!isAuthenticated) {
+    return (
+      <AppShell>
+        <div className="flex h-full items-center justify-center p-4">
+          <div className="space-y-4 rounded-lg border border-border bg-card p-6 text-center">
+            <Filter className="mx-auto h-8 w-8 text-muted-foreground" />
+            <p className="text-sm text-muted-foreground">請先登入以查看流程與策略</p>
+            <button onClick={login} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground hover:bg-primary/90">Google 登入</button>
+          </div>
+        </div>
+      </AppShell>
+    )
+  }
+  return <FlowStrategyPage isAuthenticated={isAuthenticated} />
+}
+
+function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
   const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const [tab, setTab] = useState<PageTab>('today')
+  // 研究驗證工作台第一次切到該分頁才掛載（之後保持掛載、用 hidden 切換），進頁不多打研究 API。
+  const [researchOpened, setResearchOpened] = useState(false)
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null)
+  // 策略資料（learning／specs／evidenceProfiles）在 mount 時就載入，不等流程 query；失敗只影響策略區塊。
+  const lab = useStrategyLab()
 
   // 收斂各層、訊號計數、策略彙總（只回彙總，不帶逐檔推薦）。
   const {
@@ -662,26 +588,22 @@ export default function PipelinePage() {
       l4ReasonCounts: l4Breakdown?.reasonCounts ?? null,
       batchCount: pbLoading || pbIsError ? null : (batchOutsideL4 || planDateMismatch ? batch.size : batchInL4),
       batchReasonCounts: batchOutsideL4 || planDateMismatch ? null : batchReasonCounts,
-      batchPopulation: planDateMismatch ? `${formatDate(pendingSourceRecoDate)} 推薦的待買批次（L4 訊號日 ${formatDate(plan?.signal_date)}）` : '待買批次',
+      batchPopulation: planDateMismatch ? `${formatDate(pendingSourceRecoDate)} 推薦的待買批次（L4 訊號日 ${formatDate(plan?.signal_date)}）` : '待買批次（含 L4 以外的股票）',
+      batchOwnPopulation: batchOutsideL4 > 0 || planDateMismatch,
     })
     const built = buildConvergenceSegments([...steps, ...tail])
     return { segments: built.segments, skipped: [...skipped, ...built.skipped], signal }
   }, [layers, plan, l4Selected, l4Breakdown, pbLoading, pbIsError, batch, batchInL4, batchOutsideL4, batchReasonCounts, planDateMismatch, pendingSourceRecoDate])
   const l0Passed = finite(layers.find((layer) => layer.layer === 'L0')?.passed)
 
-  if (!isAuthenticated) {
-    return (
-      <AppShell>
-        <div className="flex h-full items-center justify-center p-4">
-          <div className="space-y-4 rounded-lg border border-border bg-card p-6 text-center">
-            <Filter className="mx-auto h-8 w-8 text-muted-foreground" />
-            <p className="text-sm text-muted-foreground">請先登入以查看每日流程</p>
-            <button onClick={login} className="rounded-md bg-primary px-4 py-2 text-sm text-primary-foreground hover:bg-primary/90">Google 登入</button>
-          </div>
-        </div>
-      </AppShell>
-    )
-  }
+  // ③ 今日命中：只有正式矩陣（canonical_v4）的命中數可信；legacy fallback／讀取失敗＝未知，不是 0。
+  const strategyHits = strategyHitsFromSummary(recData?.strategy_summary, {
+    loading: recLoading,
+    error: recIsError,
+    onRetry: () => { void refetchRecommendations() },
+    canonical: recData?.strategy_summary?.raw_matrix_status === 'canonical_v4',
+    l0Passed,
+  })
 
   // 盤後鏈：以當日選股批次（screener_funnel_runs）＋交易訊號是否完整判斷；不是整條排程鏈的狀態。
   const signalLayer = layers.find((layer) => layer.layer === '交易訊號')
@@ -693,13 +615,26 @@ export default function PipelinePage() {
   return (
     <AppShell>
       <div className="space-y-2.5 p-3 text-sm lg:p-4">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <h1 className="text-[1.0625rem] font-semibold text-foreground">每日流程</h1>
-          <span className="text-xs text-muted-foreground">今天跑完了嗎、每層掉多少、最後要買哪些</span>
-        </div>
+        <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <h1 className="text-[1.0625rem] font-semibold text-foreground">流程與策略</h1>
+          <div role="tablist" aria-label="流程與策略分頁" className="flex gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] p-0.5">
+            {([['today', '今日'], ['research', '研究驗證（參數搜尋・前視檢查）']] as Array<[PageTab, string]>).map(([key, label]) => (
+              <button key={key} type="button" role="tab" id={`flow-tab-${key}`} aria-selected={tab === key} aria-controls={`flow-panel-${key}`} onClick={() => { setTab(key); if (key === 'research') setResearchOpened(true) }}
+                className={`rounded px-2.5 py-0.5 text-[0.8125rem] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${tab === key ? 'bg-slate-700 text-slate-50' : 'text-slate-400 hover:text-slate-200'}`}>{label}</button>
+            ))}
+          </div>
+          <div className="ml-auto"><StrategyLabActions lab={lab} /></div>
+        </header>
 
-        {/* KPI 列 */}
-        <div className="flex flex-wrap gap-1.5">
+        <section id="flow-panel-research" role="tabpanel" aria-labelledby="flow-tab-research" hidden={tab !== 'research'}>
+          {researchOpened ? <ResearchValidationWorkbench /> : null}
+        </section>
+
+        <div id="flow-panel-today" role="tabpanel" aria-labelledby="flow-tab-today" hidden={tab !== 'today'} className="space-y-2.5">
+        {/* KPI：流程｜策略 兩組，同一種 Kpi 樣式 */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <div className="flex flex-wrap items-center gap-1.5" aria-label="流程 KPI">
+          <span className="text-xs text-[#7f8da3]">流程</span>
           <Kpi tone={recData ? (recData.is_stale ? 'warn' : 'ok') : 'na'} label="資料日"
             sub={recData?.is_stale ? `非今日（今天 ${formatDateShort(recData.requested_date)} 尚無完整推薦）` : undefined}>
             {recData ? dateWithWeekday(recData.date) : '—'}
@@ -715,18 +650,24 @@ export default function PipelinePage() {
           <Kpi label="L4 配置" sub={plan ? `曝險 ${pctText(exposure)}` : undefined}>{plan ? `${l4Selected.length} 檔` : '—'}</Kpi>
           <Kpi label="明日待買" sub={pbDate ? `掛單日 ${formatDateShort(pbDate)}` : undefined}>{pbLoading || pbIsError ? '—' : countText(batch.size)}</Kpi>
         </div>
+        <div className="flex flex-wrap items-center gap-1.5" aria-label="策略 KPI">
+          <span className="text-xs text-[#7f8da3]">策略</span>
+          <StrategyLabKpis lab={lab} Kpi={Kpi} />
+        </div>
+        </div>
 
-        {/* 母體怎麼收斂 */}
+        <StrategyLabAlerts lab={lab} />
+
+        <SectionTitle n="①" title="今天怎麼收斂" sub="全市場 → L4 → 明日待買" />
         {recIsError ? (
           <PipelinePanelError title="母體怎麼收斂" message={String((recError as Error | null)?.message ?? 'recommendations/daily?view=pipeline API error')} onRetry={() => { void refetchRecommendations() }} />
         ) : recLoading ? (
           <PipelinePanelLoading title="母體怎麼收斂" />
         ) : (
-          <Panel title="母體怎麼收斂" sub="左到右一層一層推進；色塊高度＝留下的檔數（平方根刻度），台階上方是這層少了幾檔（橘色＝從自己的母體重選），下方是主要原因">
-            {convergence.segments.length ? <>
-              <div className="px-3 pt-2"><ConvergenceRibbon segments={convergence.segments} /></div>
-              <DropColumns segments={convergence.segments} />
-            </> : <DataState kind="empty" title="今日各層統計尚未完整" />}
+          <Panel title="母體怎麼收斂" sub="一層一列；條長＝留下的檔數（平方根刻度，4 檔也看得到），右邊是這層少了幾檔與主要原因；只有 L0 是硬性刷掉">
+            {convergence.segments.length
+              ? <FunnelBars segments={convergence.segments} />
+              : <DataState kind="empty" title="今日各層統計尚未完整" />}
             <div className="space-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-xs leading-5 text-[#7f8da3]">
               {convergence.skipped.length > 0 && <p className="flex items-start gap-1"><StatusIcon tone="warn" size={9} /><span>未畫入（本批次沒有完整統計，不是 0）：{convergence.skipped.join('、')}</span></p>}
               {maturityLoading && <p>L4 配置讀取中…</p>}
@@ -735,11 +676,12 @@ export default function PipelinePage() {
               {l4Breakdown && l4Selected.length > 0 && <p>L4 配置 {l4Selected.length} 檔：維持既有持股 {l4Breakdown.kept}、新進 {l4Breakdown.added}。</p>}
               {plan && !l4Breakdown?.reasonCounts && <p>這份 L4 計畫沒有禁買清單，未配置原因分不出來。</p>}
               {convergence.signal && <p>舊交易訊號（每日推薦 BUY／HOLD）：BUY {convergence.signal.buy.toLocaleString()} 檔{convergence.signal.population != null ? `／${convergence.signal.population.toLocaleString()} 檔` : ''}。L4 不使用，不畫在主線。</p>}
-              <p>L4 的母體就是 L3 合格。虛線台階＝這層的母體不是上一段的延續（例如明日待買用另一天的推薦批次），減少數以這層自己的母體計。數量相同的相鄰層合併成一段。</p>
+              <p>L4 的母體就是 L3 合格。標 <StatusIcon tone="warn" size={9} /> 的列＝這層的母體不是上一列的延續（例如明日待買用另一天的推薦批次），留 % 與減少數以這層自己的母體計。數量相同的相鄰層合併成一列。</p>
             </div>
           </Panel>
         )}
 
+        <SectionTitle n="②" title="明日要買" sub="L4 配置依目標權重排序；點列看右側" />
         <div className="grid items-start gap-2.5 xl:grid-cols-[minmax(0,1fr)_330px]">
           <div className="flex min-w-0 flex-col gap-2.5">
             {pbIsError ? (
@@ -772,17 +714,15 @@ export default function PipelinePage() {
               </Panel>
             )}
 
-            {recIsError ? null : recLoading ? <PipelinePanelLoading title="今天選股用到的策略" /> : (
-              <Panel title="今天選股用到的策略" sub="L0 通過的標的被哪些策略命中；可信度與升級在策略實驗室"
-                right={<Link href="/strategy-lab" className="rounded border border-white/15 px-2 py-0.5 text-xs text-[#d7deea] hover:bg-white/[0.06]">策略實驗室 →</Link>}>
-                <StrategyUsage summary={recData?.strategy_summary} l0Passed={l0Passed} />
-              </Panel>
-            )}
           </div>
 
           <Panel title="點列明細" className="xl:sticky xl:top-3">
             <BuyDetail row={selectedRow} riskLoaded={riskLoaded} />
           </Panel>
+        </div>
+
+        <SectionTitle n="③" title="策略：今天用了誰、可不可信" sub="今日命中來自每日流程 API，正式權重與關卡來自策略 API，以 strategy_id 對齊" />
+        <StrategyLabBoard lab={lab} hits={strategyHits} />
         </div>
       </div>
     </AppShell>

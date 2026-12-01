@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { pct, swingAxis, type SwingExitDisplay } from '@/lib/swingExitView'
 
 const money = (v: number) => v.toLocaleString('zh-TW', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const H = 44, LINE_Y = 21, FONT = 11
+// FONT＝text-xs（0.75rem × 17px 根字級），跟旁邊表格字一樣大。
+const H = 46, LINE_Y = 22, FONT = 12.75
 
 /** One swing position: stop / cost / current on a price axis, then the holding-days bar.
  * Every number comes from the Worker's swing_exit projection and the position row.

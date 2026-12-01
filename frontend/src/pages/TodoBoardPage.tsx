@@ -132,7 +132,7 @@ function changedFields(original: TodoCard | null, fields: CardPatch): CardPatch 
 }
 
 const inputClass = 'w-full min-w-0 rounded-lg border border-[#2b3a49] bg-[#05070c] px-2.5 py-1.5 text-sm text-slate-100 outline-none focus:border-[#d6a85f]/60'
-const labelClass = 'block space-y-1 text-[11px] text-[#9badbf]'
+const labelClass = 'block space-y-1 text-xs text-[#9badbf]'
 // Card body preview length (display only).
 const TODO_CARD_PREVIEW_CHARS = 160
 
@@ -161,7 +161,7 @@ function TodoCardView({
     >
       <div className="flex min-w-0 items-start justify-between gap-2">
         <div className="min-w-0">
-          <p className="sv-num break-all text-[11px] text-[#d6a85f]">{card.id}</p>
+          <p className="sv-num break-all text-xs text-[#d6a85f]">{card.id}</p>
           {/* text-spacing-trim:space-all：行尾全形「）」不再半形懸出 6px（被量成截字）；長英文詞可斷。 */}
           <h3 className="text-sm font-semibold text-slate-100 [overflow-wrap:anywhere] [text-spacing-trim:space-all]">{card.title}</h3>
         </div>
@@ -182,7 +182,7 @@ function TodoCardView({
         </div>
       </div>
 
-      <div className="flex min-w-0 flex-wrap gap-1.5 text-[11px] [&>span]:max-w-full [&>span]:break-all">
+      <div className="flex min-w-0 flex-wrap gap-1.5 text-xs [&>span]:max-w-full [&>span]:break-all">
         {card.archived && <WorkstationPill tone="neutral">已封存</WorkstationPill>}
         {card.section && <WorkstationPill tone="info">{card.section}</WorkstationPill>}
         {card.owner && <WorkstationPill tone="neutral">owner {card.owner}</WorkstationPill>}
@@ -197,12 +197,12 @@ function TodoCardView({
         </p>
       )}
 
-      {card.depends_on && <p className="break-words text-[11px] text-[#70809b]">依賴：{card.depends_on}</p>}
+      {card.depends_on && <p className="break-words text-xs text-[#70809b]">依賴：{card.depends_on}</p>}
 
       {showRelease && (
         <div className="space-y-1.5 rounded-lg border border-[#2b3a49] bg-[#0b1118] p-2">
-          <p className="sv-num text-[11px] text-[#ffd87f]">預計上線日：{card.release_date ?? '未填'}</p>
-          {card.prs.length === 0 && <p className="text-[11px] text-warn">尚無 PR</p>}
+          <p className="sv-num text-xs text-[#ffd87f]">預計上線日：{card.release_date ?? '未填'}</p>
+          {card.prs.length === 0 && <p className="text-xs text-warn">尚無 PR</p>}
           {card.prs.map((pr) => (
             <div key={pr.number} className="min-w-0 text-xs">
               <a href={`${PR_URL}${pr.number}`} target="_blank" rel="noreferrer" className="inline-flex max-w-full items-center gap-1 text-[#a5e7ff] hover:underline">
@@ -210,14 +210,14 @@ function TodoCardView({
                 <span className="min-w-0 break-words">{pr.title}</span>
                 <ExternalLink className="h-3 w-3 shrink-0" />
               </a>
-              {pr.summary && <p className="whitespace-pre-wrap break-words text-[11px] leading-5 text-[#9badbf]">{pr.summary}</p>}
+              {pr.summary && <p className="whitespace-pre-wrap break-words text-xs leading-5 text-[#9badbf]">{pr.summary}</p>}
             </div>
           ))}
         </div>
       )}
 
       {!card.archived && (
-        <label className="flex items-center gap-2 text-[11px] text-[#9badbf]">
+        <label className="flex items-center gap-2 text-xs text-[#9badbf]">
           移到…
           <select
             value={card.lane}
@@ -302,11 +302,11 @@ function CardEditor({
 
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <p className="text-[11px] text-[#9badbf]">PR（編號、標題、內容）</p>
+            <p className="text-xs text-[#9badbf]">PR（編號、標題、內容）</p>
             <button
               type="button"
               onClick={() => set('prs', [...draft.prs, { number: '', title: '', summary: '' }])}
-              className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 text-[11px] text-[#f1c16f]"
+              className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 text-xs text-[#f1c16f]"
             >
               <Plus className="h-3 w-3" /> 新增 PR
             </button>
@@ -467,21 +467,21 @@ export default function TodoBoardPage() {
           description="待辦 → 進行中 → 已完成待上線 → 已上線。已完成待上線的卡必須有預計上線日與包含的 PR。"
           action={
             <div className="flex flex-wrap items-center gap-2">
-              <label className="inline-flex items-center gap-1.5 rounded-full border border-[#3a3125] px-2 py-1 text-[11px] text-[#b9b1a1]">
+              <label className="inline-flex items-center gap-1.5 rounded-full border border-[#3a3125] px-2 py-1 text-xs text-[#b9b1a1]">
                 <input type="checkbox" checked={showArchived} onChange={(e) => { setShowArchived(e.target.checked); setLanePages({}) }} />
                 顯示封存
               </label>
               <button
                 type="button"
                 onClick={() => void cardsQuery.refetch()}
-                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 text-[11px] text-[#f1c16f]"
+                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/30 px-2 py-1 text-xs text-[#f1c16f]"
               >
                 <RefreshCw className={`h-3 w-3 ${cardsQuery.isFetching ? 'animate-spin' : ''}`} /> 重新整理
               </button>
               <button
                 type="button"
                 onClick={() => openEditor(null)}
-                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/50 bg-[#d6a85f]/10 px-2.5 py-1 text-[11px] text-[#f1c16f]"
+                className="inline-flex items-center gap-1 rounded-full border border-[#d6a85f]/50 bg-[#d6a85f]/10 px-2.5 py-1 text-xs text-[#f1c16f]"
               >
                 <Plus className="h-3 w-3" /> 新增卡片
               </button>
@@ -497,7 +497,7 @@ export default function TodoBoardPage() {
         {boardError && (
           <div className="flex items-start justify-between gap-2 rounded-xl border border-fail/35 bg-fail/[0.05] p-3 text-sm text-fail">
             <span className="break-words">{boardError}</span>
-            <button type="button" onClick={() => setBoardError(null)} className="shrink-0 text-[11px] text-foreground">關閉</button>
+            <button type="button" onClick={() => setBoardError(null)} className="shrink-0 text-xs text-foreground">關閉</button>
           </div>
         )}
 
@@ -536,7 +536,7 @@ export default function TodoBoardPage() {
                     />
                   ))}
                   {visible.pageCount > 1 && (
-                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-[#9badbf]">
+                    <div className="flex items-center justify-between gap-2 pt-1 text-xs text-[#9badbf]">
                       <button
                         type="button"
                         disabled={visible.page === 0}

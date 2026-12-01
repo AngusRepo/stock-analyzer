@@ -31,7 +31,7 @@ export function DataState({
   if (kind === 'loading') {
     return (
       <div role="status" aria-live="polite" className={`flex flex-col justify-center gap-1.5 px-3 py-3 ${className}`} style={minHeight ? { minHeight } : undefined}>
-        <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-ok/70" />{text}
         </div>
         <div className="h-2 w-3/4 animate-pulse rounded bg-muted" />
@@ -51,10 +51,10 @@ export function DataState({
       <StatusIcon tone={tone} size={12} />
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <span className={kind === 'error' ? 'text-foreground' : ''}>{text}</span>
-        {hint && <span className="text-[11px] text-muted-foreground">{hint}</span>}
+        {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
       </div>
       {onRetry && (
-        <button type="button" onClick={onRetry} className="ml-auto shrink-0 rounded border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-muted">
+        <button type="button" onClick={onRetry} className="ml-auto shrink-0 rounded border border-border px-2 py-0.5 text-xs text-foreground hover:bg-muted">
           重試
         </button>
       )}

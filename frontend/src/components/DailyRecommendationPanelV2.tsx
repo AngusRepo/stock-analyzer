@@ -16,7 +16,7 @@ function ObservabilityChip({ icon: Icon, label, value, tone = 'info' }: {
   tone?: 'ok' | 'warn' | 'info'
 }) {
   return (
-    <div className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 sv-num text-[10px] normal-case ${
+    <div className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 sv-num text-xs normal-case ${
       tone === 'ok' ? 'border-ok/25 bg-ok/10 text-ok'
         : tone === 'warn' ? 'border-warn/25 bg-warn/10 text-warn'
           : 'border-sky-500/25 bg-sky-500/10 text-sky-300'
@@ -55,8 +55,8 @@ export function DailyRecommendationPanelV2() {
           <p className="mt-0.5 text-xs text-muted-foreground">
             {payload?.date ?? today} · ML + 籌碼 + 技術 + Alpha / Risk 綜合評分
           </p>
-          <div className="mt-2 flex w-full flex-wrap items-center gap-2 rounded-xl border border-[#263247] bg-[#070a10]/70 px-3 py-2 text-[11px] leading-5 text-muted-foreground">
-            <Badge variant="outline" className="shrink-0 border-sky-500/30 bg-sky-500/10 px-1.5 py-0 text-[10px] text-sky-300">
+          <div className="mt-2 flex w-full flex-wrap items-center gap-2 rounded-xl border border-[#263247] bg-[#070a10]/70 px-3 py-2 text-xs leading-5 text-muted-foreground">
+            <Badge variant="outline" className="shrink-0 border-sky-500/30 bg-sky-500/10 px-1.5 py-0 text-xs text-sky-300">
               名詞解釋
             </Badge>
             <span className="min-w-0 flex-1">{explanation}</span>
@@ -114,11 +114,11 @@ export function DailyRecommendationPanelV2() {
           <div className="flex items-center justify-between px-1">
             <div>
               <p className="text-xs font-semibold text-ok">上市櫃交易流</p>
-              <p className="text-[11px] text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 會進 morning setup / debate / pending buys，自動交易只看這一區。
               </p>
             </div>
-            <Badge variant="outline" className="border-ok/30 text-[10px] text-ok">
+            <Badge variant="outline" className="border-ok/30 text-xs text-ok">
               {tradable.length} 檔
             </Badge>
           </div>

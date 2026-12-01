@@ -97,13 +97,13 @@ function ModelPoolSkeleton({ weakIc, sampleGaps }: { weakIc: number; sampleGaps:
     <section className="overflow-hidden border border-[#263247] bg-[#0f151d]/96 shadow-[0_18px_60px_rgba(0,0,0,0.22)]">
       <header className="grid gap-3 border-b border-[#263247] bg-[#070a10] p-4 lg:grid-cols-[minmax(0,1fr)_420px] lg:items-center">
         <div>
-          <p className="sv-num text-[10px] normal-case text-sky-300">ML Pool Visual Workbench</p>
+          <p className="sv-num text-xs normal-case text-sky-300">ML Pool Visual Workbench</p>
           <h2 className="mt-1 text-xl font-semibold text-[#f2ead8]">模型池圖面等待 active lineage</h2>
           <p className="mt-2 max-w-2xl text-xs leading-5 text-[#9badbf]">
             目前沒有可畫出的 active alpha model series。先保留 champion / challenger 的視覺工作台位置，後續會把 weekly IC、sample coverage 與 promotion marker 接進同一張圖。
           </p>
         </div>
-        <div className="grid grid-cols-3 gap-2 sv-num text-[11px]">
+        <div className="grid grid-cols-3 gap-2 sv-num text-xs">
           <div className="border border-sky-400/20 bg-sky-400/10 px-3 py-2 text-sky-200">series 0</div>
           <div className={`inline-flex items-center gap-1 border px-3 py-2 ${STATUS_CHIP.warn}`}><StatusIcon tone="warn" size={10} />weak IC {weakIc}</div>
           <div className={`inline-flex items-center gap-1 border px-3 py-2 ${STATUS_CHIP.fail}`}><StatusIcon tone="fail" size={10} />樣本缺口 {sampleGaps}</div>
@@ -123,14 +123,14 @@ function ModelPoolSkeleton({ weakIc, sampleGaps }: { weakIc: number; sampleGaps:
               </div>
             ))}
           </div>
-          <div className="relative mt-3 flex items-center justify-between sv-num text-[10px] normal-case text-[#70809b]">
+          <div className="relative mt-3 flex items-center justify-between sv-num text-xs normal-case text-[#70809b]">
             <span>weekly IC</span>
             <span>sample coverage</span>
             <span>promotion markers</span>
           </div>
         </div>
         <aside className="bg-[#070a10] p-4">
-          <p className="sv-num text-[10px] normal-case text-[#d6a85f]">operator focus</p>
+          <p className="sv-num text-xs normal-case text-[#d6a85f]">operator focus</p>
           <div className="mt-3 space-y-2 text-xs">
             {[
               ['1', '確認 lineage API 是否有 active models'],
@@ -216,7 +216,7 @@ export default function ModelPoolHealthChart({ models, queue, weakIc, sampleGaps
       kicker="ML Pool / Serving Health"
       title="Production alpha slots evidence surface"
       meta={
-        <div className="grid grid-cols-3 gap-2 text-[11px]">
+        <div className="grid grid-cols-3 gap-2 text-xs">
           <DecisionPacketCell title="serving" value={visibleModels.length} detail={`${degradedCount} degraded low-weight`} tone={degradedCount ? 'warn' : 'ok'} />
           <DecisionPacketCell title="non-serving" value={retiredCount} detail={`${shadowOrResearchCount} shadow or research`} tone="neutral" />
           <DecisionPacketCell title="quality" value={`IC ${weakIc}`} detail={`sample gaps ${sampleGaps}`} tone={weakIc || sampleGaps ? 'warn' : 'ok'} />

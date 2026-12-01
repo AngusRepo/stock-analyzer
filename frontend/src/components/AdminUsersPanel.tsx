@@ -44,7 +44,7 @@ export function AdminUsersPanel() {
           <ShieldCheck className="w-4 h-4 text-purple-500" />
           <h2 className="text-sm font-semibold">使用者管理</h2>
           {pendingCount > 0 && (
-            <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${STATUS_CHIP.warn}`}>
+            <Badge variant="outline" className={`text-xs px-1.5 py-0 ${STATUS_CHIP.warn}`}>
               {pendingCount} 待審
             </Badge>
           )}
@@ -93,7 +93,7 @@ export function AdminUsersPanel() {
                       <Badge className="text-[8px] px-1 py-0 bg-purple-600 text-white leading-tight">Owner</Badge>
                     )}
                   </div>
-                  <p className="text-[10px] text-muted-foreground truncate">{user.email}</p>
+                  <p className="text-xs text-muted-foreground truncate">{user.email}</p>
                 </div>
 
                 {/* Status + Actions */}
@@ -120,7 +120,7 @@ export function AdminUsersPanel() {
                       </Button>
                     </>
                   ) : (
-                    <Badge variant="outline" className={cn('text-[10px] px-1.5 py-0', status.color)}>
+                    <Badge variant="outline" className={cn('text-xs px-1.5 py-0', status.color)}>
                       <StatusIcon className="w-2.5 h-2.5 mr-0.5" />
                       {status.label}
                     </Badge>

@@ -133,11 +133,11 @@ export default function NewsPanel({ stockId }: { stockId: number }) {
                       {item.title}
                     </p>
                     <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                      <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${style.className}`}>
+                      <Badge variant="outline" className={`text-xs px-1.5 py-0 ${style.className}`}>
                         {style.label}
                       </Badge>
-                      <span className="text-[11px] text-muted-foreground">{item.source}</span>
-                      <span className="text-[11px] text-muted-foreground ml-auto">
+                      <span className="text-xs text-muted-foreground">{item.source}</span>
+                      <span className="text-xs text-muted-foreground ml-auto">
                         {item.published_at
                           ? formatDistanceToNow(new Date(item.published_at), { addSuffix: true, locale: zhTW })
                           : ''}

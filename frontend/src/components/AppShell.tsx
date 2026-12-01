@@ -80,7 +80,7 @@ function MobileNav({
           </div>
           <div>
             <p className="font-sans text-sm font-bold">StockVision</p>
-            <p className="text-[11px] text-muted-foreground">market intelligence</p>
+            <p className="text-xs text-muted-foreground">market intelligence</p>
           </div>
         </div>
       </div>

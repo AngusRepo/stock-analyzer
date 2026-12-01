@@ -110,3 +110,9 @@ assert(api.includes('owner_strategy_decisions') && api.includes('performance_rea
 assert(page.includes('materializeDecisionLog') && page.includes('refreshStrategyRewardLedger') && page.includes('refreshStrategyPolicyState'), 'Operational actions must survive the layout change')
 
 console.log('strategyLabNewFlowContract: OK')
+
+// 2026-12-01 Wei：策略實驗室字級跟交易室同比例（根字級 17px），不得用固定 px 小字。
+for (const file of ['src/pages/StrategyLearningPage.tsx', 'src/components/StrategyNavEvidence.tsx', 'src/components/ResearchValidationWorkbench.tsx']) {
+  const source = fs.readFileSync(path.join(root, file), 'utf8')
+  assert(!/text-\[[\d.]+px\]/.test(source), `${file} font sizes scale with the root (rem), not fixed px`)
+}

@@ -215,7 +215,7 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
   const start = points[0]?.time
   return (
     <section className="overflow-hidden" data-testid="paper-performance-chart">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-2 sv-num text-[11px]">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-2 sv-num text-xs">
         <span className="sr-only">Paper Trading Visual Workbench</span>
         <div className="flex items-center gap-0.5">
           {PERIODS.map((row) => (
@@ -223,7 +223,7 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
               key={row.key}
               type="button"
               onClick={() => setPeriod(row.key)}
-              className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
+              className={`rounded px-2 py-0.5 text-xs transition-colors ${
                 period === row.key ? 'bg-muted text-foreground' : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -258,7 +258,7 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
       </header>
 
       <div ref={containerRef} className="h-[280px] min-h-[280px] max-h-[280px] w-full overflow-hidden bg-[#0a0b0f]" />
-      <div className="flex gap-3 px-3 py-1 text-[11px] text-muted-foreground">
+      <div className="flex gap-3 px-3 py-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1"><i className="inline-block h-2 w-3 rounded-sm" style={{ background: 'rgba(255, 77, 79, 0.35)' }} />領先 0050</span>
         <span className="inline-flex items-center gap-1"><i className="inline-block h-2 w-3 rounded-sm" style={{ background: 'rgba(34, 197, 94, 0.35)' }} />落後 0050</span>
       </div>

@@ -32,7 +32,7 @@ export default function SystemStatusBar({ mode = 'compact' }: Props) {
 
   if (isLoading) {
     return (
-      <div className="flex items-center gap-1.5 px-3 py-2 text-[10px] text-muted-foreground">
+      <div className="flex items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-muted-foreground/30" />
         <span>載入資料狀態...</span>
       </div>
@@ -48,7 +48,7 @@ export default function SystemStatusBar({ mode = 'compact' }: Props) {
   if (mode === 'compact') {
     return (
       <div className="group relative">
-        <div className="flex cursor-default items-center gap-1.5 px-3 py-2 text-[10px] text-muted-foreground">
+        <div className="flex cursor-default items-center gap-1.5 px-3 py-2 text-xs text-muted-foreground">
           <Dot ok={isOk} warn={isWarn} />
           <span>
             {isOk
@@ -60,7 +60,7 @@ export default function SystemStatusBar({ mode = 'compact' }: Props) {
         </div>
 
         <div className="pointer-events-none absolute bottom-full left-0 z-50 mb-1 w-56 rounded-lg border border-border bg-popover p-3 opacity-0 shadow-lg transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100">
-          <p className="mb-2 text-[10px] font-semibold normal-case text-muted-foreground">
+          <p className="mb-2 text-xs font-semibold normal-case text-muted-foreground">
             資料健康度
           </p>
           <div className="space-y-1.5">
@@ -70,7 +70,7 @@ export default function SystemStatusBar({ mode = 'compact' }: Props) {
             <Row label="ML 預測" date={d.predictions.lastDate} ok={d.predictions.isRecent} />
             <Row label="市場風險" date={d.marketRisk.lastDate} ok={d.marketRisk.isRecent} />
           </div>
-          <div className="mt-2 flex justify-between border-t border-border pt-2 text-[9px] text-muted-foreground">
+          <div className="mt-2 flex justify-between border-t border-border pt-2 text-xs text-muted-foreground">
             <span>股票 {data.meta.activeStocks}</span>
             {data.meta.dbSizeBytes && (
               <span>DB {(data.meta.dbSizeBytes / 1024 / 1024).toFixed(1)} MB</span>
@@ -98,9 +98,9 @@ function Row({ label, date, ok }: { label: string; date: string | null; ok: bool
     <div className="flex items-center justify-between gap-2">
       <div className="flex items-center gap-1.5">
         <Dot ok={ok} />
-        <span className="text-[11px] text-muted-foreground">{label}</span>
+        <span className="text-xs text-muted-foreground">{label}</span>
       </div>
-      <span className={`sv-num text-[11px] tabular-nums ${ok ? 'text-foreground' : 'text-warn'}`}>
+      <span className={`sv-num text-xs tabular-nums ${ok ? 'text-foreground' : 'text-warn'}`}>
         {formatDate(date)}
       </span>
     </div>

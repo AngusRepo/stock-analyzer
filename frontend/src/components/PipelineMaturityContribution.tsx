@@ -247,9 +247,9 @@ function MetricCell({ metric }: { metric: PipelineMaturityMetric }) {
       </div>
       <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <span className={`sv-num break-words text-sm font-semibold ${tone}`}>{displayValue(metric)}</span>
-        {target ? <span className="sv-num text-[11px] text-muted-foreground">門檻 {target}</span> : null}
+        {target ? <span className="sv-num text-xs text-muted-foreground">門檻 {target}</span> : null}
       </div>
-      {reason ? <p className="mt-0.5 text-[10px] leading-4 text-muted-foreground">{reason}</p> : null}
+      {reason ? <p className="mt-0.5 text-xs leading-4 text-muted-foreground">{reason}</p> : null}
     </div>
   )
 }
@@ -487,16 +487,16 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
               {stageIcon(stage.id)}
             </span>
             <div className="min-w-0">
-              <p className="sv-num text-[11px] font-semibold text-amber-300">{stage.layer}</p>
+              <p className="sv-num text-xs font-semibold text-amber-300">{stage.layer}</p>
               <h3 className="break-words text-sm font-bold text-slate-100">{stage.title}</h3>
             </div>
           </div>
           <div className="mt-2 flex flex-wrap gap-1.5">
             <StatusBadge tone={status.tone}>{status.label}</StatusBadge>
-            <Badge variant="outline" className={`h-auto whitespace-normal rounded-full px-2 py-0.5 text-[11px] ${mode.cls}`}>{mode.label}</Badge>
+            <Badge variant="outline" className={`h-auto whitespace-normal rounded-full px-2 py-0.5 text-xs ${mode.cls}`}>{mode.label}</Badge>
           </div>
           {productionServingState ? <p className="mt-2 flex items-start gap-1.5 text-xs font-semibold leading-5 text-slate-100"><StatusIcon tone={evidenceScopes?.serving_pointer?.artifact_state === 'serving' ? 'ok' : 'na'} />{productionServingState}</p> : null}
-          {scopedEvidenceTruth ? <p className="mt-2 rounded-md border border-white/[0.08] bg-black/20 px-2.5 py-2 text-[11px] leading-5 text-slate-200">{scopedEvidenceTruth}</p> : null}
+          {scopedEvidenceTruth ? <p className="mt-2 rounded-md border border-white/[0.08] bg-black/20 px-2.5 py-2 text-xs leading-5 text-slate-200">{scopedEvidenceTruth}</p> : null}
           {retainedEvidenceSummary ? <p className="mt-2 text-xs leading-5 text-slate-200">{retainedEvidenceSummary}</p> : null}
         </div>
 
@@ -517,7 +517,7 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
         <div className="min-w-0">
           <p className="text-xs font-semibold text-muted-foreground">本階段實際貢獻</p>
           <p className="mt-1 break-words text-sm leading-6 text-slate-300">{stage.production_effect}</p>
-          <p className="mt-1 cursor-help text-[11px] leading-4 text-muted-foreground" title={humanTitle(stage.contribution)}>
+          <p className="mt-1 cursor-help text-xs leading-4 text-muted-foreground" title={humanTitle(stage.contribution)}>
             <Activity className="mr-1 inline h-3 w-3 text-cyan-300" />責任邊界與決策用途 ⓘ
           </p>
         </div>
@@ -527,7 +527,7 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
         <CandidateVersionPanel versions={stage.candidate_versions} />
         <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(260px,320px)]">
           <div className="min-w-0">
-            <p className="mb-2 text-[11px] leading-4 text-muted-foreground">報酬：正數紅、負數綠；門檻是否通過看圖示。</p>
+            <p className="mb-2 text-xs leading-4 text-muted-foreground">報酬：正數紅、負數綠；門檻是否通過看圖示。</p>
             <div className="space-y-4">
               <MetricSection
                 title={navGate ? '成本後配對 NAV 正式升級判定' : navRoute ? '已採用版本的原始 NAV 證據' : scopedCandidateStage
@@ -587,7 +587,7 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
                 {scopedCandidateStage ? '分範圍的未通過條件' : '尚未通過的必要條件'}
               </p>
               {scopedCandidateStage ? (
-                <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
+                <p className="mt-1 text-xs leading-4 text-muted-foreground">
                   只決定候選能否升級，不代表正式流程被擋。
                 </p>
               ) : null}
@@ -596,14 +596,14 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
                 <div className="mt-2 space-y-3">
                   {blockerGroups.map((group) => (
                     <div key={group.scope}>
-                      <p className="mb-1 text-[11px] font-semibold text-muted-foreground">{group.title}</p>
+                      <p className="mb-1 text-xs font-semibold text-muted-foreground">{group.title}</p>
                       <div className="space-y-1">
                         {group.blockers.length ? group.blockers.map((blocker) => (
                           <p key={blocker} className="flex items-start gap-1.5 text-xs leading-5 text-slate-200">
                             <StatusIcon tone="fail" />
                             <span className="min-w-0">{blockerText(blocker)}</span>
                           </p>
-                        )) : <StatusText tone="ok" className="text-[11px]">此範圍沒有阻擋條件</StatusText>}
+                        )) : <StatusText tone="ok" className="text-xs">此範圍沒有阻擋條件</StatusText>}
                       </div>
                     </div>
                   ))}
@@ -615,7 +615,7 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
 
             <div className="border-t border-white/[0.07] pt-3">
               <p className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground"><Database className="h-3.5 w-3.5" /> 資料來源與版本 lineage</p>
-              <dl className="mt-2 grid grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)] gap-x-2 gap-y-1 text-[11px] leading-4">
+              <dl className="mt-2 grid grid-cols-[minmax(0,7.5rem)_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs leading-4">
                 <dt className="text-muted-foreground" title={humanTitle(stage.lineage.evidence_semantics)}>{scopedCandidateStage ? '離線升級候選截止日' : '資料截止日'}</dt><dd className="sv-num text-slate-300">{formatDate(stage.lineage.data_cutoff_date ?? stage.lineage.evidence_date, '資料尚未具備')}</dd>
                 <dt className="text-muted-foreground">成熟結果已知截至</dt><dd className="sv-num text-slate-300">{formatDate(stage.lineage.mature_outcome_max_date, '尚未發布')}</dd>
                 <dt className="text-muted-foreground">OOF 訊號截止日</dt><dd className="sv-num text-slate-300" title={humanTitle(stage.lineage.oof_unavailable_reason)}>{stage.lineage.oof_applicable === false ? '不適用（此階段不是 OOF）' : stage.lineage.oof_max_date ? formatDate(stage.lineage.oof_max_date) : '資料尚未具備'}</dd>
@@ -641,8 +641,8 @@ function StageRow({ stage, onRetry }: { stage: PipelineMaturityStage; onRetry: (
                 <div className="mt-3 grid gap-2">
                   {evidenceScopeRows.map((scope) => (
                     <div key={scope.scope} className="rounded-lg border border-white/[0.07] bg-black/15 p-2">
-                      <p className="text-[11px] font-semibold text-slate-200">{scope.title}</p>
-                      <dl className="mt-1 grid grid-cols-[minmax(0,6.5rem)_minmax(0,1fr)] gap-x-2 gap-y-1 text-[10px] leading-4">
+                      <p className="text-xs font-semibold text-slate-200">{scope.title}</p>
+                      <dl className="mt-1 grid grid-cols-[minmax(0,6.5rem)_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs leading-4">
                         {scope.rows.map(([label, value]) => {
                           const raw = value ?? (label === 'Reason' ? '沒有額外原因' : '資料缺漏')
                           const shown = label === 'Availability' ? humanStatus(raw, raw) : raw
@@ -732,13 +732,13 @@ export default function PipelineMaturityContribution({
       <div className="border-b border-white/[0.08] px-5 py-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div>
-            <p className="text-[11px] font-semibold text-amber-300">誰負責正式決策、證據成熟到哪裡</p>
+            <p className="text-xs font-semibold text-amber-300">誰負責正式決策、證據成熟到哪裡</p>
             <h2 id="pipeline-maturity-title" className="mt-1 text-base font-semibold text-slate-100">各階段目前是否真的影響正式選股</h2>
             <p className="mt-1 max-w-4xl text-xs leading-5 text-muted-foreground">
               重構流程：完整 L3 訊號 → 三頭 L4 → sparse＋OPB → 全池配置 → Paper 成交與持倉回饋。下列狀態以實際設定與執行證據為準。
             </p>
           </div>
-          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <Clock3 className="h-3.5 w-3.5" />
             <span className="sv-num" title="資料日＝證據對應的交易日；產生＝這份報表的計算時間（台北時間）">資料日 {formatDate(data.requested_date)} · 產生 {formatDateTime(data.generated_at)}</span>
           </div>
@@ -747,7 +747,7 @@ export default function PipelineMaturityContribution({
         <div className="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-5">
           {summaryItems.map((item) => (
             <div key={item.label} className="min-w-0 rounded-[14px] border border-white/[0.06] bg-white/[0.032] px-3 py-3">
-              <p className="text-[11px] font-semibold leading-4 text-muted-foreground" title={item.label}>{item.label}</p>
+              <p className="text-xs font-semibold leading-4 text-muted-foreground" title={item.label}>{item.label}</p>
               <p className="mt-2 break-words sv-num text-sm font-bold text-slate-100">{item.value}</p>
             </div>
           ))}
@@ -759,7 +759,7 @@ export default function PipelineMaturityContribution({
             <p>{data.l4_distribution ? '新 L4 必須與此 L3 版本相容；版本不符時暫停新配置。' : '此為目前正式 L3 版本；收益模型證據列於下方。'}</p>
           </> : <StatusText tone="warn">{data.active_ml_ensemble.status === 'missing' ? '尚無正式 ensemble 指標' : '正式 ensemble 身分讀取或驗證受阻'}</StatusText>}
         </div>}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground" aria-label="頁面名詞白話說明">
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground" aria-label="頁面名詞白話說明">
           <span>名詞（滑過看說明）：</span>
           {GLOSSARY.map(([term, meaning]) => (
             <span key={term} title={meaning} className="cursor-help rounded border border-white/[0.08] px-1.5 py-0.5 text-slate-300">{term}</span>
@@ -777,7 +777,7 @@ export default function PipelineMaturityContribution({
                 <StatusBadge tone={STATUS_STYLE[strategyRouteBundle.status].tone}>
                   {STATUS_STYLE[strategyRouteBundle.status].label}
                 </StatusBadge>
-                <Badge variant="outline" className={`h-auto rounded-full px-2 py-0.5 text-[11px] ${MODE_STYLE[strategyRouteBundle.contribution_mode].cls}`}>
+                <Badge variant="outline" className={`h-auto rounded-full px-2 py-0.5 text-xs ${MODE_STYLE[strategyRouteBundle.contribution_mode].cls}`}>
                   {MODE_STYLE[strategyRouteBundle.contribution_mode].label}
                 </Badge>
               </div>
@@ -813,7 +813,7 @@ export default function PipelineMaturityContribution({
                 <p className="text-muted-foreground">仍需合法成熟日</p>
                 <p className="sv-num mt-1 font-semibold text-slate-100">{strategyRouteBundle.maturity_projection.datesRemaining}</p>
               </div>
-              <p className="text-[11px] leading-4 text-muted-foreground sm:col-span-2 xl:col-span-4">未來日期僅為最佳情境投影；每一日仍須完整 V5 carrier、T+5 outcome、canonical identity 與 re-audit 全部通過，才會真正計入。</p>
+              <p className="text-xs leading-4 text-muted-foreground sm:col-span-2 xl:col-span-4">未來日期僅為最佳情境投影；每一日仍須完整 V5 carrier、T+5 outcome、canonical identity 與 re-audit 全部通過，才會真正計入。</p>
             </div>
           ) : null}
           <SourceErrorNotice errors={strategyRouteBundle.source_errors} onRetry={onRetry} />

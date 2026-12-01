@@ -246,7 +246,7 @@ function GateBar({ label, actual, threshold, display, lowerIsBetter = false, pen
   const scale = rawScale > 0 ? rawScale : 1
   const shown = lowerIsBetter && actual != null ? scale - actual : actual
   return (
-    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)_4.5rem] items-center gap-2 py-0.5 text-[11px]">
+    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)_4.5rem] items-center gap-2 py-0.5 text-xs">
       <span className="text-muted-foreground">{label} <span className="text-slate-500">{threshold == null ? '' : `${lowerIsBetter ? '≤' : '≥'}${threshold}`}</span></span>
       <span className="relative h-1.5 overflow-hidden rounded-full bg-slate-800">
         <span className={`absolute inset-y-0 left-0 rounded-full ${tone === 'ok' ? 'bg-ok' : tone === 'warn' ? 'bg-warn' : tone === 'fail' ? 'bg-fail' : 'bg-slate-600'}`} style={{ width: `${shown == null ? 0 : Math.max(0, Math.min(100, (shown / scale) * 100))}%` }} />
@@ -262,9 +262,9 @@ function GateBar({ label, actual, threshold, display, lowerIsBetter = false, pen
  * return_fraction：複利（與 rolling MDD 同一條曲線）；r_multiple（S12）：R 倍數不能當報酬率複利，改逐日加總、標 R。
  */
 function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }: { series: LearningRow['learning']['rolling_daily_series']; windowSessions: number | null; evidenceAvailable: boolean; unit: 'return_fraction' | 'r_multiple' }) {
-  if (!evidenceAvailable) return <p className="text-[11px] text-muted-foreground">策略數據未讀到，無法畫趨勢。</p>
-  if (series == null) return <p className="text-[11px] text-warn"><StatusIcon tone="warn" size={10} /> 需後端提供策略日序列（目前 API 沒有回傳）</p>
-  if (!series.length) return <p className="text-[11px] text-muted-foreground">這段期間沒有成熟報酬日，畫不出曲線。</p>
+  if (!evidenceAvailable) return <p className="text-xs text-muted-foreground">策略數據未讀到，無法畫趨勢。</p>
+  if (series == null) return <p className="text-xs text-warn"><StatusIcon tone="warn" size={10} /> 需後端提供策略日序列（目前 API 沒有回傳）</p>
+  if (!series.length) return <p className="text-xs text-muted-foreground">這段期間沒有成熟報酬日，畫不出曲線。</p>
   const points: Array<{ date: string; equity: number }> = []
   const additive = unit === 'r_multiple'
   const origin = additive ? 0 : 1
@@ -287,7 +287,7 @@ function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }:
   const stroke = total > 0 ? 'var(--up)' : total < 0 ? 'var(--down)' : '#94a3b8'
   return (
     <figure className="m-0">
-      <figcaption className="mb-1 flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground">
+      <figcaption className="mb-1 flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
         <span>近 {windowSessions ?? '—'} 交易日 · {points.length} 個成熟報酬日</span>
         <span>累積 <span className={`font-mono ${signedClass(total)}`}>{rewardMetric(total, unit)}</span></span>
       </figcaption>
@@ -296,7 +296,7 @@ function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }:
         <path d={path} fill="none" stroke={stroke} strokeWidth={1.6} />
         {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={1.6} fill={stroke}><title>{`${point.date} 累積 ${rewardMetric(point.equity - 1, 'return_fraction')}`}</title></circle>)}
       </svg>
-      <div className="flex justify-between font-mono text-[10px] text-slate-500"><span>{formatDate(points[0].date)}</span><span>{formatDate(last.date)}</span></div>
+      <div className="flex justify-between font-mono text-xs text-slate-500"><span>{formatDate(points[0].date)}</span><span>{formatDate(last.date)}</span></div>
     </figure>
   )
 }
@@ -418,9 +418,9 @@ function StrategyTable({ groups, maxWeight, navByKey, selectedKey, onSelect }: {
 }) {
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[760px] border-collapse text-[11px]">
+      <table className="w-full min-w-[760px] border-collapse text-xs">
         <thead>
-          <tr className="whitespace-nowrap border-b border-slate-800 text-left text-[10px] font-medium text-muted-foreground">
+          <tr className="whitespace-nowrap border-b border-slate-800 text-left text-xs font-medium text-muted-foreground">
             <th className="px-2 py-1.5 font-medium">策略</th>
             <th className="px-2 py-1.5 font-medium">狀態</th>
             <th className="px-2 py-1.5 font-medium">正式權重</th>
@@ -435,7 +435,7 @@ function StrategyTable({ groups, maxWeight, navByKey, selectedKey, onSelect }: {
         </thead>
         {groups.map((group) => (
           <tbody key={group.key}>
-            <tr><td colSpan={10} className="bg-slate-900/60 px-2 py-1 text-[10px] font-semibold text-slate-400">{group.label} {group.rows.length}</td></tr>
+            <tr><td colSpan={10} className="bg-slate-900/60 px-2 py-1 text-xs font-semibold text-slate-400">{group.label} {group.rows.length}</td></tr>
             {group.rows.map(({ key, row, gate, bucket, weight, ownerDecision }) => {
               const state = ROW_STATE[bucket]
               const learning = row.learning
@@ -453,17 +453,17 @@ function StrategyTable({ groups, maxWeight, navByKey, selectedKey, onSelect }: {
                   className={`cursor-pointer border-b border-slate-800/70 outline-none transition focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${selected ? 'bg-cyan-300/[0.08]' : 'hover:bg-slate-900/70'}`}
                 >
                   <td className="max-w-[8.5rem] px-2 py-1.5 min-[1400px]:max-w-[12rem]"><span className="block truncate font-semibold text-slate-100" title={`${row.name}（${row.id}:${row.version}）`}>{row.name}</span></td>
-                  <td className="whitespace-nowrap px-2 py-1.5"><StatusText tone={state.tone} title={state.hint} className="text-[11px]">{state.label}</StatusText></td>
+                  <td className="whitespace-nowrap px-2 py-1.5"><StatusText tone={state.tone} title={state.hint} className="text-xs">{state.label}</StatusText></td>
                   <td className="whitespace-nowrap px-2 py-1.5">
                     {weight != null && weight > 0
-                      ? <span className="inline-flex items-center gap-1.5"><Bar value={weight} max={maxWeight} /><span className="font-mono text-slate-200">{pct(weight, 0)}</span>{ownerDecision?.contribution_mode === 'diversity_retention' ? <span className="text-[10px] text-warn" title="降溫後保留的有上限份額">保留</span> : null}</span>
+                      ? <span className="inline-flex items-center gap-1.5"><Bar value={weight} max={maxWeight} /><span className="font-mono text-slate-200">{pct(weight, 0)}</span>{ownerDecision?.contribution_mode === 'diversity_retention' ? <span className="text-xs text-warn" title="降溫後保留的有上限份額">保留</span> : null}</span>
                       : <span className="font-mono text-slate-500">{weight == null ? '—' : '0'}</span>}
                   </td>
                   <td className="whitespace-nowrap px-2 py-1.5">
                     <span className="inline-flex items-center gap-1.5" title={minMature == null ? '門檻未取得' : `成熟交易日 ${learning.rolling_reward_dates} / 門檻 ${minMature}`}>
                       <Bar value={learning.rolling_reward_dates} max={Math.max((minMature ?? 10) * 2, learning.rolling_reward_dates)} tone={minMature != null && learning.rolling_reward_dates >= minMature ? 'ok' : 'warn'} mark={minMature} />
                       <span className="font-mono text-slate-200">{learning.evidence_available ? learning.rolling_reward_dates : '—'}</span>
-                      <span className="text-[10px] text-slate-500">/{minMature ?? '—'}</span>
+                      <span className="text-xs text-slate-500">/{minMature ?? '—'}</span>
                     </span>
                   </td>
                   <td className="px-2 py-1.5 text-right font-mono text-slate-300">{learning.evidence_available ? learning.rolling_samples : '—'}</td>
@@ -473,7 +473,7 @@ function StrategyTable({ groups, maxWeight, navByKey, selectedKey, onSelect }: {
                   <td className="px-2 py-1.5"><GateDots dots={gateDots(row, gate, navByKey.get(key))} /></td>
                   <td className="whitespace-nowrap px-2 py-1.5">
                     {nav
-                      ? <span title={nav.detail} className={`inline-flex cursor-help items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${STATUS_CHIP[nav.tone]}`}><StatusIcon tone={nav.tone} size={9} />{nav.label}{nav.count > 1 ? ` ×${nav.count}` : ''}</span>
+                      ? <span title={nav.detail} className={`inline-flex cursor-help items-center gap-1 rounded border px-1.5 py-0.5 text-xs ${STATUS_CHIP[nav.tone]}`}><StatusIcon tone={nav.tone} size={9} />{nav.label}{nav.count > 1 ? ` ×${nav.count}` : ''}</span>
                       : <span className="text-slate-500" title="NAV 比較要逐策略讀取；點選此列後顯示">—</span>}
                   </td>
                 </tr>
@@ -490,7 +490,7 @@ function StrategyTable({ groups, maxWeight, navByKey, selectedKey, onSelect }: {
 function SideSection({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="border-t border-slate-800 pt-2">
-      <h3 className="mb-1 text-[11px] font-semibold text-slate-300">{title}</h3>
+      <h3 className="mb-1 text-xs font-semibold text-slate-300">{title}</h3>
       {children}
     </section>
   )
@@ -570,7 +570,7 @@ function StrategyDetailPanel({
     <aside className="sv-readable-card-content space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3 xl:sticky xl:top-4 xl:self-start">
       <header>
         <h2 className="break-words text-sm font-semibold text-slate-100" title={`${row.id}:${row.version}`}>{row.name}</h2>
-        <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
+        <p className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
           <StatusText tone={state.tone} title={state.hint}>{state.label}</StatusText>
           <span>{formalTitle}</span>
           <span title="勝率、Alpha、MDD 都是同一個滾動視窗">最新報酬 {formatDate(learning.latest_reward_date, '尚無')}</span>
@@ -585,7 +585,7 @@ function StrategyDetailPanel({
           <GateBar label="NAV 可評估日" actual={firstNav?.evaluable_date_count ?? null} threshold={firstNav?.minimum_evaluable_dates ?? null} display={firstNav ? `${firstNav.evaluable_date_count ?? '—'}` : '—'} pending />
           <GateBar label="Holm p" actual={firstNav?.holm_adjusted_p ?? null} threshold={firstNav?.review_alpha ?? null} display={firstNav?.holm_adjusted_p == null ? '—' : firstNav.holm_adjusted_p.toPrecision(3)} lowerIsBetter pending={firstNav?.decision !== 'FAIL'} />
         </> : null}
-        <dl className="mt-1 grid grid-cols-4 gap-1 text-[11px]" title="診斷指標：API 沒有設門檻，只看數值">
+        <dl className="mt-1 grid grid-cols-4 gap-1 text-xs" title="診斷指標：API 沒有設門檻，只看數值">
           {[
             ['勝率', learning.reward_state === 'ready' ? pct(learning.rolling_hit_rate) : '—', ''],
             ['Alpha', learning.reward_state === 'ready' ? rewardMetric(learning.rolling_avg_return_pct, learning.reward_unit) : '—', signedClass(learning.rolling_avg_return_pct)],
@@ -593,46 +593,46 @@ function StrategyDetailPanel({
             ['MDD', learning.reward_state === 'ready' ? rewardMetric(learning.rolling_max_drawdown_pct, learning.reward_unit, 1) : '—', signedClass(learning.rolling_max_drawdown_pct)],
           ].map(([label, value, tone]) => (
             <div key={label} className="rounded border border-slate-800 px-1.5 py-1">
-              <dt className="text-[10px] text-muted-foreground">{label}</dt>
+              <dt className="text-xs text-muted-foreground">{label}</dt>
               <dd className={`font-mono ${tone || 'text-slate-200'}`}>{value}</dd>
             </div>
           ))}
         </dl>
-        <p className="mt-0.5 text-[10px] text-slate-500">勝率／Alpha／MDD：診斷指標，沒有門檻。</p>
+        <p className="mt-0.5 text-xs text-slate-500">勝率／Alpha／MDD：診斷指標，沒有門檻。</p>
       </SideSection>
 
       <SideSection title="NAV 比較">
         {!navQuery.requested && !navQuery.data ? (
-          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+          <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
             <span>尚未讀取（每次讀取會查 controller）</span>
             <button type="button" className="whitespace-nowrap rounded border border-slate-700 px-2 py-0.5 text-slate-200 hover:bg-slate-800" onClick={navQuery.load}>讀取</button>
           </p>
         ) : null}
-        {navQuery.isFetching && !navQuery.data ? <p className="text-[11px] text-muted-foreground">讀取原始 NAV 比較中…</p> : null}
-        {navQuery.error ? <p className="text-[11px] text-fail"><StatusIcon tone="fail" size={10} /> NAV 比較讀取失敗；不能當成未通過。</p> : null}
-        {navQuery.data?.status === 'display_unavailable' ? <p className="text-[11px] text-muted-foreground">NAV 顯示資料尚未產生；不代表未通過或 0 日。</p> : null}
-        {navQuery.data && navQuery.data.status !== 'display_unavailable' && !navEntries.length ? <p className="text-[11px] text-muted-foreground">此策略版本沒有凍結的 NAV 比較。</p> : null}
+        {navQuery.isFetching && !navQuery.data ? <p className="text-xs text-muted-foreground">讀取原始 NAV 比較中…</p> : null}
+        {navQuery.error ? <p className="text-xs text-fail"><StatusIcon tone="fail" size={10} /> NAV 比較讀取失敗；不能當成未通過。</p> : null}
+        {navQuery.data?.status === 'display_unavailable' ? <p className="text-xs text-muted-foreground">NAV 顯示資料尚未產生；不代表未通過或 0 日。</p> : null}
+        {navQuery.data && navQuery.data.status !== 'display_unavailable' && !navEntries.length ? <p className="text-xs text-muted-foreground">此策略版本沒有凍結的 NAV 比較。</p> : null}
         <ul className="space-y-1">
           {navEntries.map((entry) => {
             const nav = entry.nav
             const [tone, label] = nav ? NAV_DECISION[nav.decision] ?? ['na' as StatusTone, nav.decision] : ['fail' as StatusTone, '無法驗證']
             const role = entry.strategy_roles.includes('candidate') ? `替換 ${entry.policy_definition.incumbent.name ?? entry.policy_definition.incumbent.id}` : `被 ${entry.policy_definition.candidate.name ?? entry.policy_definition.candidate.id} 挑戰`
             return (
-              <li key={entry.artifact_checksum} className="text-[11px] text-slate-300">
-                <span className={`mr-1.5 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] ${STATUS_CHIP[tone]}`}><StatusIcon tone={tone} size={9} />{label}</span>
+              <li key={entry.artifact_checksum} className="text-xs text-slate-300">
+                <span className={`mr-1.5 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs ${STATUS_CHIP[tone]}`}><StatusIcon tone={tone} size={9} />{label}</span>
                 {role} · 可評估 {nav?.evaluable_date_count ?? '—'} / {nav?.minimum_evaluable_dates ?? '—'} 日 · 平均日 NAV 差 <span className={signedClass(nav?.mean_daily_nav_delta)}>{nav?.mean_daily_nav_delta == null ? '—' : `${(nav.mean_daily_nav_delta * 100).toFixed(3)}%`}</span>
               </li>
             )
           })}
         </ul>
-        <Button type="button" size="sm" variant="outline" className="mt-1 h-7 px-2 text-[11px]" onClick={onOpenNav}>查看原始 NAV 評估（含身分紀錄）</Button>
+        <Button type="button" size="sm" variant="outline" className="mt-1 h-7 px-2 text-xs" onClick={onOpenNav}>查看原始 NAV 評估（含身分紀錄）</Button>
       </SideSection>
 
       <SideSection title={whyTitle}>
-        <ul className="list-disc space-y-0.5 pl-4 text-[12px] leading-5 text-slate-200">
+        <ul className="list-disc space-y-0.5 pl-4 text-[0.8125rem] leading-5 text-slate-200">
           {why.map((line, index) => <li key={index}>{line}</li>)}
         </ul>
-        {profile ? <p className="mt-1 text-[11px] text-muted-foreground" title="依策略特性用 3、5 或 10 日結果窗；全部成熟的指標才會在上限內調整正式權重">多週期證據：主要週期 {profile.primary_horizon_days} 日 · 指標成熟 {profile.metric_completion?.ready ?? 0} / {profile.metric_completion?.total ?? profile.required_metrics.length} · {profile.production_authority === 'formal_owner_input_active' ? '已是正式權重輸入' : profile.production_authority === 'formal_owner_input_ready' ? '就緒，待下一版正式 policy' : '只供比較'}</p> : null}
+        {profile ? <p className="mt-1 text-xs text-muted-foreground" title="依策略特性用 3、5 或 10 日結果窗；全部成熟的指標才會在上限內調整正式權重">多週期證據：主要週期 {profile.primary_horizon_days} 日 · 指標成熟 {profile.metric_completion?.ready ?? 0} / {profile.metric_completion?.total ?? profile.required_metrics.length} · {profile.production_authority === 'formal_owner_input_active' ? '已是正式權重輸入' : profile.production_authority === 'formal_owner_input_ready' ? '就緒，待下一版正式 policy' : '只供比較'}</p> : null}
       </SideSection>
 
       <SideSection title={learning.reward_unit === 'r_multiple' ? '趨勢：每日 R 倍數累積（加總）' : '趨勢：每日 Alpha 累積（扣成本、相對基準）'}>
@@ -828,7 +828,7 @@ export default function StrategyLearningPage() {
 
   const alertAction = (key: string) => {
     const item = writeAction(key)
-    return item ? <Button size="sm" variant="outline" className="ml-auto h-6 shrink-0 px-2 text-[11px]" disabled={busy != null} onClick={() => setPendingWrite(item)}>{item.label}…</Button> : null
+    return item ? <Button size="sm" variant="outline" className="ml-auto h-6 shrink-0 px-2 text-xs" disabled={busy != null} onClick={() => setPendingWrite(item)}>{item.label}…</Button> : null
   }
 
   const policyTag = formalPolicy
@@ -843,21 +843,21 @@ export default function StrategyLearningPage() {
       <main className="space-y-3 p-4 lg:p-5">
         <header className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <div>
-            <p className="text-[10px] font-semibold tracking-[0.14em] text-muted-foreground">策略學習與報酬帳本</p>
+            <p className="text-xs font-semibold tracking-[0.14em] text-muted-foreground">策略學習與報酬帳本</p>
             <h1 className="font-['Space_Grotesk'] text-lg font-semibold tracking-tight text-slate-50">策略實驗室</h1>
           </div>
           <div role="tablist" aria-label="策略實驗室分頁" className="flex gap-1 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
             {([['status', '策略現況'], ['research', '研究驗證（參數搜尋・前視檢查）']] as Array<[PageTab, string]>).map(([key, label]) => (
               <button key={key} type="button" role="tab" aria-selected={tab === key} aria-controls={`strategy-lab-${key}`} onClick={() => setTab(key)}
-                className={`rounded-md px-2.5 py-1 text-[12px] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${tab === key ? 'bg-slate-700 text-slate-50' : 'text-slate-400 hover:text-slate-200'}`}>{label}</button>
+                className={`rounded-md px-2.5 py-1 text-[0.8125rem] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${tab === key ? 'bg-slate-700 text-slate-50' : 'text-slate-400 hover:text-slate-200'}`}>{label}</button>
             ))}
           </div>
           <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <span title={policyTitle} className={`cursor-help rounded border px-1.5 py-0.5 text-[11px] ${formalPolicy ? (formalPolicyRefreshRequired ? STATUS_CHIP.warn : 'border-slate-700 text-slate-300') : STATUS_CHIP.na}`}>{policyTag}</span>
+            <span title={policyTitle} className={`cursor-help rounded border px-1.5 py-0.5 text-xs ${formalPolicy ? (formalPolicyRefreshRequired ? STATUS_CHIP.warn : 'border-slate-700 text-slate-300') : STATUS_CHIP.na}`}>{policyTag}</span>
             {STRATEGY_WRITE_ACTIONS.map((item) => (
-              <Button key={item.key} size="sm" variant="outline" className="h-7 px-2 text-[11px]" disabled={busy != null} onClick={() => setPendingWrite(item)}>{item.label}…</Button>
+              <Button key={item.key} size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busy != null} onClick={() => setPendingWrite(item)}>{item.label}…</Button>
             ))}
-            <Button size="sm" variant="outline" className="h-7 px-2 text-[11px]" disabled={refreshing} onClick={() => { setRefreshing(true); void load() }}>
+            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={refreshing} onClick={() => { setRefreshing(true); void load() }}>
               <RefreshCw className={`mr-1 h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} /> 重新讀取
             </Button>
           </div>
@@ -881,26 +881,26 @@ export default function StrategyLearningPage() {
           ) : (
             <>
               <section className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-5" aria-label="策略現況摘要">
-                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-muted-foreground">正式策略 <b className="ml-1 font-mono text-base text-slate-100">{activeItems.length}</b> <span>/ 全部 {visibleRows.length}</span></div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-muted-foreground" title="成熟度關卡通過且正式 policy 權重 > 0；權重是待買份額，不是資金比例">目前影響待買 <b className="ml-1 font-mono text-base text-slate-100">{formalPolicy ? affecting.length : '—'}</b> 個 · 權重合計 <b className="font-mono text-slate-100">{formalPolicy ? pct(affectingWeight, 0) : '—'}</b></div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-muted-foreground">前 3 名占 <b className="ml-1 font-mono text-base text-slate-100">{top3Share == null ? '—' : pct(top3Share, 0)}</b> <span>（正權重 {positiveWeights.length} 個）</span>{concentratedGateShare ? <StatusText tone="warn" className="ml-1">只剩 1 個</StatusText> : null}</div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-muted-foreground" title="成熟度達標＝樣本與成熟交易日都到門檻；升級仍由原始配對 NAV 決定">候選 <b className="ml-1 font-mono text-base text-slate-100">{candidateItems.length}</b> · 成熟度達標 <b className="font-mono text-slate-100">{candidateMature}</b></div>
-                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px] text-muted-foreground"><StatusIcon tone={repairItems.length ? 'fail' : 'ok'} size={11} /> 需修復 <b className="ml-1 font-mono text-base text-slate-100">{repairItems.length}</b></div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-muted-foreground">正式策略 <b className="ml-1 font-mono text-base text-slate-100">{activeItems.length}</b> <span>/ 全部 {visibleRows.length}</span></div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-muted-foreground" title="成熟度關卡通過且正式 policy 權重 > 0；權重是待買份額，不是資金比例">目前影響待買 <b className="ml-1 font-mono text-base text-slate-100">{formalPolicy ? affecting.length : '—'}</b> 個 · 權重合計 <b className="font-mono text-slate-100">{formalPolicy ? pct(affectingWeight, 0) : '—'}</b></div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-muted-foreground">前 3 名占 <b className="ml-1 font-mono text-base text-slate-100">{top3Share == null ? '—' : pct(top3Share, 0)}</b> <span>（正權重 {positiveWeights.length} 個）</span>{concentratedGateShare ? <StatusText tone="warn" className="ml-1">只剩 1 個</StatusText> : null}</div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-muted-foreground" title="成熟度達標＝樣本與成熟交易日都到門檻；升級仍由原始配對 NAV 決定">候選 <b className="ml-1 font-mono text-base text-slate-100">{candidateItems.length}</b> · 成熟度達標 <b className="font-mono text-slate-100">{candidateMature}</b></div>
+                <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-muted-foreground"><StatusIcon tone={repairItems.length ? 'fail' : 'ok'} size={11} /> 需修復 <b className="ml-1 font-mono text-base text-slate-100">{repairItems.length}</b></div>
               </section>
 
               <section className="space-y-1" aria-label="警示">
                 {health?.latest_record_status === 'invalid' ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-fail/35 bg-fail/[0.06] px-3 py-1.5 text-[12px] text-slate-100" role="alert">
+                  <div className="flex items-center gap-2 rounded-lg border border-fail/35 bg-fail/[0.06] px-3 py-1.5 text-[0.8125rem] text-slate-100" role="alert">
                     <StatusIcon tone="fail" size={11} /><span><b>決策證據批次無效</b>：{formatDate(health.latest_record_date, '最新日期')} 決策紀錄與 canonical matrix 對不上（列數 {health.decision_rows}/{health.matrix_rows}、可評估 {health.decision_evaluable_rows}/{health.matrix_evaluable_rows}、不一致 {health.mismatch_rows}）；不歸因為各策略 PIT 缺欄。</span>
                     {alertAction('decision log')}
                   </div>
                 ) : health?.requested_date_status === 'pending' ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/50 px-3 py-1.5 text-[12px] text-slate-200" role="status">
+                  <div className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900/50 px-3 py-1.5 text-[0.8125rem] text-slate-200" role="status">
                     <StatusIcon tone="na" size={11} /><span>{formatDate(health.requested_date)} 盤後尚未執行；最新有效決策日 {formatDate(health.latest_valid_date, '尚無')}。這是批次還沒開始，不是 0 筆或斷鏈。</span>
                   </div>
                 ) : null}
                 {repairItems.map((item) => (
-                  <div key={item.key} className="flex items-center gap-2 rounded-lg border border-fail/35 bg-fail/[0.06] px-3 py-1.5 text-[12px] text-slate-100" role="alert">
+                  <div key={item.key} className="flex items-center gap-2 rounded-lg border border-fail/35 bg-fail/[0.06] px-3 py-1.5 text-[0.8125rem] text-slate-100" role="alert">
                     <StatusIcon tone="fail" size={11} />
                     <span><b>{item.row.name}</b>：{item.row.learning.reward_state === 'reward_join_missing'
                       ? `報酬帳本對不上（成熟標籤到 ${formatDate(item.row.learning.mature_label_max_date, '未知')}，最新報酬 ${formatDate(item.row.learning.latest_reward_date, '尚無')}）`
@@ -911,12 +911,12 @@ export default function StrategyLearningPage() {
                   </div>
                 ))}
                 {formalPolicyRefreshRequired ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.06] px-3 py-1.5 text-[12px] text-slate-200" role="status">
+                  <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.06] px-3 py-1.5 text-[0.8125rem] text-slate-200" role="status">
                     <StatusIcon tone="warn" size={11} /><span><b>正式 policy 待下一輪封存</b>：目前仍用 {formatDate(formalBasePolicyAsOfDate, '—')} 的版本；下一次盤後鏈完整成功才會換新，失敗時保留舊版。</span>
                   </div>
                 ) : null}
                 {concentratedGateShare && concentratedStrategy ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.06] px-3 py-1.5 text-[12px] text-slate-200" role="status">
+                  <div className="flex items-center gap-2 rounded-lg border border-warn/30 bg-warn/[0.06] px-3 py-1.5 text-[0.8125rem] text-slate-200" role="status">
                     <StatusIcon tone="warn" size={11} /><span><b>待買資格過度集中</b>：{activeItems.length} 個正式策略只有 {orderedRows.find((item) => item.row.id === concentratedStrategy[0])?.row.name ?? concentratedStrategy[0]} 拿到正權重；其餘仍選股與學習，但不能單靠自身訊號進待買。</span>
                   </div>
                 ) : null}
@@ -929,12 +929,12 @@ export default function StrategyLearningPage() {
                 <div className="min-w-0 rounded-xl border border-slate-800 bg-slate-950/70">
                   <header className="flex flex-wrap items-baseline gap-x-3 border-b border-slate-800 px-3 py-2">
                     <h2 className="text-sm font-semibold text-slate-100">策略</h2>
-                    <span className="text-[11px] text-muted-foreground">正式在上、候選在下；點列看右側</span>
+                    <span className="text-xs text-muted-foreground">正式在上、候選在下；點列看右側</span>
                   </header>
                   {orderedRows.length
                     ? <StrategyTable groups={groups} maxWeight={maxWeight} navByKey={navByKey} selectedKey={selectedStrategyKey} onSelect={pickStrategy} />
                     : <DataState kind="empty" title="目前沒有可顯示的策略" />}
-                  <footer className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-800 px-3 py-1.5 text-[10px] text-muted-foreground">
+                  <footer className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-slate-800 px-3 py-1.5 text-xs text-muted-foreground">
                     <StatusText tone="ok">正式・全額</StatusText><StatusText tone="warn">正式・降溫／權重 0</StatusText><StatusText tone="na">候選／累積中</StatusText><StatusText tone="fail">需修復</StatusText>
                     <span className="inline-flex items-center gap-1"><i className={`inline-block h-2.5 w-2.5 rounded-[2px] border ${DOT_CLASS.ok}`} />關卡過</span>
                     <span className="inline-flex items-center gap-1"><i className={`inline-block h-2.5 w-2.5 rounded-[2px] border ${DOT_CLASS.warn}`} />未成熟</span>

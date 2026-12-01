@@ -1398,13 +1398,13 @@ function MlDiagnosticsStrip({ diagnostics }: { diagnostics: MlDiagnosticsSummary
     <div className="mt-2 rounded-xl border border-indigo-300/18 bg-indigo-400/[0.06] p-2">
       <div className="mb-1.5 flex flex-wrap gap-1.5">
         {chips.map((chip) => (
-          <Badge key={chip} variant="outline" className="border-indigo-300/25 bg-indigo-400/[0.10] px-2 py-0.5 text-[11px] text-indigo-100">
+          <Badge key={chip} variant="outline" className="border-indigo-300/25 bg-indigo-400/[0.10] px-2 py-0.5 text-xs text-indigo-100">
             {chip}
           </Badge>
         ))}
       </div>
       {warnings.length > 0 && (
-        <p className="text-[11px] leading-relaxed text-amber-200">
+        <p className="text-xs leading-relaxed text-amber-200">
           {warnings.join('；')}。
         </p>
       )}
@@ -1480,20 +1480,20 @@ function ScoreFormulaSummary({ viewModel }: { viewModel: ReturnType<typeof build
       </div>
       <div className="grid gap-2 sm:grid-cols-3">
         <div className="rounded-xl border border-cyan-400/18 bg-cyan-400/[0.055] p-2">
-          <p className="text-[10px] font-medium text-muted-foreground">基礎分數</p>
+          <p className="text-xs font-medium text-muted-foreground">基礎分數</p>
           <p className="mt-0.5 sv-num text-lg font-semibold text-cyan-100">{fmtNumber(viewModel.baseScore, 1)}</p>
         </div>
         <div className="rounded-xl border border-amber-400/18 bg-amber-400/[0.07] p-2">
-          <p className="text-[10px] font-medium text-muted-foreground">Alpha 調整</p>
+          <p className="text-xs font-medium text-muted-foreground">Alpha 調整</p>
           <p className="mt-0.5 sv-num text-lg font-semibold text-amber-100">{signedText(viewModel.alphaAdjustment)}</p>
         </div>
         <div className="rounded-xl border border-sky-400/18 bg-sky-400/[0.06] p-2">
-          <p className="text-[10px] font-medium text-muted-foreground">最終分數</p>
+          <p className="text-xs font-medium text-muted-foreground">最終分數</p>
           <p className="mt-0.5 sv-num text-lg font-semibold text-sky-100">{fmtNumber(viewModel.finalScore, 1)}</p>
         </div>
       </div>
       {Math.abs(viewModel.residual) >= 0.1 && (
-        <p className="mt-2 text-[11px] leading-relaxed text-slate-400">
+        <p className="mt-2 text-xs leading-relaxed text-slate-400">
           資料校準差 {signedText(viewModel.residual)}，代表後端總分與目前可拆解欄位仍有不同步。
         </p>
       )}
@@ -1534,7 +1534,7 @@ function ScoreBreakdownV2({ rec }: { rec: any }) {
     <div className="rounded-[18px] border border-white/[0.08] bg-[linear-gradient(135deg,rgba(20,23,31,0.9),rgba(11,13,19,0.96))] p-3 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.045)]">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-semibold text-slate-200">Score V2 分解</span>
-        <span className="sv-num text-[11px] font-medium text-muted-foreground">技術結構 + Alpha 明細</span>
+        <span className="sv-num text-xs font-medium text-muted-foreground">技術結構 + Alpha 明細</span>
       </div>
       {technicalRows.length > 0 && (
         <div className="mt-2 space-y-2 rounded-xl border border-violet-400/20 bg-violet-400/[0.06] p-2">
@@ -1543,7 +1543,7 @@ function ScoreBreakdownV2({ rec }: { rec: any }) {
             <div key={item.key} className="space-y-1">
               <ScoreBar label={item.label} value={item.value} max={item.max} color={item.color} />
               {item.explanation && (
-                <p className="pl-[72px] text-[11px] leading-relaxed text-slate-400 sm:pl-[74px]">
+                <p className="pl-[72px] text-xs leading-relaxed text-slate-400 sm:pl-[74px]">
                   {item.explanation}
                 </p>
               )}
@@ -1552,7 +1552,7 @@ function ScoreBreakdownV2({ rec }: { rec: any }) {
         </div>
       )}
       {showAlpha && (
-        <div className="mt-2 space-y-1 rounded-xl border border-amber-400/18 bg-amber-400/[0.055] p-2 text-[11px] leading-relaxed text-slate-300">
+        <div className="mt-2 space-y-1 rounded-xl border border-amber-400/18 bg-amber-400/[0.055] p-2 text-xs leading-relaxed text-slate-300">
           <p className="font-semibold text-amber-100">Alpha 調整明細</p>
           {alphaDetails.map((item, index) => (
             <p key={`${item.key ?? item.label}-${index}`}>
@@ -1612,30 +1612,30 @@ function FundamentalSnapshotBlock({ rec }: { rec: any }) {
     <div className="rounded-[18px] border border-amber-300/18 bg-amber-300/[0.055] p-3 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.045)]">
       <div className="mb-2 flex items-center justify-between gap-3">
         <p className="font-semibold text-amber-100">基本面摘要</p>
-        <span className="sv-num rounded-full border border-amber-200/20 bg-amber-300/10 px-2 py-0.5 text-[11px] text-amber-100">
+        <span className="sv-num rounded-full border border-amber-200/20 bg-amber-300/10 px-2 py-0.5 text-xs text-amber-100">
           Score V2 基本面 {fmtNumber(score, 1)}/20
         </span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         {metrics.map((item) => (
           <div key={item.label} className="rounded-xl border border-white/[0.06] bg-black/15 p-2">
-            <p className="text-[11px] font-medium text-slate-400">{item.label}</p>
+            <p className="text-xs font-medium text-slate-400">{item.label}</p>
             <p className="mt-1 sv-num text-sm font-bold text-slate-100">{isLoading ? '讀取中' : item.value}</p>
-            <p className="mt-0.5 text-[10px] text-muted-foreground [overflow-wrap:anywhere]">{item.note}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{item.note}</p>
           </div>
         ))}
       </div>
       <div className="mt-2 rounded-xl border border-white/[0.06] bg-black/15 p-2">
         <div className="mb-1 flex items-center justify-between gap-2">
-          <p className="text-[11px] font-medium text-slate-400">近四季 EPS 趨勢</p>
-          <p className="sv-num text-[10px] text-muted-foreground">{epsTrend.length ? 'latest 4Q' : '待資料'}</p>
+          <p className="text-xs font-medium text-slate-400">近四季 EPS 趨勢</p>
+          <p className="sv-num text-xs text-muted-foreground">{epsTrend.length ? 'latest 4Q' : '待資料'}</p>
         </div>
         {epsTrend.length ? (
           <div className="flex flex-wrap gap-1.5">
             {epsTrend.map((item: any) => (
               <span
                 key={`${item.period}-${item.eps}`}
-                className="rounded-full border border-sky-300/18 bg-sky-300/[0.08] px-2 py-0.5 text-[11px] text-sky-100"
+                className="rounded-full border border-sky-300/18 bg-sky-300/[0.08] px-2 py-0.5 text-xs text-sky-100"
               >
                 <span className="text-slate-400">{item.period}</span>
                 <span className="sv-num ml-1 font-semibold">{fmtNumber(item.eps, 2)}</span>
@@ -1643,7 +1643,7 @@ function FundamentalSnapshotBlock({ rec }: { rec: any }) {
             ))}
           </div>
         ) : (
-          <p className="text-[11px] text-muted-foreground">季度 EPS 尚未入庫。</p>
+          <p className="text-xs text-muted-foreground">季度 EPS 尚未入庫。</p>
         )}
       </div>
     </div>
@@ -1666,7 +1666,7 @@ function StrategyRouterEvidenceBlock({ router }: { router: StrategyRouterSummary
     <div className="rounded-lg border border-sky-500/20 bg-sky-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-sky-700 dark:text-sky-300">L1.5 連續策略路由</span>
-        <span className="sv-num text-[11px] text-muted-foreground">diversified ML slate, no forced fill</span>
+        <span className="sv-num text-xs text-muted-foreground">diversified ML slate, no forced fill</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-3">
         <MetricPill label="route score" value={percentText(router.route_score)} />
@@ -1684,7 +1684,7 @@ function StrategyRouterEvidenceBlock({ router }: { router: StrategyRouterSummary
         <MetricPill label="teacher align" value={percentText(router.teacher_alignment)} />
         <MetricPill label="top-up scope" value={router.no_topup_policy_scope ?? 'formal_ml_slate_no_minimum_fill'} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{router.router_method ?? 'deterministic_continuous_strategy_policy_router_v2'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{router.router_scope ?? 'full_candidate_slate_to_diversified_ml_slate'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{router.decision_policy ?? 'diversified_ml_slate_not_topk'}</span>
@@ -1717,7 +1717,7 @@ function EvidenceFusionBlock({ fusion }: { fusion: Layer35FusionSummary | null }
     <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-cyan-700 dark:text-cyan-300">L3.5 Evidence Fusion</span>
-        <span className={cn('sv-num text-[11px] font-semibold normal-case', conflictTone)}>
+        <span className={cn('sv-num text-xs font-semibold normal-case', conflictTone)}>
           {fusion.conflict_level ?? fusion.decision ?? 'unknown'}
         </span>
       </div>
@@ -1732,7 +1732,7 @@ function EvidenceFusionBlock({ fusion }: { fusion: Layer35FusionSummary | null }
         <MetricPill label="final allocator" value={finalAllocator ? 'YES' : 'NO'} />
         <MetricPill label="action" value={String(fusion.recommended_action ?? '-').replace(/_/g, ' ')} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{fusion.fusion_method ?? 'strategy_router_vs_8ml_formal_family_evidence_calibration'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{fusion.input_scope ?? 'layer15_route_score_layer3_formal_family_score_uncertainty_active_family_count'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{fusion.decision_policy ?? 'observe_only_no_hard_shrink'}</span>
@@ -1764,7 +1764,7 @@ function HardGateEvidenceBlock({ gate }: { gate: HardGateSummary | null }) {
     <div className={cn('rounded-lg border p-3 text-xs', tone)}>
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium">L0.5 Tradability / Capacity</span>
-        <span className="sv-num text-[11px] text-muted-foreground">execution capacity floor, no top-k</span>
+        <span className="sv-num text-xs text-muted-foreground">execution capacity floor, no top-k</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         <MetricPill label="lane" value={String(gate.recommendation_lane ?? '-')} />
@@ -1778,7 +1778,7 @@ function HardGateEvidenceBlock({ gate }: { gate: HardGateSummary | null }) {
         <MetricPill label="minimum" value={minimumDailyValue == null ? '-' : fmtNumber(minimumDailyValue, 0)} />
         <MetricPill label="sessions" value={countText(gate.liquidity_observed_sessions)} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{gate.decision_policy ?? 'exclude_untradable_untrusted_or_execution_infeasible_only_not_alpha_ranker'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{gate.liquidity_policy_version ?? 'liquidity policy unavailable'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{gate.gate_scope ?? 'tradeability_data_trust_liquidity_capacity_pending_buy'}</span>
@@ -1801,7 +1801,7 @@ function UniverseFeatureEvidenceBlock({ universe }: { universe: UniverseFeatureS
     <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-cyan-700 dark:text-cyan-300">L0 Universe / Features</span>
-        <span className="sv-num text-[11px] text-muted-foreground">feature coverage, not top-k</span>
+        <span className="sv-num text-xs text-muted-foreground">feature coverage, not top-k</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         <MetricPill label="universe" value={passed == null ? UNKNOWN_EVIDENCE_LABEL : passed ? 'PASS' : String(universe.universe_decision ?? 'unknown')} />
@@ -1809,7 +1809,7 @@ function UniverseFeatureEvidenceBlock({ universe }: { universe: UniverseFeatureS
         <MetricPill label="base score（僅顯示）" value={fmtNumber(universe.base_score, 1)} />
         <MetricPill label="feature groups" value={countText(universe.feature_group_count ?? universe.feature_groups?.length)} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{universe.decision_policy ?? 'feature_materialization_only_not_selector'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{universe.selection_policy ?? 'no_topk_no_shrink'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{featureGroups}</span>
@@ -1836,7 +1836,7 @@ function StrategyLabelerEvidenceBlock({ labeler }: { labeler: StrategyLabelerSum
     <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-indigo-700 dark:text-indigo-300">L1 Strategy Labeler</span>
-        <span className="sv-num text-[11px] text-muted-foreground">labels strategy views, not stock selector</span>
+        <span className="sv-num text-xs text-muted-foreground">labels strategy views, not stock selector</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         <MetricPill label="strategies" value={countText(labeler.strategy_count)} />
@@ -1849,7 +1849,7 @@ function StrategyLabelerEvidenceBlock({ labeler }: { labeler: StrategyLabelerSum
         <MetricPill label="avg affinity" value={fmtNumber(labeler.avg_strategy_affinity, 1)} />
         <MetricPill label="max overlap" value={fmtNumber(labeler.max_strategy_overlap, 2)} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{labeler.decision_policy ?? 'label_all_candidates_not_selector'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{labeler.selection_policy ?? 'no_topk_no_shrink_no_minimum_fill'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{labeler.label_scope ?? 'strategy_affinity_family_affinity_weak_labels'}</span>
@@ -1873,7 +1873,7 @@ function StrategyPortfolioIntelligenceBlock({ portfolio }: { portfolio: Strategy
     <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-cyan-700 dark:text-cyan-300">L1.25 FinLab Portfolio Intelligence</span>
-        <span className="sv-num text-[11px] text-muted-foreground">strategy-as-asset weights, not stock selector</span>
+        <span className="sv-num text-xs text-muted-foreground">strategy-as-asset weights, not stock selector</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         <MetricPill label="strategy prior" value={fmtNumber(portfolio.strategy_prior_weight, 2)} />
@@ -1887,7 +1887,7 @@ function StrategyPortfolioIntelligenceBlock({ portfolio }: { portfolio: Strategy
         <MetricPill label="metrics" value={countText(portfolio.portfolio_metric_count)} />
         <MetricPill label="backtests" value={countText(portfolio.backtest_metric_count)} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{portfolio.decision_policy ?? 'strategy_asset_weighting_not_stock_selector'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{portfolio.selection_policy ?? 'no_stock_shrink_no_topk_no_minimum_fill'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{portfolio.output_scope ?? 'strategy_prior_family_prior_reliability_crowding_diversification'}</span>
@@ -1923,7 +1923,7 @@ function MlStackEvidenceBlock({
     <div className="rounded-lg border border-violet-500/20 bg-violet-500/[0.05] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-violet-700 dark:text-violet-300">L2 TimesFM + L3 Direct ML</span>
-        <span className="sv-num text-[11px] text-muted-foreground">L2 feature sidecar; L3 formal direct alpha</span>
+        <span className="sv-num text-xs text-muted-foreground">L2 feature sidecar; L3 formal direct alpha</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
         <MetricPill label="L2 expected" value={countText(coarse?.expected_model_count ?? 1)} />
@@ -1935,7 +1935,7 @@ function MlStackEvidenceBlock({
         <MetricPill label="L3 family score" value={percentText(formal?.formal_family_score)} />
         <MetricPill label="active families" value={countText(formal?.active_family_count)} />
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{coarse?.decision_policy ?? 'timesfm_sequence_sidecar_feature_enrichment_not_selector'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{formal?.decision_policy ?? 'eight_ml_formal_family_evidence_not_topk'}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">L2 {l2Models}</span>
@@ -1950,7 +1950,7 @@ function MlStackEvidenceBlock({
 function MetricPill({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-md border border-border/40 bg-background/50 p-2">
-      <p className="text-[10px] normal-case text-muted-foreground">{label}</p>
+      <p className="text-xs normal-case text-muted-foreground">{label}</p>
       <p className="mt-0.5 break-words sv-num text-sm font-semibold text-foreground">{value}</p>
     </div>
   )
@@ -1984,11 +1984,11 @@ function SparseAllocationBlock({ allocation }: { allocation: SparseAllocationSum
     <div className="rounded-lg border border-amber-500/20 bg-amber-500/[0.06] p-3 text-xs">
       <div className="mb-2 flex items-center justify-between gap-3">
         <span className="font-medium text-amber-700 dark:text-amber-300">L4 Sparse Allocation</span>
-        <span className="sv-num text-[11px] text-muted-foreground">{policyText}</span>
+        <span className="sv-num text-xs text-muted-foreground">{policyText}</span>
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">decision</p>
+          <p className="text-xs normal-case text-muted-foreground">decision</p>
           <p className={cn('mt-0.5 sv-num text-sm font-semibold', selected ? 'text-ok' : 'text-muted-foreground')}>
             {selected
               ? `BUY weight ${allocationWeightText(allocationWeight)}`
@@ -1998,43 +1998,43 @@ function SparseAllocationBlock({ allocation }: { allocation: SparseAllocationSum
           </p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">capacity</p>
+          <p className="text-xs normal-case text-muted-foreground">capacity</p>
           <p className="mt-0.5 sv-num text-sm font-semibold text-foreground">{allocationSlotText(allocation.buy_signal_count)}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">method</p>
-          <p className="mt-0.5 break-words sv-num text-[11px] font-semibold text-foreground">{methodText}</p>
+          <p className="text-xs normal-case text-muted-foreground">method</p>
+          <p className="mt-0.5 break-words sv-num text-xs font-semibold text-foreground">{methodText}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">scope</p>
-          <p className="mt-0.5 break-words sv-num text-[11px] font-semibold text-foreground">{inputScope}</p>
+          <p className="text-xs normal-case text-muted-foreground">scope</p>
+          <p className="mt-0.5 break-words sv-num text-xs font-semibold text-foreground">{inputScope}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">engine</p>
-          <p className="mt-0.5 break-words sv-num text-[11px] font-semibold text-foreground">{allocation.engine}</p>
+          <p className="text-xs normal-case text-muted-foreground">engine</p>
+          <p className="mt-0.5 break-words sv-num text-xs font-semibold text-foreground">{allocation.engine}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">controller</p>
-          <p className="mt-0.5 break-words sv-num text-[11px] font-semibold text-foreground">{controller}</p>
+          <p className="text-xs normal-case text-muted-foreground">controller</p>
+          <p className="mt-0.5 break-words sv-num text-xs font-semibold text-foreground">{controller}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">expected return</p>
+          <p className="text-xs normal-case text-muted-foreground">expected return</p>
           <p className="mt-0.5 sv-num text-sm font-semibold text-foreground">{percentText(allocation.expected_return, 2)}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">risk estimate</p>
+          <p className="text-xs normal-case text-muted-foreground">risk estimate</p>
           <p className="mt-0.5 sv-num text-sm font-semibold text-foreground">{percentText(allocation.risk_estimate, 2)}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">allocator rank</p>
+          <p className="text-xs normal-case text-muted-foreground">allocator rank</p>
           <p className="mt-0.5 sv-num text-sm font-semibold text-foreground">{countText(allocation.allocation_rank)}</p>
         </div>
         <div className="rounded-md border border-border/40 bg-background/50 p-2">
-          <p className="text-[10px] normal-case text-muted-foreground">selection reason</p>
-          <p className="mt-0.5 break-words text-[11px] font-semibold text-foreground">{selectionReason}</p>
+          <p className="text-xs normal-case text-muted-foreground">selection reason</p>
+          <p className="mt-0.5 break-words text-xs font-semibold text-foreground">{selectionReason}</p>
         </div>
       </div>
-      <div className="mt-2 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
+      <div className="mt-2 flex flex-wrap gap-1.5 text-xs text-muted-foreground">
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{selectionPolicy}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">{capacityText}</span>
         <span className="rounded-full border border-border/40 bg-background/50 px-2 py-0.5">max capacity not target</span>
@@ -2068,14 +2068,14 @@ function InstitutionalBrokerFlowBlock({
   const hasBrokerRanks = topBuy.length > 0 || topSell.length > 0
 
   const renderBrokerRankRows = (rows: BrokerFlowRankRow[], emptyText: string) => {
-    if (!rows.length) return <p className="text-[11px] text-muted-foreground">{emptyText}</p>
+    if (!rows.length) return <p className="text-xs text-muted-foreground">{emptyText}</p>
     return (
       <div className="space-y-1">
         {rows.slice(0, 3).map((row, index) => {
           const name = String(row.broker_name ?? row.broker_code ?? '-')
           const netLots = row.net_lots ?? row.net_shares ?? null
           return (
-            <div key={`${name}-${index}`} className="grid grid-cols-[1.25rem_minmax(0,1fr)_5.5rem] items-center gap-2 text-[11px]">
+            <div key={`${name}-${index}`} className="grid grid-cols-[1.25rem_minmax(0,1fr)_5.5rem] items-center gap-2 text-xs">
               <span className="sv-num text-muted-foreground">{index + 1}</span>
               <span className="truncate text-foreground/85" title={name}>{name}</span>
               <span className={cn('text-right sv-num tabular-nums', signedFlowClass(netLots))}>{fmtLots(netLots)}</span>
@@ -2093,7 +2093,7 @@ function InstitutionalBrokerFlowBlock({
           <Users className="h-3.5 w-3.5" />
           籌碼原始資料
         </span>
-        <span className="sv-num text-[11px] text-muted-foreground">
+        <span className="sv-num text-xs text-muted-foreground">
           {institutional?.date ?? brokerFlow?.date ?? 'today'}
         </span>
       </div>
@@ -2101,20 +2101,20 @@ function InstitutionalBrokerFlowBlock({
         <div className="rounded-md border border-border/40 bg-background/55 p-2">
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <p className="font-medium text-foreground/85">法人原始資料（最新交易日）</p>
-            <span className={cn('sv-num text-[11px]', signedFlowClass(institutional?.total_net_shares))}>
+            <span className={cn('sv-num text-xs', signedFlowClass(institutional?.total_net_shares))}>
               淨 {fmtShares(institutional?.total_net_shares)}
             </span>
           </div>
           {institutional?.rows?.length ? (
             <div className="space-y-1">
-              <div className="grid grid-cols-[3.5rem_1fr_1fr_1fr] gap-1 text-[10px] text-muted-foreground">
+              <div className="grid grid-cols-[3.5rem_1fr_1fr_1fr] gap-1 text-xs text-muted-foreground">
                 <span>法人</span>
                 <span className="text-right">買</span>
                 <span className="text-right">賣</span>
                 <span className="text-right">淨</span>
               </div>
               {institutional.rows.map((row) => (
-                <div key={row.key ?? row.label} className="grid grid-cols-[3.5rem_1fr_1fr_1fr] items-center gap-1 text-[11px]">
+                <div key={row.key ?? row.label} className="grid grid-cols-[3.5rem_1fr_1fr_1fr] items-center gap-1 text-xs">
                   <span className="truncate text-foreground/85">{row.label ?? row.key ?? '-'}</span>
                   <span className="text-right sv-num tabular-nums text-up">{fmtShares(row.buy_shares)}</span>
                   <span className="text-right sv-num tabular-nums text-down">{fmtShares(row.sell_shares)}</span>
@@ -2123,7 +2123,7 @@ function InstitutionalBrokerFlowBlock({
               ))}
             </div>
           ) : (
-            <p className="text-[11px] text-muted-foreground">最新交易日法人明細尚未入庫。</p>
+            <p className="text-xs text-muted-foreground">最新交易日法人明細尚未入庫。</p>
           )}
         </div>
 
@@ -2131,22 +2131,22 @@ function InstitutionalBrokerFlowBlock({
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <p className="font-medium text-foreground/85">最新交易日券商分點前三大</p>
             {aggregate?.broker_count != null && (
-              <span className="sv-num text-[11px] text-muted-foreground">{fmtInteger(aggregate.broker_count)} 家</span>
+              <span className="sv-num text-xs text-muted-foreground">{fmtInteger(aggregate.broker_count)} 家</span>
             )}
           </div>
           {hasBrokerRanks ? (
             <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-1">
               <div>
-                <p className="mb-1 text-[11px] font-medium text-up">▲ 買超前三大</p>
+                <p className="mb-1 text-xs font-medium text-up">▲ 買超前三大</p>
                 {renderBrokerRankRows(topBuy, '買超前三大尚無資料')}
               </div>
               <div>
-                <p className="mb-1 text-[11px] font-medium text-down">▼ 賣超前三大</p>
+                <p className="mb-1 text-xs font-medium text-down">▼ 賣超前三大</p>
                 {renderBrokerRankRows(topSell, '賣超前三大尚無資料')}
               </div>
             </div>
           ) : (
-            <div className="space-y-1.5 text-[11px] text-muted-foreground">
+            <div className="space-y-1.5 text-xs text-muted-foreground">
               <p className="text-warn">分券商前三大尚未入庫；先顯示分點合計。</p>
               {aggregate ? (
                 <div className="grid grid-cols-3 gap-1">
@@ -2157,7 +2157,7 @@ function InstitutionalBrokerFlowBlock({
               ) : (
                 <p>當日券商聚合資料尚未入庫。</p>
               )}
-              <p className="break-words sv-num text-[10px] text-muted-foreground">
+              <p className="break-words sv-num text-xs text-muted-foreground">
                 {brokerFlow?.missing_reason ?? 'broker_level_detail_table_missing'}
               </p>
             </div>
@@ -2264,7 +2264,7 @@ function tradePlanValueClass(row: TradePlanReadRow): string {
 function TradePlanRow({ row }: { row: TradePlanReadRow }) {
   return (
     <div className="grid gap-1 border-b border-border/30 py-2 last:border-b-0 sm:grid-cols-[6.5rem_8.5rem_1fr] sm:items-start">
-      <span className="text-[11px] font-semibold text-foreground/85">{row.label}</span>
+      <span className="text-xs font-semibold text-foreground/85">{row.label}</span>
       <span className={cn('w-fit rounded-sm border border-current/20 bg-background/70 px-1.5 py-0.5 sv-num text-xs font-semibold tabular-nums', tradePlanValueClass(row))}>
         {row.value}
       </span>
@@ -2719,7 +2719,7 @@ function KLinePlanSketch({
     <div className="min-w-0 overflow-hidden py-3">
       <p className="mb-2 text-xs font-medium text-foreground">K線交易計劃圖</p>
       <div ref={containerRef} className="h-[260px] min-h-[260px] max-h-[260px] w-full overflow-hidden bg-[#0a0b0f]" role="img" aria-label="Lightweight Charts K線交易計劃圖" />
-      <div className="grid gap-1 pt-2 text-[11px] sm:grid-cols-4 lg:grid-cols-8">
+      <div className="grid gap-1 pt-2 text-xs sm:grid-cols-4 lg:grid-cols-8">
         <span className="sv-num text-orange-400">壓力 {resistance ? fmtNumber(resistance, 2) : '-'}</span>
         <span className="sv-num text-sky-500">轉強 {confirmation ? fmtNumber(confirmation, 2) : '-'}</span>
         <span className="sv-num text-slate-200">支撐 {support ? fmtNumber(support, 2) : '-'}</span>
@@ -2918,7 +2918,7 @@ function buildFocusedTradePlanRows(
 function FocusedTradePlanRow({ row }: { row: TradePlanReadRow }) {
   return (
     <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 border-b border-border/30 py-2 last:border-b-0">
-      <span className="text-[11px] font-semibold text-foreground/80">{row.label}</span>
+      <span className="text-xs font-semibold text-foreground/80">{row.label}</span>
       <span className={cn('min-w-0 break-words sv-num text-xs font-semibold tabular-nums', tradePlanValueClass(row))}>
         {row.value}
       </span>
@@ -2980,7 +2980,7 @@ function TradingPlanNarrative({
         <ShieldCheck className="h-3 w-3 text-sky-300" />
         推薦理由 / Alpha 交易計劃
       </p>
-      <p className="text-[11px] leading-relaxed text-muted-foreground">
+      <p className="text-xs leading-relaxed text-muted-foreground">
         StockVision Alpha 規則引擎依 Score V2、alpha context 與 K 線價位結構產生交易計劃。
       </p>
       <div className="divide-y divide-white/[0.07]">
@@ -3209,7 +3209,7 @@ function RecommendationConfidenceStrip({ confidence }: { confidence: Recommendat
   const winRateOk = winRate?.status === 'available'
   const agreement = agreementText(confidence)
   return (
-    <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.07] bg-black/10 px-4 py-2 text-[11px] leading-5">
+    <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.07] bg-black/10 px-4 py-2 text-xs leading-5">
       <span className="font-semibold text-slate-300">信心度</span>
       <span
         className={cn('rounded-md border px-2 py-0.5', percentileOk ? 'border-amber-300/25 bg-amber-400/[0.08] text-amber-100' : 'border-white/[0.08] bg-white/[0.04] text-muted-foreground')}
@@ -3334,11 +3334,11 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
             <span className="sv-num text-base font-bold text-slate-50">{rec.symbol}</span>
             <span className="truncate text-sm font-semibold text-slate-300">{rec.name}</span>
             {rec.sector && (
-              <Badge variant="outline" className="shrink-0 border-sky-300/18 bg-sky-400/[0.08] px-2 py-0.5 text-[11px] text-sky-200">{rec.sector}</Badge>
+              <Badge variant="outline" className="shrink-0 border-sky-300/18 bg-sky-400/[0.08] px-2 py-0.5 text-xs text-sky-200">{rec.sector}</Badge>
             )}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-3">
-            <Badge className={cn('border px-2 py-0.5 text-[11px] leading-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]', sig.color)}>
+            <Badge className={cn('border px-2 py-0.5 text-xs leading-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]', sig.color)}>
               <SigIcon className="mr-1 h-3 w-3" />
               {sig.label}
             </Badge>
@@ -3353,12 +3353,12 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
               </span>
             )}
             {(mlSummary || mlMetadataGap) && (
-              <Badge variant="outline" className="h-auto max-w-full shrink whitespace-normal break-words overflow-visible border-indigo-300/25 bg-indigo-400/[0.10] px-2 py-1 text-left text-[11px] leading-5 text-indigo-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
+              <Badge variant="outline" className="h-auto max-w-full shrink whitespace-normal break-words overflow-visible border-indigo-300/25 bg-indigo-400/[0.10] px-2 py-1 text-left text-xs leading-5 text-indigo-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]">
                 ML {mlSummary ?? `分數 ${fmtNumber(scoreComponentValue(rec, 'mlEdge'), 1)}，投票明細待同步`}
               </Badge>
             )}
             {alphaContext?.bucket && (
-              <Badge variant="outline" className="gap-1 border-sky-300/25 bg-sky-400/[0.09] px-2 py-0.5 text-[11px] text-sky-200">
+              <Badge variant="outline" className="gap-1 border-sky-300/25 bg-sky-400/[0.09] px-2 py-0.5 text-xs text-sky-200">
                 <ShieldCheck className="h-3 w-3" />
                 {labelFor(alphaContext.bucket)}
               </Badge>
@@ -3369,7 +3369,7 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
         <div className="grid min-w-[4.5rem] shrink-0 grid-cols-[minmax(0,1fr)_1rem] items-center gap-1 justify-self-end">
           <div className="min-w-0 text-right">
             <div className="sv-num whitespace-nowrap text-xl font-bold leading-none text-amber-200" title="R33 分數在當日全池的排名百分位">{percentileText(confidence)}</div>
-            <div className="mt-1 whitespace-nowrap text-[10px] font-medium leading-none text-muted-foreground">排名百分位</div>
+            <div className="mt-1 whitespace-nowrap text-xs font-medium leading-none text-muted-foreground">排名百分位</div>
           </div>
           <div className="flex h-7 w-4 items-center justify-end" title={selected ? '明細顯示中' : undefined}>
             {selected && <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-sky-300" />}
@@ -3404,7 +3404,7 @@ export function RecommendationCardDetail({ rec, context = 'full' }: Recommendati
       <div className="flex flex-wrap items-center gap-2 px-4 py-3">
         <span className="sv-num text-base font-bold text-slate-50">{rec.symbol}</span>
         <span className="text-sm font-semibold text-slate-300">{rec.name}</span>
-        <Badge className={cn('border px-2 py-0.5 text-[11px] leading-5', sig.color)}>
+        <Badge className={cn('border px-2 py-0.5 text-xs leading-5', sig.color)}>
           <SigIcon className="mr-1 h-3 w-3" />
           {sig.label}
         </Badge>
@@ -3418,7 +3418,7 @@ export function RecommendationCardDetail({ rec, context = 'full' }: Recommendati
               href={safeExternalUrl(link.url)}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex max-w-full items-center gap-1 rounded-md border border-sky-300/20 bg-sky-400/[0.075] px-2 py-1 text-[11px] leading-tight text-sky-200 hover:border-sky-300/40"
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-sky-300/20 bg-sky-400/[0.075] px-2 py-1 text-xs leading-tight text-sky-200 hover:border-sky-300/40"
             >
               <ExternalLink className="h-3 w-3 shrink-0" />
               <span className="shrink-0 sv-num normal-case">{link.source}</span>
@@ -3435,7 +3435,7 @@ export function RecommendationCardDetail({ rec, context = 'full' }: Recommendati
             <div key={item.key} className="space-y-1">
               <ScoreBar label={item.label} value={item.value} max={item.max} color={item.color} />
               {item.explanation && (
-                <p className="pl-[72px] text-[11px] leading-relaxed text-slate-400 sm:pl-[74px]">
+                <p className="pl-[72px] text-xs leading-relaxed text-slate-400 sm:pl-[74px]">
                   {item.explanation}
                 </p>
               )}
@@ -3483,7 +3483,7 @@ export function RecommendationCardDetail({ rec, context = 'full' }: Recommendati
         )}
 
         {showFullDecisionDetail && rec.current_price != null && (
-          <p className="text-[11px] text-slate-400">
+          <p className="text-xs text-slate-400">
             <span>{'\u53c3\u8003\u6536\u76e4\u50f9'} ${fmtNumber(rec.current_price, 2)}{'\uff08\u975e\u6700\u7d42\u639b\u50f9\uff09'}</span>
           </p>
         )}

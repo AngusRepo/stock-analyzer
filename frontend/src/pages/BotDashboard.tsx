@@ -88,7 +88,7 @@ function RotationAudit() {
         </div>})}
       </div>
     )}
-    <p className="pt-1 text-[11px] text-muted-foreground">未成熟與缺資料不算成零；同批資金共用，不推定一對一因果。</p>
+    <p className="pt-1 text-xs text-muted-foreground">未成熟與缺資料不算成零；同批資金共用，不推定一對一因果。</p>
     </div>
   </BotSection>
 }
@@ -249,7 +249,7 @@ function PortfolioSummary() {
         </span>
       </Kpi>
       {valuationPending && (
-        <div className="col-span-2 w-full border-t border-border px-4 py-1.5 text-[11px] text-warn">
+        <div className="col-span-2 w-full border-t border-border px-4 py-1.5 text-xs text-warn">
           權利尚無可靠市價；資產區間 ${fmt(positionSummary.nav_lower_bound)}–${fmt(positionSummary.nav_upper_bound)}。不是已實現損失，也不計晉級證據。
         </div>
       )}
@@ -260,9 +260,9 @@ function PortfolioSummary() {
 function Kpi({ label, sub, className, children }: { label: string; sub?: string; className?: string; children: ReactNode }) {
   return (
     <div className={`min-w-0 border-b border-r border-border px-4 py-2 sm:border-b-0 sm:last-of-type:border-r-0 ${className ?? ''}`}>
-      <div className="text-[11px] text-muted-foreground">{label}</div>
+      <div className="text-xs text-muted-foreground">{label}</div>
       <div className="flex items-baseline sv-num text-base font-semibold leading-snug">{children}</div>
-      <div className="text-[11px] text-muted-foreground">{sub || '\u00A0'}</div>
+      <div className="text-xs text-muted-foreground">{sub || '\u00A0'}</div>
     </div>
   )
 }
@@ -315,7 +315,7 @@ function PendingBuyStateBadges({ state, stale, meta, policy }: { state?: any; st
   }).join('\n')
   // 一行小字：執行狀態（帶色）· 清單來源 · 推薦資料日 · 最近事件；不加框，和下方表格同一種樣式。
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sv-num text-[11px] text-muted-foreground">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sv-num text-xs text-muted-foreground">
       <StatusText tone={run.tone} title={state?.error_message || undefined}>{run.label} {state?.active_count ?? 0}/{state?.total_count ?? 0}</StatusText>
       <span aria-hidden="true">·</span>
       <span title={`${executionPolicy}${watchFallbackOff ? ' · watch fallback off' : ''}：只有 L4 終選的買進列進入待買清單，每日推薦在 L4 選中前只是證據`}>L4 終選清單</span>
@@ -411,7 +411,7 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
 
   const sync = error
     ? <DataState kind="stale" title={`更新失敗，顯示 ${dataUpdatedAt ? formatTime(dataUpdatedAt) : '上次'} 的資料`} onRetry={() => { void refetch() }} className="px-0 py-1" />
-    : <span className="text-[11px] text-muted-foreground" title={isTWMarketOpen() ? '盤中每 30 秒自動更新' : '非盤中每 5 分鐘自動更新'}>
+    : <span className="text-xs text-muted-foreground" title={isTWMarketOpen() ? '盤中每 30 秒自動更新' : '非盤中每 5 分鐘自動更新'}>
         {isFetching ? '更新中' : dataUpdatedAt ? `同步 ${formatTime(dataUpdatedAt)}` : '等待同步'}
       </span>
 
@@ -572,13 +572,13 @@ function PositionsTable() {
               <div className="flex flex-wrap items-start gap-x-6 gap-y-1.5">
                 <div className="min-w-[8.5rem]">
                   <span className="sv-num font-medium text-foreground">{p.symbol}</span> <span className="text-foreground">{p.name}</span>
-                  {!swingView && daysHeld != null && <div className="text-[11px] text-muted-foreground">持有 {daysHeld} 天</div>}
+                  {!swingView && daysHeld != null && <div className="text-xs text-muted-foreground">持有 {daysHeld} 天</div>}
                 </div>
                 <PosCell label="股數"><span className="sv-num">{lots}</span></PosCell>
                 <PosCell label="含費均成本"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
                 <PosCell label="現價">
                   <span className="sv-num">${fmt(current, 1)}</span>{' '}
-                  <span className={`text-[10px] ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
+                  <span className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
                     {p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}
                     {p.quote_as_of ? ` · ${formatTwDateTimeShort(p.quote_as_of)}` : ''}
                   </span>
@@ -662,7 +662,7 @@ function PositionsTable() {
 function PosCell({ label, className = '', children }: { label: string; className?: string; children: ReactNode }) {
   return (
     <div className={`min-w-0 ${className}`}>
-      <div className="text-[10px] text-muted-foreground">{label}</div>
+      <div className="text-xs text-muted-foreground">{label}</div>
       <div>{children}</div>
     </div>
   )
@@ -674,7 +674,7 @@ function BotSection({ title, kicker, children, className }: { title: string; kic
     <section className={`min-w-0 rounded-lg border border-border bg-card ${className ?? ''}`}>
       <header className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-2 ${children ? 'border-b border-border' : ''}`}>
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-        {kicker && <span className="text-[11px] text-muted-foreground">{kicker}</span>}
+        {kicker && <span className="text-xs text-muted-foreground">{kicker}</span>}
       </header>
       {children}
     </section>
@@ -687,7 +687,7 @@ function SubBlock({ title, meta, children }: { title: string; meta?: string; chi
     <div className="border-b border-border px-4 py-2.5 last:border-b-0">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-2">
         <span className="text-[13px] font-medium text-foreground">{title}</span>
-        {meta && <span className="sv-num text-[11px] text-muted-foreground">{meta}</span>}
+        {meta && <span className="sv-num text-xs text-muted-foreground">{meta}</span>}
       </div>
       {children}
     </div>
@@ -805,7 +805,7 @@ function TradeHistory() {
       <div ref={fillRef} className="min-h-0 xl:min-h-[var(--sv-fill-min,0px)] xl:grow xl:basis-0 xl:overflow-hidden" style={minFillHeight ? ({ '--sv-fill-min': `${minFillHeight}px` } as CSSProperties) : undefined}>
       <table ref={tableRef} className="sv-stack-table w-full text-[13px] [--sv-stack-pad-x:1rem]">
         <thead>
-          <tr className="text-muted-foreground text-[11px] border-b border-border">
+          <tr className="text-muted-foreground text-xs border-b border-border">
             <th className="font-normal text-left px-1 py-1.5 sm:px-2">時間</th>
             <th className="font-normal text-left px-1 py-1.5 sm:px-2">股票</th>
             <th className="font-normal text-left px-1 py-1.5 sm:px-2">方向</th>
@@ -822,7 +822,7 @@ function TradeHistory() {
             const noteView = humanOrderReason(o)
             return (
               <tr key={o.id ?? i} className="border-b border-border/50 hover:bg-muted/30">
-                <td data-label="時間" className="px-1 py-1.5 sm:px-2 text-[12px] text-muted-foreground sv-num sm:whitespace-nowrap">
+                <td data-label="時間" className="px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground sv-num sm:whitespace-nowrap">
                   {formatTwOrderTime(o.created_at)}
                 </td>
                 <td data-label="股票" className="px-1 py-1.5 sm:px-2">
@@ -843,13 +843,13 @@ function TradeHistory() {
                   ) : realized ? (
                     <span className={`sm:whitespace-nowrap ${pctClass(realized.pnl)}`}>
                       {formatSignedTwd(Math.round(realized.pnl))}
-                      {realized.pct != null && <span className="block text-[11px] sm:ml-1 sm:inline">{realized.pct >= 0 ? '+' : ''}{realized.pct.toFixed(2)}%</span>}
+                      {realized.pct != null && <span className="block text-xs sm:ml-1 sm:inline">{realized.pct >= 0 ? '+' : ''}{realized.pct.toFixed(2)}%</span>}
                     </span>
                   ) : (
                     <span className="text-xs text-warn" title="這筆賣出缺成本或成交資料，還算不出已實現損益">待補</span>
                   )}
                 </td>
-                <td data-label="原因" className="sv-stack-wide px-1 py-1.5 sm:px-2 text-[12px] text-muted-foreground md:min-w-[220px] break-words">
+                <td data-label="原因" className="sv-stack-wide px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground md:min-w-[220px] break-words">
                   {noteView.text}
                 </td>
               </tr>
@@ -906,7 +906,7 @@ function BotStatusPanel() {
 
       <GateCalibrationPanel />
       {/* 排程執行細節集中在排程節奏頁。 */}
-      <p className="px-4 py-1.5 text-[11px] text-muted-foreground">排程紀錄在 <a href="/scheduler" className="text-primary hover:underline">排程節奏</a></p>
+      <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <a href="/scheduler" className="text-primary hover:underline">排程節奏</a></p>
     </div>
   )
 }
@@ -939,7 +939,7 @@ function GateCalibrationPanel() {
     <div className="px-4 py-2.5">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="text-[13px] font-medium text-foreground">進場卡控</div>
-        {!isLoading && !isError && <div className="sv-num text-[11px] text-muted-foreground" title="分母＝統計窗內每檔每次進場檢查一筆＋模擬買進成交；成交＋等待＋擋單＋略過＝分母">
+        {!isLoading && !isError && <div className="sv-num text-xs text-muted-foreground" title="分母＝統計窗內每檔每次進場檢查一筆＋模擬買進成交；成交＋等待＋擋單＋略過＝分母">
           {view.windowLabel ?? `近 ${view.days} 天`} · 分母 {formatNumber(view.total)} 次
         </div>}
       </div>
@@ -959,7 +959,7 @@ function GateCalibrationPanel() {
                   <div key={bucket.key} style={{ width: `${(bucket.value ?? 0) / view.total * 100}%`, background: GATE_BUCKET_COLOR[bucket.key] }} title={`${bucket.label} ${bucket.value}`} />
                 ))}
               </div>
-              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 sv-num text-[11px]">
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 sv-num text-xs">
                 {view.buckets.map((bucket) => (
                   <span key={bucket.key} className="inline-flex items-center gap-1 text-muted-foreground">
                     <i className="inline-block h-2 w-2 rounded-sm" style={{ background: GATE_BUCKET_COLOR[bucket.key] }} />
@@ -970,13 +970,13 @@ function GateCalibrationPanel() {
               </div>
             </>
           ) : (
-            <div className="mt-2 flex items-center gap-1.5 text-[11px] text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">
+            <div className="mt-2 flex items-center gap-1.5 text-xs text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">
               <StatusIcon tone="warn" /> 口徑不一致：分項加總 ≠ {formatNumber(view.total)}，分項暫不顯示
             </div>
           )}
           <div className="mt-2 space-y-1">
             {topRows.map((row, idx) => (
-              <div key={`${row.status}-${row.reason}-${idx}`} className="grid grid-cols-[minmax(0,1fr)_64px_40px] items-center gap-2 text-[11px]">
+              <div key={`${row.status}-${row.reason}-${idx}`} className="grid grid-cols-[minmax(0,1fr)_64px_40px] items-center gap-2 text-xs">
                 <span className="break-words text-muted-foreground">{describeGate(row)}</span>
                 <span className="h-1.5 overflow-hidden rounded-full bg-muted"><span className="block h-full bg-slate-400/70" style={{ width: `${Number(row.count ?? 0) / maxCount * 100}%` }} /></span>
                 <span className="text-right sv-num text-foreground">{formatNumber(Number(row.count ?? 0))}</span>
@@ -1091,7 +1091,7 @@ function BacktestCard() {
           const cls = m.kind === 'return' ? priceToneClass(m.raw) : m.kind === 'loss' ? (m.raw ? 'text-down' : 'text-muted-foreground') : m.kind === 'threshold' ? (m.tone === 'ok' ? 'text-ok' : m.tone === 'fail' ? 'text-fail' : 'text-muted-foreground') : 'text-foreground'
           return (
             <div key={m.label} title={m.hint}>
-              <div className="text-[11px] text-muted-foreground">{m.label}</div>
+              <div className="text-xs text-muted-foreground">{m.label}</div>
               <div className={`inline-flex items-center gap-1 text-sm sv-num ${cls}`}>
                 {m.kind === 'threshold' && <StatusIcon tone={m.tone ?? 'na'} title={m.tone === 'na' ? '尚無數值，未檢查' : undefined} />} {m.value}
               </div>
@@ -1101,7 +1101,7 @@ function BacktestCard() {
       </div>
       {/* Weekly Validation split: PBO credibility, MC tail risk, backtest consistency */}
       {(mcVerdict || pboVerdict || mcError || pboError) && (
-        <div className="mt-2 divide-y divide-border border-t border-border text-[12px]">
+        <div className="mt-2 divide-y divide-border border-t border-border text-[0.8125rem]">
           <div className="py-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted-foreground" title="PBO：過度擬合機率">PBO 可信度</span>
@@ -1111,11 +1111,11 @@ function BacktestCard() {
               </span>
             </div>
             {pboError && !pboData ? null : pboAttempt ? (
-              <div className="mt-0.5 text-right text-[11px] text-muted-foreground">
+              <div className="mt-0.5 text-right text-xs text-muted-foreground">
                 {formatDate(pboAttempt.run_date)} · 樣本 {pboAttempt.observed_trades}/{pboAttempt.required_trades} · 不影響實盤
               </div>
             ) : (
-              <div className="mt-0.5 text-right text-[11px] text-warn" title="不沿用舊 numeric result 作為本週狀態">
+              <div className="mt-0.5 text-right text-xs text-warn" title="不沿用舊 numeric result 作為本週狀態">
                 本週還沒有 PBO 檢定紀錄；舊的數值不拿來當本週狀態。
               </div>
             )}
@@ -1129,7 +1129,7 @@ function BacktestCard() {
               </span>
             </div>
             {String((mcData as any)?.raw_distribution ?? '').includes('LOW_SAMPLE_TAIL_RISK') && (
-              <div className="mt-0.5 text-right text-[11px] text-warn">樣本少，尾端風險估計不穩</div>
+              <div className="mt-0.5 text-right text-xs text-warn">樣本少，尾端風險估計不穩</div>
             )}
           </div>
           <div className="flex items-center justify-between gap-2 py-1.5">
@@ -1184,7 +1184,7 @@ function AdaptiveParamsCard() {
       <div className="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-4 xl:grid-cols-2">
         {items.map((it) => (
           <div key={it.label}>
-            <div className="text-[11px] text-muted-foreground">{it.label}</div>
+            <div className="text-xs text-muted-foreground">{it.label}</div>
             <div className={`text-sm sv-num ${it.cls}`}>{it.value}</div>
           </div>
         ))}
@@ -1235,7 +1235,7 @@ export default function BotDashboard() {
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <h1 className="text-[15px] font-semibold text-foreground">模擬交易室</h1>
               <StatusBadge tone="warn">需要登入</StatusBadge>
-              <span className="text-[11px] text-muted-foreground">登入後查看待買清單、成交、停利停損與資產變化；未登入不讀交易資料。</span>
+              <span className="text-xs text-muted-foreground">登入後查看待買清單、成交、停利停損與資產變化；未登入不讀交易資料。</span>
             </div>
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <WorkstationCatCard
@@ -1269,7 +1269,7 @@ export default function BotDashboard() {
       <div className="p-3 lg:p-4 space-y-3 text-sm">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <h1 className="text-[15px] font-semibold text-foreground">模擬交易室</h1>
-          <span className="text-[11px] text-muted-foreground">模擬交易 · 待買、成交與資產變化</span>
+          <span className="text-xs text-muted-foreground">模擬交易 · 待買、成交與資產變化</span>
         </div>
 
         {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄、曲線往下移。 */}

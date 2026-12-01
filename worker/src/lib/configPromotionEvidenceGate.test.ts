@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { adminConfigWorkflowRoutes } from '../routes/adminConfigWorkflowRoutes'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
+import { withSwingExit } from './swingExitConfig.testSupport'
 import type { Bindings } from '../types'
 
 class FakeKV {
@@ -32,7 +33,7 @@ class FakeDB {
 void (async () => {
   const sandboxId = 'trading:config:sandbox:research_sweep:test'
   const kv = new FakeKV()
-  await kv.put('trading:config', JSON.stringify(DEFAULT_TRADING_CONFIG))
+  await kv.put('trading:config', JSON.stringify(withSwingExit(DEFAULT_TRADING_CONFIG)))
   const productionBefore = kv.store.get('trading:config')
   await kv.put(sandboxId, JSON.stringify({
     config: DEFAULT_TRADING_CONFIG,

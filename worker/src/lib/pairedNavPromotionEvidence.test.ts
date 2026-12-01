@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { verifyNavPromotionEvidence, hasVerifiedNavPromotion } from './pairedNavPromotionEvidence'
 import { buildExpectedReturnOwnerPromotionPlan } from './expectedReturnArtifactPromotion'
 import { commitExpectedReturnChampion } from './expectedReturnServingRegistry'
+import { withSwingExit } from './swingExitConfig.testSupport'
 
 const source = process.env.NAV_ORIGINAL_FIXTURE
 if (!source) {
@@ -197,7 +198,7 @@ test('original NAV to actual SQLite pointer transaction: rollback, retry, no dup
       const { adminConfigCoreRoutes } = await import('../routes/adminConfigCoreRoutes')
       const { DEFAULT_TRADING_CONFIG } = await import('./tradingConfig')
       const values: Record<string, any> = {
-        'trading:config': { ...structuredClone(DEFAULT_TRADING_CONFIG), ...fixtureConfig(owner).trading_config },
+        'trading:config': withSwingExit({ ...structuredClone(DEFAULT_TRADING_CONFIG), ...fixtureConfig(owner).trading_config }),
         'trading:risk_config': { ...fixtureConfig(owner).risk_config, maxSingleNamePct: .20 },
       }
       const kv = { async get(key: string, type: string) {
@@ -233,7 +234,7 @@ test('original NAV to actual SQLite pointer transaction: rollback, retry, no dup
       const { hydrateExpectedReturnConfigFromPointers } = await import('./expectedReturnServingRegistry')
       const { DEFAULT_TRADING_CONFIG } = await import('./tradingConfig')
       const read = async () => ({ tradingConfig: (await hydrateExpectedReturnConfigFromPointers(db,
-        { ...structuredClone(DEFAULT_TRADING_CONFIG), ...fixtureConfig(owner).trading_config })).config,
+        withSwingExit({ ...structuredClone(DEFAULT_TRADING_CONFIG), ...fixtureConfig(owner).trading_config }))).config,
         riskConfig: { ...fixtureConfig(owner).risk_config, maxSingleNamePct: .20 } })
       const observationInput = { ...input, currentConfigReader: read }
       assert.equal((await inspectExpectedReturnComparison(db, observationInput))?.state, 'baseline_changed')
@@ -331,7 +332,7 @@ test('original NAV to actual SQLite pointer transaction: rollback, retry, no dup
     await t.test(`${owner}: actual authenticated HTTP repairs projection even when today's gate is HOLD`, async () => {
       const { adminConfigCoreRoutes } = await import('../routes/adminConfigCoreRoutes')
       const { DEFAULT_TRADING_CONFIG } = await import('./tradingConfig')
-      const values = new Map<string, string>([['trading:config', JSON.stringify(DEFAULT_TRADING_CONFIG)]])
+      const values = new Map<string, string>([['trading:config', JSON.stringify(withSwingExit(DEFAULT_TRADING_CONFIG))]])
       let writeMode: 'fail' | 'drop' | 'normal' = 'fail'
       let afterWrite: (() => void) | null = null
       let putCount = 0

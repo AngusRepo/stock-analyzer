@@ -10,6 +10,7 @@ import { sendDiscordNotification } from './notify'
 import { buildPaperBuyIntentKey } from './paperOrderIntent'
 import { checkP5Losses } from './riskChecks/p5Losses'
 import { getTradingConfig, invalidateConfigCache } from './tradingConfig'
+import { SWING_EXIT_KV } from './swingExitConfig.testSupport'
 import { normalizePaperExecutionEvent } from './paperExecutionEvents'
 import { runIntradayCheck } from './paperEntryTasks'
 
@@ -80,7 +81,7 @@ test('P5 stop losses scale the injected account without halting other accounts',
 
 test('native trading config cache is bound to KV instance, not whichever request ran first', async () => {
   invalidateConfigCache()
-  const kv = (score: number) => ({ get: async () => ({ signal: { buySignalScore: score } }) }) as unknown as KVNamespace
+  const kv = (score: number) => ({ get: async () => ({ signal: { buySignalScore: score }, exit: SWING_EXIT_KV }) }) as unknown as KVNamespace
   const a = kv(.51), b = kv(.81)
   assert.equal((await getTradingConfig(a)).signal.buySignalScore, .51)
   assert.equal((await getTradingConfig(b)).signal.buySignalScore, .81)

@@ -159,6 +159,8 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       f.sqls.paper.exec('UPDATE paper_accounts SET cash=100000,initial_cash=100000 WHERE id=1')
       f.cfg.position.minPositionValue=1000
     }
+    // A non-default KV stop: the armed stop and the sizing stop distance both follow it.
+    if(scenario==='odd_lot_fee') f.cfg.exit={...f.cfg.exit,swingHardStopPct:-.05}
     // 8% of 990k is 79.2k: three whole lots at 20 and a 960-share remainder, not a whole-lot budget.
     if(scenario.startsWith('l4_lot_remainder'))f.sqls.paper.exec('UPDATE paper_accounts SET cash=990000,initial_cash=990000 WHERE id=1')
     // The day's buy limit is exactly the first order's cost: the remainder has no budget left at all.
@@ -450,7 +452,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1)
     const holding:any=f.sqls.paper.prepare('SELECT * FROM paper_positions').get()
     assert.equal(holding.tp1_price,null);assert.equal(holding.tp2_price,null)
-    assert.equal(holding.initial_stop,holding.entry_price*.92)
+    assert.equal(holding.initial_stop,holding.entry_price*(1+f.cfg.exit.swingHardStopPct!))
     const lifecycle=JSON.parse(holding.trade_lifecycle_json)
     assert.equal(lifecycle.swing.entryOrLow,ownerPriceCase?593:20)
     const buyNote=JSON.parse(String(f.sqls.paper.prepare("SELECT note FROM paper_orders WHERE side='buy'").get()?.note))
@@ -464,6 +466,9 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       assert.equal(contract.effective_tp2,holding.tp2_price)
       assert.equal(contract.exit_input_source,'swing_hard_stop_8')
     }
+    // The recorded sizing stop distance is the armed stop's (trading:config.exit.swingHardStopPct).
+    assert.equal(buyNote.stop_pct,-f.cfg.exit.swingHardStopPct!)
+    assert.equal(holding.initial_stop,holding.entry_price*(1-buyNote.stop_pct))
     assert.equal(buyNote.order_intent.strategyType,SWING_POLICY_VERSION)
     assert.equal(buyNote.order_intent.executionConstraints.swingAuthorization.policy,SWING_POLICY_VERSION)
     assert.equal(buyNote.order_intent.executionConstraints.minVolumeRatio,null)

@@ -1,4 +1,4 @@
-import { l4OperatingModeError, R33_ROSTER_ISOTONIC, validSingleBModel } from './paperStrategyMode'
+import { l4OperatingModeError, validSingleBModel } from './paperStrategyMode'
 import { swingExitConfigError } from './paperSwingPolicy'
 import { validateR2Learning } from './l4R2LearningConfig'
 import { validL4FeatureSchema, l4ReleaseEvidenceError } from './l4ReleaseEvidence'
@@ -185,7 +185,8 @@ export interface TradingConfig {
     // S12 structural exits are primary; the fixed paper SL/TP cascade remains
     // the safety fallback. Dynamic priority is comparison-only and inert.
     dynamicExitPriorityEnabled: boolean
-    // Swing −8% stop (NEW-H1d owner) and R33 holding limit; no default, required under R33.
+    // Swing stop (NEW-H1d owner) and holding limit; no default (a default would change the merged
+    // config digest and hide a missing KV value), required in every mode.
     swingHardStopPct?: number
     swingMaxHoldSessions?: number
   }
@@ -1707,6 +1708,11 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     try {evaluateBoundedLosses([],[],[],config.circuit.lossGuard)} catch {errors.push('circuit.lossGuard requires valid explicit session windows and loss categories')}
   }
   try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW}/lossStreak in (0,1]')}
+  // The swing exit (stop and holding limit) reads these in every operating mode. validateTradingConfig has no
+  // env, so it cannot see PAPER_INTRADAY_ENTRY_OWNER; Paper's deployed owner is the swing policy, so a config
+  // without them is never runnable and is rejected at write and load time instead of at the first exit.
+  if (swingExitConfigError(config.exit))
+    errors.push('exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner')
   if (config.l4Distribution!=null) {
     const policy=config.l4Distribution
     const c=policy.constraints
@@ -1727,8 +1733,6 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     }
     if (policy.operating_mode != null && !validSingleBModel(policy)) errors.push('single B mode requires its matching complete Paper artifact')
     if (l4OperatingModeError(policy)) errors.push('l4Distribution R33 feature schema and R33 operating_mode must appear together')
-    if (policy.operating_mode === R33_ROSTER_ISOTONIC && swingExitConfigError(config.exit))
-      errors.push('R33 operating_mode requires exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1)')
     if (policy.strategy_role != null && policy.operating_mode == null) errors.push('strategy_role requires an explicit operating_mode')
     const isolatedCandidate = privateResearch && policy.scope==='private_research'
     if ((!isolatedCandidate && policy.scope!=='paper') || a?.schema_version!=='l4-distribution-v1'

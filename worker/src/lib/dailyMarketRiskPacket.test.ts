@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { withPaperExecutionScope } from './paperExecutionScope'
+import { withSwingExit } from './swingExitConfig.testSupport'
 import { buildDailyMarketRiskPacket, riskPacketChecksum } from './dailyMarketRiskPacket'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 // 2026-10-07 canonical inputs and the trading:config / trading:risk_config readback of that day,
@@ -10,6 +11,9 @@ import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 const fixtures=new URL('../../test-fixtures/daily-market-risk/',import.meta.url)
 const raw=JSON.parse(fs.readFileSync(new URL('risk-canonical-inputs.json',fixtures),'utf8'))
 const policy=JSON.parse(fs.readFileSync(new URL('policy-source-readback.json',fixtures),'utf8'))
+// The 10/07 readback predates the KV swing exit fields (the ORL exit then kept -8%/20 in code);
+// the Worker now requires them in every mode.
+policy['trading:config']=withSwingExit(policy['trading:config'])
 raw.breadth[0].bull_alignment_pct=60
 raw.breadth[0].advance_ratio=.6
 const patchedState=JSON.parse(raw.hmm[0].state_json)

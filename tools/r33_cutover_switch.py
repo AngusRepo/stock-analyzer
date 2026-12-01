@@ -3,7 +3,8 @@
   prepare   read-only: KV, Worker-merged config, D1 pointers, GCS bundle; writes a local packet
   activate  dry-run unless --execute: run the next step (kv-config -> admission -> grant ->
             r33-row -> promotion); --step must name it, so a step never runs out of order
-  rollback  dry-run unless --execute: undo the last done step (promotion is manual, see below)
+  rollback  dry-run unless --execute: undo the last done step (promotion is manual, see below);
+            kv-config of a pre-R33 packet also needs --swing-hard-stop-pct/--swing-max-hold-sessions
 
 Every write re-reads the live value first and must find exactly what the previous step left;
 every write is read back. Each --execute needs Wei's go for that step. The promotion step is
@@ -375,13 +376,19 @@ def activate(args, *, undo):
     if undo and step == 'promotion':
         raise SystemExit('promotion rollback is the atomic publisher run for the prior ensemble under its own '
                          'admission (Wei go); this tool does not republish an older pointer.')
+    # A rollback writes the recorded `before`; a kv-config `before` without the swing exit fields
+    # (pre-R33 packets) needs them named on the command line (r33_switch.rollback_value).
+    restore_exit = _rollback_exit_rules(args) if undo else None
+    restored = r33_switch.rollback_value(packet, step, restore_exit) if undo else None
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'action': 'rollback' if undo else 'activate',
             'step': step, 'states': states, 'controller_source': release['source_sha'],
             'packet_controller_source': packet['controller_source_sha'], 'packet_checksum': packet['packet_checksum']}
     if step in packet['writes']:
         write = packet['writes'][step]
-        before, after = (write['after'], write['before']) if undo else (write['before'], write['after'])
+        before, after = (write['after'], restored) if undo else (write['before'], write['after'])
         plan['write'] = {'key': write['key'], 'from_checksum': digest(before), 'to_checksum': digest(after)}
+        if restore_exit is not None:
+            plan['write']['restored_exit_rules'] = restore_exit
     elif step == 'r33-row':
         plan['write'] = {'table': 'active8_ensemble_artifacts_v1', 'artifact_id': packet['ensemble_row']['artifact_id'],
                          'action': 'delete_candidate' if undo else 'insert_candidate'}
@@ -407,14 +414,19 @@ def activate(args, *, undo):
         if _kv_read(write['key']) != write['after']:
             raise RuntimeError('live_value_changed_before_rollback:' + write['key'])
         if step == 'kv-config':
-            receipt['snapshot_id'] = _snapshot_config(write['after'], write['before'],
+            receipt['snapshot_id'] = _snapshot_config(write['after'], restored,
                                                       'r33_cutover_rollback_' + packet['packet_checksum'][:16])
-        _kv_write(write['key'], write['before'])
+        _kv_write(write['key'], restored)
         if step == 'kv-config':
             from services.worker_config_client import load_active_trading_config
             prior = packet['approval']['prior_runtime_approval']['configuration']['trading_config']
-            if digest(load_active_trading_config()) != digest(prior):
+            if digest(load_active_trading_config()) != digest(r33_switch.rollback_merged_config(prior, restore_exit)):
                 raise RuntimeError('worker_merged_config_not_the_prior_config')
+            if restore_exit is not None:
+                # The prior grant names a config without these fields: Paper serving (exact config digest)
+                # stays closed until a new grant names the restored config.
+                receipt['followup'] = ('prior runtime grant does not name the restored exit rules; Paper serving '
+                                       'fails closed until a new grant for the restored config (Wei go)')
     else:
         _learning().execute("DELETE FROM active8_ensemble_artifacts_v1 WHERE artifact_id=? AND state='candidate' "
                             "AND production_effect=0", [packet['ensemble_row']['artifact_id']])
@@ -423,6 +435,15 @@ def activate(args, *, undo):
     receipt.update(status='written_readback_verified', completed_at=_now())
     _save(receipt_path, receipt)
     print(json.dumps({k: receipt[k] for k in ('status', 'action', 'step')}))
+
+
+def _rollback_exit_rules(args):
+    stop, age = getattr(args, 'swing_hard_stop_pct', None), getattr(args, 'swing_max_hold_sessions', None)
+    if stop is None and age is None:
+        return None
+    if stop is None or age is None:
+        raise SystemExit('rollback needs both --swing-hard-stop-pct and --swing-max-hold-sessions, or neither')
+    return {'swingHardStopPct': stop, 'swingMaxHoldSessions': age}
 
 
 def main():
@@ -440,7 +461,9 @@ def main():
     parser.add_argument('--source-reference')
     parser.add_argument('--business-date')
     parser.add_argument('--effective-signal-date')
-    # No defaults: these are trading:config.exit values whose owner is KV (NEW-H1d).
+    # No defaults: these are trading:config.exit values whose owner is KV (NEW-H1d). prepare: the
+    # cutover's values. rollback --step kv-config of a packet whose `before` lacks them (pre-R33):
+    # the values written back (-0.08 / 20 restores the pre-R33 ORL exit), shown in the dry-run.
     parser.add_argument('--swing-hard-stop-pct', type=float)
     parser.add_argument('--swing-max-hold-sessions', type=int)
     args = parser.parse_args()

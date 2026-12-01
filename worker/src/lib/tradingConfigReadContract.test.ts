@@ -5,6 +5,7 @@ import {
   invalidateConfigCache,
   setTradingConfig,
 } from './tradingConfig'
+import { SWING_EXIT_KV } from './swingExitConfig.testSupport'
 
 class FakeKV {
   store = new Map<string, string>()
@@ -51,10 +52,10 @@ async function run(): Promise<void> {
   {
     invalidateConfigCache()
     const kv = new FakeKV()
-    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.51 } }))
+    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.51 }, exit: SWING_EXIT_KV }))
     const cfg = await getTradingConfig(kv as unknown as KVNamespace)
     assert.equal(cfg.signal.buySignalScore, 0.51)
-    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.61 } }))
+    kv.store.set('trading:config', JSON.stringify({ signal: { buySignalScore: 0.61 }, exit: SWING_EXIT_KV }))
     assert.equal((await getTradingConfig(kv as unknown as KVNamespace)).signal.buySignalScore, 0.51)
     assert.equal((await getTradingConfig(kv as unknown as KVNamespace, { bypassCache: true })).signal.buySignalScore, 0.61)
     kv.failRead = true

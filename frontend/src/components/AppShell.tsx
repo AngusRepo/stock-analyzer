@@ -6,7 +6,6 @@ import {
   Bot,
   Boxes,
   ChevronRight,
-  FlaskConical,
   GitBranch,
   LayoutDashboard,
   ListTodo,
@@ -31,9 +30,8 @@ type NavItem = {
 const NAV_ITEMS: NavItem[] = [
   { label: '首頁', icon: LayoutDashboard, href: '/' },
   { label: '模擬交易室', icon: Bot, href: '/bot', adminOnly: true },
-  { label: '策略實驗室', icon: FlaskConical, href: '/strategy-lab', adminOnly: true },
   { label: 'OBS', icon: Activity, href: '/obs', adminOnly: true },
-  { label: '流程追蹤', icon: GitBranch, href: '/pipeline', adminOnly: true },
+  { label: '流程與策略', icon: GitBranch, href: '/pipeline', adminOnly: true },
   { label: '模型池', icon: Boxes, href: '/model-pool', adminOnly: true },
   { label: '待辦', icon: ListTodo, href: '/todo', adminOnly: true },
 ]

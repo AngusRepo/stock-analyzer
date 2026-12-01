@@ -4,33 +4,43 @@ import assert from 'node:assert/strict'
 
 // 2026-12-01 Wei 核准的策略實驗室 mock（audits/uiux-3pages-20261130/mock/src/strategy-lab.html）：
 // 兩個可見分頁、KPI 列、警示列、一張策略主表（正式在上、候選在下）＋右側明細。
+// 同日 Wei 核准合併（mock flow-strategy.html）：策略實驗室併入 /pipeline「流程與策略」③，
+// 策略邏輯搬到 components/strategy/StrategyLab.tsx；分頁、路由斷言改看 PipelinePage／App。
 // 健康分流牆、三欄工作區、名詞 chip、路由樣本外診斷卡、Legacy V7 三段、Preview weight 已依 mock 移除；
 // 下面守的是同一組性質（分流規則、正式 lineage fail-closed、id:version 對齊、寫入要確認）。
 
 const root = process.cwd()
 const appPath = path.join(root, 'src', 'App.tsx')
 const routeModulesPath = path.join(root, 'src', 'lib', 'routeModules.ts')
-const pagePath = path.join(root, 'src', 'pages', 'StrategyLearningPage.tsx')
+const pagePath = path.join(root, 'src', 'components', 'strategy', 'StrategyLab.tsx')
+const pipelinePath = path.join(root, 'src', 'pages', 'PipelinePage.tsx')
 const apiPath = path.join(root, 'src', 'lib', 'api.ts')
 
-assert(fs.existsSync(pagePath), 'Strategy Lab should have a dedicated Learning + Reward Ledger page')
+assert(fs.existsSync(pagePath), 'Strategy Lab should keep a dedicated Learning + Reward Ledger module')
+assert(!fs.existsSync(path.join(root, 'src', 'pages', 'StrategyLearningPage.tsx')), 'The standalone strategy page is merged into the flow page')
 
 const app = fs.readFileSync(appPath, 'utf8')
 const routeModules = fs.readFileSync(routeModulesPath, 'utf8')
 const page = fs.readFileSync(pagePath, 'utf8')
 const api = fs.readFileSync(apiPath, 'utf8')
+const pipeline = fs.readFileSync(pipelinePath, 'utf8')
 
-assert(routeModules.includes("strategyLab: () => import('@/pages/StrategyLearningPage')"), '/strategy-lab should load the focused learning page')
-assert(app.includes('const StrategyLabPage = lazy(loadStrategyLabPage)'), '/strategy-lab should remain lazy loaded')
-assert(page.includes('策略學習與報酬帳本'), 'Strategy Lab should expose the production learning and reward-ledger mission')
+// 路由：/strategy-lab 不再有自己的頁面，轉址到 /pipeline（仍只限管理者）；預載也指向流程頁。
+assert(!routeModules.includes('StrategyLearningPage') && !routeModules.includes('strategyLab:'), '/strategy-lab no longer has its own route module')
+assert(routeModules.includes("if (href === '/pipeline' || href === '/strategy-lab') return routeModules.pipeline"), 'Preloading /strategy-lab loads the merged flow page')
+const strategyRoute = app.slice(app.indexOf('<Route path="/strategy-lab">'), app.indexOf('</Route>', app.indexOf('<Route path="/strategy-lab">')))
+assert(strategyRoute.includes('<AdminOnly label="Strategy Lab">') && strategyRoute.includes('<Redirect to="/pipeline" replace />'), '/strategy-lab redirects to /pipeline behind AdminOnly')
+assert(!app.includes('StrategyLabPage'), 'No separate lazy strategy page remains')
+assert(pipeline.includes('<StrategyLabBoard lab={lab} hits={strategyHits} />') && pipeline.includes('const lab = useStrategyLab()'), 'The flow page renders the strategy board from the shared hook')
 
-// 分頁：可見的 tab，預設策略現況；研究驗證工作台整個移到第二個分頁（不是收合）。
-assert(page.includes('role="tablist"') && page.includes('role="tab"') && page.includes('aria-selected={tab === key}'), 'Page tabs must be visible, accessible tabs')
-assert(page.includes("useState<PageTab>('status')") && page.includes("['status', '策略現況']") && page.includes("['research', '研究驗證（參數搜尋・前視檢查）']"), 'Strategy status must be the default tab; research validation is the second tab')
-const researchPanel = page.slice(page.indexOf('id="strategy-lab-research"'), page.indexOf('id="strategy-lab-status"'))
+// 分頁（移到流程頁頁首）：可見的 tab，預設今日；研究驗證工作台整個移到第二個分頁（不是收合）。
+assert(pipeline.includes('role="tablist"') && pipeline.includes('role="tab"') && pipeline.includes('aria-selected={tab === key}'), 'Page tabs must be visible, accessible tabs')
+assert(pipeline.includes("useState<PageTab>('today')") && pipeline.includes("['today', '今日']") && pipeline.includes("['research', '研究驗證（參數搜尋・前視檢查）']"), 'Today must be the default tab; research validation is the second tab')
+const researchPanel = pipeline.slice(pipeline.indexOf('id="flow-panel-research"'), pipeline.indexOf('id="flow-panel-today"'))
 assert(researchPanel.includes("hidden={tab !== 'research'}") && researchPanel.includes('<ResearchValidationWorkbench />'), 'The research workbench must live only in the research tab')
-assert(page.split('<ResearchValidationWorkbench').length === 2, 'The research workbench must render exactly once')
-assert(!page.includes('<details'), 'No disclosure/collapse may hide strategy content')
+assert(pipeline.includes('id="flow-panel-today"') && pipeline.includes("hidden={tab !== 'today'}"), 'Today content is hidden (not unmounted, not collapsed) on the research tab')
+assert(pipeline.split('<ResearchValidationWorkbench').length === 2 && page.split('<ResearchValidationWorkbench').length === 1, 'The research workbench must render exactly once')
+assert(!page.includes('<details') && !pipeline.includes('<details'), 'No disclosure/collapse may hide strategy content')
 
 // KPI：不寫死策略數。
 assert(!page.includes('13 個正式策略'), 'The formal strategy count must come from data, not a hard-coded 13')
@@ -112,7 +122,7 @@ assert(page.includes('materializeDecisionLog') && page.includes('refreshStrategy
 console.log('strategyLabNewFlowContract: OK')
 
 // 2026-12-01 Wei：策略實驗室字級跟交易室同比例（根字級 17px），不得用固定 px 小字。
-for (const file of ['src/pages/StrategyLearningPage.tsx', 'src/components/StrategyNavEvidence.tsx', 'src/components/ResearchValidationWorkbench.tsx']) {
+for (const file of ['src/components/strategy/StrategyLab.tsx', 'src/pages/PipelinePage.tsx', 'src/components/pipeline/FunnelBars.tsx', 'src/components/StrategyNavEvidence.tsx', 'src/components/ResearchValidationWorkbench.tsx']) {
   const source = fs.readFileSync(path.join(root, file), 'utf8')
   assert(!/text-\[[\d.]+px\]/.test(source), `${file} font sizes scale with the root (rem), not fixed px`)
 }

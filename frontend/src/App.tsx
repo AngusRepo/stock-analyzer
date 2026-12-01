@@ -1,5 +1,5 @@
 import { lazy, Suspense, type ReactNode } from 'react'
-import { Route, Switch } from 'wouter'
+import { Redirect, Route, Switch } from 'wouter'
 import ErrorBoundary from './components/ErrorBoundary'
 import { useAuth } from './_core/hooks/useAuth'
 import { isPrimaryAdminUser } from './lib/adminAccess'
@@ -14,7 +14,6 @@ import {
   loadPipelinePage,
   loadSchedulerPage,
   loadStockReportPage,
-  loadStrategyLabPage,
   loadTodoBoardPage,
   loadUnauthorized,
 } from './lib/routeModules'
@@ -29,7 +28,6 @@ const SchedulerPage = lazy(loadSchedulerPage)
 const ModelPoolPage = lazy(loadModelPoolPage)
 const NotFound = lazy(loadNotFound)
 const DataQualityPage = lazy(loadDataQualityPage)
-const StrategyLabPage = lazy(loadStrategyLabPage)
 const ObservabilityPage = lazy(loadObservabilityPage)
 const TodoBoardPage = lazy(loadTodoBoardPage)
 
@@ -103,11 +101,10 @@ export default function App() {
           </AdminOnly>
         </Route>
 
+        {/* 2026-12-01：策略實驗室併入「流程與策略」（/pipeline ③）；舊連結轉址，仍只限管理者。 */}
         <Route path="/strategy-lab">
           <AdminOnly label="Strategy Lab">
-            <Suspense fallback={<PageLoader label="Strategy Lab" />}>
-              <StrategyLabPage />
-            </Suspense>
+            <Redirect to="/pipeline" replace />
           </AdminOnly>
         </Route>
 

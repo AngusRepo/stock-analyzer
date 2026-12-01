@@ -1430,7 +1430,7 @@ function AdaptiveMetaPanel({
           </Button>
         </>
       )}
-      <a href="/strategy-lab" className="inline-flex items-center gap-1 sv-num text-xs normal-case text-sky-200 hover:text-sky-100">
+      <a href="/pipeline" className="inline-flex items-center gap-1 sv-num text-xs normal-case text-sky-200 hover:text-sky-100">
         Review GA candidate <ExternalLink className="h-3 w-3" />
       </a>
     </>

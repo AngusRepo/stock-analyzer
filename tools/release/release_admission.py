@@ -110,6 +110,35 @@ def live_paper_authority(paper: dict, override: str | None = None) -> dict | Non
     raise RuntimeError('live_paper_authority_not_verified')
 
 
+# Cloud Run writes these per deploy; a revision built from an identical template still differs in them.
+REVISION_AUTO_ANNOTATIONS = {'run.googleapis.com/client-name', 'run.googleapis.com/client-version',
+                             'run.googleapis.com/operation-id', 'serving.knative.dev/creator',
+                             'serving.knative.dev/lastModifier'}
+
+
+def routed_template_revision(live: dict, service: dict, describe_revision) -> str:
+    """The one revision serving 100%, proven to run the service template. Normally it is the latest
+    ready revision; otherwise (a Retired rollback -rb leaves latestReady on the failed release
+    revision while the template was restored) its spec and annotations must equal the template's,
+    ignoring the container name Cloud Run defaults and its per-deploy annotations."""
+    if len(live['traffic']) != 1 or live['traffic'][0].get('percent') != 100:
+        raise RuntimeError('live_revision_not_single_verified_template')
+    routed = live['traffic'][0]['revisionName']
+    if routed == live['latest_ready_revision']:
+        return routed
+    template, revision = service['spec']['template'], describe_revision(routed)
+    spec = deepcopy(revision.get('spec', {}))
+    for want, got in zip(template['spec'].get('containers', []), spec.get('containers', [])):
+        if 'name' not in want:
+            got.pop('name', None)
+
+    def annotations(metadata):
+        return {k: v for k, v in (metadata or {}).get('annotations', {}).items() if k not in REVISION_AUTO_ANNOTATIONS}
+    if spec != template['spec'] or annotations(revision.get('metadata')) != annotations(template.get('metadata')):
+        raise RuntimeError('live_revision_not_single_verified_template')
+    return routed
+
+
 def runtime_baseline(source: Path, expected_live: str, *, live_authority_override: str | None = None) -> dict:
     """Authenticated read-only metadata; credentials never enter return values."""
     live = load_environment()
@@ -120,9 +149,8 @@ def runtime_baseline(source: Path, expected_live: str, *, live_authority_overrid
         raise RuntimeError('live_source_drift_reinspect_before_preparation')
     if source_env.get('STOCKVISION_SOURCE_TREE_SHA') != git(source, 'rev-parse', expected_live + '^{tree}'):
         raise RuntimeError('live_source_tree_does_not_match_git_object')
-    if len(live['traffic']) != 1 or live['traffic'][0].get('percent') != 100 \
-            or live['traffic'][0]['revisionName'] != live['latest_ready_revision']:
-        raise RuntimeError('live_revision_not_single_verified_template')
+    routed = routed_template_revision(live, service, lambda name: json.loads(gc(
+        'run', 'revisions', 'describe', name, '--region=asia-east1', '--format=json')))
     if '@sha256:' not in container['image']:
         raise RuntimeError('live_base_image_not_immutable')
     # followup #15: a transient non-200 /health retries twice; a 200 naming another source never does.
@@ -146,7 +174,7 @@ def runtime_baseline(source: Path, expected_live: str, *, live_authority_overrid
                       'spec_sha256': sha(json.dumps(job['spec'], sort_keys=True).encode())}
     return {'observed_at': datetime.now(timezone.utc).isoformat(), 'source_sha': expected_live,
             'source_tree': live['source_tree'], 'url': live['url'], 'traffic': live['traffic'],
-            'revision': live['latest_ready_revision'], 'image': container['image'], 'source': source_env,
+            'revision': routed, 'image': container['image'], 'source': source_env,
             'service_account': service['spec']['template']['spec'].get('serviceAccountName'),
             'service_spec_sha256': sha(json.dumps(service['spec'], sort_keys=True).encode()),
             'paper': paper['body'], 'paper_override': paper_override, 'jobs': jobs}

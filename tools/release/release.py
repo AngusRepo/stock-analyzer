@@ -452,7 +452,9 @@ def reconcile_attempt(out: Path, sha: str, *, publish: bool, gc=None) -> dict:
         raise RuntimeError('reconcile_live_state_unreadable:' + ','.join(row['component'] for row in live['read_errors']))
     basis = 'rollback_restored_every_component' if live['status'] == 'aligned' else None
     observed = {live['controller_sha'], *live['serving'].values(), *live['jobs'].values()}
-    if basis is None and len(observed) == 1 and None not in observed:
+    # One SHA everywhere does not cover a latest ready revision that does not serve (Retired -rb).
+    serving_coherent = not any(row['component'] == 'services/ml-controller/latest_ready' for row in live['mismatches'])
+    if basis is None and serving_coherent and len(observed) == 1 and None not in observed:
         (agreed,) = observed
         pointer = receipts.current(agreed)
         if pointer and pointer.get('status') == 'verified' and not pointer.get('seeded'):

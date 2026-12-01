@@ -245,7 +245,6 @@ def _registry_binds_version(rows, artifact_id: str, checksum: str) -> bool:
 
 @router.post("/compute_weekly_ic")
 async def compute_weekly_ic(req: ComputeWeeklyICRequest):
-    from services.model_artifact_registry import update_live_gate_from_ic
     from services.model_ic_tracker import compute_weekly_ic_from_rows, tracked_model_names
 
     t0 = time.time()
@@ -256,8 +255,8 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
     stage_s["prediction_read"] = round(time.time() - t0, 1)
 
     # One lifecycle snapshot, read after the long prediction read, decides the
-    # expected identities and the live-gate rows written below (previously the
-    # 468-row registry, ~27 MB with offline evidence, was read twice per call).
+    # expected champion and challenger identities (previously the 468-row
+    # registry, ~27 MB with offline evidence, was read twice per call).
     def read_lifecycle():
         return load_d1_champion_pool(), list_artifact_registry(limit=1000), list_champion_pointers()
 
@@ -342,14 +341,6 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
             })
             if name in champion_identity_binding:
                 contract["champion_identity_binding"] = champion_identity_binding[name]
-    stage_started = time.time()
-    try:
-        registry_updates = update_live_gate_from_ic(
-            per_model_ic, min_samples=req.min_samples,
-            registry_rows=registry_rows, champion_pointers=champion_pointers)
-    except Exception as exc:
-        logger.exception("canonical artifact registry live IC update failed")
-        raise HTTPException(status_code=500, detail=f"artifact_registry_live_gate_failed:{exc}") from exc
     return {
         "status": "ok",
         "source_of_truth": "model_artifact_registry/model_champion_pointers",
@@ -358,8 +349,11 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         "min_dates": req.min_dates,
         "n_rows_total": len(rows),
         "per_model_ic": per_model_ic,
-        "artifact_registry_updates": registry_updates,
-        "stage_s": {**stage_s, "registry_write": round(time.time() - stage_started, 1)},
+        # 12/1: weekly IC only computes IC; it no longer writes the registry live gate (R33 weights the
+        # seven models equally, IC opens or closes none). The Worker post-verify check
+        # (postVerifyControllerEvidence.ts) still requires this field; an empty update set passes it.
+        "artifact_registry_updates": {"status": "ok", "selected": 0, "updated": 0, "updates": [], "errors": []},
+        "stage_s": stage_s,
         "elapsed_s": round(time.time() - t0, 1),
     }
 

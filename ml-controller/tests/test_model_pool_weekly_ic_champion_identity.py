@@ -55,8 +55,6 @@ def _run(monkeypatch, registry_rows, snapshot=None, rows=None, pool_entry=None):
     monkeypatch.setattr(model_pool, "_load_registry_version_rows", version_rows)
     monkeypatch.setattr(model_pool, "list_artifact_registry", lambda limit=100: registry_rows if snapshot is None else snapshot)
     monkeypatch.setattr(model_pool, "list_champion_pointers", lambda model_name=None: [])
-    monkeypatch.setattr("services.model_artifact_registry.update_live_gate_from_ic",
-                        lambda per_model_ic, **_: {"status": "ok", "selected": 0, "updated": 0, "updates": [], "errors": []})
     request = model_pool.ComputeWeeklyICRequest(run_date="2026-11-26", min_samples=20, min_dates=5)
     info = asyncio.run(model_pool.compute_weekly_ic(request))["per_model_ic"][MODEL]
     assert looked_up == [(MODEL, VERSION)]

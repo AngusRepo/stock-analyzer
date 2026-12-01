@@ -804,22 +804,6 @@ def test_ic_by_version_champion_rows_attesting_a_non_serving_identity_are_reject
     assert old["root_cause"] == "artifact_identity_mismatch"
 
 
-def test_live_gate_decision_ignores_ic_by_version():
-    from services.model_artifact_registry import _live_gate_decision
-
-    rows = _two_day_rows("LightGBM", version="vOld")
-    per_model = compute_weekly_ic_from_rows(
-        rows, min_samples=4, min_dates=2, all_tracked=("LightGBM", "LightGBM::challenger"),
-        expected_artifact_versions={"LightGBM": "vNew"}, expected_artifact_identities={})
-    stripped = {name: {k: v for k, v in info.items() if k != "ic_by_version"} for name, info in per_model.items()}
-
-    assert per_model["LightGBM"]["ic_by_version"]["vOld"]["status"] == "computed"
-    with_track = _live_gate_decision(model_name="LightGBM", per_model_ic=per_model, min_samples=4)
-    without = _live_gate_decision(model_name="LightGBM", per_model_ic=stripped, min_samples=4)
-    assert with_track == without
-    assert with_track["metrics"]["production_ic"] is None
-
-
 def test_row_identity_required_holds_unattested_champion_rows_to_the_identity():
     rows = _two_day_rows("LightGBM")
     required = compute_weekly_ic_from_rows(

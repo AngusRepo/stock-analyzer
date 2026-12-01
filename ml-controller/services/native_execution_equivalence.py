@@ -9,8 +9,24 @@ from pathlib import Path
 from services.paired_nav_journal import digest
 
 
+# Certificate text -> its owner map. The file is re-read on every call; only the
+# parse/digest work is reused, and only for exactly the same text. An invalid
+# certificate is never cached, so it raises on every call as before.
+_owners_by_certificate = {}
+
+
 def policy_execution_owner(runtime_identity):
-    certificate = json.loads(Path(__file__).with_name('native_execution_equivalence.json').read_text(encoding='utf-8'))
+    text = Path(__file__).with_name('native_execution_equivalence.json').read_text(encoding='utf-8')
+    owners = _owners_by_certificate.get(text)
+    if owners is None:
+        owners = _certificate_owners(text)
+        _owners_by_certificate.clear()
+        _owners_by_certificate[text] = owners
+    return owners.get(runtime_identity, runtime_identity)
+
+
+def _certificate_owners(text):
+    certificate = json.loads(text)
     if (certificate.get('schema_version') != 'native-storage-equivalence-v1'
             or certificate.get('scope') != 'identical_execution_economics_and_evidence_bytes'
             or not isinstance(certificate.get('policy_components'), dict)
@@ -29,4 +45,4 @@ def policy_execution_owner(runtime_identity):
             if identity in owners and owners[identity] != policy:
                 raise ValueError('native_storage_equivalence_certificate_ambiguous')
             owners[identity] = policy
-    return owners.get(runtime_identity, runtime_identity)
+    return owners

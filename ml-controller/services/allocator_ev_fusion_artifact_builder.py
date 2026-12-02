@@ -2113,7 +2113,7 @@ def load_allocator_ev_fusion_oof_training_rows(
     limit: int = 12000,
     bucket: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Load one homogeneous OOF cohort with cross-fitted L4 and S12 labels."""
+    """Load one homogeneous OOF cohort with cross-fitted L4 labels (S12 replay columns are NULL)."""
 
     cohort_rows = query_fn(
         """
@@ -2247,35 +2247,9 @@ def load_allocator_ev_fusion_oof_training_rows(
             / (ph.entry_raw_open * ph.entry_adjustment_factor)) - 1.0 l4_executable_return_pct,
           NULL trade_pnl_pct,
           l4.prediction_json l4_prediction_json,
-          (
-            SELECT o.pnl_pct
-            FROM s12_replay_trade_outcomes o
-            WHERE o.symbol = fs.symbol
-              AND date(o.signal_date) = date(fs.snapshot_date)
-              AND o.source = 's12_multisession_structure_replay_v3'
-              AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-              AND o.sample_eligible = 1
-              AND o.pnl_pct IS NOT NULL
-            ORDER BY o.created_at DESC, o.id DESC LIMIT 1
-          ) s12_replay_pnl_pct,
-          (
-            SELECT json_extract(o.detail_json, '$.status')
-            FROM s12_replay_trade_outcomes o
-            WHERE o.symbol = fs.symbol
-              AND date(o.signal_date) = date(fs.snapshot_date)
-              AND o.source = 's12_multisession_structure_replay_v3'
-              AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-            ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC LIMIT 1
-          ) s12_replay_status,
-          (
-            SELECT json_extract(o.detail_json, '$.status_reason')
-            FROM s12_replay_trade_outcomes o
-            WHERE o.symbol = fs.symbol
-              AND date(o.signal_date) = date(fs.snapshot_date)
-              AND o.source = 's12_multisession_structure_replay_v3'
-              AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-            ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC LIMIT 1
-          ) s12_replay_archetype
+          NULL s12_replay_pnl_pct,
+          NULL s12_replay_status,
+          NULL s12_replay_archetype
         FROM allocator_ev_oof_snapshots fs
         JOIN active8_oof_cohorts cohort
           ON cohort.cohort_id = fs.cohort_id
@@ -2304,9 +2278,6 @@ def load_allocator_ev_fusion_oof_training_rows(
         LIMIT ?
         """,
         [
-            knowledge_cutoff_date,
-            knowledge_cutoff_date,
-            knowledge_cutoff_date,
             cohort_id,
             knowledge_cutoff_date,
             knowledge_cutoff_date,
@@ -2353,38 +2324,9 @@ def load_allocator_ev_fusion_training_rows(
                 ((ph.exit_raw_close * ph.exit_adjustment_factor)
                   / (ph.entry_raw_open * ph.entry_adjustment_factor)) - 1.0 AS l4_executable_return_pct,
                 p.trade_pnl_pct,
-                (
-                    SELECT o.pnl_pct
-                    FROM s12_replay_trade_outcomes o
-                    WHERE o.symbol = fs.symbol
-                      AND date(o.signal_date) = date(fs.snapshot_date)
-                      AND o.source = 's12_multisession_structure_replay_v3'
-                      AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                      AND o.sample_eligible = 1
-                      AND o.pnl_pct IS NOT NULL
-                    ORDER BY o.created_at DESC, o.id DESC
-                    LIMIT 1
-                ) AS s12_replay_pnl_pct,
-                (
-                    SELECT json_extract(o.detail_json, '$.status')
-                    FROM s12_replay_trade_outcomes o
-                    WHERE o.symbol = fs.symbol
-                      AND date(o.signal_date) = date(fs.snapshot_date)
-                      AND o.source = 's12_multisession_structure_replay_v3'
-                      AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                    ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC
-                    LIMIT 1
-                ) AS s12_replay_status,
-                (
-                    SELECT json_extract(o.detail_json, '$.status_reason')
-                    FROM s12_replay_trade_outcomes o
-                    WHERE o.symbol = fs.symbol
-                      AND date(o.signal_date) = date(fs.snapshot_date)
-                      AND o.source = 's12_multisession_structure_replay_v3'
-                      AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                    ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC
-                    LIMIT 1
-                ) AS s12_replay_archetype,
+                NULL AS s12_replay_pnl_pct,
+                NULL AS s12_replay_status,
+                NULL AS s12_replay_archetype,
                 fs.score,
                 fs.score_components,
                 fs.alpha_context,
@@ -2442,9 +2384,6 @@ def load_allocator_ev_fusion_training_rows(
             """,
             [
                 outcome_cutoff,
-                outcome_cutoff,
-                outcome_cutoff,
-                outcome_cutoff,
                 SNAPSHOT_BACKFILL_SOURCE,
                 SNAPSHOT_BACKFILL_AS_OF_GUARD,
                 end_date,
@@ -2492,38 +2431,9 @@ def load_allocator_ev_fusion_training_rows(
             ((ph.exit_raw_close * ph.exit_adjustment_factor)
               / (ph.entry_raw_open * ph.entry_adjustment_factor)) - 1.0 AS l4_executable_return_pct,
             p.trade_pnl_pct,
-            (
-                SELECT o.pnl_pct
-                FROM s12_replay_trade_outcomes o
-                WHERE o.symbol = s.symbol
-                  AND date(o.signal_date) = date(p.prediction_date)
-                  AND o.source = 's12_multisession_structure_replay_v3'
-                  AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                  AND o.sample_eligible = 1
-                  AND o.pnl_pct IS NOT NULL
-                ORDER BY o.created_at DESC, o.id DESC
-                LIMIT 1
-            ) AS s12_replay_pnl_pct,
-            (
-                SELECT json_extract(o.detail_json, '$.status')
-                FROM s12_replay_trade_outcomes o
-                WHERE o.symbol = s.symbol
-                  AND date(o.signal_date) = date(p.prediction_date)
-                  AND o.source = 's12_multisession_structure_replay_v3'
-                  AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC
-                LIMIT 1
-            ) AS s12_replay_status,
-            (
-                SELECT json_extract(o.detail_json, '$.status_reason')
-                FROM s12_replay_trade_outcomes o
-                WHERE o.symbol = s.symbol
-                  AND date(o.signal_date) = date(p.prediction_date)
-                  AND o.source = 's12_multisession_structure_replay_v3'
-                  AND date(json_extract(o.detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-                ORDER BY o.sample_eligible DESC, o.created_at DESC, o.id DESC
-                LIMIT 1
-            ) AS s12_replay_archetype,
+            NULL AS s12_replay_pnl_pct,
+            NULL AS s12_replay_status,
+            NULL AS s12_replay_archetype,
             dr.score,
             dr.score_components,
             dr.alpha_context,
@@ -2554,9 +2464,6 @@ def load_allocator_ev_fusion_training_rows(
         LIMIT ?
         """,
         [
-            outcome_cutoff,
-            outcome_cutoff,
-            outcome_cutoff,
             outcome_cutoff,
             end_date,
             end_date,

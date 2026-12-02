@@ -26,9 +26,12 @@ assert(
 )
 assert(
   replay.includes("source: 's12_multisession_structure_replay_v3'") &&
-    builder.includes("o.source = 's12_multisession_structure_replay_v3'") &&
     bootstrap.includes("r.source = 's12_multisession_structure_replay_v3'"),
-  'replay persistence, Fusion labels, and S12 bootstrap must share the V3 source owner',
+  'replay persistence and S12 bootstrap must share the V3 source owner',
+)
+assert(
+  !builder.includes('FROM s12_replay_trade_outcomes'),
+  'S12 is retired: Fusion training loaders must not read S12 replay outcomes',
 )
 assert(
   runtimeBars.includes('loadS12HistoricalReplayLifecycleBars') &&

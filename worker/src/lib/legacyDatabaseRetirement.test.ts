@@ -197,9 +197,11 @@ test('runtime control-plane readers all go through the verified accessor', () =>
 
 test('the retired Fusion replay backfill skips instead of failing once legacy is unbound', () => {
   const source = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')
-  const body = source.slice(source.indexOf('async function enqueueS12ReplayBackfillTask'))
-  assert.match(body, /const legacySource = optionalLegacyDatabase\(env\)\s*if \(!legacySource\) return 'skipped retired_fusion_maturity_backfill_legacy_source_retired'/)
-  assert.doesNotMatch(body.slice(0, body.indexOf('for (const signalDate')), /requireLegacyDatabase/)
+  const body = source.slice(source.indexOf('async function closeAllocatorEvLifecycleTask'), source.indexOf('async function logChainSummary'))
+  // S12 replay was removed on 2026-12-02: the lifecycle close never reads the legacy source.
+  assert.match(body, /const reason = retired \? FUSION_REPLAY_RETIRED_REASON : 'retired_fusion_maturity_backfill_s12_replay_removed'/)
+  assert.doesNotMatch(body, /if \(!retired\) return/)
+  assert.doesNotMatch(body, /requireLegacyDatabase|optionalLegacyDatabase/)
 })
 
 test('migration-era tools retire once the control plane is on Ops or the binding is gone', () => {

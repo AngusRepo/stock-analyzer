@@ -64,22 +64,6 @@ export async function handleGcpDomainCron(deps: GcpCronDeps): Promise<boolean> {
     return true
   }
 
-  if (cron === '45 22 * * 6') {
-    runWithLog('s12-smcvwap-calibration', async () => {
-      const runDate = twToday()
-      const runId = 's12-smcvwap-calibration-' + runDate + '-' + Date.now()
-      await env.UPDATE_QUEUE.send({
-        type: 'scheduled_admin_task',
-        scheduledTask: 's12-smcvwap-calibration',
-        cursor: 0,
-        triggerTime: runDate,
-        runId,
-      })
-      return 'triggered s12-smcvwap-calibration run_date=' + runDate + ' run_id=' + runId + ' callback expected'
-    })
-    return true
-  }
-
   if (cron === '0 */6 * * *') {
     runWithLog('optuna-queue', async () => runOptunaQueueProcessor(env))
     return true

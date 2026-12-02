@@ -21,7 +21,7 @@ assert(researchProducer.includes('selection_reference_snapshots_v1'), 'research 
 assert(researchProducer.includes("options.source ?? 's12_research_structure_snapshot'"), 'research snapshot producer must use a research-only source')
 assert(researchProducer.includes("'s12_research_structure_reconstruction'"), 'historical reconstruction must preserve a distinct research source')
 assert(researchProducer.includes('S12_RESEARCH_SNAPSHOT_LIMIT'), 'research snapshot producer must expose a bounded research limit')
-assert(updateOrchestrator.includes("await import('./s12ResearchStructureSnapshots')"), 'research recovery and historical replay must load the research-only producer')
+assert(!updateOrchestrator.includes("await import('./s12ResearchStructureSnapshots')"), 'retired research recovery and replay (2026-12-02) no longer run the research producer from the queue')
 assert(!updateOrchestrator.includes("await import('./s12CandidateStructureSnapshots')"), 'production chain must not retain the candidate snapshot module')
 assert(!updateOrchestrator.includes('runS12CandidateStructureSnapshots(env, triggerTime)'), 'production chain must not run candidate S12 snapshots before recommendation')
 

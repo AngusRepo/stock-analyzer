@@ -15,8 +15,10 @@ def test_chain_no_lookahead_audit_passes_only_when_every_check_is_zero():
     assert result["decision"] == "PASS"
     assert len(result["checks"]) == len(CHECKS)
     assert {row["name"] for row in result["checks"]} >= {
-        "active8_oof", "l4_oof", "allocator_oof", "fundamental_pit", "s12_outcome_known"
+        "active8_oof", "l4_oof", "allocator_oof", "fundamental_pit"
     }
+    assert "s12_outcome_known" not in {row["name"] for row in result["checks"]}
+    assert not any("s12_replay_trade_outcomes" in sql for sql, _, _ in seen)
     assert all(timeout == 120.0 for _, _, timeout in seen)
 
 

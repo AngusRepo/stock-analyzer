@@ -1,7 +1,5 @@
-import { loadS12ReplayRewardDates } from './s12ReplayRewardHistory'
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { mergeArchivedS12Evidence, type S12ArchiveEnv } from './retentionS12StructureReader'
 import navReviewPolicy from '../../../ml-controller/services/paired_nav_review_policy.json'
 import { buildStrategyReadinessWeights, strategyWeightEvidenceReady,
   STRATEGY_WEIGHT_MIN_SAMPLES, STRATEGY_WEIGHT_MIN_MATURE_DATES } from './strategyWeightReadiness'
@@ -38,7 +36,6 @@ import { writeEvidenceArtifact } from './artifactLifecycle'
 import { sha256Text } from './datasetSnapshots'
 import type { HistoricalScreenerArtifactEvidence } from './historicalScreenerArtifactEvidence'
 import { CANONICAL_SELECTION_LABEL_SCHEMA_VERSION, CANONICAL_SELECTION_ROUNDTRIP_COST_BPS, withReferenceOverloadRetry } from './canonicalSelectionLabels'
-import { S12_REPLAY_ENGINE_SIGNATURE } from './s12ReplayContract'
 import { STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION, STRATEGY_REPLACEMENT_POLICY_V7 } from './strategyMarginalEdgeV4'
 import {
   classifyStrategyEvaluability,
@@ -395,8 +392,8 @@ export interface StrategyLearningSummary {
   specs: Array<StrategySpec & {
     learning: {
       evidence_available: boolean
-      reward_owner: 'selection_edge_v4' | 's12_execution_replay_v3_net'
-      reward_unit: 'return_fraction' | 'r_multiple'
+      reward_owner: 'selection_edge_v4'
+      reward_unit: 'return_fraction'
       reward_cost_basis: 'net_after_roundtrip_cost'
       decisions: number
       evaluable_decisions: number
@@ -1450,7 +1447,6 @@ export async function listStrategyLearningCandidates(
   date: string,
   limit = STRATEGY_LEARNING_DEFAULT_CANDIDATE_LIMIT,
   afterSymbol = '',
-  archiveEnv?: S12ArchiveEnv,
 ): Promise<StrategyCandidateInput[]> {
   const safeLimit = Math.max(1, Math.min(Math.floor(limit), 2000))
   const safeAfterSymbol = cleanToken(afterSymbol)
@@ -1532,7 +1528,6 @@ export async function listStrategyLearningCandidates(
     }
   })
   await hydrateStrategyCandidateDailyFeatures(db, date, candidates)
-  await hydrateS12StrategyEvidence(db, date, candidates, archiveEnv)
   return candidates
 }
 
@@ -1565,7 +1560,6 @@ export async function listStrategyLearningCandidatesAcrossDomains(
   canonicalProducerRunId: string,
   limit = STRATEGY_LEARNING_DEFAULT_CANDIDATE_LIMIT,
   afterSymbol = '',
-  archiveEnv?: S12ArchiveEnv,
 ): Promise<StrategyCandidateInput[]> {
   const safeLimit = Math.max(1, Math.min(Math.floor(limit), 2000))
   const safeAfterSymbol = cleanToken(afterSymbol)
@@ -1649,7 +1643,6 @@ export async function listStrategyLearningCandidatesAcrossDomains(
     } satisfies StrategyCandidateInput
   })
   await hydrateStrategyCandidateDailyFeatures(marketDb, date, candidates, recommendationDb)
-  await hydrateS12StrategyEvidence(referenceDb, date, candidates, archiveEnv)
   return candidates
 }
 
@@ -1681,80 +1674,6 @@ async function listCanonicalStrategyReferencePage(
     score_v2: row.score_components ?? null,
     raw_signals: null,
   }))
-}
-interface StrategyS12EvidenceRow {
-  symbol: string
-  source: string
-  state: string
-  ready: number | string
-  invalidated: number | string
-}
-
-export async function hydrateS12StrategyEvidence(
-  db: D1Database,
-  date: string,
-  candidates: StrategyCandidateInput[],
-  archiveEnv?: S12ArchiveEnv,
-): Promise<{ available: number; unavailable: number; missing: number }> {
-  if (!candidates.length) return { available: 0, unavailable: 0, missing: 0 }
-  const sourceDb = archiveEnv ? databaseForDataDomain(archiveEnv, 'learning') : db
-  const bySymbol = new Map<string, StrategyS12EvidenceRow>()
-  const symbols = [...new Set(candidates.map((candidate) => cleanToken(candidate.symbol)).filter(Boolean))]
-  for (let offset = 0; offset < symbols.length; offset += 80) {
-    const chunk = symbols.slice(offset, offset + 80)
-    const placeholders = chunk.map(() => '?').join(',')
-    const page = await sourceDb.prepare(`
-      SELECT symbol, source, state, ready, invalidated, updated_at, id
-        FROM (
-          SELECT symbol, source, state, ready, invalidated, updated_at, id,
-                 ROW_NUMBER() OVER (
-                   PARTITION BY symbol
-                   ORDER BY CASE source
-                     WHEN 's12_candidate_snapshot' THEN 1
-                     WHEN 's12_candidate_snapshot_reconstruction' THEN 2
-                     ELSE 3
-                   END, updated_at DESC, id DESC
-                 ) AS row_rank
-            FROM s12_structure_snapshots
-           WHERE trade_date=?
-             AND symbol IN (${placeholders})
-             AND source IN ('s12_candidate_snapshot', 's12_candidate_snapshot_reconstruction')
-        )
-       WHERE row_rank=1
-    `).bind(date, ...chunk).all<StrategyS12EvidenceRow>()
-    for (const row of page.results ?? []) bySymbol.set(cleanToken(row.symbol), row)
-  }
-  if (archiveEnv) {
-    // One archive pass for the entire request, not one download per 80-stock hot page.
-    const rows = await mergeArchivedS12Evidence(archiveEnv, sourceDb, date, symbols, [...bySymbol.values()])
-    for (const row of rows) bySymbol.set(cleanToken(row.symbol), row as StrategyS12EvidenceRow)
-  }
-  let available = 0
-  let unavailable = 0
-  let missing = 0
-  for (const candidate of candidates) {
-    const row = bySymbol.get(cleanToken(candidate.symbol))
-    const raw = ensureRawSignalObjects(candidate)
-    if (!row) {
-      missing += 1
-      continue
-    }
-    if (cleanToken(row.state) === 'data_unavailable') {
-      raw.source = [cleanToken(raw.source), `s12:${row.source}:data_unavailable`].filter(Boolean).join('|')
-      unavailable += 1
-      continue
-    }
-    const ready = Number(row.ready) === 1
-    const invalidated = Number(row.invalidated) === 1
-    raw.technicalIndicators!.stockTechS12StructureAvailable = 1
-    raw.technicalIndicators!.stockTechS12Ready = ready ? 1 : 0
-    raw.technicalIndicators!.stockTechS12Invalidated = invalidated ? 1 : 0
-    raw.technicalIndicators!.stockTechS12Signal = ready && !invalidated ? 1 : 0
-    raw.technicalIndicators!.stockTechS12Score = ready && !invalidated ? 1 : 0
-    raw.source = [cleanToken(raw.source), `s12:${row.source}:${cleanToken(row.state)}`].filter(Boolean).join('|')
-    available += 1
-  }
-  return { available, unavailable, missing }
 }
 export async function hydrateStrategyCandidateDailyFeatures(
   db: D1Database,
@@ -2071,7 +1990,7 @@ export async function materializeStrategyDecisionLog(
         Math.max(1, Math.min(options.limit ?? STRATEGY_LEARNING_DEFAULT_CANDIDATE_LIMIT, 2000)),
         '',
       )
-    : await listStrategyLearningCandidates(options.candidateDb ?? db, options.date, options.limit, '', options.artifactEnv)
+    : await listStrategyLearningCandidates(options.candidateDb ?? db, options.date, options.limit, '')
   const rows = options.candidateReferenceDb && options.canonicalProducerRunId
     ? await loadCanonicalStrategyDecisionRows(
         options.candidateReferenceDb,
@@ -2818,7 +2737,7 @@ export async function materializeStrategyDecisionLogChunk(
         options.candidateReferenceDb, options.date, options.canonicalProducerRunId,
         limit + 1, afterSymbol,
       )
-    : await listStrategyLearningCandidates(options.candidateDb ?? db, options.date, limit + 1, afterSymbol, options.artifactEnv)
+    : await listStrategyLearningCandidates(options.candidateDb ?? db, options.date, limit + 1, afterSymbol)
   const hasMore = candidatePage.length > limit
   const candidates = candidatePage.slice(0, limit)
   const nextCursorSymbol = cleanToken(candidates[candidates.length - 1]?.symbol) || afterSymbol
@@ -3326,9 +3245,6 @@ export function evaluateStrategyPromotionGate(summary: StrategyLearningSummary):
     const lifecycleStatus = canonicalStrategyLifecycleStatus(spec.status)
     const evidence = gateEvidenceFromSpec(spec)
     const missing: string[] = []
-    if (spec.learning.reward_owner === 's12_execution_replay_v3_net') {
-      missing.push('production_owned_by_s12_calibration_not_selection_replacement')
-    }
     if (evidence.decisions < PROMOTION_MIN_DECISIONS) missing.push(`decisions_lt_${PROMOTION_MIN_DECISIONS}`)
     if (evidence.samples < PROMOTION_MIN_SAMPLES) missing.push(`samples_lt_${PROMOTION_MIN_SAMPLES}`)
     if (evidence.mature_dates < PROMOTION_MIN_MATURE_DATES) {
@@ -3583,59 +3499,6 @@ export async function refreshStrategyAdaptivePolicyState(
 }
 
 
-
-interface S12ExecutionLearningMetrics {
-  lifetimeSamples: number
-  lifetimeHits: number
-  lifetimeRewardSum: number
-  lifetimeMdd: number | null
-  rollingSamples: number
-  rollingHits: number
-  rollingRewardSum: number
-  rollingMdd: number | null
-  rollingRewardDates: number
-  rollingDateReturnMean: number | null
-  rollingDateReturnLcb90: number | null
-  rollingSeries: StrategyRollingDailyPoint[]
-  latestRewardDate: string | null
-}
-
-async function loadS12ExecutionLearningMetrics(
-  db: D1Database,
-  asOfDate: string,
-  windowStart: string | null,
-): Promise<S12ExecutionLearningMetrics> {
-  const rows = await loadS12ReplayRewardDates(db, asOfDate)
-  const normalized = rows.map((row) => ({
-    date: cleanToken(row.date),
-    outcomeKnownDate: cleanToken(row.outcome_known_date) || null,
-    samples: Number(row.samples ?? 0),
-    hits: Number(row.hits ?? 0),
-    rewardSum: Number(row.reward_sum ?? 0),
-    dateReturn: Number(row.date_return ?? 0),
-  })).filter((row) => row.date && row.samples > 0 && Number.isFinite(row.dateReturn))
-  const rolling = windowStart ? normalized.filter((row) => row.date >= windowStart) : normalized
-  const lifetimeReturns = normalized.map((row) => row.dateReturn)
-  const rollingReturns = rolling.map((row) => row.dateReturn)
-  const rollingStats = summarizeDateClusteredReturns(rollingReturns)
-  return {
-    lifetimeSamples: normalized.reduce((sum, row) => sum + row.samples, 0),
-    lifetimeHits: normalized.reduce((sum, row) => sum + row.hits, 0),
-    lifetimeRewardSum: normalized.reduce((sum, row) => sum + row.rewardSum, 0),
-    lifetimeMdd: maxDrawdownFromDateReturns(lifetimeReturns),
-    rollingSamples: rolling.reduce((sum, row) => sum + row.samples, 0),
-    rollingHits: rolling.reduce((sum, row) => sum + row.hits, 0),
-    rollingRewardSum: rolling.reduce((sum, row) => sum + row.rewardSum, 0),
-    rollingMdd: maxDrawdownFromDateReturns(rollingReturns),
-    rollingRewardDates: rolling.length,
-    rollingDateReturnMean: rollingStats.mean,
-    rollingDateReturnLcb90: rollingStats.lcb90,
-    rollingSeries: buildStrategyRollingDailySeries(rolling.map((row) => ({
-      date: row.date, date_return: row.dateReturn, samples: row.samples, hits: row.hits,
-    }))),
-    latestRewardDate: normalized.map((row) => row.outcomeKnownDate).filter((value): value is string => Boolean(value)).at(-1) ?? null,
-  }
-}
 
 interface StrategyReplacementCandidatePrefilterPersistenceRow {
   strategy_id: string
@@ -4222,10 +4085,7 @@ export async function buildStrategyLearningSummary(
          ORDER BY date, strategy_id, strategy_version
       `).bind(windowStart, date).all<StrategyLearningDailyStatsRow>()).results ?? []
     : []
-  const [s12ExecutionMetrics, replacementGate] = await Promise.all([
-    loadS12ExecutionLearningMetrics(db, date, windowStart),
-    loadStrategyReplacementGateSummary(db, date, candidateStrategyApplicability),
-  ])
+  const replacementGate = await loadStrategyReplacementGateSummary(db, date, candidateStrategyApplicability)
   const dailyBySpec = new Map<string, StrategyLearningDailyStatsRow[]>()
   for (const row of dailyRows) {
     const key = row.strategy_id + '|' + row.strategy_version
@@ -4246,15 +4106,14 @@ export async function buildStrategyLearningSummary(
       const lifetimeEvaluable = Number(head?.lifetime_evaluable_decisions ?? 0)
       const lifetimeUnavailable = Number(head?.lifetime_unavailable_decisions ?? 0)
       const lifetimeMatched = Number(head?.lifetime_matched ?? 0)
-      const usesS12ExecutionReward = spec.id === 'stock_tech_s12_multitimeframe_smc_reclaim_v2'
-      const lifetimeSamples = usesS12ExecutionReward ? s12ExecutionMetrics.lifetimeSamples : Number(head?.lifetime_reward_samples ?? 0)
-      const lifetimeHits = usesS12ExecutionReward ? s12ExecutionMetrics.lifetimeHits : Number(head?.lifetime_reward_hits ?? 0)
-      const lifetimeRewardSum = usesS12ExecutionReward ? s12ExecutionMetrics.lifetimeRewardSum : Number(head?.lifetime_reward_sum ?? 0)
+      const lifetimeSamples = Number(head?.lifetime_reward_samples ?? 0)
+      const lifetimeHits = Number(head?.lifetime_reward_hits ?? 0)
+      const lifetimeRewardSum = Number(head?.lifetime_reward_sum ?? 0)
       const firstEvidence = firstEvidenceBySpec.get(key)
       const firstDecisionDate = firstEvidence?.first_decision_date ?? null
       const firstMatchedDate = firstEvidence?.first_matched_date ?? null
-      const latestRewardDate = usesS12ExecutionReward ? s12ExecutionMetrics.latestRewardDate : (head?.latest_reward_date ?? null)
-      const hasMatureRewardJoinGap = !usesS12ExecutionReward && hasUnjoinedMatureSelectionMatches(
+      const latestRewardDate = head?.latest_reward_date ?? null
+      const hasMatureRewardJoinGap = hasUnjoinedMatureSelectionMatches(
         decisionRows,
         latestRewardDate,
         matureLabelMaxDate,
@@ -4292,15 +4151,15 @@ export async function buildStrategyLearningSummary(
         .map((row) => finiteNumber(row.date_portfolio_return))
         .filter((value): value is number => value != null)
       const selectionDateReturnStats = summarizeDateClusteredReturns(selectionDateReturns)
-      const rollingSamples = usesS12ExecutionReward ? s12ExecutionMetrics.rollingSamples : selectionRollingSamples
-      const rollingHits = usesS12ExecutionReward ? s12ExecutionMetrics.rollingHits : selectionRollingHits
-      const rollingRewardSum = usesS12ExecutionReward ? s12ExecutionMetrics.rollingRewardSum : selectionRollingRewardSum
+      const rollingSamples = selectionRollingSamples
+      const rollingHits = selectionRollingHits
+      const rollingRewardSum = selectionRollingRewardSum
       return {
         ...spec,
         learning: {
           evidence_available: true,
-          reward_owner: usesS12ExecutionReward ? 's12_execution_replay_v3_net' : 'selection_edge_v4',
-          reward_unit: usesS12ExecutionReward ? 'r_multiple' : 'return_fraction',
+          reward_owner: 'selection_edge_v4',
+          reward_unit: 'return_fraction',
           reward_cost_basis: 'net_after_roundtrip_cost',
           decisions: lifetimeDecisions,
           evaluable_decisions: lifetimeEvaluable,
@@ -4322,19 +4181,17 @@ export async function buildStrategyLearningSummary(
           samples: lifetimeSamples,
           hit_rate: lifetimeSamples > 0 ? round6(lifetimeHits / lifetimeSamples) : null,
           avg_return_pct: lifetimeSamples > 0 ? round6(lifetimeRewardSum / lifetimeSamples) : null,
-          max_drawdown_pct: usesS12ExecutionReward ? s12ExecutionMetrics.lifetimeMdd : (lifetimeMddBySpec.get(key) ?? null),
+          max_drawdown_pct: lifetimeMddBySpec.get(key) ?? null,
           rolling_samples: rollingSamples,
           rolling_hit_rate: rollingSamples > 0 ? round6(rollingHits / rollingSamples) : null,
           rolling_avg_return_pct: rollingSamples > 0 ? round6(rollingRewardSum / rollingSamples) : null,
-          rolling_max_drawdown_pct: usesS12ExecutionReward ? s12ExecutionMetrics.rollingMdd : maxDrawdownFromDateReturns(selectionDateReturns),
-          rolling_reward_dates: usesS12ExecutionReward ? s12ExecutionMetrics.rollingRewardDates : rewardRows.length,
-          rolling_date_return_mean: usesS12ExecutionReward ? s12ExecutionMetrics.rollingDateReturnMean : selectionDateReturnStats.mean,
-          rolling_date_return_lcb90: usesS12ExecutionReward ? s12ExecutionMetrics.rollingDateReturnLcb90 : selectionDateReturnStats.lcb90,
-          rolling_daily_series: usesS12ExecutionReward
-            ? s12ExecutionMetrics.rollingSeries
-            : buildStrategyRollingDailySeries(rewardRows.map((row) => ({
-              date: row.date, date_return: row.date_portfolio_return, samples: row.reward_samples, hits: row.reward_hits,
-            }))),
+          rolling_max_drawdown_pct: maxDrawdownFromDateReturns(selectionDateReturns),
+          rolling_reward_dates: rewardRows.length,
+          rolling_date_return_mean: selectionDateReturnStats.mean,
+          rolling_date_return_lcb90: selectionDateReturnStats.lcb90,
+          rolling_daily_series: buildStrategyRollingDailySeries(rewardRows.map((row) => ({
+            date: row.date, date_return: row.date_portfolio_return, samples: row.reward_samples, hits: row.reward_hits,
+          }))),
           latest_decision_date: head?.latest_decision_date ?? null,
           latest_reward_date: latestRewardDate,
           first_decision_date: firstDecisionDate,

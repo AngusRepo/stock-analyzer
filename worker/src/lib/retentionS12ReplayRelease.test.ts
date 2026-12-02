@@ -7,7 +7,6 @@ import { REPLAY_COMPACT_DOMAIN, REPLAY_COMPACT_SCHEMA } from './retentionS12Repl
 import { archivedS12ReplayChunks } from './retentionS12ReplayReader'
 import { readReleasedReplayPage, type ReplayReadCheckpoint } from './retentionS12ReplayPages'
 import { loadS12ReplayRewardDates, S12_REWARD_HOT_SQL } from './s12ReplayRewardHistory'
-import { persistS12ReplayOutcome } from './s12ReplayTradeOutcome'
 import { S12_REPLAY_ENGINE_SIGNATURE as ENGINE } from './s12ReplayContract'
 import { sha256Text } from './datasetSnapshots'
 import { CANONICAL_SELECTION_ROUNDTRIP_COST_BPS as COST } from './canonicalSelectionLabels'
@@ -127,37 +126,6 @@ test('legacy release without derived state and a changed fee basis fail rather t
       await assert.rejects(loadS12ReplayRewardDates(f.db,'2026-09-26'),/history_incomplete_or_cost_mismatch/)
     }finally{f.sql.close()}
   }
-})
-
-function producerOutcome() {
-  return {schema_version:'s12-replay-trade-outcome-v3',symbol:'2330',signal_date:'2026-06-01',trade_date:'2026-06-02',market:'LISTED',
-    status:'executed',observation_kind:'executed',sample_eligible:true,source:'s12_multisession_structure_replay_v3',
-    assessment_state:'reaction_ready',status_reason:'executed_reaction_ready',setup_id:'setup1',entry_ms:1000,exit_ms:2000,
-    entry_price:100,stop_price:98,target1_price:102,target2_price:104,target3_price:106,exit_price:104,pnl_pct:.04,
-    trade_pnl_r:2,mfe_pct:.05,mae_pct:-.01,bars_to_exit:2,exit_reason:'tp2',conservative_intrabar_order:'stop_before_target',
-    replay_diagnostics:{replay_engine_signature:ENGINE,entry_policy_signature:'reaction_ready',exit_calibration_signature:'uncalibrated',
-      replay_cohort_signature:ENGINE+'|entry=reaction_ready|calibration=uncalibrated',outcome_known_date:'2026-06-10'}} as any
-}
-
-test('producer retry after release acknowledges identical evidence; changed content requires explicit revision and lease stays enforced',async()=>{
-  const f=replayReleaseFixture()
-  try {
-    const outcome=producerOutcome()
-    f.sql.exec("INSERT INTO allocator_ev_daily_lifecycle VALUES('2026-06-01','replay_complete','2026-09-25','owner')")
-    let before=f.calls
-    assert.equal(await persistS12ReplayOutcome(f.db,outcome,{expectedLifecycleRunId:'owner'}),true)
-    assert.equal(f.calls-before,2,'original insert + retry cleanup only')
-    const sealed=await f.seal('raw',f.rows());await sealed.release()
-    before=f.calls
-    assert.equal(await persistS12ReplayOutcome(f.db,outcome,{expectedLifecycleRunId:'owner'}),true)
-    assert.equal(f.calls-before,2,'trigger rejection + one cold acknowledgement, no reinsert/cleanup')
-    assert.equal(f.count('s12_replay_trade_outcomes'),0)
-    assert.equal(await persistS12ReplayOutcome(f.db,outcome,{expectedLifecycleRunId:'other'}),false)
-    await assert.rejects(persistS12ReplayOutcome(f.db,{...outcome,pnl_pct:.05}),/archived_revision_requires_rebuild/)
-    assert.equal(f.count('s12_replay_cold_identities_v1'),1)
-    assert.equal(f.count('s12_replay_cold_rewards_v1'),1)
-    assert.equal(await persistS12ReplayOutcome(f.db,{...outcome,symbol:'9999'}),true,'same day other identity remains writable')
-  }finally{f.sql.close()}
 })
 
 test('database guards both natural keys, explicit id reuse and update, retaining NULL uniqueness semantics',async()=>{

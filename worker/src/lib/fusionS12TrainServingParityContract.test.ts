@@ -4,36 +4,26 @@ function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
 }
 
-const replay = fs.readFileSync('src/lib/s12ReplayTradeOutcome.ts', 'utf8')
 const runtimeBars = fs.readFileSync('src/lib/s12RuntimeBars.ts', 'utf8')
-const bootstrap = fs.readFileSync('../ml-controller/services/s12_trade_ev_bootstrap.py', 'utf8')
 const materializer = fs.readFileSync('../ml-controller/services/allocator_ev_fusion.py', 'utf8')
 const builder = fs.readFileSync('../ml-controller/services/allocator_ev_fusion_artifact_builder.py', 'utf8')
 const postMarketChain = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')
 
 assert(
-  replay.includes("assessment.state === 'reaction_ready'") &&
-    replay.includes('isEquityMutationReplayEntry(assessment)'),
-  'replay must preserve full reaction and reduced-risk equity-mutation execution archetypes',
-)
-assert(
-  bootstrap.includes('{"reaction_ready", "limited_takeover_ready"}'),
-  'S12 direct EV serving must accept the same canonical long-entry states as replay',
-)
-assert(
   !materializer.includes('execution_model_applied = bool(execution_coefs) and s12_value is not None'),
   'direct S12 EV availability must not disable the learned two-part execution model',
 )
 assert(
-  replay.includes("source: 's12_multisession_structure_replay_v3'") &&
-    builder.includes("o.source = 's12_multisession_structure_replay_v3'") &&
-    bootstrap.includes("r.source = 's12_multisession_structure_replay_v3'"),
-  'replay persistence, Fusion labels, and S12 bootstrap must share the V3 source owner',
+  !builder.includes('FROM s12_replay_trade_outcomes'),
+  'S12 is retired: Fusion training loaders must not read S12 replay outcomes',
 )
 assert(
-  runtimeBars.includes('loadS12HistoricalReplayLifecycleBars') &&
-    replay.includes("exit_horizon_contract: 'up_to_five_stock_specific_sessions_after_entry'"),
-  'next-session entry replay must continue through the five-session canonical exit horizon',
+  !fs.existsSync('src/lib/s12ReplayTradeOutcome.ts'),
+  'S12 is retired: the Worker S12 replay producer is removed (2026-12-02)',
+)
+assert(
+  runtimeBars.includes('loadS12HistoricalReplayLifecycleBars'),
+  'the shared runtime-bars owner keeps the five-session lifecycle bar loader until the native re-pin removes it',
 )
 assert(
   builder.includes('failed_gates = [') &&

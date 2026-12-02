@@ -431,6 +431,8 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
       </>}
       dataDate={dataDate}
       bars={bars}
+      market={liveQuotes?.market ?? null}
+      nowMs={displayNow}
       empty={pendingEmptyState(pendingState, pendingMeta, view, closed, tradingDay)}
     />
   )

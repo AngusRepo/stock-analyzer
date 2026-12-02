@@ -486,3 +486,51 @@ export function detailDuplicates(row: SimRow): Set<DetailDuplicateField> {
   }
   return out
 }
+
+// ─── 大盤三格（加權／櫃買／台指期）────────────────────────────────────────────
+export type MarketTickerKey = 'taiex' | 'otc' | 'txf'
+export interface DisplayMarketTicker { price: number; change: number | null; change_pct: number | null; as_of: string; code?: string | null }
+export type DisplayMarket = Partial<Record<MarketTickerKey, DisplayMarketTicker | null>>
+export interface MarketTickerCell {
+  key: MarketTickerKey
+  label: string
+  price: number | null
+  change: number | null
+  changePct: number | null
+  /** 價格小數位：指數 2 位、台指期 0 位。 */
+  digits: number
+  ageSec: number | null
+  stale: boolean
+  title: string
+}
+
+const MARKET_TICKERS: { key: MarketTickerKey; label: string; name: string; digits: number }[] = [
+  { key: 'taiex', label: '加權', name: '加權指數', digits: 2 },
+  { key: 'otc', label: '櫃買', name: '櫃買指數', digits: 2 },
+  { key: 'txf', label: '台指期', name: '台指期近月', digits: 0 },
+]
+
+/**
+ * 交易室 KPI 列的大盤三格。只做顯示：沒資料（盤外、proxy 尚未訂到、帳號沒有期貨行情權限）回「—」並在 title 說明；
+ * 超過 STALE_QUOTE_SEC（90 秒）標舊。
+ */
+export function buildMarketTickers(market: DisplayMarket | null | undefined, nowMs: number): MarketTickerCell[] {
+  return MARKET_TICKERS.map(({ key, label, name, digits }) => {
+    const item = market?.[key]
+    const price = item && Number.isFinite(item.price) && item.price > 0 ? item.price : null
+    const asOf = item ? Date.parse(item.as_of) : NaN
+    if (price == null || !Number.isFinite(asOf)) {
+      const why = key === 'txf' ? '盤外、行情尚未訂閱，或帳號沒有期貨行情權限' : '盤外或行情尚未訂閱'
+      return { key, label, price: null, change: null, changePct: null, digits, ageSec: null, stale: false, title: `${name}：目前沒有即時值（${why}）` }
+    }
+    const ageSec = Math.max(0, (nowMs - asOf) / 1000)
+    const stale = ageSec > STALE_QUOTE_SEC
+    const change = item?.change != null && Number.isFinite(item.change) ? item.change : null
+    const changePct = item?.change_pct != null && Number.isFinite(item.change_pct) ? item.change_pct : null
+    const code = item?.code ? ` ${item.code}` : ''
+    return {
+      key, label, price, change, changePct, digits, ageSec, stale,
+      title: `${name}${code}：最新一筆 ${formatQuoteAge(ageSec)} 前${stale ? `，超過 ${STALE_QUOTE_SEC} 秒標「舊」` : ''}；僅顯示，不參與下單`,
+    }
+  })
+}

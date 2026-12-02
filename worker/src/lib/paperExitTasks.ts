@@ -41,61 +41,14 @@ import { checkL4RotationGate } from './l4RotationGate'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
 import { computePaperTotalValue, getUnsettledSettlementSummary } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
-import {
-  aggregateCompletedS12Bars,
-  applyS12TakeoverContinuity,
-  assessS12IntradayStructureFromBaseBars,
-  buildS12LongPositionStopPlan,
-  resolveS12PositionDecision,
-  s12TimingPolicyFromEnv,
-  type S12IntradayAssessment,
-  type S12UnifiedDecision,
-} from './s12IntradayStructure'
-import { loadCanonicalIntradayMinuteBars, loadS12IntradayBaseBars } from './s12RuntimeBars'
-import { assessOr15VwapHolding } from './or15VwapHolding'
-import {
-  applyS12TwCalibrationArtifact,
-  listApprovedS12TwCalibrationArtifacts,
-  resolveS12TwCalibrationArtifact,
-  s12TwEntryCohortFromState,
-} from './s12TwEquityCalibration'
-import {
-  loadPromotedS12ProfitContinuationPolicy,
-  resolveS12ProfitContinuationPolicy,
-} from './s12ProfitContinuationPolicy'
-import { persistS12StructureSnapshot } from './s12StructureSnapshots'
+import { loadCanonicalIntradayMinuteBars } from './s12RuntimeBars'
 import {
   getCurrentRegime as getCurrentSltpRegime,
   getTradingConfig,
   resolveSltpForRegime,
   type TradingConfig,
 } from './tradingConfig'
-import {
-  extractTwEquityExitFusionAnchorsFromOrderNote,
-  isTwEquityExitFusionEligible,
-  migrateCanonicalLifecycleExitFusionV2,
-  resolveTwEquityExitFusionV2,
-} from './twEquityExitFusion'
-
-const S12_HOLDING_DEFENSE_EVENT_MIN_INTERVAL_MS = 10 * 60_000
-const S12_M15_MS = 15 * 60_000
-
-type S12HoldingDefenseEventAction =
-  | 'observe'
-  | 'tighten_stop'
-  | 'take_profit_or_tighten_stop'
-  | 'trim_or_take_profit'
-  | 'take_profit'
-  | 'full_exit'
-  | 'quote_unavailable'
-
-function enabledFlag(value: unknown, fallback = false): boolean {
-  const normalized = String(value ?? '').trim().toLowerCase()
-  if (!normalized) return fallback
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true
-  return fallback
-}
+import { assessOr15VwapHolding } from './or15VwapHolding'
 
 function finiteNumber(value: unknown): number | null {
   const n = Number(value)
@@ -121,104 +74,16 @@ function parseJsonObject(value: unknown): Record<string, any> | null {
   }
 }
 
-function lifecycleS12EntryState(pos: { trade_lifecycle_json?: unknown }): string | null {
-  return String(parseJsonObject(pos.trade_lifecycle_json)?.entry?.s12?.state ?? '').trim() || null
-}
-
-function lifecycleS12ExitPlanFromPosition(pos: { trade_lifecycle_json?: unknown }): Record<string, any> | null {
-  const lifecycle = parseJsonObject(pos.trade_lifecycle_json)
-  if (lifecycle?.version !== 'canonical_trade_lifecycle_v1') return null
-  const plan = lifecycle.entry?.s12?.exitPlan
-  return plan && typeof plan === 'object' && !Array.isArray(plan) ? plan as Record<string, any> : null
-}
-
-function lifecycleS12StopFromPosition(pos: { trade_lifecycle_json?: unknown }): {
-  price: number
-  source: string | null
-  method: string | null
-} | null {
-  if (readSwingState(pos.trade_lifecycle_json) || !isTwEquityExitFusionEligible(pos.trade_lifecycle_json)) return null
-  const lifecycle = parseJsonObject(pos.trade_lifecycle_json)
-  if (lifecycle?.version !== 'canonical_trade_lifecycle_v1') return null
-  const s12 = lifecycle.entry?.s12
-  const plan = s12?.exitPlan
+function resolveEffectivePositionStop(pos: Record<string, any>, minimumStop?: number | null): number | null {
   const candidates = [
-    plan?.trailingInitial,
-    s12?.structureStop,
-    lifecycle.entry?.stopLoss,
-  ]
-  const price = candidates.map(positiveNumber).find((value): value is number => value != null)
-  if (price == null) return null
-  return {
-    price,
-    source: String(plan?.trailingSource ?? 'canonical_trade_lifecycle').trim() || 'canonical_trade_lifecycle',
-    method: String(plan?.trailingMethod ?? 'lifecycle_s12_structural_stop').trim() || 'lifecycle_s12_structural_stop',
-  }
-}
-
-function lifecycleFusionTargetsFromPosition(pos: {
-  trade_lifecycle_json?: unknown
-  entry_order_note?: unknown
-}, exitCalibration: import('./s12TwEquityCalibration').S12TwExitCalibration | null = null) {
-  return resolveTwEquityExitFusionV2(
-    pos.trade_lifecycle_json,
-    extractTwEquityExitFusionAnchorsFromOrderNote(pos.entry_order_note),
-    exitCalibration,
-  )
-}
-
-function withLifecycleS12ExitInputs<T extends Record<string, any>>(pos: T): T {
-  const plan = lifecycleS12ExitPlanFromPosition(pos)
-  const fusionTargets = lifecycleFusionTargetsFromPosition(pos)
-  const lifecycleStop = lifecycleS12StopFromPosition(pos)
-  const existingStop = positiveNumber(pos.s12_position_stop_price)
-  const stopPrice = existingStop ?? lifecycleStop?.price ?? null
-  return {
-    ...pos,
-    s12_position_stop_price: stopPrice,
-    s12_position_stop_source: pos.s12_position_stop_source ?? lifecycleStop?.source ?? null,
-    s12_position_stop_method: pos.s12_position_stop_method ?? lifecycleStop?.method ?? null,
-    tp1_price: pos.tp1_price ?? positiveNumber(plan?.tp1),
-    tp2_price: pos.tp2_price ?? positiveNumber(plan?.mainExit),
-    tp3_price: pos.tp3_price ?? positiveNumber(plan?.tp3),
-    tp4_price: pos.tp4_price ?? positiveNumber(plan?.tp4),
-    s12_tp1_source: pos.s12_tp1_source ?? plan?.tp1Source ?? null,
-    s12_pressure_tp1: pos.s12_pressure_tp1 ?? fusionTargets.nearPressureTp1,
-    s12_pressure_tp1_source: pos.s12_pressure_tp1_source ?? fusionTargets.nearPressureTp1Source,
-    fusion_runner_tp1: pos.fusion_runner_tp1 ?? fusionTargets.runnerTp1,
-    fusion_runner_tp1_source: pos.fusion_runner_tp1_source ?? fusionTargets.runnerTp1Source,
-    s12_main_exit_source: pos.s12_main_exit_source ?? plan?.mainExitSource ?? null,
-    planned_take_profit: pos.planned_take_profit ?? plan?.plannedTakeProfit ?? null,
-  }
-}
-
-function resolveEffectiveS12PositionStop(pos: Record<string, any>, minimumStop?: number | null): number | null {
-  const enriched = withLifecycleS12ExitInputs(pos)
-  const candidates = [
-    positiveNumber(enriched.s12_position_stop_price),
-    positiveNumber(enriched.trailing_stop),
+    positiveNumber(pos.trailing_stop),
     positiveNumber(minimumStop),
   ].filter((value): value is number => value != null)
   return candidates.length > 0 ? Math.max(...candidates) : null
 }
 
-function s12TrailingSourceFromReason(reason: string): { source: string; method: string } {
-  if (reason.includes('bearish_defense')) {
-    return { source: 's12_bearish_defense', method: 's12_bearish_defense_tighten_stop' }
-  }
-  if (reason.includes('tp1')) {
-    return { source: 's12_tp1_profit_lock', method: 's12_tp1_move_stop_to_structure_or_entry' }
-  }
-  if (reason.includes('position_structural_stop')) {
-    return { source: 's12_position_structural_stop', method: 's12_structure_trailing_stop_v1' }
-  }
-  return { source: 's12_holding_defense', method: 's12_structure_trailing_stop_v1' }
-}
-
-export function updateLifecycleS12TrailingStop(
+export function updateLifecycleTrailingStop(
   raw: unknown,
-  nextTrailingStop: number | null,
-  reason: string,
   cfg: Parameters<typeof swingExitRules>[0],
 ): string | null {
   const swing = readSwingState(raw)
@@ -228,43 +93,7 @@ export function updateLifecycleS12TrailingStop(
     try { rules = swingExitRules(cfg) } catch { return typeof raw === 'string' ? raw : JSON.stringify(raw) }
     return writeSwingState(raw, swing, rules)
   }
-  const stop = positiveNumber(nextTrailingStop)
-  if (stop == null) return typeof raw === 'string' ? raw : null
-  const lifecycle = parseJsonObject(raw)
-  if (lifecycle?.version !== 'canonical_trade_lifecycle_v1') return typeof raw === 'string' ? raw : null
-
-  const next = JSON.parse(JSON.stringify(lifecycle)) as Record<string, any>
-  const { source, method } = s12TrailingSourceFromReason(reason)
-  next.owners = {
-    ...(next.owners ?? {}),
-    exit: 'tw_equity_exit_fusion_v2',
-    fallbackExit: 'paper_sltp_atr_trailing_v1',
-  }
-  next.entry = next.entry && typeof next.entry === 'object' ? next.entry : {}
-  next.entry.s12 = next.entry.s12 && typeof next.entry.s12 === 'object' ? next.entry.s12 : {}
-  next.entry.s12.exitPlan = next.entry.s12.exitPlan && typeof next.entry.s12.exitPlan === 'object' ? next.entry.s12.exitPlan : {}
-  next.entry.s12.structureStop = Math.max(positiveNumber(next.entry.s12.structureStop) ?? 0, stop)
-  next.entry.s12.exitPlan.trailingInitial = stop
-  next.entry.s12.exitPlan.trailingSource = next.entry.s12.exitPlan.trailingSource ?? source
-  next.entry.s12.exitPlan.trailingMethod = next.entry.s12.exitPlan.trailingMethod ?? method
-  next.exit = next.exit && typeof next.exit === 'object' ? next.exit : {}
-  next.exit.trailingStop = stop
-  next.exit.fallbackOwner = 'paper_sltp_atr_trailing_v1'
-  return JSON.stringify(next)
-}
-
-export function resolveS12HoldingDefenseEventAction(reason: string | null | undefined): S12HoldingDefenseEventAction {
-  const text = String(reason ?? '')
-  if (text.includes('take_profit_or_tighten_stop') || text.includes('TAKE_PROFIT_OR_TIGHTEN_STOP')) return 'take_profit_or_tighten_stop'
-  if (text.includes('trim_or_take_profit') || text.includes('TRIM_OR_TAKE_PROFIT')) return 'trim_or_take_profit'
-  if (text.includes('quote_unavailable')) return 'quote_unavailable'
-  if (text.includes('full_exit') || text.includes('reverse_bos')) return 'full_exit'
-  if (text.includes('profit_protect')) return 'take_profit'
-  if (text.includes('take_profit') || text.includes('tp1') || text.includes('tp2')) return 'take_profit'
-  if (text.includes('structural_stop')) return 'tighten_stop'
-  if (text.includes('TIGHTEN_STOP')) return 'tighten_stop'
-  if (text.includes('tighten_stop')) return 'tighten_stop'
-  return 'observe'
+  return typeof raw === 'string' ? raw : null
 }
 
 function parseTimeMs(value: unknown): number | null {
@@ -312,12 +141,7 @@ async function persistExitPositionUpdate(
   const nextTrailingStop = decision.newTrailingStop ?? pos.trailing_stop
   const nextHighest = decision.newHighest ?? pos.highest_since_entry
   const nextTp2 = decision.newTp2Price ?? pos.tp2_price
-  const nextLifecycleJson = decision.tradeLifecycleJson ?? updateLifecycleS12TrailingStop(
-    pos.trade_lifecycle_json,
-    positiveNumber(nextTrailingStop),
-    decision.reason,
-    cfg,
-  )
+  const nextLifecycleJson = decision.tradeLifecycleJson ?? updateLifecycleTrailingStop(pos.trade_lifecycle_json, cfg)
   const changed =
     nextTrailingStop !== pos.trailing_stop ||
     nextHighest !== pos.highest_since_entry ||
@@ -775,434 +599,6 @@ async function fetchFreshPositionExitBooks(
   }
 }
 
-export function resolveS12HoldingDefenseUpdate(params: {
-  pos: {
-    shares?: number | null
-    original_shares?: number | null
-    avg_cost: number
-    entry_price: number | null
-    initial_stop: number | null
-    trailing_stop: number | null
-    highest_since_entry: number | null
-    tp1_price?: number | null
-    tp2_price?: number | null
-    tp1_hit: number
-    s12_position_stop_price?: number | null
-    s12_position_stop_source?: string | null
-    s12_position_stop_method?: string | null
-    s12_tp1_source?: string | null
-    s12_pressure_tp1?: number | null
-    s12_pressure_tp1_source?: string | null
-    fusion_runner_tp1?: number | null
-    fusion_runner_tp1_source?: string | null
-    tp1_source?: string | null
-    s12_main_exit_source?: string | null
-    position_opened_today?: boolean | null
-    trade_lifecycle_json?: unknown
-  }
-  currentPrice: number
-  atr14: number
-  assessment: S12IntradayAssessment | null
-  executableBookAvailable?: boolean
-  tp1SellRatio?: number | null
-}): ExitDecision | null {
-  const pos = withLifecycleS12ExitInputs(params.pos)
-  const s12Decision = resolveS12PositionDecision({
-    assessment: params.assessment,
-    currentPrice: params.currentPrice,
-    executableBookAvailable: params.executableBookAvailable ?? true,
-    atr14: params.atr14,
-    tp1SellRatio: params.tp1SellRatio,
-    pos,
-  })
-  return s12PositionDecisionToExitDecision(s12Decision, pos, params.currentPrice)
-}
-
-function s12PositionDecisionToExitDecision(
-  decision: S12UnifiedDecision,
-  pos: { shares?: number | null; highest_since_entry?: number | null },
-  currentPrice: number,
-): ExitDecision | null {
-  const shares = Math.floor(positiveNumber(pos.shares) ?? 0)
-  const highest = Math.max(positiveNumber(pos.highest_since_entry) ?? currentPrice, currentPrice)
-  if (decision.action === 'TAKE_PROFIT') {
-    const sellShares = Math.min(shares, Math.floor(positiveNumber(decision.sellShares) ?? shares))
-    if (sellShares > 0 && sellShares < shares) {
-      return {
-        action: 'partial_sell',
-        reason: `S12 ${decision.reason} @ ${currentPrice.toFixed(2)}`,
-        exitIntentKind: 'take_profit',
-        sellShares,
-        moveStopToEntry: true,
-        newHighest: highest,
-      }
-    }
-    if (shares > 0) {
-      return {
-        action: 'full_sell',
-        reason: `S12 ${decision.reason} @ ${currentPrice.toFixed(2)}`,
-        exitIntentKind: 'take_profit',
-        newTrailingStop: decision.targetPrice ?? undefined,
-        newHighest: highest,
-      }
-    }
-  }
-  if (decision.action === 'EXIT_ON_REVERSE_BOS') {
-    return {
-      action: 'full_sell',
-      reason: `S12 ${decision.reason} @ ${currentPrice.toFixed(2)}`,
-      exitIntentKind: 'risk_stop',
-      newHighest: highest,
-    }
-  }
-  if (decision.action === 'TIGHTEN_STOP' && decision.stopPrice != null) {
-    return {
-      action: 'hold',
-      reason: `S12 ${decision.reason} @ ${Number(decision.stopPrice).toFixed(2)}`,
-      newTrailingStop: Number(decision.stopPrice),
-      newHighest: highest,
-    }
-  }
-  if (decision.action === 'SET_STRUCTURAL_STOP' && decision.stopPrice != null) {
-    return {
-      action: 'hold',
-      reason: `S12 ${decision.reason} @ ${Number(decision.stopPrice).toFixed(2)}`,
-      newTrailingStop: Number(decision.stopPrice),
-      newHighest: highest,
-    }
-  }
-  return null
-}
-
-function mergeHoldExitUpdates(base: ExitDecision, overlay: ExitDecision | null): ExitDecision {
-  if (!overlay) return base
-  return {
-    ...base,
-    reason: base.reason === 'no trigger' ? overlay.reason : `${base.reason}; ${overlay.reason}`,
-    newTrailingStop: Math.max(
-      positiveNumber(base.newTrailingStop) ?? Number.NEGATIVE_INFINITY,
-      positiveNumber(overlay.newTrailingStop) ?? Number.NEGATIVE_INFINITY,
-      0,
-    ) || undefined,
-    newHighest: Math.max(
-      positiveNumber(base.newHighest) ?? Number.NEGATIVE_INFINITY,
-      positiveNumber(overlay.newHighest) ?? Number.NEGATIVE_INFINITY,
-      0,
-    ) || undefined,
-    newTp2Price: base.newTp2Price,
-  }
-}
-
-function resolveS12PrimaryExitDecision(s12Decision: ExitDecision | null, fallbackDecision: ExitDecision): ExitDecision {
-  if (s12Decision?.action && s12Decision.action !== 'hold') return s12Decision
-  if (s12Decision?.action === 'hold' && String(s12Decision.reason ?? '').includes('s12_position_structural_stop')) return s12Decision
-  if (fallbackDecision.action !== 'hold') return fallbackDecision
-  return mergeHoldExitUpdates(fallbackDecision, s12Decision)
-}
-
-export function shouldRecordS12HoldingDefenseEvent(params: {
-  latest: { status?: unknown; reason?: unknown; detail_json?: unknown; created_at?: unknown } | null
-  nextStatus: string
-  nextReason: string
-  nextActive: boolean
-  nextTrailingAfter: number | null
-  nowMs: number
-  minIntervalMs?: number
-}): boolean {
-  const latest = params.latest
-  if (!latest) return true
-
-  const createdAtMs = parseTimeMs(latest.created_at)
-  if (createdAtMs == null) return true
-  if (params.nowMs - createdAtMs >= (params.minIntervalMs ?? S12_HOLDING_DEFENSE_EVENT_MIN_INTERVAL_MS)) return true
-
-  let latestDetail: any = null
-  try {
-    latestDetail = latest.detail_json ? JSON.parse(String(latest.detail_json)) : null
-  } catch {
-    latestDetail = null
-  }
-
-  const latestActive = Boolean(latestDetail?.holding_defense?.active)
-  const latestTrailingAfter = positiveNumber(latestDetail?.holding_defense?.trailing_stop_after)
-  if (String(latest.status ?? '') !== params.nextStatus) return true
-  if (String(latest.reason ?? '') !== params.nextReason) return true
-  if (latestActive !== params.nextActive) return true
-  if (
-    params.nextActive &&
-    params.nextTrailingAfter != null &&
-    (latestTrailingAfter == null || Math.abs(latestTrailingAfter - params.nextTrailingAfter) >= 0.01)
-  ) return true
-
-  return false
-}
-
-async function evaluateS12HoldingDefense(
-  env: Bindings,
-  tradeDate: string,
-  pos: any,
-  quote: IntradayOHLC,
-  atr14: number,
-  cfg: TradingConfig,
-  executionBooks: { boardLot?: IntradayOHLC | null; oddLot?: IntradayOHLC | null } = {},
-): Promise<ExitDecision | null> {
-  if (!enabledFlag((env as any).S12_INTRADAY_HOLDING_DEFENSE_ENABLED, true)) return null
-  if (readSwingState(pos.trade_lifecycle_json) || !isTwEquityExitFusionEligible(pos.trade_lifecycle_json)) return null
-  try {
-    const [latestEvent, stockRow, calibrationArtifacts] = await Promise.all([
-      paperDomainDatabase(env).prepare(`
-        SELECT status, reason, detail_json, created_at
-          FROM paper_execution_events
-         WHERE account_id = ?
-           AND symbol = ?
-           AND trade_date = ?
-           AND event_type = 's12_intraday_structure'
-           AND source = 's12_holding_defense'
-         ORDER BY id DESC
-         LIMIT 1
-      `).bind(paperAccountId(), pos.symbol, tradeDate).first<any>(),
-      databaseForDataDomain(env, 'core').prepare('SELECT market FROM stocks WHERE symbol = ? LIMIT 1').bind(pos.symbol).first<{ market?: string | null }>(),
-      listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(env, 'learning')).catch(() => []),
-    ])
-    const calibration = resolveS12TwCalibrationArtifact(calibrationArtifacts, {
-      entryCohort: s12TwEntryCohortFromState(lifecycleS12EntryState(pos)),
-      marketSegment: stockRow?.market ?? 'UNKNOWN',
-      asOfDate: tradeDate,
-    })
-    const policy = applyS12TwCalibrationArtifact(s12TimingPolicyFromEnv(env as any), calibration)
-    const s12Base = await loadS12IntradayBaseBars(
-      env,
-      pos.symbol,
-      tradeDate,
-      quote.last,
-      Number(quote.totalVolume ?? 0),
-    )
-    const completed15m = aggregateCompletedS12Bars(s12Base.bars, S12_M15_MS, paperExecutionNow())
-    const entryPrice = positiveNumber(pos.entry_price) ?? positiveNumber(pos.avg_cost) ?? 0
-    const previousTrailingStop = positiveNumber(pos.trailing_stop)
-    const lifecycleStop = lifecycleS12StopFromPosition(pos)
-    const lifecycleExitPlan = lifecycleS12ExitPlanFromPosition(pos)
-    const lifecycleFusionTargets = lifecycleFusionTargetsFromPosition(pos, calibration?.exit ?? null)
-    const currentPositionTp1 = positiveNumber(pos.tp1_price)
-    const legacyPressureTarget = lifecycleFusionTargets.nearPressureTp1
-    const shouldMigrateLegacyTarget =
-      lifecycleFusionTargets.runnerTp1 != null &&
-      (
-        lifecycleFusionTargets.recoveredAnchorCount > 0 ||
-        currentPositionTp1 == null ||
-        Math.abs(lifecycleFusionTargets.runnerTp1 - currentPositionTp1) >= 0.01 ||
-        (
-          currentPositionTp1 != null &&
-          legacyPressureTarget != null &&
-          Math.abs(currentPositionTp1 - legacyPressureTarget) < 0.01
-        )
-      )
-    if (shouldMigrateLegacyTarget) {
-      const migratedLifecycle = migrateCanonicalLifecycleExitFusionV2(pos.trade_lifecycle_json, lifecycleFusionTargets)
-      await paperDomainDatabase(env).prepare(`
-        UPDATE paper_positions
-           SET tp1_price=?,
-               tp2_price=COALESCE(?, tp2_price),
-               trade_lifecycle_json=COALESCE(?, trade_lifecycle_json),
-               updated_at=datetime('now')
-         WHERE account_id=? AND symbol=?
-      `).bind(
-        lifecycleFusionTargets.runnerTp1,
-        lifecycleFusionTargets.runnerTp2,
-        migratedLifecycle,
-        paperAccountId(),
-        pos.symbol,
-      ).run()
-      pos.tp1_price = lifecycleFusionTargets.runnerTp1
-      if (lifecycleFusionTargets.runnerTp2 != null) pos.tp2_price = lifecycleFusionTargets.runnerTp2
-      pos.trade_lifecycle_json = migratedLifecycle ?? pos.trade_lifecycle_json
-    }
-    const computedPositionStop = buildS12LongPositionStopPlan({
-      bars15m: completed15m,
-      entryPrice,
-      referencePrice: quote.last,
-      policy,
-      stopSource: policy.positionStopSource,
-      minConfirmationBars: 1,
-    })
-    const effectiveStopCandidate = computedPositionStop ?? (
-      lifecycleStop
-        ? {
-          price: lifecycleStop.price,
-          source: 'adaptive' as const,
-          method: lifecycleStop.method as any,
-          zoneLow: null,
-          zoneHigh: null,
-          noAtrBuffer: true,
-        }
-        : null
-    )
-    const appliedPositionStopPrice = effectiveStopCandidate
-      ? Math.max(previousTrailingStop ?? effectiveStopCandidate.price, effectiveStopCandidate.price)
-      : null
-    const positionStop = effectiveStopCandidate && appliedPositionStopPrice != null
-      ? { ...effectiveStopCandidate, price: appliedPositionStopPrice }
-      : null
-    const rawAssessment = assessS12IntradayStructureFromBaseBars({
-      symbol: pos.symbol,
-      baseBars: s12Base.bars,
-      fallback15mBars: s12Base.fallback15mBars,
-      fallback4hBars: s12Base.fallback4hBars,
-      fallbackDailyBars: s12Base.fallbackDailyBars,
-      fallback1hBars: s12Base.fallback1hBars,
-      nowMs: paperExecutionNow(),
-      policy,
-      barDiagnostics: {
-        ...s12Base.diagnostics,
-        calibration_artifact_id: calibration?.artifactId ?? null,
-        calibration_scope: calibration?.scope ?? null,
-      },
-      h4ReferenceDate: s12Base.diagnostics.previous_daily_context_date,
-      h4ReferenceClose: quote.referencePrice ?? s12Base.diagnostics.previous_daily_raw_close,
-    })
-    const assessment = applyS12TakeoverContinuity(rawAssessment, latestEvent?.detail_json)
-    await persistS12StructureSnapshot(env, {
-      tradeDate,
-      symbol: pos.symbol,
-      assessment,
-      source: 's12_holding_defense',
-      side: 'sell',
-    })
-    const positionShares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
-    const requiresBoardLotBook = positionShares >= 1000
-    const requiresOddLotBook = positionShares % 1000 !== 0
-    const boardLotQuote = executionBooks.boardLot ?? (quote.lotType === 'board_lot' ? quote : null)
-    const oddLotQuote = executionBooks.oddLot ?? (quote.lotType === 'odd_lot' ? quote : null)
-    const boardLotBookAvailable = !requiresBoardLotBook || (
-      boardLotQuote?.lotType === 'board_lot' && positiveNumber(boardLotQuote.bid) != null && positiveNumber(boardLotQuote.ask) != null
-    )
-    const oddLotBookAvailable = !requiresOddLotBook || (
-      oddLotQuote?.lotType === 'odd_lot' && positiveNumber(oddLotQuote.bid) != null && positiveNumber(oddLotQuote.ask) != null
-    )
-    const executableBookAvailable = boardLotBookAvailable && oddLotBookAvailable
-    const s12Position = {
-      ...pos,
-      s12_position_stop_price: positionStop?.price ?? null,
-      s12_position_stop_source: computedPositionStop?.source ?? lifecycleStop?.source ?? positionStop?.source ?? null,
-      s12_position_stop_method: computedPositionStop?.method ?? lifecycleStop?.method ?? positionStop?.method ?? null,
-      tp1_price: pos.tp1_price ?? positiveNumber(lifecycleExitPlan?.tp1),
-      tp2_price: pos.tp2_price ?? positiveNumber(lifecycleExitPlan?.mainExit),
-      tp3_price: pos.tp3_price ?? positiveNumber(lifecycleExitPlan?.tp3),
-      tp4_price: pos.tp4_price ?? positiveNumber(lifecycleExitPlan?.tp4),
-      s12_tp1_source: lifecycleExitPlan?.tp1Source ?? null,
-      s12_pressure_tp1: lifecycleFusionTargets.nearPressureTp1,
-      s12_pressure_tp1_source: lifecycleFusionTargets.nearPressureTp1Source,
-      fusion_runner_tp1: lifecycleFusionTargets.runnerTp1,
-      fusion_runner_tp1_source: lifecycleFusionTargets.runnerTp1Source,
-      tp1_source: lifecycleFusionTargets.runnerTp1Source,
-      s12_main_exit_source: lifecycleExitPlan?.mainExitSource ?? null,
-      position_opened_today: pos.entry_date === tradeDate,
-      planned_take_profit: pos.planned_take_profit ?? lifecycleExitPlan?.plannedTakeProfit ?? null,
-    }
-    const s12Decision = resolveS12PositionDecision({
-      assessment,
-      currentPrice: quote.last,
-      executableBookAvailable,
-      atr14,
-      tp1SellRatio: cfg.exit.tp1SellRatio,
-      pos: s12Position,
-    })
-    const update = resolveS12HoldingDefenseUpdate({
-      pos: s12Position,
-      currentPrice: quote.last,
-      atr14,
-      assessment,
-      executableBookAvailable,
-      tp1SellRatio: cfg.exit.tp1SellRatio,
-    })
-    const eventReason = update?.reason ?? (s12Decision.action === 'QUOTE_UNAVAILABLE' ? s12Decision.reason : assessment.reason)
-    const holdingDefenseAction = resolveS12HoldingDefenseEventAction(update?.reason ?? s12Decision.reason)
-    const eventDetail = {
-      ...assessment,
-      holding_defense: {
-        active: update != null || s12Decision.action === 'QUOTE_UNAVAILABLE',
-        trailing_stop_before: pos.trailing_stop ?? null,
-        trailing_stop_after: update?.newTrailingStop ?? null,
-        action: holdingDefenseAction,
-        decision_action: s12Decision.action,
-        decision_reason: s12Decision.reason,
-        decision_detail: s12Decision.detail,
-        advisory_only: false,
-        no_short_order: true,
-        executable_book_available: executableBookAvailable,
-        required_lot_types: [requiresBoardLotBook ? 'board_lot' : null, requiresOddLotBook ? 'odd_lot' : null].filter(Boolean),
-        board_lot_book_available: boardLotBookAvailable,
-        odd_lot_book_available: oddLotBookAvailable,
-        position_exit_policy: 's12_primary_independent_of_long_entry_readiness',
-        execution_owner: 's12_position_decision_v1',
-        fallback_exit_owner: 'paper_sltp_atr_trailing_v1',
-        bar_source: s12Base.source,
-        bar_diagnostics: s12Base.diagnostics,
-        calibration_artifact_id: calibration?.artifactId ?? null,
-        position_stop_trailing: positionStop
-          ? {
-            mode: 's12_structure_trailing_stop_v1',
-            candidate_price: computedPositionStop?.price ?? null,
-            lifecycle_price: lifecycleStop?.price ?? null,
-            applied_price: positionStop.price,
-            previous_trailing_stop: previousTrailingStop ?? null,
-            source: computedPositionStop?.source ?? lifecycleStop?.source ?? positionStop.source,
-            method: computedPositionStop?.method ?? lifecycleStop?.method ?? positionStop.method,
-            zone_low: positionStop.zoneLow,
-            zone_high: positionStop.zoneHigh,
-            no_atr_buffer: true,
-            trailing_rule: 'never_loosen_max_existing',
-            auto_trade_adaptation: computedPositionStop
-              ? 'recompute_15m_structure_below_current_price'
-              : 'preserve_canonical_lifecycle_s12_stop_until_new_15m_structure',
-          }
-          : {
-            mode: 's12_structure_trailing_stop_v1',
-            candidate_price: null,
-            lifecycle_price: lifecycleStop?.price ?? null,
-            applied_price: null,
-            previous_trailing_stop: previousTrailingStop ?? null,
-            no_atr_buffer: true,
-            trailing_rule: 'never_loosen_max_existing',
-            auto_trade_adaptation: 'preserve_canonical_lifecycle_s12_stop_until_new_15m_structure',
-          },
-      },
-    }
-    if (shouldRecordS12HoldingDefenseEvent({
-      latest: latestEvent ?? null,
-      nextStatus: assessment.state,
-      nextReason: eventReason,
-      nextActive: update != null || s12Decision.action === 'QUOTE_UNAVAILABLE',
-      nextTrailingAfter: update?.newTrailingStop ?? null,
-      nowMs: paperExecutionNow(),
-    })) {
-      await recordPaperExecutionEvent(env, {
-        tradeDate,
-        symbol: pos.symbol,
-        side: null,
-        eventType: 's12_intraday_structure',
-        status: assessment.state,
-        reason: eventReason,
-        detail: eventDetail,
-        source: 's12_holding_defense',
-      })
-    }
-    return update
-  } catch (error) {
-    await recordPaperExecutionEvent(env, {
-      tradeDate,
-      symbol: pos.symbol,
-      side: null,
-      eventType: 's12_intraday_structure',
-      status: 'error',
-      reason: 's12_holding_defense_unavailable',
-      detail: { error: error instanceof Error ? error.message : String(error) },
-      source: 's12_holding_defense',
-    })
-    return null
-  }
-}
-
 async function runPostExitDiscipline(
   env: Bindings,
   cfg: TradingConfig,
@@ -1497,11 +893,6 @@ export async function runEODExit(env: Bindings): Promise<void> {
   }
 
   const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const promotedProfitContinuation = await loadPromotedS12ProfitContinuationPolicy(
-    databaseForDataDomain(env, 'learning'),
-    eodToday,
-  ).catch(() => null)
-
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
   for (const pos of exitPositions) {
     const quote = exitQuoteMap.get(pos.symbol)
@@ -1509,15 +900,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
     const currentPrice = quote.last
 
     const atr14 = exitAtrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    const s12ExitDecision = await evaluateS12HoldingDefense(
-      env,
-      eodToday,
-      pos,
-      quote,
-      atr14,
-      cfg,
-    )
-    const fallbackDecision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,
@@ -1526,18 +909,6 @@ export async function runEODExit(env: Bindings): Promise<void> {
       cfg,
       resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
     )
-    let decision = resolveS12PrimaryExitDecision(s12ExitDecision, fallbackDecision)
-    const continuation = resolveS12ProfitContinuationPolicy({
-      policy: promotedProfitContinuation,
-      baseDecision: decision,
-      position: pos,
-      tradeDate: eodToday,
-      nowMs: paperExecutionNow(),
-      allowActivation: false,
-    })
-    decision = continuation.lifecycleJson == null
-      ? continuation.decision
-      : { ...continuation.decision, tradeLifecycleJson: continuation.lifecycleJson }
     if (eodDeRiskSymbols.has(String(pos.symbol)) && decision.action !== 'full_sell') {
       const sellShares = eodDeRiskPlan!.reductions[String(pos.symbol)]
       decision = {
@@ -1709,9 +1080,9 @@ export async function runEODExit(env: Bindings): Promise<void> {
       const proceeds = txValue - commission - tax
       const remainingShares = pos.shares - sellShares
       const entryPx = pos.entry_price ?? pos.avg_cost
-      const partialTrailingStop = resolveEffectiveS12PositionStop(pos, entryPx) ?? entryPx
+      const partialTrailingStop = resolveEffectivePositionStop(pos, entryPx) ?? entryPx
       const tp1Fill = recordPositionTakeProfitFill(positionTakeProfit.progress, sellShares, pos.trade_lifecycle_json)
-      const partialLifecycleJson = updateLifecycleS12TrailingStop(tp1Fill.lifecycleJson, partialTrailingStop, decision.reason, cfg)
+      const partialLifecycleJson = updateLifecycleTrailingStop(tp1Fill.lifecycleJson, cfg)
       const sellNote = buildSellOrderNote({
         reason: decision.reason,
         is_day_trade: dayTradeSell,
@@ -1830,10 +1201,6 @@ export async function pollIntradayStopLoss(
     if (quote) quoteMap.set(pos.symbol, quote)
   }
   const intradayToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const promotedProfitContinuation = await loadPromotedS12ProfitContinuationPolicy(
-    databaseForDataDomain(env, 'learning'),
-    intradayToday,
-  ).catch(() => null)
   const missingQuotePositions = positions.filter((pos: any) => !quoteMap.has(pos.symbol))
   const recordMissingHoldingQuote = async (pos: any): Promise<void> => {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
@@ -2004,19 +1371,7 @@ export async function pollIntradayStopLoss(
     }
 
     const atr14 = atrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
-    const s12ExitDecision = await evaluateS12HoldingDefense(
-      env,
-      intradayToday,
-      pos,
-      quote,
-      atr14,
-      cfg,
-      {
-        boardLot: boardLotQuoteMap.get(pos.symbol) ?? null,
-        oddLot: oddLotQuoteMap.get(pos.symbol) ?? null,
-      },
-    )
-    const fallbackDecision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
+    let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
       pos,
       currentPrice,
       atr14,
@@ -2025,18 +1380,6 @@ export async function pollIntradayStopLoss(
       cfg,
       resolveSltpForRegime(cfg, await getCurrentSltpRegime(env.KV)),
     )
-    let decision = resolveS12PrimaryExitDecision(s12ExitDecision, fallbackDecision)
-    const continuation = resolveS12ProfitContinuationPolicy({
-      policy: promotedProfitContinuation,
-      baseDecision: decision,
-      position: pos,
-      tradeDate: intradayToday,
-      nowMs: paperExecutionNow(),
-      allowActivation: true,
-    })
-    decision = continuation.lifecycleJson == null
-      ? continuation.decision
-      : { ...continuation.decision, tradeLifecycleJson: continuation.lifecycleJson }
     let riskDecision: ExitDecision | null = null
     if (intradayDeRiskSymbols.has(String(pos.symbol))) {
       const sellShares = intradayDeRiskPlan!.reductions[String(pos.symbol)]
@@ -2107,7 +1450,7 @@ export async function pollIntradayStopLoss(
         tradeDate: intradayToday, symbol: pos.symbol, reason: 'paper_outside_continuous_session',
         intentKey: buildExitIntentKey({ accountId: paperAccountId(), symbol: pos.symbol,
           entryDate: pos.entry_date, shares: decision.sellShares ?? pos.shares,
-          stopVersion: resolveEffectiveS12PositionStop(pos, pos.entry_price ?? pos.avg_cost), action: decision.action }),
+          stopVersion: resolveEffectivePositionStop(pos, pos.entry_price ?? pos.avg_cost), action: decision.action }),
         detail: { exit_reason: decision.reason, shares: decision.sellShares ?? pos.shares }, source: 'intraday_exit',
       })
       continue
@@ -2142,7 +1485,7 @@ export async function pollIntradayStopLoss(
         symbol: pos.symbol,
         entryDate: pos.entry_date,
         shares: requestedExitShares,
-        stopVersion: resolveEffectiveS12PositionStop(pos, pos.entry_price ?? pos.avg_cost),
+        stopVersion: resolveEffectivePositionStop(pos, pos.entry_price ?? pos.avg_cost),
         action: decision.action,
       })
       const freshExecutionBooks = await fetchFreshPositionExitBooks(pos.symbol, requestedExitShares, quoteEnv)
@@ -2222,9 +1565,9 @@ export async function pollIntradayStopLoss(
       const tp1Fill = recordPositionTakeProfitFill(positionTakeProfit.progress, shares, pos.trade_lifecycle_json)
       const satisfiedPositionTp1 = tp1Fill.complete
       const filledTrailingStop = satisfiedPositionTp1
-        ? resolveEffectiveS12PositionStop(pos, entryPx) ?? entryPx : Number(pos.trailing_stop ?? 0)
+        ? resolveEffectivePositionStop(pos, entryPx) ?? entryPx : Number(pos.trailing_stop ?? 0)
       const filledLifecycleJson = satisfiedPositionTp1
-        ? updateLifecycleS12TrailingStop(tp1Fill.lifecycleJson, filledTrailingStop, decision.reason, cfg) : tp1Fill.lifecycleJson
+        ? updateLifecycleTrailingStop(tp1Fill.lifecycleJson, cfg) : tp1Fill.lifecycleJson
       const orderId = await executePaperSellBatch(env,[
         remainingExitShares === 0
           ? paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol)
@@ -2286,7 +1629,7 @@ export async function pollIntradayStopLoss(
         symbol: pos.symbol,
         entryDate: pos.entry_date,
         shares: requestedSellShares,
-        stopVersion: resolveEffectiveS12PositionStop(pos, pos.entry_price ?? pos.avg_cost),
+        stopVersion: resolveEffectivePositionStop(pos, pos.entry_price ?? pos.avg_cost),
         action: decision.action,
       })
       const isL4Rebalance = decision.reason.startsWith('[L4Target]')
@@ -2359,9 +1702,9 @@ export async function pollIntradayStopLoss(
       const satisfiedPositionTp1 = tp1Fill.complete
       const applyPositionLifecycle = satisfiedPositionTp1 || (!positionTakeProfit.progress && !isL4Rebalance)
       const partialTrailingStop = applyPositionLifecycle
-        ? resolveEffectiveS12PositionStop(pos, entryPx) ?? entryPx : Number(pos.trailing_stop ?? 0)
+        ? resolveEffectivePositionStop(pos, entryPx) ?? entryPx : Number(pos.trailing_stop ?? 0)
       const partialLifecycleJson = applyPositionLifecycle
-        ? updateLifecycleS12TrailingStop(tp1Fill.lifecycleJson, partialTrailingStop, decision.reason, cfg) : tp1Fill.lifecycleJson
+        ? updateLifecycleTrailingStop(tp1Fill.lifecycleJson, cfg) : tp1Fill.lifecycleJson
       const sellNote = buildSellOrderNote({
         execution_policy:readSwingState(pos.trade_lifecycle_json)?.policy ?? 'legacy',
         l4_rotation:rotationDecision(decision.reason,pos,currentPrice),

@@ -303,9 +303,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     f.sqls.paper.prepare("UPDATE l4_portfolio_plans_v1 SET payload_json='{}' WHERE plan_id=?").run(reduced.plan.plan_id)
     const heldLifecycle=JSON.parse(String(f.sqls.paper.prepare("SELECT trade_lifecycle_json FROM paper_positions WHERE account_id=1 AND symbol='2330'").get()?.trade_lifecycle_json))
     heldLifecycle.entry.stopLoss=21
-    heldLifecycle.entry.s12.structureStop=21
-    heldLifecycle.entry.s12.exitPlan.trailingInitial=21
-    f.sqls.paper.prepare("UPDATE paper_positions SET trade_lifecycle_json=?,highest_since_entry=24 WHERE account_id=1 AND symbol='2330'").run(JSON.stringify(heldLifecycle))
+    f.sqls.paper.prepare("UPDATE paper_positions SET trade_lifecycle_json=?,highest_since_entry=24,trailing_stop=21 WHERE account_id=1 AND symbol='2330'").run(JSON.stringify(heldLifecycle))
     f.ports.nowMs=Date.parse('2026-09-17T01:45:00Z')
     await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env))
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_positions').get()?.n,0)

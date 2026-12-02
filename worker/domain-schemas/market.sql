@@ -417,8 +417,14 @@ CREATE TABLE IF NOT EXISTS us_market_signals (
   hy_spread_chg     REAL,
   vix_close         REAL,
   sentiment         TEXT,
-  created_at        TEXT DEFAULT (datetime('now'))
+  created_at        TEXT DEFAULT (datetime('now')),
+  us_session_date   TEXT,
+  available_at      TEXT,
+  source_times      TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_us_market_signals_session
+ ON us_market_signals(us_session_date, available_at);
 
 CREATE TABLE IF NOT EXISTS margin_data (
   id                    INTEGER PRIMARY KEY AUTOINCREMENT,

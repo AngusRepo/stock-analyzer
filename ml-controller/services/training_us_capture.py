@@ -5,6 +5,10 @@ from datetime import datetime,timezone,date,timedelta
 from pathlib import Path
 
 SYMBOLS={"sox":"^SOX","gspc":"^GSPC","vix":"^VIX","dxy":"DX-Y.NYB"}
+# Single owner of the US-to-TW staleness bound: a TW date takes the last US session strictly before it,
+# at most this many calendar days old. payload_builder (D1 as-of join) and the us_session_date
+# backfill import it so training and serving share one date contract. The receipt text below states it.
+US_QUOTE_MAX_STALE_DAYS=7
 
 def quote_series(body,symbol):
     if body.get("meta",{}).get("symbol")!=symbol:raise ValueError("training_us_quote_owner_mismatch")
@@ -87,7 +91,7 @@ def read_us_quote_history(bucket,*,price_capture,days):
         values={};known={}
         for field,(dates,rows) in series.items():
             i=bisect.bisect_left(dates,day)-1
-            if i<1 or (date.fromisoformat(day)-date.fromisoformat(dates[i])).days>7:raise ValueError("training_us_quote_date_gap:"+field+":"+day)
+            if i<1 or (date.fromisoformat(day)-date.fromisoformat(dates[i])).days>US_QUOTE_MAX_STALE_DAYS:raise ValueError("training_us_quote_date_gap:"+field+":"+day)
             known[field]=dates[i]
             values["us_"+field+ ("" if field=="vix" else "_return")]=rows[dates[i]] if field=="vix" else rows[dates[i]]/rows[dates[i-1]]-1
         bull=sum([values["us_sox_return"]>.01,values["us_gspc_return"]>.005,values["us_vix"]<20])

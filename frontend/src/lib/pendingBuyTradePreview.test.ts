@@ -3,30 +3,28 @@ import { test } from 'node:test'
 import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pendingBuyTradePreview'
 
 const preview: PendingBuyExecutionPreview = {
-  s12: { state: 'waiting_15m_completed_bars', reason: 's12_waiting_15m_completed_bars', ready: false, entry_price: null, chase_ceiling: null, checked_at: '2026-09-29 01:52:26' },
-  allocator: { action: 'buy', reason: 'l4_target_reconciliation', budget_cap: 60437, target_value: 60437, available_cash: 966998, l5_status: 'pass', l5_reasons: [], s12_hard_veto: false, checked_at: '2026-09-29 01:52:26' },
+  allocator: { action: 'buy', reason: 'l4_target_reconciliation', budget_cap: 60437, target_value: 60437, available_cash: 966998, l5_status: 'pass', l5_reasons: [], checked_at: '2026-09-29 01:52:26' },
 }
 
-test('waiting S12 shows reference-based estimated shares without claiming an executable price', () => {
+test('an allocator budget sizes shares from the reference price without claiming an executable price', () => {
   const view = buildPendingBuyTradeView({ ml_entry_price: 405, execution_preview: preview })
-  assert.equal(view.entryPrice, null)
+  assert.ok(!('entryPrice' in view) && !('chaseCeiling' in view) && !('entrySource' in view))
   assert.equal(view.referencePrice, 405)
   assert.equal(view.estimatedShares, 149)
   assert.equal(view.quantityBasis, 'reference')
-  assert.equal(view.gateReason, '等待 S12 結構成立')
+  assert.equal(view.gateReason, null)
 })
 
-test('ready S12 reprices the share estimate', () => {
-  const view = buildPendingBuyTradeView({
-    ml_entry_price: 405,
-    execution_preview: {
-      ...preview,
-      s12: { ...preview.s12!, ready: true, entry_price: 410, state: 'reaction_ready' },
-    },
-  })
-  assert.equal(view.entryPrice, 410)
-  assert.equal(view.estimatedShares, 147)
-  assert.equal(view.quantityBasis, 's12')
+test('S12 retired (12/2): a stale S12 payload neither reprices shares nor explains the wait', () => {
+  const stale = { ...preview, s12: { state: 'reaction_ready', reason: 's12_reaction_ready', ready: true, entry_price: 410, chase_ceiling: 414.5, checked_at: '2026-09-29 01:52:26' } } as PendingBuyExecutionPreview
+  const ready = buildPendingBuyTradeView({ ml_entry_price: 405, execution_preview: stale })
+  assert.equal(ready.estimatedShares, 149)
+  assert.equal(ready.quantityBasis, 'reference')
+  const waiting = buildPendingBuyTradeView({ ml_entry_price: 405, execution_preview: { ...stale, s12: { ...(stale as any).s12, ready: false } } as PendingBuyExecutionPreview })
+  assert.equal(waiting.gateReason, null)
+  const veto = buildPendingBuyTradeView({ ml_entry_price: 405, execution_preview: { ...preview,
+    allocator: { ...preview.allocator!, action: 'skip', reason: 'l4_hard_risk_veto', budget_cap: 0, s12_hard_veto: true } as any } })
+  assert.equal(veto.gateReason, 'L4 進場保護門檻未通過')
 })
 
 test('L5 veto is distinguished from insufficient capital', () => {
@@ -44,26 +42,24 @@ test('L5 veto is distinguished from insufficient capital', () => {
   assert.equal(view.availableCash, 966998)
 })
 
-test('A owner ignores stale S12 price and explains its own wait', () => {
+test('A owner explains its own wait', () => {
   const view = buildPendingBuyTradeView({ ml_entry_price: 48, execution_preview: {
     ...preview,
     entry_owner: 'or15_vwap_v1',
-    s12: { ...preview.s12!, ready: true, entry_price: 49, chase_ceiling: 50 },
     or15: { action: 'defer', reason: 'or15_waiting_breakout', or_high: 52, or_low: 51, vwap: 51.33,
       latest_bar_ms: 1790818200000, bar_source: 'shioaji_research_current_session', bar_error: null, checked_at: '2026-10-01 01:31:15' },
   } })
-  assert.equal(view.entryPrice, null)
   assert.equal(view.referencePrice, 48)
   assert.equal(view.gateReason, '等待收盤價突破開盤 15 分鐘高點，且站上 VWAP')
   assert.equal(view.checkedAt, '2026-10-01 01:31:15')
 })
 
-test('swing owner never shows stale S12 price and distinguishes relative-strength wait',()=>{
+test('swing owner distinguishes relative-strength wait',()=>{
  const view=buildPendingBuyTradeView({ml_entry_price:100,execution_preview:{...preview,
-  entry_owner:'or15-5m-orl8-20-v1',s12:{...preview.s12!,ready:true,entry_price:101},
+  entry_owner:'or15-5m-orl8-20-v1',
   or15:{action:'defer',reason:'swing_waiting_relative_strength',or_high:102,or_low:99,vwap:101,
     relative_return:-.01,ma60:99,latest_bar_ms:1,bar_source:'fixture',bar_error:null,checked_at:'2026-10-02T01:20:00Z'}}})
- assert.equal(view.entryPrice,null);assert.match(view.gateReason!,/0050/);assert.doesNotMatch(view.gateReason!,/S12/)
+ assert.match(view.gateReason!,/0050/);assert.doesNotMatch(view.gateReason!,/S12/)
 })
 
 test('pre 09:20 swing wait says the first five-minute signal is forming', () => {

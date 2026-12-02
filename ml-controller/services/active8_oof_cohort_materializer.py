@@ -1938,35 +1938,13 @@ def build_fusion_oof_rows(
     knowledge_cutoff_date: str,
     query_fn: Callable[..., list[dict[str, Any]]] = LEARNING_D1_CLIENT.query,
 ) -> list[dict[str, Any]]:
-    """Attach cross-fitted L4 and mature S12 replay labels without D1 round-trip."""
+    """Attach cross-fitted L4 labels; S12 replay columns stay None (S12 retired, not queried)."""
 
     l4_by_key = {
         (row["cohort_id"], row["fold_id"], row["prediction_date"], row["symbol"], row["market_segment"]): row
         for row in l4_predictions
         if int(row.get("eligible_for_efficacy") or 0) == 1
     }
-    dates = sorted({row["snapshot_date"] for row in snapshot_rows})
-    replay_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for offset in range(0, len(dates), 20):
-        chunk = dates[offset:offset + 20]
-        placeholders = ",".join("?" for _ in chunk)
-        replay_rows = query_fn(
-            f"""
-            SELECT symbol, date(signal_date) signal_date, pnl_pct,
-                   json_extract(detail_json, '$.status') replay_status,
-                   json_extract(detail_json, '$.status_reason') replay_archetype,
-                   sample_eligible, created_at, id
-            FROM s12_replay_trade_outcomes
-            WHERE source = 's12_multisession_structure_replay_v3'
-              AND date(signal_date) IN ({placeholders})
-              AND date(json_extract(detail_json, '$.replay_diagnostics.outcome_known_date')) <= date(?)
-            ORDER BY signal_date, symbol, sample_eligible DESC, created_at DESC, id DESC
-            """,
-            [*chunk, knowledge_cutoff_date],
-        )
-        for replay in replay_rows:
-            key = (str(replay.get("signal_date") or "")[:10], str(replay.get("symbol") or ""))
-            replay_by_key.setdefault(key, replay)
 
     rows: list[dict[str, Any]] = []
     for snapshot in snapshot_rows:
@@ -1977,18 +1955,15 @@ def build_fusion_oof_rows(
         l4 = l4_by_key.get(key)
         if l4 is None:
             continue
-        replay = replay_by_key.get((snapshot["snapshot_date"], snapshot["symbol"])) or {}
         rows.append({
             **snapshot,
             "prediction_date": snapshot["snapshot_date"],
             "l4_alpha_ev": _loads(l4["prediction_json"]),
             "allocator_ev_feature_snapshot_source": "allocator_ev_oof_snapshots",
             "allocator_ev_feature_snapshot_guard": "purged_oof_label_known_date_strict",
-            "s12_replay_pnl_pct": (
-                replay.get("pnl_pct") if int(replay.get("sample_eligible") or 0) == 1 else None
-            ),
-            "s12_replay_status": replay.get("replay_status"),
-            "s12_replay_archetype": replay.get("replay_archetype"),
+            "s12_replay_pnl_pct": None,
+            "s12_replay_status": None,
+            "s12_replay_archetype": None,
             "trade_pnl_pct": None,
         })
     return rows

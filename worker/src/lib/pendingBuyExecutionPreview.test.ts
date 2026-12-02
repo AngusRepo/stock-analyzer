@@ -2,13 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { buildPendingBuyExecutionPreviews } from './pendingBuyExecutionPreview'
 
-test('latest S12 and allocator audits form one trading preview', () => {
+test('latest allocator audit forms the trading preview', () => {
   const preview = buildPendingBuyExecutionPreviews([
-    {
-      symbol: '7792', kind: 's12', status: 'waiting_15m_completed_bars',
-      reason: 's12_waiting_15m_completed_bars', created_at: '2026-09-29 01:52:26',
-      detail_json: JSON.stringify({ state: 'waiting_15m_completed_bars', ready: false, reason: 's12_waiting_15m_completed_bars' }),
-    },
     {
       symbol: '7792', kind: 'allocator', status: 'allocator_buy',
       reason: 'l4_target_reconciliation', created_at: '2026-09-29 01:52:26',
@@ -16,23 +11,19 @@ test('latest S12 and allocator audits form one trading preview', () => {
     },
   ]).get('7792')
 
-  assert.equal(preview?.s12?.ready, false)
-  assert.equal(preview?.s12?.entry_price, null)
+  assert.equal(preview?.entry_owner, null, 'no OR15 owner configured: no entry signal is claimed')
+  assert.ok(!('s12' in preview!) && !('s12_hard_veto' in preview!.allocator!), 'retired S12 fields are not projected')
   assert.equal(preview?.allocator?.budget_cap, 60437)
   assert.equal(preview?.allocator?.available_cash, 966998)
   assert.equal(preview?.allocator?.l5_status, 'pass')
   assert.deepEqual(preview?.allocator?.l5_reasons, [])
 })
 
-test('S12 entry overlay supplies a dynamic price and chase ceiling', () => {
-  const preview = buildPendingBuyExecutionPreviews([{
-    symbol: '7822', kind: 's12', status: 'reaction_ready', reason: 's12_reaction_ready',
-    created_at: '2026-09-29 02:10:00',
-    detail_json: JSON.stringify({ state: 'reaction_ready', ready: true, assist_entry_overlay: { entryPrice: 410, chaseCeiling: 414.5 } }),
-  }]).get('7822')
-
-  assert.equal(preview?.s12?.entry_price, 410)
-  assert.equal(preview?.s12?.chase_ceiling, 414.5)
+test('S12 retired (12/2): the preview SQL no longer reads S12 structure events', async () => {
+  const { readFileSync } = await import('node:fs')
+  const source = readFileSync(new URL('./pendingBuyExecutionPreview.ts', import.meta.url), 'utf8')
+  assert.ok(!source.includes('s12_intraday_structure'), 'preview must not select retired S12 structure events')
+  assert.ok(!/kind[^\n]*'s12'/.test(source), 'preview rows have no s12 kind')
 })
 
 test('a hard veto preserves zero budget and nonzero available cash', () => {
@@ -58,7 +49,6 @@ test('A preview reads OR15 structure without inventing an entry price', () => {
   assert.equal(preview?.or15?.reason, 'or15_waiting_breakout')
   assert.equal(preview?.or15?.or_high, 52)
   assert.equal(preview?.or15?.vwap, 51.33)
-  assert.equal(preview?.s12, null)
 })
 
 test('swing conditions preserve false/unknown and show price limits without inferring all-pass', () => {
@@ -134,5 +124,13 @@ test('D1 readback retains the actual blocker beyond five minutes alongside curre
    assert.match(result.get('3004')?.last_blocker?.detail??'',/stale_l5_quote/)
    assert.equal(result.get('3004')?.or15?.reason,'swing_waiting_next_bar')
    assert.equal(result.get('3004')?.allocator,null,'old allocation must not become current authorization')
+   // A leftover S12 structure event on the same day is ignored (S12 retired 12/2).
+   insert.run('s12_intraday_structure','reaction_ready','s12_reaction_ready',JSON.stringify({ready:true,assist_entry_overlay:{entryPrice:9}}),'s12_intraday_structure','2026-09-14 01:25:50')
+   const {result:again}=await withPaperExecutionScope(f.ports,()=>loadPendingBuyExecutionPreviews(f.env,'2026-09-14',['3004']))
+   assert.ok(!('s12' in again.get('3004')!))
+   assert.equal(again.get('3004')?.entry_owner,'or15-5m-orl8-20-v1')
+   f.env.PAPER_INTRADAY_ENTRY_OWNER='s12'
+   const {result:retired}=await withPaperExecutionScope(f.ports,()=>loadPendingBuyExecutionPreviews(f.env,'2026-09-14',['3004']))
+   assert.equal(retired.get('3004')?.entry_owner,null)
  } finally {f.close()}
 })

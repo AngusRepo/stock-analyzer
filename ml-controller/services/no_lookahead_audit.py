@@ -43,14 +43,6 @@ CHECKS: tuple[tuple[str, str, list[Any]], ...] = (
          WHERE source_recommendation_date IS NOT NULL
            AND source_recommendation_date > snapshot_date
     """, []),
-    ("s12_outcome_known", """
-        SELECT COUNT(*) AS violations FROM s12_replay_trade_outcomes
-         WHERE sample_eligible=1
-           AND (
-             json_extract(detail_json,'$.replay_diagnostics.outcome_known_date') IS NULL
-             OR json_extract(detail_json,'$.replay_diagnostics.outcome_known_date') <= COALESCE(signal_date,trade_date)
-           )
-    """, []),
     ("canonical_prediction_label", """
         SELECT COUNT(*) AS violations FROM predictions
          WHERE verification_label_schema_version=?

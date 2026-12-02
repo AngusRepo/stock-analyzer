@@ -131,13 +131,11 @@ assert(
 )
 
 assert(
-  durableScheduler.includes("leaseGroup: `s12_smcvwap_calibration:${runDate}`") &&
-    durableScheduler.includes('leaseSeconds: 600') &&
-    durableScheduler.includes('FROM s12_tw_calibration_runs') &&
-    durableScheduler.includes('idempotent: true') &&
+  !durableScheduler.includes('s12_smcvwap_calibration') &&
+    !durableScheduler.includes('s12_tw_calibration_runs') &&
     durableScheduler.includes('durable_duplicate_ack') &&
     !durableScheduler.includes('throw new Error(leased.reason)'),
-  'S12 durable calibration must serialize same-date execution, ACK active duplicates, and reuse its persistent canonical run row',
+  'retired S12 calibration (2026-12-02) is gone from the durable queue, which still ACKs active duplicates',
 )
 
 assert(

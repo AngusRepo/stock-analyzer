@@ -3,7 +3,6 @@ import { readArchivedEnsembleStockDates } from './retentionPredictionsReader'
 import { inspectPostPipelineActionAuthority } from './postPipelineActionAuthority'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { optionalLegacyDatabase } from './legacyDatabase'
 import { runAdaptiveUpdate } from './adaptiveEngine'
 import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runObsidianDaily, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
 import { generateDailyReport } from './dailyReport'
@@ -19,10 +18,9 @@ import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkf
 import {
   evidenceOnlySnapshotNotApplicable,
   inspectAllocatorSnapshotClosure,
-  readAllocatorEvLifecycle,
   recordAllocatorEvLifecycle,
-  S12_REPLAY_RETIRED_REASON,
-  s12ReplayRetiredUnderNewL4,
+  FUSION_REPLAY_RETIRED_REASON,
+  fusionReplayRetiredUnderNewL4,
 } from './allocatorEvDailyLifecycle'
 import {
   claimPipelineStage,
@@ -353,87 +351,37 @@ async function enqueueStrategyLearningClosureTask(
   return `triggered strategy-learning queue run_date=${runDate} run_id=${runId}`
 }
 
-export async function enqueueS12ReplayBackfillTask(env: Bindings, ctx: ChainContext): Promise<string> {
-  const retired = await s12ReplayRetiredUnderNewL4(env.KV)
+/**
+ * Closes the allocator EV lifecycle of a post-verify business date. Under the new L4 no S12 fusion replay
+ * exists, so the date goes straight to replay_complete. The chain stage keeps its persisted task key
+ * 's12-replay-backfill' (scheduler run log, post-verify owner evidence and chain catalogs read it).
+ */
+export async function closeAllocatorEvLifecycleTask(env: Bindings, ctx: ChainContext): Promise<string> {
+  const retired = await fusionReplayRetiredUnderNewL4(env.KV)
   const runDate = ctx.runDate ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
   const canonicalRunId = String(ctx.upstreamRunId ?? '').trim()
   const leaseOwner = String(ctx.stageLeaseOwner ?? '').trim()
-  if (retired && (!canonicalRunId || !leaseOwner)) return `skipped ${S12_REPLAY_RETIRED_REASON}`
+  if (retired && (!canonicalRunId || !leaseOwner)) return `skipped ${FUSION_REPLAY_RETIRED_REASON}`
   if (!canonicalRunId || !leaseOwner) throw new Error('post_verify_stage_authority_missing')
-  if (retired) {
-    // PV1105: no replay will ever mature this date, so close its lifecycle here; left at verify_triggered
-    // the allocator watchdog re-queued post-verify every tick (staleVerifyTrigger never cleared).
-    // A failed write (D1 overload) must not fail this critical task: the allocator watchdog closes a
-    // successful post-verify's lifecycle later. Only a lost stage fence stops the chain.
-    const closed = await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-      businessDate: runDate,
-      state: 'replay_complete',
-      replayMaturityAsOfDate: runDate,
-      upstreamRunId: canonicalRunId,
-      stageAuthority: { businessDate: runDate, stage: 'post_verify_chain', canonicalRunId, leaseOwner },
-    }, databaseForDataDomain(env, 'ops')).catch((error) => {
-      console.warn(`[postVerify] s12 retired lifecycle close deferred date=${runDate}:`, error)
-      return null
-    })
-    if (closed === false) throw new Error(`stale_post_verify_lifecycle:${runDate}:${canonicalRunId}`)
-    return `skipped ${S12_REPLAY_RETIRED_REASON} lifecycle=${closed ? 'replay_complete' : 'deferred'}`
-  }
-  const { loadReplayReadySignalDates } = await import('./s12ReplayTradeOutcome')
-  // Retired Fusion path: its cross-domain query (selection refs x run heads x
-  // market daily x replay outcomes) only exists in the frozen legacy source, which
-  // cannot mature new signal dates. Without that binding there is nothing to
-  // backfill, so the stage records a skip instead of failing the chain.
-  const legacySource = optionalLegacyDatabase(env)
-  if (!legacySource) return 'skipped retired_fusion_maturity_backfill_legacy_source_retired'
-  const signalDates = await loadReplayReadySignalDates(legacySource, runDate, 5)
-  for (const signalDate of signalDates) {
-    const lifecycle = await readAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), signalDate)
-    const lifecycleRunId = String(lifecycle?.upstream_run_id ?? '').trim()
-    if (!lifecycleRunId) {
-      throw new Error(`s12_replay_lifecycle_generation_missing:${signalDate}`)
-    }
-    const runId = `${canonicalRunId}-s12-${signalDate}-${Date.now()}`
-    const recorded = await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-      businessDate: signalDate,
-      state: 'replay_enqueued',
-      replayMaturityAsOfDate: runDate,
-      upstreamRunId: lifecycleRunId,
-      expectedLifecycleRunId: lifecycleRunId,
-      stageAuthority: {
-        businessDate: runDate,
-        stage: 'post_verify_chain',
-        canonicalRunId,
-        leaseOwner,
-      },
-    }, databaseForDataDomain(env, 'ops'))
-    if (!recorded) throw new Error(`stale_s12_replay_enqueue:${signalDate}:${canonicalRunId}`)
-    await assertChainStageAuthority(ctx, `s12-replay:${signalDate}:before_queue`)
-    await env.UPDATE_QUEUE.send({
-      type: 's12_replay_backfill_chunk',
-      cursor: 0,
-      triggerTime: signalDate,
-      runId,
-      replayScope: 'fusion_snapshot_missing',
-      maturityAsOfDate: runDate,
-      statusRunDate: runDate,
-      lifecycleRunId,
-    } as any)
-  }
-  const currentRecorded = await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
+  // Without the new L4 (rollback) there is still no replay owner: S12 replay was removed on 2026-12-02,
+  // so both paths close the lifecycle here instead of leaving the date at verify_triggered.
+  const reason = retired ? FUSION_REPLAY_RETIRED_REASON : 'retired_fusion_maturity_backfill_s12_replay_removed'
+  // PV1105: no replay will ever mature this date, so close its lifecycle here; left at verify_triggered
+  // the allocator watchdog re-queued post-verify every tick (staleVerifyTrigger never cleared).
+  // A failed write (D1 overload) must not fail this critical task: the allocator watchdog closes a
+  // successful post-verify's lifecycle later. Only a lost stage fence stops the chain.
+  const closed = await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
     businessDate: runDate,
-    state: 'replay_pending_maturity',
+    state: 'replay_complete',
+    replayMaturityAsOfDate: runDate,
     upstreamRunId: canonicalRunId,
-    stageAuthority: {
-      businessDate: runDate,
-      stage: 'post_verify_chain',
-      canonicalRunId,
-      leaseOwner,
-    },
-  }, databaseForDataDomain(env, 'ops'))
-  if (!currentRecorded) throw new Error(`stale_post_verify_lifecycle:${runDate}:${canonicalRunId}`)
-  return signalDates.length
-    ? `triggered next-session S12 replay signal_dates=${signalDates.join(',')} as_of=${runDate}`
-    : `next-session S12 replay current as_of=${runDate}`
+    stageAuthority: { businessDate: runDate, stage: 'post_verify_chain', canonicalRunId, leaseOwner },
+  }, databaseForDataDomain(env, 'ops')).catch((error) => {
+    console.warn(`[postVerify] allocator EV lifecycle close deferred date=${runDate}:`, error)
+    return null
+  })
+  if (closed === false) throw new Error(`stale_post_verify_lifecycle:${runDate}:${canonicalRunId}`)
+  return `skipped ${reason} lifecycle=${closed ? 'replay_complete' : 'deferred'}`
 }
 async function logChainSummary(
   env: Bindings,
@@ -999,7 +947,7 @@ export async function runPostVerifyCallbackChain(
   } else {
     results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'r33_monthly_promotion'))
   }
-  results.push(await runTask('s12-replay-backfill', env => enqueueS12ReplayBackfillTask(env, ctx), {
+  results.push(await runTask('s12-replay-backfill', env => closeAllocatorEvLifecycleTask(env, ctx), {
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))
 

@@ -787,7 +787,7 @@ adminReadRoutes.post('/api/admin/strategy/dry-run', async (c) => {
   const opsDb = databaseForDataDomain(c.env, 'ops')
   const { specs, source: specSource } = await listStrategySpecsForLearning(learningDb)
   if (!candidates.length) {
-    candidates = await listStrategyLearningCandidates(opsDb, date, limit, '', c.env) as unknown as Array<Record<string, unknown>>
+    candidates = await listStrategyLearningCandidates(opsDb, date, limit, '') as unknown as Array<Record<string, unknown>>
     candidateSource = 'screener_funnel_scoring_pass'
   }
   const runtimeSpecs = listStrategySpecs(specs)

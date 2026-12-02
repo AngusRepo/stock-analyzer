@@ -72,7 +72,6 @@ type DurableTaskResult = {
   summary: string
   receipt?: Record<string, unknown>
   d1Stats?: Record<string, unknown>
-  continuation?: {workId:string;revision:number}
 }
 
 const DURABLE_TASK_RECOVERY_MAX_ATTEMPTS = 3
@@ -226,6 +225,8 @@ export async function scheduleDurableTaskLeaseRecovery(
   }
 }
 
+const RETIRED_S12_CALIBRATION_TASK = 's12-smcvwap-calibration'
+
 export async function releaseDurableTaskRecoveryFence(
   opsDb: D1Database,
   msg: UpdateQueueMsg,
@@ -343,125 +344,6 @@ async function runDurableTask(
   if (task === 'external-evidence') {
     return runExternalEvidenceDurableTask(env, runDate)
   }
-  if (task === 's12-smcvwap-calibration') {
-    const [
-      {
-        ensureS12TwCalibrationTables,
-      },
-      { resolveS12CalibrationCadence },
-      { acquireS12ResearchLeaseDetailed, assertS12ResearchLeaseRenewed, releaseS12ResearchLease },
-      { captureS12CalibrationWork, appendS12CalibrationPage, finishS12CalibrationWork },
-    ] = await Promise.all([
-      import('./s12TwEquityCalibration'),
-      import('./s12CalibrationCadence'),
-      import('./s12ResearchLease'),
-      import('./s12CalibrationWork'),
-    ])
-    const cadence = resolveS12CalibrationCadence('auto', runDate)
-    const learningDb = databaseForDataDomain(env, 'learning')
-    const canonicalRunId = `s12-tw-calibration-${cadence}-${runDate}`
-    const opsDb = databaseForDataDomain(env, 'ops')
-    const leased = await runWithMaintenanceLease(opsDb, {
-      taskName: `s12-smcvwap-calibration:${runDate}`,
-      leaseGroup: `s12_smcvwap_calibration:${runDate}`,
-      leaseSeconds: 600,
-      run: async (): Promise<DurableTaskResult | MaintenanceLeaseBusy> => {
-        const researchLeaseRunId = `${canonicalRunId}:research:${crypto.randomUUID()}`
-        const researchLease = await acquireS12ResearchLeaseDetailed(
-          opsDb,
-          researchLeaseRunId,
-          runDate,
-          1800,
-        )
-        if (researchLease.acquired === false) {
-          return {
-            skipped: true,
-            reason: `maintenance_lease_busy:${researchLease.holderOwner}:${researchLease.leaseExpiresAt}`,
-            leaseGroup: 's12:research-market-data',
-            holderTaskName: researchLease.holderOwner,
-            holderOwnerId: researchLease.holderRunId,
-            leaseExpiresAt: researchLease.leaseExpiresAt,
-          }
-        }
-        try {
-          await ensureS12TwCalibrationTables(learningDb)
-        const existing = await learningDb.prepare(`
-          SELECT status, artifacts_written, summary_json
-            FROM s12_tw_calibration_runs
-           WHERE run_id=? AND run_date=? AND cadence=?
-        `).bind(canonicalRunId, runDate, cadence).first<{
-          status?: string | null
-          artifacts_written?: number | string | null
-          summary_json?: string | null
-        }>()
-        let replaceExistingRunArtifacts = false
-        if (existing) {
-          const artifactRows = await learningDb.prepare(`
-            SELECT artifact_id
-              FROM s12_tw_calibration_artifacts
-             WHERE run_id=?
-             ORDER BY artifact_id
-          `).bind(canonicalRunId).all<{ artifact_id?: string | null }>()
-          const artifactIds = (artifactRows.results ?? [])
-            .map((row) => String(row.artifact_id ?? ''))
-            .filter(Boolean)
-          const expectedArtifacts = Math.max(0, Number(existing.artifacts_written ?? 0))
-          if (artifactIds.length === expectedArtifacts) {
-            return {
-              summary: `s12_tw_calibration idempotent run_id=${canonicalRunId} status=${existing.status ?? 'completed'} written=${expectedArtifacts}`,
-              receipt: {
-                status: existing.status ?? 'completed',
-                cadence,
-                written: expectedArtifacts,
-                artifact_ids: artifactIds,
-                artifact_count_parity: true,
-                idempotent: true,
-                canonical_run_id: canonicalRunId,
-              },
-            }
-          }
-          replaceExistingRunArtifacts = true
-          console.warn(
-            `[S12 calibration] incomplete canonical receipt will be atomically rebuilt run_id=${canonicalRunId} expected=${expectedArtifacts} actual=${artifactIds.length}`,
-          )
-        }
-        const sourceVersion=String(env.CF_VERSION_METADATA?.tag ?? '').trim()
-        const work=await captureS12CalibrationWork(learningDb,{runDate,cadence,sourceVersion})
-        const beforeCommit=()=>assertS12ResearchLeaseRenewed(opsDb,researchLeaseRunId)
-        const next=await appendS12CalibrationPage(env,learningDb,work,{beforeCommit})
-        if(next.phase==='reading')return {
-          summary:`s12_tw_calibration collecting run_id=${canonicalRunId} page=${next.revision} retained=${next.retained_rows}`,
-          continuation:{workId:next.run_id,revision:next.revision},
-        }
-        const finished=await finishS12CalibrationWork(learningDb,next,{beforeCommit,replaceExistingRunArtifacts})
-        if(finished.deferred) {
-          const holderDates=finished.dates.join(',') || 'unknown'
-          return {skipped:true,reason:`maintenance_lease_busy:s12-replay-lifecycle:${holderDates}`,
-            leaseGroup:'s12:research-market-data',holderTaskName:'s12-replay-backfill',
-            holderOwnerId:`replay-lifecycle-enqueued:${holderDates}`,
-            leaseExpiresAt:new Date(Date.now()+10*60_000).toISOString()}
-        }
-        const result=finished.result
-        return {
-          summary: result.summary,
-          receipt: {
-            status: result.status,
-            cadence,
-            written: result.written,
-            artifact_ids: result.artifacts.map((artifact) => artifact.artifactId),
-            idempotent: false,
-            canonical_run_id: canonicalRunId,
-            input_work_id: finished.workId,
-            input_checkpoint: finished.checkpoint,
-          },
-        }
-        } finally {
-          await releaseS12ResearchLease(opsDb, researchLeaseRunId)
-        }
-      },
-    })
-    return leased
-  }
   return {
     summary: summarizeMaintenanceLeaseResult(await runWithMaintenanceLease(databaseForDataDomain(env, 'ops'), {
       taskName: 'weekly-cleanup',
@@ -478,7 +360,25 @@ export async function processDurableSchedulerTask(
   options: { runTask?: DurableSchedulerTaskRunner } = {},
 ): Promise<void> {
   const task = msg.scheduledTask
-  if (task !== 'external-evidence' && task !== 'weekly-cleanup' && task !== 's12-smcvwap-calibration') {
+  if (String(task) === RETIRED_S12_CALIBRATION_TASK) {
+    // S12 weekly calibration was retired on 2026-12-02. A delivery or lease-recovery message
+    // enqueued before the deploy settles its ticket as skipped and is ACKed, not retried into the DLQ.
+    const runId = msg.runId || `${RETIRED_S12_CALIBRATION_TASK}-${Date.now()}`
+    const opsDb = databaseForDataDomain(env, 'ops')
+    if (msg.schedulerTicketId) {
+      await updateSchedulerExecutionTicket(opsDb, {
+        ticketId: msg.schedulerTicketId,
+        runId,
+        status: 'skipped',
+        authority: 'durable_queue',
+        summary: 'skipped s12_weekly_calibration_retired_2026_12_02',
+      }).catch((error) => console.warn(`[durable-scheduler] retired S12 ticket settle failed: ${error instanceof Error ? error.message : String(error)}`))
+    }
+    await releaseDurableTaskRecoveryFence(opsDb, msg, runId).catch(() => false)
+    console.log(`[durable-scheduler] retired ${RETIRED_S12_CALIBRATION_TASK} run=${runId} acknowledged without work`)
+    return
+  }
+  if (task !== 'external-evidence' && task !== 'weekly-cleanup') {
     throw new Error(`unsupported durable scheduler task: ${String(task)}`)
   }
   const runDate = msg.triggerTime
@@ -565,20 +465,6 @@ export async function processDurableSchedulerTask(
       if (recovery.reason !== 'deduplicated') {
         await releaseDurableTaskRecoveryFence(opsDb, msg, runId)
       }
-      return
-    }
-    if(taskResult.continuation) {
-      if(task!=='s12-smcvwap-calibration')throw new Error('unsupported durable input continuation')
-      // ACK only after successor acceptance. Paging preserves the lease-recovery counter; it neither consumes
-      // nor resets it, so repeated lifecycle deferrals cannot turn into an unbounded retry loop.
-      try {await env.UPDATE_QUEUE.send({...msg,runId},{delaySeconds:1})}
-      catch(error){throw new DurableTaskRecoveryEnqueueError(`calibration page continuation enqueue failed: ${String(error)}`)}
-      const summary=`durable_continuation ${taskResult.summary} work_id=${taskResult.continuation.workId}`
-      const result={status:'running' as const,summary,duration_ms:Date.now()-startedAt,run_id:runId,run_date:runDate}
-      await updateTicket('running',summary)
-      await logSchedulerResult(env.KV,task,result,env)
-      await putManualRunLog(env.KV,task,runId,result)
-      await releaseDurableTaskRecoveryFence(ticketDb,msg,runId)
       return
     }
     const status = classifySchedulerSummary(taskResult.summary)

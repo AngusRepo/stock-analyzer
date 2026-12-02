@@ -106,9 +106,7 @@ assert(lifecycle.includes("WHERE stage = 'pipeline_execution' AND status = 'succ
 assert(lifecycle.includes("outside.filter(row => row.state === 'replay_pending_maturity').at(-1)"), 'legacy watchdog must revisit the oldest replay cohort waiting five sessions, past the window')
 assert(lifecycle.includes('SOURCE_ERROR_RETRY_HOURS * 3_600_000') && lifecycle.includes("const SOURCE_ERROR_PREFIX = 'terminal market-data source error:'"), 'quota-blocked replay must back off until the next post-market window')
 assert(lifecycle.includes('POST_PIPELINE_WATCHDOG_MAX_REDISPATCHES'),'post-pipeline redispatch must stop at a cap instead of polling a failing date every tick')
-assert(lifecycle.includes('matureReplayMissingRows > 0'), 'watchdog must distinguish mature replay work from legitimate waiting')
-assert(lifecycle.includes("type: 's12_replay_backfill_chunk'"), 'mature pending lifecycle rows must enqueue replay directly')
-assert(lifecycle.includes('maturityAsOfDate'), 'replayed historical cohorts must use the current maturity knowledge date')
+assert(!lifecycle.includes('s12_replay_backfill_chunk') && lifecycle.includes("if (lifecycle?.state === 'replay_pending_maturity' || lifecycle?.state === 'replay_enqueued') {"), 'S12 replay is gone on every path: a replay-waiting date closes instead of enqueueing a retired chunk, rollback included')
 assert(
   lifecycle.includes('allocator EV native snapshot repair window closed for historical date='),
   'watchdog must not repeatedly mutate an incomplete historical native snapshot after its legal repair window closed',
@@ -116,19 +114,16 @@ assert(
 assert(postMarket.includes("state: 'lineage_ready'"), 'native lineage must open the lifecycle')
 assert(postMarket.includes("state: 'snapshot_ready'"), 'snapshot readback must precede verify')
 assert(postMarket.indexOf("state: 'snapshot_ready'") < postMarket.indexOf("state: 'verify_triggered'"), 'snapshot must precede verify')
-assert(postMarket.includes("state: 'replay_pending_maturity'"), 'daily lifecycle must wait for five-session replay maturity')
+assert(postMarket.includes("state: 'replay_complete'") && !postMarket.includes("state: 'replay_pending_maturity'"),
+  'post-verify closes the lifecycle; the retired S12 replay no longer parks it at replay_pending_maturity')
 assert(postMarket.includes("type: 'allocator_ev_lifecycle_recovery'"), 'snapshot failure must enqueue bounded recovery')
 assert(controllerResearch.includes('allocator EV feature snapshot readback incomplete'), 'all persisted snapshot callers must fail incomplete readback')
 assert(controllerResearch.includes("state: 'snapshot_ready'"), 'manual and scheduled snapshot callers must durably advance lifecycle state')
-assert(orchestrator.includes("state: 'replay_complete'"), 'final replay chunk must close the signal-date lifecycle')
-assert(orchestrator.includes('remainingReplaySymbols.length === 0'), 'replay lifecycle must verify no cohort symbols remain before closure')
-assert(orchestrator.includes('replayCoverage.replayRows === replayCoverage.totalSnapshotRows'), 'replay lifecycle must require full snapshot cohort outcome coverage')
-assert(orchestrator.includes('replayCoverage.pendingMaturityRows === 0'), 'replay lifecycle must not close while stock-specific sessions are immature')
-assert(orchestrator.includes('waiting_for_replay_maturity='), 'stock-specific replay maturity must remain observable')
-assert(orchestrator.includes('waiting_for_replay_data='), 'incomplete replay data must remain observable and retryable')
-assert(orchestrator.includes("status: hasMore ? 'running' : replayClosed ? 'success' : 'skipped'"), 'only an actually requeued S12 chunk may remain running')
-assert(orchestrator.includes('dynamicCohortStalled'), 'dynamic replay must detect a zero-persistence no-progress loop')
-assert(orchestrator.includes('requeue=0'), 'terminal market-data failures must not self-requeue and exhaust broker quota')
+// S12 replay was retired on 2026-12-02: a leftover replay chunk drains without touching the lifecycle.
+const retiredS12Drain = orchestrator.slice(orchestrator.indexOf("if (msg.type === 's12_research_recovery' || msg.type === 's12_replay_backfill_chunk')"))
+assert(retiredS12Drain.length > 0 && !retiredS12Drain.slice(0, retiredS12Drain.indexOf('return')).includes('recordAllocatorEvLifecycle'),
+  'the retired replay chunk no longer writes allocator EV lifecycle rows')
+assert(orchestrator.includes('Retired S12 ${msg.type} drained without work'), 'leftover S12 replay messages are acknowledged without work')
 
 assert(
   lifecycle.includes("const learningDb = databaseForDataDomain(env, 'learning')") &&
@@ -136,10 +131,10 @@ assert(
   'EV lifecycle dates must be resolved from Learning/Ops D1, never the retired legacy DB mirror',
 )
 assert(
-  lifecycle.match(/loadSplitFusionSnapshotReplayCoverage\(env,/g)?.length === 1 &&
+  !lifecycle.includes('loadSplitFusionSnapshotReplayCoverage') &&
     !lifecycle.includes('loadFusionSnapshotReplayCoverage(db,') &&
     !lifecycle.includes('loadFusionSnapshotReplayCoverage(env.DB,'),
-  'EV lifecycle maturity selection and replay decisions must use the split Learning/Ops/Market read model',
+  'EV lifecycle no longer reads any S12 replay coverage (removed 2026-12-02), split or legacy',
 )
 assert(
   lifecycle.includes('status=success allocator EV lifecycle callback_observation=pending') &&
@@ -149,8 +144,7 @@ assert(
   'EV lifecycle watchdog must terminalize its own successful observation while preserving the underlying lifecycle state',
 )
 assert(
-  lifecycle.includes('status=success allocator EV lifecycle replay_dispatch=enqueued') &&
-    lifecycle.includes('status=success allocator EV lifecycle recovery_dispatch=post_verify_queued') &&
+  lifecycle.includes('status=success allocator EV lifecycle recovery_dispatch=post_verify_queued') &&
     lifecycle.includes('status=success allocator EV lifecycle recovery_dispatch=post_pipeline_queued') &&
     lifecycle.includes('status=failed allocator EV lifecycle post-verify authority mismatch'),
   'EV lifecycle watchdog must terminalize successful dispatches and keep authority mismatches failed',

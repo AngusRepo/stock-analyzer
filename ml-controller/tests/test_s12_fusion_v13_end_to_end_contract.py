@@ -69,12 +69,14 @@ def test_fusion_v14_is_l4_base_plus_one_residual_head_with_s12_shadow_only():
     assert "assistive_floor" not in builder
 
 
-def test_jobs_and_observability_drop_s12_candidate_stage_but_keep_research_replay():
+def test_jobs_and_observability_drop_s12_candidate_stage_and_retired_research_replay():
     orchestrator = _read("worker/src/lib/updateOrchestrator.ts")
     scheduler = _read("worker/src/lib/schedulerDependencyMap.ts")
     panel = _read("frontend/src/components/observability/ExecutionChainPanel.tsx")
 
-    assert "runS12ResearchStructureSnapshots" in orchestrator
-    assert "s12_research_recovery" in orchestrator
+    # S12 research recovery/replay were retired 2026-12-02: only a no-work drain for queued messages remains.
+    assert "runS12ResearchStructureSnapshots" not in orchestrator
+    assert "msg.type === 's12_research_recovery'" in orchestrator
+    assert "Retired S12 ${msg.type} drained without work" in orchestrator
     assert "s12_candidate_snapshot" not in scheduler
     assert "s12_candidate_snapshot" not in panel

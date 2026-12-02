@@ -81,3 +81,40 @@ test('a transient ticket write failure on a live ticket is rethrown, not acknowl
   }), /overloaded/)
   assert.equal(ran, 0)
 })
+
+test('a leftover retired S12 calibration delivery is acknowledged with a skipped ticket, not retried', async () => {
+  const ticket = { ticket_id: 'ticket-s12', run_id: 's12-run-1', status: 'queued' }
+  const sql: string[] = []
+  const bound: unknown[][] = []
+  const db = {
+    prepare: (text: string) => {
+      sql.push(text)
+      return {
+        bind: (...values: unknown[]) => {
+          bound.push(values)
+          return { run: async () => ({ meta: { changes: 1 } }), first: async () => ({ ...ticket, status: 'skipped' }) }
+        },
+      }
+    },
+  } as unknown as D1Database
+  const store = kv()
+  let ran = 0
+  const retired = {
+    ...message, runId: 's12-run-1', schedulerTicketId: 'ticket-s12', scheduledTask: 's12-smcvwap-calibration',
+  } as unknown as UpdateQueueMsg
+  await processDurableSchedulerTask(retired, { DB: db, KV: store.binding } as Bindings, {
+    runTask: async () => { ran += 1; return { summary: 'ok' } },
+  })
+  assert.equal(ran, 0)
+  assert.deepEqual(store.puts, [])
+  assert.ok(sql.some((text) => /UPDATE scheduler_execution_tickets_v1/.test(text)))
+  assert.equal(bound[0]?.[0], 'skipped')
+})
+
+test('a leftover retired S12 calibration delivery without a ticket touches no binding', async () => {
+  const trap = new Proxy({}, { get: () => { throw new Error('binding touched') } })
+  const retired = {
+    type: 'scheduled_admin_task', cursor: 0, triggerTime: '2026-11-29', scheduledTask: 's12-smcvwap-calibration',
+  } as unknown as UpdateQueueMsg
+  await processDurableSchedulerTask(retired, { DB: trap, KV: trap } as unknown as Bindings)
+})

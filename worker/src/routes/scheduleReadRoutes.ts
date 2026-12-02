@@ -16,9 +16,7 @@ interface ScheduleRow {
 }
 
 /** Manifest job behind a gcp_scheduler row whose job id is not its task name. */
-export const SCHEDULE_ROW_MANIFEST_JOB: Readonly<Record<string, string>> = {
-  's12-smcvwap-calibration': 'weekly-s12-smcvwap-calibration',
-}
+export const SCHEDULE_ROW_MANIFEST_JOB: Readonly<Record<string, string>> = {}
 
 // gcp_scheduler rows take tw_time from the manifest wherever manifestTwWindow can read the cron;
 // the remaining literal labels are weekly, monthly or minute-list crons it does not parse.
@@ -63,7 +61,6 @@ const schedule: ScheduleRow[] = [
   { task: 'weekly-backtest', tw_time: 'Sunday 06:00', owner: 'gcp_scheduler', parameter_mode: 'research_sweep', layer: 'L2/L3 model evidence', description: 'Lightweight validation, backtest, Monte Carlo, and PBO.' },
   { task: 'alpha-quality', tw_time: 'Sunday 06:00', owner: 'gcp_scheduler', parameter_mode: 'adaptive_learning', layer: 'L2/L3 model evidence', description: 'Alpha bucket and regime quality monitor.' },
   { task: 'weekly-optuna', tw_time: 'Sunday 06:30', owner: 'gcp_scheduler', parameter_mode: 'research_sweep', layer: 'meta policy', description: 'Controller-owned weekly Optuna/GA calibration; Worker triggers but does not fan out.' },
-  { task: 's12-smcvwap-calibration', tw_time: 'Sunday 06:45 (monthly cadence after first Saturday)', owner: 'gcp_scheduler', parameter_mode: 'adaptive_learning', layer: 'meta policy', description: 'Walk-forward S12 Taiwan-equity policy calibration with automatic guarded promotion and last-known-good fallback.' },
   { task: 'adaptive-meta-policy-replay', tw_time: 'Sunday 06:40', owner: 'gcp_scheduler', parameter_mode: 'adaptive_learning', layer: 'meta policy', description: 'Guarded dynamic replay with 2-pass 5% canary, 4-pass capped activation, and automatic rollback on failed/stale evidence.' },
   { task: 'linucb-multiplier-replay', tw_time: 'Sunday 06:50', owner: 'gcp_scheduler', parameter_mode: 'research_sweep', layer: 'meta policy', description: 'Persisted evidence-only active-8 LinUCB weight-multiplier replay for bandit_* L2 constants.' },
   { task: 'monthly-strategy-mining', tw_time: 'first Saturday 10:00', owner: 'gcp_scheduler', parameter_mode: 'research_sweep', layer: 'governance', description: 'Monthly pymoo NSGA-III + novelty strategy mining preflight, FinLab validation contract, and promotion ledger evidence.' },

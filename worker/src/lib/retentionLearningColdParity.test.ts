@@ -12,7 +12,6 @@ import { archivedLearningRows, findArchivedLearningRow } from './retentionLearni
 import { LEARNING_DRAIN_SPECS, resolveLearningDrainSource, S12_STRUCTURE_LIVE_SOURCES } from './retentionLearningDrainGates'
 import { retentionR2PolicyConfig } from './retentionArchiveOnly'
 import { releaseArchivedRows } from './retentionSourceRelease'
-import { mergeArchivedS12Evidence } from './retentionS12StructureReader'
 import { archivedS12ReplayChunks } from './retentionS12ReplayReader'
 import { buildBoundedRetentionSelect } from './retentionExactRows'
 import { sha256Text } from './datasetSnapshots'
@@ -243,7 +242,7 @@ function structure(id: number, source: string, patch: Record<string, unknown> = 
     raw_json: JSON.stringify({ n: id, pad: 'x'.repeat(200) }), updated_at: '2026-06-03 09:00:00', created_at: '2026-06-03 09:00:00', ...patch }
 }
 
-test('s12_structure_snapshots (NEW-Q14 plan B): live paper sources never drain; Worker readers keep parity', async () => {
+test('s12_structure_snapshots (NEW-Q14 plan B): live paper sources never drain; drained rows keep hot/cold parity', async () => {
   const f = fixture(['s12_structure_snapshots'])
   try {
     insert(f.sql, 's12_structure_snapshots', structure(1, 's12_candidate_snapshot'))
@@ -251,17 +250,11 @@ test('s12_structure_snapshots (NEW-Q14 plan B): live paper sources never drain; 
     S12_STRUCTURE_LIVE_SOURCES.forEach((source, i) => insert(f.sql, 's12_structure_snapshots', structure(10 + i, source)))
     insert(f.sql, 's12_structure_snapshots', structure(20, 's12_candidate_snapshot', { trade_date: '2026-10-20' }))
     const before = f.hotRead('s12_structure_snapshots', 'trade_date')
-    const evidenceBefore = await mergeArchivedS12Evidence(f.env, f.db, '2026-06-03', ['2301'],
-      f.sql.prepare("SELECT symbol,source,state,ready,invalidated,updated_at,id FROM s12_structure_snapshots WHERE trade_date='2026-06-03' AND symbol='2301'").all() as any[])
     f.gate('s12_structure_snapshots', 120)
     const result = await f.drain()
     assert.equal(result.status, 'success')
     const { after } = await assertParity(f, 's12_structure_snapshots', 'trade_date', before, 2)
     assert.deepEqual(after.filter(r => (S12_STRUCTURE_LIVE_SOURCES as readonly string[]).includes(String(r.source))).length, S12_STRUCTURE_LIVE_SOURCES.length)
-    // The existing production reader (strategy hydration) sees the same winner from cold storage.
-    const evidenceAfter = await mergeArchivedS12Evidence(f.env, f.db, '2026-06-03', ['2301'], [])
-    assert.deepEqual(evidenceAfter.map(r => ({ ...r })), evidenceBefore.map(r => ({ ...r })))
-    assert.equal(evidenceAfter.length, 1)
   } finally { f.sql.close() }
 })
 

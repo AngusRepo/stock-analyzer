@@ -13,7 +13,6 @@ const REQUIRED_TASKS: Record<CadenceReadiness, string[]> = {
     'weekly-cleanup',
     'weekly-backtest',
     'alpha-quality',
-    's12-smcvwap-calibration',
     'active8-oof-weekly',
   ],
   monthly: [

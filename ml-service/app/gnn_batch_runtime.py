@@ -101,6 +101,11 @@ def _build_graphsage_ranker(config: dict):
         raise RuntimeError("GraphSAGE artifact architecture missing n_features")
     hidden_dim = int(config.get("hidden_dim") or 64)
     dropout = float(config.get("dropout") or 0.0)
+    # C28-10: an artifact without conv2_activation (every artifact trained before the fix) keeps relu.
+    conv2_activation = str(config.get("conv2_activation") or "relu")
+    if conv2_activation not in ("relu", "leaky_relu_0.01"):
+        raise RuntimeError(f"GraphSAGE artifact conv2_activation unsupported: {conv2_activation}")
+    leaky = conv2_activation == "leaky_relu_0.01"
 
     class GraphSAGERankModel(nn.Module):
         def __init__(self):
@@ -113,7 +118,8 @@ def _build_graphsage_ranker(config: dict):
         def forward(self, x, edge_index):
             h = self.conv1(x, edge_index).relu()
             h = self.dropout(h)
-            h = self.conv2(h, edge_index).relu()
+            h = self.conv2(h, edge_index)
+            h = torch.nn.functional.leaky_relu(h, 0.01) if leaky else h.relu()
             return torch.sigmoid(self.head(h)).reshape(-1)
 
     return GraphSAGERankModel()

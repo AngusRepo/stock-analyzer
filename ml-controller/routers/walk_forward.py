@@ -57,6 +57,12 @@ class WalkForwardRequest(BaseModel):
     # market-conditioner challenger the roster selects full-fits later through the release (N13).
     challenger_models: list[str] = Field(default_factory=list)
     challenger_models_disabled: bool = False
+    # C28-11 research A/B arms (ml-service app.research_arms): fold OOF only, spawned by the Modal
+    # orchestrator after the manifest is published; never in the manifest, S, full-fit or the bundle.
+    # Unset = every registered arm (R33 only); the fields reach the payload only when set.
+    research_arms: list[str] | None = None
+    research_arms_disabled: bool = False
+    research_arms_deadline_utc: str | None = None
 
 
 def _window_split_key(window) -> tuple[str, str, str, str]:
@@ -439,6 +445,13 @@ async def walk_forward_run(req: WalkForwardRequest):
             "fs_force_refresh": req.fs_force_refresh,
             **({"challenger_models": list(req.challenger_models)} if req.challenger_models else {}),
             **({"challenger_models_disabled": True} if req.challenger_models_disabled else {}),
+            # The env switch covers every dispatch path (monthly lifecycle and direct /run); the request
+            # fields win over it.
+            **_r33_research_arm_options(),
+            **({"research_arms": list(req.research_arms)} if req.research_arms is not None else {}),
+            **({"research_arms_disabled": True} if req.research_arms_disabled else {}),
+            **({"research_arms_deadline_utc": req.research_arms_deadline_utc}
+               if req.research_arms_deadline_utc else {}),
         })
         fn_call_id = getattr(fn_call, "object_id", None) or str(fn_call)
     except Exception as e:
@@ -2924,6 +2937,17 @@ def _r33_challenger_models() -> list[str]:
 def _r33_challengers_disabled() -> bool:
     """Kill switch: an empty override cannot turn the Modal lifecycle slots off."""
     return os.environ.get("R33_OOF_CHALLENGERS_DISABLED", "").strip() == "1"
+
+
+def _r33_research_arm_options() -> dict:
+    """C28-11 research arms: on by default. R33_RESEARCH_ARMS_DISABLED=1 turns them off,
+    R33_RESEARCH_ARMS=a,b runs a subset, R33_RESEARCH_ARMS_DEADLINE_UTC overrides the hard stop."""
+    if os.environ.get("R33_RESEARCH_ARMS_DISABLED", "").strip() == "1":
+        return {"research_arms_disabled": True}
+    names = [name.strip() for name in os.environ.get("R33_RESEARCH_ARMS", "").split(",") if name.strip()]
+    deadline = os.environ.get("R33_RESEARCH_ARMS_DEADLINE_UTC", "").strip()
+    return {**({"research_arms": names} if names else {}),
+            **({"research_arms_deadline_utc": deadline} if deadline else {})}
 OOF_MIN_MATURE_SESSIONS = (
     OOF_TRAIN_SESSIONS + OOF_TEST_SESSIONS * OOF_PROMOTION_MIN_FOLDS
 )

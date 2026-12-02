@@ -7,6 +7,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def _load_proxy_main():
     path = Path(__file__).resolve().parents[1] / "main.py"
@@ -16,6 +18,12 @@ def _load_proxy_main():
     spec.loader.exec_module(module)
     return module
 
+
+
+@pytest.fixture(autouse=True)
+def _market_tickers_opted_in(monkeypatch):
+    # Production default is off (opt-in); these tests exercise the enabled path unless they override it.
+    monkeypatch.setenv("SHIOAJI_MARKET_TICKERS_ENABLED", "1")
 
 FAKE_SJ = SimpleNamespace(
     constant=SimpleNamespace(
@@ -378,6 +386,22 @@ def test_watchdog_hook_returns_without_waiting_for_market_subscribe(monkeypatch)
     assert proxy.schedule_market_ticker_subscriptions() is False  # one pass at a time
     proxy._market_subscribe_thread.join(timeout=5)
     assert all(item["subscribed"] for item in proxy.market_ticker_health_summary()["tickers"].values())
+
+
+def test_market_tickers_default_off_when_env_unset(monkeypatch):
+    proxy = _load_proxy_main()
+    monkeypatch.delenv("SHIOAJI_MARKET_TICKERS_ENABLED", raising=False)
+    assert proxy.market_tickers_enabled() is False
+    fake = _connect(proxy, monkeypatch, FakeApi())
+    monkeypatch.setattr(proxy, "is_market_hours", lambda: True)
+    proxy.subscribed.add("0050")
+    assert "quote_idx_v1" not in fake.callbacks and "tick_fop_v1" not in fake.callbacks
+    assert proxy.schedule_market_ticker_subscriptions() is False
+    assert fake.subscribe_calls == []
+    assert proxy.market_ticker_health_summary()["enabled"] is False
+    for value in ("1", "true", "on"):
+        monkeypatch.setenv("SHIOAJI_MARKET_TICKERS_ENABLED", value)
+        assert proxy.market_tickers_enabled() is True
 
 
 def test_kill_switch_disables_callbacks_subscriptions_and_display(monkeypatch):

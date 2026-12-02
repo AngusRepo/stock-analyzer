@@ -769,7 +769,8 @@ MARKET_SUBSCRIPTION_HEADROOM = 10
 
 
 def market_tickers_enabled() -> bool:
-    return os.environ.get("SHIOAJI_MARKET_TICKERS_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+    # Opt-in: off unless the env is explicitly set (M1-c turns it on after the deploy is verified).
+    return os.environ.get("SHIOAJI_MARKET_TICKERS_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def stream_subscription_limit() -> int:

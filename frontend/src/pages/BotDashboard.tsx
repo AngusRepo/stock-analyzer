@@ -33,7 +33,7 @@ import { SimRoom, Sparkline, type DailyBar } from '@/components/simroom/SimRoom'
 import { buildCompletedRow, buildSimRow, defaultView, isClosedDay, marketTrend, selectSimQuote, sessionPhase, twClock, type SimroomView, type TwClock } from '@/lib/simroomModel'
 import { DataState } from '@/components/ui/data-state'
 import { StatusBadge, StatusIcon, StatusText } from '@/components/ui/status'
-import { priceToneClass, STATUS_CHIP } from '@/lib/colorTokens'
+import { priceToneClass, type StatusTone } from '@/lib/colorTokens'
 import { gateCalibrationView } from '@/lib/gateCalibrationView'
 import { formatDate, formatDateShort, formatNumber, formatPrice, formatSignedPct, formatSignedTwd, formatTime } from '@/lib/format'
 import { humanEntryReason, humanExitReason, humanOrderReason } from '@/lib/orderReason'
@@ -267,12 +267,11 @@ function Kpi({ label, sub, className, children }: { label: string; sub?: string;
   )
 }
 
-function executionToneClass(tone: string): string {
-  if (tone === 'ok') return STATUS_CHIP.ok
-  if (tone === 'warn') return STATUS_CHIP.warn
-  if (tone === 'error') return STATUS_CHIP.fail
-  if (tone === 'info') return STATUS_CHIP.na
-  return STATUS_CHIP.na
+function executionStatusTone(tone: string): StatusTone {
+  if (tone === 'ok') return 'ok'
+  if (tone === 'warn') return 'warn'
+  if (tone === 'error') return 'fail'
+  return 'na'
 }
 
 function usePaperDisplayQuotes(symbols: string[]) {
@@ -540,7 +539,16 @@ function PositionsTable() {
   let totalCostBasis = 0
 
   return (
-    <div>
+    <div className="text-[0.8125rem]">
+      {/* 欄頭只出一次（桌機）；每檔第一行與合計列共用 POSITION_COLS，欄寬一致。 */}
+      <div className={`hidden border-b border-border/60 px-4 py-1.5 text-xs text-muted-foreground md:grid ${POSITION_COLS}`}>
+        <span>標的</span>
+        <span className="text-right">股數</span>
+        <span className="text-right">含費均成本</span>
+        <span className="text-right">現價</span>
+        <span className="text-right">未實現 %</span>
+        <span className="text-right">未實現金額</span>
+      </div>
       <div className="divide-y divide-border/60">
         {positions.map((position: any) => {
           const live = currentDisplayPrice(positionQuotes?.prices?.[position.symbol],
@@ -567,76 +575,85 @@ function PositionsTable() {
             ? Math.round((Date.now() - new Date(p.entry_date).getTime()) / 86400000)
             : null
 
+          // 沒有價格軸時的出場資訊：防守價與出場規則用同一種 key/value 小格。防守價一律列出（沒有就寫「—」，看得出沒有停損）。
+          const exitCells: Array<{ k: string; v: string; tone: string; sub?: string | null }> = swingView ? [] : [
+            riskPlan.stop
+              ? { k: '防守價', v: `$${riskPlan.stop}`, tone: riskPlan.stopTone === 'warn' ? 'text-warn' : 'text-down', sub: riskPlan.stopSource }
+              : { k: '防守價', v: '—', tone: 'text-muted-foreground', sub: riskPlan.stopSource },
+            ...(riskPlan.tp1 ? [{ k: riskPlan.fusionV2 ? 'Fusion TP1' : riskPlan.primaryS12 ? 'S12 TP1' : 'T1', v: `$${riskPlan.tp1}`, tone: riskPlan.tp1Hit ? 'text-muted-foreground line-through' : 'text-up' }] : []),
+            ...(riskPlan.tp2 ? [{ k: riskPlan.primaryS12 ? 'S12 主出場' : 'T2', v: `$${riskPlan.tp2}`, tone: 'text-up' }] : []),
+            ...(riskPlan.tp3 ? [{ k: 'TP3', v: `$${riskPlan.tp3}`, tone: 'text-up' }] : []),
+            ...(riskPlan.tp4 ? [{ k: 'TP4', v: `$${riskPlan.tp4}`, tone: 'text-up' }] : []),
+            // 近端壓力的來源獨立顯示：只有來源、沒有價格時也要留著那行字。
+            ...(riskPlan.nearPressure || riskPlan.nearPressureSource ? [{ k: 'S12 近端壓力', v: riskPlan.nearPressure ? `$${riskPlan.nearPressure}` : '—', tone: riskPlan.nearPressure ? 'text-warn' : 'text-muted-foreground', sub: riskPlan.nearPressureSource }] : []),
+          ]
+          const hints = [
+            s12HoldingDefense && { key: 's12', tone: s12HoldingDefense.tone, label: <>S12 持倉分析：{s12HoldingDefense.label}</>, description: s12HoldingDefense.description },
+            riskContractBadge && { key: 'contract', tone: riskContractBadge.tone, label: <>止損 / 停利 contract：{riskContractBadge.label}</>, description: riskContractBadge.description },
+          ].filter(Boolean) as Array<{ key: string; tone: string; label: ReactNode; description: string }>
+
           return (
-            <div key={p.symbol} className="px-4 py-2.5 text-[13px]">
-              <div className="flex flex-wrap items-start gap-x-6 gap-y-1.5">
-                <div className="min-w-[8.5rem]">
+            <div key={p.symbol} className="px-4 py-3">
+              <div className={`grid grid-cols-2 gap-x-4 gap-y-2 md:items-baseline md:gap-y-0 ${POSITION_COLS}`}>
+                <PosCell label="標的">
                   <span className="sv-num font-medium text-foreground">{p.symbol}</span> <span className="text-foreground">{p.name}</span>
                   {!swingView && daysHeld != null && <div className="text-xs text-muted-foreground">持有 {daysHeld} 天</div>}
-                </div>
-                <PosCell label="股數"><span className="sv-num">{lots}</span></PosCell>
-                <PosCell label="含費均成本"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
-                <PosCell label="現價">
-                  <span className="sv-num">${fmt(current, 1)}</span>{' '}
-                  <span className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
-                    {p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}
-                    {p.quote_as_of ? ` · ${formatTwDateTimeShort(p.quote_as_of)}` : ''}
-                  </span>
                 </PosCell>
-                <PosCell label="未實現" className="ml-auto text-right">
-                  <span className={`sv-num ${pctClass(pnlPct)}`}>{pnlPct >= 0 ? '+' : ''}{(pnlPct * 100).toFixed(2)}%</span>{' '}
-                  <span className={`text-xs sv-num ${pctClass(pnlAmt)}`}>{formatSignedTwd(Math.round(pnlAmt))}</span>
+                <PosCell label="股數" className="md:text-right"><span className="sv-num">{lots}</span></PosCell>
+                <PosCell label="含費均成本" className="md:text-right"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
+                <PosCell label="現價" className="md:text-right">
+                  <span className="sv-num">${fmt(current, 1)}</span>
+                  <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
+                    <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
+                    {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
+                  </div>
+                </PosCell>
+                <PosCell label="未實現 %" className="md:text-right">
+                  <span className={`sv-num font-medium ${pctClass(pnlPct)}`}>{pnlPct >= 0 ? '+' : ''}{(pnlPct * 100).toFixed(2)}%</span>
+                </PosCell>
+                <PosCell label="未實現金額" className="md:text-right">
+                  <span className={`sv-num ${pctClass(pnlAmt)}`}>{formatSignedTwd(Math.round(pnlAmt))}</span>
                 </PosCell>
               </div>
-              <div className="mt-2 grid gap-x-6 gap-y-2 text-xs sm:grid-cols-3">
-                <PosCell label="L4 持倉判斷">
-                  <div className="text-[13px] font-medium">{l4.label}</div>
+              {/* 第二層固定兩欄：左 L4 持倉判斷、右出場資訊。 */}
+              <div className="mt-3 grid gap-x-6 gap-y-3 text-xs md:grid-cols-2">
+                <div className="min-w-0">
+                  <div className="text-muted-foreground">L4 持倉判斷</div>
+                  <div className="mt-1 text-[0.8125rem] font-medium text-foreground">{l4.label}</div>
                   {l4.weights && <div className="mt-0.5 sv-num">{l4.weights}</div>}
-                  <div className="mt-0.5 text-muted-foreground">{l4.detail}</div>
-                </PosCell>
-                {swingView ? (
-                  <PosCell label="出場價格軸" className="sm:col-span-2">
-                    <SwingExitAxis view={swingView} cost={entry} current={current} />
-                  </PosCell>
-                ) : <>
-                <PosCell label="防守價">
-                  {riskPlan.stop ? (
-                    <>
-                      <div className={`sv-num text-[13px] ${riskPlan.stopTone === 'warn' ? 'text-warn' : 'text-down'}`}>${riskPlan.stop}</div>
-                      {riskPlan.stopSource && <div className="mt-0.5 text-muted-foreground">{riskPlan.stopSource}</div>}
-                    </>
-                  ) : <span className="text-muted-foreground">—</span>}
-                </PosCell>
-                <PosCell label="出場規則">
-                  {riskPlan.tp1 && (
-                    <div className={`sv-num ${riskPlan.tp1Hit ? 'text-muted-foreground line-through' : 'text-up'}`}>
-                      {riskPlan.fusionV2 ? 'Fusion TP1' : riskPlan.primaryS12 ? 'S12 TP1' : 'T1'} ${riskPlan.tp1}
+                  <div className="mt-0.5 leading-5 text-muted-foreground">{l4.detail}</div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-muted-foreground">{swingView ? '出場價格軸' : '出場規則'}</div>
+                  {swingView ? (
+                    <div className="mt-1"><SwingExitAxis view={swingView} cost={entry} current={current} /></div>
+                  ) : (
+                    <div className="mt-1 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                      {exitCells.map((c) => (
+                        <div key={c.k} className="min-w-0 rounded bg-muted/40 px-2 py-1">
+                          <div className="text-muted-foreground">{c.k}</div>
+                          <div className={`sv-num text-[0.8125rem] font-medium ${c.tone}`}>{c.v}</div>
+                          {c.sub && <div className="mt-0.5 break-words text-muted-foreground">{c.sub}</div>}
+                        </div>
+                      ))}
+                      {riskPlan.tpSource && (
+                        <div className="col-span-full min-w-0 rounded bg-muted/40 px-2 py-1">
+                          <span className="text-muted-foreground">來源 </span><span className="[overflow-wrap:anywhere]">{riskPlan.tpSource}</span>
+                        </div>
+                      )}
                     </div>
                   )}
-                  {riskPlan.tp2 && <div className="sv-num text-up">{riskPlan.primaryS12 ? 'S12 主出場' : 'T2'} ${riskPlan.tp2}</div>}
-                  {riskPlan.tp3 && <div className="sv-num text-up">TP3 ${riskPlan.tp3}</div>}
-                  {riskPlan.tp4 && <div className="sv-num text-up">TP4 ${riskPlan.tp4}</div>}
-                  {riskPlan.nearPressure && <div className="sv-num text-warn">S12 近端壓力 ${riskPlan.nearPressure}</div>}
-                  {riskPlan.nearPressureSource && <div className="mt-0.5 text-muted-foreground">{riskPlan.nearPressureSource}</div>}
-                  {riskPlan.tpSource && <div className="mt-0.5 text-muted-foreground">{riskPlan.tpSource}</div>}
-                  {!riskPlan.tp1 && !riskPlan.tp2 && !riskPlan.tp3 && !riskPlan.tp4 && !riskPlan.tpSource && !riskPlan.nearPressure && <span className="text-muted-foreground">—</span>}
-                </PosCell>
-                </>}
+                </div>
               </div>
-              {(s12HoldingDefense || riskContractBadge) && (
-                <div className="mt-2 grid grid-cols-1 gap-1.5">
-                  {s12HoldingDefense && (
-                    <div className={['border-0 border-l-2 px-3 py-1 text-xs leading-5', executionToneClass(s12HoldingDefense.tone)].join(' ')}>
-                      <span className="font-semibold">S12 持倉分析：{s12HoldingDefense.label}</span>
-                      <span className="ml-2 text-muted-foreground">{s12HoldingDefense.description}</span>
+              {/* S12 持倉分析與止損／停利 contract：同一種提示列，狀態 chip 在上、說明在下吃滿整列寬（全文顯示，不截字、不只放 title）。 */}
+              {hints.length > 0 && (
+                <div className="mt-3 space-y-2 text-xs">
+                  {hints.map((h) => (
+                    <div key={h.key} className="min-w-0">
+                      <StatusBadge tone={executionStatusTone(h.tone)} className="whitespace-normal font-medium">{h.label}</StatusBadge>
+                      <p className="mt-1 leading-5 text-muted-foreground [overflow-wrap:anywhere]">{h.description}</p>
                     </div>
-                  )}
-                  {riskContractBadge && (
-                    <div className={['border-0 border-l-2 px-3 py-1 text-xs leading-5', executionToneClass(riskContractBadge.tone)].join(' ')}>
-                      <span className="font-semibold">止損 / 停利 contract：{riskContractBadge.label}</span>
-                      <span className="ml-2 text-muted-foreground">{riskContractBadge.description}</span>
-                    </div>
-                  )}
+                  ))}
                 </div>
               )}
             </div>
@@ -644,25 +661,27 @@ function PositionsTable() {
         })}
       </div>
 
-      {/* Summary bar */}
-      <div className="flex items-center justify-between border-t border-border px-3 py-2 text-xs">
-        <div className="flex gap-4">
-          <span className="text-muted-foreground">持倉 <span className="text-foreground/80">{positions.length}</span> 檔</span>
-          <span className="text-muted-foreground">成本 <span className="text-foreground/80">${fmt(Math.round(totalCostBasis))}</span></span>
-        </div>
-        <div className="flex gap-4">
-          <span className="text-muted-foreground">未實現 <span className={pctClass(totalUnrealized)}>{formatSignedTwd(Math.round(totalUnrealized))}</span></span>
-        </div>
+      {/* 合計列：跟欄位對齊（成本在含費均成本欄、未實現在未實現金額欄）。 */}
+      <div className={`grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border px-4 py-2 text-xs ${POSITION_COLS}`}>
+        <span className="col-span-2 text-muted-foreground md:col-span-1">持倉 <span className="text-foreground/80">{positions.length}</span> 檔</span>
+        <span className="hidden md:block" />
+        <span className="text-muted-foreground md:text-right">成本 <span className="sv-num text-foreground/80">${fmt(Math.round(totalCostBasis))}</span></span>
+        <span className="hidden md:block" />
+        {/* 未實現合計跨「未實現 %」與「未實現金額」兩欄，768 寬也不折行。 */}
+        <span className="whitespace-nowrap text-muted-foreground md:col-span-2 md:text-right">未實現 <span className={`sv-num ${pctClass(totalUnrealized)}`}>{formatSignedTwd(Math.round(totalUnrealized))}</span></span>
       </div>
     </div>
   )
 }
 
-/** 持倉的一格：小標在上、數值在下。 */
+/** 持倉第一行與欄頭、合計列共用的欄寬（md 以上）：標的｜股數｜含費均成本｜現價｜未實現 %｜未實現金額。 */
+const POSITION_COLS = 'md:grid-cols-[minmax(0,1.5fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_minmax(0,1fr)]'
+
+/** 持倉的一格：窄螢幕小標在上、數值在下；桌機欄頭已寫，格內小標隱藏。 */
 function PosCell({ label, className = '', children }: { label: string; className?: string; children: ReactNode }) {
   return (
     <div className={`min-w-0 ${className}`}>
-      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="text-xs text-muted-foreground md:hidden">{label}</div>
       <div>{children}</div>
     </div>
   )

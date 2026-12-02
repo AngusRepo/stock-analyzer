@@ -463,3 +463,48 @@ export function marketTrend(items: any[]): { ratioPct: number; close: number; ma
   }
   return null
 }
+
+// ─── 明細卡去重 ──────────────────────────────────────────────────────────────
+/** 明細卡數值格裡可能和進場條件重複的欄位。 */
+export type DetailDuplicateField = 'orh' | 'chase' | 'vwap' | 'limitUp' | 'weight' | 'finalizedAt'
+
+/**
+ * 條件裡「門檻」那段的價格：bullet 條件（觸 ORH、≥VWAP）用 bullet.threshold；其他取「標籤 $數字」。
+ * 只比門檻，不拿整段文字比，避免「檢查價」剛好等於門檻、或門檻寫「未記錄」時誤判。尚未檢查的條件畫面只列名稱，回 null。
+ */
+export function conditionThresholdPrice(c: SimCondition | undefined, label: string): number | null {
+  if (!c || c.tone === 'na') return null
+  if (c.bullet && (c.key === 'or_touch' || c.key === 'vwap')) {
+    const t = Number(c.bullet.threshold)
+    return Number.isFinite(t) ? t : null
+  }
+  const m = c.value.match(new RegExp(`${label} \\$(\\d+(?:\\.\\d+)?)`))
+  return m ? Number(m[1]) : null
+}
+
+const DETAIL_PRICE_SOURCES: Record<'orh' | 'chase' | 'vwap' | 'limitUp', Array<[key: string, label: string]>> = {
+  orh: [['opening_limit', 'ORH'], ['or_touch', 'ORH']],
+  chase: [['chase', '上限']],
+  vwap: [['vwap', 'VWAP']],
+  limitUp: [['opening_limit', '漲停'], ['buy_limit', '漲停']],
+}
+
+/**
+ * 明細卡數值格要省略的欄位：進場條件已寫出同一個數字（兩位小數相同）才省略，其餘照列。
+ * S12 的追價上限來自 S12 結構（chase_ceiling），條件裡的「≤追價上限」是 OR15 的檢查，不算同一個數，不省略。
+ */
+export function detailDuplicates(row: SimRow): Set<DetailDuplicateField> {
+  const out = new Set<DetailDuplicateField>()
+  const cond = (key: string) => row.conditions[CONDITION_KEYS.indexOf(key)]
+  for (const field of ['orh', 'chase', 'vwap', 'limitUp'] as const) {
+    const value = row[field]
+    if (value == null || (field === 'chase' && row.owner === 's12')) continue
+    if (DETAIL_PRICE_SOURCES[field].some(([key, label]) => conditionThresholdPrice(cond(key), label)?.toFixed(2) === value.toFixed(2))) out.add(field)
+  }
+  const plan = cond('plan')
+  if (plan && plan.tone !== 'na') {
+    if (row.weight != null && plan.value.includes(`權重 ${(row.weight * 100).toFixed(2)}%`)) out.add('weight')
+    if (row.finalizedAt && plan.value.includes('封存')) out.add('finalizedAt')
+  }
+  return out
+}

@@ -10,6 +10,7 @@ The roster is the sealed bundle's (its serving table's model_order). ml:adaptive
 meta_layer is not written or compared: its roster fields are a descriptive echo (Q7 A).
 """
 from copy import deepcopy
+import math
 
 from services.paired_nav_journal import digest
 
@@ -17,6 +18,10 @@ SCHEMA = 'r33-cutover-switch-packet-v1'
 STEPS = ('kv-config', 'admission', 'grant', 'r33-row', 'promotion')
 IDENTITY_KEYS = ('artifact_id', 'cohort_id', 'payload_checksum', 'base_artifact_set_checksum')
 EXIT_FIELDS = ('swingHardStopPct', 'swingMaxHoldSessions')
+CONFIG_CHANGES_SCHEMA = 'r33-cutover-config-changes-v1'
+LOSS_GUARD_PATH = 'trading:config.circuit.lossGuard'
+LOSS_GUARD_FIELDS = ('lookbackSessions', 'releaseAfterSessions', 'channel', 'minimumLossValue',
+                     'minimumClosedTrades', 'maximumClosedTrades', 'scale')
 
 
 def _fail(reason):
@@ -260,20 +265,98 @@ def check_prior(prior, *, live_prior, merged_config, admission, pointer):
         raise _fail('prior_candidate_not_live_pointer')
 
 
+def _int(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def validate_loss_guard(policy):
+    """The Worker's P5 window check (riskChecks/p5Losses.ts evaluateBoundedLosses), field for field.
+
+    The kv-config step writes KV directly (no Worker admin validation) and riskChain throws on a bad
+    window, so the controller refuses it first. Exactly the Worker's seven fields.
+    """
+    if (not isinstance(policy, dict) or set(policy) != set(LOSS_GUARD_FIELDS)
+            or not _int(policy['lookbackSessions'], 1, 60)
+            or not _int(policy['releaseAfterSessions'], 1, policy['lookbackSessions'])
+            or not _int(policy['minimumClosedTrades'], 3, 100)
+            or not _int(policy['maximumClosedTrades'], policy['minimumClosedTrades'], 100)
+            or not _number(policy['scale']) or not 0 < policy['scale'] <= 1
+            or not _number(policy['minimumLossValue']) or policy['minimumLossValue'] < 0
+            or policy['channel'] not in ('stopouts', 'net_pnl')):
+        raise _fail('loss_guard_invalid')
+    return policy
+
+
+def check_config_changes(changes):
+    """An r33-cutover-config-changes-v1 file's own shape: schema, CONFIG_CHANGE_PATHS paths and the lossGuard window."""
+    from services.r33_cutover import CONFIG_CHANGE_PATHS
+    if (not isinstance(changes, dict) or changes.get('schema_version') != CONFIG_CHANGES_SCHEMA
+            or set(changes) != {'schema_version', 'card', 'source_reference', 'remove', 'set'}
+            or not isinstance(changes['source_reference'], str) or not changes['source_reference'].strip()
+            or not isinstance(changes['remove'], list) or not isinstance(changes['set'], dict)):
+        raise _fail('config_changes_schema')
+    paths = [*changes['remove'], *changes['set']]
+    if (not paths or not all(isinstance(path, str) for path in paths) or len(set(paths)) != len(paths)
+            or not set(paths) <= set(CONFIG_CHANGE_PATHS)):
+        raise _fail('config_changes_paths')
+    for path, value in changes['set'].items():
+        if value is None:
+            raise _fail('config_changes_set_null:' + path)
+        if path == LOSS_GUARD_PATH:
+            validate_loss_guard(value)
+    return changes
+
+
+def config_changes_state(merged, changes):
+    """'applied' when every operation is already live in merged (each removed path absent, each set value
+    equal), 'pending' when none is, 'partial' otherwise. A file with a bad shape raises (check_config_changes)."""
+    from services.r33_cutover import _ABSENT, _get
+    check_config_changes(changes)
+    live = [_get(merged, path) is _ABSENT for path in changes['remove']]
+    live += [_get(merged, path) == value for path, value in changes['set'].items()]
+    return 'applied' if all(live) else 'pending' if not any(live) else 'partial'
+
+
+def apply_config_changes(merged, changes):
+    """The merged config with one reviewed CONFIG_CHANGE_PATHS change: removals, then values.
+
+    Each path must really change (a removal of an absent path or a value already live is refused),
+    so a changes file can ride exactly one cutover.
+    """
+    from services.r33_cutover import _ABSENT, _get, _set
+    check_config_changes(changes)
+    result = deepcopy(merged)
+    for path in changes['remove']:
+        if _get(result, path) is _ABSENT:
+            raise _fail('config_changes_remove_absent:' + path)
+        _set(result, path, _ABSENT)
+    for path, value in changes['set'].items():
+        if _get(result, path) == value:
+            raise _fail('config_changes_set_unchanged:' + path)
+        _set(result, path, value)
+    return result
+
+
 def next_raw_config(raw, next_merged):
     """Raw KV with only the scope paths set to their next merged values; Worker merging does the rest.
 
     The policy block has no Worker default, so the raw block must already be the whole merged one.
+    A CONFIG_CHANGE_PATHS path may be absent: the Worker merges it only when trading:config stores it.
     """
-    from services.r33_cutover import SCOPE_PATHS, _ABSENT, _get, _set, changed_paths
+    from services.r33_cutover import CONFIG_CHANGE_PATHS, SCOPE_PATHS, _ABSENT, _get, _set, changed_paths
     if raw.get('l4Distribution') is None:
         raise _fail('raw_policy_missing')
     result = deepcopy(raw)
     for path in SCOPE_PATHS:
         value = _get(next_merged, path)
-        if value is _ABSENT:
+        if value is _ABSENT and path not in CONFIG_CHANGE_PATHS:
             raise _fail('next_config_missing:' + path)
-        _set(result, path, value)
+        if _get(result, path) != value:
+            _set(result, path, value)
     changed_paths(raw, result)
     return result
 
@@ -281,14 +364,16 @@ def next_raw_config(raw, next_merged):
 def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current_plan_id, bundle, bundle_path,
             bundle_sha256, serving_table, training_label_known_max, source_evidence, exit_rules, business_date,
             effective_signal_date, wei_approval, source_reference, approved_at, runtime_key, runtime_before,
-            archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None):
+            archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None,
+            config_changes=None):
     """Every value the five steps write, validated with the same owners serving uses.
 
     serving_sanity is r33_crossfit_serving.serving_curve_sanity of this serving table at the
     granted round trip (B-1); a failed or foreign result fails closed. oof_checks_report is the
     sealed receipt check_oof_checks_report verified against the bundle checksum. live_ensemble is
     the object the live pointer names and recalibration_approval Wei's approval of a same-cohort
-    estimator swap (see recalibration); without it a same-cohort swap fails closed."""
+    estimator swap (see recalibration); without it a same-cohort swap fails closed. config_changes is a
+    reviewed r33-cutover-config-changes-v1 change of CONFIG_CHANGE_PATHS (apply_config_changes)."""
     from services.active8_paper_admission import (KEY, RUNTIME_SCHEMA, SCHEMA as ADMISSION_SCHEMA,
                                                   validate_admission, validate_runtime_approval)
     from services.l3_equal_weight_bundle import build_bundle
@@ -345,6 +430,8 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
     next_merged = deepcopy(merged_config)
     next_merged['l4Distribution'] = next_policy
     next_merged['exit'] = {**next_merged.get('exit', {}), **exit_rules}
+    if config_changes is not None:
+        next_merged = apply_config_changes(next_merged, config_changes)
     if digest(raw_config.get('l4Distribution')) != digest(policy):
         raise _fail('merged_policy_not_raw')
     next_raw = next_raw_config(raw_config, next_merged)
@@ -403,6 +490,7 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
               'serving_sanity': deepcopy(serving_sanity),
               'oof_checks': oof_checks,
               'recalibration': recalibrated,
+              'config_changes': deepcopy(config_changes),
               'e7_followup': 'trading:config is manifest-managed (E-7): upload the new raw value to GCS and '
                              'update the manifest digest by PR after the kv-config step; the drift alert is expected.',
               # NEW-L01#SliceA (Wei 10/28 Q40): accepted consequence, listed so nobody repairs it.
@@ -425,7 +513,7 @@ def validate_packet(packet, *, now):
     """
     from services.active8_paper_admission import KEY, validate_admission, validate_runtime_approval
     from services.paired_nav_l3_candidate import _validate_r33_row
-    from services.r33_cutover import _get, changed_paths, validate_against_ensemble
+    from services.r33_cutover import _ABSENT, _get, changed_paths, validate_against_ensemble
     if digest({k: v for k, v in packet.items() if k != 'packet_checksum'}) != packet.get('packet_checksum'):
         raise _fail('packet_checksum_mismatch')
     writes, admission, approval = packet['writes'], packet['admission'], packet['approval']
@@ -434,6 +522,10 @@ def validate_packet(packet, *, now):
             or writes['admission']['after'] != admission or writes['grant']['after'] != approval
             or writes['admission']['before'] != approval['prior_runtime_approval']['admission']):
         raise _fail('packet_writes_not_the_validated_values')
+    # The Worker throws on a bad P5 window (riskChain), and the kv-config step bypasses its admin validation.
+    loss_guard = _get(approval['configuration']['trading_config'], LOSS_GUARD_PATH)
+    if loss_guard is not _ABSENT:
+        validate_loss_guard(loss_guard)
     validate_admission(admission, artifact=ensemble, now=now)
     validate_runtime_approval(approval, admission, now=now)
     validate_against_ensemble(evidence, ensemble)

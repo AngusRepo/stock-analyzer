@@ -1,0 +1,20 @@
+{
+  "schema_version": "r33-cutover-config-changes-v1",
+  "card": "CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS",
+  "source_reference": "Wei 2026-12-02: option (b), ride the 12/7 R33 cutover re-pin; lossGuard values confirmed by Wei 2026-12-02 (via M1-c)",
+  "remove": [
+    "trading:config.alphaFramework.riskOverlay.liquidityLowVolume",
+    "trading:config.alphaFramework.riskOverlay.extremeVolSkipConfidenceMin"
+  ],
+  "set": {
+    "trading:config.circuit.lossGuard": {
+      "lookbackSessions": 20,
+      "releaseAfterSessions": 10,
+      "channel": "stopouts",
+      "minimumClosedTrades": 3,
+      "maximumClosedTrades": 5,
+      "scale": 0.5,
+      "minimumLossValue": 0
+    }
+  }
+}

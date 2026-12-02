@@ -46,16 +46,6 @@ import { twLotFirstMatchMinute } from '../lib/twEquityMarketContract'
 import { paperExecutionNow } from '../lib/paperExecutionScope'
 import { buildStockVisionOrderIntent, buildStockVisionSellOrderIntent } from '../lib/stockvisionOrderIntent'
 import {
-  extractTwEquityExitFusionAnchorsFromOrderNote,
-  migrateCanonicalLifecycleExitFusionV2,
-  resolveTwEquityExitFusionV2,
-} from '../lib/twEquityExitFusion'
-import {
-  listApprovedS12TwCalibrationArtifacts,
-  resolveS12TwCalibrationArtifact,
-  s12TwEntryCohortFromState,
-} from '../lib/s12TwEquityCalibration'
-import {
   appendUniqueWatchPoint,
   buildMarketStructureWatchPoint,
   buildMlVoteSummary,
@@ -745,96 +735,11 @@ paper.get('/positions', async (c) => {
 
 // Tier 2: DB end-of-day OHLCV fallback by symbol.
   let totalPositionValue = 0
-  const s12HoldingDefenseMap = new Map<string, any>()
-  const pendingExitExecutionMap = new Map<string, any>()
   const canonicalLifecycleMap = new Map<string, any>()
-  const buyOrderNoteMap = new Map<string, unknown>()
-  const marketBySymbol = new Map<string, string>()
-  // Unknown/legacy lifecycles keep historical readers; native swing positions have no S12 owner.
-  const legacyS12Symbols = (positions ?? []).filter((pos: any) => !readSwingState(normalizeCanonicalTradeLifecycle(pos.trade_lifecycle_json)))
-    .map((pos: any) => String(pos.symbol ?? '').trim()).filter(Boolean)
-  const s12CalibrationArtifacts = legacyS12Symbols.length
-    ? await listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(c.env, 'learning')).catch(() => [])
-    : []
   if (positions?.length) {
     const symbols = positionSymbols
     if (symbols.length > 0) {
       const placeholders = symbols.map(() => '?').join(',')
-      const { results: stockMarkets } = await databaseForDataDomain(c.env, 'core').prepare(`
-        SELECT symbol, market FROM stocks WHERE symbol IN (${placeholders})
-      `).bind(...symbols).all<{ symbol?: string | null; market?: string | null }>()
-      for (const row of stockMarkets ?? []) {
-        const symbol = String(row.symbol ?? '').trim()
-        if (symbol) marketBySymbol.set(symbol, String(row.market ?? 'UNKNOWN'))
-      }
-      if (legacyS12Symbols.length) {
-        const { results: s12Events } = await paperDomainDatabase(c.env).prepare(`
-          SELECT symbol, status, reason, detail_json, created_at
-            FROM paper_execution_events
-           WHERE account_id = ?
-             AND symbol IN (${legacyS12Symbols.map(() => '?').join(',')})
-             AND event_type = 's12_intraday_structure'
-             AND source = 's12_holding_defense'
-           ORDER BY id DESC
-           LIMIT 80
-        `).bind(ACCOUNT_ID, ...legacyS12Symbols).all<any>()
-        for (const event of s12Events ?? []) {
-          const symbol = String(event.symbol ?? '').trim()
-          if (!symbol || s12HoldingDefenseMap.has(symbol)) continue
-          let detail: any = null
-          try {
-            detail = event.detail_json ? JSON.parse(event.detail_json) : null
-          } catch {
-            detail = null
-          }
-          s12HoldingDefenseMap.set(symbol, {
-            status: event.status ?? null,
-            reason: event.reason ?? null,
-            detail,
-            created_at: event.created_at ?? null,
-            active: Boolean(detail?.holding_defense?.active),
-            action: detail?.holding_defense?.action ?? null,
-            trailing_stop_before: detail?.holding_defense?.trailing_stop_before ?? null,
-            trailing_stop_after: detail?.holding_defense?.trailing_stop_after ?? null,
-          })
-        }
-      }
-
-      const { results: pendingExitEvents } = await paperDomainDatabase(c.env).prepare(`
-        SELECT symbol, status, reason, detail_json, created_at
-          FROM paper_execution_events
-         WHERE account_id = ?
-           AND symbol IN (${placeholders})
-           AND side = 'sell'
-           AND event_type = 'paper_order'
-           AND status = 'pending'
-           AND source IN ('intraday_exit', 'intraday_tp1')
-         ORDER BY id DESC
-         LIMIT 80
-      `).bind(ACCOUNT_ID, ...symbols).all<any>()
-      for (const event of pendingExitEvents ?? []) {
-        const symbol = String(event.symbol ?? '').trim()
-        if (!symbol || pendingExitExecutionMap.has(symbol)) continue
-        let detail: any = null
-        try {
-          detail = event.detail_json ? JSON.parse(event.detail_json) : null
-        } catch {
-          detail = null
-        }
-        pendingExitExecutionMap.set(symbol, {
-          status: event.status ?? 'pending',
-          reason: event.reason ?? null,
-          created_at: event.created_at ?? null,
-          attempt_count: Number(detail?.attempt_count ?? 1),
-          first_attempted_at: detail?.first_attempted_at ?? event.created_at ?? null,
-          last_attempted_at: detail?.last_attempted_at ?? event.created_at ?? null,
-          latest_attempt: detail?.latest_attempt ?? null,
-          required_lot_types: Array.isArray(detail?.order_legs)
-            ? detail.order_legs.map((leg: any) => String(leg?.lotType ?? leg?.lot_type ?? '')).filter(Boolean)
-            : [],
-        })
-      }
-
       const orderLimit = Math.min(200, Math.max(80, symbols.length * 8))
       const { results: buyOrders } = await paperDomainDatabase(c.env).prepare(`
         SELECT symbol, note, created_at
@@ -848,7 +753,6 @@ paper.get('/positions', async (c) => {
       for (const order of buyOrders ?? []) {
         const symbol = String(order.symbol ?? '').trim()
         if (!symbol || canonicalLifecycleMap.has(symbol)) continue
-        buyOrderNoteMap.set(symbol, order.note)
         const lifecycle = extractCanonicalTradeLifecycleFromOrderNote(order.note)
         if (!lifecycle) continue
         canonicalLifecycleMap.set(symbol, {
@@ -886,19 +790,9 @@ paper.get('/positions', async (c) => {
     const swingExit = swing
       ? swingCfg ? await swingExitView(swing, swingCfg, swingToday, swingClosed) : { error: 'trading_config_unavailable' }
       : null
-    const calibration = swing ? null : resolveS12TwCalibrationArtifact(s12CalibrationArtifacts, {
-      entryCohort: s12TwEntryCohortFromState(rawCanonicalLifecycle?.entry?.s12?.state),
-      marketSegment: marketBySymbol.get(pos.symbol) ?? 'UNKNOWN',
-    })
-    const fusionTargets = resolveTwEquityExitFusionV2(
-      rawCanonicalLifecycle,
-      extractTwEquityExitFusionAnchorsFromOrderNote(buyOrderNoteMap.get(pos.symbol)),
-      calibration?.exit ?? null,
-    )
-    const migratedLifecycleJson = migrateCanonicalLifecycleExitFusionV2(rawCanonicalLifecycle, fusionTargets)
-    const canonicalLifecycle = swing ? rawCanonicalLifecycle : parseJsonRecord(migratedLifecycleJson) ?? rawCanonicalLifecycle
-    const tp1Price = swing ? null : fusionTargets.runnerTp1 ?? finiteNumber(pos.tp1_price)
-    const tp2Price = swing ? null : fusionTargets.runnerTp2 ?? finiteNumber(pos.tp2_price)
+    const canonicalLifecycle = rawCanonicalLifecycle
+    const tp1Price = swing ? null : finiteNumber(pos.tp1_price)
+    const tp2Price = swing ? null : finiteNumber(pos.tp2_price)
     totalPositionValue += marketValue
 
     return {
@@ -929,18 +823,8 @@ paper.get('/positions', async (c) => {
       trailing_stop:    pos.trailing_stop ? Math.round(pos.trailing_stop * 10) / 10 : null,
       tp1_price:        tp1Price ? Math.round(tp1Price * 10) / 10 : null,
       tp2_price:        tp2Price ? Math.round(tp2Price * 10) / 10 : null,
-      tp1_source:       swing ? null : fusionTargets.runnerTp1Source ?? canonicalLifecycle?.exit?.tp1Source ?? null,
-      tp_fusion_policy: swing ? null : fusionTargets.runnerTp1 != null ? 'tw_equity_exit_fusion_v2' : canonicalLifecycle?.exit?.fusionPolicy ?? null,
-      tp_fusion_calibration_artifact_id: calibration?.artifactId ?? null,
-      s12_near_pressure_price: !swing && fusionTargets.nearPressureTp1 ? Math.round(fusionTargets.nearPressureTp1 * 10) / 10 : null,
-      s12_near_pressure_source: swing ? null : fusionTargets.nearPressureTp1Source,
+      tp1_source:       swing ? null : canonicalLifecycle?.exit?.tp1Source ?? null,
       tp1_hit:          !!pos.tp1_hit,
-      s12_holding_defense: !swing && s12HoldingDefenseMap.has(pos.symbol)
-        ? {
-            ...s12HoldingDefenseMap.get(pos.symbol),
-            execution: pendingExitExecutionMap.get(pos.symbol) ?? null,
-          }
-        : null,
       canonical_trade_lifecycle: canonicalLifecycle,
       swing_exit: swingExit,
       l4_assessment: positionL4Assessment(l4Context, pos.symbol),
@@ -1263,7 +1147,7 @@ paper.get('/pending-buys', async (c) => {
     ...displayContext.get(item.symbol),
     ...removeLegacyPendingBuyScoreFields(item),
     execution_preview: executionPreviews.get(item.symbol) ?? (['or15_vwap_v1','or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
-      ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, s12: null, allocator: null } : null),
+      ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null } : null),
     market_price: pendingPrices.get(item.symbol) ?? null,
   }))
   return c.json({

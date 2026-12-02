@@ -7,7 +7,7 @@
 import { checklistBullet, checklistEvidence, checklistNumbers, checklistUnknownReason, evidenceTime, type ChecklistBullet } from './pendingEntryChecklist'
 import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pendingBuyTradePreview'
 import { currentDisplayPrice } from './pendingBuyDisplay'
-import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, formatS12IntradayStructureBadge, formatS12IntradayStructureState, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
+import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
 import { debateObservationLabel } from './paperDecisionUi'
 import { humanEntryReason } from './orderReason'
 
@@ -107,7 +107,7 @@ const TERMINAL_KEYS = new Set(['plan', 'opening_limit', 'buy_limit', 'chase', 'p
  * - 時窗結束、從未觸發：or15VwapEntry.ts 13:30 後 wait('or15_entry_window_closed')；paperSwingPolicy／paperSwingAssessment
  *   的 swing_entry_window_closed；paperSecondBreakout 的 swing_recovery_expired；paperSwingExecution 的
  *   swing_next_bar_submission_missed（訊號後沒趕上送單時窗）；swing_recovery_not_observed_live；paper_outside_continuous_session。
- * - 規則判定擋下：ATR 否決、開盤區間／可成交價漲停、追價上限、計畫未授權、已持有、S12 否決。
+ * - 規則判定擋下：ATR 否決、開盤區間／可成交價漲停、追價上限、計畫未授權、已持有。
  */
 export const UNTRIGGERED_REASONS = new Set([
   'or15_entry_window_closed', 'swing_entry_window_closed', 'swing_recovery_expired', 'swing_recovery_not_observed_live',
@@ -115,7 +115,7 @@ export const UNTRIGGERED_REASONS = new Set([
 ])
 export const BLOCKING_REASONS = new Set([
   'swing_atr_day_veto', 'swing_opening_range_at_limit', 'swing_buy_at_limit', 'swing_chase_limit',
-  'swing_plan_not_authorized', 'swing_existing_position_or_daily_fill', 'daily_plan_existing_position', 's12_hard_veto',
+  'swing_plan_not_authorized', 'swing_existing_position_or_daily_fill', 'daily_plan_existing_position',
 ])
 const TERMINAL_REASONS = new Set([...UNTRIGGERED_REASONS, ...BLOCKING_REASONS])
 const TERMINAL_EXECUTION = new Set(['skipped', 'cancelled', 'expired', 'rejected'])
@@ -185,13 +185,9 @@ export interface SimRow {
   vwap: number | null
   limitUp: number | null
   distancePct: number | null
-  /** 進場 owner：OR15 用開盤 15 分鐘高點（ORH）觸發；S12 用結構進場價。 */
-  owner: 'or15' | 's12'
-  /** 價格梯的觸發價：OR15＝ORH；S12＝結構就緒時的 entry_price，沒有就是 null（不畫梯、不標缺資料）。 */
+  /** 價格梯的觸發價：開盤 15 分鐘高點（ORH）。 */
   trigger: number | null
-  /** S12 結構狀態的中文說明（owner='s12' 才有）。 */
-  s12Text: string | null
-  /** 訊號通過（OR15 pass／S12 ready）之後又被風控／配置擋下（last_blocker 較晚）：不算已觸發，盤後算規則擋下。 */
+  /** 訊號通過（OR15 pass）之後又被風控／配置擋下（last_blocker 較晚）：不算已觸發，盤後算規則擋下。 */
   blockedAfterSignal: boolean
   /** 部分成交：剩餘股數仍在跑進場檢查，不是終態。 */
   partial: boolean
@@ -285,17 +281,8 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
   const assessed = preview?.daily_assessment ?? or15 ?? preview?.last_or15_assessment ?? null
   const orh = pos(or15?.or_high ?? assessed?.or_high)
   const orl = pos(or15?.or_low ?? assessed?.or_low)
-  const owner: 'or15' | 's12' = preview?.entry_owner === 's12' ? 's12' : 'or15'
-  const s12 = preview?.s12 ?? null
-  const s12Entry = owner === 's12' && s12?.ready ? pos(s12.entry_price) : null
-  const chase = owner === 's12'
-    ? (s12Entry != null ? pos(s12?.chase_ceiling) : null)
-    : pos(or15?.max_buy_price ?? assessed?.max_buy_price) ?? pos(s12?.chase_ceiling)
-  const trigger = owner === 's12' ? s12Entry : orh
-  // S12 preview 只取 5 分鐘內的事件；過了就退回 watch_points 最後一筆結構狀態（只收中文 label，代碼片語不上畫面）。
-  const watchS12Badge = owner === 's12' && !s12 ? formatS12IntradayStructureBadge(item?.watch_points) : null
-  const s12Badge = watchS12Badge && /[\u4e00-\u9fff]/.test(watchS12Badge.label) ? watchS12Badge : null
-  const s12Text = owner === 's12' ? (s12 ? formatS12IntradayStructureState(String(s12.state ?? ''), String(s12.reason ?? '')) : s12Badge?.label ?? '等待近期盤中結構資料') : null
+  const chase = pos(or15?.max_buy_price ?? assessed?.max_buy_price)
+  const trigger = orh
   const vwap = pos(or15?.vwap ?? assessed?.vwap)
   const limitUp = pos(or15?.limit_up ?? assessed?.limit_up)
   const prevClose = pos(assessed?.previous_close ?? or15?.previous_close)
@@ -322,22 +309,18 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
   // 訊號通過後，Worker 仍會經過配置器／L4／下單風控；這些擋下寫成 last_blocker（pendingBuyExecutionPreview kind='blocker'）。
   // 擋下時間晚於訊號 → 以擋下為準：不顯示已觸發，原因用擋下的 reason。時間不明時 fail-closed 視為較晚。
   const blocker = preview?.last_blocker ?? null
-  // S12 只有 reaction_ready／limited_takeover_ready（takeoverRole=long_entry）才是 Worker 的 READY；
-  // bearish_defense_ready 也帶 ready，但那是不買。
-  const signalPass = owner === 's12'
-    ? s12?.ready === true && (s12.state === 'reaction_ready' || s12.state === 'limited_takeover_ready')
-    : or15?.action === 'pass'
-  const signalMs = eventMs(owner === 's12' ? s12?.checked_at : or15?.checked_at)
+  const signalPass = or15?.action === 'pass'
+  const signalMs = eventMs(or15?.checked_at)
   const blockerMs = eventMs(blocker?.checked_at)
   // 用 >=：D1 created_at 只到秒；同一輪裡訊號一定先寫（paperEntryTasks 先寫 intraday_technical_decision，
   // 再跑組合閘門 portfolio_risk_halt／P8／P9…），跨輪至少隔一個 cron 週期，所以同秒的擋下必是同輪、較晚的那筆。
   const blockedAfterSignal = signalPass && exec !== 'submitted' && !!blocker?.reason
     && Number.isFinite(blockerMs) && (!Number.isFinite(signalMs) || blockerMs >= signalMs)
-  const reason = String((blockedAfterSignal ? blocker?.reason : owner === 's12' ? null : or15?.reason) ?? blocker?.reason ?? '')
+  const reason = String((blockedAfterSignal ? blocker?.reason : or15?.reason) ?? blocker?.reason ?? '')
   let status: RowStatus
   if (exec === 'filled' || (fills?.shares > 0 && !partial)) status = 'filled'
   else if (TERMINAL_EXECUTION.has(exec) || TERMINAL_REASONS.has(reason) || lock || atrVeto || conditions.plan === false) status = 'stop'
-  // S12 結構 READY 等同 OR15 pass：Worker 同一輪就往配置／送單走，不必等 submitted 才算已觸發。
+  // OR15 pass：Worker 同一輪就往配置／送單走，不必等 submitted 才算已觸發。
   else if (exec === 'submitted' || (signalPass && !blockedAfterSignal)) status = 'trig'
   else if (distancePct != null && distancePct < 0 && distancePct >= -NEAR_PCT) status = 'near'
   else status = 'wait'
@@ -372,9 +355,7 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     vwap,
     limitUp,
     distancePct,
-    owner,
     trigger,
-    s12Text,
     blockedAfterSignal,
     partial,
     partialRemaining: formatPartialFillRemaining(item?.watch_points),
@@ -388,8 +369,6 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     // 不認得的代碼不轉成英文片語顯示；畫面寫通用句，原碼在 reasonCode（tooltip）。
     blockerText: partialStopText
       ? (reason ? `${partialStopText}（${humanEntryReason(reason, '進場條件未通過')}）` : partialStopText)
-      : status === 'trig' && owner === 's12' && s12Text
-      ? s12Text
       : reason ? humanEntryReason(reason, status === 'stop' || blockedAfterSignal ? '今日進場條件未通過' : '進場條件檢查中')
       : trade.gateReason ?? (allocatorAction === 'buy' || allocatorAction === 'add' ? 'L4 配置可買，等待進場條件' : null),
     reasonCode: reason || null,
@@ -462,4 +441,48 @@ export function marketTrend(items: any[]): { ratioPct: number; close: number; ma
     }
   }
   return null
+}
+
+// ─── 明細卡去重 ──────────────────────────────────────────────────────────────
+/** 明細卡數值格裡可能和進場條件重複的欄位。 */
+export type DetailDuplicateField = 'orh' | 'chase' | 'vwap' | 'limitUp' | 'weight' | 'finalizedAt'
+
+/**
+ * 條件裡「門檻」那段的價格：bullet 條件（觸 ORH、≥VWAP）用 bullet.threshold；其他取「標籤 $數字」。
+ * 只比門檻，不拿整段文字比，避免「檢查價」剛好等於門檻、或門檻寫「未記錄」時誤判。尚未檢查的條件畫面只列名稱，回 null。
+ */
+export function conditionThresholdPrice(c: SimCondition | undefined, label: string): number | null {
+  if (!c || c.tone === 'na') return null
+  if (c.bullet && (c.key === 'or_touch' || c.key === 'vwap')) {
+    const t = Number(c.bullet.threshold)
+    return Number.isFinite(t) ? t : null
+  }
+  const m = c.value.match(new RegExp(`${label} \\$(\\d+(?:\\.\\d+)?)`))
+  return m ? Number(m[1]) : null
+}
+
+const DETAIL_PRICE_SOURCES: Record<'orh' | 'chase' | 'vwap' | 'limitUp', Array<[key: string, label: string]>> = {
+  orh: [['opening_limit', 'ORH'], ['or_touch', 'ORH']],
+  chase: [['chase', '上限']],
+  vwap: [['vwap', 'VWAP']],
+  limitUp: [['opening_limit', '漲停'], ['buy_limit', '漲停']],
+}
+
+/**
+ * 明細卡數值格要省略的欄位：進場條件已寫出同一個數字（兩位小數相同）才省略，其餘照列。
+ */
+export function detailDuplicates(row: SimRow): Set<DetailDuplicateField> {
+  const out = new Set<DetailDuplicateField>()
+  const cond = (key: string) => row.conditions[CONDITION_KEYS.indexOf(key)]
+  for (const field of ['orh', 'chase', 'vwap', 'limitUp'] as const) {
+    const value = row[field]
+    if (value == null) continue
+    if (DETAIL_PRICE_SOURCES[field].some(([key, label]) => conditionThresholdPrice(cond(key), label)?.toFixed(2) === value.toFixed(2))) out.add(field)
+  }
+  const plan = cond('plan')
+  if (plan && plan.tone !== 'na') {
+    if (row.weight != null && plan.value.includes(`權重 ${(row.weight * 100).toFixed(2)}%`)) out.add('weight')
+    if (row.finalizedAt && plan.value.includes('封存')) out.add('finalizedAt')
+  }
+  return out
 }

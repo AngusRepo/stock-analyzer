@@ -29,6 +29,17 @@ commit lacks, or while an open PR touches those sources and is not listed in
 --ack-open-source-prs (listing one says it will not merge before the evidence
 has rebuilt). A source deploy after step 4 needs steps 3-4 again (new go).
 
+The nightly OPB replay job does the same without a packet once KV
+`cutover_warm_start.enabled` is true (l4_opb_cutover_warm_start.auto_warm_start, run by
+l4_opb_replay_dispatch.independent_replay): it reads the inputs from live state, warms
+every new context (L3 re-pin or allocator-source deploy) and books each day through the
+same book_warm_day step, so a day booked by both paths is the same rows (insert-or-verify).
+This tool stays for the dry run (what would be booked, under which context) and a manual go.
+
+--cutover-signal-date is the signal date of the first formal plan under the new L3, the
+same date the nightly owner derives (l4_opb_cutover_warm_start.cutover_plan): a pre-cutover
+day is warmed only when its hold's five sessions closed on or before it.
+
 Usage:
   python tools/opb_cutover_warm_start.py --switch-packet packet.json --bundle bundle.json \
       --cutover-signal-date 2026-12-05 [--days 20] [--write --deployed-sha SHA --expect-context HEX]
@@ -39,7 +50,6 @@ import argparse
 import json
 import os
 import sys
-from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,7 +82,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--switch-packet', required=True, help='sealed r33_switch packet (JSON)')
     parser.add_argument('--bundle', required=True, help='the new sealed monthly bundle (JSON)')
-    parser.add_argument('--cutover-signal-date', required=True, help='last signal date before the first new plan')
+    parser.add_argument('--cutover-signal-date', required=True,
+                        help='signal date of the first formal plan under the new L3 (the nightly owner\'s '
+                             'cutover); only holds whose five sessions closed on or before it are warmed')
     parser.add_argument('--days', type=int, default=None, help='default: KV cutover_warm_start.max_observations')
     parser.add_argument('--write', action='store_true')
     parser.add_argument('--deployed-sha', help='required with --write: the live controller commit')
@@ -94,22 +106,15 @@ def main(argv=None):
         source_batch_guard(ack_prs=args.ack_open_source_prs)
     from google.cloud import storage
     from services.d1_domain_client import client_proxy_for_domain
-    from services.l4_opb_arm_replay import first_formal_plan
-    from services.l4_opb_cutover_warm_start import replay_warm_day
-    from services.l4_opb_selection import context_identity, is_v3, market_proxy, validate_arms
-    from services.r33_crossfit_serving import load_bundle_inputs
-    from services.r33_calibration_job import pool_score_table
-    from services.r33_rank_pool import load_serving_pool
-    from services.active8_oof_cohort_materializer import load_verified_oof_manifest
+    from services.l4_opb_cutover_warm_start import admission_inputs, book_warm_day, load_warm_inputs
+    from services.l4_opb_selection import context_identity, is_v3, validate_arms
 
     packet = json.loads(Path(args.switch_packet).read_text())
     bundle = json.loads(Path(args.bundle).read_text())
     after = json.loads(packet['writes']['kv-config']['after'])
     live = after['l4Distribution']
-    from services.alpha_framework import raw_alpha_framework
-    from services.r33_ensemble import round_trip_cost
     # Extreme-vol skips are re-decided under the new L3's E* gate with the switched config.
-    admission = dict(alpha_policy=raw_alpha_framework(after), round_trip_cost=round_trip_cost(after['fees']))
+    admission = admission_inputs(after)
     ensemble = packet['ensemble']
     if not is_v3(live):
         raise SystemExit('policy after the switch is not OPB v3')
@@ -122,38 +127,26 @@ def main(argv=None):
     if not args.write:
         clients['learning'] = DryRunLearning(clients['learning'])
     bucket = storage.Client().bucket(os.environ.get('GCS_BUCKET_NAME', 'stockvision-models'))
-    source, oof, pool_by_date = load_bundle_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)
-    table = pool_score_table(oof, pool_by_date, models=source['model_order'], variant=source['variant'])
-    manifest, _ = load_verified_oof_manifest(bundle['manifest_path'], bucket=bucket, require_formal_lineage=True)
-    windows = {f"w{w['window_id']}": {'train_end': str(w['train_range'][1]), 'test_start': str(w['test_range'][0]),
-                                      'test_end': str(w['test_range'][1])} for w in manifest['windows']}
-    oof_rows = oof.select('prediction_date', 'symbol', 'model_name', 'raw_score', 'fold_id').to_dicts()
-    oof_days = sorted({r['prediction_date'] for r in oof_rows})
+    inputs = load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)
+    oof_days = inputs['oof_days']
     plans = [str(r['signal_date']) for r in clients['paper'].query(
         'SELECT DISTINCT signal_date FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 '
         'AND signal_date<=? AND signal_date>=? ORDER BY signal_date DESC LIMIT ?',
         [args.cutover_signal_date, oof_days[0], 4 * days_wanted])]
-    business_date = (date.fromisoformat(args.cutover_signal_date) + timedelta(days=1)).isoformat()
     report, booked = {}, 0
     for day in plans:
         if booked >= days_wanted:
             break
-        if day not in set(oof_days):
-            report[day] = {'status': 'skipped', 'reason': 'outside_new_bundle_oof'}
-            continue
         try:
-            entry = clients['market'].query("SELECT date FROM canonical_market_daily WHERE stock_id=? "
-                                            "AND source='finlab.price' AND date>? ORDER BY date LIMIT 1",
-                                            [market_proxy(live), day])
-            plan_row, _ = first_formal_plan(clients['paper'], day, str(entry[0]['date'])[:10])
-            pool = load_serving_pool(clients['ops'].query, signal_date=day,
-                                     screener_run_id=_frozen_screener_run(clients, plan_row))
-            report[day] = replay_warm_day(live=live, day=day, cutover_business_date=business_date, oof_rows=oof_rows,
-                                          windows=windows, table=table, pool=pool, ensemble=ensemble, clients=clients,
-                                          **admission)
+            # The same per-day step as the nightly owner (auto_warm_start): same rows for a day.
+            report[day] = book_warm_day(live=live, day=day, cutover_signal_date=args.cutover_signal_date,
+                                        inputs=inputs, ensemble=ensemble, clients=clients, admission=admission)
         except Exception as exc:  # report every day; never guess
             report[day] = {'status': 'failed', 'error': f'{type(exc).__name__}:{str(exc)[:200]}'}
-        if report[day].get('status') == 'materialized':
+        # A day booked by an earlier run (this tool or the nightly owner) counts: a rerun
+        # does not reach further back than the first run did.
+        if report[day].get('status') == 'already_materialized' or (
+                report[day].get('status') == 'materialized' and 'missing_price' not in report[day]):
             booked += 1
     print(json.dumps({'write': args.write, 'context_identity': context, 'days_booked': booked, 'days': report,
                       'dry_run_rows': len(getattr(clients['learning'], 'rows', {}))}, indent=1, default=str))
@@ -187,16 +180,6 @@ def source_batch_guard(*, ack_prs, run=None):
     if touching != acked:
         raise SystemExit(f'open PRs touching allocator sources {touching} != --ack-open-source-prs {acked}')
     return {'pending_on_main': [], 'open_source_prs': touching}
-
-
-def _frozen_screener_run(clients, plan_row):
-    """The L2 run the frozen plan's rank pool came from (L0-L2 are not re-run)."""
-    from services.paired_nav_journal import read_snapshot
-    if plan_row is None:
-        raise ValueError('no_formal_plan')
-    saved = read_snapshot(clients['learning'].query, plan_row['allocation_snapshot_id'])
-    runtime = saved['payload']['content']['inputs']['alpha_policy']['l4Distribution']['runtime']
-    return (runtime.get('r33_rank_pool') or {})['screener_run_id']
 
 
 if __name__ == '__main__':

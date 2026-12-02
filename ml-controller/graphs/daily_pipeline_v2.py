@@ -3077,13 +3077,15 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         if expected_nav_execution != state.get('nav_inference_receipt'):
             raise ValueError('active8_nav_execution_state_mismatch')
     stale_predictions_deleted = prune_predictions_outside_universe(list(stock_id_map.values()), run_date)
+    probability_table = _load_r33_probability_table(state)
     if expected_nav_execution is not None:
         predictions_written = write_predictions_to_d1(state['predictions'], stock_id_map, run_date,
-            execution_sink=nav_observations.append)
+            execution_sink=nav_observations.append, probability_table=probability_table)
         if len(nav_observations) != 1 or nav_observations[0].get('readback_verified') is not True:
             raise ValueError('active8_nav_execution_readback_missing')
     else:
-        predictions_written = write_predictions_to_d1(state['predictions'], stock_id_map, run_date)
+        predictions_written = write_predictions_to_d1(state['predictions'], stock_id_map, run_date,
+                                                      probability_table=probability_table)
     layer3_audit_rows = write_layer3_formal_gate_audit(
         predictions=state["predictions"],
         recommendations=state.get("final_recommendations") or [],
@@ -3949,6 +3951,23 @@ def _pipeline_modal_registry_identity_rows(serving_pool: dict[str, Any]) -> list
         """,
         artifact_ids,
     )
+
+
+def _load_r33_probability_table(state) -> dict[str, Any] | None:
+    """The served R33 cohort's P(excess > round trip | score) table for the ensemble row's
+    direction_accuracy (NEW-1030-16-FU), or None. Never raises: the column is diagnostic."""
+    try:
+        from services.r33_probability_table import gcs_reader, load_for_ensemble
+        from services.walk_forward_retrain import _get_bucket
+        ensemble = (((state.get('pipeline_modal_serving_context') or {}).get('serving_manifest') or {})
+                    .get('active8_ensemble'))
+        from services.r33_ensemble import is_r33
+        if not is_r33(ensemble):
+            return None
+        return load_for_ensemble(ensemble, read_bytes=gcs_reader(_get_bucket()))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Pipeline V2] R33 probability table unavailable: %s", str(exc)[:200])
+        return None
 
 
 def _load_active8_ensemble_snapshot(serving_pool: dict[str, Any]) -> dict[str, Any] | None:

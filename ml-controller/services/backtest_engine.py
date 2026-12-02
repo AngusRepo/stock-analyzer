@@ -342,7 +342,7 @@ class BacktestDataset:
                     stocks=stocks_df if name != "market_risk" else None))
         frames = {name: load_market_component(name) for name in ("prices", "indicators", "chips", "market_risk")}
         # Mode B must use the same immutable inputs, never today's mutable D1.
-        for name in ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals'):
+        for name in ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals', 'market_regime_state'):
             if name in component_uris:
                 frames[name] = _read_snapshot_parquet(component_uris[name])
 
@@ -385,7 +385,7 @@ class BacktestDataset:
             start_date=start_date,
             end_date=end_date,
             corporate_sources=corporate_sources,
-            replay_frames={k: frames[k] for k in ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals') if k in frames},
+            replay_frames={k: frames[k] for k in ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals', 'market_regime_state') if k in frames},
         )
         ds._build_hot_caches()
         return ds
@@ -1167,8 +1167,8 @@ class Candidate:
 
 class MLPredictionsCache:
     """Pre-loads ensemble-row predictions from D1 for the entire backtest
-    date range so simulate_entries_for_date can apply realistic confidence
-    filters + Kelly sizing instead of the ml_conf_placeholder=0.60 hardcode.
+    date range so simulate_entries_for_date can use the real confidence for
+    Kelly sizing (no entry gate) instead of the ml_conf_placeholder=0.60 hardcode.
 
     Storage: dict {(symbol, date) → confidence float in [0,1]}.
     Returns None on miss (caller decides skip vs default behavior).
@@ -3252,26 +3252,28 @@ def simulate_entries_for_date(
     replay_days: list[str] | None = None,
     # 2026-04-20 #31 Mode B params (None = Mode A behavior; backward compat)
     ml_predictions: Optional["MLPredictionsCache"] = None,
-    buy_conf_threshold: Optional[float] = None,
-    # 2026-04-20 #28 P2 L2 Layer 1 + 2 circuit breakers (Mode B only)
-    #   circuit_cfg: dict view of trading:config.circuit (paper.ts source-of-truth)
+    # Mode B circuit breakers, as Paper applies them (Wei 10/30, replay aligned to Paper):
+    #   circuit_cfg: dict view of trading:config.circuit
     #   current_drawdown_30d: from compute_drawdown_30d(equity_curve, day)
-    #   recent_accuracy_30d: from compute_rolling_accuracy_30d(verified_preds, day)
-    # All three None = Mode A (skip breakers entirely).
+    # The drawdown halt, the drawdown position scale and the bull-alignment halving
+    # (Layer 4 below) remain. Paper computes a
+    # buy confidence threshold (circuit.buyConfThreshold, adaptive delta, accuracy
+    # raise) but no buy reads it since 06-14: the L4 sparse BUY decides. The replay
+    # has no confidence entry gate either. (The same inputs set Paper's sell threshold
+    # for the EOD ML SELL exit, which the replay does not model.)
+    # Not modeled here (pre-existing gap): Paper's P3 canonical market-risk halt,
+    # circuit.positionScales, the targetExposurePct cap and P2's fail-closed halt
+    # when accuracy evidence is missing.
     circuit_cfg: Optional[dict] = None,
     current_drawdown_30d: Optional[float] = None,
-    recent_accuracy_30d: Optional[float] = None,
-    # 2026-04-20 #28 P3 effective confidence (L2_formula delta + clip)
-    #   l2_formula_cfg: dict view of trading:config.L2_formula
-    #   risk_score: market_risk.risk_score for `day` (0-100); None → skip delta
-    l2_formula_cfg: Optional[dict] = None,
-    risk_score: Optional[int] = None,
-    # 2026-04-20 #28 P4: SLTP risk-level add + dd scaling + bull align
-    #   risk_level: market_risk.risk_level for `day` (green|yellow|orange|red|black)
-    #     → drives compute_sltp_override (orange/red/black only modify SL/TP mults)
-    #     → levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
+    #   l2_formula_cfg: dict view of trading:config.L2_formula (night drop, PF blend, opt-in medium scale).
+    #   risk_level: stored market_risk.risk_level for the decision date
+    #     -> levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
+    #     -> no risk-level SL/TP add: Paper never consumes ml:adaptive_params.sl_tp_override,
+    #        so the replay applies none and Optuna does not search sltp_add_* (Wei 10/30 B).
     #   bull_align_pct: market_breadth.bull_alignment_pct for `day` (0-100 %)
-    #     → if < circuit.bullAlignmentThreshold → budget × 0.5 (paper.ts:347-352)
+    #     -> if < circuit.bullAlignmentThreshold -> budget x 0.5 (Paper's P4 still triggers on it)
+    l2_formula_cfg: Optional[dict] = None,
     risk_level: Optional[str] = None,
     bull_align_pct: Optional[float] = None,
     # 2026-04-20 #28 P5: night drop (US leading) + PF quality blend
@@ -3318,17 +3320,10 @@ def simulate_entries_for_date(
         raise PositionRiskContractMissing('backtest_position_risk_contract_missing')
     pos = replace(pos, max_pct_of_portfolio=formal_position_risk.max_single_name_pct)
 
-    # ─── 2026-04-20 #28 P2: L2 circuit breakers (Layer 1 + 2) ────────────────
-    # Only apply when Mode B is active (ml_predictions cache present) AND
-    # circuit_cfg explicitly provided. Mode A skips entirely to preserve
-    # existing Optuna 5.x parity.
+    # Layer 1 (Mode B only, circuit_cfg provided): rolling 30d drawdown >
+    # drawdownHalt halts ALL entries today, as Paper's P1 does. Mode A skips it.
     if ml_predictions is not None and circuit_cfg is not None:
         dd_halt_thresh = float(circuit_cfg.get("drawdownHalt", 0.15))
-        low_acc_thresh = float(circuit_cfg.get("lowAccuracyThreshold", 0.45))
-        raised_conf    = float(circuit_cfg.get("drawdownRaisedConf", 0.70))
-
-        # Layer 1: rolling 30d drawdown > drawdownHalt → halt ALL entries today
-        # Source: paper.ts checkCircuitBreakers lines 269-273 (identical threshold)
         if current_drawdown_30d is not None and current_drawdown_30d > dd_halt_thresh:
             halt_reason = (f"L1 halt: dd_30d {current_drawdown_30d:.1%} "
                            f"> drawdownHalt {dd_halt_thresh:.1%}")
@@ -3340,15 +3335,6 @@ def simulate_entries_for_date(
                 ))
             return attempts
 
-        # Layer 2: 30d rolling accuracy < lowAccuracyThreshold → raise conf gate
-        # Source: paper.ts checkCircuitBreakers lines 324-328
-        if (recent_accuracy_30d is not None
-                and recent_accuracy_30d < low_acc_thresh
-                and buy_conf_threshold is not None):
-            new_conf = max(buy_conf_threshold, raised_conf)
-            if new_conf > buy_conf_threshold:
-                buy_conf_threshold = new_conf  # local rebind — caller unaffected
-
     # Gap proxy (shared across all candidates today)
     gap_pct = _gap_pct_from_benchmark(dataset, decision_date, entry_date)
 
@@ -3357,46 +3343,10 @@ def simulate_entries_for_date(
     for p_open in account.positions.values():
         industry_count[p_open.industry] = industry_count.get(p_open.industry, 0) + 1
 
-    # 2026-04-20 #28 P3: effective confidence delta formula (adaptive.py port)
-    # Compute once per day — same risk_score + acc for every candidate today.
-    # effective_conf = clip(real_conf + delta(risk_score, acc, L2), lo, hi)
-    # See adaptive.py compute_confidence_delta source of truth.
-    effective_delta: float = 0.0
-    effective_clip_lo: float = 0.0
-    effective_clip_hi: float = 1.0
-    apply_effective_conf = (
-        ml_predictions is not None
-        and l2_formula_cfg is not None
-        and risk_score is not None
-        and recent_accuracy_30d is not None
-    )
-    if apply_effective_conf:
-        from services.adaptive import compute_confidence_delta
-        effective_delta = compute_confidence_delta(
-            float(risk_score), float(recent_accuracy_30d), l2_formula_cfg,
-        )
-        effective_clip_lo = float(l2_formula_cfg.get("confidence_effective_clip_lo", 0.45))
-        effective_clip_hi = float(l2_formula_cfg.get("confidence_effective_clip_hi", 0.75))
-
-    # 2026-04-20 #28 P4: SLTP risk-level add (adaptive.compute_sltp_override port)
-    # Compute once per day — same risk_level modifies sl_mult_base / tp_mult_base
-    # for every candidate today. orange/red/black only; green/yellow return None.
-    # Source: paper.ts pollIntradayStopLoss SL/TP × ATR reads these post-override.
-    effective_sl_mult: float = sltp.sl_mult_base
-    effective_tp_mult: float = sltp.tp_mult_base
-    if (ml_predictions is not None
-            and l2_formula_cfg is not None
-            and risk_level in ("orange", "red", "black")):
-        from services.adaptive import compute_sltp_override
-        override = compute_sltp_override(risk_level, l2_formula_cfg)
-        if override:
-            effective_sl_mult = sltp.sl_mult_base + float(override.get("sl_add", 0.0))
-            effective_tp_mult = sltp.tp_mult_base + float(override.get("tp_add", 0.0))
-
     for cand in buy_candidates:
-        # 2026-04-20 #31 Mode B: pull real ML confidence + apply buyConfThreshold
-        # filter when ml_predictions cache is provided. Mode A (cache=None) keeps
-        # using ml_conf_placeholder=0.60 hardcode.
+        # 2026-04-20 #31 Mode B: pull the real ML confidence (Kelly sizing input) when
+        # the ml_predictions cache is provided; no confidence entry gate (Paper has
+        # none). Mode A (cache=None) keeps using ml_conf_placeholder=0.60 hardcode.
         if ml_predictions is not None:
             real_conf = ml_predictions.get(cand.symbol, cand.date)
             if real_conf is None:
@@ -3407,27 +3357,7 @@ def simulate_entries_for_date(
                 ))
                 continue
 
-            # 2026-04-20 #28 P3: apply effective confidence delta (adaptive.py formula)
-            if apply_effective_conf:
-                effective_conf = max(
-                    effective_clip_lo,
-                    min(effective_clip_hi, real_conf + effective_delta),
-                )
-            else:
-                effective_conf = real_conf
-            cand.confidence = effective_conf
-
-            if buy_conf_threshold is not None and effective_conf < buy_conf_threshold:
-                attempts.append(EntryAttempt(
-                    symbol=cand.symbol, decision_date=decision_date, entry_date=entry_date,
-                    status="skipped_low_conf", adjusted_entry=cand.close,
-                    reason=(
-                        f"Mode B: eff_conf {effective_conf:.3f} "
-                        f"(raw {real_conf:.3f} + delta {effective_delta:+.3f}) "
-                        f"< threshold {buy_conf_threshold:.3f}"
-                    ),
-                ))
-                continue
+            cand.confidence = real_conf
 
         # Skip symbols already held — paper.ts merges into existing paper_positions
         # via UPDATE avg_cost, but for Mode A backtest we take the simpler path of
@@ -3491,10 +3421,9 @@ def simulate_entries_for_date(
             atr14 = cand.close * 0.02
 
         # Synthesize stop/target from ATR × sltp params (Optuna-searchable)
-        # #28 P4: use effective_sl_mult / effective_tp_mult (includes L2 risk-level add)
         ml_entry = cand.close
         ml_stop, ml_tp1, _ = _synth_stop_target(
-            ml_entry, atr14, effective_sl_mult, effective_tp_mult
+            ml_entry, atr14, sltp.sl_mult_base, sltp.tp_mult_base
         )
 
         # Gap-aware adjustment
@@ -4362,6 +4291,11 @@ def step_all_positions(
 #   Anyone reading a Sharpe number MUST check these fields before acting on it.
 #   See memory/project_backtest_engine_design_rationale.md section 3.
 
+MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME = (
+    "mode_b_snapshot_without_market_regime_state: screened on the stored market_risk level, "
+    "not the pipeline HMM contract (snapshot sealed before NEW-1030-10)"
+)
+
 # Canonical list of Mode A deviations from paper.ts (used for realism_warnings)
 MODE_A_DEVIATIONS: list[str] = [
     "#1 No news sentiment bonus (pessimistic)",
@@ -5131,33 +5065,29 @@ def replay_period(
     )
 
     # ── 2026-04-20 #31 Mode B: load historical ML predictions cache ───────
-    # Mode B reads ensemble-row direction_accuracy from D1 to derive real
-    # per-(symbol, date) confidence. Mode A keeps using ml_conf_placeholder.
-    # buyConfThreshold pulled from circuit subsection (KV trading:config).
+    # Mode B reads ensemble-row direction_accuracy to derive real per-(symbol, date)
+    # confidence (Kelly sizing input; no entry gate). Mode A keeps ml_conf_placeholder.
     ml_cache: Optional[MLPredictionsCache] = None
-    buy_conf_threshold: Optional[float] = None
     circuit_cfg_b: Optional[dict] = None   # #28 P2: shared across days
-    verified_preds_cache: list[dict] = []  # #28 P2: verified predictions for rolling acc
     from services.backtest_state import (
-        BacktestMarketState, load_verified_predictions,
-        compute_rolling_accuracy_30d, compute_drawdown_30d,
+        BacktestMarketState, compute_drawdown_30d,
         compute_profit_factor, get_prev_night_drop,
     )
     market_state: Optional[BacktestMarketState] = None
 
     if mode == "B":
         circuit_cfg_b = (params or {}).get("circuit", {}) or {}
-        buy_conf_threshold = float(circuit_cfg_b.get("buyConfThreshold", 0.60))
         if dataset.replay_frames is not None:
             from services.backtest_snapshot_state import frozen_mode_b
-            ml_cache, market_state, verified_preds_cache = frozen_mode_b(dataset)
+            # Verified outcomes stay part of the sealed input contract; the replay no
+            # longer reads them (the accuracy raise only moved Paper's unused threshold).
+            ml_cache, market_state, _verified = frozen_mode_b(dataset)
         else:
             # Fail closed on source errors: Mode A cannot be labeled Mode B.
             ml_cache = MLPredictionsCache.load_from_d1(start_date, end_date)
             if ml_cache._n == 0:
                 raise ValueError('backtest_mode_b_predictions_empty')
             market_state = BacktestMarketState(start_date, end_date)
-            verified_preds_cache = load_verified_predictions(start_date, end_date)
 
     # ── Initialize state ───────────────────────────────────────────────────
     account = AccountState(
@@ -5191,17 +5121,11 @@ def replay_period(
 
         # Step 2: attempt entries from prev day's candidates (T-1 → T fill)
         if prev_candidates and prev_decision_date is not None:
-            # 2026-04-20 #28 P2: compute per-day rolling metrics for Mode B
-            # circuit breakers. Cheap filter operations over trades/equity/preds
-            # caches already in memory (no D1 round-trip per day).
+            # 2026-04-20 #28 P2: per-day rolling drawdown for the Mode B halt and
+            # position scale, from the equity curve already in memory.
             current_dd_b: Optional[float] = None
-            recent_acc_b: Optional[float] = None
             if mode == "B" and circuit_cfg_b is not None:
                 current_dd_b = compute_drawdown_30d(equity_curve, day, window_days=30)
-                if verified_preds_cache:
-                    recent_acc_b = compute_rolling_accuracy_30d(
-                        verified_preds_cache, day, window_days=30, min_samples=10,
-                    )
 
             attempts = simulate_entries_for_date(
                 dataset=dataset,
@@ -5215,19 +5139,11 @@ def replay_period(
                 replay_days=replay_days,
                 # 2026-04-20 #31 Mode B
                 ml_predictions=ml_cache,
-                buy_conf_threshold=buy_conf_threshold,
-                # 2026-04-20 #28 P2 circuit breakers
+                # 2026-04-20 #28 P2 circuit breakers (halt + drawdown scale)
                 circuit_cfg=circuit_cfg_b,
                 current_drawdown_30d=current_dd_b,
-                recent_accuracy_30d=recent_acc_b,
-                # 2026-04-20 #28 P3 effective confidence delta
                 l2_formula_cfg=(params or {}).get("L2_formula") if mode == "B" else None,
-                risk_score=(
-                    market_state.get_risk(prev_decision_date).risk_score
-                    if (mode == "B" and market_state is not None and market_state.get_risk(prev_decision_date))
-                    else None
-                ),
-                # 2026-04-20 #28 P4 SLTP add + bull align
+                # 2026-04-20 #28 P4 bull align + opt-in medium scale (no SL/TP add, Wei 10/30 B)
                 risk_level=(
                     market_state.get_risk(prev_decision_date).risk_level
                     if (mode == "B" and market_state is not None and market_state.get_risk(prev_decision_date))
@@ -5267,18 +5183,32 @@ def replay_period(
         # Step 4: run screener at today's close → tomorrow's candidates
         # (Skip on the last day since there's no T+1 to enter on)
         if i < len(replay_days) - 1:
-            prev_candidates = replay_screener_for_date(
-                dataset=dataset,
-                date=day,
-                screener=screener_p,
-                ranking=ranking_p,
-                alpha_policy=(params or {}).get("alphaFramework") or (params or {}).get("alpha_framework"),
-                regime_label=(
-                    market_state.get_risk(day).risk_level
-                    if (mode == "B" and market_state is not None and market_state.get_risk(day))
-                    else regime_label
-                ),
-            )
+            # The pipeline hands the alpha framework the HMM contract (family +
+            # surface, daily_pipeline_v2.node_recommend) for that day only, as
+            # marketScreener's screener_regime_pit_unavailable gate requires; before
+            # the HMM era the replay keeps the stored market_risk level.
+            hmm_contract = (market_state.hmm_regime_contract(day, replay_days[i + 1])
+                            if mode == "B" and market_state is not None else None)
+            if (hmm_contract is None and mode == "B" and market_state is not None
+                    and market_state.in_hmm_era(day, replay_days[i + 1])):
+                # The pipeline refuses to recommend without a regime contract.
+                logger.warning("[replay] no HMM regime contract for %s: no candidates", day)
+                prev_candidates = []
+            else:
+                prev_candidates = replay_screener_for_date(
+                    dataset=dataset,
+                    date=day,
+                    screener=screener_p,
+                    ranking=ranking_p,
+                    alpha_policy=(params or {}).get("alphaFramework") or (params or {}).get("alpha_framework"),
+                    regime_label=(
+                        hmm_contract["alpha_regime"] if hmm_contract
+                        else market_state.get_risk(day).risk_level
+                        if (mode == "B" and market_state is not None and market_state.get_risk(day))
+                        else regime_label
+                    ),
+                    regime_surface=hmm_contract["regime_surface"] if hmm_contract else None,
+                )
             prev_decision_date = day
 
         if decision_observer is not None:
@@ -5352,6 +5282,10 @@ def replay_period(
 
     metrics.corporate_rounding_assumptions = account.corporate_rounding_assumptions
     metrics.corporate_subscription_assumptions = account.corporate_subscription_assumptions
+    if mode == "B" and getattr(market_state, "regime_component_missing", False):
+        # A snapshot sealed before the HMM component existed: every day screened on the stored
+        # market_risk level (the pre-HMM-era path), not on the pipeline HMM contract.
+        metrics.realism_warnings.append(MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME)
     logger.info(
         f"[BacktestEngine] Done: trades={metrics.total_trades} "
         f"sharpe={metrics.sharpe} max_dd={metrics.max_drawdown:.3f} "

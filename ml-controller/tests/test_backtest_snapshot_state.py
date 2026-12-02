@@ -13,6 +13,7 @@ def data():
             'generated_at':['2026-09-01T13:00:00Z','2026-09-03T13:00:00Z'],'direction_accuracy':[.6,.9]}),
             'market_breadth':pl.DataFrame({'date':['2026-09-01'],'advance_ratio':[.5]}),
             'us_market_signals':pl.DataFrame({'date':['2026-09-01'],'gspc_return':[.01]}),
+            'market_regime_state':pl.DataFrame(schema={c:pl.Utf8 for c in ('run_date','state_json','state_checksum','computed_at','recorded_at')}),
             'verified_predictions':pl.DataFrame({'generated_at':['2026-09-01T13:00:00Z'],
                 'verified_at':['2026-09-08T13:00:00Z'],'direction_correct':[1]})})
 
@@ -35,6 +36,13 @@ def test_missing_component_stops_instead_of_silent_mode_a(component):
     with pytest.raises(ValueError,match='components_missing'):frozen_mode_b(dataset)
 
 
+def test_a_snapshot_without_the_hmm_component_is_flagged_not_refused():
+    dataset=data();del dataset.replay_frames['market_regime_state']
+    _cache,state,_verified=frozen_mode_b(dataset)
+    assert state.regime_component_missing and not state.in_hmm_era('2026-09-01','2026-09-02')
+    assert frozen_mode_b(data())[1].regime_component_missing is False
+
+
 def test_missing_known_at_and_after_open_labels_cannot_enter_accuracy():
     rows=[{'generated_at':'2026-09-01T00:00:00Z','direction_correct':1},
           {'generated_at':'2026-09-01T00:00:00Z','verified_at':'2026-09-02T02:00:00Z','direction_correct':1}]
@@ -42,7 +50,9 @@ def test_missing_known_at_and_after_open_labels_cannot_enter_accuracy():
     assert compute_rolling_accuracy_30d(rows,'2026-09-03',min_samples=1)==1.
 
 
-def test_replay_entry_uses_previous_close_risk_not_todays_future_close(monkeypatch, kv_position_risk):
+def test_replay_entries_read_no_market_risk_level_or_score(monkeypatch, kv_position_risk):
+    # Wei 10/30: the adaptive P3 threshold is gone with the confidence gate, so entries
+    # take no market-risk input (nothing from today's future close can leak in).
     from services import backtest_engine as engine, backtest_state
     dataset=data();dataset.trading_days=['2026-09-01','2026-09-02']
     dataset.market_risk=pl.DataFrame({'date':dataset.trading_days,'risk_level':['green','red'],'risk_score':[10,99]})
@@ -58,8 +68,9 @@ def test_replay_entry_uses_previous_close_risk_not_todays_future_close(monkeypat
     result=engine.replay_period(dataset=dataset,start_date=dataset.start_date,end_date=dataset.end_date,params=params,mode='B')
     assert result.mode=='B'
     assert len(captured)==1
-    assert captured[0]['risk_score']==10 and captured[0]['risk_level']=='green'
-    assert captured[0]['bull_align_pct']==.7
+    assert not {'risk_score','regime_family','buy_conf_threshold'} & set(captured[0])
+    # Paper's P4 still triggers on bull alignment and the opt-in medium scale keys on the level.
+    assert captured[0]['risk_level']=='green' and captured[0]['bull_align_pct']==.7
     del dataset.replay_frames['signals']
     with pytest.raises(ValueError,match='frozen_components_missing'):
         engine.replay_period(dataset=dataset,start_date=dataset.start_date,end_date=dataset.end_date,params=params,mode='B')

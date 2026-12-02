@@ -774,11 +774,15 @@ def _bulk_load_prices(
                     row.update(adj_close=None, adj_close_source='canonical_market_daily:missing')
                     continue
                 adjusted = float(observed['adj_close'])
-                close = float(observed['close'])
+                close = float('nan') if observed.get('close') is None else float(observed['close'])
                 if (not math.isfinite(adjusted) or adjusted <= 0
-                        or not math.isfinite(close) or close <= 0
-                        or not math.isclose(close, float(row['close']), rel_tol=1e-8, abs_tol=1e-8)):
+                        or not math.isfinite(close) or close <= 0):
                     raise ValueError('payload_canonical_adjusted_price_basis_invalid')
+                if not math.isclose(close, float(row['close']), rel_tol=1e-8, abs_tol=1e-8):
+                    # Legacy closes before 2026-03-27 are partly back-adjusted (L2-4d), so the
+                    # canonical factor does not apply to this row's raw close: leave it unknown.
+                    row.update(adj_close=None, adj_close_source='canonical_market_daily:raw_close_mismatch')
+                    continue
                 row.update(adj_close=adjusted, adj_close_source='canonical_market_daily:finlab.price',
                            adj_close_as_of_date=observed['as_of_date'])
     # Truncate to last `limit` per stock (oldest is dropped if > limit)

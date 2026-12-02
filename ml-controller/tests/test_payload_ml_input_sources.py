@@ -86,10 +86,16 @@ def test_other_source_canonical_row_does_not_count_as_adjustment(market):
     assert row['adj_close'] is None
 
 
-@pytest.mark.parametrize('kwargs',[{'adjusted':-1},{'adjusted':float('inf')},{'close':121}])
-def test_invalid_or_different_raw_basis_is_rejected(market,kwargs):
+@pytest.mark.parametrize('kwargs',[{'adjusted':-1},{'adjusted':float('inf')},{'close':None},{'close':0}])
+def test_invalid_canonical_values_are_rejected(market,kwargs):
     with pytest.raises(ValueError,match='payload_canonical_adjusted_price_basis_invalid'):
         prices(market,**kwargs)()
+
+
+def test_different_raw_close_basis_serves_null_not_the_canonical_factor(market):
+    row=prices(market,close=125.21)()
+    assert row['close']==120 and row['adj_close'] is None
+    assert row['adj_close_source']=='canonical_market_daily:raw_close_mismatch'
 
 
 def test_canonical_source_failure_is_not_a_successful_legacy_price_fallback(market):

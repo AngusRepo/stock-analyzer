@@ -3,8 +3,8 @@ import { Activity } from 'lucide-react'
 import './simroom.css'
 import {
   CONDITION_GROUPS, CONDITION_KEYS, POST_OUTCOME_LABEL, ROW_STATUS_LABEL, SESSION_SEGMENTS,
-  axisPosition, countByStatus, detailDuplicates, formatQuoteAge, postOutcome, staleQuoteLabel, sessionPhase, sortRows, STALE_QUOTE_SEC,
-  type CondTone, type PostOutcome, type RowStatus, type SimRow, type SimroomView, type TwClock,
+  axisPosition, buildMarketTickers, countByStatus, detailDuplicates, formatQuoteAge, postOutcome, staleQuoteLabel, sessionPhase, sortRows, STALE_QUOTE_SEC,
+  type CondTone, type DisplayMarket, type PostOutcome, type RowStatus, type SimRow, type SimroomView, type TwClock,
 } from '@/lib/simroomModel'
 import { formatDateShort, formatNumber, formatPrice, formatShares, formatSignedPct, formatTime, formatTwd } from '@/lib/format'
 import { priceArrow } from '@/lib/colorTokens'
@@ -30,6 +30,22 @@ function Change({ row }: { row: SimRow }) {
   if (row.change == null || row.changePct == null) return <span className="text-muted-foreground">—</span>
   const cls = row.change > 0 ? 'sr-up' : row.change < 0 ? 'sr-down' : 'text-muted-foreground'
   return <span className={cls}>{priceArrow(row.change)} {formatPrice(Math.abs(row.change))} {formatNumber(Math.abs(row.changePct), 2)}%</span>
+}
+
+/** 大盤三格（加權／櫃買／台指期）：現價、漲跌、漲跌幅；超過 90 秒淡化標「舊」，沒資料顯示「—」。 */
+function MarketTickers({ market, nowMs }: { market: DisplayMarket | null | undefined; nowMs: number }) {
+  return <>{buildMarketTickers(market, nowMs).map((cell) => {
+    const tone = cell.change == null ? '' : cell.change > 0 ? 'sr-up' : cell.change < 0 ? 'sr-down' : ''
+    return (
+      <div key={cell.key} className={`sr-kpi mkt ${cell.stale ? 'stale' : ''}`} title={cell.title} data-market={cell.key}>
+        {cell.label} <b>{cell.price == null ? '—' : formatNumber(cell.price, cell.digits)}</b>
+        {cell.price != null && cell.change != null && (
+          <span className={`chg ${tone}`}>{priceArrow(cell.change)}{formatNumber(Math.abs(cell.change), cell.digits)}{cell.changePct != null && ` ${formatNumber(Math.abs(cell.changePct), 2)}%`}</span>
+        )}
+        {cell.stale && <span className="chip stale">舊</span>}
+      </div>
+    )
+  })}</>
 }
 
 /** 價格梯：▏參考價 ┃觸發價（ORH） ░到追價上限 │VWAP ● 現價。 */
@@ -316,6 +332,10 @@ export interface SimRoomProps {
   dataDate?: string | null
   /** 各檔近 20 日收盤（舊到新）；盤前走勢欄用。 */
   bars?: Record<string, DailyBar[]>
+  /** 加權／櫃買／台指期（display-quotes 的 market；舊版 Worker 沒有就是 null）。 */
+  market?: DisplayMarket | null
+  /** 判斷大盤三格是否過期的現在時間（毫秒）。 */
+  nowMs?: number
 }
 
 export function SessionAxis({ clock, view, closed, onViewChange }: { clock: TwClock; view: SimroomView; closed: boolean; onViewChange: (view: SimroomView) => void }) {
@@ -334,7 +354,7 @@ export function SessionAxis({ clock, view, closed, onViewChange }: { clock: TwCl
   )
 }
 
-export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status, empty, quoteAgeSec, trend, onOpenChart, quoteError = false, dataDate = null, bars = {} }: SimRoomProps) {
+export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status, empty, quoteAgeSec, trend, onOpenChart, quoteError = false, dataDate = null, bars = {}, market = null, nowMs }: SimRoomProps) {
   const sorted = useMemo(() => sortRows(rows), [rows])
   const [selected, setSelected] = useState<string | null>(null)
   const current = sorted.find((r) => r.symbol === selected) ?? sorted[0] ?? null
@@ -388,6 +408,9 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
     </div>
   )
 
+  // 盤前、盤中、盤後三種 view 都顯示；盤中排在「報價」旁。
+  const marketKpis = <MarketTickers market={market} nowMs={nowMs ?? Date.now()} />
+
   const kpiStrip = view === 'premarket' ? (
     <div className="sr-kpis">
       <div className="sr-kpi">計畫 <b>{rows.length}</b> 檔</div>
@@ -395,6 +418,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
       {weightSum > 0 && <div className="sr-kpi" title="1 − 各檔權重加總">現金保留 <b>{formatNumber(Math.max(0, 1 - weightSum) * 100, 0)}%</b></div>}
       {finalizedAt && <div className="sr-kpi">計畫封存 <b>{formatTime(finalizedAt)}</b></div>}
       {flagged > 0 && <div className="sr-kpi"><b className="flag" style={{ margin: 0 }}>!</b>需確認 <b>{flagged}</b></div>}
+      {marketKpis}
       {kpis}
       {trendKpi}
     </div>
@@ -407,6 +431,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
       {quoteError
         ? <div className="sr-kpi" style={{ color: 'var(--fail)' }} title="即時報價讀取失敗；現價與距觸發暫不顯示">報價 <b style={{ color: 'var(--fail)' }}>讀取失敗</b></div>
         : <div className="sr-kpi" title={`畫面報價每 10 秒更新；最新一筆 ${formatQuoteAge(quoteAgeSec)} 前；超過 ${STALE_QUOTE_SEC} 秒的列淡化、標「舊」、不顯示距離`}>報價 <b>{formatQuoteAge(quoteAgeSec)}</b>{staleCount > 0 && <span className="ml-1" style={{ color: 'var(--warn)' }}>· 舊 {staleCount} 檔</span>}</div>}
+      {marketKpis}
       {kpis}
       {trendKpi}
     </div>
@@ -416,6 +441,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
       <div className="sr-kpi">規則擋下 <b>{outcomes.blocked}</b></div>
       <div className="sr-kpi" title="含沒觸發就過了送單期限">未觸發 <b>{outcomes.untriggered}</b></div>
       {outcomes.trig > 0 && <div className="sr-kpi">委託未成交 <b>{outcomes.trig}</b></div>}
+      {marketKpis}
       {kpis}
       {trendKpi}
     </div>

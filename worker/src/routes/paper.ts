@@ -14,7 +14,7 @@
 import { Hono, type Context } from 'hono'
 import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4Assessment'
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
-import { displayQuoteSymbols, projectDisplayQuotes } from '../lib/paperDisplayQuotes'
+import { displayQuoteSymbols, projectDisplayMarket, projectDisplayQuotes } from '../lib/paperDisplayQuotes'
 import { readSwingState } from '../lib/paperSwingLifecycle'
 import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { verifyJWT }  from '../lib/auth'
@@ -1084,23 +1084,24 @@ paper.get('/display-quotes', async (c) => {
   catch { return c.json({error:'invalid_display_symbols'},400) }
   const now = new Date(), date = new Date(now.getTime()+8*3600_000).toISOString().slice(0,10)
   if (!symbols.length || !isTwIntradayTradingMinute(now) || await c.env.KV.get(`holiday:${date}`))
-    return c.json({prices:{},status:'outside_session',observed_at:now.toISOString()})
+    return c.json({prices:{},market:null,status:'outside_session',observed_at:now.toISOString()})
   const cache = await caches.open('paper-display-quotes-v1')
   const key = new Request(`${new URL(c.req.url).origin}/__paper_display_quotes/${date}/${symbols.join(',')}`)
   const cached = await cache.match(key)
   if (cached) return c.json(await cached.json())
-  if (!c.env.SHIOAJI_PROXY_URL) return c.json({prices:{},status:'unavailable'},503)
+  if (!c.env.SHIOAJI_PROXY_URL) return c.json({prices:{},market:null,status:'unavailable'},503)
   try {
     const response = await fetch(`${c.env.SHIOAJI_PROXY_URL.replace(/\/$/,'')}/display-quotes`, {
       method:'POST', headers:{'Content-Type':'application/json',Authorization:`Bearer ${c.env.PROXY_SERVICE_TOKEN ?? ''}`},
       body:JSON.stringify({symbols}),signal:AbortSignal.timeout(2500),
     })
     if (!response.ok) throw new Error(`display_quotes_http_${response.status}`)
-    const payload = await response.json() as {data?:Record<string,unknown>}
-    const result = {prices:projectDisplayQuotes(payload.data??{},symbols,Date.now()),status:'ok',observed_at:new Date().toISOString()}
+    const payload = await response.json() as {data?:Record<string,unknown>;market?:unknown}
+    // 加權／櫃買／台指期與個股同一次 proxy 呼叫、同一個 10 秒快取；舊版 proxy 沒有 market 時三格都是 null。
+    const result = {prices:projectDisplayQuotes(payload.data??{},symbols,Date.now()),market:projectDisplayMarket(payload.market,Date.now()),status:'ok',observed_at:new Date().toISOString()}
     c.executionCtx.waitUntil(cache.put(key,new Response(JSON.stringify(result),{headers:{'Content-Type':'application/json','Cache-Control':'public, max-age=10'}})))
     return c.json(result)
-  } catch { return c.json({prices:{},status:'unavailable'},503) }
+  } catch { return c.json({prices:{},market:null,status:'unavailable'},503) }
 })
 
 // GET /api/paper/pending-buys — current pending-buy snapshot for Bot Dashboard.

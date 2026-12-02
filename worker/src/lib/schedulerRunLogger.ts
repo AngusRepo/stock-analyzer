@@ -408,20 +408,27 @@ export async function logSchedulerRunResult(
 
     try {
       const already = await kv.get(dedupKey)
-      if (!already || (critical.has(task) && !scopeOnlyEnv)) {
-        const displayName = getTaskDisplayName(task)
-        const message = [
-          `Scheduler Fail: ${displayName} (\`${task}\`)`,
-          `Date: ${today}`,
-          `Duration: ${(result.duration_ms / 1000).toFixed(1)}s`,
-          `Summary: ${(incoming.summary || '').slice(0, 500)}`,
-          incoming.error ? `Error: \`${String(incoming.error).slice(0, 300)}\`` : null,
-        ].filter(Boolean).join('\n')
-
-        const { sendOperatorAlert } = await import('./operatorAlert')
-        await sendOperatorAlert(env, message).catch(() => {})
-
+      const displayName = getTaskDisplayName(task)
+      const message = [
+        `Scheduler Fail: ${displayName} (\`${task}\`)`,
+        `Date: ${today}`,
+        `Duration: ${(result.duration_ms / 1000).toFixed(1)}s`,
+        `Summary: ${(incoming.summary || '').slice(0, 500)}`,
+        incoming.error ? `Error: \`${String(incoming.error).slice(0, 300)}\`` : null,
+      ].filter(Boolean).join('\n')
+      const { sendOperatorAlertBestEffort, sendOperatorAlertOnce } = await import('./operatorAlert')
+      if (critical.has(task) && !scopeOnlyEnv) {
+        // Unchanged: every error of a critical task alerts when the caller passes env (each is its own event).
+        await sendOperatorAlertBestEffort(env, `scheduler:${task}`, message)
         await kv.put(dedupKey, '1', { expirationTtl: 86400 }).catch(() => {})
+      } else {
+        // One alert per key. A failed or timed-out send is retried by the task's next error log of the
+        // key, at most OPERATOR_ALERT_MAX_ATTEMPTS sends (the same marker as the other alert sites).
+        // A new event only once the key is written (a failing write would page every error log); a
+        // failed read already skips alerting (the catch below).
+        const claimed = already ? false : await kv.put(dedupKey, '1', { expirationTtl: 86400 }).then(() => true, () => false)
+        if (already) await sendOperatorAlertOnce(env, dedupKey, `scheduler:${task}`, message, { kv, retryOnly: true })
+        else if (claimed) await sendOperatorAlertOnce(env, dedupKey, `scheduler:${task}`, message, { kv, newEvent: true })
       }
     } catch {
       // Alerting must never block cron execution.

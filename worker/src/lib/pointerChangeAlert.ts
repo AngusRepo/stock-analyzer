@@ -1,6 +1,9 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
+import {
+  claimOperatorAlertKeys, operatorAlertEventKey, recordOperatorAlertNotSent, recordOperatorAlertResult, sendOperatorAlertBestEffort,
+} from './operatorAlert'
 
 // NEW-47 / W0-4: any change to a champion pointer or the ensemble pointer is reported once,
 // after the close, whoever made it. Seven days of lookback cover weekends and holidays; the
@@ -25,14 +28,31 @@ export async function alertPointerChanges(env: Bindings): Promise<{ changes: num
   const changes = [...(champions.results ?? []), ...(ensemble.results ?? [])]
   const ops = databaseForDataDomain(env, 'ops')
   let logged = 0
+  const alerts: { key: string; message: string; retryOnly: boolean }[] = []
   for (const change of changes) {
     const message = `pointer changed: ${change.pointer} -> ${change.artifact_id ?? 'null'} (${change.version ?? 'null'}) at ${change.promoted_at}`
     const seen = await ops.prepare('SELECT 1 AS seen FROM system_logs WHERE cron_name = ? AND message = ? LIMIT 1')
       .bind(SOURCE, message).first<{ seen: number }>()
+    // A change logged on an earlier run is re-alerted only when that alert failed to send.
+    alerts.push({ key: await operatorAlertEventKey(SOURCE, message), message, retryOnly: Boolean(seen) })
     if (seen) continue
     console.warn('[PointerChange] ' + message)
     await writeSystemLog(ops, 'warn', SOURCE, message, change)
     logged += 1
+  }
+  // ALERT-CH: one operator alert for every change due this run (a cutover moves several champions at
+  // once; one message per change would hit the channel's rate limit). The claim is written before the
+  // send, so the guard's timeout firing mid-send leaves the change due for the next run, never lost.
+  const { due, deferred } = await claimOperatorAlertKeys(env, alerts)
+  if (deferred.length > 0) {
+    await recordOperatorAlertNotSent(env, SOURCE, 'not_sent:deferred', `${deferred.length} pointer change alert(s) not claimed`)
+      .catch(() => {})
+  }
+  if (due.length > 0) {
+    const lines = alerts.filter((alert) => due.some((entry) => entry.key === alert.key)).map((alert) => alert.message)
+    const result = await sendOperatorAlertBestEffort(env, SOURCE,
+      lines.length === 1 ? lines[0] : `${lines.length} pointer changes:\n${lines.join('\n')}`)
+    await recordOperatorAlertResult(env, due, result)
   }
   return { changes: changes.length, logged }
 }

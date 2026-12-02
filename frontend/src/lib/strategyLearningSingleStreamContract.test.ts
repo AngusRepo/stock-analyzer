@@ -9,13 +9,15 @@ const metricSnapshots = fs.readFileSync('../worker/src/lib/strategyMetricSnapsho
 const metrics = fs.readFileSync('../worker/src/lib/strategyEvidenceMetrics.ts', 'utf8')
 
 assert.match(api, /allocation_eligible: boolean/)
-assert.match(api, /active_retention_min_hit_rate: number \| null/)
+// 2026-12-01：門檻只留真的有值的三項；永遠 null 的勝率／LCB／MDD 等門檻欄位已刪，不得回來冒充門檻。
+assert.match(api, /thresholds: \{\s*min_evaluable_decisions: number\s*min_reward_samples: number\s*min_mature_dates: number\s*\}/)
+assert.doesNotMatch(api, /active_retention_min_hit_rate|min_date_return_lcb90_exclusive/)
 assert.match(api, /evidenceProfiles.*strategy\/evidence-profiles/)
 assert.ok(api.includes("production_authority: 'comparison_only' | 'formal_owner_input_ready' | 'formal_owner_input_active'"))
 assert.match(api, /primary_horizon_shadow_available/)
 assert.ok(api.includes("multi_horizon_authority: 'shadow_only' | 'formal_owner_input_ready' | 'formal_owner'"))
-assert.match(worker, /min_hit_rate: null/)
-assert.match(worker, /active_retention_min_hit_rate: null/)
+assert.match(worker, /STRATEGY_PROMOTION_THRESHOLDS = Object\.freeze\(\{\s*min_evaluable_decisions: PROMOTION_MIN_DECISIONS,\s*min_reward_samples: PROMOTION_MIN_SAMPLES,\s*min_mature_dates: PROMOTION_MIN_MATURE_DATES,\s*\}\)/)
+assert.doesNotMatch(worker, /min_hit_rate: null|active_retention_min_hit_rate/)
 assert.match(worker, /diagnostic_only_metrics: \['match_rate', 'hit_rate', 'avg_cost_net_alpha', 'max_drawdown', 'date_return_lcb90'\]/)
 assert.match(worker, /relative_pending_buy_gate_share_not_capital_allocation/)
 assert.match(api, /all_non_retired_strategies_single_evaluation_stream/)

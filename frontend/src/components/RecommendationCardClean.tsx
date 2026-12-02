@@ -1680,7 +1680,7 @@ function StrategyRouterEvidenceBlock({ router }: { router: StrategyRouterSummary
         <MetricPill label="uncertainty" value={percentText(router.uncertainty)} />
       </div>
       <div className="mt-2 grid gap-2 sm:grid-cols-3">
-        <MetricPill label="teacher labels" value={`${countText(router.teacher_label_count)} / ${countText(router.expected_teacher_count ?? 9)}`} />
+        <MetricPill label="teacher labels" value={`${countText(router.teacher_label_count)} / ${countText(router.expected_teacher_count ?? (teacherModelList.length || null))}`} />
         <MetricPill label="teacher align" value={percentText(router.teacher_alignment)} />
         <MetricPill label="top-up scope" value={router.no_topup_policy_scope ?? 'formal_ml_slate_no_minimum_fill'} />
       </div>

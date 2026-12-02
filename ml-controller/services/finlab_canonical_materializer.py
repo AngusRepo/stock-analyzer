@@ -2462,10 +2462,15 @@ def _upsert_statement(
     update_columns: list[str],
     rows_per_statement: int = 1,
     json_rows: bool = False,
+    keep_when_null: tuple[str, ...] = (),
 ) -> str:
     column_sql = ", ".join(columns)
     conflict_sql = ", ".join(conflict_columns)
-    update_sql = ", ".join(f"{column}=excluded.{column}" for column in update_columns)
+    update_sql = ", ".join(
+        f"{column}=COALESCE(excluded.{column}, {table}.{column})" if column in keep_when_null
+        else f"{column}=excluded.{column}"
+        for column in update_columns
+    )
     if json_rows:
         select_sql = ", ".join(
             f"json_extract(value, '$[{index}]')"
@@ -2494,6 +2499,7 @@ def _row_statements(
     update_columns: list[str],
     required_columns: list[str] | None = None,
     rows_per_statement: int = 1,
+    keep_when_null: tuple[str, ...] = (),
 ) -> list[tuple[str, list[Any]]]:
     for index, row in enumerate(rows):
         missing = [
@@ -2517,6 +2523,7 @@ def _row_statements(
             update_columns,
             rows_per_statement=len(batch),
             json_rows=use_json_rows,
+            keep_when_null=keep_when_null,
         )
         matrix = [
             [_d1_param(row.get(column)) for column in columns]
@@ -2830,6 +2837,9 @@ def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[st
             "lineage_json",
             "as_of_date",
         ],
+        # A run that could not build adjusted prices (e.g. the rights source failed) leaves them NULL:
+        # keep the stored values rather than erase correct history inside the upsert window.
+        keep_when_null=("adj_open", "adj_high", "adj_low", "adj_close"),
     ))
     statements.extend(_row_statements(
         "canonical_chip_daily",

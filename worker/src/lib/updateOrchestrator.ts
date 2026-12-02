@@ -41,6 +41,7 @@ import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogg
 import { schedulerTicketStatusForRunLog } from './schedulerExecutionTickets'
 import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCompletion } from './finlabCompletionOutbox'
 import { writeSystemLog } from './notify'
+import { sendOperatorAlertOnce } from './operatorAlert'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import {
   resolveEveningChainClosureDurationMs,
@@ -1386,34 +1387,39 @@ export async function syncLegacyMarketDataFromFinLabCanonical(
   }
 }
 
-export async function syncMarketBreadthFromFinLabCanonical(
-  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
-  targetDate: string,
-): Promise<{ rows: number; sampleSize: number; advanceCount: number; declineCount: number; unchangedCount: number; limitDownCount: number }> {
-  const marketDb = databaseForDataDomain(env, 'market')
-  const identities = await loadActiveCoreStockIdentities(env)
-  const { results } = await marketDb.prepare(`
+// Each stock's previous priced session is one PK seek (stock_id, date DESC LIMIT 1); the former
+// MAX(prev.date) GROUP BY plus a stock_id-only rejoin read every stock's full history
+// (prod 2026-11-27: 1,387,137 rows -> 11,916, identical pairs).
+export const MARKET_BREADTH_PAIRS_SQL = `
     WITH current_prices AS (
       SELECT stock_id, date, close, source
         FROM canonical_market_daily
        WHERE date = ? AND source IN ('finlab.price', 'finlab.rotc_price')
          AND close IS NOT NULL AND close > 0
     ), prev_dates AS (
-      SELECT cur.stock_id, MAX(prev.date) AS prev_date
+      SELECT cur.stock_id, cur.close, cur.source, (
+        SELECT prev.date FROM canonical_market_daily prev
+         WHERE prev.stock_id = cur.stock_id AND prev.date < cur.date
+           AND prev.source IN ('finlab.price', 'finlab.rotc_price')
+           AND prev.close IS NOT NULL AND prev.close > 0
+         ORDER BY prev.date DESC LIMIT 1
+      ) AS prev_date
         FROM current_prices cur
-        JOIN canonical_market_daily prev
-          ON prev.stock_id = cur.stock_id AND prev.date < cur.date
-         AND prev.source IN ('finlab.price', 'finlab.rotc_price')
-         AND prev.close IS NOT NULL AND prev.close > 0
-       GROUP BY cur.stock_id
     )
-    SELECT cur.stock_id, cur.close, cur.source, prev.close AS prev_close
-      FROM current_prices cur
-      JOIN prev_dates pd ON pd.stock_id = cur.stock_id
+    SELECT pd.stock_id, pd.close, pd.source, prev.close AS prev_close
+      FROM prev_dates pd
       JOIN canonical_market_daily prev
         ON prev.stock_id = pd.stock_id AND prev.date = pd.prev_date
        AND prev.source IN ('finlab.price', 'finlab.rotc_price')
-  `).bind(targetDate).all<any>()
+  `
+
+export async function syncMarketBreadthFromFinLabCanonical(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  targetDate: string,
+): Promise<{ rows: number; sampleSize: number; advanceCount: number; declineCount: number; unchangedCount: number; limitDownCount: number }> {
+  const marketDb = databaseForDataDomain(env, 'market')
+  const identities = await loadActiveCoreStockIdentities(env)
+  const { results } = await marketDb.prepare(MARKET_BREADTH_PAIRS_SQL).bind(targetDate).all<any>()
   const paired = (results ?? []).filter((row: any) => identities.has(String(row.stock_id)))
   const sampleSize = paired.length
   let advanceCount = 0
@@ -2717,9 +2723,13 @@ async function warnFinLabLostCallbackCanonicalReadyOnce(env: Bindings, twDate: s
     + `last watchdog run of ${twDate} while the canonical lanes are ready; the watchdog neither closes nor continues the chain`
   // Never throws: a KV or ops-log outage must not fail the watchdog run (same as logFinLabLateLaneFailureOnce).
   let dedupError: string | null = null
+  const key = `finlab:lost-callback-canonical-ready-warned:${twDate}`
   try {
-    const key = `finlab:lost-callback-canonical-ready-warned:${twDate}`
-    if (await env.KV.get(key)) return
+    if (await env.KV.get(key)) {
+      // Already logged: only an operator alert that failed to send is retried (ALERT-CH).
+      await sendOperatorAlertOnce(env, key, 'evening-chain', summary, { retryOnly: true })
+      return
+    }
     await env.KV.put(key, new Date().toISOString(), { expirationTtl: 2 * 86400 })
   } catch (error) {
     dedupError = error instanceof Error ? error.message : String(error)
@@ -2731,6 +2741,8 @@ async function warnFinLabLostCallbackCanonicalReadyOnce(env: Bindings, twDate: s
   } catch (error) {
     console.warn(`[FinLab] ${logged}; ops log failed: ${error instanceof Error ? error.message : String(error)}`)
   }
+  // The chain is stalled with no scheduler error to alert on; only on a claimed key (a KV outage would page every run).
+  if (dedupError == null) await sendOperatorAlertOnce(env, key, 'evening-chain', summary, { newEvent: true })
 }
 
 /** A FinLab dispatch writes a reservation with a new run_id first; a skip without one is no dispatch. */

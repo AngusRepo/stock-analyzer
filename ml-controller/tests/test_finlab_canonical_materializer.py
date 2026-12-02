@@ -1662,3 +1662,30 @@ def test_json_multi_row_upsert_executes_and_updates_in_sqlite() -> None:
         ("2317", 2.0),
         ("2330", 3.0),
     ]
+
+
+def test_canonical_upsert_keeps_stored_adjusted_prices_when_the_run_has_none() -> None:
+    """A run whose adjusted prices failed (e.g. the rights source) must not erase them in the window."""
+    from services.finlab_canonical_materializer import FinLabCanonicalOutputs
+
+    def outputs(close, adj):
+        row = {"stock_id": "2330", "date": "2026-11-27", "market_segment": "listed", "open": close, "high": close,
+               "low": close, "close": close, "adj_open": adj, "adj_high": adj, "adj_low": adj, "adj_close": adj,
+               "volume": 1, "source": "finlab.price", "lineage_json": "{}", "as_of_date": "2026-11-27"}
+        empty = {name: [] for name in (
+            "canonical_chip_daily", "canonical_institutional_amount_daily", "finlab_taxonomy_tags",
+            "canonical_market_index_daily", "canonical_futures_daily", "canonical_market_summary_daily",
+            "canonical_regime_context_daily", "canonical_revenue_monthly", "canonical_fundamental_features",
+            "canonical_broker_flow_daily", "canonical_broker_rank_daily", "data_source_inventory",
+            "source_quality_metrics")}
+        return FinLabCanonicalOutputs(run_id="r", generated_at="2026-11-27T00:00:00+00:00", artifact_root="",
+                                      canonical_market_daily=[row], manifest={"filters": {}}, **empty)
+
+    db = sqlite3.connect(":memory:")
+    db.executescript((ROOT / "worker/domain-schemas/market.sql").read_text())
+    for close, adj in ((100.0, 80.0), (101.0, None), (102.0, 81.6)):
+        for sql, params in build_d1_upsert_statements(outputs(close, adj)):
+            if "canonical_market_daily" in sql:
+                db.execute(sql, params)
+        stored = db.execute("SELECT close, adj_open, adj_high, adj_low, adj_close FROM canonical_market_daily").fetchall()
+        assert stored == [(close, *([80.0] * 4 if adj is None else [adj] * 4))]

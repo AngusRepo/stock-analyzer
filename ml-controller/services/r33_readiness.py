@@ -107,10 +107,14 @@ def _planned_prediction_dates(cutoff: str, query_fn: Callable, sessions_needed: 
     """Mature market sessions the next R33 cohort predicts (D1 SELECT only)."""
     from services.active8_oof_release_validation import LABEL_HORIZON_SESSIONS
 
+    # Seekable raw range (superset), index-ordered GROUP BY date, substr() as the exact filter;
+    # substr(date) alone walked all of stock_prices. All four anonymous binds are the cutoff.
     rows = query_fn(
-        "SELECT substr(date, 1, 10) trading_date, COUNT(*) price_rows FROM stock_prices "
+        "SELECT substr(date, 1, 10) trading_date, SUM(n) price_rows FROM ("
+        "SELECT date, COUNT(*) n FROM stock_prices "
+        "WHERE date >= date(?, '-400 days') AND date < date(?, '+1 day') GROUP BY date) "
         "WHERE substr(date, 1, 10) BETWEEN date(?, '-400 days') AND date(?) "
-        "GROUP BY substr(date, 1, 10) ORDER BY trading_date", [cutoff, cutoff])
+        "GROUP BY substr(date, 1, 10) ORDER BY trading_date", [cutoff] * 4)
     counts = [int(r.get("price_rows") or 0) for r in rows or []]
     if not counts:
         return []

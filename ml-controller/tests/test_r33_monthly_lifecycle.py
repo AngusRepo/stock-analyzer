@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 from pathlib import Path
@@ -377,7 +378,7 @@ def _registry_with_metadata(bucket, **per_model):
 
 
 def test_passing_checks_seal_a_candidate_bundle(monkeypatch):
-    from services.r33_monthly_lifecycle import ROUND_TRIP_COST
+    from services.r33_monthly_lifecycle import CALIBRATION_COST_OWNER
     bucket = Bucket()
     registry = _registry_with_metadata(bucket)
     artifacts = registry["artifacts"]
@@ -387,7 +388,12 @@ def test_passing_checks_seal_a_candidate_bundle(monkeypatch):
     assert calls["dispatch"][0]["signal_date_max"] == "2026-10-23"
     assert calls["dispatch"][0]["candidate_only"] is True and calls["dispatch"][0]["allow_new_dispatch"] is True
     bundle = json.loads(bucket.store["r33/monthly_candidates/c-r33/bundle.json"])
-    assert bundle["status"] == "sealed" and bundle["calibration"]["cost"] == ROUND_TRIP_COST
+    # Wei 12/1: 2 x 0.1425% x 0.25 + 0.3% = 0.37125% (fees from trading:config, discount from FEE_TERMS).
+    assert bundle["status"] == "sealed" and bundle["calibration"]["cost"] == pytest.approx(0.0037125)
+    assert bundle["calibration_contract"]["round_trip_cost"] == bundle["calibration"]["cost"]
+    assert bundle["calibration_contract"]["round_trip_cost_receipt"] == {
+        "round_trip_cost": pytest.approx(0.0037125), "owner": CALIBRATION_COST_OWNER, "source": "worker_admin_config",
+        "commission": 0.001425, "tax": 0.003, "discount_factor": 0.25}
     assert bundle["calibration"]["min_block_weight"] == bundle["calibration_contract"]["min_block_days"] == 1.0
     assert bundle["artifacts"] == artifacts and bundle["serving_pointer_changed"] is False
     assert bundle["full_fit_signal_date_max"] == bundle["mature_max_date"] == "2026-10-23"
@@ -636,20 +642,63 @@ def test_a_failed_pit_check_is_sealed_and_recovers_once_the_receipt_binds(monkey
     assert result["r33_oof_checks"]["pit_certification_sha256"] == "r" * 64
 
 
-def test_checks_cost_line_reads_trading_config_fees_not_the_calibration_constant(monkeypatch):
-    from services.r33_monthly_lifecycle import GATE_COST_OWNER, ROUND_TRIP_COST
+def test_checks_cost_line_reads_trading_config_fees_not_the_calibration_cost(monkeypatch):
+    from services.r33_monthly_lifecycle import GATE_COST_OWNER
     _, seen = _patch_lifecycle(monkeypatch, checks_status="fail")
     bucket = Bucket()
     _run(bucket)
-    assert seen["round_trip_cost"] == pytest.approx(0.00585) and seen["round_trip_cost"] != ROUND_TRIP_COST
+    # The gate keeps the full fees serving charges; the discount only reaches the calibration.
+    assert seen["round_trip_cost"] == pytest.approx(0.00585)
     report = json.loads(bucket.store["r33/monthly_candidates/c-r33/oof_checks.json"])
     assert report["gate_cost"] == {"round_trip_cost": pytest.approx(0.00585), "owner": GATE_COST_OWNER,
                                    "source": "worker_admin_config", "commission": 0.001425, "tax": 0.003}
     # A different KV fee schedule moves the cost line with it (no copy of 0.585% in code).
-    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail",
-                               trading_config=_trading_config(fees={"commission": 0.0005, "tax": 0.0015}))
+    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", trading_config=_trading_config(
+        fees={"commission": 0.0005, "tax": 0.0015}))
     _run(Bucket())
     assert seen["round_trip_cost"] == pytest.approx(0.0025)
+
+
+def test_calibration_cost_is_the_fee_terms_discounted_round_trip(monkeypatch):
+    from services import r33_monthly_lifecycle as lifecycle, strategy_ab, trading_config_loader
+    monkeypatch.setattr(trading_config_loader, "load_merged_trading_config_with_contract", lambda: _trading_config())
+    factor = strategy_ab.FEE_TERMS["discount_factor"]
+    assert factor == 0.25  # Wei 12/1: 2.5 discount, single owner of the rebate terms
+    cost = lifecycle.calibration_round_trip_cost()
+    assert cost["round_trip_cost"] == pytest.approx(2 * 0.001425 * factor + 0.003) == pytest.approx(0.0037125)
+    assert cost["owner"] == lifecycle.CALIBRATION_COST_OWNER and cost["discount_factor"] == factor
+    # A different FEE_TERMS factor moves it; 1.0 (no discount) is the full gate cost.
+    for moved, expected in ((0.5, 0.004425), (1, 0.00585)):
+        monkeypatch.setitem(strategy_ab.FEE_TERMS, "discount_factor", moved)
+        assert lifecycle.calibration_round_trip_cost()["round_trip_cost"] == pytest.approx(expected)
+    # The old 18 bps constant and a KV discount field are gone from the lifecycle.
+    source = inspect.getsource(lifecycle)
+    assert not hasattr(lifecycle, "ROUND_TRIP_COST") and "0.0018" not in source and "18 bps" not in source
+    assert "commissionDiscountFactor" not in source
+
+
+@pytest.mark.parametrize("factor,reason", [
+    (None, "r33_calibration_cost_discount_missing"),
+    ("0.25", "r33_calibration_cost_discount_invalid"),
+    (True, "r33_calibration_cost_discount_invalid"),
+    (0, "r33_calibration_cost_discount_invalid"),
+    (-0.25, "r33_calibration_cost_discount_invalid"),
+    (1.5, "r33_calibration_cost_discount_invalid"),
+    (float("nan"), "r33_calibration_cost_discount_invalid"),
+])
+def test_missing_or_invalid_discount_fails_closed_before_any_sealed_step(monkeypatch, factor, reason):
+    from services import strategy_ab
+    if factor is None:
+        monkeypatch.delitem(strategy_ab.FEE_TERMS, "discount_factor")
+    else:
+        monkeypatch.setitem(strategy_ab.FEE_TERMS, "discount_factor", factor)
+    calls, seen = _patch_lifecycle(monkeypatch, full_fit={"status": "completed", "retry_required": False})
+    bucket = Bucket()
+    with pytest.raises(ValueError, match="^" + reason + "$"):
+        _run(bucket)
+    # No fallback to the full commission: nothing is selected, checked, dispatched or sealed.
+    assert "frame" not in seen and "selection_runs" not in seen and calls["dispatch"] == []
+    assert not [path for path in bucket.store if path.startswith("r33/monthly_candidates/")]
 
 
 @pytest.mark.parametrize("trading_config,reason", [
@@ -671,6 +720,10 @@ def test_unusable_cost_owner_fails_closed_before_checks_are_sealed(monkeypatch, 
         _run(bucket)
     assert "frame" not in seen and calls["dispatch"] == []
     assert "r33/monthly_candidates/c-r33/oof_checks.json" not in bucket.store
+    # The lifecycle now stops at the calibration cost read; the gate's own read fails the same way.
+    from services.r33_monthly_lifecycle import gate_round_trip_cost
+    with pytest.raises(ValueError, match="^" + reason.replace(".", r"\.") + "$"):
+        gate_round_trip_cost()
 
 
 @pytest.mark.parametrize("calendar", [{}, {"mature_max_date": None}, {"oof_max_date": "2026-10-23"}])

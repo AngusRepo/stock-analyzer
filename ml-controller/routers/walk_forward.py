@@ -396,16 +396,30 @@ async def walk_forward_run(req: WalkForwardRequest):
         sequence_gcs_prefix=req.sequence_gcs_prefix,
     )
 
+    # KD-03: each window's record-only HMM gets the live contract env cut at its own train_end.
+    # The loader never raises; a window without enough verified sessions carries its reason instead.
+    # Up to 6 D1 reads per window, each with its own timeout; a hung D1 must not hold dispatch past
+    # HMM_WINDOW_ENV_DEADLINE_S, so windows not loaded by then are dispatched as not_trained.
+    from services.hmm_market_inputs import load_hmm_window_envs
+    hmm_loaded: dict = {}
+    try:
+        await asyncio.wait_for(asyncio.to_thread(
+            load_hmm_window_envs, {w.window_id: w.train_end for w in windows}, hmm_loaded),
+            timeout=HMM_WINDOW_ENV_DEADLINE_S)
+    except asyncio.TimeoutError:
+        logger.warning(f"[WalkForward] HMM window envs not loaded within {HMM_WINDOW_ENV_DEADLINE_S}s")
+    hmm_windows = {str(w.window_id): hmm_loaded.get(str(w.window_id)) or {
+        "status": "not_trained", "reason": f"hmm_env_deadline_exceeded:{HMM_WINDOW_ENV_DEADLINE_S}s",
+        "history_days": 0} for w in windows}
+
     # Spawn Modal orchestrator (fire-and-forget)
     try:
         fn_call = await modal_client.spawn_walk_forward_orchestrator({
             "windows": windows_payload,
-            # KD-14: the per-window HMM is record-only (no model, gate or manifest
-            # check reads it), so dispatch no longer loads market_env and cannot 500
-            # on ml:adaptive_params / trading:config. The orchestrator still reads the key.
-            # Research optuna_per_regime_robust (walk_forward_retrain.predict_regime_at_date)
-            # then reads an older hmm_detector snapshot, or falls back to sideways without one.
+            # KD-14: dispatch does not load the pipeline market_env (ml:adaptive_params / trading:config).
+            # Kept empty for an orchestrator deployed before KD-03, which still reads the key.
             "market_env": {},
+            "hmm_windows": hmm_windows,
             "batch_count": batch_count,
             "models": models,
             "model_profile_schema_version":req.model_profile_schema_version,
@@ -444,6 +458,7 @@ async def walk_forward_run(req: WalkForwardRequest):
         "model_coverage": walk_forward_model_coverage(models),
         "data_access": data_access,
         "resume_plan": resume_plan,
+        "hmm_windows": {wid: {k: v for k, v in item.items() if k != "env"} for wid, item in hmm_windows.items()},
         "cohort_id": cohort_id,
         "gcs_result_path": f"walk_forward/oof_cohorts/{cohort_id}/manifest.json",
         "poll_endpoint": f"/walk_forward/report/{req.start_date}/{req.end_date}",
@@ -2880,6 +2895,8 @@ class OofLifecycleRequest(BaseModel):
     scheduler_run_id: str | None = None
 
 
+# KD-03: normal load is ~6 indexed D1 reads per window (seconds); this only caps a hung D1.
+HMM_WINDOW_ENV_DEADLINE_S = 180
 OOF_TRAIN_SESSIONS = 60
 OOF_TEST_SESSIONS = 10
 # R33 candidates serve about one month (~21 sessions) after their full-fit. Each

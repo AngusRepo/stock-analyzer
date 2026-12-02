@@ -40,7 +40,7 @@ export default function FunnelBars({ segments }: { segments: ConvergenceSegment[
   if (!segments.length) return null
   const max = segments[0].count
   // md 以上：層名｜條｜留 %｜減少｜主要原因 一列；手機：第一行層名＋條＋留 %，第二行減少＋原因。
-  const cols = 'grid-cols-[6.5rem_minmax(0,1fr)_2.75rem] md:grid-cols-[8.5rem_minmax(0,1fr)_3rem_11rem_minmax(0,1.2fr)]'
+  const cols = 'grid-cols-[6.5rem_minmax(0,1fr)_2.75rem] md:grid-cols-[16rem_minmax(0,1fr)_3rem_11rem_minmax(0,1.2fr)]'
   return (
     <div className="px-3 pb-1 pt-1" role="list" aria-label={`母體收斂：${segments.map((s) => `${s.names.join('・')} ${fmt(s.count)} 檔`).join('，')}`}>
       <div className={`hidden ${cols} items-center gap-x-3 py-1 text-xs text-[#7f8da3] md:grid`} aria-hidden="true">

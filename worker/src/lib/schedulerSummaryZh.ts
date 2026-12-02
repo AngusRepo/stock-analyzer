@@ -1487,6 +1487,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'linucb-reward-ledger': (p) => {
+    if (/^disabled_by_design:linucb_retired;/.test(p.raw)) return 'LinUCB 已退役（12/1 拍板），盤後鏈不再更新回饋帳本'
     const m = /^linucb reward ledger (\w+): source_rows=(\d+) ledger_rows=(\d+) total_samples=(\d+)$/.exec(p.raw)
     if (!m) return undefined
     return `LinUCB 回饋帳本${m[1] === 'updated' ? '已更新' : statusZh(m[1])}：來源 ${n(m[2])} 筆 → 帳本 ${n(m[3])} 列，累計樣本 ${n(m[4])} 筆`

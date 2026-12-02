@@ -312,6 +312,21 @@ def source_sha(spec):
     return env_map(spec).get('STOCKVISION_SOURCE_SHA', {}).get('value')
 
 
+def serve_restored_revision(gc, service, revision):
+    """Route all traffic to the rollback's restored-template revision and prove Cloud Run reports it
+    as the latest ready one. An untagged --no-traffic revision is never started (Retired), so without
+    this latestReady stayed on the failed release revision and the next admission refused
+    (2026-10-16, 11-13, 11-29; 11-30 fixed by hand with this same update-traffic)."""
+    from verify_cloud_run_release import verify_traffic
+    gc('run', 'services', 'update-traffic', 'ml-controller', '--region=asia-east1',
+       '--to-revisions=' + revision + '=100', '--quiet')
+    restored = service()
+    verify_traffic(restored, revision)
+    if restored['status'].get('latestReadyRevisionName') != revision:
+        raise RuntimeError('service_rollback_latest_ready_not_routed')
+    return restored
+
+
 def live_source_state(gc, rollback):
     """The controller template, every revision serving traffic and every application Job template,
     read fresh and compared with the source SHAs rollback.json restores. Jobs: those rollback.json
@@ -340,6 +355,12 @@ def live_source_state(gc, rollback):
         routed = [row['revisionName'] for row in current['status']['traffic'] if int(row.get('percent') or 0) > 0]
         if not routed:
             raise RuntimeError('no_revision_serving_traffic')
+        # A latest ready revision that does not serve (a Retired -rb left latestReady on the failed
+        # release revision) blocks the next admission even with every SHA restored.
+        state['latest_ready'] = current['status'].get('latestReadyRevisionName')
+        if routed != [state['latest_ready']]:
+            state['mismatches'].append(dict(component='services/ml-controller/latest_ready',
+                                            expected=','.join(routed), actual=state['latest_ready']))
         for name in routed:
             containers = describe('revisions', 'describe', name)['spec']['containers']
             if len(containers) != 1:
@@ -434,7 +455,8 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
     from release_guard import compare, inventory
     from release_idle import inspect as idle_inspect
     from verify_prebuilt_release import verify
-    from verify_cloud_run_release import verify_health, verify_paper_runtime, verify_traffic
+    from verify_cloud_run_release import (paper_final_summary, read_paper_runtime, verify_health,
+                                          verify_paper_runtime, verify_traffic)
     import modal
 
     def gc(*argv):
@@ -573,17 +595,39 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
     serving = {'url': live['url'],
                'override': (admission.get('live_paper_authority_override') or {}).get('authorization')}
 
-    def paper(url, artifact=None):
-        result = request(url.rstrip('/') + '/research_validation/production_bundle',
-            headers={'X-Controller-Token': os.environ['ML_CONTROLLER_SECRET']})
-        if result['http_status'] != 200:
-            raise RuntimeError('paper_bundle_http_failure')
-        verify_paper_runtime(result['body'])
+    paper_reads = []
+
+    def read_paper(url, label, *, retry_unread=True):
+        """CD-PAPER-TRANSIENT-1130: an unread view or a 429/5xx is re-read with backoff; every non-PASS
+        read (a PASS after a retry included) lands in paper-reads.json with the router's error class."""
+        attempts = []
+        try:
+            result = read_paper_runtime(lambda: request(url.rstrip('/') + '/research_validation/production_bundle',
+                headers={'X-Controller-Token': os.environ['ML_CONTROLLER_SECRET']}),
+                retry_unread=retry_unread, attempts=attempts)
+        finally:
+            # Also when every read raised a transport error: the stop still leaves its reads behind.
+            if attempts:
+                paper_reads.append(dict(label=label, observed_at=now(), reads=attempts))
+                save('paper-reads.json', paper_reads)
+        return result, attempts
+
+    def paper(url, label, artifact=None):
+        result, attempts = read_paper(url, label)
+        try:
+            if result['http_status'] != 200:
+                raise RuntimeError('paper_bundle_http_failure')
+            verify_paper_runtime(result['body'])
+        except (RuntimeError, ValueError) as error:
+            # Same leading code as before, plus the answer the checks ran on (a PASS that fails them after a
+            # retried unread read included), so the receipt's error names the actual cause.
+            raise type(error)(f'{error};{label};' + json.dumps(paper_final_summary(result, attempts),
+                              sort_keys=True, separators=(',', ':'))) from None
         if artifact:
             save(artifact, result['body'])
         return result['body']
 
-    def unchanged_policies(full_grants=False):
+    def unchanged_policies(full_grants=False, label='grant'):
         if use_kv:
             if kv_get('trading:config') != kv_state['config']:
                 raise RuntimeError('trading_configuration_changed')
@@ -601,21 +645,21 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             # No KV in controller CD: the serving controller re-derives its configuration from KV and
             # must still match the grant it runs under (status PASS, no drift fields).
             if serving['override']:
-                result = request(serving['url'].rstrip('/') + '/research_validation/production_bundle',
-                    headers={'X-Controller-Token': os.environ['ML_CONTROLLER_SECRET']})
+                # The override already admits the unread FAIL, so only a 429/5xx is re-read here.
+                result, _ = read_paper(serving['url'], label, retry_unread=False)
                 if result['http_status'] == 200 and (result['body'] or {}).get('status') == 'PASS':
                     verify_paper_runtime(result['body'])
                 else:
                     live_paper_authority(result, serving['override'])
             else:
-                paper(serving['url'])
+                paper(serving['url'], label)
         current_worker = worker('/api/health')
         if current_worker['http_status'] != 200 or current_worker['body'].get('provenance') != worker_provenance:
             raise RuntimeError('concurrent_worker_change')
 
     def boundary(label, idle=True, wait=timedelta(0)):
         compare(expected_inventory, inventory())
-        unchanged_policies(full_grants=label in ('initial', 'before-traffic', 'final'))
+        unchanged_policies(full_grants=label in ('initial', 'before-traffic', 'final'), label=label)
         if not idle:
             return None
         save('expected-runtime.json', expected_inventory)
@@ -816,7 +860,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         candidate = next(row['url'] for row in staged_snapshot['status']['traffic']
             if row.get('revisionName') == revision and row.get('tag') == tag)
         verify_health(request(candidate + '/health')['body'], expected_health)
-        paper(candidate, 'candidate-paper.json')
+        paper(candidate, 'candidate', 'candidate-paper.json')
         accept_own_change({'services/ml-controller'})
         boundary('before-modal')
         env = {**os.environ, **updates, 'STOCKVISION_MODAL_REPO_ROOT': str(source), 'PYTHONPATH': str(source / 'ml-service'),
@@ -877,7 +921,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         verify_traffic(live_after, revision)
         staged_snapshot = live_after
         verify_health(request(live_after['status']['url'] + '/health')['body'], expected_health)
-        paper(live_after['status']['url'], 'live-paper.json')
+        paper(live_after['status']['url'], 'live', 'live-paper.json')
         serving.update(url=live_after['status']['url'], override=None)
         accept_own_change({'services/ml-controller'})
         boundary('final')
@@ -945,6 +989,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 errors.append(dict(component='modal/stockvision-ml', error_type=type(exc).__name__, reason=str(exc)[:160]))
         try:
             current = service()
+            serving_revision = rollback['service_revision']
             if configuration(current, 'service', traffic=False) != configuration(before, 'service', traffic=False):
                 assert_source_only(before, current, 'service', image, updates)
                 gc('run', 'services', 'update', 'ml-controller', '--region=asia-east1',
@@ -953,6 +998,10 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 if configuration(restored, 'service', traffic=False) != configuration(before, 'service', traffic=False):
                     raise RuntimeError('service_rollback_configuration_mismatch')
                 verify_traffic(restored, rollback['service_revision'])
+                serving_revision = 'ml-controller-' + suffix + '-rb'
+                restored = serve_restored_revision(gc, service, serving_revision)
+                verify_health(request(restored['status']['url'] + '/health')['body'],
+                              {'sourceSha': rollback['service_source'].get('STOCKVISION_SOURCE_SHA')})
                 reverted.append('service-template')
             # Remove only this attempt's tag; preserve the previously observed
             # tags and routing. An unrelated tag is a concurrent owner change.
@@ -966,7 +1015,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                     raise RuntimeError('concurrent_release_tag_retarget_blocks_rollback')
                 gc('run', 'services', 'update-traffic', 'ml-controller', '--region=asia-east1', '--remove-tags=' + tag, '--quiet')
             restored = service()
-            verify_traffic(restored, rollback['service_revision'])
+            verify_traffic(restored, serving_revision)
             if canonical_container(container(restored, 'service')) != canonical_container(container(before, 'service')):
                 raise RuntimeError('final_service_rollback_container_mismatch')
             if restored.get('metadata', {}).get('labels', {}) != before.get('metadata', {}).get('labels', {}):

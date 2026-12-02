@@ -295,21 +295,28 @@ def _snapshot_metadata(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+# substr(date) alone cannot seek, so each call walked all of stock_prices (prod 2026-11-27:
+# ~1.07M rows, 3-4 calls a day). The raw range is a superset of the substr() range (a date's
+# first ten characters are its session day), the inner GROUP BY date follows the index order
+# and substr() stays the exact filter and key: 70,530 rows, identical sessions. All four
+# anonymous binds are the cutoff.
+_SESSION_PRICE_ROWS_SQL = """
+        SELECT substr(date, 1, 10) trading_date, SUM(n) price_rows
+          FROM (SELECT date, COUNT(*) n FROM stock_prices
+                 WHERE date >= date(?, '-45 days') AND date < date(?, '+1 day')
+                 GROUP BY date)
+         WHERE substr(date, 1, 10) BETWEEN date(?, '-45 days') AND date(?)
+         GROUP BY substr(date, 1, 10)
+         ORDER BY trading_date
+        """
+
+
 def _latest_market_session(
     cutoff: str,
     *,
     query_fn: Callable[..., list[dict[str, Any]]],
 ) -> tuple[str, dict[str, Any]]:
-    rows = query_fn(
-        """
-        SELECT substr(date, 1, 10) trading_date, COUNT(*) price_rows
-        FROM stock_prices
-        WHERE substr(date, 1, 10) BETWEEN date(?, '-45 days') AND date(?)
-        GROUP BY substr(date, 1, 10)
-        ORDER BY trading_date
-        """,
-        [cutoff, cutoff],
-    )
+    rows = query_fn(_SESSION_PRICE_ROWS_SQL, [cutoff] * 4)
     counts = [
         max(0, int(row.get("price_rows") or 0))
         for row in rows or []
@@ -563,35 +570,40 @@ async def ensure_active8_daily_prep(
         if registered is not None:
             return registered
 
-    prep_result = await trigger_universal_retrain(
-        UniversalRetrainTriggerRequest(
-            limit=2500,
-            run_date=business_date,
-            require_exact_dataset_snapshot=True,
-            prep_only=True,
-            inference_only=feature_only,
-            sequence_gcs_prefix=sequence_prefix,
-            sequence_batch_count=int(sequence_manifest.get("batch_count") or 0),
-            model_profile_schema_version=model_profile_schema_version,
-            prep_output_gcs_prefix=source_prefix,
-            train_model_groups=[],
-            pit_variant_versions=list(pit_variant_versions),
-        ),
-        request=None,
-    )
-    prep_status = str(prep_result.get("status") or "").lower()
-    if prep_status in {"skipped", "pending"}:
-        raise Active8PrepDependencyPending(
-            "immutable_feature_prep_busy",
-            {"prep_status": prep_status, "prep_result": prep_result},
+    from services.pipeline_input_events import InputDeferred
+    from services.pipeline_progress import substage
+    # The feature-batch build runs inside node_build_payloads; this gives it its own receipt
+    # (feature-batch card) instead of the assembly card's. A sealed-receipt return records none.
+    async with substage("feature_preparation", deferred_exception=InputDeferred):
+        prep_result = await trigger_universal_retrain(
+            UniversalRetrainTriggerRequest(
+                limit=2500,
+                run_date=business_date,
+                require_exact_dataset_snapshot=True,
+                prep_only=True,
+                inference_only=feature_only,
+                sequence_gcs_prefix=sequence_prefix,
+                sequence_batch_count=int(sequence_manifest.get("batch_count") or 0),
+                model_profile_schema_version=model_profile_schema_version,
+                prep_output_gcs_prefix=source_prefix,
+                train_model_groups=[],
+                pit_variant_versions=list(pit_variant_versions),
+            ),
+            request=None,
         )
-    if prep_status not in {"ready", "idempotent_ready"}:
-        raise RuntimeError(
-            f"immutable feature prep failed: {prep_result.get('error') or prep_status or 'unknown'}"
-            f"; detail={prep_result.get('detail') or 'not_provided'}"
-            # An exception's text is only in the controller log, under this run_id.
-            f"; run_id={prep_result.get('run_id') or 'not_provided'}"
-        )
+        prep_status = str(prep_result.get("status") or "").lower()
+        if prep_status in {"skipped", "pending"}:
+            raise Active8PrepDependencyPending(
+                "immutable_feature_prep_busy",
+                {"prep_status": prep_status, "prep_result": prep_result},
+            )
+        if prep_status not in {"ready", "idempotent_ready"}:
+            raise RuntimeError(
+                f"immutable feature prep failed: {prep_result.get('error') or prep_status or 'unknown'}"
+                f"; detail={prep_result.get('detail') or 'not_provided'}"
+                # An exception's text is only in the controller log, under this run_id.
+                f"; run_id={prep_result.get('run_id') or 'not_provided'}"
+            )
 
     if feature_only:
         # Inference needs observable features, including the latest unlabeled

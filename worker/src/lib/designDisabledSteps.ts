@@ -6,7 +6,12 @@
  */
 export const R33_MONTHLY_PROMOTION_DESIGN_DISABLED = 'disabled_by_design:r33_monthly_promotion_owner'
 
+/** LinUCB retired (Wei, 2026-12-01, option C): after R33 it is on no selection or sizing path, so the
+ * post-close chain no longer refreshes its reward ledger and only records this skip receipt. */
+export const LINUCB_RETIRED_DESIGN_DISABLED = 'disabled_by_design:linucb_retired'
+
 /** A skip receipt for the step itself leads with the token; a summary that merely mentions it does not count. */
 export function isDesignDisabledSummary(summary?: string | null): boolean {
-  return (summary ?? '').trimStart().startsWith(R33_MONTHLY_PROMOTION_DESIGN_DISABLED)
+  const text = (summary ?? '').trimStart()
+  return text.startsWith(R33_MONTHLY_PROMOTION_DESIGN_DISABLED) || text.startsWith(LINUCB_RETIRED_DESIGN_DISABLED)
 }

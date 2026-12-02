@@ -159,6 +159,11 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(marketScreener.includes("legacy_alias_stage: 'final_selection'"), 'screener must mark final_selection as a legacy alias, not the semantic post-ML final')
   assert(marketScreener.includes('SCREENER_FUNNEL_MAX_ITEMS = 5000'), 'screener funnel audit cap must keep strategy/final stages, not truncate at universe+scoring')
   assert(marketScreener.includes('SCREENER_FUNNEL_PIPELINE_SEED_STAGES'), 'screener funnel persistence must prioritize pipeline seed stages before large audit evidence')
+  assert(marketScreener.includes("SCREENER_FUNNEL_UNCAPPED_STAGES = new Set(['universe'])"), 'FUNNEL-BACKFILL-16191: only the universe stage may bypass the screener funnel soft cap')
+  assert(
+    marketScreener.includes('SCREENER_FUNNEL_MAX_ITEMS - pipelineSeed.length - auditCritical.length - uncapped.length'),
+    'uncapped universe rows must still count against the non-critical budget so large-evidence stages keep their allowance',
+  )
   assert(
     marketScreener.includes("const initialStatus = input.status === 'success' ? 'error' : input.status"),
     'screener funnel persistence must use a non-success FK anchor until required item evidence is persisted',
@@ -263,7 +268,8 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(screenerFunnelEvidence.includes('candidate_route_score_ml_slate_eligibility_family_exposure_diversity_risk_uncertainty'), 'L1.5 router summary must expose router output scope')
   assert(screenerFunnelEvidence.includes('training_teacher_labels_offline_runtime_teacher_evidence_optional'), 'L1.5 router summary must distinguish offline training labels from optional runtime teacher evidence')
   assert(screenerFunnelEvidence.includes('previous_trading_day_or_latest_verified_cache_no_same_day_l2_l3_dependency'), 'L1.5 runtime teacher evidence must not depend on same-day L2/L3')
-  assert(screenerFunnelEvidence.includes('ACTIVE_8_DIRECT_ALPHA_TEACHER_MODELS'), 'L1.5 router summary must keep the active 8ML teacher model contract visible')
+  assert(screenerFunnelEvidence.includes('layer3Summary?.expected_models'), 'L1.5 teacher roster must come from the same run\'s L3 roster')
+  assert(!screenerFunnelEvidence.includes('ACTIVE_8_DIRECT_ALPHA_TEACHER_MODELS'), 'L1.5 teacher roster must not be the hardcoded legacy eight')
   assert(screenerFunnelEvidence.includes('max_only_no_minimum_no_topup'), 'L1.5 router summary must expose max-only capacity with no garbage top-up')
   assert(screenerFunnelEvidence.includes('formal_ml_slate_no_minimum_fill'), 'L1.5 no-topup policy must scope to formal ML slate, not hide observe-only audit rows')
   assert(screenerFunnelEvidence.includes('research_observe_only_never_formal_l2'), 'raw-signal top-up must stay research/observe only and never formal L2')
@@ -275,7 +281,8 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   assert(screenerFunnelEvidence.includes('layer3_8ml_formal_summary_v1'), 'funnel evidence summary must expose stable L3 8ML formal schema')
   assert(screenerFunnelEvidence.includes('eight_ml_formal_family_evidence_not_topk'), 'L3 8ML formal must stay family evidence, not top-k')
   assert(screenerFunnelEvidence.includes("'TimesFM'"), 'L2 TimesFM model id must stay visible in the funnel summary contract')
-  assert(screenerFunnelEvidence.includes("'LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'"), 'L3 8ML model ids must stay visible in the funnel summary contract')
+  assert(screenerFunnelEvidence.includes('predictionModelOrder(evidence)'), 'L3 model ids must come from the alphaModelRoster owner, per run')
+  assert(!screenerFunnelEvidence.includes("'DLinear', 'PatchTST', 'iTransformer'"), 'the funnel summary must not hardcode the legacy eight-model roster')
   assert(screenerFunnelEvidence.includes('layer35_evidence_fusion'), 'funnel evidence summary must include L3.5 strategy-vs-ML evidence fusion')
   assert(screenerFunnelEvidence.includes('strategy_router_vs_8ml_formal_family_evidence_calibration'), 'L3.5 evidence fusion must expose strategy-vs-8ML calibration method')
   assert(screenerFunnelEvidence.includes('layer15_route_score_layer3_formal_family_score_uncertainty_active_family_count'), 'L3.5 evidence fusion must expose input scope')

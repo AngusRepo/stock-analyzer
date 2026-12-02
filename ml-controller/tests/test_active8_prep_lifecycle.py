@@ -103,7 +103,7 @@ def _snapshot(*, prefixed_checksum: bool = False, business_date: str = "2026-07-
 
 
 def _market_query(_sql, params):
-    assert params == ["2026-07-25", "2026-07-25"]
+    assert params == ["2026-07-25"] * (2 if "canonical_market_index_daily" in _sql else 4)
     if "canonical_market_index_daily" in _sql:
         return [{"trading_date": date, "symbol":"TWOII", "source":"tpex.openapi.tpex_index"}
                 for date in ("2026-07-23","2026-07-24")]
@@ -322,6 +322,51 @@ def test_inference_rechecks_produced_snapshot_before_prep_without_training(monke
     assert len(produced) == int(behind)
 
 
+@pytest.mark.parametrize('outcome', ['deferred', 'sealed', 'busy'])
+def test_inference_batch_build_time_moves_from_assembly_to_feature_batch_receipt(monkeypatch, outcome):
+    """UI-STAGE-SPLIT-FU2: the build is one feature_preparation receipt, never also node_build_payloads."""
+    from services import pipeline_progress as progress
+    from services.pipeline_input_events import InputDeferred
+    bucket = _Bucket()
+    _seal_sequence(bucket)
+    monkeypatch.setattr(lifecycle, 'latest_dataset_snapshot', lambda **_: _snapshot(start_date='2023-01-01'))
+    monkeypatch.setattr(walk_forward_retrain, '_get_bucket', lambda: bucket)
+    now = [1000.0]
+    monkeypatch.setattr(progress.time, 'monotonic', lambda: now[0])
+    async def report(*a, **kw): pass
+    monkeypatch.setattr(progress, 'report', report)
+    monkeypatch.setattr(progress, '_completed', [])
+    async def prep(req, request):
+        now[0] += 2  # receipt check
+        if outcome == 'sealed':
+            return {'status': 'idempotent_ready', 'receipt_checksum': 'b' * 64}
+        await progress.begin('feature_preparation')
+        now[0] += 400
+        if outcome == 'busy':
+            return {'status': 'skipped'}
+        raise InputDeferred('stage/request.json', 'prep')
+    monkeypatch.setattr(retrain_trigger, 'trigger_universal_retrain', prep)
+    async def node():
+        async with progress.phase('node_build_payloads', deferred_exception=InputDeferred):
+            now[0] += 60
+            await lifecycle.ensure_active8_daily_prep(end_date='2026-07-25', feature_only=True,
+                model_profile_schema_version='active8-release-model-profiles-v4-timexer-price', query_fn=_market_query)
+    if outcome == 'deferred':
+        with pytest.raises(InputDeferred):
+            asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms'], r['status']) for r in progress._completed] == [
+            ('feature_preparation', 400000, 'waiting'), ('node_build_payloads', 62000, 'waiting')]
+    elif outcome == 'busy':
+        # Only InputDeferred is a deferral; a busy lock is not counted as waiting on batches.
+        with pytest.raises(lifecycle.Active8PrepDependencyPending):
+            asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms'], r['status']) for r in progress._completed] == [
+            ('feature_preparation', 400000, 'failed'), ('node_build_payloads', 62000, 'failed')]
+    else:
+        asyncio.run(node())
+        assert [(r['phase'], r['elapsed_ms']) for r in progress._completed] == [('node_build_payloads', 62000)]
+
+
 @pytest.mark.parametrize("corrupt_latest", [False, True])
 def test_sequence_selection_reads_only_newest_valid_batches(monkeypatch, corrupt_latest):
     bucket = _Bucket()
@@ -455,3 +500,49 @@ def test_r33_dry_run_selects_full_window_vintage_other_profiles_unchanged(monkey
     for profile in (TIMEXER_EXO_PROFILE_SCHEMA, "active8-release-model-profiles-v6-timexer-exo131"):
         other = run(profile)
         assert other["sequence_gcs_prefix"] == daily and "r33_sequence_selection" not in other
+
+
+def test_session_price_rows_seek_the_date_index_and_match_the_substr_scan():
+    import sqlite3
+    from services import r33_readiness
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(
+        "CREATE TABLE stock_prices (id INTEGER PRIMARY KEY, stock_id INTEGER NOT NULL, date TEXT NOT NULL,"
+        " UNIQUE(stock_id, date));"
+        "CREATE INDEX idx_prices_stock_date ON stock_prices(stock_id, date);"
+        "CREATE INDEX idx_prices_date_stock ON stock_prices(date, stock_id);")
+    day = datetime(2025, 9, 1)
+    for i in range(500):
+        date = (day + timedelta(days=i)).strftime("%Y-%m-%d")
+        for stock in range(1 + i % 4):
+            # A few legacy timestamp-suffixed rows land on the same session day.
+            db.execute("INSERT INTO stock_prices(stock_id, date) VALUES (?, ?)",
+                       (stock, date + ("T00:00:00" if stock == 3 else "")))
+
+    def rows(sql, params):
+        return [dict(r) for r in db.execute(sql, params)]
+
+    former = """SELECT substr(date, 1, 10) trading_date, COUNT(*) price_rows FROM stock_prices
+                WHERE substr(date, 1, 10) BETWEEN date(?, '{span}') AND date(?)
+                GROUP BY substr(date, 1, 10) ORDER BY trading_date"""
+    seen = {}
+    r33_readiness_sql = []
+    for cutoff in ("2026-01-10", "2026-07-15", "2027-03-01"):
+        new = rows(lifecycle._SESSION_PRICE_ROWS_SQL, [cutoff] * 4)
+        assert new == rows(former.format(span="-45 days"), [cutoff, cutoff])
+        seen[cutoff] = new
+
+        def capture(sql, params):
+            assert params == [cutoff] * 4
+            r33_readiness_sql.append(sql)
+            return rows(sql, params)
+
+        r33_readiness._planned_prediction_dates(cutoff, capture, 10_000)
+        assert rows(r33_readiness_sql[-1], [cutoff] * 4) == rows(former.format(span="-400 days"), [cutoff, cutoff])
+    assert any(r["price_rows"] == 4 for r in seen["2026-01-10"])
+    for sql in (lifecycle._SESSION_PRICE_ROWS_SQL, r33_readiness_sql[-1]):
+        detail = "\n".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql, ["2026-07-15"] * 4))
+        assert "SCAN stock_prices" not in detail, detail
+        assert "SEARCH stock_prices USING COVERING INDEX idx_prices_date_stock (date>? AND date<?)" in detail, detail

@@ -86,7 +86,9 @@ def _mask_revised_quarters(bucket,values,capture,mask):
         "masked_rows":int(tagged.filter(pl.col("_masked")&pl.col("value").is_not_null()).height)}
 
 
-def load_training_auxiliary_capture(bucket, *, price_capture, stock_rows, prices_map, prior_ts, prior_chips, run_date, inference_composition=None, field_captures=None):
+def load_training_auxiliary_capture(bucket, *, price_capture, stock_rows, prices_map, prior_ts, prior_chips, run_date, inference_composition=None, field_captures=None, in_place=False):
+    """in_place=True strips and updates prior_ts / prior_chips themselves instead of full
+    copies (OOM-1106); the caller must not read the old values afterwards."""
     root=price_capture["capture_manifest_path"].rsplit("/daily_price_full_vintage/",1)[0]+"/training_auxiliary_full_vintage"
     if field_captures is not None:
         manifest={"capture_id":price_capture["capture_id"],"fields":{k:v["meta"] for k,v in field_captures.items()},
@@ -101,8 +103,17 @@ def load_training_auxiliary_capture(bucket, *, price_capture, stock_rows, prices
                   "financial_value_vintage":"explicit_vendor_baseline_and_incremental_observations"}
     ids={str(r["symbol"]):r["id"] for r in stock_rows}
     # Clear stale source values first; keep unrelated point-in-time fields.
-    dated={sid:{d:{k:v for k,v in row.items() if k not in (*FIELDS,"short_ratio")} for d,row in rows.items()} for sid,rows in prior_ts.items()}
-    chips={sym:[{k:v for k,v in row.items() if k not in {"margin_balance","short_balance"}} for row in rows] for sym,rows in prior_chips.items()}
+    if in_place:
+        dated,chips=prior_ts,prior_chips
+        for rows in dated.values():
+            for row in rows.values():
+                for key in (*FIELDS,"short_ratio"):row.pop(key,None)
+        for rows in chips.values():
+            for row in rows:
+                row.pop("margin_balance",None);row.pop("short_balance",None)
+    else:
+        dated={sid:{d:{k:v for k,v in row.items() if k not in (*FIELDS,"short_ratio")} for d,row in rows.items()} for sid,rows in prior_ts.items()}
+        chips={sym:[{k:v for k,v in row.items() if k not in {"margin_balance","short_balance"}} for row in rows] for sym,rows in prior_chips.items()}
     chip_keys={sym:{r["date"]:r for r in rows} for sym,rows in chips.items()}
     dates={r["date"] for rows in prices_map.values() for r in rows}
     if not dates:raise ValueError("root_auxiliary_price_keys_empty")

@@ -120,11 +120,13 @@ def historical_broker_policy():
             "contract_version":contract["contract_version"],"contract_sha256":contract_content_sha256(contract)}
 
 
-def bind_long_sources(bucket, *,price_capture,stock_rows,prices_map,prior_ts,prior_chips,run_date,inference_composition=None,historical_broker=False):
+def bind_long_sources(bucket, *,price_capture,stock_rows,prices_map,prior_ts,prior_chips,run_date,inference_composition=None,historical_broker=False,in_place=False):
     """Keep dated evidence; a fresh capture cannot make old reports known earlier.
 
     historical_broker (R33 only) replaces snapshot broker history with every capture
     row up to run_date under historical_broker_policy().
+    in_place=True updates prior_ts / prior_chips rows themselves instead of copies
+    (OOM-1106); the caller must not read the old values afterwards.
     """
     if historical_broker and inference_composition is not None:
         raise ValueError("training_historical_broker_requires_capture")
@@ -141,10 +143,11 @@ def bind_long_sources(bucket, *,price_capture,stock_rows,prices_map,prior_ts,pri
             "manifest_sha256":inference_composition["manifest_sha256"]} for name in ("broker","holding")}
         broker_proof,holding_proof=proofs["broker"],proofs["holding"]
     ids={str(r["symbol"]):r["id"] for r in stock_rows}
-    prices={s:{r["date"]:r for r in prices_map.get(sid,[])} for s,sid in ids.items()}
-    chips={s:[dict(r) for r in rows] for s,rows in prior_chips.items()}
+    # Only the close is read: no per-row index of whole price rows (OOM-1106).
+    closes={s:{r["date"]:r.get("close") for r in prices_map.get(sid,[])} for s,sid in ids.items()}
+    chips=prior_chips if in_place else {s:[dict(r) for r in rows] for s,rows in prior_chips.items()}
     index={s:{r["date"]:r for r in rows} for s,rows in chips.items()}
-    dated={sid:{d:dict(r) for d,r in rows.items()} for sid,rows in prior_ts.items()}
+    dated=prior_ts if in_place else {sid:{d:dict(r) for d,r in rows.items()} for sid,rows in prior_ts.items()}
     # Current-day branch observations are available at this capture. Earlier
     # snapshot observations retain their original conservative known dates.
     current=broker.filter((pl.col("date")==run_date)&pl.col("symbol").is_in(list(ids)))
@@ -156,7 +159,7 @@ def bind_long_sources(bucket, *,price_capture,stock_rows,prices_map,prior_ts,pri
                 for field in BROKER_FIELDS:row.pop(field,None)
         bound=broker.filter((pl.col("date")<=run_date)&pl.col("symbol").is_in(list(ids)))
     for r in bound.iter_rows(named=True):
-        sym,day=r["symbol"],r["date"];close=prices.get(sym,{}).get(day,{}).get("close")
+        sym,day=r["symbol"],r["date"];close=closes.get(sym,{}).get(day)
         if close is None:continue
         target=index.setdefault(sym,{}).setdefault(day,{"date":day})
         target.update(broker_net_shares=r["broker_net_lots"],broker_estimated_amount=r["broker_net_lots"]*close*1000.,broker_concentration=r["broker_concentration"],broker_count=r["broker_count"])

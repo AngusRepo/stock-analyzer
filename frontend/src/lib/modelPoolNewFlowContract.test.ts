@@ -60,7 +60,7 @@ assert(workbench.includes('const candidateVersion = firstText(promotionRow?.cand
 assert(workbench.includes('latestRetrainArtifact') && workbench.includes('只是最新 retrain，未被選為候選'), 'Rejected latest retrains must remain visible as diagnosis without entering promotion')
 // 小字但可讀：最小 11px（mock 的 10px 字一律提到 11px）。
 assert(!/text-\[(?:9|10)px\]/.test(workbench + page) && !/font-size:\s*(?:9|10)px/.test(css) && !/fontSize="(?:9|10)"/.test(workbench), 'Model Pool text must stay at 11px or larger')
-// 2026-12-01：根字級 17px，字級改用 rem 跟交易室同一個比例；px 字級會比其他頁小一號。
+// 2026-12-01：根字級 18px（原 17px），字級改用 rem 跟交易室同一個比例；px 字級會比其他頁小一號。
 assert(!/text-\[[\d.]+px\]/.test(workbench + page) && !/font-size:\s*[\d.]+px/.test(css), 'Model Pool font sizes scale with the root (rem), not fixed px')
 // inline style 的數字（React 當 px）與 'Npx' 字串也算；SVG 圖表座標字（fontSize="12" 屬性）不在此限。
 assert(!/fontSize:\s*(?:[\d.]+\b|['"][\d.]+px['"])/.test(workbench + page), 'Model Pool inline fontSize uses rem strings, not numbers or px')

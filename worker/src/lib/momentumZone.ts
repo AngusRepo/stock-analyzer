@@ -60,6 +60,14 @@ export const YELLOW_PERCENTILE = 0.30
 export const HISTORY_MONTHS = 36
 /** Minimum history points required to trust the percentile; below → GREEN default. */
 export const MIN_HISTORY = 60
+/**
+ * Identity of the candidate pool a snapshot aggregates (Wei 10/29 Q3). A percentile only
+ * compares snapshots with the same definition, so a change to how the screener builds
+ * `finalCandidates` (e.g. 25 -> ~640 names) must bump this value instead of mixing pools.
+ * Rows of another (or no) definition never enter the history or the current zone, so after a
+ * bump the zone is GREEN until MIN_HISTORY comparable rows exist.
+ */
+export const MOMENTUM_POOL_DEFINITION = 'screener-v2.final-candidates.v1'
 
 /** Position-size multiplier per zone (consumed by circuit breaker Layer 6). */
 export const ZONE_MULTIPLIER: Record<MomentumZone, number> = {
@@ -167,21 +175,23 @@ export function assessZone(
 
 /**
  * Load historical pct_oversold values for percentile comparison.
- * Returns the last `HISTORY_MONTHS` months of data (excluding today).
+ * Returns the last `HISTORY_MONTHS` months of data (excluding today) of one pool definition.
  */
 export async function loadOversoldHistory(
   db: D1Database,
   today: string,
+  poolDefinition: string = MOMENTUM_POOL_DEFINITION,
 ): Promise<number[]> {
   try {
     const { results } = await db.prepare(`
       SELECT pct_oversold
         FROM screener_momentum_snapshots
-       WHERE date < ?
+       WHERE pool_definition = ?
+         AND date < ?
          AND date >= date(?, '-${HISTORY_MONTHS} months')
          AND pct_oversold IS NOT NULL
        ORDER BY date DESC
-    `).bind(today, today).all<{ pct_oversold: number }>()
+    `).bind(poolDefinition, today, today).all<{ pct_oversold: number }>()
     return (results ?? []).map(r => Number(r.pct_oversold))
   } catch (e) {
     console.warn('[MomentumZone] loadOversoldHistory failed (table may not exist yet):', e)
@@ -198,14 +208,16 @@ export async function writeMomentumSnapshot(
   date: string,
   indicator: CandidateIndicator,
   assessment: ZoneAssessment,
+  poolDefinition: string = MOMENTUM_POOL_DEFINITION,
 ): Promise<void> {
   try {
     await db.prepare(`
       INSERT INTO screener_momentum_snapshots (
         date, candidate_count, avg_5d_return, pct_oversold, pct_overbought,
-        avg_dist_from_high, breadth_score, percentile_rank, zone
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        avg_dist_from_high, breadth_score, percentile_rank, zone, pool_definition
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(date) DO UPDATE SET
+        pool_definition    = excluded.pool_definition,
         candidate_count    = excluded.candidate_count,
         avg_5d_return      = excluded.avg_5d_return,
         pct_oversold       = excluded.pct_oversold,
@@ -224,6 +236,7 @@ export async function writeMomentumSnapshot(
       indicator.breadth_score,
       assessment.percentile_rank,
       assessment.zone,
+      poolDefinition,
     ).run()
   } catch (e) {
     console.error('[MomentumZone] writeMomentumSnapshot failed:', e)
@@ -231,19 +244,22 @@ export async function writeMomentumSnapshot(
 }
 
 /**
- * Read the most recent zone from DB (for consumers like circuit breakers).
- * Empty table is neutral; query failures are surfaced to the caller.
+ * Read the most recent zone of one pool definition (for consumers like circuit breakers).
+ * No comparable row is neutral; query failures are surfaced to the caller.
  */
 export async function readCurrentZone(
   db: D1Database,
+  poolDefinition: string = MOMENTUM_POOL_DEFINITION,
 ): Promise<{ zone: MomentumZone; date: string | null; percentile_rank: number | null }> {
   try {
+    // A zone computed against another pool (or before pool_definition existed) is not current.
     const row = await db.prepare(`
       SELECT date, zone, percentile_rank
         FROM screener_momentum_snapshots
+       WHERE pool_definition = ?
        ORDER BY date DESC
        LIMIT 1
-    `).first<{ date: string; zone: string; percentile_rank: number }>()
+    `).bind(poolDefinition).first<{ date: string; zone: string; percentile_rank: number }>()
     if (!row) return { zone: 'GREEN', date: null, percentile_rank: null }
     const validZones = new Set(['RED', 'YELLOW', 'GREEN'])
     const rawZone = (row.zone ?? '').toUpperCase()

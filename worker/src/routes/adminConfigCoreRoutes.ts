@@ -173,6 +173,9 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
     alphaFramework: mergedAlphaFramework,
     ...(current.l4Distribution !== undefined ? { l4Distribution: current.l4Distribution } : {}),
     ...(current.l4R2Learning !== undefined ? { l4R2Learning: current.l4R2Learning } : {}),
+    // trading:config.regimePolicy (REGIME-STRATEGY): a PUT that carries the block replaces it whole; otherwise kept.
+    ...(body.regimePolicy !== undefined ? { regimePolicy: body.regimePolicy }
+      : current.regimePolicy !== undefined ? { regimePolicy: current.regimePolicy } : {}),
     ...((current as any).sltp_per_regime !== undefined ? { sltp_per_regime: (current as any).sltp_per_regime } : {}),
   }
   const errors = validateTradingConfig(merged)

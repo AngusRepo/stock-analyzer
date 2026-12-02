@@ -8,6 +8,7 @@ import {
   type StrategyEvidenceProfile,
 } from './strategyEvidenceProfile'
 import { listStrategySpecsForLearning } from './strategyLearning'
+import { applyRegimePolicyToSpecs, readRegimePolicy } from './regimePolicyConfig'
 import { STRATEGY_EVIDENCE_HORIZON_DAYS } from './priceHorizonProjection'
 import { buildStrategyFormalMatureCompatibilitySql } from './selectionReferenceEvidence'
 
@@ -1121,9 +1122,11 @@ export async function materializeStrategyEvidenceMetrics(
   if (existing) return existing
   const observationDb = targetJoinRequested ? learningTargetDb! : authorityDb
   const source = observationDb === db ? 'learning_target_join' : 'authoritative_cross_d1_bridge'
-  const { specs } = await listStrategySpecsForLearning(observationDb, {
+  const { specs: registrySpecs } = await listStrategySpecsForLearning(observationDb, {
     asOfDate: options.outcomeAsOfDate,
   })
+  // trading:config.regimePolicy.strategySupportedRegimes owns the regime scope (same as the screener's L1 veto).
+  const specs = applyRegimePolicyToSpecs(registrySpecs, await readRegimePolicy(env.KV))
   const profiles = listStrategyEvidenceProfiles(specs.filter((spec) => spec.status !== 'retired'), {
     availableOutcomeHorizonDays: [3, 5, 10],
   })

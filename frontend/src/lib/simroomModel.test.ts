@@ -5,7 +5,6 @@ import {
   postOutcome, selectSimQuote, sessionPhase, sortRows, staleQuoteLabel, twClock,
 } from './simroomModel'
 import fs from 'node:fs'
-import { formatS12IntradayStructureState } from './pendingBuyExecutionUi'
 
 const NOW = Date.parse('2026-11-26T02:00:00Z') // Thu 10:00 Taipei
 
@@ -139,7 +138,7 @@ test('F2: a quote older than 90 s stays on screen as stale through the real disp
   assert.equal(selectSimQuote(null, null, NOW), null)
 })
 
-test('F7: partial fills keep running checks; s12 owner has no ORH ladder; risk-skip and debate labels survive', () => {
+test('F7: partial fills keep running checks; a retired S12 preview never drives the ladder; risk-skip and debate labels survive', () => {
   const quote = { price: 1005, as_of: new Date(NOW).toISOString() }
   const partial = buildSimRow(item({ execution_status: 'partially_filled', today_fills: { shares: 500, average_price: 1004 } }), quote, NOW)
   assert.notEqual(partial.status, 'filled', 'the remainder is still live')
@@ -148,13 +147,11 @@ test('F7: partial fills keep running checks; s12 owner has no ORH ladder; risk-s
   assert.ok(partial.firstBlocker >= 0, 'the remaining shares still show their first blocking gate')
   assert.equal(postOutcome(partial), 'filled')
 
-  const s12 = buildSimRow(item({ execution_preview: { entry_owner: 's12', or15: null, s12: { state: 'waiting', reason: 's12_structure_primary_waiting', ready: false, entry_price: null, chase_ceiling: null, checked_at: '2026-11-26T01:59:00Z' } } }), quote, NOW)
-  assert.equal(s12.owner, 's12')
-  assert.equal(s12.trigger, null)
-  assert.ok(s12.s12Text && s12.s12Text.length > 0)
-  const s12Ready = buildSimRow(item({ execution_preview: { entry_owner: 's12', or15: null, s12: { state: 'ready', reason: 'ready', ready: true, entry_price: 1010, chase_ceiling: 1020, checked_at: '2026-11-26T01:59:00Z' } } }), quote, NOW)
-  assert.equal(s12Ready.trigger, 1010)
-  assert.equal(s12Ready.chase, 1020)
+  // S12 retired (12/2): a stale S12 payload (old Worker) supplies no trigger, chase ceiling or structure text.
+  const s12Ready = buildSimRow(item({ execution_preview: { entry_owner: null, or15: null, s12: { state: 'reaction_ready', reason: 's12_reaction_ready', ready: true, entry_price: 1010, chase_ceiling: 1020, checked_at: '2026-11-26T01:59:00Z' } } }), quote, NOW)
+  assert.equal(s12Ready.trigger, null)
+  assert.equal(s12Ready.chase, null)
+  assert.ok(!('owner' in s12Ready) && !('s12Text' in s12Ready))
 
   const flagged = buildSimRow(item({ watch_points: ['alpha_risk_overlay:skip=true;reason=x'], debate_status: 'completed', debate_verdict: 'DOWNGRADE' }), quote, NOW)
   assert.equal(flagged.riskSkip, true)
@@ -194,7 +191,7 @@ test('R2-1: a blocker written after the OR15 pass wins — not 已觸發, and bl
   const veto = buildSimRow(item({ execution_preview: { ...item().execution_preview, or15: { ...item().execution_preview.or15, ...pass },
     last_blocker: { reason: 'l4_hard_risk_veto', detail: null, checked_at: D1('2026-11-26T01:59:10Z') } } }), quote, NOW)
   assert.equal(postOutcome(veto), 'blocked')
-  assert.equal(veto.blockerText, 'S12 否決或五檔品質未通過，L4 不進場')
+  assert.equal(veto.blockerText, '進場風控或五檔品質未通過，L4 不進場')
 
   // An older blocker (before the pass) does not override the newer signal.
   const older = buildSimRow(item({ execution_preview: { ...item().execution_preview, or15: { ...item().execution_preview.or15, ...pass },
@@ -227,38 +224,14 @@ test('R2-3: a stale quote from a previous trading day shows no change', () => {
   assert.equal(sameDay.change, 10)
 })
 
-test('R2-5: every S12 state the Worker can write has a Chinese label; unknown states never show English', () => {
-  const worker = fs.readFileSync(new URL('../../../worker/src/lib/s12IntradayStructure.ts', import.meta.url), 'utf8')
-  const union = worker.match(/export type S12IntradayState =([\s\S]*?)\n\n/)
-  assert.ok(union, 'Worker S12IntradayState union found')
-  const states = [...union![1].matchAll(/'([a-z0-9_]+)'/g)].map((m) => m[1])
-  assert.ok(states.length >= 18)
-  for (const state of states) {
-    const text = formatS12IntradayStructureState(state, `s12_${state}`)
-    assert.ok(!/[a-z]{3,}/.test(text.replace(/CHoCH|BOS|OB|FVG/g, '')), `${state} → ${text}`)
-  }
-  // Worker writes status='error' without a state when S12 market data is missing.
-  assert.equal(formatS12IntradayStructureState('error', 's12_market_data_unavailable'), '盤中行情暫不可用')
-  assert.equal(formatS12IntradayStructureState('brand_new_state', 's12_brand_new_reason'), 'S12 結構狀態更新中')
-  const row = buildSimRow(item({ execution_preview: { entry_owner: 's12', or15: null,
-    s12: { state: 'waiting_session_60m_bearish_risk', reason: 's12_waiting_session_60m_bearish_risk', ready: false, entry_price: null, chase_ceiling: null, checked_at: D1('2026-11-26T01:59:00Z') } } }),
-  { price: 1005, as_of: new Date(NOW).toISOString() }, NOW)
-  assert.equal(row.s12Text, '盤中 60M 偏空，等待風險解除')
-})
-
-test('R2-7: S12 READY (reaction_ready／limited_takeover_ready) is 已觸發 before submission; bearish defense is not', () => {
+test('R2-7: a stale S12 READY is not 已觸發 and never shows S12 copy (S12 retired 12/2)', () => {
   const quote = { price: 1012, as_of: new Date(NOW - 5_000).toISOString() }
-  const s12 = (state: string, ready: boolean, last_blocker?: any) => buildSimRow(item({ execution_preview: { entry_owner: 's12', or15: null, last_blocker,
-    s12: { state, reason: `s12_${state}`, ready, entry_price: ready ? 1010 : null, chase_ceiling: ready ? 1020 : null, checked_at: D1('2026-11-26T01:59:00Z') } } }), quote, NOW)
-  const ready = s12('reaction_ready', true)
-  assert.equal(ready.status, 'trig')
-  assert.equal(ready.blockerText, '多方反應結構成立')
-  assert.equal(s12('limited_takeover_ready', true).status, 'trig')
-  assert.notEqual(s12('bearish_defense_ready', true).status, 'trig')
-  const blocked = s12('reaction_ready', true, { reason: 'paper_order_risk_blocked', detail: null, checked_at: D1('2026-11-26T01:59:20Z') })
-  assert.notEqual(blocked.status, 'trig')
-  assert.equal(postOutcome(blocked), 'blocked')
-  assert.equal(blocked.blockerText, '下單風控驗證未通過')
+  const row = buildSimRow(item({ execution_preview: { entry_owner: null, or15: null,
+    s12: { state: 'reaction_ready', reason: 's12_reaction_ready', ready: true, entry_price: 1010, chase_ceiling: 1020, checked_at: D1('2026-11-26T01:59:00Z') } } }), quote, NOW)
+  assert.notEqual(row.status, 'trig')
+  assert.ok(!/S12|多方反應/.test(String(row.blockerText)), String(row.blockerText))
+  const simroom = fs.readFileSync(new URL('../components/simroom/SimRoom.tsx', import.meta.url), 'utf8')
+  assert.ok(!/S12|s12Text|row\.owner/.test(simroom), 'SimRoom must not render an S12 owner branch')
 })
 
 test('R3-1: a portfolio gate written in the same second as the signal counts as blocked (D1 has second precision)', () => {
@@ -310,7 +283,7 @@ test('item-aware execution badge comes from the item, not the derived row status
 test('R4-2/R4-3: the 五檔 cell is Chinese with the raw code in title; the allocator conclusion is shown', () => {
   const quote = { price: 1005, as_of: new Date(NOW).toISOString() }
   const withAllocator = (allocator: Record<string, any>) => buildSimRow(item({ execution_preview: { ...item().execution_preview,
-    allocator: { action: 'buy', reason: '', budget_cap: 120000, target_value: null, available_cash: null, l5_status: 'pass', l5_reasons: [], s12_hard_veto: false, checked_at: '2026-11-26 01:59:00', ...allocator } } }), quote, NOW)
+    allocator: { action: 'buy', reason: '', budget_cap: 120000, target_value: null, available_cash: null, l5_status: 'pass', l5_reasons: [], checked_at: '2026-11-26 01:59:00', ...allocator } } }), quote, NOW)
   const cell = (row: ReturnType<typeof buildSimRow>, key: string) => row.conditions.find((c) => c.key === key)!
   for (const [status, label] of [['pass', 'L5 報價通過'], ['blocked', 'L5 報價未通過'], ['degraded', 'L5 報價品質不足（未通過）'], [null, '缺五檔']] as const) {
     const l5 = cell(withAllocator({ l5_status: status }), 'l5')
@@ -323,23 +296,18 @@ test('R4-2/R4-3: the 五檔 cell is Chinese with the raw code in title; the allo
   assert.ok(!cell(withAllocator({ action: 'skip' }), 'allocation').value.includes('可買'))
   // With no blocker reason, the row says the allocator is ready to buy instead of nothing.
   const ready = withAllocator({ action: 'buy' })
-  const noReason = buildSimRow({ ...item(), execution_preview: { entry_owner: 's12', or15: null, s12: null,
-    allocator: { action: 'buy', reason: '', budget_cap: 1, target_value: null, available_cash: null, l5_status: 'pass', l5_reasons: [], s12_hard_veto: false, checked_at: '2026-11-26 01:59:00' } } }, quote, NOW)
+  const noReason = buildSimRow({ ...item(), execution_preview: { entry_owner: null, or15: null,
+    allocator: { action: 'buy', reason: '', budget_cap: 1, target_value: null, available_cash: null, l5_status: 'pass', l5_reasons: [], checked_at: '2026-11-26 01:59:00' } } }, quote, NOW)
   assert.ok(ready.blockerText)
   assert.equal(noReason.blockerText, 'L4 配置可買，等待進場條件')
 })
 
-test('R4-4: when the S12 preview has aged out, the last structure state in watch_points is shown', () => {
+test('R4-4: a leftover S12 structure note in watch_points adds no S12 structure line (S12 retired 12/2)', () => {
   const quote = { price: 1005, as_of: new Date(NOW).toISOString() }
   const row = buildSimRow(item({ watch_points: ['execution:checked_waiting:s12_waiting_bos:'],
-    execution_preview: { entry_owner: 's12', or15: null, s12: null } }), quote, NOW)
-  assert.equal(row.s12Text, 'S12 等待 BOS 確認')
-  const none = buildSimRow(item({ watch_points: [], execution_preview: { entry_owner: 's12', or15: null, s12: null } }), quote, NOW)
-  assert.equal(none.s12Text, '等待近期盤中結構資料')
-  // An unregistered S12 reason would render as an English phrase; it falls back to the generic copy instead.
-  const unknown = buildSimRow(item({ watch_points: ['execution:checked_waiting:s12_brand_new_code:'],
-    execution_preview: { entry_owner: 's12', or15: null, s12: null } }), quote, NOW)
-  assert.equal(unknown.s12Text, '等待近期盤中結構資料')
+    execution_preview: { entry_owner: null, or15: null } }), quote, NOW)
+  assert.ok(!('s12Text' in row))
+  assert.ok(!/S12/.test(String(row.blockerText)), String(row.blockerText))
 })
 
 test('detail card hides a value only when a checked condition shows the same threshold price', () => {
@@ -367,9 +335,6 @@ test('detail card hides a value only when a checked condition shows the same thr
   // 檢查價剛好等於追價上限、但上限未記錄：不算重複。
   const noCap = { ...checked, conditions: checked.conditions.map((c) => c.key === 'chase' ? { ...c, value: '檢查價 $1020.00 ／ 上限 未記錄' } : c) }
   assert.ok(!detailDuplicates(noCap).has('chase'))
-
-  // S12 的追價上限來自 S12 結構，跟 OR15 的「≤追價上限」條件不是同一個數，永遠照列。
-  assert.ok(!detailDuplicates({ ...checked, owner: 's12' }).has('chase'))
 
   // 09:15 前沒有 ORH：沒有值就沒得藏。
   const early = buildSimRow(item({}, { or_high: undefined, conditions: { plan: true, opening_limit: null } }), quote, NOW)

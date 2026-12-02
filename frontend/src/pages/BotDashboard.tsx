@@ -20,7 +20,7 @@ import { DeferredRender } from '@/components/DeferredRender'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
 import { SwingExitAxis } from '@/components/SwingExitAxis'
-import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan, formatS12HoldingDefenseBadge } from '@/lib/pendingBuyExecutionUi'
+import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan } from '@/lib/pendingBuyExecutionUi'
 import { formatTwDateTimeShort } from '@/lib/twTime'
 import { marketRiskShield, tradingMarketRisk } from '@/lib/marketRiskLevel'
 import { activePaperTrajectorySymbols, paperOrdersFromPayload, paperPendingBuysFromPayload, paperPositionsFromPayload } from '@/lib/paperPayload'
@@ -561,12 +561,11 @@ function PositionsTable() {
           const pnlPct = entry > 0 ? (current - entry) / entry : 0
           const pnlAmt = (current - entry) * shares
           const costBasis = entry * shares
-          const s12HoldingDefense = formatS12HoldingDefenseBadge(p.s12_holding_defense)
           const lifecycleBadge = formatCanonicalTradeLifecycleBadge(p.canonical_trade_lifecycle, p.swing_exit)
           const riskPlan = formatPositionRiskPlan(p)
           const l4 = positionL4View(p.l4_assessment)
           const swingView = riskPlan.swingExit?.ok ? riskPlan.swingExit : null
-          const riskContractBadge = riskPlan.primaryS12 ? null : lifecycleBadge
+          const riskContractBadge = lifecycleBadge
           totalUnrealized += pnlAmt
           totalCostBasis += costBasis
 
@@ -580,15 +579,10 @@ function PositionsTable() {
             riskPlan.stop
               ? { k: '防守價', v: `$${riskPlan.stop}`, tone: riskPlan.stopTone === 'warn' ? 'text-warn' : 'text-down', sub: riskPlan.stopSource }
               : { k: '防守價', v: '—', tone: 'text-muted-foreground', sub: riskPlan.stopSource },
-            ...(riskPlan.tp1 ? [{ k: riskPlan.fusionV2 ? 'Fusion TP1' : riskPlan.primaryS12 ? 'S12 TP1' : 'T1', v: `$${riskPlan.tp1}`, tone: riskPlan.tp1Hit ? 'text-muted-foreground line-through' : 'text-up' }] : []),
-            ...(riskPlan.tp2 ? [{ k: riskPlan.primaryS12 ? 'S12 主出場' : 'T2', v: `$${riskPlan.tp2}`, tone: 'text-up' }] : []),
-            ...(riskPlan.tp3 ? [{ k: 'TP3', v: `$${riskPlan.tp3}`, tone: 'text-up' }] : []),
-            ...(riskPlan.tp4 ? [{ k: 'TP4', v: `$${riskPlan.tp4}`, tone: 'text-up' }] : []),
-            // 近端壓力的來源獨立顯示：只有來源、沒有價格時也要留著那行字。
-            ...(riskPlan.nearPressure || riskPlan.nearPressureSource ? [{ k: 'S12 近端壓力', v: riskPlan.nearPressure ? `$${riskPlan.nearPressure}` : '—', tone: riskPlan.nearPressure ? 'text-warn' : 'text-muted-foreground', sub: riskPlan.nearPressureSource }] : []),
+            ...(riskPlan.tp1 ? [{ k: 'T1', v: `$${riskPlan.tp1}`, tone: riskPlan.tp1Hit ? 'text-muted-foreground line-through' : 'text-up' }] : []),
+            ...(riskPlan.tp2 ? [{ k: 'T2', v: `$${riskPlan.tp2}`, tone: 'text-up' }] : []),
           ]
           const hints = [
-            s12HoldingDefense && { key: 's12', tone: s12HoldingDefense.tone, label: <>S12 持倉分析：{s12HoldingDefense.label}</>, description: s12HoldingDefense.description },
             riskContractBadge && { key: 'contract', tone: riskContractBadge.tone, label: <>止損 / 停利 contract：{riskContractBadge.label}</>, description: riskContractBadge.description },
           ].filter(Boolean) as Array<{ key: string; tone: string; label: ReactNode; description: string }>
 
@@ -645,7 +639,7 @@ function PositionsTable() {
                   )}
                 </div>
               </div>
-              {/* S12 持倉分析與止損／停利 contract：同一種提示列，狀態 chip 在上、說明在下吃滿整列寬（全文顯示，不截字、不只放 title）。 */}
+              {/* 止損／停利 contract 提示列：狀態 chip 在上、說明在下吃滿整列寬（全文顯示，不截字、不只放 title）。 */}
               {hints.length > 0 && (
                 <div className="mt-3 space-y-2 text-xs">
                   {hints.map((h) => (

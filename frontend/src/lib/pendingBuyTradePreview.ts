@@ -2,7 +2,7 @@ export interface PendingBuyExecutionPreview {
   last_blocker?: {reason:string;detail:string|null;checked_at:string} | null
   daily_assessment?: PendingBuyExecutionPreview['or15']
   last_or15_assessment?: PendingBuyExecutionPreview['or15']
-  entry_owner?: 's12' | 'or15_vwap_v1' | 'or15-5m-orl8-20-v1'
+  entry_owner?: 'or15_vwap_v1' | 'or15-5m-orl8-20-v1' | null
   or15?: {
     atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;triggerMs?:number;triggerKind?:string;authorization?:{submitUntilMs?:number}} | null
     conditions?: Record<string, boolean | null>
@@ -31,14 +31,6 @@ export interface PendingBuyExecutionPreview {
     bar_error: string | null
     checked_at: string
   } | null
-  s12: {
-    state: string
-    reason: string
-    ready: boolean
-    entry_price: number | null
-    chase_ceiling: number | null
-    checked_at: string
-  } | null
   allocator: {
     action: string
     reason: string
@@ -47,7 +39,6 @@ export interface PendingBuyExecutionPreview {
     available_cash: number | null
     l5_status: string | null
     l5_reasons: string[]
-    s12_hard_veto: boolean
     checked_at: string
   } | null
 }
@@ -60,16 +51,13 @@ interface PendingBuyTradeInput {
 }
 
 export interface PendingBuyTradeView {
-  entryPrice: number | null
   referencePrice: number | null
-  chaseCeiling: number | null
   l5Status: string | null
-  entrySource: 's12' | 'waiting'
   estimatedShares: number | null
   budgetCap: number | null
   targetValue: number | null
   availableCash: number | null
-  quantityBasis: 's12' | 'reference' | 'plan_reference' | null
+  quantityBasis: 'reference' | 'plan_reference' | null
   gateReason: string | null
   checkedAt: string | null
 }
@@ -153,7 +141,6 @@ export function buildPendingBuyTradeView(item: PendingBuyTradeInput): PendingBuy
   const preview = item.execution_preview
   const referencePrice = positive(item.ml_entry_price)
   const isOr15 = ['or15_vwap_v1','or15-5m-orl8-20-v1'].includes(preview?.entry_owner ?? '')
-  const s12Price = !isOr15 && preview?.s12?.ready ? positive(preview.s12.entry_price) : null
   const budgetCap = nonnegative(preview?.allocator?.budget_cap)
   const targetValue = nonnegative(item.planned_allocation?.target_value) ?? nonnegative(preview?.allocator?.target_value)
   const l5ReasonLabels: Record<string, string> = {
@@ -168,7 +155,7 @@ export function buildPendingBuyTradeView(item: PendingBuyTradeInput): PendingBuy
   const l5Reasons = (preview?.allocator?.l5_reasons ?? []).map((reason) => l5ReasonLabels[reason] ?? '其他五檔檢查未通過')
   const availableCash = nonnegative(preview?.allocator?.available_cash)
   const allocatorAction = preview?.allocator?.action
-  const sizingPrice = s12Price ?? referencePrice
+  const sizingPrice = referencePrice
   const executableBudget = allocatorAction === 'buy' || allocatorAction === 'add' ? budgetCap : null
   const boardLots = executableBudget && sizingPrice
     ? Math.floor(executableBudget / (sizingPrice * 1000))
@@ -185,31 +172,22 @@ export function buildPendingBuyTradeView(item: PendingBuyTradeInput): PendingBuy
   if (preview?.allocator?.reason === 'l4_hard_risk_veto') {
     gateReason = preview.allocator.l5_status === 'blocked' || preview.allocator.l5_status === 'missing'
       ? `L5 即時報價未通過${l5Reasons.length ? `：${l5Reasons.join('、')}` : ''}`
-      : isOr15
-        ? 'L4 進場保護門檻未通過'
-        : preview.allocator.s12_hard_veto
-        ? 'S12 結構風控否決'
-        : 'L4 進場保護門檻未通過'
+      : 'L4 進場保護門檻未通過'
   } else if (isOr15 && preview?.or15?.action !== 'pass') {
     gateReason = preview?.or15 ? describeOr15Reason(preview.or15.reason) : '等待 OR15 盤中檢查結果'
-  } else if (!isOr15 && preview?.s12 && !preview.s12.ready) {
-    gateReason = '等待 S12 結構成立'
   }
 
   return {
-    entryPrice: s12Price,
     referencePrice,
-    chaseCeiling: s12Price != null ? positive(preview?.s12?.chase_ceiling) : null,
     l5Status: preview?.allocator?.l5_status ?? null,
-    entrySource: s12Price != null ? 's12' : 'waiting',
     estimatedShares: estimatedShares && estimatedShares > 0 ? estimatedShares : plannedShares,
     budgetCap,
     targetValue,
     availableCash,
     quantityBasis: estimatedShares && estimatedShares > 0
-      ? s12Price != null ? 's12' : 'reference'
+      ? 'reference'
       : plannedShares != null ? 'plan_reference' : null,
     gateReason,
-    checkedAt: (isOr15 ? preview?.or15?.checked_at : preview?.s12?.checked_at) ?? preview?.allocator?.checked_at ?? null,
+    checkedAt: (isOr15 ? preview?.or15?.checked_at : null) ?? preview?.allocator?.checked_at ?? null,
   }
 }

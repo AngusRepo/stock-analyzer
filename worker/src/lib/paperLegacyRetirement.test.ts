@@ -6,26 +6,30 @@ import { SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { runL4AlphaEvRefresh, runL4DistributionRefresh } from './controllerResearchWorkflows'
 import type { Bindings } from '../types'
 
-for(const swing of [true,false]) test(`positions retain S12 readers only for legacy holdings: swing=${swing}`,async()=>{
+// S12 retired (12/2): neither swing nor pre-July legacy holdings read S12 tables or expose S12 fields.
+for(const swing of [true,false]) test(`positions read no S12 tables for any holding: swing=${swing}`,async()=>{
   const f=l4NativeFixture()
   try {
     f.env.STOCKVISION_AUTH_TOKEN='fixture-only'
     const lifecycle=JSON.stringify({version:'canonical_trade_lifecycle_v1',
       ...(swing?{swing:{policy:SWING_POLICY_VERSION,entryPrice:20,entryOrLow:19,entryDate:'2026-10-01'}}:{})})
-    f.sqls.paper.prepare('INSERT INTO paper_positions(account_id,symbol,shares,avg_cost,trade_lifecycle_json) VALUES(1,?,?,?,?)').run('2330',1000,20,lifecycle)
+    f.sqls.paper.prepare('INSERT INTO paper_positions(account_id,symbol,shares,avg_cost,tp1_price,trade_lifecycle_json) VALUES(1,?,?,?,?,?)').run('2330',1000,20,22.5,lifecycle)
     let reads=0
     for(const db of [f.env.PAPER_DB,f.env.LEARNING_DB]) {
       const prepare=db.prepare.bind(db)
       db.prepare=(sql:string)=>{
-        if(sql.includes('s12_')){reads++; if(swing) throw Error('swing must not query legacy S12 tables')}
+        if(sql.includes('s12_')){reads++; throw Error('positions must not query retired S12 tables')}
         return prepare(sql)
       }
     }
     const res=await paper.request('/positions',{headers:{Authorization:'Bearer fixture-only'}},f.env)
     assert.equal(res.status,200,await res.clone().text())
     const out=await res.json() as any
-    if(swing){assert.equal(reads,0);assert.equal(out.positions[0].s12_holding_defense,null);assert.equal(out.positions[0].s12_near_pressure_price,null);assert.equal(out.positions[0].tp1_price,null)}
-    else assert.ok(reads>0,'legacy history must still be read')
+    assert.equal(reads,0)
+    for(const key of ['s12_holding_defense','s12_near_pressure_price','s12_near_pressure_source','tp_fusion_policy','tp_fusion_calibration_artifact_id'])
+      assert.ok(!(key in out.positions[0]),`retired field ${key} must not be exposed`)
+    // Swing holdings carry no TP; a legacy holding keeps its own position TP (no Exit Fusion V2 override).
+    assert.equal(out.positions[0].tp1_price,swing?null:22.5)
   } finally {f.close()}
 })
 

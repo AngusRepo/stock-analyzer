@@ -59,8 +59,8 @@ assert(paperEntryTasks.includes("listApprovedS12TwCalibrationArtifacts(databaseF
 assert(!paperEntryTasks.includes('listApprovedS12TwCalibrationArtifacts(env.DB)'), 'paper entry must not read S12 formal-owner artifacts from legacy D1')
 assert(paperExitTasks.includes("listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(env, 'learning'))"), 'paper exit must read S12 formal-owner artifacts from Learning D1')
 assert(!paperExitTasks.includes('listApprovedS12TwCalibrationArtifacts(env.DB)'), 'paper exit must not read S12 formal-owner artifacts from legacy D1')
-assert(paperRoutes.includes("listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(c.env, 'learning'))"), 'paper route must read S12 formal-owner artifacts from Learning D1')
-assert(!paperRoutes.includes('listApprovedS12TwCalibrationArtifacts(c.env.DB)'), 'paper route must not read S12 formal-owner artifacts from legacy D1')
+// S12 retired (12/2): the positions API no longer reads S12 calibration artifacts from any D1.
+assert(!paperRoutes.includes('listApprovedS12TwCalibrationArtifacts'), 'paper route must not read retired S12 formal-owner artifacts')
 
 const retiredServingImports = [
   's12DurableStructureBatch',

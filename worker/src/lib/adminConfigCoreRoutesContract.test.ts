@@ -34,4 +34,10 @@ assert(
   'admin config PUT must reject writes to blocks owned by reviewed writers',
 )
 
+assert(
+  source.includes('...(body.regimePolicy !== undefined ? { regimePolicy: body.regimePolicy }')
+    && source.includes(': current.regimePolicy !== undefined ? { regimePolicy: current.regimePolicy } : {}),'),
+  'admin config PUT must keep trading:config.regimePolicy unless the body replaces it',
+)
+
 console.log('adminConfigCoreRoutesContract ok')

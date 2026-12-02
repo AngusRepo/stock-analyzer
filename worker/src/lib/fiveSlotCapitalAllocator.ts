@@ -1,5 +1,6 @@
 import type { ScoreV2SnapshotSummary } from './scoreV2Taxonomy'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
+import { regimeExposureAdjustmentFor } from './regimePolicyConfig'
 
 export type FiveSlotAllocatorAction = 'buy' | 'add' | 'replace' | 'hold' | 'skip'
 
@@ -24,6 +25,8 @@ export interface FiveSlotMarketContext {
   riskScore?: number | null
   marketOutlookUpsidePct?: number | null
   regimeFamily?: string | null
+  // trading:config.regimePolicy.exposureAdjustment; program defaults (regimePolicyConfig.ts) apply when omitted.
+  regimeExposureAdjustment?: Partial<Record<string, number>> | null
   targetExposureCap?: number | null
   // trading:risk_config.portfolio.{blackTargetExposure, slotFloorCapByLevel}; program defaults apply when omitted.
   blackTargetExposure?: number | null
@@ -125,15 +128,6 @@ function impliedRiskScore(level: string): number {
   return 46
 }
 
-function regimeExposureAdjustment(regimeFamily: string | null | undefined): number {
-  const family = String(regimeFamily ?? '').toLowerCase()
-  if (family === 'bull') return 0.04
-  if (family === 'sideways') return -0.01
-  if (family === 'volatile') return -0.04
-  if (family === 'bear') return -0.06
-  return 0
-}
-
 function outlookExposureAdjustment(upsidePct: number | null | undefined): number {
   if (upsidePct == null || !Number.isFinite(upsidePct)) return 0
   if (upsidePct >= 6) return 0.05
@@ -155,7 +149,7 @@ export function inferFiveSlotTargetExposureFromContext(context: FiveSlotMarketCo
   const continuousBase = 0.92 - riskScore * 0.008
   const contextualTarget = round4(clamp(
     continuousBase +
-      regimeExposureAdjustment(context.regimeFamily) +
+      regimeExposureAdjustmentFor(context.regimeFamily, context.regimeExposureAdjustment) +
       outlookExposureAdjustment(context.marketOutlookUpsidePct),
     0,
     0.95,

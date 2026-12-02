@@ -91,6 +91,40 @@
           "default_owner": "ml-controller/services/alpha_framework.py:DEFAULT_ALPHA_POLICY + worker/src/lib/tradingConfig.ts:LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT",
           "optuna": false,
           "note": "Optional (Wei 2026-11-30): absent from the Worker merged config unless trading:config sets it; absent reads the default. Relative liquidity buy ban (overlay A, Wei 2026-11-29): a candidate whose lots20 (mean daily volume in lots over the last 20 pool sessions up to the signal date, at least 15 observed) is below this multiple of the median lots20 of the day's scored pool (screener pool names the R33 rank pool scored, alpha_framework.liquidity_pool_member) is skipped by the risk overlay (alpha_framework.liquidity_gate; reason code, lots20, pool median, ratio and threshold recorded in risk_overlay.liquidity_gate and the pipeline metrics liquidity_gate). The single owner of the low-liquidity ban: it replaces alphaFramework.riskOverlay.liquidityLowVolume (absolute 50,000 shares on the 1280-row median, retired; a stored value is ignored; it stays in the Worker merged config, unread, so the Paper grant config identity is unchanged, until a removal change, planned 12/1-12/5). Pre-registered at 1.0 and validated through the real L4 allocator (audits/l3-lowbeta-l4-lowmom-20261128 F15-F16: arm B - A +0.65pp per tranche, week-block CI [+0.10, +1.24], 106 OOF days), so not in any Optuna or GA search space (optunaConfigMerge strips it); changed by hand only. An invalid stored value raises in the controller (no silent default). liquidityThinVolume stays the penalty / sizing tier, never a ban."
+        },
+        "regimePolicy.strategySupportedRegimes": {
+          "owner": "trading:config",
+          "type": "object<string, string[]>",
+          "pattern": "strategy_id -> non-empty list of distinct bull|sideways|volatile|bear",
+          "optional": true,
+          "default_owner": "learning D1 strategy_spec_registry.supported_regimes_json (per strategy, when the id is not in the map)",
+          "optuna": false,
+          "note": "Wei 2026-12-02 (REGIME-STRATEGY): trading:config, the Optuna monthly baseline key, owns each strategy's L1 regime scope (hard veto: strategyCandidatePool regimeWeight, multiStrategyPleRouter, screenerStrategyConsumer) and the post-market regime-consistency evidence. Applied by regimePolicyConfig.ts:applyRegimePolicyToSpecs in marketScreener and strategyEvidenceMetrics. Not in any Optuna search space yet; changed by hand only. Writing it changes the trading:config digest (expected drift alert), the strategy registry checksum of the screener evidence, and every checksum over the full config."
+        },
+        "regimePolicy.l1VetoConfirmSessions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 10]",
+          "default": 1,
+          "optional": true,
+          "default_owner": "worker/src/lib/regimePolicyConfig.ts:DEFAULT_L1_VETO_CONFIRM_SESSIONS",
+          "optuna": false,
+          "note": "Wei 2026-12-02: the L1 hard veto switches to a new HMM family only after it repeats on N consecutive sessions (l1RegimeVeto.ts, state machine over the prior 40 sessions; a missing HMM session is a gap). 1 = today's family (no history read). Distinct consumer from trading:risk_config.portfolio.regimeConfirmSessions, which maps the HMM family to the risk level. Changed by hand only, after the replay review."
+        },
+        "regimePolicy.exposureAdjustment": {
+          "owner": "trading:config",
+          "type": "object{bull,sideways,volatile,bear: number}",
+          "range": "each in [-0.5, 0.5]",
+          "default": {
+            "bull": 0.04,
+            "sideways": -0.01,
+            "volatile": -0.04,
+            "bear": -0.06
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/regimePolicyConfig.ts:DEFAULT_REGIME_EXPOSURE_ADJUSTMENT",
+          "optuna": false,
+          "note": "Wei 2026-12-02: the five-slot allocator exposure tilt per HMM family (fiveSlotCapitalAllocator inferFiveSlotTargetExposureFromContext). With l4Distribution enabled Paper sizes buys with l4TargetExecutionDecision, which does not read it; it only reaches the capital-plan preview and the non-L4 five-slot path. Changed by hand only."
         }
       }
     },

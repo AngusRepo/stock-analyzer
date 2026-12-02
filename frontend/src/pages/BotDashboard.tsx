@@ -1205,8 +1205,8 @@ function AdaptiveParamsCard() {
         ))}
       </div>
       {slOverride && (
-        <div className="mt-2 border-l-2 border-warn px-2 py-1 text-xs text-warn">
-          SL +{slOverride.sl_add} ATR / TP +{slOverride.tp_add} ATR（高風險 regime 加寬）
+        <div className="mt-2 border-l-2 border-border px-2 py-1 text-xs text-muted-foreground">
+          SL +{slOverride.sl_add} / TP +{slOverride.tp_add} 參考值（未套用：Paper 不使用此欄位）
         </div>
       )}
     </SubBlock>

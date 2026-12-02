@@ -1600,12 +1600,14 @@ class L2SensitivityReq(BaseModel):
 
 @router.post("/l2_sensitivity")
 def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq())):
-    """25-dim (minus 5 bandit defer) L2/circuit Optuna search against Mode B replay.
+    """11-dim L2/circuit Optuna search against Mode B replay (bandit deferred; SLTP-add,
+    medium scale, sellConfThreshold and the buy-confidence dims retired, Wei 10/30).
 
     Search space source-of-truth:
       trading:config.optuna_l2.search_space.dims (KV-driven, D4 citation)
 
-    Falls back to DEFAULT_SEARCH_SPACE when KV key missing so smoke-test
+    Falls back to DEFAULT_SEARCH_SPACE when the KV key is missing (a KV space with
+    only retired dims is refused with 422), so smoke-test
     bootstrapping doesn't block on Wei seeding KV first.
 
     Results push (source='l2_sensitivity') writes nested params into
@@ -1613,7 +1615,7 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
     """
     try:
         from optuna_l2_sensitivity import (  # type: ignore
-            run_l2_sensitivity_search, DEFAULT_SEARCH_SPACE, _l2_push_allowed, _l2_push_blockers,
+            run_l2_sensitivity_search, DEFAULT_SEARCH_SPACE, RETIRED_PATHS, _l2_push_allowed, _l2_push_blockers,
         )
     except ImportError as e:
         raise HTTPException(500, f"optuna_l2_sensitivity import failed: {e}")
@@ -1629,7 +1631,12 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
     if cfg_result.contract.degraded:
         logger.warning("[Optuna/l2_sensitivity] trading:config degraded: %s", cfg_result.contract.to_dict())
     kv_space = (baseline_config.get("optuna_l2") or {}).get("search_space")
-    search_space = (kv_space or {}).get("dims") if isinstance(kv_space, dict) else None
+    kv_dims = (kv_space or {}).get("dims") if isinstance(kv_space, dict) else None
+    # Retired paths no longer change any decision. A KV space left with none to search
+    # fails closed: silently searching the defaults would widen what the KV owner chose.
+    search_space = [dim for dim in kv_dims or [] if dim.get("path") not in RETIRED_PATHS]
+    if kv_dims and not search_space:
+        raise HTTPException(422, "l2_search_space_all_retired")
     used_source = "KV" if search_space else "DEFAULT_SEARCH_SPACE"
     if not search_space:
         search_space = DEFAULT_SEARCH_SPACE
@@ -1652,7 +1659,8 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
 
     logger.info(
         f"[Optuna/l2_sensitivity] n_trials={req.n_trials} "
-        f"range={start_date}~{end_date} dims={len(search_space)} "
+        f"range={start_date}~{end_date} "
+        f"dims={len(search_space)} "
         f"source={used_source} sampler={req.sampler}"
     )
 

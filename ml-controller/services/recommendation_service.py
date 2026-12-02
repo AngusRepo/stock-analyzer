@@ -4591,6 +4591,7 @@ def write_predictions_to_d1(
     stock_id_map: dict[str, int],
     run_date: str | None = None,
     *, execution_sink: Callable[[dict], None] | None = None,
+    probability_table: dict | None = None,
 ) -> int:
     """
     Write predictions table.
@@ -4600,6 +4601,7 @@ def write_predictions_to_d1(
     Returns count written.
     """
     from services.active8_nav_execution import pending_execution_receipt, read_execution
+    from services.r33_probability_table import probability_for_view
     nav_execution = pending_execution_receipt(predictions)
     if nav_execution is not None and nav_execution['run_date'] != run_date:
         raise ValueError('active8_nav_execution_write_date_mismatch')
@@ -4678,7 +4680,9 @@ def write_predictions_to_d1(
         # data["confidence"] is the base-evidence placeholder (ml-service
         # predict_stock_v2 / R33 serving inputs always send 0.0); the Active-8
         # ensemble owns confidence in ensemble_v2. A placeholder is not a measured
-        # direction accuracy, so the ensemble row stores NULL (NEW-1030-16).
+        # direction accuracy, so it is never stored (NEW-1030-16). The ensemble row stores
+        # the R33 cohort's P(excess > round trip | score) when its probability table is
+        # bound (r33_probability_table, NEW-1030-16-FU), otherwise NULL.
         entry_price, replaced = _sanitize_non_finite(data.get("entry_price"))
         sanitized_count += replaced
         stop_loss, replaced = _sanitize_non_finite(data.get("stop_loss"))
@@ -4707,7 +4711,7 @@ def write_predictions_to_d1(
                     stock_id,
                     run_date,
                     14,
-                    None,                   # direction_accuracy: not measured
+                    probability_for_view(probability_table, ev2),   # direction_accuracy
                     forecast_data,
                     entry_price,
                     stop_loss,

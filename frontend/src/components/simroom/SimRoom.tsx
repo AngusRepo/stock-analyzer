@@ -39,8 +39,6 @@ export function PriceLadder({ row, width = 190, height = 26, showDistance = true
   const trigger = row.trigger
   const values = [trigger, row.chase, row.vwap, px, row.refFlag ? null : row.refPrice].filter((v): v is number => v != null)
   if (row.completed) return <span className="text-muted-foreground">—</span>
-  // S12 owner 沒有 ORH：結構就緒才有進場價可畫；還沒就緒就寫結構狀態，不標缺資料。
-  if (row.owner === 's12' && trigger == null) return <span className="text-muted-foreground" title="S12 盤中結構">S12 結構：{row.s12Text}</span>
   if (trigger == null || values.length < 2) {
     if (trigger == null) return orhPending
       ? <span className="text-muted-foreground" title="觸發價（開盤 15 分鐘高點）09:15 後才確定">觸發價 09:15 定</span>
@@ -50,7 +48,7 @@ export function PriceLadder({ row, width = 190, height = 26, showDistance = true
   const lo = Math.min(...values) * 0.995
   const hi = Math.max(...values) * 1.005
   const x = (v: number) => 4 + (v - lo) / (hi - lo) * (width - 8)
-  const triggerLabel = row.owner === 's12' ? 'S12 進場價' : '觸發價 ORH'
+  const triggerLabel = '觸發價 ORH'
   const reached = px != null && px >= trigger
   const over = px != null && row.chase != null && px > row.chase
   const seg = over ? 'var(--fail)' : reached ? 'var(--ok)' : 'var(--warn)'
@@ -252,9 +250,7 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef }: { row: SimRow; on
   }, [])
   const dup = detailDuplicates(row)
   const all: Array<{ k: string; v: ReactNode; tone?: CondTone | ''; dup?: boolean }> = [
-    row.owner === 's12'
-      ? { k: 'S12 進場價', v: row.trigger != null ? formatPrice(row.trigger) : '結構未就緒' }
-      : { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:15 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '',
+    { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:15 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '',
           dup: dup.has('orh') },
     { k: '追價上限', v: formatPrice(row.chase), dup: dup.has('chase') },
     { k: 'VWAP', v: formatPrice(row.vwap), dup: dup.has('vwap') },
@@ -290,7 +286,6 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef }: { row: SimRow; on
       </div>
       <ul className="dt-notes">
         {row.blockerText && row.status !== 'filled' && <li>{row.blockerText}</li>}
-        {row.owner === 's12' && row.s12Text && <li>S12 結構：{row.s12Text}</li>}
         <li title={executionBadge.description}>執行狀態：{executionBadge.label}</li>
         {row.partial && <li>{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</li>}
         {row.riskSkip && <li className="warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</li>}

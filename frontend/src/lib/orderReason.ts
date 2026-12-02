@@ -18,7 +18,7 @@ const EXIT_CATEGORY_LABEL: Record<string, string> = {
 }
 
 // 舊版 note 沒有 exit_category，只有 reason 字串：先剝掉 [Intraday]／[L4Target] 前綴與 (mkt=…) 註記再對照。
-// 只認 Worker 實際會寫的字樣（paperExitPolicy、paperSwingLifecycle、s12 出場）。
+// 只認 Worker 實際會寫的字樣（paperExitPolicy、paperSwingLifecycle；7 月前舊出場的 tp1／tp2 也歸停利）。
 const EXIT_REASON_PATTERNS: Array<[RegExp, string]> = [
   [/(^|_)tp[12](\b|_|$)|take[ _]?profit/i, '停利出場'],
   [/trailing[ _]?stop|trail_stop|atr_trail/i, '移動停損出場'],
@@ -84,14 +84,9 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   swing_existing_position_or_daily_fill: '已持有或今日已成交',
   daily_plan_existing_position: '已持有，不重複進場',
   paper_outside_continuous_session: '非盤中連續交易時段',
-  s12_hard_veto: 'S12 結構否決',
-  s12_structure_stale: 'S12 結構資料過期',
-  s12_data_unavailable: 'S12 結構資料不足',
-  s12_market_data_unavailable: '盤中行情暫不可用',
-  s12_structure_primary_waiting: '等待 S12 結構成形',
   // 以下對照 Worker paperEntryTasks／l4PortfolioPlan／preTradeExecutionPolicy 實際寫入的擋單原因。
-  // l4TargetExecutionDecision：hardVeto = S12 否決或五檔品質未通過。
-  l4_hard_risk_veto: 'S12 否決或五檔品質未通過，L4 不進場',
+  // l4TargetExecutionDecision：hardVeto = 進場風控否決或五檔品質未通過。
+  l4_hard_risk_veto: '進場風控或五檔品質未通過，L4 不進場',
   // 同產業持股數已達 riskCfg.position.maxPerSector。
   position_sector_cap: '同產業持股已達上限',
   // assessPositionCorrelation：與現有持股相關性過高。
@@ -129,12 +124,6 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   weak_l5_imbalance: '五檔買盤偏弱',
   // 自動換股：替代標的沒有券商報價或掛價不可成交。
   auto_swap_replacement_not_executable: '換股標的目前無法成交',
-  // resolveS12UnifiedDecision 的 action → `s12_unified_<action>`。
-  s12_unified_no_buy: 'S12 空方防守成立，今日不買',
-  s12_unified_invalidated: 'S12 結構失效，今日不買',
-  s12_unified_wait: '等待 S12 結構成形',
-  s12_unified_defer: 'S12 結構等待過久，延後判斷',
-  s12_unified_quote_unavailable: 'S12 報價暫不可用',
 }
 
 export function humanEntryReason(code: unknown, fallback: string): string {

@@ -12,6 +12,7 @@ const simroomModel = readFileSync('../frontend/src/lib/simroomModel.ts', 'utf8')
 const simroom = readFileSync('../frontend/src/components/simroom/SimRoom.tsx', 'utf8')
 const obsPage = readFileSync('../frontend/src/pages/ObservabilityPage.tsx', 'utf8')
 const paperRoutes = readFileSync('src/routes/paper.ts', 'utf8')
+const code = (source: string) => source.replace(/^\s*\/\/.*$/gm, '')
 
 for (const status of [
   'pending',
@@ -46,30 +47,14 @@ assert(
   uiHelper.includes('盤中已檢查，等待條件'),
   'frontend must distinguish checked-but-waiting pending buys from never-checked pending buys',
 )
+// S12 retired (Wei 12/2): no S12 trace, holding-defense, takeover or SMCVWAP copy remains in the execution UI.
 assert(
-  uiHelper.includes('S12 空方防守成立') && uiHelper.includes('S12 結構等待過久'),
-  'frontend must expose readable S12 defensive and stale trace labels',
+  !/S12|SMCVWAP|formatS12|接手角色/.test(code(uiHelper)),
+  'frontend execution UI must not carry retired S12 trace or holding-defense labels',
 )
 assert(
-  uiHelper.includes('formatS12HoldingDefenseBadge') &&
-    uiHelper.includes('S12 防守調整') &&
-    uiHelper.includes('S12 持倉防守監控') &&
-    uiHelper.includes('S12 防守資料不足') &&
-    uiHelper.includes('S12 持倉部分停利') &&
-    uiHelper.includes('S12 報價不可用'),
-  'frontend must expose readable S12 active-holding defense labels',
-)
-assert(
-  uiHelper.includes('減碼或停利') && uiHelper.includes('停利或提高防守') && uiHelper.includes('提高防守停損'),
-  'frontend S12 holding-defense badge must distinguish take-profit advisory from tighten-stop advisory',
-)
-assert(
-  uiHelper.includes('formatCanonicalTradeLifecycleBadge') && uiHelper.includes('SMCVWAP 結構進場'),
-  'frontend must expose canonical trade lifecycle labels',
-)
-assert(
-  uiHelper.includes('接手角色') && uiHelper.includes('不買/防守'),
-  'frontend S12 trace must explain takeover role in readable Chinese',
+  uiHelper.includes('formatCanonicalTradeLifecycleBadge') && uiHelper.includes("return OWNER_LABELS[owner] ?? '其他規則'"),
+  'frontend must expose canonical trade lifecycle labels; retired or unknown owners show generic copy, never the code',
 )
 assert(
   botDashboard.includes('<SimRoom') && botDashboard.includes('buildSimRow(b,') &&
@@ -92,17 +77,14 @@ assert(
     simroomModel.includes("if (key === 'pass') return 'L5 報價通過'") &&
     simroomModel.includes("return 'L5 報價未通過'") &&
     !simroom.includes('title={c.raw}') &&
-    // S12 事件超過 5 分鐘時退回 watch_points 最後一筆結構狀態。
-    simroomModel.includes('formatS12IntradayStructureBadge(item?.watch_points)') &&
-    simroomModel.includes("s12Badge?.label ?? '等待近期盤中結構資料'") &&
-    // OR15 與 S12 合在同一張即時卡：S12 owner 顯示結構狀態中文，沒資料時寫「等待近期盤中結構資料」。
-    simroomModel.includes("formatS12IntradayStructureState(String(s12.state ?? ''), String(s12.reason ?? ''))") &&
-    simroom.includes('S12 結構：{row.s12Text}'),
-  'Bot dashboard pending-buy cards must merge intraday threshold and S12 structure into one readable real-time gate card',
+    // S12 退役（12/2）：即時卡只剩 OR15 一個 owner，不再有 S12 結構狀態列與 S12 進場價。
+    !/S12|s12|owner/.test(code(simroomModel)) &&
+    !/S12|s12Text|row\.owner/.test(simroom),
+  'Bot dashboard pending-buy cards must show one readable OR15 real-time gate card without the retired S12 owner branch',
 )
 assert(
-  botDashboard.includes('formatS12HoldingDefenseBadge') && botDashboard.includes('p.s12_holding_defense'),
-  'Bot dashboard holdings table must surface S12 holding-defense status',
+  !/S12|s12_holding_defense|s12_near_pressure|Fusion TP1/.test(botDashboard),
+  'Bot dashboard holdings table must not surface retired S12 holding analysis, S12 targets or near pressure',
 )
 assert(
   botDashboard.includes('formatCanonicalTradeLifecycleBadge') && botDashboard.includes('p.canonical_trade_lifecycle'),
@@ -110,46 +92,15 @@ assert(
 )
 assert(
   uiHelper.includes('formatPositionRiskPlan') &&
-    uiHelper.includes('S12 買賣主機制') &&
-    uiHelper.includes('S12 結構停損待同步') &&
-    uiHelper.includes("primaryS12 ? 'S12 結構停利待同步' : 'paper SLTP'") &&
-    uiHelper.includes('position_stop_trailing') &&
-    uiHelper.includes('detail?.execution?.stopLoss') &&
-    uiHelper.includes('exitPlanPrice') &&
-    botDashboard.includes('S12 持倉分析：{s12HoldingDefense.label}') &&
-    botDashboard.includes('riskPlan.primaryS12') &&
-    botDashboard.includes('S12 TP1') &&
-    botDashboard.includes('S12 主出場') &&
-    botDashboard.includes('riskContractBadge') &&
+    uiHelper.includes("? 'paper SLTP'") &&
+    !/primaryS12|s12_holding_defense|s12_near_pressure|tw_equity_exit_fusion_v2|exitPlanPrice|position_stop_trailing/.test(code(uiHelper)) &&
+    botDashboard.includes('const riskContractBadge = lifecycleBadge') &&
     botDashboard.includes('止損 / 停利 contract：{riskContractBadge.label}'),
-  'Bot dashboard holdings table must expand S12 holding analysis and align stop/take-profit UI with the risk-plan formatter',
-)
-assert(
-  !uiHelper.includes('S12 fallback ATR'),
-  'S12 holding risk-plan UI must not expose raw fallback ATR wording',
+  'Bot dashboard holdings table must align stop/take-profit UI with the risk-plan formatter and no longer read S12 holding plans',
 )
 assert(
   !uiHelper.includes('ATR trailing 備援') && !uiHelper.includes('paper SLTP 備援'),
-  'S12 holding risk-plan UI must not surface fallback ATR/SLTP as primary display copy',
-)
-assert(
-  uiHelper.includes('VWAP+') &&
-    uiHelper.includes('vwap_context_schema') &&
-    uiHelper.includes('TP1 source:') &&
-    uiHelper.includes('Main exit source:') &&
-    uiHelper.includes('structural_tp1_source') &&
-    uiHelper.includes('structural_main_exit_source') &&
-    uiHelper.includes('tp1Source') &&
-    uiHelper.includes('mainExitSource'),
-  'frontend S12 UI must expose VWAP+ context and structural target source provenance',
-)
-assert(
-  !uiHelper.includes('S12 防守備援') && !uiHelper.includes('S12 出場備援'),
-  'frontend must not label fallback ATR/SLTP as if S12 ownership regressed',
-)
-assert(
-  !botDashboard.includes("label: 'S12 買賣主機制'"),
-  'Bot dashboard must not duplicate S12 primary ownership inside the stop/take-profit contract card',
+  'holding risk-plan UI must not surface fallback ATR/SLTP as primary display copy',
 )
 assert(
   simroomModel.includes('partialRemaining: formatPartialFillRemaining(item?.watch_points)') &&
@@ -161,8 +112,8 @@ assert(
   'Bot dashboard must not render raw execution status labels',
 )
 assert(
-  paperRoutes.includes('s12_holding_defense') && paperRoutes.includes("source = 's12_holding_defense'"),
-  'paper positions API must expose latest S12 holding-defense event per position',
+  !/s12_holding_defense|legacyS12Symbols|s12_near_pressure|listApprovedS12TwCalibrationArtifacts|resolveTwEquityExitFusionV2|tp_fusion_/.test(paperRoutes),
+  'paper positions API must not read or expose retired S12 holding-defense, calibration or Exit Fusion V2 fields',
 )
 assert(
   paperRoutes.includes('canonical_trade_lifecycle') &&
@@ -171,14 +122,10 @@ assert(
   'paper positions API must expose canonical lifecycle from position row first and latest buy order note fallback',
 )
 assert(
-  paperRoutes.includes('resolveTwEquityExitFusionV2') &&
-    paperRoutes.includes('s12_near_pressure_price') &&
-    // Swing positions carry no Fusion TP; only non-swing holdings expose the fusion policy.
-    paperRoutes.includes("tp_fusion_policy: swing ? null : fusionTargets.runnerTp1 != null ? 'tw_equity_exit_fusion_v2'") &&
-    uiHelper.includes('nearPressure') &&
-    botDashboard.includes('Fusion TP1') &&
-    botDashboard.includes('S12 近端壓力'),
-  'paper positions UI must separate executable Fusion TP from S12 near-pressure evidence',
+  // Swing positions carry no TP; non-swing holdings show only their own position TP (no Fusion runner override).
+  paperRoutes.includes('const tp1Price = swing ? null : finiteNumber(pos.tp1_price)') &&
+    paperRoutes.includes('const tp2Price = swing ? null : finiteNumber(pos.tp2_price)'),
+  'paper positions API must report the position TP without the retired Exit Fusion V2 override',
 )
 assert(
   obsPage.includes('checked_waiting') && obsPage.includes('quote_unavailable') && obsPage.includes('partially_filled'),

@@ -50,7 +50,7 @@ test('buy notes keep the plan summary', () => {
 
 test('R2-4: gate reasons the Worker writes most often have Chinese labels; unknown codes stay 其他原因', () => {
   const cases: Record<string, string> = {
-    l4_hard_risk_veto: 'S12 否決或五檔品質未通過，L4 不進場',
+    l4_hard_risk_veto: '進場風控或五檔品質未通過，L4 不進場',
     position_sector_cap: '同產業持股已達上限',
     position_correlation_cap: '與現有持股相關性過高',
     paper_order_risk_blocked: '下單風控驗證未通過',
@@ -59,10 +59,25 @@ test('R2-4: gate reasons the Worker writes most often have Chinese labels; unkno
     'stale_quote:95s': '報價過期，等待新報價',
     'broker_quote_required:finlab': '需要券商即時報價',
     restricted_execution_gate: '官方交易限制（處置、下市等），不進場',
-    s12_unified_no_buy: 'S12 空方防守成立，今日不買',
   }
   for (const [code, label] of Object.entries(cases)) assert.equal(humanEntryReason(code, '其他原因'), label, code)
   assert.equal(humanEntryReason('totally_new_gate', '其他原因'), '其他原因')
+})
+
+test('S12 retired (12/2): pre-July S12 orders and gates show generic labels, never S12 copy or raw codes', () => {
+  for (const code of ['s12_unified_no_buy', 's12_unified_wait', 's12_hard_veto', 's12_structure_stale', 's12_data_unavailable', 's12_structure_primary_waiting'])
+    assert.equal(humanEntryReason(code, '其他原因'), '其他原因', code)
+  // A July S12 buy note with an ML plan still reads as the plan; one without falls back to 依計畫進場.
+  assert.equal(humanOrderReason({ side: 'buy', note: JSON.stringify({ ml_entry: 100, ml_stop: 95, ml_t1: 110, s12_exit_plan: null, s12_quality: null }) }).text,
+    '計畫進場 $100.00 · 停損 $95.00 · 目標 $110.00')
+  assert.equal(humanOrderReason({ side: 'buy', note: JSON.stringify({ reason: 's12_unified_wait' }) }).text, '依計畫進場')
+  // July S12 sells keep their exit category from the reason text.
+  for (const [reason, text] of [['[intraday] s12_tp1 (mkt=100, -1 tick fill)', '停利出場'], ['[intraday] s12_tp2_main_take_profit', '停利出場'],
+    ['[intraday] s12_reverse_bos_full_exit', '依出場規則賣出']] as const) {
+    const view = humanOrderReason({ side: 'sell', note: JSON.stringify({ reason }) })
+    assert.equal(view.text, text, reason)
+    assert.ok(view.raw.includes('s12'), 'raw note stays in the title')
+  }
 })
 
 test('R3-2: portfolio-level gates and L5 quality reasons have Chinese labels', () => {

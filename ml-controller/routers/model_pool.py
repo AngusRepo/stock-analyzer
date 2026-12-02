@@ -321,6 +321,13 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
                 "checksum": checksum,
             }
 
+    # The pool holds exactly the published roster (load_d1_champion_pool required_models); a challenger slot
+    # serves only when the registry selected a candidate for it. Every other tracked name is not_serving.
+    serving_models = frozenset(
+        {str(name) for name, entry in (pool.get("models") or {}).items() if isinstance(entry, dict)}
+        | {name for name in expected_artifact_versions if name.endswith("::challenger")})
+    # A roster name outside tracked_model_names() was never read: report it rather than drop it.
+    untracked_serving = sorted(serving_models - set(all_tracked))
     per_model_ic = compute_weekly_ic_from_rows(
         rows,
         min_samples=req.min_samples,
@@ -329,7 +336,10 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         expected_artifact_versions=expected_artifact_versions,
         expected_artifact_identities=expected_artifact_identities,
         row_identity_required=frozenset(row_identity_required),
+        serving_models=serving_models,
     )
+    for name in untracked_serving:
+        per_model_ic[name] = {"status": "not_tracked", "root_cause": "serving_model_not_tracked", "n_samples": 0}
     for name, info in per_model_ic.items():
         contract = info.get("evaluation_contract")
         if isinstance(contract, dict):

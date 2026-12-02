@@ -36,11 +36,16 @@ IC_TARGET_SEMANTIC_VERSION = LABEL_SCHEMA_VERSION
 
 
 def tracked_model_names() -> tuple[str, ...]:
+    """Every name a published roster can serve (alpha_model_roster.SERVABLE_MODELS, so TimeXer and the R33
+    market-conditioner names too) plus the legacy `::challenger` shadow names. Which of them the serving pool
+    holds is decided per run (compute_weekly_ic_from_rows `serving_models`)."""
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS
+
     challengers = tuple(
         f"{name}::challenger"
         for name in (*ACTIVE_ARTIFACT_CHALLENGER_MODELS, *EXPERIMENTAL_SHADOW_MODELS)
     )
-    return ALPHA_PREDICTION_MODELS + challengers
+    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_CHALLENGER_MODELS) + challengers
 
 
 def _as_float(value: Any) -> float | None:
@@ -242,11 +247,18 @@ def compute_weekly_ic_from_rows(
     expected_artifact_versions: dict[str, str] | None = None,
     expected_artifact_identities: dict[str, dict[str, str]] | None = None,
     row_identity_required: frozenset[str] | set[str] | None = None,
+    serving_models: frozenset[str] | set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Gate track (serving version only) plus a diagnostics-only `ic_by_version` per model.
 
     `row_identity_required` names models whose rows must carry the expected artifact id + checksum even when
     the row attests none (a champion whose version the registry does not bind to the serving artifact alone).
+
+    `serving_models` (the serving pool's roster plus the selected challengers) marks every other tracked name
+    `status=not_serving`: a model the published roster dropped (12/1: XGBoost, PatchTST, iTransformer after the
+    11/24 core4 cutover, DLinear replaced by TimeXer) or a challenger slot with no selected candidate has no
+    serving version, so it is not a missing IC. Its rows still feed `ic_by_version`; the lineage root cause the
+    gate track would have reported stays in `gate_root_cause`.
 
     `ic_by_version` reuses the same deduplicated rows in memory (no extra read) and
     the same label/target/identity/min_dates rules. No gate, promotion or registry
@@ -285,6 +297,16 @@ def compute_weekly_ic_from_rows(
             serving_identity=(expected_artifact_identities or {}).get(name),
             serving_identity_required=name in (row_identity_required or ()),
         )
+    if serving_models is not None:
+        for name, info in out.items():
+            if name in serving_models:
+                continue
+            # No expected version, so the gate track rejected every row; never a computed IC.
+            info["gate_root_cause"] = info.get("root_cause")
+            info["status"] = "not_serving"
+            info["root_cause"] = (
+                "challenger_not_selected" if name.endswith(CHALLENGER_SUFFIX) else "not_in_serving_roster")
+            info.pop("ic", None)
     return out
 
 

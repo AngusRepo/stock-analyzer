@@ -1,4 +1,5 @@
-import { summarizeRollingIc } from './controllerDailyWorkflows'
+import { rollingIcAlert, summarizeRollingIc } from './controllerDailyWorkflows'
+import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { classifySchedulerSummary, SCHEDULER_RUN_SUMMARY_MAX_CHARS } from './schedulerRunLogger'
 
 function assert(condition: unknown, message: string): void {
@@ -98,7 +99,8 @@ for (const [label, perModel] of Object.entries(combined)) {
   const computedCount = label.startsWith('computed') ? 1 : 0
   assert(classifySchedulerSummary(summary) === 'success', `${label} keeps success: ${summary}`)
   assert(summary === `rolling_ic owner=D1Registry run_date=2026-11-25 n_rows=1 computed=${computedCount}/1`
-    + (computedCount ? '' : ' attention=no_model_ic_computed') + ' summary_tokens_redacted', `${label} carries counts only: ${summary}`)
+    + (computedCount ? ' ic_state=ok' : ' attention=no_model_ic_computed ic_state=degraded') + ' summary_tokens_redacted',
+  `${label} carries counts only: ${summary}`)
 }
 const priorStatus = summarizeRollingIc({ per_model_ic: { status: { status: 'insufficient_samples', root_cause: 'x',
   ic_by_version: { blocked: { status: 'computed', ic: 0.1, n_dates: 3, serving_version: false } } } } })
@@ -121,3 +123,58 @@ const empty = summarizeRollingIc({ n_rows_total: 0, per_model_ic: {} })
 assert(classifySchedulerSummary(empty) === 'success' && empty.includes('computed=0/0 attention=no_model_ic_computed'),
   'an empty IC response is flagged in the summary')
 console.log('modelIcRollingSummary tests passed')
+
+// 12/1 prod shape (OPS-IC-ROLLING-NONE): the core4 roster serves v20261109 with 3 labelled dates; the 13 other
+// names are not_serving (dropped from the roster or no selected challenger), so the run is 0/4 maturing, not 0/17.
+const maturingModel = (dates: number) => ({ status: 'insufficient_dates', root_cause: 'date_coverage_low', n_samples: 1911,
+  n_dates: dates, evaluation_contract: { min_dates: 10 } })
+const notServing = (cause: string, extra: Record<string, unknown> = {}) => ({ status: 'not_serving', root_cause: cause,
+  gate_root_cause: 'artifact_version_mismatch', n_samples: 0, ...extra })
+const dec1 = { n_rows_total: 69253, per_model_ic: {
+  LightGBM: maturingModel(3), ExtraTrees: maturingModel(3), TabM: maturingModel(3), GNN: maturingModel(3),
+  XGBoost: notServing('not_in_serving_roster', { ic_by_version: {
+    v20261011204631: { status: 'computed', ic: 0.0703, n_dates: 15, serving_version: false } } }),
+  DLinear: notServing('not_in_serving_roster'), 'LightGBM::challenger': notServing('challenger_not_selected'),
+} }
+const dec1Summary = summarizeRollingIc(dec1, '2026-12-01')
+assert(classifySchedulerSummary(dec1Summary) === 'success', `maturing keeps success: ${dec1Summary}`)
+assert(dec1Summary.includes('computed=0/4 attention=no_model_ic_computed ic_state=maturing not_serving=3 root_causes=date_coverage_low=4 |'),
+  `only serving models count; maturing state and not_serving count are named: ${dec1Summary}`)
+assert(dec1Summary.includes('| uncomputed LightGBM=date_coverage_low(3/10d) ExtraTrees=date_coverage_low(3/10d)'),
+  `date progress is shown for maturing models: ${dec1Summary}`)
+assert(!dec1Summary.includes('XGBoost=') && !dec1Summary.includes('DLinear=') && !dec1Summary.includes('challenger_not_selected'),
+  `not_serving names never count as uncomputed: ${dec1Summary}`)
+assert(dec1Summary.includes('prior_version_ic XGBoost@v20261011204631=0.0703(15d)'), 'diagnostics prior IC stays listed')
+
+const dec1Alert = rollingIcAlert(dec1, '2026-12-01')
+assert(dec1Alert !== null, 'zero serving IC alerts even while maturing (no more silent success)')
+assert(dec1Alert!.signature === 'maturing|ExtraTrees=date_coverage_low,GNN=date_coverage_low,LightGBM=date_coverage_low,TabM=date_coverage_low',
+  `signature names state and causes only: ${dec1Alert!.signature}`)
+assert(dec1Alert!.message.includes('computed=0/4 ic_state=maturing') && dec1Alert!.message.includes('- LightGBM: date_coverage_low(3/10d)'),
+  `alert names each serving model: ${dec1Alert!.message}`)
+assert(rollingIcAlert({ per_model_ic: { ...dec1.per_model_ic, LightGBM: maturingModel(9) } })!.signature === dec1Alert!.signature,
+  'the daily date count does not open a new alert event')
+
+const zh = schedulerSummaryZh('model-ic-rolling', dec1Summary)
+assert(zh !== undefined && zh.includes('serving 模型 0/4 個已計算 IC') && zh.includes('等新版本標籤成熟')
+  && zh.includes('LightGBM 標籤天數不足 3/10 天') && zh.includes('3 個名稱不在 serving roster'), `zh summary renders the current shape: ${zh}`)
+assert(schedulerSummaryZh('model-ic-rolling', 'rolling_ic owner=D1Registry run_date=2026-11-03 n_rows=80483 | none')?.includes('沒有模型達計算門檻'),
+  'the pre-11/26 shape still renders')
+
+// A serving model with a fault cause is degraded and alerts even when another model computed.
+const degraded = { per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 900 },
+  TabM: { status: 'insufficient_samples', root_cause: 'prediction_missing', n_samples: 0 } } }
+const degradedSummary = summarizeRollingIc(degraded, '2026-12-01')
+assert(degradedSummary.includes('computed=1/2 ic_state=degraded') && !degradedSummary.includes('attention='), degradedSummary)
+assert(rollingIcAlert(degraded, '2026-12-01')?.signature === 'degraded|TabM=prediction_missing', 'a broken serving model alerts')
+assert(schedulerSummaryZh('model-ic-rolling', degradedSummary)?.includes('⚠️ 異常（TabM 沒有預測）'), 'zh flags degraded')
+// Partly computed while the rest mature: no alert. Everything computed: no alert, ic_state=ok.
+assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, TabM: maturingModel(4) } }) === null,
+  'a computed serving model plus maturing ones does not page')
+assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, XGBoost: notServing('not_in_serving_roster') } }) === null
+  && summarizeRollingIc({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 3 } } }).includes('computed=1/1 ic_state=ok'),
+  'all serving computed is ok')
+// No serving model at all (every name not_serving, or an empty response) is degraded.
+assert(rollingIcAlert({ per_model_ic: { XGBoost: notServing('not_in_serving_roster') } })?.signature === 'degraded|', 'no serving model is degraded')
+assert(empty.includes('ic_state=degraded'), 'an empty response is degraded')
+console.log('modelIcRollingSummary serving-scope tests passed')

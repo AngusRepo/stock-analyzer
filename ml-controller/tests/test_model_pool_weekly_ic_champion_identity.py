@@ -180,3 +180,33 @@ def test_registry_version_lookup_is_one_index_search_per_champion(monkeypatch):
         plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params))
         assert "idx_model_artifact_registry_identity_v3" in plan and "SCAN" not in plan, plan
     assert model_pool._load_registry_version_rows([]) == {}
+
+
+def _stub_lifecycle(monkeypatch, pool, rows):
+    monkeypatch.setattr(model_pool, "_load_weekly_ic_rows", lambda all_tracked, run_date, lookback_days: rows)
+    monkeypatch.setattr(model_pool, "load_d1_champion_pool", lambda: pool)
+    monkeypatch.setattr(model_pool, "_load_registry_version_rows", lambda pairs: {pair: [_registry()] for pair in pairs})
+    monkeypatch.setattr(model_pool, "list_artifact_registry", lambda limit=100: [])
+    monkeypatch.setattr(model_pool, "list_champion_pointers", lambda model_name=None: [])
+
+
+def test_route_marks_names_outside_the_pool_not_serving(monkeypatch):
+    # The pool holds the published roster only (12/1: core4); retired names and challenger slots without a
+    # selected candidate are not_serving, so they never count as a missing IC.
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, _champion_rows())
+    request = model_pool.ComputeWeeklyICRequest(run_date="2026-11-26", min_samples=20, min_dates=5)
+    per_model = asyncio.run(model_pool.compute_weekly_ic(request))["per_model_ic"]
+
+    assert per_model[MODEL]["status"] == "computed"
+    assert {name for name, info in per_model.items() if info["status"] != "not_serving"} == {MODEL}
+    assert per_model["XGBoost"]["root_cause"] == "not_in_serving_roster"
+    assert per_model["TimeXer"]["root_cause"] == "not_in_serving_roster"
+    assert per_model["GNN::challenger"]["root_cause"] == "challenger_not_selected"
+
+
+def test_route_reports_a_serving_model_it_never_read(monkeypatch):
+    _stub_lifecycle(monkeypatch, {"models": {"NewFamily": {"version": "v1"}}}, [])
+    per_model = asyncio.run(model_pool.compute_weekly_ic(
+        model_pool.ComputeWeeklyICRequest(run_date="2026-11-26")))["per_model_ic"]
+    assert per_model["NewFamily"] == {"status": "not_tracked", "root_cause": "serving_model_not_tracked", "n_samples": 0}

@@ -39,6 +39,10 @@ def test_tracked_model_names_follow_refactored_l3_pool():
     assert "GNN::challenger" in tracked
     assert "XGBoost::challenger" in tracked
     assert "ResidualMLP::challenger" in tracked
+    # Every name a published roster can serve is read (12/1: TimeXer replaced DLinear and was never tracked).
+    from services.alpha_model_roster import SERVABLE_MODELS
+    assert SERVABLE_MODELS <= set(tracked)
+    assert len(set(tracked)) == len(tracked)
 
 
 def test_rank_score_uses_forecast_rank_score_only():
@@ -696,6 +700,36 @@ def test_model_outside_the_serving_pool_reports_version_mismatch():
     assert info["status"] == "insufficient_samples"
     assert info["root_cause"] == "artifact_version_mismatch"
     assert info["evaluation_contract"]["artifact_version"] is None
+
+
+def test_names_outside_the_serving_roster_are_not_serving():
+    # 12/1 prod (OPS-IC-ROLLING-NONE): the published roster is core4, so XGBoost's window rows and the empty
+    # DLinear / challenger slots were reported as artifact_version_mismatch / prediction_missing: 0/17 IC.
+    rows = _two_day_rows("XGBoost", version="vOld") + _two_day_rows("LightGBM")
+    out = compute_weekly_ic_from_rows(
+        rows, min_samples=4, min_dates=2,
+        all_tracked=("LightGBM", "XGBoost", "DLinear", "LightGBM::challenger"),
+        expected_artifact_versions={"LightGBM": "vServed"}, expected_artifact_identities={},
+        serving_models=frozenset({"LightGBM"}),
+    )
+
+    assert out["LightGBM"]["status"] == "computed"
+    xgb = out["XGBoost"]
+    assert (xgb["status"], xgb["root_cause"], xgb["gate_root_cause"]) == (
+        "not_serving", "not_in_serving_roster", "artifact_version_mismatch")
+    assert "ic" not in xgb
+    assert xgb["ic_by_version"]["vOld"]["status"] == "computed"  # diagnostics track unchanged
+    assert (out["DLinear"]["status"], out["DLinear"]["gate_root_cause"]) == ("not_serving", "prediction_missing")
+    assert out["LightGBM::challenger"]["root_cause"] == "challenger_not_selected"
+
+
+def test_serving_model_without_rows_stays_a_fault():
+    out = compute_weekly_ic_from_rows(
+        [], min_samples=4, min_dates=2, all_tracked=("LightGBM",),
+        expected_artifact_versions={"LightGBM": "vServed"}, expected_artifact_identities={},
+        serving_models=frozenset({"LightGBM"}),
+    )
+    assert (out["LightGBM"]["status"], out["LightGBM"]["root_cause"]) == ("insufficient_samples", "prediction_missing")
 
 
 # Dual track (Wei 11/26): the gate track stays serving-version only; ic_by_version is

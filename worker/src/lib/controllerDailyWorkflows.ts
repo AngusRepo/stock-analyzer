@@ -216,15 +216,67 @@ export async function runModelIcRollingRefresh(env: Bindings, runDate?: string, 
     },
     timeoutMs: modelIcFetchTimeoutMs(budget.deadlineAt),
   })
-  return summarizeRollingIc(icData, runDate)
+  const summary = summarizeRollingIc(icData, runDate)
+  const alert = rollingIcAlert(icData, runDate)
+  if (alert) {
+    // Never throws; one alert per state (KV marker `operator-alert:<key>`), a failed send retried by the next run.
+    const { operatorAlertEventKey, sendOperatorAlertOnce } = await import('./operatorAlert')
+    await sendOperatorAlertOnce(env, await operatorAlertEventKey('model-ic-rolling', alert.signature),
+      'model-ic-rolling', alert.message)
+  }
+  return summary
 }
 
 /**
  * The run itself completed, so the status stays success: model-ic-rolling is a required stage and
- * any other terminal status reads as overdue/blocked downstream. No computed model (expected for
- * weeks after each champion promotion, until the new version's labels mature) is carried by the
- * summary only: `attention=no_model_ic_computed`, `computed=0/N` and the per-model root causes.
+ * any other terminal status reads as overdue/blocked downstream. The IC state is carried by the
+ * summary (`computed=C/S`, `ic_state=`, `attention=no_model_ic_computed`, per-model root causes) and,
+ * when no serving model has an IC or a serving model is broken, by an operator alert (rollingIcAlert).
+ *
+ * Only serving models count (S): the controller marks names outside the published roster and
+ * challenger slots without a selected candidate `status=not_serving` (12/1: 13 of the 17 names).
+ * ic_state: ok = every serving model computed; maturing = the rest only wait for labels
+ * (ROLLING_IC_MATURING_CAUSES, expected for ~10 sessions after each promotion); degraded = any
+ * other cause, or no serving model at all.
  */
+export const ROLLING_IC_MATURING_CAUSES: readonly string[] = ['date_coverage_low', 'coverage_low']
+type RollingIcState = { serving: [string, any][]; computed: [string, any][]; notServing: number
+  state: 'ok' | 'maturing' | 'degraded' }
+
+function rollingIcState(icData: any): RollingIcState {
+  const entries = Object.entries(icData?.per_model_ic || {}) as [string, any][]
+  const serving = entries.filter(([, value]) => value?.status !== 'not_serving')
+  const computed = serving.filter(([, value]) => value?.status === 'computed')
+  const pending = serving.filter(([, value]) => value?.status !== 'computed')
+  const state = serving.length === 0 || pending.some(([, value]) => !ROLLING_IC_MATURING_CAUSES.includes(value?.root_cause))
+    ? 'degraded' : pending.length ? 'maturing' : 'ok'
+  return { serving, computed, notServing: entries.length - serving.length, state }
+}
+
+/** `3/10d` for a serving model still short of min_dates, '' otherwise. */
+function dateProgress(value: any): string {
+  const have = value?.n_dates, need = value?.evaluation_contract?.min_dates
+  return Number.isSafeInteger(have) && Number.isSafeInteger(need) ? `(${have}/${need}d)` : ''
+}
+
+/**
+ * The alert when no serving model has an IC or a serving model is degraded; null otherwise. `signature`
+ * (state + each pending model's root cause, never counts that move daily) keys the once-per-event marker.
+ */
+export function rollingIcAlert(icData: any, runDate?: string): { signature: string; message: string } | null {
+  const { serving, computed, state } = rollingIcState(icData)
+  if (computed.length > 0 && state !== 'degraded') return null
+  const pending = serving.filter(([, value]) => value?.status !== 'computed')
+    .map(([name, value]) => [summaryToken(name), summaryToken(value?.root_cause || value?.status || 'unknown'), dateProgress(value)])
+  const signature = `${state}|${pending.map(([name, cause]) => `${name}=${cause}`).sort().join(',')}`
+  const lines = [
+    `滾動 IC ${state === 'maturing' ? '尚未有模型可算（等標籤成熟）' : '異常'}：run_date=${runDate ?? 'latest'} computed=${computed.length}/${serving.length} ic_state=${state}`,
+    serving.length === 0 ? '沒有任何 serving 模型（roster／pool 讀取異常）' : '',
+    ...pending.map(([name, cause, progress]) => `- ${name}: ${cause}${progress}`),
+    'live gate、auto-promotion、OBS-IC 都拿不到 serving 版本的 IC；不影響交易。',
+  ].filter(Boolean)
+  return { signature, message: lines.join('\n') }
+}
 // Per-section caps keep the summary well inside SCHEDULER_RUN_SUMMARY_MAX_CHARS; the full set is in
 // the controller response.
 const PRIOR_VERSION_IC_MAX = 24
@@ -237,14 +289,14 @@ function cappedList(items: string[], max: number, separator: string): string {
 
 export function summarizeRollingIc(icData: any, runDate?: string): string {
   const entries = Object.entries(icData?.per_model_ic || {}) as [string, any][]
-  const computed = entries.filter(([, value]) => value?.status === 'computed')
+  const { serving, computed, notServing, state } = rollingIcState(icData)
   const rootCauses: Record<string, number> = {}
   const uncomputed: string[] = []
-  for (const [name, value] of entries) {
+  for (const [name, value] of serving) {
     if (value?.status === 'computed') continue
     const cause = summaryToken(value?.root_cause || value?.status || 'unknown')
     rootCauses[cause] = (rootCauses[cause] ?? 0) + 1
-    uncomputed.push(`${summaryToken(name)}=${cause}`)
+    uncomputed.push(`${summaryToken(name)}=${cause}${cause === 'date_coverage_low' ? dateProgress(value) : ''}`)
   }
   const causeSummary = cappedList(Object.entries(rootCauses).sort(([a], [b]) => a.localeCompare(b))
     .map(([cause, n]) => `${cause}=${n}`), ROOT_CAUSE_LIST_MAX, ',') || 'none'
@@ -265,7 +317,8 @@ export function summarizeRollingIc(icData: any, runDate?: string): string {
         `${summaryToken(name)}@${summaryToken(version)}=${fixed(track.ic, 4)}(${count(track.n_dates)}d)`)
   }) : []
   const head = `rolling_ic owner=D1Registry run_date=${/^\d{4}-\d{2}-\d{2}$/.test(runDate ?? '') ? runDate : 'latest'}`
-    + ` n_rows=${count(icData?.n_rows_total)} computed=${computed.length}/${entries.length}${attention}`
+    + ` n_rows=${count(icData?.n_rows_total)} computed=${computed.length}/${serving.length}${attention} ic_state=${state}`
+    + (notServing ? ` not_serving=${notServing}` : '')
   const summary = `${head} root_causes=${causeSummary} | ${computedSummary}`
     + (prior.length ? ` | prior_version_ic ${cappedList(prior, PRIOR_VERSION_IC_MAX, ' ')}` : '')
     + (uncomputed.length ? ` | uncomputed ${cappedList(uncomputed, MODEL_LIST_MAX, ' ')}` : '')

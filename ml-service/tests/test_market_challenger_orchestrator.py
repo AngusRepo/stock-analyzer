@@ -20,7 +20,7 @@ import pytest
 
 from app import market_conditioner as mc
 from app.formal_feature_contract import R33_PROFILE, semantic_for_profile
-from tests.test_market_conditioner import DAYS, _raw, extra_block, history_block
+from tests.test_market_conditioner import DAYS, _raw, credit_block, extra_block, history_block
 
 TARGET = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
 SHA = "f" * 40
@@ -202,7 +202,7 @@ def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_fai
     monkeypatch.setattr(publisher, "publish_oof_manifest", publish)
 
     async def blocks(payload):
-        return {"history": history_block(), "capture_extra": extra_block()}
+        return {"history": history_block(), "capture_extra": extra_block(), "us_credit": credit_block()}
     fakes = {"train_wf_hmm_window": champion(clock, "hmm", 0.0),
              "train_wf_tree_window": champion(clock, "tree", 0.05),
              "train_tabm_universal": champion(clock, "train_tabm_universal", 0.05),
@@ -304,7 +304,8 @@ def test_on_the_core4_roster_the_l4_challengers_start_while_gnn_still_runs(monke
 def test_the_tail_cap_cancels_what_is_left_and_the_cohort_publishes(monkeypatch, timexer_roster):
     slow = (f"ExtraTrees_{ORDER[-1].upper()}", 1)
     clock = Clock()
-    published = install(monkeypatch, clock, tree_seconds=lambda key: 30 if key == slow else 0.01, cap=0.3,
+    # cap 0.6: the four arms' TabM folds (0.2 s each, TAIL_GPU_PARALLEL at a time) all fit; only the slow tree is left.
+    published = install(monkeypatch, clock, tree_seconds=lambda key: 30 if key == slow else 0.01, cap=0.6,
                         tree_failures={slow: ["error"]})  # the resend is the call still running at the cap
     run()
     done = champion_end(clock)
@@ -313,8 +314,9 @@ def test_the_tail_cap_cancels_what_is_left_and_the_cohort_publishes(monkeypatch,
         "status": "unsupported", "reason": "market_challenger_budget_exceeded:running:tail_cap", "attempts": 2}
     assert {m["status"] for m in metrics.values()} == {"ready"}
     [cancel] = clock.cancels
-    assert cancel[:3] == ("tree_challenger", slow, True) and abs(cancel[3] - done - 0.3) < SLACK
-    assert abs(published["at"] - done - 0.3) < SLACK and clock.active == 0
+    # 2 x SLACK: twelve slots (mkt18 included) put ~10 ms more event-loop work between the cap and the publish.
+    assert cancel[:3] == ("tree_challenger", slow, True) and abs(cancel[3] - done - 0.6) < 2 * SLACK
+    assert abs(published["at"] - done - 0.6) < 2 * SLACK and clock.active == 0
 
 
 def test_a_hung_cancel_rpc_still_lets_the_cohort_publish(monkeypatch):
@@ -359,8 +361,11 @@ def test_champion_results_are_final_before_the_tail_and_identical_to_the_kill_sw
     assert not any("challenger_metrics" in w for w in published["manifest"]["windows"])
     assert without_challengers(with_challengers) == without_challengers(published["manifest"])
     assert "challenger_promotion_evidence" not in published["manifest"]["aggregate"]
+    # OOF-only arms (mkt18) run and keep their fold metrics, but get no promotion evidence (never servable).
     assert set(with_challengers["aggregate"]["challenger_promotion_evidence"]) == {
-        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
+        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()
+        if slot["payload_config"]["market_conditioner_arm"] not in mc.OOF_ONLY_ARMS}
+    assert {name for w in with_challengers["windows"] for name in w["challenger_metrics"]} >= {"lgbm_mkt18", "tabm_mkt18"}
     assert with_challengers["windows"][2]["GNN_result"] == {"error": "train_gnn_graphsage_universal failed"}
 
 

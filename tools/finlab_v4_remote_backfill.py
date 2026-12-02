@@ -2876,6 +2876,13 @@ def materialize_specs(
                     capture=json.loads((run_dir/"raw/daily_price_full_vintage/training_calendar.json").read_text(encoding="utf8"))
                     write_us_quote_capture(run_dir=run_dir,start=capture["start"],end=capture["end"],
                                            **({'baseline':daily_history} if daily_history is not None else {}))
+                    # Optional HY credit proxy sidecar: never fails the capture (only the mkt18 arm needs it).
+                    try:
+                        from services.training_us_credit_capture import write_us_credit_capture_soft
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[training-us-credit] skipped import {type(exc).__name__}")
+                    else:
+                        write_us_credit_capture_soft(run_dir=run_dir,start=capture["start"],end=capture["end"])
                     if daily_history is not None:
                         from services.daily_history_capture import seal_daily_history
                         seal_daily_history(run_dir,updated_history)

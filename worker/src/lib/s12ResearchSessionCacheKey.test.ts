@@ -11,7 +11,9 @@ test('the OR15 research-session cache key is a registered private native-paper K
   assert.equal(src.includes('or15:research-session:'), false)
   // One row per session and symbol in the sealed state: the minute lives in the value, not the key.
   assert.ok(src.includes('const cacheKey = `paper:or15-research-session:${tradeDate}:${symbol}`\n'))
-  assert.ok(src.includes('JSON.stringify({ minute, bars })') && src.includes('entry?.minute === minute'))
+  assert.ok(src.includes("JSON.stringify({ minute, label: 'start', bars })") && src.includes('entry?.minute === minute'))
+  // Entries written before start labels (no tag) must never be served.
+  assert.ok(src.includes("entry.label === 'start'"))
   const policy = readFileSync(new URL('../../../ml-controller/services/paired_native_runtime.py', import.meta.url), 'utf8')
   const block = policy.slice(policy.indexOf('KV_READ_POLICY = {'), policy.indexOf('}', policy.indexOf('KV_READ_POLICY = {')))
   const prefixes = (owner: string) => [...(block.match(new RegExp(`'${owner}': \\[([^\\]]*)\\]`))?.[1] ?? '').matchAll(/'([^']+)'/g)].map((m) => m[1])

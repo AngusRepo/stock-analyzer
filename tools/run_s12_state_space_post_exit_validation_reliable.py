@@ -134,11 +134,7 @@ async def download_reliably(
                     if hashlib.sha256(body).hexdigest() != expected:
                         raise RuntimeError("checksum_mismatch")
                     document = response.json()
-                    if (
-                        document.get("schema_version") != "s12-research-minute-bars-v2"
-                        or str(document.get("business_date")) != str(manifest.get("business_date"))
-                        or not isinstance(document.get("payload", {}).get("bars"), list)
-                    ):
+                    if not POST.research_artifact_matches(document, manifest):
                         raise RuntimeError("artifact_contract_mismatch")
                     _cache_path(manifest).write_bytes(body)
                     documents[key] = document

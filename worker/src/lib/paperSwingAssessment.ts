@@ -90,22 +90,23 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           if(candidate.reason==='swing_atr_warmup_missing') {
             try {
             // Immutable previous-session bars are cached by date, never re-fetched each minute.
-            const key=`paper:atr5-prior:v2:${previousSession}:${pending.symbol}`
+            // v3: start-labelled bars (v2 held research end labels).
+            const key=`paper:atr5-prior:v3:${previousSession}:${pending.symbol}`
             let history:Awaited<ReturnType<typeof loadOr15ResearchSessionBars>>
             const cached=await env.KV.get(key).catch(()=>null)
             if(cached) history=JSON.parse(cached)
             else {
               history=await loadOr15ResearchSessionBars(env,pending.symbol,previousSession)
             }
-            if(previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,1,1)==null)
+            if(previousAtrTR(history,previousSession,1,1)==null)
               history=await loadAtrTickWarmupBars(env,pending.symbol,previousSession)
-            if(previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,1,1)!=null)
+            if(previousAtrTR(history,previousSession,1,1)!=null)
               await env.KV.put(key,JSON.stringify(history),{expirationTtl:86400}).catch(()=>{
                 console.warn('[ATR] prior-minute cache unavailable; using verified broker bars')
               })
             const prior=await loadMarketPriceHistoryBySymbols(env,[pending.symbol],{beforeDate:today,rowsPerSymbol:1,requireQuerySuccess:true})
             const rawClose=Number(prior.find(r=>r.date===previousSession)?.close)
-            const tr=previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,rawClose,reference)
+            const tr=previousAtrTR(history,previousSession,rawClose,reference)
             candidate=evaluate(tr)
             } catch(error) {
               barError='atr_warmup:'+String(error)

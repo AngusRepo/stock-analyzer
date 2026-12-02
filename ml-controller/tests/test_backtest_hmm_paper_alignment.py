@@ -236,6 +236,30 @@ def test_a_day_without_its_own_hmm_row_has_no_candidates(monkeypatch, kv_positio
     assert state.hmm_regime_contract('2026-08-18', '2026-08-19')['alpha_regime'] == 'bear'
 
 
+def test_a_snapshot_sealed_before_the_hmm_component_replays_pre_era_and_says_so(monkeypatch, kv_position_risk):
+    # Snapshots exported before this change have no market_regime_state: no refusal (weekday Mode B
+    # consumers read the last weekly snapshot), every day screens on the stored level, and the
+    # result names the approximation. A snapshot that has the component carries no such warning.
+    from services import backtest_state
+    def forbidden(*a, **kw): raise AssertionError('live D1 read')
+    for client in (backtest_state.CORE_D1_CLIENT, backtest_state.LEARNING_D1_CLIENT, backtest_state.MARKET_D1_CLIENT):
+        monkeypatch.setattr(client, 'query', forbidden)
+    screens = {}
+    monkeypatch.setattr(engine, 'replay_screener_for_date', lambda **kw: screens.setdefault(kw['date'], kw) and [object()])
+    monkeypatch.setattr(engine, 'simulate_entries_for_date', lambda **kw: [])
+    old = dataset(HMM_ROWS)
+    del old.replay_frames['market_regime_state']
+    metrics = engine.replay_period(dataset=old, start_date=old.start_date, end_date=old.end_date,
+                                   params={'positionRiskDistribution': kv_position_risk}, mode='B')
+    assert [screens[d]['regime_label'] for d in DAYS[:3]] == ['green', 'yellow', 'orange']
+    assert all(kw['regime_surface'] is None for kw in screens.values())
+    assert engine.MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME in metrics.realism_warnings
+    new = dataset(HMM_ROWS)
+    metrics = engine.replay_period(dataset=new, start_date=new.start_date, end_date=new.end_date,
+                                   params={'positionRiskDistribution': kv_position_risk}, mode='B')
+    assert engine.MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME not in metrics.realism_warnings
+
+
 def test_a_range_before_the_hmm_era_is_unchanged(monkeypatch, kv_position_risk):
     screens, entries = run(monkeypatch, kv_position_risk, [])
     assert [screens[d]['regime_label'] for d in DAYS[:3]] == ['green', 'yellow', 'orange']

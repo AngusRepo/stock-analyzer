@@ -30,10 +30,17 @@ def test_frozen_inputs_use_original_prediction_and_never_d1(monkeypatch):
     assert compute_rolling_accuracy_30d(outcomes,'2026-09-09',min_samples=1)==1.
 
 
-@pytest.mark.parametrize('component',['signals','verified_predictions','market_breadth','us_market_signals','market_regime_state'])
+@pytest.mark.parametrize('component',['signals','verified_predictions','market_breadth','us_market_signals'])
 def test_missing_component_stops_instead_of_silent_mode_a(component):
     dataset=data();del dataset.replay_frames[component]
     with pytest.raises(ValueError,match='components_missing'):frozen_mode_b(dataset)
+
+
+def test_a_snapshot_without_the_hmm_component_is_flagged_not_refused():
+    dataset=data();del dataset.replay_frames['market_regime_state']
+    _cache,state,_verified=frozen_mode_b(dataset)
+    assert state.regime_component_missing and not state.in_hmm_era('2026-09-01','2026-09-02')
+    assert frozen_mode_b(data())[1].regime_component_missing is False
 
 
 def test_missing_known_at_and_after_open_labels_cannot_enter_accuracy():

@@ -4291,6 +4291,11 @@ def step_all_positions(
 #   Anyone reading a Sharpe number MUST check these fields before acting on it.
 #   See memory/project_backtest_engine_design_rationale.md section 3.
 
+MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME = (
+    "mode_b_snapshot_without_market_regime_state: screened on the stored market_risk level, "
+    "not the pipeline HMM contract (snapshot sealed before NEW-1030-10)"
+)
+
 # Canonical list of Mode A deviations from paper.ts (used for realism_warnings)
 MODE_A_DEVIATIONS: list[str] = [
     "#1 No news sentiment bonus (pessimistic)",
@@ -5277,6 +5282,10 @@ def replay_period(
 
     metrics.corporate_rounding_assumptions = account.corporate_rounding_assumptions
     metrics.corporate_subscription_assumptions = account.corporate_subscription_assumptions
+    if mode == "B" and getattr(market_state, "regime_component_missing", False):
+        # A snapshot sealed before the HMM component existed: every day screened on the stored
+        # market_risk level (the pre-HMM-era path), not on the pipeline HMM contract.
+        metrics.realism_warnings.append(MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME)
     logger.info(
         f"[BacktestEngine] Done: trades={metrics.total_trades} "
         f"sharpe={metrics.sharpe} max_dd={metrics.max_drawdown:.3f} "

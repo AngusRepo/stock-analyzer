@@ -3,7 +3,10 @@ from dataclasses import fields
 from datetime import datetime, timezone
 import math
 
-COMPONENTS = ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals', 'market_regime_state')
+COMPONENTS = ('signals', 'verified_predictions', 'market_breadth', 'us_market_signals')
+# Sealed only by snapshots exported after the replay began reading the HMM contract (NEW-1030-10).
+# An older snapshot replays every day as before the HMM era and the result says so.
+OPTIONAL_COMPONENTS = ('market_regime_state',)
 
 
 def timestamp(value):
@@ -63,7 +66,9 @@ def frozen_mode_b(dataset):
             raise ValueError('backtest_mode_b_duplicate_market_date:' + attr)
         setattr(state, attr, {r['date']: row_type(**{f.name:r.get(f.name) for f in fields(row_type)}) for r in rows})
     # The HMM regime owner, frozen with the rest; the era starts at the first HMM row visible before an open.
-    state._regime = RegimeHistory(frames['market_regime_state'].to_dicts())
+    regime_frame = frames.get('market_regime_state')
+    state._regime = RegimeHistory(regime_frame.to_dicts() if regime_frame is not None else [])
+    state.regime_component_missing = regime_frame is None
     verified = frames['verified_predictions']
     if not {'generated_at', 'verified_at', 'direction_correct'} <= set(verified.columns):
         raise ValueError('backtest_mode_b_verified_schema_invalid')

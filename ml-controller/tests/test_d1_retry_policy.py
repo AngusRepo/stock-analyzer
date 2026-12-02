@@ -146,3 +146,59 @@ def test_overload_retry_log_carries_the_response_code_without_secrets(monkeypatc
     assert "http=429" in message and '"code":7429' in message
     assert "secret-token" not in message and "Bearer" not in message
     assert len(message.split(" body=", 1)[1]) == 200
+
+
+def _raw_env(monkeypatch, responses, calls, sleeps):
+    def fake_post(*_args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        item = responses[min(len(calls) - 1, len(responses) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(d1_client, "CF_API_TOKEN", "token")
+    monkeypatch.setattr(d1_client, "CF_ACCOUNT_ID", "account")
+    monkeypatch.setattr(d1_client, "httpx", SimpleNamespace(post=fake_post, RequestError=ConnectionError))
+    monkeypatch.setattr(d1_client, "_sleep_before_retry", lambda *_args, **_kwargs: sleeps.append("retry"))
+    monkeypatch.setattr(d1_client.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+
+_RAW_OK = _FakeResponse(200, payload={"success": True, "result": [
+    {"success": True, "results": {"columns": ["ok"], "rows": [[1]]}}]})
+_OVERLOADED = _FakeResponse(429, '{"errors":[{"message":"D1 DB is overloaded"}]}')
+
+
+def test_read_raw_batch_default_keeps_the_retry_budget(monkeypatch):
+    # The gate's registry lookup (and every other caller) passes no max_attempts: unchanged retries and timeout.
+    calls, sleeps = [], []
+    _raw_env(monkeypatch, [_OVERLOADED, _OVERLOADED, _RAW_OK], calls, sleeps)
+    assert d1_client.read_raw_batch([{"sql": "SELECT 1 AS ok"}], database_id="db") == [[{"ok": 1}]]
+    assert calls == [60.0, 60.0, 60.0] and len(sleeps) == 2
+    calls.clear(), sleeps.clear()
+    _raw_env(monkeypatch, [ConnectionError("down")] * 2 + [_RAW_OK], calls, sleeps)
+    assert d1_client.read_raw_batch([{"sql": "SELECT 1 AS ok"}], database_id="db") == [[{"ok": 1}]]
+    assert len(calls) == 3 and sleeps == ["retry", "retry"]
+
+
+def test_read_raw_batch_single_attempt_fails_at_once(monkeypatch):
+    for failure in (_OVERLOADED, ConnectionError("down"),
+                    _FakeResponse(200, payload={"success": False, "errors": ["D1 DB is overloaded"]})):
+        calls, sleeps = [], []
+        _raw_env(monkeypatch, [failure, _RAW_OK], calls, sleeps)
+        with pytest.raises(RuntimeError):
+            d1_client.read_raw_batch([{"sql": "SELECT 1"}], database_id="db", timeout=5.0, max_attempts=1)
+        assert calls == [5.0] and sleeps == [], failure
+    calls, sleeps = [], []
+    _raw_env(monkeypatch, [_OVERLOADED, _RAW_OK], calls, sleeps)
+    assert d1_client.read_raw_batch([{"sql": "SELECT 1 AS ok"}], database_id="db", max_attempts=2) == [[{"ok": 1}]]
+    assert len(calls) == 2
+
+
+def test_read_raw_batch_passes_no_attempt_cap_by_default(monkeypatch):
+    seen = []
+    monkeypatch.setattr(d1_client, "_post_raw", lambda body, **kwargs: seen.append(kwargs) or {
+        "result": [{"success": True, "results": {"columns": ["ok"], "rows": [[1]]}}]})
+    d1_client.read_raw_batch([{"sql": "SELECT 1"}], database_id="db")
+    d1_client.read_raw_batch([{"sql": "SELECT 1"}], database_id="db", timeout=5.0, max_attempts=1)
+    assert seen == [{"timeout": 60.0, "database_id": "db"},
+                    {"timeout": 5.0, "database_id": "db", "max_attempts": 1}]

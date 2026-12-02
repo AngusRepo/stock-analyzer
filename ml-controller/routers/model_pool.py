@@ -245,21 +245,61 @@ class ComputeWeeklyICRequest(BaseModel):
     run_date: str | None = None
 
 
-def _load_registry_version_rows(pairs) -> dict[tuple[str, str], list[dict]]:
+def _load_registry_version_rows(pairs, *, timeout: float | None = None,
+                                max_attempts: int | None = None) -> dict[tuple[str, str], list[dict]]:
     """Every registry row of each (model_name, version), one indexed lookup each
     (idx_model_artifact_registry_identity_v3), not the route's lifecycle snapshot: that read is capped at 500 rows,
-    newest first, so past 500 it can drop a champion's row or a conflicting row of the same version."""
+    newest first, so past 500 it can drop a champion's row or a conflicting row of the same version.
+    `timeout` / `max_attempts` bound a diagnostics-only read; the gate's lookup passes neither (D1 client default)."""
     pairs = sorted(set(pairs))
     if not pairs:
         return {}
     sql = "SELECT model_name, version, artifact_id, checksum FROM model_artifact_registry WHERE model_name = ? AND version = ?"
     statements = [{"sql": sql, "params": [model_name, version]} for model_name, version in pairs]
     database_id = getattr(LEARNING_D1_CLIENT, "database_id", None)
-    chunks = (read_raw_batch(statements, database_id=database_id) if database_id
+    bounded = {} if timeout is None and max_attempts is None else {
+        "timeout": 60.0 if timeout is None else timeout, "max_attempts": max_attempts}
+    chunks = (read_raw_batch(statements, database_id=database_id, **bounded) if database_id
               else [LEARNING_D1_CLIENT.query(item["sql"], item["params"]) for item in statements])
     if len(chunks) != len(statements):
         raise RuntimeError("registry_version_read_incomplete")
     return {pair: list(chunk or []) for pair, chunk in zip(pairs, chunks)}
+
+
+# ic_by_version's registry binding read (diagnostics only). The Worker waits 120 s for the whole route
+# (controllerDailyWorkflows runModelIcRollingRefresh), so this read is bounded: at most
+# _IC_BY_VERSION_REGISTRY_MAX_PAIRS pairs (the rest reported as truncated), in batches of
+# _IC_BY_VERSION_REGISTRY_PAIRS_PER_READ one-row index lookups, one attempt each with a short timeout, and none
+# started once the route has run _IC_BY_VERSION_REGISTRY_START_BY_S. 12/2 prod: 8 pairs (35-day window).
+_IC_BY_VERSION_REGISTRY_PAIRS_PER_READ = 20
+_IC_BY_VERSION_REGISTRY_MAX_PAIRS = 60
+_IC_BY_VERSION_REGISTRY_TIMEOUT_S = 5.0
+_IC_BY_VERSION_REGISTRY_START_BY_S = 60.0
+
+
+def _load_ic_by_version_registry(pairs, started_at: float) -> tuple[dict[tuple[str, str], list[dict]], dict]:
+    """Registry rows of the diagnostics-only pairs, never raising: a failed, late or truncated read leaves the
+    unread pairs out (ic_by_version then reports them registry_not_read) and says so in the status."""
+    pairs = sorted(set(pairs))
+    selected, truncated = pairs[:_IC_BY_VERSION_REGISTRY_MAX_PAIRS], len(pairs) - _IC_BY_VERSION_REGISTRY_MAX_PAIRS
+    status: dict = {"status": "ok", "pairs": len(pairs), "read": 0, "truncated": max(0, truncated)}
+    found: dict[tuple[str, str], list[dict]] = {}
+    for start in range(0, len(selected), _IC_BY_VERSION_REGISTRY_PAIRS_PER_READ):
+        if time.monotonic() - started_at >= _IC_BY_VERSION_REGISTRY_START_BY_S:
+            status.update(status="skipped", reason="route_time_budget")
+            break
+        group = selected[start:start + _IC_BY_VERSION_REGISTRY_PAIRS_PER_READ]
+        try:
+            found.update(_load_registry_version_rows(
+                group, timeout=_IC_BY_VERSION_REGISTRY_TIMEOUT_S, max_attempts=1))
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not fail the gate
+            logger.warning("weekly IC ic_by_version registry read failed pairs=%d: %s", len(group), type(exc).__name__)
+            status.update(status="failed", error=type(exc).__name__)
+            break
+        status["read"] += len(group)
+    if status["status"] == "ok" and status["truncated"]:
+        status["status"] = "truncated"
+    return found, status
 
 
 def _registry_binds_version(rows, artifact_id: str, checksum: str) -> bool:
@@ -276,9 +316,11 @@ def _registry_binds_version(rows, artifact_id: str, checksum: str) -> bool:
 @router.post("/compute_weekly_ic")
 async def compute_weekly_ic(req: ComputeWeeklyICRequest):
     from services.model_ic_tracker import (
-        apply_serving_version_coverage, compute_weekly_ic_from_rows, serving_version_coverage, tracked_model_names)
+        CHALLENGER_SUFFIX, apply_serving_version_coverage, compute_weekly_ic_from_rows, prediction_artifact_lineage,
+        serving_version_coverage, tracked_model_names)
 
     t0 = time.time()
+    budget_t0 = time.monotonic()  # diagnostics time budget; wall-clock jumps must not move it
     all_tracked = tracked_model_names()
     stage_s: dict[str, float] = {}
     rows = await _read_in_threadpool(
@@ -298,6 +340,35 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
                          if isinstance(entry, dict) and str(entry.get("version") or "").strip()]
     version_rows = await _read_in_threadpool(lambda: _load_registry_version_rows(champion_versions))
     stage_s["lifecycle_read"] = round(time.time() - stage_started, 1)
+
+    # Diagnostics only (ic_by_version): the registry binding of every other (model, version) the window's rows
+    # carry, from the rows already in memory; a challenger's registry rows are its base model's. Its own bounded
+    # read, after the gate's lookup: if it fails, runs late or is truncated, only ic_by_version falls back to the
+    # pre-registry rule for the unread versions (identity_binding=registry_not_read); the gate track is unchanged.
+    observed_versions: dict[str, set[str]] = {}
+    for row in rows:
+        name = str(row.get("model_name") or "")
+        version = prediction_artifact_lineage(row)[0]
+        if name in all_tracked and version:
+            observed_versions.setdefault(name, set()).add(version)
+
+    def registry_model(tracked_name: str) -> str:
+        return tracked_name.removesuffix(CHALLENGER_SUFFIX)
+
+    diagnostic_pairs = sorted({(registry_model(name), version) for name, versions in observed_versions.items()
+                               for version in versions} - set(version_rows))
+    registry_by_pair = dict(version_rows)
+    ic_by_version_registry: dict = {"status": "ok", "pairs": 0, "read": 0, "truncated": 0}
+    if diagnostic_pairs:
+        stage_started = time.time()
+        diagnostic_rows, ic_by_version_registry = await _read_in_threadpool(
+            lambda: _load_ic_by_version_registry(diagnostic_pairs, budget_t0))
+        registry_by_pair.update(diagnostic_rows)
+        stage_s["ic_by_version_registry_read"] = round(time.time() - stage_started, 1)
+    version_identities = {
+        name: {version: registry_by_pair[(registry_model(name), version)] for version in versions
+               if (registry_model(name), version) in registry_by_pair}
+        for name, versions in observed_versions.items()}
     expected_artifact_versions: dict[str, str] = {}
     expected_artifact_identities: dict[str, dict[str, str]] = {}
     champion_identity_binding: dict[str, str] = {}
@@ -368,6 +439,7 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         expected_artifact_identities=expected_artifact_identities,
         row_identity_required=frozenset(row_identity_required),
         serving_models=serving_models,
+        version_identities=version_identities,
     )
     for name in untracked_serving:
         per_model_ic[name] = {"status": "not_tracked", "root_cause": "serving_model_not_tracked", "n_samples": 0}
@@ -409,6 +481,7 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         "min_dates": req.min_dates,
         "n_rows_total": len(rows),
         "per_model_ic": per_model_ic,
+        "ic_by_version_registry": ic_by_version_registry,
         # 12/1: weekly IC only computes IC; it no longer writes the registry live gate (R33 weights the
         # seven models equally, IC opens or closes none). The Worker post-verify check
         # (postVerifyControllerEvidence.ts) still requires this field; an empty update set passes it.

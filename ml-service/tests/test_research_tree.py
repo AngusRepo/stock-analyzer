@@ -24,6 +24,48 @@ def test_tree_arms_are_the_three_data_arms_on_the_cpu_function():
     assert {research_arms.RESEARCH_ARMS[a].base_model for a in TREE_ARMS} <= set(research_tree.TREE_BASES)
 
 
+def _inline_request_fields_before_extraction(payload):
+    """train_wf_tree_window's request fields as written inline up to 8fb2fd71 (frozen copy)."""
+    from app.formal_feature_contract import payload_semantic
+    gcs_prefix = str(payload.get("prep_gcs_prefix") or "universal").strip().rstrip("/")
+    feature_pool_path = payload.get("feature_pool_path") or f"{gcs_prefix}/feature_pool.json"
+    return dict(
+        feature_semantic_version=payload_semantic(payload), batch_count=payload.get("batch_count", 5),
+        models_filter=payload.get("tree_models") or ["XGBoost", "ExtraTrees", "LightGBM"],
+        skip_feature_pool=payload.get("skip_feature_pool", False),
+        feature_release_mode=payload.get("feature_release_mode"), train_start=payload["train_start"],
+        train_end=payload["train_end"], test_start=payload["test_start"], test_end=payload["test_end"],
+        gcs_prefix=gcs_prefix, window_id=payload["window_id"], skip_weekly_backup=True,
+        feature_pool_path=feature_pool_path, generation_mode=str(payload.get("generation_mode") or "native"),
+        cohort_id=payload.get("cohort_id"), fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
+        output_model_version=payload.get("output_model_version"),
+        fold_model_cpcv=str(payload.get("fold_model_cpcv") or "nested_cpcv"))
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"tree_models": ["LightGBM"]}, {"feature_pool_path": "walk_forward/oof_cohorts/c/w3/feature_pool.json"},
+    {"fold_model_cpcv": "outer_test_date_panel"}, {"prep_gcs_prefix": " universal/x/ ", "generation_mode": None},
+    {"fold_id": None, "batch_count": 23, "skip_feature_pool": True, "feature_release_mode": "approved_full131_v1"}])
+def test_formal_request_fields_unchanged(extra):
+    payload = {"window_id": 3, "train_start": "a", "train_end": "b", "test_start": "c", "test_end": "d",
+               "cohort_id": "c", "fold_id": "w3", "output_model_version": "c-w3", "generation_mode": "purged_oof",
+               **extra}
+    payload = {k: v for k, v in payload.items() if v is not None}
+    assert wf_tree_request_fields(payload) == _inline_request_fields_before_extraction(payload)
+
+
+def test_formal_tree_payload_unchanged():
+    fold = {"cohort_id": "c", "window_id": 3, "x": 1}
+    for models, outer in ((["LightGBM", "ExtraTrees", "XGBoost", "TabM"], False), ({"LightGBM", "GNN"}, True)):
+        expected = {**fold, "feature_pool_path": "walk_forward/oof_cohorts/c/w3/feature_pool.json"}
+        subset = [m for m in ("XGBoost", "ExtraTrees", "LightGBM") if m in set(models)]
+        if len(subset) != 3:
+            expected["tree_models"] = subset
+        if outer:
+            expected["fold_model_cpcv"] = "outer_test_date_panel"
+        assert wf_tree_fold_payload(fold, models=models, outer_test_evidence=outer) == expected
+
+
 # ── formal fold payload == research payload + arm settings ─────────────────────────────────────
 def _orchestrate(monkeypatch):
     import modal_app

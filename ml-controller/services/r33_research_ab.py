@@ -65,15 +65,19 @@ def arm_rows(bucket, cohort_id: str, alias: str, folds) -> tuple[list[dict], dic
         if receipt.get("artifact_checksum") and hashlib.sha256(raw).hexdigest() != receipt["artifact_checksum"]:
             status[fold] = {"status": "refused", "error": "artifact_checksum_mismatch"}
             continue
-        data = np.load(io.BytesIO(raw), allow_pickle=True)
-        meta = json.loads(str(data["metadata"].item())) if "metadata" in data.files else {}
+        try:
+            data = np.load(io.BytesIO(raw), allow_pickle=True)
+            meta = json.loads(str(data["metadata"].item())) if "metadata" in data.files else {}
+            dates = [str(d)[:10] for d in np.asarray(data["dates"]).reshape(-1)]
+            symbols = [str(s) for s in np.asarray(data["symbols"]).reshape(-1)]
+            scores = np.asarray(data["raw_scores"], dtype=float).reshape(-1)
+            targets = np.asarray(data["targets"], dtype=float).reshape(-1)
+        except Exception as exc:  # noqa: BLE001 - an unreadable OOF object fails that fold, not the report
+            status[fold] = {"status": "failed", "error": f"oof_artifact_unreadable:{type(exc).__name__}"}
+            continue
         if meta.get("fold_id") not in (None, fold):
             status[fold] = {"status": "refused", "error": "artifact_fold_mismatch"}
             continue
-        dates = [str(d)[:10] for d in np.asarray(data["dates"]).reshape(-1)]
-        symbols = [str(s) for s in np.asarray(data["symbols"]).reshape(-1)]
-        scores = np.asarray(data["raw_scores"], dtype=float).reshape(-1)
-        targets = np.asarray(data["targets"], dtype=float).reshape(-1)
         if not len(dates) == len(symbols) == len(scores) == len(targets):
             status[fold] = {"status": "refused", "error": "artifact_shape_invalid"}
             continue

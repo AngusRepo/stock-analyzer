@@ -235,11 +235,13 @@ def test_orchestrator_isolates_market_challengers_from_the_release_folds():
 
 
 # Champion path: Modal wrappers byte-identical to 03727129 (train_wf_tree_window: plus the R33 memory=16384;
+# re-pinned 2026-12-02 when its request fields moved to app.wf_tree_fold.wf_tree_request_fields for the C28-11
+# research tree arms, same fields and defaults: pinned by test_research_tree.test_formal_request_fields_unchanged;
 # train_tabm_universal: re-pinned 2026-11-18 on e69159a9 plus container_elapsed_s bookkeeping, timing only;
 # its champion OOF through the wrapper is pinned by test_full_fit_lifecycle_parallel) and training results
 # identical with challengers off.
 CHAMPION_WRAPPER_SHA256 = {
-    "train_wf_tree_window": "a26499f9d182602537ef151efa4cffa122a657ad6693f0fac50dc03278d69ef6",
+    "train_wf_tree_window": "1c6ba69d19543fca9c79bb92b63bd902a76ff76ead8de31b0f681e00b95ecf91",
     "train_tabm_universal": "ab36c585e01ed1413491998a47fbacbd1b9e6101e06465456b7802a1ce994d54",
 }
 

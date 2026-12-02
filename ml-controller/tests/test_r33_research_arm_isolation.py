@@ -198,10 +198,10 @@ def test_controller_report_refuses_an_artifact_outside_the_research_prefix():
     assert arm["ready_folds"] == 3 and arm["status"] == "failed" and arm["failed_folds"] == ["w1"]
 
 
-@pytest.mark.parametrize("gap", ["oof_object", "receipt"])
+@pytest.mark.parametrize("gap", ["oof_object", "receipt", "corrupt"])
 def test_controller_report_fails_an_arm_whose_research_oof_is_missing(gap):
-    """A fold without its research_ab OOF (object gone behind a ready receipt, or no receipt at all)
-    fails the arm and the report; it is never scored as a complete arm."""
+    """A fold without a readable research_ab OOF (object gone behind a ready receipt, no receipt at all, or
+    bytes that are no npz) fails the arm and the report; it is never scored as a complete arm."""
     from services import r33_research_ab as rab
     oof, _, pool = _cohort()
     manifest = {"cohort_id": "c1", "windows": [{"window_id": i} for i in range(4)]}
@@ -209,13 +209,18 @@ def test_controller_report_fails_an_arm_whose_research_oof_is_missing(gap):
     prefix = rab.cohort_prefix("c1")
     if gap == "oof_object":
         del store[f"{prefix}/oof/c1/w2/tabm_scalemad.npz"]
-    else:
+    elif gap == "receipt":
         del store[f"{prefix}/receipts/tabm_scalemad/w2.json"]
+    else:
+        store[f"{prefix}/oof/c1/w2/tabm_scalemad.npz"] = b"not an npz"
+        receipt = json.loads(store[f"{prefix}/receipts/tabm_scalemad/w2.json"])
+        receipt["artifact_checksum"] = hashlib.sha256(b"not an npz").hexdigest()
+        store[f"{prefix}/receipts/tabm_scalemad/w2.json"] = json.dumps(receipt).encode()
     report = rab.build_report(manifest=manifest, bucket=ExistsBucket(store), family_oof=oof, pool_by_date=pool,
                               round_trip_cost=0.00585)
     arm = report["arms"]["TabM_SCALEMAD"]
     assert arm["status"] == "failed" and arm["failed_folds"] == ["w2"] and arm["ready_folds"] == 3
-    assert arm["folds"]["w2"]["status"] == ("failed" if gap == "oof_object" else "missing")
+    assert arm["folds"]["w2"]["status"] == ("missing" if gap == "receipt" else "failed")
     assert report["status"] == "failed" and report["failed_arms"] == ["TabM_SCALEMAD"]
 
 

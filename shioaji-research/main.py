@@ -274,7 +274,9 @@ def _normalize_datetime(value: object) -> datetime | None:
             magnitude = abs(raw)
             divisor = 1_000_000_000 if magnitude >= 1e17 else 1_000_000 if magnitude >= 1e14 else 1_000 if magnitude >= 1e11 else 1
             try:
-                parsed = datetime.fromtimestamp(raw / divisor, timezone.utc)
+                # Taiwan kbar/tick ts is Taipei wall-clock time encoded as a UTC epoch (kbars: bar end).
+                # Never guess from the session window: the 13:30 closing-auction bar sits outside it.
+                return datetime.fromtimestamp(raw / divisor, timezone.utc).replace(tzinfo=TW_TZ)
             except (OverflowError, OSError, ValueError):
                 return None
         else:
@@ -287,10 +289,12 @@ def _normalize_datetime(value: object) -> datetime | None:
                 return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=TW_TZ)
+    # Only an aware datetime (pandas/SDK object) can still carry the wall-clock-as-UTC skew.
     tw_value = parsed.astimezone(TW_TZ)
     raw_minute = parsed.hour * 60 + parsed.minute
     tw_minute = tw_value.hour * 60 + tw_value.minute
-    in_raw_session = 9 * 60 <= raw_minute < 13 * 60 + 30
+    # Inclusive of 13:30: the closing-auction bar ends at 13:30, and nothing trades at 21:30 Taipei.
+    in_raw_session = 9 * 60 <= raw_minute <= 13 * 60 + 30
     in_tw_session = 9 * 60 <= tw_minute < 13 * 60 + 30
     if in_raw_session and not in_tw_session:
         return parsed.replace(tzinfo=None).replace(tzinfo=TW_TZ)

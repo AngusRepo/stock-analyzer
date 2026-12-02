@@ -528,3 +528,58 @@ def test_a_working_first_call_resets_the_backoff(monkeypatch: pytest.MonkeyPatch
     research.get_kbars("2441", "2026-07-07", "2026-07-14")
     assert research._reconnect_failures == 0
     assert research._effective_reconnect_cooldown() == 30
+
+
+def _naive_tw_epoch_ns(text: str) -> int:
+    """SDK Taiwan kbar/tick ts: Taipei wall-clock time encoded as if it were UTC."""
+    return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+
+
+# 14:30 is outside the regular session: a numeric ts is never re-guessed from a session window.
+@pytest.mark.parametrize("wall_clock", [
+    "2026-10-30T09:01:00", "2026-10-30T13:25:00", "2026-10-30T13:30:00", "2026-10-30T14:30:00",
+])
+def test_numeric_sdk_ts_is_taipei_wall_clock_including_the_closing_auction(wall_clock: str) -> None:
+    raw = _naive_tw_epoch_ns(wall_clock)
+    for value in (raw, raw // 1_000_000, str(raw)):
+        assert research._normalize_datetime(value).isoformat() == wall_clock + "+08:00"
+
+
+def test_kbars_keep_the_1330_closing_auction_bar(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Api(FakeApi):
+        @staticmethod
+        def kbars(contract, start: str, end: str):
+            stamps = ["2026-07-14T09:01:00", "2026-07-14T13:25:00", "2026-07-14T13:30:00"]
+            return {
+                "ts": [_naive_tw_epoch_ns(text) for text in stamps],
+                "Open": [143, 144, 145], "High": [145, 145, 146], "Low": [142, 143, 144],
+                "Close": [144.5, 144, 145.5], "Volume": [1000, 10, 900],
+            }
+
+    monkeypatch.setattr(research, "api", Api())
+    monkeypatch.setattr(research, "connected", True)
+    rows = research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert [row["ts"] for row in rows] == [
+        "2026-07-14T09:01:00+08:00", "2026-07-14T13:25:00+08:00", "2026-07-14T13:30:00+08:00",
+    ]
+    assert rows[-1]["close"] == 145.5
+
+
+def test_warmup_reads_numeric_tick_ts_as_taipei_wall_clock():
+    rows = research.warmup_bars_from_ticks({
+        "ts": [_naive_tw_epoch_ns(t) for t in ("2026-10-06T13:12:00", "2026-10-06T13:21:30")],
+        "close": [121, 123], "volume": [2, 3],
+    }, "2026-10-06")
+    assert [row["ts"] for row in rows][0] == "2026-10-06T13:20:00+08:00"
+    assert rows[2]["close"] == 123 and rows[1]["close"] == 121
+
+
+@pytest.mark.parametrize("value,expected", [
+    (datetime(2026, 10, 30, 13, 30, tzinfo=timezone.utc), "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00Z", "2026-10-30T13:30:00+08:00"),
+    (datetime(2026, 10, 30, 5, 30, tzinfo=timezone.utc), "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00+08:00", "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00", "2026-10-30T13:30:00+08:00"),
+])
+def test_aware_and_text_inputs_keep_the_closing_auction_at_1330(value, expected: str) -> None:
+    assert research._normalize_datetime(value).isoformat() == expected

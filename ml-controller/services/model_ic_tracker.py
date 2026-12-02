@@ -645,6 +645,63 @@ def _compute_ic(
     return out
 
 
+# Gate root causes that, for a serving version whose rows exist but carry no known label yet, only mean the
+# labels have not matured: every labelled row in the window is a previous version (artifact_version_mismatch),
+# no labelled row exists at all (prediction_missing), or the labelled rows are not verified yet.
+_AWAITING_LABEL_GATE_CAUSES = frozenset({"artifact_version_mismatch", "prediction_missing", "verification_missing"})
+AWAITING_LABELS_CAUSE = "awaiting_labels_for_serving_version"
+
+
+def serving_version_coverage(rows: list[dict[str, Any]], name: str, version: str) -> dict[str, Any]:
+    """What the labelled rows (the weekly IC read: verification_label_known_date <= anchor) show for one serving
+    model: the serving version's labelled prediction dates and the latest label lag sample (prediction_date ->
+    verification_label_known_date of the model's newest labelled row, any version). Labels mature in date order,
+    so with any labelled serving date the earliest one is the version's first prediction date in the window."""
+    labelled: set[str] = set()
+    newest: dict[str, Any] | None = None
+    for row in rows:
+        if str(row.get("model_name") or "") != name:
+            continue
+        day = _prediction_date(row)
+        if prediction_artifact_lineage(row)[0] == version:
+            labelled.add(day)
+        if newest is None or day > _prediction_date(newest):
+            newest = row
+    sample = None
+    if newest is not None and str(newest.get("verification_label_known_date") or "").strip():
+        sample = {"prediction_date": _prediction_date(newest),
+                  "known_date": str(newest.get("verification_label_known_date"))[:10]}
+    return {
+        "version": version,
+        "labelled_dates": len(labelled),
+        "first_prediction_date": min(labelled) if labelled else None,
+        "latest_labelled_prediction_date": _prediction_date(newest) if newest is not None else None,
+        "label_lag_sample": sample,
+    }
+
+
+def apply_serving_version_coverage(
+    per_model_ic: dict[str, dict[str, Any]], coverage: dict[str, dict[str, Any]],
+) -> None:
+    """Attach `serving_version_coverage` and tell a promotion's label gap from a version that never served.
+
+    `coverage[name]["unlabelled_dates"]` (sorted prediction dates of serving-version rows with no known label yet,
+    read only for a model with no labelled serving date) turns a lineage / missing root cause into
+    AWAITING_LABELS_CAUSE; with no serving-version row at all the gate cause stays (a real version mismatch)."""
+    for name, facts in coverage.items():
+        info = per_model_ic.get(name)
+        if not isinstance(info, dict):
+            continue
+        unlabelled = list(facts.get("unlabelled_dates") or [])
+        if facts.get("first_prediction_date") is None and unlabelled:
+            facts["first_prediction_date"] = unlabelled[0]
+        info["serving_version_coverage"] = facts
+        if (info.get("status") != "computed" and not facts.get("labelled_dates") and unlabelled
+                and info.get("root_cause") in _AWAITING_LABEL_GATE_CAUSES):
+            info["gate_root_cause"] = info.get("root_cause")
+            info["root_cause"] = AWAITING_LABELS_CAUSE
+
+
 def apply_weekly_ic_to_pool(
     pool: dict[str, Any],
     per_model_ic: dict[str, dict[str, Any]],

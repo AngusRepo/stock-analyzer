@@ -1,4 +1,4 @@
-import { rollingIcAlert, summarizeRollingIc } from './controllerDailyWorkflows'
+import { rollingIcAlert, rollingIcMaturity, summarizeRollingIc } from './controllerDailyWorkflows'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { classifySchedulerSummary, SCHEDULER_RUN_SUMMARY_MAX_CHARS } from './schedulerRunLogger'
 
@@ -124,42 +124,79 @@ assert(classifySchedulerSummary(empty) === 'success' && empty.includes('computed
   'an empty IC response is flagged in the summary')
 console.log('modelIcRollingSummary tests passed')
 
-// 12/1 prod shape (OPS-IC-ROLLING-NONE): the core4 roster serves v20261109 with 3 labelled dates; the 13 other
-// names are not_serving (dropped from the roster or no selected challenger), so the run is 0/4 maturing, not 0/17.
+// 12/1 prod shape (OPS-IC-ROLLING-NONE): the core4 roster serves v20261109 with 3 labelled dates; every other
+// tracked name is not_serving (dropped from the roster or no selected challenger), so the run is 0/4, not 0/17.
+// The maturing wait is bounded (rollingIcMaturity): first serving prediction date 11/20 -> 12/01 is 7 sessions,
+// limit min_dates 10 + measured label lag 5.
+const coverage = { version: 'v20261109102955', labelled_dates: 3, first_prediction_date: '2026-11-20',
+  label_lag_sample: { prediction_date: '2026-11-24', known_date: '2026-12-01' } }
 const maturingModel = (dates: number) => ({ status: 'insufficient_dates', root_cause: 'date_coverage_low', n_samples: 1911,
-  n_dates: dates, evaluation_contract: { min_dates: 10 } })
+  n_dates: dates, evaluation_contract: { min_dates: 10 }, serving_version_coverage: coverage })
 const notServing = (cause: string, extra: Record<string, unknown> = {}) => ({ status: 'not_serving', root_cause: cause,
   gate_root_cause: 'artifact_version_mismatch', n_samples: 0, ...extra })
-const dec1 = { n_rows_total: 69253, per_model_ic: {
+const dec1 = { n_rows_total: 69253, min_dates: 10, per_model_ic: {
   LightGBM: maturingModel(3), ExtraTrees: maturingModel(3), TabM: maturingModel(3), GNN: maturingModel(3),
   XGBoost: notServing('not_in_serving_roster', { ic_by_version: {
     v20261011204631: { status: 'computed', ic: 0.0703, n_dates: 15, serving_version: false } } }),
   DLinear: notServing('not_in_serving_roster'), 'LightGBM::challenger': notServing('challenger_not_selected'),
 } }
-const dec1Summary = summarizeRollingIc(dec1, '2026-12-01')
+const inBound = Object.fromEntries(['LightGBM', 'ExtraTrees', 'TabM', 'GNN'].map((name) => [name, { elapsed: 7, limit: 15 }]))
+const dec1Summary = summarizeRollingIc(dec1, '2026-12-01', inBound)
 assert(classifySchedulerSummary(dec1Summary) === 'success', `maturing keeps success: ${dec1Summary}`)
 assert(dec1Summary.includes('computed=0/4 attention=no_model_ic_computed ic_state=maturing not_serving=3 root_causes=date_coverage_low=4 |'),
   `only serving models count; maturing state and not_serving count are named: ${dec1Summary}`)
-assert(dec1Summary.includes('| uncomputed LightGBM=date_coverage_low(3/10d) ExtraTrees=date_coverage_low(3/10d)'),
-  `date progress is shown for maturing models: ${dec1Summary}`)
+assert(dec1Summary.includes('| uncomputed LightGBM=date_coverage_low(3/10d,7/15s) ExtraTrees=date_coverage_low(3/10d,7/15s)'),
+  `date and session progress are shown for maturing models: ${dec1Summary}`)
 assert(!dec1Summary.includes('XGBoost=') && !dec1Summary.includes('DLinear=') && !dec1Summary.includes('challenger_not_selected'),
   `not_serving names never count as uncomputed: ${dec1Summary}`)
 assert(dec1Summary.includes('prior_version_ic XGBoost@v20261011204631=0.0703(15d)'), 'diagnostics prior IC stays listed')
 
-const dec1Alert = rollingIcAlert(dec1, '2026-12-01')
+const dec1Alert = rollingIcAlert(dec1, '2026-12-01', inBound)
 assert(dec1Alert !== null, 'zero serving IC alerts even while maturing (no more silent success)')
 assert(dec1Alert!.signature === 'maturing|ExtraTrees=date_coverage_low,GNN=date_coverage_low,LightGBM=date_coverage_low,TabM=date_coverage_low',
   `signature names state and causes only: ${dec1Alert!.signature}`)
-assert(dec1Alert!.message.includes('computed=0/4 ic_state=maturing') && dec1Alert!.message.includes('- LightGBM: date_coverage_low(3/10d)'),
+assert(dec1Alert!.message.includes('computed=0/4 ic_state=maturing') && dec1Alert!.message.includes('- LightGBM: date_coverage_low(3/10d,7/15s)'),
   `alert names each serving model: ${dec1Alert!.message}`)
-assert(rollingIcAlert({ per_model_ic: { ...dec1.per_model_ic, LightGBM: maturingModel(9) } })!.signature === dec1Alert!.signature,
-  'the daily date count does not open a new alert event')
+const laterBound = Object.fromEntries(Object.keys(inBound).map((name) => [name, { elapsed: 13, limit: 15 }]))
+assert(rollingIcAlert({ ...dec1, per_model_ic: { ...dec1.per_model_ic, LightGBM: maturingModel(9) } }, '2026-12-09', laterBound)!.signature
+  === dec1Alert!.signature, 'the daily date and session counts do not open a new alert event')
 
 const zh = schedulerSummaryZh('model-ic-rolling', dec1Summary)
 assert(zh !== undefined && zh.includes('serving 模型 0/4 個已計算 IC') && zh.includes('等新版本標籤成熟')
-  && zh.includes('LightGBM 標籤天數不足 3/10 天') && zh.includes('3 個名稱不在 serving roster'), `zh summary renders the current shape: ${zh}`)
+  && zh.includes('LightGBM 標籤天數不足 標籤 3/10 天 已過 7/15 個交易日') && zh.includes('3 個名稱不在 serving roster'),
+  `zh summary renders the current shape: ${zh}`)
 assert(schedulerSummaryZh('model-ic-rolling', 'rolling_ic owner=D1Registry run_date=2026-11-03 n_rows=80483 | none')?.includes('沒有模型達計算門檻'),
   'the pre-11/26 shape still renders')
+
+// Past its bound (elapsed > min_dates + lag) a maturing wait is degraded and a new alert event.
+const overdueBound = { ...inBound, TabM: { elapsed: 16, limit: 15 } }
+const overdueSummary = summarizeRollingIc(dec1, '2026-12-11', overdueBound)
+assert(overdueSummary.includes('ic_state=degraded') && overdueSummary.includes('TabM=date_coverage_low_overdue(3/10d,16/15s)'),
+  `an overdue wait is degraded: ${overdueSummary}`)
+assert(rollingIcAlert(dec1, '2026-12-11', overdueBound)!.signature.startsWith('degraded|')
+  && rollingIcAlert(dec1, '2026-12-11', overdueBound)!.signature.includes('TabM=date_coverage_low_overdue'), 'overdue opens a new event')
+assert(schedulerSummaryZh('model-ic-rolling', overdueSummary)?.includes('TabM 標籤天數不足 標籤 3/10 天 已過 16/15 個交易日，已逾期'),
+  'zh names the overdue wait')
+// Without the facts to bound it (old controller, no label lag sample), a wait is never silently maturing.
+const unbounded = summarizeRollingIc(dec1, '2026-12-01', {})
+assert(unbounded.includes('ic_state=degraded') && unbounded.includes('LightGBM=date_coverage_low_unbounded(3/10d)'), unbounded)
+
+// Right after a promotion: the serving version has rows but no known label yet (controller cause), maturing.
+const awaiting = { per_model_ic: { LightGBM: { status: 'insufficient_samples', root_cause: 'awaiting_labels_for_serving_version',
+  gate_root_cause: 'artifact_version_mismatch', n_samples: 0, n_dates: 0, evaluation_contract: { min_dates: 10 },
+  serving_version_coverage: { ...coverage, labelled_dates: 0 } } } }
+const awaitingSummary = summarizeRollingIc(awaiting, '2026-11-24', { LightGBM: { elapsed: 2, limit: 15 } })
+assert(awaitingSummary.includes('computed=0/1 attention=no_model_ic_computed ic_state=maturing')
+  && awaitingSummary.includes('LightGBM=awaiting_labels_for_serving_version(0/10d,2/15s)'), awaitingSummary)
+assert(rollingIcAlert(awaiting, '2026-11-24', { LightGBM: { elapsed: 2, limit: 15 } })?.signature
+  === 'maturing|LightGBM=awaiting_labels_for_serving_version', 'one maturing alert after a promotion')
+assert(schedulerSummaryZh('model-ic-rolling', awaitingSummary)?.includes('LightGBM 新版本標籤未到'), 'zh names the label gap')
+
+// coverage_low (< min_samples with ~600 names a day) is a fault, never maturing.
+const coverageLow = { per_model_ic: { LightGBM: { status: 'insufficient_samples', root_cause: 'coverage_low', n_samples: 12,
+  serving_version_coverage: coverage, evaluation_contract: { min_dates: 10 } } } }
+assert(summarizeRollingIc(coverageLow, '2026-12-01', { LightGBM: { elapsed: 1, limit: 15 } }).includes('ic_state=degraded'),
+  'coverage_low is degraded')
 
 // A serving model with a fault cause is degraded and alerts even when another model computed.
 const degraded = { per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 900 },
@@ -168,13 +205,33 @@ const degradedSummary = summarizeRollingIc(degraded, '2026-12-01')
 assert(degradedSummary.includes('computed=1/2 ic_state=degraded') && !degradedSummary.includes('attention='), degradedSummary)
 assert(rollingIcAlert(degraded, '2026-12-01')?.signature === 'degraded|TabM=prediction_missing', 'a broken serving model alerts')
 assert(schedulerSummaryZh('model-ic-rolling', degradedSummary)?.includes('⚠️ 異常（TabM 沒有預測）'), 'zh flags degraded')
-// Partly computed while the rest mature: no alert. Everything computed: no alert, ic_state=ok.
-assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, TabM: maturingModel(4) } }) === null,
-  'a computed serving model plus maturing ones does not page')
+// Partly computed while the rest mature inside their bound: no alert. Everything computed: no alert, ic_state=ok.
+assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, TabM: maturingModel(4) } }, '2026-12-01',
+  { TabM: { elapsed: 8, limit: 15 } }) === null, 'a computed serving model plus maturing ones does not page')
+assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, TabM: maturingModel(4) } }, '2026-12-01',
+  { TabM: { elapsed: 16, limit: 15 } })?.signature === 'degraded|TabM=date_coverage_low_overdue', 'computed plus overdue pages')
 assert(rollingIcAlert({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05 }, XGBoost: notServing('not_in_serving_roster') } }) === null
   && summarizeRollingIc({ per_model_ic: { LightGBM: { status: 'computed', ic: 0.05, n_samples: 3 } } }).includes('computed=1/1 ic_state=ok'),
   'all serving computed is ok')
 // No serving model at all (every name not_serving, or an empty response) is degraded.
 assert(rollingIcAlert({ per_model_ic: { XGBoost: notServing('not_in_serving_roster') } })?.signature === 'degraded|', 'no serving model is degraded')
 assert(empty.includes('ic_state=degraded'), 'an empty response is degraded')
-console.log('modelIcRollingSummary serving-scope tests passed')
+
+// rollingIcMaturity counts trading sessions with the holiday calendar (isTwHoliday), never a fixed day count.
+const holidays = new Set(['2026-11-26'])
+// No put: the TWSE schedule loader stays offline and only holiday:<date> keys count.
+const kv = { get: async (key: string) => holidays.has(key.replace('holiday:', '')) ? 'test-holiday' : null } as unknown as KVNamespace
+void (async () => {
+  const bounds = await rollingIcMaturity(kv, dec1, '2026-12-01')
+  // 11/20 (Fri) -> 12/01: 11/23,24,25,27,30,12/1 (11/26 holiday) = 6; lag 11/24 -> 12/01: 11/25,27,30,12/1 = 4.
+  assert(JSON.stringify(bounds.LightGBM) === JSON.stringify({ elapsed: 6, limit: 14 }), `sessions use the calendar: ${JSON.stringify(bounds)}`)
+  assert(Object.keys(bounds).sort().join(',') === 'ExtraTrees,GNN,LightGBM,TabM', 'only serving maturing models are bounded')
+  const noSample = await rollingIcMaturity(kv, { per_model_ic: { LightGBM: { ...maturingModel(3),
+    serving_version_coverage: { ...coverage, label_lag_sample: null } } } }, '2026-12-01')
+  assert(Object.keys(noSample).length === 0, 'a wait without a label lag sample stays unbounded')
+  assert(Object.keys(await rollingIcMaturity(undefined, dec1, '2026-12-01')).length === 0, 'no KV, no bound')
+  console.log('modelIcRollingSummary serving-scope tests passed')
+})().catch((error) => {
+  console.error(error)
+  process.exit(1)
+})

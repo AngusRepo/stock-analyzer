@@ -1485,10 +1485,15 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     const causeZh: Record<string, string> = {
       date_coverage_low: '標籤天數不足', coverage_low: '樣本不足', prediction_missing: '沒有預測',
       artifact_version_mismatch: '版本不符', verification_missing: '尚未驗證',
+      awaiting_labels_for_serving_version: '新版本標籤未到',
     }
+    // item: `<model>=<cause>[_overdue|_unbounded][(<have>/<need>d[,<elapsed>/<limit>s])]`
     const pending = (/\| uncomputed (.*)$/.exec(p.raw)?.[1].split(/\s+/).filter(Boolean) ?? []).map((item) => {
-      const x = /^([^=]+)=([^(]+)(?:\((\d+)\/(\d+)d\))?$/.exec(item)
-      return x ? `${x[1]} ${causeZh[x[2]] ?? '其他原因'}${x[3] ? ` ${x[3]}/${x[4]} 天` : ''}` : '其他模型'
+      const x = /^([^=]+)=([^(]+?)(_overdue|_unbounded)?(?:\((?:(\d+)\/(\d+)d)?,?(?:(\d+)\/(\d+)s)?\))?$/.exec(item)
+      if (!x) return '其他模型'
+      const parts = [x[4] && `標籤 ${x[4]}/${x[5]} 天`, x[6] && `已過 ${x[6]}/${x[7]} 個交易日`].filter(Boolean)
+      const suffix = x[3] === '_overdue' ? '，已逾期' : x[3] === '_unbounded' ? '，無法判斷期限' : ''
+      return `${x[1]} ${causeZh[x[2]] ?? '其他原因'}${parts.length ? ` ${parts.join(' ')}` : ''}${suffix}`
     })
     const stateZh = m[5] === 'maturing' ? '等新版本標籤成熟' : m[5] === 'degraded' ? '⚠️ 異常' : undefined
     return join(

@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type Ref } from 'react'
 import { Activity } from 'lucide-react'
 import './simroom.css'
 import {
   CONDITION_GROUPS, CONDITION_KEYS, POST_OUTCOME_LABEL, ROW_STATUS_LABEL, SESSION_SEGMENTS,
-  axisPosition, countByStatus, formatQuoteAge, postOutcome, staleQuoteLabel, sessionPhase, sortRows, STALE_QUOTE_SEC,
+  axisPosition, countByStatus, detailDuplicates, formatQuoteAge, postOutcome, staleQuoteLabel, sessionPhase, sortRows, STALE_QUOTE_SEC,
   type CondTone, type PostOutcome, type RowStatus, type SimRow, type SimroomView, type TwClock,
 } from '@/lib/simroomModel'
 import { formatDateShort, formatNumber, formatPrice, formatShares, formatSignedPct, formatTime, formatTwd } from '@/lib/format'
@@ -219,7 +219,7 @@ function Legend({ view }: { view: SimroomView }) {
   )
 }
 
-/** 列上的小標記：部分成交、來源風控標記跳過（細節在側欄）。 */
+/** 列上的小標記：部分成交、來源風控標記跳過（細節在明細卡）。 */
 function RowMarks({ row }: { row: SimRow }) {
   return (
     <>
@@ -234,51 +234,71 @@ function AllocCell({ row, maxWeight }: { row: SimRow; maxWeight: number }) {
   return <span className="alloc">{formatTwd(row.allocValue)}<em style={{ width: maxWeight > 0 && row.weight ? row.weight / maxWeight * 28 : 0 }} /></span>
 }
 
-function SidePanel({ row, onOpenChart, orhPending, panelRef }: { row: SimRow; onOpenChart?: (symbol: string) => void; orhPending: boolean; panelRef?: Ref<HTMLDivElement> }) {
+/** 選中個股明細：標題列＋寬版價格梯＋狀態說明＋數值格＋進場條件，一張卡放在表格下方（表格因此全寬）。 */
+function DetailCard({ row, onOpenChart, orhPending, cardRef }: { row: SimRow; onOpenChart?: (symbol: string) => void; orhPending: boolean; cardRef?: Ref<HTMLDivElement> }) {
   const view: SimroomView = 'intraday'
-  const all: Array<{ k: string; v: ReactNode; tone?: CondTone | '' }> = [
-    { k: '現價', v: formatPrice(row.price) },
-    { k: '選股參考價', v: formatPrice(row.refPrice), tone: row.refFlag ? 'warn' : '' },
+  const ladderBox = useRef<HTMLDivElement>(null)
+  const [ladderWidth, setLadderWidth] = useState(480)
+  useLayoutEffect(() => {
+    const el = ladderBox.current
+    if (!el) return
+    // 價格梯用容器寬度畫（扣掉右側距觸發百分比的位置），不用固定 290。
+    // 右側的距觸發／過期 chip 放不下時換到下一行（.dt-ladder 允許換行），所以不設下限寬度。
+    const sync = () => setLadderWidth(Math.max(80, Math.round(el.clientWidth) - 84))
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  const dup = detailDuplicates(row)
+  const all: Array<{ k: string; v: ReactNode; tone?: CondTone | ''; dup?: boolean }> = [
     row.owner === 's12'
       ? { k: 'S12 進場價', v: row.trigger != null ? formatPrice(row.trigger) : '結構未就緒' }
-      : { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:15 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '' },
-    { k: '追價上限', v: formatPrice(row.chase) },
-    { k: 'VWAP', v: formatPrice(row.vwap) },
-    { k: '漲停', v: formatPrice(row.limitUp) },
-    { k: '權重', v: row.weight != null ? `${formatNumber(row.weight * 100, 1)}%` : '—', tone: row.weight ? 'ok' : '' },
+      : { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:15 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '',
+          dup: dup.has('orh') },
+    { k: '追價上限', v: formatPrice(row.chase), dup: dup.has('chase') },
+    { k: 'VWAP', v: formatPrice(row.vwap), dup: dup.has('vwap') },
+    { k: '漲停', v: formatPrice(row.limitUp), dup: dup.has('limitUp') },
+    { k: '選股參考價', v: formatPrice(row.refPrice), tone: row.refFlag ? 'warn' : '' },
+    { k: '權重', v: row.weight != null ? `${formatNumber(row.weight * 100, 1)}%` : '—', tone: row.weight ? 'ok' : '',
+      dup: dup.has('weight') },
     { k: '配置', v: formatTwd(row.allocValue) },
     { k: '預估股數', v: row.refFlag ? '待確認' : formatShares(row.estimatedShares), tone: row.refFlag ? 'warn' : '' },
-    { k: '計畫封存', v: row.finalizedAt ? formatTime(row.finalizedAt) : '—' },
     ...(row.fill ? [{ k: row.partial ? '部分成交' : '今日成交', v: `${formatShares(row.fill.shares)} @ ${formatPrice(row.fill.avgPrice)}`, tone: 'ok' as const }] : []),
+    { k: '計畫封存', v: row.finalizedAt ? formatTime(row.finalizedAt) : '—', dup: dup.has('finalizedAt') },
     { k: '最近檢查', v: row.checkedAt ? formatTime(row.checkedAt) : '—' },
   ]
-  // 沒有數值的欄位收成一行名稱，不畫一排「—」。
-  const cells = all.filter((c) => c.v !== '—')
-  const emptyCells = all.filter((c) => c.v === '—').map((c) => c.k)
+  // 條件裡已寫出同一數字的不再列；沒有數值的收成一行名稱，不畫一排「—」。
+  const shown = all.filter((c) => !c.dup)
+  const cells = shown.filter((c) => c.v !== '—')
+  const emptyCells = shown.filter((c) => c.v === '—').map((c) => c.k)
+  // 實際執行狀態（item-aware）：execution_status＋最近執行註記，例如報價過期、已重報價、部分成交。
+  const executionBadge = row.executionBadge
   return (
     // 不設 aria-live：盤中每 10 秒換報價，整塊 16 項條件會一直被重念。
-    <div ref={panelRef} className="sr-panel sr-side scroll-mt-16" aria-label={`${row.symbol} ${row.name} 明細`}>
-      <h2>
-        {row.symbol} {row.name}
-        <StatusGlyph status={row.status} view={view} outcome={postOutcome(row)} text={row.statusText} />
-        {onOpenChart && <button type="button" onClick={() => onOpenChart(row.symbol)} className="ml-auto rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground" title="查看 K 線"><Activity className="h-3.5 w-3.5" /></button>}
-      </h2>
-      <div className="px">{formatPrice(row.price ?? row.prevClose)}{row.price != null ? <small><Change row={row} /></small> : <small className="text-muted-foreground">{row.prevClose != null ? '昨收' : ''}</small>}</div>
-      <PriceLadder row={row} width={290} height={34} orhPending={orhPending} showDistance />
-      {row.blockerText && row.status !== 'filled' && (
-        <p className="mt-1 text-[13px] text-muted-foreground">{row.blockerText}</p>
-      )}
-      {row.owner === 's12' && row.s12Text && <p className="mt-1 text-[13px] text-muted-foreground">S12 結構：{row.s12Text}</p>}
-      {(() => {
-        // 實際執行狀態（item-aware）：execution_status＋最近執行註記，例如報價過期、已重報價、部分成交。
-        const executionBadge = row.executionBadge
-        return <p className="mt-1 text-[13px] text-muted-foreground" title={executionBadge.description}>執行狀態：{executionBadge.label}</p>
-      })()}
-      {row.partial && <p className="mt-1 text-[13px] text-muted-foreground">{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</p>}
-      {row.riskSkip && <p className="mt-1 border-l-2 border-warn pl-2 text-xs text-warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</p>}
-      {row.debateLabel && <p className="mt-1 text-[13px] text-muted-foreground" title="辯論只做觀察，不影響進場">{row.debateLabel}</p>}
+    <div ref={cardRef} className="sr-panel sr-detail scroll-mt-16" aria-label={`${row.symbol} ${row.name} 明細`}>
+      <div className="dt-head">
+        <h2>
+          {row.symbol} {row.name}
+          <StatusGlyph status={row.status} view={view} outcome={postOutcome(row)} text={row.statusText} />
+        </h2>
+        <div className="dt-px">{formatPrice(row.price ?? row.prevClose)}{row.price != null ? <small><Change row={row} /></small> : <small className="text-muted-foreground">{row.prevClose != null ? '昨收' : ''}</small>}</div>
+        {onOpenChart && <button type="button" onClick={() => onOpenChart(row.symbol)} className="dt-chart rounded px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" title="查看 K 線"><Activity className="mr-1 inline h-3.5 w-3.5" />K 線</button>}
+      </div>
+      <div className="dt-ladder" ref={ladderBox}>
+        <PriceLadder row={row} width={ladderWidth} height={36} orhPending={orhPending} showDistance />
+      </div>
+      <ul className="dt-notes">
+        {row.blockerText && row.status !== 'filled' && <li>{row.blockerText}</li>}
+        {row.owner === 's12' && row.s12Text && <li>S12 結構：{row.s12Text}</li>}
+        <li title={executionBadge.description}>執行狀態：{executionBadge.label}</li>
+        {row.partial && <li>{row.partialRemaining ?? '已部分成交'}；{row.statusText ? '今日不再加碼。' : '剩餘股數每輪重跑進場檢查，不是終態。'}</li>}
+        {row.riskSkip && <li className="warn">來源風控標記「跳過買入」，但此檔仍在今日待買清單；目前等待技術條件不代表風控已否決。</li>}
+        {row.debateLabel && <li title="辯論只做觀察，不影響進場">{row.debateLabel}</li>}
+      </ul>
       {cells.length > 0 && <div className="vals">{cells.map((c) => <div key={c.k} className={`v ${c.tone ?? ''}`}><div className="k">{c.k}</div><div className="n">{c.v}</div></div>)}</div>}
       {emptyCells.length > 0 && <p className="pend">尚無數值：{emptyCells.join('、')}</p>}
+      <ConditionGroups row={row} />
     </div>
   )
 }
@@ -299,7 +319,7 @@ export interface SimRoomProps {
   quoteError?: boolean
   /** 待買清單的資料日（pending-buys 的 date；沒有才用 session_date）。盤前頁尾用，不用時鐘日期。 */
   dataDate?: string | null
-  /** 各檔近 20 日收盤（舊到新）；盤前走勢欄與側欄圖用。 */
+  /** 各檔近 20 日收盤（舊到新）；盤前走勢欄用。 */
   bars?: Record<string, DailyBar[]>
 }
 
@@ -323,12 +343,11 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
   const sorted = useMemo(() => sortRows(rows), [rows])
   const [selected, setSelected] = useState<string | null>(null)
   const current = sorted.find((r) => r.symbol === selected) ?? sorted[0] ?? null
-  // 沒點過時鎖定第一次看到的第一列；之後排序隨報價變動，側欄不會自己換檔。
+  // 沒點過時鎖定第一次看到的第一列；之後排序隨報價變動，明細卡不會自己換檔。
   useEffect(() => {
     if (selected == null && sorted[0]) setSelected(sorted[0].symbol)
   }, [selected, sorted])
-  const mainRef = useRef<HTMLDivElement>(null)
-  const sideRef = useRef<HTMLDivElement>(null)
+  const detailRef = useRef<HTMLDivElement>(null)
   const staleCount = rows.filter((r) => r.stale && !r.completed).length
   const counts = countByStatus(rows)
   const maxWeight = Math.max(0, ...rows.map((r) => r.weight ?? 0))
@@ -341,25 +360,30 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
   const partialCount = rows.filter((r) => r.partial && r.fill).length
   const outcomes = rows.reduce<Record<PostOutcome, number>>((acc, r) => { acc[postOutcome(r)] += 1; return acc }, { filled: 0, trig: 0, untriggered: 0, blocked: 0 })
 
-  const select = (symbol: string) => {
+  const select = (symbol: string, rowEl?: HTMLElement) => {
     setSelected(symbol)
-    // 窄螢幕側欄排在清單下面：點列後把側欄捲進視窗，不然手機點了看不到變化。
-    const main = mainRef.current
-    const side = sideRef.current
-    if (!main || !side) return
-    const stacked = getComputedStyle(main).gridTemplateColumns.trim().split(/\s+/).length < 2
-    if (!stacked) return
-    const top = side.getBoundingClientRect().top
-    if (top < 0 || top > window.innerHeight * 0.6) side.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    // 明細卡在清單下方：窄螢幕（卡片式列表）點列後把明細卡開頭捲進視窗，不然手機點了看不到變化；
+    // 寬螢幕只在明細卡幾乎看不到時往下捲到卡片頂端剛好露出，且被點的列仍留在視窗內。
+    const card = detailRef.current
+    if (!card) return
+    const top = card.getBoundingClientRect().top
+    if (window.matchMedia('(width < 64rem)').matches) {
+      if (top < 0 || top > window.innerHeight * 0.6) card.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    } else {
+      const need = top - (window.innerHeight - 160)
+      const room = rowEl ? rowEl.getBoundingClientRect().top - 8 : need
+      const by = Math.min(need, room)
+      if (by > 0) window.scrollBy({ top: by, behavior: 'smooth' })
+    }
   }
-  // 右側單檔明細只在盤中（有即時報價與逐項檢查）；盤前、盤後表格全寬，點列直接看 K 線。
+  // 單檔明細卡只在盤中（有即時報價與逐項檢查），放在表格下方；盤前、盤後沒有明細，點列直接看 K 線。
   const withDetail = view === 'intraday'
   const rowProps = (row: SimRow) => ({
     className: `sr-row ${withDetail && row.symbol === current?.symbol ? 'sel' : ''} ${row.status === 'stop' ? 'term' : ''} ${row.stale && view === 'intraday' ? 'stale' : ''}`,
-    onClick: () => withDetail ? select(row.symbol) : onOpenChart?.(row.symbol),
-    onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (withDetail) select(row.symbol); else onOpenChart?.(row.symbol) } },
+    onClick: (e: MouseEvent<HTMLElement>) => withDetail ? select(row.symbol, e.currentTarget) : onOpenChart?.(row.symbol),
+    onKeyDown: (e: KeyboardEvent<HTMLElement>) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (withDetail) select(row.symbol, e.currentTarget); else onOpenChart?.(row.symbol) } },
     tabIndex: 0,
-    // 表格列不在 grid／listbox 裡，aria-selected 無效；用 aria-current 標目前顯示在側欄的列。
+    // 表格列不在 grid／listbox 裡，aria-selected 無效；用 aria-current 標目前顯示在明細卡的列。
     'aria-current': withDetail && row.symbol === current?.symbol ? ('true' as const) : undefined,
   })
 
@@ -509,24 +533,23 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
         {kpiStrip}
         {status && <div className="sr-meta">{status}</div>}
       </div>
-      <div className={`sr-main ${withDetail && current ? '' : 'solo'}`} ref={mainRef}>
+      <div className="sr-main">
         <div className="sr-panel sr-tbl">
           {table}
           {rows.length > 0 && <Legend view={view} />}
         </div>
-        {withDetail && current && <SidePanel row={current} onOpenChart={onOpenChart} orhPending={orhPending} panelRef={sideRef} />}
-        {withDetail && current && <ConditionPanel row={current} />}
+        {withDetail && current && <DetailCard row={current} onOpenChart={onOpenChart} orhPending={orhPending} cardRef={detailRef} />}
       </div>
       {view === 'premarket' && rows.length > 0 && <p className="mt-1 text-[13px] text-muted-foreground">資料日 {formatDateShort(dataDate ?? clock.date)}{dataDate && dataDate !== clock.date ? '（不是今天）' : ''} · 觸發價與追價上限 09:15 開盤 15 分鐘高點確定後才有值</p>}
     </div>
   )
 }
 
-/** 選中個股的進場條件：放在表格正下方、三組並排（11/30 Wei：右側太長、左側一片空白）。 */
-function ConditionPanel({ row }: { row: SimRow }) {
+/** 進場條件三組並排，放在明細卡內、表格正下方（11/30 Wei：右側太長、左側一片空白 → 12/2 右欄併入下方，表格全寬）。 */
+function ConditionGroups({ row }: { row: SimRow }) {
   return (
-    <div className="sr-panel sr-conds" aria-label={`${row.symbol} ${row.name} 進場條件`}>
-      <div className="sr-ttl"><b>進場條件</b><span>{row.symbol} {row.name}</span></div>
+    <div className="sr-conds" aria-label={`${row.symbol} ${row.name} 進場條件`}>
+      <div className="dt-sub">進場條件</div>
       <div className="cgrid">
       {CONDITION_GROUPS.map((g) => {
         // 還沒檢查的條件不畫空框，收成一行名稱；有結果的才畫格子。

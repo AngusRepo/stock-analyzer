@@ -30,14 +30,10 @@
 .simroom .sr-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; border-top: 1px solid var(--sr-border); padding: 6px 12px; font-size: 13px; color: var(--sr-sub); }
 
 /* 主區 */
-.simroom .sr-main { display: grid; grid-template-columns: minmax(0, 1fr) 440px; grid-template-areas: "tbl side" "conds side"; grid-template-rows: auto 1fr; gap: 12px; align-items: start; }
-.simroom .sr-main > .sr-tbl { grid-area: tbl; }
-.simroom .sr-main > .sr-side { grid-area: side; }
-.simroom .sr-main > .sr-conds { grid-area: conds; }
+/* 12/2：右側明細併入表格下方的明細卡，表格全寬；盤前、盤後只有表格。 */
+.simroom .sr-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
 .simroom .sr-scroll { overflow: visible; }
-.simroom .sr-main.solo { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tbl"; grid-template-rows: auto; }
-.simroom .sr-conds { padding-bottom: 10px; }
-.simroom .sr-conds .cgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 18px; padding: 0 10px; }
+.simroom .sr-conds .cgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.25rem 1.5rem; }
 .simroom .sr-ttl { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px 0; }
 .simroom .sr-ttl b { font-size: 16px; font-weight: 600; }
 .simroom .sr-ttl span { font-size: 13px; color: var(--sr-sub); }
@@ -88,31 +84,42 @@
 .simroom .alloc { display: inline-flex; align-items: center; gap: 5px; }
 .simroom .alloc em { display: block; height: 4px; background: var(--ok); border-radius: 2px; opacity: .7; }
 
-/* 右側面板（點列換內容，不折疊） */
-.simroom .sr-side { padding: 12px 14px; }
-.simroom .sr-side h2 { margin: 0; font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
-.simroom .sr-side .px { font-size: 26px; font-weight: 600; margin: 2px 0 6px; }
+/* 選中個股明細卡（點列換內容，不折疊）：標題列 → 價格梯 → 狀態說明 → 數值格 → 進場條件。 */
+.simroom .sr-detail { padding: 0.875rem 1.125rem 1rem; display: grid; gap: 0.875rem; }
+/* 明細卡窄於約 900px：進場條件改兩欄（第三組換到下一列），數值不被擠成一字一行。 */
+.simroom .sr-detail { container-type: inline-size; }
+@container (width < 900px) { .simroom .sr-conds .cgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.simroom .dt-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 1.25rem; }
+.simroom .dt-head h2 { margin: 0; font-size: 1rem; font-weight: 600; display: flex; align-items: center; gap: 0.5rem; }
+.simroom .dt-px { font-size: 1.5rem; font-weight: 600; line-height: 1.2; }
+.simroom .dt-px small { font-size: 0.8125rem; font-weight: 400; margin-left: 0.625rem; }
+.simroom .dt-chart { margin-left: auto; align-self: center; }
 .simroom td.px .chg { font-size: 12px; }
-.simroom .sr-side .px small { font-size: 14px; margin-left: 8px; }
-.simroom .vals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
-.simroom .v { background: var(--sr-muted); border-radius: 4px; padding: 4px 6px 4px 8px; position: relative; min-width: 0; }
-.simroom .v .k { font-size: 12px; color: var(--sr-dim); }
-.simroom .v .n { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
-.simroom .v::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2px; border-radius: 1px; background: var(--na); }
+.simroom .dt-ladder { min-width: 0; }
+.simroom .dt-ladder > span { flex-wrap: wrap; row-gap: 0.25rem; max-width: 100%; }
+.simroom .dt-notes { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.375rem 0.5rem; }
+.simroom .dt-notes li { max-width: 100%; background: var(--sr-muted); border-radius: 4px; padding: 0.25rem 0.625rem; font-size: 0.75rem; line-height: 1.5; color: var(--sr-sub); overflow-wrap: anywhere; }
+.simroom .dt-notes li.warn { color: var(--warn); box-shadow: inset 2px 0 0 var(--warn); }
+.simroom .dt-sub { font-size: 0.8125rem; font-weight: 600; color: var(--sr-fg); padding-top: 0.75rem; border-top: 1px solid var(--sr-border); }
+.simroom .vals { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: 0.375rem; }
+.simroom .v { background: var(--sr-muted); border-radius: 4px; padding: 0.375rem 0.625rem 0.375rem 0.75rem; position: relative; min-width: 0; }
+.simroom .v .k { font-size: 0.75rem; line-height: 1.4; color: var(--sr-dim); }
+.simroom .v .n { font-size: 0.9375rem; line-height: 1.4; font-weight: 600; overflow-wrap: anywhere; }
+.simroom .v::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px; border-radius: 1px; background: var(--na); }
 .simroom .v.ok::before { background: var(--ok); } .simroom .v.warn::before { background: var(--warn); }
 .simroom .v.fail::before { background: var(--fail); } .simroom .v.rec::before { background: #3a4150; }
 .simroom .v.first { outline: 1px solid #fff; }
 /* 進場條件：每條一列（狀態格｜名稱｜數值），不用一格一框，省掉框內空白。 */
-.simroom .conds { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 2px; }
-.simroom .conds li { display: grid; grid-template-columns: 14px 6.5em minmax(0, 1fr); column-gap: 8px; align-items: start; padding: 3px 6px; border-radius: 4px; font-size: 13px; line-height: 1.4; }
-.simroom .conds li .sq { margin-top: 2px; }
+.simroom .conds { list-style: none; margin: 0.375rem 0 0; padding: 0; display: grid; gap: 0.25rem; }
+.simroom .conds li { display: grid; grid-template-columns: 14px 6.5em minmax(0, 1fr); column-gap: 0.625rem; align-items: start; padding: 0.25rem 0.375rem; border-radius: 4px; font-size: 0.75rem; line-height: 1.5; }
+.simroom .conds li .sq { margin-top: 0.2rem; }
 .simroom .conds li .k { color: var(--sr-sub); }
 .simroom .conds li .n { overflow-wrap: anywhere; }
 .simroom .conds li.warn .n { color: var(--warn); }
 .simroom .conds li.fail .n { color: var(--fail); }
 .simroom .conds li.first { outline: 1px solid #fff; outline-offset: -1px; }
 .simroom .conds li .n.bul { display: grid; gap: 2px; color: var(--sr-fg); }
-.simroom .conds li .bul svg { width: 100%; max-width: 220px; height: 14px; display: block; }
+.simroom .conds li .bul svg { width: 100%; max-width: 260px; height: 14px; display: block; margin-top: 0.2rem; }
 .simroom .conds li .bul .trk { fill: #2a2e3a; }
 .simroom .conds li .bul .thr { stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .simroom .conds li.ok .bul .bar { fill: var(--ok); }
@@ -123,9 +130,9 @@
 .simroom .conds li.ok .bul em { color: var(--ok); }
 .simroom .conds li.warn .bul em { color: var(--warn); }
 .simroom .conds li.fail .bul em { color: var(--fail); }
-.simroom .vgroup { font-size: 13px; font-weight: 600; color: var(--sr-fg); margin: 12px 0 0; }
+.simroom .vgroup { font-size: 0.75rem; font-weight: 600; color: var(--sr-fg); margin: 0.625rem 0 0; }
 .simroom .vgroup span { color: var(--sr-dim); font-weight: 400; }
-.simroom .sr-side .pend { font-size: 13px; color: var(--sr-dim); margin: 3px 0 0; line-height: 1.4; }
+.simroom .sr-detail .pend { font-size: 0.75rem; color: var(--sr-dim); margin: 0.25rem 0 0; line-height: 1.5; }
 .simroom .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--sr-dim); padding: 6px 10px; border-top: 1px solid var(--sr-border); }
 .simroom .legend span { display: inline-flex; align-items: center; gap: 5px; }
 .simroom .allocbar { display: flex; height: 20px; border-radius: 5px; overflow: hidden; margin: 0 0 8px; font-size: 12px; }
@@ -136,7 +143,6 @@
 .simroom .sr-note { margin: 6px 10px 8px; font-size: 13px; line-height: 1.5; color: var(--sr-sub); }
 .simroom .sr-up { color: var(--up); } .simroom .sr-down { color: var(--down); }
 
-@media (max-width: 1420px) { .simroom .sr-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "tbl" "side" "conds"; grid-template-rows: auto; } }
 @media (width < 48rem) {
   /* 11/28：手機不藏字。時段軸改兩行（名稱／時間），高度隨內容。 */
   .simroom .sr-axis, .simroom .sr-head .sr-axis { height: auto; min-height: 30px; }
@@ -176,3 +182,26 @@
 .sv-stockintelli-page .simroom table.sr-rows tbody tr { background: transparent !important; box-shadow: none; }
 .sv-stockintelli-page .simroom table.sr-rows tbody td { border-radius: 0; border-color: var(--sr-border) !important; }
 .sv-stockintelli-page .simroom .sr-axis button { border-radius: 0; }
+
+/* 12/2：盤中表格全寬後自然寬約 1100px。依表格容器寬度（不看視窗）：先讓三組關卡在格內換行；
+   再窄就改成每檔一塊（規則同上方手機版，手機版那段留著不動，避免和 KPI 列的修改衝突）。不藏欄、不橫捲。 */
+.simroom .sr-tbl { container-type: inline-size; }
+@container (width < 1120px) {
+  .simroom .gates { flex-wrap: wrap; row-gap: 4px; }
+  .simroom td.dotcell .why { max-width: 300px; }
+}
+@container (width < 860px) {
+  .simroom table.sr-rows thead { display: none; }
+  .simroom table.sr-rows, .simroom table.sr-rows tbody { display: block; white-space: normal; }
+  .simroom table.sr-rows tr.grp, .simroom table.sr-rows tr.grp td { display: block; }
+  .simroom table.sr-rows tr.sr-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(6.5rem, 1fr)); align-items: start; column-gap: 0.75rem; row-gap: 0.375rem; padding: 0.5rem 0.625rem; border-top: 1px solid var(--sr-border); }
+  .simroom table.sr-rows tr.sr-row td { display: block; min-width: 0; height: auto; border: 0; padding: 0; background: none; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .simroom table.sr-rows tr.sr-row td[data-label]::before { content: attr(data-label); display: block; font-size: 0.75rem; line-height: 1.3; color: var(--sr-dim); }
+  .simroom table.sr-rows tr.sel { background: #1b2130; box-shadow: inset 2px 0 0 var(--ok); }
+  .simroom table.sr-rows tr.sel td:first-child { box-shadow: none; }
+  .sv-stockintelli-page .simroom table.sr-rows tbody tr.sel { background: #1b2130 !important; box-shadow: inset 2px 0 0 var(--ok); }
+  .simroom table.sr-rows td.wide, .simroom table.sr-rows td.dotcell { grid-column: 1 / -1; }
+  .simroom td.dotcell .gseg { flex-wrap: wrap; row-gap: 2px; width: auto !important; }
+  .simroom td.dotcell .gseg .gt { display: block; flex-basis: 100%; font-weight: 400; font-size: 0.75rem; color: var(--sr-dim); }
+  .simroom td.dotcell .why { max-width: none; }
+}

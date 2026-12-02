@@ -40,6 +40,27 @@ test('SimRoom allocation and header explanations are visible text', () => {
   assert(!/\.allocbar div \{[^}]*white-space: nowrap/.test(css), 'allocation segments must not clip labels')
 })
 
+test('SimRoom detail sits under a full-width table; holdings share one column grid', () => {
+  const room = src('components/simroom/SimRoom.tsx')
+  const css = src('components/simroom/simroom.css')
+  // 12/2 Wei：右側明細與下方進場條件長條重複 → 併成表格下方一張明細卡，表格全寬（11/30「右側太長、左側一片空白」也一併解掉）。
+  assert(!room.includes('sr-side') && !css.includes('sr-side'), 'no right-hand detail column')
+  assert(/\.sr-main \{[^}]*grid-template-columns: minmax\(0, 1fr\);/.test(css), 'table and detail card stack in one column')
+  assert(room.includes('className="sr-panel sr-detail') && room.includes('<ConditionGroups row={row} />'), 'conditions live inside the detail card')
+  assert(room.includes('const dup = detailDuplicates(row)'), 'a price already written in the conditions is not repeated in the value grid')
+  assert(!/\(\?<[!=]/.test(room), 'no regex lookbehind (Safari < 16.4 throws SyntaxError and the whole room fails to render)')
+  // 表格自然寬約 1100px：依容器寬先讓關卡換行、再改每檔一塊，不藏欄、不橫捲。
+  assert(/\.sr-tbl \{ container-type: inline-size; \}/.test(css) && css.includes('@container (width < 860px)'))
+  for (const line of css.split('\n').filter((l) => /\.(sr-detail|dt-|vals|v\b|conds|vgroup)/.test(l))) {
+    assert(!/font-size:\s*[\d.]+px/.test(line), `detail card text scales with the root: ${line}`)
+  }
+  const bot = src('pages/BotDashboard.tsx')
+  const positions = bot.slice(bot.indexOf('function PositionsTable('), bot.indexOf('/** 本頁區塊外框'))
+  assert.equal(positions.match(/\$\{POSITION_COLS\}/g)?.length, 3, 'column header, each holding and the totals row share one grid')
+  assert(!/text-\[[\d.]+px\]/.test(positions), 'holding text sizes scale with the root')
+  assert(!positions.includes('overflow-x-auto'), 'holdings never scroll sideways')
+})
+
 test('OBS GA candidate policy uses Chinese parameter labels', () => {
   const obs = src('pages/ObservabilityPage.tsx')
   assert(!obs.includes('bull trend='))

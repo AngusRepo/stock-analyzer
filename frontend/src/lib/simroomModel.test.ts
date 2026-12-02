@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  axisPosition, buildCompletedRow, buildSimRow, CONDITION_KEYS, countByStatus, defaultView, formatQuoteAge, isClosedDay, marketTrend,
+  axisPosition, buildCompletedRow, buildSimRow, CONDITION_KEYS, countByStatus, defaultView, detailDuplicates, formatQuoteAge, isClosedDay, marketTrend,
   postOutcome, selectSimQuote, sessionPhase, sortRows, staleQuoteLabel, twClock,
 } from './simroomModel'
 import fs from 'node:fs'
@@ -340,4 +340,50 @@ test('R4-4: when the S12 preview has aged out, the last structure state in watch
   const unknown = buildSimRow(item({ watch_points: ['execution:checked_waiting:s12_brand_new_code:'],
     execution_preview: { entry_owner: 's12', or15: null, s12: null } }), quote, NOW)
   assert.equal(unknown.s12Text, '等待近期盤中結構資料')
+})
+
+test('detail card hides a value only when a checked condition shows the same threshold price', () => {
+  const quote = { price: 1005, as_of: new Date(NOW - 10_000).toISOString(), reference_price: 1000 }
+  const at = (key: string) => CONDITION_KEYS.indexOf(key)
+  const base = buildSimRow(item(), quote, NOW)
+  // 開盤未漲停寫「ORH $1010.00 ／ 漲停 $1100.00」、計畫寫權重與封存；VWAP、追價上限尚未檢查（na）→ 照列。
+  assert.deepEqual([...detailDuplicates(base)].sort(), ['finalizedAt', 'limitUp', 'orh', 'weight'])
+
+  // 尚未檢查的條件畫面只列名稱，不算已顯示。
+  const unchecked = buildSimRow(item({}, { conditions: { plan: true } }), quote, NOW)
+  assert.ok(!detailDuplicates(unchecked).has('orh') && !detailDuplicates(unchecked).has('limitUp'))
+
+  // 數字不同（例如條件證據是上一輪評估）就兩處都留。
+  assert.ok(!detailDuplicates({ ...base, orh: 1011, limitUp: 1099.5 }).has('orh'))
+  assert.ok(!detailDuplicates({ ...base, orh: 1011, limitUp: 1099.5 }).has('limitUp'))
+
+  // bullet 條件比門檻（觸 ORH、≥VWAP）；追價上限只比「上限」後面的數字。
+  const checked = buildSimRow(item({}, {
+    signal_high: 1012, signal_close: 1004, quote_price: 1020,
+    conditions: { plan: true, ma60: false, opening_limit: true, atr_once: true, bars: true, or_touch: true, vwap: true, quote: true, buy_limit: true, chase: true },
+  }), quote, NOW)
+  assert.ok(checked.conditions[at('or_touch')].bullet && checked.conditions[at('vwap')].bullet)
+  assert.deepEqual([...detailDuplicates(checked)].sort(), ['chase', 'finalizedAt', 'limitUp', 'orh', 'vwap', 'weight'])
+  // 檢查價剛好等於追價上限、但上限未記錄：不算重複。
+  const noCap = { ...checked, conditions: checked.conditions.map((c) => c.key === 'chase' ? { ...c, value: '檢查價 $1020.00 ／ 上限 未記錄' } : c) }
+  assert.ok(!detailDuplicates(noCap).has('chase'))
+
+  // S12 的追價上限來自 S12 結構，跟 OR15 的「≤追價上限」條件不是同一個數，永遠照列。
+  assert.ok(!detailDuplicates({ ...checked, owner: 's12' }).has('chase'))
+
+  // 09:15 前沒有 ORH：沒有值就沒得藏。
+  const early = buildSimRow(item({}, { or_high: undefined, conditions: { plan: true, opening_limit: null } }), quote, NOW)
+  assert.equal(early.orh, null)
+  assert.ok(!detailDuplicates(early).has('orh'))
+
+  // 已結束的紀錄沒有盤中證據：價格欄都不藏（計畫權重仍在計畫條件裡）。
+  const done = buildCompletedRow(item({ execution_status: 'expired' }))
+  assert.ok(['orh', 'chase', 'vwap', 'limitUp'].every((f) => !detailDuplicates(done).has(f as any)))
+
+  // 部分成交、參考價差 >20% 都不改變去重規則（參考價、股數不在條件裡，永遠照列）。
+  const partial = buildSimRow(item({ execution_status: 'partially_filled', today_fills: { shares: 500, average_price: 1004 } }), quote, NOW)
+  assert.ok(partial.partial && detailDuplicates(partial).has('orh') && !detailDuplicates(partial).has('chase'))
+  const flagged = buildSimRow(item({ ml_entry_price: 1500 }), quote, NOW)
+  assert.ok(flagged.refFlag)
+  assert.deepEqual([...detailDuplicates(flagged)].sort(), ['finalizedAt', 'limitUp', 'orh', 'weight'])
 })

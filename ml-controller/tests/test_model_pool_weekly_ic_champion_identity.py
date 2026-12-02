@@ -10,6 +10,8 @@ import json
 import sqlite3
 from datetime import date, timedelta
 
+import pytest
+
 from routers import model_pool
 from services.model_ic_tracker import IC_TARGET_SEMANTIC_VERSION
 
@@ -180,3 +182,83 @@ def test_registry_version_lookup_is_one_index_search_per_champion(monkeypatch):
         plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params))
         assert "idx_model_artifact_registry_identity_v3" in plan and "SCAN" not in plan, plan
     assert model_pool._load_registry_version_rows([]) == {}
+
+
+def _stub_lifecycle(monkeypatch, pool, rows):
+    monkeypatch.setattr(model_pool, "_load_weekly_ic_rows", lambda all_tracked, run_date, lookback_days: rows)
+    monkeypatch.setattr(model_pool, "load_d1_champion_pool", lambda: pool)
+    monkeypatch.setattr(model_pool, "_load_registry_version_rows", lambda pairs: {pair: [_registry()] for pair in pairs})
+    monkeypatch.setattr(model_pool, "list_artifact_registry", lambda limit=100: [])
+    monkeypatch.setattr(model_pool, "list_champion_pointers", lambda model_name=None: [])
+
+
+def test_route_marks_names_outside_the_pool_not_serving(monkeypatch):
+    # The pool holds the published roster only (12/1: core4); retired names and challenger slots without a
+    # selected candidate are not_serving, so they never count as a missing IC.
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, _champion_rows())
+    request = model_pool.ComputeWeeklyICRequest(run_date="2026-11-26", min_samples=20, min_dates=5)
+    per_model = asyncio.run(model_pool.compute_weekly_ic(request))["per_model_ic"]
+
+    assert per_model[MODEL]["status"] == "computed"
+    assert {name for name, info in per_model.items() if info["status"] != "not_serving"} == {MODEL}
+    assert per_model["XGBoost"]["root_cause"] == "not_in_serving_roster"
+    assert per_model["TimeXer"]["root_cause"] == "not_in_serving_roster"
+    assert per_model["GNN::challenger"]["root_cause"] == "challenger_not_selected"
+
+
+def test_route_reports_a_serving_model_it_never_read(monkeypatch):
+    _stub_lifecycle(monkeypatch, {"models": {"NewFamily": {"version": "v1"}}}, [])
+    per_model = asyncio.run(model_pool.compute_weekly_ic(
+        model_pool.ComputeWeeklyICRequest(run_date="2026-11-26")))["per_model_ic"]
+    assert per_model["NewFamily"] == {"status": "not_tracked", "root_cause": "serving_model_not_tracked", "n_samples": 0}
+
+
+def _previous_version_rows():
+    rows = _champion_rows(days=6)
+    for row in rows:
+        row["forecast_data"] = row["forecast_data"].replace(VERSION, "v20261011204631")
+    return rows
+
+
+def _run_label_gap(monkeypatch, unlabelled):
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, _previous_version_rows())
+    requests = []
+
+    def tail(reqs, anchor):
+        requests.extend(reqs)
+        return {name: list(unlabelled) for name, _version, _lower in reqs}
+
+    monkeypatch.setattr(model_pool, "_load_serving_version_dates", tail)
+    request = model_pool.ComputeWeeklyICRequest(run_date="2026-11-26", min_samples=20, min_dates=5)
+    return asyncio.run(model_pool.compute_weekly_ic(request))["per_model_ic"][MODEL], requests
+
+
+def test_promotion_label_gap_is_awaiting_labels_not_a_version_mismatch(monkeypatch):
+    # Right after a promotion every labelled row is the previous version; the serving version's rows exist
+    # but their labels are not known yet. Only that unlabelled tail is read, after the newest labelled date.
+    info, requests = _run_label_gap(monkeypatch, ["2026-11-20", "2026-11-23"])
+    assert requests == [(MODEL, VERSION, "2026-11-09")]  # newest labelled prediction_date 11/08 + 1 day
+    assert (info["root_cause"], info["gate_root_cause"]) == (
+        "awaiting_labels_for_serving_version", "artifact_version_mismatch")
+    coverage = info["serving_version_coverage"]
+    assert coverage["labelled_dates"] == 0 and coverage["first_prediction_date"] == "2026-11-20"
+    assert coverage["label_lag_sample"] == {"prediction_date": "2026-11-08", "known_date": "2026-11-15"}
+
+
+def test_serving_version_without_any_row_stays_a_version_mismatch(monkeypatch):
+    info, _ = _run_label_gap(monkeypatch, [])
+    assert info["root_cause"] == "artifact_version_mismatch" and "gate_root_cause" not in info
+    assert info["serving_version_coverage"]["first_prediction_date"] is None
+
+
+def test_labelled_serving_rows_need_no_tail_read(monkeypatch):
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, _champion_rows(days=3))
+    monkeypatch.setattr(model_pool, "_load_serving_version_dates", lambda reqs, anchor: pytest.fail("tail read"))
+    info = asyncio.run(model_pool.compute_weekly_ic(model_pool.ComputeWeeklyICRequest(
+        run_date="2026-11-26", min_samples=20, min_dates=5)))["per_model_ic"][MODEL]
+    assert info["root_cause"] == "date_coverage_low"
+    assert info["serving_version_coverage"]["labelled_dates"] == 3
+    assert info["serving_version_coverage"]["first_prediction_date"] == "2026-11-03"

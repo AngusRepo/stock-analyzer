@@ -166,3 +166,23 @@ def test_non_calendar_run_date_is_rejected(monkeypatch, run_date):
 def test_lookback_days_is_bounded(lookback_days):
     with pytest.raises(ValidationError):
         model_pool.ComputeWeeklyICRequest(lookback_days=lookback_days)
+
+
+def test_serving_version_dates_read_is_a_bounded_index_range(monkeypatch):
+    # OPS-IC-ROLLING-NONE follow-up: the unlabelled-tail read seeks idx_pred_date_model_stock by date range
+    # (never SCAN) and returns only the serving version's dates through the anchor.
+    anchor = date(2026, 11, 10)
+    conn = _database(anchor)
+    client = _SqliteClient(conn)
+    monkeypatch.setattr(model_pool, "LEARNING_D1_CLIENT", client)
+
+    out = model_pool._load_serving_version_dates(
+        [("LightGBM", "LightGBM-v1", "2026-11-08"), ("TabM", "TabM-old", "2026-11-01")], anchor)
+
+    assert out["LightGBM"] and all("2026-11-08" <= day <= "2026-11-10" for day in out["LightGBM"])
+    assert all(day <= "2026-11-10" for day in out["TabM"])
+    assert len(client.calls) == 2
+    for sql, params in client.calls:
+        plan = " ".join(str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params))
+        assert "idx_pred_date_model_stock" in plan and "SCAN" not in plan, plan
+    assert model_pool._load_serving_version_dates([], anchor) == {}

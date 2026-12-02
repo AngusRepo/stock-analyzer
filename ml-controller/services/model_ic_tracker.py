@@ -36,11 +36,16 @@ IC_TARGET_SEMANTIC_VERSION = LABEL_SCHEMA_VERSION
 
 
 def tracked_model_names() -> tuple[str, ...]:
+    """Every name a published roster can serve (alpha_model_roster.SERVABLE_MODELS, so TimeXer and the R33
+    market-conditioner names too) plus the legacy `::challenger` shadow names. Which of them the serving pool
+    holds is decided per run (compute_weekly_ic_from_rows `serving_models`)."""
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS
+
     challengers = tuple(
         f"{name}::challenger"
         for name in (*ACTIVE_ARTIFACT_CHALLENGER_MODELS, *EXPERIMENTAL_SHADOW_MODELS)
     )
-    return ALPHA_PREDICTION_MODELS + challengers
+    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_CHALLENGER_MODELS) + challengers
 
 
 def _as_float(value: Any) -> float | None:
@@ -242,11 +247,18 @@ def compute_weekly_ic_from_rows(
     expected_artifact_versions: dict[str, str] | None = None,
     expected_artifact_identities: dict[str, dict[str, str]] | None = None,
     row_identity_required: frozenset[str] | set[str] | None = None,
+    serving_models: frozenset[str] | set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Gate track (serving version only) plus a diagnostics-only `ic_by_version` per model.
 
     `row_identity_required` names models whose rows must carry the expected artifact id + checksum even when
     the row attests none (a champion whose version the registry does not bind to the serving artifact alone).
+
+    `serving_models` (the serving pool's roster plus the selected challengers) marks every other tracked name
+    `status=not_serving`: a model the published roster dropped (12/1: XGBoost, PatchTST, iTransformer after the
+    11/24 core4 cutover, DLinear replaced by TimeXer) or a challenger slot with no selected candidate has no
+    serving version, so it is not a missing IC. Its rows still feed `ic_by_version`; the lineage root cause the
+    gate track would have reported stays in `gate_root_cause`.
 
     `ic_by_version` reuses the same deduplicated rows in memory (no extra read) and
     the same label/target/identity/min_dates rules. No gate, promotion or registry
@@ -285,6 +297,16 @@ def compute_weekly_ic_from_rows(
             serving_identity=(expected_artifact_identities or {}).get(name),
             serving_identity_required=name in (row_identity_required or ()),
         )
+    if serving_models is not None:
+        for name, info in out.items():
+            if name in serving_models:
+                continue
+            # No expected version, so the gate track rejected every row; never a computed IC.
+            info["gate_root_cause"] = info.get("root_cause")
+            info["status"] = "not_serving"
+            info["root_cause"] = (
+                "challenger_not_selected" if name.endswith(CHALLENGER_SUFFIX) else "not_in_serving_roster")
+            info.pop("ic", None)
     return out
 
 
@@ -621,6 +643,63 @@ def _compute_ic(
             "segments": segment_diag,
         }
     return out
+
+
+# Gate root causes that, for a serving version whose rows exist but carry no known label yet, only mean the
+# labels have not matured: every labelled row in the window is a previous version (artifact_version_mismatch),
+# no labelled row exists at all (prediction_missing), or the labelled rows are not verified yet.
+_AWAITING_LABEL_GATE_CAUSES = frozenset({"artifact_version_mismatch", "prediction_missing", "verification_missing"})
+AWAITING_LABELS_CAUSE = "awaiting_labels_for_serving_version"
+
+
+def serving_version_coverage(rows: list[dict[str, Any]], name: str, version: str) -> dict[str, Any]:
+    """What the labelled rows (the weekly IC read: verification_label_known_date <= anchor) show for one serving
+    model: the serving version's labelled prediction dates and the latest label lag sample (prediction_date ->
+    verification_label_known_date of the model's newest labelled row, any version). Labels mature in date order,
+    so with any labelled serving date the earliest one is the version's first prediction date in the window."""
+    labelled: set[str] = set()
+    newest: dict[str, Any] | None = None
+    for row in rows:
+        if str(row.get("model_name") or "") != name:
+            continue
+        day = _prediction_date(row)
+        if prediction_artifact_lineage(row)[0] == version:
+            labelled.add(day)
+        if newest is None or day > _prediction_date(newest):
+            newest = row
+    sample = None
+    if newest is not None and str(newest.get("verification_label_known_date") or "").strip():
+        sample = {"prediction_date": _prediction_date(newest),
+                  "known_date": str(newest.get("verification_label_known_date"))[:10]}
+    return {
+        "version": version,
+        "labelled_dates": len(labelled),
+        "first_prediction_date": min(labelled) if labelled else None,
+        "latest_labelled_prediction_date": _prediction_date(newest) if newest is not None else None,
+        "label_lag_sample": sample,
+    }
+
+
+def apply_serving_version_coverage(
+    per_model_ic: dict[str, dict[str, Any]], coverage: dict[str, dict[str, Any]],
+) -> None:
+    """Attach `serving_version_coverage` and tell a promotion's label gap from a version that never served.
+
+    `coverage[name]["unlabelled_dates"]` (sorted prediction dates of serving-version rows with no known label yet,
+    read only for a model with no labelled serving date) turns a lineage / missing root cause into
+    AWAITING_LABELS_CAUSE; with no serving-version row at all the gate cause stays (a real version mismatch)."""
+    for name, facts in coverage.items():
+        info = per_model_ic.get(name)
+        if not isinstance(info, dict):
+            continue
+        unlabelled = list(facts.get("unlabelled_dates") or [])
+        if facts.get("first_prediction_date") is None and unlabelled:
+            facts["first_prediction_date"] = unlabelled[0]
+        info["serving_version_coverage"] = facts
+        if (info.get("status") != "computed" and not facts.get("labelled_dates") and unlabelled
+                and info.get("root_cause") in _AWAITING_LABEL_GATE_CAUSES):
+            info["gate_root_cause"] = info.get("root_cause")
+            info["root_cause"] = AWAITING_LABELS_CAUSE
 
 
 def apply_weekly_ic_to_pool(

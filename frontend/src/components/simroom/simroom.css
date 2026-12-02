@@ -18,6 +18,11 @@
 .simroom .sr-kpi { display: flex; align-items: center; gap: 6px; background: var(--sr-card); border: 1px solid var(--sr-border); border-radius: 6px; padding: 4px 10px; font-size: 13px; color: var(--sr-sub); white-space: nowrap; }
 .simroom .sr-kpi b { font-size: 18px; color: var(--sr-fg); font-weight: 600; }
 .simroom .sr-kpi.trend { margin-left: auto; }
+/* 大盤三格（加權／櫃買／台指期）：字級用 rem，跟著根字級縮放；過期淡化。 */
+.simroom .sr-kpi.mkt { flex-wrap: wrap; row-gap: 0; }
+.simroom .sr-kpi.mkt .chg { font-size: 0.75rem; }
+.simroom .sr-kpi.mkt.stale b, .simroom .sr-kpi.mkt.stale .chg { opacity: .5; }
+.simroom .sr-kpi.mkt .chip.stale { font-size: 0.75rem; }
 
 /* 上方卡：時段分頁＋KPI 數字列＋狀態小字，一張卡內用細線分隔 */
 .simroom .sr-head { margin-bottom: 10px; overflow: hidden; }

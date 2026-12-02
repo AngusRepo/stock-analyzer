@@ -59,6 +59,14 @@ subscription_recovery: dict[str, dict] = {}
 orderbook_watch_rejections: dict[str, dict] = {}
 stop_watches: dict[str, dict] = {}
 stop_breaches: dict[str, dict] = {}
+# Display-only market tickers (TAIEX / OTC index / TXF near month). Kept apart from
+# last_ticks so they never feed execution quotes, heartbeat, minute bars or stop latches.
+market_ticks: dict[str, dict] = {}
+market_subscriptions: dict[str, dict] = {}
+_market_subscribe_thread: threading.Thread | None = None
+_market_tickers_disabled_reason: str | None = None  # process-lifetime circuit breaker
+_market_last_skip_reason: str | None = None
+_market_last_skip_at: str | None = None
 _state_lock = threading.RLock()
 _session_call_lock = threading.Lock()
 _broker_query_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shioaji-broker-query")
@@ -746,6 +754,401 @@ def normalize_stock_tick(tick, callback_epoch: int) -> dict:
     }
 
 
+MARKET_TICKER_KEYS = ("taiex", "otc", "txf")
+# shioaji 1.8.0 index contracts: TSE weighted index IX0001, OTC index IX0043.
+_MARKET_INDEX_CODES = {"IX0001": "taiex", "IX0043": "otc"}
+# Index subscriptions only support QuoteType.Quote (QuoteIdxV1 via on_quote_idx_v1);
+# TXF near month uses Tick (TickFOPv1 via on_tick_fop_v1). TXFR1 resolves to the live month.
+_MARKET_CONTRACT_LOOKUP = {"taiex": ("TSE", "IX0001"), "otc": ("OTC", "IX0043")}
+_MARKET_CALLBACK_KEYS = {"on_quote_idx_v1": ("taiex", "otc"), "on_tick_fop_v1": ("txf",)}
+
+
+# Total stream subscription cap (tick + board bidask + odd bidask). Market tickers keep
+# this headroom free so stock subscriptions always win.
+MARKET_SUBSCRIPTION_HEADROOM = 10
+
+
+def market_tickers_enabled() -> bool:
+    return os.environ.get("SHIOAJI_MARKET_TICKERS_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def stream_subscription_limit() -> int:
+    return _env_int("SHIOAJI_STREAM_SUBSCRIPTION_LIMIT", 200, 10, 200)
+
+
+def market_display_max_age_seconds() -> int:
+    return _env_int("SHIOAJI_MARKET_DISPLAY_MAX_AGE_SECONDS", 900, 90, 3600)
+
+
+def market_key_for_tick(tick) -> str | None:
+    """Map an index quote / TXF tick to its display key; stock codes never match."""
+    code = str(getattr(tick, "code", "") or "").strip().upper()
+    key = _MARKET_INDEX_CODES.get(code)
+    if key:
+        return key
+    if code.startswith("TXF"):
+        return "txf"
+    return None
+
+
+def _market_float(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def normalize_market_tick(key: str, tick, callback_epoch: int, source: str) -> dict | None:
+    price = _market_float(getattr(tick, "close", None))
+    if price is None or price <= 0:
+        return None
+    price_chg = _market_float(getattr(tick, "price_chg", None))
+    change_rate = _market_float(getattr(tick, "pct_chg", None))
+    if price_chg is None:
+        # QuoteIdxV1 has close/reference but no price_chg or pct_chg.
+        reference = _market_float(getattr(tick, "reference", None))
+        if reference is not None and reference > 0:
+            price_chg = price - reference
+    if change_rate is None and price_chg is not None and price - price_chg > 0:
+        change_rate = price_chg / (price - price_chg) * 100
+    tick_datetime = getattr(tick, "datetime", None)
+    return {
+        "key": key,
+        "code": str(getattr(tick, "code", "") or ""),
+        "price": price,
+        "price_chg": round(price_chg, 4) if price_chg is not None else None,
+        "change_rate": round(change_rate, 4) if change_rate is not None else None,
+        "timestamp": tick_datetime.isoformat() if tick_datetime is not None else None,
+        "updated_at": datetime.now(TW_TZ).isoformat(),
+        "session_epoch": callback_epoch,
+        "source": source,
+    }
+
+
+def record_market_tick(key: str, tick, callback_epoch: int, source: str) -> bool:
+    """Write one display-only market tick; never touches execution caches."""
+    try:
+        entry = normalize_market_tick(key, tick, callback_epoch, source)
+    except Exception as exc:
+        print(f"[Shioaji] Market tick ignored key={key} source={source}: {exc}")
+        return False
+    if entry is None:
+        return False
+    with _state_lock:
+        if callback_epoch != _session_epoch or _process_poisoned:
+            return False
+        market_ticks[key] = entry
+    return True
+
+
+def register_market_callbacks(current_api, callback_epoch: int) -> list[str]:
+    """Register index quote (on_quote_idx_v1) and FOP tick (on_tick_fop_v1) callbacks.
+
+    Each registration is independent and failure-tolerant: a missing decorator or
+    an SDK error is logged and skipped so stock callbacks and login are untouched.
+    """
+    registered: list[str] = []
+    if not market_tickers_enabled():
+        return registered
+
+    def market_callback(source: str, allowed: tuple[str, ...]):
+        def callback(*args):
+            if not args:
+                return
+            tick = args[-1]  # accept (exchange, tick) as well as (tick,)
+            key = market_key_for_tick(tick)
+            if key in allowed:
+                record_market_tick(key, tick, callback_epoch, source)
+        return callback
+
+    for name, allowed in _MARKET_CALLBACK_KEYS.items():
+        decorator = getattr(current_api, name, None)
+        if not callable(decorator):
+            continue
+        try:
+            decorator()(market_callback(name, allowed))
+            registered.append(name)
+        except Exception as exc:
+            print(f"[Shioaji] Market callback registration skipped: {name} error={exc}")
+    return registered
+
+
+def _contract_from_group(group, *names: str):
+    for name in names:
+        for lookup in (
+            lambda: group[name],
+            lambda: group.get(name),
+            lambda: getattr(group, name),
+        ):
+            try:
+                contract = lookup()
+            except Exception:
+                contract = None
+            if contract is not None and not isinstance(contract, (str, bytes, int, float)):
+                return contract
+    return None
+
+
+def _txf_near_month_contract(futures):
+    try:
+        group = getattr(futures, "TXF")
+    except Exception:
+        return None
+    if group is None:
+        return None
+    contract = _contract_from_group(group, "TXFR1")
+    if contract is not None:
+        return contract
+    # Fallback: earliest delivery that has not expired, skipping continuous R1/R2 aliases.
+    today = get_tw_now().date().isoformat()
+    candidates = []
+    try:
+        for item in group:
+            code = str(getattr(item, "code", "") or "")
+            delivery = str(getattr(item, "delivery_date", "") or "").replace("/", "-")
+            if not code or code.endswith(("R1", "R2")) or not delivery or delivery < today:
+                continue
+            candidates.append((delivery, code, item))
+    except Exception:
+        return None
+    return min(candidates, key=lambda row: (row[0], row[1]))[2] if candidates else None
+
+
+def resolve_market_contract(current_api, key: str):
+    contracts = current_api.Contracts
+    if key in _MARKET_CONTRACT_LOOKUP:
+        exchange, code = _MARKET_CONTRACT_LOOKUP[key]
+        try:
+            group = getattr(contracts.Indexs, exchange)
+        except Exception:
+            group = None
+        contract = _contract_from_group(group, code) if group is not None else None
+        return contract if contract is not None else _contract_from_group(contracts.Indexs, code)
+    if key == "txf":
+        return _txf_near_month_contract(contracts.Futures)
+    return None
+
+
+def _market_subscription_block_reason() -> str | None:
+    """Why market tickers must not take the streaming lane now (None = clear).
+
+    Stock / order-book work always wins: every active watch symbol must already
+    have a confirmed depth in this epoch, and no recovery may be inflight or in
+    backoff, before a display-only subscribe is allowed.
+    """
+    now = time.time()
+    with _state_lock:
+        if _process_poisoned:
+            return "process_poisoned"
+        if _streaming_control_inflight:
+            return "streaming_lane_busy"
+        if market_risk_proxy_symbol() not in subscribed:
+            return "stock_path_warming"
+        for recovery_key, state in subscription_recovery.items():
+            if bool(state.get("inflight")) or now < float(state.get("next_attempt_at") or 0.0):
+                return f"orderbook_recovery_pending:{recovery_key}"
+        for lot_type in ("board_lot", "odd_lot"):
+            depth_store = _depth_store(lot_type)
+            for symbol in active_orderbook_watch_symbols(lot_type):
+                depth = depth_store.get(symbol) or {}
+                if not (depth.get("bid_prices") and depth.get("ask_prices")
+                        and depth.get("session_epoch") == _session_epoch):
+                    return f"orderbook_unconfirmed:{lot_type}:{symbol}"
+        used = len(subscribed) + len(bidask_subscribed) + len(odd_bidask_subscribed)
+        budget = stream_subscription_limit() - MARKET_SUBSCRIPTION_HEADROOM
+        if used + len(MARKET_TICKER_KEYS) > budget:
+            return f"subscription_budget:{used}+{len(MARKET_TICKER_KEYS)}>{budget}"
+    return None
+
+
+def _note_market_skip(reason: str) -> None:
+    global _market_last_skip_reason, _market_last_skip_at
+    with _state_lock:
+        changed = reason != _market_last_skip_reason
+        _market_last_skip_reason = reason
+        _market_last_skip_at = get_tw_now().isoformat()
+    if changed:
+        print(f"[Shioaji] Market ticker subscribe skipped (display only): {reason}")
+
+
+def _subscribe_market_contract(key: str, epoch: int) -> dict:
+    import shioaji as sj
+    current_api = api
+    if not current_api or not connected or _process_poisoned or epoch != _session_epoch:
+        return {"ok": False, "error": "session_changed"}
+    contract = resolve_market_contract(current_api, key)
+    if contract is None:
+        return {"ok": False, "error": "contract_not_found"}
+    quote_type = sj.constant.QuoteType.Tick if key == "txf" else sj.constant.QuoteType.Quote
+    try:
+        current_api.quote.subscribe(
+            contract,
+            quote_type=quote_type,
+            version=sj.constant.QuoteVersion.v1,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{quote_type}:{str(exc)[:200]}"}
+    code = str(getattr(contract, "code", "") or "")
+    with _state_lock:
+        if epoch == _session_epoch:
+            state = market_subscriptions.setdefault(key, {})
+            state.update({"epoch": epoch, "code": code, "quote_type": str(quote_type), "last_error": None})
+    print(f"[Shioaji] Market ticker subscribed: {key} code={code} type={quote_type}")
+    return {"ok": True, "error": None}
+
+
+def ensure_market_ticker_subscriptions() -> list[str]:
+    """Idempotently subscribe TAIEX / OTC / TXF display tickers once per session epoch.
+
+    Runs through run_streaming_control (never run_broker_query), so a slow or
+    failing subscribe can only time out and back off; it never poisons the
+    process, and it is skipped whenever the stock path holds or needs the lane.
+    A streaming-control timeout trips a process-lifetime breaker so a hung SDK
+    subscribe can hold the lane at most once. Call via
+    schedule_market_ticker_subscriptions() so the watchdog never waits on it.
+    """
+    global _market_tickers_disabled_reason
+    if not market_tickers_enabled() or _market_tickers_disabled_reason:
+        return []
+    if not api or not connected or not _quote_session_up or _process_poisoned:
+        return []
+    if not is_market_hours():
+        return []
+    subscribed_now: list[str] = []
+    for key in MARKET_TICKER_KEYS:
+        now = time.time()
+        with _state_lock:
+            epoch = _session_epoch
+            state = market_subscriptions.setdefault(key, {})
+            if state.get("epoch") == epoch:
+                continue
+            if state.get("attempt_epoch") != epoch:
+                state.update({"attempt_epoch": epoch, "attempts": 0, "next_attempt_at": 0.0})
+            if now < float(state.get("next_attempt_at") or 0.0):
+                continue
+        block_reason = _market_subscription_block_reason()
+        if block_reason:
+            _note_market_skip(block_reason)
+            break
+        timeouts_before = _streaming_control_timeout_count
+        try:
+            result = run_streaming_control(
+                lambda key=key, epoch=epoch: _subscribe_market_contract(key, epoch),
+                f"market_subscribe:{key}",
+            )
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)[:240]}
+        if result is None:
+            if _streaming_control_timeout_count > timeouts_before:
+                with _state_lock:
+                    _market_tickers_disabled_reason = f"streaming_control_timeout:{key}"
+                print(f"[Shioaji] Market tickers disabled for this process after subscribe timeout: {key}")
+                break
+            result = {"ok": False, "error": "streaming_control_busy"}
+        with _state_lock:
+            state = market_subscriptions.setdefault(key, {})
+            if result.get("ok"):
+                subscribed_now.append(key)
+                continue
+            attempts = int(state.get("attempts") or 0) + 1
+            state["attempts"] = attempts
+            state["last_error"] = result.get("error")
+            state["next_attempt_at"] = time.time() + min(600.0, 60.0 * (2 ** (attempts - 1)))
+        print(f"[Shioaji] Market ticker subscribe failed (display only): {key} attempts={attempts} error={result.get('error')}")
+    return subscribed_now
+
+
+def _market_keys_due() -> bool:
+    now = time.time()
+    with _state_lock:
+        for key in MARKET_TICKER_KEYS:
+            state = market_subscriptions.get(key) or {}
+            if state.get("epoch") == _session_epoch:
+                continue
+            if state.get("attempt_epoch") == _session_epoch and now < float(state.get("next_attempt_at") or 0.0):
+                continue
+            return True
+    return False
+
+
+def schedule_market_ticker_subscriptions() -> bool:
+    """Non-blocking watchdog hook: start one background subscribe pass when clear."""
+    global _market_subscribe_thread
+    if not market_tickers_enabled() or _market_tickers_disabled_reason:
+        return False
+    if not api or not connected or not _quote_session_up or _process_poisoned or not is_market_hours():
+        return False
+    if not _market_keys_due():
+        return False
+    block_reason = _market_subscription_block_reason()
+    if block_reason:
+        _note_market_skip(block_reason)
+        return False
+    with _state_lock:
+        if _market_subscribe_thread and _market_subscribe_thread.is_alive():
+            return False
+        thread = threading.Thread(
+            target=ensure_market_ticker_subscriptions,
+            name="shioaji-market-ticker-subscribe",
+            daemon=True,
+        )
+        _market_subscribe_thread = thread
+    thread.start()
+    return True
+
+
+def market_display_snapshot(now: datetime | None = None) -> dict:
+    """Read-only market ticker projection; None when missing, stale or from an old session."""
+    now = now or get_tw_now()
+    max_age = market_display_max_age_seconds()
+    result: dict[str, dict | None] = {key: None for key in MARKET_TICKER_KEYS}
+    with _state_lock:
+        if not connected or _process_poisoned:
+            return result
+        for key in MARKET_TICKER_KEYS:
+            entry = market_ticks.get(key)
+            if not entry or entry.get("session_epoch") != _session_epoch:
+                continue
+            source_time = parse_quote_time(entry.get("timestamp"))
+            if source_time is None:
+                continue
+            age = (now - source_time).total_seconds()
+            if age < -5 or age > max_age:
+                continue
+            result[key] = {
+                "code": entry.get("code"),
+                "price": entry.get("price"),
+                "price_chg": entry.get("price_chg"),
+                "change_rate": entry.get("change_rate"),
+                "source_time": source_time.isoformat(),
+            }
+    return result
+
+
+def market_ticker_health_summary() -> dict:
+    with _state_lock:
+        tickers = {
+            key: {
+                "subscribed": (market_subscriptions.get(key) or {}).get("epoch") == _session_epoch,
+                "code": (market_subscriptions.get(key) or {}).get("code"),
+                "attempts": int((market_subscriptions.get(key) or {}).get("attempts") or 0),
+                "last_error": (market_subscriptions.get(key) or {}).get("last_error"),
+                "last_tick_at": (market_ticks.get(key) or {}).get("updated_at"),
+            }
+            for key in MARKET_TICKER_KEYS
+        }
+        return {
+            "enabled": market_tickers_enabled(),
+            "disabled_reason": _market_tickers_disabled_reason,
+            "last_skip_reason": _market_last_skip_reason,
+            "last_skip_at": _market_last_skip_at,
+            "subscription_count": len(subscribed) + len(bidask_subscribed) + len(odd_bidask_subscribed),
+            "subscription_limit": stream_subscription_limit(),
+            "tickers": tickers,
+        }
+
+
 def _active_stop_watch(symbol: str, now: float | None = None) -> dict | None:
     current = time.time() if now is None else now
     watch = stop_watches.get(symbol)
@@ -950,6 +1353,8 @@ def init_shioaji():
                 stat["bid_levels"] = len(bid_prices)
                 stat["ask_levels"] = len(ask_prices)
                 _confirm_orderbook_recovery(symbol, depth_store[symbol], lot_type)
+
+        register_market_callbacks(api, callback_epoch)
 
     except Exception as e:
         print(f"[Shioaji] Init failed: {e}")
@@ -1246,6 +1651,10 @@ def _watchdog_loop() -> None:
             _watchdog_once()
         except Exception as e:
             print(f"[Shioaji] Watchdog failed: {e}")
+        try:
+            schedule_market_ticker_subscriptions()
+        except Exception as e:
+            print(f"[Shioaji] Market ticker subscribe skipped: {e}")
 
 
 def start_watchdog() -> None:
@@ -1414,6 +1823,7 @@ def health():
         "watchdog_alive": watchdog_alive,
         "orderbook_watch": orderbook_health,
         "orderbook_recovery": orderbook_recovery_health_summary(),
+        "market_tickers": market_ticker_health_summary(),
         "subscription_healthy": subscription_healthy,
         "execution_ready": execution_ready,
         "reconnect_count": _reconnect_count,
@@ -1523,7 +1933,12 @@ def display_quotes(req: BatchRequest, authorization: str | None = Header(default
                 data[symbol] = {key: tick.get(key) for key in
                                 ("price", "price_chg", "change_rate", "timestamp")}
                 data[symbol]["source_time"] = source_time.isoformat()
-    return {"data": data, "source": "streaming_display_cache", "executable": False}
+    return {
+        "data": data,
+        "market": market_display_snapshot(now) if market_tickers_enabled() else None,
+        "source": "streaming_display_cache",
+        "executable": False,
+    }
 
 
 @app.post("/snapshots")

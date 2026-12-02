@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  axisPosition, buildCompletedRow, buildSimRow, CONDITION_KEYS, countByStatus, defaultView, detailDuplicates, formatQuoteAge, isClosedDay, marketTrend,
+  axisPosition, buildCompletedRow, buildMarketTickers, buildSimRow, CONDITION_KEYS, countByStatus, defaultView, detailDuplicates, formatQuoteAge, isClosedDay, marketTrend,
   postOutcome, selectSimQuote, sessionPhase, sortRows, staleQuoteLabel, twClock,
 } from './simroomModel'
 import fs from 'node:fs'
@@ -351,4 +351,28 @@ test('detail card hides a value only when a checked condition shows the same thr
   const flagged = buildSimRow(item({ ml_entry_price: 1500 }), quote, NOW)
   assert.ok(flagged.refFlag)
   assert.deepEqual([...detailDuplicates(flagged)].sort(), ['finalizedAt', 'limitUp', 'orh', 'weight'])
+})
+
+test('market tickers: values, missing data and 90-second stale rule', () => {
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const cells = buildMarketTickers({
+    taiex: { price: 23456.78, change: 123.45, change_pct: 0.53, as_of: iso(NOW - 5_000), code: 'IX0001' },
+    otc: { price: 260.5, change: -1.5, change_pct: -0.57, as_of: iso(NOW - 91_000) },
+    txf: null,
+  }, NOW)
+  assert.deepEqual(cells.map((c) => c.label), ['加權', '櫃買', '台指期'])
+  assert.equal(cells[0].price, 23456.78)
+  assert.equal(cells[0].stale, false)
+  assert.equal(cells[0].digits, 2)
+  assert.equal(cells[1].stale, true, 'older than 90s is marked stale')
+  assert.match(cells[1].title, /舊/)
+  assert.equal(cells[2].price, null)
+  assert.equal(cells[2].digits, 0)
+  assert.match(cells[2].title, /期貨行情權限/)
+  // Old Worker / proxy without market, or 503: all three show「—」.
+  for (const market of [null, undefined, {}]) {
+    assert.deepEqual(buildMarketTickers(market, NOW).map((c) => c.price), [null, null, null])
+  }
+  assert.equal(buildMarketTickers({ taiex: { price: 0, change: null, change_pct: null, as_of: iso(NOW) } }, NOW)[0].price, null)
+  assert.equal(buildMarketTickers({ taiex: { price: 1, change: null, change_pct: null, as_of: 'bad' } }, NOW)[0].price, null)
 })

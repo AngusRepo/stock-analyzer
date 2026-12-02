@@ -507,6 +507,15 @@ def serving_snapshot(query) -> dict | None:
 
 
 # ------------------------------------------------------------------------------------------------ challengers
+# OOF-evidence-only arms (X-DEC-HY 2026-12-02: mkt18 = mkt16 + the HY credit proxy). The walk-forward runs their
+# slots (ml-service market_conditioner.OOF_ONLY_ARMS) and their fold evidence stays in the cohort manifest, but
+# they are never roster candidates: alpha_model_roster (L3 source identity) and the Worker roster do not know
+# the alias, so admitting one would need a new Paper grant.
+R33_OOF_ONLY_CHALLENGER_ARMS = ("mkt18",)
+R33_OOF_ONLY_CHALLENGER_SLOTS = frozenset(f"{short}_{arm}" for short in ("lgbm", "et", "tabm")
+                                          for arm in R33_OOF_ONLY_CHALLENGER_ARMS)
+
+
 def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str, dict]]:
     """Fold OOF rows and per-fold attestations of the cohort's market-conditioner challengers
     (windows[].challenger_metrics, GCS-only). Every ready artifact is checksum-verified and must name
@@ -523,6 +532,8 @@ def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str
         source_cohort = str(window.get("source_cohort_id") or cohort_id)
         test_start = str((window.get("test_range") or [None])[0])[:10]
         for slot, metric in sorted((window.get("challenger_metrics") or {}).items()):
+            if slot in R33_OOF_ONLY_CHALLENGER_SLOTS:
+                continue  # evidence stays in the cohort manifest; never a roster candidate
             name = R33_CHALLENGER_SLOTS.get(slot)
             if name is None:
                 raise ValueError(f"r33_challenger_slot_unknown:{slot}")

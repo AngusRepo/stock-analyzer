@@ -584,7 +584,7 @@ def _train_dense_purged_oof(
             signal_idx = calendar.index(signal_date)
             needed.update(calendar[max(0, signal_idx - seq_len + 1):signal_idx + 1])
         needed_dates = sorted(needed)
-        series, market_receipt = variate_series(market, needed_dates)
+        series, market_receipt = variate_series(market, needed_dates, train_dates=train_dates)
         market_by_date = {uid: dict(zip(needed_dates, values)) for uid, values in series.items()}
         train_rows = train_rows + [{"unique_id": uid, "ds": idx, "y": float(by_date[day])}
                                    for uid, by_date in market_by_date.items() for idx, day in enumerate(train_dates)]

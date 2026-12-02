@@ -96,6 +96,8 @@ def test_timexer_arm_trains_on_the_formal_timexer_fold_payload(monkeypatch, time
     request = seen["spawns"][0]
     family = request["family_payloads"]["TimeXer"]
     assert set(family) >= {"run_date", "dataset_snapshot", "settings", "exogenous"}
+    # The market arms' blocks are bound to the prep the folds read (app.research_market_arms.cohort_blocks).
+    assert request["prep_manifest_checksum"] == family["dataset_snapshot"]["manifest_checksum"]
     folds = {p["window_id"]: p for p in request["fold_payloads"]}
     assert seen["timexer"]
     for wid, formal in seen["timexer"].items():
@@ -107,7 +109,9 @@ def test_timexer_arm_trains_on_the_formal_timexer_fold_payload(monkeypatch, time
 
 
 def test_explicit_arm_subset_and_deadline_forwarded(monkeypatch, timexer_roster):
-    _, seen = _run(monkeypatch, research_arms=["GNN_LEAKY"], research_arms_deadline_utc="2026-12-07T04:00:00+00:00")
+    _, seen = _run(monkeypatch, research_arms=["GNN_LEAKY"], research_arms_deadline_utc="2026-12-07T04:00:00+00:00",
+                   research_arms_timexer_parallel=2)
+    assert seen["spawns"][0]["research_arms_timexer_parallel"] == 2
     assert seen["spawns"][0]["arms"] == ["GNN_LEAKY"]
     assert seen["spawns"][0]["family_payloads"].keys() == {"GNN"}
     assert seen["spawns"][0]["research_arms_deadline_utc"] == "2026-12-07T04:00:00+00:00"

@@ -3325,10 +3325,11 @@ def _wf_fold_train_payload(payload: dict, window: dict, *, cohort_id: str, batch
 
 def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manifest_path: str, profile_schema: str,
                          fold_cohort_id: str, batch_count, full137, feature_semantic: str, generation_mode: str,
-                         timexer_fields: dict | None = None):
+                         timexer_fields: dict | None = None, prep_manifest_checksum: str | None = None):
     """Spawn research_arm_orchestrator for an R33 cohort; returns the call id or None. Never raises: a research
     arm must not fail or delay the formal walk-forward (its outcome lives under research_ab/ only).
-    timexer_fields: the run_date / dataset_snapshot the formal TimeXer fold payload adds (TimeXer arms only)."""
+    timexer_fields: the run_date / dataset_snapshot the formal TimeXer fold payload adds (TimeXer arms only).
+    prep_manifest_checksum: the prep manifest every formal fold read; the market arms' blocks must come from it."""
     try:
         from app.formal_feature_contract import R33_PROFILE
         from app.research_arms import enabled_arms
@@ -3356,8 +3357,10 @@ def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manife
             "family_payloads": {name: {**release_model_payload(name, schema_version=profile_schema),
                                        **((timexer_fields or {}) if name == "TimeXer" else {})}
                                 for name in sorted(families)},
+            **({"prep_manifest_checksum": prep_manifest_checksum} if prep_manifest_checksum else {}),
             **{key: payload[key] for key in ("research_arms_deadline_utc", "research_arms_gpu_parallel",
-                                             "research_arms_max_wait_s") if payload.get(key) is not None},
+                                             "research_arms_timexer_parallel", "research_arms_max_wait_s")
+               if payload.get(key) is not None},
         }
         # Bounded: a hung spawn RPC must not hold the formal walk-forward's return.
         from concurrent.futures import ThreadPoolExecutor
@@ -3393,14 +3396,8 @@ def research_arm_orchestrator(request: dict) -> dict:
         return await functions[name].spawn.aio(payload)
 
     async def market_blocks(base_models: list[str]) -> dict:
-        # The W4(a) blocks from the cohort's own prep manifest (the one every fold read), as the formal
-        # walk-forward builds them for the market challengers.
-        from app.research_data_arms import prep_manifest
-        from app.research_market_arms import build_blocks
-        prefix = str((request.get("fold_payloads") or [{}])[0].get("prep_gcs_prefix") or "")
-        manifest = prep_manifest(bucket, prefix)
-        return await asyncio.to_thread(build_blocks, bucket, manifest,
-                                       with_formal_history="iTransformer" in base_models)
+        from app.research_market_arms import cohort_blocks
+        return await asyncio.to_thread(cohort_blocks, bucket, request, base_models)
     return asyncio.run(run(request, bucket=bucket, launch=launch, market_blocks=market_blocks))
 
 
@@ -4267,7 +4264,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                          generation_mode=generation_mode,
                          timexer_fields={"run_date": payload.get("knowledge_cutoff_date") or prep_manifest.get("source_business_date"),
                                          "dataset_snapshot": {"manifest_path": prep_manifest_path,
-                                                              "manifest_checksum": prep_manifest_checksum}})
+                                                              "manifest_checksum": prep_manifest_checksum}},
+                         prep_manifest_checksum=prep_manifest_checksum)
 
     return {
         "gcs_path": gcs_path,

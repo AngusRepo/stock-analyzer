@@ -311,7 +311,8 @@ def test_itransformer_market_tokens_join_training_and_every_context_but_are_neve
     assert stock_rows == formal_seen["train"][0]  # the stock panel is the formal one
     assert seen["train"][1] == formal_seen["train"][1] + 9
     calendar = out["research_market"]["train_calendar"]
-    series, _ = rma.variate_series(conditioner, days[days.index(calendar[0]):days.index(calendar[1]) + 1])
+    train_days = days[days.index(calendar[0]):days.index(calendar[1]) + 1]
+    series, _ = rma.variate_series(conditioner, train_days, train_dates=train_days)
     assert sorted({r["unique_id"] for r in market_rows}) == sorted(series)
     assert [r["y"] for r in market_rows if r["unique_id"] == "__mkt__us_vix"] == series["__mkt__us_vix"]
     assert max(calendar[:2]) <= fold["train_end"]  # training never sees a test-period market value
@@ -333,13 +334,36 @@ def test_itransformer_context_market_window_ends_on_the_signal_date(monkeypatch)
             "generation_mode": "purged_oof", "feature_semantic_version": FEATURE131_SEMANTIC}
     conditioner, _ = rma.conditioner_for("iTransformer", "mkt9", blocks(days))
     payload = {**ra.arm_payload(fold, "iTransformer_MKT9", family_payload={}), ra.MARKET_PAYLOAD_KEY: conditioner}
-    _, seen, _ = _nf_case(monkeypatch, payload, days)
+    out, seen, _ = _nf_case(monkeypatch, payload, days)
     test_days = [d for d in days if fold["test_start"] <= d <= fold["test_end"]]
     position = conditioner["blocks"]["history"]["columns"].index("us_vix")
+    stats = out["research_market"]["variate_scaling_stats"]["us_vix"]  # train-date stats, applied unchanged
+    assert out["research_market"]["variate_scaling_train_range"][1] <= fold["train_end"]
     for signal_date, df in zip(test_days, seen["context"]):
         vix = df[df["unique_id"] == "__mkt__us_vix"].sort_values("ds")["y"].tolist()
         i = days.index(signal_date)
-        assert vix == [conditioner["blocks"]["history"]["values"][d][position] for d in days[i - 7:i + 1]]
+        raw = [conditioner["blocks"]["history"]["values"][d][position] for d in days[i - 7:i + 1]]
+        assert vix == pytest.approx([(v - stats["mean"]) / stats["std"] for v in raw], abs=1e-12)
+
+
+def test_itransformer_variate_scaling_reads_the_train_dates_only():
+    days = _days(60)
+    sealed = blocks(days)
+    conditioner, _ = rma.conditioner_for("iTransformer", "mkt9", sealed)
+    series, receipt = rma.variate_series(conditioner, days, train_dates=days[:40])
+    changed = {}
+    for name, block in sealed.items():  # the post-train values change: the scaling and train inputs do not
+        values = {day: (row if day <= days[39] else [None if v is None else v * 7 + 3 for v in row])
+                  for day, row in block["values"].items()}
+        changed[name] = mc.seal_block(name, block["columns"], values)
+    later, _ = rma.conditioner_for("iTransformer", "mkt9", changed)
+    later2, receipt2 = rma.variate_series(later, days, train_dates=days[:40])
+    assert receipt2["variate_scaling_stats"] == receipt["variate_scaling_stats"]
+    assert any(later2[uid][40:] != series[uid][40:] for uid in series)
+    for uid in series:
+        assert later2[uid][:40] == series[uid][:40]
+        train = np.asarray(series[uid][:40])
+        assert abs(train.mean()) < 1e-9 and (train.std() == 0 or abs(train.std() - 1) < 1e-9)
 
 
 # ------------------------------------------------------------------------------------------------ GNN
@@ -415,6 +439,23 @@ def test_gnn_market_arm_changes_node_features_only(monkeypatch, alias, width):
 
 
 # ------------------------------------------------------------------------------------------------ runner
+def test_cohort_blocks_come_only_from_the_prep_manifest_the_folds_read(monkeypatch):
+    from app import research_data_arms
+    built = []
+    monkeypatch.setattr(research_data_arms, "prep_manifest",
+                        lambda bucket, prefix: {"manifest_checksum": "now", "prefix": prefix})
+    monkeypatch.setattr(rma, "build_blocks", lambda bucket, manifest, *, with_formal_history:
+                        built.append((manifest["prefix"], with_formal_history)) or {"history": {}})
+    request = {"fold_payloads": [{"prep_gcs_prefix": "prep/x"}]}
+    for expected in (None, "then"):  # missing or rebuilt since the folds read it: no block is built
+        with pytest.raises(ValueError, match="research_market_prep_manifest_not_the_cohorts"):
+            rma.cohort_blocks(object(), {**request, **({"prep_manifest_checksum": expected} if expected else {})},
+                              ["GNN"])
+    assert not built
+    assert rma.cohort_blocks(object(), {**request, "prep_manifest_checksum": "now"}, ["GNN", "iTransformer"])
+    assert built == [("prep/x", True)]
+
+
 def _bucket(values=None):
     from tests.test_research_ab_runner import Bucket
     return Bucket(values)

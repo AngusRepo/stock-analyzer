@@ -99,6 +99,19 @@ def build_blocks(bucket, prep_manifest: dict, *, with_formal_history: bool) -> d
     return blocks
 
 
+def cohort_blocks(bucket, request: dict, base_models) -> dict:
+    """The blocks for a research run: from the prep manifest the cohort's folds read (request
+    prep_manifest_checksum, set by the walk-forward), as the formal walk-forward builds them for the market
+    challengers. A prep rebuilt since then raises (the runner records every market arm failed)."""
+    from .research_data_arms import prep_manifest
+    prefix = str((request.get("fold_payloads") or [{}])[0].get("prep_gcs_prefix") or "")
+    manifest = prep_manifest(bucket, prefix)
+    expected = request.get("prep_manifest_checksum")
+    if not expected or manifest.get("manifest_checksum") != expected:
+        raise ValueError("research_market_prep_manifest_not_the_cohorts")
+    return build_blocks(bucket, manifest, with_formal_history="iTransformer" in set(base_models))
+
+
 def conditioner_for(base_model: str, arm: str, blocks) -> tuple[dict | None, str | None]:
     """What a fold trainer needs for (base, arm), or why the arm cannot run on these blocks."""
     try:
@@ -181,16 +194,36 @@ def apply_sequence_exogenous(X: np.ndarray, dates, conditioner: dict) -> tuple[n
     return out, names, receipt
 
 
-def variate_series(conditioner: dict, dates: list[str]) -> tuple[dict[str, list[float]], dict]:
-    """iTransformer: {variate id: values aligned to `dates`} for every market column of the arm."""
+def variate_series(conditioner: dict, dates: list[str], *, train_dates: list[str] | None = None
+                   ) -> tuple[dict[str, list[float]], dict]:
+    """iTransformer: {variate id: values aligned to `dates`} for every market column of the arm.
+
+    train_dates: each variate is z-scored with the mean / std of its train_dates values only (std 0 -> 1). The
+    market tokens are also NeuralForecast targets (multivariate loss on the raw scale, scaler identity), so an
+    unscaled column (breadth counts, foreign net amounts) would otherwise outweigh every stock in the loss."""
     names = variate_columns(conditioner["arm"])
     daily, receipt = filled_daily(conditioner, names)
     missing = sorted({day for name in names for day in dates if day not in daily[name]})
     if missing:  # a date the block does not carry is never filled
         raise ValueError(f"market_conditioner_dates_uncovered:{len(missing)}/{len(dates)}:{missing[0]}")
     series = {SEQUENCE_VARIATE_PREFIX + name: [daily[name][day] for day in dates] for name in names}
+    scaling = None
+    if train_dates is not None:
+        if not train_dates or any(day not in daily[name] for name in names for day in train_dates):
+            raise ValueError("market_variate_train_dates_uncovered")
+        scaling = {}
+        for name in names:
+            train = np.asarray([daily[name][day] for day in train_dates], dtype=np.float64)
+            mean, std = float(train.mean()), float(train.std())
+            std = std if math.isfinite(std) and std > 0 else 1.0
+            uid = SEQUENCE_VARIATE_PREFIX + name
+            series[uid] = [(value - mean) / std for value in series[uid]]
+            scaling[name] = {"mean": mean, "std": std}
     return series, {**receipt, "arm": conditioner["arm"], "variates": names,
-                    "variate_names_sha256": hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest()}
+                    "variate_names_sha256": hashlib.sha256(json.dumps(names, separators=(",", ":")).encode()).hexdigest(),
+                    **({"variate_scaling": "train_dates_zscore", "variate_scaling_stats": scaling,
+                        "variate_scaling_train_range": [train_dates[0], train_dates[-1], len(train_dates)]}
+                       if scaling is not None else {})}
 
 
 def is_market_variate(unique_id) -> bool:

@@ -32,6 +32,7 @@ from .model_validation import build_model_cpcv_evidence
 
 from .target_rank_scope import GLOBAL_CROSS_SECTIONAL_RANK_VERSION, recompute_global_cross_sectional_rank
 from .training_policy import (
+    MARKET_CONDITIONER_RELEASE_MODE,
     build_model_feature_policy_metadata,
     build_model_training_config_attestation,
 )
@@ -466,8 +467,22 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     if (feature_semantic == FEATURE131_SEMANTIC and list(feature_names) != list(FEATURES131)
             and research_transform_receipt is None):
         raise ValueError("formal131_training_inventory_mismatch")
+    # Market research arm (app.research_market_arms): the arm's block columns (and drops) after the 131-column
+    # check, as market_conditioner.apply_block does for the tabular challengers. x_raw stays the formal matrix:
+    # the date graphs are built from it, so only the node features change.
+    market = research_arms.market_conditioner(payload)
+    market_receipt = None
+    if market is not None:
+        from .market_conditioner import apply_block
+        x_market, market_names, market_receipt = apply_block(x_raw, dates, feature_names, market)
+        market_keep = np.asarray([i for i, name in enumerate(feature_names) if name not in market_receipt["dropped"]],
+                                 dtype=np.int64)
+        x_market_added = np.asarray(x_market[:, len(market_keep):], dtype=np.float32)
+        del x_market
     from .full_fit_scope import row_mask
     finite_mask = np.isfinite(y) & np.isfinite(target_returns) & row_mask(payload, dates, label_known_dates)
+    if market is not None:
+        x_market_added = x_market_added[finite_mask]
     x_raw = x_raw[finite_mask]
     y = np.clip(y[finite_mask], 0.0, 1.0).astype(np.float32)
     target_returns = target_returns[finite_mask]
@@ -530,6 +545,20 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     scale_fallback_report: dict = {}
     x, medians, scales = _robust_standardize(x_raw[train_idx], x_raw, clip_value=standardization_clip,
                                              scale_fallback=scale_fallback, fallback_report=scale_fallback_report)
+    edge_x = x
+    if market is not None:
+        # Per-column standardization: the arm's matrix is the formal standardized columns it keeps plus its block
+        # columns standardized the same way. Edges keep the formal 131 columns (edge_x).
+        x_added, medians_added, scales_added = _robust_standardize(
+            x_market_added[train_idx], x_market_added, clip_value=standardization_clip)
+        del x_market_added
+        x = np.concatenate([x[:, market_keep], x_added], axis=1)
+        medians = np.concatenate([medians[market_keep], medians_added])
+        scales = np.concatenate([scales[market_keep], scales_added])
+        del x_added
+        feature_names = list(market_names)
+        market_receipt = {**market_receipt, "graph_edges": "formal131_standardized_columns",
+                          "node_feature_count": int(x.shape[1])}
     stage_timings["standardize_s"] = round(time.time() - stage_t0, 3)
     train_groups = _group_by_date(train_idx, dates)
     test_groups = _group_by_date(test_idx, dates)
@@ -545,18 +574,19 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
     stage_t0 = time.time()
     train_graphs, train_graph_report = _build_graph_snapshots(
         train_groups,
-        x=x,
+        x=edge_x,
         sectors=sectors,
         top_k=edge_top_k,
         threshold=edge_threshold,
     )
     test_graphs, test_graph_report = _build_graph_snapshots(
         test_groups,
-        x=x,
+        x=edge_x,
         sectors=sectors,
         top_k=edge_top_k,
         threshold=edge_threshold,
     )
+    del edge_x
     stage_timings["build_graphs_s"] = round(time.time() - stage_t0, 3)
     print(
         f"[GNNTrain] graph cache train={train_graph_report} test={test_graph_report} "
@@ -770,12 +800,15 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
             MODEL_NAME,
             feature_names,
             selection_evidence={"selection_method": "production_artifact"},
-            feature_release_mode=payload.get("feature_release_mode") or payload.get("candidate_type"),
+            # A market arm's inputs are a W4(a) arm inventory (checked there), never the formal 131.
+            feature_release_mode=(MARKET_CONDITIONER_RELEASE_MODE if market is not None
+                                  else payload.get("feature_release_mode") or payload.get("candidate_type")),
         ),
         **({"model_training_config_attestation": training_config_attestation} if training_config_attestation else {}),
         "training_params": training_params,
         "stage_timings": stage_timings,
-        **({"research_arm": {**research, "data_transform_receipt": research_transform_receipt}}
+        **({"research_arm": {**research, "data_transform_receipt": research_transform_receipt,
+                             **({"market_receipt": market_receipt} if market_receipt is not None else {})}}
            if research is not None else {}),
     }, prep_lineage)
     stage_t0 = time.time()
@@ -835,4 +868,5 @@ def train_graphsage_universal(payload: dict | None = None) -> dict[str, Any]:
 
         "oof_artifact": oof_artifact,
         "elapsed_s": round(time.time() - t0, 3),
+        **({"research_market": market_receipt} if market_receipt is not None else {}),
     }

@@ -34,13 +34,16 @@ def _run(monkeypatch, *, spawn=None, **extra):
         out = fake_publish(bucket, manifest)
         return {**out, "manifest": {**out["manifest"], "status": "ready"}}
     monkeypatch.setattr(publisher, "publish_oof_manifest", publish_ready)
-    seen = {"gnn": {}, "spawns": [], "published_at_spawn": []}
-    real = modal_app.train_gnn_graphsage_universal.remote.aio
+    seen = {"gnn": {}, "timexer": {}, "spawns": [], "published_at_spawn": []}
+    for name, key in (("train_gnn_graphsage_universal", "gnn"), ("train_timexer_universal", "timexer")):
+        real = getattr(modal_app, name)
 
-    async def gnn(payload):
-        seen["gnn"][payload["window_id"]] = copy.deepcopy(payload)
-        return await real(payload)
-    monkeypatch.setattr(modal_app, "train_gnn_graphsage_universal", SimpleNamespace(remote=SimpleNamespace(aio=gnn)))
+        def wrap(real, key):
+            async def call(payload):
+                seen[key][payload["window_id"]] = copy.deepcopy(payload)
+                return await real.remote.aio(payload)
+            return SimpleNamespace(remote=SimpleNamespace(aio=call), get_current_stats=getattr(real, "get_current_stats", None))
+        monkeypatch.setattr(modal_app, name, wrap(real, key))
 
     def default_spawn(request):
         seen["spawns"].append(copy.deepcopy(request))
@@ -84,6 +87,23 @@ def test_arms_spawned_once_after_publication_with_the_formal_fold_payloads(monke
         arm = research_arms.arm_payload(folds[wid], "GNN_LEAKY", family_payload=family)
         changed = {k for k in arm if arm.get(k) != formal.get(k)}
         assert changed == {"output_model_version", "version", "gnn_conv2_activation", research_arms.PAYLOAD_KEY}
+
+
+def test_timexer_arm_trains_on_the_formal_timexer_fold_payload(monkeypatch, timexer_roster):
+    """A TimeXer arm's payload is the formal TimeXer fold payload (run_date and dataset_snapshot included) plus
+    only its version and spec; the market conditioner is added by the runner, never stored in the request."""
+    _, seen = _run(monkeypatch)
+    request = seen["spawns"][0]
+    family = request["family_payloads"]["TimeXer"]
+    assert set(family) >= {"run_date", "dataset_snapshot", "settings", "exogenous"}
+    folds = {p["window_id"]: p for p in request["fold_payloads"]}
+    assert seen["timexer"]
+    for wid, formal in seen["timexer"].items():
+        assert formal == {**folds[wid], **family}
+        arm = research_arms.arm_payload(folds[wid], "TimeXer_MKT9", family_payload=family)
+        assert {k for k in arm if arm.get(k) != formal.get(k)} == {"output_model_version", "version",
+                                                                    research_arms.PAYLOAD_KEY}
+    assert research_arms.MARKET_PAYLOAD_KEY not in json.dumps(request, default=str)
 
 
 def test_explicit_arm_subset_and_deadline_forwarded(monkeypatch, timexer_roster):

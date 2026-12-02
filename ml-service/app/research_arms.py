@@ -22,7 +22,9 @@ over the formal family's own fold payload together with the arm's payload_config
 - names its OOF and artifacts with spec["alias"] and writes them under spec["output_prefix"]
   (oof_output_prefix / artifact_folder below), never the formal family's paths;
 - applies DATA_TRANSFORMS[spec["data_transform"]] (when set) right after it has loaded the prep,
-  where app.market_conditioner.apply_block sits for the market challengers.
+  where app.market_conditioner.apply_block sits for the market challengers;
+- for a market arm (spec["market_arm"], app.research_market_arms) reads the conditioner the runner built from
+  the cohort's sealed capture at payload[MARKET_PAYLOAD_KEY] (market_conditioner(payload)).
 """
 from __future__ import annotations
 
@@ -31,20 +33,31 @@ from typing import Any, Callable
 
 SCHEMA = "research-arm-registry-v1"
 PAYLOAD_KEY = "research_arm"
-# Modal timeout of train_research_arm_gpu / _cpu. The runner starts a fold only when this much time is left
-# before its deadline, so even an input the runner lost (crash, spawn timeout) ends before the deadline.
+# Modal timeout of train_research_arm_gpu / _cpu. The runner starts a fold only when its function's timeout
+# (FUNCTION_TIMEOUTS) is left before its deadline, so even an input the runner lost (crash, spawn timeout) ends
+# before the deadline.
 FUNCTION_TIMEOUT_S = 3600
 # GCS: <RESEARCH_PREFIX>/<cohort_id>/... (fold OOF: oof/<cohort_id>/<fold>/<alias>.npz, written by
 # app.oof_lineage.save_oof_prediction_artifact with gcs_prefix=<RESEARCH_PREFIX>/<cohort_id>).
 RESEARCH_PREFIX = "research_ab"
 GPU_FUNCTION = "train_research_arm_gpu"
 CPU_FUNCTION = "train_research_arm_cpu"
-MODAL_FUNCTIONS = (GPU_FUNCTION, CPU_FUNCTION)
+# TimeXer: its formal R33 folds took 3476-6018 s on an L4 (11/07 cohort), past FUNCTION_TIMEOUT_S.
+TIMEXER_FUNCTION = "train_research_arm_timexer"
+MODAL_FUNCTIONS = (GPU_FUNCTION, CPU_FUNCTION, TIMEXER_FUNCTION)
+FUNCTION_TIMEOUTS = {GPU_FUNCTION: FUNCTION_TIMEOUT_S, CPU_FUNCTION: FUNCTION_TIMEOUT_S, TIMEXER_FUNCTION: 10800}
 # Formal families an arm can be based on, and the function family each one runs in.
 BASE_FUNCTIONS = {
     "GNN": GPU_FUNCTION, "TabM": GPU_FUNCTION, "PatchTST": GPU_FUNCTION, "iTransformer": GPU_FUNCTION,
-    "LightGBM": CPU_FUNCTION, "ExtraTrees": CPU_FUNCTION,
+    "LightGBM": CPU_FUNCTION, "ExtraTrees": CPU_FUNCTION, "TimeXer": TIMEXER_FUNCTION,
 }
+# payload key of a market arm's conditioner (app.research_market_arms.conditioner_for); never in the spec, so
+# the spec a trainer writes into its metadata stays small.
+MARKET_PAYLOAD_KEY = "research_market_conditioner"
+
+
+def function_timeout_s(function: str) -> int:
+    return FUNCTION_TIMEOUTS[function]
 
 
 @dataclass(frozen=True)
@@ -57,6 +70,7 @@ class ResearchArm:
     payload_config: dict = field(default_factory=dict)  # merged over the family's fold payload
     data_transform: str | None = None  # DATA_TRANSFORMS key (data side), applied after prep load
     owner: str = "model"       # "model" | "data": which agent maintains the entry
+    market_arm: str | None = None  # W4(a) contract arm (mkt0 / mkt9 / mkt16), app.research_market_arms
 
     @property
     def modal_function(self) -> str:
@@ -96,6 +110,31 @@ _ARMS = (
     ResearchArm("LightGBM_ADJTECH", "LightGBM", "C28-11 T4/NEW-73",
                 "scale-free technical columns rebuilt from adjusted OHLC",
                 data_transform="adjusted_technicals", owner="data"),
+    # Market arms (Wei 12/2): the W4(a) contract's arms on the families outside the tabular challengers. Each is
+    # paired with its own formal family. iTransformer has no mkt0 (its formal input is close only, so mkt0 is the
+    # formal model); TimeXer has no mkt0 for budget (one TimeXer arm is ~9-10 L4-hours: 7 folds of 58-100 min).
+    # PatchTST has none: its channels are independent, so an added market channel cannot reach a stock's forecast.
+    ResearchArm("GNN_MKT0", "GNN", "C28-11 market/W4a",
+                "node features without FEATURES131's two market columns; the date graphs stay formal",
+                market_arm="mkt0"),
+    ResearchArm("GNN_MKT9", "GNN", "C28-11 market/W4a",
+                "node features + 7 sealed-capture market columns (TAIEX, US quotes); the date graphs stay formal",
+                market_arm="mkt9"),
+    ResearchArm("GNN_MKT16", "GNN", "C28-11 market/W4a",
+                "node features + mkt9 + 7 breadth/close/foreign columns; the date graphs stay formal",
+                market_arm="mkt16"),
+    ResearchArm("iTransformer_MKT9", "iTransformer", "C28-11 market/W4a",
+                "9 market variate tokens (advance_ratio, us_sentiment_score + mkt9's 7) beside the stock tokens",
+                market_arm="mkt9"),
+    ResearchArm("iTransformer_MKT16", "iTransformer", "C28-11 market/W4a",
+                "16 market variate tokens (mkt9's 9 + 7 breadth/close/foreign) beside the stock tokens",
+                market_arm="mkt16"),
+    ResearchArm("TimeXer_MKT9", "TimeXer", "C28-11 market/W4a",
+                "exogenous FEATURES131 + 7 sealed-capture market columns (TAIEX, US quotes)",
+                market_arm="mkt9"),
+    ResearchArm("TimeXer_MKT16", "TimeXer", "C28-11 market/W4a",
+                "exogenous FEATURES131 + mkt9's 7 + 7 breadth/close/foreign columns",
+                market_arm="mkt16"),
 )
 RESEARCH_ARMS: dict[str, ResearchArm] = {arm.alias: arm for arm in _ARMS}
 
@@ -128,8 +167,16 @@ def validate_registry(arms: dict[str, ResearchArm] | None = None) -> dict[str, R
             raise ValueError(f"research_arm_base_invalid:{alias}")
         if arm.data_transform is not None and arm.data_transform not in DATA_TRANSFORMS:
             raise ValueError(f"research_arm_transform_unregistered:{alias}:{arm.data_transform}")
-        if PAYLOAD_KEY in arm.payload_config:
+        if PAYLOAD_KEY in arm.payload_config or MARKET_PAYLOAD_KEY in arm.payload_config:
             raise ValueError(f"research_arm_payload_key_reserved:{alias}")
+        if arm.market_arm is not None:
+            from .research_market_arms import validate
+            if arm.data_transform is not None or "market_conditioner_arm" in arm.payload_config:
+                raise ValueError(f"research_arm_market_combined:{alias}")
+            try:
+                validate(arm.base_model, arm.market_arm)
+            except ValueError as exc:
+                raise ValueError(f"research_arm_market_invalid:{alias}:{exc}") from exc
     return arms
 
 
@@ -145,7 +192,7 @@ def research_arm_spec(alias: str, *, cohort_id: str) -> dict[str, Any]:
     arm = validate_registry()[alias]
     return {"schema_version": SCHEMA, "alias": arm.alias, "base_model": arm.base_model,
             "compare_to": arm.paired_with, "item": arm.item, "data_transform": arm.data_transform,
-            "output_prefix": cohort_prefix(cohort_id)}
+            "output_prefix": cohort_prefix(cohort_id), **({"market_arm": arm.market_arm} if arm.market_arm else {})}
 
 
 def arm_payload(fold_payload: dict, alias: str, *, family_payload: dict) -> dict[str, Any]:
@@ -197,6 +244,23 @@ def data_transform(payload: dict | None) -> Callable[..., Any] | None:
     if name not in DATA_TRANSFORMS:
         raise ValueError(f"research_arm_transform_unregistered:{name}")
     return DATA_TRANSFORMS[name]
+
+
+def market_conditioner(payload: dict | None) -> dict | None:
+    """A market arm's conditioner, or None. Only a research payload whose spec names a market arm carries one,
+    and that arm must have it: a formal payload with a conditioner or a market arm without one raises."""
+    payload = payload or {}
+    spec = spec_of(payload)
+    conditioner = payload.get(MARKET_PAYLOAD_KEY)
+    arm = (spec or {}).get("market_arm")
+    if arm is None:
+        if conditioner is not None:
+            raise ValueError("research_market_conditioner_outside_market_arm")
+        return None
+    if (not isinstance(conditioner, dict) or conditioner.get("arm") != arm
+            or conditioner.get("base_model") != spec.get("base_model")):
+        raise ValueError(f"research_market_conditioner_missing:{spec.get('alias')}")
+    return conditioner
 
 
 def enabled_arms(payload: dict | None) -> list[str]:

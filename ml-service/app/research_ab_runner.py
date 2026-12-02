@@ -7,7 +7,9 @@ Spawned by walk_forward_orchestrator after the formal OOF manifest is published.
    a formal full-fit for the workspace's GPUs; a formal run still unsettled at the deadline (or at the
    optional max_wait_s) trains nothing and every job is recorded skipped_formal_not_settled;
 2. trains every (arm, fold) in registry order (whole arms first) on the arm's own Modal function, at most
-   gpu_parallel / cpu_parallel at a time, each under the run's hard deadline (cancelled at the deadline);
+   gpu_parallel / cpu_parallel / timexer_parallel at a time, each under the run's hard deadline (cancelled at the
+   deadline). A market arm (app.research_market_arms) gets the conditioner built once from the cohort's sealed
+   capture after the gate; an arm whose block cannot be built is recorded failed and never trained;
 3. writes one receipt per (arm, fold) and a pairwise report (arm vs its formal family's fold OOF), all
    under research_ab/<cohort_id>/. A failure, timeout or cancellation is a receipt, never an exception.
 
@@ -33,6 +35,9 @@ REPORT_SCHEMA = "research-ab-modal-report-v1"
 RUN_SCHEMA = "research-ab-run-v1"
 DEFAULT_GPU_PARALLEL = 2
 DEFAULT_CPU_PARALLEL = 4
+# TimeXer market arms: 14 folds of ~1-1.7 h each. Four L4s finish them in ~4 rounds (the formal full-fit has
+# settled before any research input starts, so its L4s are free); modal_app.train_research_arm_timexer caps it.
+DEFAULT_TIMEXER_PARALLEL = 4
 # How long the runner waits for the formal full-fit to settle (the 11/9 core4 cohort: OOF checks sealed
 # 04:23Z, bundle 12:21Z): up to the deadline. Unsettled, nothing trains.
 DEFAULT_MAX_WAIT_S = float("inf")
@@ -40,8 +45,8 @@ DEFAULT_MAX_WAIT_S = float("inf")
 # rollout may run (release_idle refuses one while any Modal function has a running input). No research input
 # (this orchestrator included) is ever running inside it: the run's hard stop is the next window start after
 # spawn, capped at spawn + DEFAULT_RUNTIME_S (Modal caps a function at 24 h); a run spawned inside a window
-# stops at once. A fold starts only when FUNCTION_TIMEOUT_S still fits before the stop, so even an input the
-# runner lost ends by then. Holidays are not looked up: a holiday only makes the stop earlier than needed.
+# stops at once. A fold starts only when its function's timeout (research_arms.function_timeout_s) still fits
+# before the stop, so even an input the runner lost ends by then. Holidays are not looked up: a holiday only makes the stop earlier than needed.
 DEFAULT_RUNTIME_S = 22 * 3600
 ROLLOUT_WINDOW_UTC = (4, 15)  # [start hour, end hour) UTC, Monday-Friday
 LAUNCH_MARGIN_S = 300         # spawn + queue + cold start, on top of the function timeout
@@ -174,11 +179,31 @@ def plan(request: dict) -> list[dict]:
 
 
 def _receipt(job: dict, *, cohort_id: str, status: str, started: float, clock, **fields) -> dict:
+    arm = research_arms.RESEARCH_ARMS[job["alias"]]
     return {"schema_version": RECEIPT_SCHEMA, "cohort_id": cohort_id, "alias": job["alias"], "fold_id": job["fold_id"],
-            "base_model": research_arms.RESEARCH_ARMS[job["alias"]].base_model,
-            "compare_to": research_arms.RESEARCH_ARMS[job["alias"]].paired_with,
+            "base_model": arm.base_model, "compare_to": arm.paired_with,
+            **({"market_arm": arm.market_arm} if arm.market_arm else {}),
             "modal_function": job["function"], "status": status, "elapsed_s": round(clock() - started, 1),
             "finished_at": _now_iso(clock), **fields}
+
+
+def market_conditioners(jobs: list[dict], blocks) -> dict[str, tuple[dict | None, str | None]]:
+    """alias -> (conditioner, refusal) for every market arm among the jobs."""
+    from .research_market_arms import conditioner_for
+    out = {}
+    for job in jobs:
+        arm = research_arms.RESEARCH_ARMS[job["alias"]]
+        if arm.market_arm and arm.alias not in out:
+            out[arm.alias] = conditioner_for(arm.base_model, arm.market_arm, blocks)
+    return out
+
+
+def _blocks_summary(blocks) -> dict:
+    if not isinstance(blocks, dict) or blocks.get("error"):
+        return {"error": (blocks or {}).get("error") if isinstance(blocks, dict) else "invalid"}
+    return {name: ({"error": block.get("error")} if block.get("error") else
+                   {"block_sha256": block.get("block_sha256"), "days": len(block.get("values") or {})})
+            for name, block in blocks.items() if isinstance(block, dict)}
 
 
 def result_receipt_fields(result: Any) -> dict:
@@ -197,19 +222,23 @@ def result_receipt_fields(result: Any) -> dict:
             "trainer_elapsed_s": result.get("elapsed_s"), "container_elapsed_s": result.get("container_elapsed_s"),
             "dead_zone_share": (metadata.get("metrics") or {}).get("dead_zone_share"),
             "scale_fallback": (metadata.get("feature_standardization") or {}).get("scale_fallback"),
-            "runtime_packages": metadata.get("runtime_packages")}
+            "runtime_packages": metadata.get("runtime_packages"),
+            **({"research_market": result["research_market"]} if result.get("research_market") else {})}
 
 
 async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float, clock,
-                   blocked: str | None = None) -> dict:
+                   blocked: str | None = None, refused: str | None = None) -> dict:
     """One (arm, fold): spawn, wait until the deadline, cancel past it. Writes and returns its receipt.
-    `blocked` (the formal full-fit never settled) records the job without starting it."""
+    `blocked` (the formal full-fit never settled) and `refused` (a market arm whose block is unavailable) record
+    the job without starting it."""
     started = clock()
     call = None
     try:
         if blocked:
             fields = {"status": "skipped_formal_not_settled", "error": blocked}
-        elif deadline - clock() < research_arms.FUNCTION_TIMEOUT_S + LAUNCH_MARGIN_S:
+        elif refused:
+            fields = {"status": "failed", "error": refused}
+        elif deadline - clock() < research_arms.function_timeout_s(job["function"]) + LAUNCH_MARGIN_S:
             fields = {"status": "skipped_deadline", "error": "function_timeout_does_not_fit_before_deadline"}
         else:
             call = await asyncio.wait_for(launch(job["function"], job["payload"]), SPAWN_TIMEOUT_S)
@@ -235,9 +264,12 @@ async def _run_job(job: dict, *, launch, cohort_id: str, bucket, deadline: float
 
 
 async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = time.time,
-              sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep, load_family_oof=None) -> dict:
+              sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep, load_family_oof=None,
+              market_blocks: Callable[[list[str]], Awaitable[dict]] | None = None) -> dict:
     """The whole research run. `launch(function_name, payload)` awaits a spawned call handle
-    (.get.aio(), .cancel.aio(terminate_containers=True))."""
+    (.get.aio(), .cancel.aio(terminate_containers=True)); `market_blocks(base_models)` awaits the cohort's
+    market blocks (app.research_market_arms.build_blocks), called once, after the gate, only when a market arm
+    is planned."""
     cohort_id = str(request["cohort_id"])
     t0 = clock()
     # From the spawn, not this start: an input that queued behind another cohort gets no fresh window.
@@ -263,9 +295,23 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
     # formal run, no training (every job is recorded skipped and the report is partial).
     blocked = None if gate["status"] == "settled" else "formal_full_fit_not_settled"
     jobs = plan(request)
+    conditioners: dict[str, tuple[dict | None, str | None]] = {}
+    market_bases = sorted({research_arms.RESEARCH_ARMS[job["alias"]].base_model for job in jobs
+                           if research_arms.RESEARCH_ARMS[job["alias"]].market_arm})
+    if market_bases and not blocked:
+        try:
+            if market_blocks is None:
+                raise RuntimeError("market_blocks_builder_missing")
+            blocks = await market_blocks(market_bases)
+        except Exception as exc:  # noqa: BLE001 - only the market arms depend on it
+            blocks = {"error": f"{type(exc).__name__}:{str(exc)[:300]}"}
+        conditioners = market_conditioners(jobs, blocks)
+        run_record["market_blocks"] = _blocks_summary(blocks)
     _put(bucket, run_path(cohort_id), {**run_record, "status": "training", "jobs": len(jobs)})
     limits = {research_arms.GPU_FUNCTION: asyncio.Semaphore(int(request.get("research_arms_gpu_parallel") or DEFAULT_GPU_PARALLEL)),
-              research_arms.CPU_FUNCTION: asyncio.Semaphore(DEFAULT_CPU_PARALLEL)}
+              research_arms.CPU_FUNCTION: asyncio.Semaphore(DEFAULT_CPU_PARALLEL),
+              research_arms.TIMEXER_FUNCTION: asyncio.Semaphore(
+                  int(request.get("research_arms_timexer_parallel") or DEFAULT_TIMEXER_PARALLEL))}
 
     async def one(job: dict) -> dict:
         try:
@@ -274,9 +320,12 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
             existing = None
         if existing and existing.get("status") == "ready":
             return {**existing, "reused": True}
+        conditioner, refused = conditioners.get(job["alias"], (None, None))
+        if conditioner is not None:  # what a market arm's trainer reads; never in the stored request
+            job = {**job, "payload": {**job["payload"], research_arms.MARKET_PAYLOAD_KEY: conditioner}}
         async with limits[job["function"]]:
             return await _run_job(job, launch=launch, cohort_id=cohort_id, bucket=bucket, deadline=deadline, clock=clock,
-                                  blocked=blocked)
+                                  blocked=blocked, refused=refused)
     outcomes = await asyncio.gather(*[one(job) for job in jobs], return_exceptions=True)
     receipts = [o if isinstance(o, dict) else _receipt(job, cohort_id=cohort_id, status="failed", started=t0, clock=clock,
                                                         error=f"runner:{type(o).__name__}:{str(o)[:300]}")
@@ -436,7 +485,7 @@ def build_report(request: dict, receipts: list[dict], *, bucket, load_family_oof
         arm = arms[alias]
         entry: dict[str, Any] = {"item": arm.item, "description": arm.description, "base_model": arm.base_model,
                                  "compare_to": arm.paired_with, "payload_config": arm.payload_config,
-                                 "data_transform": arm.data_transform,
+                                 "data_transform": arm.data_transform, "market_arm": arm.market_arm,
                                  "folds": {r["fold_id"]: {k: r.get(k) for k in (
                                      "status", "error", "elapsed_s", "oos_ic", "dead_zone_share", "oof_artifact",
                                      "artifact_checksum")} for r in rows}}

@@ -3324,9 +3324,11 @@ def _wf_fold_train_payload(payload: dict, window: dict, *, cohort_id: str, batch
 
 
 def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manifest_path: str, profile_schema: str,
-                         fold_cohort_id: str, batch_count, full137, feature_semantic: str, generation_mode: str):
+                         fold_cohort_id: str, batch_count, full137, feature_semantic: str, generation_mode: str,
+                         timexer_fields: dict | None = None):
     """Spawn research_arm_orchestrator for an R33 cohort; returns the call id or None. Never raises: a research
-    arm must not fail or delay the formal walk-forward (its outcome lives under research_ab/ only)."""
+    arm must not fail or delay the formal walk-forward (its outcome lives under research_ab/ only).
+    timexer_fields: the run_date / dataset_snapshot the formal TimeXer fold payload adds (TimeXer arms only)."""
     try:
         from app.formal_feature_contract import R33_PROFILE
         from app.research_arms import enabled_arms
@@ -3351,7 +3353,9 @@ def _spawn_research_arms(payload: dict, windows: list, *, manifest: dict, manife
             "fold_payloads": [_wf_fold_train_payload(payload, window, cohort_id=fold_cohort_id, batch_count=batch_count,
                                                      full137=full137, feature_semantic=feature_semantic,
                                                      generation_mode=generation_mode) for window in windows],
-            "family_payloads": {name: release_model_payload(name, schema_version=profile_schema) for name in sorted(families)},
+            "family_payloads": {name: {**release_model_payload(name, schema_version=profile_schema),
+                                       **((timexer_fields or {}) if name == "TimeXer" else {})}
+                                for name in sorted(families)},
             **{key: payload[key] for key in ("research_arms_deadline_utc", "research_arms_gpu_parallel",
                                              "research_arms_max_wait_s") if payload.get(key) is not None},
         }
@@ -3382,11 +3386,22 @@ def research_arm_orchestrator(request: dict) -> dict:
     from google.cloud import storage
     from app.research_ab_runner import run
     bucket = storage.Client().bucket(_get_gcs_bucket_name())
-    functions = {"train_research_arm_gpu": train_research_arm_gpu, "train_research_arm_cpu": train_research_arm_cpu}
+    functions = {"train_research_arm_gpu": train_research_arm_gpu, "train_research_arm_cpu": train_research_arm_cpu,
+                 "train_research_arm_timexer": train_research_arm_timexer}
 
     async def launch(name: str, payload: dict):
         return await functions[name].spawn.aio(payload)
-    return asyncio.run(run(request, bucket=bucket, launch=launch))
+
+    async def market_blocks(base_models: list[str]) -> dict:
+        # The W4(a) blocks from the cohort's own prep manifest (the one every fold read), as the formal
+        # walk-forward builds them for the market challengers.
+        from app.research_data_arms import prep_manifest
+        from app.research_market_arms import build_blocks
+        prefix = str((request.get("fold_payloads") or [{}])[0].get("prep_gcs_prefix") or "")
+        manifest = prep_manifest(bucket, prefix)
+        return await asyncio.to_thread(build_blocks, bucket, manifest,
+                                       with_formal_history="iTransformer" in base_models)
+    return asyncio.run(run(request, bucket=bucket, launch=launch, market_blocks=market_blocks))
 
 
 def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
@@ -3410,6 +3425,10 @@ def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
         if gpu and base == "iTransformer":
             from app.itransformer_training import train_itransformer_universal as _train_itr
             return _train_itr(payload)
+        if gpu and base == "TimeXer":
+            # The formal train_timexer_universal body (app.timexer_job.run) in this container.
+            from app.timexer_job import run as _run_timexer
+            return _run_timexer(payload)
         if not gpu and base in ("LightGBM", "ExtraTrees"):
             # Tree arms (data side): app.research_tree.train_research_tree_fold(payload) owns the tree fold.
             from app.research_tree import train_research_tree_fold
@@ -3459,6 +3478,27 @@ def train_research_arm_cpu(payload: dict) -> dict:
     billing_start = _input_billing_start()
     _setup_env()
     result = _research_arm_fold(payload, gpu=False)
+    result = result if isinstance(result, dict) else {"error": "research_arm_result_invalid"}
+    result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+    return result
+
+
+# TimeXer arms: the formal train_timexer_universal's resources (L4, 2 CPU, 16 GiB); its R33 folds took 58-100 min
+# (11/07 cohort), so the timeout is app.research_arms.FUNCTION_TIMEOUTS's 3 h, not the 1 h of the other arms.
+@app.function(
+    cpu=2,
+    memory=16384,
+    gpu="L4",
+    timeout=10800,      # app.research_arms.FUNCTION_TIMEOUTS[TIMEXER_FUNCTION]
+    scaledown_window=60,
+    max_containers=4,   # research_ab_runner.DEFAULT_TIMEXER_PARALLEL
+    single_use_containers=True,
+)
+def train_research_arm_timexer(payload: dict) -> dict:
+    """One research arm, one fold, on a TimeXer base."""
+    billing_start = _input_billing_start()
+    _setup_env()
+    result = _research_arm_fold(payload, gpu=True)
     result = result if isinstance(result, dict) else {"error": "research_arm_result_invalid"}
     result["container_elapsed_s"] = _container_elapsed_s(billing_start)
     return result
@@ -4224,7 +4264,10 @@ def walk_forward_orchestrator(payload: dict) -> dict:
     _spawn_research_arms(payload, windows, manifest=manifest, manifest_path=gcs_path, profile_schema=profile_schema,
                          fold_cohort_id=str(payload.get("cohort_id") or f"active8-oof-{start_date}-{end_date}"),
                          batch_count=batch_count, full137=full137, feature_semantic=feature_semantic,
-                         generation_mode=generation_mode)
+                         generation_mode=generation_mode,
+                         timexer_fields={"run_date": payload.get("knowledge_cutoff_date") or prep_manifest.get("source_business_date"),
+                                         "dataset_snapshot": {"manifest_path": prep_manifest_path,
+                                                              "manifest_checksum": prep_manifest_checksum}})
 
     return {
         "gcs_path": gcs_path,

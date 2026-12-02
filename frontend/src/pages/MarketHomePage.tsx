@@ -1,5 +1,4 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { useIsFetching, useQuery } from '@tanstack/react-query'
 import {
   Activity,
@@ -1215,11 +1214,9 @@ function selectHomeRecommendationRows(rows: any[], sortMode: ConfidenceSortMode,
   return sortByConfidence([...buyRows, ...potentialRows].filter(takeUnique), sortMode).slice(0, limit)
 }
 
-// 11/28 Wei：選中標的明細不放在左欄（明細約 3000px 會讓右欄下方整片空白），改到兩欄下方全寬。
-const HomeRecoDetailSlot = createContext<HTMLElement | null>(null)
-
 function RecommendationPanel() {
-  // 列表＋明細區：列只負責選取，選中那檔的完整明細（含 K 線圖）只渲染一份；不分批載入、不展開卡片。
+  // 12/02 Wei：點卡片，明細直接在那張卡片下方展開（同一時間只展開一檔；再點一次收起）。
+  // 明細（含 K 線圖、籌碼補抓）只為展開的那檔渲染一份。
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [sortMode, setSortMode] = useState<ConfidenceSortMode>(DEFAULT_CONFIDENCE_SORT)
   const { data, isLoading, isError, error, refetch } = useQuery({
@@ -1233,8 +1230,7 @@ function RecommendationPanel() {
   const eligibleRows = useMemo(() => selectHomeRecommendationRows(allRows, sortMode), [allRows, sortMode])
   const listState = listRefreshState({ isLoading, isError, hasData: !!data, count: eligibleRows.length })
   const rowKey = (rec: any, index: number) => String(rec?.stock_id ?? rec?.symbol ?? index)
-  const selectedIndex = Math.max(0, eligibleRows.findIndex((rec: any, index: number) => rowKey(rec, index) === selectedKey))
-  const selectedRec = eligibleRows[selectedIndex]
+  const selectedIndex = eligibleRows.findIndex((rec: any, index: number) => rowKey(rec, index) === selectedKey)
   const buyCount = allRows.filter(isBuySignalRecommendation).length
   const potentialBuyCount = allRows.filter((row) => !isBuySignalRecommendation(row) && isPotentialBuyRecommendation(row)).length
   const heatValues = allRows
@@ -1246,18 +1242,40 @@ function RecommendationPanel() {
     setSelectedKey(null)
   }, [data?.date])
 
-  const detailSlot = useContext(HomeRecoDetailSlot)
-  const detailKey = selectedRec ? rowKey(selectedRec, selectedIndex) : undefined
-  const previousDetailKey = useRef(detailKey)
+  const listRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
-    // 點了別檔：明細在下方，畫面上看不到時捲過去（第一次載入不捲）。
-    if (previousDetailKey.current === detailKey) return
-    const firstSelection = previousDetailKey.current === undefined
-    previousDetailKey.current = detailKey
-    if (firstSelection || !detailSlot || selectedKey == null) return
-    const top = detailSlot.getBoundingClientRect().top
-    if (top < 0 || top > window.innerHeight * 0.6) detailSlot.scrollIntoView({ block: 'start', behavior: 'smooth' })
-  }, [detailKey, detailSlot, selectedKey])
+    // 換展開別檔時，上面那檔收起會讓畫面跳動：被點的卡片跑出畫面或太靠下時，捲到卡片頂端。
+    if (selectedKey == null) return
+    const card = Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-home-reco-key]') ?? [])
+      .find((element) => element.dataset.homeRecoKey === selectedKey)
+    if (!card) return
+    const top = card.getBoundingClientRect().top
+    if (top < 0 || top > window.innerHeight * 0.6) card.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [selectedKey])
+
+  const renderCard = (rec: any, index: number) => {
+    const key = rowKey(rec, index)
+    const expanded = index === selectedIndex
+    return (
+      <div key={key} data-home-reco-key={key} className="scroll-mt-16">
+        <RecommendationCardClean
+          rec={rec}
+          rank={index + 1}
+          context="home"
+          selected={expanded}
+          onSelect={() => setSelectedKey(expanded ? null : key)}
+        />
+        {expanded && (
+          <section aria-label={`${rec?.symbol ?? ''} 明細`} className="mt-2">
+            {/* 自己的 Suspense：明細 chunk 第一次載入時只在這裡顯示佔位，不讓整份名單閃成骨架。 */}
+            <Suspense fallback={<div className="h-40 animate-pulse rounded-[18px] border border-white/[0.06] bg-white/[0.035]" />}>
+              <RecommendationCardDetail rec={rec} context="home" />
+            </Suspense>
+          </section>
+        )}
+      </div>
+    )
+  }
 
   return (
     <section className={panelClass('overflow-clip')} data-home-reco-empty={listState === 'empty' || listState === 'empty-stale' ? '' : undefined}>
@@ -1329,41 +1347,14 @@ function RecommendationPanel() {
               ))}
             </div>
           )}>
-            <div className="space-y-3" aria-label="選股推薦名單">
-              {eligibleRows.slice(0, HOME_INITIAL_RECOMMENDATION_LIMIT).map((rec: any, index: number) => (
-                <RecommendationCardClean
-                  key={rowKey(rec, index)}
-                  rec={rec}
-                  rank={index + 1}
-                  context="home"
-                  selected={index === selectedIndex}
-                  onSelect={() => setSelectedKey(rowKey(rec, index))}
-                />
-              ))}
+            <div ref={listRef} className="space-y-3" aria-label="選股推薦名單">
+              {eligibleRows.slice(0, HOME_INITIAL_RECOMMENDATION_LIMIT).map((rec: any, index: number) => renderCard(rec, index))}
               {eligibleRows.length > HOME_INITIAL_RECOMMENDATION_LIMIT && (
                 <DeferredRender className="space-y-3" minHeight={(eligibleRows.length - HOME_INITIAL_RECOMMENDATION_LIMIT) * 88}>
-                  {eligibleRows.slice(HOME_INITIAL_RECOMMENDATION_LIMIT).map((rec: any, offset: number) => {
-                    const index = HOME_INITIAL_RECOMMENDATION_LIMIT + offset
-                    return (
-                      <RecommendationCardClean
-                        key={rowKey(rec, index)}
-                        rec={rec}
-                        rank={index + 1}
-                        context="home"
-                        selected={index === selectedIndex}
-                        onSelect={() => setSelectedKey(rowKey(rec, index))}
-                      />
-                    )
-                  })}
+                  {eligibleRows.slice(HOME_INITIAL_RECOMMENDATION_LIMIT).map((rec: any, offset: number) => renderCard(rec, HOME_INITIAL_RECOMMENDATION_LIMIT + offset))}
                 </DeferredRender>
               )}
             </div>
-            {selectedRec && detailSlot && createPortal(
-              <section aria-label="選中標的明細" className="scroll-mt-16">
-                <RecommendationCardDetail key={detailKey} rec={selectedRec} context="home" />
-              </section>,
-              detailSlot,
-            )}
           </Suspense>
         </div>
       ) : (
@@ -1449,7 +1440,6 @@ function HomeSignInRow({ onLogin }: { onLogin: () => void }) {
 }
 
 export default function MarketHomePage() {
-  const [recoDetailSlot, setRecoDetailSlot] = useState<HTMLDivElement | null>(null)
   const { isAuthenticated, loading: authLoading, login } = useAuth()
   useQuery({
     queryKey: recommendationDailyKey(),
@@ -1483,17 +1473,10 @@ export default function MarketHomePage() {
           /* DeferredRender shows a labelled loading skeleton until the section nears the viewport. */
           <DeferredRender className="sv-home-deferred-section" minHeight={760}>
             {/* 桌機 1:1 並排；當天沒有推薦（名單只剩空狀態一行）時改上下排，避免左欄下方整片空白。 */}
-            <HomeRecoDetailSlot.Provider value={recoDetailSlot}>
             <div className="grid items-start gap-4 xl:has-[[data-home-reco-empty]]:grid-cols-1 xl:grid-cols-2">
               <div className="min-w-0"><RecommendationPanel /></div>
               <div className="min-w-0"><GroupFactorTrajectoryPanel /></div>
             </div>
-            {/* 選中標的明細：兩欄下方全寬；寬螢幕內部區塊排雙欄，交易計畫（K 線）整寬。 */}
-            <div
-              ref={setRecoDetailSlot}
-              className="sv-home-reco-detail mt-4 scroll-mt-16 empty:hidden xl:[&_.sv-card-expanded-content]:grid xl:[&_.sv-card-expanded-content]:grid-cols-2 xl:[&_.sv-card-expanded-content]:items-start xl:[&_.sv-card-expanded-content]:gap-x-5 xl:[&_.sv-card-expanded-content]:gap-y-4 xl:[&_.sv-card-expanded-content>*]:mt-0! xl:[&_[data-detail-wide]]:col-span-2"
-            />
-            </HomeRecoDetailSlot.Provider>
           </DeferredRender>
           )}
         </main>

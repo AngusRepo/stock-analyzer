@@ -34,13 +34,29 @@ export const OPB_REPLAY_BUSY_PERSISTENT_MS = 2 * 3600_000
 export const opbReplayBusySinceKey = (businessDate: string) => `opb:arm-replay:busy-since:${businessDate}`
 export const opbReplayBusyClearedKey = (businessDate: string) => `opb:arm-replay:busy-cleared:${businessDate}`
 
+// warm_start_json (learning 0077) is optional: '{}' or absent (a row from before the migration)
+// means no cutover warm start in that execution.
 type RunReceipt = { status: string; complete: number; progress: number; failed_dates_json: string;
-  deferred_dates_json: string; rejected_dates_json: string; missing_price_dates_json: string; finished_at: string }
+  deferred_dates_json: string; rejected_dates_json: string; missing_price_dates_json: string; finished_at: string;
+  warm_start_json?: string | null }
+// The cutover warm start's own outcome (l4_opb_cutover_warm_start.auto_warm_start), never mixed
+// with the live replay's: rejected = leakage/contract guards newly tripped in that run; running =
+// the newest receipt was written before the warm start and nothing after (the execution died).
+export type WarmOutstanding = { status?: string; rejected?: readonly string[]; failed?: readonly string[];
+  deferred?: readonly string[] }
 type Outstanding = { rejected?: readonly string[]; failed?: readonly string[]; missingPrice?: readonly string[];
   deferred?: readonly string[]; runFailed?: boolean; capped?: boolean; dispatch?: 'busy' | 'dispatch_failed';
-  busyForMs?: number }
+  busyForMs?: number; warm?: WarmOutstanding }
 
 const list = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : []
+export const parseWarmStart = (raw: unknown): WarmOutstanding => {
+  try {
+    const w = JSON.parse(String(raw ?? '{}'))
+    if (!w || typeof w !== 'object' || Array.isArray(w) || w.status == null) return {}
+    return { status: String(w.status), rejected: list(w.rejected_dates), failed: list(w.failed_dates),
+      deferred: list(w.deferred_dates) }
+  } catch { return {} }
+}
 const dates = (raw: unknown): string[] => {
   try { return list(JSON.parse(String(raw ?? '[]'))) } catch { return [] }
 }
@@ -53,7 +69,7 @@ const dates = (raw: unknown): string[] => {
  * tick that could not start an execution.
  */
 export const opbReplayAttention = ({ rejected = [], failed = [], missingPrice = [], deferred = [], runFailed = false,
-  capped = false, dispatch, busyForMs = 0 }: Outstanding) => {
+  capped = false, dispatch, busyForMs = 0, warm = {} }: Outstanding) => {
   const parts = [rejected.length ? `opb_replay_rejected:${rejected.length}` : '',
     failed.length ? `opb_replay_failed:${failed.length}` : '',
     missingPrice.length ? `opb_replay_missing_price:${missingPrice.length}` : '',
@@ -61,7 +77,12 @@ export const opbReplayAttention = ({ rejected = [], failed = [], missingPrice = 
     capped ? 'opb_replay_capped' : '',
     dispatch === 'busy' && busyForMs >= OPB_REPLAY_BUSY_PERSISTENT_MS
       ? `opb_replay_busy_persistent:${Math.floor(busyForMs / 60_000)}m`
-      : dispatch ? `opb_replay_${dispatch}` : ''].filter(Boolean)
+      : dispatch ? `opb_replay_${dispatch}` : '',
+    warm.rejected?.length ? `opb_warm_rejected:${warm.rejected.length}` : '',
+    warm.failed?.length ? `opb_warm_failed:${warm.failed.length}` : '',
+    warm.deferred?.length ? `opb_warm_deferred:${warm.deferred.length}` : '',
+    warm.status === 'failed' ? 'opb_warm_run_failed' : '', warm.status === 'running' ? 'opb_warm_unfinished' : ''
+  ].filter(Boolean)
   return parts.length ? ` attention=${parts.join(',')}` : ''
 }
 
@@ -79,7 +100,10 @@ async function markNight(env: Bindings, businessDate: string, status: string, ou
       ...(reason ? { reason } : {}),
       rejected_dates: outstanding.rejected ?? [], failed_dates: outstanding.failed ?? [],
       missing_price_dates: outstanding.missingPrice ?? [], deferred_dates: outstanding.deferred ?? [],
-      run_failed: Boolean(outstanding.runFailed), capped: Boolean(outstanding.capped) }), { expirationTtl: MARKER_TTL_SECONDS })
+      run_failed: Boolean(outstanding.runFailed), capped: Boolean(outstanding.capped),
+      ...(outstanding.warm?.status ? { warm_start: { status: outstanding.warm.status, rejected_dates: outstanding.warm.rejected ?? [],
+        failed_dates: outstanding.warm.failed ?? [], deferred_dates: outstanding.warm.deferred ?? [] } } : {}) }),
+      { expirationTtl: MARKER_TTL_SECONDS })
   } catch { /* a missing marker only costs one more receipt read */ }
 }
 
@@ -111,7 +135,7 @@ export async function dispatchIndependentOpbReplay(env: Bindings, businessDate: 
         const m = JSON.parse(marker)
         outstanding = { rejected: list(m.rejected_dates), failed: list(m.failed_dates),
           missingPrice: list(m.missing_price_dates), deferred: list(m.deferred_dates), runFailed: Boolean(m.run_failed),
-          capped: Boolean(m.capped) }
+          capped: Boolean(m.capped), warm: parseWarmStart(m.warm_start == null ? null : JSON.stringify(m.warm_start)) }
         reason = m.reason == null ? '' : skipReason(m.reason)
         nightOnly = m.status === 'skipped' && reason === OPB_REPLAY_NIGHT_ONLY_SKIP
       } catch { /* unreadable marker: still done */ }
@@ -120,18 +144,20 @@ export async function dispatchIndependentOpbReplay(env: Bindings, businessDate: 
   } catch { /* no marker readable: check the receipt */ }
   let receipt: RunReceipt | null = null
   try {
-    receipt = await databaseForDataDomain(env, 'learning').prepare(`SELECT status,complete,progress,failed_dates_json,
-        deferred_dates_json,rejected_dates_json,missing_price_dates_json,finished_at FROM l4_opb_arm_replay_runs_v1
+    // Every column: warm_start_json exists only once learning 0077 is applied.
+    receipt = await databaseForDataDomain(env, 'learning').prepare(`SELECT * FROM l4_opb_arm_replay_runs_v1
        WHERE business_date=? ORDER BY finished_at DESC LIMIT 1`).bind(businessDate).first<RunReceipt>()
   } catch { /* unreadable: fall through to dispatch; the job is idempotent */ }
   let outstanding: Outstanding = {}
   if (receipt) {
     const failed = dates(receipt.failed_dates_json)
+    const warm = parseWarmStart(receipt.warm_start_json)
     outstanding = { rejected: dates(receipt.rejected_dates_json), failed, missingPrice: dates(receipt.missing_price_dates_json),
-      deferred: dates(receipt.deferred_dates_json), runFailed: receipt.status === 'failed' && !failed.length }
+      deferred: dates(receipt.deferred_dates_json), runFailed: receipt.status === 'failed' && !failed.length, warm }
     const meta = { business_date: businessDate, status: receipt.status, finished_at: receipt.finished_at,
       progress: Number(receipt.progress ?? 0), failed_dates: outstanding.failed, deferred_dates: outstanding.deferred,
-      rejected_dates: outstanding.rejected, missing_price_dates: outstanding.missingPrice }
+      rejected_dates: outstanding.rejected, missing_price_dates: outstanding.missingPrice,
+      ...(warm.status ? { warm_start: warm } : {}) }
     if (Number(receipt.complete) === 1) {
       // Finished, or no progress: another execution for this business date would repeat the same work.
       await markNight(env, businessDate, receipt.status, outstanding)

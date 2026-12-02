@@ -25,6 +25,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from copy import deepcopy
 from datetime import date, timedelta
+import logging
 
 import numpy as np
 
@@ -33,6 +34,8 @@ from services.r33_ensemble import EVIDENCE_KEY, validate_ensemble
 from services.r33_isotonic_calibration import checksum, pool_scores
 from services.r33_rank_pool import (IDENTITY_FIELDS, POOL_SOURCE, SNAPSHOT_SCHEMA, _evidence, _matrix, _outside_z,
                                     validate_rank_pool)
+
+logger = logging.getLogger(__name__)
 
 WARM_SCHEMA = 'l4-opb-cutover-warm-start-v1'
 EHAT_SOURCE = 'past_only_purged_hinge_v1'
@@ -259,18 +262,28 @@ def redecide_liquidity(recommendations, *, day, pool_symbols, payloads, alpha_po
     return pool
 
 
-def frozen_override(*, day, scores, pool, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
-                    round_trip_cost=None, market_query=None):
+def frozen_override(*, day, scores, pool=None, ensemble, l3_identity, curve, ehat_receipt, alpha_policy=None,
+                    round_trip_cost=None, market_query=None, load_pool=None):
     """runtime/recommendations of the frozen day -> the same day under the new L3.
 
     The rank pool is built against the frozen day's own holdings, and the frozen
     plan's rank pool must come from the same L2 run (no re-screening). Extreme-vol
     skips are re-decided under the new L3's E* gate (alpha_policy: trading:config
     alphaFramework after the switch; round_trip_cost from its fees), and low-liquidity
-    skips under the relative ban over that L2 pool (market_query reads its volumes)."""
+    skips under the relative ban over that L2 pool (market_query reads its volumes).
+    `load_pool(screener_run_id)` instead of `pool` loads that run from the frozen runtime
+    itself, so the day's snapshot is read once (by the replay), not once more for the run id."""
     if market_query is None:
         raise ValueError('l4_opb_warm_start_liquidity_volumes_unavailable')
+    if (pool is None) == (load_pool is None):
+        raise ValueError('l4_opb_warm_start_pool_source_invalid')
     def apply(runtime, recommendations):
+        nonlocal pool
+        if pool is None:
+            run_id = (runtime.get('r33_rank_pool') or {}).get('screener_run_id')
+            if not run_id:
+                raise ValueError('l4_opb_warm_start_l2_pool_mismatch')
+            pool = load_pool(run_id)
         holdings = [h['symbol'] for h in runtime['account']['holdings']]
         snapshot, evidence = warm_rank_pool(day=day, scores=scores, pool=pool, holdings=holdings, ensemble=ensemble,
                                             l3_identity=l3_identity, curve=curve, ehat_receipt=ehat_receipt)
@@ -303,18 +316,38 @@ def frozen_override(*, day, scores, pool, ensemble, l3_identity, curve, ehat_rec
     return apply
 
 
-def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, pool, ensemble, clients, run=None,
-                    alpha_policy=None, round_trip_cost=None):
-    """One pre-cutover day under the new context (row_kind cutover_warm_start)."""
-    from services.l4_opb_arm_replay import replay_day_v3
-    from services.l4_opb_selection import HORIZON_SESSIONS, ROW_CUTOVER_WARM_START, market_proxy
-    sessions = [str(r['date'])[:10] for r in clients['market'].query(
+def business_date_after(cutover_signal_date):
+    """The business date of the first plan under the new L3 (holds must close before it)."""
+    return (date.fromisoformat(cutover_signal_date) + timedelta(days=1)).isoformat()
+
+
+def hold_status(market_query, live, day, business_date):
+    """None when the day's five-session hold closed before `business_date`, else its receipt.
+
+    `immature`: the hold's five sessions are not all in the calendar yet (retry later);
+    `skipped hold_not_closed_before_cutover`: the hold runs past the cutover (final).
+    One indexed calendar read (canonical_market_daily PK prefix of the market proxy)."""
+    from services.l4_opb_selection import HORIZON_SESSIONS, market_proxy
+    sessions = [str(r['date'])[:10] for r in market_query(
         "SELECT date FROM canonical_market_daily WHERE stock_id=? AND source='finlab.price' "
         "AND date>? ORDER BY date LIMIT ?", [market_proxy(live), day, HORIZON_SESSIONS])]
-    if len(sessions) < HORIZON_SESSIONS or sessions[-1] >= cutover_business_date:
+    if len(sessions) < HORIZON_SESSIONS:
+        return {'status': 'immature', 'sessions': len(sessions)}
+    if sessions[-1] >= business_date:
         # After cutover the nightly job never continues an old-L3 day, so only
         # holds that closed before the cutover are booked (complete, five pieces).
         return {'status': 'skipped', 'reason': 'hold_not_closed_before_cutover'}
+    return None
+
+
+def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, table, ensemble, clients, pool=None,
+                    load_pool=None, run=None, alpha_policy=None, round_trip_cost=None):
+    """One pre-cutover day under the new context (row_kind cutover_warm_start); see hold_status."""
+    from services.l4_opb_arm_replay import replay_day_v3
+    from services.l4_opb_selection import ROW_CUTOVER_WARM_START
+    held = hold_status(clients['market'].query, live, day, cutover_business_date)
+    if held is not None:
+        return held
     identity = live['artifact']['l3_identity']
     models = tuple(ensemble['model_order'])
     fold_scores(oof_rows, day, windows, models)
@@ -322,10 +355,405 @@ def replay_warm_day(*, live, day, cutover_business_date, oof_rows, windows, tabl
                                          and r['model_name'] in models}), day, table)
     curve, receipt = past_only_curve(table, day)
     override = frozen_override(day=day, scores=fold_scores(oof_rows, day, windows, models),
-                               pool=pool, ensemble=ensemble, l3_identity=identity, curve=curve, ehat_receipt=receipt,
-                               alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
+                               pool=pool, load_pool=load_pool, ensemble=ensemble, l3_identity=identity, curve=curve,
+                               ehat_receipt=receipt, alpha_policy=alpha_policy, round_trip_cost=round_trip_cost,
                                market_query=clients['market'].query)
     return replay_day_v3(live=live, signal_date=day, business_date=cutover_business_date, paper=clients['paper'],
                          learning=clients['learning'], market=clients['market'], run=run,
                          row_kind=ROW_CUTOVER_WARM_START, frozen_override=override, score_source='fold_oof',
                          artifact=warm_artifact(live['artifact'], day=day, label_known_max=receipt['label_known_date']))
+
+
+# --- Inputs shared by the manual tool (tools/opb_cutover_warm_start.py) and the nightly owner ---
+
+def admission_inputs(raw_config):
+    """Extreme-vol and liquidity re-decisions read the raw trading:config (the switch packet's `after`)."""
+    from services.alpha_framework import raw_alpha_framework
+    from services.r33_ensemble import round_trip_cost
+    return dict(alpha_policy=raw_alpha_framework(raw_config), round_trip_cost=round_trip_cost(raw_config['fees']))
+
+
+def load_warm_inputs(bundle, *, bucket, ops_query):
+    """The new bundle's fold-OOF rows, fold windows and pool score table (one load per run)."""
+    from services.active8_oof_cohort_materializer import load_verified_oof_manifest
+    from services.r33_calibration_job import pool_score_table
+    from services.r33_crossfit_serving import load_bundle_inputs
+    source, oof, pool_by_date = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
+    table = pool_score_table(oof, pool_by_date, models=source['model_order'], variant=source['variant'])
+    manifest, _ = load_verified_oof_manifest(bundle['manifest_path'], bucket=bucket, require_formal_lineage=True)
+    windows = {f"w{w['window_id']}": {'train_end': str(w['train_range'][1]), 'test_start': str(w['test_range'][0]),
+                                      'test_end': str(w['test_range'][1])} for w in manifest['windows']}
+    oof_rows = oof.select('prediction_date', 'symbol', 'model_name', 'raw_score', 'fold_id').to_dicts()
+    return {'table': table, 'windows': windows, 'oof_rows': oof_rows,
+            'oof_days': sorted({r['prediction_date'] for r in oof_rows})}
+
+
+def book_warm_day(*, live, day, cutover_signal_date, inputs, ensemble, clients, admission):
+    """One candidate day, the same way from either path (so both write the same rows).
+
+    `cutover_signal_date` is the signal date of the first plan under the new L3: only holds
+    whose five sessions closed on or before it are warmed. The frozen plan's L2 run is read
+    from its snapshot inside the replay (one snapshot read per day, none for a booked day)."""
+    from services.r33_rank_pool import load_serving_pool
+    if day not in set(inputs['oof_days']):
+        return {'status': 'skipped', 'reason': 'outside_new_bundle_oof'}
+    return replay_warm_day(live=live, day=day, cutover_business_date=business_date_after(cutover_signal_date), oof_rows=inputs['oof_rows'],
+                           windows=inputs['windows'], table=inputs['table'], ensemble=ensemble, clients=clients,
+                           load_pool=lambda run_id: load_serving_pool(clients['ops'].query, signal_date=day,
+                                                                      screener_run_id=run_id),
+                           **admission)
+
+
+# --- Nightly owner: warm start without a switch packet (l4_opb_replay_dispatch.independent_replay) ---
+#
+# Every input the switch packet gave the tool is live state once the cutover is deployed:
+#   policy       trading:config l4Distribution (raw KV; must equal the merged config the
+#                nightly replay keys its context with, else fail closed);
+#   alpha/fees   raw trading:config alphaFramework and fees (the packet's `after`);
+#   ensemble     LEARNING active8_ensemble_artifacts_v1 row of l3_identity.artifact_id,
+#                every identity field and its payload checksum equal to the live l3_identity;
+#   bundle       GCS ensemble.source_bundle.path, sha256 equal to ensemble.source_bundle.sha256;
+#   cutover      the first signal day of the newest run of formal plans carrying the live L3
+#                (none yet: the pipeline date, i.e. the signal date of the next plan; provisional,
+#                so a hold past it is retried, never final).
+# A new context (L3 re-pin, allocator source or policy change) has no warm rows, so it is
+# warmed again; a context with max_observations booked warm days costs two indexed reads.
+
+# Retry-queue namespace of warm days (l4_opb_arm_replay_retry_v1 is the replay's work queue,
+# ordering only; the live context reads only its own key, so the namespaces never mix).
+WARM_QUEUE_PREFIX = 'warm:'
+# Attempts of a warm day that failed for a non-deterministic reason, or took the process down
+# (each attempt is recorded before the day runs), before it is left alone.
+# Deterministic outcomes (outside the OOF, hold past a confirmed cutover, leakage or contract
+# guard) are terminal at once. Engineering bound, not a trading parameter.
+WARM_MAX_ATTEMPTS = 3
+# Plan days scanned below the cutover per wanted warm day (the tool's LIMIT 4 x days).
+WARM_CANDIDATE_FACTOR = 4
+# Days that solve per execution, on top of the live replay's own budget (a warm day costs one
+# live day: snapshot read and every arm solved). Engineering bound.
+WARM_DATES_PER_RUN = 10
+# Wall-time bounds from the execution's start (engineering bounds, not trading parameters):
+# the bundle inputs (GCS OOF, prices, manifest; ~0.57M OPS rows for the L2 pool, ~14 s) are
+# not loaded later than WARM_INPUT_LOAD_DEADLINE_SECONDS, and no day starts later than
+# WARM_START_DEADLINE_SECONDS (checked again after the load), so the last day (~4 min worst,
+# as a live day) ends well inside the job's 3600 s task timeout (deploy_ml_controller.sh
+# OOF_MATERIALIZE_JOB_TIMEOUT). The live receipt is written before the warm start
+# (l4_opb_replay_dispatch.independent_replay), so a timeout here never loses it.
+WARM_INPUT_LOAD_DEADLINE_SECONDS = 30 * 60
+WARM_START_DEADLINE_SECONDS = 40 * 60
+# Plans read per scanned day (an activated replan shares the day). Engineering bound.
+_PLANS_PER_DAY = 3
+
+
+def live_ensemble(learning_query, l3_identity):
+    """The live L3's R33 object from the learning DB, identical to the l3_identity the policy names."""
+    import json
+    rows = learning_query('SELECT payload_json,payload_checksum FROM active8_ensemble_artifacts_v1 '
+                          'WHERE artifact_id=?', [l3_identity.get('artifact_id')])
+    if len(rows) != 1:
+        raise ValueError('l4_opb_warm_start_ensemble_missing')
+    ensemble = validate_ensemble(json.loads(rows[0]['payload_json']))
+    if (rows[0]['payload_checksum'] != ensemble['payload_checksum']
+            or any(l3_identity.get(k) != ensemble.get(k) for k in IDENTITY_FIELDS)):
+        raise ValueError('l4_opb_warm_start_ensemble_identity_mismatch')
+    return ensemble
+
+
+def live_bundle(ensemble, *, bucket):
+    """The sealed monthly bundle the ensemble was built from, byte-checked against the ensemble."""
+    import hashlib
+    import json
+    source = ensemble['source_bundle']
+    raw = bucket.blob(source['path']).download_as_bytes()
+    if hashlib.sha256(raw).hexdigest() != source['sha256']:
+        raise ValueError('l4_opb_warm_start_bundle_checksum_mismatch')
+    bundle = json.loads(raw)
+    if (bundle.get('cohort_id') != ensemble['cohort_id'] or bundle.get('manifest_checksum') != source['manifest_checksum']
+            or (bundle.get('calibration') or {}).get('payload_checksum') != source['source_calibration_checksum']):
+        raise ValueError('l4_opb_warm_start_bundle_identity_mismatch')
+    return bundle
+
+
+def cutover_plan(paper_query, l3_identity, *, through, scan_days, cover_days=None):
+    """(cutover signal date, old plan days newest first, provisional) from the formal plans up to `through`.
+
+    The cutover is the first day of the newest run of plan days whose every activated plan
+    carries the live L3. With no such plan yet it is `through` (the next plan's signal date)
+    and provisional: a hold that runs past it is not final, since the first plan may come later.
+    None when that run spans `cover_days` (default: the scan): live evidence then fills the
+    reward window and warm days could never be selected."""
+    import json
+    rows = paper_query("SELECT signal_date,json_extract(payload_json,'$.l3_identity') AS l3 FROM l4_portfolio_plans_v1 "
+                       "WHERE account_id=1 AND activated=1 AND signal_date<=? ORDER BY signal_date DESC LIMIT ?",
+                       [through, scan_days * _PLANS_PER_DAY])
+    by_day = {}
+    for row in rows:
+        l3 = row['l3']
+        by_day.setdefault(str(row['signal_date']), []).append(json.loads(l3) if isinstance(l3, str) else l3)
+    days = sorted(by_day, reverse=True)
+    live_run = 0
+    while live_run < len(days) and all(l3 == l3_identity for l3 in by_day[days[live_run]]):
+        live_run += 1
+    if days and (live_run >= (scan_days if cover_days is None else cover_days) or live_run == len(days)):
+        return None, [], False
+    cutover = days[live_run - 1] if live_run else through
+    # Days that carry the live L3 belong to the live replay, never to the warm start.
+    return cutover, [d for d in days[live_run:] if all(l3 != l3_identity for l3 in by_day[d])], not live_run
+
+
+def _queue_body(outcome, detail):
+    import json
+    return json.dumps({'outcome': outcome, **{k: str(v)[:200] for k, v in detail.items()}},
+                      sort_keys=True, separators=(',', ':'))
+
+
+def _settle_statement(key, day, *, reason, outcome, detail, terminal, at):
+    """The outcome of a day whose attempt was recorded before it ran (the attempt is not counted twice)."""
+    return ('UPDATE l4_opb_arm_replay_retry_v1 SET reason=?,detail_json=?,attempts=max(attempts,?),last_attempt_at=? '
+            'WHERE context_identity=? AND signal_date=?',
+            [reason, _queue_body(outcome, detail), WARM_MAX_ATTEMPTS if terminal else 1, at, key, day])
+
+
+def _queue_statement(key, day, *, reason, outcome, detail, terminal, at):
+    body = _queue_body(outcome, detail)
+    return ('INSERT INTO l4_opb_arm_replay_retry_v1(context_identity,signal_date,reason,detail_json,attempts,'
+            'last_attempt_at) VALUES(?,?,?,?,?,?) ON CONFLICT(context_identity,signal_date) DO UPDATE SET '
+            'reason=excluded.reason,detail_json=excluded.detail_json,'
+            'attempts=max(l4_opb_arm_replay_retry_v1.attempts+1,excluded.attempts),last_attempt_at=excluded.last_attempt_at',
+            [key, day, reason, body, WARM_MAX_ATTEMPTS if terminal else 1, at])
+
+
+def _classify(result, *, provisional):
+    """(outcome, terminal) of one book_warm_day receipt.
+
+    `pending`: not bookable yet and not an attempt (the hold has not closed, or it runs past a
+    provisional cutover); the day keeps no slot tonight and is asked again on a later night."""
+    status = result.get('status')
+    if status == 'already_materialized' or (status == 'materialized' and 'missing_price' not in result):
+        return 'booked', False
+    if status in ('materialized', 'missing_price'):
+        return 'missing_price', False
+    if status == 'immature' or (provisional and result.get('reason') == 'hold_not_closed_before_cutover'):
+        return 'pending', False
+    # skipped (outside the OOF, hold past a confirmed cutover), no_formal_plan, not_applicable:
+    # fixed for this context.
+    return 'skipped', True
+
+
+def _classify_error(exc):
+    """(outcome, terminal) of an exception: guards and contracts fail closed and are never retried."""
+    from services.d1_client import is_transient_d1_error
+    if is_transient_d1_error(exc):
+        return 'failed', False
+    if isinstance(exc, ValueError) and str(exc).startswith(('l4_opb_warm_start_', 'r33_', 'l4_opb_arm_replay_')):
+        return 'rejected', True
+    return 'failed', False
+
+
+def auto_warm_start(config, through, *, clients, started=None, raw_config=None, bucket=None,
+                    load_inputs=None, book_day=None, budget=WARM_DATES_PER_RUN,
+                    deadline_seconds=WARM_START_DEADLINE_SECONDS, load_deadline_seconds=WARM_INPUT_LOAD_DEADLINE_SECONDS,
+                    now=None, clock=None):
+    """Book the live context's missing warm days, newest first, until max_observations are booked.
+
+    `through` is the nightly run's pipeline date S. Research evidence only: rows go to
+    l4_opb_arm_replay_v2 through book_warm_day (insert-or-verify, the rows the manual tool
+    writes for the same day) and attempts to the warm queue; never a plan, an account or a
+    Paper decision. Days left by `budget` or the deadlines (from `started`, the execution's
+    start) are deferred to the next execution or night."""
+    import time
+    from datetime import datetime, timezone
+    from services.l4_opb_arm_replay import _arms
+    from services.l4_opb_selection import HORIZON_SESSIONS, ROW_CUTOVER_WARM_START, context_identity, is_v3
+    clock = time.monotonic if clock is None else clock
+    started = clock() if started is None else started
+    live = config.get('l4Distribution')
+    if not is_v3(live):
+        return {'status': 'skipped', 'reason': 'policy_not_v3', 'progress': 0}
+    warm = live['opb']['cutover_warm_start']
+    wanted = warm['max_observations']
+    if not live['opb'].get('enabled') or not warm['enabled'] or wanted <= 0:
+        return {'status': 'skipped', 'reason': 'warm_start_disabled', 'progress': 0}
+    date.fromisoformat(through)
+    l3 = live['artifact']['l3_identity']
+    context = context_identity(live, l3)
+    digests = {d for _, d in _arms(live)}
+    cover_days = live['opb']['reward_window_observations'] + HORIZON_SESSIONS
+    cutover, old_days, provisional = cutover_plan(clients['paper'].query, l3, through=through,
+                                                  scan_days=cover_days + WARM_CANDIDATE_FACTOR * wanted,
+                                                  cover_days=cover_days)
+    receipt = {'context_identity': context, 'cutover_signal_date': cutover, 'cutover_provisional': provisional,
+               'max_observations': wanted, 'booked_days': 0, 'progress': 0,
+               'deferred_dates': [], 'failed_dates': [], 'rejected_dates': [], 'pending_dates': []}
+    if cutover is None:
+        return {**receipt, 'status': 'skipped', 'reason': 'live_evidence_covers_window'}
+    candidates = old_days[:WARM_CANDIDATE_FACTOR * wanted]
+    if not candidates:
+        return {**receipt, 'status': 'ok', 'reason': 'no_pre_cutover_plan'}
+    key = WARM_QUEUE_PREFIX + context
+    learning = clients['learning']
+    # PK-prefix range read only (context, signal_date): no scan. A day is complete when every
+    # arm of the CURRENT policy has all its sessions as warm rows (a removed arm's rows do
+    # not count; an added arm makes the day due once, for that arm only).
+    sessions, owned = {}, set()
+    for row in learning.query('SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n FROM l4_opb_arm_replay_v2 '
+                              'WHERE context_identity=? AND signal_date>=? AND signal_date<=? '
+                              'GROUP BY signal_date,row_kind,arm_digest', [context, candidates[-1], candidates[0]]):
+        day = str(row['signal_date'])
+        if row['row_kind'] != ROW_CUTOVER_WARM_START:
+            owned.add(day)                  # booked by the live replay: never warmed
+        else:
+            sessions.setdefault(day, {})[row['arm_digest']] = int(row['n'])
+    complete = {d for d, by_arm in sessions.items() if all(by_arm.get(a) == HORIZON_SESSIONS for a in digests)}
+    queue = {str(r['signal_date']): r for r in learning.query(
+        'SELECT signal_date,reason,detail_json,attempts FROM l4_opb_arm_replay_retry_v1 WHERE context_identity=?', [key])}
+    terminal = {d for d, r in queue.items() if int(r['attempts']) >= WARM_MAX_ATTEMPTS}
+    # Rejections are reported in the run that makes them; afterwards they are counted only.
+    receipt['rejected_total'] = sum(1 for d in candidates if d in terminal
+                                    and '"outcome":"rejected"' in str(queue[d]['detail_json']))
+
+    def elapsed():
+        return clock() - started
+
+    book_day = book_warm_day if book_day is None else book_day
+    at = (now or datetime.now(timezone.utc)).isoformat()
+    business = business_date_after(cutover)
+    delete = 'DELETE FROM l4_opb_arm_replay_retry_v1 WHERE context_identity=? AND signal_date=?'
+
+    def write(statements):
+        try:
+            learning.batch_execute(statements)
+            return True
+        except Exception:
+            logger.exception('[L4 OPB warm start] queue write failed')
+            return False
+
+    inputs, setup_error = None, None
+    slots = booked = progress = spent = 0
+    results, deferred, failed, rejected, pending = {}, [], [], [], []
+    # The newest `wanted` candidates that can still book hold the slots (selection reads the
+    # newest max_observations warm days). A booked day or one that may still book (retry)
+    # keeps its slot; a terminal or pending outcome hands it to the next older candidate.
+    for day in candidates:
+        if slots >= wanted:
+            break
+        if day in owned:
+            continue                    # the live replay's day
+        if day in complete:
+            # Booked; a queue row left by an execution that died before its delete goes now.
+            slots += 1
+            booked += 1
+            if day in queue:
+                write([(delete, [key, day])])
+            continue
+        if day in terminal:
+            continue                    # terminal for this context
+        slots += 1
+        if setup_error is not None:
+            failed.append(day)
+            continue
+        # One calendar read first: a hold not closed yet (or past the cutover) is decided
+        # before the bundle inputs (GCS OOF, prices, manifest, ~0.57M-row L2 pool) are loaded.
+        result = hold_status(clients['market'].query, live, day, business)
+        attempts = None                 # set when this run recorded an attempt for the day
+        if result is not None:
+            outcome, final = _classify(result, provisional=provisional)
+            detail = {'status': result.get('status'), 'reason': result.get('reason', '')}
+        else:
+            if inputs is None:
+                if spent >= budget or elapsed() >= min(load_deadline_seconds, deadline_seconds):
+                    deferred.append(day)
+                    continue
+                try:
+                    inputs = (_load_live_inputs if load_inputs is None else load_inputs)(
+                        live, clients=clients, raw_config=raw_config, bucket=bucket)
+                except Exception as exc:
+                    logger.exception('[L4 OPB warm start] inputs unavailable')
+                    setup_error = f'{type(exc).__name__}:{str(exc)[:200]}'
+                    failed.append(day)
+                    continue
+            # Checked after the load as well: the load itself may have spent the time.
+            if spent >= budget or elapsed() >= deadline_seconds:
+                deferred.append(day)
+                continue
+            # The attempt is durable before the day runs: a day that kills the process (OOM on
+            # its snapshot, task timeout) still counts, so it is terminal after
+            # WARM_MAX_ATTEMPTS executions instead of being re-dispatched every night.
+            attempts = int(queue[day]['attempts']) if day in queue else 0
+            if not write([_queue_statement(key, day, reason='failed', outcome='started', detail={},
+                                           terminal=attempts + 1 >= WARM_MAX_ATTEMPTS, at=at)]):
+                deferred.append(day)    # no attempt recorded: not run tonight
+                continue
+            spent += 1
+            try:
+                result = book_day(live=live, day=day, cutover_signal_date=cutover, inputs=inputs['inputs'],
+                                  ensemble=inputs['ensemble'], clients=inputs['clients'],
+                                  admission=inputs['admission'])
+                outcome, final = _classify(result, provisional=provisional)
+                detail = {'status': result.get('status'), 'reason': result.get('reason', '')}
+            except Exception as exc:
+                logger.exception('[L4 OPB warm start] %s failed', day)
+                result = {'status': 'failed', 'error_type': type(exc).__name__, 'reason': str(exc)[:200]}
+                outcome, final = _classify_error(exc)
+                detail = {'error_type': type(exc).__name__, 'reason': str(exc)}
+        results[day] = result
+        if result.get('status') == 'materialized':
+            progress += int(result.get('rows') or 0)
+        if outcome == 'pending':
+            # Not bookable yet: not a budget day, not an attempt (the recorded one is undone).
+            pending.append(day)
+            slots -= 1
+            if attempts is not None:
+                spent -= 1
+                prior = queue.get(day)
+                write([(delete, [key, day])] if prior is None else [(
+                    'UPDATE l4_opb_arm_replay_retry_v1 SET reason=?,detail_json=?,attempts=? '
+                    'WHERE context_identity=? AND signal_date=?',
+                    [prior['reason'], prior['detail_json'], int(prior['attempts']), key, day])])
+            continue
+        if outcome == 'booked':
+            booked += 1
+            if attempts is not None or day in queue:
+                write([(delete, [key, day])])
+            continue
+        reason = 'missing_price' if outcome == 'missing_price' else 'failed'
+        if attempts is None:
+            # Decided by the calendar alone (a hold past a confirmed cutover): terminal at once.
+            write([_queue_statement(key, day, reason=reason, outcome=outcome, detail=detail, terminal=final, at=at)])
+        else:
+            final = final or attempts + 1 >= WARM_MAX_ATTEMPTS
+            write([_settle_statement(key, day, reason=reason, outcome=outcome, detail=detail, terminal=final, at=at)])
+        if outcome == 'rejected':
+            rejected.append(day)
+        elif outcome == 'failed':
+            failed.append(day)
+        if final:
+            slots -= 1                  # terminal: the next older candidate takes the slot
+    receipt['rejected_total'] += len(rejected)
+    return {**receipt, 'status': 'failed' if setup_error else 'ok',
+            **({'reason': setup_error} if setup_error else {}), 'booked_days': booked, 'progress': progress,
+            'days': results, 'deferred_dates': sorted(deferred), 'failed_dates': sorted(failed),
+            'rejected_dates': sorted(rejected), 'pending_dates': sorted(pending)}
+
+
+def _load_live_inputs(live, *, clients, raw_config=None, bucket=None):
+    """Everything the switch packet and --bundle gave the tool, from live state (fail closed)."""
+    if raw_config is None:
+        from services.trading_config_loader import get_raw_trading_config
+        raw_config = get_raw_trading_config()
+    if not isinstance(raw_config, dict) or raw_config.get('l4Distribution') != live:
+        # Rows are keyed by the merged config's context; the alpha policy comes from the raw KV.
+        raise ValueError('l4_opb_warm_start_raw_config_mismatch')
+    if bucket is None:
+        from services.walk_forward_retrain import _get_bucket
+        bucket = _get_bucket()
+        if bucket is None:
+            raise ValueError('l4_opb_warm_start_bucket_unavailable')
+    clients = dict(clients)
+    if 'ops' not in clients:
+        from services.d1_domain_client import client_proxy_for_domain
+        clients['ops'] = client_proxy_for_domain('ops')
+    ensemble = live_ensemble(clients['learning'].query, live['artifact']['l3_identity'])
+    bundle = live_bundle(ensemble, bucket=bucket)
+    return {'ensemble': ensemble, 'admission': admission_inputs(raw_config), 'clients': clients,
+            'inputs': load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)}

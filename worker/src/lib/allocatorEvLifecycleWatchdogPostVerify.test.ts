@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { runAllocatorEvLifecycleWatchdog } from './allocatorEvDailyLifecycle'
-import { enqueueS12ReplayBackfillTask } from './postMarketChain'
+import { closeAllocatorEvLifecycleTask } from './postMarketChain'
 import { classifySchedulerRunSummary } from './schedulerRunLogger'
 
 const date = '2026-10-16', run = 'canonical-A'
@@ -119,6 +119,18 @@ test('PV1105: with the S12 replay retired a successful post-verify closes the li
   f.sqlite.close()
 })
 
+test('S12 cleanup: without the new L4 (rollback) a replay-waiting date closes instead of enqueueing the removed S12 replay', async () => {
+  for (const state of ['replay_pending_maturity', 'replay_enqueued']) {
+    const f = fixture({ status: 'success' })
+    f.sqlite.prepare(`UPDATE allocator_ev_daily_lifecycle SET state=? WHERE business_date=?`).run(state, date)
+    const summary = await runAllocatorEvLifecycleWatchdog(f.env, date)
+    assert.match(summary, /replay_not_applicable=.*lifecycle=replay_complete/, state)
+    assert.equal(f.enqueued.length, 0, state)
+    assert.equal(lifecycleState(f.sqlite).state, 'replay_complete', state)
+    f.sqlite.close()
+  }
+})
+
 test('PV1105: a waiting post-verify is left alone even with the S12 replay retired', async () => {
   const f = fixture({ status: 'waiting' })
   f.kv.set('trading:config', JSON.stringify({ l4Distribution: { scope: 'paper' } }))
@@ -132,7 +144,7 @@ test('PV1105: the post-verify s12 task under the new L4 closes the lifecycle und
   const f = fixture({ status: 'running', leaseExpiresAt: '2099-01-01 00:00:00' })
   f.kv.set('trading:config', JSON.stringify({ l4Distribution: { scope: 'paper' } }))
   const ctx = { runDate: date, upstreamRunId: run, stageLeaseOwner: 'lease-A' }
-  assert.equal(await enqueueS12ReplayBackfillTask(f.env, ctx),
+  assert.equal(await closeAllocatorEvLifecycleTask(f.env, ctx),
     'skipped retired_fusion_maturity_backfill_new_l4_active lifecycle=replay_complete')
   assert.equal(lifecycleState(f.sqlite).state, 'replay_complete')
   assert.equal(f.enqueued.length, 0)
@@ -140,7 +152,7 @@ test('PV1105: the post-verify s12 task under the new L4 closes the lifecycle und
 
   const lost = fixture({ status: 'running', leaseExpiresAt: '2099-01-01 00:00:00' })
   lost.kv.set('trading:config', JSON.stringify({ l4Distribution: { scope: 'paper' } }))
-  await assert.rejects(enqueueS12ReplayBackfillTask(lost.env, { ...ctx, stageLeaseOwner: 'lease-B' }),
+  await assert.rejects(closeAllocatorEvLifecycleTask(lost.env, { ...ctx, stageLeaseOwner: 'lease-B' }),
     new RegExp(`stale_post_verify_lifecycle:${date}:${run}`))
   assert.equal(lifecycleState(lost.sqlite).state, 'verify_triggered')
   lost.sqlite.close()
@@ -193,7 +205,22 @@ test('PV1105: a failed lifecycle write defers the close instead of failing the p
   const f = fixture({ status: 'running', leaseExpiresAt: '2099-01-01 00:00:00' })
   f.kv.set('trading:config', JSON.stringify({ l4Distribution: { scope: 'paper' } }))
   f.sqlite.exec('DROP TABLE allocator_ev_daily_lifecycle')
-  assert.equal(await enqueueS12ReplayBackfillTask(f.env, { runDate: date, upstreamRunId: run, stageLeaseOwner: 'lease-A' }),
+  assert.equal(await closeAllocatorEvLifecycleTask(f.env, { runDate: date, upstreamRunId: run, stageLeaseOwner: 'lease-A' }),
     'skipped retired_fusion_maturity_backfill_new_l4_active lifecycle=deferred')
   f.sqlite.close()
+})
+
+test('S12 cleanup: the renamed lifecycle close never enqueues an S12 replay and also closes the legacy-L4 (rollback) lifecycle', async () => {
+  const legacy = fixture({ status: 'running', leaseExpiresAt: '2099-01-01 00:00:00' })
+  assert.equal(await closeAllocatorEvLifecycleTask(legacy.env, { runDate: date, upstreamRunId: run, stageLeaseOwner: 'lease-A' }),
+    'skipped retired_fusion_maturity_backfill_s12_replay_removed lifecycle=replay_complete')
+  assert.equal(lifecycleState(legacy.sqlite).state, 'replay_complete')
+  assert.equal(legacy.enqueued.length, 0)
+  legacy.sqlite.close()
+
+  const unowned = fixture({ status: 'running', leaseExpiresAt: '2099-01-01 00:00:00' })
+  unowned.kv.set('trading:config', JSON.stringify({ l4Distribution: { scope: 'paper' } }))
+  assert.equal(await closeAllocatorEvLifecycleTask(unowned.env, { runDate: date }), 'skipped retired_fusion_maturity_backfill_new_l4_active')
+  assert.equal(lifecycleState(unowned.sqlite).state, 'verify_triggered')
+  unowned.sqlite.close()
 })

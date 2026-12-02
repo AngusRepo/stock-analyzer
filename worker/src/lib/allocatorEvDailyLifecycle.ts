@@ -13,10 +13,10 @@ const POST_VERIFY_WATCHDOG_MAX_REDISPATCHES = 6
 const POST_VERIFY_REDISPATCH_TTL_SECONDS = 7 * 86_400
 // Learning normally closes a waiting post-verify within hours; a day means nobody will.
 const POST_VERIFY_WAITING_STALE_HOURS = 24
-export const S12_REPLAY_RETIRED_REASON = 'retired_fusion_maturity_backfill_new_l4_active'
+export const FUSION_REPLAY_RETIRED_REASON = 'retired_fusion_maturity_backfill_new_l4_active'
 
 /** Under the new L4 no S12 fusion replay runs, so a date has no replay_pending_maturity step. */
-export async function s12ReplayRetiredUnderNewL4(kv: KVNamespace): Promise<boolean> {
+export async function fusionReplayRetiredUnderNewL4(kv: KVNamespace): Promise<boolean> {
   const config = await kv.get('trading:config', 'json') as { l4Distribution?: unknown } | null
   return Boolean(config?.l4Distribution)
 }
@@ -1105,7 +1105,7 @@ async function runAllocatorEvLifecycleDate(
     // tick (11/16 model-ic-rolling UNCERTAIN checkpoint). Only error or an expired lease is re-queued.
     if (sameRun && (['waiting', 'success', 'queued'].includes(String(previousStage?.status))
       || (previousStage?.status === 'running' && !leaseExpired))) {
-      if (previousStage?.status === 'success' && await s12ReplayRetiredUnderNewL4(env.KV)) {
+      if (previousStage?.status === 'success' && await fusionReplayRetiredUnderNewL4(env.KV)) {
         const closed = await recordAllocatorEvLifecycle(learningDb, {
           businessDate,
           state: 'replay_complete',
@@ -1113,7 +1113,7 @@ async function runAllocatorEvLifecycleDate(
           upstreamRunId: lifecycleRunId,
           expectedLifecycleRunId: lifecycleRunId,
         })
-        return `status=success allocator EV lifecycle replay_not_applicable=${S12_REPLAY_RETIRED_REASON} `
+        return `status=success allocator EV lifecycle replay_not_applicable=${FUSION_REPLAY_RETIRED_REASON} `
           + `date=${businessDate} run_id=${lifecycleRunId} lifecycle=${closed ? 'replay_complete' : 'unchanged'}`
       }
       if (previousStage?.status === 'waiting') {
@@ -1144,7 +1144,7 @@ async function runAllocatorEvLifecycleDate(
         SELECT status, canonical_run_id FROM strategy_learning_runs WHERE business_date=?
       `).bind(businessDate).first<{ status?: string | null; canonical_run_id?: string | null }>()
       if (learning?.status === 'error' && learning.canonical_run_id === lifecycleRunId) {
-        const closed = await s12ReplayRetiredUnderNewL4(env.KV) && await recordAllocatorEvLifecycle(learningDb, {
+        const closed = await fusionReplayRetiredUnderNewL4(env.KV) && await recordAllocatorEvLifecycle(learningDb, {
           businessDate,
           state: 'replay_complete',
           replayMaturityAsOfDate: businessDate,
@@ -1198,10 +1198,10 @@ async function runAllocatorEvLifecycleDate(
       : `status=success allocator EV lifecycle recovery_observation=post_verify_current date=${businessDate} downstream_status=${continuation.status}`
   }
 
-  // S12 fusion replay is retired under the new L4: a date waiting for (or left enqueued by) the replay
-  // has no replay owner left, so it closes the way a successful post-verify does instead of enqueueing
-  // the retired chunk.
-  if ((lifecycle?.state === 'replay_pending_maturity' || lifecycle?.state === 'replay_enqueued') && ctx.newL4Distribution) {
+  // S12 fusion replay was removed on 2026-12-02 (and never runs under the new L4): a date waiting for (or
+  // left enqueued by) the replay has no replay owner on either path, so it closes the way a successful
+  // post-verify does instead of enqueueing the retired chunk.
+  if (lifecycle?.state === 'replay_pending_maturity' || lifecycle?.state === 'replay_enqueued') {
     const lifecycleRunId = String(lifecycle.upstream_run_id ?? '').trim() || null
     const closed = await recordAllocatorEvLifecycle(learningDb, {
       businessDate,
@@ -1210,7 +1210,7 @@ async function runAllocatorEvLifecycleDate(
       upstreamRunId: lifecycleRunId,
       expectedLifecycleRunId: lifecycleRunId,
     })
-    return `status=success allocator EV lifecycle replay_not_applicable=${S12_REPLAY_RETIRED_REASON} `
+    return `status=success allocator EV lifecycle replay_not_applicable=${FUSION_REPLAY_RETIRED_REASON} `
       + `date=${businessDate} run_id=${lifecycleRunId ?? 'missing'} lifecycle=${closed ? 'replay_complete' : 'unchanged'}`
   }
 
@@ -1348,46 +1348,8 @@ async function runAllocatorEvLifecycleDate(
       + `lineage=${snapshot.nativeLineageRows} expected=${snapshot.expectedRows} actual=${snapshot.actualRows}`
   }
   if (snapshot.ready && postPipelineReached) await reconcileWaitingPostPipeline()
-  let matureReplayMissingRows = 0
-  if (lifecycle?.state === 'replay_pending_maturity') {
-    const { loadSplitFusionSnapshotReplayCoverage } = await import('./s12ReplaySplitReadModels')
-    const coverage = await loadSplitFusionSnapshotReplayCoverage(env, businessDate, twTodayDate(ctx.nowMs))
-    matureReplayMissingRows = coverage.matureMissingRows
-  }
-  if (snapshot.ready && lifecycle?.state === 'replay_pending_maturity' && matureReplayMissingRows > 0) {
-    const deferred = dispatchDeferred(ctx, businessDate)
-    if (deferred) {
-      return `status=waiting allocator EV lifecycle replay deferred date=${businessDate} `
-        + `mature_missing=${matureReplayMissingRows} ${deferred}`
-    }
-    const maturityAsOfDate = twTodayDate(ctx.nowMs)
-    const runId = `allocator-ev-lifecycle-mature-replay-${businessDate}-${Date.now()}`
-    const replayRecorded = await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-      businessDate,
-      state: 'replay_enqueued',
-      replayMaturityAsOfDate: maturityAsOfDate,
-      upstreamRunId: lifecycle.upstream_run_id,
-      expectedLifecycleRunId: lifecycle.upstream_run_id,
-      incrementAttempt: true,
-    })
-    if (!replayRecorded) {
-      return `skipped: allocator EV lifecycle stale replay enqueue ignored date=${businessDate} run_id=${runId}`
-    }
-    await env.UPDATE_QUEUE.send({
-      type: 's12_replay_backfill_chunk',
-      cursor: 0,
-      triggerTime: businessDate,
-      runId,
-      replayScope: 'fusion_snapshot_missing',
-      maturityAsOfDate,
-      statusRunDate: businessDate,
-      lifecycleRunId: lifecycle.upstream_run_id,
-    } as any)
-    ctx.dispatchedDate = businessDate
-    return `status=success allocator EV lifecycle replay_dispatch=enqueued date=${businessDate} mature_missing=${matureReplayMissingRows} as_of=${maturityAsOfDate}`
-  }
   if (snapshot.ready && (
-    (postVerifyReached && matureReplayMissingRows === 0)
+    postVerifyReached
     || (lifecycle?.state === 'verify_triggered' && !staleVerifyTrigger(lifecycle))
   )) {
     const lifecycleComplete = lifecycle?.state === 'replay_complete'

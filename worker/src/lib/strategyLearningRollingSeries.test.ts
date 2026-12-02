@@ -37,8 +37,8 @@ test('compounding the series reproduces the rolling MDD formula', () => {
 })
 
 test('learning summary wires the series from the same rows as rolling_* (no new SQL)', () => {
-  assert.match(source, /rolling_daily_series: usesS12ExecutionReward\s*\? s12ExecutionMetrics\.rollingSeries\s*: buildStrategyRollingDailySeries\(rewardRows\.map/)
-  assert.match(source, /rollingSeries: buildStrategyRollingDailySeries\(rolling\.map/)
+  assert.match(source, /rolling_daily_series: buildStrategyRollingDailySeries\(rewardRows\.map/)
+  assert.doesNotMatch(source, /s12ExecutionMetrics|usesS12ExecutionReward/, 'the retired S12 execution reward no longer feeds the series')
   assert.match(source, /rolling_window: \{ sessions: STRATEGY_LEARNING_ROLLING_SESSIONS, start_date: windowStart, end_date: date \}/)
   // The persisted policy hash must not depend on the display series.
   const persist = source.slice(source.indexOf('export async function persistStrategyPolicyState'), source.indexOf('const currentStatement', source.indexOf('export async function persistStrategyPolicyState')))

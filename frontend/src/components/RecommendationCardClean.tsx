@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef, type ElementType } from 'react'
+﻿import { useEffect, useRef, type ElementType, type KeyboardEvent } from 'react'
 import {
   CandlestickSeries,
   ColorType,
@@ -16,7 +16,7 @@ import { useQuery } from '@tanstack/react-query'
 import {
   AlertCircle,
   BarChart3,
-  ChevronRight,
+  ChevronDown,
   ExternalLink,
   Minus,
   ShieldCheck,
@@ -43,7 +43,6 @@ import { buildAtrBandSeries, buildTradingPlanLevels, normalizeOhlcvRows, type Tr
 import { buildTradePlanStructureZones } from '@/lib/tradePlanStructureZones'
 import { cn } from '@/lib/utils'
 import { safeExternalUrl } from '@/lib/safeUrl'
-import { selectableRowProps } from '@/components/ui/list-detail'
 import { TW_COLORS } from '@/lib/colorTokens'
 
 type AlphaContext = {
@@ -72,8 +71,8 @@ type RecommendationCardCleanProps = {
   rec: any
   rank: number
   context?: RecommendationCardContext
-  // List + detail panel: the row only selects; the selected rec's detail renders in
-  // RecommendationCardDetail next to (or below) the list. Nothing expands in place.
+  // Home: clicking the card expands RecommendationCardDetail directly under it (MarketHomePage
+  // renders it); clicking the expanded card again closes it. One card is expanded at a time.
   selected?: boolean
   onSelect?: () => void
 }
@@ -2973,9 +2972,8 @@ function TradingPlanNarrative({
   })
 
   // Section heading + divided subsections (chart / 盤勢判讀 / 風控規則); no box nested inside another box.
-  // data-detail-wide：首頁明細在寬螢幕排雙欄時，這段（含 K 線）佔整列。
   return (
-    <section className="border-t border-white/[0.08] pt-3" data-detail-wide="">
+    <section className="border-t border-white/[0.08] pt-3">
       <p className="mb-1 flex items-center gap-1 text-xs font-semibold text-slate-200">
         <ShieldCheck className="h-3 w-3 text-sky-300" />
         推薦理由 / Alpha 交易計劃
@@ -3307,7 +3305,21 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
         signedValue: Number(chip5dRaw),
       }
 
-  const rowProps = onSelect ? selectableRowProps(selected, onSelect) : {}
+  // Expand/collapse button semantics (aria-expanded), keyboard Enter/Space like a button.
+  const rowProps = onSelect
+    ? {
+        role: 'button' as const,
+        tabIndex: 0,
+        'aria-expanded': selected,
+        onClick: onSelect,
+        onKeyDown: (event: KeyboardEvent<HTMLElement>) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            onSelect()
+          }
+        },
+      }
+    : {}
 
   return (
     <div {...rowProps} className={cn(
@@ -3371,8 +3383,8 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
             <div className="sv-num whitespace-nowrap text-xl font-bold leading-none text-amber-200" title="R33 分數在當日全池的排名百分位">{percentileText(confidence)}</div>
             <div className="mt-1 whitespace-nowrap text-xs font-medium leading-none text-muted-foreground">排名百分位</div>
           </div>
-          <div className="flex h-7 w-4 items-center justify-end" title={selected ? '明細顯示中' : undefined}>
-            {selected && <ChevronRight aria-hidden="true" className="h-4 w-4 shrink-0 text-sky-300" />}
+          <div className="flex h-7 w-4 items-center justify-end">
+            {onSelect && <ChevronDown aria-hidden="true" className={cn('h-4 w-4 shrink-0 transition-transform', selected ? 'rotate-180 text-sky-300' : 'text-muted-foreground')} />}
           </div>
         </div>
       </div>

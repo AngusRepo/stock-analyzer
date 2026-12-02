@@ -18,8 +18,9 @@ assert.match(writer, /const authorityBindings = authority && !splitAuthorityDb/)
 assert.match(writer, /FROM pipeline_stage_runs authority/)
 
 const authorityCalls = chain.match(/recordAllocatorEvLifecycle\([\s\S]*?stageAuthority:[\s\S]*?\},\s*databaseForDataDomain\(env, 'ops'\)\)/g) ?? []
-// PV1105 added the retired-S12 replay_complete close (enqueueS12ReplayBackfillTask).
-assert.equal(authorityCalls.length, 4, 'every split-D1 lifecycle authority write must read its fence from ops')
+// PV1105 added the retired-S12 replay_complete close (now closeAllocatorEvLifecycleTask); the S12 replay
+// enqueue writes (replay_enqueued, replay_pending_maturity) were removed with the replay on 2026-12-02.
+assert.equal(authorityCalls.length, 2, 'every split-D1 lifecycle authority write must read its fence from ops')
 assert.match(research, /stageAuthority: params\.runId[\s\S]*?databaseForDataDomain\(env, 'ops'\)\)/)
 assert.equal(orchestrator.match(/recoveryAttempt: Math\.max\(0, Number\(msg\.attempt \?\? 0\)\)/g)?.length, 2)
 assert.doesNotMatch(orchestrator, /Number\(claimed\.attempt_count \?\? 1\) - 1/)

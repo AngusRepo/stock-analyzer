@@ -7,7 +7,13 @@ on the cohort's OOF pool rows whose overlay volatility is extreme, take the serv
 E-hat of each row's OOF score (the function serving compares with E*, so the rows measured are
 the rows serving would admit; it is monotone in the OOF score, so the outcomes enter only
 through the curve's knot and slope) and the realized pool-relative excess net of the round
-trip. For each candidate floor c (row quantiles of that E-hat, from trading:config), the names
+trip. The candidate floors c are quantiles (from trading:config; "lower", so each is an E-hat
+a row attains) of the E-hat of the extreme rows whose E-hat clears the round trip (v3). An
+E-hat at or below the round trip does not pay for its own trade, so the optimizer has no reason
+to buy the name and admitting it measures rows that do not trade. The hinge puts most extreme
+rows on its flat part (one E-hat, the intercept, below the round trip), so v2's row quantiles
+over every extreme row collapsed onto that one value and its only candidate was "admit every
+extreme name" (no E* on the served cohort, 2026-05-21..10-29, for that reason). The names
 with E-hat >= c form one portfolio per day (days weigh one each, so a day's names are one date
 cluster); its daily net excess has an equal-weighted cosine (EWC) long-run variance with
 B = floor(ewc_bandwidth * days^(2/3)) cosine terms (Lazarus, Lewis, Stock & Watson 2018, "HAR
@@ -17,9 +23,9 @@ Bonferroni-adjusted over the distinct candidates) is above zero with at least mi
 min_rows rows. The five-session labels overlap four sessions, so the daily series is
 autocorrelated: a Newey-West (Bartlett) SE with lag 4 and t(days-1) rejected a true zero mean
 about 8-12% of the time at a nominal 5% in a null simulation of this series (60-250 days); EWC
-holds it at about 5-6% (v2 of this schema). No such c, or a subset
-below the sample floor, gives no E* (status != admitted): serving then skips every extreme-vol
-name, the behavior before this change.
+holds it at about 5-6% (v2 of this schema). No such c, no extreme row above the round trip, or
+a subset below the sample floor, gives no E* (status != admitted): serving then skips every
+extreme-vol name, the behavior before this change.
 
 Every number comes from the sealed OOF, pool and price receipts, so the cutover switch
 rebuilds the gate byte for byte. The statistical parameters are read from
@@ -34,7 +40,7 @@ import numpy as np
 
 from services.r33_isotonic_calibration import canonical_json, checksum
 
-SCHEMA = "l4-extreme-vol-admission-v2"  # v2: EWC inference (v1: Newey-West lag)
+SCHEMA = "l4-extreme-vol-admission-v3"  # v3: floors above the round trip (v2: all extreme rows; v1: Newey-West)
 VIEW_SCHEMA = "l4-extreme-vol-admission-view-v1"
 VOL_DEFINITION = "alpha_framework.overlay_volatility(raw closes through the signal date)"
 EHAT_SOURCE = "serving_curve_on_oof_scores"
@@ -183,8 +189,14 @@ def fit_admission(*, table: dict, ehat, vol, params: dict, round_trip_cost: floa
     subset = dict(pool_rows=int(len(pool_rows)), rows_without_vol=int((~np.isfinite(vol[pool_rows])).sum()),
                   extreme_rows=int(extreme.sum()), extreme_rows_without_ehat=int((extreme & ~usable).sum()),
                   extreme_rows_used=int(usable.sum()), extreme_days=len(rows_by_day))
+    # Only E-hat that clears the round trip can trade, so only those values are floors. "lower"
+    # quantiles are E-hat values a row attains: distinct floors admit distinct subsets, and the
+    # Bonferroni count is the number of subsets tested.
     values = ehat[usable]
-    floors = sorted(set(float(v) for v in np.quantile(values, params["quantiles"]))) if len(values) else []
+    values = values[values > round_trip_cost]
+    subset["extreme_rows_above_cost"] = int(len(values))
+    floors = (sorted(set(float(v) for v in np.quantile(values, params["quantiles"], method="lower")))
+              if len(values) else [])
     tail = (1 - params["confidence"]) / max(1, len(floors))
     candidates = [_candidate(table, rows_by_day, ehat, f, round_trip_cost, params["ewc_bandwidth"], tail) for f in floors]
     for item in candidates:

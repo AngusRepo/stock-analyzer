@@ -12,7 +12,7 @@ import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { formatTradeNotification, sendDiscordNotification } from './notify'
 import { checkExitConditions, type ExitDecision } from './paperExitPolicy'
-import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, type IntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import {
   getPrevTradingDay,
   isDayTradeAllowed,
@@ -1804,10 +1804,19 @@ export async function pollIntradayStopLoss(
   const oddLotSymbols = positions
     .filter((p: any) => Math.max(0, Math.floor(Number(p.shares ?? 0))) % 1000 !== 0)
     .map((p: any) => p.symbol)
+  // HOLDING-ODDLOT-503-DIAG-1130: the proxy's reason a holding has no broker quote (the orderbook 503 body, then the
+  // monitoring tick fallback), per symbol. Diagnostics only: coverage and the fail-closed result are unchanged.
+  const holdingQuoteDiagnostics = new Map<string, string[]>()
+  const noteHoldingQuoteDiagnostic = (symbol: string, diagnostic: string) => {
+    const seen = holdingQuoteDiagnostics.get(symbol) ?? []
+    if (!seen.includes(diagnostic) && seen.length < 8) holdingQuoteDiagnostics.set(symbol, [...seen, diagnostic])
+  }
   const quoteEnv = {
     SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
     PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
     requireBrokerQuote: true,
+    onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
+    onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }
   const executionMaxAgeMs = positiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS) ?? 1500
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
@@ -1837,6 +1846,12 @@ export async function pollIntradayStopLoss(
       LIMIT 1
     `).bind(paperAccountId(), intradayToday, pos.symbol).first<{ id: number }>()
     if (recent) return
+    const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
+    const quoteDiagnostics = holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []
+    const parsed = quoteDiagnostics.map(orderbookDiagnosticFields)
+    // The last orderbook answer for the lot the holding needs (the single-symbol retry follows the batch read).
+    const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
+    const monitoring = [...parsed].reverse().find(fields => fields.status.startsWith('monitoring_'))
     await recordPaperExecutionEvent(env, {
       tradeDate: intradayToday,
       symbol: pos.symbol,
@@ -1847,9 +1862,13 @@ export async function pollIntradayStopLoss(
       detail: {
         stage: 'authoritative_holding_market_data',
         shares,
-        required_lot_type: shares >= 1000 ? 'board_lot' : 'odd_lot',
+        required_lot_type: requiredLotType,
         broker_quote_required: true,
         contract_bypass_allowed: false,
+        proxy_reason: book?.status ?? null,
+        proxy_confirmation_mode: book?.confirmation_mode ?? null,
+        monitoring_reason: monitoring?.status ?? null,
+        quote_diagnostics: quoteDiagnostics,
       },
       source: 's12_holding_defense',
     })

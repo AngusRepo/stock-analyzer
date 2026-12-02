@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,18 +17,24 @@ research = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(research)
 
 
-class FakeStocks:
-    @staticmethod
-    def get(symbol: str):
-        return {"code": symbol}
+UNKNOWN_SYMBOL = "ZZZZ99"
 
 
 class FakeContracts:
-    Stocks = FakeStocks()
+    """Shape of SDK 1.8 ``ContractsApi``: no ``.stocks``; ``get`` answers None for an unknown code."""
+
+    @staticmethod
+    def get(code: str, region=None, security_type=None, exchange=None):
+        assert getattr(security_type, "name", security_type) == "Stock", security_type
+        return None if code == UNKNOWN_SYMBOL else {"code": code}
 
 
 class FakeApi:
-    Contracts = FakeContracts()
+    contracts = FakeContracts()
+
+    @staticmethod
+    def logout() -> None:
+        pass
 
     @staticmethod
     def kbars(contract, start: str, end: str):
@@ -184,6 +192,8 @@ def _dead_session(monkeypatch: pytest.MonkeyPatch, logins: list[str], *, login_o
     monkeypatch.setattr(research, "_usage_cache", None)
     monkeypatch.setattr(research, "_usage_cache_at", 0.0)
     monkeypatch.setattr(research, "_last_reconnect_at", -research.math.inf)
+    monkeypatch.setattr(research, "_reconnect_failures", 0)
+    monkeypatch.setattr(research, "_relogin_unverified", False)
 
     def fake_init() -> None:
         logins.append("login")
@@ -314,3 +324,262 @@ def test_cooldown_starts_when_the_attempt_ends(monkeypatch: pytest.MonkeyPatch) 
     assert research._reconnect_session() is False
     assert research._reconnect_session() is False  # 10 s after the end: still cooling down
     assert logins == ["login"]
+
+
+class MarketDataQueryUsageLimitError(Exception):
+    """Same class name as the SDK 1.8 error for a spent daily data quota."""
+
+
+def test_sdk_usage_limit_error_keeps_the_429_bandwidth_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    class QuotaSpentApi(FakeApi):
+        @staticmethod
+        def kbars(contract, start: str, end: str):
+            raise MarketDataQueryUsageLimitError("daily usage limit")
+
+        @staticmethod
+        def ticks(contract, **_: object):
+            raise MarketDataQueryUsageLimitError("daily usage limit")
+
+    monkeypatch.setattr(research, "api", QuotaSpentApi())
+    monkeypatch.setattr(research, "connected", True)
+    monkeypatch.setattr(research, "_usage_cache", None)
+    monkeypatch.setattr(research, "_usage_cache_at", 0.0)
+    monkeypatch.setitem(sys.modules, "shioaji", types.SimpleNamespace(
+        TicksQueryType=types.SimpleNamespace(RangeTime="RangeTime"),
+        SecurityType=types.SimpleNamespace(Stock=types.SimpleNamespace(name="Stock")),
+    ))
+    for call in (
+        lambda: research.get_kbars("2441", "2026-07-07", "2026-07-14"),
+        lambda: research.get_atr_warmup("2441", "2026-07-14"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            call()
+        assert exc.value.status_code == 429
+        assert "shioaji_research_bandwidth_exhausted" in str(exc.value.detail)
+
+
+def test_pinned_sdk_still_exposes_the_names_this_service_uses() -> None:
+    import inspect
+
+    sj = pytest.importorskip("shioaji")
+    if not hasattr(sj, "__version__"):
+        pytest.skip("shioaji is stubbed in this process")
+    assert sj.__version__ == "1.8.0"
+    assert sj.TicksQueryType.RangeTime is not None
+    assert {"ShioajiConnectionError", "MarketDataQueryUsageLimitError", "AuthError", "TokenError"} <= set(dir(sj))
+    assert {"api_key", "secret_key", "subscribe_trade"} <= set(inspect.signature(sj.Shioaji.login).parameters)
+    assert {"contract", "date", "query_type", "time_start", "time_end", "timeout"} <= set(
+        inspect.signature(sj.Shioaji.ticks).parameters
+    )
+    assert {"contract", "start", "end"} <= set(inspect.signature(sj.Shioaji.kbars).parameters)
+    for name in ("logout", "usage", "contracts"):
+        assert hasattr(sj.Shioaji, name), name
+    # 1.8 api.contracts is a ContractsApi: lookups go through get(code, security_type=...);
+    # there is no .stocks, so the fake above must not offer one either.
+    assert sj.ContractsApi.__name__ == "ContractsApi"
+    assert callable(getattr(sj.ContractsApi, "get", None))
+    assert not hasattr(sj.ContractsApi, "stocks")
+    get_params = set(inspect.signature(sj.ContractsApi.get).parameters)
+    assert {"code", "security_type"} <= get_params
+    assert set(inspect.signature(FakeContracts.get).parameters) <= get_params
+    assert not hasattr(FakeContracts, "stocks")
+    assert sj.SecurityType.Stock.name == "Stock"
+
+
+class AuthError(Exception):
+    """Same class name as the SDK 1.8 error for a logged-out or expired session."""
+
+
+def test_sdk_auth_error_counts_as_a_dead_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert research._is_session_error(AuthError("Not authenticated"))
+    assert not research._is_session_error(LookupError("stock_contract_not_found:1785"))
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+
+    class LoggedOutApi(FakeApi):
+        @staticmethod
+        def usage():
+            raise AuthError("Not authenticated")
+
+    monkeypatch.setattr(research, "api", LoggedOutApi())
+    rows = research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert logins == ["login"]
+    assert rows[0]["close"] == 144.5
+
+
+def test_unknown_symbol_is_a_lookup_error_not_a_dead_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    logins: list[str] = []
+    _dead_session(monkeypatch, logins)
+    monkeypatch.setattr(research, "api", FakeApi())
+
+    def ticks(*_: object, **__: object):
+        raise AssertionError("no tick query for an unknown contract")
+
+    monkeypatch.setattr(FakeApi, "ticks", staticmethod(ticks), raising=False)
+    with pytest.raises(LookupError, match=f"stock_contract_not_found:{UNKNOWN_SYMBOL}"):
+        research.get_kbars(UNKNOWN_SYMBOL, "2026-07-07", "2026-07-14")
+    with pytest.raises(LookupError, match=f"stock_contract_not_found:{UNKNOWN_SYMBOL}"):
+        research.get_atr_warmup(UNKNOWN_SYMBOL, "2026-07-14")
+    assert logins == []
+
+
+def test_login_does_not_subscribe_to_trade_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    class Client:
+        def __init__(self, simulation: bool) -> None:
+            seen["simulation"] = simulation
+
+        def login(self, **kwargs: object) -> list:
+            seen.update(kwargs)
+            return []
+
+    monkeypatch.setitem(sys.modules, "shioaji", types.SimpleNamespace(Shioaji=Client))
+    monkeypatch.setattr(research, "API_KEY", "k")
+    monkeypatch.setattr(research, "SECRET_KEY", "s")
+    monkeypatch.setattr(research, "api", None)
+    monkeypatch.setattr(research, "connected", False)
+    research.init_shioaji()
+    assert seen["simulation"] is True
+    assert seen["subscribe_trade"] is False  # SDK 1.8 defaults to True
+    assert research.connected is True
+
+
+def test_failed_logout_is_counted_and_shown_on_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Busy(FakeApi):
+        @staticmethod
+        def logout() -> None:
+            raise RuntimeError("concurrent API call(s) still in progress")
+
+    monkeypatch.setattr(research, "_logout_failures", 0)
+    monkeypatch.setattr(research, "_last_logout_failure", None)
+    monkeypatch.setattr(research, "api", Busy())
+    monkeypatch.setattr(research, "connected", True)
+    research.shutdown_shioaji()  # never raises
+    assert research.api is None and research.connected is False
+    assert research._logout_failures == 1
+    body = research.health()
+    assert body["logout_failures"] == 1
+    assert body["last_logout_failure"] == "shutdown:RuntimeError"
+    research.shutdown_shioaji()  # nothing left to log out
+    assert research._logout_failures == 1
+
+
+class DeadAuthApi(FakeApi):
+    """Logged in, yet every call answers like an expired session."""
+
+    @staticmethod
+    def usage():
+        raise AuthError("Not authenticated")
+
+
+@pytest.mark.parametrize("relogin", ["refused", "accepted_but_queries_unauthorized"])
+def test_relogins_that_do_not_heal_back_off(monkeypatch: pytest.MonkeyPatch, relogin: str) -> None:
+    logins: list[float] = []
+    now = [0.0]
+    _dead_session(monkeypatch, [])
+    monkeypatch.setattr(research, "api", DeadAuthApi())
+    monkeypatch.setattr(research.time, "monotonic", lambda: now[0])
+
+    def fake_init() -> None:
+        logins.append(now[0])
+        if relogin == "refused":
+            raise ConnectionError("broker login refused")
+        research.api = DeadAuthApi()
+        research.connected = True
+
+    monkeypatch.setattr(research, "init_shioaji", fake_init)
+    for second in range(0, 3600, 5):  # one request every 5 s for an hour
+        now[0] = float(second)
+        with pytest.raises(HTTPException) as caught:
+            research.get_kbars("2441", "2026-07-07", "2026-07-14")
+        assert caught.value.status_code == 503
+    gaps = [later - earlier for earlier, later in zip(logins, logins[1:])]
+    assert gaps == [60, 120, 240, 480, 600, 600, 600, 600]  # was a flat 30 s: 120 logins an hour
+    assert research.health()["reconnect_failures"] == len(logins)
+
+    # Once a re-login works, the cooldown is back to its base.
+    def healthy_init() -> None:
+        logins.append(now[0])
+        research.api = FakeApi()
+        research.connected = True
+
+    monkeypatch.setattr(research, "init_shioaji", healthy_init)
+    now[0] = logins[-1] + 600
+    assert research.get_kbars("2441", "2026-07-07", "2026-07-14")[0]["close"] == 144.5
+    assert research._reconnect_failures == 0
+    assert research.health()["reconnect_cooldown_seconds"] == 30
+
+
+class TokenError(Exception):
+    """Same class name as the SDK 1.8 error for an expired token; the text carries no session marker."""
+
+
+def test_session_error_is_recognised_by_type_alone() -> None:
+    assert research._is_session_error(TokenError("expired"))
+    assert research._is_session_error(AuthError("denied"))
+
+
+def test_a_working_first_call_resets_the_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    _dead_session(monkeypatch, [])
+    monkeypatch.setattr(research, "api", FakeApi())
+    monkeypatch.setattr(research, "_reconnect_failures", 4)
+    assert research._effective_reconnect_cooldown() == 480
+    research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert research._reconnect_failures == 0
+    assert research._effective_reconnect_cooldown() == 30
+
+
+def _naive_tw_epoch_ns(text: str) -> int:
+    """SDK Taiwan kbar/tick ts: Taipei wall-clock time encoded as if it were UTC."""
+    return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+
+
+# 14:30 is outside the regular session: a numeric ts is never re-guessed from a session window.
+@pytest.mark.parametrize("wall_clock", [
+    "2026-10-30T09:01:00", "2026-10-30T13:25:00", "2026-10-30T13:30:00", "2026-10-30T14:30:00",
+])
+def test_numeric_sdk_ts_is_taipei_wall_clock_including_the_closing_auction(wall_clock: str) -> None:
+    raw = _naive_tw_epoch_ns(wall_clock)
+    for value in (raw, raw // 1_000_000, str(raw)):
+        assert research._normalize_datetime(value).isoformat() == wall_clock + "+08:00"
+
+
+def test_kbars_keep_the_1330_closing_auction_bar(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Api(FakeApi):
+        @staticmethod
+        def kbars(contract, start: str, end: str):
+            stamps = ["2026-07-14T09:01:00", "2026-07-14T13:25:00", "2026-07-14T13:30:00"]
+            return {
+                "ts": [_naive_tw_epoch_ns(text) for text in stamps],
+                "Open": [143, 144, 145], "High": [145, 145, 146], "Low": [142, 143, 144],
+                "Close": [144.5, 144, 145.5], "Volume": [1000, 10, 900],
+            }
+
+    monkeypatch.setattr(research, "api", Api())
+    monkeypatch.setattr(research, "connected", True)
+    rows = research.get_kbars("2441", "2026-07-07", "2026-07-14")
+    assert [row["ts"] for row in rows] == [
+        "2026-07-14T09:01:00+08:00", "2026-07-14T13:25:00+08:00", "2026-07-14T13:30:00+08:00",
+    ]
+    assert rows[-1]["close"] == 145.5
+
+
+def test_warmup_reads_numeric_tick_ts_as_taipei_wall_clock():
+    rows = research.warmup_bars_from_ticks({
+        "ts": [_naive_tw_epoch_ns(t) for t in ("2026-10-06T13:12:00", "2026-10-06T13:21:30")],
+        "close": [121, 123], "volume": [2, 3],
+    }, "2026-10-06")
+    assert [row["ts"] for row in rows][0] == "2026-10-06T13:20:00+08:00"
+    assert rows[2]["close"] == 123 and rows[1]["close"] == 121
+
+
+@pytest.mark.parametrize("value,expected", [
+    (datetime(2026, 10, 30, 13, 30, tzinfo=timezone.utc), "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00Z", "2026-10-30T13:30:00+08:00"),
+    (datetime(2026, 10, 30, 5, 30, tzinfo=timezone.utc), "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00+08:00", "2026-10-30T13:30:00+08:00"),
+    ("2026-10-30T13:30:00", "2026-10-30T13:30:00+08:00"),
+])
+def test_aware_and_text_inputs_keep_the_closing_auction_at_1330(value, expected: str) -> None:
+    assert research._normalize_datetime(value).isoformat() == expected

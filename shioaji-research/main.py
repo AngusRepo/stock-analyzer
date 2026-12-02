@@ -30,7 +30,18 @@ _usage_cache: dict | None = None
 _usage_cache_at = 0.0
 _session_lock = threading.Lock()
 _last_reconnect_at = -math.inf
-_SESSION_ERROR_MARKERS = ("sessionnotestablished", "session down", "not established", "shioaji_research_disconnected")
+# Re-logins that did not bring back a working session, in a row. Each one doubles the
+# cooldown, so a key that logs in but answers every query with an auth error cannot
+# re-login every 30 s per instance (research and the proxy share the key).
+_reconnect_failures = 0
+_relogin_unverified = False
+_logout_failures = 0
+_last_logout_failure: str | None = None
+_SESSION_ERROR_MARKERS = (
+    "sessionnotestablished", "session down", "not established", "not authenticated", "shioaji_research_disconnected",
+)
+# SDK 1.8 reports a logged-out or expired session as AuthError / TokenError.
+_SESSION_ERROR_TYPES = ("ShioajiConnectionError", "AuthError", "TokenError")
 
 
 def reconnect_cooldown_seconds() -> float:
@@ -41,10 +52,29 @@ def reconnect_cooldown_seconds() -> float:
     return max(5.0, min(value, 600.0))
 
 
+def _effective_reconnect_cooldown() -> float:
+    base = reconnect_cooldown_seconds()
+    return min(base * 2 ** min(_reconnect_failures, 10), max(base, 600.0))
+
+
+def _note_relogin_outcome(*, working: bool) -> None:
+    global _reconnect_failures, _relogin_unverified
+    if working:
+        _reconnect_failures = 0
+    elif _relogin_unverified:
+        _reconnect_failures += 1
+        print(
+            f"[shioaji-research] session still dead after re-login "
+            f"(failures={_reconnect_failures}, next cooldown={_effective_reconnect_cooldown():.0f}s)",
+            flush=True,
+        )
+    _relogin_unverified = False
+
+
 def _is_session_error(exc: BaseException) -> bool:
     # A broker-side reset leaves the SDK client logged out; every call then raises
     # ShioajiConnectionError(SessionNotEstablished) until a new login (11/06, 11/30).
-    if "ShioajiConnectionError" in type(exc).__name__:
+    if type(exc).__name__ in _SESSION_ERROR_TYPES:
         return True
     text = str(exc).lower()
     return any(marker in text for marker in _SESSION_ERROR_MARKERS)
@@ -56,12 +86,12 @@ def _reconnect_session() -> bool:
     A login already in progress answers False at once, so a hung broker login never
     queues every request behind it; those callers get a fast 503 instead.
     """
-    global _last_reconnect_at, _usage_cache
+    global _last_reconnect_at, _usage_cache, _reconnect_failures, _relogin_unverified
     if not _session_lock.acquire(blocking=False):
         return False
     attempted = False
     try:
-        if time.monotonic() - _last_reconnect_at < reconnect_cooldown_seconds():
+        if time.monotonic() - _last_reconnect_at < _effective_reconnect_cooldown():
             return connected
         attempted = True
         shutdown_shioaji()
@@ -70,9 +100,16 @@ def _reconnect_session() -> bool:
         try:
             init_shioaji()
         except Exception as exc:  # noqa: BLE001 - a failed login is reported as 503 by the caller.
-            print(f"[shioaji-research] reconnect login failed: {type(exc).__name__}: {exc}", flush=True)
+            _reconnect_failures += 1
+            print(
+                f"[shioaji-research] reconnect login failed: {type(exc).__name__}: {exc} "
+                f"(failures={_reconnect_failures}, next cooldown={_effective_reconnect_cooldown():.0f}s)",
+                flush=True,
+            )
             shutdown_shioaji()
             return False
+        # Counted as a failure only if the retried call still finds a dead session.
+        _relogin_unverified = connected
         print(f"[shioaji-research] session reconnected (connected={connected})", flush=True)
         return connected
     finally:
@@ -92,23 +129,29 @@ def _require_usage(*, force: bool = False) -> dict:
 def _with_session_recovery(operation):
     """Run a broker call; on a dead session reconnect once and retry, else answer 503."""
     try:
-        return operation()
+        result = operation()
     except HTTPException:
         raise
     except Exception as exc:
         if not _is_session_error(exc):
             raise
         first = exc
+    else:
+        _note_relogin_outcome(working=True)
+        return result
     if not _reconnect_session():
         raise HTTPException(503, f"shioaji_research_session_unavailable:{type(first).__name__}") from first
     try:
-        return operation()
+        result = operation()
     except HTTPException:
         raise
     except Exception as exc:
         if _is_session_error(exc):
+            _note_relogin_outcome(working=False)
             raise HTTPException(503, f"shioaji_research_session_unavailable:{type(exc).__name__}") from exc
         raise
+    _note_relogin_outcome(working=True)
+    return result
 
 
 def _usage_status(*, force: bool = False) -> dict | None:
@@ -146,6 +189,18 @@ def _raise_bandwidth_exhausted(usage: dict) -> None:
     )
 
 
+def _raise_if_usage_limit(exc: BaseException) -> None:
+    # SDK 1.8 raises MarketDataQueryUsageLimitError where 1.5 returned an empty
+    # payload; keep the 429 bandwidth_exhausted contract the Worker circuit reads.
+    if type(exc).__name__ != "MarketDataQueryUsageLimitError":
+        return
+    try:
+        usage = _usage_status(force=True)
+    except Exception:  # noqa: BLE001 - the SDK already said the quota is spent.
+        usage = None
+    _raise_bandwidth_exhausted(usage or {"bytes": 0, "limit_bytes": 0, "remaining_bytes": 0})
+
+
 def query_timeout_seconds() -> float:
     try:
         value = float(os.environ.get("SHIOAJI_RESEARCH_QUERY_TIMEOUT_SECONDS", "45"))
@@ -171,16 +226,29 @@ def init_shioaji() -> None:
 
     client = sj.Shioaji(simulation=True)
     try:
-        client.login(api_key=API_KEY, secret_key=SECRET_KEY)
+        # Research never places orders; SDK 1.8 subscribes to trade reports by default.
+        client.login(api_key=API_KEY, secret_key=SECRET_KEY, subscribe_trade=False)
     except Exception:
         # A login can fail after the broker session opened; never leak that connection.
-        try:
-            client.logout()
-        except Exception:
-            pass
+        _logout_quietly(client, "login_failed")
         raise
     api = client
     connected = True
+
+
+def _logout_quietly(client, reason: str) -> None:
+    """Log out without raising; a failure may leave a broker session open, so count it."""
+    global _logout_failures, _last_logout_failure
+    try:
+        client.logout()
+    except Exception as exc:  # noqa: BLE001 - e.g. "concurrent API call(s) still in progress".
+        _logout_failures += 1
+        _last_logout_failure = f"{reason}:{type(exc).__name__}"  # /health is unauthenticated: no message text
+        print(
+            f"[shioaji-research] WARNING logout failed ({reason}); the old broker session may stay open: "
+            f"{type(exc).__name__}: {exc} (logout_failures={_logout_failures})",
+            flush=True,
+        )
 
 
 def shutdown_shioaji() -> None:
@@ -189,10 +257,7 @@ def shutdown_shioaji() -> None:
     api = None
     connected = False
     if client is not None:
-        try:
-            client.logout()
-        except Exception:
-            pass
+        _logout_quietly(client, "shutdown")
 
 
 def _normalize_datetime(value: object) -> datetime | None:
@@ -209,7 +274,9 @@ def _normalize_datetime(value: object) -> datetime | None:
             magnitude = abs(raw)
             divisor = 1_000_000_000 if magnitude >= 1e17 else 1_000_000 if magnitude >= 1e14 else 1_000 if magnitude >= 1e11 else 1
             try:
-                parsed = datetime.fromtimestamp(raw / divisor, timezone.utc)
+                # Taiwan kbar/tick ts is Taipei wall-clock time encoded as a UTC epoch (kbars: bar end).
+                # Never guess from the session window: the 13:30 closing-auction bar sits outside it.
+                return datetime.fromtimestamp(raw / divisor, timezone.utc).replace(tzinfo=TW_TZ)
             except (OverflowError, OSError, ValueError):
                 return None
         else:
@@ -222,10 +289,12 @@ def _normalize_datetime(value: object) -> datetime | None:
                 return None
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=TW_TZ)
+    # Only an aware datetime (pandas/SDK object) can still carry the wall-clock-as-UTC skew.
     tw_value = parsed.astimezone(TW_TZ)
     raw_minute = parsed.hour * 60 + parsed.minute
     tw_minute = tw_value.hour * 60 + tw_value.minute
-    in_raw_session = 9 * 60 <= raw_minute < 13 * 60 + 30
+    # Inclusive of 13:30: the closing-auction bar ends at 13:30, and nothing trades at 21:30 Taipei.
+    in_raw_session = 9 * 60 <= raw_minute <= 13 * 60 + 30
     in_tw_session = 9 * 60 <= tw_minute < 13 * 60 + 30
     if in_raw_session and not in_tw_session:
         return parsed.replace(tzinfo=None).replace(tzinfo=TW_TZ)
@@ -250,13 +319,21 @@ def _float_at(values: object, index: int) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _stock_contract(client, symbol: str):
+    import shioaji as sj
+
+    # SDK 1.8: api.contracts is a ContractsApi (no .stocks); get() answers None for an unknown code.
+    contract = client.contracts.get(symbol, security_type=sj.SecurityType.Stock)
+    if contract is None:
+        raise LookupError(f"stock_contract_not_found:{symbol}")
+    return contract
+
+
 def _query_kbars(symbol: str, start: str, end: str):
     client = api
     if client is None or not connected:
         raise RuntimeError("shioaji_research_disconnected")
-    contract = client.Contracts.Stocks.get(symbol)
-    if not contract:
-        raise LookupError(f"stock_contract_not_found:{symbol}")
+    contract = _stock_contract(client, symbol)
     return client.kbars(contract, start=start, end=end)
 
 
@@ -264,12 +341,11 @@ def _query_warmup_ticks(symbol: str, date: str):
     client = api
     if client is None or not connected:
         raise RuntimeError("shioaji_research_disconnected")
-    contract = client.Contracts.Stocks.get(symbol)
-    if not contract:
-        raise LookupError(f"stock_contract_not_found:{symbol}")
-    from shioaji.constant import TicksQueryType
+    contract = _stock_contract(client, symbol)
+    import shioaji as sj
+
     return client.ticks(
-        contract, date=date, query_type=TicksQueryType.RangeTime,
+        contract, date=date, query_type=sj.TicksQueryType.RangeTime,
         time_start="09:00:00", time_end="13:25:00",
         timeout=int(query_timeout_seconds() * 1000),
     )
@@ -358,6 +434,9 @@ def _get_atr_warmup_once(symbol: str, date: str) -> list[dict]:
                 release_here = False
                 future.add_done_callback(lambda _: _query_capacity.release())
             raise HTTPException(504, f"atr_warmup_ticks_timeout:{symbol}") from exc
+        except Exception as exc:
+            _raise_if_usage_limit(exc)
+            raise
         return warmup_bars_from_ticks(payload, date)
     finally:
         if release_here:
@@ -381,6 +460,9 @@ def _get_kbars_once(symbol: str, start: str, end: str, limit: int = 5000) -> lis
         except FutureTimeoutError as exc:
             future.cancel()
             raise HTTPException(504, f"Historical kbar query timed out: {symbol}") from exc
+        except Exception as exc:
+            _raise_if_usage_limit(exc)
+            raise
     finally:
         _query_capacity.release()
 
@@ -447,6 +529,10 @@ def health():
         "owner": "historical_market_research",
         "market_data_available": connected and not _bandwidth_exhausted(usage),
         "usage": usage,
+        "reconnect_failures": _reconnect_failures,
+        "reconnect_cooldown_seconds": _effective_reconnect_cooldown(),
+        "logout_failures": _logout_failures,
+        "last_logout_failure": _last_logout_failure,
     }
 
 

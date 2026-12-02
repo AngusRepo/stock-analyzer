@@ -1554,3 +1554,23 @@ def test_active8_owned_state_routes_to_learning_domain_client():
         assert call in route
     assert "d1_client.execute(" not in materializer
     assert "execute_fn: Callable[..., dict[str, Any]] = LEARNING_D1_CLIENT.execute" in materializer
+
+
+def test_build_fusion_oof_rows_no_longer_reads_s12_replay():
+    from services.active8_oof_cohort_materializer import build_fusion_oof_rows
+
+    def query_fn(*_args, **_kwargs):
+        raise AssertionError("S12 is retired: build_fusion_oof_rows must not query D1")
+
+    key = {"cohort_id": "c", "fold_id": "f", "symbol": "2330", "market_segment": "twse"}
+    rows = build_fusion_oof_rows(
+        [{**key, "snapshot_date": "2026-07-01"}],
+        [{**key, "prediction_date": "2026-07-01", "eligible_for_efficacy": 1, "prediction_json": "{}"}],
+        knowledge_cutoff_date="2026-07-31",
+        query_fn=query_fn,
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["s12_replay_pnl_pct"] is None
+    assert rows[0]["s12_replay_status"] is None
+    assert rows[0]["s12_replay_archetype"] is None

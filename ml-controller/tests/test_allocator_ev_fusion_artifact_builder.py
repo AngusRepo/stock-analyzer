@@ -490,11 +490,12 @@ def test_load_allocator_ev_fusion_training_rows_queries_verified_allocation_evid
     assert rows == []
     assert len(observed) == 1
     assert "allocator_ev_feature_snapshots fs" in observed[0]["sql"]
-    assert "s12_replay_trade_outcomes" in observed[0]["sql"]
-    assert "AS s12_replay_pnl_pct" in observed[0]["sql"]
+    assert "s12_replay_trade_outcomes" not in observed[0]["sql"]
+    assert "NULL AS s12_replay_pnl_pct" in observed[0]["sql"]
     assert "fs.snapshot_source = ?" in observed[0]["sql"]
     assert "fs.as_of_guard = ?" in observed[0]["sql"]
-    assert "replay_diagnostics.outcome_known_date" in observed[0]["sql"]
+    assert "replay_diagnostics.outcome_known_date" not in observed[0]["sql"]
+    assert observed[0]["sql"].count("?") == len(observed[0]["params"])
     assert "AS l4_executable_return_pct" in observed[0]["sql"]
     assert "price_horizon_labels_v1" in observed[0]["sql"]
     assert "projection_version = 'price_horizon_v4_finlab_canonical_adjusted_price_lineage'" in observed[0]["sql"]
@@ -506,9 +507,6 @@ def test_load_allocator_ev_fusion_training_rows_queries_verified_allocation_evid
     assert "sp.adj_close / sp.close" not in observed[0]["sql"]
     assert "p.verified_at IS NOT NULL" not in observed[0]["sql"]
     assert observed[0]["params"] == [
-        "2026-07-07",
-        "2026-07-07",
-        "2026-07-07",
         "2026-07-07",
         SNAPSHOT_BACKFILL_SOURCE,
         SNAPSHOT_BACKFILL_AS_OF_GUARD,

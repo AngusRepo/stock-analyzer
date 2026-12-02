@@ -767,63 +767,6 @@ export function buildAdminWorkerDomainTaskMap(
         'artifact=' + result.source_artifact_id,
       ].join(' ')
     },
-    's12-smcvwap-calibration': async () => {
-      throw new Error('s12 calibration requires durable queue execution')
-    },
-    's12-research-recovery': async () => {
-      const runDate = assertRunDate(requestedRunDate())
-      const rawScheduleAt = String(c.req.query('schedule_at') ?? '').trim()
-      const scheduleAtMs = rawScheduleAt ? Date.parse(rawScheduleAt) : Date.now()
-      if (!Number.isFinite(scheduleAtMs)) throw new Error('invalid s12 recovery schedule_at')
-      const delaySeconds = Math.max(0, Math.ceil((scheduleAtMs - Date.now()) / 1000))
-      if (delaySeconds > 43_200) throw new Error('s12 recovery schedule exceeds Cloudflare Queue 12 hour delay limit')
-      const runId = `s12-research-recovery-${runDate}-${Date.now().toString(36)}`
-      await c.env.UPDATE_QUEUE.send({
-        type: 's12_research_recovery',
-        cursor: 0,
-        triggerTime: runDate,
-        runId,
-      }, delaySeconds > 0 ? { delaySeconds } : undefined)
-      return `scheduled s12 research recovery date=${runDate} schedule_at=${new Date(scheduleAtMs).toISOString()} delay_seconds=${delaySeconds} run_id=${runId}`
-    },
-    's12-replay-backfill': async () => {
-      const runDate = assertRunDate(requestedRunDate())
-      const requestedScope = c.req.query('scope')
-      const replayScope = requestedScope === 'fusion_snapshot_missing'
-        ? 'fusion_snapshot_missing'
-        : requestedScope === 'fusion_snapshot_structure'
-          ? 'fusion_snapshot_structure'
-          : requestedScope === 'signed_eligible_repair'
-            ? 'signed_eligible_repair'
-          : 'l0'
-      if (replayScope !== 'l0') {
-        const runId = `manual-fusion-cohort-replay-${runDate}-${Date.now().toString(36)}`
-        const maturityAsOfDate = c.req.query('as_of') ?? twToday()
-        await c.env.UPDATE_QUEUE.send({
-          type: 's12_replay_backfill_chunk',
-          cursor: 0,
-          triggerTime: runDate,
-          runId,
-          replayScope,
-          maturityAsOfDate,
-        } as any)
-        return `triggered s12 replay backfill date=${runDate} scope=${replayScope} run_id=${runId} callback expected`
-      }
-      const offset = Math.max(0, parseBoundedPositiveInt(c.req.query('offset'), 0, 20000))
-      const limit = parseBoundedPositiveInt(c.req.query('limit'), 500, 5000)
-      const runId = `manual-l0-replay-${runDate}-${Date.now().toString(36)}`
-      await c.env.UPDATE_QUEUE.send({
-        type: 's12_replay_backfill_chunk',
-        cursor: offset,
-        triggerTime: runDate,
-        runId,
-        replayScope: 'l0',
-        maturityAsOfDate: c.req.query('as_of') ?? twToday(),
-        replayEndOffset: offset + limit,
-        replayPersist: c.req.query('dry_run') !== '1',
-      } as any)
-      return `scheduled s12 replay backfill date=${runDate} scope=l0 offset=${offset} limit=${limit} run_id=${runId} callback expected`
-    },
     'paper-trade': () => deps.runPaperAutoTrade(),
     'paired-native-execution': async () => {
       const { pairedNativeExecution } = await import('./pairedNativeExecution')

@@ -121,12 +121,9 @@ assert(adminTriggerRoutes.includes("'model-ic-tracker': 'model-ic-full-check'") 
 assert(schedulerStatus.includes("id: 'model-ic-rolling'") && schedulerStatus.includes("id: 'model-ic-full-check'") && schedulerStatus.includes("legacyLogIds: ['model-ic-tracker']"), 'OBS status must expose split identities and map old evidence only to full-check')
 assert(cronGcpDomainTasks.includes("runWithLog('model-ic-full-check'") && !cronGcpDomainTasks.includes("runWithLog('model-ic-tracker'"), 'cron dispatcher must log only the full-check identity')
 
-const weeklyS12Calibration = manifest.jobs.find((job: any) => job.id === 'weekly-s12-smcvwap-calibration')
-assert(weeklyS12Calibration?.task === 's12-smcvwap-calibration', 'weekly S12 calibration must have a first-class GCP Scheduler owner')
-assert(weeklyS12Calibration?.schedule === '45 22 * * 6', 'weekly S12 calibration must run Sunday TW 06:45')
-assert(weeklyS12Calibration?.query === 'cadence=auto', 'weekly S12 owner must select monthly cadence after the first Saturday without a request-scoped sync timeout')
-assert(!manifest.jobs.some((job: any) => job.id === 'monthly-s12-smcvwap-calibration'), 'duplicated monthly S12 scheduler must stay retired')
-for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay', 'monthly-s12-smcvwap-calibration', 'monthly-retrain']) {
+// S12 calibration retired on 2026-12-02: both S12 roots are deletion targets and nothing schedules the task.
+assert(!manifest.jobs.some((job: any) => job.task === 's12-smcvwap-calibration'), 'retired S12 calibration must not be scheduled')
+for (const retired of ['legacy-evidence-migration', 'd1-evidence-scrub', 'cleanup-dlq-replay', 'monthly-s12-smcvwap-calibration', 'weekly-s12-smcvwap-calibration', 'monthly-retrain']) {
   assert(manifest.deleteJobIds?.includes(retired), `${retired} must be explicitly allowlisted for deletion`)
 }
 const externalEvidence = manifest.jobs.find((job: any) => job.id === 'external-evidence')

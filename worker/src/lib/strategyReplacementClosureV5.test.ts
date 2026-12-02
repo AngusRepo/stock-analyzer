@@ -51,7 +51,7 @@ assert(migration.includes("'stock_tech_s12_multitimeframe_smc_reclaim_v2', 'stra
 assert(!migration.includes("'strategy-spec-v2'"), 'migration must not create an unsupported StrategySpec schema version')
 
 assert(learning.includes('assessStrategySpecEvaluability'), 'decision logging must classify evaluable vs unavailable')
-assert(learning.includes('hydrateS12StrategyEvidence'), 'S12 must read formal intraday snapshot evidence')
+assert(!learning.includes('hydrateS12StrategyEvidence'), 'retired S12 v2 strategy no longer hydrates intraday snapshot evidence')
 assert(learning.includes('rebuildHistoricalStrategyEvidenceV5'), 'daily closure must own bounded PIT backlog reconstruction')
 assert(learning.includes('options.maxDates ?? 2'), 'maintenance callers must retain a bounded backlog drain default')
 assert(learning.includes('drainHistoricalStrategyEvidenceV5'), 'critical finalizer must drain the bounded live PIT frontier')

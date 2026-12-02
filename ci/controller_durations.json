@@ -577,7 +577,6 @@
 "tests/test_runtime_min_policy.py": 0.0,
 "tests/test_runtime_phase_metrics.py": 0.0,
 "tests/test_s12_fusion_v13_end_to_end_contract.py": 0.0,
-"tests/test_s12_profit_continuation_paired_replay.py": 0.0,
 "tests/test_s12_replay_trade_outcomes.py": 0.0,
 "tests/test_s12_structure_router.py": 0.0,
 "tests/test_s12_trade_ev.py": 0.0,

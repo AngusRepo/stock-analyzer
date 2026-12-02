@@ -33,6 +33,15 @@ const SCHEDULER_TASK_ALIASES: Record<string, string> = {
 export function resolveSchedulerTaskAlias(task: string): string {
   return SCHEDULER_TASK_ALIASES[task] ?? task
 }
+
+// S12 calibration, research recovery and replay were retired on 2026-12-02. A Cloud Scheduler job left
+// behind (weekly-s12-smcvwap-calibration) or a manual call gets an explicit retired receipt: no ticket,
+// lease, queue message or D1 write, and a 2xx so Scheduler does not retry it as a failure.
+export const RETIRED_TRIGGER_TASKS: Readonly<Record<string, string>> = {
+  's12-smcvwap-calibration': 's12_weekly_calibration_retired_2026_12_02',
+  's12-research-recovery': 's12_research_recovery_retired_2026_12_02',
+  's12-replay-backfill': 's12_replay_retired_2026_12_02',
+}
 const SYNC_REQUIRED_TASKS = new Set([
   'evening-chain',
   'market-close-refresh',
@@ -59,8 +68,6 @@ const SYNC_REQUIRED_TASKS = new Set([
   'active8-oof-lifecycle', 'active8-oof-daily', 'active8-oof-weekly', 'active8-oof-monthly',
   'strategy-learning', 'strategy-learning-finalize',
   'selection-reference-repair', 'selection-reference-identity-repair',
-  's12-research-recovery',
-  's12-replay-backfill',
   'audit-json-retention',
   'retention-archive-only',
   'retention-hot-window-drain',
@@ -77,8 +84,8 @@ const SYNC_REQUIRED_TASKS = new Set([
   'strategy-evidence-owner-calibration',
 ])
 
-function isDurableQueueTask(task: string): task is 'external-evidence' | 'weekly-cleanup' | 's12-smcvwap-calibration' {
-  return task === 'external-evidence' || task === 'weekly-cleanup' || task === 's12-smcvwap-calibration'
+function isDurableQueueTask(task: string): task is 'external-evidence' | 'weekly-cleanup' {
+  return task === 'external-evidence' || task === 'weekly-cleanup'
 }
 
 function buildRunId(task: string): string {
@@ -164,6 +171,11 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
 
     const requestedTask = c.req.param('task')
     const task = resolveSchedulerTaskAlias(requestedTask)
+    const retiredReason = RETIRED_TRIGGER_TASKS[task]
+    if (retiredReason) {
+      console.warn(`[admin-trigger] retired task ${task} acknowledged without work scheduler_job=${c.req.header('X-CloudScheduler-JobName') ?? 'manual'}`)
+      return c.json({ success: true, skipped: true, retired: true, task, reason: retiredReason }, 200)
+    }
     const maintenanceBackfill = task === 'data-domain-shadow-backfill'
     const minuteTask = task === 'intraday-check' || task === 'paired-native-execution' || task === 'strategy-nav-execution'
     const rateLimitNamespace = maintenanceBackfill
@@ -327,13 +339,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     }
 
     const syncMode = c.req.query('sync') === '1'
-    if (task === 's12-smcvwap-calibration' && syncMode) {
-      await updateTicket('blocked', 'scheduler_http', 's12 calibration sync bypass is forbidden')
-      return c.json({
-        success: false,
-        error: 's12 calibration requires durable queue execution; sync bypass is forbidden',
-      }, 409)
-    }
     if (SYNC_REQUIRED_TASKS.has(task) && !syncMode) {
       await updateTicket('blocked', 'scheduler_http', `${task} requires sync=1`)
       return c.json({
@@ -364,9 +369,6 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'allocator-ev-lifecycle-watchdog',
   'active8-oof-lifecycle', 'active8-oof-daily', 'active8-oof-weekly', 'active8-oof-monthly',
       'strategy-learning',
-      's12-smcvwap-calibration',
-      's12-research-recovery',
-      's12-replay-backfill',
       'audit-json-retention',
       'retention-archive-only',
       'retention-hot-window-drain',

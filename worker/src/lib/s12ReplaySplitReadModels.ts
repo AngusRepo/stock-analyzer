@@ -4,11 +4,34 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadCoreStockIdentitiesBySymbols } from './stockIdentityMarketBridge'
 import { EVIDENCE_LABEL_SCHEMA_VERSION } from './evidenceContracts'
 import { S12_REPLAY_ENGINE_SIGNATURE } from './s12ReplayContract'
-import {
-  ALLOCATOR_EV_SNAPSHOT_AS_OF_GUARD,
-  type FusionSnapshotReplayCoverage,
-  type S12L0PassedSymbol,
-} from './s12ReplayTradeOutcome'
+
+// Moved from the retired S12 replay producer (s12ReplayTradeOutcome.ts, removed 2026-12-02). The remaining
+// readers serve the allocator EV lifecycle and the retention release proofs of s12_replay_trade_outcomes.
+export const ALLOCATOR_EV_SNAPSHOT_AS_OF_GUARD =
+  'prediction_before_next_executable_session_open;exact_active8_artifact_lineage;l4_trained_before_snapshot;s12_samples_before_run'
+
+export interface S12L0PassedSymbol {
+  symbol: string
+  name?: string | null
+  score_after?: number | null
+  rank?: number | null
+  evidence?: string | null
+  market_segment?: string | null
+  market?: string | null
+  alpha_context?: string | null
+  alpha_allocation?: string | null
+  replay_cohort_source?: string | null
+  replay_cohort_id?: string | null
+  replay_model_set_signature?: string | null
+  replay_target_semantic_version?: string | null
+}
+
+export interface FusionSnapshotReplayCoverage {
+  totalSnapshotRows: number
+  replayRows: number
+  matureMissingRows: number
+  pendingMaturityRows: number
+}
 
 type DomainEnv = Pick<Bindings, 'DB'> & Partial<Bindings>
 const D1_CHUNK_SIZE = 36

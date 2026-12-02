@@ -217,15 +217,13 @@ assert(
   'rolling IC refresh must receive the callback business date',
 )
 assert(
-  postMarketChain.includes("type: 's12_replay_backfill_chunk'") &&
-    postMarketChain.includes("'s12-replay-backfill', env => enqueueS12ReplayBackfillTask") &&
-    postMarketChain.includes('statusRunDate: runDate') &&
-    updateOrchestrator.includes('run_date: statusRunDate'),
-  'post-verify chain must enqueue S12 replay backfill after daily recommendations are available',
+  !postMarketChain.includes("type: 's12_replay_backfill_chunk'") &&
+    postMarketChain.includes("'s12-replay-backfill', env => closeAllocatorEvLifecycleTask"),
+  'post-verify chain closes the allocator EV lifecycle under its persisted task key and never enqueues the retired S12 replay',
 )
 assert(
   strategyLearning.includes('limit + 1, afterSymbol') &&
-    strategyLearning.includes('listStrategyLearningCandidates(options.candidateDb ?? db, options.date, limit + 1, afterSymbol, options.artifactEnv)') &&
+    strategyLearning.includes('listStrategyLearningCandidates(options.candidateDb ?? db, options.date, limit + 1, afterSymbol)') &&
     strategyLearning.includes('const hasMore = candidatePage.length > limit') &&
     strategyLearning.includes('const candidates = candidatePage.slice(0, limit)') &&
     strategyLearning.includes('next_cursor_symbol: nextCursorSymbol') &&
@@ -238,10 +236,10 @@ assert(
 )
 assert(
   postMarketChain.indexOf("'model-ic-rolling', (env, budget) => runModelIcRollingRefresh") <
-    postMarketChain.indexOf("'s12-replay-backfill', env => enqueueS12ReplayBackfillTask") &&
-    postMarketChain.indexOf("'s12-replay-backfill', env => enqueueS12ReplayBackfillTask") <
+    postMarketChain.indexOf("'s12-replay-backfill', env => closeAllocatorEvLifecycleTask") &&
+    postMarketChain.indexOf("'s12-replay-backfill', env => closeAllocatorEvLifecycleTask") <
     postMarketChain.indexOf("'paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache"),
-  'post-verify chain must enqueue S12 replay after model IC and before current-date report tasks',
+  'post-verify chain must close the allocator EV lifecycle after model IC and before current-date report tasks',
 )
 assert(
   !postMarketChain.includes('runLinUcbRewardLedgerRefresh') &&

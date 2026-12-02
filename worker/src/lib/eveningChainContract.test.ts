@@ -280,7 +280,7 @@ assert(
   updateOrchestrator.includes('Deprecated S12 candidate snapshot message drained without serving side effects') &&
     updateOrchestrator.includes("msg.type === 's12_replay_backfill_chunk'") &&
     !updateOrchestrator.includes("type: 's12_candidate_snapshot_chunk'"),
-  'production evening S12 candidate snapshots must be removed while mature historical replay labels remain available',
+  'production evening S12 candidate snapshots are removed and retired S12 replay messages only drain',
 )
 
 const mlPipelineTrigger = fs.readFileSync('src/lib/mlPipelineTrigger.ts', 'utf8')

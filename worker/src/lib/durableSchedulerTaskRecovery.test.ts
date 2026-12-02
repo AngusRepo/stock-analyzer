@@ -110,13 +110,13 @@ class MemoryKv {
 }
 
 const runDate = '2026-08-23'
-const runId = 's12-smcvwap-calibration-test-run'
+const runId = 'weekly-cleanup-test-run'
 const nowMs = Date.parse('2026-08-23T21:30:00.000Z')
 const busy: MaintenanceLeaseBusy = {
   skipped: true,
-  reason: 'maintenance_lease_busy:s12-smcvwap-calibration:2026-08-23:2026-08-23 21:33:23',
-  leaseGroup: 's12_smcvwap_calibration:2026-08-23',
-  holderTaskName: 's12-smcvwap-calibration:2026-08-23',
+  reason: 'maintenance_lease_busy:weekly-cleanup:2026-08-23:2026-08-23 21:33:23',
+  leaseGroup: 'weekly_cleanup:2026-08-23',
+  holderTaskName: 'weekly-cleanup:2026-08-23',
   holderOwnerId: 'holder-a',
   leaseExpiresAt: '2026-08-23 21:33:23',
 }
@@ -125,7 +125,7 @@ const message: UpdateQueueMsg = {
   cursor: 0,
   triggerTime: runDate,
   runId,
-  scheduledTask: 's12-smcvwap-calibration',
+  scheduledTask: 'weekly-cleanup',
 }
 
 function env(db: RecoveryDb, queue: RecoveryQueue, kv = new MemoryKv()): {
@@ -201,7 +201,7 @@ test('deduplicates an active fence, reclaims it after expiry, and cleans it on e
 })
 
 test('resumes a same-run recovery fence after claim-to-send crash and after cleanup failure', async () => {
-  const fenceKey = 'durable_task_recovery:s12-smcvwap-calibration:2026-08-23:holder-a:1'
+  const fenceKey = 'durable_task_recovery:weekly-cleanup:2026-08-23:holder-a:1'
   const db = new RecoveryDb(nowMs)
   db.fences.set(fenceKey, {
     owner: 'durable_scheduler_lease_recovery',
@@ -290,12 +290,12 @@ test('busy delivery schedules one delayed successor, ACKs running, then successo
   assert(Number(queue.sent[0].delaySeconds) >= 5)
   assert(Number(queue.sent[0].delaySeconds) <= 43_200)
   const running = JSON.parse(String(setup.kv.values.get(
-    'scheduler:run:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:run:weekly-cleanup:2026-08-23',
   )))
   assert.equal(running.status, 'running')
   assert.match(running.summary, /recovery=scheduled/)
   assert.equal(setup.kv.values.has(
-    'scheduler:terminal:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:terminal:weekly-cleanup:2026-08-23',
   ), false)
   assert.equal(db.fences.size, 1)
 
@@ -304,11 +304,11 @@ test('busy delivery schedules one delayed successor, ACKs running, then successo
     runTask: async () => ({ summary: 's12_tw_calibration status=frozen written=0' }),
   })
   const success = JSON.parse(String(setup.kv.values.get(
-    'scheduler:run:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:run:weekly-cleanup:2026-08-23',
   )))
   assert.equal(success.status, 'success')
   assert.equal(setup.kv.values.has(
-    'scheduler:terminal:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:terminal:weekly-cleanup:2026-08-23',
   ), true)
   assert.equal(db.fences.size, 0)
 })
@@ -326,51 +326,15 @@ test('attempt limit is terminal error, ACKed, and never writes a success receipt
   })
   assert.equal(queue.sent.length, 0)
   const terminal = JSON.parse(String(setup.kv.values.get(
-    'scheduler:run:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:run:weekly-cleanup:2026-08-23',
   )))
   assert.equal(terminal.status, 'error')
   assert.match(terminal.summary, /durable_recovery_exhausted/)
   assert.equal(setup.kv.values.has(
-    'scheduler:terminal:s12-smcvwap-calibration:2026-08-23',
+    'scheduler:terminal:weekly-cleanup:2026-08-23',
   ), false)
 })
 
-test('continuation persists running without consuming or resetting recovery budget, then closes only after all pages', async () => {
-  const db=new RecoveryDb(nowMs),queue=new RecoveryQueue(),setup=env(db,queue)
-  let delivery={...message,durableTaskRecoveryAttempt:3}
-  for(let revision=1;revision<=5;revision++) {
-    await processDurableSchedulerTask(delivery,setup.bindings,{
-      runTask:async()=>({summary:'collecting frozen input',continuation:{workId:'frozen-attempt',revision}}),
-    })
-    assert.equal(queue.sent.length,revision)
-    const current=JSON.parse(String(setup.kv.values.get('scheduler:run:s12-smcvwap-calibration:'+runDate)))
-    assert.equal(current.status,'running')
-    assert.equal(setup.kv.values.has('scheduler:terminal:s12-smcvwap-calibration:'+runDate),false)
-    assert.equal(queue.sent.at(-1)?.delaySeconds,1)
-    assert.equal(queue.sent.at(-1)?.body.runId,runId)
-    assert.equal(queue.sent.at(-1)?.body.durableTaskRecoveryAttempt,3)
-    delivery=queue.sent.at(-1)!.body as typeof delivery
-  }
-  await processDurableSchedulerTask(delivery,setup.bindings,{
-    runTask:async()=>({summary:'s12_tw_calibration status=frozen written=0'}),
-  })
-  assert.equal(queue.sent.length,5)
-  assert.equal(setup.kv.values.has('scheduler:terminal:s12-smcvwap-calibration:'+runDate),true)
-})
-
-test('continuation send failure is retryable, retains running and does not acknowledge terminal completion',async()=>{
-  const db=new RecoveryDb(nowMs),queue=new RecoveryQueue(),setup=env(db,queue)
-  queue.fail=true
-  const runner=async()=>({summary:'page stored',continuation:{workId:'frozen-attempt',revision:1}})
-  await assert.rejects(processDurableSchedulerTask(message,setup.bindings,{runTask:runner}),/continuation enqueue failed/)
-  assert.equal(queue.sent.length,0)
-  const current=JSON.parse(String(setup.kv.values.get('scheduler:run:s12-smcvwap-calibration:'+runDate)))
-  assert.equal(current.status,'running')
-  assert.equal(setup.kv.values.has('scheduler:terminal:s12-smcvwap-calibration:'+runDate),false)
-  queue.fail=false
-  await processDurableSchedulerTask(message,setup.bindings,{runTask:runner})
-  assert.equal(queue.sent.length,1)
-})
 // External evidence waits for daily_recommendations (11/26-27: the 23:15 TW tick ran before the
 // evening chain wrote them, materialized 0 stock_theme_features and reported ready).
 const evidenceMessage: UpdateQueueMsg = {

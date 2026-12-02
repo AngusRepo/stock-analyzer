@@ -25,7 +25,6 @@ import { readMarketRegimeState, restoreMarketRegimeStateFromHistory } from './ma
 import {
   buildFinLabDailyRunId,
   isFinLabDispatchTransportError,
-  runAllocatorEvFeatureSnapshotBackfill,
   runFinLabV4Backfill,
 } from './controllerResearchWorkflows'
 import { runOfficialMarketSummaryRefresh } from './officialMarketSummaryRefresh'
@@ -63,12 +62,6 @@ import {
 } from './finlabSourceContract'
 import { FINLAB_DISPATCH_ATTEMPT_MAX, finLabStartMarkerKey, resolveFinLabDispatchFence } from './finLabDispatchFence'
 import {
-  loadSplitFusionSnapshotMissingReplaySymbols,
-  loadSplitFusionSnapshotReplayCoverage,
-  loadSplitFusionSnapshotSymbols,
-  loadSplitSignedEligibleRepairSymbolsByHistoricalDate,
-} from './s12ReplaySplitReadModels'
-import {
   INDICATOR_QUEUE_SHARD_COUNT,
   indicatorFinalizeDeferredKey,
   recordIndicatorQueueBatchProgress,
@@ -100,17 +93,6 @@ const FINLAB_PENDING_WATCHDOG_MAX_ATTEMPTS = 3
  */
 const FINLAB_NO_RESEND_BEFORE_CUTOFF_MS = 5 * 60_000
 const STRATEGY_LEARNING_QUEUE_CHUNK_SIZE = 80
-const S12_REPLAY_QUEUE_CHUNK_SIZE = 20
-
-export function s12ReplayLifecycleMutationAllowed(
-  replayScope: string,
-  replayPersist: boolean,
-): boolean {
-  return replayPersist && replayScope === 'fusion_snapshot_missing'
-}
-const S12_REPLAY_LEASE_RETRY_BASE_DELAY_SECONDS = 60
-const S12_REPLAY_LEASE_RETRY_MAX_DELAY_SECONDS = 180
-const S12_REPLAY_LEASE_RETRY_MAX_ATTEMPTS = 60
 
 export function planActive8OofContinuationCollisionRetry(
   summary: string,
@@ -136,13 +118,6 @@ export function planActive8OofContinuationCollisionRetry(
   }
 }
 
-function s12ReplayLeaseRetryDelaySeconds(signalDate: string, attempt: number): number {
-  const seed = `${signalDate}:${attempt}`
-    .split('')
-    .reduce((hash, char) => ((hash * 33) ^ char.charCodeAt(0)) >>> 0, 5381)
-  const jitterWindow = S12_REPLAY_LEASE_RETRY_MAX_DELAY_SECONDS - S12_REPLAY_LEASE_RETRY_BASE_DELAY_SECONDS
-  return S12_REPLAY_LEASE_RETRY_BASE_DELAY_SECONDS + (seed % (jitterWindow + 1))
-}
 const FINLAB_CANONICAL_DAILY_CHECKS = [
   {
     key: 'canonical_market_daily:listed_otc',
@@ -3942,69 +3917,6 @@ export async function processUpdateBatch(
     return
   }
 
-  if (msg.type === 's12_research_recovery') {
-    const triggerTime = msg.triggerTime
-    const runId = msg.runId || `s12-research-recovery-${triggerTime}-${Date.now()}`
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
-      console.log(`[Queue] Invalid S12 research recovery date ${triggerTime}, skipping.`)
-      return
-    }
-    const { loadS12ResearchUsageStatus } = await import('./s12RuntimeBars')
-    const usage = await loadS12ResearchUsageStatus(env)
-    if (usage.status !== 'ok') {
-      await logSchedulerResult(env.KV, 's12-research-recovery', {
-        status: 'error',
-        summary: `quota preflight failed date=${triggerTime} bytes=${usage.bytes} limit=${usage.limit_bytes} remaining=${usage.remaining_bytes}; reconstruction=0`,
-        duration_ms: 0,
-        run_id: runId,
-        run_date: triggerTime,
-      }, env)
-      return
-    }
-
-    const { runS12ResearchStructureSnapshots } = await import('./s12ResearchStructureSnapshots')
-    const reconstruction = await runS12ResearchStructureSnapshots(env, triggerTime, {
-      source: 's12_research_structure_reconstruction',
-    })
-    const terminalSourceFailure = Object.keys(reconstruction.skip_reasons).some((reason) => (
-      reason.includes('shioaji_research_bandwidth_exhausted')
-      || reason.includes('s12_research_service_')
-      || reason.includes('missing_intraday_bars')
-      || reason.includes('empty_kbars')
-    ))
-    const complete = reconstruction.attempted > 0
-      && reconstruction.persisted === reconstruction.attempted
-      && reconstruction.errors === 0
-      && !terminalSourceFailure
-    if (!complete) {
-      await logSchedulerResult(env.KV, 's12-research-recovery', {
-        status: 'error',
-        summary: `reconstruction incomplete date=${triggerTime} attempted=${reconstruction.attempted} persisted=${reconstruction.persisted} skipped=${reconstruction.skipped} errors=${reconstruction.errors} source_failure=${terminalSourceFailure ? 1 : 0}`,
-        duration_ms: 0,
-        run_id: runId,
-        run_date: triggerTime,
-      }, env)
-      return
-    }
-
-    const snapshotSummary = await runAllocatorEvFeatureSnapshotBackfill(env, {
-      startDate: triggerTime,
-      endDate: triggerTime,
-      dryRun: false,
-      candidateLimit: 1000,
-      l4MinSamples: 500,
-      l4MinDates: 20,
-    })
-    await logSchedulerResult(env.KV, 's12-research-recovery', {
-      status: 'success',
-      summary: `quota_ok remaining=${usage.remaining_bytes} reconstruction=${reconstruction.persisted}/${reconstruction.attempted} ready=${reconstruction.ready} snapshot=${JSON.stringify(snapshotSummary).slice(0, 500)}`,
-      duration_ms: 0,
-      run_id: runId,
-      run_date: triggerTime,
-    }, env)
-    return
-  }
-
   if (msg.type === 'post_pipeline_chain') {
     const triggerTime = msg.triggerTime
     const runId = msg.runId || `post-pipeline-chain-${triggerTime}`
@@ -5386,286 +5298,12 @@ export async function processUpdateBatch(
     return
   }
 
-  if (msg.type === 's12_replay_backfill_chunk') {
-    const triggerTime = msg.triggerTime
-    const runId = msg.runId || `s12-replay-backfill-${triggerTime}-${Date.now()}`
-    const offset = Math.max(0, Number.isFinite(msg.cursor) ? Number(msg.cursor) : 0)
-    const replayEndOffset = Math.max(offset, Number((msg as any).replayEndOffset ?? Number.POSITIVE_INFINITY))
-    const replayPersist = (msg as any).replayPersist !== false
-    const requestedScope = (msg as any).replayScope
-    const requestedMaturityDate = String((msg as any).maturityAsOfDate ?? '').slice(0, 10)
-    const maturityAsOfDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedMaturityDate)
-      ? requestedMaturityDate
-      : new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-    const requestedStatusRunDate = String((msg as any).statusRunDate ?? '').slice(0, 10)
-    const statusRunDate = /^\d{4}-\d{2}-\d{2}$/.test(requestedStatusRunDate)
-      ? requestedStatusRunDate
-      : triggerTime
-    const lifecycleRunId = String((msg as any).lifecycleRunId ?? '').trim()
-    const replayScope = requestedScope === 'fusion_snapshot_missing'
-      ? 'fusion_snapshot_missing'
-      : requestedScope === 'fusion_snapshot_structure'
-        ? 'fusion_snapshot_structure'
-        : requestedScope === 'signed_eligible_repair'
-          ? 'signed_eligible_repair'
-        : 'l0'
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
-      console.log(`[Queue] Invalid S12 replay backfill date ${triggerTime}, skipping.`)
-      return
-    }
-    if (replayScope === 'fusion_snapshot_missing') {
-      if (!lifecycleRunId) {
-        console.warn(`[Queue] Fusion replay missing lifecycle generation date=${triggerTime} run_id=${runId}`)
-        return
-      }
-      const lifecycle = await databaseForDataDomain(env, 'learning').prepare(`SELECT upstream_run_id FROM allocator_ev_daily_lifecycle WHERE business_date=?`)
-        .bind(triggerTime).first<{ upstream_run_id?: string | null }>()
-      if (String(lifecycle?.upstream_run_id ?? '') !== lifecycleRunId) {
-        console.warn(`[Queue] Stale fusion replay ignored date=${triggerTime} incoming=${lifecycleRunId} canonical=${lifecycle?.upstream_run_id ?? 'missing'}`)
-        return
-      }
-    }
-    const {
-      loadFusionSnapshotMissingReplaySymbols,
-      loadFusionSnapshotReplayCoverage,
-      loadFusionSnapshotSymbols,
-      loadSignedEligibleRepairSymbolsByHistoricalDate,
-      isS12ReplayRetryableUnavailableReason,
-      runS12HistoricalReplayForDate,
-    } = await import('./s12ReplayTradeOutcome')
-    if (replayScope === 'fusion_snapshot_structure') {
-      const symbols = await loadSplitFusionSnapshotSymbols(env, triggerTime, UPDATE_BATCH_SIZE, offset)
-      const { runS12ResearchStructureSnapshots } = await import('./s12ResearchStructureSnapshots')
-      const snapshotResult = await runS12ResearchStructureSnapshots(env, triggerTime, {
-        limit: UPDATE_BATCH_SIZE,
-        symbols,
-      })
-      const nextOffset = offset + symbols.length
-      const hasMore = symbols.length === UPDATE_BATCH_SIZE
-      await logSchedulerResult(env.KV, 's12-research-recovery', {
-        status: hasMore ? 'running' : 'success',
-        summary: `historical canonical cohort date=${triggerTime} offset=${offset} attempted=${snapshotResult.attempted} persisted=${snapshotResult.persisted} ready=${snapshotResult.ready} setup=${snapshotResult.setup_only} skipped=${snapshotResult.skipped} errors=${snapshotResult.errors} ${hasMore ? 'queued_next=1' : 'complete=1'}`,
-        duration_ms: 0,
-        run_id: runId,
-        run_date: triggerTime,
-      }, env)
-      if (hasMore) {
-        await env.UPDATE_QUEUE.send({
-          type: 's12_replay_backfill_chunk',
-          cursor: nextOffset,
-          triggerTime,
-          runId,
-          replayScope,
-          statusRunDate,
-          lifecycleRunId,
-        } as any)
-      }
-      return
-    }
-    const dynamicCohortScope = replayScope === 'fusion_snapshot_missing' || replayScope === 'signed_eligible_repair'
-    const cohortSymbols = replayScope === 'fusion_snapshot_missing'
-      ? await loadSplitFusionSnapshotMissingReplaySymbols(env, triggerTime, maturityAsOfDate)
-      : replayScope === 'signed_eligible_repair'
-        ? await loadSplitSignedEligibleRepairSymbolsByHistoricalDate(env, triggerTime)
-        : undefined
-    let result
-    try {
-      result = await runS12HistoricalReplayForDate(env, triggerTime, {
-        limit: dynamicCohortScope
-          ? S12_REPLAY_QUEUE_CHUNK_SIZE
-          : Math.max(1, Math.min(S12_REPLAY_QUEUE_CHUNK_SIZE, replayEndOffset - offset)),
-        offset: dynamicCohortScope ? 0 : offset,
-        persist: replayPersist,
-        symbols: cohortSymbols,
-        maturityAsOfDate,
-        signedEligibleRepair: replayScope === 'signed_eligible_repair',
-        persistUnavailableOutcomes: dynamicCohortScope,
-        expectedLifecycleRunId: replayScope === 'fusion_snapshot_missing' ? lifecycleRunId : null,
-      })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (message.startsWith('s12_replay_lifecycle_authority_lost:')) {
-        console.warn(`[Queue] Stale S12 replay stopped before outcome persistence date=${triggerTime} run_id=${runId} reason=${message}`)
-        return
-      }
-      if (!message.startsWith('s12_research_lease_busy:')) throw error
-      const leaseRetryAttempt = Math.max(0, Number((msg as any).leaseRetryAttempt ?? 0))
-      if (leaseRetryAttempt >= S12_REPLAY_LEASE_RETRY_MAX_ATTEMPTS) {
-        await logSchedulerResult(env.KV, 's12-replay-backfill', {
-          status: 'error',
-          summary: `date=${triggerTime} scope=${replayScope} research lease remained busy after ${leaseRetryAttempt} deferred attempts`,
-          duration_ms: 0,
-          run_id: runId,
-          run_date: statusRunDate,
-        }, env)
-        return
-      }
-      const delaySeconds = s12ReplayLeaseRetryDelaySeconds(triggerTime, leaseRetryAttempt + 1)
-      await env.UPDATE_QUEUE.send({
-        ...(msg as any),
-        leaseRetryAttempt: leaseRetryAttempt + 1,
-      }, { delaySeconds } as any)
-      await logSchedulerResult(env.KV, 's12-replay-backfill', {
-        status: 'running',
-        summary: `date=${triggerTime} scope=${replayScope} research lease busy; deferred_attempt=${leaseRetryAttempt + 1}/${S12_REPLAY_LEASE_RETRY_MAX_ATTEMPTS} delay_seconds=${delaySeconds}`,
-        duration_ms: 0,
-        run_id: runId,
-        run_date: statusRunDate,
-      }, env)
-      return
-    }
-    const nextOffset = dynamicCohortScope
-      ? 0
-      : offset + Math.max(0, Number(result.attempted ?? 0))
-    const remainingReplaySymbols = replayScope === 'fusion_snapshot_missing'
-      ? await loadSplitFusionSnapshotMissingReplaySymbols(env, triggerTime, maturityAsOfDate)
-      : replayScope === 'signed_eligible_repair'
-        ? await loadSplitSignedEligibleRepairSymbolsByHistoricalDate(env, triggerTime)
-        : []
-    const terminalDataSourceReason = String(result.terminal_data_source_reason ?? '').trim()
-    const retryableUnavailableOnly = replayScope === 'fusion_snapshot_missing'
-      && Number(result.attempted ?? 0) > 0
-      && result.outcomes.length > 0
-      && result.outcomes.every((outcome) => (
-        outcome.observation_kind === 'unavailable'
-        && isS12ReplayRetryableUnavailableReason(outcome.status_reason)
-      ))
-    const dynamicCohortStalled = dynamicCohortScope
-      && !retryableUnavailableOnly
-      && !terminalDataSourceReason
-      && Number(cohortSymbols?.length ?? 0) > 0
-      && remainingReplaySymbols.length >= Number(cohortSymbols?.length ?? 0)
-      && (
-        replayScope === 'signed_eligible_repair'
-        || Number(result.persisted ?? 0) === 0
-      )
-    const hasMore = terminalDataSourceReason || dynamicCohortStalled || retryableUnavailableOnly
-      ? false
-      : dynamicCohortScope
-      ? remainingReplaySymbols.length > 0 && Number(result.persisted ?? 0) > 0
-      : nextOffset < Math.min(Number(result.l0_symbols ?? 0), replayEndOffset)
-        && Number(result.attempted ?? 0) > 0
-    if (terminalDataSourceReason || dynamicCohortStalled) {
-      const failureReason = terminalDataSourceReason
-        ? `terminal market-data source error: ${terminalDataSourceReason}`
-        : replayScope === 'signed_eligible_repair'
-          ? `signed replay made no strict-eligible lineage progress remaining=${remainingReplaySymbols.length}`
-          : `dynamic replay made no persistence progress remaining=${remainingReplaySymbols.length}`
-      await logSchedulerResult(env.KV, 's12-replay-backfill', {
-        status: 'error',
-        summary: `date=${triggerTime} scope=${replayScope} offset=${offset} ${failureReason}; requeue=0`,
-        duration_ms: 0,
-        run_id: runId,
-        run_date: statusRunDate,
-      }, env)
-      if (replayScope === 'fusion_snapshot_missing') {
-        const { recordAllocatorEvLifecycle } = await import('./allocatorEvDailyLifecycle')
-        await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-          businessDate: triggerTime,
-          state: 'error',
-          replayRows: Math.max(0, Number(result.persisted ?? 0)),
-          replayMaturityAsOfDate: maturityAsOfDate,
-          upstreamRunId: lifecycleRunId || runId,
-          expectedLifecycleRunId: lifecycleRunId || null,
-          lastError: failureReason,
-        })
-      }
-      return
-    }
-    const replayCoverage = replayScope === 'fusion_snapshot_missing' && !hasMore
-      ? await loadSplitFusionSnapshotReplayCoverage(env, triggerTime, maturityAsOfDate)
-      : null
-    const replayClosed = !hasMore && (
-      replayScope === 'signed_eligible_repair'
-        ? remainingReplaySymbols.length === 0
-        : replayScope !== 'fusion_snapshot_missing' || (
-          remainingReplaySymbols.length === 0
-          && replayCoverage !== null
-          && replayCoverage.totalSnapshotRows > 0
-          && replayCoverage.replayRows === replayCoverage.totalSnapshotRows
-          && replayCoverage.matureMissingRows === 0
-          && replayCoverage.pendingMaturityRows === 0
-        )
-    )
-    const summary = [
-      `s12_replay_backfill signal_date=${result.signal_date}`,
-      `execution_dates=${result.execution_dates.join(',') || 'none'}`,
-      `unresolved_execution_dates=${result.unresolved_execution_dates}`,
-      `scope=${replayScope}`,
-      `offset=${offset}`,
-      `next_offset=${nextOffset}`,
-      `l0=${result.l0_symbols}`,
-      `attempted=${result.attempted}`,
-      `executed=${result.executed}`,
-      `setup_only=${result.setup_only}`,
-      `skipped=${result.skipped}`,
-      `persisted=${result.persisted}`,
-      `retryable_unavailable_only=${retryableUnavailableOnly ? 1 : 0}`,
-      replayCoverage
-        ? `coverage=${replayCoverage.replayRows}/${replayCoverage.totalSnapshotRows}`
-          + ` mature_missing=${replayCoverage.matureMissingRows}`
-          + ` pending_maturity=${replayCoverage.pendingMaturityRows}`
-        : 'coverage=not_applicable',
-      hasMore
-        ? 'queued_next=1'
-        : replayClosed
-          ? 'complete=1'
-          : replayCoverage && replayCoverage.pendingMaturityRows > 0
-            ? `waiting_for_replay_maturity=${replayCoverage.pendingMaturityRows}`
-            : `waiting_for_replay_data=${remainingReplaySymbols.length}`,
-    ].join(' ')
-    await logSchedulerResult(env.KV, 's12-replay-backfill', {
-      status: hasMore ? 'running' : replayClosed ? 'success' : 'skipped',
-      summary,
-      duration_ms: 0,
-      run_id: runId,
-      run_date: statusRunDate,
-    }, env)
-    if (hasMore) {
-      await env.UPDATE_QUEUE.send({
-        type: 's12_replay_backfill_chunk',
-        cursor: nextOffset,
-        triggerTime,
-        runId,
-        replayScope,
-        maturityAsOfDate,
-        statusRunDate,
-        lifecycleRunId,
-        replayEndOffset: Number.isFinite(replayEndOffset) ? replayEndOffset : undefined,
-        replayPersist,
-      } as any)
-    } else if (!s12ReplayLifecycleMutationAllowed(replayScope, replayPersist)) {
-      console.log(
-        `[Queue] Non-canonical S12 replay completed without lifecycle mutation date=${triggerTime} scope=${replayScope} run_id=${runId}`,
-      )
-    } else if (replayClosed) {
-      const { recordAllocatorEvLifecycle } = await import('./allocatorEvDailyLifecycle')
-      await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-        businessDate: triggerTime,
-        state: 'replay_complete',
-        replayRows: replayCoverage?.replayRows ?? 0,
-        replayMaturityAsOfDate: maturityAsOfDate,
-        upstreamRunId: lifecycleRunId || runId,
-        expectedLifecycleRunId: lifecycleRunId || null,
-      })
-    } else {
-      const { recordAllocatorEvLifecycle } = await import('./allocatorEvDailyLifecycle')
-      await recordAllocatorEvLifecycle(databaseForDataDomain(env, 'learning'), {
-        businessDate: triggerTime,
-        state: replayCoverage && replayCoverage.pendingMaturityRows > 0
-          ? 'replay_pending_maturity'
-          : 'replay_enqueued',
-        replayRows: replayCoverage?.replayRows ?? 0,
-        replayMaturityAsOfDate: maturityAsOfDate,
-        upstreamRunId: lifecycleRunId || runId,
-        expectedLifecycleRunId: lifecycleRunId || null,
-        lastError: replayCoverage && replayCoverage.pendingMaturityRows > 0
-          ? `waiting for stock-specific five-session maturity symbols=${replayCoverage.pendingMaturityRows}`
-          : retryableUnavailableOnly
-            ? `waiting for retryable S12 lifecycle bars symbols=${remainingReplaySymbols.length}`
-          : `waiting for complete five-session replay data symbols=${remainingReplaySymbols.length}`,
-      })
-    }
+  if (msg.type === 's12_research_recovery' || msg.type === 's12_replay_backfill_chunk') {
+    // S12 research recovery and replay were retired on 2026-12-02. A message queued before that deploy
+    // (manual trigger, delayed recovery, lease retry, legacy-L4 lifecycle dispatch) is acknowledged
+    // without work, so it neither retries nor writes learning or lifecycle rows.
+    const triggerTime = String(msg.triggerTime ?? '').slice(0, 10)
+    console.log(`[Queue] Retired S12 ${msg.type} drained without work date=${triggerTime} run_id=${msg.runId || 'missing'}`)
     return
   }
 

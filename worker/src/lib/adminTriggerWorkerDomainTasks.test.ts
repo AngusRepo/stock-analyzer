@@ -1,7 +1,9 @@
 import { strict as assert } from 'node:assert'
 import * as fs from 'node:fs'
+import { test } from 'node:test'
 import {
   normalizeAndValidateAuditJsonTargets,
+  resumeStrategyLearningRepairRetry,
   summarizeMlControllerWarmupTargets,
 } from './adminTriggerWorkerDomainTasks'
 
@@ -144,3 +146,87 @@ assert.match(source, /leaseSeconds: 300/)
 assert.match(schedulerManifest, /"id": "storage-health-check"/)
 assert.doesNotMatch(schedulerManifest, /"id": "storage-health-gate"/)
 assert.match(schedulerManifest, /"id": "storage-integrity-audit"/)
+
+function repairRetryDeps(authority: { allowed: boolean; reason: string }) {
+  const calls: string[] = []
+  return {
+    calls,
+    deps: {
+      resolveAuthority: async () => { calls.push('authority'); return authority },
+      assertGridParity: async () => { calls.push('grid_parity') },
+      resume: async () => { calls.push('resume'); return true },
+    },
+  }
+}
+
+const frozenServingDenial = { allowed: false, reason: 'late_learning_frozen_source_or_registry_invalid' }
+
+test('repair retry of an intent=0 run skips production authority and resumes after grid parity', async () => {
+  const { calls, deps } = repairRetryDeps(frozenServingDenial)
+  await resumeStrategyLearningRepairRetry(
+    { runDate: '2026-12-01', retryAfterRepair: true, productionAuthorityIntent: false },
+    deps,
+  )
+  assert.deepEqual(calls, ['grid_parity', 'resume'])
+})
+
+test('repair retry of an intent=1 run is still blocked when production authority is denied', async () => {
+  const { calls, deps } = repairRetryDeps(frozenServingDenial)
+  await assert.rejects(
+    resumeStrategyLearningRepairRetry(
+      { runDate: '2026-12-01', retryAfterRepair: true, productionAuthorityIntent: true },
+      deps,
+    ),
+    /strategy_learning_repair_authority_denied:late_learning_frozen_source_or_registry_invalid/,
+  )
+  assert.deepEqual(calls, ['authority'])
+})
+
+test('repair retry of an intent=1 run checks authority before grid parity and resume', async () => {
+  const { calls, deps } = repairRetryDeps({ allowed: true, reason: 'live_canonical' })
+  await resumeStrategyLearningRepairRetry(
+    { runDate: '2026-12-01', retryAfterRepair: true, productionAuthorityIntent: true },
+    deps,
+  )
+  assert.deepEqual(calls, ['authority', 'grid_parity', 'resume'])
+})
+
+test('an errored run without retry_after_repair=1 stays blocked for either intent', async () => {
+  for (const productionAuthorityIntent of [false, true]) {
+    const { calls, deps } = repairRetryDeps({ allowed: true, reason: 'live_canonical' })
+    await assert.rejects(
+      resumeStrategyLearningRepairRetry(
+        { runDate: '2026-12-01', retryAfterRepair: false, productionAuthorityIntent },
+        deps,
+      ),
+      /strategy_learning_terminal_requires_explicit_repair_retry:2026-12-01/,
+    )
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('a lost resume fence still blocks an intent=0 repair retry', async () => {
+  const { calls, deps } = repairRetryDeps(frozenServingDenial)
+  deps.resume = async () => { calls.push('resume'); return false }
+  await assert.rejects(
+    resumeStrategyLearningRepairRetry(
+      { runDate: '2026-12-01', retryAfterRepair: true, productionAuthorityIntent: false },
+      deps,
+    ),
+    /strategy_learning_repair_resume_fence_lost:2026-12-01/,
+  )
+  assert.deepEqual(calls, ['grid_parity', 'resume'])
+})
+
+test('the manual finalizer routes its repair retry through the intent-aware gate', () => {
+  const block = source.slice(
+    source.indexOf("'strategy-learning-finalize': async () =>"),
+    source.indexOf("'selection-reference-identity-repair': async () =>"),
+  )
+  assert.match(block, /resumeStrategyLearningRepairRetry\(\{[\s\S]*productionAuthorityIntent: repairedRun\.production_authority_intent === 1/)
+  assert.match(block, /retryAfterRepair: c\.req\.query\('retry_after_repair'\) === '1'/)
+  assert.match(block, /inspectCanonicalStrategyUniverse\(learningDb, runDate, repairedRun\.producer_run_id\)/)
+  assert.match(block, /expectedCoverage:\{[\s\S]*strategyCount:\(await listStrategySpecsForLearning\(learningDb\)\)\.specs\.length/)
+  const repairGate = block.indexOf('resumeStrategyLearningRepairRetry(')
+  assert.ok(repairGate >= 0 && repairGate < block.indexOf('claimStrategyLearningPage(runStateDb'))
+})

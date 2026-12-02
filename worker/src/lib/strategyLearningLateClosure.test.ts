@@ -108,6 +108,29 @@ async function main() {
   assert.equal(resumed.persisted_decision_rows,before!.persisted_decision_rows)
   assert.equal(sql.prepare("SELECT status FROM pipeline_stage_runs WHERE stage='post_verify_chain'").get()?.status,'waiting')
   assert.equal(await resumeRepairedStrategyLearningRun(db,resumeInput),false,'operator retry is idempotent')
+  assert.equal(resumed.strategy_count,before!.strategy_count,'a resume without a repaired coverage keeps the counts')
+  assert.equal(resumed.expected_decision_rows,before!.expected_decision_rows)
+
+  // 12/01: the run failed while a spec was retired (25 specs); the repaired registry has 26 again.
+  // Queue redelivery never rewrites an errored run, so the repair resume carries the new coverage.
+  sql.exec(`UPDATE strategy_learning_runs SET status='error',last_error='canonical_strategy_decision_unknown_spec';
+    UPDATE pipeline_stage_runs SET status='error' WHERE stage='post_verify_chain';`)
+  await assert.rejects(
+    resumeRepairedStrategyLearningRun(db,{...resumeInput,expectedCoverage:{expectedCandidates:0,strategyCount:2}}),
+    /strategy_learning_repair_coverage_invalid:2026-09-07/,
+  )
+  assert.equal(await resumeRepairedStrategyLearningRun(db,{...resumeInput,producerRunId:'wrong',expectedCoverage:{expectedCandidates:1,strategyCount:2}}),false)
+  assert.equal(sql.prepare('SELECT strategy_count FROM strategy_learning_runs').get()?.strategy_count,before!.strategy_count,'a fenced-out resume writes no coverage')
+  assert.equal(await resumeRepairedStrategyLearningRun(db,{...resumeInput,expectedCoverage:{expectedCandidates:1,strategyCount:2}}),true)
+  const recounted = sql.prepare('SELECT * FROM strategy_learning_runs').get()!
+  assert.equal(recounted.status,'queued')
+  assert.equal(recounted.expected_candidates,1)
+  assert.equal(recounted.strategy_count,2)
+  assert.equal(recounted.expected_decision_rows,2)
+  assert.equal(recounted.cursor_symbol,before!.cursor_symbol,'coverage refresh never resets progress')
+  assert.equal(recounted.processed_candidates,before!.processed_candidates)
+  assert.equal(recounted.persisted_decision_rows,before!.persisted_decision_rows)
+  sql.exec('UPDATE strategy_learning_runs SET strategy_count=1,expected_decision_rows=1')
   const learning = new DatabaseSync(':memory:')
   learning.exec(`CREATE TABLE strategy_spec_registry(strategy_id TEXT,version INTEGER,status TEXT);
     CREATE TABLE strategy_decision_log(date TEXT,symbol TEXT,strategy_id TEXT,strategy_version INTEGER);

@@ -17,6 +17,8 @@ import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
 import { displayQuoteSymbols, projectDisplayMarket, projectDisplayQuotes } from '../lib/paperDisplayQuotes'
 import { readSwingState } from '../lib/paperSwingLifecycle'
 import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
+import { costHurdle, decayState, entryEhat, entryPlanRefs, ehatFromPlanRow, nextDecayCheck, readDecayChecks, readEntryPlanTargets,
+  readHeadPlanTargets, type DecayCheckRecord, type PlanTargetRow } from '../lib/positionEhat'
 import { verifyJWT }  from '../lib/auth'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
@@ -736,6 +738,7 @@ paper.get('/positions', async (c) => {
 // Tier 2: DB end-of-day OHLCV fallback by symbol.
   let totalPositionValue = 0
   const canonicalLifecycleMap = new Map<string, any>()
+  let positionBuyOrders: any[] = []
   if (positions?.length) {
     const symbols = positionSymbols
     if (symbols.length > 0) {
@@ -750,6 +753,7 @@ paper.get('/positions', async (c) => {
          ORDER BY id DESC
          LIMIT ${orderLimit}
       `).bind(ACCOUNT_ID, ...symbols).all<any>()
+      positionBuyOrders = buyOrders ?? []
       for (const order of buyOrders ?? []) {
         const symbol = String(order.symbol ?? '').trim()
         if (!symbol || canonicalLifecycleMap.has(symbol)) continue
@@ -773,6 +777,28 @@ paper.get('/positions', async (c) => {
   const swingCfg = positions?.length ? await getTradingConfig(c.env.KV).catch(() => null) : null
   const swingClosed = closureMemo(c.env.KV)
   const swingToday = twToday()
+  const lifecycleOf = (pos: any) => normalizeCanonicalTradeLifecycle(pos.trade_lifecycle_json) ?? canonicalLifecycleMap.get(pos.symbol) ?? null
+  // Ê of each holding from the head plan and from the plan its entry used (l4_plan_id on the entry-date buys).
+  const ehatSwing = new Map((positions ?? []).map((pos: any) => {
+    let swing = null
+    try { swing = readSwingState(lifecycleOf(pos)) } catch { swing = null }
+    return [pos.symbol as string, swing]
+  }))
+  const ehatEntryRefs = entryPlanRefs(positionBuyOrders, new Map((positions ?? []).map((pos: any) =>
+    [pos.symbol, ehatSwing.get(pos.symbol)?.entryDate ?? (typeof pos.entry_date === 'string' ? pos.entry_date.slice(0, 10) : null)])))
+  const checkedDates = [...ehatSwing.values()].map(state => state?.decayCheckedSignalDate).filter((d): d is string => !!d).sort()
+  let ehatHead = new Map<string, PlanTargetRow>(), ehatEntryRows = new Map<string, PlanTargetRow>(), ehatReadError: string | null = null
+  let decayChecks = new Map<string, DecayCheckRecord[]>()
+  if (positionSymbols.length) {
+    try {
+      ;[ehatHead, ehatEntryRows] = await Promise.all([readHeadPlanTargets(paperDomainDatabase(c.env), positionSymbols),
+        readEntryPlanTargets(paperDomainDatabase(c.env), ehatEntryRefs)])
+    } catch { ehatReadError = 'ehat_plan_query_failed' }
+    if (checkedDates.length) decayChecks = await readDecayChecks(paperDomainDatabase(c.env),
+      positionSymbols.filter(symbol => ehatSwing.get(symbol)?.decayCheckedSignalDate), checkedDates[0]).catch(() => new Map())
+  }
+  const decaySchedule = [...ehatSwing.values()].some(Boolean) ? await nextDecayCheck(Date.now(), swingClosed).catch(() => null) : null
+  const ehatCost = costHurdle(swingCfg)
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
@@ -785,7 +811,7 @@ paper.get('/positions', async (c) => {
     const costBasis    = pos.avg_cost * pos.shares
     const unrealizedPnl    = marketValue - costBasis
     const unrealizedPnlPct = costBasis > 0 ? (unrealizedPnl / costBasis * 100) : 0
-    const rawCanonicalLifecycle = normalizeCanonicalTradeLifecycle(pos.trade_lifecycle_json) ?? canonicalLifecycleMap.get(pos.symbol) ?? null
+    const rawCanonicalLifecycle = lifecycleOf(pos)
     const swing=readSwingState(rawCanonicalLifecycle)
     const swingExit = swing
       ? swingCfg ? await swingExitView(swing, swingCfg, swingToday, swingClosed) : { error: 'trading_config_unavailable' }
@@ -828,6 +854,12 @@ paper.get('/positions', async (c) => {
       canonical_trade_lifecycle: canonicalLifecycle,
       swing_exit: swingExit,
       l4_assessment: positionL4Assessment(l4Context, pos.symbol),
+      ehat_latest: ehatReadError ? { status: 'missing' as const, reason: ehatReadError, signal_date: null, plan_id: null }
+        : ehatFromPlanRow(ehatHead.get(pos.symbol), pos.symbol),
+      ehat_entry: ehatReadError ? { status: 'missing' as const, reason: ehatReadError, signal_date: null, plan_id: null }
+        : entryEhat(pos.symbol, ehatEntryRefs.get(pos.symbol), ehatEntryRows),
+      decay_state: decayState(swing, swingCfg, decaySchedule, decayChecks.get(pos.symbol)),
+      cost_hurdle: ehatCost,
     }
   }))
 

@@ -45,7 +45,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     if(url.includes('/snapshot/'))return Response.json({data:quote})
     if(url.includes('/l5-market-data'))return Response.json({status:'ok',quotes:{'2330':{...quote,provider:'shioaji_proxy_orderbook',ask_volumes:[1,1,1,1,1]}}})
     if(url.includes('twse.com.tw'))return Response.json({stat:'OK',data:[]})
-    if(url.includes('tpex.org.tw'))return Response.json([])
+    if((url.includes('tpex.org.tw') || url.includes('/tpex/openapi/')))return Response.json([])
     if(url.includes('/kbars/'))return Response.json({data:[]})
     if(url.includes('taifex'))return new Response('',{status:503})
     throw new Error('unseeded_native_source:'+url)

@@ -295,7 +295,9 @@ class EntrySources:
             body = {**quote, 'data': quote}
         elif url.startswith('https://www.twse.com.tw/rwd/zh/announcement/'):
             body = {'stat': 'OK', 'data': []}
-        elif url.startswith('https://www.tpex.org.tw/openapi/v1/tpex_'):
+        elif url.startswith('https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?'):
+            body = {'stat': '很抱歉，沒有符合條件的資料!'}
+        elif url.startswith(('https://www.tpex.org.tw/openapi/v1/tpex_', 'https://controller.fixture/tpex/openapi/tpex_')):
             body = []
         elif url == 'https://broker.fixture/trend/2330?minutes=5':
             body = {'slope_5min': .1}

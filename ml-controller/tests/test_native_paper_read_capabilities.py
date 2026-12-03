@@ -194,3 +194,35 @@ def test_read_only_broker_observer_is_host_signed_and_not_a_private_account_pass
     with pytest.raises(ValueError, match='forbidden'):
         reader.frozen_fetch(request)
     assert len(calls) == 1
+
+
+def test_official_restriction_reads_are_session_bounded():
+    seen = []
+    class Response:
+        status_code = 200
+        text = '[]'
+        headers = {}
+    def transport(method, url, **kwargs):
+        seen.append((url, kwargs['headers'].get('X-Controller-Token')))
+        return Response()
+    reader = NativeReadCapabilities(broker_url='https://broker.fixture', broker_token='synthetic-secret',
+        controller_url='https://controller.fixture', trading_config={'intraday': {}}, predictions={},
+        session_date='2026-12-03', transport=transport, kv_read=lambda key: None, controller_token='controller-secret')
+    for url in ('https://www.twse.com.tw/rwd/zh/announcement/punish?response=json&startDate=20261203&endDate=20270102',
+                'https://www.twse.com.tw/rwd/zh/announcement/notice?response=json&querytype=1&startDate=20261113&endDate=20261203',
+                'https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?response=json&startDate=20251203&endDate=20261203',
+                # The halt window reaches back to the oldest open halt (Worker caps it at 1096 days).
+                'https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?response=json&startDate=20231204&endDate=20261203',
+                'https://controller.fixture/tpex/openapi/tpex_spendi_history'):
+        reader.frozen_fetch({'url': url, 'method': 'GET', 'body': ''})
+    assert seen[-1] == ('https://controller.fixture/tpex/openapi/tpex_spendi_history', 'controller-secret')
+    with pytest.raises(ValueError, match='native_source_restriction_window_unbounded'):
+        reader.frozen_fetch({'url': 'https://www.twse.com.tw/rwd/zh/announcement/punish?response=json&startDate=20261203&endDate=20290101',
+                             'method': 'GET', 'body': ''})
+    for url in ('https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?response=json&startDate=20231130&endDate=20261203',
+                'https://www.twse.com.tw/rwd/zh/announcement/punish?response=json&startDate=20251130&endDate=20261203'):
+        with pytest.raises(ValueError, match='native_source_restriction_window_unbounded'):
+            reader.frozen_fetch({'url': url, 'method': 'GET', 'body': ''})
+    with pytest.raises(ValueError, match='native_source_http_route_forbidden'):
+        reader.frozen_fetch({'url': 'https://controller.fixture/tpex/openapi/tpex_mainboard_daily_close_quotes', 'method': 'GET', 'body': ''})
+    assert len(seen) == 5

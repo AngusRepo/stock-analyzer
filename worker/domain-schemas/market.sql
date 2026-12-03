@@ -918,6 +918,9 @@ CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_active
 CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_symbol
   ON canonical_trading_restrictions(symbol, source_date DESC);
 
+CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_source_active
+  ON canonical_trading_restrictions(source, active, source_date);
+
 CREATE INDEX IF NOT EXISTS idx_market_regime_factor_packets_generated
   ON market_regime_factor_packets(generated_at DESC);
 

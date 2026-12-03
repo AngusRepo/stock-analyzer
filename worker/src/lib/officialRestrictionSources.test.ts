@@ -26,6 +26,11 @@ import { alertOfficialRestrictionFailures, officialTradingRestrictionsRefreshCom
 const FIXTURES = new URL('../../test-fixtures/official-restrictions/', import.meta.url)
 const raw = (name: string) => readFileSync(new URL(name, FIXTURES), 'utf8')
 const json = (name: string) => JSON.parse(raw(name)) as unknown
+/** True when `url` parses to exactly `host` and its path starts with `pathPrefix` (no substring match on the URL). */
+const urlOn = (url: string, host: string, pathPrefix = '/') => {
+  const parsed = new URL(url)
+  return parsed.protocol === 'https:' && parsed.host === host && parsed.pathname.startsWith(pathPrefix)
+}
 
 function rejects(fn: () => unknown, pattern: RegExp): void {
   assert.throws(fn, (error: unknown) => error instanceof OfficialSourceError && pattern.test(error.message))
@@ -294,7 +299,7 @@ test('a later partial failure on the same trade date does not downgrade that day
 
 test('a Worker deployed before the controller /tpex/openapi route falls back to direct TPEX', async () => {
   const controller = { ML_CONTROLLER_URL: 'https://controller.fixture.invalid', ML_CONTROLLER_SECRET: 'fixture-token' }
-  const missingRoute = (url: string) => url.startsWith('https://controller.fixture.invalid/tpex/openapi/')
+  const missingRoute = (url: string) => urlOn(url, 'controller.fixture.invalid', '/tpex/openapi/')
     ? Response.json({ detail: 'Not Found' }, { status: 404 })
     : null
   const seen: string[] = []
@@ -303,13 +308,13 @@ test('a Worker deployed before the controller /tpex/openapi route falls back to 
     () => refreshOfficialTradingRestrictions(env, '2026-12-03'))
   assert.equal(counts['official.tpex_punish'], 8)
   assert.equal(counts['official.tpex_notice'], 36)
-  assert.ok(seen.includes('https://www.tpex.org.tw/openapi/v1/tpex_disposal_information'), 'direct TPEX after the 404')
+  assert.ok(seen.some((url) => url === 'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information'), 'direct TPEX after the 404')
   assert.equal(JSON.parse(kv.get('market:trading_restrictions:refresh_status')!).status, 'success')
 
   // Old controller and TPEX blocking the Worker egress (302 to an HTML page): fail closed, name both.
   const blocked = marketFixture(controller)
   await assert.rejects(withOfficialFetch(
-    (url) => missingRoute(url) ?? (url.startsWith('https://www.tpex.org.tw/')
+    (url) => missingRoute(url) ?? (urlOn(url, 'www.tpex.org.tw')
       ? new Response(raw('tpex-302-redirect-20261203.html'), { status: 302, headers: { location: '/' } })
       : null),
     () => refreshOfficialTradingRestrictions(blocked.env, '2026-12-03'),

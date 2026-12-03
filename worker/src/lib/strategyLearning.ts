@@ -43,6 +43,9 @@ import {
   type StrategyEvaluabilityStatus,
 } from './strategyEvaluability'
 import { STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE } from './strategyEvidenceV5Contract'
+import {
+  DECISION_LOG_DATE_HOT_SQL, DECISION_LOG_FLOOR_DATASET, decisionLogDateReleased, loadReleasedDateFloor, loadReleasedDateFloorState,
+} from './learningReleasedDateFloor'
 import { SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS } from './selectionReferenceEvidence'
 import {
   MATRIX_RUN_SUMMARY_CLEAR_SQL,
@@ -1809,6 +1812,11 @@ export async function persistStrategyDecisionRows(
 ): Promise<number> {
   await ensureStrategyLearningTables(db)
   if (rows.length === 0) return 0
+  // L-3a writer guard: dates below the released floor were drained to R2 (45-day hot window).
+  // Refuse before the evidence artifact and context rows; learning 0079 aborts the insert anyway.
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  const released = rows.find((row) => decisionLogDateReleased(row.date, releasedFloor))
+  if (released) throw new Error(`strategy_decision_log_date_released:${released.date}:${releasedFloor}`)
   let persistedRows = rows
   let contextStatements: D1PreparedStatement[] = []
   if (artifactEnv?.ARTIFACTS) {
@@ -2187,6 +2195,16 @@ export async function materializeStrategyDecisionDailyStats(
   options: { canonicalProducerRunId?: string; skipEnsure?: boolean } = {},
 ): Promise<number> {
   if (!options.skipEnsure) await ensureStrategyLearningTables(db)
+  // L-3a: a released date has no hot decision rows; recounting it would reset its daily stats
+  // (the lifetime source for refreshStrategyLearningHeads) to zero. Keep the stats as they are.
+  const floorState = await loadReleasedDateFloorState(db)
+  if (decisionLogDateReleased(date, floorState.floor)) return 0
+  // A drain chunk can commit between this check and the write below (it deletes part of the day
+  // and raises the floor in one transaction), so the writes repeat the floor test atomically:
+  // after such a chunk the count may be partial, but the reset and upserts then change nothing.
+  // Without the receipts table (learning 0050) no drain can run and the guard is skipped.
+  const hotGuard = floorState.receiptsTable ? ` AND ${DECISION_LOG_DATE_HOT_SQL}` : ''
+  const hotDate = String(date).slice(0, 10)
   const { results } = await db.prepare(`
     SELECT strategy_id,
            strategy_version,
@@ -2247,14 +2265,14 @@ export async function materializeStrategyDecisionDailyStats(
        SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0,
            decision_contract_version='strategy-evaluation-v2',
            projection_version='strategy-learning-daily-v2', updated_at=?
-     WHERE date=? AND decision_contract_version='strategy-evaluation-v2'
-  `).bind(nowIso, date)
+     WHERE date=? AND decision_contract_version='strategy-evaluation-v2'${hotGuard}
+  `).bind(nowIso, date, ...(hotGuard ? [hotDate] : []))
   const statements = rows.map((row) => db.prepare(`
     INSERT INTO strategy_learning_daily_stats (
       date, strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions,
       matched, decision_contract_version, projection_version, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE 1=1${hotGuard}
     ON CONFLICT(date, strategy_id, strategy_version) DO UPDATE SET
       decisions=excluded.decisions,
       evaluable_decisions=excluded.evaluable_decisions,
@@ -2274,6 +2292,7 @@ export async function materializeStrategyDecisionDailyStats(
     'strategy-evaluation-v2',
     'strategy-learning-daily-v2',
     nowIso,
+    ...(hotGuard ? [hotDate] : []),
   ))
   await db.batch([reset, ...statements])
   return rows.length
@@ -2783,7 +2802,13 @@ export async function repairHistoricalStrategyDecisionGrid(
   decisionRowsBefore: number
   decisionRowsAfter: number
   persistedRows: number
+  releasedBeforeHotFloor?: true
 }> {
+  // L-3a: a released date (below the 45-day floor) is not rebuilt; its rows live only in R2.
+  if (decisionLogDateReleased(options.date, await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET))) {
+    return { date: options.date, candidateRows: 0, strategyRows: 0, expectedRows: 0,
+      decisionRowsBefore: 0, decisionRowsAfter: 0, persistedRows: 0, releasedBeforeHotFloor: true }
+  }
   const source = await db.prepare(`
     SELECT reference_candidate_count, strategy_count, expected_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -2966,7 +2991,14 @@ export async function assertCanonicalStrategyDecisionGridParity(
   matrixEvaluableRows: number
   decisionEvaluableRows: number
   mismatchRows: number
+  releasedBeforeHotFloor?: true
 }> {
+  // L-3a: matrix cells outlive the decision rows of a released date; the LEFT JOIN would count
+  // every cell as a mismatch. Nothing is compared (and nothing thrown) below the floor.
+  if (decisionLogDateReleased(options.date, await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET))) {
+    return { expectedRows: 0, matrixRows: 0, decisionRows: 0, matrixEvaluableRows: 0,
+      decisionEvaluableRows: 0, mismatchRows: 0, releasedBeforeHotFloor: true }
+  }
   const source = await db.prepare(`
     SELECT expected_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -4259,9 +4291,15 @@ export async function listHistoricalStrategyEvidenceV5Dates(
   },
 ): Promise<string[]> {
   const maxDates = Math.max(1, Math.min(5, Math.floor(options.maxDates ?? 2)))
+  // L-3a: V5 reconstruction reads the decision grid of each date; dates below the released floor
+  // have none in D1 and are not rebuilt (no cold read, Wei 2026-12-03).
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  const frontierStartDate = releasedFloor && releasedFloor > STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE
+    ? releasedFloor : STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE
   if (options.priorityOnly) {
     const priorityDate = String(options.priorityDate ?? '').slice(0, 10)
     if (!/^\d{4}-\d{2}-\d{2}$/.test(priorityDate)) return []
+    if (decisionLogDateReleased(priorityDate, releasedFloor)) return []
     const canonicalRunIds = await options.resolveCanonicalScreenerRunIds?.(options.asOfDate) ?? {}
     const producerRunId = canonicalRunIds[priorityDate]
     if (!producerRunId) return []
@@ -4442,7 +4480,7 @@ export async function listHistoricalStrategyEvidenceV5Dates(
      ORDER BY d.date ASC
      LIMIT ?
   `).bind(
-    STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE,
+    frontierStartDate,
     frontierEndDate,
     JSON.stringify(canonicalRunIds),
     maxDates,
@@ -4473,8 +4511,11 @@ export async function rebuildHistoricalStrategyEvidenceV5(
   },
 ): Promise<{ attemptedDates: number; successfulDates: number; blockedDates: number; rebuiltDecisions: number; rebuiltMatrixRows: number }> {
   await ensureStrategyLearningTables(db)
-  const candidateDates = options.candidateDates
-    ?? await listHistoricalStrategyEvidenceV5Dates(db, options)
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  // A caller-supplied list may predate a drain pass; released dates are dropped, not rebuilt.
+  const candidateDates = (options.candidateDates
+    ?? await listHistoricalStrategyEvidenceV5Dates(db, options))
+    .filter((date) => !decisionLogDateReleased(date, releasedFloor))
   const canonicalRunIds = await options.resolveCanonicalScreenerRunIds?.(options.asOfDate) ?? {}
   const {
     persistSelectionEvidenceV4,

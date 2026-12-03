@@ -5,7 +5,7 @@ import { reconcileRetentionReleases } from './retentionReleaseReconciliation'
 import { retireRecentUnreleasedArchives, retireUnreleasedArchive } from './retentionOrphanArchives'
 import { releaseArchivedRows } from './retentionSourceRelease'
 import type { Bindings } from '../types'
-import { LEARNING_DRAIN_POLICY_ID, learningDatasetHotDays, loadLearningDrainGates, resolveLearningDrainSource, type LearningDrainGate } from './retentionLearningDrainGates'
+import { LEARNING_DRAIN_POLICY_ID, LEARNING_DRAIN_SPECS, learningDatasetHotDays, loadLearningDrainGates, resolveLearningDrainSource, type LearningDrainGate } from './retentionLearningDrainGates'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
@@ -64,6 +64,32 @@ export function retentionHotDrainCutoff(businessDate: string, hotRetentionDays: 
   const floor = reader ? reader.days + reader.bufferDays : undefined
   const days = Math.max(hotRetentionDays, floor ?? 0)
   return dateOffset(floor == null || businessDate <= today ? businessDate : today, -days)
+}
+
+/**
+ * L-3a: a dataset whose delete raises a released-date floor (strategy_decision_log) drains only when
+ * the call names it in datasets=. A call without the filter (an old scheduler query, a typo such as
+ * `dataset=` that the route rejects anyway) reports it blocked and never reads it, so setting its gate
+ * active cannot make an unpinned job (retention-hot-window-drain-predictions) start deleting it.
+ */
+export function retentionHotDrainExplicitOnly(policyId: string, datasetId: string): boolean {
+  return policyId === LEARNING_DRAIN_POLICY_ID && LEARNING_DRAIN_SPECS[datasetId]?.releasedDateFloor === true
+}
+
+/** Query keys the retention-hot-window-drain trigger accepts (route-level: sync, date, force, task). */
+export const RETENTION_HOT_DRAIN_QUERY_KEYS = [
+  'sync', 'date', 'force', 'task', 'policies', 'datasets', 'pilot', 'limit_per_dataset', 'max_rounds', 'budget_ms', 'confirm_drain',
+] as const
+
+/** Fail closed on an unknown query key or an empty datasets=; returns the named datasets ([] = none named). */
+export function parseRetentionHotDrainQuery(queryKeys: readonly string[], rawDatasets: string | null | undefined): string[] {
+  const allowed = new Set<string>(RETENTION_HOT_DRAIN_QUERY_KEYS)
+  const unknown = [...new Set(queryKeys)].filter(key => !allowed.has(key)).sort()
+  if (unknown.length) throw new Error(`retention_hot_drain_unknown_query:${unknown.join(',')}`)
+  if (rawDatasets == null) return []
+  const ids = rawDatasets.split(',').map(value => value.trim()).filter(Boolean)
+  if (!ids.length) throw new Error('retention_hot_drain_datasets_empty')
+  return ids
 }
 
 function taipeiToday(): string {
@@ -247,7 +273,9 @@ async function loadCandidates(
   const last = rows.at(-1)
   const dateColumn = source.dateExpression.split('.')[1]
   if (!dateColumn || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(dateColumn)) throw new Error('retention_source_date_invalid')
-  const binds = last ? [cutoffDate, last[dateColumn], last[dateColumn], last.__cursor_key] : [cutoffDate]
+  const binds = !last ? [cutoffDate]
+    : source.candidateDayOrder?.length ? [cutoffDate, JSON.stringify(rows.map(row => row.__cursor_key))]
+      : [cutoffDate, last[dateColumn], last[dateColumn], last.__cursor_key]
   const next = await db.prepare(buildRetentionBacklogProbe(source, last != null)).bind(...binds).first()
   if (!rows.length && next) throw new Error(`retention_row_requires_large_object_path:${source.datasetId}`)
   return { rows, hasMore: next != null }
@@ -339,6 +367,7 @@ async function runPolicy(
   limit: number,
   dryRun: boolean,
   pilot: PilotDays | null,
+  datasetIds: ReadonlySet<string> | null = null,
 ): Promise<DrainPolicyResult> {
   const policy = await loadPolicy(opsDb, policyId)
   const config = retentionR2PolicyConfig(policyId)
@@ -376,7 +405,12 @@ async function runPolicy(
       console.error('retention_learning_gate_read_failed', error instanceof Error ? error.message.slice(0, 160) : 'unknown')
     }
   }
-  const resolved = config.sources.map(source => {
+  // A dataset filter (datasets=...) leaves the other sources of the policy untouched: no candidate
+  // read, no checkpoint, no cursor change. One job per dataset keeps a gate change from making an
+  // existing job of the same policy start deleting (the predictions job pins datasets=predictions).
+  const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
+    if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
+      return { source, hotRetentionDays: null, blockedReason: 'dataset_requires_explicit_filter' }
     const item = resolveLearningDrainSource(source, gates)
     return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
   })
@@ -671,8 +705,17 @@ export async function runRetentionHotWindowDrain(
      * LEARNING_DB quiet windows) until the summed `archived_bytes` reaches >= 20 MB; compare
      * `wrangler d1 info` size before / after to calibrate reclaim per archived MB; only then enable
      * the retention-hot-window-drain-predictions scheduler job.
+     * L-3a go-live (strategy_decision_log, Wei go at every step): learning migration 0079 -> Worker
+     * deploy -> scheduler Sync (the predictions job gains datasets=predictions; the two decision-log
+     * jobs are created PAUSED) -> ONLY THEN set the ops gate to active/archive_delete/45 (sync before
+     * gate; the code also keeps decision_log out of every call that does not name it in datasets=)
+     * -> repeat `pilot=one_day&policies=learning_lineage_v1&datasets=strategy_decision_log&confirm_drain=...`
+     * until >= 10-20 MB and calibrate with `wrangler d1 info` -> resume the backlog job per approved
+     * window -> enable the nightly decision-log job. date= must not be after Taipei today.
      */
     pilotOneDay?: boolean
+    /** Restrict the call to these datasets of the requested policies (exact ids, at least one per policy). */
+    datasetIds?: readonly string[]
   } = {},
 ) {
   if (!env.ARTIFACTS) throw new Error('retention_hot_drain_r2_binding_missing')
@@ -688,12 +731,26 @@ export async function runRetentionHotWindowDrain(
   if (options.pilotOneDay && (options.policyIds?.length !== 1 || policyIds.length !== 1))
     throw new Error('retention_hot_drain_pilot_requires_one_policy')
   const pilot: PilotDays | null = options.pilotOneDay ? new Map() : null
+  const datasetIds = options.datasetIds?.length ? new Set(options.datasetIds) : null
+  if (datasetIds) {
+    const known = new Set(policyIds.flatMap(policyId => (retentionR2PolicyConfig(policyId)?.sources ?? []).map(s => s.datasetId)))
+    const unknownDatasets = [...datasetIds].filter(id => !known.has(id))
+    if (unknownDatasets.length) throw new Error(`retention_hot_drain_dataset_not_in_policies:${unknownDatasets.join(',')}`)
+    const empty = policyIds.filter(policyId => !(retentionR2PolicyConfig(policyId)?.sources ?? []).some(s => datasetIds.has(s.datasetId)))
+    if (empty.length) throw new Error(`retention_hot_drain_policy_without_dataset:${empty.join(',')}`)
+    // A floored dataset's cutoff becomes its permanent released-date floor: a future business date
+    // (manual date=2027-06-30) would release hot dates and make the nightly decision writer throw.
+    const today = taipeiToday()
+    const floored = policyIds.some(policyId => (retentionR2PolicyConfig(policyId)?.sources ?? [])
+      .some(s => datasetIds.has(s.datasetId) && retentionHotDrainExplicitOnly(policyId, s.datasetId)))
+    if (floored && businessDate > today) throw new Error(`retention_hot_drain_future_business_date:${businessDate}:${today}`)
+  }
   const opsDb = databaseForDataDomain(env, 'ops')
   const rounds = await runRetentionDrainRounds({
     policyIds, dryRun,
     maxRounds: options.maxRounds ?? settings.maxRounds.default, roundsCap: settings.maxRounds.max,
     budgetMs: options.budgetMs ?? settings.budgetMs.default, budgetCapMs: settings.budgetMs.max,
-    run: policyId => runPolicy(env, opsDb, policyId as RetentionHotWindowDrainPolicyId, businessDate, limit, dryRun, pilot),
+    run: policyId => runPolicy(env, opsDb, policyId as RetentionHotWindowDrainPolicyId, businessDate, limit, dryRun, pilot, datasetIds),
   })
   const policies = rounds.latest
   const failed = policies.filter((policy) => policy.status === 'error')
@@ -703,6 +760,7 @@ export async function runRetentionHotWindowDrain(
     business_date: businessDate,
     dry_run: dryRun,
     pilot_one_day: pilot != null,
+    dataset_filter: datasetIds ? [...datasetIds] : null,
     delete_executor: true,
     policy_count: policyIds.length,
     policy_attempts: rounds.attempts.length,
@@ -730,6 +788,7 @@ export function summarizeRetentionHotWindowDrain(
     `retention_hot_window_drain status=${result.status}`,
     `dry_run=${result.dry_run}`,
     ...(result.pilot_one_day ? ['pilot_one_day=true'] : []),
+    ...(result.dataset_filter ? [`datasets=${result.dataset_filter.join(',')}`] : []),
     `policies=${result.policy_count}`,
     `attempts=${result.policy_attempts} stop=${result.stop_reason}`,
     `pending=${result.pending_policies.join(',') || 'none'}`,

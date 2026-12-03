@@ -33,7 +33,15 @@ function assertInsertArities(table: string, expectedPlaceholders: number[]): voi
 }
 
 assertInsertArities('strategy_decision_log', [20])
-assertInsertArities('strategy_learning_daily_stats', [10, 10])
+assertInsertArities('strategy_learning_daily_stats', [10])
+// L-3a: the decision daily-stats upsert is INSERT ... SELECT so it can carry the released-floor guard
+// in the same statement (materializeStrategyDecisionDailyStats); its 10 columns still take 10 binds.
+{
+  const guarded = [...source.matchAll(/INSERT INTO strategy_learning_daily_stats\s*\(([^\x60]*?)\)\s*SELECT ([?, ]+) WHERE 1=1\$\{hotGuard\}/g)]
+  assert.equal(guarded.length, 1, 'strategy_learning_daily_stats guarded upsert count changed')
+  assert.equal(csvArity(guarded[0][2]), csvArity(guarded[0][1]), 'guarded daily stats values must match columns')
+  assert.equal((guarded[0][2].match(/\?/g) ?? []).length, 10, 'guarded daily stats bind arity changed')
+}
 assertInsertArities('strategy_learning_head', [15])
 assertInsertArities('strategy_reward_ledger', [20])
 assert.match(source, /m\.evaluable = 1/)

@@ -1,4 +1,4 @@
-"""US high-yield credit proxy sidecar (X-DEC-HY): HYG / IEI exchange closes, read with the us_quotes PIT rule.
+"""US high-yield credit proxy sidecar (X-DEC-HY): HYG / IEI dividend-adjusted closes, read with the us_quotes PIT rule.
 
 ICE BofA OAS (FRED BAMLH0A0HYM2) cannot be used: no release vintage, and FRED keeps only three years of it
 since April 2026, so 2020-05 history does not exist there. Exchange closes are final at the US close, so the
@@ -55,7 +55,12 @@ def write_us_credit_capture(*, run_dir, start: str, end: str, fetch=None) -> dic
         body = (fetch or _network)(symbol, download_start, date.fromisoformat(end))
         # Bars dated on/after end are not admissible for any TW day <= end; keep the file to what the rule reads.
         times = body.get("timestamp", [])
-        closes = body.get("indicators", {}).get("quote", [{}])[0].get("close", [])
+        # Dividend-adjusted closes: HYG and IEI go ex-dividend monthly, so the unadjusted close would put a
+        # 0.2-0.3% step into the 5d/20d ratio change every month. No adjclose means no sidecar (never close).
+        adjusted = body.get("indicators", {}).get("adjclose") or [{}]
+        closes = adjusted[0].get("adjclose")
+        if closes is None:
+            raise ValueError("training_us_credit_adjclose_missing")
         if len(times) != len(closes):
             raise ValueError("training_us_credit_shape_invalid")
         kept = [(t, c) for t, c in zip(times, closes)
@@ -69,7 +74,7 @@ def write_us_credit_capture(*, run_dir, start: str, end: str, fetch=None) -> dic
     receipt = {"schema_version": SCHEMA, "capture_id": Path(run_dir).name, "start": start, "end": end,
                "download_start": download_start.isoformat(), "sources": sources,
                "availability": "US observation date strictly before TW business date; maximum seven calendar days stale",
-               "vendor_values": "retrospective vendor closes (Yahoo v8 chart close), not original vintages"}
+               "vendor_values": "retrospective vendor dividend-adjusted closes (Yahoo v8 chart adjclose), not original vintages"}
     (root / RECEIPT).write_text(json.dumps(receipt, sort_keys=True), encoding="utf8")
     return receipt
 

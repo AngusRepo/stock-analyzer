@@ -21,7 +21,8 @@ CREDIT = ["us_hy_proxy_chg_5d", "us_hy_proxy_chg_20d"]
 
 def yahoo(symbol, days, closes):
     stamps = [int(datetime.combine(date.fromisoformat(d), datetime.min.time(), timezone.utc).timestamp()) for d in days]
-    return {"meta": {"symbol": symbol}, "timestamp": stamps, "indicators": {"quote": [{"close": list(closes)}]}}
+    return {"meta": {"symbol": symbol}, "timestamp": stamps,
+            "indicators": {"quote": [{"close": [c * 1.01 for c in closes]}], "adjclose": [{"adjclose": list(closes)}]}}
 
 
 def us_days(start, end):
@@ -132,3 +133,24 @@ def test_receipt_must_match_the_capture_end(tmp_path):
     sidecar(tmp_path, bucket, days[0], days[-2])
     with pytest.raises(ValueError, match="training_us_credit_identity_mismatch"):
         mc.build_us_credit_block(bucket, prep)
+
+
+def test_sidecar_stores_the_dividend_adjusted_close_not_the_raw_close(tmp_path):
+    days = us_days("2026-01-01", "2026-03-06")
+    def fetch(symbol, start, end):
+        body = yahoo(symbol, days, [100.0 + i for i in range(len(days))])
+        body["indicators"]["quote"][0]["close"][10] = 1.0  # an ex-dividend style step only in the raw close
+        return body
+    credit.write_us_credit_capture(run_dir=tmp_path / "cap", start="2026-02-20", end="2026-03-06", fetch=fetch)
+    stored = json.loads((tmp_path / "cap/raw/daily_price_full_vintage" / credit.FOLDER / "hyg.json").read_text())
+    assert stored["indicators"]["quote"][0]["close"][:12] == [100.0 + i for i in range(12)]
+
+
+def test_sidecar_without_adjclose_is_skipped_never_falls_back_to_close(tmp_path):
+    def fetch(symbol, start, end):
+        body = yahoo(symbol, us_days("2026-01-01", "2026-03-06"), [100.0] * len(us_days("2026-01-01", "2026-03-06")))
+        del body["indicators"]["adjclose"]
+        return body
+    with pytest.raises(ValueError, match="training_us_credit_adjclose_missing"):
+        credit.write_us_credit_capture(run_dir=tmp_path / "cap", start="2026-02-20", end="2026-03-06", fetch=fetch)
+    assert credit.write_us_credit_capture_soft(run_dir=tmp_path / "cap2", start="2026-02-20", end="2026-03-06", fetch=fetch) is None

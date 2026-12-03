@@ -14,6 +14,9 @@ import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
 import { getTradingConfig } from './tradingConfig'
 import type { PremarketWork } from './premarketEventChain'
+import { prewarmBoardLotOrderbooks } from './paperIntradayData'
+import { paperDomainDatabase } from './paperDomainDatabase'
+import { paperAccountId } from './paperExecutionScope'
 
 async function contextIdentity(env: Bindings, date: string): Promise<string> {
   const report = await readCurrentNewsReport(env.KV,date)
@@ -25,11 +28,17 @@ async function contextIdentity(env: Bindings, date: string): Promise<string> {
 const pending = (rows: Awaited<ReturnType<typeof loadPendingBuySnapshot>>['pendingBuys']) => rows.some(item =>
   (item.debate_verdict ?? 'PENDING') === 'PENDING' || (item.debate_status ?? 'pending') === 'pending')
 
+async function loadHeldSymbols(env: Bindings): Promise<string[]> {
+  const { results } = await paperDomainDatabase(env).prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0')
+    .bind(paperAccountId()).all<{ symbol: string }>()
+  return (results ?? []).map(row => row.symbol)
+}
+
 const defaultDependencies = {
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
   recoverPaperMorningSetup, materializePaperPendingDecision, afterClosePaperRecovery, loadPendingBuySnapshot, reconcilePendingBuyDebates,
-  setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig,
+  setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
     const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
     if (result.startsWith('ERROR:')) throw new Error(result)
@@ -61,9 +70,30 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       return {next:'setup',receipt:{context_hash:await deps.contextIdentity(env,date),signal_date:signalDate}}
     }
     if (stage === 'market-health') {
-      const summary = await deps.marketHealth(env)
-      if (summary.startsWith('ERROR:')) throw new Error(summary)
-      return {next:null,receipt:{...input,market_health:summary}}
+      // The proxy keeps its watch list in memory and Cloud Run may start a fresh instance at 08:30
+      // (min instances 0 -> 1). Market health runs first: it wakes the proxy, whose startup initialises
+      // the broker session. Then today's pending buys and holdings are registered as board-lot watches
+      // so its 08:55 watchdog subscribes Ticks before the 09:00 auction. The prewarm runs even when
+      // market health fails (the watch list lives on the instance and is used once it connects) and
+      // never fails the stage itself; a market-health failure still fails it, as before.
+      let summary: string | null = null, healthError: unknown = null
+      try { summary = await deps.marketHealth(env) } catch (error) { healthError = error }
+      let streamPrewarm: string
+      try {
+        const [pendingState, held] = await Promise.all([
+          deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false}), deps.loadHeldSymbols(env)])
+        const symbols = [...new Set([...pendingState.pendingBuys.map(item => item.symbol), ...held])]
+        const r = await deps.prewarmBoardLotOrderbooks(symbols,{SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,
+          PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'board_lot'})
+        streamPrewarm = `${r.status} board_lot requested=${r.requested} accepted=${r.accepted ?? 'unknown'}`
+          + `${r.attempts ? ' attempts='+r.attempts : ''}${r.detail ? ' '+r.detail : ''}`
+      } catch (error) {
+        streamPrewarm = `failed ${String(error instanceof Error ? error.message : error).slice(0,160)}`
+      }
+      if (!streamPrewarm.startsWith('ok')) console.warn(`[premarket] board-lot stream prewarm ${streamPrewarm}`)
+      if (healthError) throw healthError
+      if (summary!.startsWith('ERROR:')) throw new Error(summary!)
+      return {next:null,receipt:{...input,market_health:summary,stream_prewarm:streamPrewarm}}
     }
     if (stage === 'setup') {
       const warmup = await deps.warmup(env)

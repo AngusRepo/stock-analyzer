@@ -51,6 +51,9 @@ minute_bars: dict[str, deque] = defaultdict(lambda: deque(maxlen=360))
 bidask_stats: dict[str, dict] = {}
 odd_bidask_stats: dict[str, dict] = {}
 subscribed: set[str] = set()
+# When each board-lot Tick subscription last succeeded (TW ISO time). Streaming minute bars
+# only cover ticks after this moment, so a value after 09:00:00 means the opening auction was missed.
+tick_subscribed_at: dict[str, str] = {}
 bidask_subscribed: set[str] = set()
 odd_bidask_subscribed: set[str] = set()
 watched_orderbook_symbols: dict[str, float] = {}
@@ -1413,6 +1416,7 @@ def subscribe_symbol(
                 )
                 with _state_lock:
                     subscribed.add(symbol)
+                    tick_subscribed_at[symbol] = get_tw_now().isoformat(timespec="milliseconds")
 
         subscription_store = odd_bidask_subscribed if odd_lot else bidask_subscribed
         with _state_lock:
@@ -1522,6 +1526,7 @@ def reset_shioaji_connection(reason: str) -> bool:
         connected = False
         _quote_session_up = False
         subscribed.clear()
+        tick_subscribed_at.clear()
         bidask_subscribed.clear()
         odd_bidask_subscribed.clear()
         last_ticks.clear()
@@ -2037,6 +2042,8 @@ def kbars_endpoint(
         if not rows:
             watch_orderbook_symbols([symbol])
             recover_orderbook_symbol_async(symbol, "streaming_bar_cache_miss")
+        with _state_lock:
+            subscribed_at = tick_subscribed_at.get(symbol)
         return {
             "status": "ok" if rows else "empty",
             "symbol": symbol,
@@ -2046,6 +2053,7 @@ def kbars_endpoint(
             "data": rows,
             "source": "streaming_tick_accumulator",
             "completed_only": True,
+            "subscribed_at": subscribed_at,
             "session_epoch": _session_epoch,
         }
     raise HTTPException(503, {

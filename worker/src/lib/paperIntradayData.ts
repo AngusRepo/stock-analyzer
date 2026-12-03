@@ -472,20 +472,56 @@ export async function batchGetExecutionOrderbooks(
   return fetchFreshOrderbookQuotes(uniqueSymbols, env)
 }
 
-export async function prewarmOddLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<void> {
+export type OrderbookWatchlistReceipt = {
+  status: 'ok' | 'partial' | 'skipped' | 'failed'; lotType: 'board_lot' | 'odd_lot'; requested: number; accepted: number | null
+  attempts?: number; detail?: string
+}
+/** Registers proxy stream watches; never throws, the receipt says what happened. */
+export async function prewarmOrderbookWatchlist(symbols: string[], env: ExecutionOrderbookEnv, lotType: 'board_lot' | 'odd_lot',
+  options: { timeoutMs?: number; attempts?: number } = {}): Promise<OrderbookWatchlistReceipt> {
   const uniqueSymbols = [...new Set(symbols.map((symbol) => String(symbol ?? '').trim()).filter(Boolean))]
-  if (!env.SHIOAJI_PROXY_URL || uniqueSymbols.length === 0) return
-  try {
-    const res = await paperExecutionFetch(`${env.SHIOAJI_PROXY_URL.replace(/\/$/, '')}/orderbook/watchlist`, {
-      method: 'POST',
-      headers: proxyHeaders(env, true),
-      body: JSON.stringify({ symbols: uniqueSymbols, lot_type: 'odd_lot' }),
-      signal: AbortSignal.timeout(3000),
-    })
-    if (!res.ok) console.warn(`[Price] odd-lot stream prewarm HTTP ${res.status}`)
-  } catch (error) {
-    console.warn(`[Price] odd-lot stream prewarm failed: ${error}`)
+  const base = { lotType, requested: uniqueSymbols.length, accepted: null }
+  if (!env.SHIOAJI_PROXY_URL) return { ...base, status: 'skipped', detail: 'missing_proxy_url' }
+  if (uniqueSymbols.length === 0) return { ...base, status: 'skipped', detail: 'no_symbols' }
+  const label = lotType === 'odd_lot' ? 'odd-lot' : 'board-lot'
+  const attempts = Math.max(1, options.attempts ?? 1)
+  let failure: OrderbookWatchlistReceipt = { ...base, status: 'failed' }
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await paperExecutionFetch(`${env.SHIOAJI_PROXY_URL.replace(/\/$/, '')}/orderbook/watchlist`, {
+        method: 'POST',
+        headers: proxyHeaders(env, true),
+        body: JSON.stringify({ symbols: uniqueSymbols, lot_type: lotType }),
+        signal: AbortSignal.timeout(options.timeoutMs ?? 3000),
+      })
+      if (!res.ok) {
+        console.warn(`[Price] ${label} stream prewarm HTTP ${res.status} attempt=${attempt}/${attempts}`)
+        failure = { ...base, status: 'failed', attempts: attempt, detail: `http_${res.status}` }
+        continue
+      }
+      // The proxy echoes the symbols it admitted (watch capacity can reject some).
+      let json: { count?: unknown } | null = null
+      try { json = await res.json() as { count?: unknown } } catch { json = null }
+      const accepted = json != null && Number.isFinite(Number(json.count)) ? Number(json.count) : null
+      return { ...base, status: accepted != null && accepted < uniqueSymbols.length ? 'partial' : 'ok', accepted, attempts: attempt }
+    } catch (error) {
+      console.warn(`[Price] ${label} stream prewarm failed attempt=${attempt}/${attempts}: ${error}`)
+      failure = { ...base, status: 'failed', attempts: attempt, detail: String(error).slice(0, 160) }
+    }
   }
+  return failure
+}
+
+export async function prewarmOddLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<void> {
+  await prewarmOrderbookWatchlist(symbols, env, 'odd_lot')
+}
+
+/**
+ * Board-lot watches let the proxy subscribe Ticks at its 08:55 watchdog, before the opening auction.
+ * The proxy may still be initialising its broker session at 08:30 (cold start), hence 15 s and one retry.
+ */
+export async function prewarmBoardLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<OrderbookWatchlistReceipt> {
+  return prewarmOrderbookWatchlist(symbols, env, 'board_lot', { timeoutMs: 15_000, attempts: 2 })
 }
 
 async function enrichMissingOrderbookQuotes(

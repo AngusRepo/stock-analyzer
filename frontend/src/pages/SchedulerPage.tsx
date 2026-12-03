@@ -5,7 +5,7 @@ import { lazy, Suspense } from 'react'
 import AppShell from '@/components/AppShell'
 import SchedulerPipelineChain from '@/components/SchedulerPipelineChain'
 import { schedulerApi, type SchedulerHistoryCell, type SchedulerJob } from '@/lib/api'
-import { attentionSkipReason, historicalReplayLabel, historyCellStyle } from '@/lib/schedulerDisplay'
+import { attentionSkipReason, finalizerInterruptedReason, historicalReplayLabel, historyCellStyle } from '@/lib/schedulerDisplay'
 import { queryTtl } from '@/lib/queryPolicy'
 import {
   WorkstationPageTitle,
@@ -31,7 +31,7 @@ function statusTone(status?: string): WorkstationTone {
 }
 
 function jobTone(job: SchedulerJob): WorkstationTone {
-  return attentionSkipReason(job) ? 'warn' : statusTone(job.lastStatus)
+  return attentionSkipReason(job) || finalizerInterruptedReason(job) ? 'warn' : statusTone(job.lastStatus)
 }
 
 function suspiciousDuration(job: SchedulerJob) {
@@ -118,7 +118,7 @@ const GROUP_LABELS: Record<SchedulerJob['group'], string> = {
 function JobRow({ job }: { job: SchedulerJob }) {
   const suspicious = suspiciousDuration(job)
   const consolidation = job.consolidation
-  const attention = attentionSkipReason(job)
+  const attention = attentionSkipReason(job) ?? finalizerInterruptedReason(job)
   const replay = historicalReplayLabel(job)
   return (
     <div className="grid grid-cols-1 gap-2 border-b border-[#263247] px-3 py-2 sv-num text-xs sm:grid-cols-[minmax(0,1fr)_96px_92px_112px] sm:items-center">

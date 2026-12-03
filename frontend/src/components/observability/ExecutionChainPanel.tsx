@@ -38,7 +38,7 @@ import {
 } from 'lucide-react'
 import type { SchedulerJob, SchedulerStatus } from '@/lib/api'
 import { buildAttemptAwareJobMap } from './executionChainAttemptState'
-import { attentionSkipReason } from '@/lib/schedulerDisplay'
+import { attentionSkipReason, finalizerInterruptedReason } from '@/lib/schedulerDisplay'
 import StandaloneJobRegistry from './StandaloneJobRegistry'
 import JobRunTiming from './JobRunTiming'
 import DailyReadinessBoard from './DailyReadinessBoard'
@@ -366,6 +366,8 @@ export function visualStatus(job?: SchedulerJob): VisualStatus {
   if (job.lastStatus === 'success') return 'completed'
   // Should-have-run work: never the neutral skipped look, and never counted as done.
   if (attentionSkipReason(job)) return 'attention'
+  // Waiting on a finalizer that was cut off: needs a look, not a calm wait.
+  if (finalizerInterruptedReason(job)) return 'attention'
   if (isAllocatorSafeAbstention(job)) return 'noop'
   if (isExpectedEvidenceNoop(job)) return 'noop'
   if (job.id === 'intraday-check' && job.lastStatus === 'skip') return 'noop'
@@ -388,6 +390,7 @@ function formatReplayDate(runDate?: string | null): string {
 function statusLabel(job?: SchedulerJob): string {
   if (job?.finlabPhase && job.summary.startsWith('無階段紀錄')) return '無階段紀錄'
   if (job?.lastStatus === 'blocked') return job.id === 'evening-closure' ? '全鏈中止' : '上游阻擋 · 未執行'
+  if (finalizerInterruptedReason(job)) return '留意 · 收尾中斷'
   const label = STATUS_LABEL[visualStatus(job)]
   if (isAllocatorSafeAbstention(job)) return 'Checked · safe abstention'
   if (isExpectedEvidenceNoop(job)) {
@@ -574,7 +577,9 @@ export default function ExecutionChainPanel({
   const orchestratorStatus = visualStatus(orchestratorJob)
   const scopeJobs = stageIds.map((id) => scopedJobMap.get(id))
   const availableJobs = scopeJobs.filter((job): job is SchedulerJob => Boolean(job))
-  const currentJob = [...availableJobs]
+  // A screener whose finalizer was cut off is where the chain stopped, ahead of later waiting steps.
+  const currentJob = availableJobs.find((job) => finalizerInterruptedReason(job))
+    ?? [...availableJobs]
     .filter((job) => ['running', 'blocked', 'waiting'].includes(visualStatus(job)) && !isMissedWatchdog(job))
     .sort((a, b) => statusPriority(visualStatus(a)) - statusPriority(visualStatus(b)))[0]
     ?? [...availableJobs].reverse().find((job) => visualStatus(job) === 'completed')
@@ -588,6 +593,8 @@ export default function ExecutionChainPanel({
       ? 'Blocked here'
       : currentStatus === 'waiting'
         ? 'Waiting next'
+        : currentStatus === 'attention'
+          ? 'Needs attention'
         : 'No active runtime · latest checkpoint'
   const selectedJob = scopedJobMap.get(selectedId ?? currentId)
   const selectedDefinition = STAGES[selectedId ?? currentId] ?? STAGES[currentId]

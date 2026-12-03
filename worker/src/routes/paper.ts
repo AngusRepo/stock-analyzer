@@ -63,6 +63,7 @@ import { getRiskConfig } from '../lib/riskConfig'
 import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
 import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
+import { loadBarHealth } from '../lib/paperBarHealth'
 import { recordedClosure } from '../lib/twRecordedClosure'
 import { twDaysAgo, twToday } from '../lib/dateUtils'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
@@ -1179,6 +1180,28 @@ paper.get('/execution-events', async (c) => {
   ).bind(ACCOUNT_ID, limit).all<any>().catch(() => ({ results: [] as any[] }))
 
   return c.json({ status: 'success', events: results ?? [] })
+})
+
+// GET /api/paper/bar-health — today's minute-bar data health of the swing entry checks (feed source,
+// switches, quote age, opening-range completeness, last bar error). One index-backed read (see
+// paperBarHealth.ts); a 60 s Cache API entry keeps a page left open from re-reading D1 on every poll.
+paper.get('/bar-health', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const today = twToday()
+  const cache = await caches.open('paper-bar-health-v1')
+  const key = new Request(`${new URL(c.req.url).origin}/__paper_bar_health/${today}`)
+  const cached = await cache.match(key)
+  if (cached) return c.json(await cached.json())
+  try {
+    const result = await loadBarHealth(paperDomainDatabase(c.env), { accountId: ACCOUNT_ID, today })
+    c.executionCtx.waitUntil(cache.put(key, new Response(JSON.stringify(result), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' },
+    })))
+    return c.json(result)
+  } catch (error) {
+    console.warn('[paper/bar-health] read failed:', error)
+    return c.json({ status: 'error', error: 'bar_health_unavailable' }, 503)
+  }
 })
 
 // GET /api/paper/gate-calibration — recent execution gate distribution.

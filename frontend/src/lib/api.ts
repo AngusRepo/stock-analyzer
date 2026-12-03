@@ -2018,6 +2018,33 @@ export type PaperGateCalibrationRow = {
   last_seen: string | null
 }
 
+/** GET /api/paper/bar-health：今日波段進場檢查的分 K 資料健康（來源、換源、報價年齡、開盤區間完整度、最近錯誤）。 */
+export type BarHealthSymbol = {
+  symbol: string
+  feed_checks: number
+  first_bar_source: string | null
+  first_bar_source_at: string | null
+  latest_bar_source: string | null
+  latest_bar_source_at: string | null
+  latest_bar_class: 'streaming' | 'research' | 'other' | null
+  switches: Array<{ at: string | null; from: string; to: string; from_class: string | null; to_class: string | null }>
+  max_quote_age_s: number | null
+  latest_quote_age_s: number | null
+  or_bars_complete: boolean | null
+  or_bars_incomplete_checks: number
+  last_bar_error: string | null
+  last_bar_error_at: string | null
+  /** ENTRY-BARS-1203 上線前一律 null。 */
+  subscribed_at: string | null
+}
+
+export type BarHealthResponse = {
+  status: 'success'
+  trade_date: string
+  symbols: BarHealthSymbol[]
+  subscribed_at_note?: string
+}
+
 export type PaperGateCalibrationResponse = {
   status: 'success'
   days: number
@@ -2127,6 +2154,7 @@ export const paperApi = {
   displayQuotes: (symbols: string[], options?: ApiRequestOptions) => get<any>('/paper/display-quotes?symbols=' + encodeURIComponent(symbols.join(',')), options),
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
   gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
+  barHealth: () => get<BarHealthResponse>('/paper/bar-health'),
 }
 
 export const adaptiveApi = {

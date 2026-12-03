@@ -159,7 +159,7 @@ test('L4-FILL-WINDOW-EXTEND: a held replacement continues past the 30-minute rec
     pendingBuys:[{symbol:'2327',name:'fixture',signal:'HOLD',confidence:.5,ml_entry_price:100,ml_stop_loss:null,ml_target1:null,ml_target2:null,
       reason:'fixture',watch_points:['l4_plan:'+id],debate_verdict:'PENDING',risk_pct:0,kelly_pct:null}]}))
   // First fill: one board lot of a 3,000-share target at 09:25; the authorization expired at 09:50, the note fixes the continuation at 13:20.
-  // The remainder is whole lots: the gate's odd-lot read has no odd-lot book on this path (see the report), which is not what this test checks.
+  // The remainder is whole lots; an odd-lot remainder's readiness is covered in paperOddLotQuote.test.ts.
   const a={schema:'l4-entry-authorization-v1',id:`${id}:${review.checksum}:${day}:2327`,planId:id,review:review.checksum,tradeDate:day,
     symbol:'2327',requestedShares:3000,maxPrice:103,grossBudget:309_000,expiresAtMs:at('09:50')}
   f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',1000,101,101000,?,'${day} 01:25:00')`)

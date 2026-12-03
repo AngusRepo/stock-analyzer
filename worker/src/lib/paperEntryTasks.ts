@@ -962,6 +962,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         marketRisk.marketOutlookUpsidePct,
     ),
     regimeFamily: String(marketRisk.regime_family ?? (marketRisk.regimeState as any)?.family ?? '').trim() || null,
+    regimeExposureAdjustment: cfg.regimePolicy?.exposureAdjustment ?? null,
     targetExposureCap: cb.targetExposurePct ?? null,
     blackTargetExposure: riskCfg.portfolio.blackTargetExposure,
     slotFloorCapByLevel: riskCfg.portfolio.slotFloorCapByLevel,
@@ -1253,7 +1254,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   ) => {
     recordExecutionNote(symbol, status, reason, detail)
     if (paperSwingOwner && ['checked_waiting','quote_unavailable','submitted'].includes(status)
-      && !reason.startsWith('swing_waiting_') && !['swing_entry_window_not_open','swing_entry_window_closed'].includes(reason)) {
+      && !reason.startsWith('swing_waiting_') && !['swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified'].includes(reason)) {
       recordExecutionNote(symbol,'execution_blocked',reason,detail)
     }
     if (['position_sector_cap', 'position_correlation_cap', 'paper_order_risk_blocked'].includes(reason)) l4HardVetoes.add(symbol)

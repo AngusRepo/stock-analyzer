@@ -37,6 +37,8 @@ type IntradayEnv = {
   requireBrokerQuote?: boolean
   marketDataLotType?: 'board_lot' | 'odd_lot'
   onOrderbookDiagnostic?: (symbol: string, diagnostic: string) => void
+  /** Why the monitoring tick fallback (/snapshots, /quotes) had no quote for a symbol. Diagnostics only. */
+  onMonitoringQuoteDiagnostic?: (symbol: string, diagnostic: string) => void
 }
 
 export type ExecutionOrderbookEnv = Pick<IntradayEnv, 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN' | 'marketDataLotType' | 'onOrderbookDiagnostic'>
@@ -49,13 +51,20 @@ function proxyHeaders(env?: IntradayEnv, json = false): Record<string, string> {
   return headers
 }
 
-function compactOrderbookDiagnostic(symbol: string, payload: any, fallbackStatus?: string): string {
+function compactOrderbookDiagnostic(symbol: string, payload: any, fallbackStatus?: string, lotType?: string): string {
   const detail = payload?.detail ?? payload?.data ?? payload ?? {}
   const status = String(detail?.status ?? payload?.status ?? fallbackStatus ?? 'unknown').trim()
+  const bookLotType = detail?.lot_type ?? lotType
   const parts = [
     `${symbol}:${status}`,
-    detail?.message ? `message=${String(detail.message).slice(0, 80).replace(/\s+/g, '_')}` : null,
+    // HOLDING-ODDLOT-503-DIAG-1130: lot type and confirmation mode separate a stale odd-lot book from one the proxy
+    // refused because a board-lot trade tick fell outside it (stream_book_price_disagrees_with_tick).
+    bookLotType ? `lot_type=${String(bookLotType).slice(0, 16)}` : null,
+    detail?.confirmation_mode ? `confirmation_mode=${String(detail.confirmation_mode).slice(0, 48)}` : null,
+    detail?.bidask_subscribed != null ? `bidask_subscribed=${Boolean(detail.bidask_subscribed)}` : null,
+    detail?.message ? `message=${String(detail.message).slice(0, 80).replace(/[\s;]+/g, '_')}` : null,
     detail?.quote_age_ms != null ? `age=${detail.quote_age_ms}` : null,
+    detail?.symbol_confirmation_age_ms != null ? `symbol_confirmation_age=${detail.symbol_confirmation_age_ms}` : null,
     detail?.source_age_ms != null ? `source_age=${detail.source_age_ms}` : null,
     detail?.stream_heartbeat_age_ms != null ? `stream_heartbeat_age=${detail.stream_heartbeat_age_ms}` : null,
     detail?.max_quote_age_ms != null ? `max=${detail.max_quote_age_ms}` : null,
@@ -70,17 +79,41 @@ function compactOrderbookDiagnostic(symbol: string, payload: any, fallbackStatus
   return parts.join(';')
 }
 
-async function readOrderbookDiagnostic(symbol: string, res: Response): Promise<string> {
+async function readOrderbookDiagnostic(symbol: string, res: Response, lotType?: string): Promise<string> {
+  const lot = lotType ? `;lot_type=${lotType}` : ''
   try {
     const text = await res.text()
-    if (!text) return `${symbol}:http_${res.status}`
+    if (!text) return `${symbol}:http_${res.status}${lot}`
     try {
-      return compactOrderbookDiagnostic(symbol, JSON.parse(text), `http_${res.status}`)
+      return compactOrderbookDiagnostic(symbol, JSON.parse(text), `http_${res.status}`, lotType)
     } catch {
-      return `${symbol}:http_${res.status};body=${text.slice(0, 120).replace(/\s+/g, '_')}`
+      return `${symbol}:http_${res.status}${lot};body=${text.slice(0, 120).replace(/[\s;]+/g, '_')}`
     }
   } catch {
-    return `${symbol}:http_${res.status};body_unavailable`
+    return `${symbol}:http_${res.status}${lot};body_unavailable`
+  }
+}
+
+/** The fields of a compact diagnostic above: `status`, then each `key=value` part. */
+export function orderbookDiagnosticFields(diagnostic: string): Record<string, string> {
+  const [head, ...parts] = String(diagnostic ?? '').split(';')
+  const fields: Record<string, string> = { status: head.slice(head.indexOf(':') + 1) }
+  for (const part of parts) {
+    const at = part.indexOf('=')
+    if (at > 0) fields[part.slice(0, at)] = part.slice(at + 1)
+  }
+  return fields
+}
+
+/** The proxy's tick-cache error (stale_tick / no_tick and its ages) for each symbol the monitoring read left unquoted. */
+function reportMonitoringMisses(symbols: string[], map: Map<string, IntradayOHLC>, json: any, env?: IntradayEnv): void {
+  if (!env?.onMonitoringQuoteDiagnostic) return
+  const errors = json?.errors && typeof json.errors === 'object' ? json.errors : {}
+  for (const symbol of symbols) {
+    if (map.has(symbol)) continue
+    const error = errors[symbol] ?? { status: json?.data ? 'missing_from_response' : json?.status ?? 'unknown' }
+    env.onMonitoringQuoteDiagnostic(symbol,
+      compactOrderbookDiagnostic(symbol, { ...error, status: `monitoring_${String(error?.status ?? 'unknown')}` }))
   }
 }
 
@@ -328,9 +361,11 @@ async function fetchShioajiMonitoringQuotes(
         const normalized = normalizeShioajiSnapshot(snapshot, { includeExecutableBook: false })
         if (normalized) map.set(symbol, normalized)
       }
+      reportMonitoringMisses(symbols, map, json, env)
       if (map.size > 0) return map
-    }
+    } else reportMonitoringMisses(symbols, map, { status: `snapshots_http_${res.status}` }, env)
   } catch (e) {
+    reportMonitoringMisses(symbols, map, { status: 'snapshots_fetch_failed' }, env)
     console.warn(`[Price] monitoring /snapshots failed: ${e}`)
   }
 
@@ -348,8 +383,10 @@ async function fetchShioajiMonitoringQuotes(
         const normalized = normalizeShioajiSnapshot(quote, { includeExecutableBook: false })
         if (normalized) map.set(symbol, normalized)
       }
-    }
+      reportMonitoringMisses(symbols, map, json, env)
+    } else reportMonitoringMisses(symbols, map, { status: `quotes_http_${res.status}` }, env)
   } catch (e) {
+    reportMonitoringMisses(symbols, map, { status: 'quotes_fetch_failed' }, env)
     console.warn(`[Price] monitoring /quotes failed: ${e}`)
   }
 
@@ -380,7 +417,7 @@ async function fetchSingleOrderbookQuotes(
       signal: AbortSignal.timeout(3000),
     })
     if (!res.ok) {
-      const diagnostic = await readOrderbookDiagnostic(symbol, res)
+      const diagnostic = await readOrderbookDiagnostic(symbol, res, lotType)
       env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
       return
@@ -389,7 +426,7 @@ async function fetchSingleOrderbookQuotes(
     const payload = json?.data ?? json
     const normalized = normalizeShioajiOrderbook(payload, { requestStartedAtMs, responseReceivedAtMs: paperExecutionNow() })
     if (!normalized) {
-      const diagnostic = compactOrderbookDiagnostic(symbol, payload)
+      const diagnostic = compactOrderbookDiagnostic(symbol, payload, undefined, lotType)
       env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
       return
@@ -426,15 +463,15 @@ async function fetchFreshOrderbookQuotes(
       for (const [symbol, payload] of Object.entries(data)) {
         const normalized = normalizeShioajiOrderbook(payload, { requestStartedAtMs, responseReceivedAtMs })
         if (normalized) map.set(symbol, normalized)
-        else env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, payload, 'invalid_book'))
+        else env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, payload, 'invalid_book', lotType))
       }
       const errors = json?.errors && typeof json.errors === 'object' ? Object.entries(json.errors) : []
       for (const [symbol, error] of errors.slice(0, 8)) {
-        const diagnostic = compactOrderbookDiagnostic(symbol, error)
+        const diagnostic = compactOrderbookDiagnostic(symbol, error, undefined, lotType)
         env?.onOrderbookDiagnostic?.(symbol, diagnostic)
         console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
       }
-      for (const [symbol, error] of errors.slice(8)) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error))
+      for (const [symbol, error] of errors.slice(8)) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
       if (errors.length > 8) console.warn(`[Price] orderbook unavailable: ${errors.length - 8} additional symbols omitted`)
       return map
     }
@@ -444,13 +481,13 @@ async function fetchFreshOrderbookQuotes(
       try { payload = JSON.parse(body) } catch { /* Keep the HTTP status if the body is not JSON. */ }
       const detail = payload?.detail ?? payload
       const errors = detail?.errors && typeof detail.errors === 'object' ? Object.entries(detail.errors) : []
-      for (const [symbol, error] of errors) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error))
-      const diagnostic = compactOrderbookDiagnostic('batch', detail, `http_${res.status}`)
+      for (const [symbol, error] of errors) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
+      const diagnostic = compactOrderbookDiagnostic('batch', detail, `http_${res.status}`, lotType)
       if (errors.length === 0) for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] batch orderbook unavailable: ${diagnostic}`)
     }
   } catch (e) {
-    for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, `${symbol}:batch_fetch_failed`)
+    for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, `${symbol}:batch_fetch_failed;lot_type=${lotType}`)
     console.warn(`[Price] batch orderbook failed, fallback single orderbook: ${e}`)
   }
 
@@ -472,20 +509,56 @@ export async function batchGetExecutionOrderbooks(
   return fetchFreshOrderbookQuotes(uniqueSymbols, env)
 }
 
-export async function prewarmOddLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<void> {
+export type OrderbookWatchlistReceipt = {
+  status: 'ok' | 'partial' | 'skipped' | 'failed'; lotType: 'board_lot' | 'odd_lot'; requested: number; accepted: number | null
+  attempts?: number; detail?: string
+}
+/** Registers proxy stream watches; never throws, the receipt says what happened. */
+export async function prewarmOrderbookWatchlist(symbols: string[], env: ExecutionOrderbookEnv, lotType: 'board_lot' | 'odd_lot',
+  options: { timeoutMs?: number; attempts?: number } = {}): Promise<OrderbookWatchlistReceipt> {
   const uniqueSymbols = [...new Set(symbols.map((symbol) => String(symbol ?? '').trim()).filter(Boolean))]
-  if (!env.SHIOAJI_PROXY_URL || uniqueSymbols.length === 0) return
-  try {
-    const res = await paperExecutionFetch(`${env.SHIOAJI_PROXY_URL.replace(/\/$/, '')}/orderbook/watchlist`, {
-      method: 'POST',
-      headers: proxyHeaders(env, true),
-      body: JSON.stringify({ symbols: uniqueSymbols, lot_type: 'odd_lot' }),
-      signal: AbortSignal.timeout(3000),
-    })
-    if (!res.ok) console.warn(`[Price] odd-lot stream prewarm HTTP ${res.status}`)
-  } catch (error) {
-    console.warn(`[Price] odd-lot stream prewarm failed: ${error}`)
+  const base = { lotType, requested: uniqueSymbols.length, accepted: null }
+  if (!env.SHIOAJI_PROXY_URL) return { ...base, status: 'skipped', detail: 'missing_proxy_url' }
+  if (uniqueSymbols.length === 0) return { ...base, status: 'skipped', detail: 'no_symbols' }
+  const label = lotType === 'odd_lot' ? 'odd-lot' : 'board-lot'
+  const attempts = Math.max(1, options.attempts ?? 1)
+  let failure: OrderbookWatchlistReceipt = { ...base, status: 'failed' }
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const res = await paperExecutionFetch(`${env.SHIOAJI_PROXY_URL.replace(/\/$/, '')}/orderbook/watchlist`, {
+        method: 'POST',
+        headers: proxyHeaders(env, true),
+        body: JSON.stringify({ symbols: uniqueSymbols, lot_type: lotType }),
+        signal: AbortSignal.timeout(options.timeoutMs ?? 3000),
+      })
+      if (!res.ok) {
+        console.warn(`[Price] ${label} stream prewarm HTTP ${res.status} attempt=${attempt}/${attempts}`)
+        failure = { ...base, status: 'failed', attempts: attempt, detail: `http_${res.status}` }
+        continue
+      }
+      // The proxy echoes the symbols it admitted (watch capacity can reject some).
+      let json: { count?: unknown } | null = null
+      try { json = await res.json() as { count?: unknown } } catch { json = null }
+      const accepted = json != null && Number.isFinite(Number(json.count)) ? Number(json.count) : null
+      return { ...base, status: accepted != null && accepted < uniqueSymbols.length ? 'partial' : 'ok', accepted, attempts: attempt }
+    } catch (error) {
+      console.warn(`[Price] ${label} stream prewarm failed attempt=${attempt}/${attempts}: ${error}`)
+      failure = { ...base, status: 'failed', attempts: attempt, detail: String(error).slice(0, 160) }
+    }
   }
+  return failure
+}
+
+export async function prewarmOddLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<void> {
+  await prewarmOrderbookWatchlist(symbols, env, 'odd_lot')
+}
+
+/**
+ * Board-lot watches let the proxy subscribe Ticks at its 08:55 watchdog, before the opening auction.
+ * The proxy may still be initialising its broker session at 08:30 (cold start), hence 15 s and one retry.
+ */
+export async function prewarmBoardLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<OrderbookWatchlistReceipt> {
+  return prewarmOrderbookWatchlist(symbols, env, 'board_lot', { timeoutMs: 15_000, attempts: 2 })
 }
 
 async function enrichMissingOrderbookQuotes(

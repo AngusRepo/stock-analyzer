@@ -411,10 +411,12 @@ export async function processPaperCorporateActions(env: Bindings, sessionDate: s
     const factor = (previousClose - cash + paidAmount) / previousClose / ((1 + stock + paidRatio) * conversion)
     const lifecycle = adjustCanonicalCorporatePriceBasis(position.trade_lifecycle_json, factor, actions.map(a => a.action_id), sessionDate)
     // Preserve the economic stop distance; an exchange adjustment is not a loss.
+    // avg_cost nets every cash leg per share (dividend and capital return), so a sale's
+    // realized P&L is total return and matches the factor-adjusted entry_price basis.
     statements.push(db.prepare(`UPDATE paper_positions SET avg_cost=MAX(0,avg_cost-?)/?,
       entry_price=entry_price*?, initial_stop=initial_stop*?, trailing_stop=trailing_stop*?,
       highest_since_entry=highest_since_entry*?, tp1_price=tp1_price*?, tp2_price=tp2_price*?, trade_lifecycle_json=?, updated_at=?
-      WHERE account_id=? AND symbol=?`).bind(returnOfCapital, (1 + stock) * conversion, factor, factor, factor, factor, factor, factor,
+      WHERE account_id=? AND symbol=?`).bind(cash, (1 + stock) * conversion, factor, factor, factor, factor, factor, factor,
       lifecycle, now.toISOString(), accountId, position.symbol))
     for (const action of subscriptions) {
       const quantity = corporateStockQuantity(position.shares, action.rights!.ratio)

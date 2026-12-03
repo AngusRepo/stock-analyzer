@@ -165,7 +165,9 @@ export function parseScreenerArtifactInput(body: any): EvidenceArtifactWriteInpu
     ['screener_funnel_chunk', new Set(['screener-funnel-evidence-chunk-v1'])],
     ['strategy_redundancy_oof', new Set(['strategy-redundancy-oof-evidence-v1'])],
     ["strategy_route_recovery", new Set(["strategy-route-recovery-packet-v1"])],
-    ['s12_research_minute_bars', new Set(['s12-research-minute-bars-v2'])],
+    // v3 = start-labelled bars (current node-runner); v2 = end-labelled bars an older controller image may still
+    // write during a release or rollback. Readers bind the schema they expect, so accepting both is safe.
+    ['s12_research_minute_bars', new Set(['s12-research-minute-bars-v2', 's12-research-minute-bars-v3'])],
     ['s12_structure_batch', new Set(['s12-structure-batch-summary-v1'])],
   ])
   const allowedSchemas = schemaByDomain.get(body.domain)
@@ -453,7 +455,7 @@ adminControlRoutes.post('/api/internal/evidence-artifacts/s12-research/read', as
       FROM run_artifacts
      WHERE r2_key=?
        AND domain='s12_research_minute_bars'
-       AND schema_version='s12-research-minute-bars-v2'
+       AND schema_version IN ('s12-research-minute-bars-v2','s12-research-minute-bars-v3')
        AND retention_class='raw_market_unreferenced'
        AND status='ready'
      LIMIT 1

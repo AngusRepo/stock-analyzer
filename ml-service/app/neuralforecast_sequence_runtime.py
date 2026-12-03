@@ -566,6 +566,31 @@ def _train_dense_purged_oof(
     )
     if len(panel_records) < 10:
         raise ValueError(f"oof_sequence_panel_requires_10_series:{len(panel_records)}")
+    test_dates = [date for date in calendar if test_start <= date <= test_end]
+    # A market research arm (app.research_market_arms, iTransformer only): one variate token per market column,
+    # aligned to the panel calendar in training and to each signal date's context in evaluation.
+    from . import research_arms
+    market = research_arms.market_conditioner(payload)
+    market_by_date: dict[str, dict[str, float]] = {}
+    market_receipt = None
+    if market is not None:
+        if model_name != "iTransformer":
+            raise ValueError(f"research_market_arm_unsupported:{model_name}")
+        from .research_market_arms import variate_series
+        first = calendar.index(str(panel_report["calendar_start"]))
+        train_dates = calendar[first:first + int(panel_report["calendar_rows"])]
+        needed = set(train_dates)
+        for signal_date in test_dates:
+            signal_idx = calendar.index(signal_date)
+            needed.update(calendar[max(0, signal_idx - seq_len + 1):signal_idx + 1])
+        needed_dates = sorted(needed)
+        series, market_receipt = variate_series(market, needed_dates, train_dates=train_dates)
+        market_by_date = {uid: dict(zip(needed_dates, values)) for uid, values in series.items()}
+        train_rows = train_rows + [{"unique_id": uid, "ds": idx, "y": float(by_date[day])}
+                                   for uid, by_date in market_by_date.items() for idx, day in enumerate(train_dates)]
+        market_receipt.update(train_calendar=[train_dates[0], train_dates[-1], len(train_dates)],
+                              panel_stock_series=len(panel_records))
+        panel_report["market_variates"] = len(market_by_date)
     nf, _train_df = _train_nf(
         train_rows,
         model_name=cfg["nf_model_name"],
@@ -574,11 +599,10 @@ def _train_dense_purged_oof(
         max_steps=max_steps,
         batch_size=batch_size,
         seed=seed,
-        n_series=len(panel_records),
+        n_series=len(panel_records) + len(market_by_date),
         training_options=training_options,
         require_complete_horizon=bool(training_options.get("nf_require_complete_horizon")),
     )
-    test_dates = [date for date in calendar if test_start <= date <= test_end]
     evaluation_records = _dense_oof_evaluation_records(model_name, records, panel_records)
     all_rows: list[dict[str, Any]] = []
     asof_rows: list[dict[str, Any]] = []
@@ -599,12 +623,20 @@ def _train_dense_purged_oof(
         drops["label_rows"] += len(labels)
         if not context_rows:
             continue
+        if market_by_date:
+            signal_idx = calendar.index(signal_date)
+            context_dates = calendar[signal_idx - seq_len + 1:signal_idx + 1]
+            context_rows = context_rows + [{"unique_id": uid, "ds": idx, "y": float(by_date[day])}
+                                           for uid, by_date in market_by_date.items()
+                                           for idx, day in enumerate(context_dates)]
         pred_by_id, _pred_col = _predict_horizon_by_id_with_column(
             nf,
             pd.DataFrame(context_rows),
             horizon_idx=pred_len,
             model_name=model_name,
         )
+        if market_by_date:  # the market tokens are inputs, never scored
+            pred_by_id = {uid: value for uid, value in pred_by_id.items() if uid not in market_by_date}
         # Decision predictions exist before outcomes mature. Persist them apart
         # from labelled OOF rows so replay never selects on future availability.
         from .sequence_training import forecast_return_from_signal_close
@@ -697,9 +729,13 @@ def _train_dense_purged_oof(
     oof_artifact = None
     asof_artifact = None
     fold_model_artifact = None
+    # A research arm (app.research_arms) writes under its own prefix and alias; a formal fold keeps its paths.
+    research = research_arms.spec_of(payload)
+    out_prefix = research_arms.oof_output_prefix(payload, gcs_prefix)
+    out_name = research_arms.oof_model_name(payload, model_name)
     if persist_oof_artifact:
         fold_prefix = (
-            f"{gcs_prefix.rstrip('/')}/oof/{str(payload.get('cohort_id') or '')}/"
+            f"{out_prefix.rstrip('/')}/oof/{str(payload.get('cohort_id') or '')}/"
             f"{str(payload.get('fold_id') or payload.get('window_id') or '')}"
         )
         # Content addressing makes research recovery possible without overwriting
@@ -709,7 +745,7 @@ def _train_dense_purged_oof(
             nf.save(path=str(model_dir), overwrite=True, save_dataset=False)
             raw_model = _zip_dir(model_dir)
         model_checksum = hashlib.sha256(raw_model).hexdigest()
-        model_path = f"{fold_prefix}/{model_name.lower()}.{model_checksum}.zip"
+        model_path = f"{fold_prefix}/{out_name.lower()}.{model_checksum}.zip"
         model_blob = bucket.blob(model_path)
         if not model_blob.exists():
             try:
@@ -721,7 +757,7 @@ def _train_dense_purged_oof(
             raise ValueError("oof_fold_model_checksum_mismatch")
         fold_model_artifact = {"path": model_path, "checksum": model_checksum}
         asof_artifact = _save_immutable_oof_fold_evidence(
-            bucket, path=f"{fold_prefix}/{model_name.lower()}.asof-predictions.json",
+            bucket, path=f"{fold_prefix}/{out_name.lower()}.asof-predictions.json",
             evidence={
                 "schema_version": "sequence-asof-predictions-v1",
                 "score_semantic_version": "forecast-t5-over-signal-close-gross-v1",
@@ -734,10 +770,10 @@ def _train_dense_purged_oof(
         oof_artifact = save_oof_prediction_artifact(
             feature_semantic_version=payload_semantic(payload),
             bucket=bucket,
-            gcs_prefix=gcs_prefix,
+            gcs_prefix=out_prefix,
             cohort_id=str(payload.get("cohort_id") or ""),
             fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            model_name=model_name,
+            model_name=out_name,
             artifact_version=version,
             raw_scores=np.asarray([row["raw_score"] for row in all_rows]),
             targets=np.asarray([row["target"] for row in all_rows]),
@@ -761,9 +797,11 @@ def _train_dense_purged_oof(
     cohort_id = str(payload.get("cohort_id") or "")
     fold_id = str(payload.get("fold_id") or payload.get("window_id") or "")
     evidence_path = (
-        f"{gcs_prefix.rstrip('/')}/oof/{cohort_id}/{fold_id}/"
-        f"{model_name.lower()}.evidence.json"
+        f"{out_prefix.rstrip('/')}/oof/{cohort_id}/{fold_id}/"
+        f"{out_name.lower()}.evidence.json"
     )
+    # T5 (NEW-64): the training image's library versions (record only).
+    packages = research_arms.runtime_packages()
     fold_evidence = _save_immutable_oof_fold_evidence(
         bucket,
         path=evidence_path,
@@ -772,9 +810,14 @@ def _train_dense_purged_oof(
             "generation_mode": "purged_oof",
             "cohort_id": cohort_id,
             "fold_id": fold_id,
-            "model_name": model_name,
+            "model_name": out_name,
             "version": version,
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
+            # The formal evidence is immutable per (cohort, fold): library versions go into the returned
+            # metadata (T5), never into a formal evidence body a resumed fold must reproduce byte for byte.
+            **({"research_arm": research, "training_options": training_options, "runtime_packages": packages}
+               if research is not None else {}),
+            **({"research_market": market_receipt} if market_receipt is not None else {}),
             "model_cpcv": model_cpcv,
             "oos_ic": round(oos_ic, 6),
             "oos_samples": len(all_rows),
@@ -804,6 +847,7 @@ def _train_dense_purged_oof(
             "panel_report": panel_report,
             "validation_design": model_cpcv["validation_design"],
             "model_cpcv": model_cpcv,
+            "runtime_packages": packages,
         },
         "ic_tracking": {
             model_name: {
@@ -828,6 +872,7 @@ def _train_dense_purged_oof(
         "oof_artifact": oof_artifact,
         "oof_evidence_path": fold_evidence["path"] if fold_evidence else None,
         "oof_evidence_checksum": fold_evidence["evidence_checksum"] if fold_evidence else None,
+        **({"research_market": market_receipt} if market_receipt is not None else {}),
     }
 
 
@@ -1324,6 +1369,9 @@ def train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_nam
 
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     payload.setdefault("batch_count", int(payload.get("batch_count") or DEFAULT_BATCH_COUNT))
+    from .research_arms import spec_of as _research_spec
+    if _research_spec(payload) is not None and generation_mode != "purged_oof":
+        raise ValueError("research_arm_requires_purged_oof_fold")
 
     dataset_source = load_sequence_dataset(payload)
     from .full_fit_scope import sequence_records as scoped_sequence_records

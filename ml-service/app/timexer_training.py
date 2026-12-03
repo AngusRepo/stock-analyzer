@@ -128,12 +128,31 @@ class Windows(Dataset):
         return torch.from_numpy(np.asarray(x, dtype=np.float32)), torch.from_numpy(target.astype(np.float32)), mean, scale
 
 
+def market_report(job):
+    """One receipt for every prep batch's apply_block (they must agree on the arm and its columns)."""
+    receipts = job.get('market_receipts') or []
+    keys = ('arm', 'added', 'dropped', 'feature_count', 'feature_names_sha256', 'block_sha256')
+    first = {key: receipts[0][key] for key in keys} if receipts else {}
+    if any({key: r[key] for key in keys} != first for r in receipts):
+        raise ValueError('timexer_market_receipts_disagree')
+    filled = {}
+    for receipt in receipts:
+        for name, counts in ((receipt.get('fill') or {}).get('null_cells_filled') or {}).items():
+            filled[name] = filled.get(name, 0) + 1
+    return {**first, 'batches': len(receipts), 'exogenous_names': job.get('exogenous_names'),
+            'batches_with_filled_nulls': filled,
+            'null_fill': 'last earlier block value, else 0.0 before the first value'}
+
+
 def load_windows(inputs, job):
     from .sequence_training import CANONICAL_ROUNDTRIP_COST_BPS, canonical_session_calendar
     from .timexer_cutoff import admitted
     validate_settings(job['settings'], job['exogenous'])
-    from .formal_feature_contract import feature_count, timexer_semantic
+    from .formal_feature_contract import feature_count, timexer_semantic, FEATURE131_SEMANTIC
     expected_columns = feature_count(timexer_semantic(job['settings']))
+    market = job.get('market_conditioner')  # market research arm only (app.research_market_arms)
+    if market is not None and (not job['exogenous'] or timexer_semantic(job['settings']) != FEATURE131_SEMANTIC):
+        raise ValueError('timexer_market_arm_requires_exo131')
     features = {}
     for path in sorted((inputs / 'features-ready/prep').glob('batch_*.npz')):
         with np.load(path, allow_pickle=True) as values:
@@ -146,6 +165,11 @@ def load_windows(inputs, job):
                 raise ValueError('timexer_training_feature_shape_invalid')
             if not np.isfinite(matrix).all():
                 raise ValueError('nonfinite_native_feature_matrix')
+            if market is not None:  # after the 131-column check, joined by date (as apply_block for the challengers)
+                from .research_market_arms import apply_sequence_exogenous
+                matrix, names, receipt = apply_sequence_exogenous(matrix, dates, market)
+                job.setdefault('market_receipts', []).append(receipt)
+                job['exogenous_names'] = names
             for symbol in np.unique(symbols):
                 mask = symbols == symbol
                 order = np.argsort(dates[mask], kind='stable')
@@ -233,6 +257,7 @@ def train(job, inputs, *, device="cuda", full_fit=False):
     if device not in ('cpu', 'cuda') or (device == 'cuda' and not torch.cuda.is_available()):
         raise ValueError('timexer_training_device_unavailable')
     series, rows, coverage = load_windows(inputs, job)
+    market_width = len(job['exogenous_names']) if job.get('market_conditioner') is not None else None
     training = [r for r in rows if r['date'] <= job['train_end'] and r['label_known_date'] < job['test_start']]
     testing = [] if full_fit else [r for r in rows if job['test_start'] <= r['date'] <= job['test_end']]
     expected_market_dates = job.get('expected_market_dates')
@@ -271,7 +296,9 @@ def train(job, inputs, *, device="cuda", full_fit=False):
     def fit(fit_rows, epochs, validation=None):
         torch.manual_seed(settings['seed'])
         torch.cuda.manual_seed_all(settings['seed']) if device == 'cuda' else None
-        model = official_model(settings, exogenous).to(device)
+        # The formal call is unchanged; only a market arm passes its exogenous width.
+        model = (official_model(settings, exogenous) if market_width is None else
+                 official_model(settings, exogenous, exogenous_count=market_width)).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=settings['learning_rate'])
         loader = DataLoader(_Positions(len(fit_rows)), batch_size=settings['batch_size'], shuffle=True)
         validation_loader = DataLoader(_Positions(len(validation)), batch_size=settings['batch_size'],
@@ -393,6 +420,8 @@ def train(job, inputs, *, device="cuda", full_fit=False):
               'torch_float32_matmul_precision': 'high', 'device': device,
               'checkpoint_selection': 'purged_inner_epoch_then_full_train_refit',
               'score_semantic_version': SCORE_SEMANTIC}
+    if market_width is not None:
+        report['research_market'] = market_report(job)
     return {"checkpoint": {"state_dict": model.cpu().state_dict(), "settings": settings,
                            "exogenous": exogenous},
             "report": report, "oof_rows": testing, "oof_scores": scores}

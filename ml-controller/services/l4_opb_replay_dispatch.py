@@ -286,31 +286,96 @@ def dispatch_independent_replay(business_date, *, jobs=None, config=None, bucket
     return {'status': 'spawned', 'business_date': business_date, 'execution_id': detail.execution_id}
 
 
-def independent_replay(business_date, *, execution_id, config=None, clients=None, now=None):
+def independent_replay(business_date, *, execution_id, config=None, clients=None, now=None, warm=None):
     """Job body: replay through `business_date`, then write the run receipt the Worker reads.
 
     Same rows as the nightly OOF job (insert-or-verify); missed nights are caught
     up by attach_daily_replay. Per execution at most BACKFILL_DATES_PER_RUN days
-    do snapshot/solve work, and each (context, day) is solved once."""
+    do snapshot/solve work, and each (context, day) is solved once.
+
+    Then the cutover warm start (KV-gated, l4_opb_cutover_warm_start.auto_warm_start). The
+    live receipt is written first, marked incomplete with warm_start {"status": "running"}, so
+    an execution that dies or times out in the warm start keeps tonight's live receipt and the
+    Worker starts another execution; the final receipt (execution_id + WARM_RECEIPT_SUFFIX)
+    carries the same live fields and the warm start's own (warm_start_json), and is the newest."""
+    import time
     from services.l4_opb_arm_replay import attach_daily_replay
+    started = time.monotonic()
     date.fromisoformat(business_date)
     if config is None:
         config = _load_config()
     if clients is None:
         from services.d1_domain_client import client_proxy_for_domain
         clients = {name: client_proxy_for_domain(name) for name in ('paper', 'learning', 'market')}
-    if _policy_is_v3(config):
-        result = attach_daily_replay(config, book_through(business_date), clients=clients)
-        # P2-5: the business date's first execution may be followed once more when it made no
-        # progress only because of transient errors (D1 transport, timeouts).
-        result['first_execution'] = _prior_executions(clients['learning'], business_date) == 0
-    else:
+    if not _policy_is_v3(config):
         # The KV went back to v2 after the dispatch: v1 stays with the OOF job (main
         # behaviour). The receipt is complete, so the Worker stops for the business date.
         result = {'status': 'skipped', 'reason': 'policy_not_v3', 'progress': 0}
+        write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
+                          result=result, now=now)
+        return {**result, 'business_date': business_date, 'owner': 'independent_dispatch'}
+    result = attach_daily_replay(config, book_through(business_date), clients=clients)
+    # P2-5: the business date's first execution may be followed once more when it made no
+    # progress only because of transient errors (D1 transport, timeouts).
+    result['first_execution'] = _prior_executions(clients['learning'], business_date) == 0
+    if 'dates' not in result or not warm_start_enabled(config):
+        # The live replay's setup failed, or no warm start: one receipt, as before.
+        write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
+                          result=result, now=now)
+        return {**result, 'business_date': business_date, 'owner': 'independent_dispatch'}
     write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
-                      result=result, now=now)
-    return {**result, 'business_date': business_date, 'owner': 'independent_dispatch'}
+                      result=result, warm={'status': 'running'}, now=now)
+    out = _run_warm_start(config, business_date, clients=clients, started=started, warm=warm)
+    # Strictly after the live receipt (the Worker reads the newest finished_at).
+    later = None if now is None else now + timedelta(seconds=time.monotonic() - started, microseconds=1)
+    write_run_receipt(clients['learning'], business_date=business_date,
+                      execution_id=f'{execution_id}{WARM_RECEIPT_SUFFIX}', result=result, warm=out, now=later)
+    return {**result, 'warm_start': out, 'business_date': business_date, 'owner': 'independent_dispatch'}
+
+
+# The second receipt row of an execution that ran the warm start (same live fields plus the
+# warm start's own); the Worker reads the newest row of the business date.
+WARM_RECEIPT_SUFFIX = '/warm_start'
+# Kept in warm_start_json (bounded: a date list is at most 4 x max_observations long).
+WARM_RECEIPT_FIELDS = ('status', 'reason', 'cutover_signal_date', 'cutover_provisional', 'booked_days',
+                       'max_observations', 'progress', 'rejected_total', 'deferred_dates', 'failed_dates',
+                       'rejected_dates', 'pending_dates')
+
+
+def warm_start_enabled(config):
+    live = config.get('l4Distribution') or {}
+    opb = live.get('opb') or {}
+    warm = opb.get('cutover_warm_start') or {}
+    return bool(_policy_is_v3(config) and opb.get('enabled') and warm.get('enabled')
+                and int(warm.get('max_observations') or 0) > 0)
+
+
+def _run_warm_start(config, business_date, *, clients, started, warm=None):
+    """Cutover warm start after the live replay (live evidence first), in the same execution.
+
+    Research evidence only. It never changes the live replay's fields or status: a warm
+    failure must not fail (and retry) the execution that already booked tonight's live rows;
+    it is reported in its own receipt field (warm_start_json, Worker `opb_warm_*`)."""
+    if warm is None:
+        from services.l4_opb_cutover_warm_start import auto_warm_start as warm
+    try:
+        return warm(config, business_date, clients=clients, started=started)
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception('[L4 OPB warm start] failed before any day')
+        return {'status': 'failed', 'reason': f'{type(exc).__name__}:{str(exc)[:200]}', 'progress': 0}
+
+
+def warm_complete(warm, live_progress=0):
+    """The warm start leaves nothing for another execution tonight: no deferred day, or no
+    progress at all (another execution would stop at the same point)."""
+    if warm is None:
+        return True                     # no warm start in this execution
+    if warm.get('status') == 'running':
+        return False                    # the live receipt written before it: not final
+    if not warm.get('deferred_dates'):
+        return True
+    return not (int(warm.get('progress') or 0) or int(live_progress or 0))
 
 
 def _prior_executions(learning, business_date):
@@ -341,17 +406,36 @@ def run_complete(result):
     return not (result.get('first_execution') and int(result.get('transient_failures') or 0))
 
 
-def write_run_receipt(learning, *, business_date, execution_id, result, now=None):
-    """One immutable row per execution; the Worker reads the newest for the date."""
+def write_run_receipt(learning, *, business_date, execution_id, result, warm=None, now=None):
+    """One immutable row per receipt; the Worker reads the newest for the date.
+
+    The date columns are the live replay's only; the warm start's go to warm_start_json
+    (learning 0077). A row with a warm start is complete only when both are."""
     status = result.get('status') if result.get('status') in ('ok', 'failed', 'skipped') else 'failed'
+    complete = run_complete(result) and warm_complete(warm, result.get('progress'))
+    warm_body = {} if warm is None else {k: warm[k] for k in WARM_RECEIPT_FIELDS if k in warm}
     record = {'business_date': business_date, 'execution_id': str(execution_id), 'schema_version': RUN_SCHEMA,
-              'status': status, 'complete': int(run_complete(result)), 'progress': int(result.get('progress') or 0),
+              'status': status, 'complete': int(complete), 'progress': int(result.get('progress') or 0),
               'failed_dates_json': json.dumps(sorted(result.get('failed_dates') or [])),
               'deferred_dates_json': json.dumps(sorted(result.get('deferred_dates') or [])),
               'rejected_dates_json': json.dumps(sorted(result.get('rejected_dates') or [])),
               'missing_price_dates_json': json.dumps(sorted(result.get('missing_price_dates') or [])),
-              'finished_at': (now or datetime.now(timezone.utc)).isoformat()}
-    marks = ','.join('?' for _ in RUN_COLUMNS)
-    learning.batch_execute([(f'INSERT INTO l4_opb_arm_replay_runs_v1({",".join(RUN_COLUMNS)}) VALUES({marks}) '
-                             'ON CONFLICT(business_date,execution_id) DO NOTHING', [record[c] for c in RUN_COLUMNS])])
+              'finished_at': (now or datetime.now(timezone.utc)).isoformat(),
+              'warm_start_json': json.dumps(warm_body, sort_keys=True, separators=(',', ':'), default=str)}
+
+    def insert(columns):
+        marks = ','.join('?' for _ in columns)
+        learning.batch_execute([(f'INSERT INTO l4_opb_arm_replay_runs_v1({",".join(columns)}) VALUES({marks}) '
+                                 'ON CONFLICT(business_date,execution_id) DO NOTHING', [record[c] for c in columns])])
+    try:
+        insert(RUN_COLUMNS + ('warm_start_json',))
+    except Exception as exc:
+        # Deploy order guard: a controller ahead of learning migration 0077 still writes the
+        # live receipt (the Worker reads every column it knows); only the warm field is lost.
+        if 'warm_start_json' not in str(exc):
+            raise
+        import logging
+        logging.getLogger(__name__).error('[L4 OPB replay] receipt without warm_start_json (migration 0077 '
+                                          'not applied): %s', str(exc)[:200])
+        insert(RUN_COLUMNS)
     return record

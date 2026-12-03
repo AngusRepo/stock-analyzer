@@ -63,3 +63,58 @@ test('daily-plan owner never settles when the corporate source cannot be publish
  await assert.rejects(work('setup',{context_hash:'frozen',signal_date:'2026-09-30'} as PremarketPayload,guard),/fixture_source_outage/)
  assert.equal(settled,0)
 })
+test('market-health registers pending buys and holdings as board-lot watches before the open',async()=>{
+ const prewarms:Array<{symbols:string[];env:any}>=[]
+ const env={PAPER_DAILY_PLAN_OWNER:'premarket_once_v1',SHIOAJI_PROXY_URL:'https://proxy.invalid',PROXY_SERVICE_TOKEN:'t'} as any
+ const work=premarketWork(env,date,{
+  marketHealth:async()=>'Shioaji:ok',
+  loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'},{symbol:'2543'}]} as any),
+  loadHeldSymbols:async()=>['2376','9958'],
+  prewarmBoardLotOrderbooks:async(symbols,prewarmEnv)=>{prewarms.push({symbols,env:prewarmEnv});return {status:'ok',lotType:'board_lot',requested:symbols.length,accepted:symbols.length}},
+ })
+ const result=await work('market-health',{context_hash:'frozen'} as PremarketPayload,guard)
+ assert.equal(result.next,null)
+ assert.deepEqual(prewarms.map(p=>p.symbols),[['9958','2543','2376']])
+ assert.equal(prewarms[0].env.SHIOAJI_PROXY_URL,'https://proxy.invalid');assert.equal(prewarms[0].env.marketDataLotType,'board_lot')
+ assert.equal(result.receipt.market_health,'Shioaji:ok')
+ assert.equal(result.receipt.stream_prewarm,'ok board_lot requested=3 accepted=3')
+})
+test('a failed board-lot prewarm never fails market-health',async()=>{
+ const warnings:string[]=[],originalWarn=console.warn
+ console.warn=(...args:unknown[])=>{warnings.push(args.join(' '))}
+ try {
+  for(const failure of ['prewarm','pending']) {
+   const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+    marketHealth:async()=>'Shioaji:ok',
+    loadPendingBuySnapshot:async()=>{if(failure==='pending')throw new Error('kv_unavailable');return {meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any},
+    loadHeldSymbols:async()=>[],
+    prewarmBoardLotOrderbooks:async()=>{throw new Error('proxy_down')},
+   })
+   const result=await work('market-health',{} as PremarketPayload,guard)
+   assert.equal(result.next,null);assert.equal(result.receipt.market_health,'Shioaji:ok')
+   assert.equal(result.receipt.stream_prewarm,failure==='pending'?'failed kv_unavailable':'failed proxy_down')
+  }
+  assert.equal(warnings.filter(w=>w.includes('board-lot stream prewarm failed')).length,2)
+  // Market health still owns the stage result, but the prewarm has already been attempted.
+  for(const health of [async()=>'ERROR: Shioaji:fail(503)',async():Promise<string>=>{throw new Error('Shioaji:timeout')}]) {
+   const order:string[]=[]
+   const broken=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+    marketHealth:async()=>{order.push('health');return health()},
+    loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any),loadHeldSymbols:async()=>[],
+    prewarmBoardLotOrderbooks:async(symbols)=>{order.push('prewarm:'+symbols.join());return {status:'failed',lotType:'board_lot',requested:1,accepted:null,attempts:2,detail:'http_503'}}})
+   await assert.rejects(broken('market-health',{} as PremarketPayload,guard),/Shioaji/)
+   assert.deepEqual(order,['health','prewarm:9958'],'health wakes the proxy first; the prewarm still runs when it fails')
+  }
+ } finally {console.warn=originalWarn}
+})
+test('market-health runs before the prewarm and a partial admission is visible',async()=>{
+ const order:string[]=[]
+ const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+  marketHealth:async()=>{order.push('health');return 'Shioaji:ok'},
+  loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'},{symbol:'2543'}]} as any),loadHeldSymbols:async()=>[],
+  prewarmBoardLotOrderbooks:async()=>{order.push('prewarm');return {status:'partial',lotType:'board_lot',requested:2,accepted:1,attempts:1}},
+ })
+ const result=await work('market-health',{} as PremarketPayload,guard)
+ assert.deepEqual(order,['health','prewarm'])
+ assert.equal(result.receipt.stream_prewarm,'partial board_lot requested=2 accepted=1 attempts=1')
+})

@@ -205,6 +205,36 @@ def _load_weekly_ic_rows(all_tracked, run_date: str | None, lookback_days: int) 
     return rows
 
 
+def _load_serving_version_dates(requests, anchor: date) -> dict[str, list[str]]:
+    """Prediction dates of each serving version after the model's newest labelled row, through the anchor: the
+    rows the weekly IC read leaves out because their label is not known yet. One bounded date range per model
+    (`(name, version, lower_iso)`, lower = the day after the newest labelled prediction date, else the window
+    start) on idx_pred_date_model_stock; only the version tag of forecast_data is read, grouped by date."""
+    requests = list(requests)
+    if not requests:
+        return {}
+    sql = """
+        SELECT prediction_date, COUNT(*) AS n
+        FROM predictions
+        WHERE prediction_date >= ? AND prediction_date < ?
+          AND +model_name = ?
+          AND date(prediction_date) <= date(?)
+          AND CASE WHEN json_valid(forecast_data)
+                   THEN json_extract(forecast_data, '$.model_signal.artifact_version') END = ?
+        GROUP BY prediction_date
+    """
+    upper = (anchor + timedelta(days=1)).isoformat()
+    statements = [{"sql": sql, "params": [lower, upper, name, anchor.isoformat(), version]}
+                  for name, version, lower in requests]
+    database_id = getattr(LEARNING_D1_CLIENT, "database_id", None)
+    chunks = (read_raw_batch(statements, database_id=database_id) if database_id
+              else [LEARNING_D1_CLIENT.query(item["sql"], item["params"]) for item in statements])
+    if len(chunks) != len(statements):
+        raise RuntimeError("serving_version_dates_read_incomplete")
+    return {name: sorted({str(row.get("prediction_date") or "")[:10] for row in (chunk or []) if row.get("prediction_date")})
+            for (name, _version, _lower), chunk in zip(requests, chunks)}
+
+
 # Canonical rolling IC writer. D1 registry and exact champion pointers are the
 # only lifecycle authority; this endpoint never mutates serving identity outside D1.
 class ComputeWeeklyICRequest(BaseModel):
@@ -245,7 +275,8 @@ def _registry_binds_version(rows, artifact_id: str, checksum: str) -> bool:
 
 @router.post("/compute_weekly_ic")
 async def compute_weekly_ic(req: ComputeWeeklyICRequest):
-    from services.model_ic_tracker import compute_weekly_ic_from_rows, tracked_model_names
+    from services.model_ic_tracker import (
+        apply_serving_version_coverage, compute_weekly_ic_from_rows, serving_version_coverage, tracked_model_names)
 
     t0 = time.time()
     all_tracked = tracked_model_names()
@@ -321,6 +352,13 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
                 "checksum": checksum,
             }
 
+    # The pool holds exactly the published roster (load_d1_champion_pool required_models); a challenger slot
+    # serves only when the registry selected a candidate for it. Every other tracked name is not_serving.
+    serving_models = frozenset(
+        {str(name) for name, entry in (pool.get("models") or {}).items() if isinstance(entry, dict)}
+        | {name for name in expected_artifact_versions if name.endswith("::challenger")})
+    # A roster name outside tracked_model_names() was never read: report it rather than drop it.
+    untracked_serving = sorted(serving_models - set(all_tracked))
     per_model_ic = compute_weekly_ic_from_rows(
         rows,
         min_samples=req.min_samples,
@@ -329,7 +367,29 @@ async def compute_weekly_ic(req: ComputeWeeklyICRequest):
         expected_artifact_versions=expected_artifact_versions,
         expected_artifact_identities=expected_artifact_identities,
         row_identity_required=frozenset(row_identity_required),
+        serving_models=serving_models,
     )
+    for name in untracked_serving:
+        per_model_ic[name] = {"status": "not_tracked", "root_cause": "serving_model_not_tracked", "n_samples": 0}
+
+    # After a promotion the window's labelled rows are all the previous version until the new version's labels
+    # mature: read the serving version's unlabelled dates (only for a model with no labelled serving date) so a
+    # label gap is told apart from a version that never served. The Worker bounds both waits with this coverage.
+    stage_started = time.time()
+    anchor = date.fromisoformat(str(req.run_date)) if req.run_date else datetime.now(timezone.utc).date()
+    window_start = (anchor - timedelta(days=req.lookback_days)).isoformat()
+    coverage = {name: serving_version_coverage(rows, name, expected_artifact_versions[name])
+                for name in sorted(serving_models & set(all_tracked)) if expected_artifact_versions.get(name)}
+    tail_requests = [
+        (name, facts["version"], (date.fromisoformat(facts["latest_labelled_prediction_date"]) + timedelta(days=1)).isoformat()
+         if facts["latest_labelled_prediction_date"] else window_start)
+        for name, facts in coverage.items() if not facts["labelled_dates"]]
+    if tail_requests:
+        unlabelled = await _read_in_threadpool(lambda: _load_serving_version_dates(tail_requests, anchor))
+        for name, dates in unlabelled.items():
+            coverage[name]["unlabelled_dates"] = dates
+    apply_serving_version_coverage(per_model_ic, coverage)
+    stage_s["serving_coverage"] = round(time.time() - stage_started, 1)
     for name, info in per_model_ic.items():
         contract = info.get("evaluation_contract")
         if isinstance(contract, dict):

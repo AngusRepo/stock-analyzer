@@ -340,6 +340,27 @@ async function enqueueStrategyLearningMaterialization(c: any, runDate?: string):
   ].join('; ')
 }
 
+// Production authority gates only runs marked production-eligible, as on the queue finalizer.
+// A run with intent=0 resumes as historical_replay/evidence_only: no promotion, no live policy.
+export async function resumeStrategyLearningRepairRetry(
+  input: { runDate: string; retryAfterRepair: boolean; productionAuthorityIntent: boolean },
+  deps: {
+    resolveAuthority: () => Promise<{ allowed: boolean; reason: string }>
+    assertGridParity: () => Promise<unknown>
+    resume: () => Promise<boolean>
+  },
+): Promise<void> {
+  if (!input.retryAfterRepair) {
+    throw new Error(`strategy_learning_terminal_requires_explicit_repair_retry:${input.runDate}`)
+  }
+  if (input.productionAuthorityIntent) {
+    const authority = await deps.resolveAuthority()
+    if (!authority.allowed) throw new Error(`strategy_learning_repair_authority_denied:${authority.reason}`)
+  }
+  await deps.assertGridParity()
+  if (!(await deps.resume())) throw new Error(`strategy_learning_repair_resume_fence_lost:${input.runDate}`)
+}
+
 export function buildAdminWorkerDomainTaskMap(
   c: any, deps: TriggerDeps, schedulerContext: SchedulerCallbackContext = {},
 ): Record<string, TaskHandler> {
@@ -439,26 +460,44 @@ export function buildAdminWorkerDomainTaskMap(
 
       const repairRetry = runState.status === 'error'
       if (repairRetry) {
-        if (c.req.query('retry_after_repair') !== '1') {
-          throw new Error(`strategy_learning_terminal_requires_explicit_repair_retry:${runDate}`)
-        }
+        const repairedRun = runState
         const { listStrategySpecsForLearning, assertCanonicalStrategyDecisionGridParity }
           = await import('./strategyLearning')
-        const { resolveStrategyLearningCompletionAuthority } = await import('./strategyLearningCompletionAuthority')
-        const authority = await resolveStrategyLearningCompletionAuthority(c.env, {
-          businessDate:runDate,canonicalRunId:runState.canonical_run_id,
-          producerRunId:String(runState.producer_run_id ?? ''),
-          specs:(await listStrategySpecsForLearning(learningDb)).specs,
+        await resumeStrategyLearningRepairRetry({
+          runDate,
+          retryAfterRepair: c.req.query('retry_after_repair') === '1',
+          productionAuthorityIntent: repairedRun.production_authority_intent === 1,
+        }, {
+          resolveAuthority: async () => {
+            const { resolveStrategyLearningCompletionAuthority } = await import('./strategyLearningCompletionAuthority')
+            return resolveStrategyLearningCompletionAuthority(c.env, {
+              businessDate:runDate,canonicalRunId:repairedRun.canonical_run_id,
+              producerRunId:String(repairedRun.producer_run_id ?? ''),
+              specs:(await listStrategySpecsForLearning(learningDb)).specs,
+            })
+          },
+          assertGridParity: () => assertCanonicalStrategyDecisionGridParity(learningDb,{
+            date:runDate,canonicalProducerRunId:repairedRun.producer_run_id,
+          }),
+          resume: async () => {
+            const { inspectCanonicalStrategyUniverse, resumeRepairedStrategyLearningRun }
+              = await import('./strategyLearningRunState')
+            // Same coverage sources as initializeStrategyLearningRun, against the run's own producer.
+            if (!repairedRun.producer_run_id) throw new Error(`strategy_learning_repair_producer_missing:${runDate}`)
+            const universe = await inspectCanonicalStrategyUniverse(learningDb, runDate, repairedRun.producer_run_id)
+            if (universe.expected_candidates <= 0) {
+              throw new Error(`strategy_learning_reference_universe_missing:${runDate}`)
+            }
+            return resumeRepairedStrategyLearningRun(runStateDb,{
+              businessDate:runDate,canonicalRunId:repairedRun.canonical_run_id,
+              producerRunId:String(repairedRun.producer_run_id ?? ''),
+              expectedCoverage:{
+                expectedCandidates:universe.expected_candidates,
+                strategyCount:(await listStrategySpecsForLearning(learningDb)).specs.length,
+              },
+            })
+          },
         })
-        if (!authority.allowed) throw new Error(`strategy_learning_repair_authority_denied:${authority.reason}`)
-        await assertCanonicalStrategyDecisionGridParity(learningDb,{
-          date:runDate,canonicalProducerRunId:runState.producer_run_id,
-        })
-        const { resumeRepairedStrategyLearningRun } = await import('./strategyLearningRunState')
-        if (!(await resumeRepairedStrategyLearningRun(runStateDb,{
-          businessDate:runDate,canonicalRunId:runState.canonical_run_id,
-          producerRunId:String(runState.producer_run_id ?? ''),
-        }))) throw new Error(`strategy_learning_repair_resume_fence_lost:${runDate}`)
         runState = (await loadStrategyLearningRun(runStateDb,runDate))!
       }
 
@@ -1446,6 +1485,11 @@ export function buildAdminWorkerDomainTaskMap(
       const summary = kvSummary + ' | ' + v2Summary
       if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
       return summary
+    },
+    'paper-or-range-audit': async () => {
+      // Read-only; any finding throws so the scheduler alerts.
+      const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')
+      return runPaperOrRangeAudit(c.env)
     },
     'storage-integrity-audit': async () => {
       const { runArtifactIntegrityAudit } = await import('./artifactLifecycle')

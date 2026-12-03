@@ -641,6 +641,7 @@ def _save_oos_rank_artifact(
     feature_names: list[str],
     train_label_known_max: str | None = None,
     market_conditioner: dict | None = None,
+    research_arm: dict | None = None,
 ) -> dict | None:
     """Persist split-job OOS predictions for the final rank-stacking reducer.
 
@@ -650,7 +651,10 @@ def _save_oos_rank_artifact(
         return None
 
     group = derive_oos_artifact_group(req.models_filter)
-    path = build_oos_artifact_path(req.gcs_prefix or "universal", req.output_model_version, group)
+    # A research arm (app.research_arms) writes under its research prefix and alias only.
+    spec = (research_arm or {}).get("spec")
+    output_prefix = spec["output_prefix"] if spec else (req.gcs_prefix or "universal")
+    path = build_oos_artifact_path(output_prefix, req.output_model_version, group)
     model_names = list(oos_rank_predictions.keys())
     pred_matrix = np.vstack([
         np.clip(np.asarray(oos_rank_predictions[name], dtype=float).reshape(-1), 0.0, 1.0)
@@ -681,10 +685,10 @@ def _save_oos_rank_artifact(
             individual_artifacts.append(save_oof_prediction_artifact(
                 feature_semantic_version=payload_semantic(req.model_dump()),
                 bucket=bucket,
-                gcs_prefix=req.gcs_prefix or "universal",
+                gcs_prefix=output_prefix,
                 cohort_id=str(req.cohort_id or ""),
                 fold_id=str(req.fold_id or req.window_id or ""),
-                model_name=(market_conditioner or {}).get("alias") or model_name,
+                model_name=(market_conditioner or {}).get("alias") or (spec or {}).get("alias") or model_name,
                 artifact_version=str(req.output_model_version),
                 raw_scores=oos_rank_predictions[model_name],
                 targets=y_test,
@@ -699,6 +703,9 @@ def _save_oos_rank_artifact(
                     "method": "walk_forward_explicit_label_purged",
                     **({"train_label_known_max": train_label_known_max} if train_label_known_max else {}),
                     **({"market_conditioner": market_conditioner["receipt"]} if market_conditioner else {}),
+                    **({"research_arm": {"alias": spec["alias"], "item": spec.get("item"),
+                                         "compare_to": spec.get("compare_to"),
+                                         "data_transform": research_arm.get("receipt")}} if spec else {}),
                 },
             ))
     return {
@@ -1010,8 +1017,13 @@ def prep_universal_batch_with_variants(req: UniversalPrepRequest, *, deadline: f
     return {**result, "pit_variants": variants}
 
 
-def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: dict | None = None) -> dict:
-    """market_conditioner (W4(a) OOF challengers only): {alias, conditioner} from app.market_conditioner."""
+def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: dict | None = None,
+                             research_arm: dict | None = None) -> dict:
+    """market_conditioner (W4(a) OOF challengers only): {alias, conditioner} from app.market_conditioner.
+    research_arm (C28-11 research A/B only): app.research_arms.research_arm_spec of a one-model fold. Its
+    data transform runs on the loaded prep before the scope mask and the rank rebuild; every artifact is
+    written under the arm's research prefix and alias, never the prep prefix or a roster name. None (every
+    formal run) changes nothing."""
     import json
 
     t0 = time.time()
@@ -1083,6 +1095,28 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         raise ValueError("prep_batch_rank_alignment_incomplete")
     if len(target_returns_arr) != len(X):
         raise ValueError("global_cross_sectional_rank_requires_raw_target_returns")
+    output_prefix, research_receipt = gcs_prefix, None
+    if research_arm is not None:
+        from .research_arms import PAYLOAD_KEY, data_transform, oof_output_prefix
+        arm_payload = {PAYLOAD_KEY: research_arm}
+        output_prefix = oof_output_prefix(arm_payload, gcs_prefix)
+        if (None in (req.train_start, req.train_end, req.test_start, req.test_end)
+                or not req.output_model_version or getattr(req, "followup_webhook_url", None)
+                or list(req.models_filter or []) != [research_arm.get("base_model")]):
+            raise ValueError("research_arm_requires_one_model_walk_forward_fold")
+        transform = data_transform(arm_payload)
+        if transform is not None:
+            arrays, research_receipt = transform(
+                {"X": X, "target_returns": target_returns_arr, "dates": dates_arr, "symbols": symbols_arr,
+                 "markets": markets_arr, "label_known_dates": label_known_dates_arr},
+                ctx={"bucket": bucket, "prep_prefix": gcs_prefix, "spec": research_arm})
+            X, target_returns_arr, dates_arr = arrays["X"], arrays["target_returns"], arrays["dates"]
+            symbols_arr, markets_arr = arrays["symbols"], arrays["markets"]
+            label_known_dates_arr = arrays["label_known_dates"]
+            # The batch-local rank is never trained on (rebuilt below from target_returns); keep it aligned.
+            batch_local_y = np.zeros(len(X), dtype=float)
+            print(f"[TrainUniversal] research arm {research_arm.get('alias')}: {research_receipt.get('transform')} "
+                  f"rows {research_receipt.get('rows_in')} -> {research_receipt.get('rows_out')}")
     from .full_fit_scope import bounds, row_mask
     archive_row_count = len(X)
     scope_mask = row_mask(req.model_dump(), dates_arr, label_known_dates_arr)
@@ -1635,6 +1669,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 feature_names=feature_names,
                 train_label_known_max=validation_split_metadata.get("train_label_known_max"),
                 **({"market_conditioner": market_conditioner} if market_conditioner is not None else {}),
+                **({"research_arm": {"spec": research_arm, "receipt": research_receipt}}
+                   if research_arm is not None else {}),
             )
             if oos_artifact:
                 print(
@@ -1665,7 +1701,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                     }
                 )
             ic_json = json.dumps(ic_record, indent=2)
-            ic_base_prefix = req.gcs_prefix.rstrip("/") if req.gcs_prefix else "universal"
+            ic_base_prefix = (output_prefix if research_arm is not None
+                              else req.gcs_prefix.rstrip("/") if req.gcs_prefix else "universal")
             bucket.blob(f"{ic_base_prefix}/ic_tracking.json").upload_from_string(
                 ic_json,
                 content_type="application/json",
@@ -1709,7 +1746,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         if req.training_run_suffix
         else base_training_run_id
     )
-    manifest_path = f"{gcs_prefix}/manifests/{training_run_id}.json"
+    manifest_path = f"{output_prefix}/manifests/{training_run_id}.json"
     req_params = req.model_dump() if hasattr(req, "model_dump") else req.dict()
     date_min, date_max = _date_min_max_for_manifest(dates_arr)
     prep_lineage = collect_prep_lineage(
@@ -1812,7 +1849,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     # registry name, metadata model_name, artifact folder and attestation all carry the alias.
     release_alias = (market_conditioner or {}).get("alias") if market_conditioner and not walk_forward_mode else None
     for model_name, model_obj in trained_models.items():
-        registration_name = release_alias or model_name
+        registration_name = release_alias or (research_arm or {}).get("alias") or model_name
         try:
             model_selection_evidence = {
                 "feature_pool_path": req.feature_pool_path or "universal/feature_pool.json",
@@ -1882,7 +1919,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                     feature_medians=feature_medians,
                     extra_metadata=model_extra_meta or None,
                     artifact_root=(
-                        f"{gcs_prefix}/frozen_models"
+                        f"{output_prefix}/models" if research_arm is not None
+                        else f"{gcs_prefix}/frozen_models"
                         if walk_forward_mode
                         else "universal"
                     ),

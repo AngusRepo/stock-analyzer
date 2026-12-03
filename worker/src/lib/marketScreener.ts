@@ -48,6 +48,7 @@ import {
 } from './screenerStrategyConsumer'
 import { getAdaptiveParamsForRegime } from './adaptiveConfig'
 import { readMarketRegimeState } from './marketRegimeState'
+import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyConfig'
 import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
@@ -4069,7 +4070,19 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       monthlyRevenue.evidenceMode,
     )
     const currentRegime = canonicalRegimeState.family
-    runtimeStrategyRegime = currentRegime
+    // REGIME-STRATEGY: trading:config.regimePolicy owns the L1 veto hysteresis N and per-strategy supported
+    // regimes. N=1 and no supported-regime map (the defaults) keep today's family and the registry scope.
+    const regimePolicy = cfg.regimePolicy
+    const vetoConfirmSessions = l1VetoConfirmSessions(regimePolicy)
+    const l1Veto = vetoConfirmSessions <= 1
+      ? null
+      : await (await import('./l1RegimeVeto')).resolveL1VetoRegime(
+        databaseForDataDomain(env, 'market'), endDate, currentRegime, vetoConfirmSessions)
+    const vetoRegime = l1Veto ? l1Veto.regime : currentRegime
+    if (l1Veto) {
+      debugLog.push(`[Step 2c] L1 regime veto hysteresis N=${l1Veto.sessions} hmm=${currentRegime} veto=${vetoRegime} history=${l1Veto.history}`)
+    }
+    runtimeStrategyRegime = vetoRegime
     const { specs: registrySpecs, source, registryRowCount, activeCount } = await listStrategySpecsForLearning(databaseForDataDomain(env, 'learning'), { asOfDate: endDate })
     const strategyIds = registrySpecs
       .filter((spec: StrategySpec) => spec.status !== 'retired')
@@ -4094,7 +4107,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     ])
     const productionPolicyState = productionPolicyLoad.value
     const { resolveStrategyServingSpecs } = await import('./strategyProductionWeightReplay')
-    const specs = await resolveStrategyServingSpecs(registrySpecs, productionPolicyState, endDate)
+    const specs = applyRegimePolicyToSpecs(
+      await resolveStrategyServingSpecs(registrySpecs, productionPolicyState, endDate), regimePolicy)
     runtimeStrategySpecs = specs
     const strategyOofReturns = strategyOofLoad.returns
     const runtimeStrategyWeightResolution = resolveRuntimeStrategyWeights(strategyIds, productionPolicyState)
@@ -4106,7 +4120,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       strategySourceUniverse as any,
       specs,
       {
-        regime: currentRegime,
+        regime: vetoRegime,
         evidenceMode: monthlyRevenue.evidenceMode,
         strategyWeights: evaluationStrategyWeights,
       },
@@ -4154,7 +4168,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       options: {
         targetSize: screenerPolicy.sizing.candidatePoolSize,
         coarseMlQueueSize: coarseQueueSize,
-        regime: currentRegime,
+        regime: vetoRegime,
         evidenceMode: monthlyRevenue.evidenceMode,
         strategyWeights: evaluationStrategyWeights,
         productionStrategyWeights: runtimeStrategyRoutingWeights,
@@ -4196,6 +4210,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       strategy_registry_active_count: activeCount,
       strategy_serving_active_count: specs.filter(spec => spec.status === 'active').length,
       strategy_registry_runtime_count: specs.length,
+      // Only when trading:config.regimePolicy departs from the defaults, so default runs keep their telemetry shape.
+      ...(l1Veto || regimePolicy?.strategySupportedRegimes ? {
+        l1_regime_veto: {
+          hmm_family: currentRegime,
+          veto_regime: vetoRegime,
+          confirm_sessions: vetoConfirmSessions,
+          history: l1Veto?.history ?? 'not_read',
+          supported_regime_overrides: Object.keys(regimePolicy?.strategySupportedRegimes ?? {}).length,
+        },
+      } : {}),
       capacity: strategySelectionPlan.capacity,
       telemetry: strategySelectionPlan.telemetry,
       layer1_telemetry: layer1BreadthPlan.telemetry,

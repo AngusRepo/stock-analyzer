@@ -91,6 +91,7 @@ const OR15_REASONS: Record<string, string> = {
   swing_minutes_missing: '等待 09:00 至訊號收盤的一分鐘 K 棒補齊',
   swing_benchmark_timestamp_missing: '等待同一時刻的 0050 K 棒，尚不能比較相對強度',
   swing_waiting_or_touch: '這根 5 分 K 尚未觸及開盤 15 分鐘高點',
+  swing_opening_range_unverified: '開盤區間未驗證（即時分 K 漏開盤、備援資料未到）',
   swing_waiting_vwap: '5 分 K 收盤低於累積 VWAP，等待收復',
   swing_waiting_relative_strength: '個股漲幅低於同時刻 0050，等待相對強度通過',
   swing_fresh_execution_quote_missing: '等待訊號後的新報價，且須在 90 秒內',

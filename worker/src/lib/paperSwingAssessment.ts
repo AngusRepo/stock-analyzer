@@ -7,6 +7,7 @@ import { assessAtrOnce, applyAtrOnce, previousAtrTR } from './paperAtrOnce'
 import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
 import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
 import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
+import { openingRangeObservation, readOrRange, latchOrRange, type OrRangeLatch, type OrRangeChange } from './paperOrRangeState'
 import { paperExecutionNow, paperAccountId } from './paperExecutionScope'
 import { executionBookTimingAges } from './executionBookTiming'
 import { getPrevTradingDay } from './paperMarketData'
@@ -63,7 +64,27 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           .then(([bars,closes])=>({bars,closes}))
         const [minute,benchmark,previousSession]=await Promise.all([loadSwingMinuteBars(env,pending.symbol,today),
           swingBenchmark,getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,today)])
-        const orHigh=Math.max(...minute.bars.filter(b=>b.startMs>=Date.parse(today+'T09:00:00+08:00')
+        // ENTRY-BARS-1203: the first complete 09:00-09:14 range seen at/after 09:15 is latched; later
+        // rounds may only widen it (each change is a recorded revision). Decisions use the latch.
+        // Streaming bars that started after 09:00:00 missed the opening auction: the range then comes
+        // from research bars, or is not latched this round (never from the incomplete stream).
+        const observed=paperExecutionNow()>=Date.parse(today+'T09:15:00+08:00')
+          ? await openingRangeObservation(minute,today,()=>loadOr15ResearchSessionBars(env,pending.symbol,today))
+          : {skip:'before_0915'}
+        const computedRange='range' in observed ? {...observed.range,source:observed.source} : null
+        let orLatch:OrRangeLatch|null, orChange:OrRangeChange|'not_latched'='unchanged'
+        if('range' in observed) {
+          ({latch:orLatch,change:orChange}=await latchOrRange(db,account,today,pending.symbol,{orHigh:observed.range.high,
+            orLow:observed.range.low,source:observed.source,atMs:paperExecutionNow(),subscribedAt:observed.subscribedAt}))
+        } else orLatch=await readOrRange(db,account,today,pending.symbol)
+        if(!orLatch) orChange='not_latched'
+        // A stream that missed the open with no research fallback and no latch has no trustworthy
+        // range: defer before any signal evaluation or ATR/second-breakout latch can consume one.
+        if(!orLatch && 'skip' in observed && observed.skip.startsWith('stream_missed_open')) {
+          return {assessment:{action:'defer',reason:'swing_opening_range_unverified',policy:SWING_POLICY_VERSION,
+            orRangeSkip:observed.skip,orRangeChange:'not_latched',orRangeComputed:null},barSource:minute.source,barError:null}
+        }
+        const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=Date.parse(today+'T09:00:00+08:00')
           && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
@@ -81,7 +102,8 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
               ? currentOhlc.confirmationTime ?? '' : currentOhlc?.quoteTime ?? '')},
           limitUp:resolveTwEquityPriceBand(reference).limitUp ?? NaN,maxBuyPrice,
           boughtToday:false,alreadyHeld:false,planReady:dailyPlanOwner(env)&&Boolean((await readL4PortfolioPlan(env))?.execution_review),
-          candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points))}
+          candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
+          orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined}
         let assessment=assessSwingEntry(swingInput)
         let atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
         if(!atr || atr.status==='unknown' || atr.status==='weak_waiting') {
@@ -90,22 +112,23 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           if(candidate.reason==='swing_atr_warmup_missing') {
             try {
             // Immutable previous-session bars are cached by date, never re-fetched each minute.
-            const key=`paper:atr5-prior:v2:${previousSession}:${pending.symbol}`
+            // v3: start-labelled bars (v2 held research end labels).
+            const key=`paper:atr5-prior:v3:${previousSession}:${pending.symbol}`
             let history:Awaited<ReturnType<typeof loadOr15ResearchSessionBars>>
             const cached=await env.KV.get(key).catch(()=>null)
             if(cached) history=JSON.parse(cached)
             else {
               history=await loadOr15ResearchSessionBars(env,pending.symbol,previousSession)
             }
-            if(previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,1,1)==null)
+            if(previousAtrTR(history,previousSession,1,1)==null)
               history=await loadAtrTickWarmupBars(env,pending.symbol,previousSession)
-            if(previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,1,1)!=null)
+            if(previousAtrTR(history,previousSession,1,1)!=null)
               await env.KV.put(key,JSON.stringify(history),{expirationTtl:86400}).catch(()=>{
                 console.warn('[ATR] prior-minute cache unavailable; using verified broker bars')
               })
             const prior=await loadMarketPriceHistoryBySymbols(env,[pending.symbol],{beforeDate:today,rowsPerSymbol:1,requireQuerySuccess:true})
             const rawClose=Number(prior.find(r=>r.date===previousSession)?.close)
-            const tr=previousAtrTR(history.map(b=>({...b,startMs:b.startMs-60000})),previousSession,rawClose,reference)
+            const tr=previousAtrTR(history,previousSession,rawClose,reference)
             candidate=evaluate(tr)
             } catch(error) {
               barError='atr_warmup:'+String(error)
@@ -126,6 +149,11 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence,{nowMs:swingInput.nowMs,price,observedAtMs:swingInput.quote.observedAtMs,planReady:swingInput.planReady,candidateAllowed:swingInput.candidateAllowed})
             ?? {...assessment,action:'defer',reason:'swing_recovery_not_observed_live'}
         }
+        // Latch evidence travels with the decision into paper_execution_events.
+        assessment={...assessment,orRangeChange:orChange,orRangeComputed:computedRange,
+          ...('skip' in observed?{orRangeSkip:observed.skip}:{}),
+          ...(orLatch?{orRangeSource:orLatch.source,orRangeLatchedMs:orLatch.latchedMs,
+            orRangeRevisions:orLatch.revisions.length,orRangeSubscribedAt:orLatch.subscribedAt}:{})}
         // This sidecar receives placeholders for position state; the allocator/intent gate owns that check.
         if (assessment.conditions) assessment.conditions.position = null
         return {assessment,barSource:minute.source,barError}

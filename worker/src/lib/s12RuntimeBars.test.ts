@@ -1,6 +1,8 @@
 import {
   filterS12KbarsToTradeDate,
+  s12ResearchArtifactBars,
   loadOr15ResearchSessionBars,
+  loadSwingMinuteBars,
   mergeS12CurrentSessionBars,
   normalizeS12KbarSessionTimeSkew,
   s12ResearchTerminalDataSourceReason,
@@ -75,10 +77,16 @@ void (async () => {
         { ts: '2026-10-01T09:02:00+08:00', open: 26.1, high: 26.3, low: 26, close: 26.2, volume: 150 },
       ] })
     }
+    // A cache row written before start labels (untagged, same minute) must be ignored, not served a minute late.
+    cache.set('paper:or15-research-session:2026-10-01:1101', JSON.stringify({
+      minute: Math.floor(pinnedNow / 60_000), bars: [{ ...bar('2026-10-01T01:01:00.000Z') }],
+    }))
     const first = await loadOr15ResearchSessionBars(env, '1101', '2026-10-01')
     const cached = await loadOr15ResearchSessionBars(env, '1101', '2026-10-01')
-    assert(first.length === 2 && first[0].startMs === Date.parse('2026-10-01T09:01:00+08:00'),
-      'current-session research bars must retain their Taiwan minute labels')
+    assert(requests === 1, 'a legacy untagged cache row must force a fresh research read')
+    assert(first.length === 2 && first[0].startMs === Date.parse('2026-10-01T09:00:00+08:00')
+      && first[1].startMs === Date.parse('2026-10-01T09:01:00+08:00'),
+      'research end labels (09:01 = 09:00-09:01) must become Worker start labels exactly once')
     assert(cached.length === 2 && requests === 1,
       'same-minute Paper checks must reuse the quota-aware research cache')
     // The next minute refetches and overwrites the same key: one cache row per session and symbol.
@@ -87,6 +95,30 @@ void (async () => {
     assert(nextMinute.length === 2 && requests === 2, 'a new minute must read the research source again')
     assert(JSON.stringify([...cache.keys()]) === JSON.stringify(['paper:or15-research-session:2026-10-01:1101']),
       'the minute lives in the cached value, not in the key')
+
+    // The 13:30 closing-auction bar (SDK end label 13:30) is the session's last start-labelled minute, 13:29.
+    Date.now = () => Date.parse('2026-10-01T14:10:00+08:00')
+    globalThis.fetch = async () => Response.json({ data: [
+      { ts: '2026-10-01T13:25:00+08:00', open: 26.4, high: 26.5, low: 26.4, close: 26.5, volume: 30 },
+      { ts: '2026-10-01T13:30:00+08:00', open: 26.6, high: 26.6, low: 26.6, close: 26.6, volume: 900 },
+      { ts: '2026-10-01T13:31:00+08:00', open: 26.6, high: 26.6, low: 26.6, close: 26.6, volume: 1 },
+    ] })
+    const closeDay = await loadOr15ResearchSessionBars(env, '2330', '2026-10-01')
+    assert(JSON.stringify(closeDay.map((row) => twText(row.startMs))) === JSON.stringify(['2026-10-01 13:24', '2026-10-01 13:29']),
+      'the closing auction must survive as 13:29 and nothing after 13:30 may enter the session')
+    assert(closeDay[closeDay.length - 1].close === 26.6, 'the last session close must be the 13:30 auction price')
+
+    // Swing falls back to research when the streaming source is absent: the bars are already start-labelled,
+    // so the swing reader must not shift them a second time.
+    Date.now = () => Date.parse('2026-10-02T09:03:10+08:00')
+    globalThis.fetch = async () => Response.json({ data: [
+      { ts: '2026-10-02T09:01:00+08:00', open: 26, high: 26.2, low: 25.9, close: 26.1, volume: 120 },
+      { ts: '2026-10-02T09:02:00+08:00', open: 26.1, high: 26.3, low: 26, close: 26.2, volume: 150 },
+    ] })
+    const swing = await loadSwingMinuteBars(env, '1101', '2026-10-02')
+    assert(swing.source === 'research_start_label'
+      && JSON.stringify(swing.bars.map((row) => twText(row.startMs))) === JSON.stringify(['2026-10-02 09:00', '2026-10-02 09:01']),
+      'swing research bars must be converted exactly once (09:01 end label = 09:00 start)')
   } finally {
     globalThis.fetch = originalFetch
     Date.now = originalNow
@@ -112,6 +144,16 @@ void (async () => {
   assert(source.includes('env.S12_RESEARCH_KBARS_URL'), 'historical S12 bars must use the isolated research service')
   assert(source.includes("provider: 'shioaji_research_service'"), 'research artifact must identify its canonical owner')
   assert(source.includes('writeEvidenceArtifact(env'), 'research bars must be cached as checksum-verified R2 evidence')
+  assert(source.includes("const S12_RESEARCH_ARTIFACT_SCHEMA = 's12-research-minute-bars-v3'") && source.includes('AND schema_version = ?'),
+    'end-labelled v2 research artifacts must never be read back as start-labelled bars')
+  assert(source.includes("String(kbars.diagnostics.kbars_provider ?? '').startsWith('shioaji_streaming_tick_accumulator')"),
+    'research bars (today after 15:30) must never be appended to intraday_minute_bars as streaming minutes')
+  const routes = readFileSync(new URL('../routes/adminControlRoutes.ts', import.meta.url), 'utf8')
+  assert(routes.includes("['s12_research_minute_bars', new Set(['s12-research-minute-bars-v2', 's12-research-minute-bars-v3'])]")
+    && routes.includes("AND schema_version IN ('s12-research-minute-bars-v2','s12-research-minute-bars-v3')"),
+    'the Worker write/read routes the controller node-runner uses must accept the v3 research artifact')
+  assert((source.match(/\.map\(s12KbarRowToBar\)/g) ?? []).length === 1,
+    'only the start-labelled proxy may parse rows without the research end-to-start conversion')
   assert(source.includes("business_date <= date(?, '+7 days')"), 'historical reconstruction must search only overlapping seven-day research artifacts')
   assert(source.includes('ORDER BY business_date ASC'), 'historical reconstruction must choose the nearest later artifact')
   assert(source.includes('document.business_date !== manifest.business_date'), 'cache validation must bind payload lineage to the selected manifest')
@@ -212,4 +254,21 @@ void (async () => {
   assert(filtered.outsideTradeDateCount === 2, 'S12 diagnostics should expose kbars filtered out by trade date')
   assert(filtered.outsideSessionCount === 2, 'S12 diagnostics should expose target-date after-hours kbars')
   assert(filtered.bars.every((item) => twText(item.startMs).startsWith('2026-07-01')), 'filtered S12 kbars should all be target TW date')
+}
+
+{
+  const rows = [
+    { ts: '2026-10-01T09:01:00+08:00', open: 26, high: 26, low: 26, close: 26, volume: 1 },
+    { ts: '2026-10-01T13:30:00+08:00', open: 26.6, high: 26.6, low: 26.6, close: 26.6, volume: 900 },
+    { ts: '2026-10-02T09:01:00+08:00', open: 27, high: 27, low: 27, close: 27, volume: 1 },
+  ]
+  const bars = s12ResearchArtifactBars(rows, '2330', '2026-10-01')
+  assert(JSON.stringify(bars.map((row) => twText(row.startMs))) === JSON.stringify(['2026-10-01 09:00', '2026-10-01 13:29']),
+    'the R2 research artifact must hold start labels, keep the 13:30 auction as 13:29 and stop at the trade date')
+  let refused = ''
+  try {
+    s12ResearchArtifactBars([rows[0], { ...rows[1], ts: '2026-10-01T21:30:00+08:00' }], '2330', '2026-10-01')
+  } catch (error) { refused = String(error) }
+  assert(refused.includes('s12_research_legacy_close_label:2330:2026-10-01'),
+    'a pre-fix research reply (auction at 21:30+08:00) must never be cached as a v3 artifact')
 }

@@ -430,3 +430,190 @@ def test_a_legacy_table_keeps_its_ml_edge_evidence_fields():
     assert evidence["schema_version"] == "score-v2-ml-edge-r33-ehat-range-position-v1"
     assert evidence["source"] == "ensemble_v2.ehat_range_position" and evidence["ehat_range_position"] == 0.5
     assert "edge_position" not in evidence and "edge_position_semantic" not in evidence
+
+
+# NEW-1030-16-FU (Wei 12/2 Q1-B, skill gate and net cost): the cohort's P(excess > c | score) sidecar table.
+GATE_COST = 0.00585          # the BUY rule / OOF gate / L4 round trip (full fees)
+NET_COST = 0.0037125         # calibration_round_trip_cost: 2 * 0.001425 * 0.25 + 0.003
+
+
+def _prob_serving_table():
+    from services.r33_crossfit_serving import HINGE_ESTIMATOR, _build_hinge_payload
+    return _build_hinge_payload(curve=dict(kind="hinge", intercept=-0.001, slope=0.02, knot=0.2, knot_quantile=0.85,
+                                           score_cap=1.5),
+                                variant="mean_z", horizon_sessions=5, model_order=list(MODELS), diagnostics={},
+                                score_quantiles=[-1.5 + 0.15 * i for i in range(21)],
+                                inputs={"estimator": HINGE_ESTIMATOR, "source_calibration_checksum": SOURCE,
+                                        "min_block_weight": 1.0, "round_trip_cost": NET_COST})
+
+
+def _pool_table(days=30, names=40, seed=7, signal=0.01):
+    rng = np.random.default_rng(seed)
+    score, excess, weight, day_rows, index = [], [], [], {}, {}
+    for d in range(days):
+        day = f"2026-{9 + d // 28:02d}-{d % 28 + 1:02d}"
+        s = rng.normal(size=names)
+        e = signal * s + rng.normal(scale=0.02, size=names)
+        rows = np.arange(len(score), len(score) + names)
+        score.extend(s)
+        excess.extend(e - e.mean())
+        weight.extend([1 / names] * names)
+        day_rows[day], index[day] = rows, d
+    return dict(models=MODELS, score=np.array(score), excess=np.array(excess), weight=np.array(weight),
+                day_rows=day_rows, calendar_index=index, horizon=5)
+
+
+def _fit(signal=0.01, serving=None):
+    from services.r33_probability_table import fit_probability_table
+    return fit_probability_table(table=_pool_table(signal=signal), serving_table=serving or _prob_serving_table(),
+                                 round_trip_cost=NET_COST)
+
+
+def test_net_cost_owner_is_the_calibration_round_trip(monkeypatch):
+    from services import r33_monthly_lifecycle as lifecycle
+    from services import r33_probability_table as prob
+
+    class Contract:
+        degraded, source = False, "test"
+
+    class Loaded:
+        config = {"fees": {"commission": 0.001425, "tax": 0.003}}
+        contract = Contract
+    monkeypatch.setattr("services.trading_config_loader.load_merged_trading_config_with_contract", lambda: Loaded())
+    assert prob.current_round_trip_cost() == lifecycle.calibration_round_trip_cost()["round_trip_cost"]
+    assert prob.current_round_trip_cost() == pytest.approx(NET_COST)
+    assert prob.cost_owner() == lifecycle.CALIBRATION_COST_OWNER
+
+
+def test_probability_table_is_a_monotone_day_weighted_isotonic_of_excess_above_cost():
+    from services.r33_probability_table import fit_probability_table, out_of_sample_skill, validate_probability_table
+    table, serving = _pool_table(), _prob_serving_table()
+    payload = fit_probability_table(table=table, serving_table=serving, round_trip_cost=NET_COST)
+    probs = [b["probability"] for b in payload["blocks"]]
+    assert all(0 <= p <= 1 for p in probs) and probs == sorted(probs) and probs[-1] > probs[0]
+    assert all(b["weight"] >= 1.0 - 1e-9 for b in payload["blocks"])   # the serving table's min block weight
+    rows = np.concatenate(list(table["day_rows"].values()))
+    hit = (table["excess"][rows] > NET_COST).astype(float)
+    assert payload["diagnostics"]["base_rate"] == pytest.approx(np.average(hit, weights=table["weight"][rows]))
+    assert payload["diagnostics"]["purged_leave_one_day_out"]["days"] == 30 and out_of_sample_skill(payload) > 0
+    assert payload["serving_table_checksum"] == serving["payload_checksum"] and payload["round_trip_cost"] == NET_COST
+    assert serving == _prob_serving_table()   # the serving table is untouched
+    with pytest.raises(ValueError):
+        validate_probability_table({**payload, "round_trip_cost": 0.004})
+    with pytest.raises(ValueError):
+        validate_probability_table({**payload, "cost_owner": "trading:config.fees(buy_cost+sell_cost)"})
+    with pytest.raises(ValueError):
+        fit_probability_table(table=table, serving_table=serving, round_trip_cost=0.0)
+
+
+def _served():
+    from services.r33_ensemble import serving_view
+    symbols, raws = _book()
+    predictions = {s: _prediction(raws[s]) for s in symbols}
+    ensemble = _ensemble(calibration=_prob_serving_table())
+    rank_pool.build_rank_pool(signal_date=DAY, pool=_pool(symbols), predictions=predictions, holdings=[],
+                              ensemble=ensemble, l3_identity=_identity(ensemble))
+    views = {s: serving_view(predictions[s], ensemble, cost=GATE_COST) for s in symbols}
+    unscored = {k: v for k, v in predictions[symbols[0]].items() if k != rank_pool.EVIDENCE_KEY}
+    views["9999"] = serving_view(unscored, ensemble, cost=GATE_COST)
+    return ensemble, views
+
+
+def _written(monkeypatch, views, **kwargs):
+    from services import recommendation_service
+    from services._predictions_schema import INSERT_PREDICTIONS_SQL
+    captured = []
+    monkeypatch.setattr(recommendation_service, "_predictions_batch_execute", captured.extend)
+    ids = {s: i + 1 for i, s in enumerate(views)}
+    recommendation_service.write_predictions_to_d1(
+        {s: {"signal": "HOLD", "confidence": 0.0, "entry_price": 100.0, "feature_version": "v2", "ensemble_v2": v}
+         for s, v in views.items()}, ids, run_date=DAY, **kwargs)
+    symbol_of = {i: s for s, i in ids.items()}
+    # INSERT_PREDICTIONS_SQL params: stock_id, run_date, horizon, direction_accuracy, forecast_data, ...
+    return {symbol_of[p[0]]: (p[3], p[4], p[9]) for sql, p in captured if sql == INSERT_PREDICTIONS_SQL}
+
+
+def _reader(data, reads=None):
+    def read(path):
+        if reads is not None:
+            reads.append(path)
+        if isinstance(data, Exception):
+            raise data
+        return data
+    return read
+
+
+def test_ensemble_direction_accuracy_is_the_bound_probability_or_null(monkeypatch):
+    from services.r33_isotonic_calibration import predict
+    from services.r33_probability_table import load_for_ensemble, table_bytes
+    ensemble, views = _served()
+    before = copy.deepcopy(views)
+    without = _written(monkeypatch, views)
+    loaded = load_for_ensemble(ensemble, read_bytes=_reader(table_bytes(_fit())), current_cost=lambda: NET_COST)
+    assert loaded is not None
+    written = _written(monkeypatch, views, probability_table=loaded)
+    assert views == before            # ensemble_v2 (BUY at the full round trip, ML score, L4 fields) unchanged
+    assert {v["signal_policy"]["round_trip_cost"] for v in views.values()} == {GATE_COST}
+    # forecast_data (ensemble_v2, BUY signal) and trade_signal byte-identical with and without the table
+    assert {s: w[1:] for s, w in written.items()} == {s: w[1:] for s, w in without.items()}
+    blocks = [dict(b, mean_excess=b["probability"]) for b in loaded["blocks"]]
+    for s, v in views.items():
+        if s == "9999":
+            assert v["signal"] == "NO_SIGNAL" and written[s][0] is None
+        else:
+            assert written[s][0] == round(float(predict(blocks, [v["r33"]["score"]])[0]), 6)
+    assert len({written[s][0] for s in views if s != "9999"}) > 1
+    assert all(w[0] is None for w in without.values())          # no table: NULL, never 0
+
+
+def test_cost_owner_mismatch_and_no_skill_store_null(monkeypatch, caplog):
+    from services.r33_probability_table import load_for_ensemble, out_of_sample_skill, probability_for_view, table_bytes
+    ensemble, views = _served()
+    good = table_bytes(_fit())
+    # the owner's current value differs from the fit's (e.g. the discount changed) -> NULL, reason logged
+    assert load_for_ensemble(ensemble, read_bytes=_reader(good), current_cost=lambda: GATE_COST) is None
+    assert "cost_mismatch" in caplog.text
+    # no out-of-sample skill (pure noise) -> NULL, reason logged
+    noise = _fit(signal=0.0)
+    assert out_of_sample_skill(noise) <= 0
+    assert load_for_ensemble(ensemble, read_bytes=_reader(table_bytes(noise)), current_cost=lambda: NET_COST) is None
+    assert "no_out_of_sample_skill" in caplog.text
+    # the writer gates skill on its own too
+    assert all(probability_for_view(noise, v) is None for v in views.values())
+    assert all(w[0] is None for w in _written(monkeypatch, views, probability_table=noise).values())
+
+    def broken():
+        raise RuntimeError("r33_gate_cost_contract_degraded:kv")
+    # a cost owner that cannot be read -> NULL, not a failure
+    assert load_for_ensemble(ensemble, read_bytes=_reader(good), current_cost=broken) is None
+
+
+def test_probability_table_loader_never_fails_the_write():
+    from services.r33_probability_table import load_for_ensemble, table_bytes, table_path
+    ensemble = _ensemble(calibration=_prob_serving_table())
+    payload = _fit()
+    path = "r33/monthly_candidates/c1/probability_above_cost_table.json"
+    assert table_path(ensemble) == path
+    reads = []
+
+    def cost():
+        return NET_COST
+    assert load_for_ensemble(ensemble, read_bytes=_reader(table_bytes(payload), reads), current_cost=cost) == payload
+    assert load_for_ensemble(ensemble, read_bytes=_reader(None, reads), current_cost=cost) is None   # a November cohort
+    assert load_for_ensemble(ensemble, read_bytes=_reader(RuntimeError("gcs down"), reads), current_cost=cost) is None
+    assert load_for_ensemble(ensemble, read_bytes=_reader(b"{not json", reads), current_cost=cost) is None
+    tampered = table_bytes({**payload, "blocks": payload["blocks"][::-1]})
+    assert load_for_ensemble(ensemble, read_bytes=_reader(tampered, reads), current_cost=cost) is None
+    other = _ensemble(calibration=_hinge_calibration())                            # another serving table
+    assert load_for_ensemble(other, read_bytes=_reader(table_bytes(payload)), current_cost=cost) is None
+    assert load_for_ensemble({"kind": "active8"}, read_bytes=_reader(table_bytes(payload)), current_cost=cost) is None
+    assert set(reads) == {path}
+
+
+def test_pipeline_loader_without_gcs_is_none(monkeypatch):
+    from graphs import daily_pipeline_v2 as graph
+    ensemble = _ensemble(calibration=_prob_serving_table())
+    monkeypatch.delenv("GCS_BUCKET_NAME", raising=False)
+    state = {"pipeline_modal_serving_context": {"serving_manifest": {"active8_ensemble": ensemble}}}
+    assert graph._load_r33_probability_table(state) is None
+    assert graph._load_r33_probability_table({}) is None

@@ -8,7 +8,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { swingExecutionAuthorization } from './paperSwingExecution'
-import { batchGetIntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks,batchGetIntradayOHLC } from './paperIntradayData'
 import { shioajiBookObservation } from './paperExecutionBook'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
@@ -89,12 +89,16 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(!held && (after.length>=Math.min(cfg.position.maxPositions,plan.constraints.max_positions??Infinity) || entryCount>=riskCfg.order.maxDailyBuyOrders))continue
     const sector=sectors.get(replacement)??'UNKNOWN'
     if(!held && after.filter(p=>(sectors.get(p.symbol)??'UNKNOWN')===sector).length>=riskCfg.position.maxPerSector)continue
-    const books=await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot'})
+    // ROTGATE-ODDLOT-QUOTE-1129: the signal quote is the broker odd-lot book. Without requireBrokerQuote this read was
+    // the lot-less /snapshots quote, labelled a board lot, so a sub-1,000-share leg never met an odd-lot book
+    // (execution_book_unavailable) and could earn credit only through a real fill.
+    const books=await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})
     let book=books.get(replacement)
     if(!book || book.ask==null || book.last<=0)continue
     const assessment=(await assessor(candidate,book.last,book)).assessment,auth=swingExecutionAuthorization(assessment)
     if(!auth || paperExecutionNow()>=(continuation?.continuationUntilMs??auth.submitUntilMs) || book.ask>auth.maxBuyPrice)continue
-    book=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
+    // Execution reads use the entry path's execution-only book: the lot's own stream book, no monitoring fallback.
+    book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'odd_lot'})).get(replacement)
     if(!book || book.ask==null || book.ask>auth.maxBuyPrice)continue
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
@@ -107,7 +111,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(continuation)quantity=Math.min(quantity,continuation.remainingShares)
     if(quantity<1)continue
     if(quantity>=1000) {
-      book=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'board_lot'})).get(replacement)
+      book=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:'board_lot'})).get(replacement)
       quantity=Math.floor(quantity/1000)*1000
     }
     const lotType=quantity>=1000?'board_lot' as const:'odd_lot' as const
@@ -128,7 +132,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     quantity=Math.min(quantity,validation.adjustedOrder?.shares??quantity)
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
     if(quantity<1)continue
-    const fresh=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType})).get(replacement)
+    const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType})).get(replacement)
     if(!fresh)continue
     const current=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:Number((env as any).EXECUTION_BOOK_MAX_AGE_MS??1500),observations:[shioajiBookObservation(fresh)]})

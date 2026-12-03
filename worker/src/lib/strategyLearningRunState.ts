@@ -271,15 +271,30 @@ export async function loadStrategyLearningRun(
   `).bind(businessDate).first<StrategyLearningRunRow>()
 }
 
-/** Operator-only continuation after source/parity verification. Never reset progress. */
+/**
+ * Operator-only continuation after source/parity verification. Never reset progress.
+ * A repair that changes the runtime registry (for example un-retiring a spec) passes the
+ * repaired coverage expectation: queue redelivery never rewrites an errored run's counts.
+ */
 export async function resumeRepairedStrategyLearningRun(
   db: D1Database,
-  input: { businessDate: string; canonicalRunId: string; producerRunId: string },
+  input: {
+    businessDate: string
+    canonicalRunId: string
+    producerRunId: string
+    expectedCoverage?: { expectedCandidates: number; strategyCount: number }
+  },
 ): Promise<boolean> {
   const receipt = `explicit_repair_resume:${crypto.randomUUID()}`
+  const coverage = input.expectedCoverage
+  if (coverage && !(coverage.expectedCandidates > 0 && coverage.strategyCount > 0)) {
+    throw new Error(`strategy_learning_repair_coverage_invalid:${input.businessDate}`)
+  }
   await db.batch([
     db.prepare(`UPDATE strategy_learning_runs SET status='queued',last_error=NULL,
-      policy_closure_reason=?,updated_at=CURRENT_TIMESTAMP
+      policy_closure_reason=?,updated_at=CURRENT_TIMESTAMP,
+      expected_candidates=COALESCE(?,expected_candidates),strategy_count=COALESCE(?,strategy_count),
+      expected_decision_rows=COALESCE(?,expected_decision_rows)
       WHERE business_date=? AND canonical_run_id=? AND producer_run_id=?
         AND status='error' AND lease_owner IS NULL AND lease_expires_at IS NULL
         AND EXISTS (SELECT 1 FROM pipeline_stage_runs p
@@ -290,7 +305,13 @@ export async function resumeRepairedStrategyLearningRun(
           WHERE p.business_date=strategy_learning_runs.business_date
             AND p.stage='pipeline_execution' AND p.canonical_run_id=strategy_learning_runs.canonical_run_id
             AND p.status='success')
-    `).bind(receipt,input.businessDate,input.canonicalRunId,input.producerRunId),
+    `).bind(
+      receipt,
+      coverage ? Math.floor(coverage.expectedCandidates) : null,
+      coverage ? Math.floor(coverage.strategyCount) : null,
+      coverage ? Math.floor(coverage.expectedCandidates) * Math.floor(coverage.strategyCount) : null,
+      input.businessDate,input.canonicalRunId,input.producerRunId,
+    ),
     db.prepare(`UPDATE pipeline_stage_runs SET status='waiting',completed_at=NULL,last_error=NULL,
       updated_at=CURRENT_TIMESTAMP
       WHERE business_date=? AND stage='post_verify_chain' AND canonical_run_id=?

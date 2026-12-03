@@ -14,6 +14,7 @@ import { paperExecutionNow, paperExecutionDate, privateL4ResearchAllowed } from 
  */
 
 import { readCurrentLegacyRegimeLabel } from './marketRegimeState'
+import { validateRegimePolicy, type RegimePolicyConfig } from './regimePolicyConfig'
 
 // ─── Type ────────────────────────────────────────────────────────────────────
 
@@ -134,6 +135,8 @@ export interface AlphaFrameworkConfig {
 
 export interface TradingConfig {
   l4R2Learning?: import('./l4R2LearningConfig').L4R2LearningConfig
+  /** Regime-conditional knobs (regimePolicyConfig.ts). Optional: absent = program defaults (pre-move values). */
+  regimePolicy?: RegimePolicyConfig
   l4Distribution?: { policy_schema?: typeof import('./l4PolicySchema').L4_POLICY_V2; scope: 'paper' | 'private_research'; artifact: Record<string, unknown>; constraints: Record<string, unknown>; opb?: Record<string, unknown>; operating_mode?: import('./paperStrategyMode').SingleBMode; strategy_role?: 'B';sealedExecution?:Record<string,unknown>;sealedExecutionCalibration?:Record<string,unknown> }
 
   fees: {
@@ -1065,6 +1068,7 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
   return {
     ...(partial.l4Distribution ? { l4Distribution: partial.l4Distribution } : {}),
     ...(partial.l4R2Learning ? { l4R2Learning: partial.l4R2Learning } : {}),
+    ...(partial.regimePolicy !== undefined ? { regimePolicy: partial.regimePolicy } : {}),
     fees: { ...d.fees, ...partial.fees },
     circuit: { ...d.circuit, ...partial.circuit },
     exit: { ...d.exit, ...partial.exit },
@@ -1702,6 +1706,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
   errors.push(...validateR2Learning(config.l4R2Learning))
+  errors.push(...validateRegimePolicy(config.regimePolicy))
   const isFiniteNumber = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value)
   if(config.circuit.lossGuard) {

@@ -2,7 +2,7 @@
 
 {LightGBM, ExtraTrees, TabM} x arms declared in data/feature_registry/market_conditioner_contract_v1.json
 (mkt9 = FEATURES131 + the sealed-capture market columns, mkt0 = FEATURES131 without its two market
-columns, mkt16 = mkt9 + seven columns derived from the capture's breadth, close and foreign files). They ride app.oof_challengers: aliased fold OOF in GCS, no manifest model_set entry, no
+columns, mkt16 = mkt9 + seven columns derived from the capture's breadth, close and foreign files, mkt18 = mkt16 + the two HY credit proxy columns). They ride app.oof_challengers: aliased fold OOF in GCS, no manifest model_set entry, no
 full-fit, no bundle. FEATURES131, the PIT contract, prep and the release roster are unchanged; the
 block joins by date after the trainer's 131-column check.
 """
@@ -27,7 +27,10 @@ TABM_FUNCTION = "train_tabm_market_challenger"
 BLOCK_FUNCTION = "build_market_conditioner_block"
 # Budget of a challenger run without a gate; the orchestrator always passes one (TAIL_CAP_S bounds it).
 CHALLENGER_BUDGET_S = 10800
-ARMS = ("mkt9", "mkt0", "mkt16")
+ARMS = ("mkt9", "mkt0", "mkt16", "mkt18")
+# Fold OOF evidence only (X-DEC-HY): not in alpha_model_roster, never full-fit or served; the controller skips
+# these slots in roster selection (r33_roster_selection.R33_OOF_ONLY_CHALLENGER_ARMS).
+OOF_ONLY_ARMS = ("mkt18",)
 FAMILIES = (("lgbm", "LightGBM", TREE_FUNCTION), ("et", "ExtraTrees", TREE_FUNCTION), ("tabm", "TabM", TABM_FUNCTION))
 
 
@@ -305,7 +308,33 @@ def build_extra_block(bucket, prep_manifest: dict) -> dict:
                               "foreign_net_sha256": institutional["checksums"]["foreign_net"]})
 
 
-BLOCK_BUILDERS = {"history": build_history_block, "capture_extra": build_extra_block}
+def build_us_credit_block(bucket, prep_manifest: dict) -> dict:
+    """The HY credit proxy sidecar (training_us_credit_capture) on the official session days of the
+    capture's breadth receipt (the history block's days), bound to the price manifest the prep binds."""
+    from services.training_us_credit_capture import read_us_credit_history
+    price, global_capture = prep_manifest.get("price_capture") or {}, prep_manifest.get("global_capture") or {}
+    root = str(price.get("capture_manifest_path") or "").rsplit("/", 1)[0]
+    manifest_raw = bucket.blob(price["capture_manifest_path"]).download_as_bytes()
+    if hashlib.sha256(manifest_raw).hexdigest() != price.get("capture_manifest_sha256"):
+        raise ValueError("market_conditioner_price_manifest_mismatch")
+    breadth_raw = bucket.blob(root + "/training_breadth.json").download_as_bytes()
+    if hashlib.sha256(breadth_raw).hexdigest() != global_capture.get("breadth_manifest_sha256"):
+        raise ValueError("market_conditioner_breadth_manifest_mismatch")
+    breadth = json.loads(breadth_raw)
+    if breadth.get("capture_id") != price.get("capture_id"):
+        raise ValueError("market_conditioner_breadth_identity_mismatch")
+    days = sorted({item["date"] for item in breadth.get("sources", [])})
+    per_day, proof = read_us_credit_history(bucket, root=root, capture_id=price.get("capture_id"), days=days)
+    declared = _declared()
+    columns = [name for name, row in declared.items() if row.get("status") == "available" and row.get("block") == "us_credit"]
+    values = {day: [per_day[day].get(name) for name in columns] for day in days}
+    return seal_block("us_credit", columns, values, capture_id=price.get("capture_id"),
+                      inputs={"breadth_manifest_sha256": global_capture.get("breadth_manifest_sha256"),
+                              "us_credit_receipt_sha256": proof["receipt_sha256"],
+                              "us_credit_sources": proof["sources"]})
+
+
+BLOCK_BUILDERS = {"history": build_history_block, "capture_extra": build_extra_block, "us_credit": build_us_credit_block}
 
 
 def build_blocks(bucket, prep_manifest: dict) -> dict:
@@ -501,7 +530,8 @@ GPU_CHALLENGER_FUNCTIONS = {TABM_FUNCTION}
 # folds in ~26 min (11/24 measurement, real mkt16/mkt9/mkt0 blocks: 99 s cold, ~72 s warm, 1537 s), so they finish
 # before the tail unless the first L4 takes over ~17 min to arrive (11/9: ~12.5 min; 11/24: 4.6 min). What is
 # left runs in the tail, up to 7 at a time.
-GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0")
+# mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms.
+GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0", "mkt18")
 
 
 async def _first(*awaitables) -> None:

@@ -586,6 +586,20 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
   },
 
+  'paper-or-range-audit': (p) => {
+    if (/^paper_or_range_audit_daily_not_ready /.test(p.raw))
+      return `開盤區間檢查未執行：${p.map.get('date') ?? '?'} 的日 K 尚未到位（${n(p.map.get('missing_daily')) ?? '?'} 檔），待資料補齊後重跑`
+    if (!/^paper_or_range_audit /.test(p.raw)) return undefined
+    const count = (key: string) => Number(p.map.get(key) ?? 0)
+    const bad = ['violations', 'revised', 'late_subscription', 'missing_daily'].some((key) => count(key) > 0)
+    const symbols = [...new Set([...(p.raw.split('|')[1] ?? '').matchAll(/(?:^|\s)([0-9A-Z]{4,6}):/g)].map((m) => m[1]))]
+    return join(bad ? '開盤區間檢查發現問題' : '開盤區間檢查完成',
+      clause(`${p.map.get('date') ?? '?'} 共 ${n(p.map.get('rows')) ?? 0} 檔`, !bad && count('rows') > 0 && '全部與日 K 一致且開盤前已訂閱'),
+      bad && clause(count('violations') > 0 && `${count('violations')} 檔超出日 K 範圍`, count('revised') > 0 && `${count('revised')} 檔盤中修正過`,
+        count('late_subscription') > 0 && `${count('late_subscription')} 檔訂閱晚於開盤或不明`, count('missing_daily') > 0 && `${count('missing_daily')} 檔缺日 K`),
+      bad && symbols.length > 0 && `涉及 ${symbols.slice(0, 10).join('、')}`)
+  },
+
   'news-analyst': (p) => {
     const wait = premarketWait(p.raw, 'news-analyst', '新聞分析')
     if (wait) return wait
@@ -1474,15 +1488,36 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'model-ic-rolling': (p) => {
-    const m = /^rolling_ic owner=D1Registry run_date=(\S+) n_rows=(\d+) \| (.*)$/.exec(p.raw)
+    // Current shape (controllerDailyWorkflows.summarizeRollingIc): head with computed=C/S and ic_state, then
+    // ` | <computed list>` and optional ` | prior_version_ic ...` / ` | uncomputed ...` sections. The
+    // pre-11/26 shape (`n_rows=N | <list>`) still renders for old rows.
+    const m = /^rolling_ic owner=D1Registry run_date=(\S+) n_rows=(\d+|na)(?: computed=(\d+)\/(\d+)(?: attention=\S+)?(?: ic_state=(\w+))?(?: not_serving=(\d+))? root_causes=\S+)? \| (.*?)(?: \| (?:prior_version_ic|uncomputed) .*)?$/.exec(p.raw)
     if (!m) return undefined
-    const values = m[3].trim() === 'none' ? [] : m[3].trim().split(/\s+/).map((x) => /:(-?[\d.]+)\((\d+)\)$/.exec(x))
+    const values = m[7].trim() === 'none' ? [] : m[7].trim().split(/\s+/).map((x) => /:(-?[\d.]+|na)\((\d+|na)\)$/.exec(x))
     if (values.some((x) => !x)) return undefined
-    const ics = values.map((x) => Number(x![1]))
+    const ics = values.map((x) => Number(x![1])).filter(Number.isFinite)
+    const causeZh: Record<string, string> = {
+      date_coverage_low: '標籤天數不足', coverage_low: '樣本不足', prediction_missing: '沒有預測',
+      artifact_version_mismatch: '版本不符', verification_missing: '尚未驗證',
+      awaiting_labels_for_serving_version: '新版本標籤未到',
+    }
+    // item: `<model>=<cause>[_overdue|_unbounded][(<have>/<need>d[,<elapsed>/<limit>s])]`
+    const pending = (/\| uncomputed (.*)$/.exec(p.raw)?.[1].split(/\s+/).filter(Boolean) ?? []).map((item) => {
+      const x = /^([^=]+)=([^(]+?)(_overdue|_unbounded)?(?:\((?:(\d+)\/(\d+)d)?,?(?:(\d+)\/(\d+)s)?\))?$/.exec(item)
+      if (!x) return '其他模型'
+      const parts = [x[4] && `標籤 ${x[4]}/${x[5]} 天`, x[6] && `已過 ${x[6]}/${x[7]} 個交易日`].filter(Boolean)
+      const suffix = x[3] === '_overdue' ? '，已逾期' : x[3] === '_unbounded' ? '，無法判斷期限' : ''
+      return `${x[1]} ${causeZh[x[2]] ?? '其他原因'}${parts.length ? ` ${parts.join(' ')}` : ''}${suffix}`
+    })
+    const stateZh = m[5] === 'maturing' ? '等新版本標籤成熟' : m[5] === 'degraded' ? '⚠️ 異常' : undefined
     return join(
       `滾動 IC 更新（${m[1] === 'latest' ? '最新' : m[1]}）`,
-      `${n(m[2])} 筆樣本`,
-      ics.length ? `${ics.length} 個模型已計算 IC（最高 ${Math.max(...ics).toFixed(3)}、最低 ${Math.min(...ics).toFixed(3)}）` : '沒有模型達計算門檻',
+      m[2] !== 'na' && `${n(m[2])} 筆樣本`,
+      m[3] !== undefined ? `serving 模型 ${m[3]}/${m[4]} 個已計算 IC` : undefined,
+      ics.length ? `${m[3] === undefined ? `${ics.length} 個模型已計算 IC，` : ''}最高 ${Math.max(...ics).toFixed(3)}、最低 ${Math.min(...ics).toFixed(3)}`
+        : '沒有模型達計算門檻',
+      stateZh && `狀態：${stateZh}${pending.length ? `（${pending.join('、')}）` : ''}`,
+      m[6] && `${m[6]} 個名稱不在 serving roster`,
     )
   },
 

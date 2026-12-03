@@ -101,7 +101,7 @@ test('model-ic-rolling with no computed IC stays success with the attention summ
   assert.equal(receipt.state,'post_verify_task_v1:success')
   const result=JSON.parse(receipt.receipt_json).result
   assert.equal(result.status,'success')
-  assert.match(result.summary,/computed=0\/1 attention=no_model_ic_computed root_causes=artifact_version_mismatch=1/)
+  assert.match(result.summary,/computed=0\/1 attention=no_model_ic_computed ic_state=degraded root_causes=artifact_version_mismatch=1/)
   const chainLog=await f.env.KV.get(`scheduler:run:post-verify-chain:${date}`,'json')
   assert.equal(chainLog.status,'success')
   assert.match(chainLog.summary,/model-ic-rolling:success/)

@@ -586,6 +586,20 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
   },
 
+  'paper-or-range-audit': (p) => {
+    if (/^paper_or_range_audit_daily_not_ready /.test(p.raw))
+      return `開盤區間檢查未執行：${p.map.get('date') ?? '?'} 的日 K 尚未到位（${n(p.map.get('missing_daily')) ?? '?'} 檔），待資料補齊後重跑`
+    if (!/^paper_or_range_audit /.test(p.raw)) return undefined
+    const count = (key: string) => Number(p.map.get(key) ?? 0)
+    const bad = ['violations', 'revised', 'late_subscription', 'missing_daily'].some((key) => count(key) > 0)
+    const symbols = [...new Set([...(p.raw.split('|')[1] ?? '').matchAll(/(?:^|\s)([0-9A-Z]{4,6}):/g)].map((m) => m[1]))]
+    return join(bad ? '開盤區間檢查發現問題' : '開盤區間檢查完成',
+      clause(`${p.map.get('date') ?? '?'} 共 ${n(p.map.get('rows')) ?? 0} 檔`, !bad && count('rows') > 0 && '全部與日 K 一致且開盤前已訂閱'),
+      bad && clause(count('violations') > 0 && `${count('violations')} 檔超出日 K 範圍`, count('revised') > 0 && `${count('revised')} 檔盤中修正過`,
+        count('late_subscription') > 0 && `${count('late_subscription')} 檔訂閱晚於開盤或不明`, count('missing_daily') > 0 && `${count('missing_daily')} 檔缺日 K`),
+      bad && symbols.length > 0 && `涉及 ${symbols.slice(0, 10).join('、')}`)
+  },
+
   'news-analyst': (p) => {
     const wait = premarketWait(p.raw, 'news-analyst', '新聞分析')
     if (wait) return wait

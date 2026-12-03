@@ -32,6 +32,8 @@ type Options = {
   last?: number; recrossAt?: string
   held?: { symbol: string; shares: number; previousClose: number | null }
   marketLevel?: { level: 'red' | 'black'; score: number }
+  // Proxy Tick subscription time ('HH:MM', default 08:55); read per fetch, so a test may change it between rounds.
+  subscribedAt?: string
 }
 
 async function nativeEntry(opts: Options = {}) {
@@ -91,7 +93,7 @@ async function nativeEntry(opts: Options = {}) {
       const open = Date.parse(T + 'T09:00:00+08:00')
       const recross = opts.recrossAt ? (Date.parse(`${T}T${opts.recrossAt}:00+08:00`) - open) / 60000 : null
       const close = (i: number) => px + (px === 20 ? (i === (recross ?? 0) - 1 ? -.01 : i >= 20 ? .1 : i >= 15 ? -.01 : 0) : 0)
-      return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true,
+      return Response.json({ status: 'ok', source: 'streaming_tick_accumulator', completed_only: true, subscribed_at: `${T}T${opts.subscribedAt ?? '08:55'}:00.000+08:00`,
         data: Array.from({ length: recross != null && px === 20 ? recross + 1 : 25 }, (_, i) => ({ ts: new Date(open + i * 60000).toISOString(),
           open: close(i), high: close(i), low: recross != null && px === 20 && i < 15 ? 19 : close(i), close: close(i), volume: 100 })) })
     }
@@ -452,5 +454,48 @@ test('L4-FILL-WINDOW-EXTEND non-swing owner: after the first fill a continuation
     assert.equal(late.filter(e => e.event_type === 'intraday_technical_decision').at(-1)?.reason, 'or15_vwap_breakout')
     assert.ok(late.some(e => e.status === 'allocator_skip' && e.reason === 'daily_plan_existing_position'),
       'the signal passed; past the deadline the holding is no longer a continuation')
+  } finally { x.f.close() }
+})
+
+// ENTRY-BARS-1203: a stream subscribed after 09:00 missed the opening auction. Without research bars
+// and without a stored latch there is no verified opening range, so nothing may be evaluated or latched.
+const count = (x: Awaited<ReturnType<typeof nativeEntry>>, table: string) =>
+  Number((x.f.sqls.paper.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as any).n)
+const SIGNAL_LATCHES = ['paper_or_range_v1', 'paper_atr_once_v1', 'paper_second_breakout_state_v2', 'paper_second_breakout_signals_v2']
+
+test('missed open, research down, no latch: defers swing_opening_range_unverified and latches nothing', { skip }, async () => {
+  for (const dates of [{}, R14]) {
+    const x = await nativeEntry({ ...dates, subscribedAt: '09:05' })
+    try {
+      x.at('09:25:00')
+      const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+      const { result } = await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
+      assert.deepEqual({ ...result.assessment }, { action: 'defer', reason: 'swing_opening_range_unverified', policy: SWING_POLICY_VERSION,
+        orRangeSkip: 'stream_missed_open_research_unavailable', orRangeChange: 'not_latched', orRangeComputed: null }, x.T)
+      await x.run()
+      const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+      assert.equal(decision?.reason, 'swing_opening_range_unverified', x.T)
+      assert.ok(!x.events().some(e => e.status === 'execution_blocked'), 'a waiting reason, not an execution blocker')
+      assert.deepEqual(x.buys(), [])
+      for (const table of SIGNAL_LATCHES) assert.equal(count(x, table), 0, `${x.T} ${table}`)
+    } finally { x.f.close() }
+  }
+})
+
+test('missed open with a stored latch: the round proceeds on the latched range', { skip }, async () => {
+  const x = await nativeEntry({ subscribedAt: '09:05' })
+  try {
+    // An earlier round latched 19.9/19 from a pre-open stream; these bars alone would give 20/20.
+    x.f.sqls.paper.prepare(`INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms,subscribed_at)
+      VALUES(1,?,'2330',19.9,19,'streaming_start_label',?,?)`).run(x.T, Date.parse(`${x.T}T09:15:00+08:00`), `${x.T}T08:55:00.000+08:00`)
+    x.at('09:25:00')
+    const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+    const { result } = await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
+    const a = result.assessment
+    assert.notEqual(a.reason, 'swing_opening_range_unverified')
+    assert.deepEqual([a.orRangeSkip, a.orRangeChange, a.orRangeSource, a.orRangeComputed],
+      ['stream_missed_open_research_unavailable', 'unchanged', 'streaming_start_label', null])
+    assert.deepEqual([a.orHigh, a.orLow], [19.9, 19], JSON.stringify(a))
+    assert.equal(count(x, 'paper_atr_once_v1'), 1, 'the signal evaluation went on to the ATR-once latch')
   } finally { x.f.close() }
 })

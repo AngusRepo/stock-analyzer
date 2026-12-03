@@ -139,6 +139,7 @@ const EXECUTION_REASON_LABELS: Record<string, string> = {
   daily_plan_existing_position: '已有持倉，依目前每日計畫規則不再加碼',
   holding_risk_evidence_unavailable: '持倉行情缺失，暫停新增曝險',
   swing_waiting_next_bar: '等待下一根完整 5 分 K',
+  swing_opening_range_unverified: '開盤區間未驗證（即時分 K 漏開盤、備援資料未到）',
   swing_next_bar_submission_missed: '已超過下一根 K 棒的送單期限',
   swing_execution_window_or_price_changed: '成交前訊號或價格複核未通過',
   volume_ratio_low: '量能不足',

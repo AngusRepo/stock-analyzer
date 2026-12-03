@@ -140,15 +140,15 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       ]})
       const px=url.includes('/0050')?100:20
       const open=Date.parse('2026-09-14T09:00:00+08:00')
-      if(ownerPriceCase)return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,
+      if(ownerPriceCase)return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,subscribed_at:'2026-09-14T08:55:00.000+08:00',
         data:Array.from({length:95},(_,i)=>{
           const b=Math.floor(i/5)
           const [high,low,close]=px===100?[100,100,100]:b<3?[614,593,605]:b<5?[606,604,605]:b<8?[607,603,605]:b===8?[614,610,614]:[625,621,622]
           return {ts:new Date(open+i*60000).toISOString(),open:close,high,low,close,volume:100}
         })})
-      if(scenario.startsWith('atr_sparse'))return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,
+      if(scenario.startsWith('atr_sparse'))return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,subscribed_at:'2026-09-14T08:55:00.000+08:00',
         data:Array.from({length:25},(_,i)=>({ts:new Date(open+i*60000).toISOString(),open:px+(px===20&&i>=15?.1:0),high:px+(px===20&&i>=15?.1:0),low:px+(px===20&&i>=15?.1:0),close:px+(px===20&&i>=15?.1:0),volume:100}))})
-      return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,
+      return Response.json({status:'ok',source:'streaming_tick_accumulator',completed_only:true,subscribed_at:'2026-09-14T08:55:00.000+08:00',
         data:Array.from({length:scenario==='closing_auction'?260:scenario==='holding_503_recovery'?Math.max(25,Math.floor((f.ports.nowMs-open)/60000)):25},(_,i)=>({ts:new Date(open+i*60000).toISOString(),open:px+(px===20?(i>=20?(scenario==='atr_veto'?0:.1):i>=15?-.01:0):0),high:px+(px===20?(i>=20?(scenario==='atr_veto'?0:.1):i>=15?-.01:0):0),low:px+(px===20?(i>=20?(scenario==='atr_veto'?0:.1):i>=15?-.01:0):0),close:px+(px===20?(i>=20?(scenario==='atr_veto'?0:.1):i>=15?-.01:0):0),volume:100}))})
     }
     if(url.includes('taifex'))return new Response('',{status:503})

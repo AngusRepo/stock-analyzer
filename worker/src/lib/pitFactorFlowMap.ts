@@ -274,12 +274,15 @@ export const buildPitFactorIndustryThemeSeries = buildPitFactorTaxonomySeries
 // chunk loop re-read those same slices once per chunk (6 chunks = 6 x ~38K rows per call,
 // 9.78M market-db rows on 2026-11-25). One statement with the symbol set as a JSON array reads
 // each slice once. Plan locked by pitFactorFlowMapPlan.test.ts.
+// Membership rows are stored only when a tag_type's content changes (MK-2): a ready run whose
+// membership did not change is a receipt without rows, and its rows are the latest earlier ready
+// run with the same membership checksum that has rows (resolve_taxonomy_storage in the controller).
 export const PIT_FACTOR_TAXONOMY_MEMBERSHIP_SQL = (dateCount: number) => `
       WITH requested_dates(signal_date) AS (VALUES ${Array.from({ length: dateCount }, () => '(?)').join(',')}),
       snapshot_candidates AS (
         SELECT requested_dates.signal_date,
                snapshot_runs.snapshot_date,
-               snapshot_runs.snapshot_id,
+               snapshot_runs.membership_checksum,
                ROW_NUMBER() OVER (
                  PARTITION BY requested_dates.signal_date
                  ORDER BY snapshot_runs.snapshot_date DESC
@@ -290,9 +293,30 @@ export const PIT_FACTOR_TAXONOMY_MEMBERSHIP_SQL = (dateCount: number) => `
            AND snapshot_runs.status='ready'
            AND snapshot_runs.snapshot_date<=requested_dates.signal_date
       ),
+      storage_candidates AS (
+        SELECT candidates.signal_date,
+               storage_runs.snapshot_date,
+               storage_runs.snapshot_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY candidates.signal_date
+                 ORDER BY storage_runs.snapshot_date DESC
+               ) AS rn
+          FROM snapshot_candidates candidates
+          JOIN sector_taxonomy_snapshot_runs_v1 storage_runs
+            ON storage_runs.tag_type=?
+           AND storage_runs.status='ready'
+           AND storage_runs.membership_checksum=candidates.membership_checksum
+           AND storage_runs.snapshot_date<=candidates.snapshot_date
+         WHERE candidates.rn=1
+           AND EXISTS (
+             SELECT 1 FROM sector_taxonomy_membership_snapshots_v1 probe
+              WHERE probe.snapshot_id=storage_runs.snapshot_id
+                AND probe.snapshot_date=storage_runs.snapshot_date
+                AND probe.tag_type=storage_runs.tag_type)
+      ),
       resolved_snapshots AS (
         SELECT signal_date, snapshot_date, snapshot_id
-          FROM snapshot_candidates
+          FROM storage_candidates
          WHERE rn=1
       )
       SELECT resolved.signal_date AS date, membership.symbol, membership.tag
@@ -319,7 +343,7 @@ async function loadPitFactorTaxonomyMemberships(
   if (!uniqueDates.length || !uniqueSymbols.length) return []
   const marketDb = databaseForDataDomain(env, 'market')
   const { results } = await marketDb.prepare(PIT_FACTOR_TAXONOMY_MEMBERSHIP_SQL(uniqueDates.length))
-    .bind(...uniqueDates, tagType, tagType, JSON.stringify(uniqueSymbols), parent || null, parent || null)
+    .bind(...uniqueDates, tagType, tagType, tagType, JSON.stringify(uniqueSymbols), parent || null, parent || null)
     .all<PitFactorTaxonomyMembership>()
   return results ?? []
 }

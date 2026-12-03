@@ -70,7 +70,6 @@
     "model-ic-rolling",
     "linucb-reward-ledger",
     "adapt",
-    "daily-report",
     "paper-active-postmarket",
     "obsidian-sync",
     "meta-learning-shadow"
@@ -149,10 +148,6 @@
   {
    "id": "adapt",
    "label": "Adapt params"
-  },
-  {
-   "id": "daily-report",
-   "label": "Daily report"
   },
   {
    "id": "paper-active-postmarket",
@@ -352,12 +347,6 @@
   },
   "adapt": {
    "label": "Adapt params",
-   "parent": null,
-   "optional": false,
-   "depends_on": null
-  },
-  "daily-report": {
-   "label": "Daily report",
    "parent": null,
    "optional": false,
    "depends_on": null

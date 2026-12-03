@@ -2045,6 +2045,78 @@ export type BarHealthResponse = {
   subscribed_at_note?: string
 }
 
+/** GET /api/paper/drawdown-check：NAV 距前高的回撤、回測卡的兩條回撤參考線、R33 自家交易 Ê vs 五日 pool 超額。 */
+export type DrawdownReference =
+  | { status: 'ok'; key: 'backtest_mdd' | 'mc_p95'; value: number; run_date: string; sample: number | null;
+      sample_unit: 'trades' | 'nav_sessions' | 'unknown'; detail: Record<string, unknown> }
+  | { status: 'missing'; key: 'backtest_mdd' | 'mc_p95'; reason: string }
+
+export type EhatReadingView =
+  | { status: 'ok'; value: number; signal_date: string; plan_id: string }
+  | { status: 'missing'; reason: string; signal_date: string | null; plan_id: string | null }
+
+export type OwnTradeOutcome =
+  | { status: 'matured'; actual: number; gross: number; pool_mean: number; pool_n: number; exit_date: string }
+  | { status: 'pending'; expected_exit_date: string | null }
+  | { status: 'pool_incomplete'; exit_date: string; matured: number; pool: number }
+  | { status: 'pool_unscored'; exit_date: string; unscored: number; pool: number }
+  | { status: 'unavailable'; reason: string }
+
+export type OwnTradeRow = {
+  symbol: string
+  plan_id: string
+  signal_date: string
+  entry_date: string
+  shares: number
+  avg_price: number | null
+  still_held: boolean
+  predicted: EhatReadingView
+  outcome: OwnTradeOutcome
+}
+
+export type DrawdownCheckResponse = {
+  status: 'success'
+  drawdown: {
+    as_of: string | null
+    current: number | null
+    current_nav: number | null
+    peak_nav: number | null
+    peak_date: string | null
+    sessions_since_peak: number | null
+    max_drawdown: number | null
+    max_drawdown_date: string | null
+    at_max: boolean
+    series: Array<{ date: string; nav: number; peak: number; drawdown: number }>
+  }
+  references: { backtest_mdd: DrawdownReference; mc_p95: DrawdownReference }
+  own_trades:
+    | { min_sample: number; matured: number; total: number; conclusive: boolean; rows: OwnTradeRow[]; label_semantic: string }
+    | { status: 'unavailable'; reason: string }
+}
+
+/** GET /api/paper/portfolio-risk：五個組合風險指標與 KV 上限（沒有設定就是 null）。 */
+export type PortfolioRiskLimit = { value: number; owner: string; context?: string }
+export type PortfolioRiskMetric = {
+  key: 'exposure' | 'sector' | 'beta' | 'correlation' | 'liquidity'
+  value: number | null
+  limit: PortfolioRiskLimit | null
+  warn: PortfolioRiskLimit | null
+  status: 'safe' | 'warn' | 'danger' | 'no_limit' | 'unavailable'
+  reason: string | null
+  detail: Record<string, any>
+}
+export type PortfolioRiskResponse = {
+  status: 'success'
+  market_risk_level: string | null
+  as_of: string | null
+  positions_value: number | null
+  nav: number | null
+  metrics: PortfolioRiskMetric[]
+  holdings: Array<{ symbol: string; shares: number; close: number | null; weight_nav: number | null; sector: string | null;
+    beta: number | null; beta_overlap: number; adv: number | null; adv_ratio: number | null; days_to_liquidate: number | null }>
+  missing_settings: Array<{ metric: PortfolioRiskMetric['key']; band: 'limit' | 'warn'; note: string }>
+}
+
 export type PaperGateCalibrationResponse = {
   status: 'success'
   days: number
@@ -2155,6 +2227,8 @@ export const paperApi = {
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
   gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
   barHealth: () => get<BarHealthResponse>('/paper/bar-health'),
+  drawdownCheck: () => get<DrawdownCheckResponse>('/paper/drawdown-check'),
+  portfolioRisk: () => get<PortfolioRiskResponse>('/paper/portfolio-risk'),
 }
 
 export const adaptiveApi = {

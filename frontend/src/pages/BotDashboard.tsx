@@ -17,6 +17,8 @@ import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight } f
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
+import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
+import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
 import { SwingExitAxis } from '@/components/SwingExitAxis'
@@ -1346,9 +1348,19 @@ export default function BotDashboard() {
             <BotSection title="帳戶" kicker="總資產、報酬與風險指標">
               <PortfolioSummary />
             </BotSection>
+            <DeferredRender minHeight={360}>
+              <BotSection title="回撤與預期" kicker="對照回測與模擬 95%">
+                <DrawdownCheckPanel />
+              </BotSection>
+            </DeferredRender>
             <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
               <PositionsTable />
             </BotSection>
+            <DeferredRender minHeight={300}>
+              <BotSection title="組合風險" kicker="上限來自風控設定">
+                <PortfolioRiskPanel />
+              </BotSection>
+            </DeferredRender>
             {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
             <DeferredRender minHeight={420} className="flex flex-col xl:grow">
               <BotSection title="成交明細" kicker="委託與成交" className="flex flex-col xl:grow">

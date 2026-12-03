@@ -11,6 +11,7 @@
  * - Bearer <JWT>: approved end-user session
  */
 
+import { readThroughWorkerCache, requestWaitUntil, workerReadCacheKey } from '../lib/workerReadCache'
 import { Hono, type Context } from 'hono'
 import { loadPositionL4Context, positionL4Assessment } from '../lib/positionL4Assessment'
 import { loadPendingDisplayContext } from '../lib/pendingBuyDisplayContext'
@@ -66,6 +67,9 @@ import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
 import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
 import { loadBarHealth } from '../lib/paperBarHealth'
+import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
+import { computePortfolioRisk, loadPortfolioMarketData, loadPortfolioSectors, priceRowsNeeded, riskLimitsFrom } from '../lib/paperPortfolioRisk'
+import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
 import { twDaysAgo, twToday } from '../lib/dateUtils'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
@@ -1216,23 +1220,124 @@ paper.get('/execution-events', async (c) => {
 
 // GET /api/paper/bar-health — today's minute-bar data health of the swing entry checks (feed source,
 // switches, quote age, opening-range completeness, last bar error). One index-backed read (see
-// paperBarHealth.ts); a 60 s Cache API entry keeps a page left open from re-reading D1 on every poll.
+// paperBarHealth.ts); a 60 s isolate-memory copy collapses tabs polling together. No KV layer: the page polls
+// every 60 s with the same TTL, so a KV copy would always be expired and only add a put per poll.
 paper.get('/bar-health', async (c) => {
   c.header('Cache-Control', 'no-store')
   const today = twToday()
-  const cache = await caches.open('paper-bar-health-v1')
-  const key = new Request(`${new URL(c.req.url).origin}/__paper_bar_health/${today}`)
-  const cached = await cache.match(key)
-  if (cached) return c.json(await cached.json())
   try {
-    const result = await loadBarHealth(paperDomainDatabase(c.env), { accountId: ACCOUNT_ID, today })
-    c.executionCtx.waitUntil(cache.put(key, new Response(JSON.stringify(result), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' },
-    })))
+    const result = await cachedPaperRead(c, 'paper:bar-health:v1', today, 60,
+      () => loadBarHealth(paperDomainDatabase(c.env), { accountId: ACCOUNT_ID, today }), undefined, { memoryOnly: true })
     return c.json(result)
   } catch (error) {
     console.warn('[paper/bar-health] read failed:', error)
     return c.json({ status: 'error', error: 'bar_health_unavailable' }, 503)
+  }
+})
+
+/** Shared read-through copy of a paper display payload (memory + KV via workerReadCache; a throw is never stored).
+ * `cacheable` keeps a degraded payload (a sub-read failed) from being shared for the whole TTL. */
+async function cachedPaperRead<T>(c: Context<{ Bindings: Bindings; Variables: Variables }>, namespace: string, keyPath: string,
+  ttlSeconds: number, build: () => Promise<T>, cacheable?: (value: T) => boolean, options: { memoryOnly?: boolean } = {}): Promise<T> {
+  const cached = await readThroughWorkerCache(options.memoryOnly ? null : c.env.KV, workerReadCacheKey(namespace, { k: keyPath }), build,
+    { ttlSeconds, cacheable, waitUntil: requestWaitUntil(c) })
+  return cached.value
+}
+
+/** Ready pool means per plan, kept a week (memory + KV): matured labels of a sealed plan never change. */
+function poolMeanCacheStore(c: Context<{ Bindings: Bindings; Variables: Variables }>): PoolMeanStore {
+  const keyOf = (planId: string) => workerReadCacheKey('paper:pool-mean:v2', { plan: planId })
+  return {
+    async get(planId) {
+      const raw = await c.env.KV.get(keyOf(planId))
+      const value = raw ? JSON.parse(raw) as PoolOutcome : null
+      return value?.status === 'ready' ? value : null
+    },
+    async put(planId, value) {
+      await c.env.KV.put(keyOf(planId), JSON.stringify(value), { expirationTtl: 604800 })
+    },
+  }
+}
+
+// GET /api/paper/drawdown-check — current drawdown below the NAV high beside the backtest MDD and Monte Carlo
+// p95 the backtest card shows, plus each R33 entry's E-hat vs its five-session pool-relative excess
+// (paperDrawdownCheck.ts). Inputs change once a day (snapshot, labels), so one 10-minute cache entry.
+paper.get('/drawdown-check', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const today = twToday()
+  try {
+    const { results: held } = await paperDomainDatabase(c.env).prepare(
+      'SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(ACCOUNT_ID).all<{ symbol: string }>()
+    const heldSymbols = new Set((held ?? []).map((row) => String(row.symbol)))
+    const result = await cachedPaperRead(c, 'paper:drawdown-check:v2', `${today}/${[...heldSymbols].sort().join(',')}`, 600,
+      () => loadDrawdownCheck({
+        paper: paperDomainDatabase(c.env),
+        research: databaseForDataDomain(c.env, 'research'),
+        core: databaseForDataDomain(c.env, 'core'),
+        learning: databaseForDataDomain(c.env, 'learning'),
+      }, { accountId: ACCOUNT_ID, today, heldSymbols, closed: closureMemo(c.env.KV), poolStore: poolMeanCacheStore(c) }),
+      // A failed sub-read (own trades, backtest / Monte Carlo row) is served once, not shared for 10 minutes.
+      (value) => !('status' in value.own_trades)
+        && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_query_failed$/.test(r.reason)))
+    return c.json(result)
+  } catch (error) {
+    console.warn('[paper/drawdown-check] read failed:', error)
+    return c.json({ status: 'error', error: 'drawdown_check_unavailable' }, 503)
+  }
+})
+
+// GET /api/paper/portfolio-risk — exposure, largest stocks.sector share (L4 sector-cap grouping), weighted β vs 0050, highest pairwise ρ and
+// the largest holding / average volume, each with the KV limit the runtime enforces when there is one
+// (paperPortfolioRisk.ts). Cached 5 minutes per (date, cash, holdings), so a fill shows on the next read.
+paper.get('/portfolio-risk', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const today = twToday()
+  try {
+    const db = paperDomainDatabase(c.env)
+    const [acc, positionRows] = await Promise.all([
+      db.prepare('SELECT cash FROM paper_accounts WHERE id=?').bind(ACCOUNT_ID).first<{ cash: number }>(),
+      db.prepare('SELECT symbol, shares FROM paper_positions WHERE account_id=? AND shares>0 ORDER BY symbol')
+        .bind(ACCOUNT_ID).all<{ symbol: string; shares: number }>(),
+    ])
+    if (!acc) return c.json({ error: '找不到 paper account' }, 404)
+    const positions = (positionRows.results ?? []).map((row) => ({ symbol: String(row.symbol), shares: Number(row.shares) }))
+    const keyPath = `${today}/${Math.round(Number(acc.cash))}/${positions.map((p) => `${p.symbol}:${p.shares}`).join(',')}`
+    // A read whose market-risk runtime or trading config failed shows limits as unreadable: served once, not shared.
+    let degraded = false
+    const result = await cachedPaperRead(c, 'paper:portfolio-risk:v3', keyPath, 300, async () => {
+      const [risk, trading] = await Promise.all([getRiskConfig(c.env.KV), getTradingConfig(c.env.KV).catch(() => null)])
+      // The level and exposure cap Paper buys use (same resolver as /market/risk/runtime).
+      const runtime = await resolveCanonicalMarketRisk({
+        core: databaseForDataDomain(c.env, 'core'), market: databaseForDataDomain(c.env, 'market'),
+      }, c.env.KV, risk).catch(() => null)
+      degraded = runtime == null || trading == null
+      const limits = riskLimitsFrom({ risk, trading, runtime })
+      const symbols = positions.map((p) => p.symbol)
+      const [market, sectors] = await Promise.all([
+        loadPortfolioMarketData(databaseForDataDomain(c.env, 'market'), symbols, today, priceRowsNeeded(limits)),
+        loadPortfolioSectors(databaseForDataDomain(c.env, 'core'), symbols),
+      ])
+      const closes = new Map<string, number>()
+      for (const row of market.prices) if (Number(row.close) > 0) closes.set(row.symbol, Number(row.close))
+      const [settlement, corporate] = await Promise.all([
+        getUnsettledSettlementSummary(db, ACCOUNT_ID),
+        corporateAccountRiskBounds(c.env, ACCOUNT_ID, closes),
+      ])
+      return {
+        status: 'success' as const,
+        market_risk_level: runtime?.level ?? null,
+        ...computePortfolioRisk({
+          positions, prices: market.prices, sectors,
+          nav: { settled_cash: Number(acc.cash), net_unsettled: settlement.netUnsettledSettlement,
+            corporate_lower: corporate.lower, complete: corporate.complete },
+          limits, advBefore: today,
+        }),
+      }
+    }, () => !degraded)
+    return c.json(result)
+  } catch (error) {
+    console.warn('[paper/portfolio-risk] read failed:', error)
+    return c.json({ status: 'error', error: 'portfolio_risk_unavailable' }, 503)
   }
 })
 

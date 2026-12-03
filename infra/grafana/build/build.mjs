@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ERROR_FALLBACK, WATCHERS, chainCanvas, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
+import { ERROR_FALLBACK, WATCHERS, chainCanvas, wideChainElements, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
 import { ALERT_KIND, BIGQUERY_DS, C, CF_DS, COOL, STATUS, TONE, GCP_DS, KPI_KEY, N, NO_SOURCE, READINESS_VOCAB, S, STATUS_LABELS_JSONATA, T, dashboard, donut, gauges, gp, grid, hbars, heatmap, kpi, lcd,
   cloudflareGet, cloudflareQuery, lit, marked, querySource, spark, stackedBars, states, statusMappings, table, th } from './lib.mjs'
 import { mockResponses } from './mock.mjs'
@@ -159,7 +159,7 @@ const calc = (options) => ({ id: 'calculateField', options })
 
 /** Page ①: should anything be done right now. One Canvas holds the chain, each stage's timing (tooltip) and the data
  * readiness of the three datasets the evening writes; under it only what needs action and the dataset tiles. */
-function today(q) {
+function today(q, todoRows = TODO_ROWS) {
   fitColumn('要處理', '鏈', ['每日', '盤中', '每週', '每月'], TODO_WIDTHS.鏈, true)
   fitColumn('要處理', '狀況', ['失敗', '漏跑', '卡住', '逾時', '被擋住'], TODO_WIDTHS.狀況)
   fitColumn('要處理', '持續', ['59 分', '23.9 h', '99.9 天'], TODO_WIDTHS.持續)
@@ -203,15 +203,15 @@ function today(q) {
     progress,
     strip,
     chainPanel(state, q),
-    // Worst first (failed, missed, stuck, blocked, overdue; then the most failures in 14 days); past TODO_ROWS rows the
+    // Worst first (failed, missed, stuck, blocked, overdue; then the most failures in 14 days); past todoRows rows the
     // last row counts the rest, so the panel never scrolls inside.
     table('要處理', q(ALERTS, { root: `(${HM}; $rank := function($r) { ($k := $lookup(${TODO_RANK}, $r.kind); $k ? $k : 9) };
         $all := $sort(rows, function($a, $b) { $rank($a) = $rank($b) ? $a.failures_14d < $b.failures_14d : $rank($a) > $rank($b) });
-        $n := $count($all); $out := ($n > ${TODO_ROWS} ? $all[[0..${TODO_ROWS - 2}]] : $all).{ 'chain': $lookup(${CHAIN_NAMES}, ${ROW_CHAIN}),
+        $n := $count($all); $out := ($n > ${todoRows} ? $all[[0..${todoRows - 2}]] : $all).{ 'chain': $lookup(${CHAIN_NAMES}, ${ROW_CHAIN}),
         'stage': $lookup(${NAMES}, stage_id), 'kind': ${ALERT_KIND()},
         'minutes': ${SHORT_DURATION('minutes')}, 'times': failures_14d, 'reason': ${BRIEF()},
         'when': $join(['業務日 ' & business_date, since ? '開始 ' & $hm(since), expected_by ? '截止 ' & $hm(expected_by), attempt ? '第 ' & $string(attempt) & ' 次'], '｜') };
-        $n > ${TODO_ROWS} ? $append($out, [{ 'chain': '', 'stage': '另有 ' & $string($n - ${TODO_ROWS - 1}) & ' 筆', 'kind': '', 'minutes': '', 'reason': '', 'when': '' }]) : $out)`,
+        $n > ${todoRows} ? $append($out, [{ 'chain': '', 'stage': '另有 ' & $string($n - ${todoRows - 1}) & ' 筆', 'kind': '', 'minutes': '', 'reason': '', 'when': '' }]) : $out)`,
       columns: [S('chain', '鏈'), S('stage', '階段'), S('kind', '狀況'), S('minutes', '持續'), N('times', '次數'), S('reason', '錯誤'), S('when', '時間')] }),
       0, 20, 7, 8, { status: ['狀況'], num: { 次數: [[C.txt, null], [C.bad, 2]] }, wd: TODO_WIDTHS, mw: { 階段: 50 },
         hidden: ['錯誤', '時間'], details: { 階段: ['錯誤', '時間'] }, empty: '沒有',
@@ -753,9 +753,12 @@ const PIPELINE_DEADLINE = (() => {
   if (!match) throw new Error('pipeline deadline not found in opsChainStageCatalog.ts')
   return 24 * 60 + Number(match[1]) * 60 + Number(match[2])
 })()
-/** Clock times are drawn on one reference day so the axis reads HH:mm: the value is this base plus the time since the
- * business date's Taiwan midnight (the history row's `time`). */
+/** Clock times are drawn on one reference day (and the morning after it) so the axis reads HH:mm. */
 const CLOCK_BASE = Date.parse('2000-01-01T00:00:00+08:00')
+/** When the L3 Pipeline finished, as a clock time on the day after CLOCK_BASE: its Taiwan time of day, a time from 18:00
+ * read as the evening before (it starts after the evening chain, so an afternoon finish is a late rerun, drawn past the deadline). Not completed_at − business date: a Friday's run finishes on Monday morning, three days
+ * on, which stretched the axis over 80 hours and scrambled its ticks (② 12/2: 09:40, 19:46, 05:53, 16:00). */
+const TAIL_CLOCK = `($tod := ($toMillis(completed_at) + 28800000) % 86400000; ${CLOCK_BASE} + ($tod < 64800000 ? 86400000 : 0) + $tod)`
 const MIN_MS = 60_000
 /** A history row that finished: completed_at is set only for a final status, and only a success is measured. */
 const SLACK_ROWS = `rows[optional = false and status = 'success' and completed_at and expected_by]`
@@ -772,16 +775,20 @@ const gcpStates = (title, target, x, y, w, h, o = {}) => ({ type: 'state-timelin
 
 function today5(q) {
   const panels = today(q)
+  doneOfTotal(q, panels[0])
+  return panels
+}
+/** 必要階段 as done / total. */
+function doneOfTotal(q, gauge) {
   const state = (root, columns, refId) => q(STATE, { root, columns, refId })
   const active = 'current[active = true]'
   const counts = [state(`${active}.{ 'done': required_done }`, [N('done', '完成')], 'A'),
     state(`${active}.{ 'total': required_total, 'all': required_total, 'unit': 'suffix: / ' & $string(required_total) }`,
       [N('total', 'total'), N('all', 'all'), S('unit', 'unit')], 'B')]
   // The total is both the arc's end and its unit, so the number reads "9 / 26".
-  Object.assign(panels[0], { targets: counts, datasource: counts[0].datasource, description: '這一輪已完成的必要階段／必要階段總數；全部完成時轉綠。',
+  return Object.assign(gauge, { targets: counts, datasource: counts[0].datasource, description: '這一輪已完成的必要階段／必要階段總數；全部完成時轉綠。',
     transformations: [{ id: 'configFromData', options: { configRefId: 'B', mappings: [{ fieldName: 'total', handlerKey: 'max' },
       { fieldName: 'all', handlerKey: 'threshold1' }, { fieldName: 'unit', handlerKey: 'unit' }] } }] })
-  return panels
 }
 
 function health5(q) {
@@ -822,9 +829,9 @@ function health5(q) {
     { type: 'timeseries', title: 'L3 Pipeline 收尾時間', gridPos: gp(0, 16, 10, 8),
       description: `每個業務日夜間 L3 Pipeline 全部完成的時間（隔天早上），虛線＝截止 ${new Date(clock(deadline) + 8 * 3600_000).toISOString().slice(11, 16)}；`
         + '紅區＝超過截止、琥珀＝截止前 15 分內。點越來越往上＝夜鏈越跑越晚。只畫成功完成的業務日。',
-      // The clock time is the time since the business date's Taiwan midnight (`time`) on CLOCK_BASE's day.
+      // The clock time is when it finished, on the morning after CLOCK_BASE (TAIL_CLOCK).
       targets: [q(HISTORY, { root: `rows[stage_id = 'pipeline' and status = 'success' and completed_at].{ 'time': time,
-        'tail': ${CLOCK_BASE} + $toMillis(completed_at) - $toMillis(time) }`, columns: [T('time', 'time'), N('tail', '完成時間')] })],
+        'tail': ${TAIL_CLOCK} }`, columns: [T('time', 'time'), N('tail', '完成時間')] })],
       options: { legend: { showLegend: false, displayMode: 'list', placement: 'bottom', calcs: [] }, tooltip: { mode: 'single' } },
       // Only the last 15 minutes before the deadline (amber) and past it (red) are shaded; before that nothing.
       fieldConfig: { defaults: { noValue: NO_SOURCE, color: { mode: 'fixed', fixedColor: COOL.cat[0] },
@@ -970,11 +977,28 @@ function resources5(q, mode) {
       desc: '所有 Cloud Run Job 每天結束的執行次數：青＝成功、紅＝失敗。', overrides: [['A', C.ok], ['B', C.bad]].map(([refId, color]) =>
         ({ matcher: { id: 'byFrameRefID', options: refId }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) }),
       { gridPos: gp(0, 35, 8, 9), hideTimeOverride: true }),
-    gcpTotals('失敗的 Job（14 天）', gcpSeries('A', jobRuns('failed'), 'resource.label.job_name', 'ALIGN_SUM', '+86400s', '{{resource.label.job_name}}'), 8, 35, 8, 9,
-      { name: 'Job', color: C.bad, empty: '14 天內沒有失敗', desc: '14 天內有失敗的 Cloud Run Job 與失敗次數，最多的在上。' }),
+    failedJobs(8, 35, 8, 9),
     gcpTotals('Scheduler 錯誤日誌（14 天）', gcpSeries('A', SCHEDULER_ERRORS, 'resource.label.job_id', 'ALIGN_SUM', '+86400s', '{{resource.label.job_id}}'), 16, 35, 8, 9,
       { name: '排程', color: C.warn, empty: '14 天內沒有錯誤日誌', desc: '14 天內每個排程寫出的錯誤日誌筆數，最多的在上。錯誤日誌不一定是最終失敗（重試後成功也會留一筆），要看最終結果請對照 ② 執行品質。' }),
   ]
+}
+
+/** spark()'s line: the untitled timeseries right under its stat. */
+const sparkOf = (panels, stat) => panels.find((panel) => !panel.title && panel.type === 'timeseries' && panel.gridPos.x === stat.gridPos.x
+  && panel.gridPos.y === stat.gridPos.y + stat.gridPos.h)
+/** Failed Cloud Run Jobs over 14 days, most first (② since Wei 12/2; ③ v5 had it too). */
+const failedJobs = (x, y, w, h) => gcpTotals('失敗的 Job（14 天）', gcpSeries('A', jobRuns('failed'), 'resource.label.job_name', 'ALIGN_SUM', '+86400s',
+  '{{resource.label.job_name}}'), x, y, w, h, { name: 'Job', color: C.bad, empty: '14 天內沒有失敗', desc: '14 天內有失敗的 Cloud Run Job 與失敗次數，最多的在上。' })
+/** ③ v6 (Wei 12/2): cost, D1 and latency only. Cloud Run 請求, the instance and Job timelines, Job 每日成敗 and Scheduler
+ * 錯誤日誌 go; 失敗的 Job moved to ②. D1 各資料庫用量 takes the row Cloud Run 請求 shared. */
+const RESOURCES_DROPPED = new Set(['Cloud Run 請求', 'Cloud Run 服務執行個體', 'Cloud Run Job 執行時段', 'Cloud Run Job 每日成敗', '失敗的 Job（14 天）', 'Scheduler 錯誤日誌（14 天）'])
+function resources6(q, mode) {
+  const panels = resources5(q, mode).flat()
+  const gone = panels.filter((panel) => RESOURCES_DROPPED.has(panel.title))
+  const kept = panels.filter((panel) => !gone.includes(panel) && !gone.some((stat) => sparkOf(panels, stat) === panel))
+  const d1 = kept.find((panel) => panel.title === 'D1 各資料庫用量')
+  d1.gridPos = { ...d1.gridPos, w: 24 }
+  return kept
 }
 
 /** A job-day cell: 'ok|<text>' or 'fail|<text>'; the text (runs and minutes) is what the tooltip shows. */
@@ -1004,16 +1028,14 @@ const JOB_NAMES = JSON.stringify({ 'pipeline-v2': '夜間 Pipeline', 'screener-v
   'ml-controller-min-0': 'Controller 縮到 0', 'ml-controller-min-1': 'Controller 保溫 1 台', 'ml-controller-monthly-min-0': '月訓 Controller 縮到 0',
   'ml-controller-monthly-min-1': '月訓 Controller 保溫 1 台', 'realtime-runtime-min-0': '盤中執行縮到 0', 'realtime-runtime-min-1': '盤中執行保溫 1 台' })
 const KV_NAMES = JSON.stringify({ 'trading:config': '交易基準設定', 'trading:risk_config': '風控設定' })
-/** model_artifact_registry states in words (as 最近一次月訓結果 shows them). */
+/** model_artifact_registry states in words (as 模型名冊 shows them). */
 const REGISTRY_WORDS = JSON.stringify({ production: '上線', approved: '已核准', archived: '已封存', shadowing: '影子中', approval_required: '待核准',
   rejected: '被拒', offline_failed: '離線未過', registration_failed: '註冊失敗' })
 /** What 閘門 and IC mean since the monthly selection exam became the only performance gate (Wei 11/29). */
 const GATE_MEANING = '閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。'
   + 'IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。'
-/** The offline gates a model can fail (model_artifact_registry.py evaluate_offline_gate); another name reads 其他閘門. */
-const GATE_WORDS = JSON.stringify({ artifact_registration_failed: '註冊失敗', model_cpcv_failed: 'CPCV 未過', oos_ic_below_policy_floor: 'OOS IC 低於門檻' })
 
-/** 模型名冊／最近一次月訓結果 on a 375 px phone (331 px inside) and at 1440: the short columns get fixed widths that hold
+/** 模型名冊 on a 375 px phone (331 px inside) and at 1440: the short columns get fixed widths that hold
  * their header with its sort arrow (閘門 66, IC 51, the last column 78 px: headerPx) and their longest value (強通過,
  * -0.123, 未上線), and 模型 takes the rest, 119 px on a phone, which holds the longest model name. Floors alone do not
  * work: Grafana gives every auto column the same share (computeColWidths) or its content width, so 4 floors on a phone
@@ -1117,7 +1139,7 @@ const USUAL = `$usual := function($id, $day) { ($v := $all[stage_id = $id and bu
 /** Duration ÷ usual: the usual band (0.8–1.2×) is CALM_OK, faster the deep blue, slower the grey blue, from 1.5× amber. Red is
  * for failures only (Wei 11/26): a stage twice as slow as usual is still a warning. */
 const RATIO_TH = th([COOL.margin[2], null], [CALM_OK, 0.8], [COOL.margin[0], 1.2], [C.warn, 1.5])
-/** Too few other business days for a usual duration: both ratio panels say it in these words. */
+/** Too few other business days for a usual duration: ②'s ratio grid says it in these words. */
 const RATIO_EMPTY = '樣本不足：需 3 個其他業務日'
 /** A row that only carries the frame's field types through an empty result; DROP_NO_ROWS removes it before drawing. */
 const NO_ROWS = '__no_rows__'
@@ -1126,50 +1148,81 @@ const DROP_NO_ROWS = (field) => ({ id: 'filterByValue', options: { type: 'exclud
 const RATIO_DESC = '耗時倍數＝這一站這天的耗時 ÷ 近 14 天其他業務日成功時的中位數耗時（至少 3 個其他業務日的紀錄才算；流程鏈狀態表 11/25 起寫入，之前顯示「樣本不足」）。'
   + '深藍＝比平常快（< 0.8×）、暗青＝平常（0.8–1.2×）、灰藍＝偏慢（1.2–1.5×）、琥珀＝慢一半以上（≥ 1.5×）。耗時不到 1 分鐘的站不列。'
 
+/** ①'s numbers (Wei 12/2: 字體太小、擠在一起; a big block for one number is waste): one short strip, a block per number. */
+const STRIP_TEXT = { titleSize: 13, valueSize: 24 }
+/** The readiness cards' 10 px texts on ① at 12. canvas.mjs's sizes stay for the other pages. */
+function largerText(panel) {
+  for (const el of panel.options.root.elements) if (el.config?.size === 10) el.config = { ...el.config, size: 12 }
+  return panel
+}
+/** ①'s 要處理: rows shown before the last row counts the rest. */
+const TODO6_ROWS = 8
+/** ①'s chain height (grid units): four bands of two box rows (wideChainElements). */
+const CHAIN6_H = 22
+/** ① v6, as Wei laid it out on 12/2: what needs doing at the top (要處理 with every row; beside it the numbers in one strip
+ * and 資料就緒), then the chain (one phase per band, larger type) and the last two nights. L3 收尾 and 失敗站次 (② has their
+ * 14 days), T+5 guard (④ has it) and 耗時 ÷ 平常 (the chain's +Xm tags; ② has its 14 days) are not on ①. */
 function today6(q) {
-  const [progress, , chain, todo, readiness] = today(q)
+  const [, , chain, todo, readiness] = today(q, TODO6_ROWS)
+  const top = tableUnits(TODO6_ROWS)
   const stageName = `($n := $lookup(${SLACK_NAMES}, stage_id); $n ? $n : $lookup(${NAMES}, stage_id))`
-  // Tonight's duration ratio per stage: running stages count up to now, so a stage that is already slow shows before it ends.
-  const ratios = q(HISTORY, { root: `(${DURATION}; ${MEDIAN}; $all := rows; $day := business_date; $now := $toMillis(generated_at); ${USUAL};
-    $r := $all[business_date = $day and started_at and status in ['running', 'success', 'error']].($u := $usual(stage_id, $day); $m := $mins($, $now);
-      $u >= 1 ? { 'stage': ${stageName} & '｜' & $string($round($m)) & 'm', 'ratio': $round($m / $u, 2) });
-    $r ? $sort($r, function($a, $b) { $a.ratio < $b.ratio }) : [])`, columns: [S('stage', 'stage'), N('ratio', '倍數')] })
-  // Bars, not a bar gauge: too few days is the centred message, not a grey bar with the words at its end (Wei 11/26).
-  const slow = hbars('今晚各站耗時 ÷ 平常（最慢在上）', ratios, 'stage', 15, 22, 9, 14, { unit: 'suffix:×', dec: 1, th: RATIO_TH, softMin: 0, softMax: 3,
-    labelMax: 22, empty: RATIO_EMPTY, desc: `${RATIO_DESC}執行中的站算到現在，所以還沒跑完就能看出變慢。名稱後＝今晚已用分鐘。` })
   const timeline = states('state-timeline', '最近兩晚各站時間軸', q('/v1/chain/timeline?days=2', { root: `${byChainOrder('rows', 'transition_at')}.{
       'time': transition_at, 'stage': ${stageName}, 'status': to_status }`, columns: [T('time', 'time'), S('stage', 'stage'), S('status', 'status')] }),
-  'stage', 0, 22, 15, 14, { mappings: TIMELINE_MAPPINGS, legend: true, timeFrom: '36h', opts: { rowHeight: 0.8, mergeValues: true },
+  'stage', 0, top + CHAIN6_H, 24, 14, { mappings: TIMELINE_MAPPINGS, legend: true, timeFrom: '36h', opts: { rowHeight: 0.8, mergeValues: true },
     desc: '最近兩個業務日每一站的狀態變化（前一晚完整、今晚進行中），一列一站（順序同流程鏈）：藍＝執行中（藍色那段的長度＝耗時）、深青＝已完成（延續到下一次狀態變化）、紅＝失敗或中止、灰＝未開始。滑鼠停在色帶上看起訖。' })
   // Background-coloured numbers: muted teal when nothing needs doing, amber / red when something does.
-  const bg = (panel) => Object.assign(panel, { options: { ...panel.options, colorMode: 'background', graphMode: 'none' } })
-  const tail = spark('L3 收尾', q(HISTORY, { root: `rows[stage_id = 'pipeline' and status = 'success' and completed_at].{ 'time': time,
-    'tail': ${CLOCK_BASE} + $toMillis(completed_at) - $toMillis(time) }`, columns: [T('time', 'time'), N('tail', '完成時間')] }), 4, 0, 4, 4,
-  { unit: 'time:HH:mm', timeFrom: '14d', th: th([C.txt, null], [C.warn, CLOCK_BASE + (PIPELINE_DEADLINE - 15) * MIN_MS]),
-    desc: '最近一晚 L3 Pipeline 全部完成的時間（隔天早上）；折線＝近 14 天每晚，往上＝越跑越晚。截止前 15 分起轉琥珀（晚到不算失敗，所以不轉紅）。' })
-  const failed = spark('失敗站次', q(HISTORY, { root: perDate(`$count($r[${FAILED}])`), columns: [T('time', 'time'), N('v', '失敗站次')] }), 8, 0, 4, 4,
-    { timeFrom: '14d', th: th([C.txt, null], [C.warn, 1], [C.bad, 3]), desc: '每晚失敗或中止的站數（14 日）：數字＝這個業務日，折線＝近 14 天每天。' })
-  const counts = bg(kpi('現在', [
+  const strip = kpi('現在', [
+    // Required stages done / all: blue while the round runs, teal once all are done.
+    q(STATE, { root: `($c := current[active = true]; { 'k': 1, 'req': $exists($c.required_total) ? ($c.required_done = $c.required_total ? 'ok|' : 'info|')
+      & $string($c.required_done) & ' / ' & $string($c.required_total) : 'na|—' })`, columns: [KPI_KEY, S('req', '必要階段')], refId: 'A' }),
     // Red only when a failure is among them (failed, stuck, missed: the critical kinds); warnings alone are amber.
     q(ALERTS, { root: `($b := counts.failed + counts.stuck + counts.missed; { 'k': 1,
-      'todo': ($b > 0 ? 'bad|' : counts.total > 0 ? 'warn|' : 'ok|') & $string(counts.total) })`, columns: [KPI_KEY, S('todo', '要處理')], refId: 'A' }),
-    q(READINESS, { root: `($all := $append(rows, checks[id != 'market_dashboard_materialization']); { 'k': 1,
-      'late': $count($all[status in ['waiting', 'warn', 'blocked', 'fail']]) })`, columns: [KPI_KEY, N('late', '資料遲到／缺漏')], refId: 'B' }),
+      'todo': ($b > 0 ? 'bad|' : counts.total > 0 ? 'warn|' : 'ok|') & $string(counts.total) })`, columns: [KPI_KEY, S('todo', '要處理')], refId: 'B' }),
+    // Red when a dataset is missing (缺漏, the red card), amber when one is only late (遲到, the amber card).
+    q(READINESS, { root: `($all := $append(rows, checks[id != 'market_dashboard_materialization']); $n := $count($all[status in ['waiting', 'warn', 'blocked', 'fail']]);
+      { 'k': 1, 'late': ($count($all[status in ['blocked', 'fail']]) > 0 ? 'bad|' : $n > 0 ? 'warn|' : 'ok|') & $string($n) })`, columns: [KPI_KEY, S('late', '資料遲到／缺漏')], refId: 'C' }),
     // No pending deadline is NONE (−1), not null: a null value takes the base step (amber) on a background stat.
     q(STATE, { root: `($now := $toMillis(generated_at); $m := $min(rows[active = true and optional = false and sub_stage != true and $not(completed_at)
       and expected_by != null].(($toMillis(expected_by) - $now) / 60000)[$ >= 0]); { 'k': 1, 'next': $type($m) = 'number' ? $m : ${NONE} })`,
-    columns: [KPI_KEY, N('next', '下一個截止')], refId: 'C' }),
-  ], 12, 0, 8, 4, [{ name: '要處理', mappings: TONE6 }, { name: '資料遲到／缺漏', th: th([CALM_OK, null], [C.warn, 1]) },
-    { name: '下一個截止', unit: 'm', th: th([C.warn, null], [CALM_OK, 15]), mappings: noneMapping('今晚無待截止', CALM_OK) }]))
-  counts.description = '要處理＝四條鏈的失敗、逾時、卡住、漏跑，和過了 09:10 仍被擋住的盤中監控；其中有失敗、卡住或漏跑時紅底，只有逾時、被擋住時琥珀底；資料遲到／缺漏＝已過寫入期限還沒到的資料集；下一個截止＝還沒完成的必要階段裡最近的截止還剩幾分鐘（沒有待截止的階段＝今晚無待截止）。都正常時是青色底。'
-  Object.assign(progress, { gridPos: gp(0, 0, 4, 4) })
-  progress.fieldConfig.defaults.thresholds = th([C.run, null])
-  Object.assign(chain, { gridPos: gp(0, 4, 24, 18) })
-  // 要處理 needs its fixed columns (TODO_WIDTHS, 278 px) and a stage name: at 1440 px with Grafana's menu docked the grid is
-  // about 1,010 px, so 8 units (332 px) scrolled sideways and 10 (413 px) fit. The readiness cards are laid out for their own width.
-  Object.assign(todo, { gridPos: gp(0, 36, 10, 8) })
-  const cards = readinessCanvas(readiness.title, readiness.targets[0], READINESS_SLOTS, 10, 36, 14, 8, { cols: Math.ceil(READINESS_SLOTS / 2), desc: readiness.description })
-  return [progress, ...tail, ...failed, counts, d1Overloaded(q, 20, 0, 4, 2), guardCell(q, 20, 2, 4, 2), chain, timeline, slow, todo, cards]
+    columns: [KPI_KEY, N('next', '下一個截止')], refId: 'D' }),
+    q(D1_OVERLOADED, { root: `{ 'k': 1, 'n': summary.count }`, columns: [KPI_KEY, N('n', 'D1 過載')], refId: 'E' }),
+  ], 12, 0, 12, 3, [{ name: '必要階段', mappings: TONE6 }, { name: '要處理', mappings: TONE6 }, { name: '資料遲到／缺漏', mappings: TONE6 },
+    // One decimal, as 要處理・接下來 writes it (剩 6.6 h): whole hours read 7 hours beside it.
+    { name: '下一個截止', unit: 'm', dec: 1, th: th([C.warn, null], [CALM_OK, 15]), mappings: noneMapping('今晚無', CALM_OK) },
+    { name: 'D1 過載', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 5]) }])
+  strip.options = { ...strip.options, colorMode: 'background', graphMode: 'none', text: STRIP_TEXT }
+  strip.description = '必要階段＝這一輪已完成的必要階段／必要階段總數（全部完成轉青）；要處理＝四條鏈的失敗、逾時、卡住、漏跑，和過了 09:10 仍被擋住的盤中監控（有失敗、卡住或漏跑時紅底，只有逾時、被擋住時琥珀底），明細在左邊「要處理・接下來」；'
+    + '資料遲到／缺漏＝已過寫入期限還沒到或缺漏的資料集（有缺漏紅底，只有遲到琥珀底），是哪幾個看下方資料就緒的琥珀框（遲到）與紅框（缺漏）；下一個截止＝還沒完成的必要階段裡最近的截止還剩幾分鐘（沒有待截止的階段＝今晚無）；'
+    + 'D1 過載＝近 24 小時因 D1 過載（含排隊逾時）而結束的排程執行次數，任務內部重試後成功的不算（≥1 琥珀、≥5 紅）。'
+  // 要處理 never stands empty (Wei 12/2: 一大塊只寫「沒有」): after the alerts come the daily chain's next required stages
+  // by deadline, or once the round's required stages are all done, the last ones done; alerts first, TODO6_ROWS rows in all.
+  // 持續 holds 剩 23.9 h and 狀況 趕不上截止 too: wider here (the table is half the page wide; TODO_WIDTHS is the phone's).
+  const wider = { 持續: 84, 狀況: 96 }
+  fitColumn('要處理', '持續', ['剩 23.9 h', '07:31', '99.9 天'], wider.持續)
+  fitColumn('要處理', '狀況', ['趕不上截止', '未開始', '執行中', '被擋住'], wider.狀況)
+  for (const [name, width] of Object.entries(wider)) {
+    todo.fieldConfig.overrides.filter((o) => o.matcher.options === name).flatMap((o) => o.properties).find((p) => p.id === 'custom.width').value = width
+  }
+  todo.targets.push(q(STATE, { refId: 'B', root: `($now := $toMillis(generated_at); $req := rows[active = true and optional = false and sub_stage != true];
+      $next := $req[$not(completed_at) and expected_by != null and $toMillis(expected_by) >= $now and $not(display_status in ['failed', 'stuck', 'blocked', 'overdue', 'missed'])];
+      $done := $req[completed_at and status in ['success', 'retry_success', 'noop']];
+      $at := function($t) { $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') };
+      $count($next) > 0 ? $sort($next, function($a, $b) { $toMillis($a.expected_by) > $toMillis($b.expected_by) })[[0..${TODO6_ROWS - 1}]].{ 'chain': '每日',
+          'stage': $lookup(${NAMES}, stage_id), 'kind': display_status = 'at_risk' ? 'at_risk' : visual_status = 'running' ? 'running' : 'not_started',
+          'minutes': ($l := ($toMillis(expected_by) - $now) / 60000; '剩 ' & ${SHORT_DURATION('$l')}), 'reason': '', 'when': '截止 ' & $at(expected_by) }
+        : $sort($done, function($a, $b) { $toMillis($a.completed_at) < $toMillis($b.completed_at) })[[0..${TODO6_ROWS - 1}]].{ 'chain': '每日',
+          'stage': $lookup(${NAMES}, stage_id), 'kind': 'completed', 'minutes': $fromMillis($toMillis(completed_at), '[H01]:[m01]', '+0800'),
+          'reason': '', 'when': '完成 ' & $at(completed_at) })`,
+  columns: todo.targets[0].columns }))
+  todo.transformations = [{ id: 'merge', options: {} }, ...todo.transformations, { id: 'limit', options: { limitField: TODO6_ROWS } }]
+  Object.assign(todo, { title: '要處理・接下來', gridPos: gp(0, 0, 12, top),
+    description: `${todo.description.replace('全部正常時只顯示「沒有」。', '')}要處理之後，接著列每日鏈還沒完成、截止還沒到的必要階段，最近截止的在上（狀況 灰＝未開始、藍＝執行中、琥珀＝預估趕不上截止；持續＝離截止還剩多久）；`
+      + '沒有這種階段時，改列最近成功完成的必要階段（持續＝完成時刻）。要處理永遠排在前面，整張最多 8 列；都沒有時顯示「沒有」。' })
+  const cards = largerText(readinessCanvas(readiness.title, readiness.targets[0], READINESS_SLOTS, 12, 3, 12, top - 3, { cols: 5, desc: readiness.description }))
+  chain.options.root.elements = wideChainElements(dag, CHAIN6_H)
+  chain.description = chain.description.replace('右上圓點＝', '方塊右上圓點＝').replace('由左到右＝先後', '一段一排，由左到右＝先後，下排＝旁支（不擋主線）')
+  Object.assign(chain, { gridPos: gp(0, top, 24, CHAIN6_H) })
+  return [todo, strip, cards, chain, timeline]
 }
 
 /** v6 ②: the deadline-margin grid becomes duration ÷ usual (Wei 11/26: 餘裕看不出資訊), same rows and cells. */
@@ -1197,8 +1250,20 @@ function health6(q) {
   tail.fieldConfig.defaults.thresholds.steps = tail.fieldConfig.defaults.thresholds.steps.map((step) =>
     ({ ...step, color: step.color === C.bad ? C.warn : step.color === C.warn ? TONE.warn.text : step.color }))
   tail.description = tail.description.replace('紅區＝超過截止、琥珀＝截止前 15 分內。', '琥珀區＝超過截止、淡琥珀＝截止前 15 分內（晚到不算失敗，所以不用紅）。')
-  const bottom = Math.max(...panels.filter((panel) => panel.gridPos).map((panel) => panel.gridPos.y + panel.gridPos.h))
-  return [...panels, ...dataSources6(q, bottom)]
+  // Wei 12/2: 重複失敗's count and 失敗分類 go (the 重複失敗 table lists the stages); the three rates and 耗時倍數 take the room.
+  const kept = panels.flat().filter((panel) => !panel.title?.startsWith('重複失敗（') && panel.title !== '失敗分類（14 天）')
+  for (const panel of kept) {
+    if (panel.gridPos.y < 4) panel.gridPos = { ...panel.gridPos, x: panel.gridPos.x / 5 * 8, w: 8 }
+    if (panel === ratio) panel.gridPos = { ...panel.gridPos, w: 24 }
+  }
+  const bottom = Math.max(...kept.map((panel) => panel.gridPos.y + panel.gridPos.h))
+  // Wei 12/2: 失敗的 Job moved here from ③, beside the two source tables (disabled sources and FinLab's price and chip rows left out).
+  const [sources, landed] = dataSources6(q, bottom)
+  // Six enabled sources at most (公司 IR once its allowlist is on) without a scrollbar.
+  const h = tableUnits(6)
+  Object.assign(sources, { gridPos: gp(0, bottom, 9, h) })
+  Object.assign(landed, { gridPos: gp(9, bottom, 7, h) })
+  return [...kept, sources, landed, failedJobs(16, bottom, 8, h)]
 }
 
 /* ---- v6 ④ and ① additions (11/26 Wei: 研究資料新鮮度 folded into ④ and ①, no new dashboard; worker/src/monitoring/modelOps.ts). ---- */
@@ -1228,24 +1293,9 @@ const GUARD_CELL = `($s := summary.status; $s = 'not_applicable' ? 'na|未啟用
 const GUARD_DESC = 'Fusion 模型上線後的 T+5 前向檢查：連續 3 個預測日 IC 與價差都輸 L4 就旁路殘差修正，旁路後要連續 3 日通過才恢復（至少 5 個可評估日）。'
   + '未啟用＝目前沒有 Fusion 殘差修正在服務，不需要這道保護（灰）；正常＝青；惡化中＝琥珀；已旁路＝紅；'
   + '版本不符＝這道檢查綁的模型檔或版本指紋不是目前服務中的 Fusion（紅，日數不顯示）。'
-function guardCell(q, x, y, w, h) {
-  return bgKpi('T+5 guard', [q(GUARD, { root: `{ 'g': ${GUARD_CELL} }`, columns: [S('g', 'guard')] })], x, y, w, h,
-    [{ name: 'guard', mappings: TONE6 }], GUARD_DESC, 'value')
-}
-function d1Overloaded(q, x, y, w, h) {
-  return bgKpi('D1 過載', [q(D1_OVERLOADED, { root: `{ 'n': summary.count }`, columns: [N('n', '次數')] })], x, y, w, h,
-    [{ name: '次數', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 5]) }],
-    '近 24 小時因 D1 過載（含排隊逾時）而結束的排程執行次數（讀排程執行紀錄的最後錯誤與摘要，不另外寫 D1）。'
-    + '任務內部重試後成功的不算。0＝青、≥1 琥珀、≥5 紅。', 'value')
-}
-const GATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ STRONG_PASS: ['強通過', CALM_OK], PASS: ['通過', CALM_OK], WEAK_PASS: ['弱通過', C.warn],
-  FAIL: ['未過', C.bad], PENDING: ['待定', C.idle] }).map(([key, [text, color]], index) => [key, { text, color, index }])) }]
-const REGISTRY_STATE6 = [{ type: 'value', options: Object.fromEntries(Object.entries({ production: ['上線', C.txt], approved: ['已核准', C.txt], archived: ['已封存', C.sub],
-  shadowing: ['影子中', C.txt], approval_required: ['待核准', C.warn], rejected: ['被拒', C.bad], offline_failed: ['離線未過', C.bad],
-  registration_failed: ['註冊失敗', C.bad] }).map(([key, [text, color]], index) => [key, { text, color, index }])) }]
 
 /** ④ v6: model5 moved down one strip; the strip answers is OPB learning, is today's plan sealed, is the serving guard
- * holding; the bottom row is each model's serving days and the latest monthly retrain. */
+ * holding; the bottom row is each model's serving days. */
 /** A model version as the date it was trained ('v20261109102955' → '2026/11/09 版'); another form is shown as it is. */
 const VERSION_WORDS = (field) => `($v := ${field}; $contains($v ? $v : '', /^v[0-9]{14}$/) ? $substring($v, 1, 4) & '/' & $substring($v, 5, 2) & '/' & $substring($v, 7, 2) & ' 版' : $v ? $v : '')`
 /* ---- ② 資料來源品質 (OBS-FINLABQ, Wei 11/29; worker/src/monitoring/dataSources.ts). Replaces the OBS「FinLab Dagster Data
@@ -1257,7 +1307,6 @@ const SOURCE_NAMES = { ptt: 'PTT 熱度', anue: '鉅亨新聞', d1_news: '個股
 const SOURCE_REASON_WORDS = { not_persisted: '即時抓取，沒有存進 D1', disabled_pending_allowlist: '等白名單，未啟用', present: '有資料', ok: '正常',
   formal_shadow_fetch_failed: '正式抓取失敗，只當背景參考', degraded_context_only: '降級，只當背景參考',
   no_recent_quality_rows: '最近 120 筆品質紀錄裡沒有這個來源' }
-const CANONICAL_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_revenue_monthly: '月營收' }
 /** FinLab quality datasets in words (prod 11/27); one not listed reads 其他資料集 (no ids on the page). */
 const FINLAB_DATASET_NAMES = { canonical_market_daily: '價格', canonical_chip_daily: '籌碼', canonical_institutional_amount_daily: '法人買賣金額',
   canonical_market_index_daily: '大盤指數', canonical_futures_daily: '期貨', canonical_regime_context_daily: '盤勢背景',
@@ -1277,7 +1326,7 @@ function dataSources6(q, y) {
   const names = JSON.stringify(SOURCE_NAMES)
   const words = JSON.stringify(SOURCE_REASON_WORDS)
   const datasets = JSON.stringify(FINLAB_DATASET_NAMES)
-  const sources = table('資料來源品質', q(DATA_SOURCES, { root: `rows.{ 'name': ($n := $lookup(${names}, source); $n ? $n : source),
+  const sources = table('資料來源品質', q(DATA_SOURCES, { root: `rows[status != 'off'].{ 'name': ($n := $lookup(${names}, source); $n ? $n : source),
       'state': ${SOURCE_TONE('status')}, 'latest': ${MMDD('latest_date')}, 'missing': ${PCT('missing_rate')},
       'note': reason ? ($w := $lookup(${words}, reason); $w ? $w : '其他原因')
         : source = 'finlab' ? ${COUNT('rows')} & ' 個資料集；最差：' & ($d := $lookup(${datasets}, dataset); $d ? $d : '其他資料集')
@@ -1286,14 +1335,13 @@ function dataSources6(q, y) {
         : source = 'd1_news' ? '新聞表最後一筆 ' & ${MMDD('latest_date')} : '—' }`,
   columns: [S('name', '來源'), S('state', '狀態'), S('latest', '最新'), S('missing', '缺漏'), S('note', '說明')] }), 0, y, 14, tableUnits(7),
   { wd: { ...SOURCE_WD, 缺漏: 78 }, mw: { 來源: 50 }, hidden: ['說明'], details: { 來源: ['說明'] }, empty: '讀不到資料來源品質',
-    desc: '各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表、鉅亨是選股時即時抓取沒有存檔（停用）；'
-      + 'FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。'
-      + '狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）、灰＝停用。點來源名稱看說明。' })
-  const canon = JSON.stringify(CANONICAL_NAMES)
-  const landed = table('FinLab 落地', q(DATA_SOURCES, { root: `$append($append(canonical.{ 'name': $lookup(${canon}, table),
-      'state': ${SOURCE_TONE('status')}, 'latest': (table = 'canonical_revenue_monthly' and $type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : ${MMDD('latest_date')}),
-      'rows': ${COUNT('rows_on_latest')}, 'note': $lookup(${canon}, table) & (table = 'canonical_revenue_monthly' ? '表最新公布月份的列數（應有 '
-        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' : '表最新一天的列數') },
+    desc: '各資料來源的最新狀態（取代 OBS 的 FinLab Dagster 面板）。PTT 讀選股寫下的概念熱度表、個股新聞讀新聞表；'
+      + 'FinLab＝最新一天所有資料集中最差的狀態與最高缺漏；官方公告、公司 IR、GDELT 用寫入端自己的判定，再加上是否晚到。停用的來源（例如鉅亨新聞）不列。'
+      + '狀態：青＝正常、琥珀＝注意（晚一個交易日或降級）、紅＝失敗（晚兩個交易日以上或沒有資料）。點來源名稱看說明。' })
+  const landed = table('FinLab 落地', q(DATA_SOURCES, { root: `$append($append(canonical[table = 'canonical_revenue_monthly'].{ 'name': '月營收',
+      'state': ${SOURCE_TONE('status')}, 'latest': ($type(latest_date) = 'string' ? $substring(latest_date, 5, 2) & ' 月' : '—'),
+      'rows': ${COUNT('rows_on_latest')}, 'note': '月營收表最新公布月份的列數（應有 '
+        & ($type($$.expected_revenue_month) = 'string' ? $number($substring($$.expected_revenue_month, 5, 2)) & ' 月公布的' : '—') & '）' },
     [{ 'name': '主題訊號', 'state': ${SOURCE_TONE('theme_signals.status')}, 'latest': ${MMDD('theme_signals.latest_date')},
       'rows': ${COUNT('theme_signals.rows_on_latest')}, 'note': '主題訊號表最新一天的列數' }]),
     gap_fill ? [{ 'name': '回補 run', 'state': gap_fill.quarantined > 0 ? 'warn|有隔離' : 'ok|正常',
@@ -1305,7 +1353,7 @@ function dataSources6(q, y) {
         & (gap_fill.diff_unobserved_lanes > 0 ? '；另 ' & ${COUNT('gap_fill.diff_unobserved_lanes')} & ' 個資料集沒有 StockVision 對照表，未比對' : '') }] : [])`,
   columns: [S('name', '項目'), S('state', '狀態'), S('latest', '最新'), S('rows', '列數'), S('note', '說明')] }), 14, y, 10, tableUnits(7),
   { wd: { ...SOURCE_WD, 列數: 78 }, mw: { 項目: 50 }, hidden: ['說明'], details: { 項目: ['說明'] }, empty: '讀不到 FinLab 落地資料',
-    desc: 'FinLab 寫進 D1 的結果：價格、籌碼、主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
+    desc: 'FinLab 寫進 D1 的結果（價格、籌碼是否到齊看 ① 資料就緒，這裡不重複列）：主題訊號是最新一天的列數（截止 22:45 後算當天，晚一個交易日琥珀、兩個以上紅）；'
       + '月營收依公布月份標記（11 月＝11/10 前公布的 10 月營收），是最新公布月份的列數（每月 10 日後要有當月公布的，晚一個月琥珀、兩個月以上紅）；回補 run 是最新一次回補的候選列數（有隔離就琥珀），StockVision 缺幾列是回補寫完 D1 之後才數的；沒有對照表的資料集不算缺。點項目名稱看說明。列數只在有新寫入時重算。' })
   for (const panel of [sources, landed]) panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '狀態' }, properties: [
     { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
@@ -1352,19 +1400,14 @@ function model6(q) {
   { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: true, rowHeight: 0.8 }, empty: '沒有已發布的模型',
     desc: '上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、'
       + '紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。' })
-  const retrain = table('最近一次月訓結果', q(ROSTER, { root: `($run := latest_monthly_run; $run.models.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
-      'failed': $type(failed_gates) = 'array' and $count(failed_gates) > 0 ? $join([failed_gates.($w := $lookup(${GATE_WORDS}, $); $w ? $w : '其他閘門')], '、') : '—',
-      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'live': $run.is_live ? '上線中' : '未上線',
-      'run': $run.source_run_date ? '訓練資料 ' & $run.source_run_date : '訓練資料 —', 'version': '版本 ' & version })`,
-  columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('failed', '未過的閘門'), S('state', '狀態'), S('live', '上線'), S('run', '訓練'), S('version', '版本')] }),
-  // Phone width (375 px): model, gate, IC and 上線 fit; the failed gates and the registry state open from the model name.
-  14, 29, 10, 7, { ...SHORT_TABLE('上線'), hidden: ['未過的閘門', '狀態', '訓練', '版本'], details: { 模型: ['未過的閘門', '狀態', '訓練', '版本'] }, empty: '近 62 天沒有月訓 run',
-    desc: `最近一次月訓（模型登錄表近 62 天最新的一次正式月訓）每個模型的上線判定：閘門 青＝通過、琥珀＝弱通過、紅＝未過。${GATE_MEANING}`
-      + '上線＝這次月訓是不是目前上線的那一次。點模型名稱看未過的閘門（被拒原因）、登錄表狀態、訓練資料日與版本。' })
-  retrain.fieldConfig.overrides.push(
-    { matcher: { id: 'byName', options: '閘門' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: GATE6 }] },
-    { matcher: { id: 'byName', options: '狀態' }, properties: [{ id: 'custom.cellOptions', value: { type: 'color-text' } }, { id: 'mappings', value: REGISTRY_STATE6 }] }, IC_GREY)
-  return [ledger, seal, guard, sealDays, ...panels, serving, retrain, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
+  // Wei 12/2: 最近一次月訓結果 repeated 模型名冊, and the small lines under 報酬, 相對加權指數 and 回撤 repeated the NAV and 回撤
+  // charts; the numbers stay, twice as tall, and 模型服務狀態 takes the whole row.
+  const stats = panels.filter((panel) => panel.type === 'stat' && ['Paper 報酬', '相對加權指數', '回撤'].includes(panel.title))
+  const lines = stats.map((stat) => sparkOf(panels, stat))
+  if (lines.some((line) => !line)) throw new Error('④: a number without its small line')
+  for (const stat of stats) stat.gridPos = { ...stat.gridPos, h: stat.gridPos.h * 2 }
+  serving.gridPos = { ...serving.gridPos, w: 24 }
+  return [ledger, seal, guard, sealDays, ...panels.filter((panel) => !lines.includes(panel)), serving, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
 }
 
 /** The monthly roster selection (r33_roster_selection_v1, learning 0076): the 16 candidates sit one exam, the gates in order
@@ -1464,7 +1507,7 @@ const PAGES = [
   // ① keeps the title it was first published under in the StockVision folder (11/26), without the number.
   { uid: 'sv-today', title: 'StockVision 今天', build: today6, recolor: true, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: PAGE_LINKS },
   { uid: 'sv-health', title: 'StockVision ② 執行品質', build: health6, recolor: true, live: { from: 'now-14d', to: 'now' }, hours: 14 * 24, refresh: '5m', links: PAGE_LINKS },
-  { uid: 'sv-resources', title: 'StockVision ③ 資源與成本', build: resources5, recolor: true, live: { from: 'now-30d', to: 'now' }, hours: 30 * 24, refresh: '15m', links: PAGE_LINKS },
+  { uid: 'sv-resources', title: 'StockVision ③ 資源與成本', build: resources6, recolor: true, live: { from: 'now-30d', to: 'now' }, hours: 30 * 24, refresh: '15m', links: PAGE_LINKS },
   { uid: 'sv-model', title: 'StockVision ④ 策略與模型', build: model6, recolor: true, live: { from: 'now-90d', to: 'now' }, hours: 90 * 24, refresh: '15m', links: PAGE_LINKS },
   { uid: 'sv-mobile', title: 'SV 手機', build: mobile, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: [['看完整版', 'sv-today']] },
 ]
@@ -1475,7 +1518,7 @@ const PAGES = [
 // TIMELINE: the usual run times behind ①'s slow tags on the chain (v5 ② does not read it).
 const PREVIEW_LIVE = new Set([STATE, ALERTS, READINESS, CAPACITY, CLOCKS, TIMELINE, '/v1/trading-day'])
 /** preview: v4 (the v4 page builders); preview5: v5 (dashboard_rethink_v5.md). Each is its own uid suffix and folder. */
-const V4 = { 'sv-today': today, 'sv-health': health, 'sv-resources': resources, 'sv-model': model }
+const V4 = { 'sv-today': (q) => today(q), 'sv-health': health, 'sv-resources': resources, 'sv-model': model }
 const PREVIEWS = { preview: { version: 'v4', pages: PAGES.map((page) => ({ ...page, build: V4[page.uid] ?? page.build })) }, preview5: { version: 'v5', pages: PAGES.map((page) => ({ ...page, build: V5[page.uid] ?? page.build })) } }
 function previewSource(fixtures) {
   const live = querySource('live', null, { liveRoutes: LIVE_ROUTES })
@@ -1528,7 +1571,7 @@ function recolor6(panel) {
   return walk(panel)
 }
 const V6_PREVIEW = { version: 'v6live', recolor: recolor6, pages: ['sv-today', 'sv-health', 'sv-resources', 'sv-model'],
-  builders: { 'sv-today': today6, 'sv-health': health6, 'sv-resources': resources5, 'sv-model': model6 },
+  builders: { 'sv-today': today6, 'sv-health': health6, 'sv-resources': resources6, 'sv-model': model6 },
   links: { 'sv-today': 'sv-today-v6live', 'sv-health': 'sv-health-v6live', 'sv-resources': 'sv-resources-v6live', 'sv-model': 'sv-model-v6live' } }
 /** recolor6 copies the panel, so the targets' build-time flags (marked: not enumerable) are set again on the copy;
  * --check compares the live and fixture pages by them. */

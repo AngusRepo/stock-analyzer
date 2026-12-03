@@ -18,8 +18,9 @@ def _params(**over):
     return {**gate.params_from_policy({}), **over}
 
 
-def _table(days=40, per_day=10, low_excess=-0.03, high_excess=0.03, seed=3):
-    """Every row extreme-vol; E-hat 0.0 for the first half of each day, 0.02 for the rest."""
+def _table(days=40, per_day=10, low_excess=-0.03, high_excess=0.03, seed=3, high_ehat=0.01):
+    """Every row extreme-vol; E-hat 0.0 (below COST, never a floor) for the first half of each
+    day, high_ehat (a scalar or one value per row of the second half) for the rest."""
     rng = np.random.default_rng(seed)
     n = days * per_day
     excess = np.empty(n)
@@ -29,7 +30,7 @@ def _table(days=40, per_day=10, low_excess=-0.03, high_excess=0.03, seed=3):
         rows = np.arange(d * per_day, (d + 1) * per_day)
         day_rows[f"2026-07-{d + 1:02d}" if d < 31 else f"2026-08-{d - 30:02d}"] = rows
         half = per_day // 2
-        ehat[rows[:half]], ehat[rows[half:]] = 0.0, 0.02
+        ehat[rows[:half]], ehat[rows[half:]] = 0.0, high_ehat
         excess[rows[:half]] = low_excess + rng.normal(0, 0.002, half)
         excess[rows[half:]] = high_excess + rng.normal(0, 0.002, per_day - half)
     table = dict(score=np.zeros(n), excess=excess, weight=np.ones(n) / per_day, day_rows=day_rows, horizon=5,
@@ -75,27 +76,57 @@ def test_ewc_matches_the_cosine_formula():
 
 
 def test_floor_is_the_lowest_candidate_whose_bonferroni_lower_bound_is_positive():
-    table, ehat, vol = _table()
+    table, ehat, vol = _table(high_ehat=(0.01, 0.01, 0.02, 0.02, 0.02))
     payload = _fit(table, ehat, vol)
-    # Quantiles 0 / 0.5 / 0.75 / 0.9 of {0.0 x200, 0.02 x200} are 0.0, 0.01, 0.02, 0.02: three floors.
-    assert [c["ehat_floor"] for c in payload["candidates"]] == [0.0, 0.01, 0.02]
-    assert payload["bonferroni_candidates"] == 3
-    assert payload["one_sided_tail"] == pytest.approx(0.05 / 3)
-    every, high, _ = payload["candidates"]
-    # Floor 0 admits every name: the day mean is about 0, minus cost, so it fails.
-    assert every["rows"] == 400 and every["days"] == 40 and not every["passed"]
+    # Floors are quantiles 0 / 0.5 / 0.75 / 0.9 of the E-hat above COST only, {0.01 x80, 0.02 x120}:
+    # 0.01, 0.02, 0.02, 0.02, so two floors. The 200 rows at E-hat 0.0 (below COST) are no floor.
+    assert [c["ehat_floor"] for c in payload["candidates"]] == [0.01, 0.02]
+    assert payload["bonferroni_candidates"] == 2 and payload["subset"]["extreme_rows_above_cost"] == 200
+    assert payload["one_sided_tail"] == pytest.approx(0.05 / 2)
+    high, top = payload["candidates"]
     # Floor 0.01 admits the high half: daily net excess = mean(high excess) - cost.
     daily = [float(table["excess"][r[5:]].mean()) - COST for r in table["day_rows"].values()]
     mean, se, df = gate.ewc_mean_se(daily, 0.4)
     assert df == 4                          # floor(0.4 * 40^(2/3))
-    critical = student_t.ppf(1 - 0.05 / 3, df)  # one-sided t with B df (EWC), Bonferroni over 3
-    assert high["rows"] == 200 and high["mean_net_excess"] == pytest.approx(mean)
+    critical = student_t.ppf(1 - 0.05 / 2, df)  # one-sided t with B df (EWC), Bonferroni over 2
+    assert high["rows"] == 200 and high["days"] == 40 and high["mean_net_excess"] == pytest.approx(mean)
     assert high["critical_value"] == pytest.approx(critical) and high["ewc_df"] == df
     assert high["ewc_se"] == pytest.approx(se) and high["lower_bound"] == pytest.approx(mean - critical * se)
+    assert top["rows"] == 120 and top["days"] == 40
     assert payload["inference"] == gate.INFERENCE and payload["schema_version"] == gate.SCHEMA
     assert high["passed"] and payload["status"] == gate.ADMITTED and payload["ehat_floor"] == 0.01
     assert payload["subset"]["extreme_rows_used"] == 400 and payload["cohort"] == COHORT
     assert gate.validate_admission(json.loads(json.dumps(payload))) == payload
+
+
+def test_a_flat_hinge_segment_below_cost_never_becomes_the_only_floor():
+    # The v2 defect on the served cohort: 92-97% of extreme rows sat on the hinge's flat part
+    # (one E-hat, the intercept, below the round trip), so every row quantile was that value and
+    # the only candidate was "admit every extreme name", measured on rows the optimizer never buys.
+    table, ehat, vol = _table(per_day=20)
+    intercept = -0.00114
+    for d, rows in enumerate(table["day_rows"].values()):
+        ehat[rows[:19]] = intercept                       # 95% on the flat part
+        ehat[rows[19]] = 0.008 if d % 2 else 0.012        # above COST, two distinct values
+    payload = _fit(table, ehat, vol, min_rows=20)
+    floors = [c["ehat_floor"] for c in payload["candidates"]]
+    # Floors are E-hat values a row attains (lower quantiles), so distinct floors admit distinct subsets.
+    assert floors == [0.008, 0.012] and payload["bonferroni_candidates"] == 2
+    assert payload["subset"]["extreme_rows_above_cost"] == 40
+    assert [(c["rows"], c["days"]) for c in payload["candidates"]] == [(40, 40), (20, 20)]
+    assert payload["status"] == gate.ADMITTED and payload["ehat_floor"] == 0.008
+    # v2's candidate set on the same rows: row quantiles of every extreme E-hat, all the intercept.
+    assert set(np.quantile(ehat, _params()["quantiles"]).tolist()) == {intercept}
+
+
+def test_no_extreme_row_above_cost_has_no_candidate_and_no_floor():
+    table, ehat, vol = _table(high_ehat=COST)   # E-hat equal to the round trip does not clear it
+    payload = _fit(table, ehat, vol)
+    assert payload["candidates"] == [] and payload["bonferroni_candidates"] == 0
+    assert payload["subset"]["extreme_rows_above_cost"] == 0 and payload["subset"]["extreme_rows_used"] == 400
+    assert payload["status"] == "insufficient_evidence" and payload["ehat_floor"] is None
+    assert gate.decide(_view(payload), ehat=0.5, policy_params=_params())["status"] == \
+        "blocked_gate_invalid:insufficient_evidence"
 
 
 def test_non_extreme_rows_never_enter_the_gate():
@@ -113,13 +144,13 @@ def test_threshold_is_inclusive_and_only_extreme_rows_count():
     vol[::2] = np.nextafter(0.07, 0)
     payload = _fit(table, ehat, vol)
     assert payload["subset"]["extreme_rows"] == 200
-    # The low-E-hat rows are made non-extreme: floor 0 then admits only high-E-hat rows and passes.
+    # The low-E-hat rows are made non-extreme: the one floor admits only high-E-hat rows and passes.
     table, ehat, vol = _table()
     vol[ehat == 0.0] = 0.01
     payload = _fit(table, ehat, vol)
     assert payload["subset"]["extreme_rows"] == 200
-    assert [(c["ehat_floor"], c["rows"]) for c in payload["candidates"]] == [(0.02, 200)]
-    assert payload["status"] == gate.ADMITTED and payload["ehat_floor"] == 0.02
+    assert [(c["ehat_floor"], c["rows"]) for c in payload["candidates"]] == [(0.01, 200)]
+    assert payload["status"] == gate.ADMITTED and payload["ehat_floor"] == 0.01
 
 
 def test_rows_outside_the_pool_never_enter_the_gate():
@@ -128,7 +159,7 @@ def test_rows_outside_the_pool_never_enter_the_gate():
     table["day_rows"] = {d: rows[2:] for d, rows in table["day_rows"].items()}
     payload = _fit(table, ehat, vol)
     assert payload["subset"]["pool_rows"] == 320 and payload["subset"]["extreme_rows"] == 320
-    assert payload["candidates"][0]["rows"] == 320
+    assert payload["candidates"][0]["rows"] == 200     # the five high-E-hat rows of each day
 
 
 # ---------- fail closed ----------
@@ -151,23 +182,24 @@ def test_evidence_against_every_floor_has_no_floor():
 
 def test_a_positive_mean_is_not_evidence_without_a_positive_lower_bound():
     # Mean net excess just above zero, day noise far larger: no floor (a mean test would admit).
-    table, ehat, vol = _table(high_excess=COST + 0.002, seed=5)
+    table, ehat, vol = _table(high_excess=COST - 0.003, seed=5)   # the day noise below adds about +0.005
     rng = np.random.default_rng(6)
     for rows in table["day_rows"].values():
         table["excess"][rows[5:]] += rng.normal(0, 0.03)
     payload = _fit(table, ehat, vol)
-    high = payload["candidates"][1]
+    high = payload["candidates"][0]
     assert high["mean_net_excess"] > 0 and high["lower_bound"] < 0 and not high["passed"]
     assert payload["status"] == "no_floor_lower_bound_positive" and payload["ehat_floor"] is None
 
 
 def test_min_rows_alone_can_reject_a_floor():
-    # Floor 0.01 has 200 rows on 40 days: min_rows 201 rejects it although its bound is positive.
+    # The one floor (0.01) has 200 rows on 40 days: min_rows 201 rejects it although its bound is positive.
     table, ehat, vol = _table()
     payload = _fit(table, ehat, vol, min_rows=201)
-    high = payload["candidates"][1]
+    high = payload["candidates"][0]
     assert high["lower_bound"] > 0 and high["sample_sufficient"] is False and not high["passed"]
-    assert payload["status"] == "no_floor_lower_bound_positive" and payload["ehat_floor"] is None
+    # It is the only floor, so no candidate has the sample: insufficient evidence, no E*.
+    assert payload["status"] == "insufficient_evidence" and payload["ehat_floor"] is None
 
 
 def test_missing_stale_or_late_gates_are_invalid():
@@ -530,12 +562,14 @@ def test_cutover_preflight_reports_what_serving_will_do():
     assert none["reason"] == "gate_missing" and none["ehat_floor"] is None and not none["params_match"]
 
 
-def test_a_v1_newey_west_gate_is_invalid_under_v2():
+@pytest.mark.parametrize("old", ["l4-extreme-vol-admission-v1", "l4-extreme-vol-admission-v2"])
+def test_an_older_schema_gate_is_invalid_under_v3(old):
+    # v1: Newey-West lag; v2: floors from every extreme row (collapsed on the flat hinge part).
     from services.r33_isotonic_calibration import checksum
     table, ehat, vol = _table()
     body = {k: v for k, v in _fit(table, ehat, vol).items() if k != "checksum"}
-    v1 = dict(body, schema_version="l4-extreme-vol-admission-v1")
-    view = _view(dict(v1, checksum=checksum(v1)))
+    stale = dict(body, schema_version=old)
+    view = _view(dict(stale, checksum=checksum(stale)))
     assert view["status"] == "invalid" and view["reason"].startswith("extreme_vol_admission_")
 
 

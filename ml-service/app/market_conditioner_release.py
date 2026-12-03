@@ -487,6 +487,8 @@ _BLOCK_PREP_FIELDS = {
     "capture_extra": (("price_capture", "capture_manifest_path"), ("price_capture", "checksums", "close"),
                       ("institutional_capture", "capture_manifest_path"),
                       ("institutional_capture", "checksums", "foreign_net")),
+    "us_credit": (("price_capture", "capture_manifest_path"), ("price_capture", "capture_manifest_sha256"),
+                  ("price_capture", "capture_id"), ("global_capture", "breadth_manifest_sha256")),
 }
 
 

@@ -15,6 +15,10 @@ interface USSignal {
   date: string
   fetched_at?: string
   source_times?: Record<string, string | null>
+  // US trading date the quotes belong to (UTC date of the Yahoo ^GSPC bar). `date` is the TW
+  // pre-open date; readers join history as of us_session_date < TW business date (US-DATE-ALIGN).
+  us_session_date?: string | null
+  available_at?: string
   sox_close: number | null; sox_return: number | null; sox_ma5: number | null
   tsm_close: number | null; tsm_return: number | null; tsm_premium: number | null
   gspc_close: number | null; gspc_return: number | null
@@ -76,6 +80,12 @@ async function fetchHYSpread(apiKey: string): Promise<{ value: number; prevValue
 
 // ─── Main: 蒐集 + 存儲 ──────────────────────────────────────────────────────
 
+/** US trading date of a Yahoo daily bar: its timestamp falls inside the US session day in UTC. */
+export function usSessionDate(observedAt: string | null | undefined): string | null {
+  const timestamp = Date.parse(observedAt ?? '')
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString().slice(0, 10) : null
+}
+
 export function isReadyUSSignal(signal: any, date: string, now = paperExecutionNow()): signal is USSignal {
   return Boolean(signal && signal.date === date && Number.isFinite(signal.gspc_close) && Number.isFinite(signal.sox_close) &&
     Number.isFinite(signal.vix_close) && ['sox', 'gspc', 'vix'].every(key => {
@@ -130,9 +140,11 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
   if (bullSignals >= 2) sentiment = 'bullish'
   else if (bearSignals >= 2) sentiment = 'bearish'
 
+  const fetchedAt = paperExecutionDate().toISOString()
   const signal: USSignal = {
-    date: today, fetched_at: paperExecutionDate().toISOString(),
+    date: today, fetched_at: fetchedAt,
     source_times: { sox: sox?.observedAt ?? null, tsm: tsm?.observedAt ?? null, gspc: gspc?.observedAt ?? null, dxy: dxy?.observedAt ?? null, vix: vix?.observedAt ?? null, hy: hy?.observedAt ?? null },
+    us_session_date: usSessionDate(gspc?.observedAt), available_at: fetchedAt,
     sox_close: sox?.close ?? null, sox_return: soxReturn, sox_ma5: soxMa5,
     tsm_close: tsm?.close ?? null, tsm_return: tsmReturn, tsm_premium: null,  // 需台股開盤價對比
     gspc_close: gspc?.close ?? null, gspc_return: gspcReturn,
@@ -149,21 +161,24 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
   try {
     await databaseForDataDomain(env, 'market').prepare(`
       INSERT INTO us_market_signals (date, sox_close, sox_return, sox_ma5, tsm_close, tsm_return, tsm_premium,
-        gspc_close, gspc_return, dxy_close, dxy_return, hy_spread, hy_spread_chg, vix_close, sentiment)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        gspc_close, gspc_return, dxy_close, dxy_return, hy_spread, hy_spread_chg, vix_close, sentiment,
+        us_session_date, available_at, source_times)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(date) DO UPDATE SET
         sox_close=excluded.sox_close, sox_return=excluded.sox_return, sox_ma5=excluded.sox_ma5,
         tsm_close=excluded.tsm_close, tsm_return=excluded.tsm_return, tsm_premium=excluded.tsm_premium,
         gspc_close=excluded.gspc_close, gspc_return=excluded.gspc_return,
         dxy_close=excluded.dxy_close, dxy_return=excluded.dxy_return,
         hy_spread=excluded.hy_spread, hy_spread_chg=excluded.hy_spread_chg,
-        vix_close=excluded.vix_close, sentiment=excluded.sentiment, created_at=CURRENT_TIMESTAMP
+        vix_close=excluded.vix_close, sentiment=excluded.sentiment, created_at=CURRENT_TIMESTAMP,
+        us_session_date=excluded.us_session_date, available_at=excluded.available_at, source_times=excluded.source_times
     `).bind(today, signal.sox_close, signal.sox_return, signal.sox_ma5,
             signal.tsm_close, signal.tsm_return, signal.tsm_premium,
             signal.gspc_close, signal.gspc_return,
             signal.dxy_close, signal.dxy_return,
             signal.hy_spread, signal.hy_spread_chg,
-            signal.vix_close, signal.sentiment).run()
+            signal.vix_close, signal.sentiment,
+            signal.us_session_date ?? null, signal.available_at ?? null, JSON.stringify(signal.source_times ?? {})).run()
   } catch (e) { console.warn(`[USLeading] D1 write failed:`, e) }
 
   await assertOwner()

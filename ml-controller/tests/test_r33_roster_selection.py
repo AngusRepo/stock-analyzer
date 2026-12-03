@@ -316,6 +316,21 @@ def test_the_challenger_reader_fails_closed(meta, metric, reason):
         sel.load_challenger_oof(_challenger_manifest(raw, **metric), bucket=Bucket({"a/lgbm_mkt9.npz": raw}))
 
 
+def test_oof_only_mkt18_slots_are_never_read_or_admitted():
+    """X-DEC-HY: mkt18 folds run and stay in the cohort manifest, but are never roster candidates
+    (their artifact is not even downloaded; the Worker roster does not know the alias)."""
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS
+    assert set(sel.R33_OOF_ONLY_CHALLENGER_SLOTS) == {"lgbm_mkt18", "et_mkt18", "tabm_mkt18"}
+    assert not set(sel.R33_OOF_ONLY_CHALLENGER_SLOTS) & set(R33_CHALLENGER_SLOTS)
+    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT9"})
+    manifest = _challenger_manifest(raw)
+    manifest["windows"][0]["challenger_metrics"].update(
+        lgbm_mkt18={"status": "ready", "oof_artifact": "a/absent.npz", "artifact_checksum": "0" * 64},
+        tabm_mkt18={"status": "failed", "reason": "x"})
+    rows, att = sel.load_challenger_oof(manifest, bucket=Bucket({"a/lgbm_mkt9.npz": raw}))
+    assert {r["model_name"] for r in rows} == {"LightGBM_MKT9"} and set(att) == {"LightGBM_MKT9", "TabM_MKT0"}
+
+
 def test_an_unknown_challenger_slot_fails():
     manifest = {"cohort_id": "c1", "windows": [{"window_id": 0, "challenger_metrics": {"xgb_mkt9": {}}}]}
     with pytest.raises(ValueError, match="r33_challenger_slot_unknown:xgb_mkt9"):

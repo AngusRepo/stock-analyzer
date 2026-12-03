@@ -113,7 +113,7 @@ def test_contract_declares_the_seven_columns_and_mkt16():
     names = mc.arm_feature_names("mkt16")
     assert names[:138] == mc.arm_feature_names("mkt9") and names[138:] == EXTRA and len(names) == 145
     assert {f"{short}_mkt16" for short in ("lgbm", "et", "tabm")} <= set(mc.LIFECYCLE_SLOTS)
-    assert len(mc.LIFECYCLE_SLOTS) == 9
+    assert len(mc.LIFECYCLE_SLOTS) == 12  # 9 servable + 3 OOF-only mkt18 (X-DEC-HY)
 
 
 def test_mi_index_limit_down_is_read_from_the_decline_cell():

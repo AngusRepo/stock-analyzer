@@ -962,6 +962,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         marketRisk.marketOutlookUpsidePct,
     ),
     regimeFamily: String(marketRisk.regime_family ?? (marketRisk.regimeState as any)?.family ?? '').trim() || null,
+    regimeExposureAdjustment: cfg.regimePolicy?.exposureAdjustment ?? null,
     targetExposureCap: cb.targetExposurePct ?? null,
     blackTargetExposure: riskCfg.portfolio.blackTargetExposure,
     slotFloorCapByLevel: riskCfg.portfolio.slotFloorCapByLevel,

@@ -117,7 +117,7 @@ def test_compute_weekly_ic_reads_one_lifecycle_snapshot_after_predictions(monkey
     out = asyncio.run(model_pool.compute_weekly_ic(model_pool.ComputeWeeklyICRequest(run_date="2026-11-16")))
 
     assert order == ["predictions", "pool", "registry", "pointers"]
-    assert set(out["stage_s"]) == {"prediction_read", "lifecycle_read"}
+    assert set(out["stage_s"]) == {"prediction_read", "lifecycle_read", "serving_coverage"}
     assert set(out["per_model_ic"]) == set(tracked_model_names())
 
 
@@ -138,6 +138,9 @@ def test_compute_weekly_ic_writes_no_registry_live_gate(monkeypatch):
     monkeypatch.setattr(model_pool, "list_artifact_registry", lambda limit=100: [dict(r) for r in rows])
     monkeypatch.setattr(model_pool, "list_champion_pointers", lambda model_name=None: [])
     monkeypatch.setattr(registry.d1_client, "execute", execute)
+    tail_reads = []
+    monkeypatch.setattr(model_pool, "_load_serving_version_dates",
+                        lambda reqs, anchor: tail_reads.extend(reqs) or {})
 
     out = asyncio.run(model_pool.compute_weekly_ic(
         model_pool.ComputeWeeklyICRequest(run_date="2026-11-16", append_history=False)))

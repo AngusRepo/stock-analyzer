@@ -1,6 +1,6 @@
 import type { Bindings } from '../types'
 import { paperExecutionNow } from './paperExecutionScope'
-import { nextTwTradingDate } from './schedulerPolicy'
+import { isTwHoliday, nextTwTradingDate } from './schedulerPolicy'
 import { reusableHmmState } from './hmmLifecycle'
 import { controllerFetch, controllerJson } from './controllerClient'
 import { opsCorrelationHeaders } from './opsRuntimeScope'
@@ -216,15 +216,131 @@ export async function runModelIcRollingRefresh(env: Bindings, runDate?: string, 
     },
     timeoutMs: modelIcFetchTimeoutMs(budget.deadlineAt),
   })
-  return summarizeRollingIc(icData, runDate)
+  const maturity = await rollingIcMaturity(env.KV, icData, runDate)
+  const summary = summarizeRollingIc(icData, runDate, maturity)
+  const alert = rollingIcAlert(icData, runDate, maturity)
+  if (alert) {
+    // Never throws; one alert per state (KV marker `operator-alert:<key>`), a failed send retried by the next run.
+    const { operatorAlertEventKey, sendOperatorAlertOnce } = await import('./operatorAlert')
+    await sendOperatorAlertOnce(env, await operatorAlertEventKey('model-ic-rolling', alert.signature),
+      'model-ic-rolling', alert.message)
+  }
+  return summary
 }
 
 /**
  * The run itself completed, so the status stays success: model-ic-rolling is a required stage and
- * any other terminal status reads as overdue/blocked downstream. No computed model (expected for
- * weeks after each champion promotion, until the new version's labels mature) is carried by the
- * summary only: `attention=no_model_ic_computed`, `computed=0/N` and the per-model root causes.
+ * any other terminal status reads as overdue/blocked downstream. The IC state is carried by the
+ * summary (`computed=C/S`, `ic_state=`, `attention=no_model_ic_computed`, per-model root causes) and,
+ * when no serving model has an IC or a serving model is broken, by an operator alert (rollingIcAlert).
+ *
+ * Only serving models count (S): the controller marks names outside the published roster and
+ * challenger slots without a selected candidate `status=not_serving`.
+ * ic_state: ok = every serving model computed; maturing = the rest only wait for the serving version's
+ * labels (ROLLING_IC_MATURING_CAUSES) and are still inside their bound (rollingIcMaturity); degraded =
+ * any other cause (coverage_low included: ~600 names a day never fall short of min_samples while healthy),
+ * a wait past its bound (`<cause>_overdue`) or without the facts to bound it (`<cause>_unbounded`), or no
+ * serving model at all.
  */
+export const ROLLING_IC_MATURING_CAUSES: readonly string[] = ['date_coverage_low', 'awaiting_labels_for_serving_version']
+/** Per serving model in a maturing cause: trading sessions since the serving version's first prediction date
+ * (`elapsed`) against min_dates + the measured label lag (`limit`). */
+export type RollingIcMaturity = Record<string, { elapsed: number; limit: number }>
+type RollingIcState = { serving: [string, any][]; computed: [string, any][]; notServing: number
+  state: 'ok' | 'maturing' | 'degraded'; causes: Map<string, string> }
+
+/** Trading sessions d with start < d <= end (weekends and holiday KV / TWSE schedule excluded, isTwHoliday). */
+async function twSessionsBetween(kv: KVNamespace, start: string, end: string, memo: Map<string, boolean>): Promise<number> {
+  let sessions = 0
+  const last = Date.parse(`${end}T00:00:00Z`)
+  for (let t = Date.parse(`${start}T00:00:00Z`) + 86400_000, days = 0; t <= last && days < 400; t += 86400_000, days++) {
+    const day = new Date(t)
+    if (day.getUTCDay() === 0 || day.getUTCDay() === 6) continue
+    const iso = day.toISOString().slice(0, 10)
+    if (!memo.has(iso)) memo.set(iso, await isTwHoliday(kv, iso))
+    if (!memo.get(iso)) sessions++
+  }
+  return sessions
+}
+
+/**
+ * Bounds each maturing wait with D1 facts the controller returns (serving_version_coverage): the serving
+ * version's first prediction date and the model's newest label lag sample (prediction_date -> known_date).
+ * A model missing either fact, or an unreadable calendar, is left out and reads as `<cause>_unbounded`.
+ */
+export async function rollingIcMaturity(kv: KVNamespace | undefined, icData: any, runDate?: string): Promise<RollingIcMaturity> {
+  const out: RollingIcMaturity = {}
+  if (!kv) return out
+  const end = /^\d{4}-\d{2}-\d{2}$/.test(runDate ?? '') ? runDate! : new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const memo = new Map<string, boolean>()
+  const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+  for (const [name, value] of Object.entries(icData?.per_model_ic || {}) as [string, any][]) {
+    if (value?.status === 'computed' || value?.status === 'not_serving' || !ROLLING_IC_MATURING_CAUSES.includes(value?.root_cause)) continue
+    const coverage = value?.serving_version_coverage, sample = coverage?.label_lag_sample
+    const minDates = value?.evaluation_contract?.min_dates ?? icData?.min_dates
+    if (!isDate(coverage?.first_prediction_date) || !isDate(sample?.prediction_date) || !isDate(sample?.known_date)
+        || !Number.isSafeInteger(minDates)) continue
+    try {
+      const elapsed = await twSessionsBetween(kv, coverage.first_prediction_date, end, memo)
+      const lag = await twSessionsBetween(kv, sample.prediction_date, sample.known_date, memo)
+      out[name] = { elapsed, limit: minDates + lag }
+    } catch {
+      // unbounded: the summary and alert report it as degraded
+    }
+  }
+  return out
+}
+
+function rollingIcState(icData: any, maturity: RollingIcMaturity = {}): RollingIcState {
+  const entries = Object.entries(icData?.per_model_ic || {}) as [string, any][]
+  const serving = entries.filter(([, value]) => value?.status !== 'not_serving')
+  const computed = serving.filter(([, value]) => value?.status === 'computed')
+  const causes = new Map<string, string>()
+  let degraded = serving.length === 0, maturing = false
+  for (const [name, value] of serving) {
+    if (value?.status === 'computed') continue
+    const cause = summaryToken(value?.root_cause || value?.status || 'unknown')
+    const bound = maturity[name]
+    if (!ROLLING_IC_MATURING_CAUSES.includes(cause)) { degraded = true; causes.set(name, cause); continue }
+    if (!bound) { degraded = true; causes.set(name, `${cause}_unbounded`); continue }
+    if (bound.elapsed > bound.limit) { degraded = true; causes.set(name, `${cause}_overdue`); continue }
+    maturing = true
+    causes.set(name, cause)
+  }
+  return { serving, computed, notServing: entries.length - serving.length, causes,
+    state: degraded ? 'degraded' : maturing ? 'maturing' : 'ok' }
+}
+
+/** `(3/10d,7/15s)`: labelled serving dates against min_dates, sessions since the serving version's first
+ * prediction date against its bound; each part only when known. */
+function maturityProgress(value: any, bound?: { elapsed: number; limit: number }): string {
+  const have = value?.n_dates, need = value?.evaluation_contract?.min_dates
+  const parts = [
+    Number.isSafeInteger(have) && Number.isSafeInteger(need) ? `${have}/${need}d` : '',
+    bound ? `${bound.elapsed}/${bound.limit}s` : '',
+  ].filter(Boolean)
+  return parts.length ? `(${parts.join(',')})` : ''
+}
+
+/**
+ * The alert when no serving model has an IC or any serving model is degraded (also while others compute);
+ * null otherwise. `signature` (state + each pending model's effective cause, never counts that move daily)
+ * keys the once-per-event marker, so a wait that turns overdue is a new event.
+ */
+export function rollingIcAlert(icData: any, runDate?: string, maturity: RollingIcMaturity = {}): { signature: string; message: string } | null {
+  const { serving, computed, state, causes } = rollingIcState(icData, maturity)
+  if (computed.length > 0 && state !== 'degraded') return null
+  const pending = serving.filter(([, value]) => value?.status !== 'computed')
+    .map(([name, value]) => [summaryToken(name), causes.get(name) ?? 'unknown', maturityProgress(value, maturity[name])])
+  const signature = `${state}|${pending.map(([name, cause]) => `${name}=${cause}`).sort().join(',')}`
+  const lines = [
+    `滾動 IC ${state === 'maturing' ? '尚未有模型可算（等標籤成熟）' : '異常'}：run_date=${runDate ?? 'latest'} computed=${computed.length}/${serving.length} ic_state=${state}`,
+    serving.length === 0 ? '沒有任何 serving 模型（roster／pool 讀取異常）' : '',
+    ...pending.map(([name, cause, progress]) => `- ${name}: ${cause}${progress}`),
+    'live gate、auto-promotion、OBS-IC 都拿不到 serving 版本的 IC；不影響交易。',
+  ].filter(Boolean)
+  return { signature, message: lines.join('\n') }
+}
 // Per-section caps keep the summary well inside SCHEDULER_RUN_SUMMARY_MAX_CHARS; the full set is in
 // the controller response.
 const PRIOR_VERSION_IC_MAX = 24
@@ -235,16 +351,17 @@ function cappedList(items: string[], max: number, separator: string): string {
   return items.slice(0, max).join(separator) + (items.length > max ? `${separator}+${items.length - max}_more` : '')
 }
 
-export function summarizeRollingIc(icData: any, runDate?: string): string {
+export function summarizeRollingIc(icData: any, runDate?: string, maturity: RollingIcMaturity = {}): string {
   const entries = Object.entries(icData?.per_model_ic || {}) as [string, any][]
-  const computed = entries.filter(([, value]) => value?.status === 'computed')
+  const { serving, computed, notServing, state, causes } = rollingIcState(icData, maturity)
   const rootCauses: Record<string, number> = {}
   const uncomputed: string[] = []
-  for (const [name, value] of entries) {
+  for (const [name, value] of serving) {
     if (value?.status === 'computed') continue
-    const cause = summaryToken(value?.root_cause || value?.status || 'unknown')
+    const cause = causes.get(name) ?? 'unknown'
     rootCauses[cause] = (rootCauses[cause] ?? 0) + 1
-    uncomputed.push(`${summaryToken(name)}=${cause}`)
+    const progress = ROLLING_IC_MATURING_CAUSES.some((base) => cause.startsWith(base)) ? maturityProgress(value, maturity[name]) : ''
+    uncomputed.push(`${summaryToken(name)}=${cause}${progress}`)
   }
   const causeSummary = cappedList(Object.entries(rootCauses).sort(([a], [b]) => a.localeCompare(b))
     .map(([cause, n]) => `${cause}=${n}`), ROOT_CAUSE_LIST_MAX, ',') || 'none'
@@ -265,7 +382,8 @@ export function summarizeRollingIc(icData: any, runDate?: string): string {
         `${summaryToken(name)}@${summaryToken(version)}=${fixed(track.ic, 4)}(${count(track.n_dates)}d)`)
   }) : []
   const head = `rolling_ic owner=D1Registry run_date=${/^\d{4}-\d{2}-\d{2}$/.test(runDate ?? '') ? runDate : 'latest'}`
-    + ` n_rows=${count(icData?.n_rows_total)} computed=${computed.length}/${entries.length}${attention}`
+    + ` n_rows=${count(icData?.n_rows_total)} computed=${computed.length}/${serving.length}${attention} ic_state=${state}`
+    + (notServing ? ` not_serving=${notServing}` : '')
   const summary = `${head} root_causes=${causeSummary} | ${computedSummary}`
     + (prior.length ? ` | prior_version_ic ${cappedList(prior, PRIOR_VERSION_IC_MAX, ' ')}` : '')
     + (uncomputed.length ? ` | uncomputed ${cappedList(uncomputed, MODEL_LIST_MAX, ' ')}` : '')

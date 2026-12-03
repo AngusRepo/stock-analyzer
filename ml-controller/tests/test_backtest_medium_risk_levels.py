@@ -22,7 +22,7 @@ def _filled_shares(monkeypatch, l2, risk_level):
     attempts = engine.simulate_entries_for_date(
         dataset, '2026-08-25', '2026-08-26', [candidate], account,
         engine.PositionSizeParams(min_position_value=1), engine.SLTPParams(), engine.FeeParams(),
-        ml_predictions=SimpleNamespace(get=lambda *a: 0.9), buy_conf_threshold=0.5,
+        ml_predictions=SimpleNamespace(get=lambda *a: 0.9),
         l2_formula_cfg=l2, risk_level=risk_level,
         position_risk_distribution_cfg=position_risk_owner.formal_position_risk(RISK))
     filled = [a for a in attempts if a.status == 'filled']

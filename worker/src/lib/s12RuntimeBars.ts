@@ -98,7 +98,9 @@ const TW_SESSION_OPEN_MINUTE = 9 * 60
 const TW_SESSION_CLOSE_MINUTE = 13 * 60 + 30
 const S12_RESEARCH_READY_MINUTE = 15 * 60 + 30
 const S12_RESEARCH_ARTIFACT_DOMAIN = 's12_research_minute_bars'
-const S12_RESEARCH_ARTIFACT_SCHEMA = 's12-research-minute-bars-v2'
+// v3: bars carry minute-START labels (research end label - 60s), so the 13:30 auction bar is 13:29.
+// v2 artifacts hold end labels without the auction bar; they are never read back.
+const S12_RESEARCH_ARTIFACT_SCHEMA = 's12-research-minute-bars-v3'
 
 export interface S12ResearchUsageStatus {
   status: 'ok' | 'exhausted'
@@ -482,6 +484,7 @@ async function loadCachedS12ResearchBars(
        AND business_date <= date(?, '+7 days')
        AND producer_run_id LIKE ?
        AND status = 'ready'
+       AND schema_version = ?
      ORDER BY business_date ASC, created_at DESC
      LIMIT 1
   `).bind(
@@ -489,6 +492,7 @@ async function loadCachedS12ResearchBars(
     tradeDate,
     tradeDate,
     `shioaji-research:%:${symbol}`,
+    S12_RESEARCH_ARTIFACT_SCHEMA,
   ).first<{ r2_key?: string | null; checksum?: string | null; schema_version?: string | null; business_date?: string | null }>()
   if (!manifest?.r2_key || manifest.schema_version !== S12_RESEARCH_ARTIFACT_SCHEMA) return null
   const body = env.ARTIFACTS
@@ -569,11 +573,7 @@ async function fetchS12ResearchKbars(
         ) throw new Error(lastError)
       } else {
         const sourceRows = Array.isArray(document?.data) ? document.data : []
-        const bars = sourceRows
-          .map(s12KbarRowToBar)
-          .filter((bar): bar is IntradayRollingBar => bar != null)
-          .filter((bar) => twDateText(bar.startMs) <= tradeDate && isTwSessionTime(bar.startMs))
-          .sort((left, right) => left.startMs - right.startMs)
+        const bars = s12ResearchArtifactBars(sourceRows, symbol, tradeDate)
         if (!bars.length) throw new Error(`s12_research_service_empty:${symbol}:${tradeDate}`)
         await writeEvidenceArtifact(env, {
           domain: S12_RESEARCH_ARTIFACT_DOMAIN,
@@ -606,6 +606,7 @@ async function fetchS12ResearchKbars(
         lastError.includes('service_401') ||
         lastError.includes('service_403') ||
         lastError.includes('service_empty') ||
+        lastError.includes('legacy_close_label') ||
         lastError.includes('shioaji_research_bandwidth_exhausted')
       ) throw error
     }
@@ -671,11 +672,16 @@ export async function fetchS12ResearchKbarsBatch(
       continue
     }
     const sourceRows = Array.isArray(item.data) ? item.data : []
-    const bars = sourceRows
-      .map(s12KbarRowToBar)
-      .filter((bar): bar is IntradayRollingBar => bar != null)
-      .filter((bar) => twDateText(bar.startMs) <= tradeDate && isTwSessionTime(bar.startMs))
-      .sort((left, right) => left.startMs - right.startMs)
+    let bars: IntradayRollingBar[]
+    try {
+      bars = s12ResearchArtifactBars(sourceRows, symbol, tradeDate)
+    } catch (error) {
+      out.set(symbol, {
+        bars: [], cacheHit: false, cacheBusinessDate: null,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      continue
+    }
     if (!bars.length) {
       out.set(symbol, {
         bars: [], cacheHit: false, cacheBusinessDate: null,
@@ -720,6 +726,29 @@ export function s12KbarRowToBar(row: S12KbarRow): IntradayRollingBar | null {
     close,
     volume: Math.max(0, finiteNumber(row.volume) ?? 0),
   }
+}
+
+// shioaji-research (SDK api.kbars / tick warmup) labels a minute by its END: 09:01 is 09:00-09:01 and the
+// 13:30 closing auction is 13:29-13:30. Every Worker reader and isTwSessionTime use START labels, so the
+// research boundary converts exactly once here; the proxy streaming bars are start-labelled already.
+export function s12ResearchKbarRowToBar(row: S12KbarRow): IntradayRollingBar | null {
+  const bar = s12KbarRowToBar(row)
+  return bar ? { ...bar, startMs: bar.startMs - 60_000 } : null
+}
+
+/**
+ * Rows destined for the long-lived v3 R2 artifact. A research service that still emits the 13:30 closing
+ * auction as 21:30+08:00 (pre-fix _normalize_datetime) would make the artifact miss that bar for good, so
+ * such a reply is refused instead of cached (deploy order: research first, then the Worker).
+ */
+export function s12ResearchArtifactBars(rows: S12KbarRow[], symbol: string, tradeDate: string): IntradayRollingBar[] {
+  const parsed = rows.map(s12ResearchKbarRowToBar).filter((bar): bar is IntradayRollingBar => bar != null)
+  if (parsed.some((bar) => twTimeText(bar.startMs)?.slice(11, 16) === '21:29')) {
+    throw new Error(`s12_research_legacy_close_label:${symbol}:${tradeDate}`)
+  }
+  return parsed
+    .filter((bar) => twDateText(bar.startMs) <= tradeDate && isTwSessionTime(bar.startMs))
+    .sort((left, right) => left.startMs - right.startMs)
 }
 
 function kbarGranularity(bars: IntradayRollingBar[]): {
@@ -1208,8 +1237,9 @@ export async function loadOr15ResearchSessionBars(
   const cached = await env.KV.get(cacheKey)
   if (cached) {
     try {
-      const entry = JSON.parse(cached) as { minute?: number; bars?: IntradayRollingBar[] }
-      if (entry?.minute === minute && Array.isArray(entry.bars)) return entry.bars
+      const entry = JSON.parse(cached) as { minute?: number; label?: string; bars?: IntradayRollingBar[] }
+      // An untagged entry predates start labels; reading it would shift its bars a minute late.
+      if (entry?.minute === minute && entry.label === 'start' && Array.isArray(entry.bars)) return entry.bars
     } catch {
       // A malformed cache entry must not prevent a fresh, authoritative read.
     }
@@ -1221,11 +1251,11 @@ export async function loadOr15ResearchSessionBars(
   if (!response.ok) throw new Error(`or15_research_http_${response.status}`)
   const payload = await response.json() as { data?: S12KbarRow[] }
   const bars = (Array.isArray(payload.data) ? payload.data : [])
-    .map(s12KbarRowToBar)
+    .map(s12ResearchKbarRowToBar)
     .filter((bar): bar is IntradayRollingBar => bar != null)
     .filter((bar) => twDateText(bar.startMs) === tradeDate && isTwSessionTime(bar.startMs))
     .sort((a, b) => a.startMs - b.startMs)
-  await env.KV.put(cacheKey, JSON.stringify({ minute, bars }), { expirationTtl: 90 })
+  await env.KV.put(cacheKey, JSON.stringify({ minute, label: 'start', bars }), { expirationTtl: 90 })
   return bars
 }
 
@@ -1246,9 +1276,10 @@ export async function loadAtrTickWarmupBars(env: Bindings, symbol: string, trade
     || typeof row.volume !== 'number' || !Number.isFinite(row.volume) || row.volume < 0
     || Number(row.low) > Math.min(Number(row.open), Number(row.close))
     || Number(row.high) < Math.max(Number(row.open), Number(row.close)))) throw new Error('atr_tick_warmup_ohlcv_invalid')
-  const bars = payload.data.map(s12KbarRowToBar)
-  const firstEnd = Date.parse(`${tradeDate}T13:20:00+08:00`)
-  if (bars.some((bar, index) => bar == null || bar.startMs !== firstEnd + index * 60_000))
+  // The endpoint keeps SDK end labels (13:20..13:25); the Worker reads start labels (13:19..13:24).
+  const bars = payload.data.map(s12ResearchKbarRowToBar)
+  const firstStart = Date.parse(`${tradeDate}T13:19:00+08:00`)
+  if (bars.some((bar, index) => bar == null || bar.startMs !== firstStart + index * 60_000))
     throw new Error('atr_tick_warmup_minutes_invalid')
   return bars as IntradayRollingBar[]
 }
@@ -1262,10 +1293,10 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
   const byTime=new Set(bars.map(b=>b.startMs))
   if(completeUntil>open && Array.from({length:(completeUntil-open)/60_000},(_,i)=>open+i*60_000).every(t=>byTime.has(t)))
     return {bars,source:'streaming_start_label',error:null}
-  // SDK api.kbars uses closing timestamps (09:01 represents 09:00–09:01).
+  // Research bars arrive start-labelled (converted once at the research boundary).
   // Never infer the label from whether a missing opening minute happens to exist.
   const history=await loadOr15ResearchSessionBars(env,symbol,tradeDate)
-  return {bars:history.map(b=>({...b,startMs:b.startMs-60_000})),source:'research_end_label_normalized',error:null}
+  return {bars:history,source:'research_start_label',error:null}
 }
 
 export async function loadOr15AuthoritativeMinuteBars(
@@ -1404,7 +1435,12 @@ export async function loadS12IntradayBaseBars(
     }
     if (kbars.bars.length > 0 && diagnostics.kbars_unusable_reason == null) {
       const latestPersistedMs = canonicalMinuteBars.bars[canonicalMinuteBars.bars.length - 1]?.startMs ?? null
-      const persistence = await appendCanonicalIntradayMinuteBars(env, symbol, tradeDate, kbars.bars, latestPersistedMs)
+      // intraday_minute_bars rows are stamped as streaming-accumulator bars. Research bars (today after 15:30)
+      // are another source: appending them after the last streaming minute would leave a row whose label
+      // depends on which Worker version wrote it, so only the streaming accumulator persists.
+      const persistence = String(kbars.diagnostics.kbars_provider ?? '').startsWith('shioaji_streaming_tick_accumulator')
+        ? await appendCanonicalIntradayMinuteBars(env, symbol, tradeDate, kbars.bars, latestPersistedMs)
+        : { appended: 0, error: null }
       const bars = mergeS12CurrentSessionBars(canonicalMinuteBars.bars, kbars.bars, eventBars)
       const continuityRestored = canonicalMinuteBars.bars.some((bar) => (
         kbars.bars.length === 0 || bar.startMs < kbars.bars[0].startMs

@@ -1,0 +1,11 @@
+-- OPB cutover warm start in the independent replay job (research evidence only): its own
+-- receipt field, so the Worker tells live replay outcomes (the existing *_dates_json
+-- columns) from warm-start outcomes. JSON object: status (running|ok|failed|skipped),
+-- reason, cutover_signal_date, cutover_provisional, booked_days, max_observations,
+-- progress, rejected_total, deferred_dates, failed_dates, rejected_dates, pending_dates.
+-- '{}' = no warm start in that execution (every row written before this migration).
+-- An execution that runs the warm start writes two rows: the live receipt first
+-- (warm_start {"status":"running"}, complete=0) and then execution_id || '/warm_start'
+-- with the final state. Additive; existing rows keep '{}'. Rollback: the column is
+-- ignored by older readers (they select named columns); D1 keeps it.
+ALTER TABLE l4_opb_arm_replay_runs_v1 ADD COLUMN warm_start_json TEXT NOT NULL DEFAULT '{}';

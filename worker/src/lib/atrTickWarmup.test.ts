@@ -20,10 +20,11 @@ test('verified 3004 zero-trade tail repairs TR without auction or price-basis ch
       assert.equal((init?.headers as Record<string, string>).Authorization, 'Bearer test-token')
       return Response.json(verified)
     }
+    // The endpoint's SDK end labels 13:20..13:25 come back as start labels 13:19..13:24, converted once.
     const bars = await loadAtrTickWarmupBars(env, '3004', '2026-10-06')
-    const starts = bars.map(bar => ({ ...bar, startMs: bar.startMs - 60_000 }))
-    assert.equal(previousAtrTR(starts, '2026-10-06', 121.5, 121.5), 0.5)
-    assert.equal(previousAtrTR(starts, '2026-10-06', 121.5, 60.75), 0.25)
+    assert.deepEqual(bars.map(bar => bar.startMs), rows.map((_, index) => Date.parse(`2026-10-06T13:${19 + index}:00+08:00`)))
+    assert.equal(previousAtrTR(bars, '2026-10-06', 121.5, 121.5), 0.5)
+    assert.equal(previousAtrTR(bars, '2026-10-06', 121.5, 60.75), 0.25)
   } finally { globalThis.fetch = original }
 })
 

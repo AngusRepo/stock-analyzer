@@ -41,6 +41,21 @@ R2_BUCKET = "stockvision-artifacts"
 PROFIT_EXIT_REASONS = {"tp1", "tp2", "tp3", "time_exit"}
 WRANGLER_AUTH_FILE = Path.home() / "AppData/Roaming/xdg.config/.wrangler/config/default.toml"
 HORIZON_MINUTES = (30, 60, 120)
+# Worker S12 research artifacts. v2 stored the SDK minute-END label in `startMs` and never held the 13:30
+# closing auction; v3 stores the true minute START (the auction is 13:29). This evaluator keys every bar by
+# its END (when its close was known), so v2 results are unchanged and v3 adds the auction close.
+RESEARCH_BAR_END_OFFSET_MS = {
+    "s12-research-minute-bars-v2": 0,
+    "s12-research-minute-bars-v3": 60_000,
+}
+
+
+def research_artifact_matches(document: dict[str, Any], manifest: dict[str, Any]) -> bool:
+    return (
+        document.get("schema_version") in RESEARCH_BAR_END_OFFSET_MS
+        and str(document.get("business_date")) == str(manifest.get("business_date"))
+        and isinstance(document.get("payload", {}).get("bars"), list)
+    )
 
 
 def load_manifests(
@@ -125,11 +140,7 @@ async def download_artifacts(
                 if not expected or actual != expected:
                     raise RuntimeError("checksum_mismatch")
                 document = response.json()
-                if (
-                    document.get("schema_version") != "s12-research-minute-bars-v2"
-                    or str(document.get("business_date")) != str(manifest.get("business_date"))
-                    or not isinstance(document.get("payload", {}).get("bars"), list)
-                ):
+                if not research_artifact_matches(document, manifest):
                     raise RuntimeError("artifact_contract_mismatch")
                 documents[key] = document
             except Exception as exc:
@@ -151,23 +162,33 @@ def build_post_exit_samples(
     documents: dict[str, dict[str, Any]],
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     bars_by_symbol: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
-    for manifest in manifests:
+    # v3 last: where a v2 and a v3 artifact overlap, the v3 bars (with the auction) win.
+    v3_last = sorted(
+        manifests,
+        key=lambda manifest: RESEARCH_BAR_END_OFFSET_MS.get(
+            str(documents.get(str(manifest["r2_key"]), {}).get("schema_version")), 0
+        ),
+    )
+    for manifest in v3_last:
         key = str(manifest["r2_key"])
         document = documents.get(key)
         if not document:
             continue
+        end_offset_ms = RESEARCH_BAR_END_OFFSET_MS.get(str(document.get("schema_version")))
+        if end_offset_ms is None:
+            continue
         symbol = str(document.get("payload", {}).get("symbol") or _manifest_symbol(manifest))
         for bar in document.get("payload", {}).get("bars", []):
             try:
-                start_ms = int(bar["startMs"])
+                end_ms = int(bar["startMs"]) + end_offset_ms  # artifact field name, label per schema
                 close = float(bar["close"])
                 high = float(bar["high"])
                 low = float(bar["low"])
             except (KeyError, TypeError, ValueError):
                 continue
             if all(math.isfinite(value) and value > 0 for value in (close, high, low)):
-                bars_by_symbol[symbol][start_ms] = {
-                    "startMs": start_ms,
+                bars_by_symbol[symbol][end_ms] = {
+                    "endMs": end_ms,
                     "close": close,
                     "high": high,
                     "low": low,
@@ -183,8 +204,8 @@ def build_post_exit_samples(
             unavailable["invalid_exit_identity"] += 1
             continue
         future = sorted(
-            (bar for start_ms, bar in bars_by_symbol.get(symbol, {}).items() if start_ms > exit_ms),
-            key=lambda bar: int(bar["startMs"]),
+            (bar for end_ms, bar in bars_by_symbol.get(symbol, {}).items() if end_ms > exit_ms),
+            key=lambda bar: int(bar["endMs"]),
         )
         if not future:
             unavailable["no_post_exit_bars"] += 1
@@ -194,21 +215,21 @@ def build_post_exit_samples(
         sample["exit_tw_date"] = exit_tw_date
         for minutes in HORIZON_MINUTES:
             deadline = exit_ms + minutes * 60_000
-            eligible = [bar for bar in future if int(bar["startMs"]) <= deadline]
+            eligible = [bar for bar in future if int(bar["endMs"]) <= deadline]
             sample[f"continuation_{minutes}m"] = (
                 float(eligible[-1]["close"] / exit_price - 1.0) if eligible else None
             )
-        same_session = [bar for bar in future if _tw_date(int(bar["startMs"])) == exit_tw_date]
-        later_sessions = [bar for bar in future if _tw_date(int(bar["startMs"])) > exit_tw_date]
+        same_session = [bar for bar in future if _tw_date(int(bar["endMs"])) == exit_tw_date]
+        later_sessions = [bar for bar in future if _tw_date(int(bar["endMs"])) > exit_tw_date]
         sample["continuation_session_close"] = (
             float(same_session[-1]["close"] / exit_price - 1.0) if same_session else None
         )
-        next_session_date = min((_tw_date(int(bar["startMs"])) for bar in later_sessions), default=None)
-        next_session = [bar for bar in later_sessions if _tw_date(int(bar["startMs"])) == next_session_date]
+        next_session_date = min((_tw_date(int(bar["endMs"])) for bar in later_sessions), default=None)
+        next_session = [bar for bar in later_sessions if _tw_date(int(bar["endMs"])) == next_session_date]
         sample["continuation_next_session_close"] = (
             float(next_session[-1]["close"] / exit_price - 1.0) if next_session else None
         )
-        horizon_60 = [bar for bar in future if int(bar["startMs"]) <= exit_ms + 60 * 60_000]
+        horizon_60 = [bar for bar in future if int(bar["endMs"]) <= exit_ms + 60 * 60_000]
         sample["post_exit_mfe_60m"] = (
             float(max(bar["high"] for bar in horizon_60) / exit_price - 1.0) if horizon_60 else None
         )

@@ -52,7 +52,13 @@ def _artifact_meta(alias, blocks, days):
 
 
 def test_the_nine_aliases_are_the_fold_slots_and_their_base_families():
-    assert set(R33_CHALLENGER_MODELS) == {slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
+    from services.r33_roster_selection import R33_OOF_ONLY_CHALLENGER_ARMS
+    assert mc.OOF_ONLY_ARMS == R33_OOF_ONLY_CHALLENGER_ARMS  # the controller skips exactly these slots
+    oof_only = {slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()
+                if slot["payload_config"]["market_conditioner_arm"] in mc.OOF_ONLY_ARMS}
+    assert set(R33_CHALLENGER_MODELS) | oof_only == {
+        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
+    assert not set(R33_CHALLENGER_MODELS) & oof_only
     for alias in R33_CHALLENGER_MODELS:
         family, arm = release.challenger_base(alias)
         assert mc.oof_alias(family, arm) == alias and release.RELEASE_FUNCTIONS[family]
@@ -63,7 +69,8 @@ def test_the_nine_aliases_are_the_fold_slots_and_their_base_families():
 
 def test_arm_feature_counts_match_the_contract_and_the_controller_profiles():
     from services.active8_release_model_profiles import MARKET_CONDITIONER_ARM_FEATURE_COUNTS
-    contract = mc.load_contract()["arms"]
+    # The controller pins the servable arms only; an OOF-only arm (mkt18) is never a served artifact.
+    contract = {arm: spec for arm, spec in mc.load_contract()["arms"].items() if arm not in mc.OOF_ONLY_ARMS}
     assert MARKET_CONDITIONER_ARM_FEATURE_COUNTS == {arm: int(spec["feature_count"]) for arm, spec in contract.items()}
     assert {arm: len(mc.arm_feature_names(arm)) for arm in contract} == MARKET_CONDITIONER_ARM_FEATURE_COUNTS
 
@@ -339,7 +346,8 @@ def test_challenger_evidence_reads_the_walk_forward_slot_key_not_the_alias():
     assert release.challenger_promotion_evidence(aliased, _date_ics, _fake_evidence) == {}
     assert release._slot_of("TabM_MKT16") == "tabm_mkt16" and release._alias_of("lgbm_mkt0") == "LightGBM_MKT0"
     from app.alpha_model_roster import R33_CHALLENGER_SLOTS
-    assert {slot: release._alias_of(slot) for slot in mc.LIFECYCLE_SLOTS} == R33_CHALLENGER_SLOTS
+    assert {slot: release._alias_of(slot) for slot in mc.LIFECYCLE_SLOTS
+            if mc.LIFECYCLE_SLOTS[slot]["payload_config"]["market_conditioner_arm"] not in mc.OOF_ONLY_ARMS} == R33_CHALLENGER_SLOTS
 
 
 def test_challenger_evidence_with_the_real_builder_uses_the_base_family_policy():

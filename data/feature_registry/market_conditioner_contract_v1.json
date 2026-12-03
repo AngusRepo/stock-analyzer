@@ -99,7 +99,7 @@
       "group": "us_credit",
       "in_formal131": false,
       "status": "excluded_with_reason",
-      "reason": "FRED OAS is published about t+1 US with no release vintage; the capture writes None and prep would train on 0"
+      "reason": "FRED OAS is published about t+1 US with no release vintage, and since April 2026 FRED/ALFRED keep only three years of it (first observation 2023-12-04, measured 2026-12-02), so the 2020-05 capture start has no source; the capture writes None and prep would train on 0. The HY credit proxy columns us_hy_proxy_chg_5d/20d (block us_credit) carry the signal instead"
     },
     {
       "feature_id": "us_hy_spread_chg",
@@ -107,7 +107,35 @@
       "group": "us_credit",
       "in_formal131": false,
       "status": "excluded_with_reason",
-      "reason": "FRED OAS is published about t+1 US with no release vintage; the capture writes None and prep would train on 0"
+      "reason": "FRED OAS is published about t+1 US with no release vintage, and since April 2026 FRED/ALFRED keep only three years of it (first observation 2023-12-04, measured 2026-12-02), so the 2020-05 capture start has no source; the capture writes None and prep would train on 0. The HY credit proxy columns us_hy_proxy_chg_5d/20d (block us_credit) carry the signal instead"
+    },
+    {
+      "feature_id": "us_hy_proxy_chg_5d",
+      "role": "market_conditioner",
+      "group": "us_credit",
+      "in_formal131": false,
+      "status": "available",
+      "block": "us_credit",
+      "source": "training_us_credit.json + us_credit/{hyg,iei}.json (Yahoo v8 chart dividend-adjusted close (adjclose) of HYG and IEI; services.training_us_credit_capture, optional sidecar, sha256 sealed in its receipt)",
+      "definition": "-(ln(HYG/IEI)[u] - ln(HYG/IEI)[u-5]) over US sessions where both have a close; u = latest such US date strictly before the TW date d (at most 7 calendar days stale, else the block fails); positive = HY underperforming duration-matched Treasuries (spread widening); null before 5 US sessions of history",
+      "pit_rule": "US date strictly before TW date, as us_quotes; exchange closes are final at the US close; retrospective vendor values, not original vintages",
+      "proxy_evidence": "2023-12-04..2026-11-30 (750 common days), corr with the FRED BAMLH0A0HYM2 change over the same horizon: 5d -0.892, 20d -0.930 for ln(HYG/IEI) (sign flipped here)",
+      "worker_difference": "the Worker/payload_builder us_hy_spread is FRED OAS (usLeading.ts); these columns are a different quantity and never read it",
+      "null_fill": null
+    },
+    {
+      "feature_id": "us_hy_proxy_chg_20d",
+      "role": "market_conditioner",
+      "group": "us_credit",
+      "in_formal131": false,
+      "status": "available",
+      "block": "us_credit",
+      "source": "training_us_credit.json + us_credit/{hyg,iei}.json (Yahoo v8 chart dividend-adjusted close (adjclose) of HYG and IEI; services.training_us_credit_capture, optional sidecar, sha256 sealed in its receipt)",
+      "definition": "-(ln(HYG/IEI)[u] - ln(HYG/IEI)[u-20]) over US sessions where both have a close; u = latest such US date strictly before the TW date d (at most 7 calendar days stale, else the block fails); positive = HY underperforming duration-matched Treasuries (spread widening); null before 20 US sessions of history",
+      "pit_rule": "US date strictly before TW date, as us_quotes; exchange closes are final at the US close; retrospective vendor values, not original vintages",
+      "proxy_evidence": "2023-12-04..2026-11-30 (750 common days), corr with the FRED BAMLH0A0HYM2 change over the same horizon: 5d -0.892, 20d -0.930 for ln(HYG/IEI) (sign flipped here)",
+      "worker_difference": "the Worker/payload_builder us_hy_spread is FRED OAS (usLeading.ts); these columns are a different quantity and never read it",
+      "null_fill": null
     },
     {
       "feature_id": "bull_alignment_pct",
@@ -270,6 +298,30 @@
       "drop": [],
       "feature_count": 145,
       "note": "mkt9 plus seven columns derived from the sealed capture files the prep already binds (W4a_missing11 §2.2). null_fill null leaves warm-up days NaN for the trainer's own handling."
+    },
+    "mkt18": {
+      "base": "FEATURES131",
+      "add": [
+        "market_return_1d",
+        "market_return_5d",
+        "market_bias_20d",
+        "us_vix",
+        "us_sox_return",
+        "us_gspc_return",
+        "us_dxy_return",
+        "limit_down_count",
+        "limit_down_pct",
+        "adl_value",
+        "adl_trend_numeric",
+        "bull_alignment_pct",
+        "foreign_net_5d_market",
+        "foreign_consecutive_sell",
+        "us_hy_proxy_chg_5d",
+        "us_hy_proxy_chg_20d"
+      ],
+      "drop": [],
+      "feature_count": 147,
+      "note": "mkt16 plus the HY credit proxy (X-DEC-HY, 2026-12-02). Its us_credit block reads an optional capture sidecar the prep manifest does not bind: without the sidecar only mkt18 is unsupported, never mkt0/mkt9/mkt16."
     }
   },
   "extension": "A further column joins by declaring it status=available with the block that derives it (history: read_market_history must emit its history_key; other blocks: app.market_conditioner.BLOCK_BUILDERS) and its null_fill, then listing it in an arm's add. Columns without a sealed PIT source stay unavailable.",

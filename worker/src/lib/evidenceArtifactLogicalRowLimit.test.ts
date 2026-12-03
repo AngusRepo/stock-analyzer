@@ -105,3 +105,23 @@ void (async () => {
 
   console.log('evidence artifact logical row-limit contract passed')
 })()
+
+{
+  // The controller node-runner writes S12 research bars through this route: v3 (start labels) from the current
+  // image, v2 (end labels) from an older image during a release or rollback. Anything else is refused.
+  const s12Research = {
+    domain: 's12_research_minute_bars',
+    businessDate: '2026-12-02',
+    producerRunId: 'shioaji-research:2026-12-02:2330',
+    retentionClass: 'raw_market_unreferenced',
+    rowCount: 1,
+    payload: { symbol: '2330', provider: 'shioaji_research_service_batch', bars: [{ startMs: 0 }] },
+  }
+  for (const schemaVersion of ['s12-research-minute-bars-v2', 's12-research-minute-bars-v3']) {
+    assert.equal(parseScreenerArtifactInput({ ...s12Research, schemaVersion }).schemaVersion, schemaVersion)
+  }
+  assert.throws(
+    () => parseScreenerArtifactInput({ ...s12Research, schemaVersion: 's12-research-minute-bars-v1' }),
+    /invalid screener schemaVersion/,
+  )
+}

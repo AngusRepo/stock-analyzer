@@ -33,11 +33,16 @@ def validate_settings(settings: dict, exogenous: bool) -> None:
         raise ValueError("timexer_unapproved_asof_policy")
 
 
-def official_model(settings: dict, exogenous: bool):
+def official_model(settings: dict, exogenous: bool, *, exogenous_count: int | None = None):
+    """exogenous_count: a market research arm's exogenous width (app.research_market_arms); None is the
+    formal feature count."""
     from .vendor.timexer.models.TimeXer import Model
     validate_settings(settings, exogenous)
+    if exogenous_count is not None and not exogenous:
+        raise ValueError("timexer_exogenous_count_without_exogenous")
+    width = feature_count(timexer_semantic(settings)) if exogenous_count is None else int(exogenous_count)
     return Model(SimpleNamespace(**ARCHITECTURE, features="MS" if exogenous else "M",
-        task_name="short_term_forecast", enc_in=(feature_count(timexer_semantic(settings)) + 1) if exogenous else 1,
+        task_name="short_term_forecast", enc_in=(width + 1) if exogenous else 1,
         factor=5, embed="timeF", freq="d", activation="gelu"))
 
 

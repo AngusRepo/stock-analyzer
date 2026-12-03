@@ -55,8 +55,16 @@ def extra_block(days=DAYS, seed=13):
     return mc.seal_block("capture_extra", columns, values, capture_id="cap")
 
 
+def credit_block(days=DAYS, seed=17):
+    rng = np.random.default_rng(seed)
+    columns = [n for n, row in mc._declared().items() if row.get("block") == "us_credit"]
+    values = {d: [None if i < 20 and j else float(v) for j, v in enumerate(rng.normal(0, 0.01, size=len(columns)))]
+              for i, d in enumerate(days)}
+    return mc.seal_block("us_credit", columns, values, capture_id="cap")
+
+
 def market_blocks():
-    return {"history": history_block(), "capture_extra": extra_block()}
+    return {"history": history_block(), "capture_extra": extra_block(), "us_credit": credit_block()}
 
 
 def _raw(function):
@@ -122,7 +130,7 @@ def test_contract_declares_the_market_columns_and_the_degenerate_fingerprint():
                          for k, v in fingerprint.items())]
     assert degenerate == contract["degenerate_triage"]["features"] and len(degenerate) == 34
     declared = {row["feature_id"]: row for row in contract["features"]}
-    assert len(declared) == 20 and all(row["role"] == "market_conditioner" for row in declared.values())
+    assert len(declared) == 22 and all(row["role"] == "market_conditioner" for row in declared.values())
     assert {n for n, r in declared.items() if r["in_formal131"]} == {"advance_ratio", "us_sentiment_score"}
     for arm in contract["arms"].values():
         assert all(declared[name]["status"] == "available" for name in arm["add"])
@@ -225,7 +233,7 @@ def test_orchestrator_isolates_market_challengers_from_the_release_folds():
     assert "gate.track(wid, gpu=" in source
     assert 'trainer, slot_payload, budget_s=None, gate=gate, ticket=ticket' in source
     assert 'market_state["gate"].champion_done.set()' in source
-    assert 'arms=list(GPU_ARM_ORDER)' in source and mc.GPU_ARM_ORDER == ("mkt16", "mkt9", "mkt0")
+    assert 'arms=list(GPU_ARM_ORDER)' in source and mc.GPU_ARM_ORDER == ("mkt16", "mkt9", "mkt0", "mkt18")
     assert sorted(mc.GPU_ARM_ORDER) == sorted(mc.ARMS)
     assert 'payload.get("challenger_models_disabled")' in source
     assert mc.TAIL_CAP_S == 45 * 60
@@ -235,11 +243,13 @@ def test_orchestrator_isolates_market_challengers_from_the_release_folds():
 
 
 # Champion path: Modal wrappers byte-identical to 03727129 (train_wf_tree_window: plus the R33 memory=16384;
+# re-pinned 2026-12-02 when its request fields moved to app.wf_tree_fold.wf_tree_request_fields for the C28-11
+# research tree arms, same fields and defaults: pinned by test_research_tree.test_formal_request_fields_unchanged;
 # train_tabm_universal: re-pinned 2026-11-18 on e69159a9 plus container_elapsed_s bookkeeping, timing only;
 # its champion OOF through the wrapper is pinned by test_full_fit_lifecycle_parallel) and training results
 # identical with challengers off.
 CHAMPION_WRAPPER_SHA256 = {
-    "train_wf_tree_window": "a26499f9d182602537ef151efa4cffa122a657ad6693f0fac50dc03278d69ef6",
+    "train_wf_tree_window": "1c6ba69d19543fca9c79bb92b63bd902a76ff76ead8de31b0f681e00b95ecf91",
     "train_tabm_universal": "ab36c585e01ed1413491998a47fbacbd1b9e6101e06465456b7802a1ce994d54",
 }
 

@@ -11,7 +11,7 @@ const CONTROLLER_CAP = 4
 const noWorkerCount = (kv: Map<string, string>) => assert.ok(![...kv.keys()].some(k => /spawn/.test(k)), 'no Worker count')
 
 type Receipt = { status: string; complete: number; progress: number; failed_dates_json: string; deferred_dates_json: string;
-  rejected_dates_json: string; missing_price_dates_json: string; finished_at: string }
+  rejected_dates_json: string; missing_price_dates_json: string; finished_at: string; warm_start_json?: string }
 
 function harness(respond: (body: any) => Response | Promise<Response>) {
   const kv = new Map<string, string>()
@@ -102,6 +102,39 @@ test('rejected days complete the date but carry an attention mark on every tick,
         classifySchedulerSummary(base + ' signal_date=2026-11-19'))
     }
     assert.equal(classifySchedulerSummary('opb_replay=ok rejected=2 attention=opb_replay_rejected:2'), 'success')
+  } finally { globalThis.fetch = original }
+})
+
+test('the cutover warm start reports in its own field and tokens, never as live replay days', async () => {
+  const original = globalThis.fetch
+  try {
+    const h = harness(() => { throw new Error('must not dispatch a completed date') })
+    h.state.receipt = receipt({ warm_start_json: JSON.stringify({ status: 'ok', booked_days: 3, rejected_dates: ['2026-11-05'],
+      failed_dates: ['2026-11-04'], deferred_dates: [], pending_dates: ['2026-11-18'] }) })
+    const summary = await dispatchIndependentOpbReplay(h.env, '2026-11-19')
+    assert.equal(summary, 'opb_replay=ok attention=opb_warm_rejected:1,opb_warm_failed:1')
+    assert.equal(await dispatchIndependentOpbReplay(h.env, '2026-11-19'),
+      'opb_replay=already_done attention=opb_warm_rejected:1,opb_warm_failed:1')
+    const meta = JSON.parse((h.logs[0] as string[])[3])
+    assert.deepEqual([meta.failed_dates, meta.rejected_dates], [[], []])        // live fields stay live
+    assert.equal(meta.warm_start.status, 'ok')
+    assert.equal(classifySchedulerSummary(summary), 'success')
+    // A warm start with nothing to report (or a row from before learning 0077) stays info.
+    for (const warm of [JSON.stringify({ status: 'ok', booked_days: 20 }), '{}', undefined]) {
+      const quiet = harness(() => { throw new Error('no dispatch') })
+      quiet.state.receipt = receipt(warm === undefined ? {} : { warm_start_json: warm })
+      assert.equal(await dispatchIndependentOpbReplay(quiet.env, '2026-11-19'), 'opb_replay=ok')
+      assert.equal((quiet.logs[0] as string[])[0], 'info')
+    }
+    // Failed before any day; and an execution that died inside the warm start (its live receipt,
+    // written first, is the newest: incomplete, so another execution is started).
+    const failed = harness(() => { throw new Error('no dispatch') })
+    failed.state.receipt = receipt({ warm_start_json: JSON.stringify({ status: 'failed', reason: 'ValueError:x' }) })
+    assert.equal(await dispatchIndependentOpbReplay(failed.env, '2026-11-19'), 'opb_replay=ok attention=opb_warm_run_failed')
+    const died = harness(() => Response.json({ status: 'spawned', execution_id: 'e2' }))
+    died.state.receipt = receipt({ complete: 0, warm_start_json: '{"status":"running"}' })
+    assert.equal(await dispatchIndependentOpbReplay(died.env, '2026-11-19'), 'opb_replay=spawned')
+    assert.match(JSON.stringify(died.logs), /warm_start/)
   } finally { globalThis.fetch = original }
 })
 

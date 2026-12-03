@@ -49,13 +49,20 @@ function riskReasonLabel(raw: unknown): string {
   return humanizeId(raw, RISK_REASON_LABELS, '風控檢查')
 }
 
+// 狀態文字與模擬交易室同一組（pendingBuyExecutionUi）；tone 對應：error→fail、warn→warn、ok→ok、info／neutral→na。
 const EXECUTION_STATUS: Record<string, { label: string; tone: StatusTone }> = {
-  pending: { label: '待開盤', tone: 'na' },
+  pending: { label: '待盤中檢查', tone: 'na' },
+  checked_waiting: { label: '盤中已檢查，等待條件', tone: 'warn' },
+  submitted: { label: '已送出委託', tone: 'na' },
+  requoted: { label: '已重新報價', tone: 'warn' },
+  partially_filled: { label: '部分成交', tone: 'warn' },
+  stale_quote: { label: '報價過舊', tone: 'warn' },
+  quote_unavailable: { label: '報價不可用', tone: 'fail' },
   filled: { label: '已成交', tone: 'ok' },
-  skipped: { label: '略過', tone: 'warn' },
-  cancelled: { label: '取消', tone: 'warn' },
-  expired: { label: '過期', tone: 'warn' },
-  rejected: { label: '被拒', tone: 'fail' },
+  skipped: { label: '已略過', tone: 'na' },
+  cancelled: { label: '已取消', tone: 'na' },
+  expired: { label: '已逾時', tone: 'na' },
+  rejected: { label: '已拒絕', tone: 'fail' },
 }
 
 const VERDICT: Record<string, { label: string; tone: StatusTone }> = {
@@ -104,11 +111,6 @@ function pctText(value: unknown, digits = 1): string {
 function signedPctText(value: unknown, digits = 1): string {
   const n = finite(value)
   return n == null ? '—' : `${n > 0 ? '+' : ''}${(n * 100).toFixed(digits)}%`
-}
-
-function priceText(value: unknown): string {
-  const n = finite(value)
-  return n == null || n <= 0 ? '—' : formatNumber(n, n >= 100 ? 1 : 2)
 }
 
 const WEEKDAY = ['日', '一', '二', '三', '四', '五', '六']
@@ -215,27 +217,6 @@ function debateRounds(item: any | null): boolean[] {
   return [1, 2].map((round) => turns.some((turn: any) => Number(turn?.round) === round && typeof turn?.summary === 'string' && turn.summary.trim()))
 }
 
-function PriceLadder({ item }: { item: any | null }) {
-  const stop = finite(item?.ml_stop_loss)
-  const limit = finite(item?.ml_entry_price)
-  const target = finite(item?.ml_target1)
-  const now = finite(item?.market_price?.price)
-  const points = [stop, limit, target, now].filter((v): v is number => v != null && v > 0)
-  if (stop == null || target == null || points.length < 2) return <span className="text-[#5b6272]">—</span>
-  const lo = Math.min(...points) * 0.98
-  const hi = Math.max(...points) * 1.02
-  const at = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`
-  return (
-    <span className="relative inline-block h-3.5 w-[120px] align-middle" title={`停損 ${priceText(stop)}・限價 ${priceText(limit)}・目標 ${priceText(target)}${now != null ? `・現價 ${priceText(now)}` : ''}`}>
-      <span className="absolute inset-x-0 top-[6px] h-[2px] bg-white/10" />
-      <span className="absolute top-[2px] h-[10px] w-[2px] bg-fail" style={{ left: at(stop) }} />
-      {limit != null && <span className="absolute top-[2px] h-[10px] w-[2px] bg-slate-400" style={{ left: at(limit) }} />}
-      <span className="absolute top-[2px] h-[10px] w-[2px] bg-up" style={{ left: at(target) }} />
-      {now != null && <span className="absolute top-[3px] -ml-1 h-2 w-2 rounded-full bg-[#f5f7fb]" style={{ left: at(now) }} />}
-    </span>
-  )
-}
-
 function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: {
   rows: BuyRow[]
   selected: string | null
@@ -252,7 +233,7 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
       <table className="hidden w-full text-[0.8125rem] md:table [&_td]:px-2 [&_td]:py-1.5 [&_th]:px-2 [&_th]:py-1.5 [&_th]:font-normal">
         <thead>
           <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
-            <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th><th>價格梯（停損・限價・目標）</th>
+            <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th>
             <th className="text-right">五日 EV</th><th>辯論 2 輪</th><th>風控</th><th>狀態</th>
           </tr>
         </thead>
@@ -277,7 +258,6 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
                     ? <><span className="mr-1 inline-block h-1.5 w-[70px] rounded bg-white/10 align-middle"><span className="block h-1.5 rounded bg-sky-400/80" style={{ width: `${maxWeight ? (weight / maxWeight) * 100 : 0}%` }} /></span>{pctText(weight)}</>
                     : <span className="text-[#5b6272]">0</span>}
                 </td>
-                <td><PriceLadder item={row.item} /></td>
                 <td className={`sv-num whitespace-nowrap text-right ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</td>
                 <td className="whitespace-nowrap">
                   <span className="mr-1.5 inline-flex gap-[3px] align-middle" title="方塊＝該輪有保存發言">
@@ -373,26 +353,13 @@ function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolea
   if (!row) return <DataState kind="empty" title="點左側列看明細" />
   const item = row.item
   const l3 = l3FamilyScore(item)
-  const values: Array<[string, string, string]> = [
-    ['停損', priceText(item?.ml_stop_loss), 'text-fail'],
-    ['限價', priceText(item?.ml_entry_price), 'text-[#f5f7fb]'],
-    ['目標', priceText(item?.ml_target1), 'text-up'],
-    ['五日 EV', signedPctText(row.target?.expected_return_gross, 2), row.target?.expected_return_gross == null ? 'text-[#f5f7fb]' : priceToneClass(row.target.expected_return_gross)],
-  ]
+  const ev = row.target?.expected_return_gross
   return (
     <div className="space-y-2.5 px-3 py-2.5 text-[0.8125rem]">
       <p className="text-[0.875rem] font-semibold text-[#f5f7fb]">
         <span className="sv-num">{row.symbol}</span> {row.name ?? ''}
-        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)}</span>
+        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)} · 五日 EV <span className={`sv-num ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</span></span>
       </p>
-      <div className="grid grid-cols-4 gap-1.5">
-        {values.map(([label, value, cls]) => (
-          <div key={label} className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-1">
-            <p className="text-xs text-[#7f8da3]">{label}</p>
-            <p className={`sv-num text-[0.875rem] font-semibold ${cls}`}>{value}</p>
-          </div>
-        ))}
-      </div>
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">辯論</p>
         {item
@@ -478,7 +445,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     retry: 1,
   })
 
-  // 明日待買批次（含辯論、價格梯）。
+  // 明日待買批次（含辯論）。
   const {
     data: pbData,
     isLoading: pbLoading,
@@ -699,8 +666,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                 <div className="flex flex-wrap gap-x-3 gap-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-xs text-[#7f8da3]">
                   <span><StatusIcon tone="ok" size={9} /> 通過</span><span><StatusIcon tone="warn" size={9} /> 注意／保留</span>
                   <span><StatusIcon tone="fail" size={9} /> 否決／擋下</span><span><StatusIcon tone="na" size={9} /> 未知或尚未檢查</span>
-                  <span><i className="mr-1 inline-block h-2.5 w-[2px] bg-fail align-middle" />停損</span><span><i className="mr-1 inline-block h-2.5 w-[2px] bg-slate-400 align-middle" />限價</span>
-                  <span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-[#f5f7fb] align-middle" />現價</span><span><i className="mr-1 inline-block h-2.5 w-[2px] bg-up align-middle" />目標</span>
+                  <span>盤中觸發價、追價上限看模擬交易室；硬停損、持有天數看持倉</span>
                   <span>L3 分數＝R33 core family score；五日 EV＝L4 成本前預期收益</span>
                 </div>
                 {plan && (

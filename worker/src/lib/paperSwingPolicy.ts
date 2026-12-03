@@ -168,6 +168,8 @@ export function swingDecayEvidence(plan:{signal_date?:unknown;r33_projection?:un
   if(typeof value!=='number' || !Number.isFinite(value)) return {skip:'ehat_value_missing'}
   return {ehat:value}
 }
+/** The decay exit's not-before time on the trading day whose check found E-hat <= 0. */
+export const swingDecayExitOpenMs=(date:string)=>time(date,'09:05')
 /** E-hat <= 0 (no expected return before costs) exits at the next session's open. */
 export function applySwingDecay(state:SwingPositionState,evidence:SwingDecayEvidence,input:{signalDate:string;openMs:number}):SwingPositionState {
   const checked={...state,decayCheckedSignalDate:input.signalDate}

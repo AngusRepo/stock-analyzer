@@ -19,6 +19,7 @@ import {
   CHAIN_STAGE_SQL,
   chainStageTransitionAllowed,
   chainStageWaitSummary,
+  isCanonicalChainRun,
   precreateChainRows,
   precreateDailyReadinessChain,
   precreateDailyReadinessChainForDate,
@@ -30,6 +31,9 @@ import { logSchedulerRunResult } from './schedulerRunLogger'
 
 const migration = fs.readFileSync('domain-migrations/ops/0027_ops_chain_stage_state.sql', 'utf8')
 const ticketsMigration = fs.readFileSync('domain-migrations/ops/0011_scheduler_execution_tickets.sql', 'utf8')
+// pipeline_stage_runs only (the canonical run read); the rest of the ops baseline is not needed here.
+const stageRunsTable = /CREATE TABLE IF NOT EXISTS pipeline_stage_runs \([\s\S]*?\n\);/.exec(
+  fs.readFileSync('domain-migrations/ops/0001_ops_baseline.sql', 'utf8'))![0]
 const FRIDAY = '2026-11-20'
 const MONDAY = '2026-11-23'
 
@@ -37,6 +41,7 @@ function sqliteOps(options: { fail?: boolean } = {}) {
   const sql = new DatabaseSync(':memory:')
   sql.exec(migration)
   sql.exec(ticketsMigration)
+  sql.exec(stageRunsTable)
   const statement = (query: string) => {
     let args: any[] = []
     const guard = () => { if (options.fail) throw new Error('D1_ERROR: simulated outage') }
@@ -558,6 +563,53 @@ test('pipeline log derives ml-predict and recommendation like schedulerStatus do
     await logSchedulerRunResult(kv, 'update', { status: 'error', duration_ms: 0, run_date: FRIDAY, summary: 'x', run_scope: 'historical_replay' })
   })
   assert.equal(f.row(FRIDAY, 'update')!.status, 'pending')
+})
+
+test('OBS-P2: a historical_replay result of the date\'s canonical run lands; any other replay stays out', async () => {
+  const f = sqliteOps()
+  const kv = tradingKv()
+  const env = envFor(f.db, kv)
+  const canonical = `pipeline-dispatch:${FRIDAY}:run-a`
+  await precreateDailyReadinessChain(f.db, { businessDate: FRIDAY, nextTradingDate: MONDAY })
+  f.sql.prepare(`INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status)
+    VALUES (?, 'pipeline_execution', ?, 'success')`).run(FRIDAY, canonical)
+  // Post-verify runs on T+1 after the open: its authority scope is historical_replay (12/2 prod receipts).
+  const replay = { duration_ms: 0, run_date: FRIDAY, run_scope: 'historical_replay' as const }
+  await withOpsRuntimeScope(env, async () => {
+    await logSchedulerRunResult(kv, 'post-verify-chain', { ...replay, status: 'triggered', run_id: canonical, summary: 'queued' })
+    await logSchedulerRunResult(kv, 'model-ic-rolling', { ...replay, status: 'success', run_id: canonical, summary: 'rolling_ic ok' })
+    await logSchedulerRunResult(kv, 'linucb-reward-ledger', { ...replay, status: 'skipped', run_id: canonical, summary: 'disabled_by_design' })
+    await logSchedulerRunResult(kv, 'post-verify-chain', { ...replay, status: 'success', run_id: canonical, summary: 'complete' })
+    // A replay of another run (an older dispatch, a manual backfill) never touches the date's chain.
+    await logSchedulerRunResult(kv, 'adapt', { ...replay, status: 'error', run_id: `pipeline-dispatch:${FRIDAY}:run-old`, summary: 'x' })
+    await logSchedulerRunResult(kv, 'paper-active-postmarket', { ...replay, status: 'success', summary: 'no run id' })
+  })
+  assert.equal(f.row(FRIDAY, 'post-verify-chain')!.status, 'success')
+  assert.equal(f.row(FRIDAY, 'post-verify-chain')!.run_id, canonical)
+  assert.equal(f.row(FRIDAY, 'model-ic-rolling')!.status, 'success')
+  assert.equal(f.row(FRIDAY, 'linucb-reward-ledger')!.status, 'skipped')
+  assert.equal(f.row(FRIDAY, 'adapt')!.status, 'pending')
+  assert.equal(f.row(FRIDAY, 'paper-active-postmarket')!.status, 'pending')
+  // An admin re-trigger of the same run (ticket attempt 3) replays an error: the success stays, as in KV.
+  await withOpsRuntimeScope(env, async () => {
+    setOpsRuntimeTicket({ task: 'model-ic-rolling', ticketId: 't-3', rootTicketId: 'r-3', attempt: 3 })
+    await logSchedulerRunResult(kv, 'model-ic-rolling', { ...replay, status: 'running', run_id: canonical, summary: 'rerun' })
+    await logSchedulerRunResult(kv, 'model-ic-rolling', { ...replay, status: 'error', run_id: canonical, summary: 'rerun failed' })
+  })
+  assert.equal(f.row(FRIDAY, 'model-ic-rolling')!.status, 'success')
+  // Nor does a replay reopen another terminal row; it may still replace an error with success.
+  await writeChainStageState(f.db, { businessDate: FRIDAY, stageId: 'adapt', status: 'error', runId: canonical })
+  assert.equal(await writeChainStageState(f.db, { businessDate: FRIDAY, stageId: 'adapt', status: 'running', attempt: 5, runId: canonical, replay: true }), 'unchanged')
+  assert.equal(await writeChainStageState(f.db, { businessDate: FRIDAY, stageId: 'adapt', status: 'success', runId: canonical, replay: true }), 'written')
+  // The canonical read failing never records the replay (and never throws).
+  const broken = sqliteOps({ fail: true })
+  const warn = console.warn
+  console.warn = () => {}
+  try {
+    assert.equal(await isCanonicalChainRun(broken.db, FRIDAY, canonical), false)
+  } finally { console.warn = warn }
+  assert.equal(await isCanonicalChainRun(f.db, FRIDAY, null), false)
+  assert.equal(await isCanonicalChainRun(undefined, FRIDAY, canonical), false)
 })
 
 test('waiting: no waiting status in 0027, so the summary says it (status=waiting [wait_until=…]); pure rule', () => {

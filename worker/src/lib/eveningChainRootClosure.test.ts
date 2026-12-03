@@ -10,6 +10,9 @@ import {
   sweepExpiredEveningChainRoots,
 } from './eveningChainRootClosure'
 import { expirePremarketWaitingExecution } from './pipelineStageLease'
+import { precreateDailyReadinessChain } from './opsChainStageState'
+import { withOpsRuntimeScope } from './opsRuntimeScope'
+import type { Bindings } from '../types'
 import {
   admitSchedulerChildTicket,
   admitSchedulerExecutionTicket,
@@ -19,6 +22,7 @@ import {
 } from './schedulerExecutionTickets'
 
 const opsMigration = fs.readFileSync('domain-migrations/ops/0011_scheduler_execution_tickets.sql', 'utf8')
+const chainStateMigration = fs.readFileSync('domain-migrations/ops/0027_ops_chain_stage_state.sql', 'utf8')
 
 async function applySql(db: D1Database, sql: string): Promise<void> {
   for (const statement of sql.replace(/^--.*$/gm, '').split(';').map((value) => value.trim()).filter(Boolean)) {
@@ -330,6 +334,39 @@ test('closure helper mirrors closed_error to KV evening-chain and annotates a hi
     assert.equal(replay.status, 'closed_success')
     assert.match(String((await f.rootOf(replayDay))?.last_summary), /run_scope=historical_replay/)
     assert.equal(kv.receipt(replayDay)?.run_scope, 'historical_replay')
+  } finally { await f.mf.dispose() }
+})
+
+test('OBS-P2: a historical_replay closure of the canonical run records evening-closure; a replay of another run records nothing', async () => {
+  const f = await closureFixture()
+  try {
+    await applySql(f.db, chainStateMigration)
+    const env = { OPS_DB: f.db } as unknown as Bindings
+    const stage = (day: string) => f.db.prepare(`SELECT status, run_id FROM ops_chain_stage_state_v1
+      WHERE business_date=? AND chain_id='daily_readiness' AND stage_id='evening-closure'`).bind(day).first<{ status: string; run_id: string | null }>()
+    // 12/2 prod: post-verify finished after the next open, so the closing call carried run_scope=historical_replay.
+    const day = '2026-11-20'
+    await precreateDailyReadinessChain(f.db, { businessDate: day, nextTradingDate: '2026-11-23' })
+    await f.completeDag(day, 'run-1120', await f.admitRoot(day), [], 0)
+    const closed = await withOpsRuntimeScope(env, () => closeEveningChainRootIfComplete(f.db, {
+      businessDate: day, canonicalRunId: 'run-1120', runScope: 'historical_replay' }))
+    assert.equal(closed.status, 'closed_success')
+    assert.deepEqual({ ...await stage(day) }, { status: 'success', run_id: 'run-1120' })
+
+    // A replay naming another run than the date's pipeline_execution run.
+    const other = '2026-11-23'
+    await precreateDailyReadinessChain(f.db, { businessDate: other, nextTradingDate: '2026-11-24' })
+    await f.completeDag(other, 'run-1123', await f.admitRoot(other), [], 0)
+    await f.db.prepare(`UPDATE pipeline_stage_runs SET canonical_run_id='run-1123-redispatch'
+      WHERE business_date=? AND stage='pipeline_execution'`).bind(other).run()
+    const replayed = await withOpsRuntimeScope(env, () => closeEveningChainRootIfComplete(f.db, {
+      businessDate: other, canonicalRunId: 'run-1123', runScope: 'historical_replay' }))
+    assert.equal(replayed.status, 'pending')
+    // Past the deadline the same replay does close the root (error), but not as the date's canonical run: not recorded.
+    const expired = await withOpsRuntimeScope(env, () => closeEveningChainRootIfComplete(f.db, {
+      businessDate: other, canonicalRunId: 'run-1123', runScope: 'historical_replay', deadlineExceeded: true }))
+    assert.equal(expired.status, 'closed_error')
+    assert.equal((await stage(other))?.status, 'pending')
   } finally { await f.mf.dispose() }
 })
 

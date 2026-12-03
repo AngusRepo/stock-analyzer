@@ -228,3 +228,37 @@ def download_existing_blobs(
                 key, data = future.result()
                 loaded[key] = data
     return [(key, loaded.get(key)) for key in keys]
+
+
+def download_verified_blob(bucket: Any, key: str, sha256_hex: str) -> bytes:
+    """Bytes of one checksum-bound object through the generation disk cache (when configured).
+
+    The cache is performance only: a cached copy is returned only when its sha256 equals the caller's
+    checksum; any other cached copy is ignored and replaced by a fresh GCS read. The bytes returned
+    otherwise come straight from GCS, so the caller still verifies them and fails closed on a mismatch.
+    No in-memory copy is kept (shards are written to disk one at a time by the caller).
+    """
+    blob = bucket.blob(key)
+    if _cache_root() is None:
+        return blob.download_as_bytes()
+    blob.reload()
+    _add_stat("metadata_checks")
+    generation = str(getattr(blob, "generation", "") or "")
+    if not generation:
+        raise RuntimeError(f"gcs_blob_generation_missing:{key}")
+    expected_size = int(getattr(blob, "size", 0) or 0)
+    identity = _blob_identity(bucket, key, generation)
+    raw = _read_disk_cache(identity, expected_size)
+    if raw is not None:
+        if hashlib.sha256(raw).hexdigest() == sha256_hex:
+            return raw
+        _add_stat("disk_cache_integrity_failures")
+    _add_stat("misses")
+    raw = blob.download_as_bytes(if_generation_match=int(generation))
+    if len(raw) != expected_size:
+        raise RuntimeError(f"gcs_blob_size_mismatch:{key}:{len(raw)}:{expected_size}")
+    _add_stat("gcs_downloads")
+    _add_stat("gcs_download_bytes", len(raw))
+    if hashlib.sha256(raw).hexdigest() == sha256_hex:
+        _write_disk_cache(identity, raw)
+    return raw

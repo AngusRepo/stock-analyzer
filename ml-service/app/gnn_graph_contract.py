@@ -15,6 +15,24 @@ def _normalized_sector_labels(sectors: np.ndarray) -> np.ndarray:
     ])
 
 
+def _top_k_neighbours(absolute: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """(row, column) of each row's first k columns in np.lexsort((node_ids, -absolute[row])) order: largest
+    |cos| first, equal values by ascending column. Exact: the k-th largest value per row, every column above
+    it, then the lowest columns equal to it until k are taken (the row itself included, as in the ranking)."""
+    n = absolute.shape[1]
+    kth = np.partition(absolute, n - k, axis=1)[:, n - k:n - k + 1]
+    above = absolute > kth
+    ties = absolute == kth
+    room = k - above.sum(axis=1, keepdims=True)
+    take = above | ties
+    crowded = ties.sum(axis=1) > room[:, 0]  # rows with more boundary ties than free slots
+    if crowded.any():
+        boundary = ties[crowded]
+        take[crowded] = above[crowded] | (boundary & (np.cumsum(boundary, axis=1) <= room[crowded]))
+    rows, cols = np.nonzero(take)
+    return rows.astype(np.int64, copy=False), cols.astype(np.int64, copy=False)
+
+
 def build_feature_sector_edge_index(
     node_features: np.ndarray,
     sectors: np.ndarray,
@@ -50,23 +68,23 @@ def build_feature_sector_edge_index(
     np.fill_diagonal(similarity, 0.0)
     absolute = np.abs(similarity)
     k = max(1, min(int(top_k), n_nodes - 1))
-    edges: set[tuple[int, int]] = set()
-    node_ids = np.arange(n_nodes)
-    for left in range(n_nodes):
-        ranked = np.lexsort((node_ids, -absolute[left]))[:k]
-        for right_raw in ranked:
-            right = int(right_raw)
-            if left == right:
-                continue
-            same_sector = bool(labels[left]) and labels[left] == labels[right]
-            if absolute[left, right] >= float(threshold) or same_sector:
-                edges.add((left, right))
-                edges.add((right, left))
-    if not edges:
-        for left in range(n_nodes - 1):
-            edges.add((left, left + 1))
-            edges.add((left + 1, left))
-    edge_index = np.asarray(sorted(edges), dtype=np.int64).T
+    left, right = _top_k_neighbours(absolute, k)
+    keep = left != right
+    left, right = left[keep], right[keep]
+    # Scalar semantics of the per-pair rule: a float32 |cos| against the Python-float threshold compares in
+    # float64 (an array compare would round the threshold to float32 first and admit e.g. |cos| == f32(0.7)).
+    above = absolute[left, right].astype(np.float64) >= float(threshold)
+    same_sector = (labels[left] != "") & (labels[left] == labels[right])
+    chosen = above | same_sector
+    left, right = left[chosen], right[chosen]
+    if left.size:
+        # Undirected, de-duplicated, sorted by (left, right): the order sorted() gave the set of pairs.
+        codes = np.unique(np.concatenate([left * n_nodes + right, right * n_nodes + left]))
+    else:
+        chain = np.arange(n_nodes - 1, dtype=np.int64)
+        codes = np.unique(np.concatenate([chain * n_nodes + chain + 1, (chain + 1) * n_nodes + chain]))
+    # (E, 2) rows transposed, as np.asarray(sorted(pairs)).T laid it out.
+    edge_index = np.stack([codes // n_nodes, codes % n_nodes], axis=1).astype(np.int64, copy=False).T
     return edge_index, {
         "semantic_version": GNN_GRAPH_SEMANTIC_VERSION,
         "edge_source": "same_date_feature_cosine_plus_sector",

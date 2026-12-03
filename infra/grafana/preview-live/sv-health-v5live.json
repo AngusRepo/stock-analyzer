@@ -1275,7 +1275,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([rows[stage_id = 'pipeline' and status = 'success' and completed_at].{ 'time': time,\n        'tail': 946656000000 + $toMillis(completed_at) - $toMillis(time) }])",
+     "root_selector": "([rows[stage_id = 'pipeline' and status = 'success' and completed_at].{ 'time': time,\n        'tail': ($tod := ($toMillis(completed_at) + 28800000) % 86400000; 946656000000 + ($tod < 64800000 ? 86400000 : 0) + $tod) }])",
      "columns": [
       {
        "selector": "time",

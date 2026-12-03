@@ -70,9 +70,11 @@ const hover = (type, name, placement, field, background = 'transparent', lines =
   config: { align: 'center', valign: 'middle', size: 8, color: { fixed: 'transparent' }, text: { mode: 'field', field, fixed: NBSP } }, connections: [],
   ...(lines ? { links: Array.from({ length: lines }, (_, i) => ({ title: `\${__data.fields["${field}~${i + 1}"]}`, url: '' })) } : {}) })
 
+/** A box's text sizes (px): name, value, slower-than-usual tag, state glyph. */
+const NODE_SIZES = { name: 9, value: 9, slow: 8, glyph: 11 }
 /** A stage box: name (fixed text, so one line), one short value (d_), border s_, fill b_; on top, the hover overlay
  * named after the stage whose text is the <stage id> field. */
-function node(id, stage, left, top, next, w = NODE_W, h = NODE_H, [markW, markH] = markSize(24, 16), slow = false) {
+function node(id, stage, left, top, next, w = NODE_W, h = NODE_H, [markW, markH] = markSize(24, 16), slow = false, sz = NODE_SIZES) {
   const box = place(left, top, w, h)
   const line = (prefix, from, height, size, color, fixedText) => ({ ...label(`${prefix}_${id}`, '', place(left, top + h * from, w, h * height)),
     config: { align: 'center', valign: 'middle', size, color, text: { mode: 'field', field: `${prefix}_${id}`, fixed: fixedText } } })
@@ -83,16 +85,16 @@ function node(id, stage, left, top, next, w = NODE_W, h = NODE_H, [markW, markH]
       // The arrow out of a stage takes its status colour (OBS's connector): green once it is done, blue while it runs.
       connections: next ? [{ path: 'straight', targetName: `n_${next}`, source: { x: 1, y: 0 }, target: { x: -1, y: 0 },
         color: { field: `s_${id}`, fixed: C.line }, size: { fixed: 2, min: 1, max: 10 } }] : [] },
-    { ...label(`l_${id}`, shortLabel(id, stage), place(left, top + h * 0.06, w, h * 0.46), { size: 9, color: C.txt }) },
+    { ...label(`l_${id}`, shortLabel(id, stage), place(left, top + h * 0.06, w, h * 0.46), { size: sz.name, color: C.txt }) },
     // OBS's state mark: a filled disc on the box's corner (done green with a tick, running blue, late amber, failed red);
     // not started and skipped are a dark disc in a grey ring.
     { type: 'ellipse', name: `k_${id}`, placement: place(left - markW / 2, top - markH / 2, markW, markH), constraint: scale,
       background: { color: { field: `k_${id}`, fixed: MARK_IDLE } }, border: { color: { field: `s_${id}`, fixed: C.idle }, width: 1 },
-      config: { align: 'center', valign: 'middle', size: 11, color: { fixed: MARK_IDLE }, text: { mode: 'field', field: `g_${id}`, fixed: NBSP } }, connections: [] },
-    line('d', 0.52, 0.4, 9, { field: `c_${id}`, fixed: C.sub }, NBSP),
+      config: { align: 'center', valign: 'middle', size: sz.glyph, color: { fixed: MARK_IDLE }, text: { mode: 'field', field: `g_${id}`, fixed: NBSP } }, connections: [] },
+    line('d', 0.52, 0.4, sz.value, { field: `c_${id}`, fixed: C.sub }, NBSP),
     // Slower than usual (SLOW_PIVOT): a small cool tag at the end of the value line; amber stays for deadlines.
     ...(slow ? [{ ...label(`x_${id}`, '', place(left + w * 0.7, top + h * 0.52, w * 0.27, h * 0.4)),
-      config: { align: 'right', valign: 'middle', size: 8, color: { fixed: SLOW }, text: { mode: 'field', field: `x_${id}`, fixed: NBSP } } }] : []),
+      config: { align: 'right', valign: 'middle', size: sz.slow, color: { fixed: SLOW }, text: { mode: 'field', field: `x_${id}`, fixed: NBSP } } }] : []),
     hover('rectangle', stage.label, box, tipField(id), 'transparent', slow ? TIP_LINES + 1 : TIP_LINES),
   ]
 }
@@ -220,6 +222,54 @@ export function chainElements(dag) {
     elements.push(label(name, status ? `■ ${name}` : name, place(left, 0.5, widths[i], TITLE_H),
       { color: status ? TONE[STATUS[status][1]].edge : C.sub, align: 'left' }))
     left += widths[i]
+  })
+  return elements
+}
+
+/** The daily chain one phase per band (Wei 12/2: 字太小): the longest row has 9 stages, so 9 slots instead of 13 make a
+ * box about 138 px wide at 1440 (94 before), wide enough for 12 px names (Strategy learning, 特徵與推論輸入組裝).
+ * Laid out in pixels of a full-width panel `gridH` units high, then turned into percent. 旁支 is one legend entry:
+ * 驗證與收尾 has 9 side stages, no slot left for a label after them. */
+const WIDE = { slots: 9, px: 1390, size: { name: 12, value: 11, slow: 10, glyph: 12 }, title: 14, legend: 12 }
+export function wideChainElements(dag, gridH) {
+  const H = gridH * 38 - 50
+  const y = (px) => px / H * 100
+  const x = (px) => px / WIDE.px * 100
+  const slotW = 100 / WIDE.slots
+  const w = slotW - x(18)
+  const nodeH = y(64)
+  const bandH = 100 / dag.phases.length
+  // An 18 px disc in this layout's own pixels (markSize assumes CHAIN_PX, which draws it oval here).
+  const mark = [x(18), y(18)]
+  const textW = (text, size) => x([...text].reduce((sum, ch) => sum + (/[①-⓿　-鿿＀-￯]/.test(ch) ? size : size * 0.58), 0))
+  const elements = []
+  const boxes = new Map()
+  const add = (id, left, top, next) => { boxes.set(id, { left, top }); elements.push(...node(id, dag.stages[id], left, top, next, w, nodeH, mark, true, WIDE.size)) }
+  BANDS.forEach(([phaseId], index) => {
+    const phase = dag.phases.find((p) => p.id === phaseId)
+    const top = index * bandH
+    const left = (slot) => slot * slotW + x(9)
+    const title = `${'①②③④'[index]} ${phase.title}`
+    elements.push(label(title, title, place(left(0), top + y(2), slotW * 3, y(26)), { size: WIDE.title, align: 'left' }))
+    const count = left(0) + textW(title, WIDE.title) + x(8)
+    elements.push({ ...label(`${phase.title} 進度`, '', place(count, top + y(2), slotW, y(26)), { size: WIDE.title, align: 'left' }),
+      config: { align: 'left', valign: 'middle', size: WIDE.title, color: { field: `pc_${phaseId}`, fixed: C.sub }, text: { mode: 'field', field: `p_${phaseId}`, fixed: NBSP } } })
+    phase.main.forEach((id, slot) => add(id, left(slot), top + y(36), phase.main[slot + 1]))
+    phase.side.forEach((id, slot) => add(id, left(slot), top + y(36 + 64 + 18), null))
+  })
+  for (const [stage, check, name] of DOTS) {
+    const box = boxes.get(stage)
+    if (!box) throw new Error(`readiness dot: ${stage} is not on the chain`)
+    elements.push(hover('ellipse', `${name}就緒`, place(box.left + w - x(16), box.top + y(6), x(10), y(10)), DOT_FIELDS[check], `r_${check}`, 2))
+  }
+  const legend = [['completed', '完成'], ['running', '執行中'], ['not_started', '未開始／等待'], ['at_risk', '趕不上／逾時'], ['failed', '失敗'],
+    [null, '琥珀底＝快趕不上或逾時'], [null, '+m＝比平常慢'], [null, '● 資料就緒'], [null, '下排＝旁支（不擋主線）']]
+    .map(([status, name]) => [status, name, status ? `■ ${name}` : name])
+  const widths = legend.map(([, , text]) => textW(text, WIDE.legend) + x(18))
+  let at = 100 - widths.reduce((sum, width) => sum + width, 0)
+  legend.forEach(([status, name, text], i) => {
+    elements.push(label(name, text, place(at, y(2), widths[i], y(26)), { size: WIDE.legend, color: status ? TONE[STATUS[status][1]].edge : C.sub, align: 'left' }))
+    at += widths[i]
   })
   return elements
 }

@@ -22,6 +22,7 @@ import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEven
 import { SwingExitAxis } from '@/components/SwingExitAxis'
 import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan } from '@/lib/pendingBuyExecutionUi'
 import { formatTwDateTimeShort } from '@/lib/twTime'
+import { positionEhatView } from '@/lib/positionEhatView'
 import { marketRiskShield, tradingMarketRisk } from '@/lib/marketRiskLevel'
 import { activePaperTrajectorySymbols, paperOrdersFromPayload, paperPendingBuysFromPayload, paperPositionsFromPayload } from '@/lib/paperPayload'
 import { benchmarkReturnSince, sortedSnapshots } from '@/lib/paperPerformanceSeries'
@@ -574,6 +575,7 @@ function PositionsTable() {
         <span className="text-right">現價</span>
         <span className="text-right">未實現 %</span>
         <span className="text-right">未實現金額</span>
+        <span className="text-right">Ê（五日預期超額）</span>
       </div>
       <div className="divide-y divide-border/60">
         {positions.map((position: any) => {
@@ -591,6 +593,7 @@ function PositionsTable() {
           const riskPlan = formatPositionRiskPlan(p)
           const l4 = positionL4View(p.l4_assessment)
           const swingView = riskPlan.swingExit?.ok ? riskPlan.swingExit : null
+          const ehat = positionEhatView(p, positionDisplayNow)
           const riskContractBadge = lifecycleBadge
           totalUnrealized += pnlAmt
           totalCostBasis += costBasis
@@ -634,7 +637,26 @@ function PositionsTable() {
                 <PosCell label="未實現金額" className="md:text-right">
                   <span className={`sv-num ${pctClass(pnlAmt)}`}>{formatSignedTwd(Math.round(pnlAmt))}</span>
                 </PosCell>
+                {/* Ê＝L4 計畫的五日預期超額（扣成本前）；R33 衰退出場看它是否 ≤ 0。 */}
+                <PosCell label="Ê（五日預期超額）" className="col-span-2 md:col-span-1 md:text-right">
+                  <span className={`sv-num font-medium ${priceToneClass(ehat.latestValue)}`}>{ehat.latestText}</span>
+                  {ehat.latestPlan && <> <span className="sv-num whitespace-nowrap text-xs text-muted-foreground">{ehat.latestPlan}</span></>}
+                  {ehat.latestMissing && <div className="text-xs text-warn [overflow-wrap:anywhere]">{ehat.latestMissing}</div>}
+                  {ehat.entryText && (
+                    <div className="text-xs text-muted-foreground">
+                      <span className="sv-num whitespace-nowrap">{ehat.entryText}</span>
+                      {ehat.entryPlan && <> <span className="sv-num whitespace-nowrap">{ehat.entryPlan}</span></>}
+                    </div>
+                  )}
+                  {ehat.entryMissing && <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{ehat.entryMissing}</div>}
+                  {ehat.changeText && <div className={`sv-num text-xs ${priceToneClass(ehat.changeValue)}`}>{ehat.changeText}</div>}
+                </PosCell>
               </div>
+              {ehat.status && (
+                <div className="mt-2 text-xs">
+                  <StatusText tone={ehat.status.tone}>{ehat.status.text}</StatusText>
+                </div>
+              )}
               {/* 第二層固定兩欄：左 L4 持倉判斷、右出場資訊。 */}
               <div className="mt-3 grid gap-x-6 gap-y-3 text-xs md:grid-cols-2">
                 <div className="min-w-0">
@@ -689,13 +711,14 @@ function PositionsTable() {
         <span className="hidden md:block" />
         {/* 未實現合計跨「未實現 %」與「未實現金額」兩欄，768 寬也不折行。 */}
         <span className="whitespace-nowrap text-muted-foreground md:col-span-2 md:text-right">未實現 <span className={`sv-num ${pctClass(totalUnrealized)}`}>{formatSignedTwd(Math.round(totalUnrealized))}</span></span>
+        <span className="hidden md:block" />
       </div>
     </div>
   )
 }
 
-/** 持倉第一行與欄頭、合計列共用的欄寬（md 以上）：標的｜股數｜含費均成本｜現價｜未實現 %｜未實現金額。 */
-const POSITION_COLS = 'md:grid-cols-[minmax(0,1.5fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_minmax(0,1fr)]'
+/** 持倉第一行與欄頭、合計列共用的欄寬（md 以上）：標的｜股數｜含費均成本｜現價｜未實現 %｜未實現金額｜Ê。 */
+const POSITION_COLS = 'md:grid-cols-[minmax(0,1.5fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)]'
 
 /** 持倉的一格：窄螢幕小標在上、數值在下；桌機欄頭已寫，格內小標隱藏。 */
 function PosCell({ label, className = '', children }: { label: string; className?: string; children: ReactNode }) {

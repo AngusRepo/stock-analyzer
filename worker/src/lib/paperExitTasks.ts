@@ -1351,7 +1351,7 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
       entry_date: pos.entry_date,
       order_intent: sellOrderIntent,
       order_legs: sellOrderIntent.orderLegs,
-    }, { entryPrice, exitPrice: fillPrice, shares, commission, tax })
+    }, { entryPrice, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares, commission, tax })
 
     const orderId = await executePaperSellBatch(env,[
       paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol),
@@ -1636,7 +1636,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
         exit_intent_kind:decision.exitIntentKind,exit_category:exitCategory(decision),
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
-      }, { entryPrice: entryPx, exitPrice: fillPrice, shares, commission, tax })
+      }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares, commission, tax })
 
       const orderId = await executePaperSellBatch(env,[
         paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol),
@@ -1720,7 +1720,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
         exit_intent_kind:decision.exitIntentKind,exit_category:exitCategory(decision),
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
-      }, { entryPrice: entryPx, exitPrice: fillPrice, shares: sellShares, commission, tax })
+      }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax })
 
       const orderId = await executePaperSellBatch(env,[
         paperDomainDatabase(env).prepare(`
@@ -2217,7 +2217,7 @@ export async function pollIntradayStopLoss(
         order_intent: sellOrderIntent,
         order_legs: sellOrderIntent.orderLegs,
         fill_model: 'authoritative_depth_vwap',
-      }, { entryPrice: entryPx, exitPrice: sellFillPrice, shares, commission, tax })
+      }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: sellFillPrice, shares, commission, tax })
 
       const tp1Fill = recordPositionTakeProfitFill(positionTakeProfit.progress, shares, pos.trade_lifecycle_json)
       const satisfiedPositionTp1 = tp1Fill.complete
@@ -2271,7 +2271,7 @@ export async function pollIntradayStopLoss(
         orderId,
       })
       console.warn(`[Intraday] full sell ${pos.symbol} ${shares} @ ${sellFillPrice} (mkt ${currentPrice}) ${decision.reason}`)
-      const intradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, exitPrice: sellFillPrice, shares, commission, tax }).realized_pnl_pct / 100
+      const intradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: sellFillPrice, shares, commission, tax }).realized_pnl_pct / 100
       void sendDiscordNotification(
         env.DISCORD_WEBHOOK_URL,
         formatTradeNotification('sell', pos.symbol, pos.name, shares, sellFillPrice, `盤中賣出: ${decision.reason}`, intradayPnl),
@@ -2373,7 +2373,7 @@ export async function pollIntradayStopLoss(
         order_legs: sellOrderIntent.orderLegs,
         // AUD-24: resolvePositionExitSellFill above is the authoritative depth VWAP (annotation only).
         fill_model: 'authoritative_depth_vwap',
-      }, { entryPrice: entryPx, exitPrice: fillPrice, shares: sellShares, commission, tax })
+      }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax })
 
       const orderId = await executePaperSellBatch(env,[
         paperDomainDatabase(env).prepare(`
@@ -2422,7 +2422,7 @@ export async function pollIntradayStopLoss(
         orderId,
       })
       console.log(`[Intraday] ${partialSource} ${pos.symbol} ${sellShares} 股 @ ${fillPrice} | ${decision.reason}`)
-      const tp1IntradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, exitPrice: fillPrice, shares: sellShares, commission, tax }).realized_pnl_pct / 100
+      const tp1IntradayPnl = calcRealizedPnlSnapshot({ entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax }).realized_pnl_pct / 100
       void sendDiscordNotification(
         env.DISCORD_WEBHOOK_URL,
         formatTradeNotification('sell', pos.symbol, pos.name, sellShares, fillPrice, `${isL4Rebalance ? 'L4 目標減倉' : '盤中 TP1'}，剩餘 ${remainingShares} 股`, tp1IntradayPnl),

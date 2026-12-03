@@ -8,6 +8,7 @@ import { readCorporateOpeningBasis, readCorporateCashDiscoveryDates } from './pa
 import { processPaperCorporateActions, outstandingCorporateEntitlements, corporateReceivableValue,
   corporateStockQuantity, corporateReceivableBounds,
   type CorporateActionSnapshot } from './paperCorporateActions'
+import { calcRealizedPnlSnapshot } from './paperOrderAccounting'
 
 function fixture(onRead?: (query: string) => void, onPrepare?: (query: string) => void) {
   const sql = new DatabaseSync(':memory:')
@@ -193,6 +194,19 @@ test('corporate opening basis preserves pre-action holdings and is not replaced 
   assert.equal((await readCorporateOpeningBasis(f.db, 2, '2026-09-07'))!.positions[0].shares, 100)
   assert.equal(await readCorporateOpeningBasis(f.db, 1, '2026-09-07'), null)
   assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM paper_execution_events WHERE account_id=1 AND event_type='corporate_opening_basis'").get()!.n, 0)
+})
+
+test('cash dividend nets avg_cost so a later sale books total return on the entry_price basis', async t => {
+  const f = fixture()
+  t.after(() => f.sql.close())
+  await f.process() // 100 sh @ 100; ex-date cash 2/sh + stock 0.1/sh
+  const pos: any = f.sql.prepare('SELECT shares, avg_cost, entry_price FROM paper_positions WHERE account_id=2').get()
+  assert.ok(Math.abs(pos.avg_cost - 98 / 1.1) < 1e-9)
+  assert.ok(Math.abs(pos.avg_cost - pos.entry_price) < 1e-9)
+  // 10000 paid, 200 cash dividend received; 110 shares sold @95 => total return 10450 + 200 - 10000 = 650.
+  const pnl = calcRealizedPnlSnapshot({ entryPrice: pos.entry_price, costBasisPerShare: pos.avg_cost, exitPrice: 95, shares: 110 })
+  assert.equal(pnl.realized_pnl, 650)
+  assert.equal(pnl.realized_pnl_basis, 'position_vwap_net_v2')
 })
 
 test('corporate opening basis exists even on a no-action day and distinguishes an empty account', async t => {

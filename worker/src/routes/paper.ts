@@ -1519,7 +1519,7 @@ paper.post('/sell', async (c) => {
       order_intent: sellOrderIntent,
       order_legs: sellOrderIntent.orderLegs,
     },
-    { entryPrice: pos.avg_cost, exitPrice: price, shares: sharesRaw, commission, tax },
+    { entryPrice: pos.entry_price ?? pos.avg_cost, costBasisPerShare: pos.avg_cost, exitPrice: price, shares: sharesRaw, commission, tax },
   )
 
   const sellOrderInsert = paperDomainDatabase(c.env).prepare(`

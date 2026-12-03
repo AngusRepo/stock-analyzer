@@ -790,6 +790,8 @@ async function fetchS12ShioajiKbars(
     'kbars_provider' | 'kbars_cache_hit' | 'kbars_cache_business_date' | 'kbars_point_in_time_reconstruction' |
     'kbars_research_fallback_reason'
   >
+  /** Proxy time its board-lot Tick subscription started (streaming bars only cover ticks after it). */
+  subscribedAt?: string | null
 }> {
   if (!enabledFlag((env as any).S12_INTRADAY_KBARS_ENABLED, true)) {
     return {
@@ -859,6 +861,7 @@ async function fetchS12ShioajiKbars(
   let cacheBusinessDate: string | null = null
   let researchFallbackReason: string | null = null
   let loadCurrentSessionProxy = !useResearchSource
+  let subscribedAt: string | null = null
   if (useResearchSource) {
     try {
       const research: S12ResearchBarsOverride = options.researchBarsOverride ?? await fetchS12ResearchKbars(
@@ -885,8 +888,9 @@ async function fetchS12ShioajiKbars(
       signal: AbortSignal.timeout(5000),
     })
     if (!res.ok) throw new Error(`s12_kbars_http_${res.status}`)
-    const json = await res.json() as { data?: S12KbarRow[] }
+    const json = await res.json() as { data?: S12KbarRow[]; subscribed_at?: unknown }
     const rows = Array.isArray(json.data) ? json.data : []
+    subscribedAt = typeof json.subscribed_at === 'string' ? json.subscribed_at : null
     rawRowCount = rows.length
     rawBars = rows
       .map(s12KbarRowToBar)
@@ -903,6 +907,7 @@ async function fetchS12ShioajiKbars(
   return {
     bars,
     previousSessionBars: previousSession.bars,
+    subscribedAt,
     diagnostics: {
       raw_kbars_count: rawRowCount,
       parsed_kbars_count: rawBars.length,
@@ -1291,12 +1296,13 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
   const open=Date.parse(tradeDate+'T09:00:00+08:00')
   const completeUntil=Math.floor((paperExecutionNow()-open)/300_000)*300_000+open
   const byTime=new Set(bars.map(b=>b.startMs))
+  const subscribedAt=remote?.subscribedAt ?? null
   if(completeUntil>open && Array.from({length:(completeUntil-open)/60_000},(_,i)=>open+i*60_000).every(t=>byTime.has(t)))
-    return {bars,source:'streaming_start_label',error:null}
+    return {bars,source:'streaming_start_label',error:null,subscribedAt}
   // Research bars arrive start-labelled (converted once at the research boundary).
   // Never infer the label from whether a missing opening minute happens to exist.
   const history=await loadOr15ResearchSessionBars(env,symbol,tradeDate)
-  return {bars:history,source:'research_start_label',error:null}
+  return {bars:history,source:'research_start_label',error:null,subscribedAt}
 }
 
 export async function loadOr15AuthoritativeMinuteBars(

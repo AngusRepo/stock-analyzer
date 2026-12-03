@@ -13,6 +13,8 @@ export type SwingEntryInput = {
   benchmarkPriorCloses: { date: string; close: number }[]; previousSession: string;
   quote: { price: number; observedAtMs: number }; limitUp: number; maxBuyPrice: number;
   boughtToday: boolean; alreadyHeld: boolean; planReady: boolean; candidateAllowed: boolean;
+  /** Latched opening range (paper_or_range_v1); used instead of the range recomputed from bars. */
+  orRange?: { high: number; low: number };
 }
 export type SwingEntryDecision = {
   atrOnce?: import('./paperAtrOnce').AtrOnceEvidence | import('./paperSecondBreakout').SecondBreakoutEvidence;
@@ -24,6 +26,9 @@ export type SwingEntryDecision = {
   stockReturn?: number; benchmarkReturn?: number; previousClose?: number; benchmarkClose?: number;
   benchmarkPreviousClose?: number; quoteObservedAtMs?: number; assessedAtMs?: number; limitUp?: number;
   vwap?: number; vwapBasis?: 'amount_volume' | 'five_minute_typical'; relativeReturn?: number; ma60?: number;
+  /** OR-range latch evidence, set by the runtime adapter (paperSwingAssessment). */
+  orRangeSource?: string; orRangeLatchedMs?: number; orRangeRevisions?: number; orRangeChange?: string;
+  orRangeSubscribedAt?: string | null; orRangeComputed?: { high: number; low: number; source?: string } | null; orRangeSkip?: string;
 }
 function normalize(rows: SwingMinute[], label: 'start' | 'end', open: number, end: number) {
   const result = new Map<number, SwingMinute>()
@@ -85,7 +90,10 @@ export function assessSwingEntry(input: SwingEntryInput): SwingEntryDecision {
   const completed=minutes as SwingMinute[]
   const benchmarkClose=benchmark.get(signalMs-MIN)?.close
   if (!positive(benchmarkClose ?? 0)) return wait('swing_benchmark_timestamp_missing',{signalMs})
-  const orHigh=Math.max(...completed.slice(0,15).map(b=>b.high)), orLow=Math.min(...completed.slice(0,15).map(b=>b.low))
+  // A latched range (only ever widened) replaces the per-round recomputation, so a lagging or
+  // switched bar source cannot move the breakout level or the chase limit within a session.
+  const orHigh=input.orRange?.high ?? Math.max(...completed.slice(0,15).map(b=>b.high))
+  const orLow=input.orRange?.low ?? Math.min(...completed.slice(0,15).map(b=>b.low))
   const last=completed.slice(-5), close=last[4].close
   const volume=completed.reduce((sum,b)=>sum+b.volume,0)
   if (volume<=0) return wait('swing_volume_missing',{orHigh,orLow,signalMs})
@@ -160,6 +168,8 @@ export function swingDecayEvidence(plan:{signal_date?:unknown;r33_projection?:un
   if(typeof value!=='number' || !Number.isFinite(value)) return {skip:'ehat_value_missing'}
   return {ehat:value}
 }
+/** The decay exit's not-before time on the trading day whose check found E-hat <= 0. */
+export const swingDecayExitOpenMs=(date:string)=>time(date,'09:05')
 /** E-hat <= 0 (no expected return before costs) exits at the next session's open. */
 export function applySwingDecay(state:SwingPositionState,evidence:SwingDecayEvidence,input:{signalDate:string;openMs:number}):SwingPositionState {
   const checked={...state,decayCheckedSignalDate:input.signalDate}

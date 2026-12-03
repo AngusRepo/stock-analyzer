@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { applySwingDecay, assessSwingExit, closeSwingSession, swingDecayEvidence, swingExitRules, SWING_DECAY_EXIT_POLICY,
+import { applySwingDecay, assessSwingExit, closeSwingSession, swingDecayEvidence, swingDecayExitOpenMs, swingExitRules, SWING_DECAY_EXIT_POLICY,
   type SwingDecayEvidence, type SwingExitRules } from './paperSwingPolicy'
 import { readSwingState, writeSwingState } from './paperSwingLifecycle'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
@@ -91,7 +91,7 @@ export function swingExitEvaluator(env:Bindings, positions:{symbol:string;trade_
         if(found || nowMs>=Date.parse(date+'T13:30:00+08:00')) {
           const decay=!found ? {skip:'ehat_plan_missing'} : ('ambiguous' in found) ? {skip:'ehat_plan_ambiguous'}
             : swingDecayEvidence(found.plan,pos.symbol,signalDate)
-          state=applySwingDecay(state,decay,{signalDate,openMs:Date.parse(date+'T09:05:00+08:00')})
+          state=applySwingDecay(state,decay,{signalDate,openMs:swingDecayExitOpenMs(date)})
           // The retired ORL rule is still computed every day as the comparison arm.
           const bar=rows.find(r=>r.symbol===pos.symbol && r.date===signalDate)
           const factor=(state.priceAdjustments??[]).filter(a=>a.effectiveDate>signalDate).reduce((v,a)=>v*a.factor,1)

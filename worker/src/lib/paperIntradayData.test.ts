@@ -1,4 +1,4 @@
-import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, normalizeShioajiSnapshot, prewarmOddLotOrderbooks } from './paperIntradayData'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, normalizeShioajiSnapshot, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 
 function assert(condition: unknown, message: string): void {
@@ -125,6 +125,36 @@ async function runAsyncTests(): Promise<void> {
       await prewarmOddLotOrderbooks(['3004', '3004'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
       assert(calls.length === 1 && calls[0].url.endsWith('/orderbook/watchlist'), 'odd-lot prewarm must use the streaming subscription endpoint')
       assert(calls[0].body.lot_type === 'odd_lot' && calls[0].body.symbols.length === 1, 'prewarm must subscribe the odd-lot book once per symbol')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  }
+  {
+    // ENTRY-BARS-1203: the 08:30 board-lot prewarm reports its outcome and never throws.
+    const originalFetch = globalThis.fetch
+    const bodies: any[] = []
+    let fail = false, failFirst = 0, count = 2
+    globalThis.fetch = (async (_input: any, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      if (fail) throw new Error('proxy_down')
+      if (failFirst > 0) { failFirst--; return { ok: false, status: 503 } as Response }
+      return { ok: true, json: async () => ({ status: 'ok', count }) } as Response
+    }) as any
+    try {
+      const ok = await prewarmBoardLotOrderbooks(['9958', '2543', '9958'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
+      assert(bodies[0].lot_type === 'board_lot' && bodies[0].symbols.join() === '9958,2543', 'board-lot prewarm sends each symbol once')
+      assert(ok.status === 'ok' && ok.requested === 2 && ok.accepted === 2 && ok.attempts === 1, 'receipt echoes the admitted count')
+      failFirst = 1
+      const retried = await prewarmBoardLotOrderbooks(['9958', '2543'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
+      assert(retried.status === 'ok' && retried.attempts === 2, 'a cold-start 503 is retried once')
+      count = 1
+      const partial = await prewarmBoardLotOrderbooks(['9958', '2543'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
+      assert(partial.status === 'partial' && partial.accepted === 1, 'watch capacity rejections are visible as partial')
+      fail = true
+      const before = bodies.length
+      const failed = await prewarmBoardLotOrderbooks(['9958'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
+      assert(failed.status === 'failed' && failed.attempts === 2 && bodies.length - before === 2 && /proxy_down/.test(failed.detail ?? ''), 'a proxy failure is retried once, then a receipt, not a throw')
+      assert((await prewarmBoardLotOrderbooks(['9958'], {})).status === 'skipped', 'no proxy URL skips')
     } finally {
       globalThis.fetch = originalFetch
     }

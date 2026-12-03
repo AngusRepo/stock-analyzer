@@ -372,7 +372,7 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   })
   const sellNote = buildSellOrderNote(
     { reason, is_day_trade: false, entry_date: pos?.entry_date, days_held: daysHeld, order_intent: sellOrderIntent, order_legs: sellOrderIntent.orderLegs },
-    { entryPrice, exitPrice: sellPrice, shares, commission, tax },
+    { entryPrice, costBasisPerShare: pos?.avg_cost, exitPrice: sellPrice, shares, commission, tax },
   )
 
   await executeContinuousPaperBatch(env,[

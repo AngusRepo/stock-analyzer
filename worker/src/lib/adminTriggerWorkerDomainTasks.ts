@@ -1486,6 +1486,11 @@ export function buildAdminWorkerDomainTaskMap(
       if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
       return summary
     },
+    'paper-or-range-audit': async () => {
+      // Read-only; any finding throws so the scheduler alerts.
+      const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')
+      return runPaperOrRangeAudit(c.env)
+    },
     'storage-integrity-audit': async () => {
       const { runArtifactIntegrityAudit } = await import('./artifactLifecycle')
       const result = await runArtifactIntegrityAudit(c.env, {

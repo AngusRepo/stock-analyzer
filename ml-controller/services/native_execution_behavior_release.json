@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:6fd52bc2b54e194755d1211fd229671910d505a6f2661b804163205409ee4db8",
+  "execution_owner_version": "native-paper-v1:2cefe526d8c6955c2d16864194679eaa48f52db171ffb12a74c871f240f1f33f",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-02 AskUserQuestion: #387＋#388 提前到 12/3; ensemble 機率表搭 12/3 re-pin; 零股三卡併 12/3 re-pin; regimePolicy 程式併 12/3 re-pin; #403 本來就 re-pin",
+  "authorization": "Wei 2026-12-03 AskUserQuestion: ENTRY-BARS-1203 今晚第二班 new-grant; HOLDINGS-EHAT 搭今晚 ENTRY-BARS 同班; REALIZED-PNL-1203 今晚第二班",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261203"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train2-20261203"
 }

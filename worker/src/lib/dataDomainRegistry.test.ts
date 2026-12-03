@@ -57,6 +57,9 @@ const domainMigrationTransientTables = new Set([
   // reason (dataDomainRegistry.ts is a native bundle input); register at the next re-pin.
   'ops_chain_stage_state_v1',
   'ops_chain_stage_transitions_v1',
+  // MK-3 lineage runs (market/0016): written only by the FinLab materializer (controller/Modal); no
+  // Worker path routes it. Register in dataDomainRegistry.ts (market, full_scalar) at the next re-pin.
+  'canonical_lineage_runs',
 ])
 const productionSqlFiles = [
   'schema.sql',

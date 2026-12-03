@@ -4094,9 +4094,39 @@ FINLAB_MARKET_TABLES = {
     "canonical_fundamental_features",
     "canonical_broker_flow_daily",
     "canonical_broker_rank_daily",
+    "canonical_lineage_runs",
     "finlab_taxonomy_tags",
     "source_quality_metrics",
 }
+
+
+def canonical_lineage_storage(datasets: Iterable[str], *, dry_run: bool) -> str:
+    """'ref' once market migration 0016 is live; otherwise rows keep inline lineage_json.
+
+    The probe prepares every object the ref writes name; LIMIT 0 reads no rows. Inline lineage
+    is always a valid write, so a missing migration or a failed probe costs bytes, not the night.
+    """
+    from services.finlab_canonical_materializer import LINEAGE_REF_TABLES
+
+    if not LINEAGE_REF_TABLES.intersection(datasets):
+        return "inline:no_ref_tables"
+    if not market_domain_active():
+        return "inline:market_domain_inactive"
+    if dry_run:
+        return "ref:unprobed_dry_run"
+
+    probe = "SELECT " + ", ".join(
+        f"(SELECT lineage_id FROM {table} LIMIT 0)"
+        for table in ("canonical_lineage_runs", *sorted(LINEAGE_REF_TABLES))
+    )
+    try:
+        market_d1_query(probe)
+    except Exception as exc:
+        message = str(exc).lower()
+        reason = "migration_0016_missing" if "no such" in message else f"probe_failed:{type(exc).__name__}"
+        print(f"[finlab-backfill] canonical lineage stays inline: {reason}", flush=True)
+        return f"inline:{reason}"
+    return "ref"
 
 
 def partition_finlab_canonical_statements(
@@ -4311,7 +4341,8 @@ def materialize_canonical_to_d1(
         datasets=datasets,
         include_emerging=include_emerging,
     )
-    all_statements = build_d1_upsert_statements(outputs)
+    lineage_storage = canonical_lineage_storage(datasets, dry_run=dry_run)
+    all_statements = build_d1_upsert_statements(outputs, lineage_refs=lineage_storage.startswith("ref"))
     statements, ops_statements, routed_market_statements = partition_finlab_canonical_statements(all_statements)
     core_statements = [s for s in statements if re.match(r'INSERT INTO stocks\b', s[0], re.I)]
     statements = [s for s in statements if not re.match(r'INSERT INTO stocks\b', s[0], re.I)]
@@ -4415,6 +4446,7 @@ def materialize_canonical_to_d1(
         "writes_by_domain": writes_by_domain,
         "apply_result": apply_result,
         "adjusted_rebase": adjusted_rebase,
+        "lineage_storage": lineage_storage,
         "checksum": outputs.manifest.get("checksum"),
     }
 

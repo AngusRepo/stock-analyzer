@@ -13,6 +13,7 @@ import { dashboardV4Api, recommendationsApi, paperApi, type DailyPipelineView } 
 import { queryTtl } from '@/lib/queryPolicy'
 import AppShell from '@/components/AppShell'
 import FunnelBars from '@/components/pipeline/FunnelBars'
+import EvCalibrationDotPlot from '@/components/pipeline/EvCalibrationDotPlot'
 import ResearchValidationWorkbench from '@/components/ResearchValidationWorkbench'
 import { StrategyLabActions, StrategyLabAlerts, StrategyLabBoard, StrategyLabKpis, useStrategyLab } from '@/components/strategy/StrategyLab'
 import { strategyHitsFromSummary } from '@/lib/strategyHits'
@@ -491,6 +492,21 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     refetchOnWindowFocus: true,
   })
 
+  // 五日 EV 準不準（R33 候選池 Ê vs 5 日後實際）；只在盤後變，Worker 端快取 2 小時。
+  const {
+    data: calibration,
+    isLoading: calibrationLoading,
+    isError: calibrationIsError,
+    error: calibrationError,
+    refetch: refetchCalibration,
+  } = useQuery({
+    queryKey: ['pipeline', 'ev-calibration', today],
+    queryFn: ({ signal }) => dashboardV4Api.pipelineEvCalibration({ signal, timeoutMs: 20_000 }),
+    enabled: isAuthenticated,
+    staleTime: queryTtl.dailyDecision,
+    retry: 1,
+  })
+
   const funnelSummary = recData?.funnel_summary ?? null
   const layers: FunnelLayerInput[] = Array.isArray(funnelSummary?.layers) ? funnelSummary.layers : []
   const latestAttempt = funnelSummary?.latest_attempt ?? null
@@ -682,9 +698,25 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
 
           </div>
 
-          <Panel title="點列明細" className="xl:sticky xl:top-3">
+          <Panel title="點列明細" className="xl:sticky xl:top-3 xl:row-span-2">
             <BuyDetail row={selectedRow} riskLoaded={riskLoaded} />
           </Panel>
+
+          {/* 五日 EV 準不準：寬螢幕在明日要買正下方（五日 EV 欄旁）；窄螢幕排在點列明細之後，不隔開列與明細。 */}
+          <div className="flex min-w-0 flex-col xl:col-start-1">
+            {calibrationIsError ? (
+              <PipelinePanelError title="五日 EV 準不準" message={String((calibrationError as Error | null)?.message ?? 'pipeline/ev-calibration API error')} onRetry={() => { void refetchCalibration() }} />
+            ) : calibrationLoading || !calibration ? (
+              <PipelinePanelLoading title="五日 EV 準不準" />
+            ) : (
+              <Panel title="五日 EV 準不準"
+                sub={<>R33 候選池預測 vs 5 日後實際 · {calibration.window.days} 個決策日{calibration.window.first_signal_date ? `（${formatDateShort(calibration.window.first_signal_date)}～${formatDateShort(calibration.window.last_signal_date)}）` : ''} · {calibration.total_n.toLocaleString('en-US')} 檔次</>}>
+                {calibration.groups.length
+                  ? <EvCalibrationDotPlot packet={calibration} />
+                  : <DataState kind="empty" title={calibration.conclusion} hint={calibration.window.pending_signal_dates.length ? `5 日結果未出：${calibration.window.pending_signal_dates.map((d) => formatDateShort(d)).join('、')}` : undefined} />}
+              </Panel>
+            )}
+          </div>
         </div>
 
         <SectionTitle n="③" title="策略：今天用了誰、可不可信" sub="今日命中來自每日流程 API，正式權重與關卡來自策略 API，以 strategy_id 對齊" />

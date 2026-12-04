@@ -374,6 +374,9 @@ export interface UpdateQueueMsg {
   shardCount?: number // 多 shard 平行更新時的總 shard 數
   attempt?: number    // finalize watchdog retry count
   continuationAttempt?: number // durable finalizer continuation retry count
+  finalizeStage?: string // indicator finalizer hop: the stage this delivery runs (indicatorFinalizeStages)
+  finalizeLeaseOwner?: string // indicator finalizer hop: lease owner that handed this stage off
+  finalizeProgress?: unknown // indicator finalizer hop: finished-stage record carried with the hop
   postVerifyHop?: number // post-verify continuation deliveries already taken for this chain run (EC-F)
   leaseRetryAttempt?: number // bounded deferred retry for serialized S12 research traffic
   durableTaskRecoveryAttempt?: number // bounded lease-expiry continuation count for durable scheduler tasks

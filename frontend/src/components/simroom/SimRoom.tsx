@@ -8,6 +8,7 @@ import {
 } from '@/lib/simroomModel'
 import { formatDateShort, formatNumber, formatPrice, formatShares, formatSignedPct, formatTime, formatTwd } from '@/lib/format'
 import { priceArrow } from '@/lib/colorTokens'
+import type { DataHealthView } from '@/lib/barHealthView'
 
 const COND_TEXT: Record<CondTone, string> = { ok: '通過', warn: '等待中', fail: '未通過', na: '尚未檢查', rec: '僅記錄' }
 const ALLOC_PALETTE = ['#3b82f6', '#6366f1', '#0ea5e9', '#8b5cf6', '#2563eb', '#7c3aed', '#0284c7', '#4f46e5']
@@ -229,6 +230,7 @@ function Legend({ view }: { view: SimroomView }) {
       <span><i className="sq warn first" />第一個卡住的關卡</span>
       <span><b className="sr-up">▲</b> 漲 <b className="sr-down">▼</b> 跌</span>
       <span><b className="flag" style={{ margin: 0 }}>!</b> 參考價差 &gt;20%，不自動算股數</span>
+      <span><FeedGlyph cls="streaming" />分 K 串流 <FeedGlyph cls="research" />分 K 備援 · 報價＝檢查時報價年齡</span>
     </div>
   )
 }
@@ -248,8 +250,46 @@ function AllocCell({ row, maxWeight }: { row: SimRow; maxWeight: number }) {
   return <span className="alloc">{formatTwd(row.allocValue)}<em style={{ width: maxWeight > 0 && row.weight ? row.weight / maxWeight * 28 : 0 }} /></span>
 }
 
+/** 分 K 來源形狀：● 串流（即時）、□ 備援（研究端補抓）、△ 其他；顏色之外再用形狀分。 */
+function FeedGlyph({ cls }: { cls: DataHealthView['cls'] }) {
+  const shape = cls === 'streaming'
+    ? <circle cx="5" cy="5" r="4" fill="var(--ok)" />
+    : cls === 'research'
+      ? <rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="var(--sr-sub)" strokeWidth="1.5" />
+      : <path d="M5 1.5 9 8.5H1z" fill="none" stroke="var(--sr-sub)" strokeWidth="1.3" />
+  return <svg width="10" height="10" aria-hidden="true">{shape}</svg>
+}
+
+/** 標的格第二行：分 K 來源＋最新報價年齡（＋換源次數）；報價過舊或有分 K 錯誤才用暖色。 */
+function FeedLine({ health }: { health?: DataHealthView }) {
+  if (!health) return null
+  return <div className={`dh ${health.ageWarn || health.errorWarn ? 'warn' : ''}`} data-health-block={`row-${health.symbol}`}><FeedGlyph cls={health.cls} />{health.inline}</div>
+}
+
+/** 資料健康讀取狀態：讀取中、讀取失敗、已讀到（該檔可能今天還沒有分 K 檢查）。 */
+export type DataHealthState = 'loading' | 'error' | 'ready'
+
+const HEALTH_PENDING_TEXT: Record<Exclude<DataHealthState, 'ready'>, string> = {
+  loading: '分 K 資料健康讀取中',
+  error: '分 K 資料健康讀取失敗，其他欄位不受影響',
+}
+
+/** 明細卡：分 K 來源逐次切換時間、開盤區間分 K 是否完整、報價年齡、最近錯誤（逐行寫出，不放 tooltip）。 */
+function FeedHealth({ symbol, health, state }: { symbol: string; health?: DataHealthView; state: DataHealthState }) {
+  return (
+    <div className="sr-health" data-health-block={`detail-${symbol}`}>
+      <div className="dt-sub">分 K 資料健康{health && <span className="hsrc"><FeedGlyph cls={health.cls} />目前 {health.sourceLabel}</span>}</div>
+      <ul>
+        {health
+          ? health.lines.map((line, i) => <li key={i} className={(line.startsWith('報價年齡') && health.ageWarn) || (line.startsWith('最近錯誤') && health.errorWarn) ? 'warn' : ''}>{line}</li>)
+          : <li>{state === 'ready' ? '今日還沒有讀到分 K 的進場檢查' : HEALTH_PENDING_TEXT[state]}</li>}
+      </ul>
+    </div>
+  )
+}
+
 /** 選中個股明細：標題列＋寬版價格梯＋狀態說明＋數值格＋進場條件，一張卡放在表格下方（表格因此全寬）。 */
-function DetailCard({ row, onOpenChart, orhPending, cardRef }: { row: SimRow; onOpenChart?: (symbol: string) => void; orhPending: boolean; cardRef?: Ref<HTMLDivElement> }) {
+function DetailCard({ row, onOpenChart, orhPending, cardRef, health, healthState }: { row: SimRow; onOpenChart?: (symbol: string) => void; orhPending: boolean; cardRef?: Ref<HTMLDivElement>; health?: DataHealthView; healthState?: DataHealthState }) {
   const view: SimroomView = 'intraday'
   const ladderBox = useRef<HTMLDivElement>(null)
   const [ladderWidth, setLadderWidth] = useState(480)
@@ -310,6 +350,7 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef }: { row: SimRow; on
       {cells.length > 0 && <div className="vals">{cells.map((c) => <div key={c.k} className={`v ${c.tone ?? ''}`}><div className="k">{c.k}</div><div className="n">{c.v}</div></div>)}</div>}
       {emptyCells.length > 0 && <p className="pend">尚無數值：{emptyCells.join('、')}</p>}
       <ConditionGroups row={row} />
+      {healthState && <FeedHealth symbol={row.symbol} health={health} state={healthState} />}
     </div>
   )
 }
@@ -336,6 +377,10 @@ export interface SimRoomProps {
   market?: DisplayMarket | null
   /** 判斷大盤三格是否過期的現在時間（毫秒）。 */
   nowMs?: number
+  /** 今日分 K 來源與報價年齡（/paper/bar-health）；undefined＝還沒讀到。 */
+  dataHealth?: Record<string, DataHealthView>
+  /** 未給時不顯示資料健康（例如沒有接 /paper/bar-health 的頁面）。 */
+  dataHealthState?: DataHealthState
 }
 
 export function SessionAxis({ clock, view, closed, onViewChange }: { clock: TwClock; view: SimroomView; closed: boolean; onViewChange: (view: SimroomView) => void }) {
@@ -354,7 +399,7 @@ export function SessionAxis({ clock, view, closed, onViewChange }: { clock: TwCl
   )
 }
 
-export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status, empty, quoteAgeSec, trend, onOpenChart, quoteError = false, dataDate = null, bars = {}, market = null, nowMs }: SimRoomProps) {
+export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status, empty, quoteAgeSec, trend, onOpenChart, quoteError = false, dataDate = null, bars = {}, market = null, nowMs, dataHealth, dataHealthState }: SimRoomProps) {
   const sorted = useMemo(() => sortRows(rows), [rows])
   const [selected, setSelected] = useState<string | null>(null)
   const current = sorted.find((r) => r.symbol === selected) ?? sorted[0] ?? null
@@ -529,7 +574,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                 <FragmentRow key={row.symbol} header={header}>
                   <tr {...rowProps(row)}>
                     <td className="l" data-label={post ? '結果' : '狀態'}><StatusGlyph status={row.status} view={view} outcome={postOutcome(row)} text={row.statusText} /></td>
-                    <td className="l sym" data-label="標的"><b>{row.symbol}</b><span>{row.name}</span><RefFlag row={row} /><RowMarks row={row} /></td>
+                    <td className="l sym" data-label="標的"><b>{row.symbol}</b><span>{row.name}</span><RefFlag row={row} /><RowMarks row={row} /><FeedLine health={dataHealth?.[row.symbol]} /></td>
                     <td className="px" data-label={post ? '最後價 · 漲跌' : '現價 · 漲跌'}>{formatPrice(row.price)}{row.price != null && <div className="chg"><Change row={row} /></div>}</td>
                     <td className="l ladder wide" data-label={post ? '價格梯' : '價格梯 · 距觸發'}>{row.completed ? <span className="text-muted-foreground">—</span> : <PriceLadder row={row} width={160} showDistance={!post} orhPending={orhPending} />}</td>
                     {post && <td data-label="成交">{row.fill ? `${formatPrice(row.fill.avgPrice)} × ${formatNumber(row.fill.shares, 0)}` : '—'}</td>}
@@ -559,7 +604,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
           {table}
           {rows.length > 0 && <Legend view={view} />}
         </div>
-        {withDetail && current && <DetailCard row={current} onOpenChart={onOpenChart} orhPending={orhPending} cardRef={detailRef} />}
+        {withDetail && current && <DetailCard row={current} onOpenChart={onOpenChart} orhPending={orhPending} cardRef={detailRef} health={dataHealthState === 'ready' ? dataHealth?.[current.symbol] : undefined} healthState={dataHealthState} />}
       </div>
       {view === 'premarket' && rows.length > 0 && <p className="mt-1 text-[13px] text-muted-foreground">資料日 {formatDateShort(dataDate ?? clock.date)}{dataDate && dataDate !== clock.date ? '（不是今天）' : ''} · 觸發價與追價上限 09:15 開盤 15 分鐘高點確定後才有值</p>}
     </div>

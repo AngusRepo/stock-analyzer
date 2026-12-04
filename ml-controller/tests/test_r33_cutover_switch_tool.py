@@ -59,6 +59,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(tool, '_kv_write', kv_write)
     monkeypatch.setattr(tool, '_snapshot_config', lambda *a: 'snapshot-1')
     monkeypatch.setattr(tool, '_learning', lambda: learning)
+    worker = {'sha': 's'}    # the live Worker's provenance sourceSha (deploy_units.live_sha)
+    monkeypatch.setattr(tool, '_worker_live_sha', lambda: worker['sha'])
     blobs = {}
 
     class Blob:
@@ -105,7 +107,7 @@ def world(monkeypatch, tmp_path):
     restored['exit'] = {**restored.get('exit', {}), **ORL}
     return types.SimpleNamespace(packet=packet, kv=kv, learning=learning, writes=writes, run=run, live=live,
                                  restored=restored,
-                                 out=tmp_path, blobs=blobs, deployed=deployed, head=head, dirty=dirty)
+                                 out=tmp_path, blobs=blobs, deployed=deployed, head=head, dirty=dirty, worker=worker)
 
 
 # The pre-R33 ORL swing exit (stop -8%, 20 sessions), named explicitly on a pre-R33 kv-config rollback.
@@ -410,6 +412,9 @@ def prepare_world(world, monkeypatch, tmp_path):
     monkeypatch.setattr(d1_domain_client, 'client_for_domain',
                         lambda domain: types.SimpleNamespace(query=lambda sql, params: [{'plan_id': 'p' * 64}]))
     monkeypatch.setattr(r33_switch, 'check_oof_checks_report', lambda raw, bundle: {})
+    # These tests are about the bundle; the config-changes guard has its own tests below.
+    (tmp_path / 'no-config-changes').mkdir()
+    monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path / 'no-config-changes')
     args = Namespace(out=tmp_path / 'prepare', bundle_path='bundle.json', serving_table=tmp_path / 'no-table.json')
     return types.SimpleNamespace(bundle=bundle, blobs=blobs, args=args)
 
@@ -643,3 +648,156 @@ def test_a_new_estimator_in_a_stored_cohort_goes_to_the_recalibration_check(prep
         tool.prepare(prepare_world.args)
     assert captured['serving_table'] == held and captured['live_ensemble'] == live
     assert captured['recalibration_approval'] == {'schema_version': r33_switch.RECALIBRATION_SCHEMA}
+
+
+# --- CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS follow-ups ---
+
+@pytest.mark.parametrize('live,unchanged', [('old', False), ('', True), ('', False)])
+def test_kv_config_writes_nothing_unless_the_worker_serves_the_deployed_source(world, monkeypatch, live, unchanged):
+    world.worker['sha'] = live
+    monkeypatch.setattr(tool, '_worker_unit_unchanged', lambda old, new: unchanged)
+    before = deepcopy(world.kv)
+    with pytest.raises(RuntimeError, match='worker_not_the_deployed_source:' + (live or 'unreadable')):
+        world.run('activate', 'kv-config', execute=True)
+    assert world.writes == [] and world.kv == before
+
+
+def test_an_older_worker_with_the_same_worker_unit_is_accepted(world, monkeypatch):
+    world.worker['sha'] = 'older'
+    seen = []
+    monkeypatch.setattr(tool, '_worker_unit_unchanged', lambda old, new: seen.append((old, new)) or True)
+    world.run('activate', 'kv-config', execute=True)
+    assert seen == [('older', 's')] and world.writes == ['trading:config']
+    receipt = json.loads(next(world.out.glob('activate-kv-config-*-receipt.json')).read_text())
+    assert receipt['worker_source_sha'] == 'older'
+
+
+def test_a_worker_sha_outside_this_history_is_not_the_same_worker_unit():
+    assert tool._worker_unit_unchanged('0' * 40, 'HEAD') is False
+
+
+def test_a_pending_config_changes_file_must_be_named_or_declined():
+    from test_r33_switch import _changes, _live_shaped_inputs
+    merged = _live_shaped_inputs()['merged_config']
+    named = ROOT / 'tools/r33_cutover_config_changes_20261207.json'
+    args = lambda **kw: Namespace(**{'config_changes': None, 'no_config_changes': False, **kw})
+    with pytest.raises(SystemExit, match='config_changes_pending:r33_cutover_config_changes_20261207.json'):
+        tool._config_changes(args(), merged)
+    assert tool._config_changes(args(no_config_changes=True), merged) is None
+    assert tool._config_changes(args(config_changes=named), merged) == _changes()
+    with pytest.raises(SystemExit, match='exclusive'):
+        tool._config_changes(args(config_changes=named, no_config_changes=True), merged)
+    # Once applied (the knobs gone, the guard live) the file no longer applies: nothing is pending.
+    applied = r33_switch.apply_config_changes(merged, _changes())
+    assert tool._config_changes(args(), applied) is None
+    # A config with neither the knobs nor the guard is half applied: refused unless declined.
+    with pytest.raises(SystemExit, match=r'config_changes_pending:r33_cutover_config_changes_20261207.json\(partially_applied\)'):
+        tool._config_changes(args(), _inputs()['merged_config'])
+
+
+def _changes_dir(monkeypatch, tmp_path, **files):
+    for name, value in files.items():
+        (tmp_path / f'r33_cutover_config_changes_{name}.json').write_text(
+            value if isinstance(value, str) else json.dumps(value))
+    monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path)
+    return lambda **kw: Namespace(**{'config_changes': None, 'no_config_changes': False, **kw})
+
+
+def test_a_partially_applied_changes_file_is_pending_not_applied(monkeypatch, tmp_path):
+    from test_r33_switch import _changes, _live_shaped_inputs
+    args = _changes_dir(monkeypatch, tmp_path, a=_changes())
+    merged = _live_shaped_inputs()['merged_config']
+    del merged['alphaFramework']['riskOverlay']['liquidityLowVolume']    # one knob removed by hand
+    assert r33_switch.config_changes_state(merged, _changes()) == 'partial'
+    with pytest.raises(SystemExit, match=r'config_changes_pending:r33_cutover_config_changes_a.json\(partially_applied\)'):
+        tool._config_changes(args(), merged)
+    with pytest.raises(SystemExit, match='config_changes_not_pending:r33_cutover_config_changes_a.json:partial'):
+        tool._config_changes(args(config_changes=tmp_path / 'r33_cutover_config_changes_a.json'), merged)
+    assert tool._config_changes(args(no_config_changes=True), merged) is None    # an explicit decline
+    # The guard alone live (knobs still stored) is partial too.
+    merged = _live_shaped_inputs()['merged_config']
+    merged['circuit']['lossGuard'] = _changes()['set'][r33_switch.LOSS_GUARD_PATH]
+    with pytest.raises(SystemExit, match=r'\(partially_applied\)'):
+        tool._config_changes(args(), merged)
+
+
+@pytest.mark.parametrize('bad', [
+    {'schema_version': 'r33-cutover-config-changes-v0'}, {'remove': ['trading:config.exit.swingHardStopPct']},
+    {'set': {r33_switch.LOSS_GUARD_PATH: {'scale': 2}}}, 'not json'])
+@pytest.mark.parametrize('flags', ['none', 'declined', 'named_other'])
+def test_a_malformed_changes_file_fails_closed_naming_it(monkeypatch, tmp_path, bad, flags):
+    from test_r33_switch import _changes, _live_shaped_inputs
+    args = _changes_dir(monkeypatch, tmp_path, a=_changes(), b=bad if isinstance(bad, str) else {**_changes(), **bad})
+    kw = {'none': {}, 'declined': {'no_config_changes': True},
+          'named_other': {'config_changes': tmp_path / 'r33_cutover_config_changes_a.json'}}[flags]
+    with pytest.raises(SystemExit, match='config_changes_invalid:r33_cutover_config_changes_b.json:'):
+        tool._config_changes(args(**kw), _live_shaped_inputs()['merged_config'])
+
+
+def test_a_named_file_does_not_wave_through_another_pending_file(monkeypatch, tmp_path):
+    from test_r33_switch import _changes, _live_shaped_inputs
+    merged = _live_shaped_inputs()['merged_config']
+    other = {**_changes(), 'remove': [], 'set': {r33_switch.LOSS_GUARD_PATH: {
+        **_changes()['set'][r33_switch.LOSS_GUARD_PATH], 'scale': 0.25}}}
+    args = _changes_dir(monkeypatch, tmp_path, a=_changes(), b=other)
+    named = tmp_path / 'r33_cutover_config_changes_a.json'
+    with pytest.raises(SystemExit, match='config_changes_pending_not_named:r33_cutover_config_changes_b.json'):
+        tool._config_changes(args(config_changes=named), merged)
+    with pytest.raises(SystemExit, match='config_changes_pending:r33_cutover_config_changes_a.json,r33_cutover_config_changes_b.json'):
+        tool._config_changes(args(), merged)
+    # Once the other file is wholly live it no longer blocks the named one.
+    (tmp_path / 'r33_cutover_config_changes_b.json').write_text(json.dumps({
+        **_changes(), 'remove': ['trading:config.alphaFramework.riskOverlay.extremeVolSkipConfidenceMin'], 'set': {}}))
+    del merged['alphaFramework']['riskOverlay']['extremeVolSkipConfidenceMin']
+    with pytest.raises(SystemExit, match='config_changes_not_pending:r33_cutover_config_changes_a.json:partial'):
+        tool._config_changes(args(config_changes=named), merged)
+    merged = _live_shaped_inputs()['merged_config']
+    (tmp_path / 'r33_cutover_config_changes_b.json').write_text(json.dumps({
+        **_changes(), 'remove': [], 'set': {'trading:config.alphaFramework.riskOverlay.liquidityLowVolume':
+                                            merged['alphaFramework']['riskOverlay']['liquidityLowVolume']}}))
+    assert tool._config_changes(args(config_changes=named), merged) == _changes()
+
+
+@pytest.mark.parametrize('live,unchanged,blocked', [('s', False, False), ('older', True, False),
+                                                    ('old', False, True), ('', True, True)])
+def test_the_kv_config_dry_run_shows_the_worker_check(world, monkeypatch, live, unchanged, blocked):
+    world.worker['sha'] = live
+    monkeypatch.setattr(tool, '_worker_unit_unchanged', lambda old, new: unchanged)
+    if blocked:
+        with pytest.raises(SystemExit, match='worker_check_blocks_kv_config:' + (live or 'unreadable')):
+            world.run('activate', 'kv-config')
+    else:
+        world.run('activate', 'kv-config')
+    plan = json.loads((world.out / 'activate-kv-config-dry-run.json').read_text())
+    assert plan['worker_check'] == {'live_worker_sha': live or 'unreadable', 'controller_source_sha': 's',
+                                    'serves_source': not blocked, 'kv_config_blocked': blocked}
+    assert world.writes == []
+
+
+@pytest.mark.parametrize('body', [None, {'provenance': {}}, {'provenance': {'sourceSha': 'main'}}])
+def test_an_unreadable_worker_version_is_reported_in_cutover_terms(monkeypatch, capsys, body):
+    import io
+    import urllib.request
+
+    def urlopen(request, timeout):
+        if body is None:
+            raise OSError('timed out')
+        return io.BytesIO(json.dumps(body).encode())
+    monkeypatch.setattr(urllib.request, 'urlopen', urlopen)
+    assert tool._worker_live_sha() == ''
+    err = capsys.readouterr().err
+    assert 'deploying it' not in err and '::warning::' not in err
+    assert err.startswith('worker live version unreadable (') and 'kv-config step is refused' in err
+    check = tool._worker_check('s')
+    assert check['live_worker_sha'] == 'unreadable' and check['kv_config_blocked'] is True
+    with pytest.raises(RuntimeError, match='worker_not_the_deployed_source:unreadable'):
+        tool._require_worker_serves('s')
+
+
+def test_a_readable_worker_version_is_its_provenance_sha(monkeypatch, capsys):
+    import io
+    import urllib.request
+    sha = 'a' * 40
+    monkeypatch.setattr(urllib.request, 'urlopen',
+                        lambda request, timeout: io.BytesIO(json.dumps({'provenance': {'sourceSha': sha}}).encode()))
+    assert tool._worker_live_sha() == sha and capsys.readouterr().err == ''

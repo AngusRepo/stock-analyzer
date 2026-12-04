@@ -25,7 +25,7 @@ class _BatchSqliteClient(_SqliteClient):
         super().__init__(conn)
         self.batches: list[int] = []
 
-        def read_raw_batch(requests, *, database_id, timeout=60.0):
+        def read_raw_batch(requests, *, database_id, timeout=60.0, max_attempts=None):
             assert database_id == "learning-db"
             self.batches.append(len(requests))
             return [self.query(r["sql"], r["params"]) for r in requests]

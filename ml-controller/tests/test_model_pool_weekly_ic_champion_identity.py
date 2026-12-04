@@ -262,3 +262,152 @@ def test_labelled_serving_rows_need_no_tail_read(monkeypatch):
     assert info["root_cause"] == "date_coverage_low"
     assert info["serving_version_coverage"]["labelled_dates"] == 3
     assert info["serving_version_coverage"]["first_prediction_date"] == "2026-11-03"
+
+
+
+
+PRIOR, PRIOR_ARTIFACT, PRIOR_CHECKSUM = "v20261011204631", "lgbm-art-1011", "sha256:def456"
+_PRIOR_REGISTRY = [_registry(), _registry(version=PRIOR, artifact_id=PRIOR_ARTIFACT, checksum=PRIOR_CHECKSUM),
+                   {"model_name": "TabM", "version": PRIOR, "artifact_id": "tabm-1011", "checksum": "sha256:t"}]
+_DIAGNOSTIC_BOUNDS = {"timeout": model_pool._IC_BY_VERSION_REGISTRY_TIMEOUT_S, "max_attempts": 1}
+
+
+def _rows_of(version: str, model: str = MODEL, **attested) -> list[dict]:
+    rows = _champion_rows(days=12, **attested)
+    for row in rows:
+        row["model_name"] = model
+        row["forecast_data"] = row["forecast_data"].replace(VERSION, version)
+    return rows
+
+
+def _run_prior(monkeypatch, rows, *, fail_diagnostics=False, registry=_PRIOR_REGISTRY):
+    lookups = []
+
+    def version_rows(pairs, **bounds):
+        lookups.append((list(pairs), bounds))
+        if fail_diagnostics and len(lookups) > 1:
+            raise RuntimeError("d1_read_batch_failed")
+        return {pair: [r for r in registry if (r["model_name"], r["version"]) == pair] for pair in pairs}
+
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, rows)
+    monkeypatch.setattr(model_pool, "_load_registry_version_rows", version_rows)
+    monkeypatch.setattr(model_pool, "_load_serving_version_dates", lambda reqs, anchor: {})
+    out = asyncio.run(model_pool.compute_weekly_ic(model_pool.ComputeWeeklyICRequest(
+        run_date="2026-11-26", min_samples=20, min_dates=5)))
+    return out, lookups
+
+
+def _prior_rows():
+    serving = [dict(row, stock_id=str(int(row["stock_id"]) + 100), id=row["id"] + 10_000)
+               for row in _champion_rows(days=6)]  # serving version, unattested, bound by the registry
+    return (serving
+            + _rows_of(PRIOR, artifact_id=PRIOR_ARTIFACT, artifact_checksum=PRIOR_CHECKSUM)
+            + _rows_of(PRIOR, f"{MODEL}::challenger", artifact_id=PRIOR_ARTIFACT, artifact_checksum=PRIOR_CHECKSUM)
+            + _rows_of("v-unregistered", "TabM")
+            + _rows_of("v-unregistered", "XGBoost", artifact_id="xgb-x", artifact_checksum="sha256:x"))
+
+
+def _gate(out):
+    return {name: {k: v for k, v in info.items() if k != "ic_by_version"} for name, info in out["per_model_ic"].items()}
+
+
+def test_route_binds_each_observed_version_to_its_registry_identity(monkeypatch):
+    # After a promotion the window holds the previous version's rows, which (writer 12/2) attest its artifact.
+    # The gate's champion lookup is unchanged (D1 client default timeout and retries); every other observed
+    # (model, version) is read in a bounded diagnostics read, so ic_by_version keeps the previous version.
+    out, lookups = _run_prior(monkeypatch, _prior_rows())
+    assert lookups == [([(MODEL, VERSION)], {}),
+                       ([(MODEL, PRIOR), ("TabM", "v-unregistered"), ("XGBoost", "v-unregistered")],
+                        _DIAGNOSTIC_BOUNDS)]
+    assert out["ic_by_version_registry"] == {"status": "ok", "pairs": 3, "read": 3, "truncated": 0}
+    per_model = out["per_model_ic"]
+    champion = per_model[MODEL]
+    assert champion["evaluation_contract"]["champion_identity_binding"] == "registry_version"
+    assert champion["ic_by_version"][PRIOR]["status"] == "computed"
+    assert champion["ic_by_version"][PRIOR]["identity_binding"] == "registry_unique"
+    assert per_model[f"{MODEL}::challenger"]["ic_by_version"][PRIOR]["status"] == "computed"
+    # Looked up, not in the registry (Wei 12/03 option C): unattested champion rows keep the pre-registry rule
+    # and count; an attested row has nothing to match.
+    tabm = per_model["TabM"]["ic_by_version"]["v-unregistered"]
+    assert (tabm["status"], tabm["identity_binding"]) == ("computed", "registry_missing")
+    xgb = per_model["XGBoost"]["ic_by_version"]["v-unregistered"]
+    assert (xgb["root_cause"], xgb["identity_binding"]) == ("artifact_identity_mismatch", "registry_missing")
+
+
+def test_route_prior_version_attesting_another_artifact_is_rejected(monkeypatch):
+    rows = _rows_of(PRIOR, artifact_id="lgbm-art-other", artifact_checksum=PRIOR_CHECKSUM)
+    info = _run_prior(monkeypatch, rows)[0]["per_model_ic"][MODEL]
+    assert info["ic_by_version"][PRIOR]["root_cause"] == "artifact_identity_mismatch"
+
+
+def test_diagnostic_registry_read_failure_leaves_the_gate_and_degrades_only_ic_by_version(monkeypatch, caplog):
+    ok, _ = _run_prior(monkeypatch, _prior_rows())
+    with caplog.at_level("WARNING", logger=model_pool.logger.name):
+        failed, lookups = _run_prior(monkeypatch, _prior_rows(), fail_diagnostics=True)
+
+    assert len(lookups) == 2 and lookups[1][1] == _DIAGNOSTIC_BOUNDS
+    assert failed["ic_by_version_registry"] == {
+        "status": "failed", "pairs": 3, "read": 0, "truncated": 0, "error": "RuntimeError"}
+    assert "ic_by_version registry read failed" in caplog.text
+    assert _gate(failed) == _gate(ok)
+    champion = failed["per_model_ic"][MODEL]
+    assert champion["ic_by_version"][VERSION] == ok["per_model_ic"][MODEL]["ic_by_version"][VERSION]
+    # Not read: the pre-registry rule, so attested prior rows cannot be verified.
+    prior = champion["ic_by_version"][PRIOR]
+    assert (prior["root_cause"], prior["identity_binding"]) == ("artifact_identity_mismatch", "registry_not_read")
+
+
+def test_diagnostic_registry_read_is_skipped_past_the_route_time_budget(monkeypatch):
+    ok, _ = _run_prior(monkeypatch, _prior_rows())
+    monkeypatch.setattr(model_pool, "_IC_BY_VERSION_REGISTRY_START_BY_S", 0.0)
+    late, lookups = _run_prior(monkeypatch, _prior_rows())
+    assert lookups == [([(MODEL, VERSION)], {})]  # the gate's lookup still runs
+    assert late["ic_by_version_registry"] == {
+        "status": "skipped", "pairs": 3, "read": 0, "truncated": 0, "reason": "route_time_budget"}
+    assert _gate(late) == _gate(ok)
+    assert late["per_model_ic"][MODEL]["ic_by_version"][PRIOR]["identity_binding"] == "registry_not_read"
+
+
+def test_diagnostic_registry_read_is_batched_and_capped(monkeypatch):
+    many = [f"v2026{n:04d}" for n in range(model_pool._IC_BY_VERSION_REGISTRY_MAX_PAIRS + 7)]
+    rows = []
+    for n, version in enumerate(many):
+        for row in _rows_of(version, "TabM")[:2]:
+            rows.append(dict(row, id=row["id"] + 1000 * n, stock_id=str(5000 + n)))
+    out, lookups = _run_prior(monkeypatch, rows)
+    diagnostic = [pairs for pairs, bounds in lookups[1:]]
+    per_read = model_pool._IC_BY_VERSION_REGISTRY_PAIRS_PER_READ
+    assert all(bounds == _DIAGNOSTIC_BOUNDS for _, bounds in lookups[1:])
+    assert [len(pairs) for pairs in diagnostic] == [per_read] * (model_pool._IC_BY_VERSION_REGISTRY_MAX_PAIRS // per_read)
+    assert out["ic_by_version_registry"] == {"status": "truncated", "pairs": len(many),
+                                            "read": model_pool._IC_BY_VERSION_REGISTRY_MAX_PAIRS, "truncated": 7}
+    bindings = [track["identity_binding"] for track in out["per_model_ic"]["TabM"]["ic_by_version"].values()]
+    assert bindings.count("registry_not_read") == 7
+    assert bindings.count("registry_missing") == model_pool._IC_BY_VERSION_REGISTRY_MAX_PAIRS
+
+
+def test_gate_registry_read_failure_still_fails_the_route(monkeypatch):
+    def version_rows(pairs, **bounds):
+        raise RuntimeError("d1_read_batch_failed")
+
+    _stub_lifecycle(monkeypatch, {"models": {MODEL: {"version": VERSION, "serving_artifact_id": ARTIFACT,
+                                                     "checksum": CHECKSUM}}}, _champion_rows())
+    monkeypatch.setattr(model_pool, "_load_registry_version_rows", version_rows)
+    with pytest.raises(RuntimeError, match="d1_read_batch_failed"):
+        asyncio.run(model_pool.compute_weekly_ic(model_pool.ComputeWeeklyICRequest(run_date="2026-11-26")))
+
+
+def test_registry_lookup_passes_bounds_to_the_raw_read_only_when_asked(monkeypatch):
+    seen = []
+
+    class Client:
+        database_id = "learning"
+
+    monkeypatch.setattr(model_pool, "LEARNING_D1_CLIENT", Client())
+    monkeypatch.setattr(model_pool, "read_raw_batch",
+                        lambda statements, **kwargs: seen.append(kwargs) or [[] for _ in statements])
+    model_pool._load_registry_version_rows([(MODEL, VERSION)])
+    model_pool._load_registry_version_rows([(MODEL, PRIOR)], timeout=5.0, max_attempts=1)
+    assert seen == [{"database_id": "learning"},
+                    {"database_id": "learning", "timeout": 5.0, "max_attempts": 1}]

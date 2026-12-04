@@ -168,6 +168,16 @@ async function loadGaOptimizerAdaptiveContext(kv: KVNamespace): Promise<Record<s
   }
 }
 
+export const MARKET_RISK_ON_OR_BEFORE_SQL =
+  'SELECT date, risk_score, risk_level FROM market_risk WHERE date <= ? ORDER BY date DESC LIMIT 1'
+
+/** Market risk as of `asOfDate`: the last row dated on or before it, never a later row. */
+export async function readMarketRiskOnOrBefore(db: D1Database, asOfDate: string) {
+  return db.prepare(MARKET_RISK_ON_OR_BEFORE_SQL)
+    .bind(asOfDate)
+    .first<{ date: string; risk_score: number; risk_level: string }>()
+}
+
 async function queryAdaptiveInputs(env: AdaptiveEngineEnv, asOfDate: string) {
   const regimeState = await readLatestMarketRegimeStateOnOrBefore(
     databaseForDataDomain(env, 'market'),
@@ -179,9 +189,8 @@ async function queryAdaptiveInputs(env: AdaptiveEngineEnv, asOfDate: string) {
     )
   }
 
-  const riskRow = await databaseForDataDomain(env, 'core').prepare(
-    'SELECT risk_score, risk_level FROM market_risk ORDER BY date DESC LIMIT 1',
-  ).first<{ risk_score: number; risk_level: string }>()
+  const riskRow = await readMarketRiskOnOrBefore(databaseForDataDomain(env, 'core'), asOfDate)
+  if (!riskRow) throw new Error('adaptive_market_risk_missing:' + asOfDate)
 
   const activeModels = await publishedAlphaModelOrder(databaseForDataDomain(env, 'learning'))
   const active8Placeholders = activeModels.map(() => '?').join(', ')

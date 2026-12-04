@@ -277,11 +277,15 @@ def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> 
     raise last_error or RuntimeError("D1 request failed: exhausted retries")
 
 
-def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
+def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
+              max_attempts: int | None = None) -> dict:
     """Internal: POST to D1 /raw endpoint.
 
     /raw supports a true batch body and avoids the legacy per-statement HTTP
     fallback when the Worker internal batch route is unavailable.
+
+    `max_attempts` (default: the retry budget) caps the attempts for a caller that must give up quickly;
+    with 1 a failure raises at once, without a retry sleep.
     """
     resolved_database_id = (database_id or CF_D1_DB_ID).strip()
     _check_env(resolved_database_id)
@@ -296,9 +300,12 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None)
         "Content-Type": "application/json",
     }
     last_error: RuntimeError | None = None
-    max_attempts = max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1)
+    capped = max_attempts is not None
+    max_attempts = (max(1, int(max_attempts)) if capped
+                    else max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1))
 
     for attempt in range(max_attempts):
+        final = capped and attempt + 1 >= max_attempts
         started = time.monotonic()
         try:
             resp = (_READ_HTTP.get() or httpx).post(url, headers=headers, json=body, timeout=timeout)
@@ -307,7 +314,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None)
                 logger.warning("[d1_client] scoped_raw_transport_retry attempt=%d elapsed_s=%.3f error_type=%s",
                                attempt + 1, time.monotonic() - started, type(e).__name__)
             last_error = RuntimeError(f"D1 raw request failed: network error: {e}")
-            if attempt < MAX_D1_RETRIES:
+            if attempt < MAX_D1_RETRIES and not final:
                 _sleep_before_retry(attempt)
                 continue
             raise last_error from e
@@ -319,7 +326,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None)
                            attempt + 1, elapsed, resp.status_code, len(resp.content))
         if resp.status_code != 200:
             last_error = RuntimeError(f"D1 raw request failed: HTTP {resp.status_code}: {resp.text[:300]}")
-            if _retry_d1_response(resp, attempt, resp.text):
+            if not final and _retry_d1_response(resp, attempt, resp.text):
                 continue
             raise last_error
 
@@ -327,7 +334,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None)
         if not data.get("success"):
             error_text = str(data.get("errors", data))
             last_error = RuntimeError(f"D1 raw request unsuccessful: {data.get('errors', data)}")
-            if _retry_d1_response(resp, attempt, error_text):
+            if not final and _retry_d1_response(resp, attempt, error_text):
                 continue
             raise last_error
         return data
@@ -335,11 +342,13 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None)
     raise last_error or RuntimeError("D1 raw request failed: exhausted retries")
 
 
-def read_raw_batch(requests: list[dict], *, database_id: str, timeout: float = 60.0) -> list[list[dict]]:
-    """One complete UI source recheck; malformed/partial results fail closed."""
+def read_raw_batch(requests: list[dict], *, database_id: str, timeout: float = 60.0,
+                   max_attempts: int | None = None) -> list[list[dict]]:
+    """One complete UI source recheck; malformed/partial results fail closed. `max_attempts` as _post_raw."""
     if not requests:
         return []
-    data = _post_raw({'batch': requests}, timeout=timeout, database_id=database_id)
+    capped = {} if max_attempts is None else {'max_attempts': max_attempts}
+    data = _post_raw({'batch': requests}, timeout=timeout, database_id=database_id, **capped)
     results = data.get('result')
     if not isinstance(results, list) or len(results) != len(requests):
         raise RuntimeError('d1_read_batch_incomplete')

@@ -13,6 +13,7 @@ import { dashboardV4Api, recommendationsApi, paperApi, type DailyPipelineView } 
 import { queryTtl } from '@/lib/queryPolicy'
 import AppShell from '@/components/AppShell'
 import FunnelBars from '@/components/pipeline/FunnelBars'
+import EvCalibrationDotPlot from '@/components/pipeline/EvCalibrationDotPlot'
 import ResearchValidationWorkbench from '@/components/ResearchValidationWorkbench'
 import { StrategyLabActions, StrategyLabAlerts, StrategyLabBoard, StrategyLabKpis, useStrategyLab } from '@/components/strategy/StrategyLab'
 import { strategyHitsFromSummary } from '@/lib/strategyHits'
@@ -30,6 +31,7 @@ import {
   type FunnelLayerInput,
 } from '@/lib/pipelineConvergence'
 import type { PipelineDecisionMaturityPacket } from '@/lib/pipelineMaturityContract'
+import { pendingBatchGap } from '@/lib/pipelineBatchGap'
 
 type L4Distribution = NonNullable<PipelineDecisionMaturityPacket['l4_distribution']>
 type L4Plan = NonNullable<L4Distribution['plan']>
@@ -49,13 +51,20 @@ function riskReasonLabel(raw: unknown): string {
   return humanizeId(raw, RISK_REASON_LABELS, '風控檢查')
 }
 
+// 狀態文字與模擬交易室同一組（pendingBuyExecutionUi）；tone 對應：error→fail、warn→warn、ok→ok、info／neutral→na。
 const EXECUTION_STATUS: Record<string, { label: string; tone: StatusTone }> = {
-  pending: { label: '待開盤', tone: 'na' },
+  pending: { label: '待盤中檢查', tone: 'na' },
+  checked_waiting: { label: '盤中已檢查，等待條件', tone: 'warn' },
+  submitted: { label: '已送出委託', tone: 'na' },
+  requoted: { label: '已重新報價', tone: 'warn' },
+  partially_filled: { label: '部分成交', tone: 'warn' },
+  stale_quote: { label: '報價過舊', tone: 'warn' },
+  quote_unavailable: { label: '報價不可用', tone: 'fail' },
   filled: { label: '已成交', tone: 'ok' },
-  skipped: { label: '略過', tone: 'warn' },
-  cancelled: { label: '取消', tone: 'warn' },
-  expired: { label: '過期', tone: 'warn' },
-  rejected: { label: '被拒', tone: 'fail' },
+  skipped: { label: '已略過', tone: 'na' },
+  cancelled: { label: '已取消', tone: 'na' },
+  expired: { label: '已逾時', tone: 'na' },
+  rejected: { label: '已拒絕', tone: 'fail' },
 }
 
 const VERDICT: Record<string, { label: string; tone: StatusTone }> = {
@@ -104,11 +113,6 @@ function pctText(value: unknown, digits = 1): string {
 function signedPctText(value: unknown, digits = 1): string {
   const n = finite(value)
   return n == null ? '—' : `${n > 0 ? '+' : ''}${(n * 100).toFixed(digits)}%`
-}
-
-function priceText(value: unknown): string {
-  const n = finite(value)
-  return n == null || n <= 0 ? '—' : formatNumber(n, n >= 100 ? 1 : 2)
 }
 
 const WEEKDAY = ['日', '一', '二', '三', '四', '五', '六']
@@ -186,7 +190,7 @@ type BuyRow = {
   risk: any[]
 }
 
-function rowStatus(row: BuyRow): { label: string; tone: StatusTone } {
+function rowStatus(row: BuyRow, batchGap: string | null): { label: string; tone: StatusTone } {
   if (row.item) {
     const status = String(row.item.execution_status ?? 'pending').toLowerCase()
     const verdict = String(row.item.debate_verdict ?? '').toUpperCase()
@@ -195,6 +199,8 @@ function rowStatus(row: BuyRow): { label: string; tone: StatusTone } {
   }
   if (row.target?.locked) return { label: '持倉鎖定', tone: 'na' }
   if ((row.target?.current_weight ?? 0) > 0) return { label: '已持有（調整）', tone: 'na' }
+  // 計畫與批次不是同一輪：不能判成沒列入。
+  if (batchGap) return { label: batchGap, tone: 'na' }
   return { label: '未列入待買', tone: 'warn' }
 }
 
@@ -215,29 +221,9 @@ function debateRounds(item: any | null): boolean[] {
   return [1, 2].map((round) => turns.some((turn: any) => Number(turn?.round) === round && typeof turn?.summary === 'string' && turn.summary.trim()))
 }
 
-function PriceLadder({ item }: { item: any | null }) {
-  const stop = finite(item?.ml_stop_loss)
-  const limit = finite(item?.ml_entry_price)
-  const target = finite(item?.ml_target1)
-  const now = finite(item?.market_price?.price)
-  const points = [stop, limit, target, now].filter((v): v is number => v != null && v > 0)
-  if (stop == null || target == null || points.length < 2) return <span className="text-[#5b6272]">—</span>
-  const lo = Math.min(...points) * 0.98
-  const hi = Math.max(...points) * 1.02
-  const at = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`
-  return (
-    <span className="relative inline-block h-3.5 w-[120px] align-middle" title={`停損 ${priceText(stop)}・限價 ${priceText(limit)}・目標 ${priceText(target)}${now != null ? `・現價 ${priceText(now)}` : ''}`}>
-      <span className="absolute inset-x-0 top-[6px] h-[2px] bg-white/10" />
-      <span className="absolute top-[2px] h-[10px] w-[2px] bg-fail" style={{ left: at(stop) }} />
-      {limit != null && <span className="absolute top-[2px] h-[10px] w-[2px] bg-slate-400" style={{ left: at(limit) }} />}
-      <span className="absolute top-[2px] h-[10px] w-[2px] bg-up" style={{ left: at(target) }} />
-      {now != null && <span className="absolute top-[3px] -ml-1 h-2 w-2 rounded-full bg-[#f5f7fb]" style={{ left: at(now) }} />}
-    </span>
-  )
-}
-
-function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: {
+function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded, batchGap }: {
   rows: BuyRow[]
+  batchGap: string | null
   selected: string | null
   onSelect: (symbol: string) => void
   maxWeight: number
@@ -252,13 +238,13 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
       <table className="hidden w-full text-[0.8125rem] md:table [&_td]:px-2 [&_td]:py-1.5 [&_th]:px-2 [&_th]:py-1.5 [&_th]:font-normal">
         <thead>
           <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
-            <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th><th>價格梯（停損・限價・目標）</th>
+            <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th>
             <th className="text-right">五日 EV</th><th>辯論 2 輪</th><th>風控</th><th>狀態</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => {
-            const status = rowStatus(row)
+            const status = rowStatus(row, batchGap)
             const verdict = verdictOf(row.item)
             const rounds = debateRounds(row.item)
             const l3 = l3FamilyScore(row.item)
@@ -277,7 +263,6 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
                     ? <><span className="mr-1 inline-block h-1.5 w-[70px] rounded bg-white/10 align-middle"><span className="block h-1.5 rounded bg-sky-400/80" style={{ width: `${maxWeight ? (weight / maxWeight) * 100 : 0}%` }} /></span>{pctText(weight)}</>
                     : <span className="text-[#5b6272]">0</span>}
                 </td>
-                <td><PriceLadder item={row.item} /></td>
                 <td className={`sv-num whitespace-nowrap text-right ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</td>
                 <td className="whitespace-nowrap">
                   <span className="mr-1.5 inline-flex gap-[3px] align-middle" title="方塊＝該輪有保存發言">
@@ -294,7 +279,7 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded }: 
       </table>
       <ul className="space-y-1.5 px-3 py-2 md:hidden" aria-label="明日要買">
         {rows.map((row) => {
-          const status = rowStatus(row)
+          const status = rowStatus(row, batchGap)
           return (
             <li key={row.symbol}>
               <button type="button" onClick={() => onSelect(row.symbol)}
@@ -353,7 +338,7 @@ function DebateTurnsList({ turns, verdict, status }: { turns: any[]; verdict: st
 }
 
 /** 各層經過點：只畫這檔真的有資料的層；沒資料＝空心圓「未知」，不當成被擋。 */
-function passTrail(row: BuyRow, riskLoaded: boolean): Array<{ label: string; tone: StatusTone; note: string }> {
+function passTrail(row: BuyRow, riskLoaded: boolean, batchGap: string | null): Array<{ label: string; tone: StatusTone; note: string }> {
   const signal = String(row.item?.signal ?? '').toUpperCase()
   const weight = row.target?.weight
   const verdict = verdictOf(row.item)
@@ -363,41 +348,28 @@ function passTrail(row: BuyRow, riskLoaded: boolean): Array<{ label: string; ton
     { label: 'L0–L3', tone: row.inL4Pool ? 'ok' : 'na', note: row.inL4Pool ? '在 L4 完整候選池內（已通過 L0–L3）' : '未知（無資料）' },
     { label: '訊號', tone: !row.item ? 'na' : ['BUY', 'STRONG_BUY'].includes(signal) ? 'ok' : signal ? 'warn' : 'na', note: row.item ? (signal || '未知（無資料）') : '未知（無資料）' },
     { label: 'L4', tone: weight == null ? 'na' : weight > 0 ? 'ok' : 'fail', note: weight == null ? '未知（無資料）' : weight > 0 ? `目標 ${pctText(weight)}` : '權重 0' },
-    { label: '辯論', tone: verdict.tone, note: verdict.label === '—' ? '未進待買批次' : verdict.label },
+    { label: '辯論', tone: verdict.tone, note: verdict.label === '—' ? (batchGap ?? '未進待買批次') : verdict.label },
     { label: '風控', tone: risk, note: !riskLoaded ? '未知（風控紀錄讀不到）' : row.risk.length ? `${row.risk.length} 筆紀錄` : '無紀錄' },
-    { label: '執行', tone: EXECUTION_STATUS[status]?.tone ?? 'na', note: EXECUTION_STATUS[status]?.label ?? '未進待買批次' },
+    { label: '執行', tone: EXECUTION_STATUS[status]?.tone ?? 'na', note: EXECUTION_STATUS[status]?.label ?? (batchGap ?? '未進待買批次') },
   ]
 }
 
-function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolean }) {
+function BuyDetail({ row, riskLoaded, batchGap }: { row: BuyRow | null; riskLoaded: boolean; batchGap: string | null }) {
   if (!row) return <DataState kind="empty" title="點左側列看明細" />
   const item = row.item
   const l3 = l3FamilyScore(item)
-  const values: Array<[string, string, string]> = [
-    ['停損', priceText(item?.ml_stop_loss), 'text-fail'],
-    ['限價', priceText(item?.ml_entry_price), 'text-[#f5f7fb]'],
-    ['目標', priceText(item?.ml_target1), 'text-up'],
-    ['五日 EV', signedPctText(row.target?.expected_return_gross, 2), row.target?.expected_return_gross == null ? 'text-[#f5f7fb]' : priceToneClass(row.target.expected_return_gross)],
-  ]
+  const ev = row.target?.expected_return_gross
   return (
     <div className="space-y-2.5 px-3 py-2.5 text-[0.8125rem]">
       <p className="text-[0.875rem] font-semibold text-[#f5f7fb]">
         <span className="sv-num">{row.symbol}</span> {row.name ?? ''}
-        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)}</span>
+        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)} · 五日 EV <span className={`sv-num ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</span></span>
       </p>
-      <div className="grid grid-cols-4 gap-1.5">
-        {values.map(([label, value, cls]) => (
-          <div key={label} className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-1">
-            <p className="text-xs text-[#7f8da3]">{label}</p>
-            <p className={`sv-num text-[0.875rem] font-semibold ${cls}`}>{value}</p>
-          </div>
-        ))}
-      </div>
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">辯論</p>
         {item
           ? <DebateTurnsList turns={item.debate_turns ?? item.debateTurns ?? []} verdict={String(item.debate_verdict ?? 'PENDING').toUpperCase()} status={String(item.debate_status ?? 'pending').toLowerCase()} />
-          : <p className="text-[#7f8da3]">未進待買批次，沒有辯論。</p>}
+          : <p className="text-[#7f8da3]">{batchGap ? `${batchGap}，尚無辯論。` : '未進待買批次，沒有辯論。'}</p>}
       </div>
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">風控</p>
@@ -420,7 +392,7 @@ function BuyDetail({ row, riskLoaded }: { row: BuyRow | null; riskLoaded: boolea
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">各層經過</p>
         <ul className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-          {passTrail(row, riskLoaded).map((step) => (
+          {passTrail(row, riskLoaded, batchGap).map((step) => (
             <li key={step.label} className="flex min-w-0 items-center gap-1.5">
               <StatusIcon tone={step.tone} size={10} />
               <span className="text-[#d7deea]">{step.label}</span>
@@ -478,7 +450,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     retry: 1,
   })
 
-  // 明日待買批次（含辯論、價格梯）。
+  // 明日待買批次（含辯論）。
   const {
     data: pbData,
     isLoading: pbLoading,
@@ -522,6 +494,21 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     staleTime: 120_000,
     refetchInterval: 300_000,
     refetchOnWindowFocus: true,
+  })
+
+  // 五日 EV 準不準（R33 候選池 Ê vs 5 日後實際）；只在盤後變，Worker 端快取 2 小時。
+  const {
+    data: calibration,
+    isLoading: calibrationLoading,
+    isError: calibrationIsError,
+    error: calibrationError,
+    refetch: refetchCalibration,
+  } = useQuery({
+    queryKey: ['pipeline', 'ev-calibration', today],
+    queryFn: ({ signal }) => dashboardV4Api.pipelineEvCalibration({ signal, timeoutMs: 20_000 }),
+    enabled: isAuthenticated,
+    staleTime: queryTtl.dailyDecision,
+    retry: 1,
   })
 
   const funnelSummary = recData?.funnel_summary ?? null
@@ -578,6 +565,12 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     not_in_pending_batch: notInBatch.filter(([, t]) => !(t.current_weight > 0)).length,
   } : null
   const planDateMismatch = Boolean(plan && pendingSourceRecoDate && plan.signal_date !== pendingSourceRecoDate)
+  const batchNotBuilt = pbData?.resolved_from === 'empty'
+  const batchGap = pendingBatchGap({
+    planSignalDate: plan?.signal_date, batchSourceRecoDate: pendingSourceRecoDate, batchResolvedFrom: pbData?.resolved_from,
+    batchCandidateCount: finite(pbData?.meta?.candidate_count), batchSize: batch.size, tradingDay: pbData?.trading_day,
+  })
+  const batchUnsettled = batchNotBuilt || batchGap === '待買批次寫入中'
 
   const l4Breakdown = useMemo(() => (plan ? l4AllocationBreakdown(plan) : null), [plan])
   const convergence = useMemo(() => {
@@ -586,14 +579,14 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
       l4Pool: plan ? finite(plan.proof?.evaluated_candidate_count) : null,
       l4Selected: plan ? l4Selected.length : null,
       l4ReasonCounts: l4Breakdown?.reasonCounts ?? null,
-      batchCount: pbLoading || pbIsError ? null : (batchOutsideL4 || planDateMismatch ? batch.size : batchInL4),
+      batchCount: pbLoading || pbIsError || batchUnsettled ? null : (batchOutsideL4 || planDateMismatch ? batch.size : batchInL4),
       batchReasonCounts: batchOutsideL4 || planDateMismatch ? null : batchReasonCounts,
       batchPopulation: planDateMismatch ? `${formatDate(pendingSourceRecoDate)} 推薦的待買批次（L4 訊號日 ${formatDate(plan?.signal_date)}）` : '待買批次（含 L4 以外的股票）',
       batchOwnPopulation: batchOutsideL4 > 0 || planDateMismatch,
     })
     const built = buildConvergenceSegments([...steps, ...tail])
     return { segments: built.segments, skipped: [...skipped, ...built.skipped], signal }
-  }, [layers, plan, l4Selected, l4Breakdown, pbLoading, pbIsError, batch, batchInL4, batchOutsideL4, batchReasonCounts, planDateMismatch, pendingSourceRecoDate])
+  }, [layers, plan, l4Selected, l4Breakdown, pbLoading, pbIsError, batchUnsettled, batch, batchInL4, batchOutsideL4, batchReasonCounts, planDateMismatch, pendingSourceRecoDate])
   const l0Passed = finite(layers.find((layer) => layer.layer === 'L0')?.passed)
 
   // ③ 今日命中：只有正式矩陣（canonical_v4）的命中數可信；legacy fallback／讀取失敗＝未知，不是 0。
@@ -648,7 +641,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
           </Kpi>
           <Kpi label="訊號 BUY" sub="daily_recommendations">{countText(signalBuyCount)}</Kpi>
           <Kpi label="L4 配置" sub={plan ? `曝險 ${pctText(exposure)}` : undefined}>{plan ? `${l4Selected.length} 檔` : '—'}</Kpi>
-          <Kpi label="明日待買" sub={pbDate ? `掛單日 ${formatDateShort(pbDate)}` : undefined}>{pbLoading || pbIsError ? '—' : countText(batch.size)}</Kpi>
+          <Kpi label="明日待買" sub={pbDate ? `掛單日 ${formatDateShort(pbDate)}` : undefined}>{pbLoading || pbIsError || batchUnsettled ? '—' : countText(batch.size)}</Kpi>
         </div>
         <div className="flex flex-wrap items-center gap-1.5" aria-label="策略 KPI">
           <span className="text-xs text-[#7f8da3]">策略</span>
@@ -693,14 +686,13 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                 sub={<>L4 配置 {plan ? `${l4Selected.length} 檔` : '—'}，依目標權重排序；點列看右側{pbDate ? ` · 掛單日 ${formatDate(pbDate)}${pendingSourceRecoDate ? `，依 ${formatDate(pendingSourceRecoDate)} 推薦` : ''}` : ''}</>}>
                 {rows.length ? (
                   <TomorrowBuysTable rows={rows} selected={selectedRow?.symbol ?? null} onSelect={setSelectedSymbol}
-                    maxWeight={l4Selected[0]?.[1].weight ?? 0} riskLoaded={riskLoaded} />
+                    maxWeight={l4Selected[0]?.[1].weight ?? 0} riskLoaded={riskLoaded} batchGap={batchGap} />
                 ) : <DataState kind="empty" title={plan ? 'L4 沒有配置目標，也沒有待買' : '尚未取得 L4 配置與待買'} hint="已略過、取消或過期的單請到模擬交易室查看" />}
                 {riskAuditIsError ? <DataState kind="error" title="晨間風控紀錄暫時讀不到；風控欄顯示未知" onRetry={() => { void refetchRiskAudit() }} /> : null}
                 <div className="flex flex-wrap gap-x-3 gap-y-0.5 border-t border-white/[0.06] px-3 py-1.5 text-xs text-[#7f8da3]">
                   <span><StatusIcon tone="ok" size={9} /> 通過</span><span><StatusIcon tone="warn" size={9} /> 注意／保留</span>
                   <span><StatusIcon tone="fail" size={9} /> 否決／擋下</span><span><StatusIcon tone="na" size={9} /> 未知或尚未檢查</span>
-                  <span><i className="mr-1 inline-block h-2.5 w-[2px] bg-fail align-middle" />停損</span><span><i className="mr-1 inline-block h-2.5 w-[2px] bg-slate-400 align-middle" />限價</span>
-                  <span><i className="mr-1 inline-block h-2 w-2 rounded-full bg-[#f5f7fb] align-middle" />現價</span><span><i className="mr-1 inline-block h-2.5 w-[2px] bg-up align-middle" />目標</span>
+                  <span>盤中觸發價、追價上限看模擬交易室；硬停損、持有天數看持倉</span>
                   <span>L3 分數＝R33 core family score；五日 EV＝L4 成本前預期收益</span>
                 </div>
                 {plan && (
@@ -716,9 +708,25 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
 
           </div>
 
-          <Panel title="點列明細" className="xl:sticky xl:top-3">
-            <BuyDetail row={selectedRow} riskLoaded={riskLoaded} />
+          <Panel title="點列明細" className="xl:sticky xl:top-3 xl:row-span-2">
+            <BuyDetail row={selectedRow} riskLoaded={riskLoaded} batchGap={batchGap} />
           </Panel>
+
+          {/* 五日 EV 準不準：寬螢幕在明日要買正下方（五日 EV 欄旁）；窄螢幕排在點列明細之後，不隔開列與明細。 */}
+          <div className="flex min-w-0 flex-col xl:col-start-1">
+            {calibrationIsError ? (
+              <PipelinePanelError title="五日 EV 準不準" message={String((calibrationError as Error | null)?.message ?? 'pipeline/ev-calibration API error')} onRetry={() => { void refetchCalibration() }} />
+            ) : calibrationLoading || !calibration ? (
+              <PipelinePanelLoading title="五日 EV 準不準" />
+            ) : (
+              <Panel title="五日 EV 準不準"
+                sub={<>R33 候選池預測 vs 5 日後實際 · {calibration.window.days} 個決策日{calibration.window.first_signal_date ? `（${formatDateShort(calibration.window.first_signal_date)}～${formatDateShort(calibration.window.last_signal_date)}）` : ''} · {calibration.total_n.toLocaleString('en-US')} 檔次</>}>
+                {calibration.groups.length
+                  ? <EvCalibrationDotPlot packet={calibration} />
+                  : <DataState kind="empty" title={calibration.conclusion} hint={calibration.window.pending_signal_dates.length ? `5 日結果未出：${calibration.window.pending_signal_dates.map((d) => formatDateShort(d)).join('、')}` : undefined} />}
+              </Panel>
+            )}
+          </div>
         </div>
 
         <SectionTitle n="③" title="策略：今天用了誰、可不可信" sub="今日命中來自每日流程 API，正式權重與關卡來自策略 API，以 strategy_id 對齊" />

@@ -17,6 +17,8 @@ import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight } f
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
+import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
+import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
 import { SwingExitAxis } from '@/components/SwingExitAxis'
@@ -30,7 +32,7 @@ import { formatDrawdownPct, thresholdTone, type ThresholdTone } from '@/lib/back
 import {
   WorkstationCatCard,
 } from '@/components/workstation/WorkstationChrome'
-import { SimRoom, Sparkline, type DailyBar } from '@/components/simroom/SimRoom'
+import { SimRoom, Sparkline, type DailyBar, type DataHealthState } from '@/components/simroom/SimRoom'
 import { buildCompletedRow, buildSimRow, defaultView, isClosedDay, marketTrend, selectSimQuote, sessionPhase, twClock, type SimroomView, type TwClock } from '@/lib/simroomModel'
 import { DataState } from '@/components/ui/data-state'
 import { StatusBadge, StatusIcon, StatusText } from '@/components/ui/status'
@@ -39,6 +41,7 @@ import { gateCalibrationView } from '@/lib/gateCalibrationView'
 import { formatDate, formatDateShort, formatNumber, formatPrice, formatSignedPct, formatSignedTwd, formatTime } from '@/lib/format'
 import { humanEntryReason, humanExitReason, humanOrderReason } from '@/lib/orderReason'
 import { listRefreshState } from '@/lib/listRefreshState'
+import { barHealthBySymbol } from '@/lib/barHealthView'
 
 const CandlestickChart = lazy(() => import('@/components/CandlestickChart'))
 const PaperTradePerformanceChart = lazy(() => import('@/components/charts/PaperTradePerformanceChart'))
@@ -362,6 +365,22 @@ function useBarHistory(symbols: string[]): Record<string, DailyBar[]> {
   return data?.bars ?? {}
 }
 
+/** 今日分 K 資料健康（Worker 端另有 60 秒快取）：盤中每分鐘、盤外每 5 分鐘重抓。 */
+function useBarHealth() {
+  return useQuery({
+    queryKey: ['paper', 'bar-health'],
+    queryFn: () => paperApi.barHealth(),
+    staleTime: 60_000,
+    refetchInterval: () => {
+      const tw = new Date(Date.now() + 8 * 3600_000)
+      const minutes = tw.getUTCHours() * 60 + tw.getUTCMinutes()
+      return ![0, 6].includes(tw.getUTCDay()) && minutes >= 9 * 60 && minutes <= 13 * 60 + 30 ? 60_000 : 5 * 60_000
+    },
+    refetchIntervalInBackground: false,
+    retry: 1,
+  })
+}
+
 function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void }) {
   // T2 過濾後的掛單（非 raw recommendations）
   const { data: pbData, isLoading, isFetching, dataUpdatedAt, error, refetch } = useQuery({
@@ -405,6 +424,11 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
   const dataDate = typeof pbData?.date === 'string' ? pbData.date : typeof pbData?.session_date === 'string' ? pbData.session_date : null
 
   const bars = useBarHistory(view === 'premarket' ? rows.map((row) => row.symbol) : [])
+  // 分 K 來源／報價年齡。有資料才算 ready（失敗後重抓成功前，仍沿用上一份資料）；
+  // 否則區分讀取中與讀取失敗，明細卡不會誤寫「今天沒有檢查」。
+  const { data: barHealth, isError: barHealthError } = useBarHealth()
+  const dataHealth = useMemo(() => (barHealth ? barHealthBySymbol(barHealth) : undefined), [barHealth])
+  const dataHealthState: DataHealthState = barHealth ? 'ready' : barHealthError ? 'error' : 'loading'
 
   if (isLoading) return <DataState kind="loading" title="推薦候選載入中" minHeight={160} />
   if (error && !pbData) return <DataState kind="error" title="推薦候選讀取失敗" onRetry={() => { void refetch() }} code={String((error as Error)?.message ?? '')} />
@@ -434,6 +458,8 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
       bars={bars}
       market={liveQuotes?.market ?? null}
       nowMs={displayNow}
+      dataHealth={dataHealth}
+      dataHealthState={dataHealthState}
       empty={pendingEmptyState(pendingState, pendingMeta, view, closed, tradingDay)}
     />
   )
@@ -1322,9 +1348,19 @@ export default function BotDashboard() {
             <BotSection title="帳戶" kicker="總資產、報酬與風險指標">
               <PortfolioSummary />
             </BotSection>
+            <DeferredRender minHeight={360}>
+              <BotSection title="回撤與預期" kicker="對照回測與模擬 95%">
+                <DrawdownCheckPanel />
+              </BotSection>
+            </DeferredRender>
             <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
               <PositionsTable />
             </BotSection>
+            <DeferredRender minHeight={300}>
+              <BotSection title="組合風險" kicker="上限來自風控設定">
+                <PortfolioRiskPanel />
+              </BotSection>
+            </DeferredRender>
             {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
             <DeferredRender minHeight={420} className="flex flex-col xl:grow">
               <BotSection title="成交明細" kicker="委託與成交" className="flex flex-col xl:grow">

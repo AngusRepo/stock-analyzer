@@ -60,36 +60,15 @@ import {
   buildIntradayTechnicalSnapshot,
   resolveIntradayTechnicalDecision,
 } from './intradayTechnicalSnapshot'
-import {
-  applyS12TakeoverContinuity,
-  assessS12IntradayStructureFromBaseBars,
-  isS12ExecutableLongAssessment,
-  isS12HardVetoAssessment,
-  isS12PrimaryOwnerBlockingAssessment,
-  resolveS12UnifiedDecision,
-  s12TimingPolicyFromEnv,
-  s12PreTradeTechnicalDecision,
-  type S12IntradayAssessment,
-  type S12IntradayGateMode,
-} from './s12IntradayStructure'
 import { buildCanonicalTradeLifecycle, serializeCanonicalTradeLifecycle } from './canonicalTradeLifecycle'
-import { persistS12StructureSnapshot } from './s12StructureSnapshots'
 import {
   acquireIntradayExecutionLease,
   refreshIntradayExecutionLease,
   releaseIntradayExecutionLease,
 } from './intradayExecutionLease'
-import { loadIntradayTechnicalRollingBars, loadOr15AuthoritativeMinuteBars, loadS12IntradayBaseBars, rollingBarsToOhlcvRows, type S12BaseBarSource } from './s12RuntimeBars'
+import { loadIntradayTechnicalRollingBars, loadOr15AuthoritativeMinuteBars, rollingBarsToOhlcvRows } from './s12RuntimeBars'
 import { assessOr15NetRewardRisk } from './or15PaperPricePolicy'
 import { buildOr15ExecutionPlan, capOr15PlanByCosts } from './or15ExecutionPlan'
-import {
-  applyS12TwCalibrationArtifact,
-  listApprovedS12TwCalibrationArtifacts,
-  resolveS12TwCalibrationArtifact,
-  type S12TwCalibrationArtifact,
-  type S12TwExitCalibration,
-} from './s12TwEquityCalibration'
-import { migrateCanonicalLifecycleExitFusionV2, resolveTwEquityExitFusionV2 } from './twEquityExitFusion'
 import { getTwClockParts, isTwIntradayTradingMinute } from './twMarketSession'
 import {
   appendPendingBuyExecutionNote,
@@ -167,14 +146,6 @@ function optionalPositiveNumber(value: unknown, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
-function s12GateMode(value: unknown): S12IntradayGateMode {
-  const normalized = String(value ?? '').trim().toLowerCase()
-  if (normalized === 'assist_entry' || normalized === 'assist' || normalized === 'entry') return 'assist_entry'
-  if (normalized === 'require_ready') return 'require_ready'
-  if (normalized === 'block_invalidated' || normalized === 'block') return 'block_invalidated'
-  return 'observe'
-}
-
 function minutesSinceTwMarketOpen(hour: number, minute: number): number {
   return hour * 60 + minute - 9 * 60
 }
@@ -184,147 +155,9 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-interface S12AssistEntryOverlay {
-  entryPrice: number
-  sizeMultiplier: number | null
-  stopLoss: number | null
-  chaseCeiling: number | null
-  maxEntryChasePct: number | null
-  detail: string
-}
-
-interface S12RuntimeSidecar {
-  assessment: S12IntradayAssessment
-  technicalDecision: { action: 'pass' | 'defer' | 'skip'; reason: string; detail: string } | null
-  assistEntryOverlay: S12AssistEntryOverlay | null
-  barSource: S12BaseBarSource
-  exitCalibration: S12TwExitCalibration | null
-  calibrationArtifactId: string | null
-}
-
 function positiveNumber(value: unknown): number | null {
   const n = finiteNumber(value)
   return n != null && n > 0 ? n : null
-}
-
-export function resolveS12AssistedExitInputs(params: {
-  fillPrice: number
-  s12Assessment: S12IntradayAssessment | null
-  s12AssistApplied: boolean
-  atrInitialStop: number
-  atrTp1: number
-  atrTp2: number
-}): {
-  initialStop: number
-  tp1: number
-  tp2: number
-  source: 'tw_equity_exit_fusion_v2' | 'sltp_atr_default'
-} {
-  if (!params.s12AssistApplied || !params.s12Assessment) {
-    return {
-      initialStop: params.atrInitialStop,
-      tp1: params.atrTp1,
-      tp2: params.atrTp2,
-      source: 'sltp_atr_default',
-    }
-  }
-
-  const structuralStop =
-    positiveNumber(params.s12Assessment.exitPlan.trailingStop.initial) ??
-    positiveNumber(params.s12Assessment.execution.stopLoss)
-  const initialStop =
-    structuralStop != null && structuralStop < params.fillPrice
-      ? structuralStop
-      : params.atrInitialStop
-  return {
-    initialStop,
-    tp1: params.atrTp1,
-    tp2: params.atrTp2,
-    source: 'tw_equity_exit_fusion_v2',
-  }
-}
-
-function roundPct(value: number): number {
-  return Math.round(value * 10_000) / 10_000
-}
-
-function s12VwapFastAcceptance(assessment: S12IntradayAssessment | null): boolean {
-  return /(?:^|[;,\s])vwap_fast_acceptance=(true|1)(?:[;,\s]|$)/i.test(String(assessment?.detail ?? ''))
-}
-
-function s12AllocatorAdvisory(assessment: S12IntradayAssessment | null): boolean {
-  if (!assessment || assessment.invalidated || isS12HardVetoAssessment(assessment)) return false
-  return !isS12ExecutableLongAssessment(assessment)
-}
-
-function buildS12AssistEntryOverlay(
-  assessment: S12IntradayAssessment | null,
-  mode: S12IntradayGateMode,
-  maxChasePctCap: number,
-): S12AssistEntryOverlay | null {
-  if (
-    mode !== 'assist_entry' ||
-    !assessment?.ready ||
-    assessment.maturity.takeoverRole !== 'long_entry'
-  ) return null
-  const entryPrice = positiveNumber(assessment.execution.entryPrice)
-  if (entryPrice == null) return null
-  const sizeMultiplier = positiveNumber(assessment.execution.sizeMultiplier)
-  if (sizeMultiplier != null && sizeMultiplier > 1) return null
-  const stopLoss = positiveNumber(assessment.execution.stopLoss)
-  const chaseCeiling = positiveNumber(assessment.execution.chaseCeiling)
-  const rawChasePct =
-    chaseCeiling != null && chaseCeiling >= entryPrice
-      ? (chaseCeiling - entryPrice) / entryPrice
-      : null
-  const maxEntryChasePct =
-    rawChasePct != null
-      ? roundPct(maxChasePctCap > 0 ? Math.min(rawChasePct, maxChasePctCap) : rawChasePct)
-      : null
-  const detail = [
-    `state=${assessment.state}`,
-    `maturity_tier=${assessment.maturity.tier}`,
-    `risk_mode=${assessment.maturity.riskMode}`,
-    assessment.setupId ? `setup_id=${assessment.setupId}` : null,
-    `entry=${entryPrice}`,
-    sizeMultiplier != null ? `size_multiplier=${sizeMultiplier}` : null,
-    stopLoss != null ? `stop=${stopLoss}` : null,
-    chaseCeiling != null ? `chase_ceiling=${chaseCeiling}` : null,
-    maxEntryChasePct != null ? `max_entry_chase_pct=${maxEntryChasePct}` : null,
-    assessment.execution.target1 != null ? `t1=${assessment.execution.target1}` : null,
-  ].filter(Boolean).join(';')
-  return { entryPrice, sizeMultiplier, stopLoss, chaseCeiling, maxEntryChasePct, detail }
-}
-
-function buildS12AssistTradePlan(
-  overlay: S12AssistEntryOverlay,
-  fallbackPlan: PreTradeOhlcvTradePlan | null,
-): PreTradeOhlcvTradePlan {
-  const chaseCeiling = overlay.chaseCeiling ?? fallbackPlan?.optimisticHigh ?? fallbackPlan?.resistance ?? overlay.entryPrice
-  const stopLoss = overlay.stopLoss ?? fallbackPlan?.support ?? fallbackPlan?.atrDefense ?? null
-  return {
-    source: 'ohlcv',
-    mode: 'pullback',
-    confirmation: overlay.entryPrice,
-    resistance: chaseCeiling,
-    support: stopLoss,
-    atrDefense: stopLoss,
-    volumeNode: overlay.entryPrice,
-    buyReferenceLow: Math.min(overlay.entryPrice, positiveNumber(fallbackPlan?.buyReferenceLow) ?? overlay.entryPrice),
-    buyReferenceHigh: overlay.entryPrice,
-    optimisticLow: overlay.entryPrice,
-    optimisticHigh: chaseCeiling,
-  }
-}
-
-function s12PrimaryMomentumContext(base: PreTradeMomentumContext): PreTradeMomentumContext {
-  const hasVolumeRatio = base.volumeRatio != null && Number.isFinite(Number(base.volumeRatio))
-  return {
-    ...base,
-    slope5min: null,
-    rangePosition: null,
-    error: hasVolumeRatio ? null : base.error ?? null,
-  }
 }
 
 async function loadExecutionBlockedSymbols(env: Bindings, tradeDate: string): Promise<Set<string>> {
@@ -1091,28 +924,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const buildExecutionAllocatorEvaluation = async (
     pending: PendingBuy,
-    s12Sidecar: S12RuntimeSidecar | null,
     l5Quality: L5QuoteQuality | null,
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
     context: Record<string, unknown>
   }> => {
-    const s12Assessment = s12Sidecar?.assessment ?? null
-    const s12Ready = !paperOr15Owner && isS12ExecutableLongAssessment(s12Assessment)
-    const s12HardVeto = !paperOr15Owner && isS12HardVetoAssessment(s12Assessment)
-    const s12Advisory = !paperOr15Owner && s12AllocatorAdvisory(s12Assessment)
-    const s12VwapFast = !paperOr15Owner && s12VwapFastAcceptance(s12Assessment)
     const candidate: FiveSlotCandidate = {
       symbol: pending.symbol,
       confidence: pending.confidence,
       score_v2: pending.score_v2 ?? null,
       riskPct: pending.risk_pct,
       buySignal: true,
-      s12Ready,
-      s12Advisory,
-      s12HardVeto,
-      s12VwapFastAcceptance: s12VwapFast,
+      s12Ready: false,
+      s12Advisory: false,
+      s12HardVeto: false,
+      s12VwapFastAcceptance: false,
       l5Pass: l5GateForLotSizingOnly || l5Quality?.status === 'pass',
     }
     const holdings = await loadCurrentCapitalHoldings()
@@ -1142,7 +969,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       plan, symbol: pending.symbol, holdings, nav: account.totalPortfolio, cash: account.cash,
       dailyRemaining: account.dailyRemaining, riskExposureCap: cb.targetExposurePct ?? 0,
       nameCap: effectiveMaxPositionPct, maxPositions: maxPos,
-      hardVeto: s12HardVeto || (!l5GateForLotSizingOnly && l5Quality?.status !== 'pass'),
+      hardVeto: !l5GateForLotSizingOnly && l5Quality?.status !== 'pass',
       feeRate: cfg.fees.commission, minCommission: cfg.fees.minCommission,
       continuation,
     }) : buildFiveSlotExecutionDecision({ account, marketRiskLevel: marketRisk.risk_level,
@@ -1179,10 +1006,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         portfolio_cap: Math.round(totalPortfolio * config.maxPctOfPortfolio),
         market_risk_level: marketRisk.risk_level,
         market_risk_score: allocatorMarketContext.riskScore ?? null,
-        s12_ready: s12Ready,
-        s12_advisory: s12Advisory,
-        s12_hard_veto: s12HardVeto,
-        s12_vwap_fast_acceptance: s12VwapFast,
+        s12_ready: false,
+        s12_advisory: false,
+        s12_hard_veto: false,
+        s12_vwap_fast_acceptance: false,
         l5_status: l5Quality?.status ?? null,
         l5_reasons: l5Quality?.reasons.join('|') ?? null,
         l5_quote_age_ms: l5Quality?.metrics.quoteAgeMs ?? null,
@@ -1195,14 +1022,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const buildExecutionAllocatorPlan = async (
     pending: PendingBuy,
-    s12Sidecar: S12RuntimeSidecar | null,
     l5Quality: L5QuoteQuality | null,
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
     context: Record<string, unknown>
   }> => {
-    return buildExecutionAllocatorEvaluation(pending, s12Sidecar, l5Quality, l5GateForLotSizingOnly)
+    return buildExecutionAllocatorEvaluation(pending, l5Quality, l5GateForLotSizingOnly)
   }
   const capitalHoldings: FiveSlotHolding[] = (capitalPositionRows ?? []).map(toCapitalHolding)
   const capitalPlanPreview = buildFiveSlotCapitalPlan({
@@ -1289,199 +1115,32 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       ].filter(Boolean).join(';'),
     )
   }
-  const s12Mode = s12GateMode((env as any).S12_INTRADAY_GATE_MODE)
-  const s12Enabled = enabledFlag((env as any).S12_INTRADAY_ASSIST_ENABLED, false)
-  const s12CalibrationArtifactsPromise = s12Enabled && !paperOr15Owner
-    ? listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(env, 'learning')).catch(() => [])
-    : Promise.resolve([])
-  const s12Sidecars = new Map<string, S12RuntimeSidecar>()
-  const runS12Sidecar = async (
-    pending: PendingBuy,
-    price: number,
-    currentOhlc: IntradayOHLC | null | undefined,
-  ): Promise<S12RuntimeSidecar | null> => {
-    if (!s12Enabled && !paperOr15Owner) return null
-    const existing = s12Sidecars.get(pending.symbol)
-    if (existing) return existing
+  const runOr15Sidecar = async (pending: PendingBuy): Promise<void> => {
+    if (!paperOr15Owner || paperSwingOwner) return
     try {
-      if (paperSwingOwner) return null
-
-      if (paperOr15Owner) {
-        const minute = await loadOr15AuthoritativeMinuteBars(env, pending.symbol, today)
-        or15BarSources.set(pending.symbol, minute.source)
-        if (minute.error) or15BarErrors.set(pending.symbol, minute.error)
-        or15Sidecars.set(pending.symbol, assessOr15VwapEntry({
-          bars: minute.bars,
-          tradeDate: today,
-          nowMs: paperExecutionNow(),
-        }))
-        return null
-      }
-      const s12Base = await loadS12IntradayBaseBars(
-        env,
-        pending.symbol,
-        today,
-        price,
-        Number(currentOhlc?.totalVolume ?? 0),
-      )
-      const [latestTakeoverEvent, stockRow, calibrationArtifacts] = await Promise.all([
-        paperDomainDatabase(env).prepare(`
-          SELECT detail_json
-            FROM paper_execution_events
-           WHERE account_id = ?
-             AND symbol = ?
-             AND trade_date = ?
-             AND event_type = 's12_intraday_structure'
-             AND source = 's12_intraday_structure'
-           ORDER BY id DESC
-           LIMIT 1
-        `).bind(paperAccountId(), pending.symbol, today).first<any>(),
-        databaseForDataDomain(env, 'core').prepare('SELECT market FROM stocks WHERE symbol = ? LIMIT 1').bind(pending.symbol).first<{ market?: string | null }>(),
-        s12CalibrationArtifactsPromise,
-      ])
-      const twClock = getTwClockParts()
-      const minuteOfDay = twClock.hour * 60 + twClock.minute
-      const assess = (calibration: S12TwCalibrationArtifact | null) => assessS12IntradayStructureFromBaseBars({
-        symbol: pending.symbol,
-        baseBars: s12Base.bars,
-        fallback15mBars: s12Base.fallback15mBars,
-        fallback4hBars: s12Base.fallback4hBars,
-        fallbackDailyBars: s12Base.fallbackDailyBars,
-        fallback1hBars: s12Base.fallback1hBars,
+      const minute = await loadOr15AuthoritativeMinuteBars(env, pending.symbol, today)
+      or15BarSources.set(pending.symbol, minute.source)
+      if (minute.error) or15BarErrors.set(pending.symbol, minute.error)
+      or15Sidecars.set(pending.symbol, assessOr15VwapEntry({
+        bars: minute.bars,
+        tradeDate: today,
         nowMs: paperExecutionNow(),
-        policy: applyS12TwCalibrationArtifact(s12TimingPolicyFromEnv(env as any), calibration),
-        barDiagnostics: {
-          ...s12Base.diagnostics,
-          calibration_artifact_id: calibration?.artifactId ?? null,
-          calibration_scope: calibration?.scope ?? null,
-        },
-        h4ReferenceDate: s12Base.diagnostics.previous_daily_context_date,
-        h4ReferenceClose: currentOhlc?.referencePrice ?? s12Base.diagnostics.previous_daily_raw_close,
-      })
-      const preliminary = assess(null)
-      const calibration = resolveS12TwCalibrationArtifact(calibrationArtifacts, {
-        entryCohort: preliminary.state === 'limited_takeover_ready' ? 'limited_takeover_ready' : 'reaction_ready',
-        marketSegment: stockRow?.market ?? 'UNKNOWN',
-        entryTimeBucket: minuteOfDay < 10 * 60 ? 'opening' : minuteOfDay >= 13 * 60 ? 'close_window' : 'mid_session',
-        asOfDate: today,
-      })
-      const rawAssessment = calibration ? assess(calibration) : preliminary
-      const assessment = applyS12TakeoverContinuity(rawAssessment, latestTakeoverEvent?.detail_json)
-      const s12PrimaryOwnerEnabled =
-        s12Enabled &&
-        s12Mode === 'assist_entry' &&
-        enabledFlag((env as any).S12_INTRADAY_PRIMARY_OWNER_ENABLED, false)
-      const assistEntryOverlay = buildS12AssistEntryOverlay(
-        assessment,
-        s12Mode,
-        optionalPositiveNumber((env as any).S12_INTRADAY_MAX_CHASE_PCT_CAP, 0.012),
-      )
-      const s12PrimaryOwnerBlocking =
-        s12PrimaryOwnerEnabled &&
-        isS12PrimaryOwnerBlockingAssessment(assessment)
-      const s12GateModeForAssessment: S12IntradayGateMode = s12PrimaryOwnerEnabled
-        ? (s12PrimaryOwnerBlocking ? 'require_ready' : 'block_invalidated')
-        : s12Mode
-      const technicalDecision = s12PreTradeTechnicalDecision(
-        assessment,
-        s12GateModeForAssessment,
-      )
-      const sidecar: S12RuntimeSidecar = {
-        assessment,
-        technicalDecision,
-        assistEntryOverlay,
-        barSource: s12Base.source,
-        exitCalibration: calibration?.exit ?? null,
-        calibrationArtifactId: calibration?.artifactId ?? null,
-      }
-      s12Sidecars.set(pending.symbol, sidecar)
-      await persistS12StructureSnapshot(env, {
-        tradeDate: today,
-        symbol: pending.symbol,
-        assessment,
-        source: 's12_intraday_structure',
-        side: 'buy',
-        pendingRunId,
-      })
-      await recordPaperExecutionEvent(env, {
-        tradeDate: today,
-        symbol: pending.symbol,
-        side: 'buy',
-        eventType: 's12_intraday_structure',
-        status: assessment.state,
-        reason: assessment.reason,
-        detail: {
-          ...assessment,
-          gate_mode: s12Mode,
-          assist_only: s12Mode === 'observe',
-          assist_entry_applied: assistEntryOverlay != null,
-          assist_entry_overlay: assistEntryOverlay,
-          primary_owner_blocking: s12PrimaryOwnerBlocking,
-          effective_gate_mode: s12GateModeForAssessment,
-          bar_source: s12Base.source,
-          bar_diagnostics: s12Base.diagnostics,
-          calibration_artifact_id: calibration?.artifactId ?? null,
-          calibration_scope: calibration?.scope ?? null,
-          sidecar_stage: 'pre_allocator',
-          always_run: true,
-        },
-        pendingRunId,
-        source: 's12_intraday_structure',
-      })
-      recordExecutionNote(
-        pending.symbol,
-        'checked_waiting',
-        assessment.reason,
-        `${assessment.detail};bar_source=${s12Base.source};sidecar=pre_allocator`,
-      )
-      if (assessment.maturity?.stale) {
-        recordExecutionNote(
-          pending.symbol,
-          'checked_waiting',
-          's12_structure_stale',
-          `${assessment.detail};primary_owner=${s12PrimaryOwnerEnabled ? 'true' : 'false'}`,
-        )
-      } else if (s12PrimaryOwnerEnabled && !assessment.ready && !assessment.invalidated) {
-        recordExecutionNote(
-          pending.symbol,
-          'checked_waiting',
-          's12_structure_primary_waiting',
-          `${assessment.detail};primary_owner=true;entry_model_v2_allowed=false;blocked=entry_model_v2,intraday_technical_veto`,
-        )
-      }
-      if (technicalDecision) {
-        recordExecutionNote(
-          pending.symbol,
-          technicalDecision.action === 'skip' ? 'pending' : 'checked_waiting',
-          technicalDecision.reason,
-          technicalDecision.detail,
-        )
-      }
-      if (assistEntryOverlay) {
-        recordExecutionNote(
-          pending.symbol,
-          'checked_waiting',
-          's12_assist_entry_ready',
-          assistEntryOverlay.detail,
-        )
-      }
-      return sidecar
+      }))
     } catch (error) {
-      const reason = paperOr15Owner ? 'or15_market_data_unavailable' : 's12_data_unavailable'
+      const reason = 'or15_market_data_unavailable'
       const detail = error instanceof Error ? error.message : String(error)
       recordExecutionNote(pending.symbol, 'checked_waiting', reason, detail)
       await recordPaperExecutionEvent(env, {
         tradeDate: today,
         symbol: pending.symbol,
         side: 'buy',
-        eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
+        eventType: 'intraday_technical_decision',
         status: 'error',
         reason,
-        detail: { error: detail, sidecar_stage: 'pre_allocator', always_run: true, paper_owner: paperOr15Owner ? 'or15_vwap_v1' : 's12_intraday_structure_v1' },
+        detail: { error: detail, sidecar_stage: 'pre_allocator', always_run: true, paper_owner: 'or15_vwap_v1' },
         pendingRunId,
-        source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
+        source: 'or15_vwap_entry_v1',
       })
-      return null
     }
   }
   for (const pending of [...pendingBuys]) {
@@ -1530,7 +1189,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
 
     let currentOhlc = ohlcMap.get(pending.symbol)
-    const s12Sidecar = await runS12Sidecar(pending, price, currentOhlc)
+    await runOr15Sidecar(pending)
     const or15Assessment = paperOr15Owner ? or15Sidecars.get(pending.symbol) ?? null : null
     if (paperOr15Owner) {
       if (!paperSwingOwner) await recordPaperExecutionEvent(env, {
@@ -1552,24 +1211,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         continue
       }
     }
-    const s12Assessment: S12IntradayAssessment | null = s12Sidecar?.assessment ?? null
-    const s12PrimaryOwnerEnabled =
-      !paperOr15Owner &&
-      s12Enabled &&
-      s12Mode === 'assist_entry' &&
-      enabledFlag((env as any).S12_INTRADAY_PRIMARY_OWNER_ENABLED, false)
-    const s12UnifiedDecision = resolveS12UnifiedDecision(s12Assessment)
-    if (s12PrimaryOwnerEnabled && s12UnifiedDecision.action !== 'READY') {
-      const reason = `s12_unified_${s12UnifiedDecision.action.toLowerCase()}`
-      if (['NO_BUY', 'INVALIDATED'].includes(s12UnifiedDecision.action)) {
-        recordExecutionEvent(pending.symbol, 'skipped', reason, s12UnifiedDecision.detail)
-        stateChanged = true
-      } else {
-        recordActiveExecutionStatus(pending.symbol, 'checked_waiting', reason, s12UnifiedDecision.detail)
-      }
-      continue
-    }
-    // S12 is the slow structure gate; fetch executable depth only after it is ready.
+    // Fetch executable depth only after the entry signal has passed.
     const finLabL5MarketDataSnapshot = paperSwingOwner
       ? {quotes:new Map<string,FinLabL5Quote>(),status:'direct_authoritative_book',blockedReasons:[],envMissing:[],liveSubmitEnabled:false,canSubmitRealOrder:false}
       : await fetchFinLabL5MarketDataSnapshot(env as any, [pending.symbol])
@@ -1615,7 +1257,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     let sizingBudgetCap: number | null = null
     if (l4PlanId && finLabL5Quality?.status !== 'pass') {
       // Size the L4 target without the board-lot L5 veto; this decision cannot execute.
-      const sizing = await buildExecutionAllocatorPlan(pending, s12Sidecar, finLabL5Quality, true)
+      const sizing = await buildExecutionAllocatorPlan(pending, finLabL5Quality, true)
       sizingReason = sizing.decision?.reason ?? null
       sizingBudgetCap = sizing.decision && ['buy', 'add'].includes(sizing.decision.action) ? sizing.decision.budgetCap : null
       if (sizing.decision && ['buy', 'add'].includes(sizing.decision.action)
@@ -1627,7 +1269,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         if (odd && quality.status === 'pass') currentOhlc = { ...currentOhlc, ...odd }
       }
     }
-    const allocatorPlan = await buildExecutionAllocatorPlan(pending, s12Sidecar, finLabL5Quality)
+    const allocatorPlan = await buildExecutionAllocatorPlan(pending, finLabL5Quality)
     const allocatorDecision = allocatorPlan.decision
     if (allocatorDecision) recordAllocatorDecision(pending.symbol, allocatorDecision, allocatorPlan.context)
     // L4-FILL-LOT-REMAINDER: a continuation whose price and deadline still hold, but whose budget or caps
@@ -1900,52 +1542,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         intradayTechnicalDecision.detail,
       )
     }
-    const s12TechnicalDecision = s12Sidecar?.technicalDecision ?? null
-    const s12AssistEntryOverlay = s12Sidecar?.assistEntryOverlay ?? null
-    const s12UnifiedTechnicalDecision = s12PrimaryOwnerEnabled
-      ? s12UnifiedDecision.action === 'READY'
-        ? (s12TechnicalDecision ?? {
-          action: 'pass' as const,
-          reason: s12UnifiedDecision.reason,
-          detail: `${s12UnifiedDecision.detail};unified_owner=true`,
-        })
-        : {
-          action: ['NO_BUY', 'INVALIDATED'].includes(s12UnifiedDecision.action) ? 'skip' as const : 'defer' as const,
-          reason: `s12_unified_${s12UnifiedDecision.action.toLowerCase()}`,
-          detail: `${s12UnifiedDecision.detail};unified_owner=true;blocked=entry_model_v2,intraday_technical_veto`,
-        }
-      : null
-    const s12ExecutableOwnerActive =
-      s12PrimaryOwnerEnabled &&
-      isS12ExecutableLongAssessment(s12Assessment)
-    const s12PrimaryStructureOwnerActive = s12PrimaryOwnerEnabled
     if (paperOr15Owner) {
       executionEntryPrice = Math.max(price, finLabL5Quote?.bestAsk ?? price)
       // Entry, stop and targets are assigned together by the signal-time plan below.
       executionStopLoss = null
       effectivePreTradePlan = null
       entryModelV2 = null
-    } else if (s12AssistEntryOverlay) {
-      executionEntryPrice = s12AssistEntryOverlay.entryPrice
-      executionStopLoss = s12AssistEntryOverlay.stopLoss ?? executionStopLoss
-      effectivePreTradePlan = buildS12AssistTradePlan(s12AssistEntryOverlay, effectiveOhlcvTradePlan)
-      entryModelV2 = null
-    } else if (s12ExecutableOwnerActive && s12Assessment) {
-      entryModelV2 = null
-      recordExecutionNote(
-        pending.symbol,
-        'checked_waiting',
-        's12_primary_structure_owner_ready',
-        `${s12Assessment.detail};replaced=entry_model_v2,intraday_technical_veto`,
-      )
-    } else if (s12PrimaryOwnerEnabled && s12Assessment) {
-      entryModelV2 = null
-      recordExecutionNote(
-        pending.symbol,
-        'checked_waiting',
-        `s12_unified_${s12UnifiedDecision.action.toLowerCase()}`,
-        `${s12Assessment.detail};primary_owner=true;entry_model_v2_allowed=false;unified_action=${s12UnifiedDecision.action}`,
-      )
     }
     let or15PricePlan = paperOr15Owner && !paperSwingOwner ? buildOr15ExecutionPlan({
       signalMs: or15Assessment?.signalMs ?? 0,
@@ -1985,22 +1587,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         : or15Assessment?.reason ?? 'or15_market_data_unavailable',
       detail: or15Assessment ? JSON.stringify(or15Assessment) : 'source=authoritative_minute_bars',
     } : null
-    const effectiveTechnicalDecision = paperOr15Owner ? or15TechnicalDecision : s12PrimaryStructureOwnerActive
-      ? s12UnifiedTechnicalDecision
-      : s12TechnicalDecision ?? intradayTechnicalDecision
-    const effectivePreTradeMomentum = paperOr15Owner ? null : s12AssistEntryOverlay
-      ? s12PrimaryMomentumContext(baseMomentum)
-      : baseMomentum
-    if (s12AssistEntryOverlay && baseMomentum.error && effectivePreTradeMomentum.error == null) {
-      recordExecutionNote(
-        pending.symbol,
-        'checked_waiting',
-        's12_primary_cleared_momentum_directional_gate',
-        `cleared=${baseMomentum.error};kept_volume_ratio=${baseMomentum.volumeRatio ?? 'na'}`,
-      )
-    }
+    const effectiveTechnicalDecision = paperOr15Owner ? or15TechnicalDecision : intradayTechnicalDecision
+    const effectivePreTradeMomentum = paperOr15Owner ? null : baseMomentum
     const closeWindowTechnicalPass = !technicalGuardEnabled ||
-      (s12PrimaryStructureOwnerActive ? effectiveTechnicalDecision?.action === 'pass' : intradayTechnicalDecision?.action === 'pass')
+      intradayTechnicalDecision?.action === 'pass'
     const effectiveMomentumMinVolumeRatio =
       closeWindowVolumeBridge &&
       closeWindowTechnicalPass
@@ -2045,13 +1635,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       )
     }
     const effectiveMaxEntryChasePct =
-      paperOr15Owner ? 0 : s12AssistEntryOverlay?.maxEntryChasePct != null
-        ? Math.max(adaptivePolicy.policy.maxEntryChasePct, s12AssistEntryOverlay.maxEntryChasePct)
-        : adaptivePolicy.policy.maxEntryChasePct
+      paperOr15Owner ? 0 : adaptivePolicy.policy.maxEntryChasePct
     const effectiveStrongBreakoutMaxEntryChasePct =
-      paperOr15Owner ? 0 : s12AssistEntryOverlay?.maxEntryChasePct != null
-        ? Math.max(adaptivePolicy.policy.strongBreakoutMaxEntryChasePct, s12AssistEntryOverlay.maxEntryChasePct)
-        : adaptivePolicy.policy.strongBreakoutMaxEntryChasePct
+      paperOr15Owner ? 0 : adaptivePolicy.policy.strongBreakoutMaxEntryChasePct
     // An L4 entry continuation's deadline was fixed at its first fill; a first entry keeps the signal's window.
     if (paperSwingOwner && paperExecutionNow() >= (entryContinuation?.continuationUntilMs ?? swingSidecars.get(pending.symbol)?.submitUntilMs ?? 0)) {
       recordActiveExecutionStatus(pending.symbol,'checked_waiting','swing_next_bar_submission_missed')
@@ -2063,7 +1649,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       entryPrice: executionEntryPrice,
       bestAsk: currentOhlc?.ask,
       stopLoss: executionStopLoss,
-      originalEntry: paperOr15Owner ? executionEntryPrice : s12AssistEntryOverlay?.entryPrice ?? effectiveOhlcvTradePlan?.entryPrice ?? (pending as any).original_entry ?? pending.ml_entry_price,
+      originalEntry: paperOr15Owner ? executionEntryPrice : effectiveOhlcvTradePlan?.entryPrice ?? (pending as any).original_entry ?? pending.ml_entry_price,
       retryCount: (pending as any).retry_count ?? 0,
       previousClose: currentOhlc?.referencePrice ?? prevCloseMap.get(pending.symbol) ?? null,
       quoteAgeMs: currentOhlc ? bookConfirmationAgeMs(currentOhlc) : null,
@@ -2359,11 +1945,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       sizingMode = navSlotFloorBudget != null ? 'nav_slot_floor' : sparseFloor.sizingMode
     }
 
-    if (s12AssistEntryOverlay?.sizeMultiplier != null) {
-      budget *= s12AssistEntryOverlay.sizeMultiplier
-      recordExecutionNote(pending.symbol, 's12_limited_takeover_sizing',
-        `multiplier=${s12AssistEntryOverlay.sizeMultiplier};budget=${Math.round(budget)}`)
-    }
     if (paperOr15Owner && !paperSwingOwner) {
       const structuralRiskBudget = totalPortfolio * Math.max(0, pending.risk_pct * mediumRiskDampen) / stopPct
       budget = Math.min(budget, structuralRiskBudget)
@@ -2687,14 +2268,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       tp1: tp1Price,
       tp2: tp2Price,
       source: 'or15_or_low_v1' as const,
-    } : resolveS12AssistedExitInputs({
-      fillPrice,
-      s12Assessment,
-      s12AssistApplied: s12AssistEntryOverlay != null,
-      atrInitialStop: initialStop,
-      atrTp1: tp1Price,
-      atrTp2: tp2Price,
-    })
+    } : {
+      initialStop,
+      tp1: tp1Price,
+      tp2: tp2Price,
+      source: 'sltp_atr_default' as const,
+    }
     const twPriceBand = currentOhlc?.referencePrice
       ? resolveTwEquityPriceBand(currentOhlc.referencePrice)
       : null
@@ -2745,16 +2324,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       allocationReason: allocatorDecision.reason,
       entryPrice: fillPrice,
       stopLoss: executionStopLoss ?? effectiveInitialStop,
-      chaseCeiling: swingMaxBuyPrice ?? or15PricePlan?.maxBuyPrice ?? s12AssistEntryOverlay?.chaseCeiling ?? null,
-      s12Assessment: paperOr15Owner ? null : s12Assessment,
-      s12AssistApplied: s12AssistEntryOverlay != null,
+      chaseCeiling: swingMaxBuyPrice ?? or15PricePlan?.maxBuyPrice ?? null,
       or15Entry: paperOr15Owner && or15Assessment?.action === 'pass' &&
         or15Assessment.signalMs != null && or15Assessment.orHigh != null &&
         or15Assessment.orLow != null && or15Assessment.vwap != null
         ? { signalMs: or15Assessment.signalMs, orHigh: or15Assessment.orHigh,
             orLow: or15Assessment.orLow, vwap: or15Assessment.vwap }
         : null,
-      s12ExitPrimary: s12PrimaryOwnerEnabled && effectiveExitInputs.source === 'tw_equity_exit_fusion_v2',
       initialStop: effectiveInitialStop,
       trailingStop: effectiveInitialStop,
       tp1: effectiveTp1Price,
@@ -2775,17 +2351,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         mfeProfitLock6Pct: sltp?.trailSwitch8pct ?? 0.08,
       },
     })
-    const entryFusionTargets = resolveTwEquityExitFusionV2(
-      canonicalTradeLifecycle,
-      {},
-      s12Sidecar?.exitCalibration ?? null,
-    )
-    effectiveTp1Price = entryFusionTargets.runnerTp1 ?? effectiveTp1Price
-    effectiveTp2Price = entryFusionTargets.runnerTp2 ?? effectiveTp2Price
-    const legacyLifecycleJson = migrateCanonicalLifecycleExitFusionV2(
-      canonicalTradeLifecycle,
-      entryFusionTargets,
-    ) ?? serializeCanonicalTradeLifecycle(canonicalTradeLifecycle)
+    const legacyLifecycleJson = serializeCanonicalTradeLifecycle(canonicalTradeLifecycle)
 
     const swingRejection = paperSwingOwner ? swingExecutionRejection(swingAuthorization, {
       nowMs: paperExecutionNow(), fillPrice, limitPrice,
@@ -2947,8 +2513,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
             execution_policy: paperSwingOwner ? SWING_POLICY_VERSION : env.PAPER_INTRADAY_ENTRY_OWNER,
             exit_owner: fillExit.owner,
             fallback_exit_owner: fillExit.fallbackOwner,
-            s12_exit_plan: s12Assessment?.exitPlan ?? null,
-            s12_quality: s12Assessment?.quality ?? null,
+            s12_exit_plan: null,
+            s12_quality: null,
             canonical_trade_lifecycle: JSON.parse(executionLifecycleJson),
             canonical_trade_lifecycle_json: executionLifecycleJson,
             budget: Math.round(budget),

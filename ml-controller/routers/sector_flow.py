@@ -442,75 +442,44 @@ async def proxy_tpex_prices(req: TpexProxyRequest):
 
 @router.get("/twse/ex-dividend")
 async def proxy_twse_ex_dividend():
-    """除權除息預告（TWSE TWT48U + TPEX）。"""
-    results = []
-    async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}, follow_redirects=True) as client:
-        # TWSE
-        try:
-            resp = await client.get("https://openapi.twse.com.tw/v1/exchangeReport/TWT48U", timeout=30.0)
-            if resp.status_code == 200:
-                for r in resp.json():
-                    sym = (r.get("證券代號") or "").strip()
-                    if not re.match(r"^\d{4,6}$", sym):
-                        continue
-                    raw_date = (r.get("除權息日期") or "").strip()
-                    ex_date = ""
-                    if "/" in raw_date:
-                        parts = raw_date.split("/")
-                        y = int(parts[0]) + 1911
-                        ex_date = f"{y}-{parts[1].zfill(2)}-{parts[2].zfill(2)}"
-                    type_str = (r.get("除權息類別") or "").strip()
-                    has_cash = "息" in type_str
-                    has_stock = "權" in type_str
-                    ex_type = "both" if has_cash and has_stock else ("stock" if has_stock else "cash")
-                    cash_div = None
-                    try:
-                        cash_div = float(str(r.get("現金股利", "0")).replace(",", "")) or None
-                    except Exception:
-                        pass
-                    stock_div = None
-                    try:
-                        stock_div = float(str(r.get("無償配股率", "0")).replace(",", "")) or None
-                    except Exception:
-                        pass
-                    if ex_date:
-                        results.append({"symbol": sym, "ex_date": ex_date, "type": ex_type, "cash_dividend": cash_div, "stock_dividend": stock_div})
-        except Exception as e:
-            logger.warning(f"ex-dividend TWSE failed: {e}")
+    """除權除息預告（TWSE TWT48U_ALL + TPEX tpex_exright_prepost）。
 
-        # TPEX
+    Answers 502 when either exchange fails so the Worker keeps its last good
+    forecast; an empty 200 is only ever a well-formed empty table.
+    """
+    from services.official_market_events import (
+        TPEX_EX_DIVIDEND_URL, TWSE_EX_DIVIDEND_URL, OfficialSourceUnavailable,
+        fetch_json_array, parse_tpex_ex_dividend, parse_twse_ex_dividend,
+    )
+    async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}) as client:
         try:
-            resp = await client.get("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_ex_dividend_forecast", timeout=30.0)
-            if resp.status_code == 200:
-                for r in resp.json():
-                    sym = (r.get("SecuritiesCompanyCode") or "").strip()
-                    if re.match(r"^\d{4,6}$", sym):
-                        results.append({"symbol": sym, "ex_date": r.get("ExDividendDate", ""), "type": "cash", "cash_dividend": None, "stock_dividend": None})
-        except Exception as e:
-            logger.warning(f"ex-dividend TPEX failed: {e}")
-
+            twse_body, tpex_body = await asyncio.gather(
+                fetch_json_array(client, TWSE_EX_DIVIDEND_URL, "twse_ex_dividend"),
+                fetch_json_array(client, TPEX_EX_DIVIDEND_URL, "tpex_ex_dividend"),
+            )
+            results = parse_twse_ex_dividend(twse_body) + parse_tpex_ex_dividend(tpex_body)
+        except OfficialSourceUnavailable as exc:
+            logger.error("ex-dividend forecast unavailable: %s", exc)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     logger.info(f"ex-dividend: {len(results)} entries")
     return results
 
 
-@router.get("/twse/attention-stocks")
-async def proxy_twse_attention():
-    """注意股標示（TWSE announcement/notice）。"""
-    symbols = []
-    try:
-        async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}, follow_redirects=True) as client:
-            resp = await client.get("https://www.twse.com.tw/rwd/zh/announcement/notice?response=json", timeout=30.0)
-            if resp.status_code == 200:
-                body = resp.json()
-                if body.get("stat") == "OK":
-                    for row in body.get("data", []):
-                        sym = str(row[1]).strip()
-                        if re.match(r"^\d{4,6}$", sym):
-                            symbols.append(sym)
-    except Exception as e:
-        logger.warning(f"attention-stocks failed: {e}")
-    logger.info(f"attention: {len(symbols)} stocks")
-    return symbols
+@router.get("/tpex/openapi/{dataset}")
+async def proxy_tpex_openapi(dataset: str):
+    """Allowlisted TPEX open-data proxy for the Worker's official restriction refresh
+    (TPEX blocks Cloudflare Worker egress). Returns the upstream JSON array verbatim."""
+    from services.official_market_events import (
+        TPEX_OPENAPI_BASE, TPEX_PROXY_DATASETS, OfficialSourceUnavailable, fetch_json_array,
+    )
+    if dataset not in TPEX_PROXY_DATASETS:
+        raise HTTPException(status_code=404, detail="tpex_dataset_not_allowlisted")
+    async with httpx.AsyncClient(headers={"User-Agent": _USER_AGENT}) as client:
+        try:
+            return await fetch_json_array(client, TPEX_OPENAPI_BASE + dataset, dataset)
+        except OfficialSourceUnavailable as exc:
+            logger.error("TPEX openapi proxy failed: %s", exc)
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.get("/twse/margin-summary")

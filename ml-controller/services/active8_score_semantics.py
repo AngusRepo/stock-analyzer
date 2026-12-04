@@ -56,6 +56,31 @@ def _raw_model_score(prediction: dict[str, Any], model_name: str) -> float | Non
     return _finite(scores.get(model_name))
 
 
+def _serving_artifact_identities(
+    pool_models: dict[str, dict[str, Any]] | None,
+    versions: dict[str, str],
+) -> dict[str, tuple[str, str]]:
+    """(artifact_id, checksum) of the artifact each model was inferred with.
+
+    Source: the frozen serving pool entry (serving_artifact_id + checksum) that
+    Modal checks the loaded bytes against before deserializing. An entry whose
+    version is not the scored version, or whose id/checksum is missing or
+    malformed, yields no identity (the row stays unattested), never a guess.
+    """
+    out: dict[str, tuple[str, str]] = {}
+    for model_name, version in versions.items():
+        entry = (pool_models or {}).get(model_name)
+        if not isinstance(entry, dict) or str(entry.get("version") or "").strip() != version:
+            continue
+        artifact_id = str(entry.get("serving_artifact_id") or "").strip()
+        checksum = str(entry.get("checksum") or "").strip().lower()
+        digest = checksum.removeprefix("sha256:")
+        if (artifact_id and checksum.startswith("sha256:") and len(digest) == 64
+                and all(char in "0123456789abcdef" for char in digest)):
+            out[model_name] = (artifact_id, checksum)
+    return out
+
+
 def _percentile_by_average_rank(values: list[tuple[str, float]]) -> dict[str, float]:
     ordered = sorted(values, key=lambda row: (row[1], row[0]))
     count = len(ordered)
@@ -141,6 +166,7 @@ def normalize_active8_cross_sectional_scores(
     ineligible_artifact_models = [
         model_name for model_name in order if model_name not in eligible_models
     ]
+    serving_identities = _serving_artifact_identities(pool_models, normalized_versions)
 
     raw_by_group: dict[tuple[str, str], list[tuple[str, float]]] = defaultdict(list)
     raw_by_symbol: dict[str, dict[str, float]] = defaultdict(dict)
@@ -215,6 +241,18 @@ def normalize_active8_cross_sectional_scores(
             "artifact_target_semantics": {
                 name: normalized_target_semantics.get(name)
                 for name in available_models
+            },
+            # Same keys as the challenger lineage; a model without a verifiable
+            # serving identity is absent here, so its row is written unattested.
+            "artifact_ids": {
+                name: serving_identities[name][0]
+                for name in available_models
+                if name in serving_identities
+            },
+            "artifact_checksums": {
+                name: serving_identities[name][1]
+                for name in available_models
+                if name in serving_identities
             },
             "available_models": available_models,
             "model_availability": {

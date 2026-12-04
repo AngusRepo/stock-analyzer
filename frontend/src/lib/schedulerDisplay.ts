@@ -12,6 +12,16 @@ export function attentionSkipReason(job?: Pick<SchedulerJob, 'lastStatus' | 'att
   return job?.lastStatus === 'skip' ? job.attentionReason ?? null : null
 }
 
+/** A waiting screener whose indicator finalizer was cut off and waits for a takeover. */
+export function finalizerInterruptedReason(job?: Pick<SchedulerJob, 'lastStatus' | 'finalizerWait'>): string | null {
+  return job?.lastStatus === 'waiting' && job.finalizerWait?.interrupted ? job.finalizerWait.text : null
+}
+
+/** Which finalizer stage a waiting screener is behind (shown whether or not it was cut off). */
+export function finalizerWaitText(job?: Pick<SchedulerJob, 'lastStatus' | 'finalizerWait'>): string | null {
+  return job?.lastStatus === 'waiting' ? job.finalizerWait?.text ?? null : null
+}
+
 const HISTORY_CELL_STYLE: Record<SchedulerHistoryCell, { className: string; label: string }> = {
   success: { className: 'bg-ok', label: '成功' },
   failed: { className: 'bg-fail', label: '失敗或超過 SLA 卡住' },

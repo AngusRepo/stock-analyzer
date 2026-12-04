@@ -15,6 +15,14 @@ from services.paired_nav_journal import digest, _timestamp
 
 SCHEMA = 'r33-cutover-evidence-v1'
 RANK_POOL_SCHEMA = 'r33-attested-rank-pool-v1'
+# CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS (Wei 12/02 (b)): the two knobs #358 stopped reading leave
+# trading:config and the P5 window policy (Worker riskChain.ts) arrives, once, with a cutover re-pin.
+# Absent is a valid value on either side: a cutover may add or remove these paths.
+CONFIG_CHANGE_PATHS = (
+    'trading:config.alphaFramework.riskOverlay.liquidityLowVolume',
+    'trading:config.alphaFramework.riskOverlay.extremeVolSkipConfidenceMin',
+    'trading:config.circuit.lossGuard',
+)
 # The only trading_config paths an R33 cutover may change; the evidence names the ones it does.
 SCOPE_PATHS = (
     'trading:config.l4Distribution.artifact',
@@ -24,7 +32,7 @@ SCOPE_PATHS = (
     # R28: the swing stop (NEW-H1d owner) and holding limit the decay exit reads (Worker swingExitRules).
     'trading:config.exit.swingHardStopPct',
     'trading:config.exit.swingMaxHoldSessions',
-)
+) + CONFIG_CHANGE_PATHS
 _FIELDS = {'schema_version', 'mode', 'candidate_bundle', 'artifacts', 'base_artifact_set_checksum', 'ensemble',
            'calibration', 'rank_pool_schema', 'feature_schema', 'l4_model_checksum', 'economics_change_scope',
            'first_night', 'wei_approval'}
@@ -54,6 +62,8 @@ def _set(config, path, value):
     keys = path.split('.')[1:]
     node = config
     for key in keys[:-1]:
+        if value is _ABSENT and not isinstance(node.get(key), dict):
+            return    # removing an absent path creates no parents
         node = node.setdefault(key, {})
     if value is _ABSENT:
         node.pop(keys[-1], None)

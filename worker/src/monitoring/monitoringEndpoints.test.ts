@@ -20,14 +20,14 @@ import { accessHeaders, accessKeys, fakeCache, TEST_AUD, TEST_TEAM, TEST_TOKEN }
 const NOW = Date.parse('2026-11-24T15:00:00Z')
 const X = '2026-11-24'
 const XPREV = '2026-11-23'
-/** P2's worker/src/lib/opsChainStageCatalog.ts (11/25): 33 stages per business date, 7 of them optional. */
+/** P2's worker/src/lib/opsChainStageCatalog.ts: 32 stages per business date (daily-report retired 12/3), 7 of them optional. */
 const STAGES = ['market-close-refresh', 'finlab-v4-backfill', 'finlab-backfill-watchdog', 'update', 'indicator-queue', 'regime-compute',
   'strategy-learning-mature-evidence', 'screener', 'allocator-ev-readiness', 'pipeline', 'ml-predict', 'post-pipeline-chain',
   'allocator-ev-feature-snapshot-backfill', 'verify-v2', 'post-verify-chain', 'model-ic-rolling', 'linucb-reward-ledger', 'adapt',
-  'daily-report', 'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure', 'us-leading',
+  'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure', 'us-leading',
   'news-analyst', 'morning-setup', 'recommendation', 'pre-market-warmup', 'premarket-evidence-watchdog', 'dataset-snapshot-export',
   'active8-oof-daily', 'allocator-ev-lifecycle-watchdog']
-/** Full catalog for X and X−1. Section 5's ≤ 50 assumed 25 stages; with 33 the floor is 66 (reported to the owner). */
+/** Full catalog for X and X−1. Section 5's ≤ 50 assumed 25 stages; with 32 the floor is 64 (reported to the owner). */
 const STATE_MAX_ROWS_READ = 2 * STAGES.length
 /** Trading days of the 14 calendar days ending at X (10). The 14-day history is one state row per stage per day;
  * state and alerts read it too (ETA, failures_14d): all of it without the memo, X and X−1 only with it. */
@@ -38,7 +38,7 @@ const HISTORY_MAX_ROWS_READ = HISTORY_DATES.length * STAGES.length
 const PROGRESS_MAX_ROWS_READ = 2 * 2 * PROGRESS_STAGES.length + 4
 const FINLAB_CARDS = FINLAB_STAGE_CARDS.map((card) => card.id as string)
 const PIPELINE_CARDS = PIPELINE_STAGE_CARDS.map((card) => card.id as string)
-/** 10 trading days × 33 stages × 3 transitions; section 5's ≤ 750 assumed 25 stages (reported). */
+/** 10 trading days × 32 stages × 3 transitions; section 5's ≤ 750 assumed 25 stages (reported). */
 const TIMELINE_MAX_ROWS_READ = 10 * STAGES.length * 3
 
 let fx: Fixture
@@ -324,13 +324,13 @@ test('/v1/chain/state: ETA from the typical finishing offset, at risk before the
     assert.deepEqual(eta('verify-v2'), [195, '2026-11-24T09:15:00.000Z', -15, true, []], 'typically done 15 minutes after its deadline: at risk, not overdue')
     assert.deepEqual(eta('update'), [45, '2026-11-24T06:45:00.000Z', 555, false, []])
     assert.deepEqual(eta('finlab-v4-backfill').slice(0, 4), [15, null, null, false], 'ended stages have no ETA')
-    assert.deepEqual(eta('daily-report', XPREV).slice(0, 4), [270, null, null, false])
+    assert.deepEqual(eta('adapt', XPREV).slice(0, 4), [255, null, null, false])
     const [today, previous] = body.current
     assert.deepEqual([today.business_date, today.required_total, today.required_done, today.failed, today.root_started_at, today.elapsed_min,
       today.worst_margin_min, today.worst_margin_stage], [X, X_ROWS.length - 1, 2, 2, '2026-11-24T06:00:00.000Z', 30, -15, 'verify-v2'])
-    // X−1 ended: elapsed is root start to its last finish (i = 32: +8 h), not to now.
+    // X−1 ended: elapsed is root start to its last finish (i = 31: +7 h 45 min), not to now.
     assert.deepEqual([previous.business_date, previous.required_total, previous.required_done, previous.failed, previous.elapsed_min,
-      previous.worst_margin_min, previous.worst_margin_stage], [XPREV, STAGES.length, STAGES.length, 0, 480, null, null])
+      previous.worst_margin_min, previous.worst_margin_stage], [XPREV, STAGES.length, STAGES.length, 0, 465, null, null])
   } finally {
     await set("UPDATE ops_chain_stage_state_v1 SET expected_by = '2026-11-24T16:00:00Z' WHERE business_date = ? AND stage_id = 'verify-v2'", X)
   }
@@ -578,11 +578,11 @@ test('/v1/evidence-clocks: shadow A walks dates by index; RFS totals are not ser
 test('/v1/trading-day and holiday gating: a typhoon closure is not a trading day and raises no alerts', async () => {
   assert.deepEqual((await call(`/v1/trading-day?date=${X}`)).body.trading, true)
   assert.equal((await call('/v1/trading-day?date=2026-11-22')).body.trading, false, 'Sunday')
-  // X−1's daily-report still pending, due 11/24 15:00 TW (on X, the next trading day at pre-creation).
-  await fx.raw.OPS_DB.prepare("UPDATE ops_chain_stage_state_v1 SET status = 'pending', expected_by = ? WHERE business_date = ? AND stage_id = 'daily-report'")
+  // X−1's adapt still pending, due 11/24 15:00 TW (on X, the next trading day at pre-creation).
+  await fx.raw.OPS_DB.prepare("UPDATE ops_chain_stage_state_v1 SET status = 'pending', expected_by = ? WHERE business_date = ? AND stage_id = 'adapt'")
     .bind('2026-11-24T07:00:00.000Z', XPREV).run()
   const overdue = (await call('/v1/chain/alerts?chain=daily_readiness')).body.rows.filter((row: any) => row.business_date === XPREV)
-  assert.deepEqual(overdue.map((row: any) => `${row.stage_id}:${row.kind}`), ['daily-report:overdue'])
+  assert.deepEqual(overdue.map((row: any) => `${row.stage_id}:${row.kind}`), ['adapt:overdue'])
   await fx.kv.put(`holiday:${X}`, JSON.stringify({ source: 'twse_adhoc', title: '颱風停止上班上課', feed: 'twse.openapi.newsList' }))
   try {
     const typhoon = await call(`/v1/trading-day?date=${X}`)
@@ -597,7 +597,7 @@ test('/v1/trading-day and holiday gating: a typhoon closure is not a trading day
     assert.deepEqual(defaults.body.rows, [], 'X−2 complete; X−1 deadline fell on the closure date (stale until P2 rewrites it)')
   } finally {
     await fx.kv.delete(`holiday:${X}`)
-    await fx.raw.OPS_DB.prepare("UPDATE ops_chain_stage_state_v1 SET status = 'success' WHERE business_date = ? AND stage_id = 'daily-report'").bind(XPREV).run()
+    await fx.raw.OPS_DB.prepare("UPDATE ops_chain_stage_state_v1 SET status = 'success' WHERE business_date = ? AND stage_id = 'adapt'").bind(XPREV).run()
   }
 })
 

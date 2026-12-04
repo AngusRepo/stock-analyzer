@@ -2,7 +2,7 @@ import { getPrevTradingDay } from './paperMarketData'
 import { twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
-import { getTradingConfig } from './tradingConfig'
+import { decisionFees, getTradingConfig } from './tradingConfig'
 import { getRiskConfig } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
@@ -93,7 +93,7 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
     holdings: positions.map(row => ({ symbol: row.symbol, sector:sectors.get(row.symbol) ?? null, shares: row.shares,
       price: marks.get(row.symbol)!, market_value: row.shares * marks.get(row.symbol)! })),
     locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
-    risk_limits:riskLimits, fees:{buy_cost:cfg.fees.commission,sell_cost:cfg.fees.commission+cfg.fees.tax},
+    risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',
     settlement, corporate_receivables: corporate, in_flight_orders: Number(pending?.n ?? 0) + Number(exitPending?.n ?? 0) }

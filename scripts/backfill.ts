@@ -265,9 +265,10 @@ async function backfillStock(stock: { id: number; symbol: string; market: string
   // ── 股價 ──────────────────────────────────────────────────────────────────
   let priceRows: any[] = []
   try {
-    if (isTW) {
-      priceRows = await finmind('TaiwanStockPrice', { data_id: stockCode, start_date: startDate })
-    } else {
+    // 台股 legacy stock_prices 只由 FinLab canonical 每日同步與 STOCK_DAY_ALL 寫入（12/3 legacy 還原價事故）；
+    // 這支腳本只補美股缺的日期。prod 的台股 market 是 TWSE／OTC，不能靠 isTW 判斷，所以用美股白名單。
+    const isUS = ['US', 'NYSE', 'NASDAQ'].includes(String(stock.market ?? '').trim().toUpperCase())
+    if (isUS) {
       // 美股走 Yahoo Finance
       const url  = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(stock.symbol)}?interval=1d&range=2y`
       const data = await fetchJson<any>(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
@@ -284,15 +285,13 @@ async function backfillStock(stock: { id: number; symbol: string; market: string
     }
 
     if (priceRows.length) {
-      // Raw quotes only, upserted like the live writer (twseApi.ts): a raw close never stands in for
-      // adj_close, and a conflict keeps the row's canonical adj_close/avg_price (REPLACE would NULL them).
+      // Yahoo chart quote is split-adjusted: it never writes adj_close and only fills dates with no row,
+      // like fetchAndStoreYahoo in worker/src/routes/stocks.ts.
       const stmts = priceRows.map(p => ({
         sql: `INSERT INTO stock_prices
                 (stock_id, date, open, high, low, close, volume)
               VALUES (?,?,?,?,?,?,?)
-              ON CONFLICT(stock_id, date) DO UPDATE SET
-                open=excluded.open, high=excluded.high, low=excluded.low,
-                close=excluded.close, volume=excluded.volume`,
+              ON CONFLICT(stock_id, date) DO NOTHING`,
         params: [stock.id, p.date, p.open, p.max, p.min, p.close, p.Trading_Volume],
       }))
       await d1Batch(stmts)

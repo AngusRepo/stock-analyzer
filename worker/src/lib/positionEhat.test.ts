@@ -5,6 +5,7 @@ import { paper } from '../routes/paper'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { SWING_POLICY_VERSION, type SwingPositionState } from './paperSwingPolicy'
 import { costHurdle, decayState, ehatFromPlanRow, entryEhat, entryPlanRefs, nextDecayCheck, COST_HURDLE_OWNER } from './positionEhat'
+import { decisionFees } from './tradingConfig'
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64)
 const row = (target: unknown, extra: Partial<{ r33: string | null; signal_date: string; payload_signal_date: unknown; plan_id: string }> = {}) =>
@@ -99,15 +100,24 @@ test('next decay check: today while the session is open, else the next open day;
   assert.equal(await nextDecayCheck(Date.parse('2026-12-03T08:00:00+08:00'), async () => true), null)
 })
 
-test('cost hurdle is buy_cost + sell_cost from trading:config.fees; no fees, no hurdle', () => {
+test('cost hurdle is the decision buy_cost + sell_cost from trading:config.fees; no fees, no hurdle', () => {
   const fees = { commission: 0.002, tax: 0.004 }
-  assert.deepEqual(costHurdle({ fees }), { round_trip_cost: 0.002 + 0.002 + 0.004, owner: COST_HURDLE_OWNER, ...fees })
+  // No commissionDiscountFactor: the full commission, as before the fees link.
+  assert.deepEqual(costHurdle({ fees }), { round_trip_cost: 0.002 + (0.002 + 0.004), owner: COST_HURDLE_OWNER, ...fees,
+    commission_discount_factor: 1 })
+  // With the factor: the same legs as decisionFees (L4 and R33 serving decide on these).
+  const rebated = { ...fees, commissionDiscountFactor: 0.25 }
+  const legs = decisionFees(rebated as any)
+  assert.deepEqual(costHurdle({ fees: rebated }), { round_trip_cost: legs.buy_cost + legs.sell_cost, owner: COST_HURDLE_OWNER,
+    ...fees, commission_discount_factor: 0.25 })
+  assert.equal(costHurdle({ fees: { commission: 0.001425, tax: 0.003, commissionDiscountFactor: 0.25 } })!.round_trip_cost,
+    0.001425 * 0.25 + (0.001425 * 0.25 + 0.003))
+  assert.equal(costHurdle({ fees: { ...fees, commissionDiscountFactor: 0 } }), null)
   assert.equal(costHurdle(null), null)
   assert.equal(costHurdle({ fees: { commission: 0.001425 } }), null)
   assert.equal(costHurdle({ fees: { commission: 0, tax: 0 } }), null)
   // Same legs the L4 allocator receives.
-  assert.ok(readFileSync(new URL('./l4AccountContext.ts', import.meta.url), 'utf8')
-    .includes('fees:{buy_cost:cfg.fees.commission,sell_cost:cfg.fees.commission+cfg.fees.tax}'))
+  assert.ok(readFileSync(new URL('./l4AccountContext.ts', import.meta.url), 'utf8').includes('fees:decisionFees(cfg.fees)'))
 })
 
 test('positions API returns ehat_latest / ehat_entry / decay_state / cost_hurdle with reasons for every gap', async () => {
@@ -159,7 +169,7 @@ test('positions API returns ehat_latest / ehat_entry / decay_state / cost_hurdle
       for (const key of ['ehat_latest', 'ehat_entry'])
         assert.ok(p[key].status === 'ok' ? Number.isFinite(p[key].value) : typeof p[key].reason === 'string' && p[key].reason, `${p.symbol} ${key}`)
       assert.deepEqual(p.cost_hurdle, { round_trip_cost: f.cfg.fees.commission * 2 + f.cfg.fees.tax, owner: COST_HURDLE_OWNER,
-        commission: f.cfg.fees.commission, tax: f.cfg.fees.tax })
+        commission: f.cfg.fees.commission, tax: f.cfg.fees.tax, commission_discount_factor: 1 })
     }
 
     // No head plan: every latest reading says so.

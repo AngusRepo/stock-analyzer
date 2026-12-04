@@ -800,6 +800,36 @@
       "method": "GET",
       "data": ""
      }
+    },
+    {
+     "refId": "F",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([{ 'k': 1, 'v': (status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $e := $count(units[state = 'github_error']);\n  $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);\n  $w := $count(units[state in ['waiting', 'deploying']]);\n  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'\n    : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致')) }])",
+     "columns": [
+      {
+       "selector": "k",
+       "text": "k",
+       "type": "number"
+      },
+      {
+       "selector": "v",
+       "text": "線上版本",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/cicd/status",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
     }
    ],
    "transformations": [
@@ -821,14 +851,16 @@
        "要處理 B": 1,
        "資料遲到／缺漏 C": 2,
        "下一個截止 D": 3,
-       "D1 過載 E": 4
+       "D1 過載 E": 4,
+       "線上版本 F": 5
       },
       "renameByName": {
        "必要階段 A": "必要階段",
        "要處理 B": "要處理",
        "資料遲到／缺漏 C": "資料遲到／缺漏",
        "下一個截止 D": "下一個截止",
-       "D1 過載 E": "D1 過載"
+       "D1 過載 E": "D1 過載",
+       "線上版本 F": "線上版本"
       }
      }
     }
@@ -1258,10 +1290,109 @@
         }
        }
       ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "線上版本"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
      }
     ]
    },
-   "description": "必要階段＝這一輪已完成的必要階段／必要階段總數（全部完成轉青）；要處理＝四條鏈的失敗、逾時、卡住、漏跑，和過了 09:10 仍被擋住的盤中監控（有失敗、卡住或漏跑時紅底，只有逾時、被擋住時琥珀底），明細在左邊「要處理・接下來」；資料遲到／缺漏＝已過寫入期限還沒到或缺漏的資料集（有缺漏紅底，只有遲到琥珀底），是哪幾個看下方資料就緒的琥珀框（遲到）與紅框（缺漏）；下一個截止＝還沒完成的必要階段裡最近的截止還剩幾分鐘（沒有待截止的階段＝今晚無）；D1 過載＝近 24 小時因 D1 過載（含排隊逾時）而結束的排程執行次數，任務內部重試後成功的不算（≥1 琥珀、≥5 紅）。",
+   "description": "必要階段＝這一輪已完成的必要階段／必要階段總數（全部完成轉青）；要處理＝四條鏈的失敗、逾時、卡住、漏跑，和過了 09:10 仍被擋住的盤中監控（有失敗、卡住或漏跑時紅底，只有逾時、被擋住時琥珀底），明細在左邊「要處理・接下來」；資料遲到／缺漏＝已過寫入期限還沒到或缺漏的資料集（有缺漏紅底，只有遲到琥珀底），是哪幾個看下方資料就緒的琥珀框（遲到）與紅框（缺漏）；下一個截止＝還沒完成的必要階段裡最近的截止還剩幾分鐘（沒有待截止的階段＝今晚無）；D1 過載＝近 24 小時因 D1 過載（含排隊逾時）而結束的排程執行次數，任務內部重試後成功的不算（≥1 琥珀、≥5 紅）。線上版本＝五個部署單位跟 main 比（有單位落後紅底；需手動 release、部署未完成、沒有 CD run、讀不到版本、沿用舊版本、讀不到 GitHub 琥珀底），明細在 ② 頁底「部署與 CI」。",
    "id": 2
   },
   {

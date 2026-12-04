@@ -738,7 +738,13 @@ function mobile(q) {
     { auto: '階段', fixed: { 原因: 150 }, tone: ['原因'], empty: '沒有失敗中的階段',
       desc: `失敗中的階段，近 14 天失敗最多的在上；原因後＝近 14 天第幾次（2 次起紅字）；超過 ${PHONE_LIST_ROWS} 站時最後一列寫還有幾站。日／盤／週／月＝每日、盤中、每週、每月鏈。` }),
   { 階段: [...PHONE_STAGES, '另有 99 站'], 原因: [...Object.values(PHONE_BRIEF_WORDS), '無訊息'].map((b) => `${b}・14 次`).concat('看完整版') })
-  return [verdict(q, 0, 0, 24, 3), chain, todo, margin, readiness, failed]
+  y += failed.gridPos.h
+  const deploy = fitPhone(phoneTable('線上版本', q(CICD, { root: `units.{ 'unit': unit, 'state': $lookup(${cicdWords(CICD_UNIT_STATES, true)}, state)
+        & ($type(behind_commits) = 'number' and behind_commits > 0 ? '・差 ' & $string(behind_commits) : '') }`,
+    columns: [S('unit', '單位'), S('state', '狀態')] }), y, 5,
+    { auto: '單位', fixed: { 狀態: 190 }, tone: ['狀態'], empty: '讀不到部署狀態', desc: `${CICD_DESC_UNITS}差＝落後幾個 commit。` }),
+  { 單位: ['Worker', '監控 Worker', 'Pages', 'Controller', 'Gateway'], 狀態: Object.values(CICD_UNIT_STATES).map(([, w]) => `${w}・差 999`) })
+  return [verdict(q, 0, 0, 24, 3), chain, todo, margin, readiness, failed, deploy]
 }
 
 /* ---- v5 preview pages (dashboard_rethink_v5.md §2–3): each question gets the chart its data shape asks for. ---- */
@@ -1186,14 +1192,16 @@ function today6(q) {
       and expected_by != null].(($toMillis(expected_by) - $now) / 60000)[$ >= 0]); { 'k': 1, 'next': $type($m) = 'number' ? $m : ${NONE} })`,
     columns: [KPI_KEY, N('next', '下一個截止')], refId: 'D' }),
     q(D1_OVERLOADED, { root: `{ 'k': 1, 'n': summary.count }`, columns: [KPI_KEY, N('n', 'D1 過載')], refId: 'E' }),
+    q(CICD, { root: `{ 'k': 1, 'v': ${CICD_UNITS_CELL} }`, columns: [KPI_KEY, S('v', '線上版本')], refId: 'F' }),
   ], 12, 0, 12, 3, [{ name: '必要階段', mappings: TONE6 }, { name: '要處理', mappings: TONE6 }, { name: '資料遲到／缺漏', mappings: TONE6 },
     // One decimal, as 要處理・接下來 writes it (剩 6.6 h): whole hours read 7 hours beside it.
     { name: '下一個截止', unit: 'm', dec: 1, th: th([C.warn, null], [CALM_OK, 15]), mappings: noneMapping('今晚無', CALM_OK) },
-    { name: 'D1 過載', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 5]) }])
+    { name: 'D1 過載', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 5]) }, { name: '線上版本', mappings: TONE6 }])
   strip.options = { ...strip.options, colorMode: 'background', graphMode: 'none', text: STRIP_TEXT }
   strip.description = '必要階段＝這一輪已完成的必要階段／必要階段總數（全部完成轉青）；要處理＝四條鏈的失敗、逾時、卡住、漏跑，和過了 09:10 仍被擋住的盤中監控（有失敗、卡住或漏跑時紅底，只有逾時、被擋住時琥珀底），明細在左邊「要處理・接下來」；'
     + '資料遲到／缺漏＝已過寫入期限還沒到或缺漏的資料集（有缺漏紅底，只有遲到琥珀底），是哪幾個看下方資料就緒的琥珀框（遲到）與紅框（缺漏）；下一個截止＝還沒完成的必要階段裡最近的截止還剩幾分鐘（沒有待截止的階段＝今晚無）；'
     + 'D1 過載＝近 24 小時因 D1 過載（含排隊逾時）而結束的排程執行次數，任務內部重試後成功的不算（≥1 琥珀、≥5 紅）。'
+    + '線上版本＝五個部署單位跟 main 比（有單位落後紅底；需手動 release、部署未完成、沒有 CD run、讀不到版本、沿用舊版本、讀不到 GitHub 琥珀底），明細在 ② 頁底「部署與 CI」。'
   // 要處理 never stands empty (Wei 12/2: 一大塊只寫「沒有」): after the alerts come the daily chain's next required stages
   // by deadline, or once the round's required stages are all done, the last ones done; alerts first, TODO6_ROWS rows in all.
   // 持續 holds 剩 23.9 h and 狀況 趕不上截止 too: wider here (the table is half the page wide; TODO_WIDTHS is the phone's).
@@ -1263,7 +1271,7 @@ function health6(q) {
   const h = tableUnits(6)
   Object.assign(sources, { gridPos: gp(0, bottom, 9, h) })
   Object.assign(landed, { gridPos: gp(9, bottom, 7, h) })
-  return [...kept, sources, landed, failedJobs(16, bottom, 8, h)]
+  return [...kept, sources, landed, failedJobs(16, bottom, 8, h), ...cicd6(q, bottom + h)]
 }
 
 /* ---- v6 ④ and ① additions (11/26 Wei: 研究資料新鮮度 folded into ④ and ①, no new dashboard; worker/src/monitoring/modelOps.ts). ---- */
@@ -1287,6 +1295,97 @@ function bgKpi(title, targets, x, y, w, h, fields, desc, textMode = 'value_and_n
   panel.description = desc
   return panel
 }
+/* ---- ② 頁底「部署與 CI」(OBS-CICD-1204, worker/src/monitoring/cicd.ts): what each deploy unit serves against main, the recent CD
+ * runs, approvals waiting and the main-branch ci gate (Wei 12/04: on ②, one ① cell, one phone table; gateway shows 未回報版本). ---- */
+const CICD = '/v1/cicd/status'
+/** Unit states as '<tone>|<words>' (desktop TONE6 keys); the phone maps the same words onto its own tones. */
+const CICD_UNIT_STATES = { current: ['ok', '一致'], no_change: ['ok', '無需部署'], waiting: ['wait', '等核准'], deploying: ['info', '部署中'],
+  manual: ['warn', '需手動 release'], blocked: ['warn', '部署未完成'], no_run: ['warn', '沒有 CD run'], behind: ['bad', '落後'], unreadable: ['warn', '讀不到版本'],
+  stale: ['warn', '沿用舊版本'],
+  github_error: ['warn', '讀不到 GitHub'], unreported: ['na', '未回報版本'], unknown: ['na', '未設定 GitHub'] }
+const CICD_RUN_RESULTS = { deployed: ['ok', '已部署'], nothing: ['na', '無需部署'], noop: ['info', 'main 已前進'], failure: ['bad', '失敗'], gate_blocked: ['warn', 'CI gate 未過'],
+  manual: ['warn', '需手動 release'], rejected: ['wait', '核准被拒'], cancelled_queued: ['na', '排隊時被取代'], cancelled_waiting: ['wait', '等核准時取消'],
+  cancelled_running: ['warn', '執行中取消'], waiting: ['wait', '等核准'], running: ['info', '執行中'], queued: ['info', '排隊中'], unreadable: ['warn', '讀不到明細'] }
+/** Results that carry minutes (waited for approval). */
+const CICD_WAITED = ['waiting', 'cancelled_waiting', 'rejected']
+/** Workflow job and step names as words (an unlisted step shows as it is). */
+const CICD_STEP_WORDS = { plan: '規劃', cloudflare: 'Cloudflare 部署', controller: 'Controller 部署', gateway: 'Gateway 部署', 'gateway-plan': 'Gateway 規劃',
+  reverify: '重新驗證', Build: 'Build', Verify: '驗證', 'Deploy Worker': '部署 Worker', 'Verify Worker': '驗證 Worker', 'Deploy monitoring Worker': '部署監控 Worker',
+  'Verify monitoring Worker': '驗證監控 Worker', 'Deploy Pages': '部署 Pages', 'Verify Pages': '驗證 Pages', 'Build gateway': 'Build Gateway', 'Deploy gateway': '部署 Gateway',
+  'Verify gateway': '驗證 Gateway', 'Verify from receipts': '依收據驗證', 'Alert on an unreconciled rollout': 'rollout 未對齊警示', Install: '安裝相依套件',
+  '已部署但線上版本不是 main': '已部署但線上版本不是 main', '等 CD 建立 run': '等 CD 建立 run',
+  'Require ci gate on every pushed commit since live': '等 CI gate', 'Refuse identity-changing releases': '身分變更檢查', 'Admission (read-only)': '准入檢查',
+  'Select units': '選擇部署單位', 'Still the main tip': '確認 main 最新', 'Take the production turn': '取得部署順位', 'Require applied D1 migrations': '確認 D1 migration',
+  'Wait for a rollout window': '等 rollout 時段', 'Job deadline': '工作時限', 'Decide monitoring Worker': '判斷監控 Worker', 'Decide gateway': '判斷 Gateway' }
+const PHONE_TONE_OF = { ok: 'ok', info: 'run', wait: 'idle', na: 'skip', warn: 'warn', bad: 'bad' }
+const cicdWords = (vocab, phone = false) => JSON.stringify(Object.fromEntries(Object.entries(vocab).map(([key, [tone, words]]) => [key, `${phone ? PHONE_TONE_OF[tone] : tone}|${words}`])))
+const CICD_STEP = (field) => `(${field} ? ($w := $lookup(${JSON.stringify(CICD_STEP_WORDS)}, ${field}); $w ? $w : $substring(${field}, 0, 7) = 'Rollout' ? 'Rollout' : ${field}) : '')`
+const TW_STAMP = (field) => `(${field} ? $fromMillis($toMillis(${field}), '[M01]/[D01] [H01]:[m01]', '+0800') : '—')`
+/** One cell for all units: red when one still owes a deploy, amber for a manual release or an unreadable unit (a reused version included). */
+const CICD_UNITS_CELL = `(status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $e := $count(units[state = 'github_error']);
+  $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);
+  $w := $count(units[state in ['waiting', 'deploying']]);
+  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'
+    : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致'))`
+const CICD_DESC_UNITS = '每個部署單位線上跑的 commit 和 main 比（落後＝差幾個 commit）：一致＝就是 main；無需部署＝線上比 main 舊，但 main 之後的 commit 不影響這個單位'
+  + '（CD 對 main 最新 commit 判定不必部署）；等核准／部署中＝main 最新 commit 的部署還在跑；需手動 release＝controller 這次改到 Paper 身分，CD 依規則停下，要走手動 release；'
+  + '部署未完成＝main 最新 commit 的部署在這個單位之前就停了（CI gate、核准、別的單位失敗），還不知道它要不要部署（琥珀）；沒有 CD run＝main 最新 commit 15 分鐘後還沒有部署 run（琥珀）；'
+  + '落後＝這個單位自己的部署步驟失敗，線上還是舊版（紅）；讀不到版本＝版本端點沒回應；沿用舊版本＝版本端點這次沒回應（例如 controller 剛部署完冷啟動），沿用 6 小時內最後讀到的版本，不做判定；'
+  + '讀不到 GitHub＝GitHub 讀取失敗或 token 失效（以上都是琥珀）；Gateway 的健康檢查還沒有回報版本（灰）。'
+  + '只看 main 的 push 部署；手動觸發的部署不算。'
+
+function cicd6(q, y) {
+  const strip = bgKpi('部署與 CI', [q(CICD, { root: `{ 'k': 1, 'units': ${CICD_UNITS_CELL},
+      'wait': status = 'unconfigured' ? 'na|—' : runs_complete = false and summary.waiting = 0 ? 'warn|讀取不完整' : summary.waiting > 0 ? (summary.max_wait_min >= 60 ? 'warn|' : 'wait|') & $string(summary.waiting) & ' 筆・最久 ' & $string(summary.max_wait_min) & ' 分' : 'ok|沒有',
+      'gate': ($g := gate.latest; $g = 'success' ? 'ok|通過' : $g = 'failure' ? 'bad|失敗' : $g = 'running' ? 'info|執行中' : $g = 'missing' ? 'warn|沒有 gate'
+        : $g = 'unreadable' ? 'warn|讀不到' : 'na|—')
+        & ($type(gate.red) = 'number' and gate.red > 0 ? '・近 ' & $string($count(gate.rows)) & ' 次紅 ' & $string(gate.red) : ''),
+      'fail': summary.failures, 'noop': summary.noop }`,
+  columns: [KPI_KEY, S('units', '線上版本'), S('wait', '等核准'), S('gate', 'main CI gate'), N('fail', 'CD 失敗'), N('noop', 'main 已前進')] })], 0, y, 24, 3,
+  [{ name: '線上版本', mappings: TONE6 }, { name: '等核准', mappings: TONE6 }, { name: 'main CI gate', mappings: TONE6 },
+    { name: 'CD 失敗', th: th([CALM_OK, null], [C.warn, 1], [C.bad, 3]), mappings: noneMapping('—', C.idle) }, { name: 'main 已前進', th: NEUTRAL, mappings: noneMapping('—', C.idle) }],
+  '線上版本＝五個部署單位合起來（明細看下方左表）。等核准＝正在等 production 核准的部署和最久等了幾分鐘（60 分起琥珀）；'
+    + '有部署流程或 run 明細讀不到時，0 筆不代表沒人等，顯示讀取不完整（琥珀）。'
+    + 'main CI gate＝main 最新 commit 的 ci gate（CD 要求線上之後每個 main commit 都通過）；後面寫近 10 次 main push 裡紅了幾次。'
+    + 'CD 失敗＝下方近 20 次 Cloudflare 與 Controller 部署裡真的失敗的次數（需手動 release、CI gate 未過都不算；1 次起琥珀、3 次起紅）。'
+    + 'main 已前進＝部署 job 跑起來時 main 已經有更新的 commit，這次什麼都沒部署，交給新的那次（CD 顯示成功，其實沒部署）。'
+    + '沒設 GitHub token 時全部顯示未設定。', 'value_and_name')
+  const h = tableUnits(10)
+  const units = table('各單位線上版本', q(CICD, { root: `units.{ 'unit': unit, 'state': $lookup(${cicdWords(CICD_UNIT_STATES)}, state),
+      'live': live_sha ? live_sha : '—', 'behind': $type(behind_commits) = 'number' ? (behind_commits = 0 ? '0' : $string(behind_commits) & ' 個') : '—',
+      'at': ${TW_STAMP('deployed_at')}, 'note': ${CICD_STEP('note')} }`,
+  columns: [S('unit', '單位'), S('state', '狀態'), S('live', '線上版本'), S('behind', '落後'), S('at', '部署時間'), S('note', '卡在')] }), 0, y + 3, 10, h,
+  { wd: { 狀態: 120, 線上版本: 100, 落後: 80, 部署時間: 106 }, mw: { 單位: 90 }, hidden: ['卡在'], details: { 單位: ['卡在'] }, empty: '讀不到部署狀態',
+    desc: `${CICD_DESC_UNITS}點單位看落後時卡在哪一步。` })
+  const runs = table('近 20 次 CD', q(CICD, { root: `runs.{ 'time': ${TW_STAMP('created_at')}, 'flow': workflow, 'commit': sha,
+      'result': $lookup(${cicdWords(CICD_RUN_RESULTS)}, result) & ($type(waited_min) = 'number' ? '・' & $string(waited_min) & ' 分' : ''),
+      'step': ${CICD_STEP('step')}, 'units': units ? units : '—' }`,
+  columns: [S('time', '時間'), S('flow', '流程'), S('commit', 'commit'), S('result', '結果'), S('step', '停在'), S('units', '部署了')] }), 10, y + 3, 14, h,
+  { wd: { 時間: 106, 流程: 104, commit: 84, 結果: 172 }, mw: { 停在: 80 }, empty: '讀不到 CD 紀錄',
+    desc: 'Cloudflare（Worker、監控 Worker、Pages）與 Controller（controller、Gateway）兩條部署流程各最近 20 次，新的在上。'
+      + '結果：已部署（青）；無需部署＝這個 commit 沒改到任何部署單位；main 已前進＝跑起來時 main 已有新 commit，沒部署（藍）；'
+      + '排隊時被取代＝同一條流程有更新的 push 排進來，GitHub 取消較舊的排隊（正常）；等核准時取消、核准被拒＝等 production 核准時被取消或拒絕，後面寫等了幾分（灰）；'
+      + '執行中取消＝部署跑到一半被取消（琥珀）；需手動 release＝改到 Paper 身分，CD 依規則停下（琥珀；這一步本身當掉也會顯示成這樣）；'
+      + 'CI gate 未過＝線上之後有 main commit 的 ci gate 失敗或還沒跑完，CD 先停下等 CI（琥珀；這一步本身當掉也會顯示成這樣；部署監控 Worker 步驟內的 gate 沒過則算失敗）；'
+      + '失敗＝停在哪一步看「停在」（紅）；'
+      + '讀不到明細＝這次 run 的 job 讀取失敗（琥珀）。main 已前進也包含部署步驟自己發現 main 有新 commit 而跳過的情況'
+      + '（controller 的 Rollout 等部署順位時 main 前進，驗證步驟幾秒就結束也算）。' })
+  for (const panel of [units, runs]) {
+    const col = panel === units ? '狀態' : '結果'
+    panel.fieldConfig.overrides.push({ matcher: { id: 'byName', options: col }, properties: [
+      { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })
+  }
+  fitColumn('各單位線上版本', '狀態', Object.values(CICD_UNIT_STATES).map(([, w]) => w), 120)
+  fitColumn('各單位線上版本', '落後', ['999 個'], 80)
+  fitColumn('各單位線上版本', '線上版本', ['a4685b2'], 100)
+  fitColumn('各單位線上版本', '部署時間', ['12/31 23:59'], 106)
+  fitColumn('近 20 次 CD', '結果', Object.entries(CICD_RUN_RESULTS).map(([key, [, w]]) => CICD_WAITED.includes(key) ? `${w}・999 分` : w), 172)
+  fitColumn('近 20 次 CD', '時間', ['12/31 23:59'], 106, true)
+  fitColumn('近 20 次 CD', '流程', ['Cloudflare', 'Controller'], 104)
+  fitColumn('近 20 次 CD', 'commit', ['a4685b2'], 84)
+  return [strip, units, runs]
+}
+
 /** The T+5 serving guard as one cell (expected_return_serving_forward_guard.py: 3 jointly inferior dates bypass, 3 passing recover). */
 const GUARD_CELL = `($s := summary.status; $s = 'not_applicable' ? 'na|未啟用' : $s = 'mismatch' ? 'bad|版本不符' : $s = 'bypass' ? 'bad|已旁路・恢復 ' & $string(summary.recovery_streak) & '／' & $string(thresholds.pass_streak_to_recover)
   : $s = 'warning' ? 'warn|惡化 ' & $string(summary.degraded_streak) & '／' & $string(thresholds.degraded_streak_to_bypass) & ' 日' : 'ok|正常')`

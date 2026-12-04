@@ -15,8 +15,8 @@ assert(schema.includes('CREATE TABLE IF NOT EXISTS s12_structure_snapshots'), 's
 assert(migration.includes('UNIQUE(trade_date, symbol, source)'), 'migration must keep one latest snapshot per date/symbol/source')
 assert(migration.includes('idx_s12_structure_snapshots_date_symbol'), 'migration must add date/symbol lookup index')
 assert(helper.includes('ON CONFLICT(trade_date, symbol, source) DO UPDATE SET'), 'snapshot helper must upsert latest structure')
-assert(entryTasks.includes("source: 's12_intraday_structure'"), 'entry sidecar must persist S12 structure snapshots')
-assert(exitTasks.includes("source: 's12_holding_defense'"), 'holding defense must persist S12 structure snapshots')
+assert(!entryTasks.includes('persistS12StructureSnapshot') && !exitTasks.includes('persistS12StructureSnapshot'),
+  'retired paper entry/exit S12 sidecars no longer write S12 structure snapshots')
 assert(researchProducer.includes('selection_reference_snapshots_v1'), 'research snapshot producer must use the canonical L0 reference cohort')
 assert(researchProducer.includes("options.source ?? 's12_research_structure_snapshot'"), 'research snapshot producer must use a research-only source')
 assert(researchProducer.includes("'s12_research_structure_reconstruction'"), 'historical reconstruction must preserve a distinct research source')

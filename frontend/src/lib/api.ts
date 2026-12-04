@@ -537,6 +537,9 @@ export const dashboardV4Api = {
   },
   pipelineMaturity: (date?: string) =>
     get<any>(`/dashboard/v4/pipeline/maturity${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+  /** 五日 EV 準不準：R33 候選池 Ê 對照 5 日後 pool-relative 實際（流程與策略頁）。 */
+  pipelineEvCalibration: (opts?: ApiRequestOptions) =>
+    get<import('./evCalibrationView').EvCalibrationPacket>('/dashboard/v4/pipeline/ev-calibration', opts),
 
 }
 

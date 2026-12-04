@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:2cefe526d8c6955c2d16864194679eaa48f52db171ffb12a74c871f240f1f33f",
+  "execution_owner_version": "native-paper-v1:9eb1edb6abbfc1cb57853144dc8e7dc69c96c369b2c230305ad6f49d17adb7a7",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-03 AskUserQuestion: ENTRY-BARS-1203 今晚第二班 new-grant; HOLDINGS-EHAT 搭今晚 ENTRY-BARS 同班; REALIZED-PNL-1203 今晚第二班",
+  "authorization": "Wei 2026-12-04 AskUserQuestion: #427 加進 12/4 班; #430 加進 12/4 班; #429 Grafana merge，并進我的那次手動發布; 4 張已驗證的 re-pin 卡, A-int 費用 link 程式, 修 main 上的時間炸彈測試 加進今天收盤後 new-grant 班; go，建整合分支並開 PR",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train2-20261203"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261204"
 }

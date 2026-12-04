@@ -236,7 +236,7 @@ def _load_market_symbol_price_rows(
     stock_ids = list(symbol_by_id)
     id_placeholders = ",".join("?" * len(stock_ids))
     rows = MARKET_D1_CLIENT.query(
-        f"SELECT stock_id, date, close FROM stock_prices "
+        f"SELECT stock_id, date, close, adj_close FROM stock_prices "
         f"WHERE stock_id IN ({id_placeholders}) AND date <= ? "
         f"ORDER BY date DESC, stock_id ASC LIMIT ?",
         [*stock_ids, run_date, max(1, int(limit))],
@@ -251,6 +251,45 @@ def _load_market_symbol_price_rows(
         key=lambda row: (str(row.get("date") or ""), str(row.get("symbol") or "") == "TAIEX"),
         reverse=True,
     )
+
+
+def _etf_adjusted_closes(rows: list[dict]) -> list[float | None]:
+    """0050 adj_close per row, positional; NULL or non-positive stays None (no raw-close fallback)."""
+    values: list[float | None] = []
+    for row in rows:
+        try:
+            number = float(row["adj_close"]) if row.get("adj_close") is not None else None
+        except (TypeError, ValueError):
+            number = None
+        values.append(number if number is not None and math.isfinite(number) and number > 0 else None)
+    return values
+
+
+def _window_return(
+    values: list[float | None], i: int, lag: int, *, short_history: float | None = None
+) -> float | None:
+    """(v[i] - v[i-lag]) / v[i-lag]; None when either end is None; short_history when i < lag."""
+    if i < 0 or values[i] is None:
+        return None
+    if i < lag:
+        return short_history
+    prev = values[i - lag]
+    return None if not prev else (values[i] - prev) / prev
+
+
+def _window_bias_20d(
+    values: list[float | None], i: int, *, min_index: int, short_history: float | None = None
+) -> float | None:
+    """(v[i] - MA20) / MA20 over v[i-19..i]; None when any value in it is None; short_history when i < min_index."""
+    if i < 0 or values[i] is None:
+        return None
+    if i < min_index:
+        return short_history
+    window = values[i - 19:i + 1]
+    if any(value is None for value in window):
+        return None
+    ma20 = sum(window) / 20
+    return (values[i] - ma20) / ma20 if ma20 else None
 
 
 class UsSessionAsOf:
@@ -353,20 +392,16 @@ def load_market_env(
     )
     market_proxy_source = "stock_prices_twii" if use_twii else "stock_prices_0050_fallback"
     market_proxy_latest_date = str(market_proxy_rows[-1].get("date") or "") if market_proxy_rows else None
-    market_proxy_closes = [float(row["close"]) for row in market_proxy_rows if row.get("close") is not None]
-    twii_1d = (
-        (market_proxy_closes[-1] - market_proxy_closes[-2]) / market_proxy_closes[-2]
-        if len(market_proxy_closes) >= 2 and market_proxy_closes[-2] else None
+    # 0050 is read on its adjusted series: its raw close has the 2025-06 4:1 split and cash
+    # dividends. A NULL adj_close leaves the metrics it feeds None; it never falls back to close.
+    market_proxy_closes = (
+        [float(row["close"]) for row in market_proxy_rows if row.get("close") is not None]
+        if use_twii else _etf_adjusted_closes(market_proxy_rows)
     )
-    twii_5d = (
-        (market_proxy_closes[-1] - market_proxy_closes[-6]) / market_proxy_closes[-6]
-        if len(market_proxy_closes) >= 6 and market_proxy_closes[-6] else None
-    )
-    twii_bias_20d = None
-    if len(market_proxy_closes) >= 20:
-        market_proxy_ma20 = sum(market_proxy_closes[-20:]) / 20
-        if market_proxy_ma20:
-            twii_bias_20d = (market_proxy_closes[-1] - market_proxy_ma20) / market_proxy_ma20
+    latest_proxy_index = len(market_proxy_closes) - 1
+    twii_1d = _window_return(market_proxy_closes, latest_proxy_index, 1)
+    twii_5d = _window_return(market_proxy_closes, latest_proxy_index, 5)
+    twii_bias_20d = _window_bias_20d(market_proxy_closes, latest_proxy_index, min_index=19)
     history_map: dict[str, dict] = {}
 
     # 3a. market_risk ?潘????交??券?
@@ -472,28 +507,25 @@ def load_market_env(
 
     if etf_rows:
         v1_level_cuts: tuple[float, ...] | None = None  # read lazily, once, only when a fallback row is built
+        etf_adjusted = _etf_adjusted_closes(etf_rows)
+        skipped_null_adj = 0
         for i, row in enumerate(etf_rows):
             date_str = row["date"]
-            close = float(row["close"])
-            prev1_close = float(etf_rows[i - 1]["close"]) if i >= 1 else close
-            prev5_close = float(etf_rows[i - 5]["close"]) if i >= 5 else close
-            if i >= 20:
-                ma20 = sum(float(etf_rows[j]["close"]) for j in range(i - 19, i + 1)) / 20
-                bias_20d = (close - ma20) / ma20 if ma20 else 0.0
-            else:
-                bias_20d = 0.0
-            market_return_1d = (close - prev1_close) / prev1_close if prev1_close else 0.0
-            market_return_5d = (close - prev5_close) / prev5_close if prev5_close else 0.0
+            # Fail closed per date: a NULL adj_close on this row or inside its 1d/5d/MA20 window
+            # leaves the date without a 0050 fallback (like ADL above); raw close is never used.
+            market_return_1d = _window_return(etf_adjusted, i, 1, short_history=0.0)
+            market_return_5d = _window_return(etf_adjusted, i, 5, short_history=0.0)
+            bias_20d = _window_bias_20d(etf_adjusted, i, min_index=20, short_history=0.0)
             adl_val, adl_trend = adl_by_date.get(date_str, (None, None))
             ld_count, ld_pct = breadth_by_date.get(date_str, (None, None))
 
             if date_str in history_map:
                 existing = history_map[date_str]
-                if existing.get("market_bias_20d") is None:
+                if existing.get("market_bias_20d") is None and bias_20d is not None:
                     existing["market_bias_20d"] = round(bias_20d, 6)
-                if existing.get("market_return_1d") is None:
+                if existing.get("market_return_1d") is None and market_return_1d is not None:
                     existing["market_return_1d"] = round(market_return_1d, 6)
-                if existing.get("market_return_5d") is None:
+                if existing.get("market_return_5d") is None and market_return_5d is not None:
                     existing["market_return_5d"] = round(market_return_5d, 6)
                 if existing.get("adl_value") is None:
                     existing["adl_value"] = adl_val
@@ -502,6 +534,9 @@ def load_market_env(
                     existing["limit_down_count"] = ld_count
                     existing["limit_down_pct"] = ld_pct
                 existing.setdefault("bull_alignment_pct", bull_by_date.get(date_str))
+                continue
+            if market_return_1d is None or market_return_5d is None or bias_20d is None:
+                skipped_null_adj += 1
                 continue
 
             risk_score = 0
@@ -541,6 +576,11 @@ def load_market_env(
                 "adl_trend_numeric": adl_trend,
                 "bull_alignment_pct": bull_by_date.get(date_str),
             }
+        if skipped_null_adj:
+            logger.warning(
+                "[payload_builder] 0050 fallback skipped %s dates with NULL adj_close in window",
+                skipped_null_adj,
+            )
         logger.info(
             "[payload_builder] Market history: %s valid TAIEX rows + %s 0050 rows = %s total dates",
             len(valid_twii_closes),

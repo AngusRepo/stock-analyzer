@@ -13,6 +13,7 @@ import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
+import { loadTradingRestrictionBuckets } from './tradingRestrictions'
 
 export type ExitReasonCategory =
   | 'HardStop'
@@ -220,15 +221,16 @@ export async function onPostExit(
     const heldSet = new Set((heldRows ?? []).map((row) => row.symbol))
     heldSet.add(ctx.soldSymbol)
 
-    let punishedSet = new Set<string>()
+    // Same hard-block policy as the pending-buy gate: TWSE/TPEX disposition, halts
+    // and governance blocks, with KV entries whose official period ended dropped.
+    let hardBlockedSet = new Set<string>()
     try {
-      const punished = await ctx.env.KV.get('market:punished_stocks', 'json') as string[] | null
-      if (punished) punishedSet = new Set(punished)
+      hardBlockedSet = (await loadTradingRestrictionBuckets(ctx.env, ctx.today, { refreshOfficialIfStale: false })).hardBlockedSymbols
     } catch {
-      punishedSet = new Set()
+      hardBlockedSet = new Set()
     }
 
-    const candidates = recs.filter((row: any) => !heldSet.has(row.symbol) && !punishedSet.has(row.symbol)) as any[]
+    const candidates = recs.filter((row: any) => !heldSet.has(row.symbol) && !hardBlockedSet.has(row.symbol)) as any[]
     const eligibleSet = new Set(await filterOutCooldowns(ctx.env.KV, candidates.map((row) => row.symbol)))
     const best = candidates.find((row: any) => eligibleSet.has(row.symbol))
     if (!best) {

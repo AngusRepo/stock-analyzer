@@ -53,7 +53,7 @@ test('without l4Distribution a full book with pending buys is never rotated: no 
     if (one) return Response.json({ data: book(one) })
     if (url.includes('trend')) return Response.json({ slope_5min: .002 })
     if (url.includes('twse.com.tw')) return Response.json({ stat: 'OK', data: [] })
-    if (url.includes('tpex.org.tw')) return Response.json([])
+    if ((url.includes('tpex.org.tw') || url.includes('/tpex/openapi/'))) return Response.json([])
     return new Response('fixture: no upstream', { status: 503 })
   }
   const pending: PendingBuy = { symbol: '1101', name: 'candidate', signal: 'BUY', confidence: .9, ml_entry_price: 20.1,

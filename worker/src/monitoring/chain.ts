@@ -22,14 +22,14 @@ export const CHAIN_ROOT_STAGE = 'market-close-refresh'
 export const STUCK_AFTER_MS = 15 * 60_000
 /** p2p3_contract.md: the first stage's deadline. A trading day still without any chain row after it is missed. */
 export const CHAIN_ROOT_DEADLINE_TW = '18:30'
-/** P2's catalog (opsChainStageCatalog.ts) has 33 stages: state reads 2 × 33 rows (X and X−1) and a 14-day
- * timeline ≈ 10 trading days × 33 stages × ~3 transitions. The LIMITs only bound a runaway catalog. */
+/** P2's catalog (opsChainStageCatalog.ts) has 32 stages: state reads 2 × 32 rows (X and X−1) and a 14-day
+ * timeline ≈ 10 trading days × 32 stages × ~3 transitions. The LIMITs only bound a runaway catalog. */
 export const STATE_ROW_LIMIT = 200
 export const TIMELINE_ROW_LIMIT = 1500
 export const TIMELINE_MAX_DAYS = 14
 /** Chains before X−1 have ended (X−1's last stage is due on X): their transitions are read once an hour. */
 export const TIMELINE_HISTORY_TTL_S = 3600
-/** 14 days hold at most 11 trading days × 33 stages; the LIMIT only bounds a runaway catalog. */
+/** 14 days hold at most 11 trading days × 32 stages; the LIMIT only bounds a runaway catalog. */
 export const HISTORY_ROW_LIMIT = 600
 /** Fewer finished days than this give no typical finishing time (no ETA). */
 export const ETA_MIN_SAMPLES = 3
@@ -191,9 +191,15 @@ export function twTimeOn(date: string, hhmm: string | undefined): number | null 
   return Date.parse(`${date}T${match[1]}:${match[2]}:00Z`) - TW_OFFSET_MS
 }
 
+/** Rows of a stage no longer drawn (retired from the catalog, e.g. daily-report on 12/3) are not judged, counted or
+ * shown: their pre-created rows stay in OPS_DB until retention, and the memo may still hold them. */
+export function drawnStageRows<T extends { stage_id?: unknown }>(rows: T[]): T[] {
+  return rows.filter((row) => Object.hasOwn(STAGES, String(row.stage_id ?? '')))
+}
+
 export async function readChainState(env: MonitoringEnv, dates: BusinessDates, chainId: ChainId = CHAIN_ID): Promise<ChainStateRow[]> {
   const result = await env.OPS_DB.prepare(STATE_SQL).bind(dates.x, dates.xPrev ?? dates.x, chainId).all<ChainStateRow>()
-  return result.results ?? []
+  return drawnStageRows(result.results ?? [])
 }
 
 /** Business dates of one chain. `judged`: the dates whose rows raise alerts — trading days among X and X−1
@@ -219,11 +225,11 @@ const tradingFlag = (dates: ChainDates, date: string) => (dates.chain.period ===
 async function readStateRows(env: MonitoringEnv, dates: ChainDates): Promise<ChainStateRow[]> {
   const { chainId, period } = dates.chain
   if (period === 'trading_day') return readChainState(env, dates, chainId)
-  const read = async (date: string) => (await env.OPS_DB.prepare(STATE_SQL).bind(date, date, chainId).all<ChainStateRow>()).results ?? []
+  const read = async (date: string) => drawnStageRows((await env.OPS_DB.prepare(STATE_SQL).bind(date, date, chainId).all<ChainStateRow>()).results ?? [])
   const previous = dates.xPrev
     ? await memoized(env.MEMO, `chain-state|${chainId}|${dates.xPrev}`, PERIOD_ENDED_TTL_S, () => read(dates.xPrev!))
     : []
-  return [...await read(dates.x), ...previous]
+  return [...await read(dates.x), ...drawnStageRows(previous)]
 }
 
 const DAILY = scopeById('daily_readiness')
@@ -357,7 +363,7 @@ export async function readChainHistory(env: MonitoringEnv, dates: ChainDates, da
       () => readKeyed<ChainHistoryRow>(env, keyedHistorySql, chainId, plan.ended))
     : []
   const moving = live ? live.filter((row) => plan.moving.includes(row.business_date)) : await readKeyed<ChainHistoryRow>(env, keyedHistorySql, chainId, plan.moving)
-  const rows = [...ended, ...moving].sort(byDateThenStageFor(orderOf(chainId)))
+  const rows = drawnStageRows([...ended, ...moving]).sort(byDateThenStageFor(orderOf(chainId)))
   // Truncation drops the oldest dates, never X.
   return { span: plan.span, periods: plan.periods, from: plan.from, truncated: rows.length > HISTORY_ROW_LIMIT, rows: rows.slice(-HISTORY_ROW_LIMIT) }
 }
@@ -648,7 +654,7 @@ export async function chainTimelineReport(env: MonitoringEnv, nowMs: number, day
     ? await memoized(env.MEMO, `timeline-history|${chainId}|${plan.ended[0]}|${plan.ended.at(-1)}|${plan.ended.length}`, plan.ttl,
       () => readKeyed<Record<string, unknown>>(env, keyedTimelineSql, chainId, plan.ended))
     : []
-  const rows = [...history, ...await readKeyed<Record<string, unknown>>(env, keyedTimelineSql, chainId, plan.moving)].sort(byTransition)
+  const rows = drawnStageRows([...history, ...await readKeyed<Record<string, unknown>>(env, keyedTimelineSql, chainId, plan.moving)]).sort(byTransition)
   return {
     business_date: dates.x, from: plan.from, to: dates.x, ...windowFields(dates, plan.span, plan.periods), chain_id: chainId,
     truncated: rows.length > TIMELINE_ROW_LIMIT,

@@ -96,7 +96,6 @@ export const DAILY_READINESS_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = 
   { stageId: 'model-ic-rolling', label: 'Model IC rolling', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: ntd('15:00') },
   { stageId: 'linucb-reward-ledger', label: 'Reward ledger', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: ntd('15:00') },
   { stageId: 'adapt', label: 'Adapt params', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: ntd('15:00') },
-  { stageId: 'daily-report', label: 'Daily report', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: ntd('15:00') },
   { stageId: 'paper-active-postmarket', label: 'Paper active', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'obsidian-sync', label: 'Obsidian sync', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'meta-learning-shadow', label: 'Meta shadow', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },

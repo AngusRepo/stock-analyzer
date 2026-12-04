@@ -17,6 +17,13 @@ under a new R33 object. prepare refuses it unless --recalibration-approval names
 live serving table, the new estimator and the exact new table (r33_switch.recalibration); the new
 table is rebuilt from the sealed inputs byte for byte like any cutover and is stored write-once
 at its own estimator's path, so the live table is never overwritten.
+
+Config changes (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS): prepare --config-changes FILE applies a reviewed
+r33-cutover-config-changes-v1 change of r33_cutover.CONFIG_CHANGE_PATHS under the same grant. A
+tools/r33_cutover_config_changes_*.json not wholly live yet (pending or partially applied) must be named or
+declined (--no-config-changes); a malformed one refuses prepare. Before the kv-config write the live Worker
+must serve the deployed controller source's Worker unit (deploy_units provenance); otherwise nothing is
+written. The kv-config dry-run shows the same check (worker_check) and exits non-zero when it would block.
 """
 from __future__ import annotations
 
@@ -169,6 +176,95 @@ def _require_deployed_checkout(release):
     _require_clean_checkout()
 
 
+CONFIG_CHANGES_DIR = REPO / 'tools'
+
+
+def _config_changes(args, merged):
+    """The --config-changes file, or None.
+
+    Every tools/r33_cutover_config_changes_*.json is checked against the live merged config. A file is
+    skipped only when all its operations are already live; a pending or partially applied file must be
+    the named one or be declined (--no-config-changes), and a file with a bad shape refuses prepare
+    either way. The named file must be wholly pending. Forgetting a file would leave its paths out of
+    the cutover without an error."""
+    from services.r33_switch import config_changes_state
+    named, declined = getattr(args, 'config_changes', None), getattr(args, 'no_config_changes', False)
+    if named and declined:
+        raise SystemExit('--config-changes and --no-config-changes are exclusive')
+
+    def state(path):
+        try:
+            changes = json.loads(path.read_text())
+            return changes, config_changes_state(merged, changes)
+        except Exception as error:    # unreadable, not JSON, or a bad shape: fail closed, naming the file
+            raise SystemExit(f'config_changes_invalid:{path.name}:{error}') from error
+
+    named_path = named.resolve() if named else None
+    unhandled = []
+    for path in sorted(CONFIG_CHANGES_DIR.glob('r33_cutover_config_changes_*.json')):
+        if path.resolve() == named_path:
+            continue
+        _, found = state(path)
+        if found != 'applied':
+            unhandled.append(path.name + ('' if found == 'pending' else '(partially_applied)'))
+    if named:
+        changes, found = state(named)
+        if found != 'pending':
+            raise SystemExit(f'config_changes_not_pending:{named.name}:{found}')
+        if unhandled:
+            raise SystemExit('config_changes_pending_not_named:' + ','.join(unhandled)
+                             + ' (one --config-changes per cutover; apply or remove the other file first)')
+        return changes
+    if unhandled and not declined:
+        raise SystemExit('config_changes_pending:' + ','.join(unhandled)
+                         + ' (pass --config-changes FILE or --no-config-changes)')
+    return None
+
+
+def _worker_live_sha():
+    """The live Worker's provenance sourceSha (deploy_units.LIVE), '' when unreadable or not a SHA.
+    Read here rather than through deploy_units.live_sha, whose warning is CD wording ("deploying it")."""
+    import urllib.request
+    from deploy_units import LIVE, SHA
+    url, path = LIVE['worker']
+    try:
+        request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'stockvision-r33-cutover'})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            value = json.load(response)
+        for key in path:
+            value = value[key]
+        if not (isinstance(value, str) and SHA.match(value)):
+            raise ValueError(f'not a commit SHA: {value!r}')
+    except Exception as error:
+        print(f'worker live version unreadable ({error}); the kv-config step is refused and writes nothing',
+              file=sys.stderr)
+        return ''
+    return value
+
+
+def _worker_unit_unchanged(old, new):
+    """old is in new's history and no Worker unit input changed between them (deploy_units skips such a deploy)."""
+    from deploy_units import git as repo_git, is_ancestor, touched_units
+    return is_ancestor(old, new) and not touched_units(repo_git('diff', '--name-only', old, new).splitlines())['worker']
+
+
+def _worker_check(source_sha):
+    """Read-only: whether the live Worker serves this controller source's Worker unit (the same SHA, or an
+    older main commit with an unchanged Worker unit). The Worker merges the raw value kv-config writes."""
+    live = _worker_live_sha()
+    serves = live == source_sha or bool(live and _worker_unit_unchanged(live, source_sha))
+    return {'live_worker_sha': live or 'unreadable', 'controller_source_sha': source_sha, 'serves_source': serves,
+            'kv_config_blocked': not serves}
+
+
+def _require_worker_serves(source_sha):
+    """Before kv-config writes: an unreadable or different Worker unit is refused; nothing is written."""
+    check = _worker_check(source_sha)
+    if check['kv_config_blocked']:
+        raise RuntimeError('worker_not_the_deployed_source:' + check['live_worker_sha'])
+    return check['live_worker_sha']
+
+
 def prepare(args):
     _require_clean_checkout()
     from runtime_context import load_environment
@@ -190,6 +286,7 @@ def prepare(args):
         raise SystemExit('packet.json exists; start a new --out')
     raw, old_admission = _kv_read('trading:config'), _kv_read(KEY)
     merged = load_active_trading_config()
+    config_changes = _config_changes(args, merged)
     prior = verify_active_approval(old_admission)
     runtime_key = _behavior()['runtime_admission']
     pointers = _learning().query('SELECT * FROM active8_ensemble_pointer_v1 WHERE singleton_id=1', [])
@@ -245,7 +342,8 @@ def prepare(args):
         wei_approval=json.loads(args.wei_approval.read_text()), source_reference=args.source_reference,
         approved_at=_now(), runtime_key=runtime_key, runtime_before=_kv_read(runtime_key),
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
-        now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval)
+        now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
+        config_changes=config_changes)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']
@@ -257,6 +355,7 @@ def prepare(args):
                       'economics_change_scope': packet['approval']['approved_r33_cutover']['economics_change_scope'],
                       'roster': packet['roster'], 'serving_sanity': {k: sanity[k] for k in ('passed', 'reasons', 'top_block_mean_excess')},
                       'recalibration': packet['recalibration'] and {k: packet['recalibration'][k] for k in ('from', 'to')},
+                      'config_changes': packet['config_changes'],
                       # Plan A: whether serving will admit extreme-vol names under today's config.
                       'extreme_vol_admission': cutover_preflight(serving_table, policy=raw_alpha_framework(merged),
                                                                  round_trip_cost=round_trip_cost(merged['fees'])),
@@ -273,6 +372,7 @@ def _execute(step, packet, observed):
         if _kv_read(write['key']) != write['before']:
             raise RuntimeError('live_value_changed_before_write:' + write['key'])
         if step == 'kv-config':
+            receipt['worker_source_sha'] = _require_worker_serves(packet['controller_source_sha'])
             receipt['snapshot_id'] = _snapshot_config(write['before'], write['after'],
                                                       'r33_cutover_' + packet['packet_checksum'][:16])
             if _kv_read(write['key']) != write['before']:
@@ -396,12 +496,18 @@ def activate(args, *, undo):
     if not args.execute:
         if step == 'promotion':
             plan['publisher_dry_run'] = _promote(packet, confirm=False)
+        if not undo and step == 'kv-config':
+            # The check --execute runs before writing (_require_worker_serves), shown here read-only.
+            plan['worker_check'] = _worker_check(packet['controller_source_sha'])
         _save(out / (stem + '-dry-run.json'), plan)
         print(json.dumps(plan, default=str))
         publisher = plan.get('publisher_dry_run')
         if publisher is not None and (publisher.get('status') != 'dry_run' or publisher.get('can_promote') is not True):
             # The plan is saved for inspection; a blocked publisher must not read as a passing dry-run.
             raise SystemExit('publisher_dry_run_not_promotable:' + str(publisher.get('decision')))
+        if plan.get('worker_check', {}).get('kv_config_blocked'):
+            # Likewise: --execute would refuse this step before writing.
+            raise SystemExit('worker_check_blocks_kv_config:' + plan['worker_check']['live_worker_sha'])
         return
     receipt = {**plan, 'started_at': _now(), 'status': 'writing'}
     # A step can run again after its rollback; each run keeps its own receipt.
@@ -458,6 +564,10 @@ def main():
     parser.add_argument('--wei-approval', type=Path, help='{approved, scope, approved_at, source_reference}')
     parser.add_argument('--recalibration-approval', type=Path,
                         help='prepare, same cohort only: Wei approval of the estimator swap (r33-recalibration-approval-v1)')
+    parser.add_argument('--config-changes', type=Path,
+                        help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/r33_cutover_config_changes_20261207.json)')
+    parser.add_argument('--no-config-changes', action='store_true',
+                        help='prepare: decline a pending tools/r33_cutover_config_changes_*.json (otherwise refused)')
     parser.add_argument('--source-reference')
     parser.add_argument('--business-date')
     parser.add_argument('--effective-signal-date')

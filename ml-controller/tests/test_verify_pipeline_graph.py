@@ -31,13 +31,8 @@ async def test_verify_pipeline_runs_discrete_graph_nodes(monkeypatch):
     )
     monkeypatch.setattr(
         verify_pipeline.verify_service,
-        "load_market_risk",
-        lambda: calls.append("load_market_risk") or {"risk_level": "low"},
-    )
-    monkeypatch.setattr(
-        verify_pipeline.verify_service,
         "prepare_verification_updates",
-        lambda pending, market_risk: calls.append("simulate_predictions") or {
+        lambda pending: calls.append("simulate_predictions") or {
             "verify_updates": [{"bind": [None, None, None, None, 1, None, None, None, None, None, 0.02]}],
             "arf_feedback_items": [{"prediction_id": 1}],
             "errors": [],
@@ -72,7 +67,6 @@ async def test_verify_pipeline_runs_discrete_graph_nodes(monkeypatch):
 
     assert calls == [
         "load_pending",
-        "load_market_risk",
         "simulate_predictions",
         "write_verified",
         "update_model_accuracy",
@@ -118,13 +112,8 @@ async def test_verify_dry_run_preview_does_not_write_or_update_arf(monkeypatch):
     )
     monkeypatch.setattr(
         verify_router.verify_service,
-        "load_market_risk",
-        lambda: calls.append("load_market_risk") or {"risk_level": "low"},
-    )
-    monkeypatch.setattr(
-        verify_router.verify_service,
         "prepare_verification_updates",
-        lambda pending, market_risk: calls.append("prepare_updates") or {
+        lambda pending: calls.append("prepare_updates") or {
             "verify_updates": [{"bind": ["up", None, "up", 100, 1, None, "low", 0.2, 0.02, "target1", 0.03]}],
             "arf_feedback_items": [{"prediction_id": 1}],
             "errors": [],
@@ -178,4 +167,4 @@ async def test_verify_dry_run_preview_does_not_write_or_update_arf(monkeypatch):
         "update_trade_performance",
         "batch_update_arf",
     ]
-    assert calls == ["load_pending", "load_market_risk", "prepare_updates", "summarize"]
+    assert calls == ["load_pending", "prepare_updates", "summarize"]

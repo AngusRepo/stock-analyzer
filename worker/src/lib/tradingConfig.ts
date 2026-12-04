@@ -38,8 +38,8 @@ export interface AlphaFrameworkConfig {
     // never searched by Optuna (config/kv/manifest.json). Replaces liquidityLowVolume.
     // 不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；缺值時 controller 用 1.0（LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT）。
     liquidityPoolMedianRatio?: number
-    // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
-    liquidityLowVolume: number
+    // Retired (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS)：沒有 reader；只在 trading:config 還存著時才出現在 merged config（不放 DEFAULT），12/7 R33 cutover 從 KV 移除。
+    liquidityLowVolume?: number
     liquidityThinVolume: number
     skipSizingCap: number
     volatilityExpansionPenalty: number
@@ -59,8 +59,8 @@ export interface AlphaFrameworkConfig {
     extremeVolAdmissionMinRows?: number
     extremeVolAdmissionEwcBandwidth?: number
     extremeVolAdmissionQuantiles?: number[]
-    // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
-    extremeVolSkipConfidenceMin: number
+    // Retired (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS)：沒有 reader；只在 trading:config 還存著時才出現在 merged config（不放 DEFAULT），12/7 R33 cutover 從 KV 移除。
+    extremeVolSkipConfidenceMin?: number
     fairValueRangeLookback: number
     fairValueAtrMultiplier: number
     fairValueMinPct: number
@@ -144,6 +144,11 @@ export interface TradingConfig {
     tax: number            // 賣出交易稅率（預設 0.003 = 0.3%）
     dayTradeTax: number    // 當沖賣出交易稅率（預設 0.0015 = 0.15%，減半至 2027 底）
     minCommission: number  // 最低手續費 NT$（預設 20）
+    // 決策用的手續費折數（月退佣後實付比例，2.5 折 = 0.25），只進 L4 決策成本（decisionFees），
+    // 成交扣款（calcCommission）仍收全額 commission。KV 是唯一 owner，由 policy chain 的 prepare-fees
+    // step 寫入（Wei 12/2 選項 2）。不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity
+    // 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f／6ed5029c）；沒設＝沒有折扣（決策成本＝全額）。
+    commissionDiscountFactor?: number
   }
   circuit: {
     /** New policy requires explicit locally validated windows; no guessed defaults. */
@@ -744,8 +749,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       volatilityExpansionMin3d: 0.025,
       extremeVolThreshold: 0.07,
       highVolThreshold: 0.035,
-      // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
-      liquidityLowVolume: 50_000,
       liquidityThinVolume: 250_000,
       skipSizingCap: 0.35,
       volatilityExpansionPenalty: 1.5,
@@ -757,8 +760,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       fragileStructurePenalty: 2.0,
       constructiveReturnMin: 0.015,
       fragileReturnMax: -0.04,
-      // Deprecated：新程式不讀；保留是為了 config identity 跟 live grant 一致；預計 12/1–12/5 用移除型 change type 拿掉。
-      extremeVolSkipConfidenceMin: 0.70,
       fairValueRangeLookback: 10,
       fairValueAtrMultiplier: 0.75,
       fairValueMinPct: 0.01,
@@ -893,6 +894,22 @@ const CACHE_TTL_MS = 300_000  // 5 min in-memory cache
 
 let configCache = new WeakMap<KVNamespace, { value: TradingConfig; at: number }>()
 
+/** L4 decision costs (economic, after the month-end rebate): buy = commission x factor, sell = that + tax, with
+ * factor = trading:config.fees.commissionDiscountFactor (Wei 12/2: 0.25, written by the prepare-fees policy step).
+ * Absent (or null) means no discount: decisions keep the charged commission, as before the step is activated.
+ * Fills and the Paper ledger always charge the full commission (paperTradeMath). The round trip
+ * buy_cost + sell_cost equals ml-controller r33_ensemble.round_trip_cost(fees) exactly (same operations). */
+export function decisionFees(fees: TradingConfig['fees']): { buy_cost: number; sell_cost: number } {
+  const factor = fees.commissionDiscountFactor ?? 1
+  if (!commissionDiscountFactorValid(factor)) throw new Error('fees_commission_discount_factor_invalid')
+  const buy = fees.commission * factor
+  return { buy_cost: buy, sell_cost: buy + fees.tax }
+}
+
+function commissionDiscountFactorValid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
+}
+
 /** Readers' fallbacks for the optional overlay fields (same values as ml-controller DEFAULT_ALPHA_POLICY). */
 export const LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT = 1.0
 export const EXTREME_VOL_ADMISSION_DEFAULTS = Object.freeze({
@@ -947,7 +964,7 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       extremeVolThreshold: rawOverlay.extremeVolThreshold ?? rawOverlay.extreme_vol_threshold ?? d.riskOverlay.extremeVolThreshold,
       highVolThreshold: rawOverlay.highVolThreshold ?? rawOverlay.high_vol_threshold ?? d.riskOverlay.highVolThreshold,
       ...optionalOverlayField('liquidityPoolMedianRatio', rawOverlay.liquidityPoolMedianRatio ?? rawOverlay.liquidity_pool_median_ratio),
-      liquidityLowVolume: rawOverlay.liquidityLowVolume ?? rawOverlay.liquidity_low_volume ?? d.riskOverlay.liquidityLowVolume,
+      ...optionalOverlayField('liquidityLowVolume', rawOverlay.liquidityLowVolume ?? rawOverlay.liquidity_low_volume),
       liquidityThinVolume: rawOverlay.liquidityThinVolume ?? rawOverlay.liquidity_thin_volume ?? d.riskOverlay.liquidityThinVolume,
       skipSizingCap: rawOverlay.skipSizingCap ?? rawOverlay.skip_sizing_cap ?? d.riskOverlay.skipSizingCap,
       volatilityExpansionPenalty: rawOverlay.volatilityExpansionPenalty ?? rawOverlay.volatility_expansion_penalty ?? d.riskOverlay.volatilityExpansionPenalty,
@@ -966,7 +983,7 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       ...optionalOverlayField('extremeVolAdmissionQuantiles', Array.isArray(rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles)
         ? [...(rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles)]
         : rawOverlay.extremeVolAdmissionQuantiles ?? rawOverlay.extreme_vol_admission_quantiles),
-      extremeVolSkipConfidenceMin: rawOverlay.extremeVolSkipConfidenceMin ?? rawOverlay.extreme_vol_skip_confidence_min ?? d.riskOverlay.extremeVolSkipConfidenceMin,
+      ...optionalOverlayField('extremeVolSkipConfidenceMin', rawOverlay.extremeVolSkipConfidenceMin ?? rawOverlay.extreme_vol_skip_confidence_min),
       fairValueRangeLookback: rawOverlay.fairValueRangeLookback ?? rawOverlay.fair_value_range_lookback ?? d.riskOverlay.fairValueRangeLookback,
       fairValueAtrMultiplier: rawOverlay.fairValueAtrMultiplier ?? rawOverlay.fair_value_atr_multiplier ?? d.riskOverlay.fairValueAtrMultiplier,
       fairValueMinPct: rawOverlay.fairValueMinPct ?? rawOverlay.fair_value_min_pct ?? d.riskOverlay.fairValueMinPct,
@@ -1709,6 +1726,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   errors.push(...validateRegimePolicy(config.regimePolicy))
   const isFiniteNumber = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value)
+  if (config.fees.commissionDiscountFactor != null && !commissionDiscountFactorValid(config.fees.commissionDiscountFactor))
+    errors.push('fees.commissionDiscountFactor must be above 0 and at most 1')
   if(config.circuit.lossGuard) {
     try {evaluateBoundedLosses([],[],[],config.circuit.lossGuard)} catch {errors.push('circuit.lossGuard requires valid explicit session windows and loss categories')}
   }
@@ -1866,10 +1885,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     if (overlay.liquidityPoolMedianRatio !== undefined
         && (!isFiniteNumber(overlay.liquidityPoolMedianRatio) || overlay.liquidityPoolMedianRatio <= 0 || overlay.liquidityPoolMedianRatio > 10))
       errors.push('alphaFramework.riskOverlay.liquidityPoolMedianRatio must be above 0 and at most 10')
-    // Deprecated liquidityLowVolume keeps the live validation (the merged config must stay what live serves).
-    if (!isFiniteNumber(overlay.liquidityLowVolume) || overlay.liquidityLowVolume < 0)
+    // Retired liquidityLowVolume keeps the live validation while trading:config still stores it.
+    if (overlay.liquidityLowVolume !== undefined && (!isFiniteNumber(overlay.liquidityLowVolume) || overlay.liquidityLowVolume < 0))
       errors.push('alphaFramework.riskOverlay.liquidityLowVolume must be >= 0')
-    if (!isFiniteNumber(overlay.liquidityThinVolume) || overlay.liquidityThinVolume < overlay.liquidityLowVolume)
+    if (!isFiniteNumber(overlay.liquidityThinVolume) || overlay.liquidityThinVolume < (overlay.liquidityLowVolume ?? 0))
       errors.push('alphaFramework.riskOverlay.liquidityThinVolume must be >= liquidityLowVolume')
     if (!isFiniteNumber(overlay.skipSizingCap) || overlay.skipSizingCap < 0.05 || overlay.skipSizingCap > 1)
       errors.push('alphaFramework.riskOverlay.skipSizingCap must be 0.05-1')
@@ -1891,7 +1910,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.riskOverlay.constructiveReturnMin must be -0.50-0.50')
     if (!isFiniteNumber(overlay.fragileReturnMax) || overlay.fragileReturnMax < -0.50 || overlay.fragileReturnMax > 0.50)
       errors.push('alphaFramework.riskOverlay.fragileReturnMax must be -0.50-0.50')
-    if (!isFiniteNumber(overlay.extremeVolSkipConfidenceMin) || overlay.extremeVolSkipConfidenceMin < 0 || overlay.extremeVolSkipConfidenceMin > 1)
+    if (overlay.extremeVolSkipConfidenceMin !== undefined
+        && (!isFiniteNumber(overlay.extremeVolSkipConfidenceMin) || overlay.extremeVolSkipConfidenceMin < 0 || overlay.extremeVolSkipConfidenceMin > 1))
       errors.push('alphaFramework.riskOverlay.extremeVolSkipConfidenceMin must be 0-1')
     // The extreme-vol admission fields are optional: validated only when trading:config sets them.
     if (overlay.extremeVolAdmissionConfidence !== undefined

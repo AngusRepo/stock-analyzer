@@ -127,3 +127,29 @@ test('P5 never clears an existing hard halt in its input defaults',async()=>{
     assert.equal(decision?.maxPositionPct,0)
   } finally {f.close()}
 })
+
+// CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS: the window policy the 12/7 cutover writes (Wei 12/02), through the chain.
+test('the confirmed circuit.lossGuard scales on three losing stop-outs in its window and releases after it', async () => {
+  const {readFileSync}=await import('node:fs')
+  const lossGuard=JSON.parse(readFileSync(new URL('../../../tools/r33_cutover_config_changes_20261207.json',import.meta.url),'utf8'))
+    .set['trading:config.circuit.lossGuard']
+  const roundTrip=(f:ReturnType<typeof l4NativeFixture>,symbol:string,createdAt:string,pnl:number)=>
+    f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
+      VALUES(1,?,'sell',1,20,20,?,?)`).run(symbol,JSON.stringify({realized_pnl:pnl,exit_category:'hard_stop',entry_date:'2026-08-03'}),createdAt)
+  for(const [label,dates,expectP5] of [
+    ['three losses inside the release window',['2026-09-11 05:00:00','2026-09-10 05:00:00','2026-09-09 05:00:00'],true],
+    // Newest loss 10 sessions back (2026-08-31): the guard has released.
+    ['three losses older than releaseAfterSessions',['2026-08-31 05:00:00','2026-08-28 05:00:00','2026-08-27 05:00:00'],false],
+  ] as const) {
+    const f=l4NativeFixture()
+    try {
+      seedRisk(f)
+      f.cfg.circuit.lossGuard=structuredClone(lossGuard)
+      dates.forEach((at,i)=>roundTrip(f,['2330','2317','2454'][i],at,-500))
+      const {result}=await chain(f)
+      assert.equal(result.triggeredLayers.includes('P5'),expectP5,label)
+      assert.equal(result.halt,false,label)
+      assert.equal(result.maxPositionPct,expectP5 ? .08*lossGuard.scale : .08,label)
+    } finally {f.close()}
+  }
+})

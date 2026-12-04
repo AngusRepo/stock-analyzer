@@ -448,6 +448,8 @@ def test_run_sector_flow_pipeline_includes_industry_theme_path(monkeypatch):
         },
     )
     monkeypatch.setattr(sector_flow_service, "write_sector_flow_stock_details", lambda **kwargs: 1)
+    # No stored rows resolve (MK-2), so each path keeps the date's own snapshot_id.
+    monkeypatch.setattr(sector_flow_service.MARKET_D1_CLIENT, "query", lambda *args, **kwargs: [])
 
     def fake_compute(tag_type, as_of_date, **kwargs):
         captured_tag_types.append(tag_type)

@@ -53,11 +53,14 @@ def materialize_inputs(bucket, payload, directory):
             or sequence.get('contract') != 'sequence_records_v3'
             or sequence.get('status') != 'ready'):
         raise ValueError('timexer_training_sequence_source_invalid')
+    # Shards may come from the shared training input cache (performance only, STOCKVISION_GCS_BATCH_CACHE_DIR);
+    # every shard is still checked against its manifest checksum here, cached or not.
+    from .gcs_batch_io import download_verified_blob
     for local, source in [('features-ready',receipt),('sequence',sequence)]:
         for path, checksum in source['output_checksums'].items():
             if not path.endswith('.npz'):
                 continue
-            raw = bucket.blob(path).download_as_bytes()
+            raw = download_verified_blob(bucket, path, checksum)
             if hashlib.sha256(raw).hexdigest() != checksum:
                 raise ValueError('timexer_training_shard_changed:'+path)
             target = directory/local/'prep'/Path(path).name
@@ -71,7 +74,7 @@ def materialize_inputs(bucket, payload, directory):
     for path, checksum in manifest['output_checksums'].items():
         if not path.endswith('.npz'):
             continue
-        raw = bucket.blob(path).download_as_bytes()
+        raw = download_verified_blob(bucket, path, checksum)
         if hashlib.sha256(raw).hexdigest() != checksum:
             raise ValueError('timexer_training_canonical_shard_changed')
         with np.load(io.BytesIO(raw),allow_pickle=True) as shard:

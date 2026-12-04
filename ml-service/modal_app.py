@@ -389,6 +389,42 @@ def _prepare_training_input_cache_for_payload(payload: dict) -> dict:
     )
 
 
+def _open_training_input_cache() -> dict:
+    """Route this container's GCS shard reads through the shared generation cache (performance only).
+
+    No prewarm: the trainer's own reads fill it (download_existing_blobs, or download_verified_blob for
+    checksum-bound shards). The receipt is for the log only: it never goes into a result, metadata or
+    evidence, so no artifact or manifest checksum depends on a cache hit."""
+    location = _training_input_cache_location()
+    if str(os.environ.get("STOCKVISION_MODAL_TRAINING_CACHE_ENABLED", "1")).strip() in {"0", "false", "False"}:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {"status": "disabled", "cache_role": "performance_only", **location}
+    try:
+        training_input_cache_volume.reload()
+        os.environ["STOCKVISION_GCS_BATCH_CACHE_DIR"] = TRAINING_INPUT_CACHE_MOUNT
+        from app.gcs_batch_io import get_gcs_batch_cache_stats
+        return {"status": "open", "cache_role": "performance_only", "stats_before": get_gcs_batch_cache_stats(),
+                **location}
+    except Exception as exc:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {"status": "degraded", "cache_role": "performance_only", "source_authority": "gcs_direct",
+                "error": str(exc)[:300], **location}
+
+
+def _close_training_input_cache(receipt: dict, function_name: str) -> None:
+    """Commit what this input added to the cache and log the hit/miss counts; never raises."""
+    import json
+    try:
+        if receipt.get("status") == "open":
+            from app.gcs_batch_io import diff_gcs_batch_cache_stats, get_gcs_batch_cache_stats
+            receipt = {**{k: v for k, v in receipt.items() if k != "stats_before"},
+                       "cache_stats": diff_gcs_batch_cache_stats(receipt["stats_before"], get_gcs_batch_cache_stats())}
+            training_input_cache_volume.commit()
+        print(f"[{function_name}] training_input_cache {json.dumps(receipt, sort_keys=True, default=str)}", flush=True)
+    except Exception as exc:
+        print(f"[{function_name}] training_input_cache commit failed: {str(exc)[:300]}", flush=True)
+
+
 def _load_sequence_records_from_gcs(gcs_prefix: str, batch_count: int) -> list[dict]:
     """Load v2 sequence records for universal sequence-model lifecycle training."""
     import io
@@ -3438,11 +3474,19 @@ def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
             return train_patchtst_universal.local(payload)
         if gpu and base == "iTransformer":
             from app.itransformer_training import train_itransformer_universal as _train_itr
-            return _train_itr(payload)
+            cache = _open_training_input_cache()
+            try:
+                return _train_itr(payload)
+            finally:
+                _close_training_input_cache(cache, "train_research_arm_gpu")
         if gpu and base == "TimeXer":
             # The formal train_timexer_universal body (app.timexer_job.run) in this container.
             from app.timexer_job import run as _run_timexer
-            return _run_timexer(payload)
+            cache = _open_training_input_cache()
+            try:
+                return _run_timexer(payload)
+            finally:
+                _close_training_input_cache(cache, "train_research_arm_timexer")
         if not gpu and base in ("LightGBM", "ExtraTrees"):
             # Tree arms (data side): app.research_tree.train_research_tree_fold(payload) owns the tree fold.
             from app.research_tree import train_research_tree_fold
@@ -3500,6 +3544,7 @@ def train_research_arm_cpu(payload: dict) -> dict:
 # TimeXer arms: the formal train_timexer_universal's resources (L4, 2 CPU, 16 GiB); its R33 folds took 58-100 min
 # (11/07 cohort), so the timeout is app.research_arms.FUNCTION_TIMEOUTS's 3 h, not the 1 h of the other arms.
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     cpu=2,
     memory=16384,
     gpu="L4",
@@ -3824,6 +3869,26 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "reason": "model_not_in_active8_walk_forward_contract",
             }
 
+        train_payload = _wf_fold_train_payload(
+            payload, window, cohort_id=cohort_id, batch_count=batch_count, full137=full137,
+            feature_semantic=feature_semantic, generation_mode=generation_mode)
+        from services.active8_release_model_profiles import release_model_payload as active8_model_payload
+
+        def _family_payload(model_name: str) -> dict:
+            model_payload = {**train_payload, **active8_model_payload(model_name, schema_version=profile_schema)}
+            if model_name == "TimeXer":
+                model_payload.update(run_date=payload.get("knowledge_cutoff_date") or prep_manifest["source_business_date"],dataset_snapshot={
+                    "manifest_path":prep_manifest_path,"manifest_checksum":prep_manifest_checksum})
+            return model_payload
+
+        # TimeXer reads only the sealed prep snapshot (no FS pool, no HMM result), and its fold is the window's
+        # longest L4 call: it is sent here, before FS and HMM are awaited and so before every other GPU family.
+        # Same payload and the same place in the gather below; only the send moves earlier.
+        early_calls = {}
+        if "TimeXer" in models:
+            early_calls["TimeXer"] = asyncio.ensure_future(
+                train_timexer_universal.remote.aio(_family_payload("TimeXer")))
+
         # Step 0: per-window feature selection prevents future leakage in the tree path.
         # Tree training requires this pool for the same window.
         fs_ok = False
@@ -3878,10 +3943,6 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             result["hmm_result"] = {"error": str(e)}
 
         # Step 2+3: active tree family
-        train_payload = _wf_fold_train_payload(
-            payload, window, cohort_id=cohort_id, batch_count=batch_count, full137=full137,
-            feature_semantic=feature_semantic, generation_mode=generation_mode)
-
         requested = set(models)
         need_tree = bool(requested.intersection({"LightGBM", "XGBoost", "ExtraTrees"}))
         tasks = []
@@ -3908,14 +3969,9 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             ("PatchTST", train_patchtst_universal),
             ("iTransformer", train_itransformer_universal),
         )
-        from services.active8_release_model_profiles import release_model_payload as active8_model_payload
         for model_name, fn in family_tasks:
             if model_name in requested:
-                model_payload = {**train_payload, **active8_model_payload(model_name, schema_version=profile_schema)}
-                if model_name == "TimeXer":
-                    model_payload.update(run_date=payload.get("knowledge_cutoff_date") or prep_manifest["source_business_date"],dataset_snapshot={
-                        "manifest_path":prep_manifest_path,"manifest_checksum":prep_manifest_checksum})
-                tasks.append((model_name, fn.remote.aio(model_payload)))
+                tasks.append((model_name, early_calls.pop(model_name, None) or fn.remote.aio(_family_payload(model_name))))
         gate = market_state.get("gate")
         if gate is not None:
             # Champion calls start now so the gate can see when they finish; gathered below as before.
@@ -4597,6 +4653,7 @@ def dlinear_universal_predict(payload: dict) -> dict:
 
 # 2026-04-19 ML_POOL Stage 0.3: PatchTST universal training
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     gpu="L4",
     memory=8192,
     timeout=3600,             # 60 min for ~1500 stocks ? ~330k windows ? 30 epochs
@@ -4606,6 +4663,7 @@ def dlinear_universal_predict(payload: dict) -> dict:
 def train_patchtst_universal(payload: dict) -> dict:
     """One-shot NeuralForecast PatchTST training across all stocks' close series."""
     _setup_env()
+    cache = _open_training_input_cache()
     from app.patchtst_universal import train_patchtst
     try:
         result = train_patchtst(
@@ -4692,6 +4750,8 @@ def train_patchtst_universal(payload: dict) -> dict:
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_patchtst_universal"}
+    finally:
+        _close_training_input_cache(cache, "train_patchtst_universal")
 
 
 # 2026-04-19 ML_POOL Stage 0.3: PatchTST batch predict
@@ -4745,6 +4805,7 @@ def itransformer_universal_predict(payload: dict) -> dict:
 
 
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     gpu="L4",
     memory=8192,
     timeout=3600,
@@ -4756,11 +4817,14 @@ def train_itransformer_universal(payload: dict) -> dict:
     _setup_env()
     from app.itransformer_training import train_itransformer_universal as _train_itransformer_universal
 
+    cache = _open_training_input_cache()
     try:
         return _train_itransformer_universal(payload or {})
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_itransformer_universal"}
+    finally:
+        _close_training_input_cache(cache, "train_itransformer_universal")
 
 
 # L2 feature sidecar: TimesFM config-backed batch predict.
@@ -5540,12 +5604,17 @@ def timexer_universal_predict(payload: dict) -> dict:
 
 
 # Steps replay on device-resident windows from one Python thread: the R33 run used 1 of 8 requested cores.
-@app.function(gpu="L4", cpu=2, memory=16384, timeout=21600, max_containers=7, scaledown_window=60)
+@app.function(volumes=TRAINING_INPUT_CACHE_VOLUMES, gpu="L4", cpu=2, memory=16384, timeout=21600, max_containers=7,
+              scaledown_window=60)
 def train_timexer_universal(payload: dict) -> dict:
     """Official TimeXer OOF/full-fit; candidate files never confer serving authority."""
     _setup_env()
-    from app.timexer_job import run
-    return run(payload)
+    cache = _open_training_input_cache()
+    try:
+        from app.timexer_job import run
+        return run(payload)
+    finally:
+        _close_training_input_cache(cache, "train_timexer_universal")
 
 
 @app.function(cpu=8, memory=8192, timeout=3600,

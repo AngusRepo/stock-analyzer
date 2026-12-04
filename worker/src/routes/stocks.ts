@@ -482,36 +482,44 @@ stocks.post('/:id/refresh', authMiddleware, adminMiddleware, async (c) => {
   const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(id).first<any>()
   if (!stock) return c.json({ error: '股票不存在' }, 404)
 
-  // Fetch from Yahoo Finance
+  let result: StockPriceRefreshResult
   try {
-    await fetchAndStoreStockData(databaseForDataDomain(c.env, 'market'), c.env.KV, stock, c.env.FINMIND_TOKEN)
+    result = await fetchAndStoreStockData(databaseForDataDomain(c.env, 'market'), c.env.KV, stock, c.env.FINMIND_TOKEN)
   } catch {
     return c.json({ success: false, error: '股價更新失敗，請稍後再試' }, 502)
+  }
+  if (result.status === 'skipped') {
+    return c.json({ success: false, skipped: true, reason: result.reason, error: `${stock.symbol} 股價由 FinLab canonical 每日同步寫入，不從 Yahoo 補寫` }, 409)
   }
   return c.json({ success: true, message: `已更新 ${stock.symbol}` })
 })
 
-// ─── 資料更新總入口：Yahoo Finance（台股 + 美股）─────────────────────────────
-// 台股每日收盤股價已由 bulkFetchAndStorePrices (TWSE STOCK_DAY_ALL) 寫入；
-// Queue per-stock 呼叫此函式補充 Yahoo 歷史 + 觸發指標計算。
+// ─── 資料更新總入口：Yahoo Finance（僅美股）──────────────────────────────────
+// 台股 stock_prices 只由 FinLab canonical 每日同步（syncLegacyMarketDataFromFinLabCanonical）
+// 和 TWSE/TPEX STOCK_DAY_ALL（bulkFetchAndStorePrices）寫原始價。Yahoo chart quote 是分割／配股
+// 調整價、volume 也被調整，還會產生停牌／上市前假 K 棒，所以台股一律不寫（12/3 legacy 還原價事故）。
 // 籌碼：bulkFetchAndStoreChipData (TWSE/TPEX)
 // 財報：Wave2 bulk TWSE opendata
+export type StockPriceRefreshResult =
+  | { status: 'skipped'; reason: 'legacy_prices_owned_by_finlab_canonical' }
+  | { status: 'filled_missing_dates'; yahooRows: number }
+
+const YAHOO_PRICE_OWNER_MARKETS = new Set(['US', 'NYSE', 'NASDAQ'])
+
 export async function fetchAndStoreStockData(
   db: D1Database, kv: KVNamespace, stock: any, _finmindToken?: string,
-) {
-  await fetchAndStoreYahoo(db, stock)
+): Promise<StockPriceRefreshResult> {
+  if (!YAHOO_PRICE_OWNER_MARKETS.has(String(stock.market ?? '').trim().toUpperCase())) {
+    return { status: 'skipped', reason: 'legacy_prices_owned_by_finlab_canonical' }
+  }
+  return { status: 'filled_missing_dates', yahooRows: await fetchAndStoreYahoo(db, stock) }
 }
 
-// ─── Yahoo Finance：美股（或 token 未設定時的 fallback）─────────────────────
-async function fetchAndStoreYahoo(db: D1Database, stock: any) {
+// ─── Yahoo Finance：美股，只補缺的日期，不覆寫既有列 ─────────────────────────
+async function fetchAndStoreYahoo(db: D1Database, stock: any): Promise<number> {
   try {
-    const suffix = ['TWSE', 'TW'].includes(stock.market) ? '.TW'
-      : ['OTC', 'TWO'].includes(stock.market) ? '.TWO' : ''
-    const symbol = String(stock.symbol)
-    if (suffix && /\.TW(O)?$/.test(symbol) && !symbol.endsWith(suffix)) {
-      throw new Error('yahoo_request_market_owner_mismatch')
-    }
-    const yahooSymbol = suffix && !symbol.endsWith(suffix) ? symbol + suffix : symbol
+    const yahooSymbol = String(stock.symbol)
+    if (/\.TW(O)?$/i.test(yahooSymbol)) throw new Error('yahoo_request_market_owner_mismatch')
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=1d&range=1y`
     const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } })
     if (!res.ok) throw new Error(`yahoo_http_${res.status}`)
@@ -534,17 +542,16 @@ async function fetchAndStoreYahoo(db: D1Database, stock: any) {
       const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], cl = q.close?.[i], v = q.volume?.[i]
       if (cl == null) continue
       batch.push(db.prepare(
-        // This endpoint reads Yahoo raw quote OHLC, not its adjusted series.
+        // Yahoo chart quote OHLCV is split-adjusted, so it only fills dates that have no row yet.
         `INSERT INTO stock_prices (stock_id, date, open, high, low, close, volume)
          VALUES (?,?,?,?,?,?,?)
-         ON CONFLICT(stock_id, date) DO UPDATE SET
-           open=excluded.open, high=excluded.high, low=excluded.low,
-           close=excluded.close, volume=excluded.volume`
+         ON CONFLICT(stock_id, date) DO NOTHING`
       ).bind(stock.id, date, o??null, h??null, l??null, cl, v??null))
     }
     if (!batch.length) throw new Error('yahoo_no_price_rows')
     await db.batch(batch)
     // 指標計算已移至 computeAndStoreIndicators()，由 Queue consumer 呼叫（SRP）
+    return batch.length
   } catch (e) {
     console.error(`[Yahoo] Failed for ${stock.symbol}:`, e)
     throw e

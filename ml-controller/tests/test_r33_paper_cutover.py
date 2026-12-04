@@ -416,3 +416,72 @@ def test_first_night_rejects_a_non_hex_policy_identity_even_when_it_matches_the_
     approval['approved_r33_cutover']['first_night']['supersedes_plan_policy_identity'] = odd
     with pytest.raises(RuntimeError, match='r33_cutover_invalid:first_night'):
         r33_cutover.validate_cutover(approval, admission, now=NOW)
+
+
+# --- CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS: paths a cutover may add or remove ---
+
+LOW, SKIP, GUARD = r33_cutover.CONFIG_CHANGE_PATHS
+
+
+def _risk_config(**overlay):
+    return {'alphaFramework': {'riskOverlay': {'liquidityThinVolume': 250000, **overlay}},
+            'circuit': {'maxPositionPct': .08}, 'exit': {'hardStopPct': -.1}}
+
+
+def test_changed_paths_names_removed_and_added_scope_paths():
+    before = _risk_config(liquidityLowVolume=50000, extremeVolSkipConfidenceMin=.7)
+    after = _risk_config()
+    after['circuit']['lossGuard'] = {'lookbackSessions': 20}
+    assert r33_cutover.changed_paths(before, after) == [LOW, SKIP, GUARD]
+    assert r33_cutover.changed_paths(after, before) == [LOW, SKIP, GUARD]
+    assert r33_cutover.changed_paths(after, deepcopy(after)) == []
+    # Absent on both sides with no parent at all: nothing changed and nothing is created.
+    assert r33_cutover.changed_paths({'exit': {}}, {'exit': {}}) == []
+
+
+@pytest.mark.parametrize('edit', ['thin_volume', 'overlay_dropped', 'circuit_field', 'guard_and_other'])
+def test_changed_paths_still_raises_outside_the_scope(edit):
+    before = _risk_config(liquidityLowVolume=50000, extremeVolSkipConfidenceMin=.7)
+    after = _risk_config()
+    {'thin_volume': lambda: after['alphaFramework']['riskOverlay'].update(liquidityThinVolume=1),
+     'overlay_dropped': lambda: after.pop('alphaFramework'),
+     'circuit_field': lambda: after['circuit'].update(maxPositionPct=.04),
+     'guard_and_other': lambda: after['circuit'].update(lossGuard={}, drawdownHalt=.1)}[edit]()
+    with pytest.raises(RuntimeError, match='r33_cutover_invalid:change_outside_scope'):
+        r33_cutover.changed_paths(before, after)
+
+
+def test_set_absent_creates_no_parents():
+    config = {'exit': {}}
+    r33_cutover._set(config, GUARD, r33_cutover._ABSENT)
+    r33_cutover._set(config, LOW, r33_cutover._ABSENT)
+    assert config == {'exit': {}}
+
+
+def test_validate_cutover_accepts_the_retire_and_guard_paths_in_scope(monkeypatch):
+    approval, admission, _, _ = _grant(monkeypatch)
+    prior_config = approval['prior_runtime_approval']['configuration']['trading_config']
+    prior_config['alphaFramework'] = {'riskOverlay': {'liquidityLowVolume': 50000, 'extremeVolSkipConfidenceMin': .7}}
+    admission['strategy_bundle']['baseline_trading_config'] = deepcopy(prior_config)
+    new = approval['configuration']['trading_config']
+    new.update(alphaFramework={'riskOverlay': {}}, circuit={'lossGuard': {'lookbackSessions': 20}})
+    admission['configuration'] = deepcopy(approval['configuration'])
+    admission['strategy_bundle']['candidate_trading_config'] = deepcopy(new)
+    evidence = approval['approved_r33_cutover']
+    evidence['economics_change_scope'] += [LOW, SKIP, GUARD]
+    assert r33_cutover.validate_cutover(approval, admission, now=NOW) is evidence
+    evidence['economics_change_scope'].remove(GUARD)
+    with pytest.raises(RuntimeError, match='r33_cutover_invalid:economics_change_scope'):
+        r33_cutover.validate_cutover(approval, admission, now=NOW)
+
+
+def test_the_strategy_bundle_drops_scope_paths_only_for_r33():
+    from services.paired_nav_strategy_bundle import _shared
+    config = _risk_config(liquidityLowVolume=50000)
+    config['circuit']['lossGuard'] = {'lookbackSessions': 20}
+    config['exit'].update(swingHardStopPct=-.08)
+    original = deepcopy(config)
+    assert _shared(config, r33=False) == config
+    assert _shared(config, r33=True) == {'alphaFramework': {'riskOverlay': {'liquidityThinVolume': 250000}},
+                                         'circuit': {'maxPositionPct': .08}, 'exit': {'hardStopPct': -.1}}
+    assert config == original

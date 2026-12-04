@@ -132,7 +132,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
         provider:'shioaji_proxy_orderbook',ask_volumes:[1,1,1,1,1]}}})
     }
     if(url.includes('twse.com.tw'))return Response.json({stat:'OK',data:[]})
-    if(url.includes('tpex.org.tw'))return Response.json([])
+    if((url.includes('tpex.org.tw') || url.includes('/tpex/openapi/')))return Response.json([])
     if(url.includes('/kbars/')) {
       if(scenario.startsWith('atr_sparse') && url.includes('start=2026-09-11'))return Response.json({data:[
         {ts:'2026-09-11T13:20:00+08:00',open:20,high:20,low:20,close:20,volume:1},

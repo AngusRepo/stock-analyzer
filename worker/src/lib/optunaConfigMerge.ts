@@ -14,7 +14,10 @@ export const EXTREME_VOL_ADMISSION_KEYS = new Set(['extremeVolAdmissionConfidenc
   'extremeVolAdmissionQuantiles', 'extreme_vol_admission_quantiles',
   // The threshold the monthly calibration measures E* at (Wei 11/29, S2 (a)): a searched value
   // would leave every sealed gate params_changed until the next calibration.
-  'extremeVolThreshold', 'extreme_vol_threshold'])
+  'extremeVolThreshold', 'extreme_vol_threshold',
+  // The retired skip floor E* replaced (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, removed from trading:config on 12/7):
+  // the Worker merges it whenever stored, so a payload carrying it would write it back.
+  'extremeVolSkipConfidenceMin', 'extreme_vol_skip_confidence_min'])
 
 // The relative liquidity buy ban (pre-registered, audits/l3-lowbeta-l4-lowmom-20261128 F15-F16;
 // config/kv/manifest.json: optuna=false) and the absolute rule it replaced.

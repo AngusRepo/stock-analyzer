@@ -23,6 +23,7 @@ if str(ML_CONTROLLER) not in sys.path:
 
 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain  # noqa: E402
 from services.sector_flow_service import (  # noqa: E402
+    resolve_taxonomy_storage,
     _taxonomy_snapshot_identity,
     run_sector_flow_pipeline,
 )
@@ -120,15 +121,21 @@ def _snapshot_repairs(market: Any) -> list[SnapshotRepair]:
         snapshot_date = str(run.get("snapshot_date") or "")
         tag_type = str(run.get("tag_type") or "")
         expected_source = EXPECTED_SOURCES[tag_type]
-        rows = market.query(
-            """
+        rows_sql = """
             SELECT tag, symbol, source, source_as_of_date
               FROM sector_taxonomy_membership_snapshots_v1
              WHERE snapshot_date=? AND tag_type=?
              ORDER BY tag, symbol
-            """,
-            [snapshot_date, tag_type],
-        )
+            """
+        rows = market.query(rows_sql, [snapshot_date, tag_type])
+        if not rows and str(run.get("status") or "") == "ready":
+            # MK-2 run receipt: the unchanged membership is stored under an earlier date.
+            storage = resolve_taxonomy_storage(
+                market.query, tag_type=tag_type, run_date=snapshot_date,
+                membership_checksum=str(run.get("membership_checksum") or ""),
+            )
+            if storage is not None:
+                rows = market.query(rows_sql, [storage[0], tag_type])
         canonical_source_rows = [row for row in rows if str(row.get("source") or "") == expected_source]
         if not canonical_source_rows:
             raise RuntimeError(f"canonical_snapshot_empty:{snapshot_date}:{tag_type}")

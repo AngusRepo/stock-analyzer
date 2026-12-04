@@ -63,7 +63,6 @@ async function fixture(drained: boolean) {
   const sql = new DatabaseSync(':memory:')
   sql.exec(readFileSync('domain-schemas/learning.sql', 'utf8'))
   sql.exec(readFileSync('domain-schemas/ops.sql', 'utf8'))
-  sql.exec('ALTER TABLE predictions ADD COLUMN signal_raw TEXT') // prod learning-db has it (ALTER-added TEXT); the schema file lags
   sql.prepare(`UPDATE data_retention_policies SET hot_retention_days=120, cold_retention_days=3650,
     archive_store='r2', action='archive_delete', hard_reference_protected=1, status='active'
     WHERE policy_id='learning_lineage_v1'`).run()

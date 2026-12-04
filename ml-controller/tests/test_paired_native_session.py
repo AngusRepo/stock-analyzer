@@ -72,7 +72,7 @@ def full_cash_state(config):
                      'market/0004_legacy_schema_alignment.sql',
                      'learning/0001_learning_baseline.sql', 'learning/0006_data_domain_control_revision_fence.sql',
                      'learning/0027_active8_ensemble_serving_owner.sql',
-                     'learning/0031_s12_profit_continuation_serving_owner.sql',
+                     'learning/0031_s12_profit_continuation_serving_owner.sql', 'learning/0080_predictions_signal_raw.sql',
                      'paper/0002_runtime_owned_tables.sql',
                      'paper/0003_paper_kelly_calibration.sql', 'paper/0005_l4_distribution.sql',
                      'paper/0006_p5_rearm.sql', 'paper/0010_intraday_nav_risk.sql', 'paper/0011_second_breakout.sql',
@@ -82,8 +82,6 @@ def full_cash_state(config):
                      'execution/0001_execution_baseline.sql', 'execution/0002_runtime_owned_tables.sql'):
             db.executescript((ROOT / 'worker/domain-migrations' / path).read_text(encoding='utf-8'))
         db.executescript('CREATE TABLE IF NOT EXISTS _native_private_kv(key TEXT PRIMARY KEY,value TEXT NOT NULL,expires_ms REAL,metadata TEXT);')
-        # Existing legacy schema delta is present in the real bootstrap snapshot.
-        db.executescript((ROOT / 'worker/migration_trade_signal_expand.sql').read_text(encoding='utf-8'))
         for key, value in [('trading:config', config['trading']), ('trading:risk_config', config['risk'])]:
             db.execute('INSERT INTO _native_private_kv VALUES(?,?,NULL,NULL)', (key, json.dumps(value)))
         return '\n'.join(db.iterdump())

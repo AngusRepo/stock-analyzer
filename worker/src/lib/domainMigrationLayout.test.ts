@@ -138,4 +138,23 @@ for (const domain of ['execution', 'paper'] as const) {
   const missing = tablesForDataDomainRouteReady(domain).filter((table) => !present.has(table))
   assert.deepEqual(missing, [], `${domain}: route-ready registry tables not created by domain-migrations/${domain}`)
 }
+// learning predictions: a database built from domain-migrations/learning and one built from
+// domain-schemas/learning.sql have the same columns in the same order as prod, where signal_raw
+// (written and read by Worker and controller) is the last column (learning 0080).
+{
+  const predictionColumns = (db: DatabaseSync) =>
+    db.prepare("SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info('predictions')").all()
+      .map((row) => ({ ...row }))
+  const migrated = new DatabaseSync(':memory:')
+  const dir = path.join('domain-migrations', 'learning')
+  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith('.sql')).sort()) {
+    migrated.exec(fs.readFileSync(path.join(dir, file), 'utf8'))
+  }
+  const declared = new DatabaseSync(':memory:')
+  declared.exec(fs.readFileSync('domain-schemas/learning.sql', 'utf8'))
+  const columns = predictionColumns(migrated)
+  assert.deepEqual(columns, predictionColumns(declared))
+  assert.deepEqual(columns.at(-1), { name: 'signal_raw', type: 'TEXT', notnull: 0, dflt_value: null, pk: 0 })
+  assert.equal(columns.at(-2)?.name, 'created_at')
+}
 console.log('domain migration layout contract passed')

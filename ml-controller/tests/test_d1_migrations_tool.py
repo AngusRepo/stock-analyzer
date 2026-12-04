@@ -212,3 +212,18 @@ def test_apply_timeout_reports_unknown_outcome(d1_factory, monkeypatch):
     with pytest.raises(SystemExit, match=r'^apply_outcome_unknown:learning:0002_new.sql:wrangler timed out after 600s'):
         tool.apply('learning', execute=True)
     assert d1.recorded == {'0001_base.sql'}
+
+
+def test_signal_raw_migration_is_recorded_on_prod_and_runs_on_a_repo_built_learning_db():
+    # Prod learning-db already has predictions.signal_raw (appended by ALTER, as sqlite_master shows it),
+    # so 0080 must classify applied_unrecorded (record, never re-run); a database built from
+    # 0001_learning_baseline.sql has no such column, so there it is pending (apply runs the ALTER).
+    m = parse(WORKER / DATABASES['learning'][1] / '0080_predictions_signal_raw.sql')
+    assert m.effects == [('column', 'predictions.signal_raw', True)]
+    prod = {('table', 'predictions'): "CREATE TABLE predictions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+            "  created_at         TEXT NOT NULL DEFAULT (datetime('now'))\n, signal_raw TEXT)"}
+    repo = {('table', 'predictions'): "CREATE TABLE predictions (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+            "  created_at         TEXT NOT NULL DEFAULT (datetime('now'))\n)"}
+    assert classify([m], set(), prod)[0]['status'] == 'applied_unrecorded'
+    assert classify([m], set(), repo)[0] == {'name': m.name, 'status': 'pending', 'checked': 1,
+                                             'missing': ['column:predictions.signal_raw']}

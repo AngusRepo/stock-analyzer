@@ -13,8 +13,9 @@ import { storeL4PortfolioPlan } from './l4PortfolioPlan'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { L4_POLICY_V2 } from './l4PolicySchema'
 
-// #50 deviation #7: an L4 target on a ROTC (emerging) listing is dropped by SQL under v1 and surfaced as an error under v2.
-async function morningWithEmergingTarget(policyV2: boolean, heldShares = 0) {
+// #50 deviation #7: an L4 target on a ROTC (emerging) listing is surfaced as an error under v2.
+// Policy v1 is retired in the Worker (NEW-H1f), so its SQL-drop path can no longer be configured.
+async function morningWithEmergingTarget(heldShares = 0) {
   const f=l4NativeFixture()
   f.ports.allocateL4Private=async()=>{throw new Error('fixture_plan_already_supplied')}
   f.ports.fetchFrozen=async(input:RequestInfo|URL)=>{assert.match(String(input),/taifex/);return new Response('',{status:503})}
@@ -30,14 +31,11 @@ async function morningWithEmergingTarget(policyV2: boolean, heldShares = 0) {
   const l3={artifact_id:'l3-fixture',cohort_id:'cohort-fixture',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
   f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
   const artifact={schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3}
-  f.cfg.l4Distribution=(policyV2
-    ? {policy_schema:L4_POLICY_V2,scope:'private_research',constraints:{risk_aversion:2,return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},artifact,
-      opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}}
-    : {scope:'private_research',constraints:{exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5},artifact}) as any
-  if (policyV2) {
-    f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
-    delete (f.cfg.position as any).maxPctOfPortfolio
-  }
+  f.cfg.l4Distribution={policy_schema:L4_POLICY_V2,scope:'private_research',constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,
+    return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},artifact,
+    opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}} as any
+  f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+  delete (f.cfg.position as any).maxPctOfPortfolio
   f.kvs.set('trading:config',JSON.stringify(f.cfg))
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(1,'6999','fixture','OTC','ROTC')")
   f.sqls.market.exec("INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(1,'2026-09-11',100,102,98,100,100,1000000)")
@@ -56,20 +54,8 @@ async function morningWithEmergingTarget(policyV2: boolean, heldShares = 0) {
   return f
 }
 
-test('v1 policy drops a ROTC L4 target in SQL without an error',async()=>{
-  const f=await morningWithEmergingTarget(false)
-  try {
-    await withPaperExecutionScope(f.ports,()=>setupMorningPendingBuys(f.env))
-    const snapshot=(await withPaperExecutionScope(f.ports,()=>loadPendingBuySnapshot(f.env,'2026-09-14',{allowFallbackRecent:false}))).result
-    assert.equal(snapshot.pendingBuys.length,0)
-    // Dropped by the SQL board filter, so the row never reaches the downstream board_reject.
-    assert.equal(snapshot.meta?.status,'empty')
-    assert.equal(snapshot.meta?.error_message,'no_buy_recommendations')
-  } finally {f.close()}
-})
-
 test('v2 policy records an error and throws for a ROTC L4 target',async()=>{
-  const f=await morningWithEmergingTarget(true)
+  const f=await morningWithEmergingTarget()
   try {
     await assert.rejects(withPaperExecutionScope(f.ports,()=>setupMorningPendingBuys(f.env)),/^Error: l4_plan_selected_non_executable:6999$/)
     const snapshot=(await withPaperExecutionScope(f.ports,()=>loadPendingBuySnapshot(f.env,'2026-09-14',{allowFallbackRecent:false}))).result
@@ -80,7 +66,7 @@ test('v2 policy records an error and throws for a ROTC L4 target',async()=>{
 })
 
 test('v2 policy does not error when the ROTC target is already held at its weight',async()=>{
-  const f=await morningWithEmergingTarget(true,600)
+  const f=await morningWithEmergingTarget(600)
   try {
     await withPaperExecutionScope(f.ports,()=>setupMorningPendingBuys(f.env))
     const snapshot=(await withPaperExecutionScope(f.ports,()=>loadPendingBuySnapshot(f.env,'2026-09-14',{allowFallbackRecent:false}))).result

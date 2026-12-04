@@ -4,7 +4,7 @@ import { getRiskConfig, isKillSwitchActive, riskConfigFieldsFromDefault } from '
 import { isL4PolicyV2 } from './l4PolicySchema'
 import { resolveCanonicalMarketRisk, MARKET_RISK_POLICY_VERSION } from './marketRiskRuntime'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
+import { riskNameCap } from './riskPositionSizing'
 import { paperExecutionNow } from './paperExecutionScope'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { checkP4Breadth } from './riskChecks/p4Breadth'
@@ -23,23 +23,17 @@ export async function buildDailyMarketRiskPacket(env: Bindings, tradeDate: strin
    buyConfThreshold:config.circuit.buyConfThreshold,sellConfThreshold:config.circuit.sellConfThreshold}
  const deps={defaults,effectiveBuy:defaults.buyConfThreshold,effectiveSell:defaults.sellConfThreshold}
  const marketChecks=await Promise.all([checkP3MarketRisk(market,config,deps),checkP4Breadth(market,config,deps)])
- const circuitEffective=Math.min(defaults.maxPositionPct,...marketChecks.filter(result=>result!==null).map(result=>result!.maxPositionPct))
- const nameCap=resolveCircuitAdjustedSingleNameCap({configuredSingleNameCap:configured,
-   circuitBaselinePositionPct:config.circuit.maxPositionPct,circuitEffectivePositionPct:circuitEffective})
+ // Merge A: market weakness lives in the level target (exposure_cap); P3/P4 only halt, never shrink the name cap.
+ const nameCap=riskNameCap(configured,marketChecks.some(result=>result?.halt===true))
  const blocked=killSwitch || market.status!=='ready' || market.haltNewBuys
- const allocation=config.alphaFramework.allocation as Record<string,any>
  const l4=(config as any).l4Distribution
- // Policy v2: l4Distribution.constraints is the only allocator-parameter owner.
- const owned=isL4PolicyV2(l4) ? l4.constraints as Record<string,any> : null
- const allocator=owned ? {risk_aversion:owned.risk_aversion,alpha_strength:owned.alpha_strength,
+ // Policy v2: l4Distribution.constraints is the only allocator-parameter owner (v1 retired, NEW-H1f).
+ if (!isL4PolicyV2(l4)) throw new Error('daily_market_risk_packet_requires_l4_policy_v2')
+ const owned=l4.constraints as Record<string,any>
+ const allocator={risk_aversion:owned.risk_aversion,alpha_strength:owned.alpha_strength,
      turnover_penalty:owned.turnover_penalty,l2_penalty:owned.l2_penalty,max_cluster_weight:owned.max_cluster_weight,
      sector_concentration_cap:owned.sector_concentration_cap,cluster_edge_threshold:owned.cluster_edge_threshold,
-     cluster_threshold_quantile:owned.cluster_threshold_quantile,covariance_horizon_sessions:owned.covariance_horizon_sessions} : {
-     risk_aversion:allocation.riskAversion,alpha_strength:allocation.alphaStrength,
-     turnover_penalty:allocation.turnoverPenalty,l2_penalty:allocation.l2Penalty,
-     max_cluster_weight:allocation.max_cluster_weight??allocation.maxClusterWeight??allocation.max_weight??allocation.maxWeight??.55,sector_concentration_cap:allocation.sector_concentration_cap !== undefined ? allocation.sector_concentration_cap : allocation.sectorConcentrationCap !== undefined ? allocation.sectorConcentrationCap : .5,
-     cluster_edge_threshold:allocation.cluster_edge_threshold??allocation.clusterEdgeThreshold??null,cluster_threshold_quantile:allocation.cluster_threshold_quantile??allocation.clusterThresholdQuantile??.9,
-     covariance_horizon_sessions:1}
+     cluster_threshold_quantile:owned.cluster_threshold_quantile,covariance_horizon_sessions:owned.covariance_horizon_sessions}
  const content={schema_version:'daily-market-risk-packet-v1',policy_version:MARKET_RISK_POLICY_VERSION,
    trade_date:tradeDate,signal_date:market.date,captured_at:nowIso,expected_session:market.lineage.expectedSession,
    market,kill_switch:killSwitch,halt_new_buys:blocked,

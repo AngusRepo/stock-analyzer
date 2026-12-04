@@ -14,6 +14,17 @@ const policy=JSON.parse(fs.readFileSync(new URL('policy-source-readback.json',fi
 // The 10/07 readback predates the KV swing exit fields (the ORL exit then kept -8%/20 in code);
 // the Worker now requires them in every mode.
 policy['trading:config']=withSwingExit(policy['trading:config'])
+// The 10-07 readback predates policy v2. NEW-H1f retires v1, so lift it to v2 with the same allocator values
+// (the v1 packet read them from alphaFramework.allocation and its code defaults) and the circuit scales v2 requires.
+{const tc=policy['trading:config'],old=tc.l4Distribution.constraints
+ tc.l4Distribution={...tc.l4Distribution,policy_schema:'l4-distribution-policy-v2',
+  constraints:{risk_aversion:old.risk_aversion,alpha_strength:old.alpha_strength,turnover_penalty:old.turnover_penalty,l2_penalty:old.l2_penalty,
+   max_cluster_weight:old.max_cluster_weight,sector_concentration_cap:old.sector_concentration_cap,cluster_edge_threshold:old.cluster_edge_threshold,
+   cluster_threshold_quantile:old.cluster_threshold_quantile,covariance_horizon_sessions:old.covariance_horizon_sessions,
+   return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
+  opb:{schema_version:'l4-opb-relative-arms-v2',enabled:true,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}}
+ delete tc.position.maxPctOfPortfolio
+ tc.circuit.positionScales={highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}}
 raw.breadth[0].bull_alignment_pct=60
 raw.breadth[0].advance_ratio=.6
 const patchedState=JSON.parse(raw.hmm[0].state_json)
@@ -48,7 +59,9 @@ async function main(){
  const alignment=raw.breadth[0].bull_alignment_pct
  raw.breadth[0].bull_alignment_pct=10
  const {result:weakAlignment}=await scoped(()=>buildDailyMarketRiskPacket(env,'2026-10-07'))
- assert.equal(weakAlignment.content.constraints.name_cap,.125,'formal P4 also constrains common packet')
+ // Merge A (Wei 11/30): P4 weakness is carried by the level target, never a second cut on the name cap.
+ assert.equal(weakAlignment.content.constraints.name_cap,.25,'P4 does not shrink the common packet name cap')
+ assert.equal(weakAlignment.content.halt_new_buys,false)
  raw.breadth[0].bull_alignment_pct=alignment
  await assert.rejects(()=>scoped(()=>buildDailyMarketRiskPacket(env,'2026-10-06')),/current_decision/)
  console.log('Daily packet: exact Worker owner, live configuration inheritance, checksum, predecision clock, date scope and service auth passed')

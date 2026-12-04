@@ -123,7 +123,10 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     if(inherited ? pair.some(s=>plan.weights[s]>plan.targets[s].current_weight+1e-8) : pair.every(s=>plan.weights[s]>WEIGHT_SUPPORT))
       throw new Error('l4_pair_limit_exceeded')
   }
-  if (sum > c.exposure_cap + 1e-8 || (c.max_positions !== null && count > c.max_positions))
+  // Locked floor (Wei 11/30): locked holdings above E keep the plan alive without buying headroom; the de-risk
+  // owner reduces them to E. Same rule as exposure_groups effective_cap = max(cap, locked inherited weight).
+  const lockedExposure = entries.reduce((total,[,target]) => total + (target.locked ? target.current_weight : 0), 0)
+  if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
     throw new Error('l4_plan_portfolio_limit_exceeded')
   return plan
 }

@@ -64,6 +64,7 @@ from typing import Any, Optional
 import numpy as np
 import polars as pl
 from services.technical_signal_math import macd_histogram_last
+from services.alpha_framework import normalize_regime
 
 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
 from services.dataset_snapshots import latest_dataset_snapshot
@@ -4292,9 +4293,22 @@ def step_all_positions(
 #   See memory/project_backtest_engine_design_rationale.md section 3.
 
 MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME = (
-    "mode_b_snapshot_without_market_regime_state: screened on the stored market_risk level, "
+    "mode_b_snapshot_without_market_regime_state: screened on the neutral regime, "
     "not the pipeline HMM contract (snapshot sealed before NEW-1030-10)"
 )
+
+# Mode B alpha regime on a decision day with no HMM row visible before its entry open (before
+# the HMM era, or a snapshot without market_regime_state). The ml-service HMM is the only regime
+# owner, so the market_risk light (green..black) is never a regime; normalize_regime() read every
+# light as sideways, so those days keep their weights. The neutral is the alpha framework's own
+# no-regime default (normalize_regime(None), also the label of the pipeline's market_env fallback
+# contract), named here instead of implied.
+# One path does change: a caller-given replay_period(regime_label=...) no longer reaches the alpha
+# framework on such a day. Before, it did on a day without a market_risk row (e.g. 'bull' from
+# routers/backtest.py req.regime_label gave bull weights). That label is documented for the SLTP
+# overlay only and still drives it; the alpha regime on these days is the neutral.
+MODE_B_NO_HMM_REGIME = normalize_regime(None)
+MODE_B_NO_HMM_REGIME_WARNING = "mode_b_no_hmm_regime_neutral"
 
 # Canonical list of Mode A deviations from paper.ts (used for realism_warnings)
 MODE_A_DEVIATIONS: list[str] = [
@@ -5102,6 +5116,8 @@ def replay_period(
     # Candidates decided at the PREVIOUS trading day's close
     prev_decision_date: Optional[str] = None
     prev_candidates: list[Candidate] = []
+    # Mode B decision days screened on MODE_B_NO_HMM_REGIME (no HMM visible before the open)
+    no_hmm_regime_days: list[str] = []
 
     # ── Main daily loop ────────────────────────────────────────────────────
     for i, day in enumerate(replay_days):
@@ -5186,7 +5202,7 @@ def replay_period(
             # The pipeline hands the alpha framework the HMM contract (family +
             # surface, daily_pipeline_v2.node_recommend) for that day only, as
             # marketScreener's screener_regime_pit_unavailable gate requires; before
-            # the HMM era the replay keeps the stored market_risk level.
+            # the HMM era the replay uses the named neutral regime, never the risk light.
             hmm_contract = (market_state.hmm_regime_contract(day, replay_days[i + 1])
                             if mode == "B" and market_state is not None else None)
             if (hmm_contract is None and mode == "B" and market_state is not None
@@ -5195,19 +5211,21 @@ def replay_period(
                 logger.warning("[replay] no HMM regime contract for %s: no candidates", day)
                 prev_candidates = []
             else:
+                if hmm_contract:
+                    day_regime, day_surface = hmm_contract["alpha_regime"], hmm_contract["regime_surface"]
+                elif mode == "B" and market_state is not None:
+                    day_regime, day_surface = MODE_B_NO_HMM_REGIME, None
+                    no_hmm_regime_days.append(day)
+                else:
+                    day_regime, day_surface = regime_label, None
                 prev_candidates = replay_screener_for_date(
                     dataset=dataset,
                     date=day,
                     screener=screener_p,
                     ranking=ranking_p,
                     alpha_policy=(params or {}).get("alphaFramework") or (params or {}).get("alpha_framework"),
-                    regime_label=(
-                        hmm_contract["alpha_regime"] if hmm_contract
-                        else market_state.get_risk(day).risk_level
-                        if (mode == "B" and market_state is not None and market_state.get_risk(day))
-                        else regime_label
-                    ),
-                    regime_surface=hmm_contract["regime_surface"] if hmm_contract else None,
+                    regime_label=day_regime,
+                    regime_surface=day_surface,
                 )
             prev_decision_date = day
 
@@ -5283,9 +5301,14 @@ def replay_period(
     metrics.corporate_rounding_assumptions = account.corporate_rounding_assumptions
     metrics.corporate_subscription_assumptions = account.corporate_subscription_assumptions
     if mode == "B" and getattr(market_state, "regime_component_missing", False):
-        # A snapshot sealed before the HMM component existed: every day screened on the stored
-        # market_risk level (the pre-HMM-era path), not on the pipeline HMM contract.
+        # A snapshot sealed before the HMM component existed: every day screened on the
+        # neutral regime (the pre-HMM-era path), not on the pipeline HMM contract.
         metrics.realism_warnings.append(MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME)
+    if no_hmm_regime_days:
+        metrics.realism_warnings.append(
+            f"{MODE_B_NO_HMM_REGIME_WARNING}: {len(no_hmm_regime_days)}/{len(replay_days) - 1} decision days "
+            f"({no_hmm_regime_days[0]}..{no_hmm_regime_days[-1]}) had no HMM regime visible before the "
+            f"entry open; the alpha framework used {MODE_B_NO_HMM_REGIME} weights")
     logger.info(
         f"[BacktestEngine] Done: trades={metrics.total_trades} "
         f"sharpe={metrics.sharpe} max_dd={metrics.max_drawdown:.3f} "

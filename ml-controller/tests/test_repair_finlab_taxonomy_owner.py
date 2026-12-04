@@ -47,6 +47,31 @@ def test_snapshot_repair_removes_legacy_membership_and_rekeys_manifest():
     assert len(repair.new_checksum) == 64
 
 
+def test_snapshot_repair_reads_receipt_rows_from_their_storage_date():
+    class ReceiptMarket:
+        def query(self, sql, params=None):
+            if "EXISTS" in sql:
+                assert params == ["industry_theme", "receipt-checksum", "2026-09-03"]
+                return [{"snapshot_date": "2026-09-02", "snapshot_id": "stored-id"}]
+            if "FROM sector_taxonomy_snapshot_runs_v1" in sql:
+                return [{
+                    "snapshot_date": "2026-09-03", "tag_type": "industry_theme",
+                    "snapshot_id": "receipt-id", "membership_checksum": "receipt-checksum",
+                    "expected_row_count": 1, "persisted_row_count": 1, "status": "ready",
+                }]
+            if params == ["2026-09-03", "industry_theme"]:
+                return []  # MK-2 receipt: no rows under its own date
+            assert params == ["2026-09-02", "industry_theme"]
+            return [{"tag": "AI", "symbol": "2330", "source": "finlab.security_industry_themes",
+                     "source_as_of_date": "2026-09-02"}]
+
+    [repair] = _snapshot_repairs(ReceiptMarket())
+
+    assert repair.snapshot_date == "2026-09-03"
+    assert repair.canonical_rows == 1
+    assert repair.new_snapshot_id.startswith("sector-taxonomy-2026-09-03-industry_theme-")
+
+
 def _repair(tag_type: str) -> SnapshotRepair:
     return SnapshotRepair(
         snapshot_date="2026-09-02",

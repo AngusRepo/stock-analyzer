@@ -1,7 +1,6 @@
 import type { Bindings } from '../types'
 import {
   runModelIcFullCheck,
-  runObsidianDaily,
   runRegimeCompute,
   runVerifyV2,
   runWeeklyAudit,
@@ -36,14 +35,6 @@ export async function handleGcpDomainCron(deps: GcpCronDeps): Promise<boolean> {
     runWithLog('verify-v2', async () => {
       const verify = await runVerifyV2(env)
       return `${verify} | rolling_ic after verify callback`
-    })
-    return true
-  }
-
-  if (cron === '40 10 * * 1-5') {
-    runWithLog('obsidian-sync', async () => {
-      const json = await runObsidianDaily(env, twToday())
-      return typeof json === 'string' ? json : JSON.stringify(json).slice(0, 300)
     })
     return true
   }

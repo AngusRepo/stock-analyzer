@@ -4,7 +4,7 @@ import { inspectPostPipelineActionAuthority } from './postPipelineActionAuthorit
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runAdaptiveUpdate } from './adaptiveEngine'
-import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runObsidianDaily, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
+import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
 import { generateDailyReport } from './dailyReport'
 import { ensureMetaLearningResearchRegistry } from './metaLearningResearchTrack'
 import { runNeuralMetaShadow } from './metaLearningShadowRunner'
@@ -12,7 +12,7 @@ import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDeci
 import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
-import { LINUCB_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
+import { LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
 import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkflows'
 import {
@@ -196,14 +196,14 @@ export async function logChainedTask(
 }
 
 async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: string,
-  designDisabled: false | 'r33_monthly_promotion' | 'linucb_retired' = false): Promise<ChainedTask> {
+  designDisabled: false | 'r33_monthly_promotion' | 'linucb_retired' | 'obsidian_retired' = false): Promise<ChainedTask> {
   await assertChainStageAuthority(ctx, `${task}:before_skipped_log`)
   // Same skip either way; a design-disabled step must not match the live-canonical attention summary.
   const summary = designDisabled === 'r33_monthly_promotion'
     ? `${R33_MONTHLY_PROMOTION_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
       + ` (no serving pointer write); run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
-    : designDisabled === 'linucb_retired'
-    ? `${LINUCB_RETIRED_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
+    : designDisabled === 'linucb_retired' || designDisabled === 'obsidian_retired'
+    ? `${designDisabled === 'linucb_retired' ? LINUCB_RETIRED_DESIGN_DISABLED : OBSIDIAN_RETIRED_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
       + `; run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
     : `skipped non-production-authoritative callback run_date=${ctx.runDate ?? 'unknown'}; ${task} is live-canonical only`
   await logSchedulerResult(env.KV, task, {
@@ -964,11 +964,8 @@ export async function runPostVerifyCallbackChain(
   // No trading reader (flow-gap A §2.3): a failed report must not fail the post-verify chain.
   results.push(await liveTask('daily-report', env => generateDailyReport(env, ctx.runDate), { critical: false }))
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))
-  results.push(await liveTask('obsidian-sync', env => runObsidianDaily(env, ctx.runDate!), {
-    critical: false,
-    // Allow the inner 60s request to finish or abort before the chain records its result.
-    timeoutMs: 65_000,
-  }))
+  // Obsidian sync retired (Wei 12/2, FG-11g): no controller call; the skip receipt settles the optional stage in every scope.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired'))
   results.push(await liveTask('meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask(env, ctx, productionEligible), {
     critical: false,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,

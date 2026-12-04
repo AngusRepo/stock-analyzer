@@ -250,9 +250,10 @@ assert(
   'LinUCB is retired (12/1): the chain records a skip receipt in its old slot and never refreshes the ledger',
 )
 assert(
-  postMarketChain.indexOf("'obsidian-sync', env => runObsidianDaily") <
+  postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')") > 0 &&
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')") <
     postMarketChain.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask"),
-  'Neural meta-learning shadow evidence must not block adaptive params, report, or obsidian sync',
+  'Obsidian sync is retired (12/2): its skip receipt keeps the old slot before neural meta-learning shadow evidence',
 )
 assert(
   postMarketChain.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask") <
@@ -286,9 +287,10 @@ assert(
   'paper-active postmarket promotion should run after daily report source metrics are available',
 )
 assert(
-  postMarketChain.indexOf("'paper-active-postmarket', env => runPaperActivePostmarketPromotion") <
-    postMarketChain.indexOf("'obsidian-sync', env => runObsidianDaily"),
-  'paper-active postmarket summary should be available before obsidian sync',
+  !postMarketChain.includes('runObsidianDaily') && !postMarketChain.includes('/obsidian/daily') &&
+    postMarketChain.indexOf("'paper-active-postmarket', env => runPaperActivePostmarketPromotion") <
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')"),
+  'Obsidian sync is retired (12/2, FG-11g): the chain records a skip receipt after paper-active postmarket and never calls the controller',
 )
 assert(
   postMarketChain.includes("{ critical: false }"),

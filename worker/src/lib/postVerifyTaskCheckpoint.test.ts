@@ -19,7 +19,7 @@ const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
   'strategy-evidence-metric-backfill','model-ic-rolling','artifact-auto-promotion','s12-replay-backfill',
   'paper-intraday-cache-clear','adapt','daily-report','paper-active-postmarket',
-  'obsidian-sync','meta-learning-shadow','ga-shadow-daily','strategy-learning']
+  'meta-learning-shadow','ga-shadow-daily','strategy-learning']
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:')
@@ -125,9 +125,9 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
 
 test('LIVE-AUTH-B: the post-close window runs only the four live-effect tasks; promotion, adapt and GA stay historical',async()=>{
   const scopes=[
-    {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','obsidian-sync','ga-shadow-daily']},
+    {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','ga-shadow-daily']},
     {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','adapt',
-      'daily-report','paper-active-postmarket','obsidian-sync','meta-learning-shadow','ga-shadow-daily']},
+      'daily-report','paper-active-postmarket','meta-learning-shadow','ga-shadow-daily']},
   ]
   for(const scope of scopes){
     const f=fixture(), calls:string[]=[]
@@ -156,6 +156,12 @@ test('LIVE-AUTH-B: the post-close window runs only the four live-effect tasks; p
     assert.equal(linucb.status,'skipped')
     assert.match(linucb.summary,/^disabled_by_design:linucb_retired; linucb-reward-ledger does not run/)
     assert.match(chainLog.summary,/linucb-reward-ledger:disabled_by_design/)
+    // Obsidian sync retired (Wei 12/2, FG-11g): no controller call in any scope, settled by a design-disabled skip.
+    assert.ok(!fetched.some(url=>url.includes('/obsidian/')),fetched.join(','))
+    const obsidian=await f.env.KV.get(`scheduler:run:obsidian-sync:${date}`,'json')
+    assert.equal(obsidian.status,'skipped')
+    assert.match(obsidian.summary,/^disabled_by_design:obsidian_retired; obsidian-sync does not run/)
+    assert.match(chainLog.summary,/obsidian-sync:disabled_by_design/)
     f.sqlite.close()
   }
 })
@@ -652,21 +658,13 @@ test('Paper fresh proof handles 120 candidates with bounded D1 parameter pages',
   }finally{globalThis.fetch=previous;f.sqlite.close()}
 })
 
-test('Obsidian operation proof requires exact date, actual paths and both owner GitHub acknowledgements',async()=>{
-  const f=fixture(),previous=globalThis.fetch
-  const paths=[`Daily/${date}.md`,`Pipeline/${date}.md`]
-  globalThis.fetch=async()=>Response.json({status:'ok',date,files_generated:2,vault_pushed:true,progress_synced:true,details:paths})
+test('Obsidian sync retired (FG-11g): obsidian-sync has no post-verify owner evidence adapter any more',async()=>{
+  const f=fixture()
   try{
-    await (await f.manager()).run('obsidian-sync',async env=>{
-      await controllerFetch(env,'/obsidian/daily',{method:'POST',jsonBody:{date}})
-      const result=success('obsidian-sync')
-      return {...result,evidence:await capturePostVerifyOwnerEvidence(env,'obsidian-sync',date,result)}
-    })
-    const row=f.sqlite.prepare('SELECT receipt_json FROM post_verify_task_receipts_v1').get() as any
-    const result=JSON.parse(row.receipt_json).result
-    assert.deepEqual(result.evidence.acks.owners[0].owner.paths,paths)
-    assert.equal(await verifyPostVerifyOwnerEvidence(f.env,'obsidian-sync',date,result),true)
-  }finally{globalThis.fetch=previous;f.sqlite.close()}
+    // The task left the chain on 12/2; a success claimed for it cannot be captured as an owner operation.
+    await assert.rejects(capturePostVerifyOwnerEvidence(f.env,'obsidian-sync',date,success('obsidian-sync')),
+      /post_verify_owner_evidence_adapter_missing:obsidian-sync/)
+  }finally{f.sqlite.close()}
 })
 
 test('unrecordable result closes its claim as ERROR before failing instead of leaving it running',async()=>{

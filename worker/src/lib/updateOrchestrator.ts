@@ -40,14 +40,19 @@ import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogg
 import { schedulerTicketStatusForRunLog } from './schedulerExecutionTickets'
 import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCompletion } from './finlabCompletionOutbox'
 import { writeSystemLog } from './notify'
-import { sendOperatorAlertOnce } from './operatorAlert'
+import {
+  claimOperatorAlertKeys,
+  recordOperatorAlertNotSent,
+  recordOperatorAlertResult,
+  sendOperatorAlertBestEffort,
+  sendOperatorAlertOnce,
+} from './operatorAlert'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import {
   resolveEveningChainClosureDurationMs,
   resolveEveningChainRunAuthority,
 } from './eveningChainRunAuthority'
 import { inspectExpectedReturnLifecycleHealth } from './expectedReturnServingRegistry'
-import { fetchPunishedStocks } from './twseApi'
 import {
   finLabCanonicalDatasetsForLane,
   finLabContractFlagDefault,
@@ -61,6 +66,7 @@ import {
   finLabLateRetryCutoffTw,
 } from './finlabSourceContract'
 import { FINLAB_DISPATCH_ATTEMPT_MAX, finLabStartMarkerKey, resolveFinLabDispatchFence } from './finLabDispatchFence'
+import { CONTROLLER_PROXY_TIMEOUT_MS } from './officialRestrictionSources'
 import {
   INDICATOR_QUEUE_SHARD_COUNT,
   indicatorFinalizeDeferredKey,
@@ -164,6 +170,9 @@ function isFinLabCanonicalReadinessError(error: unknown): boolean {
 function currentTaipeiDate(): string {
   return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 }
+
+/** The exchanges publish ex-dividend forecasts weeks ahead; a day of upstream failure must not blank it. */
+const EX_DIVIDEND_FORECAST_TTL_SECONDS = 7 * 86400
 
 function isHistoricalReplayDate(date: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(date) && date < currentTaipeiDate()
@@ -535,6 +544,36 @@ async function tradingRestrictionsDailyReadinessCheck(
   }
 }
 
+/**
+ * One operator alert per trade date and official source (`operator-alert:<key>` marker; an
+ * undelivered alert is retried by the next refresh of that day, see operatorAlert.ts). Raised
+ * from the evening chain's two refreshes; paper entry-time refreshes run in the native bundle
+ * and only log. Never throws.
+ */
+export async function alertOfficialRestrictionFailures(env: Bindings, tradeDate: string, error: unknown): Promise<void> {
+  try {
+    const failed = (error as { failedSources?: unknown })?.failedSources
+    const sources: Array<{ source: string; error: string }> = Array.isArray(failed)
+      ? failed as Array<{ source: string; error: string }>
+      : [{ source: 'refresh', error: error instanceof Error ? error.message : String(error) }]
+    const { due, deferred } = await claimOperatorAlertKeys(env,
+      sources.map(({ source }) => ({ key: `official-restrictions:${tradeDate}:${source}` })))
+    const message = (rows: typeof sources) => `官方交易限制來源失敗 trade_date=${tradeDate}: `
+      + rows.map((row) => `${row.source} (${String(row.error).slice(0, 160)})`).join('; ')
+      + '。失敗來源沿用上次成功的 KV／D1 資料，不會當成空清單。'
+    if (deferred.length > 0) {
+      await recordOperatorAlertNotSent(env, 'official-trading-restrictions', 'not_sent:deferred',
+        message(sources.filter(({ source }) => deferred.includes(`official-restrictions:${tradeDate}:${source}`))))
+    }
+    if (due.length === 0) return
+    const dueSources = sources.filter(({ source }) => due.some(({ key }) => key === `official-restrictions:${tradeDate}:${source}`))
+    const result = await sendOperatorAlertBestEffort(env, 'official-trading-restrictions', message(dueSources))
+    await recordOperatorAlertResult(env, due, result)
+  } catch (alertError) {
+    console.warn(`[TradingRestrictions] alert failed: ${alertError instanceof Error ? alertError.name : typeof alertError}`)
+  }
+}
+
 async function ensureTradingRestrictionsDailyReadiness(
   env: Bindings,
   targetDate: string,
@@ -542,7 +581,12 @@ async function ensureTradingRestrictionsDailyReadiness(
   let readiness = await tradingRestrictionsDailyReadinessCheck(env, targetDate)
   if (readiness.ok || isHistoricalReplayDate(targetDate)) return readiness
   const { refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
-  await refreshOfficialTradingRestrictions(env, targetDate)
+  try {
+    await refreshOfficialTradingRestrictions(env, targetDate)
+  } catch (error) {
+    await alertOfficialRestrictionFailures(env, targetDate, error)
+    throw error
+  }
   readiness = await tradingRestrictionsDailyReadinessCheck(env, targetDate)
   if (!readiness.ok) {
     throw new Error(`official trading restrictions refresh did not satisfy readiness: ${readiness.summary}`)
@@ -3698,44 +3742,40 @@ export async function fetchWave2Data(
     try {
       const res = await fetch(`${env.ML_CONTROLLER_URL}/twse/ex-dividend`, {
         headers,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(CONTROLLER_PROXY_TIMEOUT_MS),
       })
-      if (res.ok) {
-        const exDivRows = await res.json() as any[]
-        if (exDivRows.length) {
-          await env.KV.put('market:ex_dividend_forecast', JSON.stringify(exDivRows), { expirationTtl: 86400 })
-          console.log(`[Wave2] Ex-dividend (via controller): ${exDivRows.length} entries`)
-        }
+      const exDivRows = res.ok ? await res.json() as unknown : null
+      if (!res.ok || !Array.isArray(exDivRows)) {
+        // The controller answers 502 when TWSE/TPEX fail; keep the last good forecast.
+        throw new Error(`controller /twse/ex-dividend HTTP ${res.status}: ${res.ok ? 'body_not_array' : (await res.text()).slice(0, 200)}`)
+      }
+      if (exDivRows.length) {
+        await env.KV.put('market:ex_dividend_forecast', JSON.stringify(exDivRows), { expirationTtl: EX_DIVIDEND_FORECAST_TTL_SECONDS })
+        console.log(`[Wave2] Ex-dividend (via controller): ${exDivRows.length} entries`)
+      } else {
+        console.warn('[Wave2] Ex-dividend forecast empty; keeping the last good forecast')
       }
     } catch (e) {
-      console.warn('[Wave2] Ex-dividend proxy failed:', e)
+      const message = `ex-dividend forecast refresh failed: ${e instanceof Error ? e.message : String(e)}`
+      console.error(`[Wave2] ${message}`)
+      await writeSystemLog(databaseForDataDomain(env, 'ops'), 'error', 'wave2-ex-dividend', message, { run_date: today })
+        .catch(() => undefined)
     }
+  }
 
+  // Official 注意／處置／暫停交易: refreshOfficialTradingRestrictions is the single
+  // writer of market:*_stocks KV lists and official.* canonical restriction rows.
+  if (!isHistoricalReplayDate(today)) {
     try {
-      const res = await fetch(`${env.ML_CONTROLLER_URL}/twse/attention-stocks`, {
-        headers,
-        signal: AbortSignal.timeout(30000),
-      })
-      if (res.ok) {
-        const attentionSymbols = await res.json() as string[]
-        if (attentionSymbols.length) {
-          await env.KV.put('market:attention_stocks', JSON.stringify(attentionSymbols), { expirationTtl: 86400 })
-          console.log(`[Wave2] Attention stocks (via controller): ${attentionSymbols.length} symbols`)
-        }
-      }
+      const { refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
+      const counts = await refreshOfficialTradingRestrictions(env, today)
+      console.log(`[Wave2] Official trading restrictions: ${JSON.stringify(counts)}`)
     } catch (e) {
-      console.warn('[Wave2] Attention stocks proxy failed:', e)
-    }
-
-    try {
-      const punishedSymbols = await fetchPunishedStocks()
-      if (punishedSymbols.length) {
-        await env.KV.put('market:punished_stocks', JSON.stringify(punishedSymbols), { expirationTtl: 86400 })
-        await env.KV.put('market:punished_stocks:checked_at', new Date().toISOString(), { expirationTtl: 86400 })
-        console.log(`[Wave2] Punished stocks (TWSE): ${punishedSymbols.length} symbols`)
-      }
-    } catch (e) {
-      console.warn('[Wave2] Punished stocks fetch failed:', e)
+      const message = `official trading restrictions refresh failed: ${e instanceof Error ? e.message : String(e)}`
+      console.error(`[Wave2] ${message}`)
+      await writeSystemLog(databaseForDataDomain(env, 'ops'), 'error', 'wave2-trading-restrictions', message, { run_date: today })
+        .catch(() => undefined)
+      await alertOfficialRestrictionFailures(env, today, e)
     }
   }
 }

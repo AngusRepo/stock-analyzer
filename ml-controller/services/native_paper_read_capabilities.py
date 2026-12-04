@@ -165,11 +165,17 @@ class NativeReadCapabilities:
                 raise ValueError('native_source_research_route_forbidden')
             if self.broker_token:
                 headers['Authorization'] = 'Bearer ' + self.broker_token
-        elif method == 'GET' and not body and url in {
-                'https://www.twse.com.tw/rwd/zh/announcement/notice?response=json',
-                'https://www.twse.com.tw/rwd/zh/announcement/punish?response=json',
+        elif (self.controller_url and method == 'GET' and not body
+                and re.fullmatch(re.escape(self.controller_url) + r'/tpex/openapi/(?:tpex_disposal_information'
+                                 r'|tpex_trading_warning_information|tpex_spendi_history)', url)):
+            # Worker officialRestrictionSources.ts reads TPEX through this allowlisted proxy.
+            if not self.controller_token:
+                raise ValueError('native_source_controller_auth_missing')
+            headers['X-Controller-Token'] = self.controller_token
+        elif method == 'GET' and not body and (url in {
                 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information',
-                'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information'}:
+                'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information',
+                'https://www.tpex.org.tw/openapi/v1/tpex_spendi_history'} or self._official_restriction_window(url)):
             headers['User-Agent'] = 'Mozilla/5.0'
         elif (method == 'GET' and not body and re.fullmatch(
                 r'https://query1\.finance\.yahoo\.com/v8/finance/chart/[A-Za-z0-9]+\.TW\?interval=1m&range=1d', url)):
@@ -191,6 +197,24 @@ class NativeReadCapabilities:
             raise ValueError('native_source_response_contains_credential')
         return {'status': response.status_code, 'body': response.text,
                 'headers': {'content-type': response.headers.get('content-type', 'application/json')}}
+
+    def _official_restriction_window(self, url):
+        """TWSE 處置／注意／暫停交易 queries, dated around this session only.
+        TWTAWU filters on the halt date, so its window reaches back to the oldest halt
+        still open (Worker caps it at TWSE_HALT_MAX_LOOKBACK_DAYS = 1096)."""
+        match = re.fullmatch(
+            r'https://www\.twse\.com\.tw/rwd/zh/(?:announcement/punish\?response=json'
+            r'|announcement/notice\?response=json&querytype=1|afterTrading/(TWTAWU)\?response=json)'
+            r'&startDate=(\d{8})&endDate=(\d{8})', url)
+        if not match:
+            return False
+        halts, raw_start, raw_end = match.groups()
+        start, end = (date(int(v[:4]), int(v[4:6]), int(v[6:])) for v in (raw_start, raw_end))
+        session = date.fromisoformat(self.session_date)
+        lookback = timedelta(days=1096 if halts else 366)
+        if not session - lookback <= start <= end <= session + timedelta(days=31):
+            raise ValueError('native_source_restriction_window_unbounded')
+        return True
 
     @staticmethod
     def _symbols(symbols):

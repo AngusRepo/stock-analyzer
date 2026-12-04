@@ -87,7 +87,7 @@ async function nativeEntry(opts: Options = {}) {
     if (url.includes('/l5-market-data'))
       return Response.json({ status: 'ok', quotes: { '2330': { ...quote, provider: 'shioaji_proxy_orderbook', ask_volumes: [1, 1, 1, 1, 1] } } })
     if (url.includes('twse.com.tw')) return Response.json({ stat: 'OK', data: [] })
-    if (url.includes('tpex.org.tw')) return Response.json([])
+    if ((url.includes('tpex.org.tw') || url.includes('/tpex/openapi/'))) return Response.json([])
     if (url.includes('/kbars/')) {
       const px = url.includes('/0050') ? 100 : 20
       const open = Date.parse(T + 'T09:00:00+08:00')

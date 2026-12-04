@@ -360,7 +360,7 @@ export async function resolveTradeDateChain(db: D1Database, tradeDate: string,
 
 /**
  * Chain X's T+1 turned out to be T (unresolved at pre-create, or the stored day closed afterwards):
- * rewrite its next-trading-day deadlines once, so overdue judgement uses the real T. ≤ 33 PK updates,
+ * rewrite its next-trading-day deadlines once, so overdue judgement uses the real T. ≤ 32 PK updates,
  * only on that rare event; afterwards the anchor matches and this never runs again for X.
  */
 export async function reanchorNextTradingDeadlines(db: D1Database, businessDate: string, nextTradingDate: string,

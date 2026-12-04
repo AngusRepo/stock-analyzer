@@ -9,7 +9,7 @@ export const DAILY_READINESS_PHASES = [
   { id: 'premarket', title: '盤前資料與定案', caption: '資料就緒後事件接續：US / News → Setup（最早 07:15）→ Pipeline 內 L4 推薦 → Pending buys',
     stages: ['us-leading', 'news-analyst', 'morning-setup', 'recommendation', 'pre-market-warmup', 'premarket-evidence-watchdog'] },
   { id: 'evidence', title: '驗證與收尾', caption: 'L4 callback → 驗證 → 回饋與 closure；收據仍歸屬原業務日',
-    stages: ['post-pipeline-chain', 'verify-v2', 'post-verify-chain', 'active8-oof-daily', 'allocator-ev-lifecycle-watchdog', 'model-ic-rolling', 'linucb-reward-ledger', 'adapt', 'daily-report', 'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure'] },
+    stages: ['post-pipeline-chain', 'verify-v2', 'post-verify-chain', 'active8-oof-daily', 'allocator-ev-lifecycle-watchdog', 'model-ic-rolling', 'linucb-reward-ledger', 'adapt', 'paper-active-postmarket', 'obsidian-sync', 'meta-learning-shadow', 'strategy-learning', 'evening-closure'] },
 ] as const
 
 export const PREMARKET_READINESS_IDS = new Set<string>(DAILY_READINESS_PHASES.find(phase => phase.id === 'premarket')!.stages)

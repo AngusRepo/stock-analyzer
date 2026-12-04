@@ -222,7 +222,7 @@ def test_fail_closed_guards_name_the_reader_and_window(monkeypatch):
 
 
 def test_more_reads_stop_with_a_reason_when_their_window_reaches_the_archive(monkeypatch):
-    from datetime import date, timedelta
+    from datetime import datetime, timedelta, timezone
     from routers import retrain_trigger
     from services import s12_trade_ev_bootstrap as s12
     monkeypatch.setattr(retention_history.OPS, 'query', lambda *a, **k: [{'hit': 1}])
@@ -231,12 +231,15 @@ def test_more_reads_stop_with_a_reason_when_their_window_reaches_the_archive(mon
     with pytest.raises(reads.ColdPredictionsRequired, match='timesfm_l175_history'):
         retrain_trigger._load_timesfm_l175_history(stock_ids=[2330], run_date='2026-11-25')
     # S12 trade-EV bootstrap: a short page whose window reaches the archive stops ...
+    # The hot floor is Taipei today - 127 days (retention_prediction_reads.never_archived), so the
+    # run_dates below count from Taipei today too; the runner's local date is a day behind 00:00-08:00 TW.
+    taipei_today = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
     with pytest.raises(reads.ColdPredictionsRequired, match='s12_trade_ev_bootstrap'):
         # run_date 30 days back: its 120-day window starts before today - 127 days.
-        s12.load_s12_replay_trade_rows(run_date=(date.today() - timedelta(days=30)).isoformat(),
+        s12.load_s12_replay_trade_rows(run_date=(taipei_today - timedelta(days=30)).isoformat(),
                                        query_fn=lambda *a, **k: [], core_query_fn=lambda *a, **k: [])
     # A run_date within the 7 buffer days stays exact and never asks the ops ledger.
-    s12.load_s12_replay_trade_rows(run_date=(date.today() - timedelta(days=7)).isoformat(),
+    s12.load_s12_replay_trade_rows(run_date=(taipei_today - timedelta(days=7)).isoformat(),
                                    query_fn=lambda *a, **k: [], core_query_fn=lambda *a, **k: [])
     # ... while a full page only checks from its oldest (hot) date.
     seen = []

@@ -131,6 +131,7 @@ const TASK_NAMES: Record<string, string> = {
   'monthly-opb-arm-prior-refresh': 'Monthly OPB Arm Prior Refresh',
   'sector-leaders': 'Sector Leaders',
   'finlab-taxonomy-refresh': 'FinLab Taxonomy Refresh',
+  'finlab-revenue-monthly': 'FinLab Monthly Revenue Release',
   'monthly-optuna': 'Monthly Optuna',
   'monthly-l4-alpha-ev-refresh': 'Monthly L4 Alpha EV Refresh',
   'monthly-allocator-ev-fusion-refresh': 'Monthly Allocator EV Fusion Refresh',

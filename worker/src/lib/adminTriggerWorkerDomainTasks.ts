@@ -1625,10 +1625,13 @@ export function buildAdminWorkerDomainTaskMap(
     'retention-hot-window-drain': async () => {
       const {
         RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS,
+        parseRetentionHotDrainQuery,
         retentionHotDrainSettings,
         runRetentionHotWindowDrain,
         summarizeRetentionHotWindowDrain,
       } = await import('./retentionHotWindowDrain')
+      // Unknown keys (a typo such as dataset=) and an empty datasets= fail closed.
+      const datasetIds = parseRetentionHotDrainQuery(Object.keys(c.req.queries?.() ?? {}), c.req.query('datasets'))
       const requestedPolicies = (c.req.query('policies') ?? '')
         .split(',')
         .map((value: string) => value.trim())
@@ -1648,6 +1651,7 @@ export function buildAdminWorkerDomainTaskMap(
         maxRounds: parseBoundedPositiveInt(c.req.query('max_rounds'), settings.maxRounds.default, settings.maxRounds.max),
         budgetMs: parseBoundedPositiveInt(c.req.query('budget_ms'), settings.budgetMs.default, settings.budgetMs.max),
         pilotOneDay: pilot === 'one_day',
+        datasetIds,
       })
       if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
       return summarizeRetentionHotWindowDrain(result)

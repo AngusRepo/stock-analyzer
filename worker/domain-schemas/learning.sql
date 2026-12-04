@@ -2886,3 +2886,22 @@ CREATE TRIGGER IF NOT EXISTS s12_calibration_work_rows_no_replace_v1 BEFORE INSE
 CREATE TRIGGER IF NOT EXISTS s12_calibration_work_lifecycle_no_replace_v1 BEFORE INSERT ON s12_calibration_work_lifecycle_v1
  WHEN EXISTS(SELECT 1 FROM s12_calibration_work_lifecycle_v1 WHERE run_id=NEW.run_id AND business_date=NEW.business_date)
  BEGIN SELECT RAISE(ABORT,'s12_calibration_frozen_lifecycle'); END;
+
+-- Learning 0079 (L-3a): decision_log released-date floor marker and old-date writer guard.
+CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_v1
+ BEFORE INSERT ON learning_retention_releases_v1
+ WHEN NEW.dataset_id='strategy_decision_log:released_floor'
+  AND (NEW.artifact_id NOT GLOB 'released-floor:strategy_decision_log:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+   OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
+     WHERE dataset_id='strategy_decision_log:released_floor' AND artifact_id>=NEW.artifact_id))
+ BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
+CREATE TRIGGER IF NOT EXISTS strategy_decision_log_released_date_insert_v1
+ BEFORE INSERT ON strategy_decision_log
+ WHEN NEW.date < (SELECT substr(MAX(artifact_id),38) FROM learning_retention_releases_v1
+   WHERE dataset_id='strategy_decision_log:released_floor')
+ BEGIN SELECT RAISE(ABORT,'retention_decision_log_released_date'); END;
+CREATE TRIGGER IF NOT EXISTS strategy_decision_log_released_date_update_v1
+ BEFORE UPDATE OF date ON strategy_decision_log
+ WHEN NEW.date < (SELECT substr(MAX(artifact_id),38) FROM learning_retention_releases_v1
+   WHERE dataset_id='strategy_decision_log:released_floor')
+ BEGIN SELECT RAISE(ABORT,'retention_decision_log_released_date'); END;

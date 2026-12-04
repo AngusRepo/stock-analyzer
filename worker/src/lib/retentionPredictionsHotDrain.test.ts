@@ -233,14 +233,18 @@ test('after the backlog a confirmed pass writes one compact heartbeat a day, the
   assert.equal(blocked.n, 10)
 })
 
-test('the predictions drain job is the only confirmed hot-window job; the all-policy preflight stays read-only', () => {
+test('the predictions drain job is pinned to predictions; the all-policy preflight stays read-only', () => {
   const scheduler = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
   const drains = scheduler.jobs.filter((job: { task: string }) => job.task === 'retention-hot-window-drain')
-  assert.deepEqual(drains.map((job: { id: string }) => job.id), ['retention-hot-window-drain', 'retention-hot-window-drain-predictions'])
+  assert.deepEqual(drains.map((job: { id: string }) => job.id), ['retention-hot-window-drain', 'retention-hot-window-drain-predictions',
+    'retention-hot-window-drain-decision-log', 'retention-hot-window-drain-decision-log-backlog'])
+  assert.equal(new URLSearchParams(drains[0].query).get('confirm_drain'), null)
   const job = drains[1]
   const query = new URLSearchParams(job.query)
   assert.equal(query.get('confirm_drain'), RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)
   assert.equal(query.get('policies'), 'learning_lineage_v1')
+  // L-3a: pinned to predictions, so a decision_log gate set to active cannot make this job delete it.
+  assert.equal(query.get('datasets'), 'predictions')
   assert.equal(query.get('pilot'), null)
   // Enabled 2026-12-01 after learning 0073, ops 0029 and the pilot (6 passes, 15,000 rows, 28.21 MB >= 20 MB).
   assert.equal(job.desiredState ?? scheduler.governance.defaults.desiredState, 'ENABLED')
@@ -277,4 +281,55 @@ test('the predictions drain job is the only confirmed hot-window job; the all-po
       assert.ok(start < at('15:45') || start >= at('18:05'), `${id} at ${start} now falls inside the predictions drain window`)
     }
   }
+})
+
+test('L-3a decision_log drain jobs: paused, pinned to strategy_decision_log, clear of the predictions passes and the no-touch windows', () => {
+  const scheduler = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
+  const wrangler = readFileSync('wrangler.toml', 'utf8')
+  const roundsCap = Number(/^RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX = "(\d+)"$/m.exec(wrangler)?.[1])
+  assert.equal(roundsCap, 40)
+  const byId = (id: string) => scheduler.jobs.find((job: { id: string }) => job.id === id)
+  const at = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3))
+  const expand = (field: string) => field.split(',').flatMap((part) => {
+    const [range, step] = part.split('/')
+    const [lo, hi] = range === '*' ? [0, 59] : range.split('-').map(Number)
+    const values = hi === undefined ? [lo] : Array.from({ length: hi - lo + 1 }, (_, i) => lo + i)
+    return step ? values.filter((v) => (v - lo) % Number(step) === 0) : values
+  })
+  const twMinutes = (cron: string) => {
+    const [minutes, hours] = cron.split(' ')
+    return expand(hours).flatMap((h) => expand(minutes).map((m) => (((h + 8) % 24) * 60 + m)))
+  }
+  const forbidden = [['01:00', '07:00'], ['14:15', '15:40'], ['21:40', '23:30']].map(([a, b]) => [at(a), at(b)])
+  const predictions = twMinutes(byId('retention-hot-window-drain-predictions').schedule)
+  for (const id of ['retention-hot-window-drain-decision-log', 'retention-hot-window-drain-decision-log-backlog']) {
+    const job = byId(id)
+    const query = new URLSearchParams(job.query)
+    assert.equal(job.desiredState, 'PAUSED', id)
+    assert.equal(job.task, 'retention-hot-window-drain')
+    assert.equal(query.get('policies'), 'learning_lineage_v1')
+    assert.equal(query.get('datasets'), 'strategy_decision_log')
+    assert.equal(query.get('confirm_drain'), RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)
+    assert.equal(query.get('pilot'), null)
+    assert.equal(query.get('limit_per_dataset'), '250')
+    assert.ok(Number(query.get('max_rounds')) <= roundsCap && Number(query.get('budget_ms')) <= 120_000)
+    assert.equal(job.attemptDeadline, '300s')
+    const deadline = 5
+    for (const start of twMinutes(job.schedule)) {
+      for (const [a, b] of forbidden) assert.ok(start + deadline <= a || start >= b, `${id} pass at ${start} overlaps a LEARNING_DB no-touch window`)
+      for (const other of predictions) assert.ok(start + deadline <= other || start >= other + deadline, `${id} pass at ${start} overlaps a predictions pass`)
+    }
+  }
+  // Nightly: inside the 15:45-18:05 learning quiet window; 8 passes x 40 rounds x 250 rows >> ~22k rows a trading night.
+  const nightly = twMinutes(byId('retention-hot-window-drain-decision-log').schedule)
+  assert.equal(nightly.length, 8)
+  assert.ok(nightly.every((start) => start >= at('15:45') && start + 5 <= at('18:05')))
+  assert.ok(nightly.length * roundsCap * 250 > 3 * 22_204)
+  // Backlog: date-pinned weekend windows (2026-12-13 Sun, 12-19 Sat, 12-20 Sun), TW 08:00-13:55.
+  const backlog = byId('retention-hot-window-drain-decision-log-backlog').schedule.split(' ')
+  assert.deepEqual(backlog.slice(2), ['13,19,20', '12', '*'])
+  for (const day of [13, 19, 20]) assert.ok([0, 6].includes(new Date(Date.UTC(2026, 11, day)).getUTCDay()), `2026-12-${day} must be a weekend`)
+  const backlogPasses = twMinutes(backlog.join(' '))
+  assert.equal(backlogPasses.length, 72)
+  assert.ok(backlogPasses.every((start) => start >= at('08:00') && start + 5 <= at('14:00')))
 })

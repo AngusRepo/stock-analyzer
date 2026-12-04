@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
+import { parseRetentionHotDrainQuery, RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
 import { adminReadRoutes } from '../routes/adminReadRoutes'
 import { DATASET_SNAPSHOT_COLD_READ_ERROR } from './retentionDatasetSnapshotCold'
 import { archivedLearningRows, findArchivedLearningRow } from './retentionLearningColdReader'
@@ -14,6 +14,7 @@ import { retentionR2PolicyConfig } from './retentionArchiveOnly'
 import { releaseArchivedRows } from './retentionSourceRelease'
 import { archivedS12ReplayChunks } from './retentionS12ReplayReader'
 import { buildBoundedRetentionSelect } from './retentionExactRows'
+import { DECISION_LOG_FLOOR_MARKER_PREFIX, loadReleasedDateFloor, raiseReleasedDateFloorStatement } from './learningReleasedDateFloor'
 import { sha256Text } from './datasetSnapshots'
 import { S12_REPLAY_ENGINE_SIGNATURE as ENGINE } from './s12ReplayContract'
 import type { Bindings } from '../types'
@@ -114,12 +115,17 @@ test('learning_lineage_v1 gates: migration 0025 is draft-only and every gated da
     const gates = new Map((rows as any[]).map(r => [r.dataset_id, r]))
     const blocked = config.sources.map(s => resolveLearningDrainSource(s, gates)).filter(r => r.blockedReason)
     assert.equal(blocked.length, 10)
-    // Active gate with the wrong window, or the M2 code block, never enables a drain.
+    // Active gate with the wrong window, or the M2 code block (label_matrix), never enables a drain.
     const active = (dataset: string, days: number) => new Map([[dataset, { dataset_id: dataset, hot_retention_days: days, action: 'archive_delete', status: 'active' }]])
     const source = (dataset: string) => config.sources.find(s => s.datasetId === dataset)!
     assert.match(String(resolveLearningDrainSource(source('dataset_snapshots'), active('dataset_snapshots', 45)).blockedReason), /gate_hot_window_mismatch/)
-    assert.equal(resolveLearningDrainSource(source('strategy_decision_log'), active('strategy_decision_log', 45)).blockedReason,
-      'm2_write_contract_and_long_lookback_readers_required')
+    // L-3a (Wei 2026-12-03): decision_log drains under an active 45-day gate, two-stage, with the released floor.
+    assert.match(String(resolveLearningDrainSource(source('strategy_decision_log'), active('strategy_decision_log', 120)).blockedReason), /gate_hot_window_mismatch_120_vs_45/)
+    const decisionLog = resolveLearningDrainSource(source('strategy_decision_log'), active('strategy_decision_log', 45))
+    assert.equal(decisionLog.blockedReason, null)
+    assert.equal(decisionLog.hotRetentionDays, 45)
+    assert.deepEqual(decisionLog.source.candidateDayOrder, ['symbol', 'strategy_id', 'strategy_version'])
+    assert.equal(decisionLog.source.releasedDateFloor, true)
     assert.equal(resolveLearningDrainSource(source('strategy_label_matrix_v4'), active('strategy_label_matrix_v4', 45)).blockedReason,
       'm2_write_contract_and_long_lookback_readers_required')
     assert.equal(resolveLearningDrainSource(source('s12_replay_trade_outcomes'), active('s12_replay_trade_outcomes', 120)).blockedReason,
@@ -312,7 +318,8 @@ function label(n: number, date: string) {
 // strategy_decision_log / strategy_label_matrix_v4: the gate can be set to 45 days, but the drain stays
 // code-blocked until the M2 write contract (and the long-lookback readers) are handled. The cold
 // reader and exact release are proven now by releasing a chunk through the same primitives.
-for (const [table, dateColumn, row] of [['strategy_decision_log', 'date', decision], ['strategy_label_matrix_v4', 'signal_date', label]] as const) {
+// strategy_decision_log left this block on 2026-12-03 (L-3a, see the decision_log tests below).
+for (const [table, dateColumn, row] of [['strategy_label_matrix_v4', 'signal_date', label]] as const) {
   test(`${table}: 45-day gate stays blocked in the drain; release + cold read keep exact parity`, async () => {
     const f = fixture([table])
     try {
@@ -524,8 +531,11 @@ test('gates: a dataset with an M3 spec stays gated even if its archive source ga
   const active = (dataset: string, days: number) => new Map([[dataset, { dataset_id: dataset, hot_retention_days: days, action: 'archive_delete', status: 'active' }]])
   const deletable = (dataset: string) => ({ ...source(dataset), deleteTable: dataset, deleteKeyColumn: 'rowid' })
   assert.equal(resolveLearningDrainSource(deletable('strategy_decision_log'), new Map()).blockedReason, 'gate_missing')
-  assert.equal(resolveLearningDrainSource(deletable('strategy_decision_log'), active('strategy_decision_log', 45)).blockedReason,
+  assert.equal(resolveLearningDrainSource(deletable('strategy_decision_log'), active('strategy_decision_log', 45)).blockedReason, null)
+  assert.equal(resolveLearningDrainSource(deletable('strategy_label_matrix_v4'), active('strategy_label_matrix_v4', 45)).blockedReason,
     'm2_write_contract_and_long_lookback_readers_required')
+  assert.equal(resolveLearningDrainSource({ ...source('strategy_decision_log'), eligibilitySql: "date<>'x'" },
+    active('strategy_decision_log', 45)).blockedReason, 'archive_source_shape_changed')
   assert.equal(resolveLearningDrainSource(deletable('s12_replay_trade_outcomes'), active('s12_replay_trade_outcomes', 120)).blockedReason,
     's12_python_readers_cold_merge_required')
   // The live-source exclusion is never bypassed: a source-level eligibility is a shape change, not a merge.
@@ -570,4 +580,178 @@ test('cold reader: an exported-but-unreleased chunk is ignored only when a relea
     await orphan('zz-lost', [{ ...released[0], snapshot_id: 'strategy_learning_run_report:2026-06-01:lost', __cursor_key: 99 }])
     await assert.rejects(read(), /release_receipt_incomplete/)
   } finally { f.sql.close() }
+})
+
+// ---- L-3a (Wei 2026-12-03): strategy_decision_log 45-day hot window ----------------------------
+const DECISION_FLOOR_MIGRATION = readFileSync('domain-migrations/learning/0079_decision_log_released_date_floor.sql', 'utf8')
+const decisionRow = (symbol: string, date: string, strategy = 's1') => ({ ...decision(Number(symbol) - 2300, date), symbol,
+  strategy_id: strategy, decision_id: `d-${date}-${symbol}-${strategy}` })
+// decision_log drains only when named in datasets= (default here); null = an unfiltered call.
+const decisionDrain = (f: ReturnType<typeof fixture>, options: { limit?: number; datasetIds?: string[] | null; businessDate?: string } = {}) =>
+  runRetentionHotWindowDrain(f.env, { policyIds: ['learning_lineage_v1'], businessDate: options.businessDate ?? BUSINESS_DATE, maxRounds: 20,
+    limitPerDataset: options.limit ?? 250, confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    datasetIds: options.datasetIds === undefined ? ['strategy_decision_log'] : options.datasetIds ?? undefined })
+
+test('strategy_decision_log (L-3a): 45-day gate drains two-stage chunks, raises the floor, keeps parity; 0079 blocks old-date writes', async () => {
+  const f = fixture(['strategy_decision_log'])
+  try {
+    f.sql.exec(DECISION_FLOOR_MIGRATION)
+    // rowid order deliberately differs from the (date, symbol, strategy) order the page walks.
+    for (const [symbol, date, strategy] of [['2309', '2026-09-01', 's1'], ['2301', '2026-09-01', 's2'], ['2301', '2026-09-01', 's1'],
+      ['2305', '2026-09-10', 's1'], ['2302', '2026-09-10', 's1'], ['2310', '2026-10-30', 's1'], ['2303', '2026-09-20', 's1']] as const)
+      insert(f.sql, 'strategy_decision_log', decisionRow(symbol, date, strategy))
+    const before = f.hotRead('strategy_decision_log', 'date')
+    f.gate('strategy_decision_log', 45)
+    // Two rows a chunk: three days below the 2026-09-21 cutoff take three or more chunks.
+    const result = await decisionDrain(f, { limit: 2 })
+    assert.equal(result.status, 'success', JSON.stringify(result.policies[0].datasets))
+    assert.equal(result.deleted_rows, 6)
+    assert.equal(result.policies[0].dataset_cutoffs.strategy_decision_log, '2026-09-21')
+    const { after } = await assertParity(f, 'strategy_decision_log', 'date', before, 6)
+    assert.deepEqual(after.map(r => r.date), ['2026-10-30'])
+    // A chunk never mixes days and never sorts a whole day: every receipt holds <= 2 rows of one date.
+    const releases = f.sql.prepare(`SELECT row_count FROM learning_retention_releases_v1 WHERE dataset_id='strategy_decision_log'`).all() as any[]
+    assert.ok(releases.length >= 4 && releases.every(r => r.row_count <= 2), JSON.stringify(releases))
+    // Released floor = the drain cutoff: ONE immutable marker receipt, written in the first delete transaction.
+    const markers = () => (f.sql.prepare(`SELECT artifact_id, row_count FROM learning_retention_releases_v1
+      WHERE dataset_id='strategy_decision_log:released_floor' ORDER BY artifact_id`).all() as any[]).map(r => ({ ...r }))
+    assert.deepEqual(markers().map(r => r.artifact_id), ['released-floor:strategy_decision_log:2026-09-21'])
+    assert.ok(markers()[0].row_count >= 1 && markers()[0].row_count <= 2)
+    assert.equal(await loadReleasedDateFloor(f.db), '2026-09-21')
+    // Exactly the receipts of the deleted rows remain under the dataset id itself (reconciliation reads those).
+    assert.equal((f.sql.prepare(`SELECT SUM(row_count) n FROM learning_retention_releases_v1 WHERE dataset_id='strategy_decision_log'`).get() as any).n, 6)
+    // 0079: a released key cannot come back (plain insert, upsert, or a date rewrite); hot dates still write.
+    assert.throws(() => insert(f.sql, 'strategy_decision_log', decisionRow('2309', '2026-09-01')), /retention_decision_log_released_date/)
+    assert.throws(() => f.sql.prepare(`INSERT INTO strategy_decision_log(decision_id,date,symbol,strategy_id,strategy_version,strategy_status,
+      alpha_bucket,reason_code) VALUES('u','2026-09-20','2303','s1','v1','active','core','ok')
+      ON CONFLICT(date, symbol, strategy_id, strategy_version) DO UPDATE SET reason_code=excluded.reason_code`).run(), /retention_decision_log_released_date/)
+    assert.throws(() => f.sql.exec(`UPDATE strategy_decision_log SET date='2026-09-01'`), /retention_decision_log_released_date/)
+    f.sql.exec(`UPDATE strategy_decision_log SET reason_code='ref-v2' WHERE date='2026-10-30'`)
+    insert(f.sql, 'strategy_decision_log', decisionRow('2311', '2026-09-21'))
+    // The floor only rises: a lower or malformed marker aborts, markers are immutable (0050), and the
+    // raise statement is a no-op at or below the current floor.
+    const marker = (id: string) => f.sql.prepare(`INSERT INTO learning_retention_releases_v1(artifact_id,checksum,dataset_id,row_count)
+      VALUES(?,?,'strategy_decision_log:released_floor',1)`).run(id, 'c')
+    assert.throws(() => marker('released-floor:strategy_decision_log:2026-09-01'), /retention_date_floor_monotonic/)
+    assert.throws(() => marker('released-floor:strategy_decision_log:2026-9-30'), /retention_date_floor_monotonic/)
+    assert.throws(() => f.sql.exec(`DELETE FROM learning_retention_releases_v1 WHERE dataset_id='strategy_decision_log:released_floor'`), /retention_release_immutable/)
+    await f.db.batch([raiseReleasedDateFloorStatement(f.db, '2026-09-10', { checksum: 'c', rowCount: 1 })])
+    assert.equal(markers().length, 1)
+    await f.db.batch([raiseReleasedDateFloorStatement(f.db, '2026-09-22', { checksum: 'c', rowCount: 1 })])
+    assert.equal(await loadReleasedDateFloor(f.db), '2026-09-22')
+    assert.throws(() => insert(f.sql, 'strategy_decision_log', decisionRow('2311', '2026-09-21', 's2')), /retention_decision_log_released_date/)
+    // The trigger reads the date at the marker prefix length + 1 (substr(...,38)).
+    assert.equal(DECISION_LOG_FLOOR_MARKER_PREFIX.length + 1, 38)
+  } finally { f.sql.close() }
+})
+
+test('drain datasets filter: a job pinned to one dataset never touches the others of its policy', async () => {
+  const f = fixture(['strategy_decision_log'])
+  try {
+    f.sql.exec(DECISION_FLOOR_MIGRATION)
+    insert(f.sql, 'strategy_decision_log', decisionRow('2301', '2026-09-01'))
+    insert(f.sql, 'predictions', { id: 7, stock_id: 2330, model_name: 'ensemble', prediction_date: '2026-06-01',
+      generated_at: '2026-06-01 10:00:00', created_at: '2026-06-01 10:00:00' })
+    f.gate('strategy_decision_log', 45)
+    const predictionsOnly = await decisionDrain(f, { datasetIds: ['predictions'] })
+    assert.equal(predictionsOnly.status, 'success')
+    assert.deepEqual(predictionsOnly.policies[0].datasets.map(d => d.dataset_id), ['predictions'])
+    assert.deepEqual(predictionsOnly.dataset_filter, ['predictions'])
+    assert.equal(f.sql.prepare('SELECT COUNT(*) n FROM predictions').get()?.n, 0)
+    assert.equal(f.hotRead('strategy_decision_log', 'date').length, 1, 'gate active, but the predictions job must not delete decision_log')
+    assert.equal(f.sql.prepare(`SELECT COUNT(*) n FROM data_retention_cursors WHERE dataset_id='hot-drain:strategy_decision_log'`).get()?.n, 0)
+    const decisionsOnly = await decisionDrain(f, { datasetIds: ['strategy_decision_log'] })
+    assert.equal(decisionsOnly.deleted_rows, 1)
+    assert.deepEqual(decisionsOnly.policies[0].datasets.map(d => d.dataset_id), ['strategy_decision_log'])
+    await assert.rejects(decisionDrain(f, { datasetIds: ['strategy_decison_log'] }), /retention_hot_drain_dataset_not_in_policies:strategy_decison_log/)
+  } finally { f.sql.close() }
+})
+
+test('drain (L-3a): decision_log drains only when named in datasets=, never from a future business date', async () => {
+  const f = fixture(['strategy_decision_log'])
+  try {
+    f.sql.exec(DECISION_FLOOR_MIGRATION)
+    insert(f.sql, 'strategy_decision_log', decisionRow('2301', '2026-09-01'))
+    insert(f.sql, 'predictions', { id: 7, stock_id: 2330, model_name: 'ensemble', prediction_date: '2026-06-01',
+      generated_at: '2026-06-01 10:00:00', created_at: '2026-06-01 10:00:00' })
+    f.gate('strategy_decision_log', 45)
+    // Gate active, but an unfiltered call (the live predictions job before its query is synced, or the
+    // nightly all-policy preflight) reports decision_log blocked and leaves it alone.
+    const unfiltered = await decisionDrain(f, { datasetIds: null })
+    assert.equal(unfiltered.status, 'success')
+    const item = unfiltered.policies[0].datasets.find(d => d.dataset_id === 'strategy_decision_log')!
+    assert.equal(item.status, 'blocked')
+    assert.match(String(item.error), /cold_reader_not_verified:strategy_decision_log:dataset_requires_explicit_filter/)
+    assert.equal(f.sql.prepare('SELECT COUNT(*) n FROM predictions').get()?.n, 0, 'the other sources drain as before')
+    assert.equal(f.hotRead('strategy_decision_log', 'date').length, 1)
+    assert.equal(await loadReleasedDateFloor(f.db), null)
+    // A future business date would make its cutoff a permanent floor above today: rejected before any read.
+    await assert.rejects(decisionDrain(f, { businessDate: '2099-06-30' }), /retention_hot_drain_future_business_date:2099-06-30:/)
+    assert.equal(f.hotRead('strategy_decision_log', 'date').length, 1)
+    assert.equal(await loadReleasedDateFloor(f.db), null)
+    assert.equal((await decisionDrain(f)).deleted_rows, 1)
+    assert.equal(await loadReleasedDateFloor(f.db), '2026-09-21')
+  } finally { f.sql.close() }
+})
+
+test('retention-hot-window-drain query: unknown keys and an empty datasets= fail closed', () => {
+  const keys = ['sync', 'policies', 'limit_per_dataset', 'max_rounds', 'budget_ms', 'confirm_drain']
+  assert.deepEqual(parseRetentionHotDrainQuery(keys, undefined), [])
+  assert.deepEqual(parseRetentionHotDrainQuery([...keys, 'datasets'], ' strategy_decision_log , '), ['strategy_decision_log'])
+  assert.throws(() => parseRetentionHotDrainQuery([...keys, 'dataset'], undefined), /retention_hot_drain_unknown_query:dataset$/)
+  assert.throws(() => parseRetentionHotDrainQuery([...keys, 'datasets'], ''), /retention_hot_drain_datasets_empty/)
+  assert.throws(() => parseRetentionHotDrainQuery([...keys, 'datasets'], ' , '), /retention_hot_drain_datasets_empty/)
+  // Every key of every scheduled hot-drain job query is accepted.
+  const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
+  const queries = manifest.jobs.filter((job: any) => job.task === 'retention-hot-window-drain').map((job: any) => String(job.query ?? ''))
+  assert.ok(queries.length >= 4)
+  for (const query of queries) {
+    const params = new URLSearchParams(query)
+    assert.doesNotThrow(() => parseRetentionHotDrainQuery([...params.keys()], params.get('datasets')), query)
+  }
+})
+
+test('D1 read cost (L-3a): decision_log drain statements are index SEARCHes; the page reads one day in UNIQUE-index order', async () => {
+  const f = fixture(['strategy_decision_log'])
+  const schemas = [migratedSchema('learning'), migratedSchema('ops')]
+  try {
+    f.sql.exec(DECISION_FLOOR_MIGRATION)
+    for (let n = 1; n <= 5; n++) insert(f.sql, 'strategy_decision_log', decisionRow(String(2300 + n), n < 4 ? '2026-09-01' : '2026-09-02'))
+    f.gate('strategy_decision_log', 45)
+    assert.equal((await decisionDrain(f, { limit: 2 })).deleted_rows, 5)
+    const bounded = /^SCAN (json_each|j\b|expected|matched|candidates|budgeted|day|archive_rows|\(subquery|pragma_table_info|sqlite_master|CONSTANT ROW)/
+    let candidatePlans = 0, probePlans = 0
+    for (const query of f.queries) {
+      let plan: Record<string, unknown>[] | null = null
+      for (const schema of schemas) {
+        try { plan = schema.prepare(`EXPLAIN QUERY PLAN ${query}`).all() as Record<string, unknown>[]; break } catch { /* other domain */ }
+      }
+      assert.ok(plan, `no migrated domain schema prepares: ${query.slice(0, 160)}`)
+      const details = plan.map(row => String(row.detail))
+      assert.deepEqual(details.filter(d => /^SCAN /.test(d) && !bounded.test(d)), [], query.replace(/\s+/g, ' ').slice(0, 300))
+      if (/WITH day AS MATERIALIZED[\s\S]*FROM "strategy_decision_log"/.test(query)) {
+        const child = (name: string) => {
+          const parent = plan!.find(row => String(row.detail) === `MATERIALIZE ${name}`)!
+          return plan!.filter(row => row.parent === parent.id).map(row => String(row.detail))
+        }
+        // Stage 1: one seek for the oldest day. Stage 2: that day's rows in UNIQUE(date, symbol,
+        // strategy_id, strategy_version) order: no temp B-tree, so LIMIT stops the walk.
+        assert.ok(child('day').every(d => /^SEARCH "?strategy_decision_log"? USING (COVERING )?INDEX \S+ \(date<\?\)$/.test(d)), JSON.stringify(child('day')))
+        assert.deepEqual(child('candidates').filter(d => !/^SCALAR SUBQUERY|^SCAN day/.test(d)),
+          ['SEARCH strategy_decision_log USING INDEX sqlite_autoindex_strategy_decision_log_2 (date=?)'])
+        assert.ok(!child('candidates').some(d => /TEMP B-TREE/.test(d)), JSON.stringify(child('candidates')))
+        candidatePlans += 1
+      }
+      if (/NOT IN \(SELECT value FROM json_each\(\?\)\) LIMIT 1$/.test(query.trim())) {
+        assert.ok(details.some(d => /^SEARCH strategy_decision_log USING (COVERING )?INDEX \S+ \(date<\?\)$/.test(d)), JSON.stringify(details))
+        probePlans += 1
+      }
+    }
+    // f.queries holds distinct statement texts: one two-stage page and one page probe.
+    assert.equal(candidatePlans, 1)
+    assert.equal(probePlans, 1)
+  } finally {
+    f.sql.close()
+    for (const schema of schemas) schema.close()
+  }
 })

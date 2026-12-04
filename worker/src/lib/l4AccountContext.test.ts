@@ -15,7 +15,9 @@ test('real account capture uses canonical cash, settlement, risk caps and reject
     assert.equal(first.result.available_cash,1000000)
     assert.equal(first.result.account_anchor.cash,1000000)
     assert.equal(first.result.observed_at,'2026-09-14T00:00:00.000Z')
+    // No commissionDiscountFactor in KV: decisions use the full commission (tradingConfigDecisionFees.test.ts).
     assert.equal(first.result.fees.buy_cost,f.cfg.fees.commission)
+    assert.equal(first.result.fees.sell_cost,f.cfg.fees.commission+f.cfg.fees.tax)
     f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','fixture','TWSE')")
     f.sqls.market.exec("INSERT INTO stock_prices(stock_id,date,close) VALUES(1,'2026-09-11',110)")
     f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price) VALUES(1,'2330','fixture',100,100,'2026-09-10',100)")

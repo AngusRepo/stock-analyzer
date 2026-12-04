@@ -116,10 +116,31 @@ COVERAGE_POLICY = "r33-roster-missing-model-z0-v1"
 EHAT_SEMANTIC = "five_session_relative_pool_decimal"
 
 
+COST_OWNER = "trading:config.fees(decision buy_cost+sell_cost; commission x commissionDiscountFactor)"
+
+
+def commission_discount_factor(fees: dict) -> float:
+    """The decision commission factor trading:config.fees.commissionDiscountFactor (Wei 12/2: 0.25, the
+    2.5 discount the broker leaves after the month-end rebate, written by the prepare-fees policy step).
+    Absent or None (as in the Worker merge) is no discount: decisions keep the charged commission.
+    Fills are always charged the full commission; only decisions use the factor. Invalid fails closed."""
+    factor = fees.get("commissionDiscountFactor")
+    if factor is None:
+        return 1.0
+    if not (isinstance(factor, (int, float)) and not isinstance(factor, bool) and math.isfinite(factor)
+            and 0 < factor <= 1):
+        raise ValueError("r33_commission_discount_factor_invalid")
+    return float(factor)
+
+
 def round_trip_cost(fees: dict) -> float:
-    """Entry plus exit cost from the trading:config.fees owner (buy_cost + sell_cost)."""
+    """Decision entry plus exit cost from the trading:config.fees owner: buy = commission x factor,
+    sell = buy + tax, the round trip buy + sell. The Worker's L4 account fees (tradingConfig
+    decisionFees) use the same operations, so the allocator's entry cost, R33 serving's E-hat
+    threshold and the E* gate's recorded cost are equal floats."""
     commission, tax = float(fees["commission"]), float(fees["tax"])
-    cost = commission + (commission + tax)
+    buy = commission * commission_discount_factor(fees)
+    cost = buy + (buy + tax)
     if not (math.isfinite(cost) and cost > 0):
         raise ValueError("r33_round_trip_cost_invalid")
     return cost
@@ -189,7 +210,7 @@ def serving_view(prediction: dict, ensemble: dict, *, cost: float) -> dict:
         "signal_blockers": [], "qualifications": None, "signal_source": "r33_roster_isotonic",
         "signal_policy": {"schema_version": SIGNAL_POLICY, "buy_rule": "ehat_gt_round_trip_cost",
                           "sell_rule": "ehat_le_zero", "round_trip_cost": cost,
-                          "cost_owner": "trading:config.fees(buy_cost+sell_cost)", "top_k": None},
+                          "cost_owner": COST_OWNER, "top_k": None},
         "confidence": 0.0, "confidence_semantic": "not_estimated_r33",
         "probability_positive_net_return": None,
         "ehat_range_position": None if position is None else round(min(1.0, max(0.0, position)), 6),

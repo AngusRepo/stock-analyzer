@@ -18,6 +18,18 @@
           "optuna": false,
           "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Scale owner: with lossGuard set, the P5 scale is owned by lossGuard.scale; circuit.positionScales.lossStreak only serves the legacy branch (no lossGuard) and the p5Recovery preview, and is removed at the next re-pin."
         },
+        "fees.commissionDiscountFactor": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(0, 1]",
+          "optional": true,
+          "absent_means": 1,
+          "value": 0.25,
+          "written_by": "tools/activate_l4_policy.py prepare-fees --fees-set commissionDiscountFactor=0.25 (policy chain l4-policy-fees-change-v1, add-only; rollback removes the field)",
+          "value_guard": "ml-controller/services/strategy_ab.py:FEE_TERMS.discount_factor (the fees link refuses any other value on prepare, grant validation and activation)",
+          "optuna": false,
+          "note": "Decision commission factor: the share of fees.commission the broker keeps after the month-end rebate (2.5 discount = 0.25; Wei 12/2 option 2). L4 decides on the economic cost: account fees buy_cost = commission x factor, sell_cost = buy_cost + tax (worker tradingConfig.decisionFees -> l4AccountContext), and the same round trip (r33_ensemble.round_trip_cost, 2 x 0.1425% x 0.25 + 0.3% = 0.37125%) is R33 serving's E-hat BUY threshold and the cost the E* gate is measured at and compared with. No code default: absent is the full commission (0.585%), so the merged config (Paper grant identity) only changes through the fees link, which the release binds as a policy activation. Fills and the Paper ledger still charge the full commission at execution (calcCommission, minimum 20 / odd lot 1); the monthly rebate credit is a separate change (FEE-REBATE). The monthly OOF gate (gate_round_trip_cost), the monthly calibration cost (#390) and the A/B fee terms read FEE_TERMS, hence the value guard. The E* gate records the round trip it was measured at; serving at another round trip treats the gate as round_trip_cost_changed and skips every extreme-vol name until r33_crossfit_serving --out rebuilds the table after the fees link. Not in any Optuna search space. Changed by the fees link only."
+        },
         "l4Distribution.opb.market_proxy": {
           "owner": "trading:config",
           "type": "string",

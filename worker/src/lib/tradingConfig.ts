@@ -144,6 +144,11 @@ export interface TradingConfig {
     tax: number            // 賣出交易稅率（預設 0.003 = 0.3%）
     dayTradeTax: number    // 當沖賣出交易稅率（預設 0.0015 = 0.15%，減半至 2027 底）
     minCommission: number  // 最低手續費 NT$（預設 20）
+    // 決策用的手續費折數（月退佣後實付比例，2.5 折 = 0.25），只進 L4 決策成本（decisionFees），
+    // 成交扣款（calcCommission）仍收全額 commission。KV 是唯一 owner，由 policy chain 的 prepare-fees
+    // step 寫入（Wei 12/2 選項 2）。不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity
+    // 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f／6ed5029c）；沒設＝沒有折扣（決策成本＝全額）。
+    commissionDiscountFactor?: number
   }
   circuit: {
     /** New policy requires explicit locally validated windows; no guessed defaults. */
@@ -888,6 +893,22 @@ const KV_KEY = 'trading:config'
 const CACHE_TTL_MS = 300_000  // 5 min in-memory cache
 
 let configCache = new WeakMap<KVNamespace, { value: TradingConfig; at: number }>()
+
+/** L4 decision costs (economic, after the month-end rebate): buy = commission x factor, sell = that + tax, with
+ * factor = trading:config.fees.commissionDiscountFactor (Wei 12/2: 0.25, written by the prepare-fees policy step).
+ * Absent (or null) means no discount: decisions keep the charged commission, as before the step is activated.
+ * Fills and the Paper ledger always charge the full commission (paperTradeMath). The round trip
+ * buy_cost + sell_cost equals ml-controller r33_ensemble.round_trip_cost(fees) exactly (same operations). */
+export function decisionFees(fees: TradingConfig['fees']): { buy_cost: number; sell_cost: number } {
+  const factor = fees.commissionDiscountFactor ?? 1
+  if (!commissionDiscountFactorValid(factor)) throw new Error('fees_commission_discount_factor_invalid')
+  const buy = fees.commission * factor
+  return { buy_cost: buy, sell_cost: buy + fees.tax }
+}
+
+function commissionDiscountFactorValid(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1
+}
 
 /** Readers' fallbacks for the optional overlay fields (same values as ml-controller DEFAULT_ALPHA_POLICY). */
 export const LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT = 1.0
@@ -1705,6 +1726,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   errors.push(...validateRegimePolicy(config.regimePolicy))
   const isFiniteNumber = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value)
+  if (config.fees.commissionDiscountFactor != null && !commissionDiscountFactorValid(config.fees.commissionDiscountFactor))
+    errors.push('fees.commissionDiscountFactor must be above 0 and at most 1')
   if(config.circuit.lossGuard) {
     try {evaluateBoundedLosses([],[],[],config.circuit.lossGuard)} catch {errors.push('circuit.lossGuard requires valid explicit session windows and loss categories')}
   }

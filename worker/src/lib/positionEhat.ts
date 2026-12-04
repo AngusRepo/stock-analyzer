@@ -3,6 +3,7 @@
  * swingDecayEvidence decides value vs skip reason, so a missing Ê always carries a reason code. */
 import { SWING_DECAY_EXIT_POLICY, swingDecayEvidence, swingDecayExitOpenMs, swingExitRules, type SwingPositionState } from './paperSwingPolicy'
 import { isTwIntradayTradingMinute } from './twMarketSession'
+import { decisionFees, type TradingConfig } from './tradingConfig'
 
 export type EhatReading =
   | { status: 'ok'; value: number; signal_date: string; plan_id: string }
@@ -40,7 +41,7 @@ export type DecayState = {
   next_check_exit_not_before_ms: number | null
 }
 
-export type CostHurdle = { round_trip_cost: number; owner: string; commission: number; tax: number }
+export type CostHurdle = { round_trip_cost: number; owner: string; commission: number; tax: number; commission_discount_factor: number }
 
 const PLAN_ID = /^[a-f0-9]{64}$/
 // Symbols are spliced into a JSON path; anything outside this set is never queried.
@@ -201,15 +202,24 @@ export function decayState(state: SwingPositionState | null, cfg: DecayConfig | 
   }
 }
 
-export const COST_HURDLE_OWNER = 'trading:config.fees(buy_cost+sell_cost)'
+export const COST_HURDLE_OWNER = 'trading:config.fees(decision buy_cost+sell_cost; commission x commissionDiscountFactor)'
 
 /** The round trip R33 serving compares Ê against (signal_policy buy_rule ehat_gt_round_trip_cost):
- * buy_cost + sell_cost from trading:config.fees, the legs L4 receives (l4AccountContext fees) and
- * ml-controller r33_ensemble.round_trip_cost. No fallback rate: missing or invalid fees give null. */
-export function costHurdle(cfg: { fees?: { commission?: unknown; tax?: unknown } | null } | null): CostHurdle | null {
+ * decisionFees(trading:config.fees), the legs L4 receives (l4AccountContext fees) and ml-controller
+ * r33_ensemble.round_trip_cost. Without commissionDiscountFactor that is the full commission.
+ * No fallback rate: missing or invalid fees give null. */
+export function costHurdle(cfg: { fees?: { commission?: unknown; tax?: unknown; commissionDiscountFactor?: unknown } | null } | null): CostHurdle | null {
   const commission = cfg?.fees?.commission, tax = cfg?.fees?.tax
   if (typeof commission !== 'number' || typeof tax !== 'number' || !Number.isFinite(commission) || !Number.isFinite(tax)
     || commission < 0 || tax < 0) return null
-  const cost = commission + (commission + tax)
-  return cost > 0 && cost < 1 ? { round_trip_cost: cost, owner: COST_HURDLE_OWNER, commission, tax } : null
+  let legs: { buy_cost: number; sell_cost: number }
+  try {
+    legs = decisionFees({ ...cfg!.fees, commission, tax } as TradingConfig['fees'])
+  } catch {
+    return null
+  }
+  const cost = legs.buy_cost + legs.sell_cost
+  const factor = (cfg!.fees!.commissionDiscountFactor ?? 1) as number
+  return cost > 0 && cost < 1
+    ? { round_trip_cost: cost, owner: COST_HURDLE_OWNER, commission, tax, commission_discount_factor: factor } : null
 }

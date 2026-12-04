@@ -32,6 +32,17 @@ const DEFAULT_MAX_RECOVERY_DATES = 4
 // alone in its window.
 const HEAD_PAGE_SIZE = 8
 const PAGE_PAUSE_MS = 10_000
+// That 10 s was sized for 1M-row pages. With verified-head markers a page read
+// ~33k rows in ~0.16 s on 2026-12-04, so the fixed pause was nearly all idle.
+// Between pages the pause now follows the previous page's cost: the larger of
+// its wall time and its rows_read at the 2026-11-06 rate (3.2 s per 1M rows),
+// times three so the scan holds at most a quarter of learning-db's time, kept
+// within [1 s, 10 s]. An overload retry inside a page inflates its wall time and
+// so lengthens the next pause. A full rescan (markers unreadable or reset by a
+// contract bump) pages every head back to back and keeps the fixed 10 s.
+const ADAPTIVE_PAGE_PAUSE_FLOOR_MS = 1_000
+const PAGE_COST_MS_PER_ROW_READ = 3_200 / 1_000_000
+const PAGE_PAUSE_COST_MULTIPLE = 3
 const OVERLOAD_RETRY_DELAY_MS = 12_000
 const OVERLOAD_MAX_ATTEMPTS = 3
 
@@ -94,8 +105,10 @@ type InspectOptions = {
   lookbackDays?: number
   // Restrict the coverage scan to these heads (a recovery's after-check).
   heads?: Array<{ signalDate: string; producerRunId: string }>
-  // Tests only: the pause between coverage pages.
+  // Tests only: a fixed pause between coverage pages.
   pagePauseMs?: number
+  // Tests only: observes each pause taken between coverage pages.
+  onPagePause?: (ms: number) => void
 }
 
 function dateOnly(value: unknown, field: string): string {
@@ -187,16 +200,35 @@ async function loadCanonicalHeads(
 // Summarised matrix runs answer their cell count from the run header.
 const MATURE_SUMMARY_USABLE = matrixRunSummaryUsableInline('mr', MATRIX_RUN_SUMMARY_CHALLENGER_VERSION)
 
+/** Pause before the next coverage page, from the previous page's wall time and rows_read (null: unknown). */
+export function adaptiveCoveragePagePauseMs(previous: { durationMs: number; rowsRead: number | null }): number {
+  if (previous.rowsRead == null || !Number.isFinite(previous.rowsRead) || !Number.isFinite(previous.durationMs)) {
+    return PAGE_PAUSE_MS
+  }
+  const costMs = Math.max(previous.durationMs, previous.rowsRead * PAGE_COST_MS_PER_ROW_READ)
+  return Math.round(Math.min(PAGE_PAUSE_MS, Math.max(ADAPTIVE_PAGE_PAUSE_FLOOR_MS, costMs * PAGE_PAUSE_COST_MULTIPLE)))
+}
+
+/** A fixed pause in ms, or 'adaptive' to derive each pause from the previous page. */
+type CoveragePagePause = number | 'adaptive'
+
 async function loadCoverageRows(
   db: D1Database,
   heads: CanonicalHeadRow[],
   onPage?: (page: CanonicalHeadRow[], rows: CoverageRow[]) => Promise<void>,
-  pagePauseMs: number = PAGE_PAUSE_MS,
+  pagePause: CoveragePagePause = PAGE_PAUSE_MS,
+  onPause?: (ms: number) => void,
 ): Promise<CoverageRow[]> {
   const output: CoverageRow[] = []
   const pages = chunks(heads, HEAD_PAGE_SIZE)
+  let previous: { durationMs: number; rowsRead: number | null } = { durationMs: 0, rowsRead: null }
   for (const [pageIndex, page] of pages.entries()) {
-    if (pageIndex > 0) await sleep(pagePauseMs)
+    if (pageIndex > 0) {
+      const pauseMs = pagePause === 'adaptive' ? adaptiveCoveragePagePauseMs(previous) : pagePause
+      onPause?.(pauseMs)
+      await sleep(pauseMs)
+    }
+    const pageStartedAt = Date.now()
     const targetRows = page.map(() => '(?, ?)').join(', ')
     const binds = page.flatMap((row) => [row.signal_date, row.run_id])
     const result = await withOverloadRetry(() => db.prepare(`
@@ -311,6 +343,8 @@ async function loadCoverageRows(
       CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
       CANONICAL_SELECTION_ADJUSTMENT_SOURCE,
     ).all<CoverageRow>())
+    const rowsRead = Number((result.meta as { rows_read?: unknown } | undefined)?.rows_read)
+    previous = { durationMs: Date.now() - pageStartedAt, rowsRead: Number.isFinite(rowsRead) ? rowsRead : null }
     output.push(...(result.results ?? []))
     if (onPage) await onPage(page, result.results ?? [])
   }
@@ -435,6 +469,8 @@ export async function inspectMatureSelectionEvidenceGaps(
   const learningDb = databaseForDataDomain(env, 'learning')
   const verified = await readVerifiedHeads(env)
   let scanHeads = heads
+  // No usable marker for any head: every head is paged, as before the markers.
+  let fullRescan = true
   let onPage: ((page: CanonicalHeadRow[], rows: CoverageRow[]) => Promise<void>) | undefined
   if (verified) {
     const live = new Set(liveHeads.map((head) => headKey(head.signal_date, head.run_id)))
@@ -444,6 +480,7 @@ export async function inspectMatureSelectionEvidenceGaps(
       const date = key.slice(0, 10)
       if (date < oldestKept || (date >= windowStart && date <= matureSignalDate && !live.has(key))) delete verified[key]
     }
+    fullRescan = !heads.some((head) => verified[headKey(head.signal_date, head.run_id)])
     const recheck = new Set(heads
       .map((head) => headKey(head.signal_date, head.run_id))
       .filter((key) => verified[key])
@@ -474,7 +511,8 @@ export async function inspectMatureSelectionEvidenceGaps(
       }
     }
   }
-  const loadedRows = await loadCoverageRows(learningDb, scanHeads, onPage, options.pagePauseMs)
+  const pagePause: CoveragePagePause = options.pagePauseMs ?? (fullRescan ? PAGE_PAUSE_MS : 'adaptive')
+  const loadedRows = await loadCoverageRows(learningDb, scanHeads, onPage, pagePause, options.onPagePause)
   const rowsByHead = new Map(
     loadedRows.map((row) => [headKey(row.signal_date, row.producer_run_id), row]),
   )

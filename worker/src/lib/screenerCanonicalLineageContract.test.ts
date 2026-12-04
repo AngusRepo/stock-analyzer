@@ -22,7 +22,8 @@ const consumers = [
 for (const relativePath of consumers) {
   const source = readFileSync(new URL(relativePath, import.meta.url), 'utf8')
   if (relativePath === './strategyMarginalEdgeV4.ts') {
-    assert.match(source, /Object\.entries\(options\.canonicalRunIds \?\? \{\}\)/)
+    assert.match(source, /loadStrategyMarginalEdgeSource\(db, asOfDate, startDate, options\.canonicalRunIds,/)
+    assert.match(source, /Object\.entries\(canonicalRunIds \?\? \{\}\)/)
     assert.match(source, /for \(const \[signalDate, producerRunId\] of canonicalOwners\)/)
     assert.match(source, /WHERE m\.signal_date=\?\s+AND m\.producer_run_id=\?/)
     assert.match(source, /signalDate, producerRunId, asOfDate/)

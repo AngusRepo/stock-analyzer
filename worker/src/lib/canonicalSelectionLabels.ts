@@ -143,6 +143,46 @@ function neutralize(rows: PendingLabel[]): MaterializedLabel[] {
   return rankByDate(rows, benchmarks)
 }
 
+// Cohorts that need a recompute. A reference row without a label is settled
+// when materialize would only rewrite the same rejection: no horizon label, a
+// horizon rejection past asOfDate (otherwise it is pending), and the identical
+// reason code already recorded. Before this, every rejected row kept its whole
+// cohort dirty, so ~30k finished labels were rewritten each night (2026-12-04).
+// A rejected row that later gains a horizon label or a new reason is dirty again.
+// The l-is-present clauses are guarded by l.signal_date IS NOT NULL: with l NULL,
+// `l.adjustment_source IS NOT ?` is true and would mark every such row dirty.
+// A label also compares its copied sector/market_segment with the reference: a
+// staged republish can rewrite r.sector, and the benchmark groups by it. The old
+// nightly rewrite of rejected cohorts used to repair that by accident.
+export const CANONICAL_DIRTY_COHORTS_SQL = `
+    SELECT DISTINCT r.signal_date, r.producer_run_id
+      FROM selection_reference_snapshots_v1 r
+      LEFT JOIN canonical_selection_labels_v4 l
+        ON l.signal_date=r.signal_date AND l.symbol=r.symbol
+       AND l.producer_run_id=r.producer_run_id
+       AND l.label_schema_version='canonical-strategy-selection-label-v4'
+      LEFT JOIN price_horizon_labels_v1 h
+        ON h.price_date=r.signal_date AND h.stock_id=r.stock_id
+     WHERE r.signal_date<=? AND r.feature_contract_version IN (?, ?)
+       AND ((l.signal_date IS NULL AND NOT (h.stock_id IS NULL AND EXISTS (
+               SELECT 1 FROM price_horizon_label_rejections_v1 hr
+                 JOIN canonical_selection_label_rejections_v4 cr
+                   ON cr.signal_date=r.signal_date AND cr.symbol=r.symbol
+                  AND cr.producer_run_id=r.producer_run_id
+                  AND cr.reason_code='price_horizon_' || COALESCE(NULLIF(TRIM(hr.rejection_reason), ''), 'unavailable')
+                WHERE hr.stock_id=r.stock_id AND hr.price_date=r.signal_date
+                  AND hr.projection_version=? AND hr.exit_date<=?)))
+         OR (l.signal_date IS NOT NULL AND (l.adjustment_source IS NOT ?
+           OR l.reference_contract_version IS NOT r.feature_contract_version
+           OR l.sector IS NOT r.sector OR l.market_segment IS NOT r.market_segment
+           OR l.transaction_cost_bps IS NOT ?
+           OR l.entry_date IS NOT h.entry_date OR l.exit_date IS NOT h.exit_date
+           OR l.outcome_known_date IS NOT h.outcome_known_date
+           OR l.entry_raw_open IS NOT h.entry_raw_open OR l.exit_raw_close IS NOT h.exit_raw_close
+           OR l.entry_adjustment_factor IS NOT h.entry_adjustment_factor
+           OR l.exit_adjustment_factor IS NOT h.exit_adjustment_factor)))
+`
+
 export async function listCanonicalReferences(
   db: D1Database,
   asOfDate: string,
@@ -154,26 +194,9 @@ export async function listCanonicalReferences(
   // Recompute the whole canonical date cohort whenever any source label
   // changes. Filtering only missing rows leaves stale returns behind and
   // computes sector benchmarks/ranks on a partial cross-section.
-  const dirty = await withReferenceOverloadRetry(() => db.prepare(`
-    SELECT DISTINCT r.signal_date, r.producer_run_id
-      FROM selection_reference_snapshots_v1 r
-      LEFT JOIN canonical_selection_labels_v4 l
-        ON l.signal_date=r.signal_date AND l.symbol=r.symbol
-       AND l.producer_run_id=r.producer_run_id
-       AND l.label_schema_version='canonical-strategy-selection-label-v4'
-      LEFT JOIN price_horizon_labels_v1 h
-        ON h.price_date=r.signal_date AND h.stock_id=r.stock_id
-     WHERE r.signal_date<=? AND r.feature_contract_version IN (?, ?)
-       AND (l.signal_date IS NULL OR l.adjustment_source IS NOT ?
-         OR l.reference_contract_version IS NOT r.feature_contract_version
-         OR l.transaction_cost_bps IS NOT ?
-         OR l.entry_date IS NOT h.entry_date OR l.exit_date IS NOT h.exit_date
-         OR l.outcome_known_date IS NOT h.outcome_known_date
-         OR l.entry_raw_open IS NOT h.entry_raw_open OR l.exit_raw_close IS NOT h.exit_raw_close
-         OR l.entry_adjustment_factor IS NOT h.entry_adjustment_factor
-         OR l.exit_adjustment_factor IS NOT h.exit_adjustment_factor)
-  `).bind(asOfDate, ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
-    CANONICAL_SELECTION_ADJUSTMENT_SOURCE, costBps)
+  const dirty = await withReferenceOverloadRetry(() => db.prepare(CANONICAL_DIRTY_COHORTS_SQL)
+    .bind(asOfDate, ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS,
+      PRICE_HORIZON_PROJECTION_VERSION, asOfDate, CANONICAL_SELECTION_ADJUSTMENT_SOURCE, costBps)
     .all<{signal_date: string; producer_run_id: string}>())
   const dirtyGroups = (dirty.results ?? []).filter(row =>
     (!startDate || row.signal_date >= startDate) && (!endDate || row.signal_date <= endDate)

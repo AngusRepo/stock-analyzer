@@ -115,10 +115,11 @@ try {
   assert.equal(wrongRun.liveEffectsAllowed, false)
 
   // LIVE-AUTH-B: business date Mon 11/16, next session Tue 11/17, the one after it Wed 11/18.
+  // An empty TWSE date list is a cache miss, so the calendar always carries New Year.
   const calendarKv = (holidays: string[] = []) => ({
     async get(key: string) {
       if (key === 'market:twse_holiday_schedule:v2:2026') {
-        return { schemaVersion: 'twse-holiday-schedule-v2', dates: holidays }
+        return { schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01', ...holidays] }
       }
       return null
     },

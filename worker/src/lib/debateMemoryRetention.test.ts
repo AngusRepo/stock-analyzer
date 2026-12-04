@@ -40,11 +40,12 @@ test('debate-memory-retention runs while audit-json holds the heavy lease, one b
   const env = { PAPER_DB: paper.db, OPS_DB: ops.db, MULTI_D1_ACTIVE_DOMAINS: 'ops,paper', MULTI_D1_STRICT: 'true' } as any
   const run = () => buildAdminWorkerDomainTaskMap({ env, req: { query: () => undefined, queries: () => undefined } }, {} as any)['debate-memory-retention']()
 
+  // No KV binding here: the riding holiday sync reports itself skipped and fetches nothing.
   const first = await run()
-  assert.equal(first, `deleted=${DEBATE_MEMORY_RETENTION_DELETE_LIMIT} rows_read=0 capped_at=${DEBATE_MEMORY_RETENTION_DELETE_LIMIT}`)
+  assert.equal(first, `deleted=${DEBATE_MEMORY_RETENTION_DELETE_LIMIT} rows_read=0 capped_at=${DEBATE_MEMORY_RETENTION_DELETE_LIMIT} holiday_sync=skipped:no_kv`)
   assert.doesNotMatch(String(first), /maintenance_lease_busy/)
-  assert.equal(await run(), `deleted=${extra} rows_read=0`)
-  assert.equal(await run(), 'deleted=0 rows_read=0')
+  assert.equal(await run(), `deleted=${extra} rows_read=0 holiday_sync=skipped:no_kv`)
+  assert.equal(await run(), 'deleted=0 rows_read=0 holiday_sync=skipped:no_kv')
   const left = paper.sqlite.prepare('SELECT symbol FROM debate_memory ORDER BY debate_date').all().map((row: any) => row.symbol)
   assert.deepEqual(left, ['KEEP', 'KEEP'])
   // The lease is neither taken nor released by the retention task.

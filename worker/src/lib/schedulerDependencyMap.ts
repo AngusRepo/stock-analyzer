@@ -56,7 +56,7 @@ export const SCHEDULER_DEPENDENCY_MAP: Record<string, SchedulerDependencySpec> =
   },
   'debate-memory-retention': {
     task: 'debate-memory-retention', owner: 'gcp_scheduler', consolidationClass: 'keep_scheduler',
-    currentFunction: 'Deletes debate_memory rows older than the explicit 180-day retention window.',
+    currentFunction: 'Deletes debate_memory rows older than the explicit 180-day retention window; also runs the best-effort TWSE holiday:* KV sync (adds missing keys only).',
     upstream: ['debate-memory'], downstream: ['storage-health-check'], requiredBeforeDisable: [], operatorRisk: 'medium',
     recommendation: 'Keep while debate memory remains a live producer; retention mutation must stay bounded by date.',
   },

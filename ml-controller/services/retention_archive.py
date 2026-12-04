@@ -237,9 +237,15 @@ def create_history_projection_table(db, payload, query_source):
         raise ValueError('retention_history_schema_invalid')
     db.execute(ddl)
     if legacy:
-        actual = {row[1] for row in db.execute(f'PRAGMA table_xinfo({_ident(table)})')}
+        # A column added after archiving (ALTER TABLE ADD COLUMN: nullable, no default, not a key,
+        # not generated) was never recorded for these rows, so it projects as NULL. Any other
+        # difference would invent or drop a historical value.
+        columns = {row[1]: row for row in db.execute(f'PRAGMA table_xinfo({_ident(table)})')}
         archived = set(payload['rows'][0]) - {'__cursor_key', '__archive_date'}
-        if actual != archived:
+        added = set(columns) - archived
+        if not archived <= set(columns) or any(
+                columns[name][3] or columns[name][4] is not None or columns[name][5] or columns[name][6]
+                for name in added):
             raise ValueError('retention_history_legacy_columns_mismatch')
 
 

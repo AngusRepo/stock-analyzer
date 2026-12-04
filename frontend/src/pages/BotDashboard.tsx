@@ -555,7 +555,7 @@ function PositionsTable() {
           <span className="sv-num">
             最後一筆 {formatTwOrderTime(latestOrder.created_at)}{' '}
             <span className={latestIsSell ? 'text-down' : latestIsBuy ? 'text-up' : ''}>{latestIsSell ? '賣出' : latestIsBuy ? '買進' : '—'}</span>{' '}
-            <span className="text-foreground">{latestOrder.symbol} {latestOrder.name}</span> {fmt(latestOrder.shares)} 股 ${fmt(latestOrder.price, 1)} · {latestReason.text}
+            <span className="text-foreground">{latestOrder.symbol} {latestOrder.name}</span> {fmt(latestOrder.shares)} 股 ${fmt(latestOrder.price, 2)} · {latestReason.text}
             {latestIsBuy && ' · 持倉清單是空的，需檢查同步'}
           </span>
         ) : ordersLoading ? <span>最後一筆成交讀取中</span> : <span>還沒有任何模擬成交；候選通過送單前檢查並成交後才會出現在這裡</span>}
@@ -627,7 +627,7 @@ function PositionsTable() {
                 <PosCell label="股數" className="md:text-right"><span className="sv-num">{lots}</span></PosCell>
                 <PosCell label="含費均成本" className="md:text-right"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
                 <PosCell label="現價" className="md:text-right">
-                  <span className="sv-num">${fmt(current, 1)}</span>
+                  <span className="sv-num">${fmt(current, 2)}</span>
                   <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
                     <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
                     {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
@@ -900,7 +900,7 @@ function TradeHistory() {
                   </span>
                 </td>
                 <td data-label="股數" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">{fmt(o.shares)}</td>
-                <td data-label="價格" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">${fmt(o.price, 1)}</td>
+                <td data-label="價格" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">${fmt(o.price, 2)}</td>
                 <td data-label="已實現" className="px-1 py-1.5 sm:px-2 text-right sv-num">
                   {isBuy ? (
                     <span className="text-muted-foreground">—</span>

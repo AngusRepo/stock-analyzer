@@ -328,6 +328,8 @@ export type SchedulerJob = {
   lastStatus: 'success' | 'failed' | 'blocked' | 'running' | 'skip' | 'waiting' | 'sleep'
   /** Set on a skip that stands in for work which should have run for real. */
   attentionReason?: string | null
+  /** Screener waiting on the indicator finalizer: the stage it is at, or that it was cut off. */
+  finalizerWait?: { text: string; interrupted: boolean } | null
   /** A watchdog with no receipt from inside today's open window. */
   missedWindow?: boolean
   statusScope?: 'today' | 'historical_replay' | 'schedule' | 'cadence_cycle' | 'durable_event'

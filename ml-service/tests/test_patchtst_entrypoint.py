@@ -17,7 +17,8 @@ def entry(monkeypatch, result, seen):
         return result
     module.train_patchtst = train
     monkeypatch.setitem(sys.modules, 'app.patchtst_universal', module)
-    namespace = {'_setup_env':lambda:None}
+    namespace = {'_setup_env':lambda:None, '_open_training_input_cache':lambda:{'status':'disabled'},
+                 '_close_training_input_cache':lambda cache, name:None}
     exec(compile(ast.Module(body=[node],type_ignores=[]),str(SOURCE),'exec'),namespace)
     return namespace[node.name]
 

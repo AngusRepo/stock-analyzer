@@ -916,7 +916,16 @@ export function buildAdminWorkerDomainTaskMap(
     }),
     'debate-memory-retention': async () => {
       const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
-      return deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
+      const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
+      // The daily holiday:* KV sync rides this run: bounded, never throws, never fails the retention.
+      const holidaySync = runTwseHolidaySyncBounded(c.env)
+      try {
+        const retention = await deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
+        return `${retention} ${await holidaySync}`
+      } catch (error) {
+        console.warn(`[debate-memory-retention] ${await holidaySync}`)
+        throw error
+      }
     },
     'audit-json-retention': async () => {
       const {

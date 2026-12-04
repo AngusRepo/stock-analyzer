@@ -651,7 +651,20 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'debate-memory-retention': (p) => {
     if (!p.map.has('deleted') || !p.map.has('rows_read')) return undefined
-    return `辯論記憶保留期清理：讀取 ${n(p.map.get('rows_read'))} 筆、刪除 ${n(p.map.get('deleted'))} 筆`
+    const retention = `辯論記憶保留期清理：讀取 ${n(p.map.get('rows_read'))} 筆、刪除 ${n(p.map.get('deleted'))} 筆`
+    const sync = p.map.get('holiday_sync')
+    if (!sync) return retention
+    const status: Record<string, string> = { ok: '正常', invalid: '驗證失敗', unavailable: '未取得', error: '錯誤' }
+    const years = sync.split(',').map((part) => {
+      const m = /^(\d{4}):(\w+)(?:\+(\d+))?$/.exec(part)
+      const whole: Record<string, string> = { timeout: '逾時', error: '錯誤', 'skipped:no_kv': '略過（無 KV）' }
+      return m ? `${m[1]} ${status[m[2]] ?? m[2]}${m[3] && m[3] !== '0' ? `（新增 ${m[3]} 個）` : ''}` : whole[part] ?? part
+    })
+    return join(retention, clause(
+      `假日 KV 同步：${years.join('、')}`,
+      p.map.has('holiday_sync_dropped') && `TWSE 移除 ${p.map.get('holiday_sync_dropped')}（已告警，key 保留）`,
+      p.map.has('holiday_sync_write_failed') && `寫入失敗 ${n(p.map.get('holiday_sync_write_failed'))} 個`,
+    ))
   },
 
   'artifact-reconcile': (p) => {

@@ -202,7 +202,7 @@ void main().catch((error) => { throw error })
 class MapKv {
   // An empty cached TWSE schedule keeps the trading calendar offline: weekends and holiday:* keys only.
   readonly values = new Map<string, string>([['market:twse_holiday_schedule:v2:2026',
-    JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: [], loadedAt: '2026-01-01T00:00:00.000Z' })]])
+    JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'], loadedAt: '2026-01-01T00:00:00.000Z' })]])
   async get(key: string, type?: string): Promise<unknown> {
     const value = this.values.get(key)
     if (value == null) return null

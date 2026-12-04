@@ -17,9 +17,9 @@ const LISTING = { Title: '東擎科技股份有限公司股票自115年10月27�
 
 function memoryKv(initial: Record<string, string> = {}) {
   const store = new Map(Object.entries(initial))
-  // Annual schedule cached as empty so only the ad-hoc feed is exercised.
+  // Annual schedule cached with only New Year (an empty list is a cache miss) so only the ad-hoc feed is exercised.
   for (const year of [2026]) {
-    store.set(`market:twse_holiday_schedule:v2:${year}`, JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: [], loadedAt: '', source: 'twse.openapi.holidaySchedule' }))
+    store.set(`market:twse_holiday_schedule:v2:${year}`, JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: [`${year}-01-01`], loadedAt: '', source: 'twse.openapi.holidaySchedule' }))
   }
   const kv = {
     get: async (key: string, type?: string) => {

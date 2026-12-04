@@ -41,7 +41,7 @@ async function fetchWithRetry(
   throw new Error(`[twseApi] ${label} → max retries exceeded`)
 }
 
-const TWSE_HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
+export const TWSE_HEADERS = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }
 export const MIN_TWSE_BULK_PRICE_ROWS = 900
 export const MIN_TPEX_BULK_PRICE_ROWS = 700
 

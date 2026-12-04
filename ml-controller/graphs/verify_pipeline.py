@@ -20,7 +20,6 @@ class VerifyStateV2(TypedDict, total=False):
     lookback_days: int
     limit: int
     pending_predictions: list[dict]
-    market_risk: dict
     verify_updates: list[dict]
     arf_feedback_items: list[dict]
     pending: int
@@ -46,10 +45,8 @@ async def node_load_pending(state: VerifyStateV2) -> dict:
         run_date=state.get("run_date") or "",
     )
     pending = workset["rows"]
-    market_risk = await asyncio.to_thread(verify_service.load_market_risk)
     return {
         "pending_predictions": pending,
-        "market_risk": market_risk,
         "pending": len(pending),
         "metrics": {
             **(state.get("metrics") or {}),
@@ -75,7 +72,6 @@ async def node_simulate_predictions(state: VerifyStateV2) -> dict:
     prepared = await asyncio.to_thread(
         verify_service.prepare_verification_updates,
         pending,
-        state.get("market_risk") or {},
     )
     summary = verify_service.summarize_verification_updates(
         len(pending),

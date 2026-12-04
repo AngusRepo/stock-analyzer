@@ -17,7 +17,9 @@ const FULL_CAPTURE = 'daily_inference_composition_requires_full_capture'
 
 type Market = { chipMissing?: boolean; twoiiMissing?: boolean; summaryMissing?: boolean; brokerReadsBeforeD1Error?: number; staleFromRead?: { table: string; read: number }
   /** Regime context rows in Market D1 for the date, and the rows the run's OPS receipt acknowledged (null = no receipt). */
-  regimeRows?: Record<string, number>; regimeReceiptRows?: number | null }
+  regimeRows?: Record<string, number>; regimeReceiptRows?: number | null
+  /** Instead of the one receipt: several runs' receipts for the date as [run_id, row_count, persisted_at]. */
+  regimeReceipts?: Array<[string, number, string]> }
 
 // One trading day of regime context as FinLab writes it (2026-11-10: 15,576 rows over four datasets).
 const REGIME_ROWS = { futures_institutional_investors_trading_summary: 864, tw_option_put_call_ratio: 7,
@@ -86,9 +88,12 @@ async function fixture(t: any, market: Market = {}) {
     ops.prepare(`CREATE TABLE system_logs(id INTEGER PRIMARY KEY,level TEXT,cron_name TEXT,message TEXT,meta TEXT,created_at TEXT)`),
     ops.prepare(`CREATE TABLE finlab_materialization_receipts_v1(receipt_id TEXT PRIMARY KEY,run_id TEXT,dataset TEXT,data_date TEXT,
       generated_at TEXT,row_count INTEGER,payload_checksum TEXT,filters_json TEXT,status TEXT,persisted_at TEXT)`),
-    ...(market.regimeReceiptRows === null ? [] : [ops.prepare(
+    ...(market.regimeReceipts ?? []).map(([runId, rows, persistedAt]) => ops.prepare(
       `INSERT INTO finlab_materialization_receipts_v1 VALUES (?,?,'canonical_regime_context_daily',?,?,?,'sha256:test','{}','write_acknowledged',?)`)
-      .bind(`${finlabRunId}:regime`, finlabRunId, date, `${date}T13:00:00Z`, market.regimeReceiptRows ?? REGIME_RECEIPT_ROWS, `${date}T13:00:00Z`)]),
+      .bind(`${runId}:regime`, runId, date, persistedAt, rows, persistedAt)),
+    ...(market.regimeReceiptRows === null || market.regimeReceipts ? [] : [ops.prepare(
+      `INSERT INTO finlab_materialization_receipts_v1 VALUES (?,?,'canonical_regime_context_daily',?,?,?,'sha256:test','{}','write_acknowledged',?)`)
+      .bind(`${finlabRunId}:regime`, finlabRunId, date, `${date}T13:00:00Z`, market.regimeReceiptRows ?? REGIME_RECEIPT_ROWS, `${date} 13:00:00`)]),
     ...['pe', 'pb'].map((field) => ops.prepare(`INSERT INTO source_key_report VALUES (?,?,?,?,1,'ok',5000,5000,?,?)`)
       .bind(date, 'fundamental_factor_diversity', field, field, date, `${date}T13:00:00Z`)),
   ])
@@ -1406,6 +1411,41 @@ test('RC-1: a regime context write cut short is not ready and the watchdog re-ap
     assert.deepEqual([sent.run_id, sent.dispatch_attempt, sent.lanes, sent.reuse_successful_artifacts], [finlabRunId, 2, 'regime_context', true])
     assert.ok(String(sent.canonical_datasets).split(',').includes('canonical_regime_context_daily'), sent.canonical_datasets)
     assert.equal(f.log('finlab-v4-backfill').status, 'triggered')
+  }
+})
+
+// MK-4 (12/7 pilot) deletes the large-trader rows outside d1_category_scope that runs before MK-1 wrote: 2026-11-24
+// keeps 1,024 of the 15,576 rows its only receipt acknowledged. A FinLab re-run of the date writes the scoped 1,024.
+const PRUNED_REGIME = { futures_institutional_investors_trading_summary: 864, tw_option_put_call_ratio: 7,
+  tw_taifex_futures_large_trader: 51, tw_taifex_option_large_trader: 102 }
+const preScopeReceipt: [string, number, string] = [finlabRunId, REGIME_RECEIPT_ROWS, `${date} 13:00:00`]
+const rerunId = 'finlab-v4-daily-20261029-1793300000000'
+
+test('RC-4: regime readiness follows the latest receipt of the date, so a pruned date re-run with the scope is ready', async (t) => {
+  for (const [market, ready] of [
+    // Pruned, then re-materialized: the later receipt acknowledged the 1,024 rows the table holds (MAX(row_count) waited forever).
+    [{ regimeRows: PRUNED_REGIME, regimeReceipts: [preScopeReceipt, [rerunId, 1024, `${date} 14:30:00`]] }, true],
+    // Pruned and not re-run yet: the only receipt still counts the pruned rows, so the lane waits for a re-run.
+    [{ regimeRows: PRUNED_REGIME, regimeReceipts: [preScopeReceipt] }, false],
+    // The latest run acknowledged more rows than the table holds: not ready, whatever older receipts say.
+    [{ regimeRows: { ...PRUNED_REGIME, futures_institutional_investors_trading_summary: 700 },
+      regimeReceipts: [[finlabRunId, 900, `${date} 13:00:00`], [rerunId, 1024, `${date} 14:30:00`]] }, false],
+    // Nothing pruned (the normal day): a later run that wrote fewer rows leaves the earlier rows in place, still ready.
+    [{ regimeRows: PRUNED_REGIME, regimeReceipts: [[finlabRunId, 1024, `${date} 13:00:00`], [rerunId, 1000, `${date} 14:30:00`]] }, true],
+  ] as Array<[Market, boolean]>) {
+    const f = await fixture(t, market)
+    await regimeLaneFetched(f)
+    f.setLog('finlab-v4-backfill', materializerFailed())
+    f.clock(at('22:30'))
+    const summary = await runFinLabBackfillWatchdog(f.env, date)
+    t.mock.timers.reset()
+    if (ready) {
+      assert.match(summary, /^skipped: FinLab watchdog found no source keys eligible for refetch/, JSON.stringify(market))
+      assert.equal(f.dispatches.length, 0)
+    } else {
+      assert.match(summary, /^triggered finlab-v4-backfill/, JSON.stringify(market))
+      assert.equal(f.dispatches[0].lanes, 'regime_context')
+    }
   }
 })
 

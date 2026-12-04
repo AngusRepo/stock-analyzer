@@ -347,7 +347,10 @@ async function countReadinessRows(
  * One day of regime context is ~1k rows (large-trader rows kept to d1_category_scope) written in chunks, so a row per dataset does not show the
  * day was materialized. It counts as written once a FinLab daily run for that date left its OPS_DB
  * receipt (inserted only after the market write is acknowledged) and the table holds at least the
- * rows that receipt acknowledged.
+ * rows the latest such receipt acknowledged. Latest, not the largest: receipts written before
+ * d1_category_scope (MK-1) counted large-trader rows D1 no longer keeps, and MK-4 deletes those rows,
+ * so a re-materialized date is judged by the write acknowledged last. Rows are only ever deleted by
+ * MK-4, so for a date nothing pruned this asks no less than the largest receipt did.
  */
 async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: string): Promise<ReadinessCheck[]> {
   const table = 'canonical_regime_context_daily'
@@ -358,13 +361,15 @@ async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: stri
         'SELECT dataset, COUNT(*) AS count FROM canonical_regime_context_daily WHERE date = ? GROUP BY dataset',
       ).bind(targetDate).all<{ dataset: string | null; count: number | null }>(),
       databaseForDataDomain(env, 'ops').prepare(`
-        SELECT MAX(row_count) AS row_count, COUNT(*) AS receipts
+        SELECT row_count
           FROM finlab_materialization_receipts_v1
          WHERE run_id >= ? AND run_id < ?
            AND dataset = 'canonical_regime_context_daily'
            AND data_date = ?
            AND status = 'write_acknowledged'
-      `).bind(`${runPrefix}-`, `${runPrefix}.`, targetDate).first<{ row_count: number | null; receipts: number | null }>(),
+         ORDER BY persisted_at DESC, generated_at DESC, run_id DESC
+         LIMIT 1
+      `).bind(`${runPrefix}-`, `${runPrefix}.`, targetDate).first<{ row_count: number | null }>(),
     ])
     const rowsByDataset = new Map<string, number>()
     for (const row of datasets.results ?? []) rowsByDataset.set(String(row.dataset ?? ''), Number(row.count ?? 0))
@@ -375,7 +380,7 @@ async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: stri
     }
     const key = `${table}:materialized`
     const rows = Array.from(rowsByDataset.values()).reduce((sum, count) => sum + count, 0)
-    const receipts = Number(receipt?.receipts ?? 0)
+    const receipts = receipt ? 1 : 0
     const acknowledged = Number(receipt?.row_count ?? 0)
     const materialized = receipts > 0 && acknowledged > 0 && rows >= acknowledged
     return [

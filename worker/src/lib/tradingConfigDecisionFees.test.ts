@@ -39,7 +39,7 @@ for (const bad of [0, 1.01, Number.NaN, '0.25'])
 test('merged config has commissionDiscountFactor only when KV sets it', async () => {
   for (const [stored, expected] of [[{ commission: .001425, tax: .003 }, fees],
     [{ commission: .001425, tax: .003, commissionDiscountFactor: .25 }, { ...fees, commissionDiscountFactor: .25 }]] as const) {
-    const kv = { get: async () => withSwingExit({ fees: { ...stored } }) } as any
+    const kv = { get: async () => withSwingExit<{ fees: object; exit?: unknown }>({ fees: { ...stored } }) } as any
     invalidateConfigCache()
     const merged = await getTradingConfig(kv, { bypassCache: true })
     assert.deepEqual(merged.fees, expected)

@@ -58,6 +58,12 @@ def join_available_history(df: pl.DataFrame, history: dict) -> pl.DataFrame:
         value = (pl.col(field).cast(pl.String) if field == "sector" else
                  pl.when(pl.col(field).cast(pl.Float64, strict=False).is_finite())
                  .then(pl.col(field).cast(pl.Float64, strict=False)).otherwise(None))
+        if field == "pe" and "pb" in hist.columns:
+            # The vendor leaves pe NULL for non-positive earnings while the same valuation row
+            # still carries pb: that session observes E/P as not meaningful (val_ep 0), so an
+            # older pe must not be carried across it. A row without pb is a gap and still carries.
+            value = (pl.when(pl.col("pb").cast(pl.Float64, strict=False).is_finite())
+                     .then(value.fill_null(0.0)).otherwise(value))
         expressions.append((value if field in DAILY_OBSERVATION_FIELDS else value.forward_fill()).alias(field))
     hist = hist.with_columns(expressions)
     daily = [c for c in fields if c in DAILY_OBSERVATION_FIELDS]

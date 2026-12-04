@@ -57,6 +57,7 @@ assert(recoveryJobs.length === 1 && recoveryJobs[0].timeZone === 'Asia/Taipei', 
 // 55 roots: D9 legacy-DB retirement step 4 deletes the three migration-era control-plane writers
 // (data-domain-shadow-backfill-next, data-domain-shadow-backfill-paper, legacy-hot-data-retirement);
 // their task handlers stay for manual triggers.
+// 57 roots: + finlab-revenue-monthly (HL1-1#B2 monthly revenue release, trading days TW 18:40/20:40).
 // 56 roots: + paper-or-range-audit (ENTRY-BARS-1203 daily OR15 latch audit, 2026-12-03).
 // 57 roots: + corporate-history-weekly (Saturday research corporate-history export, 2026-11-28).
 // 56 roots: + finlab-taxonomy-refresh (M6 weekly industry owner refresh, created paused until Q01).
@@ -69,11 +70,11 @@ assert(d9Step4RetiredRoots.every(id => manifest.deleteJobIds.includes(id)), 'D9 
 assert(!manifest.jobs.some(job => d9Step4RetiredRoots.includes(job.id)), 'D9 step 4 retired roots must not be scheduled')
 assert(!manifest.jobs.some(job => ['data-domain-shadow-backfill-next', 'data-domain-shadow-backfill', 'legacy-hot-data-retirement'].includes(job.task)),
   'no scheduler root may still drive a D9 step 4 retired task')
-assert(schedulerManifestJobs().length - recoveryJobs.length === 56, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
-assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 51, 'logical inventory excludes retired strategy NAV and other retired jobs')
-assert(summary.physicalRoots === 57, 'summary physical root count mismatch')
-assert(summary.uniqueLogicalTasks === 52 && summary.accountedLogicalTasks === 52, 'logical task accounting must be 52/52')
-assert(summary.reviewedDependencies === 35, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh and corporate-history-weekly and exclude retired jobs')
+assert(schedulerManifestJobs().length - recoveryJobs.length === 57, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
+assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 52, 'logical inventory excludes retired strategy NAV and other retired jobs')
+assert(summary.physicalRoots === 58, 'summary physical root count mismatch')
+assert(summary.uniqueLogicalTasks === 53 && summary.accountedLogicalTasks === 53, 'logical task accounting must be 53/53')
+assert(summary.reviewedDependencies === 36, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly and finlab-revenue-monthly and exclude retired jobs')
 assert(summary.unmappedDependencies === 17 && summary.unmappedTasks.length === 17, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02)')
 assert(summary.pausedPhysicalRoots === 6, 'the weekly/monthly Active-8 OOF cohorts, the weekly/monthly Optuna sweeps, the taxonomy refresh (until Q01) and the retired LinUCB multiplier replay stay paused; the predictions drain was enabled after its 2026-12-01 pilot')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')

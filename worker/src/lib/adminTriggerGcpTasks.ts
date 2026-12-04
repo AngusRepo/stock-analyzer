@@ -48,6 +48,16 @@ export function buildAdminGcpTriggerTaskMap(
         : summary
     },
     'finlab-taxonomy-refresh': async () => runFinLabTaxonomyRefresh(c.env, requestedRunDate() ?? twToday()),
+    'finlab-revenue-monthly': async () => {
+      const { runFinLabRevenueMonthly } = await import('./finlabRevenueMonthly')
+      return runFinLabRevenueMonthly(c.env, {
+        runDate: c.req.query('date') || undefined,
+        dryRun: c.req.query('dry_run') === '1',
+        rehearsal: c.req.query('rehearsal') === '1',
+        force: c.req.query('force') === '1',
+        showBody: c.req.query('body') === '1',
+      })
+    },
     'finlab-backfill-watchdog': async () => {
       const { runFinLabBackfillWatchdog } = await import('./updateOrchestrator')
       return runFinLabBackfillWatchdog(c.env, requestedRunDate())

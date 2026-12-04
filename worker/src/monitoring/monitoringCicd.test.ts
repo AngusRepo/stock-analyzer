@@ -282,7 +282,7 @@ test('cicdReport: no token = unconfigured, live SHAs still read, GitHub never ca
   const calls: string[] = []
   const body = await cicdReport({ CF_VERSION_METADATA: { id: 'v2', tag: '', timestamp: 'x' } } as unknown as MonitoringEnv, NOW, { fetch: stubFetch(lives, calls) }) as any
   assert.equal(body.status, 'unconfigured')
-  assert.ok(calls.every((url) => !url.startsWith('https://api.github.com')))
+  assert.ok(calls.every((url) => new URL(url).host !== 'api.github.com'))
   assert.deepEqual(body.units.map((u: any) => [u.unit, u.state, u.live_sha]), [
     ['Worker', 'unknown', 'aaaaaaa'], ['監控 Worker', 'unreadable', null], ['Pages', 'unknown', '9999999'], ['Controller', 'unknown', '8888888'], ['Gateway', 'unreported', null],
   ])
@@ -291,7 +291,7 @@ test('cicdReport: no token = unconfigured, live SHAs still read, GitHub never ca
 test('/v1/cicd/status: behind Access and the Bearer, 300 s cache, token not in the response', async () => {
   const keys = await accessKeys()
   const routes = { ...lives, ...github() }
-  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes('cloudflareaccess.com')
+  const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => new URL(String(input)).host === TEST_TEAM
     ? keys.fetcher(input, init) : stubFetch(routes)(input, init)) as typeof fetch
   const env = { ...token, ACCESS_TEAM_DOMAIN: TEST_TEAM, ACCESS_AUD: TEST_AUD, MONITORING_READ_TOKEN: TEST_TOKEN } as unknown as MonitoringEnv
   const handler = createMonitoringHandler({ now: () => NOW, fetch: fetcher, cache: null })

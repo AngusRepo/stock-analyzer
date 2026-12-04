@@ -9,6 +9,15 @@
         "alphaFramework.allocation.opbArmPrior"
       ],
       "fields": {
+        "circuit.lossGuard": {
+          "owner": "trading:config",
+          "type": "object",
+          "range": "lookbackSessions int [1, 60]; releaseAfterSessions int [1, lookbackSessions]; minimumClosedTrades int >= 3; maximumClosedTrades int [minimumClosedTrades, 100]; scale (0, 1]; minimumLossValue >= 0; channel stopouts | net_pnl",
+          "optional": true,
+          "default_owner": "none: absent keeps the legacy latest-five-sells P5 rule (worker/src/lib/riskChecks/p5Losses.ts)",
+          "optuna": false,
+          "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Scale owner: with lossGuard set, the P5 scale is owned by lossGuard.scale; circuit.positionScales.lossStreak only serves the legacy branch (no lossGuard) and the p5Recovery preview, and is removed at the next re-pin."
+        },
         "l4Distribution.opb.market_proxy": {
           "owner": "trading:config",
           "type": "string",

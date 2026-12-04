@@ -17,7 +17,8 @@ TRADING_CONFIG_TS = Path(__file__).resolve().parents[2] / "worker" / "src" / "li
 CONTROLLER_ONLY = {"optimistic_value_atr_multiplier"}       # not in the Worker's riskOverlay type
 # Wei 2026-11-30: optional in the Worker (absent from its merged config unless trading:config sets them,
 # so the Paper grant's config identity is unchanged); their defaults are Worker constants, not
-# DEFAULT_TRADING_CONFIG. The deprecated keys stay in the Worker merge and DEFAULT, unread here.
+# DEFAULT_TRADING_CONFIG. The retired keys (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS) are carried by the Worker
+# merge only while trading:config stores them (no default), unread here.
 WORKER_OPTIONAL = {"liquidityPoolMedianRatio", "extremeVolAdmissionConfidence", "extremeVolAdmissionMinDays",
                    "extremeVolAdmissionMinRows", "extremeVolAdmissionEwcBandwidth", "extremeVolAdmissionQuantiles"}
 WORKER_DEPRECATED = {"liquidityLowVolume", "extremeVolSkipConfidenceMin"}
@@ -50,7 +51,7 @@ def _merge_source() -> str:
 
 
 def _worker_merge_line(camel: str, snake: str) -> str | None:
-    if camel in WORKER_OPTIONAL:
+    if camel in WORKER_OPTIONAL | WORKER_DEPRECATED:
         match = re.search(rf"^\s*\.\.\.optionalOverlayField\('{camel}', (?:Array\.isArray\()?rawOverlay\.{camel} \?\? "
                           rf"rawOverlay\.{snake}\)", _merge_source(), re.M)
     else:
@@ -89,14 +90,12 @@ def test_every_risk_overlay_key_is_covered():
     worker_keys = set(re.findall(r"^\s*(\w+): rawOverlay\.\1 \?\? ", _merge_source(), re.M))
     optional_keys = set(re.findall(r"^\s*\.\.\.optionalOverlayField\('(\w+)', ", _merge_source(), re.M))
     controller_keys = {camel for camel, snake, _ in KEYS if snake not in CONTROLLER_ONLY}
-    assert optional_keys == WORKER_OPTIONAL
-    assert WORKER_DEPRECATED <= worker_keys
-    assert (worker_keys - WORKER_DEPRECATED) | optional_keys == controller_keys
+    assert optional_keys == WORKER_OPTIONAL | WORKER_DEPRECATED
+    assert not WORKER_DEPRECATED & worker_keys
+    assert worker_keys | (optional_keys - WORKER_DEPRECATED) == controller_keys
     assert not {snake for camel, snake, _ in KEYS if camel in WORKER_DEPRECATED}, "deprecated keys are not read here"
     worker_defaults = _worker_default_risk_overlay()
-    assert set(worker_defaults) == (controller_keys - WORKER_OPTIONAL) | WORKER_DEPRECATED
-    for camel in WORKER_DEPRECATED:
-        worker_defaults.pop(camel)
+    assert set(worker_defaults) == controller_keys - WORKER_OPTIONAL
     worker_defaults.update(_worker_optional_defaults())
     assert set(worker_defaults) == controller_keys
     normalized = normalize_alpha_policy({})["risk_overlay"]

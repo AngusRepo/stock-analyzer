@@ -6,6 +6,8 @@ from services.similarity_evidence import similarity_components
 from services.l4_numeric_contract import DAILY_VOL_FLOOR, MIN_RETURN_OBSERVATIONS
 
 UNKNOWN = {'','UNKNOWN','UNCLASSIFIED','NONE','NULL'}
+# What a v1 policy (frozen-context replays only) was solved with when its constraints left a knob out.
+V1_ALLOCATOR_DEFAULTS = {'risk_aversion':2.,'alpha_strength':1.,'turnover_penalty':0.,'l2_penalty':0.}
 
 def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_packet=None):
     knobs = deepcopy(constraints)
@@ -35,10 +37,10 @@ def risk_groups(symbols,history,rows,holdings,constraints, *, dated_covariance_p
         row=rows.get(symbol) or {}
         value=next((row[k] for k in ('turnover_pressure','turnover','expected_turnover') if row.get(k) is not None),0.)
         pressure.append(max(0.,finite(value,'turnover_pressure')))
-    knobs.setdefault('risk_aversion',2.)
-    knobs.setdefault('alpha_strength',1.)
-    knobs.setdefault('turnover_penalty',0.)
-    knobs.setdefault('l2_penalty',0.)
+    # The policy owns every objective knob (v2: l4Distribution.constraints, NEW-H1f); no code default stands in.
+    missing=[key for key in V1_ALLOCATOR_DEFAULTS if key not in knobs]
+    if missing:
+        raise ValueError('l4_allocator_knob_missing:'+','.join(missing))
     horizon=knobs.pop('covariance_horizon_sessions',5)
     if type(horizon) is not int or horizon not in (1,5):
         raise ValueError('l4_covariance_horizon_invalid')

@@ -217,6 +217,7 @@ import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFl
 import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
 import { publicMarketRisk } from '../lib/marketRiskPublic'
 import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
+import { hydratePredictionRows, manualPredictionForecastData } from '../lib/predictionsRunContract'
 import { rateLimitMiddleware } from '../lib/rateLimit'
 import { withCache, TTL } from '../lib/cache'
 import { fetchAndStoreStockData } from './stocks'
@@ -2496,7 +2497,7 @@ ml.post('/predict/:stockId', async (c) => {
       ).bind(
         stockId,
         d.confidence ?? 0,
-        JSON.stringify({ forecasts: d.forecasts, models: d.models, signal: d.signal }),
+        manualPredictionForecastData(d),
         d.signal,
         d.entry_price,
         d.stop_loss,
@@ -2528,6 +2529,8 @@ ml.get('/predict/:stockId', async (c) => {
   ).bind(stockId).first<any>()
 
   if (!row) return c.json({ error: 'No prediction available' }, 404)
+  // forecasts / models / signal are pinned (never moved by the predictions run contract), so a
+  // compact row is read as is: no contract fetch on this path (predictionsRunContractReaders.test.ts).
   const fd = JSON.parse(row.forecast_data ?? '{}')
   return c.json({
     signal: row.trade_signal,
@@ -4295,6 +4298,7 @@ recommendations.get('/daily', async (c) => {
       for (const row of ensembleRows.results ?? []) {
       if (!ensembleByStock.has(Number(row.stock_id))) ensembleByStock.set(Number(row.stock_id), row)
     }
+      await hydratePredictionRows(c.env, [...ensembleByStock.values()], 'forecast_data')
       for (const row of perModelRows.results ?? []) {
       const id = Number(row.stock_id)
       const list = perModelByStock.get(id) ?? []

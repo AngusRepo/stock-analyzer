@@ -1,27 +1,13 @@
-export interface CircuitAdjustedSingleNameCapInput {
-  configuredSingleNameCap: number
-  circuitBaselinePositionPct: number
-  circuitEffectivePositionPct: number
-}
-
-function finiteNonNegative(value: unknown): number {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
-}
-
 /**
- * The R2 circuit field is a scaling gauge (8% normal, 4% high-vol), while the
- * five-slot allocator owns the actual per-name NAV cap. Converting the gauge
- * to a ratio preserves the continuous total-exposure curve and avoids turning
- * the legacy 8% baseline into an unintended absolute five-slot cap.
+ * Single-name cap owner (merge A, Wei 11/30): trading:risk_config.position.maxSingleNamePct, fixed. The circuit
+ * gauge no longer converts into a per-name cap; account and market risk act on the total exposure E instead
+ * (riskChain mergeTotalExposure). A halt closes new buying, so the cap is 0.
+ * `newBuyScale` (riskChain newBuyNameScale, P7) is passed only by the new-buy sizers; the L4 plan's name_cap
+ * leaves it out, because the plan also caps holdings and P7 must not trim them. An invalid scale fails closed.
  */
-export function resolveCircuitAdjustedSingleNameCap(
-  input: CircuitAdjustedSingleNameCapInput,
-): number {
-  const configuredCap = Math.min(1, finiteNonNegative(input.configuredSingleNameCap))
-  const baseline = finiteNonNegative(input.circuitBaselinePositionPct)
-  const effective = finiteNonNegative(input.circuitEffectivePositionPct)
-  if (configuredCap <= 0 || baseline <= 0 || effective <= 0) return 0
-  const circuitScale = Math.min(1, effective / baseline)
-  return configuredCap * circuitScale
+export function riskNameCap(configuredSingleNameCap: unknown, halt: boolean, newBuyScale: unknown = 1): number {
+  const configured = Number(configuredSingleNameCap)
+  const scale = Number(newBuyScale)
+  if (halt || !Number.isFinite(configured) || configured <= 0 || !Number.isFinite(scale) || scale <= 0) return 0
+  return Math.min(1, configured) * Math.min(1, scale)
 }

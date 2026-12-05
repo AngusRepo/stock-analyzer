@@ -3,7 +3,7 @@ import {assessSwingEntry,assessSwingExit,closeSwingSession,swingExitRules,SWING_
 const date='2026-10-02',open=Date.parse(date+'T09:00:00+08:00'),minute=60_000
 const bars:SwingMinute[]=Array.from({length:20},(_,i)=>({startMs:open+i*minute,open:i<15?100:101,high:101,low:99,close:i<15?100:101,volume:100}))
 const prior=Array.from({length:60},(_,i)=>({date:new Date(Date.UTC(2026,7,3+i)).toISOString().slice(0,10),close:i===59?100:98}))
-const base:SwingEntryInput={tradeDate:date,nowMs:open+20*minute,label:'start',bars,benchmarkBars:bars.map(b=>({...b,open:100,high:100,low:100,close:100})),previousClose:100,benchmarkPreviousClose:100,benchmarkPriorCloses:prior,previousSession:'2026-10-01',quote:{price:101,observedAtMs:open+20*minute},limitUp:110,maxBuyPrice:103,boughtToday:false,alreadyHeld:false,planReady:true,candidateAllowed:true}
+const base:SwingEntryInput={tradeDate:date,nowMs:open+20*minute,label:'start',bars,benchmarkBars:bars.map(b=>({...b,open:100,high:100,low:100,close:100})),previousClose:100,benchmarkPreviousClose:100,benchmarkPriorCloses:prior,previousSession:'2026-10-01',quote:{price:101,observedAtMs:open+20*minute},limitUp:110,maxBuyPrice:103,boughtToday:false,alreadyHeld:false,planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000,entryDeadlineMs:null}
 assert.equal(assessSwingEntry(base).action,'pass')
 for(const elapsed of [245,250,255,260]) {
   const lateBars=Array.from({length:elapsed},(_,i)=>({...bars[Math.min(i,19)],startMs:open+i*minute}))

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { checkP5Losses } from './riskChecks/p5Losses'
 import { runPortfolioChecks } from './riskChain'
-import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
+import { riskNameCap } from './riskPositionSizing'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
@@ -81,8 +81,10 @@ test('empty account with today\'s three loss amounts keeps a nonzero buy cap wit
       assert.deepEqual(result.haltReasons,[])
       assert.ok(result.triggeredLayers.includes('P5'))
       assert.equal(result.maxPositionPct,.04,'polling must not compound the sizing reduction')
-      assert.equal(resolveCircuitAdjustedSingleNameCap({configuredSingleNameCap:.125,
-        circuitBaselinePositionPct:.08,circuitEffectivePositionPct:result.maxPositionPct}),.0625)
+      // Merge A: P5 scales the total exposure E, not the single-name cap.
+      assert.equal(result.exposureInputs?.P5,.5)
+      assert.equal(result.targetExposurePct,(result.marketTargetExposurePct as number)*.5)
+      assert.equal(riskNameCap(.125,result.halt),.125)
     }
     assert.deepEqual(f.sqls.paper.prepare('SELECT * FROM paper_orders').all(),before)
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_p5_rearms_v1').get()?.n,0)

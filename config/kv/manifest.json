@@ -146,6 +146,128 @@
           "default_owner": "worker/src/lib/regimePolicyConfig.ts:DEFAULT_REGIME_EXPOSURE_ADJUSTMENT",
           "optuna": false,
           "note": "Wei 2026-12-02: the five-slot allocator exposure tilt per HMM family (fiveSlotCapitalAllocator inferFiveSlotTargetExposureFromContext). With l4Distribution enabled Paper sizes buys with l4TargetExecutionDecision, which does not read it; it only reaches the capital-plan preview and the non-L4 five-slot path. Changed by hand only."
+        },
+        "circuit.layer7.cohorts": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[3, 10]",
+          "default": 5,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Non-overlapping prediction-date cohorts the rule reads. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.minNegativeCohorts": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, cohorts]",
+          "default": 4,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "P7 fires when at least this many of the cohorts have excess below excessThreshold (D1=B). P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.excessThreshold": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "[-0.05, 0.05]",
+          "default": 0,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "A cohort is negative when mean(picks) - mean(pool) of the 5-session actual_return_pct is below this. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.minPicksPerCohort": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 50]",
+          "default": 3,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Cohorts with fewer Ê>round_trip_cost picks are skipped (Wei 2026-12-01 Q1: 3). P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.minPoolRowsPerCohort": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[20, 100000]",
+          "default": 100,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Cohorts with fewer verified pool rows are skipped. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.minVerifiedCoverage": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(0, 1]",
+          "default": 0.9,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Cohorts whose verified pool rows cover less of that date's pool rows are skipped. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.maxEvidenceAgeSessions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[2, 30]",
+          "default": 10,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Ensemble verification not advanced for more trading sessions: neutral pass with p7_evidence_stale. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7.lookbackCalendarDays": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[30, 120]",
+          "default": 75,
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:P7_COHORT_POLICY_DEFAULTS",
+          "optuna": false,
+          "note": "Lower bound of the verified_at index range of the cohort read. P7 R33 realized-excess cohort policy (FG-11c, plan audits/fg11c-plan-20261201/PLAN.md §3-§5, §8). Single owner of P7: trading:config.circuit. Absent from the merged config until set (it is part of the Paper grant identity); readers fall back to P7_COHORT_POLICY_DEFAULTS. Not in any Optuna search space (Wei 11/23 D7); changed by hand only. Setting it changes the trading:config digest (expected drift)."
+        },
+        "circuit.layer7ScaleRatio": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "[0, 1]",
+          "default": 0.3,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "Scale on the single-name cap of new buys when P7 fires (riskChain NEW_BUY_SCALE_LAYERS; never the total exposure E, Wei 2026-12-01 Q3). Not in any Optuna search space."
+        },
+        "circuit.lowAccuracyThreshold": {
+          "owner": "trading:config",
+          "type": "number",
+          "default": 0.45,
+          "deprecated": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": true,
+          "note": "Deprecated: unread by the Worker since P2 was retired (FG-11c-P2). Kept in DEFAULT_TRADING_CONFIG and the KV value so the config identity matches the live grant. Removal of the KV field and of the optuna_l2_sensitivity dimension is CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS (Wei 2026-12-01 Q4); ml-controller backtest_engine.py still reads it with a 0.45 fallback."
+        },
+        "position.maxPositions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, ...)",
+          "optional": false,
+          "default_owner": null,
+          "optuna": true,
+          "note": "NEW-H1f (Wei 2026-11-18): the single owner of the L4 position count; Optuna monthly search proposes it (Wei 11/30: pre-approved range 4-8, step +-1, walk-forward + PBO, separate PR). No code default: a trading:config without it fails validateTradingConfig (Worker) and l4Distribution.max_positions (v1) is retired."
+        },
+        "position.executionQuoteMaxAgeMs": {
+          "owner": "trading:config",
+          "type": "object{book,l5Board,l5OddLot,signal: integer ms}",
+          "range": "book [500,10000], l5Board [500,30000], l5OddLot [500,60000], signal [5000,180000]",
+          "default": {
+            "book": 1500,
+            "l5Board": 3000,
+            "l5OddLot": 10000,
+            "signal": 90000
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT",
+          "optuna": false,
+          "note": "PAPER-EXEC-FILL-GAP E3: the one owner of execution-time quote freshness (book, L5 board, L5 odd-lot, swing signal; replaces env EXECUTION_BOOK_MAX_AGE_MS, the odd-lot quote age env and the swing 90 s literal). Absent from the merged config until set (Paper grant identity); absent reads the default, which equals the pre-E3 values, so leaving it unset changes no decision. All four fields or none; an invalid value fails closed. Not in any Optuna search space. Pre-trade stale_quote DEFER and L4 account valuation stay on position.maxQuoteAgeMs."
         }
       }
     },

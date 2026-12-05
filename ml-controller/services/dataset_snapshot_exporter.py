@@ -16,6 +16,9 @@ import polars as pl
 
 from services.d1_domain_client import D1DataDomain, client_for_domain, client_proxy_for_domain
 from services.dataset_snapshots import build_dataset_snapshot_manifest, upsert_dataset_snapshot_manifest
+from services.news_sentiment_buckets import (
+    NEWS_BACKFILL_LIKE, cutoff_tw_time, fold_read_start, fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_sql,
+)
 
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
@@ -107,12 +110,14 @@ def _query_date_range(
     bind_shape: tuple[str, ...] = ("start", "end"),
     first_date_sql: str | None = None,
     query_workers: int | None = None,
+    bind_values: dict[str, Any] | None = None,
 ) -> tuple[pl.DataFrame, int]:
     """Read [start_date, end_date] in date chunks; returns the rows and the D1 query count.
 
     The result rows equal the concatenation of one read per `chunk_days` chunk, in order.
     `read_chunk_days` lets one D1 read cover several of those chunks (fewer queries);
-    `bind_shape` lists the chunk bound each SQL placeholder takes.
+    `bind_shape` lists the chunk bound each SQL placeholder takes; `bind_values` names extra
+    constant binds `bind_shape` can list besides "start" and "end".
     `first_date_sql` returns the table's smallest date as `d`: a chunk that ends before it
     holds no D1 row, so it is not read. The chunk grid and the archive read are unchanged.
     `query_workers` caps the threads below the export's general worker count.
@@ -131,7 +136,7 @@ def _query_date_range(
         chunks = [] if first_date is None else [chunk for chunk in chunks if chunk[1] >= str(first_date)]
 
     def read(chunk: tuple[str, str]) -> pl.DataFrame | None:
-        bounds = {"start": chunk[0], "end": chunk[1]}
+        bounds = {**(bind_values or {}), "start": chunk[0], "end": chunk[1]}
         rows = query_client.query(sql, [bounds[name] for name in bind_shape], timeout=120.0)
         if not rows:
             return None
@@ -435,31 +440,32 @@ def _query_market_risk(start_date: str, end_date: str) -> pl.DataFrame:
     ))
 
 
-# date(published_at) alone cannot seek, so every chunk scanned news (2026-11-18: ~2,700 scans a
-# day). The raw range is a superset of the date() range for ISO text with a UTC offset under a day
-# (its first ten characters are its local date, at most one day from date()); date() stays as the
-# exact filter. Binds: chunk start, end, start, end.
-SENTIMENT_SCORES_SQL = """
-        SELECT stock_id, date(published_at) as date,
-               AVG(CASE sentiment WHEN 'positive' THEN 1 WHEN 'negative' THEN -1 ELSE 0 END) as score
-        FROM news
-        WHERE published_at >= date(?, '-1 day') AND published_at < date(?, '+2 day')
-          AND date(published_at) >= ? AND date(published_at) <= ?
-        GROUP BY stock_id, date(published_at)
-        ORDER BY stock_id, date
-        """
+# Same trading-day buckets and visibility as serving (payload_builder._bulk_load_sentiment): see
+# services/news_sentiment_buckets.py. Chunks split the known TW date, so every (stock, date, side of
+# the cutoff) group lands in exactly one read; the published_at text range seeks idx_news_published_id.
+SENTIMENT_SCORES_SQL = sentiment_group_sql()
+SENTIMENT_SCORES_BIND_SHAPE = ("cutoff_time", "start", "end", "cutoff", "cutoff", "start", "end", "backfill")
 
 
-def _query_sentiment_scores(start_date: str, end_date: str, chunk_days: int) -> tuple[pl.DataFrame, int]:
-    return _query_date_range(
+def _query_sentiment_scores(start_date: str, end_date: str, chunk_days: int,
+                            read_holiday=None) -> tuple[pl.DataFrame, int]:
+    """Columns stock_id, date (TW trading day), score; nothing ingested after end_date's cutoff."""
+    groups, queries = _query_date_range(
         SENTIMENT_SCORES_SQL,
-        start_date,
+        fold_read_start(start_date),
         end_date,
         chunk_days,
         query_client=MARKET_D1_CLIENT,
         read_chunk_days=MARKET_READ_CHUNK_DAYS,
-        bind_shape=("start", "end", "start", "end"),
+        bind_shape=SENTIMENT_SCORES_BIND_SHAPE,
+        bind_values={"cutoff_time": cutoff_tw_time(), "cutoff": sentiment_cutoff_utc(end_date),
+                     "backfill": NEWS_BACKFILL_LIKE},
     )
+    folded = fold_sentiment_groups(groups.to_dicts() if not groups.is_empty() else [],
+                                   start=start_date, end=end_date, read_holiday=read_holiday)
+    rows = [{"stock_id": sid, "date": item["date"], "score": item["score"]}
+            for sid in sorted(folded) for item in folded[sid]]
+    return (pl.DataFrame(rows) if rows else pl.DataFrame()), queries
 
 
 def _query_monthly_revenue(start_date: str, end_date: str) -> pl.DataFrame:

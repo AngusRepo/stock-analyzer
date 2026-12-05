@@ -961,35 +961,6 @@ def _bulk_load_chips(
     return grouped
 
 
-# Rows a manual backfill wrote (worker twNewsIngest.ts) carry this source suffix; PIT reads skip them.
-NEWS_BACKFILL_SOURCE_SUFFIX = ":backfill"
-
-# Groups news by (stock, TW calendar date, after the evening cutoff); _bulk_load_sentiment folds the
-# groups into TW trading-day buckets. The raw published_at range seeks idx_news_stock_date; the two
-# julianday() filters are the exact point-in-time bounds. Binds: cutoff TW time, chunk ids...,
-# as_of (lower), as_of (upper), cutoff UTC, cutoff UTC, backfill LIKE pattern.
-SENTIMENT_BUCKET_SQL = (
-    "SELECT stock_id, date(published_at, '+8 hours') AS tw_date, "
-    "       CASE WHEN time(published_at, '+8 hours') > ? THEN 1 ELSE 0 END AS after_cutoff, "
-    "       SUM(CASE sentiment WHEN 'positive' THEN 1 WHEN 'negative' THEN -1 ELSE 0 END) AS score_sum, "
-    "       COUNT(*) AS n "
-    "FROM news WHERE stock_id IN ({placeholders}) "
-    "AND published_at >= date(?, '-181 days') "
-    "AND published_at < date(?, '+2 days') "
-    "AND julianday(published_at) <= julianday(?) "
-    "AND julianday(created_at) <= julianday(?) "
-    "AND COALESCE(source, '') NOT LIKE ? "
-    "GROUP BY stock_id, tw_date, after_cutoff "
-    "ORDER BY stock_id ASC, tw_date ASC"
-)
-
-
-def sentiment_cutoff_utc(as_of_date: str) -> str:
-    """The evening payload freeze of `as_of_date` (chip_pit.RULE_CUTOFF_TW, Taiwan time) in UTC ISO."""
-    from services.chip_pit import rule_cutoff
-    return rule_cutoff(as_of_date).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def _bulk_load_sentiment(
     stock_ids: list[int],
     limit: int = 90,
@@ -997,55 +968,29 @@ def _bulk_load_sentiment(
     as_of_date: str,
     read_holiday=None,
 ) -> dict[int, list[dict]]:
-    """Daily news sentiment per stock on Taiwan trading days, point-in-time at as_of's evening cutoff.
+    """Daily news sentiment per stock on Taiwan trading days, visible at as_of's evening cutoff.
 
-    Bucket: a row published at Taiwan time t belongs to t's TW date when that date is a trading day and
-    t is at or before the 21:45 evening cutoff (chip_pit.RULE_CUTOFF_TW), otherwise to the next trading
-    day. Visible: published_at and created_at (first ingest) at or before the cutoff of as_of_date, so a
-    replay sees exactly what the evening run could; backfilled rows are never read. Calendar: weekend +
-    holiday: KV (tw_trading_calendar, strict). Pass one memoized `read_holiday` across chunks.
+    Same buckets as the training snapshot (services/news_sentiment_buckets.py): a row counts on the
+    trading day whose 21:45 cutoff first follows max(published_at, created_at); backfilled rows and
+    rows ingested more than NEWS_MAX_INGEST_LAG_DAYS late never count. Window: buckets in
+    [as_of - 181 days, as_of]. Pass one memoized `read_holiday` across chunks.
     """
     if not stock_ids:
         return {}
-    from services.chip_pit import RULE_CUTOFF_TW
-    from services.tw_trading_calendar import is_trading_day, memoized_reader, next_trading_day
-    date.fromisoformat(as_of_date)
+    from services.news_sentiment_buckets import (
+        fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_binds, sentiment_group_sql,
+    )
+    tw_lo = (date.fromisoformat(as_of_date) - timedelta(days=181)).isoformat()
     cutoff_utc = sentiment_cutoff_utc(as_of_date)
-    cutoff_tw = RULE_CUTOFF_TW + ":00"
     rows: list[dict] = []
     for chunk in _d1_bind_chunks(stock_ids):
-        placeholders = ",".join("?" * len(chunk))
         rows.extend(MARKET_D1_CLIENT.query(
-            SENTIMENT_BUCKET_SQL.format(placeholders=placeholders),
-            [cutoff_tw, *chunk, as_of_date, as_of_date, cutoff_utc, cutoff_utc, "%" + NEWS_BACKFILL_SOURCE_SUFFIX],
+            sentiment_group_sql(",".join("?" * len(chunk))),
+            sentiment_group_binds(tw_lo, as_of_date, cutoff_utc, chunk),
             timeout=60.0,
         ))
-    reader = read_holiday or memoized_reader()
-    tw_dates = sorted({str(r["tw_date"]) for r in rows if r.get("tw_date")})
-    # Warm the holiday cache in parallel (one KV read per weekday); the bucket walk below is then local.
-    weekdays = [d for d in tw_dates if date.fromisoformat(d).weekday() < 5]
-    if weekdays:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            list(executor.map(lambda d: reader("holiday:" + d), weekdays))
-    bucket_of: dict[tuple[str, int], str] = {}
-    sums: dict[int, dict[str, list[float]]] = {}
-    for r in rows:
-        sid = r["stock_id"]
-        key = (str(r["tw_date"]), int(r["after_cutoff"] or 0))
-        if key not in bucket_of:
-            day, late = key
-            bucket_of[key] = day if not late and is_trading_day(day, read_holiday=reader) else next_trading_day(day, read_holiday=reader)
-        bucket = bucket_of[key]
-        if bucket > as_of_date:
-            continue
-        acc = sums.setdefault(sid, {}).setdefault(bucket, [0.0, 0.0])
-        acc[0] += float(r["score_sum"] or 0)
-        acc[1] += float(r["n"] or 0)
-    grouped: dict[int, list[dict]] = {sid: [] for sid in stock_ids}
-    for sid, by_day in sums.items():
-        if sid in grouped:
-            grouped[sid] = [{"date": day, "score": total / count}
-                            for day, (total, count) in sorted(by_day.items()) if count > 0]
+    folded = fold_sentiment_groups(rows, start=tw_lo, end=as_of_date, read_holiday=read_holiday)
+    grouped: dict[int, list[dict]] = {sid: folded.get(sid, []) for sid in stock_ids}
     for sid in grouped:
         if len(grouped[sid]) > limit:
             grouped[sid] = grouped[sid][-limit:]

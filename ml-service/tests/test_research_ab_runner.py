@@ -13,18 +13,25 @@ from app import research_arms
 
 
 class Blob:
-    def __init__(self, store, name):
-        self.store, self.name = store, name
+    """GCS-like: every write bumps the object's generation; if_generation_match=0 means "no object yet"."""
+
+    def __init__(self, store, name, generation=None):
+        self.store, self.name, self.generation = store, name, generation
 
     def exists(self):
         return self.name in self.store.values
 
-    def download_as_bytes(self):
+    def download_as_bytes(self, if_generation_match=None):
+        if if_generation_match is not None and if_generation_match != self.store.generation(self.name):
+            raise RuntimeError("precondition failed")
         return self.store.values[self.name]
 
     def upload_from_string(self, body, content_type=None, if_generation_match=None):
-        if if_generation_match == 0 and self.name in self.store.values:
+        if self.store.before_upload:
+            self.store.before_upload(self.name, if_generation_match)
+        if if_generation_match is not None and if_generation_match != self.store.generation(self.name):
             raise RuntimeError("precondition failed")
+        self.store.generations[self.name] = self.store.generation(self.name) + 1
         self.store.values[self.name] = body if isinstance(body, bytes) else body.encode()
         self.store.writes.append(self.name)
 
@@ -32,9 +39,16 @@ class Blob:
 class Bucket:
     def __init__(self, values=None):
         self.values, self.writes, self.name = dict(values or {}), [], "b"
+        self.generations, self.before_upload = {}, None
+
+    def generation(self, name):  # objects seeded or written straight into values are generation 1
+        return self.generations.get(name, 1) if name in self.values else 0
 
     def blob(self, name):
         return Blob(self, name)
+
+    def get_blob(self, name):
+        return Blob(self, name, self.generation(name)) if name in self.values else None
 
 
 def oof_bytes(dates, symbols, scores, targets, model):
@@ -287,3 +301,95 @@ def test_plan_orders_whole_arms_first_in_registry_order():
                    | {"family_payloads": {"GNN": {}, "TabM": {}}})
     assert [(j["alias"], j["fold_id"]) for j in jobs] == [("GNN_LEAKY", "w0"), ("GNN_LEAKY", "w1"),
                                                          ("TabM_SCALEMAD", "w0"), ("TabM_SCALEMAD", "w1")]
+
+
+# ------------------------------------------------------------------------------------------------ receipt write-once
+RECEIPT = rr.receipt_path("c", "GNN_LEAKY", "w0")
+
+
+def _status(bucket, path=RECEIPT):
+    return json.loads(bucket.values[path])["status"]
+
+
+@pytest.mark.parametrize("stale", ["cancelled", "failed", "timeout_deadline"])
+def test_a_ready_receipt_replaces_a_stale_non_ready_one_on_its_generation(stale):
+    bucket = Bucket({RECEIPT: json.dumps({"status": stale}).encode()})
+    seen = []
+    bucket.before_upload = lambda name, match: seen.append(match)
+    rr._put(bucket, RECEIPT, {"status": "ready", "run": 2}, once=True)
+    assert _status(bucket) == "ready" and seen == [0, 1]  # create refused, then replaced on generation 1
+
+
+def test_an_existing_ready_receipt_wins_and_is_never_overwritten():
+    bucket = Bucket({RECEIPT: json.dumps({"status": "ready", "run": 1}).encode()})
+    rr._put(bucket, RECEIPT, {"status": "ready", "run": 2}, once=True)
+    assert json.loads(bucket.values[RECEIPT])["run"] == 1 and bucket.writes == []
+
+
+def test_no_object_creates_the_ready_receipt():
+    bucket = Bucket()
+    rr._put(bucket, RECEIPT, {"status": "ready"}, once=True)
+    assert _status(bucket) == "ready" and bucket.generation(RECEIPT) == 1
+
+
+def test_non_ready_receipts_keep_the_plain_overwrite():
+    bucket = Bucket({RECEIPT: json.dumps({"status": "ready"}).encode()})
+    rr._put(bucket, RECEIPT, {"status": "cancelled"})
+    assert _status(bucket) == "cancelled"
+
+
+def _race(bucket, concurrent_status):
+    def writer(name, match):
+        if match not in (None, 0):  # our conditional replace: a concurrent writer lands first
+            bucket.before_upload = None
+            bucket.blob(name).upload_from_string(json.dumps({"status": concurrent_status, "run": "other"}))
+    bucket.before_upload = writer
+
+
+def test_a_generation_race_lost_to_a_ready_receipt_keeps_that_receipt():
+    bucket = Bucket({RECEIPT: json.dumps({"status": "cancelled"}).encode()})
+    _race(bucket, "ready")
+    rr._put(bucket, RECEIPT, {"status": "ready", "run": "mine"}, once=True)
+    assert json.loads(bucket.values[RECEIPT]) == {"status": "ready", "run": "other"}
+
+
+def test_a_generation_race_lost_to_a_non_ready_receipt_raises():
+    bucket = Bucket({RECEIPT: json.dumps({"status": "cancelled"}).encode()})
+    _race(bucket, "failed")
+    with pytest.raises(RuntimeError, match="precondition failed"):
+        rr._put(bucket, RECEIPT, {"status": "ready", "run": "mine"}, once=True)
+    assert json.loads(bucket.values[RECEIPT])["run"] == "other"
+
+
+def test_a_failed_create_with_no_object_raises():
+    bucket = Bucket()
+
+    def down(name, match):
+        raise ConnectionError("gcs down")
+    bucket.before_upload = down
+    with pytest.raises(ConnectionError):
+        rr._put(bucket, RECEIPT, {"status": "ready"}, once=True)
+
+
+def test_a_rerun_replaces_a_cancelled_receipt_and_the_next_run_reuses_it():
+    # 12/05: the first run left cancelled receipts; the rerun trained the fold but its ready receipt was dropped.
+    bucket = Bucket({"r33/monthly_candidates/c/bundle.json": b"{}",
+                     RECEIPT: json.dumps({"status": "cancelled", "error": "runner_cancelled"}).encode()})
+    clock = Clock()
+    launch, calls, _ = launcher(bucket, clock)
+    go(request(), bucket, clock, launch)
+    assert _status(bucket) == "ready"
+    go(request(), bucket, clock, launch)
+    assert len(calls) == 1
+
+
+def test_a_lost_race_to_a_non_ready_receipt_is_recorded_as_a_receipt_write_error():
+    bucket = Bucket({RECEIPT: json.dumps({"status": "cancelled"}).encode()})
+    clock = Clock()
+    launch, _, _ = launcher(bucket, clock)
+    _race(bucket, "failed")
+    job = rr.plan(request())[0]
+    receipt = asyncio.run(rr._run_job(job, launch=launch, cohort_id="c", bucket=bucket, deadline=clock() + 86400,
+                                      clock=clock))
+    assert receipt["status"] == "ready" and receipt["receipt_write_error"].startswith("RuntimeError:")
+    assert _status(bucket) == "failed"

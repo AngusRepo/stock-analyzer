@@ -263,9 +263,17 @@ def market_conditioner(payload: dict | None) -> dict | None:
     return conditioner
 
 
+# Arms the monthly run trains when the payload names none (Wei 2026-12-05, after the tr60-te21 cohort's
+# arm_eval): the four with a positive read on the sealed roster (NOETF / TabM_SCALEMAD swaps, TimeXer_MKT16 /
+# iTransformer_MKT9 add-ons) and the two ROBUST arms, whose CUDA median failure is fixed. The other nine stay
+# registered so an explicit research_arms list can still run them and earlier cohorts' receipts still resolve.
+DEFAULT_ARMS = ("LightGBM_NOETF", "TabM_SCALEMAD", "TimeXer_MKT16", "iTransformer_MKT9",
+                "PatchTST_ROBUST", "iTransformer_ROBUST")
+
+
 def enabled_arms(payload: dict | None) -> list[str]:
     """Arms a walk-forward payload runs: none when research_arms_disabled, else the explicit
-    research_arms list (unknown names raise), else every registered arm."""
+    research_arms list (unknown names raise), else DEFAULT_ARMS in registry order."""
     payload = payload or {}
     if payload.get("research_arms_disabled"):
         return []
@@ -274,7 +282,7 @@ def enabled_arms(payload: dict | None) -> list[str]:
     unknown = [name for name in names if name not in arms]
     if unknown:
         raise ValueError("research_arm_unknown:" + ",".join(unknown))
-    return list(dict.fromkeys(names)) if names else list(arms)
+    return list(dict.fromkeys(names)) if names else [name for name in arms if name in DEFAULT_ARMS]
 
 
 # T5 (NEW-64): the training image's library versions, recorded (never checked) next to the evidence.

@@ -70,6 +70,8 @@ def test_formal_manifest_and_result_identical_with_arms_on_off_or_failing(monkey
 
 
 def test_arms_spawned_once_after_publication_with_the_formal_fold_payloads(monkeypatch, timexer_roster):
+    # every registered arm, not only the monthly DEFAULT_ARMS: the orchestration contract covers them all
+    monkeypatch.setattr(research_arms, "DEFAULT_ARMS", tuple(research_arms.RESEARCH_ARMS))
     _, seen = _run(monkeypatch)
     assert len(seen["spawns"]) == 1 and seen["published_at_spawn"] == [True]
     request = seen["spawns"][0]

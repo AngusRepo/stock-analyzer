@@ -291,6 +291,39 @@ function compositeStatus(p: Parsed): string | undefined {
 
 // ── 各 job formatter ─────────────────────────────────────────────────
 
+function twNewsZh(p: Parsed): string | undefined {
+  const failed = /^tw_news_ingest_failed (\S+)/.exec(p.raw)
+  if (!failed && !/^tw_news_ingest /.test(p.raw)) return undefined
+  const mode = /mode=(evening|premarket|official_daily)/.exec(p.raw)?.[1]
+  const modeZh: Record<string, string> = { evening: '晚盤', premarket: '盤前', official_daily: '每日官方重大訊息' }
+  if (/skipped=covered_by_premarket/.test(p.raw)) return '交易日由盤前抓取涵蓋，每日官方重大訊息不另抓'
+  const label: Record<string, string> = { cnyes: '鉅亨', twse: '上市重大訊息', tpex: '上櫃重大訊息' }
+  const parts = [...p.raw.matchAll(/(cnyes|twse|tpex)=http(\S+) articles=(\d+) mapped=(\d+) rows=\d+ written=(\d+)(?: pages=\d+)?(?: report=(\S+))?/g)]
+    .map(([, src, http, articles, mapped, written, report]) => http === '200'
+      ? `${label[src]} ${n(articles)} 篇（對到個股 ${n(mapped)}、新寫入 ${n(written)}${report && report !== 'none' ? `、出表 ${report}` : ''}）`
+      : `${label[src]} 抓取失敗${/^\d{3}$/.test(http) ? `（HTTP ${http}）` : ''}`)
+  const why = (reason: string) => {
+    const http = /^http_?(\d{3})/.exec(reason)?.[1]
+    if (http) return ` HTTP ${http}`
+    if (reason === 'zero_articles') return '交易日 0 篇'
+    if (reason === 'zero_mapped' || reason === 'zero_rows') return '交易日沒有對到任何個股'
+    const stale = /^stale_report:(\S+)<(\S+)$/.exec(reason)
+    if (stale) return `檔案過期（出表 ${stale[1]}，應不早於 ${stale[2]}）`
+    if (reason === 'empty_unverifiable') return '檔案為空且無法確認是否已更新'
+    if (reason === 'report_date_missing') return '缺出表日期'
+    if (/^transport/.test(reason)) return '連線失敗'
+    if (/^page_cap/.test(reason)) return '頁數超過上限'
+    if (/^(schema|non_json|invalid_json)/.test(reason)) return '回應格式不符'
+    return '抓取失敗'
+  }
+  const reasons = failed?.[1].split(',').map((item) => {
+    const [src, ...rest] = item.split(':')
+    return `${label[src] ?? '來源'}${why(rest.join(':'))}`
+  })
+  return join(`台股新聞抓取${failed ? '失敗' : '完成'}${mode ? `（${modeZh[mode]}）` : ''}`,
+    reasons && reasons.join('、'), parts.join('、') || undefined)
+}
+
 const FORMATTERS: Record<string, Formatter> = {
   'pre-market-warmup': (p) => {
     const raw = p.raw
@@ -586,31 +619,9 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
   },
 
-  'tw-news-ingest': (p) => {
-    const failed = /^tw_news_ingest_failed (\S+)/.exec(p.raw)
-    if (!failed && !/^tw_news_ingest /.test(p.raw)) return undefined
-    const slot = /slot=(evening|premarket)/.exec(p.raw)?.[1]
-    const label: Record<string, string> = { cnyes: '鉅亨', twse: '上市重大訊息', tpex: '上櫃重大訊息' }
-    const parts = [...p.raw.matchAll(/(cnyes|twse|tpex)=http(\S+) articles=(\d+) mapped=(\d+) rows=\d+ written=(\d+)/g)]
-      .map(([, src, http, articles, mapped, written]) => http === '200'
-        ? `${label[src]} ${n(articles)} 篇（對到個股 ${n(mapped)}、新寫入 ${n(written)}）`
-        : `${label[src]} 抓取失敗${/^\d{3}$/.test(http) ? `（HTTP ${http}）` : ''}`)
-    const why = (reason: string) => {
-      const http = /^http_?(\d{3})/.exec(reason)?.[1]
-      if (http) return ` HTTP ${http}`
-      if (reason === 'zero_articles') return '交易日 0 篇'
-      if (/^transport/.test(reason)) return '連線失敗'
-      if (/^page_cap/.test(reason)) return '頁數超過上限'
-      if (/^(schema|non_json|invalid_json)/.test(reason)) return '回應格式不符'
-      return '抓取失敗'
-    }
-    const reasons = failed?.[1].split(',').map((item) => {
-      const [src, ...rest] = item.split(':')
-      return `${label[src] ?? '來源'}${why(rest.join(':'))}`
-    })
-    return join(`台股新聞抓取${failed ? '失敗' : '完成'}${slot ? `（${slot === 'evening' ? '晚盤' : '盤前'}）` : ''}`,
-      reasons && reasons.join('、'), parts.join('、') || undefined)
-  },
+  'tw-news-ingest': (p) => twNewsZh(p),
+  'tw-news-ingest-premarket': (p) => twNewsZh(p),
+  'tw-news-official-daily': (p) => twNewsZh(p),
 
   'paper-or-range-audit': (p) => {
     if (/^paper_or_range_audit_daily_not_ready /.test(p.raw))
@@ -631,7 +642,8 @@ const FORMATTERS: Record<string, Formatter> = {
     if (wait) return wait
     const bias = p.map.get('bias')
     if (!bias) return undefined
-    return `新聞分析：市場情緒${BIAS_ZH[bias] ?? '見明細'}（信心 ${p.map.get('conf') ?? '?'}），${n(p.map.get('factors')) ?? 0} 個關鍵因素`
+    const warned = /\bwarnings=\S*us_macro_feed_failed/.test(p.raw) ? '；警告：美股總經新聞來源抓取失敗，只用已存的台股新聞' : ''
+    return `新聞分析：市場情緒${BIAS_ZH[bias] ?? '見明細'}（信心 ${p.map.get('conf') ?? '?'}），${n(p.map.get('factors')) ?? 0} 個關鍵因素${warned}`
   },
 
   'morning-setup': (p) => {

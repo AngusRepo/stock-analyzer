@@ -12,7 +12,10 @@
  * PIT readers (created_at <= cutoff) never see an article before it was ingested. Backfilled rows
  * carry a `:backfill` source suffix so PIT training reads can exclude them.
  *
- * Every source failure, and a trading day with zero articles from any source, fails the run.
+ * Health: any source failure fails the run. cnyes must return mapped articles on a trading day. The
+ * official files are judged by freshness, not by count: TWSE publishes every calendar day (~05:24 TW,
+ * the previous day's announcements, 出表日期 = today), TPEx on trading days with a lag, so the
+ * official sources are also read on weekends and holidays (task tw-news-official-daily).
  */
 import { analyzeSentiment } from './news'
 import { databaseForDataDomain } from './dataDomainRegistry'
@@ -36,6 +39,10 @@ export const CNYES_MAX_PAGES = 60 // ~4 pages a trading day; a 10-day closure st
 export const TWSE_MATERIAL_URL = 'https://openapi.twse.com.tw/v1/opendata/t187ap04_L'
 export const TPEX_MATERIAL_DATASET = 'mopsfin_t187ap04_O'
 export const TW_NEWS_BACKFILL_MAX_DAYS = 14
+/** TWSE t187ap04_L is regenerated around 05:24 TW; from this TW minute on, 出表日期 must be today. */
+export const TWSE_REPORT_READY_TW_MINUTE = 6 * 60
+/** TPEx mopsfin_t187ap04_O publishes on trading days and lags; its Date may trail by this many trading days. */
+export const TPEX_REPORT_MAX_LAG_TRADING_DAYS = 2
 const FETCH_TIMEOUT_MS = 20_000
 const INSERT_CHUNK = 50
 const SUMMARY_MAX = 400
@@ -137,6 +144,20 @@ async function sha256Hex(text: string): Promise<string> {
  * the MOPS site must not be crawled, so the dedupe key is a URN (frontend renders it as text; the
  * news-analyst evidence filter only takes http(s) links).
  */
+/** Latest report date of an official file (TWSE 出表日期, TPEx Date) as YYYY-MM-DD; null when no row carries one. */
+export function officialReportDate(body: unknown): string | null {
+  if (!Array.isArray(body)) return null
+  let latest: string | null = null
+  for (const raw of body) {
+    if (!raw || typeof raw !== 'object') continue
+    const row = raw as Record<string, unknown>
+    const iso = rocDateTimeToIso(row['出表日期'] ?? row.Date, '120000')
+    const day = iso ? new Date(Date.parse(iso) + 8 * 3600_000).toISOString().slice(0, 10) : null
+    if (day && (!latest || day > latest)) latest = day
+  }
+  return latest
+}
+
 export async function parseOfficialMaterialRows(body: unknown, venue: 'twse' | 'tpex'): Promise<TwNewsArticle[]> {
   if (!Array.isArray(body)) throw new TwNewsSourceError(venue, 200, 'schema:not_array')
   const out: TwNewsArticle[] = []
@@ -186,7 +207,11 @@ async function fetchJson(source: TwNewsSourceKey, url: string, fetcher: Fetcher)
   }
 }
 
-export interface SourceFetch { source: TwNewsSourceKey; http: number | null; articles: TwNewsArticle[]; pages?: number; error?: string }
+export interface SourceFetch {
+  source: TwNewsSourceKey; http: number | null; articles: TwNewsArticle[]; pages?: number; error?: string
+  /** Official files: raw row count and latest report date (freshness, not count, decides health). */
+  rawRows?: number; reportDate?: string | null
+}
 
 /** Every cnyes tw_stock article published in [startSec, endSec]; the fixed endAt keeps pages stable. */
 export async function fetchCnyesWindow(startSec: number, endSec: number, fetcher: Fetcher = paperExecutionFetch,
@@ -213,7 +238,8 @@ export async function fetchCnyesWindow(startSec: number, endSec: number, fetcher
 
 export async function fetchTwseMaterial(fetcher: Fetcher = paperExecutionFetch): Promise<SourceFetch> {
   const body = await fetchJson('twse', TWSE_MATERIAL_URL, fetcher)
-  return { source: 'twse', http: 200, articles: await parseOfficialMaterialRows(body, 'twse') }
+  return { source: 'twse', http: 200, articles: await parseOfficialMaterialRows(body, 'twse'),
+    rawRows: Array.isArray(body) ? body.length : 0, reportDate: officialReportDate(body) }
 }
 
 export async function fetchTpexMaterial(options: { controllerUrl?: string; controllerSecret?: string; fetcher?: Fetcher }): Promise<SourceFetch> {
@@ -227,7 +253,8 @@ export async function fetchTpexMaterial(options: { controllerUrl?: string; contr
     }
     throw error
   }
-  return { source: 'tpex', http: 200, articles: await parseOfficialMaterialRows(body, 'tpex') }
+  return { source: 'tpex', http: 200, articles: await parseOfficialMaterialRows(body, 'tpex'),
+    rawRows: Array.isArray(body) ? body.length : 0, reportDate: officialReportDate(body) }
 }
 
 function failedFetch(source: TwNewsSourceKey, error: unknown): SourceFetch {
@@ -249,6 +276,8 @@ export interface SourceStats {
   written: number
   pages?: number
   error?: string
+  rawRows?: number
+  reportDate?: string | null
 }
 
 export const TW_NEWS_INSERT_SQL = `INSERT OR IGNORE INTO news (stock_id, title, url, source, sentiment, published_at, summary)
@@ -284,21 +313,62 @@ async function storeArticles(env: Bindings, fetched: SourceFetch[], options: { b
       written += results.reduce((sum, r) => sum + Number(r.meta?.changes ?? 0), 0)
     }
     stats.push({ source: f.source, http: f.http, articles: f.articles.length, mapped, rows: statements.length, written,
-      ...(f.pages != null ? { pages: f.pages } : {}), ...(f.error ? { error: f.error } : {}) })
+      ...(f.pages != null ? { pages: f.pages } : {}), ...(f.error ? { error: f.error } : {}),
+      ...(f.rawRows != null ? { rawRows: f.rawRows } : {}), ...(f.reportDate !== undefined ? { reportDate: f.reportDate } : {}) })
   }
   return stats
 }
 
 export function formatTwNewsStats(stats: SourceStats[]): string {
   return stats.map((s) => `${s.source}=http${s.http ?? 'none'} articles=${s.articles} mapped=${s.mapped} rows=${s.rows}`
-    + ` written=${s.written}${s.pages != null ? ` pages=${s.pages}` : ''}${s.error ? ` error=${s.error}` : ''}`).join(' | ')
+    + ` written=${s.written}${s.pages != null ? ` pages=${s.pages}` : ''}`
+    + `${s.reportDate !== undefined ? ` report=${s.reportDate ?? 'none'}` : ''}${s.error ? ` error=${s.error}` : ''}`).join(' | ')
 }
 
-/** Error when any source failed, or on a trading day when any source returned zero articles. */
-export function twNewsFailures(stats: SourceStats[], tradingDay: boolean): string[] {
-  return stats.flatMap((s) => s.error || s.http == null || s.http < 200 || s.http >= 300
-    ? [`${s.source}:${s.error ?? `http_${s.http}`}`]
-    : tradingDay && s.articles === 0 ? [`${s.source}:zero_articles`] : [])
+/** What a healthy run must show, from the TW calendar at run time. */
+export interface TwNewsHealthContext {
+  tradingDay: boolean
+  /** Oldest acceptable TWSE 出表日期 / TPEx Date. */
+  twseMinReport: string
+  tpexMinReport: string
+  /** The TWSE file holds the previous calendar day's announcements; empty is normal when that day was closed. */
+  twseEmptyAllowed: boolean
+}
+
+export async function twNewsHealthContext(kv: KVNamespace, nowMs: number): Promise<TwNewsHealthContext> {
+  const today = twDateOf(nowMs)
+  const twMinute = Math.floor(((nowMs + TW_OFFSET_MS) % DAY_MS) / 60_000)
+  const twseMinReport = twMinute >= TWSE_REPORT_READY_TW_MINUTE ? today : shiftDate(today, -1)
+  let tpexMinReport = today
+  for (let i = 0; i < TPEX_REPORT_MAX_LAG_TRADING_DAYS; i++) tpexMinReport = await previousTwTradingDay(kv, tpexMinReport)
+  return {
+    tradingDay: !await twClosed(kv, today),
+    twseMinReport,
+    tpexMinReport,
+    twseEmptyAllowed: await twClosed(kv, shiftDate(twseMinReport, -1)),
+  }
+}
+
+/**
+ * Failures of a run: any source error or non-2xx; cnyes on a trading day with zero articles, zero
+ * mapped articles or zero rows; an official file whose report date is stale (count does not matter),
+ * or that is empty when announcements were due (an empty file carries no report date to judge).
+ */
+export function twNewsFailures(stats: SourceStats[], ctx: TwNewsHealthContext): string[] {
+  return stats.flatMap((s): string[] => {
+    if (s.error || s.http == null || s.http < 200 || s.http >= 300) return [`${s.source}:${s.error ?? `http_${s.http}`}`]
+    if (s.source === 'cnyes') {
+      if (!ctx.tradingDay) return []
+      if (s.articles === 0) return ['cnyes:zero_articles']
+      if (s.mapped === 0) return ['cnyes:zero_mapped']
+      if (s.rows === 0) return ['cnyes:zero_rows']
+      return []
+    }
+    const min = s.source === 'twse' ? ctx.twseMinReport : ctx.tpexMinReport
+    if ((s.rawRows ?? s.articles) === 0) return s.source === 'twse' && ctx.twseEmptyAllowed ? [] : [`${s.source}:empty_unverifiable`]
+    if (!s.reportDate) return [`${s.source}:report_date_missing`]
+    return s.reportDate < min ? [`${s.source}:stale_report:${s.reportDate}<${min}`] : []
+  })
 }
 
 // ─── calendar / window ───────────────────────────────────────────────────────
@@ -308,6 +378,10 @@ const TW_OFFSET_MS = 8 * 3600_000
 
 function twDateOf(ms: number): string {
   return new Date(ms + TW_OFFSET_MS).toISOString().slice(0, 10)
+}
+
+function shiftDate(date: string, days: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10)
 }
 
 async function twClosed(kv: KVNamespace, date: string): Promise<boolean> {
@@ -326,65 +400,62 @@ export async function previousTwTradingDay(kv: KVNamespace, date: string): Promi
   throw new Error(`tw_news_previous_trading_day_unresolved:${date}`)
 }
 
-export type TwNewsSlot = 'evening' | 'premarket'
-
-export function parseTwNewsSlot(value: unknown): TwNewsSlot {
-  if (value === 'evening' || value === 'premarket') return value
-  throw new Error(`tw_news_ingest_slot_invalid:${String(value ?? 'missing')}`)
-}
-
 /**
- * Run-log business date. The evening run serves its own date X; the premarket run on T serves the
- * chain of the previous trading day X (sourceDate business_date, deadline next_trading_day 06:40).
+ * evening: X 21:30, before the 21:45 payload cutoff (task tw-news-ingest, stage on X).
+ * premarket: T 06:25, before news-analyst (task tw-news-ingest-premarket, trade_date stage on X).
+ * official_daily: every calendar day 06:25; on non-trading days only the official files (TWSE publishes
+ * on weekends too, and each file holds one day), on trading days a no-op (premarket covers it).
  */
-export async function resolveTwNewsIngestBusinessDate(
-  env: Pick<Bindings, 'KV'>, task: string, requestedDate: string | undefined, slot: string | undefined, nowMs = Date.now(),
-): Promise<string | undefined> {
-  if (requestedDate || task !== 'tw-news-ingest' || slot !== 'premarket') return requestedDate
-  return previousTwTradingDay(env.KV, twDateOf(nowMs))
-}
+export type TwNewsMode = 'evening' | 'premarket' | 'official_daily'
 
 // ─── entry points ────────────────────────────────────────────────────────────
 
 export interface TwNewsIngestResult { summary: string; stats: SourceStats[]; failures: string[]; tradingDay: boolean }
 
 /**
- * Scheduled ingest. Window: 00:00 TW of the previous trading day through now, so a run after a
+ * Scheduled ingest. cnyes window: 00:00 TW of the previous trading day through now, so a run after a
  * weekend or a long closure covers the whole gap; re-fetched rows are ignored by UNIQUE(stock_id,url).
+ * Whatever arrived is written before the run is failed.
  */
-export async function runTwNewsIngest(env: Bindings, input: { slot: TwNewsSlot; nowMs?: number; fetcher?: Fetcher }): Promise<TwNewsIngestResult> {
+export async function runTwNewsIngest(env: Bindings, input: { mode: TwNewsMode; nowMs?: number; fetcher?: Fetcher }): Promise<TwNewsIngestResult> {
   const nowMs = input.nowMs ?? Date.now()
   const today = twDateOf(nowMs)
-  const tradingDay = !await twClosed(env.KV, today)
+  const ctx = await twNewsHealthContext(env.KV, nowMs)
+  if (input.mode === 'official_daily' && ctx.tradingDay) {
+    return { summary: `tw_news_ingest mode=official_daily trading_day=true skipped=covered_by_premarket`, stats: [], failures: [], tradingDay: true }
+  }
+  const fetcher = input.fetcher ?? paperExecutionFetch
+  const withCnyes = input.mode !== 'official_daily'
   const startDate = await previousTwTradingDay(env.KV, today)
   const startSec = Math.floor((Date.parse(`${startDate}T00:00:00+08:00`)) / 1000)
   const endSec = Math.floor(nowMs / 1000)
-  const fetcher = input.fetcher ?? paperExecutionFetch
-  const settled = await Promise.allSettled([
-    fetchCnyesWindow(startSec, endSec, fetcher),
-    fetchTwseMaterial(fetcher),
-    fetchTpexMaterial({ controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET, fetcher: input.fetcher }),
-  ])
-  const keys: TwNewsSourceKey[] = ['cnyes', 'twse', 'tpex']
-  const fetched = settled.map((r, i) => r.status === 'fulfilled' ? r.value : failedFetch(keys[i], r.reason))
-  // Write whatever arrived, then fail the run if anything was missing.
+  const jobs: Array<[TwNewsSourceKey, () => Promise<SourceFetch>]> = [
+    ...(withCnyes ? [['cnyes', () => fetchCnyesWindow(startSec, endSec, fetcher)] as [TwNewsSourceKey, () => Promise<SourceFetch>]] : []),
+    ['twse', () => fetchTwseMaterial(fetcher)],
+    ['tpex', () => fetchTpexMaterial({ controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET, fetcher: input.fetcher })],
+  ]
+  const settled = await Promise.allSettled(jobs.map(([, run]) => run()))
+  const fetched = settled.map((r, i) => r.status === 'fulfilled' ? r.value : failedFetch(jobs[i][0], r.reason))
   const stats = await storeArticles(env, fetched, { backfill: false })
-  const failures = twNewsFailures(stats, tradingDay)
-  const window = `${new Date(startSec * 1000).toISOString()}..${new Date(endSec * 1000).toISOString()}`
-  const summary = `tw_news_ingest slot=${input.slot} trading_day=${tradingDay} window=${window} | ${formatTwNewsStats(stats)}`
-  return { summary, stats, failures, tradingDay }
+  const failures = twNewsFailures(stats, ctx)
+  const window = withCnyes ? ` window=${new Date(startSec * 1000).toISOString()}..${new Date(endSec * 1000).toISOString()}` : ''
+  const summary = `tw_news_ingest mode=${input.mode} trading_day=${ctx.tradingDay}${window} | ${formatTwNewsStats(stats)}`
+  return { summary, stats, failures, tradingDay: ctx.tradingDay }
 }
 
 /**
- * Manual cnyes backfill of TW dates [from, to] (the official datasets keep no history). Rows carry the
- * `:backfill` suffix and today's created_at, so PIT reads of earlier dates never see them.
+ * Manual cnyes backfill of past TW dates [from, to] (the official datasets keep no history). `to` must
+ * be before today: today's articles belong to the scheduled runs, whose first ingest time is PIT. Rows
+ * carry the `:backfill` suffix, so PIT reads never count them.
  */
-export async function runTwNewsBackfill(env: Bindings, input: { from: string; to: string; fetcher?: Fetcher }): Promise<TwNewsIngestResult> {
+export async function runTwNewsBackfill(env: Bindings, input: { from: string; to: string; fetcher?: Fetcher; nowMs?: number }): Promise<TwNewsIngestResult> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.from) || !/^\d{4}-\d{2}-\d{2}$/.test(input.to) || input.from > input.to) {
     throw new Error('tw_news_backfill_range_invalid')
   }
+  const nowMs = input.nowMs ?? Date.now()
+  if (input.to >= twDateOf(nowMs)) throw new Error('tw_news_backfill_range_includes_today')
   const startMs = Date.parse(`${input.from}T00:00:00+08:00`)
-  const endMs = Math.min(Date.parse(`${input.to}T23:59:59+08:00`), Date.now())
+  const endMs = Date.parse(`${input.to}T23:59:59+08:00`)
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) throw new Error('tw_news_backfill_range_invalid')
   if (endMs - startMs > TW_NEWS_BACKFILL_MAX_DAYS * DAY_MS) throw new Error(`tw_news_backfill_range_over_${TW_NEWS_BACKFILL_MAX_DAYS}_days`)
   let fetched: SourceFetch
@@ -394,11 +465,13 @@ export async function runTwNewsBackfill(env: Bindings, input: { from: string; to
     fetched = failedFetch('cnyes', error)
   }
   const stats = await storeArticles(env, [fetched], { backfill: true })
-  const failures = twNewsFailures(stats, false)
+  const failures = twNewsFailures(stats, { tradingDay: false, twseMinReport: '', tpexMinReport: '', twseEmptyAllowed: true })
   return { summary: `tw_news_backfill from=${input.from} to=${input.to} | ${formatTwNewsStats(stats)}`, stats, failures, tradingDay: false }
 }
 
-export interface TwNewsProbeSource { source: string; url: string; http: number | null; articles: number; with_codes: number; error?: string }
+export interface TwNewsProbeSource {
+  source: string; url: string; http: number | null; articles: number; with_codes: number; report_date?: string | null; error?: string
+}
 
 /**
  * Read-only egress probe from the Worker: one cnyes page (last 24h), TWSE, TPEx direct and via the
@@ -408,23 +481,24 @@ export async function probeTwNewsSources(env: Pick<Bindings, 'ML_CONTROLLER_URL'
   nowMs = Date.now()): Promise<{ probed_at: string; sources: TwNewsProbeSource[] }> {
   const endSec = Math.floor(nowMs / 1000)
   const cnyesUrl = `${CNYES_LIST_URL}?startAt=${endSec - 86400}&endAt=${endSec}&limit=${CNYES_PAGE_SIZE}&page=1`
-  const probe = async (source: string, url: string, run: () => Promise<TwNewsArticle[]>): Promise<TwNewsProbeSource> => {
+  const probe = async (source: string, url: string,
+    run: () => Promise<Pick<SourceFetch, 'articles' | 'reportDate'>>): Promise<TwNewsProbeSource> => {
     try {
-      const articles = await run()
-      return { source, url, http: 200, articles: articles.length, with_codes: articles.filter((a) => a.codes.length).length }
+      const { articles, reportDate } = await run()
+      return { source, url, http: 200, articles: articles.length, with_codes: articles.filter((a) => a.codes.length).length,
+        ...(reportDate !== undefined ? { report_date: reportDate } : {}) }
     } catch (error) {
       const failed = failedFetch('cnyes', error)
       return { source, url, http: failed.http, articles: 0, with_codes: 0, error: failed.error }
     }
   }
   const sources = await Promise.all([
-    probe('cnyes', cnyesUrl, async () => parseCnyesPage(await fetchJson('cnyes', cnyesUrl, fetcher)).articles),
-    probe('twse', TWSE_MATERIAL_URL, async () => (await fetchTwseMaterial(fetcher)).articles),
-    probe('tpex_direct', `https://www.tpex.org.tw/openapi/v1/${TPEX_MATERIAL_DATASET}`,
-      async () => (await fetchTpexMaterial({ fetcher })).articles),
+    probe('cnyes', cnyesUrl, async () => ({ articles: parseCnyesPage(await fetchJson('cnyes', cnyesUrl, fetcher)).articles })),
+    probe('twse', TWSE_MATERIAL_URL, () => fetchTwseMaterial(fetcher)),
+    probe('tpex_direct', `https://www.tpex.org.tw/openapi/v1/${TPEX_MATERIAL_DATASET}`, () => fetchTpexMaterial({ fetcher })),
     probe('tpex_controller_proxy', `${env.ML_CONTROLLER_URL ?? '(unset)'}/tpex/openapi/${TPEX_MATERIAL_DATASET}`, async () => {
       if (!env.ML_CONTROLLER_URL) throw new TwNewsSourceError('tpex', null, 'controller_url_unset')
-      return (await fetchTpexMaterial({ controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET, fetcher })).articles
+      return fetchTpexMaterial({ controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET, fetcher })
     }),
   ])
   return { probed_at: new Date(nowMs).toISOString(), sources }

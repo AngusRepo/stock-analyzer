@@ -170,3 +170,61 @@ def test_serving_and_snapshot_issue_the_shared_sql(monkeypatch):
     assert served.sql[0][0] == sentiment_group_sql("?,?")
     _, exported, queries = _export(monkeypatch, db, "2026-12-01", "2026-12-09")
     assert {sql for sql, _ in exported.sql} == {sentiment_group_sql()} and queries == len(exported.sql)
+
+
+def test_serving_oldest_bucket_reads_back_then_trims(monkeypatch):
+    """as_of - 181 days = Tue 12-08: the oldest served bucket still gets the weekend/holiday rows folding into it."""
+    db = _boundary_db()
+    as_of = (date(2026, 12, 8) + timedelta(days=181)).isoformat()
+    served, client, _ = _serve(monkeypatch, db, as_of)
+    assert {row["date"]: row["score"] for row in served[2330]} == {"2026-12-08": 0.5, "2026-12-09": -1.0}
+    exported, _, _ = _export(monkeypatch, db, "2026-12-08", "2026-12-09")
+    assert exported == {(2330, "2026-12-08"): 0.5, (2330, "2026-12-09"): -1.0}
+    # Read from fold_read_start(tw_lo), not tw_lo.
+    assert client.sql[0][1][2] == "2026-11-23"
+
+
+def _flaky(failures, value=None):
+    calls = []
+    def read(key):
+        calls.append(key)
+        if len(calls) <= len(failures):
+            raise RuntimeError(failures[len(calls) - 1])
+        return value
+    return read, calls
+
+
+def test_holiday_read_retries_transient_failures_with_backoff(tw_holiday_calendar):
+    strict_kv_holiday = tw_holiday_calendar.real
+    read, calls = _flaky(["kv_read_transport_failed", "kv_read_http_failed:503", "kv_read_http_failed:429"], "closed")
+    waits = []
+    assert strict_kv_holiday("holiday:2026-12-07", read=read, sleep=waits.append) == "closed"
+    assert len(calls) == 4 and waits == [0.5, 1.0, 2.0]
+
+
+def test_holiday_read_fails_closed_after_retries_and_on_non_transient_errors(tw_holiday_calendar):
+    strict_kv_holiday = tw_holiday_calendar.real
+    read, calls = _flaky(["kv_read_transport_failed"] * 4)
+    waits = []
+    with pytest.raises(RuntimeError, match="tw_trading_calendar_holiday_read_failed:holiday:2026-12-07"):
+        strict_kv_holiday("holiday:2026-12-07", read=read, sleep=waits.append)
+    assert len(calls) == 4 and waits == [0.5, 1.0, 2.0]
+    read, calls = _flaky(["kv_read_http_failed:403"])
+    with pytest.raises(RuntimeError, match="kv_read_http_failed:403"):
+        strict_kv_holiday("holiday:2026-12-07", read=read, sleep=waits.append)
+    assert len(calls) == 1
+
+
+def test_fold_prefetches_the_range_and_fails_closed(monkeypatch):
+    from services.news_sentiment_buckets import fold_sentiment_groups
+    rows = [{"stock_id": 2330, "tw_date": "2026-12-01", "after_cutoff": 0, "score_sum": 1, "n": 1},
+            {"stock_id": 2330, "tw_date": "2026-12-09", "after_cutoff": 0, "score_sum": 1, "n": 1}]
+    seen = []
+    fold_sentiment_groups(rows, start="2026-12-01", end="2026-12-09", read_holiday=_reader(seen))
+    # Every weekday of the range is read, including days with no rows; weekends are not.
+    assert {"holiday:2026-12-02", "holiday:2026-12-07", "holiday:2026-12-08"} <= set(seen)
+    assert not any(key.endswith(("2026-12-05", "2026-12-06")) for key in seen)
+    def broken(key):
+        raise RuntimeError("tw_trading_calendar_holiday_read_failed:" + key)
+    with pytest.raises(RuntimeError, match="tw_trading_calendar_holiday_read_failed"):
+        fold_sentiment_groups(rows, start="2026-12-01", end="2026-12-09", read_holiday=broken)

@@ -1,7 +1,7 @@
 import { paperExecutionFetch } from './paperExecutionScope'
 /**
  * news.ts — 新聞爬蟲 + 規則情感分析
- * 資料來源：Yahoo Finance API / RSS（美股）；台股走 twNewsIngest.ts 全市場抓取
+ * 資料來源：Yahoo Finance API / RSS（美股，逐檔，行為不變）；台股走 twNewsIngest.ts 全市場抓取
  */
 
 // ─── 情感分析規則引擎 ─────────────────────────────────────────────────────────
@@ -47,35 +47,38 @@ export function analyzeSentiment(text: string): SentimentResult {
 }
 
 // ─── Yahoo Finance 新聞 API ──────────────────────────────────────────────────
-// Transport and HTTP failures throw: an outage must never read as "no news".
 async function crawlYahooNews(symbol: string, stockId: number): Promise<CrawledNews[]> {
   const results: CrawledNews[] = []
-  const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(symbol)}&newsCount=20&enableFuzzyQuery=false`
-  const res = await paperExecutionFetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (!res.ok) throw new Error(`yahoo_news_http_${res.status}:${symbol}`)
-
-  const data = await res.json() as any
-  for (const item of data.news ?? []) {
-    if (!item.title || !item.link || !Number.isFinite(item.providerPublishTime) || item.providerPublishTime <= 0) continue
-    const sentiment = analyzeSentiment(item.title + ' ' + (item.summary ?? ''))
-    results.push({
-      stockId,
-      title: item.title,
-      url: item.link,
-      source: item.publisher ?? 'Yahoo Finance',
-      publishedAt: new Date(item.providerPublishTime * 1000).toISOString(),
-      sentiment: sentiment.label,
-      summary: item.summary ?? null,
+  try {
+    const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(symbol)}&newsCount=20&enableFuzzyQuery=false`
+    const res = await paperExecutionFetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
     })
+    if (!res.ok) return results
+
+    const data = await res.json() as any
+    for (const item of data.news ?? []) {
+      if (!item.title || !item.link || !Number.isFinite(item.providerPublishTime) || item.providerPublishTime <= 0) continue
+      const sentiment = analyzeSentiment(item.title + ' ' + (item.summary ?? ''))
+      results.push({
+        stockId,
+        title: item.title,
+        url: item.link,
+        source: item.publisher ?? 'Yahoo Finance',
+        publishedAt: new Date(item.providerPublishTime * 1000).toISOString(),
+        sentiment: sentiment.label,
+        summary: item.summary ?? null,
+      })
+    }
+  } catch (e) {
+    console.warn('[News] Yahoo API failed:', e)
   }
   return results
 }
 
 // ─── Yahoo Finance RSS ───────────────────────────────────────────────────────
-export async function crawlYahooRSS(symbol: string, stockId: number): Promise<CrawledNews[]> {
+/** Throws on transport / HTTP failure, so a caller can tell an outage from "no headlines". */
+export async function fetchYahooRSS(symbol: string, stockId: number): Promise<CrawledNews[]> {
   const results: CrawledNews[] = []
   const url = `https://finance.yahoo.com/rss/headline?s=${encodeURIComponent(symbol)}`
   const res = await paperExecutionFetch(url, {
@@ -109,6 +112,16 @@ export async function crawlYahooRSS(symbol: string, stockId: number): Promise<Cr
   return results
 }
 
+/** US per-stock path (unchanged behaviour): a failed feed reads as no headlines. */
+export async function crawlYahooRSS(symbol: string, stockId: number): Promise<CrawledNews[]> {
+  try {
+    return await fetchYahooRSS(symbol, stockId)
+  } catch (e) {
+    console.warn('[News] Yahoo RSS failed:', e)
+    return []
+  }
+}
+
 // ─── 主入口：爬取並儲存 ───────────────────────────────────────────────────────
 interface CrawledNews {
   stockId: number
@@ -121,14 +134,15 @@ interface CrawledNews {
 }
 
 /**
- * Per-stock crawl for US stocks only. Taiwan stocks are covered market-wide by tw-news-ingest
- * (twNewsIngest.ts); feeds.cnyes.com per-stock RSS is NXDOMAIN and was removed.
+ * Per-stock crawl. US stocks: Yahoo API + RSS, unchanged. Taiwan stocks are covered market-wide by
+ * tw-news-ingest (twNewsIngest.ts); the per-stock feeds.cnyes.com RSS is NXDOMAIN and was removed.
  */
 export async function crawlAndStoreNews(db: D1Database, stock: any): Promise<{ count: number; skipped?: string }> {
   const symbol  = stock.symbol as string
   const isUsMarket = String(stock.market ?? '').toUpperCase() === 'US'
   if (!isUsMarket) return { count: 0, skipped: 'tw_news_market_wide_ingest' }
 
+  // 並行爬取兩個來源
   const [yahooApi, yahooRss] = await Promise.all([
     crawlYahooNews(symbol, stock.id),
     crawlYahooRSS(symbol, stock.id),

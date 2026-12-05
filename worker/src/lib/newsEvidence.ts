@@ -1,6 +1,6 @@
 import { paperExecutionDate } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { crawlYahooRSS } from './news'
+import { fetchYahooRSS } from './news'
 import type { Bindings } from '../types'
 
 export const NEWS_FEATURES = ['relevance', 'sentiment', 'price_impact', 'direction', 'earnings_impact', 'investor_confidence', 'risk_change'] as const
@@ -43,7 +43,7 @@ export const NEWS_EVIDENCE_SQL = `SELECT id, title, summary, url, source, publis
       AND substr(url, 1, 4) = 'http'
     ORDER BY published_at DESC, id DESC LIMIT 60`
 
-export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: string; evidence: NewsEvidence[] }> {
+export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: string; evidence: NewsEvidence[]; warnings: string[] }> {
   const db = databaseForDataDomain(env, 'market')
   const at = paperExecutionDate().toISOString()
   // The text bound seeks idx_news_published_id (any ISO form of a time in the 72h window sorts after
@@ -56,13 +56,15 @@ export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: strin
     published_at: utcTimestamp(String(row.published_at)),
     observed_at: utcTimestamp(String(row.created_at)),
   }))
-  // A single public feed provides US macro/ADR headlines, not another per-stock LLM loop. Stored TW
-  // news is the primary evidence; a feed failure fails the stage only when nothing is stored.
-  let feed: Awaited<ReturnType<typeof crawlYahooRSS>> = []
+  // A single public feed provides US macro/ADR headlines, not another per-stock LLM loop. A feed
+  // failure is a warning carried into the report and the run summary (no evidence at all still waits).
+  const warnings: string[] = []
+  let feed: Awaited<ReturnType<typeof fetchYahooRSS>> = []
   try {
-    feed = await crawlYahooRSS('TSM,^GSPC', 0)
+    feed = await fetchYahooRSS('TSM,^GSPC', 0)
   } catch (error) {
-    if (!rows.length) throw error
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 120)
+    warnings.push(`us_macro_feed_failed:${reason}`)
     console.error('[NewsEvidence] us_macro_feed_failed; stored TW news only:', error)
   }
   const cutoff = paperExecutionDate().toISOString()
@@ -77,7 +79,7 @@ export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: strin
   const rss = rows.filter(r => r.id.startsWith('rss:'))
   const stored = rows.filter(r => r.id.startsWith('news:'))
   const interleaved = Array.from({ length: Math.max(rss.length, stored.length) }, (_, i) => [rss[i], stored[i]]).flat().filter(Boolean)
-  return { cutoff, evidence: filterNewsEvidence(interleaved, cutoff) }
+  return { cutoff, evidence: filterNewsEvidence(interleaved, cutoff), warnings }
 }
 
 export function parseNewsAssessments(raw: unknown, evidence: NewsEvidence[]): NewsAssessment[] | null {

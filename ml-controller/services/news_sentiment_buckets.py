@@ -14,7 +14,6 @@ backfill, worker twNewsIngest.ts) are never counted. Calendar: weekend + `holida
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 NEWS_BACKFILL_SOURCE_SUFFIX = ":backfill"
@@ -73,14 +72,13 @@ def sentiment_group_binds(tw_lo: str, tw_hi: str, cutoff_utc: str, stock_ids=())
 
 def fold_sentiment_groups(rows, *, start: str, end: str, read_holiday=None) -> dict[int, list[dict]]:
     """Fold `sentiment_group_sql` rows into {stock_id: [{date, score}]} for buckets in [start, end]."""
-    from services.tw_trading_calendar import is_trading_day, memoized_reader, next_trading_day
+    from services.tw_trading_calendar import is_trading_day, memoized_reader, next_trading_day, prefetch_holidays
     reader = read_holiday or memoized_reader()
     tw_dates = sorted({str(r["tw_date"]) for r in rows if r.get("tw_date")})
-    # Warm the holiday cache in parallel (one KV read per weekday); the bucket walk is then local.
-    weekdays = [d for d in tw_dates if date.fromisoformat(d).weekday() < 5]
-    if weekdays:
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            list(executor.map(lambda d: reader("holiday:" + d), weekdays))
+    # Read the range's holidays up front (parallel; each read retried, fail closed); the bucket walk
+    # is then local except the few days a late row rolls forward past the last date.
+    if tw_dates:
+        prefetch_holidays(tw_dates[0], tw_dates[-1], reader)
     bucket_of: dict[tuple[str, int], str] = {}
     sums: dict[int, dict[str, list[float]]] = {}
     for r in rows:

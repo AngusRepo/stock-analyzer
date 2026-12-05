@@ -973,20 +973,23 @@ def _bulk_load_sentiment(
     Same buckets as the training snapshot (services/news_sentiment_buckets.py): a row counts on the
     trading day whose 21:45 cutoff first follows max(published_at, created_at); backfilled rows and
     rows ingested more than NEWS_MAX_INGEST_LAG_DAYS late never count. Window: buckets in
-    [as_of - 181 days, as_of]. Pass one memoized `read_holiday` across chunks.
+    [as_of - 181 days, as_of]; like the exporter it reads SENTIMENT_FOLD_LOOKBACK_DAYS earlier and
+    trims after folding, so the oldest bucket also gets rows that roll forward into it.
+    Pass one memoized `read_holiday` across chunks.
     """
     if not stock_ids:
         return {}
     from services.news_sentiment_buckets import (
-        fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_binds, sentiment_group_sql,
+        fold_read_start, fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_binds, sentiment_group_sql,
     )
     tw_lo = (date.fromisoformat(as_of_date) - timedelta(days=181)).isoformat()
+    read_lo = fold_read_start(tw_lo)
     cutoff_utc = sentiment_cutoff_utc(as_of_date)
     rows: list[dict] = []
     for chunk in _d1_bind_chunks(stock_ids):
         rows.extend(MARKET_D1_CLIENT.query(
             sentiment_group_sql(",".join("?" * len(chunk))),
-            sentiment_group_binds(tw_lo, as_of_date, cutoff_utc, chunk),
+            sentiment_group_binds(read_lo, as_of_date, cutoff_utc, chunk),
             timeout=60.0,
         ))
     folded = fold_sentiment_groups(rows, start=tw_lo, end=as_of_date, read_holiday=read_holiday)

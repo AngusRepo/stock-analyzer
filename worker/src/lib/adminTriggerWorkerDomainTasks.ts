@@ -51,6 +51,15 @@ const AUDIT_JSON_NON_PAPER_TARGETS_DURING_PARITY_PROTECTION = [
 
 const CUTOVER_PROBE_DOMAINS = new Set<DataDomain>(DATA_DOMAINS)
 
+/** Market-wide TW news (cnyes + TWSE/TPEx material information): evening, premarket, and the
+ * calendar-daily official-file run. Any unhealthy source fails the run (twNewsIngest.twNewsFailures). */
+async function runTwNewsTask(env: any, mode: 'evening' | 'premarket' | 'official_daily'): Promise<string> {
+  const { runTwNewsIngest } = await import('./twNewsIngest')
+  const result = await runTwNewsIngest(env, { mode })
+  if (result.failures.length) throw new Error(`tw_news_ingest_failed ${result.failures.join(',')} | ${result.summary}`)
+  return result.summary
+}
+
 function resolveCutoverProbeDomain(rawDomain: string): DataDomain {
   const domain = rawDomain.trim().toLowerCase() as DataDomain
   if (!CUTOVER_PROBE_DOMAINS.has(domain)) {
@@ -908,11 +917,11 @@ export function buildAdminWorkerDomainTaskMap(
       return generateDailyReport(c.env)
     },
     'news-analyst': () => runPremarketProducerTask('news-analyst', async () => {
-      const { runDailyNewsAnalysis } = await import('./newsAnalyst')
+      const { newsAnalystRunSummary, runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(c.env as any)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       await ensurePremarketEventChain(c.env,twToday())
-      return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
+      return newsAnalystRunSummary(report)
     }),
     'debate-memory-retention': async () => {
       const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
@@ -1486,13 +1495,9 @@ export function buildAdminWorkerDomainTaskMap(
       if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
       return summary
     },
-    'tw-news-ingest': async () => {
-      // Market-wide TW news (cnyes + TWSE/TPEx material information); any missing source fails the run.
-      const { parseTwNewsSlot, runTwNewsIngest } = await import('./twNewsIngest')
-      const result = await runTwNewsIngest(c.env, { slot: parseTwNewsSlot(c.req.query('slot')) })
-      if (result.failures.length) throw new Error(`tw_news_ingest_failed ${result.failures.join(',')} | ${result.summary}`)
-      return result.summary
-    },
+    'tw-news-ingest': () => runTwNewsTask(c.env, 'evening'),
+    'tw-news-ingest-premarket': () => runTwNewsTask(c.env, 'premarket'),
+    'tw-news-official-daily': () => runTwNewsTask(c.env, 'official_daily'),
     'paper-or-range-audit': async () => {
       // Read-only; any finding throws so the scheduler alerts.
       const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')

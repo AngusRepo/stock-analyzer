@@ -103,11 +103,11 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
 
   if (cron === '45 22 * * SUN-THU') {
     runWithLog('news-analyst', () => runPremarketProducerTask('news-analyst', async () => {
-      const { runDailyNewsAnalysis } = await import('./newsAnalyst')
+      const { newsAnalystRunSummary, runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(env as any)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       await ensurePremarketEventChain(env,twTodayStr)
-      return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
+      return newsAnalystRunSummary(report)
     }))
     return true
   }

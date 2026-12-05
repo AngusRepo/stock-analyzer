@@ -272,6 +272,9 @@ export interface TradingConfig {
     mlShortlistSize?: number     // 送入 ML/recommendation 的上市櫃 shortlist（預設由 screenerPolicy 解析）
     emergingResearchSize?: number // 興櫃研究 shortlist（retired；screenerPolicy 固定為 0）
     scoreCalibrationEnabled?: boolean
+    // TW news sentiment tilt on the screener score (+5/+3/-3). Absent = off (Wei 2026-12-05): no
+    // default here so the merged config the Paper grant pins is unchanged; the screener records a shadow.
+    newsSentimentScoreEnabled?: boolean
     scoreCalibrationMinSize?: number
     scoreCalibrationPercentileWeight?: number
     scoreCalibrationZScoreWeight?: number
@@ -2121,5 +2124,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   const delistingMax = config.screener?.delistingMonitorMaxRecentSessions
   if (delistingMax != null && (!Number.isInteger(delistingMax) || delistingMax < 0))
     errors.push('screener.delistingMonitorMaxRecentSessions must be an integer >= 0')
+  const newsSentimentScoreEnabled = config.screener?.newsSentimentScoreEnabled
+  if (newsSentimentScoreEnabled != null && typeof newsSentimentScoreEnabled !== 'boolean')
+    errors.push('screener.newsSentimentScoreEnabled must be a boolean')
   return errors
 }

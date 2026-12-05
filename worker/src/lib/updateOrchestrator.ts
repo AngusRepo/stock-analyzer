@@ -31,6 +31,7 @@ import {
   historicalLearningLineageDecision,
 } from './historicalLearningLineageGuard'
 import { checkAlerts } from './localMaintenance'
+import { crawlAndStoreNews } from './news'
 import { computeAndStoreIndicators } from './technicalIndicators'
 import { fetchAndStoreStockData } from '../routes/stocks'
 import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDataReadiness'
@@ -90,6 +91,7 @@ import {
 const UPDATE_BATCH_SIZE = 40
 const UPDATE_SHARD_COUNT = INDICATOR_QUEUE_SHARD_COUNT
 const INDICATOR_BATCH_CONCURRENCY = 4
+const NEWS_BATCH_CONCURRENCY = 2
 const FINALIZE_RECHECK_DELAY_MS = 30_000
 const FINALIZE_RECHECK_MAX_ATTEMPTS = 10
 // Every finalizer stage is one queue invocation (at most 15 min wall time) that renews the lease on entry, so a
@@ -1251,6 +1253,14 @@ type ProcessUpdateBatchDeps = {
     runDate?: string,
     options?: { prevalidatedEventChain?: boolean },
   ) => Promise<string>
+}
+
+type UpdateStockRow = {
+  id: number
+  symbol: string
+  market?: string | null
+  name?: string | null
+  in_current_watchlist?: number | null
 }
 
 type PriceMetadata = {
@@ -5402,9 +5412,22 @@ export async function processUpdateBatch(
   }
 
   if (msg.type === 'news_batch') {
-    // Retired 2026-12-05: Taiwan news is ingested market-wide by tw-news-ingest (twNewsIngest.ts).
-    // A message queued before the deploy is acknowledged without work.
-    console.log(`[Queue] Retired news_batch drained without work date=${msg.triggerTime} stocks=${(msg.newsStocks ?? []).length}`)
+    const stocks = (msg.newsStocks ?? []).filter((stock) => stock?.id && stock?.symbol)
+    if (!stocks.length) {
+      console.log(`[Queue] News batch empty for ${msg.triggerTime}, skipping.`)
+      return
+    }
+
+    let crawled = 0
+    await runBounded(stocks, NEWS_BATCH_CONCURRENCY, async (stock) => {
+      try {
+        await crawlAndStoreNews(databaseForDataDomain(env, 'market'), stock)
+        crawled++
+      } catch (e) {
+        console.warn(`[Queue] News crawl failed ${stock.symbol}:`, e)
+      }
+    })
+    console.log(`[Queue] News batch complete: ${crawled}/${stocks.length} stocks for ${msg.triggerTime}`)
     return
   }
 
@@ -5589,6 +5612,7 @@ export async function processUpdateBatch(
     databaseForDataDomain(env, 'market'),
     currentBatch.map((stock) => Number(stock.id)),
   )
+  const watchlistNewsStocks: UpdateStockRow[] = []
   const failedStockIds: number[] = []
 
   await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock) => {
@@ -5600,6 +5624,16 @@ export async function processUpdateBatch(
       }
 
       await computeAndStoreIndicators(databaseForDataDomain(env, 'market'), stock.id)
+      // Per-stock news is the US Yahoo path only; Taiwan news is ingested market-wide by tw-news-ingest.
+      if (Number(stock.in_current_watchlist ?? 0) === 1 && String(stock.market ?? '').toUpperCase() === 'US') {
+        watchlistNewsStocks.push({
+          id: stock.id,
+          symbol: stock.symbol,
+          market: stock.market ?? null,
+          name: stock.name ?? null,
+          in_current_watchlist: stock.in_current_watchlist ?? null,
+        })
+      }
     } catch (e) {
       failedStockIds.push(Number(stock.id))
       console.error(`[Queue] Failed ${stock.symbol}:`, e)
@@ -5612,6 +5646,17 @@ export async function processUpdateBatch(
   }
 
   const lastId = currentBatch[currentBatch.length - 1].id
+
+  if (watchlistNewsStocks.length) {
+    await env.NEWS_QUEUE.send({
+      type: 'news_batch',
+      cursor: lastId,
+      triggerTime,
+      runId: msg.runId,
+      newsStocks: watchlistNewsStocks,
+    })
+    console.log(`[Queue] News batch queued: ${watchlistNewsStocks.length} watchlist stocks (shard=${shardIndex + 1}/${shardCount})`)
+  }
 
   await recordIndicatorQueueBatchProgress(env, msg, Number(lastId), hasMore)
 

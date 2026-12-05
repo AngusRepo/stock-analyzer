@@ -1,8 +1,8 @@
 /**
  * newsBuzz.ts — 新聞標題概念熱度偵測
  *
- * 資料來源：D1 news 表（台股由 tw-news-ingest 寫入）
- * 邏輯：統計最近 24h 新聞標題中各概念關鍵字出現次數
+ * 資料來源：D1 news 表，排除鉅亨（anueBuzz 已從同一份 tw_stock 列表計分，不重複計）
+ * 邏輯：統計最近 24h 新聞標題中各概念關鍵字出現次數；同一篇（url）對到多檔只算一次 mention
  * 回傳：ConceptBuzzResult[]（與 pttBuzz 同 interface）
  *
  * keywords 由 marketScreener 從 FinLab taxonomy 動態載入後傳入
@@ -11,11 +11,12 @@ import type { ConceptBuzzResult } from './pttBuzz'
 import { screenerOverlayCutoff } from './screenerOverlayReads'
 
 // The text bound and the order walk idx_news_published_id (ORDER BY id alone scanned the table);
-// julianday() stays the exact 24h filter.
-export const NEWS_BUZZ_SQL = `SELECT title, sentiment FROM news
+// julianday() stays the exact 24h filter. cnyes rows (鉅亨網, 鉅亨網:backfill) are anueBuzz's source.
+export const NEWS_BUZZ_SQL = `SELECT id, title, url, sentiment FROM news
       WHERE published_at >= date(?, '-2 days')
         AND julianday(published_at) >= julianday(?, '-1 day')
         AND julianday(published_at) < julianday(?) AND julianday(created_at) < julianday(?)
+        AND COALESCE(source, '') NOT LIKE '鉅亨網%'
       ORDER BY published_at DESC, id DESC LIMIT 500`
 
 /**
@@ -30,9 +31,16 @@ export async function detectNewsBuzz(db: D1Database, keywords?: Record<string, s
   const { cutoff } = screenerOverlayCutoff(date, at)
   const response = await db.prepare(
     NEWS_BUZZ_SQL
-  ).bind(cutoff, cutoff, cutoff, cutoff).all<{ title: string; sentiment: string | number | null }>()
+  ).bind(cutoff, cutoff, cutoff, cutoff).all<{ id: number; title: string; url: string | null; sentiment: string | number | null }>()
   if (!response.success || !Array.isArray(response.results)) throw new Error('news_buzz_query_failed')
-  const newsRows = response.results
+  // One article written for several stocks (one row each) is one mention.
+  const seenArticles = new Set<string>()
+  const newsRows = response.results.filter((row) => {
+    const key = row.url ? `url:${row.url}` : `id:${row.id}`
+    if (seenArticles.has(key)) return false
+    seenArticles.add(key)
+    return true
+  })
 
   if (!newsRows?.length) {
     console.log('[NewsBuzz] No recent news found')

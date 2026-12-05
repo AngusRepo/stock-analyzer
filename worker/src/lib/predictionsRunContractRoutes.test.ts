@@ -45,7 +45,7 @@ async function fixture(options: { tamper?: boolean } = {}) {
   const values = { ...golden.values, [(await sha256Text(extra)).slice(7, 31)]: extra }
   const written = await writePredictionsRunContract(env, { run_date: runDate,
     contract: { schema_version: PREDICTIONS_RUN_CONTRACT_SCHEMA, codec: PREDICTIONS_RUN_CONTRACT_CODEC, run_date: runDate, values } })
-  if (options.tamper) for (const key of objects.keys()) objects.set(key, objects.get(key)!.replace('"', ' "'))
+  if (options.tamper) for (const key of objects.keys()) objects.set(key, ` ${objects.get(key)!}`)
   const ref = `${REF}{"artifact_id": "${written.artifact_id}", "checksum": "${written.checksum}"}}`
   const compact = golden.compact.map((row) => row.slice(0, row.lastIndexOf(REF)) + ref)
   db.prepare("INSERT INTO stocks (id, symbol, name) VALUES (1, '2330', 'TSMC')").run()

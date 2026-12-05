@@ -120,14 +120,14 @@ test('catalog is exactly the Daily readiness nodes of ExecutionChainPanel with i
   const columnIds = [...scope.matchAll(/\[((?:\s*'[a-z0-9-]+',?)+)\s*\]/g)]
     .flatMap(match => [...match[1].matchAll(/'([^']+)'/g)].map(id => id[1]))
   assert.deepEqual(DAILY_READINESS_STAGE_CATALOG.map(entry => entry.stageId).sort(), [...new Set(columnIds)].sort())
-  assert.equal(DAILY_READINESS_STAGE_CATALOG.length, 32)
+  assert.equal(DAILY_READINESS_STAGE_CATALOG.length, 33)
   const optionalInPanel = new Set([...panel.matchAll(/'([a-z0-9-]+)': \{ id: '[a-z0-9-]+',[^}]*optional: true/g)].map(m => m[1]))
   for (const entry of DAILY_READINESS_STAGE_CATALOG) {
     assert.equal(entry.optional, optionalInPanel.has(entry.stageId), entry.stageId)
     // Optional stages are never judged overdue; every required stage has a deadline.
     assert.equal(entry.expectedBy === null, entry.optional, entry.stageId)
   }
-  assert.equal(DAILY_READINESS_STAGE_CATALOG.filter(entry => !entry.optional).length, 25)
+  assert.equal(DAILY_READINESS_STAGE_CATALOG.filter(entry => !entry.optional).length, 26)
 })
 
 test('expected_by: business-day and next-trading-day anchors, UTC day crossing, no deadline without a calendar', () => {
@@ -319,14 +319,14 @@ test('pre-create: every catalog row pending with its UTC deadline; idempotent; r
   f.sql.prepare(`INSERT INTO ops_chain_stage_transitions_v1 (business_date,chain_id,stage_id,transition_at,to_status)
     VALUES ('2026-10-14','daily_readiness','update','x','running')`).run()
   const first = await precreateDailyReadinessChain(f.db, { businessDate: FRIDAY, nextTradingDate: MONDAY, nowMs: T0 })
-  assert.equal(first.inserted, 32)
-  assert.equal(first.deletedState, 32, 'only the oldest date below the 35-day cutoff')
+  assert.equal(first.inserted, 33)
+  assert.equal(first.deletedState, 33, 'only the oldest date below the 35-day cutoff')
   assert.equal(first.deletedTransitions, 1)
   const again = await precreateDailyReadinessChain(f.db, { businessDate: FRIDAY, nextTradingDate: MONDAY, nowMs: T0 })
   assert.equal(again.inserted, 0)
-  assert.equal(again.deletedState, 32, 'the next run removes the next oldest date')
+  assert.equal(again.deletedState, 33, 'the next run removes the next oldest date')
   const rows = f.sql.prepare(`SELECT stage_id, status, optional, expected_by FROM ops_chain_stage_state_v1 WHERE business_date=?`).all(FRIDAY) as any[]
-  assert.equal(rows.length, 32)
+  assert.equal(rows.length, 33)
   assert.ok(rows.every(row => row.status === 'pending'))
   assert.equal(rows.find(row => row.stage_id === 'morning-setup').expected_by, '2026-11-23T00:50:00.000Z')
   assert.equal(rows.find(row => row.stage_id === 'obsidian-sync').optional, 1)
@@ -446,7 +446,7 @@ test('one full trading day of the catalog stays within 500 rows written (heartbe
     }
   }
   const start = f.written()
-  assert.match(await precreateDailyReadinessChainForDate(env, FRIDAY), /precreated:32 retention_deleted=32\+64/)
+  assert.match(await precreateDailyReadinessChainForDate(env, FRIDAY), /precreated:33 retention_deleted=33\+66/)
   await withOpsRuntimeScope(env, async () => {
     let clock = Date.parse(`${FRIDAY}T18:10:00+08:00`)
     const realNow = Date.now
@@ -456,7 +456,7 @@ test('one full trading day of the catalog stays within 500 rows written (heartbe
         const runDate = entry.sourceDate === 'trade_date' ? MONDAY : FRIDAY
         const log = (status: any) => logSchedulerRunResult(kv, entry.stageId, { status, summary: `${status}`, duration_ms: 0, run_date: runDate })
         await log('running')
-        // Every stage reports progress every minute for 11 minutes: 32 x 11 min ≈ 6 h of Worker-side
+        // Every stage reports progress every minute for 11 minutes: 33 x 11 min ≈ 6 h of Worker-side
         // running time, the D10 estimate for a trading day (2 heartbeats per stage).
         for (let minute = 1; minute <= 11; minute += 1) { clock += 60_000; await log('running') }
         await log('success')
@@ -470,7 +470,7 @@ test('one full trading day of the catalog stays within 500 rows written (heartbe
   assert.equal(heartbeats, 0, 'heartbeat_at is cleared when a stage settles')
   console.log(`[budget] one trading day: ${written} rows written`)
   const states = f.sql.prepare(`SELECT status, COUNT(*) n FROM ops_chain_stage_state_v1 WHERE business_date=? GROUP BY status`).all(FRIDAY) as any[]
-  assert.deepEqual(states.map(r => `${r.status}:${r.n}`), ['pending:1', 'success:31'],
+  assert.deepEqual(states.map(r => `${r.status}:${r.n}`), ['pending:1', 'success:32'],
     'every scheduler-run-log stage settled (evening-closure comes from the root closure)')
   // Trade-date stages land on Friday's chain, not on Monday.
   assert.equal(f.row(FRIDAY, 'morning-setup')!.status, 'success')
@@ -898,7 +898,7 @@ test('retention is per chain: daily/intraday/weekly 35 days, monthly 70 days; on
   await precreateDailyReadinessChain(f.db, { businessDate: '2026-10-09', nextTradingDate: '2026-10-12', nowMs: T0 })
   // Daily creation on 11/20 trims only the daily chain: the weekly 10/09 rows and monthly rows stay.
   const daily = await precreateDailyReadinessChain(f.db, { businessDate: FRIDAY, nextTradingDate: MONDAY, nowMs: T0 })
-  assert.equal(daily.deletedState, 32)
+  assert.equal(daily.deletedState, 33)
   assert.deepEqual([count('daily_readiness'), count(WEEKLY), count(MONTHLY)], [1, 1, 2])
   // Weekly creation trims the weekly date older than 35 days.
   const weekly = await precreateChainRows(f.db, { chainId: WEEKLY, businessDate: FRIDAY, nowMs: T0 })

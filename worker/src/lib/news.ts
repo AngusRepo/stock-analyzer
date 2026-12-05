@@ -1,7 +1,7 @@
 import { paperExecutionFetch } from './paperExecutionScope'
 /**
  * news.ts — 新聞爬蟲 + 規則情感分析
- * 資料來源：Yahoo Finance API / RSS + 鉅亨網 RSS
+ * 資料來源：Yahoo Finance API / RSS（美股）；台股走 twNewsIngest.ts 全市場抓取
  */
 
 // ─── 情感分析規則引擎 ─────────────────────────────────────────────────────────
@@ -47,31 +47,29 @@ export function analyzeSentiment(text: string): SentimentResult {
 }
 
 // ─── Yahoo Finance 新聞 API ──────────────────────────────────────────────────
+// Transport and HTTP failures throw: an outage must never read as "no news".
 async function crawlYahooNews(symbol: string, stockId: number): Promise<CrawledNews[]> {
   const results: CrawledNews[] = []
-  try {
-    const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(symbol)}&newsCount=20&enableFuzzyQuery=false`
-    const res = await paperExecutionFetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
-    })
-    if (!res.ok) return results
+  const url = `https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(symbol)}&newsCount=20&enableFuzzyQuery=false`
+  const res = await paperExecutionFetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!res.ok) throw new Error(`yahoo_news_http_${res.status}:${symbol}`)
 
-    const data = await res.json() as any
-    for (const item of data.news ?? []) {
-      if (!item.title || !item.link || !Number.isFinite(item.providerPublishTime) || item.providerPublishTime <= 0) continue
-      const sentiment = analyzeSentiment(item.title + ' ' + (item.summary ?? ''))
-      results.push({
-        stockId,
-        title: item.title,
-        url: item.link,
-        source: item.publisher ?? 'Yahoo Finance',
-        publishedAt: new Date(item.providerPublishTime * 1000).toISOString(),
-        sentiment: sentiment.label,
-        summary: item.summary ?? null,
-      })
-    }
-  } catch (e) {
-    console.warn('[News] Yahoo API failed:', e)
+  const data = await res.json() as any
+  for (const item of data.news ?? []) {
+    if (!item.title || !item.link || !Number.isFinite(item.providerPublishTime) || item.providerPublishTime <= 0) continue
+    const sentiment = analyzeSentiment(item.title + ' ' + (item.summary ?? ''))
+    results.push({
+      stockId,
+      title: item.title,
+      url: item.link,
+      source: item.publisher ?? 'Yahoo Finance',
+      publishedAt: new Date(item.providerPublishTime * 1000).toISOString(),
+      sentiment: sentiment.label,
+      summary: item.summary ?? null,
+    })
   }
   return results
 }
@@ -79,77 +77,34 @@ async function crawlYahooNews(symbol: string, stockId: number): Promise<CrawledN
 // ─── Yahoo Finance RSS ───────────────────────────────────────────────────────
 export async function crawlYahooRSS(symbol: string, stockId: number): Promise<CrawledNews[]> {
   const results: CrawledNews[] = []
-  try {
-    const url = `https://finance.yahoo.com/rss/headline?s=${encodeURIComponent(symbol)}`
-    const res = await paperExecutionFetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(10_000),
+  const url = `https://finance.yahoo.com/rss/headline?s=${encodeURIComponent(symbol)}`
+  const res = await paperExecutionFetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (!res.ok) throw new Error(`yahoo_rss_http_${res.status}:${symbol}`)
+
+  const xml = await res.text()
+  const items = xml.match(/<item>([\s\S]*?)<\/item>/g) ?? []
+
+  for (const item of items.slice(0, 15)) {
+    const title   = item.match(/<title><!\[CDATA\[(.*?)\]\]><\/title>/)?.[1] ?? item.match(/<title>(.*?)<\/title>/)?.[1]
+    const link    = item.match(/<link>(.*?)<\/link>/)?.[1]
+    const pubDate = item.match(/<pubDate>(.*?)<\/pubDate>/)?.[1]
+    const desc    = item.match(/<description><!\[CDATA\[(.*?)\]\]><\/description>/)?.[1]
+
+    if (!title || !link || !pubDate || !Number.isFinite(Date.parse(pubDate))) continue
+    const safeUrl = link.trim().match(/^https?:\/\//) ? link.trim() : null
+    const sentiment = analyzeSentiment(title + ' ' + (desc ?? ''))
+    results.push({
+      stockId,
+      title: title.trim(),
+      url: safeUrl,
+      source: 'Yahoo Finance RSS',
+      publishedAt: new Date(pubDate).toISOString(),
+      sentiment: sentiment.label,
+      summary: desc ? desc.replace(/<[^>]*>/g, '').trim().slice(0, 200) : null,
     })
-    if (!res.ok) return results
-
-    const xml = await res.text()
-    const items = xml.match(/<item>([\s\S]*?)<\/item>/g) ?? []
-
-    for (const item of items.slice(0, 15)) {
-      const title   = item.match(/<title><!\[CDATA\[(.*?)\]\]><\/title>/)?.[1] ?? item.match(/<title>(.*?)<\/title>/)?.[1]
-      const link    = item.match(/<link>(.*?)<\/link>/)?.[1]
-      const pubDate = item.match(/<pubDate>(.*?)<\/pubDate>/)?.[1]
-      const desc    = item.match(/<description><!\[CDATA\[(.*?)\]\]><\/description>/)?.[1]
-
-      if (!title || !link || !pubDate || !Number.isFinite(Date.parse(pubDate))) continue
-      const safeUrl = link.trim().match(/^https?:\/\//) ? link.trim() : null
-      const sentiment = analyzeSentiment(title + ' ' + (desc ?? ''))
-      results.push({
-        stockId,
-        title: title.trim(),
-        url: safeUrl,
-        source: 'Yahoo Finance RSS',
-        publishedAt: new Date(pubDate).toISOString(),
-        sentiment: sentiment.label,
-        summary: desc ? desc.replace(/<[^>]*>/g, '').trim().slice(0, 200) : null,
-      })
-    }
-  } catch (e) {
-    console.warn('[News] Yahoo RSS failed:', e)
-  }
-  return results
-}
-
-// ─── 鉅亨網 RSS ──────────────────────────────────────────────────────────────
-async function crawlCnyesRSS(stockNo: string, stockId: number): Promise<CrawledNews[]> {
-  const results: CrawledNews[] = []
-  try {
-    // 鉅亨網個股新聞 RSS
-    const url = `https://feeds.cnyes.com/market/tw/${stockNo}/news.rss`
-    const res = await paperExecutionFetch(url, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(10_000),
-    })
-    if (!res.ok) return results
-
-    const xml = await res.text()
-    const items = xml.match(/<item>([\s\S]*?)<\/item>/g) ?? []
-
-    for (const item of items.slice(0, 10)) {
-      const title   = item.match(/<title><!\[CDATA\[(.*?)\]\]><\/title>/)?.[1] ?? item.match(/<title>(.*?)<\/title>/)?.[1]
-      const link    = item.match(/<link>(.*?)<\/link>/)?.[1]
-      const pubDate = item.match(/<pubDate>(.*?)<\/pubDate>/)?.[1]
-
-      if (!title || !link || !pubDate || !Number.isFinite(Date.parse(pubDate))) continue
-      const safeUrl = link.trim().match(/^https?:\/\//) ? link.trim() : null
-      const sentiment = analyzeSentiment(title)
-      results.push({
-        stockId,
-        title: title.trim(),
-        url: safeUrl,
-        source: '鉅亨網',
-        publishedAt: new Date(pubDate).toISOString(),
-        sentiment: sentiment.label,
-        summary: null,
-      })
-    }
-  } catch (e) {
-    console.warn('[News] Cnyes RSS failed:', e)
   }
   return results
 }
@@ -165,19 +120,21 @@ interface CrawledNews {
   summary: string | null
 }
 
-export async function crawlAndStoreNews(db: D1Database, stock: any): Promise<{ count: number }> {
+/**
+ * Per-stock crawl for US stocks only. Taiwan stocks are covered market-wide by tw-news-ingest
+ * (twNewsIngest.ts); feeds.cnyes.com per-stock RSS is NXDOMAIN and was removed.
+ */
+export async function crawlAndStoreNews(db: D1Database, stock: any): Promise<{ count: number; skipped?: string }> {
   const symbol  = stock.symbol as string
-  const stockNo = symbol.replace(/\.(TW|TWO)$/i, '')
   const isUsMarket = String(stock.market ?? '').toUpperCase() === 'US'
+  if (!isUsMarket) return { count: 0, skipped: 'tw_news_market_wide_ingest' }
 
-  // 並行爬取三個來源
-  const [yahooApi, yahooRss, cnyes] = await Promise.all([
-    isUsMarket ? crawlYahooNews(symbol, stock.id) : Promise.resolve([]),
-    isUsMarket ? crawlYahooRSS(symbol, stock.id) : Promise.resolve([]),
-    stock.market !== 'US' ? crawlCnyesRSS(stockNo, stock.id) : Promise.resolve([]),
+  const [yahooApi, yahooRss] = await Promise.all([
+    crawlYahooNews(symbol, stock.id),
+    crawlYahooRSS(symbol, stock.id),
   ])
 
-  const allNews = [...yahooApi, ...yahooRss, ...cnyes]
+  const allNews = [...yahooApi, ...yahooRss]
   if (!allNews.length) return { count: 0 }
 
   // 去重：同一 url 只取一筆（url 為 null 時改用 title 去重）

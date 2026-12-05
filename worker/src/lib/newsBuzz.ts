@@ -1,7 +1,7 @@
 /**
  * newsBuzz.ts — 新聞標題概念熱度偵測
  *
- * 資料來源：D1 news 表（已由 crawlAndStoreNews 寫入）
+ * 資料來源：D1 news 表（台股由 tw-news-ingest 寫入）
  * 邏輯：統計最近 24h 新聞標題中各概念關鍵字出現次數
  * 回傳：ConceptBuzzResult[]（與 pttBuzz 同 interface）
  *
@@ -9,6 +9,14 @@
  */
 import type { ConceptBuzzResult } from './pttBuzz'
 import { screenerOverlayCutoff } from './screenerOverlayReads'
+
+// The text bound and the order walk idx_news_published_id (ORDER BY id alone scanned the table);
+// julianday() stays the exact 24h filter.
+export const NEWS_BUZZ_SQL = `SELECT title, sentiment FROM news
+      WHERE published_at >= date(?, '-2 days')
+        AND julianday(published_at) >= julianday(?, '-1 day')
+        AND julianday(published_at) < julianday(?) AND julianday(created_at) < julianday(?)
+      ORDER BY published_at DESC, id DESC LIMIT 500`
 
 /**
  * 從 D1 news 表統計最近 24h 新聞標題的概念熱度
@@ -21,11 +29,8 @@ export async function detectNewsBuzz(db: D1Database, keywords?: Record<string, s
   const date = observation?.signalDate ?? new Date(Date.parse(at) + 8 * 3600_000).toISOString().slice(0, 10)
   const { cutoff } = screenerOverlayCutoff(date, at)
   const response = await db.prepare(
-    `SELECT title, sentiment FROM news
-      WHERE julianday(published_at) >= julianday(?, '-1 day')
-        AND julianday(published_at) < julianday(?) AND julianday(created_at) < julianday(?)
-      ORDER BY id DESC LIMIT 500`
-  ).bind(cutoff, cutoff, cutoff).all<{ title: string; sentiment: string | number | null }>()
+    NEWS_BUZZ_SQL
+  ).bind(cutoff, cutoff, cutoff, cutoff).all<{ title: string; sentiment: string | number | null }>()
   if (!response.success || !Array.isArray(response.results)) throw new Error('news_buzz_query_failed')
   const newsRows = response.results
 

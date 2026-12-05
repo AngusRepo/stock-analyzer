@@ -1486,6 +1486,13 @@ export function buildAdminWorkerDomainTaskMap(
       if (kvResult.status === 'rejected' || storedV2.status === 'rejected' || !storedV2.value.ok) throw new Error(summary)
       return summary
     },
+    'tw-news-ingest': async () => {
+      // Market-wide TW news (cnyes + TWSE/TPEx material information); any missing source fails the run.
+      const { parseTwNewsSlot, runTwNewsIngest } = await import('./twNewsIngest')
+      const result = await runTwNewsIngest(c.env, { slot: parseTwNewsSlot(c.req.query('slot')) })
+      if (result.failures.length) throw new Error(`tw_news_ingest_failed ${result.failures.join(',')} | ${result.summary}`)
+      return result.summary
+    },
     'paper-or-range-audit': async () => {
       // Read-only; any finding throws so the scheduler alerts.
       const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')

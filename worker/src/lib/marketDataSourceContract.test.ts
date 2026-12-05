@@ -79,17 +79,13 @@ assert(
   'FinLab canonical must remain primary while TWSE/TPEX refresh is documented as supplemental, not legacy owner fallback',
 )
 
+// 2026-12-05: Taiwan news is ingested market-wide by tw-news-ingest (twNewsIngest.ts), not per
+// watchlist stock from the indicator hot path; queued news_batch messages are drained without work.
 assert(
-  updateOrchestrator.includes('Number(stock.in_current_watchlist ?? 0) === 1') &&
-    updateOrchestrator.includes("type: 'news_batch'") &&
-    updateOrchestrator.includes("crawlAndStoreNews(databaseForDataDomain(env, 'market'), stock)"),
-  'news crawling should stay limited to selected watchlist stocks and run outside the price/indicator hot path',
-)
-
-assert(
-  updateOrchestrator.includes('env.NEWS_QUEUE.send') &&
-    !updateOrchestrator.includes('NEWS_QUEUE ?? env.UPDATE_QUEUE'),
-  'news crawl must use the dedicated NEWS_QUEUE instead of falling back to update queue',
+  !updateOrchestrator.includes('env.NEWS_QUEUE.send') &&
+    !updateOrchestrator.includes('crawlAndStoreNews') &&
+    updateOrchestrator.includes('Retired news_batch drained without work'),
+  'the indicator queue must not crawl news per stock; tw-news-ingest owns Taiwan news',
 )
 
 assert(

@@ -22,6 +22,7 @@ TPEX_PROXY_DATASETS = frozenset({
     "tpex_disposal_information",
     "tpex_trading_warning_information",
     "tpex_spendi_history",
+    "mopsfin_t187ap04_O",
 })
 
 _SYMBOL_RE = re.compile(r"^\d{4,6}$")

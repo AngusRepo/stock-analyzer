@@ -41,8 +41,9 @@
   {
    "id": "premarket",
    "title": "盤前資料與定案",
-   "caption": "資料就緒後事件接續：US / News → Setup（最早 07:15）→ Pipeline 內 L4 推薦 → Pending buys",
+   "caption": "資料就緒後事件接續：台股新聞 → US / News → Setup（最早 07:15）→ Pipeline 內 L4 推薦 → Pending buys",
    "main": [
+    "tw-news-ingest",
     "us-leading",
     "news-analyst",
     "morning-setup",
@@ -168,6 +169,10 @@
   {
    "id": "evening-closure",
    "label": "全鏈完成收據"
+  },
+  {
+   "id": "tw-news-ingest",
+   "label": "TW news ingest"
   },
   {
    "id": "us-leading",
@@ -380,6 +385,12 @@
    "parent": null,
    "optional": false,
    "depends_on": "strategy-learning"
+  },
+  "tw-news-ingest": {
+   "label": "TW news ingest",
+   "parent": null,
+   "optional": false,
+   "depends_on": null
   },
   "us-leading": {
    "label": "US leading",

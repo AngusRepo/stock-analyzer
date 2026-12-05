@@ -586,6 +586,32 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(bad.length ? 'KV 設定比對發現漂移' : storedBad ? 'KV 設定比對發現問題' : 'KV 設定比對完成', kvPart, storedPart)
   },
 
+  'tw-news-ingest': (p) => {
+    const failed = /^tw_news_ingest_failed (\S+)/.exec(p.raw)
+    if (!failed && !/^tw_news_ingest /.test(p.raw)) return undefined
+    const slot = /slot=(evening|premarket)/.exec(p.raw)?.[1]
+    const label: Record<string, string> = { cnyes: '鉅亨', twse: '上市重大訊息', tpex: '上櫃重大訊息' }
+    const parts = [...p.raw.matchAll(/(cnyes|twse|tpex)=http(\S+) articles=(\d+) mapped=(\d+) rows=\d+ written=(\d+)/g)]
+      .map(([, src, http, articles, mapped, written]) => http === '200'
+        ? `${label[src]} ${n(articles)} 篇（對到個股 ${n(mapped)}、新寫入 ${n(written)}）`
+        : `${label[src]} 抓取失敗${/^\d{3}$/.test(http) ? `（HTTP ${http}）` : ''}`)
+    const why = (reason: string) => {
+      const http = /^http_?(\d{3})/.exec(reason)?.[1]
+      if (http) return ` HTTP ${http}`
+      if (reason === 'zero_articles') return '交易日 0 篇'
+      if (/^transport/.test(reason)) return '連線失敗'
+      if (/^page_cap/.test(reason)) return '頁數超過上限'
+      if (/^(schema|non_json|invalid_json)/.test(reason)) return '回應格式不符'
+      return '抓取失敗'
+    }
+    const reasons = failed?.[1].split(',').map((item) => {
+      const [src, ...rest] = item.split(':')
+      return `${label[src] ?? '來源'}${why(rest.join(':'))}`
+    })
+    return join(`台股新聞抓取${failed ? '失敗' : '完成'}${slot ? `（${slot === 'evening' ? '晚盤' : '盤前'}）` : ''}`,
+      reasons && reasons.join('、'), parts.join('、') || undefined)
+  },
+
   'paper-or-range-audit': (p) => {
     if (/^paper_or_range_audit_daily_not_ready /.test(p.raw))
       return `開盤區間檢查未執行：${p.map.get('date') ?? '?'} 的日 K 尚未到位（${n(p.map.get('missing_daily')) ?? '?'} 檔），待資料補齊後重跑`

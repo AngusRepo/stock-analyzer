@@ -92,6 +92,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'storage-health-gate': { kind: 'maintenance', holidayGated: false, description: 'deprecated compatibility alias for storage-health-check' },
   'storage-integrity-audit': { kind: 'maintenance', holidayGated: false, description: 'manifest to R2 checksum and lineage audit' },
   'kv-config-drift': { kind: 'maintenance', holidayGated: false, description: 'read-only digest of config KV keys against config/kv/manifest.json' },
+  'tw-news-ingest': { kind: 'trading_day', holidayGated: true, description: 'market-wide TW news ingest (cnyes tw_stock list + TWSE/TPEx material information) before the evening cutoff and before news-analyst' },
   'paper-or-range-audit': { kind: 'maintenance', holidayGated: true, description: 'read-only check of the previous trading day latched OR15 ranges against the canonical daily bar' },
   'storage-capacity-report': { kind: 'maintenance', holidayGated: false, description: 'daily D1 and R2 retention capacity report' },
   'learning-retention-readiness': { kind: 'maintenance', holidayGated: false, description: 'daily read-only 120-day hot, 3650-day cold and NAV cold-at-write Learning retention audit' },

@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { C, COOL, READINESS_VOCAB, STATUS, STATUS_LABELS_JSONATA, TONE, gp } from './lib.mjs'
 
-/** Tooltip field per stage id, every chain: the dag.json display name (unique across all 64 stages; checked here). */
+/** Tooltip field per stage id, every chain: the dag.json display name (unique across all 65 stages; checked here). */
 const DAG = JSON.parse(readFileSync(new URL('./dag.json', import.meta.url), 'utf8'))
 export const TIP_FIELDS = Object.fromEntries([DAG.stages, ...Object.values(DAG.other_chains).map((chain) => chain.stages)]
   .flatMap((stages) => Object.entries(stages).map(([id, stage]) => [id, stage.label])))

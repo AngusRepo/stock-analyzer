@@ -45,3 +45,13 @@ def previous_trading_day(day: str, *, read_holiday=None) -> str:
         if not _closed(candidate, read_holiday):
             return candidate.isoformat()
     raise ValueError('tw_trading_calendar_previous_day_missing')
+
+
+def next_trading_day(day: str, *, read_holiday=None) -> str:
+    """First trading day strictly after `day`."""
+    current = date.fromisoformat(day)
+    for offset in range(1, MAX_LOOKBACK_DAYS + 1):
+        candidate = current + timedelta(days=offset)
+        if not _closed(candidate, read_holiday):
+            return candidate.isoformat()
+    raise ValueError('tw_trading_calendar_next_day_missing')

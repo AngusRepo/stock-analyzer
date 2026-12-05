@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import { twToday } from '../lib/dateUtils'
 import { resolveEveningWatchdogBusinessDate } from '../lib/eveningWatchdogBusinessDate'
 import { resolveActive8DailyBusinessDate } from '../lib/active8DailyBusinessDate'
+import { resolveTwNewsIngestBusinessDate } from '../lib/twNewsIngest'
 import { requireServiceToken } from '../lib/auth'
 import type { Bindings, Variables } from '../types'
 import type { SchedulerCallbackContext, TaskHandler } from '../lib/adminTriggerTaskMap'
@@ -52,6 +53,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'alpha-quality', 'sector-leaders', 'optuna-queue',
   'weekly-backtest',
   'corporate-history-weekly',
+  'tw-news-ingest',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
   'model-ic-full-check',
@@ -194,6 +196,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     try {
       requestedRunDate = await resolveEveningWatchdogBusinessDate(c.env, task, requestedRunDate)
       requestedRunDate = await resolveActive8DailyBusinessDate(c.env, task, requestedRunDate)
+      requestedRunDate = await resolveTwNewsIngestBusinessDate(c.env, task, requestedRunDate, c.req.query('slot'))
       schedulerContext.businessDate = requestedRunDate
       ticketAdmission = await admitSchedulerExecutionTicket(ticketDb, {
         identity: schedulerDeliveryIdentity(c.req.raw.headers),

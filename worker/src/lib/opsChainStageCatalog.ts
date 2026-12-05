@@ -101,6 +101,8 @@ export const DAILY_READINESS_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = 
   { stageId: 'meta-learning-shadow', label: 'Meta shadow', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'strategy-learning', label: 'Strategy learning', optional: true, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: null },
   { stageId: 'evening-closure', label: '全鏈完成收據', optional: false, sources: ['evening_root_closure'], sourceDate: 'business_date', expectedBy: ntd('15:30') },
+  // Evening run on X (21:30) and premarket run on T (06:25) both log X; the premarket run must land before news-analyst.
+  { stageId: 'tw-news-ingest', label: 'TW news ingest', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: ntd('06:40') },
   { stageId: 'us-leading', label: 'US leading', optional: false, sources: ['scheduler_run_log'], sourceDate: 'trade_date', expectedBy: ntd('07:00') },
   { stageId: 'news-analyst', label: 'News analyst', optional: false, sources: ['scheduler_run_log'], sourceDate: 'trade_date', expectedBy: ntd('07:15') },
   { stageId: 'morning-setup', label: 'Morning setup', optional: false, sources: ['scheduler_run_log', 'premarket_event_chain'], sourceDate: 'trade_date', expectedBy: ntd('08:50') },

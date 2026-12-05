@@ -10,7 +10,7 @@ test('real D1: news buzz uses bounded publication+ingestion and actual string se
   const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("local") } }', d1Databases: ['NAV'] })
   try {
     const db = await mf.getD1Database('NAV')
-    await db.prepare('CREATE TABLE news(id INTEGER PRIMARY KEY,title TEXT,sentiment TEXT,published_at TEXT,created_at TEXT)').run()
+    await db.prepare('CREATE TABLE news(id INTEGER PRIMARY KEY,title TEXT,url TEXT,source TEXT,sentiment TEXT,published_at TEXT,created_at TEXT)').run()
     const rows = [
       [1, 'chip earnings', 'positive', '2026-09-09T10:00:00Z', '2026-09-09 10:01:00'],
       [2, 'chip downgrade', 'negative', '2026-09-09T11:00:00Z', '2026-09-09 11:01:00'],
@@ -19,7 +19,9 @@ test('real D1: news buzz uses bounded publication+ingestion and actual string se
       [5, 'chip late ingestion', 'negative', '2026-09-09T11:00:00Z', '2026-09-10 11:01:00'],
       [6, 'chip old', 'negative', '2026-08-09T11:00:00Z', '2026-09-09 11:01:00'],
     ]
-    for (const row of rows) await db.prepare('INSERT INTO news VALUES(?,?,?,?,?)').bind(...row).run()
+    for (const [id, title, ...rest] of rows) {
+      await db.prepare('INSERT INTO news VALUES(?,?,?,?,?,?,?)').bind(id, title, `https://example.test/${id}`, 'Yahoo', ...rest).run()
+    }
     const result = await detectNewsBuzz(db, { chip: ['chip'] }, { signalDate: '2026-09-09', observedAt: '2026-09-09T12:00:00Z' })
     assert.equal(result[0].mentionCount, 3)
     assert.equal(result[0].sentimentAvg, 1 / 3)

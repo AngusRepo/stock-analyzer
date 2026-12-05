@@ -84,6 +84,8 @@ export const TPEX_PROXY_DATASETS = [
   'tpex_disposal_information',
   'tpex_trading_warning_information',
   'tpex_spendi_history',
+  // tw-news-ingest official material information (twNewsIngest.ts).
+  'mopsfin_t187ap04_O',
 ] as const
 export type TpexProxyDataset = typeof TPEX_PROXY_DATASETS[number]
 
@@ -396,7 +398,7 @@ export async function fetchOfficialJson(
   }
 }
 
-async function fetchTpexDataset(dataset: TpexProxyDataset, source: string, options: OfficialFetchOptions): Promise<unknown> {
+export async function fetchTpexDataset(dataset: TpexProxyDataset, source: string, options: OfficialFetchOptions): Promise<unknown> {
   const direct = () => fetchOfficialJson(`https://www.tpex.org.tw/openapi/v1/${dataset}`, source, options)
   if (!options.controllerUrl) return direct()
   const headers: Record<string, string> = {}

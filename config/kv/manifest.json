@@ -146,6 +146,16 @@
           "default_owner": "worker/src/lib/regimePolicyConfig.ts:DEFAULT_REGIME_EXPOSURE_ADJUSTMENT",
           "optuna": false,
           "note": "Wei 2026-12-02: the five-slot allocator exposure tilt per HMM family (fiveSlotCapitalAllocator inferFiveSlotTargetExposureFromContext). With l4Distribution enabled Paper sizes buys with l4TargetExecutionDecision, which does not read it; it only reaches the capital-plan preview and the non-L4 five-slot path. Changed by hand only."
+        },
+        "screener.newsSentimentScoreEnabled": {
+          "owner": "trading:config",
+          "type": "boolean",
+          "range": "true | false",
+          "optional": true,
+          "absent_means": false,
+          "default_owner": "none: absent is off (worker/src/lib/marketScreener.ts reads sc.newsSentimentScoreEnabled === true); no code default, so the merged config the Paper grant pins is unchanged",
+          "optuna": false,
+          "note": "Wei 2026-12-05 (#454 #3): TW news must not move the screener score. Gates the news-sentiment tilt in applyScreenerNewsSentiment (worker/src/lib/screenerPostRouteOverlays.ts: +5 / +3 requested, only the -3 negative tilt reaches Score V2). Off: the score is untouched and each candidate with a non-zero requested tilt gets a screener funnel item stage news_sentiment (reason *_shadow, evidence wouldApplyDelta) plus a [Step 4a] debug summary. The frozen overlay replay records the flag in the packet policy; packets without it replay as applied (legacy). Changed by hand only; not in any Optuna or GA search space."
         }
       }
     },

@@ -1,6 +1,6 @@
 import { paperExecutionDate } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { crawlYahooRSS } from './news'
+import { fetchYahooRSS } from './news'
 import type { Bindings } from '../types'
 
 export const NEWS_FEATURES = ['relevance', 'sentiment', 'price_impact', 'direction', 'earnings_impact', 'investor_confidence', 'risk_change'] as const
@@ -36,13 +36,19 @@ function utcTimestamp(value: string): string {
   return /(?:Z|[+-]\d{2}:\d{2})$/.test(iso) ? iso : `${iso}Z`
 }
 
-export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: string; evidence: NewsEvidence[] }> {
+export const NEWS_EVIDENCE_SQL = `SELECT id, title, summary, url, source, published_at, created_at
+    FROM news WHERE published_at >= date(?, '-4 days')
+      AND julianday(published_at) <= julianday(?) AND julianday(created_at) <= julianday(?)
+      AND julianday(published_at) >= julianday(?, '-72 hours')
+      AND substr(url, 1, 4) = 'http'
+    ORDER BY published_at DESC, id DESC LIMIT 60`
+
+export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: string; evidence: NewsEvidence[]; warnings: string[] }> {
   const db = databaseForDataDomain(env, 'market')
   const at = paperExecutionDate().toISOString()
-  const result = await db.prepare(`SELECT id, title, summary, url, source, published_at, created_at
-    FROM news WHERE julianday(published_at) <= julianday(?) AND julianday(created_at) <= julianday(?)
-      AND julianday(published_at) >= julianday(?, '-72 hours')
-    ORDER BY published_at DESC, id DESC LIMIT 60`).bind(at, at, at).all<any>()
+  // The text bound seeks idx_news_published_id (any ISO form of a time in the 72h window sorts after
+  // the date four days back); julianday() stays the exact filter. Only http(s) rows can be evidence.
+  const result = await db.prepare(NEWS_EVIDENCE_SQL).bind(at, at, at, at).all<any>()
   if (!result.success) throw new Error('premarket_news_query_failed')
   const rows: NewsEvidence[] = (result.results ?? []).map(row => ({
     id: `news:${row.id}`, title: String(row.title ?? ''), summary: String(row.summary ?? ''),
@@ -50,8 +56,17 @@ export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: strin
     published_at: utcTimestamp(String(row.published_at)),
     observed_at: utcTimestamp(String(row.created_at)),
   }))
-  // A single public feed provides US macro/ADR headlines, not another per-stock LLM loop.
-  const feed = await crawlYahooRSS('TSM,^GSPC', 0)
+  // A single public feed provides US macro/ADR headlines, not another per-stock LLM loop. A feed
+  // failure is a warning carried into the report and the run summary (no evidence at all still waits).
+  const warnings: string[] = []
+  let feed: Awaited<ReturnType<typeof fetchYahooRSS>> = []
+  try {
+    feed = await fetchYahooRSS('TSM,^GSPC', 0)
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').slice(0, 120)
+    warnings.push(`us_macro_feed_failed:${reason}`)
+    console.error('[NewsEvidence] us_macro_feed_failed; stored TW news only:', error)
+  }
   const cutoff = paperExecutionDate().toISOString()
   for (const item of feed) {
     if (!item.url) continue
@@ -64,7 +79,7 @@ export async function gatherNewsEvidence(env: Bindings): Promise<{ cutoff: strin
   const rss = rows.filter(r => r.id.startsWith('rss:'))
   const stored = rows.filter(r => r.id.startsWith('news:'))
   const interleaved = Array.from({ length: Math.max(rss.length, stored.length) }, (_, i) => [rss[i], stored[i]]).flat().filter(Boolean)
-  return { cutoff, evidence: filterNewsEvidence(interleaved, cutoff) }
+  return { cutoff, evidence: filterNewsEvidence(interleaved, cutoff), warnings }
 }
 
 export function parseNewsAssessments(raw: unknown, evidence: NewsEvidence[]): NewsAssessment[] | null {

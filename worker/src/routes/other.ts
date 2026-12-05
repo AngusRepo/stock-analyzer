@@ -2293,7 +2293,7 @@ news.post('/:stockId/crawl', authMiddleware, async (c) => {
   const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(stockId).first<any>()
   if (!stock) return c.json({ error: '股票不存在' }, 404)
   const result = await crawlAndStoreNews(databaseForDataDomain(c.env, 'market'), stock)
-  return c.json({ success: true, count: result.count })
+  return c.json({ success: true, count: result.count, ...(result.skipped ? { skipped: result.skipped } : {}) })
 })
 
 // GET /api/news/:stockId/sentiment  →  情感統計摘要

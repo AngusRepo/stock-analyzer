@@ -1018,6 +1018,7 @@ function summarizeEvidence(steps: ScreenerFunnelStep[]): Record<string, unknown>
   const layer35 = buildLayer35EvidenceFusion(layer1, layer3)
   const pitResidualShadow = pickLastByStage(steps, 'pit_residual_momentum_shadow')
   const buzz = pickLastByStage(steps, 'buzz_evidence')
+  const newsSentiment = pickLastByStage(steps, 'news_sentiment')
   const strategyPool = [
     ...pickAllByStage(steps, 'strategy_pool_ml_queue'),
     ...pickAllByStage(steps, 'strategy_pool_research_only'),
@@ -1065,6 +1066,7 @@ function summarizeEvidence(steps: ScreenerFunnelStep[]): Record<string, unknown>
     }
   }
   if (buzz) evidence.buzz_evidence = { reason_code: buzz.reason_code, ...buzz.evidence }
+  if (newsSentiment) evidence.news_sentiment = { reason_code: newsSentiment.reason_code, ...newsSentiment.evidence }
   if (strategyPool.length) {
     evidence.strategy_pool = strategyPool.map((step) => ({
       stage: step.stage,

@@ -1839,6 +1839,9 @@ async def trigger_universal_retrain(
         dataset_snapshot_info = {**(dataset_snapshot_info or {}), "price_capture":price_capture, "institutional_capture":institutional_capture, "market_cap_capture":market_cap_capture, "auxiliary_capture":auxiliary_capture, "long_source_capture":long_source_capture, "global_capture":global_capture}
 
     snapshot_components = set((dataset_snapshot_info or {}).get("components") or [])
+    # One holiday cache for every chunk's trading-day sentiment buckets.
+    from services.tw_trading_calendar import memoized_reader
+    sentiment_holiday_reader = memoized_reader()
     for ci in range(0, len(stock_ids), D1_CHUNK):
         chunk_ids = stock_ids[ci:ci + D1_CHUNK]
         chunk_syms = [id_to_sym[sid] for sid in chunk_ids]
@@ -1847,7 +1850,8 @@ async def trigger_universal_retrain(
             indicators_map.update(_bulk_load_indicators(chunk_ids, limit=prices_lookback, as_of_date=run_date))
             chips_map.update(_bulk_load_chips(chunk_syms, limit=prices_lookback, as_of_date=run_date, lookback_years=max(1, math.ceil(prices_lookback / 200))))
         if "sentiment" not in snapshot_components:
-            sentiment_map.update(_bulk_load_sentiment(chunk_ids, limit=45, as_of_date=run_date))
+            sentiment_map.update(_bulk_load_sentiment(chunk_ids, limit=45, as_of_date=run_date,
+                                                      read_holiday=sentiment_holiday_reader))
     source = "gcs_snapshot" if dataset_snapshot_info else "d1"
     if dataset_snapshot_info and "sentiment" not in snapshot_components:
         source += "+d1_sentiment"

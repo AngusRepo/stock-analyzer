@@ -140,6 +140,27 @@ adminWriteRoutes.post('/api/admin/data-domains/:domain/cutover/complete', async 
   return c.json({ ok: true, dry_run: false, transition })
 })
 
+// Manual cnyes backfill of TW dates [from, to] (<= 14 days per call). Rows carry the `:backfill` source
+// suffix and today's created_at, so PIT readers of earlier dates never see them.
+adminWriteRoutes.post('/api/admin/news/tw-backfill', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  const { runTwNewsBackfill } = await import('../lib/twNewsIngest')
+  const from = c.req.query('from') ?? ''
+  const to = c.req.query('to') ?? ''
+  let result
+  try {
+    result = await runTwNewsBackfill(c.env, { from, to })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!message.startsWith('tw_news_backfill_range')) throw error
+    return c.json({ success: false, error: message }, 400)
+  }
+  return c.json({ success: result.failures.length === 0, failures: result.failures, summary: result.summary, stats: result.stats },
+    result.failures.length ? 502 : 200)
+})
+
 adminWriteRoutes.post('/api/admin/update', async (c) => {
   const authError = await requireAdminJWT(c)
   if (authError) return authError

@@ -966,28 +966,34 @@ def _bulk_load_sentiment(
     limit: int = 90,
     *,
     as_of_date: str,
+    read_holiday=None,
 ) -> dict[int, list[dict]]:
+    """Daily news sentiment per stock on Taiwan trading days, visible at as_of's evening cutoff.
+
+    Same buckets as the training snapshot (services/news_sentiment_buckets.py): a row counts on the
+    trading day whose 21:45 cutoff first follows max(published_at, created_at); backfilled rows and
+    rows ingested more than NEWS_MAX_INGEST_LAG_DAYS late never count. Window: buckets in
+    [as_of - 181 days, as_of]; like the exporter it reads SENTIMENT_FOLD_LOOKBACK_DAYS earlier and
+    trims after folding, so the oldest bucket also gets rows that roll forward into it.
+    Pass one memoized `read_holiday` across chunks.
+    """
     if not stock_ids:
         return {}
+    from services.news_sentiment_buckets import (
+        fold_read_start, fold_sentiment_groups, sentiment_cutoff_utc, sentiment_group_binds, sentiment_group_sql,
+    )
+    tw_lo = (date.fromisoformat(as_of_date) - timedelta(days=181)).isoformat()
+    read_lo = fold_read_start(tw_lo)
+    cutoff_utc = sentiment_cutoff_utc(as_of_date)
     rows: list[dict] = []
     for chunk in _d1_bind_chunks(stock_ids):
-        placeholders = ",".join("?" * len(chunk))
         rows.extend(MARKET_D1_CLIENT.query(
-            f"SELECT stock_id, date(published_at) as date, "
-            f"       AVG(CASE sentiment WHEN 'positive' THEN 1 WHEN 'negative' THEN -1 ELSE 0 END) as score "
-            f"FROM news WHERE stock_id IN ({placeholders}) "
-            f"AND published_at >= date(?,'-180 days') "
-            f"AND published_at < datetime(?,'+1 day') "
-            f"GROUP BY stock_id, date(published_at) "
-            f"ORDER BY stock_id ASC, date ASC",
-            [*chunk, as_of_date, as_of_date],
+            sentiment_group_sql(",".join("?" * len(chunk))),
+            sentiment_group_binds(read_lo, as_of_date, cutoff_utc, chunk),
             timeout=60.0,
         ))
-    grouped: dict[int, list[dict]] = {sid: [] for sid in stock_ids}
-    for r in rows:
-        sid = r["stock_id"]
-        if sid in grouped:
-            grouped[sid].append({"date": r["date"], "score": r["score"]})
+    folded = fold_sentiment_groups(rows, start=tw_lo, end=as_of_date, read_holiday=read_holiday)
+    grouped: dict[int, list[dict]] = {sid: folded.get(sid, []) for sid in stock_ids}
     for sid in grouped:
         if len(grouped[sid]) > limit:
             grouped[sid] = grouped[sid][-limit:]

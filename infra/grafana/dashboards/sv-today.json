@@ -98,7 +98,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([($hm := function($t) { $t ? $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') : '' }; $rank := function($r) { ($k := $lookup({\"failed\":1,\"missed\":2,\"stuck\":3,\"blocked\":4,\"overdue\":5}, $r.kind); $k ? $k : 9) };\n        $all := $sort(rows, function($a, $b) { $rank($a) = $rank($b) ? $a.failures_14d < $b.failures_14d : $rank($a) > $rank($b) });\n        $n := $count($all); $out := ($n > 8 ? $all[[0..6]] : $all).{ 'chain': $lookup({\"daily_readiness\":\"每日\",\"intraday_guard\":\"盤中\",\"weekly_research\":\"每週\",\"monthly_artifact\":\"每月\"}, chain_id ? chain_id : $$.chain_id),\n        'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': (kind = 'blocked' ? 'watcher_blocked' : kind),\n        'minutes': (minutes != null ? (minutes < 60 ? $string($round(minutes)) & ' 分' : minutes < 1440 ? $string($round(minutes / 60, 1)) & ' h'\n  : $string($round(minutes / 1440, 1)) & ' 天') : '—'), 'times': failures_14d, 'reason': (error_brief ? error_brief : error ? '執行錯誤，細節見 log' : '沒有錯誤訊息'),\n        'when': $join(['業務日 ' & business_date, since ? '開始 ' & $hm(since), expected_by ? '截止 ' & $hm(expected_by), attempt ? '第 ' & $string(attempt) & ' 次'], '｜') };\n        $n > 8 ? $append($out, [{ 'chain': '', 'stage': '另有 ' & $string($n - 7) & ' 筆', 'kind': '', 'minutes': '', 'reason': '', 'when': '' }]) : $out)])",
+     "root_selector": "([($hm := function($t) { $t ? $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') : '' }; $rank := function($r) { ($k := $lookup({\"failed\":1,\"missed\":2,\"stuck\":3,\"blocked\":4,\"overdue\":5}, $r.kind); $k ? $k : 9) };\n        $all := $sort(rows, function($a, $b) { $rank($a) = $rank($b) ? $a.failures_14d < $b.failures_14d : $rank($a) > $rank($b) });\n        $n := $count($all); $out := ($n > 8 ? $all[[0..6]] : $all).{ 'chain': $lookup({\"daily_readiness\":\"每日\",\"intraday_guard\":\"盤中\",\"weekly_research\":\"每週\",\"monthly_artifact\":\"每月\"}, chain_id ? chain_id : $$.chain_id),\n        'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': (kind = 'blocked' ? 'watcher_blocked' : kind),\n        'minutes': (minutes != null ? (minutes < 60 ? $string($round(minutes)) & ' 分' : minutes < 1440 ? $string($round(minutes / 60, 1)) & ' h'\n  : $string($round(minutes / 1440, 1)) & ' 天') : '—'), 'times': failures_14d, 'reason': (error_brief ? error_brief : error ? '執行錯誤，細節見 log' : '沒有錯誤訊息'),\n        'when': $join(['業務日 ' & business_date, since ? '開始 ' & $hm(since), expected_by ? '截止 ' & $hm(expected_by), attempt ? '第 ' & $string(attempt) & ' 次'], '｜') };\n        $n > 8 ? $append($out, [{ 'chain': '', 'stage': '另有 ' & $string($n - 7) & ' 筆', 'kind': '', 'minutes': '', 'reason': '', 'when': '' }]) : $out)])",
      "columns": [
       {
        "selector": "chain",
@@ -153,7 +153,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([($now := $toMillis(generated_at); $req := rows[active = true and optional = false and sub_stage != true];\n      $next := $req[$not(completed_at) and expected_by != null and $toMillis(expected_by) >= $now and $not(display_status in ['failed', 'stuck', 'blocked', 'overdue', 'missed'])];\n      $done := $req[completed_at and status in ['success', 'retry_success', 'noop']];\n      $at := function($t) { $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') };\n      $count($next) > 0 ? $sort($next, function($a, $b) { $toMillis($a.expected_by) > $toMillis($b.expected_by) })[[0..7]].{ 'chain': '每日',\n          'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': display_status = 'at_risk' ? 'at_risk' : visual_status = 'running' ? 'running' : 'not_started',\n          'minutes': ($l := ($toMillis(expected_by) - $now) / 60000; '剩 ' & ($l != null ? ($l < 60 ? $string($round($l)) & ' 分' : $l < 1440 ? $string($round($l / 60, 1)) & ' h'\n  : $string($round($l / 1440, 1)) & ' 天') : '—')), 'reason': '', 'when': '截止 ' & $at(expected_by) }\n        : $sort($done, function($a, $b) { $toMillis($a.completed_at) < $toMillis($b.completed_at) })[[0..7]].{ 'chain': '每日',\n          'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': 'completed', 'minutes': $fromMillis($toMillis(completed_at), '[H01]:[m01]', '+0800'),\n          'reason': '', 'when': '完成 ' & $at(completed_at) })])",
+     "root_selector": "([($now := $toMillis(generated_at); $req := rows[active = true and optional = false and sub_stage != true];\n      $next := $req[$not(completed_at) and expected_by != null and $toMillis(expected_by) >= $now and $not(display_status in ['failed', 'stuck', 'blocked', 'overdue', 'missed'])];\n      $done := $req[completed_at and status in ['success', 'retry_success', 'noop']];\n      $at := function($t) { $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') };\n      $count($next) > 0 ? $sort($next, function($a, $b) { $toMillis($a.expected_by) > $toMillis($b.expected_by) })[[0..7]].{ 'chain': '每日',\n          'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': display_status = 'at_risk' ? 'at_risk' : visual_status = 'running' ? 'running' : 'not_started',\n          'minutes': ($l := ($toMillis(expected_by) - $now) / 60000; '剩 ' & ($l != null ? ($l < 60 ? $string($round($l)) & ' 分' : $l < 1440 ? $string($round($l / 60, 1)) & ' h'\n  : $string($round($l / 1440, 1)) & ' 天') : '—')), 'reason': '', 'when': '截止 ' & $at(expected_by) }\n        : $sort($done, function($a, $b) { $toMillis($a.completed_at) < $toMillis($b.completed_at) })[[0..7]].{ 'chain': '每日',\n          'stage': $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id), 'kind': 'completed', 'minutes': $fromMillis($toMillis(completed_at), '[H01]:[m01]', '+0800'),\n          'reason': '', 'when': '完成 ' & $at(completed_at) })])",
      "columns": [
       {
        "selector": "chain",
@@ -5159,7 +5159,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([(\n  $label := {\"completed\":\"完成\",\"success\":\"完成\",\"noop\":\"無事可做\",\"retry_success\":\"重試後完成\",\"running\":\"執行中\",\"waiting\":\"等待中\",\"not_started\":\"未開始\",\"pending\":\"未開始\",\"out_of_window\":\"未到時段\",\"stale\":\"待確認\",\"skipped\":\"略過\",\"at_risk\":\"趕不上截止\",\"attention\":\"應跑未跑\",\"overdue\":\"逾時\",\"stuck\":\"卡住\",\"missed\":\"漏跑\",\"failed\":\"失敗\",\"error\":\"失敗\",\"blocked\":\"中止\",\"watcher_blocked\":\"被擋住\",\"ready\":\"就緒\",\"ok\":\"正常\",\"warn\":\"注意\",\"fail\":\"未過\",\"critical\":\"重大\",\"warning\":\"注意\",\"healthy\":\"正常\",\"pending_maturity\":\"等待成熟\",\"pass\":\"通過\",\"collecting\":\"收集中\",\"not_applicable_no_real_intents\":\"不適用（沒有真實下單）\",\"owner_read_unavailable\":\"讀不到來源\",\"match\":\"一致\",\"drift\":\"漂移\",\"missing\":\"缺少\",\"invalid\":\"無效\",\"PASS\":\"通過\",\"FAIL\":\"未過\"};\n  $tipKey := function($s) {( $k := $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-acquire\":\"FinLab 資料取得\",\"finlab-validate\":\"FinLab 整理與驗證\",\"finlab-publish\":\"FinLab 發布與交接\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline-inputs\":\"輸入凍結\",\"pipeline-snapshot\":\"輸入快照匯出\",\"pipeline-feature-batches\":\"特徵批次\",\"pipeline-features\":\"特徵與推論輸入組裝\",\"pipeline-l2\":\"L2 特徵增強\",\"pipeline-l3\":\"L3 預測與封存\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly cohort / validation-release\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly release / validation\",\"monthly-readiness\":\"Monthly root\"}, $s); $k ? $k : $s )};\n  $now := $toMillis($$.generated_at);\n  $rows := $$.rows[active = true];\n  $hm := function($t) { $t ? $fromMillis($toMillis($t), '[H01]:[m01]', '+0800') : '' };\n  $dur := function($m) {( $a := $floor($abs($m)); $a >= 60 ? $string($floor($a / 60)) & 'h' & ($a % 60 > 0 ? $string($a % 60) & 'm' : '') : $string($a) & 'm' )};\n  $name := function($s) {( $l := $lookup($label, $s); $l ? $l : $s )};\n  $parent := function($r) { $r.parent_stage_id ? $rows[stage_id = $r.parent_stage_id][0] : null };\n  $watch := function($r) { $type($r.watcher) = 'boolean' ? $r.watcher : $r.stage_id in ['intraday-check'] };\n  /* The status a box is drawn with: a watcher's blocked is the amber 被擋住 (Wei 11/26), a chain stage's stays 中止. */\n  $ds := function($r) { $r.display_status = 'blocked' and $watch($r) ? 'watcher_blocked' : $r.display_status };\n  $due := function($r) { $watch($r) ? null : $r.expected_by ? $r.expected_by : $parent($r).expected_by };\n  $slack := function($r) {(\n    $d := $due($r);\n    $m := $r.eta_margin_min != null ? $r.eta_margin_min : $parent($r).eta_margin_min;\n    $ds($r) = 'at_risk' ? -1\n      : $r.completed_at ? ($d ? ($toMillis($d) - $toMillis($r.completed_at)) / 60000 : null)\n      : $watch($r) ? null\n      : $m != null ? $m\n      : $d ? ($toMillis($d) - $now) / 60000 : null\n  )};\n  $bucket := function($s) { $s != null ? ($s < 0 ? 'f_late' : $s < 10 ? 'f_tight' : $s < 30 ? 'f_mid' : 'f_wide') : 'f_none' };\n  /* Amber means \"will miss it or already has\": a stage that finished in time takes the plain fill whatever its margin\n     (the margin is in the tooltip); one that finished late keeps the late fill. Not finished: the slack bucket. */\n  $fill := function($r) {( $s := $slack($r); $r.completed_at ? ($s = null ? 'f_none' : $s < 0 ? 'f_late' : 'f_wide') : $bucket($s) )};\n  $short := function($r) {(\n    $s := $ds($r);\n    $s in ['failed', 'error', 'blocked', 'watcher_blocked', 'stuck', 'missed', 'overdue', 'at_risk', 'waiting', 'skipped'] ? $name($s)\n      : $r.started_at and $not($r.completed_at) ? ($s in ['running', 'stuck', 'overdue', 'at_risk'] ? '已 ' & $dur(($now - $toMillis($r.started_at)) / 60000) : ' ')\n      : $r.started_at and $r.completed_at ? $dur(($toMillis($r.completed_at) - $toMillis($r.started_at)) / 60000)\n      : $r.completed_at ? ' '\n      : ($sl := $slack($r); $sl != null ? '餘 ' & $dur($sl) : ' ')\n  )};\n  $tip := function($r) {\n    $name($ds($r)) & ($r.attempt > 1 ? '・第 ' & $string($r.attempt) & ' 次' : '')\n      & ($r.error_brief ? '：' & $r.error_brief : $r.error ? '：執行錯誤，細節見 log' : '')\n  };\n  $lines := function($r) {(\n    $d := $due($r); $sl := $slack($r);\n    [\n      '開始 ' & ($r.started_at ? $hm($r.started_at) : '—'),\n      $r.completed_at ? '完成 ' & $hm($r.completed_at) : $r.eta ? '預估完成 ' & $hm($r.eta) : '完成 —',\n      '截止 ' & ($d ? $hm($d) : '—'),\n      $sl != null ? ($sl < 0 ? '超過 ' : '餘裕 ') & $dur($sl) : '餘裕 —'\n    ]\n  )};\n  /* The dispatch a fallback wait names: status=waiting wait_until=<ISO>, or the after-close dispatch in Taiwan time, read\n     as a Z stamp less 8 h (Infinity reads an offset stamp as its date's UTC midnight, see DAY_TIME in build.mjs). No\n     dispatch time: undefined, never a null literal. */\n  $untilMs := function($r) {(\n    $iso := $match($r.summary, /^status=waiting wait_until=(\\S+)/);\n    $tw := $match($r.summary, /dispatch at (\\d{4}-\\d{2}-\\d{2}) (\\d{2}:\\d{2})/);\n    $iso ? $toMillis($iso[0].groups[0]) : $tw ? $toMillis($tw[0].groups[0] & 'T' & $tw[0].groups[1] & ':00.000Z') - 28800000\n  )};\n  /* Infinity's Go JSONata evaluates both sides of and / or, so every guard here is a conditional: nothing that needs the\n     guard (a comparison with a missing time, a match on a missing summary) is reached without it, and a missing field is\n     tested by truth ($not(undefined) and undefined != 'x' are not true). A row that raises\n     an alert or is at risk is never parked, as on the KPI strip. */\n  $parked := function($r) {(\n    $s := $ds($r);\n    $r.status != 'running' ? false\n      : $s in ['failed', 'overdue', 'stuck', 'blocked', 'watcher_blocked'] ? false\n      : $s = 'at_risk' ? false\n      : $type($r.waiting) = 'boolean' ? $r.waiting\n      : $r.summary ? ($contains($r.summary, /waits? for the after-close dispatch|status=waiting|awaiting_late_lane/i) ? ($u := $untilMs($r); $type($u) = 'number' ? $u > $now : true) : false)\n      : false\n  )};\n  $until := function($r) {(\n    $u := $r.wait_until ? $toMillis($r.wait_until) : $untilMs($r);\n    $u ? '等 ' & $fromMillis($u, '[H01]:[m01]', '+0800') : '等待中'\n  )};\n  $shown := $rows[display_position != null];\n  /* Per phase: required stages done / required stages (p_<phase>), green once all are (pc_<phase>). */\n  $phaseCount := function($p) {(\n    $req := $shown[phase = $p and optional != true];\n    $done := $count($req[$ds($) in [\"completed\",\"success\",\"noop\",\"retry_success\",\"ready\",\"ok\",\"healthy\",\"pass\",\"match\",\"PASS\"]]);\n    { 'p_' & $p: $string($done) & '/' & $string($count($req)), 'pc_' & $p: $done = $count($req) ? 'pc_done' : 'pc_part' }\n  )};\n  /* one: the key the daily chain joins its three queries on (state, readiness dots, slow tags). */\n  $merge($append($append({ 'one': 1 }, $distinct($shown[phase].phase).$phaseCount($)), $shown.($p := $parked($); {\n    's_' & stage_id: $p ? 'waiting' : $ds($),\n    'k_' & stage_id: $p ? 'mk_parked' : 'mk_' & $ds($),\n    'g_' & stage_id: $p ? '…' : $lookup({\"completed\":\"✓\",\"success\":\"✓\",\"noop\":\"✓\",\"retry_success\":\"✓\",\"running\":\"…\",\"waiting\":\" \",\"not_started\":\" \",\"pending\":\" \",\"out_of_window\":\" \",\"stale\":\" \",\"skipped\":\" \",\"at_risk\":\"!\",\"attention\":\"!\",\"overdue\":\"!\",\"stuck\":\"✕\",\"missed\":\"✕\",\"failed\":\"✕\",\"error\":\"✕\",\"blocked\":\"✕\",\"watcher_blocked\":\"!\",\"ready\":\"✓\",\"ok\":\"✓\",\"warn\":\"!\",\"fail\":\"✕\",\"critical\":\"✕\",\"warning\":\"!\",\"healthy\":\"✓\",\"pending_maturity\":\" \",\"pass\":\"✓\",\"collecting\":\"…\",\"not_applicable_no_real_intents\":\" \",\"owner_read_unavailable\":\"!\",\"match\":\"✓\",\"drift\":\"!\",\"missing\":\"✕\",\"invalid\":\"✕\",\"PASS\":\"✓\",\"FAIL\":\"✕\"}, $ds($)),\n    'b_' & stage_id: $p ? 'f_none' : $fill($),\n    'c_' & stage_id: $p ? 'c_waiting' : 'c_' & $ds($),\n    'd_' & stage_id: $p ? $until($) : $short($),\n    $tipKey(stage_id): $p ? '排定的等待（不算耗時），' & $until($) : $tip($),\n    $tipKey(stage_id) & '~1': $lines($)[0],\n    $tipKey(stage_id) & '~2': $lines($)[1],\n    $tipKey(stage_id) & '~3': $lines($)[2],\n    $tipKey(stage_id) & '~4': $lines($)[3]\n  })))\n)])",
+     "root_selector": "([(\n  $label := {\"completed\":\"完成\",\"success\":\"完成\",\"noop\":\"無事可做\",\"retry_success\":\"重試後完成\",\"running\":\"執行中\",\"waiting\":\"等待中\",\"not_started\":\"未開始\",\"pending\":\"未開始\",\"out_of_window\":\"未到時段\",\"stale\":\"待確認\",\"skipped\":\"略過\",\"at_risk\":\"趕不上截止\",\"attention\":\"應跑未跑\",\"overdue\":\"逾時\",\"stuck\":\"卡住\",\"missed\":\"漏跑\",\"failed\":\"失敗\",\"error\":\"失敗\",\"blocked\":\"中止\",\"watcher_blocked\":\"被擋住\",\"ready\":\"就緒\",\"ok\":\"正常\",\"warn\":\"注意\",\"fail\":\"未過\",\"critical\":\"重大\",\"warning\":\"注意\",\"healthy\":\"正常\",\"pending_maturity\":\"等待成熟\",\"pass\":\"通過\",\"collecting\":\"收集中\",\"not_applicable_no_real_intents\":\"不適用（沒有真實下單）\",\"owner_read_unavailable\":\"讀不到來源\",\"match\":\"一致\",\"drift\":\"漂移\",\"missing\":\"缺少\",\"invalid\":\"無效\",\"PASS\":\"通過\",\"FAIL\":\"未過\"};\n  $tipKey := function($s) {( $k := $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-acquire\":\"FinLab 資料取得\",\"finlab-validate\":\"FinLab 整理與驗證\",\"finlab-publish\":\"FinLab 發布與交接\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline-inputs\":\"輸入凍結\",\"pipeline-snapshot\":\"輸入快照匯出\",\"pipeline-feature-batches\":\"特徵批次\",\"pipeline-features\":\"特徵與推論輸入組裝\",\"pipeline-l2\":\"L2 特徵增強\",\"pipeline-l3\":\"L3 預測與封存\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly cohort / validation-release\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly release / validation\",\"monthly-readiness\":\"Monthly root\"}, $s); $k ? $k : $s )};\n  $now := $toMillis($$.generated_at);\n  $rows := $$.rows[active = true];\n  $hm := function($t) { $t ? $fromMillis($toMillis($t), '[H01]:[m01]', '+0800') : '' };\n  $dur := function($m) {( $a := $floor($abs($m)); $a >= 60 ? $string($floor($a / 60)) & 'h' & ($a % 60 > 0 ? $string($a % 60) & 'm' : '') : $string($a) & 'm' )};\n  $name := function($s) {( $l := $lookup($label, $s); $l ? $l : $s )};\n  $parent := function($r) { $r.parent_stage_id ? $rows[stage_id = $r.parent_stage_id][0] : null };\n  $watch := function($r) { $type($r.watcher) = 'boolean' ? $r.watcher : $r.stage_id in ['intraday-check'] };\n  /* The status a box is drawn with: a watcher's blocked is the amber 被擋住 (Wei 11/26), a chain stage's stays 中止. */\n  $ds := function($r) { $r.display_status = 'blocked' and $watch($r) ? 'watcher_blocked' : $r.display_status };\n  $due := function($r) { $watch($r) ? null : $r.expected_by ? $r.expected_by : $parent($r).expected_by };\n  $slack := function($r) {(\n    $d := $due($r);\n    $m := $r.eta_margin_min != null ? $r.eta_margin_min : $parent($r).eta_margin_min;\n    $ds($r) = 'at_risk' ? -1\n      : $r.completed_at ? ($d ? ($toMillis($d) - $toMillis($r.completed_at)) / 60000 : null)\n      : $watch($r) ? null\n      : $m != null ? $m\n      : $d ? ($toMillis($d) - $now) / 60000 : null\n  )};\n  $bucket := function($s) { $s != null ? ($s < 0 ? 'f_late' : $s < 10 ? 'f_tight' : $s < 30 ? 'f_mid' : 'f_wide') : 'f_none' };\n  /* Amber means \"will miss it or already has\": a stage that finished in time takes the plain fill whatever its margin\n     (the margin is in the tooltip); one that finished late keeps the late fill. Not finished: the slack bucket. */\n  $fill := function($r) {( $s := $slack($r); $r.completed_at ? ($s = null ? 'f_none' : $s < 0 ? 'f_late' : 'f_wide') : $bucket($s) )};\n  $short := function($r) {(\n    $s := $ds($r);\n    $s in ['failed', 'error', 'blocked', 'watcher_blocked', 'stuck', 'missed', 'overdue', 'at_risk', 'waiting', 'skipped'] ? $name($s)\n      : $r.started_at and $not($r.completed_at) ? ($s in ['running', 'stuck', 'overdue', 'at_risk'] ? '已 ' & $dur(($now - $toMillis($r.started_at)) / 60000) : ' ')\n      : $r.started_at and $r.completed_at ? $dur(($toMillis($r.completed_at) - $toMillis($r.started_at)) / 60000)\n      : $r.completed_at ? ' '\n      : ($sl := $slack($r); $sl != null ? '餘 ' & $dur($sl) : ' ')\n  )};\n  $tip := function($r) {\n    $name($ds($r)) & ($r.attempt > 1 ? '・第 ' & $string($r.attempt) & ' 次' : '')\n      & ($r.error_brief ? '：' & $r.error_brief : $r.error ? '：執行錯誤，細節見 log' : '')\n  };\n  $lines := function($r) {(\n    $d := $due($r); $sl := $slack($r);\n    [\n      '開始 ' & ($r.started_at ? $hm($r.started_at) : '—'),\n      $r.completed_at ? '完成 ' & $hm($r.completed_at) : $r.eta ? '預估完成 ' & $hm($r.eta) : '完成 —',\n      '截止 ' & ($d ? $hm($d) : '—'),\n      $sl != null ? ($sl < 0 ? '超過 ' : '餘裕 ') & $dur($sl) : '餘裕 —'\n    ]\n  )};\n  /* The dispatch a fallback wait names: status=waiting wait_until=<ISO>, or the after-close dispatch in Taiwan time, read\n     as a Z stamp less 8 h (Infinity reads an offset stamp as its date's UTC midnight, see DAY_TIME in build.mjs). No\n     dispatch time: undefined, never a null literal. */\n  $untilMs := function($r) {(\n    $iso := $match($r.summary, /^status=waiting wait_until=(\\S+)/);\n    $tw := $match($r.summary, /dispatch at (\\d{4}-\\d{2}-\\d{2}) (\\d{2}:\\d{2})/);\n    $iso ? $toMillis($iso[0].groups[0]) : $tw ? $toMillis($tw[0].groups[0] & 'T' & $tw[0].groups[1] & ':00.000Z') - 28800000\n  )};\n  /* Infinity's Go JSONata evaluates both sides of and / or, so every guard here is a conditional: nothing that needs the\n     guard (a comparison with a missing time, a match on a missing summary) is reached without it, and a missing field is\n     tested by truth ($not(undefined) and undefined != 'x' are not true). A row that raises\n     an alert or is at risk is never parked, as on the KPI strip. */\n  $parked := function($r) {(\n    $s := $ds($r);\n    $r.status != 'running' ? false\n      : $s in ['failed', 'overdue', 'stuck', 'blocked', 'watcher_blocked'] ? false\n      : $s = 'at_risk' ? false\n      : $type($r.waiting) = 'boolean' ? $r.waiting\n      : $r.summary ? ($contains($r.summary, /waits? for the after-close dispatch|status=waiting|awaiting_late_lane/i) ? ($u := $untilMs($r); $type($u) = 'number' ? $u > $now : true) : false)\n      : false\n  )};\n  $until := function($r) {(\n    $u := $r.wait_until ? $toMillis($r.wait_until) : $untilMs($r);\n    $u ? '等 ' & $fromMillis($u, '[H01]:[m01]', '+0800') : '等待中'\n  )};\n  $shown := $rows[display_position != null];\n  /* Per phase: required stages done / required stages (p_<phase>), green once all are (pc_<phase>). */\n  $phaseCount := function($p) {(\n    $req := $shown[phase = $p and optional != true];\n    $done := $count($req[$ds($) in [\"completed\",\"success\",\"noop\",\"retry_success\",\"ready\",\"ok\",\"healthy\",\"pass\",\"match\",\"PASS\"]]);\n    { 'p_' & $p: $string($done) & '/' & $string($count($req)), 'pc_' & $p: $done = $count($req) ? 'pc_done' : 'pc_part' }\n  )};\n  /* one: the key the daily chain joins its three queries on (state, readiness dots, slow tags). */\n  $merge($append($append({ 'one': 1 }, $distinct($shown[phase].phase).$phaseCount($)), $shown.($p := $parked($); {\n    's_' & stage_id: $p ? 'waiting' : $ds($),\n    'k_' & stage_id: $p ? 'mk_parked' : 'mk_' & $ds($),\n    'g_' & stage_id: $p ? '…' : $lookup({\"completed\":\"✓\",\"success\":\"✓\",\"noop\":\"✓\",\"retry_success\":\"✓\",\"running\":\"…\",\"waiting\":\" \",\"not_started\":\" \",\"pending\":\" \",\"out_of_window\":\" \",\"stale\":\" \",\"skipped\":\" \",\"at_risk\":\"!\",\"attention\":\"!\",\"overdue\":\"!\",\"stuck\":\"✕\",\"missed\":\"✕\",\"failed\":\"✕\",\"error\":\"✕\",\"blocked\":\"✕\",\"watcher_blocked\":\"!\",\"ready\":\"✓\",\"ok\":\"✓\",\"warn\":\"!\",\"fail\":\"✕\",\"critical\":\"✕\",\"warning\":\"!\",\"healthy\":\"✓\",\"pending_maturity\":\" \",\"pass\":\"✓\",\"collecting\":\"…\",\"not_applicable_no_real_intents\":\" \",\"owner_read_unavailable\":\"!\",\"match\":\"✓\",\"drift\":\"!\",\"missing\":\"✕\",\"invalid\":\"✕\",\"PASS\":\"✓\",\"FAIL\":\"✕\"}, $ds($)),\n    'b_' & stage_id: $p ? 'f_none' : $fill($),\n    'c_' & stage_id: $p ? 'c_waiting' : 'c_' & $ds($),\n    'd_' & stage_id: $p ? $until($) : $short($),\n    $tipKey(stage_id): $p ? '排定的等待（不算耗時），' & $until($) : $tip($),\n    $tipKey(stage_id) & '~1': $lines($)[0],\n    $tipKey(stage_id) & '~2': $lines($)[1],\n    $tipKey(stage_id) & '~3': $lines($)[2],\n    $tipKey(stage_id) & '~4': $lines($)[3]\n  })))\n)])",
      "columns": [],
      "filters": [],
      "datasource": {
@@ -5197,7 +5197,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([(\n  $now := $toMillis($$.generated_at);\n  $all := $$.rows[transition_at and business_date];\n  $dates := $sort($distinct($all.business_date));\n  $today := $dates[-1];\n  $enough := $count($dates) >= 2;\n  $dur := function($m) {( $a := $floor($abs($m)); $a >= 60 ? $string($floor($a / 60)) & 'h' & ($a % 60 > 0 ? $string($a % 60) & 'm' : '') : $string($a) & 'm' )};\n  $run := function($s, $d, $open) {(\n    $t := $all[stage_id = $s and business_date = $d];\n    $held := $count($t[summary and $contains(summary, /waits? for the after-close dispatch|status=waiting|awaiting_late_lane/i)]) > 0;\n    $a := $min($t[to_status = 'running'].$toMillis(transition_at));\n    $b := $max($t[to_status = 'success'].$toMillis(transition_at));\n    $not($held) and $a ? ($b and $b > $a ? ($b - $a) / 60000 : $open ? ($now - $a) / 60000)\n  )};\n  $merge($append({ 'one': 1 }, [\"market-close-refresh\",\"finlab-acquire\",\"finlab-validate\",\"finlab-publish\",\"finlab-backfill-watchdog\",\"update\",\"indicator-queue\",\"regime-compute\",\"strategy-learning-mature-evidence\",\"screener\",\"allocator-ev-readiness\",\"pipeline-inputs\",\"pipeline-snapshot\",\"pipeline-feature-batches\",\"pipeline-features\",\"pipeline-l2\",\"pipeline-l3\",\"post-pipeline-chain\",\"allocator-ev-feature-snapshot-backfill\",\"verify-v2\",\"post-verify-chain\",\"model-ic-rolling\",\"linucb-reward-ledger\",\"adapt\",\"paper-active-postmarket\",\"obsidian-sync\",\"meta-learning-shadow\",\"strategy-learning\",\"evening-closure\",\"us-leading\",\"news-analyst\",\"morning-setup\",\"recommendation\",\"pre-market-warmup\",\"premarket-evidence-watchdog\",\"dataset-snapshot-export\",\"active8-oof-daily\",\"allocator-ev-lifecycle-watchdog\"].($s := $;\n    $u := $enough ? $sort($dates[$ != $today].($run($s, $, false)));\n    $n := $count($u);\n    $med := $n ? ($n % 2 = 1 ? $u[$floor($n / 2)] : ($u[$n / 2 - 1] + $u[$n / 2]) / 2);\n    $tn := $n ? $run($s, $today, true);\n    { 'x_' & $s: $tn and $tn > $med * 1.5 and $tn - $med > 5 ? '+' & $dur($tn - $med) : ' ',\n      $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-acquire\":\"FinLab 資料取得\",\"finlab-validate\":\"FinLab 整理與驗證\",\"finlab-publish\":\"FinLab 發布與交接\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline-inputs\":\"輸入凍結\",\"pipeline-snapshot\":\"輸入快照匯出\",\"pipeline-feature-batches\":\"特徵批次\",\"pipeline-features\":\"特徵與推論輸入組裝\",\"pipeline-l2\":\"L2 特徵增強\",\"pipeline-l3\":\"L3 預測與封存\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly cohort / validation-release\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly release / validation\",\"monthly-readiness\":\"Monthly root\"}, $s) & '~5': $n ? '平常 ' & $dur($med) : '平常 —' })))\n)])",
+     "root_selector": "([(\n  $now := $toMillis($$.generated_at);\n  $all := $$.rows[transition_at and business_date];\n  $dates := $sort($distinct($all.business_date));\n  $today := $dates[-1];\n  $enough := $count($dates) >= 2;\n  $dur := function($m) {( $a := $floor($abs($m)); $a >= 60 ? $string($floor($a / 60)) & 'h' & ($a % 60 > 0 ? $string($a % 60) & 'm' : '') : $string($a) & 'm' )};\n  $run := function($s, $d, $open) {(\n    $t := $all[stage_id = $s and business_date = $d];\n    $held := $count($t[summary and $contains(summary, /waits? for the after-close dispatch|status=waiting|awaiting_late_lane/i)]) > 0;\n    $a := $min($t[to_status = 'running'].$toMillis(transition_at));\n    $b := $max($t[to_status = 'success'].$toMillis(transition_at));\n    $not($held) and $a ? ($b and $b > $a ? ($b - $a) / 60000 : $open ? ($now - $a) / 60000)\n  )};\n  $merge($append({ 'one': 1 }, [\"market-close-refresh\",\"tw-news-ingest\",\"finlab-acquire\",\"finlab-validate\",\"finlab-publish\",\"finlab-backfill-watchdog\",\"update\",\"indicator-queue\",\"regime-compute\",\"strategy-learning-mature-evidence\",\"screener\",\"allocator-ev-readiness\",\"pipeline-inputs\",\"pipeline-snapshot\",\"pipeline-feature-batches\",\"pipeline-features\",\"pipeline-l2\",\"pipeline-l3\",\"post-pipeline-chain\",\"allocator-ev-feature-snapshot-backfill\",\"verify-v2\",\"post-verify-chain\",\"model-ic-rolling\",\"linucb-reward-ledger\",\"adapt\",\"paper-active-postmarket\",\"obsidian-sync\",\"meta-learning-shadow\",\"strategy-learning\",\"evening-closure\",\"tw-news-ingest-premarket\",\"us-leading\",\"news-analyst\",\"morning-setup\",\"recommendation\",\"pre-market-warmup\",\"premarket-evidence-watchdog\",\"dataset-snapshot-export\",\"active8-oof-daily\",\"allocator-ev-lifecycle-watchdog\"].($s := $;\n    $u := $enough ? $sort($dates[$ != $today].($run($s, $, false)));\n    $n := $count($u);\n    $med := $n ? ($n % 2 = 1 ? $u[$floor($n / 2)] : ($u[$n / 2 - 1] + $u[$n / 2]) / 2);\n    $tn := $n ? $run($s, $today, true);\n    { 'x_' & $s: $tn and $tn > $med * 1.5 and $tn - $med > 5 ? '+' & $dur($tn - $med) : ' ',\n      $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-acquire\":\"FinLab 資料取得\",\"finlab-validate\":\"FinLab 整理與驗證\",\"finlab-publish\":\"FinLab 發布與交接\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline-inputs\":\"輸入凍結\",\"pipeline-snapshot\":\"輸入快照匯出\",\"pipeline-feature-batches\":\"特徵批次\",\"pipeline-features\":\"特徵與推論輸入組裝\",\"pipeline-l2\":\"L2 特徵增強\",\"pipeline-l3\":\"L3 預測與封存\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly cohort / validation-release\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly release / validation\",\"monthly-readiness\":\"Monthly root\"}, $s) & '~5': $n ? '平常 ' & $dur($med) : '平常 —' })))\n)])",
      "columns": [],
      "filters": [],
      "datasource": {
@@ -5365,7 +5365,7 @@
        "connections": [
         {
          "path": "straight",
-         "targetName": "n_finlab-acquire",
+         "targetName": "n_tw-news-ingest",
          "source": {
           "x": 1,
           "y": 0
@@ -5607,11 +5607,293 @@
       },
       {
        "type": "rectangle",
-       "name": "n_finlab-acquire",
+       "name": "n_tw-news-ingest",
        "placement": {
         "left": 11.7585931254996,
         "top": 4.580152671755725,
         "right": 78.42525979216626,
+        "bottom": 87.27735368956743
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "b_tw-news-ingest",
+         "fixed": "#191b20"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "s_tw-news-ingest",
+         "fixed": "#5c606b"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": [
+        {
+         "path": "straight",
+         "targetName": "n_finlab-acquire",
+         "source": {
+          "x": 1,
+          "y": 0
+         },
+         "target": {
+          "x": -1,
+          "y": 0
+         },
+         "color": {
+          "field": "s_tw-news-ingest",
+          "fixed": "#7b808b"
+         },
+         "size": {
+          "fixed": 2,
+          "min": 1,
+          "max": 10
+         }
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "name": "l_tw-news-ingest",
+       "placement": {
+        "left": 11.7585931254996,
+        "top": 5.068702290076335,
+        "right": 78.42525979216626,
+        "bottom": 91.18575063613233
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8e9ec"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": "TW news evening"
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "k_tw-news-ingest",
+       "placement": {
+        "left": 11.11111111111111,
+        "top": 3.4351145038167936,
+        "right": 87.59392486011191,
+        "bottom": 94.27480916030535
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k_tw-news-ingest",
+         "fixed": "#111218"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "s_tw-news-ingest",
+         "fixed": "#5c606b"
+        },
+        "width": 1
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#111218"
+        },
+        "text": {
+         "mode": "field",
+         "field": "g_tw-news-ingest",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "d_tw-news-ingest",
+       "placement": {
+        "left": 11.7585931254996,
+        "top": 8.814249363867685,
+        "right": 78.42525979216626,
+        "bottom": 87.92875318066157
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 11,
+        "color": {
+         "field": "c_tw-news-ingest",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "d_tw-news-ingest",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "text",
+       "name": "x_tw-news-ingest",
+       "placement": {
+        "left": 18.62989608313349,
+        "top": 8.814249363867685,
+        "right": 78.7197442046363,
+        "bottom": 87.92875318066157
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "right",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "#d2c4ff"
+        },
+        "text": {
+         "mode": "field",
+         "field": "x_tw-news-ingest",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "TW news evening",
+       "placement": {
+        "left": 11.7585931254996,
+        "top": 4.580152671755725,
+        "right": 78.42525979216626,
+        "bottom": 87.27735368956743
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "TW news evening",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"TW news evening~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news evening~2\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news evening~3\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news evening~4\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news evening~5\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "n_finlab-acquire",
+       "placement": {
+        "left": 22.869704236610712,
+        "top": 4.580152671755725,
+        "right": 67.31414868105514,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -5672,9 +5954,9 @@
        "type": "text",
        "name": "l_finlab-acquire",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 5.068702290076335,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -5710,9 +5992,9 @@
        "type": "ellipse",
        "name": "k_finlab-acquire",
        "placement": {
-        "left": 11.11111111111111,
+        "left": 22.22222222222222,
         "top": 3.4351145038167936,
-        "right": 87.59392486011191,
+        "right": 76.4828137490008,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -5751,9 +6033,9 @@
        "type": "text",
        "name": "d_finlab-acquire",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 8.814249363867685,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -5791,9 +6073,9 @@
        "type": "text",
        "name": "x_finlab-acquire",
        "placement": {
-        "left": 18.62989608313349,
+        "left": 29.741007194244606,
         "top": 8.814249363867685,
-        "right": 78.7197442046363,
+        "right": 67.60863309352519,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -5830,9 +6112,9 @@
        "type": "rectangle",
        "name": "FinLab 資料取得",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 4.580152671755725,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -5891,9 +6173,9 @@
        "type": "rectangle",
        "name": "n_finlab-validate",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 4.580152671755725,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -5954,9 +6236,9 @@
        "type": "text",
        "name": "l_finlab-validate",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 5.068702290076335,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -5992,9 +6274,9 @@
        "type": "ellipse",
        "name": "k_finlab-validate",
        "placement": {
-        "left": 22.22222222222222,
+        "left": 33.33333333333333,
         "top": 3.4351145038167936,
-        "right": 76.4828137490008,
+        "right": 65.3717026378897,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -6033,9 +6315,9 @@
        "type": "text",
        "name": "d_finlab-validate",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 8.814249363867685,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6073,9 +6355,9 @@
        "type": "text",
        "name": "x_finlab-validate",
        "placement": {
-        "left": 29.741007194244606,
+        "left": 40.85211830535571,
         "top": 8.814249363867685,
-        "right": 67.60863309352519,
+        "right": 56.49752198241407,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6112,9 +6394,9 @@
        "type": "rectangle",
        "name": "FinLab 整理與驗證",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 4.580152671755725,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6173,9 +6455,9 @@
        "type": "rectangle",
        "name": "n_finlab-publish",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 4.580152671755725,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6236,9 +6518,9 @@
        "type": "text",
        "name": "l_finlab-publish",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 5.068702290076335,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -6274,9 +6556,9 @@
        "type": "ellipse",
        "name": "k_finlab-publish",
        "placement": {
-        "left": 33.33333333333333,
+        "left": 44.44444444444444,
         "top": 3.4351145038167936,
-        "right": 65.3717026378897,
+        "right": 54.260591526778576,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -6315,9 +6597,9 @@
        "type": "text",
        "name": "d_finlab-publish",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 8.814249363867685,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6355,9 +6637,9 @@
        "type": "text",
        "name": "x_finlab-publish",
        "placement": {
-        "left": 40.85211830535571,
+        "left": 51.963229416466824,
         "top": 8.814249363867685,
-        "right": 56.49752198241407,
+        "right": 45.38641087130296,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6394,9 +6676,9 @@
        "type": "rectangle",
        "name": "FinLab 發布與交接",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 4.580152671755725,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6455,9 +6737,9 @@
        "type": "rectangle",
        "name": "n_update",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 4.580152671755725,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6518,9 +6800,9 @@
        "type": "text",
        "name": "l_update",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 5.068702290076335,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -6556,9 +6838,9 @@
        "type": "ellipse",
        "name": "k_update",
        "placement": {
-        "left": 44.44444444444444,
+        "left": 55.55555555555556,
         "top": 3.4351145038167936,
-        "right": 54.260591526778576,
+        "right": 43.14948041566746,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -6597,9 +6879,9 @@
        "type": "text",
        "name": "d_update",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 8.814249363867685,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6637,9 +6919,9 @@
        "type": "text",
        "name": "x_update",
        "placement": {
-        "left": 51.963229416466824,
+        "left": 63.07434052757794,
         "top": 8.814249363867685,
-        "right": 45.38641087130296,
+        "right": 34.27529976019184,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6676,9 +6958,9 @@
        "type": "rectangle",
        "name": "Market update",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 4.580152671755725,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6737,9 +7019,9 @@
        "type": "rectangle",
        "name": "n_indicator-queue",
        "placement": {
-        "left": 56.203037569944044,
+        "left": 67.31414868105514,
         "top": 4.580152671755725,
-        "right": 33.98081534772182,
+        "right": 22.869704236610723,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -6800,9 +7082,9 @@
        "type": "text",
        "name": "l_indicator-queue",
        "placement": {
-        "left": 56.203037569944044,
+        "left": 67.31414868105514,
         "top": 5.068702290076335,
-        "right": 33.98081534772182,
+        "right": 22.869704236610723,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -6838,9 +7120,9 @@
        "type": "ellipse",
        "name": "k_indicator-queue",
        "placement": {
-        "left": 55.55555555555556,
+        "left": 66.66666666666666,
         "top": 3.4351145038167936,
-        "right": 43.14948041566746,
+        "right": 32.03836930455636,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -6879,9 +7161,9 @@
        "type": "text",
        "name": "d_indicator-queue",
        "placement": {
-        "left": 56.203037569944044,
+        "left": 67.31414868105514,
         "top": 8.814249363867685,
-        "right": 33.98081534772182,
+        "right": 22.869704236610723,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6919,9 +7201,9 @@
        "type": "text",
        "name": "x_indicator-queue",
        "placement": {
-        "left": 63.07434052757794,
+        "left": 74.18545163868903,
         "top": 8.814249363867685,
-        "right": 34.27529976019184,
+        "right": 23.164188649080753,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -6958,9 +7240,9 @@
        "type": "rectangle",
        "name": "Indicator queue",
        "placement": {
-        "left": 56.203037569944044,
+        "left": 67.31414868105514,
         "top": 4.580152671755725,
-        "right": 33.98081534772182,
+        "right": 22.869704236610723,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7019,9 +7301,9 @@
        "type": "rectangle",
        "name": "n_regime-compute",
        "placement": {
-        "left": 67.31414868105514,
+        "left": 78.42525979216626,
         "top": 4.580152671755725,
-        "right": 22.869704236610723,
+        "right": 11.758593125499608,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7082,9 +7364,9 @@
        "type": "text",
        "name": "l_regime-compute",
        "placement": {
-        "left": 67.31414868105514,
+        "left": 78.42525979216626,
         "top": 5.068702290076335,
-        "right": 22.869704236610723,
+        "right": 11.758593125499608,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -7120,9 +7402,9 @@
        "type": "ellipse",
        "name": "k_regime-compute",
        "placement": {
-        "left": 66.66666666666666,
+        "left": 77.77777777777777,
         "top": 3.4351145038167936,
-        "right": 32.03836930455636,
+        "right": 20.92725819344525,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -7161,9 +7443,9 @@
        "type": "text",
        "name": "d_regime-compute",
        "placement": {
-        "left": 67.31414868105514,
+        "left": 78.42525979216626,
         "top": 8.814249363867685,
-        "right": 22.869704236610723,
+        "right": 11.758593125499608,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7201,9 +7483,9 @@
        "type": "text",
        "name": "x_regime-compute",
        "placement": {
-        "left": 74.18545163868903,
+        "left": 85.29656274980015,
         "top": 8.814249363867685,
-        "right": 23.164188649080753,
+        "right": 12.053077537969639,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7240,9 +7522,9 @@
        "type": "rectangle",
        "name": "HMM regime",
        "placement": {
-        "left": 67.31414868105514,
+        "left": 78.42525979216626,
         "top": 4.580152671755725,
-        "right": 22.869704236610723,
+        "right": 11.758593125499608,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7301,9 +7583,9 @@
        "type": "rectangle",
        "name": "n_strategy-learning-mature-evidence",
        "placement": {
-        "left": 78.42525979216626,
+        "left": 89.53637090327737,
         "top": 4.580152671755725,
-        "right": 11.758593125499608,
+        "right": 0.6474820143884941,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7364,9 +7646,9 @@
        "type": "text",
        "name": "l_strategy-learning-mature-evidence",
        "placement": {
-        "left": 78.42525979216626,
+        "left": 89.53637090327737,
         "top": 5.068702290076335,
-        "right": 11.758593125499608,
+        "right": 0.6474820143884941,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -7402,9 +7684,9 @@
        "type": "ellipse",
        "name": "k_strategy-learning-mature-evidence",
        "placement": {
-        "left": 77.77777777777777,
+        "left": 88.88888888888889,
         "top": 3.4351145038167936,
-        "right": 20.92725819344525,
+        "right": 9.816147082334137,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -7443,9 +7725,9 @@
        "type": "text",
        "name": "d_strategy-learning-mature-evidence",
        "placement": {
-        "left": 78.42525979216626,
+        "left": 89.53637090327737,
         "top": 8.814249363867685,
-        "right": 11.758593125499608,
+        "right": 0.6474820143884941,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7483,9 +7765,9 @@
        "type": "text",
        "name": "x_strategy-learning-mature-evidence",
        "placement": {
-        "left": 85.29656274980015,
+        "left": 96.40767386091126,
         "top": 8.814249363867685,
-        "right": 12.053077537969639,
+        "right": 0.9419664268585244,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7522,9 +7804,9 @@
        "type": "rectangle",
        "name": "成熟策略證據",
        "placement": {
-        "left": 78.42525979216626,
+        "left": 89.53637090327737,
         "top": 4.580152671755725,
-        "right": 11.758593125499608,
+        "right": 0.6474820143884941,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7583,9 +7865,9 @@
        "type": "rectangle",
        "name": "n_screener",
        "placement": {
-        "left": 89.53637090327737,
+        "left": 100.64748201438849,
         "top": 4.580152671755725,
-        "right": 0.6474820143884941,
+        "right": -10.46362909672262,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -7624,9 +7906,9 @@
        "type": "text",
        "name": "l_screener",
        "placement": {
-        "left": 89.53637090327737,
+        "left": 100.64748201438849,
         "top": 5.068702290076335,
-        "right": 0.6474820143884941,
+        "right": -10.46362909672262,
         "bottom": 91.18575063613233
        },
        "constraint": {
@@ -7662,9 +7944,9 @@
        "type": "ellipse",
        "name": "k_screener",
        "placement": {
-        "left": 88.88888888888889,
+        "left": 100,
         "top": 3.4351145038167936,
-        "right": 9.816147082334137,
+        "right": -1.2949640287769784,
         "bottom": 94.27480916030535
        },
        "constraint": {
@@ -7703,9 +7985,9 @@
        "type": "text",
        "name": "d_screener",
        "placement": {
-        "left": 89.53637090327737,
+        "left": 100.64748201438849,
         "top": 8.814249363867685,
-        "right": 0.6474820143884941,
+        "right": -10.46362909672262,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7743,9 +8025,9 @@
        "type": "text",
        "name": "x_screener",
        "placement": {
-        "left": 96.40767386091126,
+        "left": 107.51878497202237,
         "top": 8.814249363867685,
-        "right": 0.9419664268585244,
+        "right": -10.16914468425259,
         "bottom": 87.92875318066157
        },
        "constraint": {
@@ -7782,9 +8064,9 @@
        "type": "rectangle",
        "name": "Screener",
        "placement": {
-        "left": 89.53637090327737,
+        "left": 100.64748201438849,
         "top": 4.580152671755725,
-        "right": 0.6474820143884941,
+        "right": -10.46362909672262,
         "bottom": 87.27735368956743
        },
        "constraint": {
@@ -10707,11 +10989,293 @@
       },
       {
        "type": "rectangle",
-       "name": "n_us-leading",
+       "name": "n_tw-news-ingest-premarket",
        "placement": {
         "left": 0.6474820143884892,
         "top": 54.58015267175573,
         "right": 89.53637090327737,
+        "bottom": 37.27735368956743
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "b_tw-news-ingest-premarket",
+         "fixed": "#191b20"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "s_tw-news-ingest-premarket",
+         "fixed": "#5c606b"
+        },
+        "radius": 6,
+        "width": 2
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": " "
+        }
+       },
+       "connections": [
+        {
+         "path": "straight",
+         "targetName": "n_us-leading",
+         "source": {
+          "x": 1,
+          "y": 0
+         },
+         "target": {
+          "x": -1,
+          "y": 0
+         },
+         "color": {
+          "field": "s_tw-news-ingest-premarket",
+          "fixed": "#7b808b"
+         },
+         "size": {
+          "fixed": 2,
+          "min": 1,
+          "max": 10
+         }
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "name": "l_tw-news-ingest-premarket",
+       "placement": {
+        "left": 0.6474820143884892,
+        "top": 55.06870229007634,
+        "right": 89.53637090327737,
+        "bottom": 41.18575063613231
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#e8e9ec"
+        },
+        "text": {
+         "mode": "fixed",
+         "fixed": "TW news morning"
+        }
+       }
+      },
+      {
+       "type": "ellipse",
+       "name": "k_tw-news-ingest-premarket",
+       "placement": {
+        "left": 0,
+        "top": 53.4351145038168,
+        "right": 98.70503597122303,
+        "bottom": 44.27480916030534
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "field": "k_tw-news-ingest-premarket",
+         "fixed": "#111218"
+        }
+       },
+       "border": {
+        "color": {
+         "field": "s_tw-news-ingest-premarket",
+         "fixed": "#5c606b"
+        },
+        "width": 1
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 12,
+        "color": {
+         "fixed": "#111218"
+        },
+        "text": {
+         "mode": "field",
+         "field": "g_tw-news-ingest-premarket",
+         "fixed": " "
+        }
+       },
+       "connections": []
+      },
+      {
+       "type": "text",
+       "name": "d_tw-news-ingest-premarket",
+       "placement": {
+        "left": 0.6474820143884892,
+        "top": 58.81424936386769,
+        "right": 89.53637090327737,
+        "bottom": 37.92875318066157
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 11,
+        "color": {
+         "field": "c_tw-news-ingest-premarket",
+         "fixed": "#a9abb3"
+        },
+        "text": {
+         "mode": "field",
+         "field": "d_tw-news-ingest-premarket",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "text",
+       "name": "x_tw-news-ingest-premarket",
+       "placement": {
+        "left": 7.518784972022383,
+        "top": 58.81424936386769,
+        "right": 89.8308553157474,
+        "bottom": 37.92875318066157
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "connections": [],
+       "config": {
+        "align": "right",
+        "valign": "middle",
+        "size": 10,
+        "color": {
+         "fixed": "#d2c4ff"
+        },
+        "text": {
+         "mode": "field",
+         "field": "x_tw-news-ingest-premarket",
+         "fixed": " "
+        }
+       }
+      },
+      {
+       "type": "rectangle",
+       "name": "TW news morning",
+       "placement": {
+        "left": 0.6474820143884892,
+        "top": 54.58015267175573,
+        "right": 89.53637090327737,
+        "bottom": 37.27735368956743
+       },
+       "constraint": {
+        "horizontal": "scale",
+        "vertical": "scale"
+       },
+       "background": {
+        "color": {
+         "fixed": "transparent"
+        }
+       },
+       "border": {
+        "color": {
+         "fixed": "transparent"
+        },
+        "width": 0
+       },
+       "config": {
+        "align": "center",
+        "valign": "middle",
+        "size": 8,
+        "color": {
+         "fixed": "transparent"
+        },
+        "text": {
+         "mode": "field",
+         "field": "TW news morning",
+         "fixed": " "
+        }
+       },
+       "connections": [],
+       "links": [
+        {
+         "title": "${__data.fields[\"TW news morning~1\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news morning~2\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news morning~3\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news morning~4\"]}",
+         "url": ""
+        },
+        {
+         "title": "${__data.fields[\"TW news morning~5\"]}",
+         "url": ""
+        }
+       ]
+      },
+      {
+       "type": "rectangle",
+       "name": "n_us-leading",
+       "placement": {
+        "left": 11.7585931254996,
+        "top": 54.58015267175573,
+        "right": 78.42525979216626,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -10772,9 +11336,9 @@
        "type": "text",
        "name": "l_us-leading",
        "placement": {
-        "left": 0.6474820143884892,
+        "left": 11.7585931254996,
         "top": 55.06870229007634,
-        "right": 89.53637090327737,
+        "right": 78.42525979216626,
         "bottom": 41.18575063613231
        },
        "constraint": {
@@ -10810,9 +11374,9 @@
        "type": "ellipse",
        "name": "k_us-leading",
        "placement": {
-        "left": 0,
+        "left": 11.11111111111111,
         "top": 53.4351145038168,
-        "right": 98.70503597122303,
+        "right": 87.59392486011191,
         "bottom": 44.27480916030534
        },
        "constraint": {
@@ -10851,9 +11415,9 @@
        "type": "text",
        "name": "d_us-leading",
        "placement": {
-        "left": 0.6474820143884892,
+        "left": 11.7585931254996,
         "top": 58.81424936386769,
-        "right": 89.53637090327737,
+        "right": 78.42525979216626,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -10891,9 +11455,9 @@
        "type": "text",
        "name": "x_us-leading",
        "placement": {
-        "left": 7.518784972022383,
+        "left": 18.62989608313349,
         "top": 58.81424936386769,
-        "right": 89.8308553157474,
+        "right": 78.7197442046363,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -10930,9 +11494,9 @@
        "type": "rectangle",
        "name": "US leading",
        "placement": {
-        "left": 0.6474820143884892,
+        "left": 11.7585931254996,
         "top": 54.58015267175573,
-        "right": 89.53637090327737,
+        "right": 78.42525979216626,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -10991,9 +11555,9 @@
        "type": "rectangle",
        "name": "n_news-analyst",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 54.58015267175573,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11054,9 +11618,9 @@
        "type": "text",
        "name": "l_news-analyst",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 55.06870229007634,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 41.18575063613231
        },
        "constraint": {
@@ -11092,9 +11656,9 @@
        "type": "ellipse",
        "name": "k_news-analyst",
        "placement": {
-        "left": 11.11111111111111,
+        "left": 22.22222222222222,
         "top": 53.4351145038168,
-        "right": 87.59392486011191,
+        "right": 76.4828137490008,
         "bottom": 44.27480916030534
        },
        "constraint": {
@@ -11133,9 +11697,9 @@
        "type": "text",
        "name": "d_news-analyst",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 58.81424936386769,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11173,9 +11737,9 @@
        "type": "text",
        "name": "x_news-analyst",
        "placement": {
-        "left": 18.62989608313349,
+        "left": 29.741007194244606,
         "top": 58.81424936386769,
-        "right": 78.7197442046363,
+        "right": 67.60863309352519,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11212,9 +11776,9 @@
        "type": "rectangle",
        "name": "News analyst",
        "placement": {
-        "left": 11.7585931254996,
+        "left": 22.869704236610712,
         "top": 54.58015267175573,
-        "right": 78.42525979216626,
+        "right": 67.31414868105514,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11273,9 +11837,9 @@
        "type": "rectangle",
        "name": "n_morning-setup",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 54.58015267175573,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11336,9 +11900,9 @@
        "type": "text",
        "name": "l_morning-setup",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 55.06870229007634,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 41.18575063613231
        },
        "constraint": {
@@ -11374,9 +11938,9 @@
        "type": "ellipse",
        "name": "k_morning-setup",
        "placement": {
-        "left": 22.22222222222222,
+        "left": 33.33333333333333,
         "top": 53.4351145038168,
-        "right": 76.4828137490008,
+        "right": 65.3717026378897,
         "bottom": 44.27480916030534
        },
        "constraint": {
@@ -11415,9 +11979,9 @@
        "type": "text",
        "name": "d_morning-setup",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 58.81424936386769,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11455,9 +12019,9 @@
        "type": "text",
        "name": "x_morning-setup",
        "placement": {
-        "left": 29.741007194244606,
+        "left": 40.85211830535571,
         "top": 58.81424936386769,
-        "right": 67.60863309352519,
+        "right": 56.49752198241407,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11494,9 +12058,9 @@
        "type": "rectangle",
        "name": "Morning setup",
        "placement": {
-        "left": 22.869704236610712,
+        "left": 33.980815347721816,
         "top": 54.58015267175573,
-        "right": 67.31414868105514,
+        "right": 56.20303756994405,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11555,9 +12119,9 @@
        "type": "rectangle",
        "name": "n_recommendation",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 54.58015267175573,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11618,9 +12182,9 @@
        "type": "text",
        "name": "l_recommendation",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 55.06870229007634,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 41.18575063613231
        },
        "constraint": {
@@ -11656,9 +12220,9 @@
        "type": "ellipse",
        "name": "k_recommendation",
        "placement": {
-        "left": 33.33333333333333,
+        "left": 44.44444444444444,
         "top": 53.4351145038168,
-        "right": 65.3717026378897,
+        "right": 54.260591526778576,
         "bottom": 44.27480916030534
        },
        "constraint": {
@@ -11697,9 +12261,9 @@
        "type": "text",
        "name": "d_recommendation",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 58.81424936386769,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11737,9 +12301,9 @@
        "type": "text",
        "name": "x_recommendation",
        "placement": {
-        "left": 40.85211830535571,
+        "left": 51.963229416466824,
         "top": 58.81424936386769,
-        "right": 56.49752198241407,
+        "right": 45.38641087130296,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11776,9 +12340,9 @@
        "type": "rectangle",
        "name": "Recommendation · L4 推薦",
        "placement": {
-        "left": 33.980815347721816,
+        "left": 45.09192645883293,
         "top": 54.58015267175573,
-        "right": 56.20303756994405,
+        "right": 45.09192645883294,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11837,9 +12401,9 @@
        "type": "rectangle",
        "name": "n_pre-market-warmup",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 54.58015267175573,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -11878,9 +12442,9 @@
        "type": "text",
        "name": "l_pre-market-warmup",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 55.06870229007634,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 41.18575063613231
        },
        "constraint": {
@@ -11916,9 +12480,9 @@
        "type": "ellipse",
        "name": "k_pre-market-warmup",
        "placement": {
-        "left": 44.44444444444444,
+        "left": 55.55555555555556,
         "top": 53.4351145038168,
-        "right": 54.260591526778576,
+        "right": 43.14948041566746,
         "bottom": 44.27480916030534
        },
        "constraint": {
@@ -11957,9 +12521,9 @@
        "type": "text",
        "name": "d_pre-market-warmup",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 58.81424936386769,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -11997,9 +12561,9 @@
        "type": "text",
        "name": "x_pre-market-warmup",
        "placement": {
-        "left": 51.963229416466824,
+        "left": 63.07434052757794,
         "top": 58.81424936386769,
-        "right": 45.38641087130296,
+        "right": 34.27529976019184,
         "bottom": 37.92875318066157
        },
        "constraint": {
@@ -12036,9 +12600,9 @@
        "type": "rectangle",
        "name": "Pre-market",
        "placement": {
-        "left": 45.09192645883293,
+        "left": 56.203037569944044,
         "top": 54.58015267175573,
-        "right": 45.09192645883294,
+        "right": 33.98081534772182,
         "bottom": 37.27735368956743
        },
        "constraint": {
@@ -15953,9 +16517,9 @@
        "type": "ellipse",
        "name": "籌碼資料就緒",
        "placement": {
-        "left": 53.756994404476416,
+        "left": 64.86810551558753,
         "top": 5.343511450381679,
-        "right": 45.52358113509193,
+        "right": 34.412470023980816,
         "bottom": 93.38422391857506
        },
        "constraint": {
@@ -16003,9 +16567,9 @@
        "type": "ellipse",
        "name": "技術指標就緒",
        "placement": {
-        "left": 64.86810551558753,
+        "left": 75.97921662669864,
         "top": 5.343511450381679,
-        "right": 34.412470023980816,
+        "right": 23.301358912869702,
         "bottom": 93.38422391857506
        },
        "constraint": {
@@ -17184,7 +17748,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([$sort(rows, function($a, $b) {(\n  $pa := $lookup({\"market-close-refresh\":0,\"finlab-v4-backfill\":1,\"finlab-acquire\":2,\"finlab-validate\":3,\"finlab-publish\":4,\"update\":5,\"indicator-queue\":6,\"regime-compute\":7,\"strategy-learning-mature-evidence\":8,\"screener\":9,\"finlab-backfill-watchdog\":10,\"allocator-ev-readiness\":11,\"pipeline\":12,\"pipeline-inputs\":13,\"pipeline-snapshot\":14,\"pipeline-feature-batches\":15,\"pipeline-features\":16,\"pipeline-l2\":17,\"pipeline-l3\":18,\"ml-predict\":19,\"dataset-snapshot-export\":20,\"allocator-ev-feature-snapshot-backfill\":21,\"us-leading\":22,\"news-analyst\":23,\"morning-setup\":24,\"recommendation\":25,\"pre-market-warmup\":26,\"premarket-evidence-watchdog\":27,\"post-pipeline-chain\":28,\"verify-v2\":29,\"post-verify-chain\":30,\"strategy-learning\":31,\"evening-closure\":32,\"active8-oof-daily\":33,\"allocator-ev-lifecycle-watchdog\":34,\"model-ic-rolling\":35,\"linucb-reward-ledger\":36,\"adapt\":37,\"paper-active-postmarket\":38,\"obsidian-sync\":39,\"meta-learning-shadow\":40}, $a.stage_id); $pb := $lookup({\"market-close-refresh\":0,\"finlab-v4-backfill\":1,\"finlab-acquire\":2,\"finlab-validate\":3,\"finlab-publish\":4,\"update\":5,\"indicator-queue\":6,\"regime-compute\":7,\"strategy-learning-mature-evidence\":8,\"screener\":9,\"finlab-backfill-watchdog\":10,\"allocator-ev-readiness\":11,\"pipeline\":12,\"pipeline-inputs\":13,\"pipeline-snapshot\":14,\"pipeline-feature-batches\":15,\"pipeline-features\":16,\"pipeline-l2\":17,\"pipeline-l3\":18,\"ml-predict\":19,\"dataset-snapshot-export\":20,\"allocator-ev-feature-snapshot-backfill\":21,\"us-leading\":22,\"news-analyst\":23,\"morning-setup\":24,\"recommendation\":25,\"pre-market-warmup\":26,\"premarket-evidence-watchdog\":27,\"post-pipeline-chain\":28,\"verify-v2\":29,\"post-verify-chain\":30,\"strategy-learning\":31,\"evening-closure\":32,\"active8-oof-daily\":33,\"allocator-ev-lifecycle-watchdog\":34,\"model-ic-rolling\":35,\"linucb-reward-ledger\":36,\"adapt\":37,\"paper-active-postmarket\":38,\"obsidian-sync\":39,\"meta-learning-shadow\":40}, $b.stage_id);\n  $pa > $pb or ($pa = $pb and $a.transition_at > $b.transition_at)\n)}).{\n      'time': transition_at, 'stage': ($n := $lookup({\"active8-oof-daily\":\"Active-8 daily\",\"recommendation\":\"L4 推薦\",\"allocator-ev-feature-snapshot-backfill\":\"EV snapshot\",\"active8-oof-weekly\":\"Active-8 weekly\",\"active8-oof-monthly\":\"Active-8 monthly\",\"pipeline\":\"L3 Pipeline\",\"ml-predict\":\"ML Predict\",\"finlab-v4-backfill\":\"FinLab canonical\"}, stage_id); $n ? $n : $lookup({\"market-close-refresh\":\"Close refresh\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id)), 'status': to_status }])",
+     "root_selector": "([$sort(rows, function($a, $b) {(\n  $pa := $lookup({\"market-close-refresh\":0,\"tw-news-ingest\":1,\"finlab-v4-backfill\":2,\"finlab-acquire\":3,\"finlab-validate\":4,\"finlab-publish\":5,\"update\":6,\"indicator-queue\":7,\"regime-compute\":8,\"strategy-learning-mature-evidence\":9,\"screener\":10,\"finlab-backfill-watchdog\":11,\"allocator-ev-readiness\":12,\"pipeline\":13,\"pipeline-inputs\":14,\"pipeline-snapshot\":15,\"pipeline-feature-batches\":16,\"pipeline-features\":17,\"pipeline-l2\":18,\"pipeline-l3\":19,\"ml-predict\":20,\"dataset-snapshot-export\":21,\"allocator-ev-feature-snapshot-backfill\":22,\"tw-news-ingest-premarket\":23,\"us-leading\":24,\"news-analyst\":25,\"morning-setup\":26,\"recommendation\":27,\"pre-market-warmup\":28,\"premarket-evidence-watchdog\":29,\"post-pipeline-chain\":30,\"verify-v2\":31,\"post-verify-chain\":32,\"strategy-learning\":33,\"evening-closure\":34,\"active8-oof-daily\":35,\"allocator-ev-lifecycle-watchdog\":36,\"model-ic-rolling\":37,\"linucb-reward-ledger\":38,\"adapt\":39,\"paper-active-postmarket\":40,\"obsidian-sync\":41,\"meta-learning-shadow\":42}, $a.stage_id); $pb := $lookup({\"market-close-refresh\":0,\"tw-news-ingest\":1,\"finlab-v4-backfill\":2,\"finlab-acquire\":3,\"finlab-validate\":4,\"finlab-publish\":5,\"update\":6,\"indicator-queue\":7,\"regime-compute\":8,\"strategy-learning-mature-evidence\":9,\"screener\":10,\"finlab-backfill-watchdog\":11,\"allocator-ev-readiness\":12,\"pipeline\":13,\"pipeline-inputs\":14,\"pipeline-snapshot\":15,\"pipeline-feature-batches\":16,\"pipeline-features\":17,\"pipeline-l2\":18,\"pipeline-l3\":19,\"ml-predict\":20,\"dataset-snapshot-export\":21,\"allocator-ev-feature-snapshot-backfill\":22,\"tw-news-ingest-premarket\":23,\"us-leading\":24,\"news-analyst\":25,\"morning-setup\":26,\"recommendation\":27,\"pre-market-warmup\":28,\"premarket-evidence-watchdog\":29,\"post-pipeline-chain\":30,\"verify-v2\":31,\"post-verify-chain\":32,\"strategy-learning\":33,\"evening-closure\":34,\"active8-oof-daily\":35,\"allocator-ev-lifecycle-watchdog\":36,\"model-ic-rolling\":37,\"linucb-reward-ledger\":38,\"adapt\":39,\"paper-active-postmarket\":40,\"obsidian-sync\":41,\"meta-learning-shadow\":42}, $b.stage_id);\n  $pa > $pb or ($pa = $pb and $a.transition_at > $b.transition_at)\n)}).{\n      'time': transition_at, 'stage': ($n := $lookup({\"active8-oof-daily\":\"Active-8 daily\",\"recommendation\":\"L4 推薦\",\"allocator-ev-feature-snapshot-backfill\":\"EV snapshot\",\"active8-oof-weekly\":\"Active-8 weekly\",\"active8-oof-monthly\":\"Active-8 monthly\",\"pipeline\":\"L3 Pipeline\",\"ml-predict\":\"ML Predict\",\"finlab-v4-backfill\":\"FinLab canonical\"}, stage_id); $n ? $n : $lookup({\"market-close-refresh\":\"Close refresh\",\"tw-news-ingest\":\"TW news evening\",\"finlab-v4-backfill\":\"FinLab canonical\",\"finlab-backfill-watchdog\":\"FinLab watchdog\",\"update\":\"Market update\",\"indicator-queue\":\"Indicator queue\",\"regime-compute\":\"HMM regime\",\"strategy-learning-mature-evidence\":\"成熟策略證據\",\"screener\":\"Screener\",\"allocator-ev-readiness\":\"Allocator EV\",\"pipeline\":\"Pipeline · 整體進度\",\"ml-predict\":\"ML Predict · L3 預測\",\"post-pipeline-chain\":\"Pipeline callback\",\"allocator-ev-feature-snapshot-backfill\":\"EV feature snapshot\",\"verify-v2\":\"Verify\",\"post-verify-chain\":\"Verify callback\",\"model-ic-rolling\":\"Model IC rolling\",\"linucb-reward-ledger\":\"Reward ledger\",\"adapt\":\"Adapt params\",\"paper-active-postmarket\":\"Paper active\",\"obsidian-sync\":\"Obsidian sync\",\"meta-learning-shadow\":\"Meta shadow\",\"strategy-learning\":\"Strategy learning\",\"evening-closure\":\"全鏈完成收據\",\"tw-news-ingest-premarket\":\"TW news morning\",\"us-leading\":\"US leading\",\"news-analyst\":\"News analyst\",\"morning-setup\":\"Morning setup\",\"recommendation\":\"Recommendation · L4 推薦\",\"pre-market-warmup\":\"Pre-market\",\"premarket-evidence-watchdog\":\"盤前鏈監看\",\"dataset-snapshot-export\":\"Research snapshot\",\"active8-oof-daily\":\"Active-8 daily evidence\",\"allocator-ev-lifecycle-watchdog\":\"EV lifecycle\",\"intraday-check\":\"Intraday check\",\"eod-exit\":\"EOD exit\",\"post-close-price-refresh\":\"Close price\",\"daily-snapshot\":\"Daily snapshot\",\"rescore-10\":\"10:00 re-score\",\"rescore-11\":\"11:00 re-score\",\"rescore-12\":\"12:00 re-score\",\"rescore-1230\":\"12:30 re-score\",\"weekly-audit\":\"Weekly audit\",\"storage-integrity-audit\":\"Storage integrity\",\"model-ic-full-check\":\"Model IC full\",\"weekly-backtest\":\"Validation / MC\",\"alpha-quality\":\"Alpha quality\",\"active8-oof-weekly\":\"Active-8 weekly\",\"weekly-optuna\":\"Drift research\",\"sector-leaders\":\"Sector leaders\",\"adaptive-meta-policy-replay\":\"Meta replay\",\"s12-smcvwap-calibration\":\"S12 calibration\",\"linucb-multiplier-replay\":\"LinUCB replay\",\"weekly-cleanup\":\"Weekly cleanup\",\"weekly-readiness\":\"Weekly root\",\"monthly-strategy-mining\":\"Strategy mining\",\"monthly-optuna\":\"Monthly search\",\"active8-oof-monthly\":\"Active-8 monthly\",\"monthly-readiness\":\"Monthly root\"}, stage_id)), 'status': to_status }])",
      "columns": [
       {
        "selector": "time",

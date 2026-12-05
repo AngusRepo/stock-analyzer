@@ -86,6 +86,13 @@ assert(
   'news crawling should stay limited to selected watchlist stocks and run outside the price/indicator hot path',
 )
 
+// 2026-12-05: the per-stock queue carries US watchlist stocks only (Yahoo, unchanged); Taiwan news is
+// ingested market-wide by tw-news-ingest (twNewsIngest.ts).
+assert(
+  updateOrchestrator.includes("Number(stock.in_current_watchlist ?? 0) === 1 && String(stock.market ?? '').toUpperCase() === 'US'"),
+  'only US watchlist stocks are queued for per-stock news',
+)
+
 assert(
   updateOrchestrator.includes('env.NEWS_QUEUE.send') &&
     !updateOrchestrator.includes('NEWS_QUEUE ?? env.UPDATE_QUEUE'),

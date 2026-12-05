@@ -52,6 +52,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'alpha-quality', 'sector-leaders', 'optuna-queue',
   'weekly-backtest',
   'corporate-history-weekly',
+  'tw-news-ingest', 'tw-news-ingest-premarket', 'tw-news-official-daily',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
   'model-ic-full-check',

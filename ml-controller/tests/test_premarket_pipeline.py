@@ -790,14 +790,16 @@ def test_seal_older_than_previous_trading_day_is_rejected(monkeypatch,run_date,t
 def test_calendar_kv_transport_failure_fails_closed(monkeypatch,tw_holiday_calendar):
     from services import kv_client,tw_trading_calendar
     monkeypatch.setattr(tw_trading_calendar,'strict_kv_holiday',tw_holiday_calendar.real)
+    waits=[];monkeypatch.setattr(tw_trading_calendar.time,'sleep',waits.append)
     def remote(key,timeout=30.0,*,strict=False):
         # kv_client's non-strict mode turns a transport error into "missing".
         if strict:raise RuntimeError('kv_read_transport_failed')
         return None
     monkeypatch.setattr(kv_client,'_get_remote',remote)
     s,r,c=_calendar_case(monkeypatch,'2026-11-27','2026-11-30');sealed=_written(s)
-    with pytest.raises(RuntimeError,match='kv_read_transport_failed'):m.dispatch(r,c,jobs_client=Jobs(),client=s)
-    assert _written(s)==sealed
+    with pytest.raises(RuntimeError,match='^tw_trading_calendar_holiday_read_failed:holiday:.*:kv_read_transport_failed$'):
+        m.dispatch(r,c,jobs_client=Jobs(),client=s)
+    assert _written(s)==sealed and waits==[0.5,1.0,2.0]  # retried with backoff before failing closed
 
 
 def test_existing_non_trading_day_input_cannot_resume(monkeypatch):

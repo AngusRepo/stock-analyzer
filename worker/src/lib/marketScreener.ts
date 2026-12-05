@@ -4745,7 +4745,14 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           missing_identity_symbols: symbols.filter(symbol => !identities.has(symbol)) }
       })
       const newsAgg = newsRead.rows
-      applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
+      // KV trading:config.screener.newsSentimentScoreEnabled; absent = off (Wei 12/5: TW news is shadow only).
+      const newsSentimentScoreEnabled = sc.newsSentimentScoreEnabled === true
+      const newsEvents = applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg, { enabled: newsSentimentScoreEnabled })
+      for (const event of newsEvents) pushFunnelItem(funnelItems, event)
+      const wouldDelta = newsEvents.reduce((sum, event) => sum + Number(event.evidence?.wouldApplyDelta ?? 0), 0)
+      debugLog.push(`[Step 4a] news sentiment enabled=${newsSentimentScoreEnabled} candidates=${newsEvents.length}`
+        + ` would_apply_delta_sum=${wouldDelta.toFixed(1)}`
+        + ` would_apply_nonzero=${newsEvents.filter(event => Number(event.evidence?.wouldApplyDelta ?? 0) !== 0).length}`)
     }
   } catch (e) {
     console.warn('[Screener v2] News sentiment failed:', e)
@@ -5522,7 +5529,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           highFreqThreshold: (sc as any).highFreq20dThreshold ?? 12,
           highFreqPenalty: Number((sc as any).highFreqPenalty ?? 6),
           newMoneyBonus: Number((sc as any).newMoneyBonus ?? 2),
-          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions },
+          technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions,
+          newsSentimentScoreEnabled: sc.newsSentimentScoreEnabled === true },
       }))
     }
     const l0DropReasonConservation = buildL0DropReasonConservation({

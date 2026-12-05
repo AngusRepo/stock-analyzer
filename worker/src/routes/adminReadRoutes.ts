@@ -278,6 +278,16 @@ adminReadRoutes.get('/api/admin/observability/drilldown', async (c) => {
   return c.json(buildObservabilityDrilldown(report, { auditRows }))
 })
 
+// Read-only egress probe for tw-news-ingest: HTTP status and article counts of cnyes, TWSE and TPEx
+// (direct and via the controller proxy) as seen from the Worker. Never reads or writes D1.
+adminReadRoutes.get('/api/admin/news/tw-source-probe', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  const { probeTwNewsSources } = await import('../lib/twNewsIngest')
+  return c.json(await probeTwNewsSources(c.env))
+})
+
 adminReadRoutes.get('/api/admin/ops/runbook', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError

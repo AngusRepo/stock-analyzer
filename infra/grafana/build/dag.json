@@ -4,9 +4,10 @@
   {
    "id": "sources",
    "title": "行情與特徵",
-   "caption": "收盤資料 → 指標／風險品質 → HMM → 成熟策略證據 → 初篩",
+   "caption": "收盤資料／台股新聞 → 指標／風險品質 → HMM → 成熟策略證據 → 初篩",
    "main": [
     "market-close-refresh",
+    "tw-news-ingest",
     "finlab-acquire",
     "finlab-validate",
     "finlab-publish",
@@ -41,8 +42,9 @@
   {
    "id": "premarket",
    "title": "盤前資料與定案",
-   "caption": "資料就緒後事件接續：US / News → Setup（最早 07:15）→ Pipeline 內 L4 推薦 → Pending buys",
+   "caption": "資料就緒後事件接續：台股新聞 → US / News → Setup（最早 07:15）→ Pipeline 內 L4 推薦 → Pending buys",
    "main": [
+    "tw-news-ingest-premarket",
     "us-leading",
     "news-analyst",
     "morning-setup",
@@ -80,6 +82,10 @@
   {
    "id": "market-close-refresh",
    "label": "Close refresh"
+  },
+  {
+   "id": "tw-news-ingest",
+   "label": "TW news evening"
   },
   {
    "id": "finlab-v4-backfill",
@@ -170,6 +176,10 @@
    "label": "全鏈完成收據"
   },
   {
+   "id": "tw-news-ingest-premarket",
+   "label": "TW news morning"
+  },
+  {
    "id": "us-leading",
    "label": "US leading"
   },
@@ -209,6 +219,12 @@
  "stages": {
   "market-close-refresh": {
    "label": "Close refresh",
+   "parent": null,
+   "optional": false,
+   "depends_on": null
+  },
+  "tw-news-ingest": {
+   "label": "TW news evening",
    "parent": null,
    "optional": false,
    "depends_on": null
@@ -380,6 +396,12 @@
    "parent": null,
    "optional": false,
    "depends_on": "strategy-learning"
+  },
+  "tw-news-ingest-premarket": {
+   "label": "TW news morning",
+   "parent": null,
+   "optional": false,
+   "depends_on": null
   },
   "us-leading": {
    "label": "US leading",

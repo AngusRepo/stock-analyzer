@@ -45,7 +45,11 @@ def test_arm_payload_isolated_from_formal_paths():
 
 
 def test_enabled_arms_switch():
-    assert ra.enabled_arms({}) == list(ra.RESEARCH_ARMS)
+    assert set(ra.DEFAULT_ARMS) <= set(ra.RESEARCH_ARMS)
+    assert ra.enabled_arms({}) == [name for name in ra.RESEARCH_ARMS if name in ra.DEFAULT_ARMS]
+    assert len(ra.enabled_arms({})) == len(ra.DEFAULT_ARMS) == 6
+    # a stopped arm stays registered: an explicit list still runs it
+    assert "GNN_LEAKY" not in ra.enabled_arms({}) and ra.enabled_arms({"research_arms": ["GNN_LEAKY"]}) == ["GNN_LEAKY"]
     assert ra.enabled_arms({"research_arms_disabled": True}) == []
     assert ra.enabled_arms({"research_arms": ["GNN_LEAKY", "GNN_LEAKY"]}) == ["GNN_LEAKY"]
     with pytest.raises(ValueError, match="research_arm_unknown"):

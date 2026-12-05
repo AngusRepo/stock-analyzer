@@ -95,6 +95,8 @@ def _orchestrate(monkeypatch):
 
 
 def test_formal_tree_fold_request_is_the_research_request_plus_the_arm(monkeypatch, timexer_roster):
+    # every registered arm, not only the monthly DEFAULT_ARMS: the orchestration contract covers them all
+    monkeypatch.setattr(research_arms, "DEFAULT_ARMS", tuple(research_arms.RESEARCH_ARMS))
     seen = _orchestrate(monkeypatch)
     assert len(seen["spawns"]) == 1 and seen["tree"]
     request = seen["spawns"][0]

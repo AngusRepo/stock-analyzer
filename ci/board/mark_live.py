@@ -23,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,6 +38,7 @@ PROJECT_TITLE = "StockVision"
 STATE_TITLE = "deploy-state（CD 自動維護，勿手改）"
 UNITS = ("worker", "pages", "monitoring", "controller")
 SWEEP_STATUSES = {"Review", "Ready"}
+CLOSE_SETTLE = 8  # seconds for the "Item closed" project workflow to run
 PR_REF = re.compile(r"#(\d+)")
 STATE_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
 
@@ -141,6 +143,28 @@ def pr_live(number: int, state: dict, cache: dict) -> tuple[bool, str]:
     return result
 
 
+def item_status(item_id: str) -> str | None:
+    q = """query($i:ID!){ node(id:$i){ ... on ProjectV2Item{ fieldValueByName(name:"Status"){
+      ... on ProjectV2ItemFieldSingleSelectValue{ name } } } } }"""
+    return ((graphql(q, {"i": item_id})["node"] or {}).get("fieldValueByName") or {}).get("name")
+
+
+def set_live(project_id: str, status: dict, item_id: str, wait: float) -> None:
+    """Set Status to Live. After closing an issue, the project's "Item closed" workflow sets Status to
+    Ready a few seconds later, so wait first and re-set Live until it sticks."""
+    m = """mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p,
+      itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }"""
+    for _ in range(3):
+        time.sleep(wait)
+        graphql(m, {"p": project_id, "i": item_id, "f": status["id"], "o": status["options"]["Live"]})
+        if not wait:
+            return
+        time.sleep(wait)
+        if item_status(item_id) == "Live":
+            return
+    print(f"::warning::item {item_id} did not stay Live; the Item closed workflow keeps moving it back")
+
+
 def sweep(state: dict, dry_run: bool) -> int:
     project_id, status, items = board_items()
     cache: dict = {}
@@ -160,12 +184,12 @@ def sweep(state: dict, dry_run: bool) -> int:
         print(f"board#{content['number']}: -> Live ({detail})")
         if dry_run:
             continue
-        m = """mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p,
-          itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }"""
-        graphql(m, {"p": project_id, "i": item["id"], "f": status["id"], "o": status["options"]["Live"]})
         if content.get("state") != "CLOSED":
             gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{content['number']}", "--method", "PATCH",
                      "--input", "-"], {"state": "closed", "state_reason": "completed"})
+            set_live(project_id, status, item["id"], wait=CLOSE_SETTLE)
+        else:
+            set_live(project_id, status, item["id"], wait=0)
         gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{content['number']}/comments", "--method", "POST",
                  "--input", "-"], {"body": f"CD：已上線（{detail}）。"})
         moved += 1

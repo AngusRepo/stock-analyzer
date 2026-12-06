@@ -41,8 +41,8 @@ CAPTURE_KEYS = ("price_capture", "institutional_capture", "global_capture")
 
 def challenger_base(alias: str) -> tuple[str, str]:
     """(base family, arm) of a servable challenger; raises for any other name."""
-    from .alpha_model_roster import R33_CHALLENGER_BASE
-    if alias not in R33_CHALLENGER_BASE:
+    from .alpha_model_roster import R33_CHALLENGER_BASE, R33_MARKET_CHALLENGER_MODELS
+    if alias not in R33_MARKET_CHALLENGER_MODELS:  # a data variant (variant_challengers) has no arm
         raise ValueError(f"market_challenger_not_servable:{alias}")
     family, arm = R33_CHALLENGER_BASE[alias]
     if oof_alias(family, arm) != alias or family not in RELEASE_FUNCTIONS:
@@ -87,9 +87,9 @@ def tree_release_request(tree_payload: dict, alias: str, model_payload: dict) ->
 
 
 def release_challengers(models) -> list[str]:
-    """The servable challengers of a verified release contract's roster, in its (slot) order."""
-    from .alpha_model_roster import R33_CHALLENGER_BASE
-    return [str(name) for name in (models or ()) if str(name) in R33_CHALLENGER_BASE]
+    """The servable market challengers of a verified release contract's roster, in its (slot) order."""
+    from .alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
+    return [str(name) for name in (models or ()) if str(name) in R33_MARKET_CHALLENGER_MODELS]
 
 
 def release_prep_manifest(bucket, dataset_snapshot: dict | None) -> dict:
@@ -156,8 +156,10 @@ def _alias_of(slot: str) -> str:
 
 
 def _slot_of(alias: str) -> str:
-    """The walk-forward slot (challenger_metrics key) whose fold OOF is this alias's."""
-    slots = [slot for slot in mc.LIFECYCLE_SLOTS if _alias_of(slot) == alias]
+    """The walk-forward slot (challenger_metrics key) whose fold OOF is this alias's (a market or a data-variant
+    challenger: alpha_model_roster.R33_CHALLENGER_SLOTS)."""
+    from .alpha_model_roster import R33_CHALLENGER_SLOTS
+    slots = [slot for slot, name in R33_CHALLENGER_SLOTS.items() if name == alias]
     if len(slots) != 1:
         raise ValueError(f"market_challenger_slot_not_unique:{alias}:{len(slots)}")
     return slots[0]
@@ -169,8 +171,10 @@ def challenger_promotion_fold_metrics(alias: str, windows: list[dict], date_clus
     The IC is the challenger's own OOF artifact (same-date canonical rank IC). A challenger fold
     trains its base family's fold rows with the arm's columns joined on, so its coverage is the
     base family's fold coverage scaled by the challenger's share of the base's scored test rows;
-    a window whose challenger or base fold is not ready is a gap (the evidence then fails)."""
-    family, _arm = challenger_base(alias)
+    a window whose challenger or base fold is not ready is a gap (the evidence then fails). A data variant
+    (LightGBM_NOETF) drops rows, so its coverage is scaled the same way."""
+    from .alpha_model_roster import R33_CHALLENGER_BASE
+    family, _arm = R33_CHALLENGER_BASE[alias]
     slot = _slot_of(alias)
     folds: list[dict] = []
     gaps: list[str] = []
@@ -212,15 +216,15 @@ def challenger_promotion_fold_metrics(alias: str, windows: list[dict], date_clus
 def challenger_promotion_evidence(windows: list[dict], date_cluster_ics, build_evidence) -> dict[str, dict]:
     """Per servable challenger scheduled in any window: the same outer-purged walk-forward rank-IC
     evidence a family gets (build_model_cpcv_evidence, stage promotion), with gap folds failing it."""
-    from .alpha_model_roster import R33_CHALLENGER_MODELS
+    from .alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS, R33_CHALLENGER_SLOTS
     from .model_validation_policy import model_family_for
-    # The walk-forward writes challenger_metrics under the lifecycle slot name (lgbm_mkt9 ...).
-    scheduled = {_alias_of(name) for window in windows for name in (window.get("challenger_metrics") or {})
-                 if name in mc.LIFECYCLE_SLOTS}
+    # The walk-forward writes challenger_metrics under the lifecycle slot name (lgbm_mkt9, lgbm_noetf ...).
+    scheduled = {R33_CHALLENGER_SLOTS[name] for window in windows for name in (window.get("challenger_metrics") or {})
+                 if name in R33_CHALLENGER_SLOTS}
     evidence_by_alias: dict[str, dict] = {}
     for alias in (name for name in R33_CHALLENGER_MODELS if name in scheduled):
         folds, gaps = challenger_promotion_fold_metrics(alias, windows, date_cluster_ics)
-        family = challenger_base(alias)[0]
+        family = R33_CHALLENGER_BASE[alias][0]
         # The base family's validation policy (an alias name resolves to no family of its own).
         evidence = build_evidence(model=alias, family=model_family_for(family), fold_metrics=folds,
                                   stage="promotion", method="outer_purged_walk_forward_rank_ic")
@@ -391,8 +395,8 @@ def precheck_from_blocks(blocks, prep_manifest: dict, *, through: str, sessions,
     conditions [start, through] (universal_training masks before apply_block); TabM conditions the
     whole prep, to signal_date_max (tabm_training applies the block before full_fit_scope's row mask).
     Missing data is a failure, never a pass."""
-    from .alpha_model_roster import R33_CHALLENGER_MODELS
-    aliases = list(R33_CHALLENGER_MODELS if aliases is None else aliases)
+    from .alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
+    aliases = list(R33_MARKET_CHALLENGER_MODELS if aliases is None else aliases)
     prep = prep_manifest if isinstance(prep_manifest, dict) else {}
     start = str(prep.get("signal_date_min") or "")[:10]
     end = str(prep.get("signal_date_max") or "")[:10]
@@ -537,8 +541,8 @@ def market_challenger_block_precheck(bucket, dataset_snapshot: dict | None, *, t
     session calendar) is a reason code: the same prep fails the same way on every rerun. Anything
     else - GCS transport, permission, a timeout, a bug - raises PrecheckUnavailable (or the error
     itself) and no receipt exists, so the lifecycle stops unsealed and reruns (Wei 2026-11-29)."""
-    from .alpha_model_roster import R33_CHALLENGER_MODELS
-    aliases = list(R33_CHALLENGER_MODELS if aliases is None else aliases)
+    from .alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
+    aliases = list(R33_MARKET_CHALLENGER_MODELS if aliases is None else aliases)
     bucket_name = _bucket_name(bucket)
     receipt = {"schema_version": PRECHECK_SCHEMA, "gcs_bucket": bucket_name, "through": str(through or "")[:10],
                "prep_manifest_checksum": str((dataset_snapshot or {}).get("manifest_checksum") or "") or None}

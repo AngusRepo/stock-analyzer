@@ -432,20 +432,20 @@ def test_a_candidate_without_release_evidence_stops_the_run_before_anything_is_s
     from services import r33_roster_selection as sel
     manifest = _manifest()
     if evidence is not None:
-        manifest["aggregate"]["challenger_promotion_evidence"] = {"LightGBM_MKT9": evidence}
-    calls, seen = _patch_lifecycle(monkeypatch, selected=["LightGBM", "LightGBM_MKT9"], manifest=manifest)
-    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT9", "raw_score": 0.2,
+        manifest["aggregate"]["challenger_promotion_evidence"] = {"LightGBM_MKT0": evidence}
+    calls, seen = _patch_lifecycle(monkeypatch, selected=["LightGBM", "LightGBM_MKT0"], manifest=manifest)
+    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT0", "raw_score": 0.2,
              "target_return": 0.0, "fold_id": "w0"}]
     monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (rows, {
-        "LightGBM_MKT9": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
+        "LightGBM_MKT0": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
     bucket, learning = Bucket(), Learning()
     result = _run(bucket, learning=learning)
     assert result["status"] == "failed" and result["reason"] == "r33_release_evidence_missing"
     assert result["release_evidence_gaps"] == {
-        "LightGBM_MKT9": "release_evidence_missing" if evidence is None else "release_evidence_invalid"}
+        "LightGBM_MKT0": "release_evidence_missing" if evidence is None else "release_evidence_invalid"}
     assert result["full_fit_dispatch"] == {"status": "not_dispatched", "reason": "r33_release_evidence_missing"}
     unsealed = result["unsealed_selection"]
-    assert unsealed["selected"] == ["LightGBM", "LightGBM_MKT9"] and len(unsealed["receipt_sha256"]) == 64
+    assert unsealed["selected"] == ["LightGBM", "LightGBM_MKT0"] and len(unsealed["receipt_sha256"]) == 64
     assert unsealed["inputs"]["gate_cost"]["round_trip_cost"] == 0.00585
     assert seen["selection_runs"] == 1 and "checks_runs" not in seen
     assert calls["dispatch"] == [] and result["training_dispatched"] is False
@@ -456,10 +456,10 @@ def test_a_challenger_without_evidence_outside_s_does_not_stop_the_month(monkeyp
     """Only S needs release evidence (as the full-fit plan): a ready challenger that failed the gate does not."""
     from services import r33_roster_selection as sel
     calls, seen = _patch_lifecycle(monkeypatch, checks_status="fail", selected=["LightGBM"])
-    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT9", "raw_score": 0.2,
+    rows = [{"prediction_date": "2026-10-20", "symbol": "2330", "model_name": "LightGBM_MKT0", "raw_score": 0.2,
              "target_return": 0.0, "fold_id": "w0"}]
     monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (rows, {
-        "LightGBM_MKT9": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
+        "LightGBM_MKT0": {"w0": {"test_start": "2026-10-02", "train_label_known_max": "2026-10-01"}}}))
     bucket = Bucket()
     result = _run(bucket)
     assert result["reason"] == "r33_oof_checks_failed" and "release_evidence_gaps" not in result
@@ -824,8 +824,8 @@ def test_full_fit_label_attestation_reads_each_sequence_trainer_shape(model):
 
 def test_full_fit_label_attestation_reads_challengers_like_their_base_trainer():
     from services.r33_monthly_lifecycle import full_fit_label_known_max
-    meta = {**_full_fit_metadata(), "model_name": "LightGBM_MKT9"}
-    assert full_fit_label_known_max(meta, model_name="LightGBM_MKT9", knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT) == "2026-11-05"
+    meta = {**_full_fit_metadata(), "model_name": "LightGBM_MKT0"}
+    assert full_fit_label_known_max(meta, model_name="LightGBM_MKT0", knowledge_cutoff_date="2026-11-05", pit_certification_sha256=PIT) == "2026-11-05"
 
 
 def test_full_fit_label_attestation_reads_deployment_fit():
@@ -1245,26 +1245,26 @@ def test_checks_sealed_for_another_roster_never_admit_this_one(monkeypatch):
     assert calls["dispatch"] == []
 
 
-ALIASES = ("LightGBM_MKT0", "LightGBM_MKT9", "LightGBM_MKT16", "ExtraTrees_MKT0", "ExtraTrees_MKT9",
-           "ExtraTrees_MKT16", "TabM_MKT0", "TabM_MKT9", "TabM_MKT16")
+ALIASES = ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9", "ExtraTrees_MKT18")
 
 
 def test_the_block_precheck_runs_on_the_release_prep_before_selection_and_is_sealed(monkeypatch):
-    from services.alpha_model_roster import R33_CHALLENGER_MODELS
+    # The market challengers only: a data variant (LightGBM_NOETF) reads no market block.
+    from services.alpha_model_roster import R33_MARKET_CHALLENGER_MODELS as R33_CHALLENGER_MODELS
     refused = "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
-    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck={"TabM_MKT16": refused})
+    _, seen = _patch_lifecycle(monkeypatch, checks_status="fail", precheck={"ExtraTrees_MKT16": refused})
     bucket = Bucket()
     _run(bucket)
     assert tuple(R33_CHALLENGER_MODELS) == ALIASES
     assert seen["precheck_payloads"] == [{
         "dataset_snapshot": {"manifest_path": "universal/prep-c/prep/manifest.json", "manifest_checksum": "p" * 64},
         "through": "2026-10-23", "aliases": list(ALIASES)}]
-    assert seen["selection_kwargs"]["block_precheck"] == {"TabM_MKT16": refused}
+    assert seen["selection_kwargs"]["block_precheck"] == {"ExtraTrees_MKT16": refused}
     sealed = json.loads(bucket.store["r33/monthly_candidates/c-r33/roster_selection.json"])
     record = sealed["block_precheck_receipt"]
     assert record["status"] == "ok" and record["reason"] is None and len(record["receipt_sha256"]) == 64
     assert record["through"] == "2026-10-23" and record["prep_manifest_checksum"] == "p" * 64
-    assert record["results"]["TabM_MKT16"] == refused and record["results"]["LightGBM_MKT9"] is None
+    assert record["results"]["ExtraTrees_MKT16"] == refused and record["results"]["ExtraTrees_MKT9"] is None
     # A rerun reads the sealed selection: no second precheck.
     _run(bucket)
     assert len(seen["precheck_payloads"]) == 1
@@ -1287,7 +1287,7 @@ def _refusing(exc):
     ({"gcs_bucket": None}, "receipt_invalid:bucket_echo"),
     ({"drop_field": "gcs_bucket"}, "receipt_invalid:bucket_echo"),
     ({"schema_version": "v0"}, "receipt_invalid:schema_version"),
-    ({"drop": "TabM_MKT0"}, "receipt_invalid:alias_missing:TabM_MKT0"),
+    ({"drop": "TabM_MKT9"}, "receipt_invalid:alias_missing:TabM_MKT9"),
     ({"results": None}, "receipt_invalid:results"),
     ({"value": 3}, "receipt_invalid:result_type:LightGBM_MKT0"),
     ({"value": "block_unavailable:mkt16"}, "receipt_invalid:result_type:LightGBM_MKT0"),

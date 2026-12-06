@@ -15,7 +15,8 @@ import routers.walk_forward as wf
 
 
 def test_r33_roster_is_every_family_but_xgboost():
-    assert R33_MODELS == ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer")
+    # Wei 2026-12-06: ALSTM joins after the TimeXer slots.
+    assert R33_MODELS == ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer", "ALSTM")
     assert set(model_profiles(schema_version=R33_PROFILE)) == set(R33_MODELS)
     assert model_order(model_profiles(schema_version=R33_PROFILE), complete=True) == R33_MODELS
     assert model_order(R33_MODELS, complete=True) == R33_MODELS and validate_order(R33_MODELS) == R33_MODELS
@@ -31,7 +32,10 @@ def test_calibration_pool_and_tail_guard_follow_the_roster():
 def test_r33_cohort_id_carries_the_roster_tag():
     # Derived from the roster (Q4): core4 keeps its legacy name, the seven-family roster hashes.
     assert wf.r33_roster_cohort_tag(("LightGBM", "ExtraTrees", "TabM", "GNN")) == "core4"
-    assert wf.R33_ROSTER_COHORT_TAG == wf.r33_roster_cohort_tag(R33_MODELS) == "rf151a2e9"
+    assert wf.R33_ROSTER_COHORT_TAG == wf.r33_roster_cohort_tag(R33_MODELS) == "r0fb3ec7a"
+    # The 2026-12 seven-family cohort keeps the tag it was written under.
+    from services.alpha_model_roster import R33_SEVEN_FAMILY_MODELS
+    assert wf.r33_roster_cohort_tag(R33_SEVEN_FAMILY_MODELS) == "rf151a2e9"
 
 
 def test_release_execution_scope_has_no_group_or_target_for_an_unrostered_family():
@@ -40,12 +44,13 @@ def test_release_execution_scope_has_no_group_or_target_for_an_unrostered_family
         release_execution_scope)
     from services.alpha_model_roster import LEGACY_MODELS, TIMEXER_MODELS
 
-    assert release_execution_scope(R33_MODELS) == (("tree", "timexer", "patchtst"), ("GNN", "TabM", "iTransformer"))
+    assert release_execution_scope(R33_MODELS) == (("tree", "timexer", "patchtst"), ("GNN", "TabM", "iTransformer", "ALSTM"))
     assert release_execution_scope(("LightGBM", "ExtraTrees", "TabM", "GNN")) == (("tree",), ("GNN", "TabM"))
-    assert release_execution_scope(LEGACY_MODELS) == (RELEASE_TRAIN_GROUPS, RELEASE_ARTIFACT_LIFECYCLE_TARGETS)
-    assert release_execution_scope(TIMEXER_MODELS) == (("tree", "timexer", "patchtst"), RELEASE_ARTIFACT_LIFECYCLE_TARGETS)
+    eight_model_targets = tuple(t for t in RELEASE_ARTIFACT_LIFECYCLE_TARGETS if t != "ALSTM")
+    assert release_execution_scope(LEGACY_MODELS) == (RELEASE_TRAIN_GROUPS, eight_model_targets)
+    assert release_execution_scope(TIMEXER_MODELS) == (("tree", "timexer", "patchtst"), eight_model_targets)
     groups, targets = normalize_release_execution_scope([], [], model_profile_schema_version=R33_PROFILE)
-    assert (groups, targets) == (["tree", "timexer", "patchtst"], ["GNN", "TabM", "iTransformer"])
+    assert (groups, targets) == (["tree", "timexer", "patchtst"], ["GNN", "TabM", "iTransformer", "ALSTM"])
 
 
 def test_full_fit_plan_dispatches_every_r33_trainer(monkeypatch):
@@ -54,7 +59,7 @@ def test_full_fit_plan_dispatches_every_r33_trainer(monkeypatch):
     monkeypatch.setattr(wf, "build_oof_full_fit_feature_consensus", lambda m: {"status": "not_ready"})
     plan = wf.build_oof_full_fit_dispatch_plan(manifest)
     assert plan["train_model_groups"] == ["tree", "timexer", "patchtst"]
-    assert plan["artifact_lifecycle_targets"] == ["GNN", "TabM", "iTransformer"]
+    assert plan["artifact_lifecycle_targets"] == ["ALSTM", "GNN", "TabM", "iTransformer"]
     assert plan["tree_models"] == ["ExtraTrees", "LightGBM"]
     assert plan["release_models"] == sorted(R33_MODELS)
 
@@ -63,10 +68,14 @@ def test_the_live_core4_cohort_set_stays_complete_after_the_training_roster_grew
     import pytest
     # The 2026-11 cohort (manifest model_set, bundle, published ensemble) names core4 until a
     # later cohort is cut over: OOF forward extension and the registry still read it complete.
-    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_CORE4_MODELS, R33_MODELS, model_order
+    from services.alpha_model_roster import (R33_COHORT_MODEL_SETS, R33_CORE4_MODELS, R33_MODELS,
+                                             R33_SEVEN_FAMILY_MODELS, model_order)
     assert R33_CORE4_MODELS == ("LightGBM", "ExtraTrees", "TabM", "GNN")
-    assert R33_COHORT_MODEL_SETS == (R33_MODELS, R33_CORE4_MODELS)
+    assert R33_SEVEN_FAMILY_MODELS == R33_MODELS[:-1]
+    assert R33_COHORT_MODEL_SETS == (R33_MODELS, R33_SEVEN_FAMILY_MODELS, R33_CORE4_MODELS)
     assert model_order(set(R33_CORE4_MODELS), complete=True) == R33_CORE4_MODELS
+    # The live 2026-12 seven-family cohort stays complete after ALSTM joined.
+    assert model_order(set(R33_SEVEN_FAMILY_MODELS), complete=True) == R33_SEVEN_FAMILY_MODELS
     assert model_order(R33_MODELS, complete=True) == R33_MODELS
     with pytest.raises(ValueError, match="alpha_roster_requires_exactly_eight_models"):
         model_order(("LightGBM", "ExtraTrees", "TabM"), complete=True)

@@ -7,7 +7,7 @@ from services.alpha_model_roster import LEGACY_MODELS, R33_MODELS, TIMEXER_MODEL
 def pool(order):
     p = {'models': {name: {'status': 'active', 'version': 'v1'} for name in order},
          'l2_feature_sidecars': {'TimesFM': {'status': 'active', 'version': 'v1'}}}
-    if len(order) != 8:
+    if tuple(order) not in (LEGACY_MODELS, TIMEXER_MODELS):
         p['model_order'] = list(order)  # the resolver stamps the published R33 roster
     return p
 

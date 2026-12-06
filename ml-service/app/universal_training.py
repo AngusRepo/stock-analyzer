@@ -642,6 +642,7 @@ def _save_oos_rank_artifact(
     train_label_known_max: str | None = None,
     market_conditioner: dict | None = None,
     research_arm: dict | None = None,
+    variant_challenger: dict | None = None,
 ) -> dict | None:
     """Persist split-job OOS predictions for the final rank-stacking reducer.
 
@@ -688,7 +689,8 @@ def _save_oos_rank_artifact(
                 gcs_prefix=output_prefix,
                 cohort_id=str(req.cohort_id or ""),
                 fold_id=str(req.fold_id or req.window_id or ""),
-                model_name=(market_conditioner or {}).get("alias") or (spec or {}).get("alias") or model_name,
+                model_name=((market_conditioner or {}).get("alias") or (variant_challenger or {}).get("alias")
+                            or (spec or {}).get("alias") or model_name),
                 artifact_version=str(req.output_model_version),
                 raw_scores=oos_rank_predictions[model_name],
                 targets=y_test,
@@ -703,6 +705,7 @@ def _save_oos_rank_artifact(
                     "method": "walk_forward_explicit_label_purged",
                     **({"train_label_known_max": train_label_known_max} if train_label_known_max else {}),
                     **({"market_conditioner": market_conditioner["receipt"]} if market_conditioner else {}),
+                    **({"variant_challenger": variant_challenger["receipt"]} if variant_challenger else {}),
                     **({"research_arm": {"alias": spec["alias"], "item": spec.get("item"),
                                          "compare_to": spec.get("compare_to"),
                                          "data_transform": research_arm.get("receipt")}} if spec else {}),
@@ -1018,12 +1021,14 @@ def prep_universal_batch_with_variants(req: UniversalPrepRequest, *, deadline: f
 
 
 def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: dict | None = None,
-                             research_arm: dict | None = None) -> dict:
+                             research_arm: dict | None = None, variant_challenger: dict | None = None) -> dict:
     """market_conditioner (W4(a) OOF challengers only): {alias, conditioner} from app.market_conditioner.
     research_arm (C28-11 research A/B only): app.research_arms.research_arm_spec of a one-model fold. Its
     data transform runs on the loaded prep before the scope mask and the rank rebuild; every artifact is
     written under the arm's research prefix and alias, never the prep prefix or a roster name. None (every
-    formal run) changes nothing."""
+    formal run) changes nothing.
+    variant_challenger (app.variant_challengers.identity, fold or full-fit): its data transform runs on the
+    loaded prep after the archive row count and before the scope mask; artifacts carry the alias."""
     import json
 
     t0 = time.time()
@@ -1119,6 +1124,24 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                   f"rows {research_receipt.get('rows_in')} -> {research_receipt.get('rows_out')}")
     from .full_fit_scope import bounds, row_mask
     archive_row_count = len(X)
+    if variant_challenger is not None:
+        # A data variant (app.variant_challengers): after the archive count, which the immutable full-fit
+        # snapshot binds (its dropped rows are excluded rows of the scope, never a rewritten receipt).
+        from .variant_challengers import apply_transform
+        if (research_arm is not None or market_conditioner is not None
+                or list(req.models_filter or []) != [variant_challenger.get("model")]):
+            raise ValueError("variant_challenger_requires_one_model_run")
+        arrays, variant_receipt = apply_transform(
+            variant_challenger,
+            {"X": X, "target_returns": target_returns_arr, "dates": dates_arr, "symbols": symbols_arr,
+             "markets": markets_arr, "label_known_dates": label_known_dates_arr},
+            ctx={"bucket": bucket, "prep_prefix": gcs_prefix})
+        X, target_returns_arr, dates_arr = arrays["X"], arrays["target_returns"], arrays["dates"]
+        symbols_arr, markets_arr, label_known_dates_arr = arrays["symbols"], arrays["markets"], arrays["label_known_dates"]
+        batch_local_y = np.zeros(len(X), dtype=float)  # never trained on (rebuilt below from target_returns)
+        variant_challenger = {**variant_challenger, "receipt": variant_receipt}
+        print(f"[TrainUniversal] variant {variant_challenger.get('alias')}: {variant_receipt.get('transform')} "
+              f"rows {variant_receipt.get('rows_in')} -> {variant_receipt.get('rows_out')}")
     scope_mask = row_mask(req.model_dump(), dates_arr, label_known_dates_arr)
     if not scope_mask.all():
         X, batch_local_y, target_returns_arr, dates_arr, symbols_arr, markets_arr, label_known_dates_arr = (
@@ -1671,6 +1694,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 **({"market_conditioner": market_conditioner} if market_conditioner is not None else {}),
                 **({"research_arm": {"spec": research_arm, "receipt": research_receipt}}
                    if research_arm is not None else {}),
+                **({"variant_challenger": variant_challenger} if variant_challenger is not None else {}),
             )
             if oos_artifact:
                 print(
@@ -1849,7 +1873,8 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     # registry name, metadata model_name, artifact folder and attestation all carry the alias.
     release_alias = (market_conditioner or {}).get("alias") if market_conditioner and not walk_forward_mode else None
     for model_name, model_obj in trained_models.items():
-        registration_name = release_alias or (research_arm or {}).get("alias") or model_name
+        registration_name = (release_alias or (variant_challenger or {}).get("alias")
+                             or (research_arm or {}).get("alias") or model_name)
         try:
             model_selection_evidence = {
                 "feature_pool_path": req.feature_pool_path or "universal/feature_pool.json",
@@ -1897,6 +1922,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                     "feature_names": feature_names,
                     "feature_count": len(feature_names),
                     "feature_release_mode": req.feature_release_mode,
+                    **({"data_transform": variant_challenger["data_transform"]} if variant_challenger else {}),
                     "validation_split": validation_split_metadata,
                     "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
                     "score_semantic": "same-market-same-date-average-tie-percentile-rank-v2",
@@ -1908,6 +1934,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             if release_alias:
                 from .market_conditioner_release import artifact_conditioner_metadata
                 model_extra_meta["market_conditioner"] = artifact_conditioner_metadata(market_conditioner)
+            if variant_challenger is not None:
+                from .variant_challengers import artifact_variant_metadata
+                model_extra_meta["variant_challenger"] = artifact_variant_metadata(variant_challenger)
             if req.output_model_version:
                 saved_artifact = _save_universal_versioned_model(
                     bucket=bucket,
@@ -2045,6 +2074,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         "target_rank_scope": GLOBAL_CROSS_SECTIONAL_RANK_VERSION,
         "batch_local_target_rank_used_for_training": False,
         **({"market_conditioner": market_conditioner["receipt"]} if market_conditioner is not None else {}),
+        **({"variant_challenger": variant_challenger["receipt"]} if variant_challenger is not None else {}),
     }
 
 

@@ -158,3 +158,14 @@ def test_the_full_fit_runs_two_epochs_and_serves_from_its_artifact(prepared):
 def test_a_fold_needs_explicit_ranges():
     with pytest.raises(ValueError, match="alstm_requires_purged_oof_fold_or_full_fit"):
         training.train_alstm_universal({"generation_mode": "purged_oof"}, read_bytes=lambda p: b"", save=False)
+
+
+def test_device_fails_fast_when_cuda_is_requested_but_missing(monkeypatch):
+    import pytest
+    import torch
+    from app import alstm_training
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="alstm_cuda_requested_but_unavailable"):
+        alstm_training._device({"device": "cuda"})
+    assert alstm_training._device({"device": "cpu"}).type == "cpu"
+    assert alstm_training._device({}).type == "cpu"

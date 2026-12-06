@@ -128,6 +128,9 @@ def _device(payload: dict, research_device=None):
     requested = str(payload.get("device") or "").strip().lower()
     if requested == "cpu":
         return torch.device("cpu")
+    if requested == "cuda" and not torch.cuda.is_available():
+        # A CPU fold is 10x slower and would run the cohort past the orchestrator limit; fail now instead.
+        raise RuntimeError("alstm_cuda_requested_but_unavailable")
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 

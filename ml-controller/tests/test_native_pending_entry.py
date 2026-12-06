@@ -94,6 +94,10 @@ def entry_state():
         policy, envelope = l4_envelope()
         plan = envelope['plan']
         config['trading']['l4Distribution'] = policy
+        # Policy v2 takes the circuit scales and leaves the single-name cap to risk_config.
+        config['trading']['circuit']['positionScales'] = {'highVol': .5, 'severeHighVol': .5,
+            'momentumZone': {'RED': .3, 'YELLOW': .7}, 'lossStreak': .5}
+        config['trading']['position'].pop('maxPctOfPortfolio', None)
         db.execute("UPDATE _native_private_kv SET value=? WHERE key='trading:config'", (json.dumps(config['trading']),))
         db.execute("""INSERT INTO active8_ensemble_artifacts_v1(artifact_id,cohort_id,training_run_id,knowledge_cutoff_date,
             schema_version,payload_json,payload_checksum,base_artifact_set_checksum,validation_decision,validation_json,

@@ -75,9 +75,19 @@ def prepare_oof_manifest_publication(
     ):
         raise ValueError("active8_oof_ready_cohort_collision_requires_new_training_cohort_id")
 
-    candidate_checksum = str(candidate["manifest_checksum"])
+    # Mark every fold's source before the revision ID is derived, so the ID covers the whole published content.
+    # oof_forward_source_identity verifies a reused fold against its source manifest's checksum.
+    sourced = copy.deepcopy(candidate)
+    for window in sourced["windows"]:
+        window.setdefault("source_cohort_id", base_cohort_id)
+        window.setdefault("source_fold_id", f"w{int(window['window_id'])}")
+        if window["source_cohort_id"] == base_cohort_id:
+            window["source_manifest_checksum"] = existing["manifest_checksum"]
+        window["reused_from_parent"] = True
+    sourced = _finalize(sourced)
+    candidate_checksum = str(sourced["manifest_checksum"])
     revision_id = f"{base_cohort_id}-e{candidate_checksum[:12]}"
-    revised = copy.deepcopy(candidate)
+    revised = copy.deepcopy(sourced)
     revised["cohort_id"] = revision_id
     revised_aggregate = dict(aggregate)
     revised_aggregate["cohort_id"] = revision_id
@@ -97,10 +107,6 @@ def prepare_oof_manifest_publication(
         "candidate_checksum_before_revision_identity": candidate_checksum,
         "reason": "aggregate_or_release_evidence_changed_with_all_fold_artifacts_reused",
     }
-    for window in revised["windows"]:
-        window.setdefault("source_cohort_id", base_cohort_id)
-        window.setdefault("source_fold_id", f"w{int(window['window_id'])}")
-        window["reused_from_parent"] = True
     revised = _finalize(revised)
     return {
         "manifest": revised,

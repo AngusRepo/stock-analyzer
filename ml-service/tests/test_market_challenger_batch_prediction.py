@@ -60,18 +60,18 @@ def test_tree_alias_scores_the_trainer_row_of_each_stock(monkeypatch, served):
     calls = []
     metas = _tree_artifacts(monkeypatch, blocks, days, calls)
     contexts = [_ctx(1), _ctx(2)]
-    aliases = ("LightGBM_MKT9", "ExtraTrees_MKT0")
+    aliases = ("LightGBM_MKT0", "ExtraTrees_MKT9")
     batch_prediction._apply_market_challenger_predictions(contexts, _pool(*aliases),
                                                           {**{a: "active" for a in aliases}, "LightGBM": "active"})
     assert [c[0] for c in calls] == list(aliases)  # roster slot order, the alias's own pool identity
-    assert calls[0][1:] == ("universal/lightgbm_mkt9/v1.joblib", "LightGBM_MKT9-a1")
-    conditioner = release.serving_conditioner("LightGBM_MKT9", blocks)
+    assert calls[1][1:] == ("universal/extratrees_mkt9/v1.joblib", "ExtraTrees_MKT9-a1")
+    conditioner = release.serving_conditioner("ExtraTrees_MKT9", blocks)
     for ctx in contexts:
         assert ctx.model_errors == [] and set(ctx.rank_scores) == set(aliases)
         expected = release.serving_row(ctx.x_latest, ctx.feature_names, str(days[-1]), conditioner,
-                                       metas["LightGBM_MKT9"])
-        assert expected.shape[1] == len(metas["LightGBM_MKT9"]["feature_names"]) != len(FEATURES131)
-        assert ctx.raw_scores["LightGBM_MKT9"] == pytest.approx(float(_SumModel().predict(expected)[0]))
+                                       metas["ExtraTrees_MKT9"])
+        assert expected.shape[1] == len(metas["ExtraTrees_MKT9"]["feature_names"]) != len(FEATURES131)
+        assert ctx.raw_scores["ExtraTrees_MKT9"] == pytest.approx(float(_SumModel().predict(expected)[0]))
 
 
 def test_a_retired_or_challenger_status_skips_the_alias_like_its_family(monkeypatch, served):
@@ -80,10 +80,10 @@ def test_a_retired_or_challenger_status_skips_the_alias_like_its_family(monkeypa
     _tree_artifacts(monkeypatch, blocks, days, calls)
     for status in ("retired", "challenger"):
         ctx = _ctx(3)
-        batch_prediction._apply_market_challenger_predictions([ctx], _pool("LightGBM_MKT16", status=status),
-                                                              {"LightGBM_MKT16": status})
+        batch_prediction._apply_market_challenger_predictions([ctx], _pool("ExtraTrees_MKT16", status=status),
+                                                              {"ExtraTrees_MKT16": status})
         assert calls == [] and ctx.rank_scores == {}
-        assert ctx.model_errors == [f"LightGBM_MKT16: skipped by model_pool status={status}"]
+        assert ctx.model_errors == [f"ExtraTrees_MKT16: skipped by model_pool status={status}"]
 
 
 def test_aliases_outside_the_published_status_are_not_scored(monkeypatch, served):
@@ -97,17 +97,17 @@ def test_failures_stay_with_their_alias(monkeypatch, served):
     blocks, days = served
     calls = []
     _tree_artifacts(monkeypatch, blocks, days, calls)
-    pool = _pool("LightGBM_MKT9", "ExtraTrees_MKT9")
+    pool = _pool("ExtraTrees_MKT9", "ExtraTrees_MKT16")
     del pool["models"]["ExtraTrees_MKT9"]["checksum"]  # incomplete frozen identity: that alias only
     broken = _ctx(5)
     broken.x_latest[0, list(FEATURE_COLS).index(FEATURES131[3])] = np.nan  # a non-nullable gap: that stock only
     good = _ctx(6)
     batch_prediction._apply_market_challenger_predictions([broken, good], pool,
-                                                          {"LightGBM_MKT9": "active", "ExtraTrees_MKT9": "active"})
-    assert set(good.rank_scores) == {"LightGBM_MKT9"} and "LightGBM_MKT9" not in broken.rank_scores
+                                                          {"ExtraTrees_MKT16": "active", "ExtraTrees_MKT9": "active"})
+    assert set(good.rank_scores) == {"ExtraTrees_MKT16"} and "ExtraTrees_MKT16" not in broken.rank_scores
     assert any(e.startswith("ExtraTrees_MKT9: frozen artifact identity incomplete") for e in good.model_errors)
-    assert any(e.startswith("LightGBM_MKT9: ") for e in broken.model_errors)
-    assert not any(e.startswith("LightGBM_MKT9: ") for e in good.model_errors)
+    assert any(e.startswith("ExtraTrees_MKT16: ") for e in broken.model_errors)
+    assert not any(e.startswith("ExtraTrees_MKT16: ") for e in good.model_errors)
 
 
 def test_without_r33_prep_views_every_alias_fails_closed(monkeypatch):
@@ -123,7 +123,7 @@ def test_without_r33_prep_views_every_alias_fails_closed(monkeypatch):
 
 def test_tabm_alias_loads_its_own_artifact_and_checks_its_identity(monkeypatch, served):
     blocks, days = served
-    meta = _artifact_meta("TabM_MKT16", blocks, days)[1]
+    meta = _artifact_meta("TabM_MKT9", blocks, days)[1]
     artifact = type("A", (), {"metadata": meta})()
     seen = []
     monkeypatch.setattr(tabm_batch_runtime, "load_tabm_artifact",
@@ -133,9 +133,9 @@ def test_tabm_alias_loads_its_own_artifact_and_checks_its_identity(monkeypatch, 
     monkeypatch.setattr(batch_prediction, "_require_runtime_artifact_identity",
                         lambda name, art, pool: seen.append(("identity", name, art is artifact)))
     ctx = _ctx(8)
-    batch_prediction._apply_market_challenger_predictions([ctx], _pool("TabM_MKT16"), {"TabM_MKT16": "active"})
-    assert seen == ["TabM_MKT16", ("identity", "TabM_MKT16", True)]
-    assert ctx.model_errors == [] and "TabM_MKT16" in ctx.rank_scores
+    batch_prediction._apply_market_challenger_predictions([ctx], _pool("TabM_MKT9"), {"TabM_MKT9": "active"})
+    assert seen == ["TabM_MKT9", ("identity", "TabM_MKT9", True)]
+    assert ctx.model_errors == [] and "TabM_MKT9" in ctx.rank_scores
 
 
 # ---- TabM runtime under an alias -----------------------------------------------------------------
@@ -199,22 +199,22 @@ def test_mkt0_needs_no_capture_so_a_missing_capture_fails_only_the_block_arms(mo
     monkeypatch.setattr(release, "serving_blocks", no_capture)
     assert release.arm_blocks("mkt0") == () and release.arm_blocks("mkt9") and release.arm_blocks("mkt16")
     ctx = _ctx(9)
-    batch_prediction._apply_market_challenger_predictions([ctx], _pool("LightGBM_MKT0", "LightGBM_MKT9"),
-                                                          {"LightGBM_MKT0": "active", "LightGBM_MKT9": "active"})
+    batch_prediction._apply_market_challenger_predictions([ctx], _pool("LightGBM_MKT0", "ExtraTrees_MKT9"),
+                                                          {"LightGBM_MKT0": "active", "ExtraTrees_MKT9": "active"})
     assert set(ctx.rank_scores) == {"LightGBM_MKT0"}
-    assert ctx.model_errors == ["LightGBM_MKT9: market_conditioner_serving_capture_missing"]
+    assert ctx.model_errors == ["ExtraTrees_MKT9: market_conditioner_serving_capture_missing"]
 
 
 def test_ml_service_resolver_checks_an_alias_artifact_like_the_controller(monkeypatch, served):
     """The model_pool fallback path (load_d1_champion_pool) must not be fail-open for an alias."""
     from app import serving_resolver as resolver
     blocks, days = served
-    meta = {**_artifact_meta("TabM_MKT0", blocks, days)[1], "target_semantic_version": resolver.LABEL_SCHEMA_VERSION}
+    meta = {**_artifact_meta("TabM_MKT9", blocks, days)[1], "target_semantic_version": resolver.LABEL_SCHEMA_VERSION}
     monkeypatch.setattr(resolver, "_artifact_metadata", lambda artifact: artifact["_meta"])
     monkeypatch.setattr(resolver, "_require_manifest_checksum", lambda checksum, model_name: checksum)
-    good = {"state": "production", "offline_gate_decision": "PASS", "artifact_path": "universal/tabm_mkt0/v1.pt",
+    good = {"state": "production", "offline_gate_decision": "PASS", "artifact_path": "universal/tabm_mkt9/v1.pt",
             "metadata_path": "m", "checksum": "c", "candidate_type": "oof_full_fit_release", "_meta": meta}
-    reason = lambda artifact: resolver._artifact_block_reason(artifact, model_name="TabM_MKT0", artifact_role="alpha")
+    reason = lambda artifact: resolver._artifact_block_reason(artifact, model_name="TabM_MKT9", artifact_role="alpha")
     assert reason(good) is None
     assert reason({**good, "artifact_path": "u/x.joblib"}) == "artifact_extension_joblib_expected_pt"
     assert reason({**good, "_meta": {**meta, "model_name": "TabM"}}) == "artifact_market_challenger_identity_invalid"

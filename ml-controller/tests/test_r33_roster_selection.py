@@ -15,7 +15,7 @@ from services.alpha_model_roster import R33_CANDIDATE_MODELS, R33_CHALLENGER_BAS
 FOLDS, DAYS_PER_FOLD, SYMBOLS = 4, 20, 40
 ROW_KEYS = {"model_name", "family", "is_challenger", "market_block", "passed_all_gates", "in_roster",
             "first_failed_gate", "failed_gates", "block_precheck",
-            "leakage", "signal", "tail_guard"}
+            "leakage", "signal", "tail_guard", "stepwise_removed"}
 SIGNAL_KEYS = {"passed", "reason", "mean_ic", "rw_p_adj", "rw_p_adj_threshold", "hac90_lower", "hac90_upper",
                "hac90_lower_threshold", "hac_t", "signal_days", "own_signal_days", "in_rw_family", "rw_family_size"}
 TAIL_KEYS = {"passed", "reason", "hac90_upper", "threshold", "days", "min_days", "folds"}
@@ -31,7 +31,7 @@ def _calendar(n):
 
 
 def _cohort(models=None, seed=7):
-    """Long OOF + per-fold attestations. LightGBM / LightGBM_MKT9: strong signal; ExtraTrees: inverted;
+    """Long OOF + per-fold attestations. LightGBM / LightGBM_MKT0: strong signal; ExtraTrees: inverted;
     TabM: strong but fold w2 attests a label on its test start (leakage)."""
     rng = np.random.default_rng(seed)
     n = FOLDS * DAYS_PER_FOLD
@@ -40,7 +40,7 @@ def _cohort(models=None, seed=7):
     symbols = [f"{1000 + i}" for i in range(SYMBOLS)]
     target = rng.normal(0, 0.03, size=(n, SYMBOLS))
     makers = {"LightGBM": lambda: target + rng.normal(0, 0.03, target.shape),
-              "LightGBM_MKT9": lambda: target + rng.normal(0, 0.04, target.shape),
+              "LightGBM_MKT0": lambda: target + rng.normal(0, 0.04, target.shape),
               "ExtraTrees": lambda: -target + rng.normal(0, 0.03, target.shape),
               "TabM": lambda: target + rng.normal(0, 0.03, target.shape)}
     rows = []
@@ -73,7 +73,7 @@ def receipt():
 
 def test_the_gate_admits_every_passing_candidate_in_slot_order(receipt):
     assert receipt["status"] == "selected" and receipt["reasons"] == []
-    assert receipt["selected"] == receipt["passed_per_model"] == ["LightGBM", "LightGBM_MKT9"]
+    assert receipt["selected"] == receipt["passed_per_model"] == ["LightGBM", "LightGBM_MKT0"]
     assert receipt["candidates"] == [m for m in R33_SLOT_ORDER if m in R33_CANDIDATE_MODELS]
     assert receipt["folds"] == ["w0", "w1", "w2", "w3"] and receipt["serving_kept"] is None
     rows = receipt["gate"]["models"]
@@ -84,11 +84,11 @@ def test_the_gate_admits_every_passing_candidate_in_slot_order(receipt):
     leak = {f["fold_id"]: f["reason"] for f in rows["TabM"]["leakage"]["folds"]}
     assert leak == {"w0": None, "w1": None, "w2": "train_label_known_max_not_before_test_start", "w3": None}
     # The RW family is the testable candidates only; a leakage failure is not one of its hypotheses.
-    assert receipt["gate"]["rw_family"] == ["LightGBM", "ExtraTrees", "LightGBM_MKT9"]
+    assert receipt["gate"]["rw_family"] == ["LightGBM", "ExtraTrees", "LightGBM_MKT0"]
     assert rows["LightGBM"]["signal"]["rw_p_adj"] <= sel.ALPHA < rows["ExtraTrees"]["signal"]["rw_p_adj"]
-    assert rows["LightGBM_MKT9"]["is_challenger"] is True
-    assert (rows["LightGBM_MKT9"]["family"], rows["LightGBM_MKT9"]["market_block"]) == ("LightGBM", "mkt9")
-    assert receipt["composite"]["passed"] is True and receipt["composite"]["models"] == ["LightGBM", "LightGBM_MKT9"]
+    assert rows["LightGBM_MKT0"]["is_challenger"] is True
+    assert (rows["LightGBM_MKT0"]["family"], rows["LightGBM_MKT0"]["market_block"]) == ("LightGBM", "mkt0")
+    assert receipt["composite"]["passed"] is True and receipt["composite"]["models"] == ["LightGBM", "LightGBM_MKT0"]
 
 
 def test_a_candidate_without_oof_is_out_with_null_values_and_reasons(receipt):
@@ -129,11 +129,11 @@ def test_the_receipt_is_a_pure_function_of_its_inputs(receipt):
 
 
 def test_a_failing_composite_is_fail_closed_and_keeps_serving():
-    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT9"])
+    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
     serving = {"ensemble_artifact_id": "e1", "model_order": ["LightGBM"]}
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=1.0, seed=1, serving=serving)
-    assert got["passed_per_model"] == ["LightGBM", "LightGBM_MKT9"]
+    assert got["passed_per_model"] == ["LightGBM", "LightGBM_MKT0"]
     assert got["status"] == "fail_closed" and got["selected"] == [] and got["serving_kept"] == serving
     assert "composite_crossfit_above_cost_failed" in got["reasons"]
     assert got["composite"]["checks"]["crossfit_above_cost"]["passed"] is False
@@ -153,12 +153,12 @@ def test_no_passing_candidate_is_fail_closed_without_a_composite():
 
 
 def test_a_not_ready_challenger_fold_fails_leakage():
-    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT9"])
-    att["LightGBM_MKT9"]["w3"] = {"status": "skipped", "reason": "tail_cap", "test_start": att["LightGBM"]["w3"]["test_start"]}
-    oof = oof.filter(~((pl.col("model_name") == "LightGBM_MKT9") & (pl.col("fold_id") == "w3")))
+    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
+    att["LightGBM_MKT0"]["w3"] = {"status": "skipped", "reason": "tail_cap", "test_start": att["LightGBM"]["w3"]["test_start"]}
+    oof = oof.filter(~((pl.col("model_name") == "LightGBM_MKT0") & (pl.col("fold_id") == "w3")))
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)
-    row = got["gate"]["models"]["LightGBM_MKT9"]
+    row = got["gate"]["models"]["LightGBM_MKT0"]
     assert row["failed_gates"] == ["leakage"] and got["selected"] == ["LightGBM"]
     w3 = [f for f in row["leakage"]["folds"] if f["fold_id"] == "w3"][0]
     assert w3["reason"] == "fold_not_ready" and w3["source_reason"] == "tail_cap"
@@ -179,20 +179,20 @@ def test_a_degenerate_candidate_cannot_empty_the_family_days():
     assert gnn["failed_gates"][0] == "signal" and gnn["signal"]["reason"] == "insufficient_signal_days"
     assert gnn["signal"]["own_signal_days"] == 0 and gnn["signal"]["in_rw_family"] is False
     assert got["gate"]["signal_days"] == base["gate"]["signal_days"] == 80
-    assert got["selected"] == base["selected"] == ["LightGBM", "LightGBM_MKT9"]
+    assert got["selected"] == base["selected"] == ["LightGBM", "LightGBM_MKT0"]
 
 
 def test_an_rw_family_without_three_common_days_reports_no_p_value():
     """Each model has its own days but the family shares two: RW is not run, so rw_p_adj and hac_t are
     null (never a 1.0/0.0 stand-in a reader could take for a real p value) next to the reason."""
-    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT9"])
+    oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
     days = sorted(oof["prediction_date"].unique().to_list())
     oof = oof.filter(((pl.col("model_name") == "LightGBM") & pl.col("prediction_date").is_in(days[:5]))
-                     | ((pl.col("model_name") == "LightGBM_MKT9") & pl.col("prediction_date").is_in(days[3:8])))
+                     | ((pl.col("model_name") == "LightGBM_MKT0") & pl.col("prediction_date").is_in(days[3:8])))
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)
-    assert got["gate"]["signal_days"] == 2 and got["gate"]["rw_family"] == ["LightGBM", "LightGBM_MKT9"]
-    for name in ("LightGBM", "LightGBM_MKT9"):
+    assert got["gate"]["signal_days"] == 2 and got["gate"]["rw_family"] == ["LightGBM", "LightGBM_MKT0"]
+    for name in ("LightGBM", "LightGBM_MKT0"):
         signal = got["gate"]["models"][name]["signal"]
         assert signal["rw_p_adj"] is None and signal["hac_t"] is None
         assert signal["passed"] is False and signal["reason"] == "insufficient_signal_days"
@@ -287,48 +287,51 @@ def _npz(meta, n=4):
 def _challenger_manifest(raw, **metric):
     return {"cohort_id": "c1", "windows": [{"window_id": 0, "test_range": ["2026-09-01", "2026-09-30"],
                                             "challenger_metrics": {
-                                                "lgbm_mkt9": {"status": "ready", "oof_artifact": "a/lgbm_mkt9.npz",
+                                                "lgbm_mkt0": {"status": "ready", "oof_artifact": "a/lgbm_mkt0.npz",
                                                               "artifact_checksum": hashlib.sha256(raw).hexdigest(),
                                                               **metric},
-                                                "tabm_mkt0": {"status": "skipped", "reason": "tail_cap"}}}]}
+                                                "tabm_mkt9": {"status": "skipped", "reason": "tail_cap"}}}]}
 
 
 def test_the_challenger_reader_verifies_and_attests():
-    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT9",
+    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT0",
                 "split_metadata": {"train_label_known_max": "2026-08-25"}})
-    rows, att = sel.load_challenger_oof(_challenger_manifest(raw), bucket=Bucket({"a/lgbm_mkt9.npz": raw}))
-    assert len(rows) == 4 and {r["model_name"] for r in rows} == {"LightGBM_MKT9"} and rows[0]["fold_id"] == "w0"
-    assert att["LightGBM_MKT9"]["w0"] == {"status": "ready", "test_start": "2026-09-01",
+    rows, att = sel.load_challenger_oof(_challenger_manifest(raw), bucket=Bucket({"a/lgbm_mkt0.npz": raw}))
+    assert len(rows) == 4 and {r["model_name"] for r in rows} == {"LightGBM_MKT0"} and rows[0]["fold_id"] == "w0"
+    assert att["LightGBM_MKT0"]["w0"] == {"status": "ready", "test_start": "2026-09-01",
                                           "train_label_known_max": "2026-08-25"}
-    assert att["TabM_MKT0"]["w0"] == {"status": "skipped", "reason": "tail_cap", "test_start": "2026-09-01"}
+    assert att["TabM_MKT9"]["w0"] == {"status": "skipped", "reason": "tail_cap", "test_start": "2026-09-01"}
 
 
 @pytest.mark.parametrize("meta, metric, reason", [
     ({"cohort_id": "c1", "fold_id": "w0"}, {"artifact_checksum": "0" * 64}, "r33_challenger_artifact_checksum_mismatch"),
     ({"cohort_id": "other", "fold_id": "w0"}, {}, "r33_challenger_artifact_identity_mismatch"),
     ({"cohort_id": "c1", "fold_id": "w1"}, {}, "r33_challenger_artifact_identity_mismatch"),
-    ({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT0"}, {}, "r33_challenger_artifact_identity_mismatch"),
-    ({"cohort_id": "c1", "fold_id": "w0"}, {"model": "LightGBM_MKT0"}, "r33_challenger_slot_model_mismatch"),
+    ({"cohort_id": "c1", "fold_id": "w0", "model_name": "ExtraTrees_MKT0"}, {}, "r33_challenger_artifact_identity_mismatch"),
+    ({"cohort_id": "c1", "fold_id": "w0"}, {"model": "ExtraTrees_MKT0"}, "r33_challenger_slot_model_mismatch"),
 ])
 def test_the_challenger_reader_fails_closed(meta, metric, reason):
     raw = _npz(meta)
     with pytest.raises(ValueError, match=reason):
-        sel.load_challenger_oof(_challenger_manifest(raw, **metric), bucket=Bucket({"a/lgbm_mkt9.npz": raw}))
+        sel.load_challenger_oof(_challenger_manifest(raw, **metric), bucket=Bucket({"a/lgbm_mkt0.npz": raw}))
 
 
-def test_oof_only_mkt18_slots_are_never_read_or_admitted():
-    """X-DEC-HY: mkt18 folds run and stay in the cohort manifest, but are never roster candidates
-    (their artifact is not even downloaded; the Worker roster does not know the alias)."""
-    from services.alpha_model_roster import R33_CHALLENGER_SLOTS
-    assert set(sel.R33_OOF_ONLY_CHALLENGER_SLOTS) == {"lgbm_mkt18", "et_mkt18", "tabm_mkt18"}
-    assert not set(sel.R33_OOF_ONLY_CHALLENGER_SLOTS) & set(R33_CHALLENGER_SLOTS)
-    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT9"})
+def test_retired_slots_of_an_older_cohort_are_never_read_or_admitted():
+    """Wei 2026-12-06: a 2026-12-style manifest still holds the retired slots' fold evidence (LightGBM_MKT9/16,
+    TabM_MKT0/16, the former OOF-only lgbm/tabm mkt18); the reader skips them (their artifact is not even
+    downloaded) and an allow-listed slot is read as before."""
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
+    assert set(R33_RETIRED_CHALLENGER_SLOTS) == {"lgbm_mkt9", "lgbm_mkt16", "tabm_mkt0", "tabm_mkt16",
+                                                 "lgbm_mkt18", "tabm_mkt18"}
+    assert not set(R33_RETIRED_CHALLENGER_SLOTS) & set(R33_CHALLENGER_SLOTS)
+    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT0"})
     manifest = _challenger_manifest(raw)
     manifest["windows"][0]["challenger_metrics"].update(
-        lgbm_mkt18={"status": "ready", "oof_artifact": "a/absent.npz", "artifact_checksum": "0" * 64},
+        {slot: {"status": "ready", "oof_artifact": "a/absent.npz", "artifact_checksum": "0" * 64}
+         for slot in ("lgbm_mkt9", "lgbm_mkt16", "tabm_mkt0", "tabm_mkt16", "lgbm_mkt18")},
         tabm_mkt18={"status": "failed", "reason": "x"})
-    rows, att = sel.load_challenger_oof(manifest, bucket=Bucket({"a/lgbm_mkt9.npz": raw}))
-    assert {r["model_name"] for r in rows} == {"LightGBM_MKT9"} and set(att) == {"LightGBM_MKT9", "TabM_MKT0"}
+    rows, att = sel.load_challenger_oof(manifest, bucket=Bucket({"a/lgbm_mkt0.npz": raw}))
+    assert {r["model_name"] for r in rows} == {"LightGBM_MKT0"} and set(att) == {"LightGBM_MKT0", "TabM_MKT9"}
 
 
 def test_an_unknown_challenger_slot_fails():
@@ -343,7 +346,7 @@ def test_challenger_rows_take_the_family_label_calendar_and_drop_unknown_keys():
                            "raw_score": [0.1, 0.2], "target_return": [0.01, 0.02],
                            "label_known_date": ["2026-09-08"] * 2, "fold_id": ["w0"] * 2,
                            "entry_limit_up": [False, True]})
-    rows = [dict(prediction_date="2026-09-01", symbol=s, model_name="LightGBM_MKT9", raw_score=0.5,
+    rows = [dict(prediction_date="2026-09-01", symbol=s, model_name="LightGBM_MKT0", raw_score=0.5,
                  target_return=0.0, fold_id="w0") for s in ("1000", "1001", "9999")]
     got = sel.challenger_frame(rows, family)
     assert got.columns == family.columns and got["symbol"].to_list() == ["1000", "1001"]
@@ -396,15 +399,15 @@ def test_release_evidence_gaps_check_the_models_of_s():
     def ev(**kw):
         return {"schema_version": sel.RELEASE_EVIDENCE_SCHEMA, "method": sel.RELEASE_EVIDENCE_METHOD,
                 "folds": 7, "decision": "FAIL", **kw}
-    manifest = {"aggregate": {"per_model_promotion_evidence": {"LightGBM": ev(), "TabM": ev(folds=3), "TabM_MKT0": ev()},
-                              "challenger_promotion_evidence": {"LightGBM_MKT9": ev(method="cpcv"),
+    manifest = {"aggregate": {"per_model_promotion_evidence": {"LightGBM": ev(), "TabM": ev(folds=3), "TabM_MKT9": ev()},
+                              "challenger_promotion_evidence": {"LightGBM_MKT0": ev(method="cpcv"),
                                                                 "ExtraTrees_MKT16": ev()}}}
-    models = ["LightGBM", "TabM", "GNN", "LightGBM_MKT9", "TabM_MKT0", "ExtraTrees_MKT16"]
+    models = ["LightGBM", "TabM", "GNN", "LightGBM_MKT0", "TabM_MKT9", "ExtraTrees_MKT16"]
     # A FAIL decision is still evidence (the plan only needs a valid record); a short or foreign one is not,
     # and a challenger's record is only read from the challenger key.
     assert sel.release_evidence_gaps(manifest=manifest, models=models, min_folds=5) == {
         "TabM": "release_evidence_invalid", "GNN": "release_evidence_missing",
-        "LightGBM_MKT9": "release_evidence_invalid", "TabM_MKT0": "release_evidence_missing"}
+        "LightGBM_MKT0": "release_evidence_invalid", "TabM_MKT9": "release_evidence_missing"}
     assert sel.release_evidence_gaps(manifest={}, models=[], min_folds=5) == {}
 
 

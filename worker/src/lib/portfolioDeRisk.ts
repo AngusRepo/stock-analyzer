@@ -25,7 +25,13 @@ export function buildPortfolioDeRiskPlan(params: {
   totalPortfolio: number
   targetExposure: number
   holdings: PortfolioDeRiskHolding[]
+  /** trading:config position.minPositionValue (the L4 min_trade_value owner): a partial reduction worth less is
+   * not sold; a full exit always is, as in the L4 target exit (otherwise a 0 target could never empty a small
+   * holding). */
+  minTradeValue: number
 }): PortfolioDeRiskPlan {
+  const minTradeValue = Number(params.minTradeValue)
+  if (!Number.isFinite(minTradeValue) || minTradeValue < 0) throw new Error('portfolio_derisk_min_trade_value_invalid')
   const totalPortfolio = finiteNonNegative(params.totalPortfolio)
   const targetExposure = Math.max(0, Math.min(1, Number(params.targetExposure) || 0))
   const holdings = params.holdings
@@ -50,6 +56,7 @@ export function buildPortfolioDeRiskPlan(params: {
       if (projectedPositionsValue <= targetPositionsValue) break
       // Odd lots are legal. Sell only the excess, rounded up by one share.
       const shares = Math.min(holding.shares, Math.ceil((projectedPositionsValue-targetPositionsValue)/holding.price))
+      if (shares < holding.shares && shares * holding.price < minTradeValue) continue
       projectedPositionsValue -= shares * holding.price
       reductions[holding.symbol] = shares
       if (shares === holding.shares) fullExitSymbols.push(holding.symbol)

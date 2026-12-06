@@ -5,6 +5,7 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
+import { L4_POLICY_V2 } from './l4PolicySchema'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
@@ -28,7 +29,13 @@ test('native morning admits L3 HOLD with a positive L4 target and canonical exec
     f.sqls.learning.exec("CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)")
     const l3={artifact_id:'l3-fixture',cohort_id:'cohort-fixture',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
     f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-    f.cfg.l4Distribution={scope:'private_research',constraints:{exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5},artifact:{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3}} as any
+    // Policy v1 is retired in the Worker (NEW-H1f); the same fixture runs under v2.
+    f.cfg.l4Distribution={policy_schema:L4_POLICY_V2,scope:'private_research',constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,
+      return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
+      artifact:{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3},
+      opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}} as any
+    f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+    delete (f.cfg.position as any).maxPctOfPortfolio
     f.kvs.set('trading:config',JSON.stringify(f.cfg))
     const account=(await withPaperExecutionScope(f.ports,()=>captureL4AccountContext(f.env,'2026-09-11'))).result
     assert.equal(account.risk_limits.buys_halted,false)

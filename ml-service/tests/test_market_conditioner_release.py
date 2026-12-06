@@ -17,7 +17,7 @@ if str(ROOT / "ml-controller") not in sys.path:
 
 from app import market_conditioner as mc
 from app import market_conditioner_release as release
-from app.alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS
+from app.alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS, R33_MARKET_CHALLENGER_MODELS
 from app.formal_feature_contract import FEATURES131
 from tests.test_market_conditioner import history_block
 from tests.test_market_conditioner_extra import capture, sessions
@@ -51,26 +51,28 @@ def _artifact_meta(alias, blocks, days):
     return identity, meta
 
 
-def test_the_nine_aliases_are_the_fold_slots_and_their_base_families():
-    from services.r33_roster_selection import R33_OOF_ONLY_CHALLENGER_ARMS
-    assert mc.OOF_ONLY_ARMS == R33_OOF_ONLY_CHALLENGER_ARMS  # the controller skips exactly these slots
-    oof_only = {slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()
-                if slot["payload_config"]["market_conditioner_arm"] in mc.OOF_ONLY_ARMS}
-    assert set(R33_CHALLENGER_MODELS) | oof_only == {
-        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()}
-    assert not set(R33_CHALLENGER_MODELS) & oof_only
-    for alias in R33_CHALLENGER_MODELS:
+def test_the_market_aliases_are_the_fold_slots_and_their_base_families():
+    # Wei 2026-12-06: the walk-forward trains exactly the allow-listed market aliases (no OOF-only slot left).
+    aliases = {name: slot["payload_config"]["oof_model_alias"] for name, slot in mc.LIFECYCLE_SLOTS.items()}
+    assert set(aliases.values()) == set(R33_MARKET_CHALLENGER_MODELS) and len(aliases) == len(R33_MARKET_CHALLENGER_MODELS)
+    assert not hasattr(mc, "OOF_ONLY_ARMS")
+    for alias in R33_MARKET_CHALLENGER_MODELS:
         family, arm = release.challenger_base(alias)
         assert mc.oof_alias(family, arm) == alias and release.RELEASE_FUNCTIONS[family]
-    for name in ("LightGBM", "TabM", "GNN", "LightGBM_MKT1", "lightgbm_mkt0"):
+    # A data variant is a servable challenger but has no market arm.
+    assert set(R33_CHALLENGER_MODELS) - set(R33_MARKET_CHALLENGER_MODELS) == {"LightGBM_NOETF"}
+    for name in ("LightGBM", "TabM", "GNN", "LightGBM_MKT1", "lightgbm_mkt0", "LightGBM_MKT18", "TabM_MKT18",
+                 "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "LightGBM_NOETF"):
         with pytest.raises(ValueError, match="market_challenger_not_servable"):
             release.challenger_base(name)
 
 
 def test_arm_feature_counts_match_the_contract_and_the_controller_profiles():
     from services.active8_release_model_profiles import MARKET_CONDITIONER_ARM_FEATURE_COUNTS
-    # The controller pins the servable arms only; an OOF-only arm (mkt18) is never a served artifact.
-    contract = {arm: spec for arm, spec in mc.load_contract()["arms"].items() if arm not in mc.OOF_ONLY_ARMS}
+    # The controller pins the servable arms only (mkt18 since Wei 12/06: ExtraTrees_MKT18).
+    servable = {R33_CHALLENGER_BASE[alias][1] for alias in R33_MARKET_CHALLENGER_MODELS}
+    contract = {arm: spec for arm, spec in mc.load_contract()["arms"].items() if arm in servable}
+    assert set(contract) == set(mc.ARMS)
     assert MARKET_CONDITIONER_ARM_FEATURE_COUNTS == {arm: int(spec["feature_count"]) for arm, spec in contract.items()}
     assert {arm: len(mc.arm_feature_names(arm)) for arm in contract} == MARKET_CONDITIONER_ARM_FEATURE_COUNTS
 
@@ -78,7 +80,7 @@ def test_arm_feature_counts_match_the_contract_and_the_controller_profiles():
 def test_release_identity_and_artifact_metadata_bind_the_arm():
     blocks, days = _blocks(sessions(130))
     with pytest.raises(ValueError, match="arm_mismatch"):
-        release.release_identity("LightGBM_MKT9", {"arm": "mkt16"})
+        release.release_identity("ExtraTrees_MKT9", {"arm": "mkt16"})
     identity, meta = _artifact_meta("ExtraTrees_MKT16", blocks, days)
     block = meta["market_conditioner"]
     assert block["alias"] == "ExtraTrees_MKT16" and block["base_model"] == "ExtraTrees" and block["arm"] == "mkt16"
@@ -161,26 +163,26 @@ def test_release_prep_manifest_is_the_snapshot_bound_manifest():
 
 def test_release_result_takes_the_alias_registration_only():
     blocks, days = _blocks(sessions(130))
-    _identity_, meta = _artifact_meta("LightGBM_MKT9", blocks, days)
-    tree = {"artifact_registrations": {"LightGBM_MKT9": {"status": "registered", "metadata": meta}}}
-    assert release.release_result("LightGBM_MKT9", tree)["registration"]["metadata"] is meta
+    _identity_, meta = _artifact_meta("LightGBM_MKT0", blocks, days)
+    tree = {"artifact_registrations": {"LightGBM_MKT0": {"status": "registered", "metadata": meta}}}
+    assert release.release_result("LightGBM_MKT0", tree)["registration"]["metadata"] is meta
     tabm_meta = {**meta, "model_name": "TabM_MKT9", "market_conditioner": {**meta["market_conditioner"], "alias": "TabM_MKT9"}}
     tabm = {"model": "TabM_MKT9", "artifact_path": "universal/tabm_mkt9/v1.pt", "version": "v1",
             "metadata_path": "m", "checksum": "sha256:" + "a" * 64, "metadata": tabm_meta}
     assert release.release_result("TabM_MKT9", tabm)["registration"]["gcs_path"] == "universal/tabm_mkt9/v1.pt"
     family_named = {"artifact_registrations": {"LightGBM": {"status": "registered", "metadata": {**meta, "model_name": "LightGBM"}}}}
-    assert release.release_result("LightGBM_MKT9", family_named)["error"] == "market_challenger_release_artifact_missing"
-    assert release.release_result("LightGBM_MKT9", {"error": "boom"}) == {"model": "LightGBM_MKT9", "error": "boom"}
+    assert release.release_result("LightGBM_MKT0", family_named)["error"] == "market_challenger_release_artifact_missing"
+    assert release.release_result("LightGBM_MKT0", {"error": "boom"}) == {"model": "LightGBM_MKT0", "error": "boom"}
     # The orchestrator re-checks what a release child returned: the same registration, not an error.
-    child = {**release.release_result("LightGBM_MKT9", tree), "training_input_cache": {"status": "hit"}}
-    assert release.release_result("LightGBM_MKT9", child) == {"model": "LightGBM_MKT9",
-                                                              "registration": tree["artifact_registrations"]["LightGBM_MKT9"]}
-    assert release.release_result("LightGBM_MKT16", child)["error"] == "market_challenger_release_artifact_missing"
+    child = {**release.release_result("LightGBM_MKT0", tree), "training_input_cache": {"status": "hit"}}
+    assert release.release_result("LightGBM_MKT0", child) == {"model": "LightGBM_MKT0",
+                                                              "registration": tree["artifact_registrations"]["LightGBM_MKT0"]}
+    assert release.release_result("ExtraTrees_MKT16", child)["error"] == "market_challenger_release_artifact_missing"
 
 
 # ---- training/serving parity ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("alias", ["LightGBM_MKT0", "ExtraTrees_MKT9", "TabM_MKT16", "LightGBM_MKT16"])
+@pytest.mark.parametrize("alias", ["LightGBM_MKT0", "ExtraTrees_MKT9", "TabM_MKT9", "ExtraTrees_MKT16"])
 def test_serving_row_equals_the_training_row_across_captures(alias):
     """The full-fit capture ends at the release cutoff; the serving capture is a later one. The row
     serving builds for a stock on day T equals the row apply_block gave the trainer for (stock, T)."""
@@ -225,8 +227,8 @@ def test_serving_capture_that_starts_later_gives_the_same_late_values():
 def test_serving_row_keeps_nullable_nan_and_rejects_any_other_gap():
     all_days = sessions(130)
     blocks, days = _blocks(all_days)
-    identity, meta = _artifact_meta("LightGBM_MKT16", blocks, days)
-    conditioner = release.serving_conditioner("LightGBM_MKT16", blocks)
+    identity, meta = _artifact_meta("ExtraTrees_MKT16", blocks, days)
+    conditioner = release.serving_conditioner("ExtraTrees_MKT16", blocks)
     warm = release.serving_row(np.zeros(len(FEATURES131)), list(FEATURES131), days[3], conditioner, meta).reshape(-1)
     names = meta["feature_names"]
     assert math.isnan(warm[names.index("bull_alignment_pct")])  # warm-up NaN is a training value
@@ -245,7 +247,7 @@ def test_serving_row_fails_closed_on_an_artifact_that_is_not_this_arm():
     _identity_, meta = _artifact_meta("TabM_MKT9", blocks, days)
     with pytest.raises(ValueError, match="artifact_arm_mismatch"):
         release.serving_row(np.zeros(131), list(FEATURES131), days[-1],
-                            release.serving_conditioner("TabM_MKT16", blocks), meta)
+                            release.serving_conditioner("ExtraTrees_MKT16", blocks), meta)
     with pytest.raises(ValueError, match="feature_names_mismatch"):
         release.serving_row(np.zeros(131), list(FEATURES131), days[-1], release.serving_conditioner("TabM_MKT9", blocks),
                             {**meta, "feature_names": list(FEATURES131)})
@@ -262,8 +264,8 @@ def test_serving_row_takes_the_formal131_columns_of_a_wider_prep_row_by_name():
     FEATURES131 columns, taken by name in FEATURES131 order, whatever the row's order or extras."""
     from app.features import FEATURE_COLS
     blocks, days = _blocks(sessions(130))
-    _identity_, meta = _artifact_meta("LightGBM_MKT9", blocks, days)
-    conditioner = release.serving_conditioner("LightGBM_MKT9", blocks)
+    _identity_, meta = _artifact_meta("ExtraTrees_MKT9", blocks, days)
+    conditioner = release.serving_conditioner("ExtraTrees_MKT9", blocks)
     rng = np.random.default_rng(3)
     base = rng.normal(size=len(FEATURES131))
     expected = release.serving_row(base, list(FEATURES131), days[-1], conditioner, meta)
@@ -344,10 +346,12 @@ def test_challenger_evidence_reads_the_walk_forward_slot_key_not_the_alias():
     for window in aliased:
         window["challenger_metrics"]["ExtraTrees_MKT9"] = {"status": "ready", "oof_artifact": "x", "oos_ic": 0.1}
     assert release.challenger_promotion_evidence(aliased, _date_ics, _fake_evidence) == {}
-    assert release._slot_of("TabM_MKT16") == "tabm_mkt16" and release._alias_of("lgbm_mkt0") == "LightGBM_MKT0"
+    assert release._slot_of("TabM_MKT9") == "tabm_mkt9" and release._alias_of("lgbm_mkt0") == "LightGBM_MKT0"
     from app.alpha_model_roster import R33_CHALLENGER_SLOTS
-    assert {slot: release._alias_of(slot) for slot in mc.LIFECYCLE_SLOTS
-            if mc.LIFECYCLE_SLOTS[slot]["payload_config"]["market_conditioner_arm"] not in mc.OOF_ONLY_ARMS} == R33_CHALLENGER_SLOTS
+    from app.variant_challengers import LIFECYCLE_SLOTS as VARIANT_SLOTS
+    assert {**{slot: release._alias_of(slot) for slot in mc.LIFECYCLE_SLOTS},
+            **{slot: spec["payload_config"]["oof_model_alias"] for slot, spec in VARIANT_SLOTS.items()}} == R33_CHALLENGER_SLOTS
+    assert release._slot_of("ExtraTrees_MKT18") == "et_mkt18" and release._slot_of("LightGBM_NOETF") == "lgbm_noetf"
 
 
 def test_challenger_evidence_with_the_real_builder_uses_the_base_family_policy():

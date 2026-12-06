@@ -1,6 +1,6 @@
 """R33 roster monthly candidate lifecycle, run inside the durable OOF Cloud Run job.
 
-prep (job) -> fold OOF (Modal; seven families + nine market-conditioner challengers) -> D1 fold
+prep (job) -> fold OOF (Modal; the families + the allow-listed challengers) -> D1 fold
 index -> roster selection (every candidate that passes the absolute per-model gate is in S;
 services.r33_roster_selection, write-once receipt + D1 evidence row) -> OOF checks on S -> full-fit of
 S -> calibration -> sealed candidate bundle. A fail-closed selection or a failed check never
@@ -180,13 +180,13 @@ def _selected_row(row: dict, stamp: dict) -> dict:
 
 # N13 challenger block precheck (Wei 11/29): one challenger whose full-fit fails blocks the whole S
 # (fail-closed, write-once), so an alias whose market block cannot be full-fit from the release prep is
-# refused before the selection is sealed. Read-only Modal function (cpu 2, 4 GiB, timeout 900 s).
+# refused before the selection is sealed. Read-only Modal function (cpu 2, 4 GiB, timeout 1800 s).
 BLOCK_PRECHECK_FUNCTION = "precheck_market_conditioner_release"
 BLOCK_PRECHECK_SCHEMA = "market-challenger-block-precheck-v2"
 # The bucket N13 actually read (echo). A wrong bucket that exists reads as "No such object", a data
-# code that would seal all nine aliases out of the month, so a mismatch is a failed call, not data.
+# code that would seal every market alias out of the month, so a mismatch is a failed call, not data.
 BLOCK_PRECHECK_BUCKET_FIELD = "gcs_bucket"
-BLOCK_PRECHECK_TIMEOUT_S = 960.0  # the function's 900 s plus lookup and transport
+BLOCK_PRECHECK_TIMEOUT_S = 1860.0  # the function's 1800 s plus lookup and transport
 BLOCK_PRECHECK_CALL = None  # tests: async callable(payload) -> receipt; production calls Modal
 
 
@@ -236,15 +236,15 @@ def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, b
 
 
 async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name: str) -> dict:
-    """The block precheck of this run's nine aliases.
+    """The block precheck of this run's market challenger aliases (R33_MARKET_CHALLENGER_MODELS).
 
     status ok: N13 answered for this request; results{alias: None | "<market_challenger_precheck_*>:<detail>"}
     are facts about the release prep (a refused alias is out; the record is sealed with the selection).
     status unavailable (Wei 11/29): the call failed, timed out, or returned no valid answer
     (reason r33_block_precheck_unavailable, detail says which). Nothing may be sealed on it: the lifecycle
     fails before the selection and the next run prechecks again."""
-    from services.alpha_model_roster import R33_CHALLENGER_MODELS
-    aliases = list(R33_CHALLENGER_MODELS)
+    from services.alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
+    aliases = list(R33_MARKET_CHALLENGER_MODELS)  # a data variant (LightGBM_NOETF) has no market block to check
     snapshot = release_prep_snapshot(manifest)
     record = {"schema_version": BLOCK_PRECHECK_SCHEMA, "through": through,
               "prep_manifest_checksum": snapshot["manifest_checksum"] or None}
@@ -535,7 +535,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         return {**base, "status": "skipped", "reason": "r33_cohort_monthly_owner_only",
                 "training_dispatched": False}
     from services.active8_oof_cohort_materializer import load_oof_prediction_rows, load_verified_oof_manifest
-    from services.alpha_model_roster import R33_CANDIDATE_MODELS, R33_MODELS
+    from services.alpha_model_roster import R33_CHALLENGER_MODELS, R33_COHORT_MODEL_SETS
     from services.l4_oof_index_receipt import reuse_index, seal_index
     from services.l4_oof_lifecycle import persist_base_index
     from services.training_source_preflight import require_oof_training_sources
@@ -544,7 +544,9 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     from services.pit_certification import verify_bound_receipt
 
     manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
-    if (manifest["cohort_id"] != cohort_id or tuple(manifest.get("model_set") or ()) != R33_MODELS
+    # A cohort trained under an earlier training roster (the 2026-12 seven-family cohort) still resumes: its
+    # model_set is any cohort training model_set; a new cohort's walk-forward trains R33_MODELS.
+    if (manifest["cohort_id"] != cohort_id or tuple(manifest.get("model_set") or ()) not in R33_COHORT_MODEL_SETS
             or int(manifest.get("test_window_days") or 0) != R33_OOF_TEST_SESSIONS):
         raise ValueError("r33_manifest_contract_invalid")
     require_oof_training_sources(bucket, manifest)
@@ -615,7 +617,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         data = inputs()
         receipt = r33_roster_selection.select_roster(
             oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
-            candidates=R33_CANDIDATE_MODELS, round_trip_cost=gate_cost["round_trip_cost"],
+            # The cohort's own families (its model_set) and the allow-listed challengers.
+            candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
             seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
             serving=r33_roster_selection.serving_snapshot(learning_query),
             block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
@@ -638,7 +641,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                     "training_dispatched": False}
         selection, selection_checksum = _write_once(selection_blob, receipt)
     if (selection.get("manifest_checksum") != manifest["manifest_checksum"]
-            or selection.get("schema_version") != r33_roster_selection.SCHEMA):
+            # A receipt sealed before the stepwise (v1, the 2026-12 cohort) is read as sealed; new ones are v2.
+            or selection.get("schema_version") not in r33_roster_selection.SCHEMAS):
         raise ValueError("r33_roster_selection_receipt_mismatch")
     selection_summary = {"path": selection_blob.name, "checksum": selection_checksum, "status": selection["status"],
                          "selected": selection["selected"], "reasons": selection["reasons"]}

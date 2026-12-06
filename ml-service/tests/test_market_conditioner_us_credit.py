@@ -61,7 +61,8 @@ def test_contract_declares_mkt18_as_mkt16_plus_the_credit_proxy():
     assert {declared[n]["status"] for n in ("us_hy_spread", "us_hy_spread_chg")} == {"excluded_with_reason"}
     names = mc.arm_feature_names("mkt18")
     assert names[:145] == mc.arm_feature_names("mkt16") and names[145:] == CREDIT and len(names) == 147
-    assert {f"{short}_mkt18" for short in ("lgbm", "et", "tabm")} <= set(mc.LIFECYCLE_SLOTS)
+    # Wei 2026-12-06: mkt18 trains on ExtraTrees only (the lgbm/tabm mkt18 slots are retired).
+    assert {slot for slot in mc.LIFECYCLE_SLOTS if slot.endswith("_mkt18")} == {"et_mkt18"}
     assert mc.GPU_ARM_ORDER[-1] == "mkt18"
 
 
@@ -154,3 +155,96 @@ def test_sidecar_without_adjclose_is_skipped_never_falls_back_to_close(tmp_path)
     with pytest.raises(ValueError, match="training_us_credit_adjclose_missing"):
         credit.write_us_credit_capture(run_dir=tmp_path / "cap", start="2026-02-20", end="2026-03-06", fetch=fetch)
     assert credit.write_us_credit_capture_soft(run_dir=tmp_path / "cap2", start="2026-02-20", end="2026-03-06", fetch=fetch) is None
+
+
+# ---- FinMind fallback (Wei 2026-12-06): Yahoo primary, FinMind USStockPrice Adj_Close per symbol --------------
+
+def finmind(symbol, days, adj):
+    return [{"date": d, "stock_id": symbol, "Adj_Close": a, "Close": a * 1.03} for d, a in zip(days, adj)]
+
+
+def finmind_fetch(calls=None):
+    def fetch(symbol, start, end):
+        if calls is not None:
+            calls.append(symbol)
+        days = us_days(start.isoformat(), end.isoformat())  # end inclusive: the cut must drop end itself
+        wiggle = 0.3 if symbol == "HYG" else 0.1  # the two paths differ, so the HYG/IEI ratio moves
+        return finmind(symbol, days, [70.0 + 0.01 * i + (wiggle if i % 3 else 0.0) for i in range(len(days))])
+    return fetch
+
+
+def yahoo_failing_for(*bad, stale=False):
+    good = fake_fetch()
+
+    def fetch(symbol, start, end):
+        if symbol in bad:
+            if stale:  # bars stop ten days before the end: the PIT rule cannot bridge it
+                return yahoo(symbol, us_days(start.isoformat(), (end - timedelta(days=10)).isoformat()),
+                             [80.0] * len(us_days(start.isoformat(), (end - timedelta(days=10)).isoformat())))
+            raise OSError("yahoo down")
+        return good(symbol, start, end)
+    return fetch
+
+
+def test_yahoo_success_never_calls_finmind_and_records_the_provider(tmp_path):
+    calls = []
+    receipt = credit.write_us_credit_capture(run_dir=tmp_path / "cap", start="2026-02-02", end="2026-03-04",
+                                             fetch=fake_fetch(), fallback_fetch=finmind_fetch(calls))
+    assert calls == [] and {s["provider"] for s in receipt["sources"].values()} == {"yahoo"}
+    assert not any("primary_error" in s for s in receipt["sources"].values())
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_yahoo_failure_uses_finmind_adj_close_for_that_symbol_only(tmp_path, stale):
+    calls = []
+    receipt = credit.write_us_credit_capture(run_dir=tmp_path / "cap", start="2026-02-02", end="2026-03-04",
+                                             fetch=yahoo_failing_for("HYG", stale=stale), fallback_fetch=finmind_fetch(calls))
+    assert calls == ["HYG"]
+    assert receipt["sources"]["hyg"]["provider"] == "finmind" and receipt["sources"]["iei"]["provider"] == "yahoo"
+    assert receipt["sources"]["hyg"]["primary_error"].startswith(
+        "ValueError:training_us_credit_date_gap" if stale else "OSError:yahoo down")
+    body = json.loads((tmp_path / "cap/raw/daily_price_full_vintage/us_credit/hyg.json").read_bytes())
+    days = [datetime.fromtimestamp(t, tz=timezone.utc).date().isoformat() for t in body["timestamp"]]
+    # The same PIT cut as Yahoo: nothing on/after the end; Adj_Close, never Close.
+    assert days[-1] == "2026-03-03" and days[0] == "2025-12-19"
+    assert body["indicators"]["quote"][0]["close"][:3] == [70.0, 70.31, 70.32]
+    assert receipt["sources"]["hyg"]["rows"] == len(days)
+
+
+def test_a_finmind_sidecar_reads_back_like_a_yahoo_one(tmp_path):
+    bucket, prep, days = capture()
+    run = tmp_path / "cap"
+    credit.write_us_credit_capture(run_dir=run, start=days[0], end=days[-1], fetch=yahoo_failing_for("HYG", "IEI"),
+                                   fallback_fetch=finmind_fetch())
+    folder = run / "raw/daily_price_full_vintage"
+    bucket.values[f"{PRICE_ROOT}/{credit.RECEIPT}"] = (folder / credit.RECEIPT).read_bytes()
+    for field in credit.SYMBOLS:
+        bucket.values[f"{PRICE_ROOT}/{credit.FOLDER}/{field}.json"] = (folder / credit.FOLDER / f"{field}.json").read_bytes()
+    block = mc.build_us_credit_block(bucket, prep)
+    assert block["columns"] == CREDIT and sorted(block["values"]) == days
+
+
+def test_both_providers_failing_is_todays_behavior(tmp_path, capsys):
+    def finmind_down(symbol, start, end):
+        raise OSError("finmind down")
+    kwargs = dict(start="2026-02-02", end="2026-03-04", fetch=yahoo_failing_for("IEI"), fallback_fetch=finmind_down)
+    with pytest.raises(OSError, match="yahoo down"):  # the primary's error, as before the fallback existed
+        credit.write_us_credit_capture(run_dir=tmp_path / "cap", **kwargs)
+    assert credit.write_us_credit_capture_soft(run_dir=tmp_path / "cap2", **kwargs) is None
+    assert not (tmp_path / "cap2/raw/daily_price_full_vintage" / credit.RECEIPT).exists()
+    out = capsys.readouterr().out
+    assert "IEI FinMind fallback failed OSError: finmind down" in out and "[training-us-credit] skipped OSError" in out
+    # A FinMind body without Adj_Close is a failure too (never the unadjusted Close).
+    def no_adj(symbol, start, end):
+        return [{k: v for k, v in row.items() if k != "Adj_Close"} for row in finmind_fetch()(symbol, start, end)]
+    with pytest.raises(OSError, match="yahoo down"):
+        credit.write_us_credit_capture(run_dir=tmp_path / "cap3", start="2026-02-02", end="2026-03-04",
+                                       fetch=yahoo_failing_for("IEI"), fallback_fetch=no_adj)
+
+
+def test_production_call_wires_yahoo_then_finmind(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(credit, "_network", yahoo_failing_for("HYG", "IEI"))
+    monkeypatch.setattr(credit, "_finmind_network", finmind_fetch(calls))
+    receipt = credit.write_us_credit_capture_soft(run_dir=tmp_path / "cap", start="2026-02-02", end="2026-03-04")
+    assert calls == ["HYG", "IEI"] and {s["provider"] for s in receipt["sources"].values()} == {"finmind"}

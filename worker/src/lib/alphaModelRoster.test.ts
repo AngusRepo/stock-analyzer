@@ -4,8 +4,6 @@ import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { LEGACY_ALPHA_MODELS, PUBLISHED_ALPHA_MODEL_ORDER_PROJECTED_SQL, R33_CHALLENGER_ALPHA_MODELS, TIMEXER_ALPHA_MODELS, isR33AlphaModelOrder, publishedAlphaModelOrder, publishedAlphaModelOrderProjected, validateAlphaModelOrder } from './alphaModelRoster'
 import { buildMlVoteSummary, buildMlDiagnostics } from './recommendationContext'
-import { checkP2Accuracy } from './riskChecks/p2Accuracy'
-import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 function db(order: readonly string[] | null, calls: unknown[][] = []) {
   return { prepare(sql: string) { return { bind(...values: unknown[]) { calls.push(values); return this }, async first() {
     if (sql.includes('active8_ensemble_pointer_v1')) return order ? {payload_json:JSON.stringify({model_order:order,payload_checksum:'frozen'}),payload_checksum:'frozen',pointer_checksum:'frozen',state:'production',production_effect:1} : null
@@ -16,11 +14,6 @@ test('published TimeXer is exactly eight; legacy and corrupt replacement differ'
   assert.deepEqual(await publishedAlphaModelOrder(db(null)), [...LEGACY_ALPHA_MODELS])
   assert.deepEqual(await publishedAlphaModelOrder(db(TIMEXER_ALPHA_MODELS)), TIMEXER_ALPHA_MODELS)
   assert.throws(() => validateAlphaModelOrder([...LEGACY_ALPHA_MODELS, 'TimeXer']))
-})
-test('P2 queries published eight models and never mixes DLinear with TimeXer', async () => {
-  const calls: unknown[][]=[]
-  await checkP2Accuracy(db(TIMEXER_ALPHA_MODELS,calls),undefined,DEFAULT_TRADING_CONFIG,{defaults:{halt:false,maxPositionPct:.25,buyConfThreshold:.6,sellConfThreshold:.6},effectiveBuy:.6,effectiveSell:.6})
-  assert.deepEqual(calls,[TIMEXER_ALPHA_MODELS])
 })
 test('vote and diagnostic denominator stays eight with TimeXer and stale DLinear row', () => {
   const forecast={ensemble_v2:{model_order:TIMEXER_ALPHA_MODELS,weights:Object.fromEntries(TIMEXER_ALPHA_MODELS.map(n=>[n,1/8])),contributing_models:['TimeXer']}}
@@ -53,13 +46,38 @@ test('an R33 roster is any non-empty TimeXer-slot-ordered subset without DLinear
 })
 
 test('N13: an R33 roster may hold servable market-conditioner challengers after the families', async () => {
-  assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, ['LightGBM_MKT0','LightGBM_MKT9','LightGBM_MKT16','ExtraTrees_MKT0',
-    'ExtraTrees_MKT9','ExtraTrees_MKT16','TabM_MKT0','TabM_MKT9','TabM_MKT16'])
-  const roster=['LightGBM','TabM','GNN','ExtraTrees_MKT9','TabM_MKT16']
+  // Wei 2026-12-06: an explicit allow-list (same list as alpha_model_roster.R33_CHALLENGER_MODELS).
+  assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, ['LightGBM_MKT0','ExtraTrees_MKT0','ExtraTrees_MKT9','ExtraTrees_MKT16',
+    'TabM_MKT9','ExtraTrees_MKT18','LightGBM_NOETF'])
+  // Retired (no longer trained or served) and the former OOF-only mkt18 slots: never an R33 roster name.
+  for (const retired of ['LightGBM_MKT9','LightGBM_MKT16','TabM_MKT0','TabM_MKT16','LightGBM_MKT18','TabM_MKT18']) {
+    assert.equal(isR33AlphaModelOrder([retired]),false)
+    assert.equal(isR33AlphaModelOrder(['LightGBM',retired]),false)
+  }
+  assert.equal(isR33AlphaModelOrder(['LightGBM','TabM_MKT9','ExtraTrees_MKT18','LightGBM_NOETF']),true)
+  assert.equal(isR33AlphaModelOrder(['LightGBM_NOETF','ExtraTrees_MKT18']),false)
+  const roster=['LightGBM','TabM','GNN','ExtraTrees_MKT9','TabM_MKT9']
   assert.equal(isR33AlphaModelOrder(roster),true)
-  assert.equal(isR33AlphaModelOrder(['TabM_MKT0']),true)
+  assert.equal(isR33AlphaModelOrder(['TabM_MKT9']),true)
+  // The live 2026-12 sealed roster stays a valid published order.
+  assert.equal(isR33AlphaModelOrder(['LightGBM','ExtraTrees','TabM','LightGBM_MKT0','ExtraTrees_MKT0','ExtraTrees_MKT9',
+    'ExtraTrees_MKT16','TabM_MKT9']),true)
   assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
-  for (const bad of [['TabM_MKT9','LightGBM'],['LightGBM_MKT16','LightGBM_MKT9'],['LightGBM_MKT1'],['lightgbm_mkt9'],['TabM_MKT9','TabM_MKT9']]) {
+  for (const bad of [['TabM_MKT9','LightGBM'],['ExtraTrees_MKT16','ExtraTrees_MKT9'],['LightGBM_MKT1'],['extratrees_mkt9'],['TabM_MKT9','TabM_MKT9']]) {
+    assert.equal(isR33AlphaModelOrder(bad),false)
+    assert.throws(() => validateAlphaModelOrder(bad))
+  }
+  const forecast={ensemble_v2:{model_order:roster}}
+  const result=buildMlVoteSummary(forecast,roster.map(model_name=>({model_name,direction_accuracy:.8})))
+  assert.equal(result?.total,5);assert.equal(result?.reported,5)
+})
+
+test('ALSTM (Wei 2026-12-06): an R33 family slotted after the TimeXer families and before the challengers', async () => {
+  const roster=['LightGBM','GNN','iTransformer','ALSTM','TabM_MKT9']
+  assert.equal(isR33AlphaModelOrder(roster),true)
+  assert.equal(isR33AlphaModelOrder(['ALSTM']),true)
+  assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
+  for (const bad of [['ALSTM','LightGBM'],['TabM_MKT9','ALSTM'],['LightGBM','DLinear','ALSTM'],['alstm']]) {
     assert.equal(isR33AlphaModelOrder(bad),false)
     assert.throws(() => validateAlphaModelOrder(bad))
   }

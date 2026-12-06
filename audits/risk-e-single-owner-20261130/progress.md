@@ -1,0 +1,14 @@
+# progress（RISK-E-SINGLE-OWNER，11/30 一晚）
+- ✅ 唯讀調查、補充重播（replay/）、計畫（task_plan.md）
+- ✅ Wei AQ 拍板 Q1–Q4（全選建議）
+- ✅ 實作：Worker riskChain E 合併、riskNameCap、4 個單檔 consumer、驗證器 floor、audit 欄位；controller floor、corr overlap 改讀 KV
+- ✅ Worker 全套（node:test，824 檔）：1 個失敗＝舊語意斷言（dailyMarketRiskPacket P4 壓單檔），已改並通過；tsc 兩份 config 乾淨
+- ✅ prod 唯讀 consumer 新舊對照（findings 最後一節）
+- ✅ controller：l4 子集與 oldmain 相同；r13 archive replay 2 個舊語意測試改 floor 語意（22 passed）
+- ✅ Worker 全套 2787 test 0 fail、tsc 乾淨；controller 全套新增失敗只有 identity 兩個（re-pin）；subagent 驗證抓到的 overlap 舊 context 問題已修
+- ✅ NEW-H1f：Wei 拍板 H1–H4；Worker 第 1 階段 fail-closed、controller allocation-removal schema／packet／子命令、v2 必填 4 knob、normalize_alpha_policy 對齊
+- ✅ NEW-H1f 測試：Worker 全套 2790（1 個計時測試高負載 flaky、單跑通過）、worker-python 3 檔 50/50、tsc 兩份通過；controller 全套比基準只多 2 個 identity（re-pin）
+- ✅ Optuna 上線方式：Wei 選「預先核准範圍＋自動上線」（bounded autonomy）；搜尋設定、GA infra_blocked、CLAUDE.md 文字還沒問
+- ✅ H1f subagent 驗證：prod 快照兩階段值不變；抓到 3 項（worker-python v1 fixture、alpha_framework CRLF、raw snake alias）已修
+- 待：Optuna 工作線另開 PR（先給 parent 檔案範圍、Wei go 計畫）
+- 待：回報 parent／Wei、等 /commit；re-pin 由 M1-c 在整合 branch 做

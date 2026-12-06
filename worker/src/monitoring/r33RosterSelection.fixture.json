@@ -1,6 +1,6 @@
 {
  "schema_version": "r33-roster-selection-evidence-v1",
- "selection_schema_version": "r33-roster-selection-v1",
+ "selection_schema_version": "r33-roster-selection-v2",
  "cohort_id": "c-r33-dec",
  "manifest_checksum": "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm",
  "knowledge_cutoff_date": "2026-12-06",
@@ -14,6 +14,20 @@
   "LightGBM",
   "LightGBM_MKT9"
  ],
+ "stepwise": {
+  "start": [
+   "LightGBM",
+   "LightGBM_MKT9"
+  ],
+  "final": [
+   "LightGBM",
+   "LightGBM_MKT9"
+  ],
+  "steps": [],
+  "stop_reason": "no_qualifying_move",
+  "rounds": 1,
+  "evaluated_sets": 3
+ },
  "block_precheck": {
   "TabM_MKT16": "market_challenger_precheck_block_unavailable:mkt16:capture_missing"
  },
@@ -37,7 +51,7 @@
   }
  },
  "rule": {
-  "rule": "absolute-per-model-gate-v1",
+  "rule": "absolute-per-model-gate-then-bidirectional-stepwise-v2",
   "signal": "pool_daily_spearman_ic",
   "fwer": "studentized_romano_wolf_stepdown",
   "alpha": 0.1,
@@ -51,6 +65,23 @@
    "statistic": "universe_daily_ic_hac90_upper",
    "fail_below": 0.0,
    "min_days": 3
+  },
+  "gate_rule": "absolute-per-model-gate-v1",
+  "stepwise": {
+   "start": "gate_passers",
+   "candidates": "gate_passers",
+   "order": "removals_then_additions",
+   "series": "composite_equal_weight_mean_z_pool_day_series",
+   "qualify": {
+    "d_ic": "paired_daily_pool_ic_hac90_lower",
+    "d_ic_above": 0.0,
+    "d_net": "paired_daily_c2_net_of_cost_hac90_upper",
+    "d_net_at_least": 0.0,
+    "min_common_days": 3
+   },
+   "choose": "max_mean_d_ic_then_model_name_then_mean_d_net",
+   "cycle_guard": "visited_sets",
+   "max_rounds": 30
   },
   "composite": "equal_weight_mean_z",
   "composite_checks": "r33_oof_checks.inversion",
@@ -157,7 +188,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "ExtraTrees",
@@ -244,7 +276,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "TabM",
@@ -330,7 +363,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "GNN",
@@ -416,7 +450,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "TimeXer",
@@ -502,7 +537,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "PatchTST",
@@ -588,7 +624,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "iTransformer",
@@ -674,7 +711,95 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
+  },
+  {
+   "model_name": "ALSTM",
+   "family": "ALSTM",
+   "is_challenger": false,
+   "market_block": null,
+   "passed_all_gates": false,
+   "in_roster": false,
+   "first_failed_gate": "no_oof",
+   "failed_gates": [
+    "no_oof"
+   ],
+   "block_precheck": {
+    "passed": true,
+    "reason": null
+   },
+   "leakage": {
+    "passed": null,
+    "folds": [
+     {
+      "fold_id": "w0",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w1",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w2",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     },
+     {
+      "fold_id": "w3",
+      "test_start": null,
+      "train_label_known_max": null,
+      "status": null,
+      "source_reason": null,
+      "passed": false,
+      "reason": "fold_missing"
+     }
+    ],
+    "reason": "not_evaluated_no_oof"
+   },
+   "signal": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "mean_ic": null,
+    "rw_p_adj": null,
+    "rw_p_adj_threshold": 0.1,
+    "hac90_lower": null,
+    "hac90_upper": null,
+    "hac90_lower_threshold": 0.0,
+    "hac_t": null,
+    "signal_days": 0,
+    "own_signal_days": 0,
+    "in_rw_family": false,
+    "rw_family_size": 3
+   },
+   "tail_guard": {
+    "passed": null,
+    "reason": "not_evaluated_no_oof",
+    "hac90_upper": null,
+    "threshold": 0.0,
+    "days": 0,
+    "min_days": 3,
+    "folds": [
+     "w1",
+     "w2",
+     "w3"
+    ]
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "LightGBM_MKT0",
@@ -760,7 +885,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "LightGBM_MKT9",
@@ -844,7 +970,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "LightGBM_MKT16",
@@ -930,7 +1057,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "ExtraTrees_MKT0",
@@ -1016,7 +1144,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "ExtraTrees_MKT9",
@@ -1102,7 +1231,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "ExtraTrees_MKT16",
@@ -1188,7 +1318,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "TabM_MKT0",
@@ -1274,7 +1405,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "TabM_MKT9",
@@ -1360,7 +1492,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   },
   {
    "model_name": "TabM_MKT16",
@@ -1409,7 +1542,8 @@
      "w2",
      "w3"
     ]
-   }
+   },
+   "stepwise_removed": false
   }
  ],
  "composite": {

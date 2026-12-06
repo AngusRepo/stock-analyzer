@@ -48,7 +48,7 @@ void (async () => {
     assert.ok(ctx.targetExposureCap! <= ready.targetExposureCap!, name)
     assert.ok(ctx.reasons.includes('risk_config_degraded_derisk_level=orange'), name)
     const plan = buildPortfolioDeRiskPlan({ totalPortfolio: 1_000_000, targetExposure: ctx.targetExposureCap!,
-      holdings: [{ symbol: '2330', shares: 1000, price: 900, weakness: 1 }] })
+      holdings: [{ symbol: '2330', shares: 1000, price: 900, weakness: 1 }], minTradeValue: 30_000 })
     assert.equal(plan.required, true, name)
     assert.ok(plan.projectedPositionsValue <= 1_000_000 * P.orangeTargetExposure + 1e-6, name)
   }

@@ -276,6 +276,9 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             signal_date=signal_date,envelope=envelope,forced_arm=forced_arm)
     else:
         constraints, opb = choose_opb(policy,reward_ledger,policy_identity,signal_date)
+        # v1 is reachable from frozen v1 contexts only; it keeps the knob defaults it was solved with.
+        from services.l4_allocation_contract import V1_ALLOCATOR_DEFAULTS
+        constraints={**V1_ALLOCATOR_DEFAULTS,**constraints}
         hard=account.get('risk_limits') or {}
         if hard:
             constraints['exposure_cap']=min(constraints['exposure_cap'],finite(hard['exposure_cap'],'risk_exposure'))

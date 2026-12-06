@@ -60,6 +60,7 @@ import {
 import { readScoreV2Snapshot, serializeScoreV2Snapshot, type ScoreV2StorageRow } from '../lib/scoreV2Taxonomy'
 import type { Bindings, Variables } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { paperDomainDatabase } from '../lib/paperDomainDatabase'
 import { executeContinuousPaperBatch, isPaperContinuousSession } from '../lib/paperContinuousExecution'
 import { getRiskConfig } from '../lib/riskConfig'
@@ -379,6 +380,7 @@ async function enrichPendingBuyContext(
   marketDb: D1Database,
   pendingBuys: any[],
   sourceRecoDate: string,
+  env: Parameters<typeof hydratePredictionRows>[0],
 ): Promise<any[]> {
   if (pendingBuys.length === 0) return pendingBuys
   const symbols = [...new Set(pendingBuys.map((item) => String(item.symbol ?? '').trim()).filter(Boolean))]
@@ -435,6 +437,8 @@ async function enrichPendingBuyContext(
                LIMIT 1) AS forecast_data
         FROM keys
     `).bind(...ensembleKeys.flatMap((key) => [key.date, key.stockId])).all<any>().catch(() => ({ results: [] as any[] }))
+    // M2: compact rows are hydrated before the card reads them (main moved this read to learning-db).
+    await hydratePredictionRows(env, ensembleRows ?? [], 'forecast_data')
     const forecastByKey = new Map<string, unknown>()
     for (const row of ensembleRows ?? []) forecastByKey.set(`${Number(row.stock_id)}|${row.prediction_date}`, row.forecast_data)
     for (const row of results ?? []) {
@@ -1162,6 +1166,7 @@ paper.get('/pending-buys', async (c) => {
     databaseForDataDomain(c.env, 'market'),
     snapshot.pendingBuys,
     sourceRecoDate,
+    c.env,
   )
   const runHistory = await loadPendingBuyRunHistory(c.env, twToday, { limit: 5 })
   const executionPreviews = await loadPendingBuyExecutionPreviews(

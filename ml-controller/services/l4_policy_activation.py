@@ -24,10 +24,16 @@ CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA)
+ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
+# alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
+# (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
+V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
+    'risk_aversion': ('riskAversion', 'risk_aversion'), 'turnover_penalty': ('turnoverPenalty', 'turnover_penalty'),
+    'l2_penalty': ('l2Penalty', 'l2_penalty')}
 # The allocator's history window stays with the v2 activation (it must match the capture).
 FIXED_CONSTRAINTS = frozenset({'return_history_lookback_sessions'})
 # Worker legacy constants the circuit layers use until circuit.positionScales
@@ -180,6 +186,40 @@ def next_opb_policy(l4, opb):
     validate_arms(policy)          # v3: validate_v3_config, then every arm
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
     return policy
+
+
+def next_allocation_config(trading_config):
+    """trading:config without the allocation copies of v2-owned knobs; the v2 policy keeps every owner value."""
+    from services.l4_opb_selection import is_v2, validate_constraints
+    l4 = trading_config.get('l4Distribution')
+    if not is_v2(l4) or l4.get('scope') != 'paper':
+        raise _fail('allocation_removal_source_not_v2')
+    constraints = validate_constraints(l4['constraints'])
+    if set(V2_OWNED_ALLOCATION_ALIASES) - set(constraints):
+        raise _fail('allocation_removal_owner_missing')
+    allocation = (trading_config.get('alphaFramework') or {}).get('allocation')
+    if not isinstance(allocation, dict):
+        raise _fail('allocation_removal_source')
+    removed = sorted(alias for aliases in V2_OWNED_ALLOCATION_ALIASES.values() for alias in aliases if alias in allocation)
+    if not removed:
+        raise _fail('allocation_removal_nothing_to_remove')
+    config = deepcopy(trading_config)
+    for alias in removed:
+        del config['alphaFramework']['allocation'][alias]
+    return config, removed
+
+
+def allocation_removal_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    config, removed = next_allocation_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {'schema_version': ALLOCATION_REMOVAL_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'removed_allocation_keys': removed,
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': l4['opb']['approved_policy_identity'],
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
 
 
 def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, source_reference):
@@ -347,6 +387,11 @@ def expected_configuration(state, activation):
     elif activation.get('schema_version') == OPB_CHANGE_SCHEMA:
         l4 = next_opb_policy(trading.get('l4Distribution'), activation.get('opb'))
         config, next_risk = {**deepcopy(trading), 'l4Distribution': l4}, deepcopy(risk)
+    elif activation.get('schema_version') == ALLOCATION_REMOVAL_SCHEMA:
+        config, removed = next_allocation_config(trading)
+        if activation.get('removed_allocation_keys') != removed:
+            raise _fail('allocation_removal')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == RISK_SCHEMA:
         l4 = trading.get('l4Distribution')
         if not isinstance(l4, dict) or l4.get('scope') != 'paper':

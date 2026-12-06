@@ -5,6 +5,32 @@ from pathlib import Path
 
 from services.paired_nav_journal import digest, _timestamp
 
+# Worker variables a source release may retire: name -> the exact value the prior grant pins.
+# FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS moved to KV trading:config position.executionQuoteMaxAgeMs
+# (PAPER-EXEC-FILL-GAP E3); the Worker no longer reads it.
+RETIRED_EXECUTION_VARIABLES = {'FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS': '10000'}
+
+
+def retired_variables(before, after):
+    """The retirements `after` makes against `before`: each listed variable pinned at its exact value
+    before and absent after."""
+    prior = before['native_execution_policy']['variables']
+    current = after['native_execution_policy']['variables']
+    return {name: value for name, value in RETIRED_EXECUTION_VARIABLES.items()
+            if prior.get(name) == value and name not in current}
+
+
+def restore_retired_variables(after, retired):
+    """`after` with the declared retirements put back, for the exact before/after comparison."""
+    current = after['native_execution_policy']['variables']
+    for name, value in retired.items():
+        current[name] = value
+    return after
+
+
+def _release_manifest():
+    return json.loads(Path(__file__).with_name('strategy_nav_source_release.json').read_text(encoding='utf-8'))
+
 
 def validate_source_release(approval, admission, *, now):
     from services.active8_paper_admission import runtime_configuration_identity
@@ -12,7 +38,7 @@ def validate_source_release(approval, admission, *, now):
     from services.paired_nav_recommendation_path import recommendation_source_identity
     from services.native_paper_sandbox import native_execution_identity
 
-    manifest = json.loads(Path(__file__).with_name('strategy_nav_source_release.json').read_text(encoding='utf-8'))
+    manifest = _release_manifest()
     fail = lambda: RuntimeError('strategy_nav_runtime_source_release_invalid')
     if (manifest.get('schema_version') != 'strategy-nav-source-release-v1'
             or manifest.get('scope') != 'paper' or manifest.get('source_equivalence') is not False
@@ -44,6 +70,12 @@ def validate_source_release(approval, admission, *, now):
             or after['native_execution_policy'].get('execution_owner_version') != owner):
         raise fail()
     after['native_execution_policy']['execution_owner_version'] = before['native_execution_policy']['execution_owner_version']
+    retired = manifest.get('retired_execution_variables')
+    if retired is not None:
+        # Only the reviewed retirements, each exactly made by this grant; any other variable change still fails.
+        if not isinstance(retired, dict) or not retired or retired != retired_variables(before, after):
+            raise fail()
+        restore_retired_variables(after, retired)
     change = approval.get('approved_l4_execution_policy_change')
     if change is not None:
         from services.l4_policy_activation import SCHEMAS, manifest_chain, named_chain, validate_activation_chain

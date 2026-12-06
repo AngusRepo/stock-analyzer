@@ -187,6 +187,13 @@ class DomainD1Client:
         if params:
             body["params"] = params
         from services.verified_read_observation import observed_read, observation_active
+        if self.domain == D1DataDomain.LEARNING:
+            # M2: compact predictions rows come back byte-identical to the original write.
+            from services.predictions_run_contract import hydrate_rows
+            return hydrate_rows(self._query_raw(body, sql, timeout, observed_read, observation_active))
+        return self._query_raw(body, sql, timeout, observed_read, observation_active)
+
+    def _query_raw(self, body, sql, timeout, observed_read, observation_active) -> list[dict]:
         if not observation_active():
             data = d1_client._post(body, timeout=timeout, database_id=self.database_id)
             results = data.get("result") or []

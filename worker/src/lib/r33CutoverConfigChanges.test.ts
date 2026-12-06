@@ -12,7 +12,8 @@ const changes = JSON.parse(readFileSync(new URL('../../../tools/r33_cutover_conf
 const LOSS_GUARD = changes.set['trading:config.circuit.lossGuard']
 const RETIRED = ['liquidityLowVolume', 'extremeVolSkipConfidenceMin']
 // The live trading:config stores both retired knobs at their old defaults (prod KV read 12/02).
-const liveRaw = () => ({ alphaFramework: { riskOverlay: { liquidityLowVolume: 50_000, extremeVolSkipConfidenceMin: 0.7 } } })
+// NEW-H1f: trading:config owns maxPositions with no code default; live KV carries it (5).
+const liveRaw = () => ({ position: { maxPositions: 5 }, alphaFramework: { riskOverlay: { liquidityLowVolume: 50_000, extremeVolSkipConfidenceMin: 0.7 } } })
 
 test('the changes file names exactly the two retired knobs and the P5 window', () => {
   assert.deepEqual(changes.remove, RETIRED.map(k => 'trading:config.alphaFramework.riskOverlay.' + k))
@@ -46,11 +47,11 @@ test('the P5 window accepts the confirmed values and rejects each bound the cont
     { scale: 0 }, { scale: 1.01 }, { minimumLossValue: -1 }, { channel: 'losses' },
   ]
   for (const edit of bad) {
-    const cfg = withSwingExit(buildChampionTradingConfig({ circuit: { lossGuard: { ...LOSS_GUARD, ...edit } } }))
+    const cfg = withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 }, circuit: { lossGuard: { ...LOSS_GUARD, ...edit } } }))
     assert.ok(validateTradingConfig(cfg).some(e => e.includes('lossGuard')), JSON.stringify(edit))
   }
   for (const edit of [{ lookbackSessions: 60, releaseAfterSessions: 60 }, { scale: 1 }, { maximumClosedTrades: 100 }]) {
-    const cfg = withSwingExit(buildChampionTradingConfig({ circuit: { lossGuard: { ...LOSS_GUARD, ...edit } } }))
+    const cfg = withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 }, circuit: { lossGuard: { ...LOSS_GUARD, ...edit } } }))
     assert.deepEqual(validateTradingConfig(cfg), [], JSON.stringify(edit))
   }
 })

@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { readDailyRecommendationPredictions, readStockLatestPredictions } from '../lib/retentionPredictionsReader'
 import { mergeArchivedMarketHistory } from '../lib/retentionMarketReader'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { loadPrimaryFinLabIndustries } from '../lib/finlabTaxonomy'
 
 // ── 安全的 ID 解析（parseInt NaN 防護）─────────────────────────────────────
@@ -421,7 +422,7 @@ stocks.get('/:id/news', async (c) => {
 stocks.get('/:id/predictions', async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
-  return c.json(await readStockLatestPredictions(c.env, id, 10))
+  return c.json(await hydratePredictionRows(c.env, await readStockLatestPredictions(c.env, id, 10), 'forecast_data'))
 })
 
 // ─── GET /api/stocks/:id/factors ─────────────────────────────────────────────
@@ -634,6 +635,11 @@ stocks.get('/:id/ai-summary', async (c) => {
       return { ensembleRows: { results: [] as any[] }, perModelRows: { results: [] as any[] } }
     })
     const ensembleRow = ensembleRows.results[0] ?? null
+    // A compact row whose run contract cannot be read is unavailable, not an empty alpha context.
+    if (ensembleRow) await hydratePredictionRows(c.env, [ensembleRow], 'forecast_data', { onError: (message) => {
+      predictionsStatus = 'unavailable'
+      predictionsError = message
+    } })
     const perModelRows = perModel.results
     const forecastData = parsePredictionForecastData(ensembleRow?.forecast_data) ?? {}
     const mlVoteSummary = resolveMlVoteSummary(recRow.ml_vote_summary, buildMlVoteSummary(forecastData, perModelRows))

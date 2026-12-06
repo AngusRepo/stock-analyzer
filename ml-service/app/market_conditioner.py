@@ -1,6 +1,6 @@
 """W4(a) market-conditioner challengers: an OOF-only ablation of market-level columns.
 
-{LightGBM, ExtraTrees, TabM} x arms declared in data/feature_registry/market_conditioner_contract_v1.json
+The allow-listed {LightGBM, ExtraTrees, TabM} x arm slots (LIFECYCLE_SLOTS, Wei 2026-12-06) of the arms declared in data/feature_registry/market_conditioner_contract_v1.json
 (mkt9 = FEATURES131 + the sealed-capture market columns, mkt0 = FEATURES131 without its two market
 columns, mkt16 = mkt9 + seven columns derived from the capture's breadth, close and foreign files, mkt18 = mkt16 + the two HY credit proxy columns). They ride app.oof_challengers: aliased fold OOF in GCS, no manifest model_set entry, no
 full-fit, no bundle. FEATURES131, the PIT contract, prep and the release roster are unchanged; the
@@ -28,9 +28,6 @@ BLOCK_FUNCTION = "build_market_conditioner_block"
 # Budget of a challenger run without a gate; the orchestrator always passes one (TAIL_CAP_S bounds it).
 CHALLENGER_BUDGET_S = 10800
 ARMS = ("mkt9", "mkt0", "mkt16", "mkt18")
-# Fold OOF evidence only (X-DEC-HY): not in alpha_model_roster, never full-fit or served; the controller skips
-# these slots in roster selection (r33_roster_selection.R33_OOF_ONLY_CHALLENGER_ARMS).
-OOF_ONLY_ARMS = ("mkt18",)
 FAMILIES = (("lgbm", "LightGBM", TREE_FUNCTION), ("et", "ExtraTrees", TREE_FUNCTION), ("tabm", "TabM", TABM_FUNCTION))
 
 
@@ -39,12 +36,22 @@ def oof_alias(model: str, arm: str) -> str:
     return f"{model}_{arm.upper()}"
 
 
-LIFECYCLE_SLOTS = {
-    f"{short}_{arm}": {"modal_function": function,
-                       "payload_config": {"market_conditioner_arm": arm, "challenger_model": model,
-                                          "oof_model_alias": oof_alias(model, arm)}}
-    for arm in ARMS for short, model, function in FAMILIES
-}
+def _lifecycle_slots() -> dict[str, dict]:
+    """Wei 2026-12-06: only the allow-listed slots (alpha_model_roster.R33_CHALLENGER_SLOTS) train, never
+    FAMILIES x ARMS; a retired slot (R33_RETIRED_CHALLENGER_SLOTS) is not scheduled. Arm-major order."""
+    from .alpha_model_roster import R33_CHALLENGER_SLOTS, R33_MARKET_CHALLENGER_MODELS
+    slots = {}
+    for arm in ARMS:
+        for short, model, function in FAMILIES:
+            slot, alias = f"{short}_{arm}", oof_alias(model, arm)
+            if R33_CHALLENGER_SLOTS.get(slot) == alias and alias in R33_MARKET_CHALLENGER_MODELS:
+                slots[slot] = {"modal_function": function,
+                               "payload_config": {"market_conditioner_arm": arm, "challenger_model": model,
+                                                  "oof_model_alias": alias}}
+    return slots
+
+
+LIFECYCLE_SLOTS = _lifecycle_slots()
 
 
 def _contract_paths() -> list[Path]:
@@ -530,7 +537,8 @@ GPU_CHALLENGER_FUNCTIONS = {TABM_FUNCTION}
 # folds in ~26 min (11/24 measurement, real mkt16/mkt9/mkt0 blocks: 99 s cold, ~72 s warm, 1537 s), so they finish
 # before the tail unless the first L4 takes over ~17 min to arrive (11/9: ~12.5 min; 11/24: 4.6 min). What is
 # left runs in the tail, up to 7 at a time.
-# mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms.
+# mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms. Since Wei 12/06 the only GPU
+# challenger slot is tabm_mkt9 (LIFECYCLE_SLOTS); the order only ranks tickets.
 GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0", "mkt18")
 
 

@@ -9,7 +9,8 @@ import math
 from typing import Any, Iterable
 
 from .alpha_model_roster import (
-    R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS, TIMEXER_MODELS, is_r33_roster, model_order, r33_slot_order,
+    LEGACY_MODELS, R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS, R33_VARIANT_CHALLENGER_BASE, TIMEXER_MODELS, is_r33_roster,
+    model_order, r33_slot_order,
     validate_order, validate_r33_roster,
 )
 from .active8_release_model_profiles import (
@@ -41,7 +42,7 @@ RELEASE_TRAIN_GROUPS = ("tree", "dlinear", "patchtst")
 # S of challengers only: an empty train_model_groups falls back to the default groups.
 MARKET_CHALLENGER_GROUP = "market_challenger"
 TREE_MODEL_NAMES = ("LightGBM", "XGBoost", "ExtraTrees")
-RELEASE_ARTIFACT_LIFECYCLE_TARGETS = ("GNN", "TabM", "iTransformer")
+RELEASE_ARTIFACT_LIFECYCLE_TARGETS = ("GNN", "TabM", "iTransformer", "ALSTM")
 RELEASE_CONTRACT_SCHEMA_VERSION = "active8-release-training-contract-v2"
 MODEL_CONFIG_ATTESTATION_SCHEMA_VERSION = "model-training-config-attestation-v2"
 TARGET_SEMANTIC = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
@@ -67,6 +68,7 @@ _MODEL_SPECS: dict[str, dict[str, str]] = {
     "DLinear": {"family": "sequence", "feature_schema": "close_univariate_decomposition_v1", "trainer": "dlinear_sequence"},
     "PatchTST": {"family": "learned_sequence", "feature_schema": "close_channel_independent_v1", "trainer": "neuralforecast_patchtst"},
     "iTransformer": {"family": "learned_sequence", "feature_schema": "close_cross_stock_panel_v1", "trainer": "neuralforecast_itransformer"},
+    "ALSTM": {"family": "learned_sequence", "feature_schema": "alpha360_ohlcv_vwap_window_v1", "trainer": "alstm_alpha360_artifact"},
 }
 
 
@@ -74,6 +76,9 @@ def _model_spec(name: str, schema: str) -> dict[str, str]:
     if name in R33_CHALLENGER_BASE:
         family, arm = R33_CHALLENGER_BASE[name]
         spec = _model_spec(family, schema)
+        if name in R33_VARIANT_CHALLENGER_BASE:  # a data variant: the base family's columns, fewer rows
+            return {**spec, "feature_schema": f"variant_{arm}_over_{spec['feature_schema']}",
+                    "challenger_base": family, "data_variant": arm}
         return {**spec, "feature_schema": f"market_conditioner_{arm}_over_{spec['feature_schema']}",
                 "challenger_base": family, "market_conditioner_arm": arm}
     spec = dict(_MODEL_SPECS[name])
@@ -128,7 +133,8 @@ def release_roster(profiles: dict[str, Any], models: Iterable[str] | None = None
         raise ValueError("release_training_roster_invalid") from exc
     families = {name for name in order if name not in R33_CHALLENGER_BASE}
     aliases = set(order) - families
-    if (len(candidates) == len(TIMEXER_MODELS) or not families <= set(candidates)
+    # An eight-model profile trains whole; the R33 candidate set (eight families since ALSTM) may be subset.
+    if (candidates in (LEGACY_MODELS, TIMEXER_MODELS) or not families <= set(candidates)
             or not aliases <= set(challengers) or (not aliases and families == set(candidates))):
         raise ValueError("release_training_roster_not_a_candidate_subset")
     return order
@@ -143,7 +149,7 @@ def release_execution_scope(order) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Train groups and artifact-lifecycle targets for one complete roster.
 
     The roster's tree models train as one group; the replacement slot picks timexer or dlinear;
-    PatchTST has its own group; TabM/GNN/iTransformer go through the artifact lifecycle. A roster
+    PatchTST has its own group; TabM/GNN/iTransformer/ALSTM go through the artifact lifecycle. A roster
     without a family (the 2026-11-07 four-model R33, or an S without trees) simply has no group or target for it, so full_fit never
     dispatches a trainer the profile cannot configure."""
     names = set(order)

@@ -18,9 +18,22 @@ export type SecondBreakoutEvidence = Omit<AtrOnceEvidence, 'policy'|'status'> & 
   authorization?: SwingEntryDecision;
 }
 export function secondBreakoutEnabled(date: string) { return date >= SECOND_BREAKOUT_EFFECTIVE_DATE }
-export function recoveryDeadline(date: string, signalMs: number) {
-  // Preserve the existing final submission cutoff (last 13:20 signal's first minute).
-  return Math.min(signalMs + 30*MIN, Date.parse(date+'T13:21:00+08:00'))
+/**
+ * A passed signal's submission deadline. PAPER-EXEC-FILL-GAP E1: it stays authorized until the L4 entry deadline
+ * (trading:config.position.l4EntryContinuationDeadline via l4EntryDeadlineMs), never shorter than the 30-minute
+ * recovery and never past the final submission cutoff (last 13:20 signal's first minute). Price checks are unchanged.
+ */
+export function recoveryDeadline(date: string, signalMs: number, entryDeadlineMs: number | null) {
+  const cutoff=Date.parse(date+'T13:21:00+08:00'), recovery=Math.min(signalMs + 30*MIN, cutoff)
+  return entryDeadlineMs!=null && Number.isFinite(entryDeadlineMs) ? Math.max(recovery,Math.min(entryDeadlineMs,cutoff)) : recovery
+}
+/**
+ * Whether a latched deadline is one recoveryDeadline can produce for this signal under any entry deadline: from the
+ * 30-minute recovery to the final cutoff. A latched authorization keeps its deadline when the KV deadline changes later.
+ */
+export function recoveryDeadlineInBounds(date: string, signalMs: number, submitUntilMs: number) {
+  return Number.isFinite(submitUntilMs) && submitUntilMs>=recoveryDeadline(date,signalMs,null)
+    && submitUntilMs<=Date.parse(date+'T13:21:00+08:00')
 }
 
 /** Replay only completed bars. All structural qualification stays in the original OR15 evaluator. */
@@ -79,12 +92,12 @@ export function assessSecondBreakout(input: SwingEntryInput, priorLastTR?: numbe
  */
 export function authorizeSecondBreakout(input:SwingEntryInput,evidence:SecondBreakoutEvidence):SecondBreakoutEvidence {
   if(evidence.status!=='passed' || !evidence.triggerMs || evidence.authorization || input.nowMs<evidence.triggerMs
-    || input.nowMs>=recoveryDeadline(input.tradeDate,evidence.triggerMs))
+    || input.nowMs>=recoveryDeadline(input.tradeDate,evidence.triggerMs,input.entryDeadlineMs))
     return evidence
   const signal=assessSwingEntry({...input,nowMs:evidence.triggerMs,quote:{price:input.previousClose,observedAtMs:evidence.triggerMs}})
   if(['plan','position','bars','or_touch','vwap','relative_strength','opening_limit'].some(k=>signal.conditions?.[k]!==true)) return evidence
   const authorization:SwingEntryDecision={...signal,action:'pass',reason:'swing_saved_signal',
-    signalKey:`${input.tradeDate}:${evidence.triggerMs}`,submitUntilMs:recoveryDeadline(input.tradeDate,evidence.triggerMs),
+    signalKey:`${input.tradeDate}:${evidence.triggerMs}`,submitUntilMs:recoveryDeadline(input.tradeDate,evidence.triggerMs,input.entryDeadlineMs),
     recoveryPolicy:SECOND_BREAKOUT_POLICY,
     conditions:{...signal.conditions,quote:null,buy_limit:null,chase:null},quotePrice:undefined,quoteObservedAtMs:undefined}
   delete authorization.quotePrice
@@ -95,13 +108,13 @@ export function authorizeSecondBreakout(input:SwingEntryInput,evidence:SecondBre
 /** No new ATR/structural signal during recovery. Refresh price/plan checks; all allocator/order guards still run. */
 // L4-FILL-WINDOW-EXTEND: continuationUntilMs (an L4 entry continuation after its first fill) extends only the
 // window; the saved authorization, its submitUntilMs and every price check are unchanged.
-export function recoverSecondBreakout(evidence:SecondBreakoutEvidence,input:{nowMs:number;price:number;observedAtMs:number;planReady:boolean;candidateAllowed:boolean;continuationUntilMs?:number|null}):SwingEntryDecision|null {
+export function recoverSecondBreakout(evidence:SecondBreakoutEvidence,input:{nowMs:number;price:number;observedAtMs:number;planReady:boolean;candidateAllowed:boolean;continuationUntilMs?:number|null;quoteMaxAgeMs:number}):SwingEntryDecision|null {
   const saved=evidence.authorization
   if(!saved || evidence.status!=='passed') return null
   const conditions={...saved.conditions,plan:input.planReady&&input.candidateAllowed,position:null,
     window:input.nowMs>=saved.signalMs! && input.nowMs<Math.max(saved.submitUntilMs!,input.continuationUntilMs ?? 0),
     quote:Number.isFinite(input.price)&&input.price>0&&Number.isFinite(input.observedAtMs)&&input.observedAtMs>=saved.signalMs!
-      &&input.observedAtMs<=input.nowMs&&input.nowMs-input.observedAtMs<=90_000,
+      &&input.observedAtMs<=input.nowMs&&input.nowMs-input.observedAtMs<=input.quoteMaxAgeMs,
     buy_limit:input.price<saved.limitUp!,chase:input.price<=saved.maxBuyPrice!,atr_once:true}
   const reason=!conditions.plan?'swing_plan_not_authorized':!conditions.window?'swing_recovery_expired':
     !conditions.quote?'swing_fresh_execution_quote_missing':!conditions.buy_limit?'swing_buy_at_limit':!conditions.chase?'swing_chase_limit':'swing_saved_signal_recovery'

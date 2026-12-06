@@ -406,7 +406,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 
@@ -558,3 +558,106 @@ def test_opb_file_goes_with_prepare_opb_only(tmp_path, monkeypatch, command, wit
     args = ['--opb-file', str(opb_file(tmp_path))] if with_file else []
     with pytest.raises(SystemExit, match='--opb-file goes with prepare-opb'):
         activate(monkeypatch, tmp_path, command, '--out', str(tmp_path / 'opb'), *args)
+
+
+# PAPER-EXEC-FILL-GAP (c): the odd-lot quote age moved to KV; the Worker variable is retired.
+ODD = 'FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS'
+
+
+def pin_retired_variable(release, live_value):
+    """Every live grant pins ODD=10000; the Worker reports `live_value` (None: already deployed without it)."""
+    for grant in release.grants:
+        grant['configuration']['native_execution_policy']['variables'][ODD] = '10000'
+        seal(grant)
+    if live_value is not None:
+        release.current['native_execution_policy']['variables'][ODD] = live_value
+    return release
+
+
+def validate(release, monkeypatch, grant, manifest):
+    from services import paired_nav_collection, paired_nav_recommendation_path, strategy_nav_runtime_approval
+    monkeypatch.setattr(strategy_nav_runtime_approval, '_release_manifest', lambda: deepcopy(manifest))
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity',
+                        lambda: deepcopy(NEW_SOURCES['allocator_source_identity']))
+    monkeypatch.setattr(paired_nav_recommendation_path, 'recommendation_source_identity',
+                        lambda: deepcopy(NEW_SOURCES['l3_inference_source_identity']))
+    return strategy_nav_runtime_approval.validate_source_release(grant, ADMISSION, now=FIXED_NOW)
+
+
+def resealed(grant, manifest):
+    grant['approved_strategy_nav_source_change'] = {'release_manifest_checksum': digest(manifest)}
+    return seal(grant)
+
+
+@pytest.mark.parametrize('live_value', ['10000', None])   # Worker not yet deployed / already deployed
+def test_new_grant_retires_the_odd_lot_quote_age_variable(tmp_path, monkeypatch, live_value):
+    release = pin_retired_variable(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), live_value)
+    receipt = release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    assert receipt['prior_key'] == S_KEY
+    # The grant pins the post-deploy Worker: the variable is gone, nothing else moved.
+    assert ODD not in grant['configuration']['native_execution_policy']['variables']
+    assert grant['configuration']['native_execution_policy']['variables'] == {'LIVE_EXECUTION_CLIENT_ENABLED': '0'}
+    assert grant['prior_runtime_approval']['configuration']['native_execution_policy']['variables'][ODD] == '10000'
+    assert manifest['retired_execution_variables'] == {ODD: '10000'}
+    assert validate(release, monkeypatch, grant, manifest) == grant
+
+
+def test_new_grant_without_a_pinned_variable_declares_no_retirement(tmp_path, monkeypatch):
+    release = Release(tmp_path, monkeypatch, policy_keys=False).at('S')
+    release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    assert 'retired_execution_variables' not in manifest
+    assert validate(release, monkeypatch, grant, manifest) == grant
+
+
+def test_new_grant_rejects_a_changed_value_of_the_retired_variable(tmp_path, monkeypatch):
+    release = pin_retired_variable(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), '20000')
+    with pytest.raises(RuntimeError, match='^live_step_unmatched$'):
+        release.run()
+    assert not release.out.exists()
+
+
+@pytest.mark.parametrize('case', ['still_pinned', 'other_variable', 'other_value', 'empty', 'undeclared'])
+def test_source_release_accepts_only_the_exact_declared_retirement(tmp_path, monkeypatch, case):
+    release = pin_retired_variable(Release(tmp_path, monkeypatch, policy_keys=False).at('S'), '10000')
+    release.run()
+    grant, _, manifest = release.output('source-grant.json'), *release.manifests()
+    variables = grant['configuration']['native_execution_policy']['variables']
+    if case == 'still_pinned':        # declared, but the grant still carries the variable
+        variables[ODD] = '10000'
+    elif case == 'other_variable':    # a declaration outside the reviewed list
+        manifest['retired_execution_variables'] = {ODD: '10000', 'LIVE_EXECUTION_CLIENT_ENABLED': '0'}
+        del variables['LIVE_EXECUTION_CLIENT_ENABLED']
+    elif case == 'other_value':
+        manifest['retired_execution_variables'] = {ODD: '20000'}
+    elif case == 'empty':
+        manifest['retired_execution_variables'] = {}
+    elif case == 'undeclared':        # the variable is dropped with no declaration
+        del manifest['retired_execution_variables']
+    resealed(grant, manifest)
+    error = ('strategy_nav_runtime_economic_configuration_changed' if case == 'undeclared'
+             else 'strategy_nav_runtime_source_release_invalid')
+    with pytest.raises(RuntimeError, match='^' + error + '$'):
+        validate(release, monkeypatch, grant, manifest)
+
+
+@pytest.mark.parametrize('case', ['unlisted_variable', 'empty_list'])
+def test_new_grant_blocks_a_dropped_variable_without_a_reviewed_retirement(tmp_path, monkeypatch, case):
+    """The retirement is not a general exemption: a Worker variable dropped without an entry in
+    RETIRED_EXECUTION_VARIABLES fails the re-pin; only the listed exact value passes (test above)."""
+    from services import strategy_nav_runtime_approval
+    release = Release(tmp_path, monkeypatch, policy_keys=False).at('S')
+    if case == 'unlisted_variable':
+        name = 'FINLAB_L5_MAX_SPREAD_PCT'
+        for grant in release.grants:
+            grant['configuration']['native_execution_policy']['variables'][name] = '0.5'
+            seal(grant)
+    else:
+        pin_retired_variable(release, None)
+        monkeypatch.setattr(strategy_nav_runtime_approval, 'RETIRED_EXECUTION_VARIABLES', {})
+    before = [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS]
+    with pytest.raises(RuntimeError, match='^live_step_unmatched$'):
+        release.run()
+    assert not release.out.exists() and NEW_KEY not in release.reads
+    assert [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS] == before

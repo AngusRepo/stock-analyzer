@@ -25,7 +25,7 @@ from services.active8_release_training_contract import (
 from services.formal_feature_contract import R33_PROFILE
 
 CORE4 = ("LightGBM", "ExtraTrees", "TabM", "GNN")
-CANDIDATES = ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer")
+CANDIDATES = ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer", "ALSTM")
 FIVE = (*CORE4, "TimeXer")
 THREE = ("LightGBM", "TabM", "GNN")
 NO_TREE = ("TabM", "GNN")
@@ -38,7 +38,7 @@ CONSTANTS = [CORE4, CANDIDATES, ("LightGBM",)]
 def _pool(order, *, stamp=True):
     pool = {"models": {name: {"status": "active", "version": "v1"} for name in order},
             "l2_feature_sidecars": {"TimesFM": {"status": "active", "version": "v1"}}}
-    if stamp and len(order) != 8:
+    if stamp and tuple(order) not in (roster_owner.LEGACY_MODELS, roster_owner.TIMEXER_MODELS):
         pool["model_order"] = list(order)
     return pool
 
@@ -50,8 +50,9 @@ def _check_pool_roster(pool_roster, monkeypatch):
             assert pool_roster(_pool(order)) == order, (order, constant)
         for order in (roster_owner.LEGACY_MODELS, roster_owner.TIMEXER_MODELS):
             assert pool_roster(_pool(order)) == order
-        for order in SERVED:  # no published order: an R33 set cannot vouch for itself
-            assert len(pool_roster(_pool(order, stamp=False))) == 8
+        for order in SERVED:  # no published order: an R33 set cannot vouch for itself, so the
+            # roster expands past the pool's own models and the caller reports the missing entries
+            assert set(pool_roster(_pool(order, stamp=False))) > set(order), order
 
 
 def test_pool_roster_is_the_published_order_for_any_roster_size(monkeypatch):

@@ -119,7 +119,6 @@ jobs:
         with:
           secrets: |-
             cf_token:gen-lang-client-0602998820/stockvision-cd-cf-deploy-token
-            board_pat:gen-lang-client-0602998820/stockvision-cd-board-pat
       - name: Install
         if: steps.tip.outputs.current == 'true'
         run: |
@@ -226,10 +225,19 @@ jobs:
       # now deployed to Live. Reads live provenance itself (Verify Pages passes without checking when main
       # moved). Before Verify monitoring Worker, which stays last. Never fails the deploy: a board error is
       # only a warning, and a skipped run leaves cards in Ready for the next deploy to sweep.
-      - name: Move board cards to Live
+      # Its own secret fetch, so a disabled or missing board token skips this step instead of failing the deploy.
+      - name: Fetch board token
+        id: board
         if: steps.tip.outputs.current == 'true'
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            board_pat:gen-lang-client-0602998820/stockvision-cd-board-pat
+      - name: Move board cards to Live
+        if: steps.board.outcome == 'success'
         env:
-          GH_TOKEN: ${{ steps.secrets.outputs.board_pat }}
+          GH_TOKEN: ${{ steps.board.outputs.board_pat }}
           CLOUDFLARE_API_TOKEN: ${{ steps.secrets.outputs.cf_token }}
           DECISION: ${{ steps.monitoring.outcome }}
           DEPLOYED: ${{ steps.monitoring.outputs.deploy }}

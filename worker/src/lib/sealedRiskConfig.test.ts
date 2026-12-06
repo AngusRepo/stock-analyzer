@@ -4,7 +4,7 @@ import { buildChampionTradingConfig,validateTradingConfig } from './tradingConfi
 import { withSwingExit } from './swingExitConfig.testSupport'
 
 test('existing default policy validates without enabling guessed calibration',()=>{
-  const cfg=withSwingExit(buildChampionTradingConfig(null))
+  const cfg=withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}}))
   assert.deepEqual(validateTradingConfig(cfg),[])
   assert.equal(cfg.circuit.lossGuard,undefined)
   assert.equal(cfg.l4Distribution?.sealedExecution,undefined)

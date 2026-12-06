@@ -412,7 +412,7 @@ def test_the_prediction_request_forwards_research_only_to_the_pit_key():
 
 # ---- R33-NEW-11: the feature models and GNN read the prep of their own version ----
 R33_ENSEMBLE = {'kind': 'r33_roster_isotonic',
-                'model_order': ['LightGBM', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'LightGBM_MKT9']}
+                'model_order': ['LightGBM', 'ExtraTrees', 'TabM', 'GNN', 'TimeXer', 'PatchTST', 'LightGBM_MKT0']}
 
 
 def test_r33_reads_the_feature_model_and_gnn_versions_too(monkeypatch):
@@ -436,7 +436,7 @@ def test_r33_reads_the_feature_model_and_gnn_versions_too(monkeypatch):
     assert pds.required_versions(_state(shadows), query=lambda *a: pytest.fail('query'),
                                  bucket_factory=lambda: MetaBucket(META)) == [V]
     # The roster is the sealed object's model_order: a challenger in it reads its prep, a family outside it does not.
-    assert pds.required_versions(_state({'models': [{'model': 'LightGBM_MKT9', 'metadata_path': 'tx/pit.json'}],
+    assert pds.required_versions(_state({'models': [{'model': 'LightGBM_MKT0', 'metadata_path': 'tx/pit.json'}],
                                          'active8_ensemble': R33_ENSEMBLE}),
                                  query=None, bucket_factory=lambda: MetaBucket(META)) == [V]
     small = {**R33_ENSEMBLE, 'model_order': ['LightGBM', 'TimeXer']}

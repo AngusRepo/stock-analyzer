@@ -81,6 +81,8 @@ export function selectionCandidateRow(candidate: unknown) {
     // passed_all_gates: the candidate's own gates (block_precheck, no_oof, leakage, signal, tail_guard);
     // in_roster: in the S that was sealed (false when fail_closed).
     passed_all_gates: val(row.passed_all_gates), in_roster: val(row.in_roster), first_failed_gate: val(row.first_failed_gate),
+    // Receipt v2: a gate passer the stepwise took out of S (null on a v1 receipt).
+    stepwise_removed: val(row.stepwise_removed),
     failed_gates: Array.isArray(row.failed_gates) ? row.failed_gates : [],
     failed_gates_text: Array.isArray(row.failed_gates) ? row.failed_gates.join(',') : '',
     // block_precheck: the challenger's market block cannot be full-fit; every later gate is null with a reason.
@@ -115,6 +117,8 @@ export function rosterSelection(row: SelectionRow | null, error: string | null) 
       schema_version: row.schema_version, schema_supported: row.schema_version === SELECTION_EVIDENCE_SCHEMA,
       status: row.status, selected: parseJson(row.selected_json), reasons: Array.isArray(evidence.reasons) ? evidence.reasons : [],
       passed_per_model: Array.isArray(evidence.passed_per_model) ? evidence.passed_per_model : [],
+      // Receipt v2 (Wei 2026-12-06): the bidirectional stepwise over the gate passers (start, accepted steps, final).
+      stepwise: val(evidence.stepwise),
       // Challenger block precheck (before selection): {alias: reason} refused, and the precheck receipt summary.
       block_precheck: val(evidence.block_precheck), block_precheck_receipt: val(evidence.block_precheck_receipt),
       receipt_path: row.receipt_path, receipt_checksum: row.receipt_checksum, created_at: row.created_at,

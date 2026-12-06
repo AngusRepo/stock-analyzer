@@ -419,6 +419,17 @@ def active8_family_feature_contract(
             "input_semantics": "independent_close_series" if release in ("timexer_price", "timexer_price131") else ("point_in_time_131_exogenous_and_close_series" if release == "timexer_exo131" else "point_in_time_137_exogenous_and_close_series"),
             "release_id": release, "release_cohort": [model],
             "atomic_cohort_required": False, "timesfm_l175_sidecar_required": False}
+    if model == "ALSTM":
+        return {
+            "schema_version": ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION,
+            "model": model,
+            "family_schema": "alpha360_ohlcv_vwap_window_v1",
+            "input_semantics": "price_capture_alpha360_60_session_window",
+            "release_id": "alpha360_price_capture_v1",
+            "release_cohort": [model],
+            "atomic_cohort_required": False,
+            "timesfm_l175_sidecar_required": False,
+        }
     sequence_schema = {
         "DLinear": "close_univariate_decomposition_v1",
         "PatchTST": "close_channel_independent_v1",
@@ -587,6 +598,19 @@ MODEL_FEATURE_POLICIES: dict[str, ModelFeaturePolicy] = {
         mergeable_oos=False,
         allowed_selection_methods=("sequence_window_contract", "production_artifact", "positive_ic"),
         note="iTransformer is a formal L3 sequence production slot; serving is artifact-backed and fails closed when sequence evidence is missing.",
+    ),
+    "ALSTM": ModelFeaturePolicy(
+        model="ALSTM",
+        family="learned_sequence",
+        feature_policy_type="alpha360_price_window_artifact_required",
+        feature_source="prep.price_capture.alpha360_window",
+        selection_owner="artifact_registration_preflight",
+        selection_required=False,
+        uses_missingness_mask=False,
+        requires_schema_parity=True,
+        mergeable_oos=True,
+        allowed_selection_methods=("alpha360_window_contract", "purged_inner_epoch_selection", "production_artifact"),
+        note="ALSTM (Wei 2026-12-06) reads 60-session Alpha360 windows (6 adjusted fields) from the prep's sealed price capture; no tabular feature selection.",
     ),
     "TimesFM": ModelFeaturePolicy(
         model="TimesFM",

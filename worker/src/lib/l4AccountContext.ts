@@ -5,7 +5,7 @@ import { paperExecutionDate } from './paperExecutionScope'
 import { decisionFees, getTradingConfig } from './tradingConfig'
 import { getRiskConfig } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
-import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
+import { riskNameCap } from './riskPositionSizing'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 import { fetchFinLabL5MarketDataSnapshot } from './finlabL5MarketData'
 import type { Bindings } from '../types'
@@ -23,13 +23,17 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
   const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV)
-  const riskLimits={exposure_cap:cb.halt ? 0 : cb.targetExposurePct,name_cap:resolveCircuitAdjustedSingleNameCap({
-    configuredSingleNameCap:risk.position.maxSingleNamePct,
-    circuitBaselinePositionPct:cfg.circuit.maxPositionPct,circuitEffectivePositionPct:cb.maxPositionPct}),
+  // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
+  // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
+  // buys only (the entry sizer applies it).
+  const nameCap=riskNameCap({configuredSingleNameCap:risk.position.maxSingleNamePct,
+    greenTargetExposure:risk.portfolio.greenTargetExposure,totalExposure:cb.targetExposurePct,halt:cb.halt})
+  const riskLimits={exposure_cap:cb.halt ? 0 : cb.targetExposurePct,name_cap:nameCap,
     max_positions:cfg.position.maxPositions,min_trade_value:cfg.position.minPositionValue,
     buys_halted:cb.halt || risk.system.killSwitch,max_per_sector:risk.position.maxPerSector,
-    correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow}
-  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value].every(v=>typeof v==='number' && Number.isFinite(v)))
+    correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow,
+    min_correlation_overlap:risk.position.minCorrelationOverlap}
+  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
     throw new Error('l4_account_risk_limits_incomplete')
   const db = paperDomainDatabase(env)
   const initialHead = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{plan_id:string|null}>()

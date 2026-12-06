@@ -1,12 +1,14 @@
-import { SECOND_BREAKOUT_POLICY, recoveryDeadline } from './paperSecondBreakout'
+import { SECOND_BREAKOUT_POLICY, recoveryDeadlineInBounds } from './paperSecondBreakout'
 import { SWING_POLICY_VERSION, type SwingEntryDecision } from './paperSwingPolicy'
 
 /** The assessor owns the ceiling. Execution may refresh the book, never reprice this authorization. */
 export function swingExecutionAuthorization(decision: SwingEntryDecision | undefined) {
   if (decision?.action !== 'pass' || decision.policy !== SWING_POLICY_VERSION
     || !decision.signalKey || !Number.isFinite(decision.signalMs)
-    || decision.submitUntilMs !== (decision.recoveryPolicy===SECOND_BREAKOUT_POLICY
-      ? recoveryDeadline(new Date(decision.signalMs!+8*3600000).toISOString().slice(0,10),decision.signalMs!) : decision.signalMs! + 60_000)
+    // PAPER-EXEC-FILL-GAP E1: a second-breakout deadline runs from the 30-minute recovery to the L4 entry deadline.
+    || !(decision.recoveryPolicy===SECOND_BREAKOUT_POLICY
+      ? recoveryDeadlineInBounds(new Date(decision.signalMs!+8*3600000).toISOString().slice(0,10),decision.signalMs!,decision.submitUntilMs!)
+      : decision.submitUntilMs === decision.signalMs! + 60_000)
     || ![decision.maxBuyPrice, decision.orHigh, decision.orLow].every(v => Number.isFinite(v) && v! > 0)) return null
   if(decision.recoveryPolicy===SECOND_BREAKOUT_POLICY && (decision.atrOnce?.policy!==SECOND_BREAKOUT_POLICY
     || decision.atrOnce.status!=='passed' || decision.atrOnce.triggerMs!==decision.signalMs

@@ -30,6 +30,20 @@ policy['runtime']['account']['forbidden_buys']=args['account'].get('forbidden_bu
 from services.l4_allocation_contract import native_opb_policy
 policy['opb']=native_opb_policy(policy['constraints'])
 policy['opb']['approved_policy_identity']=distribution_policy_identity(policy,identity)
+# The Worker accepts only policy v2 (NEW-H1f): migrate with the activation chain's own policy_v2_from_v1,
+# then plan under v2 so the plan's policy identity is the one the Worker config carries.
+from services.l4_allocation_contract import V1_ALLOCATOR_DEFAULTS,policy_v2_from_v1
+policy=policy_v2_from_v1({**policy,'constraints':{**V1_ALLOCATOR_DEFAULTS,**policy['constraints']}},
+    lookback=252,cost_objective='entry_round_trip_v1')
+# Under v2 the envelope is the account's risk limits (the Worker's l4AccountContext), carrying the v1 values.
+c={**args['constraints']}
+account=policy['runtime']['account']
+account.setdefault('risk_limits',{'exposure_cap':.8,'name_cap':c.get('name_cap',.3),'max_positions':c.get('max_positions',5),
+    'min_trade_value':.03*account['nav'],'buys_halted':False})
+account.setdefault('fees',{'buy_cost':.001,'sell_cost':.004})
+# v1 solved with min(policy cap, account cap); under v2 the account carries that tighter cap.
+for key in ('exposure_cap','name_cap'):
+    if key in c: account['risk_limits'][key]=min(account['risk_limits'][key],c[key])
 result=run([row],policy,reward_ledger=args.get('reward_ledger',[]),return_history={'2330':history['A']},private_research=True)
 plan=result[0].pop('_l4_portfolio_plan');unsigned={k:v for k,v in plan.items() if k!='plan_id'}
 print(json.dumps({'policy':policy,'envelope':{'plan':plan,'canonical_payload':json.dumps(unsigned,sort_keys=True,separators=(',',':'),allow_nan=False),'allocation_snapshot_id':'e'*64}}))

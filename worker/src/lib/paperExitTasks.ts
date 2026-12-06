@@ -43,6 +43,8 @@ import { computePaperTotalValue, getUnsettledSettlementSummary } from './paperAc
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { loadCanonicalIntradayMinuteBars } from './s12RuntimeBars'
 import {
+  EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
+  executionQuoteMaxAgeMs,
   getCurrentRegime as getCurrentSltpRegime,
   getTradingConfig,
   resolveSltpForRegime,
@@ -620,7 +622,7 @@ async function runPostExitDiscipline(
         exitAction: stage,
         accountId: paperAccountId(),
       },
-      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions ?? 5 },
+      { enableRerank: rerankEnabled, maxPositions: cfg.position.maxPositions },
     )
     console.log(
       `[${logPrefix}] post-exit ${symbol}: category=${outcome.category} cooldown=${outcome.cooldown_days}d freeze=${outcome.freeze_applied} rerank=${outcome.rerank_queued} (${outcome.reason ?? ''})`,
@@ -849,6 +851,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
       eodDeRiskPlan = buildPortfolioDeRiskPlan({
         totalPortfolio,
         targetExposure: cb.targetExposurePct,
+        minTradeValue: cfg.position.minPositionValue,
         holdings: exitPositions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),
@@ -1189,7 +1192,12 @@ export async function pollIntradayStopLoss(
     onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
     onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }
-  const executionMaxAgeMs = positiveNumber((env as any).EXECUTION_BOOK_MAX_AGE_MS) ?? 1500
+  // PAPER-EXEC-FILL-GAP E3: one owner with the entry path. An exit never waits on a config error: an invalid
+  // KV value (rejected at write by validateTradingConfig) falls back to the default here and is logged.
+  let executionMaxAgeMs: number = EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.book
+  try { executionMaxAgeMs = executionQuoteMaxAgeMs(cfg).book } catch (error) {
+    console.warn('[Exit] execution quote max age invalid; using default', error instanceof Error ? error.message : String(error))
+  }
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
     batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
     batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),
@@ -1291,6 +1299,7 @@ export async function pollIntradayStopLoss(
       intradayDeRiskPlan = buildPortfolioDeRiskPlan({
         totalPortfolio,
         targetExposure: effectivePortfolioRisk.targetExposurePct,
+        minTradeValue: cfg.position.minPositionValue,
         holdings: positions.map((position: any) => ({
           symbol: String(position.symbol),
           shares: Number(position.shares ?? 0),
@@ -1343,9 +1352,13 @@ export async function pollIntradayStopLoss(
         const minute = await loadCanonicalIntradayMinuteBars(env, pos.symbol, intradayToday)
         const advice = assessOr15VwapHolding(minute.bars, paperExecutionNow())
         if (advice) {
+          // `+account_id` keeps the planner off idx_paper_execution_events_account_created: paper D1 has no
+          // sqlite_stat1, and account 1 is the whole table (~337K rows per call on 2026-12-04). With it the
+          // query searches the symbol index (106–717 rows for the 12/04 holdings). The CAST keeps a
+          // string-bound account id matching, since `+` drops the column's INTEGER affinity.
           const latest = await paperDomainDatabase(env).prepare(`
             SELECT detail_json FROM paper_execution_events
-             WHERE account_id=? AND trade_date=? AND symbol=? AND source='or15_vwap_holding_v1'
+             WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND symbol=? AND source='or15_vwap_holding_v1'
              ORDER BY id DESC LIMIT 1
           `).bind(paperAccountId(), intradayToday, pos.symbol).first<{ detail_json: string | null }>()
           if (Number(parseJsonObject(latest?.detail_json)?.barCloseMs) !== advice.barCloseMs) {

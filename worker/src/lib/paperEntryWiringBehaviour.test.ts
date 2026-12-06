@@ -13,7 +13,9 @@ import { runIntradayCheck } from './paperEntryTasks'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+// The allocator adapter plans from the frozen v1 source policy, then migrates it to v2.
+const V1_SOURCE_CONSTRAINTS={exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5}
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -22,6 +24,8 @@ import { storeL4PortfolioPlan } from './l4PortfolioPlan'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { readSecondBreakout } from './paperSecondBreakoutState'
 import { SECOND_BREAKOUT_POLICY } from './paperSecondBreakout'
+import { executionQuoteMaxAgeMs, l4EntryDeadlineMs } from './tradingConfig'
+import { P7_ARTIFACT_A, seedP7Streak } from './p7R33Fixture.testSupport'
 
 const skip = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 type Options = {
@@ -34,6 +38,10 @@ type Options = {
   marketLevel?: { level: 'red' | 'black'; score: number }
   // Proxy Tick subscription time ('HH:MM', default 08:55); read per fetch, so a test may change it between rounds.
   subscribedAt?: string
+  // P5: three losing stops booked on the signal date, before the account capture.
+  p5Stops?: boolean
+  // P7: five disjoint matured R33 cohorts whose Ê>cost picks trail the pool mean.
+  p7Streak?: boolean
 }
 
 async function nativeEntry(opts: Options = {}) {
@@ -117,14 +125,23 @@ async function nativeEntry(opts: Options = {}) {
   f.kvs.set('market_regime_state', JSON.stringify(buildMarketRegimeState({ label: 'bull_market', runDate: S, computedAt: S + 'T14:00:00Z' })))
   f.seedRiskQuality(S)
   f.sqls.learning.exec('CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
-  const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
+  // P7 reads only an R33 population (FG-11c): its case publishes an r33-roster pointer.
+  const l3 = { artifact_id: opts.p7Streak ? P7_ARTIFACT_A : 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
   f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-  f.cfg.l4Distribution = { scope: 'private_research', constraints: { exposure_cap: .8, name_cap: .08, min_weight: .03, max_positions: 5 },
-    artifact: { schema_version: 'l4-distribution-v1', feature_schema: 'full-l3-30-all-available-signals-v3', model_checksum: 'c'.repeat(64), l3_identity: l3 } } as any
+  if (opts.p7Streak) seedP7Streak(f.sqls.learning, -0.01, l3.artifact_id)
+  useV2PrivatePolicy(f.cfg,{ schema_version: 'l4-distribution-v1', feature_schema: 'full-l3-30-all-available-signals-v3', model_checksum: 'c'.repeat(64), l3_identity: l3 })
   f.kvs.set('trading:config', JSON.stringify(f.cfg))
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','fixture','TWSE'),(2,'0050','benchmark','TWSE')")
   for (const d of dates) f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(2,?,?)').run(d, d === dates.at(-1) ? 100 : 98)
   f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(1,?,20,20.5,19.5,20,20,1000000)').run(S)
+  if (opts.p5Stops) {
+    for (const t of ['02:00:00', '03:00:00', '04:00:00'])
+      f.sqls.paper.prepare("INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'9999','sell',1,20,20,?,?)")
+        .run(JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop' }), `${S} ${t}`)
+    // An account with order history has its previous-session close (P8 fails closed without it).
+    const cash = opts.cash ?? 1_000_000
+    f.sqls.paper.prepare('INSERT INTO paper_daily_snapshots(account_id,date,cash,positions_value,total_value,pnl,pnl_pct) VALUES(1,?,?,0,?,0,0)').run(S, cash, cash)
+  }
   const account = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, S))).result
   assert.equal(account.risk_limits.buys_halted, false)
   f.sqls.core.prepare(`INSERT INTO daily_recommendations(stock_id,symbol,name,date,rank,score,reason,signal,confidence,has_buy_signal,eligible_for_ml,eligible_for_pending_buy,alpha_allocation)
@@ -133,7 +150,7 @@ async function nativeEntry(opts: Options = {}) {
   const script = fileURLToPath(new URL('../../../ml-controller/tests/l4_native_chain_allocator.py', import.meta.url))
   const allocated = spawnSync(process.env.NAV_TEST_PYTHON!, ['-B', script], { input: JSON.stringify({ account, identity: l3,
     hmm_lineage: hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!)), reward_ledger: [],
-    constraints: { ...f.cfg.l4Distribution!.constraints, buy_cost: .001425, sell_cost: .004425, name_cap: .08 } }), encoding: 'utf8' })
+    constraints: { ...V1_SOURCE_CONSTRAINTS, buy_cost: .001425, sell_cost: .004425, name_cap: .08 } }), encoding: 'utf8' })
   assert.equal(allocated.status, 0, allocated.stderr)
   const parsed = JSON.parse(allocated.stdout.split('\n').find(line => line.startsWith('{"policy"'))!)
   f.cfg.l4Distribution = parsed.policy
@@ -244,11 +261,12 @@ test('intraday_nav_marks_missing counter: the previous-session close marks the h
 })
 
 // R14 runs on a second-breakout trade date. The first ATR signal completes on the 09:20 bar, so it
-// triggers at 09:25 and its original recovery deadline is 09:55.
+// triggers at 09:25; PAPER-EXEC-FILL-GAP E1: its deadline is the KV L4 entry deadline (13:20), not 09:55.
 const R14 = { signalDate: '2026-10-16', tradeDate: '2026-10-19' }
 async function latchedWithoutAuthorization(x: Awaited<ReturnType<typeof nativeEntry>>) {
   x.at('09:25:00')
-  const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+  const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct,
+    { entryDeadlineMs: l4EntryDeadlineMs(x.T, x.f.cfg), quoteMaxAgeMs: executionQuoteMaxAgeMs(x.f.cfg).signal })
   await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
   // A passed signal latched without its authorization (e.g. by the pre-R14 code), identical otherwise.
   x.f.sqls.paper.prepare("UPDATE paper_second_breakout_state_v2 SET evidence_json=json_remove(evidence_json,'$.authorization') WHERE symbol='2330'").run()
@@ -266,7 +284,7 @@ test('R14 late: a passed signal latched without authorization is authorized off 
     x.at('09:27:00')
     await x.run()
     const saved = await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330')
-    assert.equal(saved?.authorization?.submitUntilMs, Date.parse(`${x.T}T09:55:00+08:00`))
+    assert.equal(saved?.authorization?.submitUntilMs, Date.parse(`${x.T}T13:20:00+08:00`))
     assert.equal(saved?.authorization?.signalMs, Date.parse(`${x.T}T09:25:00+08:00`))
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
     assert.equal(decision?.status, 'pass', JSON.stringify(x.events().map(e => [e.status, e.reason])))
@@ -278,11 +296,11 @@ test('R14 late: a passed signal latched without authorization is authorized off 
   } finally { x.f.close() }
 })
 
-test('R14 late counter: at the original deadline the unauthorized signal stays unauthorized and nothing is bought', { skip }, async () => {
+test('R14 late counter: at the deadline the unauthorized signal stays unauthorized and nothing is bought', { skip }, async () => {
   const x = await nativeEntry(R14)
   try {
     await latchedWithoutAuthorization(x)
-    x.at('09:55:00')
+    x.at('13:20:00')
     await x.run()
     assert.equal((await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330'))?.authorization, undefined)
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
@@ -293,8 +311,29 @@ test('R14 late counter: at the original deadline the unauthorized signal stays u
   } finally { x.f.close() }
 })
 
+// E1: after the original 30 minutes a late authorization waits for the bar minute (5x fewer re-reads). The fixture
+// serves minute bars for the opening only, so 10:35 shows the re-evaluation reaching the bar source; authorizing to
+// 13:20 and the price checks after it are covered in paperExecFillGap.test.ts.
+test('E1 R14 late after 09:55: off the bar minute it waits without re-reading bars; on the bar minute it re-evaluates', { skip }, async () => {
+  const x = await nativeEntry(R14)
+  try {
+    await latchedWithoutAuthorization(x)
+    const last = () => x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    x.at('10:31:00')
+    await x.run()
+    assert.equal((await readSecondBreakout(x.f.env.PAPER_DB, 1, x.T, '2330'))?.authorization, undefined)
+    assert.equal(last()?.reason, 'swing_waiting_next_bar', JSON.stringify(x.events().map(e => [e.status, e.reason])))
+    assert.equal(JSON.parse(last()!.detail_json).bar_source, 'unavailable')
+    x.at('10:35:00')
+    await x.run()
+    assert.notEqual(last()?.reason, 'swing_waiting_next_bar')
+    assert.notEqual(JSON.parse(last()!.detail_json).bar_source, 'saved_signal', 'a late authorization re-evaluates, not the saved-signal shortcut')
+    assert.deepEqual(x.buys(), [])
+  } finally { x.f.close() }
+})
+
 // L4-FILL-WINDOW-EXTEND (2072 11/27): the odd-lot book's 31 shares leave a remainder after the first fill at 09:25.
-// The signal's recovery deadline is 09:55; the continuation deadline is fixed at the first fill from KV (13:20).
+// E1: the signal's deadline is the KV entry deadline (13:20); the continuation deadline is fixed at the first fill from KV.
 const WINDOW = { ...R14, ...RELOCK }
 async function firstFill(x: Awaited<ReturnType<typeof nativeEntry>>) {
   x.at('09:25:00')
@@ -305,7 +344,7 @@ async function firstFill(x: Awaited<ReturnType<typeof nativeEntry>>) {
   const note = JSON.parse(buy.note), original = note.entry_authorization
   assert.equal(buy.shares, 31)
   assert.ok(x.events().some(e => e.status === 'partially_filled' && e.reason === 'l4_target_remaining'))
-  assert.equal(original.expiresAtMs, Date.parse(`${x.T}T09:55:00+08:00`), 'the authorization keeps the signal window')
+  assert.equal(original.expiresAtMs, Date.parse(`${x.T}T13:20:00+08:00`), 'the authorization keeps the signal deadline')
   assert.equal(note.entry_continuation_until_ms, Date.parse(`${x.T}T13:20:00+08:00`))
   return { note, original }
 }
@@ -338,7 +377,9 @@ test('L4-FILL-WINDOW-EXTEND: a continuation after the first fill buys past the 3
   } finally { x.f.close() }
 })
 
-test('L4-FILL-WINDOW-EXTEND counter: a first entry keeps its 30-minute window', { skip }, async () => {
+// PAPER-EXEC-FILL-GAP E1 (11/25 2233/6472): a first entry blocked only by its book through the old 30-minute
+// window now buys once the book is ready, at the authorization's price, until the KV entry deadline.
+test('E1: a first entry blocked past 09:55 buys when its book returns, within the authorized price', { skip }, async () => {
   const opts = { ...WINDOW, oddBookDown: true }
   const x = await nativeEntry(opts)
   try {
@@ -348,7 +389,25 @@ test('L4-FILL-WINDOW-EXTEND counter: a first entry keeps its 30-minute window', 
     opts.oddBookDown = false
     x.at('10:30:00')
     await x.run()
-    assert.deepEqual(x.buys(), [], 'no first fill, so no continuation past 09:55')
+    const [buy, ...rest] = x.buys()
+    assert.ok(buy, JSON.stringify(x.events().slice(-12).map(e => [e.status, e.reason])))
+    assert.equal(rest.length, 0)
+    const auth = JSON.parse(buy.note).entry_authorization
+    assert.equal(auth.expiresAtMs, Date.parse(`${x.T}T13:20:00+08:00`))
+    assert.ok(buy.price <= auth.maxPrice)
+  } finally { x.f.close() }
+})
+
+test('E1 counter: a first entry whose book stays down until the deadline buys nothing', { skip }, async () => {
+  const opts = { ...WINDOW, oddBookDown: true }
+  const x = await nativeEntry(opts)
+  try {
+    x.at('09:25:00')
+    await x.run()
+    opts.oddBookDown = false
+    x.at('13:20:00')
+    await x.run()
+    assert.deepEqual(x.buys(), [], 'nothing at or after the 13:20 deadline')
     const decision = x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
     assert.equal(decision?.reason, 'swing_recovery_expired')
   } finally { x.f.close() }
@@ -386,6 +445,72 @@ test('OR15-L4 red: the plan sized under the red cap buys; no or15_market_risk_gu
     const [buy, ...rest] = x.buys()
     assert.ok(buy, JSON.stringify(marketEvents(x)))
     assert.equal(rest.length, 0)
+  } finally { x.f.close() }
+})
+
+// B2 (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner): under RED and a P5 loss
+// streak E is red target x P5 0.5 (merge A), and the entry consumer sizes the name off that same share of E as the
+// plan's name_cap; the circuit gauge does not cut it a second time.
+const shareOfE = (E: number) => Math.min(RISK_CONFIG_FIXTURE.position.maxSingleNamePct,
+  RISK_CONFIG_FIXTURE.position.maxSingleNamePct / RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure * E)
+test('B2 entry: RED + P5 sizes name_cap as a fixed share of E and sizes the new buy at that cap', { skip }, async () => {
+  // E = .20 x .5 = .10 gives a .0263 name cap: at 1M NAV that is under the 30k minimum position, so the fixture runs
+  // on 3M (cap ~79k) to exercise the sizing rather than the minimum-position floor.
+  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p5Stops: true, cash: 3_000_000 })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    const redCap = shareOfE(RISK_CONFIG_FIXTURE.portfolio.redTargetExposure * .5)
+    assert.ok(Math.abs(account.risk_limits.name_cap - redCap) < 1e-12, String(account.risk_limits.name_cap))
+    assert.equal(account.risk_limits.exposure_cap, RISK_CONFIG_FIXTURE.portfolio.redTargetExposure * .5)
+    x.at('09:25:00')
+    await x.run()
+    assert.ok(x.buys().length > 0, JSON.stringify(marketEvents(x)))
+    // The fixture book is one lot deep per level, so the fill is partial; the sizing is the allocator's target.
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    const sizedCap = Number(/max_pct_portfolio=([0-9.e-]+)/.exec(detail)![1])
+    assert.ok(Math.abs(sizedCap - redCap) < 1e-12, detail)
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(target > 0 && target <= redCap * account.nav + 1e-6, `target ${target} vs ${redCap} x NAV ${account.nav}`)
+  } finally { x.f.close() }
+})
+
+// Wei 12/06 + 11/30: P7 multiplies on the share-of-E cap for new buys only; the plan's name_cap leaves P7 out.
+test('P7 entry under RED: the new buy is sized at the RED share of E x layer7ScaleRatio; the plan name_cap leaves P7 out', { skip }, async () => {
+  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p7Streak: true })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    const redCap = shareOfE(RISK_CONFIG_FIXTURE.portfolio.redTargetExposure)
+    assert.ok(Math.abs(account.risk_limits.name_cap - redCap) < 1e-12, String(account.risk_limits.name_cap))
+    x.at('09:25:00')
+    await x.run()
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    assert.ok(allocator, JSON.stringify(marketEvents(x)))
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    const p7Cap = Number(/max_pct_portfolio=([0-9.e-]+)/.exec(detail)![1])
+    assert.ok(Math.abs(p7Cap - redCap * x.f.cfg.circuit.layer7ScaleRatio) < 1e-12, detail)
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(target > 0 && target <= p7Cap * account.nav + 1e-6, `target ${target} vs ${p7Cap} x NAV ${account.nav}`)
+  } finally { x.f.close() }
+})
+
+// Wei 11/30 "P7 維持現行做法（只影響新買）": P7 scales the new-buy name cap by layer7ScaleRatio (0.25 x 0.3); the
+// account context the plan and the de-risk owner read keeps E and name_cap without it.
+test('P7 entry: a fired P7 sizes the new buy at maxSingleNamePct x layer7ScaleRatio; the account E and name_cap do not move', { skip }, async () => {
+  const x = await nativeEntry({ p7Streak: true })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    assert.equal(account.risk_limits.name_cap, RISK_CONFIG_FIXTURE.position.maxSingleNamePct)
+    assert.equal(account.risk_limits.exposure_cap, RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure)
+    x.at('09:25:00')
+    await x.run()
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    assert.ok(allocator, JSON.stringify(marketEvents(x)))
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    const p7Cap = RISK_CONFIG_FIXTURE.position.maxSingleNamePct * x.f.cfg.circuit.layer7ScaleRatio
+    assert.match(detail, new RegExp(`max_pct_portfolio=${p7Cap}(;|$)`))
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(Math.abs(target - p7Cap * account.nav) < 1e-6, `target ${target} vs ${p7Cap} x NAV ${account.nav}`)
   } finally { x.f.close() }
 })
 
@@ -468,7 +593,8 @@ test('missed open, research down, no latch: defers swing_opening_range_unverifie
     const x = await nativeEntry({ ...dates, subscribedAt: '09:05' })
     try {
       x.at('09:25:00')
-      const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+      const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct,
+      { entryDeadlineMs: l4EntryDeadlineMs(x.T, x.f.cfg), quoteMaxAgeMs: executionQuoteMaxAgeMs(x.f.cfg).signal })
       const { result } = await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
       assert.deepEqual({ ...result.assessment }, { action: 'defer', reason: 'swing_opening_range_unverified', policy: SWING_POLICY_VERSION,
         orRangeSkip: 'stream_missed_open_research_unavailable', orRangeChange: 'not_latched', orRangeComputed: null }, x.T)
@@ -489,7 +615,8 @@ test('missed open with a stored latch: the round proceeds on the latched range',
     x.f.sqls.paper.prepare(`INSERT INTO paper_or_range_v1(account_id,trade_date,symbol,or_high,or_low,source,latched_ms,subscribed_at)
       VALUES(1,?,'2330',19.9,19,'streaming_start_label',?,?)`).run(x.T, Date.parse(`${x.T}T09:15:00+08:00`), `${x.T}T08:55:00.000+08:00`)
     x.at('09:25:00')
-    const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct)
+    const assess = createSwingEntryAssessor(x.f.env, x.T, x.f.cfg.position.strongBreakoutMaxEntryChasePct,
+      { entryDeadlineMs: l4EntryDeadlineMs(x.T, x.f.cfg), quoteMaxAgeMs: executionQuoteMaxAgeMs(x.f.cfg).signal })
     const { result } = await withPaperExecutionScope(x.f.ports, () => assess(x.pending, 20))
     const a = result.assessment
     assert.notEqual(a.reason, 'swing_opening_range_unverified')

@@ -11,7 +11,7 @@ from services.paired_nav_collection import allocator_source_identity
 SESSIONS = ['2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07', '2026-10-08']
 LIVE = {'policy_schema': POLICY_SCHEMA, 'scope': 'paper',
     'artifact': {'model_checksum': 'a' * 64, 'l3_identity': {'source': 'fixed'}},
-    'constraints': {'risk_aversion': 2., 'return_history_lookback_sessions': 252, 'cost_objective': 'entry_round_trip_v1'},
+    'constraints': {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., 'return_history_lookback_sessions': 252, 'cost_objective': 'entry_round_trip_v1'},
     'opb': {'schema_version': OPB_SCHEMA, 'enabled': True, 'reward_window_observations': 60,
             'reward_half_life_observations': 20., 'approved_policy_identity': 'x' * 64,
             'arms': [{'id': 'base'}, {'id': 'tight', 'exposure_fraction': .5, 'name_fraction': .5}]}}

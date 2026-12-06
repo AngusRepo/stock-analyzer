@@ -47,7 +47,7 @@ def test_arm_payload_isolated_from_formal_paths():
 def test_enabled_arms_switch():
     assert set(ra.DEFAULT_ARMS) <= set(ra.RESEARCH_ARMS)
     assert ra.enabled_arms({}) == [name for name in ra.RESEARCH_ARMS if name in ra.DEFAULT_ARMS]
-    assert len(ra.enabled_arms({})) == len(ra.DEFAULT_ARMS) == 6
+    assert len(ra.enabled_arms({})) == len(ra.DEFAULT_ARMS) == 5
     # a stopped arm stays registered: an explicit list still runs it
     assert "GNN_LEAKY" not in ra.enabled_arms({}) and ra.enabled_arms({"research_arms": ["GNN_LEAKY"]}) == ["GNN_LEAKY"]
     assert ra.enabled_arms({"research_arms_disabled": True}) == []

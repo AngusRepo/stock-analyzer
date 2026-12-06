@@ -8,7 +8,9 @@ import { officialTradingRestrictionsRefreshComplete, runDailyAllocatorEvReadines
 import { runL4DistributionRefresh, runActive8OofLifecycle } from './controllerResearchWorkflows'
 
 function fixture() {
-  const config=withSwingExit(buildChampionTradingConfig(null))
+  // Policy v1 is retired and trading:config owns maxPositions (NEW-H1f): the fixture is a v2 Paper config.
+  const config=withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}}))
+  config.circuit={...config.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
   const identity={artifact_id:'synthetic',cohort_id:'test',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
   const model='c'.repeat(64)
   const receipt={schema_version:'l4-paper-acceptance-v1',feature_schema:L4_FEATURE_SCHEMA,model_checksum:model,
@@ -17,7 +19,8 @@ function fixture() {
   const artifact={schema_version:'l4-distribution-v1',feature_schema:L4_FEATURE_SCHEMA,model_checksum:model,l3_identity:identity,
     release:{scope:'paper',decision:'PASS',model_checksum:model,validation_receipt_checksum:'d'.repeat(64),
       validation_receipt:receipt,acceptance_mode:'paper_experiment',efficacy_status:'unproven'}}
-  config.l4Distribution={scope:'paper',artifact,constraints:{exposure_cap:.8,name_cap:.08,min_weight:0,max_positions:5}}
+  config.l4Distribution={scope:'paper',artifact,policy_schema:'l4-distribution-policy-v2',constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
+    opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}} as any
   return {config,artifact,identity,receipt}
 }
 

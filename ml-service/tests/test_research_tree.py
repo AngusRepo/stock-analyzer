@@ -19,8 +19,9 @@ TREE_ARMS = [alias for alias, arm in research_arms.RESEARCH_ARMS.items()
 TREE_ONLY_KEYS = {"feature_pool_path", "tree_models", "fold_model_cpcv"}
 
 
-def test_tree_arms_are_the_three_data_arms_on_the_cpu_function():
-    assert TREE_ARMS == ["LightGBM_NOETF", "LightGBM_SUSPLABEL", "LightGBM_ADJTECH"]
+def test_tree_arms_are_the_data_arms_on_the_cpu_function():
+    # LightGBM_NOETF left the registry on 12/06 (servable data variant, app.variant_challengers).
+    assert TREE_ARMS == ["LightGBM_SUSPLABEL", "LightGBM_ADJTECH"]
     assert {research_arms.RESEARCH_ARMS[a].base_model for a in TREE_ARMS} <= set(research_tree.TREE_BASES)
 
 
@@ -162,8 +163,22 @@ def _train_cpu(monkeypatch, bucket, job):
     return _raw(modal_app.train_research_arm_cpu)(job["payload"])
 
 
-@pytest.mark.parametrize("alias", ["LightGBM_NOETF"])
-def test_tree_arm_trains_through_the_cpu_function_and_writes_only_under_its_research_prefix(monkeypatch, alias):
+# The exclude_etf transform on a research arm (the registry's own NOETF arm became a servable variant on 12/06):
+# a test-only arm keeps the research path pinned end to end.
+PROBE = "LightGBM_ETFPROBE"
+
+
+@pytest.fixture
+def etf_probe_arm(monkeypatch):
+    arm = research_arms.ResearchArm(PROBE, "LightGBM", "test", "ETF rows excluded (research path probe)",
+                                    data_transform="exclude_etf", owner="data")
+    monkeypatch.setitem(research_arms.RESEARCH_ARMS, PROBE, arm)
+    return arm
+
+
+@pytest.mark.parametrize("alias", [PROBE])
+def test_tree_arm_trains_through_the_cpu_function_and_writes_only_under_its_research_prefix(monkeypatch, alias,
+                                                                                            etf_probe_arm):
     from tests.test_research_data_arms import Bucket
     bucket = Bucket()
     job = _arm_job(alias)
@@ -184,9 +199,9 @@ def test_tree_arm_trains_through_the_cpu_function_and_writes_only_under_its_rese
     assert not any(str(s).startswith("00") for s in npz["symbols"])
 
 
-def test_a_tree_run_without_the_aliased_oof_is_a_failed_receipt():
-    spec = research_arms.research_arm_spec("LightGBM_NOETF", cohort_id="c")
-    ok_row = {"model_name": "LightGBM_NOETF", "path": "research_ab/c/oof/c/w1/lightgbm_noetf.npz",
+def test_a_tree_run_without_the_aliased_oof_is_a_failed_receipt(etf_probe_arm):
+    spec = research_arms.research_arm_spec(PROBE, cohort_id="c")
+    ok_row = {"model_name": PROBE, "path": "research_ab/c/oof/c/w1/lightgbm_etfprobe.npz",
               "payload_checksum": "x"}
     cases = [
         {"results": {"LightGBM": {"oos_ic": 0.1}}, "oos_artifact": None},
@@ -194,7 +209,7 @@ def test_a_tree_run_without_the_aliased_oof_is_a_failed_receipt():
             {**ok_row, "model_name": "LightGBM"}]}},
         {"results": {"LightGBM": {"error": "fit failed"}}, "oos_artifact": {"individual_artifacts": [ok_row]}},
         {"results": {"LightGBM": {"oos_ic": 0.1}}, "oos_artifact": {"individual_artifacts": [
-            {**ok_row, "path": "universal/oof/c/w1/lightgbm_noetf.npz"}]}},
+            {**ok_row, "path": "universal/oof/c/w1/lightgbm_etfprobe.npz"}]}},
     ]
     for result in cases:
         shaped = research_tree.research_tree_result(result, spec)

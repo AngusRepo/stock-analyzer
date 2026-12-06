@@ -100,9 +100,8 @@ _ARMS = (
                 payload_config={"scaler_type": "robust"}),
     # Data side (app.research_data_arms). NEW-52 / NEW-70 / NEW-75 are already in the champion prep and
     # NEW-46 has no missing advance_ratio day in the R33 training window, so none of them is an arm.
-    ResearchArm("LightGBM_NOETF", "LightGBM", "C28-11 T1/NEW-53",
-                "ETF rows (codes starting 00) excluded from train and test",
-                data_transform="exclude_etf", owner="data"),
+    # NEW-53 (exclude_etf) left the research registry on 2026-12-06: it is the servable data-variant challenger
+    # LightGBM_NOETF (app.variant_challengers, alpha_model_roster.R33_VARIANT_CHALLENGER_BASE).
     ResearchArm("LightGBM_SUSPLABEL", "LightGBM", "C28-11 T1/NEW-54",
                 "decision-day suspension excluded; a suspension inside the holding window takes the first "
                 "tradable price after resumption (rows the formal prep drops come back)",
@@ -264,11 +263,11 @@ def market_conditioner(payload: dict | None) -> dict | None:
 
 
 # Arms the monthly run trains when the payload names none (Wei 2026-12-05, after the tr60-te21 cohort's
-# arm_eval): the four with a positive read on the sealed roster (NOETF / TabM_SCALEMAD swaps, TimeXer_MKT16 /
-# iTransformer_MKT9 add-ons) and the two ROBUST arms, whose CUDA median failure is fixed. The other nine stay
-# registered so an explicit research_arms list can still run them and earlier cohorts' receipts still resolve.
-DEFAULT_ARMS = ("LightGBM_NOETF", "TabM_SCALEMAD", "TimeXer_MKT16", "iTransformer_MKT9",
-                "PatchTST_ROBUST", "iTransformer_ROBUST")
+# arm_eval): the three research arms with a positive read on the sealed roster (TabM_SCALEMAD swap,
+# TimeXer_MKT16 / iTransformer_MKT9 add-ons) and the two ROBUST arms, whose CUDA median failure is fixed. The
+# fourth positive read, NOETF, left the registry on 12/06 as the servable variant LightGBM_NOETF. The other arms
+# stay registered so an explicit research_arms list can still run them and earlier cohorts' receipts still resolve.
+DEFAULT_ARMS = ("TabM_SCALEMAD", "TimeXer_MKT16", "iTransformer_MKT9", "PatchTST_ROBUST", "iTransformer_ROBUST")
 
 
 def enabled_arms(payload: dict | None) -> list[str]:

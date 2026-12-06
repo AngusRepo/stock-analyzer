@@ -33,6 +33,7 @@ MANAGED_MODELS = {
     "TimeXer": ("time_series_official_timexer", "time_series", "pt"),
     "PatchTST": ("time_series_neuralforecast_patchtst", "time_series", "zip"),
     "iTransformer": ("time_series_neuralforecast_itransformer", "time_series", "zip"),
+    "ALSTM": ("learned_sequence_alstm", "time_series", "pt"),
 }
 L2_FEATURE_SIDECARS = {
     "TimesFM": ("time_series_foundation", "timesfm_l2", "json"),

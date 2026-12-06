@@ -46,7 +46,8 @@ def tracked_model_names() -> tuple[str, ...]:
         f"{name}::challenger"
         for name in (*ACTIVE_ARTIFACT_CHALLENGER_MODELS, *EXPERIMENTAL_SHADOW_MODELS)
     )
-    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_CHALLENGER_MODELS) + challengers
+    from services.alpha_model_roster import R33_FAMILY_ADDITIONS
+    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_FAMILY_ADDITIONS, *R33_CHALLENGER_MODELS) + challengers
 
 
 def _as_float(value: Any) -> float | None:

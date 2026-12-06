@@ -800,3 +800,86 @@ def test_activate_refuses_an_opb_step_that_moved_the_worker_risk_view(tmp_path, 
     world.script = ['live'] + [moved] * 40
     with pytest.raises(RuntimeError, match='worker_effective_risk_config_changed'):
         world.activate('1')
+
+
+def _allocation_world():
+    """The v2 world with the pre-v2 allocation copies still in alphaFramework.allocation (prod at 11/30)."""
+    raw, merged, risk = _v2_world()
+    allocation = {'alphaStrength': 1, 'riskAversion': 2, 'turnoverPenalty': 0, 'l2Penalty': 0,
+                  'controller': 'OnlinePortfolioBandit', 'opbArmPrior': {'kept': True}, 'slateSize': 10}
+    for config in (raw, merged):
+        config['alphaFramework'] = {'allocation': dict(allocation), 'riskOverlay': {'kept': True}}
+    return raw, merged, risk
+
+
+def test_allocation_removal_drops_only_the_v2_owned_copies_and_links_into_the_chain():
+    from services.l4_policy_activation import ALLOCATION_REMOVAL_SCHEMA, declared_risk_fields, expected_configuration
+    from services.l4_release_packet import prepare_policy_allocation_packet, prepare_policy_change_packet
+    raw, merged, risk = _allocation_world()
+    packet = prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                                              engineering_receipt={'r': 1}, source_reference='test')
+    activation = packet['activation']
+    assert packet['schema_version'] == 'l4-policy-allocation-packet-v1'
+    assert activation['schema_version'] == ALLOCATION_REMOVAL_SCHEMA and declared_risk_fields(activation) == {}
+    assert activation['removed_allocation_keys'] == ['alphaStrength', 'l2Penalty', 'riskAversion', 'turnoverPenalty']
+    # Runtime-owned allocation fields (E-7), other allocation fields and the policy stay as they are.
+    kept = {'controller': 'OnlinePortfolioBandit', 'opbArmPrior': {'kept': True}, 'slateSize': 10}
+    for config in (packet['next_config'], packet['next_merged_config']):
+        assert config['alphaFramework'] == {'allocation': kept, 'riskOverlay': {'kept': True}}
+        assert config['l4Distribution'] == raw['l4Distribution']
+    assert activation['next_policy_checksum'] == activation['previous_policy_checksum']
+    assert packet['write_order'] == packet['rollback_order'] == ['trading:config']
+    assert packet['rollback_config'] == raw and packet['next_risk_config'] == packet['rollback_risk_config'] == risk
+    assert step_writes([packet], {T: raw, R: risk}, 1) == (0, [(T, raw, packet['next_config'])])
+    # The runtime approval recomputes exactly this merged view, and nothing else.
+    state = {'trading_config': merged, 'risk_config': risk}
+    assert expected_configuration(state, activation) == (packet['next_merged_config'], risk)
+    with pytest.raises(ValueError, match='allocation_removal'):
+        expected_configuration(state, {**activation, 'removed_allocation_keys': ['riskAversion']})
+    # A constraints change may follow; a second removal has nothing left to remove.
+    nxt = prepare_policy_change_packet(packet, changes={'risk_aversion': 3.}, engineering_receipt={'r': 2},
+                                       source_reference='test')
+    assert len(chain_states([packet, nxt])) == 3
+    with pytest.raises(ValueError, match='allocation_removal_nothing_to_remove'):
+        prepare_policy_allocation_packet(raw_config=packet['next_config'], merged_config=packet['next_merged_config'],
+            risk_config=risk, engineering_receipt={'r': 3}, source_reference='test')
+
+
+def test_allocation_removal_requires_a_v2_policy_that_owns_every_knob():
+    from copy import deepcopy
+    from services.l4_release_packet import prepare_policy_allocation_packet
+    raw, merged, risk = _allocation_world()
+    for key in ('alpha_strength', 'risk_aversion', 'turnover_penalty', 'l2_penalty'):
+        missing = deepcopy(merged)
+        del missing['l4Distribution']['constraints'][key]
+        with pytest.raises(ValueError):
+            prepare_policy_allocation_packet(raw_config={**raw, 'l4Distribution': missing['l4Distribution']},
+                merged_config=missing, risk_config=risk, engineering_receipt={'r': 1}, source_reference='t')
+    v1 = deepcopy(merged)
+    v1['l4Distribution'].pop('policy_schema')
+    with pytest.raises(ValueError, match='allocation_removal_source_not_v2'):
+        prepare_policy_allocation_packet(raw_config={**raw, 'l4Distribution': v1['l4Distribution']},
+            merged_config=v1, risk_config=risk, engineering_receipt={'r': 1}, source_reference='t')
+    with pytest.raises(ValueError, match='l4_policy_allocation_raw_policy_not_merged_policy'):
+        prepare_policy_allocation_packet(raw_config={**raw, 'l4Distribution': {**raw['l4Distribution'], 'scope': 'live'}},
+            merged_config=merged, risk_config=risk, engineering_receipt={'r': 1}, source_reference='t')
+
+
+def test_allocation_removal_drops_every_raw_alias_the_worker_merge_reads():
+    # The Worker merge reads camel ?? snake: raw KV holding snake_case copies loses them too.
+    from services.l4_release_packet import prepare_policy_allocation_packet
+    raw, merged, risk = _allocation_world()
+    allocation = raw['alphaFramework']['allocation']
+    for camel, snake in (('alphaStrength', 'alpha_strength'), ('riskAversion', 'risk_aversion')):
+        allocation[snake] = allocation.pop(camel)
+    allocation['l2_penalty'] = 0
+    packet = prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                                              engineering_receipt={'r': 1}, source_reference='t')
+    assert packet['next_config']['alphaFramework']['allocation'] == {
+        'controller': 'OnlinePortfolioBandit', 'opbArmPrior': {'kept': True}, 'slateSize': 10}
+    for key in ('alphaStrength', 'riskAversion', 'turnoverPenalty', 'l2Penalty',
+                'alpha_strength', 'risk_aversion', 'turnover_penalty', 'l2_penalty'):
+        allocation.pop(key, None)
+    with pytest.raises(ValueError, match='l4_policy_allocation_raw_nothing_to_remove'):
+        prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                                         engineering_receipt={'r': 1}, source_reference='t')

@@ -17,6 +17,10 @@
                   policy and risk_config unchanged), e.g. commissionDiscountFactor=0.25 (Wei 12/2: L4
                   decides on the commission net of the month-end rebate). Starts at the live step /
                   appends / continues like prepare-risk
+  prepare-allocation  link that removes the alphaFramework.allocation copies of the allocator knobs
+                  policy v2 owns (alphaStrength, riskAversion, turnoverPenalty, l2Penalty and their
+                  snake_case aliases; NEW-H1f). Only trading:config is written; the Worker must no
+                  longer default these keys first. Starts / appends / continues like prepare-opb
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
@@ -201,10 +205,30 @@ def verify_worker_risk_step(fetch, before, chain, start, target, **poll):
     return wait_for_worker_risk_view(fetch, before, declared, forward=forward, free=free, **poll)
 
 
+STEP_WRITTEN = ('trading_config', 'risk_config')
+
+
+def pinned_before_write(expected, current=None):
+    """Fail before any KV write unless the live configuration already equals `expected` outside the
+    fields this step writes."""
+    from services.active8_paper_admission import runtime_configuration_identity
+    from services.paired_nav_journal import digest
+    if current is None:
+        from services.active8_nav_adoption import current_execution_configuration
+        current = current_execution_configuration()
+    live, pinned = ({k: v for k, v in runtime_configuration_identity(config).items() if k not in STEP_WRITTEN}
+                    for config in (current, expected))
+    if digest(live) != digest(pinned):
+        raise RuntimeError('runtime_configuration_not_pinned_before_write')
+
+
+LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees',
-                                            'grant', 'activate'))
+                                            'prepare-allocation', 'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -226,9 +250,8 @@ def main():
     parser.add_argument('--step', type=int, help='with --continue-from: the activated step k (1..n)')
     args = parser.parse_args()
     if ((args.continue_from is None) != (args.step is None)
-            or args.continue_from and args.command not in ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees')):
-        raise SystemExit('--continue-from and --step go together, with prepare-change / prepare-risk / prepare-opb / '
-                         'prepare-fees only')
+            or args.continue_from and args.command not in LINK_COMMANDS):
+        raise SystemExit('--continue-from and --step go together, with ' + ' / '.join(LINK_COMMANDS) + ' only')
     if bool(args.fees_set) != (args.command == 'prepare-fees'):
         raise SystemExit('--fees-set goes with prepare-fees, and prepare-fees needs it')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
@@ -253,7 +276,7 @@ def main():
         os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + '/api/admin/risk-config',
         headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout))
 
-    if args.command in ('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees') and (not args.engineering_receipt or not args.source_reference):
+    if args.command in ('prepare', *LINK_COMMANDS) and (not args.engineering_receipt or not args.source_reference):
         raise SystemExit(args.command + ' needs --engineering-receipt and --source-reference')
     if args.command == 'prepare':
         if not args.cost_objective:
@@ -303,11 +326,11 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
-        previous = chain[-1] if args.command in ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees') else None
+        previous = chain[-1] if args.command in LINK_COMMANDS else None
     if args.command == 'prepare-fees':
         from services.l4_release_packet import prepare_policy_fees_packet
         fields = {}
@@ -389,6 +412,29 @@ def main():
                           'opb_schema_version': opb['schema_version'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return
+    if args.command == 'prepare-allocation':
+        from services.l4_release_packet import prepare_policy_allocation_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_allocation_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_allocation_keys': packet['activation']['removed_allocation_keys'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
     if args.command == 'prepare-change':
         from services.l4_release_packet import prepare_policy_change_packet
         changes = {}
@@ -466,6 +512,10 @@ def main():
     paper = client_for_domain('paper')
     sealed_before = sealed_plans(paper)
     risk_before = read_worker_risk_view(risk_view)
+    # A step writes only trading/risk config; everything else the target grant pins (sources, native
+    # owner, Worker variables) must already be live, or the KV writes below land and the readback
+    # check fails after them (e.g. a Worker variable the release retires is still deployed).
+    pinned_before_write(grants[target - 1]['configuration'] if target else source_config)
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'from': label(start), 'to': label(target),
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],

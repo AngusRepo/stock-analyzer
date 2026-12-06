@@ -155,8 +155,8 @@ def test_a_bundle_with_a_challenger_rebuilds_from_the_lifecycle_candidate_frame(
     from services import r33_roster_selection as sel
     family = _oof().with_columns(pl.lit("TWSE").alias("market_segment"), pl.lit("w0").alias("fold_id"))
     challenger = (family.filter(pl.col("model_name") == "LightGBM")
-                  .with_columns(pl.lit("LightGBM_MKT9").alias("model_name"), (pl.col("raw_score") * 0.5).alias("raw_score")))
-    models = (*MODELS, "LightGBM_MKT9")
+                  .with_columns(pl.lit("LightGBM_MKT0").alias("model_name"), (pl.col("raw_score") * 0.5).alias("raw_score")))
+    models = (*MODELS, "LightGBM_MKT0")
     receipts = {"pool": {"membership_sha256": "p" * 64}, "prices": {"manifest_sha256": "q" * 64}}
     monkeypatch.setattr(sel, "load_challenger_oof", lambda manifest, bucket: (
         challenger.drop("label_known_date", "market_segment", "entry_limit_up").to_dicts(), {}))

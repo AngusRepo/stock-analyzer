@@ -47,7 +47,8 @@ async function run(): Promise<void> {
   const v2Errors = (mutate: (cfg: any) => void) => {
     const cfg = config(0.08, SCALES)
     cfg.l4Distribution = { policy_schema: 'l4-distribution-policy-v2', scope: 'paper', artifact: {},
-      constraints: { risk_aversion: 2, return_history_lookback_sessions: 252, cost_objective: 'entry_round_trip_v1' },
+      constraints: { risk_aversion: 2, alpha_strength: 1, turnover_penalty: 0, l2_penalty: 0,
+        return_history_lookback_sessions: 252, cost_objective: 'entry_round_trip_v1' },
       opb: { schema_version: 'l4-opb-relative-arms-v2', enabled: true, reward_window_observations: 60,
         reward_half_life_observations: 20, arms: [{ id: 'base' }, { id: 'tight', exposure_fraction: 0.8, name_fraction: 0.8 }] } }
     mutate(cfg)
@@ -63,7 +64,7 @@ async function run(): Promise<void> {
   assert.match(v2Errors(cfg => { cfg.l4Distribution.opb.arms[1].exposure_fraction = 1.2 }).join(), /fractions/)
   assert.match(v2Errors(cfg => { delete cfg.circuit.positionScales }).join(), /requires circuit.positionScales/)
   assert.match(v2Errors(cfg => { cfg.position.maxPctOfPortfolio = 0.25 }).join(), /forbids position.maxPctOfPortfolio/)
-  assert.match(v2Errors(cfg => { cfg.l4Distribution.policy_schema = 'l4-distribution-policy-v9' }).join(), /policy_schema is unknown/)
+  assert.match(v2Errors(cfg => { cfg.l4Distribution.policy_schema = 'l4-distribution-policy-v9' }).join(), /policy_schema must be l4-distribution-policy-v2/)
   assert.equal('maxPctOfPortfolio' in DEFAULT_TRADING_CONFIG.position, false, 'risk_config owns the single-name cap')
   // OPB v3: selection arms only, every statistical knob explicit (mirrors validate_v3_config).
   const v3 = (cfg: any) => { cfg.l4Distribution.opb = { schema_version: 'l4-opb-selection-arms-v3', enabled: true,

@@ -4,7 +4,9 @@ import contextlib
 
 import pytest
 import torch
-from neuralforecast.common import _scalers
+# CI's service env cannot import neuralforecast (ray -> pyarrow needs NumPy 2, the env pins 1.26); the Modal
+# image and local venvs can, so skip there instead of failing collection.
+_scalers = pytest.importorskip("neuralforecast.common._scalers", exc_type=ImportError)
 
 from app import neuralforecast_sequence_runtime as runtime
 

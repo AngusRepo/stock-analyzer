@@ -46,7 +46,7 @@ def _npz(meta, n=4, offset=0.0):
 def _manifest(raw):
     return {"cohort_id": "c1", "manifest_checksum": "m" * 64,
             "windows": [{"window_id": 0, "test_range": ["2026-09-01", "2026-09-30"],
-                         "challenger_metrics": {"lgbm_mkt9": {"status": "ready", "oof_artifact": "a/lgbm_mkt9.npz",
+                         "challenger_metrics": {"lgbm_mkt0": {"status": "ready", "oof_artifact": "a/lgbm_mkt0.npz",
                                                               "artifact_checksum": hashlib.sha256(raw).hexdigest()}}}]}
 
 
@@ -71,16 +71,16 @@ def _family():
 
 
 def test_research_objects_in_the_bucket_change_no_challenger_or_candidate_oof():
-    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT9"})
+    raw = _npz({"cohort_id": "c1", "fold_id": "w0", "model_name": "LightGBM_MKT0"})
     manifest = _manifest(raw)
-    clean = Bucket({"a/lgbm_mkt9.npz": raw})
-    noisy = Bucket({"a/lgbm_mkt9.npz": raw, **_research_objects()})
+    clean = Bucket({"a/lgbm_mkt0.npz": raw})
+    noisy = Bucket({"a/lgbm_mkt0.npz": raw, **_research_objects()})
     assert sel.load_challenger_oof(manifest, bucket=clean) == sel.load_challenger_oof(manifest, bucket=noisy)
     frame_a, att_a, counts_a = sel.candidate_oof(manifest, bucket=clean, family=_family())
     frame_b, att_b, counts_b = sel.candidate_oof(manifest, bucket=noisy, family=_family())
     keys = ["model_name", "prediction_date", "symbol"]  # challenger_frame's join does not keep row order
     assert frame_a.sort(keys).equals(frame_b.sort(keys)) and att_a == att_b and counts_a == counts_b
-    assert set(frame_b["model_name"].to_list()) == {"LightGBM", "LightGBM_MKT9"}
+    assert set(frame_b["model_name"].to_list()) == {"LightGBM", "LightGBM_MKT0"}
     assert not any(name.startswith(research_arms.RESEARCH_PREFIX) for name in noisy.reads)
 
 

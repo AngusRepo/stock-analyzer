@@ -42,6 +42,8 @@ type Options = {
   p5Stops?: boolean
   // P7: five disjoint matured R33 cohorts whose Ê>cost picks trail the pool mean.
   p7Streak?: boolean
+  // trading:config position.minPositionValue, set after `cash` (which lowers it to 1000).
+  minPositionValue?: number
 }
 
 async function nativeEntry(opts: Options = {}) {
@@ -112,6 +114,7 @@ async function nativeEntry(opts: Options = {}) {
     f.sqls.paper.prepare('UPDATE paper_accounts SET cash=?,initial_cash=? WHERE id=1').run(opts.cash, opts.cash)
     f.cfg.position.minPositionValue = 1000
   }
+  if (opts.minPositionValue != null) f.cfg.position.minPositionValue = opts.minPositionValue
   f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   f.kvs.set('ml:adaptive_params', JSON.stringify({ ...DEFAULT_ADAPTIVE_PARAMS, recent_accuracy_30d: .6,
     computed_at: S + 'T14:40:00+08:00', provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false } }))
@@ -475,22 +478,63 @@ test('B2 entry: RED + P5 sizes name_cap as a fixed share of E and sizes the new 
   } finally { x.f.close() }
 })
 
+// Wei 12/07: minPositionValue sizes the position. A whole-lot first fill under it buys when the L4 authorization
+// (first lot + odd-lot continuation) reaches it at the limit price, and the gate records why.
+function assertMinPositionByAuthorizedTotal(x: Awaited<ReturnType<typeof nativeEntry>>, minValue: number) {
+  const [buy, ...rest] = x.buys()
+  assert.ok(buy, JSON.stringify(marketEvents(x)))
+  assert.equal(rest.length, 0)
+  assert.equal(buy.shares % 1000, 0, 'the first order is whole lots')
+  assert.ok(buy.shares * buy.price < minValue, `first fill ${buy.shares * buy.price} is under the minimum`)
+  const auth = JSON.parse(buy.note).entry_authorization
+  assert.ok(auth.requestedShares > buy.shares, 'the odd-lot remainder is left to the continuation')
+  assert.ok(auth.requestedShares * auth.maxPrice >= minValue, `authorized ${auth.requestedShares} x ${auth.maxPrice}`)
+  const gate = x.events().find(e => e.reason === 'min_position_by_authorized_total')
+  assert.ok(gate, JSON.stringify(marketEvents(x)))
+  assert.match(JSON.parse(gate!.detail_json).detail, new RegExp(`authorized_shares=${auth.requestedShares};`))
+}
+
 // Wei 12/06 + 11/30: P7 multiplies on the share-of-E cap for new buys only; the plan's name_cap leaves P7 out.
-test('P7 entry under RED: the new buy is sized at the RED share of E x layer7ScaleRatio; the plan name_cap leaves P7 out', { skip }, async () => {
+// Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買. At 1M NAV the RED cap is ~52.6k, over the 30k minimum, and
+// x layer7ScaleRatio 0.3 it is ~15.8k, under it: the new buy is sized at minPositionValue (not allocator_budget_below_min)
+// and buys one lot now, its authorized odd-lot remainder after.
+test('P7 entry under RED: P7 shrinks the RED share of E down to minPositionValue, never to a buy stop; the plan name_cap leaves P7 out', { skip }, async () => {
   const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p7Streak: true })
   try {
     const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
     const redCap = shareOfE(RISK_CONFIG_FIXTURE.portfolio.redTargetExposure)
     assert.ok(Math.abs(account.risk_limits.name_cap - redCap) < 1e-12, String(account.risk_limits.name_cap))
+    const minValue = x.f.cfg.position.minPositionValue
+    assert.ok(redCap * account.nav >= minValue && redCap * x.f.cfg.circuit.layer7ScaleRatio * account.nav < minValue,
+      `fixture must put the RED cap over and the P7 cap under ${minValue}`)
     x.at('09:25:00')
     await x.run()
     const allocator = x.events().find(e => e.status === 'allocator_buy')
     assert.ok(allocator, JSON.stringify(marketEvents(x)))
     const detail = String(JSON.parse(allocator!.detail_json).detail)
     const p7Cap = Number(/max_pct_portfolio=([0-9.e-]+)/.exec(detail)![1])
-    assert.ok(Math.abs(p7Cap - redCap * x.f.cfg.circuit.layer7ScaleRatio) < 1e-12, detail)
+    assert.ok(p7Cap > redCap * x.f.cfg.circuit.layer7ScaleRatio && p7Cap < redCap, detail)
     const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
-    assert.ok(target > 0 && target <= p7Cap * account.nav + 1e-6, `target ${target} vs ${p7Cap} x NAV ${account.nav}`)
+    assert.ok(target >= minValue && target < minValue + 1, `target ${target} vs minPositionValue ${minValue}`)
+    const budget = Number(/budget=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(budget >= minValue, `budget ${budget} vs minPositionValue ${minValue}`)
+    assert.ok(!x.events().some(e => e.reason === 'allocator_budget_below_min'), JSON.stringify(marketEvents(x)))
+    assertMinPositionByAuthorizedTotal(x, minValue)
+  } finally { x.f.close() }
+})
+
+// Wei 12/07: a green L4 target of 35k at price 20 (437,500 NAV x the plan's 8% weight) buys one 20k lot now and the
+// rest as its continuation; before, the 20k first fill under the 30k minimum blocked it on every tick.
+test('Minimum position: a 35k L4 target at price 20 buys its first lot on the authorized total', { skip }, async () => {
+  const x = await nativeEntry({ cash: 437_500, minPositionValue: 30_000 })
+  try {
+    x.at('09:25:00')
+    await x.run()
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    assert.ok(allocator, JSON.stringify(marketEvents(x)))
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(String(JSON.parse(allocator!.detail_json).detail))![1])
+    assert.ok(target >= 30_000 && target < 40_000, String(target))
+    assertMinPositionByAuthorizedTotal(x, 30_000)
   } finally { x.f.close() }
 })
 

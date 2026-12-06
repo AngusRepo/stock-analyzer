@@ -516,6 +516,8 @@ def _precheck_blocks(bucket, prep: dict, aliases, builders) -> dict:
         except ValueError:
             continue  # not servable: its own reason code
     blocks = {}
+    if needed:  # same parallel prefetch as build_blocks (12/06: sequential reads hit the 900 s timeout)
+        bucket = mc.prefetched_reader(bucket, prep)
     for name in sorted(needed):
         field = _missing_prep_field(prep, name)
         if field:

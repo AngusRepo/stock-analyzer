@@ -2997,7 +2997,8 @@ def train_wf_tree_window(payload: dict) -> dict:
 
 # W4(a) market-conditioner challengers (app.market_conditioner): own functions and container pools,
 # so they never queue behind or ahead of the release models (R3). OOF only; no full-fit.
-@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+# 12/06: 900 s timed out on the sequential capture reads (now prefetched in parallel); 1800 s is headroom.
+@app.function(cpu=2, memory=4096, timeout=1800, scaledown_window=60, max_containers=1)
 def build_market_conditioner_block(payload: dict) -> dict:
     """Market blocks from the prep's sealed capture, off the 1-CPU/2-GB orchestrator."""
     _setup_env()
@@ -3006,7 +3007,7 @@ def build_market_conditioner_block(payload: dict) -> dict:
     return build_blocks(storage.Client().bucket(_get_gcs_bucket_name()), payload["prep_manifest"])
 
 
-@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+@app.function(cpu=2, memory=4096, timeout=1800, scaledown_window=60, max_containers=1)
 def precheck_market_conditioner_release(payload: dict) -> dict:
     """N13 pre-seal precheck (read-only): can each servable challenger's arm build and cover its
     full-fit block from the release prep? payload: dataset_snapshot {manifest_path, manifest_checksum},

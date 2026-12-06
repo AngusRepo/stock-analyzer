@@ -280,3 +280,65 @@ def test_every_input_is_bound_to_the_prep_manifest(tamper, error):
     blocks = mc.build_blocks(bucket, prep)
     assert error in blocks["capture_extra"]["error"]
     assert mc.conditioner_for_arm("mkt16", blocks)[0] is None
+
+
+class CountingBucket(Bucket):
+    """Counts the underlying GETs per object name."""
+    name = "fixture-bucket"
+
+    def __init__(self, values):
+        super().__init__(values)
+        self.gets = {}
+
+    def blob(self, name):
+        inner, gets = super().blob(name), self.gets
+
+        class Blob:
+            def download_as_bytes(self, **kw):
+                gets[name] = gets.get(name, 0) + 1
+                return inner.download_as_bytes(**kw)
+        Blob.name = name
+        return Blob()
+
+
+def _with_calendar(values):
+    """The capture's training_calendar.json, naming per-month files the prefetch should fetch."""
+    sources = [{"market": "TWSE", "month": "2026-01"}, {"market": "TPEX", "month": "2026-01"}]
+    for item in sources:
+        values[f"{PRICE_ROOT}/official_calendar/{item['market']}-{item['month']}.json"] = b"{}"
+    values[f"{PRICE_ROOT}/training_calendar.json"] = json.dumps({"sources": sources}).encode()
+
+
+def test_build_blocks_prefetches_each_capture_file_once_and_shares_it(monkeypatch):
+    # 12/06: two builders read the same ~1,606 breadth files one GET at a time and the 900 s Modal function
+    # timed out. They are fetched once, in parallel, and every builder reads the shared copy.
+    bucket, prep, days = capture()
+    _with_calendar(bucket.values)
+    counting = CountingBucket(bucket.values)
+
+    def history_reads_breadth(b, p):
+        for day in days:  # read_market_history reads the same breadth files before capture_extra does
+            b.blob(f"{PRICE_ROOT}/official_breadth/{day}.json").download_as_bytes()
+        from tests.test_market_conditioner import history_block
+        return history_block(days)
+    monkeypatch.setitem(mc.BLOCK_BUILDERS, "history", history_reads_breadth)
+    blocks = mc.build_blocks(counting, prep)
+    reference = mc.build_extra_block(Bucket(bucket.values), prep)
+    assert blocks["capture_extra"]["block_sha256"] == reference["block_sha256"]
+    breadth = [n for n in counting.gets if "/official_breadth/" in n]
+    assert len(breadth) == len(days) and all(counting.gets[n] == 1 for n in breadth)
+    assert counting.gets[f"{PRICE_ROOT}/official_calendar/TWSE-2026-01.json"] == 1
+
+
+def test_a_failed_prefetch_leaves_the_builders_reading_as_before(monkeypatch):
+    bucket, prep, _ = capture()  # no training_calendar.json: the prefetch cannot list its files
+    monkeypatch.setitem(mc.BLOCK_BUILDERS, "history", lambda b, m: {"block_sha256": "h"})
+    blocks = mc.build_blocks(bucket, prep)
+    assert blocks["capture_extra"]["block_sha256"] == mc.build_extra_block(bucket, prep)["block_sha256"]
+
+
+def test_the_prefetch_never_skips_the_checksum_check():
+    bucket, prep, _ = capture()
+    _with_calendar(bucket.values)
+    bucket.values[f"{PRICE_ROOT}/official_breadth/2026-02-01.json"] = b"{}"
+    assert "breadth_checksum_mismatch" in mc.build_blocks(bucket, prep)["capture_extra"]["error"]

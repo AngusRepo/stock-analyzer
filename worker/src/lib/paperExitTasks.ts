@@ -1343,9 +1343,13 @@ export async function pollIntradayStopLoss(
         const minute = await loadCanonicalIntradayMinuteBars(env, pos.symbol, intradayToday)
         const advice = assessOr15VwapHolding(minute.bars, paperExecutionNow())
         if (advice) {
+          // `+account_id` keeps the planner off idx_paper_execution_events_account_created: paper D1 has no
+          // sqlite_stat1, and account 1 is the whole table (~337K rows per call on 2026-12-04). With it the
+          // query searches the symbol index (106–717 rows for the 12/04 holdings). The CAST keeps a
+          // string-bound account id matching, since `+` drops the column's INTEGER affinity.
           const latest = await paperDomainDatabase(env).prepare(`
             SELECT detail_json FROM paper_execution_events
-             WHERE account_id=? AND trade_date=? AND symbol=? AND source='or15_vwap_holding_v1'
+             WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND symbol=? AND source='or15_vwap_holding_v1'
              ORDER BY id DESC LIMIT 1
           `).bind(paperAccountId(), intradayToday, pos.symbol).first<{ detail_json: string | null }>()
           if (Number(parseJsonObject(latest?.detail_json)?.barCloseMs) !== advice.barCloseMs) {

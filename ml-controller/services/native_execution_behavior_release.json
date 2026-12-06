@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:9eb1edb6abbfc1cb57853144dc8e7dc69c96c369b2c230305ad6f49d17adb7a7",
+  "execution_owner_version": "native-paper-v1:9a93a378bc91b825aeb76ece6816bd7b67da1ae73e8582c24eb95bd51a652476",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-04 AskUserQuestion: #427 加進 12/4 班; #430 加進 12/4 班; #429 Grafana merge，并進我的那次手動發布; 4 張已驗證的 re-pin 卡, A-int 費用 link 程式, 修 main 上的時間炸彈測試 加進今天收盤後 new-grant 班; go，建整合分支並開 PR",
+  "authorization": "Wei 2026-12-04 AskUserQuestion: 今晚寫好，12/6 同班上; 12/6 研究臂停後上",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261204"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:or15-20261206"
 }

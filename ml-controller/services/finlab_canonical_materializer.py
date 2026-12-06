@@ -2765,14 +2765,83 @@ def taxonomy_prune_skip_log_statements(
     return statements
 
 
-def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[str, list[Any]]]:
+LINEAGE_REF_TABLES = frozenset({
+    "canonical_regime_context_daily",
+    "canonical_broker_rank_daily",
+    "canonical_chip_daily",
+    "canonical_broker_flow_daily",
+    "canonical_fundamental_features",
+})
+"""Market migration 0016 (MK-3): these tables store lineage_id plus LINEAGE_REF_PLACEHOLDER.
+
+canonical_market_daily stays inline: priceHorizonProjection.ts reads its lineage_json as a
+native identity input.
+"""
+LINEAGE_REF_PLACEHOLDER = "{}"
+
+
+def canonical_lineage_id(lineage_json: str) -> str:
+    """Content address of one lineage; a replay of the same run reuses its row."""
+    return hashlib.sha256(lineage_json.encode("utf-8")).hexdigest()[:24]
+
+
+def canonical_lineage_select_sql(alias: str) -> str:
+    """Row lineage for a reader that joins canonical_lineage_runs l ON l.lineage_id=<alias>.lineage_id.
+
+    A writer that sets lineage_json itself (twseApi.ts, finlab_macro_context_snapshot.py) leaves a
+    stale lineage_id behind, so only the placeholder defers to the shared copy.
+    """
+    return (
+        f"CASE WHEN {alias}.lineage_id IS NOT NULL AND {alias}.lineage_json='{LINEAGE_REF_PLACEHOLDER}' "
+        f"THEN l.lineage_json ELSE {alias}.lineage_json END"
+    )
+
+
+def _with_lineage_refs(rows: list[dict[str, Any]], runs: dict[str, str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        lineage = row.get("lineage_json")
+        if not isinstance(lineage, str) or lineage in ("", LINEAGE_REF_PLACEHOLDER):
+            out.append({**row, "lineage_id": None})
+            continue
+        lineage_id = canonical_lineage_id(lineage)
+        runs.setdefault(lineage_id, lineage)
+        out.append({**row, "lineage_json": LINEAGE_REF_PLACEHOLDER, "lineage_id": lineage_id})
+    return out
+
+
+def build_d1_upsert_statements(
+    outputs: FinLabCanonicalOutputs,
+    *,
+    lineage_refs: bool = False,
+) -> list[tuple[str, list[Any]]]:
     """Build D1 upsert statements for row-level FinLab canonical materialization.
 
     This is intentionally separate from materialization so local smoke tests can
     validate output without remote writes. Production CPD should call it only
     through an explicit apply step.
+
+    lineage_refs (market migration 0016 applied): LINEAGE_REF_TABLES rows carry lineage_id and
+    the placeholder, and one canonical_lineage_runs row per distinct lineage is inserted ahead of
+    them. Receipt checksums still hash the full output rows, so they do not change.
     """
     statements: list[tuple[str, list[Any]]] = []
+    lineage_runs: dict[str, str] = {}
+
+    def _canonical_row_statements(
+        table: str,
+        rows: list[dict[str, Any]],
+        columns: list[str],
+        conflict_columns: list[str],
+        update_columns: list[str],
+        **kwargs: Any,
+    ) -> list[tuple[str, list[Any]]]:
+        if lineage_refs and table in LINEAGE_REF_TABLES:
+            rows = _with_lineage_refs(rows, lineage_runs)
+            columns = [*columns, "lineage_id"]
+            update_columns = [*update_columns, "lineage_id"]
+        return _row_statements(table, rows, columns, conflict_columns, update_columns, **kwargs)
+
     # Preserve IDs, pinning, watchlists, taxonomy and delisting history.
     listing_statements = _row_statements(
         "stocks", outputs.security_master,
@@ -2841,7 +2910,7 @@ def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[st
         # keep the stored values rather than erase correct history inside the upsert window.
         keep_when_null=("adj_open", "adj_high", "adj_low", "adj_close"),
     ))
-    statements.extend(_row_statements(
+    statements.extend(_canonical_row_statements(
         "canonical_chip_daily",
         outputs.canonical_chip_daily,
         [
@@ -3031,7 +3100,7 @@ def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[st
             "as_of_date",
         ],
     ))
-    statements.extend(_row_statements(
+    statements.extend(_canonical_row_statements(
         "canonical_regime_context_daily",
         outputs.canonical_regime_context_daily,
         ["date", "dataset", "field", "category", "value", "text_value", "source", "lineage_json", "as_of_date"],
@@ -3072,7 +3141,7 @@ def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[st
             "as_of_date",
         ],
     ))
-    statements.extend(_row_statements(
+    statements.extend(_canonical_row_statements(
         "canonical_fundamental_features",
         outputs.canonical_fundamental_features,
         [
@@ -3230,20 +3299,29 @@ def build_d1_upsert_statements(outputs: FinLabCanonicalOutputs) -> list[tuple[st
         required_columns=["stock_id", "period", "source"],
         rows_per_statement=10,
     ))
-    statements.extend(_row_statements(
+    statements.extend(_canonical_row_statements(
         "canonical_broker_flow_daily",
         outputs.canonical_broker_flow_daily,
         ["stock_id", "date", "market_segment", "buy_shares", "sell_shares", "net_shares", "dominant_net_shares", "gross_imbalance_shares", "estimated_amount", "broker_count", "concentration", "source", "lineage_json", "as_of_date"],
         ["stock_id", "date", "source"],
         ["market_segment", "buy_shares", "sell_shares", "net_shares", "dominant_net_shares", "gross_imbalance_shares", "estimated_amount", "broker_count", "concentration", "lineage_json", "as_of_date"],
     ))
-    statements.extend(_row_statements(
+    statements.extend(_canonical_row_statements(
         "canonical_broker_rank_daily",
         outputs.canonical_broker_rank_daily,
         ["stock_id", "date", "market_segment", "rank_side", "rank_no", "broker_code", "broker_name", "buy_lots", "sell_lots", "net_lots", "source", "lineage_json", "as_of_date"],
         ["stock_id", "date", "source", "rank_side", "rank_no"],
         ["market_segment", "broker_code", "broker_name", "buy_lots", "sell_lots", "net_lots", "lineage_json", "as_of_date"],
     ))
+    if lineage_runs:
+        # Ahead of the data rows, so no applied chunk references a lineage_id still unwritten.
+        statements[:0] = _row_statements(
+            "canonical_lineage_runs",
+            [{"lineage_id": key, "lineage_json": value} for key, value in sorted(lineage_runs.items())],
+            ["lineage_id", "lineage_json"],
+            ["lineage_id"],
+            [],
+        )
     statements.extend(_taxonomy_stale_row_cleanup_statements(outputs.finlab_taxonomy_tags))
     taxonomy_snapshot = {
         "materialization_id": outputs.generated_at,

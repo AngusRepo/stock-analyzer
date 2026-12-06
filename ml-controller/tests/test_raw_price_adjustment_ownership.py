@@ -15,7 +15,9 @@ def test_raw_quote_upsert_preserves_canonical_adjustment(source):
  values=[1,"2026-08-24",101,103,99,102,1000]
  if sql.count("?")==8:values.append(101.5)
  db.execute(sql,values)
- assert db.execute("SELECT close,adj_close FROM stock_prices").fetchone()==(102,387.9)
+ # twseApi upserts the raw quote; stocks.ts (US Yahoo since 12/3) only fills dates with no row.
+ expected_close=100 if source.endswith("stocks.ts") else 102
+ assert db.execute("SELECT close,adj_close FROM stock_prices").fetchone()==(expected_close,387.9)
  values[1]="2026-08-25";db.execute(sql,values)
  assert db.execute("SELECT adj_close FROM stock_prices WHERE date='2026-08-25'").fetchone()==(None,)
 

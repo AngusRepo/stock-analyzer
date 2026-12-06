@@ -150,8 +150,38 @@ def prepare_policy_risk_packet(*,raw_config,merged_config,risk_config,risk_field
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def prepare_policy_fees_packet(*,raw_config,merged_config,risk_config,fees_fields,engineering_receipt,source_reference):
+    """A fees link: add absent trading:config.fees fields (Wei 12/2: commissionDiscountFactor, the L4
+    decision commission net of the month-end rebate). Only trading:config is written; the policy and
+    risk_config stay. First link: the live raw/merged trading:config and raw risk_config; a later link
+    passes the previous packet's next_config / next_merged_config / next_risk_config.
+
+    The factor must equal strategy_ab.FEE_TERMS['discount_factor'] (validate_fees_fields): the
+    monthly OOF gate (r33_monthly_lifecycle.gate_round_trip_cost, Wei 12/2), the monthly calibration
+    cost (#390) and the A/B rebate terms read FEE_TERMS, not this field."""
+    from services.l4_policy_activation import apply_fees_fields, fees_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    activation,next_merged=fees_change_document(merged_config,fees_fields=fees_fields,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_fees_raw_policy_not_merged_policy')
+    next_raw=apply_fees_fields(raw_config,fees_fields)
+    # The Worker merges fees as {...defaults, ...raw.fees}: the raw write must show exactly the merged change.
+    if any(next_merged['fees'].get(k)!=v for k,v in next_raw['fees'].items()):
+        raise ValueError('l4_policy_fees_raw_not_merged_fees')
+    return {'schema_version':'l4-policy-fees-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
 POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4-policy-risk-packet-v1',
-    'l4-policy-opb-packet-v1')
+    'l4-policy-opb-packet-v1','l4-policy-fees-packet-v1','l4-policy-allocation-packet-v1')
 
 
 def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_reference):
@@ -194,6 +224,42 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
     next_raw={**deepcopy(raw_config),'l4Distribution':deepcopy(next_merged['l4Distribution'])}
     return {'schema_version':'l4-policy-opb-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_allocation_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):
+    """A link that removes the alphaFramework.allocation copies of v2-owned allocator knobs (NEW-H1f).
+
+    Only trading:config is written; the policy and risk_config stay. The merged view is the Worker
+    readback the grant pins, so the Worker must no longer default these keys before this link is
+    activated (otherwise the merged readback keeps them and the step fails its readback). Starts at
+    the live step or continues a chain like prepare_policy_opb_packet."""
+    from services.l4_policy_activation import allocation_removal_document
+    from services.paired_nav_journal import digest as approval_digest
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_allocation_raw_policy_not_merged_policy')
+    activation,next_merged=allocation_removal_document(merged_config,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw=deepcopy(raw_config)
+    raw_allocation=(next_raw.get('alphaFramework') or {}).get('allocation')
+    if not isinstance(raw_allocation,dict):
+        raise ValueError('l4_policy_allocation_raw_allocation_missing')
+    # Raw KV may hold either alias of a knob (the Worker merge reads camel ?? snake): remove every alias, so
+    # the written document cannot keep a copy the merged view no longer shows.
+    from services.l4_policy_activation import V2_OWNED_ALLOCATION_ALIASES
+    aliases=[alias for pair in V2_OWNED_ALLOCATION_ALIASES.values() for alias in pair]
+    if not any(alias in raw_allocation for alias in aliases):
+        raise ValueError('l4_policy_allocation_raw_nothing_to_remove')
+    for alias in aliases:
+        raw_allocation.pop(alias,None)
+    return {'schema_version':'l4-policy-allocation-packet-v1','activation':activation,
         'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
         'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
         'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),

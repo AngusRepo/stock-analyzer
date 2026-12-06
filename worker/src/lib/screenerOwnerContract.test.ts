@@ -121,8 +121,9 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
   )
   assert(!tradingRestrictions.includes("  'attention',\n"), 'attention must not be listed in hard restriction types')
   assert(!tradingRestrictions.includes("  'disposition',\n"), 'disposition must be hard by source/type logic, not by broad static fallback')
-  assert(updateOrchestrator.includes('fetchPunishedStocks'), 'market data update must refresh punished-stock cache, not leave screener as the only owner')
-  assert(updateOrchestrator.includes('market:punished_stocks'), 'market data update must write punished-stock KV for downstream gates')
+  assert(updateOrchestrator.includes('refreshOfficialTradingRestrictions(env, today)'), 'market data update must refresh the official restriction lists, not leave screener as the only owner')
+  assert(!updateOrchestrator.includes("KV.put('market:punished_stocks'") && !updateOrchestrator.includes("KV.put('market:attention_stocks'"),
+    'refreshOfficialTradingRestrictions is the single writer of the official restriction KV lists')
   assert(pendingBuyOrchestrator.includes('loadTradingRestrictionBuckets'), 'morning setup restricted gate must use shared hard/risk restriction buckets')
   assert(pendingBuyOrchestrator.includes('TRADING_ATTENTION_DEBATE_REQUIRED'), 'attention stocks must become debate-required risk evidence, not hard rejects')
   assert(pendingBuyOrchestrator.includes('trading_attention_risk_evidence'), 'morning setup must preserve attention-stock provenance in pending-buy watch points')

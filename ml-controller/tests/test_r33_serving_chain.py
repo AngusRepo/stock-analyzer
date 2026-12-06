@@ -34,6 +34,8 @@ def _chain(stale=None, extra=None):
 
 def test_round_trip_cost_is_entry_plus_exit_from_the_fees_owner():
     assert COST == pytest.approx(0.00585)
+    # Decision cost once the fees link writes the 2.5 discount (Wei 12/2): rebated commission both legs, plus tax.
+    assert r33_ensemble.round_trip_cost({**FEES, "commissionDiscountFactor": .25}) == pytest.approx(0.0037125)
     with pytest.raises(ValueError, match="r33_round_trip_cost_invalid"):
         r33_ensemble.round_trip_cost({"commission": 0, "tax": 0})
 

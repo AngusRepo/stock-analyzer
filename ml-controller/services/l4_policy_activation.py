@@ -7,11 +7,15 @@ v2 policy, e.g. the cost objective. `l4-policy-risk-change-v1` adds named absent
 `trading:risk_config` fields (add-only, policy unchanged), e.g. C-1
 position.minCorrelationOverlap, which the Worker reads from KV only. `l4-policy-opb-schema-change-v1`
 replaces the OPB block of a v2 relative-arms (v2) policy with an explicit v3 selection block
-(every v3 knob written out; constraints, artifact and the rest of the policy unchanged). One release stages a chain of them as P1..Pn
+(every v3 knob written out; constraints, artifact and the rest of the policy unchanged).
+`l4-policy-fees-change-v1` adds named absent `trading:config.fees` fields (add-only, policy and
+risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on the commission net
+of the month-end rebate). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
 step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
 from copy import deepcopy
+import math
 
 from services.paired_nav_journal import digest
 
@@ -19,7 +23,17 @@ SCHEMA = 'l4-policy-activation-v2'
 CHANGE_SCHEMA = 'l4-policy-constraints-change-v1'
 RISK_SCHEMA = 'l4-policy-risk-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA)
+FEES_SCHEMA = 'l4-policy-fees-change-v1'
+ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA)
+# trading:config.fees fields a fees link may add: decision inputs only. The charged rates
+# (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
+FEES_FIELDS = frozenset({'commissionDiscountFactor'})
+# alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
+# (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
+V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
+    'risk_aversion': ('riskAversion', 'risk_aversion'), 'turnover_penalty': ('turnoverPenalty', 'turnover_penalty'),
+    'l2_penalty': ('l2Penalty', 'l2_penalty')}
 # The allocator's history window stays with the v2 activation (it must match the capture).
 FIXED_CONSTRAINTS = frozenset({'return_history_lookback_sessions'})
 # Worker legacy constants the circuit layers use until circuit.positionScales
@@ -174,6 +188,40 @@ def next_opb_policy(l4, opb):
     return policy
 
 
+def next_allocation_config(trading_config):
+    """trading:config without the allocation copies of v2-owned knobs; the v2 policy keeps every owner value."""
+    from services.l4_opb_selection import is_v2, validate_constraints
+    l4 = trading_config.get('l4Distribution')
+    if not is_v2(l4) or l4.get('scope') != 'paper':
+        raise _fail('allocation_removal_source_not_v2')
+    constraints = validate_constraints(l4['constraints'])
+    if set(V2_OWNED_ALLOCATION_ALIASES) - set(constraints):
+        raise _fail('allocation_removal_owner_missing')
+    allocation = (trading_config.get('alphaFramework') or {}).get('allocation')
+    if not isinstance(allocation, dict):
+        raise _fail('allocation_removal_source')
+    removed = sorted(alias for aliases in V2_OWNED_ALLOCATION_ALIASES.values() for alias in aliases if alias in allocation)
+    if not removed:
+        raise _fail('allocation_removal_nothing_to_remove')
+    config = deepcopy(trading_config)
+    for alias in removed:
+        del config['alphaFramework']['allocation'][alias]
+    return config, removed
+
+
+def allocation_removal_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    config, removed = next_allocation_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {'schema_version': ALLOCATION_REMOVAL_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'removed_allocation_keys': removed,
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': l4['opb']['approved_policy_identity'],
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
 def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, source_reference):
     old = trading_config.get('l4Distribution')
     l4 = next_opb_policy(old, opb)
@@ -223,6 +271,54 @@ def risk_change_document(trading_config, risk_config, *, risk_fields, engineerin
         'previous_risk_config_checksum': digest(risk_config), 'next_risk_config_checksum': digest(risk),
         'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
     return activation, risk
+
+
+def validate_fees_fields(fields):
+    """{key: value} a fees link adds: known keys only; commissionDiscountFactor a number in (0, 1]
+    (the Worker validateTradingConfig domain) and equal to strategy_ab.FEE_TERMS['discount_factor'].
+    The monthly OOF gate and the A/B rebate terms take the discount from FEE_TERMS, so the decision
+    factor stays on that one value; checked on prepare, grant validation and activation alike."""
+    from services.strategy_ab import FEE_TERMS
+    if not isinstance(fields, dict) or not fields or set(fields) - FEES_FIELDS:
+        raise _fail('fees_fields')
+    if 'commissionDiscountFactor' in fields:
+        factor = fields['commissionDiscountFactor']
+        if not (type(factor) in (int, float) and math.isfinite(factor) and 0 < factor <= 1):
+            raise _fail('fees_commission_discount_factor_range')
+        if factor != FEE_TERMS['discount_factor']:
+            raise _fail('fees_discount_not_fee_terms')
+    return fields
+
+
+def apply_fees_fields(config, fields):
+    """Add absent trading:config.fees fields to the raw KV or the merged view; a present value never moves."""
+    validate_fees_fields(fields)
+    result = deepcopy(config)
+    fees = result.setdefault('fees', {})
+    if not isinstance(fees, dict):
+        raise _fail('fees_section')
+    for key, value in fields.items():
+        if key in fees:
+            raise _fail('fees_field_present:' + key)
+        fees[key] = deepcopy(value)
+    return result
+
+
+def fees_change_document(trading_config, *, fees_fields, engineering_receipt_checksum, source_reference):
+    """Fees link: add absent trading:config.fees fields; the policy and risk_config stay."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('fees_change_source_policy')
+    config = apply_fees_fields(trading_config, fees_fields)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    activation = {'schema_version': FEES_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'fees_added_fields': deepcopy(fees_fields),
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_fees_checksum': digest(trading_config.get('fees')), 'next_fees_checksum': digest(config['fees']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
 
 
 def declared_risk_fields(activation):
@@ -291,6 +387,11 @@ def expected_configuration(state, activation):
     elif activation.get('schema_version') == OPB_CHANGE_SCHEMA:
         l4 = next_opb_policy(trading.get('l4Distribution'), activation.get('opb'))
         config, next_risk = {**deepcopy(trading), 'l4Distribution': l4}, deepcopy(risk)
+    elif activation.get('schema_version') == ALLOCATION_REMOVAL_SCHEMA:
+        config, removed = next_allocation_config(trading)
+        if activation.get('removed_allocation_keys') != removed:
+            raise _fail('allocation_removal')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == RISK_SCHEMA:
         l4 = trading.get('l4Distribution')
         if not isinstance(l4, dict) or l4.get('scope') != 'paper':
@@ -303,6 +404,16 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('risk_change')
         config = deepcopy(trading)
+    elif activation.get('schema_version') == FEES_SCHEMA:
+        l4 = trading.get('l4Distribution')
+        if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+            raise _fail('fees_change_source_policy')
+        config = apply_fees_fields(trading, activation.get('fees_added_fields'))
+        if (activation.get('previous_fees_checksum') != digest(trading.get('fees'))
+                or activation.get('next_fees_checksum') != digest(config['fees'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('fees_change')
+        next_risk = deepcopy(risk)
     else:
         raise _fail('schema')
     if (activation.get('next_policy_checksum') != digest(l4)

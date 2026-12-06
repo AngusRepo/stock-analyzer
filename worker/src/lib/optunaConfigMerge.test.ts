@@ -169,6 +169,20 @@ assert.throws(
   }
 }
 
+// CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS: neither retired knob comes back through an Optuna payload (either spelling).
+{
+  const current = structuredClone(DEFAULT_TRADING_CONFIG) as any
+  const riskOverlay = { highVolThreshold: 0.04, extremeVolSkipConfidenceMin: 0.5, extreme_vol_skip_confidence_min: 0.4,
+    liquidityLowVolume: 10, liquidity_low_volume: 20 }
+  const merged = mergeCompositeOptunaCandidate(current, { ...sources, alpha_framework: { riskOverlay } }, mergeAlphaFrameworkConfig)
+  const overlay = merged.config.alphaFramework.riskOverlay as any
+  assert.equal(overlay.highVolThreshold, 0.04)
+  for (const key of ['extremeVolSkipConfidenceMin', 'extreme_vol_skip_confidence_min', 'liquidityLowVolume', 'liquidity_low_volume'])
+    assert.ok(!(key in overlay), key)
+  assert.deepEqual(merged.skippedFields.map(f => f.field).filter(f => /SkipConfidence|skip_confidence/.test(f)).sort(),
+    ['alphaFramework.riskOverlay.extremeVolSkipConfidenceMin', 'alphaFramework.riskOverlay.extreme_vol_skip_confidence_min'])
+}
+
 // Overlay A (Wei 11/29): the relative liquidity ban is pre-registered (F15-F16) and never searched;
 // a legacy absolute threshold in an Optuna payload is dropped too.
 {
@@ -180,8 +194,8 @@ assert.throws(
   const overlay = merged.config.alphaFramework.riskOverlay as any
   assert.equal(overlay.liquidityThinVolume, 300_000, 'the thin tier still merges')
   assert.equal(overlay.liquidityPoolMedianRatio, 0.9, 'the live ratio is kept')
-  // The deprecated absolute threshold keeps the live value (carried, unread, until its removal change).
-  assert.equal(overlay.liquidityLowVolume, 50_000)
+  // The retired absolute threshold is never reintroduced by an Optuna payload.
+  assert.ok(!('liquidityLowVolume' in overlay))
   assert.ok(!('liquidity_low_volume' in overlay))
   const skipped = merged.skippedFields.filter(f => f.reason === 'trading_config_owns_liquidity_ban').map(f => f.field).sort()
   assert.deepEqual(skipped, ['alphaFramework.riskOverlay.liquidityLowVolume', 'alphaFramework.riskOverlay.liquidityPoolMedianRatio',

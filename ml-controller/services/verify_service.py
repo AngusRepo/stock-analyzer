@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -278,7 +279,7 @@ def rebuild_verification_labels(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     rows = load_predictions_for_verification_repair(start_date, end_date, limit=limit)
-    prepared = prepare_verification_updates(rows, load_market_risk())
+    prepared = prepare_verification_updates(rows)
     updates = prepared["verify_updates"]
     updated_ids = {int(update["id"]) for update in updates}
     stale_ids = [int(row["id"]) for row in rows if int(row["id"]) not in updated_ids]
@@ -300,12 +301,42 @@ def rebuild_verification_labels(
     }
 
 
-def load_market_risk() -> dict:
-    """Latest market_risk row for risk_level/risk_score stamping on verified predictions."""
+MARKET_RISK_ASOF_SQL = """
+SELECT date, risk_level, risk_score
+FROM market_risk
+WHERE date <= ?
+  AND date >= COALESCE((SELECT MAX(date) FROM market_risk WHERE date <= ?), ?)
+ORDER BY date ASC
+""".strip()
+
+
+def load_market_risk_asof(business_dates: list[str]) -> dict[str, dict]:
+    """Map each business date to the last market_risk row dated on or before it.
+
+    One indexed range read covers the whole batch: from the last row at or
+    before the earliest date up to the latest date. A date with no row on or
+    before it maps to nothing, so the caller stamps NULL instead of a later row.
+    """
+    wanted = sorted({str(d) for d in business_dates if d})
+    if not wanted:
+        return {}
     rows = CORE_D1_CLIENT.query(
-        "SELECT risk_level, risk_score FROM market_risk ORDER BY date DESC LIMIT 1"
+        MARKET_RISK_ASOF_SQL,
+        params=[wanted[-1], wanted[0], wanted[0]],
     )
-    return rows[0] if rows else {}
+    ordered = sorted((row for row in rows if row.get("date")), key=lambda row: str(row["date"]))
+    risk_dates = [str(row["date"]) for row in ordered]
+    resolved: dict[str, dict] = {}
+    for business_date in wanted:
+        index = bisect_right(risk_dates, business_date) - 1
+        if index >= 0:
+            row = ordered[index]
+            resolved[business_date] = {
+                "date": risk_dates[index],
+                "risk_level": row.get("risk_level"),
+                "risk_score": row.get("risk_score"),
+            }
+    return resolved
 
 
 def load_bars_for_prediction(stock_id: int, generated_at: str, prediction_date: str | None = None) -> list[dict]:
@@ -579,8 +610,12 @@ def clear_verification_labels(prediction_ids: list[int]) -> int:
     return result.get("changes_total", 0)
 
 
-def prepare_verification_updates(pending: list[dict], market_risk: dict) -> dict:
-    """Simulate pending predictions and return batched D1/ARF update payloads."""
+def prepare_verification_updates(pending: list[dict]) -> dict:
+    """Simulate pending predictions and return batched D1/ARF update payloads.
+
+    Each row is stamped with the market risk as of its own prediction date,
+    never the latest row at verification time.
+    """
     updates: list[dict] = []
     arf_batch: list[dict] = []
     errors: list[str] = []
@@ -588,6 +623,13 @@ def prepare_verification_updates(pending: list[dict], market_risk: dict) -> dict
     skipped_immature_bars = 0
     skipped_no_update = 0
     bars_by_stock = load_bars_for_predictions(pending)
+    business_dates: list[str] = []
+    for pred in pending:
+        try:
+            business_dates.append(_prediction_bar_start(pred))
+        except (KeyError, TypeError, ValueError):
+            continue  # reported per row in the loop below
+    market_risk_by_date = load_market_risk_asof(business_dates)
 
     for pred in pending:
         try:
@@ -604,7 +646,7 @@ def prepare_verification_updates(pending: list[dict], market_risk: dict) -> dict
                 continue
             result = verify_single_prediction(
                 pred,
-                market_risk,
+                market_risk_by_date.get(look_from) or {},
                 bars_override=pred_bars,
             )
             if result is None:
@@ -1021,7 +1063,7 @@ def run_verify_pipeline(lookback_days: int = 5, limit: int = 200) -> dict:
             "verification_workset_truncated": workset["truncated"],
         }
 
-    prepared = prepare_verification_updates(pending, load_market_risk())
+    prepared = prepare_verification_updates(pending)
     updates = prepared["verify_updates"]
 
     # Write back all at once (batch)

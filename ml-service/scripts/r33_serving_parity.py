@@ -351,9 +351,11 @@ def load_manifest(manifest: str | None) -> dict:
 # the branch must return, not against the base.
 _SEVEN = ["LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
 _EIGHT = ["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
-_SLOTS = [*_EIGHT, *(f"{m}_{a}" for m in ("LightGBM", "ExtraTrees", "TabM") for a in ("MKT0", "MKT9", "MKT16"))]
+# R33_SLOT_ORDER: the TimeXer slots, ALSTM, then the allow-listed challengers (Wei 2026-12-06).
+_SLOTS = [*_EIGHT, "ALSTM", "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
+          "ExtraTrees_MKT18", "LightGBM_NOETF"]
 BY_DESIGN_ROSTERS = {"seven_families": _SEVEN, "sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
-                     "challenger": ["LightGBM", "ExtraTrees", "LightGBM_MKT9", "ExtraTrees_MKT16"]}
+                     "challenger": ["LightGBM", "ExtraTrees", "LightGBM_MKT0", "ExtraTrees_MKT16"]}
 _CHALLENGER_COMPLETE = "error:alpha_roster_challenger_requires_r33_roster"
 BY_DESIGN_EXPECTED = {
     "by_design:model_order:seven_families:False": _EIGHT,
@@ -457,7 +459,7 @@ def main() -> int:
     dynamic = run_dynamic(args.base, args.manifest or None)
     covered = {"model_order", "validate_order", "PROFILES131", "R33_PROFILE", "R33_MODELS",
                # R33 monthly roster: production rosters/pools compared, new rosters checked by design.
-               "R33_EXCLUDED_MODELS", "R33_CORE4_MODELS", "R33_COHORT_MODEL_SETS", "R33_CHALLENGER_ARMS",
+               "R33_EXCLUDED_MODELS", "R33_CORE4_MODELS", "R33_COHORT_MODEL_SETS", "R33_RETIRED_CHALLENGER_SLOTS",
                "R33_CHALLENGER_BASE", "R33_CHALLENGER_MODELS", "R33_CHALLENGER_SLOTS", "R33_SLOT_ORDER",
                "R33_CANDIDATE_MODELS", "SERVABLE_MODELS", "NEURALFORECAST_MODELS", "serving_roster_order",
                "r33_slot_order", "_pool_model_order", "_require_model_pool_contract",

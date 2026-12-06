@@ -85,7 +85,8 @@ test('assessSwingEntry uses the latched range instead of the recomputed one', ()
   const prior = Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 3 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 }))
   const base: SwingEntryInput = { tradeDate: date, nowMs: open + 20 * MIN, label: 'start', bars, benchmarkBars: bars.map(b => ({ ...b, open: 100, high: 100, low: 100, close: 100 })),
     previousClose: 100, benchmarkPreviousClose: 100, benchmarkPriorCloses: prior, previousSession: '2026-10-01', quote: { price: 101, observedAtMs: open + 20 * MIN },
-    limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true }
+    limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
+    quoteMaxAgeMs: 90_000, entryDeadlineMs: null }
   const computed = assessSwingEntry(base)
   assert.equal(computed.action, 'pass'); assert.equal(computed.orHigh, 101); assert.equal(computed.orLow, 99)
   const latched = assessSwingEntry({ ...base, orRange: { high: 101.5, low: 98.5 } })

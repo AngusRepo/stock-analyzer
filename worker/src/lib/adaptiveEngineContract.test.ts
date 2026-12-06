@@ -21,7 +21,7 @@ class FakeKV {
   }
 }
 
-function makeFakeDb(calls: Array<{ sql: string; binds: unknown[] }>) {
+function makeFakeDb(calls: Array<{ sql: string; binds: unknown[] }>, riskRow: Record<string, unknown> | null = { date: '2026-06-08', risk_score: 80, risk_level: 'red' }) {
   return {
     prepare(sql: string) {
       const call = { sql, binds: [] as unknown[] }
@@ -56,7 +56,7 @@ function makeFakeDb(calls: Array<{ sql: string; binds: unknown[] }>) {
             const checksum = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
             return { run_date: '2026-06-08', state_json: state, state_checksum: checksum }
           }
-          if (sql.includes('FROM market_risk')) return { risk_score: 80, risk_level: 'red' }
+          if (sql.includes('FROM market_risk')) return riskRow
           if (sql.includes('SUM(correct_count)')) return { avg_acc: 0.5, sample_count: 120, model_count: 3 }
           return null
         },
@@ -99,6 +99,7 @@ void (async () => {
   kv.store.set('trading:config', JSON.stringify({
     signal: { buySignalScore: 0.51 },
     exit: SWING_EXIT_KV,
+    position: { maxPositions: 5 },
     L2_formula: {
       confidence_risk_mult: 0.01,
       confidence_perf_mult: 0.01,
@@ -174,6 +175,11 @@ void (async () => {
     }, { refreshLedger: false })
 
     assert(summary === 'adaptive ok', 'adaptive update should return controller summary')
+    const twToday = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+    const riskCalls = dbCalls.filter((call) => call.sql.includes('FROM market_risk'))
+    assert(riskCalls.length === 1 && riskCalls[0].sql.includes('WHERE date <= ?'), 'adaptive market risk must be read as of the run date')
+    assert(riskCalls[0].binds.length === 1 && riskCalls[0].binds[0] === twToday, 'daily adaptive run must read market risk as of the TW wall-clock date')
+    assert(requestBody.market.risk_score === 80 && requestBody.market.risk_level === 'red', 'risk-assess payload must carry the as-of market risk row')
     const modelAccuracyCalls = dbCalls.filter((call) => call.sql.includes('FROM model_accuracy'))
     assert(modelAccuracyCalls.length >= 3, 'adaptive update should query active-8 model_accuracy evidence')
     assert(modelAccuracyCalls.every((call) => call.sql.includes('model_name IN')), 'model_accuracy evidence queries must be scoped to active-8 models')
@@ -203,6 +209,30 @@ void (async () => {
     assert(persisted.bandit_context.ga_optimizer.promotion.level === 'L3', 'adaptive params must persist GA optimizer context')
     assert(persisted.bandit_context.ga_optimizer.applies_to_trading_config === false, 'persisted GA context must not imply direct trading config mutation')
     assert(persisted.bandit_context.ga_optimizer.effect_policy.scope === 'limited_capped_meta_policy_context', 'persisted GA context should keep capped effect scope')
+  } finally {
+    globalThis.fetch = originalFetch
+    invalidateAdaptiveCache()
+    invalidateConfigCache()
+  }
+
+  // No market_risk row on or before the run date: fail closed, never fall back to a later row or a default.
+  let controllerCalled = false
+  globalThis.fetch = (async () => {
+    controllerCalled = true
+    return new Response('{}', { status: 200 })
+  }) as typeof fetch
+  try {
+    const missingKv = new FakeKV()
+    missingKv.store = new Map(kv.store)
+    let failure = ''
+    await runAdaptiveUpdate({
+      DB: makeFakeDb([], null),
+      KV: missingKv as unknown as KVNamespace,
+      ML_CONTROLLER_URL: 'https://controller.example.com',
+      ML_CONTROLLER_SECRET: 'controller-secret',
+    }, { refreshLedger: false }).catch((error: Error) => { failure = error.message })
+    assert(failure.startsWith('adaptive_market_risk_missing:'), `missing as-of market risk must fail closed, got ${failure}`)
+    assert(!controllerCalled, 'missing as-of market risk must not reach the controller')
   } finally {
     globalThis.fetch = originalFetch
     invalidateAdaptiveCache()

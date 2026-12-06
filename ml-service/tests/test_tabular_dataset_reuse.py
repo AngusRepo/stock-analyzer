@@ -166,7 +166,7 @@ def test_only_the_market_challenger_reuses(monkeypatch):
     with pytest.raises(Stop):
         tabm.train_tabm_universal({"epochs": 1})
     with pytest.raises(Stop):
-        tabm.train_tabm_universal({"epochs": 1}, market_conditioner={"alias": "TabM_MKT0", "conditioner": {}})
+        tabm.train_tabm_universal({"epochs": 1}, market_conditioner={"alias": "TabM_MKT9", "conditioner": {}})
     assert calls == ["fresh", "reused"]
 
 
@@ -208,7 +208,7 @@ def test_folds_on_the_reused_prep_train_exactly_as_on_a_fresh_load(monkeypatch):
             "test_end": DAYS[test_end], "feature_semantic_version": FEATURE131_SEMANTIC, "generation_mode": "purged_oof",
             "cohort_id": "c", "fold_id": "w1", "output_model_version": "c-w1", "gcs_prefix": "p", "batch_count": 1,
             "epochs": 1, "feature_release_mode": "approved_full131_v1"},
-            market_conditioner={"alias": "TabM_MKT0", "conditioner": {}})
+            market_conditioner={"alias": "TabM_MKT9", "conditioner": {}})
         (key,) = [k for k in oof.values if "/oof/" in k]
         return _oof_digest(oof.values.pop(key))
 

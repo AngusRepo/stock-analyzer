@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from services import d1_domain_client
+from services.sector_flow_service import resolve_taxonomy_storage
 
 
 logger = logging.getLogger(__name__)
@@ -99,21 +100,17 @@ def _loo_fraction(
 
 
 def _load_pit_membership(as_of_date: str) -> tuple[dict[str, str], dict[str, str]]:
+    # The latest ready run on or before the date; unchanged memberships are stored once under an
+    # earlier date and resolved by checksum (MK-2), so rows are read from the resolved storage.
     snapshot = market_d1.query(
         """
         SELECT snapshot_date, membership_checksum
-          FROM sector_taxonomy_membership_snapshots_v1
-         WHERE snapshot_date = (
-           SELECT MAX(snapshot_date)
-             FROM sector_taxonomy_membership_snapshots_v1
-            WHERE snapshot_date <= ?
-              AND tag_type = 'industry'
-              AND source = 'finlab.security_categories'
-         )
-           AND tag_type = 'industry'
-           AND source = 'finlab.security_categories'
-         GROUP BY snapshot_date, membership_checksum
-         ORDER BY membership_checksum
+          FROM sector_taxonomy_snapshot_runs_v1
+         WHERE tag_type = 'industry'
+           AND status = 'ready'
+           AND snapshot_date <= ?
+         ORDER BY snapshot_date DESC
+         LIMIT 1
         """,
         [as_of_date],
     )
@@ -123,18 +120,27 @@ def _load_pit_membership(as_of_date: str) -> tuple[dict[str, str], dict[str, str
         )
     snapshot_date = str(snapshot[0].get("snapshot_date") or "")
     checksum = str(snapshot[0].get("membership_checksum") or "")
+    storage = resolve_taxonomy_storage(
+        market_d1.query, tag_type="industry", run_date=snapshot_date, membership_checksum=checksum,
+    )
+    if storage is None:
+        raise RuntimeError(
+            f"pit_residual_taxonomy_snapshot_invalid:as_of={as_of_date}:storage_missing"
+        )
     rows = market_d1.query(
         """
         SELECT symbol, tag
           FROM sector_taxonomy_membership_snapshots_v1
          WHERE snapshot_date = ?
+           AND snapshot_id = ?
            AND tag_type = 'industry'
            AND source = 'finlab.security_categories'
+           AND membership_checksum = ?
            AND tag IS NOT NULL
            AND TRIM(tag) NOT IN ('', 'nan', 'None')
          ORDER BY symbol, tag
         """,
-        [snapshot_date],
+        [storage[0], storage[1], checksum],
     )
     by_symbol: dict[str, set[str]] = {}
     for row in rows:

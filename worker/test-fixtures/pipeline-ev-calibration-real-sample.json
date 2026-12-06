@@ -1,0 +1,525 @@
+{
+ "source": "prod read-only 2026-12-03: paper l4_portfolio_plans_v1 targets (R33 E-hat, score), learning price_horizon_labels_v1 five-session gross; deterministic subset of two decision days",
+ "days": [
+  {
+   "signal_date": "2026-11-20",
+   "plan_id": "d1ab72a102a4f232a93d5569e29d669497884fcc0b4f6bc40deb7aa14e8270c7",
+   "entry_date": "2026-11-23",
+   "exit_date": "2026-11-27",
+   "rows": [
+    {
+     "symbol": "1102",
+     "ehat": -0.0011290591087507631,
+     "score": -0.8131554846152926,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.023112480739599484
+    },
+    {
+     "symbol": "1476",
+     "ehat": -0.0011290591087507631,
+     "score": -1.1723336224869616,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.005449591280653809
+    },
+    {
+     "symbol": "1618",
+     "ehat": -0.0011290591087507631,
+     "score": 0.6454239499643499,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.08273381294964044
+    },
+    {
+     "symbol": "2015",
+     "ehat": -0.0011290591087507631,
+     "score": -1.0228292584849608,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.024271844660194386
+    },
+    {
+     "symbol": "2233",
+     "ehat": 0.0098649461970713,
+     "score": 1.5752649179863487,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.14430379746835453
+    },
+    {
+     "symbol": "2258",
+     "ehat": -0.012421418100320124,
+     "score": -1.6226684566583687,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.009345794392523255
+    },
+    {
+     "symbol": "2355",
+     "ehat": -0.0011290591087507631,
+     "score": -1.1395128304300552,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.1699604743083003
+    },
+    {
+     "symbol": "2399",
+     "ehat": -0.0006479656550205321,
+     "score": 0.8988487590101248,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.1688804554079697
+    },
+    {
+     "symbol": "2468",
+     "ehat": -0.012421418100320124,
+     "score": -1.5862036667319512,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.14855570839064658
+    },
+    {
+     "symbol": "2472",
+     "ehat": 0.0098649461970713,
+     "score": 1.4804551989345747,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.24311926605504608
+    },
+    {
+     "symbol": "2540",
+     "ehat": -0.0011290591087507631,
+     "score": -1.2069717712483463,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.034178610804851184
+    },
+    {
+     "symbol": "2633",
+     "ehat": -0.0011290591087507631,
+     "score": -1.008240561494111,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.03386454183266907
+    },
+    {
+     "symbol": "2855",
+     "ehat": -0.0011290591087507631,
+     "score": -0.009115819547894394,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.06987951807228909
+    },
+    {
+     "symbol": "3005",
+     "ehat": -0.0011290591087507631,
+     "score": 0.32818189658040764,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.11295681063122953
+    },
+    {
+     "symbol": "3088",
+     "ehat": -0.0011290591087507631,
+     "score": 0.306301535877962,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.12045454545454537
+    },
+    {
+     "symbol": "3289",
+     "ehat": 0.0098649461970713,
+     "score": 1.391119755450802,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.17437722419928825
+    },
+    {
+     "symbol": "3317",
+     "ehat": 0.0098649461970713,
+     "score": 1.4822804712701476,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.11281337047353768
+    },
+    {
+     "symbol": "3479",
+     "ehat": -0.0011290591087507631,
+     "score": 0.650891253178836,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.09601873536299754
+    },
+    {
+     "symbol": "3645",
+     "ehat": 0.0098649461970713,
+     "score": 1.5169217940620574,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.13636363636363646
+    },
+    {
+     "symbol": "3675",
+     "ehat": 0.0098649461970713,
+     "score": 1.230671314884018,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.17956656346749256
+    },
+    {
+     "symbol": "4167",
+     "ehat": -0.0011290591087507631,
+     "score": -0.007290916112414156,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.028662420382165488
+    },
+    {
+     "symbol": "4763",
+     "ehat": -0.0011290591087507631,
+     "score": 0.4576273960430306,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.04400606980273114
+    },
+    {
+     "symbol": "5013",
+     "ehat": -0.0011290591087507631,
+     "score": -1.1577453836099103,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.11171366594360088
+    },
+    {
+     "symbol": "5284",
+     "ehat": 0.0098649461970713,
+     "score": 1.5387993211550672,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.15987460815047028
+    },
+    {
+     "symbol": "5471",
+     "ehat": -0.0006479656550205321,
+     "score": 0.9973047872218663,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.11969696969696964
+    },
+    {
+     "symbol": "6112",
+     "ehat": -0.0011290591087507631,
+     "score": -1.19421142967465,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.053749999999999964
+    },
+    {
+     "symbol": "6180",
+     "ehat": -0.0011290591087507631,
+     "score": -1.008237913048897,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.06491712707182296
+    },
+    {
+     "symbol": "6245",
+     "ehat": -0.0011290591087507631,
+     "score": -0.315418249298823,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.04428571428571404
+    },
+    {
+     "symbol": "6435",
+     "ehat": -0.0006479656550205321,
+     "score": 0.9079618062957234,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.15463917525773185
+    },
+    {
+     "symbol": "6605",
+     "ehat": -0.0011290591087507631,
+     "score": -1.0319427382633952,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.04166666666666652
+    },
+    {
+     "symbol": "6761",
+     "ehat": 0.0098649461970713,
+     "score": 1.2288520363064945,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.13028953229398677
+    },
+    {
+     "symbol": "7765",
+     "ehat": -0.012421418100320124,
+     "score": -1.6609550993985311,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.015679442508710784
+    },
+    {
+     "symbol": "8086",
+     "ehat": -0.0006479656550205321,
+     "score": 1.1103416053674846,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.20646067415730363
+    },
+    {
+     "symbol": "8255",
+     "ehat": -0.0011290591087507631,
+     "score": 0.7438764712778697,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.09307359307359286
+    },
+    {
+     "symbol": "8261",
+     "ehat": 0.0098649461970713,
+     "score": 1.4932189919795797,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.18096357226792015
+    },
+    {
+     "symbol": "9802",
+     "ehat": -0.0011290591087507631,
+     "score": -0.1732026372091476,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.0038022813688212143
+    }
+   ]
+  },
+  {
+   "signal_date": "2026-11-25",
+   "plan_id": "a941c3c0ea0215d2f9eb02c2046a26c0c38af6c8719a5ba1c529c0f255d57f70",
+   "entry_date": "2026-11-26",
+   "exit_date": "2026-12-02",
+   "rows": [
+    {
+     "symbol": "1102",
+     "ehat": -0.0011433502726682552,
+     "score": -0.4020840986492751,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.022522522522522626
+    },
+    {
+     "symbol": "1434",
+     "ehat": -0.0011433502726682552,
+     "score": 0.06185931133798078,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.021472392638036797
+    },
+    {
+     "symbol": "1563",
+     "ehat": 0.0129318120053565,
+     "score": 1.537380854011255,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.0019762845849802257
+    },
+    {
+     "symbol": "1707",
+     "ehat": -0.0011433502726682552,
+     "score": -1.3026800956875575,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.017105263157894735
+    },
+    {
+     "symbol": "2015",
+     "ehat": -0.0011433502726682552,
+     "score": -0.20013244204313135,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.006309148264984188
+    },
+    {
+     "symbol": "2231",
+     "ehat": -0.0011433502726682552,
+     "score": -1.371816761144649,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.02634880803011319
+    },
+    {
+     "symbol": "2353",
+     "ehat": -0.0011433502726682552,
+     "score": -0.40026502224868155,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.007259528130671544
+    },
+    {
+     "symbol": "2375",
+     "ehat": 0.011198797970472114,
+     "score": 1.4755217478420795,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.17352185089974292
+    },
+    {
+     "symbol": "2388",
+     "ehat": 0.014766767877490728,
+     "score": 1.6028787252490235,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.07423580786026229
+    },
+    {
+     "symbol": "2392",
+     "ehat": 0.0074269444187294465,
+     "score": 1.3408872413607762,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.0762411347517733
+    },
+    {
+     "symbol": "2436",
+     "ehat": 0.014002202247843766,
+     "score": 1.5755879211899617,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.04295154185022021
+    },
+    {
+     "symbol": "2467",
+     "ehat": 0.010740058928711143,
+     "score": 1.4591472774009726,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.14376321353065524
+    },
+    {
+     "symbol": "2481",
+     "ehat": 0.012320157623006167,
+     "score": 1.5155481437071086,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.10687022900763354
+    },
+    {
+     "symbol": "2542",
+     "ehat": -0.0011433502726682552,
+     "score": -0.9251576617826107,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.020026702269692942
+    },
+    {
+     "symbol": "2634",
+     "ehat": -0.0011433502726682552,
+     "score": 0.5876616287023622,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.027777777777778123
+    },
+    {
+     "symbol": "2850",
+     "ehat": -0.0011433502726682552,
+     "score": -0.09460800089602404,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.054878048780487854
+    },
+    {
+     "symbol": "3003",
+     "ehat": 0.003451205737787772,
+     "score": 1.198975152817491,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.06542056074766367
+    },
+    {
+     "symbol": "3048",
+     "ehat": -0.000626474869727255,
+     "score": 1.0534242960172528,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.09115281501340489
+    },
+    {
+     "symbol": "3231",
+     "ehat": -0.0011433502726682552,
+     "score": 0.3183922327309767,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.05769230769230771
+    },
+    {
+     "symbol": "3430",
+     "ehat": -0.0011433502726682552,
+     "score": -0.012735733005003469,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.08248914616497816
+    },
+    {
+     "symbol": "3615",
+     "ehat": 0.0049803384007387624,
+     "score": 1.2535568110384816,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.15113871635610776
+    },
+    {
+     "symbol": "4114",
+     "ehat": -0.0011433502726682552,
+     "score": -1.0570630680699027,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.0674931691203462
+    },
+    {
+     "symbol": "4739",
+     "ehat": -0.0011433502726682552,
+     "score": 0.5148859828860899,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.009216589861751001
+    },
+    {
+     "symbol": "5009",
+     "ehat": -0.0011433502726682552,
+     "score": -1.12438041141983,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.03260228479134697
+    },
+    {
+     "symbol": "5465",
+     "ehat": -0.0011433502726682552,
+     "score": 1.0261335578510984,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.07170542635658883
+    },
+    {
+     "symbol": "6023",
+     "ehat": -0.0011433502726682552,
+     "score": -0.6295075657102658,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.006105006105006083
+    },
+    {
+     "symbol": "6176",
+     "ehat": -0.0011433502726682552,
+     "score": 0.9096928510033442,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.019999999999999907
+    },
+    {
+     "symbol": "6245",
+     "ehat": -0.0011433502726682552,
+     "score": -0.23470087472434853,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.10648142263349869
+    },
+    {
+     "symbol": "6438",
+     "ehat": -0.0011433502726682552,
+     "score": -0.49123429881631786,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.04444444444444451
+    },
+    {
+     "symbol": "6449",
+     "ehat": 0.01288084175311488,
+     "score": 1.5355614952631913,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.18644067796610164
+    },
+    {
+     "symbol": "6592",
+     "ehat": -0.0011433502726682552,
+     "score": -1.2080720644261722,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.01814882032667875
+    },
+    {
+     "symbol": "6753",
+     "ehat": -0.0011433502726682552,
+     "score": 0.32566998767322836,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.01990049751243772
+    },
+    {
+     "symbol": "7712",
+     "ehat": -0.0011433502726682552,
+     "score": 0.14373136059818256,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.058295964125560484
+    },
+    {
+     "symbol": "8074",
+     "ehat": 0.007681800901827986,
+     "score": 1.3499842214939735,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.213788730161526
+    },
+    {
+     "symbol": "8261",
+     "ehat": 0.008191509949127627,
+     "score": 1.3681780418772003,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": 0.21711817824892043
+    },
+    {
+     "symbol": "9904",
+     "ehat": -0.0011433502726682552,
+     "score": -0.7368511865508037,
+     "semantic": "five_session_relative_pool_decimal",
+     "gross_return": -0.013861386138613763
+    }
+   ]
+  }
+ ]
+}

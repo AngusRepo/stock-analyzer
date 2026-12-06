@@ -217,7 +217,7 @@ def test_core_owner_preflight_and_ack_before_receipts(monkeypatch, mode):
     monkeypatch.setattr(tool, 'ops_d1_batch_execute', ops)
     monkeypatch.setattr(tool, 'controller_d1_batch_execute', lambda *a, **kw: pytest.fail('Core leaked to legacy owner'))
     saved_sql = [(sql, params) for sql, params in build_d1_upsert_statements(outputs(rows)) if sql.startswith('INSERT INTO stocks ')]
-    monkeypatch.setattr(materializer, 'build_d1_upsert_statements', lambda _: saved_sql + [
+    monkeypatch.setattr(materializer, 'build_d1_upsert_statements', lambda _, **__: saved_sql + [
         ('INSERT INTO data_source_inventory (source) VALUES (?)', ['finlab'])])
     arguments = dict(manifest={'artifact_root': '', 'run_id': 'test', 'generated_at': '2026-09-08T00:00:00Z'},
         start_date=None, end_date=None, datasets=['stocks'], canonical_outputs=outputs(rows), dry_run=mode == 'dry_run')

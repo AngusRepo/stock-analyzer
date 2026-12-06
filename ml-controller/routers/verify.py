@@ -157,8 +157,7 @@ async def post_verify_dry_run(req: VerifyRunRequest = VerifyRunRequest()):
         run_date=req.run_date,
     )
     pending = workset["rows"]
-    market_risk = verify_service.load_market_risk()
-    prepared = verify_service.prepare_verification_updates(pending, market_risk)
+    prepared = verify_service.prepare_verification_updates(pending)
     updates = prepared.get("verify_updates") or []
     summary = verify_service.summarize_verification_updates(len(pending), updates)
     return {

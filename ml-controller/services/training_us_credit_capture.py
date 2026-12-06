@@ -4,8 +4,12 @@ ICE BofA OAS (FRED BAMLH0A0HYM2) cannot be used: no release vintage, and FRED ke
 since April 2026, so 2020-05 history does not exist there. Exchange closes are final at the US close, so the
 value for TW day d uses only US bars dated strictly before d (as us_quotes), at most seven calendar days stale.
 
-The sidecar never fails a capture: a fetch or write error leaves no receipt, and only the arms that read the
-us_credit block become unsupported. It is a full download on every capture (no daily_history baseline), so it
+Providers (Wei 2026-12-06): Yahoo v8 chart adjclose is primary; when Yahoo fails for a symbol (error, no
+adjclose, no bars, or a bar gap the PIT rule cannot bridge) that symbol comes from FinMind USStockPrice Adj_Close
+(no token). Both are retrospective dividend-adjusted closes; the receipt's sources[field].provider names which one.
+
+The sidecar never fails a capture: when both providers fail, a fetch or write error leaves no receipt, and only the
+arms that read the us_credit block become unsupported. It is a full download on every capture (no daily_history baseline), so it
 neither reads nor changes the sealed daily snapshot.
 """
 from __future__ import annotations
@@ -44,37 +48,114 @@ def _network(symbol: str, start: date, end: date) -> dict:
     return payload["chart"]["result"][0]
 
 
-def write_us_credit_capture(*, run_dir, start: str, end: str, fetch=None) -> dict:
+def _finmind_network(symbol: str, start: date, end: date) -> list[dict]:
+    """FinMind v4 USStockPrice rows (date, stock_id, Adj_Close, Close, ...); public, no token."""
+    from urllib.parse import urlencode
+    from urllib.request import Request, urlopen
+    params = urlencode({"dataset": "USStockPrice", "data_id": symbol,
+                        "start_date": start.isoformat(), "end_date": end.isoformat()})
+    req = Request("https://api.finmindtrade.com/api/v4/data?" + params, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(req, timeout=60) as response:
+        payload = json.load(response)
+    if payload.get("status") != 200:
+        raise ValueError("training_us_credit_finmind_error")
+    return payload.get("data") or []
+
+
+def _stamp(day: str) -> int:
+    return int(datetime.combine(date.fromisoformat(day), datetime.min.time(), timezone.utc).timestamp())
+
+
+def _yahoo_bars(body: dict, symbol: str, end: str) -> list[tuple[int, float]]:
+    times = body.get("timestamp", [])
+    # Dividend-adjusted closes: HYG and IEI go ex-dividend monthly, so the unadjusted close would put a
+    # 0.2-0.3% step into the 5d/20d ratio change every month. No adjclose means no sidecar (never close).
+    adjusted = body.get("indicators", {}).get("adjclose") or [{}]
+    closes = adjusted[0].get("adjclose")
+    if closes is None:
+        raise ValueError("training_us_credit_adjclose_missing")
+    if len(times) != len(closes):
+        raise ValueError("training_us_credit_shape_invalid")
+    if body.get("meta", {}).get("symbol") != symbol:
+        raise ValueError("training_us_quote_owner_mismatch")
+    # Bars dated on/after end are not admissible for any TW day <= end; keep the file to what the rule reads.
+    return [(t, c) for t, c in zip(times, closes) if datetime.fromtimestamp(t, tz=timezone.utc).date().isoformat() < end]
+
+
+def _finmind_bars(rows: list[dict], symbol: str, end: str) -> list[tuple[int, float]]:
+    """Adj_Close (dividend-adjusted, equal to Yahoo adjclose), never Close; same strictly-before-end cut."""
+    bars = []
+    for row in sorted(rows, key=lambda r: str(r.get("date"))):
+        day = str(row.get("date"))[:10]
+        if row.get("stock_id") != symbol:
+            raise ValueError("training_us_quote_owner_mismatch")
+        if day >= end:
+            continue
+        if row.get("Adj_Close") is None:
+            raise ValueError("training_us_credit_adjclose_missing")
+        bars.append((_stamp(day), float(row["Adj_Close"])))
+    return bars
+
+
+def _checked_body(bars, symbol: str, start: str, end: str) -> tuple[dict, dict]:
+    """The stored body (Yahoo chart shape, adjusted close as close) and its rows; raises on a gap the PIT rule
+    (US date strictly before the TW day, at most MAX_STALE_DAYS stale) cannot bridge on start..end."""
+    body = {"meta": {"symbol": symbol}, "timestamp": [t for t, _ in bars],
+            "indicators": {"quote": [{"close": [c for _, c in bars]}]}}
+    rows = quote_series(body, symbol)
+    days = sorted(rows)
+    if days[0] >= start:
+        raise ValueError("training_us_credit_date_gap:" + start)
+    edges = list(zip(days, days[1:])) + [(days[-1], end)]
+    for left, right in edges:
+        if right > start and (date.fromisoformat(right) - date.fromisoformat(left)).days > MAX_STALE_DAYS:
+            raise ValueError("training_us_credit_date_gap:" + right)
+    return body, rows
+
+
+def _fetch_symbol(symbol: str, download_start: date, start: str, end: str, fetch, fallback_fetch):
+    """(body, rows, provider, primary error): Yahoo first; FinMind for this symbol when Yahoo fails."""
+    try:
+        body, rows = _checked_body(_yahoo_bars(fetch(symbol, download_start, date.fromisoformat(end)), symbol, end),
+                                   symbol, start, end)
+        return body, rows, "yahoo", None
+    except Exception as exc:  # noqa: BLE001 - any Yahoo failure tries the fallback; none means today's error.
+        if fallback_fetch is None:
+            raise
+        primary = exc
+    try:
+        body, rows = _checked_body(_finmind_bars(fallback_fetch(symbol, download_start, date.fromisoformat(end)),
+                                                 symbol, end), symbol, start, end)
+    except Exception as exc:  # noqa: BLE001 - both failed: the primary's error, as before the fallback.
+        print(f"[training-us-credit] {symbol} FinMind fallback failed {type(exc).__name__}: {str(exc)[:200]}")
+        raise primary
+    return body, rows, "finmind", f"{type(primary).__name__}:{str(primary)[:200]}"
+
+
+def write_us_credit_capture(*, run_dir, start: str, end: str, fetch=None, fallback_fetch=None) -> dict:
     """Write us_credit/<field>.json and the receipt next to training_us_quotes.json."""
     download_start = date.fromisoformat(start) - timedelta(days=LOOKBACK_DAYS)
     root = Path(run_dir) / "raw/daily_price_full_vintage"
     folder = root / FOLDER
     folder.mkdir(parents=True, exist_ok=True)
+    # The production call injects nothing: Yahoo, then FinMind. An injected Yahoo fetch has no fallback unless
+    # one is injected too (tests never reach the network).
+    if fetch is None:
+        fetch, fallback_fetch = _network, (fallback_fetch or _finmind_network)
     sources = {}
     for field, symbol in SYMBOLS.items():
-        body = (fetch or _network)(symbol, download_start, date.fromisoformat(end))
-        # Bars dated on/after end are not admissible for any TW day <= end; keep the file to what the rule reads.
-        times = body.get("timestamp", [])
-        # Dividend-adjusted closes: HYG and IEI go ex-dividend monthly, so the unadjusted close would put a
-        # 0.2-0.3% step into the 5d/20d ratio change every month. No adjclose means no sidecar (never close).
-        adjusted = body.get("indicators", {}).get("adjclose") or [{}]
-        closes = adjusted[0].get("adjclose")
-        if closes is None:
-            raise ValueError("training_us_credit_adjclose_missing")
-        if len(times) != len(closes):
-            raise ValueError("training_us_credit_shape_invalid")
-        kept = [(t, c) for t, c in zip(times, closes)
-                if datetime.fromtimestamp(t, tz=timezone.utc).date().isoformat() < end]
-        body = {"meta": {"symbol": body.get("meta", {}).get("symbol")},
-                "timestamp": [t for t, _ in kept], "indicators": {"quote": [{"close": [c for _, c in kept]}]}}
-        rows = quote_series(body, symbol)
+        body, rows, provider, primary_error = _fetch_symbol(symbol, download_start, start, end, fetch, fallback_fetch)
         raw = json.dumps(body, sort_keys=True, allow_nan=False).encode()
         (folder / (field + ".json")).write_bytes(raw)
-        sources[field] = {"symbol": symbol, "sha256": hashlib.sha256(raw).hexdigest(), "rows": len(rows)}
+        sources[field] = {"symbol": symbol, "sha256": hashlib.sha256(raw).hexdigest(), "rows": len(rows),
+                          "provider": provider}
+        if primary_error:
+            sources[field]["primary_error"] = primary_error
     receipt = {"schema_version": SCHEMA, "capture_id": Path(run_dir).name, "start": start, "end": end,
                "download_start": download_start.isoformat(), "sources": sources,
                "availability": "US observation date strictly before TW business date; maximum seven calendar days stale",
-               "vendor_values": "retrospective vendor dividend-adjusted closes (Yahoo v8 chart adjclose), not original vintages"}
+               "vendor_values": "retrospective vendor dividend-adjusted closes (sources[*].provider: yahoo = Yahoo v8 "
+                                "chart adjclose, finmind = FinMind USStockPrice Adj_Close), not original vintages"}
     (root / RECEIPT).write_text(json.dumps(receipt, sort_keys=True), encoding="utf8")
     return receipt
 

@@ -2,6 +2,21 @@ import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { readOfficialRestrictionReadiness } from './tradingRestrictionReadiness'
 import { withIndicatorFinalizeLease } from './indicatorFinalizeLease'
+import {
+  INDICATOR_FINALIZE_STAGES,
+  MATURE_EVIDENCE_PHASES,
+  isIndicatorFinalizeStage,
+  isMatureEvidencePhase,
+  mergeIndicatorFinalizeProgress,
+  nextIndicatorFinalizeStage,
+  parseIndicatorFinalizeProgress,
+  readIndicatorFinalizeProgress,
+  stageAfter,
+  writeIndicatorFinalizeProgress,
+  type IndicatorFinalizeProgress,
+  type IndicatorFinalizeStage,
+  type MatureEvidencePhase,
+} from './indicatorFinalizeStages'
 import { indicatorQueueDurationMs } from './indicatorQueueTiming'
 import { prepareIndicatorRegime } from './indicatorRegimePrerequisite'
 import { materializeIndicatorSessions } from './indicatorSessionPrerequisite'
@@ -40,14 +55,19 @@ import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogg
 import { schedulerTicketStatusForRunLog } from './schedulerExecutionTickets'
 import { runFinLabCompletionStage, dispatchFinLabCompletion, rearmFinLabMarketCompletion } from './finlabCompletionOutbox'
 import { writeSystemLog } from './notify'
-import { sendOperatorAlertOnce } from './operatorAlert'
+import {
+  claimOperatorAlertKeys,
+  recordOperatorAlertNotSent,
+  recordOperatorAlertResult,
+  sendOperatorAlertBestEffort,
+  sendOperatorAlertOnce,
+} from './operatorAlert'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import {
   resolveEveningChainClosureDurationMs,
   resolveEveningChainRunAuthority,
 } from './eveningChainRunAuthority'
 import { inspectExpectedReturnLifecycleHealth } from './expectedReturnServingRegistry'
-import { fetchPunishedStocks } from './twseApi'
 import {
   finLabCanonicalDatasetsForLane,
   finLabContractFlagDefault,
@@ -61,6 +81,7 @@ import {
   finLabLateRetryCutoffTw,
 } from './finlabSourceContract'
 import { FINLAB_DISPATCH_ATTEMPT_MAX, finLabStartMarkerKey, resolveFinLabDispatchFence } from './finLabDispatchFence'
+import { CONTROLLER_PROXY_TIMEOUT_MS } from './officialRestrictionSources'
 import {
   INDICATOR_QUEUE_SHARD_COUNT,
   indicatorFinalizeDeferredKey,
@@ -73,7 +94,9 @@ const INDICATOR_BATCH_CONCURRENCY = 4
 const NEWS_BATCH_CONCURRENCY = 2
 const FINALIZE_RECHECK_DELAY_MS = 30_000
 const FINALIZE_RECHECK_MAX_ATTEMPTS = 10
-const FINALIZE_LEASE_TTL_MS = 20 * 60_000
+// Every finalizer stage is one queue invocation (at most 15 min wall time) that renews the lease on entry, so a
+// live owner never needs longer; a killed owner is taken over about a minute after the platform limit.
+const FINALIZE_LEASE_TTL_MS = 16 * 60_000
 const FINALIZE_CONTINUATION_RETRY_DELAY_SECONDS = 2 * 60
 const FINALIZE_CONTINUATION_MAX_ATTEMPTS = 45
 const SOURCE_READINESS_RETRY_DELAY_SECONDS = 10 * 60
@@ -164,6 +187,9 @@ function isFinLabCanonicalReadinessError(error: unknown): boolean {
 function currentTaipeiDate(): string {
   return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 }
+
+/** The exchanges publish ex-dividend forecasts weeks ahead; a day of upstream failure must not blank it. */
+const EX_DIVIDEND_FORECAST_TTL_SECONDS = 7 * 86400
 
 function isHistoricalReplayDate(date: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(date) && date < currentTaipeiDate()
@@ -347,7 +373,10 @@ async function countReadinessRows(
  * One day of regime context is ~1k rows (large-trader rows kept to d1_category_scope) written in chunks, so a row per dataset does not show the
  * day was materialized. It counts as written once a FinLab daily run for that date left its OPS_DB
  * receipt (inserted only after the market write is acknowledged) and the table holds at least the
- * rows that receipt acknowledged.
+ * rows the latest such receipt acknowledged. Latest, not the largest: receipts written before
+ * d1_category_scope (MK-1) counted large-trader rows D1 no longer keeps, and MK-4 deletes those rows,
+ * so a re-materialized date is judged by the write acknowledged last. Rows are only ever deleted by
+ * MK-4, so for a date nothing pruned this asks no less than the largest receipt did.
  */
 async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: string): Promise<ReadinessCheck[]> {
   const table = 'canonical_regime_context_daily'
@@ -358,13 +387,15 @@ async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: stri
         'SELECT dataset, COUNT(*) AS count FROM canonical_regime_context_daily WHERE date = ? GROUP BY dataset',
       ).bind(targetDate).all<{ dataset: string | null; count: number | null }>(),
       databaseForDataDomain(env, 'ops').prepare(`
-        SELECT MAX(row_count) AS row_count, COUNT(*) AS receipts
+        SELECT row_count
           FROM finlab_materialization_receipts_v1
          WHERE run_id >= ? AND run_id < ?
            AND dataset = 'canonical_regime_context_daily'
            AND data_date = ?
            AND status = 'write_acknowledged'
-      `).bind(`${runPrefix}-`, `${runPrefix}.`, targetDate).first<{ row_count: number | null; receipts: number | null }>(),
+         ORDER BY persisted_at DESC, generated_at DESC, run_id DESC
+         LIMIT 1
+      `).bind(`${runPrefix}-`, `${runPrefix}.`, targetDate).first<{ row_count: number | null }>(),
     ])
     const rowsByDataset = new Map<string, number>()
     for (const row of datasets.results ?? []) rowsByDataset.set(String(row.dataset ?? ''), Number(row.count ?? 0))
@@ -375,7 +406,7 @@ async function regimeContextDailyReadinessChecks(env: Bindings, targetDate: stri
     }
     const key = `${table}:materialized`
     const rows = Array.from(rowsByDataset.values()).reduce((sum, count) => sum + count, 0)
-    const receipts = Number(receipt?.receipts ?? 0)
+    const receipts = receipt ? 1 : 0
     const acknowledged = Number(receipt?.row_count ?? 0)
     const materialized = receipts > 0 && acknowledged > 0 && rows >= acknowledged
     return [
@@ -530,6 +561,36 @@ async function tradingRestrictionsDailyReadinessCheck(
   }
 }
 
+/**
+ * One operator alert per trade date and official source (`operator-alert:<key>` marker; an
+ * undelivered alert is retried by the next refresh of that day, see operatorAlert.ts). Raised
+ * from the evening chain's two refreshes; paper entry-time refreshes run in the native bundle
+ * and only log. Never throws.
+ */
+export async function alertOfficialRestrictionFailures(env: Bindings, tradeDate: string, error: unknown): Promise<void> {
+  try {
+    const failed = (error as { failedSources?: unknown })?.failedSources
+    const sources: Array<{ source: string; error: string }> = Array.isArray(failed)
+      ? failed as Array<{ source: string; error: string }>
+      : [{ source: 'refresh', error: error instanceof Error ? error.message : String(error) }]
+    const { due, deferred } = await claimOperatorAlertKeys(env,
+      sources.map(({ source }) => ({ key: `official-restrictions:${tradeDate}:${source}` })))
+    const message = (rows: typeof sources) => `官方交易限制來源失敗 trade_date=${tradeDate}: `
+      + rows.map((row) => `${row.source} (${String(row.error).slice(0, 160)})`).join('; ')
+      + '。失敗來源沿用上次成功的 KV／D1 資料，不會當成空清單。'
+    if (deferred.length > 0) {
+      await recordOperatorAlertNotSent(env, 'official-trading-restrictions', 'not_sent:deferred',
+        message(sources.filter(({ source }) => deferred.includes(`official-restrictions:${tradeDate}:${source}`))))
+    }
+    if (due.length === 0) return
+    const dueSources = sources.filter(({ source }) => due.some(({ key }) => key === `official-restrictions:${tradeDate}:${source}`))
+    const result = await sendOperatorAlertBestEffort(env, 'official-trading-restrictions', message(dueSources))
+    await recordOperatorAlertResult(env, due, result)
+  } catch (alertError) {
+    console.warn(`[TradingRestrictions] alert failed: ${alertError instanceof Error ? alertError.name : typeof alertError}`)
+  }
+}
+
 async function ensureTradingRestrictionsDailyReadiness(
   env: Bindings,
   targetDate: string,
@@ -537,7 +598,12 @@ async function ensureTradingRestrictionsDailyReadiness(
   let readiness = await tradingRestrictionsDailyReadinessCheck(env, targetDate)
   if (readiness.ok || isHistoricalReplayDate(targetDate)) return readiness
   const { refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
-  await refreshOfficialTradingRestrictions(env, targetDate)
+  try {
+    await refreshOfficialTradingRestrictions(env, targetDate)
+  } catch (error) {
+    await alertOfficialRestrictionFailures(env, targetDate, error)
+    throw error
+  }
   readiness = await tradingRestrictionsDailyReadinessCheck(env, targetDate)
   if (!readiness.ok) {
     throw new Error(`official trading restrictions refresh did not satisfy readiness: ${readiness.summary}`)
@@ -1798,6 +1864,9 @@ async function finalizeUpdateChain(
   runId: string,
   shardCount: number,
   continuationAttempt = 1,
+  hop: FinalizeHop | null = null,
+  /** Finished-stage record a retry carries, in case the KV checkpoint write failed. */
+  carriedProgress: IndicatorFinalizeProgress | null = hop?.progress ?? null,
 ): Promise<void> {
   const finalKey = `cron:indicator-queue:${triggerTime}:${runId}:finalized`
   if (await env.KV.get(finalKey)) {
@@ -1805,6 +1874,40 @@ async function finalizeUpdateChain(
     return
   }
   if (await closeHandedOffIndicatorRun(env, triggerTime, runId)) return
+  if (hop) {
+    // The stage before this one passed the source gate and handed over its lease.
+    let takeover: Awaited<ReturnType<typeof takeOverFinalizeLock>>
+    try {
+      takeover = await takeOverFinalizeLock(env, triggerTime, runId, hop.leaseOwner)
+    } catch (error) {
+      // The handing owner kept its lease for this hop; a plain retry would wait that lease out, so retry the hop.
+      await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt,
+        error instanceof Error ? error.message : String(error), FINALIZE_CONTINUATION_RETRY_DELAY_SECONDS, { hop })
+      return
+    }
+    if (takeover.status === 'held') {
+      // A duplicate delivery, or the platform redelivering a hop that was cut off. In the second case the live
+      // owner never acts again, so wait as a lease waiter that resumes the recorded stages once the lease lapses.
+      console.log(`[Queue] Finalizer stage ${hop.stage} lease held by another delivery; waiting for ${triggerTime} ${runId}`)
+      await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt,
+        'finalizer stage lease is held by another delivery', await finalizeLeaseWaitSeconds(env, triggerTime, runId),
+        { progress: hop.progress })
+      return
+    }
+    if (takeover.status === 'taken') {
+      try {
+        await withIndicatorFinalizeLease(env, triggerTime, runId, takeover.owner, () => runFinalizeStageAndHandOff(env, deps, {
+          triggerTime, runId, shardCount, continuationAttempt, source: `stage-hop:${hop.stage}`, leaseOwner: takeover.owner,
+          entry: { stage: hop.stage, progress: hop.progress },
+        }), (outcome) => outcome === 'handed_off')
+      } catch (error) {
+        await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt,
+          error instanceof Error ? error.message : String(error), FINALIZE_CONTINUATION_RETRY_DELAY_SECONDS, { progress: hop.progress })
+      }
+      return
+    }
+    console.log(`[Queue] Finalizer hop ${hop.stage} found its lease lapsed; resuming from recorded stages for ${triggerTime} ${runId}`)
+  }
   console.log(`[Queue] Finalizer source readiness started date=${triggerTime} run_id=${runId}`)
   const readiness = await checkEveningChainSourceReadiness(env, triggerTime)
   console.log(`[Queue] Finalizer source readiness completed date=${triggerTime} run_id=${runId} ok=${readiness.ok}`)
@@ -1816,7 +1919,7 @@ async function finalizeUpdateChain(
     const leaseOwner = await acquireFinalizeLock(env, triggerTime, runId)
     if (!leaseOwner) {
       console.log(`[Queue] Finalize already acquired for ${triggerTime} ${runId}`)
-      const repaired = await repairFinalizeContinuationIfNeeded(env, deps, triggerTime, runId, shardCount)
+      const repaired = await repairFinalizeContinuationIfNeeded(env, deps, triggerTime, runId, shardCount, carriedProgress)
       if (!repaired) {
         // The owner re-queues itself after a handled failure. A waiter only has to
         // cover an owner that was killed, so it wakes once the lease can have
@@ -1824,16 +1927,18 @@ async function finalizeUpdateChain(
         // chain, and on 2026-11-04 those chains kept learning-db overloaded.
         await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt,
           'finalizer lease is still owned by the original continuation',
-          await finalizeLeaseWaitSeconds(env, triggerTime, runId))
+          await finalizeLeaseWaitSeconds(env, triggerTime, runId), { progress: carriedProgress })
       }
       return
     }
-    await withIndicatorFinalizeLease(env, triggerTime, runId, leaseOwner, async () => {
-      await runFinalizeContinuation(env, deps, triggerTime, runId, shardCount, 'lock-acquired', leaseOwner)
-      await env.KV.put(finalKey, '1', { expirationTtl: 7 * 86400 })
-    })
+    await withIndicatorFinalizeLease(env, triggerTime, runId, leaseOwner, () => runFinalizeStageAndHandOff(env, deps, {
+      triggerTime, runId, shardCount, continuationAttempt, source: 'lock-acquired', leaseOwner,
+      // A hop that found its lease lapsed, or a retry, still carries the newest finished-stage record.
+      entry: { progress: carriedProgress },
+    }), (outcome) => outcome === 'handed_off')
   } catch (error) {
-    await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt, error instanceof Error ? error.message : String(error))
+    await deferFinalizeContinuation(env, triggerTime, runId, shardCount, continuationAttempt,
+      error instanceof Error ? error.message : String(error), FINALIZE_CONTINUATION_RETRY_DELAY_SECONDS, { progress: carriedProgress })
   }
 }
 
@@ -1845,6 +1950,8 @@ async function deferFinalizeContinuation(
   continuationAttempt: number,
   reason: string,
   delaySeconds = FINALIZE_CONTINUATION_RETRY_DELAY_SECONDS,
+  /** A hop to retry as is, or the finished-stage record a plain retry resumes from. */
+  carry: { hop?: FinalizeHop; progress?: IndicatorFinalizeProgress | null } = {},
 ): Promise<void> {
   if (await closeHandedOffIndicatorRun(env, triggerTime, runId)) return
   if (continuationAttempt >= FINALIZE_CONTINUATION_MAX_ATTEMPTS) {
@@ -1864,6 +1971,8 @@ async function deferFinalizeContinuation(
   await env.UPDATE_QUEUE.send({
     type: 'finalize_update', cursor: 0, triggerTime, runId, shardCount, attempt: 1,
     continuationAttempt: continuationAttempt + 1,
+    ...(carry.hop ? { finalizeStage: carry.hop.stage, finalizeLeaseOwner: carry.hop.leaseOwner } : {}),
+    ...((carry.hop?.progress ?? carry.progress) ? { finalizeProgress: carry.hop?.progress ?? carry.progress } : {}),
   }, { delaySeconds } as any)
   // The lease is released until the delayed retry runs; tell the indicator watchdog this run still has an
   // owner so it does not spend its recovery budget or enqueue a second finalizer chain.
@@ -1889,17 +1998,35 @@ async function closeEveningChainRootAfterStageError(env: Bindings, triggerTime: 
   }).catch((error) => console.warn(`[Queue] evening-chain root closure failed date=${triggerTime} run_id=${runId}:`, error))
 }
 
+export type MatureEvidenceRefreshOptions = {
+  /** Run only this phase (one indicator finalizer hop); omitted runs all four back to back. */
+  phase?: MatureEvidencePhase
+  /** Partial summaries of the phases already finished, keyed by phase. */
+  finished?: Partial<Record<MatureEvidencePhase, string>>
+  /** When the first phase started; the success entry reports the duration from it. */
+  startedAt?: string | null
+}
+
+/**
+ * Returns the summary of the phases this call ran: the full mature-evidence summary when it runs all four,
+ * that phase's part when it runs one. The success entry is written once the fourth phase finishes.
+ */
 export async function refreshMatureStrategyEvidenceBeforeScreener(
   env: Bindings,
   asOfDate: string,
   runId: string,
+  options: MatureEvidenceRefreshOptions = {},
 ): Promise<string> {
-  const startedAt = Date.now()
+  const carriedStart = options.startedAt ? Date.parse(options.startedAt) : NaN
+  const startedAt = Number.isFinite(carriedStart) ? carriedStart : Date.now()
+  const phases: MatureEvidencePhase[] = options.phase ? [options.phase] : [...MATURE_EVIDENCE_PHASES]
+  const finished: Partial<Record<MatureEvidencePhase, string>> = { ...options.finished }
   let phase = 'load_modules'
   try {
     // A running entry cannot overwrite an earlier error in KV, so the failing
     // phase also goes into the error summary and the thrown message.
     const progress = async (next: string) => {
+      // One call running every phase pauses between them; a hop gets the same pause as its queue delay.
       if (phase !== 'load_modules') await new Promise((resolve) => setTimeout(resolve, MATURE_EVIDENCE_PHASE_PAUSE_MS))
       phase = next
       await logSchedulerResult(env.KV, 'strategy-learning-mature-evidence', {
@@ -1907,33 +2034,39 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         duration_ms: Date.now() - startedAt, run_id: runId, run_date: asOfDate,
       }, env)
     }
-    await progress('recover_mature_selection')
-    const { drainMatureSelectionEvidence } = await import('./matureSelectionEvidenceRecovery')
-    const { materializeCanonicalSelectionLabelsV4 } = await import('./canonicalSelectionLabels')
-    const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
-    const { refreshStrategyRewardLedger } = await import('./strategyLearning')
-    const { loadCanonicalScreenerRunIds } = await import('./historicalScreenerArtifactEvidence')
-    const recovery = await drainMatureSelectionEvidence(env, asOfDate, {
-      maxRecoveryDates: 4,
-      maxBatches: 3,
-    })
     const learningDb = databaseForDataDomain(env, 'learning')
-    await progress('canonical_selection_labels')
-    const canonicalRunIds = await loadCanonicalScreenerRunIds(env, asOfDate)
-    const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
-    await progress('marginal_edge')
-    const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
-    await progress('reward_ledger')
-    const rewards = await refreshStrategyRewardLedger(learningDb, { endDate: asOfDate, dryRun: false, canonicalRunIds })
-    const summary = [
-      `mature_recovery=${recovery.summary}`,
-      `labels=${labels.persisted_rows}`,
-      `pending=${labels.pending_rows}`,
-      `unavailable=${labels.unavailable_rows}`,
-      `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`,
-      `reward_source=${rewards.source_rows}`,
-      `reward_rows=${rewards.persisted_rows}`,
-    ].join(' ')
+    let cachedRunIds: Awaited<ReturnType<typeof import('./historicalScreenerArtifactEvidence').loadCanonicalScreenerRunIds>> | undefined
+    // Today's screener has not run yet, so the set is the same in every phase; a hop reloads it.
+    const runIds = async () => cachedRunIds ??= await (await import('./historicalScreenerArtifactEvidence')).loadCanonicalScreenerRunIds(env, asOfDate)
+    for (const next of phases) {
+      await progress(next)
+      if (next === 'recover_mature_selection') {
+        const { drainMatureSelectionEvidence } = await import('./matureSelectionEvidenceRecovery')
+        const recovery = await drainMatureSelectionEvidence(env, asOfDate, {
+          maxRecoveryDates: 4,
+          maxBatches: 3,
+        })
+        finished[next] = `mature_recovery=${recovery.summary}`
+      } else if (next === 'canonical_selection_labels') {
+        const { materializeCanonicalSelectionLabelsV4 } = await import('./canonicalSelectionLabels')
+        const canonicalRunIds = await runIds()
+        const labels = await materializeCanonicalSelectionLabelsV4(learningDb, { asOfDate, canonicalRunIds })
+        finished[next] = `labels=${labels.persisted_rows} pending=${labels.pending_rows} unavailable=${labels.unavailable_rows}`
+      } else if (next === 'marginal_edge') {
+        const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
+        const canonicalRunIds = await runIds()
+        const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
+        finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
+      } else {
+        const { refreshStrategyRewardLedger } = await import('./strategyLearning')
+        const canonicalRunIds = await runIds()
+        const rewards = await refreshStrategyRewardLedger(learningDb, { endDate: asOfDate, dryRun: false, canonicalRunIds })
+        finished[next] = `reward_source=${rewards.source_rows} reward_rows=${rewards.persisted_rows}`
+      }
+    }
+    const ran = phases.map((name) => finished[name]).join(' ')
+    if (!phases.includes('reward_ledger')) return ran
+    const summary = MATURE_EVIDENCE_PHASES.map((name) => finished[name] ?? `${name}=unrecorded`).join(' ')
     await logSchedulerResult(env.KV, 'strategy-learning-mature-evidence', {
       status: 'success',
       summary,
@@ -1941,7 +2074,7 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
       run_id: runId,
       run_date: asOfDate,
     }, env)
-    return summary
+    return ran
   } catch (error) {
     await logSchedulerResult(env.KV, 'strategy-learning-mature-evidence', {
       status: 'error',
@@ -1959,6 +2092,47 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
 // Let learning-db's 10 s resource window clear between the heavy phases, which
 // each read millions of rows; back to back they overloaded it on 2026-11-04.
 const MATURE_EVIDENCE_PHASE_PAUSE_MS = 12_000
+
+/** A queued stage delivery: the stage, the owner that handed it its lease, and the finished-stage record. */
+type FinalizeHop = { stage: IndicatorFinalizeStage; leaseOwner: string; progress: IndicatorFinalizeProgress | null }
+/** Where a finalizer delivery starts: a hop names its stage and carries the finished-stage record. */
+type FinalizeStageEntry = { stage?: IndicatorFinalizeStage; progress?: IndicatorFinalizeProgress | null }
+/** A finished stage that is not the last: the next stage runs in its own queue delivery. */
+type FinalizeStageHandoff = { next: IndicatorFinalizeStage; progress: IndicatorFinalizeProgress }
+
+async function startFinalizeStage(
+  env: Bindings, triggerTime: string, runId: string, stage: IndicatorFinalizeStage, progress: IndicatorFinalizeProgress,
+): Promise<void> {
+  const now = new Date().toISOString()
+  progress.current = { stage, started_at: now }
+  if (isMatureEvidencePhase(stage) && !progress.mature_started_at) progress.mature_started_at = now
+  progress.updated_at = now
+  // Display and resume aid only: the hop carries the same record, so a failed write never stops the chain.
+  await writeIndicatorFinalizeProgress(env.KV, triggerTime, runId, progress)
+    .catch((error) => console.warn(`[Queue] finalizer progress write failed stage=${stage}:`, error))
+}
+
+/** Records the stage; returns the next stage to hand off to, or null after the last one. */
+async function finishFinalizeStage(
+  env: Bindings, triggerTime: string, runId: string, leaseOwner: string,
+  stage: IndicatorFinalizeStage, summary: string, progress: IndicatorFinalizeProgress,
+): Promise<FinalizeStageHandoff | null> {
+  progress.done[stage] = summary.slice(0, 600)
+  progress.current = null
+  progress.updated_at = new Date().toISOString()
+  await writeIndicatorFinalizeProgress(env.KV, triggerTime, runId, progress)
+    .catch((error) => console.warn(`[Queue] finalizer progress write failed stage=${stage}:`, error))
+  const next = stageAfter(stage)
+  if (!next) return null
+  // The hop inherits a full lease, so a queue delay between stages cannot let a waiter take over.
+  await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
+  return { next, progress }
+}
+
+/**
+ * Runs one finalizer stage: the stage a hop names, otherwise the first one not yet done.
+ * Returns the hand-off for the next stage, or null when the chain needs no further finalizer stage.
+ */
 async function runFinalizeContinuation(
   env: Bindings,
   deps: ProcessUpdateBatchDeps,
@@ -1967,54 +2141,75 @@ async function runFinalizeContinuation(
   shardCount: number,
   source: string,
   leaseOwner: string,
-): Promise<void> {
+  entry: FinalizeStageEntry = {},
+): Promise<FinalizeStageHandoff | null> {
   await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
-  if (await closeHandedOffIndicatorRun(env, triggerTime, runId)) return
+  if (await closeHandedOffIndicatorRun(env, triggerTime, runId)) return null
   if (await hasPipelineEvidence(env, triggerTime)) {
     console.log('[Queue] Finalizer already reached pipeline; preserving completed stages for ' + triggerTime + ' ' + runId)
-    return
+    return null
   }
-  console.log('[Queue] All shards done. Running alert check and event-driven pipeline...')
-  // A finalizer retry must not turn the indicator completion time into its retry time.
-  const indicatorReceipt = await env.KV.get(`scheduler:run:indicator-queue:${triggerTime}`, 'json') as { status?: string; run_id?: string } | null
-  if (indicatorReceipt?.status !== 'success' || indicatorReceipt.run_id !== runId) {
-    const meta = await env.KV.get(`cron:indicator-queue:${triggerTime}:${runId}:meta`, 'json')
-    const elapsed = indicatorQueueDurationMs(meta, triggerTime, runId, Date.now())
-    await logSchedulerResult(env.KV, 'indicator-queue', {
-      status: 'success',
-      summary: `indicator queue complete for ${triggerTime}; run_id=${runId}; shards=${shardCount}; source=${source}`,
-      duration_ms: elapsed ?? 0,
-      details: [elapsed == null ? 'duration_basis=unavailable' : 'duration_basis=dispatch_to_shards_complete'],
-      run_id: runId,
-      run_date: triggerTime,
+  const progress = mergeIndicatorFinalizeProgress(
+    await readIndicatorFinalizeProgress(env.KV, triggerTime, runId).catch(() => null),
+    entry.progress ?? null,
+  )
+  const stage = entry.stage ?? nextIndicatorFinalizeStage(progress.done)
+  if (!stage) return null
+  console.log(`[Queue] Finalizer stage ${stage} (${INDICATOR_FINALIZE_STAGES.indexOf(stage) + 1}/${INDICATOR_FINALIZE_STAGES.length}) date=${triggerTime} run_id=${runId} source=${source}`)
+  await startFinalizeStage(env, triggerTime, runId, stage, progress)
+
+  if (stage === 'pre') {
+    console.log('[Queue] All shards done. Running alert check and event-driven pipeline...')
+    // A finalizer retry must not turn the indicator completion time into its retry time.
+    const indicatorReceipt = await env.KV.get(`scheduler:run:indicator-queue:${triggerTime}`, 'json') as { status?: string; run_id?: string } | null
+    if (indicatorReceipt?.status !== 'success' || indicatorReceipt.run_id !== runId) {
+      const meta = await env.KV.get(`cron:indicator-queue:${triggerTime}:${runId}:meta`, 'json')
+      const elapsed = indicatorQueueDurationMs(meta, triggerTime, runId, Date.now())
+      await logSchedulerResult(env.KV, 'indicator-queue', {
+        status: 'success',
+        summary: `indicator queue complete for ${triggerTime}; run_id=${runId}; shards=${shardCount}; source=${source}`,
+        duration_ms: elapsed ?? 0,
+        details: [elapsed == null ? 'duration_basis=unavailable' : 'duration_basis=dispatch_to_shards_complete'],
+        run_id: runId,
+        run_date: triggerTime,
+      })
+    }
+    try {
+      const { recordD1HotWindowDatasetManifests } = await import('./datasetSnapshots')
+      const manifests = await recordD1HotWindowDatasetManifests(env, triggerTime, runId)
+      const summary = manifests
+        .map((m) => `${m.kind}:${m.latest_date ?? 'none'}:${m.row_count}`)
+        .join(' ')
+      console.log(`[Queue] D1 hot-window dataset manifests: ${summary}`)
+    } catch (e) {
+      await logSchedulerResult(env.KV, 'data-quality', {
+        status: 'error',
+        summary: `dataset manifest write failed for ${triggerTime}`,
+        duration_ms: 0,
+        error: String(e),
+        run_date: triggerTime,
+      })
+      console.warn('[Queue] Dataset manifest write failed:', e)
+    }
+    await checkAlerts(env)
+    await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
+    // Produce certified day-t inputs before HMM; fail before expensive evidence work.
+    const regimeSummary = await ensureSameDateRegimeReady(env, triggerTime, runId, 'indicator-finalizer')
+    console.log(`[Queue] Same-date regime ready before screener: ${regimeSummary}`)
+    return finishFinalizeStage(env, triggerTime, runId, leaseOwner, stage, regimeSummary, progress)
+  }
+
+  if (isMatureEvidencePhase(stage)) {
+    const finished = Object.fromEntries(MATURE_EVIDENCE_PHASES
+      .flatMap((phase) => typeof progress.done[phase] === 'string' ? [[phase, progress.done[phase]!]] : []))
+    const matureStrategyEvidence = await refreshMatureStrategyEvidenceBeforeScreener(env, triggerTime, runId, {
+      phase: stage, finished, startedAt: progress.mature_started_at,
     })
+    console.log(`[Queue] Mature strategy evidence ${stage} refreshed before screener: ${matureStrategyEvidence}`)
+    return finishFinalizeStage(env, triggerTime, runId, leaseOwner, stage, matureStrategyEvidence, progress)
   }
-  try {
-    const { recordD1HotWindowDatasetManifests } = await import('./datasetSnapshots')
-    const manifests = await recordD1HotWindowDatasetManifests(env, triggerTime, runId)
-    const summary = manifests
-      .map((m) => `${m.kind}:${m.latest_date ?? 'none'}:${m.row_count}`)
-      .join(' ')
-    console.log(`[Queue] D1 hot-window dataset manifests: ${summary}`)
-  } catch (e) {
-    await logSchedulerResult(env.KV, 'data-quality', {
-      status: 'error',
-      summary: `dataset manifest write failed for ${triggerTime}`,
-      duration_ms: 0,
-      error: String(e),
-      run_date: triggerTime,
-    })
-    console.warn('[Queue] Dataset manifest write failed:', e)
-  }
-  await checkAlerts(env)
-  await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
-  // Produce certified day-t inputs before HMM; fail before expensive evidence work.
-  const regimeSummary = await ensureSameDateRegimeReady(env, triggerTime, runId, 'indicator-finalizer')
-  console.log(`[Queue] Same-date regime ready before screener: ${regimeSummary}`)
-  await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
-  const matureStrategyEvidence = await refreshMatureStrategyEvidenceBeforeScreener(env, triggerTime, runId)
-  console.log(`[Queue] Mature strategy evidence refreshed before screener: ${matureStrategyEvidence}`)
-  await assertFinalizeLockRenewed(env, triggerTime, runId, leaseOwner)
+
+  // stage === 'sector_screener'
   // Needs same-date market_risk from the regime step; the screener reads sector_flow(D).
   const { ensureSameSessionSectorFlow } = await import('./sectorFlowPreScreener')
   const sectorFlowSummary = await ensureSameSessionSectorFlow(env, triggerTime, runId)
@@ -2052,6 +2247,7 @@ async function runFinalizeContinuation(
         run_id: runId,
       })
       console.log(`[Queue] Event-driven: screener-v2 triggered for ${triggerTime}; awaiting callback`)
+      await finishFinalizeStage(env, triggerTime, runId, leaseOwner, stage, `${sectorFlowSummary}; ${screenerSummary}`, progress)
     } catch (e) {
       await logSchedulerResult(env.KV, 'evening-chain', {
         status: 'error',
@@ -2071,7 +2267,7 @@ async function runFinalizeContinuation(
       console.warn('[Queue] Event-driven screener-v2 trigger failed:', e)
       throw e
     }
-    return
+    return null
   }
 
   try {
@@ -2123,6 +2319,7 @@ async function runFinalizeContinuation(
     shardCount,
     source,
   })
+  return finishFinalizeStage(env, triggerTime, runId, leaseOwner, stage, sectorFlowSummary, progress)
 }
 
 async function acquireFinalizeLock(env: Bindings, triggerTime: string, runId: string): Promise<string | null> {
@@ -2183,6 +2380,77 @@ async function renewFinalizeLock(
   const current = await loadFinalizeLock(env, triggerTime, runId)
   const currentExpiryMs = current?.expires_at ? Date.parse(current.expires_at) : NaN
   return current?.owner === leaseOwner && Number.isFinite(currentExpiryMs) && currentExpiryMs > Date.now()
+}
+
+/**
+ * A hop takes the lease from the owner that queued it under a fresh owner id, in one conditional write.
+ * A duplicate delivery of the same hop then finds a different owner and stops, so one stage never runs twice
+ * at once. 'expired' means the handing owner's lease lapsed before the hop arrived (no one owns it now).
+ */
+async function takeOverFinalizeLock(
+  env: Bindings,
+  triggerTime: string,
+  runId: string,
+  fromOwner: string,
+): Promise<{ status: 'taken'; owner: string } | { status: 'held' | 'expired' }> {
+  const lockKey = `indicator-finalize:${triggerTime}:${runId}`
+  const now = new Date().toISOString()
+  const owner = `indicator_finalize:${crypto.randomUUID()}`
+  const expiresAt = new Date(Date.now() + FINALIZE_LEASE_TTL_MS).toISOString()
+  const result = await databaseForDataDomain(env, 'ops').prepare(`
+    UPDATE scheduler_locks
+       SET owner = ?, expires_at = ?
+     WHERE lock_key = ?
+       AND owner = ?
+       AND run_date = ?
+       AND run_id = ?
+       AND expires_at > ?
+  `).bind(owner, expiresAt, lockKey, fromOwner, triggerTime, runId, now).run()
+  if (Number(result.meta?.changes ?? 0) > 0) return { status: 'taken', owner }
+  // Same zero-change metadata caveat as renewFinalizeLock: the durable row decides.
+  const current = await loadFinalizeLock(env, triggerTime, runId)
+  const currentExpiryMs = current?.expires_at ? Date.parse(current.expires_at) : NaN
+  const live = Number.isFinite(currentExpiryMs) && currentExpiryMs > Date.now()
+  if (current?.owner === owner && live) return { status: 'taken', owner }
+  // Still the handing owner's live lease: the write did not land. Throwing defers a retry that resumes after
+  // the lease lapses; returning 'held' would leave no delivery to run the stage.
+  if (current?.owner === fromOwner && live) throw new Error(`finalizer hop takeover did not apply: ${triggerTime} run_id=${runId}`)
+  return { status: live ? 'held' : 'expired' }
+}
+
+/** The next stage's own queue delivery; the mature-evidence phases keep their learning-db pause as the delay. */
+async function queueFinalizeStage(
+  env: Bindings,
+  input: { triggerTime: string; runId: string; shardCount: number; continuationAttempt: number; leaseOwner: string; handoff: FinalizeStageHandoff },
+): Promise<void> {
+  const { next, progress } = input.handoff
+  const delaySeconds = isMatureEvidencePhase(next) && next !== MATURE_EVIDENCE_PHASES[0]
+    ? Math.ceil(MATURE_EVIDENCE_PHASE_PAUSE_MS / 1000)
+    : 0
+  await env.UPDATE_QUEUE.send({
+    type: 'finalize_update', cursor: 0, triggerTime: input.triggerTime, runId: input.runId, shardCount: input.shardCount,
+    attempt: 1, continuationAttempt: input.continuationAttempt,
+    finalizeStage: next, finalizeLeaseOwner: input.leaseOwner, finalizeProgress: progress,
+  }, { delaySeconds } as any)
+}
+
+/** Runs one stage under `leaseOwner`; hands the lease to a queued next stage or closes the finalizer. */
+async function runFinalizeStageAndHandOff(
+  env: Bindings,
+  deps: ProcessUpdateBatchDeps,
+  input: {
+    triggerTime: string; runId: string; shardCount: number; continuationAttempt: number
+    source: string; leaseOwner: string; entry?: FinalizeStageEntry
+  },
+): Promise<'handed_off' | 'finalized'> {
+  const { triggerTime, runId, shardCount, leaseOwner } = input
+  const handoff = await runFinalizeContinuation(env, deps, triggerTime, runId, shardCount, input.source, leaseOwner, input.entry)
+  if (handoff) {
+    await queueFinalizeStage(env, { triggerTime, runId, shardCount, continuationAttempt: input.continuationAttempt, leaseOwner, handoff })
+    return 'handed_off'
+  }
+  await env.KV.put(`cron:indicator-queue:${triggerTime}:${runId}:finalized`, '1', { expirationTtl: 7 * 86400 })
+  return 'finalized'
 }
 
 async function assertFinalizeLockRenewed(
@@ -2262,6 +2530,7 @@ async function repairFinalizeContinuationIfNeeded(
   triggerTime: string,
   runId: string,
   shardCount: number,
+  carriedProgress: IndicatorFinalizeProgress | null = null,
 ): Promise<boolean> {
   const finalKey = `cron:indicator-queue:${triggerTime}:${runId}:finalized`
   if (await env.KV.get(finalKey)) return true
@@ -2278,11 +2547,11 @@ async function repairFinalizeContinuationIfNeeded(
     return false
   }
 
-  return withIndicatorFinalizeLease(env, triggerTime, runId, leaseOwner, async () => {
+  const outcome = await withIndicatorFinalizeLease(env, triggerTime, runId, leaseOwner, async (): Promise<'handed_off' | 'finalized'> => {
     if (await hasPipelineEvidence(env, triggerTime)) {
       console.log(`[Queue] Finalize continuation already reached pipeline for ${triggerTime} ${runId}`)
       await env.KV.put(finalKey, '1', { expirationTtl: 7 * 86400 })
-      return true
+      return 'finalized'
     }
 
     if (await hasSuccessfulScreenerRun(databaseForDataDomain(env, 'ops'), triggerTime)) {
@@ -2307,7 +2576,7 @@ async function repairFinalizeContinuationIfNeeded(
         summary: `event-driven chain repaired orphaned post-screener continuation for ${triggerTime}; run_id=${runId}`,
       })
       await env.KV.put(finalKey, '1', { expirationTtl: 7 * 86400 })
-      return true
+      return 'finalized'
     }
 
     await logSchedulerResult(env.KV, 'evening-chain', {
@@ -2315,11 +2584,14 @@ async function repairFinalizeContinuationIfNeeded(
       summary: `event-driven chain repairing expired finalizer lease before screener for ${triggerTime}; run_id=${runId}`,
       duration_ms: 0,
       run_date: triggerTime,
-  })
-  await runFinalizeContinuation(env, deps, triggerTime, runId, shardCount, 'expired-lease-repair', leaseOwner)
-  await env.KV.put(finalKey, '1', { expirationTtl: 7 * 86400 })
-  return true
-  })
+    })
+    // Resumes at the first stage not yet recorded; a stage cut off mid-run is the one that reruns.
+    return runFinalizeStageAndHandOff(env, deps, {
+      triggerTime, runId, shardCount, continuationAttempt: 1, source: 'expired-lease-repair', leaseOwner,
+      entry: { progress: carriedProgress },
+    })
+  }, (result) => result === 'handed_off')
+  return outcome === 'handed_off' || outcome === 'finalized'
 }
 
 export async function runDailyAllocatorEvReadiness(
@@ -3693,44 +3965,40 @@ export async function fetchWave2Data(
     try {
       const res = await fetch(`${env.ML_CONTROLLER_URL}/twse/ex-dividend`, {
         headers,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(CONTROLLER_PROXY_TIMEOUT_MS),
       })
-      if (res.ok) {
-        const exDivRows = await res.json() as any[]
-        if (exDivRows.length) {
-          await env.KV.put('market:ex_dividend_forecast', JSON.stringify(exDivRows), { expirationTtl: 86400 })
-          console.log(`[Wave2] Ex-dividend (via controller): ${exDivRows.length} entries`)
-        }
+      const exDivRows = res.ok ? await res.json() as unknown : null
+      if (!res.ok || !Array.isArray(exDivRows)) {
+        // The controller answers 502 when TWSE/TPEX fail; keep the last good forecast.
+        throw new Error(`controller /twse/ex-dividend HTTP ${res.status}: ${res.ok ? 'body_not_array' : (await res.text()).slice(0, 200)}`)
+      }
+      if (exDivRows.length) {
+        await env.KV.put('market:ex_dividend_forecast', JSON.stringify(exDivRows), { expirationTtl: EX_DIVIDEND_FORECAST_TTL_SECONDS })
+        console.log(`[Wave2] Ex-dividend (via controller): ${exDivRows.length} entries`)
+      } else {
+        console.warn('[Wave2] Ex-dividend forecast empty; keeping the last good forecast')
       }
     } catch (e) {
-      console.warn('[Wave2] Ex-dividend proxy failed:', e)
+      const message = `ex-dividend forecast refresh failed: ${e instanceof Error ? e.message : String(e)}`
+      console.error(`[Wave2] ${message}`)
+      await writeSystemLog(databaseForDataDomain(env, 'ops'), 'error', 'wave2-ex-dividend', message, { run_date: today })
+        .catch(() => undefined)
     }
+  }
 
+  // Official 注意／處置／暫停交易: refreshOfficialTradingRestrictions is the single
+  // writer of market:*_stocks KV lists and official.* canonical restriction rows.
+  if (!isHistoricalReplayDate(today)) {
     try {
-      const res = await fetch(`${env.ML_CONTROLLER_URL}/twse/attention-stocks`, {
-        headers,
-        signal: AbortSignal.timeout(30000),
-      })
-      if (res.ok) {
-        const attentionSymbols = await res.json() as string[]
-        if (attentionSymbols.length) {
-          await env.KV.put('market:attention_stocks', JSON.stringify(attentionSymbols), { expirationTtl: 86400 })
-          console.log(`[Wave2] Attention stocks (via controller): ${attentionSymbols.length} symbols`)
-        }
-      }
+      const { refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
+      const counts = await refreshOfficialTradingRestrictions(env, today)
+      console.log(`[Wave2] Official trading restrictions: ${JSON.stringify(counts)}`)
     } catch (e) {
-      console.warn('[Wave2] Attention stocks proxy failed:', e)
-    }
-
-    try {
-      const punishedSymbols = await fetchPunishedStocks()
-      if (punishedSymbols.length) {
-        await env.KV.put('market:punished_stocks', JSON.stringify(punishedSymbols), { expirationTtl: 86400 })
-        await env.KV.put('market:punished_stocks:checked_at', new Date().toISOString(), { expirationTtl: 86400 })
-        console.log(`[Wave2] Punished stocks (TWSE): ${punishedSymbols.length} symbols`)
-      }
-    } catch (e) {
-      console.warn('[Wave2] Punished stocks fetch failed:', e)
+      const message = `official trading restrictions refresh failed: ${e instanceof Error ? e.message : String(e)}`
+      console.error(`[Wave2] ${message}`)
+      await writeSystemLog(databaseForDataDomain(env, 'ops'), 'error', 'wave2-trading-restrictions', message, { run_date: today })
+        .catch(() => undefined)
+      await alertOfficialRestrictionFailures(env, today, e)
     }
   }
 }
@@ -5175,7 +5443,11 @@ export async function processUpdateBatch(
     const doneCount = (await readIndicatorShardsDone(env, triggerTime, runId, shardCount)).length
 
     if (doneCount >= shardCount) {
-      await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt)
+      const carried = parseIndicatorFinalizeProgress(msg.finalizeProgress)
+      const hop = isIndicatorFinalizeStage(msg.finalizeStage) && typeof msg.finalizeLeaseOwner === 'string' && msg.finalizeLeaseOwner
+        ? { stage: msg.finalizeStage, leaseOwner: msg.finalizeLeaseOwner, progress: carried }
+        : null
+      await finalizeUpdateChain(env, deps, triggerTime, runId, shardCount, continuationAttempt, hop, carried)
       return
     }
 

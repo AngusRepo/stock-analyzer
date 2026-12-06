@@ -28,9 +28,15 @@ COPY --chown=stockvision:stockvision ml-controller/services/finlab_execution_pre
 COPY --chown=stockvision:stockvision ml-controller/services/finlab_live_submit_service.py /app/services/finlab_live_submit_service.py
 COPY --chown=stockvision:stockvision ml-controller/services/finlab_sinopac_l5_market_data.py /app/services/finlab_sinopac_l5_market_data.py
 COPY --chown=stockvision:stockvision ml-controller/services/kv_client.py /app/services/kv_client.py
+COPY --chown=stockvision:stockvision ml-controller/services/predictions_run_contract.py /app/services/predictions_run_contract.py
 COPY --chown=stockvision:stockvision ml-controller/services/immutable_snapshot_cache.py /app/services/immutable_snapshot_cache.py
 COPY --chown=stockvision:stockvision ml-controller/services/read_singleflight.py /app/services/read_singleflight.py
 COPY --chown=stockvision:stockvision ml-controller/services/verified_read_observation.py /app/services/verified_read_observation.py
+
+# The commit this image was built from (cloudbuild.execution-gateway.yaml passes _SOURCE_SHA); /health reports it
+# as provenance.sourceSha. Baked into the image, so a revision deployed from this image cannot report another commit.
+ARG STOCKVISION_SOURCE_SHA=
+ENV STOCKVISION_SOURCE_SHA=${STOCKVISION_SOURCE_SHA}
 
 USER stockvision
 EXPOSE 8080

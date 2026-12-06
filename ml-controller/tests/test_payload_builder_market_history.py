@@ -45,18 +45,23 @@ def _core_query(sql, params, **_kwargs):
     raise AssertionError(sql)
 
 
-def _history(monkeypatch):
-    monkeypatch.setattr(payload_builder.CORE_D1_CLIENT, "query", _core_query)
+def _env(monkeypatch, etf, core_query=_core_query, run_date=DAYS[-1]):
+    monkeypatch.setattr(payload_builder.CORE_D1_CLIENT, "query", core_query)
     monkeypatch.setattr(payload_builder.MARKET_D1_CLIENT, "query", _market_query)
-    etf = [{"date": d, "close": 100.0 + i, "symbol": "0050"} for i, d in enumerate(DAYS)]
     monkeypatch.setattr(
         payload_builder,
         "_load_market_symbol_price_rows",
         lambda symbols, run_date, limit: list(reversed(etf)) if symbols == ["0050"] else [],
     )
     monkeypatch.setattr(payload_builder.kv_client, "get_json", lambda key, default=None: default)
-    env, *_ = payload_builder.load_market_env(DAYS[-1], include_pipeline_context=False)
-    return env.history
+    env, *_ = payload_builder.load_market_env(run_date, include_pipeline_context=False)
+    return env
+
+
+def _history(monkeypatch):
+    # Raw close is deliberately unrelated to adj_close: the 0050 fallback must only read adj_close.
+    etf = [{"date": d, "close": 999.0, "adj_close": 100.0 + i, "symbol": "0050"} for i, d in enumerate(DAYS)]
+    return _env(monkeypatch, etf).history
 
 
 def test_adl_uses_worker_five_session_net_and_missing_stays_none(monkeypatch):
@@ -113,3 +118,83 @@ def test_fallback_risk_level_cuts_have_one_owner(monkeypatch):
     bad = {"portfolio": {"riskLevelThresholds": {"storedV1": [50, 40, 60, 80]}}}
     monkeypatch.setattr(payload_builder.kv_client, "get_json", lambda key, default=None: bad)
     assert payload_builder._stored_risk_v1_level_cuts() == (25.0, 45.0, 65.0, 85.0)
+
+
+# 12/3 legacy price fix: the 0050 fallback reads adj_close. Raw close carries the 2025-06 4:1
+# split (-75.5% in one day) once legacy stock_prices hold FinLab raw OHLC again.
+SPLIT_DAYS = [f"2025-05-{day:02d}" for day in range(1, 31)]  # 30 sessions, split at index 25
+SPLIT_AT = 25
+SPLIT_ADJ = [50.0 + 0.1 * i for i in range(len(SPLIT_DAYS))]
+
+
+def _split_etf(null_adj_at=()):
+    return [
+        {"date": d, "close": adj * 4 if i < SPLIT_AT else adj,  # raw close drops 75% on the split day
+         "adj_close": None if i in null_adj_at else adj, "symbol": "0050"}
+        for i, (d, adj) in enumerate(zip(SPLIT_DAYS, SPLIT_ADJ))
+    ]
+
+
+def _no_market_risk(sql, params, **_kwargs):
+    if "LIMIT 500" in sql or "LIMIT 1" in sql:
+        return []
+    raise AssertionError(sql)
+
+
+def test_0050_fallback_uses_adj_close_not_split_raw_close(monkeypatch):
+    env = _env(monkeypatch, _split_etf(), core_query=_no_market_risk, run_date=SPLIT_DAYS[-1])
+    adj, k = SPLIT_ADJ, SPLIT_AT
+    split_day = env.history[SPLIT_DAYS[k]]
+    assert split_day["market_proxy_source"] == "stock_prices_0050_fallback"
+    assert split_day["market_return_1d"] == round((adj[k] - adj[k - 1]) / adj[k - 1], 6)
+    assert split_day["market_return_5d"] == round((adj[k] - adj[k - 5]) / adj[k - 5], 6)
+    ma20 = sum(adj[k - 19:k + 1]) / 20
+    assert split_day["market_bias_20d"] == round((adj[k] - ma20) / ma20, 6)
+    assert all(abs(env.history[d]["market_return_1d"]) < 0.01 for d in SPLIT_DAYS)
+    # The latest market proxy (no TAIEX rows) reads the same adjusted series.
+    assert env.market_proxy_source == "stock_prices_0050_fallback"
+    assert env.twii_return_1d == (adj[-1] - adj[-2]) / adj[-2]
+    assert env.twii_return_5d == (adj[-1] - adj[-6]) / adj[-6]
+    assert env.twii_bias_20d == (adj[-1] - sum(adj[-20:]) / 20) / (sum(adj[-20:]) / 20)
+
+
+def test_0050_fallback_null_adj_close_fails_closed_never_reads_close(monkeypatch):
+    env = _env(monkeypatch, _split_etf(null_adj_at={22}), core_query=_no_market_risk, run_date=SPLIT_DAYS[-1])
+    # Dates whose 1d/5d/MA20 window touches the NULL row get no fallback row at all.
+    assert all(d not in env.history for d in SPLIT_DAYS[22:])
+    assert all(d in env.history for d in SPLIT_DAYS[:22])
+    # Latest proxy: both 1d ends and both 5d ends are present; the MA20 window holds the NULL.
+    adj = SPLIT_ADJ
+    assert env.twii_return_1d == (adj[-1] - adj[-2]) / adj[-2]
+    assert env.twii_return_5d == (adj[-1] - adj[-6]) / adj[-6]
+    assert env.twii_bias_20d is None
+
+    env = _env(monkeypatch, _split_etf(null_adj_at={len(SPLIT_DAYS) - 1}), core_query=_no_market_risk,
+               run_date=SPLIT_DAYS[-1])
+    assert env.twii_return_1d is None and env.twii_return_5d is None and env.twii_bias_20d is None
+    assert SPLIT_DAYS[-1] not in env.history
+
+
+def test_0050_null_adj_close_keeps_market_risk_dates_and_breadth_fills(monkeypatch):
+    # A market_risk date keeps its own TAIEX values; a NULL 0050 adj leaves its missing bias None
+    # instead of filling it from raw close, while the ADL/limit-down fills still apply.
+    etf = [{"date": d, "close": 999.0, "adj_close": None if i == 8 else 100.0 + i, "symbol": "0050"}
+           for i, d in enumerate(DAYS)]
+
+    def core_query(sql, params, **kwargs):
+        rows = _core_query(sql, params, **kwargs)
+        if "LIMIT 500" in sql:
+            rows[0]["market_bias_20d"] = None
+        return rows
+
+    history = _env(monkeypatch, etf, core_query=core_query).history
+    assert history[DAYS[8]]["market_proxy_source"] == "market_risk_twii_close"
+    assert history[DAYS[8]]["market_bias_20d"] is None
+    assert history[DAYS[8]]["limit_down_count"] == 4
+    assert history[DAYS[7]]["market_proxy_source"] == "stock_prices_0050_fallback"
+
+
+def test_market_symbol_loader_selects_adj_close():
+    import inspect
+    source = inspect.getsource(payload_builder._load_market_symbol_price_rows)
+    assert "SELECT stock_id, date, close, adj_close FROM stock_prices" in source

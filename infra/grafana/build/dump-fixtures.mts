@@ -44,12 +44,12 @@ const PLAN: Array<[string, 0 | 1, string, string, string | null, number]> = [
   ['verify-v2', 0, '14:21', '14:22', '14:45', 1], ['post-verify-chain', 0, '14:22', '14:29', '15:00', 1],
   ['active8-oof-daily', 0, '14:30', '14:52', '15:30', 1], ['allocator-ev-lifecycle-watchdog', 1, '14:55', '14:56', null, 1],
   ['model-ic-rolling', 0, '14:29', '14:29', '15:00', 1], ['linucb-reward-ledger', 0, '14:30', '14:30', '15:00', 1],
-  ['adapt', 0, '14:30', '14:30', '15:00', 1], ['daily-report', 0, '14:30', '14:30', '15:00', 1],
+  ['adapt', 0, '14:30', '14:30', '15:00', 1],
   ['paper-active-postmarket', 1, '14:31', '14:33', null, 1], ['obsidian-sync', 1, '14:33', '14:33', null, 1],
   ['meta-learning-shadow', 1, '14:33', '14:36', null, 1], ['strategy-learning', 1, '14:36', '14:50', null, 1],
   ['evening-closure', 0, '14:56', '14:57', '15:30', 1],
 ]
-const SKIPPED = new Set(['adapt', 'daily-report'])
+const SKIPPED = new Set(['adapt'])
 /** Final errors on past dates: two recurring stages and one single failure. */
 const FAILED: Record<string, Array<[number, string]>> = {
   'allocator-ev-lifecycle-watchdog': [[1, 'lifecycle window: no matured snapshot for the signal date'], [6, 'lifecycle window: no matured snapshot for the signal date']],

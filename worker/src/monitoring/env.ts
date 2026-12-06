@@ -20,6 +20,10 @@ export type MonitoringEnv = AuthEnv & {
   MONITORING_CACHE?: KVNamespace
   /** Set per request by the handler when a cache is available; absent = every read goes to its source. */
   MEMO?: Memo
+  /** Read-only fine-grained GitHub token (Actions, Metadata: read) for /v1/cicd/status; Wei sets it. Never returned. */
+  GITHUB_ACTIONS_TOKEN?: string
+  /** [version_metadata]: tag = the source SHA the deploy script tags the version with. */
+  CF_VERSION_METADATA?: { id: string; tag?: string; timestamp: string }
 }
 
 /** Values a later request reuses instead of reading them again (cache entries next to the route cache). */

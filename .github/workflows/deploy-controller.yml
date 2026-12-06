@@ -17,6 +17,8 @@ name: deploy-controller
 # workflow_dispatch mode=reconcile records a failed / killed attempt as reconciled once the live
 # controller and application jobs agree again (read-only on GCP); until then rollout refuses to start.
 # Inert until the repository variable CD_CONTROLLER_ENABLED is 'true'.
+# Jobs gateway-plan / gateway deploy the Cloud Run service stockvision-execution-gateway (tools/deploy_gateway.py)
+# under the same WIF identity and `production` approval; inert until CD_GATEWAY_ENABLED is 'true'.
 on:
   push:
     branches: [main]
@@ -28,9 +30,9 @@ on:
         options: [dry-run, deploy, verify, reconcile]
         default: dry-run
       units:
-        description: changed = only if controller/Modal inputs differ from live; controller = even if not
+        description: changed = only what differs from live; controller = the controller even if not; gateway = only the execution gateway, even if not
         type: choice
-        options: [changed, controller]
+        options: [changed, controller, gateway]
         default: changed
       sha:
         description: verify / reconcile only - release commit (default this run's commit)
@@ -42,6 +44,10 @@ on:
         default: ''
       live_authority_override:
         description: deploy only - Wei's authorization (wei-go-YYYYMMDD-<slug>) to admit a reuse release while the live Paper view FAILs with canonical_serving_authority_unverified; recorded in the admission receipt
+        type: string
+        default: ''
+      gateway_override:
+        description: gateway only - Wei's go (wei-go-YYYYMMDD-<slug>, today) to replace the gateway during TWSE hours or while a broker session is up
         type: string
         default: ''
 
@@ -61,7 +67,7 @@ concurrency:
 
 jobs:
   plan:
-    if: vars.CD_CONTROLLER_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile'))
+    if: vars.CD_CONTROLLER_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'gateway'))
     runs-on: ubuntu-latest
     timeout-minutes: 160
     permissions:
@@ -254,3 +260,198 @@ jobs:
           attempt=(); [ -z "$ATTEMPT" ] || attempt=(--attempt "$ATTEMPT")
           reconcile=(); [ "$MODE" != reconcile ] || reconcile=(--reconcile)
           python tools/release/release.py verify --from-receipts --sha "${SHA:-$GITHUB_SHA}" "${attempt[@]}" "${reconcile[@]}" --out "$RUNNER_TEMP/reverify" --publish
+
+  # stockvision-execution-gateway (CD-GATEWAY-COVERAGE-1130, tools/deploy_gateway.py). Its own unit: the image is
+  # Dockerfile.execution-gateway + its COPY sources + cloudbuild.execution-gateway.yaml, built by Cloud Build as
+  # stockvision-cloudrun-builder, tagged <commit>, deployed by digest. The commit is baked into the image and
+  # /health reports it (provenance.sourceSha); the service is IAM-private, so only the approved job reads it, with
+  # an ID token for the gateway URL. Each `Verify gateway` success uploads the artifact gateway-confirmed (90 days);
+  # the tokenless plan reads the newest one from a trusted run (this file, main, push / dispatch, that step passed)
+  # and plans a candidate only when it predates the last main commit that changed a gateway input. A push that
+  # leaves the gateway as confirmed asks for no approval (a pending approval would hold this workflow's concurrency
+  # group, and every controller deploy behind it). Missing or expired reads as unconfirmed: one extra approval,
+  # never a missed deploy. Right after setting CD_GATEWAY_ENABLED, dispatch units=gateway (mode=dry-run, then
+  # mode=deploy) to record the first confirmation.
+  # Singleton broker session: a push in TWSE hours (weekdays 08:30-13:30 Taiwan time) plans no gateway candidate;
+  # decide and deploy refuse in those hours and while /health shows a broker session, unless a dispatch carries
+  # gateway_override.
+  # No production turn: the gateway shares no resource with the controller rollout or the Cloudflare deploy.
+  gateway-plan:
+    if: vars.CD_GATEWAY_ENABLED == 'true' && github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && (inputs.mode == 'verify' || inputs.mode == 'reconcile' || inputs.units == 'controller'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      gateway: ${{ steps.units.outputs.gateway }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select gateway
+        id: units
+        env:
+          CHOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.units == 'gateway' && 'gateway' || 'changed' }}
+          # The confirmed point is read through the Actions API (no GCP credentials in this job).
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/deploy_gateway.py plan --choice "$CHOICE" | tee -a "$GITHUB_OUTPUT"
+
+  gateway:
+    needs: gateway-plan
+    if: needs.gateway-plan.outputs.gateway == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    # Above the sum of the step limits (auth 5, decide 15, gate 145, build 60, deploy token 5, deploy 60, verify
+    # token 5, verify 15, record 5 + 5, rollback 15 = 335) plus checkout / setup, so a slow step fails on its own
+    # limit and the rollback step still runs.
+    timeout-minutes: 355
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'deploy' }}
+      CHOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.units == 'gateway' && 'gateway' || 'changed' }}
+      # Only a manual dispatch can carry it; tools/deploy_gateway.py validates it (today's Taiwan date).
+      GATEWAY_SESSION_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.gateway_override || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Still the main tip
+        id: tip
+        run: |
+          set -e
+          # Approval can come long after the plan; a newer main is that run's to deploy.
+          remote="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$remote" = "$GITHUB_SHA" ]; then echo "current=true" >> "$GITHUB_OUTPUT"
+          else echo "::notice::main moved to $remote; nothing deployed by this run"; echo "current=false" >> "$GITHUB_OUTPUT"; fi
+      # Stdlib Python and gcloud only from here on: this job holds the OIDC token and installs nothing.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: auth
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://stockvision-execution-gateway-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        if: steps.tip.outputs.current == 'true'
+      - name: Decide gateway
+        id: decide
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 15
+        env:
+          GATEWAY_ID_TOKEN: ${{ steps.auth.outputs.id_token }}
+        run: python3 tools/deploy_gateway.py decide --choice "$CHOICE" | tee -a "$GITHUB_OUTPUT"
+      - name: Require ci gate on every pushed commit since live
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        # deploy_units.gate waits up to 140 min.
+        timeout-minutes: 145
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.decide.outputs.gate_base }}
+        run: python3 tools/deploy_units.py gate --base "$BASE"
+      - name: Build gateway
+        id: build
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        # submit up to 10 min, then up to 45 min of builds describe polling.
+        timeout-minutes: 60
+        # Cloud Build of HEAD's committed recipe and COPY sources; prints image=<repo>@sha256:...
+        run: python3 tools/deploy_gateway.py build --out "$RUNNER_TEMP/gateway" | tee -a "$GITHUB_OUTPUT"
+      # A fresh ID token (valid 1 h) for the deploy's session re-check: the first one may be hours old after the
+      # approval, the gate wait and the build.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: readback
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://stockvision-execution-gateway-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      - name: Deploy gateway
+        id: deploy
+        if: steps.tip.outputs.current == 'true' && steps.decide.outputs.deploy == 'true' && env.MODE == 'deploy'
+        # session re-check up to 12, staged update 15, traffic switch 10, switch-back 10 (gcloud / readback limits).
+        timeout-minutes: 60
+        env:
+          IMAGE: ${{ steps.build.outputs.image }}
+          REVISION: ${{ steps.decide.outputs.revision }}
+          GATEWAY_ID_TOKEN: ${{ steps.readback.outputs.id_token }}
+        run: |
+          set -e
+          # Main may have moved during the build; the new run deploys that commit instead.
+          [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || { echo "::notice::main moved; not deploying"; echo "skipped=main-moved" >> "$GITHUB_OUTPUT"; exit 0; }
+          python3 tools/deploy_gateway.py deploy --image "$IMAGE" --expected-revision "$REVISION" | tee -a "$GITHUB_OUTPUT"
+      # Another fresh ID token for the readback: a worst-case deploy (60 min) outlives the previous one.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: verify-token
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        timeout-minutes: 5
+        with:
+          workload_identity_provider: projects/530028717113/locations/global/workloadIdentityPools/github-stock-analyzer/providers/production-deploy
+          service_account: stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com
+          token_format: id_token
+          id_token_audience: https://stockvision-execution-gateway-530028717113.asia-east1.run.app
+          id_token_include_email: true
+      # Its success (with the artifact below) records this commit as the gateway's confirmed point for later plans
+      # (tools/deploy_gateway.py SYNC_STEP, CONFIRMED_ARTIFACT): keep the names, and never let it pass on a run that
+      # did not check.
+      - name: Verify gateway
+        id: verify
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        timeout-minutes: 15
+        env:
+          GATEWAY_ID_TOKEN: ${{ steps.verify-token.outputs.id_token }}
+          DEPLOY: ${{ steps.decide.outputs.deploy }}
+          LIVE: ${{ steps.decide.outputs.live_sha }}
+          DEPLOYED: ${{ steps.deploy.outputs.revision }}
+        run: |
+          set -e
+          # Live /health must report this commit (deployed) or the live commit the decision kept.
+          case "$DEPLOY" in
+            false) python3 tools/deploy_gateway.py verify --expect "$LIVE" ;;
+            true)
+              [ -n "$DEPLOYED" ] || { echo "::error::no gateway revision deployed for $GITHUB_SHA"; exit 1; }
+              python3 tools/deploy_gateway.py verify --expect "$GITHUB_SHA" --revision "$DEPLOYED" ;;
+            *) echo "::error::no gateway decision for $GITHUB_SHA"; exit 1 ;;
+          esac
+      # The confirmed point plan reads (one artifacts list call). Holds only this commit's sha; plan trusts the
+      # run that produced it, not the content. 90 days is the public-repo maximum; expiry costs one approval.
+      # Soft-fails: a verified deploy must not be rolled back because its marker was not recorded (that costs
+      # one extra approval on a later push, nothing else). The upload names one file: never widen `path`
+      # (google-github-actions/auth writes gha-creds-*.json into the workspace).
+      - name: Record gateway confirmation
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/gateway-confirmed"
+          echo "$GITHUB_SHA" > "$RUNNER_TEMP/gateway-confirmed/sha.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: confirmed
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy' && steps.deploy.outputs.skipped != 'main-moved'
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          name: gateway-confirmed
+          path: ${{ runner.temp }}/gateway-confirmed/sha.txt
+          retention-days: 90
+          if-no-files-found: error
+      # Failed or cancelled once an image was built and before the readback passed (the Deploy step may have moved
+      # traffic, even if killed mid-switch): traffic back to the revision decide saw serving. The tool moves it only
+      # off this commit's CD revisions (a manual move is left alone) and does nothing when traffic never left it.
+      - name: Roll back gateway traffic
+        if: (failure() || cancelled()) && steps.build.outputs.image != '' && steps.decide.outputs.revision != '' && steps.verify.outcome != 'success'
+        timeout-minutes: 15
+        env:
+          PREVIOUS: ${{ steps.decide.outputs.revision }}
+        run: python3 tools/deploy_gateway.py rollback --to "$PREVIOUS"

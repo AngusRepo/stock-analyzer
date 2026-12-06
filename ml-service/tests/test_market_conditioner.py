@@ -152,10 +152,10 @@ def test_aliases_and_versions_never_collide_with_the_release_roster():
         alias = spec["payload_config"]["oof_model_alias"]
         assert slot.lower() not in roster and alias.lower() not in roster and alias != spec["payload_config"]["challenger_model"]
     assert len({s["payload_config"]["oof_model_alias"].lower() for s in mc.LIFECYCLE_SLOTS.values()}) == len(mc.LIFECYCLE_SLOTS)
-    payload = {**mc.LIFECYCLE_SLOTS["lgbm_mkt9"]["payload_config"], "oof_challenger": True,
-               "output_model_version": "c-w1", "market_conditioner": {"arm": "mkt9"}}
+    payload = {**mc.LIFECYCLE_SLOTS["lgbm_mkt0"]["payload_config"], "oof_challenger": True,
+               "output_model_version": "c-w1", "market_conditioner": {"arm": "mkt0"}}
     identity = mc.challenger_identity(payload)
-    assert identity["version"] == "c-w1-lightgbm_mkt9" != payload["output_model_version"]
+    assert identity["version"] == "c-w1-lightgbm_mkt0" != payload["output_model_version"]
     with pytest.raises(ValueError, match="market_conditioner_alias_invalid"):
         mc.challenger_identity({**payload, "oof_model_alias": "LightGBM"})
     with pytest.raises(ValueError, match="market_conditioner_alias_invalid"):
@@ -322,7 +322,7 @@ def _lightgbm_missing() -> bool:
 
 @pytest.mark.parametrize("slot", ["et_mkt9", "et_mkt0", "et_mkt16", *(pytest.param(
     slot, marks=pytest.mark.skipif(_lightgbm_missing(), reason="lightgbm runtime unavailable"))
-    for slot in ("lgbm_mkt9", "lgbm_mkt16"))])
+    for slot in ("lgbm_mkt0",))])
 def test_tree_challenger_smoke_writes_only_its_alias(monkeypatch, slot):
     import modal_app
     from app import universal_training as ut
@@ -354,7 +354,7 @@ def test_tree_challenger_smoke_writes_only_its_alias(monkeypatch, slot):
     assert result["market_conditioner"]["arm"] == mc.LIFECYCLE_SLOTS[slot]["payload_config"]["market_conditioner_arm"]
 
 
-@pytest.mark.parametrize("slot", ["tabm_mkt9", "tabm_mkt0", "tabm_mkt16"])
+@pytest.mark.parametrize("slot", ["tabm_mkt9"])
 def test_tabm_challenger_smoke_writes_only_its_alias(monkeypatch, slot):
     import modal_app
     from app import tabm_training
@@ -477,13 +477,9 @@ def test_tabm_challenger_oof_rows_equal_the_champion(monkeypatch):
         "feature_release_mode": "approved_full131_v1", "tabular_dataset": dataset()})
     challenger = Bucket()
     monkeypatch.setattr(tabm_training, "_get_bucket", lambda: challenger)
-    columns = [n for n, row in mc._declared().items() if row.get("block") == "capture_extra"]
-    nulls = {*DAYS[:5], DAYS[50], DAYS[52]}
-    values = {d: [None if d in nulls else float(i % 7 + j) for j in range(len(columns))] for i, d in enumerate(DAYS)}
-    blocks = {"history": history_block(), "capture_extra": mc.seal_block("capture_extra", columns, values)}
+    # Wei 2026-12-06: tabm_mkt9 is the only TabM challenger slot (TabM_MKT16 retired).
     result = _raw(modal_app.train_tabm_market_challenger)(
-        {**_slot_payload("tabm_mkt16", blocks), "epochs": 1, "tabular_dataset": dataset()})
+        {**_slot_payload("tabm_mkt9", {"history": history_block()}), "epochs": 1, "tabular_dataset": dataset()})
     assert not result.get("error"), result
-    assert result["market_conditioner"]["null_filled_days"]["foreign_net_5d_market"] == 7
     champion_rows = rows(champion, "tabm")
-    assert len(champion_rows) == 15 * len(SYMBOLS) - 1 and rows(challenger, "tabm_mkt16") == champion_rows
+    assert len(champion_rows) == 15 * len(SYMBOLS) - 1 and rows(challenger, "tabm_mkt9") == champion_rows

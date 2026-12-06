@@ -97,6 +97,7 @@ ARTIFACT_EXTENSIONS = {
     "TimeXer": "pt",
     "PatchTST": "zip",
     "iTransformer": "zip",
+    "ALSTM": "pt",
     "TimesFM": "json",
 }
 # N13: a market-conditioner challenger artifact is its base family's artifact type.
@@ -880,6 +881,11 @@ def _artifact_block_reason(artifact: dict[str, Any] | None, *, model_name: str, 
                     f"artifact_feature_semantic_{feature_semantic or 'missing'}_"
                     f"expected_{FORMAL_FEATURE_SEMANTIC_VERSION}"
                 )
+        if model_name == "ALSTM":
+            from services.active8_release_model_profiles import alstm_metadata_blocker
+            blocker = alstm_metadata_blocker(metadata)
+            if blocker:
+                return f"artifact_alstm_{blocker}_invalid"
         if model_name in _CHALLENGER_BASE:
             from services.active8_release_model_profiles import market_challenger_metadata_blocker
             blocker = market_challenger_metadata_blocker(model_name, metadata)

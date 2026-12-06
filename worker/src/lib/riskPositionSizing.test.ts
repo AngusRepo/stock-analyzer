@@ -37,6 +37,36 @@ near(cap(0.45, { newBuyScale: 1.5 }), share * 0.45, 'a scale never raises the ca
 for (const bad of [0, Number.NaN, null, 'x'])
   assert.equal(cap(0.95, { newBuyScale: bad }), 0, `invalid new-buy scale fails closed: ${String(bad)}`)
 
+// Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買. Prod 12/07: maxSingleNamePct .25, green .95, P7 .3,
+// NAV ~949k, minPositionValue 30,000.
+{
+  const nav = 949_000, min = 30_000
+  const floor = { newBuyMinValue: { minPositionValue: min, nav } }
+  const red = cap(0.20, { newBuyScale: 0.3, ...floor })
+  assert.ok(share * 0.20 * 0.3 * nav < min, 'red x P7 alone is ~15.0k, under the minimum')
+  assert.ok(red * nav >= min && red * nav < min + 1e-6, `red x P7 floors at the minimum order: ${red * nav}`)
+  assert.ok(red <= cap(0.20), 'the floor never lifts the cap over the cap without P7')
+  const orange = cap(0.45, { newBuyScale: 0.3, ...floor })
+  near(orange, share * 0.45 * 0.3, 'orange x P7 (~33.7k) is over the minimum and stays as P7 puts it')
+  assert.equal(Math.round(orange * nav), 33_714)
+  near(cap(0.95, floor), 0.25, 'green without P7: the floor is not read')
+  near(cap(0.95, { newBuyScale: 1, ...floor }), 0.25, 'P7 not fired: unchanged')
+  assert.equal(cap(0.20, { newBuyScale: 0.3, halt: true, ...floor }), 0, 'halt stays 0')
+  assert.equal(cap(0, { newBuyScale: 0.3, ...floor }), 0, 'E 0 stays 0')
+  const thin = cap(0.10, { newBuyScale: 0.3, ...floor })
+  assert.ok(cap(0.10) * nav < min, 'E .10 without P7 is ~25.0k: E already puts it under the minimum')
+  near(thin, share * 0.10 * 0.3, 'E .10: no floor, the new buy stays under the minimum (allocator_budget_below_min)')
+  for (const bad of [{ minPositionValue: 0, nav }, { minPositionValue: min, nav: 0 }, { minPositionValue: Number.NaN, nav },
+    { minPositionValue: min, nav: null }])
+    near(cap(0.20, { newBuyScale: 0.3, newBuyMinValue: bad }), share * 0.20 * 0.3, `invalid floor inputs leave P7 as is: ${JSON.stringify(bad)}`)
+  // share x NAV must reach the minimum exactly, never a rounding step under it.
+  for (let i = 0; i < 20_000; i++) {
+    const n = 300_000 + i * 97.31
+    const c = cap(0.20, { newBuyScale: 0.3, newBuyMinValue: { minPositionValue: min, nav: n } })
+    if (cap(0.20) * n >= min && cap(0.20, { newBuyScale: 0.3 }) * n < min) assert.ok(c * n >= min, `NAV ${n}: ${c * n}`)
+  }
+}
+
 const layer = (maxPositionPct: number, halt = false): CircuitBreakerState =>
   ({ halt, maxPositionPct, buyConfThreshold: 0.6, sellConfThreshold: 0.6 })
 

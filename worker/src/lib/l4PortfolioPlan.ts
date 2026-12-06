@@ -213,6 +213,8 @@ export function l4TargetExecutionDecision(input: {
   continuation?: L4EntryContinuation | null;
   /** risk_config maxSingleNamePct: the hard single-name ceiling a minimum-order top-up may reach (minOrderHeadroom). */
   hardNameCap?: number;
+  /** trading:config position.minPositionValue: names a minimum-order authorization, whose continuation it owns. */
+  minPositionValue?: number;
 }): FiveSlotDecision {
   const p = validateL4PortfolioPlan(input.plan)
   const target = p.execution_review ? reviewedTarget(p,p.execution_review,input.symbol) : p.targets[input.symbol]
@@ -241,7 +243,14 @@ export function l4TargetExecutionDecision(input: {
   const continuationBudget=continuation ? Math.max(0,continuation.authorization.grossBudget-continuation.grossSpent) : Infinity
   const accountRoom = [continuationBudget,...groupRemaining, exposure*input.nav-invested, input.dailyRemaining,
     free/(1+input.feeRate), free-input.minCommission]
-  const grossBudget = Math.max(0, Math.min(targetValue-current, ...accountRoom))
+  // Wei 12/07: a minimum-order authorization (its total at most one share over minPositionValue: the entry sizer's
+  // top-up, already bounded by minOrderHeadroom) owns its continuation, so the plan target does not cut the topped-up
+  // remainder a second time. Any other continuation keeps the plan target as its ceiling. Cash, E, exposure groups and
+  // the daily limit bound both (accountRoom).
+  const minimumOrderAuthorization = Boolean(continuation && input.minPositionValue != null && input.minPositionValue > 0
+    && continuation.authorization.requestedShares*continuation.authorization.maxPrice < input.minPositionValue+continuation.authorization.maxPrice)
+  const nameRoom = minimumOrderAuthorization ? Math.max(targetValue-current, continuationBudget) : targetValue-current
+  const grossBudget = Math.max(0, Math.min(nameRoom, ...accountRoom))
   const full = !held && input.holdings.filter(h => h.shares>0).length >= input.maxPositions
   const existingDailyPosition = Boolean(p.execution_review && held && held.shares>0 && (!continuation || continuation.remainingShares<=0))
   const blocked = !target || target.locked || input.hardVeto || full || grossBudget<=0 || existingDailyPosition

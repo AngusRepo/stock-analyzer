@@ -2,7 +2,15 @@
 // budget that reaches it up past the share rounding (minOrderTopUpBudget), and an L4 daily-plan first entry in whole
 // lots is held to its authorized total (entryMinPositionGate 'authorized_total').
 import assert from 'node:assert/strict'
-import { entryMinPositionGate, entrySizingLot, l4EntryTargetShares, minOrderTopUpBudget } from './paperEntryTasks'
+import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import { entryContinuationLot, entryMinPositionGate, entrySizingLot, l4EntryTargetShares, minOrderTopUpBudget } from './paperEntryTasks'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { withPaperExecutionScope } from './paperExecutionScope'
+import { readL4EntryContinuation, type L4EntryAuthorization } from './l4EntryContinuation'
+import { l4TargetExecutionDecision, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { sealDailyReview } from './paperDailyPlan'
+import { riskNameCap } from './riskPositionSizing'
 
 const min = 30_000
 const topUp = (budget: number, limitPrice: number, askPrice: number, headroom = Infinity) =>
@@ -70,5 +78,86 @@ for (let i = 0; i < 5_000; i++) {
     assert.ok(total * (lot.isOddLot ? ask : limit) >= min, `limit ${limit}: ${total}`)
   }
 }
+
+const planId = 'a'.repeat(64)
+const l4Plan = (groups?: NonNullable<L4PortfolioPlan['constraints']['exposure_groups']>, weight = .125): L4PortfolioPlan => ({
+  schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', account_id: 1, signal_date: '2026-10-13', plan_id: planId, parent_plan_id: null,
+  policy_identity: 'b'.repeat(64), model_checksum: 'c'.repeat(64), nav_at_decision: 1_000_000,
+  account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+  weights: { '2327': weight }, targets: { '2327': { weight, current_weight: 0, locked: false, expected_return_gross: .03 } },
+  constraints: { exposure_cap: .45, name_cap: .125, min_weight: .03, max_positions: 5, ...(groups ? { exposure_groups: groups } : {}) },
+  proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+  opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' } })
+
+// minOrderHeadroom: the decision's account room without the plan's name target, capped at maxSingleNamePct.
+{
+  const base = { plan: l4Plan(), symbol: '2327', holdings: [], nav: 1_000_000, cash: 800_000, dailyRemaining: 800_000, riskExposureCap: .45,
+    nameCap: .03, maxPositions: 5, hardVeto: false, feeRate: .001425, minCommission: 20, hardNameCap: .25 }
+  const room = (over: Partial<typeof base> & { plan?: L4PortfolioPlan }) => l4TargetExecutionDecision({ ...base, ...over } as any).minOrderHeadroom
+  assert.equal(room({}), 250_000, 'maxSingleNamePct x NAV binds')
+  assert.equal(room({ riskExposureCap: .1 }), 100_000, 'E room binds')
+  assert.equal(room({ holdings: [{ symbol: '9999', shares: 1000, avgCost: 60, lastPrice: 60 }] as any, riskExposureCap: .1 }), 40_000, 'E room net of holdings')
+  assert.equal(room({ dailyRemaining: 31_000 }), 31_000, 'daily limit binds')
+  assert.ok(Math.abs(room({ cash: 40_000 })! - 40_000 / 1.001425) < 1e-6, 'cash after the commission rate binds')
+  assert.equal(room({ cash: 100, feeRate: 0 }), 80, 'cash after the minimum commission binds')
+  assert.equal(room({ plan: l4Plan({ g: { symbols: ['2327'], cap: .2, effective_cap: .2, locked_inherited_weight: 0 } }), riskExposureCap: .45 }), 200_000,
+    'an exposure group binds')
+  assert.equal(room({ hardVeto: true }), 0, 'a blocked decision has no room')
+  assert.equal(room({ riskExposureCap: 0 }), 0, 'E 0 blocks')
+  for (const bad of [Number.NaN, -0.1]) assert.equal(room({ hardNameCap: bad }), 0, `invalid hardNameCap: ${bad}`)
+  assert.equal(l4TargetExecutionDecision({ ...base, hardNameCap: undefined } as any).minOrderHeadroom, undefined, 'omitted without a hard cap')
+}
+
+// Review 12/07: the whole-lot top-up raises the authorization over the plan target; a minimum-order authorization
+// (its total at most one share over minPositionValue) owns its continuation, so the position reaches the minimum.
+// Both ways a budget lands in [30k, rounded under 30k): the P7 floor (RED E .2 x P7 .3 at 1M NAV, plan target 30k)
+// and an ordinary plan target of 30,010 without P7.
+const cases = [
+  { name: 'P7 floor', weight: .125, nameCap: riskNameCap({ configuredSingleNameCap: .25, greenTargetExposure: .95, totalExposure: .2, halt: false,
+    newBuyScale: .3, newBuyMinValue: { minPositionValue: min, nav: 1_000_000 } }) },
+  { name: 'plan target 30,010', weight: .03001, nameCap: .25 },
+]
+for (const c0 of cases) test(`${c0.name} + whole-lot top-up: the minimum-order continuation completes the position at or over minPositionValue`, async () => {
+  const day = '2026-10-14', f = l4NativeFixture()
+  f.ports.nowMs = Date.parse(`${day}T11:20:20+08:00`)
+  try {
+    f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+    const nav = 1_000_000, plan = l4Plan(undefined, c0.weight)
+    plan.execution_review = await sealDailyReview({ plan, tradeDate: day, contextHash: 'd'.repeat(64), nowMs: Date.parse(`${day}T08:00:00+08:00`), restrictions: [] })
+    const base = { plan, symbol: '2327', nav, cash: 8e5, dailyRemaining: 8e5, riskExposureCap: .45, nameCap: c0.nameCap, maxPositions: 5, hardVeto: false,
+      feeRate: .001425, minCommission: 20, hardNameCap: .25, minPositionValue: min }
+    const d0 = l4TargetExecutionDecision({ ...base, holdings: [], continuation: null })
+    assert.equal(d0.action, 'buy')
+    const limit = 20.05
+    assert.ok(d0.budgetCap >= min && Math.floor(d0.budgetCap / limit) * limit < min, `budget ${d0.budgetCap} rounds under the minimum`)
+    const budget = minOrderTopUpBudget({ budget: d0.budgetCap, minPositionValue: min, limitPrice: limit, askPrice: 20, headroom: d0.minOrderHeadroom! })
+    const first = entrySizingLot(budget, limit, null)
+    const requested = l4EntryTargetShares({ orderShares: first.shares, grossBudget: budget, maxPrice: limit })
+    assert.deepEqual([first.shares, requested], [1000, 1497])
+    assert.ok(requested * limit >= min && requested * limit < min + limit, 'a minimum-order authorization: at most one share over the minimum')
+    const auth: L4EntryAuthorization = { schema: 'l4-entry-authorization-v1', id: `${planId}:${plan.execution_review.checksum}:${day}:2327`,
+      planId, review: plan.execution_review.checksum, tradeDate: day, symbol: '2327', requestedShares: requested, maxPrice: limit, grossBudget: budget,
+      expiresAtMs: Date.parse(`${day}T11:21:00+08:00`) }
+    f.sqls.paper.prepare(`INSERT INTO paper_orders (account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'2327','buy',?,?,?,?,'2026-10-14 03:20:00')`)
+      .run(first.shares, limit, first.shares * limit, JSON.stringify({ l4_plan_id: planId, entry_authorization: auth, paper_child_terminal: true }))
+    const c = (await withPaperExecutionScope(f.ports, () => readL4EntryContinuation(f.env, day, '2327', planId, plan.execution_review!.checksum))).result!
+    const decide = (over: Record<string, unknown>, holdings: any[]) =>
+      withPaperExecutionScope(f.ports, async () => l4TargetExecutionDecision({ ...base, ...over, holdings, continuation: c } as any)).then(r => r.result)
+    for (const last of [limit, 20]) {
+      const holdings = [{ symbol: '2327', shares: 1000, avgCost: limit, lastPrice: last }]
+      const d1 = await decide({}, holdings)
+      assert.ok(d1.budgetCap <= budget - 1000 * limit + 1e-9, 'never past what the authorization left')
+      const lot = entryContinuationLot(d1.budgetCap, limit, c.remainingShares, 8e5, () => 20)
+      assert.equal(lot.shares, 497, `last ${last}`)
+      // The position reaches the minimum at the limit price, the measure the authorization and the gate use.
+      assert.ok((1000 + lot.shares) * limit >= min, `final ${(1000 + lot.shares)} shares`)
+      // Without the minimum-order reading the plan target cuts the remainder one share short at last 20.05.
+      const targetBound = await decide({ minPositionValue: undefined }, holdings)
+      assert.equal(entryContinuationLot(targetBound.budgetCap, limit, c.remainingShares, 8e5, () => 20).shares, last === limit ? 496 : 497)
+      // Cash still bounds the continuation.
+      assert.ok((await decide({ cash: 5_000 }, holdings)).budgetCap <= 5_000)
+    }
+  } finally { f.close() }
+})
 
 console.log('entry minimum order tests passed')

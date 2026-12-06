@@ -732,10 +732,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // New-buy sizing (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner), times P7 here
   // only (cb.newBuyNameScale, Wei 11/30); E and the plan's name_cap stay without P7. Wei 12/07：P7 只縮新買，縮到最小下單額
   // 為止，不得變成停買: the floor is minPositionValue on this NAV (riskNameCap newBuyMinValue).
+  // One reading of trading:config position.minPositionValue for the new-buy floor, the sizer and the minimum-position gate.
+  const minPositionValue = cfg.position.minPositionValue ?? 30_000
   const effectiveMaxPositionPct = riskNameCap({ configuredSingleNameCap: configuredMaxSingleNamePct,
     greenTargetExposure: riskCfg.portfolio.greenTargetExposure, totalExposure: cb.targetExposurePct,
     halt: cb.halt, newBuyScale: cb.newBuyNameScale ?? 1,
-    newBuyMinValue: { minPositionValue: cfg.position.minPositionValue, nav: totalPortfolio } })
+    newBuyMinValue: { minPositionValue, nav: totalPortfolio } })
   const dailyLoss = await checkP8DailyPnl(paperDomainDatabase(env),riskCfg,
     {defaults:cb,effectiveBuy:cb.buyConfThreshold,effectiveSell:cb.sellConfThreshold},
     {tradeDate:today,previousSession,
@@ -954,7 +956,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       maxPctOfPortfolio: effectiveMaxPositionPct,
       maxPctOfCash: cfg.position.maxPctOfCash,
       dailyBuyLimit: DAILY_BUY_LIMIT,
-      minPositionValue: cfg.position.minPositionValue ?? 30_000,
+      minPositionValue,
       swapThreshold: cfg.position.swapThreshold,
     }
     const planId = planIdFromWatchPoints(pending.watch_points)
@@ -969,7 +971,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const decision = plan ? l4TargetExecutionDecision({
       plan, symbol: pending.symbol, holdings, nav: account.totalPortfolio, cash: account.cash,
       dailyRemaining: account.dailyRemaining, riskExposureCap: cb.targetExposurePct ?? 0,
-      nameCap: effectiveMaxPositionPct, maxPositions: maxPos, hardNameCap: configuredMaxSingleNamePct,
+      nameCap: effectiveMaxPositionPct, maxPositions: maxPos, hardNameCap: configuredMaxSingleNamePct, minPositionValue,
       hardVeto: !l5GateForLotSizingOnly && l5Quality?.status !== 'pass',
       feeRate: cfg.fees.commission, minCommission: cfg.fees.minCommission,
       continuation,
@@ -1045,7 +1047,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       maxPctOfPortfolio: effectiveMaxPositionPct,
       maxPctOfCash: cfg.position.maxPctOfCash,
       dailyBuyLimit: DAILY_BUY_LIMIT,
-      minPositionValue: cfg.position.minPositionValue ?? 30_000,
+      minPositionValue,
       swapThreshold: cfg.position.swapThreshold,
     },
     holdings: capitalHoldings,
@@ -1161,7 +1163,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         filledShares: partial?.filled ?? 0,
         remainingShares: partial?.remaining ?? 0,
         lastPrice: price,
-        minPositionValue: cfg.position.minPositionValue ?? 30_000,
+        minPositionValue,
         intradayOpen: isTwIntradayTradingMinute(),
       })
       if (decision.action === 'keep') {
@@ -1956,7 +1958,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const structuralRiskBudget = totalPortfolio * Math.max(0, pending.risk_pct * mediumRiskDampen) / stopPct
       budget = Math.min(budget, structuralRiskBudget)
     }
-    const minPosVal = cfg.position.minPositionValue ?? 30_000
+    const minPosVal = minPositionValue
     const l4TargetContinuation = Boolean(entryContinuation && entryContinuation.remainingShares>0)
       || Boolean(!dailyPlanOwner(env) && planIdFromWatchPoints(pending.watch_points)
         && allocatorDecision.currentPositionValue>0 && allocatorDecision.targetPositionValue>=minPosVal)
@@ -1975,10 +1977,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'or15_fill_below_structural_stop')
       continue
     }
-    // Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買. An L4 first entry whose budget reaches minPositionValue but
+    // Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買. An L4 new buy (not an add) whose budget reaches minPositionValue but
     // rounds to an order under it is topped up to the fewest shares worth minPositionValue (minOrderTopUpBudget), within
     // the account room the L4 decision reports (cash, E, exposure groups, daily limit, maxSingleNamePct).
-    if (!entryContinuation && allocatorDecision.minOrderHeadroom !== undefined)
+    if (!entryContinuation && allocatorDecision.action === 'buy' && allocatorDecision.minOrderHeadroom !== undefined)
       budget = minOrderTopUpBudget({ budget, minPositionValue: minPosVal, limitPrice, askPrice: authoritativeSnapshot.ask,
         headroom: allocatorDecision.minOrderHeadroom })
     // G5 checks an order's value at its limit price, so every entry is sized at the limit price (PAPER-EXEC-FILL-GAP

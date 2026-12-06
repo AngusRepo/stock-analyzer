@@ -36,3 +36,24 @@ def test_sealed_plans_match_the_whole_table_read_one_plan_at_a_time():
 
 def test_sealed_plans_of_an_empty_account_is_empty():
     assert activate_l4_policy.sealed_plans(FakePaper({})) == []
+
+
+def _config(policy, variables):
+    return {'trading_config': {'l4Distribution': {'policy': policy}}, 'risk_config': {'position': {'p': policy}},
+            'allocator_source_identity': {'a.py': '1' * 64}, 'l3_inference_source_identity': {'b.py': '2' * 64},
+            'native_execution_policy': {'execution_owner_version': 'native-paper-v1:' + '3' * 64,
+                                        'variables': variables, 'frozen_kv': {}}}
+
+
+def test_a_step_starts_when_only_trading_and_risk_config_differ():
+    # Live is still at the previous step: the step's own writes are what differ.
+    activate_l4_policy.pinned_before_write(_config('P1', {}), current=_config('S', {}))
+
+
+def test_a_step_stops_before_any_write_while_a_retired_worker_variable_is_still_deployed():
+    """PAPER-EXEC-FILL-GAP: the new chain's grants no longer pin FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS; activating
+    before the Worker without it is deployed must fail before trading:config is written, not after."""
+    import pytest
+    live = _config('S', {'FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS': '10000'})
+    with pytest.raises(RuntimeError, match='^runtime_configuration_not_pinned_before_write$'):
+        activate_l4_policy.pinned_before_write(_config('P1', {}), current=live)

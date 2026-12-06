@@ -13,7 +13,6 @@ const postExit = source('postExit.ts')
 
 for (const required of [
   'checkP1Mdd(databases.paper',
-  'checkP2Accuracy(databases.learning',
   'core: databases.core',
   'market: databases.market',
   'checkCanonicalMarketRestriction(marketRisk',
@@ -22,6 +21,8 @@ for (const required of [
   'checkP7Streak(databases.learning',
   'checkP8DailyPnl(databases.paper',
 ]) assert(riskChain.includes(required), `missing domain-aware risk mapping: ${required}`)
+// FG-11c-P2: the model-accuracy layer is retired; nothing in the chain reads model_accuracy.
+assert(!riskChain.includes('checkP2Accuracy') && !riskChain.includes('p2Accuracy'), 'P2 must stay out of the risk chain')
 
 assert(
   pending.includes("const { runPortfolioChecks } = await import('./riskChain')"),

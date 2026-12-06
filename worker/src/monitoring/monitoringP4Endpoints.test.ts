@@ -285,6 +285,7 @@ test('/v1/models/roster: published core4, live gate thresholds, latest monthly r
   assert.equal(body.next_monthly_run.next_run_at, null)
 })
 
+const by_name = (rows: any[], name: string) => rows.find((row: any) => row.model_name === name)
 test('/v1/models/roster: latest roster selection serves every candidate and gate, nulls with reason codes', async () => {
   const body = await endpoint('/v1/models/roster', 100, ROSTER_TTL_S)
   const latest = body.latest_roster_selection
@@ -295,7 +296,12 @@ test('/v1/models/roster: latest roster selection serves every candidate and gate
   assert.equal(sel.created_at, '2026-11-22T10:00:00.000Z')
   // Every candidate, slot order, the same keys on every row.
   assert.deepEqual(sel.candidates.map((row: any) => row.model_name), selectionFixture.candidates.map((row) => row.model_name))
-  assert.equal(sel.candidates.length, 16)
+  assert.equal(sel.candidates.length, 17)
+  assert.equal(by_name(sel.candidates, 'ALSTM').family, 'ALSTM')
+  // Receipt v2: the stepwise path over the gate passers, and which passer it took out (none here).
+  assert.deepEqual([sel.stepwise.start, sel.stepwise.final, sel.stepwise.steps, sel.stepwise.stop_reason],
+    [['LightGBM', 'LightGBM_MKT9'], ['LightGBM', 'LightGBM_MKT9'], [], 'no_qualifying_move'])
+  assert.ok(sel.candidates.every((row: any) => row.stepwise_removed === false))
   const keys = Object.keys(sel.candidates[0]).sort()
   for (const row of sel.candidates) assert.deepEqual(Object.keys(row).sort(), keys)
   const by = Object.fromEntries(sel.candidates.map((row: any) => [row.model_name, row]))

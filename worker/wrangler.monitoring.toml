@@ -4,7 +4,13 @@
 name = "stockvision-monitoring"
 main = "src/monitoring/index.ts"
 compatibility_date = "2024-07-01"
-compatibility_flags = ["nodejs_compat"]
+# global_fetch_strictly_public: /v1/cicd/status reads the main Worker's /api/health on the same workers.dev subdomain
+# (without it that fetch is error 1042, same-zone Worker to Worker).
+compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
+
+# /v1/cicd/status reads its own source SHA from the version tag the deploy script sets (--tag <sha>).
+[version_metadata]
+binding = "CF_VERSION_METADATA"
 
 # Served on workers.dev until there is a custom domain (the account has no zone): Access is enabled on the
 # workers.dev URL (Worker settings -> Domains & Routes), and the Worker still verifies the Access JWT and the Bearer.
@@ -22,6 +28,8 @@ enabled = true
 #   ACCESS_AUD                       AUD tag of the Access application on the monitoring hostname
 #   ACCESS_SERVICE_TOKEN_CLIENT_ID   optional: Client ID of the Grafana service token (JWT common_name)
 #   MONITORING_READ_TOKEN            32 random bytes, also stored in Grafana Infinity secureJsonData
+#   GITHUB_ACTIONS_TOKEN             optional: fine-grained token, AngusRepo/stock-analyzer only, Actions + Metadata read;
+#                                    without it /v1/cicd/status reports status=unconfigured (not in REQUIRED_SECRETS)
 # Optional var: CHAIN_ROOT_EXPECTED_BY_TW = "HH:MM" overrides the contract's 18:30 (Taiwan) no-chain-rows deadline.
 
 # Same databases as the main Worker. No migrations_dir: this Worker never applies migrations,

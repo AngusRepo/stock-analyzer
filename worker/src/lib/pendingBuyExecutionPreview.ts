@@ -142,6 +142,10 @@ export async function loadPendingBuyExecutionPreviews(
   const owner = String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim()
   const entryOwner: EntryOwner | null = owner === 'or15-5m-orl8-20-v1' || owner === 'or15_vwap_v1' ? owner : null
   const placeholders = symbols.map(() => '?').join(',')
+  // `+account_id` keeps both branches on the trade_date index. Paper D1 has no sqlite_stat1, and on
+  // 2026-12-04 the planner chose the account index instead: account 1 is the whole table, so every
+  // call read ~337K rows in ~4.9 s. That load overloaded PAPER_DB and failed intraday-check at 09:01 and 09:31.
+  // `+` also drops the column's INTEGER affinity, so the CAST keeps a string-bound account id matching.
   const { results } = await paperDomainDatabase(env).prepare(`
     WITH candidate_events AS (
       SELECT symbol, status, reason, detail_json, created_at, id,
@@ -150,7 +154,7 @@ export async function loadPendingBuyExecutionPreviews(
                ELSE 'allocator'
              END AS kind
         FROM paper_execution_events
-       WHERE account_id = ? AND trade_date = ?
+       WHERE +account_id = CAST(? AS INTEGER) AND trade_date = ?
          AND symbol IN (${placeholders})
          AND (
            (event_type = 'intraday_technical_decision' AND source IN ('or15_vwap_entry_v1','or15-5m-orl8-20-v1'))
@@ -159,7 +163,7 @@ export async function loadPendingBuyExecutionPreviews(
       UNION ALL
       SELECT symbol,status,reason,detail_json,created_at,id,'blocker' AS kind
         FROM paper_execution_events
-       WHERE account_id=? AND trade_date=? AND symbol IN (${placeholders})
+       WHERE +account_id=CAST(? AS INTEGER) AND trade_date=? AND symbol IN (${placeholders})
          AND ((event_type='paper_order' AND status='blocked')
            OR (event_type='pending_buy' AND source='intraday_check'
              AND status IN ('allocator_skip','quote_unavailable','execution_blocked')

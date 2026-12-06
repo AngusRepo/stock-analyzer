@@ -100,9 +100,8 @@ _ARMS = (
                 payload_config={"scaler_type": "robust"}),
     # Data side (app.research_data_arms). NEW-52 / NEW-70 / NEW-75 are already in the champion prep and
     # NEW-46 has no missing advance_ratio day in the R33 training window, so none of them is an arm.
-    ResearchArm("LightGBM_NOETF", "LightGBM", "C28-11 T1/NEW-53",
-                "ETF rows (codes starting 00) excluded from train and test",
-                data_transform="exclude_etf", owner="data"),
+    # NEW-53 (exclude_etf) left the research registry on 2026-12-06: it is the servable data-variant challenger
+    # LightGBM_NOETF (app.variant_challengers, alpha_model_roster.R33_VARIANT_CHALLENGER_BASE).
     ResearchArm("LightGBM_SUSPLABEL", "LightGBM", "C28-11 T1/NEW-54",
                 "decision-day suspension excluded; a suspension inside the holding window takes the first "
                 "tradable price after resumption (rows the formal prep drops come back)",

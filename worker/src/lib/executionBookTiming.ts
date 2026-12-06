@@ -30,3 +30,18 @@ export function executionBookTimingAges(receipt: ExecutionBookTimingReceipt, now
 export function twDateAt(ms: number): string {
   return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
 }
+
+/**
+ * When a quote was observed, on the Worker clock: from the transport receipt when present (quote age for a static
+ * session book, source age otherwise), else from the quote's own timestamp. NaN when it cannot be established.
+ */
+export function intradayQuoteObservedAtMs(quote: {
+  timingReceipt?: ExecutionBookTimingReceipt; confirmationMode?: string; confirmationTime?: string; quoteTime?: string
+} | null | undefined, nowMs: number): number {
+  const staticBook = quote?.confirmationMode === 'quote_session_static_book'
+  if (quote?.timingReceipt) {
+    const timing = executionBookTimingAges(quote.timingReceipt, nowMs)
+    return nowMs - ((staticBook ? timing?.quoteAgeMs : timing?.sourceAgeMs) ?? NaN)
+  }
+  return Date.parse(staticBook ? quote?.confirmationTime ?? '' : quote?.quoteTime ?? '')
+}

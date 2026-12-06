@@ -550,7 +550,7 @@ class OofStorageArchiveRequest(BaseModel):
 
 
 _ACTIVE8_TREE_MODELS = {"LightGBM", "XGBoost", "ExtraTrees"}
-_ACTIVE8_LIFECYCLE_MODELS = {"GNN", "TabM", "PatchTST", "iTransformer"}
+_ACTIVE8_LIFECYCLE_MODELS = {"GNN", "TabM", "PatchTST", "iTransformer", "ALSTM"}
 _ACTIVE8_FULL_FIT_MODELS = _ACTIVE8_TREE_MODELS | _ACTIVE8_LIFECYCLE_MODELS | {"DLinear"}
 
 
@@ -679,6 +679,13 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
     from services.active8_release_training_contract import release_challenger_models, release_roster
     profiles = model_profiles(schema_version=profile_schema)
+    from services.alpha_model_roster import R33_FAMILY_ADDITIONS
+    cohort_set = set(manifest.get("model_set") or ())
+    # A cohort trained before the family additions (the 2026-12 seven-family cohort) full-fits from its own
+    # profiles: the same profiles without them (validate_profiles accepts exactly that).
+    prior_roster = bool(cohort_set) and not cohort_set & set(R33_FAMILY_ADDITIONS) and bool(set(profiles) & set(R33_FAMILY_ADDITIONS))
+    if prior_roster:
+        profiles = {name: profile for name, profile in profiles.items() if name not in R33_FAMILY_ADDITIONS}
     challenger_pool = challenger_profiles(schema_version=profile_schema)
     candidate_models = set(model_order(profiles,complete=True))
     if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
@@ -813,6 +820,7 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
         "release_models": release_models,
         **({"deselected_models": deselected_models} if deselected_models else {}),
         **({"challenger_models": challenger_models} if challenger_models else {}),
+        **({"cohort_model_set": sorted(cohort_set)} if prior_roster else {}),
         "model_profile_schema_version":profile_schema,
         "promotion_eligible_models": promotion_eligible_models,
         "tree_models": tree_models,
@@ -1878,8 +1886,10 @@ async def dispatch_oof_full_fit_training(
         candidate_type="oof_full_fit_release",
         drift_target_models=plan["release_models"],
         # The selected subset S only; a whole-candidate release keeps today's request and contract.
+        # A prior-roster cohort (cohort_model_set) names its S too: the current profiles hold more families.
         release_roster=(_slot_ordered(plan["release_models"])
-                        if plan.get("deselected_models") or plan.get("challenger_models") else None),
+                        if plan.get("deselected_models") or plan.get("challenger_models") or plan.get("cohort_model_set")
+                        else None),
         train_model_groups=plan["train_model_groups"],
         model_profile_schema_version=plan["model_profile_schema_version"],
         artifact_lifecycle_targets=plan["artifact_lifecycle_targets"],

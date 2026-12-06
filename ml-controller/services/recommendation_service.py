@@ -4848,7 +4848,7 @@ def write_predictions_to_d1(
 
     if not statements:
         return 0
-    _predictions_batch_execute(statements)
+    _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
     if nav_execution is not None:
         observation = read_execution(query=_predictions_query, receipt=nav_execution)
         if execution_sink is not None:
@@ -5297,6 +5297,13 @@ def _per_model_signal_payload(pred: dict, model_name: str) -> dict[str, Any]:
             "vote_weight": 0.0,
         })
     return payload
+
+
+def _compact_prediction_statements(statements: list[tuple[str, list[Any]]], run_date: str | None) -> list[tuple[str, list[Any]]]:
+    """M2: shared per-run values move to one R2 contract; readers hydrate byte-exact rows."""
+    from services.predictions_run_contract import apply_run_contract
+    return apply_run_contract(statements, run_date, insert_columns={
+        INSERT_PREDICTIONS_SQL: 4, _build_per_model_insert_sql(): 5})
 
 
 def _build_per_model_insert_sql() -> str:

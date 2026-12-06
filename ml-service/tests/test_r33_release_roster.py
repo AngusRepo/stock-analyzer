@@ -98,6 +98,7 @@ def test_r33_challenger_slots_resolve_from_w2_contract_with_import_guard(monkeyp
     # Before PR #71 (and without W4(a)): the contract modules are absent, so R33 schedules no slot.
     monkeypatch.setitem(sys.modules, "app.challenger_models", None)
     monkeypatch.setitem(sys.modules, "app.market_conditioner", None)
+    monkeypatch.setitem(sys.modules, "app.variant_challengers", None)
     assert modal_app._oof_challenger_slots(R33_PROFILE) == {}
     # With the contract (stub mirrors W2's LIFECYCLE_SLOTS shape): only R33 schedules the slot.
     slots = {"linear_neutral": {"modal_function": "train_linear_neutral_universal",
@@ -113,7 +114,9 @@ def test_r33_challenger_slots_resolve_from_w2_contract_with_import_guard(monkeyp
     resolved = modal_app._oof_challenger_trainers(slots)
     assert resolved == {"linear_neutral": (trainer, {"neutralization_exposures": "auto", "validation_folds": 8})}
     source = open("modal_app.py", encoding="utf-8").read()
-    assert '{**train_payload, **slot_config, "oof_challenger": True}' in source  # auto slot: no model_name
+    # auto slot: no model_name (family_payload is {} except for a data variant, app.variant_challengers)
+    assert '{**train_payload, **family_payload, **slot_config, "oof_challenger": True}' in source
+    assert 'if slot_config.get("data_variant") else {})' in source
     assert challenger_metric({"model": "LinearNeutralSize", "oof_artifact": {"path": "p", "payload_checksum": "c"}})["model"] == "LinearNeutralSize"
 
 
@@ -137,6 +140,7 @@ def test_r33_challenger_slots_unite_w2_and_market_conditioner(monkeypatch):
     from app.formal_feature_contract import EXO131_PROFILE, R33_PROFILE
     from app.market_conditioner import LIFECYCLE_SLOTS as MARKET_SLOTS
     monkeypatch.setitem(sys.modules, "app.challenger_models", None)
+    monkeypatch.setitem(sys.modules, "app.variant_challengers", None)  # its slots: test_variant_challengers
     assert modal_app._oof_challenger_slots(R33_PROFILE) == MARKET_SLOTS
     assert modal_app._oof_challenger_slots(EXO131_PROFILE) == {}
     w2 = {"linear_neutral": {"modal_function": "train_linear_neutral_universal", "payload_config": {}}}

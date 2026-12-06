@@ -73,10 +73,12 @@ export interface AlphaFrameworkConfig {
     slateSize: number
     scoreRoundDecimals: number
     objective: string
-    alphaStrength: number
-    riskAversion: number
-    turnoverPenalty: number
-    l2Penalty: number
+    // NEW-H1f: policy v2 owns these in l4Distribution.constraints. A raw copy is read back only while it is
+    // still in KV (stage 1); no code default fills it, so the KV removal shows in the merged view.
+    alphaStrength?: number
+    riskAversion?: number
+    turnoverPenalty?: number
+    l2Penalty?: number
     utilityIterations: number
     weights: Record<AlphaFrameworkRegime, AlphaFrameworkBucketWeights>
   }
@@ -161,7 +163,8 @@ export interface TradingConfig {
     drawdownHalt: number         // 30 日回撤暫停閾值（預設 0.15）
     drawdownReducedPosPct: number // 回撤時縮減部位（預設 0.04）
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
-    lowAccuracyThreshold: number // 模型準確率警戒線（預設 0.45）
+    // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
+    lowAccuracyThreshold: number
     highVolReducedPosPct: number // 大盤高波動時縮減部位（預設 0.04）
     bullAlignmentThreshold: number // Layer4 多頭排列警戒線（預設 20）
     // ── Sprint 4-1: L2 drawdown scaling 常數 ───────────────────────────────
@@ -172,7 +175,10 @@ export interface TradingConfig {
     lockedVolRatio: number             // 鎖股低量判定（預設 0.1 = 10% 前日量）
     drawdownConfTriggerRatio: number   // drawdown 超過 halt × N 時提高 conf 門檻（預設 0.5 = halt 一半）
     defaultAccuracy: number            // 無歷史時預設準確率 fallback（預設 0.5）
-    layer7ScaleRatio: number           // Layer7 SCALE（連 4/5 錯）maxPositionPct 縮減倍數（預設 0.3）
+    layer7ScaleRatio: number           // P7 觸發時新買單檔上限的倍數（預設 0.3；riskChain NEW_BUY_SCALE_LAYERS）
+    // P7 R33 cohort policy (FG-11c). 不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，
+    // KV 沒設時欄位必須不存在（同 0c14f71f）；缺值時用 P7_COHORT_POLICY_DEFAULTS。Never searched by Optuna (config/kv/manifest.json).
+    layer7?: Partial<P7CohortPolicy>
     preMarketGapThreshold: number      // 盤前隱含 gap 觸發 risk gate（預設 0.05）
     limitUpPct: number                 // Legacy telemetry only; execution uses official reference-price band + TW tick.
     limitDownPct: number               // Legacy telemetry only; execution uses official reference-price band + TW tick.
@@ -241,7 +247,11 @@ export interface TradingConfig {
     strongBreakoutMaxEntryChasePct: number // 量價確認突破追價上限（預設 0.018 = 1.8%）
     // L4 第一筆成交後續買截止（台灣時間 HH:MM，不晚於 13:21）。不放進 DEFAULT_TRADING_CONFIG：merged config 是 Paper grant identity 的一部分，KV 沒設時欄位必須不存在（同 0c14f71f）；
     // 缺值時讀取端用 L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT（13:20）。
+    // PAPER-EXEC-FILL-GAP E1：同一個截止時間也是 swing 訊號首筆授權的期限（l4EntryDeadlineMs），一個 owner。
     l4EntryContinuationDeadline?: string
+    // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
+    // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
+    executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -771,10 +781,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
       slateSize: 10,
       scoreRoundDecimals: 1,
       objective: 'mean_variance_alpha_utility',
-      alphaStrength: 1.0,
-      riskAversion: 2.0,
-      turnoverPenalty: 0.0,
-      l2Penalty: 0.0,
       utilityIterations: 180,
       weights: {
         bull: {
@@ -887,6 +893,46 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
   },
 }
 
+/** P7 (FG-11c): realized R33 excess of the Ê>cost picks over the scored pool, per prediction-date cohort. */
+export interface P7CohortPolicy {
+  cohorts: number               // non-overlapping cohorts the rule reads
+  minNegativeCohorts: number    // fires when at least this many of them have excess < excessThreshold (D1=B)
+  excessThreshold: number       // decimal 5-session excess
+  minPicksPerCohort: number     // a cohort with fewer Ê>cost picks is skipped (Wei 12/1 Q1: 3)
+  minPoolRowsPerCohort: number  // a cohort with fewer verified pool rows is skipped
+  minVerifiedCoverage: number   // verified pool rows / all pool rows of that date
+  maxEvidenceAgeSessions: number // ensemble verification not advanced for more sessions -> neutral
+  lookbackCalendarDays: number  // lower bound of the verified_at index range
+}
+export const P7_COHORT_POLICY_DEFAULTS: Readonly<P7CohortPolicy> = Object.freeze({
+  cohorts: 5, minNegativeCohorts: 4, excessThreshold: 0, minPicksPerCohort: 3, minPoolRowsPerCohort: 100,
+  minVerifiedCoverage: 0.9, maxEvidenceAgeSessions: 10, lookbackCalendarDays: 75,
+})
+
+/** trading:config circuit.layer7 over the code defaults; the errors name each out-of-range field. */
+export function resolveP7CohortPolicy(circuit: { layer7?: unknown }): { policy: P7CohortPolicy; errors: string[] } {
+  const raw = circuit.layer7
+  const errors: string[] = []
+  if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) errors.push('circuit.layer7 must be an object')
+  const policy = { ...P7_COHORT_POLICY_DEFAULTS, ...(errors.length ? {} : raw as Partial<P7CohortPolicy>) }
+  for (const key of errors.length || raw === undefined ? [] : Object.keys(raw as object))
+    if (!(key in P7_COHORT_POLICY_DEFAULTS)) errors.push(`circuit.layer7.${key} is not a P7 policy field`)
+  const int = (key: keyof P7CohortPolicy, lo: number, hi: number) => {
+    if (!Number.isInteger(policy[key]) || policy[key] < lo || policy[key] > hi) errors.push(`circuit.layer7.${key} must be an integer ${lo}-${hi}`)
+  }
+  int('cohorts', 3, 10)
+  int('minNegativeCohorts', 1, Number.isInteger(policy.cohorts) ? policy.cohorts : 10)
+  int('minPicksPerCohort', 1, 50)
+  int('minPoolRowsPerCohort', 20, 100_000)
+  int('maxEvidenceAgeSessions', 2, 30)
+  int('lookbackCalendarDays', 30, 120)
+  if (typeof policy.excessThreshold !== 'number' || !(policy.excessThreshold >= -0.05 && policy.excessThreshold <= 0.05))
+    errors.push('circuit.layer7.excessThreshold must be in [-0.05, 0.05]')
+  if (typeof policy.minVerifiedCoverage !== 'number' || !(policy.minVerifiedCoverage > 0 && policy.minVerifiedCoverage <= 1))
+    errors.push('circuit.layer7.minVerifiedCoverage must be in (0, 1]')
+  return { policy, errors }
+}
+
 // ─── KV 讀取（300s cache）──────────────────────────────────────────────────
 
 const KV_KEY = 'trading:config'
@@ -997,10 +1043,10 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
       slateSize: rawAllocation.slateSize ?? rawAllocation.slate_size ?? d.allocation.slateSize,
       scoreRoundDecimals: rawAllocation.scoreRoundDecimals ?? rawAllocation.score_round_decimals ?? d.allocation.scoreRoundDecimals,
       objective: rawAllocation.objective ?? rawAllocation.allocationObjective ?? rawAllocation.allocation_objective ?? d.allocation.objective,
-      alphaStrength: rawAllocation.alphaStrength ?? rawAllocation.alpha_strength ?? d.allocation.alphaStrength,
-      riskAversion: rawAllocation.riskAversion ?? rawAllocation.risk_aversion ?? d.allocation.riskAversion,
-      turnoverPenalty: rawAllocation.turnoverPenalty ?? rawAllocation.turnover_penalty ?? d.allocation.turnoverPenalty,
-      l2Penalty: rawAllocation.l2Penalty ?? rawAllocation.l2_penalty ?? d.allocation.l2Penalty,
+      ...rawAllocationCopy('alphaStrength', rawAllocation.alphaStrength ?? rawAllocation.alpha_strength),
+      ...rawAllocationCopy('riskAversion', rawAllocation.riskAversion ?? rawAllocation.risk_aversion),
+      ...rawAllocationCopy('turnoverPenalty', rawAllocation.turnoverPenalty ?? rawAllocation.turnover_penalty),
+      ...rawAllocationCopy('l2Penalty', rawAllocation.l2Penalty ?? rawAllocation.l2_penalty),
       utilityIterations: rawAllocation.utilityIterations ?? rawAllocation.utility_iterations ?? d.allocation.utilityIterations,
       weights: {
         bull: mergeWeights('bull'),
@@ -1073,6 +1119,11 @@ export function mergeAlphaFrameworkConfig(partial?: Partial<AlphaFrameworkConfig
 }
 
 /** Deep merge: KV 值覆蓋 defaults，缺失欄位自動 fallback */
+/** A v2-owned allocation copy is kept only when raw KV still holds it (NEW-H1f stage 1). */
+function rawAllocationCopy(key: 'alphaStrength' | 'riskAversion' | 'turnoverPenalty' | 'l2Penalty', value: unknown) {
+  return value === undefined ? {} : { [key]: value }
+}
+
 function mergeConfig(partial: Partial<any>): TradingConfig {
   const d = DEFAULT_TRADING_CONFIG
   // position 有 2 層 nested sub-object（kelly + swapWeights），需要深層 merge
@@ -1081,6 +1132,8 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     ...partial.position,
     kelly: { ...d.position.kelly, ...(partial.position?.kelly ?? {}) },
     swapWeights: { ...d.position.swapWeights, ...(partial.position?.swapWeights ?? {}) },
+    // NEW-H1f: trading:config owns maxPositions; a missing value fails validation instead of taking a default.
+    maxPositions: partial.position?.maxPositions,
   }
   return {
     ...(partial.l4Distribution ? { l4Distribution: partial.l4Distribution } : {}),
@@ -1719,6 +1772,39 @@ export function l4EntryContinuationDeadlineMs(tradeDate: string, hhmm: unknown):
     && ms <= Date.parse(`${tradeDate}T13:21:00+08:00`) ? ms : null
 }
 
+/**
+ * PAPER-EXEC-FILL-GAP E1: the L4 entry deadline on tradeDate. A passed swing signal stays authorized until it
+ * (never shorter than its 30-minute recovery), and a continuation after the first fill runs to it. Fails closed.
+ */
+export function l4EntryDeadlineMs(tradeDate: string, config: Pick<TradingConfig, 'position'>): number {
+  const ms = l4EntryContinuationDeadlineMs(tradeDate, config.position.l4EntryContinuationDeadline ?? L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT)
+  if (ms == null) throw new Error('l4_entry_deadline_invalid')
+  return ms
+}
+
+export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
+/** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
+  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 10_000, signal: 90_000 })
+/** Per-field bounds: an executable book is seconds old at most; the signal quote is a recovery price check. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQuoteMaxAgeMs, readonly [number, number]>> =
+  Object.freeze({ book: [500, 10_000], l5Board: [500, 30_000], l5OddLot: [500, 60_000], signal: [5_000, 180_000] })
+function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const keys = Object.keys(value).sort().join(',')
+  return keys === 'book,l5Board,l5OddLot,signal' && Object.entries(value).every(([k, v]) => {
+    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
+    return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
+  })
+}
+/** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
+export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+  const value = config.position.executionQuoteMaxAgeMs
+  if (value === undefined) return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
+  if (!validExecutionQuoteMaxAgeMs(value)) throw new Error('execution_quote_max_age_invalid')
+  return { ...value }
+}
+
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {
   // Optional v2 controls are deliberately unset until their calibration is reviewed.
   const errors: string[] = []
@@ -1737,6 +1823,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   // without them is never runnable and is rejected at write and load time instead of at the first exit.
   if (swingExitConfigError(config.exit))
     errors.push('exit.swingHardStopPct (-1..0) and exit.swingMaxHoldSessions (integer >= 1) are required: the swing exit owner')
+  if (config.circuit.layer7 !== undefined) errors.push(...resolveP7CohortPolicy(config.circuit).errors)
+  if (!(typeof config.circuit.layer7ScaleRatio === 'number' && config.circuit.layer7ScaleRatio >= 0 && config.circuit.layer7ScaleRatio <= 1))
+    errors.push('circuit.layer7ScaleRatio must be in [0, 1]')
   if (config.l4Distribution!=null) {
     const policy=config.l4Distribution
     const c=policy.constraints
@@ -1766,13 +1855,15 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || a?.release?.model_checksum!==a?.model_checksum
         || !/^[a-f0-9]{64}$/.test(a?.release?.validation_receipt_checksum ?? '')))) errors.push('l4Distribution requires a validated Paper release')
     const schema=(policy as any).policy_schema
-    if (schema!=null && schema!==L4_POLICY_V2) errors.push('l4Distribution.policy_schema is unknown')
-    if (schema===L4_POLICY_V2) {
+    // NEW-H1f: policy v1 is retired; v1 contexts survive only in frozen replays (ml-controller).
+    if (schema!==L4_POLICY_V2) errors.push('l4Distribution.policy_schema must be l4-distribution-policy-v2 (v1 is retired)')
+    else {
       // Risk owns the envelope (exposure/name/count/floor/fees); OPB arms only scale it.
       const opb=policy.opb as any
       if (!c || Object.keys(c).some(k=>!L4_V2_ALLOCATOR_KEYS.has(k)) || typeof c.cost_objective!=='string' || !L4_V2_COST_OBJECTIVES.has(c.cost_objective)
         || !Number.isSafeInteger(c.return_history_lookback_sessions) || Number(c.return_history_lookback_sessions)<60
-        || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0)
+        || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0
+        || ['alpha_strength','turnover_penalty','l2_penalty'].some(k=>!isFiniteNumber(c[k]) || c[k]<0))
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
       if (opb?.schema_version===L4_OPB_V3) {
         const error=l4OpbV3Error(opb)
@@ -1791,11 +1882,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       if (!config.circuit.positionScales) errors.push('l4Distribution v2 requires circuit.positionScales')
       if ('maxPctOfPortfolio' in (config.position as any))
         errors.push('l4Distribution v2 forbids position.maxPctOfPortfolio (risk_config owns the single-name cap)')
-    } else if (!c || !isFiniteNumber(c.exposure_cap) || c.exposure_cap<0 || c.exposure_cap>1
-      || !isFiniteNumber(c.name_cap) || c.name_cap<=0 || c.name_cap>1
-      || !isFiniteNumber(c.min_weight) || c.min_weight<0 || c.min_weight>c.name_cap
-      || !(c.max_positions===null || typeof c.max_positions==='number' && Number.isSafeInteger(c.max_positions) && c.max_positions>0))
-      errors.push('l4Distribution portfolio constraints are invalid')
+    }
     if (!isolatedCandidate) { const error=l4ReleaseEvidenceError(a); if (error) errors.push(error) }
     if (a?.l4plus?.enabled===true) errors.push('l4Distribution L4+ has not passed acceptance')
   }
@@ -1803,6 +1890,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('hardStopPct must be between -0.30 and 0')
   if (config.circuit.maxPositionPct < 0.01 || config.circuit.maxPositionPct > 0.50)
     errors.push('maxPositionPct must be 0.01-0.50')
+  if (!Number.isSafeInteger(config.position.maxPositions) || config.position.maxPositions < 1)
+    errors.push('position.maxPositions must be a positive integer (trading:config owns it; no default)')
   if (config.position.dailyBuyLimit < 0)
     errors.push('dailyBuyLimit must be >= 0')
   if (!isFiniteNumber(config.position.maxQuoteAgeMs) || config.position.maxQuoteAgeMs < 10_000 || config.position.maxQuoteAgeMs > 180_000)
@@ -1814,6 +1903,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (config.position.l4EntryContinuationDeadline !== undefined
       && l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
     errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
+  if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
+    errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)
     errors.push('barrier.upperMult must be 0.5-10')
   if (config.barrier.lowerMult < 0.5 || config.barrier.lowerMult > 10)
@@ -1951,14 +2042,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       errors.push('alphaFramework.allocation.scoreRoundDecimals must be an integer between 0 and 6')
     if (!['mean_variance_alpha_utility', 'alpha_utility_sparse', 'sparse_tangent_inverse_risk'].includes(allocation.objective))
       errors.push('alphaFramework.allocation.objective must be mean_variance_alpha_utility, alpha_utility_sparse, or sparse_tangent_inverse_risk')
-    if (!isFiniteNumber(allocation.alphaStrength) || allocation.alphaStrength < 0 || allocation.alphaStrength > 10)
-      errors.push('alphaFramework.allocation.alphaStrength must be 0-10')
-    if (!isFiniteNumber(allocation.riskAversion) || allocation.riskAversion < 0 || allocation.riskAversion > 100)
-      errors.push('alphaFramework.allocation.riskAversion must be 0-100')
-    if (!isFiniteNumber(allocation.turnoverPenalty) || allocation.turnoverPenalty < 0 || allocation.turnoverPenalty > 1)
-      errors.push('alphaFramework.allocation.turnoverPenalty must be 0-1')
-    if (!isFiniteNumber(allocation.l2Penalty) || allocation.l2Penalty < 0 || allocation.l2Penalty > 1)
-      errors.push('alphaFramework.allocation.l2Penalty must be 0-1')
+    // NEW-H1f stage 1: the v2-owned copies may be absent; while present they keep their old ranges.
+    for (const [key, max] of [['alphaStrength', 10], ['riskAversion', 100], ['turnoverPenalty', 1], ['l2Penalty', 1]] as const)
+      if (allocation[key] !== undefined && (!isFiniteNumber(allocation[key]) || allocation[key]! < 0 || allocation[key]! > max))
+        errors.push(`alphaFramework.allocation.${key} must be 0-${max}`)
     if (!Number.isInteger(allocation.utilityIterations) || allocation.utilityIterations < 40 || allocation.utilityIterations > 500)
       errors.push('alphaFramework.allocation.utilityIterations must be an integer between 40 and 500')
     const regimes: AlphaFrameworkRegime[] = ['bull', 'bear', 'volatile', 'sideways']

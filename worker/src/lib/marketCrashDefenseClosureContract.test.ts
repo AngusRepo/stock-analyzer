@@ -10,7 +10,7 @@ const pipeline = readFileSync('src/lib/mlPipelineTrigger.ts', 'utf8')
 
 assert(entry.includes('const baseCb = await checkCircuitBreakersForDomains'), 'intraday buy must evaluate the multi-D1 strict circuit breaker before orders')
 assert(entry.includes('readP9IntradayHalt'), 'intraday buy must consume the same-day latched P9 state after exit polling')
-assert(entry.includes('riskNameCap(configuredMaxSingleNamePct'), 'order sizing must use the fixed single-name owner (merge A), not a circuit-gauge conversion')
+assert(entry.includes('riskNameCap({ configuredSingleNameCap: configuredMaxSingleNamePct') && entry.includes('totalExposure: cb.targetExposurePct'), 'order sizing must size the single-name cap as a share of E (Wei 12/06), not a circuit-gauge conversion')
 assert(chain.includes('targetExposurePct: exposure.exposure'), 'riskChain must be the single total-exposure (E) owner')
 assert(entry.includes('targetExposureCap: cb.targetExposurePct'), 'canonical total-exposure cap must reach the allocator')
 assert(!entry.includes("KV.get('market:risk_level')"), 'dead legacy market:risk_level consumer must be removed')

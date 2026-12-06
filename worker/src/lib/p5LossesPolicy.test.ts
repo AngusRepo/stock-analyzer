@@ -81,10 +81,13 @@ test('empty account with today\'s three loss amounts keeps a nonzero buy cap wit
       assert.deepEqual(result.haltReasons,[])
       assert.ok(result.triggeredLayers.includes('P5'))
       assert.equal(result.maxPositionPct,.04,'polling must not compound the sizing reduction')
-      // Merge A: P5 scales the total exposure E, not the single-name cap.
+      // Merge A: P5 scales the total exposure E. Wei 12/06: the single-name cap is a fixed share of E, so P5 reaches it
+      // only through E (green E .95 x .5 -> maxSingleNamePct x .5).
       assert.equal(result.exposureInputs?.P5,.5)
       assert.equal(result.targetExposurePct,(result.marketTargetExposurePct as number)*.5)
-      assert.equal(riskNameCap(.125,result.halt),.125)
+      const green=RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure,single=RISK_CONFIG_FIXTURE.position.maxSingleNamePct
+      assert.ok(Math.abs(riskNameCap({configuredSingleNameCap:single,greenTargetExposure:green,
+        totalExposure:result.targetExposurePct,halt:result.halt})-Math.min(single,single/green*(result.targetExposurePct as number)))<1e-12)
     }
     assert.deepEqual(f.sqls.paper.prepare('SELECT * FROM paper_orders').all(),before)
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_p5_rearms_v1').get()?.n,0)
@@ -116,6 +119,9 @@ for(const hardGate of ['P1','P8','P9','S1','missing_market_evidence'])test(`P5 s
     assert.equal(result.halt,true)
     assert.equal(result.maxPositionPct,0)
     assert.ok((result.haltReasons?.length ?? 0)>0)
+    // Wei 12/06: a hard halt (P9 through mergeIntradayPortfolioRisk included) closes the single-name cap.
+    assert.equal(riskNameCap({configuredSingleNameCap:RISK_CONFIG_FIXTURE.position.maxSingleNamePct,
+      greenTargetExposure:RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure,totalExposure:result.targetExposurePct,halt:result.halt}),0)
     assert.ok(result.triggeredLayers?.includes(hardGate==='missing_market_evidence'?'P3':hardGate))
   } finally {f.close()}
 })

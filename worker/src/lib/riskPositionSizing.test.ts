@@ -3,17 +3,39 @@ import { riskNameCap } from './riskPositionSizing'
 import { mergeNewBuyNameScale, mergeTotalExposure } from './riskChain'
 import type { CircuitBreakerState } from './riskTypes'
 
-// Single-name cap: the fixed risk_config owner, never converted from the circuit gauge (merge A, Wei 11/30).
-assert.equal(riskNameCap(0.25, false), 0.25, 'healthy state keeps maxSingleNamePct')
-assert.equal(riskNameCap(0.25, true), 0, 'halt closes new buying')
-assert.equal(riskNameCap(0, false), 0, 'a fail-closed (0) KV owner admits no position')
-assert.equal(riskNameCap(Number.NaN, false), 0, 'an invalid owner fails closed')
-assert.equal(riskNameCap(1.4, false), 1, 'the cap never exceeds NAV')
-// P7 (new buys only): the new-buy sizers pass riskChain newBuyNameScale; an invalid scale fails closed.
-assert.ok(Math.abs(riskNameCap(0.25, false, 0.3) - 0.075) < 1e-12, 'P7 keeps its pre-merge-A strength: cap x 0.3')
-assert.equal(riskNameCap(0.25, false, 1.5), 0.25, 'a scale never raises the cap')
-assert.equal(riskNameCap(0.25, false, Number.NaN), 0, 'an invalid new-buy scale fails closed')
-assert.equal(riskNameCap(0.25, true, 0.3), 0, 'halt still closes new buying')
+// Single-name cap (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner):
+// min(maxSingleNamePct, min(1, maxSingleNamePct / green) x E); halt 0; P7 (new buys only) multiplies on top.
+const near = (actual: number, expected: number, message: string) =>
+  assert.ok(Math.abs(actual - expected) < 1e-12, `${message}: ${actual} != ${expected}`)
+const cap = (E: unknown, extra: Partial<Parameters<typeof riskNameCap>[0]> = {}) =>
+  riskNameCap({ configuredSingleNameCap: 0.25, greenTargetExposure: 0.95, totalExposure: E, halt: false, ...extra })
+const share = 0.25 / 0.95
+near(cap(0.95), 0.25, 'green E .95 keeps maxSingleNamePct')
+near(cap(0.68), share * 0.68, 'yellow E .68')
+assert.equal(cap(0.68).toFixed(3), '0.179')
+assert.equal(cap(0.45).toFixed(3), '0.118', 'orange E .45')
+assert.equal(cap(0.20).toFixed(3), '0.053', 'red E .20')
+assert.equal(cap(0), 0, 'black E 0 admits no position')
+near(cap(0.475), 0.125, 'green + P5 (E .95 x .5) halves the cap')
+near(cap(1), 0.25, 'an E above green never lifts the cap over maxSingleNamePct')
+assert.equal(cap(0.95, { halt: true }), 0, 'halt closes new buying')
+// The ceiling: never above maxSingleNamePct, never above NAV.
+near(cap(0.95, { configuredSingleNameCap: 1.4 }), 0.95, 'a cap above NAV clips to 1; share 1 leaves E')
+near(cap(0.5, { greenTargetExposure: 0.2 }), 0.25, 'a green below the cap gives share 1 and the ceiling holds')
+// Fail closed: invalid or non-positive inputs.
+for (const bad of [0, -0.25, Number.NaN, undefined, null, 'x'])
+  assert.equal(cap(0.95, { configuredSingleNameCap: bad }), 0, `invalid maxSingleNamePct fails closed: ${String(bad)}`)
+for (const bad of [0, -0.95, Number.NaN, Infinity, undefined, null, 'x'])
+  assert.equal(cap(0.95, { greenTargetExposure: bad }), 0, `invalid greenTargetExposure fails closed: ${String(bad)}`)
+for (const bad of [-0.2, Number.NaN, Infinity, undefined, null, 'x'])
+  assert.equal(cap(bad), 0, `invalid E fails closed: ${String(bad)}`)
+// P7 (new buys only): the new-buy sizers pass riskChain newBuyNameScale; it multiplies on the E share.
+near(cap(0.95, { newBuyScale: 0.3 }), 0.075, 'P7 alone: 0.25 x 0.3')
+near(cap(0.20, { newBuyScale: 0.3 }), share * 0.20 * 0.3, 'red x P7')
+assert.equal(cap(0.20, { newBuyScale: 0.3, halt: true }), 0, 'halt still closes new buying under P7')
+near(cap(0.45, { newBuyScale: 1.5 }), share * 0.45, 'a scale never raises the cap')
+for (const bad of [0, Number.NaN, null, 'x'])
+  assert.equal(cap(0.95, { newBuyScale: bad }), 0, `invalid new-buy scale fails closed: ${String(bad)}`)
 
 const layer = (maxPositionPct: number, halt = false): CircuitBreakerState =>
   ({ halt, maxPositionPct, buyConfThreshold: 0.6, sellConfThreshold: 0.6 })

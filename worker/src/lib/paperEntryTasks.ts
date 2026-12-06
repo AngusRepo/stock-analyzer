@@ -382,7 +382,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })
     if(dailyPlanOwner(env) && !latest)return holdingPoll
     if (!dailyPlanOwner(env) && latest && latest.signal_date===signalDate) {
-      const nameCap=riskNameCap(configuredMaxSingleNamePct,baseCb.halt)
+      // Same cap as the plan's (l4AccountContext): share x E, without P7.
+      const nameCap=riskNameCap({configuredSingleNameCap:configuredMaxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
+        totalExposure:baseCb.targetExposurePct,halt:baseCb.halt})
       if (latest.constraints.exposure_cap>(baseCb.targetExposurePct ?? 0)+1e-8 || latest.constraints.name_cap>nameCap+1e-8) {
         await requestL4Replan(env,latest.plan_id,[],'account_risk_changed')
         return holdingPoll
@@ -411,8 +413,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       effectiveSell: baseCb.sellConfThreshold,
     }),
   )
-  // New-buy sizing: P7 shrinks it here only (cb.newBuyNameScale); E and the plan's name_cap stay without P7.
-  const effectiveMaxPositionPct = riskNameCap(configuredMaxSingleNamePct, cb.halt, cb.newBuyNameScale ?? 1)
+  // New-buy sizing (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner), times P7 here
+  // only (cb.newBuyNameScale, Wei 11/30); E and the plan's name_cap stay without P7.
+  const effectiveMaxPositionPct = riskNameCap({ configuredSingleNameCap: configuredMaxSingleNamePct,
+    greenTargetExposure: riskCfg.portfolio.greenTargetExposure, totalExposure: cb.targetExposurePct,
+    halt: cb.halt, newBuyScale: cb.newBuyNameScale ?? 1 })
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_holding_poll')
   }

@@ -6,6 +6,7 @@ import { withPaperExecutionScope } from './paperExecutionScope'
 import { withSwingExit } from './swingExitConfig.testSupport'
 import { buildDailyMarketRiskPacket, riskPacketChecksum } from './dailyMarketRiskPacket'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
+import { DEFAULT_RISK_CONFIG } from './riskConfig'
 // 2026-10-07 canonical inputs and the trading:config / trading:risk_config readback of that day,
 // copied from the dynamic-risk P9 audit so the test runs on any machine and on CI.
 const fixtures=new URL('../../test-fixtures/daily-market-risk/',import.meta.url)
@@ -47,7 +48,13 @@ const scoped=(execute:()=>Promise<any>)=>withPaperExecutionScope({environment:en
 async function main(){
  const {result:packet}=await scoped(()=>buildDailyMarketRiskPacket(env,'2026-10-07'))
  assert.equal(packet.content.market.status,'ready');assert.equal(packet.content.market.level,'yellow')
- assert.equal(packet.content.constraints.exposure_cap,.68);assert.equal(packet.content.constraints.name_cap,.25)
+ assert.equal(packet.content.constraints.exposure_cap,.68)
+ // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E (yellow E .68 -> .25 / .95 x .68 = .179).
+ // The 10/07 readback has no greenTargetExposure; getRiskConfig fills the program default (.95).
+ {const rc=policy['trading:risk_config'],single=rc.position.maxSingleNamePct,green=rc.portfolio?.greenTargetExposure??DEFAULT_RISK_CONFIG.portfolio.greenTargetExposure
+  assert.equal(single,.25);assert.equal(green,.95)
+  assert.ok(Math.abs(packet.content.constraints.name_cap-single/green*.68)<1e-12,String(packet.content.constraints.name_cap))
+  assert.equal(packet.content.constraints.name_cap.toFixed(3),'0.179')}
  assert.equal(packet.content.constraints.max_positions,5)
  assert.equal(packet.checksum,await riskPacketChecksum(packet.content))
  assert.deepEqual(JSON.parse(packet.canonical_json),packet.content)
@@ -59,8 +66,10 @@ async function main(){
  const alignment=raw.breadth[0].bull_alignment_pct
  raw.breadth[0].bull_alignment_pct=10
  const {result:weakAlignment}=await scoped(()=>buildDailyMarketRiskPacket(env,'2026-10-07'))
- // Merge A (Wei 11/30): P4 weakness is carried by the level target, never a second cut on the name cap.
- assert.equal(weakAlignment.content.constraints.name_cap,.25,'P4 does not shrink the common packet name cap')
+ // Wei 12/06 (單檔上限＝maxSingleNamePct/greenTargetExposure × E): the cap follows the packet's E only; the P4
+ // high-vol gauge cut does not shrink it a second time.
+ {const weak=weakAlignment.content.constraints
+  assert.ok(Math.abs(weak.name_cap-.25/.95*weak.exposure_cap)<1e-12,`name_cap ${weak.name_cap} vs E ${weak.exposure_cap}`)}
  assert.equal(weakAlignment.content.halt_new_buys,false)
  raw.breadth[0].bull_alignment_pct=alignment
  await assert.rejects(()=>scoped(()=>buildDailyMarketRiskPacket(env,'2026-10-06')),/current_decision/)

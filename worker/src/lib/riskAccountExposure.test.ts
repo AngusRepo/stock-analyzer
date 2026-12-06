@@ -22,14 +22,14 @@ const deps = {
 const P = RISK_CONFIG_FIXTURE.portfolio
 const DEFAULT_LAYER7 = .3 // l4NativeFixture circuit.layer7ScaleRatio (tradingConfig default)
 
-function seedRisk(f: Fixture, level: 'green' | 'orange' | 'red' = 'green', score = 10) {
+function seedRisk(f: Fixture, level: 'green' | 'orange' | 'red' | 'black' = 'green', score = 10, bullAlignment = 60) {
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
   f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
   f.kvs.set('ml:adaptive_params', JSON.stringify({ ...DEFAULT_ADAPTIVE_PARAMS,
     recent_accuracy_30d: .6, computed_at: '2026-09-11T14:40:00+08:00',
     provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false } }))
   f.sqls.core.exec(`INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('2026-09-11',30000,${score},'${level}'),('2026-09-10',30000,${score},'${level}')`)
-  f.sqls.market.exec("INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES('2026-09-11',.6,60)")
+  f.sqls.market.exec(`INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES('2026-09-11',.6,${bullAlignment})`)
   f.sqls.market.exec(`INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at) VALUES('2026-09-11','market-regime-factor-packet-v1',${score},'${level}','[]','{}','{}','{}','{}','{}','2026-09-11T14:00:00Z')`)
   f.kvs.set('market_regime_state', JSON.stringify(buildMarketRegimeState({ label: 'bull_market', runDate: '2026-09-11', computedAt: '2026-09-11T14:00:00Z' })))
   f.seedRiskQuality('2026-09-11', score)
@@ -124,26 +124,57 @@ test('stop-outs from before the open still scale E in session', async () => {
   } finally { f.close() }
 })
 
-// B2: the production consumer of the single-name cap. Under a P5 loss streak or a RED market the cap stays the
-// risk_config owner (maxSingleNamePct), never the circuit gauge converted to a name size.
-for (const [name, level, score, stops] of [['P5 loss streak', 'green', 10, 3], ['RED market', 'red', 70, 0], ['RED and P5', 'red', 70, 3]] as const) {
-  test(`B2: the L4 account context keeps name_cap at maxSingleNamePct under ${name}`, async () => {
+// B2: the production consumer of the single-name cap. Wei 12/06 (單檔上限＝maxSingleNamePct/greenTargetExposure × E，
+// E 是唯一降風險 owner): name_cap = min(cap, cap / green x E). E = level target x P1/P5/P6, so a layer outside E (P4
+// high-vol breadth) leaves the cap alone, P7 stays off the plan's name_cap, and a halt (black) is 0.
+const B2_CASES = [
+  // name, level, score, P5 stops, P7, bull alignment, expected E
+  ['green', 'green', 10, 0, false, 60, P.greenTargetExposure],
+  ['P5 loss streak', 'green', 10, 3, false, 60, P.greenTargetExposure * .5],
+  ['P4 high-vol only (outside E)', 'green', 10, 0, false, 10, P.greenTargetExposure],
+  ['ORANGE market', 'orange', 50, 0, false, 60, P.orangeTargetExposure],
+  ['RED market', 'red', 70, 0, false, 60, P.redTargetExposure],
+  ['RED and P5', 'red', 70, 3, false, 60, P.redTargetExposure * .5],
+  ['ORANGE and P7', 'orange', 50, 0, true, 60, P.orangeTargetExposure],
+] as const
+for (const [name, level, score, stops, p7, alignment, E] of B2_CASES) {
+  test(`B2: the L4 account context sizes name_cap as a fixed share of E under ${name}`, async () => {
     const f = l4NativeFixture()
     try {
-      seedRisk(f, level, score)
+      seedRisk(f, level, score, alignment)
+      if (p7) seedP7(f)
       for (const t of ['2026-09-10 03:00:00', '2026-09-11 03:00:00', '2026-09-11 04:00:00'].slice(0, stops)) losingStop(f, t)
       at(f, '08:00:00')
       const r = await chain(f)
       const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
       if (stops) assert.ok(r.triggeredLayers.includes('P5'))
+      if (p7) assert.ok(r.triggeredLayers.includes('P7') && (r.newBuyNameScale as number) < 1, JSON.stringify(r.triggeredLayers))
+      if (alignment < 20) assert.ok(r.triggeredLayers.includes('P3') && r.maxPositionPct < .08, `${r.triggeredLayers} ${r.maxPositionPct}`)
       if (level === 'red') assert.equal(r.marketTargetExposurePct, P.redTargetExposure)
       assert.equal(r.halt, false)
+      assert.ok(Math.abs((r.targetExposurePct as number) - E) < 1e-12, String(r.targetExposurePct))
+      const single = RISK_CONFIG_FIXTURE.position.maxSingleNamePct
+      const expected = Math.min(single, single / P.greenTargetExposure * E)
       assert.equal(ctx.risk_limits.buys_halted, false)
-      assert.equal(ctx.risk_limits.name_cap, RISK_CONFIG_FIXTURE.position.maxSingleNamePct)
+      assert.ok(Math.abs(ctx.risk_limits.name_cap - expected) < 1e-12, `${name}: name_cap ${ctx.risk_limits.name_cap} != ${expected}`)
+      assert.ok(ctx.risk_limits.name_cap <= single)
       assert.equal(ctx.risk_limits.exposure_cap, r.targetExposurePct)
     } finally { f.close() }
   })
 }
+
+test('B2: a halting market (black) closes the L4 account name_cap to 0', async () => {
+  const f = l4NativeFixture()
+  try {
+    seedRisk(f, 'black', 90)
+    at(f, '08:00:00')
+    const r = await chain(f)
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal(r.halt, true)
+    assert.equal(ctx.risk_limits.buys_halted, true)
+    assert.equal(ctx.risk_limits.name_cap, 0)
+  } finally { f.close() }
+})
 
 /** Five disjoint, matured R33 cohorts whose picks trail the pool: P7 fires (FG-11c). */
 function seedP7(f: Fixture) {
@@ -170,8 +201,15 @@ test('P7 shrinks only the new-buy name cap; E and the de-risk target do not move
   assert.equal(without.newBuyNameScale, 1)
   assert.ok(Math.abs((withP7.newBuyNameScale as number) - DEFAULT_LAYER7) < 1e-12, String(withP7.newBuyNameScale))
   const cap = RISK_CONFIG_FIXTURE.position.maxSingleNamePct
-  assert.ok(Math.abs(riskNameCap(cap, withP7.halt, withP7.newBuyNameScale) - cap * DEFAULT_LAYER7) < 1e-12)
-  assert.equal(riskNameCap(cap, without.halt, without.newBuyNameScale), cap)
+  // Wei 12/06: the cap is a fixed share of E; P7 is not in E, so it applies once, as the new-buy scale, and the
+  // plan's name_cap (no newBuyScale) does not move with P7.
+  const sized = (s: typeof withP7, newBuyScale?: unknown) => riskNameCap({ configuredSingleNameCap: cap,
+    greenTargetExposure: P.greenTargetExposure, totalExposure: s.targetExposurePct, halt: s.halt,
+    ...(newBuyScale === undefined ? {} : { newBuyScale }) })
+  const planCap = Math.min(cap, cap / P.greenTargetExposure * (without.targetExposurePct as number))
+  assert.ok(Math.abs(sized(withP7, withP7.newBuyNameScale) - planCap * DEFAULT_LAYER7) < 1e-12)
+  assert.ok(Math.abs(sized(without, without.newBuyNameScale) - planCap) < 1e-12)
+  assert.equal(sized(withP7), sized(without), 'the plan name_cap leaves P7 out')
   // De-risk: the same E with or without P7, and holdings at that E sell nothing.
   assert.equal(withP7.targetExposurePct, without.targetExposurePct)
   assert.deepEqual(withP7.exposureInputs, without.exposureInputs)

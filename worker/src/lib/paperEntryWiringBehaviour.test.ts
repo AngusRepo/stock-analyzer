@@ -448,13 +448,19 @@ test('OR15-L4 red: the plan sized under the red cap buys; no or15_market_risk_gu
   } finally { x.f.close() }
 })
 
-// B2 (merge A): under RED and a P5 loss streak the entry consumer sizes the name off the fixed risk_config cap
-// (maxSingleNamePct), not the circuit gauge. The old gauge conversion capped this buy at 0.08 x 0.5 = 4% of NAV.
-test('B2 entry: RED + P5 keeps name_cap at maxSingleNamePct and targets above the old 4% gauge size', { skip }, async () => {
-  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p5Stops: true })
+// B2 (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner): under RED and a P5 loss
+// streak E is red target x P5 0.5 (merge A), and the entry consumer sizes the name off that same share of E as the
+// plan's name_cap; the circuit gauge does not cut it a second time.
+const shareOfE = (E: number) => Math.min(RISK_CONFIG_FIXTURE.position.maxSingleNamePct,
+  RISK_CONFIG_FIXTURE.position.maxSingleNamePct / RISK_CONFIG_FIXTURE.portfolio.greenTargetExposure * E)
+test('B2 entry: RED + P5 sizes name_cap as a fixed share of E and sizes the new buy at that cap', { skip }, async () => {
+  // E = .20 x .5 = .10 gives a .0263 name cap: at 1M NAV that is under the 30k minimum position, so the fixture runs
+  // on 3M (cap ~79k) to exercise the sizing rather than the minimum-position floor.
+  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p5Stops: true, cash: 3_000_000 })
   try {
     const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
-    assert.equal(account.risk_limits.name_cap, RISK_CONFIG_FIXTURE.position.maxSingleNamePct)
+    const redCap = shareOfE(RISK_CONFIG_FIXTURE.portfolio.redTargetExposure * .5)
+    assert.ok(Math.abs(account.risk_limits.name_cap - redCap) < 1e-12, String(account.risk_limits.name_cap))
     assert.equal(account.risk_limits.exposure_cap, RISK_CONFIG_FIXTURE.portfolio.redTargetExposure * .5)
     x.at('09:25:00')
     await x.run()
@@ -462,10 +468,29 @@ test('B2 entry: RED + P5 keeps name_cap at maxSingleNamePct and targets above th
     // The fixture book is one lot deep per level, so the fill is partial; the sizing is the allocator's target.
     const allocator = x.events().find(e => e.status === 'allocator_buy')
     const detail = String(JSON.parse(allocator!.detail_json).detail)
-    assert.match(detail, new RegExp(`max_pct_portfolio=${RISK_CONFIG_FIXTURE.position.maxSingleNamePct}(;|$)`))
+    const sizedCap = Number(/max_pct_portfolio=([0-9.e-]+)/.exec(detail)![1])
+    assert.ok(Math.abs(sizedCap - redCap) < 1e-12, detail)
     const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
-    assert.ok(target > .04 * account.nav, `target ${target} vs NAV ${account.nav}`)
-    assert.ok(target <= Math.min(.08, account.risk_limits.exposure_cap) * account.nav + 1e-6, `target ${target}`)
+    assert.ok(target > 0 && target <= redCap * account.nav + 1e-6, `target ${target} vs ${redCap} x NAV ${account.nav}`)
+  } finally { x.f.close() }
+})
+
+// Wei 12/06 + 11/30: P7 multiplies on the share-of-E cap for new buys only; the plan's name_cap leaves P7 out.
+test('P7 entry under RED: the new buy is sized at the RED share of E x layer7ScaleRatio; the plan name_cap leaves P7 out', { skip }, async () => {
+  const x = await nativeEntry({ marketLevel: { level: 'red', score: 77.8 }, p7Streak: true })
+  try {
+    const account = (await withPaperExecutionScope(x.f.ports, () => captureL4AccountContext(x.f.env, x.S))).result
+    const redCap = shareOfE(RISK_CONFIG_FIXTURE.portfolio.redTargetExposure)
+    assert.ok(Math.abs(account.risk_limits.name_cap - redCap) < 1e-12, String(account.risk_limits.name_cap))
+    x.at('09:25:00')
+    await x.run()
+    const allocator = x.events().find(e => e.status === 'allocator_buy')
+    assert.ok(allocator, JSON.stringify(marketEvents(x)))
+    const detail = String(JSON.parse(allocator!.detail_json).detail)
+    const p7Cap = Number(/max_pct_portfolio=([0-9.e-]+)/.exec(detail)![1])
+    assert.ok(Math.abs(p7Cap - redCap * x.f.cfg.circuit.layer7ScaleRatio) < 1e-12, detail)
+    const target = Number(/target=(\d+(?:\.\d+)?)/.exec(detail)![1])
+    assert.ok(target > 0 && target <= p7Cap * account.nav + 1e-6, `target ${target} vs ${p7Cap} x NAV ${account.nav}`)
   } finally { x.f.close() }
 })
 

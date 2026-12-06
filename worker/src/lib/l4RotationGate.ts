@@ -79,7 +79,9 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const stocks=await databaseForDataDomain(env,'core').prepare(`SELECT symbol,sector FROM stocks WHERE symbol IN (${[...after.map(p=>p.symbol),...targets].map(()=>'?').join(',')})`)
     .bind(...after.map(p=>p.symbol),...targets).all<{symbol:string;sector:string|null}>()
   const sectors=new Map(stocks.results.map(p=>[p.symbol,p.sector??'UNKNOWN']))
-  const nameCap=riskNameCap(riskCfg.position.maxSingleNamePct,risk.halt,risk.newBuyNameScale??1) // a replacement is a new buy: P7 applies
+  // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top.
+  const nameCap=riskNameCap({configuredSingleNameCap:riskCfg.position.maxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
+    totalExposure:risk.targetExposurePct,halt:risk.halt,newBuyScale:risk.newBuyNameScale??1})
   let deadline=Infinity
   for(const replacement of targets) {
     if(evidence[replacement].grossCredit>=Math.max(...rule.credits!.filter(c=>c.symbol===replacement).map(c=>c.credit_end)))continue

@@ -23,9 +23,12 @@ export async function buildDailyMarketRiskPacket(env: Bindings, tradeDate: strin
    buyConfThreshold:config.circuit.buyConfThreshold,sellConfThreshold:config.circuit.sellConfThreshold}
  const deps={defaults,effectiveBuy:defaults.buyConfThreshold,effectiveSell:defaults.sellConfThreshold}
  const marketChecks=await Promise.all([checkP3MarketRisk(market,config,deps),checkP4Breadth(market,config,deps)])
- // Merge A: market weakness lives in the level target (exposure_cap); P3/P4 only halt, never shrink the name cap.
- const nameCap=riskNameCap(configured,marketChecks.some(result=>result?.halt===true))
  const blocked=killSwitch || market.status!=='ready' || market.haltNewBuys
+ const exposureCap=blocked ? 0 : market.targetExposureCap
+ // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner. The packet's E is its market
+ // level target; P3/P4 only halt, the circuit gauge never shrinks the name cap a second time.
+ const nameCap=riskNameCap({configuredSingleNameCap:configured,greenTargetExposure:riskConfig.portfolio.greenTargetExposure,
+   totalExposure:exposureCap,halt:marketChecks.some(result=>result?.halt===true)})
  const l4=(config as any).l4Distribution
  // Policy v2: l4Distribution.constraints is the only allocator-parameter owner (v1 retired, NEW-H1f).
  if (!isL4PolicyV2(l4)) throw new Error('daily_market_risk_packet_requires_l4_policy_v2')
@@ -37,7 +40,7 @@ export async function buildDailyMarketRiskPacket(env: Bindings, tradeDate: strin
  const content={schema_version:'daily-market-risk-packet-v1',policy_version:MARKET_RISK_POLICY_VERSION,
    trade_date:tradeDate,signal_date:market.date,captured_at:nowIso,expected_session:market.lineage.expectedSession,
    market,kill_switch:killSwitch,halt_new_buys:blocked,
-   constraints:{exposure_cap:blocked ? 0 : market.targetExposureCap,name_cap:nameCap,
+   constraints:{exposure_cap:exposureCap,name_cap:nameCap,
      max_positions:config.position.maxPositions,min_position_value:config.position.minPositionValue,
      min_commission:config.fees.minCommission,odd_lot_min_commission:Math.min(1,config.fees.minCommission),commission_policy:'sinopac-gross-leg-v1',buy_cost:config.fees.commission,sell_cost:config.fees.commission+config.fees.tax,
      ...allocator},

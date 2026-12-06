@@ -91,3 +91,53 @@ def test_immutable_source_prep_keeps_unlabeled_features_without_fabricating_retu
         with pytest.raises(ValueError,match='finite_raw_targets'):
             recompute_global_cross_sectional_rank(a['target_returns'],a['dates'],a['markets'])
     assert result['cleaning_report']['canonical_targets_required'] is True
+
+
+# val_ep (12/4): the vendor leaves pe NULL for loss-making issuers while pb is still published.
+def _val_ep(history, n=40, **kw):
+    df=build_feature_matrix(prices(n),[],[],[],{'per_stock_ts':history},historical_training=True,**kw)
+    return dict(zip([str(d) for d in df['date'].to_list()],df['val_ep'].to_list()))
+
+@pytest.mark.parametrize('pit',[None,'pit-availability-contract-v1'])
+def test_vendor_null_pe_gives_zero_val_ep_and_is_not_carried(pit):
+    p=prices(40);days=[r['date'] for r in p]
+    h={d:{'pe':20.0 if i<10 else None,'pb':1.5} for i,d in enumerate(days)}
+    got=_val_ep(h,pit_contract_version=pit)
+    assert got[days[9]]==pytest.approx(0.05)
+    assert all(got[d]==0.0 for d in days[10:])
+
+def test_valid_pe_unchanged_and_whole_row_gap_still_carries():
+    p=prices(40);days=[r['date'] for r in p]
+    h={d:{'pe':10.0+i,'pb':1.5} for i,d in enumerate(days) if i not in (15,16)}
+    base=_val_ep({d:{'pe':v['pe']} for d,v in h.items()})
+    got=_val_ep(h)
+    assert got==base
+    assert got[days[15]]==got[days[16]]==pytest.approx(1/24.0)
+
+def test_whole_row_gap_after_vendor_null_carries_zero_not_an_older_pe():
+    p=prices(40);days=[r['date'] for r in p]
+    h={d:{'pe':20.0 if i<5 else None,'pb':1.5} for i,d in enumerate(days) if i not in (20,21)}
+    got=_val_ep(h)
+    assert got[days[4]]==pytest.approx(0.05) and got[days[20]]==got[days[21]]==0.0
+
+def test_training_carry_in_does_not_resurrect_an_old_pe():
+    # load_training_auxiliary_capture keeps each field's last non-null pre-window value on
+    # its own date: pe from years ago, pb from the last pre-window session. In-window pe is NULL.
+    p=prices(40);days=[r['date'] for r in p]
+    h={'2021-03-01':{'pe':8.0},'2025-12-31':{'pb':0.9}}
+    h.update({d:{'pe':None,'pb':0.9} for d in days})
+    got=_val_ep(h)
+    assert set(got.values())=={0.0}
+    joined=join_available_history(pl.DataFrame({'date':[date(2025,12,31)]}),h)
+    assert joined['pe'].to_list()==[0.0]
+
+def test_pb_and_other_persistent_fields_keep_carrying_across_null():
+    df=pl.DataFrame({'date':[date(2026,1,5),date(2026,1,6),date(2026,1,7)]})
+    h={'2026-01-05':{'pe':12.0,'pb':2.0,'dividend_yield':3.0,'eps':1.0},
+       '2026-01-06':{'pe':None,'pb':None,'dividend_yield':None,'eps':None},
+       '2026-01-07':{'pe':None,'pb':2.5,'dividend_yield':None,'eps':None}}
+    got=join_available_history(df,h)
+    assert got['pe'].to_list()==[12.0,12.0,0.0]
+    assert got['pb'].to_list()==[2.0,2.0,2.5]
+    assert got['dividend_yield'].to_list()==[3.0,3.0,3.0]
+    assert got['eps'].to_list()==[1.0,1.0,1.0]

@@ -1,18 +1,41 @@
+# stockvision-execution-gateway image, tagged with the commit it is built from (never a mutable tag).
+# CD: deploy-controller.yml job `gateway` (tools/deploy_gateway.py build) submits it from a context holding only
+# this file, Dockerfile.execution-gateway and its COPY sources, with _SOURCE_SHA=<commit>, then deploys the
+# pushed digest. Manual fallback (Wei go only), from a clean checkout of that commit:
+#   gcloud builds submit --config=cloudbuild.execution-gateway.yaml --substitutions=_SOURCE_SHA=$(git rev-parse HEAD) \
+#     --region=asia-east2 --gcs-source-staging-dir=gs://<project>_cloudbuild/source
+# The build runs as stockvision-cloudrun-builder: the default compute SA cannot read the uploaded source (403,
+# 2026-11-30), so no --service-account flag is needed.
 substitutions:
-  _IMAGE: asia-east1-docker.pkg.dev/gen-lang-client-0602998820/cloud-run-source-deploy/stockvision-execution-gateway:manual
+  _SOURCE_SHA: ''
+
+serviceAccount: projects/gen-lang-client-0602998820/serviceAccounts/stockvision-cloudrun-builder@gen-lang-client-0602998820.iam.gserviceaccount.com
+timeout: 1200s
 
 steps:
-  - name: gcr.io/cloud-builders/docker
+  - id: require-commit
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - '[[ "${_SOURCE_SHA}" =~ ^[0-9a-f]{40}$$ ]] || { echo "_SOURCE_SHA must be the 40-hex commit being built"; exit 1; }'
+  - id: build
+    name: gcr.io/cloud-builders/docker
     args:
       - build
+      - --pull
       - --file
       - Dockerfile.execution-gateway
+      - --build-arg
+      - STOCKVISION_SOURCE_SHA=${_SOURCE_SHA}
+      - --label
+      - stockvision.source=${_SOURCE_SHA}
       - --tag
-      - ${_IMAGE}
+      - asia-east1-docker.pkg.dev/gen-lang-client-0602998820/cloud-run-source-deploy/stockvision-execution-gateway:${_SOURCE_SHA}
       - .
 
 images:
-  - ${_IMAGE}
+  - asia-east1-docker.pkg.dev/gen-lang-client-0602998820/cloud-run-source-deploy/stockvision-execution-gateway:${_SOURCE_SHA}
 
 options:
   logging: CLOUD_LOGGING_ONLY

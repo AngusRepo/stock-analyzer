@@ -180,13 +180,13 @@ def _selected_row(row: dict, stamp: dict) -> dict:
 
 # N13 challenger block precheck (Wei 11/29): one challenger whose full-fit fails blocks the whole S
 # (fail-closed, write-once), so an alias whose market block cannot be full-fit from the release prep is
-# refused before the selection is sealed. Read-only Modal function (cpu 2, 4 GiB, timeout 900 s).
+# refused before the selection is sealed. Read-only Modal function (cpu 2, 4 GiB, timeout 1800 s).
 BLOCK_PRECHECK_FUNCTION = "precheck_market_conditioner_release"
 BLOCK_PRECHECK_SCHEMA = "market-challenger-block-precheck-v2"
 # The bucket N13 actually read (echo). A wrong bucket that exists reads as "No such object", a data
 # code that would seal every market alias out of the month, so a mismatch is a failed call, not data.
 BLOCK_PRECHECK_BUCKET_FIELD = "gcs_bucket"
-BLOCK_PRECHECK_TIMEOUT_S = 960.0  # the function's 900 s plus lookup and transport
+BLOCK_PRECHECK_TIMEOUT_S = 1860.0  # the function's 1800 s plus lookup and transport
 BLOCK_PRECHECK_CALL = None  # tests: async callable(payload) -> receipt; production calls Modal
 
 

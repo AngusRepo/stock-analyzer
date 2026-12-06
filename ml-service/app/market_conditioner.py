@@ -344,12 +344,82 @@ def build_us_credit_block(bucket, prep_manifest: dict) -> dict:
 BLOCK_BUILDERS = {"history": build_history_block, "capture_extra": build_extra_block, "us_credit": build_us_credit_block}
 
 
+# 12/06: the history and capture_extra builders each read the capture's ~1,606 per-day breadth files and the
+# 80+80 monthly calendar files one GET at a time (3,469 sequential reads, 164 s locally); on Modal the 900 s
+# block function timed out and four challengers of the month got no OOF. The files are fetched once, in
+# parallel, and served to both builders. Performance only: every reader still checks each file's sha256
+# against the sealed manifest, and a file not in the prefetch (or a failed prefetch) is read as before.
+PREFETCH_WORKERS = 32
+
+
+class _CachedBlob:
+    def __init__(self, blob, name: str, cache: dict):
+        self._blob, self._name, self._cache = blob, name, cache
+
+    def download_as_bytes(self, *args, **kwargs) -> bytes:
+        if self._name not in self._cache:
+            self._cache[self._name] = self._blob.download_as_bytes(*args, **kwargs)
+        return self._cache[self._name]
+
+    def __getattr__(self, attr):
+        return getattr(self._blob, attr)
+
+
+class _CachedBucket:
+    """The bucket the builders see: blob reads come from (and fill) one shared in-memory cache."""
+
+    def __init__(self, bucket, cache: dict):
+        self._bucket, self._cache = bucket, cache
+
+    def blob(self, name, *args, **kwargs):
+        return _CachedBlob(self._bucket.blob(name, *args, **kwargs), name, self._cache)
+
+    def __getattr__(self, attr):
+        return getattr(self._bucket, attr)
+
+
+def _prefetch_paths(bucket, prep_manifest: dict) -> list[str]:
+    """The capture's per-day breadth and per-month calendar files, named by the capture's own receipts."""
+    price = prep_manifest.get("price_capture") or {}
+    root = str(price.get("capture_manifest_path") or "").rsplit("/", 1)[0]
+    if not root:
+        return []
+    paths = []
+    breadth = json.loads(bucket.blob(root + "/training_breadth.json").download_as_bytes())
+    paths += [f"{root}/official_breadth/{item['date']}.json" for item in breadth.get("sources", [])]
+    calendar = json.loads(bucket.blob(root + "/training_calendar.json").download_as_bytes())
+    paths += [f"{root}/official_calendar/{item['market']}-{item['month']}.json" for item in calendar.get("sources", [])]
+    return sorted(set(paths))
+
+
+def _prefetch(bucket, paths: list[str], cache: dict, workers: int = PREFETCH_WORKERS) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _get(path: str):
+        return path, bucket.blob(path).download_as_bytes()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for path, data in pool.map(_get, paths):
+            cache[path] = data
+
+
+def prefetched_reader(bucket, prep_manifest: dict):
+    """A bucket for the block builders with the capture's breadth and calendar files already fetched."""
+    cache: dict = {}
+    reader = _CachedBucket(bucket, cache)
+    try:
+        _prefetch(bucket, _prefetch_paths(reader, prep_manifest), cache)
+    except Exception as exc:  # noqa: BLE001 - performance only: the builders read what is missing themselves.
+        print(f"[MarketConditioner] block prefetch skipped: {type(exc).__name__}: {str(exc)[:200]}")
+    return reader
+
+
 def build_blocks(bucket, prep_manifest: dict) -> dict:
     """Each block fails on its own: an unbuildable block only leaves the arms that need it unsupported."""
+    reader = prefetched_reader(bucket, prep_manifest)
     blocks = {}
     for name, builder in BLOCK_BUILDERS.items():
         try:
-            blocks[name] = builder(bucket, prep_manifest)
+            blocks[name] = builder(reader, prep_manifest)
         except Exception as exc:  # noqa: BLE001 - reported as the dependent arms' unsupported reason.
             blocks[name] = {"error": f"{type(exc).__name__}:{str(exc)[:300]}"}
     return blocks

@@ -569,8 +569,9 @@ function PositionsTable() {
 
   return (
     <div className="text-[0.8125rem]">
-      {/* 欄頭只出一次（桌機）；每檔第一行與合計列共用 POSITION_COLS，欄寬一致。 */}
-      <div className={`hidden border-b border-border/60 px-4 py-1.5 text-xs text-muted-foreground md:grid ${POSITION_COLS}`}>
+      {/* 欄頭只出一次（md–xl）；每檔第一行與合計列共用 POSITION_COLS，欄寬一致。
+          xl 起每列兩檔卡片：七格排兩行、格內小標顯示，欄頭與合計列的欄對齊就不需要。 */}
+      <div className={`hidden border-b border-border/60 px-4 py-1.5 text-xs text-muted-foreground md:grid xl:hidden ${POSITION_COLS}`}>
         <span>標的</span>
         <span className="text-right">股數</span>
         <span className="text-right">含費均成本</span>
@@ -579,7 +580,7 @@ function PositionsTable() {
         <span className="text-right">未實現金額</span>
         <span className="text-right">Ê（五日預期超額）</span>
       </div>
-      <div className="divide-y divide-border/60">
+      <div className="divide-y divide-border/60 xl:grid xl:grid-cols-2 xl:divide-y-0">
         {positions.map((position: any) => {
           const live = currentDisplayPrice(positionQuotes?.prices?.[position.symbol],
             {price:position.current_price,as_of:position.quote_as_of},positionDisplayNow)
@@ -618,29 +619,30 @@ function PositionsTable() {
           ].filter(Boolean) as Array<{ key: string; tone: string; label: ReactNode; description: string }>
 
           return (
-            <div key={p.symbol} className="px-4 py-3">
-              <div className={`grid grid-cols-2 gap-x-4 gap-y-2 md:items-baseline md:gap-y-0 ${POSITION_COLS}`}>
+            <div key={p.symbol} className="min-w-0 px-4 py-3 xl:border-border/60 xl:odd:border-r xl:[&:nth-child(odd):last-child]:border-r-0 xl:[&:nth-child(n+3)]:border-t">
+              <div className={`grid grid-cols-2 gap-x-4 gap-y-2 md:items-baseline md:gap-y-0 ${POSITION_COLS} xl:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.3fr)] xl:gap-x-3 xl:gap-y-2`}>
                 <PosCell label="標的">
                   <span className="sv-num font-medium text-foreground">{p.symbol}</span> <span className="text-foreground">{p.name}</span>
                   {!swingView && daysHeld != null && <div className="text-xs text-muted-foreground">持有 {daysHeld} 天</div>}
                 </PosCell>
-                <PosCell label="股數" className="md:text-right"><span className="sv-num">{lots}</span></PosCell>
-                <PosCell label="含費均成本" className="md:text-right"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
-                <PosCell label="現價" className="md:text-right">
+                <PosCell label="股數" className="md:text-right xl:text-left"><span className="sv-num">{lots}</span></PosCell>
+                <PosCell label="含費均成本" className="md:text-right xl:text-left"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
+                <PosCell label="現價" className="md:text-right xl:text-left">
                   <span className="sv-num">${fmt(current, 2)}</span>
                   <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
                     <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
-                    {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
+                    {/* 狀態與時間之間可換行（xl 半寬卡片的現價格約 100px）。 */}
+                    {p.quote_as_of ? <> <span className="sv-num whitespace-nowrap">· {formatTwDateTimeShort(p.quote_as_of)}</span></> : ''}
                   </div>
                 </PosCell>
-                <PosCell label="未實現 %" className="md:text-right">
+                <PosCell label="未實現 %" className="md:text-right xl:text-left">
                   <span className={`sv-num font-medium ${pctClass(pnlPct)}`}>{pnlPct >= 0 ? '+' : ''}{(pnlPct * 100).toFixed(2)}%</span>
                 </PosCell>
-                <PosCell label="未實現金額" className="md:text-right">
+                <PosCell label="未實現金額" className="md:text-right xl:text-left">
                   <span className={`sv-num ${pctClass(pnlAmt)}`}>{formatSignedTwd(Math.round(pnlAmt))}</span>
                 </PosCell>
                 {/* Ê＝L4 計畫的五日預期超額（扣成本前）；R33 衰退出場看它是否 ≤ 0。 */}
-                <PosCell label="Ê（五日預期超額）" className="col-span-2 md:col-span-1 md:text-right">
+                <PosCell label="Ê（五日預期超額）" className="col-span-2 md:col-span-1 md:text-right xl:col-span-2 xl:text-left">
                   <span className={`sv-num font-medium ${priceToneClass(ehat.latestValue)}`}>{ehat.latestText}</span>
                   {ehat.latestPlan && <> <span className="sv-num whitespace-nowrap text-xs text-muted-foreground">{ehat.latestPlan}</span></>}
                   {ehat.latestMissing && <div className="text-xs text-warn [overflow-wrap:anywhere]">{ehat.latestMissing}</div>}
@@ -659,8 +661,8 @@ function PositionsTable() {
                   <StatusText tone={ehat.status.tone}>{ehat.status.text}</StatusText>
                 </div>
               )}
-              {/* 第二層固定兩欄：左 L4 持倉判斷、右出場資訊。 */}
-              <div className="mt-3 grid gap-x-6 gap-y-3 text-xs md:grid-cols-2">
+              {/* 第二層兩欄：左 L4 持倉判斷、右出場資訊；xl 半寬卡片內改上下疊（價格軸要 200px 以上）。 */}
+              <div className="mt-3 grid gap-x-6 gap-y-3 text-xs md:grid-cols-2 xl:grid-cols-1">
                 <div className="min-w-0">
                   <div className="text-muted-foreground">L4 持倉判斷</div>
                   <div className="mt-1 text-[0.8125rem] font-medium text-foreground">{l4.label}</div>
@@ -705,15 +707,15 @@ function PositionsTable() {
         })}
       </div>
 
-      {/* 合計列：跟欄位對齊（成本在含費均成本欄、未實現在未實現金額欄）。 */}
-      <div className={`grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border px-4 py-2 text-xs ${POSITION_COLS}`}>
+      {/* 合計列：md–xl 跟欄位對齊（成本在含費均成本欄、未實現在未實現金額欄）；xl 卡片排法沒有欄頭，改成一行。 */}
+      <div className={`grid grid-cols-2 gap-x-4 gap-y-1 border-t border-border px-4 py-2 text-xs ${POSITION_COLS} xl:flex xl:flex-wrap xl:items-baseline xl:gap-x-6`}>
         <span className="col-span-2 text-muted-foreground md:col-span-1">持倉 <span className="text-foreground/80">{positions.length}</span> 檔</span>
-        <span className="hidden md:block" />
+        <span className="hidden md:block xl:hidden" />
         <span className="text-muted-foreground md:text-right">成本 <span className="sv-num text-foreground/80">${fmt(Math.round(totalCostBasis))}</span></span>
-        <span className="hidden md:block" />
+        <span className="hidden md:block xl:hidden" />
         {/* 未實現合計跨「未實現 %」與「未實現金額」兩欄，768 寬也不折行。 */}
         <span className="whitespace-nowrap text-muted-foreground md:col-span-2 md:text-right">未實現 <span className={`sv-num ${pctClass(totalUnrealized)}`}>{formatSignedTwd(Math.round(totalUnrealized))}</span></span>
-        <span className="hidden md:block" />
+        <span className="hidden md:block xl:hidden" />
       </div>
     </div>
   )
@@ -722,11 +724,11 @@ function PositionsTable() {
 /** 持倉第一行與欄頭、合計列共用的欄寬（md 以上）：標的｜股數｜含費均成本｜現價｜未實現 %｜未實現金額｜Ê。 */
 const POSITION_COLS = 'md:grid-cols-[minmax(0,1.5fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)]'
 
-/** 持倉的一格：窄螢幕小標在上、數值在下；桌機欄頭已寫，格內小標隱藏。 */
+/** 持倉的一格：窄螢幕與 xl 卡片小標在上、數值在下；md–xl 欄頭已寫，格內小標隱藏。 */
 function PosCell({ label, className = '', children }: { label: string; className?: string; children: ReactNode }) {
   return (
     <div className={`min-w-0 ${className}`}>
-      <div className="text-xs text-muted-foreground md:hidden">{label}</div>
+      <div className="text-xs text-muted-foreground md:hidden xl:block">{label}</div>
       <div>{children}</div>
     </div>
   )
@@ -933,9 +935,10 @@ function TradeHistory() {
   )
 }
 
-// ─── Bot Status（Live Scheduler Runs）────────────────────────────────────────
+// ─── 市場風險（風險區塊第一行）──────────────────────────────────────────────
 
-function BotStatusPanel() {
+/** 市場風險分數＋燈號，放在「風險」區塊最上面（燈號決定曝險上限）。 */
+function MarketRiskLine() {
   const { data: risk, isError: riskError, refetch: refetchRisk } = useQuery({
     queryKey: ['market', 'risk', 'runtime'],
     queryFn: marketApi.riskRuntime,
@@ -946,31 +949,25 @@ function BotStatusPanel() {
   const trading = tradingMarketRisk(risk)
   const ShieldIcon = { alert: ShieldAlert, check: ShieldCheck, neutral: Shield }[marketRiskShield(trading)]
 
+  // 右欄「風險」區塊第一行：分數與燈號緊跟在「市場風險」後面，不拉到最右邊。
   return (
-    <div className="divide-y divide-border">
-      {/* 市場風險 */}
-      <div className="flex items-center justify-between px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          <ShieldIcon className={`w-4 h-4 ${trading.style.color}`} />
-          <span className="text-sm text-foreground/80">市場風險</span>
-        </div>
-        {riskError && !risk ? (
-          <span className="inline-flex items-center gap-2 text-xs text-fail">
-            <StatusIcon tone="fail" /> 讀取失敗
-            <button type="button" className="rounded border border-border px-2 py-0.5 text-muted-foreground hover:text-foreground" onClick={() => { void refetchRisk() }}>重試</button>
-          </span>
-        ) : <div className="text-right">
-          {trading.score == null
-            ? <span className="text-muted-foreground text-xs">—</span>
-            : <><span className={`sv-num font-semibold ${trading.style.color}`}>{Math.round(trading.score)}</span>
-              <span className="text-muted-foreground text-xs ml-1">/ 100</span></>}
-          <Badge className={`ml-2 text-xs ${trading.style.bg} ${trading.style.color} ${trading.style.border}`}>{trading.label}</Badge>
-        </div>}
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5">
+      <div className="flex items-center gap-2">
+        <ShieldIcon className={`w-4 h-4 ${trading.style.color}`} />
+        <span className="text-sm text-foreground/80">市場風險</span>
       </div>
-
-      <GateCalibrationPanel />
-      {/* 排程執行細節集中在排程節奏頁。 */}
-      <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <a href="/scheduler" className="text-primary hover:underline">排程節奏</a></p>
+      {riskError && !risk ? (
+        <span className="inline-flex items-center gap-2 text-xs text-fail">
+          <StatusIcon tone="fail" /> 讀取失敗
+          <button type="button" className="rounded border border-border px-2 py-0.5 text-muted-foreground hover:text-foreground" onClick={() => { void refetchRisk() }}>重試</button>
+        </span>
+      ) : <div>
+        {trading.score == null
+          ? <span className="text-muted-foreground text-xs">—</span>
+          : <><span className={`sv-num font-semibold ${trading.style.color}`}>{Math.round(trading.score)}</span>
+            <span className="text-muted-foreground text-xs ml-1">/ 100</span></>}
+        <Badge className={`ml-2 text-xs ${trading.style.bg} ${trading.style.color} ${trading.style.border}`}>{trading.label}</Badge>
+      </div>}
     </div>
   )
 }
@@ -1001,12 +998,10 @@ function GateCalibrationPanel() {
 
   return (
     <div className="px-4 py-2.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <div className="text-[13px] font-medium text-foreground">進場卡控</div>
-        {!isLoading && !isError && <div className="sv-num text-xs text-muted-foreground" title="分母＝統計窗內每檔每次進場檢查一筆＋模擬買進成交；成交＋等待＋擋單＋略過＝分母">
-          {view.windowLabel ?? `近 ${view.days} 天`} · 分母 {formatNumber(view.total)} 次
-        </div>}
-      </div>
+      {/* 區塊標題已是「進場卡控」，這裡只寫統計窗與分母。 */}
+      {!isLoading && !isError && <div className="sv-num text-xs text-muted-foreground" title="分母＝統計窗內每檔每次進場檢查一筆＋模擬買進成交；成交＋等待＋擋單＋略過＝分母">
+        {view.windowLabel ?? `近 ${view.days} 天`} · 分母 {formatNumber(view.total)} 次
+      </div>}
 
       {isLoading ? (
         <DataState kind="loading" className="px-0" />
@@ -1015,9 +1010,10 @@ function GateCalibrationPanel() {
       ) : view.total === 0 ? (
         <DataState kind="empty" title={`近 ${view.days} 天沒有進場檢查紀錄`} className="px-0" />
       ) : (
-        <>
+        // md–xl 單欄全寬時左分布、右前五原因；xl 放在右欄（1/3 寬）改回上下排。
+        <div className="md:grid md:grid-cols-2 md:gap-x-6 xl:block">
           {view.consistent ? (
-            <>
+            <div className="min-w-0">
               <div className="mt-2 flex h-2.5 overflow-hidden rounded-sm bg-muted" role="img" aria-label={view.buckets.map((b) => `${b.label} ${b.value}`).join('、')}>
                 {view.buckets.map((bucket) => (
                   <div key={bucket.key} style={{ width: `${(bucket.value ?? 0) / view.total * 100}%`, background: GATE_BUCKET_COLOR[bucket.key] }} title={`${bucket.label} ${bucket.value}`} />
@@ -1032,13 +1028,13 @@ function GateCalibrationPanel() {
                   </span>
                 ))}
               </div>
-            </>
+            </div>
           ) : (
             <div className="mt-2 flex items-center gap-1.5 text-xs text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">
               <StatusIcon tone="warn" /> 口徑不一致：分項加總 ≠ {formatNumber(view.total)}，分項暫不顯示
             </div>
           )}
-          <div className="mt-2 space-y-1">
+          <div className="mt-2 min-w-0 space-y-1">
             {topRows.map((row, idx) => (
               <div key={`${row.status}-${row.reason}-${idx}`} className="grid grid-cols-[minmax(0,1fr)_64px_40px] items-center gap-2 text-xs">
                 <span className="break-words text-muted-foreground">{describeGate(row)}</span>
@@ -1047,7 +1043,7 @@ function GateCalibrationPanel() {
               </div>
             ))}
           </div>
-        </>
+        </div>
       )}
     </div>
   )
@@ -1341,7 +1337,7 @@ export default function BotDashboard() {
           <SignalTable onSelectSymbol={setSelectedSymbol} />
         </section>
 
-        {/* 左欄（主）：帳戶 → 持倉 → 成交明細；右欄：風險卡控 → 績效比較（小圖）→ 強弱軌跡。
+        {/* 左欄（主）：帳戶 → 回撤 → 持倉 → 成交明細；右欄：風險 → 進場卡控 → 績效比較（小圖）→ 強弱軌跡 → 換倉追蹤。
             兩欄等高，成交明細依左欄剩下的高度多顯示幾筆，不留空白。 */}
         <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
           <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
@@ -1356,11 +1352,6 @@ export default function BotDashboard() {
             <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
               <PositionsTable />
             </BotSection>
-            <DeferredRender minHeight={300}>
-              <BotSection title="組合風險" kicker="上限來自風控設定">
-                <PortfolioRiskPanel />
-              </BotSection>
-            </DeferredRender>
             {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
             <DeferredRender minHeight={420} className="flex flex-col xl:grow">
               <BotSection title="成交明細" kicker="委託與成交" className="flex flex-col xl:grow">
@@ -1370,8 +1361,19 @@ export default function BotDashboard() {
           </div>
 
           <div className="min-w-0 space-y-3 xl:col-span-4">
-            <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
-              <BotStatusPanel />
+            {/* 風險與進場卡控是盤中最常看的兩塊，放右欄最上方、首屏直接渲染。 */}
+            <BotSection title="風險" kicker="市場燈號 → 曝險上限 → 組合限制">
+              <div className="divide-y divide-border">
+                <MarketRiskLine />
+                <PortfolioRiskPanel />
+              </div>
+            </BotSection>
+            <BotSection title="進場卡控" kicker="近 7 天進場檢查 · 執行">
+              <div className="divide-y divide-border">
+                <GateCalibrationPanel />
+                {/* 排程執行細節集中在排程節奏頁。 */}
+                <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <a href="/scheduler" className="text-primary hover:underline">排程節奏</a></p>
+              </div>
             </BotSection>
             <DeferredRender minHeight={340}>
               <BotSection title="績效比較" kicker="與大盤 TWII、0050 同起點比較">

@@ -90,8 +90,14 @@ assert.match(page, /growBlockedAt:/, 'trade history remembers where it last shra
 assert.match(page, /tradeHistoryMinFillHeight\(\{ rowHeights/, 'min height comes from the shared helper')
 assert.match(page, /growBlockedAt\.current = null; setPage\(currentPage \+ 1\)/, 'paging by hand lets a page of short rows grow again')
 assert.match(page, /disabled=\{isPlaceholderData \|\| currentPage <= 1\}/, 'pager waits for the new page before moving again')
-assert.ok(page.indexOf('title="帳戶"') < page.indexOf('title="持倉"') && page.indexOf('title="持倉"') < page.indexOf('title="成交明細"'), 'left column: account, holdings, then trade history')
-assert.ok(page.indexOf('title="市場風險與進場卡控"') < page.indexOf('title="績效比較"') && page.indexOf('title="績效比較"') < page.indexOf('<TrajectorySection />'), 'right column: risk, small performance chart, then trajectory')
+// 12/6：市場燈號併進「風險」區塊；風險與進場卡控放右欄最上方（績效比較之上），左欄只剩帳戶→回撤→持倉→成交明細。
+const at = (s: string) => { const i = page.indexOf(s); assert.ok(i >= 0, `${s} is on the page`); return i }
+const left = ['title="帳戶"', 'title="回撤與預期"', 'title="持倉"', 'title="成交明細"'].map(at)
+assert.deepEqual([...left].sort((a, b) => a - b), left, 'left column: account, drawdown, holdings, then trade history')
+const right = ['title="風險"', '<MarketRiskLine />', '<PortfolioRiskPanel />', 'title="進場卡控"', 'title="績效比較"', '<TrajectorySection />'].map(at)
+assert.deepEqual([...right].sort((a, b) => a - b), right, 'right column: risk (market light, then portfolio limits), entry gate, performance chart, trajectory')
+assert.ok(at('title="成交明細"') < at('title="風險"'), 'risk and entry gate open the right column, after the left column ends')
+assert.ok(!page.includes('title="市場風險與進場卡控"'), 'the old right-column risk section is gone')
 
 const trajectory = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PitFactorTrajectoryPanel.tsx'), 'utf8')
 assert(!/<section className="[^"]*\bh-full\b/.test(trajectory), 'trajectory panel must not stretch to the full column height (blank block + second scrollbar on the trading room)')

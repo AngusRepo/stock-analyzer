@@ -14,7 +14,7 @@ const H = 200
 const PAD = { left: 50, right: 14, top: 12, bottom: 24 }
 const LABEL_GAP = 16
 
-/** 帳戶回撤（NAV 對歷史高點）＋回測 MDD／模擬 95% 兩條參考線＋自家交易 Ê vs 實際。 */
+/** 帳戶回撤（NAV 對歷史高點）＋回測 MDD／模擬 95% 兩條參考線＋自家交易 Ê vs 實際超額。 */
 export function DrawdownCheckPanel() {
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['paper', 'drawdown-check'],
@@ -31,9 +31,10 @@ function DrawdownBody({ data }: { data: NonNullable<Awaited<ReturnType<typeof pa
   const { lines, missing } = useMemo(() => referenceLines(data.references), [data.references])
   const verdict = drawdownVerdict(dd.current, data.references)
   const note = peakNote(dd)
+  // 桌機（xl）左圖右表各半；以下上下疊。
   return (
-    <div className="divide-y divide-border">
-      <div className="space-y-2 px-4 py-2.5">
+    <div className="divide-y divide-border xl:grid xl:grid-cols-2 xl:divide-x xl:divide-y-0">
+      <div className="min-w-0 space-y-2 px-4 py-2.5">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="sv-num text-lg font-semibold text-down">{ddText(dd.current)}</span>
           <StatusText tone={verdict.tone} className="text-sm">{verdict.text}</StatusText>
@@ -126,31 +127,42 @@ function DrawdownChart({ series, lines }: { series: Array<{ date: string; nav: n
   )
 }
 
+// 代號｜進場｜狀態｜預測 Ê｜超額｜個股 5 日｜說明：預測 Ê 和超額同口徑、相鄰好對照。
+// 依表格自己的寬度（container query，px 門檻）排：
+//   < 370px（手機、或 1280 寬且捲軸佔位時）每檔兩三行、格內小標；
+//   370–499px（1280–1600 寬桌機的半欄）六欄一行、說明換到下一行（從進場欄起）；
+//   ≥ 500px 七欄一行。欄寬用 rem（隨字級縮放），2.9rem 放得下 00631L。不藏欄、不橫捲。
+// 類名要寫成字面字串，Tailwind 才掃得到。
+const OWN_COLS = '@min-[370px]:grid-cols-[2.9rem_2.4rem_2.3rem_3.8rem_3.95rem_3.95rem] @min-[500px]:grid-cols-[2.9rem_2.4rem_2.3rem_3.8rem_3.95rem_3.95rem_minmax(0,1fr)]'
+const OWN_NOTE = 'col-span-2 @min-[370px]:col-[2/-1] @min-[500px]:col-auto'
+
 function OwnTrades({ own }: { own: Parameters<typeof ownTradeHeadline>[0] }) {
   const headline = ownTradeHeadline(own)
   const rows = 'status' in own ? [] : own.rows.map(ownTradeView)
   const tone = 'status' in own ? 'fail' : 'na'
   return (
-    <div className="px-4 py-2.5">
+    <div className="@container min-w-0 px-4 py-2.5">
       <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2">
-        <span className="text-[0.8125rem] font-medium text-foreground">自家交易：預測 vs 實際</span>
-        <span className="text-xs text-muted-foreground">5 日後，相對同日池平均</span>
+        <span className="text-[0.8125rem] font-medium text-foreground">自家交易：預測 Ê vs 實際超額</span>
+        <span className="text-xs text-muted-foreground">超額＝個股 5 日報酬 − 同日池平均</span>
       </div>
       <StatusText tone={tone} className="text-xs">{headline}</StatusText>
       {rows.length > 0 && (
         <div className="mt-1.5 text-xs">
-          <div className="hidden grid-cols-[4rem_5.5rem_4.5rem_5rem_5rem_minmax(0,1fr)] gap-x-3 border-b border-border pb-1 text-muted-foreground md:grid">
-            <span>代號</span><span>進場</span><span>狀態</span><span className="text-right">預測 Ê</span><span className="text-right">實際</span><span>說明</span>
+          <div className={`hidden items-end gap-x-1 border-b border-border pb-1 text-muted-foreground @min-[370px]:grid @min-[500px]:gap-x-2 ${OWN_COLS}`}>
+            <span>代號</span><span>進場</span><span>狀態</span><span className="text-right">預測 Ê</span>
+            <span className="text-right">超額<span className="block">vs 池平均</span></span><span className="text-right">個股 5 日</span><span className={OWN_NOTE}>說明</span>
           </div>
           <ul className="divide-y divide-border/60">
             {rows.map((r) => (
-              <li key={`${r.symbol}-${r.entry}`} className="sv-num grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 py-1 md:grid-cols-[4rem_5.5rem_4.5rem_5rem_5rem_minmax(0,1fr)] md:items-baseline">
+              <li key={`${r.symbol}-${r.entry}`} className={`sv-num grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 py-1 @min-[370px]:items-baseline @min-[370px]:gap-x-1 @min-[500px]:gap-x-2 ${OWN_COLS}`}>
                 <span className="font-medium text-foreground">{r.symbol}</span>
-                <span className="text-muted-foreground md:text-foreground/90">{r.entry} 進場 <span className="md:hidden">· {r.held}</span></span>
-                <span className="hidden text-muted-foreground md:inline">{r.held}</span>
-                <span className="md:text-right"><span className="text-muted-foreground md:hidden">預測 Ê </span><span className={priceToneClass(r.predictedValue)}>{priceArrow(r.predictedValue)}{r.predicted}</span></span>
-                <span className="md:text-right"><span className="text-muted-foreground md:hidden">實際 </span><span className={priceToneClass(r.actualValue)}>{priceArrow(r.actualValue)}{r.actual}</span></span>
-                <span className="col-span-2 text-muted-foreground md:col-span-1">{r.actualNote}</span>
+                <span className="text-muted-foreground @min-[370px]:text-foreground/90">{r.entry}<span className="@min-[370px]:hidden"> 進場 · {r.held}</span></span>
+                <span className="hidden text-muted-foreground @min-[370px]:inline">{r.held}</span>
+                <span className="@min-[370px]:text-right"><span className="text-muted-foreground @min-[370px]:hidden">預測 Ê </span><span className={priceToneClass(r.predictedValue)}>{priceArrow(r.predictedValue)}{r.predicted}</span></span>
+                <span className="@min-[370px]:text-right"><span className="text-muted-foreground @min-[370px]:hidden">超額 </span><span className={priceToneClass(r.excessValue)}>{priceArrow(r.excessValue)}{r.excess}</span></span>
+                <span className="@min-[370px]:text-right"><span className="text-muted-foreground @min-[370px]:hidden">個股 5 日 </span><span className={priceToneClass(r.grossValue)}>{priceArrow(r.grossValue)}{r.gross}</span></span>
+                <span className={`text-muted-foreground ${OWN_NOTE}`}>{r.note}</span>
               </li>
             ))}
           </ul>

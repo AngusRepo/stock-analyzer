@@ -104,30 +104,35 @@ export type OwnTradeView = {
   held: string
   predicted: string
   predictedValue: number | null
-  actual: string
-  actualValue: number | null
-  /** 實際這格的說明（到期日、pool 樣本或缺資料原因），直接顯示，不放 tooltip。 */
-  actualNote: string
+  /** 五日超額＝個股五日報酬 − 同日池平均（和預測 Ê 同一個口徑）。 */
+  excess: string
+  excessValue: number | null
+  /** 個股自己的五日報酬（次日開盤 → 第五日收盤，還原權值）。 */
+  gross: string
+  grossValue: number | null
+  /** 說明格（池平均、到期日或缺資料原因），直接顯示，不放 tooltip。 */
+  note: string
 }
 
 const pct = (value: number) => `${value > 0 ? '+' : value < 0 ? '−' : ''}${(Math.abs(value) * 100).toFixed(2)}%`
 
-/** 自家交易一列：進場時 Ê（五日 pool 超額）vs 實際五日 pool 超額。 */
+/** 自家交易一列：進場時 Ê（五日 pool 超額）vs 實際五日 pool 超額，另列個股自己的五日報酬。 */
 export function ownTradeView(row: OwnTradeRow): OwnTradeView {
   const o = row.outcome
   const predicted = row.predicted.status === 'ok' ? pct(row.predicted.value) : '—'
-  let actual = '—', actualValue: number | null = null, actualNote: string
+  let excess = '—', excessValue: number | null = null, gross = '—', grossValue: number | null = null, note: string
   if (o.status === 'matured') {
-    actual = pct(o.actual); actualValue = o.actual
-    actualNote = `個股 ${pct(o.gross)}、池平均 ${pct(o.pool_mean)}`
+    excess = pct(o.actual); excessValue = o.actual
+    gross = pct(o.gross); grossValue = o.gross
+    note = `池平均 ${pct(o.pool_mean)}`
   } else if (o.status === 'pending') {
-    actualNote = o.expected_exit_date ? `${formatDateShort(o.expected_exit_date)} 收盤後` : '未到期'
+    note = o.expected_exit_date ? `${formatDateShort(o.expected_exit_date)} 收盤後` : '未到期'
   } else if (o.status === 'pool_incomplete') {
-    actualNote = `池未全到期（${o.matured}/${o.pool}）`
+    note = `池未全到期（${o.matured}/${o.pool}）`
   } else if (o.status === 'pool_unscored') {
-    actualNote = `池有 ${o.unscored} 檔未評分，整天不算`
+    note = `池有 ${o.unscored} 檔未評分，整天不算`
   } else {
-    actualNote = reasonText(o.reason)
+    note = reasonText(o.reason)
   }
   return {
     symbol: row.symbol,
@@ -135,7 +140,7 @@ export function ownTradeView(row: OwnTradeRow): OwnTradeView {
     held: row.still_held ? '持有中' : '已出場',
     predicted: row.predicted.status === 'ok' ? predicted : `—（${reasonText(row.predicted.reason)}）`,
     predictedValue: row.predicted.status === 'ok' ? row.predicted.value : null,
-    actual, actualValue, actualNote,
+    excess, excessValue, gross, grossValue, note,
   }
 }
 

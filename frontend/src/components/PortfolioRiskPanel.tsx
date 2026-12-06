@@ -13,12 +13,12 @@ const BAND_CLASS: Record<BandKind, string> = {
   danger: 'bg-foreground/[0.24]',
   plain: 'bg-foreground/[0.08]',
 }
-// 數值條：留意以上才用暖色，其餘中性灰。
-const VALUE_COLOR = (v: BulletView) => v.statusTone === 'fail' ? 'var(--fail)' : v.statusTone === 'warn' ? 'var(--warn)' : 'var(--muted-foreground)'
+// 數值條與數字依狀態上色：上限內 ok、留意 warn、超限 fail；沒有上限設定（na）維持中性。
+const VALUE_COLOR = (v: BulletView) => v.statusTone === 'fail' ? 'var(--fail)' : v.statusTone === 'warn' ? 'var(--warn)' : v.statusTone === 'ok' ? 'var(--ok)' : 'var(--muted-foreground)'
+const VALUE_TEXT = (v: BulletView) => v.statusTone === 'fail' ? 'text-fail' : v.statusTone === 'warn' ? 'text-warn' : v.statusTone === 'ok' ? 'text-ok' : 'text-foreground'
 
-const LEVEL_LABEL: Record<string, string> = { green: '綠燈', yellow: '黃燈', orange: '橘燈', red: '紅燈', black: '黑燈' }
-
-/** 組合風險：曝險、最大產業、加權 β、最高 ρ、最大持股占均量，五條 bullet。上限只讀現有 KV。 */
+/** 組合風險：曝險、最大產業、加權 β、最高 ρ、最大持股占均量，五條 bullet。上限只讀現有 KV。
+ *  市場燈號在同一區塊上方一行（交易室 MarketRiskLine），這裡不再重寫。 */
 export function PortfolioRiskPanel() {
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['paper', 'portfolio-risk'],
@@ -33,11 +33,10 @@ export function PortfolioRiskPanel() {
 function RiskBody({ risk }: { risk: PortfolioRiskResponse }) {
   const views = risk.metrics.map((m) => bulletView(m, risk))
   const missing = missingSettingsText(risk)
-  const level = risk.market_risk_level ? LEVEL_LABEL[risk.market_risk_level] ?? risk.market_risk_level : null
   return (
     <div className="px-4 py-2.5">
       <p className="sv-num mb-2 text-xs text-muted-foreground">
-        {formatDateShort(risk.as_of)} 收盤價 · NAV ${formatNumber(risk.nav, 0)}{level ? ` · 市場風險 ${level}` : ''}
+        {formatDateShort(risk.as_of)} 收盤價 · NAV ${formatNumber(risk.nav, 0)}
       </p>
       <div className="grid grid-cols-1 gap-x-6 gap-y-3 md:grid-cols-2">
         {views.map((v) => <BulletRow key={v.key} view={v} />)}
@@ -59,7 +58,7 @@ function BulletRow({ view: v }: { view: BulletView }) {
         <StatusText tone={v.statusTone} className="text-xs">{v.statusLabel}</StatusText>
       </div>
       <div className="flex flex-wrap items-baseline gap-x-2">
-        <span className={`sv-num text-base font-semibold ${v.warm ? (v.statusTone === 'fail' ? 'text-fail' : 'text-warn') : 'text-foreground'}`}>{v.valueText}</span>
+        <span className={`sv-num text-base font-semibold ${VALUE_TEXT(v)}`}>{v.valueText}</span>
         <span className="text-xs text-muted-foreground">{v.limitText}</span>
       </div>
       <div className="relative my-1.5 h-3.5" role="img" aria-label={`${v.label} ${v.valueText}${v.limitText ? `，${v.limitText}` : `，${v.statusLabel}`}`}>

@@ -20,6 +20,10 @@ assert(chart.includes('createSeriesMarkers'), 'SchedulerCadenceChart should rend
 assert(chart.includes('Scheduler Visual Workbench'), 'SchedulerCadenceChart should render a visible visual workbench')
 assert(chart.includes('durationRiskScore('), 'SchedulerCadenceChart should score suspicious duration instead of showing raw strings only')
 assert(chart.includes('history7d'), 'SchedulerCadenceChart should consume scheduler history7d evidence')
+// 375px: a single minmax(0,1fr) track and a shrinkable, fixed-height chart cell; autoSize owns the chart size.
+assert(!chart.includes('ResizeObserver'), 'SchedulerCadenceChart should leave resizing to lightweight-charts autoSize, not a second ResizeObserver')
+assert(chart.includes('grid-cols-1') && chart.includes('min-w-0'), 'SchedulerCadenceChart grid should shrink to the viewport below lg')
+assert(chart.includes('h-[340px]') && !chart.includes('min-h-[340px] w-full'), 'SchedulerCadenceChart chart cell should have a fixed height so it can shrink back after the lg layout')
 
 const page = fs.readFileSync(pagePath, 'utf8')
 assert(page.includes('SchedulerCadenceChart'), 'SchedulerPage should render SchedulerCadenceChart')

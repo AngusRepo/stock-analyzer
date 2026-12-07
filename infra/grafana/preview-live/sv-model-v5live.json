@@ -813,12 +813,17 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([{ 'pass': $string($count(rows[gate_decision in ['STRONG_PASS', 'PASS']])) & '／' & $string(model_count),\n      'next': next_monthly_run.repo_desired_state = 'PAUSED' ? '暫停'\n  : next_monthly_run.next_run_at ? $fromMillis($toMillis(next_monthly_run.next_run_at), '[M01]/[D01]', '+0800') : '—' }])",
+     "root_selector": "([{ 'pass': $string($count(rows[gate_decision in ['STRONG_PASS', 'PASS']])) & '／' & $string(model_count),\n      'none': $count(rows) - $count(rows[$type(gate_decision) = 'string']), 'next': next_monthly_run.repo_desired_state = 'PAUSED' ? '暫停'\n  : next_monthly_run.next_run_at ? $fromMillis($toMillis(next_monthly_run.next_run_at), '[M01]/[D01]', '+0800') : '—' }])",
      "columns": [
       {
        "selector": "pass",
        "text": "閘門通過",
        "type": "string"
+      },
+      {
+       "selector": "none",
+       "text": "無紀錄",
+       "type": "number"
       },
       {
        "selector": "next",
@@ -847,7 +852,8 @@
       "renameByName": {},
       "indexByName": {
        "閘門通過": 0,
-       "下次月訓": 1
+       "無紀錄": 1,
+       "下次月訓": 2
       }
      }
     }
@@ -902,6 +908,34 @@
       "matcher": {
        "id": "byName",
        "options": "閘門通過"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "無紀錄"
       },
       "properties": [
        {
@@ -1478,7 +1512,7 @@
   {
    "type": "table",
    "title": "模型名冊",
-   "description": "上線中的模型名冊與各模型最近一次月訓的上線判定。閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。狀態＝模型登錄表的狀態。點模型名稱看版本與訓練資料日。",
+   "description": "上線中的模型名冊與各模型最近一次月訓的上線判定。閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。狀態＝模型登錄表的狀態。閘門寫「無紀錄」＝上線那次月訓的登錄表裡找不到這個模型的紀錄，IC 與狀態也就沒有值。點模型名稱看版本與訓練資料日。",
    "gridPos": {
     "x": 0,
     "y": 14,
@@ -1495,7 +1529,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null),\n      'state': ($w := $lookup({\"production\":\"上線\",\"approved\":\"已核准\",\"archived\":\"已封存\",\"shadowing\":\"影子中\",\"approval_required\":\"待核准\",\"rejected\":\"被拒\",\"offline_failed\":\"離線未過\",\"registration_failed\":\"註冊失敗\"}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,\n      'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }])",
+     "root_selector": "([rows.{ 'model': model_name, 'gate': gate_decision ? gate_decision : 'NO_RECORD', 'ic': ($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null),\n      'state': ($w := $lookup({\"production\":\"上線\",\"approved\":\"已核准\",\"archived\":\"已封存\",\"shadowing\":\"影子中\",\"approval_required\":\"待核准\",\"rejected\":\"被拒\",\"offline_failed\":\"離線未過\",\"registration_failed\":\"註冊失敗\"}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,\n      'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }])",
      "columns": [
       {
        "selector": "model",
@@ -1628,6 +1662,11 @@
             "text": "待定",
             "color": "#9a9ea8",
             "index": 4
+           },
+           "NO_RECORD": {
+            "text": "無紀錄",
+            "color": "#9a9ea8",
+            "index": 5
            }
           }
          }
@@ -1799,7 +1838,7 @@
       "uid": "grafanacloud-infinity"
      },
      "source": "inline",
-     "data": "{\"rows\":[{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"fail|失敗 1／2 次・69 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・19 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・276 分\"},{\"time\":\"2026-11-15T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・93 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・41 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・21 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・3 分\"},{\"time\":\"2026-11-16T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・301 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・50 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"fail|失敗 1／2 次・29 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-11-17T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 2 次・589 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・44 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・6 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・19 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 2 次・9 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・295 分\"},{\"time\":\"2026-11-18T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・106 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・40 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 2 次・31 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-19T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・277 分\"},{\"time\":\"2026-11-21T16:00:00.000Z\",\"job\":\"weekly-backtest-research\",\"cell\":\"ok|成功 1 次・129 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 2 次・78 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"fail|失敗 1／2 次・20 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・17 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・3 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・240 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・104 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・37 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・20 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・279 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・47 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・16 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"fail|失敗 1／2 次・9 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 2 次・602 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・41 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・16 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 2 次・7 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・221 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・97 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・45 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・6 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 2 次・41 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・220 分\"},{\"time\":\"2026-11-28T16:00:00.000Z\",\"job\":\"weekly-backtest-research\",\"cell\":\"ok|成功 1 次・152 分\"}]}"
+     "data": "{\"rows\":[{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"fail|失敗 1／2 次・69 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・19 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・276 分\"},{\"time\":\"2026-11-22T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・93 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・41 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・21 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・3 分\"},{\"time\":\"2026-11-23T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・301 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・50 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"fail|失敗 1／2 次・29 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-11-24T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 2 次・589 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・44 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・6 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・19 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 2 次・9 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・295 分\"},{\"time\":\"2026-11-25T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・106 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・40 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 2 次・31 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-26T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・277 分\"},{\"time\":\"2026-11-28T16:00:00.000Z\",\"job\":\"weekly-backtest-research\",\"cell\":\"ok|成功 1 次・129 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 2 次・78 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"fail|失敗 1／2 次・20 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・17 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・3 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・240 分\"},{\"time\":\"2026-11-29T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・104 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・37 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・10 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・7 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・20 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-11-30T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・279 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・47 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・16 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"fail|失敗 1／2 次・9 分\"},{\"time\":\"2026-12-01T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 2 次・602 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・41 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・5 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 1 次・16 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 2 次・7 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・221 分\"},{\"time\":\"2026-12-02T16:00:00.000Z\",\"job\":\"optuna-research-sweep\",\"cell\":\"ok|成功 1 次・97 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"pipeline-v2\",\"cell\":\"ok|成功 1 次・45 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"screener-v2\",\"cell\":\"ok|成功 1 次・9 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"verify-v2\",\"cell\":\"ok|成功 1 次・6 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"active8-oof-materialize\",\"cell\":\"ok|成功 2 次・41 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"dataset-snapshot-export\",\"cell\":\"ok|成功 1 次・4 分\"},{\"time\":\"2026-12-03T16:00:00.000Z\",\"job\":\"realtime-runtime\",\"cell\":\"ok|成功 1 次・220 分\"},{\"time\":\"2026-12-05T16:00:00.000Z\",\"job\":\"weekly-backtest-research\",\"cell\":\"ok|成功 1 次・152 分\"}]}"
     }
    ],
    "timeFrom": "14d",

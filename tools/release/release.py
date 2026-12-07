@@ -52,7 +52,7 @@ for entry in (str(TOOLS), str(HERE)):  # tools/release first
 
 import release_admission as admission_stage  # noqa: E402
 import release_build as build_stage  # noqa: E402
-from deploy_units import TEST, git as repo_git, is_ancestor  # noqa: E402
+from deploy_units import MONITORING_DIR, SOURCE, SPECIFIER, TEST, entries, git as repo_git, is_ancestor, resolve  # noqa: E402
 from runtime_context import in_cd  # noqa: E402
 
 CONTROLLER_HEALTH = 'https://ml-controller-530028717113.asia-east1.run.app/health'
@@ -135,11 +135,41 @@ def modal_inputs(root: Path = ROOT) -> set[str]:
     return modal_local_inputs((root / MODAL_APP).read_text(encoding='utf-8'), dirs)
 
 
-def controller_inputs_changed(changed: list[str], dockerfile: str, modal: set[str] = frozenset()) -> bool:
-    """True if a changed path can alter the controller image or the Modal app shipped with it."""
+# The monitoring Worker's own config: wrangler reads it, the controller image never does.
+MONITORING_ONLY_CONFIG = frozenset({'worker/wrangler.monitoring.toml'})
+
+
+def monitoring_isolated(root: Path = ROOT) -> bool:
+    """True if nothing reached from the non-test worker/src source outside the monitoring Worker
+    (following imports through any file, test support included) lands inside it. The image's tsc
+    still compiles worker/src/monitoring, so a change there that breaks the Dockerfile's commonjs
+    compile fails image.yml on its push and the next controller release's Cloud Build, not prod."""
+    base = root.resolve()
+    pending = entries('worker', root)
+    seen = set(pending)
+    while pending:
+        importer = pending.pop()
+        for specifier in SPECIFIER.findall(importer.read_text(encoding='utf-8', errors='replace')):
+            found = resolve(importer, specifier, base)
+            if found is None or found in seen:
+                continue
+            if found.relative_to(base).as_posix().startswith(MONITORING_DIR + '/'):
+                return False
+            seen.add(found)
+            if found.suffix in SOURCE:
+                pending.append(found)
+    return True
+
+
+def controller_inputs_changed(changed: list[str], dockerfile: str, modal: set[str] = frozenset(),
+                              monitoring_only: bool = False) -> bool:
+    """True if a changed path can alter the controller image or the Modal app shipped with it.
+    monitoring_only (= monitoring_isolated()): the monitoring Worker's source and config are not inputs."""
     copies = build_stage.dockerfile_copies(dockerfile)
     for path in changed:
         if TEST.search(path) or path.endswith('.md'):
+            continue
+        if monitoring_only and (path in MONITORING_ONLY_CONFIG or path.startswith(MONITORING_DIR + '/')):
             continue
         if path in ('Dockerfile', '.dockerignore') or path.startswith('ml-service/'):
             return True
@@ -179,9 +209,10 @@ def plan(choice: str, live: str | None = None) -> dict[str, str]:
     if not is_ancestor(live, head):
         # Admission diffs manifests and sources against live; a live build from outside main cannot be.
         raise SystemExit(f'live controller {live} is not an ancestor of main {head}; release it manually')
-    changed = repo_git('diff', '--name-only', live, head).splitlines()
+    # --no-renames: a file moved out of a controller path must count by its old path too.
+    changed = repo_git('diff', '--name-only', '--no-renames', live, head).splitlines()
     dockerfile = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
-    deploy = choice == 'controller' or controller_inputs_changed(changed, dockerfile, modal_inputs())
+    deploy = choice == 'controller' or controller_inputs_changed(changed, dockerfile, modal_inputs(), monitoring_isolated())
     return {'controller': str(deploy).lower(), 'live_sha': live, 'gate_base': live if deploy else ''}
 
 

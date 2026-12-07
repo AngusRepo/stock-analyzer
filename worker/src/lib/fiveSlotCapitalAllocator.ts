@@ -88,6 +88,11 @@ export interface FiveSlotDecision {
   replaceWeaknessScore?: number | null
   replaceRequiredRank?: number | null
   candidateRank?: number | null
+  /**
+   * L4 only: the gross value a new buy may reach when the entry sizer tops a minimum order up past the plan target
+   * (Wei 12/07): cash, E room, exposure groups, daily limit and maxSingleNamePct, without the plan's name target.
+   */
+  minOrderHeadroom?: number
 }
 
 export interface FiveSlotCapitalPlan {

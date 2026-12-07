@@ -79,9 +79,6 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
   const stocks=await databaseForDataDomain(env,'core').prepare(`SELECT symbol,sector FROM stocks WHERE symbol IN (${[...after.map(p=>p.symbol),...targets].map(()=>'?').join(',')})`)
     .bind(...after.map(p=>p.symbol),...targets).all<{symbol:string;sector:string|null}>()
   const sectors=new Map(stocks.results.map(p=>[p.symbol,p.sector??'UNKNOWN']))
-  // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top.
-  const nameCap=riskNameCap({configuredSingleNameCap:riskCfg.position.maxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
-    totalExposure:risk.targetExposurePct,halt:risk.halt,newBuyScale:risk.newBuyNameScale??1})
   let deadline=Infinity
   for(const replacement of targets) {
     if(evidence[replacement].grossCredit>=Math.max(...rule.credits!.filter(c=>c.symbol===replacement).map(c=>c.credit_end)))continue
@@ -108,6 +105,11 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const groupBudget=Object.values(plan.constraints.exposure_groups??{}).filter(g=>g.symbols.includes(replacement))
       .map(g=>g.effective_cap*nav-after.filter(p=>g.symbols.includes(p.symbol)).reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0))
+    // Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E; a replacement is a new buy, so P7 multiplies on top,
+    // down to the minimum order on this leg's NAV and no further (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買).
+    const nameCap=riskNameCap({configuredSingleNameCap:riskCfg.position.maxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
+      totalExposure:risk.targetExposurePct,halt:risk.halt,newBuyScale:risk.newBuyNameScale??1,
+      newBuyMinValue:{minPositionValue:cfg.position.minPositionValue,nav}})
     const budget=Math.min(...groupBudget,(Math.min(plan.execution_review.weights[replacement],nameCap)*nav-(held?.shares??0)*book.last),
       Math.min(plan.constraints.exposure_cap,risk.targetExposurePct??0)*nav-afterValue,
       (available-cfg.fees.minCommission)/(1+cfg.fees.commission),(cfg.position.dailyBuyLimit-spent-cfg.fees.minCommission)/(1+cfg.fees.commission))

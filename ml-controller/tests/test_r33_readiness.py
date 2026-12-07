@@ -110,7 +110,7 @@ def test_ready_verdict_uses_dry_run_owners_and_never_writes(monkeypatch):
                            "tabpack_closure_skipped", "challenger_slots", "pit_certification"}
     assert checks["pit_certification"]["status"] == "pass"
     from services.alpha_model_roster import R33_MODELS
-    assert checks["profile_roster"]["model_count"] == len(R33_MODELS) == 7
+    assert checks["profile_roster"]["model_count"] == len(R33_MODELS) == 8  # seven families + ALSTM (12/06)
     assert checks["sequence_selection"]["required_price_sessions"] == 1532
     assert checks["prep_plan"]["source_prep"] == "build" and checks["prep_plan"]["adjusted_prep"] == "reuse_latest"
     assert checks["l2_pool"]["required_sessions"] == 21 * 7 and checks["l2_pool"]["missing_dates"] == []

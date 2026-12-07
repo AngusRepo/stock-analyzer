@@ -123,7 +123,10 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     if(inherited ? pair.some(s=>plan.weights[s]>plan.targets[s].current_weight+1e-8) : pair.every(s=>plan.weights[s]>WEIGHT_SUPPORT))
       throw new Error('l4_pair_limit_exceeded')
   }
-  if (sum > c.exposure_cap + 1e-8 || (c.max_positions !== null && count > c.max_positions))
+  // Locked floor (Wei 11/30): locked holdings above E keep the plan alive without buying headroom; the de-risk
+  // owner reduces them to E. Same rule as exposure_groups effective_cap = max(cap, locked inherited weight).
+  const lockedExposure = entries.reduce((total,[,target]) => total + (target.locked ? target.current_weight : 0), 0)
+  if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
     throw new Error('l4_plan_portfolio_limit_exceeded')
   return plan
 }
@@ -208,6 +211,10 @@ export function l4TargetExecutionDecision(input: {
   dailyRemaining: number; riskExposureCap: number; nameCap: number; maxPositions: number;
   hardVeto: boolean; reservedCash?: number; feeRate: number; minCommission: number;
   continuation?: L4EntryContinuation | null;
+  /** risk_config maxSingleNamePct: the hard single-name ceiling a minimum-order top-up may reach (minOrderHeadroom). */
+  hardNameCap?: number;
+  /** trading:config position.minPositionValue: names a minimum-order authorization, whose continuation it owns. */
+  minPositionValue?: number;
 }): FiveSlotDecision {
   const p = validateL4PortfolioPlan(input.plan)
   const target = p.execution_review ? reviewedTarget(p,p.execution_review,input.symbol) : p.targets[input.symbol]
@@ -234,8 +241,16 @@ export function l4TargetExecutionDecision(input: {
       throw new Error('l4_entry_continuation_identity_invalid')
   }
   const continuationBudget=continuation ? Math.max(0,continuation.authorization.grossBudget-continuation.grossSpent) : Infinity
-  const grossBudget = Math.max(0, Math.min(continuationBudget,...groupRemaining,targetValue-current, exposure*input.nav-invested, input.dailyRemaining,
-    free/(1+input.feeRate), free-input.minCommission))
+  const accountRoom = [continuationBudget,...groupRemaining, exposure*input.nav-invested, input.dailyRemaining,
+    free/(1+input.feeRate), free-input.minCommission]
+  // Wei 12/07: a minimum-order authorization (its total at most one share over minPositionValue: the entry sizer's
+  // top-up, already bounded by minOrderHeadroom) owns its continuation, so the plan target does not cut the topped-up
+  // remainder a second time. Any other continuation keeps the plan target as its ceiling. Cash, E, exposure groups and
+  // the daily limit bound both (accountRoom).
+  const minimumOrderAuthorization = Boolean(continuation && input.minPositionValue != null && input.minPositionValue > 0
+    && continuation.authorization.requestedShares*continuation.authorization.maxPrice < input.minPositionValue+continuation.authorization.maxPrice)
+  const nameRoom = minimumOrderAuthorization ? Math.max(targetValue-current, continuationBudget) : targetValue-current
+  const grossBudget = Math.max(0, Math.min(nameRoom, ...accountRoom))
   const full = !held && input.holdings.filter(h => h.shares>0).length >= input.maxPositions
   const existingDailyPosition = Boolean(p.execution_review && held && held.shares>0 && (!continuation || continuation.remainingShares<=0))
   const blocked = !target || target.locked || input.hardVeto || full || grossBudget<=0 || existingDailyPosition
@@ -243,6 +258,9 @@ export function l4TargetExecutionDecision(input: {
     reason: !target ? 'l4_target_missing' : target.locked ? 'l4_target_locked' : input.hardVeto ? 'l4_hard_risk_veto'
       : existingDailyPosition ? 'daily_plan_existing_position' : full ? 'l4_unsold_position_capacity' : grossBudget<=0 ? 'l4_target_met_or_cash_reserved' : 'l4_target_reconciliation',
     budgetCap: blocked ? 0 : grossBudget, targetPositionValue: targetValue, currentPositionValue: current,
+    // The same account room without the plan's name target, capped at maxSingleNamePct (Wei 12/07 minimum-order top-up).
+    ...(input.hardNameCap === undefined ? {} : { minOrderHeadroom: blocked || !(input.hardNameCap >= 0) ? 0
+      : Math.max(0, Math.min(input.hardNameCap*input.nav-current, ...accountRoom)) }),
     targetExposure: exposure, targetSlotValue: targetValue, confidenceMultiplier: 1,
     slotFloorRatio: 0, slotFloorBudget: 0, slotFloorReasons: [], replaceSymbol: null }
 }

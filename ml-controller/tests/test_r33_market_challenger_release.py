@@ -1,6 +1,6 @@
 """N13: a servable market-conditioner challenger in S full-fits, registers and serves like a family.
 
-The profile, release contract, dispatch plan, registry and serving resolver all accept the nine
+The profile, release contract, dispatch plan, registry and serving resolver all accept the allow-listed
 aliases (alpha_model_roster.R33_CHALLENGER_MODELS); a families-only roster is unchanged."""
 import hashlib
 import json
@@ -33,11 +33,21 @@ def _s(*names):
     return list(roster.r33_slot_order(names))
 
 
-def test_the_nine_aliases_are_three_families_by_three_arms():
-    assert len(ALIASES) == 9 and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
+def test_the_aliases_are_the_explicit_allow_list():
+    # Wei 2026-12-06: an explicit allow-list (never family x arm); LightGBM_NOETF a data variant.
+    market = roster.R33_MARKET_CHALLENGER_MODELS
+    assert market == ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
+                      "ExtraTrees_MKT18")
+    assert all(roster.R33_CHALLENGER_BASE[a] == (a.split("_")[0], a.split("_")[1].lower()) for a in market)
+    assert roster.R33_VARIANT_CHALLENGER_BASE == {"LightGBM_NOETF": ("LightGBM", "noetf")}
+    assert ALIASES == (*market, "LightGBM_NOETF") and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
     assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {"LightGBM", "ExtraTrees", "TabM"}
-    assert {arm for _family, arm in roster.R33_CHALLENGER_BASE.values()} == set(MARKET_CONDITIONER_ARM_FEATURE_COUNTS)
-    assert roster.R33_SLOT_ORDER[-9:] == ALIASES and not set(ALIASES) & roster.SUPPORTED_MODELS
+    assert {roster.R33_CHALLENGER_BASE[a][1] for a in market} == set(MARKET_CONDITIONER_ARM_FEATURE_COUNTS)
+    retired = set(roster.R33_RETIRED_CHALLENGER_SLOTS.values())
+    assert retired == {"LightGBM_MKT" + arm for arm in ("9", "16", "18")} | {"TabM_MKT" + arm for arm in ("0", "16", "18")}
+    assert not retired & (set(ALIASES) | set(roster.R33_SLOT_ORDER) | set(roster.R33_CANDIDATE_MODELS)
+                          | roster.SERVABLE_MODELS | set(challenger_profiles(schema_version=R33_PROFILE)))
+    assert roster.R33_SLOT_ORDER[-len(ALIASES):] == ALIASES and not set(ALIASES) & roster.SUPPORTED_MODELS
     assert roster.r33_slot_order(["TabM_MKT9", "GNN", "LightGBM"]) == ("LightGBM", "GNN", "TabM_MKT9")
     with pytest.raises(ValueError, match="alpha_roster_r33_unknown_model"):
         roster.r33_slot_order(["LightGBM_MKT1"])
@@ -55,7 +65,8 @@ def test_challenger_profile_is_the_base_family_profile_plus_its_arm():
     profiles = challenger_profiles(schema_version=R33_PROFILE)
     assert set(profiles) == set(ALIASES)
     assert challenger_profiles(schema_version="active8-release-model-profiles-v3") == {}
-    for alias, (family, arm) in roster.R33_CHALLENGER_BASE.items():
+    for alias in roster.R33_MARKET_CHALLENGER_MODELS:
+        family, arm = roster.R33_CHALLENGER_BASE[alias]
         profile, base = profiles[alias], model_profile(family, schema_version=R33_PROFILE)
         assert model_profile(alias, schema_version=R33_PROFILE) == profile
         payload = release_model_payload(alias, schema_version=R33_PROFILE)
@@ -71,7 +82,7 @@ def test_challenger_profile_is_the_base_family_profile_plus_its_arm():
 @pytest.mark.parametrize("models,groups,targets", [
     (("LightGBM", "TabM", "ExtraTrees_MKT0", "TabM_MKT9"), ("tree", MARKET_CHALLENGER_GROUP), ("TabM",)),
     (("ExtraTrees_MKT0",), (MARKET_CHALLENGER_GROUP,), ()),
-    (("GNN", "LightGBM_MKT16"), (MARKET_CHALLENGER_GROUP,), ("GNN",)),
+    (("GNN", "ExtraTrees_MKT16"), (MARKET_CHALLENGER_GROUP,), ("GNN",)),
 ])
 def test_contract_binds_challengers_in_s_and_their_profiles(models, groups, targets):
     contract = _contract(_s(*models))
@@ -92,8 +103,8 @@ def test_contract_binds_challengers_in_s_and_their_profiles(models, groups, targ
 def test_families_only_contract_has_no_challenger_key_and_whole_s_with_a_challenger_is_allowed():
     assert "challenger_profiles" not in _contract()
     assert _contract() == _contract(list(CANDIDATES))
-    whole_plus = _contract(_s(*CANDIDATES, "TabM_MKT16"))
-    assert whole_plus["models"][-1] == "TabM_MKT16" and set(whole_plus["challenger_profiles"]) == {"TabM_MKT16"}
+    whole_plus = _contract(_s(*CANDIDATES, "TabM_MKT9"))
+    assert whole_plus["models"][-1] == "TabM_MKT9" and set(whole_plus["challenger_profiles"]) == {"TabM_MKT9"}
 
 
 @pytest.mark.parametrize("bad", [["TabM_MKT9", "LightGBM"], ["LightGBM_MKT1"], ["XGBoost", "TabM_MKT9"]])
@@ -137,16 +148,16 @@ def _receipt(contract, model, effective=None):
 
 
 def test_alias_attestation_and_completion_receipts_validate():
-    contract = _contract(_s("LightGBM", "GNN", "LightGBM_MKT9", "TabM_MKT0"))
+    contract = _contract(_s("LightGBM", "GNN", "LightGBM_MKT0", "TabM_MKT9"))
     receipts = {model: _receipt(contract, model) for model in contract["models"]}
     completion = validate_release_artifact_receipts(contract=contract, receipts=receipts)
     assert completion["status"] == "complete" and tuple(completion["receipts"]) == tuple(contract["models"])
-    attestation = receipts["LightGBM_MKT9"]["metadata"]["model_training_config_attestation"]
-    assert validate_model_training_config_attestation(attestation, expected_model_name="LightGBM_MKT9")
+    attestation = receipts["LightGBM_MKT0"]["metadata"]["model_training_config_attestation"]
+    assert validate_model_training_config_attestation(attestation, expected_model_name="LightGBM_MKT0")
     with pytest.raises(ValueError, match="attestation_model_mismatch"):  # an alias artifact is never the family's
         validate_model_training_config_attestation(attestation, expected_model_name="LightGBM")
     with pytest.raises(ValueError, match="release_model_profile_value_mismatch"):  # the arm's column count is bound
-        _receipt(contract, "LightGBM_MKT9", {**model_profile("LightGBM_MKT9", schema_version=R33_PROFILE)[
+        _receipt(contract, "LightGBM_MKT0", {**model_profile("LightGBM_MKT0", schema_version=R33_PROFILE)[
             "required_effective_config"], "feature_count": 131})
 
 
@@ -170,41 +181,41 @@ def no_consensus(monkeypatch):
 
 
 def test_dispatch_plan_fits_the_challengers_of_s_with_their_own_evidence(no_consensus):
-    s = _s("LightGBM", "TabM", "ExtraTrees_MKT9", "TabM_MKT16")
+    s = _s("LightGBM", "TabM", "ExtraTrees_MKT9", "TabM_MKT9")
     plan = wf.build_oof_full_fit_dispatch_plan(
-        _plan_manifest({"ExtraTrees_MKT9": _evidence(), "TabM_MKT16": _evidence(), "LightGBM_MKT0": _evidence()}),
+        _plan_manifest({"ExtraTrees_MKT9": _evidence(), "TabM_MKT9": _evidence(), "LightGBM_MKT0": _evidence()}),
         release_models=s)
-    assert plan["release_models"] == sorted(s) and plan["challenger_models"] == ["ExtraTrees_MKT9", "TabM_MKT16"]
+    assert plan["release_models"] == sorted(s) and plan["challenger_models"] == ["ExtraTrees_MKT9", "TabM_MKT9"]
     assert plan["train_model_groups"] == ["tree", MARKET_CHALLENGER_GROUP] and plan["tree_models"] == ["LightGBM"]
     assert plan["artifact_lifecycle_targets"] == ["TabM"] and plan["evidence_missing"] == []
     assert set(plan["promotion_evidence"]) == set(s)
-    assert plan["promotion_evidence"]["TabM_MKT16"]["validation_design"]["refit_each_fold"] is True
+    assert plan["promotion_evidence"]["TabM_MKT9"]["validation_design"]["refit_each_fold"] is True
     assert set(plan["promotion_eligible_models"]) == set(s) and not plan["unknown_models"]
     assert wf._slot_ordered(plan["release_models"]) == s
 
 
 @pytest.mark.parametrize("s, groups", [
-    (("LightGBM", "LightGBM_MKT9"), ["tree", MARKET_CHALLENGER_GROUP]),
-    (("LightGBM_MKT9",), [MARKET_CHALLENGER_GROUP]),  # S may hold only challengers
+    (("LightGBM", "LightGBM_MKT0"), ["tree", MARKET_CHALLENGER_GROUP]),
+    (("LightGBM_MKT0",), [MARKET_CHALLENGER_GROUP]),  # S may hold only challengers
 ])
 def test_lifecycle_s_with_a_challenger_reaches_the_dispatch_plan(no_consensus, s, groups):
     """roster-owner's integration case: S goes through the real release_roster, not a stub."""
-    plan = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({"LightGBM_MKT9": _evidence()}),
+    plan = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({"LightGBM_MKT0": _evidence()}),
                                                release_models=list(s))
     # The fixture manifest has no input lineage, so only the families' own lineage gate stops it.
-    assert plan["reason"] == "immutable_oof_input_lineage_missing" and plan["challenger_models"] == ["LightGBM_MKT9"]
+    assert plan["reason"] == "immutable_oof_input_lineage_missing" and plan["challenger_models"] == ["LightGBM_MKT0"]
     assert not plan["unknown_models"] and plan["evidence_missing"] == []
     assert plan["train_model_groups"] == groups and set(plan["promotion_eligible_models"]) == set(s)
     assert wf._slot_ordered(plan["release_models"]) == list(s)
 
 
 def test_dispatch_plan_blocks_a_challenger_without_outer_oof_evidence(no_consensus):
-    plan = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({}), release_models=_s(*CANDIDATES, "LightGBM_MKT9"))
+    plan = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({}), release_models=_s(*CANDIDATES, "LightGBM_MKT0"))
     assert plan["status"] == "blocked" and plan["reason"] == "release_model_oof_evidence_missing"
-    assert plan["evidence_missing"] == ["LightGBM_MKT9"] and "deselected_models" not in plan
-    failed = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({"LightGBM_MKT9": _evidence("FAIL")}),
-                                                 release_models=_s("LightGBM", "LightGBM_MKT9"))
-    assert "LightGBM_MKT9" not in failed["promotion_eligible_models"] and failed["evidence_missing"] == []
+    assert plan["evidence_missing"] == ["LightGBM_MKT0"] and "deselected_models" not in plan
+    failed = wf.build_oof_full_fit_dispatch_plan(_plan_manifest({"LightGBM_MKT0": _evidence("FAIL")}),
+                                                 release_models=_s("LightGBM", "LightGBM_MKT0"))
+    assert "LightGBM_MKT0" not in failed["promotion_eligible_models"] and failed["evidence_missing"] == []
 
 
 def test_dispatch_plan_without_challengers_is_unchanged_by_challenger_evidence(no_consensus):
@@ -244,7 +255,7 @@ def test_registry_names_alias_artifacts_and_keeps_them_out_of_the_family_shadow_
         assert registry.is_production_artifact_model(alias)
         assert registry.PRODUCTION_ARTIFACT_EXTENSIONS[alias] == registry.PRODUCTION_ARTIFACT_EXTENSIONS[family]
         assert alias in registry.ACTIVE8_ARTIFACT_MODEL_NAMES and alias not in registry.ACTIVE8_SHADOW_MODEL_NAMES
-    assert registry.model_artifact_path("TabM_MKT16", "v9") == "universal/tabm_mkt16/v9.pt"
+    assert registry.model_artifact_path("TabM_MKT9", "v9") == "universal/tabm_mkt9/v9.pt"
     assert registry.model_artifact_path("LightGBM_MKT0", "v9") == "universal/lightgbm_mkt0/v9.joblib"
     assert registry.ACTIVE8_SHADOW_MODEL_NAMES == registry.ACTIVE8_ARTIFACT_MODEL_NAMES - set(ALIASES)
 
@@ -252,15 +263,45 @@ def test_registry_names_alias_artifacts_and_keeps_them_out_of_the_family_shadow_
 def test_resolver_structure_check_for_an_alias_artifact(monkeypatch):
     from services import model_serving_resolver as resolver
     from services.evidence_contracts import LABEL_SCHEMA_VERSION
-    meta = {**_alias_metadata("TabM_MKT0"), "target_semantic_version": LABEL_SCHEMA_VERSION}
+    meta = {**_alias_metadata("TabM_MKT9"), "target_semantic_version": LABEL_SCHEMA_VERSION}
     monkeypatch.setattr(resolver, "_artifact_metadata", lambda artifact: artifact["_meta"])
     monkeypatch.setattr(resolver, "_artifact_checksum", lambda artifact: "a" * 64)
-    good = {"artifact_path": "universal/tabm_mkt0/v1.pt", "candidate_type": "oof_full_fit_release", "_meta": meta}
-    assert resolver._artifact_structure_block_reason(good, model_name="TabM_MKT0", artifact_role="alpha") is None
-    assert resolver._artifact_structure_block_reason({**good, "artifact_path": "u/x.joblib"}, model_name="TabM_MKT0",
+    good = {"artifact_path": "universal/tabm_mkt9/v1.pt", "candidate_type": "oof_full_fit_release", "_meta": meta}
+    assert resolver._artifact_structure_block_reason(good, model_name="TabM_MKT9", artifact_role="alpha") is None
+    assert resolver._artifact_structure_block_reason({**good, "artifact_path": "u/x.joblib"}, model_name="TabM_MKT9",
                                                      artifact_role="alpha") == "artifact_extension_joblib_expected_pt"
-    assert resolver._artifact_structure_block_reason({**good, "candidate_type": "manual_hotfix"}, model_name="TabM_MKT0",
+    assert resolver._artifact_structure_block_reason({**good, "candidate_type": "manual_hotfix"}, model_name="TabM_MKT9",
                                                      artifact_role="alpha") == "artifact_candidate_type_not_canonical_oof_release"
     bad = {**good, "_meta": {**meta, "model_name": "TabM"}}
-    assert resolver._artifact_structure_block_reason(bad, model_name="TabM_MKT0",
+    assert resolver._artifact_structure_block_reason(bad, model_name="TabM_MKT9",
                                                      artifact_role="alpha") == "artifact_market_challenger_identity_invalid"
+
+
+# ---- data-variant challenger (Wei 2026-12-06: LightGBM_NOETF) ------------------------------------
+
+def test_noetf_variant_profile_spec_contract_and_metadata():
+    from services.active8_release_model_profiles import VARIANT_ARTIFACT_SCHEMA
+    from services.r33_roster_selection import _identity
+    alias = "LightGBM_NOETF"
+    profile, base = challenger_profiles(schema_version=R33_PROFILE)[alias], model_profile("LightGBM", schema_version=R33_PROFILE)
+    payload = release_model_payload(alias, schema_version=R33_PROFILE)
+    # The base family's own payload (no market arm, same feature count) plus the transform.
+    assert {k: v for k, v in payload.items() if k not in {"challenger_model", "oof_model_alias", "data_transform"}} == base["payload_config"]
+    assert payload["challenger_model"] == "LightGBM" and payload["oof_model_alias"] == alias
+    assert payload["data_transform"] == "exclude_etf" and "market_conditioner_arm" not in payload
+    assert profile["required_effective_config"] == {**base["required_effective_config"], "data_transform": "exclude_etf"}
+    contract = _contract(_s("LightGBM", alias))
+    assert validate_release_training_contract(contract) is contract
+    spec = contract["model_specs"][alias]
+    assert spec["challenger_base"] == "LightGBM" and spec["data_variant"] == "noetf" and "market_conditioner_arm" not in spec
+    assert spec["feature_schema"] == "variant_noetf_over_" + contract["model_specs"]["LightGBM"]["feature_schema"]
+    assert _identity(alias) == {"model_name": alias, "family": "LightGBM", "is_challenger": True, "market_block": None}
+    assert _identity("ExtraTrees_MKT18")["market_block"] == "mkt18"
+    meta = {"model_name": alias, "variant_challenger": {
+        "schema_version": VARIANT_ARTIFACT_SCHEMA, "alias": alias, "base_model": "LightGBM", "variant": "noetf",
+        "data_transform": "exclude_etf", "receipt": {"transform": "exclude_etf", "rows_out": 10}}}
+    assert market_challenger_metadata_blocker(alias, meta) is None
+    assert market_challenger_metadata_blocker(alias, {**meta, "model_name": "LightGBM"}) == "identity"
+    assert market_challenger_metadata_blocker(alias, {"model_name": alias}) == "identity"
+    bad = {**meta, "variant_challenger": {**meta["variant_challenger"], "receipt": {"transform": "exclude_etf"}}}
+    assert market_challenger_metadata_blocker(alias, bad) == "receipt"

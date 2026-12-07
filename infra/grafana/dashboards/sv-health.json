@@ -10592,6 +10592,1082 @@
    "timeFrom": "14d",
    "hideTimeOverride": true,
    "id": 16
+  },
+  {
+   "type": "stat",
+   "title": "部署與 CI",
+   "gridPos": {
+    "x": 0,
+    "y": 47,
+    "w": 24,
+    "h": 3
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([{ 'k': 1, 'units': (status = 'unconfigured' ? 'na|未設定 GitHub' : ($b := $count(units[state = 'behind']); $e := $count(units[state = 'github_error']);\n  $m := $count(units[state = 'manual']); $k := $count(units[state in ['blocked', 'no_run']]); $u := $count(units[state in ['unreadable', 'stale']]);\n  $w := $count(units[state in ['waiting', 'deploying']]);\n  $b > 0 ? 'bad|' & $string($b) & ' 個落後' : $e > 0 ? 'warn|讀不到 GitHub' : $m > 0 ? 'warn|需手動 release' : $k > 0 ? 'warn|' & $string($k) & ' 個未完成'\n    : $u > 0 ? 'warn|' & $string($u) & ' 個讀不到' : $w > 0 ? 'info|部署中' : 'ok|一致')),\n      'wait': status = 'unconfigured' ? 'na|—' : runs_complete = false and summary.waiting = 0 ? 'warn|讀取不完整' : summary.waiting > 0 ? (summary.max_wait_min >= 60 ? 'warn|' : 'wait|') & $string(summary.waiting) & ' 筆・最久 ' & $string(summary.max_wait_min) & ' 分' : 'ok|沒有',\n      'gate': ($g := gate.latest; $g = 'success' ? 'ok|通過' : $g = 'failure' ? 'bad|失敗' : $g = 'running' ? 'info|執行中' : $g = 'missing' ? 'warn|沒有 gate'\n        : $g = 'unreadable' ? 'warn|讀不到' : 'na|—')\n        & ($type(gate.red) = 'number' and gate.red > 0 ? '・近 ' & $string($count(gate.rows)) & ' 次紅 ' & $string(gate.red) : ''),\n      'fail': summary.failures, 'noop': summary.noop }])",
+     "columns": [
+      {
+       "selector": "k",
+       "text": "k",
+       "type": "number"
+      },
+      {
+       "selector": "units",
+       "text": "線上版本",
+       "type": "string"
+      },
+      {
+       "selector": "wait",
+       "text": "等核准",
+       "type": "string"
+      },
+      {
+       "selector": "gate",
+       "text": "main CI gate",
+       "type": "string"
+      },
+      {
+       "selector": "fail",
+       "text": "CD 失敗",
+       "type": "number"
+      },
+      {
+       "selector": "noop",
+       "text": "main 已前進",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/cicd/status",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "k": 0,
+       "線上版本": 1,
+       "等核准": 2,
+       "main CI gate": 3,
+       "CD 失敗": 4,
+       "main 已前進": 5
+      }
+     }
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/.*/",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "wideLayout": false,
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "showPercentChange": false,
+    "text": {
+     "titleSize": 12,
+     "valueSize": 20
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#e8e9ec",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "尚未接資料"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "線上版本"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "等核准"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "main CI gate"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "CD 失敗"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#1d6b73",
+           "value": null
+          },
+          {
+           "color": "#ff9830",
+           "value": 1
+          },
+          {
+           "color": "#f2495c",
+           "value": 3
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "-1": {
+            "text": "—",
+            "color": "#5c606b",
+            "index": 0
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "main 已前進"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#3b5874",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "-1": {
+            "text": "—",
+            "color": "#5c606b",
+            "index": 0
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "description": "線上版本＝五個部署單位合起來（明細看下方左表）。等核准＝正在等 production 核准的部署和最久等了幾分鐘（60 分起琥珀）；有部署流程或 run 明細讀不到時，0 筆不代表沒人等，顯示讀取不完整（琥珀）。main CI gate＝main 最新 commit 的 ci gate（CD 要求線上之後每個 main commit 都通過）；後面寫近 10 次 main push 裡紅了幾次。CD 失敗＝下方近 20 次 Cloudflare 與 Controller 部署裡真的失敗的次數（需手動 release、CI gate 未過都不算；1 次起琥珀、3 次起紅）。main 已前進＝部署 job 跑起來時 main 已經有更新的 commit，這次什麼都沒部署，交給新的那次（CD 顯示成功，其實沒部署）。沒設 GitHub token 時全部顯示未設定。",
+   "id": 17
+  },
+  {
+   "type": "table",
+   "title": "各單位線上版本",
+   "description": "每個部署單位線上跑的 commit 和 main 比（落後＝差幾個 commit）：一致＝就是 main；無需部署＝線上比 main 舊，但 main 之後的 commit 不影響這個單位（CD 對 main 最新 commit 判定不必部署）；等核准／部署中＝main 最新 commit 的部署還在跑；需手動 release＝controller 這次改到 Paper 身分，CD 依規則停下，要走手動 release；部署未完成＝main 最新 commit 的部署在這個單位之前就停了（CI gate、核准、別的單位失敗），還不知道它要不要部署（琥珀）；沒有 CD run＝main 最新 commit 15 分鐘後還沒有部署 run（琥珀）；落後＝這個單位自己的部署步驟失敗，線上還是舊版（紅）；讀不到版本＝版本端點沒回應；沿用舊版本＝版本端點這次沒回應（例如 controller 剛部署完冷啟動），沿用 6 小時內最後讀到的版本，不做判定；讀不到 GitHub＝GitHub 讀取失敗或 token 失效（以上都是琥珀）；Gateway 的健康檢查還沒有回報版本（灰）。只看 main 的 push 部署；手動觸發的部署不算。點單位看落後時卡在哪一步。",
+   "gridPos": {
+    "x": 0,
+    "y": 50,
+    "w": 10,
+    "h": 13
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([units.{ 'unit': unit, 'state': $lookup({\"current\":\"ok|一致\",\"no_change\":\"ok|無需部署\",\"waiting\":\"wait|等核准\",\"deploying\":\"info|部署中\",\"manual\":\"warn|需手動 release\",\"blocked\":\"warn|部署未完成\",\"no_run\":\"warn|沒有 CD run\",\"behind\":\"bad|落後\",\"unreadable\":\"warn|讀不到版本\",\"stale\":\"warn|沿用舊版本\",\"github_error\":\"warn|讀不到 GitHub\",\"unreported\":\"na|未回報版本\",\"unknown\":\"na|未設定 GitHub\"}, state),\n      'live': live_sha ? live_sha : '—', 'behind': $type(behind_commits) = 'number' ? (behind_commits = 0 ? '0' : $string(behind_commits) & ' 個') : '—',\n      'at': (deployed_at ? $fromMillis($toMillis(deployed_at), '[M01]/[D01] [H01]:[m01]', '+0800') : '—'), 'note': (note ? ($w := $lookup({\"plan\":\"規劃\",\"cloudflare\":\"Cloudflare 部署\",\"controller\":\"Controller 部署\",\"gateway\":\"Gateway 部署\",\"gateway-plan\":\"Gateway 規劃\",\"reverify\":\"重新驗證\",\"Build\":\"Build\",\"Verify\":\"驗證\",\"Deploy Worker\":\"部署 Worker\",\"Verify Worker\":\"驗證 Worker\",\"Deploy monitoring Worker\":\"部署監控 Worker\",\"Verify monitoring Worker\":\"驗證監控 Worker\",\"Deploy Pages\":\"部署 Pages\",\"Verify Pages\":\"驗證 Pages\",\"Build gateway\":\"Build Gateway\",\"Deploy gateway\":\"部署 Gateway\",\"Verify gateway\":\"驗證 Gateway\",\"Verify from receipts\":\"依收據驗證\",\"Alert on an unreconciled rollout\":\"rollout 未對齊警示\",\"Install\":\"安裝相依套件\",\"已部署但線上版本不是 main\":\"已部署但線上版本不是 main\",\"等 CD 建立 run\":\"等 CD 建立 run\",\"Require ci gate on every pushed commit since live\":\"等 CI gate\",\"Refuse identity-changing releases\":\"身分變更檢查\",\"Admission (read-only)\":\"准入檢查\",\"Select units\":\"選擇部署單位\",\"Still the main tip\":\"確認 main 最新\",\"Take the production turn\":\"取得部署順位\",\"Require applied D1 migrations\":\"確認 D1 migration\",\"Wait for a rollout window\":\"等 rollout 時段\",\"Job deadline\":\"工作時限\",\"Decide monitoring Worker\":\"判斷監控 Worker\",\"Decide gateway\":\"判斷 Gateway\"}, note); $w ? $w : $substring(note, 0, 7) = 'Rollout' ? 'Rollout' : note) : '') }])",
+     "columns": [
+      {
+       "selector": "unit",
+       "text": "單位",
+       "type": "string"
+      },
+      {
+       "selector": "state",
+       "text": "狀態",
+       "type": "string"
+      },
+      {
+       "selector": "live",
+       "text": "線上版本",
+       "type": "string"
+      },
+      {
+       "selector": "behind",
+       "text": "落後",
+       "type": "string"
+      },
+      {
+       "selector": "at",
+       "text": "部署時間",
+       "type": "string"
+      },
+      {
+       "selector": "note",
+       "text": "卡在",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/cicd/status",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "單位": 0,
+       "狀態": 1,
+       "線上版本": 2,
+       "落後": 3,
+       "部署時間": 4,
+       "卡在": 5
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "讀不到部署狀態"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 120
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "線上版本"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 100
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "落後"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 80
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "部署時間"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 106
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "單位"
+      },
+      "properties": [
+       {
+        "id": "custom.minWidth",
+        "value": 90
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "卡在"
+      },
+      "properties": [
+       {
+        "id": "custom.hidden",
+        "value": true
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "單位"
+      },
+      "properties": [
+       {
+        "id": "links",
+        "value": [
+         {
+          "title": "${__data.fields[\"卡在\"]}",
+          "url": "/d/${__dashboard.uid}?${__url_time_range}",
+          "targetBlank": false
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "狀態"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 18
+  },
+  {
+   "type": "table",
+   "title": "近 20 次 CD",
+   "description": "Cloudflare（Worker、監控 Worker、Pages）與 Controller（controller、Gateway）兩條部署流程各最近 20 次，新的在上。結果：已部署（青）；無需部署＝這個 commit 沒改到任何部署單位；main 已前進＝跑起來時 main 已有新 commit，沒部署（藍）；排隊時被取代＝同一條流程有更新的 push 排進來，GitHub 取消較舊的排隊（正常）；等核准時取消、核准被拒＝等 production 核准時被取消或拒絕，後面寫等了幾分（灰）；執行中取消＝部署跑到一半被取消（琥珀）；需手動 release＝改到 Paper 身分，CD 依規則停下（琥珀；這一步本身當掉也會顯示成這樣）；CI gate 未過＝線上之後有 main commit 的 ci gate 失敗或還沒跑完，CD 先停下等 CI（琥珀；這一步本身當掉也會顯示成這樣；部署監控 Worker 步驟內的 gate 沒過則算失敗）；失敗＝停在哪一步看「停在」（紅）；讀不到明細＝這次 run 的 job 讀取失敗（琥珀）。main 已前進也包含部署步驟自己發現 main 有新 commit 而跳過的情況（controller 的 Rollout 等部署順位時 main 前進，驗證步驟幾秒就結束也算）。",
+   "gridPos": {
+    "x": 10,
+    "y": 50,
+    "w": 14,
+    "h": 13
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([runs.{ 'time': (created_at ? $fromMillis($toMillis(created_at), '[M01]/[D01] [H01]:[m01]', '+0800') : '—'), 'flow': workflow, 'commit': sha,\n      'result': $lookup({\"deployed\":\"ok|已部署\",\"nothing\":\"na|無需部署\",\"noop\":\"info|main 已前進\",\"failure\":\"bad|失敗\",\"gate_blocked\":\"warn|CI gate 未過\",\"manual\":\"warn|需手動 release\",\"rejected\":\"wait|核准被拒\",\"cancelled_queued\":\"na|排隊時被取代\",\"cancelled_waiting\":\"wait|等核准時取消\",\"cancelled_running\":\"warn|執行中取消\",\"waiting\":\"wait|等核准\",\"running\":\"info|執行中\",\"queued\":\"info|排隊中\",\"unreadable\":\"warn|讀不到明細\"}, result) & ($type(waited_min) = 'number' ? '・' & $string(waited_min) & ' 分' : ''),\n      'step': (step ? ($w := $lookup({\"plan\":\"規劃\",\"cloudflare\":\"Cloudflare 部署\",\"controller\":\"Controller 部署\",\"gateway\":\"Gateway 部署\",\"gateway-plan\":\"Gateway 規劃\",\"reverify\":\"重新驗證\",\"Build\":\"Build\",\"Verify\":\"驗證\",\"Deploy Worker\":\"部署 Worker\",\"Verify Worker\":\"驗證 Worker\",\"Deploy monitoring Worker\":\"部署監控 Worker\",\"Verify monitoring Worker\":\"驗證監控 Worker\",\"Deploy Pages\":\"部署 Pages\",\"Verify Pages\":\"驗證 Pages\",\"Build gateway\":\"Build Gateway\",\"Deploy gateway\":\"部署 Gateway\",\"Verify gateway\":\"驗證 Gateway\",\"Verify from receipts\":\"依收據驗證\",\"Alert on an unreconciled rollout\":\"rollout 未對齊警示\",\"Install\":\"安裝相依套件\",\"已部署但線上版本不是 main\":\"已部署但線上版本不是 main\",\"等 CD 建立 run\":\"等 CD 建立 run\",\"Require ci gate on every pushed commit since live\":\"等 CI gate\",\"Refuse identity-changing releases\":\"身分變更檢查\",\"Admission (read-only)\":\"准入檢查\",\"Select units\":\"選擇部署單位\",\"Still the main tip\":\"確認 main 最新\",\"Take the production turn\":\"取得部署順位\",\"Require applied D1 migrations\":\"確認 D1 migration\",\"Wait for a rollout window\":\"等 rollout 時段\",\"Job deadline\":\"工作時限\",\"Decide monitoring Worker\":\"判斷監控 Worker\",\"Decide gateway\":\"判斷 Gateway\"}, step); $w ? $w : $substring(step, 0, 7) = 'Rollout' ? 'Rollout' : step) : ''), 'units': units ? units : '—' }])",
+     "columns": [
+      {
+       "selector": "time",
+       "text": "時間",
+       "type": "string"
+      },
+      {
+       "selector": "flow",
+       "text": "流程",
+       "type": "string"
+      },
+      {
+       "selector": "commit",
+       "text": "commit",
+       "type": "string"
+      },
+      {
+       "selector": "result",
+       "text": "結果",
+       "type": "string"
+      },
+      {
+       "selector": "step",
+       "text": "停在",
+       "type": "string"
+      },
+      {
+       "selector": "units",
+       "text": "部署了",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/cicd/status",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "時間": 0,
+       "流程": 1,
+       "commit": 2,
+       "結果": 3,
+       "停在": 4,
+       "部署了": 5
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "讀不到 CD 紀錄"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "時間"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 106
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "流程"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 104
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "commit"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 84
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "結果"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 172
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "停在"
+      },
+      "properties": [
+       {
+        "id": "custom.minWidth",
+        "value": 80
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "結果"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 19
   }
  ]
 }

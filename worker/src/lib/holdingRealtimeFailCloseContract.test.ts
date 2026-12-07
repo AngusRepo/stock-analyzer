@@ -15,8 +15,15 @@ assert(
   'holding defense must persist a diagnostic event when authoritative broker market data is missing',
 )
 assert(
-  exitTasks.includes("return {status:'partial',positions:positions.length,quoted:0") && entryTasks.includes("const reason = 'holding_risk_evidence_unavailable'"),
-  'all-position quote failure must return partial coverage and block new exposure while keeping signal evidence',
+  exitTasks.includes("return {status:'partial',positions:positions.length,quoted:0"),
+  'all-position quote failure must return partial coverage',
+)
+// PAPER-EXEC-FILL-GAP E4: one owner for holdings without a live quote. The AUD-20 valuation marks them at the previous
+// session's exact close and blocks new exposure only when a holding has neither mark; no tick-wide pre-gate.
+assert(
+  !entryTasks.includes("const reason = 'holding_risk_evidence_unavailable'") &&
+    entryTasks.includes("reason: 'intraday_nav_marks_missing'"),
+  'a holding with no live quote and no previous close blocks new exposure through the AUD-20 valuation only',
 )
 assert(
   exitTasks.includes('partial holding quote coverage: missing=') &&

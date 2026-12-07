@@ -7,7 +7,7 @@ Stack：`narrowpeacock3250.grafana.net`，資料夾 `StockVision`。儀表板 JS
 | 路徑 | 說明 |
 |---|---|
 | `dashboards/sv-today.json` | ① 今天（v6，這一輪要不要動手）：左邊要處理（最多 8 列），右邊一條數字（必要階段 完成／總數、要處理、資料遲到、下一個截止、D1 過載）與資料就緒卡片；流程鏈 Canvas（一段一排、9 格寬；框色＝狀態、底色＝離截止的餘裕、比平常慢的站標 +Xm，明細在 tooltip）；最近兩晚各站時間軸 |
-| `dashboards/sv-health.json` | ② 執行品質（v6，過去 14 天哪裡固定在壞、有沒有變慢）：每日／盤中鏈成功率、失敗站次、耗時倍數、L3 Pipeline 收尾時間、出過狀況的站、每週／每月／盤中小流程、重複失敗清單、資料來源品質、FinLab 落地（月營收、主題訊號、回補）、失敗的 Job（14 天） |
+| `dashboards/sv-health.json` | ② 執行品質（v6，過去 14 天哪裡固定在壞、有沒有變慢）：每日／盤中鏈成功率、失敗站次、耗時倍數、L3 Pipeline 收尾時間、出過狀況的站、每週／每月／盤中小流程、重複失敗清單、資料來源品質、FinLab 落地（月營收、主題訊號、回補）、失敗的 Job（14 天）、頁底部署與 CI（各單位線上版本 vs main、近 20 次 CD、等核准、main CI gate） |
 | `dashboards/sv-resources.json` | ③ 資源與成本（v6）：GCP 本月累計／月底預估（BigQuery 帳單，新台幣、日曆月）、Cloudflare 本期累計／上期帳單（billable-usage，美元、續約日起算的帳單週期）、D1 各庫用量；Cloudflare 內含額度、GCP 本月各服務、GCP 本月累計成本；D1 讀取／寫入列（日 × 時，Cloudflare GraphQL）、Cloud Run 延遲 p50／p95 |
 | `dashboards/sv-model.json` | ④ 策略與模型（v6）：OPB 帳本落後、今日正式政策、T+5 serving guard、封存紀錄、Paper 報酬／相對加權指數／回撤、Paper NAV 與加權指數、每天選到的 OPB arm、arm 樣本數 × 平均 reward、模型名冊、KV 設定漂移、證據累積、模型服務狀態 |
 | `dashboards/sv-mobile.json` | 手機：今天能不能出手、要處理、未完成必要階段、資料就緒（只列有問題的）、失敗中的階段；單欄 w=24 |
@@ -113,4 +113,10 @@ p4 端點（`/v1/paper/nav`、`/v1/models/roster`、`/v1/opb`、`/v1/chain/failu
 - ④ rolling 20d IC、每日訊號檔數、訊號強度分段 T+5 報酬（沒有每日表）；訓練耗時只有 Cloud Run Job 的執行分鐘，沒有每次訓練的紀錄。
 - 手機版今日成本。
 
-App 的 OBS 頁有、這裡還沒有的（監控 Worker 沒有對應端點）：predeploy gate 結論、Threshold Policy（adaptive delta、Active-8 覆蓋）、LinUCB risk guard、GA promotion 指標與 gate、獨立排程 job 登錄（physical／unmapped／ticket 計數）、R2／GCS 容量、Pipeline 各 phase 耗時紀錄、FinLab Dagster 7 source。GA promotion 的核准／退回按鈕留在 app（Grafana 只讀）。
+### 部署與 CI（`/v1/cicd/status`，OBS-CICD-1204）
+
+- 資料：GitHub Actions REST API（`deploy-cloudflare.yml`、`deploy-controller.yml` 各最近 20 次 main run、`ci.yml` 最近 10 次 main push 的 `gate`），加上各單位公開的版本（Worker `/api/health`、Pages `production-provenance.json`、controller `/health`、監控 Worker 自己的 `CF_VERSION_METADATA`）。Gateway 的 `/health` 沒有版本，顯示「未回報版本」。
+- 憑證：監控 Worker secret `GITHUB_ACTIONS_TOKEN`（fine-grained、只限 `AngusRepo/stock-analyzer`、Actions read＋Metadata read），Wei 自己用 `npx wrangler secret put GITHUB_ACTIONS_TOKEN --config wrangler.monitoring.toml` 設；沒設時端點回 `status: unconfigured`，面板顯示「未設定 GitHub」，不擋部署。token 不會出現在任何回應或 dashboard。
+- 判讀：線上版本比 main 舊時，用 main 最新 commit 那次 deploy run 裡該單位的部署 step 決定（skipped＝這段變更不影響它＝無需部署）；`Still the main tip` 之後全部 skipped 的 success＝main 已前進（no-op）；`Refuse identity-changing releases` 失敗＝需手動 release，不算失敗。已結束 run 的 jobs 在 MEMO 存 7 天。
+
+App 的 OBS 頁有、這裡還沒有的（監控 Worker 沒有對應端點）：Threshold Policy（adaptive delta、Active-8 覆蓋）、LinUCB risk guard、GA promotion 指標與 gate、獨立排程 job 登錄（physical／unmapped／ticket 計數）、R2／GCS 容量、Pipeline 各 phase 耗時紀錄、FinLab Dagster 7 source。GA promotion 的核准／退回按鈕留在 app（Grafana 只讀）。

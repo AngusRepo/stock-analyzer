@@ -104,7 +104,7 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     targets=np.array([result['weights'][s] for s in symbols]);c=result['constraints']
     parameters=result['utility_parameters']
     def feasible(w):
-        if w.sum()>c['exposure_cap']+1e-8 or (w>WEIGHT_SUPPORT).sum()>(c['max_positions'] or len(symbols)):return False
+        if w.sum()>max(c['exposure_cap'],sum(current[i] for i,s in enumerate(symbols) if s in locked_symbols))+1e-8 or (w>WEIGHT_SUPPORT).sum()>(c['max_positions'] or len(symbols)):return False
         if any(w[i]>min(c['name_cap'],c.get('name_caps',{}).get(s,1.))+1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         if any(WEIGHT_SUPPORT<w[i]<c['min_weight']-1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         for group in c.get('membership_groups',{}).values():

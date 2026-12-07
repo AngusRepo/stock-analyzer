@@ -780,8 +780,8 @@ def _apply_market_challenger_predictions(
     apply_block the trainer ran, with the day's block built from the serving prep's own sealed
     captures (app.market_conditioner_release). A failure is that alias's error for the day or the
     symbol, never another model's; nothing is median-filled."""
-    from .alpha_model_roster import R33_CHALLENGER_MODELS
-    aliases = [name for name in R33_CHALLENGER_MODELS if name in (model_status or {})]
+    from .alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
+    aliases = [name for name in R33_MARKET_CHALLENGER_MODELS if name in (model_status or {})]
     if not aliases:
         return
     from . import market_conditioner_release as release
@@ -846,6 +846,58 @@ def _apply_market_challenger_predictions(
         except Exception as exc:  # noqa: BLE001
             for ctx, _row in rows:
                 _record_feature_error(ctx, f"{alias}: batch_contract_failed:{type(exc).__name__}: {exc}")
+
+
+def _apply_variant_challenger_predictions(
+    contexts: list[_FeatureBatchContext],
+    pool: dict | None,
+    model_status: dict[str, str],
+) -> None:
+    """Wei 12/06: score each data-variant challenger (app.variant_challengers) the published roster holds.
+
+    Its artifact is its base tree family's, served on the same sealed prep row; a symbol its training transform
+    drops (an ETF for LightGBM_NOETF) is that alias's per-name error, never a score. A failure is that alias's
+    error for the day or the symbol, never another model's."""
+    from .alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
+    aliases = [name for name in R33_VARIANT_CHALLENGER_BASE if name in (model_status or {})]
+    if not aliases:
+        return
+    from . import variant_challengers as variants
+    for alias in aliases:
+        status = _require_model_status(model_status, alias)
+        if status in ("retired", "challenger"):  # the families' rule
+            for ctx in contexts:
+                _record_feature_error(ctx, f"{alias}: skipped by model_pool status={status}")
+            continue
+        try:
+            identity = _active_model_artifact_identity(alias, pool or {})
+            model_obj, meta = _load_feature_artifact(
+                alias,
+                explicit_path=identity["artifact_path"],
+                explicit_metadata_path=identity["metadata_path"],
+                expected_version=identity["version"],
+                expected_artifact_id=identity["artifact_id"],
+                expected_checksum=identity["checksum"],
+                require_governed_artifact=True,
+            )
+            if model_obj is None:
+                raise ValueError("not found in GCS")
+            variants.require_serving_artifact(alias, meta)
+        except Exception as exc:  # noqa: BLE001 - this alias only.
+            for ctx in contexts:
+                _record_feature_error(ctx, f"{alias}: {exc}")
+            continue
+        scored = []
+        for ctx in contexts:
+            try:
+                reason = variants.serving_exclusion(alias, getattr(ctx.req, "symbol", None))
+            except Exception as exc:  # noqa: BLE001
+                reason = f"{type(exc).__name__}: {exc}"
+            if reason:
+                _record_feature_error(ctx, f"{alias}: {reason}")
+            else:
+                scored.append(ctx)
+        _apply_artifact_batch_predictions(scored, alias, model_obj, meta)
 
 
 def _apply_active8_shadow_feature_predictions(
@@ -1125,6 +1177,7 @@ def _build_feature_model_batch_runtime_overrides(
             continue
         _apply_artifact_batch_predictions(contexts, model_name, model_obj, meta)
     _apply_market_challenger_predictions(contexts, pool, model_status)
+    _apply_variant_challenger_predictions(contexts, pool, model_status)
 
     if pool:
         for model_name in _shadow_challenger_names(pool):

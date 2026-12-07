@@ -24,7 +24,7 @@ OPB = {'schema_version': OPB_SCHEMA_V3, 'enabled': True, 'reward_window_observat
        'arms': [{'id': 'base'}, {'id': 'risk_tilt', 'risk_aversion': 8.}]}
 LIVE = {'policy_schema': POLICY_SCHEMA, 'scope': 'paper',
         'artifact': {'model_checksum': 'a' * 64, 'l3_identity': {'source': 'fixed'}},
-        'constraints': {'risk_aversion': 2., 'return_history_lookback_sessions': 252,
+        'constraints': {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., 'return_history_lookback_sessions': 252,
                         'cost_objective': 'entry_round_trip_v1'},
         'opb': OPB}
 WEIGHTS = {'base': {'A': .2}, 'risk_tilt': {'A': .05, 'B': .05}}

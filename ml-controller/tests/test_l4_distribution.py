@@ -100,8 +100,12 @@ def test_locked_positions_cash_and_discrete_limits():
     assert sum(w>1e-7 for w in result['weights'].values())<=2
     assert sum(result['weights'].values())+result['expected_trading_cost']<=.5+1e-8
     assert result['proof']['within_tolerance']
-    with pytest.raises(ValueError,match='requires_risk_exit'):
-        portfolio([.1,.1],current=[.6,0],locked_symbols=['0'],exposure_cap=.5)
+    # Locked floor (Wei 11/30): locked weight above E keeps the plan alive with zero buying headroom; the
+    # constraints still report E, and an unlocked holding is reduced because the floor gives it no room.
+    floored=portfolio([.1,.1,.1],current=[.6,0,.1],locked_symbols=['0'],exposure_cap=.5)
+    assert floored['weights']['0']==pytest.approx(.6)
+    assert floored['weights']['1']==pytest.approx(0,abs=1e-7) and floored['weights']['2']==pytest.approx(0,abs=1e-7)
+    assert floored['constraints']['exposure_cap']==.5 and floored['proof']['within_tolerance']
 
 
 def test_execution_veto_does_not_force_whole_pool_empty():

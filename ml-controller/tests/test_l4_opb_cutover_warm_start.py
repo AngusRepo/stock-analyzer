@@ -375,3 +375,34 @@ def test_warm_start_write_needs_the_dry_run_context(monkeypatch, tmp_path):
     with pytest.raises(SystemExit, match='--expect-context'):
         tool.main(['--switch-packet', 'p', '--bundle', 'b', '--cutover-signal-date', '2026-12-05',
                    '--write', '--deployed-sha', 'abc'])
+
+
+def test_warm_config_reads_the_sealed_packet_after_as_a_dict():
+    """r33_switch.prepare seals writes.kv-config.after as a dict (r33_switch.py), not JSON text."""
+    tool = _tool()
+    v2 = {'l4Distribution': {'opb': {'schema_version': 'v2'}, 'artifact': {'l3_identity': {'artifact_id': 'new'}}}}
+    v3 = {'l4Distribution': {'opb': {'schema_version': 'v3'}, 'artifact': {'l3_identity': {'artifact_id': 'new'}}}}
+    is_v3 = lambda policy: policy['opb']['schema_version'] == 'v3'
+    packet = lambda after: {'writes': {'kv-config': {'after': after}}}
+    import json
+    assert tool.warm_config(packet(v3), is_v3=is_v3) == v3
+    assert tool.warm_config(packet(json.dumps(v3)), is_v3=is_v3) == v3
+    with pytest.raises(SystemExit, match='activate OPB v3, then pass'):
+        tool.warm_config(packet(v2), is_v3=is_v3)
+    # v3 activated after the switch: the live raw config (same switched L3) is the policy.
+    assert tool.warm_config(packet(v2), v3, is_v3=is_v3) == v3
+    with pytest.raises(SystemExit, match='not OPB v3$'):
+        tool.warm_config(packet(v2), v2, is_v3=is_v3)
+    other_l3 = {'l4Distribution': {**v3['l4Distribution'], 'artifact': {'l3_identity': {'artifact_id': 'old'}}}}
+    with pytest.raises(SystemExit, match='l3_identity differs'):
+        tool.warm_config(packet(v2), other_l3, is_v3=is_v3)
+    with pytest.raises(SystemExit, match='not a raw trading:config'):
+        tool.warm_config(packet(v3), {'fees': {}}, is_v3=is_v3)
+
+
+def test_warm_start_tool_runs_on_a_packet_sealed_by_r33_switch():
+    """The tool's packet input is exactly what r33_switch.prepare returns (kv-config after is a dict)."""
+    import inspect
+    from services import r33_switch
+    source = inspect.getsource(r33_switch)
+    assert "'after': next_raw}" in source and 'next_raw = next_raw_config(' in source

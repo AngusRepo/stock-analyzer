@@ -69,6 +69,9 @@ def health() -> dict[str, Any]:
         "live_submit_enabled": str(os.environ.get("FINLAB_LIVE_SUBMIT_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
         "execution_shadow_enabled": str(os.environ.get("LIVE_EXECUTION_SHADOW_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
         "shadow_broker_read_enabled": str(os.environ.get("LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED") or "").lower() in {"1", "true", "yes", "enabled"},
+        # Baked in at build time (Dockerfile.execution-gateway); '' for an image built without a commit.
+        # deploy-controller.yml (tools/deploy_gateway.py) reads it back after every gateway deploy.
+        "provenance": {"sourceSha": os.environ.get("STOCKVISION_SOURCE_SHA", "")},
         "gateway": state,
     }
 

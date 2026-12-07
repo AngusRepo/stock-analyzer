@@ -120,8 +120,11 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         # Existing correlated positions may remain, but cannot authorize further buying.
         if current[i]>WEIGHT_SUPPORT and current[j]>WEIGHT_SUPPORT:
             upper[i]=min(upper[i],current[i]);upper[j]=min(upper[j],current[j])
-    if (lower > upper).any() or lower.sum() > exposure_cap + tolerance:
+    if (lower > upper).any():
         raise ValueError('l4_portfolio_locked_exposure_requires_risk_exit')
+    # Locked floor (Wei 11/30): locked holdings above the risk exposure E keep the plan alive with no buying
+    # headroom; the de-risk owner reduces them to E. constraints keep reporting E itself.
+    effective_exposure = max(exposure_cap, float(lower.sum()))
     membership_upper = np.maximum(upper, 0)
     matrices = [hstack([identity, -csc_matrix(np.diag(membership_upper)), zero, zero, column]),
                 hstack([-identity, csc_matrix(np.diag(minima)), zero, zero, column]),
@@ -132,7 +135,7 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
                                  sell_costs, 0][None, :])]
     matrix = vstack(matrices, format='csc')
     lhs = np.r_[np.full(2*n, -np.inf), current, -np.inf, -np.inf, -np.inf]
-    rhs = np.r_[np.zeros(2*n), current, exposure_cap, count_cap, capital_available]
+    rhs = np.r_[np.zeros(2*n), current, effective_exposure, count_cap, capital_available]
     groups = {}
     group_rows = []
     membership_rows=[];membership_limits=[];membership_evidence={}
@@ -292,7 +295,7 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
                  and (candidate >= lower-tolerance).all() and active.sum() <= count_cap
                  and (candidate[active] >= minima[active]-tolerance).all()
                  and all(vector @ candidate <= cap+tolerance for vector,cap in group_rows)
-                 and candidate.sum() <= exposure_cap+tolerance
+                 and candidate.sum() <= effective_exposure+tolerance
                  and candidate.sum()+buy_costs@positive+sell_costs@negative <= capital_available+tolerance
                  and (not membership_rows or (selection@active<=np.asarray(membership_limits)).all()))
         if not valid:

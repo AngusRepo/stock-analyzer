@@ -1,4 +1,4 @@
-import { predictionModelOrder, R33_CHALLENGER_ALPHA_MODELS } from './alphaModelRoster'
+import { predictionModelOrder, R33_CHALLENGER_ALPHA_MODELS, R33_FAMILY_ADDITION_ALPHA_MODELS } from './alphaModelRoster'
 export interface MlVoteSummary {
   bullish: number
   bearish: number
@@ -192,8 +192,8 @@ export const ALPHA_PREDICTION_MODEL_NAMES = [
   ...TIMESFM_SIDECAR_MODEL_NAMES,
 ] as const
 
-// A published R33 roster may also hold the servable market-conditioner challengers (N13).
-const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES, ...R33_CHALLENGER_ALPHA_MODELS]
+// A published R33 roster may also hold ALSTM and the servable market-conditioner challengers (N13).
+const TRACKED_MODEL_NAMES = [...DIRECT_ALPHA_VOTE_MODEL_NAMES, ...R33_FAMILY_ADDITION_ALPHA_MODELS, ...R33_CHALLENGER_ALPHA_MODELS]
 const TRACKED_MODEL_NAME_SET = new Set<string>(TRACKED_MODEL_NAMES)
 const DEFAULT_SPARSE_ALLOCATION_CONTROLLER = 'OnlinePortfolioBandit'
 
@@ -214,6 +214,7 @@ function normalizeModelName(raw: unknown): string {
     timexer: 'TimeXer',
     patchtst: 'PatchTST',
     itransformer: 'iTransformer',
+    alstm: 'ALSTM',
     timesfm: 'TimesFM',
   }
   return aliases[compact] ?? value

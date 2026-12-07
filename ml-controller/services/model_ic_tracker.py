@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from services.evidence_contracts import LABEL_SCHEMA_VERSION
@@ -45,7 +46,8 @@ def tracked_model_names() -> tuple[str, ...]:
         f"{name}::challenger"
         for name in (*ACTIVE_ARTIFACT_CHALLENGER_MODELS, *EXPERIMENTAL_SHADOW_MODELS)
     )
-    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_CHALLENGER_MODELS) + challengers
+    from services.alpha_model_roster import R33_FAMILY_ADDITIONS
+    return ALPHA_PREDICTION_MODELS + ("TimeXer", *R33_FAMILY_ADDITIONS, *R33_CHALLENGER_MODELS) + challengers
 
 
 def _as_float(value: Any) -> float | None:
@@ -248,6 +250,7 @@ def compute_weekly_ic_from_rows(
     expected_artifact_identities: dict[str, dict[str, str]] | None = None,
     row_identity_required: frozenset[str] | set[str] | None = None,
     serving_models: frozenset[str] | set[str] | None = None,
+    version_identities: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Gate track (serving version only) plus a diagnostics-only `ic_by_version` per model.
 
@@ -259,6 +262,11 @@ def compute_weekly_ic_from_rows(
     11/24 core4 cutover, DLinear replaced by TimeXer) or a challenger slot with no selected candidate has no
     serving version, so it is not a missing IC. Its rows still feed `ic_by_version`; the lineage root cause the
     gate track would have reported stays in `gate_root_cause`.
+
+    `version_identities` maps a tracked name to the registry rows (artifact_id, checksum) of each version its
+    rows carry. `ic_by_version` judges a non-serving version's rows by the gate's identity table with that
+    binding (non_serving_identity_rule); a version absent from it keeps the pre-registry rule. The gate track and
+    the serving version's group never read it.
 
     `ic_by_version` reuses the same deduplicated rows in memory (no extra read) and
     the same label/target/identity/min_dates rules. No gate, promotion or registry
@@ -296,6 +304,8 @@ def compute_weekly_ic_from_rows(
             serving_version=(expected_artifact_versions or {}).get(name),
             serving_identity=(expected_artifact_identities or {}).get(name),
             serving_identity_required=name in (row_identity_required or ()),
+            # {} when bindings were requested but none read for this model; None when the caller asked for none.
+            version_identities=None if version_identities is None else version_identities.get(name, {}),
         )
     if serving_models is not None:
         for name, info in out.items():
@@ -330,10 +340,59 @@ def _with_parsed_forecast(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "forecast_data": compact}
 
 
-# An identity no row can match: outside the serving version there is no expected
-# identity, so rows that must prove one (challengers, attesting champions) cannot.
+# An identity no row can match: a non-serving version the registry does not tie to an
+# artifact has no expected identity, so rows that must prove one cannot.
 _UNVERIFIABLE_IDENTITY = {"artifact_id": "", "checksum": ""}
 _IC_BY_VERSION_FIELDS = ("status", "root_cause", "ic", "icir", "n_samples", "n_dates", "daily_ic")
+
+
+def non_serving_identity_rule(
+    registry_rows: Sequence[Mapping[str, Any]] | None, *, requested: bool = True,
+) -> tuple[dict[str, str] | tuple[dict[str, str], ...], bool, str]:
+    """(expected identity, row identity required, binding) for a non-serving version (Wei 12/03 option C): the
+    gate's table for the serving version (routers/model_pool compute_weekly_ic) with the registry in place of the
+    pool entry, except that a version the registry cannot tie to any artifact keeps the pre-registry rule.
+
+    - one complete id + checksum (`registry_unique`): the version names that artifact; an unattested champion
+      row counts, an attested row must match it (gate: bound).
+    - several distinct entries (`registry_multiple`): the version does not name one artifact, so every row must
+      attest one of the complete ones (gate: row_identity). An incomplete entry next to another still makes the
+      version ambiguous.
+    - no row (`registry_missing`) or a single incomplete entry (`registry_incomplete`), and None (`registry_not_read`
+      when the read failed, ran late or was truncated; `not_requested` when the caller passed no bindings): the
+      pre-registry rule, an unattested champion row counts and an attested one cannot be verified.
+    Challengers prove identity in every case (_row_must_match_identity), so their unattested rows never count.
+    """
+    if registry_rows is None:
+        return _UNVERIFIABLE_IDENTITY, False, "registry_not_read" if requested else "not_requested"
+    distinct = {
+        (str(row.get("artifact_id") or "").strip(), str(row.get("checksum") or "").strip().lower())
+        for row in registry_rows
+    }
+    if not distinct:
+        return _UNVERIFIABLE_IDENTITY, False, "registry_missing"
+    identities = tuple({"artifact_id": artifact_id, "checksum": checksum}
+                       for artifact_id, checksum in sorted(distinct) if artifact_id and checksum)
+    if len(distinct) > 1:
+        return identities or _UNVERIFIABLE_IDENTITY, True, "registry_multiple"
+    if not identities:
+        return _UNVERIFIABLE_IDENTITY, False, "registry_incomplete"
+    return identities[0], False, "registry_unique"
+
+
+def _attests_expected_identity(
+    artifact_identity: dict[str, str | None], expected: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> bool:
+    """The row's id + checksum equal the expected one (the gate's single identity) or one of several accepted
+    identities (a non-serving version the registry binds to several artifacts)."""
+    for candidate in (expected if isinstance(expected, (list, tuple)) else (expected,)):
+        expected_artifact_id = str(candidate.get("artifact_id") or "").strip()
+        expected_checksum = str(candidate.get("checksum") or "").strip().lower()
+        if (expected_artifact_id and expected_checksum
+                and artifact_identity["artifact_id"] == expected_artifact_id
+                and artifact_identity["checksum"] == expected_checksum):
+            return True
+    return False
 
 
 def _ic_by_version(
@@ -346,6 +405,7 @@ def _ic_by_version(
     serving_version: str | None,
     serving_identity: dict[str, str] | None,
     serving_identity_required: bool = False,
+    version_identities: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     serving = str(serving_version or "").strip()
     out: dict[str, dict[str, Any]] = {}
@@ -364,7 +424,14 @@ def _ic_by_version(
             if isinstance(out[version]["daily_ic"], dict):
                 out[version]["daily_ic"] = dict(out[version]["daily_ic"])
             continue
-        identity = (serving_identity if is_serving else _UNVERIFIABLE_IDENTITY)
+        if is_serving:
+            identity, required, binding = serving_identity, serving_identity_required, None
+        else:
+            # A previous (or not-selected) version follows the gate's identity table with the registry's binding
+            # of that version in place of the pool entry. Challengers keep exact match whatever the binding.
+            identity, required, binding = non_serving_identity_rule(
+                None if version_identities is None else version_identities.get(version),
+                requested=version_identities is not None)
         info = _compute_ic(
             (version_rows, {}),
             min_samples=min_samples,
@@ -372,7 +439,7 @@ def _ic_by_version(
             all_tracked=(name,),
             expected_artifact_versions={name: version},
             expected_artifact_identities={name: identity} if identity is not None else {},
-            row_identity_required=frozenset({name}) if is_serving and serving_identity_required else None,
+            row_identity_required=frozenset({name}) if required else None,
         )[name]
         contract = info.get("evaluation_contract") or {}
         out[version] = {
@@ -381,6 +448,8 @@ def _ic_by_version(
             "last_date": contract.get("observed_end_date"),
             "serving_version": is_serving,
         }
+        if binding is not None:
+            out[version]["identity_binding"] = binding
     return out
 
 
@@ -456,14 +525,7 @@ def _compute_ic(
             # challenger writer does); version + target semantic stay the gate.
             diag["artifact_identity_unattested_rows"] += 1
         elif expected_identity is not None:
-            expected_artifact_id = str(expected_identity.get("artifact_id") or "").strip()
-            expected_checksum = str(expected_identity.get("checksum") or "").strip().lower()
-            if (
-                not expected_artifact_id
-                or not expected_checksum
-                or artifact_identity["artifact_id"] != expected_artifact_id
-                or artifact_identity["checksum"] != expected_checksum
-            ):
+            if not _attests_expected_identity(artifact_identity, expected_identity):
                 diag["artifact_identity_mismatch_rows"] += 1
                 continue
         if "verified_at" in row and not row.get("verified_at"):

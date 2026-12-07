@@ -99,7 +99,7 @@ def _history(monkeypatch, run_date, risk_dates, etf_dates):
 
     monkeypatch.setattr(payload_builder.CORE_D1_CLIENT, "query", core_query)
     monkeypatch.setattr(payload_builder.MARKET_D1_CLIENT, "query", market_query)
-    etf = [{"date": d, "close": 100.0 + i, "symbol": "0050"} for i, d in enumerate(etf_dates)]
+    etf = [{"date": d, "close": 100.0 + i, "adj_close": 100.0 + i, "symbol": "0050"} for i, d in enumerate(etf_dates)]
     monkeypatch.setattr(payload_builder, "_load_market_symbol_price_rows",
                         lambda symbols, run_date, limit: list(reversed(etf)) if symbols == ["0050"] else [])
     monkeypatch.setattr(payload_builder, "_stored_risk_v1_level_cuts", lambda: (20.0, 40.0, 60.0, 80.0))

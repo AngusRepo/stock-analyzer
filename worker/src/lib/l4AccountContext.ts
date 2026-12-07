@@ -2,10 +2,10 @@ import { getPrevTradingDay } from './paperMarketData'
 import { twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
-import { getTradingConfig } from './tradingConfig'
+import { decisionFees, getTradingConfig } from './tradingConfig'
 import { getRiskConfig } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
-import { resolveCircuitAdjustedSingleNameCap } from './riskPositionSizing'
+import { riskNameCap } from './riskPositionSizing'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 import { fetchFinLabL5MarketDataSnapshot } from './finlabL5MarketData'
 import type { Bindings } from '../types'
@@ -23,13 +23,17 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
   const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV)
-  const riskLimits={exposure_cap:cb.halt ? 0 : cb.targetExposurePct,name_cap:resolveCircuitAdjustedSingleNameCap({
-    configuredSingleNameCap:risk.position.maxSingleNamePct,
-    circuitBaselinePositionPct:cfg.circuit.maxPositionPct,circuitEffectivePositionPct:cb.maxPositionPct}),
+  // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
+  // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
+  // buys only (the entry sizer applies it).
+  const nameCap=riskNameCap({configuredSingleNameCap:risk.position.maxSingleNamePct,
+    greenTargetExposure:risk.portfolio.greenTargetExposure,totalExposure:cb.targetExposurePct,halt:cb.halt})
+  const riskLimits={exposure_cap:cb.halt ? 0 : cb.targetExposurePct,name_cap:nameCap,
     max_positions:cfg.position.maxPositions,min_trade_value:cfg.position.minPositionValue,
     buys_halted:cb.halt || risk.system.killSwitch,max_per_sector:risk.position.maxPerSector,
-    correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow}
-  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value].every(v=>typeof v==='number' && Number.isFinite(v)))
+    correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow,
+    min_correlation_overlap:risk.position.minCorrelationOverlap}
+  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
     throw new Error('l4_account_risk_limits_incomplete')
   const db = paperDomainDatabase(env)
   const initialHead = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{plan_id:string|null}>()
@@ -93,7 +97,7 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
     holdings: positions.map(row => ({ symbol: row.symbol, sector:sectors.get(row.symbol) ?? null, shares: row.shares,
       price: marks.get(row.symbol)!, market_value: row.shares * marks.get(row.symbol)! })),
     locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
-    risk_limits:riskLimits, fees:{buy_cost:cfg.fees.commission,sell_cost:cfg.fees.commission+cfg.fees.tax},
+    risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',
     settlement, corporate_receivables: corporate, in_flight_orders: Number(pending?.n ?? 0) + Number(exitPending?.n ?? 0) }

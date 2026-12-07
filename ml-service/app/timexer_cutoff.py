@@ -31,3 +31,10 @@ def admitted(signal_date, label_known_date, scope):
     if scope is None:
         return True
     return signal_date <= scope['signal_date_max'] and label_known_date <= scope['label_known_at_max']
+
+def admitted_mask(signal_dates, label_known_dates, scope):
+    """admitted() over numpy string arrays: True where admitted() would return True."""
+    import numpy as np
+    if scope is None:
+        return np.ones(len(signal_dates), dtype=bool)
+    return (signal_dates <= scope['signal_date_max']) & (label_known_dates <= scope['label_known_at_max'])

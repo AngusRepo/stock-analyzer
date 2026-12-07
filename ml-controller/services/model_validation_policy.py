@@ -20,11 +20,15 @@ MODEL_FAMILY_BY_NAME: dict[str, str] = {
     "TimeXer": "learned_sequence",
     "PatchTST": "learned_sequence",
     "iTransformer": "learned_sequence",
+    "ALSTM": "learned_sequence",
     "TimesFM": "l2_feature_sidecar",
 }
 # N13: a market-conditioner challenger is validated under its base family's policy.
 MODEL_FAMILY_BY_NAME.update({f"{family}_MKT{arm}": MODEL_FAMILY_BY_NAME[family]
                              for family in ("LightGBM", "ExtraTrees", "TabM") for arm in ("0", "9", "16")})
+# Wei 2026-12-06: ExtraTrees_MKT18 and the data variant LightGBM_NOETF (alpha_model_roster allow-list).
+MODEL_FAMILY_BY_NAME.update(ExtraTrees_MKT18=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+                            LightGBM_NOETF=MODEL_FAMILY_BY_NAME["LightGBM"])
 
 _RESEARCH_STAGE_NAMES = {"research", "research_benchmark", "benchmark", "model_upgrade"}
 _PROMOTION_STAGE_NAMES = {"promotion", "final_promotion", "champion_promotion"}

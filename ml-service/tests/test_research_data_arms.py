@@ -31,9 +31,14 @@ def _arrays(symbols, days):
 def test_registry_has_the_data_arms_and_their_transforms():
     arms = ra.validate_registry()
     data_arms = {alias: arm for alias, arm in arms.items() if arm.owner == "data"}
+    # NEW-53 (exclude_etf) is the servable data variant LightGBM_NOETF since 12/06 (app.variant_challengers);
+    # its transform stays registered here for it.
     assert {a: arm.data_transform for a, arm in data_arms.items()} == {
-        "LightGBM_NOETF": "exclude_etf", "LightGBM_SUSPLABEL": "suspension_label",
-        "LightGBM_ADJTECH": "adjusted_technicals"}
+        "LightGBM_SUSPLABEL": "suspension_label", "LightGBM_ADJTECH": "adjusted_technicals"}
+    assert "exclude_etf" in ra.DATA_TRANSFORMS and "LightGBM_NOETF" not in arms
+    with pytest.raises(ValueError, match="research_arm_alias_invalid:LightGBM_NOETF"):
+        ra.validate_registry({"LightGBM_NOETF": ra.ResearchArm("LightGBM_NOETF", "LightGBM", "x", "y",
+                                                               data_transform="exclude_etf", owner="data")})
     assert set(rda.TRANSFORMS) <= set(ra.DATA_TRANSFORMS)
     assert all(arm.modal_function == ra.CPU_FUNCTION and arm.paired_with == "LightGBM" for arm in data_arms.values())
     # Default ON for the monthly run; the payload switch turns every arm off.

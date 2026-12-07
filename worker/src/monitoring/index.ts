@@ -5,6 +5,7 @@
  * Every response carries generated_at and rows_read (sum of D1 meta.rows_read of the reads behind it). */
 import { authorize } from './auth'
 import { capacityReport } from './capacity'
+import { cicdReport, type CicdIo } from './cicd'
 import { chainAlertsReport, chainHistoryReport, chainStateReport, chainTimelineReport, isoStamp } from './chain'
 import { dataReadinessReport } from './dataReadiness'
 import { dataSourcesReport } from './dataSources'
@@ -39,7 +40,7 @@ type Route = {
   params: string[]
   /** Dashboard page (dashboard_design.md) and the indicative /monitoring/... name it replaces. */
   page: string
-  run: (env: MonitoringEnv, nowMs: number, query: Query) => Promise<Record<string, unknown>>
+  run: (env: MonitoringEnv, nowMs: number, query: Query, io: CicdIo) => Promise<Record<string, unknown>>
 }
 
 class BadRequest extends Error {}
@@ -102,7 +103,7 @@ const P4_SOURCES: Record<string, Route> = {
   '/v1/kv-drift': { ttl: KV_DRIFT_TTL_S, params: [], page: '⑥ KV config drift', run: (env, nowMs) => kvDriftReport(env, nowMs) },
 }
 const withStamps = (sources: Record<string, Route>): Record<string, Route> => Object.fromEntries(Object.entries(sources).map(([path, route]) =>
-  [path, { ...route, run: async (env, nowMs, query) => withIsoStampsDeep(await route.run(env, nowMs, query)) as Record<string, unknown> }]))
+  [path, { ...route, run: async (env, nowMs, query, io) => withIsoStampsDeep(await route.run(env, nowMs, query, io)) as Record<string, unknown> }]))
 export const P4_ROUTES: Record<string, Route> = withStamps(P4_SOURCES)
 
 /** v6 ④ and ① (11/26: 研究資料新鮮度 folded into the existing pages; modelOps.ts, monitoringV6Endpoints.test.ts).
@@ -117,6 +118,12 @@ const V6_SOURCES: Record<string, Route> = {
   '/v1/d1/overloaded': { ttl: SLOW_TTL_S, params: [], page: '① D1 overloaded 次數（24h，scheduler tickets）', run: (env, nowMs) => d1OverloadReport(env, nowMs) },
 }
 export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)
+
+/** OBS-CICD-1204: GitHub Actions and the units' public provenance, no D1 (cicd.ts, monitoringCicd.test.ts). */
+export const CICD_ROUTES: Record<string, Route> = {
+  '/v1/cicd/status': { ttl: TIMELINE_TTL_S, params: [], page: '② 頁底部署與 CI（線上版本 vs main、CD 結果、等核准、CI gate）',
+    run: (env, nowMs, _query, io) => cicdReport(env, nowMs, io) },
+}
 
 export const ROUTES: Record<string, Route> = {
   '/v1/trading-day': {
@@ -148,6 +155,7 @@ export const ROUTES: Record<string, Route> = {
   '/v1/evidence-clocks': { ttl: SLOW_TTL_S, params: [], page: '⑤ 模型、決策與 Paper (evidence clocks)', run: (env, nowMs) => evidenceClocksReport(env, nowMs) },
   ...P4_ROUTES,
   ...V6_ROUTES,
+  ...CICD_ROUTES,
 }
 
 export type MonitoringDeps = {
@@ -216,7 +224,7 @@ export function createMonitoringHandler(deps: MonitoringDeps) {
     let body: Record<string, unknown>
     try {
       const memo = deps.cache ? cacheMemo(deps.cache, url.origin) : undefined
-      body = await route.run({ ...readOnlyEnv(env, ledger), MEMO: memo }, nowMs, url.searchParams)
+      body = await route.run({ ...readOnlyEnv(env, ledger), MEMO: memo }, nowMs, url.searchParams, { fetch: deps.fetch })
     } catch (error) {
       if (error instanceof BadRequest) return json(400, { error: 'bad_request', detail: error.message })
       console.error(`[monitoring] ${url.pathname} failed:`, error)

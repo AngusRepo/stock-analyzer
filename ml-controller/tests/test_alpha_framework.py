@@ -483,7 +483,8 @@ def test_normalize_alpha_policy_preserves_sparse_allocator_defaults():
     assert policy["allocation"]["controller"] == "OnlinePortfolioBandit"
     assert policy["allocation"]["buy_signal_count"] == 5      # worker DEFAULT_TRADING_CONFIG
     assert policy["allocation"]["objective"] == "mean_variance_alpha_utility"
-    assert policy["allocation"]["risk_aversion"] > 0
+    # Policy v2 owns the objective knobs (NEW-H1f): no allocation default stands in for them.
+    assert not {"alpha_strength", "risk_aversion", "turnover_penalty", "l2_penalty"} & set(policy["allocation"])
     assert policy["scoring"]["market_heat_impact"] > 0
     assert policy["scoring"]["market_heat_expected_return_max"] > 0
 

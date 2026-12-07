@@ -193,7 +193,7 @@ def test_opb_v2_envelope_owns_the_position_count_for_equal7():
     from services.l4_allocation_contract import policy_v2_from_v1
     recs, value, history = fixture()
     runtime = value.pop("runtime")
-    value["constraints"]["risk_aversion"] = 2.
+    value["constraints"].update(risk_aversion=2., alpha_strength=1., turnover_penalty=0., l2_penalty=0.)
     value["opb"] = {"enabled": True, "exploration": .01, "approved_policy_identity": "d" * 64,
                     "arms": [{"id": "base", "constraints": {}}]}
     v2 = policy_v2_from_v1(value, lookback=252, cost_objective="entry_round_trip_v1")

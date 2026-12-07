@@ -7,7 +7,9 @@ Spawned by walk_forward_orchestrator after the formal OOF manifest is published.
    a formal full-fit for the workspace's GPUs; a formal run still unsettled at the deadline (or at the
    optional max_wait_s) trains nothing and every job is recorded skipped_formal_not_settled;
 2. trains every (arm, fold) in registry order (whole arms first) on the arm's own Modal function, at most
-   gpu_parallel / cpu_parallel / timexer_parallel at a time, each under the run's hard deadline (cancelled at the
+   gpu_parallel / cpu_parallel / timexer_parallel at a time (TimeXer arms stay in registry order; inside an arm its
+   folds start longest first, by the same cohort's formal TimeXer fold elapsed_s; registry order when the formal
+   manifest does not give all of them), each under the run's hard deadline (cancelled at the
    deadline). A market arm (app.research_market_arms) gets the conditioner built once from the cohort's sealed
    capture after the gate; an arm whose block cannot be built is recorded failed and never trained;
 3. writes one receipt per (arm, fold) and a pairwise report (arm vs its formal family's fold OOF), all
@@ -163,6 +165,35 @@ async def wait_for_formal(bucket, cohort_id: str, *, max_wait_s: float, deadline
 
 
 # ------------------------------------------------------------------------------------------------ jobs
+def timexer_launch_order(jobs: list[dict], manifest: dict | None) -> tuple[list[int], dict]:
+    """Start order (indices into jobs): every non-TimeXer job in registry order, then the TimeXer jobs arm by arm in
+    registry order (whole arms first, so a deadline still leaves the earlier arms complete), each arm's folds longest
+    first (LPT) by the formal manifest's TimeXer elapsed_s for the same fold (a tie keeps registry order). A fold
+    length is set by early stopping, so the same cohort's formal fold is the only estimate; without one for every
+    TimeXer fold the TimeXer jobs keep registry order. Only the start order changes: payloads, receipts and the
+    report order are the jobs' own."""
+    timexer = [i for i, job in enumerate(jobs) if job["function"] == research_arms.TIMEXER_FUNCTION]
+    rest = [i for i, job in enumerate(jobs) if job["function"] != research_arms.TIMEXER_FUNCTION]
+    if not timexer:
+        return rest, {"source": "no_timexer_jobs"}
+    elapsed: dict[str, float] = {}
+    for window in (manifest or {}).get("windows") or []:
+        value = ((window or {}).get("TimeXer_result") or {}).get("elapsed_s") if isinstance(window, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+            elapsed[f"w{window.get('window_id')}"] = float(value)
+    missing = sorted({jobs[i]["fold_id"] for i in timexer if jobs[i]["fold_id"] not in elapsed})
+    if missing:
+        return rest + timexer, {"source": "registry_order", "reason": "formal_timexer_elapsed_missing",
+                                "missing_folds": missing}
+    arm_rank: dict[str, int] = {}
+    for i in timexer:
+        arm_rank.setdefault(jobs[i]["alias"], len(arm_rank))
+    ordered = sorted(timexer, key=lambda i: (arm_rank[jobs[i]["alias"]], -elapsed[jobs[i]["fold_id"]], i))
+    return rest + ordered, {"source": "formal_manifest_timexer_elapsed_s",
+                            "fold_elapsed_s": {fold: elapsed[fold] for fold in sorted({jobs[i]["fold_id"] for i in timexer})},
+                            "order": [f"{jobs[i]['alias']}/{jobs[i]['fold_id']}" for i in ordered]}
+
+
 def plan(request: dict) -> list[dict]:
     """(arm, fold) jobs in registry order, whole arms first."""
     arms = research_arms.validate_registry()
@@ -326,7 +357,14 @@ async def run(request: dict, *, bucket, launch, clock: Callable[[], float] = tim
         async with limits[job["function"]]:
             return await _run_job(job, launch=launch, cohort_id=cohort_id, bucket=bucket, deadline=deadline, clock=clock,
                                   blocked=blocked, refused=refused)
-    outcomes = await asyncio.gather(*[one(job) for job in jobs], return_exceptions=True)
+    try:  # ordering only; an unreadable manifest keeps registry order
+        formal_manifest = _get(bucket, str(request["manifest_path"])) if request.get("manifest_path") else None
+    except Exception as exc:  # noqa: BLE001
+        formal_manifest, run_record["timexer_order_error"] = None, f"{type(exc).__name__}:{str(exc)[:200]}"
+    launch_order, run_record["timexer_order"] = timexer_launch_order(jobs, formal_manifest)
+    # Tasks start (and queue on their function's semaphore) in launch order; outcomes stay in jobs order.
+    started = {i: asyncio.ensure_future(one(jobs[i])) for i in launch_order}
+    outcomes = await asyncio.gather(*[started[i] for i in range(len(jobs))], return_exceptions=True)
     receipts = [o if isinstance(o, dict) else _receipt(job, cohort_id=cohort_id, status="failed", started=t0, clock=clock,
                                                         error=f"runner:{type(o).__name__}:{str(o)[:300]}")
                 for job, o in zip(jobs, outcomes)]

@@ -1098,13 +1098,14 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     from copy import deepcopy
     merge_outputs = deepcopy({key: modal_prediction_bundle.get(key) for key in (
         "predict_batch_v2_results", "gnn_graphsage_raw", "dlinear_raw",
-        "timexer_raw", "patchtst_raw", "itransformer_raw", "active8_sequence_shadow_raw")})
+        "timexer_raw", "patchtst_raw", "itransformer_raw", "alstm_raw", "active8_sequence_shadow_raw")})
     results = merge_outputs.get("predict_batch_v2_results") or []
     gnn_raw = merge_outputs.get("gnn_graphsage_raw") or {"results": []}
     dlinear_raw = merge_outputs.get("dlinear_raw") or {"results": []}
     timexer_raw = merge_outputs.get("timexer_raw") or {"results": []}
     patchtst_raw = merge_outputs.get("patchtst_raw") or {"results": []}
     itransformer_raw = merge_outputs.get("itransformer_raw") or {"results": []}
+    alstm_raw = merge_outputs.get("alstm_raw") or {"results": []}
     active8_sequence_shadow_raw = (
         merge_outputs.get("active8_sequence_shadow_raw")
         if isinstance(merge_outputs.get("active8_sequence_shadow_raw"), dict)
@@ -1118,6 +1119,7 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         ("timexer_universal_predict", timexer_raw),
         ("patchtst_universal_predict", patchtst_raw),
         ("itransformer_universal_predict", itransformer_raw),
+        ("alstm_universal_predict", alstm_raw),
     ):
         stage_timings.setdefault(stage_name, {
             "wall_sec": 0.0,
@@ -1318,6 +1320,12 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         "iTransformer",
         sequence_series_by_model.get("iTransformer") or [],
     )
+    # ALSTM (Alpha360 windows of every payload, like GNN's full universe): rank_score = raw / sqrt(12) + 0.5.
+    alstm_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(alstm_raw, "ALSTM", payloads).values()
+        if row.get("rank_score") is not None
+    }
     # Guard against feature batch total failure
     if isinstance(results, BaseException):
         logger.error(f"[Pipeline V2] Feature batch_predict failed: {results}")
@@ -1332,6 +1340,13 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
             row["patchtst"] = patchtst_map[sym]
         if sym in itransformer_map:
             row["itransformer"] = itransformer_map[sym]
+        if sym in alstm_map:
+            row["alstm"] = alstm_map[sym]
+            rank_scores = row.get("rank_scores")
+            if not isinstance(rank_scores, dict):
+                rank_scores = {}
+                row["rank_scores"] = rank_scores
+            rank_scores["ALSTM"] = float(alstm_map[sym]["rank_score"])
         if sym in gnn_map:
             row["gnn"] = gnn_map[sym]
             rank_scores = row.get("rank_scores")
@@ -1357,7 +1372,7 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     # the name keeps a skeleton row so its GNN and sequence scores still count.
     # The served object's roster, not this checkout's training constant.
     r33_feature_models = tuple(m for m in ((r33_served_ensemble or {}).get("model_order") or ()) if r33_day_outage_to_coverage
-                               and m != "GNN" and m not in SUPPORTED_SEQUENCE_MODELS)
+                               and m not in ("GNN", "ALSTM") and m not in SUPPORTED_SEQUENCE_MODELS)
     feature_schemas = {str(r.get("feature_version") or "").split(":", 1)[0] for r in feature_by_symbol.values()} - {""}
     r33_feature_schema = next(iter(feature_schemas)) if len(feature_schemas) == 1 else None
     for payload in payloads:
@@ -5186,13 +5201,16 @@ def _validate_pipeline_modal_feature_bundle_before_writes(
         "DLinear": "dlinear_raw",
         "PatchTST": "patchtst_raw",
         "iTransformer": "itransformer_raw",
+        "ALSTM": "alstm_raw",
     }
+    # Full-universe runtime families: every payload symbol, no sequence-membership contract.
+    universe_runtime_models = ("GNN", "ALSTM")
     required_runtime_models = [
         model_name
         for model_name in runtime_model_bundle_keys
         if _status(model_name) in MODEL_POOL_SERVING_STATUSES
         and (
-            model_name == "GNN"
+            model_name in universe_runtime_models
             or bool(
                 (sequence_inputs_by_model.get(model_name) or {}).get("symbols")
                 if isinstance(sequence_inputs_by_model.get(model_name), dict)
@@ -5209,7 +5227,7 @@ def _validate_pipeline_modal_feature_bundle_before_writes(
         invalid_indexes: list[int] = []
         errors: dict[str, str] = {}
         model_expected_symbols = expected_symbols
-        if model_name != "GNN":
+        if model_name not in universe_runtime_models:
             model_contract = sequence_inputs_by_model.get(model_name)
             model_expected_symbols = (
                 list(model_contract.get("symbols") or [])

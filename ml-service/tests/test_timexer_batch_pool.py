@@ -7,7 +7,7 @@ from app.batch_prediction import _model_pool_status
 def pool(order):
     p={'models':{n:{'status':'active'} for n in order},
        'l2_feature_sidecars':{'TimesFM':{'status':'challenger'}}}
-    if len(order)!=8:
+    if tuple(order) not in (LEGACY_MODELS,TIMEXER_MODELS):
         p['model_order']=list(order)  # an R33 pool carries its published roster (serving_resolver)
     return p
 

@@ -156,6 +156,10 @@ def test_legacy_market_uses_verified_current_schema_and_exact_original_values():
 
 @pytest.mark.parametrize('ddl,error',[
  ('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT,close REAL,new_column TEXT DEFAULT "invented")','columns_mismatch'),
+('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT,close REAL,new_column TEXT NOT NULL)','columns_mismatch'),
+('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT,close REAL,new_column TEXT,PRIMARY KEY(id,new_column))','columns_mismatch'),
+('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT,close REAL,new_column TEXT GENERATED ALWAYS AS (date) VIRTUAL)','columns_mismatch'),
+('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT)','columns_mismatch'),
  ('CREATE TABLE stock_prices(id INTEGER,stock_id INTEGER,date TEXT,close TEXT)','readback_mismatch'),
  ('CREATE TABLE wrong(id INTEGER)','schema_invalid'),
  (None,'schema_missing'),
@@ -165,6 +169,18 @@ def test_legacy_schema_cannot_invent_columns_or_change_values(ddl,error):
  def hot(sql,params):
   return [{'sql':ddl}] if "SELECT sql FROM sqlite_master" in sql and ddl else []
  with pytest.raises(ValueError,match=error):read(raw,m,hot)
+
+
+def test_legacy_archive_reads_a_column_added_later_as_null():
+ # market 0016 added canonical_fundamental_features.lineage_id after the 08/23 cold archive (12/04 snapshot failure)
+ raw,m=legacy_archive()
+ def hot(sql,params):
+  if "SELECT sql FROM sqlite_master" in sql:
+   return [{'sql':'CREATE TABLE stock_prices(id INTEGER PRIMARY KEY,stock_id INTEGER,date TEXT,close REAL,lineage_id TEXT)'}]
+  return []
+ assert read(raw,m,hot)==[dict(stock_id=1,date='2025-01-01',close=101.),dict(stock_id=2,date='2025-01-01',close=102.)]
+ assert read(raw,m,hot,sql='SELECT stock_id,lineage_id FROM stock_prices WHERE date BETWEEN ? AND ?')==[
+  dict(stock_id=1,lineage_id=None),dict(stock_id=2,lineage_id=None)]
 
 
 def test_legacy_hot_precedence_and_unrelated_dates_need_no_restore_ddl():

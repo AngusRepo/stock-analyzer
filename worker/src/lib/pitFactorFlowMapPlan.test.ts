@@ -65,27 +65,48 @@ test('taxonomy membership reads each (snapshot_date, tag_type) slice once with t
   const db = openDomain('market')
   try {
     const sql = PIT_FACTOR_TAXONOMY_MEMBERSHIP_SQL(2)
-    const details = plan(db, sql, '2026-11-24', '2026-11-25', 'industry', 'industry', '["2330","2317"]', null, null)
+    const details = plan(db, sql, '2026-11-24', '2026-11-25', 'industry', 'industry', 'industry', '["2330","2317"]', null, null)
     const text = details.join(' | ')
     assert.ok(details.some((d) => /^SEARCH membership USING INDEX idx_sector_taxonomy_snapshot_v1_date_type \(snapshot_date=\? AND tag_type=\?\)/.test(d)), text)
     assert.ok(details.some((d) => /^SEARCH snapshot_runs USING /.test(d)), text)
-    assert.ok(!details.some((d) => /^SCAN (membership|snapshot_runs|sector_taxonomy)/.test(d)), text)
+    assert.ok(details.some((d) => /^SEARCH storage_runs USING /.test(d)), text)
+    assert.ok(details.some((d) => /^SEARCH probe EXISTS USING /.test(d)), text)
+    assert.ok(!details.some((d) => /^SCAN (membership|snapshot_runs|storage_runs|probe|sector_taxonomy)/.test(d)), text)
 
     db.exec(`
       INSERT INTO sector_taxonomy_snapshot_runs_v1(snapshot_date, tag_type, snapshot_id, membership_checksum, expected_row_count, status) VALUES
-        ('2026-11-20', 'industry', 'snap-20', 'c', 3, 'ready'),
-        ('2026-11-25', 'industry', 'snap-25', 'c', 3, 'ready'),
-        ('2026-11-26', 'industry', 'snap-26', 'c', 3, 'writing');
+        ('2026-11-20', 'industry', 'snap-20', 'c20', 3, 'ready'),
+        ('2026-11-25', 'industry', 'snap-25', 'c25', 1, 'ready'),
+        ('2026-11-26', 'industry', 'snap-26', 'c26', 3, 'writing');
       INSERT INTO sector_taxonomy_membership_snapshots_v1(snapshot_date, snapshot_id, tag_type, tag, symbol, source, source_as_of_date, membership_checksum) VALUES
-        ('2026-11-20', 'snap-20', 'industry', 'semi', '2330', 'finlab.security_industry_themes', '2026-11-20', 'c'),
-        ('2026-11-20', 'snap-20', 'industry', 'ems', '2317', 'finlab.security_industry_themes', '2026-11-20', 'c'),
-        ('2026-11-20', 'snap-20', 'industry', 'ic', '2454', 'finlab.security_industry_themes', '2026-11-20', 'c'),
-        ('2026-11-25', 'snap-25', 'industry', 'foundry', '2330', 'finlab.security_industry_themes', '2026-11-25', 'c');
+        ('2026-11-20', 'snap-20', 'industry', 'semi', '2330', 'finlab.security_industry_themes', '2026-11-20', 'c20'),
+        ('2026-11-20', 'snap-20', 'industry', 'ems', '2317', 'finlab.security_industry_themes', '2026-11-20', 'c20'),
+        ('2026-11-20', 'snap-20', 'industry', 'ic', '2454', 'finlab.security_industry_themes', '2026-11-20', 'c20'),
+        ('2026-11-25', 'snap-25', 'industry', 'foundry', '2330', 'finlab.security_industry_themes', '2026-11-25', 'c25');
     `)
-    const rows = db.prepare(sql).all('2026-11-24', '2026-11-25', 'industry', 'industry', '["2330","2317"]', null, null)
+    const read = (...dates: string[]) => db.prepare(PIT_FACTOR_TAXONOMY_MEMBERSHIP_SQL(dates.length))
+      .all(...dates, 'industry', 'industry', 'industry', '["2330","2317"]', null, null)
       .map((row) => `${row.date}:${row.symbol}:${row.tag}`)
     // Latest ready snapshot on or before each signal date; symbols outside the set are excluded.
-    assert.deepEqual(rows, ['2026-11-24:2317:ems', '2026-11-24:2330:semi', '2026-11-25:2330:foundry'])
+    assert.deepEqual(read('2026-11-24', '2026-11-25'), ['2026-11-24:2317:ems', '2026-11-24:2330:semi', '2026-11-25:2330:foundry'])
+
+    // MK-2: unchanged memberships get a ready run receipt without rows. 11-21 and 11-24 reuse
+    // 11-20's rows by checksum; 11-27 returns to c20 after c25 and so resolves to 11-20 again,
+    // never to 11-25's rows; a receipt whose checksum has no stored rows yields nothing.
+    db.exec(`
+      INSERT INTO sector_taxonomy_snapshot_runs_v1(snapshot_date, tag_type, snapshot_id, membership_checksum, expected_row_count, persisted_row_count, status) VALUES
+        ('2026-11-21', 'industry', 'snap-21', 'c20', 3, 3, 'ready'),
+        ('2026-11-24', 'industry', 'snap-24', 'c20', 3, 3, 'ready'),
+        ('2026-11-27', 'industry', 'snap-27', 'c20', 3, 3, 'ready'),
+        ('2026-11-30', 'industry', 'snap-30', 'c-missing', 3, 3, 'ready');
+    `)
+    assert.deepEqual(read('2026-11-22', '2026-11-24', '2026-11-25', '2026-11-28'), [
+      '2026-11-22:2317:ems', '2026-11-22:2330:semi',
+      '2026-11-24:2317:ems', '2026-11-24:2330:semi',
+      '2026-11-25:2330:foundry',
+      '2026-11-28:2317:ems', '2026-11-28:2330:semi',
+    ])
+    assert.deepEqual(read('2026-11-30'), [])
   } finally {
     db.close()
   }

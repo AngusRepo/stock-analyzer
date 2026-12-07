@@ -10,7 +10,7 @@ function learning() {
     shadow:{bundle:ref,baseline:ref,evaluation_policy:ref,classification:ref},monthly:{classification:ref}}
 }
 test('merged settings preserve a complete explicit learning configuration',()=>{
-  const value=learning(),config=buildChampionTradingConfig({l4R2Learning:value})
+  const value=learning(),config=buildChampionTradingConfig({l4R2Learning:value,position:{maxPositions:5}})
   assert.deepEqual(config.l4R2Learning,value)
   assert.deepEqual(validateTradingConfig(withSwingExit(config)),[])
   assert.equal(buildChampionTradingConfig(null).l4R2Learning,undefined)

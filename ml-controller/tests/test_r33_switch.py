@@ -466,3 +466,138 @@ def test_activation_refuses_a_recalibration_from_another_bundle_even_with_a_cons
     with pytest.raises(RuntimeError, match='packet_recalibration_invalid'):
         r33_switch.validate_packet(forged, now=NOW)
 
+
+
+# --- CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS: the 12/7 cutover also retires two overlay knobs and adds the P5 window ---
+
+def _changes():
+    import json
+    from pathlib import Path
+    return json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text())
+
+
+RETIRED = ('trading:config.alphaFramework.riskOverlay.liquidityLowVolume',
+           'trading:config.alphaFramework.riskOverlay.extremeVolSkipConfidenceMin')
+
+
+def _live_shaped_inputs():
+    """Raw and merged both store the retired knobs (as prod KV does) and no lossGuard."""
+    inputs = _inputs()
+    overlay = {'liquidityLowVolume': 50000, 'extremeVolSkipConfidenceMin': 0.7, 'liquidityThinVolume': 250000}
+    circuit = {'maxPositionPct': .08, 'positionScales': {'lossStreak': .5}}
+    for config in (inputs['raw_config'], inputs['merged_config'], inputs['prior']['configuration']['trading_config'],
+                   inputs['old_admission']['configuration']['trading_config'],
+                   inputs['runtime_before']['configuration']['trading_config']):
+        config['alphaFramework'] = {'riskOverlay': deepcopy(overlay)}
+        config['circuit'] = deepcopy(circuit)
+    for prior in (inputs['prior'], inputs['runtime_before']):
+        prior.pop('approval_checksum')
+        prior['approval_checksum'] = digest(prior)
+    return inputs
+
+
+def test_the_1207_changes_ride_the_cutover_and_serving_accepts_them():
+    from services.r33_cutover import _ABSENT, _get, changed_paths, verify_serving
+    inputs = _live_shaped_inputs()
+    packet = r33_switch.prepare(**inputs, config_changes=_changes())
+    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    approval = packet['approval']
+    verify_serving(approval, packet['admission'], packet['ensemble'])
+    scope = approval['approved_r33_cutover']['economics_change_scope']
+    assert scope[-3:] == [*RETIRED, r33_switch.LOSS_GUARD_PATH]
+    granted = approval['configuration']['trading_config']
+    loss_guard = _changes()['set'][r33_switch.LOSS_GUARD_PATH]
+    write = packet['writes']['kv-config']
+    for config in (granted, write['after']):
+        assert all(_get(config, path) is _ABSENT for path in RETIRED)
+        assert config['circuit'] == {'maxPositionPct': .08, 'positionScales': {'lossStreak': .5}, 'lossGuard': loss_guard}
+        assert config['alphaFramework'] == {'riskOverlay': {'liquidityThinVolume': 250000}}
+    # Raw KV changes on exactly the granted paths; the strategy bundle pairs baseline and candidate.
+    assert changed_paths(write['before'], write['after']) == scope
+    bundle = packet['admission']['strategy_bundle']
+    assert changed_paths(bundle['baseline_trading_config'], bundle['candidate_trading_config']) == scope
+    assert packet['config_changes'] == _changes()
+
+
+def test_without_the_changes_file_a_cutover_leaves_those_paths_alone():
+    inputs = _live_shaped_inputs()
+    packet = r33_switch.prepare(**inputs)
+    assert packet['config_changes'] is None
+    assert not set(packet['approval']['approved_r33_cutover']['economics_change_scope']) & {
+        *RETIRED, r33_switch.LOSS_GUARD_PATH}
+    assert packet['writes']['kv-config']['after']['alphaFramework'] == inputs['raw_config']['alphaFramework']
+
+
+@pytest.mark.parametrize('fault', ['already_removed', 'already_set', 'outside_paths', 'duplicate', 'empty', 'schema',
+                                   'no_reference', 'null_value', 'bad_loss_guard', 'extra_loss_guard_field'])
+def test_the_changes_file_fails_closed(fault):
+    inputs, changes = _live_shaped_inputs(), _changes()
+    guard = changes['set'][r33_switch.LOSS_GUARD_PATH]
+    edits = {
+        'already_removed': lambda: inputs['merged_config']['alphaFramework']['riskOverlay'].pop('liquidityLowVolume'),
+        'already_set': lambda: inputs['merged_config']['circuit'].update(lossGuard=deepcopy(guard)),
+        'outside_paths': lambda: changes['remove'].append('trading:config.alphaFramework.riskOverlay.liquidityThinVolume'),
+        'duplicate': lambda: changes['remove'].append(RETIRED[0]),
+        'empty': lambda: (changes['remove'].clear(), changes['set'].clear()),
+        'schema': lambda: changes.update(schema_version='r33-cutover-config-changes-v0'),
+        'no_reference': lambda: changes.update(source_reference=' '),
+        'null_value': lambda: changes['set'].update({r33_switch.LOSS_GUARD_PATH: None}),
+        'bad_loss_guard': lambda: guard.update(releaseAfterSessions=21),
+        'extra_loss_guard_field': lambda: guard.update(enabled=True),
+    }
+    edits[fault]()
+    with pytest.raises(RuntimeError, match='r33_switch:(config_changes|loss_guard)'):
+        r33_switch.prepare(**inputs, config_changes=changes)
+
+
+def test_a_change_outside_the_scope_still_raises_at_the_raw_write():
+    inputs = _live_shaped_inputs()
+    packet = r33_switch.prepare(**inputs, config_changes=_changes())
+    packet['writes']['kv-config']['after']['alphaFramework']['riskOverlay']['liquidityThinVolume'] = 1
+    r33_switch.seal(packet)
+    with pytest.raises(RuntimeError, match='r33_cutover_invalid:change_outside_scope'):
+        r33_switch.validate_packet(packet, now=NOW)
+
+
+# Same bounds as worker/src/lib/r33CutoverConfigChanges.test.ts (Worker evaluateBoundedLosses).
+@pytest.mark.parametrize('edit,ok', [
+    ({}, True), ({'lookbackSessions': 60, 'releaseAfterSessions': 60}, True), ({'scale': 1}, True),
+    ({'maximumClosedTrades': 100}, True), ({'channel': 'net_pnl'}, True), ({'minimumLossValue': 2.5}, True),
+    ({'lookbackSessions': 0}, False), ({'lookbackSessions': 61}, False), ({'lookbackSessions': 20.5}, False),
+    ({'releaseAfterSessions': 0}, False), ({'releaseAfterSessions': 21}, False), ({'minimumClosedTrades': 2}, False),
+    ({'maximumClosedTrades': 2}, False), ({'maximumClosedTrades': 101}, False), ({'scale': 0}, False),
+    ({'scale': 1.01}, False), ({'minimumLossValue': -1}, False), ({'channel': 'losses'}, False),
+    ({'scale': True}, False), ({'minimumLossValue': float('nan')}, False)])
+def test_loss_guard_bounds_mirror_the_worker(edit, ok):
+    policy = {**_changes()['set'][r33_switch.LOSS_GUARD_PATH], **edit}
+    if ok:
+        assert r33_switch.validate_loss_guard(policy) is policy
+    else:
+        with pytest.raises(RuntimeError, match='r33_switch:loss_guard_invalid'):
+            r33_switch.validate_loss_guard(policy)
+
+
+@pytest.mark.parametrize('edit', [{'scale': 0}, {'releaseAfterSessions': 30}, {'channel': 'losses'}, {'extra': 1}])
+def test_validate_packet_refuses_a_granted_loss_guard_the_worker_would_reject(edit):
+    packet = r33_switch.prepare(**_live_shaped_inputs(), config_changes=_changes())
+    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    _reapprove(packet, lambda a: a['configuration']['trading_config']['circuit']['lossGuard'].update(edit))
+    r33_switch.seal(packet)
+    with pytest.raises(RuntimeError, match='r33_switch:loss_guard_invalid'):
+        r33_switch.validate_packet(packet, now=NOW)
+
+
+def test_config_changes_state_is_applied_only_when_every_operation_is_live():
+    merged, changes = _live_shaped_inputs()['merged_config'], _changes()
+    assert r33_switch.config_changes_state(merged, changes) == 'pending'
+    applied = r33_switch.apply_config_changes(merged, changes)
+    assert r33_switch.config_changes_state(applied, changes) == 'applied'
+    for path in (*RETIRED, r33_switch.LOSS_GUARD_PATH):    # any single operation live alone is partial
+        from services.r33_cutover import _ABSENT, _get, _set
+        half = deepcopy(merged)
+        _set(half, path, _get(applied, path) if path == r33_switch.LOSS_GUARD_PATH else _ABSENT)
+        assert r33_switch.config_changes_state(half, changes) == 'partial'
+    # A bad shape raises even when the config already matches it.
+    changes['set'][r33_switch.LOSS_GUARD_PATH]['scale'] = 0
+    with pytest.raises(RuntimeError, match='r33_switch:loss_guard_invalid'):
+        r33_switch.config_changes_state(applied, changes)

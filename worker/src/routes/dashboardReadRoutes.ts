@@ -210,6 +210,26 @@ dashboardReadRoutes.get('/api/dashboard/v4/pipeline/maturity', async (c) => {
   return c.json(cached.value)
 })
 
+dashboardReadRoutes.get('/api/dashboard/v4/pipeline/ev-calibration', async (c) => {
+  const authError = await requireValidToken(c)
+  if (authError) return authError
+  const date = twToday()
+  const { readPipelineEvCalibration } = await import('../lib/pipelineEvCalibration')
+  // 只在盤後變：5 日標籤約 TW 22:15 寫入、新 R33 計畫約 23:30。快取以台北日期為 key、2 小時，
+  // 最壞是新到期的一天晚 2 小時出現；每次重建 5 類唯讀查詢（約 25 份計畫 payload 展開）。
+  // Worker 在 workers.dev，Cache API 不是有效快取（見 workerReadCache.ts），沿用共用的記憶體＋KV 讀取快取。
+  const ttlSeconds = 7200
+  const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('pipeline:ev-calibration:v1', { date }),
+    () => readPipelineEvCalibration(c.env, date), {
+      ttlSeconds,
+      bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
+      waitUntil: requestWaitUntil(c),
+    })
+  for (const [name, value] of Object.entries(workerReadCacheHeaders(cached, ttlSeconds))) c.header(name, value)
+  c.header('Cache-Control', 'no-store, max-age=0')
+  return c.json(cached.value)
+})
+
 dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
   const authError = await requireValidToken(c)
   if (authError) return authError

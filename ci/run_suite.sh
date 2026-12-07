@@ -75,9 +75,10 @@ case "$suite" in
     npm ci --no-audit --no-fund || { fail "frontend: npm ci"; exit 0; }
     npx tsc --noEmit > "$RUNNER_TEMP/tsc.txt" 2>&1 || tsc_ids "frontend tsc" < "$RUNNER_TEMP/tsc.txt"
     npx vite build > "$RUNNER_TEMP/vite.txt" 2>&1 || { tail -40 "$RUNNER_TEMP/vite.txt"; fail "frontend: vite build"; }
-    # Contract/unit tests under src/lib (node:test via the frontend's own pinned tsx).
-    mapfile -t files < <(ls src/lib/*.test.ts | sort)
-    NODE_FAILURE_SUITE=frontend node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
+    # Contract/unit and component tests under src (node:test via the frontend's own pinned tsx).
+    # Component tests (*.test.tsx) import stylesheets that only Vite can load; ci/css_stub_loader.mjs stubs them.
+    mapfile -t files < <(find src -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | sort)
+    NODE_FAILURE_SUITE=frontend node --import tsx --import "$tools/css_stub_loader.mjs" --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail-frontend.txt" \

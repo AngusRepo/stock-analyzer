@@ -1,6 +1,6 @@
 """W4(a) market-conditioner challengers: an OOF-only ablation of market-level columns.
 
-{LightGBM, ExtraTrees, TabM} x arms declared in data/feature_registry/market_conditioner_contract_v1.json
+The allow-listed {LightGBM, ExtraTrees, TabM} x arm slots (LIFECYCLE_SLOTS, Wei 2026-12-06) of the arms declared in data/feature_registry/market_conditioner_contract_v1.json
 (mkt9 = FEATURES131 + the sealed-capture market columns, mkt0 = FEATURES131 without its two market
 columns, mkt16 = mkt9 + seven columns derived from the capture's breadth, close and foreign files, mkt18 = mkt16 + the two HY credit proxy columns). They ride app.oof_challengers: aliased fold OOF in GCS, no manifest model_set entry, no
 full-fit, no bundle. FEATURES131, the PIT contract, prep and the release roster are unchanged; the
@@ -28,9 +28,6 @@ BLOCK_FUNCTION = "build_market_conditioner_block"
 # Budget of a challenger run without a gate; the orchestrator always passes one (TAIL_CAP_S bounds it).
 CHALLENGER_BUDGET_S = 10800
 ARMS = ("mkt9", "mkt0", "mkt16", "mkt18")
-# Fold OOF evidence only (X-DEC-HY): not in alpha_model_roster, never full-fit or served; the controller skips
-# these slots in roster selection (r33_roster_selection.R33_OOF_ONLY_CHALLENGER_ARMS).
-OOF_ONLY_ARMS = ("mkt18",)
 FAMILIES = (("lgbm", "LightGBM", TREE_FUNCTION), ("et", "ExtraTrees", TREE_FUNCTION), ("tabm", "TabM", TABM_FUNCTION))
 
 
@@ -39,12 +36,22 @@ def oof_alias(model: str, arm: str) -> str:
     return f"{model}_{arm.upper()}"
 
 
-LIFECYCLE_SLOTS = {
-    f"{short}_{arm}": {"modal_function": function,
-                       "payload_config": {"market_conditioner_arm": arm, "challenger_model": model,
-                                          "oof_model_alias": oof_alias(model, arm)}}
-    for arm in ARMS for short, model, function in FAMILIES
-}
+def _lifecycle_slots() -> dict[str, dict]:
+    """Wei 2026-12-06: only the allow-listed slots (alpha_model_roster.R33_CHALLENGER_SLOTS) train, never
+    FAMILIES x ARMS; a retired slot (R33_RETIRED_CHALLENGER_SLOTS) is not scheduled. Arm-major order."""
+    from .alpha_model_roster import R33_CHALLENGER_SLOTS, R33_MARKET_CHALLENGER_MODELS
+    slots = {}
+    for arm in ARMS:
+        for short, model, function in FAMILIES:
+            slot, alias = f"{short}_{arm}", oof_alias(model, arm)
+            if R33_CHALLENGER_SLOTS.get(slot) == alias and alias in R33_MARKET_CHALLENGER_MODELS:
+                slots[slot] = {"modal_function": function,
+                               "payload_config": {"market_conditioner_arm": arm, "challenger_model": model,
+                                                  "oof_model_alias": alias}}
+    return slots
+
+
+LIFECYCLE_SLOTS = _lifecycle_slots()
 
 
 def _contract_paths() -> list[Path]:
@@ -337,12 +344,82 @@ def build_us_credit_block(bucket, prep_manifest: dict) -> dict:
 BLOCK_BUILDERS = {"history": build_history_block, "capture_extra": build_extra_block, "us_credit": build_us_credit_block}
 
 
+# 12/06: the history and capture_extra builders each read the capture's ~1,606 per-day breadth files and the
+# 80+80 monthly calendar files one GET at a time (3,469 sequential reads, 164 s locally); on Modal the 900 s
+# block function timed out and four challengers of the month got no OOF. The files are fetched once, in
+# parallel, and served to both builders. Performance only: every reader still checks each file's sha256
+# against the sealed manifest, and a file not in the prefetch (or a failed prefetch) is read as before.
+PREFETCH_WORKERS = 32
+
+
+class _CachedBlob:
+    def __init__(self, blob, name: str, cache: dict):
+        self._blob, self._name, self._cache = blob, name, cache
+
+    def download_as_bytes(self, *args, **kwargs) -> bytes:
+        if self._name not in self._cache:
+            self._cache[self._name] = self._blob.download_as_bytes(*args, **kwargs)
+        return self._cache[self._name]
+
+    def __getattr__(self, attr):
+        return getattr(self._blob, attr)
+
+
+class _CachedBucket:
+    """The bucket the builders see: blob reads come from (and fill) one shared in-memory cache."""
+
+    def __init__(self, bucket, cache: dict):
+        self._bucket, self._cache = bucket, cache
+
+    def blob(self, name, *args, **kwargs):
+        return _CachedBlob(self._bucket.blob(name, *args, **kwargs), name, self._cache)
+
+    def __getattr__(self, attr):
+        return getattr(self._bucket, attr)
+
+
+def _prefetch_paths(bucket, prep_manifest: dict) -> list[str]:
+    """The capture's per-day breadth and per-month calendar files, named by the capture's own receipts."""
+    price = prep_manifest.get("price_capture") or {}
+    root = str(price.get("capture_manifest_path") or "").rsplit("/", 1)[0]
+    if not root:
+        return []
+    paths = []
+    breadth = json.loads(bucket.blob(root + "/training_breadth.json").download_as_bytes())
+    paths += [f"{root}/official_breadth/{item['date']}.json" for item in breadth.get("sources", [])]
+    calendar = json.loads(bucket.blob(root + "/training_calendar.json").download_as_bytes())
+    paths += [f"{root}/official_calendar/{item['market']}-{item['month']}.json" for item in calendar.get("sources", [])]
+    return sorted(set(paths))
+
+
+def _prefetch(bucket, paths: list[str], cache: dict, workers: int = PREFETCH_WORKERS) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _get(path: str):
+        return path, bucket.blob(path).download_as_bytes()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for path, data in pool.map(_get, paths):
+            cache[path] = data
+
+
+def prefetched_reader(bucket, prep_manifest: dict):
+    """A bucket for the block builders with the capture's breadth and calendar files already fetched."""
+    cache: dict = {}
+    reader = _CachedBucket(bucket, cache)
+    try:
+        _prefetch(bucket, _prefetch_paths(reader, prep_manifest), cache)
+    except Exception as exc:  # noqa: BLE001 - performance only: the builders read what is missing themselves.
+        print(f"[MarketConditioner] block prefetch skipped: {type(exc).__name__}: {str(exc)[:200]}")
+    return reader
+
+
 def build_blocks(bucket, prep_manifest: dict) -> dict:
     """Each block fails on its own: an unbuildable block only leaves the arms that need it unsupported."""
+    reader = prefetched_reader(bucket, prep_manifest)
     blocks = {}
     for name, builder in BLOCK_BUILDERS.items():
         try:
-            blocks[name] = builder(bucket, prep_manifest)
+            blocks[name] = builder(reader, prep_manifest)
         except Exception as exc:  # noqa: BLE001 - reported as the dependent arms' unsupported reason.
             blocks[name] = {"error": f"{type(exc).__name__}:{str(exc)[:300]}"}
     return blocks
@@ -530,7 +607,8 @@ GPU_CHALLENGER_FUNCTIONS = {TABM_FUNCTION}
 # folds in ~26 min (11/24 measurement, real mkt16/mkt9/mkt0 blocks: 99 s cold, ~72 s warm, 1537 s), so they finish
 # before the tail unless the first L4 takes over ~17 min to arrive (11/9: ~12.5 min; 11/24: 4.6 min). What is
 # left runs in the tail, up to 7 at a time.
-# mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms.
+# mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms. Since Wei 12/06 the only GPU
+# challenger slot is tabm_mkt9 (LIFECYCLE_SLOTS); the order only ranks tickets.
 GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0", "mkt18")
 
 

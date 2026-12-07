@@ -1,12 +1,15 @@
 /** Published model identity (eight-model active8 orders or an R33 roster); a research artifact never replaces a slot. */
 export const LEGACY_ALPHA_MODELS = ['LightGBM', 'XGBoost', 'ExtraTrees', 'TabM', 'GNN', 'DLinear', 'PatchTST', 'iTransformer'] as const
 export const TIMEXER_ALPHA_MODELS = LEGACY_ALPHA_MODELS.map(name => name === 'DLinear' ? 'TimeXer' : name)
-/** N13: the servable market-conditioner challengers (alpha_model_roster.R33_CHALLENGER_MODELS); a monthly
- *  roster selection may admit any of them, after the families in slot order (R33_SLOT_ORDER). */
-export const R33_CHALLENGER_ALPHA_MODELS = (['LightGBM', 'ExtraTrees', 'TabM'] as const)
-  .flatMap(family => ['0', '9', '16'].map(arm => `${family}_MKT${arm}`))
-export const R33_SLOT_ALPHA_MODELS = [...TIMEXER_ALPHA_MODELS, ...R33_CHALLENGER_ALPHA_MODELS]
-/** An R33 roster: non-empty, no repeats, R33 slot order (TimeXer slots, then challengers), no DLinear, no XGBoost
+/** N13: the servable challengers (alpha_model_roster.R33_CHALLENGER_MODELS), an explicit allow-list (Wei 2026-12-06:
+ *  LightGBM_MKT9/16, TabM_MKT0/16 retired); a monthly roster selection may admit any of them, after the families in
+ *  slot order (R33_SLOT_ORDER). */
+export const R33_CHALLENGER_ALPHA_MODELS = ['LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
+  'TabM_MKT9', 'ExtraTrees_MKT18', 'LightGBM_NOETF']
+/** Families with no slot in the eight-model orders (alpha_model_roster.R33_FAMILY_ADDITIONS, Wei 2026-12-06). */
+export const R33_FAMILY_ADDITION_ALPHA_MODELS = ['ALSTM'] as const
+export const R33_SLOT_ALPHA_MODELS = [...TIMEXER_ALPHA_MODELS, ...R33_FAMILY_ADDITION_ALPHA_MODELS, ...R33_CHALLENGER_ALPHA_MODELS]
+/** An R33 roster: non-empty, no repeats, R33 slot order (TimeXer slots, ALSTM, then challengers), no DLinear, no XGBoost
  *  (retired, Q5); no minimum size (Wei 2026-11-12 Q3). Same rule as alpha_model_roster.validate_r33_roster: the
  *  published object owns the roster, not a constant. The full eight-model orders stay valid through
  *  validateAlphaModelOrder only. */

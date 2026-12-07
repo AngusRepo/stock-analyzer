@@ -18,6 +18,7 @@ import { getSchedulerDependencySpec } from './schedulerDependencyMap'
 import { eodExitSchedule, manifestRepeatingWindow, schedulerGovernanceSummary, schedulerJobAccounting } from './schedulerManifestGovernance'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { schedulerLastErrorZh, schedulerSummaryZh } from './schedulerSummaryZh'
+import { loadIndicatorFinalizerWait } from './indicatorFinalizerWait'
 import {
   loadSchedulerExecutionTickets,
   schedulerTicketClosureDefect,
@@ -1466,6 +1467,14 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
     })() : null
     const producerDisplay = premarketProducerDisplay(def.id, today, producerStates)
     const lastStatus = producerDisplay?.lastStatus ?? watchdogDisplay?.lastStatus ?? phaseDisplay?.lastStatus ?? executionTicketOverride?.lastStatus ?? baseLastStatus
+    // A screener with no receipt for its chain date waits on the indicator finalizer once the queue is done:
+    // say which finalizer stage, or that the finalizer was cut off (display only; the gate never reads it).
+    const waitDate = resolvedDisplay.statusRunDate ?? today
+    const indicatorDone = getDisplayLog(allLogs[waitDate], 'indicator-queue')
+    const finalizerWait = def.id === 'screener' && lastStatus === 'waiting' && !getJobDisplayLog(allLogs[waitDate], def)
+      && indicatorDone?.status === 'success' && indicatorDone.run_id
+      ? await loadIndicatorFinalizerWait(env, waitDate, indicatorDone.run_id, nowMs)
+      : null
     gateViewByJob.set(def.id, watchdogGateView ?? { lastStatus, todayLog: getJobDisplayLog(gateLogs[today], def), cells: gateCells })
     const displayTime = executionTicketOverride
       ? { timestamp: executionTicketOverride.lastRunAt, basis: 'updated' as const }
@@ -1553,7 +1562,8 @@ export async function getSchedulerStatus(env: Bindings, anchorDate?: string, now
       finlabProgress: def.id === 'finlab-v4-backfill' ? finlabProgressForDisplay(displayLog,
         (await finlabProgressPromise).get(resolvedDisplay.statusRunDate ?? '')) : null,
       summary: progressActive ? `phase=${pipelineProgress.phase} phase_status=${pipelineProgress.status} execution=${pipelineProgress.execution_id}`
-        : executionTicketOverride?.summary ?? durableOverride?.summary ?? displayLog?.summary ?? '',
+        : finalizerWait?.text ?? executionTicketOverride?.summary ?? durableOverride?.summary ?? displayLog?.summary ?? '',
+      finalizerWait,
       details: displayLog?.details ?? [],
       runId: ticketRunId,
       attemptId: executionTicketOverride?.attemptId ?? displayLog?.attempt_id ?? null,

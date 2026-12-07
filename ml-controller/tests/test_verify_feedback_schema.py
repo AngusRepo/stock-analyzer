@@ -155,11 +155,10 @@ def test_rebuild_verification_labels_clears_stale_unrepairable_rows(monkeypatch)
         "load_predictions_for_verification_repair",
         lambda *args, **kwargs: [{"id": 1}, {"id": 2}],
     )
-    monkeypatch.setattr(verify_service, "load_market_risk", lambda: {})
     monkeypatch.setattr(
         verify_service,
         "prepare_verification_updates",
-        lambda rows, risk: {
+        lambda rows: {
             "verify_updates": [{"id": 1}],
             "metrics": {},
             "errors": [],
@@ -362,6 +361,7 @@ def test_write_verified_predictions_uses_learning_owner(monkeypatch):
 
 def test_prepare_verification_updates_batches_bars(monkeypatch):
     calls = {"bulk": 0, "single": 0}
+    monkeypatch.setattr(verify_service, "load_market_risk_asof", lambda dates: {})
 
     monkeypatch.setattr(
         verify_service,
@@ -395,7 +395,6 @@ def test_prepare_verification_updates_batches_bars(monkeypatch):
                 "forecast_data": json.dumps({"signal": "HOLD", "rank_score": 0.5}),
             }
         ],
-        market_risk={"risk_level": "low", "risk_score": 10},
     )
 
     assert calls == {"bulk": 1, "single": 0}
@@ -405,6 +404,7 @@ def test_prepare_verification_updates_batches_bars(monkeypatch):
 
 
 def test_prepare_verification_updates_counts_missing_bars(monkeypatch):
+    monkeypatch.setattr(verify_service, "load_market_risk_asof", lambda dates: {})
     monkeypatch.setattr(
         verify_service,
         "load_bars_for_predictions",
@@ -424,7 +424,6 @@ def test_prepare_verification_updates_counts_missing_bars(monkeypatch):
                 "forecast_data": json.dumps({"signal": "HOLD", "rank_score": 0.5}),
             }
         ],
-        market_risk={"risk_level": "low", "risk_score": 10},
     )
 
     assert result["verify_updates"] == []

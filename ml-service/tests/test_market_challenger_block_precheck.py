@@ -9,7 +9,9 @@ import pytest
 
 from app import market_conditioner as mc
 from app import market_conditioner_release as release
-from app.alpha_model_roster import R33_CHALLENGER_MODELS
+# The precheck covers the market aliases only: a data variant (LightGBM_NOETF) has no block (Wei 12/06).
+from app.alpha_model_roster import R33_MARKET_CHALLENGER_MODELS as R33_CHALLENGER_MODELS
+from tests.test_market_conditioner import credit_block
 from tests.test_market_conditioner_extra import sessions
 from tests.test_market_conditioner_release import _ManifestBucket, _blocks, _manifest, small_market  # noqa: F401
 
@@ -25,7 +27,8 @@ def built():
         blocks, days = _blocks(sessions(130))
     finally:
         mc.BULL_MIN_ELIGIBLE = old
-    return blocks, [str(day)[:10] for day in days]
+    days = [str(day)[:10] for day in days]
+    return {**blocks, "us_credit": credit_block(days)}, days  # ExtraTrees_MKT18 (Wei 12/06)
 
 
 def _prep(days, **extra):
@@ -65,7 +68,7 @@ def test_mkt0_needs_no_block_so_a_broken_capture_fails_only_the_block_arms(built
     codes = _codes(release.precheck_from_blocks(broken, _prep(days), through=days[-1], sessions=days))
     assert {codes[a] for a in MKT0} == {None} and {codes[a] for a in MKT9} == {None}
     assert {codes[a] for a in MKT16} == {"market_challenger_precheck_block_unavailable"}
-    reason = release.precheck_from_blocks(broken, _prep(days), through=days[-1], sessions=days)["TabM_MKT16"]
+    reason = release.precheck_from_blocks(broken, _prep(days), through=days[-1], sessions=days)["ExtraTrees_MKT16"]
     assert reason.endswith("market_conditioner_block_unavailable:capture_extra:OSError:gone")
     gone = release.precheck_from_blocks({"error": "invalid"}, _prep(days), through=days[-1], sessions=days)
     assert {gone[a] for a in MKT0} == {None} and all(gone[a] for a in MKT9 | MKT16)
@@ -84,7 +87,7 @@ def test_a_block_that_misses_a_full_fit_date_fails_its_arms(built, cut, detail):
     assert {results[a] for a in MKT0} == {None}
     for alias in MKT9 | MKT16:
         assert results[alias].startswith("market_challenger_precheck_dates_uncovered:" + detail.split("=")[0])
-    assert detail in results["LightGBM_MKT9"]
+    assert detail in results["ExtraTrees_MKT9"]
 
 
 def test_a_null_row_is_not_coverage(built):
@@ -101,8 +104,8 @@ def test_a_tampered_or_foreign_block_fails_its_checksum(built):
     first = next(iter(tampered["values"]))
     tampered["values"][first] = [None if v is None else v + 1.0 for v in tampered["values"][first]]
     results = release.precheck_from_blocks({**blocks, "capture_extra": tampered}, _prep(days), through=days[-1], sessions=days)
-    assert results["LightGBM_MKT16"] == "market_challenger_precheck_block_checksum_mismatch:capture_extra:sha256"
-    assert results["LightGBM_MKT9"] is None
+    assert results["ExtraTrees_MKT16"] == "market_challenger_precheck_block_checksum_mismatch:capture_extra:sha256"
+    assert results["ExtraTrees_MKT9"] is None
     foreign = {**blocks, "history": {**blocks["history"], "schema_version": "other"}}
     assert release.precheck_from_blocks(foreign, _prep(days), through=days[-1], sessions=days)["TabM_MKT9"] == \
         "market_challenger_precheck_block_checksum_mismatch:history:schema"
@@ -158,8 +161,12 @@ def test_receipt_reads_the_release_prep_and_reports_its_data_faults(built):
     snapshot = {"manifest_path": "p/prep/manifest.json", "manifest_checksum": checksum}
     seen = []
     receipt = _run(manifest, snapshot, days, block_builders=_builders(blocks, seen))
+    # This prep binds no global_capture breadth receipt, so the us_credit block (ExtraTrees_MKT18) is a data fault.
+    credit = ("market_challenger_precheck_block_unavailable:market_conditioner_block_unavailable:us_credit:"
+              "ValueError:market_conditioner_prep_field_missing:global_capture.breadth_manifest_sha256")
     assert receipt == {"schema_version": release.PRECHECK_SCHEMA, "gcs_bucket": FAKE_BUCKET, "through": days[-1],
-                       "prep_manifest_checksum": checksum, "results": dict.fromkeys(R33_CHALLENGER_MODELS)}
+                       "prep_manifest_checksum": checksum,
+                       "results": {**dict.fromkeys(R33_CHALLENGER_MODELS), "ExtraTrees_MKT18": credit}}
     # the snapshot-bound, checksum-verified prep, as the release reads it; each needed block once
     assert seen == [("capture_extra", manifest), ("history", manifest)]
     for bad, code in (({}, "market_challenger_release_prep_binding_missing"),
@@ -272,7 +279,7 @@ def test_a_gap_before_an_early_through_is_caught_by_the_capture_sessions(built):
     values = {day: row for day, row in blocks["history"]["values"].items() if day != days[40]}
     results = release.precheck_from_blocks({**blocks, "history": _reseal(blocks["history"], values)}, _prep(days),
                                            through=days[-20], sessions=days)
-    assert results["LightGBM_MKT9"] == f"market_challenger_precheck_dates_uncovered:history:session={days[40]}:missing=1"
+    assert results["ExtraTrees_MKT9"] == f"market_challenger_precheck_dates_uncovered:history:session={days[40]}:missing=1"
     assert {results[a] for a in MKT0} == {None}
     # A gap after `through` is not a tree full-fit date (universal_training masks before apply_block), but
     # TabM conditions the whole prep before its row mask (tabm_training): the gap fails TabM only.
@@ -281,7 +288,6 @@ def test_a_gap_before_an_early_through_is_caught_by_the_capture_sessions(built):
                                            through=days[-20], sessions=days)
     assert {results[a] for a in MKT9 | MKT16 if not a.startswith("TabM")} == {None}
     assert results["TabM_MKT9"] == "market_challenger_precheck_dates_uncovered:history:count=129/130"
-    assert results["TabM_MKT16"].startswith("market_challenger_precheck_dates_uncovered:")
     assert {results[a] for a in MKT0} == {None}
 
 
@@ -364,9 +370,9 @@ def test_only_the_requested_arms_blocks_are_read(built):
 
     def down(bucket, prep):
         raise ConnectionError("reset")
-    receipt = _run(manifest, {"manifest_path": "p", "manifest_checksum": checksum}, days, aliases=["LightGBM_MKT9"],
+    receipt = _run(manifest, {"manifest_path": "p", "manifest_checksum": checksum}, days, aliases=["ExtraTrees_MKT9"],
                    block_builders={**_builders(blocks), "capture_extra": down})
-    assert receipt["results"] == {"LightGBM_MKT9": None}
+    assert receipt["results"] == {"ExtraTrees_MKT9": None}
 
 
 def test_only_a_plain_valueerror_with_a_reader_code_is_a_data_fault(built):
@@ -490,7 +496,7 @@ def test_the_receipt_echoes_the_bucket_it_read_on_every_answer(built):
         assert not any(FAKE_BUCKET in (reason or "") for reason in receipt["results"].values())
     assert absent["results"]["LightGBM_MKT0"] == (
         "market_challenger_precheck_prep_unreadable:NotFound:404 404 GET .../o/x: No such object: <bucket>/p/prep/manifest.json")
-    assert faulty["results"]["LightGBM_MKT9"].endswith("NotFound:404 No such object: <bucket>/h")
+    assert faulty["results"]["ExtraTrees_MKT9"].endswith("NotFound:404 No such object: <bucket>/h")
     # a bucket object without a name echoes None, which can never equal the controller's bucket
     nameless = release.market_challenger_block_precheck(_ManifestBucket(json.dumps(manifest)), snapshot, through=days[-1],
                                                         block_builders=_builders(blocks), sessions_fn=lambda b, p: days)

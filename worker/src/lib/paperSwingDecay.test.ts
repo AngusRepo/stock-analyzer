@@ -7,7 +7,7 @@ import { applySwingDecay, assessSwingExit, closeSwingSession, swingDecayEvidence
   SWING_POLICY_VERSION, type SwingPositionState } from './paperSwingPolicy'
 import { swingExitEvaluator } from './paperSwingRuntime'
 import { checkExitConditions } from './paperExitPolicy'
-import { updateLifecycleS12TrailingStop } from './paperExitTasks'
+import { updateLifecycleTrailingStop } from './paperExitTasks'
 
 const R33 = 'r33_roster_isotonic_v1'
 const r33Config = (exit: unknown = { swingHardStopPct: -.08, swingMaxHoldSessions: 20 }) =>
@@ -217,13 +217,13 @@ test('runtime: two activated plans for one date, or no plan after the close, are
 })
 
 
-test('S12 trailing-stop rewrite of a swing lifecycle takes the stop from the KV rules in every mode', () => {
+test('trailing-stop rewrite of a swing lifecycle takes the stop from the KV rules in every mode', () => {
   const raw = writeSwingState({ version: 'canonical_trade_lifecycle_v1' }, state, orl)
   const stop = (json: string | null) => JSON.parse(json!).exit.initialStop
-  assert.equal(stop(updateLifecycleS12TrailingStop(raw, 95, 's12', r33Config({ swingHardStopPct: -.2, swingMaxHoldSessions: 20 }))), 80)
-  assert.equal(stop(updateLifecycleS12TrailingStop(raw, 95, 's12', orlConfig({ swingHardStopPct: -.3, swingMaxHoldSessions: 20 }))), 70)
+  assert.equal(stop(updateLifecycleTrailingStop(raw, r33Config({ swingHardStopPct: -.2, swingMaxHoldSessions: 20 }))), 80)
+  assert.equal(stop(updateLifecycleTrailingStop(raw, orlConfig({ swingHardStopPct: -.3, swingMaxHoldSessions: 20 }))), 70)
   // A missing or malformed exit config (either mode) leaves the stored lifecycle untouched.
   const wide = writeSwingState({ version: 'canonical_trade_lifecycle_v1' }, state, { ...orl, hardStopMultiplier: .7 })
   for (const cfg of [r33Config(null), orlConfig(null), { exit: {} } as any])
-    assert.equal(updateLifecycleS12TrailingStop(wide, 95, 's12', cfg), wide)
+    assert.equal(updateLifecycleTrailingStop(wide, cfg), wide)
 })

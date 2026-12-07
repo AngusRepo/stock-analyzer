@@ -19,12 +19,18 @@ def _without_ev(config):
 
 
 def _shared(config, *, r33):
-    """Config both sides must share. An R33 cutover may also set the swing exit fields in its scope."""
-    shared = _without_ev(config)
-    if r33 and isinstance(shared.get('exit'), dict):
+    """Config both sides must share. An R33 cutover may also change the other paths in its scope
+    (swing exit, the retired overlay knobs, circuit.lossGuard); each is dropped where it sits."""
+    shared = deepcopy(_without_ev(config))
+    if r33:
         from services.r33_cutover import SCOPE_PATHS
-        fields = {p.rsplit('.', 1)[1] for p in SCOPE_PATHS if p.startswith('trading:config.exit.')}
-        shared['exit'] = {k: v for k, v in shared['exit'].items() if k not in fields}
+        for path in SCOPE_PATHS:
+            *parents, leaf = path.split('.')[1:]
+            node = shared
+            for key in parents:
+                node = node.get(key) if isinstance(node, dict) else None
+            if isinstance(node, dict):
+                node.pop(leaf, None)
     return shared
 
 

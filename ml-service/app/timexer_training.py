@@ -37,6 +37,31 @@ def _price_stats(prices):
     return float(prices.mean()), float(prices.std()) + 1e-4
 
 
+def _window_price_stats(series, index, length):
+    """_price_stats of every (series, end) window, one series at a time: each window is a contiguous
+    length-wide float32 row reduced along that row, as the 1-D slice is (same sums, same float32 division
+    and sqrt), returned as float64 (mean, std + 1e-4). Any window outside its series uses the per-window
+    reference, whose slice semantics differ there."""
+    stats = np.empty((len(index), 2), dtype=np.float64)
+    if not len(index):
+        return stats
+    order = np.argsort(index[:, 0], kind='stable')
+    owners = index[order, 0]
+    bounds = np.flatnonzero(np.r_[True, owners[1:] != owners[:-1], True])
+    for start, stop in zip(bounds[:-1], bounds[1:]):
+        positions = order[start:stop]
+        close = series[int(owners[start])]['close']
+        ends = index[positions, 1]
+        if (not isinstance(close, np.ndarray) or close.ndim != 1 or len(close) < length
+                or ends.min() < length - 1 or ends.max() >= len(close)):
+            stats[positions] = [_price_stats(close[end - length + 1:end + 1]) for end in ends]
+            continue
+        windows = np.ascontiguousarray(np.lib.stride_tricks.sliding_window_view(close, length)[ends - length + 1])
+        stats[positions, 0] = windows.mean(axis=1)
+        stats[positions, 1] = windows.std(axis=1).astype(np.float64) + 1e-4
+    return stats
+
+
 class _Positions(Dataset):
     """Same length as the window dataset, so the sampler draws the same permutation."""
 
@@ -62,8 +87,7 @@ class DeviceWindows:
         index = np.asarray([(r['series'], r['end']) for r in rows], dtype=np.int64).reshape(-1, 2)
         lengths = np.asarray([len(s['close']) for s in series], dtype=np.int64)
         price_offsets = np.concatenate([[0], np.cumsum(lengths)[:-1]]).astype(np.int64)
-        stats = np.asarray([_price_stats(series[s]['close'][end - length + 1:end + 1]) for s, end in index],
-                           dtype=np.float64).reshape(-1, 2)
+        stats = _window_price_stats(series, index, length)
         self.exogenous, self.device = exogenous, device
         end = price_offsets[index[:, 0]] + index[:, 1]
         self.end = torch.from_numpy(end).to(device)
@@ -146,7 +170,7 @@ def market_report(job):
 
 def load_windows(inputs, job):
     from .sequence_training import CANONICAL_ROUNDTRIP_COST_BPS, canonical_session_calendar
-    from .timexer_cutoff import admitted
+    from .timexer_cutoff import admitted_mask
     validate_settings(job['settings'], job['exogenous'])
     from .formal_feature_contract import feature_count, timexer_semantic, FEATURE131_SEMANTIC
     expected_columns = feature_count(timexer_semantic(job['settings']))
@@ -170,15 +194,19 @@ def load_windows(inputs, job):
                 matrix, names, receipt = apply_sequence_exogenous(matrix, dates, market)
                 job.setdefault('market_receipts', []).append(receipt)
                 job['exogenous_names'] = names
-            for symbol in np.unique(symbols):
-                mask = symbols == symbol
-                order = np.argsort(dates[mask], kind='stable')
+            # One stable sort by (symbol, date): each symbol's rows in date order, equal dates in batch order,
+            # exactly what a per-symbol mask plus a stable date argsort gives (symbols in np.unique order).
+            order = np.lexsort((dates, symbols))
+            symbols, dates, matrix = symbols[order], dates[order], matrix[order]
+            bounds = np.flatnonzero(np.r_[True, symbols[1:] != symbols[:-1], True])
+            for start, stop in zip(bounds[:-1], bounds[1:]):
+                symbol = symbols[start]
                 if symbol in features:
                     raise ValueError('duplicate_feature_symbol')
-                sorted_dates = dates[mask][order]
+                sorted_dates = dates[start:stop]
                 if np.any(sorted_dates[1:] <= sorted_dates[:-1]):
                     raise ValueError('timexer_training_duplicate_feature_dates')
-                features[symbol] = {'dates': sorted_dates, 'X': matrix[mask][order]}
+                features[symbol] = {'dates': sorted_dates, 'X': matrix[start:stop]}
     records = []
     for path in sorted((inputs / 'sequence/prep').glob('batch_*.npz')):
         with np.load(path, allow_pickle=True) as values:
@@ -191,6 +219,8 @@ def load_windows(inputs, job):
     length = job['settings']['seq_len']
     # Net label: the same round-trip cost the canonical prep labels and its manifest use.
     roundtrip_cost = CANONICAL_ROUNDTRIP_COST_BPS / 10000.0
+    calendar_array = np.asarray(calendar)
+    scope = job.get('input_scope')
     seen_symbols = set()
     for record in records:
         symbol = str(record['symbol'])
@@ -215,7 +245,6 @@ def load_windows(inputs, job):
         indices = np.searchsorted(feature['dates'], dates, side='right') - 1
         safe_indices = np.maximum(indices, 0)
         observed = feature['dates'][safe_indices]
-        calendar_array = np.asarray(calendar)
         age = np.searchsorted(calendar_array, dates, side='right') - np.searchsorted(calendar_array, observed, side='right')
         invalid = (indices < 0) | (observed > dates) | (age > job['settings'].get('max_exogenous_staleness_sessions', 1))
         invalid_prefix = np.r_[0, np.cumsum(invalid)]
@@ -224,26 +253,41 @@ def load_windows(inputs, job):
                   'feature_indices': indices}
         series_index = len(series)
         series.append(source)
-        for end in range(length - 1, len(dates) - 5):
-            day = str(dates[end])
-            if day < job['train_start'] or day > job['test_end']:
-                continue
-            if not admitted(day, str(dates[end + 5]), job.get('input_scope')):
-                continue
-            ci = positions[day]
-            if ci + 5 >= len(calendar) or dates[end + 1] != calendar[ci + 1] or dates[end + 5] != calendar[ci + 5]:
-                continue
-            fend = int(indices[end])
-            if observed[end] != day or invalid_prefix[end + 1] != invalid_prefix[end - length + 1]:
-                coverage['insufficient_aligned_context'] += 1
-                continue
-            stale_points = int(stale_prefix[end + 1] - stale_prefix[end - length + 1])
-            coverage['windows_with_one_session_stale_features'] += int(stale_points > 0)
-            opening = float(record['open'][end + 1])
-            target = float(record['close'][end + 5]) / opening - 1 - roundtrip_cost
-            rows.append({'series': series_index, 'end': end, 'feature_end': fend, 'symbol': symbol,
-                         'date': day, 'label_known_date': str(dates[end + 5]), 'market': markets[symbol],
-                         'target': target, 'last_close': float(record['close'][end]), 'stale_feature_context_points': stale_points})
+        # Every end at once, filtered in the order the per-end loop applied its checks (the coverage
+        # counters only see ends that passed the earlier checks).
+        ends = np.arange(length - 1, len(dates) - 5)
+        signal_days = dates[ends]
+        known_days = dates[ends + 5]
+        keep = ((signal_days >= job['train_start']) & (signal_days <= job['test_end'])
+                & admitted_mask(signal_days, known_days, scope))
+        ends, signal_days = ends[keep], signal_days[keep]
+        ci = np.searchsorted(calendar_array, signal_days)
+        found = ci < len(calendar_array)
+        found[found] = calendar_array[ci[found]] == signal_days[found]
+        if not found.all():
+            raise KeyError(str(signal_days[np.argmin(found)]))  # positions[day], as the per-end loop did
+        session = ci + 5 < len(calendar_array)
+        session[session] = ((dates[ends[session] + 1] == calendar_array[ci[session] + 1])
+                            & (dates[ends[session] + 5] == calendar_array[ci[session] + 5]))
+        ends, signal_days = ends[session], signal_days[session]
+        aligned = (observed[ends] == signal_days) & (invalid_prefix[ends + 1] == invalid_prefix[ends - length + 1])
+        coverage['insufficient_aligned_context'] += int((~aligned).sum())
+        ends = ends[aligned]
+        stale_points = stale_prefix[ends + 1] - stale_prefix[ends - length + 1]
+        coverage['windows_with_one_session_stale_features'] += int((stale_points > 0).sum())
+        if not len(ends):
+            continue
+        # Python-float arithmetic of float(record[...]) values, element by element in float64.
+        close_values = np.asarray(record['close'], dtype=np.float64)
+        open_values = np.asarray(record['open'], dtype=np.float64)
+        targets = close_values[ends + 5] / open_values[ends + 1] - 1 - roundtrip_cost
+        market = markets[symbol]
+        rows.extend({'series': series_index, 'end': end, 'feature_end': fend, 'symbol': symbol,
+                     'date': day, 'label_known_date': known, 'market': market,
+                     'target': target, 'last_close': last_close, 'stale_feature_context_points': stale}
+                    for end, fend, day, known, target, last_close, stale in zip(
+                        ends.tolist(), indices[ends].tolist(), dates[ends].tolist(), dates[ends + 5].tolist(),
+                        targets.tolist(), close_values[ends].tolist(), stale_points.tolist()))
     rows.sort(key=lambda r: (r['date'], r['symbol']))
     return series, rows, coverage
 

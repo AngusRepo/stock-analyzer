@@ -52,13 +52,13 @@ assert(controllerRouter.includes('Literal["historical_shadow", "manual_repair"]'
 assert(adminRoutes.includes('research-only'), 'manual callback endpoint must identify historical/manual work as research-only')
 assert(adminRoutes.includes('retired S12 serving callback drained without pipeline continuation'), 'manual callback endpoint must drain retired serving callbacks')
 
-assert(paperEntryTasks.includes('loadS12IntradayBaseBars'), 'Pending Buy and holding execution must retain realtime SMCVWAP bars')
-assert(paperEntryTasks.includes('assessS12IntradayStructureFromBaseBars'), 'Pending Buy and holding execution must retain realtime SMCVWAP assessment')
-assert(paperEntryTasks.includes('persistS12StructureSnapshot'), 'realtime execution decisions must retain audit evidence')
-assert(paperEntryTasks.includes("listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(env, 'learning'))"), 'paper entry must read S12 formal-owner artifacts from Learning D1')
-assert(!paperEntryTasks.includes('listApprovedS12TwCalibrationArtifacts(env.DB)'), 'paper entry must not read S12 formal-owner artifacts from legacy D1')
-assert(paperExitTasks.includes("listApprovedS12TwCalibrationArtifacts(databaseForDataDomain(env, 'learning'))"), 'paper exit must read S12 formal-owner artifacts from Learning D1')
-assert(!paperExitTasks.includes('listApprovedS12TwCalibrationArtifacts(env.DB)'), 'paper exit must not read S12 formal-owner artifacts from legacy D1')
+// S12 retired from paper execution (P1): entry and exit no longer load S12 bars, assess structure,
+// persist S12 snapshots or read S12 calibration artifacts.
+for (const [name, source] of [['paper entry', paperEntryTasks], ['paper exit', paperExitTasks]] as const) {
+  for (const retired of ['loadS12IntradayBaseBars', 'assessS12IntradayStructureFromBaseBars', 'persistS12StructureSnapshot', 'listApprovedS12TwCalibrationArtifacts']) {
+    assert(!source.includes(retired), `${name} must not call retired ${retired}`)
+  }
+}
 // S12 retired (12/2): the positions API no longer reads S12 calibration artifacts from any D1.
 assert(!paperRoutes.includes('listApprovedS12TwCalibrationArtifacts'), 'paper route must not read retired S12 formal-owner artifacts')
 

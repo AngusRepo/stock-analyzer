@@ -106,6 +106,7 @@ PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
     "TimeXer": "pt",
     "PatchTST": "zip",
     "iTransformer": "zip",
+    "ALSTM": "pt",
     "TimesFM": "json",
 }
 # N13: a servable market-conditioner challenger the roster selection admitted is a release artifact
@@ -2006,6 +2007,12 @@ def artifact_promotion_blockers(row: dict[str, Any], *, champion_version: str | 
             add("tabm_member_output_contract_missing", "TabM member-loss/output semantics are missing",
                 "Train a versioned member-loss artifact; do not relabel legacy weights.")
 
+    if contract_required and model_name == "ALSTM":
+        from services.active8_release_model_profiles import alstm_metadata_blocker
+        reason = alstm_metadata_blocker(metadata)
+        if reason:
+            add("alstm_artifact_contract_invalid", "ALSTM Alpha360 window contract is unattested",
+                f"Register the metadata the ALSTM trainer wrote ({reason}); never relabel another artifact.")
     if contract_required and model_name == "TimeXer":
         from services.timexer_contract import metadata_contract
         try:

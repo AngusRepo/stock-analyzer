@@ -413,11 +413,6 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       effectiveSell: baseCb.sellConfThreshold,
     }),
   )
-  // New-buy sizing (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner), times P7 here
-  // only (cb.newBuyNameScale, Wei 11/30); E and the plan's name_cap stay without P7.
-  const effectiveMaxPositionPct = riskNameCap({ configuredSingleNameCap: configuredMaxSingleNamePct,
-    greenTargetExposure: riskCfg.portfolio.greenTargetExposure, totalExposure: cb.targetExposurePct,
-    halt: cb.halt, newBuyScale: cb.newBuyNameScale ?? 1 })
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_holding_poll')
   }
@@ -734,6 +729,15 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     netUnsettledSettlement: settlement.netUnsettledSettlement,
     corporateReceivablesValue: corporateBounds.lower,
   })
+  // New-buy sizing (Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是唯一降風險 owner), times P7 here
+  // only (cb.newBuyNameScale, Wei 11/30); E and the plan's name_cap stay without P7. Wei 12/07：P7 只縮新買，縮到最小下單額
+  // 為止，不得變成停買: the floor is minPositionValue on this NAV (riskNameCap newBuyMinValue).
+  // One reading of trading:config position.minPositionValue for the new-buy floor, the sizer and the minimum-position gate.
+  const minPositionValue = cfg.position.minPositionValue ?? 30_000
+  const effectiveMaxPositionPct = riskNameCap({ configuredSingleNameCap: configuredMaxSingleNamePct,
+    greenTargetExposure: riskCfg.portfolio.greenTargetExposure, totalExposure: cb.targetExposurePct,
+    halt: cb.halt, newBuyScale: cb.newBuyNameScale ?? 1,
+    newBuyMinValue: { minPositionValue, nav: totalPortfolio } })
   const dailyLoss = await checkP8DailyPnl(paperDomainDatabase(env),riskCfg,
     {defaults:cb,effectiveBuy:cb.buyConfThreshold,effectiveSell:cb.sellConfThreshold},
     {tradeDate:today,previousSession,
@@ -952,7 +956,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       maxPctOfPortfolio: effectiveMaxPositionPct,
       maxPctOfCash: cfg.position.maxPctOfCash,
       dailyBuyLimit: DAILY_BUY_LIMIT,
-      minPositionValue: cfg.position.minPositionValue ?? 30_000,
+      minPositionValue,
       swapThreshold: cfg.position.swapThreshold,
     }
     const planId = planIdFromWatchPoints(pending.watch_points)
@@ -967,7 +971,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const decision = plan ? l4TargetExecutionDecision({
       plan, symbol: pending.symbol, holdings, nav: account.totalPortfolio, cash: account.cash,
       dailyRemaining: account.dailyRemaining, riskExposureCap: cb.targetExposurePct ?? 0,
-      nameCap: effectiveMaxPositionPct, maxPositions: maxPos,
+      nameCap: effectiveMaxPositionPct, maxPositions: maxPos, hardNameCap: configuredMaxSingleNamePct, minPositionValue,
       hardVeto: !l5GateForLotSizingOnly && l5Quality?.status !== 'pass',
       feeRate: cfg.fees.commission, minCommission: cfg.fees.minCommission,
       continuation,
@@ -1043,7 +1047,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       maxPctOfPortfolio: effectiveMaxPositionPct,
       maxPctOfCash: cfg.position.maxPctOfCash,
       dailyBuyLimit: DAILY_BUY_LIMIT,
-      minPositionValue: cfg.position.minPositionValue ?? 30_000,
+      minPositionValue,
       swapThreshold: cfg.position.swapThreshold,
     },
     holdings: capitalHoldings,
@@ -1159,7 +1163,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         filledShares: partial?.filled ?? 0,
         remainingShares: partial?.remaining ?? 0,
         lastPrice: price,
-        minPositionValue: cfg.position.minPositionValue ?? 30_000,
+        minPositionValue,
         intradayOpen: isTwIntradayTradingMinute(),
       })
       if (decision.action === 'keep') {
@@ -1954,7 +1958,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       const structuralRiskBudget = totalPortfolio * Math.max(0, pending.risk_pct * mediumRiskDampen) / stopPct
       budget = Math.min(budget, structuralRiskBudget)
     }
-    const minPosVal = cfg.position.minPositionValue ?? 30_000
+    const minPosVal = minPositionValue
     const l4TargetContinuation = Boolean(entryContinuation && entryContinuation.remainingShares>0)
       || Boolean(!dailyPlanOwner(env) && planIdFromWatchPoints(pending.watch_points)
         && allocatorDecision.currentPositionValue>0 && allocatorDecision.targetPositionValue>=minPosVal)
@@ -1973,6 +1977,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'or15_fill_below_structural_stop')
       continue
     }
+    // Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買. An L4 new buy (not an add) whose budget reaches minPositionValue but
+    // rounds to an order under it is topped up to the fewest shares worth minPositionValue (minOrderTopUpBudget), within
+    // the account room the L4 decision reports (cash, E, exposure groups, daily limit, maxSingleNamePct).
+    if (!entryContinuation && allocatorDecision.action === 'buy' && allocatorDecision.minOrderHeadroom !== undefined)
+      budget = minOrderTopUpBudget({ budget, minPositionValue: minPosVal, limitPrice, askPrice: authoritativeSnapshot.ask,
+        headroom: allocatorDecision.minOrderHeadroom })
     // G5 checks an order's value at its limit price, so every entry is sized at the limit price (PAPER-EXEC-FILL-GAP
     // E5(b): a first entry sized at the fill price could exceed its budget at the limit and be blocked on every tick).
     // A continuation's budget is what the original has left.
@@ -2213,10 +2223,19 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const txValue = fillPrice * shares
     const authorizedL4Partial = Boolean(planIdFromWatchPoints(pending.watch_points)
       && isPartialFill && requestedShares * fillPrice >= minPosVal)
-    if (txValue < minPosVal && !authorizedL4Partial && !l4TargetContinuation) {
+    // The L4 entry authorization's whole target: this order plus the continuation it authorizes.
+    const l4AuthorizedShares = l4EntryTargetShares({ orderShares: requestedShares, grossBudget: budget, maxPrice: limitPrice,
+      riskCapShares: g14ParticipationCapShares(avgVolume20dMap.get(pending.symbol), riskCfg.order.maxVolumeParticipation) })
+    const minPositionGate = entryMinPositionGate({ txValue, minPositionValue: minPosVal, authorizedL4Partial, l4TargetContinuation,
+      l4DailyPlanFirstWholeLot: Boolean(dailyPlanOwner(env) && planIdFromWatchPoints(pending.watch_points)
+        && allocatorPlan.context.daily_review_checksum && !entryContinuation && !isOddLot),
+      authorizedTotalValue: l4AuthorizedShares * limitPrice })
+    if (minPositionGate === 'below_min') {
       console.log('[Intraday] txValue below minimum', pending.symbol, txValue, minPosVal)
       continue
     }
+    if (minPositionGate === 'authorized_total') recordExecutionNote(pending.symbol, 'min_position_gate', 'min_position_by_authorized_total',
+      `first=${Math.round(txValue)};authorized_shares=${l4AuthorizedShares};limit=${limitPrice};min=${minPosVal}`)
     const commission = calcCommission(txValue, cfg, shares)
     const totalCost = txValue + commission
     if (totalCost > acc.cash || dailyBuyTotal + totalCost > DAILY_BUY_LIMIT) continue
@@ -2395,8 +2414,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     const entryAuthorization:L4EntryAuthorization|null=targetPlanId && review ?
       entryContinuation?.authorization ?? validateEntryAuthorization({schema:'l4-entry-authorization-v1',
         id:`${targetPlanId}:${review}:${today}:${pending.symbol}`,planId:targetPlanId,review,tradeDate:today,
-        symbol:pending.symbol,requestedShares:l4EntryTargetShares({orderShares:requestedShares,grossBudget:budget,maxPrice:limitPrice,
-          riskCapShares:g14ParticipationCapShares(avgVolume20dMap.get(pending.symbol), riskCfg.order.maxVolumeParticipation)}),
+        symbol:pending.symbol,requestedShares:l4AuthorizedShares,
         maxPrice:limitPrice,grossBudget:budget,
         expiresAtMs:swingAuthorization?.submitUntilMs ?? Math.min(paperExecutionNow()+60000,Date.parse(`${today}T13:20:00+08:00`))}) : null
     // The first fill fixes the continuation deadline from KV once; continuations carry it unchanged.
@@ -2773,6 +2791,41 @@ export function entrySizingLot(budget: number, fillPrice: number, continuationRe
   }
   const shares = Math.floor(budget / fillPrice)
   return { shares: remaining == null ? shares : Math.min(shares, remaining), isOddLot: true }
+}
+
+/**
+ * The minimum-position gate on an entry's fill. minPositionValue sizes the position, not the first fill (Wei 12/07):
+ * an L4 daily-plan first entry in whole lots leaves its odd-lot remainder to the continuation it authorizes, so it is
+ * held to that authorized total at the limit price ('authorized_total'). A partial L4 fill and a continuation pass as
+ * before; anything else under minPositionValue is 'below_min'.
+ */
+export function entryMinPositionGate(input: { txValue: number; minPositionValue: number; authorizedL4Partial: boolean;
+  l4TargetContinuation: boolean; l4DailyPlanFirstWholeLot: boolean; authorizedTotalValue: number }): 'pass' | 'authorized_total' | 'below_min' {
+  if (input.txValue >= input.minPositionValue || input.authorizedL4Partial || input.l4TargetContinuation) return 'pass'
+  return input.l4DailyPlanFirstWholeLot && input.authorizedTotalValue >= input.minPositionValue ? 'authorized_total' : 'below_min'
+}
+
+/**
+ * Minimum-order top-up (Wei 12/07：P7 只縮新買，縮到最小下單額為止，不得變成停買). A budget at or over minPositionValue
+ * whose rounding leaves an order under it is raised to the fewest shares worth minPositionValue at the price the gate
+ * measures: the limit price for a whole-lot first order (the authorized total, min_position_by_authorized_total), the
+ * best ask for an odd-lot order (fills never print below it). The raised budget is that share count at the limit price
+ * (what G5 and the sizer read), so it is at most one share over minPositionValue, plus the limit-over-ask gap on an
+ * odd lot. It never passes `headroom`; otherwise the budget is unchanged.
+ */
+export function minOrderTopUpBudget(input: { budget: number; minPositionValue: number; limitPrice: number;
+  askPrice: number | null | undefined; headroom: number }): number {
+  const { budget, minPositionValue: min, limitPrice: limit, headroom } = input
+  const ask = Number(input.askPrice)
+  if (![budget, min, limit, ask].every(Number.isFinite) || !(headroom >= 0) || min <= 0 || limit <= 0 || ask <= 0
+    || ask > limit || budget < min) return budget
+  const wholeLot = Math.floor(budget / (limit * 1000)) >= 1
+  const shares = Math.ceil(min / (wholeLot ? limit : ask))
+  if (Math.floor(budget / limit) >= shares) return budget
+  // shares x limit, nudged one ulp when the division would floor it back to shares - 1.
+  let topped = shares * limit
+  if (Math.floor(topped / limit) < shares) topped *= 1 + Number.EPSILON
+  return topped <= headroom ? topped : budget
 }
 
 /**

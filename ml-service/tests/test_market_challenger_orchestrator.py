@@ -32,6 +32,12 @@ FIRST = ORDER[0]
 GATED_GPU = ("train_tabm_universal", "train_patchtst_universal", "train_itransformer_universal")
 CHAMPION_GPU = (*GATED_GPU, "train_gnn_graphsage_universal")
 SLACK = 0.05
+# The gate and the tail are arm-generic: these tests drive them with the full family x arm grid. Production
+# schedules only the allow-listed slots (Wei 2026-12-06; test_the_orchestrator_schedules_only_the_allow_listed_slots).
+GRID = {f"{short}_{arm}": {"modal_function": function,
+                           "payload_config": {"market_conditioner_arm": arm, "challenger_model": model,
+                                              "oof_model_alias": mc.oof_alias(model, arm)}}
+        for arm in mc.ARMS for short, model, function in mc.FAMILIES}
 
 
 class Bucket:
@@ -173,7 +179,8 @@ def core4_roster(monkeypatch):
 
 
 def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_failures=None,
-            gnn_fail=lambda payload: False, backlog=lambda clock: 0, tree_seconds=0.01, cap=1.0, cancel_hangs=False):
+            gnn_fail=lambda payload: False, backlog=lambda clock: 0, tree_seconds=0.01, cap=1.0, cancel_hangs=False,
+            slots=GRID):
     import google.cloud.storage as storage
     import modal_app
     import app.oof_artifact_recovery as recovery
@@ -188,6 +195,10 @@ def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_fai
     monkeypatch.setattr(modal_app, "_load_verified_oof_resume_windows", lambda *a, **k: ({}, None))
     monkeypatch.setattr(recovery, "recover_completed_oof_windows", lambda **k: {})
     monkeypatch.setattr(mc, "BACKLOG_POLL_S", 0.01)
+    import app.variant_challengers as variants  # the data-variant slots have their own test (test_variant_challengers)
+    monkeypatch.setattr(variants, "LIFECYCLE_SLOTS", {})
+    if slots is not None:
+        monkeypatch.setattr(mc, "LIFECYCLE_SLOTS", slots)
     monkeypatch.setattr(mc, "TAIL_CAP_S", cap)
     real_assess = contract.assess_fold_forward_sources
 
@@ -361,10 +372,11 @@ def test_champion_results_are_final_before_the_tail_and_identical_to_the_kill_sw
     assert not any("challenger_metrics" in w for w in published["manifest"]["windows"])
     assert without_challengers(with_challengers) == without_challengers(published["manifest"])
     assert "challenger_promotion_evidence" not in published["manifest"]["aggregate"]
-    # OOF-only arms (mkt18) run and keep their fold metrics, but get no promotion evidence (never servable).
+    # A slot outside the allow-list (here the grid's retired slots) keeps its fold metrics but gets no promotion
+    # evidence (never servable); every allow-listed slot (et_mkt18 included) gets it.
+    from app.alpha_model_roster import R33_CHALLENGER_SLOTS
     assert set(with_challengers["aggregate"]["challenger_promotion_evidence"]) == {
-        slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()
-        if slot["payload_config"]["market_conditioner_arm"] not in mc.OOF_ONLY_ARMS}
+        slot["payload_config"]["oof_model_alias"] for name, slot in GRID.items() if name in R33_CHALLENGER_SLOTS}
     assert {name for w in with_challengers["windows"] for name in w["challenger_metrics"]} >= {"lgbm_mkt18", "tabm_mkt18"}
     assert with_challengers["windows"][2]["GNN_result"] == {"error": "train_gnn_graphsage_universal failed"}
 
@@ -427,3 +439,21 @@ def test_unknown_timexer_stats_hold_the_challengers_until_the_champion_is_final(
     published = install(monkeypatch, Clock())
     run(challenger_models_disabled=True)
     assert without_challengers(held) == without_challengers(published["manifest"])
+
+
+def test_the_orchestrator_schedules_only_the_allow_listed_slots(monkeypatch, timexer_roster):
+    """Wei 2026-12-06: LightGBM_MKT9/16, TabM_MKT0/16, LightGBM_MKT18 and TabM_MKT18 are no longer trained; the
+    walk-forward spawns exactly the allow-listed market slots (alpha_model_roster.R33_CHALLENGER_SLOTS)."""
+    from app.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_MARKET_CHALLENGER_MODELS, R33_RETIRED_CHALLENGER_SLOTS
+    assert {slot["payload_config"]["oof_model_alias"] for slot in mc.LIFECYCLE_SLOTS.values()} == set(
+        R33_MARKET_CHALLENGER_MODELS)
+    assert set(mc.LIFECYCLE_SLOTS) <= set(R33_CHALLENGER_SLOTS) and not set(mc.LIFECYCLE_SLOTS) & set(
+        R33_RETIRED_CHALLENGER_SLOTS)
+    clock = Clock()
+    published = install(monkeypatch, clock, slots=None)
+    run()
+    metrics = challenger_metrics(published["manifest"])
+    assert {name for _, name in metrics} == set(mc.LIFECYCLE_SLOTS)
+    assert {key[0] for _, key, _ in clock.spawns} == {"TabM_MKT9"}  # the only L4 challenger
+    assert {m["status"] for m in metrics.values()} == {"ready"}
+    assert set(published["manifest"]["aggregate"]["challenger_promotion_evidence"]) == set(R33_MARKET_CHALLENGER_MODELS)

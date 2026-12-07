@@ -55,7 +55,7 @@ const esbuild = require('esbuild');
 const r = esbuild.buildSync({stdin:{contents:`import { buildChampionTradingConfig } from './src/lib/tradingConfig';
 import { RISK_CONFIG_FIXTURE } from './src/lib/riskConfig.testSupport';
 import { withSwingExit } from './src/lib/swingExitConfig.testSupport';
-console.log(JSON.stringify({trading:withSwingExit(buildChampionTradingConfig(null)),risk:RISK_CONFIG_FIXTURE}));`,resolveDir:process.cwd(),loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false});
+console.log(JSON.stringify({trading:withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}})),risk:RISK_CONFIG_FIXTURE}));`,resolveDir:process.cwd(),loader:'ts'},bundle:true,platform:'node',format:'cjs',write:false});
 eval(r.outputFiles[0].text);
 """
     result = subprocess.run(['node', '-e', script], cwd=ROOT / 'worker', capture_output=True, text=True, check=True)

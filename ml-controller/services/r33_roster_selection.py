@@ -1,8 +1,8 @@
-"""R33 monthly roster selection: every candidate that passes one absolute per-model gate is in S.
+"""R33 monthly roster selection: an absolute per-model gate, then a bidirectional stepwise over its passers.
 
-Wei 2026-11-29 ("月訓的核心是全部都跑，有過的就入選"): no incumbent, no add/remove search, no top-k.
-Every candidate - the seven families of the cohort manifest (model_set) and the nine
-market-conditioner challengers of its windows (challenger_metrics) - faces the same gate:
+Wei 2026-11-29 ("月訓的核心是全部都跑，有過的就入選"): no incumbent, no top-k. Wei 2026-12-06 (receipt v2): the
+gate passers are the stepwise start and its only candidates (section "Stepwise" below). Every candidate - the families of the cohort manifest (model_set) and the
+allow-listed challengers of its windows (challenger_metrics, alpha_model_roster.R33_CHALLENGER_SLOTS) - faces the same gate:
 
 1. Leakage: every fold OOF attests train_label_known_max < test_start. A candidate with no OOF on a
    fold (a challenger the budget stopped, a family whose attestation is missing) is untestable and
@@ -15,7 +15,15 @@ market-conditioner challengers of its windows (challenger_metrics) - faces the s
 3. Tail guard (hard for every candidate): the last three folds' universe daily IC 90% HAC upper bound
    below zero, or fewer than three days, is out.
 
-S is the passing candidates in R33_SLOT_ORDER. The composite (equal-weight mean_z of S) must then pass
+Stepwise (v2): start S = the gate passers. Each round tries removals first (only while |S| > 1), then
+additions of passers outside S. A move qualifies when, on the paired common days of the composite
+(equal-weight mean_z) day series with and without the move, the daily pool IC difference has a 90% HAC
+lower bound > 0 AND the net-of-cost difference (C2 day series: crossfit picks above cost, mean excess
+minus cost) has a 90% HAC upper bound >= 0. The qualifying move with the largest mean IC difference is
+taken (ties: the larger model name, then the larger mean net difference); a move into a set already
+visited is not taken. Rounds repeat until a round changes nothing. Every evaluated move is in the receipt.
+
+S is the stepwise result in R33_SLOT_ORDER. The composite (equal-weight mean_z of S) must then pass
 the existing full-sample checks (r33_oof_checks inversion: daily IC > 0; isotonic top, C1, C2 mean - se
 > 0 at the trading:config round trip). An empty S or a failing composite is fail-closed: the receipt
 says so and nothing downstream (full-fit, calibration, cutover) runs, so serving stays unchanged.
@@ -35,9 +43,15 @@ import numpy as np
 import polars as pl
 from scipy.stats import spearmanr
 
-SCHEMA = "r33-roster-selection-v1"
+SCHEMA = "r33-roster-selection-v2"
+# Receipts a registered artifact may carry (selection_admission): v1 = gate only (2026-11/12 cohorts).
+SCHEMAS = ("r33-roster-selection-v1", SCHEMA)
+# The D1 evidence row (learning 0076 CHECK, worker modelRoster.ts) is unchanged: v2 only adds fields.
 EVIDENCE_SCHEMA = "r33-roster-selection-evidence-v1"
-RULE = "absolute-per-model-gate-v1"
+RULE = "absolute-per-model-gate-then-bidirectional-stepwise-v2"
+# The gate (and so its RW bootstrap seed) is unchanged from v1: the seed stays keyed to the v1 rule name.
+GATE_RULE = "absolute-per-model-gate-v1"
+STEPWISE_MAX_ROUNDS = 30
 ALPHA = 0.10
 HAC_LEVEL = 0.90
 RW_BOOTSTRAP = 2000
@@ -53,12 +67,20 @@ def rule() -> dict:
                 rw_family="testable_candidates_common_days", min_signal_days=MIN_SIGNAL_DAYS,
                 tail_guard=dict(folds=TAIL_FOLDS, statistic="universe_daily_ic_hac90_upper", fail_below=0.0,
                                 min_days=3),
+                gate_rule=GATE_RULE,
+                stepwise=dict(start="gate_passers", candidates="gate_passers", order="removals_then_additions",
+                              series="composite_equal_weight_mean_z_pool_day_series",
+                              qualify=dict(d_ic="paired_daily_pool_ic_hac90_lower", d_ic_above=0.0,
+                                           d_net="paired_daily_c2_net_of_cost_hac90_upper", d_net_at_least=0.0,
+                                           min_common_days=MIN_SIGNAL_DAYS),
+                              choose="max_mean_d_ic_then_model_name_then_mean_d_net", cycle_guard="visited_sets",
+                              max_rounds=STEPWISE_MAX_ROUNDS),
                 composite="equal_weight_mean_z", composite_checks="r33_oof_checks.inversion", gates=list(GATES))
 
 
 def selection_seed(manifest_checksum: str) -> int:
     """The RW bootstrap seed: a pure function of the cohort, so a rerun re-derives the same S."""
-    return int(hashlib.sha256(f"{RULE}:{manifest_checksum}".encode()).hexdigest()[:16], 16)
+    return int(hashlib.sha256(f"{GATE_RULE}:{manifest_checksum}".encode()).hexdigest()[:16], 16)
 
 
 # ------------------------------------------------------------------------------------------------ series
@@ -168,10 +190,11 @@ def fold_leakage(record: dict | None, folds) -> list[dict]:
 
 
 def _identity(model: str) -> dict:
-    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_VARIANT_CHALLENGER_BASE
     base = R33_CHALLENGER_BASE.get(model)
+    # A data variant (LightGBM_NOETF) reads no market block.
     return dict(model_name=model, family=base[0] if base else model, is_challenger=base is not None,
-                market_block=base[1] if base else None)
+                market_block=base[1] if base and model not in R33_VARIANT_CHALLENGER_BASE else None)
 
 
 def _stat(value):
@@ -332,6 +355,97 @@ def _composite(oof, pool_by_date, selected, round_trip_cost) -> dict:
                                  days_with_picks=scored["crossfit_above_cost"].get("days_with_picks")))
 
 
+# ------------------------------------------------------------------------------------------------ stepwise
+def composite_day_series(oof: pl.DataFrame, pool_by_date, models, round_trip_cost: float) -> tuple[dict, dict]:
+    """(daily pool IC, daily C2 net of cost) of the equal-weight mean_z composite of `models`, in
+    r33_oof_checks._score_checks order: IC = Spearman(score, excess) per pool day; net = mean excess of
+    the day's crossfit picks above cost, minus cost (a day without picks has no net value)."""
+    from services.alpha_model_roster import r33_slot_order
+    from services.r33_calibration_job import crossfit_expected_excess, pool_score_table
+    order = list(r33_slot_order(models))
+    table = pool_score_table(oof.filter(pl.col("model_name").is_in(order)), pool_by_date, models=order)
+    ic = {d: float(spearmanr(table["score"][r], table["excess"][r])[0]) for d, r in table["day_rows"].items()}
+    predicted, _ = crossfit_expected_excess(table)
+    net = {}
+    for d, r in table["day_rows"].items():
+        picks = table["excess"][r][predicted[r] > round_trip_cost]
+        if len(picks):
+            net[d] = float(picks.mean()) - round_trip_cost
+    return ic, net
+
+
+def paired_difference(a: dict, b: dict) -> dict:
+    """a - b on the common days where both are finite: mean and 90% HAC bounds (r33_oof_checks lag rule)."""
+    days = sorted(d for d in set(a) & set(b) if np.isfinite(a[d]) and np.isfinite(b[d]))
+    diff = np.array([a[d] - b[d] for d in days], dtype=float)
+    lo, hi = _hac_bounds(diff) if len(diff) >= MIN_SIGNAL_DAYS else (None, None)
+    return dict(days=len(days), mean=_stat(diff.mean()) if len(diff) else None, hac90_lower=_stat(lo), hac90_upper=_stat(hi))
+
+
+def _qualifies(d_ic: dict, d_net: dict) -> bool:
+    return (d_ic["hac90_lower"] is not None and d_ic["hac90_lower"] > 0
+            and d_net["hac90_upper"] is not None and d_net["hac90_upper"] >= 0)
+
+
+def stepwise_select(*, oof: pl.DataFrame, pool_by_date, passers, round_trip_cost: float,
+                    max_rounds: int = STEPWISE_MAX_ROUNDS) -> dict:
+    """Bidirectional stepwise from S = passers over the passers (rule() "stepwise"); every evaluated move
+    and every accepted step is recorded. `passers` non-empty."""
+    from services.alpha_model_roster import r33_slot_order
+    passers = list(r33_slot_order(passers))
+    cache: dict[tuple, tuple[dict, dict]] = {}
+
+    def series(models) -> tuple[dict, dict]:
+        key = tuple(r33_slot_order(models))
+        if key not in cache:
+            cache[key] = composite_day_series(oof, pool_by_date, key, round_trip_cost)
+        return cache[key]
+
+    def evaluate(action: str, model: str, current: list[str]) -> dict:
+        trial = [m for m in current if m != model] if action == "remove" else [*current, model]
+        new, old = series(trial), series(current)
+        d_ic, d_net = paired_difference(new[0], old[0]), paired_difference(new[1], old[1])
+        return dict(action=action, model=model, d_ic=d_ic, d_net=d_net, qualifies=_qualifies(d_ic, d_net),
+                    result=list(r33_slot_order(trial)))
+
+    current = list(passers)
+    seen = {tuple(current)}
+    rounds, steps, stop_reason = [], [], "round_cap"
+    for round_index in range(1, max_rounds + 1):
+        changed = False
+        record = dict(round=round_index, start=list(current), removals=[], additions=[], accepted=[])
+        for action in ("remove", "add"):
+            # Additions are tried from the set this round's removal left (a just-removed model included:
+            # adding it back returns to a visited set, which the cycle guard refuses).
+            pool_models = ((list(current) if len(current) > 1 else []) if action == "remove"
+                           else [m for m in passers if m not in current])
+            moves = [evaluate(action, m, current) for m in pool_models]
+            record["removals" if action == "remove" else "additions"] = moves
+            qualifying = [m for m in moves if m["qualifies"]]
+            if not qualifying:
+                continue
+            best = max(qualifying, key=lambda m: (m["d_ic"]["mean"], m["model"], m["d_net"]["mean"]
+                                                  if m["d_net"]["mean"] is not None else -math.inf))
+            result = tuple(best["result"])
+            if result in seen:
+                best_record = dict(action=action, model=best["model"], taken=False, reason="cycle_guard_set_visited")
+            else:
+                seen.add(result)
+                current = list(result)
+                changed = True
+                best_record = dict(action=action, model=best["model"], taken=True, reason=None)
+                steps.append(dict(round=round_index, action=action, model=best["model"], d_ic=best["d_ic"],
+                                  d_net=best["d_net"], qualifying=[m["model"] for m in qualifying], result=list(current)))
+            record["accepted"].append(best_record)
+        record["end"] = list(current)
+        rounds.append(record)
+        if not changed:
+            stop_reason = "no_qualifying_move"
+            break
+    return dict(start=list(passers), candidates=list(passers), final=list(r33_slot_order(current)), steps=steps,
+                rounds=rounds, stop_reason=stop_reason, evaluated_sets=len(cache))
+
+
 def _folds(oof: pl.DataFrame, attestations: dict[str, dict]) -> list[str]:
     """The OOF's folds in the families' test_start order."""
     starts = {}
@@ -416,7 +530,7 @@ def selection_admission(*, model_name: str, stamp: dict, resume: dict, contract_
         receipt = json.loads(receipt_bytes)
     except (TypeError, ValueError):
         return "roster_selection_receipt_unreadable"
-    if not isinstance(receipt, dict) or receipt.get("schema_version") != SCHEMA:
+    if not isinstance(receipt, dict) or receipt.get("schema_version") not in SCHEMAS:
         return "roster_selection_receipt_unreadable"
     if receipt.get("cohort_id") != cohort_id or receipt.get("manifest_checksum") != manifest_checksum:
         return "roster_selection_receipt_cohort_mismatch"
@@ -445,17 +559,22 @@ def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attes
     rng = np.random.default_rng(seed)
     passed, gate = per_model_gate(oof=oof, pool_by_date=pool_by_date, attestations=attestations,
                                   candidates=candidates, folds=folds, rng=rng, block_precheck=block_precheck)
-    composite = _composite(oof, pool_by_date, passed, round_trip_cost)
+    stepwise = (stepwise_select(oof=oof, pool_by_date=pool_by_date, passers=passed, round_trip_cost=round_trip_cost)
+                if passed else dict(start=[], candidates=[], final=[], steps=[], rounds=[],
+                                    stop_reason="not_evaluated_no_candidate_passed", evaluated_sets=0))
+    final = list(stepwise["final"])
+    composite = _composite(oof, pool_by_date, final, round_trip_cost)
     reasons = (["no_candidate_passed"] if not passed
                else [f"composite_{name}_failed" for name, c in composite["checks"].items() if not c["passed"]])
     status = "selected" if not reasons else "fail_closed"
     for model, row in gate["models"].items():
-        row["in_roster"] = status == "selected" and model in passed
+        row["in_roster"] = status == "selected" and model in final
+        row["stepwise_removed"] = model in passed and model not in final
     return _clean(dict(schema_version=SCHEMA, rule=rule(), seed=seed if isinstance(seed, int) else list(seed),
-                candidates=candidates, folds=folds, gate=gate, passed_per_model=passed,
+                candidates=candidates, folds=folds, gate=gate, passed_per_model=passed, stepwise=stepwise,
                 block_precheck=dict(sorted((m, r["block_precheck"]["reason"]) for m, r in gate["models"].items()
                                            if r["first_failed_gate"] == "block_precheck")),
-                selected=passed if status == "selected" else [], composite=composite, status=status,
+                selected=final if status == "selected" else [], composite=composite, status=status,
                 reasons=reasons, serving_at_selection=serving,
                 serving_kept=serving if status == "fail_closed" else None,
                 nested_report=dict(nested_report, report_only=True) if nested_report else None))
@@ -483,11 +602,21 @@ def evidence(receipt: dict) -> dict:
         cohort_id=receipt.get("cohort_id"), manifest_checksum=receipt.get("manifest_checksum"),
         knowledge_cutoff_date=receipt.get("knowledge_cutoff_date"), status=receipt["status"],
         reasons=receipt["reasons"], selected=receipt["selected"], passed_per_model=receipt["passed_per_model"],
+        stepwise=_stepwise_evidence(receipt.get("stepwise")),
         block_precheck=receipt.get("block_precheck") or {}, block_precheck_receipt=receipt.get("block_precheck_receipt"),
         rule=receipt["rule"], folds=receipt["folds"], signal_days=gate["signal_days"], rw_family=gate["rw_family"],
         candidates=[gate["models"][m] for m in receipt["candidates"]], composite=receipt["composite"],
         serving_at_selection=receipt.get("serving_at_selection"), serving_kept=receipt.get("serving_kept"),
         nested_report=receipt.get("nested_report")))
+
+
+def _stepwise_evidence(stepwise: dict | None) -> dict | None:
+    """The receipt's stepwise without the per-round move lists (the receipt keeps them; D1 gets the path)."""
+    if not isinstance(stepwise, dict):
+        return None
+    return dict(start=stepwise.get("start"), final=stepwise.get("final"), steps=stepwise.get("steps"),
+                stop_reason=stepwise.get("stop_reason"), rounds=len(stepwise.get("rounds") or []),
+                evaluated_sets=stepwise.get("evaluated_sets"))
 
 
 def serving_snapshot(query) -> dict | None:
@@ -507,20 +636,14 @@ def serving_snapshot(query) -> dict | None:
 
 
 # ------------------------------------------------------------------------------------------------ challengers
-# OOF-evidence-only arms (X-DEC-HY 2026-12-02: mkt18 = mkt16 + the HY credit proxy). The walk-forward runs their
-# slots (ml-service market_conditioner.OOF_ONLY_ARMS) and their fold evidence stays in the cohort manifest, but
-# they are never roster candidates: alpha_model_roster (L3 source identity) and the Worker roster do not know
-# the alias, so admitting one would need a new Paper grant.
-R33_OOF_ONLY_CHALLENGER_ARMS = ("mkt18",)
-R33_OOF_ONLY_CHALLENGER_SLOTS = frozenset(f"{short}_{arm}" for short in ("lgbm", "et", "tabm")
-                                          for arm in R33_OOF_ONLY_CHALLENGER_ARMS)
-
-
+# Retired challenger slots (alpha_model_roster.R33_RETIRED_CHALLENGER_SLOTS, Wei 2026-12-06): LightGBM_MKT9/16,
+# TabM_MKT0/16 and the former OOF-only LightGBM_MKT18/TabM_MKT18. A cohort trained before (2026-12) still holds
+# their fold evidence in its manifest; they are never roster candidates, so it is skipped, never read.
 def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str, dict]]:
     """Fold OOF rows and per-fold attestations of the cohort's market-conditioner challengers
     (windows[].challenger_metrics, GCS-only). Every ready artifact is checksum-verified and must name
     its own cohort, fold and challenger; a non-ready slot is recorded with its reason, never read."""
-    from services.alpha_model_roster import R33_CHALLENGER_SLOTS
+    from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
     from services.r33_monthly_lifecycle import _artifact_train_label_known_max
 
     cohort_id = str(manifest["cohort_id"])
@@ -532,7 +655,7 @@ def load_challenger_oof(manifest: dict, *, bucket) -> tuple[list[dict], dict[str
         source_cohort = str(window.get("source_cohort_id") or cohort_id)
         test_start = str((window.get("test_range") or [None])[0])[:10]
         for slot, metric in sorted((window.get("challenger_metrics") or {}).items()):
-            if slot in R33_OOF_ONLY_CHALLENGER_SLOTS:
+            if slot in R33_RETIRED_CHALLENGER_SLOTS:
                 continue  # evidence stays in the cohort manifest; never a roster candidate
             name = R33_CHALLENGER_SLOTS.get(slot)
             if name is None:

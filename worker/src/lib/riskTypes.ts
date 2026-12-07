@@ -35,7 +35,20 @@ export interface CircuitBreakerState {
   buyConfThreshold: number
   sellConfThreshold: number
   momentumZone?: MomentumZone
+  /** Total exposure E (merge A): market level target x account scale, pre-halt. riskChain is its only owner. */
   targetExposurePct?: number | null
+  /** The market level target E was scaled from (risk_config.portfolio.*TargetExposure). */
+  marketTargetExposurePct?: number | null
+  accountExposureScale?: number
+  exposureInputs?: Record<string, number>
+  exposureOwner?: string
+  /** A halting layer that still implies an exposure (P1 drawdown halt = circuit.mddMultFloor). A fail-closed
+   * halt leaves this unset and stays out of E. */
+  haltExposureScale?: number
+  /** Scale on the single-name cap of new buys only (riskChain NEW_BUY_SCALE_LAYERS: P7); 1 when none fired. */
+  newBuyNameScale?: number
+  /** What the account layers read up to (Wei 11/30: in session they see only what existed at today's open). */
+  accountRiskAsOf?: { sellsBefore: string | null; snapshotsBefore: string | null }
   deRiskExistingPositions?: boolean
   marketRiskLevel?: string | null
   marketRiskScore?: number | null
@@ -49,7 +62,7 @@ export interface CircuitBreakerState {
   marketRiskHmmLineage?: import('./hmmLifecycle').HmmLineage | null
   triggeredLayers?: string[]
   haltReasons?: string[]
-  /** Annotation-only evidence (e.g. P2 p2_evidence_stale); never changes thresholds. */
+  /** Annotation-only evidence (e.g. P7 p7_cohorts_insufficient); never changes thresholds. */
   evidenceNotes?: string[]
   marketRestrictionEvidence?: {owner:string;aggregation:string;components:Array<{id:string;halt:boolean;maxPositionPct:number;reason?:string}>}
 }

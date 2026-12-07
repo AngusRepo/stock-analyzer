@@ -74,3 +74,43 @@ def test_new_fold_collision_fails_closed() -> None:
         prepare_oof_manifest_publication(
             _manifest(reused=False, mean_ic=0.03), existing_manifest=existing
         )
+
+
+def test_evidence_revision_passes_the_reused_fold_source_check() -> None:
+    import json
+
+    from services.oof_forward_source_identity import verified_forward_source_version
+
+    existing = prepare_oof_manifest_publication(_manifest(mean_ic=0.01))["manifest"]
+    candidate = _manifest(mean_ic=0.01)
+    candidate["aggregate"]["challenger_promotion_evidence"] = {"Challenger": {"decision": "PASS"}}
+    revision = prepare_oof_manifest_publication(candidate, existing_manifest=existing)["manifest"]
+    stored = {"walk_forward/oof_cohorts/active8-oof-v5-test/manifest.json": json.dumps(existing)}
+
+    class Blob:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def download_as_text(self) -> str:
+            return stored[self.name]
+
+    class Bucket:
+        def blob(self, name: str) -> Blob:
+            return Blob(name)
+
+    window = revision["windows"][0]
+    assert window["source_manifest_checksum"] == existing["manifest_checksum"]
+    assert verified_forward_source_version(Bucket(), revision, window) == "active8-oof-v5-test-w0"
+
+
+def test_evidence_revision_id_covers_the_source_checksum() -> None:
+    first = prepare_oof_manifest_publication(_manifest(mean_ic=0.01))["manifest"]
+    other = prepare_oof_manifest_publication(_manifest(mean_ic=0.01) | {"note": "other base"})["manifest"]
+    candidate = _manifest(mean_ic=0.01)
+    candidate["aggregate"]["challenger_promotion_evidence"] = {"Challenger": {"decision": "PASS"}}
+    a = prepare_oof_manifest_publication(copy.deepcopy(candidate), existing_manifest=first)["manifest"]
+    b = prepare_oof_manifest_publication(copy.deepcopy(candidate), existing_manifest=other)["manifest"]
+    # The revision ID is content-addressed over what is published, source checksum included.
+    assert a["windows"][0]["source_manifest_checksum"] != b["windows"][0]["source_manifest_checksum"]
+    assert a["cohort_id"] != b["cohort_id"]
+    assert a["evidence_revision"]["candidate_checksum_before_revision_identity"].startswith(a["cohort_id"][-12:])

@@ -59,10 +59,8 @@ DEFAULT_ALPHA_POLICY: dict[str, Any] = {
         "slate_size": 10,
         "score_round_decimals": 1,
         "objective": "mean_variance_alpha_utility",
-        "alpha_strength": 1.0,
-        "risk_aversion": 2.0,
-        "turnover_penalty": 0.0,
-        "l2_penalty": 0.0,
+        # alpha_strength / risk_aversion / turnover_penalty / l2_penalty: policy v2 owns them in
+        # l4Distribution.constraints (NEW-H1f); like the Worker merge, no default fills them here.
         "utility_iterations": 180,
         "weights": {
             "bull": {
@@ -407,22 +405,13 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
         _coalesce(raw_alloc, "objective", "allocationObjective", "allocation_objective")
         or alloc_default["objective"]
     ).strip()
-    alpha_strength = max(0.0, _to_float(
-        _coalesce(raw_alloc, "alphaStrength", "alpha_strength"),
-        alloc_default["alpha_strength"],
-    ))
-    risk_aversion = max(0.0, _to_float(
-        _coalesce(raw_alloc, "riskAversion", "risk_aversion"),
-        alloc_default["risk_aversion"],
-    ))
-    turnover_penalty = max(0.0, _to_float(
-        _coalesce(raw_alloc, "turnoverPenalty", "turnover_penalty"),
-        alloc_default["turnover_penalty"],
-    ))
-    l2_penalty = max(0.0, _to_float(
-        _coalesce(raw_alloc, "l2Penalty", "l2_penalty"),
-        alloc_default["l2_penalty"],
-    ))
+    # NEW-H1f stage 1: a copy of a v2-owned knob is read back only while raw KV still holds it.
+    v2_owned_copies = {}
+    for key, camel in (("alpha_strength", "alphaStrength"), ("risk_aversion", "riskAversion"),
+                       ("turnover_penalty", "turnoverPenalty"), ("l2_penalty", "l2Penalty")):
+        raw_value = _coalesce(raw_alloc, camel, key)
+        if raw_value is not None:
+            v2_owned_copies[key] = max(0.0, _to_float(raw_value, 0.0))
     utility_iterations = int(max(40, min(500, _to_float(
         _coalesce(raw_alloc, "utilityIterations", "utility_iterations"),
         alloc_default["utility_iterations"],
@@ -620,10 +609,7 @@ def normalize_alpha_policy(raw: dict | None = None) -> dict[str, Any]:
             "slate_size": slate_size,
             "score_round_decimals": score_round_decimals,
             "objective": allocation_objective,
-            "alpha_strength": alpha_strength,
-            "risk_aversion": risk_aversion,
-            "turnover_penalty": turnover_penalty,
-            "l2_penalty": l2_penalty,
+            **v2_owned_copies,
             "utility_iterations": utility_iterations,
             "opb_arm_prior": opb_arm_prior,
             "weights": weights,

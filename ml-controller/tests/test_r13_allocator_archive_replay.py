@@ -65,10 +65,12 @@ def test_measured_times_each_solve_at_the_budget_and_restores_the_runtime():
     assert calls[0]['status'] == 'plan' and calls[0]['seconds'] >= 0 and calls[0]['rounds'] >= 1
     assert calls[0]['aud17_sold_to_zero'] == ['B']  # below min_weight and not worth raising
 
+    # Locked floor (RISK-E-SINGLE-OWNER, Wei 11/30): a locked holding above the cap keeps the plan; the
+    # unlocked name gets no room and the de-risk owner, not the allocator, takes the locked one down to E.
     replay, calls = tool.measured(lambda: runtime.allocate(**_kwargs(exposure_cap=.2)), module, runtime, 7.)
-    with pytest.raises(ValueError):
-        replay()
-    assert calls[0]['status'] == 'error' and calls[0]['aud1_locked_over_cap']
+    replay()
+    assert calls[0]['status'] == 'plan' and calls[0]['aud1_locked_over_cap']
+    assert calls[0]['exposure_after'] == pytest.approx(.3) and calls[0]['positions_after'] == 1
     assert runtime.allocate is real
 
 
@@ -138,12 +140,13 @@ def test_replay_date_reports_a_refusal_without_repairing_it():
                                                      {'weights': {}, 'l3_identity': 'l3', 'opb': {'arm_id': 'tight'}}),
         allocate_module=l4_portfolio, runtime_module=runtime, is_v2=lambda policy: False)
     budget = report['budgets'][0]
-    assert budget['run_error'].startswith('ValueError') and budget['solves'][0]['aud1_zero_cap_with_locked']
+    # Since the locked floor the zero-cap day with a locked holding is a plan, still flagged as AUD-1.
+    assert 'run_error' not in budget and budget['solves'][0]['aud1_zero_cap_with_locked']
     assert report['consistency'] == 'not_applicable:v1_context' and budget['matches_stored'] is None
     assert report['forced_arm'] is None, 'a v1 day is never forced, even with OPB enabled'
     summary = tool.summarize([report])['budget_30s']
-    assert summary['aud1_zero_cap_with_locked_days'] == 1 and summary['days_refused'] == 1
-    assert summary['not_comparable'] == 1 and sum(summary['allocate_errors'].values()) == 1
+    assert summary['aud1_zero_cap_with_locked_days'] == 1 and summary['days_refused'] == 0
+    assert summary['not_comparable'] == 1 and sum(summary['allocate_errors'].values()) == 0
 
 
 def test_a_refusal_outside_allocate_is_counted():

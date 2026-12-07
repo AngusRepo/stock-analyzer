@@ -11,7 +11,9 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+// The allocator adapter plans from the frozen v1 source policy, then migrates it to v2.
+const V1_SOURCE_CONSTRAINTS={exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5}
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -61,7 +63,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     f.sqls.learning.exec("CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)")
     const l3={artifact_id:'l3-fixture',cohort_id:'cohort-fixture',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
     f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-    f.cfg.l4Distribution={scope:'private_research',constraints:{exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5},artifact:{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3}} as any
+    useV2PrivatePolicy(f.cfg,{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3})
     f.kvs.set('trading:config',JSON.stringify(f.cfg)); invalidateConfigCache()
     const account=(await withPaperExecutionScope(f.ports,()=>captureL4AccountContext(f.env,'2026-09-11'))).result
     assert.equal(account.risk_limits.buys_halted,false)
@@ -74,7 +76,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
       const script=fileURLToPath(new URL('../../../ml-controller/tests/l4_native_chain_allocator.py',import.meta.url))
       const result=spawnSync(python,['-B',script],{input:JSON.stringify({account:context,identity:l3,hmm_lineage:hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!)),model_family:modelFamily,
         reward_ledger:f.sqls.paper.prepare('SELECT payload_json FROM l4_policy_account_rewards_v1 WHERE known_date < ?').all(context.signal_date).map(row=>JSON.parse(String(row.payload_json))),
-        constraints:{...f.cfg.l4Distribution!.constraints,buy_cost:.001425,sell_cost:.004425,name_cap:cap}}),encoding:'utf8',maxBuffer:16*1024*1024})
+        constraints:{...V1_SOURCE_CONSTRAINTS,buy_cost:.001425,sell_cost:.004425,name_cap:cap}}),encoding:'utf8',maxBuffer:16*1024*1024})
       assert.equal(result.status,0,result.stderr)
       const parsed=JSON.parse(result.stdout.split('\n').find(line=>line.startsWith('{"policy"'))!)
       f.cfg.l4Distribution=parsed.policy
@@ -115,7 +117,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     f.sqls.paper.exec("DELETE FROM paper_daily_snapshots WHERE date='2026-09-11'")
     f.sqls.paper.exec("DELETE FROM paper_orders WHERE id=900")
     // AUD-20: a holding with no broker quote and no previous-session (09-11) close never gets an older close
-    // (09-10) as its mark: new buys stop. In this chain the earlier holding-risk gate stops them first.
+    // (09-10) as its mark: new buys stop. PAPER-EXEC-FILL-GAP E4: this valuation is the only owner of that block.
     f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(2,'1101','stale','TWSE')")
     f.sqls.market.exec("INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(2,'2026-09-10',30,30,30,30,30,1000)")
     f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost) VALUES(1,'1101','stale',1000,30)")
@@ -123,7 +125,7 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,0)
     const blocked=f.sqls.paper.prepare("SELECT symbol,reason,detail_json FROM paper_execution_events WHERE event_type='paper_order' AND status='blocked'").all() as any[]
-    assert.deepEqual(blocked.map(row=>[row.symbol,row.reason]),[['2330','holding_risk_evidence_unavailable']])
+    assert.deepEqual(blocked.map(row=>[row.symbol,row.reason]),[['2330','intraday_nav_marks_missing']])
     assert.deepEqual(JSON.parse(blocked[0].detail_json).missing_symbols,['1101'])
     f.sqls.paper.exec("DELETE FROM paper_execution_events")
     f.sqls.paper.exec("DELETE FROM paper_positions WHERE symbol='1101'")
@@ -287,16 +289,15 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
     await withPaperExecutionScope(f.ports,()=>settlePaperT2(f.env))
     assert.equal(f.sqls.paper.prepare('SELECT cash FROM paper_accounts WHERE id=1').get()?.cash,969667)
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_settlements WHERE settled=0').get()?.n,0)
-    // The closed account receipt, with its original policy identity, reaches native OPB.
-    // Unchanged price/risk input is synthetic; the reward itself comes from actual fills.
+    // Policy v2 OPB (NEW-H1f retired v1 in the Worker) learns only from nightly paired-replay deltas, not from
+    // one account reward: with no paired evidence the next plan stays on base and fabricates no prior.
+    // v2 learning itself is covered by ml-controller tests/test_l4_opb_v2.py.
     const learned=allocateNative({...nextAccount,signal_date:'2026-09-16',nav:999667,available_cash:969667,
       holdings:[{symbol:'2330',shares:1500,market_value:30000,sector:'TECH'}]},.03001)
-    assert.equal(learned.plan.opb.status,'learned_policy')
-    assert.notEqual(learned.plan.opb.arm_id,'base')
-    assert.equal(Object.keys(learned.plan.opb.arm_statistics).length,6)
-    assert.equal(learned.plan.opb.samples,1)
+    assert.equal(learned.plan.opb.status,'cold_start_base')
+    assert.equal(learned.plan.opb.arm_id,'base')
     assert.equal(learned.plan.opb.fabricated_prior_samples,0)
-    assert.equal(learned.plan.opb.arm_statistics.base.reward_mean,reward.reward)
+    assert.ok(Object.values(learned.plan.opb.arm_statistics).every((stat:any)=>stat.samples===0))
     assert.ok(f.artifacts.size>0)
     // A corrupt L4 target cannot suppress the original holding-risk exit owner.
     // This explicit synthetic stop acts on the position created by the real entry/ledger above.

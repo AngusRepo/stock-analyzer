@@ -35,6 +35,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import sys
 from urllib.parse import quote
 
@@ -66,8 +67,27 @@ def _kv_write(key, value):
                      headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']})
     if result['http_status'] != 200 or not result['body'].get('success'):
         raise RuntimeError('kv_write_failed:' + key)
-    if _kv_read(key) != value:
+    if not _kv_readback_eventually(key, value):
         raise RuntimeError('kv_readback_failed:' + key)
+
+
+KV_READBACK_WINDOW_SECONDS = 90
+KV_READBACK_INTERVAL_SECONDS = 5
+
+
+def _kv_readback_eventually(key, value, *, read=None, window=KV_READBACK_WINDOW_SECONDS,
+                            interval=KV_READBACK_INTERVAL_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """True once the key reads back as `value`. The KV REST read is edge-cached for about a minute
+    after the last read and every write here follows a read of the same key, so the first readback
+    can return the old value (2026-12-07 kv-config: snapshot index); read again until `window` passed."""
+    read = read or _kv_read
+    deadline = clock() + window
+    while True:
+        if read(key) == value:
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(interval)
 
 
 def _snapshot_config(before, after, source):

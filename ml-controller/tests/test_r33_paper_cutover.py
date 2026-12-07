@@ -365,6 +365,48 @@ def test_the_first_r33_plan_closes_normally_after_the_cutover(monkeypatch):
         {'l3_identity': IDENTITY, 'signal_date': '2026-11-10'})]
 
 
+def _activated_prior(approval, replaced_identity):
+    """The cutover's prior is a staged policy activation (P1) whose own prior ran the replaced policy."""
+    p1 = deepcopy(approval['prior_runtime_approval'])
+    replaced = deepcopy(p1)
+    replaced['configuration']['trading_config']['l4Distribution']['opb']['approved_policy_identity'] = replaced_identity
+    p1['approved_l4_execution_policy_change'] = {'activation_checksums': ['a' * 64]}
+    p1['prior_runtime_approval'] = replaced
+    approval['prior_runtime_approval'] = p1
+    return approval
+
+
+def test_cutover_night_after_a_same_day_policy_activation_closes_the_replaced_policy_plan(monkeypatch):
+    """12/07: OPB v3 (P1) activated in the afternoon, cutover at night; the night's plan was sealed under v2."""
+    from services import l4_oof_lifecycle
+    approval, admission, _, _ = _grant(monkeypatch)
+    approval = _activated_prior(approval, 'e1' * 32)
+    plan = _old_plan()
+    plan['policy_identity'] = 'e1' * 32
+    config, paper, _ = _closure_env(monkeypatch, approval, admission, plan)
+    closure = l4_oof_lifecycle.daily_plan_closure(config, '2026-11-09', paper)
+    assert closure['superseded_by_cutover']['superseded_plan_policy_identity'] == 'e1' * 32
+    # P1's own policy still closes; any other policy still fails closed.
+    config, paper, _ = _closure_env(monkeypatch, approval, admission, _old_plan())
+    assert l4_oof_lifecycle.daily_plan_closure(config, '2026-11-09', paper)['superseded_by_cutover']
+    plan['policy_identity'] = 'q' * 64
+    config, paper, _ = _closure_env(monkeypatch, approval, admission, plan)
+    with pytest.raises(ValueError, match='l4_daily_plan_model_changed'):
+        l4_oof_lifecycle.daily_plan_closure(config, '2026-11-09', paper)
+
+
+def test_replaced_policy_is_accepted_only_behind_a_policy_activation_grant(monkeypatch):
+    from services import l4_oof_lifecycle
+    approval, admission, _, _ = _grant(monkeypatch)
+    approval = _activated_prior(approval, 'e1' * 32)
+    approval['prior_runtime_approval'].pop('approved_l4_execution_policy_change')
+    plan = _old_plan()
+    plan['policy_identity'] = 'e1' * 32
+    config, paper, _ = _closure_env(monkeypatch, approval, admission, plan)
+    with pytest.raises(ValueError, match='l4_daily_plan_model_changed'):
+        l4_oof_lifecycle.daily_plan_closure(config, '2026-11-09', paper)
+
+
 def test_superseded_closure_names_only_the_plan_for_that_signal_date(monkeypatch):
     approval, admission, _, _ = _grant(monkeypatch)
     _closure_env(monkeypatch, approval, admission, _old_plan())

@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { lazy, Suspense, useEffect, useMemo } from 'react'
 import { Database, ExternalLink, RefreshCw } from 'lucide-react'
 import AppShell from '@/components/AppShell'
-import { dataQualityApi, type DataQualityCheck, type V41DataRuntimeStatus } from '@/lib/api'
+import { dataQualityApi, type DataQualityCheck } from '@/lib/api'
 import { queryTtl } from '@/lib/queryPolicy'
 import {
   WorkstationPageTitle,
@@ -14,6 +14,7 @@ import {
 import { STATUS_CHIP, TW_COLORS } from '@/lib/colorTokens'
 import { StatusIcon } from '@/components/ui/status'
 import { humanSource, humanStatus } from '@/lib/humanLabels'
+import { formatTwDateTimeShort, formatTwTime } from '@/lib/twTime'
 
 const DataQualityTrendChart = lazy(() => import('@/components/charts/DataQualityTrendChart'))
 
@@ -47,12 +48,61 @@ function plainId(value: unknown): string {
   return String(value ?? '').replace(/_/g, ' ')
 }
 
+const METRIC_PREVIEW_LIMIT = 4
+const METRIC_VALUE_MAX_CHARS = 80
+
+function clipText(text: string): string {
+  return text.length > METRIC_VALUE_MAX_CHARS ? `${text.slice(0, METRIC_VALUE_MAX_CHARS - 1)}…` : text
+}
+
+// 單一值；字串超過 80 字才截斷。
+function scalarText(value: unknown): string | null {
+  if (value === null || value === undefined) return '無'
+  if (typeof value === 'number') return String(Number(value.toFixed(4)))
+  if (typeof value === 'string' || typeof value === 'boolean') return clipText(plainId(value))
+  return null
+}
+
+// 只列放得進 80 字的完整項目，其餘報「另 N 項」，不在項目中間截斷（只有第一項本身就超過 80 字時例外）。
+function joinWithinLimit(items: string[]): string {
+  const shown: string[] = []
+  let length = 0
+  for (const item of items) {
+    const next = length + (shown.length ? 2 : 0) + item.length
+    if (shown.length && next > METRIC_VALUE_MAX_CHARS) break
+    shown.push(item)
+    length = next
+  }
+  const hidden = items.length - shown.length
+  return hidden > 0 ? `${shown.join(', ')}, 另 ${hidden} 項` : shown.join(', ')
+}
+
+// 陣列與物件攤成一行可讀文字；裡面還有巢狀結構時只報項數。
+function metricValueText(value: unknown): string {
+  const scalar = scalarText(value)
+  if (scalar !== null) return scalar
+  if (Array.isArray(value)) {
+    if (!value.length) return '無'
+    const items = value.map(scalarText)
+    return items.every((item) => item !== null) ? joinWithinLimit(items as string[]) : `${value.length} 項`
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+  if (!entries.length) return '無'
+  const pairs = entries.map(([key, inner]) => {
+    const text = scalarText(inner)
+    return text === null ? null : `${plainId(key)} ${text}`
+  })
+  return pairs.every((pair) => pair !== null) ? joinWithinLimit(pairs as string[]) : `${entries.length} 項`
+}
+
 function metricSummary(check: DataQualityCheck): string {
   if (!check.metrics) return 'no metrics'
-  return Object.entries(check.metrics)
-    .slice(0, 4)
-    .map(([key, value]) => `${plainId(key)}: ${typeof value === 'number' ? Number(value.toFixed(4)) : plainId(typeof value === 'object' && value !== null ? '…' : value)}`)
-    .join(' / ')
+  const entries = Object.entries(check.metrics)
+  const shown = entries
+    .slice(0, METRIC_PREVIEW_LIMIT)
+    .map(([key, value]) => `${plainId(key)}: ${metricValueText(value)}`)
+  const hidden = entries.length - shown.length
+  return hidden > 0 ? `${shown.join(' / ')} / 另 ${hidden} 項` : shown.join(' / ')
 }
 
 function MiniBar({ tone, value }: { tone: WorkstationTone; value: number }) {
@@ -80,62 +130,17 @@ function DataQualityMetric({ label, value, tone, detail }: { label: string; valu
   )
 }
 
-function DataRuntimeSourcePanel({ runtime }: { runtime?: V41DataRuntimeStatus }) {
-  type SourcePanelRow = NonNullable<V41DataRuntimeStatus['source_coverage']>[number]
-  const coverageRows = runtime?.source_coverage ?? []
-  const canonical = runtime?.canonical_rows
-  const legacyRows = runtime?.source_quality_metrics ?? []
-  const sources = ['ptt', 'anue', 'd1_news', 'finlab', 'official_rss', 'company_ir_rss', 'gdelt_events']
-  const fallbackRows: SourcePanelRow[] = legacyRows.map((row) => ({
-    source: row.source,
-    role: row.dataset,
-    rows: row.latest_materialization ? 1 : 0,
-    freshness_status: row.freshness_status,
-    missing_rate: row.missing_rate,
-    duplicate_rate: row.duplicate_rate,
-    entity_link_confidence: row.entity_link_confidence,
-    latest_materialization: row.latest_materialization,
-    decision_effect: 'quality_metric_only',
-    runtime_state: row.latest_materialization ? 'production' : 'missing',
-  }))
-  const sourceCounts = new Map<string, SourcePanelRow>(
-    coverageRows.length
-      ? coverageRows.map((row) => [row.source, row])
-      : fallbackRows.map((row) => [row.source, row]),
-  )
+const GRAFANA_EXECUTION_QUALITY_URL = 'https://narrowpeacock3250.grafana.net/d/sv-health'
 
+// FinLab 落地與資料來源品質改由 Grafana ② 執行品質呈現（舊卡週末 rows=0 仍標通過，已退役）。
+function SourceQualityMovedNotice() {
   return (
-    <WorkstationPanel title="FinLab Dagster Data Quality" kicker="source coverage, freshness, missing, duplicate, schema drift">
-      <div className="grid gap-px bg-[#263247] lg:grid-cols-[minmax(0,1fr)_300px]">
-        <div className="grid gap-px bg-[#263247] md:grid-cols-2 xl:grid-cols-4">
-          {sources.map((source) => {
-            const row = sourceCounts.get(source)
-            const missing = row ? Math.round(row.missing_rate * 100) : 100
-            const duplicate = row ? Math.round(row.duplicate_rate * 100) : 0
-            const tone: WorkstationTone = !row || row.runtime_state === 'missing' ? 'warn' : missing < 20 ? 'ok' : 'warn'
-            return (
-              <div key={source} className="bg-[#05070c] p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="min-w-0 break-words sv-num text-xs normal-case text-slate-100">{plainId(source)}</p>
-                  <DqStatusPill tone={tone} raw={row?.freshness_status} />
-                </div>
-                <MiniBar tone={tone} value={row ? Math.max(0, 100 - missing) : 0} />
-                <p className="mt-2 text-xs leading-4 text-muted-foreground">
-                  rows {row?.rows ?? 0} / missing {missing}% / dup {duplicate}%
-                </p>
-                <p className="mt-1 break-words text-xs text-muted-foreground">{plainId(row?.role ?? 'not wired')} / {plainId(row?.decision_effect ?? 'no effect')}</p>
-                <p className="mt-1 break-all text-xs text-muted-foreground">{plainId(row?.latest_materialization ?? 'no materialization')}</p>
-              </div>
-            )
-          })}
-        </div>
-        <aside className="grid gap-2 bg-[#070a10] p-3 text-xs">
-          <DataQualityMetric label="Theme Signals" value={String(runtime?.theme_signals?.total ?? 0)} tone={(runtime?.theme_signals?.total ?? 0) > 0 ? 'ok' : 'warn'} detail={`${runtime?.theme_signals?.sources ?? 0} sources`} />
-          <DataQualityMetric label="Canonical Rows" value={String((canonical?.market_daily ?? 0) + (canonical?.chip_daily ?? 0) + (canonical?.revenue_monthly ?? 0))} tone={(canonical?.market_daily ?? 0) > 0 ? 'ok' : 'warn'} detail={`price ${canonical?.market_daily ?? 0} / chip ${canonical?.chip_daily ?? 0} / revenue ${canonical?.revenue_monthly ?? 0}`} />
-          <DataQualityMetric label="Gap Fill" value={String(runtime?.gap_fill_candidates?.total ?? 0)} tone={(runtime?.gap_fill_candidates?.quarantined ?? 0) > 0 ? 'warn' : 'info'} detail={`candidate ${runtime?.gap_fill_candidates?.candidates ?? 0} / quarantine ${runtime?.gap_fill_candidates?.quarantined ?? 0}`} />
-        </aside>
-      </div>
-    </WorkstationPanel>
+    <p className="flex flex-wrap items-center gap-1 border border-[#263247] bg-[#05070c] px-3 py-2 text-xs text-muted-foreground">
+      FinLab 落地與資料來源品質已移到
+      <a href={GRAFANA_EXECUTION_QUALITY_URL} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200">
+        Grafana ② 執行品質 <ExternalLink className="h-3 w-3" />
+      </a>
+    </p>
   )
 }
 
@@ -246,11 +251,6 @@ export default function DataQualityPage() {
     queryFn: () => dataQualityApi.status(),
     staleTime: queryTtl.realtime,
   })
-  const runtime = useQuery({
-    queryKey: ['data-quality', 'v4-1-runtime'],
-    queryFn: () => dataQualityApi.v41RuntimeStatus(),
-    staleTime: queryTtl.realtime,
-  })
 
   const report = quality.data
   const checks = report?.checks ?? []
@@ -264,6 +264,8 @@ export default function DataQualityPage() {
   const warnCount = checks.filter((check) => check.status === 'warn').length
   const failCount = checks.filter((check) => check.status === 'fail').length
   const trustScore = scoreFromChecks(checks)
+  // 解析失敗時 detail 退回原字串，不顯示「台北時間 -」。
+  const generatedTw = formatTwDateTimeShort(report?.generated_at, '')
   const reportTone: WorkstationTone = !checks.length ? 'neutral' : failCount ? 'error' : warnCount ? 'warn' : 'ok'
 
   useEffect(() => {
@@ -307,7 +309,7 @@ export default function DataQualityPage() {
           <DataQualityMetric label="Trust Score" value={checks.length ? `${trustScore}%` : 'N/A'} tone={reportTone} detail={`date ${report?.date ?? '-'}`} />
           <DataQualityMetric label="Checks" value={String(checks.length)} tone={reportTone} detail={`ok ${okCount} / warn ${warnCount} / fail ${failCount}`} />
           <DataQualityMetric label="Actionable Gaps" value={String(gaps.length)} tone={!checks.length ? 'neutral' : gaps.length ? 'warn' : 'ok'} detail={gaps.length ? 'fail/warn first' : checks.length ? 'no active gap' : 'no report'} />
-          <DataQualityMetric label="Generated" value={report?.generated_at ? report.generated_at.slice(11, 16) : '-'} tone="info" detail={report?.generated_at ?? 'not generated'} />
+          <DataQualityMetric label="Generated" value={formatTwTime(report?.generated_at)} tone="info" detail={generatedTw ? `台北時間 ${generatedTw}` : report?.generated_at || 'not generated'} />
         </section>
 
         <Suspense fallback={<div className="min-h-80 rounded-2xl border border-[#3a3125] bg-[#171714]/86" />}>
@@ -318,7 +320,7 @@ export default function DataQualityPage() {
           />
         </Suspense>
 
-        <DataRuntimeSourcePanel runtime={runtime.data} />
+        <SourceQualityMovedNotice />
 
         <MarketMaterializationPanel checks={checks} />
 

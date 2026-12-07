@@ -470,41 +470,6 @@ export const dataQualityApi = {
     const query = params.toString()
     return get<DataQualityReport>(`/admin/data-quality/status${query ? `?${query}` : ''}`)
   },
-  v41RuntimeStatus: (date?: string) => get<V41DataRuntimeStatus>(`/dashboard/v4/data-runtime/status${date ? `?date=${date}` : ''}`),
-}
-
-export type V41DataRuntimeStatus = {
-  date: string
-  schema_version: string
-  theme_signals?: { total: number; sources: number; latest_generated_at: string | null }
-  stock_theme_features?: { total: number; symbols: number; latest_generated_at: string | null }
-  external_evidence?: { total: number; accepted: number; rejected: number; latest_published_at: string | null }
-  finlab_backfill?: Record<string, unknown> | null
-  source_diff?: { total: number; missing_in_stockvision: number; value_conflicts: number; latest_generated_at: string | null }
-  gap_fill_candidates?: { total: number; candidates: number; quarantined: number; latest_generated_at: string | null }
-  canonical_rows?: { market_daily: number; chip_daily: number; revenue_monthly: number }
-  source_quality_metrics?: Array<{
-    source: string
-    dataset: string
-    freshness_status: string
-    missing_rate: number
-    duplicate_rate: number
-    schema_drift_status: string
-    entity_link_confidence: number | null
-    latest_materialization: string | null
-  }>
-  source_coverage?: Array<{
-    source: string
-    role: string
-    rows: number
-    freshness_status: string
-    missing_rate: number
-    duplicate_rate: number
-    entity_link_confidence: number | null
-    latest_materialization: string | null
-    decision_effect: string
-    runtime_state: 'production' | 'paper_active' | 'formal_shadow' | 'missing'
-  }>
 }
 
 export type DashboardV4ChartPacket = {

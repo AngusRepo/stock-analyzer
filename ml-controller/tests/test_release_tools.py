@@ -102,14 +102,49 @@ def test_controller_unit_follows_the_dockerfile_and_modal_inputs(path, deploys):
     assert release.controller_inputs_changed([path], DOCKERFILE, MODAL) is deploys
 
 
+def test_monitoring_worker_paths_are_not_controller_inputs_while_nothing_imports_them():
+    assert release.monitoring_isolated(ROOT)
+    for path in ('worker/src/monitoring/cicd.ts', 'worker/src/monitoring/index.ts', 'worker/wrangler.monitoring.toml'):
+        assert release.controller_inputs_changed([path], DOCKERFILE, MODAL) is True      # COPY worker/ still matches
+        assert release.controller_inputs_changed([path], DOCKERFILE, MODAL, True) is False
+    for path in ('worker/src/lib/marketScreener.ts', 'worker/wrangler.toml', 'worker/package.json', 'worker/tsconfig.json'):
+        assert release.controller_inputs_changed(['worker/src/monitoring/cicd.ts', path], DOCKERFILE, MODAL, True) is True
+
+
+def test_monitoring_isolated_turns_false_once_worker_source_imports_it(tmp_path):
+    def write(rel, text):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text, encoding='utf-8')
+    write('worker/src/monitoring/m.ts', 'export const m = 1\n')
+    write('worker/src/monitoring/n.ts', "import { x } from '../lib/b'\n")      # monitoring -> lib is fine
+    write('worker/src/lib/a.ts', "import { x } from './b'\n")
+    write('worker/src/lib/b.ts', 'export const x = 1\n')
+    write('worker/src/lib/a.test.ts', "import { m } from '../monitoring/m'\n")  # tests are not in the image's reach
+    assert release.monitoring_isolated(tmp_path)
+    for text in ("export { m } from '../monitoring/m'\n",                        # re-export
+                 "const m = await import('../monitoring/m')\n",                  # dynamic
+                 "import '../monitoring/m'\n",                                   # side effect
+                 "import { m } from '../monitoring/m.js'\n",                     # .js specifier
+                 "import { h } from './h.testSupport'\n"):                       # through test support
+        write('worker/src/lib/h.testSupport.ts', "export { m as h } from '../monitoring/m'\n")
+        write('worker/src/lib/b.ts', text)
+        assert not release.monitoring_isolated(tmp_path), text
+    write('worker/src/lib/b.ts', 'export const x = 1\n')
+    assert release.monitoring_isolated(tmp_path)                                 # unreached test support
+
+
 def test_plan_diffs_against_live_and_fails_closed_off_main(monkeypatch):
     head, live = 'b' * 40, SHA
     calls = {'rev-parse': head, 'ls-remote': head + '\trefs/heads/main', 'diff': 'ml-controller/services/x.py'}
-    monkeypatch.setattr(release, 'repo_git', lambda *a: calls[a[0]])
+    seen = []
+    monkeypatch.setattr(release, 'repo_git', lambda *a: seen.append(a) or calls[a[0]])
     monkeypatch.setattr(release, 'is_ancestor', lambda old, new: True)
     assert release.plan('changed', live) == {'controller': 'true', 'live_sha': live, 'gate_base': live}
+    assert ('diff', '--name-only', '--no-renames', live, head) in seen         # a move out counts by its old path
     calls['diff'] = 'schemas/x.json'                                           # Modal-only input
     assert release.plan('changed', live)['controller'] == 'true'
+    calls['diff'] = 'worker/src/monitoring/cicd.ts\nworker/wrangler.monitoring.toml'  # #445: monitoring Worker only
+    assert release.plan('changed', live)['controller'] == 'false'
     calls['diff'] = 'frontend/src/main.tsx'
     assert release.plan('changed', live)['controller'] == 'false'
     assert release.plan('controller', live)['controller'] == 'true'

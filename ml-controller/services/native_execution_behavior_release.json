@@ -5,7 +5,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-07 AskUserQuestion: go，現在上（07:00 停損）; P7 新買保底最小下單額 30k，不得變成停買",
+  "authorization": "Wei 2026-12-07 AskUserQuestion: go，今天上 OPB v3 (Recommended); family_error_rate 0.10 (Recommended); min_exposure_ratio 0.3 (Recommended); 其餘照現值，60 session 後重跑 (Recommended); warm start 開，promotion 後先 dry-run 回報 (Recommended)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:p7floor-20261207"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:opbv3-20261207",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:opbv3-20261207-p1"
+  ]
 }

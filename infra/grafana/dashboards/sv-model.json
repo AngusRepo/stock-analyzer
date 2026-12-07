@@ -1566,12 +1566,17 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([{ 'pass': $string($count(rows[gate_decision in ['STRONG_PASS', 'PASS']])) & '／' & $string(model_count),\n      'next': next_monthly_run.repo_desired_state = 'PAUSED' ? '暫停'\n  : next_monthly_run.next_run_at ? $fromMillis($toMillis(next_monthly_run.next_run_at), '[M01]/[D01]', '+0800') : '—' }])",
+     "root_selector": "([{ 'pass': $string($count(rows[gate_decision in ['STRONG_PASS', 'PASS']])) & '／' & $string(model_count),\n      'none': $count(rows) - $count(rows[$type(gate_decision) = 'string']), 'next': next_monthly_run.repo_desired_state = 'PAUSED' ? '暫停'\n  : next_monthly_run.next_run_at ? $fromMillis($toMillis(next_monthly_run.next_run_at), '[M01]/[D01]', '+0800') : '—' }])",
      "columns": [
       {
        "selector": "pass",
        "text": "閘門通過",
        "type": "string"
+      },
+      {
+       "selector": "none",
+       "text": "無紀錄",
+       "type": "number"
       },
       {
        "selector": "next",
@@ -1600,7 +1605,8 @@
       "renameByName": {},
       "indexByName": {
        "閘門通過": 0,
-       "下次月訓": 1
+       "無紀錄": 1,
+       "下次月訓": 2
       }
      }
     }
@@ -1655,6 +1661,34 @@
       "matcher": {
        "id": "byName",
        "options": "閘門通過"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "無紀錄"
       },
       "properties": [
        {
@@ -2231,7 +2265,7 @@
   {
    "type": "table",
    "title": "模型名冊",
-   "description": "上線中的模型名冊與各模型最近一次月訓的上線判定。閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。狀態＝模型登錄表的狀態。點模型名稱看版本與訓練資料日。",
+   "description": "上線中的模型名冊與各模型最近一次月訓的上線判定。閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。狀態＝模型登錄表的狀態。閘門寫「無紀錄」＝上線那次月訓的登錄表裡找不到這個模型的紀錄，IC 與狀態也就沒有值。點模型名稱看版本與訓練資料日。",
    "gridPos": {
     "x": 0,
     "y": 18,
@@ -2248,7 +2282,7 @@
      "type": "json",
      "parser": "backend",
      "format": "table",
-     "root_selector": "([rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null),\n      'state': ($w := $lookup({\"production\":\"上線\",\"approved\":\"已核准\",\"archived\":\"已封存\",\"shadowing\":\"影子中\",\"approval_required\":\"待核准\",\"rejected\":\"被拒\",\"offline_failed\":\"離線未過\",\"registration_failed\":\"註冊失敗\"}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,\n      'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }])",
+     "root_selector": "([rows.{ 'model': model_name, 'gate': gate_decision ? gate_decision : 'NO_RECORD', 'ic': ($type(oos_ic) = 'number' ? $string($round(oos_ic, 3)) : null),\n      'state': ($w := $lookup({\"production\":\"上線\",\"approved\":\"已核准\",\"archived\":\"已封存\",\"shadowing\":\"影子中\",\"approval_required\":\"待核准\",\"rejected\":\"被拒\",\"offline_failed\":\"離線未過\",\"registration_failed\":\"註冊失敗\"}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,\n      'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }])",
      "columns": [
       {
        "selector": "model",
@@ -2381,6 +2415,11 @@
             "text": "待定",
             "color": "#9a9ea8",
             "index": 4
+           },
+           "NO_RECORD": {
+            "text": "無紀錄",
+            "color": "#9a9ea8",
+            "index": 5
            }
           }
          }
@@ -2916,6 +2955,2012 @@
     "overrides": []
    },
    "id": 17
+  },
+  {
+   "type": "stat",
+   "title": "月訓選模",
+   "gridPos": {
+    "x": 0,
+    "y": 36,
+    "w": 7,
+    "h": 5
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($r := latest_roster_selection; $s := $r.selection; {\n      'result': $exists($r) = false ? 'na|尚未接資料' : $r.available != true ? ($r.reason = 'no_selection_row' ? 'na|還沒有紀錄' : 'bad|讀取失敗')\n        : $s.evidence_parse_error or $s.schema_supported = false ? 'bad|紀錄無法解讀' : $s.status = 'selected' ? 'ok|入選 ' & $string($count($s.selected)) & '／' & $string($count($s.candidates))\n        : 'bad|保守失敗' & ($count($s.serving_kept.model_order) > 0 ? '，沿用原本 ' & $string($count($s.serving_kept.model_order)) & ' 個模型' : ''),\n      'cutoff': $s.knowledge_cutoff_date ? $substring($s.knowledge_cutoff_date, 5, 2) & '/' & $substring($s.knowledge_cutoff_date, 8, 2) : '—',\n      'days': ($v := $s.signal_days; $type($v) = 'number' ? $v : -1) })])",
+     "columns": [
+      {
+       "selector": "result",
+       "text": "結果",
+       "type": "string"
+      },
+      {
+       "selector": "cutoff",
+       "text": "資料截止",
+       "type": "string"
+      },
+      {
+       "selector": "days",
+       "text": "訊號天數",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "結果": 0,
+       "資料截止": 1,
+       "訊號天數": 2
+      }
+     }
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/.*/",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "wideLayout": false,
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "showPercentChange": false,
+    "text": {
+     "titleSize": 12,
+     "valueSize": 20
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#e8e9ec",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "尚未接資料"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "結果"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "資料截止"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#3b5874",
+           "value": null
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "訊號天數"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#3b5874",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "value",
+          "options": {
+           "-1": {
+            "text": "—",
+            "color": "#5c606b",
+            "index": 0
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "description": "每月所有候選（主力模型＋挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測 → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。各關都過的候選再做雙向逐步挑選：從全部過關的模型出發，輪流試移出、加入，只有讓等權組合的每日 IC 明確變好（差值 HAC90 下界 > 0）且扣成本後不明確變差（差值 HAC90 上界 ≥ 0）的一步才採用；最後留下的這組模型，等權組合的驗收也過，才進名冊（入選）。結果：入選 n／候選數＝青；沒有候選各關都過、或組合驗收沒過＝保守失敗（紅），線上繼續用原本那一版；紀錄的格式看不懂＝紀錄無法解讀（紅）。資料截止＝這次考試資料的最後可知日；訊號天數＝訊號關用了幾個交易日。",
+   "id": 18
+  },
+  {
+   "type": "barchart",
+   "title": "每關剩幾個",
+   "description": "依關卡順序，過到這一關還剩幾個候選：每個候選只算它第一個沒過的關，之後的關不再算它。",
+   "gridPos": {
+    "x": 7,
+    "y": 36,
+    "w": 8,
+    "h": 5
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($c := latest_roster_selection.selection.candidates; [\n      { 'g': '候選', 'x': [] }, { 'g': '過預檢', 'x': ['block_precheck'] }, { 'g': '有 OOF', 'x': ['block_precheck', 'no_oof'] },\n      { 'g': '過洩漏', 'x': ['block_precheck', 'no_oof', 'leakage'] }, { 'g': '過訊號', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal'] },\n      { 'g': '過尾段', 'x': ['block_precheck', 'no_oof', 'leakage', 'signal', 'tail_guard'] }\n    ][$count($c) > 0].($x := x; { 'g': g, 'n': $count($c[$not(first_failed_gate in $x)]) }))])",
+     "columns": [
+      {
+       "selector": "g",
+       "text": "關卡",
+       "type": "string"
+      },
+      {
+       "selector": "n",
+       "text": "個數",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "關卡": 0,
+       "個數": 1
+      }
+     }
+    }
+   ],
+   "options": {
+    "xField": "關卡",
+    "orientation": "horizontal",
+    "stacking": "none",
+    "showValue": "always",
+    "barWidth": 0.75,
+    "groupWidth": 0.7,
+    "barRadius": 0,
+    "xTickLabelRotation": 0,
+    "xTickLabelSpacing": 0,
+    "xTickLabelMaxLength": 24,
+    "fullHighlight": false,
+    "tooltip": {
+     "mode": "single"
+    },
+    "text": {
+     "valueSize": 12
+    },
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 0,
+     "noValue": "還沒有月訓選模紀錄",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#3b5874",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 90,
+      "lineWidth": 0,
+      "gradientMode": "none",
+      "axisPlacement": "auto",
+      "axisSoftMax": 16
+     }
+    },
+    "overrides": []
+   },
+   "id": 19
+  },
+  {
+   "type": "stat",
+   "title": "組合驗收",
+   "gridPos": {
+    "x": 15,
+    "y": 36,
+    "w": 9,
+    "h": 5
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($k := latest_roster_selection.selection.composite.checks; {\n      'c0': ($x := $k[check = 'daily_ic']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')\n      & ($type($x.value) = 'number' ? $string($round($x.value, 3)) : ($w := $lookup({\"not_evaluated_empty_roster\":\"沒有入選模型\",\"insufficient_days\":\"天數不足\",\"not_above_threshold\":\"未高於門檻\"}, $x.reason); $w ? $w : '其他原因')) : 'na|未算'), 'iso': ($x := $k[check = 'isotonic_top']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')\n      & ($type($x.value) = 'number' ? $string($round($x.value * 100, 2)) & '%' : ($w := $lookup({\"not_evaluated_empty_roster\":\"沒有入選模型\",\"insufficient_days\":\"天數不足\",\"not_above_threshold\":\"未高於門檻\"}, $x.reason); $w ? $w : '其他原因')) : 'na|未算'), 'c1': ($x := $k[check = 'crossfit_above_cost']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')\n      & ($type($x.value) = 'number' ? $string($round($x.value * 100, 2)) & '%' : ($w := $lookup({\"not_evaluated_empty_roster\":\"沒有入選模型\",\"insufficient_days\":\"天數不足\",\"not_above_threshold\":\"未高於門檻\"}, $x.reason); $w ? $w : '其他原因')) : 'na|未算'), 'c2': ($x := $k[check = 'net_of_cost']; $exists($x) ? ($x.passed = true ? 'ok|' : $x.passed = false ? 'bad|' : 'na|')\n      & ($type($x.value) = 'number' ? $string($round($x.value * 100, 2)) & '%' : ($w := $lookup({\"not_evaluated_empty_roster\":\"沒有入選模型\",\"insufficient_days\":\"天數不足\",\"not_above_threshold\":\"未高於門檻\"}, $x.reason); $w ? $w : '其他原因')) : 'na|未算') })])",
+     "columns": [
+      {
+       "selector": "c0",
+       "text": "C0 每日 IC",
+       "type": "string"
+      },
+      {
+       "selector": "iso",
+       "text": "校準前段",
+       "type": "string"
+      },
+      {
+       "selector": "c1",
+       "text": "C1 扣成本前",
+       "type": "string"
+      },
+      {
+       "selector": "c2",
+       "text": "C2 扣成本後",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "C0 每日 IC": 0,
+       "校準前段": 1,
+       "C1 扣成本前": 2,
+       "C2 扣成本後": 3
+      }
+     }
+    }
+   ],
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "/.*/",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "wideLayout": false,
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "showPercentChange": false,
+    "text": {
+     "titleSize": 12,
+     "valueSize": 20
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#e8e9ec",
+        "value": null
+       }
+      ]
+     },
+     "noValue": "尚未接資料"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "C0 每日 IC"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "校準前段"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "C1 扣成本前"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "C2 扣成本後"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "none"
+       },
+       {
+        "id": "decimals",
+        "value": 0
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "#e8e9ec",
+           "value": null
+          }
+         ]
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "description": "入選模型等權組合的四項驗收：C0＝每日 IC 平均要 > 0；校準前段、C1（交叉擬合預測超額報酬高於來回成本的股票，實際超額報酬，未扣成本）、C2（C1 再扣來回成本）三項是池內超額報酬，看「平均 − 標準誤」要 > 0。青＝通過、紅＝未過、灰＝沒有入選模型所以未算。",
+   "id": 20
+  },
+  {
+   "type": "table",
+   "title": "各候選考試結果",
+   "description": "每月所有候選（主力模型＋挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測 → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。各關都過的候選再做雙向逐步挑選：從全部過關的模型出發，輪流試移出、加入，只有讓等權組合的每日 IC 明確變好（差值 HAC90 下界 > 0）且扣成本後不明確變差（差值 HAC90 上界 ≥ 0）的一步才採用；最後留下的這組模型，等權組合的驗收也過，才進名冊（入選）。每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、逐步挑選後留下、且組合驗收通過）；各關都過卻被逐步挑選移出的，原因寫「逐步挑選時移出」。平均 IC＝每日池內 Spearman IC 的平均；校正後 p＝Romano–Wolf 多重檢定校正後的 p 值（≤ 0.10 過）；HAC90 下界／尾段上界＝90% HAC 信賴區間的下界／上界。沒過的原因列出每一個沒過的關。",
+   "gridPos": {
+    "x": 0,
+    "y": 41,
+    "w": 24,
+    "h": 18
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([($s := latest_roster_selection.selection; $s.candidates.($short := $contains(signal_reason ? signal_reason : '', 'insufficient_signal_days'); { 'model': model_name, 'kind': is_challenger ? '挑戰者' : '主力',\n      'pre': is_challenger != true ? 'na|—' : block_precheck_passed = true ? 'ok|過' : block_precheck_passed = false ? 'bad|沒過' : 'na|沒考',\n      'oof': first_failed_gate = 'block_precheck' ? 'na|沒考' : first_failed_gate = 'no_oof' ? 'bad|沒有' : 'ok|有',\n      'leak': leakage_passed = true ? 'ok|' & $string($count(leakage_folds)) & ' 個 fold 都過' : leakage_passed = false\n        ? 'bad|' & $join([leakage_folds[passed = false].fold_id], '、') & ' 未過' : 'na|沒考',\n      'ic': $type(ic_mean) = 'number' ? $string($round(ic_mean, 3)) : '—',\n      'padj': $short ? 'bad|天數不足' : ($p := $type(rw_p_adj) = 'number'; $p ? (rw_p_adj <= rw_p_adj_threshold ? 'ok|' : 'bad|') & $string($round(rw_p_adj, 3))\n        : signal_passed = false ? 'bad|' & ($w := $lookup({\"not_evaluated_no_oof\":\"沒有 OOF\",\"not_in_rw_family_leakage_failed\":\"洩漏沒過\",\"insufficient_signal_days\":\"天數不足\",\"rw_p_adj_above_alpha\":\"p 值超過門檻\",\"hac90_lower_not_positive\":\"下界不大於 0\",\"rw_hac_se_zero\":\"HAC 標準誤為 0\",\"not_evaluated_block_precheck\":\"預檢沒過\"}, $split(signal_reason ? signal_reason : '', '+')[0]); $w ? $w : '其他原因') : 'na|沒考'),\n      'lower': $short ? 'bad|天數不足' : $type(hac90_lower) = 'number' ? (in_rw_family != true ? 'na|' : hac90_lower > hac90_lower_threshold ? 'ok|' : 'bad|') & $string($round(hac90_lower, 3)) : 'na|沒考',\n      'tail': ($type(tail_guard_value) = 'number' ? (tail_guard_passed = true ? 'ok|' : tail_guard_passed = false ? 'bad|' : 'na|') & $string($round(tail_guard_value, 3))\n  : tail_guard_passed = false ? 'bad|' & ($w := $lookup({\"not_evaluated_no_oof\":\"沒有 OOF\",\"not_evaluated_block_precheck\":\"預檢沒過\",\"insufficient_days\":\"天數不足\",\"hac90_upper_below_zero\":\"上界低於 0\"}, tail_guard_reason); $w ? $w : '其他原因') : 'na|沒考'),\n      'sel': in_roster = true ? 'ok|入選' : 'na|未入選', 'why': (in_roster = true ? '—' : stepwise_removed = true ? '各關都過，逐步挑選時移出' : passed_all_gates = true ? '各關都過，組合驗收沒過'\n    : first_failed_gate = 'block_precheck' ? '預檢：' & ($w := $lookup({\"market_challenger_precheck_not_servable\":\"不是可上線的挑戰者\",\"market_challenger_precheck_failed\":\"預檢執行失敗\",\"market_challenger_precheck_prep_unreadable\":\"訓練資料讀不到\",\"market_challenger_precheck_training_range_missing\":\"缺訓練日期範圍\",\"market_challenger_precheck_block_unavailable\":\"市場 block 建不出來\",\"market_challenger_precheck_block_checksum_mismatch\":\"市場 block 校驗不符\",\"market_challenger_precheck_dates_uncovered\":\"市場 block 沒涵蓋訓練日\"}, $substringBefore(block_precheck_reason ? block_precheck_reason : '', ':')); $w ? $w : '其他原因') : first_failed_gate = 'no_oof' ? '沒有 OOF 預測' : $join([\n    leakage_passed = false ? '洩漏：' & $join([leakage_folds[passed = false].(fold_id & ' ' & ($w := $lookup({\"fold_missing\":\"缺這個 fold\",\"fold_not_ready\":\"fold 未完成\",\"test_start_missing\":\"缺測試起日\",\"train_label_known_max_missing\":\"缺標籤可知日\",\"train_label_known_max_not_a_date\":\"標籤可知日格式錯\",\"train_label_known_max_not_before_test_start\":\"標籤可知日未早於測試起日\"}, reason); $w ? $w : '其他原因'))], '、') : [],\n    signal_passed = false ? '訊號：' & $join([$split(signal_reason ? signal_reason : '', '+').($w := $lookup({\"not_evaluated_no_oof\":\"沒有 OOF\",\"not_in_rw_family_leakage_failed\":\"洩漏沒過\",\"insufficient_signal_days\":\"天數不足\",\"rw_p_adj_above_alpha\":\"p 值超過門檻\",\"hac90_lower_not_positive\":\"下界不大於 0\",\"rw_hac_se_zero\":\"HAC 標準誤為 0\",\"not_evaluated_block_precheck\":\"預檢沒過\"}, $); $w ? $w : '其他原因')], '、') : [],\n    tail_guard_passed = false ? '尾段：' & ($w := $lookup({\"not_evaluated_no_oof\":\"沒有 OOF\",\"not_evaluated_block_precheck\":\"預檢沒過\",\"insufficient_days\":\"天數不足\",\"hac90_upper_below_zero\":\"上界低於 0\"}, tail_guard_reason); $w ? $w : '其他原因') : []], '；')) }))])",
+     "columns": [
+      {
+       "selector": "model",
+       "text": "模型",
+       "type": "string"
+      },
+      {
+       "selector": "kind",
+       "text": "類別",
+       "type": "string"
+      },
+      {
+       "selector": "pre",
+       "text": "預檢",
+       "type": "string"
+      },
+      {
+       "selector": "oof",
+       "text": "OOF",
+       "type": "string"
+      },
+      {
+       "selector": "leak",
+       "text": "洩漏",
+       "type": "string"
+      },
+      {
+       "selector": "ic",
+       "text": "平均 IC",
+       "type": "string"
+      },
+      {
+       "selector": "padj",
+       "text": "校正後 p",
+       "type": "string"
+      },
+      {
+       "selector": "lower",
+       "text": "HAC90 下界",
+       "type": "string"
+      },
+      {
+       "selector": "tail",
+       "text": "尾段上界",
+       "type": "string"
+      },
+      {
+       "selector": "sel",
+       "text": "入選",
+       "type": "string"
+      },
+      {
+       "selector": "why",
+       "text": "沒過的原因",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "模型": 0,
+       "類別": 1,
+       "預檢": 2,
+       "OOF": 3,
+       "洩漏": 4,
+       "平均 IC": 5,
+       "校正後 p": 6,
+       "HAC90 下界": 7,
+       "尾段上界": 8,
+       "入選": 9,
+       "沒過的原因": 10
+      }
+     }
+    }
+   ],
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "left",
+      "inspect": false
+     },
+     "noValue": "還沒有月訓選模紀錄"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": ".*"
+      },
+      "properties": [
+       {
+        "id": "noValue",
+        "value": "—"
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "類別"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 72
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "預檢"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 64
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "OOF"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 64
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "洩漏"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 120
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "平均 IC"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 84
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "校正後 p"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 96
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "HAC90 下界"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 104
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "尾段上界"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 92
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "入選"
+      },
+      "properties": [
+       {
+        "id": "custom.width",
+        "value": 72
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "預檢"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "OOF"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "洩漏"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "校正後 p"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "HAC90 下界"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "尾段上界"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "入選"
+      },
+      "properties": [
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "mappings",
+        "value": [
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^ok\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#1d6b73",
+            "index": 0
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^info\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#035ede",
+            "index": 1
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^wait\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 2
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^na\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#5c606b",
+            "index": 3
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^warn\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#ff9830",
+            "index": 4
+           }
+          }
+         },
+         {
+          "type": "regex",
+          "options": {
+           "pattern": "^bad\\|(.*)$",
+           "result": {
+            "text": "$1",
+            "color": "#f2495c",
+            "index": 5
+           }
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "id": 21
+  },
+  {
+   "type": "barchart",
+   "title": "訊號關 HAC90 下界",
+   "description": "進入多重檢定的候選（洩漏過關、有 OOF）每日 IC 的 90% HAC 信賴區間下界：> 0 過（青）、≤ 0 沒過（紅）。",
+   "gridPos": {
+    "x": 0,
+    "y": 59,
+    "w": 12,
+    "h": 7
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([latest_roster_selection.selection.candidates[in_rw_family = true and $type(hac90_lower) = 'number'].{ 'model': model_name, 'v': hac90_lower }])",
+     "columns": [
+      {
+       "selector": "model",
+       "text": "模型",
+       "type": "string"
+      },
+      {
+       "selector": "v",
+       "text": "訊號關 HAC90 下界",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "模型": 0,
+       "訊號關 HAC90 下界": 1
+      }
+     }
+    }
+   ],
+   "options": {
+    "xField": "模型",
+    "orientation": "horizontal",
+    "stacking": "none",
+    "showValue": "always",
+    "barWidth": 0.75,
+    "groupWidth": 0.7,
+    "barRadius": 0,
+    "xTickLabelRotation": 0,
+    "xTickLabelSpacing": 0,
+    "xTickLabelMaxLength": 24,
+    "fullHighlight": false,
+    "tooltip": {
+     "mode": "single"
+    },
+    "text": {
+     "valueSize": 12
+    },
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 3,
+     "noValue": "沒有算出這個值的候選",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#f2495c",
+        "value": null
+       },
+       {
+        "color": "#1d6b73",
+        "value": 1e-9
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 90,
+      "lineWidth": 0,
+      "gradientMode": "none",
+      "axisPlacement": "auto",
+      "axisSoftMin": -0.1,
+      "axisSoftMax": 0.1
+     }
+    },
+    "overrides": []
+   },
+   "id": 22
+  },
+  {
+   "type": "barchart",
+   "title": "尾段關 HAC90 上界",
+   "description": "最後 3 個 fold 全市場每日 IC 的 90% HAC 信賴區間上界：≥ 0 過（青）、< 0 沒過（紅），代表最近這段明確變差。至少要 3 天才算。",
+   "gridPos": {
+    "x": 12,
+    "y": 59,
+    "w": 12,
+    "h": 7
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([latest_roster_selection.selection.candidates[$type(tail_guard_value) = 'number'].{ 'model': model_name, 'v': tail_guard_value }])",
+     "columns": [
+      {
+       "selector": "model",
+       "text": "模型",
+       "type": "string"
+      },
+      {
+       "selector": "v",
+       "text": "尾段關 HAC90 上界",
+       "type": "number"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/roster",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "transformations": [
+    {
+     "id": "organize",
+     "options": {
+      "excludeByName": {},
+      "renameByName": {},
+      "indexByName": {
+       "模型": 0,
+       "尾段關 HAC90 上界": 1
+      }
+     }
+    }
+   ],
+   "options": {
+    "xField": "模型",
+    "orientation": "horizontal",
+    "stacking": "none",
+    "showValue": "always",
+    "barWidth": 0.75,
+    "groupWidth": 0.7,
+    "barRadius": 0,
+    "xTickLabelRotation": 0,
+    "xTickLabelSpacing": 0,
+    "xTickLabelMaxLength": 24,
+    "fullHighlight": false,
+    "tooltip": {
+     "mode": "single"
+    },
+    "text": {
+     "valueSize": 12
+    },
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": []
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 3,
+     "noValue": "沒有算出這個值的候選",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#f2495c",
+        "value": null
+       },
+       {
+        "color": "#1d6b73",
+        "value": 0
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 90,
+      "lineWidth": 0,
+      "gradientMode": "none",
+      "axisPlacement": "auto",
+      "axisSoftMin": -0.1,
+      "axisSoftMax": 0.1
+     }
+    },
+    "overrides": []
+   },
+   "id": 23
   }
  ]
 }

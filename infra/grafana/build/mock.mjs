@@ -7,8 +7,8 @@
  * - mock:billing-* — rows as the BigQuery billing queries return them (build.mjs costPanels).
  * - mock:cloudflare-* — rows as the Cloudflare API queries of v6 ③ return them (build.mjs resources5).
  * - plan:cloudflare-* — the v4 page's Cloudflare panels, no source wired (fixture only).
- * - plan:roster-selection — /v1/models/roster with latest_roster_selection (learning 0076, not applied yet): the roster
- *   owner's fixture as its rosterSelection() serves it (roster-selection.sample.json).
+ * - /v1/models/roster's latest_roster_selection: a receipt-v2 selection as rosterSelection() serves it
+ *   (roster-selection.sample.json: the current candidates, one gate passer the stepwise took out).
  * Deterministic and dated back from the fixture evening, so the page reads like that evening. */
 import { readFileSync } from 'node:fs'
 
@@ -148,7 +148,6 @@ export function mockResponses(nowIso) {
     'mock:billing-month-by-service': { rows: monthByService },
     'mock:billing-month-cumulative': { rows: cumulative },
     'plan:cloud-run-job-days': { rows: jobDays },
-    'plan:roster-selection': ROSTER_SELECTION,
     'mock:billing-by-service': { rows: billingRows },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
@@ -176,7 +175,8 @@ export function mockResponses(nowIso) {
         live_gate_status: 'pending', promotion_decision: 'promoted' })),
       latest_monthly_run: { training_run_id: 'run-nov', source_run_date: '2026-11-05', is_live: true, models: [] },
       next_monthly_run: { job_id: 'active8-oof-monthly', schedule: 'first sun of month 02:00', time_zone: 'Asia/Taipei', repo_desired_state: 'ENABLED',
-        next_run_at: '2026-12-05T18:00:00.000Z' } },
+        next_run_at: '2026-12-05T18:00:00.000Z' },
+      ...ROSTER_SELECTION },
     '/v1/opb?days=60': { ...head(900), account_id: 1, since: opbDays[0], days: 60, definitions: {},
       summary: { plan_days: opbRows.length, latest_signal_date: opbRows.at(-1).signal_date, latest_arm_id: opbRows.at(-1).arm_id, latest_status: opbRows.at(-1).status,
         arm_inert_days: inertDays, clip_rate: round(inertDays / opbRows.length, 4), receipts: opbRows.length - 2, complete_receipts: opbRows.length - 6,

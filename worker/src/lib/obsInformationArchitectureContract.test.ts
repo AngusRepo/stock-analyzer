@@ -78,7 +78,8 @@ assert(standaloneJobs.includes("['weekly', 'daily', 'pipeline_chain', 'intraday'
   standaloneJobsCss.includes(".obs-standalone__group-card[data-group='daily'] { grid-column: 2; grid-row: 1 / span 3; }") &&
   standaloneJobsCss.includes(".obs-standalone__group-card[data-group='daily'] .obs-standalone__job-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }"),
   'standalone desktop must stack Weekly and Pipeline support beside a two-column Daily operations card')
-assert(executionChain.includes("lastStatus === 'running') ? 3_000 : 15_000"), 'callback sync must be 3s while running and 15s while idle')
+// HC-O1 (12/07 Wei)：running 時 3s 每分鐘約 5.5 萬 rows_read，降到 10s；idle 維持 15s。
+assert(executionChain.includes("lastStatus === 'running') ? 10_000 : 15_000") && executionChain.includes('active 10s · idle 15s'), 'callback sync must be 10s while running and 15s while idle, and say so')
 assert(executionChain.includes('previousStatuses') && executionChain.includes('justCompleted'), 'final callback must trigger a completed-stage transition')
 assert(executionChainCss.includes('@keyframes obs-running-orbit'), 'running stage must have an attention animation')
 assert(executionChainCss.includes('@keyframes obs-progress-flow'), 'Overall progress must animate during active execution')
@@ -104,8 +105,9 @@ assert(
 assert(!executionChainCss.includes('max-height: 96px') && !executionChainCss.includes('.obs-chain__error-disclosure'), 'errors must not return to the removed scroll box or the <details> toggle')
 assert(executionChainCss.includes('prefers-reduced-motion'), 'OBS animation must respect reduced-motion accessibility')
 
-assert(obs.includes('aria-labelledby="source-gates-title"') && obs.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'full Source Gates must remain beside the readiness summary')
-assert(obs.includes('xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]') && obs.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Readiness control and Source Gates must use a 4:6 desktop ratio with four Source Gate cards per row')
+assert(obs.includes('aria-labelledby="source-gates-title"') && obs.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'the full Source Gates matrix must stay on OBS')
+// HC-O1 (12/07)：Storage 移到 KPI 下獨立載入，Source Gates 進折疊帶，原本 4:6 並排不存在；每列四張閘門卡不變。
+assert(obs.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && obs.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Storage loads on its own query and Source Gates keep four cards per row')
 assert(obs.includes('truncate text-sm font-semibold text-[#f2ead8]">Source Gates'), 'Source Gates must remain on the homepage StockIntelli typography baseline')
 assert(!obs.includes('SourceGateSummary'), 'OBS must not restore the replacement Source Gates summary card')
 assert(obs.includes('Data Quality'), 'OBS must keep compact Data Quality evidence')

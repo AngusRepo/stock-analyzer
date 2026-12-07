@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "eb69ec62a3cce37f928d0559d68ab112c5f7b8f9",
+  "production_baseline_source": "aa9050960041975494d7344fc6e68cbc7e55f23f",
   "production_baseline_receipt_checksum": "669abd8095444f4a56893ca7ceed9e5a41ab32f7a7f2da99625b83bcef1ad913",
-  "prior_approval_checksum": "a0671809105278b9a0347e21a7569669a9f5882990b524a9dd640554262e3fd4",
-  "prior_configuration_checksum": "a637fda4c8bb38da37736da5128c8f2e12d13cfb72e28aa41ad9d501fdb6d289",
+  "prior_approval_checksum": "35262f71dd03806dbce48ec30ebf4fd5260d4edcabaf27b2c893392e985c697a",
+  "prior_configuration_checksum": "424e81574290cb09a7815f10fcf30111d171d67c3d0eba08341ead9f1e42ff57",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "5884a4339561a254bf2714e88d2e34154460440ca4fcb9d5cd369c9b6a8549be",
@@ -96,11 +96,62 @@
       "r33_crossfit_serving.py": "2c7093e2e446552a8344821288f4bba85d9faa87ba7d8a7208264e6eed4950b7",
       "r33_calibration_job.py": "2340e08827ee482d45ca64609aea1e3fe85c3937437b5b3ba46b19bc95f95ada",
       "r33_serving_inputs.py": "47a818f1362602fa27e7d93406059dc7adfc382061098f81f9455f65e9507f33",
-      "r33_cutover.py": "793240c3b91af7c09aaffa759546375f6743bcf3a641c958fbaeb51b7ca7aca9",
+      "r33_cutover.py": "78b8f3cfc06e4589c30226205184f47b6047f9075eadd85969d5dd3155073939",
       "l4_extreme_vol_admission.py": "b502116f1a3725eff0fb4eabc032777cf91def65be57a8065ba8e73bdcc0a5a8",
       "alpha_model_roster.py": "ba91b5350e52dcd02c4693408a7466cd0f531e8a99a4cf3284fa9cf4b58c57c6"
     }
   },
   "execution_owner_version": "native-paper-v1:4872a30d9d4b9f078070bbc41aa54c27b13bc6d3c99ea4101c45077694bcfef2",
-  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
+  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
+  "policy_activations": [
+    {
+      "schema_version": "l4-policy-opb-schema-change-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "opb": {
+        "schema_version": "l4-opb-selection-arms-v3",
+        "enabled": true,
+        "reward_window_observations": 60,
+        "reward_half_life_observations": 20.0,
+        "reward": "exposure_normalized_market_neutral_daily_v1",
+        "family_error_rate": 0.1,
+        "critical_value_simulations": 20000,
+        "hac_lag_sessions": 2,
+        "min_exposure_ratio": 0.3,
+        "market_proxy": "0050",
+        "inert_counterfactual": {
+          "enabled": false,
+          "reference_exposure_cap": null,
+          "reference_name_cap": null
+        },
+        "cutover_warm_start": {
+          "enabled": true,
+          "max_observations": 60
+        },
+        "arms": [
+          {
+            "id": "base"
+          },
+          {
+            "id": "alpha_tilt",
+            "risk_aversion": 0.5
+          },
+          {
+            "id": "ridge",
+            "l2_penalty": 0.02
+          },
+          {
+            "id": "risk_tilt",
+            "risk_aversion": 8.0
+          }
+        ]
+      },
+      "previous_policy_checksum": "c65094b5a3cee3488fdd556c6f4a9ceab1310072878c247b3c39d4d67f7f2b28",
+      "next_policy_checksum": "d8603f88523d511c57f2dbf3d6f70e4cf63f88d904a69770ed14aca353e859e7",
+      "next_policy_identity": "d25dcd9fddee8699b9cceb8571bfffb655b2bb7fb50a57f2bc67bf90315e1d55",
+      "engineering_receipt_checksum": "a0399c526fba6a6975aee22fd8ebb9e791dbc5e28e112be129d35b7fe7f0a9b2",
+      "source_reference": "Wei 2026-12-07 AskUserQuestion: go，今天上 OPB v3 (Recommended); family_error_rate 0.10 (Recommended); min_exposure_ratio 0.3 (Recommended); 其餘照現值，60 session 後重跑 (Recommended)"
+    }
+  ]
 }

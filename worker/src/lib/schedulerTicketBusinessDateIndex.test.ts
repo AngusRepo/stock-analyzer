@@ -25,22 +25,30 @@ function opsSchema(withIndex: boolean): string[] {
 const day = (index: number) => new Date(Date.UTC(2026, 10, 25) - index * 86_400_000).toISOString().slice(0, 10)
 const WEEK = Array.from({ length: 7 }, (_, index) => day(index))
 
+// The fixture rows go in as one statement: each prepare(), .bind lookup and bind() on Miniflare's D1 binding is a
+// synchronous proxy round trip (about 9000 per fixture for row-by-row inserts), and CI failed once on a proxy
+// message-id assertion while building them.
+const FIXTURE_ROWS = `WITH RECURSIVE days(d) AS (SELECT 0 UNION ALL SELECT d + 1 FROM days WHERE d + 1 < ?1),
+  slots(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM slots WHERE k + 1 < ?2),
+  grid AS (SELECT d, k, date(?3, '-' || d || ' days') AS business_date FROM days, slots),
+  ids AS (SELECT d, k, business_date, 't-' || business_date || '-' || k AS id FROM grid)
+INSERT INTO scheduler_execution_tickets_v1
+  (ticket_id,dedupe_key,root_ticket_id,scheduler_job_id,task,business_date,run_id,attempt_id,ticket_kind,status,status_authority,payload_checksum,updated_at)
+SELECT id, 'd-' || id, id, 'job-' || k, 'task-' || k, business_date, 'r-' || id, 'a-' || id, 'physical_root',
+  CASE WHEN k % 5 THEN 'success' ELSE 'error' END, 'scheduler_http', 'x', business_date || 'T10:' || printf('%02d', k) || ':00.000Z'
+FROM ids ORDER BY d, k`
+
 async function ticketDb(withIndex: boolean) {
   const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS_DB'] })
-  const db = await mf.getD1Database('OPS_DB')
-  for (const statement of opsSchema(withIndex)) await db.prepare(statement).run()
-  const inserts = []
-  for (let d = 0; d < DAYS; d++) {
-    for (let index = 0; index < PER_DAY; index++) {
-      const id = `t-${day(d)}-${index}`
-      inserts.push(db.prepare(`INSERT INTO scheduler_execution_tickets_v1
-        (ticket_id,dedupe_key,root_ticket_id,scheduler_job_id,task,business_date,run_id,attempt_id,ticket_kind,status,status_authority,payload_checksum,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,'physical_root',?,'scheduler_http','x',?)`)
-        .bind(id, `d-${id}`, id, `job-${index}`, `task-${index}`, day(d), `r-${id}`, `a-${id}`, index % 5 ? 'success' : 'error', `${day(d)}T10:${String(index).padStart(2, '0')}:00.000Z`))
-    }
+  try {
+    const db = await mf.getD1Database('OPS_DB')
+    for (const statement of opsSchema(withIndex)) await db.prepare(statement).run()
+    await db.prepare(FIXTURE_ROWS).bind(DAYS, PER_DAY, day(0)).run()
+    return { mf, db }
+  } catch (error) {
+    await mf.dispose()
+    throw error
   }
-  await db.batch(inserts)
-  return { mf, db }
 }
 
 async function rowsRead(db: D1Database, run: (db: D1Database) => Promise<unknown>): Promise<number> {
@@ -62,9 +70,13 @@ async function plan(db: D1Database, query: string, ...binds: unknown[]): Promise
 const WEEK_IN = WEEK.map(() => '?').join(', ')
 
 test('ops 0028: 7-day scheduler status reads seek the business_date index', async () => {
-  const before = await ticketDb(false)
-  const after = await ticketDb(true)
+  // Every fixture opened is disposed, even when a later one fails to build: a live Miniflare keeps the file
+  // running until the node:test timeout.
+  const open: Array<{ mf: Miniflare }> = []
+  const fixture = async (withIndex: boolean) => { const made = await ticketDb(withIndex); open.push(made); return made }
   try {
+    const before = await fixture(false)
+    const after = await fixture(true)
     const readAll = (db: D1Database) => loadSchedulerExecutionTickets(db, WEEK)
     const readRoots = (db: D1Database) => loadLatestSchedulerRootTickets(db, WEEK)
     // Same rows in the same order (the two fixtures differ only in their default timestamps).
@@ -91,8 +103,7 @@ test('ops 0028: 7-day scheduler status reads seek the business_date index', asyn
     const rootsPlan = await plan(after.db, `SELECT scheduler_job_id FROM scheduler_execution_tickets_v1 tickets WHERE scheduler_job_id IS NOT NULL AND business_date IN (${WEEK_IN})`, ...WEEK)
     assert.match(rootsPlan, /SEARCH tickets USING INDEX idx_scheduler_execution_tickets_business_date \(business_date=\?\)/)
   } finally {
-    await before.mf.dispose()
-    await after.mf.dispose()
+    for (const { mf } of open) await mf.dispose()
   }
 })
 

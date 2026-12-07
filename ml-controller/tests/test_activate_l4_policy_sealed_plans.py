@@ -57,3 +57,30 @@ def test_a_step_stops_before_any_write_while_a_retired_worker_variable_is_still_
     live = _config('S', {'FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS': '10000'})
     with pytest.raises(RuntimeError, match='^runtime_configuration_not_pinned_before_write$'):
         activate_l4_policy.pinned_before_write(_config('P1', {}), current=live)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now, self.sleeps = 0.0, []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def test_kv_readback_waits_out_a_stale_edge_cached_value():
+    replies = iter([{'http_status': 200, 'body': ['old']}] * 3 + [{'http_status': 200, 'body': ['new']}])
+    clock = FakeClock()
+    assert activate_l4_policy.kv_readback_eventually(lambda name: next(replies), 'k', ['new'],
+                                                     clock=clock, sleep=clock.sleep)
+    assert clock.sleeps == [5, 5, 5]
+
+
+def test_kv_readback_fails_once_the_window_passes():
+    clock = FakeClock()
+    assert not activate_l4_policy.kv_readback_eventually(lambda name: {'http_status': 200, 'body': ['old']}, 'k',
+                                                         ['new'], clock=clock, sleep=clock.sleep)
+    assert clock.now == 90

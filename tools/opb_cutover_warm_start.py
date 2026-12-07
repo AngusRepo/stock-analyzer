@@ -42,7 +42,8 @@ day is warmed only when its hold's five sessions closed on or before it.
 
 Usage:
   python tools/opb_cutover_warm_start.py --switch-packet packet.json --bundle bundle.json \
-      --cutover-signal-date 2026-12-05 [--days 20] [--write --deployed-sha SHA --expect-context HEX]
+      --cutover-signal-date 2026-12-05 [--policy-config live_trading_config.json] [--days 20] \
+      [--write --deployed-sha SHA --expect-context HEX]
 """
 from __future__ import annotations
 
@@ -89,6 +90,10 @@ def main(argv=None):
     parser.add_argument('--write', action='store_true')
     parser.add_argument('--deployed-sha', help='required with --write: the live controller commit')
     parser.add_argument('--expect-context', help='required with --write: context_identity printed by the dry run')
+    parser.add_argument('--policy-config',
+                        help='raw trading:config JSON to warm under instead of the packet\'s kv-config `after` '
+                             '(OPB v3 activated by activate_l4_policy after the switch: pass the live raw value '
+                             'read back after that step); its l4Distribution must be OPB v3')
     parser.add_argument('--ack-open-source-prs', default='',
                         help='comma-separated open PR numbers touching allocator sources that will not merge first')
     args = parser.parse_args(argv)
@@ -111,13 +116,12 @@ def main(argv=None):
 
     packet = json.loads(Path(args.switch_packet).read_text())
     bundle = json.loads(Path(args.bundle).read_text())
-    after = json.loads(packet['writes']['kv-config']['after'])
+    policy_config = json.loads(Path(args.policy_config).read_text()) if args.policy_config else None
+    after = warm_config(packet, policy_config, is_v3=is_v3)
     live = after['l4Distribution']
     # Extreme-vol skips are re-decided under the new L3's E* gate with the switched config.
     admission = admission_inputs(after)
     ensemble = packet['ensemble']
-    if not is_v3(live):
-        raise SystemExit('policy after the switch is not OPB v3')
     validate_arms(live)
     context = context_identity(live, live['artifact']['l3_identity'])
     if args.write and context != args.expect_context:
@@ -150,6 +154,36 @@ def main(argv=None):
             booked += 1
     print(json.dumps({'write': args.write, 'context_identity': context, 'days_booked': booked, 'days': report,
                       'dry_run_rows': len(getattr(clients['learning'], 'rows', {}))}, indent=1, default=str))
+
+
+def _raw_config(value, what):
+    """A raw trading:config as the switch packet seals it (dict, r33_switch.prepare) or as JSON text."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, dict) or not isinstance(value.get('l4Distribution'), dict):
+        raise SystemExit(f'{what} is not a raw trading:config with l4Distribution')
+    return value
+
+
+def warm_config(packet, policy_config=None, *, is_v3):
+    """The raw trading:config the warm days are booked under.
+
+    Default: the switch packet's kv-config `after` (r33_switch.prepare seals it as a dict).
+    --policy-config: OPB v3 is activated by activate_l4_policy after the switch, so the packet's
+    `after` still carries v2; the live raw value read back after that activation is passed instead.
+    It must keep the packet's L3 (the warm rows are keyed by the switched L3's context)."""
+    after = _raw_config(packet['writes']['kv-config']['after'], 'switch packet kv-config after')
+    if policy_config is not None:
+        config = _raw_config(policy_config, '--policy-config')
+        switched = after['l4Distribution'].get('artifact', {}).get('l3_identity')
+        if config['l4Distribution'].get('artifact', {}).get('l3_identity') != switched:
+            raise SystemExit('--policy-config l3_identity differs from the switch packet: not the switched config')
+        after = config
+    if not is_v3(after['l4Distribution']):
+        raise SystemExit('policy after the switch is not OPB v3' + (
+            '' if policy_config is not None else ': activate OPB v3, then pass the live raw '
+            'trading:config with --policy-config'))
+    return after
 
 
 # Release certificates that allocator_source_identity() reads besides the hashed sources:

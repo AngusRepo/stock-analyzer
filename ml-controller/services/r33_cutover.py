@@ -237,6 +237,21 @@ def cutover_evidence(approval, admission):
     return None if grant is None else grant['approved_r33_cutover']
 
 
+def _superseded_policy_identities(first, prior):
+    """Plan policies the cutover night may close: first_night's (the prior grant's policy) and, when
+    the prior grant is a staged L4 policy activation (P1..Pn, activate_l4_policy, same model), the
+    policy it replaced. Policy activated the same afternoon as the cutover (OPB v3, 12/07): the
+    night's plan was sealed under the replaced policy, not P1's."""
+    identities = {first['supersedes_plan_policy_identity']}
+    if prior.get('approved_l4_execution_policy_change') is not None:
+        replaced = (((prior.get('prior_runtime_approval') or {}).get('configuration') or {})
+                    .get('trading_config') or {}).get('l4Distribution') or {}
+        identity = (replaced.get('opb') or {}).get('approved_policy_identity')
+        if _hex(identity):
+            identities.add(identity)
+    return identities
+
+
 def superseded_plan_closure(plan, as_of, *, approval, admission, current_model_checksum):
     """R3: on the cutover night the activated plan still names the model the cutover replaced.
 
@@ -250,10 +265,11 @@ def superseded_plan_closure(plan, as_of, *, approval, admission, current_model_c
         return None
     evidence = grant['approved_r33_cutover']
     first = evidence['first_night']
-    prior_bundle = grant['prior_runtime_approval']['configuration']['trading_config']['l4Distribution']['artifact']
+    prior = grant['prior_runtime_approval']
+    prior_bundle = prior['configuration']['trading_config']['l4Distribution']['artifact']
     if (current_model_checksum != evidence['l4_model_checksum']
             or plan.get('signal_date') != as_of or not as_of < first['effective_signal_date']
-            or plan.get('policy_identity') != first['supersedes_plan_policy_identity']
+            or plan.get('policy_identity') not in _superseded_policy_identities(first, prior)
             or plan.get('model_checksum') != prior_bundle.get('model_checksum')):
         return None
     from services.l4_distribution import validate_bundle

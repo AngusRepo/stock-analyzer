@@ -115,6 +115,16 @@ export function mockResponses(nowIso) {
     return row
   })
 
+  const d1Daily = days(14).map((d) => {
+    let reads = 0, writes = 0
+    for (const { at, reads: r, writes: w } of d1Hourly) {
+      if (new Date(at + TW).toISOString().slice(0, 10) !== d) continue
+      reads += r
+      writes += w
+    }
+    return { time: midnight(d), reads, writes }
+  })
+
   // This month by service, and the running total by day of month with a straight-line projection to month end.
   const monthByService = SERVICES.map(([svc]) => ({ svc, net: round(month.filter((row) => row.svc === svc).reduce((sum, row) => sum + row.net, 0)) }))
     .sort((a, b) => b.net - a.net)
@@ -143,6 +153,7 @@ export function mockResponses(nowIso) {
   const cfQuota = [['Workers 請求', 41], ['D1 讀取', 87], ['D1 寫入', 34], ['D1 儲存', 62], ['KV 讀取', 9], ['R2 儲存', 18]].map(([product, pct]) => ({ product, pct }))
   return {
     'mock:cloudflare-d1-grid': { rows: d1Grid },
+    'mock:cloudflare-d1-daily': { rows: d1Daily },
     'mock:cloudflare-cost-period': { rows: [{ usd: 5 }] },
     'mock:cloudflare-cost-last': { rows: [{ usd: 37.97 }] },
     'mock:billing-month-by-service': { rows: monthByService },

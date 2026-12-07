@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ERROR_FALLBACK, WATCHERS, chainCanvas, wideChainElements, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
+import { ERROR_FALLBACK, WATCHERS, chainCanvas, cockpitChainElements, wideChainElements, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
 import { ALERT_KIND, BIGQUERY_DS, C, CF_DS, COOL, STATUS, TONE, GCP_DS, KPI_KEY, N, NO_SOURCE, READINESS_VOCAB, S, STATUS_LABELS_JSONATA, T, dashboard, donut, gauges, gp, grid, hbars, heatmap, kpi, lcd,
   cloudflareGet, cloudflareQuery, lit, marked, querySource, spark, stackedBars, states, statusMappings, table, th } from './lib.mjs'
 import { mockResponses } from './mock.mjs'
@@ -1129,6 +1129,16 @@ function model5(q) {
 
 /** Muted teal for a normal value or a finished stage: visible, but quieter than amber and red (white text 6.3:1). */
 const CALM_OK = '#1d6b73'
+/** CALM_OK's hue lifted for text and borders (Wei 11/26): 6.58:1 on the canvas card #1e2228, 7.1:1 on the page #181b1f. */
+const CALM_OK_LINE = '#5fb3bb'
+/** v7 radar palette: quiet dark surface for normal/neutral tiles so only warn (amber) and bad (red) ignite. */
+const CALM_BG = '#1a1e25'
+const INFO_BG = '#1a2b44'
+const GAIN_TEXT = CALM_OK_LINE
+const LOSS_TEXT = '#d47a87'
+const D1_READ_COLOR = '#5da5da'
+const D1_WRITE_COLOR = COOL.cat[2]
+const RATIO_TH7 = th([COOL.margin[2], null], [CALM_OK, 0.8], ['#4e6b82', 1.2], [C.warn, 1.5])
 /** A background stat's "nothing to show" value: −1 from the selector, drawn as words in a stated colour. A null would
  * take the lowest threshold step and read as normal (or amber) when there is no data. */
 const NONE = -1
@@ -1602,21 +1612,400 @@ function rosterSelection6(q, y) {
   return [result, funnel, composite, exam, lower, tail]
 }
 
+/* ---- v7 single-screen zero-scroll cockpit (Wei 12/08): every desktop page <= 21 grid units (no page scrollbar,
+ * zero collapsed rows), radar-style calm dark surfaces for normal states (only warn/bad light up), chart-first visuals,
+ * and single dual-axis D1 read/write trend. Existing UIDs (sv-today, sv-health, sv-resources, sv-model, sv-mobile) stay
+ * unchanged so external links remain intact; monthly selection (sv-selection) and release/sources (sv-release) get their
+ * own dedicated single-screen pages. ---- */
+const TONE7 = toneMappings([['ok', CALM_BG], ['info', INFO_BG], ['wait', CALM_BG], ['na', CALM_BG], ['warn', C.warn], ['bad', C.bad]])
+const NEUTRAL7 = th([CALM_BG, null])
+const TABLE_TEXT_TONE7 = toneMappings([['ok', CALM_OK_LINE], ['info', C.run], ['wait', C.sub], ['na', '#6d7380'], ['warn', TONE.warn.text], ['bad', TONE.bad.text]])
+const ROSTER_SEL_TONE7 = toneMappings([['ok', CALM_OK], ['na', CALM_BG]])
+const JOB_NAME_MAPPINGS = [{ type: 'value', options: Object.fromEntries(Object.entries(JSON.parse(JOB_NAMES)).map(([id, text], index) => [id, { text, index }])) }, ...SHORT_NAMES]
+const CF_D1_DAILY_ROOT = `($h := data.viewer.accounts[0].d.{ 'ms': $toMillis(dimensions.datetimeHour) + 28800000, 'r': sum.rowsRead, 'w': sum.rowsWritten };
+  $count($h) > 0 ? $sort($distinct($h.$floor(ms / 86400000))).($d := $; $rows := $h[$floor(ms / 86400000) = $d];
+    { 'time': $fromMillis($d * 86400000 - 28800000), 'reads': $sum($rows.r), 'writes': $sum($rows.w) }) : [])`
+const CD_RHYTHM_TONE = toneMappings([['ok', '#1f8a94'], ['info', COOL.cat[1]], ['wait', C.idle], ['na', '#2b2e36'], ['warn', C.warn], ['bad', C.bad]])
+const SEAL_TODAY_CELL = `($s := summary.today_status; $s = 'sealed' ? 'ok|' & (summary.today_sealed_at ? $fromMillis($toMillis(summary.today_sealed_at), '[H01]:[m01]', '+0800') : '已封存')
+  : $s = 'waiting' ? 'wait|等待中' : $s = 'missing' ? 'bad|未封存' : 'na|休市')`
+const APP_URL = 'https://stockvision-frontend.pages.dev'
+
+/** Single-value circular gauge for top cockpit rate / progress slots (chart-first). */
+function rateGauge(title, target, x, y, w, h, desc) {
+  return { type: 'gauge', title, description: desc, gridPos: gp(x, y, w, h), datasource: target.datasource, targets: [target],
+    options: { reduceOptions: { calcs: ['mean'], fields: '', values: false }, orientation: 'auto', showThresholdMarkers: true, showThresholdLabels: false,
+      sizing: 'auto', minVizWidth: 50, minVizHeight: 50, text: { titleSize: 11, valueSize: 18 } },
+    fieldConfig: { defaults: { unit: 'percentunit', decimals: 1, min: 0, max: 1, noValue: NO_SOURCE, color: { mode: 'thresholds' },
+      thresholds: th([C.bad, null], [C.warn, 0.9], [CALM_OK, 0.97]) }, overrides: [] } }
+}
+
+/** ① 今天 (v7, 21u zero-scroll): top progress gauge + 5-tile radar strip (h=3), left sidebar Todo + Readiness matrix (w=8 h=18),
+ * right main daily chain Canvas (w=16 h=18). Drops the mostly-empty 36h timeline at the bottom. */
+function today7(q) {
+  const [progressRaw, , chain, todoRaw, readiness] = today(q, 6)
+  const progress = Object.assign(doneOfTotal(q, progressRaw), { gridPos: gp(0, 0, 4, 3),
+    options: { ...progressRaw.options, text: { titleSize: 11, valueSize: 18 } } })
+  const strip = bgKpi('現在', [
+    q(ALERTS, { root: `($b := counts.failed + counts.stuck + counts.missed; { 'k': 1,
+      'todo': ($b > 0 ? 'bad|' : counts.total > 0 ? 'warn|' : 'ok|') & $string(counts.total) })`, columns: [KPI_KEY, S('todo', '要處理')], refId: 'A' }),
+    q(READINESS, { root: `($all := $append(rows, checks[id != 'market_dashboard_materialization']); $n := $count($all[status in ['waiting', 'warn', 'blocked', 'fail']]);
+      { 'k': 1, 'late': ($count($all[status in ['blocked', 'fail']]) > 0 ? 'bad|' : $n > 0 ? 'warn|' : 'ok|') & $string($n) })`, columns: [KPI_KEY, S('late', '資料異常')], refId: 'B' }),
+    q(STATE, { root: `($now := $toMillis(generated_at); $m := $min(rows[active = true and optional = false and sub_stage != true and $not(completed_at)
+      and expected_by != null].(($toMillis(expected_by) - $now) / 60000)[$ >= 0]); { 'k': 1, 'next': $type($m) = 'number' ? $m : ${NONE} })`,
+    columns: [KPI_KEY, N('next', '下一個截止')], refId: 'C' }),
+    q(SEAL, { root: `{ 'k': 1, 'seal': ${SEAL_TODAY_CELL} }`, columns: [KPI_KEY, S('seal', '今日封存')], refId: 'D' }),
+    q(D1_OVERLOADED, { root: `{ 'k': 1, 'n': summary.count }`, columns: [KPI_KEY, N('n', 'D1 過載')], refId: 'E' }),
+    q(CICD, { root: `{ 'k': 1, 'v': ${CICD_UNITS_CELL} }`, columns: [KPI_KEY, S('v', '線上版本')], refId: 'F' }),
+  ], 4, 0, 20, 3, [
+    { name: '要處理', mappings: TONE7 }, { name: '資料異常', mappings: TONE7 },
+    { name: '下一個截止', unit: 'm', dec: 1, th: th([C.warn, null], [CALM_BG, 15]), mappings: noneMapping('今晚無', CALM_BG) },
+    { name: '今日封存', mappings: TONE7 },
+    { name: 'D1 過載', th: th([CALM_BG, null], [C.warn, 1], [C.bad, 5]) },
+    { name: '線上版本', mappings: TONE7 },
+  ], '平常暗底沉靜，只有異常亮琥珀或紅。要處理＝四條鏈失敗／逾時／卡住／漏跑＋盤中監控被擋住；資料異常＝遲到或缺漏的資料集；'
+    + '下一個截止＝未完成必要階段最近截止剩餘時間；今日封存＝盤前 08:45 前是否封存正式政策（未封存紅底）；D1 過載＝近 24 小時 D1 過載結束次數（≥1 琥珀、≥5 紅）；線上版本＝五個部署單位與 main 比對（明細見 ⑥ 發佈與資料源）。')
+  strip.options = { ...strip.options, text: STRIP_TEXT }
+
+  // Left sidebar Todo & Next (w=8, h=10): 4 clean columns (鏈, 階段, 狀況, 時間), max 6 rows so it never scrolls inside.
+  const todoWd = { 鏈: 64, 狀況: 96, 時間: 84 }
+  fitColumn('要處理・接下來', '鏈', ['每日', '盤中', '每週', '每月'], todoWd.鏈, true)
+  fitColumn('要處理・接下來', '狀況', ['趕不上截止', '未開始', '執行中', '被擋住', '失敗'], todoWd.狀況)
+  fitColumn('要處理・接下來', '時間', ['剩 23.9 h', '07:31', '99.9 天'], todoWd.時間, true)
+  const todoCols = [S('chain', '鏈'), S('stage', '階段'), S('kind', '狀況'), S('minutes', '時間'), S('reason', '錯誤'), S('when', '詳情')]
+  const todo = table('要處理・接下來', [
+    q(ALERTS, { refId: 'A', root: `(${HM}; $rank := function($r) { ($k := $lookup(${TODO_RANK}, $r.kind); $k ? $k : 9) };
+      $all := $sort(rows, function($a, $b) { $rank($a) = $rank($b) ? $a.failures_14d < $b.failures_14d : $rank($a) > $rank($b) });
+      $n := $count($all); $out := ($n > 6 ? $all[[0..4]] : $all).{ 'chain': $lookup(${CHAIN_NAMES}, ${ROW_CHAIN}),
+      'stage': $lookup(${NAMES}, stage_id), 'kind': ${ALERT_KIND()}, 'minutes': ${SHORT_DURATION('minutes')}, 'reason': ${BRIEF()},
+      'when': $join(['近 14 天 ' & $string(failures_14d) & ' 次', since ? '開始 ' & $hm(since), expected_by ? '截止 ' & $hm(expected_by)], '｜') };
+      $n > 6 ? $append($out, [{ 'chain': '', 'stage': '另有 ' & $string($n - 5) & ' 筆', 'kind': '', 'minutes': '', 'reason': '', 'when': '' }]) : $out)`, columns: todoCols }),
+    q(STATE, { refId: 'B', root: `($now := $toMillis(generated_at); $req := rows[active = true and optional = false and sub_stage != true];
+      $next := $req[$not(completed_at) and expected_by != null and $toMillis(expected_by) >= $now and $not(display_status in ['failed', 'stuck', 'blocked', 'overdue', 'missed'])];
+      $done := $req[completed_at and status in ['success', 'retry_success', 'noop']];
+      $at := function($t) { $fromMillis($toMillis($t), '[M01]/[D01] [H01]:[m01]', '+0800') };
+      $count($next) > 0 ? $sort($next, function($a, $b) { $toMillis($a.expected_by) > $toMillis($b.expected_by) })[[0..5]].{ 'chain': '每日',
+        'stage': $lookup(${NAMES}, stage_id), 'kind': display_status = 'at_risk' ? 'at_risk' : visual_status = 'running' ? 'running' : 'not_started',
+        'minutes': ($l := ($toMillis(expected_by) - $now) / 60000; '剩 ' & ${SHORT_DURATION('$l')}), 'reason': '', 'when': '截止 ' & $at(expected_by) }
+      : $sort($done, function($a, $b) { $toMillis($a.completed_at) < $toMillis($b.completed_at) })[[0..5]].{ 'chain': '每日',
+        'stage': $lookup(${NAMES}, stage_id), 'kind': 'completed', 'minutes': $fromMillis($toMillis(completed_at), '[H01]:[m01]', '+0800'),
+        'reason': '', 'when': '完成 ' & $at(completed_at) })`, columns: todoCols }),
+  ], 0, 3, 8, 10, { status: ['狀況'], wd: todoWd, mw: { 階段: 60 }, hidden: ['錯誤', '詳情'], details: { 階段: ['錯誤', '詳情'] }, empty: '沒有',
+    desc: '告警排最前，其餘列每日鏈即將截止的必要階段（時間＝告警已持續多久，或離截止剩多久）；點階段名稱看錯誤與近 14 天次數。' })
+  todo.transformations.push({ id: 'limit', options: { limitField: 6 } })
+
+  // Left-bottom Readiness compact matrix (w=8, h=8, 3 cols × 5 rows)
+  const cards = readinessCanvas('資料就緒', readiness.targets[0], READINESS_SLOTS, 0, 13, 8, 8, { cols: 3, gapY: 2.4, desc: readiness.description })
+
+  // Right main cockpit chain (w=16, h=18)
+  chain.options.root.elements = cockpitChainElements(dag, 18, 16)
+  chain.description = chain.description.replace('右上圓點＝', '方塊右上圓點＝').replace('由左到右＝先後', '四段橫帶同屏呈現，由左到右＝先後，下排＝旁支（不擋主線）')
+  Object.assign(chain, { gridPos: gp(8, 3, 16, 18) })
+  return [progress, strip, todo, cards, chain]
+}
+
+/** ② 執行品質 (v7, 20u zero-scroll, 100% chart-first): top gauges + summary strip (h=3), duration ratio grid (h=10),
+ * bottom row L3 tail + troubled stages + failed jobs with Chinese names (h=7). Release/CI, data sources and small chains move to ⑥. */
+function health7(q) {
+  const [daily, intraday] = HISTORIES
+  const v6 = health6(q)
+  const ratio = v6.find((p) => p.title === '耗時倍數（÷ 平常）')
+  const tail = v6.find((p) => p.title === 'L3 Pipeline 收尾時間')
+  const troubled = v6.find((p) => p.title === '出過狀況的站（14 天）')
+
+  const rateTarget = (path) => q(path, { root: perDate(`($f := $r[${FINISHED}]; $count($f) ? $count($f[$not(${FAILED})]) / $count($f) : null)`),
+    columns: [T('time', 'time'), N('v', '成功率')] })
+  const dailyGauge = rateGauge('每日鏈成功率', rateTarget(daily[0]), 0, 0, 5, 3, '近 14 個業務日每日鏈跑完且未失敗的比例平均（≥97% 青、90–97% 琥珀、<90% 紅）。')
+  const intraGauge = rateGauge('盤中鏈成功率', rateTarget(intraday[0]), 5, 0, 5, 3, '近 14 個業務日盤中鏈跑完且未失敗的比例平均（≥97% 青、90–97% 琥珀、<90% 紅）。')
+
+  const strip = bgKpi('14 天摘要', [
+    q(HISTORY, { root: `{ 'k': 1, 'df': $count(rows[${FAILED}]) }`, columns: [KPI_KEY, N('df', '每日失敗站次')], refId: 'A' }),
+    q(intraday[0], { root: `{ 'k': 1, 'if': $count(rows[${FAILED}]) }`, columns: [KPI_KEY, N('if', '盤中失敗站次')], refId: 'B' }),
+    q(HISTORY, { root: `{ 'k': 1, 'rf': $count(repeat_failures[failures >= 2]) }`, columns: [KPI_KEY, N('rf', '每日重複失敗站')], refId: 'C' }),
+    q(intraday[0], { root: `{ 'k': 1, 'irf': $count(repeat_failures[failures >= 2]) }`, columns: [KPI_KEY, N('irf', '盤中重複失敗站')], refId: 'D' }),
+  ], 10, 0, 14, 3, [
+    { name: '每日失敗站次', th: th([CALM_BG, null], [C.warn, 10], [C.bad, 20]) },
+    { name: '盤中失敗站次', th: th([CALM_BG, null], [C.warn, 10], [C.bad, 20]) },
+    { name: '每日重複失敗站', th: th([CALM_BG, null], [C.warn, 1], [C.bad, 3]) },
+    { name: '盤中重複失敗站', th: th([CALM_BG, null], [C.warn, 1], [C.bad, 3]) },
+  ], '近 14 個業務日的失敗統計（正常暗底、超標亮琥珀或紅）；重複失敗＝近 14 天失敗 2 次以上的站數，詳細壞在哪幾天看下方「出過狀況的站」。')
+  strip.options = { ...strip.options, text: STRIP_TEXT }
+
+  ratio.gridPos = gp(0, 3, 24, 10)
+  ratio.fieldConfig.defaults.thresholds = RATIO_TH7
+  tail.gridPos = gp(0, 13, 8, 7)
+  troubled.gridPos = gp(8, 13, 9, 7)
+
+  const jobs = failedJobs(17, 13, 7, 7)
+  jobs.description = '14 天內有失敗的 Cloud Run Job 與失敗次數，最多的在上（已知 Job 顯示中文名稱）。'
+  jobs.fieldConfig.overrides.find((o) => o.matcher.options === 'Job').properties.find((p) => p.id === 'mappings').value = JOB_NAME_MAPPINGS
+  return [dailyGauge, intraGauge, strip, ratio, tail, troubled, jobs]
+}
+
+/** ③ 資源與成本 (v7, 20u zero-scroll): 4 aligned billing cards (h=3), compact D1 gauges (h=5), CF LCD quota + GCP service +
+ * GCP cumulative (h=6), single dual-axis D1 read/write trend (w=12 h=6) + wider Cloud Run latency (w=12 h=6). */
+function resources7(q, mode) {
+  const cost = costPanels(q, mode)
+  const v6 = resources6(q, mode)
+  const cloudflare = mode !== 'fixture'
+  const pick = (title) => v6.find((p) => p.title === title)
+
+  const billingCards = [
+    Object.assign(cost.month[0], { title: 'GCP 本月累計 (TWD)', gridPos: gp(0, 0, 6, 3) }),
+    Object.assign(cost.forecast, { title: 'GCP 月底預估 (TWD)', gridPos: gp(6, 0, 6, 3) }),
+    Object.assign(pick('Cloudflare 本期累計'), { title: 'Cloudflare 本期累計 (USD)', gridPos: gp(12, 0, 6, 3) }),
+    Object.assign(pick('Cloudflare 上期帳單'), { title: 'Cloudflare 上期帳單 (USD)', gridPos: gp(18, 0, 6, 3) }),
+  ]
+
+  const d1Gauges = Object.assign(pick('D1 各資料庫用量'), { gridPos: gp(0, 3, 24, 5) })
+
+  const quotaSource = pick('Cloudflare 內含額度')
+  const cfQuota = lcd('Cloudflare 內含額度', quotaSource.targets[0], 'product', '用量', 0, 8, 8, 6, {
+    unit: 'percent', dec: 1, max: 100, th: th([CALM_OK, null], [C.warn, 100]),
+    desc: `${quotaSource.description}進度條以 100% 免費額度為滿格，超過 100% 仍顯示實際百分比並轉琥珀，避免單一爆表項壓扁其餘項目。`,
+  })
+  const gcpServices = Object.assign(pick('GCP 本月各服務'), { gridPos: gp(8, 8, 8, 6) })
+  const gcpCum = Object.assign(pick('GCP 本月累計成本'), { gridPos: gp(16, 8, 8, 6) })
+
+  // Single dual-axis D1 daily read/write trend (w=12 h=6), replacing two wide heatmaps.
+  const d1Cols = [T('time', 'time'), N('reads', '讀取列'), N('writes', '寫入列')]
+  const d1Target = cloudflare
+    ? cloudflareQuery(CF_D1_HOURLY, { since: '${__from:date:iso}', until: '${__to:date:iso}' }, { root: CF_D1_DAILY_ROOT, columns: d1Cols })
+    : q('mock:cloudflare-d1-daily', { root: 'rows', columns: d1Cols })
+  const d1Trend = {
+    type: 'timeseries', title: 'D1 讀取＆寫入列（雙軸趨勢）', gridPos: gp(0, 14, 12, 6), timeFrom: '14d', hideTimeOverride: true,
+    datasource: d1Target.datasource, targets: [d1Target],
+    description: '近 14 天所有 D1 資料庫每日總讀取列（左軸・藍）與總寫入列（右軸・紫），台灣時間按日加總。同時掌握讀寫波動與成長趨勢。來源：Cloudflare GraphQL Analytics。',
+    options: { legend: { showLegend: true, displayMode: 'list', placement: 'bottom', calcs: ['lastNotNull', 'max'] }, tooltip: { mode: 'multi' } },
+    fieldConfig: {
+      defaults: { unit: 'short', decimals: 1, min: 0, noValue: NO_SOURCE,
+        custom: { drawStyle: 'line', lineWidth: 2, fillOpacity: 10, gradientMode: 'opacity', showPoints: 'auto', pointSize: 4, spanNulls: true } },
+      overrides: [
+        { matcher: { id: 'byName', options: '讀取列' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: D1_READ_COLOR } }, { id: 'custom.axisPlacement', value: 'left' }, { id: 'custom.axisLabel', value: '讀取' }] },
+        { matcher: { id: 'byName', options: '寫入列' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: D1_WRITE_COLOR } }, { id: 'custom.axisPlacement', value: 'right' }, { id: 'custom.axisLabel', value: '寫入' }] },
+      ],
+    },
+  }
+
+  const latency = Object.assign(pick('Cloud Run 延遲 p50／p95'), { gridPos: gp(12, 14, 12, 6) })
+  latency.fieldConfig.overrides = [
+    { matcher: { id: 'byFrameRefID', options: 'A' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: '#3f7687' } }, { id: 'custom.lineWidth', value: 1 }] },
+    { matcher: { id: 'byFrameRefID', options: 'B' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: COOL.cat[2] } }, { id: 'custom.lineWidth', value: 2 }] },
+  ]
+  return [...billingCards, d1Gauges, cfQuota, gcpServices, gcpCum, d1Trend, latency]
+}
+
+/** ④ 策略與模型 (v7, 20u zero-scroll): single top summary strip (h=3), NAV+drawdown beside OPB arm+reward (h=10),
+ * bottom row compact Model Roster (with IC in-cell bars) + 14d Serving + KV drift + Evidence LCD bars (h=7).
+ * Today's seal moves to ①; monthly roster selection moves to dedicated page ⑤. */
+function model7(q) {
+  const v5 = model5(q).flat()
+  const pick5 = (title) => v5.find((p) => p.title === title)
+
+  const strip = kpi('策略與模型摘要', [
+    q(NAV, { root: `{ 'k': 1, 'ret': summary.nav_return_pct, 'exc': summary.excess_return_pct, 'dd': summary.drawdown_pct }`,
+      columns: [KPI_KEY, N('ret', 'Paper 報酬'), N('exc', '相對加權指數'), N('dd', '回撤')], refId: 'A' }),
+    q(GUARD, { root: `{ 'k': 1, 'g': ${GUARD_CELL} }`, columns: [KPI_KEY, S('g', 'serving guard')], refId: 'B' }),
+    q(LEDGER, { root: `{ 'k': 1, 'lag': ${orNone('summary.lag_trading_days')} }`, columns: [KPI_KEY, N('lag', 'OPB 帳本落後')], refId: 'C' }),
+    q(OPB, { root: `{ 'k': 1, 'clip': summary.clip_rate, 'rew': summary.complete_receipts }`,
+      columns: [KPI_KEY, N('clip', 'OPB 壓成一組'), N('rew', '可學 reward')], refId: 'D' }),
+  ], 0, 0, 24, 3, [
+    { name: 'Paper 報酬', unit: 'percent', dec: 2, th: th([LOSS_TEXT, null], [GAIN_TEXT, 0]) },
+    { name: '相對加權指數', unit: 'percent', dec: 2, th: th([LOSS_TEXT, null], [GAIN_TEXT, 0]) },
+    { name: '回撤', unit: 'percent', dec: 2, th: th([C.warn, null], [LOSS_TEXT, -10], [C.txt, 0]) },
+    { name: 'serving guard', mappings: TABLE_TEXT_TONE7 },
+    { name: 'OPB 帳本落後', unit: 'suffix: 日', th: th([CALM_OK_LINE, null], [C.warn, 2]), mappings: noneMapping('無資料', TONE.warn.text) },
+    { name: 'OPB 壓成一組', unit: 'percentunit', th: th([C.txt, null], [C.warn, 0.5]) },
+    { name: '可學 reward' },
+  ])
+  strip.options = { ...strip.options, text: { titleSize: 12, valueSize: 22 } }
+  strip.description = `整合 90 天 Paper 績效、serving guard 與 OPB 學習狀態。報酬正值淡青、負值淡紅（非告警色），回撤低於 −10% 標琥珀。${GUARD_DESC}`
+
+  const nav = Object.assign(pick5('Paper NAV 與加權指數'), { gridPos: gp(0, 3, 14, 6) })
+  const dd = Object.assign(pick5('回撤'), { gridPos: gp(0, 9, 14, 4) })
+  const armDays = Object.assign(pick5('每天選到的 OPB arm'), { gridPos: gp(14, 3, 10, 5) })
+  // Restore legend so the coloured arm bar is self-explanatory even when the reward bar chart below is empty.
+  armDays.options = { ...armDays.options, legend: { showLegend: true, displayMode: 'list', placement: 'bottom' } }
+  armDays.description = '每個訊號日選用的 OPB arm（底部附顏色圖例）；灰＝風控把所有 arm 壓成同一組，那天學不到差別。'
+  const armBars = Object.assign(pick5('OPB arm：樣本數 × 平均 reward'), { gridPos: gp(14, 8, 10, 5) })
+
+  // Compact roster (w=8, h=7) with numeric IC as in-cell horizontal gauge bars (chart-first).
+  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision ? gate_decision : 'NO_RECORD',
+      'ic': ($type(oos_ic) = 'number' ? $round(oos_ic, 3) : null),
+      'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,
+      'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }`,
+    columns: [S('model', '模型'), S('gate', '閘門'), N('ic', IC_REF_HEADER), S('state', '狀態'), S('version', '版本'), S('run', '訓練')] }),
+  0, 13, 8, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, wd: { 閘門: 68, [IC_REF_HEADER]: 96, 狀態: 64 }, mw: { 模型: 70 },
+    gauge: { [IC_REF_HEADER]: { dec: 3, min: 0, max: 0.15, th: th(['#4b7d8e', null]) } },
+    hidden: ['版本', '訓練'], details: { 模型: ['版本', '訓練'] },
+    desc: `上線中的模型名冊與最近一次月訓上線判定。${GATE_MEANING}IC 以表內橫條輔助比較，點模型名稱看版本與訓練資料日。` })
+
+  const serving = states('state-timeline', '模型服務狀態（14 日）', q(SERVING, { root: `rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name,
+      'cell': (state = 'serving' ? 'ok|' : state = 'switched' ? 'info|換版 ' : state = 'pending' ? 'wait|待寫入 ' : 'bad|缺 ') & ${VERSION_WORDS('version')} }`,
+    columns: [T('time', 'time'), S('model', 'model'), S('cell', 'cell')] }), 'model', 8, 13, 9, 7,
+  { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: true, rowHeight: 0.8 }, empty: '沒有已發布的模型',
+    desc: '上線名冊每個模型近 14 個交易日的預測狀態：青＝正常、藍＝換版、紅＝缺預測、灰＝待寫入。滑鼠停在色帶上看訓練版日。' })
+
+  const kv = Object.assign(pick5('KV 設定漂移（7 天）'), { gridPos: gp(17, 13, 7, 3) })
+  const clocks = lcd('證據累積（距 20 日門檻）', q(CLOCKS, { root: `rows.{ 'name': $lookup(${CLOCK_SHORT}, mechanism), 'days': distinct_dates }`,
+    columns: [S('name', 'name'), N('days', 'days')] }), 'name', 'days', 17, 16, 7, 4, {
+    unit: 'suffix: 日', max: 20, th: th([C.run, null], [CALM_OK, 20]),
+    desc: '各影子機制已累積的證據日數（滿 20 日轉青）。影子 A＝Shadow A；RFS 配置＝待索引；執行一致＝需有真實下單。',
+  })
+  return [strip, nav, dd, armDays, armBars, roster, serving, kv, clocks]
+}
+
+/** ⑤ 月訓選模 (v7, 20u zero-scroll, dedicated single-screen page — zero collapse): top funnel bar + HAC90 visual bar +
+ * result & composite radar cards (h=7), bottom clean non-mosaic candidate exam table with fitColumn widths (h=13). */
+function selection7(q) {
+  const [result, funnel, composite, exam, lower] = rosterSelection6(q, 0)
+  funnel.gridPos = gp(0, 0, 8, 7)
+  lower.gridPos = gp(8, 0, 8, 7)
+  result.gridPos = gp(16, 0, 8, 3)
+  composite.gridPos = gp(16, 3, 8, 4)
+  for (const panel of [result, composite]) {
+    for (const ov of panel.fieldConfig.overrides) {
+      const m = ov.properties.find((p) => p.id === 'mappings')
+      if (m && m.value === TONE6) m.value = TONE7
+      const thProp = ov.properties.find((p) => p.id === 'thresholds')
+      if (thProp && thProp.value === NEUTRAL) thProp.value = NEUTRAL7
+    }
+    const noneOv = panel.fieldConfig.overrides.find((o) => o.matcher.options === '訊號天數')
+    if (noneOv) noneOv.properties.find((p) => p.id === 'mappings').value = noneMapping('—', CALM_BG)
+  }
+
+  // Clean exam table: fix column truncations (OOF, HAC90 下界) and replace the 7-column solid mosaic with crisp coloured text,
+  // keeping solid background only on the final 入選 verdict column.
+  const examWd = { 類別: 72, 預檢: 68, OOF: 76, 洩漏: 120, '平均 IC': 90, '校正後 p': 96, 'HAC90 下界': 120, 尾段上界: 96, 入選: 74 }
+  fitColumn('各候選考試結果', '類別', ['挑戰者', '主力'], examWd.類別)
+  fitColumn('各候選考試結果', '預檢', ['沒過', '沒考'], examWd.預檢)
+  fitColumn('各候選考試結果', 'OOF', ['沒有', '沒考'], examWd.OOF)
+  fitColumn('各候選考試結果', '洩漏', ['4 個 fold 都過', 'w2 未過'], examWd.洩漏)
+  fitColumn('各候選考試結果', '平均 IC', ['-0.672'], examWd['平均 IC'])
+  fitColumn('各候選考試結果', '校正後 p', ['天數不足', '0.100'], examWd['校正後 p'])
+  fitColumn('各候選考試結果', 'HAC90 下界', ['天數不足', '-0.688'], examWd['HAC90 下界'])
+  fitColumn('各候選考試結果', '尾段上界', ['天數不足', '-0.667'], examWd.尾段上界)
+  fitColumn('各候選考試結果', '入選', ['未入選', '入選'], examWd.入選)
+  exam.gridPos = gp(0, 7, 24, 13)
+  for (const [name, width] of Object.entries(examWd)) {
+    const ov = exam.fieldConfig.overrides.find((o) => o.matcher.options === name && o.properties.some((p) => p.id === 'custom.width'))
+    if (ov) ov.properties.find((p) => p.id === 'custom.width').value = width
+  }
+  const gateCols = new Set(['預檢', 'OOF', '洩漏', '校正後 p', 'HAC90 下界', '尾段上界'])
+  for (const ov of exam.fieldConfig.overrides) {
+    if (gateCols.has(ov.matcher.options) && ov.properties.some((p) => p.id === 'custom.cellOptions')) {
+      ov.properties.find((p) => p.id === 'custom.cellOptions').value = { type: 'color-text' }
+      ov.properties.find((p) => p.id === 'mappings').value = TABLE_TEXT_TONE7
+    }
+    if (ov.matcher.options === '入選' && ov.properties.some((p) => p.id === 'custom.cellOptions')) {
+      ov.properties.find((p) => p.id === 'mappings').value = ROSTER_SEL_TONE7
+    }
+  }
+  return [funnel, lower, result, composite, exam]
+}
+
+/** ⑥ 發佈與資料源 (v7, 20u zero-scroll): consolidates Deployment/CI (moved from ② bottom), Data Source Quality, FinLab
+ * landing, and 14-day status strips of intraday/weekly/monthly chains (replacing the 3 cramped mini Canvases). */
+function release7(q) {
+  const [strip, units, runsFull] = cicd6(q, 0)
+  // Calm radar top strip
+  for (const ov of strip.fieldConfig.overrides) {
+    const m = ov.properties.find((p) => p.id === 'mappings')
+    if (m && m.value === TONE6) m.value = TONE7
+    const thProp = ov.properties.find((p) => p.id === 'thresholds')
+    if (thProp && thProp.value === NEUTRAL) thProp.value = NEUTRAL7
+    if (ov.matcher.options === 'CD 失敗') ov.properties.find((p) => p.id === 'thresholds').value = th([CALM_BG, null], [C.warn, 1], [C.bad, 3])
+    if (['CD 失敗', 'main 已前進'].includes(ov.matcher.options)) ov.properties.find((p) => p.id === 'mappings').value = noneMapping('—', CALM_BG)
+  }
+
+  units.gridPos = gp(0, 3, 10, 9)
+  const unitsOv = units.fieldConfig.overrides.find((o) => o.matcher.options === '狀態' && o.properties.some((p) => p.id === 'custom.cellOptions'))
+  unitsOv.properties.find((p) => p.id === 'custom.cellOptions').value = { type: 'color-text' }
+  unitsOv.properties.find((p) => p.id === 'mappings').value = TABLE_TEXT_TONE7
+
+  // Chart-first: 20-run CD rhythm strip (status-history, Cloudflare & Controller)
+  const cdRhythm = states('status-history', '近 20 次 CD 節奏', q(CICD, {
+    root: `($r := $sort(runs, function($a, $b) { $a.created_at > $b.created_at });
+      $count($r) > 0 ? $r.{ 'time': created_at, 'flow': workflow, 'res': $lookup(${cicdWords(CICD_RUN_RESULTS)}, result) }
+      : [{ 'time': generated_at, 'flow': '無紀錄', 'res': 'na|無紀錄' }])`,
+    columns: [T('time', 'time'), S('flow', 'flow'), S('res', 'res')],
+  }), 'flow', 10, 3, 14, 3, { mappings: CD_RHYTHM_TONE, opts: { colWidth: 0.9, rowHeight: 0.78 }, empty: '讀不到 CD 紀錄',
+    desc: 'Cloudflare 與 Controller 兩條部署流程近 20 次的結果色帶（青＝已部署、藍＝main 已前進／執行中、琥珀＝需手動或未過 gate、紅＝失敗、暗灰＝無需部署）。' })
+
+  // Compact recent 10 CD table under the rhythm strip (fits h=6 without scrollbar)
+  const runs10 = Object.assign(runsFull, { title: '近 10 次 CD', gridPos: gp(10, 6, 14, 6) })
+  runs10.targets[0].root_selector = runs10.targets[0].root_selector.replace('runs.{', 'runs[[0..9]].{')
+  if (!runs10.targets[0].root_selector.includes('runs[[0..9]].{')) throw new Error('近 10 次 CD: slice not applied')
+  const runsOv = runs10.fieldConfig.overrides.find((o) => o.matcher.options === '結果' && o.properties.some((p) => p.id === 'custom.cellOptions'))
+  runsOv.properties.find((p) => p.id === 'custom.cellOptions').value = { type: 'color-text' }
+  runsOv.properties.find((p) => p.id === 'mappings').value = TABLE_TEXT_TONE7
+
+  // Chart-first: Intraday / Weekly / Monthly chains as 14-day status strips (replaces the 3 cramped mini Canvases).
+  const otherHist = HISTORIES.slice(1).map(([path, name], i) => q(path, { refId: 'ABC'[i],
+    columns: [T('time', 'time'), S('chain', 'chain'), S('res', 'res')],
+    root: `($dates := $sort($distinct(rows.business_date));
+      $count($dates) > 0 ? $dates.($d := $; $r := $$.rows[business_date = $d];
+        { 'time': $r[0].time, 'chain': '${name}鏈', 'res': $count($r[${FAILED}]) > 0 ? 'error'
+          : $count($r[result = 'blocked' and ${WATCHER_ROW}]) > 0 ? 'watcher_blocked'
+          : $count($r[result = 'retry_success']) > 0 ? 'retry_success' : 'success' })
+      : [{ 'time': ${DAY_TIME('from')}, 'chain': '${name}鏈', 'res': 'ok' }])` }))
+  const otherChains = states('state-timeline', '其他鏈狀態（盤中／每週／每月）', otherHist, 'chain', 0, 12, 10, 8, {
+    opts: { mergeValues: true, rowHeight: 0.72 }, empty: '沒有排程紀錄',
+    desc: '盤中、每週、每月三條鏈各業務日／週期的整體結果（只要該期有任一站失敗即標紅、被擋標琥珀、全過標青），取代原本字體壓框的三張小流程圖。' })
+
+  // Data Sources & FinLab landing with calm text status + in-cell gauge bar on 缺漏.
+  const [sources, landed] = dataSources6(q, 12)
+  sources.gridPos = gp(10, 12, 8, 8)
+  sources.targets[0].root_selector = sources.targets[0].root_selector.replace(`'missing': ${PCT('missing_rate')}`, `'missing': ($type(missing_rate) = 'number' ? $round(missing_rate * 100, 1) : null)`)
+  if (!sources.targets[0].root_selector.includes('missing_rate * 100, 1')) throw new Error('資料來源品質: numeric missing_rate not applied')
+  sources.targets[0].columns = sources.targets[0].columns.map((c) => (c.selector === 'missing' ? N('missing', '缺漏') : c))
+  const srcStatusOv = sources.fieldConfig.overrides.find((o) => o.matcher.options === '狀態' && o.properties.some((p) => p.id === 'custom.cellOptions'))
+  srcStatusOv.properties.find((p) => p.id === 'custom.cellOptions').value = { type: 'color-text' }
+  srcStatusOv.properties.find((p) => p.id === 'mappings').value = TABLE_TEXT_TONE7
+  sources.fieldConfig.overrides.push({ matcher: { id: 'byName', options: '缺漏' }, properties: [
+    { id: 'custom.cellOptions', value: { type: 'gauge', mode: 'basic', valueDisplayMode: 'text' } },
+    { id: 'unit', value: 'percent' }, { id: 'min', value: 0 }, { id: 'max', value: 100 },
+    { id: 'thresholds', value: th([CALM_OK, null], [C.warn, 10], [C.bad, 50]) }, { id: 'color', value: { mode: 'thresholds' } }] })
+
+  landed.gridPos = gp(18, 12, 6, 8)
+  const landStatusOv = landed.fieldConfig.overrides.find((o) => o.matcher.options === '狀態' && o.properties.some((p) => p.id === 'custom.cellOptions'))
+  landStatusOv.properties.find((p) => p.id === 'custom.cellOptions').value = { type: 'color-text' }
+  landStatusOv.properties.find((p) => p.id === 'mappings').value = TABLE_TEXT_TONE7
+  return [strip, units, cdRhythm, runs10, otherChains, sources, landed]
+}
+
+/** 手機版 (v7, 4 compact blocks, zero duplication, zero nested table scroll): larger Hero verdict -> Todo (with 14d count
+ * in details) -> Daily chain list -> Readiness problems only. Drops duplicate 失敗中的階段, scrolling margin table, and low-freq deploy. */
+function mobile7(q) {
+  const [hero, chain, todo, , readiness] = mobile(q)
+  hero.options = { ...hero.options, text: { titleSize: 13, valueSize: 32 } }
+  hero.fieldConfig.defaults.thresholds = th([CALM_OK_LINE, null], [C.warn, 1], [C.bad, 2])
+  hero.fieldConfig.defaults.mappings[0].options[0].color = CALM_OK_LINE
+  todo.targets[0].root_selector = todo.targets[0].root_selector.replace(`'原因：' &`, `'近 14 天 ' & $string(failures_14d) & ' 次｜' &`)
+  todo.gridPos = gp(0, 3, 24, todo.gridPos.h)
+  chain.gridPos = gp(0, 3 + todo.gridPos.h, 24, chain.gridPos.h)
+  readiness.gridPos = gp(0, 3 + todo.gridPos.h + chain.gridPos.h, 24, readiness.gridPos.h)
+  return [hero, todo, chain, readiness]
+}
+
 const V5 = { 'sv-today': today5, 'sv-health': health5, 'sv-resources': resources5, 'sv-model': model5 }
 
-/** Header buttons on every desktop page: the four pages, then the phone page. */
-const PAGE_LINKS = [['① 今天', 'sv-today'], ['② 執行品質', 'sv-health'], ['③ 資源與成本', 'sv-resources'], ['④ 策略與模型', 'sv-model'], ['手機版', 'sv-mobile']]
+/** Header buttons on every desktop page: 6 single-screen pages, mobile, and external link back to StockVision App. */
+const PAGE_LINKS = [['① 今天', 'sv-today'], ['② 執行品質', 'sv-health'], ['③ 資源與成本', 'sv-resources'], ['④ 策略與模型', 'sv-model'],
+  ['⑤ 月訓選模', 'sv-selection'], ['⑥ 發佈與資料源', 'sv-release'], ['手機版', 'sv-mobile'], ['App', APP_URL]]
 /** Live header links to a page not in the StockVision folder yet go to the page that holds that content today. */
 const LIVE_LINK_UIDS = {}
-/** The four desktop pages are the v6 pages (Wei go 11/28: ③ with the Cloudflare / GCP cost split), in the v6 palette
- * (`recolor`); the phone page keeps its own. */
+/** Single-screen height budget (grid units) enforced by --check on every desktop v7 page (zero vertical scrollbar at 1440x900). */
+const MAX_DESKTOP_H = 21
+/** The six desktop pages are the v7 single-screen cockpit pages (<= 21u, zero scroll, zero collapse), in the v6/v7 palette. */
 const PAGES = [
   // ① keeps the title it was first published under in the StockVision folder (11/26), without the number.
-  { uid: 'sv-today', title: 'StockVision 今天', build: today6, recolor: true, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: PAGE_LINKS },
-  { uid: 'sv-health', title: 'StockVision ② 執行品質', build: health6, recolor: true, live: { from: 'now-14d', to: 'now' }, hours: 14 * 24, refresh: '5m', links: PAGE_LINKS },
-  { uid: 'sv-resources', title: 'StockVision ③ 資源與成本', build: resources6, recolor: true, live: { from: 'now-30d', to: 'now' }, hours: 30 * 24, refresh: '15m', links: PAGE_LINKS },
-  { uid: 'sv-model', title: 'StockVision ④ 策略與模型', build: model6, recolor: true, live: { from: 'now-90d', to: 'now' }, hours: 90 * 24, refresh: '15m', links: PAGE_LINKS },
-  { uid: 'sv-mobile', title: 'SV 手機', build: mobile, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: [['看完整版', 'sv-today']] },
+  { uid: 'sv-today', title: 'StockVision 今天', build: today7, recolor: true, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: PAGE_LINKS },
+  { uid: 'sv-health', title: 'StockVision ② 執行品質', build: health7, recolor: true, live: { from: 'now-14d', to: 'now' }, hours: 14 * 24, refresh: '5m', links: PAGE_LINKS },
+  { uid: 'sv-resources', title: 'StockVision ③ 資源與成本', build: resources7, recolor: true, live: { from: 'now-30d', to: 'now' }, hours: 30 * 24, refresh: '15m', links: PAGE_LINKS },
+  { uid: 'sv-model', title: 'StockVision ④ 策略與模型', build: model7, recolor: true, live: { from: 'now-90d', to: 'now' }, hours: 90 * 24, refresh: '15m', links: PAGE_LINKS },
+  { uid: 'sv-selection', title: 'StockVision ⑤ 月訓選模', build: selection7, recolor: true, live: { from: 'now-90d', to: 'now' }, hours: 90 * 24, refresh: '15m', links: PAGE_LINKS },
+  { uid: 'sv-release', title: 'StockVision ⑥ 發佈與資料源', build: release7, recolor: true, live: { from: 'now-14d', to: 'now' }, hours: 14 * 24, refresh: '5m', links: PAGE_LINKS },
+  { uid: 'sv-mobile', title: 'SV 手機', build: mobile7, live: { from: 'now-24h', to: 'now' }, hours: 24, refresh: '1m', links: [['看完整版', 'sv-today']] },
 ]
 
 /** Preview: routes whose live answer is already complete read the monitoring Worker. The rest read the fixtures moved to
@@ -1639,9 +2028,6 @@ function previewSource(fixtures) {
 const LIVE_PREVIEW = { version: 'v5live', pages: ['sv-health', 'sv-model'],
   links: { 'sv-today': 'sv-today-v5', 'sv-health': 'sv-health-v5live', 'sv-resources': 'sv-resources-v5', 'sv-model': 'sv-model-v5live' } }
 /** preview6live: v6 ① ② ③ ④ (today6, health6, resources5 with Cloudflare, model6) over the live monitoring Worker; routes not deployed yet (NOT_DEPLOYED) over mock.mjs. */
-/** CALM_OK's hue lifted for text and borders (Wei 11/26): 6.58:1 on the canvas card #1e2228, 7.1:1 on the page #181b1f
- * (CALM_OK itself is 2.59:1 there, below the 4.5:1 text minimum). Fills keep CALM_OK. */
-const CALM_OK_LINE = '#5fb3bb'
 /** v6 palette over the v5 panels the v6 pages reuse (Wei 11/26): done / normal is CALM_OK as a fill (stat background,
  * gauge, mark disc, readiness dot), CALM_OK_LINE as text or a border (canvas edge and value, table text), DONE_DARK as a
  * large done area (state timeline, status history cells); amber and red stay for warnings and failures, and 綠 in the
@@ -1797,6 +2183,10 @@ if (args.includes('--check')) {
   if (stale.length) { console.error(`dashboards/*.json is not this build's output (run --mode live): ${stale.join(', ')}`); process.exit(1) }
   const differing = live.filter((board, i) => comparable(board) !== comparable(fixture[i])).map((board) => board.uid)
   if (differing.length) { console.error(`live and fixture panels differ: ${differing.join(', ')}`); process.exit(1) }
+  const tall = live.filter((board) => board.uid !== 'sv-mobile')
+    .map((board) => [board.uid, Math.max(0, ...board.panels.map((p) => p.gridPos.y + p.gridPos.h))])
+    .filter(([, maxY]) => maxY > MAX_DESKTOP_H)
+  if (tall.length) { console.error(`desktop page exceeds ${MAX_DESKTOP_H}u single-screen budget: ${tall.map(([u, h]) => `${u}=${h}u`).join(', ')}`); process.exit(1) }
   const planned = fixture.map((board, i) => `${board.uid} +${board.panels.length - live[i].panels.length}`).join(', ')
   console.log(`${live.length} dashboards: live and fixture differ only in the query source (planned panels, fixture only: ${planned})`)
 } else {

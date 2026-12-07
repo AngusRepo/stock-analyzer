@@ -9,7 +9,7 @@ Stack：`narrowpeacock3250.grafana.net`，資料夾 `StockVision`。儀表板 JS
 | `dashboards/sv-today.json` | ① 今天（v6，這一輪要不要動手）：左邊要處理（最多 8 列），右邊一條數字（必要階段 完成／總數、要處理、資料遲到、下一個截止、D1 過載）與資料就緒卡片；流程鏈 Canvas（一段一排、9 格寬；框色＝狀態、底色＝離截止的餘裕、比平常慢的站標 +Xm，明細在 tooltip）；最近兩晚各站時間軸 |
 | `dashboards/sv-health.json` | ② 執行品質（v6，過去 14 天哪裡固定在壞、有沒有變慢）：每日／盤中鏈成功率、失敗站次、耗時倍數、L3 Pipeline 收尾時間、出過狀況的站、每週／每月／盤中小流程、重複失敗清單、資料來源品質、FinLab 落地（月營收、主題訊號、回補）、失敗的 Job（14 天）、頁底部署與 CI（各單位線上版本 vs main、近 20 次 CD、等核准、main CI gate） |
 | `dashboards/sv-resources.json` | ③ 資源與成本（v6）：GCP 本月累計／月底預估（BigQuery 帳單，新台幣、日曆月）、Cloudflare 本期累計／上期帳單（billable-usage，美元、續約日起算的帳單週期）、D1 各庫用量；Cloudflare 內含額度、GCP 本月各服務、GCP 本月累計成本；D1 讀取／寫入列（日 × 時，Cloudflare GraphQL）、Cloud Run 延遲 p50／p95 |
-| `dashboards/sv-model.json` | ④ 策略與模型（v6）：OPB 帳本落後、今日正式政策、T+5 serving guard、封存紀錄、Paper 報酬／相對加權指數／回撤、Paper NAV 與加權指數、每天選到的 OPB arm、arm 樣本數 × 平均 reward、模型名冊、KV 設定漂移、證據累積、模型服務狀態 |
+| `dashboards/sv-model.json` | ④ 策略與模型（v6）：OPB 帳本落後、今日正式政策、T+5 serving guard、封存紀錄、Paper 報酬／相對加權指數／回撤、Paper NAV 與加權指數、每天選到的 OPB arm、arm 樣本數 × 平均 reward、模型名冊、KV 設定漂移、證據累積、模型服務狀態、月訓選模（結果、每關剩幾個、組合驗收、各候選考試結果、訊號關 HAC90 下界、尾段關 HAC90 上界） |
 | `dashboards/sv-mobile.json` | 手機：今天能不能出手、要處理、未完成必要階段、資料就緒（只列有問題的）、失敗中的階段；單欄 w=24 |
 | `dashboards/gcp-cloud-run-scheduler.json` | Cloud Run／Scheduler 面板的來源（資源與成本、策略與模型兩頁從這裡取） |
 | `dashboards/fixture/` | 同五頁，查詢改讀內嵌的測試夾具回應與 `build/mock.mjs` 的示範資料（看版面用），規劃中的面板也畫出來。產生物，不進 repo |

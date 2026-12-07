@@ -229,7 +229,7 @@ async def consume_atomic_results(state, formal_result, *, validate, merge):
             validate(child, bundle)
             if key == formal_key:
                 for field in ('predict_batch_v2_results', 'gnn_graphsage_raw', 'dlinear_raw', 'patchtst_raw',
-                              'itransformer_raw', 'active8_sequence_shadow_raw'):
+                              'itransformer_raw', 'alstm_raw', 'active8_sequence_shadow_raw'):
                     if bundle.get(field) != parent.get(field):
                         raise ValueError('paired_nav_atomic_callback_formal_result_changed')
                 merged = formal_result

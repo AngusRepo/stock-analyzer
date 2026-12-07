@@ -1,0 +1,45 @@
+{
+ "args": {
+  "out": "out/P_k1",
+  "opb_arm": "base",
+  "skip_first": 1,
+  "days": 0,
+  "merge": "current",
+  "red_exposure": 0.2,
+  "held_add": 0,
+  "lots": "board",
+  "p5": "legacy",
+  "layers": "/Volumes/FireCuda/CloudCode/stockvision-cloudflare-v12/audits/risk-cap-utilization-20261130/inputs/market_layers.json",
+  "derisk": 1,
+  "locked_floor": 0,
+  "derisk_target": "market",
+  "derisk_trigger": "level"
+ },
+ "summary": {
+  "final_return": -0.018478345007231445,
+  "mdd": -0.08039136619898078,
+  "vol_ann": 0.0831124363148727,
+  "sharpe": -0.6926787745272187,
+  "avg_exposure": 0.38219392346400066,
+  "avg_exposure_cap": 0.47818181818181815,
+  "avg_plan_sum_w": 0.4223415130701846,
+  "avg_target_exposure": 0.47818181818181815,
+  "trades": 74,
+  "win_rate": 0.43243243243243246,
+  "avg_hold": 3.972972972972973,
+  "exit_reasons": {
+   "l4_target": 32,
+   "derisk": 10,
+   "time": 9,
+   "decay": 20,
+   "hard_stop": 3
+  },
+  "solver_retries": 0,
+  "no_plan_days": 8,
+  "missing_layer_days": [],
+  "sessions": 78,
+  "first": "2026-06-15",
+  "last": "2026-10-06"
+ },
+ "seconds": 36.0
+}

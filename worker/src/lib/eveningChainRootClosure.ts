@@ -8,7 +8,7 @@ import { nextTwTradingDate } from './schedulerPolicy'
 import { expirePremarketWaitingExecution } from './pipelineStageLease'
 import { premarketPublicationCutoff } from './premarketPublicationWindow'
 import type { ReportDeliveryEnv } from './reportDeliveryChannel'
-import { recordChainStage } from './opsChainStageState'
+import { isCanonicalChainRun, recordChainStage } from './opsChainStageState'
 
 const REQUIRED_STAGES = [
   'pipeline_execution',
@@ -126,9 +126,11 @@ export async function closeEveningChainRootIfComplete(
 ): Promise<EveningChainRootClosureOutcome> {
   const closure = await closeEveningChainRootOnce(db, input)
   // Chain stage state `evening-closure` (observability; never throws). An already-terminal root was
-  // recorded when it closed.
+  // recorded when it closed. A historical_replay closure is recorded when it closes the date's canonical
+  // run: post-verify finishing after the next session opens closes the root under that scope.
   if ((closure.status === 'closed_success' || closure.status === 'closed_error') && !closure.already_terminal
-    && input.runScope !== 'historical_replay') {
+    && (input.runScope !== 'historical_replay'
+      || await isCanonicalChainRun(db, closure.business_date, closure.canonical_run_id))) {
     await recordChainStage({ stageId: 'evening-closure', businessDate: closure.business_date,
       status: closure.status === 'closed_success' ? 'success' : 'error', rootTicketId: closure.root_ticket_id,
       ticketId: closure.root_ticket_id, runId: closure.canonical_run_id, summary: closure.summary,

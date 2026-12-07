@@ -17,7 +17,9 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
+// The allocator adapter plans from the frozen v1 source policy, then migrates it to v2.
+const V1_SOURCE_CONSTRAINTS={exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5}
 import { buildMarketRegimeState } from './marketRegimeState'
 import { captureL4AccountContext } from './l4AccountContext'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -132,7 +134,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
         provider:'shioaji_proxy_orderbook',ask_volumes:[1,1,1,1,1]}}})
     }
     if(url.includes('twse.com.tw'))return Response.json({stat:'OK',data:[]})
-    if(url.includes('tpex.org.tw'))return Response.json([])
+    if((url.includes('tpex.org.tw') || url.includes('/tpex/openapi/')))return Response.json([])
     if(url.includes('/kbars/')) {
       if(scenario.startsWith('atr_sparse') && url.includes('start=2026-09-11'))return Response.json({data:[
         {ts:'2026-09-11T13:20:00+08:00',open:20,high:20,low:20,close:20,volume:1},
@@ -177,7 +179,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
     f.sqls.learning.exec("CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)")
     const l3={artifact_id:'l3-fixture',cohort_id:'cohort-fixture',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
     f.sqls.learning.prepare('INSERT INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)').run(...Object.values(l3))
-    f.cfg.l4Distribution={scope:'private_research',constraints:{exposure_cap:.8,name_cap:.08,min_weight:.03,max_positions:5},artifact:{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3}} as any
+    useV2PrivatePolicy(f.cfg,{schema_version:'l4-distribution-v1',feature_schema:'full-l3-30-all-available-signals-v3',model_checksum:'c'.repeat(64),l3_identity:l3})
     f.kvs.set('trading:config',JSON.stringify(f.cfg))
     if (scenario==='p5_small_trial') {
       for (const pnl of [-2884,-93,-1852]) f.sqls.paper.prepare(`
@@ -205,7 +207,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       const script=fileURLToPath(new URL('../../../ml-controller/tests/l4_native_chain_allocator.py',import.meta.url))
       const result=spawnSync(python,['-B',script],{input:JSON.stringify({account:context,identity:l3,hmm_lineage:hmmLineage(JSON.parse(f.kvs.get('market_regime_state')!)),
         reward_ledger:f.sqls.paper.prepare('SELECT payload_json FROM l4_policy_account_rewards_v1 WHERE known_date < ?').all(context.signal_date).map(row=>JSON.parse(String(row.payload_json))),
-        constraints:{...f.cfg.l4Distribution!.constraints,buy_cost:.001425,sell_cost:.004425,name_cap:cap}}),encoding:'utf8'})
+        constraints:{...V1_SOURCE_CONSTRAINTS,buy_cost:.001425,sell_cost:.004425,name_cap:cap}}),encoding:'utf8'})
       assert.equal(result.status,0,result.stderr)
       const parsed=JSON.parse(result.stdout.split('\n').find(line=>line.startsWith('{"policy"'))!)
       f.cfg.l4Distribution=parsed.policy
@@ -547,8 +549,10 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
       assert.deepEqual(blocked.result.missing_symbols,['2330'])
       const latest:any=f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE source=? ORDER BY id DESC LIMIT 1").get(SWING_POLICY_VERSION)
       assert.equal(JSON.parse(latest.detail_json).signal.signalMs,f.ports.nowMs,'holding 503 must not suppress the new complete-bar assessment')
-      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events ORDER BY id DESC LIMIT 1").get()?.reason,'holding_risk_evidence_unavailable')
-      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1,'no exposure increase with incomplete holding risk evidence')
+      // PAPER-EXEC-FILL-GAP E4: the held 2330 is marked at its previous close (AUD-20); only this buy waits, on its own
+      // unavailable odd-lot book, instead of a tick-wide holding-risk block.
+      assert.equal(f.sqls.paper.prepare("SELECT reason FROM paper_execution_events ORDER BY id DESC LIMIT 1").get()?.reason,'l4_odd_lot_book_not_ready')
+      assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='buy'").get()?.n,1,'no exposure increase while the odd-lot book is unavailable')
       assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,31)
       holdingUnavailable=false
       f.ports.nowMs=Date.parse('2026-09-14T01:35:00Z')

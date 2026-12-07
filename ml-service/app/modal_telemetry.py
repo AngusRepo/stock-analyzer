@@ -18,6 +18,7 @@ _ARTIFACT_TARGET_TO_FUNCTION = {
     "GNN": "train_gnn_graphsage_universal",
     "TabM": "train_tabm_universal",
     "iTransformer": "train_itransformer_universal",
+    "ALSTM": "train_alstm_universal",
 }
 
 

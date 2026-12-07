@@ -124,7 +124,9 @@ def test_taxonomy_is_latest_snapshot_not_current_static_tags(monkeypatch) -> Non
 
     def fake_query(sql, params=None):
         calls.append((sql, params))
-        if "GROUP BY snapshot_date" in sql:
+        if "EXISTS" in sql:
+            return [{"snapshot_date": "2026-08-27", "snapshot_id": "stored-0827"}]
+        if "FROM sector_taxonomy_snapshot_runs_v1" in sql:
             return [{"snapshot_date": "2026-08-28", "membership_checksum": "checksum"}]
         return [
             {"symbol": "2330", "tag": "半導體業"},
@@ -141,4 +143,8 @@ def test_taxonomy_is_latest_snapshot_not_current_static_tags(monkeypatch) -> Non
         "membership_checksum": "checksum",
     }
     assert "snapshot_date <= ?" in calls[0][0]
-    assert "finlab.security_categories" in calls[0][0]
+    assert "status = 'ready'" in calls[0][0]
+    # The receipt date is reported; rows come from where the unchanged membership is stored (MK-2).
+    assert calls[1][1] == ["industry", "checksum", "2026-08-28"]
+    assert "finlab.security_categories" in calls[2][0]
+    assert calls[2][1] == ["2026-08-27", "stored-0827", "checksum"]

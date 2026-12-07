@@ -109,7 +109,27 @@ export const CHAIN_STAGE_SQL = {
     WHERE business_date<?1 AND chain_id=?2 ORDER BY business_date LIMIT 1)`,
   retainTransitions: `DELETE FROM ${TRANSITIONS} WHERE chain_id=?2 AND business_date=(SELECT business_date FROM ${TRANSITIONS}
     WHERE business_date<?1 AND chain_id=?2 ORDER BY business_date LIMIT 1)`,
+  // The business date's canonical pipeline run (the evening root closure resolves the same row).
+  canonicalRun: `SELECT canonical_run_id FROM pipeline_stage_runs WHERE business_date=? AND stage='pipeline_execution' LIMIT 1`,
 } as const
+
+/**
+ * A historical_replay write is the chain's own result when it carries the date's canonical run: post-verify
+ * runs after the next session opens, so its authority scope is historical_replay although it is the date's
+ * run. A replay of any other run stays out of the chain. Never throws (false on a D1 error).
+ */
+export async function isCanonicalChainRun(db: D1Database | undefined, businessDate: string,
+  runId: string | null | undefined): Promise<boolean> {
+  const id = String(runId ?? '').trim()
+  if (!db || !id || !DATE.test(businessDate)) return false
+  try {
+    const row = await db.prepare(CHAIN_STAGE_SQL.canonicalRun).bind(businessDate).first<{ canonical_run_id?: string | null }>()
+    return String(row?.canonical_run_id ?? '').trim() === id
+  } catch (error) {
+    warn(`canonical run read failed (replay not recorded) date=${businessDate}`, error)
+    return false
+  }
+}
 
 /** A chain's creation anchor: its first catalog stage; its presence marks a created chain/period. */
 const anchorStage = (chain: ChainDefinition) => chain.stages[0].stageId
@@ -193,6 +213,8 @@ export interface ChainStageWrite {
   summary?: string | null
   error?: string | null
   nowMs?: number
+  /** A historical_replay of the date's canonical run: it only fills in what the live run left open. */
+  replay?: boolean
 }
 
 export type ChainStageWriteOutcome =
@@ -228,6 +250,9 @@ async function writeChainStageStateOnce(db: D1Database, input: ChainStageWrite):
   const prior = await db.prepare(CHAIN_STAGE_SQL.read).bind(...key).first<PriorRow & {
     execution_name: string | null; summary: string | null; started_at: string | null; heartbeat_at: string | null; updated_at: string }>()
   const upsert = (write: ChainStageWrite) => upsertChainStage(db, chain, key, entry, write, attempt, now, prior)
+  // A replay never reopens a settled row nor replaces a success (an admin re-trigger of the same run carries a
+  // higher attempt): KV keeps a same-run success the same way (schedulerRunLogger sameLogicalRun).
+  if (input.replay && prior && TERMINAL.has(prior.status) && (input.status === 'running' || prior.status === 'success')) return 'unchanged'
 
   if (entry.repeat) {
     // Sources report only results; a running write would reopen a settled day (and arm stuck checks).
@@ -335,7 +360,7 @@ export async function resolveTradeDateChain(db: D1Database, tradeDate: string,
 
 /**
  * Chain X's T+1 turned out to be T (unresolved at pre-create, or the stored day closed afterwards):
- * rewrite its next-trading-day deadlines once, so overdue judgement uses the real T. ≤ 33 PK updates,
+ * rewrite its next-trading-day deadlines once, so overdue judgement uses the real T. ≤ 32 PK updates,
  * only on that rare event; afterwards the anchor matches and this never runs again for X.
  */
 export async function reanchorNextTradingDeadlines(db: D1Database, businessDate: string, nextTradingDate: string,
@@ -440,21 +465,27 @@ export interface SchedulerRunForChain {
  */
 export async function recordSchedulerRunChainStage(task: string, entry: SchedulerRunForChain, env?: Bindings): Promise<void> {
   try {
-    if (entry.run_scope === 'historical_replay' || !entry.run_date) return
+    if (!entry.run_date) return
     const status = chainStageStatusFromRun(entry.status)
     // A task in several chains (none today) is recorded in each.
-    for (const chainId of status ? chainsOfStage(task) : []) {
-      if (!chainStage(chainId, task)!.sources.includes('scheduler_run_log')) continue
+    const chains = status ? chainsOfStage(task).filter((chainId) => chainStage(chainId, task)!.sources.includes('scheduler_run_log')) : []
+    if (!chains.length && task !== 'pipeline') return
+    // Cheap checks first: only a cataloged result with writes on costs the canonical read.
+    const scoped = env ?? opsRuntimeEnv()
+    const replay = entry.run_scope === 'historical_replay'
+    if (replay && (!chainStageWritesEnabled(scoped) || !await isCanonicalChainRun(scoped?.OPS_DB, entry.run_date, entry.run_id))) return
+    for (const chainId of chains) {
       await recordChainStage({ chainId, stageId: task, businessDate: entry.run_date, dateKind: 'run_date', status: status!,
-        attempt: attemptFromId(entry.attempt_id), runId: entry.run_id, summary: chainStageWaitSummary(entry), error: entry.error }, env)
+        attempt: attemptFromId(entry.attempt_id), runId: entry.run_id, summary: chainStageWaitSummary(entry), error: entry.error,
+        replay }, env)
     }
-    if (task === 'pipeline') await recordPipelineChildren(entry, env)
+    if (task === 'pipeline') await recordPipelineChildren(entry, env, replay)
   } catch (error) {
     warn(`scheduler run hook failed (ignored) task=${task}`, error)
   }
 }
 
-async function recordPipelineChildren(entry: SchedulerRunForChain, env?: Bindings): Promise<void> {
+async function recordPipelineChildren(entry: SchedulerRunForChain, env?: Bindings, replay = false): Promise<void> {
   const { inferPipelineChildLog } = await import('./schedulerStatus')
   const parent = { task: 'pipeline', status: entry.status, summary: entry.summary ?? '', duration_ms: entry.duration_ms ?? 0,
     timestamp: entry.timestamp ?? '', run_id: entry.run_id, run_date: entry.run_date } as SchedulerRunLogEntry
@@ -466,7 +497,7 @@ async function recordPipelineChildren(entry: SchedulerRunForChain, env?: Binding
     const status = derived ? chainStageStatusFromRun(derived.status) : null
     if (!status) continue
     await recordChainStage({ stageId: child, businessDate: entry.run_date!, status, runId: entry.run_id,
-      summary: chainStageWaitSummary(derived!) }, env)
+      summary: chainStageWaitSummary(derived!), replay }, env)
   }
 }
 

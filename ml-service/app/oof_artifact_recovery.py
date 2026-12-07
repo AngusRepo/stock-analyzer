@@ -27,9 +27,9 @@ MODEL_SLUGS = {
     "PatchTST": "patchtst",
     "iTransformer": "itransformer",
 }
-# TimeXer folds are recoverable only under the R33 attestation (non-R33 rosters with
-# TimeXer keep the old behaviour: no recovery).
-ALL_SLUGS = {**MODEL_SLUGS, "TimeXer": "timexer"}
+# TimeXer and ALSTM folds are recoverable only under the R33 attestation (non-R33 rosters with
+# TimeXer keep the old behaviour: no recovery; ALSTM exists only in R33 rosters).
+ALL_SLUGS = {**MODEL_SLUGS, "TimeXer": "timexer", "ALSTM": "alstm"}
 DENSE_SEQUENCE_MODELS = {*SEQUENCE_MODELS, "TimeXer"}
 R33_PURGE_HORIZON = 5
 
@@ -394,7 +394,7 @@ def recover_completed_oof_windows(
                     "metadata_path": metadata_path,
                     "checksum": source_checksum,
                 }
-            elif model_name in {"TabM", "GNN"}:
+            elif model_name in {"TabM", "GNN", "ALSTM"}:
                 result[f"{model_name}_result"] = {
                     "status": "ok",
                     "version": version,

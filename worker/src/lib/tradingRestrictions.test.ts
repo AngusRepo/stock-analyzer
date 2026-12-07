@@ -38,33 +38,38 @@ assert(
     source.includes("normalizedSource.includes('disposition')) return true"),
   'disposition/punish stocks must be L0 hard blocks',
 )
+const officialSources = readFileSync('src/lib/officialRestrictionSources.ts', 'utf8')
 assert(
-  source.includes('fetchTpexPunishedStocks') &&
-    source.includes('fetchTpexAttentionStocks') &&
-    source.includes("counts['official.tpex_punish']") &&
-    source.includes("counts['official.tpex_notice']") &&
-    source.includes("market:tpex_punished_stocks") &&
-    source.includes("market:tpex_attention_stocks"),
+  source.includes('fetchTpexDispositionSnapshot') &&
+    source.includes('fetchTpexAttentionSnapshot') &&
+    source.includes("'official.tpex_punish': 'market:tpex_punished_stocks'") &&
+    source.includes("'official.tpex_notice': 'market:tpex_attention_stocks'"),
   'official trading restriction fallback must include TPEX attention/disposition, not only TWSE',
 )
 assert(
-  twseApi.includes('tpex_trading_warning_information') &&
-    twseApi.includes('tpex_disposal_information') &&
-    twseApi.includes('SecuritiesCompanyCode'),
-  'TPEX official restriction fetchers must use official openapi endpoints and parse SecuritiesCompanyCode',
+  officialSources.includes('tpex_trading_warning_information') &&
+    officialSources.includes('tpex_disposal_information') &&
+    officialSources.includes('SecuritiesCompanyCode') &&
+    !twseApi.includes('fetchTpexRestrictionCodes'),
+  'TPEX official restriction feeds must use official openapi datasets and parse SecuritiesCompanyCode in one owner module',
+)
+assert(
+  source.includes('fetchTwseHaltSnapshot') && source.includes('fetchTpexHaltSnapshot'),
+  '暫停交易 halts must be ingested by the same official refresh',
 )
 assert(
   source.includes('official_trading_restrictions_incomplete:') &&
     source.includes("status: 'error'") &&
     source.includes("status: 'success'"),
-  'official restriction readiness must fail closed unless all four sources complete',
+  'official restriction readiness must fail closed unless all sources complete',
 )
 assert(
-  source.includes('async function reconcileOfficialRestrictions') &&
+  source.includes('function reconcileStatements') &&
     source.includes("end_date = date(?, '-1 day')") &&
     source.includes('await reconcileOfficialRestrictions') &&
+    source.includes("if (result.status === 'rejected')") &&
     !source.includes('if (!symbols.length) return'),
-  'daily official snapshots must expire prior active rows even when the current source list is empty',
+  'a parsed empty official snapshot still closes prior attention rows, but a failed feed never reconciles',
 )
 assert(
   marketScreener.includes('evidenceMode: StrategyEvidenceMode') &&

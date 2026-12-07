@@ -4664,7 +4664,7 @@ def write_predictions_to_d1(
             "state_space_overlays": _state_space_overlay_payload(data),
             "formal_layer3_blockers": data.get("formal_layer3_blockers"),
             "formal_layer3_contract": data.get("formal_layer3_contract"),
-            "model_score_lineage": data.get("model_score_lineage"),
+            "model_score_lineage": _ensemble_row_score_lineage(data.get("model_score_lineage")),
             "pipeline_recovery_lineage": data.get("pipeline_recovery_lineage"),
             "feature_schema": data.get("feature_schema"),
             "feature_count": data.get("feature_count"),
@@ -4848,7 +4848,7 @@ def write_predictions_to_d1(
 
     if not statements:
         return 0
-    _predictions_batch_execute(statements)
+    _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
     if nav_execution is not None:
         observation = read_execution(query=_predictions_query, receipt=nav_execution)
         if execution_sink is not None:
@@ -5126,6 +5126,41 @@ def _extract_per_model_scores_for_d1(pred: dict) -> dict[str, float]:
     return out
 
 
+_LINEAGE_IDENTITY_KEYS = ("artifact_ids", "artifact_checksums")
+
+
+def _champion_artifact_identity(lineage: dict, model_name: str) -> dict[str, str]:
+    """The inferring artifact's id + checksum, recorded with the scores (active8_score_semantics).
+
+    Both or neither: a lineage without a scored version or without a complete
+    identity for this model leaves the row unattested (no key, NULL in D1), so a
+    consumer never reads a partial or substituted identity.
+    """
+    ids = lineage.get("artifact_ids") if isinstance(lineage.get("artifact_ids"), dict) else {}
+    checksums = (
+        lineage.get("artifact_checksums")
+        if isinstance(lineage.get("artifact_checksums"), dict)
+        else {}
+    )
+    versions = (
+        lineage.get("artifact_versions")
+        if isinstance(lineage.get("artifact_versions"), dict)
+        else {}
+    )
+    artifact_id = str(ids.get(model_name) or "").strip()
+    checksum = str(checksums.get(model_name) or "").strip().lower()
+    if not str(versions.get(model_name) or "").strip() or not artifact_id or not checksum:
+        return {}
+    return {"artifact_id": artifact_id, "artifact_checksum": checksum}
+
+
+def _ensemble_row_score_lineage(lineage: Any) -> Any:
+    """Per-model rows own artifact identity; the ensemble row keeps its prior lineage shape."""
+    if not isinstance(lineage, dict):
+        return lineage
+    return {key: value for key, value in lineage.items() if key not in _LINEAGE_IDENTITY_KEYS}
+
+
 def _per_model_signal_payload(pred: dict, model_name: str) -> dict[str, Any]:
     base_model_name = str(model_name).replace("::challenger", "")
     source_key = {
@@ -5178,6 +5213,7 @@ def _per_model_signal_payload(pred: dict, model_name: str) -> dict[str, Any]:
             "model_set_signature": lineage.get("model_set_signature"),
             "market_segment": lineage.get("market_segment"),
         })
+        payload.update(_champion_artifact_identity(lineage, base_model_name))
     if is_challenger:
         challenger_lineage = (
             pred.get("challenger_model_score_lineage")
@@ -5261,6 +5297,13 @@ def _per_model_signal_payload(pred: dict, model_name: str) -> dict[str, Any]:
             "vote_weight": 0.0,
         })
     return payload
+
+
+def _compact_prediction_statements(statements: list[tuple[str, list[Any]]], run_date: str | None) -> list[tuple[str, list[Any]]]:
+    """M2: shared per-run values move to one R2 contract; readers hydrate byte-exact rows."""
+    from services.predictions_run_contract import apply_run_contract
+    return apply_run_contract(statements, run_date, insert_columns={
+        INSERT_PREDICTIONS_SQL: 4, _build_per_model_insert_sql(): 5})
 
 
 def _build_per_model_insert_sql() -> str:

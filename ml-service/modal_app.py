@@ -389,6 +389,42 @@ def _prepare_training_input_cache_for_payload(payload: dict) -> dict:
     )
 
 
+def _open_training_input_cache() -> dict:
+    """Route this container's GCS shard reads through the shared generation cache (performance only).
+
+    No prewarm: the trainer's own reads fill it (download_existing_blobs, or download_verified_blob for
+    checksum-bound shards). The receipt is for the log only: it never goes into a result, metadata or
+    evidence, so no artifact or manifest checksum depends on a cache hit."""
+    location = _training_input_cache_location()
+    if str(os.environ.get("STOCKVISION_MODAL_TRAINING_CACHE_ENABLED", "1")).strip() in {"0", "false", "False"}:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {"status": "disabled", "cache_role": "performance_only", **location}
+    try:
+        training_input_cache_volume.reload()
+        os.environ["STOCKVISION_GCS_BATCH_CACHE_DIR"] = TRAINING_INPUT_CACHE_MOUNT
+        from app.gcs_batch_io import get_gcs_batch_cache_stats
+        return {"status": "open", "cache_role": "performance_only", "stats_before": get_gcs_batch_cache_stats(),
+                **location}
+    except Exception as exc:
+        os.environ.pop("STOCKVISION_GCS_BATCH_CACHE_DIR", None)
+        return {"status": "degraded", "cache_role": "performance_only", "source_authority": "gcs_direct",
+                "error": str(exc)[:300], **location}
+
+
+def _close_training_input_cache(receipt: dict, function_name: str) -> None:
+    """Commit what this input added to the cache and log the hit/miss counts; never raises."""
+    import json
+    try:
+        if receipt.get("status") == "open":
+            from app.gcs_batch_io import diff_gcs_batch_cache_stats, get_gcs_batch_cache_stats
+            receipt = {**{k: v for k, v in receipt.items() if k != "stats_before"},
+                       "cache_stats": diff_gcs_batch_cache_stats(receipt["stats_before"], get_gcs_batch_cache_stats())}
+            training_input_cache_volume.commit()
+        print(f"[{function_name}] training_input_cache {json.dumps(receipt, sort_keys=True, default=str)}", flush=True)
+    except Exception as exc:
+        print(f"[{function_name}] training_input_cache commit failed: {str(exc)[:300]}", flush=True)
+
+
 def _load_sequence_records_from_gcs(gcs_prefix: str, batch_count: int) -> list[dict]:
     """Load v2 sequence records for universal sequence-model lifecycle training."""
     import io
@@ -929,6 +965,8 @@ def retrain_orchestrator(payload: dict) -> dict:
             return target, train_gnn_graphsage_universal, _base_artifact_payload(target)
         if target == "TabM":
             return target, train_tabm_universal, _base_artifact_payload(target)
+        if target == "ALSTM":
+            return target, train_alstm_universal, _base_artifact_payload(target)
         if target in ("PatchTST", "iTransformer"):
             if not sequence_records:
                 raise RuntimeError("missing_sequence_records_artifact")
@@ -1015,6 +1053,31 @@ def retrain_orchestrator(payload: dict) -> dict:
                                              "mergeable": False, "note": "N13 servable market-conditioner challengers"}
             print(f"[Orchestrator] Spawned market challengers={sorted(market_challenger_handles)} "
                   f"blocked={sorted(market_challenger_results)}")
+        # Wei 12/06: the roster's data-variant challengers (app.variant_challengers) full-fit on their own function,
+        # on the release tree payload narrowed to the base family; collected with the market challengers below.
+        release_variants = []
+        if is_release_train:
+            from app import variant_challengers as variant_release
+            release_variants = variant_release.release_variants(verified_release_contract["models"])
+        if release_variants:
+            try:
+                from app.training_policy import build_group_train_payload as _group_payload
+                variant_children = variant_release.release_children(
+                    release_variants, tree_payload=_group_payload(base_train_payload, "tree"),
+                    model_payload=_release_model_payload)
+            except Exception as exc:  # noqa: BLE001 - each variant then has no receipt; completion fails closed.
+                variant_children = {alias: {"error": f"{type(exc).__name__}:{str(exc)[:300]}"} for alias in release_variants}
+            for alias, child in variant_children.items():
+                if child.get("error"):
+                    market_challenger_results[alias] = {"model": alias, "error": child["error"]}
+                    continue
+                market_challenger_handles[alias] = (
+                    journal.spawn("challenger/" + alias, train_tree_variant_challenger_release.spawn, child["payload"])
+                    if journal is not None else train_tree_variant_challenger_release.spawn(child["payload"]))
+            release_challengers = [*release_challengers, *release_variants]
+            coverage["market_challenger"] = {"status": "running", "models": release_challengers, "mergeable": False,
+                                             "note": "N13 servable market-conditioner challengers and data variants"}
+            print(f"[Orchestrator] Spawned variant challengers={sorted(set(release_variants) & set(market_challenger_handles))}")
 
         # GNN/TabM are independent of the train groups' results; with a journal, start them
         # now and still collect them below, in target order, after the groups.
@@ -1073,7 +1136,8 @@ def retrain_orchestrator(payload: dict) -> dict:
         artifact_registrations = dict(tree_result.get("artifact_registrations") or {})
         for alias, handle in market_challenger_handles.items():
             try:
-                market_challenger_results[alias] = market_release.release_result(alias, handle.get())
+                collect = variant_release.release_result if alias in release_variants else market_release.release_result
+                market_challenger_results[alias] = collect(alias, handle.get())
             except Exception as exc:  # noqa: BLE001 - this challenger only.
                 market_challenger_results[alias] = {"model": alias, "error": f"{type(exc).__name__}:{str(exc)[:300]}"}
         if release_challengers:
@@ -1284,7 +1348,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                 try:
                     if lifecycle_dispatch.dispatched(target):
                         collected = lifecycle_results[target] = lifecycle_dispatch.collect(target)
-                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer"):
+                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer", "ALSTM"):
                         lifecycle_results[target] = _lifecycle_call(*_lifecycle_spec(target))
                     elif target == "TimesFM":
                         lifecycle_results[target] = _validate_timesfm_config()
@@ -1988,7 +2052,7 @@ def _pipeline_runtime_expected_symbols(
     sequence_rows: list[dict],
 ) -> list[str]:
     """Resolve the canonical symbol owner for each runtime alpha family."""
-    if model_name == "GNN":
+    if model_name in ("GNN", "ALSTM"):
         return list(expected_symbols)
     return [
         str(row.get("symbol") or row.get("stock_id") or "").strip()
@@ -2246,6 +2310,17 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         )
         return {"results": results, "n_input": len(series), "n_success": sum(1 for r in results if not r.get("error"))}
 
+    def _alstm() -> dict:
+        # Alpha360 windows from the payloads' sealed price-capture rows; one row per payload symbol.
+        if not _is_active("ALSTM"):
+            return _skip("ALSTM retired by model_pool")
+        from app.alstm_training import alstm_batch_predict
+        entry = (frozen_pool.get("models") or {}).get("ALSTM") or {}
+        identity = _artifact_identity("ALSTM")
+        if str(entry.get("version") or "") != str(identity.get("version") or ""):
+            raise ValueError("pipeline_modal_alstm_pool_identity_mismatch")
+        return alstm_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
+
     def _active8_sequence_shadows() -> dict:
         return _run_active8_sequence_shadow_candidates(
             candidate_series_by_model=(
@@ -2268,6 +2343,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "timexer_universal_predict": (_timexer, _is_active("TimeXer")),
         "patchtst_universal_predict": (_patchtst, _is_active("PatchTST")),
         "itransformer_universal_predict": (_itransformer, _is_active("iTransformer")),
+        "alstm_universal_predict": (_alstm, _is_active("ALSTM")),
         "active8_sequence_shadow_predict": (_active8_sequence_shadows, False),
     }
     outputs: dict[str, object] = {}
@@ -2360,6 +2436,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "TimeXer": "timexer_universal_predict",
         "PatchTST": "patchtst_universal_predict",
         "iTransformer": "itransformer_universal_predict",
+        "ALSTM": "alstm_universal_predict",
     }
     for model_name, output_key in runtime_output_keys.items():
         if not _is_active(model_name):
@@ -2415,6 +2492,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "timexer_raw": outputs.get("timexer_universal_predict") or {"results": []},
         "patchtst_raw": outputs.get("patchtst_universal_predict") or {"results": []},
         "itransformer_raw": outputs.get("itransformer_universal_predict") or {"results": []},
+        "alstm_raw": outputs.get("alstm_universal_predict") or {"results": []},
         "active8_sequence_shadow_raw": outputs.get("active8_sequence_shadow_predict")
         or {
             "schema_version": "active8-sequence-shadow-bundle-v1",
@@ -2648,6 +2726,36 @@ def train_tabm_universal(payload: dict) -> dict:
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_tabm_universal",
+                "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=32768,                # prep rows (2.4M) + Alpha360 panel + the 200k-row norm sample (float64 360 cols).
+    gpu="L4",
+    timeout=10800,               # early stop (patience 20) of up to 200 epochs; the research fold stopped at 21.
+    scaledown_window=60,
+    max_containers=2,            # one fold per concurrent walk-forward window.
+)
+def train_alstm_universal(payload: dict) -> dict:
+    """Formal ALSTM (Alpha360 window) fold OOF or deployment full fit (Wei 2026-12-06)."""
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.alstm_training import train_alstm_universal as _train_alstm_universal
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)
+        raise
+    try:
+        result = _train_alstm_universal(payload or {})
+        result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+        return result
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_alstm_universal",
                 "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
 
 
@@ -2889,7 +2997,8 @@ def train_wf_tree_window(payload: dict) -> dict:
 
 # W4(a) market-conditioner challengers (app.market_conditioner): own functions and container pools,
 # so they never queue behind or ahead of the release models (R3). OOF only; no full-fit.
-@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+# 12/06: 900 s timed out on the sequential capture reads (now prefetched in parallel); 1800 s is headroom.
+@app.function(cpu=2, memory=4096, timeout=1800, scaledown_window=60, max_containers=1)
 def build_market_conditioner_block(payload: dict) -> dict:
     """Market blocks from the prep's sealed capture, off the 1-CPU/2-GB orchestrator."""
     _setup_env()
@@ -2898,7 +3007,7 @@ def build_market_conditioner_block(payload: dict) -> dict:
     return build_blocks(storage.Client().bucket(_get_gcs_bucket_name()), payload["prep_manifest"])
 
 
-@app.function(cpu=2, memory=4096, timeout=900, scaledown_window=60, max_containers=1)
+@app.function(cpu=2, memory=4096, timeout=1800, scaledown_window=60, max_containers=1)
 def precheck_market_conditioner_release(payload: dict) -> dict:
     """N13 pre-seal precheck (read-only): can each servable challenger's arm build and cover its
     full-fit block from the release prep? payload: dataset_snapshot {manifest_path, manifest_checksum},
@@ -3007,6 +3116,56 @@ def train_tabm_market_challenger_release(payload: dict) -> dict:
         return {**release_result(alias, result), "training_input_cache": cache_receipt}
     except Exception as e:
         return {"model": alias, "error": str(e)[:2000], "type": "tabm_market_challenger_release",
+                "training_input_cache": cache_receipt}
+
+
+# Wei 2026-12-06: data-variant challengers (app.variant_challengers, LightGBM_NOETF). Fold OOF and full-fit on
+# their own functions, so a variant never queues in train_wf_tree_window's or the release tree group's containers.
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    # As train_research_arm_cpu, which ran this transform (LightGBM_NOETF) on the 11/5 cohort's folds.
+    cpu=8,
+    memory=24576,
+    timeout=3600,
+    scaledown_window=60,
+    max_containers=7,   # one per fold
+)
+def train_wf_tree_variant_challenger(payload: dict) -> dict:
+    """One tree data variant, one fold; OOF under the slot alias."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.variant_challengers import fold_request_fields, fold_result, identity
+    from app.use_cases import train_universal_from_gcs as _train, UniversalTrainRequest
+    try:
+        ident = identity(payload, release=False)
+        result = _train(UniversalTrainRequest(**fold_request_fields(payload, ident)), variant_challenger=ident)
+        return {**fold_result(result, ident), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"error": str(e)[:2000], "type": "wf_tree_variant_challenger", "training_input_cache": cache_receipt}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=8,
+    memory=24576,
+    timeout=5400,        # as train_tree_models (R33 full-fit tree: holdout fit + full-history refit).
+    scaledown_window=60,
+    max_containers=2,
+)
+def train_tree_variant_challenger_release(payload: dict) -> dict:
+    """One tree data-variant full-fit: the base family on the release payload plus its transform, saved and
+    registered under the alias (app.variant_challengers)."""
+    _setup_env()
+    cache_receipt = _prepare_training_input_cache_for_payload(payload)
+    from app.variant_challengers import identity, release_result
+    from app.use_cases import train_universal_from_gcs as _train, UniversalTrainRequest
+    alias = str(payload.get("oof_model_alias") or "")
+    try:
+        ident = identity(payload, release=True)
+        result = _train(UniversalTrainRequest(**payload), variant_challenger=ident)
+        return {**release_result(alias, result), "training_input_cache": cache_receipt}
+    except Exception as e:
+        return {"model": alias, "error": str(e)[:2000], "type": "tree_variant_challenger_release",
                 "training_input_cache": cache_receipt}
 
 
@@ -3274,6 +3433,11 @@ def _oof_challenger_slots(profile_schema: str) -> dict:
         slots.update({name: spec for name, spec in MARKET_SLOTS.items() if name not in slots})
     except Exception as exc:  # noqa: BLE001 - a challenger module never stops the release folds (R2).
         print(f"[WF-Orchestrator] market conditioner slots unavailable: {exc}")
+    try:  # Wei 12/06: data-variant challengers (app.variant_challengers, e.g. lgbm_noetf)
+        from app.variant_challengers import LIFECYCLE_SLOTS as VARIANT_SLOTS
+        slots.update({name: spec for name, spec in VARIANT_SLOTS.items() if name not in slots})
+    except Exception as exc:  # noqa: BLE001 - R2, as above.
+        print(f"[WF-Orchestrator] variant challenger slots unavailable: {exc}")
     return slots
 
 
@@ -3438,11 +3602,19 @@ def _research_arm_fold(payload: dict, *, gpu: bool) -> dict:
             return train_patchtst_universal.local(payload)
         if gpu and base == "iTransformer":
             from app.itransformer_training import train_itransformer_universal as _train_itr
-            return _train_itr(payload)
+            cache = _open_training_input_cache()
+            try:
+                return _train_itr(payload)
+            finally:
+                _close_training_input_cache(cache, "train_research_arm_gpu")
         if gpu and base == "TimeXer":
             # The formal train_timexer_universal body (app.timexer_job.run) in this container.
             from app.timexer_job import run as _run_timexer
-            return _run_timexer(payload)
+            cache = _open_training_input_cache()
+            try:
+                return _run_timexer(payload)
+            finally:
+                _close_training_input_cache(cache, "train_research_arm_timexer")
         if not gpu and base in ("LightGBM", "ExtraTrees"):
             # Tree arms (data side): app.research_tree.train_research_tree_fold(payload) owns the tree fold.
             from app.research_tree import train_research_tree_fold
@@ -3500,6 +3672,7 @@ def train_research_arm_cpu(payload: dict) -> dict:
 # TimeXer arms: the formal train_timexer_universal's resources (L4, 2 CPU, 16 GiB); its R33 folds took 58-100 min
 # (11/07 cohort), so the timeout is app.research_arms.FUNCTION_TIMEOUTS's 3 h, not the 1 h of the other arms.
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     cpu=2,
     memory=16384,
     gpu="L4",
@@ -3824,6 +3997,26 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "reason": "model_not_in_active8_walk_forward_contract",
             }
 
+        train_payload = _wf_fold_train_payload(
+            payload, window, cohort_id=cohort_id, batch_count=batch_count, full137=full137,
+            feature_semantic=feature_semantic, generation_mode=generation_mode)
+        from services.active8_release_model_profiles import release_model_payload as active8_model_payload
+
+        def _family_payload(model_name: str) -> dict:
+            model_payload = {**train_payload, **active8_model_payload(model_name, schema_version=profile_schema)}
+            if model_name == "TimeXer":
+                model_payload.update(run_date=payload.get("knowledge_cutoff_date") or prep_manifest["source_business_date"],dataset_snapshot={
+                    "manifest_path":prep_manifest_path,"manifest_checksum":prep_manifest_checksum})
+            return model_payload
+
+        # TimeXer reads only the sealed prep snapshot (no FS pool, no HMM result), and its fold is the window's
+        # longest L4 call: it is sent here, before FS and HMM are awaited and so before every other GPU family.
+        # Same payload and the same place in the gather below; only the send moves earlier.
+        early_calls = {}
+        if "TimeXer" in models:
+            early_calls["TimeXer"] = asyncio.ensure_future(
+                train_timexer_universal.remote.aio(_family_payload("TimeXer")))
+
         # Step 0: per-window feature selection prevents future leakage in the tree path.
         # Tree training requires this pool for the same window.
         fs_ok = False
@@ -3878,10 +4071,6 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             result["hmm_result"] = {"error": str(e)}
 
         # Step 2+3: active tree family
-        train_payload = _wf_fold_train_payload(
-            payload, window, cohort_id=cohort_id, batch_count=batch_count, full137=full137,
-            feature_semantic=feature_semantic, generation_mode=generation_mode)
-
         requested = set(models)
         need_tree = bool(requested.intersection({"LightGBM", "XGBoost", "ExtraTrees"}))
         tasks = []
@@ -3907,15 +4096,11 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             ("TimeXer", train_timexer_universal),
             ("PatchTST", train_patchtst_universal),
             ("iTransformer", train_itransformer_universal),
+            ("ALSTM", train_alstm_universal),
         )
-        from services.active8_release_model_profiles import release_model_payload as active8_model_payload
         for model_name, fn in family_tasks:
             if model_name in requested:
-                model_payload = {**train_payload, **active8_model_payload(model_name, schema_version=profile_schema)}
-                if model_name == "TimeXer":
-                    model_payload.update(run_date=payload.get("knowledge_cutoff_date") or prep_manifest["source_business_date"],dataset_snapshot={
-                        "manifest_path":prep_manifest_path,"manifest_checksum":prep_manifest_checksum})
-                tasks.append((model_name, fn.remote.aio(model_payload)))
+                tasks.append((model_name, early_calls.pop(model_name, None) or fn.remote.aio(_family_payload(model_name))))
         gate = market_state.get("gate")
         if gate is not None:
             # Champion calls start now so the gate can see when they finish; gathered below as before.
@@ -3939,8 +4124,12 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                         trainer, slot_payload, budget_s=None, gate=gate, ticket=ticket))))
                     continue
                 # The slot trainer reports the model it resolved (e.g. LinearNeutralSize) in result["model"].
+                # A data variant (app.variant_challengers) trains on its base family's fold payload, as a
+                # market challenger does.
+                family_payload = (active8_model_payload(slot_config["challenger_model"], schema_version=profile_schema)
+                                  if slot_config.get("data_variant") else {})
                 tasks.append(("challenger:" + name, trainer.remote.aio(
-                    {**train_payload, **slot_config, "oof_challenger": True})))
+                    {**train_payload, **family_payload, **slot_config, "oof_challenger": True})))
             else:
                 challenger_results[name] = {"status": "unsupported", "reason": "challenger_trainer_not_registered"}
         if tasks:
@@ -4597,6 +4786,7 @@ def dlinear_universal_predict(payload: dict) -> dict:
 
 # 2026-04-19 ML_POOL Stage 0.3: PatchTST universal training
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     gpu="L4",
     memory=8192,
     timeout=3600,             # 60 min for ~1500 stocks ? ~330k windows ? 30 epochs
@@ -4606,6 +4796,7 @@ def dlinear_universal_predict(payload: dict) -> dict:
 def train_patchtst_universal(payload: dict) -> dict:
     """One-shot NeuralForecast PatchTST training across all stocks' close series."""
     _setup_env()
+    cache = _open_training_input_cache()
     from app.patchtst_universal import train_patchtst
     try:
         result = train_patchtst(
@@ -4692,6 +4883,8 @@ def train_patchtst_universal(payload: dict) -> dict:
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_patchtst_universal"}
+    finally:
+        _close_training_input_cache(cache, "train_patchtst_universal")
 
 
 # 2026-04-19 ML_POOL Stage 0.3: PatchTST batch predict
@@ -4745,6 +4938,7 @@ def itransformer_universal_predict(payload: dict) -> dict:
 
 
 @app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
     gpu="L4",
     memory=8192,
     timeout=3600,
@@ -4756,11 +4950,14 @@ def train_itransformer_universal(payload: dict) -> dict:
     _setup_env()
     from app.itransformer_training import train_itransformer_universal as _train_itransformer_universal
 
+    cache = _open_training_input_cache()
     try:
         return _train_itransformer_universal(payload or {})
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_itransformer_universal"}
+    finally:
+        _close_training_input_cache(cache, "train_itransformer_universal")
 
 
 # L2 feature sidecar: TimesFM config-backed batch predict.
@@ -5540,12 +5737,17 @@ def timexer_universal_predict(payload: dict) -> dict:
 
 
 # Steps replay on device-resident windows from one Python thread: the R33 run used 1 of 8 requested cores.
-@app.function(gpu="L4", cpu=2, memory=16384, timeout=21600, max_containers=7, scaledown_window=60)
+@app.function(volumes=TRAINING_INPUT_CACHE_VOLUMES, gpu="L4", cpu=2, memory=16384, timeout=21600, max_containers=7,
+              scaledown_window=60)
 def train_timexer_universal(payload: dict) -> dict:
     """Official TimeXer OOF/full-fit; candidate files never confer serving authority."""
     _setup_env()
-    from app.timexer_job import run
-    return run(payload)
+    cache = _open_training_input_cache()
+    try:
+        from app.timexer_job import run
+        return run(payload)
+    finally:
+        _close_training_input_cache(cache, "train_timexer_universal")
 
 
 @app.function(cpu=8, memory=8192, timeout=3600,

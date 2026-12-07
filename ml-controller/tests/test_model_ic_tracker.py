@@ -864,3 +864,147 @@ def test_row_identity_required_holds_unattested_champion_rows_to_the_identity():
         expected_artifact_identities={"LightGBM": {"artifact_id": _CHAMPION_ID, "checksum": _CHAMPION_CHECKSUM}},
         row_identity_required=frozenset({"LightGBM"}),
     )["LightGBM"]["status"] == "computed"
+
+
+
+# Wei 12/02 (c): after a promotion the previous version's champion rows attest its artifact (the writer records
+# the serving identity), so ic_by_version judges a non-serving version by the gate's identity table, with the
+# registry's binding of that version in place of the pool entry.
+_OLD_ID = "LightGBM:vOld:oof_full_fit_release"
+_OLD_CHECKSUM = "sha256:" + "b" * 64
+_OTHER_ID = "LightGBM:vOld:other"
+_OTHER_CHECKSUM = "sha256:" + "d" * 64
+
+
+def _registry_row(artifact_id: str = _OLD_ID, checksum: str = _OLD_CHECKSUM) -> dict:
+    return {"model_name": "LightGBM", "version": "vOld", "artifact_id": artifact_id, "checksum": checksum}
+
+
+def _prior_version(rows: list[dict], model: str = "LightGBM", *, serving: str = "vNew",
+                   version_identities: dict | None = None) -> dict:
+    identity = {"artifact_id": f"{model}:{serving}:x", "checksum": "sha256:" + "c" * 64}
+    return compute_weekly_ic_from_rows(
+        rows, min_samples=4, min_dates=2, all_tracked=(model,),
+        expected_artifact_versions={model: serving},
+        expected_artifact_identities={model: identity},
+        version_identities=version_identities,
+    )[model]
+
+
+_ROW_KINDS = {
+    "null": {},
+    "attests_registry": {"artifact_id": _OLD_ID, "checksum": _OLD_CHECKSUM.upper()},
+    "attests_second": {"artifact_id": _OTHER_ID, "checksum": _OTHER_CHECKSUM},
+    "attests_other": {"artifact_id": "LightGBM:vOld:unregistered", "checksum": "sha256:" + "f" * 64},
+}
+_REGISTRY_STATES = {
+    "unique": [_registry_row(), _registry_row(checksum=_OLD_CHECKSUM.upper())],  # one identity seen twice
+    "multiple": [_registry_row(), _registry_row(artifact_id=_OTHER_ID, checksum=_OTHER_CHECKSUM)],
+    # A complete and an incomplete entry: still two artifacts for one version (12/2 prod: GNN/TabM v20260612165347).
+    "multiple_with_incomplete": [_registry_row(), _registry_row(artifact_id=_OTHER_ID, checksum="")],
+    "missing": [],
+    "incomplete": [_registry_row(checksum="")],
+    "not_read": None,
+}
+# (registry state, row kind) -> counted? Wei 12/03 option C. Bound -> unattested rows count and attested ones
+# must match (gate: bound); several entries -> only a row attesting a complete registered identity counts (gate:
+# row_identity); nothing ties the version to an artifact (missing, single incomplete) or not read -> the
+# pre-registry rule: unattested champion rows count, attested ones cannot be verified.
+_CHAMPION_TABLE = {
+    "unique": {"null": True, "attests_registry": True, "attests_second": False, "attests_other": False},
+    "multiple": {"null": False, "attests_registry": True, "attests_second": True, "attests_other": False},
+    "multiple_with_incomplete": {"null": False, "attests_registry": True, "attests_second": False,
+                                 "attests_other": False},
+    "missing": {"null": True, "attests_registry": False, "attests_second": False, "attests_other": False},
+    "incomplete": {"null": True, "attests_registry": False, "attests_second": False, "attests_other": False},
+    "not_read": {"null": True, "attests_registry": False, "attests_second": False, "attests_other": False},
+}
+
+
+def _judge(model: str, state: str, kind: str) -> dict:
+    rows = _two_day_rows(model, version="vOld", **_ROW_KINDS[kind])
+    registry = _REGISTRY_STATES[state]
+    bindings = {model: {"vOld": registry}} if registry is not None else {model: {}}
+    return _prior_version(rows, model, version_identities=bindings)["ic_by_version"]["vOld"]
+
+
+def test_ic_by_version_non_serving_champion_follows_the_gate_identity_table():
+    for state, kinds in _CHAMPION_TABLE.items():
+        for kind, counted in kinds.items():
+            old = _judge("LightGBM", state, kind)
+            binding = "registry_multiple" if state.startswith("multiple") else f"registry_{state}"
+            assert old["identity_binding"] == binding
+            assert old["serving_version"] is False
+            if counted:
+                assert (old["status"], old["n_samples"]) == ("computed", 6), (state, kind, old)
+            else:
+                assert (old["status"], old["root_cause"], old["n_samples"]) == (
+                    "insufficient_samples", "artifact_identity_mismatch", 0), (state, kind, old)
+
+
+def test_ic_by_version_non_serving_challenger_keeps_exact_match():
+    # Challengers prove identity whatever the binding: an unattested row never counts.
+    name = "LightGBM::challenger"
+    for state, kinds in _CHAMPION_TABLE.items():
+        for kind, counted in kinds.items():
+            old = _judge(name, state, kind)
+            expected = counted and kind != "null"
+            assert (old["status"] == "computed") is expected, (state, kind, old)
+
+
+def test_ic_by_version_without_registry_bindings_keeps_the_pre_registry_rule():
+    # Callers that pass no version_identities (and versions the route could not look up) behave as on main:
+    # unattested champion rows count, attested ones cannot be verified.
+    assert _prior_version(_two_day_rows("LightGBM", version="vOld"))["ic_by_version"]["vOld"]["status"] == "computed"
+    attested = _two_day_rows("LightGBM", version="vOld", artifact_id=_OLD_ID, checksum=_OLD_CHECKSUM)
+    old = _prior_version(attested)["ic_by_version"]["vOld"]
+    assert (old["root_cause"], old["identity_binding"]) == ("artifact_identity_mismatch", "not_requested")
+    # Same verdicts when bindings were requested but this version was not read; only the label differs.
+    for rows in (_two_day_rows("LightGBM", version="vOld"), attested):
+        alone = _prior_version(rows)["ic_by_version"]["vOld"]
+        unread = _prior_version(rows, version_identities={"LightGBM": {}})["ic_by_version"]["vOld"]
+        assert unread["identity_binding"] == "registry_not_read"
+        assert {k: v for k, v in unread.items() if k != "identity_binding"} == {
+            k: v for k, v in alone.items() if k != "identity_binding"}
+    other_model = _prior_version(attested, version_identities={"TabM": {}})["ic_by_version"]["vOld"]
+    assert other_model["identity_binding"] == "registry_not_read"
+
+
+def test_ic_by_version_mixed_rows_count_only_the_ones_the_binding_accepts():
+    rows = (_two_day_rows("LightGBM", version="vOld", artifact_id=_OLD_ID, checksum=_OLD_CHECKSUM)
+            + [dict(r, stock_id=r["stock_id"] + 30) for r in _two_day_rows("LightGBM", version="vOld")]
+            + [dict(r, stock_id=r["stock_id"] + 60) for r in _two_day_rows(
+                "LightGBM", version="vOld", artifact_id=_OTHER_ID, checksum=_OTHER_CHECKSUM)])
+    unique = _prior_version(rows, version_identities={"LightGBM": {"vOld": [_registry_row()]}})
+    assert unique["ic_by_version"]["vOld"]["n_samples"] == 12  # registry identity + unattested
+    multiple = _prior_version(rows, version_identities={"LightGBM": {"vOld": _REGISTRY_STATES["multiple"]}})
+    assert multiple["ic_by_version"]["vOld"]["n_samples"] == 12  # both registered identities, not unattested
+
+
+def test_version_identities_do_not_change_the_gate_or_the_serving_group():
+    serving = _two_day_rows("LightGBM", artifact_id=_CHAMPION_ID, checksum=_CHAMPION_CHECKSUM)
+    serving_null = _two_day_rows("LightGBM")
+    prior = [_lineage_row("LightGBM", stock_id + 20, day, rank, actual, version="vOld",
+                          artifact_id=_OLD_ID, checksum=_OLD_CHECKSUM)
+             for day in ("2026-10-27", "2026-10-28")
+             for stock_id, (rank, actual) in enumerate(((0.1, 0.03), (0.5, 0.01), (0.9, -0.02)), start=1)]
+    # A registry entry for the serving version that disagrees with the pool must not reach the serving group.
+    bindings = {"LightGBM": {"vOld": [_registry_row()],
+                             "vServed": [{"artifact_id": "LightGBM:vServed:other", "checksum": _OLD_CHECKSUM}]}}
+    for rows in (serving + prior, serving, prior, serving_null + prior, serving_null):
+        for required in (None, frozenset({"LightGBM"})):
+            kwargs = dict(min_samples=4, min_dates=2, all_tracked=("LightGBM",),
+                          expected_artifact_versions={"LightGBM": "vServed"},
+                          expected_artifact_identities={"LightGBM": {"artifact_id": _CHAMPION_ID,
+                                                                     "checksum": _CHAMPION_CHECKSUM}},
+                          row_identity_required=required)
+            before = compute_weekly_ic_from_rows(rows, **kwargs)["LightGBM"]
+            after = compute_weekly_ic_from_rows(rows, version_identities=bindings, **kwargs)["LightGBM"]
+            assert {k: after[k] for k in _GATE_KEYS if k in after} == {k: before[k] for k in _GATE_KEYS if k in before}
+            assert after.get("evaluation_contract") == before.get("evaluation_contract")
+            if "vServed" in before["ic_by_version"]:
+                assert after["ic_by_version"]["vServed"] == before["ic_by_version"]["vServed"]
+                assert "identity_binding" not in after["ic_by_version"]["vServed"]
+            if "vOld" in after["ic_by_version"]:
+                assert after["ic_by_version"]["vOld"]["status"] == "computed"
+                assert before["ic_by_version"]["vOld"]["root_cause"] == "artifact_identity_mismatch"

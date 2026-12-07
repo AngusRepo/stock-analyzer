@@ -14,7 +14,7 @@ from test_l4_distribution_runtime import fixture
 
 ENVELOPE = {'exposure_cap': .45, 'name_cap': .25, 'max_positions': 5, 'min_weight': .03,
             'buy_cost': .001425, 'sell_cost': .004425}
-CONSTRAINTS = {'risk_aversion': 2., 'alpha_strength': 1., 'return_history_lookback_sessions': 252,
+CONSTRAINTS = {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., 'return_history_lookback_sessions': 252,
                'cost_objective': 'entry_round_trip_v1'}
 
 
@@ -56,7 +56,7 @@ def test_v1_identity_is_bit_identical_to_main():
 
 def test_arms_scale_the_risk_envelope_and_never_own_min_weight():
     arms = {a['id']: a for a in arm_policies(policy(), ENVELOPE)}
-    assert arms['base']['constraints'] == {'risk_aversion': 2., 'alpha_strength': 1., **ENVELOPE}
+    assert arms['base']['constraints'] == {'risk_aversion': 2., 'alpha_strength': 1., 'turnover_penalty': 0., 'l2_penalty': 0., **ENVELOPE}
     assert arms['tight']['constraints']['exposure_cap'] == pytest.approx(.36)
     assert arms['tight']['constraints']['name_cap'] == pytest.approx(.2)
     assert {a['constraints']['min_weight'] for a in arms.values()} == {.03}
@@ -158,7 +158,8 @@ def test_single_side_objective_keeps_the_v1_objective():
 def v2_fixture(cost_objective='entry_round_trip_v1'):
     recs, value, history = fixture()
     runtime = value.pop('runtime')
-    value['constraints']['risk_aversion'] = 2.
+    # v2 owns every objective knob (NEW-H1f); the v1 source writes them out at the v1 values.
+    value['constraints'].update(risk_aversion=2., alpha_strength=1., turnover_penalty=0., l2_penalty=0.)
     value['opb'] = {'enabled': True, 'exploration': .01, 'approved_policy_identity': 'd' * 64,
         'arms': [{'id': 'base', 'constraints': {}}, {'id': 'tight', 'constraints': {'exposure_cap': .4, 'name_cap': .15}}]}
     v2 = policy_v2_from_v1(value, lookback=252, cost_objective=cost_objective)

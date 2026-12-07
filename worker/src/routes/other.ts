@@ -217,6 +217,7 @@ import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFl
 import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
 import { publicMarketRisk } from '../lib/marketRiskPublic'
 import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
+import { hydratePredictionRows, manualPredictionForecastData } from '../lib/predictionsRunContract'
 import { rateLimitMiddleware } from '../lib/rateLimit'
 import { withCache, TTL } from '../lib/cache'
 import { fetchAndStoreStockData } from './stocks'
@@ -2396,9 +2397,9 @@ ml.post('/predict/:stockId', async (c) => {
   let indRows   = indicators.results ?? []
 
   if (priceRows.length < 60) {
-    console.log(`[ML predict] ${stock.symbol} 資料不足（${priceRows.length} 筆），自動觸發初始化...`)
+    console.log(`[ML predict] ${stock.symbol} 資料不足（${priceRows.length} 筆），嘗試補資料（只有美股會從 Yahoo 補）...`)
     try {
-      // 從 FinMind / Yahoo 抓最近 365 天資料（約 3-5 秒）
+      // 美股從 Yahoo 補缺的日期；台股回 skipped，價格只由每日 FinLab canonical 同步寫入
       await fetchAndStoreStockData(databaseForDataDomain(c.env, 'market'), c.env.KV, stock, (c.env as any).FINMIND_TOKEN)
       // 計算技術指標（約 1 秒）
       await computeAndStoreIndicators(databaseForDataDomain(c.env, 'market'), stockId)
@@ -2414,11 +2415,11 @@ ml.post('/predict/:stockId', async (c) => {
       console.error(`[ML predict] 自動初始化失敗 ${stock.symbol}:`, e)
     }
 
-    // 初始化後仍不足，代表市場無此資料或 FinMind 額度耗盡
+    // 補完仍不足：台股多半是新上市，要等每日同步累積到 60 筆
     if (priceRows.length < 60) {
       return c.json({
         error: `${stock.symbol} 歷史資料不足（取得 ${priceRows.length} 筆，需 60+ 筆）。` +
-               `可能原因：股票代碼錯誤、FinMind Token 未設定、或資料來源暫無資料。`,
+               `台股價格只由每日 FinLab 同步寫入，新上市股要等累積到 60 筆；美股可能是代碼錯誤或 Yahoo 暫無資料。`,
         symbol: stock.symbol,
         data_count: priceRows.length,
       }, 422)
@@ -2496,7 +2497,7 @@ ml.post('/predict/:stockId', async (c) => {
       ).bind(
         stockId,
         d.confidence ?? 0,
-        JSON.stringify({ forecasts: d.forecasts, models: d.models, signal: d.signal }),
+        manualPredictionForecastData(d),
         d.signal,
         d.entry_price,
         d.stop_loss,
@@ -2528,6 +2529,8 @@ ml.get('/predict/:stockId', async (c) => {
   ).bind(stockId).first<any>()
 
   if (!row) return c.json({ error: 'No prediction available' }, 404)
+  // forecasts / models / signal are pinned (never moved by the predictions run contract), so a
+  // compact row is read as is: no contract fetch on this path (predictionsRunContractReaders.test.ts).
   const fd = JSON.parse(row.forecast_data ?? '{}')
   return c.json({
     signal: row.trade_signal,
@@ -4295,6 +4298,7 @@ recommendations.get('/daily', async (c) => {
       for (const row of ensembleRows.results ?? []) {
       if (!ensembleByStock.has(Number(row.stock_id))) ensembleByStock.set(Number(row.stock_id), row)
     }
+      await hydratePredictionRows(c.env, [...ensembleByStock.values()], 'forecast_data')
       for (const row of perModelRows.results ?? []) {
       const id = Number(row.stock_id)
       const list = perModelByStock.get(id) ?? []

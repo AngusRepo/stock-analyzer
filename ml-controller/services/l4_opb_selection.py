@@ -140,6 +140,10 @@ def validate_constraints(constraints):
         raise ValueError('l4_policy_v2_lookback_invalid')
     if finite(constraints.get('risk_aversion'), 'risk_aversion') < 0:
         raise ValueError('l4_policy_v2_risk_aversion_invalid')
+    # NEW-H1f: the v2 policy is the only owner of the objective knobs; each must be written out.
+    for key in ('alpha_strength', 'turnover_penalty', 'l2_penalty'):
+        if finite(constraints.get(key), key) < 0:
+            raise ValueError('l4_policy_v2_' + key + '_invalid')
     return constraints
 
 

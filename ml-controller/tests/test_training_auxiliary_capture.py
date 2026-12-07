@@ -63,3 +63,26 @@ def test_capture_tool_prefixed_revision_events_digest_is_accepted():
         proof["events_sha256"] = bad
         with pytest.raises(ValueError, match="root_auxiliary_revision_events_missing"):
             _mask_revised_quarters(bucket, _values(), capture, mask)
+
+
+def test_pe_carry_in_cannot_outlive_a_later_valuation_observation():
+    # 12/4 val_ep skew: a loss-making issuer has pe NULL (pb still published) for years. The
+    # carry-in keeps each field's own last non-null value, so pe's predates pb's; the feature
+    # join must read the later pb-only valuation row as pe not meaningful, not carry 2021's pe.
+    import sys
+    from datetime import date
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ml-service"))
+    from app.feature_data_quality import join_available_history
+    bucket,prices,price=setup();proof=attach(bucket,price);path=proof["capture_manifest_path"];manifest=json.loads(bucket.data[path]);root=path.rsplit("/",1)[0]
+    frames={"pe":[8.,None,None,None],"pb":[1.,.9,.9,.9]}
+    for field,values in frames.items():
+        f=pl.DataFrame({"date":["2021-03-01","2025-12-31","2026-09-28","2026-09-29"],"3004":values})
+        b=io.BytesIO();f.write_parquet(b);raw=b.getvalue();bucket.data[root+"/"+field+".parquet"]=raw
+        manifest["fields"][field].update(sha256=hashlib.sha256(raw).hexdigest(),rows=4)
+    bucket.data[path]=json.dumps(manifest).encode()
+    rows,_,_=run(bucket,prices,price)
+    assert rows[1]["2021-03-01"]["pe"]==8. and "pe" not in rows[1]["2025-12-31"]
+    assert rows[1]["2026-09-28"]["pe"] is None and rows[1]["2026-09-28"]["pb"]==.9
+    joined=join_available_history(pl.DataFrame({"date":[date(2026,9,28),date(2026,9,29)]}),rows[1])
+    assert joined["pe"].to_list()==[0.,0.] and joined["pb"].to_list()==[.9,.9]

@@ -10,7 +10,7 @@ from services import model_artifact_registry as registry
 from services import r33_monthly_lifecycle as life
 from services import r33_roster_selection as sel
 
-S = ("LightGBM", "ExtraTrees", "LightGBM_MKT9")
+S = ("LightGBM", "ExtraTrees", "LightGBM_MKT0")
 COHORT, MANIFEST = "c-r33-dec", "m" * 64
 
 
@@ -61,7 +61,7 @@ def _with_metadata_path(row):
 
 def test_a_cpcv_fail_in_s_is_admitted_on_the_sealed_selection(receipts):
     raw = receipts[COHORT] = _receipt()
-    row = _with_metadata_path(life._selected_row(_row("LightGBM_MKT9", decision="FAIL"), _stamp(raw)))
+    row = _with_metadata_path(life._selected_row(_row("LightGBM_MKT0", decision="FAIL"), _stamp(raw)))
     assert row["state"] == "offline_passed" and row["offline_gate_decision"] == "PASS"
     assert row["offline_gate_failed_gates"] == "[]"
     kept = json.loads(row["offline_evidence_json"])["modal_offline_gate"]
@@ -145,7 +145,7 @@ def test_earlier_cohorts_keep_the_cpcv_rule(receipts):
 
 def test_register_candidates_stamps_the_rows_of_s(receipts):
     raw = receipts[COHORT] = _receipt()
-    rows = [{**_row(m, decision="FAIL" if m == "LightGBM_MKT9" else "PASS"), "training_run_id": "run",
+    rows = [{**_row(m, decision="FAIL" if m == "LightGBM_MKT0" else "PASS"), "training_run_id": "run",
              "artifact_path": "a", "checksum": "sha256:" + "c" * 64} for m in S]
     upserted = []
     out = life.register_candidates(rows, release_models=S, expected_run_id="run", upsert=upserted.append,
@@ -171,7 +171,7 @@ def test_a_receipt_lookup_that_fails_blocks_instead_of_falling_back_to_cpcv(rece
 
 def test_a_re_registration_keeps_the_first_modal_verdict(receipts):
     raw = receipts[COHORT] = _receipt()
-    once = life._selected_row(_row("LightGBM_MKT9", decision="FAIL"), _stamp(raw))
+    once = life._selected_row(_row("LightGBM_MKT0", decision="FAIL"), _stamp(raw))
     twice = life._selected_row(once, _stamp(raw))
     kept = json.loads(twice["offline_evidence_json"])["modal_offline_gate"]
     assert kept["state"] == "offline_failed" and kept["failed_gates"] == ["model_cpcv_failed"]
@@ -180,7 +180,7 @@ def test_a_re_registration_keeps_the_first_modal_verdict(receipts):
 
 def test_an_offline_failed_row_without_listed_failures_stays_failed(receipts):
     raw = receipts[COHORT] = _receipt()
-    row = life._selected_row(_row("LightGBM_MKT9", decision="FAIL", failed=[]), _stamp(raw))
+    row = life._selected_row(_row("LightGBM_MKT0", decision="FAIL", failed=[]), _stamp(raw))
     assert row["state"] == "offline_failed" and row["offline_gate_decision"] == "FAIL"
     assert registry._offline_oof_full_fit_base_artifact(_with_metadata_path(row)) is False
 
@@ -245,7 +245,7 @@ def test_the_gcs_loader_caches_per_cohort_and_reuses_one_client(monkeypatch):
                                          ("oof_fold_artifact_contract",), ("cpcv_fold_count",), ()])
 def test_a_cpcv_fail_with_a_structural_cause_stays_failed_in_s(receipts, cpcv_failed):
     raw = receipts[COHORT] = _receipt()
-    row = _with_metadata_path(life._selected_row(_row("LightGBM_MKT9", decision="FAIL", cpcv_failed=cpcv_failed),
+    row = _with_metadata_path(life._selected_row(_row("LightGBM_MKT0", decision="FAIL", cpcv_failed=cpcv_failed),
                                                  _stamp(raw)))
     assert row["state"] == "offline_failed" and "model_cpcv_failed" in json.loads(row["offline_gate_failed_gates"])
     assert _admitted(row)[0] is False
@@ -263,7 +263,7 @@ def test_rows_and_coverage_floors_still_hold_for_a_selected_row(receipts):
 
 def test_an_unreadable_failure_list_is_never_re_read(receipts):
     raw = receipts[COHORT] = _receipt()
-    row = {**_row("LightGBM_MKT9", decision="FAIL"), "offline_gate_failed_gates": "not json"}
+    row = {**_row("LightGBM_MKT0", decision="FAIL"), "offline_gate_failed_gates": "not json"}
     out = life._selected_row(row, _stamp(raw))
     assert out["state"] == "offline_failed" and out["offline_gate_failed_gates"] == "not json"
     kept = json.loads(out["offline_evidence_json"])["modal_offline_gate"]
@@ -272,19 +272,19 @@ def test_an_unreadable_failure_list_is_never_re_read(receipts):
 
 def test_the_registry_itself_refuses_a_structural_evidence_failure_whatever_the_row_state(receipts):
     raw = receipts[COHORT] = _receipt()
-    row = life._selected_row(_row("LightGBM_MKT9", decision="FAIL", cpcv_failed=("cpcv_coverage",)), _stamp(raw))
+    row = life._selected_row(_row("LightGBM_MKT0", decision="FAIL", cpcv_failed=("cpcv_coverage",)), _stamp(raw))
     # A row whose state says passed (e.g. rewritten elsewhere) is still judged on its evidence.
     forced = _with_metadata_path({**row, "state": "offline_passed", "offline_gate_decision": "PASS",
                                   "offline_gate_status": "passed", "offline_gate_failed_gates": "[]"})
     assert registry._offline_oof_full_fit_structure(forced) is False
     assert _admitted(forced)[0] is False
-    performance = life._selected_row(_row("LightGBM_MKT9", decision="FAIL"), _stamp(raw))
+    performance = life._selected_row(_row("LightGBM_MKT0", decision="FAIL"), _stamp(raw))
     assert registry._offline_oof_full_fit_structure(_with_metadata_path(performance)) is True
 
 
 def test_a_cpcv_fail_without_the_evidence_it_came_from_stays_failed(receipts):
     raw = receipts[COHORT] = _receipt()
-    row = _row("LightGBM_MKT9", decision="FAIL")
+    row = _row("LightGBM_MKT0", decision="FAIL")
     offline = json.loads(row["offline_evidence_json"])
     offline["registration"].pop("model_cpcv")
     out = life._selected_row({**row, "offline_evidence_json": json.dumps(offline)}, _stamp(raw))

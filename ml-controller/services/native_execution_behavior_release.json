@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:2cefe526d8c6955c2d16864194679eaa48f52db171ffb12a74c871f240f1f33f",
+  "execution_owner_version": "native-paper-v1:4872a30d9d4b9f078070bbc41aa54c27b13bc6d3c99ea4101c45077694bcfef2",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-03 AskUserQuestion: ENTRY-BARS-1203 今晚第二班 new-grant; HOLDINGS-EHAT 搭今晚 ENTRY-BARS 同班; REALIZED-PNL-1203 今晚第二班",
+  "authorization": "Wei 2026-12-07 AskUserQuestion: go，現在上（07:00 停損）; P7 新買保底最小下單額 30k，不得變成停買",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train2-20261203"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:p7floor-20261207"
 }

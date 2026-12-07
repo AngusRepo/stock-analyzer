@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
-import { checkP7Streak, independentPredictionCohorts } from './riskChecks/p7Streak'
+import { checkP7Streak } from './riskChecks/p7Streak'
+import { P7_ARTIFACT_A, seedP7Cohort } from './p7R33Fixture.testSupport'
 import { checkP5Losses,evaluateBoundedLosses, type P5LossGuardPolicy } from './riskChecks/p5Losses'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
@@ -24,26 +25,27 @@ test('P5 recognizes explicit legacy stop codes without treating L4 losses or unk
   const result=evaluateBoundedLosses(rows,[],['2026-10-14'],policy)
   assert.equal(result.losses,3);assert.equal(result.total,3);assert.equal(result.triggered,true)
 })
-test('P7 ignores stale models, future labels, duplicate stocks and overlapping label windows',async()=>{
+test('P7 ignores other model families, future labels and overlapping label windows',async()=>{
   const f=l4NativeFixture();f.ports.nowMs=Date.parse('2026-10-14T10:00:00+08:00')
   try {
-    f.sqls.learning.exec("CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT);INSERT INTO active8_ensemble_pointer_v1 VALUES(1,'current','cohort','checksum','base')")
-    const ev={artifact_id:'current',cohort_id:'cohort',artifact_checksum:'checksum',base_artifact_set_checksum:'base',forecast_horizon_bars:5}
-    const add=(date:string,end:string,extra={})=>f.sqls.learning.prepare(`INSERT INTO predictions(stock_id,model_name,prediction_date,generated_at,verified_at,
-      direction_correct,verification_label_schema_version,verification_label_end_date,verification_label_known_date,forecast_data)
-      VALUES(1,'ensemble',?,'2026-09-01 00:00:00','2026-10-13 00:00:00',0,?,?,?,?)`).run(date,
-        'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4',end,end,JSON.stringify({ensemble_v2:{...ev,...extra}}))
+    f.sqls.learning.prepare("CREATE TABLE active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)").run()
+    f.sqls.learning.prepare("INSERT INTO active8_ensemble_pointer_v1 VALUES(1,?,'cohort','checksum','base')").run(P7_ARTIFACT_A)
+    const add=(date:string,end:string)=>seedP7Cohort(f.sqls.learning,{date,end,excess:-.01})
     add('2026-10-01','2026-10-09');add('2026-10-02','2026-10-12');add('2026-10-05','2026-10-13')
-    for(let i=0;i<10;i++)add('2026-10-05','2026-10-13')
-    for(const date of ['2026-08-01','2026-08-10','2026-08-20','2026-09-01','2026-09-10'])add(date,date,{artifact_id:'stale'})
-    add('2026-10-06','2026-10-15')
-    const check=()=>withPaperExecutionScope(f.ports,()=>checkP7Streak(f.env.LEARNING_DB,DEFAULT_TRADING_CONFIG,deps))
-    assert.equal((await check()).result,null)
+    add('2026-10-06','2026-10-15') // label not known yet
+    // Five matured cohorts of another family (active8 rows) never count.
+    for(const [date,end] of [['2026-08-03','2026-08-07'],['2026-08-10','2026-08-14'],['2026-08-17','2026-08-21'],['2026-08-24','2026-08-28'],['2026-08-31','2026-09-04']]) {
+      seedP7Cohort(f.sqls.learning,{date,end,excess:-.01})
+      f.sqls.learning.prepare(`UPDATE predictions SET forecast_data=json_set(forecast_data,'$.ensemble_v2.semantic_version','active8-equal-weight') WHERE prediction_date=?`).run(date)
+    }
+    const check=()=>withPaperExecutionScope(f.ports,()=>checkP7Streak(f.env.LEARNING_DB,DEFAULT_TRADING_CONFIG,deps,f.env.KV))
+    const one=(await check()).result!
+    assert.equal(one.maxPositionPct,.08)
+    assert.match(one.evidenceNotes![0],/^p7_cohorts_insufficient n=1\/5 latest=2026-10-05 /)
     for(const [date,end] of [['2026-09-01','2026-09-07'],['2026-09-08','2026-09-14'],['2026-09-15','2026-09-21'],['2026-09-22','2026-09-28']])add(date,end)
-    assert.equal((await check()).result?.maxPositionPct,.024)
-    const selected=independentPredictionCohorts([{date:'2026-10-05',end_date:'2026-10-13',accuracy:0,samples:100},
-      {date:'2026-10-02',end_date:'2026-10-12',accuracy:0,samples:100}])
-    assert.equal(selected.length,1)
+    const fired=(await check()).result!
+    assert.ok(Math.abs(fired.maxPositionPct-.024)<1e-12,String(fired.maxPositionPct))
+    assert.match(fired.evidenceNotes![0],/^p7_cohorts negative=5\/5 min=4 dates=2026-10-05,2026-09-22,2026-09-15,2026-09-08,2026-09-01 /)
   } finally {f.close()}
 })
 test('P5 groups partial exits, separates rotation from stops and expires by sessions',()=>{

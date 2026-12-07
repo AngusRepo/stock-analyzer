@@ -6,12 +6,11 @@ import { ADAPTIVE_PARAMS_MAX_AGE_DAYS_DEFAULT, DEFAULT_ADAPTIVE_PARAMS, adaptive
 import { buildMarketRegimeState } from './marketRegimeState'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { checkCircuitBreakers } from './pendingBuyOrchestrator'
-import { checkP2Accuracy } from './riskChecks/p2Accuracy'
 import { buildChampionTradingConfig, validateTradingConfig, DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { LEGACY_ALPHA_MODELS } from './alphaModelRoster'
 
 // FG-02/03: ml:adaptive_params older than trading:config L2_formula.adaptive_params_max_age_days
-// retires confidence_delta (after regime override) and is unavailable P2 evidence.
+// retires confidence_delta (after regime override). P2 (the accuracy layer that read it) is retired (FG-11c-P2).
 
 const NOW = Date.parse('2026-11-20T00:30:00Z') // Taipei 2026-11-20 08:30
 
@@ -60,8 +59,7 @@ const STALE_AT = '2026-09-04T14:40:00+08:00' // age 10 > 7
 
 function seed(f: ReturnType<typeof l4NativeFixture>, label: string, computedAt: string) {
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
-  // No published pointer row -> a model_accuracy read would use the legacy roster. Seeded at 25%
-  // so any fallthrough would raise thresholds to drawdownRaisedConf; P2 must not read it here.
+  // model_accuracy seeded at 25%: the retired P2 would have raised thresholds to drawdownRaisedConf; nothing reads it now.
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_artifacts_v1(artifact_id TEXT PRIMARY KEY,payload_json TEXT,state TEXT,production_effect TEXT,payload_checksum TEXT)')
   for (const model of LEGACY_ALPHA_MODELS) {
     f.sqls.learning.prepare("INSERT INTO model_accuracy(stock_id,model_name,period,total_count,correct_count) VALUES(1,?,'30d',20,5)").run(model)
@@ -105,14 +103,14 @@ test('FG-02 bull: fresh applies the regime override delta; stale retires it to 0
   assert.equal(fresh.halt, false)
   close(fresh.buyConfThreshold, 0.5446, 'fresh bull buy')
   close(fresh.sellConfThreshold, 0.5946, 'fresh bull sell')
-  assert.equal(fresh.evidenceNotes, undefined)
+  assert.ok(!(fresh.evidenceNotes ?? []).some(n => n.startsWith('[P2]')), JSON.stringify(fresh.evidenceNotes))
   const stale = await thresholds('bull_market', STALE_AT)
   assert.equal(stale.halt, false)
   close(stale.buyConfThreshold, 0.6, 'stale bull buy = baseline')
   close(stale.sellConfThreshold, 0.65, 'stale bull sell = baseline')
-  // FG-03 through the real chain: P2 is a neutral, annotated pass (no halt, no model_accuracy fallthrough).
-  assert.deepEqual(stale.evidenceNotes, ['[P2] p2_evidence_stale stale computed=2026-09-04 as_of=2026-09-14 age_days=10 max_age_days=7'])
-  assert.ok(!(stale.triggeredLayers ?? []).includes('P2'), 'annotation-only P2 is not a trigger')
+  // FG-11c-P2: P2 is out of the chain; stale params leave no P2 note, trigger or reason.
+  assert.ok(!(stale.evidenceNotes ?? []).some(n => n.startsWith('[P2]')), JSON.stringify(stale.evidenceNotes))
+  assert.ok(!(stale.triggeredLayers ?? []).includes('P2'))
   assert.doesNotMatch(String(stale.reason ?? ''), /P2/)
 })
 
@@ -127,76 +125,4 @@ test('FG-02 volatile/bear: fresh applies the top-level delta; stale retires it t
     close(stale.buyConfThreshold, 0.6, `stale ${label} buy = baseline`)
     close(stale.sellConfThreshold, 0.65, `stale ${label} sell = baseline`)
   }
-})
-
-// ── FG-03: P2 accuracy evidence ─────────────────────────────────────────────
-const deps = {
-  defaults: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 },
-  effectiveBuy: 0.6,
-  effectiveSell: 0.65,
-}
-class FakeDB {
-  constructor(private row: any) {}
-  prepare(sql: string) {
-    const row = sql.includes('active8_ensemble_pointer_v1') ? null : this.row
-    return { bind() { return this }, async first() { return row } }
-  }
-}
-class FakeKV {
-  constructor(private value: any) {}
-  async get(_key: string, mode?: string) { return mode === 'json' ? this.value : JSON.stringify(this.value) }
-}
-const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString()
-const adaptive = (computedAt: string, acc: number) => ({
-  ...DEFAULT_ADAPTIVE_PARAMS,
-  recent_accuracy_30d: acc,
-  computed_at: computedAt,
-  provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false },
-})
-const p2 = (params: any, row: any, cfg = DEFAULT_TRADING_CONFIG) => {
-  invalidateAdaptiveCache()
-  return checkP2Accuracy(new FakeDB(row) as unknown as D1Database, new FakeKV(params) as unknown as KVNamespace, cfg, deps)
-}
-
-test('FG-03 P2: fresh adaptive accuracy is still the first source', async () => {
-  assert.equal(await p2(adaptive(daysAgo(1), 0.6), { accuracy: 0.3, samples: 80 }), null)
-  const low = await p2(adaptive(daysAgo(1), 0.4), { accuracy: 0.9, samples: 80 })
-  assert.equal(low?.buyConfThreshold, DEFAULT_TRADING_CONFIG.circuit.drawdownRaisedConf)
-  assert.match(String(low?.reason), /source=ml:adaptive_params/)
-})
-
-const neutral = (r: any, status: string) => {
-  assert.equal(r?.halt, false)
-  assert.equal(r?.reason, undefined)
-  assert.equal(r?.buyConfThreshold, deps.defaults.buyConfThreshold)
-  assert.equal(r?.sellConfThreshold, deps.defaults.sellConfThreshold)
-  assert.equal(r?.maxPositionPct, deps.defaults.maxPositionPct)
-  assert.equal(r?.evidenceNotes?.length, 1)
-  assert.match(r.evidenceNotes[0], new RegExp(`^p2_evidence_stale ${status} computed=`))
-  assert.match(r.evidenceNotes[0], /max_age_days=7$/)
-}
-
-test('FG-03 P2: params present but not fresh -> neutral annotated pass, never model_accuracy', async () => {
-  // Low model_accuracy would raise thresholds and a missing one would halt; neither may happen.
-  for (const row of [{ accuracy: 0.2, samples: 80 }, null]) {
-    neutral(await p2(adaptive(daysAgo(44), 0.6), row), 'stale')
-    neutral(await p2(adaptive(daysAgo(44), 0.3), row), 'stale')
-    neutral(await p2(adaptive('', 0.6), row), 'undated')
-    neutral(await p2(adaptive(daysAgo(-2), 0.6), row), 'lookahead')
-  }
-})
-
-test('FG-03 P2: missing/unreadable adaptive params keep the model_accuracy -> fail-closed path', async () => {
-  const missing = await p2(null, null)
-  assert.equal(missing?.halt, true)
-  assert.match(String(missing?.reason), /adaptive params missing/)
-  const fallback = await p2(null, { accuracy: 0.4, samples: 80 })
-  assert.equal(fallback?.buyConfThreshold, DEFAULT_TRADING_CONFIG.circuit.drawdownRaisedConf)
-  assert.match(String(fallback?.reason), /model_accuracy\.active8\.samples_80/)
-})
-
-test('FG-03 P2: N comes from trading:config', async () => {
-  const wide = buildChampionTradingConfig({ L2_formula: { adaptive_params_max_age_days: 30 } } as any)
-  assert.equal(await p2(adaptive(daysAgo(10), 0.6), null, wide), null, '10 days old is fresh with N=30')
-  neutral(await p2(adaptive(daysAgo(10), 0.6), null), 'stale')
 })

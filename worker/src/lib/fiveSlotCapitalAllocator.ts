@@ -88,6 +88,11 @@ export interface FiveSlotDecision {
   replaceWeaknessScore?: number | null
   replaceRequiredRank?: number | null
   candidateRank?: number | null
+  /**
+   * L4 only: the gross value a new buy may reach when the entry sizer tops a minimum order up past the plan target
+   * (Wei 12/07): cash, E room, exposure groups, daily limit and maxSingleNamePct, without the plan's name target.
+   */
+  minOrderHeadroom?: number
 }
 
 export interface FiveSlotCapitalPlan {
@@ -401,7 +406,9 @@ export function buildFiveSlotCapitalPlan(input: {
   candidates: FiveSlotCandidate[]
 }): FiveSlotCapitalPlan {
   singleNameCap(input.config)
-  const maxPositions = Math.max(1, Math.floor(finiteNumber(input.config.maxPositions, 5)))
+  const maxPositions = input.config.maxPositions
+  // trading:config.position.maxPositions is the only owner (NEW-H1f): no default count.
+  if (!Number.isSafeInteger(maxPositions) || maxPositions < 1) throw new Error('five_slot_max_positions_invalid')
   const minPositionValue = Math.max(0, finiteNumber(input.config.minPositionValue, 30_000))
   const targetExposure = inferFiveSlotTargetExposureFromContext({
     marketRiskLevel: input.marketRiskLevel,

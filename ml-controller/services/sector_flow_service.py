@@ -238,6 +238,50 @@ def _taxonomy_snapshot_identity(
     return f"sector-taxonomy-{as_of_date}-{tag_type}-{checksum[:16]}", checksum
 
 
+# Membership rows are stored only when a tag_type's content changes (MK-2). Every decision date
+# still gets a ready run; a run whose membership equals the previous ready run's is a receipt
+# without rows, and its rows are the latest earlier ready run with the same membership checksum
+# that has rows. sector_flow rows and PIT generations reference that stored snapshot_id, so
+# sector_flow_pit_history.load_frozen_memberships reads it by id unchanged.
+TAXONOMY_STORAGE_SQL = """
+    SELECT storage.snapshot_date, storage.snapshot_id
+      FROM sector_taxonomy_snapshot_runs_v1 storage
+     WHERE storage.tag_type=? AND storage.membership_checksum=?
+       AND storage.status='ready' AND storage.snapshot_date<=?
+       AND EXISTS (
+         SELECT 1 FROM sector_taxonomy_membership_snapshots_v1 probe
+          WHERE probe.snapshot_id=storage.snapshot_id
+            AND probe.snapshot_date=storage.snapshot_date
+            AND probe.tag_type=storage.tag_type)
+     ORDER BY storage.snapshot_date DESC
+     LIMIT 1
+"""
+
+
+def resolve_taxonomy_storage(query, *, tag_type: str, run_date: str,
+                             membership_checksum: str) -> tuple[str, str] | None:
+    """Return (snapshot_date, snapshot_id) holding a run's rows, or None when none are stored."""
+    rows = query(TAXONOMY_STORAGE_SQL, [tag_type, membership_checksum, run_date])
+    if not rows or not rows[0].get("snapshot_date") or not rows[0].get("snapshot_id"):
+        return None
+    return str(rows[0]["snapshot_date"]), str(rows[0]["snapshot_id"])
+
+
+def _stored_taxonomy_snapshot_identity(
+    tag_type: TagType,
+    as_of_date: str,
+    tag_members: dict[str, list[str]],
+) -> tuple[str, str]:
+    """The snapshot_id whose rows hold this date's membership (the date's own id unless a receipt)."""
+    snapshot_id, checksum = _taxonomy_snapshot_identity(tag_type, as_of_date, tag_members)
+    if not tag_members:
+        return snapshot_id, checksum
+    storage = resolve_taxonomy_storage(
+        MARKET_D1_CLIENT.query, tag_type=tag_type, run_date=as_of_date, membership_checksum=checksum,
+    )
+    return (storage[1] if storage is not None else snapshot_id), checksum
+
+
 def _load_persisted_taxonomy_snapshot(
     tag_type: TagType,
     as_of_date: str,
@@ -257,15 +301,23 @@ def _load_persisted_taxonomy_snapshot(
     snapshot_id = str(manifest.get("snapshot_id") or "").strip()
     expected_checksum = str(manifest.get("membership_checksum") or "").strip()
     expected_count = int(manifest.get("expected_row_count") or 0)
-    rows = MARKET_D1_CLIENT.query(
-        """
+    rows_sql = """
         SELECT tag, symbol, source
           FROM sector_taxonomy_membership_snapshots_v1
          WHERE snapshot_date=? AND tag_type=? AND snapshot_id=?
          ORDER BY tag, symbol
-        """,
-        [as_of_date, tag_type, snapshot_id],
-    )
+        """
+    storage_date, storage_id = as_of_date, snapshot_id
+    rows = MARKET_D1_CLIENT.query(rows_sql, [as_of_date, tag_type, snapshot_id])
+    if not rows and expected_count > 0:
+        # A run receipt: the unchanged membership is stored once, under an earlier date.
+        storage = resolve_taxonomy_storage(
+            MARKET_D1_CLIENT.query, tag_type=tag_type, run_date=as_of_date,
+            membership_checksum=expected_checksum,
+        )
+        if storage is not None and storage != (as_of_date, snapshot_id):
+            storage_date, storage_id = storage
+            rows = MARKET_D1_CLIENT.query(rows_sql, [storage_date, tag_type, storage_id])
     by_tag: dict[str, list[str]] = {}
     industry_by_symbol: dict[str, str] = {}
     for row in rows:
@@ -286,15 +338,99 @@ def _load_persisted_taxonomy_snapshot(
                 industry_by_symbol[symbol] = tag
             by_tag.setdefault(tag, []).append(symbol)
     actual_snapshot_id, actual_checksum = _taxonomy_snapshot_identity(tag_type, as_of_date, by_tag)
+    stored_snapshot_id, _ = _taxonomy_snapshot_identity(tag_type, storage_date, by_tag)
     if (
         not snapshot_id
         or len(rows) != expected_count
         or int(manifest.get("persisted_row_count") or 0) != expected_count
         or actual_snapshot_id != snapshot_id
+        or stored_snapshot_id != storage_id
         or actual_checksum != expected_checksum
     ):
         raise RuntimeError(f"sector_taxonomy_snapshot_integrity_failed:{as_of_date}:{tag_type}")
     return by_tag
+
+
+def _write_unchanged_taxonomy_receipt(
+    tag_type: TagType,
+    as_of_date: str,
+    snapshot_id: str,
+    checksum: str,
+    payload: list[tuple],
+) -> bool:
+    """Record a ready run without rows when the membership equals the previous ready run's (MK-2).
+
+    The rows stay under the earlier date; readers resolve them by checksum
+    (resolve_taxonomy_storage). Any difference, including source_as_of_date or
+    lineage, or rows already present for this date, falls back to a full write.
+    """
+    previous = MARKET_D1_CLIENT.query(
+        """
+        SELECT snapshot_date, membership_checksum
+          FROM sector_taxonomy_snapshot_runs_v1
+         WHERE tag_type=? AND status='ready' AND snapshot_date<?
+         ORDER BY snapshot_date DESC
+         LIMIT 1
+        """,
+        [tag_type, as_of_date],
+    )
+    if not previous or str(previous[0].get("membership_checksum") or "") != checksum:
+        return False
+    storage = resolve_taxonomy_storage(
+        MARKET_D1_CLIENT.query, tag_type=tag_type,
+        run_date=str(previous[0].get("snapshot_date") or ""), membership_checksum=checksum,
+    )
+    if storage is None:
+        return False
+    own_rows = MARKET_D1_CLIENT.query(
+        """
+        SELECT 1 AS present
+          FROM sector_taxonomy_membership_snapshots_v1
+         WHERE snapshot_date=? AND tag_type=?
+         LIMIT 1
+        """,
+        [as_of_date, tag_type],
+    )
+    if own_rows:
+        return False
+    stored = MARKET_D1_CLIENT.query(
+        """
+        SELECT tag, symbol, source, source_as_of_date, source_lineage_json, membership_checksum
+          FROM sector_taxonomy_membership_snapshots_v1
+         WHERE snapshot_date=? AND tag_type=? AND snapshot_id=?
+        """,
+        [storage[0], tag_type, storage[1]],
+    )
+    if any(str(row.get("membership_checksum") or "") != checksum for row in stored):
+        return False
+    stored_payload = sorted(
+        (
+            str(row.get("tag") or ""), str(row.get("symbol") or ""), str(row.get("source") or ""),
+            str(row.get("source_as_of_date") or ""), row.get("source_lineage_json"),
+        )
+        for row in stored
+    )
+    if stored_payload != sorted(payload):
+        return False
+    MARKET_D1_CLIENT.execute(
+        """
+        INSERT INTO sector_taxonomy_snapshot_runs_v1 (
+          snapshot_date, tag_type, snapshot_id, membership_checksum,
+          expected_row_count, persisted_row_count, status, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'ready', CURRENT_TIMESTAMP)
+        ON CONFLICT(snapshot_date, tag_type) DO UPDATE SET
+          snapshot_id=excluded.snapshot_id,
+          membership_checksum=excluded.membership_checksum,
+          expected_row_count=excluded.expected_row_count,
+          persisted_row_count=excluded.persisted_row_count,
+          status='ready',
+          error_code=NULL,
+          completed_at=CURRENT_TIMESTAMP,
+          updated_at=CURRENT_TIMESTAMP
+        """,
+        [as_of_date, tag_type, snapshot_id, checksum, len(payload), len(stored)],
+    )
+    return True
 
 
 def _persist_taxonomy_snapshot(
@@ -322,6 +458,23 @@ def _persist_taxonomy_snapshot(
         if str(existing[0].get("status") or "") == "ready":
             return snapshot_id, checksum
 
+    canonical_rows: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        tag = str(row.get("tag") or "").strip()
+        symbol = str(row.get("symbol") or "").strip()
+        if tag and symbol:
+            canonical_rows.setdefault((tag, symbol), row)
+    payload: list[tuple] = []
+    for (tag, symbol), row in sorted(canonical_rows.items()):
+        source = str(row.get("source") or "").strip()
+        if source != FINLAB_TAXONOMY_SOURCES[tag_type]:
+            raise RuntimeError(f"sector_taxonomy_snapshot_source_invalid:{tag_type}:{source or 'missing'}")
+        source_as_of = str(row.get("source_as_of_date") or as_of_date).strip() or as_of_date
+        payload.append((tag, symbol, source, source_as_of, row.get("lineage_json")))
+
+    if _write_unchanged_taxonomy_receipt(tag_type, as_of_date, snapshot_id, checksum, payload):
+        return snapshot_id, checksum
+
     MARKET_D1_CLIENT.execute(
         """
         INSERT INTO sector_taxonomy_snapshot_runs_v1 (
@@ -340,18 +493,8 @@ def _persist_taxonomy_snapshot(
         [as_of_date, tag_type, snapshot_id, checksum, expected_count],
     )
 
-    canonical_rows: dict[tuple[str, str], dict] = {}
-    for row in rows:
-        tag = str(row.get("tag") or "").strip()
-        symbol = str(row.get("symbol") or "").strip()
-        if tag and symbol:
-            canonical_rows.setdefault((tag, symbol), row)
     statements: list[tuple[str, list]] = []
-    for (tag, symbol), row in sorted(canonical_rows.items()):
-        source = str(row.get("source") or "").strip()
-        if source != FINLAB_TAXONOMY_SOURCES[tag_type]:
-            raise RuntimeError(f"sector_taxonomy_snapshot_source_invalid:{tag_type}:{source or 'missing'}")
-        source_as_of = str(row.get("source_as_of_date") or as_of_date).strip() or as_of_date
+    for tag, symbol, source, source_as_of, lineage_json in payload:
         statements.append((
             """
             INSERT OR IGNORE INTO sector_taxonomy_membership_snapshots_v1 (
@@ -361,7 +504,7 @@ def _persist_taxonomy_snapshot(
             """.strip(),
             [
                 as_of_date, snapshot_id, tag_type, tag, symbol, source,
-                source_as_of, row.get("lineage_json"), checksum,
+                source_as_of, lineage_json, checksum,
             ],
         ))
     try:
@@ -1044,7 +1187,7 @@ def run_sector_flow_pipeline(
                 as_of_date,
                 reconstruction_mode=reconstruction_mode,
             )
-            taxonomy_snapshot_id, taxonomy_checksum = _taxonomy_snapshot_identity(
+            taxonomy_snapshot_id, taxonomy_checksum = _stored_taxonomy_snapshot_identity(
                 tag_type, as_of_date, tag_members,
             )
             taxonomy_snapshot_ids[tag_type] = taxonomy_snapshot_id

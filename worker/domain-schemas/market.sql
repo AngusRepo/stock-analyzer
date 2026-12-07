@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS canonical_fundamental_features (
   lineage_json                TEXT,
   as_of_date                  TEXT,
   created_at                  TEXT NOT NULL DEFAULT (datetime('now')),
+  lineage_id TEXT,
   PRIMARY KEY(stock_id, period, source)
 );
 
@@ -495,7 +496,8 @@ CREATE TABLE IF NOT EXISTS screener_momentum_snapshots (
 
   percentile_rank       REAL,
   zone                  TEXT NOT NULL DEFAULT 'GREEN',
-  created_at            TEXT DEFAULT (datetime('now'))
+  created_at            TEXT DEFAULT (datetime('now')),
+  pool_definition       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS screener_selection_history (
@@ -560,7 +562,7 @@ CREATE TABLE IF NOT EXISTS canonical_chip_daily (
   source                 TEXT NOT NULL,
   lineage_json           TEXT NOT NULL,
   as_of_date             TEXT NOT NULL,
-  created_at             TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, broker_top15_buy REAL, broker_top15_sell REAL, broker_buy_sell_ratio REAL, broker_balance_index REAL, margin_buy REAL, margin_sell REAL, margin_cash_repayment REAL, margin_prev_balance REAL, margin_limit REAL, short_buy REAL, short_sell REAL, short_stock_repayment REAL, short_prev_balance REAL, short_limit REAL, margin_short_offset REAL, margin_usage_ratio REAL, short_usage_ratio REAL, foreign_buy REAL, foreign_sell REAL, foreign_dealer_buy REAL, foreign_dealer_sell REAL, foreign_dealer_net REAL, trust_buy REAL, trust_sell REAL, dealer_buy REAL, dealer_sell REAL, dealer_self_buy REAL, dealer_self_sell REAL, dealer_hedge_buy REAL, dealer_hedge_sell REAL, margin_balance_total_buy REAL, margin_balance_total_sell REAL, margin_balance_total_repayment REAL, margin_balance_total_balance REAL, security_lending_prev_balance REAL, security_lending_borrow REAL, security_lending_return REAL, security_lending_delta REAL, security_lending_balance REAL, security_lending_sell REAL, security_lending_sell_return REAL, security_lending_sell_balance REAL, security_lending_sell_limit REAL,
+  created_at             TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, broker_top15_buy REAL, broker_top15_sell REAL, broker_buy_sell_ratio REAL, broker_balance_index REAL, margin_buy REAL, margin_sell REAL, margin_cash_repayment REAL, margin_prev_balance REAL, margin_limit REAL, short_buy REAL, short_sell REAL, short_stock_repayment REAL, short_prev_balance REAL, short_limit REAL, margin_short_offset REAL, margin_usage_ratio REAL, short_usage_ratio REAL, foreign_buy REAL, foreign_sell REAL, foreign_dealer_buy REAL, foreign_dealer_sell REAL, foreign_dealer_net REAL, trust_buy REAL, trust_sell REAL, dealer_buy REAL, dealer_sell REAL, dealer_self_buy REAL, dealer_self_sell REAL, dealer_hedge_buy REAL, dealer_hedge_sell REAL, margin_balance_total_buy REAL, margin_balance_total_sell REAL, margin_balance_total_repayment REAL, margin_balance_total_balance REAL, security_lending_prev_balance REAL, security_lending_borrow REAL, security_lending_return REAL, security_lending_delta REAL, security_lending_balance REAL, security_lending_sell REAL, security_lending_sell_return REAL, security_lending_sell_balance REAL, security_lending_sell_limit REAL, lineage_id TEXT,
   PRIMARY KEY(stock_id, date, source)
 );
 
@@ -661,6 +663,7 @@ CREATE TABLE IF NOT EXISTS canonical_broker_flow_daily (
   lineage_json           TEXT NOT NULL,
   as_of_date             TEXT NOT NULL,
   created_at             TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  lineage_id TEXT,
   PRIMARY KEY(stock_id, date, source)
 );
 
@@ -739,6 +742,7 @@ CREATE TABLE IF NOT EXISTS canonical_broker_rank_daily (
   lineage_json   TEXT NOT NULL,
   as_of_date     TEXT NOT NULL,
   created_at     TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  lineage_id TEXT,
   PRIMARY KEY(stock_id, date, source, rank_side, rank_no)
 );
 
@@ -793,7 +797,15 @@ CREATE TABLE IF NOT EXISTS canonical_regime_context_daily (
   lineage_json           TEXT NOT NULL,
   as_of_date             TEXT NOT NULL,
   created_at             TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  lineage_id TEXT,
   PRIMARY KEY(date, dataset, field, category, source)
+);
+
+-- MK-3 (0016): one copy of each FinLab materializer lineage; canonical rows hold lineage_id.
+CREATE TABLE IF NOT EXISTS canonical_lineage_runs (
+  lineage_id   TEXT PRIMARY KEY,
+  lineage_json TEXT NOT NULL,
+  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS canonical_market_summary_daily (
@@ -868,6 +880,9 @@ CREATE INDEX IF NOT EXISTS idx_sfs_date_class ON sector_flow_stocks(date, classi
 CREATE INDEX IF NOT EXISTS idx_momentum_snapshots_date
   ON screener_momentum_snapshots(date DESC);
 
+CREATE INDEX IF NOT EXISTS idx_momentum_snapshots_pool_date
+  ON screener_momentum_snapshots(pool_definition, date DESC);
+
 CREATE INDEX IF NOT EXISTS idx_screener_hist_date   ON screener_selection_history(date DESC);
 
 CREATE INDEX IF NOT EXISTS idx_screener_hist_symbol ON screener_selection_history(symbol, date DESC);
@@ -923,6 +938,9 @@ CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_active
 
 CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_symbol
   ON canonical_trading_restrictions(symbol, source_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_trading_restrictions_source_active
+  ON canonical_trading_restrictions(source, active, source_date);
 
 CREATE INDEX IF NOT EXISTS idx_market_regime_factor_packets_generated
   ON market_regime_factor_packets(generated_at DESC);

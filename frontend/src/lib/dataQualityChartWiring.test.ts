@@ -27,7 +27,7 @@ assert(page.includes('report={report}'), 'DataQualityPage should pass the data-q
 assert(page.includes('loading={quality.isLoading}'), 'DataQualityPage should pass loading state into the chart')
 assert(page.includes('error={quality.error}'), 'DataQualityPage should pass error state into the chart')
 // FinLab landing and source quality moved to Grafana ② (the V4.1 card marked weekend rows=0 as pass).
-assert(page.includes('https://narrowpeacock3250.grafana.net/d/sv-health'), 'DataQualityPage should link FinLab and source quality to Grafana ② 執行品質')
+assert(/^const GRAFANA_EXECUTION_QUALITY_URL = 'https:\/\/narrowpeacock3250\.grafana\.net\/d\/sv-health'$/m.test(page),'DataQualityPage should link FinLab and source quality to Grafana ② 執行品質')
 assert(page.includes('Grafana ② 執行品質') && page.includes('target="_blank" rel="noreferrer"'), 'DataQualityPage should label the Grafana ② link and open it in a new tab')
 assert(!page.includes('v41RuntimeStatus') && !page.includes('FinLab Dagster Data Quality'), 'DataQualityPage should no longer read or render the retired V4.1 FinLab Dagster card')
 assert(page.includes('formatTwTime('), 'DataQualityPage should show Generated in Taipei time')

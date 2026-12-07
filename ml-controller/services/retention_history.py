@@ -8,6 +8,7 @@ import json,hashlib
 from services.retention_history_keys import history_keys
 from services.retention_archive import download_archive,verify_archive
 from services.d1_domain_client import client_proxy_for_domain
+from services.predictions_run_contract import hydrate_rows
 OPS=client_proxy_for_domain('ops')
 LEARNING=client_proxy_for_domain('learning')
 
@@ -73,7 +74,8 @@ def archived_predictions(start_date, end_date, *, date_column='prediction_date',
                     key=row['id']
                     encoded=hashlib.sha256(json.dumps(clean,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).digest()
                     if not remember(key,encoded):continue
-                    yield clean
+                    # M2: cold rows keep the compact text; the contract is a ten-year artifact.
+                    yield hydrate_rows([clean])[0]
             if len(manifests)<100:return
 
 

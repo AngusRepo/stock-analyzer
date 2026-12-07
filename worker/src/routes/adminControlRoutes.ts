@@ -466,6 +466,34 @@ adminControlRoutes.post('/api/internal/evidence-artifacts/s12-research/read', as
   return c.json({ ok: true, body: await object.text() })
 })
 
+// D1 M2: shared per-run predictions contract (write is KV-gated, default off).
+// `gate` lets the controller skip compaction (and the contract upload) entirely while the gate is off.
+for (const operation of ['write', 'read', 'gate'] as const) {
+  adminControlRoutes.post(`/api/internal/evidence-artifacts/predictions-run-contract/${operation}`, async (c) => {
+    const authError = requireServiceToken(c)
+    if (authError) return authError
+    const owner = await import('../lib/predictionsRunContract')
+    const text = await c.req.text()
+    if (new TextEncoder().encode(text).length > owner.PREDICTIONS_RUN_CONTRACT_MAX_BYTES + 65536) {
+      return c.json({ error: 'predictions_run_contract_request_byte_limit' }, 413)
+    }
+    try {
+      const input = JSON.parse(text)
+      if (operation === 'write') return c.json({ ok: true, ...await owner.writePredictionsRunContract(c.env, input) })
+      if (operation === 'gate') {
+        if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) return c.json({ error: 'predictions_run_contract_request_invalid' }, 400)
+        return c.json({ ok: true, ...await owner.predictionsRunContractWriterEnabled(c.env) })
+      }
+      if (!input || Object.keys(input).join(',') !== 'artifact_id') return c.json({ error: 'predictions_run_contract_request_invalid' }, 400)
+      const { body } = await owner.readPredictionsRunContract(c.env, input.artifact_id)
+      return c.json({ ok: true, body })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'predictions_run_contract_failed'
+      return c.json({ error: message }, /_(invalid|limit)$/.test(message) ? 400 : 500)
+    }
+  })
+}
+
 adminControlRoutes.post('/api/internal/evidence-artifacts/legacy-screener/resolve', async (c) => {
   const authError = requireServiceToken(c)
   if (authError) return authError

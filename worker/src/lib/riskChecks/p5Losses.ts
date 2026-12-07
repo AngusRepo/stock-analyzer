@@ -61,8 +61,12 @@ export async function checkP5Losses(
   deps: LegacyLayerDeps,
   window?:{policy:P5LossGuardPolicy;sessions:string[]},
   circuit?:{ positionScales?: unknown },
+  sellsBefore: string | null = null,
 ): Promise<LegacyLayerResult> {
   const { defaults } = deps
+  // In session only sells before today's open count (riskChain accountRiskAsOf, UTC 'YYYY-MM-DD HH:MM:SS').
+  // created_at has second resolution, so '<' against now + '.999' still includes this second's sells.
+  const endAt = sellsBefore ?? new Date(paperExecutionNow()).toISOString().replace('T',' ').slice(0,19) + '.999'
 
   try {
     if(window) {
@@ -72,13 +76,13 @@ export async function checkP5Losses(
         ), recent AS (
           SELECT DISTINCT o.symbol,json_extract(CASE WHEN json_valid(o.note) THEN o.note ELSE '{}' END,'$.entry_date') AS entry_date
           FROM paper_orders o,bounds b WHERE o.account_id=b.account_id AND o.side='sell'
-            AND o.created_at>=b.start_at AND o.created_at<=b.end_at AND o.id>b.cutoff
+            AND o.created_at>=b.start_at AND o.created_at<b.end_at AND o.id>b.cutoff
         ) SELECT o.id,o.symbol,o.price,o.shares,o.commission,o.tax,o.note,o.created_at
         FROM paper_orders o,bounds b JOIN recent r ON r.symbol=o.symbol
           AND r.entry_date=json_extract(CASE WHEN json_valid(o.note) THEN o.note ELSE '{}' END,'$.entry_date')
-        WHERE o.account_id=b.account_id AND o.side='sell' AND o.created_at<=b.end_at AND o.id>b.cutoff
+        WHERE o.account_id=b.account_id AND o.side='sell' AND o.created_at<b.end_at AND o.id>b.cutoff
         ORDER BY o.id DESC LIMIT 1000`).bind(paperAccountId(),window.sessions.at(-1)+' 00:00:00',
-          new Date(paperExecutionNow()).toISOString().replace('T',' ').slice(0,19),paperAccountId()).all<any>()
+          endAt,paperAccountId()).all<any>()
       const {results:held}=await db.prepare('SELECT symbol,entry_date FROM paper_positions WHERE account_id=? AND shares>0')
         .bind(paperAccountId()).all<{symbol:string;entry_date:string}>()
       const evidence=evaluateBoundedLosses(rows ?? [],held ?? [],window.sessions,window.policy)
@@ -87,14 +91,15 @@ export async function checkP5Losses(
       return {...defaults,maxPositionPct:defaults.maxPositionPct*window.policy.scale,
         reason:`P5 ${evidence.channel} ${evidence.losses}/${evidence.total} closed trades; age=${evidence.ageSessions} sessions; scale=${window.policy.scale}`}
     }
+    // Legacy reads the latest five sells; in session it stops at today's open, otherwise it is unchanged.
     const { results: recentSells } = await db.prepare(
       `SELECT price, shares, commission, tax, note
          FROM paper_orders
-        WHERE account_id=? AND side='sell'
+        WHERE account_id=? AND side='sell'${sellsBefore ? ' AND created_at<?' : ''}
           AND id > COALESCE((SELECT MAX(cutoff_sell_id) FROM paper_p5_rearms_v1 WHERE account_id=?),0)
         ORDER BY id DESC
         LIMIT 5`,
-    ).bind(paperAccountId(), paperAccountId()).all<any>()
+    ).bind(...(sellsBefore ? [paperAccountId(), sellsBefore, paperAccountId()] : [paperAccountId(), paperAccountId()])).all<any>()
 
     if (!recentSells || recentSells.length < 3) return null
 

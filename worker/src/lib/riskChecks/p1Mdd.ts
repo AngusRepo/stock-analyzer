@@ -14,13 +14,17 @@ export async function checkP1Mdd(
   db: D1Database,
   cfg: TradingConfig,
   deps: LegacyLayerDeps,
+  snapshotsBefore: string | null = null,
 ): Promise<LegacyLayerResult> {
   const cc = cfg.circuit
   const { defaults, effectiveBuy } = deps
 
-  const { results: snapshots } = await db.prepare(
-    'SELECT total_value FROM paper_daily_snapshots WHERE account_id=? ORDER BY date DESC LIMIT 30'
-  ).bind(paperAccountId()).all<any>()
+  // In session the account layers see only what existed at today's open (riskChain accountRiskAsOf).
+  const { results: snapshots } = await (snapshotsBefore == null
+    ? db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? ORDER BY date DESC LIMIT 30')
+      .bind(paperAccountId())
+    : db.prepare('SELECT total_value FROM paper_daily_snapshots WHERE account_id=? AND date<? ORDER BY date DESC LIMIT 30')
+      .bind(paperAccountId(), snapshotsBefore)).all<any>()
 
   if (!snapshots || snapshots.length < 3) return null
 
@@ -38,6 +42,9 @@ export async function checkP1Mdd(
       maxPositionPct: 0,
       buyConfThreshold: haltConf,
       sellConfThreshold: haltConf,
+      // The drawdown halt stops new buys; for the exposure E it is the deepest point of the scale, not a release
+      // (the scale reaches mddMultFloor just before the halt, so E must not jump back up past it).
+      haltExposureScale: cc.mddMultFloor,
     }
     return out
   }

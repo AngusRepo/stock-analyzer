@@ -3,6 +3,7 @@
  *   (branch feat/monitoring-model-health-endpoints): /v1/paper/nav, /v1/models/roster, /v1/opb, /v1/chain/failure-classes, /v1/kv-drift;
  *   the v6 routes (modelOps.ts, d1OverloadReport): /v1/policy/seal, /v1/opb/ledger, /v1/models/serving, /v1/serving-guard, /v1/d1/overloaded.
  *   /v1/data-quality/sources (dataSources.ts, 11/29): the prod values of 11/27 (source_quality_metrics, concept_buzz, news, canonical tables).
+ *   /v1/cicd/status (cicd.ts, 12/04): shaped after the real repo's runs that evening.
  * - mock:billing-* — rows as the BigQuery billing queries return them (build.mjs costPanels).
  * - mock:cloudflare-* — rows as the Cloudflare API queries of v6 ③ return them (build.mjs resources5).
  * - plan:cloudflare-* — the v4 page's Cloudflare panels, no source wired (fixture only).
@@ -231,6 +232,35 @@ function v6Responses({ now, today, date, weekday, head }) {
       summary: { count: overloads.length, tasks: 2, last_at: overloads[0].updated_at },
       by_task: [{ task: 'daily-snapshot', count: 2, last_at: overloads[0].updated_at }, { task: 'strategy-learning-watchdog', count: 1, last_at: overloads[2].updated_at }],
       rows: overloads },
+    // /v1/cicd/status (cicd.ts): shaped after the 12/04 evening read of the real repo (OBS-CICD-1204).
+    '/v1/cicd/status': (() => {
+      const at = (min) => new Date(now - min * 60_000).toISOString()
+      const run = (workflow, run_id, sha, min, result, step = null, units = '', waited_min = null) => ({ workflow, run_id, url: `https://github.com/AngusRepo/stock-analyzer/actions/runs/${run_id}`,
+        sha, created_at: at(min), finished_at: result === 'waiting' || result === 'running' ? null : at(min - 20), result, step, units, waited_min })
+      const runs = [
+        run('Controller', 47316858711, 'a4685b2', 30, 'waiting', 'controller', '', 25), run('Cloudflare', 47316858914, 'a4685b2', 30, 'nothing'),
+        run('Cloudflare', 47311297897, 'cf22302', 65, 'deployed', null, 'Pages'), run('Controller', 47311297906, 'cf22302', 65, 'nothing'),
+        run('Controller', 47288048010, '6ee6c86', 225, 'deployed', null, 'Controller'), run('Cloudflare', 47288048023, '6ee6c86', 225, 'noop'),
+        run('Cloudflare', 47279075457, '3b444eb', 290, 'deployed', null, 'Worker、監控 Worker、Pages'), run('Controller', 47279075375, '3b444eb', 290, 'manual', 'Refuse identity-changing releases'),
+        run('Controller', 47228317491, '507e610', 690, 'cancelled_waiting', 'controller', '', 19), run('Cloudflare', 47228317480, '507e610', 690, 'deployed', null, 'Worker、監控 Worker'),
+        run('Cloudflare', 47070088126, '9c47ca3', 1560, 'cancelled_queued'), run('Controller', 47070087963, '9c47ca3', 1560, 'manual', 'Refuse identity-changing releases'),
+        run('Cloudflare', 46832775788, 'b83834f', 2950, 'gate_blocked', 'Require ci gate on every pushed commit since live'), run('Cloudflare', 46168870581, '2f1c0aa', 8000, 'rejected', 'cloudflare', '', 501),
+      ]
+      const gate = ['running', 'success', 'success', 'failure', 'success', 'success', 'success', 'success', 'success', 'success']
+        .map((result, i) => ({ sha: ['a4685b2', 'cf22302', '6ee6c86', '3b444eb', '507e610', '9c47ca3', 'c8c3073', '84ced3c', '0a19403', 'abdcd2c'][i], created_at: at(30 + i * 90), result,
+          url: 'https://github.com/AngusRepo/stock-analyzer/actions' }))
+      return { ...head(300), status: 'ok', repo: 'AngusRepo/stock-analyzer', errors: [], main: { sha: 'a4685b2', committed_at: at(32) },
+        units: [
+          { unit: 'Worker', live_sha: '3b444eb', behind_commits: 7, state: 'no_change', note: null, deployed_at: at(272) },
+          { unit: '監控 Worker', live_sha: '3b444eb', behind_commits: 7, state: 'no_change', note: null, deployed_at: at(272) },
+          { unit: 'Pages', live_sha: 'cf22302', behind_commits: 3, state: 'no_change', note: null, deployed_at: at(37) },
+          { unit: 'Controller', live_sha: '6ee6c86', behind_commits: 5, state: 'waiting', note: null, deployed_at: at(178) },
+          { unit: 'Gateway', live_sha: null, behind_commits: null, state: 'unreported', note: null, deployed_at: null },
+        ],
+        runs, waiting: runs.filter((r) => r.result === 'waiting'), runs_complete: true,
+        gate: { rows: gate, latest: gate[0].result, red: gate.filter((g) => g.result === 'failure').length },
+        summary: { units_behind: 0, waiting: 1, max_wait_min: 25, gate_latest: 'running', gate_red: 1, failures: 0, gate_blocked: 1, noop: 1, manual: 2 } }
+    })(),
     '/v1/data-quality/sources': (() => {
       const last = tradingDays.at(-2)
       return { ...head(900), finlab_target_date: last, screener_target_date: last, expected_revenue_month: '2026-11',

@@ -332,7 +332,7 @@ def _r33_profiles() -> dict:
     """R33 four-model release (exo131 trees, TabM, GNN). The sequence families left the roster on
     2026-11-07 after the G5 #3 cohort put all three at OOF rank IC ~0; they return only through a
     redesigned challenger that passes CPCV."""
-    from services.alpha_model_roster import R33_EXCLUDED_MODELS
+    from services.alpha_model_roster import R33_EXCLUDED_MODELS, R33_MODELS
     profiles = _feature131_profiles(True)
     for name in R33_EXCLUDED_MODELS:
         profiles.pop(name)
@@ -342,14 +342,54 @@ def _r33_profiles() -> dict:
         if name in profiles:
             profiles[name]["payload_config"]["nf_require_complete_horizon"] = True
             profiles[name]["required_effective_config"]["training_options"]["nf_require_complete_horizon"] = True
+    # The training roster owns the additions too (a test that pins an older roster drops them).
+    profiles.update({k: v for k, v in _r33_family_addition_profiles().items() if k in R33_MODELS})
     return profiles
+
+
+# Wei 2026-12-06: ALSTM (Qlib ALSTM/GRU on Alpha360 windows) joins the R33 families. Fold: early stop on
+# the inner/valid MSE (patience 20); full fit: fixed 2 epochs, no validation split. Seed 0 is the
+# research seed its fold OOF parity was measured with (scripts/alstm_parity.py).
+ALSTM_SETTINGS = {"n_epochs": 200, "early_stop": 20, "full_fit_epochs": 2, "lr": 0.001, "batch_size": 800,
+                  "hidden_size": 64, "num_layers": 2, "dropout": 0.0, "seq_len": 60, "seed": 0}
+
+
+def _r33_family_addition_profiles() -> dict:
+    return {"ALSTM": {
+        "runtime": {"executor": "modal_l4", "configuration_selection": "purged_inner_early_stop_then_fixed_epoch_full_fit"},
+        "payload_config": {"seed": ALSTM_SETTINGS["seed"], "device": "cuda", "n_epochs": ALSTM_SETTINGS["n_epochs"],
+                           "early_stop": ALSTM_SETTINGS["early_stop"], "full_fit_epochs": ALSTM_SETTINGS["full_fit_epochs"]},
+        "required_effective_config": {**ALSTM_SETTINGS, "device": "cuda",
+                                      "reproducibility": {**_CUDA_REPRODUCIBILITY, "seed": ALSTM_SETTINGS["seed"]},
+                                      "target_semantic_version": TARGET_SEMANTIC},
+    }}
 
 
 # Market-conditioner challengers (ml-service app/market_conditioner.py): the base family's R33
 # profile plus its arm. Feature counts are data/feature_registry/market_conditioner_contract_v1.json
 # arms[*].feature_count (a test pins the two equal).
 MARKET_CONDITIONER_RELEASE_MODE = "market_conditioner_ablation_v1"
-MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {"mkt0": 129, "mkt9": 138, "mkt16": 145}
+MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {"mkt0": 129, "mkt9": 138, "mkt16": 145, "mkt18": 147}
+# Data-variant challengers (ml-service app/variant_challengers.py): variant -> the data transform the fold and the
+# full-fit apply to the base family's loaded prep (and serving mirrors: an excluded row is unavailable).
+VARIANT_DATA_TRANSFORMS = {"noetf": "exclude_etf"}
+VARIANT_ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
+
+
+def _variant_metadata_blocker(model_name: str, metadata: dict[str, Any]) -> str | None:
+    """ml-service variant_challengers.artifact_variant_metadata: alias, base, variant, transform and its receipt."""
+    from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
+    family, variant = R33_VARIANT_CHALLENGER_BASE[model_name]
+    block = metadata.get("variant_challenger") if isinstance(metadata.get("variant_challenger"), dict) else {}
+    if (block.get("schema_version") != VARIANT_ARTIFACT_SCHEMA or block.get("alias") != model_name
+            or block.get("base_model") != family or block.get("variant") != variant
+            or block.get("data_transform") != VARIANT_DATA_TRANSFORMS[variant]
+            or str(metadata.get("model_name") or "") != model_name):
+        return "identity"
+    receipt = block.get("receipt") if isinstance(block.get("receipt"), dict) else {}
+    if receipt.get("transform") != VARIANT_DATA_TRANSFORMS[variant] or not isinstance(receipt.get("rows_out"), int):
+        return "receipt"
+    return None
 
 
 def market_challenger_metadata_blocker(model_name: str, metadata: dict[str, Any]) -> str | None:
@@ -357,11 +397,13 @@ def market_challenger_metadata_blocker(model_name: str, metadata: dict[str, Any]
     market_conditioner_release.artifact_conditioner_metadata), for the registry and the serving
     resolver: alias, base, arm, and the arm's feature names equal to the artifact's, bound by the
     training receipt's sha256 and the arm's declared count. None when it holds."""
-    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_VARIANT_CHALLENGER_BASE
     if model_name not in R33_CHALLENGER_BASE:
         return "not_a_challenger"
     family, arm = R33_CHALLENGER_BASE[model_name]
     metadata = metadata if isinstance(metadata, dict) else {}
+    if model_name in R33_VARIANT_CHALLENGER_BASE:
+        return _variant_metadata_blocker(model_name, metadata)
     block = metadata.get("market_conditioner") if isinstance(metadata.get("market_conditioner"), dict) else {}
     names = block.get("feature_names")
     if (block.get("schema_version") != "market-conditioner-artifact-v1" or block.get("alias") != model_name
@@ -378,6 +420,32 @@ def market_challenger_metadata_blocker(model_name: str, metadata: dict[str, Any]
     return None
 
 
+ALSTM_ARTIFACT_SCHEMA = "torch_alstm_alpha360_v1"
+ALSTM_INPUT_CONTRACT = "alstm-alpha360-input-v1"
+ALSTM_WINDOW_INPUTS = 360  # 6 Alpha360 fields x 60 sessions
+
+
+def alstm_metadata_blocker(metadata: dict[str, Any]) -> str | None:
+    """Structural check of an ALSTM artifact's metadata (ml-service alstm_training): artifact schema,
+    Alpha360 input contract, the stored RobustZScoreNorm statistics and the price-capture binding the
+    windows were read from. None when it holds."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("artifact_schema") != ALSTM_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != "ALSTM":
+        return "artifact_schema"
+    contract = metadata.get("input_contract") if isinstance(metadata.get("input_contract"), dict) else {}
+    if contract.get("schema_version") != ALSTM_INPUT_CONTRACT or int(contract.get("seq_len") or 0) != 60:
+        return "input_contract"
+    norm = metadata.get("input_normalization") if isinstance(metadata.get("input_normalization"), dict) else {}
+    if (len(norm.get("median") or []) != ALSTM_WINDOW_INPUTS or len(norm.get("scale") or []) != ALSTM_WINDOW_INPUTS
+            or norm.get("clip") != 3.0):
+        return "input_normalization"
+    capture = metadata.get("price_capture") if isinstance(metadata.get("price_capture"), dict) else {}
+    checksums = capture.get("checksums") if isinstance(capture.get("checksums"), dict) else {}
+    if not capture.get("capture_id") or len(checksums) != 8 or any(len(str(v or "")) != 64 for v in checksums.values()):
+        return "price_capture_binding"
+    return None
+
+
 def challenger_profiles(*, execution_profile: str | None = None,
                         schema_version: str = MODEL_PROFILE_SCHEMA_VERSION) -> dict[str, dict[str, Any]]:
     """{alias: profile} for the servable challengers of a profile schema; only R33 has them.
@@ -386,7 +454,7 @@ def challenger_profiles(*, execution_profile: str | None = None,
     challenger slot); the full-fit uses the same payload, so the served model is the validated one."""
     if schema_version != R33_PROFILE:
         return {}
-    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_CHALLENGER_MODELS, R33_VARIANT_CHALLENGER_BASE
     base = model_profiles(execution_profile=execution_profile, schema_version=schema_version)
     out: dict[str, dict[str, Any]] = {}
     for alias in R33_CHALLENGER_MODELS:
@@ -394,6 +462,14 @@ def challenger_profiles(*, execution_profile: str | None = None,
         if family not in base:
             continue
         profile = copy.deepcopy(base[family])
+        if alias in R33_VARIANT_CHALLENGER_BASE:
+            # The base family's own payload (feature release, count) plus the data transform.
+            transform = VARIANT_DATA_TRANSFORMS[arm]
+            profile["runtime"].update(challenger_base=family, data_variant=arm)
+            profile["payload_config"].update(challenger_model=family, oof_model_alias=alias, data_transform=transform)
+            profile["required_effective_config"].update(data_transform=transform)
+            out[alias] = profile
+            continue
         profile["runtime"].update(challenger_base=family, market_conditioner_arm=arm)
         profile["payload_config"].update(
             feature_release_mode=MARKET_CONDITIONER_RELEASE_MODE, market_conditioner_arm=arm,
@@ -485,6 +561,13 @@ def require_nested_subset(actual: Any, required: Any, *, path: str = "effective_
 
 def validate_profiles(profiles: dict[str, Any], *, execution_profile: str | None = None,
                       schema_version: str = MODEL_PROFILE_SCHEMA_VERSION) -> dict[str, Any]:
-    if profiles != model_profiles(execution_profile=execution_profile, schema_version=schema_version):
-        raise ValueError("release_model_profiles_mismatch")
-    return profiles
+    expected = model_profiles(execution_profile=execution_profile, schema_version=schema_version)
+    if profiles == expected:
+        return profiles
+    # An R33 contract built before ALSTM joined (the 2026-12 seven-family cohort) stays valid: the same
+    # profiles without the family additions, never any other difference.
+    if schema_version == R33_PROFILE:
+        from services.alpha_model_roster import R33_FAMILY_ADDITIONS
+        if profiles == {k: v for k, v in expected.items() if k not in R33_FAMILY_ADDITIONS}:
+            return profiles
+    raise ValueError("release_model_profiles_mismatch")

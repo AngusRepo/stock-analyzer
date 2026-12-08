@@ -137,3 +137,59 @@ def test_refresh_stockvision_diff_counts_queries_only_manifest_lane_keys(monkeyp
     assert by_lane["trading_restrictions"]["missing_in_stockvision"] is None
     assert manifest["summary"]["missing_in_stockvision"] == 6
     assert manifest["summary"]["gap_fill_rows"] == 1
+
+
+def test_materialize_specs_queries_only_selected_lane_keys(monkeypatch, tmp_path):
+    import types
+    import pandas as pd
+
+    tool = _load_tool()
+    rights_spec = importlib.util.spec_from_file_location(
+        "finlab_rights_adjustment_a5_test", REPO_ROOT / "tools" / "finlab_rights_adjustment.py"
+    )
+    rights_mod = importlib.util.module_from_spec(rights_spec)
+    assert rights_spec and rights_spec.loader
+    rights_spec.loader.exec_module(rights_mod)
+
+    source = pd.DataFrame(
+        {str(2000 + i): [100.0, 101.0] for i in range(100)},
+        index=pd.to_datetime(["2026-11-26", "2026-11-27"]),
+    )
+    announcement = rights_mod.no_rights_announcement()
+    monkeypatch.setitem(
+        sys.modules,
+        "finlab",
+        types.SimpleNamespace(
+            data=types.SimpleNamespace(get=lambda key: announcement if key == "dividend_announcement" else source),
+            login=lambda *_a: None,
+        ),
+    )
+    monkeypatch.setattr(tool, "login_finlab_sdk", lambda *_a: None)
+    monkeypatch.setattr(tool, "d1_unavailable", lambda _step: False)
+
+    calls: list[tuple[str, list]] = []
+
+    def fake_query(sql: str, params=None):
+        calls.append((sql, list(params or [])))
+        if "canonical_market_daily" in sql:
+            return [{"n": 1234}]
+        raise AssertionError(f"unexpected query for daily_price lane: {sql}")
+
+    monkeypatch.setattr(tool, "market_d1_query", fake_query)
+
+    _, diffs, _, _ = tool.materialize_specs(
+        years=3,
+        run_dir=tmp_path / "daily-lane",
+        lanes=["daily_price"],
+        source_start_date="2026-11-27",
+        source_end_date="2026-11-27",
+        generated_at="2026-11-27T14:00:00Z",
+        count_stockvision=True,
+    )
+    assert len(calls) == 1
+    assert "canonical_market_daily" in calls[0][0]
+    assert "stock_prices" not in calls[0][0]
+    assert calls[0][1] == ["2026-11-27"]
+    assert diffs[0]["dataset_lane"] == "daily_price"
+    assert diffs[0]["summary"]["stockvision_rows"] == 1234
+    assert diffs[0]["summary"]["stockvision_observed"] is True

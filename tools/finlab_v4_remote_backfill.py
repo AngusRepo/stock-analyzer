@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -2090,20 +2089,6 @@ def d1_counts(start: str, keys: Iterable[str] | None = None) -> dict[str, int] |
     return counts
 
 
-_DEFAULT_D1_COUNTS = d1_counts
-
-
-def _call_d1_counts(start: str, keys: set[str]) -> dict[str, int] | None:
-    if d1_counts is _DEFAULT_D1_COUNTS:
-        return d1_counts(start, keys=keys)
-    params = list(inspect.signature(d1_counts).parameters.values())
-    if any(p.name == "keys" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
-        return d1_counts(start, keys=keys)
-    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
-        return d1_counts(start, keys)
-    return d1_counts(start)
-
-
 # lane -> (combine, StockVision count keys). daily_price and chip_diversity compare against the canonical
 # tables this run writes; stock_prices / chip_data are written later by the Worker (11/27: chip_data
 # 23:13 UTC, after the run's 23:07 canonical apply).
@@ -2159,7 +2144,7 @@ def refresh_stockvision_diff_counts(manifest: dict[str, Any], *, start: str) -> 
     """Recount the StockVision side after this run's canonical D1 apply. Counted before it, every row the
     run was about to write read as missing (11/27 run: diff 22:55 UTC, canonical rows 23:07-23:08)."""
     diff_reports = manifest.get("diff_reports") or []
-    counts = _call_d1_counts(start, stockvision_count_keys_for_lanes(str(diff["dataset_lane"]) for diff in diff_reports))
+    counts = d1_counts(start, keys=stockvision_count_keys_for_lanes(str(diff["dataset_lane"]) for diff in diff_reports))
     if counts is None:
         return
     for diff in diff_reports:
@@ -2678,7 +2663,7 @@ def materialize_specs(
             if scope_proof is not None:
                 financial_frames[key].attrs["financial_availability_proof"]["request_scope"] = scope_proof
     # A D1-writing run counts after its canonical apply instead (refresh_stockvision_diff_counts).
-    counts = _call_d1_counts(start, stockvision_count_keys_for_lanes(spec.lane for spec in specs)) if count_stockvision else None
+    counts = d1_counts(start, keys=stockvision_count_keys_for_lanes(spec.lane for spec in specs)) if count_stockvision else None
     if financial_keys:
         owner_root = run_dir / "raw" / "financial_availability"
         bindings = {}

@@ -22,7 +22,7 @@ def test_real_daily_collector_keeps_full_calendar_before_single_date_slice(monke
     announcement=load_rights_tool().no_rights_announcement()
     monkeypatch.setitem(sys.modules,'finlab',types.SimpleNamespace(data=types.SimpleNamespace(get=lambda key:announcement if key=='dividend_announcement' else source),login=lambda *args:None))
     monkeypatch.setattr(tool,'login_finlab_sdk',lambda *args:None)
-    monkeypatch.setattr(tool,'d1_counts',lambda start:{})
+    monkeypatch.setattr(tool,'d1_counts',lambda start,keys=None:{})
     monkeypatch.setattr(tool,'CORE_SPECS',[tool.CORE_SPECS[0]])
     tool.materialize_specs(years=3,run_dir=tmp_path,lanes=['daily_price'],source_start_date='2026-08-21',source_end_date='2026-08-21',generated_at='2026-08-21T14:00:00Z')
     raw=pl.read_parquet(tmp_path/'raw/daily_price/close.parquet')

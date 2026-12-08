@@ -59,7 +59,7 @@ class Harness:
 
         monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=fake_get), login=lambda: None))
         monkeypatch.setattr(rb, "login_finlab_sdk", lambda login: None)
-        monkeypatch.setattr(rb, "d1_counts", lambda start: pytest.fail("the release never counts StockVision tables"))
+        monkeypatch.setattr(rb, "d1_counts", lambda start, keys=None: pytest.fail("the release never counts StockVision tables"))
         monkeypatch.setattr(rb, "utc_now", lambda: generated_at)
         monkeypatch.setattr(rb, "market_d1_query", fake_d1)
         if stub_apply:

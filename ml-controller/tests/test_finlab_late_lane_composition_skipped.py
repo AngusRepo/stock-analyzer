@@ -358,7 +358,7 @@ def real_chip_specs(monkeypatch, tmp_path, *, ready, fetchable):
 
     monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=get), login=lambda *a, **k: None))
     monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
-    monkeypatch.setattr(tool, "d1_counts", lambda start: {})
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
     monkeypatch.setattr(tool.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(tool, "read_ready_source_key_artifacts",
                         lambda *, target_date, lane, fields: {f: rows[f] for f in fields if f in rows})
@@ -418,7 +418,7 @@ def test_evening_write_d1_run_counts_stockvision_once_after_the_canonical_apply(
         order.append("apply")
         return apply(*args, **kwargs)
 
-    def counts(start):
+    def counts(start, keys=None):
         order.append("count")
         windows.append(start)
         return {"canonical_chip_daily": 2408}

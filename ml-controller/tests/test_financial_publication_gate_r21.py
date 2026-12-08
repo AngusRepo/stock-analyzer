@@ -69,7 +69,7 @@ def test_materialize_rejects_before_output_or_d1(monkeypatch, tmp_path, reuse):
         'etl:financial_statements_deadline': deadline, 'fundamental_features:每股稅後淨利': Raw(frame)}
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=SimpleNamespace(get=lambda key: frames[key]), login=lambda: None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda fn: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda *a: pytest.fail('no D1 read before financial preflight'))
+    monkeypatch.setattr(tool, 'd1_counts', lambda *a, **k: pytest.fail('no D1 read before financial preflight'))
     output = tmp_path / 'output'
     with pytest.raises(ValueError, match='financial_publication_'):
         tool.materialize_specs(years=3, run_dir=output, lanes=['fundamental_factor_diversity'],
@@ -95,7 +95,7 @@ def live_capture(monkeypatch, tmp_path, *, unresolved=False):
               'etl:financial_statements_deadline': deadline, 'fundamental_features:每股稅後淨利': frame}
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=SimpleNamespace(get=lambda key: frames[key]), login=lambda: None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda fn: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda *a: {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda *a, **k: {})
     out = tmp_path / 'out'
     run = lambda **extra: tool.materialize_specs(years=3, run_dir=out, lanes=['fundamental_factor_diversity'],
         key_scope={'fundamental_factor_diversity': {'eps'}}, source_start_date='2020-05-04',

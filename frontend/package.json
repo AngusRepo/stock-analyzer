@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test": "node --import tsx --import ../ci/css_stub_loader.mjs --test --test-concurrency=4 \"src/**/*.test.ts\" \"src/**/*.test.tsx\"",
     "deploy": "node ../tools/deploy_pages_with_provenance.mjs",
     "preview": "vite preview"
   },

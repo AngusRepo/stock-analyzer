@@ -30,7 +30,7 @@ import { humanSource } from '@/lib/humanLabels'
 import { explainExecutionEvent, parseExecutionEvent } from '@/lib/executionEvent'
 import { stocksApi } from '@/lib/api'
 import { describeAllocatorDecision } from '@/lib/pendingBuyAllocatorUi'
-import { buildScoreBreakdownViewModel } from '@/lib/scoreV2ViewModel'
+import { buildScoreBreakdownViewModel, SCORE_V2_WEIGHTS } from '@/lib/scoreV2ViewModel'
 import {
   agreementText,
   confidenceFromRec,
@@ -1622,7 +1622,7 @@ function FundamentalSnapshotBlock({ rec }: { rec: any }) {
       <div className="mb-2 flex items-center justify-between gap-3">
         <p className="font-semibold text-amber-100">基本面摘要</p>
         <span className="sv-num rounded-full border border-amber-200/20 bg-amber-300/10 px-2 py-0.5 text-xs text-amber-100">
-          Score V2 基本面 {fmtNumber(score, 1)}/20
+          Score V2 基本面 {fmtNumber(score, 1)}/{SCORE_V2_WEIGHTS.fundamentalQuality}
         </span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">

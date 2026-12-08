@@ -956,7 +956,8 @@ def build_feature_matrix(
     displacement = _safe_div(close_expr - open_expr, open_expr).clip(-0.5, 0.5)
     broker_amount = _feature_col("broker_estimated_amount")
     broker_net_shares = _feature_col("broker_net_shares")
-    broker_net_amount = pl.when(broker_amount.abs() > 0).then(broker_amount).otherwise(broker_net_shares * close_expr)
+    # broker_net_shares is in lots (張): convert to TWD like training (training_long_sources.py:165).
+    broker_net_amount = pl.when(broker_amount.abs() > 0).then(broker_amount).otherwise(broker_net_shares * close_expr * 1000.0)
     eps = _point_in_time_feature("eps")
     roe = _point_in_time_feature("roe")
     pe = _point_in_time_feature("pe")

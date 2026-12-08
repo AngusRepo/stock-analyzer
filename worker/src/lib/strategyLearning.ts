@@ -2775,6 +2775,37 @@ export async function materializeStrategyDecisionLogChunk(
   }
 }
 
+export const STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT = 50
+
+export type CanonicalStrategyDecisionGridParity = {
+  expectedRows: number
+  matrixRows: number
+  decisionRows: number
+  matrixEvaluableRows: number
+  decisionEvaluableRows: number
+  mismatchRows: number
+}
+
+async function countCanonicalHardGateDecisionRows(
+  db: D1Database,
+  options: {
+    date: string
+    canonicalProducerRunId: string
+  },
+): Promise<number> {
+  const row = await db.prepare(`
+    SELECT COUNT(*) count
+      FROM strategy_decision_log d
+     WHERE d.date=?
+       AND EXISTS (
+         SELECT 1 FROM selection_reference_snapshots_v1 r
+          WHERE r.signal_date=d.date AND r.symbol=d.symbol
+            AND r.producer_run_id=? AND r.hard_gate_passed=1
+       )
+  `).bind(options.date, options.canonicalProducerRunId).first<{ count: number | string }>()
+  return Number(row?.count ?? 0)
+}
+
 export async function repairHistoricalStrategyDecisionGrid(
   db: D1Database,
   options: {
@@ -2789,6 +2820,7 @@ export async function repairHistoricalStrategyDecisionGrid(
   decisionRowsBefore: number
   decisionRowsAfter: number
   persistedRows: number
+  parity: CanonicalStrategyDecisionGridParity
 }> {
   const source = await db.prepare(`
     SELECT reference_candidate_count, strategy_count, expected_cell_count
@@ -2810,28 +2842,29 @@ export async function repairHistoricalStrategyDecisionGrid(
   ) {
     throw new Error(`historical_strategy_decision_source_grid_invalid:${options.date}`)
   }
-  const countDecisionRows = async (): Promise<number> => {
-    const row = await db.prepare(`
-      SELECT COUNT(*) count
-        FROM strategy_decision_log d
-       WHERE d.date=?
-         AND EXISTS (
-           SELECT 1 FROM selection_reference_snapshots_v1 r
-            WHERE r.signal_date=d.date AND r.symbol=d.symbol
-              AND r.producer_run_id=? AND r.hard_gate_passed=1
-         )
-    `).bind(options.date, options.canonicalProducerRunId).first<{ count: number | string }>()
-    return Number(row?.count ?? 0)
-  }
-  const decisionRowsBefore = await countDecisionRows()
+  const decisionRowsBefore = await countCanonicalHardGateDecisionRows(db, options)
   if (decisionRowsBefore > expectedRows) {
     throw new Error(
       `historical_strategy_decision_grid_overflow:${options.date}:${decisionRowsBefore}/${expectedRows}`,
     )
   }
+  const symbolRow = await db.prepare(`
+    SELECT json_group_array(symbol) AS symbols_json
+      FROM selection_reference_snapshots_v1
+     WHERE signal_date=? AND producer_run_id=? AND hard_gate_passed=1
+  `).bind(options.date, options.canonicalProducerRunId).first<{ symbols_json: string | null }>()
+  const rawSymbols = symbolRow?.symbols_json ? JSON.parse(symbolRow.symbols_json) : []
+  const symbols: string[] = Array.isArray(rawSymbols)
+    ? rawSymbols.map((symbol) => String(symbol)).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    : []
   // An identical retry must not rewrite the full grid and every index. Compare
   // all persisted payload/lineage fields; created_at changes only with the row.
-  const projection = await db.prepare(`
+  let persistedRows = 0
+  for (let offset = 0; offset < symbols.length; offset += STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT) {
+    const segment = symbols.slice(offset, offset + STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT)
+    const firstSymbol = segment[0]
+    const lastSymbol = segment[segment.length - 1]
+    const projection = await db.prepare(`
       INSERT INTO strategy_decision_log (
         decision_id, date, symbol, name, strategy_id, strategy_version,
         strategy_status, alpha_bucket, evaluable, evaluability_status,
@@ -2875,6 +2908,7 @@ export async function repairHistoricalStrategyDecisionGrid(
           ON r.signal_date=m.signal_date AND r.symbol=m.symbol
          AND r.producer_run_id=m.producer_run_id AND r.hard_gate_passed=1
        WHERE m.signal_date=? AND m.producer_run_id=?
+         AND m.symbol BETWEEN ? AND ?
       ON CONFLICT(date, symbol, strategy_id, strategy_version) DO UPDATE SET
         decision_id=excluded.decision_id,
         name=excluded.name,
@@ -2909,48 +2943,16 @@ export async function repairHistoricalStrategyDecisionGrid(
         AND strategy_decision_log.context_id IS excluded.context_id
         AND strategy_decision_log.evidence_artifact_id IS excluded.evidence_artifact_id
       )
-    `).bind(options.date, options.canonicalProducerRunId).run()
-  const persistedRows = Number(projection?.meta?.changes ?? 0)
-  const decisionRowsAfter = await countDecisionRows()
+    `).bind(options.date, options.canonicalProducerRunId, firstSymbol, lastSymbol).run()
+    persistedRows += Number(projection?.meta?.changes ?? 0)
+  }
+  const decisionRowsAfter = await countCanonicalHardGateDecisionRows(db, options)
   if (decisionRowsAfter !== expectedRows) {
     throw new Error(
       `historical_strategy_decision_grid_incomplete:${options.date}:${decisionRowsAfter}/${expectedRows}`,
     )
   }
-  const parity = await db.prepare(`
-    SELECT COUNT(*) mismatch_rows
-      FROM strategy_label_matrix_v4 m
-      LEFT JOIN strategy_decision_log d
-        ON d.date=m.signal_date AND d.symbol=m.symbol
-       AND d.strategy_id=m.strategy_id AND d.strategy_version=m.strategy_version
-     WHERE m.signal_date=? AND m.producer_run_id=?
-       AND (
-         d.decision_id IS NULL
-         OR d.strategy_status<>m.strategy_status
-         OR d.alpha_bucket<>m.alpha_bucket
-         OR d.evaluable<>m.evaluable
-         OR COALESCE(d.evaluability_status, '')<>COALESCE(m.evaluability_status, '')
-         OR COALESCE(d.unavailable_reason, '')<>COALESCE(m.unavailable_reason, '')
-         OR d.matched<>CASE WHEN m.evaluable=1 AND m.strategy_hit=1 THEN 1 ELSE 0 END
-         OR CASE
-           WHEN m.evaluable=1 AND m.strategy_hit=1
-             THEN d.match_score IS NULL
-               OR ABS(d.match_score - MIN(1.0, MAX(0.0, COALESCE(m.match_strength, 0)))) > 0.000000001
-           ELSE d.match_score IS NOT NULL
-         END
-         OR d.reason_code<>CASE
-           WHEN m.evaluable<>1 THEN 'strategy_spec_unavailable:' || COALESCE(m.unavailable_reason, m.evaluability_status)
-           WHEN m.strategy_hit=1 THEN 'strategy_spec_matched'
-           ELSE 'strategy_spec_no_match'
-         END
-         OR d.evaluation_contract_version<>'strategy-evaluation-v2'
-       )
-  `).bind(options.date, options.canonicalProducerRunId).first<{ mismatch_rows: number | string }>()
-  if (Number(parity?.mismatch_rows ?? 0) !== 0) {
-    throw new Error(
-      `historical_strategy_decision_grid_parity_failed:${options.date}:${parity?.mismatch_rows ?? 0}`,
-    )
-  }
+  const parity = await assertCanonicalStrategyDecisionGridParity(db, options)
   return {
     date: options.date,
     candidateRows,
@@ -2959,20 +2961,51 @@ export async function repairHistoricalStrategyDecisionGrid(
     decisionRowsBefore,
     decisionRowsAfter,
     persistedRows,
+    parity,
+  }
+}
+
+export async function verifyOrRepairCanonicalStrategyDecisionGrid(
+  db: D1Database,
+  options: {
+    date: string
+    canonicalProducerRunId: string
+  },
+): Promise<{
+  repaired: boolean
+  parity: CanonicalStrategyDecisionGridParity
+  repair?: Awaited<ReturnType<typeof repairHistoricalStrategyDecisionGrid>>
+}> {
+  try {
+    const parity = await assertCanonicalStrategyDecisionGridParity(db, options)
+    const decisionRows = await countCanonicalHardGateDecisionRows(db, options)
+    if (decisionRows > parity.expectedRows) {
+      throw new Error(
+        `historical_strategy_decision_grid_overflow:${options.date}:${decisionRows}/${parity.expectedRows}`,
+      )
+    }
+    return {
+      repaired: false,
+      parity,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!message.startsWith('strategy_decision_canonical_parity_failed:')) {
+      throw error
+    }
+    const repair = await repairHistoricalStrategyDecisionGrid(db, options)
+    return {
+      repaired: true,
+      parity: repair.parity,
+      repair,
+    }
   }
 }
 
 export async function assertCanonicalStrategyDecisionGridParity(
   db: D1Database,
   options: { date: string; canonicalProducerRunId: string },
-): Promise<{
-  expectedRows: number
-  matrixRows: number
-  decisionRows: number
-  matrixEvaluableRows: number
-  decisionEvaluableRows: number
-  mismatchRows: number
-}> {
+): Promise<CanonicalStrategyDecisionGridParity> {
   const source = await db.prepare(`
     SELECT expected_cell_count
       FROM strategy_label_matrix_runs_v4

@@ -8,14 +8,11 @@ import { formatAlphaDetailItem, translateAlphaFlag } from './alphaDetailLabels.t
 const root = process.cwd()
 const read = (...parts: string[]) => fs.readFileSync(path.join(root, ...parts), 'utf8')
 
-test('HC-F3a gates GlobalStatusBar strictly behind isAuthenticated with zero signed-out leak', () => {
+test('HC-F3a removes GlobalStatusBar sitewide (Wei 12/09 approval) and uses flat 48px terminal nav pills', () => {
   const appShell = read('src', 'components', 'AppShell.tsx')
-  const statusBar = read('src', 'components', 'GlobalStatusBar.tsx')
-  assert.ok(appShell.includes('{isAuthenticated && <GlobalStatusBar'), 'GlobalStatusBar must only mount when authenticated')
-  assert.ok(statusBar.includes('enabled: isAuthenticated'), 'GlobalStatusBar /system/status query must wait for authentication')
-  assert.ok(statusBar.includes('if (!isAuthenticated) return null'), 'GlobalStatusBar must return null when signed out')
-  assert.ok(statusBar.includes('href="/obs"') && statusBar.includes("from 'wouter'"), 'GlobalStatusBar OBS link must use wouter Link')
-  assert.ok(statusBar.includes('marketRiskLevelStyle('), 'GlobalStatusBar risk gate must use shared server level styles')
+  assert.ok(!appShell.includes('GlobalStatusBar'), 'AppShell must not import or mount GlobalStatusBar')
+  assert.equal(fs.existsSync(path.join(root, 'src', 'components', 'GlobalStatusBar.tsx')), false, 'GlobalStatusBar.tsx must be deleted')
+  assert.ok(appShell.includes('bg-[#0d1017]') && appShell.includes('bg-[#161922]'), 'AppShell header must use flat dark terminal styling and pill highlight')
 })
 
 test('HC-F3a removes 舊排名 button from homepage sort options while keeping the 3 approved modes', () => {
@@ -55,8 +52,12 @@ test('HC-F3a upgrades homepage SVG visuals, removes hardcoded /25 denominators, 
   const recCard = read('src', 'components', 'RecommendationCardClean.tsx')
 
   assert.ok(home.includes('function FearGreedGaugeSvg('), 'FearGreedCard must include custom SVG semicircle gauge')
+  const gaugeBlock = home.slice(home.indexOf('function FearGreedGaugeSvg('), home.indexOf('function FearGreedCard('))
+  assert.ok(!gaugeBlock.includes('<text'), 'FearGreedGaugeSvg must not render an inner score <text> overlapped by the needle')
   assert.ok(home.includes('function InstitutionalFlowBarsSvg('), 'InstitutionFlowStatTrack must include custom SVG bar chart')
+  assert.ok(home.includes('function shortFlowDayLabel('), 'InstitutionalFlowBarsSvg must format X-axis dates as 2-digit day labels to prevent crowding')
   assert.ok(home.includes('y1="19" x2="154" y2="19"') && home.includes('* 14))') && home.includes('y="44"'), 'InstitutionalFlowBarsSvg negative bars (19..33) must stay clear of X-axis labels at y=44')
+  assert.ok(home.includes('xl:grid-cols-3'), 'Row 3 Bento context grid must place News in 3rd column at 1440px (xl)')
   assert.ok(home.includes('較日盤'), 'Night futures tile must display day-night spread when both closes exist')
   assert.ok(home.includes("listState === 'loading'\n                ? '名單載入中…'"), 'RecommendationPanel must not flash 共 0 檔 while loading')
 

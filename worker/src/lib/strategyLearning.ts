@@ -35,7 +35,12 @@ import type { Bindings } from '../types'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { sha256Text } from './datasetSnapshots'
 import type { HistoricalScreenerArtifactEvidence } from './historicalScreenerArtifactEvidence'
-import { CANONICAL_SELECTION_LABEL_SCHEMA_VERSION, CANONICAL_SELECTION_ROUNDTRIP_COST_BPS, withReferenceOverloadRetry } from './canonicalSelectionLabels'
+import {
+  CANONICAL_SELECTION_HORIZON_DAYS,
+  CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
+  CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,
+  withReferenceOverloadRetry,
+} from './canonicalSelectionLabels'
 import { STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION, STRATEGY_REPLACEMENT_POLICY_V7 } from './strategyMarginalEdgeV4'
 import {
   classifyStrategyEvaluability,
@@ -423,6 +428,8 @@ export interface StrategyLearningSummary {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      /** Holding horizon (trading days) of the reward series; drives H-tranche MDD/curve and HAC lag (H - 1). */
+      horizon_days?: number
       /** Per-date series behind rolling_* (same window, same rows); read-only display input. */
       rolling_daily_series?: StrategyRollingDailyPoint[]
       latest_decision_date: string | null
@@ -450,7 +457,7 @@ export interface StrategyRollingDailyPoint {
   hits: number
 }
 
-/** Same rows and order the rolling_* metrics use; compounding date_return reproduces rolling MDD. */
+/** Same rows and order the rolling_* metrics use; H-tranche compounding date_return with learning.horizon_days reproduces rolling MDD. */
 export function buildStrategyRollingDailySeries(rows: Array<{
   date: string
   date_return: unknown
@@ -2018,29 +2025,78 @@ function rewardForRow(row: StrategyRewardSourceRow): number | null {
   return finiteNumber(row.residual_return_net)
 }
 
-function maxDrawdownFromDateReturns(values: number[]): number | null {
-  if (!values.length) return null
-  let equity = 1
+/**
+ * Compute exact H-tranche equal-weight overlapping portfolio max drawdown.
+ * Each tranche k = i % H starts at 1 (equal 1/H capital allocation) and compounds
+ * tranches[k] *= Math.max(0, 1 + r_i); daily portfolio NAV = mean(tranches).
+ * When horizonDays = 1, reduces identically to standard daily compounding.
+ */
+export function maxDrawdownFromDateReturns(values: number[], horizonDays: number): number | null {
+  const finite = values.filter((value) => Number.isFinite(value))
+  if (!finite.length) return null
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
+  const tranches = new Array<number>(trancheCount).fill(1)
   let peak = 1
   let mdd = 0
-  for (const value of values) {
-    equity *= Math.max(0, 1 + value)
-    peak = Math.max(peak, equity)
-    mdd = Math.min(mdd, peak > 0 ? equity / peak - 1 : -1)
+  for (let index = 0; index < finite.length; index += 1) {
+    const trancheIndex = index % trancheCount
+    tranches[trancheIndex] *= Math.max(0, 1 + finite[index])
+    let trancheSum = 0
+    for (let tranche = 0; tranche < trancheCount; tranche += 1) trancheSum += tranches[tranche]
+    const nav = trancheSum / trancheCount
+    peak = Math.max(peak, nav)
+    mdd = Math.min(mdd, peak > 0 ? nav / peak - 1 : -1)
   }
   return round6(mdd)
 }
 
-export function summarizeDateClusteredReturns(values: number[]): {
+/**
+ * Summarize chronological date-clustered returns with Newey-West Bartlett HAC90 LCB:
+ *   lcb90 = mean - 1.281551565545 * se_hac,  se_hac = sqrt(lrv / n)
+ *   maxLag = max(0, round(horizonDays) - 1)
+ *   gamma_l = (1 / (n - 1)) * sum_{t=l}^{n-1} (x_t - mean)(x_{t-l} - mean)
+ *   rawLrv  = gamma_0 + 2 * sum_{l=1}^{min(maxLag, n-1)} (1 - l / (maxLag + 1)) * gamma_l
+ *   lrv     = max(0, gamma_0, rawLrv)
+ *
+ * Uses finite-sample (n - 1) normalization so horizonDays = 1 (maxLag = 0) reduces
+ * identically to standard i.i.d. sample variance s^2 / n. The conservative floor at
+ * max(0, gamma_0) guarantees finite, non-negative se_hac and prevents negative sample
+ * autocovariance in small samples from inflating confidence beyond i.i.d.
+ */
+export function summarizeDateClusteredReturns(
+  values: number[],
+  horizonDays: number,
+): {
   mean: number | null
   lcb90: number | null
 } {
   const finite = values.filter((value) => Number.isFinite(value))
-  if (!finite.length) return { mean: null, lcb90: null }
-  const mean = finite.reduce((sum, value) => sum + value, 0) / finite.length
-  if (finite.length < 2) return { mean: round6(mean), lcb90: null }
-  const variance = finite.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (finite.length - 1)
-  const standardError = Math.sqrt(Math.max(variance, 0) / finite.length)
+  const count = finite.length
+  if (!count) return { mean: null, lcb90: null }
+  const mean = finite.reduce((sum, value) => sum + value, 0) / count
+  if (count < 2) return { mean: round6(mean), lcb90: null }
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
+  const maxLag = Math.max(0, trancheCount - 1)
+  const effectiveLag = Math.min(maxLag, count - 1)
+  const denom = count - 1
+  const centered = finite.map((value) => value - mean)
+  let gamma0 = 0
+  for (let index = 0; index < count; index += 1) {
+    gamma0 += centered[index] * centered[index]
+  }
+  gamma0 /= denom
+  let rawLongRunVariance = gamma0
+  for (let lag = 1; lag <= effectiveLag; lag += 1) {
+    let covariance = 0
+    for (let index = lag; index < count; index += 1) {
+      covariance += centered[index] * centered[index - lag]
+    }
+    covariance /= denom
+    const bartlettWeight = 1 - lag / (maxLag + 1)
+    rawLongRunVariance += 2 * bartlettWeight * covariance
+  }
+  const longRunVariance = Math.max(0, gamma0, rawLongRunVariance)
+  const standardError = Math.sqrt(longRunVariance / count)
   return {
     mean: round6(mean),
     lcb90: round6(mean - 1.281551565545 * standardError),
@@ -2058,7 +2114,8 @@ export function buildStrategyRewardLedgerRows(
   options: { nowIso?: string; horizonDays?: number; marketSegment?: string; regime?: string; matchedTotal?: number } = {},
 ): StrategyRewardLedgerRow[] {
   const nowIso = options.nowIso ?? new Date().toISOString()
-  const horizonDays = options.horizonDays ?? 5
+  const horizonDays = options.horizonDays ?? CANONICAL_SELECTION_HORIZON_DAYS
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
   const buckets = new Map<string, {
     row: StrategyRewardSourceRow
     rewards: number[]
@@ -2101,7 +2158,8 @@ export function buildStrategyRewardLedgerRows(
     const evidence = {
       version: STRATEGY_LEARNING_VERSION,
       reward_source: 'canonical_selection_labels_v4.residual_return_net',
-      max_drawdown_semantic: 'date_clustered_equal_weight_compounded_residual_return_v1',
+      max_drawdown_semantic: 'date_clustered_equal_weight_h_tranche_compounded_residual_return_v2',
+      max_drawdown_tranche_count: trancheCount,
       max_drawdown_observation_dates: datePortfolioReturns.length,
       sample_symbols_preview: [...bucket.symbols].sort().slice(0, 20),
       date_start: dates[0] ?? null,
@@ -2120,7 +2178,7 @@ export function buildStrategyRewardLedgerRows(
       hit_rate: round6(hitRate),
       avg_return_pct: round6(avgReturn),
       reward_sum: round6(rewardSum),
-      max_drawdown_pct: maxDrawdownFromDateReturns(datePortfolioReturns),
+      max_drawdown_pct: maxDrawdownFromDateReturns(datePortfolioReturns, horizonDays),
       coverage: bucket.matchedTotal > 0 ? round6(rewards.length / bucket.matchedTotal) : null,
       market_segment: marketSegment,
       regime,
@@ -4038,7 +4096,8 @@ export async function buildStrategyLearningSummary(
     ? (await db.prepare(`
         SELECT strategy_id,
                strategy_version,
-               MIN(max_drawdown_pct) AS max_drawdown_pct
+               MIN(max_drawdown_pct) AS max_drawdown_pct,
+               MAX(horizon_days) AS horizon_days
           FROM strategy_reward_ledger
          WHERE selection_contract_version = 'selection-reference-snapshot-v3'
          GROUP BY strategy_id, strategy_version
@@ -4046,6 +4105,7 @@ export async function buildStrategyLearningSummary(
         strategy_id: string
         strategy_version: string
         max_drawdown_pct: number | null
+        horizon_days: number | null
       }>()).results ?? []
     : []
   const lifetimeMddBySpec = new Map(
@@ -4053,6 +4113,15 @@ export async function buildStrategyLearningSummary(
       row.strategy_id + '|' + row.strategy_version,
       row.max_drawdown_pct == null ? null : Number(row.max_drawdown_pct),
     ]),
+  )
+  const horizonDaysBySpec = new Map(
+    (lifetimeMddRows ?? []).map((row) => {
+      const parsed = finiteNumber(row.horizon_days)
+      return [
+        row.strategy_id + '|' + row.strategy_version,
+        parsed != null && parsed >= 1 ? Math.round(parsed) : null,
+      ] as const
+    }),
   )
 
   const { results: windowDateRows } = await db.prepare(`
@@ -4153,10 +4222,11 @@ export async function buildStrategyLearningSummary(
       const selectionRollingSamples = rewardRows.reduce((sum, row) => sum + Number(row.reward_samples ?? 0), 0)
       const selectionRollingHits = rewardRows.reduce((sum, row) => sum + Number(row.reward_hits ?? 0), 0)
       const selectionRollingRewardSum = rewardRows.reduce((sum, row) => sum + Number(row.reward_sum ?? 0), 0)
+      const horizonDays = horizonDaysBySpec.get(key) ?? CANONICAL_SELECTION_HORIZON_DAYS
       const selectionDateReturns = rewardRows
         .map((row) => finiteNumber(row.date_portfolio_return))
         .filter((value): value is number => value != null)
-      const selectionDateReturnStats = summarizeDateClusteredReturns(selectionDateReturns)
+      const selectionDateReturnStats = summarizeDateClusteredReturns(selectionDateReturns, horizonDays)
       const rollingSamples = selectionRollingSamples
       const rollingHits = selectionRollingHits
       const rollingRewardSum = selectionRollingRewardSum
@@ -4191,10 +4261,11 @@ export async function buildStrategyLearningSummary(
           rolling_samples: rollingSamples,
           rolling_hit_rate: rollingSamples > 0 ? round6(rollingHits / rollingSamples) : null,
           rolling_avg_return_pct: rollingSamples > 0 ? round6(rollingRewardSum / rollingSamples) : null,
-          rolling_max_drawdown_pct: maxDrawdownFromDateReturns(selectionDateReturns),
+          rolling_max_drawdown_pct: maxDrawdownFromDateReturns(selectionDateReturns, horizonDays),
           rolling_reward_dates: rewardRows.length,
           rolling_date_return_mean: selectionDateReturnStats.mean,
           rolling_date_return_lcb90: selectionDateReturnStats.lcb90,
+          horizon_days: horizonDays,
           rolling_daily_series: buildStrategyRollingDailySeries(rewardRows.map((row) => ({
             date: row.date, date_return: row.date_portfolio_return, samples: row.reward_samples, hits: row.reward_hits,
           }))),

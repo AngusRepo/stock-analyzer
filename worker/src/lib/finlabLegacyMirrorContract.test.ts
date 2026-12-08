@@ -86,13 +86,20 @@ assert(
   'market-close refresh must use official close-data refresh directly and must not attempt pre-backfill FinLab mirror',
 )
 
+const mirrorHelperStart = source.indexOf('export async function runFinLabFinancialsMirror')
+const mirrorHelperBody = source.slice(mirrorHelperStart, source.indexOf('\n}', mirrorHelperStart) + 2)
+assert(
+  mirrorHelperStart >= 0 && mirrorHelperBody.includes('syncLegacyFinancialsFromFinLabCanonical(env, today)'),
+  'runFinLabFinancialsMirror must delegate to syncLegacyFinancialsFromFinLabCanonical',
+)
+
 const wave2Start = source.indexOf('export async function fetchWave2Data')
 const wave2End = source.indexOf('async function refreshOfficialMarketSummaryIfMissing', wave2Start)
 const wave2Body = source.slice(wave2Start, wave2End)
 const wave2Breadth = source.indexOf('syncMarketBreadthFromFinLabCanonical(env, today)', wave2Start)
 const wave2Revenue = source.indexOf('syncLegacyRevenueFromFinLabCanonical(env, today)', wave2Start)
 const officialRevenue = source.indexOf('fetchTwseMonthlyRevenue()', wave2Start)
-const wave2Financials = source.indexOf('syncLegacyFinancialsFromFinLabCanonical(env, today)', wave2Start)
+const wave2Financials = source.indexOf('runFinLabFinancialsMirror(env, today)', wave2Start)
 const officialFinancials = source.indexOf('fetchTwseFinancials()', wave2Start)
 assert(
   wave2Body.includes('const useFinLabMirror = options.finLabMirror !== false') &&

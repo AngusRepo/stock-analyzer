@@ -46,7 +46,8 @@ assert(
 )
 assert(
   (updateOrchestrator.includes('available_date = ? AND as_of_date <= ?') || updateOrchestrator.includes('available_date=? AND as_of_date<=?')) &&
-    updateOrchestrator.includes('AND f.as_of_date <= ?'),
+    !updateOrchestrator.includes('f.as_of_date') &&
+    updateOrchestrator.includes('FINLAB_LEGACY_VALUATION_MIRROR_SQL'),
   'FinLab readiness and legacy mirror must not admit rows materialized after the target date',
 )
 assert(

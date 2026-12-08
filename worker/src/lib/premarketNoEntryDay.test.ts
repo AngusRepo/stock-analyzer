@@ -24,7 +24,7 @@ function fixture() {
   const controllerCalls: string[] = []
   // TWSE closure feeds announce nothing; the controller has no seal for the signal day.
   globalThis.fetch = (async (url: string) => {
-    if (String(url).startsWith('https://controller.test')) {
+    if (new URL(String(url)).host === 'controller.test') {
       controllerCalls.push(String(url))
       return Response.json({ status: 'waiting', receipt: null, publication: null })
     }

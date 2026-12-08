@@ -5499,8 +5499,14 @@ def finlab_v4_backfill(payload: dict) -> dict:
         gcs_preflight["capture_upload"] = verify_capture_upload(storage.Client().bucket(bucket_name))
 
         sys.argv = argv
-        with contextlib.redirect_stdout(stdout):
-            exit_code = finlab_v4_remote_backfill.main()
+        if payload.get("monthly_release_asof") is True:
+            # HL1-1#B2: the monthly revenue release has its own entry; the shared tool's main() is unchanged.
+            from tools import finlab_revenue_monthly_release
+            with contextlib.redirect_stdout(stdout):
+                exit_code = finlab_revenue_monthly_release.main()
+        else:
+            with contextlib.redirect_stdout(stdout):
+                exit_code = finlab_v4_remote_backfill.main()
         output = stdout.getvalue()
         result = {
             "exit_code": exit_code,

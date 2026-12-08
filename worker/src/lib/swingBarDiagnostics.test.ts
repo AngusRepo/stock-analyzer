@@ -37,14 +37,14 @@ async function load(nowHhmmss: string, stream: Stream, research: { rows?: unknow
   const sink: { current: SwingBarDiagnostics | null } = { current: null }
   Date.now = () => Date.parse(`${T}T${nowHhmmss}+08:00`)
   globalThis.fetch = async (input) => {
-    const url = String(input)
-    if (url.startsWith(PROXY)) {
+    const origin = new URL(String(input)).origin
+    if (origin === new URL(PROXY).origin) {
       if (stream.throws) throw stream.throws
       if (stream.status) return new Response('down', { status: stream.status })
       return Response.json({ data: stream.rows ?? [], subscribed_at: stream.subscribedAt ?? `${T}T08:59:58.000+08:00`,
         ...(stream.continuity ? { tick_continuity: stream.continuity } : {}) })
     }
-    if (url.startsWith(RESEARCH)) {
+    if (origin === new URL(RESEARCH).origin) {
       if (research.status) return new Response('down', { status: research.status })
       return Response.json({ data: research.rows ?? researchRows('13:30') })
     }

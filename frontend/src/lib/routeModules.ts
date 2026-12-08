@@ -1,9 +1,7 @@
 const routeModules = {
   marketHome: () => import('@/pages/MarketHomePage'),
-  dashboard: () => import('@/pages/Dashboard'),
   unauthorized: () => import('@/pages/Unauthorized'),
   bot: () => import('@/pages/BotDashboard'),
-  stockReport: () => import('@/pages/StockReportPage'),
   pipeline: () => import('@/pages/PipelinePage'),
   scheduler: () => import('@/pages/SchedulerPage'),
   modelPool: () => import('@/pages/ModelPoolPage'),
@@ -14,10 +12,8 @@ const routeModules = {
 } as const
 
 export const loadMarketHomePage = routeModules.marketHome
-export const loadDashboard = routeModules.dashboard
 export const loadUnauthorized = routeModules.unauthorized
 export const loadBotDashboard = routeModules.bot
-export const loadStockReportPage = routeModules.stockReport
 export const loadPipelinePage = routeModules.pipeline
 export const loadSchedulerPage = routeModules.scheduler
 export const loadModelPoolPage = routeModules.modelPool
@@ -27,9 +23,7 @@ export const loadObservabilityPage = routeModules.observability
 export const loadTodoBoardPage = routeModules.todo
 
 function loaderForHref(href: string): (() => Promise<unknown>) | undefined {
-  if (href === '/') return routeModules.marketHome
-  if (href.startsWith('/stock/')) return routeModules.dashboard
-  if (href.startsWith('/report/')) return routeModules.stockReport
+  if (href === '/' || href.startsWith('/stock/') || href.startsWith('/report/')) return routeModules.marketHome
   if (href === '/unauthorized') return routeModules.unauthorized
   if (href === '/bot') return routeModules.bot
   // /strategy-lab 已併入 /pipeline（轉址），預載同一個模組。

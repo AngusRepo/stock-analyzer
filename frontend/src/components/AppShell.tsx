@@ -38,7 +38,7 @@ const NAV_ITEMS: NavItem[] = [
 ]
 
 function isActivePath(itemHref: string, currentPath: string) {
-  if (itemHref === '/') return currentPath === '/' || currentPath.startsWith('/stock/')
+  if (itemHref === '/') return currentPath === '/'
   return currentPath === itemHref || currentPath.startsWith(`${itemHref}/`)
 }
 

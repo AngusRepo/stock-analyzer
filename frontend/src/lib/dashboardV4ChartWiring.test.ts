@@ -7,7 +7,8 @@ function assert(condition: unknown, message: string): void {
 
 const root = process.cwd()
 const chartComponentPath = path.join(root, 'src', 'components', 'charts', 'DashboardV4LightweightChart.tsx')
-const stockReportPagePath = path.join(root, 'src', 'pages', 'StockReportPage.tsx')
+const stockQuickDrawerPath = path.join(root, 'src', 'components', 'StockQuickDrawer.tsx')
+const appPath = path.join(root, 'src', 'App.tsx')
 const marketHomePagePath = path.join(root, 'src', 'pages', 'MarketHomePage.tsx')
 const viteConfigPath = path.join(root, 'vite.config.ts')
 
@@ -21,10 +22,12 @@ assert(component.includes('CandlestickSeries'), 'DashboardV4LightweightChart sho
 assert(component.includes('HistogramSeries'), 'DashboardV4LightweightChart should render volume or flow histograms')
 assert(component.includes('buildDashboardV4ChartViewModel'), 'DashboardV4LightweightChart should consume the shared view model')
 
-const stockReportPage = fs.readFileSync(stockReportPagePath, 'utf8')
-assert(stockReportPage.includes('DashboardV4LightweightChart'), 'StockReportPage should render DashboardV4LightweightChart')
-assert(stockReportPage.includes('dashboardV4Api.stockChart'), 'StockReportPage should fetch the Dashboard V4 chart packet')
-assert(stockReportPage.includes("queryKey: ['dashboard-v4-chart', 'report', stockId]"), 'Stock report chart cache should stay scoped by stockId')
+// 2026-12-06 Wei 精簡 #7（HC-F3d）：/stock/:id 與 /report/:symbol 已下線改導回 /，改由 StockQuickDrawer 提供跨頁快覽。
+const app = fs.readFileSync(appPath, 'utf8')
+assert(app.includes('<Route path="/stock/:id">') && app.includes('<Route path="/report/:symbol">'), 'Retired /stock/:id and /report/:symbol routes should redirect cleanly')
+assert(!fs.existsSync(path.join(root, 'src', 'pages', 'StockReportPage.tsx')), 'Retired StockReportPage.tsx should stay removed')
+const quickDrawer = fs.readFileSync(stockQuickDrawerPath, 'utf8')
+assert(quickDrawer.includes("lazy(() => import('@/components/CandlestickChart'))"), 'StockQuickDrawer should lazy-load CandlestickChart')
 
 const marketHomePage = fs.readFileSync(marketHomePagePath, 'utf8')
 assert(marketHomePage.includes('const RecommendationCardClean = lazy(loadRecommendationCardClean)'), 'Home recommendation cards must remain lazy so Lightweight Charts stays outside initial navigation')

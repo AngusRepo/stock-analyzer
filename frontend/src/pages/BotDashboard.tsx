@@ -13,7 +13,6 @@ import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tra
 import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
 import { Badge } from '@/components/ui/badge'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
@@ -21,6 +20,7 @@ import { DeferredRender } from '@/components/DeferredRender'
 import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
 import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
 import { RealizedPnlHistogramCard } from '@/components/RealizedPnlHistogramCard'
+import { StockQuickDrawer, type StockQuickDrawerContext } from '@/components/StockQuickDrawer'
 import { computeCapitalWaterline, computePositionPriceRuler, groupSplitOrderFills, parseIntradayGateBuckets } from '@/lib/botWorkbenchView'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
@@ -575,7 +575,7 @@ function formatTaiwanShareLots(sharesInput: unknown): string {
   return `${oddLotShares.toLocaleString('zh-TW')}股`
 }
 
-function PositionsTable({ quotesQuery, onSelectSymbol }: { quotesQuery: PaperDisplayQuotesQuery; onSelectSymbol?: (symbol: string) => void }) {
+function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDisplayQuotesQuery; onQuickView?: (ctx: StockQuickDrawerContext) => void }) {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['paper', 'positions'],
     queryFn: paperApi.positions,
@@ -694,12 +694,26 @@ function PositionsTable({ quotesQuery, onSelectSymbol }: { quotesQuery: PaperDis
                   <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     <span className="sv-num font-medium text-foreground">{p.symbol}</span>
                     <span className="text-foreground">{p.name}</span>
-                    {onSelectSymbol && (
+                    {onQuickView && (
                       <button
                         type="button"
-                        onClick={() => onSelectSymbol(p.symbol)}
+                        onClick={() => onQuickView({
+                          symbol: p.symbol,
+                          name: p.name,
+                          subtitle: daysHeld != null ? `模擬持倉 · ${lots} · 持有 ${daysHeld} 天` : `模擬持倉 · ${lots}`,
+                          badges: [
+                            { label: p.quote_status === 'fresh' ? '即時報價' : p.quote_status === 'stale' ? '盤中末筆' : '報價不可用', tone: p.quote_status === 'fresh' ? 'ok' : p.quote_status === 'stale' ? 'warn' : 'fail' },
+                          ],
+                          metrics: [
+                            { label: '現價', value: `$${fmt(current, 2)}` },
+                            { label: '含費均成本', value: `$${fmt(entry, 2)}` },
+                            { label: '未實現損益', value: `${formatSignedTwd(Math.round(pnlAmt))} (${pnlPct >= 0 ? '+' : ''}${(pnlPct * 100).toFixed(2)}%)`, numericTone: pnlAmt },
+                            { label: '持倉市值', value: `$${fmt(Math.round(marketValue))}` },
+                          ],
+                          note: `${l4.label} · ${l4.detail}`,
+                        })}
                         className="rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
-                        title={`查看 ${p.symbol} K 線`}
+                        title={`側滑快覽 ${p.symbol} K 線與持倉摘要`}
                       >
                         K線 ↗
                       </button>
@@ -931,7 +945,7 @@ function TrajectorySection() {
 
 // ─── Trade History ──────────────────────────────────────────────────────────
 
-function TradeHistory() {
+function TradeHistory({ onQuickView }: { onQuickView?: (ctx: StockQuickDrawerContext) => void }) {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(TRADE_HISTORY_MIN_PAGE_SIZE)
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
@@ -1075,6 +1089,30 @@ function TradeHistory() {
                       )}
                       <span className="sv-num text-foreground">{group.symbol}</span>
                       <span className="block text-xs text-muted-foreground sm:inline">{group.name}</span>
+                      {onQuickView && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onQuickView({
+                              symbol: group.symbol,
+                              name: group.name,
+                              subtitle: `模擬成交紀錄 · ${formatTwOrderTime(group.latestCreatedAt)}${group.isGrouped ? ` · ${group.fillCount} 筆拆單聚合` : ''}`,
+                              badges: [{ label: isBuy ? '買進' : '賣出', tone: isBuy ? 'ok' : 'na' }],
+                              metrics: [
+                                { label: '總股數', value: `${fmt(group.totalShares)} 股` },
+                                { label: group.isGrouped ? '加權均價' : '成交價', value: `$${fmt(group.weightedAvgPrice, 2)}` },
+                                { label: '已實現', value: !isBuy && realized ? formatSignedTwd(Math.round(realized.pnl)) : '—', numericTone: !isBuy && realized ? realized.pnl : null },
+                              ],
+                              note: noteView.text,
+                            })
+                          }}
+                          className="rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                          title={`快覽 ${group.symbol} K 線`}
+                        >
+                          快覽 ↗
+                        </button>
+                      )}
                       {group.isGrouped && (
                         <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-xs text-muted-foreground sv-num">
                           {group.fillCount} 筆拆單
@@ -1547,7 +1585,7 @@ export default function BotDashboard() {
   const { isAuthenticated, login } = useAuth()
 
   // ⚠ All hooks BEFORE conditional return（React rules of hooks — M15 教訓）
-  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null)
+  const [drawerContext, setDrawerContext] = useState<StockQuickDrawerContext | null>(null)
   const [activeTab, setActiveTab] = useState<'trading' | 'review'>(() => {
     if (typeof window === 'undefined') return 'trading'
     return new URLSearchParams(window.location.search).get('tab') === 'review' ? 'review' : 'trading'
@@ -1560,13 +1598,6 @@ export default function BotDashboard() {
     else url.searchParams.delete('tab')
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
   }
-  const { data: searchResult } = useQuery({
-    queryKey: ['stock-search', selectedSymbol],
-    queryFn: () => stocksApi.search(selectedSymbol!, 1),
-    enabled: !!selectedSymbol && isAuthenticated,
-    staleTime: 60_000,
-  })
-  const selectedStockId = searchResult?.[0]?.id ?? null
   // 帳戶與持倉卡標題的檔數；與 PositionsTable 共用 query key。
   const { data: positionsPayload } = useQuery({
     queryKey: ['paper', 'positions'],
@@ -1670,7 +1701,10 @@ export default function BotDashboard() {
           <>
             {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄與風險卡控在下。 */}
             <section aria-label="推薦候選">
-              <SignalTable onSelectSymbol={setSelectedSymbol} quotesQuery={sharedQuotesQuery} />
+              <SignalTable
+                onSelectSymbol={(sym) => setDrawerContext({ symbol: sym, subtitle: '模擬交易室 · 候選標的快覽' })}
+                quotesQuery={sharedQuotesQuery}
+              />
             </section>
 
             {/* Tab 1 均衡雙欄：左欄 帳戶 → 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
@@ -1680,12 +1714,12 @@ export default function BotDashboard() {
                   <PortfolioSummary />
                 </BotSection>
                 <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 市值、價格尺與 L4 判斷` : '0 檔'}>
-                  <PositionsTable quotesQuery={sharedQuotesQuery} onSelectSymbol={setSelectedSymbol} />
+                  <PositionsTable quotesQuery={sharedQuotesQuery} onQuickView={setDrawerContext} />
                 </BotSection>
                 {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
                 <DeferredRender minHeight={420} className="flex flex-col xl:grow">
                   <BotSection title="成交明細" kicker="同單拆單預設折疊 · 點列展開細筆" className="flex flex-col xl:grow">
-                    <TradeHistory />
+                    <TradeHistory onQuickView={setDrawerContext} />
                   </BotSection>
                 </DeferredRender>
               </div>
@@ -1743,22 +1777,13 @@ export default function BotDashboard() {
           </div>
         )}
 
-        {/* K-Line Dialog (popup on stock click) */}
-        <Dialog open={!!selectedStockId} onOpenChange={(open) => { if (!open) setSelectedSymbol(null) }}>
-          <DialogContent className="max-w-4xl bg-card border-border">
-            <DialogHeader>
-              <DialogTitle className="text-sm sv-num">{selectedSymbol} K 線圖</DialogTitle>
-            </DialogHeader>
-            {selectedStockId && (
-              <Suspense fallback={<div className="grid min-h-80 place-items-center text-xs text-muted-foreground">K 線載入中…</div>}>
-                <CandlestickChart stockId={selectedStockId} />
-              </Suspense>
-            )}
-          </DialogContent>
-        </Dialog>
-
-
-
+        {/* 跨頁個股側滑快覽抽屜（取代舊 Dialog 與已下線 /stock、/report） */}
+        <StockQuickDrawer
+          context={drawerContext}
+          onClose={() => setDrawerContext(null)}
+          enabled={isAuthenticated}
+          ChartComponent={CandlestickChart}
+        />
       </div>
     </AppShell>
   )

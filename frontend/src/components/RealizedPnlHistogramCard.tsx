@@ -5,9 +5,9 @@ import { paperOrdersFromPayload } from '@/lib/paperPayload'
 import { buildRealizedPnlHistogram } from '@/lib/botWorkbenchView'
 import { DataState } from '@/components/ui/data-state'
 
-const SVG_W = 420
-const SVG_H = 160
-const PAD = { top: 24, right: 16, bottom: 28, left: 16 }
+const SVG_W = 440
+const SVG_H = 172
+const PAD = { top: 24, right: 16, bottom: 28, left: 34 }
 const PLOT_H = SVG_H - PAD.top - PAD.bottom
 
 /** 已實現損益分佈直方圖：共用 ['paper', 'orders'] 快取，依真實賣單報酬百分比動態分組。 */
@@ -40,6 +40,14 @@ export function RealizedPnlHistogramCard() {
   const barW = Math.max(22, slotW - 18)
   const baselineY = PAD.top + PLOT_H
   const zeroSplitX = PAD.left + slotW * 3
+  const midTick = Math.round(hist.maxCount / 2)
+  const yTicks = [
+    { value: 0, y: baselineY },
+    ...(midTick > 0 && midTick < hist.maxCount
+      ? [{ value: midTick, y: baselineY - (midTick / hist.maxCount) * PLOT_H }]
+      : []),
+    { value: hist.maxCount, y: PAD.top },
+  ]
 
   return (
     <div className="space-y-2 px-4 py-3">
@@ -61,70 +69,97 @@ export function RealizedPnlHistogramCard() {
         </span>
       </div>
 
-      <svg
-        viewBox={`0 0 ${SVG_W} ${SVG_H}`}
-        className="block h-40 w-full"
-        role="img"
-        aria-label={`已實現損益分佈直方圖，共 ${hist.totalClosed} 筆`}
-      >
-        <line
-          x1={PAD.left}
-          x2={SVG_W - PAD.right}
-          y1={baselineY}
-          y2={baselineY}
-          className="stroke-border"
-          strokeWidth={1}
-        />
-        <line
-          x1={zeroSplitX}
-          x2={zeroSplitX}
-          y1={PAD.top - 4}
-          y2={baselineY}
-          className="stroke-border"
-          strokeWidth={1}
-          strokeDasharray="3 3"
-        />
-
-        {hist.bins.map((bin, idx) => {
-          const cx = PAD.left + slotW * (idx + 0.5)
-          const h = bin.count > 0 ? Math.max(4, (bin.count / hist.maxCount) * PLOT_H) : 0
-          const barY = baselineY - h
-          const countY = Math.max(14, barY - 6)
-          return (
-            <g key={bin.key}>
-              {h > 0 && (
-                <rect
-                  x={cx - barW / 2}
-                  y={barY}
-                  width={barW}
-                  height={h}
-                  rx={3}
-                  fill={bin.isPositive ? 'var(--up)' : 'var(--down)'}
-                  opacity={0.85}
-                />
-              )}
+      <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-0)] p-2">
+        <svg
+          viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+          className="block h-44 w-full"
+          role="img"
+          aria-label={`已實現損益分佈直方圖，共 ${hist.totalClosed} 筆`}
+        >
+          {/* 水平參考格線與左側 Y 軸筆數刻度 */}
+          {yTicks.map((tick) => (
+            <g key={`ytick-${tick.value}`}>
+              <line
+                x1={PAD.left}
+                x2={SVG_W - PAD.right}
+                y1={tick.y}
+                y2={tick.y}
+                stroke={tick.value === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)'}
+                strokeWidth={1}
+              />
               <text
-                x={cx}
-                y={countY}
-                textAnchor="middle"
-                className="fill-foreground sv-num text-xs"
-                fontSize={11}
-              >
-                {bin.count}
-              </text>
-              <text
-                x={cx}
-                y={SVG_H - 8}
-                textAnchor="middle"
+                x={PAD.left - 8}
+                y={tick.y + 3.5}
+                textAnchor="end"
                 className="fill-muted-foreground sv-num text-xs"
-                fontSize={11}
+                fontSize={10}
               >
-                {bin.label}
+                {tick.value}
               </text>
             </g>
-          )
-        })}
-      </svg>
+          ))}
+
+          {/* 0% 損益分界虛線與頂部標記 */}
+          <line
+            x1={zeroSplitX}
+            x2={zeroSplitX}
+            y1={PAD.top - 4}
+            y2={baselineY}
+            stroke="rgba(255,255,255,0.28)"
+            strokeWidth={1}
+            strokeDasharray="3 3"
+          />
+          <text
+            x={zeroSplitX}
+            y={12}
+            textAnchor="middle"
+            className="fill-muted-foreground sv-num text-xs"
+            fontSize={10}
+          >
+            0%
+          </text>
+
+          {hist.bins.map((bin, idx) => {
+            const cx = PAD.left + slotW * (idx + 0.5)
+            const h = bin.count > 0 ? Math.max(4, (bin.count / hist.maxCount) * PLOT_H) : 0
+            const barY = baselineY - h
+            const countY = Math.max(15, barY - 6)
+            return (
+              <g key={bin.key}>
+                {h > 0 && (
+                  <rect
+                    x={cx - barW / 2}
+                    y={barY}
+                    width={barW}
+                    height={h}
+                    rx={3}
+                    fill={bin.isPositive ? 'var(--up)' : 'var(--down)'}
+                    opacity={0.86}
+                  />
+                )}
+                <text
+                  x={cx}
+                  y={countY}
+                  textAnchor="middle"
+                  className="fill-foreground sv-num text-xs"
+                  fontSize={11}
+                >
+                  {bin.count}
+                </text>
+                <text
+                  x={cx}
+                  y={SVG_H - 8}
+                  textAnchor="middle"
+                  className="fill-muted-foreground sv-num text-xs"
+                  fontSize={11}
+                >
+                  {bin.label}
+                </text>
+              </g>
+            )
+          })}
+        </svg>
+      </div>
     </div>
   )
 }

@@ -237,10 +237,10 @@ function SectionHeader({
   action?: ReactNode
 }) {
   return (
-    <div className="flex min-h-[48px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-5 py-3">
+    <div className="flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5">
       <div className="flex min-w-0 items-center gap-2">
-        <Icon className="h-4 w-4 shrink-0 text-blue-400" />
-        <h2 className="truncate text-[15px] font-bold text-slate-100">{title}</h2>
+        <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+        <h2 className="truncate text-sm font-bold text-slate-100">{title}</h2>
       </div>
       {action}
     </div>
@@ -352,34 +352,49 @@ function Sparkline({ values, tone }: { values: number[]; tone: Tone }) {
   )
 }
 
+const INDEX_TYPE_TAG: Record<string, string> = {
+  加權指數: '現貨',
+  櫃買指數: '上櫃',
+  台指期貨: 'TXF 日盤',
+  台指期貨夜盤: 'TAIFEX 夜盤',
+}
+
 function IndexTileCard({ tile, panelDate, spreadText }: { tile: IndexTile; panelDate: string | null; spreadText?: string | null }) {
   // The night session always trades ahead of the day-session panel date, so it is labelled, not compared.
   const isNight = tile.label === '台指期貨夜盤'
+  const typeTag = INDEX_TYPE_TAG[tile.label] ?? null
   const dateDiffers = !isNight && tile.date != null && panelDate != null && tile.date !== panelDate
   const fetchFailed = tile.status === 'fetch_failed'
   const missingLabel = fetchFailed ? '讀取失敗' : tile.status === 'finlab_not_materialized' ? '尚未匯入' : '缺資料'
   return (
     <div
       title={`來源：${humanSource(tile.source, 'FinLab')}`}
-      className={cx(
-        'relative overflow-hidden border-[var(--border-subtle)] px-4 py-3.5 md:border-r md:last:border-r-0',
-        isNight ? 'bg-[var(--primary-soft)]/35' : 'bg-[var(--bg-1)]',
-      )}
+      className={panelClass(cx(
+        'relative overflow-hidden px-4 py-3.5',
+        isNight ? 'border-[var(--primary-border)]/45 bg-[var(--bg-1)]' : 'bg-[var(--bg-1)]',
+      ))}
     >
       <span className={cx('absolute left-0 top-3.5 h-6 w-0.5 rounded-full', toneBar(tile.tone))} />
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="flex min-w-0 items-center gap-2 truncate text-xs font-semibold text-[var(--text-2)]">
+          <span className={isNight ? 'text-sky-200' : 'text-[var(--text-1)]'}>{tile.label}</span>
+          {isNight && tile.date && <span className="sv-num font-normal text-muted-foreground">{formatDateShort(tile.date)}</span>}
+          {dateDiffers && (
+            <span className="inline-flex items-center gap-1 sv-num font-normal text-warn" title="與區塊標題的資料日不同">
+              <StatusIcon tone="warn" size={10} />
+              {formatDateShort(tile.date)}
+            </span>
+          )}
+        </p>
+        {typeTag && (
+          <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-2)] px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+            {typeTag}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 flex items-end justify-between gap-3">
         <div className="min-w-0">
-          <p className="flex items-center gap-2 truncate text-xs font-semibold text-[var(--text-2)]">
-            <span className={isNight ? 'text-sky-200' : 'text-[var(--text-1)]'}>{tile.label}</span>
-            {isNight && tile.date && <span className="sv-num font-normal text-muted-foreground">{formatDateShort(tile.date)}</span>}
-            {dateDiffers && (
-              <span className="inline-flex items-center gap-1 sv-num font-normal text-warn" title="與區塊標題的資料日不同">
-                <StatusIcon tone="warn" size={10} />
-                {formatDateShort(tile.date)}
-              </span>
-            )}
-          </p>
-          <p className={cx('mt-2 whitespace-nowrap sv-num text-xl font-bold leading-none', tile.available ? toneText(tile.tone) : 'text-muted-foreground')}>{tile.value}</p>
+          <p className={cx('whitespace-nowrap sv-num text-xl font-bold leading-none', tile.available ? toneText(tile.tone) : 'text-muted-foreground')}>{tile.value}</p>
           {tile.available && (
             <PriceChange value={tile.delta} className="mt-1.5 block sv-num text-xs font-semibold">
               {tile.change} <span className="mx-1 text-muted-foreground">|</span> {tile.pct}
@@ -460,10 +475,10 @@ function StatTrack({
   children: ReactNode
 }) {
   return (
-    <div className="min-w-0 border-t border-border pt-3">
+    <div className={panelClass('min-w-0 p-4')}>
       <div className="mb-3 flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
-          <Icon className="h-4 w-4 shrink-0 text-orange-400" />
+          <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
           <h3 className="truncate text-sm font-bold text-slate-100">{title}</h3>
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
@@ -472,7 +487,7 @@ function StatTrack({
         </div>
       </div>
       {bar}
-      <div className={bar ? 'mt-4' : ''}>{children}</div>
+      <div className={bar ? 'mt-3.5' : ''}>{children}</div>
     </div>
   )
 }
@@ -490,9 +505,9 @@ function Metric({ label, value, valueClass = 'text-slate-100', sub, title }: { l
 function MarketStatsRibbonClean({ risk, panelDate, isLoading = false }: { risk: any; panelDate: string | null; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4" aria-label="市場統計載入中">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4" aria-label="市場統計載入中">
         {[1, 2, 3, 4].map((index) => (
-          <div key={index} className="min-w-0 border-t border-border pt-3">
+          <div key={index} className={panelClass('min-w-0 p-4')}>
             <div className="h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
             <div className="mt-3 h-2 w-full animate-pulse rounded bg-white/[0.05]" />
             <div className="mt-4 grid grid-cols-3 gap-2">
@@ -550,7 +565,7 @@ function MarketStatsRibbonClean({ risk, panelDate, isLoading = false }: { risk: 
   const amountSub = (value: number | null, note: string) => <span title={note}>{value == null ? note : `≈${NBSP}${formatAmountYi(value)}`}</span>
 
   return (
-    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
       <StatTrack
         icon={TrendingDown}
         title="漲跌家數"
@@ -609,6 +624,12 @@ function MarketStatsRibbonClean({ risk, panelDate, isLoading = false }: { risk: 
   )
 }
 
+function shortFlowDayLabel(rawDate: string): string {
+  const match = String(rawDate ?? '').trim().match(/^\d{4}[-/]\d{2}[-/](\d{2})/)
+  if (match) return match[1]
+  return String(rawDate ?? '').trim().slice(0, 2)
+}
+
 function InstitutionalFlowBarsSvg({
   history,
   rows,
@@ -617,14 +638,14 @@ function InstitutionalFlowBarsSvg({
   rows: Array<{ label: string; value: number | null }>
 }) {
   const bars = history.length >= 2
-    ? history.slice(-5).map((item) => ({ label: item.date.slice(5), value: item.value }))
+    ? history.slice(-5).map((item) => ({ label: shortFlowDayLabel(item.date), value: item.value }))
     : rows
         .filter((row): row is { label: string; value: number } => row.value != null && Number.isFinite(row.value))
         .map((row) => ({ label: row.label.slice(0, 2), value: row.value }))
   if (!bars.length) return null
   const maxAbs = Math.max(1, ...bars.map((item) => Math.abs(item.value)))
   const slotWidth = Math.floor(144 / bars.length)
-  const barWidth = Math.min(22, Math.max(12, slotWidth - 10))
+  const barWidth = Math.min(20, Math.max(12, slotWidth - 10))
   return (
     <svg
       viewBox="0 0 156 46"
@@ -641,7 +662,7 @@ function InstitutionalFlowBarsSvg({
         return (
           <g key={`${item.label}-${idx}`}>
             <rect x={cxPos - barWidth / 2} y={y} width={barWidth} height={h} rx="2" fill={fill} fillOpacity="0.88" />
-            <text x={cxPos} y="44" textAnchor="middle" fill="var(--text-3)" fontSize="8.5" fontFamily="var(--font-mono)">
+            <text x={cxPos} y="44" textAnchor="middle" fill="var(--text-3)" fontSize="9" fontFamily="var(--font-mono)">
               {item.label}
             </text>
           </g>
@@ -746,22 +767,28 @@ function CardTitle({ icon: Icon, title, iconClass, children }: { icon: Component
 function FearGreedGaugeSvg({ score }: { score: number | null }) {
   const clamped = score == null ? 50 : Math.max(0, Math.min(100, score))
   const angle = Math.PI * (1 - clamped / 100)
-  const nx = 60 + 36 * Math.cos(angle)
-  const ny = 58 - 36 * Math.sin(angle)
+  const nx = 60 + 35 * Math.cos(angle)
+  const ny = 58 - 35 * Math.sin(angle)
   const accent = score == null ? 'var(--text-3)' : score >= 75 ? 'var(--warn)' : score >= 55 ? 'var(--primary)' : score <= 25 ? 'var(--fail)' : 'var(--ok)'
+  const ticks = [0, 25, 50, 75, 100]
   return (
     <svg viewBox="0 0 120 68" className="block h-[66px] w-[116px] shrink-0" role="img" aria-label={`貪婪指數半圓儀表 ${score ?? '無資料'}`}>
       <path d="M14,58 A46,46 0 0,1 106,58" fill="none" stroke="var(--bg-3)" strokeWidth="9" strokeLinecap="round" />
       <path d="M14,58 A46,46 0 0,1 46,14" fill="none" stroke="var(--fail)" strokeWidth="9" strokeOpacity="0.65" />
       <path d="M46,14 A46,46 0 0,1 74,14" fill="none" stroke="var(--primary)" strokeWidth="9" strokeOpacity="0.65" />
       <path d="M74,14 A46,46 0 0,1 106,58" fill="none" stroke="var(--warn)" strokeWidth="9" strokeOpacity="0.82" />
+      {ticks.map((tick) => {
+        const ta = Math.PI * (1 - tick / 100)
+        const x1 = 60 + 40 * Math.cos(ta)
+        const y1 = 58 - 40 * Math.sin(ta)
+        const x2 = 60 + 44 * Math.cos(ta)
+        const y2 = 58 - 44 * Math.sin(ta)
+        return <line key={tick} x1={x1.toFixed(1)} y1={y1.toFixed(1)} x2={x2.toFixed(1)} y2={y2.toFixed(1)} stroke="var(--bg-1)" strokeWidth="1.5" />
+      })}
       {score != null && (
-        <line x1="60" y1="58" x2={nx.toFixed(1)} y2={ny.toFixed(1)} stroke="#f3f5f8" strokeWidth="2.2" strokeLinecap="round" />
+        <line x1="60" y1="58" x2={nx.toFixed(1)} y2={ny.toFixed(1)} stroke="#f3f5f8" strokeWidth="2.4" strokeLinecap="round" />
       )}
-      <circle cx="60" cy="58" r="3.8" fill={accent} />
-      <text x="60" y="47" textAnchor="middle" fill={accent} fontSize="15" fontWeight="700" fontFamily="var(--font-mono)">
-        {score == null ? MISSING : Math.round(score)}
-      </text>
+      <circle cx="60" cy="58" r="4.2" fill={accent} stroke="#f3f5f8" strokeWidth="1.2" />
     </svg>
   )
 }
@@ -769,7 +796,7 @@ function FearGreedGaugeSvg({ score }: { score: number | null }) {
 function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; panelDate: string | null; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <section className="min-w-0 border-t border-border pt-3" aria-label="貪婪指數載入中">
+      <section className={panelClass('min-w-0 p-4')} aria-label="貪婪指數載入中">
         <div className="h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
         <div className="mt-3 h-[66px] w-full animate-pulse rounded bg-white/[0.04]" />
         <div className="mt-3 grid grid-cols-2 gap-2">
@@ -794,8 +821,8 @@ function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; pane
   const factorTone = (factor: RiskFactor | null) => sentimentTone(asNumber(factor?.score))
 
   return (
-    <section className="min-w-0 border-t border-border pt-3">
-      <CardTitle icon={Gauge} title="貪婪指數" iconClass={score == null ? 'text-muted-foreground' : toneText(tone)}>
+    <section className={panelClass('min-w-0 p-4')}>
+      <CardTitle icon={Gauge} title="貪婪指數" iconClass="text-muted-foreground">
         <DateIfDiffers date={index.date ?? risk?.date} panelDate={panelDate} />
       </CardTitle>
 
@@ -846,7 +873,7 @@ function HedgeFactor({ label, value, note, tone = 'slate' }: { label: string; va
 function HedgeSentimentCard({ risk, panelDate, isLoading = false }: { risk: any; panelDate: string | null; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <section className="min-w-0 border-t border-border pt-3" aria-label="市場避險情緒載入中">
+      <section className={panelClass('min-w-0 p-4')} aria-label="市場避險情緒載入中">
         <div className="h-4 w-28 animate-pulse rounded bg-white/[0.06]" />
         <div className="mt-3 h-6 w-full animate-pulse rounded bg-white/[0.04]" />
         <div className="mt-4 grid grid-cols-2 gap-2">
@@ -873,8 +900,8 @@ function HedgeSentimentCard({ risk, panelDate, isLoading = false }: { risk: any;
   const hedgeTone = riskTone(normalized)
 
   return (
-    <section className="min-w-0 border-t border-border pt-3">
-      <CardTitle icon={ShieldAlert} title="市場避險情緒" iconClass="text-amber-300">
+    <section className={panelClass('min-w-0 p-4')}>
+      <CardTitle icon={ShieldAlert} title="市場避險情緒" iconClass="text-muted-foreground">
         <DateIfDiffers date={risk?.date} panelDate={panelDate} />
       </CardTitle>
 
@@ -943,7 +970,7 @@ function HedgeSentimentCard({ risk, panelDate, isLoading = false }: { risk: any;
 function BusinessSignalCard({ risk, isLoading = false }: { risk: any; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <section className="min-w-0 border-t border-border pt-3" aria-label="景氣對策信號載入中">
+      <section className={panelClass('min-w-0 p-4')} aria-label="景氣對策信號載入中">
         <div className="h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
         <div className="mt-3 h-10 w-full animate-pulse rounded bg-white/[0.04]" />
       </section>
@@ -957,8 +984,8 @@ function BusinessSignalCard({ risk, isLoading = false }: { risk: any; isLoading?
   const lightLabel = (typeof latestRow?.label === 'string' && latestRow.label) || businessSignalLabel(score)
 
   return (
-    <section className="min-w-0 border-t border-border pt-3" title="資料來源：國發會景氣對策信號（FinLab）">
-      <CardTitle icon={Activity} title="景氣對策信號" iconClass="text-blue-300">
+    <section className={panelClass('min-w-0 p-4')} title="資料來源：國發會景氣對策信號（FinLab）">
+      <CardTitle icon={Activity} title="景氣對策信號" iconClass="text-muted-foreground">
         {month && <HeaderMeta>{month}</HeaderMeta>}
       </CardTitle>
 
@@ -1009,59 +1036,64 @@ function MarketOverviewBlock() {
   const commonScope = scopeLabel(risk?.marketDataScope ?? risk?.marketStats?.scope)
 
   return (
-    <section className="space-y-4" aria-label="市場概況與風險">
-      <div className={panelClass('overflow-hidden')}>
-        <SectionHeader
-          icon={BarChart3}
-          title="市場概況與風險"
-          action={(
-            <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
-              {commonScope && <HeaderMeta>{commonScope}</HeaderMeta>}
-              <HeaderMeta>資料日 {formatDate(panelDate ?? indices?.updatedAt)}</HeaderMeta>
-            </div>
-          )}
-        />
-        <div className="grid border-t border-[var(--border-subtle)] bg-[var(--bg-1)] md:grid-cols-2 xl:grid-cols-4">
-          {indicesLoading && !indices ? (
-            [1, 2, 3, 4].map((index) => (
-              <div key={index} className="border-[var(--border-subtle)] px-4 py-3.5 md:border-r md:last:border-r-0">
-                <div className="h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
-                <div className="mt-3 h-6 w-32 animate-pulse rounded bg-white/[0.05]" />
-                <div className="mt-2 h-3.5 w-28 animate-pulse rounded bg-white/[0.04]" />
-              </div>
-            ))
-          ) : (
-            indexTiles.map((tile) => (
-              <IndexTileCard
-                key={tile.label}
-                tile={tile}
-                panelDate={panelDate}
-                spreadText={tile.label === '台指期貨夜盤' ? txfNightSpreadText : null}
-              />
-            ))
-          )}
+    <section className="space-y-3" aria-label="市場概況與風險">
+      {/* 緊湊區塊頭：移除舊巨型外框，改由下方 Row 1 指數 4 卡、Row 2 統計 4 卡、Row 3 深度脈絡 3 欄獨立平鋪 */}
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <div className="flex items-center gap-2">
+          <BarChart3 className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <h2 className="text-sm font-bold text-slate-100">市場概況與風險</h2>
         </div>
-        {indicesFailed && (
+        <div className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+          {commonScope && <HeaderMeta>{commonScope}</HeaderMeta>}
+          <HeaderMeta>資料日 {formatDate(panelDate ?? indices?.updatedAt)}</HeaderMeta>
+        </div>
+      </div>
+
+      {/* Row 1：四大指數（獨立扁平 #111319 卡片） */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {indicesLoading && !indices ? (
+          [1, 2, 3, 4].map((index) => (
+            <div key={index} className={panelClass('px-4 py-3.5')}>
+              <div className="h-4 w-24 animate-pulse rounded bg-white/[0.06]" />
+              <div className="mt-3 h-6 w-32 animate-pulse rounded bg-white/[0.05]" />
+              <div className="mt-2 h-3.5 w-28 animate-pulse rounded bg-white/[0.04]" />
+            </div>
+          ))
+        ) : (
+          indexTiles.map((tile) => (
+            <IndexTileCard
+              key={tile.label}
+              tile={tile}
+              panelDate={panelDate}
+              spreadText={tile.label === '台指期貨夜盤' ? txfNightSpreadText : null}
+            />
+          ))
+        )}
+      </div>
+      {indicesFailed && (
+        <div className={panelClass()}>
           <DataState
             kind="error"
             title="指數資料讀取失敗"
             code="market/indices"
             onRetry={() => refetchIndices()}
-            className="border-t border-[var(--border-subtle)] bg-[var(--bg-1)]"
           />
-        )}
-        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-1)] p-4">
-          {riskFailed ? (
-            <DataState kind="error" title="市場風險資料讀取失敗" hint="成交、籌碼與情緒指標暫時讀不到" code="market/risk" onRetry={() => refetchRisk()} />
-          ) : (
-            <MarketStatsRibbonClean risk={risk} panelDate={panelDate} isLoading={riskLoading} />
-          )}
         </div>
-      </div>
+      )}
 
-      <div className="sv-home-deferred-section grid items-start gap-4 xl:grid-cols-[minmax(360px,0.92fr)_minmax(420px,1.02fr)] 2xl:grid-cols-[minmax(460px,1.06fr)_minmax(420px,0.78fr)_minmax(340px,0.78fr)]">
+      {/* Row 2：市場統計 4 卡（獨立扁平 #111319 卡片） */}
+      {riskFailed ? (
+        <div className={panelClass('p-4')}>
+          <DataState kind="error" title="市場風險資料讀取失敗" hint="成交、籌碼與情緒指標暫時讀不到" code="market/risk" onRetry={() => refetchRisk()} />
+        </div>
+      ) : (
+        <MarketStatsRibbonClean risk={risk} panelDate={panelDate} isLoading={riskLoading} />
+      )}
+
+      {/* Row 3：3 欄 Bento 深度脈絡（1440px xl 即三欄並排：情緒｜期貨事件景氣｜最新消息） */}
+      <div className="sv-home-deferred-section grid items-start gap-3 lg:grid-cols-2 xl:grid-cols-3">
         {riskFailed ? (
-          <div className={panelClass('xl:self-stretch 2xl:col-span-2')}>
+          <div className={panelClass('xl:col-span-2 xl:self-stretch')}>
             <DataState
               kind="error"
               title="市場風險資料讀取失敗"
@@ -1073,20 +1105,20 @@ function MarketOverviewBlock() {
           </div>
         ) : (
           <>
-            {/* 兩欄高度對齊：左欄＝情緒（貪婪＋避險），右欄＝期貨法人＋國際事件＋景氣信號。
-                content-start：卡片照內容高度排，不被 grid 拉長留白。 */}
-            <div className={panelClass('grid content-start gap-4 p-4 xl:self-stretch')}>
+            <div className="flex min-w-0 flex-col gap-3">
               <FearGreedCard risk={risk} panelDate={panelDate} isLoading={riskLoading} />
               <HedgeSentimentCard risk={risk} panelDate={panelDate} isLoading={riskLoading} />
             </div>
-            <div className={panelClass('grid content-start gap-4 p-4 xl:self-stretch')}>
-              <MarketRiskDetailBreakdown risk={risk} isLoading={riskLoading} />
+            <div className="flex min-w-0 flex-col gap-3">
+              <div className={panelClass('grid content-start gap-4 p-4 xl:self-stretch')}>
+                <MarketRiskDetailBreakdown risk={risk} isLoading={riskLoading} />
+              </div>
               <GlobalEventContextCard risk={risk} isLoading={riskLoading} />
               <BusinessSignalCard risk={risk} isLoading={riskLoading} />
             </div>
           </>
         )}
-        <div className="grid gap-4 self-stretch xl:col-span-2 2xl:col-span-1">
+        <div className="flex min-w-0 flex-col self-stretch lg:col-span-2 xl:col-span-1">
           <NewsBlock embedded />
         </div>
       </div>
@@ -1137,7 +1169,7 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
     ? 'sv-home-glass-panel flex h-full min-h-0 flex-col overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'
     : panelClass('overflow-hidden')
   const gridClass = embedded
-    ? 'grid min-h-0 flex-1 auto-rows-fr bg-[#111216]'
+    ? 'grid min-h-0 flex-1 auto-rows-fr border-t border-[var(--border-subtle)] bg-[var(--bg-1)]'
     : 'grid gap-px bg-white/[0.06] md:grid-cols-2 xl:grid-cols-3'
 
   return (
@@ -1171,9 +1203,9 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
               rel="noopener noreferrer"
               className={cx(
                 embedded
-                  ? 'min-h-0 border-b border-white/[0.055] px-4 py-2.5 last:border-b-0'
+                  ? 'min-h-0 border-b border-[var(--border-subtle)] px-4 py-2.5 last:border-b-0'
                   : 'min-h-[126px] p-4',
-                'bg-[#111216] transition-colors hover:bg-[#151823]',
+                'bg-[var(--bg-1)] transition-colors hover:bg-[var(--bg-2)]',
               )}
             >
               <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
@@ -1201,7 +1233,7 @@ function isEventStatusText(text: unknown) {
 function GlobalEventContextCard({ risk, isLoading = false }: { risk: any; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <section className="min-w-0 border-t border-border pt-3" aria-label="全球事件風險脈絡載入中">
+      <section className={panelClass('min-w-0 p-4')} aria-label="全球事件風險脈絡載入中">
         <div className="h-4 w-32 animate-pulse rounded bg-white/[0.06]" />
         <div className="mt-3 grid grid-cols-3 gap-3">
           {[1, 2, 3].map((item) => <div key={item} className="h-9 animate-pulse rounded bg-white/[0.04]" />)}
@@ -1225,8 +1257,8 @@ function GlobalEventContextCard({ risk, isLoading = false }: { risk: any; isLoad
   const rawCode = [placeholder?.title, context.missingReason, status !== 'ok' ? status : null].filter(Boolean).join(' · ')
 
   return (
-    <section className="min-w-0 border-t border-border pt-3" title={`來源：${context.provider ?? 'GDELT'}`}>
-      <CardTitle icon={Globe2} title="全球事件風險脈絡" iconClass={isReady ? 'text-cyan-300' : 'text-muted-foreground'} />
+    <section className={panelClass('min-w-0 p-4')} title={`來源：${context.provider ?? 'GDELT'}`}>
+      <CardTitle icon={Globe2} title="全球事件風險脈絡" iconClass="text-muted-foreground" />
 
       <div className="mt-3 grid grid-cols-3 gap-3">
         <div>

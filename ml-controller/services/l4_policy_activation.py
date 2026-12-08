@@ -7,7 +7,8 @@ v2 policy, e.g. the cost objective. `l4-policy-risk-change-v1` adds named absent
 `trading:risk_config` fields (add-only, policy unchanged), e.g. C-1
 position.minCorrelationOverlap, which the Worker reads from KV only. `l4-policy-opb-schema-change-v1`
 replaces the OPB block of a v2 relative-arms (v2) policy with an explicit v3 selection block
-(every v3 knob written out; constraints, artifact and the rest of the policy unchanged).
+(every v3 knob written out; constraints, artifact and the rest of the policy unchanged), or
+the v3 block of a v3 policy with another one (e.g. D1b arm_reference_exposure_cap, 12/08).
 `l4-policy-fees-change-v1` adds named absent `trading:config.fees` fields (add-only, policy and
 risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on the commission net
 of the month-end rebate). One release stages a chain of them as P1..Pn
@@ -157,31 +158,53 @@ def opb_v3_migration(l4):
         'replaced_v2_arms': deepcopy(source_opb.get('arms')), 'v2_migration': deepcopy(source_opb.get('migration'))}
 
 
+# v3 knobs whose absence is a switch, not a default (absent arm_reference_exposure_cap: no D1b).
+OPB_V3_OPTIONAL_KEYS = frozenset({'arm_reference_exposure_cap'})
+
+
 def next_opb_policy(l4, opb):
-    """The v2 policy with its relative-arms OPB block replaced by the v3 block `opb`; identity recomputed.
+    """The v2 (or v3) policy with its OPB block replaced by the v3 block `opb`; identity recomputed.
 
     `opb` must write out every v3 knob (no code default stands in, the market proxy
-    included). `migration` and `approved_policy_identity` are derived, never supplied:
-    the migration record comes from the source v2 block (`opb_v3_migration`) and the
-    identity is recomputed. Everything outside the OPB block stays as it is.
+    included; OPB_V3_OPTIONAL_KEYS only when used). `migration` and `approved_policy_identity`
+    are derived, never supplied: from a v2 source the migration record comes from the v2
+    block (`opb_v3_migration`). A v3 source is no second schema change: the link may only
+    set, change or drop OPB_V3_OPTIONAL_KEYS, every other knob as the source has it; the
+    source keeps its migration record after its stored identity is checked.
+    Everything outside the OPB block stays as it is.
     """
     from services.l4_distribution_runtime import distribution_policy_identity
     from services.l4_opb_selection import (OPB_SCHEMA, OPB_SCHEMA_V3, V3_CONFIG_KEYS, is_v2, validate_arms,
                                            validate_constraints)
+    source_schema = (l4.get('opb') or {}).get('schema_version') if isinstance(l4, dict) else None
     if (not is_v2(l4) or l4.get('scope') != 'paper' or not isinstance(l4.get('opb'), dict)
-            or l4['opb'].get('schema_version') != OPB_SCHEMA):
+            or source_schema not in (OPB_SCHEMA, OPB_SCHEMA_V3)):
         raise _fail('opb_change_source_not_v2')
     if not isinstance(opb, dict) or opb.get('schema_version') != OPB_SCHEMA_V3:
         raise _fail('opb_change_target_not_v3')
-    required = V3_CONFIG_KEYS - {'approved_policy_identity', 'migration'}
-    if set(opb) - required:
+    allowed = V3_CONFIG_KEYS - {'approved_policy_identity', 'migration'}
+    required = allowed - OPB_V3_OPTIONAL_KEYS
+    if set(opb) - allowed:
         raise _fail('opb_change_unknown_or_derived_field')
     if required - set(opb):
         raise _fail('opb_change_field_missing:' + ','.join(sorted(required - set(opb))))
     if type(opb['enabled']) is not bool:
         raise _fail('opb_change_enabled')
     policy = deepcopy(l4)
-    policy['opb'] = {**deepcopy(opb), 'migration': opb_v3_migration(l4)}
+    if source_schema == OPB_SCHEMA_V3:
+        derived = {'approved_policy_identity', 'migration'}
+        kept = {k: v for k, v in l4['opb'].items() if k not in derived | OPB_V3_OPTIONAL_KEYS}
+        if ({k: v for k, v in opb.items() if k not in OPB_V3_OPTIONAL_KEYS} != kept
+                or {k: opb.get(k) for k in OPB_V3_OPTIONAL_KEYS} == {k: l4['opb'].get(k) for k in OPB_V3_OPTIONAL_KEYS}):
+            raise _fail('opb_change_v3_source_changes_only_optional_fields')
+        identity = l4['opb'].get('approved_policy_identity')
+        if (not isinstance(identity, str)
+                or identity != distribution_policy_identity(l4, l4['artifact']['l3_identity'])):
+            raise _fail('opb_change_source_identity')
+        migration = deepcopy(l4['opb'].get('migration'))
+    else:
+        migration = opb_v3_migration(l4)
+    policy['opb'] = {**deepcopy(opb), 'migration': migration}
     validate_constraints(policy['constraints'])
     validate_arms(policy)          # v3: validate_v3_config, then every arm
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])

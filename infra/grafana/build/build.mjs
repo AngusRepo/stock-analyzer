@@ -483,7 +483,9 @@ const ARM_MAPPINGS = [{ type: 'value', options: Object.fromEntries(Object.entrie
 const DAY_TIME = (field) => `$fromMillis($toMillis(${field} & 'T00:00:00.000Z') - ${8 * 3600_000})`
 /** offline_gate_decision (ml-controller model_artifact_registry): STRONG_PASS and PASS serve; WEAK_PASS is evidence only. */
 const SERVING_GATES = `['STRONG_PASS', 'PASS']`
-const GATE_VOCAB = { STRONG_PASS: ['強通過', 'ok'], PASS: ['通過', 'ok'], WEAK_PASS: ['弱通過', 'warn'], FAIL: ['未過', 'bad'], PENDING: ['待定', 'idle'] }
+const GATE_VOCAB = { STRONG_PASS: ['強通過', 'ok'], PASS: ['通過', 'ok'], WEAK_PASS: ['弱通過', 'warn'], FAIL: ['未過', 'bad'], PENDING: ['待定', 'idle'],
+  // 模型名冊: a published model with no registry row in the live run.
+  NO_RECORD: ['無紀錄', 'idle'] }
 /** The next monthly run in Taiwan time; the repo manifest's PAUSED reads 暫停 (the Worker then serves no date). */
 const NEXT_MONTHLY = `next_monthly_run.repo_desired_state = 'PAUSED' ? '暫停'
   : next_monthly_run.next_run_at ? $fromMillis($toMillis(next_monthly_run.next_run_at), '[M01]/[D01]', '+0800') : '—'`
@@ -499,9 +501,11 @@ function model(q) {
     kpi('OPB', [q(OPB, { root: `{ 'clip': summary.clip_rate, 'reward': summary.complete_receipts, 'days': summary.plan_days }`,
       columns: [N('clip', '被壓成一組'), N('reward', '可學 reward'), N('days', '計畫天數')] })], 15, 0, 5, 4, [
       { name: '被壓成一組', unit: 'percentunit', th: th([C.txt, null], [C.warn, 0.5]) }, { name: '可學 reward' }, { name: '計畫天數' }]),
+    // A model with no registry row in the live run is not a failed gate: it is counted apart (無紀錄), its own short value
+    // (a suffix on 閘門通過 would not fit two values side by side in 4 columns).
     kpi('模型', [q(ROSTER, { root: `{ 'pass': $string($count(rows[gate_decision in ${SERVING_GATES}])) & '／' & $string(model_count),
-      'next': ${NEXT_MONTHLY} }`,
-      columns: [S('pass', '閘門通過'), S('next', '下次月訓')] })], 20, 0, 4, 4, [{ name: '閘門通過' }, { name: '下次月訓' }]),
+      'none': $count(rows) - $count(rows[$type(gate_decision) = 'string']), 'next': ${NEXT_MONTHLY} }`,
+      columns: [S('pass', '閘門通過'), N('none', '無紀錄'), S('next', '下次月訓')] })], 20, 0, 4, 4, [{ name: '閘門通過' }, { name: '無紀錄' }, { name: '下次月訓' }]),
     { type: 'timeseries', title: 'Paper NAV 與加權指數', gridPos: gp(0, 4, 14, 9),
       description: '兩條線都以 90 天窗口第一天為 0%。加權指數收盤晚於 paper 快照，最後一天可能還沒有指數。',
       targets: [q(NAV, { root: `rows.{ 'time': ${DAY_TIME('date')}, 'nav': nav_return_pct, 'twii': twii_return_pct }`,
@@ -1059,12 +1063,13 @@ function model5(q) {
   const v4 = model(q)
   const [ret, excess, drawdown, opb, models, nav, armDays] = v4
   const kv = v4.find((panel) => panel.title === 'KV 設定漂移（7 天）')
-  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision, 'ic': ${IC_REF},
+  // A published model with no registry row in the live run (e.g. one first trained after it) reads 無紀錄, not blank.
+  const roster = table('模型名冊', q(ROSTER, { root: `rows.{ 'model': model_name, 'gate': gate_decision ? gate_decision : 'NO_RECORD', 'ic': ${IC_REF},
       'state': ($w := $lookup(${REGISTRY_WORDS}, state); $w ? $w : state ? state : '—'), 'version': '版本 ' & champion_version,
       'run': source_run_date ? '訓練資料 ' & source_run_date : '訓練資料 —' }`,
     columns: [S('model', '模型'), S('gate', '閘門'), S('ic', IC_REF_HEADER), S('state', '狀態'), S('version', '版本'), S('run', '訓練')] }),
     0, 14, 14, 7, { status: ['閘門'], vocabulary: GATE_VOCAB, ...SHORT_TABLE('狀態'), hidden: ['版本', '訓練'], details: { 模型: ['版本', '訓練'] },
-      desc: `上線中的模型名冊與各模型最近一次月訓的上線判定。${GATE_MEANING}狀態＝模型登錄表的狀態。點模型名稱看版本與訓練資料日。` })
+      desc: `上線中的模型名冊與各模型最近一次月訓的上線判定。${GATE_MEANING}狀態＝模型登錄表的狀態。閘門寫「無紀錄」＝上線那次月訓的登錄表裡找不到這個模型的紀錄，IC 與狀態也就沒有值。點模型名稱看版本與訓練資料日。` })
   roster.fieldConfig.overrides.push(IC_GREY)
   // One bar per arm with a mean reward, in the arms' order; an arm without one (a new context: 0 samples) is no bar.
   const opbBars = q(OPB, { columns: [S('name', 'name'), N('reward', '平均 reward'), S('arm', 'arm')],
@@ -1509,12 +1514,14 @@ function model6(q) {
   return [ledger, seal, guard, sealDays, ...panels.filter((panel) => !lines.includes(panel)), serving, ...rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)]
 }
 
-/** The monthly roster selection (r33_roster_selection_v1, learning 0076): the 16 candidates sit one exam, the gates in order
+/** The monthly roster selection (r33_roster_selection_v1, learning 0076): every candidate (the families and the
+ * allow-listed challengers, alphaModelRoster R33_SLOT_ALPHA_MODELS) sits one exam, the gates in order
  * 預檢 (challengers: can the market block be full-fit) → 有沒有 OOF → 洩漏 → 訊號 → 尾段; the ones passing all of them
- * (passed_all_gates) go into the roster (in_roster) when the equal-weight composite passes too. Planned
- * until 0076 is applied and the roster route serves latest_roster_selection; then 'plan:roster-selection' becomes ROSTER.
+ * (passed_all_gates) start a bidirectional stepwise (receipt v2, Wei 2026-12-06) whose result goes into the roster
+ * (in_roster) when the equal-weight composite passes too; a passer the stepwise took out is stepwise_removed.
+ * The roster route serves latest_roster_selection (0076 applied, read back 12/06).
  * Reason codes are the roster owner's (stable, only added to); a code without words here reads 其他原因. */
-const ROSTER_SELECTION = 'plan:roster-selection'
+const ROSTER_SELECTION = ROSTER
 const SELECTION_WORDS = {
   // block_precheck reasons are 'code:detail'; the code is the part before the first colon.
   precheck: { market_challenger_precheck_not_servable: '不是可上線的挑戰者', market_challenger_precheck_failed: '預檢執行失敗',
@@ -1537,19 +1544,20 @@ const round3 = (v) => `$string($round(${v}, 3))`
 const gateCell = (value, passed, kind, reason) => `($type(${value}) = 'number' ? (${passed} = true ? 'ok|' : ${passed} = false ? 'bad|' : 'na|') & ${round3(value)}
   : ${passed} = false ? 'bad|' & ${words(kind, reason)} : 'na|沒考')`
 const PRECHECK_WORD = `${words('precheck', `$substringBefore(block_precheck_reason ? block_precheck_reason : '', ':')`)}`
-const CANDIDATE_WHY = `(in_roster = true ? '—' : passed_all_gates = true ? '各關都過，組合驗收沒過'
+const CANDIDATE_WHY = `(in_roster = true ? '—' : stepwise_removed = true ? '各關都過，逐步挑選時移出' : passed_all_gates = true ? '各關都過，組合驗收沒過'
     : first_failed_gate = 'block_precheck' ? '預檢：' & ${PRECHECK_WORD} : first_failed_gate = 'no_oof' ? '沒有 OOF 預測' : $join([
     leakage_passed = false ? '洩漏：' & $join([leakage_folds[passed = false].(fold_id & ' ' & ${words('leakage', 'reason')})], '、') : [],
     signal_passed = false ? '訊號：' & $join([$split(signal_reason ? signal_reason : '', '+').${words('signal', '$')}], '、') : [],
     tail_guard_passed = false ? '尾段：' & ${words('tail', 'tail_guard_reason')} : []], '；'))`
-const SELECTION_DESC = '每月 16 個候選（7 個主力模型＋9 個挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測'
+const SELECTION_DESC = '每月所有候選（主力模型＋挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測'
   + ' → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。'
-  + '各關都過、且這些模型等權組合的驗收也過，才進名冊（入選）。'
+  + '各關都過的候選再做雙向逐步挑選：從全部過關的模型出發，輪流試移出、加入，只有讓等權組合的每日 IC 明確變好（差值 HAC90 下界 > 0）且扣成本後不明確變差（差值 HAC90 上界 ≥ 0）的一步才採用；'
+  + '最後留下的這組模型，等權組合的驗收也過，才進名冊（入選）。'
 function rosterSelection6(q, y) {
   const result = bgKpi('月訓選模', [q(ROSTER_SELECTION, { root: `($r := ${SEL}; $s := $r.selection; {
       'result': $exists($r) = false ? 'na|尚未接資料' : $r.available != true ? ($r.reason = 'no_selection_row' ? 'na|還沒有紀錄' : 'bad|讀取失敗')
         : $s.evidence_parse_error or $s.schema_supported = false ? 'bad|紀錄無法解讀' : $s.status = 'selected' ? 'ok|入選 ' & $string($count($s.selected)) & '／' & $string($count($s.candidates))
-        : 'bad|保守失敗' & ($s.serving_kept.cohort_id ? '，沿用 ' & $s.serving_kept.cohort_id : ''),
+        : 'bad|保守失敗' & ($count($s.serving_kept.model_order) > 0 ? '，沿用原本 ' & $string($count($s.serving_kept.model_order)) & ' 個模型' : ''),
       'cutoff': $s.knowledge_cutoff_date ? $substring($s.knowledge_cutoff_date, 5, 2) & '/' & $substring($s.knowledge_cutoff_date, 8, 2) : '—',
       'days': ${orNone('$s.signal_days')} })`, columns: [S('result', '結果'), S('cutoff', '資料截止'), N('days', '訊號天數')] })], 0, y, 7, 5,
   [{ name: '結果', mappings: TONE6 }, { name: '資料截止', th: NEUTRAL }, { name: '訊號天數', th: NEUTRAL, mappings: noneMapping('—', C.idle) }],
@@ -1581,7 +1589,7 @@ function rosterSelection6(q, y) {
   columns: [S('model', '模型'), S('kind', '類別'), S('pre', '預檢'), S('oof', 'OOF'), S('leak', '洩漏'), S('ic', '平均 IC'), S('padj', '校正後 p'), S('lower', 'HAC90 下界'),
     S('tail', '尾段上界'), S('sel', '入選'), S('why', '沒過的原因')] }), 0, y + 5, 24, tableUnits(16),
   { empty: '還沒有月訓選模紀錄', wd: { 類別: 72, 預檢: 64, OOF: 64, 洩漏: 120, '平均 IC': 84, '校正後 p': 96, 'HAC90 下界': 104, 尾段上界: 92, 入選: 72 },
-    desc: `${SELECTION_DESC}每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、且組合驗收通過）。`
+    desc: `${SELECTION_DESC}每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、逐步挑選後留下、且組合驗收通過）；各關都過卻被逐步挑選移出的，原因寫「逐步挑選時移出」。`
       + '平均 IC＝每日池內 Spearman IC 的平均；校正後 p＝Romano–Wolf 多重檢定校正後的 p 值（≤ 0.10 過）；HAC90 下界／尾段上界＝90% HAC 信賴區間的下界／上界。沒過的原因列出每一個沒過的關。' })
   exam.fieldConfig.overrides.push(...['預檢', 'OOF', '洩漏', '校正後 p', 'HAC90 下界', '尾段上界', '入選'].map((name) => ({ matcher: { id: 'byName', options: name },
     properties: [{ id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } }, { id: 'mappings', value: TONE6 }] })))

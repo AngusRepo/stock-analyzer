@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import test from 'node:test'
 import {
   deriveStockTechnicalDailyFeatures,
+  deriveStockTechnicalMarketBenchmark,
   materializeStockTechnicalStrategyScores,
+  stockTechnicalRegimeGate,
 } from './stockTechnicalStrategyMaterialization'
 import {
   assessCandidateAgainstStrategySpecs,
@@ -144,15 +147,14 @@ const baseSpec: StrategySpec = {
   })
 
   const telemetry = materializeStockTechnicalStrategyScores([winner, nearMiss, mid, low], {
-    marketRegime: {
+    marketBenchmark: {
       source: 'equal_weight_close_return_proxy',
       latestDate: '2026-06-25',
-      mkt1: true,
-      mkt2: true,
       marketRet63: 0,
       marketRet126: 0,
       marketRet252: 0,
     },
+    hmmRegimeFamily: 'bull',
   })
 
   assert.equal(telemetry.signalCoverage.stockTechS01Signal, 1)
@@ -202,18 +204,17 @@ const baseSpec: StrategySpec = {
   })
 
   const telemetry = materializeStockTechnicalStrategyScores(dailyCandidates, {
-    marketRegime: {
+    marketBenchmark: {
       source: 'equal_weight_close_return_proxy',
       latestDate: '2026-07-29',
-      mkt1: true,
-      mkt2: true,
       marketRet63: 0.02,
       marketRet126: 0.05,
       marketRet252: 0.08,
     },
+    hmmRegimeFamily: 'bull',
   })
 
-  assert.equal(telemetry.method, 'stock_technical_strategy12_daily_materialization_v3')
+  assert.equal(telemetry.method, 'stock_technical_strategy12_daily_materialization_v4')
   for (const suffix of suffixes) {
     const scoreKey = `stockTechS${suffix}Score`
     const signalKey = `stockTechS${suffix}Signal`
@@ -327,15 +328,14 @@ const baseSpec: StrategySpec = {
     stockTechS10PreDecline: 0.02 + index * 0.01,
   }))
   materializeStockTechnicalStrategyScores([triggerWinner, ...peers], {
-    marketRegime: {
+    marketBenchmark: {
       source: 'equal_weight_close_return_proxy',
       latestDate: '2026-07-29',
-      mkt1: true,
-      mkt2: true,
       marketRet63: 0,
       marketRet126: 0,
       marketRet252: 0,
     },
+    hmmRegimeFamily: 'bull',
   })
   for (const suffix of ['03', '05', '07', '08', '10']) {
     assert.equal(
@@ -351,15 +351,14 @@ const baseSpec: StrategySpec = {
     stockTechPrevClose: 127,
   })
   materializeStockTechnicalStrategyScores([s9Winner, ...peers], {
-    marketRegime: {
+    marketBenchmark: {
       source: 'equal_weight_close_return_proxy',
       latestDate: '2026-07-29',
-      mkt1: true,
-      mkt2: true,
       marketRet63: 0,
       marketRet126: 0,
       marketRet252: 0,
     },
+    hmmRegimeFamily: 'bull',
   })
   assert.equal(
     s9Winner.raw_signals.technicalIndicators.stockTechS09Signal,
@@ -418,3 +417,86 @@ const baseSpec: StrategySpec = {
   assert((features.stockTechS10GapUpAtr ?? 0) >= 0.10)
   assert((features.stockTechS10PreDecline ?? 0) >= 0.08)
 }
+// The S1-S11 market filters read the ml-service HMM family the screener's L1 veto uses, not a second
+// equal-weight MA regime; a missing or unknown family closes them instead of defaulting to allow.
+function hmmGateFixture() {
+  const winner = candidate('9981', {
+    stockTechHistoryDays: 260, stockTechLatestClose: 130, stockTechTurnover20: 1_000_000,
+    stockTechMa50: 100, stockTechMa100: 90, stockTechMa200: 80, stockTechMa50Ago20: 90, stockTechHhPrev55: 120,
+    stockTechHighPos252: 0.96, stockTechReturn126: 0.7, stockTechReturn63: 0.3, stockTechReturn63Prev1: 0.28,
+    stockTechMom12_1: 0.6, stockTechVr20: 2.1, stockTechNatr20: 0.02,
+  })
+  const peers = [0.1, -0.05, 0.02, -0.1].map((ret, index) => candidate(`998${index + 2}`, {
+    stockTechHistoryDays: 260, stockTechLatestClose: 70, stockTechTurnover20: 900_000 - index * 100_000,
+    stockTechReturn126: ret, stockTechReturn63: ret / 2, stockTechReturn63Prev1: ret / 2,
+    stockTechMom12_1: ret, stockTechVr20: 0.8, stockTechNatr20: 0.05,
+  }))
+  return { winner, all: [winner, ...peers] }
+}
+
+const benchmark = {
+  source: 'equal_weight_close_return_proxy' as const,
+  latestDate: '2026-12-07',
+  marketRet63: 0,
+  marketRet126: 0,
+  marketRet252: 0,
+}
+
+test('stockTechnicalRegimeGate maps the HMM family: bear closes mkt1/mkt2, unknown fails closed', () => {
+  for (const family of ['bull', 'sideways', 'volatile'] as const) {
+    assert.deepEqual(stockTechnicalRegimeGate(family),
+      { source: 'ml_service_hmm', family, mkt1: true, mkt2: true, status: 'open' })
+  }
+  assert.deepEqual(stockTechnicalRegimeGate('bear'),
+    { source: 'ml_service_hmm', family: 'bear', mkt1: false, mkt2: false, status: 'blocked_by_hmm_family' })
+  for (const missing of [undefined, null, '', 'unknown', 'all', 'bull_market', 'BULL']) {
+    assert.deepEqual(stockTechnicalRegimeGate(missing),
+      { source: 'ml_service_hmm', family: null, mkt1: false, mkt2: false, status: 'hmm_regime_missing' })
+  }
+})
+
+test('S1 (mkt2) and S2 (mkt1) signals follow the HMM family, not an equal-weight MA regime', () => {
+  for (const family of ['bull', 'sideways', 'volatile']) {
+    const { winner, all } = hmmGateFixture()
+    const telemetry = materializeStockTechnicalStrategyScores(all, { marketBenchmark: benchmark, hmmRegimeFamily: family })
+    assert.equal(telemetry.regimeGate.status, 'open')
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechMarketMkt1, 1)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechMarketMkt2, 1)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechS01Signal, 1, `S1 must fire under HMM ${family}`)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechS02Signal, 1, `S2 must fire under HMM ${family}`)
+  }
+  const bear = hmmGateFixture()
+  const bearTelemetry = materializeStockTechnicalStrategyScores(bear.all, { marketBenchmark: benchmark, hmmRegimeFamily: 'bear' })
+  assert.equal(bearTelemetry.regimeGate.status, 'blocked_by_hmm_family')
+  assert.equal(bear.winner.raw_signals.technicalIndicators.stockTechS01Signal, 0)
+  assert.equal(bear.winner.raw_signals.technicalIndicators.stockTechS02Signal, 0)
+  assert.equal(bear.winner.raw_signals.technicalIndicators.stockTechS01Admission, 0)
+  assert.equal(bearTelemetry.signalCoverage.stockTechS01Signal, undefined)
+})
+
+test('a missing HMM family closes every market-filtered signal instead of defaulting to allow', () => {
+  for (const options of [{}, { marketBenchmark: benchmark }, { marketBenchmark: benchmark, hmmRegimeFamily: null }]) {
+    const { winner, all } = hmmGateFixture()
+    const telemetry = materializeStockTechnicalStrategyScores(all, options)
+    assert.equal(telemetry.regimeGate.status, 'hmm_regime_missing')
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechMarketMkt1, 0)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechMarketMkt2, 0)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechS01Signal, 0)
+    assert.equal(winner.raw_signals.technicalIndicators.stockTechS02Signal, 0)
+  }
+})
+
+test('the equal-weight benchmark only feeds relative strength and carries no regime flags', () => {
+  const series = [0, 1, 2].map((offset) => Array.from({ length: 260 }, (_, index) => {
+    const close = 100 - index * 0.1 + offset
+    return { date: new Date(Date.UTC(2025, 0, 1 + index)).toISOString().slice(0, 10), open: close, high: close, low: close, close, volume: 1_000 }
+  }))
+  const derived = deriveStockTechnicalMarketBenchmark(series)
+  assert.equal(derived.source, 'equal_weight_close_return_proxy')
+  assert(!('mkt1' in derived) && !('mkt2' in derived), 'benchmark must not decide the market regime')
+  assert(derived.marketRet63 != null && derived.marketRet63 < 0)
+  // A falling equal-weight index (below its MA200) no longer blocks entries while the HMM family is bull.
+  const { winner, all } = hmmGateFixture()
+  materializeStockTechnicalStrategyScores(all, { marketBenchmark: { ...derived, marketRet63: 0, marketRet126: 0 }, hmmRegimeFamily: 'bull' })
+  assert.equal(winner.raw_signals.technicalIndicators.stockTechS01Signal, 1)
+})

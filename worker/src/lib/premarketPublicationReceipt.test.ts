@@ -56,6 +56,22 @@ test('R33 receipt closes without the optional R33 counts when they are zero',asy
   input.publication=signed(input.publication)
   await verifyPublicationReceipt(input)
 })
+test('R33 receipt admits an unlocked held name outside the seed optimized on its projected E-hat',async()=>{
+  const input=r33Fixture()
+  input.plan.targets['9999']={weight:0,current_weight:.1,locked:false,expected_return_gross:-.004,r33:{role:'holding_outside_pool'}}
+  await verifyPublicationReceipt(input)
+  input.plan.targets['9999'].weight=.06
+  await verifyPublicationReceipt(input)
+})
+for(const fault of ['no_ehat','not_outside_role','added'])
+  test('reject an unlocked R33 held name outside the seed: '+fault,async()=>{
+    const input=r33Fixture()
+    input.plan.targets['9999']={weight:.05,current_weight:.1,locked:false,expected_return_gross:.002,r33:{role:'holding_outside_pool'}}
+    if(fault==='no_ehat')input.plan.targets['9999'].expected_return_gross=null
+    if(fault==='not_outside_role')input.plan.targets['9999'].r33.role='pool'
+    if(fault==='added')input.plan.targets['9999'].weight=.12
+    await assert.rejects(verifyPublicationReceipt(input),/premarket_serving_receipt_closure_mismatch/)
+  })
 test('a non-R33 plan still rejects a held name outside the rows',async()=>{
   const input=r33Fixture();delete input.plan.r33_projection
   await assert.rejects(verifyPublicationReceipt(input),/premarket_serving_receipt_closure_mismatch/)

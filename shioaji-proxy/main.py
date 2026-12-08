@@ -24,11 +24,13 @@ import threading
 import math
 import json
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Header, HTTPException
+import sys
 from pydantic import BaseModel
 
 # ── 環境變數 ────────────────────────────────────────────────────────────────
@@ -41,10 +43,28 @@ ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
 STOP_BREACH_WEBHOOK_URL = os.environ.get("STOP_BREACH_WEBHOOK_URL", "").strip()
 STOP_BREACH_WEBHOOK_TOKEN = os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", SERVICE_TOKEN).strip()
 
+# KBAR-NOTRADE-1208: Cloud Run stdout is a pipe, so print() was block-buffered and log times were
+# flush times (the 12/07 restart looked like 53 s; stderr shows the Tick subscribe ~0.7 s after start).
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+_PROCESS_STARTED_MONOTONIC = time.monotonic()
+
+
+def log_phase(phase: str, **fields) -> None:
+    """Startup / shutdown phase timing, seconds since process start."""
+    extra = " ".join(f"{k}={v}" for k, v in fields.items())
+    print(f"[Phase] {phase} t+{time.monotonic() - _PROCESS_STARTED_MONOTONIC:.3f}s {extra}".rstrip(), flush=True)
+
+
 # ── 全域狀態 ────────────────────────────────────────────────────────────────
 api = None
 connected = False
 last_ticks: dict[str, dict] = {}   # symbol → latest tick data
+# KBAR-NOTRADE-1208: latest real (non-simtrade) trade tick per symbol; the volume accounting reads this.
+last_trade_ticks: dict[str, dict] = {}
+simtrade_ticks_excluded: dict[str, int] = {}
 last_bidasks: dict[str, dict] = {}
 last_odd_bidasks: dict[str, dict] = {}
 minute_bars: dict[str, deque] = defaultdict(lambda: deque(maxlen=360))
@@ -54,6 +74,14 @@ subscribed: set[str] = set()
 # When each board-lot Tick subscription last succeeded (TW ISO time). Streaming minute bars
 # only cover ticks after this moment, so a value after 09:00:00 means the opening auction was missed.
 tick_subscribed_at: dict[str, str] = {}
+# KBAR-NOTRADE-1208: broker session epoch and generation of each board-lot Tick subscription.
+# The generation changes on every new Tick subscribe, reconnect (epoch) and process restart (instance id).
+PROCESS_INSTANCE_ID = uuid.uuid4().hex[:12]
+tick_subscription_epoch: dict[str, int] = {}
+tick_subscription_generation: dict[str, str] = {}
+_tick_subscribe_seq = 0
+# KBAR-NOTRADE-1208: bars restored from the bar store after a restart, per symbol (today only).
+restored_bar_meta: dict[str, dict] = {}
 bidask_subscribed: set[str] = set()
 odd_bidask_subscribed: set[str] = set()
 watched_orderbook_symbols: dict[str, float] = {}
@@ -358,9 +386,20 @@ def _tick_event_datetime(value) -> datetime:
     return dt if dt is not None else get_tw_now()
 
 
+def record_stock_tick(symbol: str, tick: dict) -> None:
+    """Caller holds _state_lock. last_ticks keeps every tick (quotes, heartbeat, liveness, stop latch as before);
+    minute bars and the volume accounting take real trades only."""
+    last_ticks[symbol] = tick
+    if tick.get("simtrade"):
+        simtrade_ticks_excluded[symbol] = simtrade_ticks_excluded.get(symbol, 0) + 1
+        return
+    last_trade_ticks[symbol] = tick
+    update_minute_bar(symbol, tick)
+
+
 def update_minute_bar(symbol: str, tick: dict) -> None:
     price = tick.get("price")
-    if price is None:
+    if price is None or tick.get("simtrade"):
         return
     event_time = _tick_event_datetime(tick.get("timestamp"))
     if not _regular_session_wall_clock(event_time):
@@ -377,6 +416,7 @@ def update_minute_bar(symbol: str, tick: dict) -> None:
         bar["last_event_at"] = tick.get("updated_at")
         bar["session_epoch"] = tick.get("session_epoch")
         return
+    completed_previous = bool(bars)
     bars.append({
         "ts": bucket.isoformat(),
         "open": float(price),
@@ -388,21 +428,505 @@ def update_minute_bar(symbol: str, tick: dict) -> None:
         "session_epoch": tick.get("session_epoch"),
         "source": "streaming_tick_accumulator",
     })
+    if completed_previous:
+        mark_bar_store_dirty(symbol)
+
+
+def _int_or_none(value) -> int | None:
+    try:
+        return None if value is None else int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def stream_live_max_age_seconds() -> float:
+    return _env_float("SHIOAJI_STREAM_LIVE_MAX_AGE_SECONDS", 60.0, 5.0, 600.0)
+
+
+def _aware_iso(value) -> str | None:
+    """Shioaji tick datetimes are naive TW local time; expose them with +08:00."""
+    dt = parse_quote_time(value)
+    return dt.isoformat() if dt is not None else None
+
+
+def _last_symbol_callback(symbol: str) -> tuple[datetime | None, int | None]:
+    """Latest Tick or board-lot BidAsk receive time for the symbol and its epoch (caller holds _state_lock)."""
+    best: tuple[datetime | None, int | None] = (None, None)
+    for entry in (last_ticks.get(symbol), last_bidasks.get(symbol)):
+        if not entry:
+            continue
+        received = parse_quote_time(entry.get("updated_at"))
+        if received is not None and (best[0] is None or received > best[0]):
+            best = (received, _int_or_none(entry.get("session_epoch")))
+    return best
+
+
+def streaming_kbars_snapshot(symbol: str, start: str, end: str, limit: int) -> tuple[list[dict], dict]:
+    """Completed bars plus Tick-stream continuity evidence, read under one lock.
+
+    `pending_volume` is the volume of in-range bars not yet completed, so a reader can check
+    sum(completed volume) + pending_volume == last_tick_total_volume against the same snapshot.
+    """
+    now = get_tw_now()
+    now_bucket = now.replace(second=0, microsecond=0)
+    with _state_lock:
+        rows = [dict(row) for row in minute_bars.get(symbol, ())]
+        last_tick = dict(last_trade_ticks.get(symbol) or {})
+        last_callback_at, last_callback_epoch = _last_symbol_callback(symbol)
+        simtrade_excluded = simtrade_ticks_excluded.get(symbol, 0)
+        continuity = {
+            "snapshot_at": now.isoformat(timespec="milliseconds"),
+            # Bars starting at/after this minute are in-progress (counted in pending_volume, not returned).
+            "completed_before": now_bucket.isoformat(),
+            "subscribed_at": tick_subscribed_at.get(symbol),
+            "subscription_epoch": tick_subscription_epoch.get(symbol),
+            "subscription_generation": tick_subscription_generation.get(symbol),
+            "session_epoch": _session_epoch,
+            "process_instance": PROCESS_INSTANCE_ID,
+            # Per-symbol: the Tick subscription exists and this symbol had a Tick or board-lot BidAsk
+            # callback in the current epoch within stream_live_max_age_seconds().
+            "stream_live": bool(
+                connected and _quote_session_up and not _process_poisoned and symbol in subscribed
+                and last_callback_at is not None and last_callback_epoch == _session_epoch
+                and (now - last_callback_at).total_seconds() <= stream_live_max_age_seconds()
+            ),
+            # Receive time of the latest Tick/board-lot BidAsk callback for this symbol: proof the stream
+            # was still delivering after a given minute even when nothing traded.
+            "last_callback_at": last_callback_at.isoformat(timespec="milliseconds") if last_callback_at else None,
+            "last_callback_epoch": last_callback_epoch,
+            "last_tick_total_volume": _int_or_none(last_tick.get("total_volume")),
+            "last_tick_ts": _aware_iso(last_tick.get("timestamp")),
+            "last_tick_epoch": _int_or_none(last_tick.get("session_epoch")),
+            "simtrade_ticks_excluded": simtrade_excluded,
+            # Bars restored from the bar store after a restart (rows carry "restored": true).
+            "restored": (dict(restored_bar_meta[symbol])
+                         if start <= str((restored_bar_meta.get(symbol) or {}).get("trade_date") or "") <= end
+                         else None),
+        }
+    completed = []
+    pending_volume = 0
+    pending_bars = 0
+    for row in rows:
+        dt = parse_quote_time(row.get("ts"))
+        if dt is None:
+            continue
+        trade_date = dt.date().isoformat()
+        if not start <= trade_date <= end:
+            continue
+        if dt >= now_bucket:
+            pending_volume += int(row.get("volume") or 0)
+            pending_bars += 1
+            continue
+        completed.append({**row, "completed": True})
+    capped = completed[-max(1, min(int(limit), 5000)):]
+    continuity["pending_volume"] = pending_volume
+    continuity["pending_bars"] = pending_bars
+    continuity["truncated_bars"] = len(completed) - len(capped)
+    return capped, continuity
 
 
 def completed_streaming_bars(symbol: str, start: str, end: str, limit: int) -> list[dict]:
-    now_bucket = get_tw_now().replace(second=0, microsecond=0)
+    return streaming_kbars_snapshot(symbol, start, end, limit)[0]
+
+
+# ── KBAR-NOTRADE-1208: streaming bar store (one object per symbol per day) ───────
+# Off unless PROXY_BAR_STORE_BUCKET is set. Writes run on one background thread (coalesced per
+# symbol) and never block the tick handler; failures are logged and ignored. Reads happen once per
+# symbol per day per process, right before its Tick subscription, and fall back to an empty cache.
+BAR_STORE_SCHEMA = "proxy-streaming-bars-v1"
+
+
+def bar_store_bucket() -> str:
+    return os.environ.get("PROXY_BAR_STORE_BUCKET", "").strip()
+
+
+def bar_store_prefix() -> str:
+    return os.environ.get("PROXY_BAR_STORE_PREFIX", "proxy-streaming-bars").strip().strip("/")
+
+
+def bar_store_object_name(trade_date: str, symbol: str) -> str:
+    return f"{bar_store_prefix()}/{trade_date}/{symbol}.json"
+
+
+class GcsJsonBarStore:
+    """Minimal GCS JSON API client using the Cloud Run metadata token (no extra dependency)."""
+
+    _METADATA_TOKEN_URL = (
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+    )
+
+    def __init__(self, bucket: str, timeout: float = 3.0):
+        self.bucket = bucket
+        self.timeout = timeout
+        self._token: str | None = None
+        self._token_expires = 0.0
+
+    def _auth(self) -> str:
+        if self._token is None or time.time() >= self._token_expires:
+            req = urllib.request.Request(self._METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"})
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                payload = json.loads(res.read().decode("utf-8"))
+            self._token = str(payload["access_token"])
+            self._token_expires = time.time() + max(60.0, float(payload.get("expires_in") or 300) - 60.0)
+        return self._token
+
+    def write(self, name: str, text: str, if_generation_match: int | None = None) -> int | None:
+        """Upload; returns the new object generation. if_generation_match=0 means create-only."""
+        from urllib.parse import quote
+        import urllib.error
+        url = (f"https://storage.googleapis.com/upload/storage/v1/b/{quote(self.bucket, safe='')}/o"
+               f"?uploadType=media&name={quote(name, safe='')}")
+        if if_generation_match is not None:
+            url += f"&ifGenerationMatch={int(if_generation_match)}"
+        req = urllib.request.Request(url, data=text.encode("utf-8"), method="POST", headers={
+            "Authorization": f"Bearer {self._auth()}", "Content-Type": "application/json",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                meta = json.loads(res.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 412:
+                raise BarStorePreconditionFailed(name) from exc
+            raise
+        return _int_or_none(meta.get("generation"))
+
+    def read(self, name: str) -> tuple[str | None, int | None]:
+        """Returns (text, generation), or (None, None) when the object does not exist."""
+        from urllib.parse import quote
+        import urllib.error
+        url = (f"https://storage.googleapis.com/storage/v1/b/{quote(self.bucket, safe='')}/o/"
+               f"{quote(name, safe='')}?alt=media")
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._auth()}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
+                return res.read().decode("utf-8"), _int_or_none(res.headers.get("x-goog-generation"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None, None
+            raise
+
+
+class BarStorePreconditionFailed(Exception):
+    """Another writer (a newer instance) changed the object since this process last wrote or read it."""
+
+
+_bar_store_client = None  # tests inject a fake with write(name, text) / read(name)
+_bar_store_lock = threading.Lock()
+_bar_store_dirty: set[str] = set()
+_bar_store_wakeup = threading.Event()
+_bar_store_thread: threading.Thread | None = None
+bar_store_stats: dict[str, object] = {"writes": 0, "write_failures": 0, "last_write_error": None,
+                                      "restores": 0, "read_failures": 0, "last_read_error": None,
+                                      "superseded_skips": 0}
+# Object generation this process last wrote or read, per object name (for the SIGTERM precondition).
+_bar_store_generations: dict[str, int] = {}
+
+
+def bar_store_client():
+    global _bar_store_client
+    bucket = bar_store_bucket()
+    if not bucket:
+        return None
+    if _bar_store_client is None:
+        _bar_store_client = GcsJsonBarStore(bucket)
+    return _bar_store_client
+
+
+def mark_bar_store_dirty(symbol: str) -> None:
+    """Called from the tick handler: O(1), no I/O."""
+    global _bar_store_thread
+    if not bar_store_bucket():
+        return
+    with _bar_store_lock:
+        _bar_store_dirty.add(symbol)
+        if _bar_store_thread is None or not _bar_store_thread.is_alive():
+            _bar_store_thread = threading.Thread(target=_bar_store_writer_loop, name="bar-store-writer", daemon=True)
+            _bar_store_thread.start()
+    _bar_store_wakeup.set()
+
+
+def bar_store_payload(symbol: str) -> dict | None:
+    """Today's completed bars plus the cumulative volume they should add up to, read under one lock."""
+    now = get_tw_now()
+    now_bucket = now.replace(second=0, microsecond=0)
+    trade_date = now.date().isoformat()
     with _state_lock:
         rows = [dict(row) for row in minute_bars.get(symbol, ())]
-    completed = []
+        last_tick = dict(last_trade_ticks.get(symbol) or {})
+        restored = dict(restored_bar_meta.get(symbol) or {})
+        subscribed_at = tick_subscribed_at.get(symbol)
+        generation = tick_subscription_generation.get(symbol)
+        epoch = _session_epoch
+    completed, in_progress_volume = [], 0
     for row in rows:
         dt = parse_quote_time(row.get("ts"))
-        if dt is None or dt >= now_bucket:
+        if dt is None or dt.date().isoformat() != trade_date:
             continue
-        trade_date = dt.date().isoformat()
-        if start <= trade_date <= end:
-            completed.append({**row, "completed": True})
-    return completed[-max(1, min(int(limit), 5000)):]
+        if dt >= now_bucket:
+            in_progress_volume += int(row.get("volume") or 0)
+        else:
+            completed.append(row)
+    if not completed:
+        return None
+    tick_dt = parse_quote_time(last_tick.get("timestamp"))
+    total = _int_or_none(last_tick.get("total_volume"))
+    if tick_dt is not None and tick_dt.date().isoformat() == trade_date and total is not None:
+        total_through = total - in_progress_volume
+    else:
+        total_through = _int_or_none(restored.get("total_volume_through"))
+    return {
+        "schema": BAR_STORE_SCHEMA,
+        "symbol": symbol,
+        "trade_date": trade_date,
+        "written_at": now.isoformat(timespec="milliseconds"),
+        "completed_before": now_bucket.isoformat(),
+        "bars": completed,
+        # Exchange cumulative volume through the last completed bar (the in-progress minute excluded).
+        "total_volume_through": total_through,
+        "process_instance": PROCESS_INSTANCE_ID,
+        "session_epoch": epoch,
+        "subscription_generation": generation,
+        "subscribed_at": subscribed_at,
+        # First subscription of the restore chain: a restored process keeps its predecessor's start.
+        "origin_subscribed_at": restored.get("origin_subscribed_at") or subscribed_at,
+    }
+
+
+BAR_STORE_SYMBOLS_KEY = "_symbols"
+BAR_STORE_RESTORE_FROM_MINUTE = 9 * 60 + 1  # before 09:01 there is nothing of today's session to restore
+
+
+def _bar_store_record_failure(kind: str, label: str, exc: Exception) -> None:
+    with _bar_store_lock:
+        bar_store_stats[f"{kind}_failures"] = int(bar_store_stats[f"{kind}_failures"]) + 1
+        bar_store_stats[f"last_{kind}_error"] = f"{type(exc).__name__}:{str(exc)[:120]}"
+    print(f"[BarStore] {kind} failed: {label} {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+
+
+def _bar_store_write(name: str, payload: dict, timeout: float | None = None, guarded: bool = False) -> None:
+    """guarded (SIGTERM flush): write only if nobody changed the object since this process last wrote/read it
+    (ifGenerationMatch; 0 = only if absent), so an old instance never overwrites a newer instance's object."""
+    client = bar_store_client()
+    text = json.dumps(payload, separators=(",", ":"))
+    with _bar_store_lock:
+        precondition = _bar_store_generations.get(name, 0) if guarded else None
+    previous = getattr(client, "timeout", None)
+    if timeout is not None and previous is not None:
+        client.timeout = max(0.2, min(previous, timeout))
+    try:
+        generation = client.write(name, text, if_generation_match=precondition)
+    finally:
+        if timeout is not None and previous is not None:
+            client.timeout = previous
+    if generation is not None:
+        with _bar_store_lock:
+            _bar_store_generations[name] = generation
+
+
+def watch_list_payload() -> dict | None:
+    """Current board/odd-lot watch entries with their absolute expiry (epoch seconds), not the day's subscriptions."""
+    now = time.time()
+    with _state_lock:
+        watch = {
+            "board_lot": {sym: exp for sym, exp in watched_orderbook_symbols.items() if exp > now},
+            "odd_lot": {sym: exp for sym, exp in watched_odd_orderbook_symbols.items() if exp > now},
+        }
+    if not watch["board_lot"] and not watch["odd_lot"]:
+        return None
+    return {"schema": BAR_STORE_SCHEMA, "trade_date": get_tw_now().date().isoformat(),
+            "written_at": get_tw_now().isoformat(timespec="milliseconds"), "watch": watch}
+
+
+def persist_symbol_bars(symbol: str, timeout: float | None = None, guarded: bool = False) -> bool:
+    client = bar_store_client()
+    if client is None:
+        return False
+    try:
+        if symbol == BAR_STORE_SYMBOLS_KEY:
+            payload = watch_list_payload()
+            if payload is None:
+                return False
+            _bar_store_write(bar_store_object_name(payload["trade_date"], BAR_STORE_SYMBOLS_KEY), payload, timeout, guarded)
+        else:
+            payload = bar_store_payload(symbol)
+            if payload is None:
+                return False
+            _bar_store_write(bar_store_object_name(payload["trade_date"], symbol), payload, timeout, guarded)
+        with _bar_store_lock:
+            bar_store_stats["writes"] = int(bar_store_stats["writes"]) + 1
+        return True
+    except BarStorePreconditionFailed:
+        with _bar_store_lock:
+            bar_store_stats["superseded_skips"] = int(bar_store_stats["superseded_skips"]) + 1
+        print(f"[BarStore] skip: {symbol} was written by a newer instance", flush=True)
+        return False
+    except Exception as exc:  # never let persistence break streaming
+        _bar_store_record_failure("write", symbol, exc)
+        return False
+
+
+def flush_bar_store_once() -> int:
+    with _bar_store_lock:
+        symbols = sorted(_bar_store_dirty)
+        _bar_store_dirty.clear()
+    return sum(1 for symbol in symbols if persist_symbol_bars(symbol))
+
+
+def flush_bar_store_for_shutdown(total_timeout: float = 5.0, request_timeout: float = 2.0) -> dict:
+    """SIGTERM (Cloud Run allows 10 s; runs after logout): write every symbol with today's bars, synchronously,
+    within total_timeout, each request capped at request_timeout, guarded against overwriting a newer instance."""
+    if bar_store_client() is None:
+        return {"enabled": False}
+    deadline = time.monotonic() + max(0.5, total_timeout)
+    trade_date = get_tw_now().date().isoformat()
+    with _state_lock:
+        symbols = sorted(sym for sym in list(minute_bars) if _has_bars_on(sym, trade_date))
+    with _bar_store_lock:
+        _bar_store_dirty.clear()
+    written, skipped = 0, []
+    for symbol in [*symbols, BAR_STORE_SYMBOLS_KEY]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            skipped.append(symbol)
+            continue
+        if persist_symbol_bars(symbol, timeout=min(request_timeout, remaining), guarded=True):
+            written += 1
+    result = {"enabled": True, "written": written, "symbols": len(symbols) + 1, "skipped": skipped}
+    log_phase("shutdown_bar_store_flush", **{k: v for k, v in result.items() if k != "enabled"})
+    return result
+
+
+def _bar_store_writer_loop() -> None:
+    while True:
+        _bar_store_wakeup.wait(timeout=30)
+        _bar_store_wakeup.clear()
+        flush_bar_store_once()
+
+
+def _has_bars_on(symbol: str, trade_date: str) -> bool:
+    for row in minute_bars.get(symbol, ()):
+        dt = parse_quote_time(row.get("ts"))
+        if dt is not None and dt.date().isoformat() == trade_date:
+            return True
+    return False
+
+
+def restore_symbol_bars_async(symbol: str) -> bool:
+    """Restore on a daemon thread after the Tick subscription; skipped before 09:01 or when the store is off."""
+    now = get_tw_now()
+    if bar_store_client() is None or now.hour * 60 + now.minute < BAR_STORE_RESTORE_FROM_MINUTE:
+        return False
+    threading.Thread(target=restore_symbol_bars, args=(symbol,), name=f"bar-store-restore-{symbol}", daemon=True).start()
+    return True
+
+
+def restore_symbol_bars(symbol: str) -> bool:
+    """Merge today's persisted bars that precede every in-memory bar. Any failure keeps today's behavior."""
+    client = bar_store_client()
+    if client is None:
+        return False
+    trade_date = get_tw_now().date().isoformat()
+    with _state_lock:
+        meta = restored_bar_meta.get(symbol)
+        if meta and meta.get("trade_date") == trade_date:
+            return False
+        # Same-process resubscribe (reconnect): memory already holds the earlier minutes; no GCS read.
+        sub_dt = parse_quote_time(tick_subscribed_at.get(symbol)) or get_tw_now()
+        sub_minute = sub_dt.replace(second=0, microsecond=0)
+        if any((dt := parse_quote_time(r.get("ts"))) is not None and dt.date().isoformat() == trade_date
+               and dt < sub_minute for r in minute_bars.get(symbol, ())):
+            return False
+    try:
+        name = bar_store_object_name(trade_date, symbol)
+        text, generation = client.read(name)
+        if generation is not None:
+            with _bar_store_lock:
+                _bar_store_generations[name] = generation
+        if not text:
+            return False
+        payload = json.loads(text)
+        if payload.get("schema") != BAR_STORE_SCHEMA or payload.get("trade_date") != trade_date \
+                or payload.get("symbol") != symbol:
+            raise ValueError("bar_store_payload_mismatch")
+        restored_until = parse_quote_time(payload.get("completed_before"))
+        if restored_until is None:
+            raise ValueError("bar_store_payload_no_boundary")
+        rows = []
+        for row in payload.get("bars") or []:
+            dt = parse_quote_time(row.get("ts"))
+            if dt is None or dt.date().isoformat() != trade_date or dt >= restored_until:
+                continue
+            rows.append({**row, "source": "streaming_bar_store_restored", "restored": True})
+        if not rows:
+            return False
+    except Exception as exc:
+        _bar_store_record_failure("read", symbol, exc)
+        return False
+    with _state_lock:
+        if restored_bar_meta.get(symbol, {}).get("trade_date") == trade_date:
+            return False
+        existing = list(minute_bars.get(symbol, ()))
+        today_live = [r for r in existing if (parse_quote_time(r.get("ts")) or restored_until).date().isoformat() == trade_date]
+        first_live = min((parse_quote_time(r.get("ts")) for r in today_live), default=None)
+        # Only minutes strictly before the first bar this process built: restored and live never share a minute.
+        boundary = min(restored_until, first_live) if first_live is not None else restored_until
+        keep = [r for r in rows if parse_quote_time(r.get("ts")) < boundary]
+        if not keep:
+            return False
+        others = [r for r in existing if r not in today_live]
+        merged = others + sorted(keep, key=lambda r: r["ts"]) + today_live
+        bars = minute_bars[symbol]
+        bars.clear()
+        bars.extend(merged)
+        restored_bar_meta[symbol] = {
+            "trade_date": trade_date,
+            "restored_until": boundary.isoformat(),
+            "bars": len(keep),
+            # Exchange volume through restored_until, valid only when nothing was cut at the boundary.
+            "total_volume_through": (_int_or_none(payload.get("total_volume_through"))
+                                     if boundary == restored_until else None),
+            "origin_subscribed_at": payload.get("origin_subscribed_at"),
+            "source_process_instance": payload.get("process_instance"),
+            "source_session_epoch": _int_or_none(payload.get("session_epoch")),
+        }
+    with _bar_store_lock:
+        bar_store_stats["restores"] = int(bar_store_stats["restores"]) + 1
+    print(f"[BarStore] restored {len(keep)} bars for {symbol} until {boundary.isoformat()}", flush=True)
+    return True
+
+
+def resubscribe_from_bar_store(trade_date: str | None = None) -> list[str]:
+    """After a restart, re-watch the previous instance's still-valid watch entries at their original expiry and
+    subscribe them at once, without waiting for the Worker to ask again. Daemon thread; failures keep today's behavior."""
+    client = bar_store_client()
+    if client is None:
+        return []
+    trade_date = trade_date or get_tw_now().date().isoformat()
+    name = bar_store_object_name(trade_date, BAR_STORE_SYMBOLS_KEY)
+    try:
+        text, generation = client.read(name)
+        payload = json.loads(text) if text else {}
+        if generation is not None:
+            with _bar_store_lock:
+                _bar_store_generations[name] = generation
+    except Exception as exc:
+        _bar_store_record_failure("read", BAR_STORE_SYMBOLS_KEY, exc)
+        return []
+    now = time.time()
+    resumed: list[str] = []
+    for lot_type in ("board_lot", "odd_lot"):
+        for symbol, expires_at in sorted(((payload.get("watch") or {}).get(lot_type) or {}).items()):
+            remaining = float(expires_at or 0) - now
+            if remaining <= 0:
+                continue
+            symbol = str(symbol).upper()
+            # ttl = remaining keeps the original expiry (watch_orderbook_symbols takes max(existing, now + ttl)).
+            if symbol in watch_orderbook_symbols([symbol], ttl_seconds=remaining, lot_type=lot_type):
+                resumed.append(f"{lot_type}:{symbol}")
+                recover_orderbook_symbol_async(symbol, "bar_store_resubscribe", lot_type)
+    if resumed:
+        log_phase("bar_store_resubscribe", entries=len(resumed))
+    return resumed
 
 
 def market_risk_proxy_symbol() -> str:
@@ -624,6 +1148,8 @@ def watch_orderbook_symbols(
                 )
                 continue
             clean.append(normalized)
+            if normalized not in watch_store:
+                mark_bar_store_dirty(BAR_STORE_SYMBOLS_KEY)  # persist the watch list (no I/O here)
             watch_store[normalized] = max(
                 watch_store.get(normalized, 0),
                 now + ttl,
@@ -751,6 +1277,8 @@ def normalize_stock_tick(tick, callback_epoch: int) -> dict:
         "low": getattr(tick, "low", None),
         "price_chg": getattr(tick, "price_chg", None),
         "change_rate": getattr(tick, "pct_chg", None),
+        # Trial-match (試撮) ticks: pre-open, closing auction and price-stabilization trial matching.
+        "simtrade": bool(getattr(tick, "simtrade", False)),
         "timestamp": tick_datetime.isoformat() if tick_datetime is not None else None,
         "updated_at": datetime.now(TW_TZ).isoformat(),
         "session_epoch": callback_epoch,
@@ -1274,9 +1802,11 @@ def init_shioaji():
         return
 
     try:
+        log_phase("shioaji_import_start")
         import shioaji as sj
         # simulation=True：模擬環境（行情報價可用，不需要「正式環境」權限）
         api = sj.Shioaji(simulation=True)
+        log_phase("shioaji_login_start")
         accounts = api.login(
             api_key=API_KEY,
             secret_key=SECRET_KEY,
@@ -1287,6 +1817,7 @@ def init_shioaji():
             connected = True
             _quote_session_up = True
         print(f"[Shioaji] Connected. Accounts: {len(accounts)} epoch={callback_epoch}")
+        log_phase("shioaji_login_done", epoch=callback_epoch)
 
         @api.on_event
         def on_quote_session_event(resp_code, event_code, info, event):
@@ -1300,8 +1831,7 @@ def init_shioaji():
                 if callback_epoch != _session_epoch or _process_poisoned:
                     return
                 normalized_tick = normalize_stock_tick(tick, callback_epoch)
-                last_ticks[symbol] = normalized_tick
-                update_minute_bar(symbol, normalized_tick)
+                record_stock_tick(symbol, normalized_tick)
                 # F4: Append to rolling buffer (deduped to ~1 entry per minute)
                 buf = _price_buffer[symbol]
                 now_ts = time.time()
@@ -1396,8 +1926,10 @@ def subscribe_symbol(
         return False
 
     def subscribe_operation():
+        global _tick_subscribe_seq
         import shioaji as sj
         current_api = api
+        subscribe_epoch = _session_epoch  # the broker session this Tick subscription is made on
         if not current_api or not connected or _process_poisoned:
             return False
         contract = current_api.Contracts.Stocks.get(symbol)
@@ -1417,6 +1949,15 @@ def subscribe_symbol(
                 with _state_lock:
                     subscribed.add(symbol)
                     tick_subscribed_at[symbol] = get_tw_now().isoformat(timespec="milliseconds")
+                    _tick_subscribe_seq += 1
+                    tick_subscription_epoch[symbol] = subscribe_epoch
+                    tick_subscription_generation[symbol] = (
+                        f"{PROCESS_INSTANCE_ID}:{subscribe_epoch}:{_tick_subscribe_seq}"
+                    )
+                if _tick_subscribe_seq == 1:
+                    log_phase("first_tick_subscribed", symbol=symbol)
+                # KBAR-NOTRADE-1208: GCS I/O runs on its own thread, never on this subscribe path.
+                restore_symbol_bars_async(symbol)
 
         subscription_store = odd_bidask_subscribed if odd_lot else bidask_subscribed
         with _state_lock:
@@ -1527,9 +2068,13 @@ def reset_shioaji_connection(reason: str) -> bool:
         _quote_session_up = False
         subscribed.clear()
         tick_subscribed_at.clear()
+        tick_subscription_epoch.clear()
+        tick_subscription_generation.clear()
+        restored_bar_meta.clear()
         bidask_subscribed.clear()
         odd_bidask_subscribed.clear()
         last_ticks.clear()
+        last_trade_ticks.clear()
         last_bidasks.clear()
         last_odd_bidasks.clear()
         bidask_stats.clear()
@@ -1720,16 +2265,30 @@ def _iso_kbar_ts(value) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: connect to Shioaji
+    log_phase("lifespan_start")
     init_shioaji()
+    log_phase("init_shioaji_done", connected=connected)
     watch_orderbook_symbols([market_risk_proxy_symbol()], ttl_seconds=86_400)
     static_symbols = active_orderbook_watch_symbols()
     start_watchdog()
     for symbol in static_symbols:
         recover_orderbook_symbol_async(symbol, "startup_warmup")
+    # KBAR-NOTRADE-1208: re-subscribe the previous instance's symbols at once (background; no-op when off).
+    if bar_store_client() is not None and is_market_hours():
+        threading.Thread(target=resubscribe_from_bar_store, name="bar-store-resubscribe", daemon=True).start()
+    log_phase("lifespan_ready")
     yield
-    # Shutdown: disconnect
+    # Shutdown (SIGTERM; Cloud Run allows 10 s): log out first so the broker session is released before any GCS I/O,
+    # then flush bars within at most 5 s, ending by 8.5 s after SIGTERM even when logout was slow.
+    log_phase("shutdown_start")
+    shutdown_started = time.monotonic()
     stop_watchdog()
     shutdown_shioaji()
+    try:
+        flush_bar_store_for_shutdown(round(min(5.0, 8.5 - (time.monotonic() - shutdown_started)), 1))
+    except Exception as exc:
+        print(f"[BarStore] shutdown flush failed: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+    log_phase("shutdown_done")
 
 
 app = FastAPI(title="Shioaji Quote Proxy", version="1.0.0", lifespan=lifespan)
@@ -1818,6 +2377,7 @@ def health():
         "last_streaming_control_timeout_label": _last_streaming_control_timeout_label,
         "last_streaming_control_timeout_at": _last_streaming_control_timeout_at,
         "session_epoch": _session_epoch,
+        "bar_store": {"enabled": bool(bar_store_bucket()), **bar_store_stats},
         "subscribed_count": len(subscribed),
         "bidask_subscribed_count": len(bidask_subscribed),
         "cached_ticks": len(last_ticks),
@@ -2038,12 +2598,11 @@ def kbars_endpoint(
     start_date = start or (get_tw_now() - timedelta(days=7)).date().isoformat()
     today = get_tw_now().date().isoformat()
     if start_date == today and end_date == today:
-        rows = completed_streaming_bars(symbol, start_date, end_date, limit)
+        rows, continuity = streaming_kbars_snapshot(symbol, start_date, end_date, limit)
         if not rows:
             watch_orderbook_symbols([symbol])
             recover_orderbook_symbol_async(symbol, "streaming_bar_cache_miss")
-        with _state_lock:
-            subscribed_at = tick_subscribed_at.get(symbol)
+        subscribed_at = continuity["subscribed_at"]
         return {
             "status": "ok" if rows else "empty",
             "symbol": symbol,
@@ -2054,7 +2613,10 @@ def kbars_endpoint(
             "source": "streaming_tick_accumulator",
             "completed_only": True,
             "subscribed_at": subscribed_at,
-            "session_epoch": _session_epoch,
+            "session_epoch": continuity["session_epoch"],
+            # KBAR-NOTRADE-1208 (optional): evidence that the Tick stream was continuous, so a
+            # minute without a bar can be read as a minute without trades.
+            "tick_continuity": continuity,
         }
     raise HTTPException(503, {
         "status": "research_service_required",

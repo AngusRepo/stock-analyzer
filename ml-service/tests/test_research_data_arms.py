@@ -41,8 +41,9 @@ def test_registry_has_the_data_arms_and_their_transforms():
                                                                data_transform="exclude_etf", owner="data")})
     assert set(rda.TRANSFORMS) <= set(ra.DATA_TRANSFORMS)
     assert all(arm.modal_function == ra.CPU_FUNCTION and arm.paired_with == "LightGBM" for arm in data_arms.values())
-    # Default ON for the monthly run; the payload switch turns every arm off.
-    assert set(data_arms) <= set(ra.enabled_arms({}))
+    # No data arm is on by default (NOETF, the only one Wei kept on 12/05, is a servable variant since 12/06);
+    # the payload switch turns every arm off.
+    assert set(ra.enabled_arms({})) & set(data_arms) == set()
     assert ra.enabled_arms({"research_arms_disabled": True}) == []
 
 

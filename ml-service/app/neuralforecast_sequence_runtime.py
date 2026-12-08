@@ -5,6 +5,7 @@ from .formal_feature_contract import payload_semantic
 
 from importlib.metadata import version as package_version
 
+import contextlib
 import hashlib
 import io
 import json
@@ -923,6 +924,40 @@ def _fold_metrics(candidate_id: str, pred_return: np.ndarray, actual_return: np.
     }]
 
 
+def deterministic_masked_median(x, mask, dim=-1, keepdim=True):
+    """neuralforecast.common._scalers.masked_median without Tensor.nanmedian, whose indices output has no
+    deterministic CUDA kernel (it raises under torch.use_deterministic_algorithms(True), which the trainer's
+    deterministic=True sets). Same values: NaN-masked by `mask`, NaNs ignored, the lower middle element for an
+    even count, an all-masked slice 0 (nan_to_num). sort puts NaN last; the median is gathered at (count-1)//2."""
+    import torch
+
+    x_nan = x.masked_fill(mask < 1, float("nan"))
+    ordered = torch.sort(x_nan, dim=dim, stable=True).values
+    count = (~torch.isnan(x_nan)).sum(dim=dim, keepdim=True)
+    median = torch.gather(ordered, dim, (count - 1).clamp(min=0) // 2)
+    if not keepdim:
+        median = median.squeeze(dim)
+    return torch.nan_to_num(median, nan=0.0)
+
+
+@contextlib.contextmanager
+def robust_scaler_deterministic_median(scaler_type: str | None):
+    """For scaler_type robust only (the *_ROBUST research arms): neuralforecast's robust_statistics reads the
+    module-level masked_median at call time, so it is swapped for deterministic_masked_median while this is
+    open and restored after. Any other scaler (the formal identity models) touches nothing."""
+    if str(scaler_type) != "robust":
+        yield
+        return
+    from neuralforecast.common import _scalers
+
+    original = _scalers.masked_median
+    _scalers.masked_median = deterministic_masked_median
+    try:
+        yield
+    finally:
+        _scalers.masked_median = original
+
+
 def _make_nf_model(
     model_name: str,
     *,
@@ -1328,6 +1363,14 @@ def neuralforecast_batch_predict(
 
 
 def train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_name: str) -> dict[str, Any]:
+    # Fit and the OOF/holdout predictions both scale through masked_median, so the swap spans the whole run.
+    scaler_type = (str(payload["scaler_type"]) if payload.get("scaler_type") is not None
+                   else NF_MODEL_DEFAULTS.get(model_name, {}).get("scaler_type"))
+    with robust_scaler_deterministic_median(scaler_type):
+        return _train_neuralforecast_sequence_artifact(payload, model_name=model_name)
+
+
+def _train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_name: str) -> dict[str, Any]:
     started_at = time.time()
     cfg = _require_model(model_name)
     bucket = _get_bucket()

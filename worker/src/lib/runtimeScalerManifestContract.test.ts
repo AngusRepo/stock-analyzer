@@ -31,5 +31,8 @@ assert(syncScript.includes('preserve unmanaged runtime scaler schedule'))
 assert(syncScript.includes('SCALER_SCRIPT_B64=<redacted>'))
 assert(syncScript.includes('& gcloud @Arguments 2>&1'))
 assert.match(syncScript, /\$image = "gcr\.io\/google\.com\/cloudsdktool\/cloud-sdk@sha256:[0-9a-f]{64}"/)
+// cloud-sdk:slim 592.0.0 dropped the system python3; scaler scripts run gcloud's own interpreter.
+assert(!/(^|[\s;|&("'])python3?\s/m.test(syncScript.split('function New-ScalerScript')[1]))
+assert(syncScript.includes(`gcloud_python="$(gcloud info --format='value(basic.python_location)')"`))
 
 console.log('runtime scaler manifest contract tests passed')

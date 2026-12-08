@@ -781,6 +781,11 @@ async function handleSchedulerCallback(c: any) {
     const accepted = await recordPipelineProgress(databaseForDataDomain(c.env, 'ops'), callbackRunDate, callbackRunId, body.progress)
     return c.json({ success: accepted, ignored: !accepted })
   }
+  if (body.task === 'finlab-revenue-monthly') {
+    // HL1-1#B2: its own fence (KV month state), readback and alerting; never the daily FinLab head or outbox.
+    const { handleFinLabRevenueMonthlyCallback } = await import('../lib/finlabRevenueMonthly')
+    return c.json(await handleFinLabRevenueMonthlyCallback(c.env, body))
+  }
   const callbackAttemptId = typeof body.attempt_id === 'string' ? body.attempt_id : undefined
   const callbackMetadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
     ? body.metadata as Record<string, unknown>
@@ -1165,6 +1170,13 @@ async function handleSchedulerCallback(c: any) {
           incoming_run_id: callbackRunId,
           active_run_id: current?.canonical_run_id ?? null,
         }, 409)
+      }
+      if (body.status === 'success' && body.entry_decision === 'no_new_entries') {
+        // board#519 A: the next premarket reads this decision back together with the funnel record.
+        const { recordL1EntryDecision } = await import('../lib/l1NoNewEntriesDay')
+        await recordL1EntryDecision(databaseForDataDomain(c.env, 'ops'), {
+          businessDate: callbackRunDate, runId: callbackRunId, l1EmptyReason: body.l1_empty_reason,
+        })
       }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'

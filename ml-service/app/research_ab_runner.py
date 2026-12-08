@@ -104,14 +104,39 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
+def _existing_ready(bucket, path: str) -> tuple[bool, int | None]:
+    """(the object is a ready receipt, its generation); (False, None) when there is no object."""
+    blob = bucket.get_blob(path)
+    if blob is None:
+        return False, None
+    generation = int(blob.generation)
+    try:
+        status = json.loads(blob.download_as_bytes(if_generation_match=generation)).get("status")
+    except ValueError:  # an unreadable receipt is not ready
+        status = None
+    return status == "ready", generation
+
+
 def _put(bucket, path: str, payload: dict, *, once: bool = False) -> None:
+    """once=True (a ready receipt): an existing ready receipt wins and is never overwritten; any other existing
+    object (an earlier run's cancelled/failed receipt) is replaced on its generation, so a concurrent writer
+    loses cleanly. If that generation moved, the object is re-read once: ready now, it is kept; else this raises."""
     body = _canonical(_jsonable(payload))
     blob = bucket.blob(path)
     if once:
         try:
             blob.upload_from_string(body, content_type="application/json", if_generation_match=0)
-        except Exception:  # noqa: BLE001 - an existing object wins (write-once)
-            if not blob.exists():
+            return
+        except Exception as exc:  # noqa: BLE001 - an object exists (or the write failed): decide on it
+            ready, generation = _existing_ready(bucket, path)
+            if ready:
+                return
+            if generation is None:
+                raise exc
+        try:
+            blob.upload_from_string(body, content_type="application/json", if_generation_match=generation)
+        except Exception:  # noqa: BLE001 - the generation moved (or the write failed): re-read once
+            if not _existing_ready(bucket, path)[0]:
                 raise
         return
     blob.upload_from_string(body, content_type="application/json")

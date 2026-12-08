@@ -8,7 +8,8 @@ import { readCurrentNewsReport, runDailyNewsAnalysis } from './newsAnalyst'
 import { getPrevTradingDay } from './paperMarketData'
 import { recoverPaperMorningSetup, materializePaperPendingDecision } from './paperMorningRecovery'
 import { afterClosePaperRecovery } from './afterClosePaperRecovery'
-import { loadPendingBuySnapshot } from './pendingBuyStore'
+import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
+import { readPremarketNoEntryDay } from './l1NoNewEntriesDay'
 import { reconcilePendingBuyDebates, setupMorningPendingBuys } from './pendingBuyOrchestrator'
 import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
@@ -34,7 +35,13 @@ async function loadHeldSymbols(env: Bindings): Promise<string[]> {
   return (results ?? []).map(row => row.symbol)
 }
 
+async function recordNoEntryPendingRun(env: Bindings, date: string, input: Record<string, unknown>): Promise<number | null> {
+  return replacePendingBuyState(env,{tradeDate:date,sourceRecoDate:String(input.signal_date),status:'empty',
+    debateStatus:'skipped',pendingBuys:[],meta:{entry_decision:'no_new_entries',l1_empty_reason:input.l1_empty_reason}})
+}
+
 const defaultDependencies = {
+  readPremarketNoEntryDay,recordNoEntryPendingRun,
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
   recoverPaperMorningSetup, materializePaperPendingDecision, afterClosePaperRecovery, loadPendingBuySnapshot, reconcilePendingBuyDebates,
@@ -63,7 +70,16 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       if (!isReadyUSSignal(us,date)) throw new Error('premarket_wait:us-leading')
       await deps.runDailyNewsAnalysis(env)
       const signalDate = await deps.getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,date)
-      if(dailyPlanOwner(env))return {next:'setup',receipt:await deps.singlePlanContext(env,date,signalDate)}
+      if(dailyPlanOwner(env)) {
+        // board#519 A: a no-entry signal day has no L3 seal to wait for. An unreadable record falls back to the seal wait.
+        const noEntry = await deps.readPremarketNoEntryDay(env,signalDate).catch(error => {
+          console.warn('[premarket] no-entry record unreadable; waiting for the L3 seal:', String(error).slice(0,200))
+          return null
+        })
+        if (noEntry) return {next:'setup',receipt:{signal_date:signalDate,entry_decision:'no_new_entries',
+          l1_empty_reason:noEntry.l1_empty_reason,screener_run_id:noEntry.screener_run_id,pipeline_run_id:noEntry.pipeline_run_id}}
+        return {next:'setup',receipt:await deps.singlePlanContext(env,date,signalDate)}
+      }
       const source = await databaseForDataDomain(env,'ops').prepare(`SELECT status FROM pipeline_stage_runs
         WHERE business_date=? AND stage='pipeline_execution'`).bind(signalDate).first<{status:string}>()
       if (source?.status !== 'success') throw new Error('premarket_wait:evening_pipeline')
@@ -112,6 +128,11 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     }
     if(stage==='allocate') {
       if(!dailyPlanOwner(env))throw new Error('premarket_owner_mismatch')
+      if(input.entry_decision==='no_new_entries') {
+        // No plan is dispatched or finalized; the explicit empty run records the decision. Paper trades exits only.
+        const runId=await deps.recordNoEntryPendingRun(env,date,input)
+        return {next:'publish:0',receipt:{...input,plan_id:null,pending_run_id:runId}}
+      }
       const planId=await deps.dispatchSinglePlan(env,input)
       await guard()
       if (deps.afterClosePaperRecovery(env,date,input)) {
@@ -145,6 +166,8 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
     }
     if(dailyPlanOwner(env)) {
       await guard()
+      if(input.entry_decision==='no_new_entries')
+        return {next:null,receipt:{...input,ready:true,pending_status:'empty',plan_id:null,symbols:[]}}
       return {next:'debate:0',receipt:await deps.finalizeSinglePlan(env,date,input)}
     }
     const cfg = await deps.getTradingConfig(env.KV)

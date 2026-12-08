@@ -488,6 +488,23 @@ export async function runActive8OofLifecycle(
     }
   }
 
+  if (cadence === 'daily' && runDate) {
+    // board#519 A: an explicit no-entry session publishes no L4 plan, so the daily closure job could only end
+    // in l4_daily_plan_pending. The OPB replay ledger is booked on its own, as on a night without the job.
+    const { readL1NoNewEntriesDay } = await import('./l1NoNewEntriesDay')
+    // Unreadable: dispatch as before (the job then reports the missing plan itself).
+    const noEntry = await readL1NoNewEntriesDay(env, runDate).catch((error) => {
+      console.warn(`[active8-daily] no-entry check unreadable date=${runDate}:`, error)
+      return null
+    })
+    if (noEntry) {
+      const { dispatchIndependentOpbReplay } = await import('./opbIndependentReplay')
+      const opbAttention = / attention=\S+/.exec(await dispatchIndependentOpbReplay(env, runDate))?.[0] ?? ''
+      return `active8_oof_lifecycle status=skipped reason=l1_no_new_entries signal_date=${runDate} `
+        + `l1_empty_reason=${noEntry.l1_empty_reason} job_dispatched=false${opbAttention}`
+    }
+  }
+
   if (cadence === 'daily' && runDate && env.PAPER_DAILY_PLAN_OWNER === 'premarket_once_v1') {
     const { resumeActive8PremarketTickets } = await import('./active8PremarketWait')
     if (await resumeActive8PremarketTickets(env, runDate)) {

@@ -29,6 +29,8 @@ import { enqueueOptunaRequest } from './optunaQueue'
 // Default thresholds — mirror ratings.md defaults, overridable via KV.
 const DEFAULT_SHARPE_THRESHOLD = 0.5     // rolling 30d sharpe alert floor
 const DEFAULT_DD_SPIKE_THRESHOLD = 0.08  // single-day drawdown alert (8%)
+// T1.2 auto-enqueue of the per-regime Optuna job (off since Wei 2026-12-08, see detectRegimeShift).
+const REGIME_SHIFT_AUTO_OPTUNA = false
 
 /**
  * T1.2: detect HMM regime label change (today vs prev KV value). Must be
@@ -44,6 +46,13 @@ export async function detectRegimeShift(
 ): Promise<string> {
   if (!prevLabel || !newLabel) return 'skip(missing_label)'
   if (prevLabel === newLabel) return 'same'
+  // Wei 2026-12-08 (board#519): a regime shift no longer enqueues the per-regime Optuna job. 11/23–12/04 it ran with
+  // the HMM failing to load (every trade bucketed sideways), only wrote the sandbox, and Paper swing exits never read
+  // the sltp it tunes (paperExitPolicy voids resolvedSltp). The job and its queue stay for manual research runs.
+  if (!REGIME_SHIFT_AUTO_OPTUNA) {
+    console.log(`[RiskTrigger/T1.2] regime shift ${prevLabel}→${newLabel} (auto Optuna off)`)
+    return `shift:${prevLabel}→${newLabel} auto_optuna_off`
+  }
   try {
     const { enqueued } = await enqueueOptunaRequest(env.KV, {
       reason: 'regime_shift',

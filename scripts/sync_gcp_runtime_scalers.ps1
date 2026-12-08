@@ -15,8 +15,10 @@ $region = [string]$manifest.region
 $timezone = [string]$manifest.timezone
 $serviceAccount = [string]$manifest.scaler_service_account
 $repository = [string]$manifest.artifact_registry_repository
-# Pinned: the floating :slim tag dropped python3 on 2026-11-04 and every scaler
-# script needs it. Bump only to a digest verified to ship python3.
+# Pinned for reproducible jobs. The floating :slim tag dropped the system python3
+# on 2026-11-04 (592.0.0), so scaler scripts never call python3 from PATH: they run
+# the interpreter gcloud itself reports (the SDK's bundled Python on these images).
+# Scaler scripts may only call bash builtins, date, base64 and gcloud.
 $image = "gcr.io/google.com/cloudsdktool/cloud-sdk@sha256:b38f2881552c3054d140c8eeb4ad88bdc0eb4deeeb38507c5dac1403adc3ee64"
 
 function Invoke-Gcloud([string[]]$Arguments) {
@@ -64,7 +66,7 @@ function New-ScalerScript($job) {
   if ($targets.Count -eq 0) { throw "scaler job has no services" }
   $calendar = if ([string]$job.calendar_gate -eq "twse_fail_open_min_1") {
 @'
-status="$(python3 -c 'import datetime,json,urllib.request; now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date(); roc=f"{now.year-1911:03d}{now:%m%d}"; rows=json.load(urllib.request.urlopen("https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",timeout=5)); valid=isinstance(rows,list) and len(rows)>10 and all(isinstance(r,dict) and "Date" in r for r in rows); print("unknown" if not valid else ("closed" if any(str(r.get("Date","")).strip()==roc for r in rows) else "open"))')" || status="unknown"
+status="$("$gcloud_python" -c 'import datetime,json,urllib.request; now=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date(); roc=f"{now.year-1911:03d}{now:%m%d}"; rows=json.load(urllib.request.urlopen("https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule",timeout=5)); valid=isinstance(rows,list) and len(rows)>10 and all(isinstance(r,dict) and "Date" in r for r in rows); print("unknown" if not valid else ("closed" if any(str(r.get("Date","")).strip()==roc for r in rows) else "open"))')" || status="unknown"
 case "$status" in
   open) desired=1 ;;
   closed) desired=0 ;;
@@ -86,10 +88,15 @@ desired=__DESIRED__
   }
   $script = @'
 set -euo pipefail
+gcloud_python="$(gcloud info --format='value(basic.python_location)')"
+if [ -z "$gcloud_python" ] || [ ! -x "$gcloud_python" ]; then
+  echo "gcloud interpreter unavailable: ${gcloud_python:-<empty>}" >&2
+  exit 1
+fi
 __CALENDAR__
 for target in __TARGETS__; do
   IFS=: read -r service max cpu_policy <<< "$target"
-  RUNTIME_MIN_POLICY_B64="__MIN_POLICY__" python3 -c 'import os,base64; exec(compile(base64.b64decode(os.environ["RUNTIME_MIN_POLICY_B64"]),"runtime_min_policy.py","exec"))' --service="$service" --project=__PROJECT__ --region=__REGION__ --desired="$desired" --apply
+  RUNTIME_MIN_POLICY_B64="__MIN_POLICY__" "$gcloud_python" -c 'import os,base64; exec(compile(base64.b64decode(os.environ["RUNTIME_MIN_POLICY_B64"]),"runtime_min_policy.py","exec"))' --service="$service" --project=__PROJECT__ --region=__REGION__ --desired="$desired" --apply
 
 done
 '@

@@ -217,6 +217,24 @@ jobs:
           if [ ! -f "$OUT/rollout/controller-release.json" ]; then echo "no rollout in this run"; exit 0; fi
           # On failure: workflow_dispatch mode=verify (sha, attempt gh-<run id>-<run attempt>).
           python tools/release/release.py verify --out "$OUT" --publish
+      # Board (GitHub Projects): after a verified rollout, record the controller commit and move cards whose
+      # merged PRs are now deployed to Live. Never fails the release: a board error is only a warning.
+      - id: board
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy'
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            board_pat:gen-lang-client-0602998820/stockvision-cd-board-pat
+      - name: Move board cards to Live
+        if: steps.board.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.board.outputs.board_pat }}
+        run: |
+          set -e
+          # Verify passes without a rollout when main moved before it; only a verified rollout is live.
+          if [ ! -f "$RUNNER_TEMP/release/rollout/controller-release.json" ]; then echo "no rollout in this run"; exit 0; fi
+          python3 ci/board/mark_live.py --unit controller --sha "$GITHUB_SHA" || echo "::warning::board update failed; cards stay in Ready (SessionStart digest lists them)"
       - name: Alert on an unreconciled rollout
         # A rollback that could not restore every component leaves the controller and jobs on
         # different SHAs (2026-11-13) and blocks later rollouts; nothing else reports it. Reads this

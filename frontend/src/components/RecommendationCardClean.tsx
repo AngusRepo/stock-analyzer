@@ -454,8 +454,9 @@ type BrokerFlowRankRow = {
   net_shares?: number | string | null
 }
 
-// Recognised alpha model names across both published roster generations (legacy eight and TimeXer). It is
-// not the roster: how many models a date expects comes from the API (model_order / expected_models).
+// Recognised alpha model names across every published roster generation (legacy eight, TimeXer, R33 with ALSTM
+// and the N13 challengers; same allow-list as the Worker's TRACKED names, alphaModelRoster.ts). It is not the
+// roster: how many models a date expects comes from the API (model_order / expected_models).
 const DIRECT_ALPHA_VOTE_MODEL_NAMES = [
   'LightGBM',
   'XGBoost',
@@ -466,6 +467,14 @@ const DIRECT_ALPHA_VOTE_MODEL_NAMES = [
   'TimeXer',
   'PatchTST',
   'iTransformer',
+  'ALSTM',
+  'LightGBM_MKT0',
+  'ExtraTrees_MKT0',
+  'ExtraTrees_MKT9',
+  'ExtraTrees_MKT16',
+  'TabM_MKT9',
+  'ExtraTrees_MKT18',
+  'LightGBM_NOETF',
 ] as const
 const ROSTER_NOT_PROVIDED = '未提供'
 
@@ -496,6 +505,7 @@ function normalizeModelName(raw: unknown): string {
     timexer: 'TimeXer',
     patchtst: 'PatchTST',
     itransformer: 'iTransformer',
+    alstm: 'ALSTM',
     timesfm: 'TimesFM',
   }
   return aliases[compact] ?? value

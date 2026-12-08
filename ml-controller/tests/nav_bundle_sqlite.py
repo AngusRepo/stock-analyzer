@@ -8,8 +8,6 @@ def ensure_prediction_schema(conn):
     root = Path(__file__).parents[2]
     schema = (root / 'worker/domain-schemas/learning.sql').read_text(encoding='utf-8')
     conn.executescript(re.search(r'CREATE TABLE IF NOT EXISTS predictions \([\s\S]*?\n\);', schema).group())
-    if 'signal_raw' not in {row[1] for row in conn.execute('PRAGMA table_info(predictions)')}:
-        conn.executescript((root / 'worker/migration_trade_signal_expand.sql').read_text(encoding='utf-8'))
 
 
 class SQLiteBundle:

@@ -39,6 +39,15 @@
           "optuna": false,
           "note": "OPB v3 reward market proxy and replay calendar. TW ETF codes only, because the five-session label calendar (forward_net_return) stays on 0050. Not in any Optuna search space; changed by hand only. Writing the default explicitly keeps the OPB ledger context identity, the approved policy identity, the cutover policy comparison and the R2 allocation checksum; the trading:config digest still changes (expected drift alert), and other checksums over the full config follow the stored value."
         },
+        "l4Distribution.opb.arm_reference_exposure_cap": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(0, 1]",
+          "optional": true,
+          "default_owner": "none: absent keeps every arm's risk_aversion / l2_penalty unscaled (pre-D1b arms)",
+          "optuna": false,
+          "note": "D1b (Wei 2026-12-08): E_ref, the risk exposure cap at which every OPB v3 challenger's effective risk_aversion / l2_penalty (its own override or the value inherited from base) applies as written. ml-controller l4_opb_selection.arm_policies scales both by E_ref/E at the plan's exposure cap E > 0 (the v3 objective per unit of exposure is mu'x - (ra*E) x'Sigma x and name_cap scales with E, so a fixed value is another rule under every risk light); base stays raw; E <= 0 keeps the inert path. Value 0.45 (orange: arms unchanged). Part of the approved OPB policy identity and the OPB ledger context identity, so it is written with a policy activation (tools/activate_l4_policy.py), never alone. Not in any Optuna search space; changed by hand only."
+        },
         "alphaFramework.riskOverlay.extremeVolThreshold": {
           "owner": "trading:config",
           "type": "number",

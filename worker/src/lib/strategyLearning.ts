@@ -2411,6 +2411,12 @@ export const STRATEGY_REWARD_SOURCE_MAX_DATE_PASSES = 200
 // back to back, overloaded learning-db at reward_ledger. A pause between pages
 // (and between date passes) spreads the same reads over the 10-second budget.
 const STRATEGY_REWARD_SOURCE_PAGE_PAUSE_MS = 250
+// The finalizer reads with the largest page listStrategyRewardSourceRows allows.
+// The row-value cursor cannot seek inside a date (only signal_date=? is
+// indexed), so every page re-reads its whole date: 1000-row pages cost 190 pages
+// and 3.26M rows read on 2026-12-04. The keyset order is unique, so the rows and
+// their order do not depend on the page size.
+export const STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE = 5000
 
 export async function listStrategyRewardSourceRows(
   db: D1Database,
@@ -5476,7 +5482,9 @@ export async function finalizeStrategyLearningEvidenceV5(
   )
   const rewards = await runStrategyLearningFinalizerStage(
     'reward_ledger',
-    () => refreshStrategyRewardLedger(db, { endDate: date, dryRun: false, canonicalRunIds }),
+    () => refreshStrategyRewardLedger(db, {
+      endDate: date, dryRun: false, canonicalRunIds, limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,
+    }),
     options,
   )
   const { auditStrategyRouteBackfillEligibility } = await import('./strategyRouteBackfillEligibility')

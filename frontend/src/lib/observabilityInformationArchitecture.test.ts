@@ -99,7 +99,8 @@ assert(standalone.includes("['weekly', 'daily', 'pipeline_chain', 'intraday', 'm
 assert(page.includes('schedulerApi.status'), 'execution chain must use the formal scheduler status API')
 assert(page.includes('schedulerRefreshInterval(query.state.data?.jobs)'), 'scheduler refresh must adapt to runtime status')
 assert(page.includes('refetchIntervalInBackground: false'), 'OBS realtime polling must stop when the page is in the background')
-assert(chain.includes("return jobs?.some((job) => job.lastStatus === 'running') ? 3_000 : 15_000"), 'running chains must sync every 3s and idle chains every 15s')
+// HC-O1 (12/07 Wei)：running 3s → 10s 降低 /api/scheduler/status 讀取量；idle 維持 15s。
+assert(chain.includes("return jobs?.some((job) => job.lastStatus === 'running') ? 10_000 : 15_000") && chain.includes('active 10s · idle 15s'), 'running chains must sync every 10s and idle chains every 15s, and the label must match')
 assert(chain.includes('previousStatuses') && chain.includes('justCompleted'), 'callback success transition must trigger a completion visual')
 assert(
   chain.includes('viewportRef')
@@ -147,8 +148,9 @@ assert(
   'top readiness must represent scheduler execution only and must not revive retired DQ gating',
 )
 assert(page.includes('const dqChecks = dataQuality.data?.checks ?? []'), 'DQ evidence must remain available for operational drilldown')
-assert(page.includes('aria-labelledby="source-gates-title"') && page.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'full Source Gates must sit beside the readiness summary')
-assert(page.includes('xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]') && page.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Readiness control and Source Gates must use a 4:6 desktop ratio with four Source Gate cards per row')
+assert(page.includes('aria-labelledby="source-gates-title"') && page.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'the full Source Gates matrix must stay on OBS')
+// HC-O1 (12/07)：Storage 移到 KPI 下獨立載入，Source Gates 進折疊帶，原本 4:6 並排不存在；每列四張閘門卡不變。
+assert(page.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && page.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Storage loads on its own query and Source Gates keep four cards per row')
 assert(page.includes('truncate text-sm font-semibold text-[#f2ead8]">Source Gates'), 'Source Gates must remain on the homepage StockIntelli typography baseline')
 // 9a2001cb moved Execution Chain from hardcoded hex colors to the shared homepage theme tokens.
 assert(/\.obs-chain__header \{[^}]*background: var\(--sv-bg-2\);/.test(chainCss) && chainCss.includes('.obs-chain__heading h3 { margin: 0; color: var(--foreground); font-size: 1rem; font-weight: 600; }') && !chainCss.includes('#171714') && !chainCss.includes('#f2ead8'), 'Execution Chain must use the homepage surface/foreground theme tokens')
@@ -172,4 +174,27 @@ assert(
     && attemptState.includes('Current stage confirmed by its direct scheduler head.'),
   'direct stage running evidence must outrank a lagging parent orchestration hint',
 )
+// HC-O1 (12/07)：異常置頂 KPI＋儲存容量獨立載入＋三條折疊帶＋Grafana ①–④。
+assert(!page.includes('scheduler.isLoading || dataQuality.isLoading') && !page.includes('OperationalReadinessDeck'), 'storage capacity must not wait for scheduler or data quality')
+assert(page.includes('dataQuality.isLoading ? <SectionLoading sources="data quality" />'), 'Source Gates wait only for data quality')
+assert(page.includes("const GRAFANA_BASE = 'https://narrowpeacock3250.grafana.net'") && ['sv-today', 'sv-health', 'sv-resources', 'sv-model'].every((slug) => page.includes(`slug: '${slug}'`)) && page.includes('target="_blank"') && page.includes('rel="noreferrer"'), 'header links to Grafana dashboards 1-4 in a new tab')
+assert((page.match(/<ObsFold\b/g) ?? []).length === 3 && page.indexOf('<StorageCapacityPanel') < page.indexOf('<ObsFold'), 'storage sits above the three folds')
+for (const kpi of ['當前阻擋', '就緒階段', '7 日排程成功率', '資料品質']) {
+  assert(page.includes(`label="${kpi}`), `KPI row must show ${kpi}`)
+}
+assert(page.includes('Meta learner research cards are owned by Strategy Lab / Model Pool. OBS only shows operational evidence: Active-8 signal policy, LinUCB ledger, and GA promotion health.'), 'the meta learner ownership note stays visible in the adaptive panel')
+assert(!page.includes('EXECUTION_REALISM_STATES') && !page.includes('CriticalSchedulerErrors'), 'dead OBS blocks stay removed')
+// 結構檢查：儲存容量卡不在任何 scheduler／data quality 載入條件裡。
+// 從 <AppShell> 到儲存容量 section 的 JSX 大括號必須平衡（深度 0 = 不在任何 {cond ? ... : ...} 或 {cond && ...} 裡），
+// section 本身只認 capacity 的載入狀態。
+const shellStart = page.indexOf('<AppShell>')
+const storageStart = page.indexOf('<section className="min-w-0 rounded-lg border border-border bg-card p-3" aria-label="儲存容量">')
+const storageEnd = page.indexOf('</section>', storageStart)
+assert(shellStart > 0 && storageStart > shellStart && storageEnd > storageStart, 'storage section is rendered inside the page shell')
+const beforeStorage = page.slice(shellStart, storageStart)
+const braceDepth = (beforeStorage.match(/\{/g) ?? []).length - (beforeStorage.match(/\}/g) ?? []).length
+assert(braceDepth === 0, `storage section must not sit inside a JSX conditional (brace depth ${braceDepth})`)
+const storageSlice = page.slice(storageStart, storageEnd)
+assert(storageSlice.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}')
+  && !storageSlice.includes('scheduler.isLoading') && !storageSlice.includes('dataQuality.isLoading'), 'storage only waits for its own capacity query')
 console.log('observabilityInformationArchitecture: execution chain + standalone registry OK')

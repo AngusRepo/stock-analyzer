@@ -2,7 +2,7 @@ import type { Bindings } from '../types'
 import type { PendingBuy } from './pendingBuyStore'
 import type { IntradayOHLC } from './paperIntradayData'
 import { assessSwingEntry, SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OPEN, type SwingEntryDecision } from './paperSwingPolicy'
-import { loadSwingMinuteBars, loadOr15ResearchSessionBars, loadAtrTickWarmupBars } from './s12RuntimeBars'
+import { loadSwingMinuteBars, loadOr15ResearchSessionBars, loadAtrTickWarmupBars, type SwingBarDiagnostics } from './s12RuntimeBars'
 import { assessAtrOnce, applyAtrOnce, previousAtrTR } from './paperAtrOnce'
 import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
 import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
@@ -19,7 +19,9 @@ import { loadMarketPriceHistoryBySymbols, loadPreviousMarketCloseBySymbols } fro
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 
-export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null }
+export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null
+  /** KBAR-DIAG-1208: set only on rounds that read the symbol's minute bars. */
+  barDiagnostics?: SwingBarDiagnostics | null }
 type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan>>>
 
 /** Signal evidence is independent of account valuation and executable-book availability. */
@@ -31,6 +33,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
     let barError: string | null = null
+    const barDiagnostics: { current: SwingBarDiagnostics | null } = { current: null }
     try {
         const useSecond=secondBreakoutEnabled(today)
         const db=paperDomainDatabase(env), account=paperAccountId()
@@ -66,7 +69,7 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         swingBenchmark ??= Promise.all([loadSwingMinuteBars(env,'0050',today),
           loadMarketPriceHistoryBySymbols(env,['0050'],{beforeDate:today,rowsPerSymbol:60,requireQuerySuccess:true})])
           .then(([bars,closes])=>({bars,closes}))
-        const [minute,benchmark,previousSession]=await Promise.all([loadSwingMinuteBars(env,pending.symbol,today),
+        const [minute,benchmark,previousSession]=await Promise.all([loadSwingMinuteBars(env,pending.symbol,today,barDiagnostics),
           swingBenchmark,getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV,today)])
         // ENTRY-BARS-1203: the first complete 09:00-09:14 range seen at/after 09:15 is latched; later
         // rounds may only widen it (each change is a recorded revision). Decisions use the latch.
@@ -86,7 +89,8 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         // range: defer before any signal evaluation or ATR/second-breakout latch can consume one.
         if(!orLatch && 'skip' in observed && observed.skip.startsWith('stream_missed_open')) {
           return {assessment:{action:'defer',reason:'swing_opening_range_unverified',policy:SWING_POLICY_VERSION,
-            orRangeSkip:observed.skip,orRangeChange:'not_latched',orRangeComputed:null},barSource:minute.source,barError:null}
+            orRangeSkip:observed.skip,orRangeChange:'not_latched',orRangeComputed:null},barSource:minute.source,barError:null,
+            barDiagnostics:barDiagnostics.current}
         }
         const orHigh=orLatch?.orHigh ?? Math.max(...minute.bars.filter(b=>b.startMs>=Date.parse(today+'T09:00:00+08:00')
           && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
@@ -154,10 +158,10 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             orRangeRevisions:orLatch.revisions.length,orRangeSubscribedAt:orLatch.subscribedAt}:{})}
         // This sidecar receives placeholders for position state; the allocator/intent gate owns that check.
         if (assessment.conditions) assessment.conditions.position = null
-        return {assessment,barSource:minute.source,barError}
+        return {assessment,barSource:minute.source,barError,barDiagnostics:barDiagnostics.current}
     } catch (error) {
       return {assessment:{action:'defer',reason:'or15_market_data_unavailable',policy:SWING_POLICY_VERSION},
-        barSource:'unavailable',barError:String(error)}
+        barSource:'unavailable',barError:String(error),barDiagnostics:barDiagnostics.current}
     }
   }
 }

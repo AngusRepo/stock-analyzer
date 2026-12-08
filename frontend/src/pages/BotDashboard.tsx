@@ -8,6 +8,7 @@ import { visiblePendingBuys, debateObservationLabel, positionL4View } from '@/li
  */
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
 import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
@@ -50,12 +51,23 @@ const PaperTradePerformanceChart = lazy(() => import('@/components/charts/PaperT
 
 const OBSERVATIONAL_POTENTIAL_BUY_POLICY = 'non_executable_formal_ml_observation_missing_expected_return_v1'
 
-function isTWMarketOpen(): boolean {
-  const tw = new Date(Date.now() + 8 * 3600_000)
-  if ([0,6].includes(tw.getUTCDay())) return false
-  const h = tw.getUTCHours()
-  const m = new Date().getUTCMinutes()
-  return h >= 9 && (h < 13 || (h === 13 && m <= 30))
+function isTWMarketOpen(nowMs = Date.now()): boolean {
+  const tw = new Date(nowMs + 8 * 3600_000)
+  if ([0, 6].includes(tw.getUTCDay())) return false
+  const mins = tw.getUTCHours() * 60 + tw.getUTCMinutes()
+  return mins >= 9 * 60 && mins <= 13 * 60 + 35
+}
+
+function useTWMarketOpen(): boolean {
+  const [open, setOpen] = useState(() => isTWMarketOpen())
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const next = isTWMarketOpen()
+      setOpen((prev) => (prev === next ? prev : next))
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return open
 }
 
 function fmt(n: number | null | undefined, decimals = 0): string {
@@ -69,7 +81,7 @@ function pctClass(pct: number | null): string {
 }
 
 function RotationAudit() {
-  const {data,error,refetch}=useQuery({queryKey:['paper','rotation-audit'],queryFn:paperApi.rotationAudit,refetchInterval:60000})
+  const {data,error,refetch}=useQuery({queryKey:['paper','rotation-audit'],queryFn:paperApi.rotationAudit,refetchInterval:()=>isTWMarketOpen()?60_000:false,refetchIntervalInBackground:false})
   // 背景刷新失敗時保留上一份資料，只標「更新失敗」；第一次就失敗才整塊顯示讀取失敗。
   if(error && !data)return <DataState kind="error" title="換倉追蹤讀取失敗" onRetry={() => { void refetch() }} className="mt-3 border-t border-border" />
   if(!data?.policy_active)return null
@@ -135,7 +147,8 @@ function PortfolioSummary() {
     queryKey: ['paper', 'positions'],
     queryFn: paperApi.positions,
     staleTime: 30_000,
-    refetchInterval: isTWMarketOpen() ? 60_000 : 5 * 60_000,
+    refetchInterval: () => (isTWMarketOpen() ? 60_000 : false),
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   })
   const { data: pnlData, isError: pnlError } = useQuery({ queryKey: ['paper', 'pnl'], queryFn: paperApi.pnl, staleTime: 5 * 60_000 })
@@ -278,15 +291,21 @@ function executionStatusTone(tone: string): StatusTone {
   return 'na'
 }
 
-function usePaperDisplayQuotes(symbols: string[]) {
-  const unique = [...new Set(symbols)].sort()
+function usePaperDisplayQuotes(symbols: string[], enabled = true) {
+  const marketOpen = useTWMarketOpen()
+  const unique = useMemo(() => [...new Set(symbols.filter(Boolean))].sort(), [symbols])
   return useQuery({
-    queryKey:['paper','display-quotes',unique.join(',')],
-    queryFn:({signal})=>paperApi.displayQuotes(unique,{signal,timeoutMs:5000}),
-    enabled:unique.length>0 && isTWMarketOpen(), staleTime:10_000,
-    refetchInterval:()=>isTWMarketOpen()?10_000:false, refetchIntervalInBackground:false, retry:false,
+    queryKey: ['paper', 'display-quotes', unique.join(',')],
+    queryFn: ({ signal }) => paperApi.displayQuotes(unique, { signal, timeoutMs: 5000 }),
+    enabled: enabled && unique.length > 0 && marketOpen,
+    staleTime: 10_000,
+    refetchInterval: () => (isTWMarketOpen() ? 10_000 : false),
+    refetchIntervalInBackground: false,
+    retry: false,
   })
 }
+
+type PaperDisplayQuotesQuery = ReturnType<typeof usePaperDisplayQuotes>
 
 // ─── 推薦候選（模擬交易室）─────────────────────────────────────────────────────
 
@@ -365,29 +384,25 @@ function useBarHistory(symbols: string[]): Record<string, DailyBar[]> {
   return data?.bars ?? {}
 }
 
-/** 今日分 K 資料健康（Worker 端另有 60 秒快取）：盤中每分鐘、盤外每 5 分鐘重抓。 */
+/** 今日分 K 資料健康（Worker 端另有 60 秒快取）：盤中每分鐘更新，休市停止輪詢。 */
 function useBarHealth() {
   return useQuery({
     queryKey: ['paper', 'bar-health'],
     queryFn: () => paperApi.barHealth(),
     staleTime: 60_000,
-    refetchInterval: () => {
-      const tw = new Date(Date.now() + 8 * 3600_000)
-      const minutes = tw.getUTCHours() * 60 + tw.getUTCMinutes()
-      return ![0, 6].includes(tw.getUTCDay()) && minutes >= 9 * 60 && minutes <= 13 * 60 + 30 ? 60_000 : 5 * 60_000
-    },
+    refetchInterval: () => (isTWMarketOpen() ? 60_000 : false),
     refetchIntervalInBackground: false,
     retry: 1,
   })
 }
 
-function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void }) {
+function SignalTable({ onSelectSymbol, quotesQuery }: { onSelectSymbol?: (s: string) => void; quotesQuery: PaperDisplayQuotesQuery }) {
   // T2 過濾後的掛單（非 raw recommendations）
   const { data: pbData, isLoading, isFetching, dataUpdatedAt, error, refetch } = useQuery({
     queryKey: ['paper', 'pending-buys'],
     queryFn: () => paperApi.pendingBuys(),
     staleTime: 0,
-    refetchInterval: () => isTWMarketOpen() ? 30_000 : 5 * 60_000,
+    refetchInterval: () => (isTWMarketOpen() ? 30_000 : false),
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: 'always',
   })
@@ -397,9 +412,7 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
   const allPendingBuys = visiblePendingBuys(pbData)
   const buys = allPendingBuys
   const completed = completedPendingBuys(pbData)
-  // 沒有待買時用 0050 探一次 Worker 的交易時段（休市時 Worker 依 holiday:* 回 outside_session）。
-  const quoteSymbols = allPendingBuys.length ? allPendingBuys.map((row) => row.symbol) : ['0050']
-  const { data: liveQuotes, dataUpdatedAt: quotesUpdatedAt, isError: quotesError } = usePaperDisplayQuotes(quoteSymbols)
+  const { data: liveQuotes, dataUpdatedAt: quotesUpdatedAt, isError: quotesError } = quotesQuery
   const displayNow = Math.max(clock.nowMs, quotesUpdatedAt)
   const tradingDay: boolean | null = typeof pbData?.trading_day === 'boolean' ? pbData.trading_day : null
   const closed = isClosedDay(clock, liveQuotes?.status ?? null, pbData ? { session_date: pbData.session_date, trading_day: pbData.trading_day } : null)
@@ -435,7 +448,7 @@ function SignalTable({ onSelectSymbol }: { onSelectSymbol?: (s: string) => void 
 
   const sync = error
     ? <DataState kind="stale" title={`更新失敗，顯示 ${dataUpdatedAt ? formatTime(dataUpdatedAt) : '上次'} 的資料`} onRetry={() => { void refetch() }} className="px-0 py-1" />
-    : <span className="text-xs text-muted-foreground" title={isTWMarketOpen() ? '盤中每 30 秒自動更新' : '非盤中每 5 分鐘自動更新'}>
+    : <span className="text-xs text-muted-foreground" title={isTWMarketOpen() ? '盤中每 30 秒自動更新' : '非盤中暫停自動輪詢'}>
         {isFetching ? '更新中' : dataUpdatedAt ? `同步 ${formatTime(dataUpdatedAt)}` : '等待同步'}
       </span>
 
@@ -515,12 +528,13 @@ function formatTaiwanShareLots(sharesInput: unknown): string {
   return `${oddLotShares.toLocaleString('zh-TW')}股`
 }
 
-function PositionsTable() {
+function PositionsTable({ quotesQuery }: { quotesQuery: PaperDisplayQuotesQuery }) {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['paper', 'positions'],
     queryFn: paperApi.positions,
     staleTime: 60_000,
-    refetchInterval: isTWMarketOpen() ? 60_000 : 5 * 60_000,
+    refetchInterval: () => (isTWMarketOpen() ? 60_000 : false),
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   })
   const { data: ordersData, isLoading: ordersLoading, error: ordersError, refetch: refetchOrders } = useQuery({
@@ -530,7 +544,7 @@ function PositionsTable() {
   })
 
   const positions = paperPositionsFromPayload(data)
-  const {data: positionQuotes, dataUpdatedAt: positionQuotesAt} = usePaperDisplayQuotes(positions.map((p:any)=>p.symbol))
+  const { data: positionQuotes, dataUpdatedAt: positionQuotesAt } = quotesQuery
   const positionDisplayNow = Math.max(Date.now(),positionQuotesAt)
   const summary = (data as any)?.summary
   const orders = paperOrdersFromPayload(ordersData)
@@ -970,7 +984,7 @@ function BotStatusPanel() {
 
       <GateCalibrationPanel />
       {/* 排程執行細節集中在排程節奏頁。 */}
-      <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <a href="/scheduler" className="text-primary hover:underline">排程節奏</a></p>
+      <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <Link href="/scheduler" className="text-primary hover:underline">排程節奏</Link></p>
     </div>
   )
 }
@@ -985,7 +999,8 @@ function GateCalibrationPanel() {
     queryKey: ['paper', 'gate-calibration', 7],
     queryFn: () => paperApi.gateCalibration(7),
     staleTime: 60_000,
-    refetchInterval: isTWMarketOpen() ? 60_000 : false,
+    refetchInterval: () => (isTWMarketOpen() ? 60_000 : false),
+    refetchIntervalInBackground: false,
   })
 
   const view = gateCalibrationView(data, 7)
@@ -1289,7 +1304,22 @@ export default function BotDashboard() {
     enabled: isAuthenticated,
     staleTime: 60_000,
   })
-  const holdingCount = paperPositionsFromPayload(positionsPayload).length
+  const { data: pendingBuysPayload } = useQuery({
+    queryKey: ['paper', 'pending-buys'],
+    queryFn: () => paperApi.pendingBuys(),
+    enabled: isAuthenticated,
+    staleTime: 30_000,
+  })
+  const positionRows = paperPositionsFromPayload(positionsPayload)
+  const holdingCount = positionRows.length
+  // 合併待買清單與持倉標的，全頁去重為單一 /api/paper/display-quotes 請求；無標的時用 0050 探交易時段。
+  const sharedQuoteSymbols = useMemo(() => {
+    const pendingSymbols = visiblePendingBuys(pendingBuysPayload).map((row) => row.symbol)
+    const heldSymbols = positionRows.map((p: any) => p.symbol)
+    const merged = [...new Set([...pendingSymbols, ...heldSymbols].filter(Boolean))].sort()
+    return merged.length ? merged : ['0050']
+  }, [pendingBuysPayload, positionRows])
+  const sharedQuotesQuery = usePaperDisplayQuotes(sharedQuoteSymbols, isAuthenticated)
 
   if (!isAuthenticated) {
     return (
@@ -1338,7 +1368,7 @@ export default function BotDashboard() {
 
         {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄、曲線往下移。 */}
         <section aria-label="推薦候選">
-          <SignalTable onSelectSymbol={setSelectedSymbol} />
+          <SignalTable onSelectSymbol={setSelectedSymbol} quotesQuery={sharedQuotesQuery} />
         </section>
 
         {/* 左欄（主）：帳戶 → 持倉 → 成交明細；右欄：風險卡控 → 績效比較（小圖）→ 強弱軌跡。
@@ -1354,7 +1384,7 @@ export default function BotDashboard() {
               </BotSection>
             </DeferredRender>
             <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
-              <PositionsTable />
+              <PositionsTable quotesQuery={sharedQuotesQuery} />
             </BotSection>
             <DeferredRender minHeight={300}>
               <BotSection title="組合風險" kicker="上限來自風控設定">

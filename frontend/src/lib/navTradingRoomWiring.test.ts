@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { navNumber, navPercent, navSign } from './navTradingRoom'
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
@@ -13,10 +13,7 @@ test('Paper room is the single B view; NAV comparison tab and paired-NAV summary
   assert.ok(!maturity.includes('<NavCollectionSummary')); assert.ok(!maturity.includes('<PairedNavShadow'))
 })
 test('UI separates absent data, actual zero, comparison identity and cost evidence', () => {
-  const view = source('../components/NavTradingRoom.tsx')
-  assert.ok(view.includes('connectNulls={false}')); assert.ok(view.includes('隔離模擬 · 唯讀'))
-  assert.ok(view.includes('不能推定零成交')); assert.ok(view.includes('股票資金使用率'))
-  assert.ok(view.includes('比'))
+  assert.ok(!existsSync(new URL('../components/NavTradingRoom.tsx', import.meta.url)), 'retired dead recharts NavTradingRoom.tsx stays removed')
   const api = source('./navTradingRoomApi.ts')
   assert.ok(api.includes('apiGet')); assert.ok(!api.includes('apiPost'))
   assert.ok(source('./navTradingRoom.ts').includes('增量比較（基準為凍結 L4）'))

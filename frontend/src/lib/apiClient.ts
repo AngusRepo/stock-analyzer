@@ -50,7 +50,7 @@ export async function apiRequest<T>(
   extraHeaders?: Record<string, string>,
   requestOptions: ApiRequestOptions = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const headers: Record<string, string> = body !== undefined ? { 'Content-Type': 'application/json' } : {}
   const sentToken = token
   if (sentToken) headers.Authorization = `Bearer ${sentToken}`
   Object.assign(headers, extraHeaders)

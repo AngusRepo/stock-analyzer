@@ -31,6 +31,7 @@ import { explainExecutionEvent, parseExecutionEvent } from '@/lib/executionEvent
 import { stocksApi } from '@/lib/api'
 import { describeAllocatorDecision } from '@/lib/pendingBuyAllocatorUi'
 import { buildScoreBreakdownViewModel, SCORE_V2_WEIGHTS } from '@/lib/scoreV2ViewModel'
+import { formatAlphaDetailItem } from '@/lib/alphaDetailLabels'
 import {
   agreementText,
   confidenceFromRec,
@@ -1563,12 +1564,15 @@ function ScoreBreakdownV2({ rec }: { rec: any }) {
       {showAlpha && (
         <div className="mt-2 space-y-1 rounded-xl border border-amber-400/18 bg-amber-400/[0.055] p-2 text-xs leading-relaxed text-slate-300">
           <p className="font-semibold text-amber-100">Alpha 調整明細</p>
-          {alphaDetails.map((item, index) => (
-            <p key={`${item.key ?? item.label}-${index}`}>
-              {item.label ?? item.key}: {Number(item.value) >= 0 ? '+' : ''}{fmtNumber(item.value, 1)}
-              {item.explain ? `, ${item.explain}` : ''}
-            </p>
-          ))}
+          {alphaDetails.map((item, index) => {
+            const formatted = formatAlphaDetailItem(item)
+            return (
+              <p key={`${item.key ?? item.label}-${index}`}>
+                {formatted.label}: <span className="sv-num font-semibold">{Number(item.value) >= 0 ? '+' : ''}{fmtNumber(item.value, 1)}</span>
+                {formatted.explain ? `，${formatted.explain}` : ''}
+              </p>
+            )
+          })}
         </div>
       )}
     </div>
@@ -2810,19 +2814,19 @@ function buildTradePlanRows(
   return [
     {
       label: '模型共識',
-      value: `${fmtNumber(ml, 1)}/25`,
+      value: `${fmtNumber(ml, 1)}/${SCORE_V2_WEIGHTS.mlEdge}`,
       note: mlSummary,
       tone: scoreTone(ml, 18, 10),
     },
     {
       label: '籌碼流',
-      value: `${fmtNumber(chip, 1)}/25`,
+      value: `${fmtNumber(chip, 1)}/${SCORE_V2_WEIGHTS.chipFlow}`,
       note: chipPlanNote(rec, chipContext.institutional, chipContext.brokerFlow),
       tone: scoreTone(chip, 18, 10),
     },
     {
       label: '技術結構',
-      value: `${fmtNumber(technical, 1)}/25`,
+      value: `${fmtNumber(technical, 1)}/${SCORE_V2_WEIGHTS.technicalStructure}`,
       note: technicalPlanNote(rec),
       tone: scoreTone(technical, 18, 10),
     },

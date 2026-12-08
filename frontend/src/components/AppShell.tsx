@@ -15,6 +15,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Sheet, SheetContent } from '@/components/ui/sheet'
+import { GlobalStatusBar } from '@/components/GlobalStatusBar'
 import { isPrimaryAdminUser } from '@/lib/adminAccess'
 import { useAuth } from '@/_core/hooks/useAuth'
 import { prefetchWorkstationRoute } from '@/lib/queryPolicy'
@@ -197,7 +198,10 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </SheetContent>
       </Sheet>
 
-      <main className="sv-app-main sv-stockintelli-page min-h-screen">{children}</main>
+      <main className="sv-app-main sv-stockintelli-page min-h-screen">
+        {isAuthenticated && <GlobalStatusBar isAuthenticated={isAuthenticated} isAdmin={isAdmin} />}
+        {children}
+      </main>
     </div>
   )
 }

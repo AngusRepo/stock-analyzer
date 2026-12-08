@@ -6,9 +6,8 @@ export const CONFIDENCE_SORT_OPTIONS = [
   { value: 'l4_ev', label: 'L4 EV', title: 'L4 預期 5 日池內超額報酬（同 EV 再以 R33 分數排序）' },
   { value: 'r33_percentile', label: '排名百分位', title: 'R33 分數在當日全池的排名百分位' },
   { value: 'win_rate', label: '校準勝率', title: 'R33 正式 OOF 擬合的 P(5 日池內超額報酬 > 0)' },
-  { value: 'legacy_rank', label: '舊排名', title: '舊版選股排名（牌卡分數時代）' },
 ] as const
-export type ConfidenceSortMode = typeof CONFIDENCE_SORT_OPTIONS[number]['value']
+export type ConfidenceSortMode = typeof CONFIDENCE_SORT_OPTIONS[number]['value'] | 'legacy_rank'
 export const DEFAULT_CONFIDENCE_SORT: ConfidenceSortMode = 'l4_ev'
 
 export interface PercentileConfidence {

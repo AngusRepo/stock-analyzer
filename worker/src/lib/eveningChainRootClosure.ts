@@ -9,6 +9,7 @@ import { expirePremarketWaitingExecution } from './pipelineStageLease'
 import { premarketPublicationCutoff } from './premarketPublicationWindow'
 import type { ReportDeliveryEnv } from './reportDeliveryChannel'
 import { isCanonicalChainRun, recordChainStage } from './opsChainStageState'
+import { readL1NoNewEntriesFunnel } from './l1NoNewEntriesDay'
 
 const REQUIRED_STAGES = [
   'pipeline_execution',
@@ -293,8 +294,17 @@ async function closeEveningChainRootOnce(
     }
   }
 
+  // board#519 A: an explicit no-entry session publishes no L4 plan, so the controller dispatches no dataset
+  // snapshot and no Active-8 daily closure for it. Any Active-8 child that does exist is still checked.
+  // An unreadable funnel keeps the Active-8 blocker (fail closed).
+  const noEntryDay = !active8 && execution.status === 'success'
+    ? await readL1NoNewEntriesFunnel(db, businessDate).catch((error) => {
+      console.warn(`[eveningChainRootClosure] no-entry funnel unreadable date=${businessDate}:`, error)
+      return null
+    })
+    : null
   if (!active8) {
-    blockers.push('active8_oof_daily:missing')
+    if (!noEntryDay) blockers.push('active8_oof_daily:missing')
   } else {
     if (active8.status !== 'success') {
       blockers.push(`active8_oof_daily:${active8.status}`)
@@ -325,8 +335,11 @@ async function closeEveningChainRootOnce(
   const status = blockers.length === 0 ? 'success' : 'error'
   const historicalExclusion = learning?.policy_closure_reason?.match(/historical_excluded=\S+/)?.[0] ?? 'historical_excluded=none'
   const scope = input.runScope === 'historical_replay' ? ' run_scope=historical_replay' : ''
+  const active8Closure = noEntryDay
+    ? `entry_decision=no_new_entries l1_empty_reason=${noEntryDay.l1_empty_reason} dataset_snapshot=not_applicable active8_oof_daily=not_applicable`
+    : 'dataset_snapshot=success active8_oof_daily=success'
   const summary = blockers.length === 0
-    ? `evening-chain durable DAG complete date=${businessDate} run_id=${canonicalRunId} stages=${REQUIRED_STAGES.length} strategy_learning=success dataset_snapshot=success active8_oof_daily=success ${historicalExclusion}${scope}`
+    ? `evening-chain durable DAG complete date=${businessDate} run_id=${canonicalRunId} stages=${REQUIRED_STAGES.length} strategy_learning=success ${active8Closure} ${historicalExclusion}${scope}`
     : `evening-chain durable DAG failed date=${businessDate} run_id=${canonicalRunId} blockers=${blockers.join(',')}${scope}`
       + (input.closureReason ? ` reason=${input.closureReason}` : '')
   await updateSchedulerExecutionTicket(db, {

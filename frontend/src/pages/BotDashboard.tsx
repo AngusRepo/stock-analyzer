@@ -882,11 +882,11 @@ function PosCell({ label, className = '', children }: { label: string; className
   )
 }
 
-/** 本頁區塊外框：和交易室同一種標題（14px 標題＋11px 副標同一行）。 */
+/** 本頁區塊外框：對齊第三代扁平金融終端卡片（14px 標題＋11px 副標同一行）。 */
 function BotSection({ title, kicker, children, className }: { title: string; kicker?: string; children?: ReactNode; className?: string }) {
   return (
-    <section className={`min-w-0 rounded-lg border border-border bg-card ${className ?? ''}`}>
-      <header className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-2 ${children ? 'border-b border-border' : ''}`}>
+    <section className={`min-w-0 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)] ${className ?? ''}`}>
+      <header className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-4 py-2 ${children ? 'border-b border-[var(--border-subtle)]' : ''}`}>
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
         {kicker && <span className="text-xs text-muted-foreground">{kicker}</span>}
       </header>
@@ -1260,14 +1260,35 @@ function GateCalibrationPanel() {
                   ))}
                 </div>
                 {intradayBuckets.length > 0 ? (
-                  <div className="mt-2.5">
-                    <svg viewBox="0 0 360 116" className="block h-28 w-full" role="img" aria-label="盤中各時段進場卡控堆疊圖">
-                      <line x1={8} x2={352} y1={92} y2={92} className="stroke-border" strokeWidth={1} />
+                  <div className="mt-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-0)] p-2">
+                    <svg viewBox="0 0 360 124" className="block h-32 w-full" role="img" aria-label="盤中各時段進場卡控堆疊圖">
+                      {[0, Math.round(maxBucketTotal / 2), maxBucketTotal]
+                        .filter((val, idx, arr) => arr.indexOf(val) === idx)
+                        .map((tickVal) => {
+                          const y = 96 - (tickVal / maxBucketTotal) * 80
+                          return (
+                            <g key={`gate-y-${tickVal}`}>
+                              <line
+                                x1={32}
+                                x2={352}
+                                y1={y}
+                                y2={y}
+                                stroke={tickVal === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)'}
+                                strokeWidth={1}
+                              />
+                              <text x={26} y={y + 3.5} textAnchor="end" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
+                                {tickVal}
+                              </text>
+                            </g>
+                          )
+                        })}
                       {intradayBuckets.map((slot, idx) => {
-                        const slotW = 344 / intradayBuckets.length
-                        const barW = Math.max(12, Math.min(28, slotW - 8))
-                        const cx = 8 + slotW * (idx + 0.5)
-                        let cursorY = 92
+                        const slotW = 320 / intradayBuckets.length
+                        const barW = Math.max(8, Math.min(24, slotW - 6))
+                        const cx = 32 + slotW * (idx + 0.5)
+                        const labelStep = intradayBuckets.length > 8 ? Math.ceil(intradayBuckets.length / 6) : 1
+                        const showLabel = idx === 0 || idx === intradayBuckets.length - 1 || idx % labelStep === 0
+                        let cursorY = 96
                         const parts: Array<{ key: string; val: number }> = [
                           { key: 'filled', val: slot.filled },
                           { key: 'deferred', val: slot.deferred },
@@ -1278,7 +1299,7 @@ function GateCalibrationPanel() {
                           <g key={`${slot.label}-${idx}`}>
                             {parts.map((part) => {
                               if (part.val <= 0) return null
-                              const h = Math.max(2, (part.val / maxBucketTotal) * 78)
+                              const h = Math.max(2, (part.val / maxBucketTotal) * 80)
                               cursorY -= h
                               return (
                                 <rect
@@ -1292,9 +1313,11 @@ function GateCalibrationPanel() {
                                 />
                               )
                             })}
-                            <text x={cx} y={110} textAnchor="middle" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
-                              {slot.label}
-                            </text>
+                            {showLabel && (
+                              <text x={cx} y={114} textAnchor="middle" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
+                                {slot.label}
+                              </text>
+                            )}
                           </g>
                         )
                       })}
@@ -1631,54 +1654,56 @@ export default function BotDashboard() {
   return (
     <AppShell>
       <div className="p-3 lg:p-4 space-y-3 text-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
             <h1 className="text-[15px] font-semibold text-foreground">模擬交易室</h1>
             <span className="text-xs text-muted-foreground">時段依台北時間自動切換 · 可於待買區右上角回看</span>
           </div>
-          <div className="inline-flex items-center rounded-md border border-border bg-card p-0.5 text-xs" role="tablist" aria-label="模擬交易室檢視">
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)] p-1 text-xs" role="tablist" aria-label="模擬交易室檢視">
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'trading'}
               onClick={() => selectTab('trading')}
-              className={`rounded px-3 py-1 font-medium transition-colors ${
+              className={`rounded-md border px-3 py-1.5 font-medium transition-colors ${
                 activeTab === 'trading'
-                  ? 'bg-primary text-primary-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
+                  ? 'border-[var(--border-strong)] bg-[#161922] text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
             >
-              今日交易與持倉
+              今日交易與持倉<span className="hidden sm:inline text-muted-foreground">（SimRoom・帳戶・持倉・成交・卡控）</span>
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'review'}
               onClick={() => selectTab('review')}
-              className={`rounded px-3 py-1 font-medium transition-colors ${
+              className={`rounded-md border px-3 py-1.5 font-medium transition-colors ${
                 activeTab === 'review'
-                  ? 'bg-primary text-primary-foreground'
-                  : 'text-muted-foreground hover:text-foreground'
+                  ? 'border-[var(--border-strong)] bg-[#161922] text-foreground'
+                  : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
             >
-              績效與覆盤
+              績效與覆盤<span className="hidden sm:inline text-muted-foreground">（績效・回撤・風險・分佈・換倉・回測）</span>
             </button>
           </div>
         </div>
 
         {activeTab === 'trading' ? (
           <>
-            {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄與風險卡控在下。 */}
+            {/* Row 1：第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）。 */}
             <section aria-label="推薦候選">
               <SignalTable onSelectSymbol={setSelectedSymbol} quotesQuery={sharedQuotesQuery} />
             </section>
 
-            {/* Tab 1 均衡雙欄：左欄 帳戶 → 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
+            {/* Row 2：全寬帳戶與資金水位（對齊 12/06 原型，7 指標橫排緊湊、375px 自動換行）。 */}
+            <BotSection title="帳戶" kicker="總資產、資金水位與風險指標">
+              <PortfolioSummary />
+            </BotSection>
+
+            {/* Row 3：均衡雙欄：左欄 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
             <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
               <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
-                <BotSection title="帳戶" kicker="總資產、資金水位與風險指標">
-                  <PortfolioSummary />
-                </BotSection>
                 <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 市值、價格尺與 L4 判斷` : '0 檔'}>
                   <PositionsTable quotesQuery={sharedQuotesQuery} onSelectSymbol={setSelectedSymbol} />
                 </BotSection>

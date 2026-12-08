@@ -9,7 +9,8 @@
                   section.key=JSON, add-only, policy unchanged). With no chain in --out and no
                   --continue-from it starts the chain at the live step (read-only KV/Worker reads);
                   otherwise it appends to the chain end / continues like prepare-change
-  prepare-opb     link that replaces the v2 relative-arms OPB block with the v3 block read from
+  prepare-opb     link that replaces the v2 relative-arms OPB block (or a v3 block, e.g. to add
+                  D1b arm_reference_exposure_cap) with the v3 block read from
                   --opb-file (every v3 knob written out in the file; nothing defaulted here; the
                   policy identity is recomputed). Starts at the live step / appends / continues
                   like prepare-risk

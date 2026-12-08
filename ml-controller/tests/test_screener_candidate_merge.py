@@ -98,6 +98,9 @@ def test_actual_daily_capture_delivers_original_merged_candidate_metadata(monkey
         requested.extend(deepcopy(stocks))
         return {'fixture':True}
     monkeypatch.setattr(builder,'capture_payload_sources',capture)
+    from services import paired_nav_native_holdings as holdings
+    monkeypatch.setattr(holdings,'capture_native_holdings',lambda **kw:{d:[] for d in kw['definition_checksums']})
+    monkeypatch.setattr(holdings,'attach_holding_scopes',lambda packet,h,**kw:packet)
     state = dict(run_date=p['signal_date'],screener_run_id=p['producer_run_id'],screener_recs=rows,
         active_stocks=build_ml_universe([],rows),pipeline_screener_seed_context=context)
     result = asyncio.run(graph.node_capture_atomic_inputs(state))

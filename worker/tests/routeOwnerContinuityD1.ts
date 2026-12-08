@@ -20,6 +20,12 @@ async function fixture(run: (db: D1Database, owners: Record<string, string>) => 
     }
     const alterations = fs.readFileSync('domain-migrations/learning/0023_strategy_route_paired_incumbent_evidence.sql', 'utf8')
     for (const ddl of alterations.split(';').map(s => s.trim()).filter(Boolean)) await db.prepare(ddl).run()
+    for (const name of ['0047_atomic_nav_adoption.sql', '0052_strategy_paper_nav_authority.sql']) {
+      const sql = fs.readFileSync('domain-migrations/learning/' + name, 'utf8')
+      const stmts = sql.split(/;\s*\n/).map(s => s.trim())
+        .filter(s => s && !s.includes('strategy_marginal_edge_head_v4'))
+      for (const stmt of stmts) await db.prepare(stmt).run()
+    }
     await db.prepare(`CREATE TABLE selection_reference_snapshots_v1(signal_date TEXT,symbol TEXT,producer_run_id TEXT,
       strategy_challenger_route_score REAL,strategy_router_score REAL,strategy_challenger_route_version TEXT,
       strategy_router_version TEXT,strategy_challenger_affinity_version TEXT,hard_gate_passed INTEGER)`).run()
@@ -48,34 +54,39 @@ async function fixture(run: (db: D1Database, owners: Record<string, string>) => 
   } finally { await mf.dispose() }
 }
 
-test('evidence-only retry cannot unpublish the original route or rewrite its receipt', async () => {
+test('Paper NAV authority keeps legacy route refresh diagnostic without promoting head', async () => {
   await fixture(async (db, canonicalRunIds) => {
+    // 0052 (strategy_replacement_authority_v1) + strategyAtomicNavReceipt.ts:19-29 + strategyRouteCalibration.ts:432,437-439,489,522-526:
+    // Paper NAV owns strategy replacement, so legacy refreshStrategyRouteCalibration stays diagnostic (status='pass', never 'promoted')
+    // and never writes strategy_route_calibration_head_v1.
     const first = await refreshStrategyRouteCalibration(db, '2026-06-30', { allowPromotion: true, canonicalRunIds })
-    assert.equal(first.status, 'promoted')
-    const serving = await loadPromotedStrategyRouteCalibration(db)
-    assert(serving)
-    const receipt = await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1 WHERE run_id=?').bind(first.runId).first()
-    const head = await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first()
+    assert.equal(first.status, 'pass')
+    assert.equal(first.result.status, 'pass')
+    assert.deepEqual(first.publication, { requested: true, pointerChanged: false, servingRunId: null })
+    assert.equal(await loadPromotedStrategyRouteCalibration(db), null)
+    const receipt = await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1 WHERE run_id=?').bind(first.runId).first<any>()
+    assert(receipt && receipt.status === 'pass')
+    assert.equal(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), null)
     const rerun = await refreshStrategyRouteCalibration(db, '2026-06-30', { allowPromotion: false, canonicalRunIds })
     assert.equal(rerun.result.status, 'pass')
-    assert.equal(rerun.status, 'promoted')
-    assert.deepEqual(rerun.publication, { requested: false, pointerChanged: false, servingRunId: first.runId })
-    assert.deepEqual(await loadPromotedStrategyRouteCalibration(db), serving)
+    assert.equal(rerun.status, 'pass')
+    assert.deepEqual(rerun.publication, { requested: false, pointerChanged: false, servingRunId: null })
+    assert.equal(await loadPromotedStrategyRouteCalibration(db), null)
     assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1 WHERE run_id=?').bind(first.runId).first(), receipt)
-    assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), head)
+    assert.equal(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), null)
     await db.prepare("UPDATE selection_reference_snapshots_v1 SET strategy_challenger_affinity_version=NULL WHERE signal_date='2026-06-30'").run()
     const missingCoverage = await refreshStrategyRouteCalibration(db, '2026-06-30', { allowPromotion: false, canonicalRunIds })
     assert.equal(missingCoverage.result.gates.current_day_threshold_affinity_complete, false)
-    assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1 WHERE run_id=?').bind(first.runId).first(), receipt)
-    assert.deepEqual(await loadPromotedStrategyRouteCalibration(db), serving)
+    assert.equal(await loadPromotedStrategyRouteCalibration(db), null)
   })
 })
 
-for (const fault of ['run', 'head']) test(`failure writing route ${fault} must roll back all publication`, async () => {
+test('failure writing route run must roll back all publication', async () => {
   await fixture(async (db, canonicalRunIds) => {
+    // strategyRouteCalibration.ts:440-488,512-515: batch failure on runs write leaves runs/head empty.
     const failing = new Proxy(db, { get(target, property) {
       if (property === 'prepare') return (sql: string) => {
-        if (sql.includes(`INSERT INTO strategy_route_calibration_${fault === 'run' ? 'runs' : 'head'}_v1`)) {
+        if (sql.includes('INSERT INTO strategy_route_calibration_runs_v1')) {
           // Valid prepared statement, native SQL failure when actually executed.
           // Preserve bind arity so failure happens inside D1, not during prepare.
           return { bind(...params: unknown[]) { return target.prepare(`SELECT json('injected_publication_failure')
@@ -93,8 +104,39 @@ for (const fault of ['run', 'head']) test(`failure writing route ${fault} must r
   })
 })
 
-test('lost acknowledgement retries without rewriting the committed run/head', async () => {
+test('legacy route never writes head under NAV authority and 0052 trigger blocks non-NAV head insert', async () => {
   await fixture(async (db, canonicalRunIds) => {
+    // strategyRouteCalibration.ts:432,437,489: promoted is false under NAV authority so head INSERT is never attempted.
+    // 0052_strategy_paper_nav_authority.sql:21-25: DB trigger rejects any non-NAV insert into strategy_route_calibration_head_v1.
+    let headWriteAttempted = false
+    const guarded = new Proxy(db, { get(target, property) {
+      if (property === 'prepare') return (sql: string) => {
+        if (sql.includes('INSERT INTO strategy_route_calibration_head_v1')) headWriteAttempted = true
+        return target.prepare(sql)
+      }
+      const value = Reflect.get(target, property)
+      return typeof value === 'function' ? value.bind(target) : value
+    } }) as D1Database
+    const res = await refreshStrategyRouteCalibration(guarded, '2026-06-30', { allowPromotion: true, canonicalRunIds })
+    assert.equal(res.status, 'pass')
+    assert.equal(headWriteAttempted, false)
+    assert.equal((await db.prepare('SELECT COUNT(*) n FROM strategy_route_calibration_head_v1').first<any>())?.n, 0)
+    await assert.rejects(
+      () => db.prepare(
+        `INSERT INTO strategy_route_calibration_head_v1 (singleton_id, run_id, artifact_version, candidate_route_version, route_floor)
+         VALUES (1, ?, 'strategy-route-calibration-v1', ?, 50)`
+      ).bind(res.runId, STRATEGY_ROUTE_CHALLENGER_VERSION).run(),
+      /strategy_route_nav_only_publication/,
+    )
+    assert.equal((await db.prepare('SELECT COUNT(*) n FROM strategy_route_calibration_head_v1').first<any>())?.n, 0)
+    assert.equal(await loadPromotedStrategyRouteCalibration(db), null)
+  })
+})
+
+test('lost acknowledgement retries idempotently on diagnostic run without writing head', async () => {
+  await fixture(async (db, canonicalRunIds) => {
+    // strategyRouteCalibration.ts:432,437-439,449-461,489,512-526: lost ack after batch commit leaves diagnostic run row
+    // with status='pass' and head=null; retry stays diagnostic and does not duplicate runs or write head.
     const lost = new Proxy(db, { get(target, property) {
       if (property === 'batch') return async (statements: D1PreparedStatement[]) => {
         await target.batch(statements)
@@ -107,19 +149,20 @@ test('lost acknowledgement retries without rewriting the committed run/head', as
       { allowPromotion: true, canonicalRunIds }), /injected_ack_lost_after_commit/)
     const run = await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1').first<any>()
     const head = await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first()
-    assert(run && head)
+    assert(run && run.status === 'pass')
+    assert.equal(head, null)
     const retry = await refreshStrategyRouteCalibration(db, '2026-06-30', { allowPromotion: true, canonicalRunIds })
-    assert.equal(retry.status, 'promoted')
-    assert.deepEqual(retry.publication, { requested: true, pointerChanged: false, servingRunId: run.run_id })
+    assert.equal(retry.status, 'pass')
+    assert.deepEqual(retry.publication, { requested: true, pointerChanged: false, servingRunId: null })
     assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_runs_v1').first(), run)
-    assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), head)
+    assert.equal(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), null)
     assert.equal((await db.prepare('SELECT COUNT(*) n FROM strategy_route_calibration_runs_v1').first<any>())?.n, 1)
-    // A new, poorer diagnostic candidate never demotes the existing head.
+    // A new, poorer diagnostic candidate records its own fail run and still leaves head empty.
     await db.prepare('UPDATE canonical_selection_labels_v4 SET absolute_return_net=0,residual_return_net=0').run()
     const worse = await refreshStrategyRouteCalibration(db, '2026-06-30', { allowPromotion: false, canonicalRunIds })
     assert.equal(worse.status, 'fail')
     assert.notEqual(worse.runId, run.run_id)
-    assert.deepEqual(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), head)
-    assert.equal((await loadPromotedStrategyRouteCalibration(db))?.runId, run.run_id)
+    assert.equal(await db.prepare('SELECT * FROM strategy_route_calibration_head_v1').first(), null)
+    assert.equal(await loadPromotedStrategyRouteCalibration(db), null)
   })
 })

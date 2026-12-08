@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from app import batch_prediction
-from test_batch_prediction import _full_model_pool, _predict_payload
+from tests.test_batch_prediction import _full_model_pool, _predict_payload
 
 
 class _Model:

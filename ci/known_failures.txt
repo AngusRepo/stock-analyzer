@@ -1,0 +1,39 @@
+# Explicit allowlist of pre-existing CI failure IDs (board#235).
+# Format: <failure id> # board#<n> <reason>
+# Any pre-existing failure not listed here blocks the CI gate (ci/compare_failures.py).
+# Entries listed here that now pass are reported under "known failures now passing" (non-blocking).
+
+# --- Transition entries (Plan A: fixed on main by board#235; remove after 2026-12-12) ---
+controller: tests.test_tabpack_core16::test_actual_upstream_factory_only_changes_search_count_for_each_seed # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[amp] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[ensemble] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[epochs] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[optimizer] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[patience] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[sampler] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_tabpack_core16::test_completed_receipt_rejects_changed_official_core[width] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_daily_auxiliary_output::test_actual_daily_materializer_seals_pe_pb_and_broker_without_expanding_fetch # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_screener_candidate_merge::test_actual_daily_capture_delivers_original_merged_candidate_metadata # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_l4_refresh_contract::test_refresh_seals_replayable_dataset_before_candidate_identity_and_retries_without_refit # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_ensemble_qualification::test_zero_signal_ranking_pass_cannot_publish_without_nav_authority # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_nav_single_model_publication::test_all_active8_bases_use_original_bundle_owner[False-TimeXer] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_nav_single_model_publication::test_all_active8_bases_use_original_bundle_owner[True-TimeXer] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_oof_forward_parent_contract::test_reused_fold_cannot_relabel_or_borrow_unverified_model_sources[profile] # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_nav_route_publication::test_original_route_nav_pass_publication # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_nav_route_owner_continuity::test_native_route_owner_preserves_publication_and_atomic_retry # board#235 fixed-on-main; remove after 2026-12-12
+controller: tests.test_nav_l3_adoption::test_original_api_carries_nav_date_without_claiming_serving_activation # board#235 fixed-on-main; remove after 2026-12-12
+service: ::tests.test_l3_serving_robustness # board#235 fixed-on-main; remove after 2026-12-12
+service: tests.test_r33_prep_rows::test_feature_model_scores_the_prep_row_and_a_missing_symbol_is_its_own_error # board#235 fixed-on-main; remove after 2026-12-12
+service: tests.test_active8_official_core::test_native_sequence_models_full_capacity_forward_gradient_and_roundtrip[PatchTST-1] # board#235 fixed-on-main; remove after 2026-12-12
+service: tests.test_nf_full_fit_window_scope::test_missing_constructor_enforcement_is_rejected_before_fit # board#235 fixed-on-main; remove after 2026-12-12
+
+# --- Remaining pre-existing failures requiring production-code changes (out of scope for board#235) ---
+controller: tests.test_nav_l3_daily_publication::test_daily_publication_and_retry_use_original_transaction_and_receipt # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_committed_but_unreadable_is_not_success # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_unpublished_changed_comparator_waits_without_publication_or_retry # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_coherent_replacement_ml_baseline_is_wait_not_reuse_of_old_effect # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-False] # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-True] # board#235 needs-production-change
+controller: tests.test_nav_l3_daily_publication::test_waiting_l3_continues_original_next_day_capture_and_review[True] # board#235 needs-production-change
+controller: tests.test_l4_qrf_research::test_moments_match_full_distribution_and_forest_mean # board#235 needs-production-change
+controller: tests.test_nav_allocator_source_equivalence::test_changed_selection_policy_preserves_old_ten_sessions_without_transferring_them # board#235 needs-production-change

@@ -94,7 +94,7 @@ case "$suite" in
     { python -m pip install -q numpy==1.26.4 Cython==0.29.37 setuptools wheel &&
       python -m pip install -q --no-build-isolation scikit-learn-extra==0.3.0 numpy==1.26.4 'scipy<1.18' &&
       python -m pip install -q torch==2.14.0 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu &&
-      python -m pip install -q --prefer-binary -r ml-service/requirements.txt modal==1.4.0 \
+      python -m pip install -q --prefer-binary -r ml-service/requirements.txt pyarrow==25.0.1 modal==1.4.0 \
         pytest==9.0.3 pytest-timeout==2.4.0; } || { fail "service: dependency install"; exit 0; }
     cd ml-service
     # test_l4_tabpack_official imports upstream TabPack, which only tabpack_image's own uv venv has.

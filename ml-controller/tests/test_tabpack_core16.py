@@ -2,6 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import json
+import sys
 import numpy as np
 import pytest
 from services import l4_distribution as native, l4_tabpack_median as median, l4_tabpack_weights as weights
@@ -16,6 +17,8 @@ TABPACK_ROOT = Path(__file__).resolve().parents[2] / 'ml-service/vendor/tabpack'
 
 @pytest.fixture
 def tabpack_src(monkeypatch):
+    if sys.version_info < (3, 12):
+        pytest.skip('vendor/tabpack requires Python >= 3.12 (PEP 695); TabPack is dead code (board#235)')
     # Upstream `lib` is importable in the tabpack image because uv installs
     # vendor/tabpack (src layout); a test process must put src on the path itself.
     monkeypatch.syspath_prepend(str(TABPACK_ROOT / 'src'))

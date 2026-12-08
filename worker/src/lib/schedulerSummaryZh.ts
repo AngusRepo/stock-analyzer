@@ -1528,6 +1528,11 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     return `LinUCB 回饋帳本${m[1] === 'updated' ? '已更新' : statusZh(m[1])}：來源 ${n(m[2])} 筆 → 帳本 ${n(m[3])} 列，累計樣本 ${n(m[4])} 筆`
   },
 
+  'obsidian-sync': (p) => {
+    if (/^disabled_by_design:obsidian_retired;/.test(p.raw)) return 'Obsidian 同步已退役（12/2 拍板），盤後鏈不再推送每日筆記'
+    return undefined
+  },
+
   'daily-report': (p) => {
     const m = /^daily report sent via (\S+): (\d+) BUY \/ (\d+) SELL$/.exec(p.raw)
     if (!m) return undefined

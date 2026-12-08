@@ -3,7 +3,6 @@ import {
   runModelIcFullCheck,
   runWeeklyAudit,
   runActive8OofLifecycle,
-  runObsidianDaily,
   runPaperActivePostmarketPromotion,
   runFinLabV4Backfill,
   runFinLabTaxonomyRefresh,
@@ -33,8 +32,6 @@ export function buildAdminGcpTriggerTaskMap(
   const requestedRunDate = () => c.req.query('date') || schedulerContext.businessDate || undefined
 
   return {
-    'obsidian-daily': async () => runObsidianDaily(c.env, twToday()),
-    'obsidian-sync': async () => runObsidianDaily(c.env, twToday()),
     'regime-compute': async () => runRegimeCompute(c.env, requestedRunDate()),
     'hmm-maintenance': async () => runHmmMaintenance(c.env),
     'model-ic-full-check': async () => runModelIcFullCheck(c.env, requestedRunDate(), schedulerContext),

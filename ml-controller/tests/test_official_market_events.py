@@ -107,6 +107,34 @@ def test_tpex_openapi_proxy_is_allowlisted_and_verbatim(monkeypatch):
     assert caught.value.status_code == 404
 
 
+def test_tpex_openapi_proxy_allows_financials_and_valuation_datasets(monkeypatch):
+    expected = {
+        "tpex_mainboard_peratio_analysis",
+        "mopsfin_t187ap06_O_ci",
+        "mopsfin_t187ap06_O_bd",
+        "mopsfin_t187ap06_O_basi",
+        "mopsfin_t187ap06_O_ins",
+        "mopsfin_t187ap06_O_fh",
+        "mopsfin_t187ap06_O_mim",
+        "mopsfin_t187ap07_O_ci",
+        "mopsfin_t187ap07_O_bd",
+        "mopsfin_t187ap07_O_basi",
+        "mopsfin_t187ap07_O_ins",
+        "mopsfin_t187ap07_O_fh",
+        "mopsfin_t187ap07_O_mim",
+    }
+    assert expected <= events.TPEX_PROXY_DATASETS
+    sample_payload = json.dumps([{"SecuritiesCompanyCode": "3529", "Year": "115", "Season": "3"}])
+    client = _Client({events.TPEX_OPENAPI_BASE + ds: sample_payload for ds in expected})
+    _install(monkeypatch, client)
+    for ds in sorted(expected):
+        body = asyncio.run(sector_flow.proxy_tpex_openapi(ds))
+        assert body == [{"SecuritiesCompanyCode": "3529", "Year": "115", "Season": "3"}]
+    with pytest.raises(sector_flow.HTTPException) as caught:
+        asyncio.run(sector_flow.proxy_tpex_openapi("mopsfin_t187ap06_O"))
+    assert caught.value.status_code == 404
+
+
 def test_tpex_openapi_proxy_reports_html_as_502(monkeypatch):
     url = events.TPEX_OPENAPI_BASE + "tpex_trading_warning_information"
     client = _Client({url: "<html><body>blocked</body></html>"})

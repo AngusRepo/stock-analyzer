@@ -3769,13 +3769,19 @@ export async function fetchWave2Data(
   const useFinLabMirror = options.finLabMirror !== false
   const {
     fetchTwseValuation,
-    fetchTpexValuation,
     fetchTwseMonthlyRevenue,
     fetchTpexMonthlyRevenue,
     fetchMarketBreadth,
     fetchTwseFinancials,
-    fetchTpexFinancials,
   } = await import('./twseApi')
+  const {
+    fetchTpexValuation,
+    fetchTpexFinancials,
+  } = await import('./tpexFinancialsApi')
+  const tpexProxyOptions = {
+    controllerUrl: env.ML_CONTROLLER_URL ?? env.SHIOAJI_PROXY_URL,
+    controllerSecret: env.ML_CONTROLLER_SECRET,
+  }
 
   let finlabFinancialRows = 0
   let finlabValuationRows = 0
@@ -3848,7 +3854,10 @@ export async function fetchWave2Data(
 
   if (forceOfficial || (officialFallbackAllowed && finlabValuationRows === 0)) {
     try {
-    const [twseVal, tpexVal] = await Promise.allSettled([fetchTwseValuation(today), fetchTpexValuation()])
+    const [twseVal, tpexVal] = await Promise.allSettled([
+      fetchTwseValuation(today),
+      fetchTpexValuation(tpexProxyOptions),
+    ])
     const valRows = [
       ...(twseVal.status === 'fulfilled' ? twseVal.value : []),
       ...(tpexVal.status === 'fulfilled' ? tpexVal.value : []),
@@ -3936,7 +3945,10 @@ export async function fetchWave2Data(
 
   if (forceOfficial || (officialFallbackAllowed && finlabFinancialRows === 0)) {
     try {
-    const [twseFin, tpexFin] = await Promise.allSettled([fetchTwseFinancials(), fetchTpexFinancials()])
+    const [twseFin, tpexFin] = await Promise.allSettled([
+      fetchTwseFinancials(),
+      fetchTpexFinancials(tpexProxyOptions),
+    ])
     const finRows = [
       ...(twseFin.status === 'fulfilled' ? twseFin.value : []),
       ...(tpexFin.status === 'fulfilled' ? tpexFin.value : []),
@@ -3972,7 +3984,9 @@ export async function fetchWave2Data(
 
       await runMarketStatements(marketDb, stmts)
 
-      console.log(`[Wave2] Financials: ${finRows.length} entries (TWSE+TPEX EPS+ROE)`)
+      console.log(
+        `[Wave2] Financials: ${finRows.length} entries (TWSE ${twseFin.status === 'fulfilled' ? twseFin.value.length : 0} + TPEX ${tpexFin.status === 'fulfilled' ? tpexFin.value.length : 0})`,
+      )
     }
   } catch (e) {
     console.warn('[Wave2] Financials failed:', e)

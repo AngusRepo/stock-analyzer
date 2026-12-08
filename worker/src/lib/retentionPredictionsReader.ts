@@ -37,7 +37,7 @@ const GEN_START_EXPR = `COALESCE(CASE WHEN json_valid(a.metadata_json) THEN json
 const MANIFEST_COLUMNS = `a.artifact_id,a.domain,a.r2_key,a.checksum,a.row_count,a.byte_size,a.metadata_json,
       (SELECT MAX(i.completed_at) FROM data_retention_run_items i WHERE i.status='success'
         AND i.deleted_rows=a.row_count
-        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=a.artifact_id
+        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=+a.artifact_id
         AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.checksum') END=a.checksum) release_verified_at`
 const MANIFEST_SCOPE = `a.domain=? AND a.schema_version=? AND a.retention_class='ten_year_cold_archive'
         AND a.status='ready' AND a.payload_deleted_at IS NULL`

@@ -70,7 +70,7 @@ export async function* archivedLearningRows(env: LearningColdEnv, learning: D1Da
       a.schema_version,a.metadata_json,
       (SELECT MAX(i.completed_at) FROM data_retention_run_items i WHERE i.status='success'
         AND i.deleted_rows=a.row_count
-        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=a.artifact_id
+        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=+a.artifact_id
         AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.checksum') END=a.checksum) release_verified_at
       FROM run_artifacts a WHERE a.domain=? AND a.schema_version=? AND a.retention_class='ten_year_cold_archive'
         AND a.status='ready' AND a.checksum_verified_at IS NOT NULL AND a.payload_deleted_at IS NULL AND a.artifact_id>?

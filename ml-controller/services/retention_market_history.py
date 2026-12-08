@@ -36,7 +36,7 @@ def archived_market_projection(table, sql, params, start_date, end_date, *, quer
             manifests=ops("""SELECT a.artifact_id,a.domain,a.schema_version,a.checksum,a.row_count,a.metadata_json,
               (SELECT MAX(i.completed_at) FROM data_retention_run_items i WHERE i.status='success'
                AND i.deleted_rows=a.row_count AND CASE WHEN json_valid(i.evidence_json)
-               THEN json_extract(i.evidence_json,'$.artifact_id') END=a.artifact_id
+               THEN json_extract(i.evidence_json,'$.artifact_id') END=+a.artifact_id
                AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.checksum') END=a.checksum) release_verified_at
               FROM run_artifacts a WHERE a.domain=? AND a.schema_version='d1-retention-hot-window-drain-v1'
               AND a.retention_class='ten_year_cold_archive' AND a.status='ready'

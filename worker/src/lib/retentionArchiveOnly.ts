@@ -1,5 +1,5 @@
 import { recentMarketRowsArchiveDateBound, recentMarketRowsArchiveScan, recentMarketRowsScan } from './retentionMarketScan'
-import { recentMarketRows, fundamentalAnchorEligibility, EXECUTION_EVENT_ELIGIBILITY, EXECUTION_LEG_ELIGIBILITY, EXECUTION_INTENT_ELIGIBILITY } from './retentionSourceProtection'
+import { recentMarketRows, fundamentalAnchorEligibility, fundamentalAnchorScanEligibility, EXECUTION_EVENT_ELIGIBILITY, EXECUTION_LEG_ELIGIBILITY, EXECUTION_INTENT_ELIGIBILITY } from './retentionSourceProtection'
 import type { Bindings } from '../types'
 import type { RetentionClass } from './evidenceArtifactContract'
 import { writeEvidenceArtifact } from './artifactLifecycle'
@@ -117,7 +117,10 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       marketSource('technical_indicators', 'stock_id'),
       marketSource('chip_data', 'symbol'),
       marketSource('margin_data', 'stock_id'),
-      tableSource('market', 'canonical_fundamental_features', 'available_date', fundamentalAnchorEligibility('0000-01-01')),
+      {
+        ...tableSource('market', 'canonical_fundamental_features', 'available_date', fundamentalAnchorEligibility('0000-01-01')),
+        scanEligibilitySql: fundamentalAnchorScanEligibility('0000-01-01'),
+      },
     ],
   },
   execution_ledger_v1: {
@@ -256,7 +259,11 @@ export function retentionR2PolicyConfig(policyId: RetentionArchiveOnlyPolicyId):
 
 export function retentionSourceAtCutoff(source: RetentionArchiveSource, cutoffDate: string): RetentionArchiveSource {
   if (source.datasetId !== 'canonical_fundamental_features') return source
-  return { ...source, eligibilitySql: fundamentalAnchorEligibility(cutoffDate) }
+  return {
+    ...source,
+    eligibilitySql: fundamentalAnchorEligibility(cutoffDate),
+    scanEligibilitySql: fundamentalAnchorScanEligibility(cutoffDate),
+  }
 }
 
 
@@ -323,8 +330,15 @@ export function buildRetentionArchiveOnlyQuery(
     technical_indicators: 'technical_indicators.date',
     chip_data: 'chip_data.date',
     margin_data: 'margin_data.date',
+    canonical_fundamental_features: 'canonical_fundamental_features.available_date',
     strategy_decision_log: 'strategy_decision_log.date',
     strategy_label_matrix_v4: 'strategy_label_matrix_v4.signal_date',
+    price_horizon_labels_v1: 'price_horizon_labels_v1.price_date',
+    price_horizon_label_rejections_v1: 'price_horizon_label_rejections_v1.price_date',
+    s12_replay_trade_outcomes: 's12_replay_trade_outcomes.trade_date',
+    s12_structure_snapshots: 's12_structure_snapshots.trade_date',
+    selection_reference_snapshots_v1: 'selection_reference_snapshots_v1.signal_date',
+    canonical_selection_outcomes_v1: 'canonical_selection_outcomes_v1.signal_date',
     obsolete_screener_items: 'i.date',
   }
   const archiveDate = indexedDates[source.datasetId] === source.dateExpression

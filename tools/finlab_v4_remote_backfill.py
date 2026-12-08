@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -2051,8 +2052,11 @@ def upload_dir_to_gcs(local_dir: Path, *, bucket_name: str, prefix: str,
                           uploaded_files=uploaded_files if uploaded_files is not None else {})
 
 
-def d1_counts(start: str) -> dict[str, int] | None:
+def d1_counts(start: str, keys: Iterable[str] | None = None) -> dict[str, int] | None:
     """StockVision row counts for the diff report; None when D1 is not observable."""
+    selected = None if keys is None else set(keys)
+    if selected is not None and not selected:
+        return {}
     if d1_unavailable("d1_counts"):
         return None
     queries = {
@@ -2075,6 +2079,8 @@ def d1_counts(start: str) -> dict[str, int] | None:
     }
     counts: dict[str, int] = {}
     for key, sql in queries.items():
+        if selected is not None and key not in selected:
+            continue
         try:
             rows = market_d1_query(sql, [start])
             counts[key] = int((rows[0] if rows else {}).get("n") or 0)
@@ -2082,6 +2088,20 @@ def d1_counts(start: str) -> dict[str, int] | None:
             # An unread count is unobserved, not zero: a zero reads as every FinLab row missing.
             print(f"[finlab-backfill] d1_counts {key} unread {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
     return counts
+
+
+_DEFAULT_D1_COUNTS = d1_counts
+
+
+def _call_d1_counts(start: str, keys: set[str]) -> dict[str, int] | None:
+    if d1_counts is _DEFAULT_D1_COUNTS:
+        return d1_counts(start, keys=keys)
+    params = list(inspect.signature(d1_counts).parameters.values())
+    if any(p.name == "keys" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return d1_counts(start, keys=keys)
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return d1_counts(start, keys)
+    return d1_counts(start)
 
 
 # lane -> (combine, StockVision count keys). daily_price and chip_diversity compare against the canonical
@@ -2100,6 +2120,15 @@ STOCKVISION_COUNT_KEYS_BY_LANE: dict[str, tuple[Any, tuple[str, ...]]] = {
     "revenue": (min, ("revenue",)),
     "emerging_revenue_diversity": (min, ("revenue",)),
 }
+
+
+def stockvision_count_keys_for_lanes(lanes: Iterable[str]) -> set[str]:
+    """Union of STOCKVISION_COUNT_KEYS_BY_LANE keys needed by the given lanes."""
+    keys: set[str] = set()
+    for lane in lanes:
+        _, lane_keys = STOCKVISION_COUNT_KEYS_BY_LANE.get(str(lane), (None, ()))
+        keys.update(lane_keys)
+    return keys
 
 
 def stockvision_count_for_lane(counts: dict[str, int], lane: str) -> int | None:
@@ -2129,10 +2158,10 @@ def aggregate_diff_summary(finlab_rows: int, stockvision_rows: int | None, schem
 def refresh_stockvision_diff_counts(manifest: dict[str, Any], *, start: str) -> None:
     """Recount the StockVision side after this run's canonical D1 apply. Counted before it, every row the
     run was about to write read as missing (11/27 run: diff 22:55 UTC, canonical rows 23:07-23:08)."""
-    counts = d1_counts(start)
+    diff_reports = manifest.get("diff_reports") or []
+    counts = _call_d1_counts(start, stockvision_count_keys_for_lanes(str(diff["dataset_lane"]) for diff in diff_reports))
     if counts is None:
         return
-    diff_reports = manifest.get("diff_reports") or []
     for diff in diff_reports:
         summary = diff["summary"]
         diff["summary"] = {**summary, **aggregate_diff_summary(
@@ -2649,7 +2678,7 @@ def materialize_specs(
             if scope_proof is not None:
                 financial_frames[key].attrs["financial_availability_proof"]["request_scope"] = scope_proof
     # A D1-writing run counts after its canonical apply instead (refresh_stockvision_diff_counts).
-    counts = d1_counts(start) if count_stockvision else None
+    counts = _call_d1_counts(start, stockvision_count_keys_for_lanes(spec.lane for spec in specs)) if count_stockvision else None
     if financial_keys:
         owner_root = run_dir / "raw" / "financial_availability"
         bindings = {}

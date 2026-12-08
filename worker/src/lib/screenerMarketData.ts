@@ -681,11 +681,14 @@ export async function loadMarketDataFromD1(
 
   const marketDb = databaseForDataDomain(env, 'market')
   const { results: dateRows } = await marketDb.prepare(
-    `SELECT DISTINCT date FROM stock_prices
-     WHERE date <= ?
-       AND date >= date(?, '-${lookbackDays} days')
-     ORDER BY date DESC LIMIT ?`,
-  ).bind(maxAllowedDate, maxAllowedDate, priceDays).all<{ date: string }>()
+    `WITH RECURSIVE d(date, n) AS (
+       SELECT (SELECT MAX(date) FROM stock_prices WHERE date <= ?1 AND date >= date(?1, '-${lookbackDays} days')), 1
+       UNION ALL
+       SELECT (SELECT MAX(date) FROM stock_prices WHERE date < d.date AND date >= date(?1, '-${lookbackDays} days')), n + 1
+         FROM d WHERE d.date IS NOT NULL AND n < ?2
+     )
+     SELECT date FROM d WHERE date IS NOT NULL ORDER BY date DESC`,
+  ).bind(maxAllowedDate, priceDays).all<{ date: string }>()
   const tradingDates = (dateRows ?? []).map((r) => r.date).sort()
   if (!tradingDates.length) {
     console.warn('[Screener D1] No trading dates in D1 stock_prices')

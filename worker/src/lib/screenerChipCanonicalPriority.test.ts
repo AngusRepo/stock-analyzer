@@ -38,7 +38,7 @@ function fakeEnv(mode: CanonicalMode) {
 
   const LEGACY_1101 = { ...nulls, symbol: '1101', date: D2, trust_buy: 70, trust_sell: 0 }
   const answer = (sql: string): unknown[] => {
-    if (/DISTINCT date FROM stock_prices/.test(sql)) return [D3, D2, D1, D0].map((date) => ({ date }))
+    if (/(?:DISTINCT date FROM stock_prices|WITH RECURSIVE[\s\S]*FROM stock_prices)/.test(sql)) return [D3, D2, D1, D0].map((date) => ({ date }))
     if (/FROM stock_prices/.test(sql)) return []
     if (/DISTINCT date FROM chip_data/.test(sql)) return [D3, D2, D1, D0].map((date) => ({ date }))
     if (/FROM chip_data/.test(sql)) return [...LEGACY, LEGACY_1101]

@@ -11,12 +11,16 @@ import {
   evVerdictTone,
   type EvCalibrationPacket,
 } from '@/lib/evCalibrationView'
+import { computeEvSvgRowCoords } from '@/lib/pipelineWorkbenchView'
 
 // Wei 12/03 選的「17 dot plot」：每組一列，○＝預測（Ê 平均）、●＝5 日後實際平均，0＝同日候選池平均。
 // 顏色只用既有 token：預測 neutral、實際 --ok；不靠顏色也能分（空心／實心）。
 const PREDICTED = TW_COLORS.neutral
 const ACTUAL = 'var(--ok)'
 const COLS = 'grid-cols-[6rem_minmax(0,1fr)] md:grid-cols-[7rem_minmax(0,1fr)_11rem]'
+const SVG_W = 360
+const SVG_H = 22
+const SVG_PAD_X = 8
 
 function Marker({ kind }: { kind: 'predicted' | 'actual' }) {
   return kind === 'predicted'
@@ -27,9 +31,12 @@ function Marker({ kind }: { kind: 'predicted' | 'actual' }) {
 export default function EvCalibrationDotPlot({ packet }: { packet: EvCalibrationPacket }) {
   const groups = [...packet.groups].sort((a, b) => b.group - a.group)
   const axis = evCalibrationAxis(packet.groups)
-  const zero = evAxisPct(0, axis)
   const zeroTick = Math.max(0, axis.ticks.indexOf(0))
   const pending = packet.window.pending_signal_dates
+  const tickXs = axis.ticks.map((t) => ({
+    t,
+    x: SVG_PAD_X + (evAxisPct(t, axis) / 100) * (SVG_W - SVG_PAD_X * 2),
+  }))
   return (
     <div className="text-xs">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 pt-2 text-[#9aa4b7]">
@@ -41,19 +48,45 @@ export default function EvCalibrationDotPlot({ packet }: { packet: EvCalibration
 
       <div className="px-3 pb-1 pt-1" role="list" aria-label={`五日 EV 校準：${groups.map((g) => `${evGroupLabel(g.group)} 預測 ${evSignedPct(g.predicted_mean)}、實際 ${evSignedPct(g.actual_mean)}`).join('；')}`}>
         {groups.map((g) => {
-          const p = evAxisPct(g.predicted_mean, axis)
-          const a = evAxisPct(g.actual_mean, axis)
-          const ci = g.actual_ci90 ? [evAxisPct(g.actual_ci90[0], axis), evAxisPct(g.actual_ci90[1], axis)] : null
+          const coords = computeEvSvgRowCoords(g, axis, SVG_W, SVG_PAD_X)
+          const midY = SVG_H / 2
           return (
             <div key={g.group} role="listitem" className={`grid ${COLS} items-center gap-x-3 gap-y-0.5 border-t border-white/[0.06] py-1.5`}>
               <span className="min-w-0 break-words text-[0.8125rem] text-[#d7deea]">{evGroupLabel(g.group)}</span>
-              <span className="relative block h-[1.25rem] min-w-0">
-                {axis.ticks.map((t) => <i key={t} aria-hidden="true" className="absolute inset-y-0 w-[0.0625rem] bg-white/[0.05]" style={{ left: `${evAxisPct(t, axis)}%` }} />)}
-                <i aria-hidden="true" className="absolute inset-y-0 w-[0.0625rem] bg-white/40" style={{ left: `${zero}%` }} />
-                {ci && <i aria-hidden="true" className="absolute top-1/2 h-[0.1875rem] -translate-y-1/2 rounded-full" style={{ left: `${ci[0]}%`, width: `${Math.max(0, ci[1] - ci[0])}%`, background: ACTUAL, opacity: 0.45 }} />}
-                <i aria-hidden="true" className="absolute top-1/2 h-[0.0625rem] -translate-y-1/2 bg-white/25" style={{ left: `${Math.min(p, a)}%`, width: `${Math.abs(a - p)}%` }} />
-                <i aria-hidden="true" className="absolute top-1/2 h-[0.75rem] w-[0.75rem] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 bg-[#111319]" style={{ left: `${p}%`, borderColor: PREDICTED }} />
-                <i aria-hidden="true" className="absolute top-1/2 h-[0.75rem] w-[0.75rem] -translate-x-1/2 -translate-y-1/2 rounded-full" style={{ left: `${a}%`, background: ACTUAL }} />
+              <span className="block min-w-0">
+                <svg
+                  viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+                  className="block h-[1.375rem] w-full"
+                  role="img"
+                  aria-label={`${evGroupLabel(g.group)} 預測 ${evSignedPct(g.predicted_mean)} 實際 ${evSignedPct(g.actual_mean)}`}
+                >
+                  {tickXs.map(({ t, x }) => (
+                    <line key={t} x1={x} x2={x} y1={1} y2={SVG_H - 1} stroke="rgba(255,255,255,0.06)" strokeWidth={1} />
+                  ))}
+                  <line x1={coords.zeroX} x2={coords.zeroX} y1={0} y2={SVG_H} stroke="rgba(255,255,255,0.38)" strokeWidth={1.2} />
+                  {coords.ciStartX != null && coords.ciEndX != null && (
+                    <line
+                      x1={coords.ciStartX}
+                      x2={coords.ciEndX}
+                      y1={midY}
+                      y2={midY}
+                      stroke={ACTUAL}
+                      strokeOpacity={0.45}
+                      strokeWidth={4}
+                      strokeLinecap="round"
+                    />
+                  )}
+                  <line
+                    x1={Math.min(coords.predictedX, coords.actualX)}
+                    x2={Math.max(coords.predictedX, coords.actualX)}
+                    y1={midY}
+                    y2={midY}
+                    stroke="rgba(255,255,255,0.28)"
+                    strokeWidth={1.2}
+                  />
+                  <circle cx={coords.predictedX} cy={midY} r={4.5} fill="#111319" stroke={PREDICTED} strokeWidth={2} />
+                  <circle cx={coords.actualX} cy={midY} r={4.5} fill={ACTUAL} />
+                </svg>
               </span>
               <span className="col-span-2 min-w-0 leading-5 text-[#9aa4b7] md:col-span-1">
                 預測 <b className="sv-num font-semibold text-[#d7deea]">{evSignedPct(g.predicted_mean)}</b> → 實際 <b className="sv-num font-semibold text-slate-100">{evSignedPct(g.actual_mean)}</b>

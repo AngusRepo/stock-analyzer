@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { researchValidationApi } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -10,8 +10,8 @@ function metric(value: unknown) {
 const inputClass = 'rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200'
 
 export default function ResearchValidationWorkbench() {
-  // 管理員端點：進頁不自動打，按「載入驗證報告」才讀（區塊本身一直顯示，不是收合）。
-  const [loaded, setLoaded] = useState(false)
+  // 頁面在「今日」分頁不掛載本元件；切進「研究驗證」分頁後預設自動載入最新報告。
+  const [loaded, setLoaded] = useState(true)
   const [runKey, setRunKey] = useState('')
   const [candidateId, setCandidateId] = useState('')
   const [start, setStart] = useState('')
@@ -22,6 +22,12 @@ export default function ResearchValidationWorkbench() {
   const [error, setError] = useState('')
   const canonical = useQuery({ queryKey: ['research-canonical-serving-bundle'], queryFn: researchValidationApi.productionBundle, enabled: loaded })
   const runs = useQuery({ queryKey: ['research-trial-runs'], queryFn: researchValidationApi.runs, enabled: loaded })
+  const latestRunKey = runs.data?.runs?.[0]?.run_key ?? ''
+  useEffect(() => {
+    if (loaded && !runKey && latestRunKey) {
+      setRunKey(latestRunKey)
+    }
+  }, [loaded, runKey, latestRunKey])
   const report = useQuery({ queryKey: ['research-trial-run', runKey], queryFn: () => researchValidationApi.run(runKey), enabled: loaded && !!runKey })
   const drift = useQuery({ queryKey: ['research-bundle-drift', audit?.run_key], queryFn: () => researchValidationApi.bundle(audit.run_key), enabled: !!audit?.run_key })
   const trials: any[] = report.data?.trials ?? []
@@ -93,11 +99,23 @@ export default function ResearchValidationWorkbench() {
         <div className="rounded-xl border border-slate-800 p-4">
           <h3 className="font-medium text-slate-200">固定快照的前視檢查</h3>
           <p className="mt-2 text-sm leading-6 text-slate-400">重跑、截斷未來、擾動未來資料，檢查較早的決策是否改變。目前支援 Mode A 的執行邏輯；上游已算好的指標與 Mode B 模型輸入仍需獨立驗證。</p>
-          <div className="mt-3 grid gap-2 md:grid-cols-2">
-            <input aria-label="候選 ID" placeholder="parameter candidate ID" value={candidateId} onChange={e => setCandidateId(e.target.value)} className={inputClass} />
-            <input aria-label="股票代號" placeholder="股票代號，逗號分隔（最多 50）" value={symbols} onChange={e => setSymbols(e.target.value)} className={inputClass} />
-            <label className="text-xs text-slate-400">開始日期<input type="date" value={start} onChange={e => setStart(e.target.value)} className={`${inputClass} ml-2`} /></label>
-            <label className="text-xs text-slate-400">結束日期<input type="date" value={end} onChange={e => setEnd(e.target.value)} className={`${inputClass} ml-2`} /></label>
+          <div className="mt-3 grid gap-3 md:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs text-slate-400">
+              <span>候選參數 ID</span>
+              <input placeholder="例如 cand_r33_018" value={candidateId} onChange={e => setCandidateId(e.target.value)} className={inputClass} />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-slate-400">
+              <span>測試標的（逗號分隔，最多 50）</span>
+              <input placeholder="例如 2330,0050" value={symbols} onChange={e => setSymbols(e.target.value)} className={inputClass} />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-slate-400">
+              <span>開始日期</span>
+              <input type="date" value={start} onChange={e => setStart(e.target.value)} className={inputClass} />
+            </label>
+            <label className="flex flex-col gap-1 text-xs text-slate-400">
+              <span>結束日期</span>
+              <input type="date" value={end} onChange={e => setEnd(e.target.value)} className={inputClass} />
+            </label>
           </div>
           <Button className="mt-3" variant="outline" disabled={busy || !candidateId || !start || !end} onClick={() => void runAudit()}>{busy ? '固定快照重播中…' : '執行檢查並封存證據'}</Button>
           {error && <p role="alert" className="mt-2 text-sm text-fail">{error}</p>}

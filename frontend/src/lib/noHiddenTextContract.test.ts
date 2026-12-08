@@ -16,7 +16,11 @@ test('identifiers are shown in full, not 12-char prefixes or hover-only titles',
   // 2026-12-01: L4DistributionPanel was deleted; the flow page shows the plan identity in full.
   const pipeline = src('pages/PipelinePage.tsx')
   assert(!/slice\(0, ?12\)/.test(pipeline))
-  assert(pipeline.includes('L4 計畫 {plan.plan_id}') && pipeline.includes('模型版本 {plan.model_checksum}'))
+  // 2026-12-06 Wei 精簡 #5（HC-F3c）：64 字元長 SHA／plan_id 改採前8…後5縮寫＋一鍵複製（保留完整值於 title/aria-label/clipboard）。
+  assert(
+    pipeline.includes('<ShortHashCopy value={plan.plan_id} prefix="L4 計畫" />') &&
+      pipeline.includes('<ShortHashCopy value={plan.model_checksum} prefix="模型版本" />'),
+  )
   assert(pipeline.includes('`批次 ${latestAttempt.run_id}`'))
   assert(!/className="[^"]*\btruncate\b/.test(pipeline), 'flow page must not cut text short')
   assert(!fs.existsSync(path.resolve(process.cwd(), 'src', 'components/StrategyAbLive.tsx')), 'retired dead recharts StrategyAbLive.tsx stays removed')

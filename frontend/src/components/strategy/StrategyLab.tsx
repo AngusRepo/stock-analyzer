@@ -10,6 +10,7 @@ import { StatusIcon, StatusText } from '@/components/ui/status'
 import { STATUS_CHIP, type StatusTone } from '@/lib/colorTokens'
 import { formatDate } from '@/lib/format'
 import { NO_HIT_COLOR, type StrategyHits } from '@/lib/strategyHits'
+import { StrategyBubbleChart } from '@/components/strategy/StrategyBubbleChart'
 import { strategyLabApi, type StrategyAdaptivePolicyState, type StrategyEvidenceProfile, type StrategyEvidenceProfilesResponse, type StrategyFormalOwnerDecision, type StrategyLearningResponse, type StrategyPromotionGate, type StrategySpec } from '@/lib/api'
 
 type LearningRow = StrategyLearningResponse['specs'][number]
@@ -222,10 +223,16 @@ function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }:
   const max = Math.max(...values)
   const span = max - min || 0.001
   const width = 360
-  const height = 96
-  const x = (index: number) => (points.length === 1 ? width / 2 : (index / (points.length - 1)) * width)
-  const y = (value: number) => height - 4 - ((value - min) / span) * (height - 8)
+  const height = 108
+  const padX = 6
+  const padY = 10
+  const x = (index: number) => (points.length === 1 ? width / 2 : padX + (index / (points.length - 1)) * (width - padX * 2))
+  const y = (value: number) => height - padY - ((value - min) / span) * (height - padY * 2)
   const path = points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(point.equity).toFixed(1)}`).join(' ')
+  const originY = y(origin)
+  const areaPath = points.length > 1
+    ? `${path} L${x(points.length - 1).toFixed(1)},${originY.toFixed(1)} L${x(0).toFixed(1)},${originY.toFixed(1)} Z`
+    : ''
   const last = points[points.length - 1]
   const total = last.equity - origin
   const stroke = total > 0 ? 'var(--up)' : total < 0 ? 'var(--down)' : '#94a3b8'
@@ -235,10 +242,11 @@ function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }:
         <span>近 {windowSessions ?? '—'} 交易日 · {points.length} 個成熟報酬日</span>
         <span>累積 <span className={`font-mono ${signedClass(total)}`}>{rewardMetric(total, unit)}</span></span>
       </figcaption>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" role="img" aria-label={`Alpha 累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
-        <line x1={0} x2={width} y1={y(origin)} y2={y(origin)} stroke="#475569" strokeDasharray="3 3" strokeWidth={1} />
-        <path d={path} fill="none" stroke={stroke} strokeWidth={1.6} />
-        {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={1.6} fill={stroke}><title>{`${point.date} 累積 ${rewardMetric(point.equity - 1, 'return_fraction')}`}</title></circle>)}
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-[6.75rem] w-full" role="img" aria-label={`Alpha 累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
+        <line x1={padX} x2={width - padX} y1={originY} y2={originY} stroke="#475569" strokeDasharray="3 3" strokeWidth={1} />
+        {areaPath && <path d={areaPath} fill={stroke} fillOpacity={0.14} />}
+        <path d={path} fill="none" stroke={stroke} strokeWidth={1.8} strokeLinejoin="round" />
+        {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={index === points.length - 1 ? 3 : 1.6} fill={stroke}><title>{`${point.date} 累積 ${rewardMetric(point.equity - origin, unit)}`}</title></circle>)}
       </svg>
       <div className="flex justify-between font-mono text-xs text-slate-500"><span>{formatDate(points[0].date)}</span><span>{formatDate(last.date)}</span></div>
     </figure>
@@ -377,7 +385,7 @@ function StrategyTable({ groups, maxWeight, selectedKey, onSelect, hitFor, maxHi
                   onKeyDown={selectKeys(key, onSelect)}
                   className={`cursor-pointer border-b border-slate-800/70 outline-none transition focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${selected ? 'bg-cyan-300/[0.08]' : 'hover:bg-slate-900/70'}`}
                 >
-                  <td className="max-w-[6.5rem] px-1.5 py-1.5 min-[1400px]:max-w-[11rem]"><span className="flex min-w-0 items-center gap-1.5"><i className="inline-block h-[9px] w-[9px] shrink-0 rounded-sm" style={{ background: hit.color ?? '#334155' }} /><span className="block truncate font-semibold text-slate-100" title={`${row.name}（${row.id}:${row.version}）`}>{row.name}</span></span></td>
+                  <td className="px-1.5 py-1.5"><span className="flex min-w-0 items-center gap-1.5"><i className="inline-block h-[9px] w-[9px] shrink-0 rounded-sm" style={{ background: hit.color ?? '#334155' }} /><span className="break-words font-semibold leading-snug text-slate-100" title={`${row.name}（${row.id}:${row.version}）`}>{row.name}</span></span></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5"><StatusText tone={state.tone} title={state.hint} className="text-xs">{state.label}</StatusText></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5"><WeightValue weight={weight} maxWeight={maxWeight} ownerDecision={ownerDecision} /></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5" title={hit.title}><HitValue hit={hit} maxHit={maxHit} /></td>
@@ -832,13 +840,27 @@ export function StrategyLabBoard({ lab, hits }: { lab: StrategyLab; hits: Strate
     return { count: 0, share: 0, color: NO_HIT_COLOR }
   }
   const outside = (canonical?.hits ?? []).filter((hit) => hit.count > 0 && !tableIds.has(hit.id))
+  const bubbleItems = orderedRows.map((item) => ({
+    key: item.key,
+    id: item.row.id,
+    name: item.row.name,
+    lane: strategyLifecycleLane(item.row),
+    hitRate: item.row.learning.evidence_available && item.row.learning.reward_state === 'ready' ? item.row.learning.rolling_hit_rate : null,
+    alpha: item.row.learning.evidence_available && item.row.learning.reward_state === 'ready' ? item.row.learning.rolling_avg_return_pct : null,
+    samples: item.row.learning.rolling_samples,
+    weight: item.weight,
+    unit: item.row.learning.reward_unit,
+  }))
   return (
     <section className="grid gap-2.5 xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start">
       <div className="min-w-0 rounded-lg border border-[#283140] bg-[#111319]/95">
         <header className="flex flex-wrap items-baseline gap-x-3 border-b border-white/[0.06] px-3 py-2">
           <h2 className="text-[0.875rem] font-semibold text-[#f5f7fb]">策略</h2>
-          <span className="text-xs text-[#8f9bb0]">正式在上、候選在下；色條＝今日命中占比，點色塊或列看明細</span>
+          <span className="text-xs text-[#8f9bb0]">正式在上、候選在下；氣泡圖與色條皆可點選聯動右側明細</span>
         </header>
+        {orderedRows.length > 0 && (
+          <StrategyBubbleChart items={bubbleItems} selectedKey={selectedStrategyKey} onSelect={pickStrategy} />
+        )}
         {canonical && canonical.totalHits > 0 ? (
           <div className="mx-3 mt-2 flex h-[26px] overflow-hidden rounded" role="img" aria-label="各策略今日命中占比">
             {canonical.hits.filter((hit) => hit.count > 0).map((hit) => {

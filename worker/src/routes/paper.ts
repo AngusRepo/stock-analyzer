@@ -20,7 +20,7 @@ import { readSwingState } from '../lib/paperSwingLifecycle'
 import { closureMemo, swingExitView } from '../lib/paperSwingExitView'
 import { costHurdle, decayState, entryEhat, entryPlanRefs, ehatFromPlanRow, nextDecayCheck, readDecayChecks, readEntryPlanTargets,
   readHeadPlanTargets, type DecayCheckRecord, type PlanTargetRow } from '../lib/positionEhat'
-import { verifyJWT }  from '../lib/auth'
+import { requirePaperOwner } from '../lib/auth'
 import { getCurrentRegime as getCurrentSltpRegime, getTradingConfig, resolveSltpForRegime } from '../lib/tradingConfig'
 import { getStockName } from '../lib/paperMarketData'
 import { batchGetAtrByDomain, getLatestPriceByDomain } from '../lib/paperMarketDomainData'
@@ -671,29 +671,9 @@ const paperAuth = async (
   c: Context<{ Bindings: Bindings; Variables: Variables }>,
   next: () => Promise<void>,
 ) => {
-  const authHeader = c.req.header('Authorization') ?? ''
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
-
-  if (!token) return c.json({ error: 'Unauthorized' }, 401)
-
-// Option 1: AI Team / cron internal token.
-  const serviceToken = (c.env as any).STOCKVISION_AUTH_TOKEN as string | undefined
-  if (serviceToken && token === serviceToken) {
-    await next(); return
-  }
-
-// Option 2: approved JWT session owned by the configured admin email.
-  const payload = await verifyJWT(token, c.env.JWT_SECRET)
-  if (payload) {
-    // Paper Trading / Auto Trade owner check.
-    const ownerEmail = (c.env as any).ADMIN_EMAIL as string | undefined
-    if (ownerEmail && payload.email !== ownerEmail) {
-      return c.json({ error: 'Paper Trading 僅限管理員帳號' }, 403)
-    }
-    await next(); return
-  }
-
-  return c.json({ error: 'Unauthorized' }, 401)
+  const denied = await requirePaperOwner(c)
+  if (denied) return denied
+  await next()
 }
 
 paper.use('*', paperAuth)

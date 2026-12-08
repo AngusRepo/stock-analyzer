@@ -40,7 +40,7 @@ function harness(envOverrides: Record<string, unknown> = {}) {
   const { sql, db } = opsShim()
   const app = new Hono()
   app.route('/', todoBoardRoutes as any)
-  const env = { LOCAL_AUTH_BYPASS: '1', ENVIRONMENT: 'test', OPS_DB: db, JWT_SECRET: 'test-only', ...envOverrides }
+  const env = { LOCAL_AUTH_BYPASS: '1', ENVIRONMENT: 'test', OPS_DB: db, KV: { get: async () => null }, JWT_SECRET: 'test-only', ...envOverrides }
   const call = async (method: string, path: string, body?: unknown, token?: string) => {
     const headers: Record<string, string> = body === undefined ? {} : { 'Content-Type': 'application/json' }
     if (token) headers.Authorization = `Bearer ${token}`

@@ -486,6 +486,8 @@ const FORMATTERS: Record<string, Formatter> = {
       '選股完成',
       `選股母體 ${n(p.map.get('universe'))} 檔 → 候選 ${n(p.map.get('candidates')) ?? '?'} 檔 → 最終 ${n(p.map.get('final')) ?? '?'} 檔`,
       clause(`興櫃 ${n(p.map.get('emerging')) ?? 0} 檔`, `熱門產業 ${n(p.map.get('hot_sectors')) ?? 0} 個`),
+      // board#519 A: an empty L1 pool is an explicit no-new-entry session; its reason is the funnel's l1_empty_reason.
+      p.map.get('final') === '0' && 'L1 空池：當日不新買（原因寫在選股漏斗）',
       p.map.has('duration_ms') && `耗時 ${durationMs(p.map.get('duration_ms'))}`,
     )
   },

@@ -63,11 +63,13 @@ def prepare_runtime_policy(*,policy,signal_date,predictions,manifest,account_rea
     from services.l4_opb_selection import context_identity, is_v2, is_v3
     if reward_reader is None and is_v3(frozen):
         # v3 learns from the session-piece replay ledger, frozen into the plan inputs.
+        # weights_json/current_json: selection zeroes the delta of an arm row whose book is base's.
         def reward_reader():
             from services.d1_domain_client import client_proxy_for_domain
             return client_proxy_for_domain('learning').query(
                 'SELECT context_identity,signal_date,arm_digest,session_offset,schema_version,reward_semantic,'
-                'row_kind,status,known_date,delta,market_piece,arm_exposure,base_exposure FROM l4_opb_arm_replay_v2 '
+                'row_kind,status,known_date,delta,market_piece,arm_exposure,base_exposure,weights_json,current_json '
+                'FROM l4_opb_arm_replay_v2 '
                 'WHERE context_identity=? AND known_date<=? ORDER BY signal_date,arm_digest,session_offset',
                 [context_identity(frozen, identity), signal_date])
     elif reward_reader is None and is_v2(frozen):

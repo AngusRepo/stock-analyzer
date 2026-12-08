@@ -546,7 +546,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       await recordPaperExecutionEvent(env,{
         tradeDate:today,symbol:pending.symbol,side:'buy',eventType:'intraday_technical_decision',
         status:a.action,reason:a.reason,detail:{owner:SWING_POLICY_VERSION,signal:a,
-          bar_source:receipt.barSource,bar_error:receipt.barError,s12_role:'not_in_entry_path',paper_only:true},
+          bar_source:receipt.barSource,bar_error:receipt.barError,
+          ...(receipt.barDiagnostics?{bar_diagnostics:receipt.barDiagnostics}:{}),
+          s12_role:'not_in_entry_path',paper_only:true},
         pendingRunId,source:SWING_POLICY_VERSION,
       })
     }))

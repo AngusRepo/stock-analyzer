@@ -268,3 +268,221 @@ def test_inert_envelope_and_disabled_policy_stay_on_base():
     assert select([], value)[1]['status'] == 'cold_start_base'
     rows = ledger(value, {'base': [0.] * 20, 'alpha_tilt': [.001] * 20}, status='no_exposure')
     assert select(rows, value)[1]['status'] == 'cold_start_base'
+
+
+# --- An arm that replays base's book is not evidence (12/08) -------------------------------
+
+BASE_BOOK = {'1101': .0625, '2330': .05}
+CURRENT = {'2330': .03}
+
+
+def booked(rows, value, books):
+    """Attach each arm's replayed book (weights_json/current_json) to its rows."""
+    import json
+    digests = {a['definition_digest']: a['id'] for a in arm_policies(value, ENVELOPE)}
+    for row in rows:
+        row['weights_json'] = json.dumps(books[digests[row['arm_digest']]], sort_keys=True)
+        row['current_json'] = json.dumps(CURRENT, sort_keys=True)
+    return rows
+
+
+def test_an_arm_that_replays_base_has_delta_zero_and_is_no_candidate():
+    """The ~1e-19 residue of arm_piece*E_b/E_a - base_piece used to be a series of its own:
+    a single identical arm with a steady residue cleared the calibrated bar."""
+    value = policy(arms=[{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5}])
+    n = 12
+    residue = [1e-19 * (1. + .01 * (i % 3)) for i in range(n)]
+    plain = ledger(value, {'base': [0.] * n, 'alpha_tilt': residue})
+    assert select(plain, value)[1]['status'] == 'learned_policy'          # origin/main behaviour
+    rows = booked(ledger(value, {'base': [0.] * n, 'alpha_tilt': residue}), value,
+                  {'base': BASE_BOOK, 'alpha_tilt': {k: v + 1e-13 for k, v in BASE_BOOK.items()}})
+    evidence = select(rows, value)[1]
+    stats = evidence['arm_statistics']['alpha_tilt']
+    assert evidence['status'] == 'no_calibrated_edge' and evidence['arm_id'] == 'base'
+    assert stats['mean'] == 0. and stats['standard_error'] == 0.
+    assert stats['critical_value'] is None and stats['lower_bound'] is None
+    assert (stats['identical_sessions'], stats['distinct_sessions'], stats['identical_to_base']) == (n, 0, True)
+    assert 'identical_sessions' not in evidence['arm_statistics']['base']
+
+
+def test_an_identical_arm_does_not_widen_the_family_wise_critical_value():
+    value = policy()
+    rng = np.random.default_rng(5)
+    n = 30
+    tilt = list(.001 + rng.normal(0., .0006, n))
+    books = {'base': BASE_BOOK, 'alpha_tilt': {'1101': .0625, '2412': .05}, 'ridge': dict(BASE_BOOK)}
+    rows = booked(ledger(value, {'base': [0.] * n, 'alpha_tilt': tilt, 'ridge': [3e-19] * n}), value, books)
+    evidence = select(rows, value)[1]
+    stats = evidence['arm_statistics']
+    config = value['opb']
+    one = critical_value(n, 1, config['family_error_rate'], 60, 20., 2, config['critical_value_simulations'])
+    two = critical_value(n, 2, config['family_error_rate'], 60, 20., 2, config['critical_value_simulations'])
+    assert stats['alpha_tilt']['critical_value'] == one < two
+    assert stats['ridge']['identical_to_base'] and stats['ridge']['critical_value'] is None
+    assert (stats['alpha_tilt']['identical_sessions'], stats['alpha_tilt']['distinct_sessions']) == (0, n)
+    assert evidence['status'] == 'learned_policy' and evidence['arm_id'] == 'alpha_tilt'
+
+
+def test_a_genuinely_different_arm_is_unchanged_and_a_ledger_without_books_keeps_its_statistics():
+    value = policy()
+    rng = np.random.default_rng(7)
+    n = 20
+    deltas = {'base': [0.] * n, 'alpha_tilt': list(rng.normal(.0005, .001, n)), 'ridge': list(rng.normal(0., .001, n))}
+    plain = select(ledger(value, deltas), value)[1]
+    books = {'base': BASE_BOOK, 'alpha_tilt': {**BASE_BOOK, '1101': .0625 - 1e-9}, 'ridge': {'1101': .0625}}
+    with_books = select(booked(ledger(value, deltas), value, books), value)[1]
+    for arm_id in ('alpha_tilt', 'ridge'):
+        extra = {k: with_books['arm_statistics'][arm_id].pop(k)
+                 for k in ('identical_sessions', 'distinct_sessions', 'identical_to_base')}
+        assert extra == {'identical_sessions': 0, 'distinct_sessions': n, 'identical_to_base': False}
+    assert with_books == plain
+
+
+def test_mixed_sessions_count_as_distinct_and_keep_identical_rows_at_zero():
+    value = policy(arms=[{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5}])
+    n = 10
+    rows = booked(ledger(value, {'base': [0.] * n, 'alpha_tilt': [1e-19] * (n - 4) + [.002] * 4}), value,
+                  {'base': BASE_BOOK, 'alpha_tilt': BASE_BOOK})
+    for row in rows[-4:]:
+        row['weights_json'] = '{"1101":0.0625,"2412":0.05}'    # the last four days traded another book
+    stats = select(rows, value)[1]['arm_statistics']['alpha_tilt']
+    assert (stats['identical_sessions'], stats['distinct_sessions'], stats['identical_to_base']) == (n - 4, 4, False)
+    assert stats['critical_value'] is not None
+    expected = market_neutral_edge([0.] * (n - 4) + [.002] * 4, [0.] * n, window=60, half_life=20., lag=2)
+    assert stats['mean'] == pytest.approx(expected['mean'], abs=1e-15)
+
+
+def test_a_malformed_book_fails_closed():
+    value = policy()
+    rows = booked(ledger(value, {'base': [0.] * 5, 'alpha_tilt': [0.] * 5}), value,
+                  {'base': BASE_BOOK, 'alpha_tilt': BASE_BOOK})
+    rows[-1]['weights_json'] = '{"1101": NaN}'
+    with pytest.raises(ValueError, match='reward_contract_invalid'):
+        select(rows, value)
+
+
+def test_the_2026_12_07_ledger_flags_alpha_tilt_and_ridge_and_keeps_risk_tilt():
+    """Regression on the rows behind the 12/07 plan (learning ledger, symbols aliased)."""
+    import json
+    from pathlib import Path
+    fixture = json.loads((Path(__file__).parent / 'fixtures' / 'opb' / 'opb_v3_ledger_20261207.json').read_text())
+    value = {'policy_schema': POLICY_SCHEMA, 'artifact': {'model_checksum': 'a' * 64}, 'constraints': deepcopy(CONSTRAINTS),
+             'opb': {**fixture['opb'], 'approved_policy_identity': 'x' * 64}}
+    envelope = {**ENVELOPE, 'name_cap': .0625, 'max_positions': 8}
+
+    def evidence_of(rows):
+        return select_arm(value, arm_policies(value, envelope), rows, identity='x' * 64, context='ctx',
+                          signal_date='2026-12-07', envelope=envelope)[1]
+    before = evidence_of([{k: v for k, v in r.items() if k not in ('weights_json', 'current_json')}
+                          for r in fixture['rows']])
+    after = evidence_of(fixture['rows'])
+    for evidence in (before, after):
+        assert (evidence['status'], evidence['arm_id']) == ('no_calibrated_edge', 'base')
+        assert evidence['rows_counted'][ROW_CUTOVER_WARM_START] == 60
+    old, new = before['arm_statistics'], after['arm_statistics']
+    # A ledger frozen without books (origin/main): three challengers, 1e-19 residue series.
+    assert old['risk_tilt']['critical_value'] == pytest.approx(2.6640433333548343, rel=1e-12)
+    assert 0 < abs(old['alpha_tilt']['mean']) < 1e-18 and old['alpha_tilt']['critical_value'] is not None
+    assert 'identical_sessions' not in old['risk_tilt']
+    # risk_tilt keeps its estimate; the family is one arm now.
+    for key in ('samples', 'effective_samples', 'mean', 'beta', 'standard_error', 'last_session'):
+        assert new['risk_tilt'][key] == pytest.approx(old['risk_tilt'][key], rel=1e-9)
+    assert new['risk_tilt']['mean'] == pytest.approx(8.572021036152e-06, rel=1e-9)
+    assert new['risk_tilt']['standard_error'] == pytest.approx(6.072073391838e-05, rel=1e-9)
+    assert new['risk_tilt']['critical_value'] == critical_value(8, 1, .1, 60, 20., 2, 20000)
+    assert (new['risk_tilt']['identical_sessions'], new['risk_tilt']['distinct_sessions']) == (3, 5)
+    for arm_id in ('alpha_tilt', 'ridge'):
+        assert new[arm_id]['identical_to_base'] and new[arm_id]['mean'] == 0.
+        assert (new[arm_id]['identical_sessions'], new[arm_id]['distinct_sessions']) == (8, 0)
+        assert new[arm_id]['critical_value'] is None and new[arm_id]['lower_bound'] is None
+
+
+# --- D1b: a challenger's own risk_aversion / l2_penalty is its value at E_ref (12/08) -------
+
+D1B_ARMS = [{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5}, {'id': 'ridge', 'l2_penalty': .02},
+            {'id': 'risk_tilt', 'risk_aversion': 8.}, {'id': 'cluster', 'max_cluster_weight': .3}]
+
+
+@pytest.mark.parametrize('light', [.2, .45, .68, .95])
+def test_d1b_scales_every_challengers_effective_risk_aversion_and_l2_by_reference_over_exposure(light):
+    """Own or inherited, a challenger's ra and l2 are its values at E_ref: its ra*E is one rule under every light."""
+    envelope = {**ENVELOPE, 'exposure_cap': light}
+    raw = {a['id']: a for a in arm_policies(policy(arms=D1B_ARMS), envelope)}
+    d1b = {a['id']: a for a in arm_policies(policy(arms=D1B_ARMS, arm_reference_exposure_cap=.45), envelope)}
+    k = .45 / light
+    assert d1b['base']['constraints'] == raw['base']['constraints']                      # base is never scaled
+    expected = {'alpha_tilt': (.5, 0.), 'ridge': (2., .02), 'risk_tilt': (8., 0.), 'cluster': (2., 0.)}
+    for arm_id, (ra, l2) in expected.items():
+        constraints = d1b[arm_id]['constraints']
+        assert constraints['risk_aversion'] == pytest.approx(ra * k, rel=1e-15)
+        assert constraints['risk_aversion'] * light == pytest.approx(ra * .45, rel=1e-15)  # ra*E fixed
+        assert constraints['l2_penalty'] == pytest.approx(l2 * k, rel=1e-15)
+        assert constraints['max_cluster_weight' if arm_id == 'cluster' else 'turnover_penalty'] == \
+            raw[arm_id]['constraints']['max_cluster_weight' if arm_id == 'cluster' else 'turnover_penalty']
+    for arm_id, arm in d1b.items():
+        assert arm['definition_digest'] == raw[arm_id]['definition_digest']             # arm digests (ledger keys) hold
+        changed = {k for k in arm['constraints'] if arm['constraints'][k] != raw[arm_id]['constraints'][k]}
+        assert changed <= {'risk_aversion', 'l2_penalty'}
+        assert (arm['effective_digest'] == raw[arm_id]['effective_digest']) == (not changed)
+    if light == .45:                                                                        # orange: today's arms
+        assert all(d1b[a]['constraints'] == raw[a]['constraints'] for a in d1b)
+
+
+def test_d1b_scales_an_l2_a_challenger_inherits_from_base():
+    value = policy(arms=D1B_ARMS, arm_reference_exposure_cap=.45)
+    value['constraints']['l2_penalty'] = .01
+    arms = {a['id']: a['constraints'] for a in arm_policies(value, {**ENVELOPE, 'exposure_cap': .2})}
+    assert arms['base']['l2_penalty'] == .01
+    assert arms['alpha_tilt']['l2_penalty'] == arms['risk_tilt']['l2_penalty'] == pytest.approx(.01 * .45 / .2, rel=1e-15)
+    assert arms['ridge']['l2_penalty'] == pytest.approx(.02 * .45 / .2, rel=1e-15)
+
+
+def test_d1b_halt_envelope_does_not_divide_and_stays_on_base():
+    value = policy(arms=D1B_ARMS, arm_reference_exposure_cap=.45)
+    halted = {**ENVELOPE, 'exposure_cap': 0.}
+    arms = {a['id']: a for a in arm_policies(value, halted)}
+    raw = {a['id']: a for a in arm_policies(policy(arms=D1B_ARMS), halted)}
+    assert {k: a['constraints'] for k, a in arms.items()} == {k: a['constraints'] for k, a in raw.items()}
+    assert select([], value, envelope=halted)[1]['status'] == 'arm_inert'
+
+
+def test_d1b_field_is_validated_and_moves_policy_and_context_identity(monkeypatch):
+    from services import paired_nav_collection
+    from services.l4_distribution_runtime import distribution_policy_identity
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'x': 'y'})
+    for bad in (0, 0., 1.01, -.45, True, '0.45', None):
+        with pytest.raises(ValueError, match='arm_reference_exposure_cap_invalid'):
+            validate_arms(policy(arm_reference_exposure_cap=bad))
+    with pytest.raises(ValueError, match='unknown_field'):                               # v3-only field
+        validate_arms({**policy(), 'opb': {'schema_version': OPB_SCHEMA, 'enabled': False, 'reward_window_observations': 60,
+                                           'reward_half_life_observations': 20., 'arms': [{'id': 'base'}],
+                                           'arm_reference_exposure_cap': .45}})
+    before, after = policy(), policy(arm_reference_exposure_cap=.45)
+    assert context_identity(before, {'l3': 1}) != context_identity(after, {'l3': 1})
+    assert distribution_policy_identity(before, {'l3': 1}) != distribution_policy_identity(after, {'l3': 1})
+    # Absent keeps every existing identity: the field is the only switch.
+    assert context_identity(before, {'l3': 1}) == context_identity(policy(), {'l3': 1})
+    value = policy(arm_reference_exposure_cap=.45)
+    _, evidence = select([], value, envelope={**ENVELOPE, 'exposure_cap': .2})
+    assert evidence['arm_reference_exposure_cap'] == .45
+    assert 'arm_reference_exposure_cap' not in select([], policy())[1]
+
+
+def test_d1b_has_a_single_kv_owner_outside_optuna():
+    import json
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    field = json.loads((root / 'config' / 'kv' / 'manifest.json').read_text())[
+        'keys']['trading:config']['fields']['l4Distribution.opb.arm_reference_exposure_cap']
+    assert field['owner'] == 'trading:config' and field['optuna'] is False and field['optional'] is True
+    assert 'default' not in field
+    selection = (root / 'ml-controller' / 'services' / 'l4_opb_selection.py').read_text()
+    assert not re.search(r'^[A-Z_]*(E_REF|REFERENCE)[A-Z_]* = ', selection, re.MULTILINE)   # no code default
+    optuna_sources = [*(root / 'ml-controller' / 'optuna_scripts').glob('*.py'),
+                      root / 'ml-controller' / 'services' / 'optuna_script_contracts.py',
+                      root / 'ml-controller' / 'routers' / 'optuna.py',
+                      root / 'ml-controller' / 'services' / 'alpha_policy_search.py',
+                      root / 'worker' / 'src' / 'lib' / 'optunaConfigMerge.ts']
+    assert all(p.is_file() for p in optuna_sources)
+    assert [p.name for p in optuna_sources if 'arm_reference_exposure' in p.read_text()] == []

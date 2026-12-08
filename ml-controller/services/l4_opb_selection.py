@@ -67,7 +67,17 @@ ROW_KINDS = (ROW_LIVE, ROW_COUNTERFACTUAL_INERT, ROW_CUTOVER_WARM_START)
 V3_ARM_KEYS = ('risk_aversion', 'l2_penalty', 'max_cluster_weight', 'sector_concentration_cap', 'turnover_penalty')
 V3_CONFIG_KEYS = frozenset({'schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
     'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
-    'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy'})
+    'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
+    'arm_reference_exposure_cap'})
+# D1b (Wei 2026-12-08): the v3 objective per unit of exposure is mu'x - (ra*E) x'Sigma x and
+# name_cap scales with E, so an arm's fixed risk_aversion / l2_penalty is a different
+# rule under every risk light. With KV trading:config l4Distribution.opb.
+# arm_reference_exposure_cap = E_ref (owner trading:config, never searched by Optuna), every
+# challenger's effective risk_aversion / l2_penalty (its own override or the value it
+# inherits from base) is the value at E_ref and is scaled by E_ref/E at the plan's
+# exposure cap E > 0, so the arm's ra*E is the same rule under every light. Base keeps
+# its raw values. Absent: no scaling (the pre-D1b arms); there is no code default.
+ARM_EXPOSURE_NORMALIZED_KEYS = ('risk_aversion', 'l2_penalty')
 # Fixed simulation stream: the critical value is a pure function of its inputs,
 # so a replayed plan reproduces the same choice. Not a trading parameter.
 CRITICAL_VALUE_SEED = 20261124
@@ -83,6 +93,14 @@ HORIZON_SESSIONS = 5
 # (market_neutral_edge, critical_value). A mathematical bound, not a trading parameter:
 # no KV entry.
 REGRESSION_PARAMETERS = 2
+# An arm row whose replayed book (targets and pre-trade holdings, NAV fractions) matches
+# base's row of the same signal day and session within this absolute tolerance per name
+# is the same book: its delta is exactly 0, not the ~1e-19 residue of
+# arm_piece*E_b/E_a - base_piece. Identical solves agree to the last bit (12/07 ledger:
+# max |w_arm - w_base| = 0); 1e-12 of NAV is far below one share at any NAV the
+# account holds and five orders below WEIGHT_SUPPORT (1e-7), so no book that trades
+# differently is absorbed. Numerical, not a trading parameter: no KV entry.
+IDENTICAL_BOOK_TOLERANCE = 1e-12
 
 ALLOCATOR_KEYS = frozenset({'alpha_strength', 'risk_aversion', 'turnover_penalty', 'l2_penalty',
     'max_cluster_weight', 'cluster_edge_threshold', 'cluster_threshold_quantile',
@@ -101,6 +119,17 @@ def market_proxy(policy):
     if not isinstance(value, str) or not re.fullmatch(MARKET_PROXY_PATTERN, value):
         raise ValueError('l4_distribution_opb_market_proxy_invalid')
     return value
+
+
+def arm_reference_exposure_cap(policy):
+    """E_ref of an l4Distribution policy (or its opb block), or None when D1b is off; fail closed."""
+    config = (policy.get('opb') if 'opb' in policy else policy) or {}
+    if 'arm_reference_exposure_cap' not in config:
+        return None
+    value = config['arm_reference_exposure_cap']
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= 1:
+        raise ValueError('l4_distribution_opb_v3_arm_reference_exposure_cap_invalid')
+    return float(value)
 
 
 def canonical_opb(config):
@@ -228,6 +257,7 @@ def validate_v3_config(config):
     if config.get('reward') != REWARD_EXPOSURE_NORMALIZED:
         raise ValueError('l4_distribution_opb_v3_reward_invalid')
     market_proxy(config)
+    arm_reference_exposure_cap(config)
     alpha = config.get('family_error_rate')
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not 0 < alpha <= .5:
         raise ValueError('l4_distribution_opb_v3_family_error_rate_invalid')
@@ -300,8 +330,13 @@ def arm_policies(policy, envelope):
     allocator = {k: v for k, v in policy['constraints'].items() if k not in NON_OPTIMIZER_KEYS}
     resolved = []
     if is_v3(policy):
+        reference, exposure = arm_reference_exposure_cap(policy), envelope['exposure_cap']
         for arm_id, definition, definition_digest in validate_arms(policy):
             effective = {**deepcopy(allocator), **envelope, **definition}
+            # D1b: E <= 0 is the halt/inert envelope (select_arm stays on base), no scaling.
+            if reference is not None and arm_id != 'base' and exposure > 0:
+                for key in ARM_EXPOSURE_NORMALIZED_KEYS:
+                    effective[key] = effective[key] * reference / exposure
             resolved.append({'id': arm_id, 'definition': definition, 'definition_digest': definition_digest,
                              'constraints': effective, 'effective_digest': digest(effective)})
         return resolved
@@ -355,6 +390,10 @@ def context_identity(policy, l3_identity):
         proxy = market_proxy(config)
         if proxy != MARKET_PROXY_DEFAULT:
             body['market_proxy'] = proxy
+        # D1b changes what an arm's row means; absent keeps every existing context.
+        reference = arm_reference_exposure_cap(config)
+        if reference is not None:
+            body['arm_reference_exposure_cap'] = reference
     return digest(body)
 
 
@@ -468,6 +507,31 @@ def critical_value(observations, arms, family_error_rate, window, half_life, lag
     return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
 
 
+def _book(row, parsed):
+    """(weights, current) of a v2 ledger row, or None when the row carries no book (a
+    reward ledger frozen before the reader selected them: its rows keep their deltas)."""
+    import json
+    texts = (row.get('weights_json'), row.get('current_json'))
+    if texts[0] is None and texts[1] is None:
+        return None
+    book = []
+    for text in texts:
+        if text not in parsed:
+            value = json.loads(text) if isinstance(text, str) else None
+            if (not isinstance(value, dict) or not all(isinstance(k, str) for k in value)
+                    or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                               for v in value.values())):
+                raise ValueError('l4_distribution_opb_reward_contract_invalid')
+            parsed[text] = value
+        book.append(parsed[text])
+    return tuple(book)
+
+
+def _same_book(left, right):
+    return all(set(a) == set(b) and all(abs(a[k] - b[k]) <= IDENTICAL_BOOK_TOLERANCE for k in a)
+               for a, b in zip(left, right, strict=True))
+
+
 def _v3_series(config, arms, ledger, *, context, signal_date):
     """Session series per arm from admitted, complete v2-ledger rows.
 
@@ -475,6 +539,11 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
     hold covers it. Warm-start rows (the new L3's fold-OOF replay of
     pre-cutover days, same context) count only when admitted, and only for
     the most recent `max_observations` signal days.
+
+    Each value is (deltas, market pieces, session dates, identical flags). A row whose
+    book equals base's row of the same signal day and session (IDENTICAL_BOOK_TOLERANCE)
+    has delta exactly 0; a session is identical when every row behind it is, and None
+    (unknown) when a row behind it carries no book.
     """
     admitted = {ROW_LIVE}
     if config['inert_counterfactual']['enabled']:
@@ -483,6 +552,12 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
         admitted.add(ROW_CUTOVER_WARM_START)
     digests = {arm['definition_digest']: arm['id'] for arm in arms}
     floor = config['min_exposure_ratio']
+    base_digest = next((arm['definition_digest'] for arm in arms if arm['id'] == 'base'), None)
+    parsed, base_books = {}, {}
+    for row in ledger:
+        if (row.get('context_identity') == context and row.get('status') == 'complete'
+                and base_digest is not None and row.get('arm_digest') == base_digest):
+            base_books[(row.get('signal_date'), row.get('session_offset'))] = _book(row, parsed)
     kept, seen, market, conflicts = [], set(), {}, set()
     for row in ledger:
         if row.get('context_identity') != context or row.get('status') != 'complete':
@@ -514,7 +589,11 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
         # A barely invested arm would have its piece multiplied by E_base/E_arm.
         thin = not base_exposure > 0 or arm_exposure < floor * base_exposure
         if row['row_kind'] in admitted and arm_id is not None and not thin:
-            kept.append((row['row_kind'], arm_id, day, known, offset, finite(row['delta'], 'opb_delta'), piece))
+            book, base_book = _book(row, parsed), base_books.get((day, offset))
+            # None: no book to compare (a reward ledger frozen before the reader selected it).
+            identical = None if book is None or base_book is None else _same_book(book, base_book)
+            value = 0. if identical else finite(row['delta'], 'opb_delta')
+            kept.append((row['row_kind'], arm_id, day, known, offset, value, piece, identical))
     kept = [item for item in kept if item[2] not in conflicts]
     warm = sorted({day for kind, _, day, *_ in kept if kind == ROW_CUTOVER_WARM_START})
     limit = config['cutover_warm_start']['max_observations']
@@ -522,20 +601,22 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
     sessions = {arm['id']: {} for arm in arms}
     counted = {kind: 0 for kind in ROW_KINDS}
     counted['conflicting_signal_days'] = len(conflicts)
-    for kind, arm_id, day, known, offset, value, piece in kept:
+    for kind, arm_id, day, known, offset, value, piece, identical in kept:
         if kind == ROW_CUTOVER_WARM_START and day not in allowed_warm:
             continue
         counted[kind] += 1
         # Session 1 is open->close and session 2..5 close->close; the market piece
         # follows the same convention, so average both within the session.
-        bucket = sessions[arm_id].setdefault(known, [[], []])
+        bucket = sessions[arm_id].setdefault(known, [[], [], []])
         bucket[0].append(value)
         bucket[1].append(piece)
+        bucket[2].append(identical)
     series = {}
     for arm_id, by_session in sessions.items():
         ordered = sorted(by_session)
         series[arm_id] = ([sum(by_session[d][0]) / len(by_session[d][0]) for d in ordered],
-                          [sum(by_session[d][1]) / len(by_session[d][1]) for d in ordered], ordered)
+                          [sum(by_session[d][1]) / len(by_session[d][1]) for d in ordered], ordered,
+                          [None if None in by_session[d][2] else all(by_session[d][2]) for d in ordered])
     return series, bool(kept), counted
 
 
@@ -554,6 +635,9 @@ def select_arm(policy, arms, ledger, *, identity, context, signal_date, envelope
         'cost_objective': policy['constraints']['cost_objective'],
         'window_observations': window, 'half_life_observations': half_life, 'hac_lag': lag,
         'arm_inert': envelope['exposure_cap'] == 0, 'fabricated_prior_samples': 0}
+    if is_v3(policy) and arm_reference_exposure_cap(policy) is not None:
+        # D1b on: every arm's effective_constraints below already carry the scaled values.
+        evidence['arm_reference_exposure_cap'] = arm_reference_exposure_cap(policy)
 
     def chosen(arm_id, status, statistics=None):
         arm = by_id[arm_id]
@@ -616,7 +700,19 @@ def select_arm(policy, arms, ledger, *, identity, context, signal_date, envelope
 def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, window, half_life, lag):
     lag = config['hac_lag_sessions']
     series, any_rows, counted = _v3_series(config, arms, ledger, context=context, signal_date=signal_date)
-    challengers = [arm for arm in arms if arm['id'] != 'base']
+    # Per challenger, over the sessions the statistic reads: how many are base's book.
+    # An arm that is base's book in every one of them has no edge to test, so it is no
+    # candidate and does not widen the family-wise critical value (an arm with no
+    # sessions yet still counts, as before). The simulation itself is unchanged. A ledger
+    # frozen without books (unknown flags) keeps the statistics it had: no fields, no exclusion.
+    overlap = {}
+    for arm in arms:
+        flags = series[arm['id']][3][-window:]
+        if arm['id'] != 'base' and None not in flags:
+            overlap[arm['id']] = {'identical_sessions': sum(flags), 'distinct_sessions': len(flags) - sum(flags),
+                                  'identical_to_base': bool(flags) and all(flags)}
+    challengers = [arm for arm in arms
+                   if arm['id'] != 'base' and not overlap.get(arm['id'], {}).get('identical_to_base')]
     alpha = float(config['family_error_rate'])
     evidence.update(reward=config['reward'], reward_scope=config['reward'], market_proxy=market_proxy(config),
                     family_error_rate=alpha, min_exposure_ratio=config['min_exposure_ratio'],
@@ -626,13 +722,15 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                     cutover_warm_start=deepcopy(config['cutover_warm_start']))
     statistics = {}
     for arm in arms:
-        deltas, market, sessions = series[arm['id']]
+        deltas, market, sessions, _ = series[arm['id']]
         stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
+        candidate = arm['id'] != 'base' and not overlap.get(arm['id'], {}).get('identical_to_base')
         critical = (critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
                                    config['critical_value_simulations'])
-                    if arm['id'] != 'base' and challengers and stats['mean'] is not None else None)
+                    if candidate and stats['mean'] is not None else None)
         stats.update(critical_value=critical, last_session=sessions[-1] if sessions else None,
-                     lower_bound=(stats['mean'] - critical * stats['standard_error'] if critical is not None else None))
+                     lower_bound=(stats['mean'] - critical * stats['standard_error'] if critical is not None else None),
+                     **overlap.get(arm['id'], {}))
         statistics[arm['id']] = {**stats, 'definition_digest': arm['definition_digest'],
                                  'effective_digest': arm['effective_digest']}
     if not any_rows:

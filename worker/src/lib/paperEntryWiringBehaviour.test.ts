@@ -263,6 +263,28 @@ test('intraday_nav_marks_missing counter: the previous-session close marks the h
   } finally { x.f.close() }
 })
 
+// KBAR-DIAG-1208: the entry decision carries bar_diagnostics only on rounds that read the symbol's minute bars.
+test('bar_diagnostics: absent off the bar minute, present with the streaming check on the bar minute', { skip }, async () => {
+  const x = await nativeEntry()
+  try {
+    const last = () => x.events().filter(e => e.event_type === 'intraday_technical_decision' && e.source === SWING_POLICY_VERSION).at(-1)
+    x.at('09:22:00')
+    await x.run()
+    assert.equal(last()?.reason, 'swing_waiting_next_bar')
+    assert.equal(JSON.parse(last()!.detail_json).bar_diagnostics, undefined)
+    x.at('09:25:00')
+    await x.run()
+    const detail = JSON.parse(last()!.detail_json)
+    assert.equal(detail.bar_source, 'streaming_start_label')
+    assert.deepEqual({ ...detail.bar_diagnostics, subscribed_at: undefined }, { used: 'streaming', stream_fetch: 'ok', unusable: null,
+      research_fallback: null, stream_n: 25, stream_first: '09:00', stream_last: '09:24', subscribed_at: undefined,
+      complete_until: '09:25', missing_n: 0, missing: [], missing_last: null, research_n: null, research_last: null,
+      filled_no_trade_minutes: 0, fill_rejected_reason: null, restored_until: null, partial_minutes: [], research_whole_day_reason: null,
+      patched_minutes_research: [], patched_n: 0, unpatched_n: 0, patch_error: null })
+    assert.ok(new TextEncoder().encode(JSON.stringify(detail.bar_diagnostics)).length < 1100)
+  } finally { x.f.close() }
+})
+
 // R14 runs on a second-breakout trade date. The first ATR signal completes on the 09:20 bar, so it
 // triggers at 09:25; PAPER-EXEC-FILL-GAP E1: its deadline is the KV L4 entry deadline (13:20), not 09:55.
 const R14 = { signalDate: '2026-10-16', tradeDate: '2026-10-19' }

@@ -103,7 +103,10 @@ export async function premarketUnpublishedRunReason(env: Bindings, date: string,
   if (head) return null
   // A closure announced after the run was written stops the day; it is not a failed publication.
   if (await recordedClosure(env.KV, date)) return null
-  const blocker = blockingStage(await readChain(env, date))
+  const chain = await readChain(env, date)
+  // board#519 A: a published no-entry day has no head by design; its empty run is the decision, not a lapse.
+  if (chain.some(r => isReadyRow(r) && JSON.parse(r.cursor_key ?? '{}').output?.entry_decision === 'no_new_entries')) return null
+  const blocker = blockingStage(chain)
   const cause = blocker ? `${blocker.stage.slice(PREFIX.length)}:${blocker.last_error ?? blocker.status}` : 'not_started'
   return 'premarket_publication_expired:' + premarketCauseText(cause)
 }

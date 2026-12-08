@@ -194,6 +194,12 @@ async def _emit_subtask_callbacks(
             seed_rows_n > 0 or recos_n > 0,
         ),
     ]
+    no_entry = metrics.get("l1_no_new_entries") if metrics.get("entry_decision") == "no_new_entries" else None
+    if isinstance(no_entry, dict):
+        # board#519 A: an empty L1 pool closes both children with nothing to predict or recommend.
+        summary = (f"run_id={run_id} entry_decision=no_new_entries "
+                   f"l1_empty_reason={no_entry.get('l1_empty_reason')} screener_run_id={no_entry.get('screener_run_id')}")
+        subtasks = [("ml-predict", True, summary, True), ("recommendation", True, summary, True)]
 
     # Error results carry no metrics, so only a recorded pre-ML phase failure
     # proves the children never ran; anything else stays a child error.

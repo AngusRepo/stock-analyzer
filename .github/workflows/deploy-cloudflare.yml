@@ -221,6 +221,40 @@ jobs:
             sleep 10
           done
           echo "pages provenance reports ${live:-nothing}, expected $GITHUB_SHA"; exit 1
+      # Board (GitHub Projects): record the units live at this commit and move cards whose merged PRs are
+      # now deployed to Live. Reads live provenance itself (Verify Pages passes without checking when main
+      # moved). Before Verify monitoring Worker, which stays last. Never fails the deploy: a board error is
+      # only a warning, and a skipped run leaves cards in Ready for the next deploy to sweep.
+      # Its own secret fetch, so a disabled or missing board token skips this step instead of failing the deploy.
+      - name: Fetch board token
+        id: board
+        if: steps.tip.outputs.current == 'true'
+        continue-on-error: true
+        uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+        with:
+          secrets: |-
+            board_pat:gen-lang-client-0602998820/stockvision-cd-board-pat
+      - name: Move board cards to Live
+        if: steps.board.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.board.outputs.board_pat }}
+          CLOUDFLARE_API_TOKEN: ${{ steps.secrets.outputs.cf_token }}
+          DECISION: ${{ steps.monitoring.outcome }}
+          DEPLOYED: ${{ steps.monitoring.outputs.deploy }}
+        run: |
+          set -e
+          units=()
+          w="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-worker.angus-solo-dev.workers.dev/api/health | jq -r '.provenance.sourceSha // ""' || true)"
+          if [ "$WORKER" = true ] && [ "$w" = "$GITHUB_SHA" ]; then units+=(--unit worker); fi
+          p="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-frontend.pages.dev/production-provenance.json | jq -r '.sourceSha // ""' || true)"
+          if [ "$PAGES" = true ] && [ "$p" = "$GITHUB_SHA" ]; then units+=(--unit pages); fi
+          # Monitoring: the decision found nothing to deploy (HEAD is equivalent), or the deployed version reports HEAD.
+          if [ "$MONITORING" = true ] && [ "$DECISION" = success ]; then
+            m=""; [ "$DEPLOYED" = true ] && m="$(node tools/deploy_monitoring_worker_with_provenance.mjs --live 2>/dev/null || true)"
+            if [ "$DEPLOYED" = false ] || [ "$m" = "$GITHUB_SHA" ]; then units+=(--unit monitoring); fi
+          fi
+          if [ ${#units[@]} -eq 0 ]; then echo "no unit confirmed live at $GITHUB_SHA"; exit 0; fi
+          python3 ci/board/mark_live.py "${units[@]}" --sha "$GITHUB_SHA" || echo "::warning::board update failed; cards stay in Ready (SessionStart digest lists them)"
       # Its success records this commit as the monitoring Worker's confirmed point for later plans
       # (deploy_units.py MONITORING_SYNC_STEP): keep the name, and never let it pass on a run that did not check.
       # Last, so a failed monitoring decision turns the run red only after the Worker and Pages are out.

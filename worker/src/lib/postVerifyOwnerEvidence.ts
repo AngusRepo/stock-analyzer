@@ -10,7 +10,6 @@ const routes:Record<string,string>={
   'model-ic-rolling':'/model_pool/compute_weekly_ic',
   'artifact-auto-promotion':'/model_pool/artifact_registry/auto_promote',
   'paper-active-postmarket':'/paper_challenger/postmarket_report',
-  'obsidian-sync':'/obsidian/daily',
 }
 const reportReadback=async(env:Bindings,date:string)=>databaseForDataDomain(env,'core').prepare(`
   SELECT date,report_type,market_summary,ml_overview,buy_details,sell_alerts,recommendations,performance,theme_flow

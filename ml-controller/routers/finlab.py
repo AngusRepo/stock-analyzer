@@ -58,6 +58,10 @@ class FinLabBackfillRunRequest(BaseModel):
     skip_diff_counts: bool = False
     # M6: false skips the daily macro-context and external-evidence writebacks (taxonomy-only refresh).
     post_writebacks: bool = True
+    # HL1-1#B2: true runs tools/finlab_revenue_monthly_release.py (as-of index date) instead of the shared
+    # tool. None keeps every other payload unchanged; so does a None deadline (Modal's own default applies).
+    monthly_release_asof: bool | None = None
+    capture_deadline_seconds: float | None = Field(None, ge=60, le=6600)
     dispatch_attempt: int = Field(1, ge=1, le=5)
     supersede_function_call_id: str | None = None
     dry_run: bool = False

@@ -49,6 +49,9 @@ function MarketTickers({ market, nowMs }: { market: DisplayMarket | null | undef
   })}</>
 }
 
+/** ORH 待定截止（台北時間分鐘）：Worker 09:20 那一輪寫入，留一分鐘給輪詢。 */
+const ORH_LATCH_DEADLINE_MINUTES = 9 * 60 + 21
+
 /** 價格梯：▏參考價 ┃觸發價（ORH） ░到追價上限 │VWAP ● 現價。 */
 export function PriceLadder({ row, width = 190, height = 26, showDistance = true, orhPending = false }: { row: SimRow; width?: number; height?: number; showDistance?: boolean; orhPending?: boolean }) {
   if (row.lock) return <span className="chip lock" title="開盤區間高點已達漲停">鎖漲停 · 買不到</span>
@@ -58,8 +61,8 @@ export function PriceLadder({ row, width = 190, height = 26, showDistance = true
   if (row.completed) return <span className="text-muted-foreground">—</span>
   if (trigger == null || values.length < 2) {
     if (trigger == null) return orhPending
-      ? <span className="text-muted-foreground" title="觸發價（開盤 15 分鐘高點）09:15 後才確定">觸發價 09:15 定</span>
-      : <span className="text-warn" title="09:15 後仍沒有開盤 15 分鐘高點紀錄">缺觸發價資料</span>
+      ? <span className="text-muted-foreground" title="觸發價（09:00–09:14 開盤區間高點）在 09:20 進場窗打開的第一輪寫入">觸發價 09:20 定</span>
+      : <span className="text-warn" title="09:20 進場窗已開，仍沒有開盤區間高點紀錄">缺觸發價資料</span>
     return <span className="text-muted-foreground">等待報價</span>
   }
   const lo = Math.min(...values) * 0.995
@@ -306,7 +309,7 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef, health, healthState
   }, [])
   const dup = detailDuplicates(row)
   const all: Array<{ k: string; v: ReactNode; tone?: CondTone | ''; dup?: boolean }> = [
-    { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:15 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '',
+    { k: '觸發價 ORH', v: row.orh != null ? formatPrice(row.orh) : row.completed ? '—' : orhPending ? '09:20 定' : '缺資料', tone: row.orh == null && !orhPending && !row.completed ? 'warn' : '',
           dup: dup.has('orh') },
     { k: '追價上限', v: formatPrice(row.chase), dup: dup.has('chase') },
     { k: 'VWAP', v: formatPrice(row.vwap), dup: dup.has('vwap') },
@@ -415,8 +418,9 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
   const weightSum = rows.reduce((acc, r) => acc + (r.weight ?? 0), 0)
   const flagged = rows.filter((r) => r.refFlag).length
   const finalizedAt = rows.find((r) => r.finalizedAt)?.finalizedAt ?? null
-  // 09:15 前（且不是看盤後）缺 ORH 是正常的「待定」；之後缺就是缺資料。
-  const orhPending = view !== 'postmarket' && clock.minutes < 9 * 60 + 15
+  // ORH 由 Worker 在 09:20 進場窗打開的第一輪寫入（paperSwingAssessment：開盤未滿 20 分鐘不評估），
+  // 09:21 前（且不是看盤後）缺 ORH 是正常的「待定」；之後缺才是缺資料。
+  const orhPending = view !== 'postmarket' && clock.minutes < ORH_LATCH_DEADLINE_MINUTES
   const partialCount = rows.filter((r) => r.partial && r.fill).length
   const outcomes = rows.reduce<Record<PostOutcome, number>>((acc, r) => { acc[postOutcome(r)] += 1; return acc }, { filled: 0, trig: 0, untriggered: 0, blocked: 0 })
 

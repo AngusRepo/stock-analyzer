@@ -28,24 +28,35 @@ interface CleanStockTechnicalDailyBar {
   volume: number
 }
 
-export interface StockTechnicalMarketRegime {
+// Equal-weight market return benchmark for the relative-strength features only. It is not a regime:
+// the S1-S11 market filters (spec mkt1 / mkt2) read the ml-service HMM family (stockTechnicalRegimeGate).
+export interface StockTechnicalMarketBenchmark {
   source: 'equal_weight_close_return_proxy'
   latestDate: string | null
-  mkt1: boolean
-  mkt2: boolean
   marketRet63: number | null
   marketRet126: number | null
   marketRet252: number | null
 }
 
+export type StockTechnicalHmmFamily = 'bull' | 'bear' | 'volatile' | 'sideways'
+
+export interface StockTechnicalRegimeGate {
+  source: 'ml_service_hmm'
+  family: StockTechnicalHmmFamily | null
+  mkt1: boolean
+  mkt2: boolean
+  status: 'open' | 'blocked_by_hmm_family' | 'hmm_regime_missing'
+}
+
 export interface StockTechnicalStrategyMaterializationTelemetry {
-  method: 'stock_technical_strategy12_daily_materialization_v3'
+  method: 'stock_technical_strategy12_daily_materialization_v4'
   universeCount: number
   materializedCount: number
   scoreCoverage: Record<string, number>
   signalCoverage: Record<string, number>
   admissionCoverage: Record<string, number>
-  marketRegime: StockTechnicalMarketRegime | null
+  marketBenchmark: StockTechnicalMarketBenchmark | null
+  regimeGate: StockTechnicalRegimeGate
   unsupported: {
     stockTechS12Score: 'requires_intraday_15m_1h_4h'
   }
@@ -545,9 +556,21 @@ export function deriveStockTechnicalDailyFeatures(
   }
 }
 
-export function deriveStockTechnicalMarketRegime(
+// The spec's mkt1 (index > MA200) and mkt2 (index > MA200 and MA50 > MA200) both keep entries out of a broken
+// long-term market trend. The system's one regime truth is the ml-service HMM, whose family for that state is bear,
+// so both filters open on bull / sideways / volatile. Which of those each strategy trades is its L1 regime scope
+// (strategy_spec_registry.supported_regimes_json / trading:config.regimePolicy), not a second rule here. A missing or
+// unknown family closes both filters (no entry), as the screener refuses a run without a verified HMM state.
+export function stockTechnicalRegimeGate(family: unknown): StockTechnicalRegimeGate {
+  const known = family === 'bull' || family === 'bear' || family === 'volatile' || family === 'sideways'
+  if (!known) return { source: 'ml_service_hmm', family: null, mkt1: false, mkt2: false, status: 'hmm_regime_missing' }
+  const open = family !== 'bear'
+  return { source: 'ml_service_hmm', family, mkt1: open, mkt2: open, status: open ? 'open' : 'blocked_by_hmm_family' }
+}
+
+export function deriveStockTechnicalMarketBenchmark(
   seriesInput: StockTechnicalDailyBar[][],
-): StockTechnicalMarketRegime {
+): StockTechnicalMarketBenchmark {
   const returnsByDate = new Map<string, number[]>()
   for (const input of seriesInput) {
     const bars = cleanBars(input)
@@ -571,8 +594,6 @@ export function deriveStockTechnicalMarketRegime(
 
   const values = indexRows.map((row) => row.value)
   const latest = indexRows[indexRows.length - 1]
-  const ma50 = windowAvg(values, 50)
-  const ma200 = windowAvg(values, 200)
   const ret = (days: number) => values.length > days
     ? pctChange(values[values.length - 1], values[values.length - 1 - days])
     : null
@@ -580,8 +601,6 @@ export function deriveStockTechnicalMarketRegime(
   return {
     source: 'equal_weight_close_return_proxy',
     latestDate: latest?.date ?? null,
-    mkt1: latest != null && ma200 != null ? latest.value > ma200 : true,
-    mkt2: latest != null && ma50 != null && ma200 != null ? latest.value > ma200 && ma50 > ma200 : true,
     marketRet63: ret(63),
     marketRet126: ret(126),
     marketRet252: ret(252),
@@ -642,21 +661,23 @@ function assignSignalAdmissions<T extends StockTechnicalMaterializationCandidate
 }
 export function materializeStockTechnicalStrategyScores<T extends StockTechnicalMaterializationCandidate>(
   candidates: T[],
-  options: { marketRegime?: StockTechnicalMarketRegime | null } = {},
+  options: { marketBenchmark?: StockTechnicalMarketBenchmark | null; hmmRegimeFamily?: string | null } = {},
 ): StockTechnicalStrategyMaterializationTelemetry {
+  const regimeGate = stockTechnicalRegimeGate(options.hmmRegimeFamily)
   const telemetry: StockTechnicalStrategyMaterializationTelemetry = {
-    method: 'stock_technical_strategy12_daily_materialization_v3',
+    method: 'stock_technical_strategy12_daily_materialization_v4',
     universeCount: candidates.length,
     materializedCount: 0,
     scoreCoverage: {},
     signalCoverage: {},
     admissionCoverage: {},
-    marketRegime: options.marketRegime ?? null,
+    marketBenchmark: options.marketBenchmark ?? null,
+    regimeGate,
     unsupported: {
       stockTechS12Score: 'requires_intraday_15m_1h_4h',
     },
   }
-  const market = options.marketRegime ?? null
+  const market = options.marketBenchmark ?? null
 
   const turnoverValues = candidates
     .map((candidate) => indicator(candidate, 'stockTechTurnover20'))
@@ -684,8 +705,8 @@ export function materializeStockTechnicalStrategyScores<T extends StockTechnical
       (indicator(candidate, 'stockTechTurnover20') ?? 0) > 0 &&
       (indicators.stockTechLiquidityRank ?? 0) >= 0.30
     ) ? 1 : 0
-    indicators.stockTechMarketMkt1 = market?.mkt1 === false ? 0 : 1
-    indicators.stockTechMarketMkt2 = market?.mkt2 === false ? 0 : 1
+    indicators.stockTechMarketMkt1 = regimeGate.mkt1 ? 1 : 0
+    indicators.stockTechMarketMkt2 = regimeGate.mkt2 ? 1 : 0
   }
 
   const sorted = (key: string) => candidates

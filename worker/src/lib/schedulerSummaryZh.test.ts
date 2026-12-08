@@ -86,6 +86,15 @@ test('認不得的 job 或原文回 undefined，前端退回 humanJobSummary', (
   assert.equal(schedulerLastErrorZh('screener', 'TypeError: x is undefined'), undefined)
 })
 
+test('選股最終 0 檔時，中文句明講 L1 空池＝當日不新買（board#519 A）', () => {
+  const empty = 'run_id=r screener_funnel_run_id=f universe=810 candidates=810 final=0 emerging=0 hot_sectors=3 duration_ms=420000'
+  const sentence = schedulerSummaryZh('screener', empty)
+  assertHuman('screener', sentence)
+  assert.match(sentence!, /最終 0 檔/)
+  assert.match(sentence!, /L1 空池：當日不新買/)
+  assert.doesNotMatch(schedulerSummaryZh('screener', empty.replace('final=0', 'final=285'))!, /L1 空池/)
+})
+
 test('只在讀取時解析字串：模組不 import 任何東西、不碰 D1／KV', () => {
   const source = readFileSync(new URL('./schedulerSummaryZh.ts', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /^import /m)

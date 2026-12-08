@@ -35,7 +35,9 @@ assert(
 assert(
   postMarketChain.indexOf("'allocator-ev-feature-snapshot-backfill'") < postMarketChain.indexOf("'verify-v2'") &&
     postMarketChain.includes("if (snapshotTask.status === 'error' || (!snapshotUnavailableInEvidenceOnlyMode && !snapshotClosure.ready))") &&
-    postMarketChain.includes('if (newDistribution && !snapshotClosure.ready) throw') &&
+    // board#519 A: only an explicit no-entry day (no rows, funnel record) passes without a closed plan.
+    postMarketChain.includes('if (newDistribution && !snapshotClosure.ready && !noEntryDay) throw') &&
+    postMarketChain.includes('snapshotClosure.recommendationRows === 0') &&
     postMarketChain.includes('active8_evidence_only_action_leak'),
   'same-date feature snapshots must be materialized after pipeline and fail closed before verify',
 )

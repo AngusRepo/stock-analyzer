@@ -589,11 +589,13 @@ adminOptunaRoutes.post('/api/admin/optuna-push', async (c) => {
       break
     }
     case 'regime': {
-      const label = String(params.label ?? 'sideways')
+      // The HMM producer always sends its label; a push without one is not an HMM publication and writes nothing
+      // (it used to default to sideways and still be stored as source=hmm).
       const validLabels = new Set(['bull_market', 'volatile', 'sideways', 'bear_market'])
+      const label = typeof params?.label === 'string' ? params.label : ''
       if (!validLabels.has(label)) {
         return c.json({
-          error: `Invalid regime label: ${label}`,
+          error: `Invalid regime label: ${label || 'missing'}`,
           allowed: Array.from(validLabels),
         }, 400)
       }

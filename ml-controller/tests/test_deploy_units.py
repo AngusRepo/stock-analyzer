@@ -274,8 +274,14 @@ def test_workflow_soft_fails_only_the_monitoring_decision():
     _, jobs, steps = cloudflare_workflow()
     assert all('continue-on-error' not in body for body in jobs.values())
     soft = [(job, name) for job, named in steps.items() for name, step in named.items() if 'continue-on-error' in step]
-    assert soft == [(du.MONITORING_SYNC_JOB, 'Decide monitoring Worker')]
+    # The board token fetch also soft-fails: a missing board token must skip the card move, not the deploy.
+    assert soft == [(du.MONITORING_SYNC_JOB, 'Decide monitoring Worker'), (du.MONITORING_SYNC_JOB, 'Fetch board token')]
     assert steps[du.MONITORING_SYNC_JOB]['Decide monitoring Worker']['continue-on-error'] is True
+    cf = steps[du.MONITORING_SYNC_JOB]
+    by_id = {step.get('id'): step for step in jobs[du.MONITORING_SYNC_JOB]['steps']}
+    assert 'board_pat' not in by_id['secrets']['with']['secrets'] and 'board_pat' in by_id['board']['with']['secrets']
+    assert cf['Move board cards to Live']['if'] == "steps.board.outcome == 'success'"
+    assert cf['Move board cards to Live']['env']['GH_TOKEN'] == '${{ steps.board.outputs.board_pat }}'
 
 
 @pytest.mark.parametrize('decision, deployed, code, says', [

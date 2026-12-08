@@ -319,6 +319,8 @@ async def _run() -> int:
                 f"snapshot={snapshot_status} "
                 f"errors={error_count}"
             )
+            if result.get("entry_decision") == "no_new_entries":
+                summary += f" entry_decision=no_new_entries l1_empty_reason={result.get('l1_empty_reason')}"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -363,6 +365,10 @@ async def _run() -> int:
     if isinstance(result,dict) and result.get('serving_publication_checksum'):
         # The Worker verifies this receipt and waits for the after-close dispatch.
         overall_payload['serving_publication_checksum']=result['serving_publication_checksum']
+    if status == "success" and isinstance(result, dict) and result.get("entry_decision") == "no_new_entries":
+        # board#519 A: the Worker re-reads the funnel before treating the session as no-entry.
+        overall_payload["entry_decision"] = "no_new_entries"
+        overall_payload["l1_empty_reason"] = result.get("l1_empty_reason")
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

@@ -571,7 +571,8 @@ def test_opb_change_replaces_only_the_opb_block_and_recomputes_the_identity():
 
 def _required_v3_keys():
     from services.l4_opb_selection import V3_CONFIG_KEYS
-    return sorted(V3_CONFIG_KEYS - {'approved_policy_identity', 'migration'})
+    from services.l4_policy_activation import OPB_V3_OPTIONAL_KEYS
+    return sorted(V3_CONFIG_KEYS - {'approved_policy_identity', 'migration'} - OPB_V3_OPTIONAL_KEYS)
 
 
 @pytest.mark.parametrize('missing', _required_v3_keys())
@@ -665,15 +666,14 @@ def test_opb_change_refuses_a_source_whose_identity_is_not_its_own(identity):
         next_opb_policy(source, _v3_opb())
 
 
-@pytest.mark.parametrize('source', ['v3', 'v1', 'live_scope', 'no_opb'])
+@pytest.mark.parametrize('source', ['v1', 'live_scope', 'no_opb'])
 def test_opb_change_source_must_be_a_v2_paper_relative_arms_policy(source):
     from copy import deepcopy
     from services.l4_policy_activation import next_opb_policy
     from test_strategy_nav_runtime_approval import V1_POLICY
     _, merged, _ = _v2_world()
     policy = deepcopy(merged['l4Distribution'])
-    if source == 'v3': policy = next_opb_policy(policy, _v3_opb())
-    elif source == 'v1': policy = deepcopy(V1_POLICY)
+    if source == 'v1': policy = deepcopy(V1_POLICY)
     elif source == 'live_scope': policy['scope'] = 'live'
     elif source == 'no_opb': del policy['opb']
     with pytest.raises(ValueError, match='opb_change_source_not_v2'):
@@ -695,6 +695,39 @@ def test_opb_change_revalidates_the_source_constraints(field, value, reason):
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
     with pytest.raises(ValueError, match=reason):
         next_opb_policy(policy, _v3_opb())
+
+
+def test_a_v3_source_link_may_only_set_the_d1b_reference_exposure():
+    """D1b (12/08): a v3 -> v3 OPB link adds arm_reference_exposure_cap; nothing else moves."""
+    from copy import deepcopy
+    from services.l4_distribution_runtime import distribution_policy_identity
+    from services.l4_policy_activation import next_opb_policy
+    from services.l4_release_packet import prepare_policy_opb_packet
+    raw, merged, risk = _v2_world()
+    first = prepare_policy_opb_packet(raw_config=raw, merged_config=merged, risk_config=risk, opb=_v3_opb(),
+                                      engineering_receipt={'r': 1}, source_reference='test')
+    source = first['next_merged_config']['l4Distribution']
+    d1b = prepare_policy_opb_packet(raw_config=first['next_config'], merged_config=first['next_merged_config'],
+        risk_config=risk, opb=_v3_opb(arm_reference_exposure_cap=.45), engineering_receipt={'r': 2},
+        source_reference='test')
+    after = d1b['next_merged_config']['l4Distribution']
+    assert {k: v for k, v in after.items() if k != 'opb'} == {k: v for k, v in source.items() if k != 'opb'}
+    assert {k: v for k, v in after['opb'].items() if k not in ('arm_reference_exposure_cap', 'approved_policy_identity')} \
+        == {k: v for k, v in source['opb'].items() if k != 'approved_policy_identity'}       # migration kept whole
+    assert after['opb']['arm_reference_exposure_cap'] == .45
+    assert after['opb']['approved_policy_identity'] == distribution_policy_identity(after, after['artifact']['l3_identity'])
+    assert after['opb']['approved_policy_identity'] != source['opb']['approved_policy_identity']
+    assert len(chain_states([first, d1b])) == 3 and d1b['write_order'] == ['trading:config']
+    for opb in (_v3_opb(arm_reference_exposure_cap=.45, family_error_rate=.05),   # another knob
+                _v3_opb()):                                                        # no change
+        with pytest.raises(ValueError, match='opb_change_v3_source_changes_only_optional_fields'):
+            next_opb_policy(source, opb)
+    stale = deepcopy(source)
+    stale['opb']['approved_policy_identity'] = 'b' * 64
+    with pytest.raises(ValueError, match='opb_change_source_identity'):
+        next_opb_policy(stale, _v3_opb(arm_reference_exposure_cap=.45))
+    with pytest.raises(ValueError, match='arm_reference_exposure_cap_invalid'):
+        next_opb_policy(source, _v3_opb(arm_reference_exposure_cap=0))
 
 
 def test_opb_packet_writes_only_trading_config_and_links_into_the_chain():
@@ -720,7 +753,7 @@ def test_opb_packet_writes_only_trading_config_and_links_into_the_chain():
     assert len(chain_states([packet, nxt])) == 3
     assert nxt['next_merged_config']['l4Distribution']['opb']['schema_version'] == 'l4-opb-selection-arms-v3'
     assert nxt['write_order'] == nxt['rollback_order'] == ['trading:config']
-    with pytest.raises(ValueError, match='opb_change_source_not_v2'):
+    with pytest.raises(ValueError, match='opb_change_v3_source_changes_only_optional_fields'):
         prepare_policy_opb_packet(raw_config=packet['next_config'], merged_config=packet['next_merged_config'],
             risk_config=risk, opb=_v3_opb(), engineering_receipt={'r': 3}, source_reference='test')
     with pytest.raises(ValueError, match='l4_policy_opb_raw_policy_not_merged_policy'):

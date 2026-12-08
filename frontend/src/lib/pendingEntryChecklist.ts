@@ -36,7 +36,9 @@ export function checklistNumbers(key:string,s:PendingBuyExecutionPreview['or15']
     if(!a) return '等待首次原進場訊號；當日資格確認後保留'
     if(a.policy==='atr5-sma-second-breakout-s-v2') {
       const initial=`首次動能不足（delta ${num(a.firstDelta)?a.firstDelta!.toFixed(2):'待補'} ≤ 門檻 ${num(a.firstThreshold)?a.firstThreshold!.toFixed(2):'待補'}）`
-      if(a.status==='weak_waiting') return `${initial}，等待二次突破：需收盤 > ${num(a.priorHigh)?a.priorHigh!.toFixed(2):'待補'} 且動能過關`
+      // 等待二次突破時 delta／threshold 是最新評估根的值（每 5 分鐘更新），firstDelta 只是 09:xx 首次訊號。
+      const latest=num(a.delta)&&num(a.threshold)?`；最新${num(a.evaluatedMs)?` ${evidenceTime(a.evaluatedMs!-300000)}`:''} 根 delta ${a.delta!.toFixed(2)} ／ 門檻 ${a.threshold!.toFixed(2)}`:''
+      if(a.status==='weak_waiting') return `${initial}${latest}，等待二次突破：需收盤 > ${num(a.priorHigh)?a.priorHigh!.toFixed(2):'待補'} 且動能過關`
       if(a.status==='passed') return `${a.triggerKind==='second'?'二次突破':'首次動能'}通過 · 觸發根 ${evidenceTime((a.triggerMs??0)-300000)} · delta ${a.delta?.toFixed(2)} ／ 門檻 ${a.threshold?.toFixed(2)}${a.priorHigh!=null?` · 前高 ${a.priorHigh.toFixed(2)}`:''}`
     }
     return `首次訊號 ${evidenceTime(a.firstSignalMs)} · 差額 ${num(a.delta)?a.delta!.toFixed(4):'待補'} ／ 1.5 × ATR5 ${num(a.threshold)?a.threshold!.toFixed(4):'待補'} · ${a.status==='veto'?'當日不再進場':a.status==='passed'?'當日動能資格已通過':'首次訊號資料待補，不改用後續訊號'}`
@@ -83,8 +85,9 @@ export function checklistBullet(key:string,s:PendingBuyExecutionPreview['or15'])
   }
   if(key==='atr_once' && s.atr_once) {
     const x=s.atr_once
-    const passed=x.status==='passed'
-    const a=passed ? x.delta : x.firstDelta ?? x.delta, t=passed ? x.threshold : x.firstThreshold ?? x.threshold
+    // 等待二次突破要看最新根的動能；只有其他狀態（首次訊號判定）才用 firstDelta。
+    const passed=x.status==='passed', latest=passed || x.status==='weak_waiting'
+    const a=latest ? x.delta ?? x.firstDelta : x.firstDelta ?? x.delta, t=latest ? x.threshold ?? x.firstThreshold : x.firstThreshold ?? x.threshold
     if(!num(a) || !num(t) || t!<=0) return null
     return make(a!,t!,a!/t!-1,.1,a!.toFixed(2),t!.toFixed(2),`${Math.round(a!/t!*100)}%`,passed)
   }

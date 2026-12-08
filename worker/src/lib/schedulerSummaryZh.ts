@@ -486,6 +486,8 @@ const FORMATTERS: Record<string, Formatter> = {
       '選股完成',
       `選股母體 ${n(p.map.get('universe'))} 檔 → 候選 ${n(p.map.get('candidates')) ?? '?'} 檔 → 最終 ${n(p.map.get('final')) ?? '?'} 檔`,
       clause(`興櫃 ${n(p.map.get('emerging')) ?? 0} 檔`, `熱門產業 ${n(p.map.get('hot_sectors')) ?? 0} 個`),
+      // board#519 A: an empty L1 pool is an explicit no-new-entry session; its reason is the funnel's l1_empty_reason.
+      p.map.get('final') === '0' && 'L1 空池：當日不新買（原因寫在選股漏斗）',
       p.map.has('duration_ms') && `耗時 ${durationMs(p.map.get('duration_ms'))}`,
     )
   },
@@ -1539,6 +1541,11 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     const m = /^linucb reward ledger (\w+): source_rows=(\d+) ledger_rows=(\d+) total_samples=(\d+)$/.exec(p.raw)
     if (!m) return undefined
     return `LinUCB 回饋帳本${m[1] === 'updated' ? '已更新' : statusZh(m[1])}：來源 ${n(m[2])} 筆 → 帳本 ${n(m[3])} 列，累計樣本 ${n(m[4])} 筆`
+  },
+
+  'obsidian-sync': (p) => {
+    if (/^disabled_by_design:obsidian_retired;/.test(p.raw)) return 'Obsidian 同步已退役（12/2 拍板），盤後鏈不再推送每日筆記'
+    return undefined
   },
 
   'daily-report': (p) => {

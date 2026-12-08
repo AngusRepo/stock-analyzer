@@ -124,6 +124,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'adaptive-meta-policy-replay': { kind: 'research', holidayGated: false, description: 'weekly guarded dynamic active-8 Meta policy replay with bounded canary and rollback' },
   'linucb-multiplier-replay': { kind: 'research', holidayGated: false, description: 'weekly evidence-only LinUCB bandit multiplier replay' },
   'sector-leaders': { kind: 'research', holidayGated: false, description: 'weekly sector leader refresh' },
+  'finlab-revenue-monthly': { kind: 'trading_day', holidayGated: true, description: 'HL1-1#B2 monthly FinLab revenue release: as-of index date resolved by the tool, canonical_revenue_monthly only' },
   'finlab-taxonomy-refresh': { kind: 'maintenance', holidayGated: false, description: 'weekly FinLab industry taxonomy owner refresh, projected onto stocks.sector by its callback' },
   'monthly-optuna': { kind: 'research', holidayGated: false, description: 'monthly Optuna research sweep' },
   'monthly-l4-alpha-ev-refresh': { kind: 'research', holidayGated: false, description: 'monthly production-gated L4 alpha EV artifact refresh' },

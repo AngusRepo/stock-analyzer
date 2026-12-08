@@ -195,8 +195,7 @@ assert(active8Monthly?.task === 'active8-oof-monthly' && active8Monthly?.query =
 assert(active8Monthly?.legacyIds?.includes('monthly-retrain'), 'Active-8 monthly release must explicitly replace the retired universal retrain scheduler')
 const monthlyOptuna = manifest.jobs.find((j: any) => j.id === 'monthly-optuna')
 assert(monthlyOptuna?.timeZone === 'Asia/Taipei', 'monthly optuna should use TW wall-clock time to match the monthly strategy/retrain sequence')
-assert(cronGcpDomainTasks.includes("runWithLog('obsidian-sync'"), 'obsidian scheduler log key must match manifest id obsidian-sync')
-assert(!cronGcpDomainTasks.includes("runWithLog('obsidian-daily'"), 'obsidian-daily is a compat trigger alias, not the scheduler log owner')
+assert(!/obsidian/i.test(cronGcpDomainTasks), 'Obsidian sync is retired (12/2, FG-11g): no cron branch may schedule obsidian-sync or obsidian-daily')
 
 const syncScript = fs.readFileSync('../scripts/sync_gcp_scheduler.ps1', 'utf8')
 assert(syncScript.includes('SCHEDULER_AUTH_TOKEN'), 'scheduler sync must load auth token from env, not source')

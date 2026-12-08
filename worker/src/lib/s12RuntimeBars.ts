@@ -771,6 +771,91 @@ function kbarGranularity(bars: IntradayRollingBar[]): {
   return { minIntervalMs, granularity: 'intraday', unusableReason: null }
 }
 
+/** KBAR-NOTRADE-1208: the proxy's Tick-stream continuity evidence for one kbars response. */
+export interface S12StreamContinuity {
+  subscribedAt: string | null
+  subscriptionEpoch: number | null
+  subscriptionGeneration: string | null
+  sessionEpoch: number | null
+  processInstance: string | null
+  streamLive: boolean
+  lastTickTotalVolume: number | null
+  lastTickTs: string | null
+  lastTickEpoch: number | null
+  /** Latest Tick or board-lot BidAsk receive time for the symbol and its epoch (stream still delivering). */
+  lastCallbackAt: string | null
+  lastCallbackEpoch: number | null
+  /** Live (non-restored) minutes on either side of a session-epoch change: their bars miss the gap's ticks. */
+  epochBoundaryMinutes: number[]
+  pendingVolume: number | null
+  truncatedBars: number | null
+  snapshotAt: string | null
+  completedBefore: string | null
+  /** Distinct session_epoch values on the returned trade-date rows of this process (restored rows excluded). */
+  barEpochs: Array<number | null>
+  /** Bars restored from the proxy bar store after a restart; null when none. */
+  restored: {
+    restoredUntil: string | null
+    totalVolumeThrough: number | null
+    originSubscribedAt: string | null
+    /** Volume of the returned restored trade-date session rows (computed here). */
+    rowsVolume: number
+    rowsN: number
+    /** Latest restored row start (ms), for the rows-before-restoredUntil check. */
+    rowsLastMs: number | null
+  } | null
+}
+
+function parseS12StreamContinuity(value: unknown, rows: S12KbarRow[], tradeDate: string): S12StreamContinuity | null {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  const int = (x: unknown) => typeof x === 'number' && Number.isInteger(x) ? x : null
+  const text = (x: unknown) => typeof x === 'string' && x ? x : null
+  const barEpochs = new Set<number | null>()
+  let rowsVolume = 0, rowsN = 0, rowsLastMs: number | null = null
+  const live: Array<{ startMs: number; epoch: number | null }> = []
+  for (const row of rows) {
+    const bar = s12KbarRowToBar(row)
+    if (!bar || twDateText(bar.startMs) !== tradeDate) continue
+    if ((row as Record<string, unknown>).restored === true) {
+      if (!isTwSessionTime(bar.startMs)) continue
+      rowsVolume += bar.volume; rowsN += 1; rowsLastMs = Math.max(rowsLastMs ?? bar.startMs, bar.startMs)
+    } else {
+      const epoch = int((row as Record<string, unknown>).session_epoch)
+      barEpochs.add(epoch)
+      live.push({ startMs: bar.startMs, epoch })
+    }
+  }
+  live.sort((a, b) => a.startMs - b.startMs)
+  const boundary = new Set<number>()
+  for (let i = 1; i < live.length; i += 1)
+    if (live[i].epoch !== live[i - 1].epoch) { boundary.add(live[i - 1].startMs); boundary.add(live[i].startMs) }
+  const epochBoundaryMinutes = [...boundary].sort((a, b) => a - b)
+  const r = v.restored != null && typeof v.restored === 'object' && !Array.isArray(v.restored)
+    ? v.restored as Record<string, unknown> : null
+  return {
+    subscribedAt: text(v.subscribed_at),
+    subscriptionEpoch: int(v.subscription_epoch),
+    subscriptionGeneration: text(v.subscription_generation),
+    sessionEpoch: int(v.session_epoch),
+    processInstance: text(v.process_instance),
+    streamLive: v.stream_live === true,
+    lastTickTotalVolume: int(v.last_tick_total_volume),
+    lastTickTs: text(v.last_tick_ts),
+    lastTickEpoch: int(v.last_tick_epoch),
+    lastCallbackAt: text(v.last_callback_at),
+    lastCallbackEpoch: int(v.last_callback_epoch),
+    epochBoundaryMinutes,
+    pendingVolume: int(v.pending_volume),
+    truncatedBars: int(v.truncated_bars),
+    snapshotAt: text(v.snapshot_at),
+    completedBefore: text(v.completed_before),
+    barEpochs: [...barEpochs],
+    restored: r ? { restoredUntil: text(r.restored_until), totalVolumeThrough: int(r.total_volume_through),
+      originSubscribedAt: text(r.origin_subscribed_at), rowsVolume, rowsN, rowsLastMs } : null,
+  }
+}
+
 async function fetchS12ShioajiKbars(
   env: Bindings,
   symbol: string,
@@ -792,6 +877,8 @@ async function fetchS12ShioajiKbars(
   >
   /** Proxy time its board-lot Tick subscription started (streaming bars only cover ticks after it). */
   subscribedAt?: string | null
+  /** KBAR-NOTRADE-1208: proxy Tick-stream continuity evidence; null when absent (older proxy) or not loaded. */
+  streamContinuity?: S12StreamContinuity | null
 }> {
   if (!enabledFlag((env as any).S12_INTRADAY_KBARS_ENABLED, true)) {
     return {
@@ -862,6 +949,7 @@ async function fetchS12ShioajiKbars(
   let researchFallbackReason: string | null = null
   let loadCurrentSessionProxy = !useResearchSource
   let subscribedAt: string | null = null
+  let streamContinuity: S12StreamContinuity | null = null
   if (useResearchSource) {
     try {
       const research: S12ResearchBarsOverride = options.researchBarsOverride ?? await fetchS12ResearchKbars(
@@ -888,9 +976,10 @@ async function fetchS12ShioajiKbars(
       signal: AbortSignal.timeout(5000),
     })
     if (!res.ok) throw new Error(`s12_kbars_http_${res.status}`)
-    const json = await res.json() as { data?: S12KbarRow[]; subscribed_at?: unknown }
+    const json = await res.json() as { data?: S12KbarRow[]; subscribed_at?: unknown; tick_continuity?: unknown }
     const rows = Array.isArray(json.data) ? json.data : []
     subscribedAt = typeof json.subscribed_at === 'string' ? json.subscribed_at : null
+    streamContinuity = parseS12StreamContinuity(json.tick_continuity, rows, tradeDate)
     rawRowCount = rows.length
     rawBars = rows
       .map(s12KbarRowToBar)
@@ -908,6 +997,7 @@ async function fetchS12ShioajiKbars(
     bars,
     previousSessionBars: previousSession.bars,
     subscribedAt,
+    streamContinuity,
     diagnostics: {
       raw_kbars_count: rawRowCount,
       parsed_kbars_count: rawBars.length,
@@ -1289,19 +1379,255 @@ export async function loadAtrTickWarmupBars(env: Bindings, symbol: string, trade
   return bars as IntradayRollingBar[]
 }
 
-/** Current-session completed OHLCV only; the Paper A entry never loads S12 history. */
-export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDate: string) {
-  const remote = await fetchS12ShioajiKbars(env,symbol,tradeDate).catch(()=>null)
+/**
+ * KBAR-DIAG-1208: why a swing bar load used streaming or research bars, stored in the entry decision's detail_json.
+ * Times are TW HH:MM bar starts. Free-text fields are capped so the JSON stays under SWING_BAR_DIAGNOSTICS_MAX_BYTES.
+ */
+export interface SwingBarDiagnostics {
+  used: 'streaming' | 'research'
+  /** 'ok', or the streaming fetch error class. */
+  stream_fetch: string
+  unusable: string | null
+  research_fallback: string | null
+  stream_n: number
+  stream_first: string | null
+  stream_last: string | null
+  subscribed_at: string | null
+  /** Exclusive end of the minutes that must all be present (last complete 5-minute boundary). */
+  complete_until: string
+  missing_n: number
+  /** At most the first SWING_BAR_DIAGNOSTICS_MISSING_LIST minutes from 09:00 that the check found absent. */
+  missing: string[]
+  missing_last: string | null
+  /** Set once research bars load; null while loading or if the research read throws. */
+  research_n: number | null
+  research_last: string | null
+  /** KBAR-NOTRADE-1208: missing minutes filled as zero-volume bars (streaming kept); 0 when none filled. */
+  filled_no_trade_minutes: number
+  /** Why a stream with missing minutes was not filled (minutes patched from research); null when no fill was needed or it was accepted. */
+  fill_rejected_reason: string | null
+  /** Proxy bar-store restore boundary (bars before it were restored after a proxy restart); null when none. */
+  restored_until: string | null
+  /** Live minutes known to miss ticks (mid-minute subscription start, epoch-gap edges); replaced from research
+   *  (listed in patched_minutes_research) unless the stream is proven complete. */
+  partial_minutes: string[]
+  /** Why the whole day came from research (stream unreachable / unusable / no bars); null while streaming is used. */
+  research_whole_day_reason: string | null
+  /** Missing minutes (first SWING_BAR_DIAGNOSTICS_MISSING_LIST) taken one by one from research after fill_rejected_reason. */
+  patched_minutes_research: string[]
+  patched_n: number
+  /** Missing minutes research lacked too (or research failed); they stay missing. */
+  unpatched_n: number
+  /** Research read error while patching (the stream is still used). */
+  patch_error: string | null
+}
+export const SWING_BAR_DIAGNOSTICS_MISSING_LIST = 20
+export const SWING_BAR_DIAGNOSTICS_MAX_BYTES = 1100
+
+function twHhmm(ms: number | null | undefined): string | null {
+  if (ms == null || !Number.isFinite(ms)) return null
+  return new Date(ms + TW_OFFSET_MS).toISOString().slice(11, 16)
+}
+
+/** Bounded, URL-free text for diagnostics persisted in D1. */
+function diagnosticText(value: unknown, max: number): string | null {
+  if (value == null) return null
+  return String(value).replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '<url>').slice(0, max)
+}
+
+function streamFetchErrorClass(error: unknown): string {
+  const name = error instanceof Error ? error.name : ''
+  const message = error instanceof Error ? error.message : String(error)
+  return diagnosticText(name && name !== 'Error' ? `${name}:${message}` : message, 40) ?? 'unknown'
+}
+
+type NoTradeProof = { ok: true } | { ok: false; reason: string; flatBefore: number | null }
+
+/**
+ * KBAR-NOTRADE-1208: the proxy builds minute bars only from received ticks, so a minute without trades has no bar.
+ * Missing minutes are proven trade-free (and become zero-volume bars at the previous close) only when the stream
+ * itself shows no tick was lost: the Tick subscription (or, after a proxy restart restored from its bar store, the
+ * first subscription of that restore chain) started before 09:00 of the trade date; every live-process bar, the
+ * last tick and the subscription share the current broker session epoch (a reconnect bumps the epoch and resets
+ * subscribed_at; a process restart loses unpersisted bars and resets subscribed_at; a Tick stream is never
+ * resubscribed within one epoch); and all bars' volume (restored + completed + in-progress) equals the last
+ * tick's cumulative total_volume. Bar volume and total_volume both come from the same TickSTKv1 (board lots),
+ * with no conversion on either side (trial-match/simtrade ticks are excluded on both sides by the proxy). Only
+ * missing minutes before the last trade tick's minute can be proven; later ones go to research.
+ * When that fails but restored bars add up exactly to the exchange volume through restoredUntil, the minutes before
+ * restoredUntil are still proven trade-free (flatBefore); later minutes are patched from research.
+ */
+function assessNoTradeProof(remote: Awaited<ReturnType<typeof fetchS12ShioajiKbars>> | null,
+  missing: number[], tradeDate: string, open: number, completeUntil: number): NoTradeProof {
+  if (!remote) return { ok: false, reason: 'stream_unavailable', flatBefore: null }
+  if (remote.diagnostics.kbars_unusable_reason != null) return { ok: false, reason: 'stream_unusable', flatBefore: null }
+  if (remote.diagnostics.kbars_time_adjustment != null) return { ok: false, reason: 'stream_time_adjusted', flatBefore: null }
+  const c = remote.streamContinuity
+  if (!c) return { ok: false, reason: 'continuity_missing', flatBefore: null }
+  const restoredUntil = Date.parse(c.restored?.restoredUntil ?? '')
+  const flatBefore = c.restored && Number.isFinite(restoredUntil)
+    && Date.parse(c.restored.originSubscribedAt ?? '') < open
+    && c.restored.totalVolumeThrough != null && c.restored.rowsVolume === c.restored.totalVolumeThrough
+    && (c.restored.rowsLastMs == null || c.restored.rowsLastMs < restoredUntil) ? restoredUntil : null
+  const fail = (reason: string): NoTradeProof => ({ ok: false, reason, flatBefore })
+  const startedMs = Date.parse((c.restored ? c.restored.originSubscribedAt : c.subscribedAt) ?? '')
+  if (!Number.isFinite(startedMs)) return fail('subscribed_at_missing')
+  if (startedMs >= open) return fail('subscribed_late')
+  const epoch = c.sessionEpoch
+  if (epoch == null || c.subscriptionEpoch == null || c.lastTickEpoch == null || !c.subscriptionGeneration)
+    return fail('epoch_missing')
+  const [genInstance, genEpoch] = c.subscriptionGeneration.split(':')
+  if (c.subscriptionEpoch !== epoch || c.lastTickEpoch !== epoch || genInstance !== c.processInstance
+    || genEpoch !== String(epoch) || c.barEpochs.some((e) => e !== epoch)) return fail('epoch_changed')
+  if (!c.streamLive) return fail('stream_not_live')
+  const lastTickMs = Date.parse(c.lastTickTs ?? '')
+  if (!Number.isFinite(lastTickMs) || twDateText(lastTickMs) !== tradeDate) return fail('last_tick_not_today')
+  // In-progress bars are excluded from data but counted in pending_volume; they must all lie at/after completeUntil.
+  const completedBefore = Date.parse(c.completedBefore ?? '')
+  if (!Number.isFinite(completedBefore) || completedBefore < completeUntil) return fail('proxy_behind')
+  if (c.truncatedBars !== 0) return fail('bars_truncated')
+  const bars = remote.bars
+  if (!bars.length || missing[0] < bars[0].startMs) return fail('leading_gap')
+  const volume = bars.reduce((sum, bar) => sum + bar.volume, 0) + (c.pendingVolume ?? NaN)
+  if (c.lastTickTotalVolume == null || volume !== c.lastTickTotalVolume) return fail('volume_mismatch')
+  // Volume proves nothing was lost only up to the last trade tick. A minute after it cannot be told apart from a
+  // dead Tick stream (BidAsk callbacks may still flow; the execution proxy may not call api.snapshots), so trailing
+  // minutes always come from research, one by one.
+  const lastTickMinute = Math.floor(lastTickMs / 60_000) * 60_000
+  if (missing.some((t) => t > lastTickMinute))
+    return { ok: false, reason: 'after_last_trade_unproven', flatBefore: Math.max(flatBefore ?? -Infinity, lastTickMinute) }
+  return { ok: true }
+}
+
+/**
+ * Partial minutes (subscription start, epoch gap edges) are replaced by the research bar of that minute when research
+ * has one; otherwise the stream bar stays. Then each missing minute gets, in time order: 'flat' = zero volume at the
+ * previous close (needs a previous bar), a research bar of that exact minute, or nothing (stays missing).
+ * Other stream minutes are never replaced.
+ */
+function patchMissingMinutes(bars: IntradayRollingBar[], missing: number[], partial: number[],
+  pick: (t: number) => 'flat' | IntradayRollingBar | null, researchAt: (t: number) => IntradayRollingBar | undefined) {
+  const replaced = new Map<number, IntradayRollingBar>()
+  for (const t of partial) { const r = researchAt(t); if (r) replaced.set(t, r) }
+  const all = [...bars.filter((b) => !replaced.has(b.startMs)), ...replaced.values()].sort((a, b) => a.startMs - b.startMs)
+  const out: IntradayRollingBar[] = []
+  const flat: number[] = [], research: number[] = [...replaced.keys()], unpatched: number[] = []
+  let i = 0
+  for (const t of missing) {
+    while (i < all.length && all[i].startMs < t) out.push(all[i++])
+    let choice = pick(t)
+    if (choice === 'flat' && !out.length) choice = null
+    if (choice === 'flat') {
+      const close = out[out.length - 1].close
+      out.push({ startMs: t, open: close, high: close, low: close, close, volume: 0 }); flat.push(t)
+    } else if (choice) { out.push(choice); research.push(t) } else unpatched.push(t)
+  }
+  while (i < all.length) out.push(all[i++])
+  return { bars: out, flat, research: research.sort((a, b) => a - b), unpatched }
+}
+
+/**
+ * Current-session completed OHLCV only; the Paper A entry never loads S12 history.
+ * KBAR-NOTRADE-1208 (Wei 12/08): the proxy stream is the primary source and is never swapped out wholesale.
+ *  1. No missing minute: the stream as is.
+ *  2. Missing minutes the stream proves trade-free (assessNoTradeProof, incl. minutes before a bar-store
+ *     restore boundary whose restored bars add up): flat zero-volume bars.
+ *  3. Missing minutes otherwise: each missing minute alone is patched with the research bar of that minute;
+ *     minutes the stream has are never replaced. Minutes research lacks too stay missing (counted).
+ *  4. Research for the whole day only when the stream has no bars for the symbol/date or is unreachable.
+ * After a proxy restart the proxy's bar store restores the earlier bars, so step 3 then covers only the lost window.
+ */
+export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDate: string,
+  diagnosticsSink?: { current: SwingBarDiagnostics | null }) {
+  let fetchError: unknown = null
+  const remote = await fetchS12ShioajiKbars(env,symbol,tradeDate).catch((error)=>{ fetchError=error; return null })
   const bars = remote?.diagnostics.kbars_unusable_reason == null ? remote?.bars ?? [] : []
   const open=Date.parse(tradeDate+'T09:00:00+08:00')
   const completeUntil=Math.floor((paperExecutionNow()-open)/300_000)*300_000+open
   const byTime=new Set(bars.map(b=>b.startMs))
-  const subscribedAt=remote?.subscribedAt ?? null
-  if(completeUntil>open && Array.from({length:(completeUntil-open)/60_000},(_,i)=>open+i*60_000).every(t=>byTime.has(t)))
-    return {bars,source:'streaming_start_label',error:null,subscribedAt}
+  const liveSubscribedAt=remote?.subscribedAt ?? null
+  const missing=completeUntil>open
+    ? Array.from({length:(completeUntil-open)/60_000},(_,i)=>open+i*60_000).filter(t=>!byTime.has(t)) : []
+  const wholeDayReason = !remote ? 'stream_unreachable'
+    : remote.diagnostics.kbars_unusable_reason === 'empty_kbars' ? 'stream_no_bars'
+    : remote.diagnostics.kbars_unusable_reason != null ? `stream_unusable:${remote.diagnostics.kbars_unusable_reason}`
+    : bars.length === 0 ? 'stream_no_bars' : null
+  // The minute a Tick subscription starts mid-minute, and the live minutes around an epoch change, miss ticks.
+  const subscribedMs=Date.parse(liveSubscribedAt ?? '')
+  const partialSet=new Set<number>(remote?.streamContinuity?.epochBoundaryMinutes ?? [])
+  if(Number.isFinite(subscribedMs) && subscribedMs>open && subscribedMs%60_000!==0) partialSet.add(Math.floor(subscribedMs/60_000)*60_000)
+  const partial=[...partialSet].filter(t=>t>=open && t<completeUntil && byTime.has(t)).sort((a,b)=>a-b)
+  const proof: NoTradeProof | null = wholeDayReason == null && (missing.length>0 || partial.length>0)
+    ? assessNoTradeProof(remote, missing, tradeDate, open, completeUntil) : null
+  const proofFlatBefore = proof == null ? null : 'flatBefore' in proof ? proof.flatBefore ?? -Infinity : Infinity
+  // After a proxy restart restored from its bar store, the restore chain's first subscription stands for the
+  // opening range only when the restored part is proven (ENTRY-BARS-1203 late-subscribe guard otherwise).
+  const origin=remote?.streamContinuity?.restored?.originSubscribedAt
+  const subscribedAt=origin && proofFlatBefore != null && proofFlatBefore>=open+15*60_000 ? origin : liveSubscribedAt
+  const restoredUntilMs = Date.parse(remote?.streamContinuity?.restored?.restoredUntil ?? '')
+  const streamBars=remote?.bars ?? []
+  const diagnostics: SwingBarDiagnostics = {
+    used: wholeDayReason == null ? 'streaming' : 'research',
+    stream_fetch: remote ? 'ok' : streamFetchErrorClass(fetchError),
+    unusable: diagnosticText(remote?.diagnostics.kbars_unusable_reason, 24),
+    research_fallback: diagnosticText(remote?.diagnostics.kbars_research_fallback_reason, 40),
+    stream_n: streamBars.length,
+    stream_first: twHhmm(streamBars[0]?.startMs),
+    stream_last: twHhmm(streamBars[streamBars.length - 1]?.startMs),
+    subscribed_at: diagnosticText(subscribedAt, 32),
+    complete_until: twHhmm(completeUntil) ?? 'invalid',
+    missing_n: missing.length,
+    missing: missing.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!),
+    missing_last: twHhmm(missing[missing.length - 1]),
+    research_n: null,
+    research_last: null,
+    restored_until: twHhmm(Number.isFinite(restoredUntilMs) ? restoredUntilMs : null),
+    filled_no_trade_minutes: 0,
+    fill_rejected_reason: proof && 'reason' in proof ? proof.reason : null,
+    research_whole_day_reason: diagnosticText(wholeDayReason, 40),
+    partial_minutes: partial.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!),
+    patched_minutes_research: [],
+    patched_n: 0,
+    unpatched_n: 0,
+    patch_error: null,
+  }
+  if(diagnosticsSink) diagnosticsSink.current=diagnostics
+  if(wholeDayReason == null) {
+    if(proof == null) return {bars,source:'streaming_start_label',error:null,subscribedAt}
+    const flatBefore = proofFlatBefore!
+    const firstBarMs = Math.min(...bars.map(b=>b.startMs))
+    const flat = (t: number) => t<flatBefore && t>firstBarMs
+    // A proven stream lost nothing, so its partial-looking minutes are complete.
+    const partialToPatch = proof.ok ? [] : partial
+    // Continuity not proven for some minutes: patch only those minutes, one by one, from research.
+    const researchByTime=new Map<number, IntradayRollingBar>()
+    if(missing.some(t=>!flat(t)) || partialToPatch.length) {
+      try {
+        const research = await loadOr15ResearchSessionBars(env,symbol,tradeDate)
+        for(const b of research) researchByTime.set(b.startMs,b)
+        diagnostics.research_n=research.length
+        diagnostics.research_last=twHhmm(research[research.length - 1]?.startMs)
+      } catch (error) {
+        diagnostics.patch_error=streamFetchErrorClass(error)
+      }
+    }
+    const patched=patchMissingMinutes(bars,missing,partialToPatch,t=>flat(t) ? 'flat' : researchByTime.get(t) ?? null,
+      t=>researchByTime.get(t))
+    diagnostics.filled_no_trade_minutes=patched.flat.length
+    diagnostics.patched_n=patched.research.length
+    diagnostics.unpatched_n=patched.unpatched.length
+    diagnostics.patched_minutes_research=patched.research.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!)
+    // Fail closed as before when research is needed but unreadable or empty: a stale or holed stream (e.g. no bar
+    // since 09:24 at 10:35) must not be assessed as if complete. Research that loads but lacks a minute is used as is.
+    if((diagnostics.patch_error || diagnostics.research_n === 0) && patched.unpatched.length)
+      throw new Error(`swing_bars_patch_unavailable:${diagnostics.patch_error ?? 'research_empty'}`)
+    return {bars:patched.bars,source:'streaming_start_label',error:null,subscribedAt}
+  }
   // Research bars arrive start-labelled (converted once at the research boundary).
   // Never infer the label from whether a missing opening minute happens to exist.
   const history=await loadOr15ResearchSessionBars(env,symbol,tradeDate)
+  diagnostics.research_n=history.length
+  diagnostics.research_last=twHhmm(history[history.length - 1]?.startMs)
   return {bars:history,source:'research_start_label',error:null,subscribedAt}
 }
 

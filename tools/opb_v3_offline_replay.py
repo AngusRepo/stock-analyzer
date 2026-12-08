@@ -541,7 +541,7 @@ def evaluate(args):
     series, _, counted = _v3_series(config, arms, rows, context='offline', signal_date='9999-12-31')
     k = len(arm_ids) - 1
     for a in arm_ids:
-        d, m, sess = series[a]
+        d, m, sess, _ = series[a]
         stats = market_neutral_edge(d, m, window=10 ** 6, half_life=10 ** 9, lag=args.lag)
         distinct = [day for day in days if (day, a) in by and (day, 'base') in by
                     and by[(day, a)]['weights'] != by[(day, 'base')]['weights']]
@@ -569,7 +569,7 @@ def evaluate(args):
         best, status, detail = 'base', 'cold_start_base' if not any_rows else 'no_calibrated_edge', {}
         bounds = []
         for a in arm_ids:
-            d, m, _ = ser[a]
+            d, m, _, _ = ser[a]
             st = market_neutral_edge(d, m, window=window, half_life=half_life, lag=args.lag)
             c = critical_value(st['samples'], k, args.alpha, window, half_life, args.lag, args.simulations) \
                 if a != 'base' and st['mean'] is not None else None

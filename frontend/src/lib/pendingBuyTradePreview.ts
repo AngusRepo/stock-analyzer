@@ -4,7 +4,7 @@ export interface PendingBuyExecutionPreview {
   last_or15_assessment?: PendingBuyExecutionPreview['or15']
   entry_owner?: 'or15_vwap_v1' | 'or15-5m-orl8-20-v1' | null
   or15?: {
-    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;triggerMs?:number;triggerKind?:string;authorization?:{submitUntilMs?:number}} | null
+    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;evaluatedMs?:number;triggerMs?:number;triggerKind?:string;authorization?:{submitUntilMs?:number}} | null
     conditions?: Record<string, boolean | null>
     stock_return?: number | null
     benchmark_return?: number | null

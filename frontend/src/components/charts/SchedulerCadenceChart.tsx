@@ -126,11 +126,11 @@ function EmptyWorkbench({ message }: { message: string }) {
 
   return (
     <section className="overflow-hidden border border-[#263247] bg-[#0f151d]/96">
-      <header className="grid gap-3 border-b border-[#263247] bg-[#070a10] p-4 lg:grid-cols-[minmax(0,1fr)_300px] lg:items-center">
-        <div>
+      <header className="grid grid-cols-1 gap-3 border-b border-[#263247] bg-[#070a10] p-4 lg:grid-cols-[minmax(0,1fr)_300px] lg:items-center">
+        <div className="min-w-0">
           <p className="sv-num text-xs normal-case text-amber-300">Scheduler Visual Workbench</p>
           <h2 className="mt-1 text-xl font-semibold text-[#f2ead8]">排程節奏圖面等待 jobs</h2>
-          <p className="mt-2 text-xs leading-5 text-[#9badbf]">{message}</p>
+          <p className="mt-2 [overflow-wrap:anywhere] text-xs leading-5 text-[#9badbf]">{message}</p>
         </div>
         <div className="grid grid-cols-3 gap-2 sv-num text-xs">
           <div className={`border px-3 py-2 ${STATUS_CHIP.na}`}>jobs 0</div>
@@ -200,15 +200,10 @@ export default function SchedulerCadenceChart({ status, loading, error }: Schedu
       color: point.color,
     })))
 
+    // autoSize 自己監看 container 寬度；container 有 min-w-0，grid 縮窄時才會跟著縮。
     chart.timeScale().fitContent()
-    const resizeObserver = new ResizeObserver((entries) => {
-      const entry = entries[0]
-      if (entry) chart.applyOptions({ width: Math.max(320, Math.floor(entry.contentRect.width)) })
-    })
-    resizeObserver.observe(container)
 
     return () => {
-      resizeObserver.disconnect()
       chart.remove()
       chartRef.current = null
     }
@@ -236,9 +231,10 @@ export default function SchedulerCadenceChart({ status, loading, error }: Schedu
         </div>
       </header>
 
-      <div className="grid gap-px bg-[#263247] lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.55fr)]">
-        <div ref={containerRef} className="min-h-[340px] w-full bg-[#0a0b0f]" />
-        <aside className="bg-[#070a10] p-4">
+      <div className="grid grid-cols-1 gap-px bg-[#263247] lg:grid-cols-[minmax(0,1.45fr)_minmax(300px,0.55fr)]">
+        {/* 固定高度：min-h 會被 lg 的 aside 撐高，autoSize 把 chart 長高後回到單欄也縮不回來。 */}
+        <div ref={containerRef} className="h-[340px] w-full min-w-0 overflow-hidden bg-[#0a0b0f]" />
+        <aside className="min-w-0 bg-[#070a10] p-4">
           <p className="sv-num text-xs normal-case text-[#d6a85f]">run focus</p>
           <div className="mt-3 space-y-2 text-xs">
             {focusJobs.length ? focusJobs.map((job) => (

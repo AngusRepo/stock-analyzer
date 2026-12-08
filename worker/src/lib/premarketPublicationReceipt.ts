@@ -19,13 +19,17 @@ function canonical(value:unknown):string {
   return JSON.stringify(value)
 }
 const tally=(value:unknown)=>Number.isSafeInteger(value) && (value as number)>=0
-/** The one definition of a plan target that may lack a recommendation row: a locked existing holding
- * (held outside the seed). Shared with the post-pipeline closure (l4DistributionClosure.ts). */
-export function isUnservedLockedHolding(target:L4PortfolioPlan['targets'][string]|undefined):boolean {
-  return target?.locked===true && target.current_weight>0
+/** The one definition of a plan target that may lack a recommendation row: an existing holding outside
+ * the seed, either locked at its weight or (R33) optimized on the rank pool's projected E-hat, which may
+ * reduce or exit it but never add. Shared with the post-pipeline closure (l4DistributionClosure.ts). */
+export function isUnservedHolding(target:(L4PortfolioPlan['targets'][string]&{r33?:{role?:string}|null})|undefined):boolean {
+  if (!target || !(target.current_weight>0)) return false
+  if (target.locked===true) return true
+  return target.r33?.role==='holding_outside_pool' && typeof target.expected_return_gross==='number'
+    && Number.isFinite(target.expected_return_gross) && target.weight<=target.current_weight+1e-8
 }
 /** R33 closes the seed with its unscored names, and its plan also carries held names outside
- * the seed: those targets have no recommendation row, so they must be locked holdings. */
+ * the seed: those targets have no recommendation row, so they must be holdings (isUnservedHolding). */
 function verifyR33Closure(p:ServingPublication,plan:L4PortfolioPlan,rows:Row[]) {
   const c=p.closure, symbols=Object.keys(plan.targets), count=rows.length
   const unscored=c.r33_unscored_missing_prediction_count ?? 0, heldOutside=c.r33_held_outside_seed_prediction_symbols ?? 0
@@ -37,7 +41,7 @@ function verifyR33Closure(p:ServingPublication,plan:L4PortfolioPlan,rows:Row[]) 
     || !tally(c.prediction_symbols) || (c.prediction_symbols as number)+(unscored as number)!==c.prediction_seed_symbols
     || c.recommendation_seed_rows!==count || c.recommendation_closed_rows!==count
     || c.recommendation_row_closure_passed!==true || rowSymbols.size!==count
-    || outside.some(s=>!isUnservedLockedHolding(plan.targets[s]))
+    || outside.some(s=>!isUnservedHolding(plan.targets[s]))
     || (heldOutside as number)>outside.length)throw new Error('premarket_serving_receipt_closure_mismatch')
 }
 export async function verifyPublicationReceipt(input:{publication:ServingPublication;source:Source;context:Context;
@@ -53,7 +57,7 @@ export async function verifyPublicationReceipt(input:{publication:ServingPublica
     || plan.policy_identity!==p.policy_identity || input.storedSnapshot!==p.allocation_snapshot_id
     || manifest?.source_run_id!==source.run_id || manifest.signal_date!==source.run_date
     || manifest.snapshot_kind!=='allocation_context')throw new Error('premarket_serving_receipt_identity_mismatch')
-  // The plan carries every served row (unselected rows keep weight 0) plus locked holdings
+  // The plan carries every served row (unselected rows keep weight 0) plus holdings
   // outside the seed; the receipt closure and the D1 readback describe the served rows.
   const c=p.closure, count=Object.keys(plan.targets).length
   if(Object.hasOwn(plan,'r33_projection'))verifyR33Closure(p,plan,rows)
@@ -74,10 +78,10 @@ export async function verifyPublicationReceipt(input:{publication:ServingPublica
   }
 }
 
-/** The plan also carries held names outside the seed: a target without a recommendation row must be a locked holding. */
+/** The plan also carries held names outside the seed: a target without a recommendation row must be a holding. */
 function unservedTargetsAreHoldings(plan:L4PortfolioPlan,rows:Row[]):boolean {
   const served=new Set(rows.map(r=>r.symbol))
-  return Object.entries(plan.targets).every(([symbol,t])=>served.has(symbol) || isUnservedLockedHolding(t))
+  return Object.entries(plan.targets).every(([symbol,t])=>served.has(symbol) || isUnservedHolding(t))
 }
 
 export async function verifyStoredPublication(env:Bindings,input:{publication:ServingPublication;source:Source;context:Context;plan:L4PortfolioPlan}) {

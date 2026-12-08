@@ -25,24 +25,6 @@ function requireController(env: Bindings): void {
   }
 }
 
-export async function runObsidianDaily(env: Bindings, date: string) {
-  requireController(env)
-
-  const res = await controllerFetch(env, '/obsidian/daily', {
-    method: 'POST',
-    jsonBody: { date },
-    timeoutMs: 60_000,
-  })
-  if (!res.ok) {
-    throw new Error(`Controller /obsidian/daily HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
-  }
-  const result = await res.json() as any
-  if (result?.status !== 'ok' || result?.vault_pushed !== true || result?.progress_synced !== true) {
-    throw new Error('Controller /obsidian/daily did not complete GitHub sync')
-  }
-  return result
-}
-
 const REGIME_SURFACE_LABELS = ['bull_market', 'volatile', 'sideways', 'bear_market'] as const
 const REGIME_KV_READBACK_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 12_000, 15_000, 15_000] as const
 

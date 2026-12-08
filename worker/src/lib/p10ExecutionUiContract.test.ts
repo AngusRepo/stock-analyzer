@@ -127,7 +127,8 @@ assert(
     paperRoutes.includes('const tp2Price = swing ? null : finiteNumber(pos.tp2_price)'),
   'paper positions API must report the position TP without the retired Exit Fusion V2 override',
 )
+// HC-O1 (12/07): the OBS copy of these states was a dead constant; the execution UI helper is where they are labelled.
 assert(
-  obsPage.includes('checked_waiting') && obsPage.includes('quote_unavailable') && obsPage.includes('partially_filled'),
-  'OBS page must recognize P10 execution realism states',
+  uiHelper.includes('checked_waiting') && uiHelper.includes('quote_unavailable') && uiHelper.includes('partially_filled'),
+  'execution UI must recognize P10 execution realism states',
 )

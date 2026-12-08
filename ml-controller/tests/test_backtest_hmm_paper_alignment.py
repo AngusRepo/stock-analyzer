@@ -157,7 +157,7 @@ def dataset(regime_rows):
             'market_regime_state': frame(regime_rows)})
 
 
-def run(monkeypatch, kv_position_risk, regime_rows):
+def run(monkeypatch, kv_position_risk, regime_rows, params=None, **replay_kwargs):
     from services import backtest_state
     def forbidden(*a, **kw): raise AssertionError('live D1 read')
     for client in (backtest_state.CORE_D1_CLIENT, backtest_state.LEARNING_D1_CLIENT, backtest_state.MARKET_D1_CLIENT):
@@ -167,18 +167,58 @@ def run(monkeypatch, kv_position_risk, regime_rows):
     monkeypatch.setattr(engine, 'simulate_entries_for_date', lambda **kw: entries.setdefault(kw['entry_date'], kw) and [])
     data = dataset(regime_rows)
     engine.replay_period(dataset=data, start_date=data.start_date, end_date=data.end_date,
-                         params={'positionRiskDistribution': kv_position_risk}, mode='B')
+                         params={'positionRiskDistribution': kv_position_risk, **(params or {})}, mode='B',
+                         **replay_kwargs)
     return screens, entries
 
 
 HMM_ROWS = [obs('2026-08-18', 'bear', '2026-08-18T13:00:00Z', surface=SURFACE),
             obs('2026-08-18', 'bull', '2026-08-18T14:00:00Z', '2026-08-19T02:00:00Z'),   # after the 08-19 open
             obs('2026-08-19', 'volatile', '2026-08-19T13:00:00Z')]
+NEUTRAL = engine.MODE_B_NO_HMM_REGIME
+RISK_LIGHTS = {'green', 'yellow', 'orange', 'red', 'black'}
 
 
-def test_hmm_days_use_the_pipeline_contract_and_earlier_days_keep_the_stored_level(monkeypatch, kv_position_risk):
+def no_hmm_warning(metrics):
+    found = [w for w in metrics.realism_warnings if w.startswith(engine.MODE_B_NO_HMM_REGIME_WARNING)]
+    assert len(found) <= 1
+    return found[0] if found else None
+
+
+def test_each_hmm_family_screens_on_its_own_weights_not_the_risk_light(monkeypatch, kv_position_risk):
+    # RISK-SIDE-BACKTEST5257: the market_risk light is not a regime. normalize_regime() reads every
+    # light as sideways, so screening on it gave sideways weights on bull/bear/volatile days too.
+    from services.alpha_framework import _allocation_weights, normalize_alpha_policy, normalize_regime
+    assert {normalize_regime(light) for light in RISK_LIGHTS} == {'sideways'}
+    families = dict(zip(DAYS[:4], ('bull', 'bear', 'volatile', 'sideways')))
+    rows = [obs(day, family, day + 'T13:00:00Z') for day, family in families.items()]
+    screens, _entries = run(monkeypatch, kv_position_risk, rows)
+    policy = normalize_alpha_policy({})
+    table = policy['allocation']['weights']
+    for day, family in families.items():
+        assert screens[day]['regime_label'] == family
+        weights = _allocation_weights(screens[day]['regime_label'], policy, regime_surface=screens[day]['regime_surface'])
+        total = sum(table[family].values())
+        assert weights == pytest.approx({bucket: w / total for bucket, w in table[family].items()})
+        if family != 'sideways':
+            assert weights != pytest.approx(_allocation_weights('sideways', policy))
+    assert not {kw['regime_label'] for kw in screens.values()} & RISK_LIGHTS
+
+
+def test_a_blended_hmm_surface_reaches_the_allocation(monkeypatch, kv_position_risk):
+    from services.alpha_framework import _allocation_weights, normalize_alpha_policy
+    screens, _entries = run(monkeypatch, kv_position_risk, HMM_ROWS)
+    policy = normalize_alpha_policy({})
+    table = policy['allocation']['weights']
+    weights = _allocation_weights(screens['2026-08-18']['regime_label'], policy,
+                                  regime_surface=screens['2026-08-18']['regime_surface'])
+    blended = {b: .7 * table['bear'][b] + .3 * table['sideways'][b] for b in table['bear']}
+    assert weights == pytest.approx({b: w / sum(blended.values()) for b, w in blended.items()})
+
+
+def test_hmm_days_use_the_pipeline_contract_and_earlier_days_the_neutral_regime(monkeypatch, kv_position_risk):
     screens, entries = run(monkeypatch, kv_position_risk, HMM_ROWS)
-    assert screens['2026-08-17']['regime_label'] == 'yellow' and screens['2026-08-17']['regime_surface'] is None
+    assert screens['2026-08-17']['regime_label'] == NEUTRAL and screens['2026-08-17']['regime_surface'] is None
     assert screens['2026-08-18']['regime_label'] == 'bear'
     assert screens['2026-08-18']['regime_surface'] == SURFACE
     assert screens['2026-08-19']['regime_label'] == 'volatile'
@@ -191,13 +231,13 @@ def test_hmm_days_use_the_pipeline_contract_and_earlier_days_keep_the_stored_lev
     assert all(kw['current_drawdown_30d'] is not None for kw in entries.values())
 
 
-def test_backfilled_rows_keep_the_stored_path_until_an_hmm_row_was_visible(monkeypatch, kv_position_risk):
+def test_backfilled_rows_keep_the_neutral_regime_until_an_hmm_row_was_visible(monkeypatch, kv_position_risk):
     rows = [obs('2026-08-14', 'bear', '2026-08-14T13:00:00Z', '2026-08-19T13:00:00Z'),   # backfilled on 08-19
             obs('2026-08-18', 'volatile', '2026-08-18T13:00:00Z'),                       # on time
             obs('2026-08-19', 'sideways', '2026-08-19T13:00:00Z', source='market_env_fallback')]
     screens, entries = run(monkeypatch, kv_position_risk, rows)
-    assert screens['2026-08-14']['regime_label'] == 'green' and screens['2026-08-14']['regime_surface'] is None
-    assert screens['2026-08-17']['regime_label'] == 'yellow'
+    assert screens['2026-08-14']['regime_label'] == NEUTRAL and screens['2026-08-14']['regime_surface'] is None
+    assert screens['2026-08-17']['regime_label'] == NEUTRAL
     assert screens['2026-08-18']['regime_label'] == 'volatile'
     assert '2026-08-19' in entries
     # Inside the era, a day whose latest visible state is not HMM still gets no candidates.
@@ -210,7 +250,7 @@ def test_the_era_is_judged_at_the_open_the_candidates_are_for(monkeypatch, kv_po
     rows = [obs('2026-08-18', 'bear', '2026-08-18T13:00:00Z', '2026-08-19T05:00:00Z'),
             obs('2026-08-19', 'sideways', '2026-08-19T13:00:00Z', source='market_env_fallback')]
     screens, entries = run(monkeypatch, kv_position_risk, rows)
-    assert screens['2026-08-18']['regime_label'] == 'orange'
+    assert screens['2026-08-18']['regime_label'] == NEUTRAL
     assert '2026-08-19' not in screens
 
 
@@ -236,9 +276,9 @@ def test_a_day_without_its_own_hmm_row_has_no_candidates(monkeypatch, kv_positio
     assert state.hmm_regime_contract('2026-08-18', '2026-08-19')['alpha_regime'] == 'bear'
 
 
-def test_a_snapshot_sealed_before_the_hmm_component_replays_pre_era_and_says_so(monkeypatch, kv_position_risk):
+def test_a_snapshot_sealed_before_the_hmm_component_replays_neutral_and_says_so(monkeypatch, kv_position_risk):
     # Snapshots exported before this change have no market_regime_state: no refusal (weekday Mode B
-    # consumers read the last weekly snapshot), every day screens on the stored level, and the
+    # consumers read the last weekly snapshot), every day screens on the neutral regime, and the
     # result names the approximation. A snapshot that has the component carries no such warning.
     from services import backtest_state
     def forbidden(*a, **kw): raise AssertionError('live D1 read')
@@ -251,20 +291,44 @@ def test_a_snapshot_sealed_before_the_hmm_component_replays_pre_era_and_says_so(
     del old.replay_frames['market_regime_state']
     metrics = engine.replay_period(dataset=old, start_date=old.start_date, end_date=old.end_date,
                                    params={'positionRiskDistribution': kv_position_risk}, mode='B')
-    assert [screens[d]['regime_label'] for d in DAYS[:3]] == ['green', 'yellow', 'orange']
+    assert [screens[d]['regime_label'] for d in DAYS[:4]] == [NEUTRAL] * 4
     assert all(kw['regime_surface'] is None for kw in screens.values())
     assert engine.MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME in metrics.realism_warnings
+    assert no_hmm_warning(metrics) == ('mode_b_no_hmm_regime_neutral: 4/4 decision days (2026-08-14..2026-08-19)'
+                                       ' had no HMM regime visible before the entry open;'
+                                       ' the alpha framework used sideways weights')
     new = dataset(HMM_ROWS)
     metrics = engine.replay_period(dataset=new, start_date=new.start_date, end_date=new.end_date,
                                    params={'positionRiskDistribution': kv_position_risk}, mode='B')
     assert engine.MODE_B_SNAPSHOT_WITHOUT_HMM_REGIME not in metrics.realism_warnings
+    assert no_hmm_warning(metrics).startswith('mode_b_no_hmm_regime_neutral: 2/4 decision days (2026-08-14..2026-08-17)')
 
 
-def test_a_range_before_the_hmm_era_is_unchanged(monkeypatch, kv_position_risk):
+def test_a_range_before_the_hmm_era_screens_neutral_never_the_risk_light(monkeypatch, kv_position_risk):
+    # Before any HMM row was visible every decision day, with or without a market_risk row
+    # (08-19 has none), gets the named neutral regime; entries are unchanged.
     screens, entries = run(monkeypatch, kv_position_risk, [])
-    assert [screens[d]['regime_label'] for d in DAYS[:3]] == ['green', 'yellow', 'orange']
-    assert screens['2026-08-19']['regime_label'] is None
+    assert [screens[d]['regime_label'] for d in DAYS[:4]] == [NEUTRAL] * 4
+    assert all(kw['regime_surface'] is None for kw in screens.values())
+    assert not {kw['regime_label'] for kw in screens.values()} & RISK_LIGHTS
     assert set(entries) == set(DAYS[1:])
+
+
+def test_a_caller_regime_label_drives_only_the_sltp_overlay_not_the_pre_era_alpha_regime(monkeypatch, kv_position_risk):
+    # The one path whose weights change vs main: main handed a caller's regime_label to the alpha
+    # framework on a pre-era day without a market_risk row (08-19 here). routers/backtest.py documents
+    # regime_label for the SLTP overlay only, so that day now screens on the neutral regime.
+    from services.alpha_framework import _allocation_weights, normalize_alpha_policy, normalize_regime
+    assert NEUTRAL == normalize_regime(None) == 'sideways'
+    screens, entries = run(monkeypatch, kv_position_risk, [], regime_label='bull',
+                           params={'sltp_per_regime': {'bull_market': {'slMultBase': 9.0}}})
+    assert screens['2026-08-19']['regime_label'] == NEUTRAL and screens['2026-08-19']['regime_surface'] is None
+    assert all(kw['regime_label'] == NEUTRAL for kw in screens.values())
+    policy = normalize_alpha_policy({})
+    weights = _allocation_weights(screens['2026-08-19']['regime_label'], policy)
+    assert weights == pytest.approx(_allocation_weights('sideways', policy))
+    assert weights != pytest.approx(_allocation_weights('bull', policy))
+    assert {kw['sltp'].sl_mult_base for kw in entries.values()} == {9.0}
 
 
 # ── no confidence gate; halt and drawdown scale kept; no SL/TP add or medium scale ──

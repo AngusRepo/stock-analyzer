@@ -264,11 +264,11 @@
   }
 
   .sv-app-header-inner {
-    height: 3.5rem;
+    height: 3rem;
   }
 
   .sv-app-main {
-    padding-top: calc(3.5rem + env(safe-area-inset-top));
+    padding-top: calc(3rem + env(safe-area-inset-top));
   }
 
   .sv-horizontal-scroll {

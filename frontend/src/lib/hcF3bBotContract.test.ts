@@ -8,9 +8,16 @@ const drawdownPanel = readFileSync(new URL('../components/DrawdownCheckPanel.tsx
 const perfChart = readFileSync(new URL('../components/charts/PaperTradePerformanceChart.tsx', import.meta.url), 'utf8')
 const histCard = readFileSync(new URL('../components/RealizedPnlHistogramCard.tsx', import.meta.url), 'utf8')
 
-test('HC-F3b: BotDashboard provides a single top 2-tab switcher (trading vs review) and calls hooks before auth guard', () => {
+test('HC-F3b: BotDashboard provides a single top 2-tab switcher (trading vs review) aligned left with full-width Account and flat terminal framing', () => {
   assert.ok(botPage.includes('今日交易與持倉') && botPage.includes('績效與覆盤'), 'must render 2 top-level tabs')
-  assert.ok(botPage.includes("role=\"tablist\" aria-label=\"模擬交易室檢視\""), 'must expose accessible tablist')
+  assert.ok(botPage.includes('SimRoom・帳戶・持倉・成交・卡控') && botPage.includes('績效・回撤・風險・分佈・換倉・回測'), 'tabs must summarize contained sections')
+  assert.ok(botPage.includes("role=\"tablist\" aria-label=\"模擬交易室檢視\"") && botPage.includes('bg-[#161922]'), 'must expose accessible flat terminal pill tablist')
+  assert.ok(botPage.includes('rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'), 'BotSection must match flat terminal card styling')
+  assert.ok(
+    botPage.indexOf('title="帳戶"') < botPage.indexOf('xl:grid-cols-12') &&
+      botPage.indexOf('xl:grid-cols-12') < botPage.indexOf('title="持倉"'),
+    'Account panel must span full width above the 2-column holdings/risk row',
+  )
   assert.ok(
     botPage.indexOf("useState<'trading' | 'review'>") < botPage.indexOf('if (!isAuthenticated)'),
     'activeTab hook must be declared before conditional auth return (React Rules of Hooks)',
@@ -42,4 +49,5 @@ test('HC-F3b: Drawdown chart uses amber warning token (--warn) and performance c
   assert.ok(!drawdownPanel.includes('fill-down') && !drawdownPanel.includes('stroke-down'), 'DrawdownCheckPanel must not draw underwater curve in TW green (--down)')
   assert.ok(perfChart.includes('showTradeArrows') && perfChart.includes('顯示交易箭頭') && perfChart.includes('隱藏交易箭頭'), 'PaperTradePerformanceChart must provide trade arrow toggle')
   assert.ok(histCard.includes('buildRealizedPnlHistogram('), 'RealizedPnlHistogramCard must compute histogram from real sell orders')
+  assert.ok(histCard.includes('bg-[var(--bg-0)]') && histCard.includes('yTicks.map(') && histCard.includes('0%'), 'RealizedPnlHistogramCard must render framed plot background, Y-axis gridlines/ticks, and 0% divider')
 })

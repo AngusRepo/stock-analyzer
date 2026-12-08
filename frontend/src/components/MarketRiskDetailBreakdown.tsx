@@ -298,7 +298,7 @@ function buildFuturesView(risk: any) {
 export function MarketRiskDetailBreakdown({ risk, isLoading = false }: { risk: any; isLoading?: boolean }) {
   if (isLoading && !risk) {
     return (
-      <section className="min-w-0 border-t border-border pt-3" aria-label="期貨三大法人載入中">
+      <section className="min-w-0" aria-label="期貨三大法人載入中">
         <div className="h-4 w-28 animate-pulse rounded bg-white/[0.06]" />
         <div className="mt-3 h-[66px] w-full animate-pulse rounded-md bg-white/[0.04]" />
         <div className="mt-3 space-y-2">
@@ -310,11 +310,11 @@ export function MarketRiskDetailBreakdown({ risk, isLoading = false }: { risk: a
   const view = buildFuturesView(risk)
 
   return (
-    <section className="min-w-0 border-t border-border">
-      <div className="pt-3">
+    <section className="min-w-0">
+      <div>
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2" title="三大法人台指期貨拆解；未平倉看隔日風險，交易淨口看當日方向。">
-            <Landmark className={`h-4 w-4 shrink-0 ${TONE_TEXT[view.tone]}`} />
+            <Landmark className="h-4 w-4 shrink-0 text-muted-foreground" />
             <h2 className="truncate text-sm font-bold text-slate-100">期貨三大法人</h2>
           </div>
           <div className="flex shrink-0 items-center gap-2">

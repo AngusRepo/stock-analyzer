@@ -1,14 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:4872a30d9d4b9f078070bbc41aa54c27b13bc6d3c99ea4101c45077694bcfef2",
+  "execution_owner_version": "native-paper-v1:9527b9def54b12c1bc106902589c04473e2c17ac1e3d14757bcdeafa4edd01ad",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-07 AskUserQuestion: go，今天上 OPB v3 (Recommended); family_error_rate 0.10 (Recommended); min_exposure_ratio 0.3 (Recommended); 其餘照現值，60 session 後重跑 (Recommended); warm start 開，promotion 後先 dry-run 回報 (Recommended)",
+  "authorization": "Wei 2026-12-08 AskUserQuestion: go，現在開始，照 runbook 一路做 (Recommended)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:opbv3-20261207",
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261208",
   "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:opbv3-20261207-p1"
+    "ml:active8:paper_runtime_approval:v1:repin-20261208-p1"
   ]
 }

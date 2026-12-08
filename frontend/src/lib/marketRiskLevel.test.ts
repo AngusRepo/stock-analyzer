@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
-import { MARKET_RISK_LEVEL_STYLE, marketRiskLevelStyle, marketRiskShield, normalizeMarketRiskLevel, tradingMarketRisk } from './marketRiskLevel'
+import { MARKET_RISK_LEVEL_STYLE, marketRiskLevelLabel, marketRiskLevelStyle, marketRiskShield, normalizeMarketRiskLevel, tradingMarketRisk } from './marketRiskLevel'
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8')
 
@@ -68,4 +68,46 @@ test('shield icon: unknown or awaiting is neutral, never the safe check', () => 
   assert.equal(marketRiskShield(tradingMarketRisk({ runtimeRisk: { status: 'ready', level: 'yellow', haltNewBuys: false } })), 'check')
   const bot = read('../pages/BotDashboard.tsx')
   assert.ok(bot.includes('[marketRiskShield(trading)]') && bot.includes('neutral: Shield'))
+})
+
+test('marketRiskLevelLabel maps current levels (case/whitespace insensitive) to Chinese labels', () => {
+  const expected: Array<[string, string]> = [
+    ['green', '貪婪'],
+    ['  GREEN ', '貪婪'],
+    ['yellow', '中性'],
+    ['Yellow\t', '中性'],
+    ['orange', '偏熱'],
+    [' ORANGE ', '偏熱'],
+    ['red', '恐慌'],
+    ['Red', '恐慌'],
+    ['black', '極度恐慌'],
+    ['  BLACK  ', '極度恐慌'],
+  ]
+  for (const [input, label] of expected) assert.equal(marketRiskLevelLabel(input), label)
+})
+
+test('marketRiskLevelLabel maps legacy vocabulary to Chinese labels', () => {
+  const expected: Array<[string, string]> = [
+    ['low', '貪婪'],
+    ['medium', '中性'],
+    ['high', '偏熱'],
+    ['very_high', '恐慌'],
+    ['extreme', '極度恐慌'],
+    ['halt', '極度恐慌'],
+    ['closed', '極度恐慌'],
+  ]
+  for (const [input, label] of expected) assert.equal(marketRiskLevelLabel(input), label)
+})
+
+test('marketRiskLevelLabel returns "-" for missing or unrecognized values', () => {
+  for (const value of [null, undefined, '', '   ', 'bull', 'unknown']) {
+    assert.equal(marketRiskLevelLabel(value), '-')
+  }
+})
+
+test('TradePerformancePanel formats market_risk_level with marketRiskLevelLabel instead of raw string', () => {
+  const trades = read('../components/TradePerformancePanel.tsx')
+  assert.ok(!trades.includes("{h.market_risk_level ?? '-'}"), 'must not render raw market_risk_level string')
+  assert.ok(trades.includes('marketRiskLevelLabel(h.market_risk_level)'))
+  assert.ok(trades.includes('marketRiskLevelStyle(h.market_risk_level).color'))
 })

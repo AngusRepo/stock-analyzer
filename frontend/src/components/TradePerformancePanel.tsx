@@ -5,7 +5,7 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import { tradeApi } from '@/lib/api'
-import { marketRiskLevelStyle } from '@/lib/marketRiskLevel'
+import { marketRiskLevelLabel, marketRiskLevelStyle } from '@/lib/marketRiskLevel'
 import { priceToneClass, STATUS_TEXT, type StatusTone } from '@/lib/colorTokens'
 import { StatusIcon } from '@/components/ui/status'
 
@@ -238,7 +238,7 @@ export default function TradePerformancePanel({ stockId }: { stockId: number }) 
                         {h.trade_pnl_r == null ? '-' : r(h.trade_pnl_r)}
                       </td>
                       <td data-label="市況" className={`py-1 text-xs ${marketRiskLevelStyle(h.market_risk_level).color}`}>
-                        {h.market_risk_level ?? '-'}
+                        {marketRiskLevelLabel(h.market_risk_level)}
                       </td>
                     </tr>
                   )

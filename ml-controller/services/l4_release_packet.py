@@ -210,7 +210,7 @@ def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_r
 
 
 def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference):
-    """A link that replaces the v2 relative-arms OPB block with the explicit v3 block `opb`.
+    """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
 
     Only trading:config is written; risk_config and every other policy field stay. The first
     link reads the live raw/merged trading:config and raw trading:risk_config; a later link (or

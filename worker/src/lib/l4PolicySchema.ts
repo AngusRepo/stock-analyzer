@@ -19,12 +19,18 @@ export const L4_OPB_V3 = 'l4-opb-selection-arms-v3'
 export const L4_OPB_V3_REWARD = 'exposure_normalized_market_neutral_daily_v1'
 const V3_KEYS = new Set(['schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
   'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
-  'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy'])
+  'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
+  'arm_reference_exposure_cap'])
 // opb.market_proxy (mirrors l4_opb_selection.MARKET_PROXY_PATTERN): a TW ETF code only,
 // because the five-session label calendar stays on 0050.
 // Optional; absent means the controller's schema default (l4_opb_selection.MARKET_PROXY_DEFAULT),
 // which is not repeated here. Owner trading:config, never searched by Optuna.
 export const L4_OPB_MARKET_PROXY_PATTERN = /^00[0-9]{2,4}$/
+// opb.arm_reference_exposure_cap (D1b, mirrors l4_opb_selection.arm_reference_exposure_cap):
+// the exposure cap E_ref at which every challenger's effective risk_aversion / l2_penalty
+// (own or inherited) apply as written; the controller scales them by E_ref/E, base stays
+// raw. Optional, in (0, 1]; absent = no scaling
+// (no default). Owner trading:config, never searched by Optuna.
 // Mirrors l4_opb_selection.MAX_SIMULATION_CELLS (simulations x arms x window).
 const MAX_SIMULATION_CELLS = 60_000_000
 const V3_ARM_RANGES: Record<string, 'non_negative' | 'unit'> = { risk_aversion: 'non_negative', l2_penalty: 'non_negative',
@@ -40,6 +46,8 @@ export function l4OpbV3Error(opb: any): string | null {
   if (opb.reward !== L4_OPB_V3_REWARD) return 'reward'
   if ('market_proxy' in opb && (typeof opb.market_proxy !== 'string' || !L4_OPB_MARKET_PROXY_PATTERN.test(opb.market_proxy)))
     return 'market_proxy'
+  if ('arm_reference_exposure_cap' in opb && (!num(opb.arm_reference_exposure_cap)
+      || opb.arm_reference_exposure_cap <= 0 || opb.arm_reference_exposure_cap > 1)) return 'arm_reference_exposure_cap'
   if (!num(opb.family_error_rate) || opb.family_error_rate <= 0 || opb.family_error_rate > 0.5) return 'family_error_rate'
   if (!int(opb.hac_lag_sessions, 0, 10)) return 'hac_lag_sessions'
   if (!int(opb.critical_value_simulations, 1000, 200_000)) return 'critical_value_simulations'

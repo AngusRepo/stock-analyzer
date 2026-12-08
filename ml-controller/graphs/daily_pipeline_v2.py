@@ -642,6 +642,7 @@ class PipelineStateV2(TypedDict, total=False):
     screener_recs: list[dict]              # screener-owned seed rows, enriched with optional daily_recommendations state
     screener_run_id: str                    # latest screener_funnel_runs.run_id used as candidate source
     decision_universe_frozen_at: str          # canonical L1.5 slate availability cutoff
+    l1_no_new_entries: dict                   # board#519 A: explicit empty-L1 no-entry evidence; the run ends here
     paired_nav_l3_selection_context: dict    # independently frozen model inventory, never a revised L1.5 time
     paired_nav_l3_dispatch: dict             # frozen own-model request selection, retained through graph/callback
     premarket_baseline: dict
@@ -753,11 +754,30 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             captured_context=seed_context,
         )
     if not screener_recs:
-        raise RuntimeError(
+        missing = (
             "screener_recs_missing: daily pipeline requires latest screener "
             "L1.5 router-owned l1_candidate_seed_after_overlay before ML/recommendation; "
             "refusing watchlist fallback"
         )
+        # board#519 A: only the funnel's explicit no-entry record completes a run without a seed.
+        from services.l1_no_new_entries import load_l1_no_new_entries
+        try:
+            evidence = await asyncio.to_thread(load_l1_no_new_entries, run_date=run_date)
+        except Exception as exc:
+            raise RuntimeError(f"{missing}; l1_no_new_entries_unverified:{type(exc).__name__}") from exc
+        if evidence is None:
+            raise RuntimeError(missing)
+        logger.warning(
+            "[Pipeline V2] L1 pool empty: no new entries this session reason=%s regime=%s screener_run_id=%s",
+            evidence["l1_empty_reason"], evidence.get("regime_family"), evidence["screener_run_id"],
+        )
+        return {
+            "active_stocks": [],
+            "screener_recs": [],
+            "pipeline_screener_seed_context": seed_context,
+            "screener_run_id": evidence["screener_run_id"],
+            "l1_no_new_entries": evidence,
+        }
     active_stocks = build_ml_universe([], screener_recs)
 
     logger.info(
@@ -5368,7 +5388,39 @@ def classify_pipeline_terminal_invariants(metrics: Any) -> list[str]:
     return blockers
 
 
+def _l1_no_new_entries_result(state: PipelineStateV2, *, run_date: str, elapsed: float) -> dict:
+    """A completed session with no new entries: L2/L3/L4 never ran, so it has no predictions and no plan."""
+    evidence = state["l1_no_new_entries"]
+    errors = list(dict.fromkeys(state.get("errors") or []))
+    classified = classify_pipeline_terminal_errors(errors)
+    result = {
+        "status": "error" if classified["critical"] else "completed",
+        "run_date": run_date,
+        "elapsed_s": round(elapsed, 1),
+        "entry_decision": "no_new_entries",
+        "l1_empty_reason": evidence["l1_empty_reason"],
+        "metrics": {
+            **(state.get("metrics") or {}),
+            "entry_decision": "no_new_entries",
+            "l1_no_new_entries": evidence,
+            "predictions_written": 0,
+            "recommendation_seed_rows": 0,
+            "l4_plan_publication": {"status": "not_applicable", "reason": "l1_no_new_entries"},
+            "dataset_snapshot_export": {"status": "not_applicable", "reason": "l1_no_new_entries"},
+        },
+        "errors": errors,
+        "advisory_errors": classified["advisory"],
+        "critical_errors": classified["critical"],
+        "terminal_invariant_errors": [],
+    }
+    if classified["critical"]:
+        result["error"] = "; ".join(classified["critical"][:3])
+    return result
+
+
 def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed: float) -> dict:
+    if state.get("l1_no_new_entries"):
+        return _l1_no_new_entries_result(state, run_date=run_date, elapsed=elapsed)
     from services.paired_nav_pipeline import pipeline_shadow_errors
     if state.get('premarket_execution_scope') == 'postclose':
         # After-close research never owns NAV closure; the serving receipt closed the morning.
@@ -5487,7 +5539,10 @@ def build_graph():
     # already runs indicator + screener writes, and parallel D1 readers can trip
     # Cloudflare D1 queued-too-long 429s.
     g.set_entry_point("load_inputs")
-    g.add_edge("load_inputs",         "load_market_env")
+    # board#519 A: an explicit empty-L1 session ends after its inputs; nothing downstream has a candidate.
+    g.add_conditional_edges("load_inputs",
+        lambda state: END if state.get("l1_no_new_entries") else "load_market_env",
+        {END: END, "load_market_env": "load_market_env"})
     # Strategy replacement evidence is evaluated outside the formal night.
     g.add_edge("load_market_env",     "build_payloads")
     g.add_edge("build_payloads",      "prepare_sequence_inputs")
@@ -5576,7 +5631,11 @@ async def run_pipeline_v2(run_date: str = "", producer_run_id: str = "") -> dict
         # No checkpointer ??no config needed
         from services.premarket_pipeline import enabled as premarket_enabled, seal_l3, l3_handoff_result
         if premarket_enabled():
-            await _run_pipeline_nodes(initial_state,[node_load_inputs,node_load_market_env,
+            await _run_pipeline_nodes(initial_state,[node_load_inputs])
+            if initial_state.get("l1_no_new_entries"):
+                return _l1_no_new_entries_result(initial_state, run_date=run_date,
+                    elapsed=asyncio.get_event_loop().time() - t0)
+            await _run_pipeline_nodes(initial_state,[node_load_market_env,
                 node_build_payloads,node_prepare_sequence_inputs,node_l3_formal_predict])
             receipt=await asyncio.to_thread(seal_l3,initial_state)
             return l3_handoff_result(initial_state,receipt)
@@ -5708,10 +5767,11 @@ async def run_pipeline_v2_until_modal_prediction_spawn(run_date: str = "", produ
     try:
         from services.pipeline_runtime_preflight import verify_pipeline_runtime
         state['metrics']['runtime_preflight'] = await verify_pipeline_runtime()
-        await _run_pipeline_nodes(state, [
-            node_load_inputs,
-            node_load_market_env,
-        ])
+        await _run_pipeline_nodes(state, [node_load_inputs])
+        if state.get("l1_no_new_entries"):
+            return _l1_no_new_entries_result(state, run_date=run_date,
+                elapsed=asyncio.get_event_loop().time() - t0)
+        await _run_pipeline_nodes(state, [node_load_market_env])
         # Validate and freeze the exact serving contract before expensive L2 work.
         # The request builder below reuses this context, never recaptures it.
         from services.pipeline_progress import phase

@@ -1166,6 +1166,13 @@ async function handleSchedulerCallback(c: any) {
           active_run_id: current?.canonical_run_id ?? null,
         }, 409)
       }
+      if (body.status === 'success' && body.entry_decision === 'no_new_entries') {
+        // board#519 A: the next premarket reads this decision back together with the funnel record.
+        const { recordL1EntryDecision } = await import('../lib/l1NoNewEntriesDay')
+        await recordL1EntryDecision(databaseForDataDomain(c.env, 'ops'), {
+          businessDate: callbackRunDate, runId: callbackRunId, l1EmptyReason: body.l1_empty_reason,
+        })
+      }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'
       const stage = await databaseForDataDomain(c.env, 'ops').prepare(`

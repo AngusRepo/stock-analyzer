@@ -1,6 +1,7 @@
 import { inspectL4DistributionClosure } from './l4DistributionClosure'
 import { readArchivedEnsembleStockDates } from './retentionPredictionsReader'
 import { inspectPostPipelineActionAuthority } from './postPipelineActionAuthority'
+import { readL1NoNewEntriesDay } from './l1NoNewEntriesDay'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runAdaptiveUpdate } from './adaptiveEngine'
@@ -471,15 +472,21 @@ export async function runPostPipelineCallbackChain(
     allowPointInTimeReconstruction: true,
     kv: env.KV,
   })
-  if (newDistribution && !snapshotClosure.ready) throw new Error('l4_distribution_original_plan_closure_incomplete')
+  // board#519 A: an explicit empty-L1 session has no plan and no recommendation rows by design; it skips the
+  // plan closure and action authority (nothing to act on) and still runs verify for earlier predictions.
+  const noEntryDay = newDistribution && !snapshotClosure.ready && snapshotClosure.recommendationRows === 0
+    ? await readL1NoNewEntriesDay(env, ctx.runDate) : null
+  if (newDistribution && !snapshotClosure.ready && !noEntryDay) throw new Error('l4_distribution_original_plan_closure_incomplete')
   await assertChainStageAuthority(ctx, 'post-pipeline:after_snapshot_inspection')
-  const actionAuthority = await inspectPostPipelineActionAuthority(env, ctx.runDate)
+  const actionAuthority = noEntryDay
+    ? { pointerRows: 0, validServingRows: 0, recommendationRows: 0, actionableRows: 0 }
+    : await inspectPostPipelineActionAuthority(env, ctx.runDate)
   if (actionAuthority.pointerRows !== actionAuthority.validServingRows) {
     throw new Error(
       `active8_serving_pointer_integrity_invalid:pointer=${actionAuthority.pointerRows}:valid=${actionAuthority.validServingRows}`,
     )
   }
-  const snapshotUnavailableInEvidenceOnlyMode = evidenceOnlySnapshotNotApplicable(
+  const snapshotUnavailableInEvidenceOnlyMode = noEntryDay !== null || evidenceOnlySnapshotNotApplicable(
     snapshotClosure,
     actionAuthority,
   )
@@ -488,7 +495,9 @@ export async function runPostPipelineCallbackChain(
   }
   results.push({
     task: 'active8-action-authority',
-    summary: `pointer=${actionAuthority.pointerRows} valid=${actionAuthority.validServingRows} recommendations=${actionAuthority.recommendationRows} actionable=${actionAuthority.actionableRows} production_effect=${actionAuthority.pointerRows === 1 ? 1 : 0}`,
+    summary: noEntryDay
+      ? `not applicable: entry_decision=no_new_entries l1_empty_reason=${noEntryDay.l1_empty_reason} recommendations=0 actionable=0 production_effect=0`
+      : `pointer=${actionAuthority.pointerRows} valid=${actionAuthority.validServingRows} recommendations=${actionAuthority.recommendationRows} actionable=${actionAuthority.actionableRows} production_effect=${actionAuthority.pointerRows === 1 ? 1 : 0}`,
     status: 'success',
     critical: true,
   })
@@ -525,7 +534,9 @@ export async function runPostPipelineCallbackChain(
   }
   let snapshotTask: ChainedTask
   if (snapshotUnavailableInEvidenceOnlyMode) {
-    const summary = `not applicable: Active8 evidence-only authority attested date=${ctx.runDate} recommendations=${actionAuthority.recommendationRows} actionable=0 production_effect=0`
+    const summary = noEntryDay
+      ? `not applicable: L1 empty pool entry_decision=no_new_entries date=${ctx.runDate} l1_empty_reason=${noEntryDay.l1_empty_reason} screener_run_id=${noEntryDay.screener_run_id} l4_plan=none`
+      : `not applicable: Active8 evidence-only authority attested date=${ctx.runDate} recommendations=${actionAuthority.recommendationRows} actionable=0 production_effect=0`
     await emitChainedTaskObservability(
       env,
       ctx,
@@ -653,7 +664,9 @@ export async function runPostPipelineCallbackChain(
     }
     return `${result.summary} ${settled}`
   }, { critical: false, timeoutMs: TASK_EXECUTION_TIMEOUT_MS }))
-  const snapshotEvidenceKey = snapshotUnavailableInEvidenceOnlyMode
+  const snapshotEvidenceKey = noEntryDay
+    ? 'l1-no-new-entries-v1'
+    : snapshotUnavailableInEvidenceOnlyMode
     ? 'active8-evidence-only-authority-v1'
     : String(snapshotClosure.snapshotRunId ?? '')
   const pipelineRunId = String(ctx.upstreamRunId ?? '').trim()

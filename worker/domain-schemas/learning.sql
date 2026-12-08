@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS predictions (
   verification_label_entry_price REAL,
   verification_label_end_date TEXT,
   verification_label_known_date TEXT,
-  created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+  signal_raw         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_pred_stock    ON predictions(stock_id, model_name);

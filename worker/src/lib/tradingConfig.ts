@@ -1879,6 +1879,8 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
       // The market proxy is the v3 reward's (l4_opb_selection.validate_arms rejects it on v2).
       if (opb?.schema_version!==L4_OPB_V3 && opb && typeof opb==='object' && 'market_proxy' in opb)
         errors.push('l4Distribution opb.market_proxy is a v3 OPB field')
+      if (opb?.schema_version!==L4_OPB_V3 && opb && typeof opb==='object' && 'arm_reference_exposure_cap' in opb)
+        errors.push('l4Distribution opb.arm_reference_exposure_cap is a v3 OPB field')
       if (!config.circuit.positionScales) errors.push('l4Distribution v2 requires circuit.positionScales')
       if ('maxPctOfPortfolio' in (config.position as any))
         errors.push('l4Distribution v2 forbids position.maxPctOfPortfolio (risk_config owns the single-name cap)')

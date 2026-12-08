@@ -7,6 +7,8 @@ import {
   MATURE_EVIDENCE_PHASES,
   isIndicatorFinalizeStage,
   isMatureEvidencePhase,
+  markIndicatorFinalizeStageFinished,
+  markIndicatorFinalizeStageStarted,
   mergeIndicatorFinalizeProgress,
   nextIndicatorFinalizeStage,
   parseIndicatorFinalizeProgress,
@@ -15,6 +17,7 @@ import {
   writeIndicatorFinalizeProgress,
   type IndicatorFinalizeProgress,
   type IndicatorFinalizeStage,
+  type IndicatorFinalizeStageTime,
   type MatureEvidencePhase,
 } from './indicatorFinalizeStages'
 import { indicatorQueueDurationMs } from './indicatorQueueTiming'
@@ -2005,6 +2008,21 @@ export type MatureEvidenceRefreshOptions = {
   finished?: Partial<Record<MatureEvidencePhase, string>>
   /** When the first phase started; the success entry reports the duration from it. */
   startedAt?: string | null
+  /** Start/finish of the phases already run (from the finalize progress), listed in the success entry. */
+  phaseTimes?: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>
+}
+
+/** One success-entry detail per phase, e.g. `phase=marginal_edge started_at=… finished_at=… wall_ms=…`. */
+export function matureEvidencePhaseTimeDetails(
+  phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>>,
+): string[] {
+  return MATURE_EVIDENCE_PHASES.flatMap((phase) => {
+    const time = phaseTimes[phase]
+    if (!time) return []
+    const wallMs = time.started_at && time.finished_at ? Date.parse(time.finished_at) - Date.parse(time.started_at) : NaN
+    return [`phase=${phase} started_at=${time.started_at ?? 'unknown'} finished_at=${time.finished_at ?? 'unknown'}`
+      + (Number.isFinite(wallMs) ? ` wall_ms=${wallMs}` : '')]
+  })
 }
 
 /**
@@ -2021,6 +2039,7 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
   const startedAt = Number.isFinite(carriedStart) ? carriedStart : Date.now()
   const phases: MatureEvidencePhase[] = options.phase ? [options.phase] : [...MATURE_EVIDENCE_PHASES]
   const finished: Partial<Record<MatureEvidencePhase, string>> = { ...options.finished }
+  const phaseTimes: Partial<Record<MatureEvidencePhase, IndicatorFinalizeStageTime>> = { ...options.phaseTimes }
   let phase = 'load_modules'
   try {
     // A running entry cannot overwrite an earlier error in KV, so the failing
@@ -2040,6 +2059,7 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
     const runIds = async () => cachedRunIds ??= await (await import('./historicalScreenerArtifactEvidence')).loadCanonicalScreenerRunIds(env, asOfDate)
     for (const next of phases) {
       await progress(next)
+      phaseTimes[next] = { started_at: new Date().toISOString(), finished_at: null }
       if (next === 'recover_mature_selection') {
         const { drainMatureSelectionEvidence } = await import('./matureSelectionEvidenceRecovery')
         const recovery = await drainMatureSelectionEvidence(env, asOfDate, {
@@ -2058,11 +2078,14 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
         const marginalEdge = await refreshStrategyMarginalEdgeV4(learningDb, asOfDate, { canonicalRunIds })
         finished[next] = `edge=${marginalEdge.status}:eligible=${marginalEdge.eligibleStrategies}:dates=${marginalEdge.sampleDates}`
       } else {
-        const { refreshStrategyRewardLedger } = await import('./strategyLearning')
+        const { refreshStrategyRewardLedger, STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE } = await import('./strategyLearning')
         const canonicalRunIds = await runIds()
-        const rewards = await refreshStrategyRewardLedger(learningDb, { endDate: asOfDate, dryRun: false, canonicalRunIds })
+        const rewards = await refreshStrategyRewardLedger(learningDb, {
+          endDate: asOfDate, dryRun: false, canonicalRunIds, limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,
+        })
         finished[next] = `reward_source=${rewards.source_rows} reward_rows=${rewards.persisted_rows}`
       }
+      phaseTimes[next] = { started_at: phaseTimes[next]!.started_at, finished_at: new Date().toISOString() }
     }
     const ran = phases.map((name) => finished[name]).join(' ')
     if (!phases.includes('reward_ledger')) return ran
@@ -2070,6 +2093,7 @@ export async function refreshMatureStrategyEvidenceBeforeScreener(
     await logSchedulerResult(env.KV, 'strategy-learning-mature-evidence', {
       status: 'success',
       summary,
+      details: matureEvidencePhaseTimeDetails(phaseTimes),
       duration_ms: Date.now() - startedAt,
       run_id: runId,
       run_date: asOfDate,
@@ -2103,10 +2127,7 @@ type FinalizeStageHandoff = { next: IndicatorFinalizeStage; progress: IndicatorF
 async function startFinalizeStage(
   env: Bindings, triggerTime: string, runId: string, stage: IndicatorFinalizeStage, progress: IndicatorFinalizeProgress,
 ): Promise<void> {
-  const now = new Date().toISOString()
-  progress.current = { stage, started_at: now }
-  if (isMatureEvidencePhase(stage) && !progress.mature_started_at) progress.mature_started_at = now
-  progress.updated_at = now
+  markIndicatorFinalizeStageStarted(progress, stage, new Date().toISOString())
   // Display and resume aid only: the hop carries the same record, so a failed write never stops the chain.
   await writeIndicatorFinalizeProgress(env.KV, triggerTime, runId, progress)
     .catch((error) => console.warn(`[Queue] finalizer progress write failed stage=${stage}:`, error))
@@ -2117,9 +2138,7 @@ async function finishFinalizeStage(
   env: Bindings, triggerTime: string, runId: string, leaseOwner: string,
   stage: IndicatorFinalizeStage, summary: string, progress: IndicatorFinalizeProgress,
 ): Promise<FinalizeStageHandoff | null> {
-  progress.done[stage] = summary.slice(0, 600)
-  progress.current = null
-  progress.updated_at = new Date().toISOString()
+  markIndicatorFinalizeStageFinished(progress, stage, summary, new Date().toISOString())
   await writeIndicatorFinalizeProgress(env.KV, triggerTime, runId, progress)
     .catch((error) => console.warn(`[Queue] finalizer progress write failed stage=${stage}:`, error))
   const next = stageAfter(stage)
@@ -2202,8 +2221,10 @@ async function runFinalizeContinuation(
   if (isMatureEvidencePhase(stage)) {
     const finished = Object.fromEntries(MATURE_EVIDENCE_PHASES
       .flatMap((phase) => typeof progress.done[phase] === 'string' ? [[phase, progress.done[phase]!]] : []))
+    const phaseTimes = Object.fromEntries(MATURE_EVIDENCE_PHASES
+      .flatMap((phase) => progress.stage_times?.[phase] ? [[phase, progress.stage_times[phase]!]] : []))
     const matureStrategyEvidence = await refreshMatureStrategyEvidenceBeforeScreener(env, triggerTime, runId, {
-      phase: stage, finished, startedAt: progress.mature_started_at,
+      phase: stage, finished, startedAt: progress.mature_started_at, phaseTimes,
     })
     console.log(`[Queue] Mature strategy evidence ${stage} refreshed before screener: ${matureStrategyEvidence}`)
     return finishFinalizeStage(env, triggerTime, runId, leaseOwner, stage, matureStrategyEvidence, progress)

@@ -801,3 +801,21 @@ def test_a_readable_worker_version_is_its_provenance_sha(monkeypatch, capsys):
     monkeypatch.setattr(urllib.request, 'urlopen',
                         lambda request, timeout: io.BytesIO(json.dumps({'provenance': {'sourceSha': sha}}).encode()))
     assert tool._worker_live_sha() == sha and capsys.readouterr().err == ''
+
+
+def test_kv_readback_waits_out_a_stale_edge_cached_value():
+    import r33_cutover_switch as tool
+    replies, now, sleeps = iter([['old']] * 3 + [['new']]), [0.0], []
+    def sleep(seconds):
+        sleeps.append(seconds); now[0] += seconds
+    assert tool._kv_readback_eventually('k', ['new'], read=lambda key: next(replies), clock=lambda: now[0], sleep=sleep)
+    assert sleeps == [5, 5, 5]
+
+
+def test_kv_readback_fails_once_the_window_passes():
+    import r33_cutover_switch as tool
+    now = [0.0]
+    def sleep(seconds):
+        now[0] += seconds
+    assert not tool._kv_readback_eventually('k', ['new'], read=lambda key: ['old'], clock=lambda: now[0], sleep=sleep)
+    assert now[0] == 90

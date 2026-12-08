@@ -525,3 +525,34 @@ test('(n) more gaps than the report lists: the cursor rewinds to the oldest unli
   assert.equal(fenced(g), 45)
   assert.equal(days.length, 45)
 })
+
+test('(h) board#519 A: an explicit no-entry day passes the plan gates; an empty day without the record does not', async () => {
+  const f = fixture()
+  const day = '2026-11-19'
+  f.stage(day, 'pipeline_execution', 'success')
+  // The screener funnel's own record of the empty L1 pool (l1EmptyPoolReason, PR #474); no recommendation rows.
+  const funnel = (entryDecision: string | undefined) => f.ops.sqlite.prepare(`INSERT OR REPLACE INTO screener_funnel_runs(run_id,date,status,metadata,created_at)
+    VALUES('screener-19',?,'success',?,'2026-11-19 13:40:00')`).run(day, JSON.stringify({ strategyCandidatePool: {
+      l1_empty_reason: 'bear_scope_zero_match', regime_family: 'bear', entry_decision: entryDecision, l1_seed_count: 0 } }))
+  funnel(undefined)
+  await assert.rejects(runPostPipelineCallbackChain(f.env, { runDate: day, upstreamRunId: run(day) } as any),
+    /l4_distribution_original_plan_closure_incomplete/)
+  funnel('no_new_entries')
+  for (const db of [f.ops, f.core]) db.statements.length = 0
+  const passed = await runPostPipelineCallbackChain(f.env, { runDate: day, upstreamRunId: run(day) } as any)
+    .then(() => 'returned', error => String(error?.message ?? error))
+  // Past both plan gates (the closure and the Paper-plan action authority) to the first lifecycle write,
+  // which this lease-less fixture cannot authorize.
+  assert.equal(passed, 'post_pipeline_stage_authority_missing')
+  // The no-entry reads are index searches.
+  for (const [name, db] of Object.entries({ ops: f.ops, core: f.core })) {
+    for (const sql of new Set(db.statements.filter(s => /screener_funnel_runs|COUNT\(\*\) AS n FROM daily_recommendations/.test(s)))) {
+      const plan = (db.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(day) as Array<{ detail: string }>).map(row => row.detail)
+      assert.deepEqual(plan.filter(detail => /^SCAN /.test(detail)), [], `${name} query must not scan: ${sql}`)
+    }
+  }
+  // A recommendation row vetoes the no-entry reading: nothing Paper could act on may exist that day.
+  f.recommend(day, 'A', 'l4_distribution', P1123)
+  await assert.rejects(runPostPipelineCallbackChain(f.env, { runDate: day, upstreamRunId: run(day) } as any),
+    /l4_distribution_original_plan_closure_incomplete/)
+})

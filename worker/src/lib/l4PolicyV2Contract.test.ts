@@ -105,12 +105,19 @@ async function run(): Promise<void> {
     [(o: any) => { o.market_proxy = 50 }, 'market_proxy'],
     [(o: any) => { o.market_proxy = null }, 'market_proxy'],
     [(o: any) => { o.market_proxy = ' 0050' }, 'market_proxy'],
+    // opb.arm_reference_exposure_cap (D1b, Wei 12/08): optional, in (0, 1], fail closed otherwise.
+    [(o: any) => { o.arm_reference_exposure_cap = 0 }, 'arm_reference_exposure_cap'],
+    [(o: any) => { o.arm_reference_exposure_cap = 1.2 }, 'arm_reference_exposure_cap'],
+    [(o: any) => { o.arm_reference_exposure_cap = '0.45' }, 'arm_reference_exposure_cap'],
+    [(o: any) => { o.arm_reference_exposure_cap = null }, 'arm_reference_exposure_cap'],
   ] as const) {
     assert.match(v2Errors(cfg => { v3(cfg); mutate(cfg.l4Distribution.opb) }).join(), new RegExp(`v3 OPB selection arms are invalid: ${field}`), field)
   }
   for (const proxy of ['0050', '006208', '0056', '00878']) assert.deepEqual(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.opb.market_proxy = proxy }), [], proxy)
   // A v3-only field: on a v2 OPB block it is rejected (Python validate_arms rejects it too).
   assert.match(v2Errors(cfg => { cfg.l4Distribution.opb.market_proxy = '0050' }).join(), /opb.market_proxy is a v3 OPB field/)
+  for (const reference of [0.45, 1]) assert.deepEqual(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.opb.arm_reference_exposure_cap = reference }), [], String(reference))
+  assert.match(v2Errors(cfg => { cfg.l4Distribution.opb.arm_reference_exposure_cap = 0.45 }).join(), /opb.arm_reference_exposure_cap is a v3 OPB field/)
   assert.deepEqual(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.opb.inert_counterfactual =
     { enabled: false, reference_exposure_cap: null, reference_name_cap: null } }), [])
 

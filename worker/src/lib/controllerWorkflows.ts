@@ -1,6 +1,4 @@
 export const GCP_DOMAIN_ORCHESTRATION_TASKS = [
-  'obsidian-daily',
-  'obsidian-sync',
   'regime-compute',
   'hmm-maintenance',
   'model-ic-full-check',
@@ -33,7 +31,6 @@ export {
   runArtifactAutoPromotion,
   runModelIcRollingRefresh,
   runModelIcFullCheck,
-  runObsidianDaily,
   runPaperActivePostmarketPromotion,
   runRegimeCompute,
   runHmmMaintenance,

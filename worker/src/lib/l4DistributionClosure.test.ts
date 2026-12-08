@@ -274,9 +274,20 @@ test('11-23: a scored holding outside the seed (locked, no row) is not expected;
     const {inspected,verified}=await verdicts(f.env)
     assert.equal(inspected.ready,true);assert.equal(verified,'verified');assert.equal(inspected.expectedRows,3)
   }
+  // R33: a held name outside the pool optimized on its projected E-hat (trimmed, never added) has no row either.
+  const projected=(f:ReturnType<typeof unscoredFixture>,weight:number,role='holding_outside_pool')=>rewritePlan(f,p=>{
+    p.targets.H={weight,current_weight:.05,locked:false,expected_return_gross:.01,r33:{role}};p.weights.H=weight
+    p.constraints.max_positions=4;p.proof.evaluated_candidate_count=Object.keys(p.targets).length})
+  {
+    const f=unscoredFixture();projected(f,.03)
+    const {inspected,verified}=await verdicts(f.env)
+    assert.equal(inspected.ready,true);assert.equal(verified,'verified');assert.equal(inspected.expectedRows,3)
+  }
   const cases:Array<[string,(f:ReturnType<typeof unscoredFixture>)=>void]>=[
     ['not locked',f=>rewritePlan(f,p=>{p.targets.H={weight:.05,current_weight:.05,locked:false,expected_return_gross:.01};p.weights.H=.05
       p.constraints.max_positions=4;p.proof.evaluated_candidate_count=Object.keys(p.targets).length})],
+    ['projected but added above current',f=>projected(f,.06)],
+    ['projected with a pool role',f=>projected(f,.03,'pool')],
     ['locked without a holding (weight 0)',f=>holdLocked(f,'H',.01,0,0)],
     ['unscored and not locked',f=>rewritePlan(f,p=>{p.targets.H={weight:0,current_weight:0,locked:false,expected_return_gross:null};p.weights.H=0
       p.proof.evaluated_candidate_count=Object.keys(p.targets).length})],

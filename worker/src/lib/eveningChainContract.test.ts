@@ -88,9 +88,8 @@ assert(
   'regime compute must verify same-date KV persistence and posterior surface before downstream stages',
 )
 assert(
-  controllerDailyWorkflows.includes('Controller /obsidian/daily HTTP ${res.status}') &&
-    !controllerDailyWorkflows.includes('return res.ok ? await res.json()'),
-  'obsidian sync must classify non-2xx controller responses as scheduler errors',
+  !controllerDailyWorkflows.includes('runObsidianDaily') && !controllerDailyWorkflows.includes('/obsidian/daily'),
+  'Obsidian sync is retired (12/2, FG-11g): the Worker must not keep a controller /obsidian/daily caller',
 )
 assert(updateOrchestrator.includes('refreshExpectedReturnServingState'), 'daily readiness must persist canonical expected-return serving state')
 assert(expectedReturnServingState.includes("'retired_incompatible'"), 'stale promoted artifacts must be explicitly retired from serving without rewriting evidence')
@@ -334,7 +333,7 @@ assert(
 assert(
   callbackRoutes.includes('queuePostVerifyStage') &&
     pipelineStageLease.includes("stage: 'post_verify_chain'"),
-  'verify callback must durably queue IC/adapt/report/obsidian through the date-level D1 stage owner',
+  'verify callback must durably queue IC/adapt/report through the date-level D1 stage owner',
 )
 
 const postMarketChain = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')

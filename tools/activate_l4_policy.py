@@ -9,7 +9,8 @@
                   section.key=JSON, add-only, policy unchanged). With no chain in --out and no
                   --continue-from it starts the chain at the live step (read-only KV/Worker reads);
                   otherwise it appends to the chain end / continues like prepare-change
-  prepare-opb     link that replaces the v2 relative-arms OPB block with the v3 block read from
+  prepare-opb     link that replaces the v2 relative-arms OPB block (or a v3 block, e.g. to add
+                  D1b arm_reference_exposure_cap) with the v3 block read from
                   --opb-file (every v3 knob written out in the file; nothing defaulted here; the
                   policy identity is recomputed). Starts at the live step / appends / continues
                   like prepare-risk
@@ -139,6 +140,24 @@ def risk_view_expectation(chain, start, target):
 WORKER_RISK_VIEW_TIMEOUT_S = 120.0
 WORKER_RISK_VIEW_INTERVAL_S = 5.0
 WORKER_RISK_VIEW_REQUEST_TIMEOUT_S = 15.0
+
+
+KV_READBACK_WINDOW_SECONDS = 90
+KV_READBACK_INTERVAL_SECONDS = 5
+
+
+def kv_readback_eventually(get, name, value, *, window=KV_READBACK_WINDOW_SECONDS,
+                           interval=KV_READBACK_INTERVAL_SECONDS, clock=time.monotonic, sleep=time.sleep):
+    """True once get(name) returns exactly `value`. The KV REST read is edge-cached for about a
+    minute after the last read, so a write that follows a read of the same key (the snapshot index,
+    trading:config) reads back the old value at first; read again until `window` has passed."""
+    deadline = clock() + window
+    while True:
+        if get(name) == {'http_status': 200, 'body': value}:
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(interval)
 
 
 def worker_risk_view_reader(call):
@@ -534,7 +553,7 @@ def main():
             method='PUT', body=value, headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']})
         if result['http_status'] != 200 or not result['body'].get('success'):
             raise RuntimeError('kv_write_failed:' + name)
-        if read(name) != value:
+        if not kv_readback_eventually(kv_get, name, value):
             raise RuntimeError('kv_readback_failed:' + name)
 
     at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')

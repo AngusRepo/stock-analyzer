@@ -1,10 +1,11 @@
 import fs from 'node:fs'
 
 const source = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')
-const blockStart = source.indexOf("'obsidian-sync', env => runObsidianDaily")
-const blockEnd = source.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask")
-if (blockStart < 0 || blockEnd <= blockStart) throw new Error('post-verify obsidian-sync task literal not found')
-const block = source.slice(blockStart, blockEnd)
-if (!block.includes('critical: false') || !block.includes('timeoutMs: 65_000')) {
-  throw new Error('Obsidian reporting must be timeout-bounded and non-critical for canonical post-verify closure')
+// Obsidian sync retired (Wei 12/2, FG-11g): the post-verify chain must not call the controller vault sync at all;
+// only the design-disabled skip receipt keeps the optional stage settled.
+if (source.includes('runObsidianDaily') || source.includes("liveTask('obsidian-sync'") || source.includes("runTask('obsidian-sync'")) {
+  throw new Error('Obsidian sync is retired: post-verify must not schedule or trigger obsidian-sync')
+}
+if (!source.includes("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')")) {
+  throw new Error('Retired obsidian-sync must still record its design-disabled skip receipt in every scope')
 }

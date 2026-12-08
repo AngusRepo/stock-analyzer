@@ -26,13 +26,18 @@ export type MatureEvidencePhase = typeof MATURE_EVIDENCE_PHASES[number]
 /** Platform cap on one queue consumer invocation; a stage started longer ago than this cannot still be running. */
 export const QUEUE_CONSUMER_WALL_LIMIT_MS = 15 * 60_000
 
+/** Wall-clock bounds of a stage's latest run; finished_at stays null until it finishes. */
+export type IndicatorFinalizeStageTime = { started_at: string | null; finished_at: string | null }
+
 export type IndicatorFinalizeProgress = {
-  /** Summary of each finished stage. */
+  /** Summary of each finished stage. Readers parse these strings; timings live in stage_times. */
   done: Partial<Record<IndicatorFinalizeStage, string>>
   /** The stage an owner has started and not finished. */
   current: { stage: IndicatorFinalizeStage; started_at: string } | null
   /** When the first mature-evidence phase started, for that stage's total duration. */
   mature_started_at: string | null
+  /** Per-stage start/finish, so each stage's wall time is readable from KV. Absent in records written before it. */
+  stage_times?: Partial<Record<IndicatorFinalizeStage, IndicatorFinalizeStageTime>>
   updated_at: string
 }
 
@@ -49,7 +54,53 @@ export function indicatorFinalizeProgressKey(triggerTime: string, runId: string)
 }
 
 export function emptyIndicatorFinalizeProgress(nowIso = new Date().toISOString()): IndicatorFinalizeProgress {
-  return { done: {}, current: null, mature_started_at: null, updated_at: nowIso }
+  return { done: {}, current: null, mature_started_at: null, stage_times: {}, updated_at: nowIso }
+}
+
+/** Marks a stage as started (its latest run, if it is retried). */
+export function markIndicatorFinalizeStageStarted(
+  progress: IndicatorFinalizeProgress, stage: IndicatorFinalizeStage, nowIso: string,
+): void {
+  progress.current = { stage, started_at: nowIso }
+  if (isMatureEvidencePhase(stage) && !progress.mature_started_at) progress.mature_started_at = nowIso
+  progress.stage_times = { ...progress.stage_times, [stage]: { started_at: nowIso, finished_at: null } }
+  progress.updated_at = nowIso
+}
+
+/** Records a finished stage: its summary in done (unchanged contract) and its finish time in stage_times. */
+export function markIndicatorFinalizeStageFinished(
+  progress: IndicatorFinalizeProgress, stage: IndicatorFinalizeStage, summary: string, nowIso: string,
+): void {
+  progress.done[stage] = summary.slice(0, 600)
+  const startedAt = progress.stage_times?.[stage]?.started_at
+    ?? (progress.current?.stage === stage ? progress.current.started_at : null)
+  progress.stage_times = { ...progress.stage_times, [stage]: { started_at: startedAt, finished_at: nowIso } }
+  progress.current = null
+  progress.updated_at = nowIso
+}
+
+function parseStageTimes(value: unknown): NonNullable<IndicatorFinalizeProgress['stage_times']> {
+  const output: NonNullable<IndicatorFinalizeProgress['stage_times']> = {}
+  if (!value || typeof value !== 'object') return output
+  for (const [stage, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!isIndicatorFinalizeStage(stage) || !raw || typeof raw !== 'object') continue
+    const time = raw as Record<string, unknown>
+    const startedAt = typeof time.started_at === 'string' ? time.started_at : null
+    const finishedAt = typeof time.finished_at === 'string' ? time.finished_at : null
+    if (startedAt || finishedAt) output[stage] = { started_at: startedAt, finished_at: finishedAt }
+  }
+  return output
+}
+
+/** The entry of the later run; on the same start, the one that finished. */
+function laterStageTime(
+  stored: IndicatorFinalizeStageTime | undefined, carried: IndicatorFinalizeStageTime | undefined,
+): IndicatorFinalizeStageTime | undefined {
+  if (!stored || !carried) return carried ?? stored
+  const storedStart = stored.started_at ?? ''
+  const carriedStart = carried.started_at ?? ''
+  if (storedStart !== carriedStart) return carriedStart > storedStart ? carried : stored
+  return carried.finished_at || !stored.finished_at ? carried : stored
 }
 
 /** First stage without a finished record; null once every stage is done. */
@@ -79,6 +130,7 @@ export function parseIndicatorFinalizeProgress(value: unknown): IndicatorFinaliz
       ? { stage: current.stage, started_at: current.started_at }
       : null,
     mature_started_at: typeof raw.mature_started_at === 'string' ? raw.mature_started_at : null,
+    stage_times: parseStageTimes(raw.stage_times),
     updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
   }
 }
@@ -90,10 +142,16 @@ export function mergeIndicatorFinalizeProgress(
 ): IndicatorFinalizeProgress {
   const base = stored ?? emptyIndicatorFinalizeProgress('')
   if (!carried) return base
+  const stageTimes: NonNullable<IndicatorFinalizeProgress['stage_times']> = {}
+  for (const stage of INDICATOR_FINALIZE_STAGES) {
+    const time = laterStageTime(base.stage_times?.[stage], carried.stage_times?.[stage])
+    if (time) stageTimes[stage] = time
+  }
   return {
     done: { ...base.done, ...carried.done },
     current: carried.current ?? base.current,
     mature_started_at: carried.mature_started_at ?? base.mature_started_at,
+    stage_times: stageTimes,
     updated_at: carried.updated_at > base.updated_at ? carried.updated_at : base.updated_at,
   }
 }

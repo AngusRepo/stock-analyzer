@@ -47,7 +47,9 @@ import {
   annotateCandidatesWithStrategySpecs,
 } from './screenerStrategyConsumer'
 import { getAdaptiveParamsForRegime } from './adaptiveConfig'
-import { readMarketRegimeState } from './marketRegimeState'
+import { l1EmptyPoolReason } from './l1EmptyPoolReason'
+import { hmmProvenanceShapeValid, readMarketRegimeState } from './marketRegimeState'
+import { HMM_INPUT_CONTRACT } from './marketRiskRuntime'
 import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyConfig'
 import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
@@ -76,7 +78,7 @@ import {
 } from './formal137FeatureMaterialization'
 import {
   deriveStockTechnicalDailyFeatures,
-  deriveStockTechnicalMarketRegime,
+  deriveStockTechnicalMarketBenchmark,
   materializeStockTechnicalStrategyScores,
 } from './stockTechnicalStrategyMaterialization'
 import {
@@ -3603,6 +3605,11 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       + ':source=' + (canonicalRegimeState?.source ?? 'missing'),
     )
   }
+  // Same HMM provenance the risk runtime requires (contract, feature date, model identity): a state tagged hmm
+  // without it is not an HMM publication.
+  if (!hmmProvenanceShapeValid(canonicalRegimeState, endDate, HMM_INPUT_CONTRACT)) {
+    throw new Error('screener_regime_hmm_provenance_unverified:expected=' + endDate)
+  }
   const adaptiveParams = await getAdaptiveParamsForRegime(env.KV, canonicalRegimeState.family)
   const screenerPolicy = resolveScreenerPolicy(cfg, adaptiveParams)
   const runId = resolveScreenerProducerRunId(endDate, options.producerRunId)
@@ -3896,7 +3903,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       [...rawFundamentalLoad.telemetry.canonicalErrors, ...rawFundamentalLoad.telemetry.revenueErrors].slice(0, 4).join(' | '),
     )
   }
-  const stockTechMarketRegime = deriveStockTechnicalMarketRegime(
+  // The L1 hard-veto family (today's HMM family, or its N-session hysteresis when
+  // trading:config.regimePolicy.l1VetoConfirmSessions > 1). The stock-technical market filters read the same family.
+  const regimePolicy = cfg.regimePolicy
+  const vetoConfirmSessions = l1VetoConfirmSessions(regimePolicy)
+  const l1Veto = vetoConfirmSessions <= 1
+    ? null
+    : await (await import('./l1RegimeVeto')).resolveL1VetoRegime(
+      databaseForDataDomain(env, 'market'), endDate, canonicalRegimeState.family, vetoConfirmSessions)
+  const vetoRegime = l1Veto ? l1Veto.regime : canonicalRegimeState.family
+  const stockTechMarketBenchmark = deriveStockTechnicalMarketBenchmark(
     universe.map(({ stockId, prices }) => (stockTechnicalLongData.prices.get(stockId) ?? prices).map((price) => ({
       date: price.date,
       open: price.open,
@@ -3974,7 +3990,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   )
   const finLabFactorNormalizationTelemetry = applyFinLabStyleFactorNormalization(scored)
   const stockTechnicalStrategyTelemetry = materializeStockTechnicalStrategyScores(scored, {
-    marketRegime: stockTechMarketRegime,
+    marketBenchmark: stockTechMarketBenchmark,
+    hmmRegimeFamily: vetoRegime,
   })
   const l0RawSignalCoverageAudit = buildL0RawSignalCoverageAudit(
     scored,
@@ -3993,7 +4010,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   debugLog.push(
     `[Step 1c2] stock technical strategy12 materialization: ` +
     `method=${stockTechnicalStrategyTelemetry.method} ` +
-    `market=${JSON.stringify(stockTechnicalStrategyTelemetry.marketRegime)} ` +
+    `market=${JSON.stringify(stockTechnicalStrategyTelemetry.marketBenchmark)} ` +
+    `regime_gate=${JSON.stringify(stockTechnicalStrategyTelemetry.regimeGate)} ` +
     `scores=${JSON.stringify(stockTechnicalStrategyTelemetry.scoreCoverage)} ` +
     `signals=${JSON.stringify(stockTechnicalStrategyTelemetry.signalCoverage)} ` +
     `unsupported=${JSON.stringify(stockTechnicalStrategyTelemetry.unsupported)}`,
@@ -4072,13 +4090,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     const currentRegime = canonicalRegimeState.family
     // REGIME-STRATEGY: trading:config.regimePolicy owns the L1 veto hysteresis N and per-strategy supported
     // regimes. N=1 and no supported-regime map (the defaults) keep today's family and the registry scope.
-    const regimePolicy = cfg.regimePolicy
-    const vetoConfirmSessions = l1VetoConfirmSessions(regimePolicy)
-    const l1Veto = vetoConfirmSessions <= 1
-      ? null
-      : await (await import('./l1RegimeVeto')).resolveL1VetoRegime(
-        databaseForDataDomain(env, 'market'), endDate, currentRegime, vetoConfirmSessions)
-    const vetoRegime = l1Veto ? l1Veto.regime : currentRegime
+    // regimePolicy / l1Veto / vetoRegime are resolved before the stock-technical materialization, which shares them.
     if (l1Veto) {
       debugLog.push(`[Step 2c] L1 regime veto hysteresis N=${l1Veto.sessions} hmm=${currentRegime} veto=${vetoRegime} history=${l1Veto.history}`)
     }
@@ -4962,8 +4974,10 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     )
   } else {
     finalCandidates = []
+    const emptyPool = l1EmptyPoolReason(selectionEvidence?.matrix ?? null, runtimeStrategyRegime)
     strategySelectionTelemetry = {
       ...(strategySelectionTelemetry ?? {}),
+      ...emptyPool,
       post_diversity_universe_count: afterIndustryLimit.length,
       sector_concentration_policy: 'evidence_only_no_candidate_mutation',
       layer1_breadth_count: 0,
@@ -4978,6 +4992,11 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       layer1_breadth_blocked_reason: 'no_formal_strategy_or_observe_evidence',
     }
     debugLog.push(`[Step 5] layer1 breadth empty; blocked score-ranked L1 fallback ${selectionTargetSize} baseline=${screenerPolicy.sizing.candidatePoolSize}`)
+    debugLog.push(
+      `[Step 5] l1_empty_reason=${emptyPool.l1_empty_reason} regime=${emptyPool.regime_family ?? 'missing'} ` +
+      `entry_decision=${emptyPool.entry_decision} in_scope_strategies=${emptyPool.in_scope_strategy_count} ` +
+      `in_scope_hits=${JSON.stringify(emptyPool.in_scope_hits_by_strategy)} out_of_scope_setup_hits=${emptyPool.out_of_scope_setup_hits}`,
+    )
   }
   const step5Msg = `[Step 5] ${scored.length} 瑼????璆凌${maxPerIndustry} ??${afterIndustryLimit.length} 瑼???coarse ${coarseQueueSize} ??${finalCandidates.length} 瑼???core target ${maxCandidates}`
   debugLog.push(step5Msg)

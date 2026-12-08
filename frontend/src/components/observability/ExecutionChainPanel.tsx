@@ -39,7 +39,7 @@ import {
 import type { SchedulerJob, SchedulerStatus } from '@/lib/api'
 import { buildAttemptAwareJobMap } from './executionChainAttemptState'
 import { attentionSkipReason, finalizerInterruptedReason } from '@/lib/schedulerDisplay'
-import StandaloneJobRegistry from './StandaloneJobRegistry'
+import StandaloneJobRegistry, { isRetiredRegistryJob } from './StandaloneJobRegistry'
 import JobRunTiming from './JobRunTiming'
 import DailyReadinessBoard from './DailyReadinessBoard'
 import { pipelinePreparationLabel, PipelinePhaseDetails, SchedulerStageCard } from '../SchedulerPipelineChain'
@@ -476,7 +476,7 @@ function stageDetails(job?: SchedulerJob): string[] {
 function formatUpdatedAt(value: number): string {
   if (!value) return 'waiting for API'
   return new Intl.DateTimeFormat('zh-TW', {
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
   }).format(new Date(value))
 }
 
@@ -509,8 +509,68 @@ function JobStatusSummary({ job, fallback }: { job?: SchedulerJob; fallback?: st
 }
 
 
+// 面板每個 scope 實際顯示的 job（attempt-aware、FinLab／Pipeline 分卡、收尾收據）；OBS 折疊帶徽章共用同一份。
+function scopeDisplayJobMap(jobMap: Map<string, SchedulerJob>, scope: ChainScope): Map<string, SchedulerJob> {
+  // Morning receipts belong to their own trade date, not the previous evening root attempt.
+  const attemptScope = scope.id === 'daily_readiness'
+    ? { ...scope, columns: scope.columns.filter(column => !column.some(id => PREMARKET_READINESS_IDS.has(id))) } : scope
+  const attemptAware = buildAttemptAwareJobMap(jobMap, attemptScope, inferOrchestratorStage)
+  const next = new Map(attemptAware)
+  if (scope.id === 'daily_readiness') {
+    finlabStageCards(next.get('finlab-v4-backfill')).forEach(job => next.set(job.id, job))
+    pipelineStageCards(jobMap.get('pipeline')).forEach(job => next.set(job.id, job))
+    const rootClosure = next.get('evening-chain')
+    if (rootClosure) {
+      next.set('evening-closure', eveningClosureDisplay(rootClosure))
+    }
+    const dispatchLabel = postcloseDispatchLabel(rootClosure)
+    next.forEach((job, id) => {
+      if (dailyPhaseForStage(id) === 'evidence') next.set(id, withPostcloseDispatchWait(job, dispatchLabel))
+    })
+  }
+  scopeExecutionStageIds(scope).forEach((id) => {
+    const definition = STAGES[id]
+    const job = next.get(id)
+    const upstream = definition?.dependsOn ? next.get(definition.dependsOn) : undefined
+    if (!job || !upstream || job.lastStatus !== 'sleep' || !['running', 'failed', 'waiting'].includes(upstream.lastStatus)) return
+    next.set(id, {
+      ...job,
+      lastStatus: 'waiting',
+      summary: `Waiting for ${definition.dependsOn} terminal callback`,
+      summaryZh: undefined,
+      statusScope: upstream.statusScope,
+      statusRunDate: upstream.statusRunDate,
+      displayNote: 'Callback-owned downstream stage has not started because its upstream owner is not complete.',
+    })
+  })
+  return next
+}
+
+function scopeDisplayStageIds(scope: ChainScope): string[] {
+  return scope.id === 'daily_readiness' ? scopeExecutionStageIds(scope).flatMap(expandFinlabStages).flatMap(expandPipelineStages) : scopeExecutionStageIds(scope)
+}
+
+/** 面板實際顯示的狀態：各 scope 的階段＋父層編排（attempt-aware），再加上獨立排程登記表裡顯示的 job（不含已退役）。 */
+export function chainDisplayStatuses(jobs: SchedulerJob[]): Array<{ id: string; status: VisualStatus }> {
+  const jobMap = new Map(jobs.map((job) => [job.id, job]))
+  const out: Array<{ id: string; status: VisualStatus }> = []
+  for (const scope of SCOPES) {
+    const display = scopeDisplayJobMap(jobMap, scope)
+    const ids = [...(scope.orchestratorId ? [scope.orchestratorId] : []), ...scopeDisplayStageIds(scope)]
+    for (const id of ids) {
+      const job = display.get(id)
+      if (job) out.push({ id, status: visualStatus(job) })
+    }
+  }
+  for (const job of jobs) {
+    // Same filter as StandaloneJobRegistry: a retired job is not shown, so it does not count either.
+    if (!MAPPED_JOB_IDS.has(job.id) && !isRetiredRegistryJob(job)) out.push({ id: job.id, status: visualStatus(job) })
+  }
+  return out
+}
+
 export function schedulerRefreshInterval(jobs?: SchedulerJob[]): number {
-  return jobs?.some((job) => job.lastStatus === 'running') ? 3_000 : 15_000
+  return jobs?.some((job) => job.lastStatus === 'running') ? 10_000 : 15_000
 }
 
 export default function ExecutionChainPanel({
@@ -519,12 +579,15 @@ export default function ExecutionChainPanel({
   dataUpdatedAt,
   apiError,
   governance,
+  visible = true,
 }: {
   jobs: SchedulerJob[]
   isFetching: boolean
   dataUpdatedAt: number
   apiError?: string | null
   governance?: SchedulerStatus['governance']
+  /** OBS 把面板放在折疊帶裡；收合時量不到寬度，展開時要重量一次。 */
+  visible?: boolean
 }) {
   const [scopeId, setScopeId] = useState<ChainScope['id']>('daily_readiness')
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -534,42 +597,8 @@ export default function ExecutionChainPanel({
 
   const jobMap = useMemo(() => new Map(jobs.map((job) => [job.id, job])), [jobs])
   const scope = SCOPES.find((item) => item.id === scopeId) ?? SCOPES[0]
-  const scopedJobMap = useMemo(() => {
-    // Morning receipts belong to their own trade date, not the previous evening root attempt.
-    const attemptScope = scope.id === 'daily_readiness'
-      ? { ...scope, columns: scope.columns.filter(column => !column.some(id => PREMARKET_READINESS_IDS.has(id))) } : scope
-    const attemptAware = buildAttemptAwareJobMap(jobMap, attemptScope, inferOrchestratorStage)
-    const next = new Map(attemptAware)
-    if (scope.id === 'daily_readiness') {
-      finlabStageCards(next.get('finlab-v4-backfill')).forEach(job => next.set(job.id, job))
-      pipelineStageCards(jobMap.get('pipeline')).forEach(job => next.set(job.id, job))
-      const rootClosure = next.get('evening-chain')
-      if (rootClosure) {
-        next.set('evening-closure', eveningClosureDisplay(rootClosure))
-      }
-      const dispatchLabel = postcloseDispatchLabel(rootClosure)
-      next.forEach((job, id) => {
-        if (dailyPhaseForStage(id) === 'evidence') next.set(id, withPostcloseDispatchWait(job, dispatchLabel))
-      })
-    }
-    scopeExecutionStageIds(scope).forEach((id) => {
-      const definition = STAGES[id]
-      const job = next.get(id)
-      const upstream = definition?.dependsOn ? next.get(definition.dependsOn) : undefined
-      if (!job || !upstream || job.lastStatus !== 'sleep' || !['running', 'failed', 'waiting'].includes(upstream.lastStatus)) return
-      next.set(id, {
-        ...job,
-        lastStatus: 'waiting',
-        summary: `Waiting for ${definition.dependsOn} terminal callback`,
-        summaryZh: undefined,
-        statusScope: upstream.statusScope,
-        statusRunDate: upstream.statusRunDate,
-        displayNote: 'Callback-owned downstream stage has not started because its upstream owner is not complete.',
-      })
-    })
-    return next
-  }, [jobMap, scope])
-  const stageIds = scope.id === 'daily_readiness' ? scopeExecutionStageIds(scope).flatMap(expandFinlabStages).flatMap(expandPipelineStages) : scopeExecutionStageIds(scope)
+  const scopedJobMap = useMemo(() => scopeDisplayJobMap(jobMap, scope), [jobMap, scope])
+  const stageIds = scopeDisplayStageIds(scope)
   const orchestratorJob = scope.orchestratorId ? scopedJobMap.get(scope.orchestratorId) : undefined
   const orchestratorStatus = visualStatus(orchestratorJob)
   const scopeJobs = stageIds.map((id) => scopedJobMap.get(id))
@@ -627,6 +656,10 @@ export default function ExecutionChainPanel({
 
   useEffect(() => {
     setSelectedId(currentId)
+  }, [scopeId, currentId])
+
+  useEffect(() => {
+    if (!visible) return
     const timer = window.setTimeout(() => {
       const viewport = viewportRef.current
       const stage = viewport?.querySelector<HTMLElement>(`[data-chain-stage="${currentId}"]`)
@@ -654,7 +687,7 @@ export default function ExecutionChainPanel({
       })
     }, 120)
     return () => window.clearTimeout(timer)
-  }, [scopeId, currentId])
+  }, [scopeId, currentId, visible])
 
   return (
     <section className={`obs-chain is-${scope.id}`} aria-labelledby="obs-chain-title">
@@ -671,7 +704,7 @@ export default function ExecutionChainPanel({
           <div className={`obs-chain__live-dot ${isFetching ? 'is-fetching' : ''}`} />
           <div>
             <strong>{apiError ? 'API unavailable' : isFetching ? 'Syncing callback state' : 'Callback sync active'}</strong>
-            <span className="sv-num">{apiError ?? `active 3s · idle 15s · ${formatUpdatedAt(dataUpdatedAt)}`}</span>
+            <span className="sv-num">{apiError ?? `active 10s · idle 15s · ${formatUpdatedAt(dataUpdatedAt)}`}</span>
           </div>
         </div>
       </div>

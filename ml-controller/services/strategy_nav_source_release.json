@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "69ba37270746a4e919d6f8bdd89104e8d910df9c",
-  "production_baseline_receipt_checksum": "669abd8095444f4a56893ca7ceed9e5a41ab32f7a7f2da99625b83bcef1ad913",
-  "prior_approval_checksum": "220534a6e07792bcddd79e87203d11dc231ef4ad1d0fb6f558721880daf54972",
-  "prior_configuration_checksum": "7f03707cf30ad38ea84609cc61a9a8875d62e1f19908356594264559d1a65b7d",
+  "production_baseline_source": "80a7120b9fbac593ef986ca2e5e2ea9b98f18d0e",
+  "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
+  "prior_approval_checksum": "984e04e948a3d8ee95d6718e27330971c3347c2069127b1a06081ee08f9dd3c5",
+  "prior_configuration_checksum": "25399ccd86e3a559df58e916b51a4152d0721911d5d18061693ce88807dc68b1",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "5884a4339561a254bf2714e88d2e34154460440ca4fcb9d5cd369c9b6a8549be",
@@ -35,8 +35,8 @@
       "l4_tabpack_median.py": "91917cb6185407027acdece3ed6173a59479a809828b6ec10072d3b59c27b925",
       "paper_strategy_mode.py": "15c283bbc24a667a23d37b247900a32c008771283a8dadf89543c53d9a164972",
       "l4_portfolio.py": "ed4d554b43c29372f0a7bf42a99ebd947d8e78fa23349beeae338207b5ee106b",
-      "l4_distribution_runtime.py": "8f6e1aec2f92ea65419eee5f67b26a1ee82a216794e2380030574e66cc533951",
-      "l4_distribution_context.py": "ef46ca301af91ea23baf5a4bc404236b0023144a2604750889136739a9b3bd21",
+      "l4_distribution_runtime.py": "234c41b43b84eda8221f8eabdb3b28c62f3c6bd780b9cde1b950e4cd6f7ac7f2",
+      "l4_distribution_context.py": "7c85546bca8baabdacde365eeb636dceba17485987f01a2157919e882b6dee17",
       "l4_risk_history.py": "036ab0a81d05931c0d48b59d1bff6177b71b8d4270d8cd85281466f38b0fede3",
       "l4_dated_risk.py": "f10c43919802a8e86b0fd15e8db744a411cf3a9c6e94a117add5b5fd1ce84ada",
       "l4_allocation_contract.py": "8c0ebcb0fee7ecda8f46eccfe70d18b39043b29ec701edf873f9283bbbd929c1",
@@ -44,7 +44,7 @@
       "l4_position_constraints.py": "21350e3f1c757107e0ffd8ec9fdb15894abe4f7b75638278a9ee66fa0d894f47",
       "l4_sealed_execution.py": "e6c4d36f17d5a75b1bdfdef833972090d3ee4f5c87c32c8aec277879440d39b0",
       "l4_execution_evidence.py": "46346b4c003e822b5dff719ccebfd8bcfe1577fafa00f6bf758d021559f5578d",
-      "l4_opb_selection.py": "b37e5a0f3d35e47ce5bc4bd4514332fd176f3a396d9338667013b3dc862105cb",
+      "l4_opb_selection.py": "566621dc1fa10d08664776454574aff3b932a443c7c948756d59264a23643a76",
       "l4_numeric_contract.py": "8328964aa3c15cdb0241945f3838097b7fce5c393049e5f2a454581999fb3203",
       "l4_opb_arm_replay.py": "48b27b909605fa1a27f0b21c32dce8594d646e18d17b19ff523845b2dcb83fbb",
       "forward_net_return.py": "8057de678399be65bf33d82254e640cef0aeb09c608dcd3c089f9c013e2f3eac",
@@ -96,14 +96,63 @@
       "r33_crossfit_serving.py": "2c7093e2e446552a8344821288f4bba85d9faa87ba7d8a7208264e6eed4950b7",
       "r33_calibration_job.py": "2340e08827ee482d45ca64609aea1e3fe85c3937437b5b3ba46b19bc95f95ada",
       "r33_serving_inputs.py": "47a818f1362602fa27e7d93406059dc7adfc382061098f81f9455f65e9507f33",
-      "r33_cutover.py": "793240c3b91af7c09aaffa759546375f6743bcf3a641c958fbaeb51b7ca7aca9",
+      "r33_cutover.py": "78b8f3cfc06e4589c30226205184f47b6047f9075eadd85969d5dd3155073939",
       "l4_extreme_vol_admission.py": "b502116f1a3725eff0fb4eabc032777cf91def65be57a8065ba8e73bdcc0a5a8",
       "alpha_model_roster.py": "ba91b5350e52dcd02c4693408a7466cd0f531e8a99a4cf3284fa9cf4b58c57c6"
     }
   },
-  "execution_owner_version": "native-paper-v1:108342a78a72eadbb750d59399b23e59d50d581ef1fc1ae010d0f344017f2460",
+  "execution_owner_version": "native-paper-v1:9527b9def54b12c1bc106902589c04473e2c17ac1e3d14757bcdeafa4edd01ad",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "retired_execution_variables": {
-    "FINLAB_L5_ODD_LOT_MAX_QUOTE_AGE_MS": "10000"
-  }
+  "policy_activations": [
+    {
+      "schema_version": "l4-policy-opb-schema-change-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "opb": {
+        "arm_reference_exposure_cap": 0.45,
+        "arms": [
+          {
+            "id": "base"
+          },
+          {
+            "id": "alpha_tilt",
+            "risk_aversion": 0.5
+          },
+          {
+            "id": "ridge",
+            "l2_penalty": 0.02
+          },
+          {
+            "id": "risk_tilt",
+            "risk_aversion": 8.0
+          }
+        ],
+        "critical_value_simulations": 20000,
+        "cutover_warm_start": {
+          "enabled": true,
+          "max_observations": 60
+        },
+        "enabled": true,
+        "family_error_rate": 0.1,
+        "hac_lag_sessions": 2,
+        "inert_counterfactual": {
+          "enabled": false,
+          "reference_exposure_cap": null,
+          "reference_name_cap": null
+        },
+        "market_proxy": "0050",
+        "min_exposure_ratio": 0.3,
+        "reward": "exposure_normalized_market_neutral_daily_v1",
+        "reward_half_life_observations": 20.0,
+        "reward_window_observations": 60,
+        "schema_version": "l4-opb-selection-arms-v3"
+      },
+      "previous_policy_checksum": "afd715c0c4ebb3e9741373290723afc99504f2dbbac3569ea6ab9f5315c1abfd",
+      "next_policy_checksum": "779a6d77b8bd6d3210e497e9e73f5870aaee809350e7081858bdd1280f95ccd0",
+      "next_policy_identity": "c43aee479d2dc5d562c3c343c7c1409aa6f291ee651bc661a51e6d9097ae97d3",
+      "engineering_receipt_checksum": "dcf243aa8366cfb87893093dc057d240a0d96c72f3b426c56a43feec13e68b1a",
+      "source_reference": "Wei 2026-12-08 AskUserQuestion: go，現在開始，照 runbook 一路做 (Recommended)"
+    }
+  ]
 }

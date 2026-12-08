@@ -1,0 +1,12 @@
+-- predictions.signal_raw: the raw ensemble signal (BUY / HOLD / NO_SIGNAL ...), kept beside
+-- trade_signal, whose CHECK allows only buy/sell/hold. The Worker and the controller write and read
+-- it, and prod learning-db has it (TEXT, nullable, no default, last column after created_at): it came
+-- with the copy from stockvision-db, where flat migration_trade_signal_expand.sql added it. Neither
+-- 0001_learning_baseline.sql nor domain-schemas/learning.sql declared it, so a learning database
+-- built from the repo had no signal_raw.
+-- Prod records this file instead of running it (the ALTER would fail on the existing column):
+-- `python tools/d1/migrations.py status --db learning` finds the column in the live DDL and reports
+-- applied_unrecorded, which the CD D1 gate accepts; `record --db learning --execute` writes the
+-- d1_migrations row. Record it before the next `apply`: apply refuses an applied_unrecorded file
+-- that sits after a pending one.
+ALTER TABLE predictions ADD COLUMN signal_raw TEXT;

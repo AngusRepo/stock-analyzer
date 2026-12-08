@@ -1,11 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:108342a78a72eadbb750d59399b23e59d50d581ef1fc1ae010d0f344017f2460",
+  "execution_owner_version": "native-paper-v1:9527b9def54b12c1bc106902589c04473e2c17ac1e3d14757bcdeafa4edd01ad",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-06 AskUserQuestion: 改晚上一次 re-pin，趕不上就 12/08 切; #451 一起上; go，commit＋組 release/train-20261206; 單檔上限 26.3%×E",
+  "authorization": "Wei 2026-12-08 AskUserQuestion: go，現在開始，照 runbook 一路做 (Recommended)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261206"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261208",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:repin-20261208-p1"
+  ]
 }

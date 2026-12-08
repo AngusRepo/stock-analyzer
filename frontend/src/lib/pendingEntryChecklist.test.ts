@@ -78,3 +78,14 @@ test('S weak/trigger cards show raw evidence and bounded recovery clock',async()
  assert.equal(checklistEvidence({or15:s} as any,160000).conditions.window,true)
  assert.equal(checklistEvidence({or15:s} as any,1900000).conditions.window,false)
 })
+
+test('weak_waiting gauge follows the latest block, not the frozen first signal',async()=>{
+ const {checklistNumbers,checklistBullet}=await import('./pendingEntryChecklist')
+ // 3211 on 2026-12-08: first signal 5.00/5.40 (93%), latest 10:05 block 2.00/2.55.
+ const atr={policy:'atr5-sma-second-breakout-s-v2',status:'weak_waiting',firstDelta:5,firstThreshold:5.4,delta:2,threshold:2.55,priorHigh:184.5,evaluatedMs:Date.parse('2026-12-08T10:10:00+08:00')}
+ const bullet=checklistBullet('atr_once',{atr_once:atr} as any)!
+ assert.equal(bullet.actual,'2.00'); assert.equal(bullet.threshold,'2.55'); assert.equal(bullet.gap,'78%'); assert.equal(bullet.pass,false)
+ assert.match(checklistNumbers('atr_once',{atr_once:atr} as any),/delta 5.00 ≤ 門檻 5.40.*最新 10:05:00 根 delta 2.00 ／ 門檻 2.55.*收盤 > 184.50/)
+ const firstOnly={policy:'atr5-sma-second-breakout-s-v2',status:'weak_waiting',firstDelta:5,firstThreshold:5.4}
+ assert.equal(checklistBullet('atr_once',{atr_once:firstOnly} as any)!.gap,'93%')
+})

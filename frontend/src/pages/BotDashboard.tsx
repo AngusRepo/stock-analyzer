@@ -6,7 +6,7 @@ import { visiblePendingBuys, debateObservationLabel, positionL4View } from '@/li
  * Design: Dark Mode + Mobile-first, inspired by FreqUI + 3Commas
  * Sections: Portfolio Summary → Signals → Positions → Trade History → Bot Status
  */
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
@@ -14,12 +14,14 @@ import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } fro
 import { useAuth } from '@/_core/hooks/useAuth'
 import { Badge } from '@/components/ui/badge'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight } from 'lucide-react'
+import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
 import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
 import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
+import { RealizedPnlHistogramCard } from '@/components/RealizedPnlHistogramCard'
+import { computeCapitalWaterline, computePositionPriceRuler, groupSplitOrderFills, parseIntradayGateBuckets } from '@/lib/botWorkbenchView'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
 import { SwingExitAxis } from '@/components/SwingExitAxis'
@@ -241,35 +243,80 @@ function PortfolioSummary() {
     { label: 'Sharpe', val: !valuationPending && !pnlUnavailable && sharpe30d != null ? sharpe30d.toFixed(2) : '—', sub: valuationPending ? '待估值' : pnlUnavailable ? pnlSub : '30 日', cls: !valuationPending && sharpe30d != null ? 'text-foreground' : 'text-muted-foreground' },
   ]
 
-  // 和交易室上方同一種 KPI 列：無框、細線分格、標題 11px／數字 16px。
+  const waterline = computeCapitalWaterline({
+    positionValue,
+    cash,
+    netUnsettledSettlement,
+    totalAssets,
+  })
+  const WATERLINE_COLOR: Record<'position' | 'cash' | 'unsettled', string> = {
+    position: 'var(--primary)',
+    cash: 'var(--muted-foreground)',
+    unsettled: 'var(--warn)',
+  }
+
+  // 和交易室上方同一種 KPI 列：無框、細線分格、標題 11px／數字 16px；上方附資金水位堆疊條。
   return (
-    <div className="grid grid-cols-2 sm:flex sm:flex-wrap">
-      <Kpi label="總資產" className="col-span-2" sub={assetSub}>
-        <span className="text-foreground">{valuationPending ? 'NAV 待估值' : `$${fmt(totalAssets)}`}</span>
-        {totalReturn != null && <span className={`ml-2 text-sm ${pctClass(totalReturn)}`}>{`${totalReturn >= 0 ? '+' : ''}${(totalReturn * 100).toFixed(2)}%`}</span>}
-      </Kpi>
-      {metrics.map(m => (
-        <Kpi key={m.label} label={m.label} sub={m.sub}><span className={m.cls}>{m.val}</span></Kpi>
-      ))}
-      <Kpi label="vs 0050" sub={pnlUnavailable ? pnlSub : '含息調整價'}>
-        <span className="flex gap-3 text-xs font-normal">
-          {[{ l: '週', w: beatsBenchmark(retWeek, bmWeek) }, { l: '月', w: beatsBenchmark(retMonth, bmMonth) }, { l: '季', w: beatsBenchmark(retQuarter, bmQuarter) }].map(b => (
-            <span key={b.l} className="flex items-center gap-1"><span className="text-muted-foreground">{b.l}</span><WinLossBadge win={b.w} /></span>
-          ))}
-        </span>
-      </Kpi>
-      <Kpi label="近期報酬" sub="週 · 月 · 季">
-        <span className="flex flex-wrap gap-x-2 gap-y-0.5 text-sm">
-          {[retWeek, retMonth, retQuarter].map((v, i) => (
-            <span key={i} className={`whitespace-nowrap ${v != null ? pctClass(v) : 'text-muted-foreground'}`}>{v != null ? `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%` : '—'}</span>
-          ))}
-        </span>
-      </Kpi>
-      {valuationPending && (
-        <div className="col-span-2 w-full border-t border-border px-4 py-1.5 text-xs text-warn">
-          權利尚無可靠市價；資產區間 ${fmt(positionSummary.nav_lower_bound)}–${fmt(positionSummary.nav_upper_bound)}。不是已實現損失，也不計晉級證據。
+    <div>
+      {waterline.hasData && (
+        <div className="border-b border-border px-4 py-2.5">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground sv-num">
+            <span>資金水位（持倉市值 / 可用現金{netUnsettledSettlement !== 0 ? ' / 未交割在途' : ''}）</span>
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+              {waterline.segments.map((seg) => (
+                <span key={seg.key} className="inline-flex items-center gap-1 whitespace-nowrap">
+                  <i className="inline-block h-2 w-2 rounded-sm" style={{ background: WATERLINE_COLOR[seg.key] }} />
+                  {seg.label} <b className="text-foreground">{seg.pct.toFixed(0)}%</b>
+                  <span>
+                    {seg.key === 'unsettled' ? formatSignedTwd(Math.round(seg.signedAmount)) : `$${fmt(Math.round(seg.amount))}`}
+                  </span>
+                </span>
+              ))}
+            </span>
+          </div>
+          <div
+            className="flex h-2 overflow-hidden rounded-sm bg-muted"
+            role="img"
+            aria-label={waterline.segments.map((seg) => `${seg.label} ${seg.pct.toFixed(0)}%`).join('、')}
+          >
+            {waterline.segments.map((seg) => (
+              <div
+                key={seg.key}
+                style={{ width: `${seg.pct}%`, background: WATERLINE_COLOR[seg.key] }}
+                title={`${seg.label} ${seg.pct.toFixed(1)}%`}
+              />
+            ))}
+          </div>
         </div>
       )}
+      <div className="grid grid-cols-2 sm:flex sm:flex-wrap">
+        <Kpi label="總資產" className="col-span-2" sub={assetSub}>
+          <span className="text-foreground">{valuationPending ? 'NAV 待估值' : `$${fmt(totalAssets)}`}</span>
+          {totalReturn != null && <span className={`ml-2 text-sm ${pctClass(totalReturn)}`}>{`${totalReturn >= 0 ? '+' : ''}${(totalReturn * 100).toFixed(2)}%`}</span>}
+        </Kpi>
+        {metrics.map(m => (
+          <Kpi key={m.label} label={m.label} sub={m.sub}><span className={m.cls}>{m.val}</span></Kpi>
+        ))}
+        <Kpi label="vs 0050" sub={pnlUnavailable ? pnlSub : '含息調整價'}>
+          <span className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-xs font-normal">
+            {[{ l: '週', w: beatsBenchmark(retWeek, bmWeek) }, { l: '月', w: beatsBenchmark(retMonth, bmMonth) }, { l: '季', w: beatsBenchmark(retQuarter, bmQuarter) }].map(b => (
+              <span key={b.l} className="inline-flex items-center gap-1 whitespace-nowrap"><span className="text-muted-foreground">{b.l}</span><WinLossBadge win={b.w} /></span>
+            ))}
+          </span>
+        </Kpi>
+        <Kpi label="近期報酬" sub="週 · 月 · 季">
+          <span className="flex flex-wrap gap-x-2 gap-y-0.5 text-sm">
+            {[retWeek, retMonth, retQuarter].map((v, i) => (
+              <span key={i} className={`whitespace-nowrap ${v != null ? pctClass(v) : 'text-muted-foreground'}`}>{v != null ? `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%` : '—'}</span>
+            ))}
+          </span>
+        </Kpi>
+        {valuationPending && (
+          <div className="col-span-2 w-full border-t border-border px-4 py-1.5 text-xs text-warn">
+            權利尚無可靠市價；資產區間 ${fmt(positionSummary.nav_lower_bound)}–${fmt(positionSummary.nav_upper_bound)}。不是已實現損失，也不計晉級證據。
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -528,7 +575,7 @@ function formatTaiwanShareLots(sharesInput: unknown): string {
   return `${oddLotShares.toLocaleString('zh-TW')}股`
 }
 
-function PositionsTable({ quotesQuery }: { quotesQuery: PaperDisplayQuotesQuery }) {
+function PositionsTable({ quotesQuery, onSelectSymbol }: { quotesQuery: PaperDisplayQuotesQuery; onSelectSymbol?: (symbol: string) => void }) {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['paper', 'positions'],
     queryFn: paperApi.positions,
@@ -604,11 +651,20 @@ function PositionsTable({ quotesQuery }: { quotesQuery: PaperDisplayQuotesQuery 
           const lots = formatTaiwanShareLots(shares)
           const pnlPct = entry > 0 ? (current - entry) / entry : 0
           const pnlAmt = (current - entry) * shares
+          const marketValue = current * shares
           const costBasis = entry * shares
+          const dayRefPrice = finiteNumber(live?.reference_price)
+          const dayChangePct = dayRefPrice != null && dayRefPrice > 0 ? ((current - dayRefPrice) / dayRefPrice) * 100 : null
+          const dayPnlAmt = dayRefPrice != null && dayRefPrice > 0 ? (current - dayRefPrice) * shares : null
           const lifecycleBadge = formatCanonicalTradeLifecycleBadge(p.canonical_trade_lifecycle, p.swing_exit)
           const riskPlan = formatPositionRiskPlan(p)
           const l4 = positionL4View(p.l4_assessment)
           const swingView = riskPlan.swingExit?.ok ? riskPlan.swingExit : null
+          const stopPrice = finiteNumber(riskPlan.stop)
+          const targetPrice = finiteNumber(riskPlan.tp2 ?? riskPlan.tp1)
+          const priceRuler = swingView
+            ? null
+            : computePositionPriceRuler({ stop: stopPrice, entry, current, target: targetPrice })
           const ehat = positionEhatView(p, positionDisplayNow)
           const riskContractBadge = lifecycleBadge
           totalUnrealized += pnlAmt
@@ -635,13 +691,34 @@ function PositionsTable({ quotesQuery }: { quotesQuery: PaperDisplayQuotesQuery 
             <div key={p.symbol} className="px-4 py-3">
               <div className={`grid grid-cols-2 gap-x-4 gap-y-2 md:items-baseline md:gap-y-0 ${POSITION_COLS}`}>
                 <PosCell label="標的">
-                  <span className="sv-num font-medium text-foreground">{p.symbol}</span> <span className="text-foreground">{p.name}</span>
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span className="sv-num font-medium text-foreground">{p.symbol}</span>
+                    <span className="text-foreground">{p.name}</span>
+                    {onSelectSymbol && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectSymbol(p.symbol)}
+                        className="rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                        title={`查看 ${p.symbol} K 線`}
+                      >
+                        K線 ↗
+                      </button>
+                    )}
+                  </div>
                   {!swingView && daysHeld != null && <div className="text-xs text-muted-foreground">持有 {daysHeld} 天</div>}
                 </PosCell>
-                <PosCell label="股數" className="md:text-right"><span className="sv-num">{lots}</span></PosCell>
+                <PosCell label="股數" className="md:text-right">
+                  <span className="sv-num">{lots}</span>
+                  <div className="sv-num text-xs text-muted-foreground">市值 ${fmt(Math.round(marketValue))}</div>
+                </PosCell>
                 <PosCell label="含費均成本" className="md:text-right"><span className="sv-num">${fmt(entry, 2)}</span></PosCell>
                 <PosCell label="現價" className="md:text-right">
                   <span className="sv-num">${fmt(current, 2)}</span>
+                  {dayChangePct != null && dayPnlAmt != null && (
+                    <div className={`sv-num text-xs ${pctClass(dayChangePct)}`}>
+                      今日 {formatSignedPct(dayChangePct, 2)} · {formatSignedTwd(Math.round(dayPnlAmt))}
+                    </div>
+                  )}
                   <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
                     <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
                     {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
@@ -686,19 +763,78 @@ function PositionsTable({ quotesQuery }: { quotesQuery: PaperDisplayQuotesQuery 
                   {swingView ? (
                     <div className="mt-1"><SwingExitAxis view={swingView} cost={entry} current={current} /></div>
                   ) : (
-                    <div className="mt-1 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                      {exitCells.map((c) => (
-                        <div key={c.k} className="min-w-0 rounded bg-muted/40 px-2 py-1">
-                          <div className="text-muted-foreground">{c.k}</div>
-                          <div className={`sv-num text-[0.8125rem] font-medium ${c.tone}`}>{c.v}</div>
-                          {c.sub && <div className="mt-0.5 break-words text-muted-foreground">{c.sub}</div>}
-                        </div>
-                      ))}
-                      {riskPlan.tpSource && (
-                        <div className="col-span-full min-w-0 rounded bg-muted/40 px-2 py-1">
-                          <span className="text-muted-foreground">來源 </span><span className="[overflow-wrap:anywhere]">{riskPlan.tpSource}</span>
+                    <div className="mt-1 space-y-2">
+                      {priceRuler && (
+                        <div className="rounded bg-muted/40 px-2.5 py-2">
+                          <svg
+                            viewBox="0 0 280 28"
+                            className="block h-7 w-full"
+                            role="img"
+                            aria-label={`價格尺：成本 ${fmt(entry, 2)}、現價 ${fmt(current, 2)}`}
+                          >
+                            <line x1={8} x2={272} y1={14} y2={14} className="stroke-border" strokeWidth={3} strokeLinecap="round" />
+                            {priceRuler.stopPct != null && (
+                              <line
+                                x1={8 + (priceRuler.stopPct / 100) * 264}
+                                x2={8 + (priceRuler.stopPct / 100) * 264}
+                                y1={6}
+                                y2={22}
+                                stroke="var(--fail)"
+                                strokeWidth={2}
+                              />
+                            )}
+                            {priceRuler.targetPct != null && (
+                              <line
+                                x1={8 + (priceRuler.targetPct / 100) * 264}
+                                x2={8 + (priceRuler.targetPct / 100) * 264}
+                                y1={6}
+                                y2={22}
+                                stroke="var(--ok)"
+                                strokeWidth={2}
+                              />
+                            )}
+                            <line
+                              x1={8 + (priceRuler.entryPct / 100) * 264}
+                              x2={8 + (priceRuler.entryPct / 100) * 264}
+                              y1={5}
+                              y2={23}
+                              stroke="var(--foreground)"
+                              strokeWidth={2}
+                            />
+                            <circle
+                              cx={8 + (priceRuler.currentPct / 100) * 264}
+                              cy={14}
+                              r={4.5}
+                              fill={pnlAmt >= 0 ? 'var(--up)' : 'var(--down)'}
+                              stroke="var(--card)"
+                              strokeWidth={1.5}
+                            />
+                          </svg>
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 sv-num text-xs text-muted-foreground">
+                            <span className="text-fail">
+                              {stopPrice != null ? `停損 $${fmt(stopPrice, 2)}${priceRuler.distToStopPct != null ? ` (${formatSignedPct(priceRuler.distToStopPct, 1)})` : ''}` : '無停損'}
+                            </span>
+                            <span>白線成本 · 圓點現價</span>
+                            <span className="text-ok">
+                              {targetPrice != null ? `目標 $${fmt(targetPrice, 2)}${priceRuler.distToTargetPct != null ? ` (${formatSignedPct(priceRuler.distToTargetPct, 1)})` : ''}` : '無目標價'}
+                            </span>
+                          </div>
                         </div>
                       )}
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                        {exitCells.map((c) => (
+                          <div key={c.k} className="min-w-0 rounded bg-muted/40 px-2 py-1">
+                            <div className="text-muted-foreground">{c.k}</div>
+                            <div className={`sv-num text-[0.8125rem] font-medium ${c.tone}`}>{c.v}</div>
+                            {c.sub && <div className="mt-0.5 break-words text-muted-foreground">{c.sub}</div>}
+                          </div>
+                        ))}
+                        {riskPlan.tpSource && (
+                          <div className="col-span-full min-w-0 rounded bg-muted/40 px-2 py-1">
+                            <span className="text-muted-foreground">來源 </span><span className="[overflow-wrap:anywhere]">{riskPlan.tpSource}</span>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -798,6 +934,7 @@ function TrajectorySection() {
 function TradeHistory() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(TRADE_HISTORY_MIN_PAGE_SIZE)
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({})
   const { data, isLoading, isError, isPlaceholderData, refetch } = useQuery({
     queryKey: ['paper', 'orders', 'history', page, pageSize],
     queryFn: () => paperApi.orders(pageSize, page),
@@ -806,7 +943,11 @@ function TradeHistory() {
     placeholderData: (previous) => previous,
   })
   const orders = paperOrdersFromPayload(data)
+  const groupedOrders = useMemo(() => groupSplitOrderFills(orders), [orders])
   const hasRows = orders.length > 0
+  const toggleGroup = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }))
+  }
   // 桌機寬（xl）左欄與右欄等高：表格區塊吃掉剩下的高度，筆數跟著空間走；手機與平板固定 10 筆。
   const fillRef = useRef<HTMLDivElement | null>(null)
   const tableRef = useRef<HTMLTableElement | null>(null)
@@ -894,43 +1035,112 @@ function TradeHistory() {
           </tr>
         </thead>
         <tbody>
-          {orders.map((o: any, i: number) => {
-            const isBuy = o.side === 'buy'
-            const realized = realizedPnlFromOrder(o)
+          {groupedOrders.map((group, idx) => {
+            const o = group.primaryOrder
+            const isBuy = group.side === 'buy'
+            const isOpen = Boolean(expandedGroups[group.groupKey])
             const noteView = humanOrderReason(o)
+            const childRealized = group.isGrouped
+              ? group.children.map((c: any) => realizedPnlFromOrder(c))
+              : [realizedPnlFromOrder(o)]
+            const allHaveRealized = childRealized.every((r) => r != null)
+            const realized = !isBuy && allHaveRealized
+              ? {
+                  pnl: childRealized.reduce((sum, r) => sum + (r?.pnl ?? 0), 0),
+                  pct: group.isGrouped ? null : (childRealized[0]?.pct ?? null),
+                }
+              : null
+
             return (
-              <tr key={o.id ?? i} className="border-b border-border/50 hover:bg-muted/30">
-                <td data-label="時間" className="px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground sv-num sm:whitespace-nowrap">
-                  {formatTwOrderTime(o.created_at)}
-                </td>
-                <td data-label="股票" className="px-1 py-1.5 sm:px-2">
-                  <span className="sv-num text-foreground">{o.symbol}</span>
-                  <span className="block text-xs text-muted-foreground sm:ml-1 sm:inline">{o.name}</span>
-                </td>
-                <td data-label="方向" className="px-1 py-1.5 sm:px-2">
-                  <span className={`inline-flex items-center text-xs font-medium ${isBuy ? 'text-up' : 'text-down'}`}>
-                    {isBuy ? <ArrowUpRight className="w-3 h-3 mr-0.5" /> : <ArrowDownRight className="w-3 h-3 mr-0.5" />}
-                    {isBuy ? '買進' : '賣出'}
-                  </span>
-                </td>
-                <td data-label="股數" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">{fmt(o.shares)}</td>
-                <td data-label="價格" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">${fmt(o.price, 2)}</td>
-                <td data-label="已實現" className="px-1 py-1.5 sm:px-2 text-right sv-num">
-                  {isBuy ? (
-                    <span className="text-muted-foreground">—</span>
-                  ) : realized ? (
-                    <span className={`sm:whitespace-nowrap ${pctClass(realized.pnl)}`}>
-                      {formatSignedTwd(Math.round(realized.pnl))}
-                      {realized.pct != null && <span className="block text-xs sm:ml-1 sm:inline">{realized.pct >= 0 ? '+' : ''}{realized.pct.toFixed(2)}%</span>}
+              <Fragment key={group.isGrouped ? group.groupKey : (o.id ?? idx)}>
+                <tr
+                  className={`border-b border-border/50 hover:bg-muted/30 ${group.isGrouped ? 'cursor-pointer' : ''}`}
+                  onClick={group.isGrouped ? () => toggleGroup(group.groupKey) : undefined}
+                >
+                  <td data-label="時間" className="px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground sv-num sm:whitespace-nowrap">
+                    {formatTwOrderTime(group.latestCreatedAt)}
+                  </td>
+                  <td data-label="股票" className="px-1 py-1.5 sm:px-2">
+                    <span className="inline-flex flex-wrap items-center gap-1">
+                      {group.isGrouped && (
+                        <button
+                          type="button"
+                          aria-expanded={isOpen}
+                          aria-label={`${isOpen ? '收合' : '展開'} ${group.symbol} ${group.fillCount} 筆拆單`}
+                          onClick={(e) => { e.stopPropagation(); toggleGroup(group.groupKey) }}
+                          className="inline-flex items-center text-muted-foreground hover:text-foreground"
+                        >
+                          {isOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                      <span className="sv-num text-foreground">{group.symbol}</span>
+                      <span className="block text-xs text-muted-foreground sm:inline">{group.name}</span>
+                      {group.isGrouped && (
+                        <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-xs text-muted-foreground sv-num">
+                          {group.fillCount} 筆拆單
+                        </span>
+                      )}
                     </span>
-                  ) : (
-                    <span className="text-xs text-warn" title="這筆賣出缺成本或成交資料，還算不出已實現損益">待補</span>
-                  )}
-                </td>
-                <td data-label="原因" className="sv-stack-wide px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground md:min-w-[220px] break-words">
-                  {noteView.text}
-                </td>
-              </tr>
+                  </td>
+                  <td data-label="方向" className="px-1 py-1.5 sm:px-2">
+                    <span className={`inline-flex items-center text-xs font-medium ${isBuy ? 'text-up' : 'text-down'}`}>
+                      {isBuy ? <ArrowUpRight className="w-3 h-3 mr-0.5" /> : <ArrowDownRight className="w-3 h-3 mr-0.5" />}
+                      {isBuy ? '買進' : '賣出'}
+                    </span>
+                  </td>
+                  <td data-label="股數" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">{fmt(group.totalShares)}</td>
+                  <td data-label="價格" className="px-1 py-1.5 sm:px-2 text-right sv-num text-foreground/80">
+                    ${fmt(group.weightedAvgPrice, 2)}
+                    {group.isGrouped && <span className="ml-1 text-xs text-muted-foreground">均</span>}
+                  </td>
+                  <td data-label="已實現" className="px-1 py-1.5 sm:px-2 text-right sv-num">
+                    {isBuy ? (
+                      <span className="text-muted-foreground">—</span>
+                    ) : realized ? (
+                      <span className={`sm:whitespace-nowrap ${pctClass(realized.pnl)}`}>
+                        {formatSignedTwd(Math.round(realized.pnl))}
+                        {realized.pct != null && <span className="block text-xs sm:ml-1 sm:inline">{realized.pct >= 0 ? '+' : ''}{realized.pct.toFixed(2)}%</span>}
+                      </span>
+                    ) : (
+                      <span className="text-xs text-warn" title="這筆賣出缺成本或成交資料，還算不出已實現損益">待補</span>
+                    )}
+                  </td>
+                  <td data-label="原因" className="sv-stack-wide px-1 py-1.5 sm:px-2 text-[0.8125rem] text-muted-foreground md:min-w-[220px] break-words">
+                    {noteView.text}
+                    {group.isGrouped && (
+                      <span className="ml-2 text-xs text-primary">{isOpen ? '▲ 收合細筆' : `▼ 展開 ${group.fillCount} 筆`}</span>
+                    )}
+                  </td>
+                </tr>
+                {group.isGrouped && isOpen && (
+                  <tr className="border-b border-border/50 bg-muted/20">
+                    <td colSpan={7} className="px-3 py-2">
+                      <div className="space-y-1 text-xs text-muted-foreground sv-num">
+                        {group.children.map((child: any, childIdx: number) => {
+                          const childPnl = realizedPnlFromOrder(child)
+                          const childReason = humanOrderReason(child)
+                          return (
+                            <div key={child.id ?? `${group.groupKey}-${childIdx}`} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-b border-border/40 pb-1 last:border-b-0 last:pb-0">
+                              <span>
+                                {formatTwOrderTime(child.created_at)} · <b className="text-foreground">{fmt(child.shares)}</b> 股 @ <b className="text-foreground">${fmt(child.price, 2)}</b>
+                              </span>
+                              <span className="flex flex-wrap items-center gap-x-2">
+                                {!isBuy && childPnl && (
+                                  <span className={pctClass(childPnl.pnl)}>
+                                    {formatSignedTwd(Math.round(childPnl.pnl))}
+                                    {childPnl.pct != null ? ` (${childPnl.pct >= 0 ? '+' : ''}${childPnl.pct.toFixed(2)}%)` : ''}
+                                  </span>
+                                )}
+                                <span className="text-muted-foreground">{childReason.text}</span>
+                              </span>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             )
           })}
         </tbody>
@@ -1004,6 +1214,8 @@ function GateCalibrationPanel() {
   })
 
   const view = gateCalibrationView(data, 7)
+  const intradayBuckets = useMemo(() => parseIntradayGateBuckets(data), [data])
+  const maxBucketTotal = Math.max(1, ...intradayBuckets.map((b) => b.filled + b.deferred + b.blocked + b.skipped))
   const rows: any[] = Array.isArray(data?.rows) ? data.rows : []
   const topRows = rows.slice(0, 5)
   const maxCount = Math.max(1, ...topRows.map((row) => Number(row.count ?? 0)))
@@ -1038,15 +1250,61 @@ function GateCalibrationPanel() {
                   <div key={bucket.key} style={{ width: `${(bucket.value ?? 0) / view.total * 100}%`, background: GATE_BUCKET_COLOR[bucket.key] }} title={`${bucket.label} ${bucket.value}`} />
                 ))}
               </div>
-              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 sv-num text-xs">
-                {view.buckets.map((bucket) => (
-                  <span key={bucket.key} className="inline-flex items-center gap-1 text-muted-foreground">
-                    <i className="inline-block h-2 w-2 rounded-sm" style={{ background: GATE_BUCKET_COLOR[bucket.key] }} />
-                    {bucket.label} <b className="text-foreground">{formatNumber(bucket.value)}</b>
-                    <span>{formatNumber((bucket.value ?? 0) / view.total * 100, 0)}%</span>
-                  </span>
-                ))}
-              </div>
+                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 sv-num text-xs">
+                  {view.buckets.map((bucket) => (
+                    <span key={bucket.key} className="inline-flex items-center gap-1 text-muted-foreground">
+                      <i className="inline-block h-2 w-2 rounded-sm" style={{ background: GATE_BUCKET_COLOR[bucket.key] }} />
+                      {bucket.label} <b className="text-foreground">{formatNumber(bucket.value)}</b>
+                      <span>{formatNumber((bucket.value ?? 0) / view.total * 100, 0)}%</span>
+                    </span>
+                  ))}
+                </div>
+                {intradayBuckets.length > 0 ? (
+                  <div className="mt-2.5">
+                    <svg viewBox="0 0 360 116" className="block h-28 w-full" role="img" aria-label="盤中各時段進場卡控堆疊圖">
+                      <line x1={8} x2={352} y1={92} y2={92} className="stroke-border" strokeWidth={1} />
+                      {intradayBuckets.map((slot, idx) => {
+                        const slotW = 344 / intradayBuckets.length
+                        const barW = Math.max(12, Math.min(28, slotW - 8))
+                        const cx = 8 + slotW * (idx + 0.5)
+                        let cursorY = 92
+                        const parts: Array<{ key: string; val: number }> = [
+                          { key: 'filled', val: slot.filled },
+                          { key: 'deferred', val: slot.deferred },
+                          { key: 'blocked', val: slot.blocked },
+                          { key: 'skipped', val: slot.skipped },
+                        ]
+                        return (
+                          <g key={`${slot.label}-${idx}`}>
+                            {parts.map((part) => {
+                              if (part.val <= 0) return null
+                              const h = Math.max(2, (part.val / maxBucketTotal) * 78)
+                              cursorY -= h
+                              return (
+                                <rect
+                                  key={part.key}
+                                  x={cx - barW / 2}
+                                  y={cursorY}
+                                  width={barW}
+                                  height={h}
+                                  fill={GATE_BUCKET_COLOR[part.key]}
+                                  opacity={0.88}
+                                />
+                              )
+                            })}
+                            <text x={cx} y={110} textAnchor="middle" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
+                              {slot.label}
+                            </text>
+                          </g>
+                        )
+                      })}
+                    </svg>
+                  </div>
+                ) : (
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    目前 API 回傳近 {view.days} 天彙總與原因排行（尚無分時桶明細）。
+                  </p>
+                )}
             </>
           ) : (
             <div className="mt-2 flex items-center gap-1.5 text-xs text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">
@@ -1290,6 +1548,18 @@ export default function BotDashboard() {
 
   // ⚠ All hooks BEFORE conditional return（React rules of hooks — M15 教訓）
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<'trading' | 'review'>(() => {
+    if (typeof window === 'undefined') return 'trading'
+    return new URLSearchParams(window.location.search).get('tab') === 'review' ? 'review' : 'trading'
+  })
+  const selectTab = (next: 'trading' | 'review') => {
+    setActiveTab(next)
+    if (typeof window === 'undefined') return
+    const url = new URL(window.location.href)
+    if (next === 'review') url.searchParams.set('tab', 'review')
+    else url.searchParams.delete('tab')
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+  }
   const { data: searchResult } = useQuery({
     queryKey: ['stock-search', selectedSymbol],
     queryFn: () => stocksApi.search(selectedSymbol!, 1),
@@ -1361,68 +1631,117 @@ export default function BotDashboard() {
   return (
     <AppShell>
       <div className="p-3 lg:p-4 space-y-3 text-sm">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <h1 className="text-[15px] font-semibold text-foreground">模擬交易室</h1>
-          <span className="text-xs text-muted-foreground">模擬交易 · 待買、成交與資產變化</span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h1 className="text-[15px] font-semibold text-foreground">模擬交易室</h1>
+            <span className="text-xs text-muted-foreground">時段依台北時間自動切換 · 可於待買區右上角回看</span>
+          </div>
+          <div className="inline-flex items-center rounded-md border border-border bg-card p-0.5 text-xs" role="tablist" aria-label="模擬交易室檢視">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'trading'}
+              onClick={() => selectTab('trading')}
+              className={`rounded px-3 py-1 font-medium transition-colors ${
+                activeTab === 'trading'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              今日交易與持倉
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'review'}
+              onClick={() => selectTab('review')}
+              className={`rounded px-3 py-1 font-medium transition-colors ${
+                activeTab === 'review'
+                  ? 'bg-primary text-primary-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              績效與覆盤
+            </button>
+          </div>
         </div>
 
-        {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄、曲線往下移。 */}
-        <section aria-label="推薦候選">
-          <SignalTable onSelectSymbol={setSelectedSymbol} quotesQuery={sharedQuotesQuery} />
-        </section>
+        {activeTab === 'trading' ? (
+          <>
+            {/* 第一屏留給推薦候選（依時段：盤前計畫／盤中／盤後結果）；持倉、紀錄與風險卡控在下。 */}
+            <section aria-label="推薦候選">
+              <SignalTable onSelectSymbol={setSelectedSymbol} quotesQuery={sharedQuotesQuery} />
+            </section>
 
-        {/* 左欄（主）：帳戶 → 持倉 → 成交明細；右欄：風險卡控 → 績效比較（小圖）→ 強弱軌跡。
-            兩欄等高，成交明細依左欄剩下的高度多顯示幾筆，不留空白。 */}
-        <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
-          <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
-            <BotSection title="帳戶" kicker="總資產、報酬與風險指標">
-              <PortfolioSummary />
-            </BotSection>
-            <DeferredRender minHeight={360}>
-              <BotSection title="回撤與預期" kicker="對照回測與模擬 95%">
-                <DrawdownCheckPanel />
-              </BotSection>
-            </DeferredRender>
-            <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 出場價格與 L4 判斷` : '0 檔'}>
-              <PositionsTable quotesQuery={sharedQuotesQuery} />
-            </BotSection>
-            <DeferredRender minHeight={300}>
-              <BotSection title="組合風險" kicker="上限來自風控設定">
-                <PortfolioRiskPanel />
-              </BotSection>
-            </DeferredRender>
-            {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
-            <DeferredRender minHeight={420} className="flex flex-col xl:grow">
-              <BotSection title="成交明細" kicker="委託與成交" className="flex flex-col xl:grow">
-                <TradeHistory />
-              </BotSection>
-            </DeferredRender>
-          </div>
+            {/* Tab 1 均衡雙欄：左欄 帳戶 → 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
+            <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
+              <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
+                <BotSection title="帳戶" kicker="總資產、資金水位與風險指標">
+                  <PortfolioSummary />
+                </BotSection>
+                <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 市值、價格尺與 L4 判斷` : '0 檔'}>
+                  <PositionsTable quotesQuery={sharedQuotesQuery} onSelectSymbol={setSelectedSymbol} />
+                </BotSection>
+                {/* 首屏以下延後渲染；外框也要跟著撐高，成交明細才填得滿左欄。 */}
+                <DeferredRender minHeight={420} className="flex flex-col xl:grow">
+                  <BotSection title="成交明細" kicker="同單拆單預設折疊 · 點列展開細筆" className="flex flex-col xl:grow">
+                    <TradeHistory />
+                  </BotSection>
+                </DeferredRender>
+              </div>
 
-          <div className="min-w-0 space-y-3 xl:col-span-4">
-            <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
-              <BotStatusPanel />
-            </BotSection>
-            <DeferredRender minHeight={340}>
-              <BotSection title="績效比較" kicker="與大盤 TWII、0050 同起點比較">
-                <div className="px-3 pb-2 pt-1">
-                  <Suspense fallback={<DataState kind="loading" title="圖表載入中" minHeight={280} />}>
-                    <PerformanceChart />
-                  </Suspense>
-                </div>
-              </BotSection>
-            </DeferredRender>
-            <TrajectorySection />
+              <div className="min-w-0 space-y-3 xl:col-span-4">
+                <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
+                  <BotStatusPanel />
+                </BotSection>
+                <TrajectorySection />
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="space-y-3">
+            {/* Tab 2 Row 1：績效比較（含交易箭頭開關）＋回撤與預期（琥珀警示色） */}
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              <DeferredRender minHeight={340}>
+                <BotSection title="績效比較" kicker="與大盤 TWII、0050 同起點比較">
+                  <div className="px-3 pb-2 pt-1">
+                    <Suspense fallback={<DataState kind="loading" title="圖表載入中" minHeight={280} />}>
+                      <PerformanceChart />
+                    </Suspense>
+                  </div>
+                </BotSection>
+              </DeferredRender>
+              <DeferredRender minHeight={360}>
+                <BotSection title="回撤與預期" kicker="對照回測與模擬 95%（琥珀警示色）">
+                  <DrawdownCheckPanel />
+                </BotSection>
+              </DeferredRender>
+            </div>
+
+            {/* Tab 2 Row 2：組合風險＋已實現損益分佈直方圖 */}
+            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+              <DeferredRender minHeight={300}>
+                <BotSection title="組合風險" kicker="上限來自風控設定">
+                  <PortfolioRiskPanel />
+                </BotSection>
+              </DeferredRender>
+              <DeferredRender minHeight={260}>
+                <BotSection title="已實現損益分佈" kicker="已平倉賣單報酬分佈直方圖">
+                  <RealizedPnlHistogramCard />
+                </BotSection>
+              </DeferredRender>
+            </div>
+
+            {/* Tab 2 Row 3：L4 換倉追蹤＋回測與調整參數 */}
             <RotationAudit />
+            <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值">
+              <div className="grid grid-cols-1 xl:grid-cols-2 xl:divide-x xl:divide-border xl:[&>*]:border-b-0">
+                <BacktestCard />
+                <AdaptiveParamsCard />
+              </div>
+            </BotSection>
           </div>
-        </div>
-
-        <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值">
-          <div className="grid grid-cols-1 xl:grid-cols-2 xl:divide-x xl:divide-border xl:[&>*]:border-b-0">
-            <BacktestCard />
-            <AdaptiveParamsCard />
-          </div>
-        </BotSection>
+        )}
 
         {/* K-Line Dialog (popup on stock click) */}
         <Dialog open={!!selectedStockId} onOpenChange={(open) => { if (!open) setSelectedSymbol(null) }}>

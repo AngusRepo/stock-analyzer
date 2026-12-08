@@ -5,13 +5,19 @@
 .simroom * { box-sizing: border-box; }
 .simroom .sr-panel { background: var(--sr-card); border: 1px solid var(--sr-border); border-radius: 8px; min-width: 0; }
 
-/* 時段軸 */
+/* 時段軸（右上角輕量回看選擇器，避免與頂部主頁籤形成雙層導航） */
+.simroom .sr-session-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding: 6px 12px; border-bottom: 1px solid var(--sr-border); }
+.simroom .sr-session-title { display: inline-flex; align-items: baseline; gap: 8px; }
+.simroom .sr-session-title b { font-size: 14px; font-weight: 600; color: var(--sr-fg); }
+.simroom .sr-session-clock { font-size: 12px; color: var(--sr-sub); }
+.simroom .sr-session-picker { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.simroom .sr-session-hint { font-size: 12px; color: var(--sr-sub); white-space: nowrap; }
 .simroom .sr-axis { position: relative; display: grid; height: 26px; border: 1px solid var(--sr-border); border-radius: 6px; overflow: hidden; background: var(--sr-card); }
-.simroom .sr-axis button { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 13px; color: var(--sr-sub); border: 0; border-right: 1px solid var(--sr-border); background: transparent; white-space: nowrap; overflow: hidden; padding: 0 4px; border-radius: 0; }
+.simroom .sr-axis button { display: flex; align-items: center; justify-content: center; gap: 4px; font-size: 12px; color: var(--sr-sub); border: 0; border-right: 1px solid var(--sr-border); background: transparent; white-space: nowrap; overflow: hidden; padding: 0 10px; border-radius: 0; cursor: pointer; }
 .simroom .sr-axis button:last-of-type { border-right: 0; }
 .simroom .sr-axis button.now { color: var(--sr-fg); background: #1d2433; }
-.simroom .sr-axis button.view { box-shadow: inset 0 -2px 0 var(--ok); color: var(--sr-fg); }
-.simroom .sr-axis .mark { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ok); pointer-events: none; }
+.simroom .sr-axis button.view { box-shadow: inset 0 -2px 0 var(--ok); color: var(--sr-fg); background: #1a2130; font-weight: 600; }
+.simroom .sr-axis .mark { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ok); pointer-events: none; opacity: 0.7; }
 
 /* KPI 條 */
 .simroom .sr-kpis { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
@@ -24,10 +30,8 @@
 .simroom .sr-kpi.mkt.stale b, .simroom .sr-kpi.mkt.stale .chg { opacity: .5; }
 .simroom .sr-kpi.mkt .chip.stale { font-size: 0.75rem; }
 
-/* 上方卡：時段分頁＋KPI 數字列＋狀態小字，一張卡內用細線分隔 */
+/* 上方卡：時段選擇列＋KPI 數字列＋狀態小字，一張卡內用細線分隔 */
 .simroom .sr-head { margin-bottom: 10px; overflow: hidden; }
-.simroom .sr-head .sr-axis { border: 0; border-bottom: 1px solid var(--sr-border); border-radius: 0; height: 34px; background: transparent; }
-.simroom .sr-head .sr-axis button { font-size: 14px; }
 .simroom .sr-head .sr-kpis { margin: 0; gap: 0; }
 .simroom .sr-head .sr-kpi { border: 0; border-right: 1px solid var(--sr-border); border-radius: 0; background: transparent; padding: 8px 18px; align-items: baseline; }
 .simroom .sr-head .sr-kpi b { font-size: 20px; }

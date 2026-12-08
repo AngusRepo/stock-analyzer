@@ -388,16 +388,32 @@ export interface SimRoomProps {
 
 export function SessionAxis({ clock, view, closed, onViewChange }: { clock: TwClock; view: SimroomView; closed: boolean; onViewChange: (view: SimroomView) => void }) {
   const phase = sessionPhase(clock.minutes)
+  const hhmm = `${String(Math.floor(clock.minutes / 60)).padStart(2, '0')}:${String(clock.minutes % 60).padStart(2, '0')}`
+  const isManual = view !== (phase === 'premarket' ? 'premarket' : phase === 'postmarket' ? 'postmarket' : 'intraday')
   return (
-    <div className="sr-axis" style={{ gridTemplateColumns: SESSION_SEGMENTS.map((s) => `${s.weight}fr`).join(' ') }} role="tablist" aria-label="時段">
-      {SESSION_SEGMENTS.map((s) => (
-        <button key={s.phase} type="button" role="tab" aria-selected={s.phase === view}
-          className={`${!closed && s.phase === phase ? 'now' : ''} ${s.phase === view ? 'view' : ''}`}
-          onClick={() => onViewChange(s.phase)}>
-          {s.label}<span className="t"> {s.detail}</span>
-        </button>
-      ))}
-      {!closed && <div className="mark" style={{ left: `calc(${axisPosition(clock.minutes) * 100}% - 1px)` }} title={`現在 ${String(Math.floor(clock.minutes / 60)).padStart(2, '0')}:${String(clock.minutes % 60).padStart(2, '0')}`} />}
+    <div className="sr-session-bar">
+      <div className="sr-session-title">
+        <b>待買與進場檢查</b>
+        <span className="sr-session-clock">
+          {closed ? '休市' : `台北 ${hhmm}`}
+        </span>
+      </div>
+      <div className="sr-session-picker">
+        <span className="sr-session-hint">
+          {isManual ? '手動回看 ·' : '自動跟時間 · 回看'}
+        </span>
+        <div className="sr-axis" style={{ gridTemplateColumns: SESSION_SEGMENTS.map((s) => `${s.weight}fr`).join(' ') }} role="tablist" aria-label="時段">
+          {SESSION_SEGMENTS.map((s) => (
+            <button key={s.phase} type="button" role="tab" aria-selected={s.phase === view}
+              className={`${!closed && s.phase === phase ? 'now' : ''} ${s.phase === view ? 'view' : ''}`}
+              onClick={() => onViewChange(s.phase)}
+              title={`${s.label} ${s.detail}`}>
+              {s.label}
+            </button>
+          ))}
+          {!closed && <div className="mark" style={{ left: `calc(${axisPosition(clock.minutes) * 100}% - 1px)` }} title={`現在 ${hhmm}`} />}
+        </div>
+      </div>
     </div>
   )
 }

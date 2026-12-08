@@ -3,7 +3,7 @@ import type { AllocatorSnapshotClosure } from './allocatorEvDailyLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { readL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { isUnservedLockedHolding } from './premarketPublicationReceipt'
+import { isUnservedHolding } from './premarketPublicationReceipt'
 
 /** validateL4PortfolioPlan's own tolerance for a locked target's weight against its current weight. */
 const LOCKED_WEIGHT_TOLERANCE=1e-8
@@ -31,7 +31,7 @@ export async function inspectL4DistributionClosure(env:Bindings,day:string,super
   const ids=[...new Set(allocations.filter(r=>r.alpha?.expected_return_owner==='l4_distribution').map(r=>r.alpha.plan_id))]
   const original=ids.length===1 ? await readL4PortfolioPlan(env,ids[0]):null
   // The original plan's targets are one sealed set: scored targets carry E-hat, unscored ones are served
-  // inert under the same plan, and a target without a row must be a locked holding outside the seed
+  // inert under the same plan, and a target without a row must be a holding outside the seed
   // (the premarket receipt contract, same helper). Rows outside the plan abstain.
   const target=(symbol:string)=>original && Object.hasOwn(original.targets,symbol) ? original.targets[symbol] : null
   const scored=(symbol:string)=>{const t=target(symbol);return t!==null && t.expected_return_gross!==null}
@@ -49,7 +49,7 @@ export async function inspectL4DistributionClosure(env:Bindings,day:string,super
   const frozen=source ? await databaseForDataDomain(env,'learning').prepare('SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?')
     .bind(source.allocation_snapshot_id).first<{snapshot_id:string}>():null
   const served=new Set(allocations.map(row=>row.symbol))
-  const unservedValid=original ? Object.entries(original.targets).every(([symbol,t])=>served.has(symbol) || isUnservedLockedHolding(t)) : false
+  const unservedValid=original ? Object.entries(original.targets).every(([symbol,t])=>served.has(symbol) || isUnservedHolding(t)) : false
   const expected=original ? Object.keys(original.targets).filter(symbol=>scored(symbol) && served.has(symbol)):[]
   const excludedValid=allocations.filter(row=>!scored(row.symbol)).every(row=>target(row.symbol)
     ? unscoredTargetAbstains(row,original!,row.symbol)

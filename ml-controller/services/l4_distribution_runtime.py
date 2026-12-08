@@ -224,12 +224,14 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     holdings = {position['symbol']:position for position in account['holdings']}
     if len(holdings) != len(account['holdings']):
         raise ValueError('l4_distribution_duplicate_holding')
-    # Held names outside the routed pool remain locked until an explicit risk or
-    # next full-pool decision provides an exit. Missing alpha is never fake zero.
-    locked = set(account.get('locked_symbols') or []) | (set(holdings)-set(by_symbol))
+    # Held names outside the routed pool have no alpha on the legacy path, so they
+    # stay locked there. Missing alpha is never fake zero.
+    held_outside = set(holdings)-set(by_symbol)
+    locked = set(account.get('locked_symbols') or []) | (set() if r33_bundle else held_outside)
     symbols = sorted(set(by_symbol)|set(holdings))
     predictions = runtime['predictions']
     r33_evidence = r33_projection = None
+    held_outside_projected = set()
     if r33_bundle:
         # R33: the attested rank pool owns z/score/E-hat. A name it did not score
         # is unavailable today with its reason; a missing model is z=0, not a drop.
@@ -238,6 +240,13 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
             candidates=by_symbol, holdings=holdings, predictions=predictions)
         unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
+        # The pool projects E-hat for held names outside it (role holding_outside_pool):
+        # those enter the optimizer and may be trimmed or exited, never added. A held
+        # name without E-hat, or one the pool scored under another role, stays locked
+        # at its current weight (the Worker receipt admits only this role unserved).
+        held_outside_projected = {s for s in held_outside & set(outputs)
+                                  if outputs[s].get('role') == 'holding_outside_pool'}
+        locked.update(held_outside - held_outside_projected)
     else:
         unavailable = {s: reasons for s in sorted(by_symbol)
             if (reasons := missing_l3_evidence(predictions[s], identity, signal_date))}
@@ -310,7 +319,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     # A locked holding's utility is constant, so its alpha coefficient is inert.
     gross = [outputs[s]['expected_return_gross'] if s in outputs else 0. for s in symbols]
     capital = min(1.,sum(current)+available_cash/nav)
-    forbidden = (set(account.get('forbidden_buys', [])) & set(symbols)) | set(unavailable)
+    forbidden = (set(account.get('forbidden_buys', [])) & set(symbols)) | set(unavailable) | held_outside_projected
     if dated_risk is not None:forbidden.update(dated_risk['forbidden_buys'])
     if hard.get('buys_halted'):
         forbidden.update(symbols)

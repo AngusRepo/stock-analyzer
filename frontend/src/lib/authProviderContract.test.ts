@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { MutationObserver, QueryClient } from '@tanstack/react-query'
 
 const useAuthSource = readFileSync(new URL('../_core/hooks/useAuth.ts', import.meta.url), 'utf8')
 const appSource = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8')
@@ -30,15 +31,50 @@ test('OAuth code exchange lives only in AuthProvider and useAuth throws outside 
   assert.match(hookBody, /throw new Error\('useAuth must be used inside <AuthProvider>'\)/, 'useAuth() must throw outside <AuthProvider>')
 })
 
-test('logout onSettled navigates home with replace before clearing token and caches', () => {
-  const onSettledMatch = useAuthSource.match(/onSettled:\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\},/)
+test('logout navigates home in onMutate before POST /auth/logout and clears token/caches in onSettled', () => {
+  const logoutMatch = useAuthSource.match(/const logoutMutation = useMutation\(\{([\s\S]*?)\n\s*\}\)/)
+  assert.ok(logoutMatch, 'AuthProvider must define logoutMutation')
+  const logoutBlock = logoutMatch[1]
+
+  const onMutateMatch = logoutBlock.match(/onMutate:\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\},/)
+  assert.ok(onMutateMatch, 'logoutMutation must define onMutate')
+  const onMutateBody = onMutateMatch[1]
+  assert.ok(onMutateBody.includes("navigate('/', { replace: true })"), 'logout onMutate must navigate to / with replace: true')
+  assert.ok(!onMutateBody.includes('clearToken()'), 'logout onMutate must not clear token before leaving protected routes')
+
+  const onSettledMatch = logoutBlock.match(/onSettled:\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\},/)
   assert.ok(onSettledMatch, 'logoutMutation must define onSettled')
   const onSettledBody = onSettledMatch[1]
-  const navigatePos = onSettledBody.indexOf("navigate('/', { replace: true })")
-  const clearTokenPos = onSettledBody.indexOf('clearToken()')
-  assert.ok(navigatePos >= 0, 'logout onSettled must navigate to / with replace: true')
-  assert.ok(clearTokenPos >= 0, 'logout onSettled must call clearToken()')
-  assert.ok(navigatePos < clearTokenPos, 'navigate(\'/\', { replace: true }) must run before clearToken()')
+  assert.ok(!onSettledBody.includes("navigate('/', { replace: true })"), 'navigate must live in onMutate, not onSettled')
+  assert.ok(onSettledBody.includes('clearCachedAuthMe()'), 'logout onSettled must call clearCachedAuthMe()')
+  assert.ok(onSettledBody.includes('clearToken()'), 'logout onSettled must call clearToken()')
+  assert.ok(onSettledBody.includes("qc.setQueryData(['auth', 'me'], null)"), 'logout onSettled must clear auth/me query data')
+  assert.ok(onSettledBody.includes('qc.clear()'), 'logout onSettled must clear QueryClient cache')
+})
+
+test('onMutate runs navigation before a 401 logout rejection clears token (expired-JWT boundary)', async () => {
+  const events: string[] = []
+  const qc = new QueryClient()
+  const observer = new MutationObserver<void, Error, void>(qc, {
+    mutationFn: async () => {
+      events.push('api:logout-401-clearToken')
+      throw new Error('401 Unauthorized')
+    },
+    onMutate: () => {
+      events.push('onMutate:navigate:/')
+    },
+    onSettled: () => {
+      events.push('onSettled:clearCacheAndToken')
+    },
+  })
+
+  await assert.rejects(() => observer.mutate(undefined), /401 Unauthorized/)
+  assert.deepEqual(events, [
+    'onMutate:navigate:/',
+    'api:logout-401-clearToken',
+    'onSettled:clearCacheAndToken',
+  ])
+  qc.clear()
 })
 
 test('App.tsx wraps <Switch> inside <AuthProvider>', () => {

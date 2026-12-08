@@ -499,6 +499,36 @@ def finlab_raw_rows(raw_path: Path, *, run: str, dataset: str, day: str) -> list
     return list(deduped.values())
 
 
+# Materializer layout before the large-trader category gained " / <option type>" and " / <expiry>" (the
+# rows of the June 2026 backfill runs): category = the contract name; every other non-date column, expiry,
+# key_date and option type included, is a field; of a name's several expiries the last raw row wins.
+LEGACY_DATE_COLUMNS = frozenset({'date', 'trading_date', 'data_date', '__index_level_0__'})
+LEGACY_CATEGORY_COLUMNS = ('symbol', 'stock_id', 'contract', 'category', 'name', '商品', '契約')
+
+
+def finlab_raw_rows_legacy(raw_path: Path, *, day: str) -> list[dict]:
+    controller = str(ROOT / 'ml-controller')
+    if controller not in sys.path:
+        sys.path.insert(0, controller)
+    from services.finlab_canonical_materializer import _clean_text, _coerce_number, _date_value, _read_parquet, _rows
+    skip = {c.lower() for c in LEGACY_DATE_COLUMNS | set(LEGACY_CATEGORY_COLUMNS)}
+    out: dict[tuple[str, str], dict] = {}
+    for raw in _rows(_read_parquet(raw_path)):
+        if _date_value(raw) != day:
+            continue
+        category = next((_clean_text(raw[c]) for c in LEGACY_CATEGORY_COLUMNS if _clean_text(raw.get(c))), None) or 'market'
+        for column, value in raw.items():
+            field = str(column).strip()
+            if field.lower() in skip:
+                continue
+            num = _coerce_number(value)
+            text = None if num is not None else _clean_text(value)
+            if num is None and text is None:
+                continue
+            out[(field, category)] = {'field': field, 'category': category, 'value': num, 'text_value': text}
+    return list(out.values())
+
+
 def same_value(a: dict, b: dict) -> bool:
     av, bv = a.get('value'), b.get('value')
     if (av is None) != (bv is None):
@@ -506,6 +536,23 @@ def same_value(a: dict, b: dict) -> bool:
     if av is not None and not math.isclose(float(av), float(bv), rel_tol=1e-12, abs_tol=0.0):
         return False
     return (a.get('text_value') or None) == (b.get('text_value') or None)
+
+
+def compare_group(group: list[dict], raw: dict[tuple[str, str], dict]) -> dict:
+    matched = mismatched = missing = 0
+    examples = []
+    for r in group:
+        other = raw.get((r['field'], r['category']))
+        if other is None:
+            missing += 1
+        elif same_value(r, other):
+            matched += 1
+        else:
+            mismatched += 1
+            if len(examples) < 10:
+                examples.append({'rowid': r['rowid'], 'field': r['field'], 'category': r['category'],
+                                 'd1': [r['value'], r['text_value']], 'raw': [other.get('value'), other.get('text_value')]})
+    return dict(raw=raw, matched=matched, value_mismatch=mismatched, missing_in_raw=missing, examples=examples)
 
 
 def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: str, storage: Storage | None,
@@ -540,28 +587,27 @@ def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: s
         local.write_bytes(data)
         entry.update(raw_bytes=len(data), raw_sha256=sha256_bytes(data))
         try:
-            raw = {(x['field'], x['category']): x for x in finlab_raw_rows(local, run=run, dataset=dataset, day=day)}
+            builders = {'current': lambda: finlab_raw_rows(local, run=run, dataset=dataset, day=day),
+                        'legacy_pre_expiry': lambda: finlab_raw_rows_legacy(local, day=day)}
+            compared = {name: compare_group(group, {(x['field'], x['category']): x for x in build()})
+                        for name, build in builders.items()}
         except Exception as error:  # noqa: BLE001 - evidence is best effort
             entry['status'] = 'rebuild_failed:' + type(error).__name__ + ':' + str(error)[:200]
             result['missing_in_raw'] += len(group)
             continue
-        matched = mismatched = missing = 0
-        for r in group:
-            other = raw.get((r['field'], r['category']))
-            if other is None:
-                missing += 1
-            elif same_value(r, other):
-                matched += 1
-            else:
-                mismatched += 1
-                if len(result['mismatch_examples']) < 10:
-                    result['mismatch_examples'].append({'rowid': r['rowid'], 'field': r['field'], 'category': r['category'],
-                                                        'd1': [r['value'], r['text_value']],
-                                                        'raw': [other.get('value'), other.get('text_value')]})
+        # The layout the rows were written in is the one whose keys they hit; one layout per run group, never mixed.
+        layout = max(compared, key=lambda name: (compared[name]['matched'] + compared[name]['value_mismatch'],
+                                                 name == 'current'))
+        chosen = compared[layout]
+        raw, matched, mismatched, missing = chosen['raw'], chosen['matched'], chosen['value_mismatch'], chosen['missing_in_raw']
+        for example in chosen['examples']:
+            if len(result['mismatch_examples']) < 10:
+                result['mismatch_examples'].append(example)
         d1_keys = {(r['field'], r['category']) for r in group}
         extra = sum(1 for k in raw if k not in d1_keys and not keep_py(scope, dataset, k[1]))
-        entry.update(status='compared', raw_rows_for_date=len(raw), matched=matched, value_mismatch=mismatched,
-                     missing_in_raw=missing, raw_out_of_scope_not_in_d1=extra)
+        entry.update(status='compared', layout=layout, raw_rows_for_date=len(raw), matched=matched,
+                     value_mismatch=mismatched, missing_in_raw=missing, raw_out_of_scope_not_in_d1=extra,
+                     matched_by_layout={name: c['matched'] for name, c in compared.items()})
         result['matched'] += matched
         result['value_mismatch'] += mismatched
         result['missing_in_raw'] += missing

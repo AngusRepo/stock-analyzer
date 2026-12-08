@@ -227,7 +227,37 @@ def test_export_writes_parquet_manifest_and_matches_finlab_raw(sim):
     assert all(q['sql'] and (q['plan'] is None or not any(p.startswith('SCAN') for p in q['plan'])) for q in m['queries'])
     ev = m['finlab_raw_evidence']
     assert ev['status'] == 'all_matched' and ev['matched'] == len(rows) and ev['raw_out_of_scope_not_in_d1'] == 0
+    assert {r['layout'] for r in ev['runs'].values()} == {'current'}
     assert sum(b['rows'] for b in m['batches']) == len(rows)
+
+
+def test_finlab_raw_evidence_reads_the_legacy_pre_expiry_layout(tmp_path):
+    # June 2026 backfill rows: category = contract name, expiry / option type / key_date are fields,
+    # and of one name's expiries the last raw row is the one D1 kept.
+    from services.finlab_canonical_materializer import _clean_text, _coerce_number
+    gcs = tmp_path / 'gcs'
+    raw_dir = gcs / mk4.FINLAB_RAW.format(run=RUN, dataset='x').rsplit('/', 1)[0]
+    raw_dir.mkdir(parents=True)
+    kept: dict[tuple, dict] = {}
+    for dataset, frame in raw_frames(DAY).items():
+        frame.write_parquet(raw_dir / f'{dataset}.parquet')
+        for raw in frame.to_dicts():
+            for col, value in raw.items():
+                if col in ('date', 'symbol'):
+                    continue
+                num = _coerce_number(value)
+                kept[(dataset, col, raw['symbol'])] = {
+                    'dataset': dataset, 'field': col, 'category': raw['symbol'], 'value': num,
+                    'text_value': None if num is not None else _clean_text(value)}
+    rows = [{**r, 'rowid': i, 'lineage_json': json.dumps({'run_id': RUN})} for i, r in enumerate(kept.values())
+            if not mk4.keep_py(mk4.load_scope(), r['dataset'], r['category'])]
+    ev = mk4.finlab_raw_check(rows, mk4.load_scope(), DAY, mk4.LocalStorage(gcs), tmp_path / 'out')
+    assert ev['status'] == 'all_matched' and ev['matched'] == len(rows) and ev['value_mismatch'] == 0
+    assert {r['layout'] for r in ev['runs'].values()} == {'legacy_pre_expiry'}
+    assert all(r['matched_by_layout']['current'] == 0 for r in ev['runs'].values())
+    rows[0] = {**rows[0], 'value': -1.0, 'text_value': None}
+    ev = mk4.finlab_raw_check(rows, mk4.load_scope(), DAY, mk4.LocalStorage(gcs), tmp_path / 'out2')
+    assert ev['status'] == 'partial' and ev['value_mismatch'] == 1 and ev['mismatch_examples'][0]['d1'][0] == -1.0
 
 
 def test_finlab_raw_mismatch_is_reported_not_blocking(sim):

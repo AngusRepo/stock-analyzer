@@ -142,15 +142,59 @@ def test_unscored_or_unpooled_candidate_is_unavailable_for_the_day_not_the_plan(
     assert by_symbol["X9"]["alpha_allocation"]["ehat_missing_reason"] == "r33_rank_pool_missing"
 
 
-def test_holding_outside_pool_is_locked_but_carries_its_ehat():
+def test_holding_outside_pool_with_ehat_is_optimized_never_added():
     holding = {"symbol": "H1", "market_value": 100_000}
     recs, policy, history = fixture(holdings=[holding], extra_predictions={"H1": _prediction(-0.4)})
     plan = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]["_l4_portfolio_plan"]
     target = plan["targets"]["H1"]
     row = next(r for r in policy["runtime"]["r33_rank_pool"]["rows"] if r["symbol"] == "H1")
-    assert target["locked"] and plan["weights"]["H1"] == pytest.approx(.1)
-    assert row["role"] == "holding_outside_pool" and target["expected_return_gross"] == row["expected_excess"]
+    assert row["role"] == "holding_outside_pool" and row["expected_excess"] < 0
+    assert not target["locked"] and target["expected_return_gross"] == row["expected_excess"]
     assert target["r33"]["role"] == "holding_outside_pool" and target["ehat_missing_reason"] is None
+    # Negative E-hat: the same optimizer exits the name; it is never a buy.
+    assert "H1" in plan["forbidden_buys"] and plan["weights"]["H1"] == 0
+    assert target["current_weight"] == pytest.approx(.1)
+
+
+def test_holding_outside_pool_with_positive_ehat_is_never_above_current_weight():
+    for value in (50_000, 500_000):
+        holding = {"symbol": "H1", "market_value": value}
+        recs, policy, history = fixture(holdings=[holding], extra_predictions={"H1": _prediction(1.6)})
+        plan = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]["_l4_portfolio_plan"]
+        target = plan["targets"]["H1"]
+        assert not target["locked"] and target["expected_return_gross"] > 0
+        assert "H1" in plan["forbidden_buys"]
+        assert plan["weights"]["H1"] <= min(target["current_weight"], .3) + 1e-8
+
+
+def test_holding_outside_pool_trims_to_free_exposure_for_the_pool():
+    # Held outside the pool above the exposure cap: before, a lock pinned it and
+    # consumed the cap; now the optimizer may trim it to zero.
+    holding = {"symbol": "H1", "market_value": 950_000}
+    recs, policy, history = fixture(holdings=[holding], extra_predictions={"H1": _prediction(-0.4)})
+    plan = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]["_l4_portfolio_plan"]
+    assert not plan["targets"]["H1"]["locked"] and plan["weights"]["H1"] == 0
+    assert sum(plan["weights"].values()) <= .9 + 1e-8
+
+
+def test_in_pool_holding_is_unchanged_by_the_outside_rule():
+    holding = {"symbol": "P5", "market_value": 100_000}
+    recs, policy, history = fixture(holdings=[holding])
+    plan = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]["_l4_portfolio_plan"]
+    target = plan["targets"]["P5"]
+    assert not target["locked"] and target["r33"]["role"] == "pool"
+    assert "P5" not in plan["forbidden_buys"]
+
+
+def test_held_pool_name_missing_from_routed_rows_stays_locked():
+    # Scored with role "pool" but not routed today: the Worker receipt admits only
+    # holding_outside_pool unserved, so the controller keeps it locked.
+    holding = {"symbol": "P6", "market_value": 100_000}
+    recs, policy, history = fixture(holdings=[holding], candidates=("P1", "P2", "P3", "P4", "P5"))
+    plan = run(deepcopy(recs), deepcopy(policy), return_history=history)[0]["_l4_portfolio_plan"]
+    target = plan["targets"]["P6"]
+    assert target["locked"]
+    assert plan["weights"]["P6"] == pytest.approx(target["current_weight"]) == pytest.approx(.1)
 
 
 def test_held_name_without_ehat_is_locked_with_reason():
@@ -160,6 +204,7 @@ def test_held_name_without_ehat_is_locked_with_reason():
     target = plan["targets"]["H2"]
     assert target["locked"] and target["expected_return_gross"] is None
     assert target["ehat_missing_reason"] == "prediction_missing"
+    assert plan["weights"]["H2"] == pytest.approx(target["current_weight"]) == pytest.approx(.1)
 
 
 @pytest.mark.parametrize("mutate,error", [

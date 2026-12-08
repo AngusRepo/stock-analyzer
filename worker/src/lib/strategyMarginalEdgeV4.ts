@@ -11,11 +11,15 @@ const REPLACEMENT_MDD_TOLERANCE = 0.02
 const REPLACEMENT_TURNOVER_TOLERANCE = 0.15
 const REPLACEMENT_DUPLICATE_CORRELATION = 0.95
 const EDGE_LOOKBACK_CALENDAR_DAYS = 540
-const EDGE_PAGE_SIZE = 5000
-// Every page re-sorts the rest of its signal date before LIMIT (about 28k rows
-// read per page on 2026-11-06, 690 pages an hour), so back-to-back pages alone
-// filled learning-db's 10-second budget. Pausing between pages spreads that
-// load; the rows and their order are unchanged.
+// Each signal date is read in one query. Rows read follow the rows returned
+// (LIMIT stops the walk), so 5000-row pages saved no reads; they only added
+// about 250 in-date pauses and round trips (339 pages for ~85 dates, 2026-12-04).
+// A date above this bound (~20k rows a date in 2026-12) keeps paging with the
+// same keyset cursor, so memory and response size stay bounded. Rows and their
+// order do not depend on the bound.
+const EDGE_DATE_ROW_BOUND = 30_000
+// Back-to-back pages filled learning-db's 10-second budget on 2026-11-06 (690
+// pages an hour). A pause between queries, now one per date, spreads that load.
 const EDGE_PAGE_PAUSE_MS = 200
 const T_PLUS_OUTCOME_HORIZON_TRADING_DAYS = 5
 const REPLACEMENT_HAC_LAG = T_PLUS_OUTCOME_HORIZON_TRADING_DAYS - 1
@@ -1158,19 +1162,21 @@ export function evaluatePairedStrategyReplacementsV7(
   }
 }
 
-export async function refreshStrategyMarginalEdgeV4(
+/** Streams the canonical outcome cells of the lookback window, one signal date per query, in
+ * (signal_date, symbol, strategy_id, strategy_version) order; the source fingerprint hashes that order. */
+export async function loadStrategyMarginalEdgeSource(
   db: D1Database,
   asOfDate: string,
-  options: { allowPromotion?: boolean; canonicalRunIds?: Record<string, string>; pagePauseMs?: number } = {},
-): Promise<{ runId: string; status: 'shadow' | 'promoted'; sampleDates: number; eligibleStrategies: number }> {
+  startDate: string,
+  canonicalRunIds: Record<string, string> | undefined,
+  options: { pagePauseMs?: number; dateRowBound?: number } = {},
+): Promise<{ source: StrategyOutcomeStream; queries: number }> {
   const pagePauseMs = options.pagePauseMs ?? EDGE_PAGE_PAUSE_MS
-  const asOfMs = Date.parse(`${asOfDate}T00:00:00Z`)
-  if (!Number.isFinite(asOfMs)) throw new Error(`invalid_strategy_edge_as_of_date:${asOfDate}`)
-  const startDate = new Date(asOfMs - EDGE_LOOKBACK_CALENDAR_DAYS * 86_400_000).toISOString().slice(0, 10)
+  const rowBound = Math.max(1, Math.floor(options.dateRowBound ?? EDGE_DATE_ROW_BOUND))
   const formalLabelerPlaceholders = STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')
   const source = new StrategyOutcomeStream()
-  const cells = source.cells
-  const canonicalOwners = Object.entries(options.canonicalRunIds ?? {})
+  let queries = 0
+  const canonicalOwners = Object.entries(canonicalRunIds ?? {})
     .filter(([signalDate, producerRunId]) => (
       signalDate >= startDate && signalDate <= asOfDate && producerRunId.trim().length > 0
     ))
@@ -1180,6 +1186,8 @@ export async function refreshStrategyMarginalEdgeV4(
     let cursorStrategyId = ''
     let cursorStrategyVersion = ''
     for (;;) {
+      if (queries > 0 && pagePauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pagePauseMs))
+      queries += 1
       const page = await db.prepare(`
         SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
                m.family_id, m.production_owner, m.strategy_hit,
@@ -1216,19 +1224,32 @@ export async function refreshStrategyMarginalEdgeV4(
         ...STRATEGY_FORMAL_LABELER_VERSIONS,
         signalDate, producerRunId, asOfDate,
         cursorSymbol, cursorStrategyId, cursorStrategyVersion,
-        EDGE_PAGE_SIZE,
+        rowBound,
       ).all<OutcomeCell>()
       const rows = page.results ?? []
       source.append(rows)
-      if (rows.length < EDGE_PAGE_SIZE) break
+      if (rows.length < rowBound) break
       const last = rows.at(-1)!
       cursorSymbol = last.symbol
       cursorStrategyId = last.strategy_id
       cursorStrategyVersion = last.strategy_version
-      if (pagePauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pagePauseMs))
     }
   }
+  return { source, queries }
+}
 
+export async function refreshStrategyMarginalEdgeV4(
+  db: D1Database,
+  asOfDate: string,
+  options: { allowPromotion?: boolean; canonicalRunIds?: Record<string, string>; pagePauseMs?: number } = {},
+): Promise<{ runId: string; status: 'shadow' | 'promoted'; sampleDates: number; eligibleStrategies: number }> {
+  const asOfMs = Date.parse(`${asOfDate}T00:00:00Z`)
+  if (!Number.isFinite(asOfMs)) throw new Error(`invalid_strategy_edge_as_of_date:${asOfDate}`)
+  const startDate = new Date(asOfMs - EDGE_LOOKBACK_CALENDAR_DAYS * 86_400_000).toISOString().slice(0, 10)
+  const { source } = await loadStrategyMarginalEdgeSource(db, asOfDate, startDate, options.canonicalRunIds, {
+    pagePauseMs: options.pagePauseMs,
+  })
+  const cells = source.cells
   const fingerprint = source.finish()
   const edges = evaluateStrategyMarginalEdgesV4(cells)
   const eligible = edges.filter((row) => row.productionEligible)
@@ -1313,7 +1334,7 @@ export async function refreshStrategyMarginalEdgeV4(
     replacement_owner: navOwnsRegistry ? 'original_paired_daily_nav' : 'legacy_atomic_v7',
     source_fingerprint: fingerprint,
     lookback_start_date: startDate,
-    pagination: { page_size: EDGE_PAGE_SIZE, complete: true },
+    pagination: { page_size: EDGE_DATE_ROW_BOUND, per_signal_date: true, complete: true },
     min_production_dates: MIN_EDGE_DATES,
     candidate_strategy_lcb_sum_diagnostic_only: candidateQuality,
     production_owner_count_before: registryActiveKeys.size,

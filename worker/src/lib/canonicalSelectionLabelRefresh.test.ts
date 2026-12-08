@@ -25,18 +25,22 @@ async function main() {
     CREATE TABLE canonical_selection_labels_v4(signal_date TEXT,symbol TEXT,producer_run_id TEXT,
       label_schema_version TEXT,adjustment_source TEXT,reference_contract_version TEXT,
       transaction_cost_bps REAL,entry_date TEXT,exit_date TEXT,outcome_known_date TEXT,
-      entry_raw_open REAL,exit_raw_close REAL,entry_adjustment_factor REAL,exit_adjustment_factor REAL);
+      entry_raw_open REAL,exit_raw_close REAL,entry_adjustment_factor REAL,exit_adjustment_factor REAL,
+      market_segment TEXT,sector TEXT);
     CREATE TABLE price_horizon_labels_v1(stock_id INTEGER,price_date TEXT,entry_date TEXT,exit_date TEXT,
       outcome_known_date TEXT,entry_raw_open REAL,exit_raw_close REAL,entry_adjustment_factor REAL,exit_adjustment_factor REAL);
     CREATE TABLE price_horizon_labels_v2(stock_id INTEGER,price_date TEXT,horizon_days INTEGER);
+    CREATE TABLE price_horizon_label_rejections_v1(stock_id INTEGER,price_date TEXT,entry_date TEXT,exit_date TEXT,
+      rejection_reason TEXT,projection_version TEXT);
+    CREATE TABLE canonical_selection_label_rejections_v4(signal_date TEXT,symbol TEXT,producer_run_id TEXT,reason_code TEXT);
   `)
   const contract = SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS[0]
   for (const [id, date, symbol] of [[1,'2026-08-13','A'],[2,'2026-08-13','B'],[3,'2026-08-12','C']] as const) {
     sql.prepare('INSERT INTO selection_reference_snapshots_v1 VALUES (?,?,?,?,?,?,?)')
       .run(date,symbol,'run-'+date,id,'listed','sector',contract)
-    sql.prepare('INSERT INTO canonical_selection_labels_v4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    sql.prepare('INSERT INTO canonical_selection_labels_v4 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(date,symbol,'run-'+date,'canonical-strategy-selection-label-v4',CANONICAL_SELECTION_ADJUSTMENT_SOURCE,
-        contract,18,'2026-08-14','2026-08-20','2026-08-20',10,11,1,1)
+        contract,18,'2026-08-14','2026-08-20','2026-08-20',10,11,1,1,'listed','sector')
     sql.prepare('INSERT INTO price_horizon_labels_v1 VALUES (?,?,?,?,?,?,?,?,?)')
       .run(id,date,'2026-08-14','2026-08-20','2026-08-20',10,id===1?12:11,1,1)
   }

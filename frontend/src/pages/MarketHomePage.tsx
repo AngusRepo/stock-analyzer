@@ -1020,7 +1020,7 @@ function MarketOverviewBlock() {
   const txfDayDate = isoDate(indices?.txfDay?.date)
   const txfNightDate = isoDate(indices?.txfNight?.date)
   const txfNightSpread =
-    txfDayClose != null && txfNightClose != null && (!txfDayDate || !txfNightDate || txfDayDate === txfNightDate)
+    txfDayClose != null && txfNightClose != null && Boolean(txfDayDate) && Boolean(txfNightDate) && txfDayDate === txfNightDate
       ? txfNightClose - txfDayClose
       : null
   const txfNightSpreadText = txfNightSpread != null ? `較日盤 ${formatSigned(txfNightSpread, 0)}` : null

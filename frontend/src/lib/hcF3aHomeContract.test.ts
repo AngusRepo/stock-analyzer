@@ -58,7 +58,10 @@ test('HC-F3a upgrades homepage SVG visuals, removes hardcoded /25 denominators, 
   assert.ok(home.includes('function shortFlowDayLabel('), 'InstitutionalFlowBarsSvg must format X-axis dates as 2-digit day labels to prevent crowding')
   assert.ok(home.includes('y1="19" x2="154" y2="19"') && home.includes('* 14))') && home.includes('y="44"'), 'InstitutionalFlowBarsSvg negative bars (19..33) must stay clear of X-axis labels at y=44')
   assert.ok(home.includes('xl:grid-cols-3'), 'Row 3 Bento context grid must place News in 3rd column at 1440px (xl)')
-  assert.ok(home.includes('較日盤'), 'Night futures tile must display day-night spread when both closes exist')
+  assert.ok(
+    home.includes('Boolean(txfDayDate) && Boolean(txfNightDate) && txfDayDate === txfNightDate') && home.includes('較日盤'),
+    'Night futures tile must require both day and night dates to exist and match (fail-closed) before showing day-night spread',
+  )
   assert.ok(home.includes("listState === 'loading'\n                ? '名單載入中…'"), 'RecommendationPanel must not flash 共 0 檔 while loading')
 
   assert.ok(futures.includes('aria-label="三大法人期貨雙向未平倉圖條"'), 'FuturesOpenInterestBar must render bidirectional SVG open-interest chart')

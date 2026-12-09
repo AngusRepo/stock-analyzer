@@ -58,13 +58,13 @@ test('computePositionPriceRuler normalizes stop/entry/current/target without fab
   assert.equal(noBounds, null)
 })
 
-test('groupSplitOrderFills aggregates split partial fills with same date/symbol/side/reason without merging distinct exit reasons', () => {
+test('groupSplitOrderFills aggregates split partial fills with same date/symbol/side/note.reason without merging distinct exit reasons', () => {
   const orders = [
-    { id: 106, symbol: '2543', name: '皇昌', side: 'buy', shares: 2, price: 80.1, reason: 'OR15', created_at: '2026-12-03 01:16:05' },
-    { id: 105, symbol: '2543', name: '皇昌', side: 'buy', shares: 44, price: 80.1, reason: 'OR15', created_at: '2026-12-03 01:16:05' },
-    { id: 104, symbol: '2543', name: '皇昌', side: 'buy', shares: 2000, price: 80.2, reason: 'OR15', created_at: '2026-12-03 01:16:02' },
-    { id: 103, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 220.0, reason: 'tp1', created_at: '2026-12-02 01:20:00' },
-    { id: 102, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 208.0, reason: 'stop_loss', created_at: '2026-12-02 04:10:00' },
+    { id: 106, symbol: '2543', name: '皇昌', side: 'buy', shares: 2, price: 80.1, note: JSON.stringify({ trigger: 'OR15' }), created_at: '2026-12-03 01:16:05' },
+    { id: 105, symbol: '2543', name: '皇昌', side: 'buy', shares: 44, price: 80.1, note: JSON.stringify({ trigger: 'OR15' }), created_at: '2026-12-03 01:16:05' },
+    { id: 104, symbol: '2543', name: '皇昌', side: 'buy', shares: 2000, price: 80.2, note: JSON.stringify({ trigger: 'OR15' }), created_at: '2026-12-03 01:16:02' },
+    { id: 103, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 220.0, note: JSON.stringify({ reason: 'tp1' }), created_at: '2026-12-02 01:20:00' },
+    { id: 102, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 208.0, note: JSON.stringify({ reason: 'stop_loss' }), created_at: '2026-12-02 04:10:00' },
   ]
 
   const grouped = groupSplitOrderFills(orders)

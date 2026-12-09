@@ -19,6 +19,7 @@ import { StrategyLabActions, StrategyLabAlerts, StrategyLabBoard, StrategyLabKpi
 import { strategyHitsFromSummary } from '@/lib/strategyHits'
 import { DataState } from '@/components/ui/data-state'
 import { StatusIcon } from '@/components/ui/status'
+import { ShortHashCopy } from '@/components/ui/ShortHashCopy'
 import { formatDate, formatDateShort, formatNumber, formatTime } from '@/lib/format'
 import { humanizeId, looksInternal } from '@/lib/humanLabels'
 import { priceToneClass, type StatusTone } from '@/lib/colorTokens'
@@ -237,7 +238,7 @@ function TomorrowBuysTable({ rows, selected, onSelect, maxWeight, riskLoaded, ba
       {/* md 以上用表格；窄螢幕改卡片列，不需要橫向捲動。 */}
       <table className="hidden w-full text-[0.8125rem] md:table [&_td]:px-2 [&_td]:py-1.5 [&_th]:px-2 [&_th]:py-1.5 [&_th]:font-normal">
         <thead>
-          <tr className="border-b border-white/10 text-left text-xs text-[#7f8da3]">
+          <tr className="whitespace-nowrap border-b border-white/10 text-left text-xs text-[#7f8da3]">
             <th>標的</th><th className="text-right">L3 分數</th><th>L4 目標權重</th>
             <th className="text-right">五日 EV</th><th>辯論 2 輪</th><th>風控</th><th>狀態</th>
           </tr>
@@ -391,11 +392,11 @@ function BuyDetail({ row, riskLoaded, batchGap }: { row: BuyRow | null; riskLoad
       </div>
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">各層經過</p>
-        <ul className="grid grid-cols-2 gap-x-3 gap-y-0.5">
+        <ul className="grid grid-cols-2 gap-x-3 gap-y-1">
           {passTrail(row, riskLoaded, batchGap).map((step) => (
             <li key={step.label} className="flex min-w-0 items-center gap-1.5">
               <StatusIcon tone={step.tone} size={10} />
-              <span className="text-[#d7deea]">{step.label}</span>
+              <span className="shrink-0 whitespace-nowrap text-[#d7deea]">{step.label}</span>
               <span className="min-w-0 break-words text-[#7f8da3]">{step.note}</span>
             </li>
           ))}
@@ -616,7 +617,10 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                 className={`rounded px-2.5 py-0.5 text-[0.8125rem] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${tab === key ? 'bg-slate-700 text-slate-50' : 'text-slate-400 hover:text-slate-200'}`}>{label}</button>
             ))}
           </div>
-          <div className="ml-auto"><StrategyLabActions lab={lab} /></div>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+            {plan?.plan_id && <ShortHashCopy value={plan.plan_id} prefix="L4 計畫" />}
+            <StrategyLabActions lab={lab} />
+          </div>
         </header>
 
         <section id="flow-panel-research" role="tabpanel" aria-labelledby="flow-tab-research" hidden={tab !== 'research'}>
@@ -696,12 +700,14 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                   <span>L3 分數＝R33 core family score；五日 EV＝L4 成本前預期收益</span>
                 </div>
                 {plan && (
-                  <p className="border-t border-white/[0.06] px-3 py-1.5 text-xs leading-5 text-[#7f8da3] [overflow-wrap:anywhere]">
-                    L4 計畫 {plan.plan_id} · 訊號日 {formatDate(plan.signal_date)} · 完整候選池 {countText(plan.proof?.evaluated_candidate_count)} 檔
-                    {plan.prediction_coverage ? ` · 有效 L3 預測 ${plan.prediction_coverage.available}／${plan.prediction_coverage.candidate_count}` : ''}
-                    {' '}· 目標現金 {pctText(plan.cash_weight)} · 曝險上限 {pctText(plan.constraints?.exposure_cap)}
-                    {' '}· OPB {humanizeId(plan.opb?.status, OPB_STATUS_LABELS, '狀態不明')}／{humanizeId(plan.opb?.arm_id, OPB_ARM_LABELS, '替代配置組')} · 模型版本 {plan.model_checksum}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-white/[0.06] px-3 py-1.5 text-xs leading-5 text-[#7f8da3]">
+                    <ShortHashCopy value={plan.plan_id} prefix="L4 計畫" />
+                    <span>· 訊號日 {formatDate(plan.signal_date)} · 完整候選池 {countText(plan.proof?.evaluated_candidate_count)} 檔</span>
+                    {plan.prediction_coverage && <span>· 有效 L3 預測 {plan.prediction_coverage.available}／{plan.prediction_coverage.candidate_count}</span>}
+                    <span>· 目標現金 {pctText(plan.cash_weight)} · 曝險上限 {pctText(plan.constraints?.exposure_cap)}</span>
+                    <span>· OPB {humanizeId(plan.opb?.status, OPB_STATUS_LABELS, '狀態不明')}／{humanizeId(plan.opb?.arm_id, OPB_ARM_LABELS, '替代配置組')}</span>
+                    <ShortHashCopy value={plan.model_checksum} prefix="模型版本" />
+                  </div>
                 )}
               </Panel>
             )}

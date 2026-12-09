@@ -148,7 +148,7 @@ function EmptyPanel({ kind, message, code, onRetry }: { kind: 'loading' | 'empty
 
 export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBuys = [], loading, error, onRetry }: PaperTradePerformanceChartProps) {
   const [period, setPeriod] = useState<string>('ALL')
-  const [showTradeArrows, setShowTradeArrows] = useState(false)
+  const [showTradeArrows, setShowTradeArrows] = useState(true)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const points = useMemo(() => buildPaperTradePerformancePoints(pnl, period), [period, pnl])

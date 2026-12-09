@@ -82,13 +82,13 @@ function pctClass(pct: number | null): string {
   return priceToneClass(pct)
 }
 
-function RotationAudit() {
+function RotationAudit({ className = '' }: { className?: string } = {}) {
   const {data,error,refetch}=useQuery({queryKey:['paper','rotation-audit'],queryFn:paperApi.rotationAudit,refetchInterval:()=>isTWMarketOpen()?60_000:false,refetchIntervalInBackground:false})
   // 背景刷新失敗時保留上一份資料，只標「更新失敗」；第一次就失敗才整塊顯示讀取失敗。
   if(error && !data)return <DataState kind="error" title="換倉追蹤讀取失敗" onRetry={() => { void refetch() }} className="mt-3 border-t border-border" />
   if(!data?.policy_active)return null
   const items: any[] = Array.isArray(data.items) ? data.items : []
-  return <BotSection title={`L4 換倉追蹤 · ${items.length} 筆`} kicker="原股賣出後 20 個交易日 vs 換入部位淨損益">
+  return <BotSection title={`L4 換倉追蹤 · ${items.length} 筆`} kicker="原股賣出後 20 個交易日 vs 換入部位淨損益" className={className}>
     <div className="px-4 pb-2">
     {error && <DataState kind="stale" title="更新失敗，顯示上次的資料" onRetry={() => { void refetch() }} className="px-0 py-1" />}
     {!items.length ? <DataState kind="empty" title="尚無 L4 換倉紀錄" className="px-0" /> : (
@@ -1791,14 +1791,16 @@ export default function BotDashboard() {
               </DeferredRender>
             </div>
 
-            {/* Tab 2 Row 3：L4 換倉追蹤＋回測與調整參數 */}
-            <RotationAudit />
-            <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值">
-              <div className="grid grid-cols-1 xl:grid-cols-2 xl:divide-x xl:divide-border xl:[&>*]:border-b-0">
-                <BacktestCard />
-                <AdaptiveParamsCard />
-              </div>
-            </BotSection>
+            {/* Tab 2 Row 3：L4 換倉追蹤（左）＋回測與調整參數（右）；無換倉追蹤時右側自動撐滿 */}
+            <div className="flex flex-col gap-3 xl:flex-row xl:items-start">
+              <RotationAudit className="min-w-0 xl:w-[44%] xl:shrink-0" />
+              <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值" className="min-w-0 flex-1">
+                <div className="grid grid-cols-1 md:grid-cols-2 md:divide-x md:divide-border md:[&>*]:border-b-0">
+                  <BacktestCard />
+                  <AdaptiveParamsCard />
+                </div>
+              </BotSection>
+            </div>
           </div>
         )}
 

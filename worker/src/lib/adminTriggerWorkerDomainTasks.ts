@@ -996,10 +996,6 @@ export function buildAdminWorkerDomainTaskMap(
       const { runPremarketEvidenceWatchdog } = await import('./premarketEvidenceWatchdog')
       return runPremarketEvidenceWatchdog(c.env)
     },
-    'daily-report': async () => {
-      const { generateDailyReport } = await import('./dailyReport')
-      return generateDailyReport(c.env)
-    },
     'news-analyst': () => runPremarketProducerTask('news-analyst', async () => {
       const { runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(c.env as any)

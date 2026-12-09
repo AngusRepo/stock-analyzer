@@ -28,13 +28,17 @@ test('HTTP200 owner response without verified semantic contract is rejected',asy
     {task:'artifact-auto-promotion',summary:'HTTP200',status:'success',evidence}),false)
 })
 
-test('report proof requires live persisted report content and delivery ack',async()=>{
+test('retired daily-report has no owner evidence adapter and rejects legacy report proofs',async()=>{
   const env={DB:{prepare:()=>({bind(){return this},first:async()=>null})}} as any
   const evidence={schema:'post-verify-daily-report-evidence-v1',report_sha256:'b'.repeat(64),...ackProof('daily-report',[
     {kind:'delivery',operation:'discord',owner:{delivery_acknowledged:true}},
   ])}
   assert.equal(await verifyPostVerifyOwnerEvidence(env,'daily-report','2026-10-16',
     {task:'daily-report',summary:'sent',status:'success',evidence}),false)
+  await assert.rejects(
+    capturePostVerifyOwnerEvidence(env,'daily-report','2026-10-16',{task:'daily-report',summary:'sent',status:'success'}),
+    /post_verify_owner_evidence_adapter_missing:daily-report/,
+  )
 })
 
 test('normal notification helper keeps legacy best-effort behavior outside checkpoint scope',async()=>{

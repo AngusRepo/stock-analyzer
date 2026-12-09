@@ -192,8 +192,6 @@ export const recommendationsApi = {
     if (type) params.set('type', type)
     return get<any>(`/recommendations/sector-trend?${params}`)
   },
-  dailyReport: (date?: string) =>
-    get<any>(`/recommendations/daily-report${date ? `?date=${date}` : ''}`),
 }
 
 export type FactorTrajectoryPoint = {

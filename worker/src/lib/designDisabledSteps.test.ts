@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
+import { DAILY_REPORT_RETIRED_DESIGN_DISABLED, LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
 import { schedulerSkipAttentionReason } from './schedulerStatus'
 import { finalizeStrategyLearningEvidenceV5 } from './strategyLearning'
@@ -34,6 +34,14 @@ test('Obsidian sync retired (Wei 12/2, FG-11g): the skip receipt is design-disab
   assert.equal(isDesignDisabledSummary(retired), true)
   assert.equal(schedulerSkipAttentionReason({ task: 'obsidian-sync', status: 'skipped', summary: retired } as any), null)
   assert.match(String(schedulerSummaryZh('obsidian-sync', retired)), /Obsidian 同步已退役/)
+})
+
+test('Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): the skip receipt is design-disabled, not an attention skip', () => {
+  const retired = `${DAILY_REPORT_RETIRED_DESIGN_DISABLED}; daily-report does not run in the post-close chain`
+    + '; run_date=2026-12-03 run_scope=live_canonical'
+  assert.equal(isDesignDisabledSummary(retired), true)
+  assert.equal(schedulerSkipAttentionReason({ task: 'daily-report', status: 'skipped', summary: retired } as any), null)
+  assert.match(String(schedulerSummaryZh('daily-report', retired)), /每日報告已退役/)
 })
 
 const cachedBeforePolicy = {

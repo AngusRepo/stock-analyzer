@@ -1,11 +1,28 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  STORAGE_ADMISSION_MANAGED_TASKS,
   classifyStorageAdmission,
   inspectStorageAdmission,
   isStorageAdmissionManagedTask,
   storageAdmissionOwner,
 } from './storageAdmissionControl'
+
+function countingCapacityDb(sizeAfter: number | null, error?: Error): { db: D1Database; prepareCalls: () => number } {
+  let calls = 0
+  const db = {
+    prepare: () => {
+      calls += 1
+      return {
+        all: async () => {
+          if (error) throw error
+          return { results: [{ storage_admission_probe: 1 }], meta: { size_after: sizeAfter } }
+        },
+      }
+    },
+  } as unknown as D1Database
+  return { db, prepareCalls: () => calls }
+}
 
 function capacityDb(sizeAfter: number | null, error?: Error): D1Database {
   return {
@@ -18,18 +35,55 @@ function capacityDb(sizeAfter: number | null, error?: Error): D1Database {
   } as unknown as D1Database
 }
 
-test('unmanaged tasks report actual critical and unknown capacity instead of false healthy', async () => {
-  const critical = await inspectStorageAdmission({ DB: capacityDb(9_000_000_000) }, 'evening-chain')
-  assert.equal(critical.allowed, true)
-  assert.equal(critical.managed, false)
-  assert.equal(critical.utilizationPct, 90)
-  assert.equal(critical.status, 'critical')
-  assert.equal(critical.reason, 'critical_exempt_trading_or_capacity_reducing_path')
+test('exempt unmanaged tasks skip D1 probing and remain allowed without false healthy', async () => {
+  const exemptTasks = ['evening-chain', 'intraday-check', 'indicator-queue-watchdog', 'finlab-backfill-watchdog']
+  for (const task of exemptTasks) {
+    const criticalStub = countingCapacityDb(9_000_000_000)
+    const critical = await inspectStorageAdmission({ DB: criticalStub.db }, task)
+    assert.equal(criticalStub.prepareCalls(), 0, `${task} must not probe D1 at critical capacity`)
+    assert.equal(critical.allowed, true)
+    assert.equal(critical.managed, false)
+    assert.equal(critical.utilizationPct, null)
+    assert.equal(critical.status, 'unknown')
+    assert.equal(critical.reason, 'exempt_capacity_not_probed')
 
-  const unknown = await inspectStorageAdmission({ DB: capacityDb(null, new Error('probe unavailable')) }, 'evening-chain')
-  assert.equal(unknown.allowed, true)
-  assert.equal(unknown.status, 'unknown')
-  assert.equal(unknown.reason, 'legacy_d1_capacity_unknown_exempt')
+    let throwCalls = 0
+    const throwingDb = {
+      prepare: () => {
+        throwCalls += 1
+        throw new Error('exempt task must not call prepare')
+      },
+    } as unknown as D1Database
+    const unknown = await inspectStorageAdmission({ DB: throwingDb }, task)
+    assert.equal(throwCalls, 0, `${task} must not call throwing prepare`)
+    assert.equal(unknown.allowed, true)
+    assert.equal(unknown.managed, false)
+    assert.equal(unknown.utilizationPct, null)
+    assert.equal(unknown.status, 'unknown')
+    assert.equal(unknown.reason, 'exempt_capacity_not_probed')
+  }
+})
+
+test('every managed task except legacy-evidence-migration maps to a non-legacy owner DB', () => {
+  assert.ok(STORAGE_ADMISSION_MANAGED_TASKS.length > 0)
+  assert.ok(STORAGE_ADMISSION_MANAGED_TASKS.includes('legacy-evidence-migration'))
+  for (const task of STORAGE_ADMISSION_MANAGED_TASKS) {
+    assert.equal(isStorageAdmissionManagedTask(task), true, `${task} must be managed`)
+    if (task === 'legacy-evidence-migration') {
+      assert.equal(storageAdmissionOwner(task), 'legacy')
+    } else {
+      assert.notEqual(storageAdmissionOwner(task), 'legacy', `${task} must declare a non-legacy owner DB`)
+    }
+  }
+})
+
+test('legacy-evidence-migration still probes legacy DB and blocks at 91.3 percent', async () => {
+  const legacyStub = countingCapacityDb(9_125_700_000)
+  const decision = await inspectStorageAdmission({ DB: legacyStub.db }, 'legacy-evidence-migration')
+  assert.equal(legacyStub.prepareCalls(), 1)
+  assert.equal(decision.allowed, false)
+  assert.equal(decision.managed, true)
+  assert.equal(decision.status, 'critical')
 })
 
 test('managed tasks fail closed when capacity cannot be measured', async () => {

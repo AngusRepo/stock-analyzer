@@ -753,8 +753,8 @@ def _bulk_load_prices(
     if dropped_null_close:
         logger.warning("[payload_builder] dropped %d stock_prices rows with NULL close", dropped_null_close)
     if stock_symbols:
-        # A legacy mirror can retain raw-close substitutes from older writes.
-        # Prefer the observable canonical adjustment without rebasing the series.
+        # The legacy mirror holds raw-close substitutes (L2-4d), so its adj_close is
+        # never served here: a session without a visible canonical adjustment is null.
         symbol_ids = {stock_symbols[sid]: sid for sid in stock_ids if sid in stock_symbols}
         canonical = []
         for chunk in _d1_bind_chunks(list(symbol_ids)):
@@ -770,15 +770,19 @@ def _bulk_load_prices(
         for symbol, sid in symbol_ids.items():
             for row in grouped[sid]:
                 observed = by_key.get((symbol, row['date']))
-                row['adj_close_source'] = 'legacy.stock_prices'
                 if observed is None or observed.get('adj_close') is None:
+                    row.update(adj_close=None, adj_close_source='canonical_market_daily:missing')
                     continue
                 adjusted = float(observed['adj_close'])
-                close = float(observed['close'])
+                close = float('nan') if observed.get('close') is None else float(observed['close'])
                 if (not math.isfinite(adjusted) or adjusted <= 0
-                        or not math.isfinite(close) or close <= 0
-                        or not math.isclose(close, float(row['close']), rel_tol=1e-8, abs_tol=1e-8)):
+                        or not math.isfinite(close) or close <= 0):
                     raise ValueError('payload_canonical_adjusted_price_basis_invalid')
+                if not math.isclose(close, float(row['close']), rel_tol=1e-8, abs_tol=1e-8):
+                    # Legacy closes before 2026-03-27 are partly back-adjusted (L2-4d), so the
+                    # canonical factor does not apply to this row's raw close: leave it unknown.
+                    row.update(adj_close=None, adj_close_source='canonical_market_daily:raw_close_mismatch')
+                    continue
                 row.update(adj_close=adjusted, adj_close_source='canonical_market_daily:finlab.price',
                            adj_close_as_of_date=observed['as_of_date'])
     # Truncate to last `limit` per stock (oldest is dropped if > limit)

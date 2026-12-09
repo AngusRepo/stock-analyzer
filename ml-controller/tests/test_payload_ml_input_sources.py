@@ -65,13 +65,37 @@ def test_canonical_adjustment_repairs_legacy_raw_substitute_without_changing_raw
 
 def test_late_canonical_adjustment_is_not_backdated_into_old_input(market):
     row=prices(market,observed='2026-10-08')()
-    assert row['adj_close']==120 and row['adj_close_source']=='legacy.stock_prices'
+    assert row['close']==120 and row['adj_close'] is None
+    assert row['adj_close_source']=='canonical_market_daily:missing'
 
 
-@pytest.mark.parametrize('kwargs',[{'adjusted':-1},{'adjusted':float('inf')},{'close':121}])
-def test_invalid_or_different_raw_basis_is_rejected(market,kwargs):
+@pytest.mark.parametrize('canonical',[None,'null_adjusted'])
+def test_legacy_adj_close_is_never_served_without_canonical(market,canonical):
+    market.execute("INSERT INTO stock_prices VALUES(2349,'2026-09-01',120,121.5,120,120,1000000,118.5,NULL)")
+    if canonical:
+        market.execute("INSERT INTO canonical_market_daily VALUES('2236','2026-09-01',120,NULL,'finlab.price','2026-09-01')")
+    row=builder._bulk_load_prices([2349],as_of_date='2026-10-07',stock_symbols={2349:'2236'})[2349][0]
+    assert (row['close'],row['high'],row['volume'])==(120,121.5,1000000)
+    assert row['adj_close'] is None and row['adj_close_source']=='canonical_market_daily:missing'
+
+
+def test_other_source_canonical_row_does_not_count_as_adjustment(market):
+    market.execute("INSERT INTO stock_prices VALUES(2349,'2026-09-01',120,121.5,120,120,1000000,118.5,NULL)")
+    market.execute("INSERT INTO canonical_market_daily VALUES('2236','2026-09-01',120,200,'finlab.price.paper_benchmark','2026-09-01')")
+    row=builder._bulk_load_prices([2349],as_of_date='2026-10-07',stock_symbols={2349:'2236'})[2349][0]
+    assert row['adj_close'] is None
+
+
+@pytest.mark.parametrize('kwargs',[{'adjusted':-1},{'adjusted':float('inf')},{'close':None},{'close':0}])
+def test_invalid_canonical_values_are_rejected(market,kwargs):
     with pytest.raises(ValueError,match='payload_canonical_adjusted_price_basis_invalid'):
         prices(market,**kwargs)()
+
+
+def test_different_raw_close_basis_serves_null_not_the_canonical_factor(market):
+    row=prices(market,close=125.21)()
+    assert row['close']==120 and row['adj_close'] is None
+    assert row['adj_close_source']=='canonical_market_daily:raw_close_mismatch'
 
 
 def test_canonical_source_failure_is_not_a_successful_legacy_price_fallback(market):

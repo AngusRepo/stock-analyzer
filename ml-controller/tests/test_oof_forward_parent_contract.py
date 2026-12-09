@@ -175,12 +175,20 @@ def test_reused_fold_cannot_relabel_or_borrow_unverified_model_sources(fault):
     elif fault == 'fold': w['source_fold_id'] = 'w3'
     elif fault == 'model': w['tree_result']['artifact_registrations']['LightGBM']['version'] = 'extended-cohort-w6'
     elif fault == 'prediction': w['model_metrics']['TabM']['artifact_checksum'] = 'f'*64
-    elif fault == 'profile': child['model_profile_schema_version'] = 'different-recipe'
+    elif fault == 'profile': child['model_profile_schema_version'] = 'active8-release-model-profiles-v2'
     else: w['source_cohort_id'] = '../other-cohort'
     _seal(child)
     result = _oof_forward_parent_contract(bucket, child)
     assert result['ready'] is False
     assert any('reused_forward_source_invalid' in r for r in result['reasons'])
+
+
+def test_unknown_profile_raises_before_scan():
+    child, _original, bucket = _reused()
+    child['model_profile_schema_version'] = 'different-recipe'
+    _seal(child)
+    with pytest.raises(ValueError, match='formal_feature_profile_unknown'):
+        _oof_forward_parent_contract(bucket, child)
 
 
 

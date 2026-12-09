@@ -35,7 +35,7 @@ function DrawdownBody({ data }: { data: NonNullable<Awaited<ReturnType<typeof pa
     <div className="divide-y divide-border">
       <div className="space-y-2 px-4 py-2.5">
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span className="sv-num text-lg font-semibold text-down">{ddText(dd.current)}</span>
+          <span className="sv-num text-lg font-semibold text-warn">{ddText(dd.current)}</span>
           <StatusText tone={verdict.tone} className="text-sm">{verdict.text}</StatusText>
         </div>
         {dd.series.length > 0
@@ -95,7 +95,7 @@ function DrawdownChart({ series, lines }: { series: Array<{ date: string; nav: n
       <div className="sv-num mb-1 flex flex-wrap gap-x-3 text-xs text-muted-foreground">
         <span>{formatDateShort(point.date)}{hover == null ? '（最新）' : ''}</span>
         <span>NAV ${formatNumber(Math.round(point.nav), 0)}</span>
-        <span>回撤 <span className="text-down">{ddText(point.drawdown)}</span></span>
+        <span>回撤 <span className="text-warn">{ddText(point.drawdown)}</span></span>
       </div>
       <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} className="block touch-pan-y" role="img"
         aria-label={`帳戶回撤，目前 ${ddText(g.last?.value)}`}
@@ -106,8 +106,8 @@ function DrawdownChart({ series, lines }: { series: Array<{ date: string; nav: n
             <text x={g.plot.left - 6} y={t.y + 4} textAnchor="end" className="fill-muted-foreground sv-num text-xs">{t.value === 0 ? '0%' : ddText(t.value, 0)}</text>
           </g>
         ))}
-        <path d={g.area} className="fill-down" opacity={0.16} />
-        <path d={g.line} className="stroke-down" fill="none" strokeWidth={2} strokeLinejoin="round" />
+        <path d={g.area} className="fill-warn" opacity={0.18} />
+        <path d={g.line} className="stroke-warn" fill="none" strokeWidth={2} strokeLinejoin="round" />
         {g.refs.map((r, i) => (
           <g key={r.key}>
             <line x1={g.plot.left} x2={g.plot.right} y1={r.y} y2={r.y} className="stroke-muted-foreground" strokeWidth={1.5} strokeDasharray={r.key === 'mc_p95' ? '6 3' : '2 3'} />
@@ -119,8 +119,8 @@ function DrawdownChart({ series, lines }: { series: Array<{ date: string; nav: n
         <text x={g.plot.left} y={H - 6} className="fill-muted-foreground sv-num text-xs">{formatDateShort(series[0].date)}</text>
         <text x={g.plot.right} y={H - 6} textAnchor="end" className="fill-muted-foreground sv-num text-xs">{formatDateShort(series[series.length - 1].date)}</text>
         {hover != null && <line x1={g.x(idx)} x2={g.x(idx)} y1={g.plot.top} y2={g.plot.bottom} className="stroke-muted-foreground" strokeWidth={1} />}
-        {g.last && <circle cx={g.last.x} cy={g.last.y} r={4} className="fill-down stroke-card" strokeWidth={2} />}
-        {hover != null && <circle cx={g.x(idx)} cy={g.y(point.drawdown)} r={4} className="fill-down stroke-card" strokeWidth={2} />}
+        {g.last && <circle cx={g.last.x} cy={g.last.y} r={4} className="fill-warn stroke-card" strokeWidth={2} />}
+        {hover != null && <circle cx={g.x(idx)} cy={g.y(point.drawdown)} r={4} className="fill-warn stroke-card" strokeWidth={2} />}
       </svg>
     </div>
   )

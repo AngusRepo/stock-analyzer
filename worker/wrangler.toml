@@ -112,6 +112,9 @@ MULTI_D1_STRICT = "true"
 # Cutover control plane (data_domain_* / domain_projection_*): "legacy" until the
 # copy + verify is done, then "ops" (rollback: back to "legacy"). See legacyDatabase.ts.
 DATA_DOMAIN_CONTROL_PLANE = "legacy"
+# L-3a decision_log drain: one 120 s pass runs up to 40 rounds (~3 s per 250-row chunk, 12/01 pilot).
+# Jobs still pin max_rounds in their query (predictions 10, decision-log 40). Rollback: remove the line.
+RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX = "40"
 # Observability P2 chain stage state (OPS_DB ops_chain_stage_state_v1). Rollback: "0" stops all writes.
 OPS_CHAIN_STAGE_STATE_WRITES = "1"
 PAGES_ORIGIN = "https://stockvision-frontend.pages.dev"

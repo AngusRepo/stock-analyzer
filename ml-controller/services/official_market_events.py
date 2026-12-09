@@ -17,11 +17,26 @@ import httpx
 TWSE_EX_DIVIDEND_URL = "https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL"
 TPEX_EX_DIVIDEND_URL = "https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost"
 TPEX_OPENAPI_BASE = "https://www.tpex.org.tw/openapi/v1/"
-# The Worker's officialRestrictionSources.ts TPEX_PROXY_DATASETS; nothing else is proxied.
+# Allowlisted TPEX OpenAPI datasets proxied for the Worker (TPEX blocks Cloudflare egress):
+# - officialRestrictionSources.ts (3 restriction datasets)
+# - tpexFinancialsApi.ts (12 quarterly financials datasets + daily valuation)
 TPEX_PROXY_DATASETS = frozenset({
     "tpex_disposal_information",
     "tpex_trading_warning_information",
     "tpex_spendi_history",
+    "tpex_mainboard_peratio_analysis",
+    "mopsfin_t187ap06_O_ci",
+    "mopsfin_t187ap06_O_bd",
+    "mopsfin_t187ap06_O_basi",
+    "mopsfin_t187ap06_O_ins",
+    "mopsfin_t187ap06_O_fh",
+    "mopsfin_t187ap06_O_mim",
+    "mopsfin_t187ap07_O_ci",
+    "mopsfin_t187ap07_O_bd",
+    "mopsfin_t187ap07_O_basi",
+    "mopsfin_t187ap07_O_ins",
+    "mopsfin_t187ap07_O_fh",
+    "mopsfin_t187ap07_O_mim",
 })
 
 _SYMBOL_RE = re.compile(r"^\d{4,6}$")

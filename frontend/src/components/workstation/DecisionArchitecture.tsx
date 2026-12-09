@@ -1,4 +1,5 @@
 ﻿import type { ReactNode } from 'react'
+import { Link } from 'wouter'
 import { ArrowRight, GitBranch, ShieldCheck, Workflow } from 'lucide-react'
 import { WorkstationPanel, WorkstationPill, WorkstationStatusPill, type WorkstationTone } from './WorkstationChrome'
 
@@ -135,14 +136,14 @@ export function ObsDrilldownMap() {
         ].map((item) => {
           const Icon = item.icon
           return (
-            <a key={item.href} href={item.href} className="group block bg-[#171714] p-4 transition-colors hover:bg-[#1f211c]">
+            <Link key={item.href} href={item.href} className="group block bg-[#171714] p-4 transition-colors hover:bg-[#1f211c]">
               <div className="flex items-start justify-between gap-3">
                 <Icon className="h-5 w-5 text-[#d6a85f]" />
                 <WorkstationPill tone="info">打開</WorkstationPill>
               </div>
               <p className="mt-3 sv-num text-[0.8125rem] normal-case text-[#fff7e8] group-hover:text-[#f1c16f]">{item.title}</p>
               <p className="mt-2 text-xs leading-5 text-[#b9b1a1]">{item.body}</p>
-            </a>
+            </Link>
           )
         })}
       </div>

@@ -71,6 +71,25 @@ export async function verifyJWT(token: string, secret: string): Promise<Record<s
   } catch { return null }
 }
 
+export type ActiveJwtResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; reason: 'invalid' | 'revoked' }
+
+/** 簽章＋alg＋exp（verifyJWT）之後再查 jwt_blacklist:<jti>。只有 JWT 路徑呼叫它；service token 必須在呼叫前就判斷完。 */
+export async function verifyActiveJWT(
+  token: string,
+  env: { JWT_SECRET: string; KV: KVNamespace },
+): Promise<ActiveJwtResult> {
+  const payload = await verifyJWT(token, env.JWT_SECRET)
+  if (!payload) return { ok: false, reason: 'invalid' }
+  const jti = payload.jti as string | undefined
+  if (jti) {
+    const revoked = await env.KV.get(`jwt_blacklist:${jti}`)
+    if (revoked !== null) return { ok: false, reason: 'revoked' }
+  }
+  return { ok: true, payload }
+}
+
 /** The primary admin is the admin whose email matches the ADMIN_EMAIL secret; the frontend reads this flag instead of shipping the address. */
 export function isPrimaryAdmin(user: { email?: unknown; role?: unknown } | null | undefined, adminEmail?: string | null): boolean {
   const expected = adminEmail?.trim().toLowerCase()
@@ -101,7 +120,8 @@ async function getJwtOrServicePayload(c: AppContext): Promise<Record<string, unk
   if (hasServiceToken(token, c.env.STOCKVISION_AUTH_TOKEN, c.env.STOCKVISION_AUTH_TOKEN_PREVIOUS)) {
     return { role: 'service', sub: 'service' }
   }
-  return verifyJWT(token, c.env.JWT_SECRET)
+  const verified = await verifyActiveJWT(token, c.env)
+  return verified.ok ? verified.payload : null
 }
 
 export async function requireServiceToken(c: AppContext): Promise<Response | null> {
@@ -121,9 +141,9 @@ export async function requireAdminJWT(c: AppContext): Promise<Response | null> {
   if (isLocalAuthBypass(c)) return null
   const token = getBearerToken(c.req.header('Authorization'))
   if (!token) return c.json({ error: 'Unauthorized' }, 401)
-  const payload = await verifyJWT(token, c.env.JWT_SECRET)
-  if (!payload) return c.json({ error: 'Unauthorized' }, 401)
-  if (payload.role !== 'admin') return c.json({ error: 'Admin only' }, 403)
+  const verified = await verifyActiveJWT(token, c.env)
+  if (!verified.ok) return c.json({ error: 'Unauthorized' }, 401)
+  if (verified.payload.role !== 'admin') return c.json({ error: 'Admin only' }, 403)
   return null
 }
 
@@ -132,6 +152,30 @@ export async function requireAdminOrServiceToken(c: AppContext): Promise<Respons
   if (!payload) return c.json({ error: 'Unauthorized' }, 401)
   if (payload.role === 'service' || payload.role === 'admin') return null
   return c.json({ error: 'Admin only' }, 403)
+}
+
+export async function requirePaperOwner(c: AppContext): Promise<Response | null> {
+  const authHeader = c.req.header('Authorization') ?? ''
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : ''
+
+  if (!token) return c.json({ error: 'Unauthorized' }, 401)
+
+  // Option 1: AI Team / cron internal token (current token only; PREVIOUS is not accepted).
+  const serviceToken = (c.env as any).STOCKVISION_AUTH_TOKEN as string | undefined
+  if (serviceToken && token === serviceToken) return null
+
+  // Option 2: active JWT session owned by the configured admin email.
+  const verified = await verifyActiveJWT(token, c.env)
+  if (verified.ok) {
+    // Paper Trading / Auto Trade owner check.
+    const ownerEmail = (c.env as any).ADMIN_EMAIL as string | undefined
+    if (ownerEmail && verified.payload.email !== ownerEmail) {
+      return c.json({ error: 'Paper Trading 僅限管理員帳號' }, 403)
+    }
+    return null
+  }
+
+  return c.json({ error: 'Unauthorized' }, 401)
 }
 
 // ─── Auth Middleware ─────────────────────────────────────────────────────────
@@ -158,15 +202,14 @@ export const authMiddleware = async (c: Context<{ Bindings: Bindings; Variables:
   }
   if (!token) return c.json({ error: '請先登入' }, 401)
 
-  const payload = await verifyJWT(token, c.env.JWT_SECRET)
-  if (!payload) return c.json({ error: 'Token 無效或已過期' }, 401)
-
-  // [SECURITY] jti blacklist 檢查：token 是否已被登出撤銷（TTL = JWT exp，最長 7 天）
-  const jti = payload.jti as string | undefined
-  if (jti) {
-    const revoked = await c.env.KV.get(`jwt_blacklist:${jti}`)
-    if (revoked !== null) return c.json({ error: 'Token 已撤銷，請重新登入' }, 401)
+  const verified = await verifyActiveJWT(token, c.env)
+  if (!verified.ok) {
+    return c.json(
+      { error: 'reason' in verified && verified.reason === 'revoked' ? 'Token 已撤銷，請重新登入' : 'Token 無效或已過期' },
+      401,
+    )
   }
+  const { payload } = verified
 
   // [CODE-REVIEW-FIX] 2026-03-23: parseInt 替代 as number 強制 cast，sub 可能是 string
   c.set('userId',    parseInt(String(payload.sub), 10) as number)

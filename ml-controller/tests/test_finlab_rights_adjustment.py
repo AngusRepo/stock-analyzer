@@ -425,7 +425,7 @@ def _materialize(monkeypatch, tmp_path, dividend_announcement):
         return source.copy()
     monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=get), login=lambda: None))
     monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
-    monkeypatch.setattr(tool, "d1_counts", lambda start: {})
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
     monkeypatch.setattr(tool, "start_date_for_years", lambda years: "2026-09-01")
     from test_training_session_calendar import calendar_fixture
     calendar, _ = calendar_fixture()

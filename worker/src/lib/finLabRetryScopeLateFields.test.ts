@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Miniflare } from 'miniflare'
+import { FINLAB_DAILY_VALUATION_FIELDS } from './controllerResearchWorkflows'
 import { finLabRetryScopeForReadiness } from './updateOrchestrator'
 import { finLabLatePublicationFieldsForLane, finLabRequiredFieldsForLane } from './finlabSourceContract'
 import type { Bindings } from '../types'
@@ -97,6 +98,6 @@ test('lane-level: an unscoped chip lane stays [] (every key) and other lanes kee
   const { entries, fieldsOf } = await scopeFor(t, [CHIP_MISSING, VALUATION_MISSING], [],
     { FINLAB_KEY_LEVEL_RETRY_ENABLED: 'false' })
   assert.deepEqual(fieldsOf('chip_diversity'), [])
-  assert.deepEqual(fieldsOf('fundamental_factor_diversity'), ['pe', 'pb'])
+  assert.deepEqual(fieldsOf('fundamental_factor_diversity'), [...FINLAB_DAILY_VALUATION_FIELDS])
   assert.equal(entries.length, 2)
 })

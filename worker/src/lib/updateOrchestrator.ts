@@ -41,6 +41,7 @@ import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDat
 import { runRegimeCompute } from './controllerDailyWorkflows'
 import { readMarketRegimeState, restoreMarketRegimeStateFromHistory } from './marketRegimeState'
 import {
+  FINLAB_DAILY_VALUATION_FIELDS,
   buildFinLabDailyRunId,
   isFinLabDispatchTransportError,
   runFinLabV4Backfill,
@@ -884,7 +885,7 @@ function finLabRefreshScopeForReadiness(readiness: SourceReadinessSnapshot): Fin
       continue
     }
     if (key.startsWith('canonical_fundamental_features:valuation_daily')) {
-      addLane('fundamental_factor_diversity', ['canonical_fundamental_features'], ['pe', 'pb'])
+      addLane('fundamental_factor_diversity', ['canonical_fundamental_features'], [...FINLAB_DAILY_VALUATION_FIELDS])
       continue
     }
     if (key.startsWith('canonical_trading_restrictions:')) {
@@ -1544,83 +1545,36 @@ function quarterFromIsoDate(date: string): string {
   return `${year}Q${quarter}`
 }
 
-function normalizeCanonicalQuarter(period: string): string {
-  const raw = String(period ?? '').trim()
-  if (raw.includes('Q')) return raw
-  if (raw.length < 7) return raw
-  const month = Number(raw.slice(5, 7))
-  return Number.isFinite(month) ? `${raw.slice(0, 4)}Q${Math.max(1, Math.min(4, Math.ceil(month / 3)))}` : raw
+export function FINLAB_LEGACY_VALUATION_MIRROR_SQL(placeholders: string): string {
+  return `
+    SELECT stock_id, pe, pb, dividend_yield
+      FROM canonical_fundamental_features
+     WHERE stock_id IN (${placeholders}) AND source = 'finlab.daily_valuation'
+       AND available_date = ? AND as_of_date <= ?
+       AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)
+  `
 }
 
+// Plan B2 (design D2): canonical period is availability date, not fiscal quarter, so fact
+// mirroring is stopped (financialRows=0); official supplemental fetch owns quarterly financials.
 export async function syncLegacyFinancialsFromFinLabCanonical(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   targetDate: string,
 ): Promise<{ financialRows: number; valuationRows: number }> {
   const marketDb = databaseForDataDomain(env, 'market')
   const identities = await loadActiveCoreStockIdentities(env)
-  const factStatements: D1PreparedStatement[] = []
   const valuationStatements: D1PreparedStatement[] = []
   const currentQuarter = quarterFromIsoDate(targetDate)
-  for (const chunk of activeIdentityChunks(identities)) {
+  // D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 targetDate binds = 92 <= 100.
+  for (const chunk of activeIdentityChunks(identities, 90)) {
     const symbols = chunk.map(([symbol]) => symbol)
     const marks = symbols.map(() => '?').join(',')
-    const { results: facts } = await marketDb.prepare(`
-      WITH normalized AS (
-        SELECT stock_id, period, COALESCE(available_date, report_date, period) AS source_date,
-               revenue, eps, roe, operating_income, net_income, total_assets, total_liabilities
-          FROM canonical_fundamental_features
-         WHERE stock_id IN (${marks}) AND source LIKE 'finlab.%'
-           AND COALESCE(available_date, report_date, period) <= ? AND f.as_of_date <= ?
-           AND COALESCE(available_date, report_date, period) >= date(?, '-3 years')
-           AND (revenue IS NOT NULL OR eps IS NOT NULL OR roe IS NOT NULL
-             OR operating_income IS NOT NULL OR net_income IS NOT NULL
-             OR total_assets IS NOT NULL OR total_liabilities IS NOT NULL)
-      )
-      SELECT * FROM normalized ORDER BY stock_id, source_date DESC
-    `).bind(...symbols, targetDate, targetDate, targetDate).all<any>()
-    const latestFacts = new Map<string, any>()
-    for (const row of facts ?? []) {
-      const period = normalizeCanonicalQuarter(row.period)
-      const key = `${row.stock_id}:${period}`
-      if (period && !latestFacts.has(key)) latestFacts.set(key, { ...row, period })
-    }
-    for (const row of latestFacts.values()) {
-      const identity = identities.get(String(row.stock_id))
-      if (!identity) continue
-      factStatements.push(marketDb.prepare(`
-        INSERT INTO financials (
-          stock_id, period, period_type, revenue, eps, roe,
-          operating_income, net_income, total_assets, total_liabilities
-        ) VALUES (?, ?, 'quarterly', ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(stock_id, period) DO UPDATE SET
-          revenue=COALESCE(excluded.revenue, financials.revenue),
-          eps=COALESCE(excluded.eps, financials.eps), roe=COALESCE(excluded.roe, financials.roe),
-          operating_income=COALESCE(excluded.operating_income, financials.operating_income),
-          net_income=COALESCE(excluded.net_income, financials.net_income),
-          total_assets=COALESCE(excluded.total_assets, financials.total_assets),
-          total_liabilities=COALESCE(excluded.total_liabilities, financials.total_liabilities)
-      `).bind(
-        identity.id, row.period, row.revenue, row.eps, row.roe,
-        row.operating_income, row.net_income, row.total_assets, row.total_liabilities,
-      ))
-    }
-
-    const { results: valuations } = await marketDb.prepare(`
-      SELECT stock_id, pe, pb, dividend_yield,
-             COALESCE(available_date, report_date, period) AS source_date
-        FROM canonical_fundamental_features
-       WHERE stock_id IN (${marks}) AND source LIKE 'finlab.%'
-         AND COALESCE(available_date, report_date, period) <= ? AND f.as_of_date <= ?
-         AND (pe IS NOT NULL OR pb IS NOT NULL OR dividend_yield IS NOT NULL)
-       ORDER BY stock_id, source_date DESC
-    `).bind(...symbols, targetDate, targetDate).all<any>()
-    const latestValuations = new Map<string, any>()
+    const { results: valuations } = await marketDb
+      .prepare(FINLAB_LEGACY_VALUATION_MIRROR_SQL(marks))
+      .bind(...symbols, targetDate, targetDate)
+      .all<any>()
     for (const row of valuations ?? []) {
-      const symbol = String(row.stock_id)
-      if (!latestValuations.has(symbol)) latestValuations.set(symbol, row)
-    }
-    for (const [symbol, row] of latestValuations) {
-      const identity = identities.get(symbol)
+      const identity = identities.get(String(row.stock_id))
       if (!identity) continue
       valuationStatements.push(marketDb.prepare(`
         INSERT INTO financials (stock_id, period, period_type, pe, pb, dividend_yield)
@@ -1635,8 +1589,33 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
     }
   }
   return {
-    financialRows: await runMarketStatements(marketDb, factStatements),
+    financialRows: 0,
     valuationRows: await runMarketStatements(marketDb, valuationStatements),
+  }
+}
+
+export async function runFinLabFinancialsMirror(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  today: string,
+): Promise<{ financialRows: number; valuationRows: number; error: string | null }> {
+  try {
+    const { financialRows, valuationRows } = await syncLegacyFinancialsFromFinLabCanonical(env, today)
+    return { financialRows, valuationRows, error: null }
+  } catch (e) {
+    const message = (e instanceof Error ? e.message : String(e)).slice(0, 500)
+    console.warn('[Wave2] FinLab financials mirror failed:', e)
+    try {
+      await writeSystemLog(
+        databaseForDataDomain(env, 'ops'),
+        'warn',
+        'wave2-finlab-financials-mirror',
+        message,
+        { run_date: today },
+      ).catch(() => undefined)
+    } catch {
+      // Never block official fallback when ops logging fails.
+    }
+    return { financialRows: 0, valuationRows: 0, error: message }
   }
 }
 
@@ -3768,14 +3747,19 @@ export async function fetchWave2Data(
   const officialFallbackAllowed = supplementalMode !== 'disabled'
   const useFinLabMirror = options.finLabMirror !== false
   const {
-    fetchTwseValuation,
-    fetchTpexValuation,
     fetchTwseMonthlyRevenue,
     fetchTpexMonthlyRevenue,
     fetchMarketBreadth,
-    fetchTwseFinancials,
-    fetchTpexFinancials,
   } = await import('./twseApi')
+  const { fetchTwseValuation, fetchTwseFinancials } = await import('./twseValuationApi')
+  const {
+    fetchTpexValuation,
+    fetchTpexFinancials,
+  } = await import('./tpexFinancialsApi')
+  const tpexProxyOptions = {
+    controllerUrl: env.ML_CONTROLLER_URL ?? env.SHIOAJI_PROXY_URL,
+    controllerSecret: env.ML_CONTROLLER_SECRET,
+  }
 
   let finlabFinancialRows = 0
   let finlabValuationRows = 0
@@ -3834,21 +3818,22 @@ export async function fetchWave2Data(
   }
 
   if (useFinLabMirror) {
-    try {
-      const finlabFinancials = await syncLegacyFinancialsFromFinLabCanonical(env, today)
-      finlabFinancialRows = finlabFinancials.financialRows
-      finlabValuationRows = finlabFinancials.valuationRows
+    const finlabFinancials = await runFinLabFinancialsMirror(env, today)
+    finlabFinancialRows = finlabFinancials.financialRows
+    finlabValuationRows = finlabFinancials.valuationRows
+    if (!finlabFinancials.error) {
       console.log(
         `[Wave2] FinLab financials mirror: facts=${finlabFinancialRows} valuation=${finlabValuationRows}`,
       )
-    } catch (e) {
-      console.warn('[Wave2] FinLab financials mirror failed:', e)
     }
   }
 
   if (forceOfficial || (officialFallbackAllowed && finlabValuationRows === 0)) {
     try {
-    const [twseVal, tpexVal] = await Promise.allSettled([fetchTwseValuation(today), fetchTpexValuation()])
+    const [twseVal, tpexVal] = await Promise.allSettled([
+      fetchTwseValuation(today),
+      fetchTpexValuation(tpexProxyOptions),
+    ])
     const valRows = [
       ...(twseVal.status === 'fulfilled' ? twseVal.value : []),
       ...(tpexVal.status === 'fulfilled' ? tpexVal.value : []),
@@ -3936,7 +3921,10 @@ export async function fetchWave2Data(
 
   if (forceOfficial || (officialFallbackAllowed && finlabFinancialRows === 0)) {
     try {
-    const [twseFin, tpexFin] = await Promise.allSettled([fetchTwseFinancials(), fetchTpexFinancials()])
+    const [twseFin, tpexFin] = await Promise.allSettled([
+      fetchTwseFinancials(),
+      fetchTpexFinancials(tpexProxyOptions),
+    ])
     const finRows = [
       ...(twseFin.status === 'fulfilled' ? twseFin.value : []),
       ...(tpexFin.status === 'fulfilled' ? tpexFin.value : []),
@@ -3972,7 +3960,9 @@ export async function fetchWave2Data(
 
       await runMarketStatements(marketDb, stmts)
 
-      console.log(`[Wave2] Financials: ${finRows.length} entries (TWSE+TPEX EPS+ROE)`)
+      console.log(
+        `[Wave2] Financials: ${finRows.length} entries (TWSE ${twseFin.status === 'fulfilled' ? twseFin.value.length : 0} + TPEX ${tpexFin.status === 'fulfilled' ? tpexFin.value.length : 0})`,
+      )
     }
   } catch (e) {
     console.warn('[Wave2] Financials failed:', e)
@@ -4849,9 +4839,9 @@ export async function processUpdateBatch(
       finalizeStrategyLearningEvidenceV5,
       listStrategySpecsForLearning,
       materializeStrategyDecisionLogChunk,
-      assertCanonicalStrategyDecisionGridParity,
       repairHistoricalStrategyDecisionGrid,
       seedDefaultStrategySpecRegistry,
+      verifyOrRepairCanonicalStrategyDecisionGrid,
     } = await import('./strategyLearning')
     if (!requestedCursor) {
       await seedDefaultStrategySpecRegistry(learningDb)
@@ -4997,11 +4987,7 @@ export async function processUpdateBatch(
       return
       }
 
-      await repairHistoricalStrategyDecisionGrid(learningDb, {
-        date: triggerTime,
-        canonicalProducerRunId: state.producer_run_id,
-      })
-      await assertCanonicalStrategyDecisionGridParity(learningDb, {
+      await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
         date: triggerTime,
         canonicalProducerRunId: state.producer_run_id,
       })

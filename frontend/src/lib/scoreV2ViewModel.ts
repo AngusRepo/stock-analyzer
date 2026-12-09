@@ -28,7 +28,7 @@ const SCORE_V2_COMPONENTS = [
   ['fundamentalQuality', '基本面', 25, 'bg-amber-500'],
 ] as const
 
-const SCORE_V2_WEIGHTS = {
+export const SCORE_V2_WEIGHTS = {
   mlEdge: 25,
   chipFlow: 25,
   technicalStructure: 25,

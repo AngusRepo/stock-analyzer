@@ -32,7 +32,7 @@ def run_regime(monkeypatch, tmp_path, *, tpex, twse=None, daily_refresh=True, to
 
     monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=lambda key: pytest.fail(key)), login=lambda: None))
     monkeypatch.setattr(tool, "login_finlab_sdk", lambda login: None)
-    monkeypatch.setattr(tool, "d1_counts", lambda start: {})
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: {})
     monkeypatch.setattr(tool, "official_json_get", official)
     monkeypatch.setattr(tool, "taipei_today", lambda: today)
     monkeypatch.setattr(tool.time, "sleep", lambda seconds: calls["sleep"].append(seconds))

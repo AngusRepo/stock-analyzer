@@ -26,7 +26,7 @@ param(
   # Jobs this run may create. No default: each release names the new manifest jobs it ships
   # (a stale default list broke Sync once a listed job left the manifest).
   [string[]]$AllowedSchedulerCreateIds = @(),
-  [int]$ExpectedSchedulerCount = 58
+  [int]$ExpectedSchedulerCount = 61
 )
 
 Set-StrictMode -Version Latest

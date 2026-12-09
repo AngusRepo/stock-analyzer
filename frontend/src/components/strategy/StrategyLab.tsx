@@ -7,9 +7,11 @@ import { RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DataState } from '@/components/ui/data-state'
 import { StatusIcon, StatusText } from '@/components/ui/status'
+import { StrategyBubbleChart } from '@/components/strategy/StrategyBubbleChart'
 import { STATUS_CHIP, type StatusTone } from '@/lib/colorTokens'
 import { formatDate } from '@/lib/format'
 import { NO_HIT_COLOR, type StrategyHits } from '@/lib/strategyHits'
+import { buildStrategyTrendPoints, formatStrategyRewardMetric, formatStrategyTrendTooltip } from '@/lib/strategyTrendCurve'
 import { strategyLabApi, type StrategyAdaptivePolicyState, type StrategyEvidenceProfile, type StrategyEvidenceProfilesResponse, type StrategyFormalOwnerDecision, type StrategyLearningResponse, type StrategyPromotionGate, type StrategySpec } from '@/lib/api'
 
 type LearningRow = StrategyLearningResponse['specs'][number]
@@ -21,12 +23,7 @@ function pct(value: number | null | undefined, digits = 1): string {
   return `${(Number(value) * 100).toFixed(digits)}%`
 }
 
-function rewardMetric(value: number | null | undefined, unit: 'return_fraction' | 'r_multiple', digits = 2): string {
-  if (value == null || !Number.isFinite(Number(value))) return '—'
-  const numeric = Number(value)
-  const sign = numeric > 0 ? '+' : ''
-  return unit === 'r_multiple' ? `${sign}${numeric.toFixed(3)}R` : `${sign}${(numeric * 100).toFixed(digits)}%`
-}
+const rewardMetric = formatStrategyRewardMetric
 
 function strategyWeight(weights: Record<string, number>, strategyId: string): number | null {
   if (!Object.prototype.hasOwnProperty.call(weights, strategyId)) return null
@@ -202,21 +199,28 @@ function GateBar({ label, actual, threshold, display }: { label: string; actual:
 }
 
 /**
- * 每日投組 Alpha（扣成本、相對基準）累積曲線；只畫 API 回傳的日序列，不補點。
- * return_fraction：複利（與 rolling MDD 同一條曲線）；r_multiple（S12）：R 倍數不能當報酬率複利，改逐日加總、標 R。
+ * 每日投組 Alpha（產業中性超額報酬 / residual return，雙邊成本對消）累積曲線；只畫 API 回傳的日序列，不補點。
+ * return_fraction：H-tranche 等權重疊複利（H 取自 learning.horizon_days，與後端 rolling MDD 同一條曲線）；
+ * r_multiple（S12）：R 倍數不能當報酬率複利，改逐日加總、標 R。
  */
-function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }: { series: LearningRow['learning']['rolling_daily_series']; windowSessions: number | null; evidenceAvailable: boolean; unit: 'return_fraction' | 'r_multiple' }) {
+function StrategyTrendChart({
+  series,
+  windowSessions,
+  evidenceAvailable,
+  unit,
+  horizonDays,
+}: {
+  series: LearningRow['learning']['rolling_daily_series']
+  windowSessions: number | null
+  evidenceAvailable: boolean
+  unit: 'return_fraction' | 'r_multiple'
+  horizonDays?: number | null
+}) {
   if (!evidenceAvailable) return <p className="text-xs text-muted-foreground">策略數據未讀到，無法畫趨勢。</p>
   if (series == null) return <p className="text-xs text-warn"><StatusIcon tone="warn" size={10} /> 需後端提供策略日序列（目前 API 沒有回傳）</p>
   if (!series.length) return <p className="text-xs text-muted-foreground">這段期間沒有成熟報酬日，畫不出曲線。</p>
-  const points: Array<{ date: string; equity: number }> = []
   const additive = unit === 'r_multiple'
-  const origin = additive ? 0 : 1
-  let equity = origin
-  for (const point of series) {
-    equity = additive ? equity + point.date_return : equity * Math.max(0, 1 + point.date_return)
-    points.push({ date: point.date, equity })
-  }
+  const { origin, points, trancheCount } = buildStrategyTrendPoints(series, unit, horizonDays)
   const values = [origin, ...points.map((point) => point.equity)]
   const min = Math.min(...values)
   const max = Math.max(...values)
@@ -232,13 +236,13 @@ function StrategyTrendChart({ series, windowSessions, evidenceAvailable, unit }:
   return (
     <figure className="m-0">
       <figcaption className="mb-1 flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
-        <span>近 {windowSessions ?? '—'} 交易日 · {points.length} 個成熟報酬日</span>
+        <span>近 {windowSessions ?? '—'} 交易日 · {points.length} 個成熟報酬日{!additive && trancheCount > 1 ? ` · ${trancheCount} 批等權重疊` : ''}</span>
         <span>累積 <span className={`font-mono ${signedClass(total)}`}>{rewardMetric(total, unit)}</span></span>
       </figcaption>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" role="img" aria-label={`Alpha 累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" role="img" aria-label={`${additive ? 'R 倍數' : 'Alpha '}累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
         <line x1={0} x2={width} y1={y(origin)} y2={y(origin)} stroke="#475569" strokeDasharray="3 3" strokeWidth={1} />
         <path d={path} fill="none" stroke={stroke} strokeWidth={1.6} />
-        {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={1.6} fill={stroke}><title>{`${point.date} 累積 ${rewardMetric(point.equity - 1, 'return_fraction')}`}</title></circle>)}
+        {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={1.6} fill={stroke}><title>{formatStrategyTrendTooltip(point.date, point.equity, origin, unit)}</title></circle>)}
       </svg>
       <div className="flex justify-between font-mono text-xs text-slate-500"><span>{formatDate(points[0].date)}</span><span>{formatDate(last.date)}</span></div>
     </figure>
@@ -377,7 +381,7 @@ function StrategyTable({ groups, maxWeight, selectedKey, onSelect, hitFor, maxHi
                   onKeyDown={selectKeys(key, onSelect)}
                   className={`cursor-pointer border-b border-slate-800/70 outline-none transition focus-visible:ring-2 focus-visible:ring-cyan-300/70 ${selected ? 'bg-cyan-300/[0.08]' : 'hover:bg-slate-900/70'}`}
                 >
-                  <td className="max-w-[6.5rem] px-1.5 py-1.5 min-[1400px]:max-w-[11rem]"><span className="flex min-w-0 items-center gap-1.5"><i className="inline-block h-[9px] w-[9px] shrink-0 rounded-sm" style={{ background: hit.color ?? '#334155' }} /><span className="block truncate font-semibold text-slate-100" title={`${row.name}（${row.id}:${row.version}）`}>{row.name}</span></span></td>
+                  <td className="px-1.5 py-1.5"><span className="flex min-w-0 items-center gap-1.5"><i className="inline-block h-[9px] w-[9px] shrink-0 rounded-sm" style={{ background: hit.color ?? '#334155' }} /><span className="break-words font-semibold leading-snug text-slate-100" title={`${row.name}（${row.id}:${row.version}）`}>{row.name}</span></span></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5"><StatusText tone={state.tone} title={state.hint} className="text-xs">{state.label}</StatusText></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5"><WeightValue weight={weight} maxWeight={maxWeight} ownerDecision={ownerDecision} /></td>
                   <td className="whitespace-nowrap px-1.5 py-1.5" title={hit.title}><HitValue hit={hit} maxHit={maxHit} /></td>
@@ -561,8 +565,8 @@ function StrategyDetailPanel({
         {profile ? <p className="mt-1 text-xs text-muted-foreground" title="依策略特性用 3、5 或 10 日結果窗；全部成熟的指標才會在上限內調整正式權重">多週期證據：主要週期 {profile.primary_horizon_days} 日 · 指標成熟 {profile.metric_completion?.ready ?? 0} / {profile.metric_completion?.total ?? profile.required_metrics.length} · {profile.production_authority === 'formal_owner_input_active' ? '已是正式權重輸入' : profile.production_authority === 'formal_owner_input_ready' ? '就緒，待下一版正式 policy' : '只供比較'}</p> : null}
       </SideSection>
 
-      <SideSection title={learning.reward_unit === 'r_multiple' ? '趨勢：每日 R 倍數累積（加總）' : '趨勢：每日 Alpha 累積（扣成本、相對基準）'}>
-        <StrategyTrendChart series={learning.rolling_daily_series} windowSessions={windowSessions} evidenceAvailable={learning.evidence_available} unit={learning.reward_unit} />
+      <SideSection title={learning.reward_unit === 'r_multiple' ? '趨勢：每日 R 倍數累積（加總）' : '趨勢：每日 Alpha 累積（產業中性超額報酬，相對產業基準）'}>
+        <StrategyTrendChart series={learning.rolling_daily_series} windowSessions={windowSessions} evidenceAvailable={learning.evidence_available} unit={learning.reward_unit} horizonDays={learning.horizon_days} />
       </SideSection>
     </aside>
   )
@@ -832,13 +836,27 @@ export function StrategyLabBoard({ lab, hits }: { lab: StrategyLab; hits: Strate
     return { count: 0, share: 0, color: NO_HIT_COLOR }
   }
   const outside = (canonical?.hits ?? []).filter((hit) => hit.count > 0 && !tableIds.has(hit.id))
+  const bubbleItems = orderedRows.map((item) => ({
+    key: item.key,
+    id: item.row.id,
+    name: item.row.name,
+    lane: strategyLifecycleLane(item.row),
+    hitRate: item.row.learning.evidence_available && item.row.learning.reward_state === 'ready' ? item.row.learning.rolling_hit_rate : null,
+    alpha: item.row.learning.evidence_available && item.row.learning.reward_state === 'ready' ? item.row.learning.rolling_avg_return_pct : null,
+    samples: item.row.learning.rolling_samples,
+    weight: item.weight,
+    unit: item.row.learning.reward_unit,
+  }))
   return (
     <section className="grid gap-2.5 xl:grid-cols-[minmax(0,1fr)_360px] xl:items-start">
       <div className="min-w-0 rounded-lg border border-[#283140] bg-[#111319]/95">
         <header className="flex flex-wrap items-baseline gap-x-3 border-b border-white/[0.06] px-3 py-2">
           <h2 className="text-[0.875rem] font-semibold text-[#f5f7fb]">策略</h2>
-          <span className="text-xs text-[#8f9bb0]">正式在上、候選在下；色條＝今日命中占比，點色塊或列看明細</span>
+          <span className="text-xs text-[#8f9bb0]">正式在上、候選在下；氣泡圖與色條皆可點選聯動右側明細</span>
         </header>
+        {orderedRows.length > 0 && (
+          <StrategyBubbleChart items={bubbleItems} selectedKey={selectedStrategyKey} onSelect={pickStrategy} />
+        )}
         {canonical && canonical.totalHits > 0 ? (
           <div className="mx-3 mt-2 flex h-[26px] overflow-hidden rounded" role="img" aria-label="各策略今日命中占比">
             {canonical.hits.filter((hit) => hit.count > 0).map((hit) => {
@@ -879,7 +897,7 @@ export function StrategyLabBoard({ lab, hits }: { lab: StrategyLab; hits: Strate
         <footer className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-white/[0.06] px-3 py-1.5 text-xs text-[#7f8da3]">
           <StatusText tone="ok">正式・全額</StatusText><StatusText tone="warn">正式・降溫／權重 0</StatusText><StatusText tone="na">候選／累積中</StatusText><StatusText tone="fail">需修復</StatusText>
           <span>關卡（決策／樣本／成熟）：<b className={`font-mono font-normal ${GATE_TEXT.ok}`}>✓</b> 到門檻 · <b className={`font-mono font-normal ${GATE_TEXT.warn}`}>18/30</b> 未成熟（實際/門檻）· <b className={`font-mono font-normal ${GATE_TEXT.fail}`}>✗</b> 資料需修復 · 灰字＝不適用</span>
-          <span>勝率／Alpha／MDD 一律用同一個滾動視窗：近 {learning?.rolling_window?.sessions ?? '—'} 交易日（扣成本、相對基準）</span>
+          <span>勝率／Alpha／MDD 一律用同一個滾動視窗：近 {learning?.rolling_window?.sessions ?? '—'} 交易日（產業中性超額報酬 / residual return，相對產業基準且雙邊交易成本對消，非實單扣成本淨報酬）</span>
           {canonical ? (
             <span>今日命中＝L0 通過 {canonical.l0Passed == null ? '—' : hitCountText(canonical.l0Passed)} 檔中，各正式／觀察策略命中的檔數；一檔可被多個策略命中，占比以命中總數 {hitCountText(canonical.totalHits)} 計。{canonical.truncated ? `只回傳命中數前 ${canonical.listedCount} 個（共 ${canonical.totalCount ?? '—'} 個）；其餘顯示 —。` : ''}</span>
           ) : null}

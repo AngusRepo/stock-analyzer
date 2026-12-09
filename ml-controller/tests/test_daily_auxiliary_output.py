@@ -42,7 +42,7 @@ def test_actual_daily_materializer_seals_pe_pb_and_broker_without_expanding_fetc
             raise AssertionError('unexpected vendor fetch:'+key)
     monkeypatch.setitem(sys.modules,'finlab',SimpleNamespace(data=Source(),login=lambda *a,**kw:None))
     monkeypatch.setattr(tool,'login_finlab_sdk',lambda login:None)
-    monkeypatch.setattr(tool,'d1_counts',lambda start:{})
+    monkeypatch.setattr(tool,'d1_counts',lambda start,keys=None:{})
     monkeypatch.setattr(tool.time,'sleep',lambda seconds:None)
     scope={'fundamental_factor_diversity':{'pe','pb'},'broker_flow_diversity':set()}
     tool.materialize_specs(years=3,run_dir=tmp_path/'daily',
@@ -51,7 +51,10 @@ def test_actual_daily_materializer_seals_pe_pb_and_broker_without_expanding_fetc
     root=tmp_path/'daily/raw'
     m=json.loads((root/'training_auxiliary_full_vintage/manifest.json').read_bytes())
     assert set(m['fields'])=={'pe','pb'}
-    assert all(x['rows']==1 for x in m['fields'].values())
+    # 3ac0e3ad: daily refresh keeps the full vendor window (training_capture_start_date or --years)
+    # in the auxiliary vintage; only the canonical daily tail is clipped to the source window.
+    assert all(x['rows']==2 and x['requested_start_date']==tool.start_date_for_years(3) for x in m['fields'].values())
+    assert all(len(pd.read_parquet(root/'fundamental_factor_diversity'/(k+'.parquet')))==1 for k in ('pe','pb'))
     b=json.loads((root/'training_long_full_vintage/broker.json').read_bytes())
     assert b['start']==b['end']=='2026-10-12' and b['rows']==1
     values=pl.read_parquet(root/'training_long_full_vintage/broker.parquet')
@@ -72,7 +75,7 @@ def test_full_capture_broker_start_follows_training_capture_start(monkeypatch,tm
             raise AssertionError('unexpected vendor fetch:'+key)
     monkeypatch.setitem(sys.modules,'finlab',SimpleNamespace(data=Source(),login=lambda *a,**kw:None))
     monkeypatch.setattr(tool,'login_finlab_sdk',lambda login:None)
-    monkeypatch.setattr(tool,'d1_counts',lambda start:{})
+    monkeypatch.setattr(tool,'d1_counts',lambda start,keys=None:{})
     monkeypatch.setattr(tool.time,'sleep',lambda seconds:None)
     scope={'broker_flow_diversity':set()}
     tool.materialize_specs(years=3,run_dir=tmp_path/'full',lanes=list(scope),key_scope=scope,

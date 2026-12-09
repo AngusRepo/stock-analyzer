@@ -35,7 +35,12 @@ import type { Bindings } from '../types'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { sha256Text } from './datasetSnapshots'
 import type { HistoricalScreenerArtifactEvidence } from './historicalScreenerArtifactEvidence'
-import { CANONICAL_SELECTION_LABEL_SCHEMA_VERSION, CANONICAL_SELECTION_ROUNDTRIP_COST_BPS, withReferenceOverloadRetry } from './canonicalSelectionLabels'
+import {
+  CANONICAL_SELECTION_HORIZON_DAYS,
+  CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
+  CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,
+  withReferenceOverloadRetry,
+} from './canonicalSelectionLabels'
 import { STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION, STRATEGY_REPLACEMENT_POLICY_V7 } from './strategyMarginalEdgeV4'
 import {
   classifyStrategyEvaluability,
@@ -43,6 +48,9 @@ import {
   type StrategyEvaluabilityStatus,
 } from './strategyEvaluability'
 import { STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE } from './strategyEvidenceV5Contract'
+import {
+  DECISION_LOG_DATE_HOT_SQL, DECISION_LOG_FLOOR_DATASET, decisionLogDateReleased, loadReleasedDateFloor, loadReleasedDateFloorState,
+} from './learningReleasedDateFloor'
 import { SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS } from './selectionReferenceEvidence'
 import {
   MATRIX_RUN_SUMMARY_CLEAR_SQL,
@@ -423,6 +431,8 @@ export interface StrategyLearningSummary {
       rolling_reward_dates: number
       rolling_date_return_mean: number | null
       rolling_date_return_lcb90: number | null
+      /** Holding horizon (trading days) of the reward series; drives H-tranche MDD/curve and HAC lag (H - 1). */
+      horizon_days?: number
       /** Per-date series behind rolling_* (same window, same rows); read-only display input. */
       rolling_daily_series?: StrategyRollingDailyPoint[]
       latest_decision_date: string | null
@@ -450,7 +460,7 @@ export interface StrategyRollingDailyPoint {
   hits: number
 }
 
-/** Same rows and order the rolling_* metrics use; compounding date_return reproduces rolling MDD. */
+/** Same rows and order the rolling_* metrics use; H-tranche compounding date_return with learning.horizon_days reproduces rolling MDD. */
 export function buildStrategyRollingDailySeries(rows: Array<{
   date: string
   date_return: unknown
@@ -1809,6 +1819,11 @@ export async function persistStrategyDecisionRows(
 ): Promise<number> {
   await ensureStrategyLearningTables(db)
   if (rows.length === 0) return 0
+  // L-3a writer guard: dates below the released floor were drained to R2 (45-day hot window).
+  // Refuse before the evidence artifact and context rows; learning 0079 aborts the insert anyway.
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  const released = rows.find((row) => decisionLogDateReleased(row.date, releasedFloor))
+  if (released) throw new Error(`strategy_decision_log_date_released:${released.date}:${releasedFloor}`)
   let persistedRows = rows
   let contextStatements: D1PreparedStatement[] = []
   if (artifactEnv?.ARTIFACTS) {
@@ -2018,29 +2033,78 @@ function rewardForRow(row: StrategyRewardSourceRow): number | null {
   return finiteNumber(row.residual_return_net)
 }
 
-function maxDrawdownFromDateReturns(values: number[]): number | null {
-  if (!values.length) return null
-  let equity = 1
+/**
+ * Compute exact H-tranche equal-weight overlapping portfolio max drawdown.
+ * Each tranche k = i % H starts at 1 (equal 1/H capital allocation) and compounds
+ * tranches[k] *= Math.max(0, 1 + r_i); daily portfolio NAV = mean(tranches).
+ * When horizonDays = 1, reduces identically to standard daily compounding.
+ */
+export function maxDrawdownFromDateReturns(values: number[], horizonDays: number): number | null {
+  const finite = values.filter((value) => Number.isFinite(value))
+  if (!finite.length) return null
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
+  const tranches = new Array<number>(trancheCount).fill(1)
   let peak = 1
   let mdd = 0
-  for (const value of values) {
-    equity *= Math.max(0, 1 + value)
-    peak = Math.max(peak, equity)
-    mdd = Math.min(mdd, peak > 0 ? equity / peak - 1 : -1)
+  for (let index = 0; index < finite.length; index += 1) {
+    const trancheIndex = index % trancheCount
+    tranches[trancheIndex] *= Math.max(0, 1 + finite[index])
+    let trancheSum = 0
+    for (let tranche = 0; tranche < trancheCount; tranche += 1) trancheSum += tranches[tranche]
+    const nav = trancheSum / trancheCount
+    peak = Math.max(peak, nav)
+    mdd = Math.min(mdd, peak > 0 ? nav / peak - 1 : -1)
   }
   return round6(mdd)
 }
 
-export function summarizeDateClusteredReturns(values: number[]): {
+/**
+ * Summarize chronological date-clustered returns with Newey-West Bartlett HAC90 LCB:
+ *   lcb90 = mean - 1.281551565545 * se_hac,  se_hac = sqrt(lrv / n)
+ *   maxLag = max(0, round(horizonDays) - 1)
+ *   gamma_l = (1 / (n - 1)) * sum_{t=l}^{n-1} (x_t - mean)(x_{t-l} - mean)
+ *   rawLrv  = gamma_0 + 2 * sum_{l=1}^{min(maxLag, n-1)} (1 - l / (maxLag + 1)) * gamma_l
+ *   lrv     = max(0, gamma_0, rawLrv)
+ *
+ * Uses finite-sample (n - 1) normalization so horizonDays = 1 (maxLag = 0) reduces
+ * identically to standard i.i.d. sample variance s^2 / n. The conservative floor at
+ * max(0, gamma_0) guarantees finite, non-negative se_hac and prevents negative sample
+ * autocovariance in small samples from inflating confidence beyond i.i.d.
+ */
+export function summarizeDateClusteredReturns(
+  values: number[],
+  horizonDays: number,
+): {
   mean: number | null
   lcb90: number | null
 } {
   const finite = values.filter((value) => Number.isFinite(value))
-  if (!finite.length) return { mean: null, lcb90: null }
-  const mean = finite.reduce((sum, value) => sum + value, 0) / finite.length
-  if (finite.length < 2) return { mean: round6(mean), lcb90: null }
-  const variance = finite.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (finite.length - 1)
-  const standardError = Math.sqrt(Math.max(variance, 0) / finite.length)
+  const count = finite.length
+  if (!count) return { mean: null, lcb90: null }
+  const mean = finite.reduce((sum, value) => sum + value, 0) / count
+  if (count < 2) return { mean: round6(mean), lcb90: null }
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
+  const maxLag = Math.max(0, trancheCount - 1)
+  const effectiveLag = Math.min(maxLag, count - 1)
+  const denom = count - 1
+  const centered = finite.map((value) => value - mean)
+  let gamma0 = 0
+  for (let index = 0; index < count; index += 1) {
+    gamma0 += centered[index] * centered[index]
+  }
+  gamma0 /= denom
+  let rawLongRunVariance = gamma0
+  for (let lag = 1; lag <= effectiveLag; lag += 1) {
+    let covariance = 0
+    for (let index = lag; index < count; index += 1) {
+      covariance += centered[index] * centered[index - lag]
+    }
+    covariance /= denom
+    const bartlettWeight = 1 - lag / (maxLag + 1)
+    rawLongRunVariance += 2 * bartlettWeight * covariance
+  }
+  const longRunVariance = Math.max(0, gamma0, rawLongRunVariance)
+  const standardError = Math.sqrt(longRunVariance / count)
   return {
     mean: round6(mean),
     lcb90: round6(mean - 1.281551565545 * standardError),
@@ -2058,7 +2122,8 @@ export function buildStrategyRewardLedgerRows(
   options: { nowIso?: string; horizonDays?: number; marketSegment?: string; regime?: string; matchedTotal?: number } = {},
 ): StrategyRewardLedgerRow[] {
   const nowIso = options.nowIso ?? new Date().toISOString()
-  const horizonDays = options.horizonDays ?? 5
+  const horizonDays = options.horizonDays ?? CANONICAL_SELECTION_HORIZON_DAYS
+  const trancheCount = Number.isFinite(horizonDays) ? Math.max(1, Math.round(horizonDays)) : 1
   const buckets = new Map<string, {
     row: StrategyRewardSourceRow
     rewards: number[]
@@ -2101,7 +2166,8 @@ export function buildStrategyRewardLedgerRows(
     const evidence = {
       version: STRATEGY_LEARNING_VERSION,
       reward_source: 'canonical_selection_labels_v4.residual_return_net',
-      max_drawdown_semantic: 'date_clustered_equal_weight_compounded_residual_return_v1',
+      max_drawdown_semantic: 'date_clustered_equal_weight_h_tranche_compounded_residual_return_v2',
+      max_drawdown_tranche_count: trancheCount,
       max_drawdown_observation_dates: datePortfolioReturns.length,
       sample_symbols_preview: [...bucket.symbols].sort().slice(0, 20),
       date_start: dates[0] ?? null,
@@ -2120,7 +2186,7 @@ export function buildStrategyRewardLedgerRows(
       hit_rate: round6(hitRate),
       avg_return_pct: round6(avgReturn),
       reward_sum: round6(rewardSum),
-      max_drawdown_pct: maxDrawdownFromDateReturns(datePortfolioReturns),
+      max_drawdown_pct: maxDrawdownFromDateReturns(datePortfolioReturns, horizonDays),
       coverage: bucket.matchedTotal > 0 ? round6(rewards.length / bucket.matchedTotal) : null,
       market_segment: marketSegment,
       regime,
@@ -2187,6 +2253,16 @@ export async function materializeStrategyDecisionDailyStats(
   options: { canonicalProducerRunId?: string; skipEnsure?: boolean } = {},
 ): Promise<number> {
   if (!options.skipEnsure) await ensureStrategyLearningTables(db)
+  // L-3a: a released date has no hot decision rows; recounting it would reset its daily stats
+  // (the lifetime source for refreshStrategyLearningHeads) to zero. Keep the stats as they are.
+  const floorState = await loadReleasedDateFloorState(db)
+  if (decisionLogDateReleased(date, floorState.floor)) return 0
+  // A drain chunk can commit between this check and the write below (it deletes part of the day
+  // and raises the floor in one transaction), so the writes repeat the floor test atomically:
+  // after such a chunk the count may be partial, but the reset and upserts then change nothing.
+  // Without the receipts table (learning 0050) no drain can run and the guard is skipped.
+  const hotGuard = floorState.receiptsTable ? ` AND ${DECISION_LOG_DATE_HOT_SQL}` : ''
+  const hotDate = String(date).slice(0, 10)
   const { results } = await db.prepare(`
     SELECT strategy_id,
            strategy_version,
@@ -2247,14 +2323,14 @@ export async function materializeStrategyDecisionDailyStats(
        SET decisions=0, evaluable_decisions=0, unavailable_decisions=0, matched=0,
            decision_contract_version='strategy-evaluation-v2',
            projection_version='strategy-learning-daily-v2', updated_at=?
-     WHERE date=? AND decision_contract_version='strategy-evaluation-v2'
-  `).bind(nowIso, date)
+     WHERE date=? AND decision_contract_version='strategy-evaluation-v2'${hotGuard}
+  `).bind(nowIso, date, ...(hotGuard ? [hotDate] : []))
   const statements = rows.map((row) => db.prepare(`
     INSERT INTO strategy_learning_daily_stats (
       date, strategy_id, strategy_version, decisions, evaluable_decisions, unavailable_decisions,
       matched, decision_contract_version, projection_version, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE 1=1${hotGuard}
     ON CONFLICT(date, strategy_id, strategy_version) DO UPDATE SET
       decisions=excluded.decisions,
       evaluable_decisions=excluded.evaluable_decisions,
@@ -2274,6 +2350,7 @@ export async function materializeStrategyDecisionDailyStats(
     'strategy-evaluation-v2',
     'strategy-learning-daily-v2',
     nowIso,
+    ...(hotGuard ? [hotDate] : []),
   ))
   await db.batch([reset, ...statements])
   return rows.length
@@ -2775,6 +2852,38 @@ export async function materializeStrategyDecisionLogChunk(
   }
 }
 
+export const STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT = 50
+
+export type CanonicalStrategyDecisionGridParity = {
+  expectedRows: number
+  matrixRows: number
+  decisionRows: number
+  matrixEvaluableRows: number
+  decisionEvaluableRows: number
+  mismatchRows: number
+  releasedBeforeHotFloor?: true
+}
+
+async function countCanonicalHardGateDecisionRows(
+  db: D1Database,
+  options: {
+    date: string
+    canonicalProducerRunId: string
+  },
+): Promise<number> {
+  const row = await db.prepare(`
+    SELECT COUNT(*) count
+      FROM strategy_decision_log d
+     WHERE d.date=?
+       AND EXISTS (
+         SELECT 1 FROM selection_reference_snapshots_v1 r
+          WHERE r.signal_date=d.date AND r.symbol=d.symbol
+            AND r.producer_run_id=? AND r.hard_gate_passed=1
+       )
+  `).bind(options.date, options.canonicalProducerRunId).first<{ count: number | string }>()
+  return Number(row?.count ?? 0)
+}
+
 export async function repairHistoricalStrategyDecisionGrid(
   db: D1Database,
   options: {
@@ -2789,7 +2898,17 @@ export async function repairHistoricalStrategyDecisionGrid(
   decisionRowsBefore: number
   decisionRowsAfter: number
   persistedRows: number
+  parity: CanonicalStrategyDecisionGridParity
+  releasedBeforeHotFloor?: true
 }> {
+  // L-3a: a released date (below the 45-day floor) is not rebuilt; its rows live only in R2.
+  if (decisionLogDateReleased(options.date, await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET))) {
+    return { date: options.date, candidateRows: 0, strategyRows: 0, expectedRows: 0,
+      decisionRowsBefore: 0, decisionRowsAfter: 0, persistedRows: 0,
+      parity: { expectedRows: 0, matrixRows: 0, decisionRows: 0, matrixEvaluableRows: 0,
+        decisionEvaluableRows: 0, mismatchRows: 0, releasedBeforeHotFloor: true },
+      releasedBeforeHotFloor: true }
+  }
   const source = await db.prepare(`
     SELECT reference_candidate_count, strategy_count, expected_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -2810,28 +2929,29 @@ export async function repairHistoricalStrategyDecisionGrid(
   ) {
     throw new Error(`historical_strategy_decision_source_grid_invalid:${options.date}`)
   }
-  const countDecisionRows = async (): Promise<number> => {
-    const row = await db.prepare(`
-      SELECT COUNT(*) count
-        FROM strategy_decision_log d
-       WHERE d.date=?
-         AND EXISTS (
-           SELECT 1 FROM selection_reference_snapshots_v1 r
-            WHERE r.signal_date=d.date AND r.symbol=d.symbol
-              AND r.producer_run_id=? AND r.hard_gate_passed=1
-         )
-    `).bind(options.date, options.canonicalProducerRunId).first<{ count: number | string }>()
-    return Number(row?.count ?? 0)
-  }
-  const decisionRowsBefore = await countDecisionRows()
+  const decisionRowsBefore = await countCanonicalHardGateDecisionRows(db, options)
   if (decisionRowsBefore > expectedRows) {
     throw new Error(
       `historical_strategy_decision_grid_overflow:${options.date}:${decisionRowsBefore}/${expectedRows}`,
     )
   }
+  const symbolRow = await db.prepare(`
+    SELECT json_group_array(symbol) AS symbols_json
+      FROM selection_reference_snapshots_v1
+     WHERE signal_date=? AND producer_run_id=? AND hard_gate_passed=1
+  `).bind(options.date, options.canonicalProducerRunId).first<{ symbols_json: string | null }>()
+  const rawSymbols = symbolRow?.symbols_json ? JSON.parse(symbolRow.symbols_json) : []
+  const symbols: string[] = Array.isArray(rawSymbols)
+    ? rawSymbols.map((symbol) => String(symbol)).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    : []
   // An identical retry must not rewrite the full grid and every index. Compare
   // all persisted payload/lineage fields; created_at changes only with the row.
-  const projection = await db.prepare(`
+  let persistedRows = 0
+  for (let offset = 0; offset < symbols.length; offset += STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT) {
+    const segment = symbols.slice(offset, offset + STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT)
+    const firstSymbol = segment[0]
+    const lastSymbol = segment[segment.length - 1]
+    const projection = await db.prepare(`
       INSERT INTO strategy_decision_log (
         decision_id, date, symbol, name, strategy_id, strategy_version,
         strategy_status, alpha_bucket, evaluable, evaluability_status,
@@ -2875,6 +2995,7 @@ export async function repairHistoricalStrategyDecisionGrid(
           ON r.signal_date=m.signal_date AND r.symbol=m.symbol
          AND r.producer_run_id=m.producer_run_id AND r.hard_gate_passed=1
        WHERE m.signal_date=? AND m.producer_run_id=?
+         AND m.symbol BETWEEN ? AND ?
       ON CONFLICT(date, symbol, strategy_id, strategy_version) DO UPDATE SET
         decision_id=excluded.decision_id,
         name=excluded.name,
@@ -2909,48 +3030,16 @@ export async function repairHistoricalStrategyDecisionGrid(
         AND strategy_decision_log.context_id IS excluded.context_id
         AND strategy_decision_log.evidence_artifact_id IS excluded.evidence_artifact_id
       )
-    `).bind(options.date, options.canonicalProducerRunId).run()
-  const persistedRows = Number(projection?.meta?.changes ?? 0)
-  const decisionRowsAfter = await countDecisionRows()
+    `).bind(options.date, options.canonicalProducerRunId, firstSymbol, lastSymbol).run()
+    persistedRows += Number(projection?.meta?.changes ?? 0)
+  }
+  const decisionRowsAfter = await countCanonicalHardGateDecisionRows(db, options)
   if (decisionRowsAfter !== expectedRows) {
     throw new Error(
       `historical_strategy_decision_grid_incomplete:${options.date}:${decisionRowsAfter}/${expectedRows}`,
     )
   }
-  const parity = await db.prepare(`
-    SELECT COUNT(*) mismatch_rows
-      FROM strategy_label_matrix_v4 m
-      LEFT JOIN strategy_decision_log d
-        ON d.date=m.signal_date AND d.symbol=m.symbol
-       AND d.strategy_id=m.strategy_id AND d.strategy_version=m.strategy_version
-     WHERE m.signal_date=? AND m.producer_run_id=?
-       AND (
-         d.decision_id IS NULL
-         OR d.strategy_status<>m.strategy_status
-         OR d.alpha_bucket<>m.alpha_bucket
-         OR d.evaluable<>m.evaluable
-         OR COALESCE(d.evaluability_status, '')<>COALESCE(m.evaluability_status, '')
-         OR COALESCE(d.unavailable_reason, '')<>COALESCE(m.unavailable_reason, '')
-         OR d.matched<>CASE WHEN m.evaluable=1 AND m.strategy_hit=1 THEN 1 ELSE 0 END
-         OR CASE
-           WHEN m.evaluable=1 AND m.strategy_hit=1
-             THEN d.match_score IS NULL
-               OR ABS(d.match_score - MIN(1.0, MAX(0.0, COALESCE(m.match_strength, 0)))) > 0.000000001
-           ELSE d.match_score IS NOT NULL
-         END
-         OR d.reason_code<>CASE
-           WHEN m.evaluable<>1 THEN 'strategy_spec_unavailable:' || COALESCE(m.unavailable_reason, m.evaluability_status)
-           WHEN m.strategy_hit=1 THEN 'strategy_spec_matched'
-           ELSE 'strategy_spec_no_match'
-         END
-         OR d.evaluation_contract_version<>'strategy-evaluation-v2'
-       )
-  `).bind(options.date, options.canonicalProducerRunId).first<{ mismatch_rows: number | string }>()
-  if (Number(parity?.mismatch_rows ?? 0) !== 0) {
-    throw new Error(
-      `historical_strategy_decision_grid_parity_failed:${options.date}:${parity?.mismatch_rows ?? 0}`,
-    )
-  }
+  const parity = await assertCanonicalStrategyDecisionGridParity(db, options)
   return {
     date: options.date,
     candidateRows,
@@ -2959,20 +3048,57 @@ export async function repairHistoricalStrategyDecisionGrid(
     decisionRowsBefore,
     decisionRowsAfter,
     persistedRows,
+    parity,
+  }
+}
+
+export async function verifyOrRepairCanonicalStrategyDecisionGrid(
+  db: D1Database,
+  options: {
+    date: string
+    canonicalProducerRunId: string
+  },
+): Promise<{
+  repaired: boolean
+  parity: CanonicalStrategyDecisionGridParity
+  repair?: Awaited<ReturnType<typeof repairHistoricalStrategyDecisionGrid>>
+}> {
+  try {
+    const parity = await assertCanonicalStrategyDecisionGridParity(db, options)
+    const decisionRows = await countCanonicalHardGateDecisionRows(db, options)
+    if (decisionRows > parity.expectedRows) {
+      throw new Error(
+        `historical_strategy_decision_grid_overflow:${options.date}:${decisionRows}/${parity.expectedRows}`,
+      )
+    }
+    return {
+      repaired: false,
+      parity,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (!message.startsWith('strategy_decision_canonical_parity_failed:')) {
+      throw error
+    }
+    const repair = await repairHistoricalStrategyDecisionGrid(db, options)
+    return {
+      repaired: true,
+      parity: repair.parity,
+      repair,
+    }
   }
 }
 
 export async function assertCanonicalStrategyDecisionGridParity(
   db: D1Database,
   options: { date: string; canonicalProducerRunId: string },
-): Promise<{
-  expectedRows: number
-  matrixRows: number
-  decisionRows: number
-  matrixEvaluableRows: number
-  decisionEvaluableRows: number
-  mismatchRows: number
-}> {
+): Promise<CanonicalStrategyDecisionGridParity> {
+  // L-3a: matrix cells outlive the decision rows of a released date; the LEFT JOIN would count
+  // every cell as a mismatch. Nothing is compared (and nothing thrown) below the floor.
+  if (decisionLogDateReleased(options.date, await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET))) {
+    return { expectedRows: 0, matrixRows: 0, decisionRows: 0, matrixEvaluableRows: 0,
+      decisionEvaluableRows: 0, mismatchRows: 0, releasedBeforeHotFloor: true }
+  }
   const source = await db.prepare(`
     SELECT expected_cell_count
       FROM strategy_label_matrix_runs_v4
@@ -4038,7 +4164,8 @@ export async function buildStrategyLearningSummary(
     ? (await db.prepare(`
         SELECT strategy_id,
                strategy_version,
-               MIN(max_drawdown_pct) AS max_drawdown_pct
+               MIN(max_drawdown_pct) AS max_drawdown_pct,
+               MAX(horizon_days) AS horizon_days
           FROM strategy_reward_ledger
          WHERE selection_contract_version = 'selection-reference-snapshot-v3'
          GROUP BY strategy_id, strategy_version
@@ -4046,6 +4173,7 @@ export async function buildStrategyLearningSummary(
         strategy_id: string
         strategy_version: string
         max_drawdown_pct: number | null
+        horizon_days: number | null
       }>()).results ?? []
     : []
   const lifetimeMddBySpec = new Map(
@@ -4053,6 +4181,15 @@ export async function buildStrategyLearningSummary(
       row.strategy_id + '|' + row.strategy_version,
       row.max_drawdown_pct == null ? null : Number(row.max_drawdown_pct),
     ]),
+  )
+  const horizonDaysBySpec = new Map(
+    (lifetimeMddRows ?? []).map((row) => {
+      const parsed = finiteNumber(row.horizon_days)
+      return [
+        row.strategy_id + '|' + row.strategy_version,
+        parsed != null && parsed >= 1 ? Math.round(parsed) : null,
+      ] as const
+    }),
   )
 
   const { results: windowDateRows } = await db.prepare(`
@@ -4153,10 +4290,11 @@ export async function buildStrategyLearningSummary(
       const selectionRollingSamples = rewardRows.reduce((sum, row) => sum + Number(row.reward_samples ?? 0), 0)
       const selectionRollingHits = rewardRows.reduce((sum, row) => sum + Number(row.reward_hits ?? 0), 0)
       const selectionRollingRewardSum = rewardRows.reduce((sum, row) => sum + Number(row.reward_sum ?? 0), 0)
+      const horizonDays = horizonDaysBySpec.get(key) ?? CANONICAL_SELECTION_HORIZON_DAYS
       const selectionDateReturns = rewardRows
         .map((row) => finiteNumber(row.date_portfolio_return))
         .filter((value): value is number => value != null)
-      const selectionDateReturnStats = summarizeDateClusteredReturns(selectionDateReturns)
+      const selectionDateReturnStats = summarizeDateClusteredReturns(selectionDateReturns, horizonDays)
       const rollingSamples = selectionRollingSamples
       const rollingHits = selectionRollingHits
       const rollingRewardSum = selectionRollingRewardSum
@@ -4191,10 +4329,11 @@ export async function buildStrategyLearningSummary(
           rolling_samples: rollingSamples,
           rolling_hit_rate: rollingSamples > 0 ? round6(rollingHits / rollingSamples) : null,
           rolling_avg_return_pct: rollingSamples > 0 ? round6(rollingRewardSum / rollingSamples) : null,
-          rolling_max_drawdown_pct: maxDrawdownFromDateReturns(selectionDateReturns),
+          rolling_max_drawdown_pct: maxDrawdownFromDateReturns(selectionDateReturns, horizonDays),
           rolling_reward_dates: rewardRows.length,
           rolling_date_return_mean: selectionDateReturnStats.mean,
           rolling_date_return_lcb90: selectionDateReturnStats.lcb90,
+          horizon_days: horizonDays,
           rolling_daily_series: buildStrategyRollingDailySeries(rewardRows.map((row) => ({
             date: row.date, date_return: row.date_portfolio_return, samples: row.reward_samples, hits: row.reward_hits,
           }))),
@@ -4265,9 +4404,15 @@ export async function listHistoricalStrategyEvidenceV5Dates(
   },
 ): Promise<string[]> {
   const maxDates = Math.max(1, Math.min(5, Math.floor(options.maxDates ?? 2)))
+  // L-3a: V5 reconstruction reads the decision grid of each date; dates below the released floor
+  // have none in D1 and are not rebuilt (no cold read, Wei 2026-12-03).
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  const frontierStartDate = releasedFloor && releasedFloor > STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE
+    ? releasedFloor : STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE
   if (options.priorityOnly) {
     const priorityDate = String(options.priorityDate ?? '').slice(0, 10)
     if (!/^\d{4}-\d{2}-\d{2}$/.test(priorityDate)) return []
+    if (decisionLogDateReleased(priorityDate, releasedFloor)) return []
     const canonicalRunIds = await options.resolveCanonicalScreenerRunIds?.(options.asOfDate) ?? {}
     const producerRunId = canonicalRunIds[priorityDate]
     if (!producerRunId) return []
@@ -4448,7 +4593,7 @@ export async function listHistoricalStrategyEvidenceV5Dates(
      ORDER BY d.date ASC
      LIMIT ?
   `).bind(
-    STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE,
+    frontierStartDate,
     frontierEndDate,
     JSON.stringify(canonicalRunIds),
     maxDates,
@@ -4479,8 +4624,11 @@ export async function rebuildHistoricalStrategyEvidenceV5(
   },
 ): Promise<{ attemptedDates: number; successfulDates: number; blockedDates: number; rebuiltDecisions: number; rebuiltMatrixRows: number }> {
   await ensureStrategyLearningTables(db)
-  const candidateDates = options.candidateDates
-    ?? await listHistoricalStrategyEvidenceV5Dates(db, options)
+  const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
+  // A caller-supplied list may predate a drain pass; released dates are dropped, not rebuilt.
+  const candidateDates = (options.candidateDates
+    ?? await listHistoricalStrategyEvidenceV5Dates(db, options))
+    .filter((date) => !decisionLogDateReleased(date, releasedFloor))
   const canonicalRunIds = await options.resolveCanonicalScreenerRunIds?.(options.asOfDate) ?? {}
   const {
     persistSelectionEvidenceV4,

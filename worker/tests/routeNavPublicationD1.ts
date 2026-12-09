@@ -46,6 +46,12 @@ async function fixture(run: (db: D1Database, capture: Capture) => Promise<void>,
       const sql = fs.readFileSync('domain-migrations/learning/' + name, 'utf8')
       await db.batch(sql.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)))
     }
+    for (const name of ['0047_atomic_nav_adoption.sql', '0052_strategy_paper_nav_authority.sql']) {
+      const sql = fs.readFileSync('domain-migrations/learning/' + name, 'utf8')
+      const stmts = sql.split(/;\s*\n/).map(s => s.trim())
+        .filter(s => s && !s.includes('strategy_marginal_edge_head_v4'))
+      for (const stmt of stmts) await db.prepare(stmt).run()
+    }
     for (const sql of [
       `CREATE TABLE selection_reference_snapshots_v1(signal_date TEXT,symbol TEXT,producer_run_id TEXT,
         strategy_challenger_affinity_version TEXT,strategy_challenger_route_version TEXT,

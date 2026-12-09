@@ -8,12 +8,24 @@
 .mpool .mp-ph h2 { margin: 0; font-size: 0.9375rem; font-weight: 600; }
 .mpool .mp-ph span { font-size: 0.8125rem; color: var(--mp-sub); }
 
-/* KPI 條 */
-.mpool .mp-kpis { display: flex; flex-wrap: wrap; gap: 6px; }
-.mpool .mp-kpi { display: flex; align-items: center; gap: 6px; background: var(--mp-card); border: 1px solid var(--mp-border); border-radius: 6px; padding: 4px 10px; font-size: 0.8125rem; color: var(--mp-sub); white-space: nowrap; }
-.mpool .mp-kpi b { font-size: 1.0625rem; color: var(--mp-fg); font-weight: 600; }
-.mpool .mp-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.8125rem; color: var(--mp-sub); margin-top: 6px; }
+/* 頂部 4 張分層狀態卡 */
+.mpool .mp-cards-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+@media (max-width: 1199px) { .mpool .mp-cards-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 639px) { .mpool .mp-cards-4 { grid-template-columns: minmax(0, 1fr); } }
+.mpool .mp-stat-card { background: var(--mp-card); border: 1px solid var(--mp-border); border-left-width: 3px; border-radius: 8px; padding: 8px 11px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.mpool .mp-stat-card.tone-ok { border-left-color: var(--ok); }
+.mpool .mp-stat-card.tone-warn { border-left-color: var(--warn); }
+.mpool .mp-stat-card.tone-fail { border-left-color: var(--fail); }
+.mpool .mp-stat-card.tone-info { border-left-color: var(--primary); }
+.mpool .mp-stat-lbl { font-size: 0.75rem; color: var(--mp-sub); }
+.mpool .mp-stat-val { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 0.9375rem; font-weight: 600; color: var(--mp-fg); }
+.mpool .mp-stat-val small { font-size: 0.75rem; font-weight: 400; color: var(--mp-sub); }
+.mpool .mp-stat-sub { font-size: 0.75rem; color: var(--mp-sub); line-height: 1.4; overflow-wrap: anywhere; }
+.mpool .mp-stat-sub b { color: var(--mp-fg); font-weight: 500; }
+.mpool .mp-stat-cohort { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.mpool .mp-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 0.8125rem; color: var(--mp-sub); margin-top: 2px; }
 .mpool .mp-meta b { color: var(--mp-fg); font-weight: 500; word-break: break-all; }
+.mpool .mp-live-collapsed { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 4px; padding: 6px 8px; border-radius: 5px; background: var(--mp-muted); font-size: 0.75rem; color: var(--mp-sub); }
 
 /* 提示列 */
 .mpool .mp-alert { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; background: var(--mp-card); border: 1px solid var(--mp-border); border-left: 3px solid var(--fail); border-radius: 6px; padding: 5px 10px; font-size: 0.8125rem; }
@@ -24,8 +36,9 @@
 .mpool .mp-btn:disabled { opacity: .5; cursor: default; }
 .mpool .mp-btn.warn { border-color: var(--warn); color: var(--warn); }
 
-/* 主區：表格＋右側明細；1400 以下明細移到表格下方 */
+/* 主區：左欄（模型表＋CPCV 對比圖＋研究候選）＋右側明細；1400 以下明細移到下方 */
 .mpool .mp-main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 10px; align-items: start; }
+.mpool .mp-left { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 @media (max-width: 1399px) { .mpool .mp-main { grid-template-columns: minmax(0, 1fr); } }
 
 .sv-stockintelli-page .mpool table.mp-rows { border-collapse: collapse; border-spacing: 0; width: 100%; }
@@ -67,9 +80,9 @@
 .mpool .prog i { display: block; width: 9px; height: 9px; border-radius: 2px; background: var(--na); }
 .mpool .prog i.ok { background: var(--ok); }
 .mpool .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 3px; font-size: 0.8125rem; background: var(--mp-muted); color: var(--mp-sub); }
-.mpool .chip.ok { background: rgba(91, 155, 255, .16); color: #a9c8ff; }
-.mpool .chip.warn { background: rgba(245, 165, 36, .16); color: var(--warn); }
-.mpool .chip.fail { background: rgba(240, 91, 176, .16); color: #f7a6d3; }
+.mpool .chip.ok { background: var(--ok-soft, rgba(45, 212, 191, .16)); color: var(--ok); }
+.mpool .chip.warn { background: var(--warn-soft, rgba(245, 165, 36, .16)); color: var(--warn); }
+.mpool .chip.fail { background: var(--fail-soft, rgba(244, 63, 94, .16)); color: var(--fail); }
 .mpool .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.75rem; color: var(--mp-sub); padding: 6px 10px; border-top: 1px solid var(--mp-border); }
 .mpool .legend span { display: inline-flex; align-items: center; gap: 4px; }
 
@@ -93,7 +106,7 @@
 
 /* 窄螢幕：每個模型一張卡，欄位照樣直接顯示（不橫捲、不收合） */
 .mpool .mp-cards { display: none; }
-@media (max-width: 1023px) {
+@media (max-width: 1120px) {
   .mpool table.mp-rows { display: none; }
   .mpool .mp-cards { display: block; }
   .mpool .mp-card { padding: 8px 10px; border-top: 1px solid var(--mp-border); cursor: pointer; }

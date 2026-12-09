@@ -29,7 +29,7 @@ export async function mergeArchivedMarketHistory(
       a.schema_version,a.metadata_json,
       (SELECT MAX(i.completed_at) FROM data_retention_run_items i WHERE i.status='success'
         AND i.deleted_rows=a.row_count
-        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=a.artifact_id
+        AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.artifact_id') END=+a.artifact_id
         AND CASE WHEN json_valid(i.evidence_json) THEN json_extract(i.evidence_json,'$.checksum') END=a.checksum) release_verified_at
       FROM run_artifacts a
       WHERE domain=? AND schema_version=? AND retention_class='ten_year_cold_archive'

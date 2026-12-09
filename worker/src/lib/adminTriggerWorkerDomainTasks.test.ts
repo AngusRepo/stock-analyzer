@@ -1,11 +1,19 @@
 import { strict as assert } from 'node:assert'
 import * as fs from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
+  buildAdminWorkerDomainTaskMap,
+  classifyManualFinalizeFailure,
   normalizeAndValidateAuditJsonTargets,
   resumeStrategyLearningRepairRetry,
   summarizeMlControllerWarmupTargets,
 } from './adminTriggerWorkerDomainTasks'
+import {
+  isTransientD1Overload,
+  STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+} from './strategyLearningRecoveryWatchdog'
+import { STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX } from './strategyLearningRunState'
 
 const healthy = summarizeMlControllerWarmupTargets({
   targets: {
@@ -229,4 +237,298 @@ test('the manual finalizer routes its repair retry through the intent-aware gate
   assert.match(block, /expectedCoverage:\{[\s\S]*strategyCount:\(await listStrategySpecsForLearning\(learningDb\)\)\.specs\.length/)
   const repairGate = block.indexOf('resumeStrategyLearningRepairRetry(')
   assert.ok(repairGate >= 0 && repairGate < block.indexOf('claimStrategyLearningPage(runStateDb'))
+})
+
+test('manual finalizer verifies canonical grid parity before completion and handles pre-materialization D1 overload transiently', () => {
+  const block = source.slice(
+    source.indexOf("'strategy-learning-finalize': async () =>"),
+    source.indexOf("'selection-reference-identity-repair': async () =>"),
+  )
+  const verifyCall = block.indexOf('await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb')
+  const completeCall = block.indexOf('const coverage = await completeStrategyLearningRun')
+  assert.ok(verifyCall >= 0 && verifyCall < completeCall,
+    'canonical matrix/log parity must be verified before completing materialization')
+
+  const strategyLearningSource = fs.readFileSync('src/lib/strategyLearning.ts', 'utf8')
+  const verifyOrRepairBody = strategyLearningSource.slice(
+    strategyLearningSource.indexOf('export async function verifyOrRepairCanonicalStrategyDecisionGrid'),
+    strategyLearningSource.indexOf('export async function assertCanonicalStrategyDecisionGridParity'),
+  )
+  assert.ok(
+    verifyOrRepairBody.indexOf('assertCanonicalStrategyDecisionGridParity(') >= 0
+      && verifyOrRepairBody.indexOf('assertCanonicalStrategyDecisionGridParity(')
+        < verifyOrRepairBody.indexOf('repairHistoricalStrategyDecisionGrid('),
+    'canonical matrix/log parity must be verified before completing materialization',
+  )
+
+  assert.match(
+    block,
+    /isTransientD1Overload[\s\S]*?import\('\.\/strategyLearningRecoveryWatchdog'\)/,
+    'must import isTransientD1Overload from strategyLearningRecoveryWatchdog',
+  )
+
+  const catchBlock = block.slice(block.indexOf('} catch (error) {'))
+  const transientCheck = catchBlock.indexOf('isTransientD1Overload(error)')
+  const releaseCall = catchBlock.indexOf('releaseStrategyLearningPageForRetry(runStateDb')
+  const transientThrow = catchBlock.indexOf('throw new Error(decision.thrownMessage)')
+  const failCall = catchBlock.indexOf('failStrategyLearningRun(runStateDb')
+  const postVerifyErrorLog = catchBlock.indexOf("logSchedulerResult(c.env.KV, 'post-verify-chain'")
+  assert.ok(transientCheck >= 0, 'manual catch must inspect isTransientD1Overload')
+  assert.ok(releaseCall > transientCheck, 'manual catch must release page on transient overload')
+  assert.ok(transientThrow > releaseCall, 'manual catch must throw after releasing page')
+  assert.ok(transientThrow < failCall, 'transient release must exit before failStrategyLearningRun')
+  assert.ok(transientThrow < postVerifyErrorLog, 'transient release must exit before writing post-verify-chain error log')
+  const transientBranch = catchBlock.slice(transientCheck, failCall)
+  assert.doesNotMatch(transientBranch, /UPDATE_QUEUE\.send/, 'manual transient release must not enqueue a queue message')
+})
+
+test('classifyManualFinalizeFailure releases transient D1 overload within retry budget', () => {
+  const err = new Error('D1_ERROR: D1 DB is overloaded')
+  assert.equal(isTransientD1Overload(err), true)
+  const decision = classifyManualFinalizeFailure({
+    runDate: '2026-12-01',
+    error: err,
+    materializationValidated: false,
+    terminalPolicyClosureFailure: false,
+    isTransientOverload: isTransientD1Overload(err),
+    retries: 0,
+    maxRetries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+    transientPrefix: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+    nowMs: 1_700_000_000_000,
+  })
+  assert.equal(decision.action, 'release_transient')
+  assert.equal(decision.retry, 1)
+  assert.equal(decision.maxRetries, STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES)
+  assert.equal(
+    decision.releaseError,
+    `${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX}1/${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES}:at=1700000000000:D1_ERROR: D1 DB is overloaded`,
+  )
+  assert.equal(
+    decision.thrownMessage,
+    `strategy_learning_finalize_transient_released:2026-12-01:retry=1/${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES}:D1_ERROR: D1 DB is overloaded`,
+  )
+})
+
+test('classifyManualFinalizeFailure exhausts budget into terminal failure with queue-compatible prefix', () => {
+  const err = new Error('D1_ERROR: D1 DB is overloaded')
+  const decision = classifyManualFinalizeFailure({
+    runDate: '2026-12-01',
+    error: err,
+    materializationValidated: false,
+    terminalPolicyClosureFailure: false,
+    isTransientOverload: isTransientD1Overload(err),
+    retries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+    maxRetries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+    transientPrefix: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+  })
+  assert.equal(decision.action, 'terminal')
+  assert.equal(decision.exhausted, true)
+  assert.equal(
+    decision.failureMessage,
+    `strategy_learning_materialize_transient_exhausted:retries=${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES}:D1_ERROR: D1 DB is overloaded`,
+  )
+})
+
+test('classifyManualFinalizeFailure keeps deterministic errors and post-materialization errors on terminal/defer path', () => {
+  for (const err of [
+    new Error('strategy_decision_canonical_parity_failed:2026-12-01:rows=1/2/2:evaluable=1/2:mismatch=1'),
+    new Error('D1_ERROR: near "SELEC": syntax error'),
+    new Error('D1_ERROR: UNIQUE constraint failed: strategy_decision_log.decision_id'),
+  ]) {
+    assert.equal(isTransientD1Overload(err), false, err.message)
+    const decision = classifyManualFinalizeFailure({
+      runDate: '2026-12-01',
+      error: err,
+      materializationValidated: false,
+      terminalPolicyClosureFailure: false,
+      isTransientOverload: isTransientD1Overload(err),
+      retries: 0,
+      maxRetries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+      transientPrefix: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+    })
+    assert.equal(decision.action, 'terminal')
+    assert.equal(decision.exhausted, false)
+    assert.equal(decision.failureMessage, err.message)
+  }
+
+  const postMat = classifyManualFinalizeFailure({
+    runDate: '2026-12-01',
+    error: new Error('D1_ERROR: D1 DB is overloaded'),
+    materializationValidated: true,
+    terminalPolicyClosureFailure: false,
+    isTransientOverload: true,
+    retries: 0,
+    maxRetries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+    transientPrefix: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+  })
+  assert.equal(postMat.action, 'terminal')
+  assert.equal(postMat.exhausted, false)
+})
+
+function manualFinalizeFixture(options: {
+  initialRetries?: number
+  learningError: Error
+}) {
+  const date = '2026-12-01'
+  const runId = 'run-manual-1'
+  const ops = new DatabaseSync(':memory:')
+  ops.exec(fs.readFileSync('domain-schemas/ops.sql', 'utf8'))
+  ops.prepare(`
+    INSERT INTO pipeline_stage_runs(business_date, stage, canonical_run_id, status)
+    VALUES (?, 'post_verify_chain', ?, 'waiting')
+  `).run(date, runId)
+  ops.prepare(`
+    INSERT INTO strategy_learning_runs(
+      business_date, canonical_run_id, producer_run_id, status, cursor_symbol,
+      expected_candidates, processed_candidates, strategy_count,
+      expected_decision_rows, persisted_decision_rows, production_authority_intent
+    ) VALUES (?, ?, 'producer-1', 'queued', '9958', 2, 2, 1, 2, 2, 0)
+  `).run(date, runId)
+
+  const wrapSqlite = (sqlite: DatabaseSync) => {
+    const stmt = (sql: string, args: any[] = []) => {
+      const s = {
+        bind(...values: any[]) { return stmt(sql, values) },
+        async first() { return sqlite.prepare(sql).get(...args) ?? null },
+        async all() { return { results: sqlite.prepare(sql).all(...args), success: true, meta: {} } },
+        async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...args).changes) } } },
+      }
+      return s
+    }
+    return { prepare: (sql: string) => stmt(sql) } as unknown as D1Database
+  }
+
+  const learningDb = {
+    prepare() {
+      const s = {
+        bind() { return s },
+        async first() { throw options.learningError },
+        async all() { throw options.learningError },
+        async run() { throw options.learningError },
+      }
+      return s
+    },
+  } as unknown as D1Database
+
+  const kvStore = new Map<string, string>()
+  const retryKey = `strategy-learning:materialize-transient-retries:${date}:${runId}`
+  if (options.initialRetries != null) kvStore.set(retryKey, String(options.initialRetries))
+  const kv = {
+    async get(key: string, type?: string) {
+      const val = kvStore.get(key) ?? null
+      return type === 'json' && val ? JSON.parse(val) : val
+    },
+    async put(key: string, value: string) {
+      kvStore.set(key, value)
+    },
+  } as unknown as KVNamespace
+
+  const queuedMessages: unknown[] = []
+  const c = {
+    env: {
+      MULTI_D1_ACTIVE_DOMAINS: 'ops,learning',
+      DB: wrapSqlite(ops),
+      OPS_DB: wrapSqlite(ops),
+      LEARNING_DB: learningDb,
+      KV: kv,
+      UPDATE_QUEUE: {
+        async send(msg: unknown) { queuedMessages.push(msg) },
+      },
+    },
+    req: {
+      query(name: string) {
+        return name === 'date' ? date : undefined
+      },
+      header() { return undefined },
+    },
+  }
+  const tasks = buildAdminWorkerDomainTaskMap(c, {} as any)
+  return {
+    date,
+    runId,
+    retryKey,
+    ops,
+    kvStore,
+    queuedMessages,
+    run: () => tasks['strategy-learning-finalize'](),
+  }
+}
+
+test('manual strategy-learning-finalize releases run to queued on transient D1 overload within budget without failing post-verify or evening-chain', async () => {
+  const f = manualFinalizeFixture({
+    learningError: new Error('D1_ERROR: D1 DB is overloaded'),
+  })
+  try {
+    await assert.rejects(
+      f.run(),
+      { message: /^strategy_learning_finalize_transient_released:2026-12-01:retry=1\/6:D1_ERROR: D1 DB is overloaded$/ },
+    )
+    const runRow = f.ops.prepare(
+      'SELECT status, cursor_symbol, lease_owner, lease_expires_at, last_error FROM strategy_learning_runs WHERE business_date=?',
+    ).get(f.date) as any
+    assert.equal(runRow.status, 'queued')
+    assert.equal(runRow.cursor_symbol, '9958')
+    assert.equal(runRow.lease_owner, null)
+    assert.equal(runRow.lease_expires_at, null)
+    assert.match(String(runRow.last_error), /^strategy_learning_materialize_transient_retry:1\/6:at=\d+:D1_ERROR: D1 DB is overloaded$/)
+
+    const stageRow = f.ops.prepare(
+      "SELECT status FROM pipeline_stage_runs WHERE business_date=? AND stage='post_verify_chain'",
+    ).get(f.date) as any
+    assert.equal(stageRow.status, 'waiting')
+
+    assert.equal(f.kvStore.get(f.retryKey), '1')
+    assert.equal(f.queuedMessages.length, 0)
+    const learningLog = JSON.parse(f.kvStore.get(`scheduler:run:strategy-learning:${f.date}`) ?? 'null')
+    assert.equal(learningLog?.status, 'running')
+    assert.equal(f.kvStore.get(`scheduler:run:post-verify-chain:${f.date}`), undefined)
+    assert.equal(f.kvStore.get(`scheduler:run:evening-chain:${f.date}`), undefined)
+  } finally {
+    f.ops.close()
+  }
+})
+
+test('manual strategy-learning-finalize takes terminal path with exhausted prefix once retry budget is spent', async () => {
+  const f = manualFinalizeFixture({
+    initialRetries: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+    learningError: new Error('D1_ERROR: D1 DB is overloaded'),
+  })
+  try {
+    await assert.rejects(f.run(), /D1_ERROR: D1 DB is overloaded/)
+    const runRow = f.ops.prepare(
+      'SELECT status, last_error FROM strategy_learning_runs WHERE business_date=?',
+    ).get(f.date) as any
+    assert.equal(runRow.status, 'error')
+    assert.equal(
+      runRow.last_error,
+      `strategy_learning_materialize_transient_exhausted:retries=${STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES}:D1_ERROR: D1 DB is overloaded`,
+    )
+    const stageRow = f.ops.prepare(
+      "SELECT status FROM pipeline_stage_runs WHERE business_date=? AND stage='post_verify_chain'",
+    ).get(f.date) as any
+    assert.equal(stageRow.status, 'error')
+    assert.equal(JSON.parse(f.kvStore.get(`scheduler:run:post-verify-chain:${f.date}`) ?? 'null')?.status, 'error')
+    assert.equal(JSON.parse(f.kvStore.get(`scheduler:run:evening-chain:${f.date}`) ?? 'null')?.status, 'error')
+  } finally {
+    f.ops.close()
+  }
+})
+
+test('manual strategy-learning-finalize keeps deterministic errors on terminal path without consuming transient budget', async () => {
+  const f = manualFinalizeFixture({
+    learningError: new Error('strategy_decision_canonical_matrix_not_ready:2026-12-01'),
+  })
+  try {
+    await assert.rejects(f.run(), /strategy_decision_canonical_matrix_not_ready:2026-12-01/)
+    const runRow = f.ops.prepare(
+      'SELECT status, last_error FROM strategy_learning_runs WHERE business_date=?',
+    ).get(f.date) as any
+    assert.equal(runRow.status, 'error')
+    assert.equal(runRow.last_error, 'strategy_decision_canonical_matrix_not_ready:2026-12-01')
+    assert.equal(f.kvStore.get(f.retryKey), undefined)
+    assert.equal(JSON.parse(f.kvStore.get(`scheduler:run:post-verify-chain:${f.date}`) ?? 'null')?.status, 'error')
+    assert.equal(JSON.parse(f.kvStore.get(`scheduler:run:evening-chain:${f.date}`) ?? 'null')?.status, 'error')
+  } finally {
+    f.ops.close()
+  }
 })

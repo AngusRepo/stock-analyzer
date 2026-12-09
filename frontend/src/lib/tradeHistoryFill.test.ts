@@ -91,7 +91,11 @@ assert.match(page, /tradeHistoryMinFillHeight\(\{ rowHeights/, 'min height comes
 assert.match(page, /growBlockedAt\.current = null; setPage\(currentPage \+ 1\)/, 'paging by hand lets a page of short rows grow again')
 assert.match(page, /disabled=\{isPlaceholderData \|\| currentPage <= 1\}/, 'pager waits for the new page before moving again')
 assert.ok(page.indexOf('title="帳戶"') < page.indexOf('title="持倉"') && page.indexOf('title="持倉"') < page.indexOf('title="成交明細"'), 'left column: account, holdings, then trade history')
-assert.ok(page.indexOf('title="市場風險與進場卡控"') < page.indexOf('title="績效比較"') && page.indexOf('title="績效比較"') < page.indexOf('<TrajectorySection />'), 'right column: risk, small performance chart, then trajectory')
+assert.ok(
+  page.indexOf('title="市場風險與進場卡控"') < page.indexOf('<TrajectorySection />') &&
+    page.indexOf('<TrajectorySection />') < page.indexOf('title="績效比較"'),
+  'Tab 1 right column: risk then trajectory; Tab 2 review: performance chart',
+)
 
 const trajectory = fs.readFileSync(path.resolve(process.cwd(), 'src/components/PitFactorTrajectoryPanel.tsx'), 'utf8')
 assert(!/<section className="[^"]*\bh-full\b/.test(trajectory), 'trajectory panel must not stretch to the full column height (blank block + second scrollbar on the trading room)')

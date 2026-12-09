@@ -69,9 +69,18 @@ export function retentionCandidateScan(source: RetentionArchiveSource): { eligib
     : { eligibilitySql: source.scanEligibilitySql ?? source.eligibilitySql, upperBound: '?' }
 }
 
-/** Backlog probe after a candidate page; binds cutoff, then (date, date, key) of the page's last row. */
+/**
+ * Backlog probe after a candidate page; binds cutoff, then (date, date, key) of the page's last row.
+ * A two-stage source (candidateDayOrder) picks a day's rows in index order, not rowid order, so its
+ * probe binds cutoff, then the JSON array of the page's rowids, and asks for any other eligible row;
+ * it stops at the first index entry outside the page (at most limit + 1 entries).
+ */
 export function buildRetentionBacklogProbe(source: RetentionArchiveSource, afterCursor: boolean): string {
   const scan = retentionCandidateScan(source)
+  if (source.candidateDayOrder?.length && afterCursor)
+    return `SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
+    AND ${source.dateExpression}<${scan.upperBound}
+    AND ${source.keyExpression} NOT IN (SELECT value FROM json_each(?)) LIMIT 1`
   const after = afterCursor
     ? `AND (${source.dateExpression}>? OR (${source.dateExpression}=? AND ${source.keyExpression}>?))` : ''
   return `SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
@@ -89,6 +98,33 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
     const keyBytes = new TextEncoder().encode(JSON.stringify(column)).length + 2
     return `(length(CAST(json_quote(${table}.${identifier(column)}) AS BLOB))+${keyBytes})`
   }).join('+')
+  const order = source.candidateDayOrder ?? []
+  if (order.length) {
+    if (source.archiveScan || source.scanEligibilitySql !== undefined)
+      throw new Error('retention_two_stage_select_contract_invalid')
+    // Two-stage page (L-3a): ORDER BY date,rowid over a (date, ...) index sorts the whole oldest day
+    // (~22k decision_log entries) for every 250-row chunk. Stage 1 seeks the oldest eligible date;
+    // stage 2 walks that day in the UNIQUE (date, ...order) index order and stops at the limit.
+    // Rows leave the hot table once deleted, so the next chunk starts at the remaining head again.
+    // Output stays in (date, rowid) order: the exact recheck compares in that order.
+    const keys = order.map((column, i) => `${table}.${identifier(column)} AS __o${i}`).join(',')
+    const keyOrder = order.map((_, i) => `__o${i}`).join(',')
+    return `WITH day AS MATERIALIZED (
+    SELECT ${source.dateExpression} AS d FROM ${table}
+     WHERE (${scan.eligibilitySql}) AND ${source.dateExpression} < ?
+     ORDER BY ${source.dateExpression} LIMIT 1
+  ), candidates AS MATERIALIZED (
+    SELECT rowid AS row_key, ${source.dateExpression} AS source_date, substr(${source.dateExpression},1,10) AS archive_date,
+           ${keys}, (${fields}) + 256 AS row_bytes
+      FROM ${table} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}=(SELECT d FROM day)
+     ORDER BY ${keyOrder} LIMIT ?
+  ), budgeted AS MATERIALIZED (
+    SELECT *,SUM(row_bytes) OVER (ORDER BY ${keyOrder}) AS total_bytes FROM candidates
+  )
+  SELECT ${table}.rowid AS __cursor_key,budgeted.archive_date AS __archive_date,${table}.*
+    FROM budgeted JOIN ${table} ON ${table}.rowid=budgeted.row_key
+   WHERE budgeted.total_bytes<=? ORDER BY budgeted.source_date,budgeted.row_key`
+  }
   return `WITH candidates AS MATERIALIZED (
     SELECT rowid AS row_key, ${source.dateExpression} AS source_date, substr(${source.dateExpression},1,10) AS archive_date,
            (${fields}) + 256 AS row_bytes

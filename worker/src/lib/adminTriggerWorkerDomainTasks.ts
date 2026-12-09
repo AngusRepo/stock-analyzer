@@ -361,6 +361,57 @@ export async function resumeStrategyLearningRepairRetry(
   if (!(await deps.resume())) throw new Error(`strategy_learning_repair_resume_fence_lost:${input.runDate}`)
 }
 
+export type ManualFinalizeFailureDecision =
+  | {
+      action: 'release_transient'
+      retry: number
+      maxRetries: number
+      releaseError: string
+      thrownMessage: string
+    }
+  | {
+      action: 'terminal'
+      failureMessage: string
+      exhausted: boolean
+    }
+
+export function classifyManualFinalizeFailure(input: {
+  runDate: string
+  error: unknown
+  materializationValidated: boolean
+  terminalPolicyClosureFailure: boolean
+  isTransientOverload: boolean
+  retries: number
+  maxRetries: number
+  transientPrefix: string
+  nowMs?: number
+}): ManualFinalizeFailureDecision {
+  const errorMessage = input.error instanceof Error ? input.error.message : String(input.error)
+  if (!input.materializationValidated && !input.terminalPolicyClosureFailure && input.isTransientOverload) {
+    if (input.retries < input.maxRetries) {
+      const retry = input.retries + 1
+      const nowMs = input.nowMs ?? Date.now()
+      return {
+        action: 'release_transient',
+        retry,
+        maxRetries: input.maxRetries,
+        releaseError: `${input.transientPrefix}${retry}/${input.maxRetries}:at=${nowMs}:${errorMessage}`,
+        thrownMessage: `strategy_learning_finalize_transient_released:${input.runDate}:retry=${retry}/${input.maxRetries}:${errorMessage}`,
+      }
+    }
+    return {
+      action: 'terminal',
+      failureMessage: `strategy_learning_materialize_transient_exhausted:retries=${input.retries}:${errorMessage}`,
+      exhausted: true,
+    }
+  }
+  return {
+    action: 'terminal',
+    failureMessage: errorMessage,
+    exhausted: false,
+  }
+}
+
 export function buildAdminWorkerDomainTaskMap(
   c: any, deps: TriggerDeps, schedulerContext: SchedulerCallbackContext = {},
 ): Record<string, TaskHandler> {
@@ -502,9 +553,9 @@ export function buildAdminWorkerDomainTaskMap(
       }
 
       const {
-        assertCanonicalStrategyDecisionGridParity,
         finalizeStrategyLearningEvidenceV5,
         repairHistoricalStrategyDecisionGrid,
+        verifyOrRepairCanonicalStrategyDecisionGrid,
       } = await import('./strategyLearning')
       const { logSchedulerResult } = await import('./schedulerRunLogger')
       const finalizerAttemptId = `${runState.canonical_run_id}:manual-finalize:${Date.now().toString(36)}`
@@ -526,11 +577,7 @@ export function buildAdminWorkerDomainTaskMap(
       let durableFinalized = false
       let finalizerHeartbeat: ReturnType<typeof startStrategyLearningLeaseHeartbeat> | null = null
       try {
-        await repairHistoricalStrategyDecisionGrid(learningDb, {
-          date: runDate,
-          canonicalProducerRunId: runState.producer_run_id,
-        })
-        await assertCanonicalStrategyDecisionGridParity(learningDb, {
+        await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
           date: runDate,
           canonicalProducerRunId: runState.producer_run_id,
         })
@@ -723,9 +770,55 @@ export function buildAdminWorkerDomainTaskMap(
           console.warn(`[Admin] strategy-learning lease lost; explicit retry required date=${runDate} run_id=${runState.canonical_run_id}`)
           throw error
         }
-        const { isStrategyLearningTerminalFailure, propagateStrategyLearningTerminalFailure }
-          = await import('./strategyLearningRunState')
+        const {
+          STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+          isStrategyLearningTerminalFailure,
+          propagateStrategyLearningTerminalFailure,
+          releaseStrategyLearningPageForRetry,
+        } = await import('./strategyLearningRunState')
         const terminalPolicyClosureFailure = isStrategyLearningTerminalFailure(error)
+        let failureMessage = errorMessage
+        if (!materializationValidated && !terminalPolicyClosureFailure) {
+          const {
+            isTransientD1Overload,
+            STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_MAX_RETRIES: maxRetries,
+          } = await import('./strategyLearningRecoveryWatchdog')
+          const transientOverload = isTransientD1Overload(error)
+          if (transientOverload) {
+            const retryKey = `strategy-learning:materialize-transient-retries:${runDate}:${runState.canonical_run_id}`
+            const retries = Number.parseInt((await c.env.KV.get(retryKey)) ?? '0', 10) || 0
+            const decision = classifyManualFinalizeFailure({
+              runDate,
+              error,
+              materializationValidated,
+              terminalPolicyClosureFailure,
+              isTransientOverload: transientOverload,
+              retries,
+              maxRetries,
+              transientPrefix: STRATEGY_LEARNING_MATERIALIZE_TRANSIENT_PREFIX,
+            })
+            if (decision.action === 'release_transient') {
+              const released = await releaseStrategyLearningPageForRetry(runStateDb, {
+                ...leaseIdentity,
+                error: decision.releaseError,
+              })
+              if (!released) {
+                console.warn(`[Admin] strategy-learning transient release fence lost; explicit retry required date=${runDate} run_id=${runState.canonical_run_id}`)
+                throw error
+              }
+              await c.env.KV.put(retryKey, String(decision.retry), { expirationTtl: 7 * 86_400 })
+              await logSchedulerResult(c.env.KV, 'strategy-learning', {
+                status: 'running',
+                summary: `transient D1 error; manual finalize released cursor=${String(runState.cursor_symbol ?? '') || 'start'} retry=${decision.retry}/${decision.maxRetries}: ${errorMessage.slice(0, 300)}`,
+                duration_ms: 0,
+                run_id: runState.canonical_run_id,
+                run_date: runDate,
+              })
+              throw new Error(decision.thrownMessage)
+            }
+            failureMessage = decision.failureMessage
+          }
+        }
         const transitioned = materializationValidated && !terminalPolicyClosureFailure
           ? await deferStrategyLearningFinalizer(runStateDb, {
               ...leaseIdentity,
@@ -733,7 +826,7 @@ export function buildAdminWorkerDomainTaskMap(
             })
           : await failStrategyLearningRun(runStateDb, {
               ...leaseIdentity,
-            error: errorMessage,
+            error: failureMessage,
           })
         if (!transitioned) {
           console.warn(`[Admin] strategy-learning terminal fence lost; explicit retry required date=${runDate} run_id=${runState.canonical_run_id}`)
@@ -1625,10 +1718,13 @@ export function buildAdminWorkerDomainTaskMap(
     'retention-hot-window-drain': async () => {
       const {
         RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS,
+        parseRetentionHotDrainQuery,
         retentionHotDrainSettings,
         runRetentionHotWindowDrain,
         summarizeRetentionHotWindowDrain,
       } = await import('./retentionHotWindowDrain')
+      // Unknown keys (a typo such as dataset=) and an empty datasets= fail closed.
+      const datasetIds = parseRetentionHotDrainQuery(Object.keys(c.req.queries?.() ?? {}), c.req.query('datasets'))
       const requestedPolicies = (c.req.query('policies') ?? '')
         .split(',')
         .map((value: string) => value.trim())
@@ -1648,6 +1744,7 @@ export function buildAdminWorkerDomainTaskMap(
         maxRounds: parseBoundedPositiveInt(c.req.query('max_rounds'), settings.maxRounds.default, settings.maxRounds.max),
         budgetMs: parseBoundedPositiveInt(c.req.query('budget_ms'), settings.budgetMs.default, settings.budgetMs.max),
         pilotOneDay: pilot === 'one_day',
+        datasetIds,
       })
       if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
       return summarizeRetentionHotWindowDrain(result)

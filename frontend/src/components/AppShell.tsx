@@ -37,7 +37,7 @@ const NAV_ITEMS: NavItem[] = [
 ]
 
 function isActivePath(itemHref: string, currentPath: string) {
-  if (itemHref === '/') return currentPath === '/' || currentPath.startsWith('/stock/')
+  if (itemHref === '/') return currentPath === '/'
   return currentPath === itemHref || currentPath.startsWith(`${itemHref}/`)
 }
 
@@ -115,15 +115,15 @@ function AuthButton() {
     <button
       type="button"
       onClick={isAuthenticated ? logout : login}
-      className="inline-flex h-9 items-center justify-center gap-2 rounded-full border border-white/[0.08] bg-white/[0.075] px-3 text-xs font-semibold text-slate-300 transition hover:border-blue-400/35 hover:bg-blue-500/10 hover:text-white"
+      className="inline-flex h-8 items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[#161922] px-2.5 text-xs font-medium text-slate-200 transition-colors hover:border-[var(--border-strong)] hover:bg-[#1d212d] hover:text-white"
       title={isAuthenticated ? '登出' : '登入'}
     >
       {isAuthenticated && user?.avatar ? (
-        <img src={user.avatar} alt={user?.name ?? 'user'} className="h-5 w-5 rounded-full" />
+        <img src={user.avatar} alt={user?.name ?? 'user'} className="h-4 w-4 rounded-full" />
       ) : isAuthenticated ? (
-        <LogOut className="h-4 w-4" />
+        <LogOut className="h-3.5 w-3.5" />
       ) : (
-        <LogIn className="h-4 w-4" />
+        <LogIn className="h-3.5 w-3.5" />
       )}
       <span>{isAuthenticated ? '登出' : '登入'}</span>
     </button>
@@ -151,11 +151,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="sv-safe-shell min-h-screen overflow-x-clip bg-[#090a0d] text-slate-100">
-      <header className="sv-app-header fixed inset-x-0 top-0 z-50 border-b border-white/[0.08] bg-[#111218]/95 shadow-[0_10px_32px_rgba(0,0,0,0.28)] backdrop-blur-xl">
-        <div className="sv-app-header-inner flex w-full max-w-none items-center gap-4 px-4 md:px-8 2xl:px-10">
+      <header className="sv-app-header fixed inset-x-0 top-0 z-50 border-b border-[var(--border-subtle)] bg-[#0d1017]">
+        <div className="sv-app-header-inner flex w-full max-w-none items-center gap-3 px-4 md:px-6 2xl:px-8">
           <button
             type="button"
-            className="grid h-9 w-9 place-items-center rounded-full border border-white/[0.08] bg-white/[0.06] text-slate-300 lg:hidden"
+            className="grid h-8 w-8 place-items-center rounded-md border border-[var(--border-subtle)] bg-[#161922] text-slate-300 lg:hidden"
             onClick={() => setMobileOpen(true)}
             aria-label="開啟導覽"
           >
@@ -164,7 +164,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
           <BrandButton onClick={() => navigate('/')} />
 
-          <nav className="mx-auto hidden items-center gap-6 lg:flex">
+          <nav className="mx-auto hidden items-center gap-1 lg:flex">
             {items.map((item) => {
               const active = isActivePath(item.href, location)
               return (
@@ -174,12 +174,14 @@ export default function AppShell({ children }: { children: ReactNode }) {
                   onMouseEnter={() => prefetchRoute(item.href)}
                   onFocus={() => prefetchRoute(item.href)}
                   onClick={() => navigate(item.href)}
-                  className={`relative px-1 py-4 text-[14px] font-semibold transition-colors ${
-                    active ? 'text-white' : 'text-slate-400 hover:text-slate-100'
+                  aria-current={active ? 'page' : undefined}
+                  className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'border-[var(--border-strong)] bg-[#161922] text-foreground'
+                      : 'border-transparent text-muted-foreground hover:bg-[#161922]/60 hover:text-foreground'
                   }`}
                 >
                   {item.label}
-                  {active && <span className="absolute inset-x-0 bottom-2 h-0.5 rounded-full bg-blue-500 shadow-[0_0_12px_rgba(59,130,246,0.88)]" />}
                 </button>
               )
             })}
@@ -197,7 +199,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
         </SheetContent>
       </Sheet>
 
-      <main className="sv-app-main sv-stockintelli-page min-h-screen">{children}</main>
+      <main className="sv-app-main sv-stockintelli-page min-h-screen">
+        {children}
+      </main>
     </div>
   )
 }

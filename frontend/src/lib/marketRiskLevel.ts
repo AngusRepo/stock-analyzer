@@ -33,6 +33,11 @@ export function marketRiskLevelStyle(value: unknown) {
   return level ? MARKET_RISK_LEVEL_STYLE[level] : UNKNOWN_MARKET_RISK_STYLE
 }
 
+export function marketRiskLevelLabel(value: unknown): string {
+  const level = normalizeMarketRiskLevel(value)
+  return level ? MARKET_RISK_LEVEL_STYLE[level].label : '-'
+}
+
 export interface TradingMarketRisk {
   status: 'ready' | 'blocked' | 'awaiting_next_session' | 'missing'
   level: MarketRiskLevel | null

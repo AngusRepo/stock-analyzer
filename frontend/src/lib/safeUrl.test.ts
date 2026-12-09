@@ -20,8 +20,8 @@ test('every API-sourced anchor goes through safeExternalUrl', () => {
   const files = [
     ['pages', 'MarketHomePage.tsx'],
     ['components', 'RecommendationCardClean.tsx'],
-    ['components', 'NewsPanel.tsx'],
   ]
+  assert.ok(!fs.existsSync(path.join(root, 'src', 'components', 'NewsPanel.tsx')), 'retired dead NewsPanel.tsx stays removed')
   for (const parts of files) {
     const source = fs.readFileSync(path.join(root, 'src', ...parts), 'utf8')
     assert.ok(source.includes('safeExternalUrl('), `${parts.join('/')} should sanitize external links`)

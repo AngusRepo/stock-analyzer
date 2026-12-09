@@ -1,16 +1,9 @@
 ﻿import { useEffect, useRef, type ElementType, type KeyboardEvent } from 'react'
-import {
-  CandlestickSeries,
-  ColorType,
-  CrosshairMode,
-  HistogramSeries,
-  LineSeries,
-  LineStyle,
-  createChart,
-  type ChartOptions,
-  type DeepPartial,
-  type IChartApi,
-  type Time,
+import type {
+  ChartOptions,
+  DeepPartial,
+  IChartApi,
+  Time,
 } from 'lightweight-charts'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -30,7 +23,8 @@ import { humanSource } from '@/lib/humanLabels'
 import { explainExecutionEvent, parseExecutionEvent } from '@/lib/executionEvent'
 import { stocksApi } from '@/lib/api'
 import { describeAllocatorDecision } from '@/lib/pendingBuyAllocatorUi'
-import { buildScoreBreakdownViewModel } from '@/lib/scoreV2ViewModel'
+import { buildScoreBreakdownViewModel, SCORE_V2_WEIGHTS } from '@/lib/scoreV2ViewModel'
+import { formatAlphaDetailItem } from '@/lib/alphaDetailLabels'
 import {
   agreementText,
   confidenceFromRec,
@@ -1563,12 +1557,15 @@ function ScoreBreakdownV2({ rec }: { rec: any }) {
       {showAlpha && (
         <div className="mt-2 space-y-1 rounded-xl border border-amber-400/18 bg-amber-400/[0.055] p-2 text-xs leading-relaxed text-slate-300">
           <p className="font-semibold text-amber-100">Alpha 調整明細</p>
-          {alphaDetails.map((item, index) => (
-            <p key={`${item.key ?? item.label}-${index}`}>
-              {item.label ?? item.key}: {Number(item.value) >= 0 ? '+' : ''}{fmtNumber(item.value, 1)}
-              {item.explain ? `, ${item.explain}` : ''}
-            </p>
-          ))}
+          {alphaDetails.map((item, index) => {
+            const formatted = formatAlphaDetailItem(item)
+            return (
+              <p key={`${item.key ?? item.label}-${index}`}>
+                {formatted.label}: <span className="sv-num font-semibold">{Number(item.value) >= 0 ? '+' : ''}{fmtNumber(item.value, 1)}</span>
+                {formatted.explain ? `，${formatted.explain}` : ''}
+              </p>
+            )
+          })}
         </div>
       )}
     </div>
@@ -1622,7 +1619,7 @@ function FundamentalSnapshotBlock({ rec }: { rec: any }) {
       <div className="mb-2 flex items-center justify-between gap-3">
         <p className="font-semibold text-amber-100">基本面摘要</p>
         <span className="sv-num rounded-full border border-amber-200/20 bg-amber-300/10 px-2 py-0.5 text-xs text-amber-100">
-          Score V2 基本面 {fmtNumber(score, 1)}/20
+          Score V2 基本面 {fmtNumber(score, 1)}/{SCORE_V2_WEIGHTS.fundamentalQuality}
         </span>
       </div>
       <div className="grid gap-2 sm:grid-cols-4">
@@ -2295,12 +2292,14 @@ function klineRenderableWidth(containerWidth: number): number {
   return Math.max(280, width - gutter)
 }
 
-function klineChartOptions(width: number): DeepPartial<ChartOptions> {
+type LightweightChartsModule = typeof import('lightweight-charts')
+
+function klineChartOptions(width: number, lc: LightweightChartsModule): DeepPartial<ChartOptions> {
   return {
     width,
     height: 260,
     layout: {
-      background: { type: ColorType.Solid, color: '#0a0b0f' },
+      background: { type: lc.ColorType.Solid, color: '#0a0b0f' },
       textColor: '#8992a3',
       fontFamily: 'Segoe UI Variable, PingFang TC, Microsoft JhengHei, system-ui, sans-serif',
     },
@@ -2324,7 +2323,7 @@ function klineChartOptions(width: number): DeepPartial<ChartOptions> {
       minBarSpacing: 5,
     },
     crosshair: {
-      mode: CrosshairMode.MagnetOHLC,
+      mode: lc.CrosshairMode.MagnetOHLC,
       horzLine: { color: 'rgba(214, 168, 95, 0.42)' },
       vertLine: { color: 'rgba(214, 168, 95, 0.42)' },
     },
@@ -2491,224 +2490,232 @@ function KLinePlanSketch({
     const container = containerRef.current
     if (!container || candles.length === 0) return
 
-    const chart = createChart(container, klineChartOptions(klineRenderableWidth(container.clientWidth || 420)))
-    chartRef.current = chart
-    const visibleAxisLabelPrices: number[] = []
-    const shouldShowAxisLabel = (price: number) => {
-      const normalized = Math.round(price * 100) / 100
-      const tolerance = Math.max(0.02, Math.abs(normalized) * 0.0015)
-      if (visibleAxisLabelPrices.some((seen) => Math.abs(seen - normalized) <= tolerance)) return false
-      visibleAxisLabelPrices.push(normalized)
-      return true
-    }
-
-    const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: TW_COLORS.up,
-      downColor: TW_COLORS.down,
-      borderUpColor: TW_COLORS.up,
-      borderDownColor: TW_COLORS.down,
-      wickUpColor: TW_COLORS.up,
-      wickDownColor: TW_COLORS.down,
-      priceLineVisible: false,
-    })
-    candleSeries.setData(candles)
-
-    if (volume.length) {
-      const volumeSeries = chart.addSeries(HistogramSeries, {
-        priceFormat: { type: 'volume' },
-        priceScaleId: '',
-        priceLineVisible: false,
-        lastValueVisible: false,
-      }, 1)
-      volumeSeries.setData(volume)
-    }
-
-    if (projection.length) {
-      const projectionSeries = chart.addSeries(LineSeries, {
-        color: '#38bdf8',
-        lineWidth: 2,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      })
-      projectionSeries.setData(projection)
-    }
-
-    if (ma20Series.length) {
-      const ma20Line = chart.addSeries(LineSeries, {
-        color: '#f59e0b',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      })
-      ma20Line.setData(ma20Series)
-    }
-
-    if (ma60Series.length) {
-      const ma60Line = chart.addSeries(LineSeries, {
-        color: '#a78bfa',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      })
-      ma60Line.setData(ma60Series)
-    }
-
-    if (atrUpperSeries.length && atrLowerSeries.length) {
-      const atrUpperLine = chart.addSeries(LineSeries, {
-        color: 'rgba(244, 114, 182, 0.5)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      })
-      const atrLowerLine = chart.addSeries(LineSeries, {
-        color: 'rgba(244, 114, 182, 0.5)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      })
-      atrUpperLine.setData(atrUpperSeries)
-      atrLowerLine.setData(atrLowerSeries)
-    }
-
-    if (resistance) {
-      candleSeries.createPriceLine({
-        price: resistance,
-        color: '#fb923c',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: shouldShowAxisLabel(resistance),
-        title: '壓力',
-      })
-    }
-    if (confirmation) {
-      candleSeries.createPriceLine({
-        price: confirmation,
-        color: '#38bdf8',
-        lineWidth: 1,
-        lineStyle: LineStyle.Solid,
-        axisLabelVisible: shouldShowAxisLabel(confirmation),
-        title: '確認',
-      })
-    }
-    if (support) {
-      candleSeries.createPriceLine({
-        price: support,
-        color: '#e2e8f0',
-        lineWidth: 1,
-        lineStyle: LineStyle.Solid,
-        axisLabelVisible: shouldShowAxisLabel(support),
-        title: '支撐',
-      })
-    }
-
-    if (volumeNode) {
-      candleSeries.createPriceLine({
-        price: volumeNode,
-        color: '#a78bfa',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: false,
-        title: '量能節點',
-      })
-    }
-
-    if (atrDefense) {
-      candleSeries.createPriceLine({
-        price: atrDefense,
-        color: '#f472b6',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: shouldShowAxisLabel(atrDefense),
-        title: '防守',
-      })
-    }
-
-    if (buyReferenceLow) {
-      candleSeries.createPriceLine({
-        price: buyReferenceLow,
-        color: '#93c5fd',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: false,
-        title: '買區下緣',
-      })
-    }
-
-    if (buyReferenceHigh) {
-      candleSeries.createPriceLine({
-        price: buyReferenceHigh,
-        color: '#93c5fd',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: false,
-        title: '買區上緣',
-      })
-    }
-
-    if (optimisticLow && optimisticHigh && optimisticHigh !== optimisticLow) {
-      candleSeries.createPriceLine({
-        price: optimisticHigh,
-        color: '#fdba74',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: false,
-        title: '樂觀目標',
-      })
-    }
-
-    if (rsi.length) {
-      const rsiPaneIndex = volume.length ? 2 : 1
-      const rsiLine = chart.addSeries(LineSeries, {
-        color: '#c084fc',
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-      }, rsiPaneIndex)
-      rsiLine.setData(rsi)
-      rsiLine.createPriceLine({
-        price: 70,
-        color: 'rgba(148, 163, 184, 0.5)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: true,
-        title: 'RSI 70',
-      })
-      rsiLine.createPriceLine({
-        price: 30,
-        color: 'rgba(148, 163, 184, 0.5)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: true,
-        title: 'RSI 30',
-      })
-      chart.panes()[rsiPaneIndex]?.setHeight(54)
-    }
-
-    chart.panes()[1]?.setHeight(64)
-    chart.timeScale().fitContent()
-    if (candles.length > 32) {
-      chart.timeScale().setVisibleLogicalRange({
-        from: Math.max(0, candles.length - 32),
-        to: candles.length + 8,
-      })
-    }
-
+    let cancelled = false
+    let chart: IChartApi | null = null
     let resizeObserver: ResizeObserver | null = null
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver((entries) => {
-        const entry = entries[0]
-        if (!entry) return
-        chart.applyOptions({ width: klineRenderableWidth(entry.contentRect.width), height: 260 })
+
+    void import('lightweight-charts').then((lc) => {
+      if (cancelled || !containerRef.current) return
+      const { CandlestickSeries, HistogramSeries, LineSeries, LineStyle, createChart } = lc
+      chart = createChart(container, klineChartOptions(klineRenderableWidth(container.clientWidth || 420), lc))
+      chartRef.current = chart
+      const visibleAxisLabelPrices: number[] = []
+      const shouldShowAxisLabel = (price: number) => {
+        const normalized = Math.round(price * 100) / 100
+        const tolerance = Math.max(0.02, Math.abs(normalized) * 0.0015)
+        if (visibleAxisLabelPrices.some((seen) => Math.abs(seen - normalized) <= tolerance)) return false
+        visibleAxisLabelPrices.push(normalized)
+        return true
+      }
+
+      const candleSeries = chart.addSeries(CandlestickSeries, {
+        upColor: TW_COLORS.up,
+        downColor: TW_COLORS.down,
+        borderUpColor: TW_COLORS.up,
+        borderDownColor: TW_COLORS.down,
+        wickUpColor: TW_COLORS.up,
+        wickDownColor: TW_COLORS.down,
+        priceLineVisible: false,
       })
-      resizeObserver.observe(container)
-    }
+      candleSeries.setData(candles)
+
+      if (volume.length) {
+        const volumeSeries = chart.addSeries(HistogramSeries, {
+          priceFormat: { type: 'volume' },
+          priceScaleId: '',
+          priceLineVisible: false,
+          lastValueVisible: false,
+        }, 1)
+        volumeSeries.setData(volume)
+      }
+
+      if (projection.length) {
+        const projectionSeries = chart.addSeries(LineSeries, {
+          color: '#38bdf8',
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        })
+        projectionSeries.setData(projection)
+      }
+
+      if (ma20Series.length) {
+        const ma20Line = chart.addSeries(LineSeries, {
+          color: '#f59e0b',
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        })
+        ma20Line.setData(ma20Series)
+      }
+
+      if (ma60Series.length) {
+        const ma60Line = chart.addSeries(LineSeries, {
+          color: '#a78bfa',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        })
+        ma60Line.setData(ma60Series)
+      }
+
+      if (atrUpperSeries.length && atrLowerSeries.length) {
+        const atrUpperLine = chart.addSeries(LineSeries, {
+          color: 'rgba(244, 114, 182, 0.5)',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        })
+        const atrLowerLine = chart.addSeries(LineSeries, {
+          color: 'rgba(244, 114, 182, 0.5)',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        })
+        atrUpperLine.setData(atrUpperSeries)
+        atrLowerLine.setData(atrLowerSeries)
+      }
+
+      if (resistance) {
+        candleSeries.createPriceLine({
+          price: resistance,
+          color: '#fb923c',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: shouldShowAxisLabel(resistance),
+          title: '壓力',
+        })
+      }
+      if (confirmation) {
+        candleSeries.createPriceLine({
+          price: confirmation,
+          color: '#38bdf8',
+          lineWidth: 1,
+          lineStyle: LineStyle.Solid,
+          axisLabelVisible: shouldShowAxisLabel(confirmation),
+          title: '確認',
+        })
+      }
+      if (support) {
+        candleSeries.createPriceLine({
+          price: support,
+          color: '#e2e8f0',
+          lineWidth: 1,
+          lineStyle: LineStyle.Solid,
+          axisLabelVisible: shouldShowAxisLabel(support),
+          title: '支撐',
+        })
+      }
+
+      if (volumeNode) {
+        candleSeries.createPriceLine({
+          price: volumeNode,
+          color: '#a78bfa',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: '量能節點',
+        })
+      }
+
+      if (atrDefense) {
+        candleSeries.createPriceLine({
+          price: atrDefense,
+          color: '#f472b6',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: shouldShowAxisLabel(atrDefense),
+          title: '防守',
+        })
+      }
+
+      if (buyReferenceLow) {
+        candleSeries.createPriceLine({
+          price: buyReferenceLow,
+          color: '#93c5fd',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: '買區下緣',
+        })
+      }
+
+      if (buyReferenceHigh) {
+        candleSeries.createPriceLine({
+          price: buyReferenceHigh,
+          color: '#93c5fd',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: '買區上緣',
+        })
+      }
+
+      if (optimisticLow && optimisticHigh && optimisticHigh !== optimisticLow) {
+        candleSeries.createPriceLine({
+          price: optimisticHigh,
+          color: '#fdba74',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: false,
+          title: '樂觀目標',
+        })
+      }
+
+      if (rsi.length) {
+        const rsiPaneIndex = volume.length ? 2 : 1
+        const rsiLine = chart.addSeries(LineSeries, {
+          color: '#c084fc',
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        }, rsiPaneIndex)
+        rsiLine.setData(rsi)
+        rsiLine.createPriceLine({
+          price: 70,
+          color: 'rgba(148, 163, 184, 0.5)',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: 'RSI 70',
+        })
+        rsiLine.createPriceLine({
+          price: 30,
+          color: 'rgba(148, 163, 184, 0.5)',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: true,
+          title: 'RSI 30',
+        })
+        chart.panes()[rsiPaneIndex]?.setHeight(54)
+      }
+
+      chart.panes()[1]?.setHeight(64)
+      chart.timeScale().fitContent()
+      if (candles.length > 32) {
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(0, candles.length - 32),
+          to: candles.length + 8,
+        })
+      }
+
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver((entries) => {
+          const entry = entries[0]
+          if (!entry || !chart) return
+          chart.applyOptions({ width: klineRenderableWidth(entry.contentRect.width), height: 260 })
+        })
+        resizeObserver.observe(container)
+      }
+    })
 
     return () => {
+      cancelled = true
       resizeObserver?.disconnect()
-      chart.remove()
+      chart?.remove()
       chartRef.current = null
     }
   }, [chartKey])
@@ -2810,19 +2817,19 @@ function buildTradePlanRows(
   return [
     {
       label: '模型共識',
-      value: `${fmtNumber(ml, 1)}/25`,
+      value: `${fmtNumber(ml, 1)}/${SCORE_V2_WEIGHTS.mlEdge}`,
       note: mlSummary,
       tone: scoreTone(ml, 18, 10),
     },
     {
       label: '籌碼流',
-      value: `${fmtNumber(chip, 1)}/25`,
+      value: `${fmtNumber(chip, 1)}/${SCORE_V2_WEIGHTS.chipFlow}`,
       note: chipPlanNote(rec, chipContext.institutional, chipContext.brokerFlow),
       tone: scoreTone(chip, 18, 10),
     },
     {
       label: '技術結構',
-      value: `${fmtNumber(technical, 1)}/25`,
+      value: `${fmtNumber(technical, 1)}/${SCORE_V2_WEIGHTS.technicalStructure}`,
       note: technicalPlanNote(rec),
       tone: scoreTone(technical, 18, 10),
     },
@@ -3238,7 +3245,9 @@ function RecommendationConfidenceStrip({ confidence }: { confidence: Recommendat
         {winRateOk && winRate?.base_rate != null && (
           <span className="text-slate-400">（5 日超額&gt;0，全池基準 {(Number(winRate.base_rate) * 100).toFixed(0)}%）</span>
         )}
-        {!winRateOk && <span className="ml-1">{confidenceUnavailableText(winRate?.reason)}</span>}
+        {!winRateOk && confidenceUnavailableText(winRate?.reason) !== winRateText(confidence) && (
+          <span className="ml-1">{confidenceUnavailableText(winRate?.reason)}</span>
+        )}
       </span>
       {confidence?.signal_date && (
         <span className="sv-num text-muted-foreground">資料日 {confidence.signal_date}</span>

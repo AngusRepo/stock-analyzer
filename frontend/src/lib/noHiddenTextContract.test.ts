@@ -6,23 +6,24 @@ import test from 'node:test'
 // 2026-11-28 FE-FOLLOWUPS-REMAINING：全站不准折疊、內捲軸、截字、只放在 title 的資訊。
 const src = (rel: string) => fs.readFileSync(path.resolve(process.cwd(), 'src', rel), 'utf8')
 
-test('NAV research panels render in place without <details> or desktop inner scroll', () => {
+test('retired dead NAV research recharts panels stay removed', () => {
   for (const rel of ['components/NavTradingRoom.tsx', 'components/StrategyCandidateComparison.tsx']) {
-    const s = src(rel)
-    assert(!s.includes('<details'), `${rel} must not collapse content`)
-    assert(!s.includes('overflow-x-auto'), `${rel} must not scroll inside the frame`)
-    assert(!/md:min-w-\[/.test(s), `${rel} tables must not force a min width`)
+    assert(!fs.existsSync(path.resolve(process.cwd(), 'src', rel)), `${rel} retired dead recharts component stays removed`)
   }
 })
 
-test('identifiers are shown in full, not 12-char prefixes or hover-only titles', () => {
+test('identifiers avoid bare 12-char truncation or hover-only titles; long L4 hashes use copyable ShortHashCopy', () => {
   // 2026-12-01: L4DistributionPanel was deleted; the flow page shows the plan identity in full.
   const pipeline = src('pages/PipelinePage.tsx')
   assert(!/slice\(0, ?12\)/.test(pipeline))
-  assert(pipeline.includes('L4 計畫 {plan.plan_id}') && pipeline.includes('模型版本 {plan.model_checksum}'))
+  // 2026-12-06 Wei 精簡 #5（HC-F3c）：64 字元長 SHA／plan_id 改採前8…後5縮寫＋一鍵複製（保留完整值於 title/aria-label/clipboard）。
+  assert(
+    pipeline.includes('<ShortHashCopy value={plan.plan_id} prefix="L4 計畫" />') &&
+      pipeline.includes('<ShortHashCopy value={plan.model_checksum} prefix="模型版本" />'),
+  )
   assert(pipeline.includes('`批次 ${latestAttempt.run_id}`'))
   assert(!/className="[^"]*\btruncate\b/.test(pipeline), 'flow page must not cut text short')
-  assert(!src('components/StrategyAbLive.tsx').includes('{id.slice(0, 12)}</option>'))
+  assert(!fs.existsSync(path.resolve(process.cwd(), 'src', 'components/StrategyAbLive.tsx')), 'retired dead recharts StrategyAbLive.tsx stays removed')
   const candidate = src('components/CandidateVersionPanel.tsx')
   assert(!candidate.includes('slice(0, 12)'))
   assert(candidate.includes('模型檢查碼 ${String(candidate.checksum)}'))

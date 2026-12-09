@@ -1,5 +1,9 @@
 import { useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { Link } from 'wouter'
 import './modelPool.css'
+import { ShortHashCopy } from '@/components/ui/ShortHashCopy'
+import { ModelCpcvCompareChart } from '@/components/model-pool/ModelCpcvCompareChart'
+import { shouldCollapseLiveIc } from '@/lib/modelPoolWorkbenchView'
 import {
   artifactStateLabel,
   bundleAdoptionLabel,
@@ -392,19 +396,20 @@ function onActivate(handler: () => void) {
 function WeeklyIcChart({ values }: { values: Array<number | null> }) {
   const width = 350
   const height = 90
-  const slot = (width - 16) / values.length
+  const plotRight = width - 44
+  const slot = (plotRight - 8) / values.length
   const max = Math.max(HEAT_FULL_SCALE, ...values.map((v) => Math.abs(v ?? 0)))
   return (
     <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} role="img" aria-label="週 IC 長條，近 12 週，舊到新" style={{ display: 'block', marginTop: 4 }}>
-      <line x1="0" x2={width} y1={height / 2} y2={height / 2} stroke="#5b6272" />
+      <line x1="0" x2={plotRight} y1={height / 2} y2={height / 2} stroke="#5b6272" />
       {values.map((value, index) => {
         const x = 8 + index * slot
         if (value == null) return <rect key={index} x={x} y={height / 2 - 1} width={slot - 3} height="2" fill="#2c303c" />
         const barHeight = Math.abs(value) / max * (height / 2 - 6)
         return <rect key={index} x={x} y={value >= 0 ? height / 2 - barHeight : height / 2} width={slot - 3} height={barHeight} fill={value >= 0 ? 'var(--ok)' : 'var(--fail)'} />
       })}
-      <text x={width - 2} y="10" fontSize="12" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
-      <text x={width - 2} y={height - 2} fontSize="12" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
+      <text x={width - 2} y="12" fontSize="11" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
+      <text x={width - 2} y={height - 3} fontSize="11" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
     </svg>
   )
 }
@@ -430,17 +435,27 @@ function ModelDetail({ record, healthBlockers, overlays, evidencePending }: {
   const blockers = blockersFor(record, healthBlockers)
   const versionScale = Math.max(0.01, ...[record.servingOosIc, record.latestRetrainOosIc, record.candidateOosIc].map((v) => Math.abs(v ?? 0))) * 1.15
   const latestRetrainVersion = record.latestRetrainArtifact?.version ?? null
+  const collapseLiveIc = shouldCollapseLiveIc(record.samples, record.weekly)
   return (
     <div className="mp-panel mp-side" aria-live="polite">
       <h2>{record.id}<span>{modelFamilyLabel(record.family)} · {role.label}{record.membership === 'selected' ? '成員' : '池'} · {record.service.label}</span></h2>
       <div className="vgroup">週 IC（近 12 週，舊→新）· 版本 {record.model?.version ?? '—'}</div>
-      <WeeklyIcChart values={record.weekly} />
-      <div className="wk">{record.weekly.map((value, index) => <div key={index}><span>W-{record.weekly.length - index}</span>{signed(value)}</div>)}</div>
+      {collapseLiveIc ? (
+        <div className="mp-live-collapsed">
+          <span>尚無成熟 Live IC 樣本（樣本 0）— 自動收合空圖</span>
+          <span className="chip">樣本 0</span>
+        </div>
+      ) : (
+        <>
+          <WeeklyIcChart values={record.weekly} />
+          <div className="wk">{record.weekly.map((value, index) => <div key={index}><span>W-{record.weekly.length - index}</span>{signed(value)}</div>)}</div>
+        </>
+      )}
       <div className="vals">
         <div className={`v ${record.ic4w == null ? '' : record.ic4w < 0 ? 'warn' : 'ok'}`}><div className="k">4 週均</div><div className="n">{signed(record.ic4w)}</div></div>
         <div className={`v ${record.negWeeks == null ? '' : record.negWeeks >= NEGATIVE_WEEKS_ALERT ? 'warn' : 'ok'}`}><div className="k">連續負週</div><div className="n">{record.negWeeks ?? '—'}</div></div>
         <div className={`v ${record.liveIc == null ? '' : record.liveIc < 0 ? 'warn' : 'ok'}`}><div className="k">Live IC</div><div className="n">{signed(record.liveIc)}</div></div>
-        <div className="v"><div className="k">最近 IC 樣本</div><div className="n">{record.samples == null ? '—' : record.samples.toLocaleString()}</div></div>
+        <div className="v"><div className="k">IC 樣本</div><div className="n">{record.samples == null ? '—' : record.samples.toLocaleString()}</div></div>
       </div>
 
       <div className="vgroup">三個版本的 OOS IC（單模 OOF；與組合驗證窗口不同，不能直接比）</div>
@@ -613,26 +628,46 @@ export default function ModelPoolNewFlowWorkbench({
   const researchRows = (statusRows ?? []).filter((row) => !records.some((record) => record.id === row.candidate_id))
 
   return (
-    <div className="mpool space-y-2">
-      <div className="mp-kpis" aria-label="模型池狀態">
-        <div className="mp-kpi"><Shape tone={healthTone} />正式組合 <b>{stale ? '快照待更新' : health.label}</b></div>
-        <div className="mp-kpi">必要成員 <b>{health.ready}/{health.selected.length || '—'}</b></div>
-        <div className="mp-kpi">組合 rank IC <b>{overviewLoading && !validation ? '…' : ic(validation?.rank_ic_equal_date_market_mean)}</b> LCB90 {ic(validation?.rank_ic_equal_date_market_lcb90)}</div>
-        <div className="mp-kpi">spread <b>{overviewLoading && !validation ? '…' : pct(validation?.top_bottom_net_return_spread)}</b> LCB90 {pct(validation?.top_bottom_net_return_spread_lcb90)}</div>
-        <div className="mp-kpi">下個 cohort {cohortKnown
-          ? <><span className="prog" aria-hidden="true">{Array.from({ length: requiredDates }, (_, index) => <i key={index} className={index < pendingDates ? 'ok' : ''} />)}</span><b>{pendingDates}/{requiredDates}</b> 成熟日</>
-          : <><b>—</b>{cohort ? '沒有可驗證的 lifecycle 紀錄' : ''}</>}</div>
-        <div className="mp-kpi">最近 retrain <b>{evidencePending ? '…' : shortDate(retrainDates[retrainDates.length - 1])}</b>{evidencePending ? '' : ` · ${notBetter} 個沒比正式好`}</div>
-        <div className="mp-kpi"><Shape tone={approvals ? 'warn' : 'ok'} />待核准 <b>{evidencePending ? '…' : approvals}</b></div>
-        <div className="mp-kpi"><Shape tone={blockedCount ? 'fail' : 'ok'} />阻擋 <b>{evidencePending ? '…' : blockedCount}</b></div>
-        <div className="mp-kpi">資格 <b style={{ fontSize: '0.8125rem' }}>{qualification.ranking} · {qualification.calibration} · {qualification.direction}</b></div>
-      </div>
+    <div className="mpool space-y-2.5">
+      {/* 頂部 4 張分層狀態卡（取代原 8 顆同色灰膠囊，清楚說明可服務與採用依據） */}
+      <section className="mp-cards-4" aria-label="模型池狀態">
+        <div className={`mp-stat-card tone-${healthTone}`}>
+          <div className="mp-stat-lbl">正式組合服務狀態</div>
+          <div className="mp-stat-val"><Shape tone={healthTone} /><span>{stale ? '快照待更新' : health.label}</span><small>必要成員 {health.ready}/{health.selected.length || '—'}</small></div>
+          <div className="mp-stat-sub">採用依據：<b>{bundleAdoptionLabel(bundle)}</b> · {bundle?.selected_models?.join(' · ') || '—'}</div>
+        </div>
+        <div className="mp-stat-card tone-info">
+          <div className="mp-stat-lbl">組合驗證與資格</div>
+          <div className="mp-stat-val">
+            <span>組合 rank IC {overviewLoading && !validation ? '…' : ic(validation?.rank_ic_equal_date_market_mean)}</span>
+            <small>LCB90 {ic(validation?.rank_ic_equal_date_market_lcb90)}</small>
+          </div>
+          <div className="mp-stat-sub">
+            spread <b>{overviewLoading && !validation ? '…' : pct(validation?.top_bottom_net_return_spread)}</b> (LCB90 {pct(validation?.top_bottom_net_return_spread_lcb90)}) · 資格 {qualification.ranking} · {qualification.calibration} · {qualification.direction}
+          </div>
+        </div>
+        <div className={`mp-stat-card tone-${blockedCount ? 'fail' : approvals ? 'warn' : 'ok'}`}>
+          <div className="mp-stat-lbl">待辦決策與重訓</div>
+          <div className="mp-stat-val">
+            <span className="st"><Shape tone={approvals ? 'warn' : 'ok'} />待核准 {evidencePending ? '…' : approvals}</span>
+            <span className="st"><Shape tone={blockedCount ? 'fail' : 'ok'} />阻擋 {evidencePending ? '…' : blockedCount}</span>
+          </div>
+          <div className="mp-stat-sub">最近 retrain <b>{evidencePending ? '…' : shortDate(retrainDates[retrainDates.length - 1])}</b>{evidencePending ? '' : ` · ${notBetter} 個沒比正式好`}</div>
+        </div>
+        <div className="mp-stat-card">
+          <div className="mp-stat-lbl">目前 Cohort 批次</div>
+          <div className="mp-stat-cohort">
+            <ShortHashCopy value={bundle?.cohort_id} head={16} tail={6} />
+            {bundle?.nav_decision_checksum ? <ShortHashCopy value={bundle.nav_decision_checksum} prefix="NAV 憑證" /> : null}
+          </div>
+          <div className="mp-stat-sub">
+            下個 cohort {cohortKnown
+              ? <><span className="prog" aria-hidden="true">{Array.from({ length: requiredDates }, (_, index) => <i key={index} className={index < pendingDates ? 'ok' : ''} />)}</span> <b>{pendingDates}/{requiredDates}</b> 成熟日</>
+              : <><b>—</b>{cohort ? ' 沒有可驗證的 lifecycle 紀錄' : ''}</>} · 晉級 <b>{presentationTime(bundle?.promoted_at)}</b>
+          </div>
+        </div>
+      </section>
       <div className="mp-meta">
-        <span>正式成員 <b>{bundle?.selected_models?.join(' · ') || '—'}</b></span>
-        <span>採用依據 <b>{bundleAdoptionLabel(bundle)}</b></span>
-        {bundle?.nav_decision_checksum ? <span>NAV 決策憑證 <b>{bundle.nav_decision_checksum}</b></span> : null}
-        <span>cohort <b>{bundle?.cohort_id || '—'}</b></span>
-        <span>組合晉級 <b>{presentationTime(bundle?.promoted_at)}</b></span>
         <span>組合驗證窗口 <b>{validation?.validation_start_date || '—'}～{validation?.validation_end_date || '—'}</b></span>
         {cohort ? <span>cohort 資料截止 <b>{cohort.as_of || '—'}</b> · 成熟至 <b>{cohort.mature_through || '—'}</b> · 已納入 OOF <b>{cohort.covered_through || '—'}</b></span> : null}
       </div>
@@ -669,95 +704,111 @@ export default function ModelPoolNewFlowWorkbench({
       ) : null}
 
       <div className="mp-main">
-        <div className="mp-panel">
-          <div className="mp-ph"><h2>模型</h2><span>每列一個模型；點列看明細{evidencePending ? ' · 版本證據（OOF／CPCV／retrain）載入中' : ''}</span></div>
-          {records.length === 0 ? <DataState kind="empty" title="正式名單沒有可對應的模型" hint="頁首服務狀態和名單來源不一致，請重新整理快照" className="p-3" /> : <>
-            <table className="mp-rows" aria-label="模型">
-              <thead><tr>
-                <th className="l" scope="col">模型</th><th className="l" scope="col">角色</th><th className="l" scope="col">服務</th>
-                <th scope="col">Rank 係數</th><th scope="col">OOF IC</th><th className="l" scope="col">CPCV 折</th>
-                <th className="l" scope="col">週 IC（近 12 週，舊→新）</th><th scope="col">4 週均</th><th scope="col">連負</th><th scope="col">Live IC</th>
-                <th className="l" scope="col">retrain vs 正式</th>
-              </tr></thead>
-              <tbody>
+        <div className="mp-left">
+          <div className="mp-panel">
+            <div className="mp-ph"><h2>模型</h2><span>每列一個模型；點列看明細{evidencePending ? ' · 版本證據（OOF／CPCV／retrain）載入中' : ''}</span></div>
+            {records.length === 0 ? <DataState kind="empty" title="正式名單沒有可對應的模型" hint="頁首服務狀態和名單來源不一致，請重新整理快照" className="p-3" /> : <>
+              <table className="mp-rows" aria-label="模型">
+                <thead><tr>
+                  <th className="l" scope="col">模型</th><th className="l" scope="col">角色</th><th className="l" scope="col">服務</th>
+                  <th scope="col">Rank 係數</th><th scope="col">OOF IC</th><th className="l" scope="col">CPCV 折</th>
+                  <th className="l" scope="col">週 IC（近 12 週，舊→新）</th><th scope="col">4 週均</th><th scope="col">連負</th><th scope="col">Live IC</th>
+                  <th className="l" scope="col">retrain vs 正式</th>
+                </tr></thead>
+                <tbody>
+                  {records.map((record) => (
+                    <tr
+                      key={record.id}
+                      className={`mp-row ${record.id === selectedModelId ? 'sel' : ''}`}
+                      tabIndex={0}
+                      aria-selected={record.id === selectedModelId}
+                      onClick={() => selectModel(record.id)}
+                      onKeyDown={onActivate(() => selectModel(record.id))}
+                    >
+                      <td className="l mdl"><b>{record.id}</b><small>{modelFamilyLabel(record.family)}</small></td>
+                      <td className="l"><Status value={roleView(record.membership)} /></td>
+                      <td className="l"><Status value={record.service} /></td>
+                      <td><RankCoefficient value={record.rankCoef} max={maxCoef} /></td>
+                      <td>{evidencePending ? <span className="dim">…</span> : record.latestRetrainOosIc == null ? <span className="dim">—</span> : record.latestRetrainOosIc.toFixed(3)}</td>
+                      <td className="l">{evidencePending ? <span className="dim">…</span> : <FoldDots cpcv={record.cpcv} />}</td>
+                      <td className="l"><WeeklyHeat values={record.weekly} id={record.id} /></td>
+                      <td className={(record.ic4w ?? 0) < 0 ? 'neg' : ''}>{signed(record.ic4w)}</td>
+                      <td>{record.negWeeks == null ? <span className="dim">—</span> : record.negWeeks > 0 ? <span className="warnc">{record.negWeeks} 週</span> : <span className="dim">0</span>}</td>
+                      <td className={(record.liveIc ?? 0) < 0 ? 'neg' : ''}>{signed(record.liveIc)}</td>
+                      <td className="l"><DeltaCell record={record} pending={evidencePending} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="mp-cards" aria-label="模型（窄螢幕）">
                 {records.map((record) => (
-                  <tr
+                  <div
                     key={record.id}
-                    className={`mp-row ${record.id === selectedModelId ? 'sel' : ''}`}
+                    role="button"
                     tabIndex={0}
-                    aria-selected={record.id === selectedModelId}
+                    aria-pressed={record.id === selectedModelId}
+                    className={`mp-card ${record.id === selectedModelId ? 'sel' : ''}`}
                     onClick={() => selectModel(record.id)}
                     onKeyDown={onActivate(() => selectModel(record.id))}
                   >
-                    <td className="l mdl"><b>{record.id}</b><small>{modelFamilyLabel(record.family)}</small></td>
-                    <td className="l"><Status value={roleView(record.membership)} /></td>
-                    <td className="l"><Status value={record.service} /></td>
-                    <td><RankCoefficient value={record.rankCoef} max={maxCoef} /></td>
-                    <td>{evidencePending ? <span className="dim">…</span> : record.latestRetrainOosIc == null ? <span className="dim">—</span> : record.latestRetrainOosIc.toFixed(3)}</td>
-                    <td className="l">{evidencePending ? <span className="dim">…</span> : <FoldDots cpcv={record.cpcv} />}</td>
-                    <td className="l"><WeeklyHeat values={record.weekly} id={record.id} /></td>
-                    <td className={(record.ic4w ?? 0) < 0 ? 'neg' : ''}>{signed(record.ic4w)}</td>
-                    <td>{record.negWeeks == null ? <span className="dim">—</span> : record.negWeeks > 0 ? <span className="warnc">{record.negWeeks} 週</span> : <span className="dim">0</span>}</td>
-                    <td className={(record.liveIc ?? 0) < 0 ? 'neg' : ''}>{signed(record.liveIc)}</td>
-                    <td className="l"><DeltaCell record={record} pending={evidencePending} /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <div className="mp-cards" aria-label="模型（窄螢幕）">
-              {records.map((record) => (
-                <div
-                  key={record.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={record.id === selectedModelId}
-                  className={`mp-card ${record.id === selectedModelId ? 'sel' : ''}`}
-                  onClick={() => selectModel(record.id)}
-                  onKeyDown={onActivate(() => selectModel(record.id))}
-                >
-                  <div className="st" style={{ flexWrap: 'wrap', gap: '4px 10px' }}>
-                    <b style={{ fontSize: '0.875rem' }}>{record.id}</b><span className="dim">{modelFamilyLabel(record.family)}</span>
-                    <Status value={roleView(record.membership)} /><Status value={record.service} />
+                    <div className="st" style={{ flexWrap: 'wrap', gap: '4px 10px' }}>
+                      <b style={{ fontSize: '0.875rem' }}>{record.id}</b><span className="dim">{modelFamilyLabel(record.family)}</span>
+                      <Status value={roleView(record.membership)} /><Status value={record.service} />
+                    </div>
+                    <div style={{ marginTop: 6 }}><WeeklyHeat values={record.weekly} id={record.id} /></div>
+                    <dl>
+                      <div><dt>Rank 係數</dt><dd><RankCoefficient value={record.rankCoef} max={maxCoef} /></dd></div>
+                      <div><dt>OOF IC</dt><dd>{evidencePending ? '…' : record.latestRetrainOosIc == null ? '—' : record.latestRetrainOosIc.toFixed(3)}</dd></div>
+                      <div><dt>CPCV 折</dt><dd>{evidencePending ? '…' : <FoldDots cpcv={record.cpcv} />}</dd></div>
+                      <div><dt>4 週均／連負</dt><dd>{signed(record.ic4w)} · {record.negWeeks ?? '—'} 週</dd></div>
+                      <div><dt>Live IC</dt><dd>{signed(record.liveIc)}</dd></div>
+                      <div><dt>retrain vs 正式</dt><dd><DeltaCell record={record} pending={evidencePending} /></dd></div>
+                    </dl>
                   </div>
-                  <div style={{ marginTop: 6 }}><WeeklyHeat values={record.weekly} id={record.id} /></div>
-                  <dl>
-                    <div><dt>Rank 係數</dt><dd><RankCoefficient value={record.rankCoef} max={maxCoef} /></dd></div>
-                    <div><dt>OOF IC</dt><dd>{evidencePending ? '…' : record.latestRetrainOosIc == null ? '—' : record.latestRetrainOosIc.toFixed(3)}</dd></div>
-                    <div><dt>CPCV 折</dt><dd>{evidencePending ? '…' : <FoldDots cpcv={record.cpcv} />}</dd></div>
-                    <div><dt>4 週均／連負</dt><dd>{signed(record.ic4w)} · {record.negWeeks ?? '—'} 週</dd></div>
-                    <div><dt>Live IC</dt><dd>{signed(record.liveIc)}</dd></div>
-                    <div><dt>retrain vs 正式</dt><dd><DeltaCell record={record} pending={evidencePending} /></dd></div>
-                  </dl>
-                </div>
-              ))}
+                ))}
+              </div>
+            </>}
+            <div className="legend">
+              <span><Shape tone="ok" />正式成員</span>
+              <span><Shape tone="na" />觀測池（本輪未入選，保留觀測與下次擬合資格）</span>
+              <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: heatColor(0.04) }} />週 IC 正（越亮越強）</span>
+              <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: heatColor(-0.04) }} />週 IC 負</span>
+              <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: 'var(--na)' }} />無資料</span>
+              <span>Rank 係數不是資金權重 · OOF IC／CPCV 取最新 retrain · Live IC 空白不代表模型失效</span>
             </div>
-          </>}
-          <div className="legend">
-            <span><Shape tone="ok" />正式成員</span>
-            <span><Shape tone="na" />觀測池（本輪未入選，保留觀測與下次擬合資格）</span>
-            <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: heatColor(0.04) }} />週 IC 正（越亮越強）</span>
-            <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: heatColor(-0.04) }} />週 IC 負</span>
-            <span><i style={{ display: 'inline-block', width: 10, height: 10, borderRadius: 2, background: 'var(--na)' }} />無資料</span>
-            <span>Rank 係數不是資金權重 · OOF IC／CPCV 取最新 retrain · Live IC 空白不代表模型失效</span>
+          </div>
+
+          <ModelCpcvCompareChart
+            models={records.map((r) => ({ id: r.id, foldIcs: r.cpcv.foldIcs }))}
+            selectedModelId={selectedModelId}
+            onSelect={selectModel}
+            evidencePending={evidencePending}
+          />
+
+          <div className="mp-panel">
+            <div className="mp-ph">
+              <h2>研究候選</h2>
+              <span>{modelUpgradeStatusReady ? `${researchRows.length} 個；只列狀態，細節在「流程與策略」的研究驗證分頁` : '只列狀態，細節在「流程與策略」的研究驗證分頁'}</span>
+              <Link href="/pipeline" className="mp-link ml-auto">前往研究驗證 ↗</Link>
+            </div>
+            {modelUpgradeStatusError && !modelUpgradeStatusReady ? (
+              <DataState kind="error" title="研究候選讀取失敗" code={modelUpgradeStatusError.message} onRetry={onRetryModelUpgradeStatus} />
+            ) : !modelUpgradeStatusReady ? (
+              <DataState kind="loading" title="研究候選載入中（這份狀態較慢，不影響上方資料）" />
+            ) : researchRows.length ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '8px 12px' }}>
+                {researchRows.map((row) => {
+                  const status = registryStatusLabel(row.registry_status)
+                  return <span key={row.candidate_id} className={`chip ${status.tone === 'na' ? '' : status.tone}`}><Shape tone={status.tone} />{row.candidate_id} · {status.label}</span>
+                })}
+              </div>
+            ) : <DataState kind="empty" title="沒有研究候選" />}
+            <div className="legend">
+              <span><b>狀態疊加（Kalman／Markov）</b>：只做 regime 輸入，不參與投票{overlays.length ? ` · 已登記 ${overlays.length} 個` : ' · 目前尚無登記疊加模型'}</span>
+            </div>
           </div>
         </div>
         {selectedRecord ? <ModelDetail record={selectedRecord} healthBlockers={health.blockers} overlays={overlays} evidencePending={evidencePending} /> : null}
-      </div>
-
-      <div className="mp-panel">
-        <div className="mp-ph"><h2>研究候選</h2><span>{modelUpgradeStatusReady ? `${researchRows.length} 個；只列狀態，細節在「流程與策略」的研究驗證分頁` : '只列狀態，細節在「流程與策略」的研究驗證分頁'}</span></div>
-        {modelUpgradeStatusError && !modelUpgradeStatusReady ? (
-          <DataState kind="error" title="研究候選讀取失敗" code={modelUpgradeStatusError.message} onRetry={onRetryModelUpgradeStatus} />
-        ) : !modelUpgradeStatusReady ? (
-          <DataState kind="loading" title="研究候選載入中（這份狀態較慢，不影響上方資料）" />
-        ) : researchRows.length ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '8px 12px' }}>
-            {researchRows.map((row) => {
-              const status = registryStatusLabel(row.registry_status)
-              return <span key={row.candidate_id} className={`chip ${status.tone === 'na' ? '' : status.tone}`}><Shape tone={status.tone} />{row.candidate_id} · {status.label}</span>
-            })}
-          </div>
-        ) : <DataState kind="empty" title="沒有研究候選" />}
       </div>
     </div>
   )

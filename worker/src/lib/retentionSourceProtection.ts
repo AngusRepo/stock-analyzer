@@ -22,6 +22,51 @@ export function fundamentalAnchorEligibility(cutoffDate: string): string {
       ORDER BY newer.available_date DESC LIMIT 1 OFFSET 179)`
 }
 
+export function fundamentalAnchorScanEligibility(cutoffDate: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) throw new Error('retention_cutoff_invalid')
+  // Materialize the 180-row pre-window anchor per (stock_id, source) once per statement via
+  // index skip-scan instead of repeating OFFSET 179 for every historical row. Unary `+` strips
+  // TEXT affinity on the outer lookup so SQLite builds an automatic covering index over the
+  // recursive CTE's typeless columns. Exact-delete rechecks keep `fundamentalAnchorEligibility`.
+  return `canonical_fundamental_features.as_of_date < '${cutoffDate}'
+    AND canonical_fundamental_features.available_date < (
+      WITH RECURSIVE fundamental_stocks(stock_id) AS (
+        SELECT MIN(first_s.stock_id) FROM canonical_fundamental_features first_s
+        UNION ALL
+        SELECT (
+          SELECT MIN(next_s.stock_id) FROM canonical_fundamental_features next_s
+           WHERE next_s.stock_id > fundamental_stocks.stock_id
+        )
+        FROM fundamental_stocks WHERE fundamental_stocks.stock_id IS NOT NULL
+      ), fundamental_pairs(stock_id, source) AS (
+        SELECT s.stock_id, (
+          SELECT MIN(first_src.source) FROM canonical_fundamental_features first_src
+           WHERE first_src.stock_id = s.stock_id
+        )
+        FROM fundamental_stocks s WHERE s.stock_id IS NOT NULL
+        UNION ALL
+        SELECT p.stock_id, (
+          SELECT MIN(next_src.source) FROM canonical_fundamental_features next_src
+           WHERE next_src.stock_id = p.stock_id AND next_src.source > p.source
+        )
+        FROM fundamental_pairs p WHERE p.source IS NOT NULL
+      ), fundamental_anchors AS MATERIALIZED (
+        SELECT p.stock_id, p.source, (
+          SELECT newer.available_date FROM canonical_fundamental_features newer
+           WHERE newer.stock_id = p.stock_id
+             AND newer.source = p.source
+             AND newer.available_date < '${cutoffDate}' AND newer.as_of_date < '${cutoffDate}'
+           ORDER BY newer.available_date DESC LIMIT 1 OFFSET 179
+        ) AS oldest_protected_date
+        FROM fundamental_pairs p
+        WHERE p.stock_id IS NOT NULL AND p.source IS NOT NULL
+      )
+      SELECT oldest_protected_date FROM fundamental_anchors
+       WHERE fundamental_anchors.stock_id = +canonical_fundamental_features.stock_id
+         AND fundamental_anchors.source = +canonical_fundamental_features.source
+    )`
+}
+
 const TERMINAL = "('FILLED','CANCELLED','REJECTED')"
 const resolvedIntent = (intent: string) => `EXISTS (SELECT 1 FROM broker_execution_intents parent
   WHERE parent.intent_id=${intent} AND parent.status IN ${TERMINAL}

@@ -16,7 +16,7 @@ def _run(tool, monkeypatch, tmp_path, **kwargs):
             return broker.copy() if key == 'broker_transactions' else wide.copy()
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=Source(), login=lambda *a, **kw: None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda login: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda start: {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda start, keys=None: {})
     monkeypatch.setattr(tool.time, 'sleep', lambda s: None)
     scope = {'fundamental_factor_diversity': {'pe', 'pb'}, 'broker_flow_diversity': set()}
     return tool.materialize_specs(years=3, run_dir=tmp_path / 'daily', lanes=list(scope), key_scope=scope,

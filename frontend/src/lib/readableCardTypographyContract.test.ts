@@ -23,5 +23,7 @@ test('dense decision cards share homepage readable typography', () => {
   }
 
   assert(css.includes('.sv-readable-card-content [class*="font-["]'))
-  assert(css.includes("font-family: 'Manrope', 'Noto Sans TC', system-ui, sans-serif !important"))
+  assert(css.includes('font-family: var(--font-sans);'), 'readable cards inherit the system sans token without !important')
+  assert(css.includes('.sv-readable-card-content .sv-num'), 'numeric values inside readable cards preserve monospace tabular-nums')
+  assert(!css.includes("font-family: 'Manrope', 'Noto Sans TC', system-ui, sans-serif !important"), 'legacy !important font override must stay removed')
 })

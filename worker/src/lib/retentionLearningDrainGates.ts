@@ -17,6 +17,12 @@ export type LearningDrainSpec = {
   identityKeys: readonly (readonly string[])[]
   // Set while a prerequisite outside this module is missing; the gate alone cannot enable it.
   codeBlockedReason?: string
+  // Two-stage candidate page: the oldest date first, then this date's rows in the order of a UNIQUE
+  // index (dateColumn, ...these columns), so a chunk reads ~limit index entries, not the whole day.
+  candidateDayOrder?: readonly string[]
+  // Raise the released-date floor marker with every committed delete (learningReleasedDateFloor.ts);
+  // such a source drains only when a job names it in datasets= (retentionHotWindowDrain.ts).
+  releasedDateFloor?: boolean
 }
 
 // NEW-Q14 plan B (Wei 10/28): live paper writers keep these sources hot forever.
@@ -56,11 +62,15 @@ export const LEARNING_DRAIN_SPECS: Readonly<Record<string, LearningDrainSpec>> =
     eligibilitySql: `s12_structure_snapshots.source NOT IN (${S12_STRUCTURE_LIVE_SOURCES.map(s => `'${s}'`).join(',')})`,
     identityKeys: [['id'], ['trade_date', 'symbol', 'source']],
   },
+  // L-3a (Wei 2026-12-03): 45-day hot window without a cold read. Readers and writers stop at the
+  // released-date floor (learningReleasedDateFloor.ts, learning 0079), so lifetime recomputes never
+  // touch dates below it. UNIQUE(date, symbol, strategy_id, strategy_version) orders each day.
   strategy_decision_log: {
     dataset: 'strategy_decision_log', dateColumn: 'date', hotRetentionDays: 45,
     eligibilitySql: '1=1',
     identityKeys: [['decision_id'], ['date', 'symbol', 'strategy_id', 'strategy_version']],
-    codeBlockedReason: M2_BLOCK,
+    candidateDayOrder: ['symbol', 'strategy_id', 'strategy_version'],
+    releasedDateFloor: true,
   },
   strategy_label_matrix_v4: {
     dataset: 'strategy_label_matrix_v4', dateColumn: 'signal_date', hotRetentionDays: 45,
@@ -133,7 +143,9 @@ export function resolveLearningDrainSource(
     return { source: configured, hotRetentionDays: null, blockedReason: 'archive_source_shape_changed' }
   return {
     source: { ...configured, eligibilitySql: spec.eligibilitySql, scanEligibilitySql: undefined,
-      deleteTable: spec.dataset, deleteKeyColumn: 'rowid' },
+      deleteTable: spec.dataset, deleteKeyColumn: 'rowid',
+      ...(spec.candidateDayOrder ? { candidateDayOrder: spec.candidateDayOrder } : {}),
+      ...(spec.releasedDateFloor ? { releasedDateFloor: true } : {}) },
     hotRetentionDays: spec.hotRetentionDays,
     blockedReason: null,
   }

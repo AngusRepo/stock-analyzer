@@ -47,7 +47,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/restore', async (c) => {
   }
 
   const dryRun = body.dry_run !== false
-  const { getSnapshot, getTradingConfig, restoreSnapshot } = await import('../lib/tradingConfig')
+  const { getSnapshot, getTradingConfig, setTradingConfig } = await import('../lib/tradingConfig')
   const { diffConfig, summarizeDiff } = await import('../lib/configDiff')
 
   const target = await getSnapshot(c.env.KV, body.snapshot_id)
@@ -76,10 +76,14 @@ adminConfigWorkflowRoutes.post('/api/admin/config/restore', async (c) => {
     }, 400)
   }
 
-  const result = await restoreSnapshot(c.env.KV, body.snapshot_id, {
-    restore_reason: body.reason,
+  const latestTarget = await getSnapshot(c.env.KV, body.snapshot_id)
+  if (!latestTarget) return c.json({ error: 'restore target vanished mid-operation' }, 409)
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, latestTarget.config)
+  const result = await setTradingConfig(c.env.KV, nextConfig, {
+    source: 'restore',
+    push_id: body.snapshot_id,
   })
-  if (!result) return c.json({ error: 'restore target vanished mid-operation' }, 409)
 
   const auditKey = `audit:config-restore:${twToday()}`
   await c.env.KV.put(auditKey, JSON.stringify({
@@ -144,7 +148,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
   }
 
   const dryRun = body.dry_run !== false
-  const { getSandboxEntry, getTradingConfig, promoteSandbox } = await import('../lib/tradingConfig')
+  const { getSandboxEntry, getTradingConfig, setTradingConfig } = await import('../lib/tradingConfig')
   const { diffConfig, summarizeDiff } = await import('../lib/configDiff')
 
   const sandbox = await getSandboxEntry(c.env.KV, body.sandbox_id)
@@ -207,10 +211,14 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
     })
     : null
 
-  const result = await promoteSandbox(c.env.KV, body.sandbox_id, {
-    reason: body.reason,
+  const latestSandbox = await getSandboxEntry(c.env.KV, body.sandbox_id)
+  if (!latestSandbox) return c.json({ error: 'sandbox entry vanished mid-operation' }, 409)
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, latestSandbox.config)
+  const result = await setTradingConfig(c.env.KV, nextConfig, {
+    source: `promote:${latestSandbox.source}`,
+    push_id: body.sandbox_id,
   })
-  if (!result) return c.json({ error: 'sandbox entry vanished mid-operation' }, 409)
 
   const auditKey = `audit:config-promote:${twToday()}`
   await c.env.KV.put(auditKey, JSON.stringify({

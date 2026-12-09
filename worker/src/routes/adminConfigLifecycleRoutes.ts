@@ -350,7 +350,9 @@ adminConfigLifecycleRoutes.post('/api/admin/config/challenger/promote_to_prod', 
     })
     : null
 
-  const snap = await setTradingConfig(c.env.KV, ch.config, {
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, ch.config)
+  const snap = await setTradingConfig(c.env.KV, nextConfig, {
     source: overrideAudit ? 'manual_override' : 'parameter_promotion',
     push_id: body.promotion_packet_id ?? ch.hash,
   })

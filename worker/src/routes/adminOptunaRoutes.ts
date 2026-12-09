@@ -648,6 +648,9 @@ adminOptunaRoutes.post('/api/admin/optuna-push', async (c) => {
     }, 400)
   }
 
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  merged = await preserveStrategyGovernanceBlock(c.env.KV, merged)
+
   if (wantsProd && confirmProd) {
     const snapshotResult = await setTradingConfig(c.env.KV, merged, {
       source,

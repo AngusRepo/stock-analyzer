@@ -6,6 +6,7 @@ import { readPairedNavSnapshotRaw } from './pairedNavSnapshotRead'
 import { verifyNavPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
 import { setTradingConfig, validateTradingConfig } from './tradingConfig'
+import { preserveStrategyGovernanceBlock } from './strategyGovernanceConfig'
 import { hydrateExpectedReturnConfigFromPointers } from './expectedReturnServingRegistry'
 import { resolveExpectedReturnServingState } from './expectedReturnServingState'
 import { loadExpectedReturnForwardGuard } from './expectedReturnForwardGuard'
@@ -286,22 +287,23 @@ export async function projectOpbNavChampion(db: D1Database, kv: KVNamespace,
   const errors = validateTradingConfig(config as any)
   if (errors.length) fail(`projection_config_invalid:${errors.join(',')}`)
   const previousRaw = await kv.get('trading:config', 'json')
+  const rawTarget = await preserveStrategyGovernanceBlock(kv, config)
   const verifyCurrent = async () => {
     await assertCurrent()
-    if (!same(await kv.get('trading:config', 'json'), config)) fail('control_config_changed')
+    if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('control_config_changed')
   }
-  if (same(previousRaw, config)) {
+  if (same(previousRaw, rawTarget)) {
     await verifyCurrent()
     return { snapshot: null, config, verifyCurrent } // Exact recovery is read-only, not another config version.
   }
-  const snapshot = await setTradingConfig(kv, config as any, {
+  const snapshot = await setTradingConfig(kv, rawTarget as any, {
     source: SCHEMA, push_id: `${receipt.artifact_checksum}:${receipt.evidence.decision_checksum}`,
   }, async () => {
     await assertCurrent()
     if (!same(await kv.get('trading:config', 'json'), previousRaw)) fail('projection_config_raced')
   })
   // A dropped write, lost ACK or changed serving baseline is not closure.
-  if (!same(await kv.get('trading:config', 'json'), config)) fail('projection_readback_mismatch')
+  if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('projection_readback_mismatch')
   await assertCurrent()
   return { snapshot, config, verifyCurrent }
 }

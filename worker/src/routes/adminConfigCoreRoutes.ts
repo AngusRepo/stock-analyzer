@@ -109,7 +109,7 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
   const body = await c.req.json<any>().catch(() => null)
   if (!body) return c.json({ error: 'Invalid JSON' }, 400)
   // These blocks have their own reviewed writers; a generic PUT keeps them as-is.
-  const ownedElsewhere = ['l4Distribution', 'l4R2Learning', 'sltp_per_regime'].filter((key) => key in body)
+  const ownedElsewhere = ['l4Distribution', 'l4R2Learning', 'sltp_per_regime', 'strategyGovernance'].filter((key) => key in body)
   if (ownedElsewhere.length) return c.json({ error: 'config_put_cannot_write_owned_blocks', fields: ownedElsewhere }, 400)
 
   const { setTradingConfig, getTradingConfig, validateTradingConfig, mergeAlphaFrameworkConfig } = await import('../lib/tradingConfig')
@@ -153,7 +153,7 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
       },
     },
   })
-  const merged = {
+  let merged = {
     fees: { ...current.fees, ...body.fees },
     circuit: { ...current.circuit, ...body.circuit },
     exit: { ...current.exit, ...body.exit },
@@ -211,6 +211,9 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
       detail: { source: 'direct_put' },
     })
     : null
+
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  merged = await preserveStrategyGovernanceBlock(c.env.KV, merged)
 
   const snapshot = await setTradingConfig(c.env.KV, merged, {
     ...snapshotMeta,
@@ -323,6 +326,8 @@ adminConfigCoreRoutes.post('/api/admin/config/expected-return/promote', async (c
     }
     const errors = validateTradingConfig(hydrated.config as any)
     if (errors.length) throw new Error(`expected_return_projection_config_invalid:${errors.join(',')}`)
+    const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+    hydrated.config = await preserveStrategyGovernanceBlock(c.env.KV, hydrated.config)
     const snapshot = await setTradingConfig(c.env.KV, hydrated.config as any, {
       source: 'expected_return_oof_auto_promotion', push_id: pushId,
     })
@@ -653,7 +658,9 @@ adminConfigCoreRoutes.post('/api/admin/config/push-defaults', async (c) => {
     detail: { source: 'push_defaults' },
   })
 
-  await setTradingConfig(c.env.KV, filled as any, {
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, filled as any)
+  await setTradingConfig(c.env.KV, nextConfig, {
     source: 'manual_override',
     push_id: overrideAudit.audit_id,
   })
@@ -661,7 +668,7 @@ adminConfigCoreRoutes.post('/api/admin/config/push-defaults', async (c) => {
     success: true,
     override_audit_id: overrideAudit.audit_id,
     message: 'Schema defaults 已補齊到 KV，既有值會保留',
-    config: filled,
+    config: nextConfig,
   })
 })
 
@@ -683,7 +690,7 @@ adminConfigCoreRoutes.post('/api/admin/config/repair-critical-defaults', async (
 
   const body = await c.req.json<any>().catch(() => ({}))
   const dryRun = body?.dry_run !== false
-  const { buildTradingConfigRepairPlan, repairTradingConfigOperationalDefaults } = await import('../lib/tradingConfig')
+  const { buildTradingConfigRepairPlan, setTradingConfig } = await import('../lib/tradingConfig')
 
   if (dryRun) {
     const plan = await buildTradingConfigRepairPlan(c.env.KV)
@@ -704,7 +711,15 @@ adminConfigCoreRoutes.post('/api/admin/config/repair-critical-defaults', async (
   }
 
   try {
-    const result = await repairTradingConfigOperationalDefaults(c.env.KV)
+    const plan = await buildTradingConfigRepairPlan(c.env.KV)
+    const result = !plan.needsRepair
+      ? { ...plan, written: false, snapshotId: null, skipped: true }
+      : await (async () => {
+        const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+        const target = await preserveStrategyGovernanceBlock(c.env.KV, plan.target)
+        const write = await setTradingConfig(c.env.KV, target, { source: 'admin_config_repair_defaults' })
+        return { ...plan, target, written: true, snapshotId: write.snapshotId, skipped: write.skipped }
+      })()
     return c.json({
       success: true,
       mode: result.written ? 'persisted' : 'no_op',

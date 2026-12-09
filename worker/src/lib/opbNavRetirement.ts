@@ -4,6 +4,7 @@
 import { readOpbNavCommitReceipt, readOpbComparisonSource, verifyOpbPriorSource, type OpbNavIdentity } from './opbNavPublication'
 import { verifyNavFormalBaseline, type NavCurrentConfigReader } from './pairedNavPromotionContext'
 import { setTradingConfig, validateTradingConfig } from './tradingConfig'
+import { preserveStrategyGovernanceBlock } from './strategyGovernanceConfig'
 import type { Bindings } from '../types'
 import servingSource from '../../../ml-controller/services/opb_nav_serving_source.json'
 
@@ -202,12 +203,13 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
   }
   await verify(beforeConfig)
   const raw = await kv.get('trading:config', 'json')
-  if (!same(raw, target)) await setTradingConfig(kv, target as any,
+  const rawTarget = await preserveStrategyGovernanceBlock(kv, target)
+  if (!same(raw, rawTarget)) await setTradingConfig(kv, rawTarget as any,
     { source: SCHEMA, push_id: receipt.payload_checksum }, async () => {
       await verify(beforeConfig)
       if (!same(await kv.get('trading:config', 'json'), raw)) fail('config_raced')
     })
-  if (!same(await kv.get('trading:config', 'json'), target)) fail('projection_readback_mismatch')
+  if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('projection_readback_mismatch')
   await verify(target)
   const retiredAt = now.toISOString()
   const body = { schema_version: SCHEMA, owner: OWNER, artifact_id: identity.artifactId,
@@ -254,6 +256,6 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
   const result = await db.batch(statements)
   if (result.length !== statements.length || result.some(r => r.success !== true)) fail('batch_incomplete')
   const recorded = await readRetirement(db, identity)
-  if (!same(recorded, record) || !same(await kv.get('trading:config', 'json'), target)) fail('readback_mismatch')
+  if (!same(recorded, record) || !same(await kv.get('trading:config', 'json'), rawTarget)) fail('readback_mismatch')
   return response(recorded!)
 }

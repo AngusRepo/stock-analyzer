@@ -21,7 +21,7 @@ import { DeferredRender } from '@/components/DeferredRender'
 import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
 import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
 import { RealizedPnlHistogramCard } from '@/components/RealizedPnlHistogramCard'
-import { computeCapitalWaterline, computePositionPriceRuler, groupSplitOrderFills, parseIntradayGateBuckets } from '@/lib/botWorkbenchView'
+import { computeCapitalWaterline, computePositionPriceRuler, groupSplitOrderFills } from '@/lib/botWorkbenchView'
 import { stocksApi } from '@/lib/api'
 import { explainExecutionEvent, formatExecutionEvent } from '@/lib/executionEvent'
 import { SwingExitAxis } from '@/components/SwingExitAxis'
@@ -1220,8 +1220,6 @@ function GateCalibrationPanel() {
   })
 
   const view = gateCalibrationView(data, 7)
-  const intradayBuckets = useMemo(() => parseIntradayGateBuckets(data), [data])
-  const maxBucketTotal = Math.max(1, ...intradayBuckets.map((b) => b.filled + b.deferred + b.blocked + b.skipped))
   const rows: any[] = Array.isArray(data?.rows) ? data.rows : []
   const topRows = rows.slice(0, 5)
   const maxCount = Math.max(1, ...topRows.map((row) => Number(row.count ?? 0)))
@@ -1265,75 +1263,6 @@ function GateCalibrationPanel() {
                     </span>
                   ))}
                 </div>
-                {intradayBuckets.length > 0 ? (
-                  <div className="mt-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-0)] p-2">
-                    <svg viewBox="0 0 360 124" className="block h-32 w-full" role="img" aria-label="盤中各時段進場卡控堆疊圖">
-                      {[0, Math.round(maxBucketTotal / 2), maxBucketTotal]
-                        .filter((val, idx, arr) => arr.indexOf(val) === idx)
-                        .map((tickVal) => {
-                          const y = 96 - (tickVal / maxBucketTotal) * 80
-                          return (
-                            <g key={`gate-y-${tickVal}`}>
-                              <line
-                                x1={32}
-                                x2={352}
-                                y1={y}
-                                y2={y}
-                                stroke={tickVal === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.07)'}
-                                strokeWidth={1}
-                              />
-                              <text x={26} y={y + 3.5} textAnchor="end" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
-                                {tickVal}
-                              </text>
-                            </g>
-                          )
-                        })}
-                      {intradayBuckets.map((slot, idx) => {
-                        const slotW = 320 / intradayBuckets.length
-                        const barW = Math.max(8, Math.min(24, slotW - 6))
-                        const cx = 32 + slotW * (idx + 0.5)
-                        const labelStep = intradayBuckets.length > 8 ? Math.ceil(intradayBuckets.length / 6) : 1
-                        const showLabel = idx === 0 || idx === intradayBuckets.length - 1 || idx % labelStep === 0
-                        let cursorY = 96
-                        const parts: Array<{ key: string; val: number }> = [
-                          { key: 'filled', val: slot.filled },
-                          { key: 'deferred', val: slot.deferred },
-                          { key: 'blocked', val: slot.blocked },
-                          { key: 'skipped', val: slot.skipped },
-                        ]
-                        return (
-                          <g key={`${slot.label}-${idx}`}>
-                            {parts.map((part) => {
-                              if (part.val <= 0) return null
-                              const h = Math.max(2, (part.val / maxBucketTotal) * 80)
-                              cursorY -= h
-                              return (
-                                <rect
-                                  key={part.key}
-                                  x={cx - barW / 2}
-                                  y={cursorY}
-                                  width={barW}
-                                  height={h}
-                                  fill={GATE_BUCKET_COLOR[part.key]}
-                                  opacity={0.88}
-                                />
-                              )
-                            })}
-                            {showLabel && (
-                              <text x={cx} y={114} textAnchor="middle" className="fill-muted-foreground sv-num text-xs" fontSize={10}>
-                                {slot.label}
-                              </text>
-                            )}
-                          </g>
-                        )
-                      })}
-                    </svg>
-                  </div>
-                ) : (
-                  <p className="mt-1.5 text-xs text-muted-foreground">
-                    目前 API 回傳近 {view.days} 天彙總與原因排行（尚無分時桶明細）。
-                  </p>
-                )}
             </>
           ) : (
             <div className="mt-2 flex items-center gap-1.5 text-xs text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">

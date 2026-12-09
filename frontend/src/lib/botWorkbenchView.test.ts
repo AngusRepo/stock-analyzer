@@ -5,7 +5,6 @@ import {
   computeCapitalWaterline,
   computePositionPriceRuler,
   groupSplitOrderFills,
-  parseIntradayGateBuckets,
 } from './botWorkbenchView'
 
 test('computeCapitalWaterline splits position value, cash, and signed unsettled settlement cleanly', () => {
@@ -59,13 +58,13 @@ test('computePositionPriceRuler normalizes stop/entry/current/target without fab
   assert.equal(noBounds, null)
 })
 
-test('groupSplitOrderFills aggregates split partial fills into 1 collapsible row while keeping single fills untouched', () => {
+test('groupSplitOrderFills aggregates split partial fills with same date/symbol/side/reason without merging distinct exit reasons', () => {
   const orders = [
-    { id: 106, symbol: '2543', name: '皇昌', side: 'buy', shares: 2, price: 80.1, created_at: '2026-12-03 01:16:05' },
-    { id: 105, symbol: '2543', name: '皇昌', side: 'buy', shares: 44, price: 80.1, created_at: '2026-12-03 01:16:05' },
-    { id: 104, symbol: '2543', name: '皇昌', side: 'buy', shares: 2000, price: 80.2, created_at: '2026-12-03 01:16:02' },
-    { id: 103, symbol: '2603', name: '長榮', side: 'buy', shares: 1000, price: 215.0, created_at: '2026-12-02 01:20:00' },
-    { id: 102, symbol: '3017', name: '奇鋐', side: 'sell', shares: 500, price: 652.0, created_at: '2026-11-28 02:10:00' },
+    { id: 106, symbol: '2543', name: '皇昌', side: 'buy', shares: 2, price: 80.1, reason: 'OR15', created_at: '2026-12-03 01:16:05' },
+    { id: 105, symbol: '2543', name: '皇昌', side: 'buy', shares: 44, price: 80.1, reason: 'OR15', created_at: '2026-12-03 01:16:05' },
+    { id: 104, symbol: '2543', name: '皇昌', side: 'buy', shares: 2000, price: 80.2, reason: 'OR15', created_at: '2026-12-03 01:16:02' },
+    { id: 103, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 220.0, reason: 'tp1', created_at: '2026-12-02 01:20:00' },
+    { id: 102, symbol: '2603', name: '長榮', side: 'sell', shares: 500, price: 208.0, reason: 'stop_loss', created_at: '2026-12-02 04:10:00' },
   ]
 
   const grouped = groupSplitOrderFills(orders)
@@ -81,7 +80,7 @@ test('groupSplitOrderFills aggregates split partial fills into 1 collapsible row
   assert.equal(grouped[1].isGrouped, false)
   assert.equal(grouped[1].symbol, '2603')
   assert.equal(grouped[2].isGrouped, false)
-  assert.equal(grouped[2].symbol, '3017')
+  assert.equal(grouped[2].symbol, '2603')
 })
 
 test('buildRealizedPnlHistogram bins real closed sell trades and returns empty when none exist', () => {
@@ -103,17 +102,4 @@ test('buildRealizedPnlHistogram bins real closed sell trades and returns empty w
   assert.equal(hist.winRatePct, 60)
   assert.ok(Math.abs((hist.profitFactor ?? 0) - 16000 / 12000) < 1e-6)
   assert.deepEqual(hist.bins.map((b) => b.count), [1, 1, 0, 1, 1, 1])
-})
-
-test('parseIntradayGateBuckets gracefully returns empty array when Worker returns aggregates only', () => {
-  assert.deepEqual(parseIntradayGateBuckets({ total_events: 100, rows: [] }), [])
-  const parsed = parseIntradayGateBuckets({
-    intraday_buckets: [
-      { label: '09:15', filled: 1, deferred: 10, blocked: 2, skipped: 0 },
-      { label: '09:30', filled: 0, deferred: 8, blocked: 1, skipped: 1 },
-    ],
-  })
-  assert.equal(parsed.length, 2)
-  assert.equal(parsed[0].label, '09:15')
-  assert.equal(parsed[0].deferred, 10)
 })

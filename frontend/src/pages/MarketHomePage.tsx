@@ -1017,7 +1017,12 @@ function MarketOverviewBlock() {
   const missingTile = indicesFailed ? failedIndexTile : pendingIndexTile
   const txfDayClose = asNumber(indices?.txfDay?.current ?? indices?.txfDay?.close ?? indices?.txfDay?.value)
   const txfNightClose = asNumber(indices?.txfNight?.current ?? indices?.txfNight?.close ?? indices?.txfNight?.value)
-  const txfNightSpread = txfDayClose != null && txfNightClose != null ? txfNightClose - txfDayClose : null
+  const txfDayDate = isoDate(indices?.txfDay?.date)
+  const txfNightDate = isoDate(indices?.txfNight?.date)
+  const txfNightSpread =
+    txfDayClose != null && txfNightClose != null && (!txfDayDate || !txfNightDate || txfDayDate === txfNightDate)
+      ? txfNightClose - txfDayClose
+      : null
   const txfNightSpreadText = txfNightSpread != null ? `較日盤 ${formatSigned(txfNightSpread, 0)}` : null
   const indexTiles = useMemo(() => [
     indices?.twii ? toIndexTile(indices.twii, '加權指數', 'FinLab benchmark_return') : missingTile('加權指數', 'FinLab benchmark_return'),

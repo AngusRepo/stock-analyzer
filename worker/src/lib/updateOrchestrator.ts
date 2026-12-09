@@ -1564,7 +1564,8 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
   const identities = await loadActiveCoreStockIdentities(env)
   const valuationStatements: D1PreparedStatement[] = []
   const currentQuarter = quarterFromIsoDate(targetDate)
-  for (const chunk of activeIdentityChunks(identities)) {
+  // D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 targetDate binds = 92 <= 100.
+  for (const chunk of activeIdentityChunks(identities, 90)) {
     const symbols = chunk.map(([symbol]) => symbol)
     const marks = symbols.map(() => '?').join(',')
     const { results: valuations } = await marketDb

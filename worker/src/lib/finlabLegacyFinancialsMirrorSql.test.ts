@@ -9,6 +9,7 @@ import {
 } from './updateOrchestrator'
 
 interface SqliteD1Hooks {
+  onBind?: (sql: string, values: unknown[]) => void
   onQuery?: (sql: string, args: unknown[]) => void
 }
 
@@ -29,6 +30,7 @@ function sqliteD1(sql: DatabaseSync, hooks: SqliteD1Hooks = {}): D1Database {
         __sql: query,
         __args: () => args,
         bind(...values: unknown[]) {
+          hooks.onBind?.(query, values)
           args = values
           return stmt
         },
@@ -354,6 +356,62 @@ test('runFinLabFinancialsMirror still resolves cleanly when both canonical query
     assert.equal(res.financialRows, 0)
     assert.equal(res.valuationRows, 0)
     assert.equal(res.error, 'D1_ERROR: canonical_down')
+  } finally {
+    f.sql.close()
+  }
+})
+
+test('valuation mirror chunks >= 250 active identities so no statement exceeds D1 100 bound SQL variables', async () => {
+  const MAX_D1_BIND_VARS = 100
+  let maxBindObserved = 0
+  let valuationSelectCalls = 0
+  const f = fixture({
+    onBind(query, values) {
+      if (values.length > maxBindObserved) maxBindObserved = values.length
+      if (values.length > MAX_D1_BIND_VARS) {
+        throw new Error(`D1_ERROR: too many SQL variables (${values.length} > ${MAX_D1_BIND_VARS})`)
+      }
+      if (query.includes('FROM canonical_fundamental_features')) {
+        valuationSelectCalls += 1
+      }
+    },
+  })
+  try {
+    const target = '2026-12-04'
+    const totalStocks = 260
+    const insertFin = f.sql.prepare(
+      `INSERT INTO financials (stock_id, period, period_type, eps, pe, pb, dividend_yield) VALUES (?, '2026Q3', 'quarterly', 1.5, 10.0, 1.0, 2.0)`,
+    )
+    for (let i = 1; i <= totalStocks; i++) {
+      const symbol = String(2000 + i)
+      seedStock(f.sql, i, symbol, `Stock_${symbol}`)
+      insertFin.run(i)
+      seedCanonical(f.sql, {
+        stock_id: symbol,
+        period: target,
+        available_date: target,
+        as_of_date: target,
+        source: 'finlab.daily_valuation',
+        pe: Number((15 + (i % 20) * 0.5).toFixed(2)),
+        pb: Number((1.5 + (i % 10) * 0.1).toFixed(2)),
+        dividend_yield: 3.2,
+      })
+    }
+
+    const res = await syncLegacyFinancialsFromFinLabCanonical(f.env, target)
+    assert.deepEqual(res, { financialRows: 0, valuationRows: totalStocks })
+    assert.ok(maxBindObserved <= MAX_D1_BIND_VARS, `expected <= ${MAX_D1_BIND_VARS} bound variables, saw ${maxBindObserved}`)
+    assert.equal(maxBindObserved, 92)
+    assert.equal(valuationSelectCalls, Math.ceil(totalStocks / 90))
+
+    for (const checkId of [1, 91, totalStocks]) {
+      const row = plain(
+        f.sql.prepare(`SELECT pe, pb, dividend_yield FROM financials WHERE stock_id = ? AND period = '2026Q3'`).get(checkId),
+      ) as { pe: number; pb: number; dividend_yield: number }
+      assert.equal(row.pe, Number((15 + (checkId % 20) * 0.5).toFixed(2)))
+      assert.equal(row.pb, Number((1.5 + (checkId % 10) * 0.1).toFixed(2)))
+      assert.equal(row.dividend_yield, 3.2)
+    }
   } finally {
     f.sql.close()
   }

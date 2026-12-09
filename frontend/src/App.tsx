@@ -1,7 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react'
 import { Redirect, Route, Switch } from 'wouter'
 import ErrorBoundary from './components/ErrorBoundary'
-import { useAuth } from './_core/hooks/useAuth'
+import { AuthProvider, useAuth } from './_core/hooks/useAuth'
 import { isPrimaryAdminUser } from './lib/adminAccess'
 import {
   loadBotDashboard,
@@ -49,8 +49,9 @@ function AdminOnly({ children, label }: { children: ReactNode; label: string }) 
 export default function App() {
   return (
     <ErrorBoundary>
-      <Suspense fallback={<PageLoader label="Page" />}>
-        <Switch>
+      <AuthProvider>
+        <Suspense fallback={<PageLoader label="Page" />}>
+          <Switch>
         <Route path="/" component={MarketHomePage} />
         <Route path="/stock/:id" component={Dashboard} />
         <Route path="/unauthorized" component={Unauthorized} />
@@ -125,8 +126,9 @@ export default function App() {
         </Route>
 
           <Route component={NotFound} />
-        </Switch>
-      </Suspense>
+          </Switch>
+        </Suspense>
+      </AuthProvider>
     </ErrorBoundary>
   )
 }

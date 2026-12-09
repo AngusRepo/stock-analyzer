@@ -218,7 +218,7 @@ function PortfolioSummary() {
   const assetSub = [
     totalReturn == null ? (accountError && initialCash == null ? '帳戶讀取失敗' : '報酬率待評估') : null,
     `現金 $${fmt(Math.round(cash))}`,
-    netUnsettledSettlement !== 0 ? `含未交割 ${netUnsettledSettlement > 0 ? '+' : ''}$${fmt(Math.round(netUnsettledSettlement))}` : null,
+    netUnsettledSettlement !== 0 ? `含未交割 ${formatSignedTwd(Math.round(netUnsettledSettlement))}` : null,
   ].filter(Boolean).join(' · ')
   const metrics: { label: string; val: string; sub: string; cls: string }[] = [
     { label: '已實現', val: realizedUnavailable ? '—' : formatSignedTwd(Math.round(totalRealizedPnl)), sub: realizedUnavailable ? '讀取失敗' : `${sellOrderCount} 筆`, cls: realizedUnavailable ? 'text-muted-foreground' : pctClass(totalRealizedPnl) },
@@ -246,9 +246,9 @@ function PortfolioSummary() {
         </span>
       </Kpi>
       <Kpi label="近期報酬" sub="週 · 月 · 季">
-        <span className="flex gap-3 text-sm">
+        <span className="flex flex-wrap gap-x-2 gap-y-0.5 text-sm">
           {[retWeek, retMonth, retQuarter].map((v, i) => (
-            <span key={i} className={v != null ? pctClass(v) : 'text-muted-foreground'}>{v != null ? `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%` : '—'}</span>
+            <span key={i} className={`whitespace-nowrap ${v != null ? pctClass(v) : 'text-muted-foreground'}`}>{v != null ? `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%` : '—'}</span>
           ))}
         </span>
       </Kpi>

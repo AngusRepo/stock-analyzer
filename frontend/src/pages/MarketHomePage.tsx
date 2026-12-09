@@ -1,12 +1,11 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
-import { useIsFetching, useQuery } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
   BarChart3,
   CircleDollarSign,
   Gauge,
   Globe2,
-  Loader2,
   Newspaper,
   PieChart,
   ShieldAlert,
@@ -35,6 +34,7 @@ import {
 import { queryTtl, recommendationDailyKey } from '@/lib/queryPolicy'
 import { hedgeSentimentView } from '@/lib/hedgeSentimentView'
 import { listRefreshState } from '@/lib/listRefreshState'
+import { globalEventMetricText } from '@/lib/globalEventContextView'
 
 // 首屏只渲染前 12 張推薦卡（效能上限）；其餘接在後面、捲近時自動渲染。沒有展開按鈕，全部名單不收合。
 const HOME_INITIAL_RECOMMENDATION_LIMIT = 12
@@ -1044,8 +1044,8 @@ function GlobalEventContextCard({ risk }: { risk: any }) {
   const failed = placeholder != null || /fail|error/i.test(status)
   const statusLabel = typeof context.label === 'string' && context.label && !looksInternal(context.label) ? context.label : '全球事件脈絡'
   const statusText = isReady ? statusLabel : failed ? '讀取失敗' : '尚未匯入'
-  const qualityText = sourceQuality == null ? MISSING : `${Math.round(sourceQuality * 100)}%`
-  const confidenceText = entityConfidence == null ? MISSING : `${Math.round(entityConfidence * 100)}%`
+  const qualityText = globalEventMetricText(sourceQuality, isReady)
+  const confidenceText = globalEventMetricText(entityConfidence, isReady)
   const rawCode = [placeholder?.title, context.missingReason, status !== 'ok' ? status : null].filter(Boolean).join(' · ')
 
   return (
@@ -1375,60 +1375,6 @@ function CountStat({ label, value }: { label: string; value: ReactNode }) {
   )
 }
 
-function HomeBootOverlay() {
-  const [visible, setVisible] = useState(true)
-  const observedFetch = useRef(false)
-  const pendingQueries = useIsFetching({
-    predicate: (query) => {
-      const key = query.queryKey
-      return (
-        (key[0] === 'market' && key[2] === 'home')
-        || (key[0] === 'recommendations' && key[1] === 'daily')
-        || (key[0] === 'recommendations' && key[1] === 'factor-flow-map' && key[2] === 'groups')
-      )
-    },
-  })
-
-  useEffect(() => {
-    if (!visible) return
-    if (pendingQueries > 0) {
-      observedFetch.current = true
-      return
-    }
-    const timer = window.setTimeout(
-      () => setVisible(false),
-      observedFetch.current ? 320 : 700,
-    )
-    return () => window.clearTimeout(timer)
-  }, [pendingQueries, visible])
-
-  useEffect(() => {
-    const failSafe = window.setTimeout(() => setVisible(false), 12_000)
-    return () => window.clearTimeout(failSafe)
-  }, [])
-
-  if (!visible) return null
-  return (
-    <div
-      data-home-boot-overlay
-      className="fixed inset-0 z-[80] grid place-items-center bg-[#090b10]/95 backdrop-blur-md"
-      role="status"
-      aria-live="polite"
-      aria-label="正在載入首頁最新市場與選股資料"
-    >
-      <div className="relative grid place-items-center rounded-[28px] border border-cyan-300/15 bg-[#10151f]/90 px-10 py-9 shadow-[0_30px_100px_rgba(0,0,0,0.55)]">
-        <div className="absolute inset-3 rounded-[22px] border border-white/[0.045]" />
-        <div className="relative grid h-16 w-16 place-items-center rounded-full border border-cyan-300/20 bg-cyan-300/[0.055]">
-          <Loader2 className="h-8 w-8 animate-spin text-cyan-300" aria-hidden="true" />
-          <span className="absolute h-2 w-2 animate-pulse rounded-full bg-amber-300 shadow-[0_0_16px_rgba(252,211,77,0.75)]" />
-        </div>
-        <strong className="relative mt-5 text-sm font-semibold tracking-[0.08em] text-slate-100">同步最新市場資料</strong>
-        <span className="relative mt-2 text-xs text-muted-foreground">指數、風險、選股與產業資金軌跡</span>
-      </div>
-    </div>
-  )
-}
-
 // /api/recommendations/* needs a login (401 otherwise): signed-out visitors get one sign-in row, no requests.
 function HomeSignInRow({ onLogin }: { onLogin: () => void }) {
   return (
@@ -1458,7 +1404,6 @@ export default function MarketHomePage() {
 
   return (
     <AppShell>
-      <HomeBootOverlay />
       {/* No extra min-h-screen here: AppShell's main already fills the viewport, a second one only adds dead scroll. */}
       <div className="overflow-x-clip text-slate-100">
         <main className="w-full max-w-none space-y-4 px-4 py-4 md:px-8 2xl:px-10">

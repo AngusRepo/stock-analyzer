@@ -35,8 +35,12 @@ export function StockQuickDrawer({
   ChartComponent = DefaultCandlestickChart,
 }: StockQuickDrawerProps) {
   const symbol = context?.symbol ?? null
+  const isOpen = Boolean(context)
+  const drawerRef = useRef<HTMLElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   const { data: searchResult, isLoading, isError, refetch } = useQuery({
     queryKey: ['stock-search-exact', symbol],
     queryFn: () => stocksApi.search(symbol!, 10),
@@ -51,13 +55,31 @@ export function StockQuickDrawer({
   const resolvedName = context?.name || matchedStock?.name || ''
 
   useEffect(() => {
-    if (!context) return
+    if (!isOpen) return
     const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     closeBtnRef.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key === 'Escape') {
+        onCloseRef.current()
+        return
+      }
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusables = drawerRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        )
+        if (focusables.length === 0) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => {
@@ -65,7 +87,7 @@ export function StockQuickDrawer({
       document.body.style.overflow = prevOverflow
       prevActive?.focus?.()
     }
-  }, [context, onClose])
+  }, [isOpen])
 
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0
@@ -80,7 +102,7 @@ export function StockQuickDrawer({
         onClick={onClose}
         aria-hidden="true"
       />
-      <aside className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l border-border bg-card shadow-2xl">
+      <aside ref={drawerRef} className="relative z-10 flex h-full w-full max-w-2xl flex-col border-l border-border bg-card shadow-2xl">
         <header className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">

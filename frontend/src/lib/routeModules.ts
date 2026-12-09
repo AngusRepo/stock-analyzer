@@ -23,7 +23,7 @@ export const loadObservabilityPage = routeModules.observability
 export const loadTodoBoardPage = routeModules.todo
 
 function loaderForHref(href: string): (() => Promise<unknown>) | undefined {
-  if (href === '/' || href.startsWith('/stock/') || href.startsWith('/report/')) return routeModules.marketHome
+  if (href === '/') return routeModules.marketHome
   if (href === '/unauthorized') return routeModules.unauthorized
   if (href === '/bot') return routeModules.bot
   // /strategy-lab 已併入 /pipeline（轉址），預載同一個模組。

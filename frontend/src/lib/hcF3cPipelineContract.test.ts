@@ -27,10 +27,9 @@ test('HC-F3c: EvCalibrationDotPlot renders custom SVG 90% CI dot-line plot', () 
   assert.ok(evDotPlot.includes('coords.ciStartX != null && coords.ciEndX != null'), 'EvCalibrationDotPlot must draw 90% CI band when present and degrade gracefully when null')
 })
 
-test('HC-F3c: StrategyLab removes 6.5rem name truncation, mounts bubble scatter chart, and renders cumulative Alpha area+line SVG', () => {
+test('HC-F3c: StrategyLab removes 6.5rem name truncation and mounts bubble scatter chart without colliding with #490 StrategyTrendChart', () => {
   assert.ok(!strategyLab.includes('max-w-[6.5rem]'), 'StrategyTable must not truncate strategy names at 6.5rem')
   assert.ok(!strategyLab.includes('block truncate'), 'StrategyTable must not apply truncate to strategy names')
   assert.ok(strategyLab.includes('<StrategyBubbleChart items={bubbleItems} selectedKey={selectedStrategyKey} onSelect={pickStrategy} />'), 'StrategyLabBoard must wire StrategyBubbleChart bidirectionally')
   assert.ok(bubbleChart.includes('buildStrategyBubbleGeometry(') && bubbleChart.includes('var(--ok)') && bubbleChart.includes('var(--primary)'), 'StrategyBubbleChart must separate active (--ok) and candidate (--primary) bubbles')
-  assert.ok(strategyLab.includes('areaPath') && strategyLab.includes('fillOpacity={0.14}'), 'StrategyTrendChart should draw cumulative Alpha area + line SVG')
 })

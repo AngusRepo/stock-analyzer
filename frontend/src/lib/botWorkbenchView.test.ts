@@ -28,8 +28,14 @@ test('computeCapitalWaterline splits position value, cash, and signed unsettled 
     netUnsettledSettlement: -100_000,
     totalAssets: 800_000,
   })
+  assert.equal(payable.totalBasis, 800_000)
+  assert.equal(payable.segments[0].pct, 50)
+  assert.equal(payable.segments[1].label, '淨可用現金')
+  assert.equal(payable.segments[1].amount, 400_000)
+  assert.equal(payable.segments[1].pct, 50)
   assert.equal(payable.segments[2].label, '未交割待付')
   assert.equal(payable.segments[2].signedAmount, -100_000)
+  assert.equal(payable.segments[2].pct, 0)
 
   const empty = computeCapitalWaterline({
     positionValue: 0,

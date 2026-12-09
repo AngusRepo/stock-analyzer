@@ -12,7 +12,12 @@ export interface CapitalWaterlineView {
   segments: CapitalWaterlineSegment[]
 }
 
-/** 帳戶資金水位條：依持倉市值、可用現金與未交割在途計算比例；負值在途標示為待付。 */
+/**
+ * 帳戶資金水位條：依持倉市值、可用現金與未交割在途計算比例（以真實 NAV 為分母）。
+ * - 未交割為正（應收）：分母 = 持倉市值 + 可用現金 + 未交割應收。
+ * - 未交割為負（待付，已包含於帳戶現金並於 NAV 扣除）：現金改列「淨可用現金 = max(0, cash + unsettled)」，
+ *   分母 = 持倉市值 + 淨可用現金（等於真實 NAV，與組合風險「總曝險」口徑一致），待付款單獨標註扣抵（pct = 0，不重複加進分母）。
+ */
 export function computeCapitalWaterline(input: {
   positionValue: number
   cash: number
@@ -22,8 +27,10 @@ export function computeCapitalWaterline(input: {
   const positionAmt = Number.isFinite(input.positionValue) ? Math.max(0, input.positionValue) : 0
   const cashAmt = Number.isFinite(input.cash) ? Math.max(0, input.cash) : 0
   const unsettledSigned = Number.isFinite(input.netUnsettledSettlement) ? input.netUnsettledSettlement : 0
+  const isPayable = unsettledSigned < 0
   const unsettledAmt = Math.abs(unsettledSigned)
-  const totalBasis = positionAmt + cashAmt + unsettledAmt
+  const effectiveCash = isPayable ? Math.max(0, cashAmt + unsettledSigned) : cashAmt
+  const totalBasis = positionAmt + effectiveCash + (isPayable ? 0 : unsettledAmt)
 
   if (totalBasis <= 0 || input.totalAssets == null) {
     return { hasData: false, totalBasis: 0, segments: [] }
@@ -39,20 +46,20 @@ export function computeCapitalWaterline(input: {
     },
     {
       key: 'cash',
-      label: '可用現金',
-      amount: cashAmt,
-      signedAmount: cashAmt,
-      pct: (cashAmt / totalBasis) * 100,
+      label: isPayable ? '淨可用現金' : '可用現金',
+      amount: effectiveCash,
+      signedAmount: effectiveCash,
+      pct: (effectiveCash / totalBasis) * 100,
     },
   ]
 
   if (unsettledAmt > 0) {
     segments.push({
       key: 'unsettled',
-      label: unsettledSigned > 0 ? '未交割應收' : '未交割待付',
+      label: isPayable ? '未交割待付' : '未交割應收',
       amount: unsettledAmt,
       signedAmount: unsettledSigned,
-      pct: (unsettledAmt / totalBasis) * 100,
+      pct: isPayable ? 0 : (unsettledAmt / totalBasis) * 100,
     })
   }
 
@@ -296,7 +303,7 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
 
   const maxCount = Math.max(1, ...bins.map((b) => b.count))
   const winRatePct = totalClosed > 0 ? (winCount / totalClosed) * 100 : null
-  const profitFactor = grossLoss > 0 && grossProfit > 0 ? grossProfit / grossLoss : null
+  const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : null
 
   return {
     totalClosed,

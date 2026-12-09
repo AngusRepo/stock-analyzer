@@ -396,19 +396,20 @@ function onActivate(handler: () => void) {
 function WeeklyIcChart({ values }: { values: Array<number | null> }) {
   const width = 350
   const height = 90
-  const slot = (width - 16) / values.length
+  const plotRight = width - 44
+  const slot = (plotRight - 8) / values.length
   const max = Math.max(HEAT_FULL_SCALE, ...values.map((v) => Math.abs(v ?? 0)))
   return (
     <svg viewBox={`0 0 ${width} ${height}`} width="100%" height={height} role="img" aria-label="週 IC 長條，近 12 週，舊到新" style={{ display: 'block', marginTop: 4 }}>
-      <line x1="0" x2={width} y1={height / 2} y2={height / 2} stroke="#5b6272" />
+      <line x1="0" x2={plotRight} y1={height / 2} y2={height / 2} stroke="#5b6272" />
       {values.map((value, index) => {
         const x = 8 + index * slot
         if (value == null) return <rect key={index} x={x} y={height / 2 - 1} width={slot - 3} height="2" fill="#2c303c" />
         const barHeight = Math.abs(value) / max * (height / 2 - 6)
         return <rect key={index} x={x} y={value >= 0 ? height / 2 - barHeight : height / 2} width={slot - 3} height={barHeight} fill={value >= 0 ? 'var(--ok)' : 'var(--fail)'} />
       })}
-      <text x={width - 2} y="10" fontSize="12" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
-      <text x={width - 2} y={height - 2} fontSize="12" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
+      <text x={width - 2} y="12" fontSize="11" fill="#8992a3" textAnchor="end">+{max.toFixed(2)}</text>
+      <text x={width - 2} y={height - 3} fontSize="11" fill="#8992a3" textAnchor="end">−{max.toFixed(2)}</text>
     </svg>
   )
 }
@@ -454,7 +455,7 @@ function ModelDetail({ record, healthBlockers, overlays, evidencePending }: {
         <div className={`v ${record.ic4w == null ? '' : record.ic4w < 0 ? 'warn' : 'ok'}`}><div className="k">4 週均</div><div className="n">{signed(record.ic4w)}</div></div>
         <div className={`v ${record.negWeeks == null ? '' : record.negWeeks >= NEGATIVE_WEEKS_ALERT ? 'warn' : 'ok'}`}><div className="k">連續負週</div><div className="n">{record.negWeeks ?? '—'}</div></div>
         <div className={`v ${record.liveIc == null ? '' : record.liveIc < 0 ? 'warn' : 'ok'}`}><div className="k">Live IC</div><div className="n">{signed(record.liveIc)}</div></div>
-        <div className="v"><div className="k">最近 IC 樣本</div><div className="n">{record.samples == null ? '—' : record.samples.toLocaleString()}</div></div>
+        <div className="v"><div className="k">IC 樣本</div><div className="n">{record.samples == null ? '—' : record.samples.toLocaleString()}</div></div>
       </div>
 
       <div className="vgroup">三個版本的 OOS IC（單模 OOF；與組合驗證窗口不同，不能直接比）</div>

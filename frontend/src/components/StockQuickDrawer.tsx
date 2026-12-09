@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, type ComponentType } from 'react'
+import { lazy, Suspense, useEffect, useRef, type ComponentType } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
 import { stocksApi } from '@/lib/api'
@@ -35,28 +35,46 @@ export function StockQuickDrawer({
   ChartComponent = DefaultCandlestickChart,
 }: StockQuickDrawerProps) {
   const symbol = context?.symbol ?? null
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null)
+  const bodyRef = useRef<HTMLDivElement | null>(null)
   const { data: searchResult, isLoading, isError, refetch } = useQuery({
-    queryKey: ['stock-search', symbol],
-    queryFn: () => stocksApi.search(symbol!, 1),
+    queryKey: ['stock-search-exact', symbol],
+    queryFn: () => stocksApi.search(symbol!, 10),
     enabled: Boolean(symbol) && enabled,
     staleTime: 60_000,
   })
-  const stockId = searchResult?.[0]?.id ?? null
-  const resolvedName = context?.name || searchResult?.[0]?.name || ''
+  const normalizedSymbol = symbol?.trim().toUpperCase() ?? null
+  const matchedStock = Array.isArray(searchResult)
+    ? searchResult.find((row: any) => String(row?.symbol ?? '').trim().toUpperCase() === normalizedSymbol) ?? null
+    : null
+  const stockId = matchedStock?.id ?? null
+  const resolvedName = context?.name || matchedStock?.name || ''
 
   useEffect(() => {
     if (!context) return
+    const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    closeBtnRef.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      document.body.style.overflow = prevOverflow
+      prevActive?.focus?.()
+    }
   }, [context, onClose])
+
+  useEffect(() => {
+    if (bodyRef.current) bodyRef.current.scrollTop = 0
+  }, [symbol])
 
   if (!context) return null
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={`${context.symbol} 個股快覽抽屜`}>
+    <div className="fixed inset-0 z-[60] flex justify-end" role="dialog" aria-modal="true" aria-label={`${context.symbol} 個股快覽抽屜`}>
       <div
         className="fixed inset-0 bg-black/60 backdrop-blur-[1px]"
         onClick={onClose}
@@ -80,6 +98,7 @@ export function StockQuickDrawer({
             )}
           </div>
           <button
+            ref={closeBtnRef}
             type="button"
             onClick={onClose}
             aria-label="關閉快覽抽屜"
@@ -89,7 +108,7 @@ export function StockQuickDrawer({
           </button>
         </header>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-4 text-sm">
+        <div ref={bodyRef} className="flex-1 space-y-3 overflow-y-auto p-4 text-sm">
           {context.metrics && context.metrics.length > 0 && (
             <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {context.metrics.map((m) => (
@@ -114,7 +133,7 @@ export function StockQuickDrawer({
               <DataState kind="error" title="找不到該標的 K 線資料" onRetry={() => { void refetch() }} minHeight={260} />
             ) : stockId != null ? (
               <Suspense fallback={<DataState kind="loading" title="K 線圖表載入中" minHeight={260} />}>
-                <ChartComponent stockId={stockId} />
+                <ChartComponent key={stockId} stockId={stockId} />
               </Suspense>
             ) : (
               <DataState kind="empty" title="查無對應股票代號" minHeight={200} />

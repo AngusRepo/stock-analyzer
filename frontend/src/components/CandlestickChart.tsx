@@ -16,6 +16,7 @@ import {
 } from 'lightweight-charts'
 import { stocksApi } from '@/lib/api'
 import { Skeleton } from '@/components/ui/skeleton'
+import { DataState } from '@/components/ui/data-state'
 import { Button } from '@/components/ui/button'
 import { TW_COLORS } from '@/lib/colorTokens'
 import { formatNumber, formatPrice } from '@/lib/format'
@@ -70,7 +71,7 @@ export default function CandlestickChart({ stockId }: { stockId: number }) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
 
-  const { data: prices = [], isLoading } = useQuery({
+  const { data: prices = [], isLoading, isError, refetch } = useQuery({
     queryKey: ['stocks', stockId, 'prices', days],
     queryFn: () => stocksApi.prices(stockId, days + 240), // +240 for MA240 計算
     enabled: !!stockId,
@@ -181,6 +182,8 @@ export default function CandlestickChart({ stockId }: { stockId: number }) {
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'volume',
+      priceLineVisible: false,
+      lastValueVisible: false,
     })
     chart.priceScale('volume').applyOptions({
       scaleMargins: { top: 0.8, bottom: 0 },
@@ -218,6 +221,7 @@ export default function CandlestickChart({ stockId }: { stockId: number }) {
   }, [prepared])
 
   if (isLoading) return <Skeleton className="h-72 w-full" />
+  if (isError) return <DataState kind="error" title="K 線資料讀取失敗" onRetry={() => { void refetch() }} minHeight={260} />
   if (!prepared.displayBars.length) return <p className="text-muted-foreground text-sm p-4">暫無資料</p>
 
   const activeBar = hoveredBar ?? prepared.displayBars[prepared.displayBars.length - 1]

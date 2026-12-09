@@ -80,9 +80,9 @@
 .mpool .prog i { display: block; width: 9px; height: 9px; border-radius: 2px; background: var(--na); }
 .mpool .prog i.ok { background: var(--ok); }
 .mpool .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 3px; font-size: 0.8125rem; background: var(--mp-muted); color: var(--mp-sub); }
-.mpool .chip.ok { background: rgba(91, 155, 255, .16); color: #a9c8ff; }
-.mpool .chip.warn { background: rgba(245, 165, 36, .16); color: var(--warn); }
-.mpool .chip.fail { background: rgba(240, 91, 176, .16); color: #f7a6d3; }
+.mpool .chip.ok { background: var(--ok-soft, rgba(45, 212, 191, .16)); color: var(--ok); }
+.mpool .chip.warn { background: var(--warn-soft, rgba(245, 165, 36, .16)); color: var(--warn); }
+.mpool .chip.fail { background: var(--fail-soft, rgba(244, 63, 94, .16)); color: var(--fail); }
 .mpool .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 0.75rem; color: var(--mp-sub); padding: 6px 10px; border-top: 1px solid var(--mp-border); }
 .mpool .legend span { display: inline-flex; align-items: center; gap: 4px; }
 
@@ -106,7 +106,7 @@
 
 /* 窄螢幕：每個模型一張卡，欄位照樣直接顯示（不橫捲、不收合） */
 .mpool .mp-cards { display: none; }
-@media (max-width: 1023px) {
+@media (max-width: 1120px) {
   .mpool table.mp-rows { display: none; }
   .mpool .mp-cards { display: block; }
   .mpool .mp-card { padding: 8px 10px; border-top: 1px solid var(--mp-border); cursor: pointer; }

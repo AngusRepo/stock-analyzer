@@ -50,11 +50,17 @@ export default function App() {
           <Switch>
         <Route path="/" component={MarketHomePage} />
         {/* 2026-12-06 Wei 精簡 #7（HC-F3d）：下線 /stock/:id 與 /report/:symbol，改以跨頁 StockQuickDrawer 取代，舊連結導回首頁避免 404。 */}
+        <Route path="/stock">
+          <Redirect to="/" replace />
+        </Route>
         <Route path="/stock/:id">
           <Redirect to="/" replace />
         </Route>
         <Route path="/unauthorized" component={Unauthorized} />
 
+        <Route path="/report">
+          <Redirect to="/" replace />
+        </Route>
         <Route path="/report/:symbol">
           <Redirect to="/" replace />
         </Route>

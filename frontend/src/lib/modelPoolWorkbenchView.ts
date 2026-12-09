@@ -63,7 +63,7 @@ export interface CpcvCompareGeometry {
   series: CpcvCompareSeries[]
 }
 
-const CPCV_SERIES_COLORS = ['#38bdf8', '#a78bfa', '#f59e0b', '#60a5fa', '#c084fc', '#94a3b8']
+const CPCV_SERIES_COLORS = ['#38bdf8', '#a78bfa', '#f59e0b', '#ec4899', '#2dd4bf', '#94a3b8']
 
 /** 4 模型 × N 折 CPCV 穩定度並排對比折線圖幾何計算（純函式，動態配合實際折數）。 */
 export function buildCpcvComparisonGeometry(

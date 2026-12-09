@@ -16,14 +16,15 @@ function stable(value:any):string {
   if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+stable(value[k])).join(',')+'}'
   return JSON.stringify(value)
 }
-/** 5xx, timeout or a lost connection is an unavailable controller: a bounded wait until the
- * publication deadline. 4xx and malformed or mismatching responses stay hard errors. */
+/** 5xx, 408/429, timeout or a lost connection is an unavailable controller: a bounded wait until the
+ * publication deadline. 408/429 are capacity answers (Cloud Run with no available instance).
+ * Other 4xx and malformed or mismatching responses stay hard errors. */
 export function controllerUnavailable(error:unknown):boolean {
  const name=(error as {name?:unknown}|null)?.name,message=String(error instanceof Error?error.message:error)
  if(name==='TimeoutError'||name==='AbortError')return true
  // An HTTP answer is classified by its status alone, never by words in its body.
  const http=/^Controller \S+ HTTP (\d{3})\b/.exec(message)
- if(http)return http[1].startsWith('5')
+ if(http)return http[1].startsWith('5') || http[1] === '408' || http[1] === '429'
  // workerd reports a dropped connection as a plain Error, not only TypeError.
  return /network connection lost|fetch failed|connection (?:reset|refused|closed|lost)|socket hang up|ECONNRESET/i.test(message)
 }

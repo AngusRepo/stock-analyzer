@@ -55,22 +55,90 @@ def make_board_item(
     }
 
 
-def test_extract_board_refs_matches_supported_patterns_and_ignores_plain_pr_refs():
+def test_extract_board_refs_accepts_opening_headers_and_closing_refs_only():
     ml = load_mark_live()
     body = """
-    Board: AngusRepo/stockvision-board#559
-    Fixes `AngusRepo/stockvision-board#549`
-    Resolves [AngusRepo/stockvision-board#20](https://github.com/AngusRepo/stockvision-board/issues/20)
-    Child: https://github.com/AngusRepo/stockvision-board/issues/512
-    Short: stockvision-board#556 and board#563 and Board#42
-    Train PR refs that MUST NOT match: #484 #485 #502
+    Board: AngusRepo/stockvision-board#556, stockvision-board#527
+    Board issue: board#563
+    https://github.com/AngusRepo/stockvision-board/issues/512
+
+    ## Summary
+    Resolves Follow-up 1 & 2 (parent AngusRepo/stockvision-board#244).
+    Follow-up (`#23-#29` prod mismatch): AngusRepo/stockvision-board#555
+    Umbrella: https://github.com/AngusRepo/stockvision-board/issues/548
+    Citing Wei decision in board#416 and stockvision-board#423.
+    Train PR refs: #484 #485 #502
     """
     closing_refs = [
         {"number": 500, "repository": {"nameWithOwner": "AngusRepo/stockvision-board"}},
         {"number": 999, "repository": {"nameWithOwner": "AngusRepo/stock-analyzer"}},
     ]
-    assert ml.extract_board_refs(body, closing_refs) == {20, 42, 500, 512, 549, 556, 559, 563}
+    assert ml.extract_board_refs(body, closing_refs) == {500, 512, 527, 556, 563}
+    # Standalone header line without `Board:` prefix also works at the top of the body.
+    assert ml.extract_board_refs("`AngusRepo/stockvision-board#559`\n\nRelated: board#244") == {559}
+    # Prose / heading first means zero regex matches (only closingIssuesReferences would apply).
+    assert ml.extract_board_refs(
+        "## Summary\nRefs: AngusRepo/stockvision-board#235\nFollow-up: AngusRepo/stockvision-board#555"
+    ) == set()
     assert ml.extract_board_refs("## PRs\n#484 #485 #487 #500") == set()
+
+
+def test_sweep_does_not_move_card_mentioned_only_in_pr_body_prose(monkeypatch):
+    ml = load_mark_live()
+    sha_live = "a" * 40
+    sha_merge = "b" * 40
+    items = [
+        make_board_item(244, status="Ready", pr_text=""),
+        make_board_item(548, status="Review", pr_text=""),
+        make_board_item(555, status="Ready", pr_text=""),
+        make_board_item(416, status="Ready", pr_text=""),
+    ]
+    monkeypatch.setattr(ml, "board_items", lambda: ("PROJ_1", {"id": "FLD_1", "options": {"Live": "OPT_LIVE"}}, items))
+    monkeypatch.setattr(
+        ml,
+        "graphql",
+        lambda q, v: {
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [
+                        {
+                            "number": 515,
+                            "body": "Board: AngusRepo/stockvision-board#556\n\n## Summary\nParent AngusRepo/stockvision-board#244",
+                            "mergedAt": "2026-12-09T10:00:00Z",
+                            "mergeCommit": {"oid": sha_merge},
+                            "closingIssuesReferences": {"nodes": []},
+                        },
+                        {
+                            "number": 489,
+                            "body": "## Summary\n- **Boards**: 子卡 https://github.com/AngusRepo/stockvision-board/issues/512｜主卡 https://github.com/AngusRepo/stockvision-board/issues/548",
+                            "mergedAt": "2026-12-09T10:00:00Z",
+                            "mergeCommit": {"oid": sha_merge},
+                            "closingIssuesReferences": {"nodes": []},
+                        },
+                        {
+                            "number": 485,
+                            "body": "## Summary\nFollow-up: AngusRepo/stockvision-board#555",
+                            "mergedAt": "2026-12-09T10:00:00Z",
+                            "mergeCommit": {"oid": sha_merge},
+                            "closingIssuesReferences": {"nodes": []},
+                        },
+                        {
+                            "number": 511,
+                            "body": "Board: AngusRepo/stockvision-board#534\n\n## Rationale\nCites board#416 and stockvision-board#423",
+                            "mergedAt": "2026-12-09T10:00:00Z",
+                            "mergeCommit": {"oid": sha_merge},
+                            "closingIssuesReferences": {"nodes": []},
+                        },
+                    ],
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(ml, "gh_json", lambda *a, **kw: pytest.fail("gh_json must not run for body-only mentions"))
+    monkeypatch.setattr(ml, "set_live", lambda *a, **kw: pytest.fail("set_live must not run for body-only mentions"))
+
+    assert ml.sweep({"worker": sha_live, "pages": sha_live}, dry_run=False) == 0
 
 
 def test_sweep_moves_card_with_empty_pr_field_via_pr_body_and_closing_refs(monkeypatch):
@@ -109,7 +177,7 @@ def test_sweep_moves_card_with_empty_pr_field_via_pr_body_and_closing_refs(monke
                         },
                         {
                             "number": 512,
-                            "body": "Fixes board#563",
+                            "body": "board#563\n\n## Summary\nMentions board#999 in prose",
                             "mergedAt": "2026-12-09T10:06:00Z",
                             "mergeCommit": {"oid": sha_merge},
                             "closingIssuesReferences": {"nodes": []},
@@ -225,6 +293,41 @@ def test_sweep_skips_cards_with_hold_labels_and_keeps_existing_pr_field_fallback
     assert "board#559: skipped (hold label: hold-live)" in out
 
 
+def test_sweep_falls_back_to_pr_field_with_warning_when_reverse_index_fails(monkeypatch, capsys):
+    ml = load_mark_live()
+    sha_live = "a" * 40
+    sha_merge = "b" * 40
+    items = [
+        make_board_item(420, status="Ready", pr_text="#300"),
+        make_board_item(563, status="Ready", pr_text=""),
+    ]
+    monkeypatch.setattr(ml, "board_items", lambda: ("PROJ_1", {"id": "FLD_1", "options": {"Live": "OPT_LIVE"}}, items))
+
+    def fail_index():
+        raise RuntimeError("graphql: rate limit exceeded")
+
+    monkeypatch.setattr(ml, "pr_index_from_repo", fail_index)
+
+    def fake_gh_json(args, payload=None):
+        if args == ["api", "repos/AngusRepo/stock-analyzer/pulls/300"]:
+            return {"merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha_merge}
+        if args == ["api", "--paginate", "repos/AngusRepo/stock-analyzer/pulls/300/files"]:
+            return [{"filename": "worker/src/index.ts"}]
+        return {}
+
+    live_calls: list[str] = []
+    monkeypatch.setattr(ml, "gh_json", fake_gh_json)
+    monkeypatch.setattr(ml, "units_touched", lambda files: {"worker"})
+    monkeypatch.setattr(ml, "is_ancestor", lambda old, new: old == sha_merge and new == sha_live)
+    monkeypatch.setattr(ml, "set_live", lambda proj, status, item_id, wait: live_calls.append(item_id))
+
+    moved = ml.sweep({"worker": sha_live}, dry_run=False)
+    out = capsys.readouterr().out
+    assert moved == 1
+    assert live_calls == ["ITEM_420"]
+    assert "::warning::reverse PR index failed: graphql: rate limit exceeded; falling back to PR field only" in out
+
+
 def test_main_records_pages_unit_in_deploy_state(monkeypatch):
     ml = load_mark_live()
     old_sha = "1" * 40
@@ -246,8 +349,8 @@ def _write_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def test_workflow_verify_steps_export_live_sha_and_cache_bust():
-    _, _, steps = load_cloudflare_steps()
+def test_workflow_verify_steps_export_live_sha_cache_bust_and_curl_max_time():
+    _, cf_steps, steps = load_cloudflare_steps()
     vw = steps["Verify Worker"]
     vp = steps["Verify Pages"]
     mv = steps["Move board cards to Live"]
@@ -257,8 +360,21 @@ def test_workflow_verify_steps_export_live_sha_and_cache_bust():
     assert vp["id"] == "verify-pages"
     assert 'production-provenance.json?t=${GITHUB_RUN_ID}-' in vp["run"]
     assert 'live_sha=$live' in vp["run"]
+    assert 'skipped=main_moved' in vp["run"]
     assert mv["env"]["VERIFIED_WORKER_SHA"] == "${{ steps.verify-worker.outputs.live_sha }}"
     assert mv["env"]["VERIFIED_PAGES_SHA"] == "${{ steps.verify-pages.outputs.live_sha }}"
+    assert mv["env"]["PAGES_SKIPPED"] == "${{ steps.verify-pages.outputs.skipped }}"
+
+    # Every curl command in deploy-cloudflare.yml must bound its execution time with --max-time 20.
+    curl_lines = [
+        (step.get("name"), line.strip())
+        for step in cf_steps
+        for line in (step.get("run") or "").splitlines()
+        if "curl " in line
+    ]
+    assert len(curl_lines) == 5
+    for step_name, line in curl_lines:
+        assert "--max-time 20" in line, f"{step_name} curl missing --max-time 20: {line}"
 
 
 def test_move_step_uses_verified_pages_step_output_without_re_curling(tmp_path):
@@ -358,6 +474,7 @@ fi
     urls = curl_log.read_text(encoding="utf-8").splitlines()
     assert len(urls) == 3
     for i, line in enumerate(urls, 1):
+        assert "--max-time 20" in line
         assert "Cache-Control: no-cache" in line
         assert f"production-provenance.json?t=48252871101-{i}" in line
 
@@ -412,3 +529,43 @@ def test_move_step_logs_warning_and_omits_pages_when_all_retries_stale(tmp_path)
     assert f"::warning::pages: not confirmed live at {new_sha} after 2 attempts (last read: {old_sha})" in res.stdout
     assert f"no unit confirmed live at {new_sha}" in res.stdout
     assert not args_file.exists()
+
+
+def test_move_step_skips_pages_without_retry_or_warning_when_main_moved(tmp_path):
+    _, _, steps = load_cloudflare_steps()
+    sha = "899e4b5e" + "3" * 32
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    args_file = tmp_path / "mark_live_args.txt"
+
+    _write_executable(bin_dir / "curl", "#!/usr/bin/env bash\necho 'curl should not be called' >&2\nexit 99\n")
+    _write_executable(
+        bin_dir / "python3",
+        f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {json.dumps(str(args_file))}\n",
+    )
+
+    script = tmp_path / "move.sh"
+    script.write_text(steps["Move board cards to Live"]["run"], encoding="utf-8")
+    env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "GITHUB_SHA": sha,
+        "GITHUB_RUN_ID": "48252871101",
+        "WORKER": "true",
+        "PAGES": "true",
+        "MONITORING": "false",
+        "VERIFIED_WORKER_SHA": sha,
+        "VERIFIED_PAGES_SHA": "",
+        "PAGES_SKIPPED": "main_moved",
+        "PROVENANCE_RETRY_SLEEP": "0",
+    }
+    res = subprocess.run(["bash", "-eo", "pipefail", str(script)], capture_output=True, text=True, cwd=tmp_path, env=env)
+    assert res.returncode == 0, res.stderr
+    assert "pages: skipped (main moved before Pages deploy/verify)" in res.stdout
+    assert "::warning::" not in res.stdout
+    assert args_file.read_text(encoding="utf-8").splitlines() == [
+        "ci/board/mark_live.py",
+        "--unit",
+        "worker",
+        "--sha",
+        sha,
+    ]

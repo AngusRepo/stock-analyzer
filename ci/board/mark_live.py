@@ -9,12 +9,13 @@ Run at the end of a deploy job, after that job verified its unit live:
    (one JSON block, one key per unit: worker, pages, monitoring, controller). A unit's commit only
    moves forward: a commit that does not contain the recorded one is ignored.
 2. Every card in Review or Ready whose PRs are resolved from either the board item's PR text field
-   or recent stock-analyzer PRs referencing `stockvision-board#N` / `board#N` (including GitHub
-   `closingIssuesReferences`) is checked, unless the issue carries a hold label (e.g. `post-deploy`,
-   `hold-live`, `no-auto-live`). Each PR must be merged, and for every unit its changed files touch
-   (the same rules the deploy plans use), the recorded live commit of that unit must contain the
-   PR's merge commit. A PR touching no deployable unit is live once merged. When all PRs pass, the
-   card moves to Live and its issue is closed.
+   or recent stock-analyzer PRs with explicit ownership (`closingIssuesReferences` or an opening
+   `Board:` / standalone `stockvision-board#N` header line at the start of the PR body; casual body
+   mentions of parent/follow-up/related cards are ignored) is checked, unless the issue carries a
+   hold label (e.g. `post-deploy`, `hold-live`, `no-auto-live`). Each PR must be merged, and for
+   every unit its changed files touch (the same rules the deploy plans use), the recorded live
+   commit of that unit must contain the PR's merge commit. A PR touching no deployable unit is live
+   once merged. When all PRs pass, the card moves to Live and its issue is closed.
 
 Needs GH_TOKEN with `project` + `repo` scope (the repo GITHUB_TOKEN cannot reach Projects) and a full
 git history (actions/checkout with fetch-depth: 0).
@@ -47,6 +48,12 @@ CLOSE_SETTLE = 8  # seconds for the "Item closed" project workflow to run
 PR_REF = re.compile(r"#(\d+)")
 BOARD_REF = re.compile(
     r"(?:(?:https?://github\.com/)?(?:AngusRepo/)?stockvision-board(?:#|/issues/)|\bboard#)(\d+)\b",
+    re.IGNORECASE,
+)
+BOARD_HEADER_LINE = re.compile(r"^(?:board(?:\s+issue)?)\s*[:：]\s*(.+)$", re.IGNORECASE)
+STANDALONE_BOARD_REF_LINE = re.compile(
+    r"^[`\s]*(?:\[)?(?:(?:https?://github\.com/)?(?:AngusRepo/)?stockvision-board(?:#|/issues/)|\bboard#)(\d+)"
+    r"(?:\]\(https?://github\.com/AngusRepo/stockvision-board/issues/\d+\))?[`\s]*$",
     re.IGNORECASE,
 )
 STATE_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
@@ -136,8 +143,37 @@ def board_items() -> tuple[str, dict, list[dict]]:
     return proj["id"], status, items
 
 
+def _header_board_refs(body: str | None) -> set[int]:
+    """Extract board issue numbers only from explicit ownership header lines at the top of a PR body.
+
+    Stops at the first blank line after header lines begin or the first non-header line (such as
+    `## Summary` or prose), so casual mentions of parent/follow-up/related cards in body text are
+    never treated as owned by the PR.
+    """
+    refs: set[int] = set()
+    started = False
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if started:
+                break
+            continue
+        started = True
+        header_match = BOARD_HEADER_LINE.match(line)
+        if header_match:
+            for match in BOARD_REF.findall(header_match.group(1)):
+                refs.add(int(match))
+            continue
+        standalone_match = STANDALONE_BOARD_REF_LINE.match(line)
+        if standalone_match:
+            refs.add(int(standalone_match.group(1)))
+            continue
+        break
+    return refs
+
+
 def extract_board_refs(body: str | None, closing_refs: list[dict] | None = None) -> set[int]:
-    """Board issue numbers referenced by a PR via closingIssuesReferences or PR body patterns."""
+    """Board issue numbers owned by a PR via closingIssuesReferences or opening PR header lines."""
     refs: set[int] = set()
     target_repo = f"{BOARD_OWNER}/{BOARD_REPO}".lower()
     for node in closing_refs or ():
@@ -147,8 +183,7 @@ def extract_board_refs(body: str | None, closing_refs: list[dict] | None = None)
         num = node.get("number")
         if repo_name == target_repo and isinstance(num, int):
             refs.add(num)
-    for match in BOARD_REF.findall(body or ""):
-        refs.add(int(match))
+    refs.update(_header_board_refs(body))
     return refs
 
 
@@ -250,7 +285,13 @@ def sweep(state: dict, dry_run: bool, exclude_labels: set[str] | frozenset[str] 
         if (item.get("status") or {}).get("name") in SWEEP_STATUSES
         and (item.get("content") or {}).get("repository", {}).get("name") == BOARD_REPO
     ]
-    by_issue, pr_meta = pr_index_from_repo() if candidates else ({}, {})
+    by_issue: dict[int, set[int]] = {}
+    pr_meta: dict[int, dict] = {}
+    if candidates:
+        try:
+            by_issue, pr_meta = pr_index_from_repo()
+        except RuntimeError as exc:
+            print(f"::warning::reverse PR index failed: {exc}; falling back to PR field only")
     exclude = set(exclude_labels)
     cache: dict = {}
     moved = 0

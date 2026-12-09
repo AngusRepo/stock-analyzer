@@ -3768,12 +3768,11 @@ export async function fetchWave2Data(
   const officialFallbackAllowed = supplementalMode !== 'disabled'
   const useFinLabMirror = options.finLabMirror !== false
   const {
-    fetchTwseValuation,
     fetchTwseMonthlyRevenue,
     fetchTpexMonthlyRevenue,
     fetchMarketBreadth,
-    fetchTwseFinancials,
   } = await import('./twseApi')
+  const { fetchTwseValuation, fetchTwseFinancials } = await import('./twseValuationApi')
   const {
     fetchTpexValuation,
     fetchTpexFinancials,

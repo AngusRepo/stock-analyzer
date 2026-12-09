@@ -753,6 +753,12 @@ def normalize_wide_index(df: pd.DataFrame) -> pd.DataFrame:
 
 
 PIT_DEADLINE_NAMESPACES = ("fundamental_features:", "financial_statement:")
+# FinLab ratio/growth fields carry +/-inf when the vendor divides by zero. Treat those
+# cells as missing (no value, so no publication date is needed), but a field where more
+# than this share of valued cells is non-finite is a broken vendor field and still fails.
+# The share is checked for the whole field and for every quarter row (at least one cell
+# per row is tolerated), so a broken latest quarter is not diluted by 50 quarters of history.
+FINANCIAL_NONFINITE_MASK_MAX_SHARE = 0.01
 
 
 TRAINING_AUX_FIELDS = {
@@ -817,8 +823,37 @@ def normalize_finlab_wide_field(df: pd.DataFrame, *, api_key_name: str, date_own
         if date_owners is None and not callable(deadline):
             raise ValueError(f"finlab_deadline_alignment_unavailable:{api_key_name}")
         from services.financial_availability import align_financial_availability
-        return align_financial_availability(df, date_owners, sessions)
+        df, masked = mask_nonfinite_financial_cells(df, api_key_name=api_key_name)
+        aligned = align_financial_availability(df, date_owners, sessions)
+        aligned.attrs["financial_availability_proof"].update(masked)
+        return aligned
     return normalize_wide_index(df)
+
+
+def mask_nonfinite_financial_cells(df: pd.DataFrame, *, api_key_name: str):
+    """Turn vendor +/-inf cells into missing values, bounded by a per-field share."""
+
+    values = pd.DataFrame(df).to_numpy(dtype=float)
+    nonfinite = np.isinf(values)
+    count = int(nonfinite.sum())
+    valued = int((~np.isnan(values)).sum())
+    proof = {"nonfinite_masked_cells": count, "nonfinite_valued_cells": valued,
+             "nonfinite_mask_max_share": FINANCIAL_NONFINITE_MASK_MAX_SHARE}
+    if not count:
+        return df, proof
+    if count > valued * FINANCIAL_NONFINITE_MASK_MAX_SHARE:
+        raise ValueError("financial_publication_nonfinite_excess:%s:%d/%d" % (api_key_name, count, valued))
+    row_count = nonfinite.sum(axis=1)
+    row_valued = (~np.isnan(values)).sum(axis=1)
+    row_allowed = np.maximum(1, np.floor(row_valued * FINANCIAL_NONFINITE_MASK_MAX_SHARE))
+    broken = np.nonzero(row_count > row_allowed)[0]
+    if broken.size:
+        r = broken[0]
+        raise ValueError("financial_publication_nonfinite_excess:%s:%s:%d/%d" % (
+            api_key_name, df.index[r], int(row_count[r]), int(row_valued[r])))
+    rows, cols = np.nonzero(nonfinite)
+    proof["nonfinite_masked_sample"] = [[str(df.index[r]), str(df.columns[c])] for r, c in zip(rows[:5], cols[:5])]
+    return df.mask(nonfinite), proof
 
 
 def normalize_context_frame(df: pd.DataFrame) -> pd.DataFrame:

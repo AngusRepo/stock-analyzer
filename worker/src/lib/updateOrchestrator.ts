@@ -4849,9 +4849,9 @@ export async function processUpdateBatch(
       finalizeStrategyLearningEvidenceV5,
       listStrategySpecsForLearning,
       materializeStrategyDecisionLogChunk,
-      assertCanonicalStrategyDecisionGridParity,
       repairHistoricalStrategyDecisionGrid,
       seedDefaultStrategySpecRegistry,
+      verifyOrRepairCanonicalStrategyDecisionGrid,
     } = await import('./strategyLearning')
     if (!requestedCursor) {
       await seedDefaultStrategySpecRegistry(learningDb)
@@ -4997,11 +4997,7 @@ export async function processUpdateBatch(
       return
       }
 
-      await repairHistoricalStrategyDecisionGrid(learningDb, {
-        date: triggerTime,
-        canonicalProducerRunId: state.producer_run_id,
-      })
-      await assertCanonicalStrategyDecisionGridParity(learningDb, {
+      await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
         date: triggerTime,
         canonicalProducerRunId: state.producer_run_id,
       })

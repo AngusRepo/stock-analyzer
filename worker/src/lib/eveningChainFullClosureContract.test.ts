@@ -73,9 +73,18 @@ assert.match(strategyQueue, /resolveExpectedMatureSignalDate/)
 assert.match(strategyQueue, /historicalPriorityDate/)
 assert.match(strategyQueue, /drainMatureSelectionEvidence/)
 assert.match(strategyQueue, /repairHistoricalStrategyDecisionGrid/)
-assert.match(strategyQueue, /assertCanonicalStrategyDecisionGridParity/)
-assert(strategyQueue.indexOf('await assertCanonicalStrategyDecisionGridParity(learningDb')
-  < strategyQueue.indexOf('const coverage = await completeStrategyLearningRun'),
+assert.match(strategyQueue, /verifyOrRepairCanonicalStrategyDecisionGrid/)
+assert(strategyQueue.indexOf('await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb') >= 0
+  && strategyQueue.indexOf('await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb')
+    < strategyQueue.indexOf('const coverage = await completeStrategyLearningRun'),
+  'canonical matrix/log parity must be verified before completing materialization')
+const verifyOrRepairBody = finalizer.slice(
+  finalizer.indexOf('export async function verifyOrRepairCanonicalStrategyDecisionGrid'),
+  finalizer.indexOf('export async function assertCanonicalStrategyDecisionGridParity'),
+)
+assert(verifyOrRepairBody.indexOf('assertCanonicalStrategyDecisionGridParity(') >= 0
+  && verifyOrRepairBody.indexOf('assertCanonicalStrategyDecisionGridParity(')
+    < verifyOrRepairBody.indexOf('repairHistoricalStrategyDecisionGrid('),
   'canonical matrix/log parity must be verified before completing materialization')
 assert.match(domainTasks, /evening_chain_evidence_closure_callback_missing/)
 assert.match(domainTasks, /failStrategyLearningRun/)

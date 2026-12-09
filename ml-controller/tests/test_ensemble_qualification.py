@@ -61,6 +61,11 @@ def test_zero_signal_ranking_pass_cannot_publish_without_nav_authority(monkeypat
     before = ensemble["payload_json"]
     db = AtomicD1(rows, ensemble)
     monkeypatch.setattr(registry, "d1_client", db)
+    # The hand fake cannot answer the single-snapshot source read added by 3721f6c3; the real
+    # reader is covered on SQLite in test_active8_bundle_cohort_history. No committed bundle exists.
+    from services import active8_bundle_transaction
+    monkeypatch.setattr(active8_bundle_transaction, "prepare_bundle_transaction",
+                        lambda **kw: {"recovered_existing_commit": False})
     result = registry.run_active8_ensemble_bundle_promotion_controller(
         training_run_id="run-new", registry_rows=rows, d1_pointers=pointers, ensemble_rows=[ensemble], confirm=True)
     assert result["can_promote"] is False

@@ -29,6 +29,25 @@ p9_script = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 p9_modules = set(re.findall(r'tests\\(test_\w+)\.py', p9_script.read_text(encoding='utf-8'))) \
     if p9_script and p9_script.exists() else set()
 main_dir, main_label = (Path(sys.argv[3]), sys.argv[4]) if len(sys.argv) > 4 else (None, '')
+known_path = Path(os.environ['CI_KNOWN_FAILURES']) if os.environ.get('CI_KNOWN_FAILURES') else (Path(__file__).resolve().parent / 'known_failures.txt')
+KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+\S.*$')
+
+
+def read_known_failures(path):
+    """Parse ci/known_failures.txt; every non-blank, non-comment line must carry `# board#<n> <reason>`."""
+    if not path.is_file():
+        return set(), [f'file not found: `{path}`']
+    ids, errors = set(), []
+    for lineno, raw in enumerate(path.read_text(encoding='utf-8').splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        match = KNOWN_LINE_RE.match(stripped)
+        if not match:
+            errors.append(f'line {lineno}: `{stripped}`')
+            continue
+        ids.add(match.group(1).strip())
+    return ids, errors
 
 
 def in_p9_scope(suite, failure):
@@ -68,28 +87,40 @@ def item(n):
     return f'- `{n}`' + (' (re-pin needed: see the native-identity check)' if n in REPIN else '')
 
 
-lines = ['| suite | head failures | pre-existing | **new** | **P9 scope** | flaky | fixed |', '|---|---|---|---|---|---|---|']
-blocked, details = not p9_modules, []
+known_failures, known_errors = read_known_failures(known_path)
+
+lines = ['| suite | head failures | pre-existing | **new** | **P9 scope** | **unlisted** | flaky | fixed |',
+         '|---|---|---|---|---|---|---|---|']
+blocked, details = (not p9_modules) or bool(known_errors), []
 if not p9_modules:
     details.append(f'### P9 scope: no controller test files read from `{p9_script}`')
+if known_errors:
+    details.append(f'### allowlist: invalid format in `{known_path}` (blocking)\n'
+                   + '\n'.join(f'- {err}' for err in known_errors))
 for suite in SUITES:
     head, base = read(suite, 'head'), read(suite, 'base')
     if head is None:
         blocked = True
-        lines.append(f'| {suite} | did not run | - | **blocked** | - | - | - |')
+        lines.append(f'| {suite} | did not run | - | **blocked** | - | - | - | - |')
         continue
     base = base or set()
     flaky = (head - base) & read_flaky(suite)
     stale = (head - base - flaky) & read_rerun(suite, 'stale')
     new, fixed = sorted(head - base - flaky - stale), sorted(base - head)
+    preexisting = (head & base) | stale
     # Pre-existing failures (stale ones included) inside the P9 scope; new ones are already counted above.
-    p9 = sorted(f for f in (head & base) | stale if in_p9_scope(suite, f))
-    blocked |= bool(new) or bool(p9)
-    lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(p9)}** | {len(flaky)} | {len(fixed)} |')
+    p9 = sorted(f for f in preexisting if in_p9_scope(suite, f))
+    unlisted = sorted(preexisting - known_failures)
+    now_passing = sorted(k for k in known_failures if k.startswith(f'{suite}: ') and k not in head)
+    blocked |= bool(new) or bool(p9) or bool(unlisted)
+    lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(p9)}** | **{len(unlisted)}** | {len(flaky)} | {len(fixed)} |')
     if new:
         details.append(f'### {suite}: new failures\n' + '\n'.join(item(n) for n in new))
     if p9:
         details.append(f'### {suite}: failures in the P9 scope (also on base; blocking)\n' + '\n'.join(item(n) for n in p9))
+    if unlisted:
+        details.append(f'### {suite}: pre-existing failures not in ci/known_failures.txt (blocking)\n'
+                       + '\n'.join(item(u) for u in unlisted))
     if stale:
         details.append(f'### {suite}: pre-existing, missing from the cached base list (also fail on the base now; not blocking)\n'
                        + '\n'.join(f'- `{s}`' for s in sorted(stale)))
@@ -98,6 +129,9 @@ for suite in SUITES:
                        + '\n'.join(f'- `{f}`' for f in sorted(flaky)))
     if fixed:
         details.append(f'### {suite}: fixed\n' + '\n'.join(f'- `{f}`' for f in fixed))
+    if now_passing:
+        details.append(f'### {suite}: known failures now passing (remove from ci/known_failures.txt)\n'
+                       + '\n'.join(f'- `{k}`' for k in now_passing))
 
 def read_main(suite):
     """main's cached list for a suite; controller is the union of its shard lists."""

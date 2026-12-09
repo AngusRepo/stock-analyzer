@@ -115,7 +115,7 @@ def test_without_r33_the_context_is_built_per_stock_as_before(monkeypatch):
 
 
 def test_feature_model_scores_the_prep_row_and_a_missing_symbol_is_its_own_error(monkeypatch):
-    from test_l3_serving_robustness import _Model, _requests, _setup
+    from tests.test_l3_serving_robustness import _Model, _requests, _setup
     from app.prediction_runtime import _BATCH_FEATURE_RANK_SCORES_KEY
     model = _Model([0.7])
     _setup(monkeypatch, model, {"feature_names": [], "feature_medians": {}})

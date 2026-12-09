@@ -51,7 +51,10 @@ def test_actual_daily_materializer_seals_pe_pb_and_broker_without_expanding_fetc
     root=tmp_path/'daily/raw'
     m=json.loads((root/'training_auxiliary_full_vintage/manifest.json').read_bytes())
     assert set(m['fields'])=={'pe','pb'}
-    assert all(x['rows']==1 for x in m['fields'].values())
+    # 3ac0e3ad: daily refresh keeps the full vendor window (training_capture_start_date or --years)
+    # in the auxiliary vintage; only the canonical daily tail is clipped to the source window.
+    assert all(x['rows']==2 and x['requested_start_date']==tool.start_date_for_years(3) for x in m['fields'].values())
+    assert all(len(pd.read_parquet(root/'fundamental_factor_diversity'/(k+'.parquet')))==1 for k in ('pe','pb'))
     b=json.loads((root/'training_long_full_vintage/broker.json').read_bytes())
     assert b['start']==b['end']=='2026-10-12' and b['rows']==1
     values=pl.read_parquet(root/'training_long_full_vintage/broker.parquet')

@@ -57,6 +57,11 @@ def test_refresh_seals_replayable_dataset_before_candidate_identity_and_retries_
     monkeypatch.setattr(walk_forward_retrain, '_get_bucket', lambda: bucket)
     monkeypatch.setattr(materializer, 'load_verified_oof_manifest',
         lambda *args, **kwargs: ({'manifest_checksum': 'a' * 64}, None))
+    from services import training_source_preflight
+    admitted = []
+    # Source admission (b0fed84d) has its own tests; here it only has to run before training.
+    monkeypatch.setattr(training_source_preflight, 'require_oof_training_sources',
+        lambda bucket_, manifest: admitted.append(manifest['manifest_checksum']))
     inputs = source_rows()
     monkeypatch.setattr(materializer, 'load_oof_prediction_rows', lambda *args, **kwargs: inputs)
     rows = [{'date': '2026-08-01', 'features': {'test': 1}}]
@@ -81,6 +86,7 @@ def test_refresh_seals_replayable_dataset_before_candidate_identity_and_retries_
     assert candidate['candidate_id'] == 'l4_distribution:' + digest({
         key: value for key, value in candidate.items() if key != 'candidate_id'})
     assert job.execute(**args) == result and len(calls) == 1
+    assert admitted == ['a' * 64] * 2
     # Another scheduled refresh cannot train from an old sequence artifact.
     inputs[0]['raw_score_semantic_version'] = None
     with pytest.raises(ValueError, match='score_semantic_unverified'):

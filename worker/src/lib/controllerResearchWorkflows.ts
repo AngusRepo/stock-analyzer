@@ -1198,12 +1198,12 @@ function csvItems(value: string | undefined): string[] {
     .filter(Boolean)
 }
 
-function dailyKeyScopeJsonForLanes(lanes: string | undefined): string | undefined {
+export function dailyKeyScopeJsonForLanes(lanes: string | undefined): string | undefined {
   const items = csvItems(lanes)
   if (!items.includes('fundamental_factor_diversity')) return undefined
   return JSON.stringify(items.map((lane) => ({
     lane,
-    fields: lane === 'fundamental_factor_diversity' ? ['pe', 'pb'] : [],
+    fields: lane === 'fundamental_factor_diversity' ? ['pe', 'pb', 'dividend_yield'] : [],
   })))
 }
 

@@ -445,9 +445,9 @@ function SegmentScale({ value, bands, min = 0 }: { value: number | null; bands: 
           <span key={band.label} style={{ width: `${width}%` }} className={isActive ? toneBar(band.tone) : 'bg-white/[0.1]'} />
         ))}
       </div>
-      <div className="mt-1.5 flex gap-0.5 text-xs leading-4">
-        {cells.map(({ band, width, isActive }) => (
-          <span key={band.label} style={{ width: `${width}%` }} className={cx('truncate text-center', isActive ? cx('font-semibold', toneText(band.tone)) : 'text-muted-foreground')}>
+      <div className="mt-1.5 flex items-start justify-between gap-1 text-[11px] leading-4">
+        {cells.map(({ band, isActive }) => (
+          <span key={band.label} className={cx('whitespace-nowrap text-center', isActive ? cx('font-semibold', toneText(band.tone)) : 'text-muted-foreground')}>
             {band.label}
             {band.range && <span className="block tabular-nums">{band.range}</span>}
           </span>
@@ -1118,7 +1118,7 @@ function MarketOverviewBlock() {
             </div>
           </>
         )}
-        <div className="flex min-w-0 flex-col self-stretch lg:col-span-2 xl:col-span-1">
+        <div className="min-w-0 lg:col-span-2 xl:col-span-1">
           <NewsBlock embedded />
         </div>
       </div>
@@ -1166,10 +1166,10 @@ function NewsBlock({ embedded = false }: { embedded?: boolean }) {
   const newsItems = asArray<any>(data)
   const rows = embedded ? pickBalancedNews(newsItems, EMBEDDED_NEWS_LIMIT) : newsItems.slice(0, 12)
   const sectionClass = embedded
-    ? 'sv-home-glass-panel flex h-full min-h-0 flex-col overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'
+    ? 'sv-home-glass-panel flex min-h-0 flex-col overflow-hidden rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'
     : panelClass('overflow-hidden')
   const gridClass = embedded
-    ? 'grid min-h-0 flex-1 auto-rows-fr border-t border-[var(--border-subtle)] bg-[var(--bg-1)]'
+    ? 'flex flex-col border-t border-[var(--border-subtle)] bg-[var(--bg-1)]'
     : 'grid gap-px bg-white/[0.06] md:grid-cols-2 xl:grid-cols-3'
 
   return (

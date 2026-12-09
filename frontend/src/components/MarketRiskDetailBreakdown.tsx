@@ -208,7 +208,7 @@ function FuturesMetricCell({
   return (
     <div className="min-w-0">
       <div className="text-xs font-semibold text-muted-foreground sm:hidden">{label}</div>
-      <div className={`mt-1 whitespace-nowrap text-sm font-bold leading-tight tabular-nums sm:mt-0 ${TONE_TEXT[tone]}`}>{value}</div>
+      <div className={`mt-1 whitespace-nowrap text-xs font-bold leading-tight tabular-nums sm:mt-0 ${TONE_TEXT[tone]}`}>{value}</div>
       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.07]">
         <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${clamp(intensity, 6)}%` }} />
       </div>
@@ -225,10 +225,10 @@ function FuturesInstitutionRow({ row }: { row: FuturesInstitutionalRow }) {
   const netAmountK = asNumber(row.netOiAmountK)
   const dominant = netOi ?? netTrade ?? netAmountK
   return (
-    <div className="grid min-w-0 gap-2 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] sm:items-center" data-net-direction={participantTone(dominant)}>
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="grid min-w-0 gap-1.5 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(66px,0.72fr)_repeat(4,minmax(0,1fr))] sm:items-center" data-net-direction={participantTone(dominant)}>
+      <div className="flex min-w-0 items-center gap-1.5">
         <span className={`h-2 w-2 shrink-0 rounded-full ${TONE_BAR[identityTone]}`} />
-        <div className="truncate text-sm font-bold text-slate-100">{label}</div>
+        <div className="whitespace-nowrap text-xs font-bold text-slate-100">{label}</div>
       </div>
       <FuturesMetricCell
         label="未平倉"
@@ -327,7 +327,7 @@ export function MarketRiskDetailBreakdown({ risk, isLoading = false }: { risk: a
           <FuturesOpenInterestBar rows={view.rows} />
         </div>
 
-        <div className="mt-3 hidden grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] gap-2 px-1 text-xs font-semibold text-muted-foreground sm:grid">
+        <div className="mt-3 hidden grid-cols-[minmax(66px,0.72fr)_repeat(4,minmax(0,1fr))] gap-1.5 px-1 text-xs font-semibold text-muted-foreground sm:grid">
           <span>法人</span>
           <span>未平倉</span>
           <span>未平倉差</span>

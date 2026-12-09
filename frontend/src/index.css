@@ -109,25 +109,32 @@
   --sidebar-border: #262b38;
   --sidebar-ring: #3b82f6;
 
-  /* ── Price vs status tokens（2026-12-06 Wei 定案色票）──
+  /* ── Price vs status tokens（2026-12-06 定案；2026-12-09 Wei AQ 重選狀態色 B）──
      --up/--down：只給價格、報酬、買賣超，固定搭配 ▲▼。
-     --ok/--warn/--fail：只給檢查結果與系統狀態（--ok 青色對齊 Grafana，不與台股綠跌混淆），固定搭配圖示；--na＝尚未檢查。 */
+     --ok/--warn/--fail：只給檢查結果與系統狀態（--ok 青色對齊 Grafana，--fail 洋紅，不與台股漲跌混淆），固定搭配圖示；--na＝尚未檢查。 */
   --up: #ff5a5f;
   --up-soft: rgba(255, 90, 95, 0.14);
   --up-border: rgba(255, 90, 95, 0.36);
   --down: #22c55e;
   --down-soft: rgba(34, 197, 94, 0.13);
   --down-border: rgba(34, 197, 94, 0.34);
-  --ok: #2dd4bf;
-  --ok-soft: rgba(45, 212, 191, 0.14);
-  --ok-border: rgba(45, 212, 191, 0.38);
-  --warn: #f59e0b;
-  --warn-soft: rgba(245, 158, 11, 0.14);
-  --warn-border: rgba(245, 158, 11, 0.42);
-  --fail: #fb7185;
-  --fail-soft: rgba(251, 113, 133, 0.14);
-  --fail-border: rgba(251, 113, 133, 0.42);
+  --ok: #14e0c0;
+  --ok-soft: rgba(20, 224, 192, 0.20);
+  --ok-border: rgba(20, 224, 192, 0.50);
+  --warn: #ffa51f;
+  --warn-soft: rgba(255, 165, 31, 0.20);
+  --warn-border: rgba(255, 165, 31, 0.50);
+  --fail: #f0509a;
+  --fail-soft: rgba(240, 80, 154, 0.20);
+  --fail-border: rgba(240, 80, 154, 0.50);
   --na: #2c303c;
+
+  /* ── NDC business-cycle lights（國發會景氣對策信號官方燈號色，不是漲跌色；Wei 12/09 AQ）── */
+  --cycle-blue: #2563eb;
+  --cycle-yellow-blue: #7dd3fc;
+  --cycle-green: #22c55e;
+  --cycle-yellow-red: #eab308;
+  --cycle-red: #ef4444;
 }
 
 /* .dark-unused removed — single dark theme only */

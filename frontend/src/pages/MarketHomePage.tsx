@@ -78,7 +78,7 @@ type RiskFactor = {
   detail?: string
 }
 
-type ScaleBand = { to: number; label: string; tone: Tone; range?: string }
+type ScaleBand = { to: number; label: string; tone: Tone; range?: string; color?: string }
 
 const HOME_RECOMMENDATION_LIMIT = 80
 const POTENTIAL_BUY_MIN_EXPECTED_RETURN = 0.005
@@ -166,8 +166,6 @@ function riskTone(score: number | null): Tone {
   return 'ok'
 }
 
-// Fear/greed is a gauge, not a price move: neutral colour, the band label carries the meaning.
-// (batch3 color rule: up/down only for prices and returns; threshold checks use status colours.)
 function sentimentTone(score: number | null): Tone {
   return score == null ? 'slate' : 'info'
 }
@@ -427,7 +425,13 @@ function SplitBar({ values, colors, title }: { values: number[]; colors: string[
   )
 }
 
-// Limited-step scale: neutral segments, the active one filled and its label highlighted.
+function activeScaleBand(value: number | null, bands: ScaleBand[]): ScaleBand | null {
+  if (value == null || bands.length === 0) return null
+  return bands.find((band) => value <= band.to) ?? bands[bands.length - 1]
+}
+
+// Limited-step scale: bands with `color` paint all steps (inactive at 0.35 opacity, active at 1.0);
+// bands without `color` keep neutral inactive steps and highlight only the active tone (e.g. HEDGE_BANDS).
 function SegmentScale({ value, bands, min = 0 }: { value: number | null; bands: ScaleBand[]; min?: number }) {
   const max = bands[bands.length - 1]?.to ?? 100
   const activeIndex = value == null ? -1 : bands.findIndex((band) => value <= band.to)
@@ -442,12 +446,27 @@ function SegmentScale({ value, bands, min = 0 }: { value: number | null; bands: 
     <div>
       <div className="flex h-1.5 gap-0.5 overflow-hidden rounded-full">
         {cells.map(({ band, width, isActive }) => (
-          <span key={band.label} style={{ width: `${width}%` }} className={isActive ? toneBar(band.tone) : 'bg-white/[0.1]'} />
+          <span
+            key={band.label}
+            style={
+              band.color
+                ? { width: `${width}%`, backgroundColor: band.color, opacity: isActive ? 1 : 0.35 }
+                : { width: `${width}%` }
+            }
+            className={band.color ? undefined : (isActive ? toneBar(band.tone) : 'bg-white/[0.1]')}
+          />
         ))}
       </div>
       <div className="mt-1.5 flex items-start justify-between gap-1 text-xs leading-4">
         {cells.map(({ band, isActive }) => (
-          <span key={band.label} className={cx('whitespace-nowrap text-center', isActive ? cx('font-semibold', toneText(band.tone)) : 'text-muted-foreground')}>
+          <span
+            key={band.label}
+            style={isActive && band.color ? { color: band.color } : undefined}
+            className={cx(
+              'whitespace-nowrap text-center',
+              isActive ? cx('font-semibold', !band.color && toneText(band.tone)) : 'text-muted-foreground',
+            )}
+          >
             {band.label}
             {band.range && <span className="block tabular-nums">{band.range}</span>}
           </span>
@@ -725,11 +744,11 @@ function InstitutionFlowStatTrack({ risk, panelDate }: { risk: any; panelDate: s
 }
 
 const FEAR_GREED_BANDS: ScaleBand[] = [
-  { to: 25, label: '極度恐懼', tone: 'info' },
-  { to: 45, label: '恐懼', tone: 'info' },
-  { to: 55, label: '中性', tone: 'info' },
-  { to: 75, label: '貪婪', tone: 'info' },
-  { to: 100, label: '極度貪婪', tone: 'info' },
+  { to: 25, label: '極度恐懼', tone: 'info', color: 'var(--fail)' },
+  { to: 45, label: '恐懼', tone: 'info', color: 'color-mix(in srgb, var(--fail) 60%, transparent)' },
+  { to: 55, label: '中性', tone: 'info', color: 'var(--primary)' },
+  { to: 75, label: '貪婪', tone: 'info', color: 'color-mix(in srgb, var(--warn) 70%, transparent)' },
+  { to: 100, label: '極度貪婪', tone: 'info', color: 'var(--warn)' },
 ]
 
 const HEDGE_BANDS: ScaleBand[] = [
@@ -738,13 +757,12 @@ const HEDGE_BANDS: ScaleBand[] = [
   { to: 100, label: '高', tone: 'fail' },
 ]
 
-// NDC business-cycle lights: the light name is the meaning, so the scale is labelled rather than painted.
 const BUSINESS_SIGNAL_BANDS: ScaleBand[] = [
-  { to: 16, label: '藍燈', range: '9–16', tone: 'info' },
-  { to: 22, label: '黃藍燈', range: '17–22', tone: 'info' },
-  { to: 31, label: '綠燈', range: '23–31', tone: 'info' },
-  { to: 37, label: '黃紅燈', range: '32–37', tone: 'info' },
-  { to: 45, label: '紅燈', range: '38–45', tone: 'info' },
+  { to: 16, label: '藍燈', range: '9–16', tone: 'info', color: 'var(--cycle-blue)' },
+  { to: 22, label: '黃藍燈', range: '17–22', tone: 'info', color: 'var(--cycle-yellow-blue)' },
+  { to: 31, label: '綠燈', range: '23–31', tone: 'info', color: 'var(--cycle-green)' },
+  { to: 37, label: '黃紅燈', range: '32–37', tone: 'info', color: 'var(--cycle-yellow-red)' },
+  { to: 45, label: '紅燈', range: '38–45', tone: 'info', color: 'var(--cycle-red)' },
 ]
 
 function businessSignalLabel(score: number | null) {
@@ -809,6 +827,7 @@ function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; pane
   const score = asNumber(index.score)
   const label = String(index.label ?? (score == null ? '待接資料' : score < 45 ? '恐懼' : score > 55 ? '貪婪' : '中性'))
   const tone = sentimentTone(score)
+  const activeBand = activeScaleBand(score, FEAR_GREED_BANDS)
   const factors = asArray<RiskFactor>(index.factors)
   const historyPoints = asArray<any>(index.history)
     .map((point) => asNumber(typeof point === 'number' ? point : point?.score ?? point?.value))
@@ -834,7 +853,12 @@ function FearGreedCard({ risk, panelDate, isLoading = false }: { risk: any; pane
               {score == null ? MISSING : score}
               <span className="ml-1 text-xs font-medium text-muted-foreground">/100</span>
             </p>
-            <p className={cx('text-sm font-bold', toneText(tone))}>{label}</p>
+            <p
+              className={cx('text-sm font-bold', !activeBand?.color && toneText(tone))}
+              style={activeBand?.color ? { color: activeBand.color } : undefined}
+            >
+              {label}
+            </p>
           </div>
           {historyPoints.length >= 2 && (
             <div className="flex items-center justify-between gap-2">
@@ -976,6 +1000,7 @@ function BusinessSignalCard({ risk, isLoading = false }: { risk: any; isLoading?
   const score = asNumber(latestRow?.score ?? latestRow?.value)
   const month = String(latestRow?.month ?? latestRow?.sourceDate ?? '').slice(0, 7).replace(/\//g, '-')
   const lightLabel = (typeof latestRow?.label === 'string' && latestRow.label) || businessSignalLabel(score)
+  const activeBand = activeScaleBand(score, BUSINESS_SIGNAL_BANDS)
 
   return (
     <section className={panelClass('min-w-0 p-4')} title="資料來源：國發會景氣對策信號（FinLab）">
@@ -985,7 +1010,12 @@ function BusinessSignalCard({ risk, isLoading = false }: { risk: any; isLoading?
 
       <div className="mt-3 flex items-end justify-between gap-4">
         <p className="text-2xl font-bold tabular-nums text-slate-100">{score == null ? MISSING : score}</p>
-        <p className="text-sm font-bold text-foreground">{score == null ? '尚未匯入' : lightLabel}</p>
+        <p
+          className={cx('text-sm font-bold', !activeBand?.color && 'text-foreground')}
+          style={activeBand?.color ? { color: activeBand.color } : undefined}
+        >
+          {score == null ? '尚未匯入' : lightLabel}
+        </p>
       </div>
 
       <div className="mt-3">

@@ -64,7 +64,10 @@ test('HC-F3a upgrades homepage SVG visuals, removes hardcoded /25 denominators, 
   )
   assert.ok(home.includes("listState === 'loading'\n                ? '名單載入中…'"), 'RecommendationPanel must not flash 共 0 檔 while loading')
 
-  assert.ok(futures.includes('aria-label="三大法人期貨雙向未平倉圖條"'), 'FuturesOpenInterestBar must render bidirectional SVG open-interest chart')
+  // Wei 12/09 AQ (A): remove redundant bidirectional futures OI bar; direction legend moved to header.
+  assert.ok(!futures.includes('aria-label="三大法人期貨雙向未平倉圖條"'), 'FuturesOpenInterestBar must stay removed per Wei 12/09 AQ decision (A)')
+  assert.ok(!futures.includes('function FuturesOpenInterestBar('), 'FuturesOpenInterestBar definition must stay removed per Wei 12/09 AQ decision (A)')
+  assert.ok(futures.includes('← 偏空') && futures.includes('偏多 →'), 'Futures table header must preserve direction legend (← 偏空 | 偏多 →)')
   assert.ok(futures.includes('if (isLoading && !risk)'), 'MarketRiskDetailBreakdown must show skeleton instead of 資料不全 while loading')
 
   assert.ok(!recCard.includes('/25`'), 'RecommendationCardClean must not hardcode /25 denominators')
@@ -72,4 +75,41 @@ test('HC-F3a upgrades homepage SVG visuals, removes hardcoded /25 denominators, 
   assert.ok(recCard.includes('SCORE_V2_WEIGHTS.chipFlow'))
   assert.ok(recCard.includes('SCORE_V2_WEIGHTS.technicalStructure'))
   assert.ok(recCard.includes('formatAlphaDetailItem(item)'))
+})
+
+test('homepage-color-refresh: BUSINESS_SIGNAL_BANDS & FEAR_GREED_BANDS carry explicit colors while HEDGE_BANDS remains uncolored (Wei 12/09 AQ)', () => {
+  const home = read('src', 'pages', 'MarketHomePage.tsx')
+  const extractBlock = (name: string) => {
+    const marker = `const ${name}: ScaleBand[] = [`
+    const start = home.indexOf(marker)
+    assert.ok(start >= 0, `missing ${name}`)
+    const end = home.indexOf('\n]', start + marker.length)
+    assert.ok(end > start, `unterminated ${name}`)
+    return home.slice(start, end + 2)
+  }
+
+  const fgBlock = extractBlock('FEAR_GREED_BANDS')
+  const fgColors = [...fgBlock.matchAll(/color:\s*'([^']+)'/g)].map((m) => m[1])
+  assert.equal(fgColors.length, 5, 'FEAR_GREED_BANDS must define color on all 5 segments')
+  assert.equal(fgColors[0], 'var(--fail)')
+  assert.ok(fgColors[1].includes('var(--fail)') && fgColors[1].includes('60%'))
+  assert.equal(fgColors[2], 'var(--primary)')
+  assert.ok(fgColors[3].includes('var(--warn)') && fgColors[3].includes('70%'))
+  assert.equal(fgColors[4], 'var(--warn)')
+
+  const bizBlock = extractBlock('BUSINESS_SIGNAL_BANDS')
+  const bizColors = [...bizBlock.matchAll(/color:\s*'([^']+)'/g)].map((m) => m[1])
+  assert.deepEqual(bizColors, [
+    'var(--cycle-blue)',
+    'var(--cycle-yellow-blue)',
+    'var(--cycle-green)',
+    'var(--cycle-yellow-red)',
+    'var(--cycle-red)',
+  ])
+
+  const hedgeBlock = extractBlock('HEDGE_BANDS')
+  assert.ok(!hedgeBlock.includes('color:'), 'HEDGE_BANDS must not define color so MarketHedgeSentiment stays unchanged')
+
+  assert.ok(!home.includes('neutral colour, the band label carries the meaning'), 'old neutral-gauge comment must be removed')
+  assert.ok(!home.includes('the scale is labelled rather than painted'), 'old neutral-cycle comment must be removed')
 })

@@ -30,7 +30,8 @@ export function computeCapitalWaterline(input: {
   const isPayable = unsettledSigned < 0
   const unsettledAmt = Math.abs(unsettledSigned)
   const effectiveCash = isPayable ? Math.max(0, cashAmt + unsettledSigned) : cashAmt
-  const totalBasis = positionAmt + effectiveCash + (isPayable ? 0 : unsettledAmt)
+  const navBasis = input.totalAssets != null && Number.isFinite(input.totalAssets) && input.totalAssets > 0 ? input.totalAssets : 0
+  const totalBasis = isPayable && navBasis > 0 ? navBasis : positionAmt + effectiveCash + (isPayable ? 0 : unsettledAmt)
 
   if (totalBasis <= 0 || input.totalAssets == null) {
     return { hasData: false, totalBasis: 0, segments: [] }
@@ -151,8 +152,8 @@ function parseNoteObject(note: unknown): Record<string, any> {
 
 /**
  * 成交明細拆單聚合（Wei 定案 #3）：
- * 同一筆委託（同 parent/pending_buy_id，或同台灣交易日＋同標的＋同買賣方向）拆成多筆部分成交時，
- * 預設聚合為 1 列（顯示總股數、加權均價、筆數），點開再展開各細筆。
+ * paper_orders 目前尚未有獨立母單 ID，僅聚合「同台灣交易日＋同標的＋同買賣方向＋同原因」的拆單部分成交，
+ * 避免同日不同出場原因（如 TP1 與停損）誤併；預設顯示總股數、加權均價、筆數，點開展開各細筆。
  */
 export function groupSplitOrderFills(orders: any[]): GroupedOrderFill[] {
   if (!Array.isArray(orders) || orders.length === 0) return []
@@ -161,13 +162,11 @@ export function groupSplitOrderFills(orders: any[]): GroupedOrderFill[] {
 
   for (const order of orders) {
     const note = parseNoteObject(order?.note)
-    const refId = order?.parent_order_id ?? order?.pending_buy_id ?? order?.execution_batch_id ?? note.parent_order_id ?? note.pending_buy_id ?? null
     const dateKey = twDateKey(order?.created_at)
     const side = String(order?.side ?? '').toLowerCase()
     const symbol = String(order?.symbol ?? '')
-    const key = refId != null && String(refId).trim() !== ''
-      ? `${dateKey}|${side}|${symbol}|ref:${String(refId)}`
-      : `${dateKey}|${side}|${symbol}`
+    const reasonKey = String(order?.reason ?? note.exit_reason ?? note.reason ?? '').trim()
+    const key = `${dateKey}|${side}|${symbol}|reason:${reasonKey}`
     const existing = buckets.get(key)
     if (existing) {
       existing.push(order)
@@ -315,30 +314,4 @@ export function buildRealizedPnlHistogram(orders: any[]): RealizedPnlHistogramVi
     maxCount,
     bins,
   }
-}
-
-export interface IntradayGateBucket {
-  label: string
-  filled: number
-  deferred: number
-  blocked: number
-  skipped: number
-}
-
-/** 讀取 /api/paper/gate-calibration 可能帶來的分時桶陣列；未提供時回傳空陣列（優雅降級，不捏造）。 */
-export function parseIntradayGateBuckets(data: any): IntradayGateBucket[] {
-  const raw = data?.intraday_buckets ?? data?.hourly ?? data?.slots
-  if (!Array.isArray(raw) || raw.length === 0) return []
-  const result: IntradayGateBucket[] = []
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue
-    const label = String(item.label ?? item.slot ?? item.hour ?? '').trim()
-    if (!label) continue
-    const filled = Math.max(0, Number(item.filled ?? 0) || 0)
-    const deferred = Math.max(0, Number(item.deferred ?? 0) || 0)
-    const blocked = Math.max(0, Number(item.blocked ?? 0) || 0)
-    const skipped = Math.max(0, Number(item.skipped ?? 0) || 0)
-    result.push({ label, filled, deferred, blocked, skipped })
-  }
-  return result
 }

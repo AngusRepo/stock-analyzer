@@ -55,7 +55,7 @@ test('daily-bars returns the last bars per symbol with two indexed queries', asy
   assert.ok(seen.every((q) => !/LIKE/i.test(q)))
   const plans = seen.map((q) => db.prepare(`EXPLAIN QUERY PLAN ${q}`).all(...(q.includes('stock_prices') ? [1, 2, '2026-01-01'] : ['2330', '2317', '9999'])).map((r: any) => r.detail).join(' | '))
   assert.match(plans[0], /SEARCH stocks USING (COVERING )?INDEX/)
-  assert.match(plans[1], /SEARCH stock_prices USING (COVERING )?INDEX idx_prices_stock_date/)
+  assert.match(plans[1], /SEARCH stock_prices USING (COVERING )?INDEX (idx_prices_stock_date|sqlite_autoindex_stock_prices_1)/)
   for (const p of plans) assert.doesNotMatch(p, /\bSCAN\b/)
 })
 

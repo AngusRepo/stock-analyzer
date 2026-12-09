@@ -709,14 +709,14 @@ function InstitutionFlowStatTrack({ risk, panelDate }: { risk: any; panelDate: s
         </div>
         <InstitutionalFlowBarsSvg history={history} rows={rows} />
       </div>
-      <div className="mt-3 grid grid-cols-3 gap-3">
+      <div className="mt-3 grid grid-cols-3 gap-1.5">
         {rows.map((row) => (
           <div key={row.label} className="min-w-0">
             <p className="text-xs text-muted-foreground">
               <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style={{ backgroundColor: row.label === '外資' ? '#8b5cf6' : row.label === '投信' ? '#06b6d4' : '#f59e0b' }} />
               {row.label}
             </p>
-            <PriceChange value={row.value} className="mt-1 block whitespace-nowrap sv-num text-sm font-bold"><WithUnit text={formatBillion(row.value)} /></PriceChange>
+            <PriceChange value={row.value} className="mt-1 block whitespace-nowrap sv-num text-xs font-bold"><WithUnit text={formatBillion(row.value)} /></PriceChange>
           </div>
         ))}
       </div>

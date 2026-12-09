@@ -3,9 +3,12 @@
 // feed switched, quote age at the check, whether the opening-range minutes were complete, and the last
 // bar_error.
 //
-// One index-backed read (prod EXPLAIN in audits/tradingroom-gap-research-20261203):
-//   paper_execution_events INDEXED BY idx_paper_execution_events_account_type_date
-//   (account_id, event_type, trade_date) equality seek, today only.
+// Two index-backed reads:
+//   1. paper_execution_events INDEXED BY idx_paper_execution_events_account_type_date
+//      (account_id, event_type, trade_date) equality seek, today only
+//      (prod EXPLAIN in audits/tradingroom-gap-research-20261203).
+//   2. paper_or_range_v1 USING INDEX sqlite_autoindex_paper_or_range_v1_1
+//      (account_id=? AND trade_date=?) equality seek, today only.
 // Never `trade_date BETWEEN` on paper_execution_events and never a filter on `source` alone.
 
 /** Entry decision sources that write the bar fields (OR15 swing owners). */
@@ -30,6 +33,12 @@ export const BAR_HEALTH_SQL = `
          json_extract(j, '$.signal.conditions.bars') AS bars_complete
     FROM e
    ORDER BY id`
+
+/** Today's latched opening-range subscription timestamps, every symbol (binds: account, trade_date). */
+export const OR_RANGE_SUBSCRIBED_SQL = `
+  SELECT symbol, subscribed_at
+    FROM paper_or_range_v1
+   WHERE account_id = ? AND trade_date = ?`
 
 export interface BarHealthEventRow {
   id: number
@@ -62,18 +71,15 @@ export interface SymbolBarHealth {
   or_bars_incomplete_checks: number
   last_bar_error: string | null
   last_bar_error_at: string | null
-  /** Minute-bar subscription time; null until ENTRY-BARS-1203 lands on main (not recorded today). */
-  subscribed_at: null
+  /** paper_or_range_v1.subscribed_at（Tick 訂閱時間，+08:00 ISO）；當日沒有 latch 或研究備援 latch 時為 null。 */
+  subscribed_at: string | null
 }
 
 export interface BarHealthResponse {
   status: 'success'
   trade_date: string
   symbols: SymbolBarHealth[]
-  subscribed_at_note: string
 }
-
-export const SUBSCRIBED_AT_NOTE = 'subscribed_at is filled after ENTRY-BARS-1203 lands; main does not record the subscription time yet'
 
 /** 'YYYY-MM-DD HH:MM:SS' (UTC) or ISO -> epoch ms; NaN when unparseable. */
 function utcMs(createdAt: string): number {
@@ -104,7 +110,11 @@ function isFeedBarSource(source: string | null | undefined): source is string {
 }
 
 /** Per-symbol minute-bar feed health from one day's entry decision events. */
-export function buildBarHealth(tradeDate: string, events: BarHealthEventRow[]): BarHealthResponse {
+export function buildBarHealth(
+  tradeDate: string,
+  events: BarHealthEventRow[],
+  subscribed?: ReadonlyMap<string, string | null>,
+): BarHealthResponse {
   const bySymbol = new Map<string, BarHealthEventRow[]>()
   for (const row of [...events].sort((a, b) => a.id - b.id)) {
     if (!row.symbol || !isFeedBarSource(row.bar_source)) continue
@@ -139,13 +149,20 @@ export function buildBarHealth(tradeDate: string, events: BarHealthEventRow[]): 
       or_bars_incomplete_checks: withBars.filter((row) => !Number(row.bars_complete)).length,
       last_bar_error: errors.length ? errors[errors.length - 1].bar_error : null,
       last_bar_error_at: errors.length ? isoOf(utcMs(errors[errors.length - 1].created_at)) : null,
-      subscribed_at: null,
+      subscribed_at: subscribed?.get(symbol) ?? null,
     }
   }).sort((a, b) => a.symbol.localeCompare(b.symbol))
-  return { status: 'success', trade_date: tradeDate, symbols, subscribed_at_note: SUBSCRIBED_AT_NOTE }
+  return { status: 'success', trade_date: tradeDate, symbols }
 }
 
 export async function loadBarHealth(db: D1Database, input: { accountId: number; today: string }): Promise<BarHealthResponse> {
-  const rows = await db.prepare(BAR_HEALTH_SQL).bind(input.accountId, input.today).all<BarHealthEventRow>()
-  return buildBarHealth(input.today, rows.results ?? [])
+  const [events, ranges] = await Promise.all([
+    db.prepare(BAR_HEALTH_SQL).bind(input.accountId, input.today).all<BarHealthEventRow>(),
+    db.prepare(OR_RANGE_SUBSCRIBED_SQL).bind(input.accountId, input.today).all<{ symbol: string; subscribed_at: string | null }>(),
+  ])
+  const subscribed = new Map<string, string | null>()
+  for (const row of ranges.results ?? []) {
+    if (row.symbol) subscribed.set(row.symbol, row.subscribed_at ?? null)
+  }
+  return buildBarHealth(input.today, events.results ?? [], subscribed)
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { BAR_HEALTH_SQL, barSourceClass, buildBarHealth, loadBarHealth, type BarHealthEventRow } from './paperBarHealth'
+import { BAR_HEALTH_SQL, OR_RANGE_SUBSCRIBED_SQL, barSourceClass, buildBarHealth, loadBarHealth, type BarHealthEventRow } from './paperBarHealth'
 
 // Prod rows (read-only pull 12/03) of BAR_HEALTH_SQL: every minute-bar feed row of 2376/2543/9958 that day
 // (2376 switched streaming -> research at 09:55) plus saved_signal / unavailable / null rows to be ignored.
@@ -52,9 +52,16 @@ function seed(db: DatabaseSync) {
   event.run(9_000_003, 1, '2026-12-02', '2376', 'intraday_technical_decision', 'or15-5m-orl8-20-v1', noise, '2026-12-02 05:20:00')
 }
 
-test('real 12/03 rows: 2376 switched from streaming to research at 09:55; subscribed_at stays null', async () => {
+test('real 12/03 rows: 2376 switched from streaming to research at 09:55; subscribed_at comes from today paper_or_range_v1', async () => {
   const sql = openPaper()
   seed(sql)
+  const insertRange = sql.prepare(`INSERT INTO paper_or_range_v1(account_id, trade_date, symbol, or_high, or_low, source, latched_ms, subscribed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+  insertRange.run(1, '2026-12-03', '2376', 320, 315, 'streaming_start_label', 1764724500000, '2026-12-03T08:55:00.730+08:00')
+  insertRange.run(1, '2026-12-03', '2543', 100, 98, 'research_end_label_normalized', 1764724500000, null)
+  // Noise: previous day and another account must not affect today's result for account 1.
+  insertRange.run(1, '2026-12-02', '2376', 310, 305, 'streaming_start_label', 1764638100000, '2026-12-02T08:55:00.000+08:00')
+  insertRange.run(2, '2026-12-03', '2376', 320, 315, 'streaming_start_label', 1764724500000, '2026-12-03T09:01:00.000+08:00')
   try {
     const result = await loadBarHealth(sqliteD1(sql), { accountId: 1, today: '2026-12-03' })
     assert.equal(result.trade_date, '2026-12-03')
@@ -69,8 +76,10 @@ test('real 12/03 rows: 2376 switched from streaming to research at 09:55; subscr
     assert.deepEqual([h2376.max_quote_age_s, h2376.latest_quote_age_s], [3.8, 2.1])
     assert.equal(h2376.or_bars_complete, true)
     assert.equal(h2376.last_bar_error, null)
-    assert.equal(h2376.subscribed_at, null)
-    assert.match(result.subscribed_at_note, /ENTRY-BARS-1203/)
+    assert.equal(h2376.subscribed_at, '2026-12-03T08:55:00.730+08:00')
+    assert.equal(result.symbols[1].subscribed_at, null)
+    assert.equal(result.symbols[2].subscribed_at, null)
+    assert.equal('subscribed_at_note' in result, false)
   } finally {
     sql.close()
   }
@@ -106,6 +115,17 @@ test('the query seeks (account, event_type, trade_date); no SCAN and no trade_da
     assert.ok(plan.some((d) => /SEARCH paper_execution_events USING INDEX idx_paper_execution_events_account_type_date \(account_id=\? AND event_type=\? AND trade_date=\?\)/.test(d)), plan.join(' | '))
     assert.ok(!plan.some((d) => /^SCAN paper_execution_events\b/.test(d)), plan.join(' | '))
     assert.doesNotMatch(BAR_HEALTH_SQL, /trade_date\s+BETWEEN/i)
+  } finally {
+    sql.close()
+  }
+})
+
+test('OR_RANGE_SUBSCRIBED_SQL seeks (account_id, trade_date) via primary key index; no SCAN', () => {
+  const sql = openPaper()
+  try {
+    const plan = sql.prepare(`EXPLAIN QUERY PLAN ${OR_RANGE_SUBSCRIBED_SQL}`).all(1, '2026-12-03').map((row) => String(row.detail))
+    assert.ok(plan.some((d) => /SEARCH paper_or_range_v1 USING INDEX sqlite_autoindex_paper_or_range_v1_1 \(account_id=\? AND trade_date=\?\)/.test(d)), plan.join(' | '))
+    assert.ok(!plan.some((d) => /^SCAN paper_or_range_v1\b/.test(d)), plan.join(' | '))
   } finally {
     sql.close()
   }

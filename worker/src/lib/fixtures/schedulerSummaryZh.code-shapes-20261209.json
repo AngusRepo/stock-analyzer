@@ -1,0 +1,472 @@
+{
+  "note": "由程式模板推導，非 prod 讀回（SA 12/09 讀 prod 401）",
+  "jobs": [
+    {
+      "id": "weekly-backtest",
+      "summary": "weekly_backtest completed validation=blocked trades=55 blockers=pbo:verdict=FAIL",
+      "source": "ml-controller/optuna_job_main.py:263-267",
+      "expect": ["每週回測完成", "驗證未通過", "55 筆交易", "PBO 判定 FAIL"]
+    },
+    {
+      "id": "weekly-backtest",
+      "summary": "weekly_backtest completed validation=passed trades=120 blockers=none",
+      "source": "ml-controller/optuna_job_main.py:263-267",
+      "expect": ["每週回測完成", "驗證通過", "120 筆交易"]
+    },
+    {
+      "id": "weekly-backtest",
+      "summary": "weekly_backtest completed validation=blocked trades=8 blockers=pbo:insufficient_evidence:observed=8:required=30,monte_carlo:paper:verdict=FAIL,monte_carlo:backtest:tail_risk=PARTIAL",
+      "source": "ml-controller/optuna_job_main.py:215-241",
+      "expect": ["PBO 證據不足（8／30 筆）", "Monte Carlo（Paper）判定 FAIL", "Monte Carlo（回測）尾端風險樣本不足"]
+    },
+    {
+      "id": "weekly-backtest",
+      "summary": "weekly_backtest_reconciled validation=blocked run_date=2026-12-06 trades=55 blockers=pbo:verdict=FAIL evidence_read_only=true",
+      "source": "ml-controller/routers/backtest.py:372-377",
+      "expect": ["對帳", "2026-12-06", "55 筆交易", "唯讀"]
+    },
+    {
+      "id": "weekly-backtest",
+      "summary": "completed validation=blocked trades=55 blockers=pbo:verdict=FAIL",
+      "source": "ml-controller/optuna_job_main.py:263-267",
+      "expect": ["每週回測完成", "驗證未通過", "55 筆交易", "PBO 判定 FAIL"]
+    },
+    {
+      "id": "weekly-backtest",
+      "summary": "error",
+      "source": "ml-controller/optuna_job_main.py:134-139",
+      "expect": ["每週回測失敗（原因見明細）"]
+    },
+
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "triggered finlab-taxonomy-refresh run_id=finlab-v4-taxonomy-weekly-20261213-1797000000000 function_call_id=fc-01ABC callback expected",
+      "source": "worker/src/lib/controllerResearchWorkflows.ts:1382",
+      "expect": ["已派送", "產業分類", "等待完成回呼"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "failed (502): Bad Gateway run_id=finlab-v4-taxonomy-weekly-20261213-1",
+      "source": "worker/src/lib/controllerResearchWorkflows.ts:1378",
+      "expect": ["派送失敗", "HTTP 502"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "failed: dispatch_rejected",
+      "source": "worker/src/lib/controllerResearchWorkflows.ts:1380",
+      "expect": ["派送失敗（原因見明細）"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "FinLab V4 backfill run_id=finlab-v4-taxonomy-weekly-20261213-1 status=ready canonical=True rows=2345 macro_context=skipped external_evidence=skipped projection canonical_symbols=1900 core_symbols=1880 updated=12 cleared=0",
+      "source": "worker/src/lib/finlabTaxonomy.ts:114-115",
+      "expect": ["產業分類已更新", "2,345 列", "更新 12 檔", "清除 0 檔"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "FinLab V4 backfill run_id=finlab-v4-taxonomy-weekly-20261213-1 status=ready canonical=True rows=2345 macro_context=skipped external_evidence=skipped projection=failed",
+      "source": "worker/src/lib/finlabTaxonomy.ts:119",
+      "expect": ["產業投影失敗"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "FinLab V4 backfill run_id=finlab-v4-taxonomy-weekly-20261213-1 status=blocked canonical=False rows=n/a macro_context=skipped external_evidence=skipped",
+      "source": "ml-service/modal_app.py:5550-5557",
+      "expect": ["未完成", "非正式資料"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "RuntimeError: finlab login failed",
+      "source": "ml-service/modal_app.py:5566-5585",
+      "expect": ["產業分類更新失敗（原因見明細）"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "SystemExit: 2",
+      "source": "ml-service/modal_app.py:5566-5585",
+      "expect": ["產業分類更新失敗（原因見明細）"]
+    },
+    {
+      "id": "finlab-taxonomy-refresh",
+      "summary": "FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab taxonomy refresh is blocked",
+      "source": "worker/src/lib/controllerResearchWorkflows.ts:1372",
+      "expect": ["未啟用", "未派送"]
+    },
+
+    {
+      "id": "adapt",
+      "summary": "v42 | conf=0.55 | risk=orange(58) | acc30d=52% | bandit=maxMult=1.2 | sltp_add_unused=sl+0.5/tp+1.0",
+      "source": "ml-controller/routers/risk.py:120-131",
+      "expect": ["自適應參數 v42", "信心門檻 0.55", "橘燈（58）", "近 30 日準確率 52%", "乘數上限 1.2", "停損停利加碼未套用"]
+    },
+    {
+      "id": "adapt",
+      "summary": "v43 | conf=0.60 | risk=red(71) | acc30d=48% | bandit=explore! | sltp_add=none",
+      "source": "ml-controller/routers/risk.py:120-131",
+      "expect": ["自適應參數 v43", "紅燈（71）", "強制探索", "無停損停利加碼"]
+    },
+    {
+      "id": "adapt",
+      "summary": "Controller OK",
+      "source": "worker/src/lib/adaptiveEngine.ts:407",
+      "expect": ["自適應參數已更新"]
+    },
+
+    {
+      "id": "data-domain-shadow-backfill-next",
+      "summary": "post-chain coordinator all_domains_caught_up=true",
+      "source": "worker/src/lib/updateOrchestrator.ts:5200",
+      "expect": ["所有資料域已追上"]
+    },
+    {
+      "id": "data-domain-shadow-backfill-next",
+      "summary": "post-chain coordinator domain=market queued=true run_id=abc",
+      "source": "worker/src/lib/updateOrchestrator.ts:5201",
+      "expect": ["market", "已排入"]
+    },
+    {
+      "id": "data-domain-shadow-backfill-next",
+      "summary": "post-chain coordinator enqueue failed: D1_ERROR: busy",
+      "source": "worker/src/lib/updateOrchestrator.ts:5214",
+      "expect": ["排入失敗（原因見明細）"]
+    },
+
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped not_due run_date=2026-12-09 previous_revenue_month=2026-11-10 listed=1989 rotc=367",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:238",
+      "expect": ["尚未到發布日", "2026-11-10", "1,989", "367"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed previous_month_missing run_date=2026-12-01 since=2026-11-01 latest=none listed=0 rotc=0",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:235-236",
+      "expect": ["上月月營收缺漏"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped already_ingested revenue_month=2026-12-10 listed=1990 rotc=365 previous_revenue_month=2026-11-10 previous_listed=1989 previous_rotc=367",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:253-254",
+      "expect": ["本月已入庫", "2026-12-10", "1,990", "365"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped already_ingested resolved_index=2026-12-10 previous_index=2026-11-10 listed=1990/1989(1.0005) rotc=368/367(1.0027) run_id=finlab-revenue-20261210-s1-d1 readback listed=1990 rotc=368 expected_listed=1990 expected_rotc=368 as_of=2026-12-10",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:421,463,501",
+      "expect": ["本月已入庫", "2026-12-10", "讀回上市櫃 1,990／1,990、興櫃 368／368"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped in_flight active_run_id=finlab-revenue-20261210-s1-d1 age_min=29",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:261",
+      "expect": ["執行中", "29"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed exhausted_closed_on_coverage month=2026-12 dispatches=6 revenue_month=2026-12-10 listed=1990 rotc=365 previous_revenue_month=2026-11-10 previous_listed=1989 previous_rotc=367; check the rows against FinLab once (HL1-1#C if short)",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:278-281",
+      "expect": ["派送次數用完", "依覆蓋率結案", "請人工核對"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed exhausted month=2026-12 dispatches=6 revenue_month=none listed=0 rotc=0; fill by hand (HL1-1#C)",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:283-284",
+      "expect": ["派送次數用完", "需人工補資料"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed run_date_override_requires_dry_run_or_rehearsal run_date=2026-11-30 today=2026-12-07",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:226",
+      "expect": ["指定日期只能用演練"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed dry_run (502): Bad Gateway",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:304",
+      "expect": ["演練", "HTTP 502"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped dry_run controller_status=dry_run executor=modal run_date=2026-12-10 revenue_month=none ingested=false dispatches=0",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:306-308",
+      "expect": ["演練"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed (dispatch_unconfirmed) run_id=finlab-revenue-20261210-s1-d1 function_call_id=unknown error=html_504",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:343,347",
+      "expect": ["派送未確認"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed (503): Service Unavailable run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:351",
+      "expect": ["派送失敗", "HTTP 503"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed: modal_spawn_failed run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:356",
+      "expect": ["派送失敗"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed (callback_lost) redispatched run_id=finlab-revenue-20261210-s2-d2 function_call_id=fc-2 lost_run_id=finlab-revenue-20261210-s1-d1 superseded_function_call_id=fc-1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:362-363",
+      "expect": ["回呼遺失，已重新派送"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "triggered finlab-revenue-monthly run_id=finlab-revenue-20261210-s1-d1 function_call_id=fc-1 slot=s1 source=2026-11-01..2026-12-10 callback expected",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:365-366",
+      "expect": ["已派送", "第 1 時段", "等待完成回呼"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "running run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:491",
+      "expect": ["執行中"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "rehearsal ok canonical_dry_run resolved_index=2026-11-10 previous_index=2026-10-10 listed=1989/1980(1.0045) rotc=367/365(1.0055) warnings=none run_id=finlab-revenue-rehearsal-20261130-1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:410",
+      "expect": ["演練"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "skipped rehearsal blocked=monthly_release_not_published resolved_index=none previous_index=2026-11-10 run_id=finlab-revenue-rehearsal-20261207-1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:414",
+      "expect": ["演練"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "ingested resolved_index=2026-12-10 previous_index=2026-11-10 listed=1990/1989(1.0005) rotc=368/367(1.0027) run_id=finlab-revenue-20261210-s1-d1 readback listed=1990 rotc=368 expected_listed=1990 expected_rotc=368 as_of=2026-12-10",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:417,463,501",
+      "expect": ["月營收已入庫", "2026-12-10", "讀回上市櫃 1,990／1,990、興櫃 368／368"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "status=waiting not_published unpublished_lanes=revenue retry=20:40 resolved_index=none previous_index=2026-11-10 run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:428",
+      "expect": ["FinLab 尚未發布", "20:40 重試"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed not_published unpublished_lanes=revenue slot=s2 resolved_index=none previous_index=2026-11-10 run_id=finlab-revenue-20261210-s2-d2",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:430",
+      "expect": ["FinLab 尚未發布", "失敗"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed monthly revenue run without a release report status=error modal crashed run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:404-405",
+      "expect": ["沒有發布報告"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed monthly_release_low_coverage low_coverage_lanes=revenue resolved_index=2026-12-10 previous_index=2026-11-10 listed=1200/1989(0.6033) rotc=368/367(1.0027) run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:434",
+      "expect": ["失敗（原因代碼見明細）"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed release_status=unexpected callback_status=error resolved_index=2026-12-10 previous_index=2026-11-10 partial error run_id=finlab-revenue-20261210-s1-d1",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:436-437",
+      "expect": ["失敗（原因代碼見明細）"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed ingested resolved_index=2026-12-10 previous_index=2026-11-10 listed=1990/1989(1.0005) rotc=368/367(1.0027) run_id=finlab-revenue-20261210-s1-d1 readback listed=100 rotc=368 expected_listed=1990 expected_rotc=368 as_of=2026-12-10",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:501-504",
+      "expect": ["讀回不足", "讀回上市櫃 100／1,990、興櫃 368／368"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "failed ingested resolved_index=2026-12-10 previous_index=2026-11-10 listed=1990/1989(1.0005) rotc=368/367(1.0027) run_id=finlab-revenue-20261210-s1-d1 readback_failed D1_ERROR: busy",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:465,501-504",
+      "expect": ["讀回失敗"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab monthly revenue release is blocked",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:288",
+      "expect": ["未啟用"]
+    },
+    {
+      "id": "finlab-revenue-monthly",
+      "summary": "ML_CONTROLLER_URL not set",
+      "source": "worker/src/lib/finlabRevenueMonthly.ts:290",
+      "expect": ["未設定"]
+    },
+
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped already_ingested cycle=2027Q2 max_available_date=2027-08-31 stocks=1850 eps_roe_stocks=1810",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:447-448",
+      "expect": ["2027Q2 季財報已入庫", "1,850 檔"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped already_ingested cycle=2027Q2 max_available_date=2027-08-31 sessions=2 stocks=1850 eps_roe_stocks=1810 rows=3700",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:489",
+      "expect": ["2027Q2 季財報已入庫", "1,850 檔"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped waiting_late_industry_sweep cycle=2027Q2 sweep_after=2027-08-31 max_available_date=2027-08-16 stocks=1850",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:454-455",
+      "expect": ["等待金融等產業截止日後補掃", "2027-08-31"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped initial_already_ingested cycle=2027Q2 sweep_after=2027-08-31 max_available_date=2027-08-16 sessions=1 stocks=1850 eps_roe_stocks=1790 rows=1850",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:485",
+      "expect": ["初跑已入庫", "2027-08-31"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped in_flight cycle=2026Q3 active_run_id=finlab-fundamental-20261209-s1-d1 age_min=15",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:497",
+      "expect": ["執行中", "15"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed exhausted_closed_on_coverage cycle=2026Q3 dispatches=6 max_available_date=2026-11-16 sessions=2 stocks=1850 eps_roe_stocks=1790 rows=4200; verify quarterly rows once",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:522-523",
+      "expect": ["派送次數用完", "依覆蓋率結案"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped exhausted_alerted_today cycle=2026Q3 dispatches=6 max_available_date=none sessions=0 stocks=0 eps_roe_stocks=0 rows=0",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:526",
+      "expect": ["今日已告警"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed exhausted cycle=2026Q3 dispatches=6 max_available_date=none sessions=0 stocks=0 eps_roe_stocks=0 rows=0 required_stocks=1500; fill manually with force=1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:529-530",
+      "expect": ["派送次數用完", "需人工補資料"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed run_date_override_requires_dry_run_or_rehearsal run_date=2026-11-15 today=2026-12-09",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:437",
+      "expect": ["指定日期只能用演練"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed dry_run (500): Internal Server Error",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:555",
+      "expect": ["演練", "HTTP 500"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped dry_run controller_status=dry_run executor=modal cycle=2026Q3 phase=sweep run_date=2026-12-09 source=2026-08-14..2026-12-09 covered=false dispatches=0",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:557-559",
+      "expect": ["演練", "2026Q3"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed (dispatch_unconfirmed) cycle=2026Q3 phase=sweep run_id=finlab-fundamental-20261209-s1-d1 function_call_id=unknown error=html_504",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:593-598",
+      "expect": ["派送未確認"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed (502): Bad Gateway cycle=2026Q3 phase=sweep run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:602",
+      "expect": ["派送失敗", "HTTP 502"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed: modal_spawn_failed cycle=2026Q3 phase=sweep run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:607",
+      "expect": ["派送失敗"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed (callback_lost) redispatched cycle=2026Q3 phase=sweep run_id=finlab-fundamental-20261209-s2-d2 function_call_id=fc-2 lost_run_id=finlab-fundamental-20261209-s1-d1 superseded_function_call_id=fc-1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:612-613",
+      "expect": ["回呼遺失，已重新派送"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "triggered finlab-fundamental-quarterly cycle=2026Q3 phase=sweep run_id=finlab-fundamental-20261209-s1-d1 function_call_id=fc-1 slot=s1 source=2026-08-14..2026-12-09 callback expected",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:615-617",
+      "expect": ["已派送", "2026Q3", "等待完成回呼"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "running cycle=2026Q3 run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:692",
+      "expect": ["執行中", "2026Q3"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "rehearsal ok canonical_dry_run apply_status=dry_run run_id=finlab-fundamental-rehearsal-20261209-1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:637",
+      "expect": ["演練"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "skipped rehearsal status=error apply_status=missing run_id=finlab-fundamental-rehearsal-20261209-1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:639",
+      "expect": ["演練"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed quarterly fundamental run status=error apply_status=missing modal_timeout run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:644-645",
+      "expect": ["季財報執行失敗"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed canonical_d1_apply not ready apply_status=blocked incomplete run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:652",
+      "expect": ["寫入尚未就緒"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "applied canonical_fundamental_features apply_status=ready run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:656",
+      "expect": ["已寫入"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "ingested cycle=2026Q3 max_available_date=2026-11-16 sessions=2 stocks=1850 eps_roe_stocks=1790 rows=4200 run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:718",
+      "expect": ["季財報已入庫", "1,850 檔"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "ingested_initial cycle=2027Q2 sweep_after=2027-08-31 max_available_date=2027-08-16 sessions=1 stocks=1850 eps_roe_stocks=1790 rows=1850 run_id=finlab-fundamental-20270816-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:723",
+      "expect": ["初跑已入庫", "2027-08-31"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "status=waiting not_published cycle=2027Q1 retry=20:10 max_available_date=none sessions=0 stocks=0 eps_roe_stocks=0 rows=0 run_id=finlab-fundamental-20270517-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:731",
+      "expect": ["FinLab 尚未發布", "20:10 重試"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed coverage_gate=low_stocks cycle=2026Q3 max_available_date=2026-11-16 sessions=1 stocks=400 eps_roe_stocks=350 rows=400 required_stocks=1500 required_eps_roe=1200 run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:734-735",
+      "expect": ["覆蓋率未達標"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "failed readback_failed cycle=2026Q3 D1_ERROR: busy run_id=finlab-fundamental-20261209-s1-d1",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:740",
+      "expect": ["讀回失敗"]
+    },
+    {
+      "id": "finlab-fundamental-quarterly",
+      "summary": "FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab quarterly fundamentals release is blocked",
+      "source": "worker/src/lib/finlabFundamentalQuarterly.ts:534",
+      "expect": ["未啟用"]
+    }
+  ]
+}

@@ -175,13 +175,15 @@ jobs:
           if [ "$live" = "$GITHUB_SHA" ]; then echo "worker already live at $live"; exit 0; fi
           node tools/deploy_worker_with_provenance.mjs
       - name: Verify Worker
+        id: verify-worker
         if: steps.tip.outputs.current == 'true' && env.WORKER == 'true'
         run: |
           set -e
           # /api/health reports the deploy tag of the live version.
-          for _ in $(seq 1 18); do
-            live="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-worker.angus-solo-dev.workers.dev/api/health | jq -r '.provenance.sourceSha // ""' || true)"
-            [ "$live" = "$GITHUB_SHA" ] && { echo "worker live at $live"; exit 0; }
+          for attempt in $(seq 1 18); do
+            live="$(curl -fsS -H 'Cache-Control: no-cache' "https://stockvision-worker.angus-solo-dev.workers.dev/api/health?t=${GITHUB_RUN_ID}-${attempt}" | jq -r '.provenance.sourceSha // ""' || true)"
+            echo "verify-worker attempt ${attempt}/18: ${live:-<empty>}"
+            [ "$live" = "$GITHUB_SHA" ] && { echo "worker live at $live"; echo "live_sha=$live" >> "$GITHUB_OUTPUT"; exit 0; }
             sleep 10
           done
           echo "worker health reports ${live:-nothing}, expected $GITHUB_SHA"; exit 1
@@ -206,24 +208,27 @@ jobs:
           set -e
           # The Pages script has no fresh-remote guard of its own; re-check main right before deploying.
           [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || { echo "::notice::main moved; skipping Pages"; exit 0; }
-          live="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-frontend.pages.dev/production-provenance.json | jq -r '.sourceSha // ""' || true)"
+          live="$(curl -fsS -H 'Cache-Control: no-cache' "https://stockvision-frontend.pages.dev/production-provenance.json?t=${GITHUB_RUN_ID}-pre" | jq -r '.sourceSha // ""' || true)"
           if [ "$live" = "$GITHUB_SHA" ]; then echo "pages already live at $live"; exit 0; fi
           node tools/deploy_pages_with_provenance.mjs
       - name: Verify Pages
+        id: verify-pages
         if: steps.tip.outputs.current == 'true' && env.PAGES == 'true'
         run: |
           set -e
           # The deploy script writes production-provenance.json into the published assets.
-          [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || exit 0
-          for _ in $(seq 1 18); do
-            live="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-frontend.pages.dev/production-provenance.json | jq -r '.sourceSha // ""' || true)"
-            [ "$live" = "$GITHUB_SHA" ] && { echo "pages live at $live"; exit 0; }
+          [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || { echo "::notice::main moved; skipping Pages verify"; exit 0; }
+          for attempt in $(seq 1 18); do
+            live="$(curl -fsS -H 'Cache-Control: no-cache' "https://stockvision-frontend.pages.dev/production-provenance.json?t=${GITHUB_RUN_ID}-${attempt}" | jq -r '.sourceSha // ""' || true)"
+            echo "verify-pages attempt ${attempt}/18: ${live:-<empty>}"
+            [ "$live" = "$GITHUB_SHA" ] && { echo "pages live at $live"; echo "live_sha=$live" >> "$GITHUB_OUTPUT"; exit 0; }
             sleep 10
           done
           echo "pages provenance reports ${live:-nothing}, expected $GITHUB_SHA"; exit 1
       # Board (GitHub Projects): record the units live at this commit and move cards whose merged PRs are
-      # now deployed to Live. Reads live provenance itself (Verify Pages passes without checking when main
-      # moved). Before Verify monitoring Worker, which stays last. Never fails the deploy: a board error is
+      # now deployed to Live. Prefers the verified step outputs from Verify Worker / Verify Pages (empty when
+      # main moved or step skipped) and falls back to cache-busted retries while logging every read value.
+      # Before Verify monitoring Worker, which stays last. Never fails the deploy: a board error is
       # only a warning, and a skipped run leaves cards in Ready for the next deploy to sweep.
       # Its own secret fetch, so a disabled or missing board token skips this step instead of failing the deploy.
       - name: Fetch board token
@@ -241,19 +246,48 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ steps.secrets.outputs.cf_token }}
           DECISION: ${{ steps.monitoring.outcome }}
           DEPLOYED: ${{ steps.monitoring.outputs.deploy }}
+          VERIFIED_WORKER_SHA: ${{ steps.verify-worker.outputs.live_sha }}
+          VERIFIED_PAGES_SHA: ${{ steps.verify-pages.outputs.live_sha }}
         run: |
           set -e
+          confirm_unit_sha() {
+            local unit="$1" verified="$2" url="$3" jq_expr="$4"
+            if [ "$verified" = "$GITHUB_SHA" ]; then
+              echo "${unit}: confirmed live at ${verified} (step output)"
+              return 0
+            fi
+            local max_attempts="${PROVENANCE_RETRY_MAX:-6}"
+            local sleep_secs="${PROVENANCE_RETRY_SLEEP:-5}"
+            local live="" attempt
+            for attempt in $(seq 1 "$max_attempts"); do
+              live="$(curl -fsS -H 'Cache-Control: no-cache' "${url}?t=${GITHUB_RUN_ID:-0}-${attempt}" 2>/dev/null | jq -r "$jq_expr" 2>/dev/null || true)"
+              echo "${unit} provenance attempt ${attempt}/${max_attempts}: ${live:-<empty>} (expected ${GITHUB_SHA})"
+              if [ "$live" = "$GITHUB_SHA" ]; then
+                echo "${unit}: confirmed live at ${live} (provenance retry attempt ${attempt})"
+                return 0
+              fi
+              if [ "$attempt" -lt "$max_attempts" ] && [ "$sleep_secs" != "0" ]; then
+                sleep "$sleep_secs"
+              fi
+            done
+            echo "::warning::${unit}: not confirmed live at ${GITHUB_SHA} after ${max_attempts} attempts (last read: ${live:-<empty>})"
+            return 1
+          }
           units=()
-          w="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-worker.angus-solo-dev.workers.dev/api/health | jq -r '.provenance.sourceSha // ""' || true)"
-          if [ "$WORKER" = true ] && [ "$w" = "$GITHUB_SHA" ]; then units+=(--unit worker); fi
-          p="$(curl -fsS -H 'Cache-Control: no-cache' https://stockvision-frontend.pages.dev/production-provenance.json | jq -r '.sourceSha // ""' || true)"
-          if [ "$PAGES" = true ] && [ "$p" = "$GITHUB_SHA" ]; then units+=(--unit pages); fi
+          if [ "$WORKER" = true ] && confirm_unit_sha worker "$VERIFIED_WORKER_SHA" "https://stockvision-worker.angus-solo-dev.workers.dev/api/health" '.provenance.sourceSha // ""'; then
+            units+=(--unit worker)
+          fi
+          if [ "$PAGES" = true ] && confirm_unit_sha pages "$VERIFIED_PAGES_SHA" "https://stockvision-frontend.pages.dev/production-provenance.json" '.sourceSha // ""'; then
+            units+=(--unit pages)
+          fi
           # Monitoring: the decision found nothing to deploy (HEAD is equivalent), or the deployed version reports HEAD.
           if [ "$MONITORING" = true ] && [ "$DECISION" = success ]; then
             m=""; [ "$DEPLOYED" = true ] && m="$(node tools/deploy_monitoring_worker_with_provenance.mjs --live 2>/dev/null || true)"
+            echo "monitoring: deployed=${DEPLOYED:-<empty>} live=${m:-<empty>} (expected ${GITHUB_SHA})"
             if [ "$DEPLOYED" = false ] || [ "$m" = "$GITHUB_SHA" ]; then units+=(--unit monitoring); fi
           fi
           if [ ${#units[@]} -eq 0 ]; then echo "no unit confirmed live at $GITHUB_SHA"; exit 0; fi
+          echo "confirmed units for ${GITHUB_SHA}: ${units[*]}"
           python3 ci/board/mark_live.py "${units[@]}" --sha "$GITHUB_SHA" || echo "::warning::board update failed; cards stay in Ready (SessionStart digest lists them)"
       # Its success records this commit as the monitoring Worker's confirmed point for later plans
       # (deploy_units.py MONITORING_SYNC_STEP): keep the name, and never let it pass on a run that did not check.

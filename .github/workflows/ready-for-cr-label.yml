@@ -1,0 +1,42 @@
+name: ready-for-cr label
+
+# CR queue = PR label needs-cr (WORKFLOW §8). An author who posts READY-FOR-CR on a PR but
+# forgets the label leaves the PR invisible to `gh pr list --label needs-cr` (12/09: four
+# frontend PRs missed). A READY-FOR-CR comment by the repo owner on a PR now sets needs-cr
+# and clears cr-changes / cr-approved. No checkout, no secrets beyond GITHUB_TOKEN.
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ready-for-cr-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    if: >-
+      github.event.issue.pull_request != null &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.author_association == 'OWNER' &&
+      (startsWith(github.event.comment.body, 'READY-FOR-CR') ||
+       startsWith(github.event.comment.body, '**READY-FOR-CR'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set needs-cr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          # Drop any other CR label first so a PR carries exactly one.
+          for label in cr-changes cr-approved; do
+            gh pr edit "$PR" --repo "$REPO" --remove-label "$label" >/dev/null 2>&1 || true
+          done
+          gh pr edit "$PR" --repo "$REPO" --add-label needs-cr
+          echo "PR #$PR -> needs-cr"

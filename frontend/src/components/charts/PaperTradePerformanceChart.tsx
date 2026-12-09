@@ -97,7 +97,9 @@ function buildExecutionMarkers(orders: unknown = [], pendingBuys: unknown = [], 
     size: 0.65,
   } satisfies SeriesMarker<Time>))
 
-  return [...orderMarkers, ...pendingMarkers].slice(-80)
+  return [...orderMarkers, ...pendingMarkers]
+    .sort((a, b) => String(a.time).localeCompare(String(b.time)))
+    .slice(-80)
 }
 
 function chartOptions(width: number): DeepPartial<ChartOptions> {
@@ -122,6 +124,7 @@ function chartOptions(width: number): DeepPartial<ChartOptions> {
       borderColor: 'rgba(255, 255, 255, 0.035)',
       timeVisible: false,
       secondsVisible: false,
+      rightOffset: 3,
     },
     crosshair: {
       horzLine: { color: 'rgba(214, 168, 95, 0.42)' },

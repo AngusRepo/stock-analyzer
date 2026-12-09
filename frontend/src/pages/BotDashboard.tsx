@@ -8,7 +8,7 @@ import { visiblePendingBuys, debateObservationLabel, positionL4View } from '@/li
  */
 import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link } from 'wouter'
+import { Link, useLocation, useSearch } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
 import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
@@ -266,10 +266,16 @@ function PortfolioSummary() {
               {waterline.segments.map((seg) => (
                 <span key={seg.key} className="inline-flex items-center gap-1 whitespace-nowrap">
                   <i className="inline-block h-2 w-2 rounded-sm" style={{ background: WATERLINE_COLOR[seg.key] }} />
-                  {seg.label} <b className="text-foreground">{seg.pct.toFixed(0)}%</b>
+                  {seg.label}
+                  {!(seg.key === 'unsettled' && seg.signedAmount < 0) && (
+                    <b className="text-foreground">{seg.pct.toFixed(1)}%</b>
+                  )}
                   <span>
                     {seg.key === 'unsettled' ? formatSignedTwd(Math.round(seg.signedAmount)) : `$${fmt(Math.round(seg.amount))}`}
                   </span>
+                  {seg.key === 'unsettled' && seg.signedAmount < 0 && (
+                    <span className="text-muted-foreground">（已自現金扣抵）</span>
+                  )}
                 </span>
               ))}
             </span>
@@ -277,9 +283,9 @@ function PortfolioSummary() {
           <div
             className="flex h-2 overflow-hidden rounded-sm bg-muted"
             role="img"
-            aria-label={waterline.segments.map((seg) => `${seg.label} ${seg.pct.toFixed(0)}%`).join('、')}
+            aria-label={waterline.segments.filter((seg) => seg.pct > 0).map((seg) => `${seg.label} ${seg.pct.toFixed(1)}%`).join('、')}
           >
-            {waterline.segments.map((seg) => (
+            {waterline.segments.filter((seg) => seg.pct > 0).map((seg) => (
               <div
                 key={seg.key}
                 style={{ width: `${seg.pct}%`, background: WATERLINE_COLOR[seg.key] }}
@@ -978,8 +984,8 @@ function TradeHistory() {
       applySize(TRADE_HISTORY_MIN_PAGE_SIZE)
       return
     }
-    // 換頁或換筆數的資料還沒回來時，畫面上是上一份資料，量了也不準。
-    if (isPlaceholderData) return
+    // 換頁或換筆數的資料還沒回來，或有拆單展開細筆時，暫停重算避免觸發縮減 pageSize 跳頁。
+    if (isPlaceholderData || Object.values(expandedGroups).some(Boolean)) return
     const head = table.tHead?.offsetHeight ?? 0
     // sv-stack-table 列與列之間有 border-spacing（約 8.5px），每列實際佔的高度要算進去。
     const spacing = table.ownerDocument.defaultView?.getComputedStyle(table).borderSpacing.split(' ') ?? []
@@ -1001,7 +1007,7 @@ function TradeHistory() {
     })
     if (shrank) growBlockedAt.current = availableHeight
     applySize(next)
-  }, [data, fitTick, pageSize, minFillHeight, isPlaceholderData])
+  }, [data, fitTick, pageSize, minFillHeight, isPlaceholderData, expandedGroups])
 
   const total = Number(data?.total ?? orders.length)
   const totalPages = Math.max(1, Number(data?.totalPages ?? Math.ceil(total / pageSize)))
@@ -1571,17 +1577,21 @@ export default function BotDashboard() {
 
   // ⚠ All hooks BEFORE conditional return（React rules of hooks — M15 教訓）
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null)
+  const [, navigate] = useLocation()
+  const searchString = useSearch()
   const [activeTab, setActiveTab] = useState<'trading' | 'review'>(() => {
-    if (typeof window === 'undefined') return 'trading'
-    return new URLSearchParams(window.location.search).get('tab') === 'review' ? 'review' : 'trading'
+    return new URLSearchParams(searchString).get('tab') === 'review' ? 'review' : 'trading'
   })
+  useEffect(() => {
+    setActiveTab(new URLSearchParams(searchString).get('tab') === 'review' ? 'review' : 'trading')
+  }, [searchString])
   const selectTab = (next: 'trading' | 'review') => {
     setActiveTab(next)
-    if (typeof window === 'undefined') return
-    const url = new URL(window.location.href)
-    if (next === 'review') url.searchParams.set('tab', 'review')
-    else url.searchParams.delete('tab')
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    const params = new URLSearchParams(searchString)
+    if (next === 'review') params.set('tab', 'review')
+    else params.delete('tab')
+    const qs = params.toString()
+    navigate(qs ? `/bot?${qs}` : '/bot')
   }
   const { data: searchResult } = useQuery({
     queryKey: ['stock-search', selectedSymbol],
@@ -1612,7 +1622,7 @@ export default function BotDashboard() {
     const merged = [...new Set([...pendingSymbols, ...heldSymbols].filter(Boolean))].sort()
     return merged.length ? merged : ['0050']
   }, [pendingBuysPayload, positionRows])
-  const sharedQuotesQuery = usePaperDisplayQuotes(sharedQuoteSymbols, isAuthenticated)
+  const sharedQuotesQuery = usePaperDisplayQuotes(sharedQuoteSymbols, isAuthenticated && activeTab === 'trading')
 
   if (!isAuthenticated) {
     return (

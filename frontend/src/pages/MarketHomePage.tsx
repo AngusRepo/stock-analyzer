@@ -445,7 +445,7 @@ function SegmentScale({ value, bands, min = 0 }: { value: number | null; bands: 
           <span key={band.label} style={{ width: `${width}%` }} className={isActive ? toneBar(band.tone) : 'bg-white/[0.1]'} />
         ))}
       </div>
-      <div className="mt-1.5 flex items-start justify-between gap-1 text-[11px] leading-4">
+      <div className="mt-1.5 flex items-start justify-between gap-1 text-xs leading-4">
         {cells.map(({ band, isActive }) => (
           <span key={band.label} className={cx('whitespace-nowrap text-center', isActive ? cx('font-semibold', toneText(band.tone)) : 'text-muted-foreground')}>
             {band.label}

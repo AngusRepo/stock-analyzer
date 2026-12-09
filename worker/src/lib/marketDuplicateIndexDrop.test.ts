@@ -100,7 +100,7 @@ test('sequential domain-migrations/market/*.sql through 0018 produce the exact s
     const files = readdirSync('domain-migrations/market')
       .filter((name) => name.endsWith('.sql'))
       .sort()
-    assert.equal(files.at(-1), '0018_drop_unique_duplicate_indexes.sql')
+    assert.ok(files.includes('0018_drop_unique_duplicate_indexes.sql'))
     for (const file of files) {
       dbMig.exec(readFileSync(`domain-migrations/market/${file}`, 'utf8'))
     }

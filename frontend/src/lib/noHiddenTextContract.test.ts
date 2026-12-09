@@ -6,12 +6,9 @@ import test from 'node:test'
 // 2026-11-28 FE-FOLLOWUPS-REMAINING：全站不准折疊、內捲軸、截字、只放在 title 的資訊。
 const src = (rel: string) => fs.readFileSync(path.resolve(process.cwd(), 'src', rel), 'utf8')
 
-test('NAV research panels render in place without <details> or desktop inner scroll', () => {
+test('retired dead NAV research recharts panels stay removed', () => {
   for (const rel of ['components/NavTradingRoom.tsx', 'components/StrategyCandidateComparison.tsx']) {
-    const s = src(rel)
-    assert(!s.includes('<details'), `${rel} must not collapse content`)
-    assert(!s.includes('overflow-x-auto'), `${rel} must not scroll inside the frame`)
-    assert(!/md:min-w-\[/.test(s), `${rel} tables must not force a min width`)
+    assert(!fs.existsSync(path.resolve(process.cwd(), 'src', rel)), `${rel} retired dead recharts component stays removed`)
   }
 })
 
@@ -22,7 +19,7 @@ test('identifiers are shown in full, not 12-char prefixes or hover-only titles',
   assert(pipeline.includes('L4 計畫 {plan.plan_id}') && pipeline.includes('模型版本 {plan.model_checksum}'))
   assert(pipeline.includes('`批次 ${latestAttempt.run_id}`'))
   assert(!/className="[^"]*\btruncate\b/.test(pipeline), 'flow page must not cut text short')
-  assert(!src('components/StrategyAbLive.tsx').includes('{id.slice(0, 12)}</option>'))
+  assert(!fs.existsSync(path.resolve(process.cwd(), 'src', 'components/StrategyAbLive.tsx')), 'retired dead recharts StrategyAbLive.tsx stays removed')
   const candidate = src('components/CandidateVersionPanel.tsx')
   assert(!candidate.includes('slice(0, 12)'))
   assert(candidate.includes('模型檢查碼 ${String(candidate.checksum)}'))

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { commissionTotals, scheduledRebateDate, estimatedRebate, rebateView } from './candidateComparison'
 
 test('research evidence preserves all matched scenarios and independently verified ledgers', () => {
@@ -19,15 +19,12 @@ test('research evidence preserves all matched scenarios and independently verifi
   }
 })
 
-test('new page separates accepted research candidates from prospective paired NAV', () => {
-  const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8')
-  const page = read('../components/StrategyCandidateComparison.tsx')
-  assert.ok(read('../components/NavTradingRoom.tsx').includes('<StrategyCandidateComparison/>'))
-  assert.ok(page.includes('研究回放 · 固定快照'))
-  assert.ok(page.includes('尚未接入這兩個候選的每日配對帳本'))
-  assert.ok(page.includes('137 外生特徵 TimeXer'))
-  assert.ok(page.includes('價格 TimeXer'))
-  assert.ok(!page.includes('apiPost'))
+test('retired recharts research comparison components stay removed while frozen dataset stays intact', () => {
+  assert.ok(!existsSync(new URL('../components/StrategyCandidateComparison.tsx', import.meta.url)), 'retired StrategyCandidateComparison.tsx stays removed')
+  assert.ok(!existsSync(new URL('../components/NavTradingRoom.tsx', import.meta.url)), 'retired NavTradingRoom.tsx stays removed')
+  const data = JSON.parse(readFileSync(new URL('../data/candidateComparisonResearch.json', import.meta.url), 'utf8'))
+  assert.equal(data.kind, 'frozen_research_replay')
+  assert.equal(data.promotion_credit, false)
 })
 
 test('cost categories and nominal monthly date remain separate from rebate receipts', () => {

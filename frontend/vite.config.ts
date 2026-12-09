@@ -22,7 +22,7 @@ const BUILD_ID = resolveBuildId()
 const BUILD_STAMP = new Date().toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
 
 const MANUAL_CHUNK_GROUPS: Record<string, string[]> = {
-  'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+  'vendor-react': ['react', 'react-dom'],
   'vendor-query': ['@tanstack/react-query'],
   'vendor-ui': ['@radix-ui/react-dialog'],
 }

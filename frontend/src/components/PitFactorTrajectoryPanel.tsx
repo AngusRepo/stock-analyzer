@@ -2,7 +2,6 @@ import { DataState } from '@/components/ui/data-state'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Pause, Play, Radar, RotateCcw } from 'lucide-react'
-import { useReducedMotion } from 'framer-motion'
 import {
   paperApi,
   recommendationsApi,
@@ -33,6 +32,23 @@ const QUADRANT_GUIDES = [
 
 function cx(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(' ')
+}
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    setReduced(media.matches)
+    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches)
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+  return reduced
 }
 
 function coordinate(point: FactorTrajectoryPoint, height = HEIGHT, width = WIDTH) {
@@ -183,7 +199,7 @@ function TrajectoryChart({
   const playbackPositionRef = useRef(0)
   const [isPlaying, setIsPlaying] = useState(false)
   const [hovered, setHovered] = useState<{ label: string; point: FactorTrajectoryPoint } | null>(null)
-  const prefersReducedMotion = useReducedMotion()
+  const prefersReducedMotion = usePrefersReducedMotion()
   const visible = useMemo(
     () => focusKey ? series.filter((item) => item.key === focusKey) : series,
     [focusKey, series],
@@ -660,8 +676,8 @@ export function GroupFactorTrajectoryPanel() {
 }
 
 export function StockFactorTrajectoryPanel() {
-  const pending = useQuery({ queryKey: ['paper', 'pending-buys'], queryFn: () => paperApi.pendingBuys(), staleTime: 60_000, refetchInterval: 60_000 })
-  const positions = useQuery({ queryKey: ['paper', 'positions'], queryFn: paperApi.positions, staleTime: 60_000, refetchInterval: 60_000 })
+  const pending = useQuery({ queryKey: ['paper', 'pending-buys'], queryFn: () => paperApi.pendingBuys(), staleTime: 60_000 })
+  const positions = useQuery({ queryKey: ['paper', 'positions'], queryFn: paperApi.positions, staleTime: 60_000 })
   const [days, setDays] = useState<number>(10)
   const symbols = useMemo(() => activePaperTrajectorySymbols(pending.data, positions.data), [pending.data, positions.data])
   const query = useQuery({

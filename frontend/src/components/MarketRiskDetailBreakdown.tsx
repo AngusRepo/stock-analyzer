@@ -57,9 +57,14 @@ function clamp(value: number, min = 0, max = 100) {
   return Math.max(min, Math.min(max, value))
 }
 
+function signedLotsCompact(value: number | null) {
+  if (value == null) return '—'
+  return `${priceArrow(value)}${priceArrow(value) ? '' : ''}${value > 0 ? '+' : ''}${formatNumber(value, 0)}`
+}
+
 function signedAmount(value: number | null) {
   if (value == null) return '—'
-  return `${priceArrow(value)}${priceArrow(value) ? ' ' : ''}${value > 0 ? '+' : ''}${formatTwdCompact(value)}`
+  return `${priceArrow(value)}${value > 0 ? '+' : ''}${formatTwdCompact(value)}`
 }
 
 function signedLots(value: number | null) {
@@ -167,7 +172,7 @@ function FuturesOpenInterestBar({ rows }: { rows: FuturesInstitutionalRow[] }) {
         {segments.map((segment, idx) => {
           const y = 11 + idx * 18
           const signed = segment.signed ?? 0
-          const barW = hasAnyOi && signed !== 0 ? Math.max(6, Math.round((Math.abs(signed) / maxAbs) * 114)) : 0
+          const barW = hasAnyOi && signed !== 0 ? Math.max(6, Math.round((Math.abs(signed) / maxAbs) * 96)) : 0
           const x = signed >= 0 ? 180 : 180 - barW
           const fill = signed > 0 ? 'var(--up)' : signed < 0 ? 'var(--down)' : 'var(--text-3)'
           const labelX = signed >= 0 ? 174 : 186
@@ -225,26 +230,26 @@ function FuturesInstitutionRow({ row }: { row: FuturesInstitutionalRow }) {
   const netAmountK = asNumber(row.netOiAmountK)
   const dominant = netOi ?? netTrade ?? netAmountK
   return (
-    <div className="grid min-w-0 gap-1.5 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(66px,0.72fr)_repeat(4,minmax(0,1fr))] sm:items-center" data-net-direction={participantTone(dominant)}>
+    <div className="grid min-w-0 gap-2 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(54px,0.58fr)_repeat(3,minmax(0,1fr))_minmax(0,1.15fr)] sm:items-center" data-net-direction={participantTone(dominant)}>
       <div className="flex min-w-0 items-center gap-1.5">
         <span className={`h-2 w-2 shrink-0 rounded-full ${TONE_BAR[identityTone]}`} />
         <div className="whitespace-nowrap text-xs font-bold text-slate-100">{label}</div>
       </div>
       <FuturesMetricCell
-        label="未平倉"
-        value={signedLots(netOi)}
+        label="未平倉(口)"
+        value={signedLotsCompact(netOi)}
         tone={participantTone(netOi)}
         intensity={Math.abs(netOi ?? 0) / 800}
       />
       <FuturesMetricCell
-        label="未平倉差"
-        value={signedLots(netOiDelta)}
+        label="未平倉差(口)"
+        value={signedLotsCompact(netOiDelta)}
         tone={participantTone(netOiDelta)}
         intensity={Math.abs(netOiDelta ?? 0) / 80}
       />
       <FuturesMetricCell
-        label="交易淨口"
-        value={signedLots(netTrade)}
+        label="交易淨口(口)"
+        value={signedLotsCompact(netTrade)}
         tone={participantTone(netTrade)}
         intensity={Math.abs(netTrade ?? 0) / 220}
       />
@@ -327,11 +332,11 @@ export function MarketRiskDetailBreakdown({ risk, isLoading = false }: { risk: a
           <FuturesOpenInterestBar rows={view.rows} />
         </div>
 
-        <div className="mt-3 hidden grid-cols-[minmax(66px,0.72fr)_repeat(4,minmax(0,1fr))] gap-1.5 px-1 text-xs font-semibold text-muted-foreground sm:grid">
+        <div className="mt-3 hidden grid-cols-[minmax(54px,0.58fr)_repeat(3,minmax(0,1fr))_minmax(0,1.15fr)] gap-2 px-1 text-xs font-semibold text-muted-foreground sm:grid">
           <span>法人</span>
-          <span>未平倉</span>
-          <span>未平倉差</span>
-          <span>交易淨口</span>
+          <span>未平倉(口)</span>
+          <span>未平倉差(口)</span>
+          <span>交易淨口(口)</span>
           <span>未平倉淨額</span>
         </div>
 

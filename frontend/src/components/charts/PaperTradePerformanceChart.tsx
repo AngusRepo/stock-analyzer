@@ -97,7 +97,9 @@ function buildExecutionMarkers(orders: unknown = [], pendingBuys: unknown = [], 
     size: 0.65,
   } satisfies SeriesMarker<Time>))
 
-  return [...orderMarkers, ...pendingMarkers].slice(-80)
+  return [...orderMarkers, ...pendingMarkers]
+    .sort((a, b) => String(a.time).localeCompare(String(b.time)))
+    .slice(-80)
 }
 
 function chartOptions(width: number): DeepPartial<ChartOptions> {
@@ -122,6 +124,7 @@ function chartOptions(width: number): DeepPartial<ChartOptions> {
       borderColor: 'rgba(255, 255, 255, 0.035)',
       timeVisible: false,
       secondsVisible: false,
+      rightOffset: 3,
     },
     crosshair: {
       horzLine: { color: 'rgba(214, 168, 95, 0.42)' },
@@ -148,6 +151,7 @@ function EmptyPanel({ kind, message, code, onRetry }: { kind: 'loading' | 'empty
 
 export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBuys = [], loading, error, onRetry }: PaperTradePerformanceChartProps) {
   const [period, setPeriod] = useState<string>('ALL')
+  const [showTradeArrows, setShowTradeArrows] = useState(true)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<IChartApi | null>(null)
   const points = useMemo(() => buildPaperTradePerformancePoints(pnl, period), [period, pnl])
@@ -192,7 +196,7 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
       title: '模擬帳戶',
     })
     botSeries.setData(botLineData(points))
-    if (markers.length) createSeriesMarkers(botSeries, markers)
+    if (showTradeArrows && markers.length) createSeriesMarkers(botSeries, markers)
 
     chart.timeScale().fitContent()
     const resizeObserver = new ResizeObserver((entries) => {
@@ -206,7 +210,7 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
       chart.remove()
       chartRef.current = null
     }
-  }, [latest?.bot, loading, markers, points, visibleBenchmarks])
+  }, [latest?.bot, loading, markers, points, showTradeArrows, visibleBenchmarks])
 
   if (loading) return <EmptyPanel kind="loading" message="資產曲線載入中" />
   if (error && !points.length) return <EmptyPanel kind="error" message="資產曲線讀取失敗" code={error instanceof Error ? error.message : undefined} onRetry={onRetry} />
@@ -231,6 +235,19 @@ export default function PaperTradePerformanceChart({ pnl, orders = [], pendingBu
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          onClick={() => setShowTradeArrows((prev) => !prev)}
+          aria-pressed={showTradeArrows}
+          className={`rounded border px-2 py-0.5 text-xs transition-colors ${
+            showTradeArrows
+              ? 'border-primary/50 bg-primary/15 text-foreground'
+              : 'border-border bg-transparent text-muted-foreground hover:text-foreground'
+          }`}
+          title="切換是否於資產曲線疊加買賣與待買標記"
+        >
+          {showTradeArrows ? '隱藏交易箭頭' : '顯示交易箭頭'}
+        </button>
         <span className="text-muted-foreground" title="bot 與基準都從期間第一個資產紀錄日起算">起點 {start ? formatDateShort(start) : '—'}</span>
         <span className="inline-flex items-center gap-1">
           <span className="h-0.5 w-3" style={{ backgroundColor: (latest?.bot ?? 0) < 0 ? TW_COLORS.down : TW_COLORS.up }} />

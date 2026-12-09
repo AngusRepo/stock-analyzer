@@ -80,8 +80,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logoutMutation = useMutation({
     mutationFn: () => authApi.logout(),
-    onSettled: () => {
+    onMutate: () => {
       navigate('/', { replace: true })
+    },
+    onSettled: () => {
       clearCachedAuthMe()
       clearToken()
       qc.setQueryData(['auth', 'me'], null)

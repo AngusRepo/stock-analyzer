@@ -197,7 +197,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/pipeline/maturity', async (c) => {
   // /pipeline polled it every minute per open tab. Maturity evidence moves with the evening
   // chain and label jobs, so one shared 5-minute copy serves every viewer; ?fresh=1 rebuilds.
   const ttlSeconds = 300
-  const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('pipeline:maturity:v1', { date }),
+  const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('pipeline:maturity:v2', { date }),
     () => buildPipelineDecisionMaturityPacket(c.env, date), {
       ttlSeconds,
       bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),

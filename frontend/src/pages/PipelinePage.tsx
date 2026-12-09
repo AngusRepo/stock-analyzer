@@ -590,15 +590,15 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
     const risksFor = (symbol: string) => riskAuditList.filter((entry: any) => String(entry?.symbol ?? '') === symbol)
     for (const [symbol, target] of l4Selected) {
       const item = batch.get(symbol) ?? null
-      out.push({ symbol, name: item?.name ?? null, target, inL4Pool: true, item, risk: risksFor(symbol) })
+      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: true, item, risk: risksFor(symbol) })
     }
     for (const [symbol, item] of batch) {
       if (out.some((row) => row.symbol === symbol)) continue
       const target = plan?.targets[symbol] ?? null
-      out.push({ symbol, name: item?.name ?? null, target, inL4Pool: Boolean(target), item, risk: risksFor(symbol) })
+      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: Boolean(target), item, risk: risksFor(symbol) })
     }
     return out
-  }, [l4Selected, batch, plan, riskAuditList])
+  }, [l4Selected, batch, l4, plan, riskAuditList])
   const selectedRow = rows.find((row) => row.symbol === selectedSymbol) ?? rows[0] ?? null
 
   // 明日待買這一步：L4 選中的檔，哪些沒進待買批次、為什麼。
@@ -773,7 +773,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                 sub={<>R33 候選池預測 vs 5 日後實際 · {calibration.window.days} 個決策日{calibration.window.first_signal_date ? `（${formatDateShort(calibration.window.first_signal_date)}～${formatDateShort(calibration.window.last_signal_date)}）` : ''} · {calibration.total_n.toLocaleString('en-US')} 檔次</>}>
                 {calibration.groups.length
                   ? <EvCalibrationDotPlot packet={calibration} />
-                  : <DataState kind="empty" title={calibration.conclusion} hint={calibration.window.pending_signal_dates.length ? `5 日結果未出：${calibration.window.pending_signal_dates.map((d) => formatDateShort(d)).join('、')}` : undefined} />}
+                  : <DataState kind="empty" title={calibration.conclusion} hint={calibration.window.pending_signal_dates.length ? `成熟中：${calibration.window.pending_signal_dates.map((d) => formatDateShort(d)).join('、')}（訊號後第 5 個交易日收盤，約 22:30 計入）` : undefined} />}
               </Panel>
             )}
           </div>

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { isFixedVerificationFailure, maturityProgress, pipelineSourceErrorKind, routeCalibrationSplitCounts, unavailableStage } from './pipelineDecisionMaturity'
+import { isFixedVerificationFailure, l4TargetSymbolNamesSql, loadL4TargetSymbolNames, maturityProgress, pipelineSourceErrorKind, routeCalibrationSplitCounts, unavailableStage } from './pipelineDecisionMaturity'
 import {
   STRATEGY_ROUTE_MIN_TOTAL_DATES,
   STRATEGY_ROUTE_MIN_TRAIN_DATES,
@@ -196,7 +196,7 @@ test('pipeline maturity API preserves canonical lineage and explicit evidence fi
   // a packet built during a failed sub-read is not shared.
   const routeBody = routes.slice(routeStart, routes.indexOf('dashboardReadRoutes.get(', routeStart + 1))
   assert(routeBody.includes("Cache-Control', 'no-store, max-age=0"))
-  assert(routeBody.includes("workerReadCacheKey('pipeline:maturity:v1', { date })"))
+  assert(routeBody.includes("workerReadCacheKey('pipeline:maturity:v2', { date })"))
   assert(routeBody.includes('cacheable: (packet) => !packet.source_query_error_count'))
   assert.match(source, /source_query_error_count: queryErrors\.length \+ \(pairedNav\?\.status === 'unavailable'/)
   // Fixed validation states stay cacheable but visible; transient read failures keep the packet out of the cache.
@@ -300,4 +300,51 @@ test('maturity: a read failure is a source error kind, never a gate blocker carr
   const clean = unavailableStage('oof_redundancy', 'L1.25', 'O', '2026-11-27', 'src', ['strategy_route_nav_publication_or_execution_unverified'])
   assert.deepEqual(clean.blockers, ['strategy_route_nav_publication_or_execution_unverified'])
   assert.equal('source_errors' in clean, false)
+})
+
+test('L4 symbol_names resolves held/non-held plan targets via stocks symbol index and leaves missing symbols null without error', async () => {
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec(fs.readFileSync(path.join(process.cwd(), 'domain-schemas/core.sql'), 'utf8'))
+    const insertStock = db.prepare('INSERT INTO stocks(symbol, name, market) VALUES (?, ?, ?)')
+    insertStock.run('2330', '台積電', 'TWSE') // held position not in pending batch
+    insertStock.run('2454', '聯發科', 'TWSE') // non-held target not in pending batch
+
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${l4TargetSymbolNamesSql(3)}`)
+      .all('2330', '2454', '9999')
+      .map((row) => String(row.detail))
+    assert.ok(
+      plan.some((d) => /SEARCH stocks USING INDEX (?:sqlite_autoindex_stocks_1|idx_stocks_symbol) \(symbol=\?\)/.test(d)),
+      plan.join(' | '),
+    )
+    assert.ok(!plan.some((d) => /^SCAN stocks\b/.test(d)), plan.join(' | '))
+
+    let queryCount = 0
+    const fakeD1 = {
+      prepare(sql: string) {
+        let args: unknown[] = []
+        const stmt = {
+          bind(...values: unknown[]) { args = values; return stmt },
+          async all() {
+            queryCount += 1
+            return { results: db.prepare(sql).all(...(args as any[])), success: true }
+          },
+        }
+        return stmt
+      },
+    } as unknown as D1Database
+
+    // Simulate L4 plan targets: 2330 (held, current_weight > 0, not in pending batch),
+    // 2454 (non-held, current_weight = 0, not in pending batch), 9999 (missing from stocks).
+    const names = await loadL4TargetSymbolNames(fakeD1, ['2330', '2454', '9999', '2330'])
+    assert.deepEqual(names, { '2330': '台積電', '2454': '聯發科' })
+    assert.equal(names['9999'] ?? null, null)
+    assert.equal(queryCount, 1)
+
+    // Empty target list issues 0 DB queries and returns {}.
+    assert.deepEqual(await loadL4TargetSymbolNames(fakeD1, []), {})
+    assert.equal(queryCount, 1)
+  } finally {
+    db.close()
+  }
 })

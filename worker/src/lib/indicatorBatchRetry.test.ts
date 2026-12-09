@@ -49,8 +49,8 @@ function createMarketSqlite(): DatabaseSync {
   const marketDdl = readFileSync('domain-schemas/market.sql', 'utf8')
   const opsDdl = readFileSync('domain-migrations/ops/0001_ops_baseline.sql', 'utf8')
 
-  sql.exec(sliceSql(marketDdl, 'CREATE TABLE IF NOT EXISTS stock_prices', 'CREATE INDEX IF NOT EXISTS idx_prices_stock_date'))
-  sql.exec(sliceSql(marketDdl, 'CREATE TABLE IF NOT EXISTS technical_indicators', 'CREATE INDEX IF NOT EXISTS idx_ti_stock_date'))
+  sql.exec(sliceSql(marketDdl, 'CREATE TABLE IF NOT EXISTS stock_prices', 'UNIQUE(stock_id, date)'))
+  sql.exec(sliceSql(marketDdl, 'CREATE TABLE IF NOT EXISTS technical_indicators', 'UNIQUE(stock_id, date)'))
   sql.exec(sliceSql(marketDdl, 'CREATE INDEX IF NOT EXISTS idx_ti_date_stock', 'idx_ti_date_stock'))
   sql.exec(sliceSql(opsDdl, 'CREATE TABLE IF NOT EXISTS scheduler_locks', 'CREATE INDEX IF NOT EXISTS idx_scheduler_locks_owner_date'))
   sql.exec('CREATE TABLE stocks(id INTEGER PRIMARY KEY, symbol TEXT, market TEXT, name TEXT, in_current_watchlist INTEGER)')
@@ -418,9 +418,9 @@ test('(g) EXPLAIN QUERY PLAN for probe and price-read SQL uses index without SCA
     }
   }
 
-  verifyPlans('with idx_prices_stock_date')
-  sql.exec('DROP INDEX idx_prices_stock_date')
-  verifyPlans('without idx_prices_stock_date')
+  verifyPlans('without idx_prices_stock_date (post-0018)')
+  sql.exec('CREATE INDEX IF NOT EXISTS idx_prices_stock_date ON stock_prices(stock_id, date)')
+  verifyPlans('with idx_prices_stock_date (rollback)')
 })
 
 test('(h) computeAndStoreIndicators and prepareIndicatorUpsert rethrow D1 errors and treat <20 rows as null/no-op', async () => {

@@ -13,6 +13,7 @@ import {
   hasUnjoinedMatureSelectionMatches,
   evaluateStrategyPromotionGate,
   listStrategySpecsForLearning,
+  maxDrawdownFromDateReturns,
   projectStrategyReplacementCandidatePrefilters,
   projectStrategyReplacementDecisionSummary,
   projectStrategyReplacementRunEvidence,
@@ -1107,12 +1108,41 @@ runStrategyCandidateDailyFeatureHydrationTest().catch((error) => {
   assert(ledger[0].samples === 2, 'ledger should count reward samples')
   assert(ledger[0].hit_rate === 0.5, 'ledger should compute hit rate')
   assert(ledger[0].avg_return_pct === 0.005, 'ledger should compute average return')
-  assert(ledger[0].max_drawdown_pct === -0.01, 'ledger MDD should compound one equal-weight portfolio return per date')
+  assert(ledger[0].max_drawdown_pct === -0.001992, 'ledger MDD should use H-tranche equal-weight overlapping portfolio returns')
   const evidence = JSON.parse(ledger[0].evidence_json)
   assert(
-    evidence.max_drawdown_semantic === 'date_clustered_equal_weight_compounded_residual_return_v1',
-    'ledger evidence should expose the date-clustered compounded MDD semantic',
+    evidence.max_drawdown_semantic === 'date_clustered_equal_weight_h_tranche_compounded_residual_return_v2',
+    'ledger evidence should expose the H-tranche date-clustered compounded MDD semantic',
   )
+  assert(
+    evidence.max_drawdown_tranche_count === 5,
+    'ledger evidence should record the tranche count derived from horizonDays',
+  )
+  const ledgerH1 = buildStrategyRewardLedgerRows([
+    {
+      date: '2026-05-15',
+      symbol: '2330',
+      strategy_id: 'trend_following_seed_v1',
+      strategy_version: 'strategy-spec-v1',
+      strategy_status: 'shadow',
+      alpha_bucket: 'trend_following',
+      market_segment: 'LISTED',
+      absolute_return_net: 0.02,
+      residual_return_net: 0.02,
+    },
+    {
+      date: '2026-05-16',
+      symbol: '2317',
+      strategy_id: 'trend_following_seed_v1',
+      strategy_version: 'strategy-spec-v1',
+      strategy_status: 'shadow',
+      alpha_bucket: 'trend_following',
+      market_segment: 'LISTED',
+      absolute_return_net: -0.01,
+      residual_return_net: -0.01,
+    },
+  ], { nowIso: '2026-05-19T00:00:00.000Z', horizonDays: 1 })
+  assert(ledgerH1[0].max_drawdown_pct === -0.01, 'horizonDays=1 ledger MDD should reduce to standard daily compounding')
 }
 
 {
@@ -1133,7 +1163,41 @@ runStrategyCandidateDailyFeatureHydrationTest().catch((error) => {
       absolute_return_net: -0.1, residual_return_net: -0.1,
     },
   ])
-  assert(ledger[0].max_drawdown_pct === -0.1, 'same-day symbols must be equal-weighted before chronological drawdown')
+  assert(ledger[0].max_drawdown_pct === -0.02, 'same-day symbols must be equal-weighted before 5-tranche chronological drawdown')
+}
+
+{
+  // Exact H-tranche MDD unit tests across horizonDays = 1, 3, 5, 10
+  assert(maxDrawdownFromDateReturns([], 5) === null, 'empty return series should return null MDD')
+  // H=1 reduces identically to standard daily compounding
+  const dailySeries = [0.02, -0.05, 0.01, -0.10]
+  assert(maxDrawdownFromDateReturns(dailySeries, 1) === -0.13645, 'H=1 MDD should equal standard daily compounding')
+  // Uniform -10% across H consecutive dates hits all H tranches once => exact -10% MDD
+  for (const h of [1, 3, 5, 10]) {
+    const uniformLoss = Array.from({ length: h }, () => -0.1)
+    assert(
+      maxDrawdownFromDateReturns(uniformLoss, h) === -0.1,
+      `H=${h} uniform -10% over ${h} days must equal exact -0.1 MDD`,
+    )
+  }
+  // H=10 over only 5 days of -10% impacts half the tranches => exact -5% MDD
+  assert(
+    maxDrawdownFromDateReturns(Array.from({ length: 5 }, () => -0.1), 10) === -0.05,
+    'H=10 over 5 consecutive -10% days must equal exact -0.05 MDD',
+  )
+  // Multi-cycle hand-calculated 5-tranche MDD (wraps across tranches i >= 5):
+  // peak NAV = 1.040 at i=1, trough NAV = 0.936 at i=5 => 0.936 / 1.040 - 1 = -0.1
+  assert(
+    maxDrawdownFromDateReturns([0.10, 0.10, -0.10, -0.10, -0.10, -0.20, 0.05], 5) === -0.1,
+    '5-tranche MDD must match exact hand-calculated multi-cycle value',
+  )
+  // H=3 hand-calculated wrapping MDD:
+  // i=0 (+0.3): [1.3,1,1] nav=1.1 peak=1.1; i=1 (-0.3): [1.3,0.7,1] nav=1.0 dd=-0.090909;
+  // i=2 (-0.3): [1.3,0.7,0.7] nav=0.9 dd=-0.181818; i=3 (-0.1): [1.17,0.7,0.7] nav=0.856667 dd=-0.221212
+  assert(
+    maxDrawdownFromDateReturns([0.3, -0.3, -0.3, -0.1], 3) === -0.221212,
+    '3-tranche MDD must match exact hand-calculated value',
+  )
 }
 
 {
@@ -1156,10 +1220,67 @@ runStrategyCandidateDailyFeatureHydrationTest().catch((error) => {
   assert(daily[0].date_portfolio_return === 0.01, 'daily projection must equal-weight same-date rewards')
   assert(daily[0].reward_refresh_run_id === 'refresh-v1', 'daily projection must retain refresh lineage')
 
-  const stable = summarizeDateClusteredReturns(Array.from({ length: 12 }, (_, index) => 0.01 + index * 0.0001))
+  const stableSeries = Array.from({ length: 12 }, (_, index) => 0.01 + index * 0.0001)
+  const stable = summarizeDateClusteredReturns(stableSeries, 5)
   assert(stable.mean != null && stable.mean > 0, 'date-clustered mean should retain positive edge')
-  assert(stable.lcb90 != null && stable.lcb90 > 0, 'stable cross-date edge should have a positive one-sided LCB')
-  assert(summarizeDateClusteredReturns([0.01]).lcb90 == null, 'one date must not manufacture confidence')
+  assert(stable.lcb90 != null && stable.lcb90 > 0, 'stable cross-date edge should have a positive one-sided HAC90 LCB')
+  assert(summarizeDateClusteredReturns([0.01], 5).lcb90 == null, 'one date must not manufacture confidence')
+  assert(summarizeDateClusteredReturns([], 5).mean == null && summarizeDateClusteredReturns([], 5).lcb90 == null, 'empty series should return null stats')
+
+  // H=1 reduces identically to standard i.i.d. sample variance LCB90
+  const iidSample = [0.02, -0.01, 0.03, 0.00, 0.015, -0.005, 0.025, 0.01]
+  const iidMean = iidSample.reduce((sum, v) => sum + v, 0) / iidSample.length
+  const iidVar = iidSample.reduce((sum, v) => sum + (v - iidMean) ** 2, 0) / (iidSample.length - 1)
+  const expectedIidLcb90 = Math.round((iidMean - 1.281551565545 * Math.sqrt(iidVar / iidSample.length)) * 1e6) / 1e6
+  const h1Stats = summarizeDateClusteredReturns(iidSample, 1)
+  assert(h1Stats.lcb90 === expectedIidLcb90, 'horizonDays=1 must reduce identically to i.i.d. variance LCB90')
+
+  // Positively autocorrelated overlapping 5-day sums: HAC90 widens SE (lowers LCB90) as horizonDays grows
+  const dailyShocks = Array.from({ length: 24 }, (_, idx) => 0.001 + 0.012 * Math.sin((idx + 1) * 0.55))
+  const overlapping5d = Array.from({ length: 20 }, (_, idx) => (
+    dailyShocks[idx] + dailyShocks[idx + 1] + dailyShocks[idx + 2] + dailyShocks[idx + 3] + dailyShocks[idx + 4]
+  ))
+  const hac1 = summarizeDateClusteredReturns(overlapping5d, 1)
+  const hac3 = summarizeDateClusteredReturns(overlapping5d, 3)
+  const hac5 = summarizeDateClusteredReturns(overlapping5d, 5)
+  const hac10 = summarizeDateClusteredReturns(overlapping5d, 10)
+  assert(
+    hac1.mean === hac3.mean && hac3.mean === hac5.mean && hac5.mean === hac10.mean,
+    'mean must not depend on horizonDays',
+  )
+  assert(
+    hac1.lcb90 != null && hac3.lcb90 != null && hac5.lcb90 != null && hac10.lcb90 != null,
+    'HAC90 LCB must be finite for all tested horizons',
+  )
+  assert(
+    hac5.lcb90 < hac3.lcb90 && hac3.lcb90 < hac1.lcb90,
+    'positive lag-1..4 autocorrelation must widen HAC SE and lower LCB90 (H=5 < H=3 < H=1)',
+  )
+  // Exact manual Bartlett Newey-West verification for H=5 (maxLag=4)
+  const n = overlapping5d.length
+  const mu = overlapping5d.reduce((sum, v) => sum + v, 0) / n
+  const e = overlapping5d.map((v) => v - mu)
+  let manualLrv = e.reduce((sum, v) => sum + v * v, 0) / (n - 1)
+  for (let lag = 1; lag <= 4; lag += 1) {
+    let cov = 0
+    for (let t = lag; t < n; t += 1) cov += e[t] * e[t - lag]
+    manualLrv += 2 * (1 - lag / 5) * (cov / (n - 1))
+  }
+  const expectedHac5Lcb90 = Math.round((mu - 1.281551565545 * Math.sqrt(manualLrv / n)) * 1e6) / 1e6
+  assert(hac5.lcb90 === expectedHac5Lcb90, 'H=5 HAC90 LCB must match exact Bartlett Newey-West formula')
+
+  // Negative autocorrelation / tiny sample safety floor: finite, non-NaN, and never narrower than i.i.d.
+  const alternating = [0.02, -0.02, 0.02, -0.02, 0.02, -0.02]
+  const altH1 = summarizeDateClusteredReturns(alternating, 1)
+  const altH5 = summarizeDateClusteredReturns(alternating, 5)
+  assert(
+    altH5.lcb90 != null && Number.isFinite(altH5.lcb90) && altH5.lcb90 === altH1.lcb90,
+    'negative autocovariance must floor cleanly at i.i.d. variance without manufacturing extra confidence',
+  )
+  const tiny = summarizeDateClusteredReturns([0.03, -0.01], 10)
+  assert(tiny.lcb90 != null && Number.isFinite(tiny.lcb90) && tiny.lcb90 <= tiny.mean!, 'tiny sample with H > n must stay finite')
+  const constant = summarizeDateClusteredReturns([0.01, 0.01, 0.01, 0.01, 0.01], 5)
+  assert(constant.mean === 0.01 && constant.lcb90 === 0.01, 'constant series must have zero SE and lcb90 === mean')
 }
 
 {

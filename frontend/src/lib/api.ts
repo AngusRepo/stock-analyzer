@@ -976,6 +976,7 @@ export type StrategyLearningResponse = {
       reward_owner: 'selection_edge_v4' | 's12_execution_replay_v3_net'
       reward_unit: 'return_fraction' | 'r_multiple'
       reward_cost_basis: 'net_after_roundtrip_cost'
+      horizon_days?: number
       decisions: number
       evaluable_decisions: number
       unavailable_decisions: number

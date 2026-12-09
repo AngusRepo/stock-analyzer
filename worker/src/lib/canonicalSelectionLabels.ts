@@ -7,6 +7,7 @@ export const CANONICAL_SELECTION_LABEL_SCHEMA_VERSION = 'canonical-strategy-sele
 export const CANONICAL_SELECTION_ADJUSTMENT_SOURCE =
   'price_horizon_labels_v1:finlab_canonical_adjusted_price_lineage_v4'
 export const CANONICAL_SELECTION_ROUNDTRIP_COST_BPS = 18
+export const CANONICAL_SELECTION_HORIZON_DAYS = 5
 
 interface ReferenceRow {
   signal_date: string

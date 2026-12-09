@@ -32,7 +32,8 @@ assert(
 )
 
 assert(
-  updateOrchestrator.includes("computeAndStoreIndicators(databaseForDataDomain(env, 'market'), stock.id)"),
+  updateOrchestrator.includes('prepareIndicatorUpsert(') &&
+    updateOrchestrator.includes('.batch('),
   'market data queue must compute indicators for the update universe',
 )
 
@@ -100,9 +101,10 @@ assert(
 )
 
 assert(
-  updateOrchestrator.includes('loadPriceMetadataForBatch') &&
-    updateOrchestrator.includes('GROUP BY stock_id'),
-  'queue update must batch price-count metadata instead of counting per stock',
+  updateOrchestrator.includes('loadThinWatchlistStockIds') &&
+    updateOrchestrator.includes('LIMIT 1 OFFSET 19') &&
+    !updateOrchestrator.includes('loadPriceMetadataForBatch'),
+  'queue update must probe only watchlist price depth instead of counting the whole universe',
 )
 
 assert(

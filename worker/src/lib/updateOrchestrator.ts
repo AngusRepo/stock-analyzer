@@ -35,7 +35,7 @@ import {
 } from './historicalLearningLineageGuard'
 import { checkAlerts } from './localMaintenance'
 import { crawlAndStoreNews } from './news'
-import { computeAndStoreIndicators } from './technicalIndicators'
+import { prepareIndicatorUpsert } from './technicalIndicators'
 import { fetchAndStoreStockData } from '../routes/stocks'
 import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDataReadiness'
 import { runRegimeCompute } from './controllerDailyWorkflows'
@@ -1267,11 +1267,6 @@ type UpdateStockRow = {
   in_current_watchlist?: number | null
 }
 
-type PriceMetadata = {
-  count: number
-  latestDate: string | null
-}
-
 type OfficialSupplementalFetchMode = 'fallback' | 'always' | 'disabled'
 
 export type FinLabLegacyMarketDataSyncSummary = {
@@ -1635,32 +1630,39 @@ async function runBounded<T>(
   await Promise.all(workers)
 }
 
-async function loadPriceMetadataForBatch(
-  db: D1Database,
-  stockIds: number[],
-): Promise<Map<number, PriceMetadata>> {
-  const meta = new Map<number, PriceMetadata>()
-  const uniqueIds = [...new Set(stockIds.filter((id) => Number.isFinite(id)))]
-  for (const id of uniqueIds) meta.set(id, { count: 0, latestDate: null })
-  if (!uniqueIds.length) return meta
+// Only watchlist stocks call fetchAndStoreStockData; existence of the 20th row is equivalent to count >= 20.
+export const WATCHLIST_PRICE_DEPTH_PROBE_SQL =
+  'SELECT stock_id FROM stock_prices WHERE stock_id=? ORDER BY date LIMIT 1 OFFSET 19'
 
-  for (let i = 0; i < uniqueIds.length; i += 80) {
-    const chunk = uniqueIds.slice(i, i + 80)
-    const placeholders = chunk.map(() => '?').join(',')
-    const { results } = await db.prepare(
-      `SELECT stock_id, COUNT(*) AS cnt, MAX(date) AS latest_date
-         FROM stock_prices
-        WHERE stock_id IN (${placeholders})
-        GROUP BY stock_id`,
-    ).bind(...chunk).all<{ stock_id: number; cnt: number; latest_date: string | null }>()
-    for (const row of results ?? []) {
-      meta.set(Number(row.stock_id), {
-        count: Number(row.cnt ?? 0),
-        latestDate: row.latest_date ?? null,
-      })
+export async function loadThinWatchlistStockIds(
+  db: D1Database,
+  stocks: Array<{ id: number; in_current_watchlist?: number | null }>,
+): Promise<Set<number>> {
+  const thin = new Set<number>()
+  const watchlistIds = [...new Set(
+    stocks
+      .filter((stock) => Number(stock.in_current_watchlist ?? 0) === 1)
+      .map((stock) => Number(stock.id))
+      .filter((id) => Number.isFinite(id)),
+  )]
+  if (!watchlistIds.length) return thin
+
+  const results = await db.batch(
+    watchlistIds.map((id) => db.prepare(WATCHLIST_PRICE_DEPTH_PROBE_SQL).bind(id)),
+  )
+  if (!Array.isArray(results) || results.length !== watchlistIds.length) {
+    throw new Error(`indicator_price_probe_incomplete:${Array.isArray(results) ? results.length : 0}/${watchlistIds.length}`)
+  }
+  for (let i = 0; i < watchlistIds.length; i++) {
+    if (results[i]?.success === false) {
+      throw new Error(`indicator_price_probe_failed:stock_id=${watchlistIds[i]}`)
+    }
+    const rows = results[i]?.results
+    if (!Array.isArray(rows) || rows.length === 0) {
+      thin.add(watchlistIds[i])
     }
   }
-  return meta
+  return thin
 }
 
 export async function runBulkFetch(env: Bindings, force = false, runDate?: string): Promise<string> {
@@ -5615,22 +5617,23 @@ export async function processUpdateBatch(
 
   console.log(`[Queue] Update batch: ${currentBatch.length} stocks (cursor=${cursor}, shard=${shardIndex + 1}/${shardCount}, hasMore=${hasMore})`)
 
-  const priceMetaByStockId = await loadPriceMetadataForBatch(
-    databaseForDataDomain(env, 'market'),
-    currentBatch.map((stock) => Number(stock.id)),
-  )
+  const marketDb = databaseForDataDomain(env, 'market')
+  const thinWatchlistStockIds = await loadThinWatchlistStockIds(marketDb, currentBatch)
   const watchlistNewsStocks: UpdateStockRow[] = []
   const failedStockIds: number[] = []
+  const preparedUpserts: Array<{ stockId: number; stmt: D1PreparedStatement } | null> =
+    new Array(currentBatch.length).fill(null)
 
-  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock) => {
+  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock, index) => {
     try {
-      const priceMeta = priceMetaByStockId.get(Number(stock.id))
-
-      if ((priceMeta?.count ?? 0) < 20 && Number(stock.in_current_watchlist ?? 0) === 1) {
-        await fetchAndStoreStockData(databaseForDataDomain(env, 'market'), env.KV, stock, env.FINMIND_TOKEN)
+      if (thinWatchlistStockIds.has(Number(stock.id))) {
+        await fetchAndStoreStockData(marketDb, env.KV, stock, env.FINMIND_TOKEN)
       }
 
-      await computeAndStoreIndicators(databaseForDataDomain(env, 'market'), stock.id)
+      const stmt = await prepareIndicatorUpsert(marketDb, stock.id)
+      if (stmt) {
+        preparedUpserts[index] = { stockId: Number(stock.id), stmt }
+      }
       if (Number(stock.in_current_watchlist ?? 0) === 1) {
         watchlistNewsStocks.push({
           id: stock.id,
@@ -5645,6 +5648,35 @@ export async function processUpdateBatch(
       console.error(`[Queue] Failed ${stock.symbol}:`, e)
     }
   })
+
+  const upsertsToWrite = preparedUpserts.filter(
+    (entry): entry is { stockId: number; stmt: D1PreparedStatement } => entry !== null,
+  )
+  if (upsertsToWrite.length > 0) {
+    const writeStockIds = upsertsToWrite.map((entry) => entry.stockId).sort((a, b) => a - b)
+    let writeResults: D1Result[]
+    try {
+      writeResults = await marketDb.batch(upsertsToWrite.map((entry) => entry.stmt))
+    } catch (e) {
+      throw new Error(
+        `indicator_batch_write_failed:${writeStockIds.length}:stock_ids=${writeStockIds.join(',')}`,
+        { cause: e },
+      )
+    }
+    if (
+      !Array.isArray(writeResults)
+      || writeResults.length !== upsertsToWrite.length
+      || writeResults.some((row) => row?.success !== true)
+    ) {
+      const ackCause = new Error(
+        `indicator_batch_write_ack_incomplete:${Array.isArray(writeResults) ? writeResults.length : 0}/${upsertsToWrite.length}`,
+      )
+      throw new Error(
+        `indicator_batch_write_failed:${writeStockIds.length}:stock_ids=${writeStockIds.join(',')}`,
+        { cause: ackCause },
+      )
+    }
+  }
 
   // Do not advance the shard past failed stocks; retain the existing message failure policy.
   if (failedStockIds.length) {

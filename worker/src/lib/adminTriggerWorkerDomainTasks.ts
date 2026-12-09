@@ -1760,6 +1760,11 @@ export function buildAdminWorkerDomainTaskMap(
       return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
     },
     'us-leading': async () => {
+      c.executionCtx.waitUntil((async () => {
+        const { refreshUsdTwdRate } = await import('./usdTwdRate')
+        const r = await refreshUsdTwdRate(c.env)
+        if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
+      })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')

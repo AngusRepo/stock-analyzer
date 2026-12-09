@@ -236,19 +236,19 @@ test('resolveUsdTwd (e): KV > FinLab world_index > null priority', () => {
 })
 
 test('source isolation & wiring contracts (f)', () => {
-  const cronSrc = readFileSync('src/lib/cronWorkerDomainTasks.ts', 'utf8')
-  const branchStart = cronSrc.indexOf("if (cron === '30 22 * * SUN-THU')")
-  const branchEnd = cronSrc.indexOf("if (cron === '45 22 * * SUN-THU')", branchStart)
-  assert.ok(branchStart >= 0 && branchEnd > branchStart, '30 22 * * SUN-THU branch must exist')
-  const branch = cronSrc.slice(branchStart, branchEnd)
-  assert.ok(branch.includes('refreshUsdTwdRate'), '06:30 cron branch must invoke refreshUsdTwdRate')
-  assert.ok(branch.includes('ctx.waitUntil'), '06:30 cron branch must isolate FX refresh via ctx.waitUntil')
-
-  const usLeadingClosureStart = branch.indexOf("runWithLog('us-leading'")
-  const usLeadingClosureEnd = branch.indexOf('    })', usLeadingClosureStart)
-  assert.ok(usLeadingClosureStart >= 0 && usLeadingClosureEnd > usLeadingClosureStart)
-  const usLeadingClosure = branch.slice(usLeadingClosureStart, usLeadingClosureEnd)
-  assert.ok(!usLeadingClosure.includes('usdTwd'), 'us-leading closure must not contain usdTwd')
+  const adminTriggerSrc = readFileSync('src/lib/adminTriggerWorkerDomainTasks.ts', 'utf8')
+  const handlerStart = adminTriggerSrc.indexOf("'us-leading': async () => {")
+  const handlerEnd = adminTriggerSrc.indexOf('    adapt: async () => {', handlerStart)
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, "'us-leading' admin trigger handler must exist")
+  const handler = adminTriggerSrc.slice(handlerStart, handlerEnd)
+  assert.ok(handler.includes('refreshUsdTwdRate'), "'us-leading' admin trigger handler must invoke refreshUsdTwdRate")
+  assert.ok(handler.includes('c.executionCtx.waitUntil'), "'us-leading' admin trigger handler must isolate FX refresh via waitUntil")
+  assert.ok(
+    handler.includes("r.status !== 'yahoo'") && handler.includes("console.warn('[usd-twd] refresh failed:'"),
+    "'us-leading' admin trigger handler must warn when refreshUsdTwdRate returns non-yahoo status",
+  )
+  assert.ok(!handler.includes('await c.executionCtx.waitUntil'), 'waitUntil must not be awaited so us-leading duration/summary stay unchanged')
+  assert.ok(handler.includes('return signal'), "'us-leading' handler must preserve its original return value")
 
   const usLeadingSrc = readFileSync('src/lib/usLeading.ts', 'utf8')
   assert.ok(!usLeadingSrc.includes('TWD'), 'usLeading.ts must not mention TWD')

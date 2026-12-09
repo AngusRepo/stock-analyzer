@@ -98,10 +98,6 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
       await ensurePremarketEventChain(env,twTodayStr)
       return signal ? `SOX ${((signal.sox_return ?? 0) * 100).toFixed(1)}% | ${signal.sentiment}` : 'us-leading failed'
     })
-    ctx.waitUntil((async () => {
-      const { refreshUsdTwdRate } = await import('./usdTwdRate')
-      await refreshUsdTwdRate(env)
-    })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
     return true
   }
 

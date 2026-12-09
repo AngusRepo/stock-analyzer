@@ -5,8 +5,8 @@ import { readPairedNavSnapshotRaw } from './pairedNavSnapshotRead'
  */
 import { verifyNavPromotionEvidence, originalNavComparisonContext, navJournalFrontierGuard } from './pairedNavPromotionEvidence'
 import { verifyNavCurrentContext, verifyNavFormalBaseline, navPointerCompareAndSwapGuard, type NavCurrentConfigReader } from './pairedNavPromotionContext'
-import { setTradingConfig, validateTradingConfig } from './tradingConfig'
-import { preserveStrategyGovernanceBlock } from './strategyGovernanceConfig'
+import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
+import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
 import { hydrateExpectedReturnConfigFromPointers } from './expectedReturnServingRegistry'
 import { resolveExpectedReturnServingState } from './expectedReturnServingState'
 import { loadExpectedReturnForwardGuard } from './expectedReturnForwardGuard'
@@ -287,7 +287,7 @@ export async function projectOpbNavChampion(db: D1Database, kv: KVNamespace,
   const errors = validateTradingConfig(config as any)
   if (errors.length) fail(`projection_config_invalid:${errors.join(',')}`)
   const previousRaw = await kv.get('trading:config', 'json')
-  const rawTarget = await preserveStrategyGovernanceBlock(kv, config)
+  const rawTarget = preserveStrategyGovernanceFromRaw(previousRaw, config)
   const verifyCurrent = async () => {
     await assertCurrent()
     if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('control_config_changed')
@@ -302,6 +302,7 @@ export async function projectOpbNavChampion(db: D1Database, kv: KVNamespace,
     await assertCurrent()
     if (!same(await kv.get('trading:config', 'json'), previousRaw)) fail('projection_config_raced')
   })
+  invalidateConfigCache()
   // A dropped write, lost ACK or changed serving baseline is not closure.
   if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('projection_readback_mismatch')
   await assertCurrent()

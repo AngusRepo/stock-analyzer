@@ -30,6 +30,7 @@ import {
 } from './strategyGovernanceConfig'
 import {
   DEFAULT_TRADING_CONFIG,
+  getTradingConfig,
   invalidateConfigCache,
   setChallenger,
   setTradingConfig,
@@ -285,20 +286,34 @@ test('readStrategyGovernanceConfig fails closed on missing, malformed, extra-key
   )
 })
 
-test('preserveStrategyGovernanceBlock preserves verbatim, overwrites stale block, and is no-op when absent', async () => {
+test('preserveStrategyGovernanceBlock strictly mirrors live raw KV (preserves, replaces stale, strips when absent, no-op when both absent)', async () => {
   const kv = new FakeKV()
-  const candidate = { a: 1 }
+  const cleanCandidate = { a: 1 }
 
-  // Absent trading:config -> returns candidate unchanged
-  assert.equal(await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, candidate), candidate)
-  assert.equal(STRATEGY_GOVERNANCE_CONFIG_KEY in candidate, false)
+  // 1) Live raw absent (no trading:config) + clean input -> same reference (Phase 0 no-op)
+  assert.equal(await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, cleanCandidate), cleanCandidate)
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanCandidate, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
 
-  // Present trading:config without strategyGovernance -> returns candidate unchanged
+  // 2) Live raw absent (no trading:config) + input carries strategyGovernance -> stripped onto shallow copy without mutating input
+  const callerInjected = { a: 1, strategyGovernance: STALE_GOVERNANCE }
+  const strippedNoKey = await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, callerInjected)
+  assert.notEqual(strippedNoKey, callerInjected)
+  assert.equal(Object.prototype.hasOwnProperty.call(strippedNoKey, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.deepEqual(strippedNoKey, { a: 1 })
+  assert.deepEqual(callerInjected.strategyGovernance, STALE_GOVERNANCE, 'input object must not be mutated')
+
+  // 3) Present trading:config without strategyGovernance + clean input -> same reference
   await kv.put('trading:config', JSON.stringify(makeBaseTradingConfig()))
-  assert.equal(await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, candidate), candidate)
-  assert.equal(STRATEGY_GOVERNANCE_CONFIG_KEY in candidate, false)
+  assert.equal(await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, cleanCandidate), cleanCandidate)
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanCandidate, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
 
-  // Present trading:config with strategyGovernance -> shallow copy with cloned block, overwrites stale
+  // 4) Present trading:config without strategyGovernance + input carries strategyGovernance -> stripped without mutating input
+  const strippedEmptyRaw = await preserveStrategyGovernanceBlock(kv as unknown as KVNamespace, callerInjected)
+  assert.notEqual(strippedEmptyRaw, callerInjected)
+  assert.equal(Object.prototype.hasOwnProperty.call(strippedEmptyRaw, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.deepEqual(callerInjected.strategyGovernance, STALE_GOVERNANCE, 'input object must not be mutated')
+
+  // 5) Present trading:config with strategyGovernance -> shallow copy with cloned live block, replaces stale without mutating input
   await kv.put('trading:config', JSON.stringify({
     ...makeBaseTradingConfig(),
     strategyGovernance: APPROVED_GOVERNANCE,
@@ -309,10 +324,38 @@ test('preserveStrategyGovernanceBlock preserves verbatim, overwrites stale block
   assert.deepEqual(preserved.strategyGovernance, APPROVED_GOVERNANCE)
   assert.deepEqual(staleCandidate.strategyGovernance, STALE_GOVERNANCE, 'input object must not be mutated')
 
-  // Pure helper mirrors KV behavior
-  const pure = preserveStrategyGovernanceFromRaw({ strategyGovernance: APPROVED_GOVERNANCE }, { x: 2 })
-  assert.deepEqual(pure, { x: 2, strategyGovernance: APPROVED_GOVERNANCE })
+  // 6) Pure helper preserveStrategyGovernanceFromRaw mirrors all cases
+  const rawWithGov = { strategyGovernance: { ...APPROVED_GOVERNANCE } }
+  const pureReplaced = preserveStrategyGovernanceFromRaw(rawWithGov, staleCandidate)
+  assert.notEqual(pureReplaced, staleCandidate)
+  assert.deepEqual(pureReplaced.strategyGovernance, APPROVED_GOVERNANCE)
+  assert.notEqual(pureReplaced.strategyGovernance, rawWithGov.strategyGovernance, 'must deep-clone live raw block')
+  assert.deepEqual(staleCandidate.strategyGovernance, STALE_GOVERNANCE)
+
+  for (const absentRaw of [null, undefined, 'not-an-object', [], {}, { strategyGovernance: undefined }]) {
+    assert.equal(preserveStrategyGovernanceFromRaw(absentRaw, cleanCandidate), cleanCandidate)
+    const stripped = preserveStrategyGovernanceFromRaw(absentRaw, callerInjected)
+    assert.notEqual(stripped, callerInjected)
+    assert.equal(Object.prototype.hasOwnProperty.call(stripped, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+    assert.deepEqual(callerInjected.strategyGovernance, STALE_GOVERNANCE)
+  }
 })
+
+async function assertIsolateCacheCleanAndRawPreserved(
+  kv: FakeKV,
+  expectedGovernance: StrategyGovernanceConfig,
+  label: string,
+) {
+  const raw = await kv.get('trading:config', 'json') as Record<string, any>
+  assert.deepEqual(raw.strategyGovernance, expectedGovernance, `${label}: raw KV must preserve strategyGovernance`)
+  // B1: non-bypassed getTradingConfig(kv) immediately after write must never leak strategyGovernance from isolate cache
+  const cachedConfig = await getTradingConfig(kv as unknown as KVNamespace) as Record<string, any>
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(cachedConfig, STRATEGY_GOVERNANCE_CONFIG_KEY),
+    false,
+    `${label}: un-bypassed getTradingConfig(kv) must not leak strategyGovernance from isolate cache`,
+  )
+}
 
 // ─── 2. Contract tests for Paths 1–8 (Admin Routes) ─────────────────────────
 
@@ -358,7 +401,7 @@ test('Path 1: POST /api/admin/optuna-push preserves strategyGovernance on both p
   assert.equal(prodRes.status, 200)
   const prodStored = await kv.get('trading:config', 'json') as any
   assert.equal(prodStored.rrg.leadingBonus, 0.15)
-  assert.deepEqual(prodStored.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 1 optuna-push prod')
 })
 
 test('Path 2: PUT /api/admin/config rejects strategyGovernance in body (400) and preserves live raw block otherwise', async (t) => {
@@ -398,7 +441,7 @@ test('Path 2: PUT /api/admin/config rejects strategyGovernance in body (400) and
   assert.equal(okRes.status, 200)
   const stored = await kv.get('trading:config', 'json') as any
   assert.equal(stored.rrg.leadingBonus, 0.18)
-  assert.deepEqual(stored.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 2 PUT /api/admin/config')
 })
 
 test('Path 3: POST /api/admin/config/expected-return/promote preserves strategyGovernance and passes readback', async (t) => {
@@ -488,7 +531,7 @@ test('Path 3: POST /api/admin/config/expected-return/promote preserves strategyG
 
   const stored = await kv.get('trading:config', 'json') as any
   assert.equal(stored.ensemble_v2.l4AlphaEv.model_version, artifact.model_version)
-  assert.deepEqual(stored.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 3 expected-return/promote')
 })
 
 test('Path 4 & 5: push-defaults and repair-critical-defaults both preserve strategyGovernance', async (t) => {
@@ -508,7 +551,7 @@ test('Path 4 & 5: push-defaults and repair-critical-defaults both preserve strat
     body: JSON.stringify({ override_reason: 'phase0 push-defaults check' }),
   }, env)
   assert.equal(pushRes.status, 200)
-  assert.deepEqual((await kv.get('trading:config', 'json') as any).strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 4 push-defaults')
 
   // Path 5: repair-critical-defaults (drifted dailyBuyLimit -> needsRepair=true)
   invalidateConfigCache()
@@ -529,7 +572,7 @@ test('Path 4 & 5: push-defaults and repair-critical-defaults both preserve strat
   assert.equal(repairBody.mode, 'persisted')
   const repairedStored = await kv.get('trading:config', 'json') as any
   assert.equal(repairedStored.position.dailyBuyLimit, 800_000)
-  assert.deepEqual(repairedStored.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 5 repair-critical-defaults')
 })
 
 test('Path 6 & 7: config/promote and config/restore preserve live strategyGovernance even from pre-seed or stale payloads', async (t) => {
@@ -580,7 +623,7 @@ test('Path 6 & 7: config/promote and config/restore preserve live strategyGovern
   assert.equal(promoteRes.status, 200)
   const afterPromote = await kv.get('trading:config', 'json') as any
   assert.equal(afterPromote.rrg.leadingBonus, 0.21)
-  assert.deepEqual(afterPromote.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 6 config/promote')
 
   // Path 7: POST /api/admin/config/restore (restoring pre-seed snapshot without strategyGovernance)
   const restoreRes = await adminConfigWorkflowRoutes.request('/api/admin/config/restore', {
@@ -597,7 +640,7 @@ test('Path 6 & 7: config/promote and config/restore preserve live strategyGovern
   assert.equal(restoreBody.mode, 'restored')
   const afterRestore = await kv.get('trading:config', 'json') as any
   assert.equal(afterRestore.rrg.leadingBonus, 0.09)
-  assert.deepEqual(afterRestore.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 7 config/restore')
   const restoreSnap = await kv.get(restoreBody.new_snapshot_id, 'json') as any
   assert.equal(restoreSnap.meta.source, 'restore')
   assert.equal(restoreSnap.meta.push_id, preSeedSnap.snapshotId)
@@ -635,7 +678,7 @@ test('Path 8: POST /api/admin/config/challenger/promote_to_prod preserves live s
   assert.equal(res.status, 200)
   const stored = await kv.get('trading:config', 'json') as any
   assert.equal(stored.rrg.leadingBonus, 0.22)
-  assert.deepEqual(stored.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(kv, APPROVED_GOVERNANCE, 'Path 8 challenger/promote_to_prod')
 })
 
 // ─── 3. Contract tests for Paths 9 & 10 (Claude C1 — OPB Publication & Retirement) ──
@@ -938,7 +981,7 @@ test('Path 9 (Claude C1): OPB publication preserves strategyGovernance, passes c
   assert.equal('strategyGovernance' in first.config, false, 'returned merged config must stay untouched without strategyGovernance')
   const rawAfterFirst = await f.kv.get('trading:config', 'json') as any
   assert.equal(rawAfterFirst.alphaFramework.allocation.controller, 'OnlinePortfolioBandit')
-  assert.deepEqual(rawAfterFirst.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(f.kv, APPROVED_GOVERNANCE, 'Path 9 OPB publication first write')
 
   // 2) Control execution check against merged first.config succeeds (never throws control_source_changed)
   const control = await readOpbNavControlExecution(f.db, receipt, first.config, f.now)
@@ -1017,5 +1060,5 @@ test('Path 10 (Claude C1): OPB retirement preserves strategyGovernance and passe
     f.preOpbMergedConfig.alphaFramework.allocation.controller,
   )
   assert.equal(rawAfterRetire.alphaFramework.allocation.opbArmPrior, undefined)
-  assert.deepEqual(rawAfterRetire.strategyGovernance, APPROVED_GOVERNANCE)
+  await assertIsolateCacheCleanAndRawPreserved(f.kv, APPROVED_GOVERNANCE, 'Path 10 OPB retirement')
 })

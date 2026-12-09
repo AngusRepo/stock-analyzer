@@ -140,29 +140,39 @@ export async function computeStrategyGovernanceChecksum(
 }
 
 /**
- * Pure helper: attach any existing `strategyGovernance` block from `rawTradingConfig`
- * verbatim onto a shallow copy of `nextConfig`, or return `nextConfig` unchanged when absent.
+ * Pure helper: strictly mirror any existing `strategyGovernance` block from `rawTradingConfig`
+ * onto a shallow copy of `nextConfig`.
+ * - When `rawTradingConfig` has `strategyGovernance` (not `undefined`), attach a deep clone onto a shallow copy.
+ * - When `rawTradingConfig` lacks `strategyGovernance` (or is not a plain object / value is `undefined`),
+ *   strip `strategyGovernance` from a shallow copy if `nextConfig` carried one; otherwise return `nextConfig` unchanged.
  */
 export function preserveStrategyGovernanceFromRaw<T extends Record<string, any>>(
   rawTradingConfig: unknown,
   nextConfig: T,
 ): T {
-  if (!isPlainRecord(rawTradingConfig)) return nextConfig
-  if (!Object.prototype.hasOwnProperty.call(rawTradingConfig, STRATEGY_GOVERNANCE_CONFIG_KEY)) {
-    return nextConfig
+  const hasRaw = isPlainRecord(rawTradingConfig)
+    && Object.prototype.hasOwnProperty.call(rawTradingConfig, STRATEGY_GOVERNANCE_CONFIG_KEY)
+    && rawTradingConfig[STRATEGY_GOVERNANCE_CONFIG_KEY] !== undefined
+  if (!hasRaw) {
+    if (!Object.prototype.hasOwnProperty.call(nextConfig, STRATEGY_GOVERNANCE_CONFIG_KEY)) {
+      return nextConfig
+    }
+    const copy = { ...nextConfig }
+    delete copy[STRATEGY_GOVERNANCE_CONFIG_KEY]
+    return copy
   }
-  const existing = rawTradingConfig[STRATEGY_GOVERNANCE_CONFIG_KEY]
-  if (existing === undefined) return nextConfig
   return {
     ...nextConfig,
-    [STRATEGY_GOVERNANCE_CONFIG_KEY]: structuredClone(existing),
+    [STRATEGY_GOVERNANCE_CONFIG_KEY]: structuredClone(
+      (rawTradingConfig as Record<string, unknown>)[STRATEGY_GOVERNANCE_CONFIG_KEY],
+    ),
   }
 }
 
 /**
- * Read raw `trading:config` from KV and preserve any existing `strategyGovernance`
- * property verbatim onto a shallow copy of `nextConfig`.
- * Returns `nextConfig` unchanged when raw KV has no `strategyGovernance` block.
+ * Read raw `trading:config` from KV and strictly mirror any existing `strategyGovernance`
+ * property onto a shallow copy of `nextConfig` (stripping caller-supplied `strategyGovernance`
+ * when raw KV has none, or returning `nextConfig` unchanged when neither has it).
  */
 export async function preserveStrategyGovernanceBlock<T extends Record<string, any>>(
   kv: Pick<KVNamespace, 'get'>,

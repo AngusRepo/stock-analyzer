@@ -112,7 +112,7 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
   const ownedElsewhere = ['l4Distribution', 'l4R2Learning', 'sltp_per_regime', 'strategyGovernance'].filter((key) => key in body)
   if (ownedElsewhere.length) return c.json({ error: 'config_put_cannot_write_owned_blocks', fields: ownedElsewhere }, 400)
 
-  const { setTradingConfig, getTradingConfig, validateTradingConfig, mergeAlphaFrameworkConfig } = await import('../lib/tradingConfig')
+  const { invalidateConfigCache, setTradingConfig, getTradingConfig, validateTradingConfig, mergeAlphaFrameworkConfig } = await import('../lib/tradingConfig')
   const current = await getTradingConfig(c.env.KV)
   const requestMeta = body.meta && typeof body.meta === 'object' && !Array.isArray(body.meta)
     ? body.meta
@@ -220,6 +220,7 @@ adminConfigCoreRoutes.put('/api/admin/config', async (c) => {
     source: overrideAudit ? 'manual_override' : 'parameter_promotion',
     push_id: promotionPacketId ?? snapshotMeta.push_id,
   })
+  invalidateConfigCache()
   return c.json({
     success: true,
     config: merged,
@@ -298,7 +299,7 @@ adminConfigCoreRoutes.post('/api/admin/config/expected-return/promote', async (c
   const { buildExpectedReturnOwnerPromotionPlan } = await import('../lib/expectedReturnArtifactPromotion')
   const { verifyNavPromotionEvidence } = await import('../lib/pairedNavPromotionEvidence')
   const { verifyNavCurrentContext } = await import('../lib/pairedNavPromotionContext')
-  const { getTradingConfig, setTradingConfig, validateTradingConfig } = await import('../lib/tradingConfig')
+  const { getTradingConfig, invalidateConfigCache, setTradingConfig, validateTradingConfig } = await import('../lib/tradingConfig')
   const {
     markParameterCandidatePromoted,
     recordParameterCandidateEvidence,
@@ -331,6 +332,7 @@ adminConfigCoreRoutes.post('/api/admin/config/expected-return/promote', async (c
     const snapshot = await setTradingConfig(c.env.KV, hydrated.config as any, {
       source: 'expected_return_oof_auto_promotion', push_id: pushId,
     })
+    invalidateConfigCache()
     // Read the backing KV, not getTradingConfig's isolate cache. An acknowledged
     // put or a changed pointer cannot manufacture a successful closure receipt.
     const stored = await c.env.KV.get('trading:config', 'json')
@@ -632,7 +634,7 @@ adminConfigCoreRoutes.post('/api/admin/config/push-defaults', async (c) => {
   const learningDb = databaseForDataDomain(c.env, 'learning')
   const body = await c.req.json<any>().catch(() => null) ?? {}
 
-  const { getTradingConfig, setTradingConfig, buildChampionTradingConfig } = await import('../lib/tradingConfig')
+  const { getTradingConfig, invalidateConfigCache, setTradingConfig, buildChampionTradingConfig } = await import('../lib/tradingConfig')
   let current: Awaited<ReturnType<typeof getTradingConfig>>
   try {
     current = await getTradingConfig(c.env.KV)
@@ -664,6 +666,7 @@ adminConfigCoreRoutes.post('/api/admin/config/push-defaults', async (c) => {
     source: 'manual_override',
     push_id: overrideAudit.audit_id,
   })
+  invalidateConfigCache()
   return c.json({
     success: true,
     override_audit_id: overrideAudit.audit_id,
@@ -690,7 +693,7 @@ adminConfigCoreRoutes.post('/api/admin/config/repair-critical-defaults', async (
 
   const body = await c.req.json<any>().catch(() => ({}))
   const dryRun = body?.dry_run !== false
-  const { buildTradingConfigRepairPlan, setTradingConfig } = await import('../lib/tradingConfig')
+  const { buildTradingConfigRepairPlan, invalidateConfigCache, setTradingConfig } = await import('../lib/tradingConfig')
 
   if (dryRun) {
     const plan = await buildTradingConfigRepairPlan(c.env.KV)
@@ -718,6 +721,7 @@ adminConfigCoreRoutes.post('/api/admin/config/repair-critical-defaults', async (
         const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
         const target = await preserveStrategyGovernanceBlock(c.env.KV, plan.target)
         const write = await setTradingConfig(c.env.KV, target, { source: 'admin_config_repair_defaults' })
+        invalidateConfigCache()
         return { ...plan, target, written: true, snapshotId: write.snapshotId, skipped: write.skipped }
       })()
     return c.json({

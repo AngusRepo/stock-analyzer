@@ -47,7 +47,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/restore', async (c) => {
   }
 
   const dryRun = body.dry_run !== false
-  const { getSnapshot, getTradingConfig, setTradingConfig } = await import('../lib/tradingConfig')
+  const { getSnapshot, getTradingConfig, invalidateConfigCache, setTradingConfig } = await import('../lib/tradingConfig')
   const { diffConfig, summarizeDiff } = await import('../lib/configDiff')
 
   const target = await getSnapshot(c.env.KV, body.snapshot_id)
@@ -84,6 +84,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/restore', async (c) => {
     source: 'restore',
     push_id: body.snapshot_id,
   })
+  invalidateConfigCache()
 
   const auditKey = `audit:config-restore:${twToday()}`
   await c.env.KV.put(auditKey, JSON.stringify({
@@ -148,7 +149,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
   }
 
   const dryRun = body.dry_run !== false
-  const { getSandboxEntry, getTradingConfig, setTradingConfig } = await import('../lib/tradingConfig')
+  const { getSandboxEntry, getTradingConfig, invalidateConfigCache, setTradingConfig } = await import('../lib/tradingConfig')
   const { diffConfig, summarizeDiff } = await import('../lib/configDiff')
 
   const sandbox = await getSandboxEntry(c.env.KV, body.sandbox_id)
@@ -219,6 +220,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
     source: `promote:${latestSandbox.source}`,
     push_id: body.sandbox_id,
   })
+  invalidateConfigCache()
 
   const auditKey = `audit:config-promote:${twToday()}`
   await c.env.KV.put(auditKey, JSON.stringify({

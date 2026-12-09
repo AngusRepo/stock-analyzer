@@ -3,8 +3,8 @@
  */
 import { readOpbNavCommitReceipt, readOpbComparisonSource, verifyOpbPriorSource, type OpbNavIdentity } from './opbNavPublication'
 import { verifyNavFormalBaseline, type NavCurrentConfigReader } from './pairedNavPromotionContext'
-import { setTradingConfig, validateTradingConfig } from './tradingConfig'
-import { preserveStrategyGovernanceBlock } from './strategyGovernanceConfig'
+import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
+import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
 import type { Bindings } from '../types'
 import servingSource from '../../../ml-controller/services/opb_nav_serving_source.json'
 
@@ -203,12 +203,15 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
   }
   await verify(beforeConfig)
   const raw = await kv.get('trading:config', 'json')
-  const rawTarget = await preserveStrategyGovernanceBlock(kv, target)
-  if (!same(raw, rawTarget)) await setTradingConfig(kv, rawTarget as any,
-    { source: SCHEMA, push_id: receipt.payload_checksum }, async () => {
-      await verify(beforeConfig)
-      if (!same(await kv.get('trading:config', 'json'), raw)) fail('config_raced')
-    })
+  const rawTarget = preserveStrategyGovernanceFromRaw(raw, target)
+  if (!same(raw, rawTarget)) {
+    await setTradingConfig(kv, rawTarget as any,
+      { source: SCHEMA, push_id: receipt.payload_checksum }, async () => {
+        await verify(beforeConfig)
+        if (!same(await kv.get('trading:config', 'json'), raw)) fail('config_raced')
+      })
+    invalidateConfigCache()
+  }
   if (!same(await kv.get('trading:config', 'json'), rawTarget)) fail('projection_readback_mismatch')
   await verify(target)
   const retiredAt = now.toISOString()

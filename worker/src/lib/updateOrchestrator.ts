@@ -41,6 +41,7 @@ import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDat
 import { runRegimeCompute } from './controllerDailyWorkflows'
 import { readMarketRegimeState, restoreMarketRegimeStateFromHistory } from './marketRegimeState'
 import {
+  FINLAB_DAILY_VALUATION_FIELDS,
   buildFinLabDailyRunId,
   isFinLabDispatchTransportError,
   runFinLabV4Backfill,
@@ -884,7 +885,7 @@ function finLabRefreshScopeForReadiness(readiness: SourceReadinessSnapshot): Fin
       continue
     }
     if (key.startsWith('canonical_fundamental_features:valuation_daily')) {
-      addLane('fundamental_factor_diversity', ['canonical_fundamental_features'], ['pe', 'pb'])
+      addLane('fundamental_factor_diversity', ['canonical_fundamental_features'], [...FINLAB_DAILY_VALUATION_FIELDS])
       continue
     }
     if (key.startsWith('canonical_trading_restrictions:')) {

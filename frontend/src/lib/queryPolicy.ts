@@ -57,7 +57,7 @@ export function prefetchWorkstationRoute(
 ) {
   const date = twToday()
 
-  if (href === '/' || href.startsWith('/stock/')) {
+  if (href === '/') {
     const specs: PrefetchSpec[] = [
       { queryKey: ['market', 'indices'], queryFn: marketApi.indices, staleTime: queryTtl.dashboard },
     ]

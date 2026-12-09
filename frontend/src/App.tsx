@@ -5,7 +5,6 @@ import { AuthProvider, useAuth } from './_core/hooks/useAuth'
 import { isPrimaryAdminUser } from './lib/adminAccess'
 import {
   loadBotDashboard,
-  loadDashboard,
   loadDataQualityPage,
   loadMarketHomePage,
   loadModelPoolPage,
@@ -13,16 +12,13 @@ import {
   loadObservabilityPage,
   loadPipelinePage,
   loadSchedulerPage,
-  loadStockReportPage,
   loadTodoBoardPage,
   loadUnauthorized,
 } from './lib/routeModules'
 
 const MarketHomePage = lazy(loadMarketHomePage)
-const Dashboard = lazy(loadDashboard)
 const Unauthorized = lazy(loadUnauthorized)
 const BotDashboard = lazy(loadBotDashboard)
-const StockReportPage = lazy(loadStockReportPage)
 const PipelinePage = lazy(loadPipelinePage)
 const SchedulerPage = lazy(loadSchedulerPage)
 const ModelPoolPage = lazy(loadModelPoolPage)
@@ -53,13 +49,20 @@ export default function App() {
         <Suspense fallback={<PageLoader label="Page" />}>
           <Switch>
         <Route path="/" component={MarketHomePage} />
-        <Route path="/stock/:id" component={Dashboard} />
+        {/* 2026-12-06 Wei 精簡 #7（HC-F3d）：下線 /stock/:id 與 /report/:symbol，改以跨頁 StockQuickDrawer 取代，舊連結導回首頁避免 404。 */}
+        <Route path="/stock">
+          <Redirect to="/" replace />
+        </Route>
+        <Route path="/stock/:id">
+          <Redirect to="/" replace />
+        </Route>
         <Route path="/unauthorized" component={Unauthorized} />
 
+        <Route path="/report">
+          <Redirect to="/" replace />
+        </Route>
         <Route path="/report/:symbol">
-          <Suspense fallback={<PageLoader label="Report" />}>
-            <StockReportPage />
-          </Suspense>
+          <Redirect to="/" replace />
         </Route>
 
         <Route path="/bot">

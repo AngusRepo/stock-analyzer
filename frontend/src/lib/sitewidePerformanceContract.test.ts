@@ -18,7 +18,7 @@ const marketHome = read('src', 'pages', 'MarketHomePage.tsx')
 const botDashboard = read('src', 'pages', 'BotDashboard.tsx')
 const schedulerPage = read('src', 'pages', 'SchedulerPage.tsx')
 const dataQualityPage = read('src', 'pages', 'DataQualityPage.tsx')
-const stockReportPage = read('src', 'pages', 'StockReportPage.tsx')
+const stockQuickDrawer = read('src', 'components', 'StockQuickDrawer.tsx')
 const errorBoundary = read('src', 'components', 'ErrorBoundary.tsx')
 const useAuth = read('src', '_core', 'hooks', 'useAuth.ts')
 
@@ -27,8 +27,8 @@ assert(!css.includes('fonts.gstatic.com'), 'Global CSS must not load external fo
 assert(!css.includes('@import url('), 'Global CSS must not use runtime CSS imports')
 
 assert(!app.includes("from './pages/"), 'App shell must not statically import route pages')
-assert((app.match(/lazy\(load[A-Z]/g) ?? []).length >= 12, 'All public and admin routes should be lazy loaded')
-assert((routeModules.match(/=> import\('/g) ?? []).length >= 12, 'Route module registry should use dynamic imports')
+assert((app.match(/lazy\(load[A-Z]/g) ?? []).length >= 10, 'All active public and admin routes should be lazy loaded (after retiring /stock and /report)')
+assert((routeModules.match(/=> import\('/g) ?? []).length >= 10, 'Route module registry should use dynamic imports for all active routes')
 assert(routeModules.includes('preloadRouteModule'), 'Navigation should support intent-based route preloading')
 
 assert(main.includes("import('virtual:pwa-register')"), 'Service worker registration should be dynamically imported')
@@ -55,7 +55,7 @@ assert(botDashboard.includes("lazy(() => import('@/components/charts/PaperTradeP
 assert((botDashboard.match(/<DeferredRender/g) ?? []).length >= 2, 'Bot below-fold chart and recommendation sections should defer rendering')
 assert(schedulerPage.includes("lazy(() => import('@/components/charts/SchedulerCadenceChart'))"), 'Scheduler chart should not block route rendering')
 assert(dataQualityPage.includes("lazy(() => import('@/components/charts/DataQualityTrendChart'))"), 'Data Quality chart should not block route rendering')
-assert(stockReportPage.includes("lazy(() => import('@/components/charts/DashboardV4LightweightChart'))"), 'Stock report chart should not block route rendering')
+assert(stockQuickDrawer.includes("lazy(() => import('@/components/CandlestickChart'))"), 'Stock quick drawer chart should stay lazy loaded after retiring /report/:symbol')
 
 assert(!errorBoundary.includes('lucide-react'), 'Initial error boundary should not preload the icon library')
 assert(!errorBoundary.includes('@/lib/utils'), 'Initial error boundary should not preload tailwind-merge')

@@ -13,6 +13,7 @@ import {
   type ModelPoolStateOverlay,
 } from '@/lib/api'
 import { presentationTime } from '@/lib/modelPoolPresentation'
+import { withRefreshTimeout } from '@/lib/modelPoolWorkbenchView'
 import {
   MODEL_POOL_RETIRED_MODEL_IDS,
 } from '@/lib/modelUpgradeTrack'
@@ -85,7 +86,7 @@ export default function ModelPoolPage() {
     setRefreshesInFlight((count) => count + 1)
     setRefreshError(null)
     try {
-      const next = await load()
+      const next = await withRefreshTimeout(load())
       if (generation === refreshGeneration.current) queryClient.setQueryData(MODEL_POOL_SUMMARY_KEY, next)
     } catch (error) {
       if (generation === refreshGeneration.current) setRefreshError(error instanceof Error ? error : new Error(String(error)))
@@ -174,7 +175,7 @@ export default function ModelPoolPage() {
               onClick={refreshModelPoolSnapshot}
               disabled={refreshing}
             >
-              <RefreshCw className="h-3 w-3" /> 重新整理
+              <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} /> 重新整理
             </button>
           </div>
         </header>

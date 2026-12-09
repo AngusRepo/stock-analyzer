@@ -62,6 +62,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'finlab-v4-backfill',
   'finlab-taxonomy-refresh',
   'finlab-revenue-monthly',
+  'finlab-fundamental-quarterly',
   'finlab-backfill-watchdog',
   'indicator-queue-watchdog',
   'allocator-ev-readiness',
@@ -614,7 +615,10 @@ async function finLabOwnsRunLog(env: Bindings, task: string, runDate: string | u
 
 /** The FinLab scheduler log is keyed by the FinLab run_id (the watchdog resend and the callback fence read it), not the ticket id. */
 function finLabRunLogId(task: string, summary: string): string | null {
-  return task === 'finlab-v4-backfill' || task === 'finlab-taxonomy-refresh' || task === 'finlab-revenue-monthly'
+  return task === 'finlab-v4-backfill'
+    || task === 'finlab-taxonomy-refresh'
+    || task === 'finlab-revenue-monthly'
+    || task === 'finlab-fundamental-quarterly'
     ? summary.match(/(?:^|\s)run_id=([^\s;]+)/)?.[1] ?? null
     : null
 }

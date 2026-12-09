@@ -786,6 +786,11 @@ async function handleSchedulerCallback(c: any) {
     const { handleFinLabRevenueMonthlyCallback } = await import('../lib/finlabRevenueMonthly')
     return c.json(await handleFinLabRevenueMonthlyCallback(c.env, body))
   }
+  if (body.task === 'finlab-fundamental-quarterly') {
+    // Board #559: its own fence (KV quarter cycle state), coverage readback and alerting; never the daily FinLab head or outbox.
+    const { handleFinLabFundamentalQuarterlyCallback } = await import('../lib/finlabFundamentalQuarterly')
+    return c.json(await handleFinLabFundamentalQuarterlyCallback(c.env, body))
+  }
   const callbackAttemptId = typeof body.attempt_id === 'string' ? body.attempt_id : undefined
   const callbackMetadata = body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
     ? body.metadata as Record<string, unknown>

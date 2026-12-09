@@ -58,10 +58,13 @@ export function prefetchWorkstationRoute(
   const date = twToday()
 
   if (href === '/' || href.startsWith('/stock/')) {
-    prefetchMany(queryClient, [
+    const specs: PrefetchSpec[] = [
       { queryKey: ['market', 'indices'], queryFn: marketApi.indices, staleTime: queryTtl.dashboard },
-      { queryKey: recommendationDailyKey(date), queryFn: () => recommendationsApi.daily(undefined, { view: 'card' }), staleTime: queryTtl.dailyDecision },
-    ])
+    ]
+    if (opts.isAuthenticated) {
+      specs.push({ queryKey: recommendationDailyKey(date), queryFn: () => recommendationsApi.daily(undefined, { view: 'card' }), staleTime: queryTtl.dailyDecision })
+    }
+    prefetchMany(queryClient, specs)
     return
   }
 

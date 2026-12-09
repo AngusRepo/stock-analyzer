@@ -57,9 +57,14 @@ function clamp(value: number, min = 0, max = 100) {
   return Math.max(min, Math.min(max, value))
 }
 
+function signedLotsCompact(value: number | null) {
+  if (value == null) return '—'
+  return `${priceArrow(value)}${priceArrow(value) ? '' : ''}${value > 0 ? '+' : ''}${formatNumber(value, 0)}`
+}
+
 function signedAmount(value: number | null) {
   if (value == null) return '—'
-  return `${priceArrow(value)}${priceArrow(value) ? ' ' : ''}${value > 0 ? '+' : ''}${formatTwdCompact(value)}`
+  return `${priceArrow(value)}${value > 0 ? '+' : ''}${formatTwdCompact(value)}`
 }
 
 function signedLots(value: number | null) {
@@ -135,37 +140,61 @@ function majorInstitutionRows(rows: FuturesInstitutionalRow[]) {
 
 function FuturesOpenInterestBar({ rows }: { rows: FuturesInstitutionalRow[] }) {
   const segments = rows.map((row) => {
-    const value = Math.abs(asNumber(row.netOiLots) ?? 0)
+    const signed = asNumber(row.netOiLots)
+    const value = Math.abs(signed ?? 0)
     return {
       label: participantLabel(row),
+      signed,
       value,
       tone: participantIdentityTone(row),
     }
   })
-  const total = segments.reduce((sum, segment) => sum + segment.value, 0)
+  const maxAbs = Math.max(1, ...segments.map((segment) => segment.value))
+  const hasAnyOi = segments.some((segment) => segment.signed != null)
 
   return (
     <div>
-      <div className="mb-1.5 text-xs font-semibold text-muted-foreground" title="三大法人未平倉口數絕對值占比">未平倉分布</div>
-      <div className="flex h-2.5 overflow-hidden rounded-full bg-white/[0.07]">
-        {segments.map((segment) => (
-          <span
-            key={segment.label}
-            className={TONE_BAR[segment.tone]}
-            style={{ width: `${total > 0 ? Math.max(8, (segment.value / total) * 100) : 100 / Math.max(1, segments.length)}%` }}
-          />
-        ))}
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-xs font-semibold text-muted-foreground" title="三大法人台指期貨淨未平倉口數雙向圖條（左偏空、右偏多）">
+        <span>未平倉分布</span>
+        <span className="sv-num font-normal">
+          <span className="text-down">← 偏空</span>
+          <span className="mx-1.5 text-[var(--text-3)]">|</span>
+          <span className="text-up">偏多 →</span>
+        </span>
       </div>
-      <div className="mt-2 grid grid-cols-3 gap-2">
-        {segments.map((segment) => (
-          <div key={segment.label} className="min-w-0">
-            <div className="truncate text-xs font-semibold text-muted-foreground">{segment.label}</div>
-            <div className={`mt-0.5 whitespace-nowrap text-xs font-bold tabular-nums ${TONE_TEXT[segment.tone]}`}>
-              {segment.value ? `${formatNumber(segment.value, 0)}${NBSP}口` : '—'}
-            </div>
-          </div>
-        ))}
-      </div>
+      <svg
+        viewBox="0 0 360 66"
+        className="block h-[66px] w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-0)]"
+        role="img"
+        aria-label="三大法人期貨雙向未平倉圖條"
+      >
+        <line x1="180" y1="6" x2="180" y2="60" stroke="rgba(255,255,255,0.22)" strokeDasharray="2 2" />
+        {segments.map((segment, idx) => {
+          const y = 11 + idx * 18
+          const signed = segment.signed ?? 0
+          const barW = hasAnyOi && signed !== 0 ? Math.max(6, Math.round((Math.abs(signed) / maxAbs) * 96)) : 0
+          const x = signed >= 0 ? 180 : 180 - barW
+          const fill = signed > 0 ? 'var(--up)' : signed < 0 ? 'var(--down)' : 'var(--text-3)'
+          const labelX = signed >= 0 ? 174 : 186
+          const labelAnchor = signed >= 0 ? 'end' : 'start'
+          const valueText = segment.signed == null ? '—' : `${signed > 0 ? '+' : ''}${formatNumber(signed, 0)} 口`
+          const valueX = signed >= 0 ? Math.min(354, 180 + barW + 5) : Math.max(6, 180 - barW - 5)
+          const valueAnchor = signed >= 0 ? 'start' : 'end'
+          return (
+            <g key={segment.label}>
+              <text x={labelX} y={y + 8} textAnchor={labelAnchor} fill="var(--text-2)" fontSize="10">
+                {segment.label}
+              </text>
+              {barW > 0 && (
+                <rect x={x} y={y} width={barW} height="10" rx="2" fill={fill} fillOpacity="0.88" />
+              )}
+              <text x={valueX} y={y + 8} textAnchor={valueAnchor} fill={fill} fontSize="9.5" fontFamily="var(--font-mono)">
+                {valueText}
+              </text>
+            </g>
+          )
+        })}
+      </svg>
     </div>
   )
 }
@@ -184,7 +213,7 @@ function FuturesMetricCell({
   return (
     <div className="min-w-0">
       <div className="text-xs font-semibold text-muted-foreground sm:hidden">{label}</div>
-      <div className={`mt-1 whitespace-nowrap text-sm font-bold leading-tight tabular-nums sm:mt-0 ${TONE_TEXT[tone]}`}>{value}</div>
+      <div className={`mt-1 whitespace-nowrap text-xs font-bold leading-tight tabular-nums sm:mt-0 ${TONE_TEXT[tone]}`}>{value}</div>
       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-white/[0.07]">
         <div className={`h-full rounded-full ${TONE_BAR[tone]}`} style={{ width: `${clamp(intensity, 6)}%` }} />
       </div>
@@ -201,26 +230,26 @@ function FuturesInstitutionRow({ row }: { row: FuturesInstitutionalRow }) {
   const netAmountK = asNumber(row.netOiAmountK)
   const dominant = netOi ?? netTrade ?? netAmountK
   return (
-    <div className="grid min-w-0 gap-2 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] sm:items-center" data-net-direction={participantTone(dominant)}>
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="grid min-w-0 gap-2 border-b border-white/[0.06] px-1 py-2.5 last:border-b-0 sm:grid-cols-[minmax(54px,0.58fr)_repeat(3,minmax(0,1fr))_minmax(0,1.15fr)] sm:items-center" data-net-direction={participantTone(dominant)}>
+      <div className="flex min-w-0 items-center gap-1.5">
         <span className={`h-2 w-2 shrink-0 rounded-full ${TONE_BAR[identityTone]}`} />
-        <div className="truncate text-sm font-bold text-slate-100">{label}</div>
+        <div className="whitespace-nowrap text-xs font-bold text-slate-100">{label}</div>
       </div>
       <FuturesMetricCell
-        label="未平倉"
-        value={signedLots(netOi)}
+        label="未平倉(口)"
+        value={signedLotsCompact(netOi)}
         tone={participantTone(netOi)}
         intensity={Math.abs(netOi ?? 0) / 800}
       />
       <FuturesMetricCell
-        label="未平倉差"
-        value={signedLots(netOiDelta)}
+        label="未平倉差(口)"
+        value={signedLotsCompact(netOiDelta)}
         tone={participantTone(netOiDelta)}
         intensity={Math.abs(netOiDelta ?? 0) / 80}
       />
       <FuturesMetricCell
-        label="交易淨口"
-        value={signedLots(netTrade)}
+        label="交易淨口(口)"
+        value={signedLotsCompact(netTrade)}
         tone={participantTone(netTrade)}
         intensity={Math.abs(netTrade ?? 0) / 220}
       />
@@ -271,15 +300,26 @@ function buildFuturesView(risk: any) {
 }
 
 // The data date sits once in the market overview title; the raw source key only reaches the tooltip.
-export function MarketRiskDetailBreakdown({ risk }: { risk: any }) {
+export function MarketRiskDetailBreakdown({ risk, isLoading = false }: { risk: any; isLoading?: boolean }) {
+  if (isLoading && !risk) {
+    return (
+      <section className="min-w-0" aria-label="期貨三大法人載入中">
+        <div className="h-4 w-28 animate-pulse rounded bg-white/[0.06]" />
+        <div className="mt-3 h-[66px] w-full animate-pulse rounded-md bg-white/[0.04]" />
+        <div className="mt-3 space-y-2">
+          {[1, 2, 3].map((row) => <div key={row} className="h-7 animate-pulse rounded bg-white/[0.04]" />)}
+        </div>
+      </section>
+    )
+  }
   const view = buildFuturesView(risk)
 
   return (
-    <section className="min-w-0 border-t border-border">
-      <div className="pt-3">
+    <section className="min-w-0">
+      <div>
         <div className="flex items-center justify-between gap-3">
           <div className="flex min-w-0 items-center gap-2" title="三大法人台指期貨拆解；未平倉看隔日風險，交易淨口看當日方向。">
-            <Landmark className={`h-4 w-4 shrink-0 ${TONE_TEXT[view.tone]}`} />
+            <Landmark className="h-4 w-4 shrink-0 text-muted-foreground" />
             <h2 className="truncate text-sm font-bold text-slate-100">期貨三大法人</h2>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -292,11 +332,11 @@ export function MarketRiskDetailBreakdown({ risk }: { risk: any }) {
           <FuturesOpenInterestBar rows={view.rows} />
         </div>
 
-        <div className="mt-3 hidden grid-cols-[minmax(64px,0.6fr)_repeat(4,minmax(0,1fr))] gap-2 px-1 text-xs font-semibold text-muted-foreground sm:grid">
+        <div className="mt-3 hidden grid-cols-[minmax(54px,0.58fr)_repeat(3,minmax(0,1fr))_minmax(0,1.15fr)] gap-2 px-1 text-xs font-semibold text-muted-foreground sm:grid">
           <span>法人</span>
-          <span>未平倉</span>
-          <span>未平倉差</span>
-          <span>交易淨口</span>
+          <span>未平倉(口)</span>
+          <span>未平倉差(口)</span>
+          <span>交易淨口(口)</span>
           <span>未平倉淨額</span>
         </div>
 

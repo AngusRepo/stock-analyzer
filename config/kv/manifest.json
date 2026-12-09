@@ -282,7 +282,19 @@
     },
     "trading:risk_config": {
       "digest": "b1f9c64776dd812431ed935af7aae4a3070a8238fbfade134da2a8dd8d937dd0",
-      "runtime_owned": []
+      "runtime_owned": [],
+      "fields": {
+        "portfolio.regimeConfirmSessions": {
+          "owner": "trading:risk_config",
+          "type": "integer",
+          "range": "[1, 10]",
+          "default": 2,
+          "optional": true,
+          "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.regimeConfirmSessions",
+          "optuna": false,
+          "note": "Wei 2026-11-24 (board#416 RISK-BLACK-VTURN with R33-NEW-36/H1, AskUserQuestion): the HMM family maps to a risk level only after it repeats on 2 consecutive sessions (marketRiskRuntime.ts confirmRegimeFamily over the prior REGIME_CONFIRMATION_LOOKBACK_SESSIONS = 10 sessions; a session without a verified HMM family neither confirms nor resets the run; a value outside [1, 10] adds the blocker regime_confirmation_policy_invalid). Why 2: without confirmation the HMM family changed 26 times in 64 sessions (41%). In the 11/24 replay (0050 proxy, 2026-03-23..11-20, n=161) adding only the 2-session confirmation was the single change whose bootstrap 90% CI excluded zero (+0.71%, CI [+0.09%, +1.47%]; +11.26% / MDD -10.26% vs current +10.48% / -10.46%); with the calibrated de-duplication it replayed +10.89% / MDD -10.02% (PR #256 commit 4054f434 records +10.80% / -10.02%). The confirmation alone also cut level changes from 57 to 51; under a 5-day block bootstrap the calibrated version's return is indistinguishable from current (+0.44pp, CI [-4.61, +6.12]). Wei 2026-12-03 (board#423 REGIME-STRATEGY, R2-1): keep 2 here and 1 for trading:config regimePolicy.l1VetoConfirmSessions, two concepts with separate owners. Not in any Optuna or GA search space (no ml-controller / ml-service reference); changed by hand only."
+        }
+      }
     }
   }
 }

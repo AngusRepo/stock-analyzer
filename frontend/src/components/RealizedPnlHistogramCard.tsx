@@ -6,8 +6,8 @@ import { buildRealizedPnlHistogram } from '@/lib/botWorkbenchView'
 import { DataState } from '@/components/ui/data-state'
 
 const SVG_W = 440
-const SVG_H = 172
-const PAD = { top: 24, right: 16, bottom: 28, left: 34 }
+const SVG_H = 180
+const PAD = { top: 32, right: 16, bottom: 28, left: 34 }
 const PLOT_H = SVG_H - PAD.top - PAD.bottom
 
 /** 已實現損益分佈直方圖：共用 ['paper', 'orders'] 快取，依真實賣單報酬百分比動態分組。 */

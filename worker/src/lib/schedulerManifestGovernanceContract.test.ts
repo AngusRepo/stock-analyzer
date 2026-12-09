@@ -57,7 +57,9 @@ assert(recoveryJobs.length === 1 && recoveryJobs[0].timeZone === 'Asia/Taipei', 
 // 55 roots: D9 legacy-DB retirement step 4 deletes the three migration-era control-plane writers
 // (data-domain-shadow-backfill-next, data-domain-shadow-backfill-paper, legacy-hot-data-retirement);
 // their task handlers stay for manual triggers.
-// 59 roots: + finlab-fundamental-quarterly (Board #559 quarterly financial statements release, trading days TW 19:10/20:10; note #424 also updates count to 60 and will rebase).
+// 59 roots on 641c8785: + finlab-fundamental-quarterly (Board #559 quarterly financial statements release, TW 19:10/20:10;
+// note #424 adds 2 jobs (58->60), so merged #424+#494 counts are: physicalRoots=61, jobs-recovery=60, manifestTasks ex watchdog=53,
+// unique/accounted=54/54, reviewedDependencies=37, unmapped=17, paused=9, internal=23, ExpectedSchedulerCount=61).
 // 57 roots: + finlab-revenue-monthly (HL1-1#B2 monthly revenue release, trading days TW 18:40/20:40).
 // 56 roots: + paper-or-range-audit (ENTRY-BARS-1203 daily OR15 latch audit, 2026-12-03).
 // 57 roots: + corporate-history-weekly (Saturday research corporate-history export, 2026-11-28).

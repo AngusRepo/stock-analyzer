@@ -5,17 +5,25 @@
  * (outside the 14:15-15:00 and 21:45-00:30 TW D1 windows, offset 30 min from `finlab-revenue-monthly`).
  *
  * After each of Taiwan's four statutory quarterly filing deadlines (3/31 Q4/annual, 5/15 Q1, 8/14 Q2,
- * 11/14 Q3), dispatches one FinLab Modal run with `write_d1=false`, `apply_canonical_d1=true`,
- * `lanes='fundamental_factor_diversity'` (full 63-field lane — no `key_scope_json` narrowing and never
- * `--fundamental-training-fields-only`), and `canonical_datasets='canonical_fundamental_features'`.
+ * 11/14 Q3), dispatches FinLab Modal runs with `write_d1=false`, `apply_canonical_d1=true`,
+ * `lanes='fundamental_factor_diversity'`, `canonical_datasets='canonical_fundamental_features'`, and an
+ * explicit 63-field `key_scope_json` (`FINLAB_FUNDAMENTAL_QUARTERLY_FIELDS`, verbatim match to
+ * `build_fundamental_rows` in `ml-controller/services/finlab_canonical_materializer.py` and `CORE_SPECS`
+ * minus daily valuation `pe`/`pb`/`dividend_yield`) so `build_valuation_rows` never writes
+ * `finlab.daily_valuation` rows or touches daily readiness parity / serving `dividend_yield`.
  *
- * Once a filing cycle passes the D1 coverage gate (distinct stock count >= max(1000, 95% of previous cycle)
- * and >= 85% non-null `eps` & `roe` with `available_date >= cycle.filingDeadline`, matching
- * `align_financial_availability` `eligible_date = max(disclosure_date, deadline_date)` forward-shifted to the
- * next trading day so prior-quarter `ffill()` spillover at `04-01` / `09-01` cannot falsely close a new cycle),
- * it is marked completed in KV (`finlab-fundamental-quarterly:state:<cycleId>`, 180-day TTL) so subsequent
- * trading days skip in 1 KV read with zero D1 queries. Its run IDs (`finlab-fundamental-YYYYMMDD-s{slot}-d{n}`)
- * and callback task never touch the daily FinLab head, fence, outbox, evening chain, or long-sequence refresh.
+ * Window & late-industry sweep semantics:
+ * - Each quarter's `[sourceStart, runDate]` starts at the previous quarter's `filingDeadline` so consecutive
+ *   cycles overlap completely (idempotent PK upserts catch any late filers between cycles).
+ * - Because Taiwan financial/banking/insurance/holding companies have later statutory deadlines (e.g. Q2
+ *   `08-31` — verified on 2026-08-31 for `6026` in `test_financial_availability_r22.py:60-65`, Q1 `05-31`,
+ *   Q3 `11-30`, Q4/ROTC `04-30`), a cycle does NOT permanently close on its first coverage pass when
+ *   `runDate <= cycle.lateIndustryDeadline`. Instead it records `initial_completed` (skipping intermediate
+ *   days with 0 D1 queries) and runs one final sweep dispatch after `cycle.lateIndustryDeadline` before
+ *   setting `completed` (after which remaining days skip in 1 KV read with 0 D1 queries).
+ *
+ * Its run IDs (`finlab-fundamental-YYYYMMDD-s{slot}-d{n}`) and callback task never touch the daily FinLab
+ * head, fence, outbox, evening chain, or long-sequence refresh.
  */
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
@@ -23,7 +31,7 @@ import { controllerFetch } from './controllerClient'
 import { nextTwTradingDate } from './schedulerPolicy'
 
 export const FINLAB_FUNDAMENTAL_QUARTERLY_TASK = 'finlab-fundamental-quarterly'
-/** First post-deadline trading day and the next two trading days, two slots each (6 total). */
+/** Up to 6 real dispatches per quarter across Phase 1 (initial) + Phase 2 (post-late-industry sweep). */
 export const FUNDAMENTAL_QUARTERLY_MAX_DISPATCHES = 6
 /** 10/07 manual quarterly run took ~10 minutes; no terminal callback after 45 minutes means it was lost. */
 export const FUNDAMENTAL_QUARTERLY_IN_FLIGHT_MS = 45 * 60_000
@@ -38,6 +46,83 @@ export const FUNDAMENTAL_QUARTERLY_CAPTURE_DEADLINE_SECONDS = 1800
 export const FUNDAMENTAL_QUARTERLY_LANES = 'fundamental_factor_diversity'
 export const FUNDAMENTAL_QUARTERLY_DATASET = 'canonical_fundamental_features'
 export const FUNDAMENTAL_QUARTERLY_SOURCE = 'finlab.fundamental_factor_diversity'
+
+/**
+ * Exact 63 quarterly financial statement fields materialized by `build_fundamental_rows`
+ * (`ml-controller/services/finlab_canonical_materializer.py:1718-1782`), equal to
+ * `CORE_SPECS['fundamental_factor_diversity']` (66 keys) minus daily valuation (`pe`, `pb`, `dividend_yield`).
+ * Always passed explicitly via `key_scope_json` so quarterly runs never produce `finlab.daily_valuation` rows.
+ */
+export const FINLAB_FUNDAMENTAL_QUARTERLY_FIELDS = [
+  'revenue_growth_yoy',
+  'gross_margin',
+  'operating_margin',
+  'roe',
+  'eps',
+  'debt_ratio',
+  'current_ratio',
+  'operating_cash_flow',
+  'roa',
+  'roa_comprehensive',
+  'roe_comprehensive',
+  'ebitda',
+  'free_cash_flow',
+  'ebitda_margin',
+  'pretax_margin',
+  'net_margin',
+  'non_operating_income_revenue_ratio',
+  'berry_ratio',
+  'operating_expense_ratio',
+  'sales_expense_ratio',
+  'admin_expense_ratio',
+  'rd_expense_ratio',
+  'cash_flow_ratio',
+  'tax_rate',
+  'sales_per_share',
+  'operating_income_per_share',
+  'comprehensive_income_per_share',
+  'liabilities_to_equity',
+  'equity_to_assets',
+  'gross_margin_growth',
+  'operating_income_growth',
+  'pretax_income_growth',
+  'net_income_growth',
+  'recurring_income_growth',
+  'total_assets_growth',
+  'equity_growth',
+  'quick_ratio',
+  'interest_expense_ratio',
+  'total_asset_turnover',
+  'receivables_turnover',
+  'inventory_turnover',
+  'fixed_asset_turnover',
+  'equity_turnover',
+  'revenue',
+  'operating_income',
+  'net_income',
+  'financial_cost',
+  'operating_expenses',
+  'cash_flow_per_share',
+  'pretax_income_per_share',
+  'property_plant_equipment',
+  'working_capital',
+  'current_liabilities',
+  'operating_cash_flow_statement',
+  'non_current_assets',
+  'cash_and_cash_equivalents_increase_decrease',
+  'other_payables',
+  'capital_amount',
+  'common_stock_capital',
+  'preferred_stock_capital',
+  'total_assets',
+  'total_liabilities',
+  'equity_parent',
+] as const
+
+export const FINLAB_FUNDAMENTAL_QUARTERLY_KEY_SCOPE_JSON = JSON.stringify({
+  [FUNDAMENTAL_QUARTERLY_LANES]: [...FINLAB_FUNDAMENTAL_QUARTERLY_FIELDS],
+})
+
 const STATE_TTL_SECONDS = 180 * 86400
 const PLATFORM_RETRY_DELAYS_MS = [5_000, 10_000]
 
@@ -45,14 +130,17 @@ export interface FundamentalQuarterCycle {
   /** Filing quarter identifier, e.g. `2026Q3`, `2025Q4`. */
   cycleId: string
   previousCycleId: string
-  /** Statutory filing deadline date (`YYYY-MM-DD`, strictly before active run dates). */
+  /** Statutory general-issuer filing deadline (`YYYY-MM-DD`, strictly before active run dates). */
   filingDeadline: string
-  /** Inclusive start date of the FinLab source & canonical apply window (strictly after prior quarter). */
+  /** Latest industry filing deadline (financial/banking/insurance/holding/ROTC); final sweep runs after this date. */
+  lateIndustryDeadline: string
+  /** Inclusive start date of the FinLab source & canonical apply window (= previous cycle's filingDeadline for overlap). */
   sourceStart: string
 }
 
 export interface FundamentalQuarterlyCoverage {
   maxAvailableDate: string | null
+  sessionCount: number
   rowCount: number
   stockCount: number
   epsRoeStockCount: number
@@ -82,6 +170,7 @@ export interface FundamentalQuarterlyCompleted {
   run_id: string | null
   cycle_id: string
   max_available_date: string
+  session_count?: number
   stock_count: number
   eps_roe_stock_count: number
   row_count: number
@@ -92,7 +181,12 @@ export interface FundamentalQuarterlyState {
   cycle_id: string
   dispatches: FundamentalQuarterlyDispatch[]
   active: FundamentalQuarterlyDispatch | null
+  /** Phase 1 completion after general filingDeadline (before lateIndustryDeadline sweep). */
+  initial_completed?: FundamentalQuarterlyCompleted
+  /** Permanent Phase 2 cycle completion after lateIndustryDeadline sweep. */
   completed?: FundamentalQuarterlyCompleted
+  /** Last Taiwan date an `exhausted` alert was emitted (throttles exhausted alerts to once per trading day). */
+  last_exhausted_alert_date?: string
 }
 
 export interface FundamentalQuarterlyOptions {
@@ -111,12 +205,14 @@ function twClock(nowMs: number): { date: string; hour: number } {
 }
 
 /**
- * Resolve the active quarterly filing cycle for `runDate` based on Taiwan's four statutory deadlines:
- * - After 03-31 (04-01..05-15): `(Y-1)Q4` annual report, window from `Y-01-01`
- * - After 05-15 (05-16..08-14): `YQ1`, window from `Y-04-01`
- * - After 08-14 (08-15..11-14): `YQ2`, window from `Y-06-01`
- * - After 11-14 (11-15..12-31): `YQ3`, window from `Y-09-01`
- * - Before 04-01 (01-01..03-31): `(Y-1)Q3` (closed in KV after Nov/Dec run; catches up if unmaterialized)
+ * Resolve the active quarterly filing cycle for `runDate` based on Taiwan's four statutory deadlines,
+ * with consecutive overlapping windows (`sourceStart` = previous cycle's `filingDeadline`) and
+ * industry-specific late deadlines (`lateIndustryDeadline` for financial/banking/insurance/ROTC sweep):
+ * - After 03-31 (04-01..05-15): `(Y-1)Q4`, `filingDeadline=Y-03-31`, `lateIndustryDeadline=Y-04-30`, `sourceStart=(Y-1)-11-14`
+ * - After 05-15 (05-16..08-14): `YQ1`,    `filingDeadline=Y-05-15`, `lateIndustryDeadline=Y-05-31`, `sourceStart=Y-03-31`
+ * - After 08-14 (08-15..11-14): `YQ2`,    `filingDeadline=Y-08-14`, `lateIndustryDeadline=Y-08-31`, `sourceStart=Y-05-15`
+ * - After 11-14 (11-15..12-31): `YQ3`,    `filingDeadline=Y-11-14`, `lateIndustryDeadline=Y-11-30`, `sourceStart=Y-08-14`
+ * - Before 04-01 (01-01..03-31): `(Y-1)Q3` (closed in KV after post-11-30 sweep; catches up if unmaterialized)
  */
 export function fundamentalQuarterCycle(runDate: string): FundamentalQuarterCycle {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
@@ -129,7 +225,8 @@ export function fundamentalQuarterCycle(runDate: string): FundamentalQuarterCycl
       cycleId: `${year}Q3`,
       previousCycleId: `${year}Q2`,
       filingDeadline: `${year}-11-14`,
-      sourceStart: `${year}-09-01`,
+      lateIndustryDeadline: `${year}-11-30`,
+      sourceStart: `${year}-08-14`,
     }
   }
   if (mmdd >= '08-15') {
@@ -137,7 +234,8 @@ export function fundamentalQuarterCycle(runDate: string): FundamentalQuarterCycl
       cycleId: `${year}Q2`,
       previousCycleId: `${year}Q1`,
       filingDeadline: `${year}-08-14`,
-      sourceStart: `${year}-06-01`,
+      lateIndustryDeadline: `${year}-08-31`,
+      sourceStart: `${year}-05-15`,
     }
   }
   if (mmdd >= '05-16') {
@@ -145,7 +243,8 @@ export function fundamentalQuarterCycle(runDate: string): FundamentalQuarterCycl
       cycleId: `${year}Q1`,
       previousCycleId: `${year - 1}Q4`,
       filingDeadline: `${year}-05-15`,
-      sourceStart: `${year}-04-01`,
+      lateIndustryDeadline: `${year}-05-31`,
+      sourceStart: `${year}-03-31`,
     }
   }
   if (mmdd >= '04-01') {
@@ -153,23 +252,26 @@ export function fundamentalQuarterCycle(runDate: string): FundamentalQuarterCycl
       cycleId: `${year - 1}Q4`,
       previousCycleId: `${year - 1}Q3`,
       filingDeadline: `${year}-03-31`,
-      sourceStart: `${year}-01-01`,
+      lateIndustryDeadline: `${year}-04-30`,
+      sourceStart: `${year - 1}-11-14`,
     }
   }
   return {
     cycleId: `${year - 1}Q3`,
     previousCycleId: `${year - 1}Q2`,
     filingDeadline: `${year - 1}-11-14`,
-    sourceStart: `${year - 1}-09-01`,
+    lateIndustryDeadline: `${year - 1}-11-30`,
+    sourceStart: `${year - 1}-08-14`,
   }
 }
 
 /**
  * SEARCH canonical_fundamental_features USING INDEX idx_canonical_fundamental_features_available
- * (available_date>? AND available_date<?): scans only the current cycle window on active dispatch/readback days.
+ * (available_date>? AND available_date<?): scans only `[filingDeadline, runDate]` on active dispatch/readback days.
  */
 export const FUNDAMENTAL_QUARTERLY_COVERAGE_SQL = `SELECT
     MAX(available_date) AS max_available_date,
+    COUNT(DISTINCT available_date) AS session_count,
     COUNT(*) AS row_count,
     COUNT(DISTINCT stock_id) AS stock_count,
     COUNT(DISTINCT CASE WHEN eps IS NOT NULL AND roe IS NOT NULL THEN stock_id END) AS eps_roe_stock_count
@@ -187,12 +289,14 @@ async function readFundamentalCoverage(
     .bind(from, to)
     .first<{
       max_available_date?: string | null
+      session_count?: number | null
       row_count?: number | null
       stock_count?: number | null
       eps_roe_stock_count?: number | null
     }>()
   return {
     maxAvailableDate: row?.max_available_date ? String(row.max_available_date).slice(0, 10) : null,
+    sessionCount: Number(row?.session_count ?? 0),
     rowCount: Number(row?.row_count ?? 0),
     stockCount: Number(row?.stock_count ?? 0),
     epsRoeStockCount: Number(row?.eps_roe_stock_count ?? 0),
@@ -232,7 +336,14 @@ export async function readFundamentalQuarterlyState(
 ): Promise<FundamentalQuarterlyState> {
   const stored = await kv.get(stateKey(cycleId), 'json') as FundamentalQuarterlyState | null
   return stored && Array.isArray(stored.dispatches)
-    ? { cycle_id: cycleId, dispatches: stored.dispatches, active: stored.active ?? null, completed: stored.completed }
+    ? {
+        cycle_id: cycleId,
+        dispatches: stored.dispatches,
+        active: stored.active ?? null,
+        initial_completed: stored.initial_completed,
+        completed: stored.completed,
+        last_exhausted_alert_date: stored.last_exhausted_alert_date,
+      }
     : { cycle_id: cycleId, dispatches: [], active: null }
 }
 
@@ -270,9 +381,10 @@ export function buildFinLabFundamentalQuarterlyRequestBody(env: Bindings, input:
     source_end_date: input.runDate,
     canonical_start_date: cycle.sourceStart,
     canonical_end_date: input.runDate,
-    // Full 63-field fundamental_factor_diversity lane: deliberately omit key_scope_json and never pass
-    // --fundamental-training-fields-only so Score V2, Screener L0, L3, OOF, and UI all receive every field.
+    // Explicit 63-field quarterly statement scope (excludes daily valuation pe/pb/dividend_yield so
+    // build_valuation_rows stays empty and never touches daily readiness parity or serving dividend_yield).
     lanes: FUNDAMENTAL_QUARTERLY_LANES,
+    key_scope_json: FINLAB_FUNDAMENTAL_QUARTERLY_KEY_SCOPE_JSON,
     canonical_datasets: FUNDAMENTAL_QUARTERLY_DATASET,
     canonical_d1_chunk_size: Number.isFinite(chunk) && chunk > 0 ? chunk : undefined,
     gcs_bucket: String((env as any).FINLAB_BACKFILL_GCS_BUCKET ?? '').trim() || undefined,
@@ -303,7 +415,7 @@ async function postQuarterlyRun(env: Bindings, jsonBody: Record<string, unknown>
 }
 
 function coverageText(c: FundamentalQuarterlyCoverage): string {
-  return `max_available_date=${c.maxAvailableDate ?? 'none'} stocks=${c.stockCount} eps_roe_stocks=${c.epsRoeStockCount} rows=${c.rowCount}`
+  return `max_available_date=${c.maxAvailableDate ?? 'none'} sessions=${c.sessionCount} stocks=${c.stockCount} eps_roe_stocks=${c.epsRoeStockCount} rows=${c.rowCount}`
 }
 
 /** Scheduler entry. Returns a run-log summary; `failed ...` summaries are logged as errors and alert. */
@@ -326,38 +438,56 @@ export async function runFinLabFundamentalQuarterly(
   }
 
   const cycle = fundamentalQuarterCycle(runDate)
+  const inLateSweepPhase = runDate > cycle.lateIndustryDeadline
   const state = await readFundamentalQuarterlyState(env.KV, cycle.cycleId)
-  // Fast path: once this filing cycle is closed in KV, skip every remaining trading day with 0 D1 queries.
+
+  // Fast path 1: once this filing cycle is permanently closed in KV (after lateIndustryDeadline sweep),
+  // skip every remaining trading day with 0 D1 queries.
   if (state.completed?.cycle_id === cycle.cycleId && !options.rehearsal && !options.dryRun && !options.force) {
     return `skipped already_ingested cycle=${cycle.cycleId} max_available_date=${state.completed.max_available_date} `
       + `stocks=${state.completed.stock_count} eps_roe_stocks=${state.completed.eps_roe_stock_count}`
+  }
+
+  // Fast path 2: Phase 1 (initial post-filingDeadline pass) succeeded and we are waiting for
+  // lateIndustryDeadline to pass before the final sweep — skip intermediate trading days with 0 D1 queries.
+  if (!inLateSweepPhase && state.initial_completed?.cycle_id === cycle.cycleId && !options.rehearsal && !options.dryRun && !options.force) {
+    return `skipped waiting_late_industry_sweep cycle=${cycle.cycleId} sweep_after=${cycle.lateIndustryDeadline} `
+      + `max_available_date=${state.initial_completed.max_available_date} stocks=${state.initial_completed.stock_count}`
   }
 
   const previousState = await readFundamentalQuarterlyState(env.KV, cycle.previousCycleId)
   const previousStockCount = previousState.completed?.stock_count ?? null
   // Query from cycle.filingDeadline (not cycle.sourceStart): align_financial_availability guarantees
   // eligible_date = max(disclosure_date, deadline_date) forward-shifted to a trading day >= filingDeadline,
-  // whereas prior-quarter ffill() spillover (e.g. Q4 on 04-01 or Q2 financial/insurance on 09-01) falls
-  // inside [sourceStart, filingDeadline) and must never falsely close the new cycle.
+  // whereas prior-quarter ffill() spillover (e.g. Q4 on 04-01 or Q2 financial/insurance on 08-31/09-01)
+  // falls inside [sourceStart, filingDeadline) and must never falsely close the new cycle.
   const coverage = await readFundamentalCoverage(env, cycle.filingDeadline, runDate)
   const assessment = assessFundamentalCoverage(coverage, cycle.filingDeadline, previousStockCount)
 
   // Only treat D1 coverage as "already ingested" without a confirmed run when this job has not yet
-  // dispatched in this cycle (e.g., an operator filled the quarter manually). Once dispatched, only a
-  // confirmed callback readback closes the cycle.
+  // dispatched in this cycle (e.g., an operator filled the quarter manually). In Phase 2 (after
+  // lateIndustryDeadline), require max_available_date >= lateIndustryDeadline to avoid skipping the
+  // sweep because of an earlier pre-late-deadline manual backfill.
   const dispatchedThisCycle = state.dispatches.some((dispatch) => !dispatch.rehearsal)
   if (assessment.covered && !dispatchedThisCycle && !options.rehearsal && !options.dryRun && !options.force) {
-    const completed: FundamentalQuarterlyCompleted = {
+    const completedRecord: FundamentalQuarterlyCompleted = {
       run_id: null,
       cycle_id: cycle.cycleId,
       max_available_date: coverage.maxAvailableDate!,
+      session_count: coverage.sessionCount,
       stock_count: coverage.stockCount,
       eps_roe_stock_count: coverage.epsRoeStockCount,
       row_count: coverage.rowCount,
       at: new Date(nowMs).toISOString(),
     }
-    await writeFundamentalQuarterlyState(env.KV, { ...state, completed }).catch(() => {})
-    return `skipped already_ingested cycle=${cycle.cycleId} ${coverageText(coverage)}`
+    if (!inLateSweepPhase) {
+      await writeFundamentalQuarterlyState(env.KV, { ...state, initial_completed: completedRecord }).catch(() => {})
+      return `skipped initial_already_ingested cycle=${cycle.cycleId} sweep_after=${cycle.lateIndustryDeadline} ${coverageText(coverage)}`
+    }
+    if (coverage.maxAvailableDate! >= cycle.lateIndustryDeadline) {
+      await writeFundamentalQuarterlyState(env.KV, { ...state, completed: completedRecord }).catch(() => {})
+      return `skipped already_ingested cycle=${cycle.cycleId} ${coverageText(coverage)}`
+    }
   }
 
   let lostRun: FundamentalQuarterlyDispatch | null = null
@@ -371,7 +501,7 @@ export async function runFinLabFundamentalQuarterly(
 
   const realDispatches = state.dispatches.filter((dispatch) => !dispatch.rehearsal)
   if (!options.rehearsal && !options.dryRun && !options.force && realDispatches.length >= FUNDAMENTAL_QUARTERLY_MAX_DISPATCHES) {
-    if (assessment.covered) {
+    if (assessment.covered && inLateSweepPhase) {
       const nowIso = new Date(nowMs).toISOString()
       await writeFundamentalQuarterlyState(env.KV, {
         ...state,
@@ -382,6 +512,7 @@ export async function runFinLabFundamentalQuarterly(
           run_id: null,
           cycle_id: cycle.cycleId,
           max_available_date: coverage.maxAvailableDate!,
+          session_count: coverage.sessionCount,
           stock_count: coverage.stockCount,
           eps_roe_stock_count: coverage.epsRoeStockCount,
           row_count: coverage.rowCount,
@@ -391,6 +522,10 @@ export async function runFinLabFundamentalQuarterly(
       return `failed exhausted_closed_on_coverage cycle=${cycle.cycleId} dispatches=${realDispatches.length} `
         + `${coverageText(coverage)}${lostRun ? ` lost_run_id=${lostRun.run_id}` : ''}; verify quarterly rows once`
     }
+    if (state.last_exhausted_alert_date === runDate) {
+      return `skipped exhausted_alerted_today cycle=${cycle.cycleId} dispatches=${realDispatches.length} ${coverageText(coverage)}`
+    }
+    await writeFundamentalQuarterlyState(env.KV, { ...state, last_exhausted_alert_date: runDate }).catch(() => {})
     return `failed exhausted cycle=${cycle.cycleId} dispatches=${realDispatches.length} `
       + `${coverageText(coverage)} required_stocks=${assessment.requiredStocks}${lostRun ? ` lost_run_id=${lostRun.run_id}` : ''}; fill manually with force=1`
   }
@@ -413,13 +548,14 @@ export async function runFinLabFundamentalQuarterly(
     supersedeFunctionCallId: lostRun?.function_call_id,
   })
   const lostText = lostRun ? ` lost_run_id=${lostRun.run_id}` : ''
+  const phaseTag = inLateSweepPhase ? 'sweep' : 'initial'
 
   if (options.dryRun) {
     const { resp, text } = await postQuarterlyRun(env, jsonBody, [])
     if (!resp.ok) return `failed dry_run (${resp.status}): ${text.slice(0, 200)}`
     const result = text ? JSON.parse(text) as Record<string, unknown> : {}
     return `skipped dry_run controller_status=${String(result.status ?? 'unknown')} executor=${String(result.executor ?? 'unknown')} `
-      + `cycle=${cycle.cycleId} run_date=${runDate} source=${cycle.sourceStart}..${runDate} covered=${assessment.covered} `
+      + `cycle=${cycle.cycleId} phase=${phaseTag} run_date=${runDate} source=${cycle.sourceStart}..${runDate} covered=${assessment.covered} `
       + `dispatches=${realDispatches.length}${options.showBody ? ` body=${JSON.stringify(jsonBody)}` : ''}`
   }
 
@@ -454,29 +590,29 @@ export async function runFinLabFundamentalQuarterly(
   } catch (error) {
     if (!isFinLabDispatchTransportError(error)) throw error
     await record(undefined)
-    return `failed (dispatch_unconfirmed) cycle=${cycle.cycleId} run_id=${runId} function_call_id=unknown `
+    return `failed (dispatch_unconfirmed) cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId} function_call_id=unknown `
       + `error=${String((error as Error)?.message ?? error).slice(0, 120)}${lostText}`
   }
   if (!resp.ok && !isCloudRunPlatformError(resp.status, text) && isFinLabDispatchOutcomeUnknown(resp.status, text)) {
     await record(undefined)
-    return `failed (dispatch_unconfirmed) cycle=${cycle.cycleId} run_id=${runId} function_call_id=unknown error=html_${resp.status}${lostText}`
+    return `failed (dispatch_unconfirmed) cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId} function_call_id=unknown error=html_${resp.status}${lostText}`
   }
   if (!resp.ok) {
     await recordRefused(`dispatch_failed_${resp.status}`)
-    return `failed (${resp.status}): ${text.slice(0, 200)} cycle=${cycle.cycleId} run_id=${runId}${lostText}`
+    return `failed (${resp.status}): ${text.slice(0, 200)} cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId}${lostText}`
   }
   const result = text ? JSON.parse(text) as Record<string, unknown> : {}
   if (result.status === 'failed' || result.status === 'error') {
     await recordRefused(`dispatch_${String(result.status)}`)
-    return `failed: ${String(result.error ?? result.status)} cycle=${cycle.cycleId} run_id=${runId}${lostText}`
+    return `failed: ${String(result.error ?? result.status)} cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId}${lostText}`
   }
   const functionCallId = String(result.function_call_id ?? result.execution_id ?? '') || undefined
   await record(functionCallId)
   if (lostRun) {
-    return `failed (callback_lost) redispatched cycle=${cycle.cycleId} run_id=${runId} `
+    return `failed (callback_lost) redispatched cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId} `
       + `function_call_id=${functionCallId ?? 'unknown'}${lostText} superseded_function_call_id=${lostRun.function_call_id ?? 'unknown'}`
   }
-  return `triggered ${FINLAB_FUNDAMENTAL_QUARTERLY_TASK} cycle=${cycle.cycleId} run_id=${runId} `
+  return `triggered ${FINLAB_FUNDAMENTAL_QUARTERLY_TASK} cycle=${cycle.cycleId} phase=${phaseTag} run_id=${runId} `
     + `function_call_id=${functionCallId ?? 'unknown'} slot=s${slot}`
     + `${options.rehearsal ? ' rehearsal=canonical_dry_run' : ''} source=${cycle.sourceStart}..${runDate} callback expected`
 }
@@ -538,6 +674,7 @@ export async function handleFinLabFundamentalQuarterlyCallback(
   const runDate = typeof body.run_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.run_date) ? body.run_date : ''
   if (!runId || !runDate) return { success: false, ignored: true, reason: 'missing_run_id_or_run_date' }
   const cycle = fundamentalQuarterCycle(runDate)
+  const inLateSweepPhase = runDate > cycle.lateIndustryDeadline
   const state = await readFundamentalQuarterlyState(env.KV, cycle.cycleId)
   const entry = state.dispatches.find((dispatch) => dispatch.run_id === runId)
   if (entry && state.active?.run_id !== runId && (entry.outcome || state.active)) {
@@ -559,6 +696,7 @@ export async function handleFinLabFundamentalQuarterlyCallback(
 
   const outcome = classifyFundamentalQuarterlyCallback(body)
   let { status, summary } = outcome
+  let initialCompleted: FundamentalQuarterlyCompleted | undefined = state.initial_completed
   let completed: FundamentalQuarterlyCompleted | undefined = state.completed
   if (outcome.shouldReadBack) {
     try {
@@ -566,15 +704,24 @@ export async function handleFinLabFundamentalQuarterlyCallback(
       const coverage = await readFundamentalCoverage(env, cycle.filingDeadline, runDate)
       const assessment = assessFundamentalCoverage(coverage, cycle.filingDeadline, previousState.completed?.stock_count ?? null)
       if (assessment.covered) {
-        summary = `ingested cycle=${cycle.cycleId} ${coverageText(coverage)} run_id=${runId}`
-        completed = {
+        const record: FundamentalQuarterlyCompleted = {
           run_id: runId,
           cycle_id: cycle.cycleId,
           max_available_date: coverage.maxAvailableDate!,
+          session_count: coverage.sessionCount,
           stock_count: coverage.stockCount,
           eps_roe_stock_count: coverage.epsRoeStockCount,
           row_count: coverage.rowCount,
           at: nowIso,
+        }
+        if (inLateSweepPhase) {
+          summary = `ingested cycle=${cycle.cycleId} ${coverageText(coverage)} run_id=${runId}`
+          completed = record
+        } else {
+          // Do not permanently close the cycle until after lateIndustryDeadline (e.g. 08-31 for Q2 financial/insurance)
+          // so a post-late-deadline sweep dispatch always captures late-industry sessions.
+          summary = `ingested_initial cycle=${cycle.cycleId} sweep_after=${cycle.lateIndustryDeadline} ${coverageText(coverage)} run_id=${runId}`
+          initialCompleted = record
         }
       } else {
         const slot = fundamentalSlotFromRunId(runId)
@@ -601,6 +748,7 @@ export async function handleFinLabFundamentalQuarterlyCallback(
   await writeFundamentalQuarterlyState(env.KV, {
     ...state,
     active: state.active?.run_id === runId ? null : state.active,
+    ...(initialCompleted ? { initial_completed: initialCompleted } : {}),
     ...(completed ? { completed } : {}),
   })
   await logSchedulerResult(env.KV, FINLAB_FUNDAMENTAL_QUARTERLY_TASK, {

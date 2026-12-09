@@ -915,13 +915,7 @@ function HedgeSentimentCard({ risk, panelDate, isLoading = false }: { risk: any;
           <span className="ml-1 text-xs font-medium text-muted-foreground">/100</span>
         </p>
       </div>
-      <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--bg-3)]">
-        <div
-          className={cx('h-full rounded-full transition-all', toneBar(hedgeTone))}
-          style={{ width: `${normalized == null ? 0 : Math.max(2, Math.min(100, normalized))}%` }}
-        />
-      </div>
-      <div className="mt-3">
+      <div className="mt-2.5">
         <SegmentScale value={normalized} bands={HEDGE_BANDS} />
       </div>
 

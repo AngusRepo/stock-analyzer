@@ -375,6 +375,8 @@ const OFFICIAL_KV_KEYS: Partial<Record<OfficialRestrictionSource, string>> = {
   'official.tpex_punish': 'market:tpex_punished_stocks',
   'official.tpex_notice': 'market:tpex_attention_stocks',
 }
+/** Overwritten every trading day at 18:10; covers Lunar New Year closures without over-blocking because disposition entries filter expired end_date on read. */
+export const OFFICIAL_KV_LIST_TTL_SECONDS = 14 * 86400
 
 function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symbol: string; end_date: string | null }> {
   if (snapshot.type !== 'disposition') return snapshotSymbols(snapshot)
@@ -502,7 +504,7 @@ export async function refreshOfficialTradingRestrictions(env: Bindings, tradeDat
       await reconcileOfficialRestrictions(env, tradeDate, snapshot,
         openSymbolsBySource.get(source) ?? new Set(), untrackedOpenBySource.get(source) ?? new Set())
       const kvKey = OFFICIAL_KV_KEYS[source]
-      if (kvKey) await env.KV.put(kvKey, JSON.stringify(kvEntries(snapshot)), { expirationTtl: 86400 })
+      if (kvKey) await env.KV.put(kvKey, JSON.stringify(kvEntries(snapshot)), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
       counts[source] = snapshot.rows.length
     } catch (error) {
       failedSources.push({ source, error: `write:${error instanceof Error ? error.message : String(error)}`.slice(0, 200) })

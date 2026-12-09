@@ -30,8 +30,16 @@ export function StrategyBubbleChart({ items, selectedKey, onSelect }: StrategyBu
   return (
     <div className="mx-3 mt-2 rounded-md border border-white/[0.08] bg-white/[0.02] px-3 py-2">
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span className="font-medium text-foreground/90">
-          策略全景氣泡圖（勝率 × 滾動 Alpha × 樣本數 · {geom.points.length} 組）
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="font-medium text-foreground/90">
+            策略全景氣泡圖（勝率 × 滾動 Alpha × 樣本數 · {geom.points.length} 組）
+          </span>
+          {selectedPoint && (
+            <span className="inline-flex items-center gap-1.5 rounded border border-white/15 bg-white/[0.06] px-2 py-0.5 text-foreground sv-num">
+              <i className="inline-block h-2 w-2 rounded-full" style={{ background: selectedPoint.color }} />
+              {selectedPoint.name} · {selectedPoint.hitRatePct.toFixed(0)}% / {selectedPoint.alphaPct >= 0 ? '+' : ''}{selectedPoint.alphaPct.toFixed(2)}%
+            </span>
+          )}
         </span>
         <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
           <span className="inline-flex items-center gap-1">
@@ -170,27 +178,6 @@ export function StrategyBubbleChart({ items, selectedKey, onSelect }: StrategyBu
             )
           })}
 
-        {/* 選中策略座標標示（自動防邊界與防重疊） */}
-        {selectedPoint && (() => {
-          const anchor = selectedPoint.x > geom.plot.right - 130 ? 'end' : selectedPoint.x < geom.plot.left + 130 ? 'start' : 'middle'
-          const labelY = selectedPoint.y - selectedPoint.r - 8 < geom.plot.top + 8
-            ? selectedPoint.y + selectedPoint.r + 14
-            : selectedPoint.y - selectedPoint.r - 7
-          return (
-            <text
-              x={selectedPoint.x}
-              y={labelY}
-              textAnchor={anchor}
-              className="fill-foreground sv-num text-xs font-medium pointer-events-none"
-              fontSize={11}
-              paintOrder="stroke"
-              stroke="var(--card)"
-              strokeWidth={4}
-            >
-              {`${selectedPoint.name} (${selectedPoint.hitRatePct.toFixed(0)}% / ${selectedPoint.alphaPct >= 0 ? '+' : ''}${selectedPoint.alphaPct.toFixed(2)}%)`}
-            </text>
-          )
-        })()}
       </svg>
 
       {geom.skippedCount > 0 && (

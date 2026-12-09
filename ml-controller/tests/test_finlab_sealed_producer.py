@@ -43,7 +43,7 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=SimpleNamespace(get=no_sdk), login=no_sdk))
     monkeypatch.setattr(tool, 'login_finlab_sdk', no_sdk)
     counts = []
-    monkeypatch.setattr(tool, 'd1_counts', lambda start: counts.append(start) or {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda start, keys=None: counts.append(start) or {})
     monkeypatch.setattr(tool, 'start_date_for_years', lambda years: '2026-09-01')
     # Official external sources are independently tested; no network in this boundary replay.
     monkeypatch.setattr(tool, 'write_official_training_calendar', lambda **kwargs: None)

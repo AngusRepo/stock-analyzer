@@ -251,7 +251,7 @@ def test_source_capture_one_lane_three_distinct_artifacts_and_failure_is_not_gre
 
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=SimpleNamespace(get=fetch), login=None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda _: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda _: {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda _, keys=None: {})
     monkeypatch.setattr(tool, 'utc_now', lambda: '2026-09-08T00:00:00+00:00')
     monkeypatch.setattr(tool, 'fetch_official_board_frame', lambda: pd.DataFrame(
         [{'symbol': '2330', 'board': 'TWSE', 'source': 'test', 'report_date': '', 'observed_at': ''}]))

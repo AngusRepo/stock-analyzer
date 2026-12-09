@@ -134,7 +134,7 @@ def test_materializer_accepts_late_financial_and_saves_evidence(monkeypatch,tmp_
         'price:收盤價':pd.DataFrame(index=pd.to_datetime(['2023-05-15','2023-05-18']))}
     monkeypatch.setitem(sys.modules,'finlab',SimpleNamespace(data=SimpleNamespace(get=lambda key:frames[key]),login=lambda:None))
     monkeypatch.setattr(tool,'login_finlab_sdk',lambda fn:None)
-    monkeypatch.setattr(tool,'d1_counts',lambda *a:{})
+    monkeypatch.setattr(tool,'d1_counts',lambda *a,**k:{})
     out=tmp_path/'out'
     tool.materialize_specs(years=3,run_dir=out,lanes=['fundamental_factor_diversity'],
         key_scope={'fundamental_factor_diversity':{'eps'}},source_start_date='2023-01-01',source_end_date='2023-05-18')

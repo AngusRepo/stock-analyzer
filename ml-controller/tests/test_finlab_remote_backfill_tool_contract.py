@@ -1132,7 +1132,7 @@ def test_actual_daily_materialize_entry_seals_full_market_cap_history(monkeypatc
     monkeypatch.setitem(sys.modules,"finlab",SimpleNamespace(data=SimpleNamespace(
         get=lambda key:announcement if key=="dividend_announcement" else source.copy()),login=lambda:None))
     monkeypatch.setattr(tool,"login_finlab_sdk",lambda login:None)
-    monkeypatch.setattr(tool,"d1_counts",lambda start:{})
+    monkeypatch.setattr(tool,"d1_counts",lambda start,keys=None:{})
     monkeypatch.setattr(tool,"start_date_for_years",lambda years:"2026-09-01")
     from test_training_session_calendar import calendar_fixture
     calendar,_=calendar_fixture()
@@ -1165,7 +1165,7 @@ def test_daily_materialize_retains_auxiliary_history_before_daily_canonical_clip
     frame = pd.DataFrame({'2330': [0., 2.]}, index=days)
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=SimpleNamespace(get=lambda _: frame.copy()), login=lambda: None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda _: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda _: {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda _, keys=None: {})
     monkeypatch.setattr(tool, 'start_date_for_years', lambda _: '2023-10-13')
     monkeypatch.setattr(tool, 'required_wide_field_errors', lambda *a, **kw: [])
     tool.materialize_specs(years=3, run_dir=tmp_path, lanes=['fundamental_factor_diversity'],
@@ -1402,7 +1402,7 @@ def test_training_capture_fails_closed_when_requested_lane_is_skipped(monkeypatc
 
     monkeypatch.setitem(sys.modules, "finlab", SimpleNamespace(data=SimpleNamespace(get=get), login=lambda *a: None))
     monkeypatch.setattr(tool, "login_finlab_sdk", lambda fn: None)
-    monkeypatch.setattr(tool, "d1_counts", lambda *a: None)
+    monkeypatch.setattr(tool, "d1_counts", lambda *a, **k: None)
     for name in ("write_official_training_calendar", "write_training_breadth_capture"):
         monkeypatch.setattr(tool, name, lambda **kwargs: None)
     common = dict(years=3, lanes=["chip_diversity", "fundamental_factor_diversity"], source_start_date="2026-10-01",
@@ -1727,7 +1727,7 @@ def test_diff_recounts_stockvision_after_apply_and_marks_unmapped_lanes_unobserv
                          before_apply("daily_price", 2804)],
     }
     after = {"canonical_broker_flow_daily": 2394, "canonical_broker_rank_daily": 13595, "canonical_market_daily": 2416}
-    monkeypatch.setattr(tool, "d1_counts", lambda start: after if start == "2026-11-27" else pytest.fail(start))
+    monkeypatch.setattr(tool, "d1_counts", lambda start, keys=None: after if start == "2026-11-27" else pytest.fail(start))
     tool.refresh_stockvision_diff_counts(manifest, start="2026-11-27")
 
     by_lane = {diff["dataset_lane"]: diff["summary"] for diff in manifest["diff_reports"]}

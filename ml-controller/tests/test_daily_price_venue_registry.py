@@ -77,7 +77,7 @@ def test_actual_daily_materializer_automatically_seals_registry(monkeypatch,tmp_
         def __init__(self,*a,**kw):pass
         def get(self,key):return source.copy()
     monkeypatch.setattr(sealed,'SealedDailySource',Source)
-    monkeypatch.setattr(tool,'d1_counts',lambda start:{})
+    monkeypatch.setattr(tool,'d1_counts',lambda start,keys=None:{})
     monkeypatch.setattr(tool,'start_date_for_years',lambda years:'2026-09-01')
     monkeypatch.setattr(tool,'write_official_training_calendar',lambda **kw:None)
     monkeypatch.setattr(tool,'write_training_breadth_capture',lambda **kw:None)

@@ -134,7 +134,7 @@ def _materialize_broker(monkeypatch, tmp_path, broker):
             return broker() if callable(broker) else broker.copy()
     monkeypatch.setitem(sys.modules, 'finlab', SimpleNamespace(data=Source(), login=lambda *a, **kw: None))
     monkeypatch.setattr(tool, 'login_finlab_sdk', lambda login: None)
-    monkeypatch.setattr(tool, 'd1_counts', lambda start: {})
+    monkeypatch.setattr(tool, 'd1_counts', lambda start, keys=None: {})
     scope = {'broker_flow_diversity': set()}
 
     def run():

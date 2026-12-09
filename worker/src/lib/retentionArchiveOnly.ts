@@ -47,6 +47,13 @@ export type RetentionArchiveSource = {
   archiveScan?: { eligibilitySql: string; dateBoundSql: string }
   deleteTable?: string
   deleteKeyColumn?: string
+  /**
+   * Hot drain only (set by a learning drain gate): two-stage candidate page, see
+   * buildBoundedRetentionSelect. Columns follow the date column in a UNIQUE index.
+   */
+  candidateDayOrder?: readonly string[]
+  /** Hot drain only: raise the released-date floor with each committed delete. */
+  releasedDateFloor?: boolean
 }
 
 export type R2PolicyConfig = {

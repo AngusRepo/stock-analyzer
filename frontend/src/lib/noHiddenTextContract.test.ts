@@ -12,7 +12,7 @@ test('retired dead NAV research recharts panels stay removed', () => {
   }
 })
 
-test('identifiers are shown in full, not 12-char prefixes or hover-only titles', () => {
+test('identifiers avoid bare 12-char truncation or hover-only titles; long L4 hashes use copyable ShortHashCopy', () => {
   // 2026-12-01: L4DistributionPanel was deleted; the flow page shows the plan identity in full.
   const pipeline = src('pages/PipelinePage.tsx')
   assert(!/slice\(0, ?12\)/.test(pipeline))

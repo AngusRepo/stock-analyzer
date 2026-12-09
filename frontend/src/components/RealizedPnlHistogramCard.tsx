@@ -52,7 +52,7 @@ export function RealizedPnlHistogramCard() {
   return (
     <div className="space-y-2 px-4 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground sv-num">
-        <span>最近賣單樣本 {hist.totalClosed} 筆（勝 {hist.winCount} · 負 {hist.lossCount}）</span>
+        <span>最近 200 筆委託內賣單樣本 {hist.totalClosed} 筆（勝 {hist.winCount} · 負 {hist.lossCount}）</span>
         <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
           <span>
             勝率{' '}

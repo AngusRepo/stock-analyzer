@@ -49,7 +49,7 @@ RUN cd /app/worker \
     && npx esbuild src/node-runner/nativePaperJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/native-paper.cjs \
     && npx esbuild src/node-runner/atomicPopulationJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/atomic-population.cjs \
     && node -e "require('/app/worker-dist/src/lib/evidenceContracts.js'); require('/app/worker-dist/src/lib/finlabSourceContract.js'); require('/app/worker-dist/src/lib/schedulerExecutionTickets.js'); require('/app/worker-dist/src/lib/marketScreener.js'); require('/app/worker-dist/src/lib/s12ResearchStructureSnapshots.js'); require('/app/worker-dist/src/lib/pairedNavPromotionEvidence.js'); require('/app/worker-dist/src/lib/opbNavPublication.js')" \
-    && rm -rf /app/worker/node_modules /app/worker/src
+    && rm -rf /app/worker/node_modules /app/worker/src /root/.npm
 
 # Application source.
 COPY ml-controller/ /app/

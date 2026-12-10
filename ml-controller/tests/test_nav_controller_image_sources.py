@@ -41,6 +41,6 @@ def test_worker_npm_ci_cleans_node_modules_and_src_in_same_run():
     assert 'npx tsc -p tsconfig.json' in run
     assert 'npx esbuild src/node-runner/nativePaperJobMain.ts' in run
     assert 'npx esbuild src/node-runner/atomicPopulationJobMain.ts' in run
-    assert run.endswith('&& rm -rf /app/worker/node_modules /app/worker/src')
+    assert run.endswith('&& rm -rf /app/worker/node_modules /app/worker/src /root/.npm')
     assert dockerfile.index('COPY worker/ /app/worker/') < dockerfile.index('npm ci')
     assert 'COPY worker/migration_strategy_mining_ledger_2026_06_18.sql /app/worker/migration_strategy_mining_ledger_2026_06_18.sql' in dockerfile

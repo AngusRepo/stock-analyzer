@@ -53,7 +53,6 @@ const schedule: ScheduleRow[] = [
   { task: 'adapt', tw_time: 'post-ledger chain', owner: 'worker_chain', parameter_mode: 'adaptive_learning', layer: 'meta policy', description: 'Adaptive params refresh from verified evidence and reward ledger.' },
   { task: 'meta-learning-shadow', tw_time: 'post-adapt chain', owner: 'worker_chain', parameter_mode: 'adaptive_learning', layer: 'meta policy', description: 'NeuralUCB, NeuralTS, and NeuCB evidence-only shadow closure.' },
   { task: 'strategy-learning', tw_time: 'post-verify chain', owner: 'worker_chain', parameter_mode: 'adaptive_learning', layer: 'L4 allocation', description: 'Strategy decision-log learning and family ownership evidence.' },
-  { task: 'daily-report', tw_time: 'post-adapt chain', owner: 'worker_chain', parameter_mode: 'reporting', layer: 'governance', description: 'Daily report after verify, IC, ledger, and adaptive closure.' },
   { task: 'weekly-audit', tw_time: 'Friday 18:30', owner: 'gcp_scheduler', parameter_mode: 'reporting', layer: 'governance', description: 'Weekly audit report.' },
   { task: 'weekly-readiness', tw_time: 'Sunday 12:00', owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'Fail-close terminal summary for all required jobs in the current weekly cycle.' },
   { task: 'weekly-cleanup', tw_time: 'Sunday 04:00', owner: 'gcp_scheduler', parameter_mode: 'hard_boundary', layer: 'governance', description: 'D1/KV/runtime cleanup and lifecycle check; no retrain.' },

@@ -20,7 +20,6 @@ const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions'> = 
   'src/routes/stocks.ts': 'hydrates', // /:id/predictions, /:id/ai-summary
   'src/lib/pendingBuyOrchestrator.ts': 'pinned_only', // ensemble_v2.{avg_rank,signal,semantic_version,target_semantic_version}, alpha_context, models
   'src/lib/observabilityEvents.ts': 'pinned_only', // ensemble_v2.{signal_policy,ml_threshold_policy,validation,artifact_*}
-  'src/lib/dailyReport.ts': 'pinned_only', // models, meta_learner_used, arf_correction, signal
   'src/lib/runtimeTeacherEvidence.ts': 'pinned_only', // rank_score
   'src/lib/recommendationContext.ts': 'pinned_only', // rank_score of per-model rows; other helpers get hydrated rows
   'src/lib/retentionPredictionsReader.ts': 'pinned_only', // rank_score, ensemble_v2.avg_rank; whole rows go to hydrating callers

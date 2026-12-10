@@ -1,5 +1,5 @@
 import type { Bindings } from '../types'
-import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { databaseForTable } from './dataDomainRegistry'
 import { postVerifyOwnerAckEvidence, postVerifyControllerResponse, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
 import { normalizePaperChallengerCandidate, normalizePaperChallengerDailyMetrics, normalizePromotionAuditEvent } from './paperActiveChallenger'
 
@@ -11,9 +11,6 @@ const routes:Record<string,string>={
   'artifact-auto-promotion':'/model_pool/artifact_registry/auto_promote',
   'paper-active-postmarket':'/paper_challenger/postmarket_report',
 }
-const reportReadback=async(env:Bindings,date:string)=>databaseForDataDomain(env,'core').prepare(`
-  SELECT date,report_type,market_summary,ml_overview,buy_details,sell_alerts,recommendations,performance,theme_flow
-    FROM stock_analysis_reports WHERE date=? AND report_type='daily'`).bind(date).first()
 
 const candidateColumns=`candidate_id AS candidateId,candidate_type AS candidateType,current_state AS currentState,source,
   feature_set_version AS featureSetVersion,promotion_packet_json AS promotionPacketJson,notes`
@@ -114,15 +111,6 @@ export async function capturePostVerifyOwnerEvidence(env:Bindings,task:string,da
       throw new Error('post_verify_cache_invalidation_incomplete')
     return {schema:'post-verify-owner-operation-ack-v1',task,date,acks,cleared:deletes,expected:Number(counts[2])}
   }
-  if(task==='daily-report') {
-    if(!owners.some(row=>row.kind==='d1'&&row.owner?.table==='stock_analysis_reports'&&row.owner?.successful===true))
-      throw new Error('post_verify_daily_report_persistence_ack_missing')
-    if(!owners.some(row=>row.kind==='delivery'&&(row.owner?.delivery_acknowledged===true||row.owner?.delivery_not_configured===true)))
-      throw new Error('post_verify_daily_report_delivery_unacknowledged')
-    const report=await reportReadback(env,date)
-    if(!report)throw new Error('post_verify_daily_report_readback_missing')
-    return {schema:'post-verify-daily-report-evidence-v1',task,date,acks,report_sha256:await sha(report)}
-  }
   throw new Error(`post_verify_owner_evidence_adapter_missing:${task}`)
 }
 
@@ -141,8 +129,5 @@ export async function verifyPostVerifyOwnerEvidence(env:Bindings,task:string,dat
   if(task==='paper-intraday-cache-clear')return proof.schema==='post-verify-owner-operation-ack-v1'
     && Number.isSafeInteger(proof.cleared)&&proof.cleared===proof.expected
     && owners.filter(row=>row.kind==='storage'&&row.operation==='delete').reduce((n,row)=>n+Number(row.owner?.ack_count??0),0)===proof.cleared
-  if(task==='daily-report')return proof.schema==='post-verify-daily-report-evidence-v1'
-    && owners.some(row=>row.kind==='delivery'&&(row.owner?.delivery_acknowledged===true||row.owner?.delivery_not_configured===true))
-    && proof.report_sha256===await sha(await reportReadback(env,date))
   return false
 }

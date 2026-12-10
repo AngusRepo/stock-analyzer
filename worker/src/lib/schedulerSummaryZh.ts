@@ -1549,6 +1549,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'daily-report': (p) => {
+    if (/^disabled_by_design:daily_report_retired;/.test(p.raw)) return '每日報告已退役（12/3 拍板），盤後鏈不再產生報告'
     const m = /^daily report sent via (\S+): (\d+) BUY \/ (\d+) SELL$/.exec(p.raw)
     if (!m) return undefined
     // dailyReport.ts 的買進／賣出清單有 LIMIT 15／10，這兩個數字是報告列出的檔數，不是訊號總數

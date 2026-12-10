@@ -129,8 +129,9 @@ assert(
   'post-verify critical tasks must throw into durable stage last_error and can never finalize an error return as success',
 )
 assert(
-  postMarketChain.includes("'daily-report', env => generateDailyReport(env, ctx.runDate)"),
-  'LIVE-AUTH-B: the post-close daily report must close the business date its evidence reads back, not the wall-clock day',
+  !postMarketChain.includes('generate' + 'DailyReport') &&
+    postMarketChain.includes("logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired')"),
+  'Daily report is retired (Wei 12/3, DAILYREPORT-PAPER-COLS): the chain records a design-disabled skip receipt and never generates a report',
 )
 assert(
   postMarketChain.includes('const productionEligible = productionAuthority.allowed'),
@@ -282,9 +283,11 @@ assert(
   'post-verify chain must include paper-active postmarket promotion closure',
 )
 assert(
-  postMarketChain.indexOf("'daily-report', env => generateDailyReport") <
+  postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate") <
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired')") &&
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired')") <
     postMarketChain.indexOf("'paper-active-postmarket', env => runPaperActivePostmarketPromotion"),
-  'paper-active postmarket promotion should run after daily report source metrics are available',
+  'Daily report is retired (12/3): its skip receipt keeps the old slot between adapt and paper-active-postmarket',
 )
 assert(
   !postMarketChain.includes('runObsidianDaily') && !postMarketChain.includes('/obsidian/daily') &&

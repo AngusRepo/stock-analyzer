@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { createPostVerifyTaskCheckpoints, POST_VERIFY_FRESH_RECEIPT_SECONDS, POST_VERIFY_RETRY_SAFE_TASKS, postVerifyOwnerAckEvidence, postVerifyAckDescriptor, type PostVerifyTaskResult } from './postVerifyTaskCheckpoint'
-import { POST_VERIFY_HEAVY_TASKS, POST_VERIFY_MAX_HOPS, runPostVerifyCallbackChain } from './postMarketChain'
+import { POST_CLOSE_LIVE_EFFECT_TASKS, POST_VERIFY_HEAVY_TASKS, POST_VERIFY_MAX_HOPS, runPostVerifyCallbackChain } from './postMarketChain'
 import { controllerFetch } from './controllerClient'
 import { claimPipelineStage, markPipelineStageFenced, requeuePipelineStageFenced } from './pipelineStageLease'
 import { sendReportToChannels } from './notify'
@@ -18,7 +18,7 @@ import { classifySchedulerSummary } from './schedulerRunLogger'
 const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
   'strategy-evidence-metric-backfill','model-ic-rolling','artifact-auto-promotion','s12-replay-backfill',
-  'paper-intraday-cache-clear','adapt','daily-report','paper-active-postmarket',
+  'paper-intraday-cache-clear','adapt','paper-active-postmarket',
   'meta-learning-shadow','ga-shadow-daily','strategy-learning']
 
 function fixture() {
@@ -105,6 +105,11 @@ test('model-ic-rolling with no computed IC stays success with the attention summ
   const chainLog=await f.env.KV.get(`scheduler:run:post-verify-chain:${date}`,'json')
   assert.equal(chainLog.status,'success')
   assert.match(chainLog.summary,/model-ic-rolling:success/)
+  // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): design-disabled skip in live_canonical scope too.
+  const dailyReport=await f.env.KV.get(`scheduler:run:daily-report:${date}`,'json')
+  assert.equal(dailyReport.status,'skipped')
+  assert.match(dailyReport.summary,/^disabled_by_design:daily_report_retired; daily-report does not run/)
+  assert.match(chainLog.summary,/daily-report:disabled_by_design/)
   await runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:f.authority,taskRunner})
   assert.deepEqual(calls,tasks,'the settled receipt is terminal: the rerun does not call the producer again')
   f.sqlite.close()
@@ -123,11 +128,12 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
   f.sqlite.close()
 })
 
-test('LIVE-AUTH-B: the post-close window runs only the four live-effect tasks; promotion, adapt and GA stay historical',async()=>{
+test('LIVE-AUTH-B: the post-close window runs only the three live-effect tasks; promotion, adapt and GA stay historical',async()=>{
+  assert.deepEqual([...POST_CLOSE_LIVE_EFFECT_TASKS],['paper-intraday-cache-clear','paper-active-postmarket','meta-learning-shadow'])
   const scopes=[
     {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','ga-shadow-daily']},
     {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','adapt',
-      'daily-report','paper-active-postmarket','meta-learning-shadow','ga-shadow-daily']},
+      'paper-active-postmarket','meta-learning-shadow','ga-shadow-daily']},
   ]
   for(const scope of scopes){
     const f=fixture(), calls:string[]=[]
@@ -162,6 +168,12 @@ test('LIVE-AUTH-B: the post-close window runs only the four live-effect tasks; p
     assert.equal(obsidian.status,'skipped')
     assert.match(obsidian.summary,/^disabled_by_design:obsidian_retired; obsidian-sync does not run/)
     assert.match(chainLog.summary,/obsidian-sync:disabled_by_design/)
+    // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): never handed to a producer, settled by a design-disabled skip in every scope.
+    const dailyReport=await f.env.KV.get(`scheduler:run:daily-report:${date}`,'json')
+    assert.equal(dailyReport.status,'skipped')
+    assert.match(dailyReport.summary,/^disabled_by_design:daily_report_retired; daily-report does not run/)
+    assert.doesNotMatch(dailyReport.summary,/live-canonical only/,'must not read as a should-have-run skip')
+    assert.match(chainLog.summary,/daily-report:disabled_by_design/)
     f.sqlite.close()
   }
 })
@@ -367,7 +379,7 @@ test('LIVE-AUTH-B: an independent effect with an unknown outcome settles as a ne
   const g=fixture(), seen:string[]=[]
   const authority=async()=>({...await g.authority(),allowed:false,runScope:'historical_replay' as const,
     reason:'next_executable_session_opened_use_snapshot_only_repair',liveEffectsAllowed:true,liveEffectsReason:'post_close_next_session_window'})
-  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket','daily-report'].includes(task)
+  const taskRunner=async(task:string)=>{seen.push(task);return ['paper-active-postmarket','meta-learning-shadow'].includes(task)
     ?{...success(task),status:'error' as const,summary:'Controller HTTP 504: timeout'}:success(task)}
   assert.equal(await runPostVerifyCallbackChain(g.env,g.ctx,{productionAuthority:authority,taskRunner}),'success')
   assert.equal(seen.at(-1),'strategy-learning')
@@ -567,28 +579,6 @@ test('scoped report rejects failed provider delivery instead of recording a fals
   }finally{globalThis.fetch=previous;f.sqlite.close()}
 })
 
-test('report fresh proof detects deleted actual report and never repeats delivered notification',async()=>{
-  const f=fixture(),previous=globalThis.fetch
-  f.sqlite.exec(`CREATE TABLE stock_analysis_reports(date TEXT,report_type TEXT,market_summary TEXT,ml_overview TEXT,
-    buy_details TEXT,sell_alerts TEXT,recommendations TEXT,performance TEXT,theme_flow TEXT,PRIMARY KEY(date,report_type));`)
-  f.env.DISCORD_WEBHOOK_URL='https://fixture-not-a-real-provider.invalid'
-  let notifications=0
-  globalThis.fetch=async()=>{notifications++;return new Response(null,{status:204})}
-  const produce=async(env:any)=>{
-    await env.DB.prepare("INSERT INTO stock_analysis_reports VALUES(?,'daily','{}','{}','[]','[]','[]','{}','[]')").bind(date).run()
-    await sendReportToChannels(env,[{description:'fixture'}],'fixture')
-    const result=success('daily-report')
-    return {...result,evidence:await capturePostVerifyOwnerEvidence(env,'daily-report',date,result)}
-  }
-  const options={verifyResult:(result:PostVerifyTaskResult)=>verifyPostVerifyOwnerEvidence(f.env,'daily-report',date,result)}
-  try{
-    await (await f.manager()).run('daily-report',produce,options)
-    f.sqlite.exec('DELETE FROM stock_analysis_reports')
-    await assert.rejects((await f.manager()).run('daily-report',produce,options),/artifact_changed_requires_reconciliation/)
-    assert.equal(notifications,1)
-  }finally{globalThis.fetch=previous;f.sqlite.close()}
-})
-
 test('Paper owner proof reads actual candidate/metric/audit rows and never repeats optional mutation',async()=>{
   const f=fixture(),previous=globalThis.fetch
   const ddl=readFileSync('domain-schemas/paper.sql','utf8')
@@ -667,6 +657,15 @@ test('Obsidian sync retired (FG-11g): obsidian-sync has no post-verify owner evi
   }finally{f.sqlite.close()}
 })
 
+test('Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): daily-report has no post-verify owner evidence adapter any more',async()=>{
+  const f=fixture()
+  try{
+    // The task left the chain on 12/3; a success claimed for it cannot be captured as an owner operation.
+    await assert.rejects(capturePostVerifyOwnerEvidence(f.env,'daily-report',date,success('daily-report')),
+      /post_verify_owner_evidence_adapter_missing:daily-report/)
+  }finally{f.sqlite.close()}
+})
+
 test('unrecordable result closes its claim as ERROR before failing instead of leaving it running',async()=>{
   const f=fixture(), manager=await f.manager()
   await assert.rejects(manager.run('huge',async()=>({...success('huge'),evidence:{blob:'x'.repeat(40_000)}}),{retrySafe:true}),/receipt_too_large/)
@@ -738,15 +737,15 @@ test('expired lease keeps a non-idempotent running receipt blocked and names it'
 
 test('LIVE-AUTH-B: an expired independent-effect claim settles as a never-rerun error for the same task and unblocks the date',async()=>{
   const f=fixture();let calls=0
-  // daily-report hangs on an untimed Discord send past the checkpoint timeout and its invocation dies.
-  await assert.rejects((await f.manager()).run('daily-report',async()=>{calls++;return new Promise<PostVerifyTaskResult>(()=>{})},
+  // paper-active-postmarket hangs on an untimed controller call past the checkpoint timeout and its invocation dies.
+  await assert.rejects((await f.manager()).run('paper-active-postmarket',async()=>{calls++;return new Promise<PostVerifyTaskResult>(()=>{})},
     {timeoutMs:2,critical:false,independentEffect:true}),/timeout_unsettled/)
   const next=await takeover(f,'lease-B')
-  const settled=await next.run('daily-report',async()=>{calls++;return success('daily-report')},{critical:false,independentEffect:true})
-  assert.equal(settled.status,'error');assert.match(settled.summary,/lease_expired_reclaimed:daily-report/)
+  const settled=await next.run('paper-active-postmarket',async()=>{calls++;return success('paper-active-postmarket')},{critical:false,independentEffect:true})
+  assert.equal(settled.status,'error');assert.match(settled.summary,/lease_expired_reclaimed:paper-active-postmarket/)
   // Replayed, never rerun: it must stay optional or the chain fails the date on every delivery.
   assert.equal(settled.critical,false)
-  assert.equal(calls,1,'the report is not sent again')
+  assert.equal(calls,1,'the postmarket report is not rerun')
   assert.equal((await next.run('strategy-learning',async()=>{calls++;return success('strategy-learning')})).status,'success')
   assert.equal(calls,2)
   assert.deepEqual(f.sqlite.prepare('SELECT state FROM post_verify_task_receipts_v1 ORDER BY state').all().map((row:any)=>row.state),
@@ -754,26 +753,26 @@ test('LIVE-AUTH-B: an expired independent-effect claim settles as a never-rerun 
   f.sqlite.close()
 })
 
-test('LIVE-AUTH-B: in the chain a daily-report claim left by a dead invocation is replayed as optional and the date succeeds',async()=>{
+test('LIVE-AUTH-B: in the chain a paper-active-postmarket claim left by a dead invocation is replayed as optional and the date succeeds',async()=>{
   const f=fixture(), seen:string[]=[]
   const authority=async()=>({...await f.authority(),allowed:false,runScope:'historical_replay' as const,
     reason:'next_executable_session_opened_use_snapshot_only_repair',liveEffectsAllowed:true,liveEffectsReason:'post_close_next_session_window'})
   let hang=true
   const taskRunner=async(task:string)=>{seen.push(task)
-    return task==='daily-report'&&hang?new Promise<PostVerifyTaskResult>(()=>{}):success(task)}
-  // Earlier tasks settle immediately; the budget only has to expire on the hanging daily-report.
+    return task==='paper-active-postmarket'&&hang?new Promise<PostVerifyTaskResult>(()=>{}):success(task)}
+  // Earlier tasks settle immediately; the budget only has to expire on the hanging paper-active-postmarket.
   await assert.rejects(runPostVerifyCallbackChain(f.env,f.ctx,{productionAuthority:authority,taskRunner,taskTimeoutMs:200}),
-    /timeout_unsettled:daily-report/)
+    /timeout_unsettled:paper-active-postmarket/)
   hang=false
   await takeover(f,'lease-B')
   const next={...f.ctx,stageLeaseOwner:'lease-B'}
   // Replays settle immediately; a 5 ms budget times out under a loaded CI runner.
   assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:10_000}),'success')
-  assert.equal(seen.filter(task=>task==='daily-report').length,1,'the report is not sent again')
+  assert.equal(seen.filter(task=>task==='paper-active-postmarket').length,1,'the postmarket report is not rerun')
   assert.equal(seen.at(-1),'strategy-learning')
   // A further delivery replays the same settled receipts and still succeeds.
   assert.equal(await runPostVerifyCallbackChain(f.env,next,{productionAuthority:authority,taskRunner,taskTimeoutMs:10_000}),'success')
-  assert.equal(seen.filter(task=>task==='daily-report').length,1)
+  assert.equal(seen.filter(task=>task==='paper-active-postmarket').length,1)
   f.sqlite.close()
 })
 
@@ -1013,7 +1012,7 @@ test('EC-F: the operator dump closes a listed task stored as retrySafe:false, ma
 
 test('LIVE-AUTH-B: the operator dump closes an expired independent-effect claim without a verdict, matching the reclaim',async()=>{
   const f=fixture()
-  await assert.rejects((await f.manager()).run('daily-report',async()=>new Promise<PostVerifyTaskResult>(()=>{}),
+  await assert.rejects((await f.manager()).run('paper-active-postmarket',async()=>new Promise<PostVerifyTaskResult>(()=>{}),
     {timeoutMs:2,critical:false,independentEffect:true}),/timeout_unsettled/)
   const rows=dumpRows(f)
   f.sqlite.prepare("UPDATE pipeline_stage_runs SET lease_expires_at='2000-01-01 00:00:00'").run()

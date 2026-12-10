@@ -171,15 +171,18 @@ def next_opb_policy(l4, opb):
     `opb` must write out every v3 knob (no code default stands in, the market proxy
     included; OPB_V3_OPTIONAL_KEYS only when used). `migration` and `approved_policy_identity`
     are derived, never supplied: from a v2 source the migration record comes from the v2
-    block (`opb_v3_migration`). A v3 source is no second schema change: the link may only
-    set, change or drop OPB_V3_OPTIONAL_KEYS and/or update `arms` (retiring/adding arm ids
-    while keeping every surviving arm id's definition identical), with every other knob as
-    the source has it; the source keeps its migration record after its stored identity is
-    checked. Everything outside the OPB block stays as it is.
+    block (`opb_v3_migration`). A v3 source is no second schema change: one link changes
+    either OPB_V3_OPTIONAL_KEYS or `arms`, never both (each step has one concern and one
+    rollback/readback contract). An `arms` link keeps context_identity identical, retains at
+    least one challenger arm besides `base`, forbids redefining a surviving arm id or
+    renaming a surviving definition, and rejects canonical no-ops (including reorder-only).
+    Every other knob stays byte-identical (`digest`) to the source, and the source keeps its
+    migration record after its stored identity is checked. Everything outside the OPB block
+    stays as it is.
     """
     from services.l4_distribution_runtime import distribution_policy_identity
-    from services.l4_opb_selection import (OPB_SCHEMA, OPB_SCHEMA_V3, V3_CONFIG_KEYS, is_v2, validate_arms,
-                                           validate_constraints)
+    from services.l4_opb_selection import (OPB_SCHEMA, OPB_SCHEMA_V3, V3_CONFIG_KEYS, context_identity, is_v2,
+                                           validate_arms, validate_constraints)
     source_schema = (l4.get('opb') or {}).get('schema_version') if isinstance(l4, dict) else None
     if (not is_v2(l4) or l4.get('scope') != 'paper' or not isinstance(l4.get('opb'), dict)
             or source_schema not in (OPB_SCHEMA, OPB_SCHEMA_V3)):
@@ -197,12 +200,20 @@ def next_opb_policy(l4, opb):
     if not isinstance(opb.get('arms'), list) or not all(isinstance(arm, dict) for arm in opb['arms']):
         raise _fail('opb_change_arms_invalid')
     policy = deepcopy(l4)
+    optional_changed = False
+    arms_bytes_changed = False
     if source_schema == OPB_SCHEMA_V3:
         derived = {'approved_policy_identity', 'migration'}
-        kept = {k: v for k, v in l4['opb'].items() if k not in derived | OPB_V3_MUTABLE_KEYS}
-        if ({k: v for k, v in opb.items() if k not in OPB_V3_MUTABLE_KEYS} != kept
-                or {k: opb.get(k) for k in OPB_V3_MUTABLE_KEYS} == {k: l4['opb'].get(k) for k in OPB_V3_MUTABLE_KEYS}):
+        kept_source = {k: v for k, v in l4['opb'].items() if k not in derived | OPB_V3_MUTABLE_KEYS}
+        kept_target = {k: v for k, v in opb.items() if k not in OPB_V3_MUTABLE_KEYS}
+        if digest(kept_target) != digest(kept_source):
             raise _fail('opb_change_v3_source_changes_only_optional_fields')
+        opt_source = {k: l4['opb'][k] for k in OPB_V3_OPTIONAL_KEYS if k in l4['opb']}
+        opt_target = {k: opb[k] for k in OPB_V3_OPTIONAL_KEYS if k in opb}
+        optional_changed = digest(opt_target) != digest(opt_source)
+        arms_bytes_changed = digest(opb['arms']) != digest(l4['opb']['arms'])
+        if arms_bytes_changed and optional_changed:
+            raise _fail('opb_change_v3_arms_and_optional_combined')
         identity = l4['opb'].get('approved_policy_identity')
         if (not isinstance(identity, str)
                 or identity != distribution_policy_identity(l4, l4['artifact']['l3_identity'])):
@@ -214,10 +225,25 @@ def next_opb_policy(l4, opb):
     validate_constraints(policy['constraints'])
     target_arms = validate_arms(policy)          # v3: validate_v3_config, then every arm
     if source_schema == OPB_SCHEMA_V3:
-        source_defs = {arm_id: def_digest for arm_id, _, def_digest in validate_arms(l4)}
-        for arm_id, _, def_digest in target_arms:
-            if arm_id in source_defs and source_defs[arm_id] != def_digest:
-                raise _fail('opb_change_v3_arm_redefined:' + arm_id)
+        source_arms = validate_arms(l4)
+        source_pairs = {(arm_id, def_digest) for arm_id, _, def_digest in source_arms}
+        target_pairs = {(arm_id, def_digest) for arm_id, _, def_digest in target_arms}
+        arms_changed = target_pairs != source_pairs
+        if not arms_changed and not optional_changed:
+            raise _fail('opb_change_v3_source_changes_only_optional_fields')
+        if arms_changed:
+            if len(target_arms) < 2:
+                raise _fail('opb_change_v3_challenger_required')
+            source_by_id = {arm_id: def_digest for arm_id, _, def_digest in source_arms}
+            source_by_digest = {def_digest: arm_id for arm_id, _, def_digest in source_arms}
+            for arm_id, _, def_digest in target_arms:
+                if arm_id in source_by_id and source_by_id[arm_id] != def_digest:
+                    raise _fail('opb_change_v3_arm_redefined:' + arm_id)
+                if def_digest in source_by_digest and source_by_digest[def_digest] != arm_id:
+                    raise _fail('opb_change_v3_arm_renamed:' + source_by_digest[def_digest] + '->' + arm_id)
+            if (context_identity(policy, policy['artifact']['l3_identity'])
+                    != context_identity(l4, l4['artifact']['l3_identity'])):
+                raise _fail('opb_change_v3_arms_moved_context')
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
     return policy
 
@@ -458,13 +484,30 @@ def expected_configuration(state, activation):
 
 def validate_activation_chain(before, after, chain):
     """Accept exactly the recomputed chain, then restore `after` to `before` for the pin."""
+    from services.l4_opb_selection import is_v3, validate_arms
     fail = lambda: RuntimeError('l4_execution_policy_activation_invalid')
     if not isinstance(chain, list) or not chain or not all(isinstance(a, dict) for a in chain):
         raise fail()
     state = {'trading_config': before['trading_config'], 'risk_config': before['risk_config']}
+    seen_v3_by_id, seen_v3_by_digest = {}, {}
+
+    def _track_v3_arms(trading):
+        l4 = trading.get('l4Distribution')
+        if not is_v3(l4):
+            return
+        for arm_id, _, def_digest in validate_arms(l4):
+            if arm_id in seen_v3_by_id and seen_v3_by_id[arm_id] != def_digest:
+                raise _fail('opb_change_v3_arm_redefined:' + arm_id)
+            if def_digest in seen_v3_by_digest and seen_v3_by_digest[def_digest] != arm_id:
+                raise _fail('opb_change_v3_arm_renamed:' + seen_v3_by_digest[def_digest] + '->' + arm_id)
+            seen_v3_by_id[arm_id] = def_digest
+            seen_v3_by_digest[def_digest] = arm_id
+
     try:
+        _track_v3_arms(state['trading_config'])
         for activation in chain:
             trading, risk = expected_configuration(state, activation)
+            _track_v3_arms(trading)
             state = {'trading_config': trading, 'risk_config': risk}
     except (KeyError, TypeError, ValueError):
         raise fail()

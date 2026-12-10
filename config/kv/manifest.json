@@ -16,7 +16,17 @@
           "optional": true,
           "default_owner": "none: absent keeps the legacy latest-five-sells P5 rule (worker/src/lib/riskChecks/p5Losses.ts)",
           "optuna": false,
-          "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Scale owner: with lossGuard set, the P5 scale is owned by lossGuard.scale; circuit.positionScales.lossStreak only serves the legacy branch (no lossGuard) and the p5Recovery preview, and is removed at the next re-pin."
+          "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Sole P5 scale owner (required in Paper scope by validateTradingConfig; legacy P5 branch removed in #242/#588 Phase 2; circuit.positionScales.lossStreak ignored and removed via l4-policy-circuit-scales-change-v1)."
+        },
+        "circuit.positionScales": {
+          "owner": "trading:config",
+          "type": "object",
+          "range": "highVol (0, 1]; severeHighVol (0, 1]; momentumZone.{RED,YELLOW} (0, 1]",
+          "optional": true,
+          "default_owner": "none: never defaulted (worker/src/lib/circuitPositionScales.ts)",
+          "written_by": "tools/activate_l4_policy.py prepare-circuit-scales (l4-policy-circuit-scales-change-v1 removes retired lossStreak)",
+          "optuna": false,
+          "note": "Relative circuit position scales for P3 (highVol/severeHighVol), P4 (highVol/severeHighVol), and P6 (momentumZone.{RED,YELLOW}). Phase 2 (#242/#588) removes lossStreak from the interface and ignores it during transition until l4-policy-circuit-scales-change-v1 deletes it from KV; P5 scale is solely owned by circuit.lossGuard.scale. Part of the Paper grant config identity; not in any Optuna or GA search space."
         },
         "fees.commissionDiscountFactor": {
           "owner": "trading:config",

@@ -3,11 +3,13 @@ import { readFileSync } from 'node:fs'
 import { circuitPositionScales } from './circuitPositionScales'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { checkP4Breadth } from './riskChecks/p4Breadth'
-import { P5_LOSS_POSITION_SCALE, p5LossStreakScale } from './riskChecks/p5Losses'
+import { checkP6Momentum } from './riskChecks/p6Momentum'
+import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 import { DEFAULT_TRADING_CONFIG, validateTradingConfig } from './tradingConfig'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 
-const SCALES = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 }, lossStreak: 0.5 }
+const SCALES = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } }
+const SCALES_WITH_TRANSITION = { ...SCALES, lossStreak: 0.5 }
 
 function config(maxPositionPct = 0.08, scales?: typeof SCALES): any {
   const cfg = structuredClone(DEFAULT_TRADING_CONFIG) as any
@@ -35,9 +37,35 @@ async function run(): Promise<void> {
   const wider = await checkP3MarketRisk(risk('orange'), config(0.12, SCALES), deps(0.12))
   assert.equal(wider!.maxPositionPct, 0.06)
   assert.equal((await checkP3MarketRisk(risk('orange'), config(0.12), deps(0.12)))!.maxPositionPct, 0.04)
-  assert.equal(p5LossStreakScale(undefined), P5_LOSS_POSITION_SCALE)
-  assert.equal(p5LossStreakScale({ positionScales: { ...SCALES, lossStreak: 0.4 } }), 0.4)
+  // Three-key positionScales (and transition 4-key with ignored lossStreak) validate identically and strip lossStreak.
+  assert.deepEqual(circuitPositionScales({ positionScales: SCALES }), SCALES)
+  assert.deepEqual(circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }), SCALES)
+  assert.equal('lossStreak' in (circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }) as any), false)
   assert.equal(circuitPositionScales({}), null)
+  for (const level of ['orange', 'red']) {
+    assert.equal(
+      (await checkP3MarketRisk(risk(level), config(0.08, SCALES), deps(0.08)))!.maxPositionPct,
+      (await checkP3MarketRisk(risk(level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)))!.maxPositionPct,
+      `P3 3-key vs 4-key ${level}`,
+    )
+    assert.equal(
+      (await checkP4Breadth(risk('green', level), config(0.08, SCALES), deps(0.08)))!.maxPositionPct,
+      (await checkP4Breadth(risk('green', level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)))!.maxPositionPct,
+      `P4 3-key vs 4-key ${level}`,
+    )
+  }
+  const mockMarketDb = {
+    prepare: () => ({
+      bind: () => ({
+        first: async () => ({ date: '2026-10-21', zone: 'RED', momentum_score: 20, advance_ratio: 0.3, bull_alignment_pct: 30, avg_return_20d: -0.05 }),
+      }),
+    }),
+  } as unknown as D1Database
+  const p6Three = await checkP6Momentum(mockMarketDb, deps(0.08), config(0.08, SCALES).circuit)
+  const p6Four = await checkP6Momentum(mockMarketDb, deps(0.08), config(0.08, SCALES_WITH_TRANSITION as any).circuit)
+  assert.equal(p6Three?.halt, false)
+  assert.ok(Math.abs((p6Three?.maxPositionPct ?? 0) - 0.08 * 0.3) < 1e-12)
+  assert.equal(p6Three?.maxPositionPct, p6Four?.maxPositionPct, 'P6 3-key vs 4-key')
   for (const bad of [{ ...SCALES, lossStreak: 0 }, { ...SCALES, highVol: 1.2 }, { ...SCALES, extra: 1 },
     { ...SCALES, momentumZone: { RED: 0.3 } }]) {
     assert.throws(() => circuitPositionScales({ positionScales: bad }), /circuit_position_scales_invalid/)
@@ -46,6 +74,7 @@ async function run(): Promise<void> {
   // The v2 validator holds the owner split; release-evidence errors are covered elsewhere.
   const v2Errors = (mutate: (cfg: any) => void) => {
     const cfg = config(0.08, SCALES)
+    cfg.circuit.lossGuard = structuredClone(R33_LOSS_GUARD)
     cfg.l4Distribution = { policy_schema: 'l4-distribution-policy-v2', scope: 'paper', artifact: {},
       constraints: { risk_aversion: 2, alpha_strength: 1, turnover_penalty: 0, l2_penalty: 0,
         return_history_lookback_sessions: 252, cost_objective: 'entry_round_trip_v1' },

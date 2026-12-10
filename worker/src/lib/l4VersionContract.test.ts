@@ -3,14 +3,15 @@ import test from 'node:test'
 import { L4_FEATURE_SCHEMA, L4_TIMEXER_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
 import { withSwingExit } from './swingExitConfig.testSupport'
+import { withR33LossGuard } from './r33LossGuard.testSupport'
 import { refreshExpectedReturnServingState } from './expectedReturnServingState'
 import { officialTradingRestrictionsRefreshComplete, runDailyAllocatorEvReadiness } from './updateOrchestrator'
 import { runL4DistributionRefresh, runActive8OofLifecycle } from './controllerResearchWorkflows'
 
 function fixture() {
   // Policy v1 is retired and trading:config owns maxPositions (NEW-H1f): the fixture is a v2 Paper config.
-  const config=withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}}))
-  config.circuit={...config.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+  const config=withR33LossGuard(withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}})))
+  config.circuit={...config.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}} as any
   const identity={artifact_id:'synthetic',cohort_id:'test',payload_checksum:'a'.repeat(64),base_artifact_set_checksum:'b'.repeat(64)}
   const model='c'.repeat(64)
   const receipt={schema_version:'l4-paper-acceptance-v1',feature_schema:L4_FEATURE_SCHEMA,model_checksum:model,

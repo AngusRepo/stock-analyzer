@@ -1,5 +1,6 @@
 import assert from 'node:assert'
 import { checkP5Losses } from './riskChecks/p5Losses'
+import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 import { checkP6Momentum } from './riskChecks/p6Momentum'
 import { checkP7Streak } from './riskChecks/p7Streak'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
@@ -40,7 +41,7 @@ function assertFailClosed(layer: string, result: any) {
 async function run(): Promise<void> {
   const db = new ThrowingDB() as unknown as D1Database
 
-  assertFailClosed('P5', await checkP5Losses(db, deps))
+  assertFailClosed('P5', await checkP5Losses(db, deps, { policy: R33_LOSS_GUARD, sessions: ['2026-09-14'] }))
   assertFailClosed('P6', await checkP6Momentum(db, deps))
   assertFailClosed('P7', await checkP7Streak(db, DEFAULT_TRADING_CONFIG, deps))
 }

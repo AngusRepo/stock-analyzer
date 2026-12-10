@@ -8,7 +8,8 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { getTwClockParts } from './twMarketSession'
 import { sendDiscordNotification } from './notify'
 import { buildPaperBuyIntentKey } from './paperOrderIntent'
-import { checkP5Losses } from './riskChecks/p5Losses'
+import { checkP5Losses, p5WindowSessions } from './riskChecks/p5Losses'
+import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 import { getTradingConfig, invalidateConfigCache } from './tradingConfig'
 import { SWING_EXIT_KV } from './swingExitConfig.testSupport'
 import { normalizePaperExecutionEvent } from './paperExecutionEvents'
@@ -65,17 +66,21 @@ test('exception restores formal context, nesting is forbidden, native closed-ses
 
 test('P5 stop losses scale the injected account without halting other accounts', async () => {
   const sqlite = new DatabaseSync(':memory:')
-  sqlite.exec('CREATE TABLE paper_orders(id INTEGER PRIMARY KEY,account_id INTEGER,side TEXT,price REAL,shares REAL,commission REAL,tax REAL,note TEXT)')
+  sqlite.exec('CREATE TABLE paper_orders(id INTEGER PRIMARY KEY,account_id INTEGER,symbol TEXT,side TEXT,price REAL,shares REAL,commission REAL,tax REAL,note TEXT,created_at TEXT)')
+  sqlite.exec('CREATE TABLE paper_positions(account_id INTEGER,symbol TEXT,shares REAL,entry_date TEXT)')
   sqlite.exec(readFileSync(new URL('../../domain-migrations/paper/0006_p5_rearm.sql', import.meta.url), 'utf8'))
-  for (let i = 0; i < 3; i++) sqlite.prepare('INSERT INTO paper_orders(account_id,side,price,shares,commission,tax,note) VALUES(2,\'sell\',90,100,20,27,?)')
-    .run(JSON.stringify({ entry_price: 100, exit_category:'hard_stop' }))
+  const symbols = ['2330', '2317', '2454']
+  for (let i = 0; i < 3; i++) sqlite.prepare("INSERT INTO paper_orders(account_id,symbol,side,price,shares,commission,tax,note,created_at) VALUES(2,?,'sell',90,100,20,27,?,'2026-09-04 05:00:00')")
+    .run(symbols[i], JSON.stringify({ entry_price: 100, exit_category: 'hard_stop', entry_date: `2026-08-2${i}` }))
   const db = { prepare(sql: string) { return { bind(...args: any[]) { return { async all() { return { results: sqlite.prepare(sql).all(...args) } } } } } } } as D1Database
   const p = ports()
-  const result = await withPaperExecutionScope(p, () => checkP5Losses(db, { defaults, effectiveBuy: .6, effectiveSell: .4 }))
+  const sessions = await p5WindowSessions(db, { get: async () => null } as unknown as KVNamespace, R33_LOSS_GUARD, p.nowMs)
+  const window = { policy: structuredClone(R33_LOSS_GUARD), sessions }
+  const result = await withPaperExecutionScope(p, () => checkP5Losses(db, { defaults, effectiveBuy: .6, effectiveSell: .4 }, window, null))
   assert.equal(result.result?.halt, false)
   assert.equal(result.result?.maxPositionPct, .15)
-  assert.match(result.result?.reason ?? '', /3.*3/)
-  assert.equal(await checkP5Losses(db, { defaults, effectiveBuy: .6, effectiveSell: .4 }), null)
+  assert.match(result.result?.reason ?? '', /3\/3/)
+  assert.equal(await checkP5Losses(db, { defaults, effectiveBuy: .6, effectiveSell: .4 }, window, null), null)
   sqlite.close()
 })
 

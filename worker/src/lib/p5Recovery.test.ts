@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { previewP5Recovery, applyP5Recovery, p5WindowSessions, type P5RecoveryCircuit, type P5RecoveryWindow } from './p5Recovery'
@@ -10,15 +9,26 @@ import { checkS1KillSwitch } from './riskChecks/s1KillSwitch'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 import { withPaperExecutionScope } from './paperExecutionScope'
+import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 
 const deps = { defaults: { halt: false, maxPositionPct: .3, buyConfThreshold: .6, sellConfThreshold: .4 }, effectiveBuy: .6, effectiveSell: .4 }
-const CONFIRMED_LOSS_GUARD: P5LossGuardPolicy = JSON.parse(
-  readFileSync(new URL('../../../tools/r33_cutover_config_changes_20261207.json', import.meta.url), 'utf8'),
-).set['trading:config.circuit.lossGuard']
+const CONFIRMED_LOSS_GUARD: P5LossGuardPolicy = structuredClone(R33_LOSS_GUARD)
 
+let sellSeq = 0
 function sell(f: ReturnType<typeof l4NativeFixture>, account = 1, pnl = -100) {
+  sellSeq += 1
+  const symbol = String(2300 + sellSeq)
   f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
-    VALUES(?,'2330','sell',100,90,9000,?,'2026-07-17')`).run(account, JSON.stringify({ realized_pnl: pnl, exit_category:'hard_stop' }))
+    VALUES(?,?,'sell',100,90,9000,?,'2026-09-11 05:00:00')`).run(
+    account,
+    symbol,
+    JSON.stringify({ realized_pnl: pnl, exit_category: 'hard_stop', entry_date: '2026-08-20' }),
+  )
+}
+async function p5Window(f: ReturnType<typeof l4NativeFixture>) {
+  const policy = structuredClone(CONFIRMED_LOSS_GUARD)
+  const sessions = await p5WindowSessions(f.env.CORE_DB, f.env.KV, policy, f.ports.nowMs)
+  return { policy, sessions }
 }
 function windowSell(
   f: ReturnType<typeof l4NativeFixture>,
@@ -38,7 +48,8 @@ function windowSell(
   )
 }
 async function request(f: ReturnType<typeof l4NativeFixture>, circuit: P5RecoveryCircuit = f.cfg.circuit, window?: P5RecoveryWindow) {
-  return { ...await previewP5Recovery(f.env.PAPER_DB, 1, circuit, window), request_id: 'incident-july-rearm',
+  const win = window ?? await p5Window(f)
+  return { ...await previewP5Recovery(f.env.PAPER_DB, 1, circuit, win), request_id: 'incident-july-rearm',
     incident_ref: 'incident/july', repair_version: 'test-repaired-version', validation_ref: 'audits/repair.json',
     validation_sha256: 'a'.repeat(64), approved_by: 'test-operator' }
 }
@@ -46,60 +57,63 @@ async function request(f: ReturnType<typeof l4NativeFixture>, circuit: P5Recover
 test('old losses scale without halting; explicit re-arm preserves history; three new losses scale again', async () => {
   const f = l4NativeFixture()
   try {
+    const win = await p5Window(f)
     for (let i=0;i<3;i++) sell(f)
     const orders = f.sqls.paper.prepare('SELECT * FROM paper_orders').all()
     const accounts = f.sqls.paper.prepare('SELECT * FROM paper_accounts').all()
-    const scaled = await checkP5Losses(f.env.PAPER_DB, deps)
+    const scaled = (await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result
     assert.equal(scaled?.halt, false)
     assert.equal(scaled?.maxPositionPct, .15)
-    const body = await request(f)
-    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit)).written, true)
-    assert.equal(await checkP5Losses(f.env.PAPER_DB, deps), null)
+    const body = await request(f, f.cfg.circuit, win)
+    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit, win)).written, true)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result, null)
     assert.deepEqual(f.sqls.paper.prepare('SELECT * FROM paper_orders').all(), orders)
     assert.deepEqual(f.sqls.paper.prepare('SELECT * FROM paper_accounts').all(), accounts)
-    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit)).written, false)
-    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, { ...body, repair_version: 'different' }, f.cfg.circuit), /request_id_conflict/)
+    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit, win)).written, false)
+    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, { ...body, repair_version: 'different' }, f.cfg.circuit, win), /request_id_conflict/)
     assert.throws(() => f.sqls.paper.exec('DELETE FROM paper_p5_rearms_v1'), /append_only/)
     assert.throws(() => f.sqls.paper.exec("UPDATE paper_p5_rearms_v1 SET approved_by='changed'"), /append_only/)
     sell(f); sell(f)
-    assert.equal(await checkP5Losses(f.env.PAPER_DB, deps), null)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result, null)
     sell(f)
-    assert.equal((await checkP5Losses(f.env.PAPER_DB, deps))?.maxPositionPct, .15)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result?.maxPositionPct, .15)
     // Retrying a completed old approval cannot forgive subsequent losses.
-    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit)).written, false)
-    assert.equal((await checkP5Losses(f.env.PAPER_DB, deps))?.maxPositionPct, .15)
+    assert.equal((await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit, win)).written, false)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result?.maxPositionPct, .15)
   } finally { f.close() }
 })
 
 test('rejects missing repair evidence and stale previews; atomic INSERT catches an intervening sell', async () => {
   const f = l4NativeFixture()
   try {
+    const win = await p5Window(f)
     for (let i=0;i<3;i++) sell(f)
-    const body = await request(f)
-    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, { ...body, validation_ref: '' }, f.cfg.circuit), /invalid_evidence/)
+    const body = await request(f, f.cfg.circuit, win)
+    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, { ...body, validation_ref: '' }, f.cfg.circuit, win), /invalid_evidence/)
     sell(f)
-    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit), /stale_preview/)
-    const fresh = await request(f)
+    await assert.rejects(applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit, win), /stale_preview/)
+    const fresh = await request(f, f.cfg.circuit, win)
     const base = f.env.PAPER_DB
     const racing = { prepare(sql: string) {
       const stmt = base.prepare(sql)
       if (!sql.startsWith('INSERT INTO paper_p5_rearms_v1')) return stmt
       return { bind(...args: any[]) { return { run: async () => { sell(f); return stmt.bind(...args).run() } } } }
     } } as D1Database
-    await assert.rejects(applyP5Recovery(racing, 1, fresh, f.cfg.circuit), /stale_preview/)
+    await assert.rejects(applyP5Recovery(racing, 1, fresh, f.cfg.circuit, win), /stale_preview/)
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_p5_rearms_v1').get()?.n, 0)
-    assert.equal((await checkP5Losses(base, deps))?.maxPositionPct, .15)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(base, deps, win, null))).result?.maxPositionPct, .15)
   } finally { f.close() }
 })
 
 test('account isolation and all other loss/kill-switch controls survive P5 re-arm', async () => {
   const f = l4NativeFixture()
   try {
+    const win = await p5Window(f)
     f.sqls.paper.exec('INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(2,1000000,1000000)')
     for (let i=0;i<3;i++) { sell(f,1); sell(f,2) }
-    await applyP5Recovery(f.env.PAPER_DB, 1, await request(f), f.cfg.circuit)
-    assert.equal(await checkP5Losses(f.env.PAPER_DB, deps), null)
-    const other = await withPaperExecutionScope({ ...f.ports, accountId: 2 }, () => checkP5Losses(f.env.PAPER_DB, deps))
+    await applyP5Recovery(f.env.PAPER_DB, 1, await request(f, f.cfg.circuit, win), f.cfg.circuit, win)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result, null)
+    const other = await withPaperExecutionScope({ ...f.ports, accountId: 2 }, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))
     assert.equal(other.result?.halt, false)
     assert.equal(other.result?.maxPositionPct, .15)
     for (const [date,nav] of [['2026-09-01',1000000],['2026-09-02',900000],['2026-09-03',500000]]) {
@@ -120,22 +134,24 @@ test('admin route requires service authentication, defaults to preview, and requ
     for (let i=0;i<3;i++) sell(f)
     const url='/api/admin/risk-config/p5-rearm'
     const headers={ Authorization: 'Bearer test-service-token', 'Content-Type': 'application/json' }
-    assert.equal((await adminConfigCoreRoutes.request(url, { method:'POST' }, f.env)).status,401)
-    assert.equal((await adminConfigCoreRoutes.request(url, {method:'POST',headers,body:'null'}, f.env)).status,400)
-    const preview = await adminConfigCoreRoutes.request(url, {method:'POST',headers,body:'{}'}, f.env)
-    assert.equal(preview.status,200)
-    const previewBody = await preview.json() as any
-    assert.equal(previewBody.p5_halted,false)
-    assert.equal(previewBody.p5_triggered,true)
-    assert.equal(previewBody.position_scale,.5)
-    assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_p5_rearms_v1').get()?.n,0)
-    const body={...await request(f),dry_run:false}
-    assert.equal((await adminConfigCoreRoutes.request(url,{method:'POST',headers,body:JSON.stringify(body)},f.env)).status,400)
-    const applied=await adminConfigCoreRoutes.request(url,{method:'POST',headers:{...headers,'X-Confirm-P5-Rearm':'true'},body:JSON.stringify(body)},f.env)
-    assert.equal(applied.status,200,await applied.clone().text())
-    assert.equal(((await applied.json()) as any).mode,'persisted')
-    const retry=await adminConfigCoreRoutes.request(url,{method:'POST',headers:{...headers,'X-Confirm-P5-Rearm':'true'},body:JSON.stringify(body)},f.env)
-    assert.equal(((await retry.json()) as any).mode,'no_op')
+    await withPaperExecutionScope(f.ports, async () => {
+      assert.equal((await adminConfigCoreRoutes.request(url, { method:'POST' }, f.env)).status,401)
+      assert.equal((await adminConfigCoreRoutes.request(url, {method:'POST',headers,body:'null'}, f.env)).status,400)
+      const preview = await adminConfigCoreRoutes.request(url, {method:'POST',headers,body:'{}'}, f.env)
+      assert.equal(preview.status,200)
+      const previewBody = await preview.json() as any
+      assert.equal(previewBody.p5_halted,false)
+      assert.equal(previewBody.p5_triggered,true)
+      assert.equal(previewBody.position_scale,.5)
+      assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_p5_rearms_v1').get()?.n,0)
+      const body={...await request(f),dry_run:false}
+      assert.equal((await adminConfigCoreRoutes.request(url,{method:'POST',headers,body:JSON.stringify(body)},f.env)).status,400)
+      const applied=await adminConfigCoreRoutes.request(url,{method:'POST',headers:{...headers,'X-Confirm-P5-Rearm':'true'},body:JSON.stringify(body)},f.env)
+      assert.equal(applied.status,200,await applied.clone().text())
+      assert.equal(((await applied.json()) as any).mode,'persisted')
+      const retry=await adminConfigCoreRoutes.request(url,{method:'POST',headers:{...headers,'X-Confirm-P5-Rearm':'true'},body:JSON.stringify(body)},f.env)
+      assert.equal(((await retry.json()) as any).mode,'no_op')
+    })
   } finally { f.close() }
 })
 
@@ -143,16 +159,18 @@ test('admin route requires service authentication, defaults to preview, and requ
 test('frozen July five-sell PnLs reproduce 4/5 scaling; re-arm preserves the original loss ledger', async () => {
   const f = l4NativeFixture()
   try {
+    const win = await p5Window(f)
     // Captured 2026-09-14 account, ascending IDs 89..93. Historical sample, not current production.
     for (const pnl of [-861, -19983, -10590, -5441, 16961]) sell(f, 1, pnl)
-    const before = await previewP5Recovery(f.env.PAPER_DB, 1, f.cfg.circuit)
-    assert.deepEqual(before.summary, { losses:4, total:5 })
+    const before = await previewP5Recovery(f.env.PAPER_DB, 1, f.cfg.circuit, win)
+    assert.equal(before.summary.losses, 4)
+    assert.equal(before.summary.total, 5)
     assert.equal(before.p5_halted, false)
     assert.equal(before.p5_triggered, true)
-    assert.equal((await checkP5Losses(f.env.PAPER_DB, deps))?.maxPositionPct, .15)
-    const body = await request(f)
-    await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit)
-    assert.equal(await checkP5Losses(f.env.PAPER_DB, deps), null)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result?.maxPositionPct, .15)
+    const body = await request(f, f.cfg.circuit, win)
+    await applyP5Recovery(f.env.PAPER_DB, 1, body, f.cfg.circuit, win)
+    assert.equal((await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, win, null))).result, null)
     const retained = f.sqls.paper.prepare(`SELECT SUM(json_extract(note,'$.realized_pnl')) AS pnl FROM paper_orders`).get()
     assert.equal(retained?.pnl, -19914)
   } finally { f.close() }
@@ -174,7 +192,7 @@ test('lossGuard window triggered when legacy latest-five-sells is not triggered 
     windowSell(f, '2881', '2026-08-26', '2026-09-11 05:20:00', 400, 'model_rotation')
     windowSell(f, '2882', '2026-08-27', '2026-09-11 05:30:00', 500, 'model_rotation')
 
-    const riskCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, circuit, null))
+    const riskCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, null))
     assert.notEqual(riskCheck.result, null)
 
     const preview = await previewP5Recovery(f.env.PAPER_DB, 1, circuit, window)
@@ -190,7 +208,7 @@ test('lossGuard window triggered when legacy latest-five-sells is not triggered 
     const applied = await applyP5Recovery(f.env.PAPER_DB, 1, body, circuit, window)
     assert.equal(applied.written, true)
 
-    const afterCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, circuit, null))
+    const afterCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, null))
     assert.equal(afterCheck.result, null)
   } finally { f.close() }
 })
@@ -292,7 +310,7 @@ test('previewP5Recovery matches checkP5Losses off-hours across lossGuard parity 
       tc.seed(f, sessions, policy)
 
       const preview = await previewP5Recovery(f.env.PAPER_DB, 1, circuit, window)
-      const riskCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, circuit, null))
+      const riskCheck = await withPaperExecutionScope(f.ports, () => checkP5Losses(f.env.PAPER_DB, deps, window, null))
       assert.equal(preview.p5_triggered, tc.expected, tc.name)
       assert.equal(preview.p5_triggered, riskCheck.result !== null, tc.name)
     } finally { f.close() }
@@ -378,11 +396,13 @@ test('admin route uses KV lossGuard for dry-run preview, persisted apply, and id
   } finally { f.close() }
 })
 
-// Fail closed when lossGuard is configured without window sessions.
-test('previewP5Recovery and p5WindowSessions fail closed on missing window or invalid lookbackSessions', async () => {
+// Fail closed when lossGuard is missing, window sessions are missing, or lookbackSessions is invalid.
+test('previewP5Recovery and p5WindowSessions fail closed on missing lossGuard, missing window, or invalid lookbackSessions', async () => {
   const f = l4NativeFixture()
   try {
     const policy = structuredClone(CONFIRMED_LOSS_GUARD)
+    const circuitNoGuard: P5RecoveryCircuit = { positionScales: f.cfg.circuit.positionScales }
+    await assert.rejects(previewP5Recovery(f.env.PAPER_DB, 1, circuitNoGuard), /p5_recovery_loss_guard_missing/)
     const circuit: P5RecoveryCircuit = { ...f.cfg.circuit, lossGuard: policy }
     await assert.rejects(previewP5Recovery(f.env.PAPER_DB, 1, circuit), /p5_recovery_window_sessions_required/)
     await assert.rejects(previewP5Recovery(f.env.PAPER_DB, 1, circuit, { sessions: [] }), /p5_recovery_window_sessions_required/)

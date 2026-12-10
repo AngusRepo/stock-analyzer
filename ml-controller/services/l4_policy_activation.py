@@ -11,7 +11,9 @@ replaces the OPB block of a v2 relative-arms (v2) policy with an explicit v3 sel
 the v3 block of a v3 policy with another one (e.g. D1b arm_reference_exposure_cap, 12/08).
 `l4-policy-fees-change-v1` adds named absent `trading:config.fees` fields (add-only, policy and
 risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on the commission net
-of the month-end rebate). One release stages a chain of them as P1..Pn
+of the month-end rebate). `l4-policy-circuit-scales-change-v1` removes the retired
+`trading:config.circuit.positionScales.lossStreak` once `circuit.lossGuard.scale` is the sole P5
+owner and both values match (policy and risk_config unchanged). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
 step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
@@ -26,7 +28,9 @@ RISK_SCHEMA = 'l4-policy-risk-change-v1'
 OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
-SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA)
+CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
+SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA,
+           CIRCUIT_SCALES_SCHEMA)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
@@ -344,6 +348,47 @@ def fees_change_document(trading_config, *, fees_fields, engineering_receipt_che
     return activation, config
 
 
+def next_circuit_scales_config(trading_config):
+    """Remove retired circuit.positionScales.lossStreak once circuit.lossGuard.scale owns P5."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('circuit_scales_source_policy')
+    circuit = trading_config.get('circuit')
+    if not isinstance(circuit, dict):
+        raise _fail('circuit_scales_source')
+    loss_guard = circuit.get('lossGuard')
+    if not isinstance(loss_guard, dict):
+        raise _fail('circuit_scales_loss_guard_missing')
+    guard_scale = loss_guard.get('scale')
+    if not (type(guard_scale) in (int, float) and math.isfinite(guard_scale) and 0 < guard_scale <= 1):
+        raise _fail('circuit_scales_loss_guard_scale_invalid')
+    scales = circuit.get('positionScales')
+    if not isinstance(scales, dict) or 'lossStreak' not in scales:
+        raise _fail('circuit_scales_nothing_to_remove')
+    streak_scale = scales['lossStreak']
+    if type(streak_scale) not in (int, float) or streak_scale != guard_scale:
+        raise _fail('loss_streak_owner_disagrees')
+    config = deepcopy(trading_config)
+    del config['circuit']['positionScales']['lossStreak']
+    return config
+
+
+def circuit_scales_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    """Circuit scales link: remove circuit.positionScales.lossStreak; policy and risk_config stay."""
+    config = next_circuit_scales_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {'schema_version': CIRCUIT_SCALES_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
+        'account_reset': False, 'removed_circuit_paths': ['positionScales.lossStreak'],
+        'previous_policy_checksum': digest(l4), 'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_circuit_checksum': digest(trading_config.get('circuit')),
+        'next_circuit_checksum': digest(config['circuit']),
+        'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
 def declared_risk_fields(activation):
     """{'section.key': value} an activation sets in risk_config (the Worker effective view may change only there)."""
     if activation.get('schema_version') == RISK_SCHEMA:
@@ -437,6 +482,14 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('fees_change')
         next_risk = deepcopy(risk)
+    elif activation.get('schema_version') == CIRCUIT_SCALES_SCHEMA:
+        config = next_circuit_scales_config(trading)
+        if (activation.get('removed_circuit_paths') != ['positionScales.lossStreak']
+                or activation.get('previous_circuit_checksum') != digest(trading.get('circuit'))
+                or activation.get('next_circuit_checksum') != digest(config['circuit'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('circuit_scales_change')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     else:
         raise _fail('schema')
     if (activation.get('next_policy_checksum') != digest(l4)

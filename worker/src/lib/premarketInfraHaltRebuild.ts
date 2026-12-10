@@ -25,6 +25,7 @@ export class PremarketRebuildError extends Error {
 }
 
 export interface PremarketInfraRebuildRequest {
+  /** Self-reported operator identifier (body caller/triggered_by or X-Admin-Actor) under shared service-token auth. */
   caller: string
   reason: string
   tradeDate?: string
@@ -40,23 +41,26 @@ export interface ControllerRecomputeEnvelope {
 
 export interface PremarketInfraRebuildAuditRecord {
   event: 'premarket_infra_halt_rebuild'
-  status: 'rebuilt' | 'rolled_back'
+  status: 'rebuilt' | 'rolled_back' | 'rejected'
   trade_date: string
-  signal_date: string
+  signal_date: string | null
+  /** Self-reported under shared service-token auth. */
   caller: string
+  caller_self_reported: true
   reason: string
-  halt_reason: string
-  old_plan_id: string
+  halt_reason: string | null
+  old_plan_id: string | null
   new_plan_id: string | null
-  old_review_checksum: string
+  old_review_checksum: string | null
   new_review_checksum: string | null
-  old_revision: number
+  old_revision: number | null
   new_revision: number | null
-  old_pending_run_id: number
+  old_pending_run_id: number | null
   new_pending_run_id: number | null
   pending_status: string | null
   pending_symbols: string[]
   completed_at: string
+  error_code?: string
   error?: string
 }
 
@@ -74,7 +78,19 @@ export interface PremarketInfraRebuildResult {
   new_pending_run_id: number | null
   pending_status: string
   pending_symbols: string[]
+  audit_pending: boolean
   audit: PremarketInfraRebuildAuditRecord
+}
+
+export interface DualHeadSwapInput {
+  paperDb: D1Database
+  newPlan: L4PortfolioPlan
+  newPlanPayload: string
+  allocationSnapshotId: string
+  oldPlan: L4PortfolioPlan
+  oldReview: DailyPlanReview
+  newReview: DailyPlanReview
+  outboxRequestIds: string[]
 }
 
 export interface PremarketInfraRebuildDeps {
@@ -82,13 +98,7 @@ export interface PremarketInfraRebuildDeps {
   checkRisk?: typeof checkCircuitBreakersForDomains
   recomputePlan?: (env: Bindings, input: { planId: string; signalDate: string }) => Promise<ControllerRecomputeEnvelope>
   setupPendingBuys?: (env: Bindings) => Promise<void>
-  commitDailySeal?: (
-    paperDb: D1Database,
-    newPlan: L4PortfolioPlan,
-    oldPlan: L4PortfolioPlan,
-    oldReview: DailyPlanReview,
-    newReview: DailyPlanReview,
-  ) => Promise<void>
+  commitDualHeadSwap?: (input: DualHeadSwapInput) => Promise<void>
 }
 
 function stable(value: unknown): string {
@@ -267,22 +277,78 @@ async function sealRebuiltDailyReview(input: {
   return review
 }
 
-async function defaultCommitDailySeal(
-  paperDb: D1Database,
-  newPlan: L4PortfolioPlan,
-  oldPlan: L4PortfolioPlan,
-  oldReview: DailyPlanReview,
-  newReview: DailyPlanReview,
-): Promise<void> {
-  const payload = JSON.stringify(newReview)
-  await paperDb.batch([
+/**
+ * Atomically swaps l4_portfolio_head_v1, l4_portfolio_plans_v1.activated (retaining old row with activated=0),
+ * paper_daily_plan_reviews_v1 (revision+1), paper_daily_plan_heads_v1, and pending non-debate outbox rows
+ * inside a single paper D1 transaction so the two heads can never diverge.
+ */
+async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void> {
+  const { paperDb, newPlan, newPlanPayload, allocationSnapshotId, oldPlan, oldReview, newReview, outboxRequestIds } = input
+  const anchor = newPlan.account_anchor
+  const reviewPayload = JSON.stringify(newReview)
+
+  const statements: D1PreparedStatement[] = [
+    paperDb.prepare(`
+      INSERT INTO l4_portfolio_plans_v1(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
+      VALUES(?, ?, ?, ?, 0, ?, ?)
+      ON CONFLICT(plan_id) DO NOTHING
+    `).bind(newPlan.plan_id, newPlan.account_id, newPlan.signal_date, newPlan.policy_identity, allocationSnapshotId, newPlanPayload),
+    paperDb.prepare(`
+      UPDATE l4_portfolio_head_v1
+         SET plan_id=?
+       WHERE account_id=1 AND plan_id=?
+         AND EXISTS(SELECT 1 FROM l4_portfolio_plans_v1 WHERE plan_id=? AND payload_json=? AND allocation_snapshot_id=?)
+         AND EXISTS(
+           SELECT 1 FROM paper_daily_plan_heads_v1
+            WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?
+         )
+         AND NOT EXISTS(SELECT 1 FROM paper_order_intents WHERE account_id=1 AND status='running')
+         AND NOT EXISTS(SELECT 1 FROM paper_exit_intents WHERE account_id=1 AND state='SUBMITTING')
+         AND (SELECT COALESCE(MAX(id),0) FROM paper_orders WHERE account_id=1)=?
+         AND (SELECT cash FROM paper_accounts WHERE id=1)=?
+         AND (SELECT COUNT(*) FROM paper_positions WHERE account_id=1 AND shares>0)=json_array_length(?)
+         AND NOT EXISTS(
+           SELECT 1 FROM json_each(?) j
+           LEFT JOIN paper_positions p ON p.account_id=1 AND p.symbol=json_extract(j.value,'$.symbol')
+           WHERE p.shares IS NULL OR p.shares<>json_extract(j.value,'$.shares')
+         )
+         AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='buy')=?
+         AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='sell')=?
+    `).bind(
+      newPlan.plan_id,
+      oldPlan.plan_id,
+      newPlan.plan_id,
+      newPlanPayload,
+      allocationSnapshotId,
+      newReview.tradeDate,
+      oldReview.checksum,
+      oldPlan.plan_id,
+      anchor.order_watermark,
+      anchor.cash,
+      JSON.stringify(anchor.positions),
+      JSON.stringify(anchor.positions),
+      anchor.settlement.unsettledBuyAmount,
+      anchor.settlement.unsettledSellAmount,
+    ),
+    // Keep old plan row permanently (activated=0, never delete).
+    paperDb.prepare(`
+      UPDATE l4_portfolio_plans_v1
+         SET activated=0
+       WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
+    `).bind(oldPlan.plan_id, newPlan.plan_id),
+    paperDb.prepare(`
+      UPDATE l4_portfolio_plans_v1
+         SET activated=1
+       WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
+    `).bind(newPlan.plan_id, newPlan.plan_id),
     paperDb.prepare(`
       INSERT INTO paper_daily_plan_reviews_v1(account_id, trade_date, checksum, plan_id, previous_hash, revision, payload_json)
       SELECT ?, ?, ?, ?, ?, ?, ?
-       WHERE EXISTS(
-         SELECT 1 FROM paper_daily_plan_heads_v1
-          WHERE account_id=? AND trade_date=? AND checksum=? AND plan_id=?
-       )
+       WHERE EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
+         AND EXISTS(
+           SELECT 1 FROM paper_daily_plan_heads_v1
+            WHERE account_id=? AND trade_date=? AND checksum=? AND plan_id=?
+         )
          AND NOT EXISTS(SELECT 1 FROM paper_order_intents WHERE account_id=? AND status='running')
       ON CONFLICT(account_id, trade_date, checksum) DO NOTHING
     `).bind(
@@ -292,7 +358,8 @@ async function defaultCommitDailySeal(
       newReview.planId,
       newReview.previousHash,
       newReview.revision,
-      payload,
+      reviewPayload,
+      newPlan.plan_id,
       newPlan.account_id,
       newReview.tradeDate,
       oldReview.checksum,
@@ -303,6 +370,7 @@ async function defaultCommitDailySeal(
       UPDATE paper_daily_plan_heads_v1
          SET checksum=?, plan_id=?
        WHERE account_id=? AND trade_date=? AND checksum=? AND plan_id=?
+         AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
          AND EXISTS(
            SELECT 1 FROM paper_daily_plan_reviews_v1
             WHERE account_id=? AND trade_date=? AND checksum=? AND plan_id=? AND payload_json=?
@@ -315,26 +383,113 @@ async function defaultCommitDailySeal(
       newReview.tradeDate,
       oldReview.checksum,
       oldPlan.plan_id,
+      newPlan.plan_id,
       newPlan.account_id,
       newReview.tradeDate,
       newReview.checksum,
       newReview.planId,
-      payload,
+      reviewPayload,
       newPlan.account_id,
     ),
-  ])
+    ...outboxRequestIds.map((requestId) =>
+      paperDb.prepare(`
+        UPDATE l4_replan_outbox_v1
+           SET status='completed', result_plan_id=?
+         WHERE request_id=? AND status='pending'
+           AND EXISTS(
+             SELECT 1 FROM paper_daily_plan_heads_v1
+              WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?
+           )
+      `).bind(newPlan.plan_id, requestId, newReview.tradeDate, newReview.checksum, newPlan.plan_id),
+    ),
+  ]
 
-  const head = await paperDb.prepare(
-    'SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=? AND trade_date=?',
-  ).bind(newPlan.account_id, newReview.tradeDate).first<{ checksum: string; plan_id: string }>()
-  if (head?.checksum !== newReview.checksum || head.plan_id !== newReview.planId) {
-    throw new PremarketRebuildError(409, 'premarket_rebuild_seal_conflict')
+  await paperDb.batch(statements)
+
+  const [swappedL4Head, swappedOld, swappedNew, swappedDailyHead, savedReview] = await Promise.all([
+    paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>(),
+    paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(oldPlan.plan_id).first<{ activated: number }>(),
+    paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(newPlan.plan_id).first<{ activated: number }>(),
+    paperDb.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=? AND trade_date=?')
+      .bind(newPlan.account_id, newReview.tradeDate).first<{ checksum: string; plan_id: string }>(),
+    paperDb.prepare('SELECT payload_json FROM paper_daily_plan_reviews_v1 WHERE account_id=? AND trade_date=? AND checksum=?')
+      .bind(newPlan.account_id, newReview.tradeDate, newReview.checksum).first<{ payload_json: string }>(),
+  ])
+  if (
+    swappedL4Head?.plan_id !== newPlan.plan_id
+    || Number(swappedOld?.activated) !== 0
+    || Number(swappedNew?.activated) !== 1
+    || swappedDailyHead?.checksum !== newReview.checksum
+    || swappedDailyHead?.plan_id !== newPlan.plan_id
+    || savedReview?.payload_json !== reviewPayload
+  ) {
+    throw new PremarketRebuildError(409, 'premarket_rebuild_plan_swap_conflict')
   }
-  const saved = await paperDb.prepare(
-    'SELECT payload_json FROM paper_daily_plan_reviews_v1 WHERE account_id=? AND trade_date=? AND checksum=?',
-  ).bind(newPlan.account_id, newReview.tradeDate, newReview.checksum).first<{ payload_json: string }>()
-  if (saved?.payload_json !== payload) {
-    throw new PremarketRebuildError(409, 'premarket_rebuild_seal_immutable_conflict')
+}
+
+async function rollbackDualHeadAndPending(input: {
+  paperDb: D1Database
+  pendingDb: D1Database
+  env: Bindings
+  tradeDate: string
+  oldPlan: L4PortfolioPlan
+  newPlan: L4PortfolioPlan
+  oldReview: DailyPlanReview
+  newReview: DailyPlanReview
+  oldRunId: number
+  outboxRequestIds: string[]
+  oldKvPendingRaw: string | null
+}): Promise<void> {
+  const { paperDb, pendingDb, env, tradeDate, oldPlan, newPlan, oldReview, newReview, oldRunId, outboxRequestIds, oldKvPendingRaw } = input
+  const pendingKvKey = `paper:pending_buys:${tradeDate}`
+
+  const paperStatements: D1PreparedStatement[] = [
+    paperDb.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id=?')
+      .bind(oldPlan.plan_id, newPlan.plan_id),
+    paperDb.prepare('UPDATE l4_portfolio_plans_v1 SET activated=1 WHERE plan_id=?')
+      .bind(oldPlan.plan_id),
+    paperDb.prepare('UPDATE l4_portfolio_plans_v1 SET activated=0 WHERE plan_id=?')
+      .bind(newPlan.plan_id),
+    paperDb.prepare(`
+      UPDATE paper_daily_plan_heads_v1
+         SET checksum=?, plan_id=?
+       WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?
+    `).bind(oldReview.checksum, oldPlan.plan_id, tradeDate, newReview.checksum, newPlan.plan_id),
+    paperDb.prepare(`
+      DELETE FROM paper_daily_plan_reviews_v1
+       WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?
+         AND NOT EXISTS(
+           SELECT 1 FROM paper_daily_plan_heads_v1
+            WHERE account_id=1 AND trade_date=? AND checksum=?
+         )
+    `).bind(tradeDate, newReview.checksum, newPlan.plan_id, tradeDate, newReview.checksum),
+    ...outboxRequestIds.map((requestId) =>
+      paperDb.prepare(`
+        UPDATE l4_replan_outbox_v1
+           SET status='pending', result_plan_id=NULL
+         WHERE request_id=? AND status='completed' AND result_plan_id=?
+      `).bind(requestId, newPlan.plan_id),
+    ),
+  ]
+
+  const pendingStatements: D1PreparedStatement[] = [
+    pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
+      .bind(tradeDate, oldRunId),
+    pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
+      .bind(oldRunId),
+  ]
+
+  if (pendingDb === paperDb) {
+    await paperDb.batch([...paperStatements, ...pendingStatements])
+  } else {
+    await paperDb.batch(paperStatements)
+    await pendingDb.batch(pendingStatements)
+  }
+
+  if (oldKvPendingRaw != null) {
+    await env.KV.put(pendingKvKey, oldKvPendingRaw, { expirationTtl: 7 * 86400 })
+  } else {
+    await env.KV.delete(pendingKvKey)
   }
 }
 
@@ -345,8 +500,10 @@ async function writeRebuildAudit(
 ): Promise<void> {
   const opsDb = databaseForDataDomain(env, 'ops')
   const message = record.status === 'rebuilt'
-    ? `Premarket infra-halt rebuild succeeded for ${record.trade_date}: caller=${record.caller} ${record.old_plan_id.slice(0, 12)}->${String(record.new_plan_id).slice(0, 12)} rev=${record.old_revision}->${record.new_revision}`
-    : `Premarket infra-halt rebuild rolled back for ${record.trade_date}: caller=${record.caller} old_plan=${record.old_plan_id.slice(0, 12)} error=${record.error ?? 'unknown'}`
+    ? `Premarket infra-halt rebuild succeeded for ${record.trade_date}: caller=${record.caller} ${String(record.old_plan_id).slice(0, 12)}->${String(record.new_plan_id).slice(0, 12)} rev=${record.old_revision}->${record.new_revision}`
+    : record.status === 'rolled_back'
+      ? `Premarket infra-halt rebuild rolled back for ${record.trade_date}: caller=${record.caller} old_plan=${String(record.old_plan_id).slice(0, 12)} error=${record.error ?? 'unknown'}`
+      : `Premarket infra-halt rebuild rejected for ${record.trade_date}: caller=${record.caller || 'missing'} code=${record.error_code ?? 'unknown'}`
   await opsDb.prepare(`
     INSERT INTO system_logs (level, cron_name, message, meta, created_at)
     VALUES (?, ?, ?, ?, datetime('now'))
@@ -362,30 +519,81 @@ export async function rebuildPremarketAfterInfraHalt(
   const checkRisk = overrides.checkRisk ?? checkCircuitBreakersForDomains
   const recomputePlan = overrides.recomputePlan ?? defaultRecomputePlan
   const setupPendingBuys = overrides.setupPendingBuys ?? setupMorningPendingBuys
-  const commitDailySeal = overrides.commitDailySeal ?? defaultCommitDailySeal
+  const commitDualHeadSwap = overrides.commitDualHeadSwap ?? defaultCommitDualHeadSwap
 
   const caller = String(request?.caller ?? '').trim()
   const reason = String(request?.reason ?? '').trim()
-  if (!caller || caller.length > 120) {
-    throw new PremarketRebuildError(400, 'premarket_rebuild_caller_required')
-  }
-  if (!reason || reason.length > 500) {
-    throw new PremarketRebuildError(400, 'premarket_rebuild_reason_required')
-  }
-
   const startMs = nowMs()
   const today = twDateFromMs(startMs)
   const tradeDate = request?.tradeDate ? String(request.tradeDate).trim() : today
+
+  const auditCtx: {
+    signalDate: string | null
+    haltReason: string | null
+    oldPlanId: string | null
+    oldReviewChecksum: string | null
+    oldRevision: number | null
+    oldPendingRunId: number | null
+  } = {
+    signalDate: null,
+    haltReason: null,
+    oldPlanId: null,
+    oldReviewChecksum: null,
+    oldRevision: null,
+    oldPendingRunId: null,
+  }
+
+  const recordRejectedAttempt = async (error: unknown) => {
+    const code = error instanceof PremarketRebuildError ? error.code : 'premarket_rebuild_error'
+    const record: PremarketInfraRebuildAuditRecord = {
+      event: 'premarket_infra_halt_rebuild',
+      status: 'rejected',
+      trade_date: tradeDate || today,
+      signal_date: auditCtx.signalDate,
+      caller: caller || '(missing)',
+      caller_self_reported: true,
+      reason: reason || '(missing)',
+      halt_reason: auditCtx.haltReason,
+      old_plan_id: auditCtx.oldPlanId,
+      new_plan_id: null,
+      old_review_checksum: auditCtx.oldReviewChecksum,
+      new_review_checksum: null,
+      old_revision: auditCtx.oldRevision,
+      new_revision: null,
+      old_pending_run_id: auditCtx.oldPendingRunId,
+      new_pending_run_id: null,
+      pending_status: null,
+      pending_symbols: [],
+      completed_at: new Date(nowMs()).toISOString(),
+      error_code: code,
+      error: error instanceof Error ? error.message : String(error),
+    }
+    await writeRebuildAudit(env, 'warn', record).catch((auditErr) => {
+      console.warn('[PremarketRebuild] rejected-attempt audit write failed:', auditErr)
+    })
+  }
+
+  const failBeforeSwap = async (error: PremarketRebuildError): Promise<never> => {
+    await recordRejectedAttempt(error)
+    throw error
+  }
+
+  if (!caller || caller.length > 120) {
+    return failBeforeSwap(new PremarketRebuildError(400, 'premarket_rebuild_caller_required'))
+  }
+  if (!reason || reason.length > 500) {
+    return failBeforeSwap(new PremarketRebuildError(400, 'premarket_rebuild_reason_required'))
+  }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
-    throw new PremarketRebuildError(400, 'premarket_rebuild_trade_date_invalid')
+    return failBeforeSwap(new PremarketRebuildError(400, 'premarket_rebuild_trade_date_invalid'))
   }
   if (tradeDate !== today) {
-    throw new PremarketRebuildError(409, 'premarket_rebuild_wrong_trade_date', `${tradeDate}!=${today}`)
+    return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_wrong_trade_date', `${tradeDate}!=${today}`))
   }
 
   const cutoffMs = premarketPublicationCutoff(tradeDate)
   if (startMs >= cutoffMs) {
-    throw new PremarketRebuildError(409, 'premarket_rebuild_past_cutoff', `cutoff=${new Date(cutoffMs).toISOString()}`)
+    return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_past_cutoff', `cutoff=${new Date(cutoffMs).toISOString()}`))
   }
 
   const leaseResult = await runWithMaintenanceLease(databaseForDataDomain(env, 'ops'), {
@@ -402,7 +610,7 @@ export async function rebuildPremarketAfterInfraHalt(
         paperDb.prepare("SELECT COUNT(*) AS n FROM paper_exit_intents WHERE account_id=1 AND state='SUBMITTING'").first<{ n: number }>(),
       ])
       if (Number(runningBuy?.n ?? 0) > 0 || Number(runningExit?.n ?? 0) > 0) {
-        throw new PremarketRebuildError(409, 'premarket_rebuild_in_flight_orders')
+        return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_in_flight_orders'))
       }
 
       // 2. Require today's published premarket pending_buy_runs to be `halted` due to `risk check unavailable`.
@@ -421,14 +629,20 @@ export async function rebuildPremarketAfterInfraHalt(
         candidate_count: number
         error_message: string | null
       }>()
+      if (oldRun) {
+        auditCtx.oldPendingRunId = oldRun.id
+        auditCtx.haltReason = oldRun.error_message
+      }
       if (!oldRun || oldRun.status !== 'halted') {
-        throw new PremarketRebuildError(409, 'premarket_rebuild_not_halted', `status=${oldRun?.status ?? 'missing'}`)
+        return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_not_halted', `status=${oldRun?.status ?? 'missing'}`))
       }
       if (!isInfraUnavailableHaltReason(oldRun.error_message)) {
-        throw new PremarketRebuildError(
-          409,
-          'premarket_rebuild_not_infra_halt',
-          String(oldRun.error_message ?? 'empty').slice(0, 200),
+        return failBeforeSwap(
+          new PremarketRebuildError(
+            409,
+            'premarket_rebuild_not_infra_halt',
+            String(oldRun.error_message ?? 'empty').slice(0, 200),
+          ),
         )
       }
 
@@ -441,9 +655,11 @@ export async function rebuildPremarketAfterInfraHalt(
          WHERE h.account_id=1 AND h.trade_date=?
       `).bind(tradeDate).first<{ checksum: string; plan_id: string; payload_json: string }>()
       if (!dailyHeadRow) {
-        throw new PremarketRebuildError(409, 'premarket_rebuild_daily_head_missing')
+        return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_daily_head_missing'))
       }
       const oldReview = JSON.parse(dailyHeadRow.payload_json) as DailyPlanReview
+      auditCtx.oldReviewChecksum = oldReview.checksum
+      auditCtx.oldRevision = oldReview.revision
 
       const planHeadRow = await paperDb.prepare(`
         SELECT p.plan_id, p.activated, p.payload_json, p.allocation_snapshot_id
@@ -452,19 +668,23 @@ export async function rebuildPremarketAfterInfraHalt(
          WHERE h.account_id=1
       `).first<{ plan_id: string; activated: number; payload_json: string; allocation_snapshot_id: string }>()
       if (!planHeadRow || Number(planHeadRow.activated) !== 1 || planHeadRow.plan_id !== oldReview.planId) {
-        throw new PremarketRebuildError(409, 'premarket_rebuild_plan_head_mismatch')
+        return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_plan_head_mismatch'))
       }
       const oldPlan = validateL4PortfolioPlan(JSON.parse(planHeadRow.payload_json))
+      auditCtx.oldPlanId = oldPlan.plan_id
+      auditCtx.signalDate = oldPlan.signal_date
       await verifyDailyReview(oldPlan, oldReview)
 
       // 4. Confirm live risk checks are currently healthy (not still halted by P3/P7/etc.) before calling controller.
       const cfg = await getTradingConfig(env.KV)
       const liveRisk = await checkRisk(env, cfg, env.KV)
       if (liveRisk.halt) {
-        throw new PremarketRebuildError(
-          409,
-          'premarket_rebuild_risk_still_halted',
-          String(liveRisk.reason ?? 'unknown').slice(0, 200),
+        return failBeforeSwap(
+          new PremarketRebuildError(
+            409,
+            'premarket_rebuild_risk_still_halted',
+            String(liveRisk.reason ?? 'unknown').slice(0, 200),
+          ),
         )
       }
 
@@ -477,21 +697,34 @@ export async function rebuildPremarketAfterInfraHalt(
       try {
         envelope = await recomputePlan(env, { planId: oldPlan.plan_id, signalDate: oldPlan.signal_date })
       } catch (error) {
-        if (error instanceof PremarketRebuildError) throw error
-        throw new PremarketRebuildError(
-          503,
-          'premarket_rebuild_controller_failed',
-          error instanceof Error ? error.message : String(error),
-          { cause: error },
-        )
+        const wrapped = error instanceof PremarketRebuildError
+          ? error
+          : new PremarketRebuildError(
+              503,
+              'premarket_rebuild_controller_failed',
+              error instanceof Error ? error.message : String(error),
+              { cause: error },
+            )
+        return failBeforeSwap(wrapped)
       }
 
-      const { plan: newPlan, allocationSnapshotId, payloadJson: newPlanPayload } = await validateRecomputedEnvelope(envelope, oldPlan)
+      let newPlan: L4PortfolioPlan
+      let allocationSnapshotId: string
+      let newPlanPayload: string
+      try {
+        const validated = await validateRecomputedEnvelope(envelope, oldPlan)
+        newPlan = validated.plan
+        allocationSnapshotId = validated.allocationSnapshotId
+        newPlanPayload = validated.payloadJson
+      } catch (error) {
+        if (error instanceof PremarketRebuildError) return failBeforeSwap(error)
+        throw error
+      }
 
       // 6. Re-check cutoff AFTER controller recompute (never extend 08:45 cutoff).
       const sealNowMs = nowMs()
       if (sealNowMs >= cutoffMs) {
-        throw new PremarketRebuildError(409, 'premarket_rebuild_past_cutoff', `cutoff=${new Date(cutoffMs).toISOString()}`)
+        return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_past_cutoff', `cutoff=${new Date(cutoffMs).toISOString()}`))
       }
 
       // 7. Carry any pending non-debate risk restrictions from outbox (if any) and seal review revision+1 IN MEMORY first.
@@ -501,6 +734,7 @@ export async function rebuildPremarketAfterInfraHalt(
          WHERE source_plan_id=? AND status='pending' AND substr(json_extract(request_json,'$.reason'),1,7)!='debate_'
          ORDER BY request_id
       `).bind(oldPlan.plan_id).all<{ request_id: string; request_json: string }>()).results ?? []
+      const outboxRequestIds = outboxRows.map((row) => row.request_id)
       const restrictions: RiskRestriction[] = outboxRows.flatMap((row) => {
         const parsed = JSON.parse(row.request_json)
         return [
@@ -521,71 +755,33 @@ export async function rebuildPremarketAfterInfraHalt(
         restrictions,
       })
 
-      // 8. Swap plan + regenerate pending buys + re-seal daily plan, with full rollback on any mid-rebuild error.
-      let planSwapped = false
+      // 8. Single atomic dual-head swap + pending buys regeneration, with atomic dual-head rollback on any failure.
+      // Post-commit ops audit runs AFTER `committed = true` as strictly best-effort and can NEVER trigger rollback.
+      let headsSwapped = false
+      let committed = false
+      let pendingStatus = ''
+      let newPendingRunId: number | null = null
+      let pendingSymbols: string[] = []
+
       try {
-        const anchor = newPlan.account_anchor
-        await paperDb.batch([
-          paperDb.prepare(`
-            INSERT INTO l4_portfolio_plans_v1(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
-            VALUES(?, ?, ?, ?, 0, ?, ?)
-            ON CONFLICT(plan_id) DO NOTHING
-          `).bind(newPlan.plan_id, newPlan.account_id, newPlan.signal_date, newPlan.policy_identity, allocationSnapshotId, newPlanPayload),
-          paperDb.prepare(`
-            UPDATE l4_portfolio_head_v1
-               SET plan_id=?
-             WHERE account_id=1 AND plan_id=?
-               AND EXISTS(SELECT 1 FROM l4_portfolio_plans_v1 WHERE plan_id=? AND payload_json=? AND allocation_snapshot_id=?)
-               AND NOT EXISTS(SELECT 1 FROM paper_order_intents WHERE account_id=1 AND status='running')
-               AND NOT EXISTS(SELECT 1 FROM paper_exit_intents WHERE account_id=1 AND state='SUBMITTING')
-               AND (SELECT COALESCE(MAX(id),0) FROM paper_orders WHERE account_id=1)=?
-               AND (SELECT cash FROM paper_accounts WHERE id=1)=?
-               AND (SELECT COUNT(*) FROM paper_positions WHERE account_id=1 AND shares>0)=json_array_length(?)
-               AND NOT EXISTS(
-                 SELECT 1 FROM json_each(?) j
-                 LEFT JOIN paper_positions p ON p.account_id=1 AND p.symbol=json_extract(j.value,'$.symbol')
-                 WHERE p.shares IS NULL OR p.shares<>json_extract(j.value,'$.shares')
-               )
-               AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='buy')=?
-               AND (SELECT COALESCE(SUM(amount),0) FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='sell')=?
-          `).bind(
-            newPlan.plan_id,
-            oldPlan.plan_id,
-            newPlan.plan_id,
-            newPlanPayload,
-            allocationSnapshotId,
-            anchor.order_watermark,
-            anchor.cash,
-            JSON.stringify(anchor.positions),
-            JSON.stringify(anchor.positions),
-            anchor.settlement.unsettledBuyAmount,
-            anchor.settlement.unsettledSellAmount,
-          ),
-          // Keep old plan row permanently (activated=0, never delete).
-          paperDb.prepare(`
-            UPDATE l4_portfolio_plans_v1
-               SET activated=0
-             WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
-          `).bind(oldPlan.plan_id, newPlan.plan_id),
-          paperDb.prepare(`
-            UPDATE l4_portfolio_plans_v1
-               SET activated=1
-             WHERE plan_id=? AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
-          `).bind(newPlan.plan_id, newPlan.plan_id),
-        ])
+        // 8a. Atomically switch BOTH l4_portfolio_head_v1 and paper_daily_plan_heads_v1 (plus activated flags,
+        // revision+1 review, and outbox completion) in ONE paper D1 batch — zero split-head window.
+        await commitDualHeadSwap({
+          paperDb,
+          newPlan,
+          newPlanPayload,
+          allocationSnapshotId,
+          oldPlan,
+          oldReview,
+          newReview,
+          outboxRequestIds,
+        })
+        headsSwapped = true
 
-        const swappedHead = await paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>()
-        const swappedOld = await paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(oldPlan.plan_id).first<{ activated: number }>()
-        const swappedNew = await paperDb.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?').bind(newPlan.plan_id).first<{ activated: number }>()
-        if (swappedHead?.plan_id !== newPlan.plan_id || Number(swappedOld?.activated) !== 0 || Number(swappedNew?.activated) !== 1) {
-          throw new PremarketRebuildError(409, 'premarket_rebuild_plan_swap_conflict')
-        }
-        planSwapped = true
-
-        // 8b. Regenerate today's pending buys against the new activated plan.
+        // 8b. Regenerate today's pending buys against the newly activated & sealed plan.
         await setupPendingBuys(env)
         const pendingState = await loadPendingBuySnapshot(env, tradeDate, { allowFallbackRecent: false })
-        const pendingStatus = String(pendingState.meta?.status ?? '')
+        pendingStatus = String(pendingState.meta?.status ?? '')
         if (!['ready', 'empty'].includes(pendingStatus)) {
           throw new PremarketRebuildError(409, 'premarket_rebuild_pending_not_ready', `status=${pendingStatus || 'missing'}`)
         }
@@ -593,85 +789,33 @@ export async function rebuildPremarketAfterInfraHalt(
           throw new PremarketRebuildError(409, 'premarket_rebuild_pending_plan_mismatch')
         }
 
-        // 8c. Final cutoff guard immediately before committing the new daily seal.
+        // 8c. Final cutoff guard before declaring rebuild committed.
         if (nowMs() >= cutoffMs) {
           throw new PremarketRebuildError(409, 'premarket_rebuild_past_cutoff', `cutoff=${new Date(cutoffMs).toISOString()}`)
         }
 
-        await commitDailySeal(paperDb, newPlan, oldPlan, oldReview, newReview)
-
-        if (outboxRows.length) {
-          await paperDb.batch(
-            outboxRows.map((row) =>
-              paperDb.prepare("UPDATE l4_replan_outbox_v1 SET status='completed', result_plan_id=? WHERE request_id=? AND status='pending'")
-                .bind(newPlan.plan_id, row.request_id),
-            ),
-          )
-        }
-
-        const newPendingRunId = pendingState.meta?.run_id == null ? null : Number(pendingState.meta.run_id)
-        const pendingSymbols = pendingState.pendingBuys.map((item) => item.symbol)
-        const audit: PremarketInfraRebuildAuditRecord = {
-          event: 'premarket_infra_halt_rebuild',
-          status: 'rebuilt',
-          trade_date: tradeDate,
-          signal_date: oldPlan.signal_date,
-          caller,
-          reason,
-          halt_reason: String(oldRun.error_message ?? ''),
-          old_plan_id: oldPlan.plan_id,
-          new_plan_id: newPlan.plan_id,
-          old_review_checksum: oldReview.checksum,
-          new_review_checksum: newReview.checksum,
-          old_revision: oldReview.revision,
-          new_revision: newReview.revision,
-          old_pending_run_id: oldRun.id,
-          new_pending_run_id: newPendingRunId,
-          pending_status: pendingStatus,
-          pending_symbols: pendingSymbols,
-          completed_at: new Date(nowMs()).toISOString(),
-        }
-        await writeRebuildAudit(env, 'info', audit)
-
-        return {
-          status: 'rebuilt',
-          trade_date: tradeDate,
-          signal_date: oldPlan.signal_date,
-          old_plan_id: oldPlan.plan_id,
-          new_plan_id: newPlan.plan_id,
-          old_review_checksum: oldReview.checksum,
-          new_review_checksum: newReview.checksum,
-          old_revision: oldReview.revision,
-          new_revision: newReview.revision,
-          old_pending_run_id: oldRun.id,
-          new_pending_run_id: newPendingRunId,
-          pending_status: pendingStatus,
-          pending_symbols: pendingSymbols,
-          audit,
-        }
+        newPendingRunId = pendingState.meta?.run_id == null ? null : Number(pendingState.meta.run_id)
+        pendingSymbols = pendingState.pendingBuys.map((item) => item.symbol)
+        committed = true
       } catch (error) {
-        if (planSwapped) {
-          // Compensating rollback: restore old active plan at head, deactivate new plan,
-          // supersede any newly created pending_buy_runs, restore old halted run and KV snapshot.
-          // paper_daily_plan_heads_v1 & paper_daily_plan_reviews_v1 stay at oldReview.
-          await paperDb.batch([
-            paperDb.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id=?')
-              .bind(oldPlan.plan_id, newPlan.plan_id),
-            paperDb.prepare('UPDATE l4_portfolio_plans_v1 SET activated=1 WHERE plan_id=?')
-              .bind(oldPlan.plan_id),
-            paperDb.prepare('UPDATE l4_portfolio_plans_v1 SET activated=0 WHERE plan_id=?')
-              .bind(newPlan.plan_id),
-          ])
-          await pendingDb.batch([
-            pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
-              .bind(tradeDate, oldRun.id),
-            pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
-              .bind(oldRun.id),
-          ])
-          if (oldKvPendingRaw != null) {
-            await env.KV.put(pendingKvKey, oldKvPendingRaw, { expirationTtl: 7 * 86400 })
-          } else {
-            await env.KV.delete(pendingKvKey)
+        if (headsSwapped && !committed) {
+          const currentDailyHead = await paperDb.prepare(
+            'SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?',
+          ).bind(tradeDate).first<{ checksum: string; plan_id: string }>()
+          if (currentDailyHead?.checksum === newReview.checksum && currentDailyHead?.plan_id === newPlan.plan_id) {
+            await rollbackDualHeadAndPending({
+              paperDb,
+              pendingDb,
+              env,
+              tradeDate,
+              oldPlan,
+              newPlan,
+              oldReview,
+              newReview,
+              oldRunId: oldRun.id,
+              outboxRequestIds,
+              oldKvPendingRaw,
+            })
           }
           const rollbackAudit: PremarketInfraRebuildAuditRecord = {
             event: 'premarket_infra_halt_rebuild',
@@ -679,6 +823,7 @@ export async function rebuildPremarketAfterInfraHalt(
             trade_date: tradeDate,
             signal_date: oldPlan.signal_date,
             caller,
+            caller_self_reported: true,
             reason,
             halt_reason: String(oldRun.error_message ?? ''),
             old_plan_id: oldPlan.plan_id,
@@ -692,17 +837,70 @@ export async function rebuildPremarketAfterInfraHalt(
             pending_status: 'halted',
             pending_symbols: [],
             completed_at: new Date(nowMs()).toISOString(),
+            error_code: error instanceof PremarketRebuildError ? error.code : 'premarket_rebuild_rolled_back',
             error: error instanceof Error ? error.message : String(error),
           }
-          await writeRebuildAudit(env, 'warn', rollbackAudit).catch(() => {})
+          await writeRebuildAudit(env, 'warn', rollbackAudit).catch((auditErr) => {
+            console.warn('[PremarketRebuild] rollback audit write failed:', auditErr)
+          })
+        } else if (!headsSwapped) {
+          await recordRejectedAttempt(error)
         }
         throw error
+      }
+
+      // 9. Post-commit audit write (ops DB) is strictly best-effort and MUST NEVER roll back a committed rebuild.
+      const audit: PremarketInfraRebuildAuditRecord = {
+        event: 'premarket_infra_halt_rebuild',
+        status: 'rebuilt',
+        trade_date: tradeDate,
+        signal_date: oldPlan.signal_date,
+        caller,
+        caller_self_reported: true,
+        reason,
+        halt_reason: String(oldRun.error_message ?? ''),
+        old_plan_id: oldPlan.plan_id,
+        new_plan_id: newPlan.plan_id,
+        old_review_checksum: oldReview.checksum,
+        new_review_checksum: newReview.checksum,
+        old_revision: oldReview.revision,
+        new_revision: newReview.revision,
+        old_pending_run_id: oldRun.id,
+        new_pending_run_id: newPendingRunId,
+        pending_status: pendingStatus,
+        pending_symbols: pendingSymbols,
+        completed_at: new Date(nowMs()).toISOString(),
+      }
+      let auditPending = false
+      try {
+        await writeRebuildAudit(env, 'info', audit)
+      } catch (auditErr) {
+        auditPending = true
+        console.warn('[PremarketRebuild] post-commit audit write failed (rebuild remains committed):', auditErr)
+      }
+
+      return {
+        status: 'rebuilt',
+        trade_date: tradeDate,
+        signal_date: oldPlan.signal_date,
+        old_plan_id: oldPlan.plan_id,
+        new_plan_id: newPlan.plan_id,
+        old_review_checksum: oldReview.checksum,
+        new_review_checksum: newReview.checksum,
+        old_revision: oldReview.revision,
+        new_revision: newReview.revision,
+        old_pending_run_id: oldRun.id,
+        new_pending_run_id: newPendingRunId,
+        pending_status: pendingStatus,
+        pending_symbols: pendingSymbols,
+        audit_pending: auditPending,
+        audit,
       }
     },
   })
 
   if (isMaintenanceLeaseBusy(leaseResult)) {
-    throw new PremarketRebuildError(409, 'premarket_rebuild_in_progress')
+    return failBeforeSwap(new PremarketRebuildError(409, 'premarket_rebuild_in_progress'))
   }
   return leaseResult
 }

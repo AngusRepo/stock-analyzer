@@ -126,6 +126,12 @@ def test_infra_halt_rebuild_drops_old_halted_forbidden_buys_and_keeps_account_fo
         fees={'buy_cost':.001,'sell_cost':.004},
     )
     published=[]
+    with pytest.raises(ValueError,match='l4_replan_non_inherited_forbidden_cannot_publish'):
+        replan(plan_id=source['plan_id'],veto_symbols=[],reason='infra_halt_rebuild',
+               paper=db,learning=SimpleNamespace(query=None),account_reader=lambda _:deepcopy(account),
+               publisher=lambda p,s:published.append((p,s)),leases=LeaseDB(),
+               inherit_source_forbidden_buys=False,publish=True)
+    assert published==[]
     with pytest.raises(ValueError,match='l4_replan_infra_rebuild_reason_required'):
         replan(plan_id=source['plan_id'],veto_symbols=[],reason='account_risk_changed',
                paper=db,learning=SimpleNamespace(query=None),account_reader=lambda _:deepcopy(account),

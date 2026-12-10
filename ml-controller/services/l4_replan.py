@@ -10,6 +10,8 @@ from services.l4_distribution_runtime import run
 def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, leases, weight_caps=None,
            inherit_source_forbidden_buys=True, publish=True):
     from services.l4_replan_lease import replan_claim
+    if not inherit_source_forbidden_buys and publish:
+        raise ValueError('l4_replan_non_inherited_forbidden_cannot_publish')
     if (not inherit_source_forbidden_buys or not publish) and reason != 'infra_halt_rebuild':
         raise ValueError('l4_replan_infra_rebuild_reason_required')
     request={'source_plan_id':plan_id,'veto_symbols':sorted(set(veto_symbols)),
@@ -37,6 +39,8 @@ def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, pu
 
 def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, weight_caps=None,
                   inherit_source_forbidden_buys=True, publish=True, fence=None):
+    if not inherit_source_forbidden_buys and publish:
+        raise ValueError('l4_replan_non_inherited_forbidden_cannot_publish')
     if (not inherit_source_forbidden_buys or not publish) and reason != 'infra_halt_rebuild':
         raise ValueError('l4_replan_infra_rebuild_reason_required')
     weight_caps=weight_caps or {}

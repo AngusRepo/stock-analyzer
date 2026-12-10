@@ -85,6 +85,12 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
   const replaySignalDays = new Set(
     replay.map((row) => (typeof row.signal_date === 'string' ? row.signal_date : '')).filter(Boolean),
   ).size
+  const replayCompleteSignalDays = new Set(
+    replay
+      .filter((row) => row.status === 'complete')
+      .map((row) => (typeof row.signal_date === 'string' ? row.signal_date : ''))
+      .filter(Boolean),
+  ).size
   const replayLastSignalDate = replay.reduce<string | null>((max, row) => {
     const date = typeof row.signal_date === 'string' && row.signal_date ? row.signal_date : null
     return date && (!max || date > max) ? date : max
@@ -124,7 +130,8 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
     definitions: {
       arm_share: 'signal dates on the arm / signal dates with a plan',
       clip_rate: 'signal dates with $.opb.arm_inert = 1 / signal dates with a plan',
-      reward_receipts: 'account receipts with known_date in the window (audit only for v2/v3; complete = learnable); v2 learns from l4_opb_arm_replay_v1 and v3 learns from l4_opb_arm_replay_v2 (see replay_table and replay_signal_days_current_context)',
+      reward_receipts: 'account receipts with known_date in the window (audit only for v2/v3; complete = learnable); v2 learns from l4_opb_arm_replay_v1 and v3 learns from l4_opb_arm_replay_v2 (see replay_table)',
+      replay_signal_days_current_context: 'distinct signal_date count in the replay ledger for the current context across all row_kind and status values (ledger coverage only, not admitted selection samples; track selection evidence via latest_arm_samples_total and replay_complete_signal_days_current_context)',
     },
     summary: {
       plan_days: rows.length, latest_signal_date: latest?.signal_date ?? null, latest_arm_id: latest?.arm_id ?? null,
@@ -133,6 +140,7 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
       replay_table: replayTable,
       replay_rows_current_context: replay.length,
       replay_signal_days_current_context: replaySignalDays,
+      replay_complete_signal_days_current_context: replayCompleteSignalDays,
       replay_last_signal_date: replayLastSignalDate,
       replay_last_known_date: replayLastKnownDate,
       current_context_identity: latest?.context_identity ?? null,

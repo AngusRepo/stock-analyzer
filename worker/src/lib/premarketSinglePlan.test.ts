@@ -35,6 +35,8 @@ const allocateInput={l3_receipt:receipt,morning_context:{trade_date:'2026-09-14'
 for(const [name,resume,expected] of [
  ['HTTP 500',async()=>new Response('Internal Server Error',{status:500}),/^Error: premarket_wait:controller_unavailable:Controller \/pipeline\/v2\/premarket-resume HTTP 500/],
  ['HTTP 503',async()=>new Response('',{status:503}),/premarket_wait:controller_unavailable:.*HTTP 503/],
+ ['HTTP 429',async()=>new Response('Rate exceeded.',{status:429}),/premarket_wait:controller_unavailable:.*HTTP 429/],
+ ['HTTP 408',async()=>new Response('Request Timeout',{status:408}),/premarket_wait:controller_unavailable:.*HTTP 408/],
  ['timeout',async()=>{throw new DOMException('The operation was aborted due to timeout','TimeoutError')},/premarket_wait:controller_unavailable:/],
  ['connection lost',async()=>{throw new TypeError('Network connection lost.')},/premarket_wait:controller_unavailable:Network connection lost/],
  ['HTTP 409 contract',async()=>new Response('{"detail":"premarket_owner_disabled"}',{status:409}),/^Error: Controller \/pipeline\/v2\/premarket-resume HTTP 409/],
@@ -60,8 +62,10 @@ test('L3 seal probe treats an unavailable controller as a wait and a 4xx as hard
   await assert.rejects(singlePlanContext(f.env,'2026-09-14','2026-09-11'),/^Error: Controller \/pipeline\/v2\/premarket-state\?.* HTTP 403/)
  }finally{globalThis.fetch=original;f.close()}
 })
-test('controllerUnavailable classifies only transport and 5xx failures',()=>{
+test('controllerUnavailable classifies transport, 5xx, 408 and 429 failures',()=>{
  assert.equal(controllerUnavailable(new Error('Controller /x HTTP 500: boom')),true)
+ assert.equal(controllerUnavailable(new Error('Controller /x HTTP 429: rate limit')),true)
+ assert.equal(controllerUnavailable(new Error('Controller /x HTTP 408: timeout')),true)
  assert.equal(controllerUnavailable(new Error('Controller /x HTTP 404: missing')),false)
  assert.equal(controllerUnavailable(new Error('ML_CONTROLLER_URL not set')),false)
  assert.equal(controllerUnavailable(new TypeError('Cannot read properties of undefined')),false)

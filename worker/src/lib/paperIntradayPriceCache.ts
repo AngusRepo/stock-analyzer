@@ -3,6 +3,7 @@ import { paperExecutionNow, paperExecutionDate, paperAccountId } from './paperEx
 import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { batchGetIntradayOHLC } from './paperIntradayData'
+import { brokerQuoteWindow } from './twMarketSession'
 
 export const INTRADAY_PRICE_PREFIX = 'intraday:price:'
 // Storage lifetime for the last observed intraday trade. Execution callers
@@ -189,8 +190,9 @@ export async function refreshOpenPositionPostClosePriceCache(
     }
   }
 
+  const brokerWindow = await brokerQuoteWindow(env.KV, tradeDate)
   const quoteMap = await batchGetIntradayOHLC(symbols, {
-    SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
+    SHIOAJI_PROXY_URL: brokerWindow.open ? env.SHIOAJI_PROXY_URL : undefined,
     PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
   })
   const updatedAt = paperExecutionDate().toISOString()
@@ -233,6 +235,7 @@ export async function refreshOpenPositionPostClosePriceCache(
   const sourceSummary = Object.entries(sourceCounts)
     .map(([source, count]) => `${source}:${count}`)
     .join(',')
+  const brokerQuoteToken = brokerWindow.open ? 'used' : `skipped:${brokerWindow.reason}`
   return {
     tradeDate,
     requested: symbols.length,
@@ -240,7 +243,7 @@ export async function refreshOpenPositionPostClosePriceCache(
     failed,
     prices,
     rejected,
-    summary: `post_close_price_cache_refreshed=${refreshed}/${symbols.length} date=${tradeDate}${failed ? ` failed=${failed}` : ''}${sourceSummary ? ` sources=${sourceSummary}` : ''}`,
+    summary: `post_close_price_cache_refreshed=${refreshed}/${symbols.length} date=${tradeDate}${failed ? ` failed=${failed}` : ''}${sourceSummary ? ` sources=${sourceSummary}` : ''} broker_quote=${brokerQuoteToken}`,
   }
 }
 

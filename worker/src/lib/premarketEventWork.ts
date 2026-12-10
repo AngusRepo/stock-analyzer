@@ -15,7 +15,7 @@ import { flushL4Replans } from './l4Replan'
 import { readL4PortfolioPlan, planIdFromWatchPoints } from './l4PortfolioPlan'
 import { getTradingConfig } from './tradingConfig'
 import type { PremarketWork } from './premarketEventChain'
-import { prewarmBoardLotOrderbooks } from './paperIntradayData'
+import { prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { paperAccountId } from './paperExecutionScope'
 
@@ -45,7 +45,7 @@ const defaultDependencies = {
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
   recoverPaperMorningSetup, materializePaperPendingDecision, afterClosePaperRecovery, loadPendingBuySnapshot, reconcilePendingBuyDebates,
-  setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks,
+  setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
     const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
     if (result.startsWith('ERROR:')) throw new Error(result)
@@ -95,21 +95,47 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       let summary: string | null = null, healthError: unknown = null
       try { summary = await deps.marketHealth(env) } catch (error) { healthError = error }
       let streamPrewarm: string
+      let oddLotStreamPrewarm: string
+      let pendingSymbols: string[] | null = null
+      let held: string[] = []
+      let loadError: string | null = null
       try {
-        const [pendingState, held] = await Promise.all([
+        const [pendingState, heldSymbols] = await Promise.all([
           deps.loadPendingBuySnapshot(env,date,{allowFallbackRecent:false}), deps.loadHeldSymbols(env)])
-        const symbols = [...new Set([...pendingState.pendingBuys.map(item => item.symbol), ...held])]
-        const r = await deps.prewarmBoardLotOrderbooks(symbols,{SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,
-          PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'board_lot'})
-        streamPrewarm = `${r.status} board_lot requested=${r.requested} accepted=${r.accepted ?? 'unknown'}`
-          + `${r.attempts ? ' attempts='+r.attempts : ''}${r.detail ? ' '+r.detail : ''}`
+        pendingSymbols = pendingState.pendingBuys.map(item => item.symbol)
+        held = heldSymbols
       } catch (error) {
-        streamPrewarm = `failed ${String(error instanceof Error ? error.message : error).slice(0,160)}`
+        loadError = String(error instanceof Error ? error.message : error).slice(0,160)
+      }
+      if (loadError != null || pendingSymbols == null) {
+        streamPrewarm = `failed ${loadError}`
+        oddLotStreamPrewarm = `failed ${loadError}`
+      } else {
+        try {
+          const symbols = [...new Set([...pendingSymbols, ...held])]
+          const r = await deps.prewarmBoardLotOrderbooks(symbols,{SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,
+            PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'board_lot'})
+          streamPrewarm = `${r.status} board_lot requested=${r.requested} accepted=${r.accepted ?? 'unknown'}`
+            + `${r.attempts ? ' attempts='+r.attempts : ''}${r.detail ? ' '+r.detail : ''}`
+        } catch (error) {
+          streamPrewarm = `failed ${String(error instanceof Error ? error.message : error).slice(0,160)}`
+        }
+        try {
+          const oddLotSymbols = [...new Set(pendingSymbols)]
+          const r = await deps.prewarmOddLotOrderbooks(oddLotSymbols,{SHIOAJI_PROXY_URL:env.SHIOAJI_PROXY_URL,
+            PROXY_SERVICE_TOKEN:env.PROXY_SERVICE_TOKEN,marketDataLotType:'odd_lot'},{timeoutMs:15_000,attempts:2})
+          oddLotStreamPrewarm = `${r.status} odd_lot requested=${r.requested} accepted=${r.accepted ?? 'unknown'}`
+            + ` ttl=${r.ttlSeconds ?? 'unknown'}`
+            + `${r.attempts ? ' attempts='+r.attempts : ''}${r.detail ? ' '+r.detail : ''}`
+        } catch (error) {
+          oddLotStreamPrewarm = `failed ${String(error instanceof Error ? error.message : error).slice(0,160)}`
+        }
       }
       if (!streamPrewarm.startsWith('ok')) console.warn(`[premarket] board-lot stream prewarm ${streamPrewarm}`)
+      if (!oddLotStreamPrewarm.startsWith('ok')) console.warn(`[premarket] odd-lot stream prewarm ${oddLotStreamPrewarm}`)
       if (healthError) throw healthError
       if (summary!.startsWith('ERROR:')) throw new Error(summary!)
-      return {next:null,receipt:{...input,market_health:summary,stream_prewarm:streamPrewarm}}
+      return {next:null,receipt:{...input,market_health:summary,stream_prewarm:streamPrewarm,odd_lot_stream_prewarm:oddLotStreamPrewarm}}
     }
     if (stage === 'setup') {
       const warmup = await deps.warmup(env)

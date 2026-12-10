@@ -1308,9 +1308,12 @@ async function runMarketStatements(db: D1Database, statements: D1PreparedStateme
   return changes
 }
 
+// D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 date binds = 92 <= 100.
+export const LEGACY_MIRROR_SYMBOLS_PER_STATEMENT = 90
+
 function activeIdentityChunks(
   identities: Map<string, { id: number; market: string | null }>,
-  size = 300,
+  size = LEGACY_MIRROR_SYMBOLS_PER_STATEMENT,
 ): Array<Array<[string, { id: number; market: string | null }]>> {
   const rows = [...identities.entries()]
   const chunks: Array<Array<[string, { id: number; market: string | null }]>> = []
@@ -1561,7 +1564,7 @@ export async function syncLegacyFinancialsFromFinLabCanonical(
   const valuationStatements: D1PreparedStatement[] = []
   const currentQuarter = quarterFromIsoDate(targetDate)
   // D1 enforces a hard 100 bound-parameter limit per statement: 90 symbols + 2 targetDate binds = 92 <= 100.
-  for (const chunk of activeIdentityChunks(identities, 90)) {
+  for (const chunk of activeIdentityChunks(identities, LEGACY_MIRROR_SYMBOLS_PER_STATEMENT)) {
     const symbols = chunk.map(([symbol]) => symbol)
     const marks = symbols.map(() => '?').join(',')
     const { results: valuations } = await marketDb

@@ -29,9 +29,14 @@ for (const key of ['l4Distribution', 'l4R2Learning', 'sltp_per_regime']) {
   )
 }
 assert(
-  source.includes("['l4Distribution', 'l4R2Learning', 'sltp_per_regime'].filter((key) => key in body)")
+  source.includes("['l4Distribution', 'l4R2Learning', 'sltp_per_regime', 'strategyGovernance'].filter((key) => key in body)")
     && source.includes("error: 'config_put_cannot_write_owned_blocks'"),
   'admin config PUT must reject writes to blocks owned by reviewed writers',
+)
+
+assert(
+  source.includes('preserveStrategyGovernanceBlock(c.env.KV, merged)'),
+  'admin config PUT must preserve trading:config.strategyGovernance from raw KV',
 )
 
 assert(

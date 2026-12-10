@@ -118,7 +118,7 @@ export default function EvCalibrationDotPlot({ packet }: { packet: EvCalibration
         {(packet.window.excluded.length > 0 || pending.length > 0) && (
           <p>{[
             packet.window.excluded.length ? `整天不計：${packet.window.excluded.map((e) => `${formatDateShort(e.signal_date)} ${evExcludedText(e)}`).join('、')}` : '',
-            pending.length ? `結果未出 ${pending.length} 天` : '',
+            pending.length ? `成熟中：${pending.map((d) => formatDateShort(d)).join('、')}（訊號後第 5 個交易日收盤，約 22:30 計入）` : '',
           ].filter(Boolean).join('；')}。</p>
         )}
       </div>

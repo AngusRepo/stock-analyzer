@@ -303,9 +303,9 @@ test('EXPLAIN QUERY PLAN: valuation seek and MAX(period) never SCAN, with or wit
       assert.ok(!maxPlan.some((line) => /^SCAN\b/.test(line)), `${phase} MAX(period) plan scanned: ${maxPlan.join(' | ')}`)
     }
 
-    assertPlans('with idx_fin_stock_period')
-    f.sql.exec('DROP INDEX idx_fin_stock_period;')
-    assertPlans('without idx_fin_stock_period')
+    assertPlans('without idx_fin_stock_period (post-0018)')
+    f.sql.exec('CREATE INDEX IF NOT EXISTS idx_fin_stock_period ON financials(stock_id, period);')
+    assertPlans('with idx_fin_stock_period (rollback)')
   } finally {
     f.sql.close()
   }

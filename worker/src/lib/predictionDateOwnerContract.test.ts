@@ -17,7 +17,6 @@ const predictionServingOwners = [
   'worker/src/routes/other.ts',
   'worker/src/routes/paper.ts',
   'worker/src/routes/stocks.ts',
-  'worker/src/lib/dailyReport.ts',
   'worker/src/lib/dataQualityMonitor.ts',
   'worker/src/lib/pendingBuyOrchestrator.ts',
   'ml-controller/services/recommendation_service.py',

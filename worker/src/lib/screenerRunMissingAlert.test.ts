@@ -12,7 +12,7 @@ const at = (clock: string, day = date) => Date.parse(`${day}T${clock}:00+08:00`)
 function fixture(t: any, options: { webhook?: boolean, syslogFails?: boolean } = {}) {
   const store = new Map<string, string>([
     [`market:twse_adhoc_closure_check:v1:${date}`, 'open'],
-    ['market:twse_holiday_schedule:v2:2026', JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: [] })],
+    ['market:twse_holiday_schedule:v2:2026', JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'] })],
   ])
   const KV = {
     async get(key: string, type?: string) { const v = store.get(key); return v == null ? null : type === 'json' ? JSON.parse(v) : v },

@@ -415,6 +415,11 @@ CREATE INDEX IF NOT EXISTS idx_paper_execution_events_account_created
 CREATE INDEX IF NOT EXISTS idx_paper_execution_events_account_type_date
   ON paper_execution_events(account_id, event_type, trade_date);
 
+CREATE INDEX IF NOT EXISTS idx_paper_execution_events_audit_json_pending
+  ON paper_execution_events(trade_date, id)
+  WHERE LENGTH(COALESCE(detail_json, '')) > 1024
+    AND COALESCE(detail_json, '') NOT LIKE '%"archived_to_r2":true%';
+
 CREATE INDEX IF NOT EXISTS idx_paper_challenger_candidates_state
   ON paper_challenger_candidates(current_state, updated_at DESC);
 

@@ -192,8 +192,6 @@ export const recommendationsApi = {
     if (type) params.set('type', type)
     return get<any>(`/recommendations/sector-trend?${params}`)
   },
-  dailyReport: (date?: string) =>
-    get<any>(`/recommendations/daily-report${date ? `?date=${date}` : ''}`),
 }
 
 export type FactorTrajectoryPoint = {
@@ -2005,7 +2003,7 @@ export type BarHealthSymbol = {
   or_bars_incomplete_checks: number
   last_bar_error: string | null
   last_bar_error_at: string | null
-  /** ENTRY-BARS-1203 上線前一律 null。 */
+  /** paper_or_range_v1.subscribed_at（Tick 訂閱時間，+08:00 ISO）；當日沒有 latch 或研究備援 latch 時為 null。 */
   subscribed_at: string | null
 }
 
@@ -2013,7 +2011,6 @@ export type BarHealthResponse = {
   status: 'success'
   trade_date: string
   symbols: BarHealthSymbol[]
-  subscribed_at_note?: string
 }
 
 /** GET /api/paper/drawdown-check：NAV 距前高的回撤、回測卡的兩條回撤參考線、R33 自家交易 Ê vs 五日 pool 超額。 */

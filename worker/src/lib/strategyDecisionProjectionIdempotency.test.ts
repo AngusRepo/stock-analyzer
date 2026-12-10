@@ -69,5 +69,6 @@ test('incomplete canonical source still fails rather than accepting an incomplet
  try {
   db.exec("DELETE FROM strategy_label_matrix_v4 WHERE symbol='2330'")
   await assert.rejects(repair(),/historical_strategy_decision_grid_incomplete/)
+  assert.equal((db.prepare('SELECT COUNT(*) AS count FROM strategy_decision_log').get() as any)?.count, 0)
  } finally {db.close()}
 })

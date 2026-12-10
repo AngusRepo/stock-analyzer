@@ -13,8 +13,6 @@ CREATE TABLE IF NOT EXISTS stock_prices (
   UNIQUE(stock_id, date)
 );
 
-CREATE INDEX IF NOT EXISTS idx_prices_stock_date ON stock_prices(stock_id, date);
-
 CREATE TABLE IF NOT EXISTS technical_indicators (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   stock_id     INTEGER NOT NULL,
@@ -42,8 +40,6 @@ CREATE TABLE IF NOT EXISTS technical_indicators (
   UNIQUE(stock_id, date)
 );
 
-CREATE INDEX IF NOT EXISTS idx_ti_stock_date ON technical_indicators(stock_id, date);
-
 CREATE TABLE IF NOT EXISTS financials (
   id                 INTEGER PRIMARY KEY AUTOINCREMENT,
   stock_id           INTEGER NOT NULL,
@@ -62,8 +58,6 @@ CREATE TABLE IF NOT EXISTS financials (
   created_at         TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(stock_id, period)
 );
-
-CREATE INDEX IF NOT EXISTS idx_fin_stock_period ON financials(stock_id, period);
 
 CREATE TABLE IF NOT EXISTS canonical_fundamental_features (
   stock_id                    TEXT NOT NULL,
@@ -161,8 +155,6 @@ CREATE TABLE IF NOT EXISTS chip_data (
   created_at     TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(symbol, date)
 );
-
-CREATE INDEX IF NOT EXISTS idx_chip_symbol_date ON chip_data(symbol, date);
 
 CREATE TABLE IF NOT EXISTS news (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -861,19 +853,13 @@ CREATE INDEX IF NOT EXISTS idx_stock_tags_tag ON stock_tags(tag);
 
 CREATE INDEX IF NOT EXISTS idx_concept_buzz_date ON concept_buzz(date DESC);
 
-CREATE INDEX IF NOT EXISTS idx_monthly_revenue_stock_date ON monthly_revenue(stock_id, date);
 -- Hot-window manifest MAX(date) and latest-month count (market migration 0013).
 CREATE INDEX IF NOT EXISTS idx_monthly_revenue_date_stock ON monthly_revenue(date, stock_id);
 
-CREATE INDEX IF NOT EXISTS idx_margin_data_stock_date ON margin_data(stock_id, date);
-
-CREATE INDEX IF NOT EXISTS idx_shareholding_stock_date ON shareholding(stock_id, date);
 -- Dataset snapshot export seeks its date ranges (market migration 0011).
 CREATE INDEX IF NOT EXISTS idx_shareholding_date ON shareholding(date);
 
 CREATE INDEX IF NOT EXISTS idx_stock_profiles_symbol ON stock_profiles(symbol);
-
-CREATE INDEX IF NOT EXISTS idx_sfs_date_theme ON sector_flow_stocks(date, theme);
 
 CREATE INDEX IF NOT EXISTS idx_sfs_date_class ON sector_flow_stocks(date, classification);
 
@@ -977,9 +963,6 @@ CREATE INDEX IF NOT EXISTS idx_canonical_broker_rank_date
 
 CREATE INDEX IF NOT EXISTS idx_canonical_broker_rank_symbol
   ON canonical_broker_rank_daily(stock_id, date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_canonical_institutional_amount_date
-  ON canonical_institutional_amount_daily(date DESC, market_segment);
 
 CREATE INDEX IF NOT EXISTS idx_canonical_market_index_symbol_date
   ON canonical_market_index_daily(symbol, date DESC);

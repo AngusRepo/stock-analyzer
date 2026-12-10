@@ -55,6 +55,10 @@ def validate_carry_context(previous: dict, *, allocation: dict, runtime: dict,
         raise ValueError('paired_native_carry_context_changed:frozen_kv')
 
 
+# Source labels the Worker holiday loader writes, before and after the move to the rwd endpoint.
+OFFICIAL_HOLIDAY_SCHEDULE_SOURCES = frozenset({'twse.openapi.holidaySchedule', 'twse.rwd.holidaySchedule'})
+
+
 def next_session(signal_date: str, *, kv_read, now: datetime) -> tuple[str, dict]:
     day = date.fromisoformat(signal_date)
     receipts = {}
@@ -69,7 +73,7 @@ def next_session(signal_date: str, *, kv_read, now: datetime) -> tuple[str, dict
                 raise ValueError('paired_native_official_calendar_missing')
             packet = json.loads(raw)
             if (packet.get('schemaVersion') != 'twse-holiday-schedule-v2'
-                    or packet.get('source') != 'twse.openapi.holidaySchedule'
+                    or packet.get('source') not in OFFICIAL_HOLIDAY_SCHEDULE_SOURCES
                     or not isinstance(packet.get('dates'), list)
                     or not timedelta(0) <= now - _timestamp(packet['loadedAt']) <= timedelta(days=7)):
                 raise ValueError('paired_native_official_calendar_invalid_or_stale')

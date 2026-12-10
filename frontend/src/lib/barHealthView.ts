@@ -58,7 +58,7 @@ export function buildDataHealthView(row: BarHealthSymbol): DataHealthView {
       ? '開盤區間分 K：尚未檢查'
       : `開盤區間分 K：${row.or_bars_complete ? '完整' : '不完整'}${row.or_bars_incomplete_checks ? `（不完整 ${row.or_bars_incomplete_checks} 次）` : ''}`,
     row.last_bar_error ? `最近錯誤 ${twTime(row.last_bar_error_at)} ${row.last_bar_error}` : '分 K 錯誤：無',
-    `訂閱時間：${row.subscribed_at ? twTime(row.subscribed_at, true) : '尚未記錄（ENTRY-BARS-1203 上線後才有）'}`,
+    `訂閱時間：${row.subscribed_at ? twTime(row.subscribed_at, true) : '未記錄'}`,
   ]
   return { symbol: row.symbol, cls, sourceLabel: barSourceLabel(cls), inline, ageWarn, errorWarn: Boolean(row.last_bar_error), lines }
 }

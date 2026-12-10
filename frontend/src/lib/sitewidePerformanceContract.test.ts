@@ -27,8 +27,8 @@ assert(!css.includes('fonts.gstatic.com'), 'Global CSS must not load external fo
 assert(!css.includes('@import url('), 'Global CSS must not use runtime CSS imports')
 
 assert(!app.includes("from './pages/"), 'App shell must not statically import route pages')
-assert((app.match(/lazy\(load[A-Z]/g) ?? []).length >= 10, 'All active public and admin routes should be lazy loaded (after retiring /stock and /report)')
-assert((routeModules.match(/=> import\('/g) ?? []).length >= 10, 'Route module registry should use dynamic imports for all active routes')
+assert((app.match(/lazy\(load[A-Z]/g) ?? []).length >= 9, 'All active public and admin routes should be lazy loaded (after retiring /stock, /report, and /todo)')
+assert((routeModules.match(/=> import\('/g) ?? []).length >= 9, 'Route module registry should use dynamic imports for all active routes')
 assert(routeModules.includes('preloadRouteModule'), 'Navigation should support intent-based route preloading')
 
 assert(main.includes("import('virtual:pwa-register')"), 'Service worker registration should be dynamically imported')

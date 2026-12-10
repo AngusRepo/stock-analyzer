@@ -6,6 +6,9 @@ const D1_MAX_BYTES = 10_000_000_000
 const DRAIN_UTILIZATION_PCT = 75
 const CRITICAL_UTILIZATION_PCT = 90
 
+// Below 90% (75-90% drain band) storage admission monitors only and does not
+// block producers; these tasks stop at the approved 90% critical gate
+// (docs/releases/2026-10-04-weekend-research-recovery.md, commit afe348f0).
 const DRAIN_BLOCKED_TASKS = new Set([
   'weekly-optuna',
   'weekly-backtest',
@@ -48,6 +51,8 @@ const CRITICAL_BLOCKED_TASKS = new Set([
   'monthly-opb-arm-prior-refresh',
 ])
 
+export const STORAGE_ADMISSION_MANAGED_TASKS: readonly string[] = Object.freeze([...CRITICAL_BLOCKED_TASKS])
+
 const LEARNING_OWNER_CAPACITY_TASKS = new Set([
   'allocator-ev-feature-snapshot-backfill',
   'selection-reference-repair',
@@ -76,6 +81,10 @@ const LEARNING_OWNER_CAPACITY_TASKS = new Set([
   'monthly-opb-arm-prior-refresh',
 ])
 
+// finlab-v4-backfill only gates manual admin archive dispatches
+// (adminTriggerGcpTasks.ts:38). Daily evening FinLab refreshes run under
+// evening-chain and finlab-backfill-watchdog, which are exempt trading-input
+// paths not gated by storage admission (see storageAdmissionControl.test.ts).
 const MARKET_OWNER_CAPACITY_TASKS = new Set([
   'external-evidence',
   'finlab-v4-backfill',
@@ -162,10 +171,21 @@ export async function inspectStorageAdmission(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   task: string,
 ): Promise<StorageAdmissionDecision> {
+  if (!isStorageAdmissionManagedTask(task)) {
+    return {
+      allowed: true,
+      managed: false,
+      task,
+      utilizationPct: null,
+      status: 'unknown',
+      reason: 'exempt_capacity_not_probed',
+    }
+  }
   try {
     const owner = storageAdmissionOwner(task)
-    // Only the migration-era legacy-evidence-migration task is legacy-owned; an
-    // unbound legacy DB reads as unknown capacity (managed tasks stay blocked).
+    // Only managed tasks reach this probe; among managed tasks, only
+    // legacy-evidence-migration is legacy-owned. An unbound legacy DB reads as
+    // unknown capacity (managed tasks fail closed).
     const db = owner === 'legacy' ? optionalLegacyDatabase(env) : databaseForDataDomain(env, owner)
     if (!db) return classifyStorageAdmission(task, null)
     const probe = await db.prepare('SELECT 1 AS storage_admission_probe').all()

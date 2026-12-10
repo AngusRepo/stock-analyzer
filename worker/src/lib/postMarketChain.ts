@@ -6,14 +6,13 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runAdaptiveUpdate } from './adaptiveEngine'
 import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
-import { generateDailyReport } from './dailyReport'
 import { ensureMetaLearningResearchRegistry } from './metaLearningResearchTrack'
 import { runNeuralMetaShadow } from './metaLearningShadowRunner'
 import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDecisions'
 import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
-import { LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
+import { DAILY_REPORT_RETIRED_DESIGN_DISABLED, LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
 import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkflows'
 import {
@@ -47,6 +46,8 @@ import { capturePostVerifyMetricEvidence, verifyPostVerifyMetricEvidence } from 
 import { enablePostVerifyAdaptiveEvidence, capturePostVerifyAdaptiveEvidence, verifyPostVerifyAdaptiveEvidence } from './postVerifyAdaptiveEvidence'
 import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from './postVerifyOwnerEvidence'
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
+import { getTradingConfig } from './tradingConfig'
+import { precomputeP7Cache } from './riskChecks/p7Streak'
 
 export type ChainContext = {
   runDate?: string
@@ -196,15 +197,21 @@ export async function logChainedTask(
   }
 }
 
+const RETIRED_DESIGN_DISABLED_TOKEN = {
+  linucb_retired: LINUCB_RETIRED_DESIGN_DISABLED,
+  obsidian_retired: OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  daily_report_retired: DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+} as const
+
 async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: string,
-  designDisabled: false | 'r33_monthly_promotion' | 'linucb_retired' | 'obsidian_retired' = false): Promise<ChainedTask> {
+  designDisabled: false | 'r33_monthly_promotion' | keyof typeof RETIRED_DESIGN_DISABLED_TOKEN = false): Promise<ChainedTask> {
   await assertChainStageAuthority(ctx, `${task}:before_skipped_log`)
   // Same skip either way; a design-disabled step must not match the live-canonical attention summary.
   const summary = designDisabled === 'r33_monthly_promotion'
     ? `${R33_MONTHLY_PROMOTION_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
       + ` (no serving pointer write); run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
-    : designDisabled === 'linucb_retired' || designDisabled === 'obsidian_retired'
-    ? `${designDisabled === 'linucb_retired' ? LINUCB_RETIRED_DESIGN_DISABLED : OBSIDIAN_RETIRED_DESIGN_DISABLED}; ${task} does not run in the post-close chain`
+    : designDisabled
+    ? `${RETIRED_DESIGN_DISABLED_TOKEN[designDisabled]}; ${task} does not run in the post-close chain`
       + `; run_date=${ctx.runDate ?? 'unknown'} run_scope=${ctx.runScope ?? 'unknown'}`
     : `skipped non-production-authoritative callback run_date=${ctx.runDate ?? 'unknown'}; ${task} is live-canonical only`
   await logSchedulerResult(env.KV, task, {
@@ -777,7 +784,7 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
  * ga-shadow-daily (its active challenger fails every day on the 9/10 corporate gap). No later task reads their
  * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning. */
 export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear',
-  'daily-report', 'paper-active-postmarket', 'meta-learning-shadow']
+  'paper-active-postmarket', 'meta-learning-shadow']
 
 export async function runPostVerifyCallbackChain(
   env: Bindings,
@@ -974,8 +981,8 @@ export async function runPostVerifyCallbackChain(
   // LinUCB retired (Wei 12/1, option C): no ledger refresh; the skip receipt settles the stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired'))
   results.push(await liveTask('adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })))
-  // No trading reader (flow-gap A §2.3): a failed report must not fail the post-verify chain.
-  results.push(await liveTask('daily-report', env => generateDailyReport(env, ctx.runDate), { critical: false }))
+  // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): no report write or channel send; the skip receipt settles the optional stage in every scope.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired'))
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))
   // Obsidian sync retired (Wei 12/2, FG-11g): no controller call; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired'))
@@ -995,6 +1002,19 @@ export async function runPostVerifyCallbackChain(
     critical: true,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))
+
+  // board#580 Part A: precompute P7 cohort evaluation right after evening verify finishes so the next
+  // premarket hits KV instead of running the heavy cohort SQL on the trading path. Best-effort: failure
+  // never fails the evening chain (premarket falls back to live compute with transient retries).
+  if (!dependencies.taskRunner && liveEffectsEligible) {
+    try {
+      const cfg = await getTradingConfig(env.KV)
+      const p7 = await precomputeP7Cache(databaseForDataDomain(env, 'learning'), cfg, env.KV)
+      console.log(`[post-verify] p7 cache precompute status=${p7.status} newest=${p7.newest ?? 'none'}`)
+    } catch (error) {
+      console.warn('[post-verify] p7 cache precompute failed (premarket will fall back to live compute):', error)
+    }
+  }
 
   await logChainSummary(env, ctx, 'post-verify-chain', startedAt, results)
   const criticalFailure = results.find((row) => row.critical !== false && row.status === 'error')

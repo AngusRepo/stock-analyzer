@@ -7,6 +7,7 @@ import { settlePremarketReadinessTickets } from './premarketReadinessTickets'
 import { premarketPublicationCutoff, premarketPublicationMinutes, premarketPublicationTarget } from './premarketPublicationWindow'
 import { paperAccountId } from './paperExecutionScope'
 import { recordChainStage } from './opsChainStageState'
+import { isD1CapacityError } from './d1CapacityErrors'
 
 export type PremarketStage = 'context' | 'setup' | 'allocate' | 'market-health' | `debate:${number}` | `replan:${number}` | `publish:${number}`
 export interface PremarketPayload { [key: string]: unknown }
@@ -15,6 +16,10 @@ export type PremarketWork = (stage: PremarketStage, input: PremarketPayload, gua
 const PREFIX = 'premarket_v3:'
 const RUN = (date: string) => `${date}:premarket-v3`
 const MAX_ATTEMPTS = 3
+// Operational retry bound (not a trading constant): see SPEC add-premarket-resume-auto-retry D4.
+export const PREMARKET_TRANSIENT_RETRY_LIMIT = 6
+export const PREMARKET_TRANSIENT_BACKOFF_BASE_SECONDS = 60
+export const PREMARKET_TRANSIENT_BACKOFF_CAP_SECONDS = 300
 function october21PublicationRecovery(env: Bindings, date: string): boolean {
   return date === '2026-10-21' && env.PAPER_DAILY_PLAN_OWNER === 'premarket_once_v1'
     && env.LIVE_EXECUTION_CLIENT_ENABLED === '0' && env.LIVE_EXECUTION_SUBMIT_GUARD_ENABLED === '0'
@@ -68,6 +73,37 @@ const backoffSeconds = (streak: number) => Math.min(600, 120 * 2 ** Math.max(0, 
 function backoffStreak(lastError: string | null): number {
   return BACKOFF_WAIT.test(lastError ?? '') ? Number(/backoff_streak=(\d+)/.exec(lastError ?? '')?.[1] ?? 0) : 0
 }
+export type PremarketFailureClass = 'wait' | 'nonretryable' | 'transient' | 'other'
+export const NONRETRYABLE_PREFIXES = [
+  'premarket_phase_outcome_requires_reconciliation:',
+  'premarket_completed_phases_require_terminal_reconciliation',
+  'premarket_serving_receipt_',
+  'daily_plan_source_changed',
+  'daily_plan_publication_conflict',
+  'daily_plan_unpublished_cap',
+  'premarket_context_changed_requires_review',
+  'premarket_successor_invalid',
+  'premarket_owner_mismatch',
+] as const
+const WAIT_ERROR = /premarket_wait:|premarket_evidence_wait:|status=pending/
+const CONTROLLER_HTTP_4XX = /^Controller \S+ HTTP (4\d\d)\b/
+export function classifyPremarketFailure(error: unknown): PremarketFailureClass {
+  const raw = String(error)
+  if (WAIT_ERROR.test(raw)) return 'wait'
+  const message = error instanceof Error ? error.message : raw
+  const http = CONTROLLER_HTTP_4XX.exec(message)
+  if (http && http[1] !== '408' && http[1] !== '429') return 'nonretryable'
+  if (NONRETRYABLE_PREFIXES.some(prefix => message.startsWith(prefix))) return 'nonretryable'
+  if (isD1CapacityError(message)) return 'transient'
+  return 'other'
+}
+const transientBackoffSeconds = (n: number) =>
+  Math.min(PREMARKET_TRANSIENT_BACKOFF_CAP_SECONDS, PREMARKET_TRANSIENT_BACKOFF_BASE_SECONDS * 2 ** Math.max(0, n - 1))
+function transientRetries(lastError: string | null): number {
+  return Number(/(?:^|\s)transient_retries=(\d+)/.exec(lastError ?? '')?.[1] ?? 0)
+}
+const clampDelayToDeadline = (seconds: number, deadlineMs: number, now: number) =>
+  Math.min(seconds, Math.max(30, Math.ceil((deadlineMs - now) / 1000) - 60))
 
 /** Bounded, credential-free cause text for a user-visible record. */
 export function premarketCauseText(raw: string | null | undefined, max = 300): string {
@@ -333,15 +369,31 @@ export async function processPremarketEvent(env: Bindings, msg: UpdateQueueMsg, 
       AND canonical_run_id=? AND status='success' AND lease_owner=?`).bind(date,key,RUN(date),owner).first()
     if (!committed) throw new Error('premarket_stage_lease_lost')
   } catch (error) {
-    const waiting = /premarket_wait:|premarket_evidence_wait:|status=pending/.test(String(error))
+    const cls = classifyPremarketFailure(error)
+    const waiting = cls === 'wait'
     const streak = waiting && BACKOFF_WAIT.test(String(error)) ? backoffStreak(row.last_error) + 1 : 0
+    const prev = transientRetries(row.last_error)
+    const retryTransient = cls === 'transient' && prev < PREMARKET_TRANSIENT_RETRY_LIMIT
+    const transientCount = retryTransient ? prev + 1 : prev
+    const refund = waiting || retryTransient ? 1 : 0
     // Backoff never skips the last chance before the publication deadline.
     const deadlineMs = env.PAPER_DAILY_PLAN_OWNER==='premarket_once_v1' ? premarketPublicationCutoff(date) : Date.parse(`${date}T09:00:00+08:00`)
-    const delay = streak ? Math.min(backoffSeconds(streak), Math.max(30, Math.ceil((deadlineMs - now) / 1000) - 60)) : 120
-    await db.prepare(`UPDATE pipeline_stage_runs SET attempt_count=attempt_count-?, status=CASE WHEN attempt_count>=? AND ?=0 THEN 'error' ELSE 'waiting' END,
+    const delay = streak
+      ? clampDelayToDeadline(backoffSeconds(streak), deadlineMs, now)
+      : retryTransient
+        ? clampDelayToDeadline(transientBackoffSeconds(transientCount), deadlineMs, now)
+        : 120
+    const lastError = ((transientCount && cls === 'transient' ? `transient_retries=${transientCount} ` : '')
+      + (streak ? `backoff_streak=${streak} ` : '')
+      + (cls === 'nonretryable' ? 'premarket_nonretryable:' : '')
+      + String(error)).slice(0, 900)
+    if (retryTransient) {
+      console.warn(`[premarket] transient retry ${transientCount}/${PREMARKET_TRANSIENT_RETRY_LIMIT} stage=${stage} delay=${delay}s`, premarketCauseText(String(error), 200))
+    }
+    await db.prepare(`UPDATE pipeline_stage_runs SET attempt_count=attempt_count-?, status=CASE WHEN ?=1 THEN 'error' WHEN attempt_count>=? AND ?=0 THEN 'error' ELSE 'waiting' END,
       last_error=?,lease_expires_at=datetime('now','+'||?||' seconds'),updated_at=CURRENT_TIMESTAMP
       WHERE business_date=? AND stage=? AND canonical_run_id=? AND lease_owner=? AND status='running'`)
-      .bind(waiting ? 1 : 0,attemptLimit,waiting ? 1 : 0,((streak ? `backoff_streak=${streak} ` : '')+String(error)).slice(0,900),delay,date,key,RUN(date),owner).run()
+      .bind(refund,cls === 'nonretryable' ? 1 : 0,attemptLimit,refund,lastError,delay,date,key,RUN(date),owner).run()
     // Retry the incomplete stage directly; the watchdog recovers a lost delayed send.
     const retry = await db.prepare(`SELECT 1 AS ok FROM pipeline_stage_runs WHERE business_date=? AND stage=?
       AND canonical_run_id=? AND lease_owner=? AND status='waiting'`).bind(date,key,RUN(date),owner).first()

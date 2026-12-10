@@ -996,10 +996,6 @@ export function buildAdminWorkerDomainTaskMap(
       const { runPremarketEvidenceWatchdog } = await import('./premarketEvidenceWatchdog')
       return runPremarketEvidenceWatchdog(c.env)
     },
-    'daily-report': async () => {
-      const { generateDailyReport } = await import('./dailyReport')
-      return generateDailyReport(c.env)
-    },
     'news-analyst': () => runPremarketProducerTask('news-analyst', async () => {
       const { runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(c.env as any)
@@ -1009,7 +1005,16 @@ export function buildAdminWorkerDomainTaskMap(
     }),
     'debate-memory-retention': async () => {
       const { deleteExpiredDebateMemory } = await import('./debateMemoryRetention')
-      return deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
+      const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
+      // The daily holiday:* KV sync rides this run: bounded, never throws, never fails the retention.
+      const holidaySync = runTwseHolidaySyncBounded(c.env)
+      try {
+        const retention = await deleteExpiredDebateMemory(databaseForTable(c.env, 'debate_memory'))
+        return `${retention} ${await holidaySync}`
+      } catch (error) {
+        console.warn(`[debate-memory-retention] ${await holidaySync}`)
+        throw error
+      }
     },
     'audit-json-retention': async () => {
       const {
@@ -1760,6 +1765,11 @@ export function buildAdminWorkerDomainTaskMap(
       return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
     },
     'us-leading': async () => {
+      c.executionCtx.waitUntil((async () => {
+        const { refreshUsdTwdRate } = await import('./usdTwdRate')
+        const r = await refreshUsdTwdRate(c.env)
+        if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
+      })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')

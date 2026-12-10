@@ -1,16 +1,25 @@
 /**
  * Canvas／SVG 圖表用的色票（Tailwind class 用 text-up／bg-ok 等，值在 index.css :root）。
  * 價格與報酬：UP 紅、DOWN 綠（台股慣例），搭配 ▲▼。
- * 狀態：OK 青色（Teal，對齊 Grafana，與台股綠跌徹底分離）、WARN 琥珀、FAIL 珊瑚紅、NA slate（尚未檢查），搭配圖示。
+ * 狀態（Wei 12/09 AQ 重選狀態色 B）：OK 高飽和青（對齊 Grafana，與台股綠跌徹底分離）、WARN 琥珀、FAIL 洋紅、NA slate（尚未檢查），搭配圖示。
  */
 export const TW_COLORS = {
   up: '#ff5a5f',
   down: '#22c55e',
-  ok: '#2dd4bf',
-  warn: '#f59e0b',
-  fail: '#fb7185',
+  ok: '#14e0c0',
+  warn: '#ffa51f',
+  fail: '#f0509a',
   na: '#2c303c',
   neutral: '#a9b2c3',
+} as const
+
+/** 國發會景氣對策信號五燈號色（量表燈號色，不是漲跌色；Wei 12/09 AQ）。 */
+export const CYCLE_COLORS = {
+  blue: '#2563eb',
+  'yellow-blue': '#7dd3fc',
+  green: '#22c55e',
+  'yellow-red': '#eab308',
+  red: '#ef4444',
 } as const
 
 export type PriceDirection = 'up' | 'down' | 'flat'

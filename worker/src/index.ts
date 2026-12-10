@@ -52,7 +52,6 @@ import { adminConfigWorkflowRoutes } from './routes/adminConfigWorkflowRoutes'
 import { adminConfigLifecycleRoutes } from './routes/adminConfigLifecycleRoutes'
 import { researchValidationRoutes } from './routes/researchValidationRoutes'
 import { adminOptunaRoutes } from './routes/adminOptunaRoutes'
-import { todoBoardRoutes } from './routes/todoBoardRoutes'
 import { finlabExecutionLoopRoutes } from './routes/finlabExecutionLoopRoutes'
 import { buildAdminTriggerTaskMap } from './lib/adminTriggerTaskMap'
 import { createAdminTriggerRoutes } from './routes/adminTriggerRoutes'
@@ -170,7 +169,6 @@ app.route('/',                    adminConfigWorkflowRoutes)
 app.route('/',                    adminConfigLifecycleRoutes)
 app.route('/',                    researchValidationRoutes)
 app.route('/',                    adminOptunaRoutes)
-app.route('/',                    todoBoardRoutes)
 app.route('/',                    finlabExecutionLoopRoutes)
 app.route('/',                    adminTriggerRoutes)
 app.get('/api/health', (c) => c.json(buildWorkerHealthPayload(c.env.CF_VERSION_METADATA)))

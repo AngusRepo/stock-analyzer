@@ -16,10 +16,12 @@ import { resolveP7CohortPolicy, type P7CohortPolicy, type TradingConfig } from '
 import type { LegacyLayerDeps, LegacyLayerResult } from '../riskTypes'
 import { failClosedRiskCheck } from './failClosed'
 import { paperExecutionDate } from '../paperExecutionScope'
+import { premarketPublicationCutoff } from '../premarketPublicationWindow'
 
 const LABEL_SCHEMA = 'next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4'
 // r33_ensemble.py RECIPE / target / SIGNAL_POLICY constants; monthly promotion does not change them.
 const R33_FAMILY = `
+    AND instr(forecast_data,'r33-roster-isotonic-v1')>0
     AND json_valid(forecast_data)
     AND json_extract(forecast_data,'$.ensemble_v2.semantic_version')='r33-roster-isotonic-v1'
     AND json_extract(forecast_data,'$.ensemble_v2.target_semantic_version')='five_session_relative_pool_decimal'
@@ -27,11 +29,37 @@ const R33_FAMILY = `
     AND json_extract(forecast_data,'$.ensemble_v2.forecast_horizon_bars')=5`
 export const P7_POINTER_PREFIX = 'r33-roster:'
 export const P7_CACHE_KEY = 'risk:p7:cohorts:v1'
-const P7_CACHE_TTL_SECONDS = 3 * 86400
+const P7_CACHE_TTL_SECONDS = 7 * 86400
 const MAX_SKIP_NOTES = 10
 // verify writes in batches with second-resolution timestamps: a verification younger than this may still be landing,
 // so its evaluation is computed but not cached (cache mechanics only, not a trading parameter).
 const P7_CACHE_SETTLE_MS = 15 * 60_000
+// Operational transient D1/network retry schedule (2s -> 5s -> 10s, bounded within premarket cutoff; not a trading constant).
+export const P7_TRANSIENT_BACKOFF_MS = [2_000, 5_000, 10_000] as const
+
+export interface P7CheckOptions {
+  sleep?: (ms: number) => Promise<void>
+}
+
+export interface P7PrecomputeResult {
+  status: 'cached' | 'already_cached' | 'skipped_not_r33' | 'skipped_no_verified'
+  cacheKey?: string
+  newest?: string | null
+  fired?: boolean
+  notes?: string[]
+  retries?: string[]
+}
+
+export function isP7TransientError(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  const message = error instanceof Error ? error.message : String(error)
+  return /D1 DB is overloaded|Too many resources|Requests queued for too long|SQLITE_BUSY|database is locked|storage operation exceeded timeout|Network connection lost|fetch failed|connection (?:reset|refused|closed|lost)|socket hang up|ECONNRESET|timed?\s*out|exceeded timeout|D1 request failed:\s*HTTP\s*(?:429|5\d\d)/i.test(message)
+}
+
+export function p7CacheKey(newest: string | null, artifact: string, policy: P7CohortPolicy): string {
+  return [newest ?? 'none', artifact, ...(Object.keys(policy) as Array<keyof P7CohortPolicy>).sort().map(k => `${k}=${policy[k]}`)].join('|')
+}
 
 /** Verified R33 pool cohorts, newest first. Pinned to the model index with a verified_at lower bound:
  * the range covers lookbackCalendarDays of verified ensemble rows, never other models. */
@@ -108,19 +136,67 @@ const twDate = (ms: number) => new Date(ms + 8 * 3600000).toISOString().slice(0,
 const shortArtifact = (id: string) => id.slice(id.lastIndexOf(':') + 1)
 const fmt = (x: number | null) => x == null ? 'na' : Number(x).toFixed(6)
 
-/** The P7 verdict for one evidence state: neutral notes, or fired with the negative count. */
-export interface P7Evaluation { fired: boolean; notes: string[]; negative?: number; excesses?: number[] }
+const shortRetryReason = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').trim().slice(0, 120)
 
-export async function evaluateP7(db: D1Database, kv: KVNamespace | undefined, policy: P7CohortPolicy,
-  nowIso: string, today: string, lastVerified: string | null): Promise<P7Evaluation> {
+const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+async function withP7TransientRetry<T>(
+  operation: () => Promise<T>,
+  options: { deadlineMs?: number; startNowMs?: number; sleep?: (ms: number) => Promise<void>; retryNotes: string[] },
+): Promise<T> {
+  const sleep = options.sleep ?? defaultSleep
+  const startedMs = paperExecutionDate().getTime()
+  let elapsedDelayMs = 0
+  const maxRetries = P7_TRANSIENT_BACKOFF_MS.length
+  for (let retry = 0; ; retry++) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (!isP7TransientError(error) || retry >= maxRetries) throw error
+      const delayMs = P7_TRANSIENT_BACKOFF_MS[retry]
+      if (options.deadlineMs != null && options.startNowMs != null && options.startNowMs < options.deadlineMs) {
+        const elapsed = Math.max(elapsedDelayMs, paperExecutionDate().getTime() - startedMs)
+        if (options.startNowMs + elapsed + delayMs >= options.deadlineMs) {
+          console.warn(`[CircuitBreaker] Layer7 retry skipped: delay_ms=${delayMs} would exceed premarket deadline`)
+          throw error
+        }
+      }
+      const n = retry + 1
+      const reason = shortRetryReason(error)
+      console.warn(`[CircuitBreaker] Layer7 transient error; p7_retry n=${n}/${maxRetries} delay_ms=${delayMs} reason=${reason}`)
+      options.retryNotes.push(`p7_retry n=${n} reason=${reason}`)
+      elapsedDelayMs += delayMs
+      await sleep(delayMs)
+    }
+  }
+}
+
+async function checkP7Staleness(
+  lastVerified: string | null,
+  today: string,
+  kv: KVNamespace | undefined,
+  policy: P7CohortPolicy,
+): Promise<P7Evaluation | null> {
   if (!lastVerified) return { fired: false, notes: ['p7_evidence_stale last_verified=none'] }
   const age = await sessionsAfter(twDate(utcMs(lastVerified)), today, kv, policy.maxEvidenceAgeSessions)
-  if (age > policy.maxEvidenceAgeSessions)
+  if (age > policy.maxEvidenceAgeSessions) {
     return { fired: false, notes: [`p7_evidence_stale last_verified=${lastVerified} sessions>${policy.maxEvidenceAgeSessions}`] }
-  const since = new Date(Date.parse(nowIso) - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10)
-  const { results } = await db.prepare(P7_R33_COHORT_SQL).bind(since, nowIso, nowIso, today, today).all<P7Cohort>()
+  }
+  return null
+}
+
+async function computeP7Cohorts(
+  db: D1Database,
+  policy: P7CohortPolicy,
+  asOfIso: string,
+  asOfDate: string,
+  sinceBaseMs = Date.parse(asOfIso),
+): Promise<P7Evaluation> {
+  const since = new Date(sinceBaseMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10)
+  const { results } = await db.prepare(P7_R33_COHORT_SQL).bind(since, asOfIso, asOfIso, asOfDate, asOfDate).all<P7Cohort>()
   const { chosen, skipped } = await selectP7Cohorts(results ?? [], policy, async (date) => {
-    const row = await db.prepare(P7_POOL_COVERAGE_SQL).bind(date, nowIso).first<{ total: number }>()
+    const row = await db.prepare(P7_POOL_COVERAGE_SQL).bind(date, asOfIso).first<{ total: number }>()
     return Number(row?.total ?? 0)
   })
   const notes = skipped.length > MAX_SKIP_NOTES
@@ -139,55 +215,127 @@ export async function evaluateP7(db: D1Database, kv: KVNamespace | undefined, po
   return { fired, notes, negative, excesses }
 }
 
+/** The P7 verdict for one evidence state: neutral notes, or fired with the negative count. */
+export interface P7Evaluation { fired: boolean; notes: string[]; negative?: number; excesses?: number[] }
+
+export async function evaluateP7(db: D1Database, kv: KVNamespace | undefined, policy: P7CohortPolicy,
+  nowIso: string, today: string, lastVerified: string | null): Promise<P7Evaluation> {
+  const stale = await checkP7Staleness(lastVerified, today, kv, policy)
+  if (stale) return stale
+  return computeP7Cohorts(db, policy, nowIso, today)
+}
+
+/** Evening post-verify precomputation: evaluates the verified R33 cohorts once and caches in KV without `today`
+ * so the next premarket only runs the 1-row covering-index probe + KV read + in-memory staleness check. */
+export async function precomputeP7Cache(
+  db: D1Database,
+  cfg: TradingConfig,
+  kv: KVNamespace,
+  options?: P7CheckOptions,
+): Promise<P7PrecomputeResult> {
+  const { policy, errors } = resolveP7CohortPolicy(cfg.circuit)
+  if (errors.length) throw new Error('p7_policy_invalid:' + errors.join(';'))
+  const retryNotes: string[] = []
+  return withP7TransientRetry(async () => {
+    const pointer = await db.prepare('SELECT artifact_id FROM active8_ensemble_pointer_v1 WHERE singleton_id=1').first<{ artifact_id: string }>()
+    const artifact = String(pointer?.artifact_id ?? '')
+    if (!artifact.startsWith(P7_POINTER_PREFIX)) return { status: 'skipped_not_r33' }
+    const newest = (await db.prepare(P7_VERIFIED_PROBE_SQL).first<{ verified_at: string | null }>())?.verified_at ?? null
+    if (!newest) return { status: 'skipped_no_verified', newest: null }
+    const key = p7CacheKey(newest, artifact, policy)
+    try {
+      const cached = await kv.get(P7_CACHE_KEY, 'json') as { key?: string; evaluation?: P7Evaluation } | null
+      if (cached?.key === key && cached.evaluation) {
+        return { status: 'already_cached', cacheKey: key, newest, fired: cached.evaluation.fired, notes: cached.evaluation.notes }
+      }
+    } catch (error) { console.warn('[CircuitBreaker] Layer7 precompute cache read failed; recomputing:', error) }
+    const newestMs = utcMs(newest)
+    const asOfMs = Math.max(paperExecutionDate().getTime(), newestMs)
+    const evaluation = await computeP7Cohorts(db, policy, new Date(asOfMs).toISOString(), twDate(asOfMs), newestMs)
+    await kv.put(P7_CACHE_KEY, JSON.stringify({ key, evaluation }), { expirationTtl: P7_CACHE_TTL_SECONDS })
+    return {
+      status: 'cached',
+      cacheKey: key,
+      newest,
+      fired: evaluation.fired,
+      notes: evaluation.notes,
+      ...(retryNotes.length ? { retries: [...retryNotes] } : {}),
+    }
+  }, { sleep: options?.sleep, retryNotes })
+}
+
 export async function checkP7Streak(
   db: D1Database,
   cfg: TradingConfig,
   deps: LegacyLayerDeps,
   kv?: KVNamespace,
+  options?: P7CheckOptions,
 ): Promise<LegacyLayerResult> {
   const { defaults } = deps
+  const retryNotes: string[] = []
   try {
     const { policy, errors } = resolveP7CohortPolicy(cfg.circuit)
     if (errors.length) throw new Error('p7_policy_invalid:' + errors.join(';'))
     const scale = cfg.circuit.layer7ScaleRatio
     if (!Number.isFinite(scale) || scale < 0 || scale > 1) throw new Error('p7_scale_invalid')
-    const pointer = await db.prepare('SELECT artifact_id FROM active8_ensemble_pointer_v1 WHERE singleton_id=1').first<{ artifact_id: string }>()
-    const artifact = String(pointer?.artifact_id ?? '')
-    if (!artifact.startsWith(P7_POINTER_PREFIX)) return { ...defaults, evidenceNotes: [`p7_population_not_r33 artifact=${artifact || 'none'}`] }
 
     const nowMs = paperExecutionDate().getTime(), nowIso = new Date(nowMs).toISOString(), today = twDate(nowMs)
-    const newest = (await db.prepare(P7_VERIFIED_PROBE_SQL).first<{ verified_at: string | null }>())?.verified_at ?? null
-    // The cache holds only when every verified row is already visible at the execution clock.
-    const live = newest == null || utcMs(newest) <= nowMs
-    let evaluation: P7Evaluation | null = null
-    const key = [today, newest ?? 'none', artifact, ...(Object.keys(policy) as Array<keyof P7CohortPolicy>).sort().map(k => `${k}=${policy[k]}`)].join('|')
-    if (live && kv) {
-      try {
-        const cached = await kv.get(P7_CACHE_KEY, 'json') as { key?: string; evaluation?: P7Evaluation } | null
-        if (cached?.key === key && cached.evaluation) evaluation = cached.evaluation
-      } catch (error) { console.warn('[CircuitBreaker] Layer7 cache read failed; recomputing:', error) }
-    }
-    if (!evaluation) {
-      const lastVerified = live ? newest : (await db.prepare(P7_VERIFIED_AS_OF_SQL)
-        .bind(new Date(nowMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10), nowIso).first<{ verified_at: string | null }>())?.verified_at ?? null
-      evaluation = await evaluateP7(db, kv, policy, nowIso, today, lastVerified)
-      if (live && kv && (newest == null || nowMs - utcMs(newest) >= P7_CACHE_SETTLE_MS)) {
-        try { await kv.put(P7_CACHE_KEY, JSON.stringify({ key, evaluation }), { expirationTtl: P7_CACHE_TTL_SECONDS }) }
-        catch (error) { console.warn('[CircuitBreaker] Layer7 cache write failed:', error) }
+    const cutoffMs = premarketPublicationCutoff(today)
+
+    const outcome = await withP7TransientRetry(async () => {
+      const pointer = await db.prepare('SELECT artifact_id FROM active8_ensemble_pointer_v1 WHERE singleton_id=1').first<{ artifact_id: string }>()
+      const artifact = String(pointer?.artifact_id ?? '')
+      if (!artifact.startsWith(P7_POINTER_PREFIX)) {
+        return { notR33Artifact: artifact } as const
       }
+      const newest = (await db.prepare(P7_VERIFIED_PROBE_SQL).first<{ verified_at: string | null }>())?.verified_at ?? null
+      // The cache holds only when every verified row is already visible at the execution clock.
+      const live = newest == null || utcMs(newest) <= nowMs
+      if (live) {
+        // Staleness depends on `today` (cheap KV holiday read only), never on cohort SQL.
+        const stale = await checkP7Staleness(newest, today, kv, policy)
+        if (stale) return { evaluation: stale } as const
+        let evaluation: P7Evaluation | null = null
+        const key = p7CacheKey(newest, artifact, policy)
+        if (kv) {
+          try {
+            const cached = await kv.get(P7_CACHE_KEY, 'json') as { key?: string; evaluation?: P7Evaluation } | null
+            if (cached?.key === key && cached.evaluation) evaluation = cached.evaluation
+          } catch (error) { console.warn('[CircuitBreaker] Layer7 cache read failed; recomputing:', error) }
+        }
+        if (!evaluation) {
+          const newestMs = utcMs(newest!)
+          evaluation = await computeP7Cohorts(db, policy, nowIso, today, newestMs)
+          if (kv && nowMs - newestMs >= P7_CACHE_SETTLE_MS) {
+            try { await kv.put(P7_CACHE_KEY, JSON.stringify({ key, evaluation }), { expirationTtl: P7_CACHE_TTL_SECONDS }) }
+            catch (error) { console.warn('[CircuitBreaker] Layer7 cache write failed:', error) }
+          }
+        }
+        return { evaluation } as const
+      }
+      const lastVerified = (await db.prepare(P7_VERIFIED_AS_OF_SQL)
+        .bind(new Date(nowMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10), nowIso).first<{ verified_at: string | null }>())?.verified_at ?? null
+      return { evaluation: await evaluateP7(db, kv, policy, nowIso, today, lastVerified) } as const
+    }, { deadlineMs: cutoffMs, startNowMs: nowMs, sleep: options?.sleep, retryNotes })
+
+    if ('notR33Artifact' in outcome) {
+      return { ...defaults, evidenceNotes: [`p7_population_not_r33 artifact=${outcome.notR33Artifact || 'none'}`, ...retryNotes] }
     }
-    if (!evaluation.fired) return { ...defaults, evidenceNotes: evaluation.notes }
+    const evaluation = outcome.evaluation
+    const evidenceNotes = [...evaluation.notes, ...retryNotes]
+    if (!evaluation.fired) return { ...defaults, evidenceNotes }
     const adjusted = defaults.maxPositionPct * scale
     console.warn(`[CircuitBreaker] Layer7 SCALE: R33 excess negative ${evaluation.negative}/${policy.cohorts} → new-buy name cap × ${scale}`)
     return {
       ...defaults,
       maxPositionPct: adjusted,
-      evidenceNotes: evaluation.notes,
+      evidenceNotes,
       reason: `R33 ${policy.cohorts} 個不重疊批次中 ${evaluation.negative} 批 Ê>成本選股的實現超額低於池平均 ${policy.excessThreshold}`
         + `（excess=${(evaluation.excesses ?? []).map(fmt).join(',')}；新買單檔上限 × ${scale}）`,
     }
   } catch (e) {
     console.error('[CircuitBreaker] Layer7 check failed; fail closed:', e)
-    return failClosedRiskCheck('P7', e, deps)
+    const failed = failClosedRiskCheck('P7', e, deps)
+    return retryNotes.length ? { ...failed, evidenceNotes: retryNotes } : failed
   }
 }

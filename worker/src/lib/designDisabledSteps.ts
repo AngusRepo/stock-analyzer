@@ -14,9 +14,13 @@ export const LINUCB_RETIRED_DESIGN_DISABLED = 'disabled_by_design:linucb_retired
  * it, so the post-close chain no longer calls the controller and only records this skip receipt. */
 export const OBSIDIAN_RETIRED_DESIGN_DISABLED = 'disabled_by_design:obsidian_retired'
 
+/** Daily report retired (Wei, 2026-12-03, DAILYREPORT-PAPER-COLS): no frontend/downstream reader consumes
+ * stock_analysis_reports or the daily push; the post-close chain only records this skip receipt. */
+export const DAILY_REPORT_RETIRED_DESIGN_DISABLED = 'disabled_by_design:daily_report_retired'
+
 /** A skip receipt for the step itself leads with the token; a summary that merely mentions it does not count. */
 export function isDesignDisabledSummary(summary?: string | null): boolean {
   const text = (summary ?? '').trimStart()
   return text.startsWith(R33_MONTHLY_PROMOTION_DESIGN_DISABLED) || text.startsWith(LINUCB_RETIRED_DESIGN_DISABLED)
-    || text.startsWith(OBSIDIAN_RETIRED_DESIGN_DISABLED)
+    || text.startsWith(OBSIDIAN_RETIRED_DESIGN_DISABLED) || text.startsWith(DAILY_REPORT_RETIRED_DESIGN_DISABLED)
 }

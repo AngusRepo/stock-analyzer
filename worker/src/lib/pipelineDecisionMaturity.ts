@@ -235,7 +235,7 @@ export interface StrategyRouteBundleMaturity {
 
 
 export interface PipelineDecisionMaturityPacket {
-  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; reason?: string }
+  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string }
   active_ml_ensemble?: ActiveMlEnsembleVersion
   ipo_shadow?: IpoShadowReadModel
   paired_nav_shadow?: PairedNavReadModel
@@ -539,6 +539,36 @@ function servingPointerScope(
 // Summarised matrix runs answer their counts from the run header (alias r);
 // older runs count their cells (strategyLabelMatrixRunSummary.ts).
 const MATURITY_SUMMARY_USABLE = matrixRunSummaryUsableInline('r', STRATEGY_ROUTE_AFFINITY_VERSION)
+
+const L4_SYMBOL_NAMES_CHUNK_SIZE = 90
+
+/** Index-backed core DB lookup for L4 plan target stock names (SEARCH stocks USING INDEX sqlite_autoindex_stocks_1 (symbol=?)). */
+export function l4TargetSymbolNamesSql(count: number): string {
+  return `SELECT symbol, name FROM stocks WHERE symbol IN (${Array.from({ length: count }, () => '?').join(', ')})`
+}
+
+/** Resolve symbol -> stock name for L4 plan targets from core DB; unknown symbols are omitted so callers fall back to null without error. */
+export async function loadL4TargetSymbolNames(
+  coreDb: D1Database,
+  symbols: readonly string[],
+): Promise<Record<string, string>> {
+  const unique = [...new Set(symbols.map((s) => String(s ?? '').trim()).filter(Boolean))]
+  if (!unique.length) return {}
+  const names: Record<string, string> = {}
+  for (let i = 0; i < unique.length; i += L4_SYMBOL_NAMES_CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + L4_SYMBOL_NAMES_CHUNK_SIZE)
+    const { results } = await coreDb
+      .prepare(l4TargetSymbolNamesSql(chunk.length))
+      .bind(...chunk)
+      .all<{ symbol: string; name: string | null }>()
+    for (const row of results ?? []) {
+      const symbol = String(row.symbol ?? '').trim()
+      const name = typeof row.name === 'string' ? row.name.trim() : ''
+      if (symbol && name) names[symbol] = name
+    }
+  }
+  return names
+}
 
 export async function buildPipelineDecisionMaturityPacket(
   env: Bindings,
@@ -2042,13 +2072,31 @@ export async function buildPipelineDecisionMaturityPacket(
     maturity_projection: routeMaturityProjection,
   }
 
-  let distributionStatus: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; reason?: string; efficacy_status?: string; acceptance_mode?: string } | undefined
+  let distributionStatus: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string } | undefined
   if (distributionConfig?.l4Distribution) {
     try {
       const { readL4PortfolioPlan } = await import('./l4PortfolioPlan')
       const plan = await readL4PortfolioPlan(env)
-      distributionStatus = { status: !plan ? 'awaiting_first_plan' : plan.signal_date === requestedDate ? 'ready' : 'stale', plan,
-          ...(plan && plan.signal_date !== requestedDate ? { reason: 'plan_date_differs_from_requested_date' } : {}) }
+      let symbolNames: Record<string, string> | undefined
+      if (plan && plan.targets && typeof plan.targets === 'object') {
+        const targetSymbols = Object.keys(plan.targets)
+        if (targetSymbols.length) {
+          try {
+            symbolNames = await loadL4TargetSymbolNames(databaseForDataDomain(env, 'core'), targetSymbols)
+          } catch (nameError) {
+            recordSourceFailure(nameError, queryErrors, verificationFailures, 'l4_symbol_names_unavailable')
+            symbolNames = {}
+          }
+        } else {
+          symbolNames = {}
+        }
+      }
+      distributionStatus = {
+        status: !plan ? 'awaiting_first_plan' : plan.signal_date === requestedDate ? 'ready' : 'stale',
+        plan,
+        ...(symbolNames !== undefined ? { symbol_names: symbolNames } : {}),
+        ...(plan && plan.signal_date !== requestedDate ? { reason: 'plan_date_differs_from_requested_date' } : {}),
+      }
     } catch (error) {
       const detail = recordSourceFailure(error, queryErrors, verificationFailures, 'portfolio_plan_unavailable')
       distributionStatus = { status: 'failed', reason: isFixedVerificationFailure(error) ? `portfolio_plan_unavailable:${detail}` : 'portfolio_plan_unavailable' }

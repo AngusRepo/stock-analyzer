@@ -120,30 +120,6 @@ export async function handleWorkerDomainCron(deps: WorkerCronDeps): Promise<bool
     return true
   }
 
-  if (cron === '25 10 * * 1-5') {
-    runWithLog('daily-report', async () => {
-      const { generateDailyReport } = await import('./dailyReport')
-      const reportSummary = await generateDailyReport(env)
-      let triggers = 'skip'
-      try {
-        const { getTradingConfig } = await import('./tradingConfig')
-        const cfg = await getTradingConfig(env.KV)
-        const { checkRollingSharpe, checkDailyDrawdown } = await import('./riskTriggers')
-        const sharpeTh = (cfg as any)?.risk?.sharpe_rolling_threshold ?? 0.5
-        const ddTh = (cfg as any)?.risk?.dd_spike_threshold ?? 0.08
-        const [sharpe, drawdown] = await Promise.all([
-          checkRollingSharpe(env, sharpeTh),
-          checkDailyDrawdown(env, ddTh),
-        ])
-        triggers = `sharpe:${sharpe} | dd:${drawdown}`
-      } catch (e: any) {
-        triggers = `hook_error(${String(e?.message ?? e).slice(0, 40)})`
-      }
-      return `${reportSummary} | triggers[${triggers}]`
-    })
-    return true
-  }
-
   if (cron === '0 20 * * 6') {
     runWithLog('weekly-cleanup', async () => {
       const cleanup = await runWeeklyCleanup(env)

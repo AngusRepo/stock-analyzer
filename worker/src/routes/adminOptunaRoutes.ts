@@ -158,7 +158,7 @@ adminOptunaRoutes.post('/api/admin/optuna-push', async (c) => {
   }
 
   const { source, params, meta } = body
-  const { getSandboxEntry, getTradingConfig, setTradingConfig, validateTradingConfig, writeSandbox, mergeAlphaFrameworkConfig } = await import('../lib/tradingConfig')
+  const { getSandboxEntry, getTradingConfig, invalidateConfigCache, setTradingConfig, validateTradingConfig, writeSandbox, mergeAlphaFrameworkConfig } = await import('../lib/tradingConfig')
   const sourceName = String(source ?? '')
   const current = ['feature_window', 'regime'].includes(sourceName)
     ? {} as any
@@ -648,11 +648,15 @@ adminOptunaRoutes.post('/api/admin/optuna-push', async (c) => {
     }, 400)
   }
 
+  const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
+  merged = await preserveStrategyGovernanceBlock(c.env.KV, merged)
+
   if (wantsProd && confirmProd) {
     const snapshotResult = await setTradingConfig(c.env.KV, merged, {
       source,
       push_id: meta?.run_id ?? meta?.push_id,
     })
+    invalidateConfigCache()
 
     const auditKey = `audit:optuna-push:${source}:${twToday()}`
     await c.env.KV.put(auditKey, JSON.stringify({

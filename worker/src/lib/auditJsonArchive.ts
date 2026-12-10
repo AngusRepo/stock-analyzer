@@ -220,6 +220,7 @@ const AUDIT_JSON_TARGETS: AuditJsonTargetConfig[] = [
       'created_at',
     ],
     blobColumns: ['detail_json'],
+    pendingIndexMinBlobBytes: AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
   },
   {
     id: AUDIT_JSON_REF_V2_TARGET_ID,
@@ -353,6 +354,8 @@ function archiveableWhere(target: AuditJsonTargetConfig, minBlobBytes: '?' | num
 // predicate is the shared archive predicate; each target's run filter is checked per entry).
 // Before it, 7 days to 2026-11-24 read 478M rows (pages ~561k rows, probes ~558k) to find nothing.
 // Locked by src/lib/auditJsonFunnelPendingIndex.test.ts.
+// paper 0014 does the same for paper_execution_events.
+// Locked by src/lib/auditJsonPaperPendingIndex.test.ts.
 function pendingIndexWhere(target: AuditJsonTargetConfig, minBlobBytes: number): string {
   const threshold = target.pendingIndexMinBlobBytes
   if (target.mode === 'ref_v2_move' || threshold == null || minBlobBytes < threshold) return ''

@@ -7,6 +7,9 @@ const simRoom = readFileSync(new URL('../components/simroom/SimRoom.tsx', import
 const drawdownPanel = readFileSync(new URL('../components/DrawdownCheckPanel.tsx', import.meta.url), 'utf8')
 const perfChart = readFileSync(new URL('../components/charts/PaperTradePerformanceChart.tsx', import.meta.url), 'utf8')
 const histCard = readFileSync(new URL('../components/RealizedPnlHistogramCard.tsx', import.meta.url), 'utf8')
+const swingExitAxis = readFileSync(new URL('../components/SwingExitAxis.tsx', import.meta.url), 'utf8')
+const pipelinePage = readFileSync(new URL('../pages/PipelinePage.tsx', import.meta.url), 'utf8')
+const evDotPlot = readFileSync(new URL('../components/pipeline/EvCalibrationDotPlot.tsx', import.meta.url), 'utf8')
 
 test('HC-F3b: BotDashboard provides a single top 2-tab switcher (trading vs review) aligned left with full-width Account and flat terminal framing', () => {
   assert.ok(botPage.includes('今日交易與持倉') && botPage.includes('績效與覆盤'), 'must render 2 top-level tabs')
@@ -50,4 +53,15 @@ test('HC-F3b: Drawdown chart uses amber warning token (--warn) and performance c
   assert.ok(perfChart.includes('showTradeArrows') && perfChart.includes('顯示交易箭頭') && perfChart.includes('隱藏交易箭頭'), 'PaperTradePerformanceChart must provide trade arrow toggle')
   assert.ok(histCard.includes('buildRealizedPnlHistogram('), 'RealizedPnlHistogramCard must compute histogram from real sell orders')
   assert.ok(histCard.includes('bg-[var(--bg-0)]') && histCard.includes('yTicks.map(') && histCard.includes('0%'), 'RealizedPnlHistogramCard must render framed plot background, Y-axis gridlines/ticks, and 0% divider')
+})
+
+test('board#567: stop-loss uses --down green with ▼, target uses --up red with ▲, RotationAudit uses 2-col xl grid aligned to PortfolioRisk, and EV/Pipeline name fallbacks are wired', () => {
+  assert.ok(swingExitAxis.includes('fill-down') && swingExitAxis.includes('stroke-down') && swingExitAxis.includes('▼ 停損'), 'SwingExitAxis stop-loss must use down token and ▼')
+  assert.ok(!/(?:fill|stroke|text)-fail/.test(swingExitAxis), 'SwingExitAxis must not use fail token for stop-loss')
+  assert.ok(botPage.includes('className="text-down"') && botPage.includes('▼ 停損 $'), 'BotDashboard price ruler stop-loss must use text-down and ▼')
+  assert.ok(botPage.includes('className="text-up"') && botPage.includes('▲ 目標 $'), 'BotDashboard price ruler target must use text-up and ▲')
+  assert.ok(botPage.includes('xl:grid-cols-2') && botPage.includes('xl:w-[calc((100%-0.75rem)/2)]'), 'RotationAudit must use xl 2-column grid and align width to PortfolioRisk')
+  assert.ok(pipelinePage.includes('l4?.symbol_names?.[symbol]'), 'PipelinePage must fall back to l4.symbol_names for held/non-batch targets')
+  assert.ok(evDotPlot.includes('成熟中：') && evDotPlot.includes('約 22:30 計入'), 'EvCalibrationDotPlot must explain maturing 5-day EV dates')
+  assert.ok(pipelinePage.includes('成熟中：') && pipelinePage.includes('約 22:30 計入'), 'PipelinePage EV empty hint must use maturing copy')
 })

@@ -480,13 +480,11 @@ test('an unpublished ready run past the deadline displays as a failed flow with 
   assert.equal((f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM pending_buy_runs').get() as any).n,0)
  }finally{f.close()}
 })
-test('dashboard route and daily report read pending state through the publication projection',()=>{
+test('dashboard route reads pending state through the publication projection',()=>{
  const route=fs.readFileSync(new URL('../routes/paper.ts',import.meta.url),'utf8')
  assert.match(route,/let displayMeta = await reconcileLegacyP6DisplayMeta\(c\.env, snapshot\.date, snapshot\.meta as Record<string, any> \| null\)\n[^\n]*\n\s+displayMeta = await premarketPublicationDisplayMeta\(c\.env, snapshot\.date, displayMeta\)\n\s+const state = /)
  assert.match(route,/runHistory: projectExpiredRunHistory\(stripLegacyPendingBuyRunHistory\(runHistory\), snapshot\.meta\?\.run_id, displayMeta\)/)
  assert.match(route,/const state = buildPendingBuyStateSummary\(snapshot\.pendingBuys, displayMeta\)/)
- const report=fs.readFileSync(new URL('./dailyReport.ts',import.meta.url),'utf8')
- assert.match(report,/buildPendingBuyStateSummary\(pendingSnapshot\.pendingBuys,\s+await premarketPublicationDisplayMeta\(env, reportDate, pendingSnapshot\.meta\)\)/)
 })
 for(const scenario of ['halted_with_reason','other_day_head','no_chain','health_only_error'])test(`publication display reason and scope: ${scenario}`,async()=>{
  const f=fixture();withDailyPlanHeads(f)

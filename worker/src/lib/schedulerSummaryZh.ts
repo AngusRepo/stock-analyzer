@@ -653,7 +653,20 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'debate-memory-retention': (p) => {
     if (!p.map.has('deleted') || !p.map.has('rows_read')) return undefined
-    return `辯論記憶保留期清理：讀取 ${n(p.map.get('rows_read'))} 筆、刪除 ${n(p.map.get('deleted'))} 筆`
+    const retention = `辯論記憶保留期清理：讀取 ${n(p.map.get('rows_read'))} 筆、刪除 ${n(p.map.get('deleted'))} 筆`
+    const sync = p.map.get('holiday_sync')
+    if (!sync) return retention
+    const status: Record<string, string> = { ok: '正常', invalid: '驗證失敗', unavailable: '未取得', error: '錯誤' }
+    const years = sync.split(',').map((part) => {
+      const m = /^(\d{4}):(\w+)(?:\+(\d+))?$/.exec(part)
+      const whole: Record<string, string> = { timeout: '逾時', error: '錯誤', 'skipped:no_kv': '略過（無 KV）' }
+      return m ? `${m[1]} ${status[m[2]] ?? m[2]}${m[3] && m[3] !== '0' ? `（新增 ${m[3]} 個）` : ''}` : whole[part] ?? part
+    })
+    return join(retention, clause(
+      `假日 KV 同步：${years.join('、')}`,
+      p.map.has('holiday_sync_dropped') && `TWSE 移除 ${p.map.get('holiday_sync_dropped')}（已告警，key 保留）`,
+      p.map.has('holiday_sync_write_failed') && `寫入失敗 ${n(p.map.get('holiday_sync_write_failed'))} 個`,
+    ))
   },
 
   'artifact-reconcile': (p) => {
@@ -1106,11 +1119,6 @@ const GENERIC: Array<(raw: string) => string | undefined> = [
     return `超過時限仍未收到完成回呼（已過 ${age(m[2])}，時限 ${age(m[3])}），視為失敗`
   },
   (raw) => {
-    if (!/^triggered\b.*\bcallback expected$/.test(raw)) return undefined
-    const attempt = /\bdispatch_attempt=(\d+)\b/.exec(raw)?.[1]
-    return `已觸發，等待完成回呼${attempt ? `（第 ${attempt} 次派送）` : ''}`
-  },
-  (raw) => {
     const m = /^status=(\w+) producer_stage=premarket_v2:(news-analyst|us-leading) attempt=(\d+)$/.exec(raw)
     if (!m) return undefined
     const name = m[2] === 'news-analyst' ? '新聞分析' : '美股領先指標'
@@ -1536,6 +1544,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   },
 
   'daily-report': (p) => {
+    if (/^disabled_by_design:daily_report_retired;/.test(p.raw)) return '每日報告已退役（12/3 拍板），盤後鏈不再產生報告'
     const m = /^daily report sent via (\S+): (\d+) BUY \/ (\d+) SELL$/.exec(p.raw)
     if (!m) return undefined
     // dailyReport.ts 的買進／賣出清單有 LIMIT 15／10，這兩個數字是報告列出的檔數，不是訊號總數
@@ -1747,13 +1756,259 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
 
   'weekly-backtest': (p) => {
     const m = /^CorporateCoverageError: research_corporate_coverage_incomplete:(\{.*\})$/s.exec(p.raw)
-    if (!m) return undefined
-    const r = json<{ start_date?: string; end_date?: string; sessions?: number; issue_count?: number; issues?: Array<{ reason?: string }>; candidate_search_started?: boolean }>(m[1])
-    if (!r?.start_date || r.issue_count === undefined) return undefined
-    const reasons = new Set((r.issues ?? []).map((i) => i.reason))
-    const example = reasons.size === 1 && reasons.has('session_missing') ? '（列出的缺口都是該日公司行為快照缺漏）'
-      : reasons.size === 1 && reasons.has('source_incomplete') ? '（列出的缺口都是來源資料不完整）' : ''
-    return `每週回測被擋：公司行為資料覆蓋不足，${r.start_date}～${r.end_date} 共 ${n(r.sessions)} 個交易日中 ${n(r.issue_count)} 日有缺口${example}${r.candidate_search_started === false ? '，候選搜尋未開始' : ''}`
+    if (m) {
+      const r = json<{ start_date?: string; end_date?: string; sessions?: number; issue_count?: number; issues?: Array<{ reason?: string }>; candidate_search_started?: boolean }>(m[1])
+      if (!r?.start_date || r.issue_count === undefined) return undefined
+      const reasons = new Set((r.issues ?? []).map((i) => i.reason))
+      const example = reasons.size === 1 && reasons.has('session_missing') ? '（列出的缺口都是該日公司行為快照缺漏）'
+        : reasons.size === 1 && reasons.has('source_incomplete') ? '（列出的缺口都是來源資料不完整）' : ''
+      return `每週回測被擋：公司行為資料覆蓋不足，${r.start_date}～${r.end_date} 共 ${n(r.sessions)} 個交易日中 ${n(r.issue_count)} 日有缺口${example}${r.candidate_search_started === false ? '，候選搜尋未開始' : ''}`
+    }
+    if (p.raw === 'error') return '每週回測失敗（原因見明細）'
+    const isCompleted = /^(?:weekly_backtest )?completed\b/.test(p.raw)
+    const isReconciled = /^weekly_backtest_reconciled\b/.test(p.raw)
+    if (!isCompleted && !isReconciled) return undefined
+    const validation = p.map.get('validation')
+    const trades = p.map.get('trades')
+    if (!validation && !trades) return undefined
+    const validationZh = validation === 'passed' ? '驗證通過' : validation === 'blocked' ? '驗證未通過' : validation ? stateOf(validation) : undefined
+    const rawBlockers = p.map.get('blockers')
+    const blockersZh = !none(rawBlockers)
+      ? rawBlockers!.split(',').filter(Boolean).map(weeklyBacktestBlocker).join('、')
+      : undefined
+    const runDate = p.map.get('run_date')
+    const head = isReconciled
+      ? `每週回測對帳完成${runDate ? `（${runDate}）` : ''}`
+      : '每週回測完成'
+    return join(
+      head,
+      clause(
+        validationZh,
+        n(trades) && `${n(trades)} 筆交易`,
+        isReconciled && isTrue(p.map.get('evidence_read_only')) && '證據唯讀',
+      ),
+      blockersZh && `阻擋：${blockersZh}`,
+    )
+  },
+
+  'finlab-taxonomy-refresh': (p) => {
+    const raw = p.raw
+    const dispatchErr = finlabDispatchError(p, '產業分類更新')
+    if (dispatchErr) return dispatchErr
+    if (/^triggered finlab-taxonomy-refresh\b/.test(raw)) return '已派送產業分類更新，等待完成回呼'
+    if (/^FinLab V4 backfill\b/.test(raw)) {
+      const status = p.map.get('status')
+      const canonical = p.map.get('canonical')
+      const rows = n(p.map.get('rows'))
+      if (/\bprojection=failed\b/.test(raw)) {
+        return join('產業分類回補完成，但產業投影失敗', clause(rows && `${rows} 列`))
+      }
+      if (status === 'ready') {
+        const hasProjection = /\bprojection\s+canonical_symbols=/.test(raw)
+        return join(
+          '產業分類已更新',
+          clause(
+            rows && `${isTrue(canonical) ? '正式資料 ' : ''}${rows} 列`,
+            canonical && !isTrue(canonical) && '非正式資料',
+            hasProjection && `更新 ${n(p.map.get('updated')) ?? 0} 檔`,
+            hasProjection && `清除 ${n(p.map.get('cleared')) ?? 0} 檔`,
+          ),
+        )
+      }
+      return join(
+        '產業分類更新未完成',
+        clause(
+          status && statusZh(status),
+          canonical && !isTrue(canonical) && '非正式資料',
+          rows && `${rows} 列`,
+        ),
+      )
+    }
+    if (/^(?:[A-Za-z]+(?:Error|Exception)|SystemExit):/.test(raw)) return '產業分類更新失敗（原因見明細）'
+    return undefined
+  },
+
+  adapt: (p) => {
+    const raw = p.raw
+    if (raw === 'Controller OK') return '自適應參數已更新'
+    const ver = /^v(\d+)\b/.exec(raw)?.[1]
+    if (!ver || (!p.map.has('conf') && !p.map.has('risk'))) return undefined
+    const conf = p.map.get('conf')
+    const riskM = /^(green|yellow|orange|red|black)\((\d+(?:\.\d+)?)\)$/.exec(p.map.get('risk') ?? '')
+    const riskText = riskM ? `${RISK_LAMP_ZH[riskM[1]]}（${riskM[2]}）` : undefined
+    const acc30d = p.map.get('acc30d')
+    const bandit = p.map.get('bandit')
+    const maxMult = /^maxMult=([\d.]+)$/.exec(bandit ?? '')?.[1]
+    const banditText = bandit === 'explore!' ? 'Bandit 強制探索'
+      : maxMult ? `Bandit 乘數上限 ${maxMult}` : undefined
+    const sltpText = p.map.has('sltp_add_unused') ? '停損停利加碼未套用'
+      : p.map.get('sltp_add') === 'none' ? '無停損停利加碼' : undefined
+    return join(
+      `自適應參數 v${ver}`,
+      clause(
+        conf && `信心門檻 ${conf}`,
+        riskText,
+        acc30d && `近 30 日準確率 ${acc30d}`,
+        banditText,
+        sltpText,
+      ),
+    )
+  },
+
+  'data-domain-shadow-backfill-next': (p) => {
+    const raw = p.raw
+    if (raw === 'post-chain coordinator all_domains_caught_up=true') return '盤後鏈資料域補齊協調：所有資料域已追上'
+    const queued = /^post-chain coordinator domain=([a-z0-9-]+) queued=(true|false)\b/.exec(raw)
+    if (queued) {
+      return queued[2] === 'true'
+        ? `盤後鏈資料域補齊協調：${queued[1]} 已排入補齊佇列`
+        : `盤後鏈資料域補齊協調：${queued[1]} 已有進行中任務，未重複排入`
+    }
+    if (/^post-chain coordinator enqueue failed:/.test(raw)) return '盤後鏈資料域補齊協調：排入失敗（原因見明細）'
+    return undefined
+  },
+
+  'finlab-revenue-monthly': (p) => {
+    const raw = p.raw
+    const dispatchErr = finlabDispatchError(p, '月營收')
+    if (dispatchErr) return dispatchErr
+    if (/^triggered finlab-revenue-monthly\b/.test(raw)) {
+      const slotM = /^s(\d+)$/.exec(p.map.get('slot') ?? '')
+      const rehearsal = p.map.has('rehearsal')
+      return join(
+        rehearsal ? '已派送月營收演練' : '已派送月營收更新',
+        clause(slotM && `第 ${slotM[1]} 時段`, '等待完成回呼'),
+      )
+    }
+    if (/^running run_id=/.test(raw)) return '月營收更新執行中'
+    if (/^skipped not_due\b/.test(raw)) {
+      const prev = p.map.get('previous_revenue_month')
+      return join('月營收尚未到發布日，略過', clause(prev && !none(prev) && `上月 ${prev}`, revenueCountsZh(p.map)))
+    }
+    if (/^failed previous_month_missing\b/.test(raw)) {
+      const latest = p.map.get('latest')
+      return join('上月月營收缺漏', clause(latest && !none(latest) ? `最新月份 ${latest}` : '查無上月資料', revenueCountsZh(p.map)))
+    }
+    if (/^skipped in_flight\b/.test(raw)) {
+      const ageMin = n(p.map.get('age_min'))
+      return `月營收已有任務執行中${ageMin ? `（已進行 ${ageMin} 分鐘）` : ''}，略過`
+    }
+    if (/^failed exhausted_closed_on_coverage\b/.test(raw)) {
+      const month = p.map.get('month')
+      const dispatches = n(p.map.get('dispatches'))
+      return join('月營收派送次數用完，已依覆蓋率結案', clause(month, dispatches && `共 ${dispatches} 次`, revenueCountsZh(p.map)), '請人工核對')
+    }
+    if (/^failed exhausted\b/.test(raw)) {
+      const month = p.map.get('month')
+      const dispatches = n(p.map.get('dispatches'))
+      return join('月營收派送次數用完，需人工補資料', clause(month, dispatches && `共 ${dispatches} 次`, revenueCountsZh(p.map)))
+    }
+    const readbackMatch = /\breadback listed=(\d+) rotc=(\d+) expected_listed=(\d+) expected_rotc=(\d+)\b/.exec(raw)
+    const readbackFailed = /\breadback_failed\b/.test(raw)
+    const readbackText = readbackMatch
+      ? `讀回上市櫃 ${n(readbackMatch[1])}／${n(readbackMatch[3])}、興櫃 ${n(readbackMatch[2])}／${n(readbackMatch[4])}`
+      : readbackFailed ? '讀回失敗（原因見明細）' : undefined
+    const failedWrapped = /^failed (?:ingested|skipped already_ingested)\b/.test(raw)
+    const body = failedWrapped ? raw.slice(7) : raw
+    if (/^skipped already_ingested\b/.test(body)) {
+      const month = p.map.get('revenue_month') ?? p.map.get('resolved_index')
+      const head = failedWrapped
+        ? (readbackFailed ? '月營收本月已入庫但讀回失敗' : '月營收本月已入庫但讀回不足')
+        : '月營收本月已入庫，略過'
+      return join(head, clause(month && !none(month) && month, revenueCountsZh(p.map)), readbackText)
+    }
+    if (/^ingested\b/.test(body)) {
+      const resolved = p.map.get('resolved_index')
+      const head = failedWrapped
+        ? (readbackFailed ? '月營收已入庫但讀回失敗' : '月營收已入庫但讀回不足')
+        : '月營收已入庫'
+      return join(head, clause(resolved && !none(resolved) && resolved, revenueCountsZh(p.map)), readbackText)
+    }
+    if (/^rehearsal ok canonical_dry_run\b/.test(raw)) {
+      const resolved = p.map.get('resolved_index')
+      return join('月營收演練通過', clause(resolved && !none(resolved) && resolved, revenueCountsZh(p.map)))
+    }
+    if (/^skipped rehearsal blocked=/.test(raw)) {
+      const resolved = p.map.get('resolved_index')
+      return join('月營收演練略過（原因代碼見明細）', clause(resolved && !none(resolved) && resolved, revenueCountsZh(p.map)))
+    }
+    if (/^status=waiting not_published\b/.test(raw)) {
+      const retry = p.map.get('retry') ?? '20:40'
+      return `月營收 FinLab 尚未發布，等待 ${retry} 重試`
+    }
+    if (/^failed not_published\b/.test(raw)) {
+      const slotM = /^s(\d+)$/.exec(p.map.get('slot') ?? '')
+      return `月營收失敗：FinLab 尚未發布${slotM ? `（第 ${slotM[1]} 時段）` : ''}`
+    }
+    if (/^failed monthly revenue run without a release report\b/.test(raw)) {
+      return '月營收執行失敗：沒有發布報告（原因見明細）'
+    }
+    if (/^failed \S+/.test(raw)) {
+      const resolved = p.map.get('resolved_index')
+      return join('月營收執行失敗（原因代碼見明細）', clause(resolved && !none(resolved) && resolved, revenueCountsZh(p.map)))
+    }
+    return undefined
+  },
+
+  'finlab-fundamental-quarterly': (p) => {
+    const raw = p.raw
+    const dispatchErr = finlabDispatchError(p, '季財報')
+    if (dispatchErr) return dispatchErr
+    const cycle = /^\d{4}Q[1-4]$/.test(p.map.get('cycle') ?? '') ? p.map.get('cycle') : undefined
+    const prefix = cycle ? `${cycle} 季財報` : '季財報'
+    if (/^triggered finlab-fundamental-quarterly\b/.test(raw)) {
+      const phase = p.map.get('phase') === 'initial' ? '初跑' : p.map.get('phase') === 'sweep' ? '補掃' : undefined
+      const slotM = /^s(\d+)$/.exec(p.map.get('slot') ?? '')
+      const rehearsal = p.map.has('rehearsal')
+      return join(
+        `已派送${cycle ? ` ${cycle}` : ''} 季財報${rehearsal ? '演練' : '更新'}`,
+        clause(phase, slotM && `第 ${slotM[1]} 時段`, '等待完成回呼'),
+      )
+    }
+    if (/^running cycle=/.test(raw)) return `${prefix}更新執行中`
+    if (/^skipped already_ingested\b/.test(raw)) return join(`${prefix}已入庫，略過`, fundamentalStatsZh(p.map))
+    if (/^skipped waiting_late_industry_sweep\b/.test(raw)) {
+      const sweepAfter = p.map.get('sweep_after')
+      return join(`${prefix}等待金融等產業截止日後補掃，略過`, clause(sweepAfter && `${sweepAfter} 後補掃`, fundamentalStatsZh(p.map)))
+    }
+    if (/^skipped initial_already_ingested\b/.test(raw)) {
+      const sweepAfter = p.map.get('sweep_after')
+      return join(`${prefix}初跑已入庫，略過`, clause(sweepAfter && `${sweepAfter} 後補掃`, fundamentalStatsZh(p.map)))
+    }
+    if (/^skipped in_flight\b/.test(raw)) {
+      const ageMin = n(p.map.get('age_min'))
+      return `${prefix}已有任務執行中${ageMin ? `（已進行 ${ageMin} 分鐘）` : ''}，略過`
+    }
+    if (/^failed exhausted_closed_on_coverage\b/.test(raw)) {
+      const dispatches = n(p.map.get('dispatches'))
+      return join(`${prefix}派送次數用完，已依覆蓋率結案`, clause(dispatches && `共 ${dispatches} 次`, fundamentalStatsZh(p.map)), '請人工核對')
+    }
+    if (/^skipped exhausted_alerted_today\b/.test(raw)) {
+      const dispatches = n(p.map.get('dispatches'))
+      return join(`${prefix}派送次數用完（今日已告警），略過`, clause(dispatches && `共 ${dispatches} 次`, fundamentalStatsZh(p.map)))
+    }
+    if (/^failed exhausted\b/.test(raw)) {
+      const dispatches = n(p.map.get('dispatches'))
+      return join(`${prefix}派送次數用完，需人工補資料`, clause(dispatches && `共 ${dispatches} 次`, fundamentalStatsZh(p.map)))
+    }
+    if (/^rehearsal ok canonical_dry_run\b/.test(raw)) return '季財報演練通過'
+    if (/^skipped rehearsal status=/.test(raw)) return '季財報演練略過（原因見明細）'
+    if (/^failed quarterly fundamental run\b/.test(raw)) return '季財報執行失敗（原因見明細）'
+    if (/^failed canonical_d1_apply not ready\b/.test(raw)) return '季財報寫入尚未就緒，本次失敗'
+    if (/^applied canonical_fundamental_features apply_status=ready\b/.test(raw)) return '季財報正式特徵已寫入'
+    if (/^ingested cycle=/.test(raw)) return join(`${prefix}已入庫`, fundamentalStatsZh(p.map))
+    if (/^ingested_initial cycle=/.test(raw)) {
+      const sweepAfter = p.map.get('sweep_after')
+      return join(`${prefix}初跑已入庫`, clause(sweepAfter && `${sweepAfter} 後補掃`, fundamentalStatsZh(p.map)))
+    }
+    if (/^status=waiting not_published\b/.test(raw)) {
+      const retry = p.map.get('retry') ?? '20:10'
+      return join(`${prefix} FinLab 尚未發布，等待 ${retry} 重試`, fundamentalStatsZh(p.map))
+    }
+    if (/^failed coverage_gate=/.test(raw)) return join(`${prefix}覆蓋率未達標`, fundamentalStatsZh(p.map))
+    if (/^failed readback_failed\b/.test(raw)) return `${prefix}讀回失敗（原因見明細）`
+    if (/^failed \S+/.test(raw)) return `${prefix}失敗（原因代碼見明細）`
+    return undefined
   },
 
   'corporate-history-weekly': (p) => {
@@ -1895,6 +2150,76 @@ function rescore(raw: string): string | undefined {
   return `盤中重評 ${m[1]} 檔持股：自動出場 ${m[2]}、出場訊號 ${m[3]}（不自動賣出）、警示 ${m[4]}、續抱 ${m[5]}`
 }
 
+const RISK_LAMP_ZH: Record<string, string> = {
+  green: '綠燈', yellow: '黃燈', orange: '橘燈', red: '紅燈', black: '黑燈',
+}
+
+function weeklyBacktestBlocker(token: string): string {
+  const pboVerdict = /^pbo:verdict=([A-Z0-9-]+)$/.exec(token)
+  if (pboVerdict) return `PBO 判定 ${pboVerdict[1]}`
+  const pboInsuff = /^pbo:insufficient_evidence:observed=(\d+|\w+):required=(\d+|\w+)$/.exec(token)
+  if (pboInsuff) return `PBO 證據不足（${n(pboInsuff[1]) ?? '未知'}／${n(pboInsuff[2]) ?? '未知'} 筆）`
+  const mcVerdict = /^monte_carlo:(paper|backtest):verdict=([A-Z0-9-]+)$/.exec(token)
+  if (mcVerdict) return `Monte Carlo（${mcVerdict[1] === 'paper' ? 'Paper' : '回測'}）判定 ${mcVerdict[2]}`
+  const mcTail = /^monte_carlo:(paper|backtest):tail_risk=([A-Z0-9_-]+)$/.exec(token)
+  if (mcTail) {
+    const label = mcTail[1] === 'paper' ? 'Paper' : '回測'
+    return mcTail[2] === 'FULL_SAMPLE_TAIL_RISK'
+      ? `Monte Carlo（${label}）尾端風險完整`
+      : `Monte Carlo（${label}）尾端風險樣本不足`
+  }
+  return '其他阻擋（原因代碼見明細）'
+}
+
+/** 共用 FinLab 派送前置錯誤／演練／重送句（taxonomy-refresh、revenue-monthly、fundamental-quarterly）。 */
+function finlabDispatchError(p: Parsed, head: string): string | undefined {
+  const raw = p.raw
+  if (/^FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled\b/.test(raw)) return `${head}未派送：FinLab 觸發開關未啟用`
+  if (/^ML_CONTROLLER_URL not set\b/.test(raw)) return `${head}未派送：未設定 Controller 位址`
+  if (/^failed run_date_override_requires_dry_run_or_rehearsal\b/.test(raw)) return `${head}失敗：指定日期只能用演練或試跑模式`
+  const dryErr = /^failed dry_run \((\d{3})\):/.exec(raw)
+  if (dryErr) return `${head}演練派送失敗（HTTP ${dryErr[1]}）`
+  const drySkip = /^skipped dry_run controller_status=(\S+)/.exec(raw)
+  if (drySkip) {
+    const cycle = /^\d{4}Q[1-4]$/.test(p.map.get('cycle') ?? '') ? p.map.get('cycle') : undefined
+    const dispatches = n(p.map.get('dispatches'))
+    return join(
+      `${head}演練略過${cycle ? `（${cycle}）` : ''}`,
+      clause(`Controller ${statusZh(drySkip[1])}`, dispatches && `已派送 ${dispatches} 次`),
+    )
+  }
+  if (/^failed \(dispatch_unconfirmed\)(?:\s|$)/.test(raw)) return `${head}派送未確認（原因見明細）`
+  if (/^failed \(callback_lost\) redispatched(?:\s|$)/.test(raw)) return `${head}回呼遺失，已重新派送`
+  const http = /^failed \((\d{3})\):/.exec(raw)
+  if (http) return `${head}派送失敗（HTTP ${http[1]}）`
+  if (/^failed: /.test(raw)) return `${head}派送失敗（原因見明細）`
+  return undefined
+}
+
+function revenueCountsZh(map: Map<string, string>): string | undefined {
+  const pick = (key: string, label: string) => {
+    const v = map.get(key)
+    if (!v) return undefined
+    const ratio = /^(\d+)\/(\d+)/.exec(v)
+    const count = n(ratio ? ratio[1] : v)
+    return count ? `${label} ${count} 筆` : undefined
+  }
+  return clause(pick('listed', '上市櫃'), pick('rotc', '興櫃'))
+}
+
+function fundamentalStatsZh(map: Map<string, string>): string | undefined {
+  const maxDate = map.get('max_available_date')
+  const stocks = n(map.get('stocks'))
+  const epsRoe = n(map.get('eps_roe_stocks'))
+  const rows = n(map.get('rows'))
+  return clause(
+    maxDate && !none(maxDate) && `最新可用日 ${maxDate}`,
+    stocks && `${stocks} 檔`,
+    epsRoe && `EPS/ROE ${epsRoe} 檔`,
+    rows && `${rows} 列`,
+  )
+}
+
 // ── 對外 ──────────────────────────────────────────────────────────────
 
 const RESIDUE = [/\b[A-Za-z][\w.-]*=\S/, /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/i]
@@ -1919,6 +2244,10 @@ export function schedulerSummaryZh(jobId: string, summary: string | null | undef
     const formatter = FORMATTERS[jobId] ?? MORE_FORMATTERS[jobId]
     const own = formatter ? clean(formatter(parse(raw))) : undefined
     if (own) return own
+    if (/^triggered\b.*\bcallback expected$/.test(raw)) {
+      const attempt = /\bdispatch_attempt=(\d+)\b/.exec(raw)?.[1]
+      return clean(`已觸發，等待完成回呼${attempt ? `（第 ${attempt} 次派送）` : ''}`)
+    }
     // 摘要本身就是錯誤訊息時（例如 D1 50 MB 上限），套用同一組錯誤句。
     const bare = raw.replace(/^Error:\s*/, '')
     return ERROR_PATTERNS.find(([re]) => re.test(bare))?.[1]

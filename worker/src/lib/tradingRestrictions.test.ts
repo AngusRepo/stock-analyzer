@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import type { Bindings } from '../types'
 import {
+  LIVE_CANONICAL_RESTRICTION_ROWS_CTE,
   assertTradingRestrictionPromotionAuthority,
   finlabTradingRestrictionCutoff,
   loadTradingRestrictionBuckets,
@@ -19,7 +20,9 @@ const source = readFileSync('src/lib/tradingRestrictions.ts', 'utf8')
 const twseApi = readFileSync('src/lib/twseApi.ts', 'utf8')
 const marketScreener = readFileSync('src/lib/marketScreener.ts', 'utf8')
 assert(
-  source.includes("source != 'finlab.trading_attention' OR source_date >= ?"),
+  source.includes("source != 'finlab.trading_attention' OR source_date >= ?") &&
+    LIVE_CANONICAL_RESTRICTION_ROWS_CTE.includes("source = 'finlab.trading_attention'") &&
+    LIVE_CANONICAL_RESTRICTION_ROWS_CTE.includes('source_date >= ?2'),
   'runtime restriction loader must ignore stale FinLab trading_attention rows even before D1 cleanup',
 )
 assert(
@@ -155,7 +158,7 @@ async function runBehaviorTests(): Promise<void> {
   })
   assert(historical.kvReads.length === 0, 'historical replay must make zero current-KV reads')
   assert(
-    historical.sql.every((statement) => !statement.includes('COALESCE(active, 1) = 1')),
+    historical.sql.every((statement) => !/\bactive\s*=\s*1\b/.test(statement) && !statement.includes('COALESCE(active')),
     'historical replay must not use the current active flag as historical truth',
   )
   assert(
@@ -223,6 +226,18 @@ async function runBehaviorTests(): Promise<void> {
   assert(
     liveBuckets.evidenceStatus.completeness === 'DEGRADED_KV_FALLBACK' && !liveBuckets.evidenceStatus.promotionEligible,
     'live D1 failure must expose degraded safety fallback and remain ineligible as formal promotion evidence',
+  )
+
+  const liveSqlCheck = restrictionMockEnv()
+  await loadTradingRestrictionBuckets(liveSqlCheck.env, '2026-08-15', {
+    evidenceMode: 'live_current',
+    refreshOfficialIfStale: false,
+  })
+  assert(
+    liveSqlCheck.sql.length === 4 &&
+      liveSqlCheck.sql.every((statement) => !statement.includes('COALESCE(active')) &&
+      liveSqlCheck.sql.some((statement) => statement.includes('CROSS JOIN canonical_trading_restrictions r')),
+    'live restriction loader must use skip-scan CROSS JOIN and active = 1 without COALESCE(active',
   )
 }
 

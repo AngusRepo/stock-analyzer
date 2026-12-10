@@ -8,8 +8,12 @@ Run at the end of a deploy job, after that job verified its unit live:
 1. `--unit/--sha` records the verified commit for those units in the board's deploy-state issue
    (one JSON block, one key per unit: worker, pages, monitoring, controller). A unit's commit only
    moves forward: a commit that does not contain the recorded one is ignored.
-2. Every card in Review or Ready whose PR field lists PRs is checked: each PR must be merged, and
-   for every unit its changed files touch (the same rules the deploy plans use), the recorded live
+2. Every card in Review or Ready whose PRs are resolved from either the board item's PR text field
+   or recent stock-analyzer PRs with explicit ownership (`closingIssuesReferences` or an opening
+   `Board:` / standalone `stockvision-board#N` header line at the start of the PR body; casual body
+   mentions of parent/follow-up/related cards are ignored) is checked, unless the issue carries a
+   hold label (e.g. `post-deploy`, `hold-live`, `no-auto-live`). Each PR must be merged, and for
+   every unit its changed files touch (the same rules the deploy plans use), the recorded live
    commit of that unit must contain the PR's merge commit. A PR touching no deployable unit is live
    once merged. When all PRs pass, the card moves to Live and its issue is closed.
 
@@ -38,8 +42,20 @@ PROJECT_TITLE = "StockVision"
 STATE_TITLE = "deploy-state（CD 自動維護，勿手改）"
 UNITS = ("worker", "pages", "monitoring", "controller")
 SWEEP_STATUSES = {"Review", "Ready"}
+HOLD_LABELS = frozenset({"post-deploy", "hold-live", "no-auto-live"})
+PR_SCAN_LIMIT = 200
 CLOSE_SETTLE = 8  # seconds for the "Item closed" project workflow to run
 PR_REF = re.compile(r"#(\d+)")
+BOARD_REF = re.compile(
+    r"(?:(?:https?://github\.com/)?(?:AngusRepo/)?stockvision-board(?:#|/issues/)|\bboard#)(\d+)\b",
+    re.IGNORECASE,
+)
+BOARD_HEADER_LINE = re.compile(r"^(?:board(?:\s+issue)?)\s*[:：]\s*(.+)$", re.IGNORECASE)
+STANDALONE_BOARD_REF_LINE = re.compile(
+    r"^[`\s]*(?:\[)?(?:(?:https?://github\.com/)?(?:AngusRepo/)?stockvision-board(?:#|/issues/)|\bboard#)(\d+)"
+    r"(?:\]\(https?://github\.com/AngusRepo/stockvision-board/issues/\d+\))?[`\s]*$",
+    re.IGNORECASE,
+)
 STATE_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
 
 
@@ -107,11 +123,11 @@ def write_state(issue: dict | None, state: dict) -> None:
 # ---- board ----
 
 def board_items() -> tuple[str, dict, list[dict]]:
-    """Project id, Status field (id + options), and every item with its issue, Status and PR text."""
+    """Project id, Status field (id + options), and every item with its issue, labels, Status and PR text."""
     q = """query($login:String!,$after:String){ user(login:$login){ projectsV2(first:20){ nodes{ id title
       field(name:"Status"){ ... on ProjectV2SingleSelectField{ id options{ id name } } }
       items(first:100, after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id
-        content{ ... on Issue{ number state repository{ name } } }
+        content{ ... on Issue{ number state repository{ name } labels(first:50){ nodes{ name } } } }
         status: fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue{ name } }
         pr: fieldValueByName(name:"PR"){ ... on ProjectV2ItemFieldTextValue{ text } } } } } } } }"""
     after, items, proj = None, [], None
@@ -127,12 +143,109 @@ def board_items() -> tuple[str, dict, list[dict]]:
     return proj["id"], status, items
 
 
-def pr_live(number: int, state: dict, cache: dict) -> tuple[bool, str]:
+def _header_board_refs(body: str | None) -> set[int]:
+    """Extract board issue numbers only from explicit ownership header lines at the top of a PR body.
+
+    Stops at the first blank line after header lines begin or the first non-header line (such as
+    `## Summary` or prose), so casual mentions of parent/follow-up/related cards in body text are
+    never treated as owned by the PR.
+    """
+    refs: set[int] = set()
+    started = False
+    for raw in (body or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if started:
+                break
+            continue
+        started = True
+        header_match = BOARD_HEADER_LINE.match(line)
+        if header_match:
+            for match in BOARD_REF.findall(header_match.group(1)):
+                refs.add(int(match))
+            continue
+        standalone_match = STANDALONE_BOARD_REF_LINE.match(line)
+        if standalone_match:
+            refs.add(int(standalone_match.group(1)))
+            continue
+        break
+    return refs
+
+
+def extract_board_refs(body: str | None, closing_refs: list[dict] | None = None) -> set[int]:
+    """Board issue numbers owned by a PR via closingIssuesReferences or opening PR header lines."""
+    refs: set[int] = set()
+    target_repo = f"{BOARD_OWNER}/{BOARD_REPO}".lower()
+    for node in closing_refs or ():
+        if not isinstance(node, dict):
+            continue
+        repo_name = ((node.get("repository") or {}).get("nameWithOwner") or "").lower()
+        num = node.get("number")
+        if repo_name == target_repo and isinstance(num, int):
+            refs.add(num)
+    refs.update(_header_board_refs(body))
+    return refs
+
+
+def pr_index_from_repo(limit: int = PR_SCAN_LIMIT) -> tuple[dict[int, set[int]], dict[int, dict]]:
+    """Reverse-index recent OPEN/MERGED PRs in CODE_REPO by referenced board issue number.
+
+    Also returns lightweight PR metadata (`merged_at`, `merge_commit_sha`) keyed by PR number
+    so `pr_live` does not have to re-fetch PR headers already loaded here.
+    """
+    owner, name = CODE_REPO.split("/", 1)
+    q = """query($owner:String!,$name:String!,$after:String,$first:Int!){
+      repository(owner:$owner, name:$name){
+        pullRequests(first:$first, after:$after, states:[OPEN, MERGED], orderBy:{field:UPDATED_AT, direction:DESC}){
+          pageInfo{ hasNextPage endCursor }
+          nodes{
+            number
+            body
+            mergedAt
+            mergeCommit{ oid }
+            closingIssuesReferences(first:20){
+              nodes{ number repository{ nameWithOwner } }
+            }
+          }
+        }
+      }
+    }"""
+    by_issue: dict[int, set[int]] = {}
+    pr_meta: dict[int, dict] = {}
+    after = None
+    scanned = 0
+    while scanned < limit:
+        batch = min(100, limit - scanned)
+        page = graphql(q, {"owner": owner, "name": name, "after": after, "first": batch})["repository"]["pullRequests"]
+        nodes = page.get("nodes") or []
+        if not nodes:
+            break
+        for pr in nodes:
+            pr_num = pr.get("number")
+            if not isinstance(pr_num, int):
+                continue
+            pr_meta[pr_num] = {
+                "merged_at": pr.get("mergedAt"),
+                "merge_commit_sha": (pr.get("mergeCommit") or {}).get("oid"),
+            }
+            closing_nodes = (pr.get("closingIssuesReferences") or {}).get("nodes") or []
+            for issue_num in extract_board_refs(pr.get("body"), closing_nodes):
+                by_issue.setdefault(issue_num, set()).add(pr_num)
+        scanned += len(nodes)
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    return by_issue, pr_meta
+
+
+def pr_live(number: int, state: dict, cache: dict, pr_meta: dict[int, dict] | None = None) -> tuple[bool, str]:
     if number in cache:
         return cache[number]
-    pr = gh_json(["api", f"repos/{CODE_REPO}/pulls/{number}"])
+    pr = pr_meta[number] if pr_meta and number in pr_meta else gh_json(["api", f"repos/{CODE_REPO}/pulls/{number}"])
     if not pr.get("merged_at"):
         result = (False, f"#{number} not merged")
+    elif not pr.get("merge_commit_sha"):
+        result = (False, f"#{number} missing merge commit")
     else:
         files = [f["filename"] for f in gh_json(["api", "--paginate", f"repos/{CODE_REPO}/pulls/{number}/files"])]
         merge = pr["merge_commit_sha"]
@@ -165,32 +278,53 @@ def set_live(project_id: str, status: dict, item_id: str, wait: float) -> None:
     print(f"::warning::item {item_id} did not stay Live; the Item closed workflow keeps moving it back")
 
 
-def sweep(state: dict, dry_run: bool) -> int:
+def sweep(state: dict, dry_run: bool, exclude_labels: set[str] | frozenset[str] = HOLD_LABELS) -> int:
     project_id, status, items = board_items()
+    candidates = [
+        item for item in items
+        if (item.get("status") or {}).get("name") in SWEEP_STATUSES
+        and (item.get("content") or {}).get("repository", {}).get("name") == BOARD_REPO
+    ]
+    by_issue: dict[int, set[int]] = {}
+    pr_meta: dict[int, dict] = {}
+    if candidates:
+        try:
+            by_issue, pr_meta = pr_index_from_repo()
+        except RuntimeError as exc:
+            print(f"::warning::reverse PR index failed: {exc}; falling back to PR field only")
+    exclude = set(exclude_labels)
     cache: dict = {}
     moved = 0
-    for item in items:
+    for item in candidates:
         content = item.get("content") or {}
-        if (item.get("status") or {}).get("name") not in SWEEP_STATUSES or content.get("repository", {}).get("name") != BOARD_REPO:
+        issue_num = content["number"]
+        labels = {
+            n["name"] for n in ((content.get("labels") or {}).get("nodes") or [])
+            if isinstance(n, dict) and n.get("name")
+        }
+        held = sorted(labels & exclude)
+        if held:
+            print(f"board#{issue_num}: skipped (hold label: {', '.join(held)})")
             continue
-        prs = sorted({int(n) for n in PR_REF.findall((item.get("pr") or {}).get("text") or "")})
+        field_prs = {int(n) for n in PR_REF.findall((item.get("pr") or {}).get("text") or "")}
+        prs = sorted(field_prs | by_issue.get(issue_num, set()))
         if not prs:
             continue
-        checks = [pr_live(n, state, cache) for n in prs]
+        checks = [pr_live(n, state, cache, pr_meta=pr_meta) for n in prs]
         detail = "; ".join(msg for _, msg in checks)
         if not all(ok for ok, _ in checks):
-            print(f"board#{content['number']}: {detail}")
+            print(f"board#{issue_num}: {detail}")
             continue
-        print(f"board#{content['number']}: -> Live ({detail})")
+        print(f"board#{issue_num}: -> Live ({detail})")
         if dry_run:
             continue
         if content.get("state") != "CLOSED":
-            gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{content['number']}", "--method", "PATCH",
+            gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{issue_num}", "--method", "PATCH",
                      "--input", "-"], {"state": "closed", "state_reason": "completed"})
             set_live(project_id, status, item["id"], wait=CLOSE_SETTLE)
         else:
             set_live(project_id, status, item["id"], wait=0)
-        gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{content['number']}/comments", "--method", "POST",
+        gh_json(["api", f"repos/{BOARD_OWNER}/{BOARD_REPO}/issues/{issue_num}/comments", "--method", "POST",
                  "--input", "-"], {"body": f"CD：已上線（{detail}）。"})
         moved += 1
     return moved
@@ -201,6 +335,8 @@ def main() -> int:
     ap.add_argument("--unit", choices=UNITS, action="append", default=[],
                     help="unit this deploy job just verified live (repeatable)")
     ap.add_argument("--sha", help="commit verified live for every --unit")
+    ap.add_argument("--exclude-label", action="append", default=[],
+                    help="extra board issue label to skip auto-moving to Live (repeatable)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if bool(args.unit) != bool(args.sha):
@@ -223,7 +359,7 @@ def main() -> int:
                 print(f"deploy-state: {unit} = {args.sha}")
         if changed and not args.dry_run:
             write_state(issue, state)
-    moved = sweep(state, args.dry_run)
+    moved = sweep(state, args.dry_run, exclude_labels=HOLD_LABELS | set(args.exclude_label))
     print(f"moved to Live: {moved}")
     return 0
 

@@ -8,7 +8,8 @@ v2 policy, e.g. the cost objective. `l4-policy-risk-change-v1` adds named absent
 position.minCorrelationOverlap, which the Worker reads from KV only. `l4-policy-opb-schema-change-v1`
 replaces the OPB block of a v2 relative-arms (v2) policy with an explicit v3 selection block
 (every v3 knob written out; constraints, artifact and the rest of the policy unchanged), or
-the v3 block of a v3 policy with another one (e.g. D1b arm_reference_exposure_cap, 12/08).
+the v3 block of a v3 policy with another one (e.g. D1b arm_reference_exposure_cap, 12/08; or
+v3 -> v3 arms roster updates where existing arm ids keep their definitions).
 `l4-policy-fees-change-v1` adds named absent `trading:config.fees` fields (add-only, policy and
 risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on the commission net
 of the month-end rebate). One release stages a chain of them as P1..Pn
@@ -160,6 +161,8 @@ def opb_v3_migration(l4):
 
 # v3 knobs whose absence is a switch, not a default (absent arm_reference_exposure_cap: no D1b).
 OPB_V3_OPTIONAL_KEYS = frozenset({'arm_reference_exposure_cap'})
+# v3 knobs a v3 -> v3 OPB link may change without starting a new schema migration.
+OPB_V3_MUTABLE_KEYS = OPB_V3_OPTIONAL_KEYS | {'arms'}
 
 
 def next_opb_policy(l4, opb):
@@ -169,9 +172,10 @@ def next_opb_policy(l4, opb):
     included; OPB_V3_OPTIONAL_KEYS only when used). `migration` and `approved_policy_identity`
     are derived, never supplied: from a v2 source the migration record comes from the v2
     block (`opb_v3_migration`). A v3 source is no second schema change: the link may only
-    set, change or drop OPB_V3_OPTIONAL_KEYS, every other knob as the source has it; the
-    source keeps its migration record after its stored identity is checked.
-    Everything outside the OPB block stays as it is.
+    set, change or drop OPB_V3_OPTIONAL_KEYS and/or update `arms` (retiring/adding arm ids
+    while keeping every surviving arm id's definition identical), with every other knob as
+    the source has it; the source keeps its migration record after its stored identity is
+    checked. Everything outside the OPB block stays as it is.
     """
     from services.l4_distribution_runtime import distribution_policy_identity
     from services.l4_opb_selection import (OPB_SCHEMA, OPB_SCHEMA_V3, V3_CONFIG_KEYS, is_v2, validate_arms,
@@ -190,12 +194,14 @@ def next_opb_policy(l4, opb):
         raise _fail('opb_change_field_missing:' + ','.join(sorted(required - set(opb))))
     if type(opb['enabled']) is not bool:
         raise _fail('opb_change_enabled')
+    if not isinstance(opb.get('arms'), list) or not all(isinstance(arm, dict) for arm in opb['arms']):
+        raise _fail('opb_change_arms_invalid')
     policy = deepcopy(l4)
     if source_schema == OPB_SCHEMA_V3:
         derived = {'approved_policy_identity', 'migration'}
-        kept = {k: v for k, v in l4['opb'].items() if k not in derived | OPB_V3_OPTIONAL_KEYS}
-        if ({k: v for k, v in opb.items() if k not in OPB_V3_OPTIONAL_KEYS} != kept
-                or {k: opb.get(k) for k in OPB_V3_OPTIONAL_KEYS} == {k: l4['opb'].get(k) for k in OPB_V3_OPTIONAL_KEYS}):
+        kept = {k: v for k, v in l4['opb'].items() if k not in derived | OPB_V3_MUTABLE_KEYS}
+        if ({k: v for k, v in opb.items() if k not in OPB_V3_MUTABLE_KEYS} != kept
+                or {k: opb.get(k) for k in OPB_V3_MUTABLE_KEYS} == {k: l4['opb'].get(k) for k in OPB_V3_MUTABLE_KEYS}):
             raise _fail('opb_change_v3_source_changes_only_optional_fields')
         identity = l4['opb'].get('approved_policy_identity')
         if (not isinstance(identity, str)
@@ -206,7 +212,12 @@ def next_opb_policy(l4, opb):
         migration = opb_v3_migration(l4)
     policy['opb'] = {**deepcopy(opb), 'migration': migration}
     validate_constraints(policy['constraints'])
-    validate_arms(policy)          # v3: validate_v3_config, then every arm
+    target_arms = validate_arms(policy)          # v3: validate_v3_config, then every arm
+    if source_schema == OPB_SCHEMA_V3:
+        source_defs = {arm_id: def_digest for arm_id, _, def_digest in validate_arms(l4)}
+        for arm_id, _, def_digest in target_arms:
+            if arm_id in source_defs and source_defs[arm_id] != def_digest:
+                raise _fail('opb_change_v3_arm_redefined:' + arm_id)
     policy['opb']['approved_policy_identity'] = distribution_policy_identity(policy, policy['artifact']['l3_identity'])
     return policy
 

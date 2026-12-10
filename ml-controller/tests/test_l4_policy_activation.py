@@ -730,6 +730,152 @@ def test_a_v3_source_link_may_only_set_the_d1b_reference_exposure():
         next_opb_policy(source, _v3_opb(arm_reference_exposure_cap=0))
 
 
+def _v3_d1b_source():
+    """v3 + D1b (0.45) 4-arm source policy matching the live pre-Stage-2 roster."""
+    from services.l4_release_packet import prepare_policy_opb_packet
+    raw, merged, risk = _v2_world()
+    four_arms = [{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5},
+                 {'id': 'ridge', 'l2_penalty': .02}, {'id': 'risk_tilt', 'risk_aversion': 8.}]
+    opb_4 = _v3_opb(arm_reference_exposure_cap=.45, arms=four_arms)
+    packet = prepare_policy_opb_packet(raw_config=raw, merged_config=merged, risk_config=risk, opb=opb_4,
+                                       engineering_receipt={'r': 'v3-4arm'}, source_reference='test')
+    return packet['next_config'], packet['next_merged_config'], risk, opb_4
+
+
+def test_a_v3_source_link_allows_arms_updates_and_preserves_migration_and_context_identity():
+    """Card #579 Stage 2: v3 -> v3 OPB link may retire/add arms while keeping migration & context_identity."""
+    from services.l4_distribution_runtime import distribution_policy_identity
+    from services.l4_opb_selection import context_identity
+    from services.l4_policy_activation import next_opb_policy
+    from services.l4_release_packet import prepare_policy_opb_packet
+    raw4, merged4, risk, opb4 = _v3_d1b_source()
+    source = merged4['l4Distribution']
+    five_arms = [{'id': 'base'}, {'id': 'l2_0p04', 'l2_penalty': .04}, {'id': 'ridge', 'l2_penalty': .02},
+                 {'id': 'risk_tilt', 'risk_aversion': 8.}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    packet5 = prepare_policy_opb_packet(raw_config=raw4, merged_config=merged4, risk_config=risk,
+        opb={**opb4, 'arms': five_arms}, engineering_receipt={'r': 'stage2'}, source_reference='test-stage2')
+    after = packet5['next_merged_config']['l4Distribution']
+    assert {k: v for k, v in after.items() if k != 'opb'} == {k: v for k, v in source.items() if k != 'opb'}
+    assert {k: v for k, v in after['opb'].items() if k not in ('arms', 'approved_policy_identity')} \
+        == {k: v for k, v in source['opb'].items() if k not in ('arms', 'approved_policy_identity')}
+    assert after['opb']['arms'] == five_arms
+    assert after['opb']['migration'] == source['opb']['migration']
+    assert after['opb']['approved_policy_identity'] == distribution_policy_identity(after, after['artifact']['l3_identity'])
+    assert after['opb']['approved_policy_identity'] != source['opb']['approved_policy_identity']
+    assert context_identity(after, after['artifact']['l3_identity']) == context_identity(
+        source, source['artifact']['l3_identity'])
+    assert len(chain_states([packet5])) == 2 and packet5['write_order'] == packet5['rollback_order'] == ['trading:config']
+
+    # Pure arm removal also succeeds and keeps context_identity and migration intact.
+    three_arms = [{'id': 'base'}, {'id': 'ridge', 'l2_penalty': .02}, {'id': 'risk_tilt', 'risk_aversion': 8.}]
+    trimmed = next_opb_policy(source, {**opb4, 'arms': three_arms})
+    assert trimmed['opb']['arms'] == three_arms and trimmed['opb']['migration'] == source['opb']['migration']
+    assert context_identity(trimmed, trimmed['artifact']['l3_identity']) == context_identity(
+        source, source['artifact']['l3_identity'])
+
+    # Updating both arms and an optional key in one v3 -> v3 link is also accepted.
+    both = next_opb_policy(source, {**opb4, 'arms': five_arms, 'arm_reference_exposure_cap': .5})
+    assert both['opb']['arms'] == five_arms and both['opb']['arm_reference_exposure_cap'] == .5
+    assert both['opb']['migration'] == source['opb']['migration']
+
+
+def test_a_v3_source_arms_link_enforces_kept_knobs_and_rejects_noop():
+    from copy import deepcopy
+    from services.l4_policy_activation import next_opb_policy
+    _, merged4, _, opb4 = _v3_d1b_source()
+    source = merged4['l4Distribution']
+    five_arms = [{'id': 'base'}, {'id': 'l2_0p04', 'l2_penalty': .04}, {'id': 'ridge', 'l2_penalty': .02},
+                 {'id': 'risk_tilt', 'risk_aversion': 8.}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    # Non-mutable knobs cannot move even when arms also change.
+    for extra in ({'family_error_rate': .05}, {'hac_lag_sessions': 3}, {'reward_window_observations': 30},
+                  {'enabled': False}, {'market_proxy': '0056'}):
+        with pytest.raises(ValueError, match='opb_change_v3_source_changes_only_optional_fields'):
+            next_opb_policy(source, {**opb4, 'arms': five_arms, **extra})
+    # No-op (identical or numerically equal int/float) must fail.
+    same_int = [{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5},
+                {'id': 'ridge', 'l2_penalty': .02}, {'id': 'risk_tilt', 'risk_aversion': 8}]
+    for noop in (deepcopy(opb4), {**opb4, 'arms': same_int}):
+        with pytest.raises(ValueError, match='opb_change_v3_source_changes_only_optional_fields'):
+            next_opb_policy(source, noop)
+    # Stale source identity fails closed.
+    stale = deepcopy(source)
+    stale['opb']['approved_policy_identity'] = 'b' * 64
+    with pytest.raises(ValueError, match='opb_change_source_identity'):
+        next_opb_policy(stale, {**opb4, 'arms': five_arms})
+
+
+def test_a_v3_source_arms_link_forbids_redefining_an_existing_arm_id():
+    from services.l4_policy_activation import next_opb_policy
+    _, merged4, _, opb4 = _v3_d1b_source()
+    source = merged4['l4Distribution']
+    redefinitions = [
+        ('ridge', [{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5},
+                   {'id': 'ridge', 'l2_penalty': .04}, {'id': 'risk_tilt', 'risk_aversion': 8.}]),
+        ('alpha_tilt', [{'id': 'base'}, {'id': 'alpha_tilt', 'l2_penalty': .04},
+                        {'id': 'ridge', 'l2_penalty': .02}, {'id': 'risk_tilt', 'risk_aversion': 8.}]),
+        ('risk_tilt', [{'id': 'base'}, {'id': 'alpha_tilt', 'risk_aversion': .5},
+                       {'id': 'ridge', 'l2_penalty': .02}, {'id': 'risk_tilt', 'risk_aversion': 8., 'l2_penalty': .01}]),
+    ]
+    for arm_id, arms in redefinitions:
+        with pytest.raises(ValueError, match='opb_change_v3_arm_redefined:' + arm_id):
+            next_opb_policy(source, {**opb4, 'arms': arms})
+    # Introducing a new id with the desired override succeeds.
+    replaced = next_opb_policy(source, {**opb4, 'arms': [{'id': 'base'}, {'id': 'l2_0p04', 'l2_penalty': .04},
+                                                         {'id': 'ridge', 'l2_penalty': .02},
+                                                         {'id': 'risk_tilt', 'risk_aversion': 8.}]})
+    assert [a['id'] for a in replaced['opb']['arms']] == ['base', 'l2_0p04', 'ridge', 'risk_tilt']
+
+
+@pytest.mark.parametrize('bad_arms,reason', [
+    ([{'id': 'ridge', 'l2_penalty': .02}, {'id': 'base'}], 'l4_distribution_opb_base_arm_required'),
+    ([{'id': 'base', 'l2_penalty': .01}, {'id': 'ridge', 'l2_penalty': .02}], 'l4_distribution_opb_base_arm_required'),
+    ([{'id': 'l2_0p04', 'l2_penalty': .04}], 'l4_distribution_opb_base_arm_required'),
+    ([{'id': 'base'}, {'id': 'l2_0p04', 'l2_penalty': .04}, {'id': 'l2_0p04', 'l2_penalty': .05}],
+     'l4_distribution_opb_duplicate_arm'),
+    ([{'id': 'base'}, {'id': 'ridge', 'l2_penalty': .02}, {'id': 'ridge_dup', 'l2_penalty': .02}],
+     'l4_distribution_opb_duplicate_arm_definition'),
+    ([{'id': 'base'}, {'id': 'half', 'exposure_fraction': .5}], 'l4_distribution_opb_forbidden_override'),
+    ('not-a-list', 'opb_change_arms_invalid'),
+    ([{'id': 'base'}, 'not-a-dict'], 'opb_change_arms_invalid')])
+def test_a_v3_source_arms_link_validates_base_arm_and_arm_schema(bad_arms, reason):
+    from services.l4_policy_activation import next_opb_policy
+    _, merged4, _, opb4 = _v3_d1b_source()
+    with pytest.raises(ValueError, match=reason):
+        next_opb_policy(merged4['l4Distribution'], {**opb4, 'arms': bad_arms})
+
+
+def test_validate_activation_chain_accepts_v3_to_v3_five_arm_roster_transition():
+    from copy import deepcopy
+    from services.l4_policy_activation import opb_change_document, validate_activation_chain
+    _, merged4, risk, opb4 = _v3_d1b_source()
+    five_arms = [{'id': 'base'}, {'id': 'l2_0p04', 'l2_penalty': .04}, {'id': 'ridge', 'l2_penalty': .02},
+                 {'id': 'risk_tilt', 'risk_aversion': 8.}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    activation, next_merged = opb_change_document(merged4, opb={**opb4, 'arms': five_arms},
+        engineering_receipt_checksum='e' * 64, source_reference='card-579-stage2')
+    live_vars = {'LIVE_EXECUTION_CLIENT_ENABLED': '0', 'LIVE_EXECUTION_SUBMIT_GUARD_ENABLED': '0'}
+    before = {'trading_config': deepcopy(merged4), 'risk_config': deepcopy(risk),
+              'native_execution_policy': {'variables': dict(live_vars)}}
+    after = {'trading_config': deepcopy(next_merged), 'risk_config': deepcopy(risk),
+             'native_execution_policy': {'variables': dict(live_vars)}}
+    validate_activation_chain(before, after, [activation])
+    assert after['trading_config'] == before['trading_config']
+    assert after['risk_config'] == before['risk_config']
+
+    # Tampered target config fails closed.
+    tampered = {'trading_config': deepcopy(next_merged), 'risk_config': deepcopy(risk),
+                'native_execution_policy': {'variables': dict(live_vars)}}
+    tampered['trading_config']['l4Distribution']['opb']['arms'][-1]['risk_aversion'] = 4.0
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, tampered, [activation])
+
+    # Activation document carrying a redefined arm id fails closed.
+    bad_activation = deepcopy(activation)
+    bad_activation['opb']['arms'] = [{'id': 'base'}, {'id': 'ridge', 'l2_penalty': .04}]
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, {'trading_config': deepcopy(next_merged), 'risk_config': deepcopy(risk),
+            'native_execution_policy': {'variables': dict(live_vars)}}, [bad_activation])
+
+
 def test_opb_packet_writes_only_trading_config_and_links_into_the_chain():
     from services.l4_release_packet import prepare_policy_change_packet, prepare_policy_opb_packet
     raw, merged, risk = _v2_world()

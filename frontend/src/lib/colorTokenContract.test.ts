@@ -1,6 +1,6 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { STATUS_CHIP, STATUS_TEXT, TW_COLORS } from './colorTokens'
+import { CYCLE_COLORS, STATUS_CHIP, STATUS_TEXT, TW_COLORS } from './colorTokens'
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -26,6 +26,11 @@ for (const key of ['up', 'down', 'ok', 'warn', 'fail', 'na'] as const) {
   const match = css.match(new RegExp(`--${key}:\\s*(#[0-9a-fA-F]{6})`))
   assert(match && match[1].toLowerCase() === TW_COLORS[key], `index.css --${key} must equal TW_COLORS.${key}`)
   assert(css.includes(`--color-${key}: var(--${key})`), `@theme must map --color-${key} for Tailwind utilities`)
+}
+// cycle-* 是國發會燈號色，不是漲跌色（Wei 12/09 AQ）
+for (const key of ['blue', 'yellow-blue', 'green', 'yellow-red', 'red'] as const) {
+  const match = css.match(new RegExp(`--cycle-${key}:\\s*(#[0-9a-fA-F]{6})`))
+  assert(match && match[1].toLowerCase() === CYCLE_COLORS[key], `index.css --cycle-${key} must equal CYCLE_COLORS['${key}']`)
 }
 assert(/--destructive:\s*var\(--fail\)/.test(css), 'destructive/error UI must use the fail token, not red')
 

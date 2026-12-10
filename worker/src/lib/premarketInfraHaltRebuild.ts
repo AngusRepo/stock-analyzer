@@ -13,14 +13,53 @@ import { getTradingConfig } from './tradingConfig'
 
 export const PREMARKET_INFRA_REBUILD_AUDIT_CRON = 'premarket_infra_halt_rebuild'
 
+export type PremarketRebuildFailureOutcome =
+  | 'rejected'
+  | 'rolled_back'
+  | 'rollback_skipped'
+  | 'commit_ambiguous'
+
+export interface PremarketRebuildObservedHeads {
+  l4_plan_id: string | null
+  daily_plan_id: string | null
+  daily_checksum: string | null
+}
+
 export class PremarketRebuildError extends Error {
   readonly status: number
   readonly code: string
-  constructor(status: number, code: string, detail?: string, options?: { cause?: unknown }) {
-    super(detail ? `${code}:${detail}` : code, options)
+  outcome?: PremarketRebuildFailureOutcome
+  observed?: PremarketRebuildObservedHeads
+  constructor(
+    status: number,
+    code: string,
+    detail?: string,
+    options?: {
+      cause?: unknown
+      outcome?: PremarketRebuildFailureOutcome
+      observed?: PremarketRebuildObservedHeads
+    },
+  ) {
+    super(detail ? `${code}:${detail}` : code, options?.cause !== undefined ? { cause: options.cause } : undefined)
     this.name = 'PremarketRebuildError'
     this.status = status
     this.code = code
+    if (options?.outcome !== undefined) this.outcome = options.outcome
+    if (options?.observed !== undefined) this.observed = options.observed
+  }
+}
+
+export function premarketRebuildErrorPayload(error: PremarketRebuildError): {
+  error: string
+  detail: string
+  outcome?: PremarketRebuildFailureOutcome
+  observed?: PremarketRebuildObservedHeads
+} {
+  return {
+    error: error.code,
+    detail: error.message,
+    ...(error.outcome ? { outcome: error.outcome } : {}),
+    ...(error.observed ? { observed: error.observed } : {}),
   }
 }
 
@@ -65,6 +104,7 @@ export interface PremarketInfraRebuildAuditRecord {
   completed_at: string
   error_code?: string
   error?: string
+  rollback_error?: string
 }
 
 export interface PremarketInfraRebuildResult {
@@ -432,16 +472,18 @@ async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void
 
 interface RollbackDualHeadOutcome {
   rolledBack: boolean
+  unknown: boolean
   currentL4PlanId: string | null
   currentDailyChecksum: string | null
   currentDailyPlanId: string | null
+  rollbackError?: string
 }
 
 /**
  * Atomically rolls back both heads, activated flags, rebuilt review row, outbox rows, and pending runs.
- * The daily-head CAS runs FIRST inside the batch and EVERY subsequent statement is gated on EXISTS
- * matching the restored old daily head, preventing TOCTOU split-head states if a concurrent revision
- * landed between catch readback and rollback execution.
+ * The daily-head CAS runs FIRST inside the batch gated on BOTH daily head AND L4 head still pointing
+ * at newPlan/newReview, and EVERY subsequent statement is gated on EXISTS matching the restored old
+ * daily head, preventing TOCTOU split-head or partial-rollback states if either head moved concurrently.
  */
 async function rollbackDualHeadAndPending(input: {
   paperDb: D1Database
@@ -463,13 +505,14 @@ async function rollbackDualHeadAndPending(input: {
   const restoredDailyHeadArgs = [tradeDate, oldReview.checksum, oldPlan.plan_id] as const
 
   const paperStatements: D1PreparedStatement[] = [
-    // 1. Daily head CAS MUST execute first; if a concurrent revision moved the head off newReview,
-    //    this updates 0 rows and every subsequent statement below becomes a no-op.
+    // 1. Double-head CAS MUST execute first; if a concurrent revision moved EITHER daily head OR L4 head
+    //    off newPlan/newReview, this updates 0 rows and every subsequent statement below becomes a no-op.
     paperDb.prepare(`
       UPDATE paper_daily_plan_heads_v1
          SET checksum=?, plan_id=?
        WHERE account_id=1 AND trade_date=? AND checksum=? AND plan_id=?
-    `).bind(oldReview.checksum, oldPlan.plan_id, tradeDate, newReview.checksum, newPlan.plan_id),
+         AND EXISTS(SELECT 1 FROM l4_portfolio_head_v1 WHERE account_id=1 AND plan_id=?)
+    `).bind(oldReview.checksum, oldPlan.plan_id, tradeDate, newReview.checksum, newPlan.plan_id, newPlan.plan_id),
     paperDb.prepare(`
       UPDATE l4_portfolio_head_v1
          SET plan_id=?
@@ -523,26 +566,52 @@ async function rollbackDualHeadAndPending(input: {
     await paperDb.batch(paperStatements)
   }
 
-  const [l4Row, dailyRow] = await Promise.all([
-    paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>(),
-    paperDb.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
-      .bind(tradeDate).first<{ checksum: string; plan_id: string }>(),
-  ])
-  const currentL4PlanId = l4Row?.plan_id ?? null
-  const currentDailyChecksum = dailyRow?.checksum ?? null
-  const currentDailyPlanId = dailyRow?.plan_id ?? null
+  let currentL4PlanId: string | null = null
+  let currentDailyChecksum: string | null = null
+  let currentDailyPlanId: string | null = null
+  try {
+    const [l4Row, dailyRow] = await Promise.all([
+      paperDb.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{ plan_id: string }>(),
+      paperDb.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .bind(tradeDate).first<{ checksum: string; plan_id: string }>(),
+    ])
+    currentL4PlanId = l4Row?.plan_id ?? null
+    currentDailyChecksum = dailyRow?.checksum ?? null
+    currentDailyPlanId = dailyRow?.plan_id ?? null
+  } catch (readErr) {
+    return {
+      rolledBack: false,
+      unknown: true,
+      currentL4PlanId: null,
+      currentDailyChecksum: null,
+      currentDailyPlanId: null,
+      rollbackError: readErr instanceof Error ? readErr.message : String(readErr),
+    }
+  }
+
   const rolledBack = currentL4PlanId === oldPlan.plan_id
     && currentDailyChecksum === oldReview.checksum
     && currentDailyPlanId === oldPlan.plan_id
 
   if (rolledBack) {
     if (pendingDb !== paperDb) {
-      await pendingDb.batch([
-        pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
-          .bind(tradeDate, oldRunId),
-        pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
-          .bind(oldRunId),
-      ])
+      try {
+        await pendingDb.batch([
+          pendingDb.prepare("UPDATE pending_buy_runs SET status='superseded', updated_at=datetime('now') WHERE trade_date=? AND id>?")
+            .bind(tradeDate, oldRunId),
+          pendingDb.prepare("UPDATE pending_buy_runs SET status='halted', updated_at=datetime('now') WHERE id=?")
+            .bind(oldRunId),
+        ])
+      } catch (pendingErr) {
+        return {
+          rolledBack: false,
+          unknown: true,
+          currentL4PlanId,
+          currentDailyChecksum,
+          currentDailyPlanId,
+          rollbackError: pendingErr instanceof Error ? pendingErr.message : String(pendingErr),
+        }
+      }
     }
     try {
       if (oldKvPendingRaw != null) {
@@ -555,7 +624,7 @@ async function rollbackDualHeadAndPending(input: {
     }
   }
 
-  return { rolledBack, currentL4PlanId, currentDailyChecksum, currentDailyPlanId }
+  return { rolledBack, unknown: false, currentL4PlanId, currentDailyChecksum, currentDailyPlanId }
 }
 
 async function writeRebuildAudit(
@@ -571,7 +640,7 @@ async function writeRebuildAudit(
       : record.status === 'rollback_skipped'
         ? `Premarket infra-halt rebuild rollback skipped (concurrent head advance) for ${record.trade_date}: caller=${record.caller} observed_l4=${String(record.observed_l4_plan_id ?? 'null').slice(0, 12)} observed_daily=${String(record.observed_daily_plan_id ?? 'null').slice(0, 12)}`
         : record.status === 'commit_ambiguous'
-          ? `Premarket infra-halt rebuild commit state ambiguous for ${record.trade_date}: caller=${record.caller} new_plan=${String(record.new_plan_id ?? 'null').slice(0, 12)} error=${record.error ?? 'unknown'}`
+          ? `Premarket infra-halt rebuild commit state ambiguous for ${record.trade_date}: caller=${record.caller} new_plan=${String(record.new_plan_id ?? 'null').slice(0, 12)} error=${record.error ?? 'unknown'}${record.rollback_error ? ` rollback_error=${record.rollback_error}` : ''}`
           : `Premarket infra-halt rebuild rejected for ${record.trade_date}: caller=${record.caller || 'missing'} code=${record.error_code ?? 'unknown'}`
   await opsDb.prepare(`
     INSERT INTO system_logs (level, cron_name, message, meta, created_at)
@@ -643,6 +712,7 @@ export async function rebuildPremarketAfterInfraHalt(
   }
 
   const failBeforeSwap = async (error: PremarketRebuildError): Promise<never> => {
+    error.outcome = 'rejected'
     await recordRejectedAttempt(error)
     throw error
   }
@@ -867,6 +937,12 @@ export async function rebuildPremarketAfterInfraHalt(
         pendingSymbols = pendingState.pendingBuys.map((item) => item.symbol)
         committed = true
       } catch (error) {
+        let failureOutcome: PremarketRebuildFailureOutcome = 'commit_ambiguous'
+        let failureObserved: PremarketRebuildObservedHeads = {
+          l4_plan_id: null,
+          daily_plan_id: null,
+          daily_checksum: null,
+        }
         if (!committed) {
           let observedL4PlanId: string | null = null
           let observedDailyChecksum: string | null = null
@@ -885,8 +961,14 @@ export async function rebuildPremarketAfterInfraHalt(
             readbackFailed = true
           }
 
+          failureObserved = {
+            l4_plan_id: observedL4PlanId,
+            daily_plan_id: observedDailyPlanId,
+            daily_checksum: observedDailyChecksum,
+          }
+
           const buildFailureAudit = (
-            status: 'rolled_back' | 'rollback_skipped' | 'commit_ambiguous' | 'rejected',
+            status: PremarketRebuildFailureOutcome,
             extra: Partial<PremarketInfraRebuildAuditRecord> = {},
           ): PremarketInfraRebuildAuditRecord => ({
             event: 'premarket_infra_halt_rebuild',
@@ -921,52 +1003,103 @@ export async function rebuildPremarketAfterInfraHalt(
               && observedL4PlanId === oldPlan.plan_id
               && observedDailyPlanId === oldPlan.plan_id
               && observedDailyChecksum !== newReview.checksum
-            const failureAudit = definitelyNotSwapped
-              ? buildFailureAudit('rejected')
-              : buildFailureAudit('commit_ambiguous')
-            await writeRebuildAudit(env, 'warn', failureAudit).catch((auditErr) => {
+            failureOutcome = definitelyNotSwapped ? 'rejected' : 'commit_ambiguous'
+            await writeRebuildAudit(env, 'warn', buildFailureAudit(failureOutcome)).catch((auditErr) => {
               console.warn('[PremarketRebuild] failure audit write failed:', auditErr)
             })
-          } else if (readbackFailed) {
-            await writeRebuildAudit(env, 'warn', buildFailureAudit('commit_ambiguous')).catch((auditErr) => {
-              console.warn('[PremarketRebuild] commit_ambiguous audit write failed:', auditErr)
-            })
-          } else if (observedDailyChecksum === newReview.checksum && observedDailyPlanId === newPlan.plan_id) {
-            const rb = await rollbackDualHeadAndPending({
-              paperDb,
-              pendingDb,
-              env,
-              tradeDate,
-              oldPlan,
-              newPlan,
-              oldReview,
-              newReview,
-              oldRunId: oldRun.id,
-              outboxRequestIds,
-              oldKvPendingRaw,
-            })
-            const outcomeAudit = rb.rolledBack
-              ? buildFailureAudit('rolled_back', {
-                  pending_status: 'halted',
-                  observed_l4_plan_id: rb.currentL4PlanId,
-                  observed_daily_plan_id: rb.currentDailyPlanId,
-                  observed_daily_checksum: rb.currentDailyChecksum,
-                })
-              : buildFailureAudit('rollback_skipped', {
-                  observed_l4_plan_id: rb.currentL4PlanId,
-                  observed_daily_plan_id: rb.currentDailyPlanId,
-                  observed_daily_checksum: rb.currentDailyChecksum,
-                })
-            await writeRebuildAudit(env, 'warn', outcomeAudit).catch((auditErr) => {
-              console.warn('[PremarketRebuild] rollback audit write failed:', auditErr)
-            })
           } else {
-            await writeRebuildAudit(env, 'warn', buildFailureAudit('rollback_skipped')).catch((auditErr) => {
-              console.warn('[PremarketRebuild] rollback_skipped audit write failed:', auditErr)
-            })
+            // headsSwapped === true: rollbackDualHeadAndPending is self-protected by a double-head gated CAS
+            // (both daily head and L4 head must still match newPlan/newReview), so ALWAYS attempt rollback
+            // even when pre-rollback readback failed, and never allow a rollback error to mask the original error.
+            let rb: RollbackDualHeadOutcome | null = null
+            let rbErrMsg: string | undefined
+            try {
+              rb = await rollbackDualHeadAndPending({
+                paperDb,
+                pendingDb,
+                env,
+                tradeDate,
+                oldPlan,
+                newPlan,
+                oldReview,
+                newReview,
+                oldRunId: oldRun.id,
+                outboxRequestIds,
+                oldKvPendingRaw,
+              })
+            } catch (rbErr) {
+              rbErrMsg = rbErr instanceof Error ? rbErr.message : String(rbErr)
+              console.warn('[PremarketRebuild] rollback batch failed:', rbErr)
+            }
+
+            if (rb?.rolledBack) {
+              failureOutcome = 'rolled_back'
+              failureObserved = {
+                l4_plan_id: rb.currentL4PlanId,
+                daily_plan_id: rb.currentDailyPlanId,
+                daily_checksum: rb.currentDailyChecksum,
+              }
+              const outcomeAudit = buildFailureAudit('rolled_back', {
+                pending_status: 'halted',
+                observed_l4_plan_id: rb.currentL4PlanId,
+                observed_daily_plan_id: rb.currentDailyPlanId,
+                observed_daily_checksum: rb.currentDailyChecksum,
+              })
+              await writeRebuildAudit(env, 'warn', outcomeAudit).catch((auditErr) => {
+                console.warn('[PremarketRebuild] rollback audit write failed:', auditErr)
+              })
+            } else if (rb && !rb.unknown) {
+              failureOutcome = 'rollback_skipped'
+              failureObserved = {
+                l4_plan_id: rb.currentL4PlanId,
+                daily_plan_id: rb.currentDailyPlanId,
+                daily_checksum: rb.currentDailyChecksum,
+              }
+              const outcomeAudit = buildFailureAudit('rollback_skipped', {
+                observed_l4_plan_id: rb.currentL4PlanId,
+                observed_daily_plan_id: rb.currentDailyPlanId,
+                observed_daily_checksum: rb.currentDailyChecksum,
+              })
+              await writeRebuildAudit(env, 'warn', outcomeAudit).catch((auditErr) => {
+                console.warn('[PremarketRebuild] rollback_skipped audit write failed:', auditErr)
+              })
+            } else {
+              failureOutcome = 'commit_ambiguous'
+              if (rb) {
+                failureObserved = {
+                  l4_plan_id: rb.currentL4PlanId,
+                  daily_plan_id: rb.currentDailyPlanId,
+                  daily_checksum: rb.currentDailyChecksum,
+                }
+              }
+              const rollbackError = rb?.rollbackError ?? rbErrMsg
+              const outcomeAudit = buildFailureAudit('commit_ambiguous', {
+                observed_l4_plan_id: failureObserved.l4_plan_id,
+                observed_daily_plan_id: failureObserved.daily_plan_id,
+                observed_daily_checksum: failureObserved.daily_checksum,
+                ...(rollbackError ? { rollback_error: rollbackError } : {}),
+              })
+              await writeRebuildAudit(env, 'warn', outcomeAudit).catch((auditErr) => {
+                console.warn('[PremarketRebuild] commit_ambiguous audit write failed:', auditErr)
+              })
+            }
           }
         }
-        throw error
+        if (error instanceof PremarketRebuildError) {
+          error.outcome = failureOutcome
+          error.observed = failureObserved
+          throw error
+        }
+        throw new PremarketRebuildError(
+          500,
+          `premarket_rebuild_${failureOutcome}`,
+          error instanceof Error ? error.message : String(error),
+          {
+            cause: error,
+            outcome: failureOutcome,
+            observed: failureObserved,
+          },
+        )
       }
 
       // 9. Post-commit audit write (ops DB) is strictly best-effort and MUST NEVER roll back a committed rebuild.

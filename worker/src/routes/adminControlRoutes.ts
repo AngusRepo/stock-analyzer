@@ -154,7 +154,7 @@ adminControlRoutes.post('/api/internal/premarket/infra-halt-rebuild', async (c) 
   const body = await c.req.json<{ caller?: string; triggered_by?: string; reason?: string; trade_date?: string }>().catch(() => null)
   const caller = String(body?.caller ?? body?.triggered_by ?? c.req.header('X-Admin-Actor') ?? '').trim()
   const reason = String(body?.reason ?? '').trim()
-  const { PremarketRebuildError, rebuildPremarketAfterInfraHalt } = await import('../lib/premarketInfraHaltRebuild')
+  const { PremarketRebuildError, premarketRebuildErrorPayload, rebuildPremarketAfterInfraHalt } = await import('../lib/premarketInfraHaltRebuild')
   try {
     const result = await rebuildPremarketAfterInfraHalt(c.env, {
       caller,
@@ -164,7 +164,7 @@ adminControlRoutes.post('/api/internal/premarket/infra-halt-rebuild', async (c) 
     return c.json(result)
   } catch (error) {
     if (error instanceof PremarketRebuildError) {
-      return c.json({ error: error.code, detail: error.message }, error.status as 400 | 409 | 503)
+      return c.json(premarketRebuildErrorPayload(error), error.status as 400 | 409 | 500 | 503)
     }
     throw error
   }

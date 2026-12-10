@@ -4,7 +4,9 @@ import concurrent.futures
 import html
 import io
 import json
+import math
 import re
+import time
 import urllib.error
 import xml.etree.ElementTree as ET
 import zipfile
@@ -18,10 +20,14 @@ from services.external_evidence_contract import build_external_evidence_packet
 
 
 SCHEMA_VERSION = "external-evidence-runtime-v1"
-GDELT_GKG_BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+GDELT_GKG_BASE_URL = "https://data.gdeltproject.org/gdeltv2"
 GDELT_RAW_MAX_FILES = 96
 GDELT_MIN_SUCCESS_RATIO = 0.5
 GDELT_REASON_MAX_LEN = 200
+GDELT_MAX_COMPRESSED_BYTES = 25_000_000
+GDELT_MAX_UNCOMPRESSED_BYTES = 200_000_000
+GDELT_MAX_LINE_BYTES = 1_048_576
+GDELT_MAX_TOTAL_SECONDS = 75.0
 GDELT_TAIPEI_TZ = timezone(timedelta(hours=8))
 
 JsonFetcher = Callable[[str, dict[str, str] | None], Any]
@@ -79,10 +85,35 @@ def default_text_fetcher(url: str, headers: dict[str, str] | None = None) -> str
         return response.read().decode("utf-8", errors="replace")
 
 
-def default_bytes_fetcher(url: str, headers: dict[str, str] | None = None, *, timeout: int = 20) -> bytes:
+def default_bytes_fetcher(
+    url: str,
+    headers: dict[str, str] | None = None,
+    *,
+    timeout: int = 20,
+    max_bytes: int = GDELT_MAX_COMPRESSED_BYTES,
+) -> bytes:
+    file_deadline = time.monotonic() + max(1.0, float(timeout))
     request = Request(url, headers=headers or {"User-Agent": "StockVision/4.1 GDELTRawEvidence"})
     with urlopen(request, timeout=timeout) as response:  # noqa: S310 - backend-only public GDELT archive fetcher
-        return response.read()
+        chunks: list[bytes] = []
+        total = 0
+        while total < max_bytes:
+            remaining = file_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"per-file read exceeded {timeout}s")
+            raw_sock = getattr(getattr(response, "fp", None), "raw", None)
+            sock = getattr(raw_sock, "_sock", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(max(0.1, remaining))
+                except OSError:
+                    pass
+            chunk = response.read(min(65536, max_bytes - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
 
 
 def format_gdelt_failure_reason(
@@ -169,13 +200,56 @@ def _title_fingerprint(title: str) -> str:
     return _TITLE_FINGERPRINT_RE.sub("", title.lower())[:64]
 
 
+def _iter_bounded_lines(
+    stream: Any,
+    *,
+    max_line_bytes: int = GDELT_MAX_LINE_BYTES,
+    max_total_bytes: int | None = GDELT_MAX_UNCOMPRESSED_BYTES,
+) -> Iterable[bytes]:
+    total_read = 0
+    if hasattr(stream, "readline"):
+        while True:
+            bline = stream.readline(max_line_bytes + 1)
+            if not bline:
+                break
+            total_read += len(bline)
+            if max_total_bytes is not None and total_read > max_total_bytes:
+                raise ValueError(f"GDELT stream exceeds max uncompressed size ({total_read} > {max_total_bytes})")
+            if len(bline) > max_line_bytes:
+                while not bline.endswith(b"\n"):
+                    tail = stream.readline(max_line_bytes + 1)
+                    if not tail:
+                        break
+                    total_read += len(tail)
+                    if max_total_bytes is not None and total_read > max_total_bytes:
+                        raise ValueError(
+                            f"GDELT stream exceeds max uncompressed size ({total_read} > {max_total_bytes})"
+                        )
+                    bline = tail
+                continue
+            yield bline
+        return
+
+    for bline in stream:
+        if not bline:
+            continue
+        total_read += len(bline)
+        if max_total_bytes is not None and total_read > max_total_bytes:
+            raise ValueError(f"GDELT stream exceeds max uncompressed size ({total_read} > {max_total_bytes})")
+        if len(bline) > max_line_bytes:
+            continue
+        yield bline
+
+
 def parse_gdelt_gkg_stream(
-    stream: Iterable[bytes],
+    stream: Any,
     *,
     fallback_date: str = "",
     recommendations: list[dict[str, Any]] | None = None,
     tags_by_symbol: dict[str, list[str]] | None = None,
     max_symbols: int = 6,
+    max_line_bytes: int = GDELT_MAX_LINE_BYTES,
+    max_total_bytes: int | None = GDELT_MAX_UNCOMPRESSED_BYTES,
 ) -> list[dict[str, Any]]:
     """Stream-parse a decompressed GDELT 2.0 GKG TSV byte stream into scored candidate dicts."""
     symbol_matchers: list[tuple[str, str, list[str]]] = []
@@ -187,7 +261,7 @@ def parse_gdelt_gkg_stream(
             symbol_matchers.append((symbol, name.lower(), list(tags_map.get(symbol) or [])[:3]))
 
     candidates: list[dict[str, Any]] = []
-    for bline in stream:
+    for bline in _iter_bounded_lines(stream, max_line_bytes=max_line_bytes, max_total_bytes=max_total_bytes):
         if not bline:
             continue
         cols = bline.decode("utf-8", "replace").rstrip("\r\n").split("\t")
@@ -277,20 +351,34 @@ def parse_gdelt_gkg_zip_bytes(
     recommendations: list[dict[str, Any]] | None = None,
     tags_by_symbol: dict[str, list[str]] | None = None,
     max_symbols: int = 6,
+    max_uncompressed_bytes: int = GDELT_MAX_UNCOMPRESSED_BYTES,
+    max_line_bytes: int = GDELT_MAX_LINE_BYTES,
 ) -> list[dict[str, Any]]:
     """Decompress a GDELT 2.0 GKG zip payload in memory and stream-parse rows without disk I/O."""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        names = archive.namelist()
-        if not names:
+        infos = archive.infolist()
+        if not infos:
             return []
-        with archive.open(names[0]) as stream:
+        info = infos[0]
+        if info.file_size > max_uncompressed_bytes:
+            raise ValueError(f"GDELT zip entry exceeds max uncompressed size ({info.file_size} > {max_uncompressed_bytes})")
+        with archive.open(info) as stream:
             return parse_gdelt_gkg_stream(
                 stream,
                 fallback_date=fallback_date,
                 recommendations=recommendations,
                 tags_by_symbol=tags_by_symbol,
                 max_symbols=max_symbols,
+                max_line_bytes=max_line_bytes,
+                max_total_bytes=max_uncompressed_bytes,
             )
+
+
+def _published_sort_key(published_at: Any, *, missing_high: bool = False) -> int:
+    digits = "".join(ch for ch in str(published_at or "") if ch.isdigit())[:14]
+    if not digits:
+        return 99999999999999 if missing_high else 0
+    return int(digits.ljust(14, "0"))
 
 
 def fetch_gdelt_raw_gkg_events(
@@ -303,6 +391,7 @@ def fetch_gdelt_raw_gkg_events(
     max_total_items: int = 48,
     min_success_ratio: float = GDELT_MIN_SUCCESS_RATIO,
     timeout_seconds: int = 20,
+    max_total_seconds: float = GDELT_MAX_TOTAL_SECONDS,
     max_workers: int = 6,
     base_url: str = GDELT_GKG_BASE_URL,
     now_utc: datetime | None = None,
@@ -316,6 +405,8 @@ def fetch_gdelt_raw_gkg_events(
             "files_attempted": 0,
             "files_ok": 0,
             "files_failed": 0,
+            "files_skipped": 0,
+            "aborted_by": None,
             "reason": "ValueError: empty GDELT raw window",
         }
 
@@ -344,32 +435,90 @@ def fetch_gdelt_raw_gkg_events(
     first_reason = ""
     candidates: list[dict[str, Any]] = []
     worker_count = max(1, min(int(max_workers), attempted))
-    if worker_count == 1:
-        results = [fetch_one(ts) for ts in timestamps]
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
-            results = list(pool.map(fetch_one, timestamps))
+    required_ok = max(1, int(math.ceil(attempted * min_success_ratio - 1e-12))) if min_success_ratio > 0 else 0
+    max_allowed_failures = attempted - required_ok
+    budget_seconds = max(0.01, float(max_total_seconds))
+    deadline = time.monotonic() + budget_seconds
+    aborted_by: str | None = None
 
-    for _filename, rows, err in results:
-        if err is not None or rows is None:
-            failed_files += 1
-            if not first_reason and err:
-                first_reason = err
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=worker_count)
+    in_flight: dict[concurrent.futures.Future[tuple[str, list[dict[str, Any]] | None, str | None]], str] = {}
+    ts_iter = iter(timestamps)
+    try:
+        while len(in_flight) < worker_count:
+            next_ts = next(ts_iter, None)
+            if next_ts is None:
+                break
+            in_flight[pool.submit(fetch_one, next_ts)] = next_ts
+
+        while in_flight:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                aborted_by = "deadline_exceeded"
+                break
+            done, _pending = concurrent.futures.wait(
+                in_flight.keys(),
+                timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                aborted_by = "deadline_exceeded"
+                break
+            for fut in done:
+                in_flight.pop(fut, None)
+                _filename, rows, err = fut.result()
+                if err is not None or rows is None:
+                    failed_files += 1
+                    if not first_reason and err:
+                        first_reason = err
+                else:
+                    ok_files += 1
+                    candidates.extend(rows)
+
+            if failed_files > max_allowed_failures:
+                aborted_by = "circuit_breaker"
+                break
+
+            if time.monotonic() >= deadline:
+                if in_flight or next(ts_iter, None) is not None:
+                    aborted_by = "deadline_exceeded"
+                break
+
+            while len(in_flight) < worker_count:
+                next_ts = next(ts_iter, None)
+                if next_ts is None:
+                    break
+                in_flight[pool.submit(fetch_one, next_ts)] = next_ts
+    finally:
+        if aborted_by is not None:
+            for fut in list(in_flight):
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
         else:
-            ok_files += 1
-            candidates.extend(rows)
+            pool.shutdown(wait=True)
+
+    files_skipped = max(0, attempted - ok_files - failed_files)
+    if aborted_by == "deadline_exceeded" and not first_reason:
+        first_reason = f"TimeoutError: overall deadline {budget_seconds:.1f}s exceeded"
 
     diagnostics = {
         "files_attempted": attempted,
         "files_ok": ok_files,
         "files_failed": failed_files,
+        "files_skipped": files_skipped,
+        "aborted_by": aborted_by,
         "window_start_ts": timestamps[0],
         "window_end_ts": timestamps[-1],
         "reason": first_reason[:GDELT_REASON_MAX_LEN],
     }
 
     if ok_files < attempted * min_success_ratio:
-        summary = f"only {ok_files}/{attempted} GKG files succeeded"
+        if aborted_by == "deadline_exceeded":
+            summary = f"only {ok_files}/{attempted} GKG files succeeded (deadline {budget_seconds:.1f}s)"
+        elif aborted_by == "circuit_breaker":
+            summary = f"only {ok_files}/{attempted} GKG files succeeded (aborted early after {failed_files} failures)"
+        else:
+            summary = f"only {ok_files}/{attempted} GKG files succeeded"
         if first_reason:
             reason = f"{summary}; {first_reason}"
         else:
@@ -379,11 +528,26 @@ def fetch_gdelt_raw_gkg_events(
         diagnostics["reason"] = reason
         return [], "fetch_failed", diagnostics
 
+    # Collapse same canonical URL across multiple 15-min slices to the earliest slice's published_at
+    # so reruns stay idempotent under (source_id, source_url, published_at) even if later slices fail/recover.
+    by_url: dict[str, dict[str, Any]] = {}
+    for cand in candidates:
+        url = str(cand["url"])
+        prev = by_url.get(url)
+        if prev is None:
+            by_url[url] = cand
+            continue
+        cand_key = (_published_sort_key(cand["published_at"], missing_high=True), -int(cand["relevance"]), str(cand["gkg_record_id"]))
+        prev_key = (_published_sort_key(prev["published_at"], missing_high=True), -int(prev["relevance"]), str(prev["gkg_record_id"]))
+        if cand_key < prev_key:
+            by_url[url] = cand
+
+    deduped_candidates = list(by_url.values())
     # Sort descending by relevance, then descending by published_at, then ascending by url for determinism.
-    candidates.sort(
+    deduped_candidates.sort(
         key=lambda item: (
             -int(item["relevance"]),
-            -int("".join(ch for ch in str(item["published_at"]) if ch.isdigit())[:14] or "0"),
+            -_published_sort_key(item["published_at"]),
             str(item["url"]),
         )
     )
@@ -392,7 +556,7 @@ def fetch_gdelt_raw_gkg_events(
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
     cap = max(1, int(max_total_items))
-    for cand in candidates:
+    for cand in deduped_candidates:
         url = str(cand["url"])
         title_fp = _title_fingerprint(str(cand["title"]))
         if url in seen_urls or (title_fp and title_fp in seen_titles):

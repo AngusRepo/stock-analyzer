@@ -462,3 +462,212 @@ def test_upsert_quality_marks_gdelt_fetch_failed_with_reason(monkeypatch) -> Non
     assert metrics["reason"] == "only 0/96 GKG files succeeded; HTTPError: HTTP 503"
     assert metrics["files_ok"] == 0
     assert metrics["files_attempted"] == 96
+
+
+def test_gdelt_raw_gkg_circuit_breaker_and_overall_deadline_bound_calls_and_time() -> None:
+    import threading
+    import time
+
+    from services.external_evidence_runtime import fetch_gdelt_raw_gkg_events
+
+    # 1. Early-stop circuit breaker: 96 files all timing out must abort well before 96 calls
+    cb_calls = 0
+    cb_lock = threading.Lock()
+
+    def timeout_fetcher(_url: str, _headers: dict[str, str] | None) -> bytes:
+        nonlocal cb_calls
+        with cb_lock:
+            cb_calls += 1
+        raise TimeoutError("simulated socket timeout")
+
+    items, status, diag = fetch_gdelt_raw_gkg_events(
+        as_of_date="2026-12-09",
+        max_files=96,
+        max_workers=4,
+        max_total_seconds=10.0,
+        bytes_fetcher=timeout_fetcher,
+    )
+    assert items == []
+    assert status == "fetch_failed"
+    assert diag["aborted_by"] == "circuit_breaker"
+    assert diag["files_skipped"] > 0
+    assert cb_calls <= 52  # 49 failures to trip + at most 3 already in-flight
+    assert cb_calls < 96
+    assert len(diag["reason"]) <= 200
+
+    # 2. Overall wall-clock deadline: slow/hanging fetcher must return near deadline without waiting for all files
+    release = threading.Event()
+    slow_calls = 0
+    slow_lock = threading.Lock()
+
+    def hanging_fetcher(_url: str, _headers: dict[str, str] | None) -> bytes:
+        nonlocal slow_calls
+        with slow_lock:
+            slow_calls += 1
+        release.wait(timeout=5.0)
+        raise TimeoutError("late return after release")
+
+    started = time.monotonic()
+    try:
+        items_dl, status_dl, diag_dl = fetch_gdelt_raw_gkg_events(
+            as_of_date="2026-12-09",
+            max_files=24,
+            max_workers=3,
+            max_total_seconds=0.2,
+            bytes_fetcher=hanging_fetcher,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert items_dl == []
+    assert status_dl == "fetch_failed"
+    assert diag_dl["aborted_by"] == "deadline_exceeded"
+    assert slow_calls <= 3
+    assert elapsed < 1.0
+    assert "deadline" in diag_dl["reason"].lower()
+    assert len(diag_dl["reason"]) <= 200
+
+
+def test_gdelt_raw_gkg_https_zip_size_guard_and_oversized_line_skip() -> None:
+    import io
+    import zipfile
+    import pytest
+
+    from services.external_evidence_runtime import (
+        GDELT_GKG_BASE_URL,
+        parse_gdelt_gkg_zip_bytes,
+    )
+
+    assert GDELT_GKG_BASE_URL.startswith("https://")
+
+    # 1. ZipInfo.file_size guard rejects zip bombs before opening
+    big_buf = io.BytesIO()
+    with zipfile.ZipFile(big_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bomb.gkg.csv", b"A" * 4096)
+    with pytest.raises(ValueError, match="max uncompressed size"):
+        parse_gdelt_gkg_zip_bytes(big_buf.getvalue(), max_uncompressed_bytes=1024)
+
+    # 2. Oversized TSV line (> max_line_bytes) is skipped while valid lines before and after are preserved
+    row_before = _gkg_row(
+        record_id="r-before",
+        ts="20261209050000",
+        domain="reuters.com",
+        url="https://www.reuters.com/tech/tsmc-before/",
+        title="TSMC AI chip demand lifts Taiwan foundry outlook before oversized row",
+        themes="ECON_STOCKMARKET,10",
+        locations="1#Taiwan#TW#TW#23.5#121.0#TW",
+        orgs="tsmc,10",
+    )
+    row_oversized = _gkg_row(
+        record_id="r-huge",
+        ts="20261209050000",
+        domain="reuters.com",
+        url="https://www.reuters.com/tech/tsmc-huge/",
+        title="TSMC AI chip demand oversized row that must be skipped",
+        themes="ECON_STOCKMARKET,10;" + ("X" * 3000),
+        locations="1#Taiwan#TW#TW#23.5#121.0#TW",
+        orgs="tsmc,10",
+    )
+    row_after = _gkg_row(
+        record_id="r-after",
+        ts="20261209050000",
+        domain="bloomberg.com",
+        url="https://www.bloomberg.com/news/fed-after/",
+        title="Federal Reserve signals steady interest rate path as US dollar firms",
+        themes="ECON_CENTRALBANK,10;ECON_INTEREST_RATE,20",
+        locations="1#United States#US#US#38#-97#US",
+    )
+    payload = _make_gkg_zip([row_before, row_oversized, row_after])
+    parsed = parse_gdelt_gkg_zip_bytes(payload, max_line_bytes=2048, max_uncompressed_bytes=65536)
+    urls = {row["url"] for row in parsed}
+    assert urls == {
+        "https://www.reuters.com/tech/tsmc-before/",
+        "https://www.bloomberg.com/news/fed-after/",
+    }
+
+
+def test_gdelt_raw_gkg_same_url_across_slices_keeps_earliest_published_at() -> None:
+    import time
+
+    from services.external_evidence_runtime import fetch_gdelt_raw_gkg_events
+
+    shared_url = "https://www.reuters.com/tech/tsmc-cross-slice-dedup/"
+    slice_early = _make_gkg_zip([
+        _gkg_row(
+            record_id="r-early",
+            ts="20261209051500",
+            domain="reuters.com",
+            url=shared_url,
+            title="TSMC foundry expansion accelerates Taiwan AI chip production",
+            themes="ECON_STOCKMARKET,10",
+            locations="1#Taiwan#TW#TW#23.5#121.0#TW",
+            orgs="tsmc,10",
+        ),
+    ])
+    slice_late = _make_gkg_zip([
+        _gkg_row(
+            record_id="r-late",
+            ts="20261209053000",
+            domain="reuters.com",
+            url=shared_url,
+            title="TSMC foundry expansion accelerates Taiwan AI chip production",
+            themes="ECON_STOCKMARKET,10",
+            locations="1#Taiwan#TW#TW#23.5#121.0#TW",
+            orgs="tsmc,10",
+        ),
+    ])
+
+    def out_of_order_fetcher(url: str, _headers: dict[str, str] | None) -> bytes:
+        if url.endswith("051500.gkg.csv.zip"):
+            time.sleep(0.05)  # finish AFTER 05:30 to verify completion order does not matter
+            return slice_early
+        if url.endswith("053000.gkg.csv.zip"):
+            return slice_late
+        return _make_gkg_zip([])
+
+    items, status, _diag = fetch_gdelt_raw_gkg_events(
+        as_of_date="2026-12-09",
+        max_files=4,
+        max_workers=2,
+        bytes_fetcher=out_of_order_fetcher,
+    )
+    assert status == "ok"
+    assert len(items) == 1
+    assert items[0]["url"] == shared_url
+    assert items[0]["published_at"] == "2026-12-09T05:15:00Z"
+
+
+def test_build_gdelt_items_passes_now_utc_and_clamps_future_slices(monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    module = load_materializer(monkeypatch)
+    module.AS_OF_DATE = "2026-12-10"
+    monkeypatch.setenv("GDELT_RAW_MAX_FILES", "4")
+    monkeypatch.setenv("GDELT_RAW_MAX_WORKERS", "1")
+
+    captured: dict[str, Any] = {}
+
+    def spy_fetch(**kwargs: Any):
+        captured.update(kwargs)
+        return [], "no_rows", {"files_attempted": 4, "files_ok": 4, "files_failed": 0, "reason": ""}
+
+    monkeypatch.setattr(module, "fetch_gdelt_raw_gkg_events", spy_fetch)
+    module.build_gdelt_items([], {})
+    assert isinstance(captured.get("now_utc"), datetime)
+    assert captured["now_utc"].tzinfo is not None
+
+    # Verify real clamping when now_utc is 10:47 TW (02:47 UTC, before 14:00 TW / 06:00 UTC)
+    from services.external_evidence_runtime import fetch_gdelt_raw_gkg_events as real_fetch
+
+    seen_urls: list[str] = []
+    monkeypatch.setattr(
+        module,
+        "fetch_gdelt_raw_gkg_events",
+        lambda **kw: real_fetch(**{**kw, "bytes_fetcher": lambda url, _h: seen_urls.append(url) or _make_gkg_zip([])}),
+    )
+    module.build_gdelt_items([], {}, now_utc=datetime(2026, 12, 10, 2, 47, tzinfo=timezone.utc))
+    assert len(seen_urls) == 4
+    assert all(url.startswith("https://data.gdeltproject.org/gdeltv2/") for url in seen_urls)
+    assert module.LAST_GDELT_DIAGNOSTICS["window_end_ts"] == "20261210021500"
+    assert not any("20261210054500" in url for url in seen_urls)

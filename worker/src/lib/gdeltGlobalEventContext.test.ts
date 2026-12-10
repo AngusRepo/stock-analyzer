@@ -63,8 +63,8 @@ test('EXPLAIN QUERY PLAN on GDELT global event context & quality status SQL uses
       `expected indexed seek without SCAN/TEMP B-TREE, got: ${eventsDetails.join(' | ')}`,
     )
     assert.ok(
-      eventsDetails.some((detail) => /idx_external_evidence_(?:source_date|accepted)/i.test(detail) && /published_at>\?/i.test(detail)),
-      `expected indexed range seek on published_at, got: ${eventsDetails.join(' | ')}`,
+      eventsDetails.some((detail) => /idx_external_evidence_source_date/i.test(detail) && /published_at>\?/i.test(detail)),
+      `expected idx_external_evidence_source_date range seek on published_at, got: ${eventsDetails.join(' | ')}`,
     )
 
     const qualityPlan = db
@@ -167,6 +167,56 @@ test('loadGdeltGlobalEventContext distinguishes fetch_failed (讀取失敗) from
     const noRowsCtx = await loadGdeltGlobalEventContext(adapter, FIXED_NOW_MS)
     assert.equal(noRowsCtx.status, 'missing')
     assert.equal(noRowsCtx.label, '尚未匯入')
+  } finally {
+    db.close()
+  }
+})
+
+test('loadGdeltGlobalEventContext reports fetch_failed when latest quality row fails even if prior 14d events exist', async () => {
+  const { db, adapter } = createMarketDb()
+  try {
+    db.prepare(`
+      INSERT INTO external_evidence_items (
+        source_id, source_kind, title, published_at, source_url, symbols_json, themes_json,
+        allowed_use, decision_effect, source_quality_score, entity_linking_confidence,
+        spam_filter_status, accepted
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      'gdelt_events', 'gdelt_gkg_article', 'Yesterday TSMC supply chain outlook',
+      '2026-12-09T05:30:00Z', 'https://reuters.com/tsmc-prev', '["2330"]', '["global_event_pressure"]',
+      'formal_shadow', 'risk_context_only', 0.72, 0.62, 'clean', 1,
+    )
+
+    // Older failure (2026-12-08 < 2026-12-09 event) must NOT override newer successful events
+    db.prepare(`
+      INSERT INTO source_quality_metrics (
+        source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,
+        schema_drift_status, entity_link_confidence, latest_materialization, metrics_json
+      ) VALUES ('gdelt_events', 'global_event_pressure', '2026-12-08', 'fetch_failed', 1, 0, 'ok', NULL, '2026-12-08T15:15:00Z', ?)
+    `).run(JSON.stringify({ rows: 0, root_cause: 'formal_shadow_fetch_failed', reason: 'old failure' }))
+
+    const okCtx = await loadGdeltGlobalEventContext(adapter, FIXED_NOW_MS)
+    assert.equal(okCtx.status, 'ok')
+    assert.equal(okCtx.stale, false)
+    assert.equal(okCtx.eventCount, 1)
+    assert.equal(okCtx.missingReason, null)
+
+    // Newer failure (2026-12-10 >= 2026-12-09 event) MUST surface fetch_failed instead of masking as ok
+    db.prepare(`
+      INSERT INTO source_quality_metrics (
+        source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate,
+        schema_drift_status, entity_link_confidence, latest_materialization, metrics_json
+      ) VALUES ('gdelt_events', 'global_event_pressure', '2026-12-10', 'fetch_failed', 1, 0, 'ok', NULL, '2026-12-10T15:15:00Z', ?)
+    `).run(JSON.stringify({ rows: 0, root_cause: 'formal_shadow_fetch_failed', reason: 'only 0/96 GKG files succeeded; TimeoutError' }))
+
+    const failedWithStaleCtx = await loadGdeltGlobalEventContext(adapter, FIXED_NOW_MS)
+    assert.equal(failedWithStaleCtx.status, 'fetch_failed')
+    assert.equal(failedWithStaleCtx.label, '讀取失敗')
+    assert.equal(failedWithStaleCtx.date, '2026-12-10')
+    assert.equal(failedWithStaleCtx.stale, true)
+    assert.equal(failedWithStaleCtx.staleEventsDate, '2026-12-09')
+    assert.equal(failedWithStaleCtx.events.length, 1)
+    assert.equal(failedWithStaleCtx.missingReason, 'only 0/96 GKG files succeeded; TimeoutError')
   } finally {
     db.close()
   }

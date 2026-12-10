@@ -25,6 +25,8 @@ for candidate in (ROOT / "ml-controller", ROOT, Path("/app"), Path("/root")):
 
 from services.external_evidence_runtime import (  # noqa: E402
     GDELT_GKG_BASE_URL,
+    GDELT_MAX_COMPRESSED_BYTES,
+    GDELT_MAX_TOTAL_SECONDS,
     GDELT_MIN_SUCCESS_RATIO,
     GDELT_RAW_MAX_FILES,
     GDELT_REASON_MAX_LEN,
@@ -431,6 +433,7 @@ def build_gdelt_items(
     *,
     max_symbols: int = 6,
     max_total_items: int = 48,
+    now_utc: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     global LAST_GDELT_DIAGNOSTICS
     LAST_GDELT_DIAGNOSTICS = {}
@@ -442,13 +445,34 @@ def build_gdelt_items(
     max_files = max(1, min(GDELT_RAW_MAX_FILES, int(os.environ.get("GDELT_RAW_MAX_FILES", str(GDELT_RAW_MAX_FILES)))))
     max_workers = max(1, min(12, int(os.environ.get("GDELT_RAW_MAX_WORKERS", "6"))))
     timeout_seconds = max(2, int(os.environ.get("GDELT_FETCH_TIMEOUT_SECONDS", "20")))
+    max_total_seconds = max(1.0, float(os.environ.get("GDELT_RAW_MAX_TOTAL_SECONDS", str(GDELT_MAX_TOTAL_SECONDS))))
+    effective_now_utc = now_utc if now_utc is not None else datetime.now(timezone.utc)
     if max_symbols <= 0:
         return [], "disabled_max_symbols_0"
 
     def bounded_bytes_fetcher(url: str, headers: dict[str, str] | None = None) -> bytes:
+        file_deadline = time.monotonic() + float(timeout_seconds)
         req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout_seconds, context=SSL_CTX) as resp:
-            return resp.read(25_000_000)
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            chunks_buf: list[bytes] = []
+            total_bytes = 0
+            while total_bytes < GDELT_MAX_COMPRESSED_BYTES:
+                remaining = file_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"per-file read exceeded {timeout_seconds}s")
+                raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+                sock = getattr(raw_sock, "_sock", None)
+                if sock is not None and hasattr(sock, "settimeout"):
+                    try:
+                        sock.settimeout(max(0.1, remaining))
+                    except OSError:
+                        pass
+                chunk = resp.read(min(65536, GDELT_MAX_COMPRESSED_BYTES - total_bytes))
+                if not chunk:
+                    break
+                chunks_buf.append(chunk)
+                total_bytes += len(chunk)
+            return b"".join(chunks_buf)
 
     try:
         items, status, diagnostics = fetch_gdelt_raw_gkg_events(
@@ -460,7 +484,9 @@ def build_gdelt_items(
             max_total_items=max_total_items,
             min_success_ratio=GDELT_MIN_SUCCESS_RATIO,
             timeout_seconds=timeout_seconds,
+            max_total_seconds=max_total_seconds,
             max_workers=max_workers,
+            now_utc=effective_now_utc,
             bytes_fetcher=bounded_bytes_fetcher,
         )
     except Exception as exc:
@@ -469,6 +495,8 @@ def build_gdelt_items(
             "files_attempted": 0,
             "files_ok": 0,
             "files_failed": 0,
+            "files_skipped": 0,
+            "aborted_by": None,
             "reason": reason,
         }
         return [], "fetch_failed"

@@ -1,4 +1,12 @@
 import { resolveReportDeliveryChannel, type ReportDeliveryEnv } from './reportDeliveryChannel'
+import {
+  fetchTwseHolidayYear,
+  openApiRowsToTwseRows,
+  parseTwseClosures,
+  storeTwseHolidaySchedule,
+  twseHolidayScheduleCacheKey,
+  type TwseHolidayScheduleCache,
+} from './twseHolidayCalendar'
 
 type SchedulerPolicyKind = 'trading_day' | 'trading_week' | 'maintenance' | 'research' | 'queue'
 
@@ -264,62 +272,46 @@ export function getSchedulerTaskPolicy(task: string): SchedulerTaskPolicy {
   return TASK_POLICIES[task] ?? DEFAULT_POLICY
 }
 
-interface TwseHolidayScheduleCache {
-  schemaVersion: 'twse-holiday-schedule-v2'
-  dates: string[]
-  loadedAt: string
-  source: 'twse.openapi.holidaySchedule'
-}
-
 export function parseTwseHolidayDates(
   rows: Array<{ Name?: string; Date?: string; Description?: string }>,
   year: number,
 ): string[] {
-  return [...new Set(rows.flatMap((row) => {
-    const raw = String(row.Date ?? '').trim()
-    const text = `${row.Name ?? ''} ${row.Description ?? ''}`
-    if (!/^\d{7}$/.test(raw)) return []
-    const gregorianYear = Number(raw.slice(0, 3)) + 1911
-    if (gregorianYear !== year) return []
-    if (/\u958b\u59cb\u4ea4\u6613|\u6700\u5f8c\u4ea4\u6613\u65e5/.test(text)) return []
-    // \u653e\u5047 / \u7121\u4ea4\u6613 / \u505c\u6b62\u4ea4\u6613 / \u88dc\u5047 (a weekend holiday moved onto a weekday).
-    if (!/\u653e\u5047|\u7121\u4ea4\u6613|\u505c\u6b62\u4ea4\u6613|\u88dc\u5047/.test(text)) return []
-    return [`${gregorianYear}-${raw.slice(3, 5)}-${raw.slice(5, 7)}`]
-  }))].sort()
+  return parseTwseClosures(openApiRowsToTwseRows(rows), year).map((row) => row.date)
 }
 
+// Both sources down: retry soon, but not on every call (same window as the ad-hoc feed).
+const TWSE_HOLIDAY_SCHEDULE_UNAVAILABLE_TTL_SECONDS = 180
+export const twseHolidayScheduleUnavailableKey = (year: number) => `market:twse_holiday_schedule_unavailable:v2:${year}`
+
+/**
+ * The year's validated TWSE closure dates, or null when unknown. A recent load failure is
+ * remembered for a few minutes and returns null without refetching, so strict callers still fail closed.
+ */
 async function loadTwseHolidaySchedule(
   kv: KVNamespace,
   year: number,
 ): Promise<TwseHolidayScheduleCache | null> {
-  const cacheKey = `market:twse_holiday_schedule:v2:${year}`
-  const cached = await kv.get(cacheKey, 'json') as TwseHolidayScheduleCache | null
+  const cached = await kv.get(twseHolidayScheduleCacheKey(year), 'json') as TwseHolidayScheduleCache | null
+  // A real year always has closures: an empty list (the 12/1 poisoning) is a miss, not a calendar.
   if (
     cached?.schemaVersion === 'twse-holiday-schedule-v2' &&
-    Array.isArray(cached.dates)
+    Array.isArray(cached.dates) &&
+    cached.dates.length > 0
   ) {
     return cached
   }
   if (typeof kv.put !== 'function') return null
+  const unavailableKey = twseHolidayScheduleUnavailableKey(year)
+  if (await kv.get(unavailableKey)) return null
   try {
-    const response = await fetch('https://openapi.twse.com.tw/v1/holidaySchedule/holidaySchedule', {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(5000),
-    })
-    if (!response.ok) throw new Error(`twse_holiday_http_${response.status}`)
-    const rows = await response.json() as Array<{ Name?: string; Date?: string; Description?: string }>
-    if (!Array.isArray(rows) || rows.length === 0) throw new Error('twse_holiday_payload_empty')
-    const dates = parseTwseHolidayDates(rows, year)
-    const schedule: TwseHolidayScheduleCache = {
-      schemaVersion: 'twse-holiday-schedule-v2',
-      dates: [...new Set(dates)].sort(),
-      loadedAt: new Date().toISOString(),
-      source: 'twse.openapi.holidaySchedule',
-    }
-    await kv.put(cacheKey, JSON.stringify(schedule), { expirationTtl: 7 * 86400 })
-    return schedule
+    // Year-explicit and validated: an empty or wrong-year calendar is never cached.
+    const result = await fetchTwseHolidayYear(year)
+    if (result.status !== 'ok') throw new Error(`twse_holiday_${result.status}:${result.reason}`)
+    return await storeTwseHolidaySchedule(kv, result)
   } catch (error) {
     console.warn(`[schedulerPolicy] TWSE holiday schedule unavailable for year=${year}:`, error)
+    await kv.put(unavailableKey, new Date().toISOString(), { expirationTtl: TWSE_HOLIDAY_SCHEDULE_UNAVAILABLE_TTL_SECONDS })
+      .catch((cacheError) => console.warn(`[schedulerPolicy] holiday schedule negative cache write failed year=${year}:`, cacheError))
     return null
   }
 }

@@ -45,6 +45,32 @@ def test_next_session_requires_official_nonstale_calendar_and_respects_holiday()
         next_session('2026-09-07', kv_read=calendar, now=NOW + timedelta(days=8))
 
 
+def source_calendar(source, loaded_at=NOW):
+    def read(key):
+        if key.startswith('market:twse_holiday_schedule:'):
+            return json.dumps({'schemaVersion': 'twse-holiday-schedule-v2', 'source': source,
+                               'dates': ['2026-09-08'], 'loadedAt': loaded_at.isoformat()})
+        return None
+    return read
+
+
+def test_next_session_accepts_rwd_holiday_loader_source():
+    assert next_session('2026-09-07', kv_read=source_calendar('twse.rwd.holidaySchedule'), now=NOW)[0] == '2026-09-09'
+
+
+def test_next_session_rejects_unknown_holiday_source():
+    for source in ('twse.unknown.holidaySchedule', None, ''):
+        with pytest.raises(ValueError, match='invalid_or_stale'):
+            next_session('2026-09-07', kv_read=source_calendar(source), now=NOW)
+
+
+def test_next_session_rejects_stale_or_future_rwd_calendar():
+    with pytest.raises(ValueError, match='invalid_or_stale'):
+        next_session('2026-09-07', kv_read=source_calendar('twse.rwd.holidaySchedule'), now=NOW + timedelta(days=7, seconds=1))
+    with pytest.raises(ValueError, match='invalid_or_stale'):
+        next_session('2026-09-07', kv_read=source_calendar('twse.rwd.holidaySchedule', NOW + timedelta(seconds=1)), now=NOW)
+
+
 def test_weekend_registration_keeps_real_frozen_parent_causality_and_cannot_rescue_old_predictions():
     db = DB()
     friday = datetime(2026, 9, 4, 14, tzinfo=timezone.utc)

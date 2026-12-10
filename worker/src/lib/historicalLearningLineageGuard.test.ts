@@ -76,7 +76,7 @@ void (async () => {
     get: async (key: string) => key === 'market:twse_holiday_schedule:v2:2026'
       ? {
           schemaVersion: 'twse-holiday-schedule-v2',
-          dates: [],
+          dates: ['2026-01-01'],
           loadedAt: '2026-07-18T00:00:00Z',
           source: 'twse.openapi.holidaySchedule',
         }

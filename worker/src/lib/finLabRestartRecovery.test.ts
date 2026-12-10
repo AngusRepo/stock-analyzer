@@ -234,7 +234,7 @@ test('B3-6: only the official market summary missing hands off to the continuati
 test('B3-7: a forced historical replay re-arms the stage instead of returning a superseded no-op', async (t) => {
   const f = await fixture(t, { chipMissing: true })
   await f.seedStage('finlab_market', 'error', 3)
-  f.kvSet('market:twse_holiday_schedule:v2:2026', { schemaVersion: 'twse-holiday-schedule-v2', dates: [] })
+  f.kvSet('market:twse_holiday_schedule:v2:2026', { schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'] })
   f.clock(at('01:00', '2026-10-30'))
   // The re-armed continuation really runs; past the cutoff the missing serving data ends the date terminal.
   assert.match(await runDailyUpdate(f.env, true, date), /^failed: finlab_continuation_cutoff_terminal: .*chip latest=2026-10-28/)

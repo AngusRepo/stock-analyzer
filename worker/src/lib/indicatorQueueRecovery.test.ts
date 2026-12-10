@@ -6,9 +6,12 @@ import {
   recordIndicatorQueueMessageFailure,
   runIndicatorQueueRecoveryWatchdog,
 } from './indicatorQueueRecovery'
+import { classifySchedulerRunSummary } from './schedulerRunLogger'
 
 class FakeKv {
-  values = new Map<string, string>()
+  values = new Map<string, string>([
+    ['market:twse_holiday_schedule:v2:2026', JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: ['2026-01-01'] })],
+  ])
   // Ops D1 shard ledger rows (scheduler_locks lock_key); KV done markers are not the count.
   ledger = new Set<string>()
 
@@ -279,7 +282,9 @@ test('watchdog: exhaustion alerts once; later ticks neither rewrite evening-chai
   kv.values.delete(`scheduler:run:evening-chain:${watchdogDate}`)
   const indicatorBefore = kv.values.get(`scheduler:run:indicator-queue:${watchdogDate}`)
   const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
-  assert.match(summary, /^skipped: .*exhausted already reported/)
+  assert.match(summary, /^status=error indicator queue watchdog exhausted \(already alerted\) for /)
+  assert.equal(classifySchedulerRunSummary(summary), 'error')
+  assert.equal(JSON.parse(String(await kv.get(`scheduler:run:indicator-queue-watchdog:${watchdogDate}`))).status, 'error')
   assert.equal(await kv.get(`scheduler:run:evening-chain:${watchdogDate}`), null)
   assert.equal(kv.values.get(`scheduler:run:indicator-queue:${watchdogDate}`), indicatorBefore)
 })
@@ -311,4 +316,109 @@ test('watchdog: shards a pre-ledger Worker finished (KV marker only) are adopted
     assert.equal(sent.length, 0, 'no finalize_update the finalizer could not confirm')
     assert.deepEqual(batches[0].map((message: any) => message.body.shardIndex), [3])
   }
+})
+
+// ── Card #83 indicator-queue-watchdog red-light tests (Design §1.2 (a)–(g)) ──
+
+async function withFixedNow<T>(isoUtc: string, fn: () => Promise<T>): Promise<T> {
+  const prev = Date.now
+  Date.now = () => Date.parse(isoUtc)
+  try {
+    return await fn()
+  } finally {
+    Date.now = prev
+  }
+}
+
+test('Card #83 IQ-1 (a): trading day past expected_by (23:30 TW) with missing receipt reports error', async () => {
+  await withFixedNow('2026-12-09T15:30:00Z', async () => { // TW Wed 2026-12-09 23:30
+    const kv = new FakeKv()
+    const { env } = fakeEnv(kv)
+    const summary = await runIndicatorQueueRecoveryWatchdog(env, '2026-12-09')
+    assert.equal(
+      summary,
+      'status=error indicator queue receipt missing past expected_by for 2026-12-09; expected_by=23:00; evening_chain=missing',
+    )
+    assert.equal(classifySchedulerRunSummary(summary), 'error')
+    assert.equal(JSON.parse(String(await kv.get('scheduler:run:indicator-queue-watchdog:2026-12-09'))).status, 'error')
+  })
+})
+
+test('Card #83 IQ-1 (b): before expected_by (22:30 TW) with missing receipt stays skipped', async () => {
+  await withFixedNow('2026-12-09T14:30:00Z', async () => { // TW Wed 2026-12-09 22:30 (< 23:00)
+    const kv = new FakeKv()
+    const { env } = fakeEnv(kv)
+    const summary = await runIndicatorQueueRecoveryWatchdog(env, '2026-12-09')
+    assert.equal(summary, 'skipped: indicator queue receipt missing for 2026-12-09')
+    assert.equal(classifySchedulerRunSummary(summary), 'skipped')
+    assert.equal(JSON.parse(String(await kv.get('scheduler:run:indicator-queue-watchdog:2026-12-09'))).status, 'skipped')
+  })
+})
+
+test('Card #83 IQ-1 (c): holiday date with missing receipt past expected_by stays skipped', async () => {
+  await withFixedNow('2026-12-09T15:30:00Z', async () => { // TW Wed 2026-12-09 23:30
+    const kv = new FakeKv()
+    kv.values.set('holiday:2026-12-09', '1')
+    const { env } = fakeEnv(kv)
+    const summary = await runIndicatorQueueRecoveryWatchdog(env, '2026-12-09')
+    assert.equal(summary, 'skipped: indicator queue receipt missing for 2026-12-09')
+    assert.equal(classifySchedulerRunSummary(summary), 'skipped')
+    assert.equal(JSON.parse(String(await kv.get('scheduler:run:indicator-queue-watchdog:2026-12-09'))).status, 'skipped')
+  })
+})
+
+test('Card #83 IQ-2 (d): after midnight (00:30 TW) with no runDate checks prior calendar day and reports error', async () => {
+  await withFixedNow('2026-12-10T16:30:00Z', async () => { // TW Fri 2026-12-11 00:30
+    const kv = new FakeKv()
+    const { env } = fakeEnv(kv)
+    const summary = await runIndicatorQueueRecoveryWatchdog(env)
+    assert.equal(
+      summary,
+      'status=error indicator queue receipt missing past expected_by for 2026-12-10; expected_by=23:00; evening_chain=missing',
+    )
+    assert.equal(classifySchedulerRunSummary(summary), 'error')
+    assert.equal(JSON.parse(String(await kv.get('scheduler:run:indicator-queue-watchdog:2026-12-10'))).status, 'error')
+  })
+})
+
+test('Card #83 IQ-3 (e): repeat recovery (recoveries=3) reports error previous_recovery_incomplete and still sends batch', async () => {
+  const kv = new FakeKv()
+  kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
+  kv.values.set(`${watchdogPrefix}:watchdog-recoveries`, '3')
+  markShardDone(kv, watchdogDate, watchdogRunId, 0)
+  markShardDone(kv, watchdogDate, watchdogRunId, 1)
+  const { env, batches } = fakeEnv(kv)
+  const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
+  assert.match(summary, /^status=error previous_recovery_incomplete indicator queue stale shards re-enqueued for 2026-11-04;.*recovery=4\/6/)
+  assert.equal(classifySchedulerRunSummary(summary), 'error')
+  assert.equal(JSON.parse(String(await kv.get(`scheduler:run:indicator-queue-watchdog:${watchdogDate}`))).status, 'error')
+  assert.equal(batches.length, 1, 'repeat recovery must still re-enqueue missing shards')
+  assert.deepEqual(batches[0].map((m: any) => m.body.shardIndex), [2, 3])
+})
+
+test('Card #83 IQ-3 (f): first recovery (recoveries=0) reports triggered', async () => {
+  const kv = new FakeKv()
+  kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
+  for (let shard = 0; shard < 4; shard++) markShardDone(kv, watchdogDate, watchdogRunId, shard)
+  const { env, sent } = fakeEnv(kv)
+  const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
+  assert.match(summary, /^status=triggered indicator finalizer re-enqueued for 2026-11-04;.*recovery=1\/6/)
+  assert.equal(classifySchedulerRunSummary(summary), 'triggered')
+  assert.equal(JSON.parse(String(await kv.get(`scheduler:run:indicator-queue-watchdog:${watchdogDate}`))).status, 'triggered')
+  assert.equal(sent.length, 1)
+})
+
+test('Card #83 IQ-4 (g): already-alerted exhausted stays error without throwing or rewriting indicator-queue/evening-chain KV', async () => {
+  const kv = new FakeKv()
+  kv.values.set(`scheduler:run:indicator-queue:${watchdogDate}`, JSON.stringify(watchdogStaleReceipt))
+  kv.values.set(`${watchdogPrefix}:watchdog-exhausted`, '2026-11-04T16:00:00.000Z')
+  const indicatorBefore = kv.values.get(`scheduler:run:indicator-queue:${watchdogDate}`)
+  const { env, sent, batches } = fakeEnv(kv)
+  const summary = await runIndicatorQueueRecoveryWatchdog(env, watchdogDate)
+  assert.equal(summary, `status=error indicator queue watchdog exhausted (already alerted) for ${watchdogDate}; run_id=${watchdogRunId}`)
+  assert.equal(classifySchedulerRunSummary(summary), 'error')
+  assert.equal(JSON.parse(String(await kv.get(`scheduler:run:indicator-queue-watchdog:${watchdogDate}`))).status, 'error')
+  assert.equal(kv.values.get(`scheduler:run:indicator-queue:${watchdogDate}`), indicatorBefore)
+  assert.equal(await kv.get(`scheduler:run:evening-chain:${watchdogDate}`), null)
+  assert.equal(sent.length + batches.length, 0)
 })

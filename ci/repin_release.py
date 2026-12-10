@@ -134,7 +134,10 @@ def lockfile_esbuild_version(source: Path) -> str:
     lock_path = source / 'worker' / 'package-lock.json'
     if not lock_path.is_file():
         raise RepinError('esbuild_version_differs_from_lockfile', 'package_lock_missing')
-    data = json.loads(lock_path.read_text(encoding='utf-8'))
+    try:
+        data = json.loads(lock_path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise RepinError('esbuild_version_differs_from_lockfile', 'package_lock_invalid_json') from exc
     packages = data.get('packages') if isinstance(data, dict) else None
     entry = packages.get(ESBUILD_LOCKFILE_KEY) if isinstance(packages, dict) else None
     version = entry.get('version') if isinstance(entry, dict) else None
@@ -147,7 +150,10 @@ def installed_esbuild_version(node_modules_dir: Path) -> str:
     pkg_path = node_modules_dir / 'esbuild' / 'package.json'
     if not pkg_path.is_file():
         raise RepinError('esbuild_version_differs_from_lockfile', 'node_modules_esbuild_missing')
-    data = json.loads(pkg_path.read_text(encoding='utf-8'))
+    try:
+        data = json.loads(pkg_path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise RepinError('esbuild_version_differs_from_lockfile', 'installed_esbuild_invalid_json') from exc
     version = data.get('version') if isinstance(data, dict) else None
     if not isinstance(version, str) or not version.strip():
         raise RepinError('esbuild_version_differs_from_lockfile', 'installed_esbuild_version_missing')
@@ -204,7 +210,7 @@ def build_native_bundle(
         if created_symlink and nm_path.is_symlink():
             nm_path.unlink()
         if created_symlink:
-            dirty = admission.git(source, 'status', '--porcelain', '--untracked-files=no')
+            dirty = admission.git(source, 'status', '--porcelain')
             if dirty:
                 raise RepinError('source_dirty_after_bundle')
 
@@ -230,8 +236,8 @@ def run_preflight(
         raise RepinError('out_inside_source')
     if out.exists():
         raise RepinError('out_already_exists')
-    if admission.git(source, 'status', '--porcelain', '--untracked-files=no'):
-        raise RepinError('tracked_source_dirty')
+    if admission.git(source, 'status', '--porcelain'):
+        raise RepinError('source_tree_dirty')
     branch = admission.git(source, 'branch', '--show-current')
     if not branch:
         raise RepinError('source_not_on_branch')
@@ -262,7 +268,7 @@ def _admission_argv(
 ) -> list[str]:
     argv = [
         deps.python,
-        str(ROOT / 'tools' / 'release' / 'release.py'),
+        str(source / 'tools' / 'release' / 'release.py'),
         'admission',
         '--new-grant',
         '--no-publish',
@@ -271,7 +277,7 @@ def _admission_argv(
         '--expected-live-source', live,
         '--new-native-bundle', str(bundle_path),
         '--release-id', release_id,
-        '--authorization', auth_text,
+        f'--authorization={auth_text}',
         '--review', review,
     ]
     if policy_chain is not None:
@@ -462,6 +468,17 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
 
+def _write_subprocess_log(path: Path, proc: subprocess.CompletedProcess[str]) -> None:
+    """Persist subprocess stdout/stderr under <out>/logs/ without echoing secrets or grants to stdout."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = (
+        f'returncode={proc.returncode}\n'
+        f'--- stdout ---\n{proc.stdout or ""}\n'
+        f'--- stderr ---\n{proc.stderr or ""}\n'
+    )
+    path.write_text(body, encoding='utf-8')
+
+
 def _render_pr_section(
     *,
     release_id: str,
@@ -550,6 +567,7 @@ def run_prepare(
         prior_dir=prior_dir,
     )
     proc = deps.run_admission(argv, source)
+    _write_subprocess_log(out / 'logs' / 'admission.log', proc)
     if proc.returncode != 0:
         raise RepinError('admission_failed', f'returncode={proc.returncode}')
 
@@ -624,6 +642,11 @@ def _load_prepare_expectations(prepare_out: Path) -> tuple[dict[str, Any], str]:
     summary = _load_json_or_none(summary_path)
     if not isinstance(summary, dict):
         raise RepinError('prepare_summary_missing')
+    if summary.get('passed') is not True:
+        raise RepinError('prepare_summary_not_passed')
+    commit_sha = summary.get('commit_sha')
+    if not isinstance(commit_sha, str) or not commit_sha.strip():
+        raise RepinError('prepare_commit_missing')
     bundle_file = prepare_out / 'bundle' / 'native-paper.cjs'
     if bundle_file.is_file():
         expected_bundle_sha = admission.sha(bundle_file.read_bytes())
@@ -663,6 +686,8 @@ def run_formal(
     remote_main = deps.remote_main_sha(source)
     if not remote_main or head != remote_main:
         raise RepinError('head_not_origin_main', f'head={head} origin_main={remote_main}')
+    if policy_chain is not None and workspace_root is None:
+        raise RepinError('workspace_root_required_for_policy_chain')
 
     prepare_summary, prepare_bundle_sha = _load_prepare_expectations(prepare_out)
     behavior = _load_json_or_none(source / admission.MANIFEST_PATHS[0])
@@ -725,6 +750,7 @@ def run_formal(
         prior_dir=prior_dir,
     )
     proc = deps.run_admission(argv, source)
+    _write_subprocess_log(out / 'logs' / 'admission.log', proc)
     if proc.returncode != 0:
         raise RepinError('admission_failed', f'returncode={proc.returncode}')
 
@@ -740,11 +766,20 @@ def run_formal(
     )
 
     if policy_chain is not None:
+        assert workspace_root is not None
         resolved_chain_dir = (chain_dir or policy_chain.parent).resolve()
-        resolved_workspace = (workspace_root or ROOT).resolve()
+        resolved_workspace = workspace_root.resolve()
+        chain_in_dir = resolved_chain_dir / 'policy-chain.json'
+        if not chain_in_dir.is_file():
+            raise RepinError('policy_chain_missing_in_chain_dir')
+        receipt_obj = _load_json_or_none(out / 'admission' / 'admission-receipt.json') or {}
+        expected_chain_sha = receipt_obj.get('policy_chain_sha256')
+        if isinstance(expected_chain_sha, str) and expected_chain_sha:
+            if admission.sha(chain_in_dir.read_bytes()) != expected_chain_sha:
+                raise RepinError('policy_chain_sha256_mismatch')
         grant_argv = [
             deps.python,
-            str(ROOT / 'tools' / 'activate_l4_policy.py'),
+            str(source / 'tools' / 'activate_l4_policy.py'),
             'grant',
             '--workspace-root', str(resolved_workspace),
             '--out', str(resolved_chain_dir),
@@ -756,9 +791,25 @@ def run_formal(
             'NATIVE_PAPER_RUNNER': str((out / 'admission' / 'native-paper.cjs').resolve()),
         }
         grant_proc = deps.run_policy_grant(grant_argv, grant_env, source)
-        src_grants = resolved_chain_dir / 'policy-grants.json'
+        _write_subprocess_log(out / 'logs' / 'policy-grant.log', grant_proc)
         dst_grants = out / 'admission' / 'policy-grants.json'
-        if grant_proc.returncode == 0 and src_grants.is_file():
+        if grant_proc.returncode != 0:
+            if dst_grants.exists():
+                dst_grants.unlink()
+            summary = {
+                'stage': 'formal',
+                'release_id': resolved_release_id,
+                'source_head': head,
+                'passed': False,
+                'failed_checks': ['policy_grant_failed'],
+                'checks': {**checks, 'policy_grants': False},
+                'prepare_bundle_sha256': prepare_bundle_sha,
+                **meta,
+            }
+            _write_json(out / 'formal-summary.json', summary)
+            raise RepinError('policy_grant_failed', f'returncode={grant_proc.returncode}')
+        src_grants = resolved_chain_dir / 'policy-grants.json'
+        if src_grants.is_file():
             shutil.copy2(src_grants, dst_grants)
 
     checks['manifest_diff_empty'] = _check_manifest_diff_empty(source)
@@ -872,6 +923,13 @@ def main(argv: list[str] | None = None, *, deps: Deps | None = None) -> int:
         print(err.code, file=sys.stderr)
         if err.detail:
             print(err.detail, file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as exc:
+        print('subprocess_failed', file=sys.stderr)
+        print(f'returncode={exc.returncode}', file=sys.stderr)
+        return 1
+    except json.JSONDecodeError:
+        print('invalid_json', file=sys.stderr)
         return 1
 
 

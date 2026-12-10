@@ -123,6 +123,7 @@ class RepinHarness:
                 'node_modules/esbuild': {'version': lockfile_esbuild},
             },
         }
+        self._write_repo_file('.gitignore', 'worker/node_modules/\n')
         self._write_repo_file(BEHAVIOR_REL, json.dumps(behavior, indent=2) + '\n')
         self._write_repo_file(SOURCE_REL, json.dumps(source_manifest, indent=2) + '\n')
         self._write_repo_file('worker/package-lock.json', json.dumps(lockfile, indent=2) + '\n')
@@ -170,6 +171,8 @@ class RepinHarness:
         self.receipt_bundle_sha_override: str | None = None
         self.policy_grants_to_write: list[dict[str, Any]] | None = None
         self.skip_policy_grant_copy: bool = False
+        self.policy_grant_returncode: int = 0
+        self.policy_grant_stderr: str = ''
 
     def _write_repo_file(self, rel: str, content: str) -> None:
         path = self.repo / rel
@@ -198,8 +201,13 @@ class RepinHarness:
         args_map: dict[str, str] = {}
         i = 0
         while i < len(argv):
-            if argv[i].startswith('--') and i + 1 < len(argv) and not argv[i + 1].startswith('--'):
-                args_map[argv[i]] = argv[i + 1]
+            token = argv[i]
+            if token.startswith('--') and '=' in token:
+                k, v = token.split('=', 1)
+                args_map[k] = v
+                i += 1
+            elif token.startswith('--') and i + 1 < len(argv) and not argv[i + 1].startswith('--'):
+                args_map[token] = argv[i + 1]
                 i += 2
             else:
                 i += 1
@@ -253,6 +261,12 @@ class RepinHarness:
             json.dumps({'observed_at': OBSERVED_AT_TW_1600, 'source_sha': live}, indent=2) + '\n',
             encoding='utf-8',
         )
+        policy_chain_arg = args_map.get('--policy-chain')
+        policy_chain_sha = (
+            _sha(Path(policy_chain_arg).read_bytes())
+            if policy_chain_arg and Path(policy_chain_arg).is_file()
+            else None
+        )
         receipt = {
             'mode': 'new-grant',
             'status': 'local_only_prepared_not_published',
@@ -264,6 +278,7 @@ class RepinHarness:
             'native_owner': NEW_OWNER,
             'native_bundle_sha256': self.receipt_bundle_sha_override or bundle_sha,
             'policy_keys': list(self.policy_keys),
+            'policy_chain_sha256': policy_chain_sha,
             'grant_size': {'bytes': 14_700_000, 'over_warn': self.over_warn},
         }
         (adm_dir / 'admission-receipt.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
@@ -273,6 +288,13 @@ class RepinHarness:
         self, argv: list[str], env: dict[str, str], cwd: Path
     ) -> subprocess.CompletedProcess[str]:
         self.policy_grant_calls.append((list(argv), dict(env)))
+        if self.policy_grant_returncode != 0:
+            return subprocess.CompletedProcess(
+                argv,
+                self.policy_grant_returncode,
+                stdout='',
+                stderr=self.policy_grant_stderr or 'grant validation failed\n',
+            )
         out_idx = argv.index('--out') + 1
         chain_dir = Path(argv[out_idx])
         if not self.skip_policy_grant_copy:
@@ -414,18 +436,23 @@ def test_formal_happy_path_reads_manifest_auth_and_stages_policy_grants(tmp_path
     captured = capsys.readouterr()
     assert rc == 0, captured.err
 
-    # Auth passed to admission came verbatim from committed HEAD behavior manifest
+    # F1: Both admission and policy-grant subprocesses MUST come from --source (merged main), NOT ROOT
+    assert h.repo.resolve() != repin_release.ROOT.resolve()
     assert len(h.admission_argvs) == 1
-    auth_idx = h.admission_argvs[0].index('--authorization') + 1
-    assert h.admission_argvs[0][auth_idx] == AUTH_TEXT
+    assert h.admission_argvs[0][1] == str((h.repo / 'tools' / 'release' / 'release.py').resolve())
+    # Auth passed to admission came verbatim from committed HEAD behavior manifest using --authorization=...
+    assert f'--authorization={AUTH_TEXT}' in h.admission_argvs[0]
 
-    # Policy grant tool invoked with NATIVE_PAPER_RUNNER pointing to admission bundle, copied into admission dir
+    # Policy grant tool invoked from --source with NATIVE_PAPER_RUNNER pointing to admission bundle
     assert len(h.policy_grant_calls) == 1
     grant_argv, grant_env = h.policy_grant_calls[0]
+    assert grant_argv[1] == str((h.repo / 'tools' / 'activate_l4_policy.py').resolve())
     assert 'grant' in grant_argv
     assert grant_env['NATIVE_PAPER_RUNNER'] == str((formal_out / 'admission' / 'native-paper.cjs').resolve())
     staged_grants = json.loads((formal_out / 'admission' / 'policy-grants.json').read_text(encoding='utf-8'))
     assert len(staged_grants) == 1
+    assert (formal_out / 'logs' / 'admission.log').is_file()
+    assert (formal_out / 'logs' / 'policy-grant.log').is_file()
 
     summary = json.loads((formal_out / 'formal-summary.json').read_text(encoding='utf-8'))
     assert summary['passed'] is True
@@ -882,3 +909,198 @@ def test_formal_authorization_file_mismatch_fails_before_admission(tmp_path, mon
     assert rc != 0
     assert capsys.readouterr().err.splitlines()[0] == 'auth_manifest_exact'
     assert h.admission_argvs == []
+
+
+def test_formal_policy_chain_requires_workspace_root(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, policy_keys=[NEW_KEY + '-p1'])
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+
+    chain_dir = tmp_path / 'chain-missing-ws'
+    chain_dir.mkdir()
+    chain_file = chain_dir / 'policy-chain.json'
+    chain_file.write_text('[{"activation": {}}]\n', encoding='utf-8')
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-no-ws'),
+            '--prepare-out', str(prep_out),
+            '--policy-chain', str(chain_file),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'workspace_root_required_for_policy_chain'
+    assert h.admission_argvs == []
+
+
+def test_formal_policy_grant_nonzero_fails_with_log_and_no_policy_grants(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, policy_keys=[NEW_KEY + '-p1'])
+    prep_out = h.prepare_and_merge_to_main()
+
+    chain_dir = tmp_path / 'chain-fail'
+    chain_dir.mkdir()
+    chain_file = chain_dir / 'policy-chain.json'
+    chain_file.write_text('[{"activation": {}}]\n', encoding='utf-8')
+    # Pre-seed a stale policy-grants.json in chain_dir to verify failed grant NEVER copies it
+    (chain_dir / 'policy-grants.json').write_text('[{"stale": true}]\n', encoding='utf-8')
+    h.policy_grant_returncode = 1
+    h.policy_grant_stderr = 'RuntimeError: policy_grant_signature_mismatch\n'
+    formal_out = tmp_path / 'formal-grant-fail'
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(formal_out),
+            '--prepare-out', str(prep_out),
+            '--policy-chain', str(chain_file),
+            '--chain-dir', str(chain_dir),
+            '--workspace-root', str(tmp_path),
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'policy_grant_failed'
+    assert not (formal_out / 'admission' / 'policy-grants.json').exists()
+    assert (formal_out / 'logs' / 'admission.log').is_file()
+    grant_log = (formal_out / 'logs' / 'policy-grant.log').read_text(encoding='utf-8')
+    assert 'returncode=1' in grant_log
+    assert 'policy_grant_signature_mismatch' in grant_log
+
+
+def test_preflight_rejects_untracked_file(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    (h.repo / '.DS_Store').write_text('stray\n', encoding='utf-8')
+    out_dir = tmp_path / 'out-untracked'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'source_tree_dirty'
+    assert not out_dir.exists()
+    assert h.admission_argvs == []
+
+
+def test_prepare_authorization_starting_with_dash_uses_equals_syntax(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    dash_auth = '- go, release repin-20261210 approved'
+    h.auth_file.write_bytes(dash_auth.encode('utf-8'))
+    out_dir = tmp_path / 'out-dash-auth'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    assert rc == 0, capsys.readouterr().err
+    assert f'--authorization={dash_auth}' in h.admission_argvs[0]
+    assert (out_dir / 'logs' / 'admission.log').is_file()
+
+
+def test_main_handles_corrupt_lockfile_json_without_traceback(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    (h.repo / 'worker' / 'package-lock.json').write_text('{not valid json', encoding='utf-8')
+    _git(h.repo, 'commit', '-qam', 'corrupt lockfile')
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'out-bad-json'),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'esbuild_version_differs_from_lockfile'
+    assert 'Traceback' not in captured.err
+
+
+def test_formal_rejects_failed_or_uncommitted_prepare_summary(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+    summary_path = prep_out / 'repin-summary.json'
+    orig_summary = json.loads(summary_path.read_text(encoding='utf-8'))
+
+    # 1. passed=False in prepare summary
+    bad_passed = {**orig_summary, 'passed': False}
+    summary_path.write_text(json.dumps(bad_passed) + '\n', encoding='utf-8')
+    rc1 = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-prep-failed'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc1 != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'prepare_summary_not_passed'
+    assert h.admission_argvs == []
+
+    # 2. Missing commit_sha in prepare summary (prepare ran without --commit)
+    no_commit = {k: v for k, v in orig_summary.items() if k != 'commit_sha'}
+    summary_path.write_text(json.dumps(no_commit) + '\n', encoding='utf-8')
+    rc2 = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-prep-uncommitted'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc2 != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'prepare_commit_missing'
+    assert h.admission_argvs == []
+
+
+def test_formal_rejects_mismatched_chain_dir_policy_chain_sha256(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, policy_keys=[NEW_KEY + '-p1'])
+    prep_out = h.prepare_and_merge_to_main()
+
+    chain_a = tmp_path / 'chain-a'
+    chain_b = tmp_path / 'chain-b'
+    chain_a.mkdir()
+    chain_b.mkdir()
+    (chain_a / 'policy-chain.json').write_text('[{"activation": {"v": 1}}]\n', encoding='utf-8')
+    (chain_b / 'policy-chain.json').write_text('[{"activation": {"v": 2}}]\n', encoding='utf-8')
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-chain-mismatch'),
+            '--prepare-out', str(prep_out),
+            '--policy-chain', str(chain_a / 'policy-chain.json'),
+            '--chain-dir', str(chain_b),
+            '--workspace-root', str(tmp_path),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'policy_chain_sha256_mismatch'
+    assert h.policy_grant_calls == []

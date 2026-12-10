@@ -1349,3 +1349,223 @@ def test_release_idle_executions_and_inventory_reads_go_through_the_retrying_rea
     assert 'read_json(client, BASE' in inspect.getsource(idle.running_executions)
     inventory = inspect.getsource(guard.inventory)
     assert 'raise_for_status' not in inventory and inventory.count('read_json(client, BASE') == 2
+
+
+# E9-e: bounded retry for transient read-only /health reads within the 22:25 TW start deadline.
+def test_health_read_retries_only_transient_answers():
+    import httpx
+    replies = iter([
+        {'http_status': 503, 'body': 'unavailable'},
+        httpx.ConnectError('reset'),
+        {'http_status': 200, 'body': {'status': 'ok', 's': 1}},
+    ])
+    pauses, timeouts = [], []
+
+    def fetch(timeout):
+        timeouts.append(timeout)
+        value = next(replies)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    reads = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=pauses.append)
+    assert reads.require_200(fetch, 'worker_health_unavailable') == {'status': 'ok', 's': 1}
+    assert pauses == [5.0, 10.0]
+    assert runtime_context.HEALTH_READ_TIMEOUT_S == 40.0
+    assert timeouts == [runtime_context.HEALTH_READ_TIMEOUT_S] * 3
+    assert reads.records == [
+        {'label': 'worker_health_unavailable', 'attempt': 1, 'http_status': 503},
+        {'label': 'worker_health_unavailable', 'attempt': 2, 'error_type': 'ConnectError'},
+    ]
+    for first in (429, 500, 502, 504, httpx.ReadTimeout('slow')):
+        seq = iter([first if isinstance(first, Exception) else {'http_status': first, 'body': ''},
+                    {'http_status': 200, 'body': {'ok': str(first)}}])
+        slept = []
+
+        def read_once(timeout, seq=seq):
+            assert timeout == runtime_context.HEALTH_READ_TIMEOUT_S
+            item = next(seq)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        per = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=slept.append)
+        assert per.require_200(read_once, 'controller_health_unavailable:live') == {'ok': str(first)}
+        assert slept == [5.0] and len(per.records) == 1
+
+
+def test_health_read_never_retries_a_200_or_a_non_transient_status():
+    calls = []
+    other = {'status': 'ok', 'provenance': {'sourceSha': 'b' * 40}}
+    no_sleep = lambda s: pytest.fail(f'unexpected sleep({s})')
+    reads = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=no_sleep)
+    assert reads.require_200(lambda timeout: calls.append(timeout) or {'http_status': 200, 'body': other},
+                             'worker_health_unavailable') == other
+    assert calls == [runtime_context.HEALTH_READ_TIMEOUT_S] and reads.records == []
+    for status in (401, 403, 404):
+        seen = []
+        r = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=no_sleep)
+        with pytest.raises(RuntimeError, match=f'^controller_health_unavailable:candidate;reads=1;last={status}$'):
+            r.require_200(lambda timeout, s=status, seen=seen: seen.append(timeout) or {'http_status': s, 'body': ''},
+                          'controller_health_unavailable:candidate')
+        assert len(seen) == 1 and len(r.records) == 1
+
+
+def test_health_read_stops_after_three_reads_with_a_readable_code():
+    import httpx
+    pauses, count = [], 0
+
+    def always_503(timeout):
+        nonlocal count
+        count += 1
+        return {'http_status': 503, 'body': 'down'}
+
+    reads = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=pauses.append)
+    with pytest.raises(RuntimeError) as exc_503:
+        reads.require_200(always_503, 'worker_health_unavailable')
+    assert str(exc_503.value) == 'worker_health_unavailable;reads=3;last=503'
+    assert count == 3 and pauses == [5.0, 10.0] and len(reads.records) == 3
+
+    pauses.clear()
+    timeout_reads = runtime_context.HealthReads(runtime_context.HEALTH_RETRY_LIMIT, sleep=pauses.append)
+    with pytest.raises(RuntimeError) as exc_timeout:
+        timeout_reads.require_200(lambda timeout: (_ for _ in ()).throw(httpx.ReadTimeout('timed out')),
+                                  'controller_health_unavailable:verify')
+    assert type(exc_timeout.value) is RuntimeError
+    assert str(exc_timeout.value) == 'controller_health_unavailable:verify;reads=3;last=ReadTimeout'
+    assert pauses == [5.0, 10.0] and len(timeout_reads.records) == 3
+
+
+def test_health_retry_limit_is_shared_across_one_rollout():
+    pauses = []
+    reads = runtime_context.HealthReads(2, sleep=pauses.append)
+    first = iter([{'http_status': 503, 'body': ''}, {'http_status': 503, 'body': ''},
+                  {'http_status': 200, 'body': {'ok': 1}}])
+    assert reads.require_200(lambda timeout: next(first), 'worker_health_unavailable') == {'ok': 1}
+    assert pauses == [5.0, 10.0] and reads.left == 0
+
+    pauses.clear()
+    second = iter([{'http_status': 503, 'body': ''}, {'http_status': 200, 'body': {'ok': 2}}])
+    with pytest.raises(RuntimeError) as exc_info:
+        reads.require_200(lambda timeout: next(second), 'controller_health_unavailable:live')
+    assert str(exc_info.value) == 'controller_health_unavailable:live;reads=1;last=503;retry_limit'
+    assert pauses == []
+
+
+def test_every_release_health_read_goes_through_the_bounded_retry():
+    import ast
+    import inspect
+    import textwrap
+
+    def check_health_calls(fn, wrapper_names):
+        src = inspect.getsource(fn)
+        assert "worker('/api/health')" not in src
+        tree = ast.parse(textwrap.dedent(src))
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        wrapped = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            if name in wrapper_names:
+                wrapped += 1
+            if name not in ('worker', 'request') or not node.args:
+                continue
+            first_arg = ast.unparse(node.args[0])
+            is_health = (name == 'worker' and "'/api/health'" in first_arg) or (
+                name == 'request' and "'/health'" in first_arg)
+            if not is_health:
+                continue
+            parent = parents.get(node)
+            grand = parents.get(parent)
+            assert isinstance(parent, ast.Lambda) and isinstance(grand, ast.Call), (
+                f'direct unretried health read in {fn.__name__}: {ast.unparse(node)}')
+            grand_name = grand.func.id if isinstance(grand.func, ast.Name) else (
+                grand.func.attr if isinstance(grand.func, ast.Attribute) else None)
+            assert grand_name in wrapper_names, f'unexpected wrapper {grand_name} in {fn.__name__}'
+            assert any(kw.arg == 'timeout' for kw in node.keywords), f'missing timeout= in {ast.unparse(node)}'
+        return tree, parents, wrapped
+
+    rollout_tree, rollout_parents, rollout_calls = check_health_calls(rollout.rollout, {'read_health'})
+    assert rollout_calls == 5
+    _, _, verify_calls = check_health_calls(release.verify_release, {'require_200'})
+    assert verify_calls == 1
+
+    # read_health saves health-reads.json in a finally block so transport errors still leave records.
+    read_health_fn = next(n for n in ast.walk(rollout_tree) if isinstance(n, ast.FunctionDef) and n.name == 'read_health')
+    guarded = [n for n in ast.walk(read_health_fn) if isinstance(n, ast.Try) and n.finalbody]
+    assert len(guarded) == 1
+    assert "save('health-reads.json', health_reads.records)" in ast.unparse(
+        ast.Module(body=guarded[0].finalbody, type_ignores=[]))
+
+    # HEALTH_ROLLBACK_RETRY_LIMIT appears only inside the rollback except handler.
+    def in_except_handler(node):
+        cur = rollout_parents.get(node)
+        while cur is not None:
+            if isinstance(cur, ast.ExceptHandler):
+                return True
+            cur = rollout_parents.get(cur)
+        return False
+
+    rb_refs = [n for n in ast.walk(rollout_tree)
+               if (isinstance(n, ast.Name) and n.id == 'HEALTH_ROLLBACK_RETRY_LIMIT')
+               or (isinstance(n, ast.alias) and n.name == 'HEALTH_ROLLBACK_RETRY_LIMIT')]
+    assert len(rb_refs) >= 2 and all(in_except_handler(n) for n in rb_refs)
+
+
+def test_health_retry_worst_case_fits_the_22_25_start_deadline():
+    per_retry = runtime_context.HEALTH_READ_TIMEOUT_S + max(runtime_context.HEALTH_RETRY_PAUSE_S)
+    assert runtime_context.HEALTH_RETRY_LIMIT * per_retry <= 250
+    assert runtime_context.HEALTH_ROLLBACK_RETRY_LIMIT * per_retry <= 100
+    assert rollout.MUTATION_BUDGET == timedelta(minutes=45)
+    assert rollout.START_BUDGET == timedelta(minutes=85)
+    assert rollout.blocked_until(tw('2026-12-11T22:25'), rollout.START_BUDGET) is None
+    assert rollout.blocked_until(tw('2026-12-11T22:26'), rollout.START_BUDGET) == tw('2026-12-12T00:10')
+    observed = tw('2026-12-11T12:00').isoformat()
+    rollout.require_submit_window(observed, tw('2026-12-11T21:39'))
+    with pytest.raises(RuntimeError, match='admission_day_ends_before_rollout'):
+        rollout.require_submit_window(observed, tw('2026-12-11T21:40'))
+
+
+# E9-d: the Worker goes first or with the release.
+def test_rollout_refuses_a_release_ahead_of_the_live_worker(manifest_repo):
+    repo, worker_live, _ = manifest_repo
+    controller_only = commit(repo, 'ml-controller/services/other.py', 'x = 3\n')
+    rollout.require_worker_not_behind(repo, worker_live, controller_only)      # no Worker input in between
+    rollout.require_worker_not_behind(repo, controller_only, controller_only)
+    worker_change = commit(repo, 'worker/src/lib/routes.ts', 'export const unrelated = 2;\n')
+    with pytest.raises(RuntimeError, match='worker_behind_release_deploy_worker_first:.*worker/src/lib/routes.ts'):
+        rollout.require_worker_not_behind(repo, worker_live, worker_change)
+    later = commit(repo, 'ml-controller/services/other.py', 'x = 4\n')
+    rollout.require_worker_not_behind(repo, later, worker_change)              # Worker already ahead
+    shared_change = commit(repo, 'infra/gcp-scheduler-jobs.json', '{"jobs": []}\n')
+    with pytest.raises(RuntimeError, match='worker_behind_release_deploy_worker_first:.*infra/gcp-scheduler-jobs.json'):
+        rollout.require_worker_not_behind(repo, later, shared_change)
+    (repo / 'worker/src/lib/routes.ts').unlink()
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'delete worker/src/lib/routes.ts')
+    deleted_worker = git(repo, 'rev-parse', 'HEAD')
+    with pytest.raises(RuntimeError, match='worker_behind_release_deploy_worker_first:.*worker/src/lib/routes.ts'):
+        rollout.require_worker_not_behind(repo, shared_change, deleted_worker)
+    git(repo, 'checkout', '-q', '-b', 'side', worker_live)
+    side = commit(repo, 'ml-controller/services/m1.py', 'x = 9\n')
+    with pytest.raises(RuntimeError, match='worker_live_source_not_on_release_history:' + side[:12]):
+        rollout.require_worker_not_behind(repo, side, worker_change)
+    with pytest.raises(RuntimeError, match='worker_live_source_not_in_clone:' + '0' * 12):
+        rollout.require_worker_not_behind(repo, '0' * 40, worker_change)
+    for unknown in (None, '', 'not-a-sha'):
+        with pytest.raises(RuntimeError, match='worker_live_source_unknown'):
+            rollout.require_worker_not_behind(repo, unknown, worker_change)
+
+
+def test_worker_order_is_checked_before_any_mutation():
+    import inspect
+    src = inspect.getsource(rollout.rollout)
+    worker_read = src.index("worker('/api/health'")
+    order_check = src.index('require_worker_not_behind(')
+    first_boundary = src.index("boundary('initial'")
+    gate = src.index('mutation_gate(')
+    assert worker_read < order_check < first_boundary < gate
+    call_line = src[order_check:].splitlines()[0]
+    assert "packet['source_sha']" in call_line

@@ -9,6 +9,7 @@ Two credential sources:
   stockvision-cd-cloudflare can read one, so kv_get() fails closed here and controller CD never
   reads or writes KV.
 Plain (non-secret) values always come from the live ml-controller service env.
+Bounded retry helper HealthReads covers transient read-only health GETs (E9-e).
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 PROJECT = 'gen-lang-client-0602998820'
 REGION = 'asia-east1'
@@ -87,9 +89,53 @@ def request(url: str, *, method: str = 'GET', body=None, headers=None, timeout: 
     return {'http_status': response.status_code, 'body': value}
 
 
-def worker(path: str, *, method: str = 'GET', body=None) -> dict:
+def worker(path: str, *, method: str = 'GET', body=None, timeout: float = 120) -> dict:
     return request(os.environ['STOCKVISION_WORKER_URL'].rstrip('/') + path, method=method, body=body,
-                   headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']})
+                   headers={'Authorization': 'Bearer ' + os.environ['STOCKVISION_AUTH_TOKEN']}, timeout=timeout)
+
+
+# E9-e: bounded retries for read-only /health reads within the existing 22:25 TW start deadline.
+HEALTH_READ_ATTEMPTS = 3
+HEALTH_READ_TIMEOUT_S = 40.0
+HEALTH_RETRY_PAUSE_S = (5.0, 10.0)
+HEALTH_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+HEALTH_RETRY_LIMIT = 5
+HEALTH_ROLLBACK_RETRY_LIMIT = 2
+
+
+class HealthReads:
+    """E9-e: bounded retry for transient non-200 or transport errors on read-only health GETs.
+    A 200 is returned as is (provenance mismatches stop immediately at the caller). Non-transient
+    statuses fail at once; transient failures consume a shared per-attempt retry budget."""
+
+    def __init__(self, limit: int, *, sleep=time.sleep):
+        self.left = limit
+        self._sleep = sleep
+        self.records: list[dict] = []
+
+    def require_200(self, fetch, code: str) -> dict:
+        import httpx
+        for attempt in range(1, HEALTH_READ_ATTEMPTS + 1):
+            try:
+                reply = fetch(HEALTH_READ_TIMEOUT_S)
+            except httpx.TransportError as error:
+                last = type(error).__name__
+                self.records.append({'label': code, 'attempt': attempt, 'error_type': last})
+                transient = True
+            else:
+                status = reply['http_status']
+                if status == 200:
+                    return reply['body']
+                last = status
+                self.records.append({'label': code, 'attempt': attempt, 'http_status': status})
+                transient = status in HEALTH_RETRY_STATUS
+            if not transient or attempt == HEALTH_READ_ATTEMPTS:
+                raise RuntimeError(f'{code};reads={attempt};last={last}')
+            if self.left <= 0:
+                raise RuntimeError(f'{code};reads={attempt};last={last};retry_limit')
+            self.left -= 1
+            self._sleep(HEALTH_RETRY_PAUSE_S[min(attempt - 1, len(HEALTH_RETRY_PAUSE_S) - 1)])
+        raise AssertionError('unreachable')
 
 
 def kv_available() -> bool:

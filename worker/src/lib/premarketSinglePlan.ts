@@ -53,14 +53,8 @@ export async function singlePlanContext(env:Bindings,date:string,signalDate:stri
 export async function dispatchSinglePlan(env:Bindings,input:PremarketPayload) {
  const receipt=input.l3_receipt as {run_id:string;run_date:string;checksum:string}
  // Serving is published before the open; the research tail waits for the close and never gates the plan.
- let serving:{status:string;publication:ServingPublication|null}
- try {
-   serving=await controllerJson<{status:string;publication:ServingPublication|null}>(env,
-     '/pipeline/v2/premarket-state?'+new URLSearchParams({date:receipt.run_date,run_id:receipt.run_id}))
- } catch(error) {
-   // An unreachable receipt is a retry, like the L3 seal probe; a mismatching receipt below is not.
-   throw new Error('premarket_wait:serving_state:'+String(error instanceof Error?error.message:error).slice(0,80))
- }
+ const serving=await controllerOrWait<{status:string;publication:ServingPublication|null}>(env,
+   '/pipeline/v2/premarket-state?'+new URLSearchParams({date:receipt.run_date,run_id:receipt.run_id}))
  if(serving.publication) {
    const plan=await readL4PortfolioPlan(env)
    if(!plan||plan.signal_date!==receipt.run_date)throw new Error('premarket_wait:l4_publication')

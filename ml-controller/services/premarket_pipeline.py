@@ -16,6 +16,8 @@ from services.pipeline_slate_artifacts import artifact_reads
 OWNER = 'premarket_once_v1'
 SERVING_PHASES=('node_compute_personas','node_recommend','node_llm_reasons','node_write_d1',
     'node_paired_nav_setup','node_export_dataset_snapshot')
+# Operational relaunch bound (not a trading constant): SPEC fix-premarket-resume-redispatch-gaps D1.
+PREMARKET_RESUME_REDISPATCH_LIMIT = 3
 # Serving before the open publishes a receipt; research resumes after 13:30 on the sealed state.
 CURRENT_SERVING_PHASES=('node_compute_personas','node_recommend','node_write_d1')
 POSTCLOSE_PHASES=('node_compute_sector_flow','node_compute_pit_residual_shadow')
@@ -234,6 +236,50 @@ def validate_context(receipt, context, *, now=None, read_holiday=None):
     if receipt['run_date']!=previous_trading_day(context['trade_date'],read_holiday=read_holiday):
         raise ValueError('premarket_signal_date_invalid')
 
+def resume_redispatch_decision(receipt, context, *, client=None, now=None, context_checked=False) -> dict:
+    """{'redispatchable': bool, 'reason': str, 'count': int}. Reads GCS only; never Cloud Run."""
+    if not context_checked:
+        try:
+            validate_context(receipt, context, now=now)
+        except ValueError as exc:
+            return {'redispatchable': False, 'reason': f'cutoff_or_context:{exc}', 'count': 0}
+    b = bucket(client)
+    p = prefix(receipt['run_date'], receipt['run_id'])
+    if b.blob(p + '/nonretryable-inputs.json').exists():
+        return {'redispatchable': False, 'reason': 'nonretryable_inputs', 'count': 0}
+    raw = json_bytes({'receipt': receipt, 'context': context})
+    identity = {'input_checksum': hashlib.sha256(raw).hexdigest(), 'run_id': receipt['run_id'], 'run_date': receipt['run_date']}
+    try:
+        old = json.loads(b.blob(p + '/dispatch.json').download_as_bytes())
+    except NotFound:
+        return {'redispatchable': False, 'reason': 'dispatch_claim_missing', 'count': 0}
+    if any(old.get(k) != v for k, v in identity.items()):
+        return {'redispatchable': False, 'reason': 'dispatch_claim_missing', 'count': 0}
+    count = int(old.get('redispatch_count', 0))
+    if count >= PREMARKET_RESUME_REDISPATCH_LIMIT:
+        return {'redispatchable': False, 'reason': 'redispatch_limit_exhausted', 'count': count}
+    # A terminal process may have sealed an allocation before losing its
+    # checkpoint. Resume would reject that phase claim too; park here
+    # instead of repeatedly launching doomed, expensive Jobs.
+    for name in SERVING_PHASES:
+        if b.blob(p + '/phases/' + name + '.json.gz').exists():
+            continue
+        try:
+            phase_claim = json.loads(b.blob(p + '/phases/' + name + '.claim.json').download_as_bytes())
+        except NotFound:
+            return {'redispatchable': True, 'reason': 'pre_phase', 'count': count}
+        expected = {'input_checksum': context['checksum'], 'phase': name}
+        if any(phase_claim.get(k) != v for k, v in expected.items()):
+            return {'redispatchable': False, 'reason': 'premarket_phase_identity_changed', 'count': count}
+        if phase_claim.get('status') != 'failed':
+            return {'redispatchable': False, 'reason': 'premarket_phase_outcome_requires_reconciliation:' + name, 'count': count}
+        return {'redispatchable': True, 'reason': 'phase_failed:' + name, 'count': count}
+    # A new process can only restore the same terminal state when
+    # every serving phase is sealed. Keep failure visible and ask
+    # for explicit reconciliation instead of rereading GBs forever.
+    return {'redispatchable': False, 'reason': 'premarket_completed_phases_require_terminal_reconciliation', 'count': count}
+
+
 def dispatch(receipt,context,*,jobs_client,client=None):
     validate_context(receipt,context)
     if receipt != read_seal(receipt['run_date'],receipt['run_id'],client=client):
@@ -254,7 +300,9 @@ def dispatch(receipt,context,*,jobs_client,client=None):
         raise ValueError('premarket_nonretryable_frozen_atomic_inputs_requires_explicit_recovery')
     claim=b.blob(p+'/dispatch.json')
     identity={'input_checksum':hashlib.sha256(raw).hexdigest(),'run_id':receipt['run_id'],'run_date':receipt['run_date']}
-    try:claim.upload_from_string(json_bytes({**identity,'status':'dispatching'}),if_generation_match=0)
+    redispatch_count=0
+    recovery_of=None
+    try:claim.upload_from_string(json_bytes({**identity,'status':'dispatching','redispatch_count':0}),if_generation_match=0)
     except PreconditionFailed:
         old=json.loads(claim.download_as_bytes())
         if any(old.get(k)!=v for k,v in identity.items()):raise ValueError('premarket_dispatch_identity_changed')
@@ -263,38 +311,29 @@ def dispatch(receipt,context,*,jobs_client,client=None):
             execution_name=old.get('execution_name',''),
             required_env={'PIPELINE_PREMARKET_RESUME_MODE':'1','PIPELINE_PREMARKET_INPUT_GCS_URI':f'gs://{b.name}/{p}/morning-input.json'})
         if old.get('execution_name') and observed.get('execution_name')==old['execution_name'] and observed.get('state')=='failed':
-            # A terminal process may have sealed an allocation before losing its
-            # checkpoint. Resume would reject that phase claim too; park here
-            # instead of repeatedly launching doomed, expensive Jobs.
-            for name in SERVING_PHASES:
-                if b.blob(p+'/phases/'+name+'.json.gz').exists():
-                    continue
-                try:
-                    phase_claim=json.loads(b.blob(p+'/phases/'+name+'.claim.json').download_as_bytes())
-                except NotFound:
-                    break
-                expected={'input_checksum':context['checksum'],'phase':name}
-                if any(phase_claim.get(k)!=v for k,v in expected.items()):
+            decision=resume_redispatch_decision(receipt,context,client=client,context_checked=True)
+            if not decision['redispatchable']:
+                reason=decision['reason']
+                if reason=='premarket_phase_identity_changed':
                     raise ValueError('premarket_phase_identity_changed')
-                if phase_claim.get('status')!='failed':
-                    return {**old,'status':'reconciliation_required',
-                        'reason':'premarket_phase_outcome_requires_reconciliation:'+name}
-                break
-            else:
-                # A new process can only restore the same terminal state when
-                # every serving phase is sealed. Keep failure visible and ask
-                # for explicit reconciliation instead of rereading GBs forever.
-                return {**old,'status':'reconciliation_required',
-                    'reason':'premarket_completed_phases_require_terminal_reconciliation'}
+                if reason=='redispatch_limit_exhausted':
+                    raise ValueError(f"premarket_redispatch_limit_exhausted:{decision['count']}")
+                if reason.startswith('premarket_phase_outcome_requires_reconciliation:') or reason=='premarket_completed_phases_require_terminal_reconciliation':
+                    return {**old,'status':'reconciliation_required','reason':reason}
+                raise ValueError(reason)
+            redispatch_count=decision['count']+1
+            recovery_of=old['execution_name']
             claim.reload()
-            claim.upload_from_string(json_bytes({**identity,'status':'dispatching','recovery_of':old['execution_name']}),
+            claim.upload_from_string(json_bytes({**identity,'status':'dispatching','recovery_of':recovery_of,'redispatch_count':redispatch_count}),
                 if_generation_match=claim.generation)
         else:
             if not old.get('execution_name'):
                 if observed.get('execution_name') and observed.get('state') in ('running','succeeded','failed'):
                     # Recover a lost dispatch response from the exact morning input identity.
                     claim.reload()
-                    old={**identity,'status':'dispatched','execution_name':observed['execution_name']}
+                    old={**identity,'status':'dispatched','execution_name':observed['execution_name'],
+                         'redispatch_count':int(old.get('redispatch_count',0)),
+                         **({'recovery_of':old['recovery_of']} if old.get('recovery_of') else {})}
                     claim.upload_from_string(json_bytes(old),if_generation_match=claim.generation)
                 else:
                     return {**old,'status':'reconciliation_required','reason':'premarket_dispatch_outcome_unknown'}
@@ -304,7 +343,9 @@ def dispatch(receipt,context,*,jobs_client,client=None):
         'PIPELINE_RUN_DATE':receipt['run_date'],'PIPELINE_PARENT_RUN_ID':receipt['run_id'],
         'PIPELINE_PREMARKET_INPUT_GCS_URI':f'gs://{b.name}/{p}/morning-input.json'},reject_if_running=False)
     claim.reload()
-    result={**identity,'status':'dispatched','execution_name':execution.execution_name}
+    result={**identity,'status':'dispatched','execution_name':execution.execution_name,
+            'redispatch_count':redispatch_count,
+            **({'recovery_of':recovery_of} if recovery_of else {})}
     claim.upload_from_string(json_bytes(result),if_generation_match=claim.generation)
     return result
 

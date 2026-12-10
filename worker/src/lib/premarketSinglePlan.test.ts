@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {premarketWork} from './premarketEventWork'
 import {controllerUnavailable,dispatchSinglePlan,singlePlanContext} from './premarketSinglePlan'
+import {classifyPremarketFailure,type PremarketStage,type PremarketPayload} from './premarketEventChain'
 import {l4NativeFixture} from './l4NativeFixture.testSupport'
-import type {PremarketStage,PremarketPayload} from './premarketEventChain'
 test('morning publication precedes advisory debate; debate failure preserves ready receipt',async()=>{
  const calls:string[]=[];const id='a'.repeat(64)
  const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,'2026-10-02',{
@@ -72,4 +72,20 @@ test('controllerUnavailable classifies transport, 5xx, 408 and 429 failures',()=
  assert.equal(controllerUnavailable(new Error('premarket_dispatch_receipt_invalid HTTP 500')),false)
  assert.equal(controllerUnavailable(new Error('Network connection lost.')),true,'workerd plain Error')
  assert.equal(controllerUnavailable(new Error('Controller /x HTTP 409: {"detail":"Network connection lost"}')),false,'status wins over body text')
+})
+
+for(const [name,stateResp,expected,isWait] of [
+ ['HTTP 409 corrupt receipt',async()=>new Response('{"detail":"premarket_publication_receipt_corrupt"}',{status:409}),/^Error: Controller \/pipeline\/v2\/premarket-state\?.* HTTP 409/,false],
+ ['HTTP 503',async()=>new Response('',{status:503}),/^Error: premarket_wait:controller_unavailable:Controller \/pipeline\/v2\/premarket-state\?.* HTTP 503/,true],
+ ['HTTP 429',async()=>new Response('Rate exceeded.',{status:429}),/^Error: premarket_wait:controller_unavailable:Controller \/pipeline\/v2\/premarket-state\?.* HTTP 429/,true],
+ ['TimeoutError',async()=>{throw new DOMException('The operation was aborted due to timeout','TimeoutError')},/^Error: premarket_wait:controller_unavailable:/,true],
+] as const)test(`dispatchSinglePlan premarket-state ${name}: 409 fails immediately, transient waits`,async()=>{
+ const f=l4NativeFixture();f.env.ML_CONTROLLER_URL='https://controller.test';const original=globalThis.fetch
+ globalThis.fetch=(async()=>stateResp()) as typeof fetch
+ try{
+  const error=await dispatchSinglePlan(f.env,allocateInput).then(()=>null,(e:unknown)=>e)
+  assert.match(String(error),expected)
+  assert.equal(/premarket_wait:/.test(String(error)),isWait)
+  if(!isWait)assert.equal(classifyPremarketFailure(error),'nonretryable')
+ }finally{globalThis.fetch=original;f.close()}
 })

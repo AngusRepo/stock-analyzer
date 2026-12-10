@@ -22,6 +22,7 @@ import { resolveScreenerEvidence } from '../lib/screenerEvidenceResolver'
 import { isTransientD1Reset, withD1ReadRetry } from '../lib/d1TransientRetry'
 import {
   acceptPipelineExecutionCallback,
+  deferPremarketResumeFailure,
   isPipelineStageCanonicalState,
   markPipelineStageFenced,
   queuePostPipelineStage,
@@ -1178,6 +1179,54 @@ async function handleSchedulerCallback(c: any) {
       return c.json({ error: 'critical callback missing run_date or run_id' }, 400)
     }
     if (body.task === 'pipeline') {
+      if (
+        body.status === 'error'
+        && body.premarket_redispatchable === true
+        && c.env.PAPER_DAILY_PLAN_OWNER === 'premarket_once_v1'
+      ) {
+        const [{ twToday }, { paperExecutionNow }, { premarketPublicationCutoff }, { redactSchedulerRunText }] = await Promise.all([
+          import('../lib/dateUtils'),
+          import('../lib/paperExecutionScope'),
+          import('../lib/premarketPublicationWindow'),
+          import('../lib/schedulerRunLogger'),
+        ])
+        const today = twToday()
+        if (today > callbackRunDate && paperExecutionNow() < premarketPublicationCutoff(today)) {
+          const opsDb = databaseForDataDomain(c.env, 'ops')
+          const deferred = await deferPremarketResumeFailure(opsDb, {
+            businessDate: callbackRunDate,
+            runId: callbackRunId,
+          })
+          if (deferred) {
+            const redispatchReason = typeof body.premarket_redispatch_reason === 'string' && body.premarket_redispatch_reason.trim()
+              ? body.premarket_redispatch_reason.trim().slice(0, 120)
+              : 'redispatch_pending'
+            const redactedError = redactSchedulerRunText(String(body.error ?? ''), c.env).slice(0, 300)
+            await logSchedulerResult(c.env.KV, 'pipeline', {
+              status: 'running',
+              summary: `premarket_resume_failed_redispatch_pending reason=${redispatchReason} run_id=${callbackRunId}`,
+              duration_ms: Number(body.duration_ms ?? 0),
+              error: redactedError || undefined,
+              run_id: callbackRunId,
+              attempt_id: callbackAttemptId,
+              run_date: callbackRunDate,
+            })
+            await writeSystemLog(
+              opsDb,
+              'warn',
+              'premarket-resume',
+              `premarket_resume_failed_redispatch_pending date=${callbackRunDate} run_id=${callbackRunId} reason=${redispatchReason} error=${redactedError}`.slice(0, 500),
+              {
+                business_date: callbackRunDate,
+                run_id: callbackRunId,
+                premarket_redispatch_reason: redispatchReason,
+                error: redactedError,
+              },
+            )
+            return c.json({ ok: true, deferred: true, reason: 'premarket_resume_redispatch_pending' })
+          }
+        }
+      }
       const accepted = await acceptPipelineExecutionCallback(databaseForDataDomain(c.env, 'ops'), {
         businessDate: callbackRunDate,
         runId: callbackRunId,

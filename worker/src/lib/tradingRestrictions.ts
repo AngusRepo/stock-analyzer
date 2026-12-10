@@ -109,6 +109,45 @@ export function finlabTradingRestrictionCutoff(tradeDate: string): string {
   return isoDateDaysAgo(tradeDate, FINLAB_TRADING_RESTRICTION_RETENTION_DAYS)
 }
 
+// `active` is INTEGER NOT NULL DEFAULT 1, so `active = 1` is equivalent to a COALESCE fallback.
+// Recursive skip-scan isolates always-active FinLab rows to a source_date range seek.
+// Relies on idx_canonical_trading_restrictions_source_active (market migration 0017).
+export const LIVE_CANONICAL_RESTRICTION_ROWS_CTE = `
+  WITH RECURSIVE restriction_sources(source) AS (
+    SELECT MIN(source) FROM canonical_trading_restrictions
+    UNION ALL
+    SELECT (SELECT MIN(c.source) FROM canonical_trading_restrictions c WHERE c.source > restriction_sources.source)
+      FROM restriction_sources
+     WHERE restriction_sources.source IS NOT NULL
+  ),
+  live_rows AS (
+    SELECT r.symbol, r.restriction_type, r.source, r.source_date
+      FROM restriction_sources s
+      CROSS JOIN canonical_trading_restrictions r ON r.source = s.source
+     WHERE s.source != 'finlab.trading_attention'
+       AND r.active = 1
+       AND (r.start_date IS NULL OR r.start_date <= ?1)
+       AND (r.end_date IS NULL OR r.end_date >= ?1)
+    UNION ALL
+    SELECT symbol, restriction_type, source, source_date
+      FROM canonical_trading_restrictions
+     WHERE source = 'finlab.trading_attention'
+       AND active = 1
+       AND source_date >= ?2
+       AND (start_date IS NULL OR start_date <= ?1)
+       AND (end_date IS NULL OR end_date >= ?1)
+  )
+`.trim()
+
+export const LIVE_CANONICAL_RESTRICTION_SET_SQL = `${LIVE_CANONICAL_RESTRICTION_ROWS_CTE}
+SELECT symbol, source, MAX(source_date) AS latest_source_date
+  FROM live_rows
+ GROUP BY symbol, source`
+
+export const LIVE_CANONICAL_RESTRICTION_DETAIL_SQL = `${LIVE_CANONICAL_RESTRICTION_ROWS_CTE}
+SELECT symbol, restriction_type, source
+  FROM live_rows`
+
 function cleanSymbol(value: unknown): string {
   const m = String(value ?? '').trim().match(/^(\d{4,6}(?:[A-Z][A-Z0-9]?)?)(?:[ \t]+[^\d].*)?$/)
   return m && m[1].length <= 6 ? m[1] : ''
@@ -142,25 +181,20 @@ async function loadCanonicalRestrictions(
 ): Promise<RestrictionQueryResult<{ symbols: string[]; sourceCounts: Record<string, number>; latestSourceDate: string | null }>> {
   try {
     const finlabCutoff = finlabTradingRestrictionCutoff(tradeDate)
-    const activeClause = evidenceMode === 'live_current' ? 'AND COALESCE(active, 1) = 1' : ''
-    const historicalSourceDateClause = evidenceMode === 'historical_replay'
-      ? 'AND date(source_date) <= date(?)'
-      : ''
-    const bindValues = evidenceMode === 'historical_replay'
-      ? [tradeDate, tradeDate, finlabCutoff, tradeDate]
-      : [tradeDate, tradeDate, finlabCutoff]
-
-    const { results } = await db.prepare(`
+    const { results } = evidenceMode === 'live_current'
+      ? await db.prepare(LIVE_CANONICAL_RESTRICTION_SET_SQL)
+          .bind(tradeDate, finlabCutoff)
+          .all<{ symbol: string | null; source: string | null; latest_source_date: string | null }>()
+      : await db.prepare(`
       SELECT symbol, source, MAX(source_date) AS latest_source_date
         FROM canonical_trading_restrictions
        WHERE 1 = 1
-         ${activeClause}
          AND (start_date IS NULL OR start_date <= ?)
          AND (end_date IS NULL OR end_date >= ?)
          AND (source != 'finlab.trading_attention' OR source_date >= ?)
-         ${historicalSourceDateClause}
+         AND date(source_date) <= date(?)
        GROUP BY symbol, source
-    `).bind(...bindValues).all<{ symbol: string | null; source: string | null; latest_source_date: string | null }>()
+    `).bind(tradeDate, tradeDate, finlabCutoff, tradeDate).all<{ symbol: string | null; source: string | null; latest_source_date: string | null }>()
     const counts: Record<string, number> = {}
     let latest: string | null = null
     const symbols: string[] = []
@@ -183,7 +217,7 @@ async function loadGovernanceRestrictions(
   evidenceMode: TradingRestrictionEvidenceMode,
 ): Promise<RestrictionQueryResult<string[]>> {
   try {
-    const activeClause = evidenceMode === 'live_current' ? 'AND COALESCE(active, 1) = 1' : ''
+    const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
     const { results } = await db.prepare(`
       SELECT symbol
         FROM stock_trading_restrictions
@@ -613,26 +647,24 @@ export async function loadTradingRestrictionBuckets(
   const hardSourceCounts: Record<string, number> = {}
   const finlabCutoff = finlabTradingRestrictionCutoff(tradeDate)
   const evidenceMode = options.evidenceMode ?? 'live_current'
-  const activeClause = evidenceMode === 'live_current' ? 'AND COALESCE(active, 1) = 1' : ''
-  const historicalSourceDateClause = evidenceMode === 'historical_replay'
-    ? 'AND date(source_date) <= date(?)'
-    : ''
-  const canonicalBindValues = evidenceMode === 'historical_replay'
-    ? [tradeDate, tradeDate, finlabCutoff, tradeDate]
-    : [tradeDate, tradeDate, finlabCutoff]
+  const activeClause = evidenceMode === 'live_current' ? 'AND active = 1' : ''
   let canonicalDetailsSucceeded = true
 
   try {
-    const { results } = await databaseForDataDomain(env, 'market').prepare(`
+    const { results } = evidenceMode === 'live_current'
+      ? await databaseForDataDomain(env, 'market')
+          .prepare(LIVE_CANONICAL_RESTRICTION_DETAIL_SQL)
+          .bind(tradeDate, finlabCutoff)
+          .all<{ symbol: string | null; restriction_type: string | null; source: string | null }>()
+      : await databaseForDataDomain(env, 'market').prepare(`
       SELECT symbol, restriction_type, source
         FROM canonical_trading_restrictions
        WHERE 1 = 1
-         ${activeClause}
          AND (start_date IS NULL OR start_date <= ?)
          AND (end_date IS NULL OR end_date >= ?)
          AND (source != 'finlab.trading_attention' OR source_date >= ?)
-         ${historicalSourceDateClause}
-    `).bind(...canonicalBindValues).all<{ symbol: string | null; restriction_type: string | null; source: string | null }>()
+         AND date(source_date) <= date(?)
+    `).bind(tradeDate, tradeDate, finlabCutoff, tradeDate).all<{ symbol: string | null; restriction_type: string | null; source: string | null }>()
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol || !isHardRestrictionType(row.restriction_type, row.source)) continue

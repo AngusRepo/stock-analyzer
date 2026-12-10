@@ -85,16 +85,16 @@ function pctClass(pct: number | null): string {
 function RotationAudit({ className = '' }: { className?: string } = {}) {
   const {data,error,refetch}=useQuery({queryKey:['paper','rotation-audit'],queryFn:paperApi.rotationAudit,refetchInterval:()=>isTWMarketOpen()?60_000:false,refetchIntervalInBackground:false})
   // 背景刷新失敗時保留上一份資料，只標「更新失敗」；第一次就失敗才整塊顯示讀取失敗。
-  if(error && !data)return <DataState kind="error" title="換倉追蹤讀取失敗" onRetry={() => { void refetch() }} className="mt-3 border-t border-border" />
+  if(error && !data)return <DataState kind="error" title="換倉追蹤讀取失敗" onRetry={() => { void refetch() }} className={`mt-3 border-t border-border ${className}`.trim()} />
   if(!data?.policy_active)return null
   const items: any[] = Array.isArray(data.items) ? data.items : []
   return <BotSection title={`L4 換倉追蹤 · ${items.length} 筆`} kicker="原股賣出後 20 個交易日 vs 換入部位淨損益" className={className}>
     <div className="px-4 pb-2">
     {error && <DataState kind="stale" title="更新失敗，顯示上次的資料" onRetry={() => { void refetch() }} className="px-0 py-1" />}
     {!items.length ? <DataState kind="empty" title="尚無 L4 換倉紀錄" className="px-0" /> : (
-      <div>{items.map((r:any)=>{
+      <div className="grid grid-cols-1 gap-x-4 xl:grid-cols-2">{items.map((r:any)=>{
         const floating = Number(r.floating_pnl_pct)
-        return <div key={r.order_id} className="border-b border-border py-2 text-xs last:border-b-0">
+        return <div key={r.order_id} className="border-b border-border py-2 text-xs last:border-b-0 xl:[&:nth-last-child(2):nth-child(odd)]:border-b-0">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="sv-num text-muted-foreground">委託 #{r.order_id}</span>
             <span className={priceToneClass(floating)}>浮盈 {Number.isFinite(floating) ? formatSignedPct(floating * 100, 2) : '—'}</span>
@@ -799,7 +799,7 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                                 x2={8 + (priceRuler.stopPct / 100) * 264}
                                 y1={6}
                                 y2={22}
-                                stroke="var(--fail)"
+                                stroke="var(--down)"
                                 strokeWidth={2}
                               />
                             )}
@@ -809,7 +809,7 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                                 x2={8 + (priceRuler.targetPct / 100) * 264}
                                 y1={6}
                                 y2={22}
-                                stroke="var(--ok)"
+                                stroke="var(--up)"
                                 strokeWidth={2}
                               />
                             )}
@@ -831,12 +831,12 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                             />
                           </svg>
                           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 sv-num text-xs text-muted-foreground">
-                            <span className="text-fail">
-                              {stopPrice != null ? `停損 $${fmt(stopPrice, 2)}${priceRuler.distToStopPct != null ? ` (${formatSignedPct(priceRuler.distToStopPct, 1)})` : ''}` : '無停損'}
+                            <span className="text-down">
+                              {stopPrice != null ? `▼ 停損 $${fmt(stopPrice, 2)}${priceRuler.distToStopPct != null ? ` (${formatSignedPct(priceRuler.distToStopPct, 1)})` : ''}` : '無停損'}
                             </span>
                             <span>白線成本 · 圓點現價</span>
-                            <span className="text-ok">
-                              {targetPrice != null ? `目標 $${fmt(targetPrice, 2)}${priceRuler.distToTargetPct != null ? ` (${formatSignedPct(priceRuler.distToTargetPct, 1)})` : ''}` : '無目標價'}
+                            <span className="text-up">
+                              {targetPrice != null ? `▲ 目標 $${fmt(targetPrice, 2)}${priceRuler.distToTargetPct != null ? ` (${formatSignedPct(priceRuler.distToTargetPct, 1)})` : ''}` : '無目標價'}
                             </span>
                           </div>
                         </div>
@@ -1732,7 +1732,7 @@ export default function BotDashboard() {
 
             {/* Tab 2 Row 3：L4 換倉追蹤（左）＋回測與調整參數（右）；無換倉追蹤時右側自動撐滿 */}
             <div className="flex flex-col gap-3 xl:flex-row xl:items-start">
-              <RotationAudit className="min-w-0 xl:w-[44%] xl:shrink-0" />
+              <RotationAudit className="min-w-0 xl:w-[calc((100%-0.75rem)/2)] xl:shrink-0" />
               <BotSection title="回測與調整參數" kicker="先看 MDD／Calmar，再看 Sharpe／Sortino，最後 PF／期望值" className="min-w-0 flex-1">
                 <div className="grid grid-cols-1 md:grid-cols-2 md:divide-x md:divide-border md:[&>*]:border-b-0">
                   <BacktestCard />

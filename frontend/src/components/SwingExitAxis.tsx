@@ -33,9 +33,9 @@ export function SwingExitAxis({ view, cost, current }: { view: Extract<SwingExit
     <div ref={box} className="min-w-0">
       <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} className="block" role="img" aria-label={`停損 ${money(view.stop_price)}、成本 ${money(cost)}、現價 ${money(current)}`}>
         <line x1={pad} x2={W - pad} y1={LINE_Y} y2={LINE_Y} className="stroke-border" strokeWidth={1.5} />
-        <rect x={pad} y={LINE_Y - 4} width={Math.max(0, xs - pad)} height={8} className="fill-fail" opacity={0.22} />
-        <line x1={xs} x2={xs} y1={LINE_Y - 8} y2={LINE_Y + 8} className="stroke-fail" strokeWidth={2} />
-        <text x={edge(xs)} y={H - 2} className="fill-fail sv-num" fontSize={FONT} textAnchor={anchor(xs)}>停損 {money(view.stop_price)}（{pct(view.stop_pct)}）</text>
+        <rect x={pad} y={LINE_Y - 4} width={Math.max(0, xs - pad)} height={8} className="fill-down" opacity={0.22} />
+        <line x1={xs} x2={xs} y1={LINE_Y - 8} y2={LINE_Y + 8} className="stroke-down" strokeWidth={2} />
+        <text x={edge(xs)} y={H - 2} className="fill-down sv-num" fontSize={FONT} textAnchor={anchor(xs)}>▼ 停損 {money(view.stop_price)}（{pct(view.stop_pct)}）</text>
         <line x1={xc} x2={xc} y1={LINE_Y - 6} y2={LINE_Y + 6} className="stroke-muted-foreground" strokeWidth={1.5} />
         <text x={edge(xc)} y={H - 2} className="fill-muted-foreground sv-num" fontSize={FONT} textAnchor={anchor(xc)}>成本 {money(cost)}</text>
         <circle cx={xp} cy={LINE_Y} r={4.5} className="fill-foreground" />

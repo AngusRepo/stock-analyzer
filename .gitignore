@@ -70,3 +70,7 @@ uiux_gemini_package_*.zip
 
 # CI compiles the Worker here for controller tests (ci/controller_deps.sh)
 ml-controller/worker-dist/
+
+# One-off outputs/evidence stay out of the repo; already-tracked KEEP files (Dockerfile COPY, test inputs, pinned evidence) are unaffected.
+/output/
+/audits/

@@ -417,17 +417,19 @@ CONFIDENCE_PATHS = {'circuit.buyConfThreshold', 'circuit.lowAccuracyThreshold', 
 
 
 def test_the_l2_search_never_tunes_the_retired_dimensions():
-    from optuna_scripts.optuna_l2_sensitivity import DEFAULT_SEARCH_SPACE, RETIRED_PATHS
+    from optuna_scripts.optuna_l2_sensitivity import DEFAULT_SEARCH_SPACE, RETIRED_PATHS, RISK_OWNER_PATHS, UNSEARCHED_PATHS
     retired = {f'L2_formula.sltp_add_{lv}_{sd}' for lv in ('orange', 'red', 'black') for sd in ('sl', 'tp')}
     retired |= {'L2_formula.medium_risk_scale', 'circuit.sellConfThreshold'} | CONFIDENCE_PATHS
     assert retired <= RETIRED_PATHS
+    assert {'circuit.drawdownHalt', 'circuit.maxPositionPct'} <= RISK_OWNER_PATHS
+    assert UNSEARCHED_PATHS == RETIRED_PATHS | RISK_OWNER_PATHS
     from optuna_scripts.optuna_l2_sensitivity import SELL_COUPLED_CONFIDENCE_PATHS
     assert SELL_COUPLED_CONFIDENCE_PATHS == CONFIDENCE_PATHS | {'circuit.sellConfThreshold'}   # restored together
-    assert not {dim['path'] for dim in DEFAULT_SEARCH_SPACE} & RETIRED_PATHS
+    assert not {dim['path'] for dim in DEFAULT_SEARCH_SPACE} & UNSEARCHED_PATHS
     assert {dim['path'] for dim in DEFAULT_SEARCH_SPACE if dim['path'].startswith('circuit.')} == {
-        'circuit.drawdownHalt', 'circuit.drawdownScaleStart', 'circuit.mddMultFloor',
-        'circuit.bullAlignmentThreshold'}   # Paper's P4 still triggers on bull alignment
-    assert len(DEFAULT_SEARCH_SPACE) == 11
+        'circuit.drawdownScaleStart', 'circuit.mddMultFloor',
+        'circuit.bullAlignmentThreshold'}   # drawdownHalt/maxPositionPct owned by risk config; P4 reads bull alignment
+    assert len(DEFAULT_SEARCH_SPACE) == 10
 
 
 # ── data sources ─────────────────────────────────────────────────────────────

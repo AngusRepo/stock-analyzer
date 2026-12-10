@@ -24,10 +24,16 @@ export const EXTREME_VOL_ADMISSION_KEYS = new Set(['extremeVolAdmissionConfidenc
 export const LIQUIDITY_BAN_KEYS = new Set(['liquidityPoolMedianRatio', 'liquidity_pool_median_ratio',
   'liquidityLowVolume', 'liquidity_low_volume'])
 
+// Risk-owner circuit limits (Wei 10/28 NEW-H1e, Card #132 Q1=A; config/kv/manifest.json: optuna=false):
+// owned by trading:config (Phase 2 migrates to trading:risk_config), never overwritten by Optuna push.
+export const DRAWDOWN_HALT_KEYS = new Set(['drawdownHalt', 'drawdown_halt'])
+export const MAX_POSITION_PCT_KEYS = new Set(['maxPositionPct', 'max_position_pct'])
+
 export interface SkippedOptunaField {
   field: string
   reason: 'l4_distribution_owns_allocation_params' | 'trading_config_owns_extreme_vol_admission'
-    | 'trading_config_owns_liquidity_ban'
+    | 'trading_config_owns_liquidity_ban' | 'trading_config_owns_drawdown_halt'
+    | 'trading_config_owns_max_position_pct'
 }
 
 export const COMPOSITE_OPTUNA_CONFIG_SOURCES = [
@@ -128,30 +134,32 @@ export function mergeOptunaConfigSource(
       break
     }
     case 'risk_params': {
-      const circuit = {
-        ...current.circuit,
-        ...(params.drawdown_halt != null && { drawdownHalt: Number(params.drawdown_halt) }),
-        ...(params.max_position_pct != null && { maxPositionPct: Number(params.max_position_pct) }),
+      const rawParams = params && typeof params === 'object' ? params : {}
+      const paramKeys = Object.keys(rawParams)
+      if (paramKeys.some((key) => DRAWDOWN_HALT_KEYS.has(key))) {
+        skippedFields.push({ field: 'circuit.drawdownHalt', reason: 'trading_config_owns_drawdown_halt' })
+      }
+      if (paramKeys.some((key) => MAX_POSITION_PCT_KEYS.has(key))) {
+        skippedFields.push({ field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' })
       }
       const exit = {
         ...current.exit,
-        ...(params.trail_mult_1 != null && { trailMultDefault: Number(params.trail_mult_1) }),
-        ...(params.trail_mult_2 != null && { trailMultAt3pct: Number(params.trail_mult_2) }),
-        ...(params.trail_mult_3 != null && { trailMultAt8pct: Number(params.trail_mult_3) }),
+        ...(rawParams.trail_mult_1 != null && { trailMultDefault: Number(rawParams.trail_mult_1) }),
+        ...(rawParams.trail_mult_2 != null && { trailMultAt3pct: Number(rawParams.trail_mult_2) }),
+        ...(rawParams.trail_mult_3 != null && { trailMultAt8pct: Number(rawParams.trail_mult_3) }),
       }
       const sltp = {
         ...current.sltp,
-        ...(params.trail_switch_1 != null && { trailSwitch3pct: Number(params.trail_switch_1) }),
-        ...(params.trail_switch_2 != null && { trailSwitch8pct: Number(params.trail_switch_2) }),
+        ...(rawParams.trail_switch_1 != null && { trailSwitch3pct: Number(rawParams.trail_switch_1) }),
+        ...(rawParams.trail_switch_2 != null && { trailSwitch8pct: Number(rawParams.trail_switch_2) }),
       }
       const position = {
         ...current.position,
-        ...(params.risk_pct != null && { riskPctPerTrade: Number(params.risk_pct) }),
-        ...(params.min_hold_days != null && { swapMinHoldDays: Number(params.min_hold_days) }),
+        ...(rawParams.risk_pct != null && { riskPctPerTrade: Number(rawParams.risk_pct) }),
+        ...(rawParams.min_hold_days != null && { swapMinHoldDays: Number(rawParams.min_hold_days) }),
       }
-      config = { ...current, circuit, exit, sltp, position }
+      config = { ...current, exit, sltp, position }
       updatedFields = [
-        'circuit.drawdownHalt/maxPositionPct',
         'exit.trailMult*',
         'sltp.trailSwitch*',
         'position.risk_pct/min_hold_days',
@@ -261,6 +269,35 @@ export function mergeOptunaConfigSource(
         'alphaFramework.scoring',
         'alphaFramework.executionOverlay',
         'alphaFramework.quality',
+      ]
+      break
+    }
+    case 'l2_sensitivity': {
+      const pcircuit = { ...((params && typeof params.circuit === 'object' && params.circuit) || {}) }
+      const pL2 = (params && typeof params.L2_formula === 'object' && params.L2_formula) || {}
+      let strippedDrawdownHalt = false
+      let strippedMaxPositionPct = false
+      for (const key of Object.keys(pcircuit)) {
+        if (DRAWDOWN_HALT_KEYS.has(key)) {
+          delete pcircuit[key]
+          strippedDrawdownHalt = true
+        } else if (MAX_POSITION_PCT_KEYS.has(key)) {
+          delete pcircuit[key]
+          strippedMaxPositionPct = true
+        }
+      }
+      if (strippedDrawdownHalt) {
+        skippedFields.push({ field: 'circuit.drawdownHalt', reason: 'trading_config_owns_drawdown_halt' })
+      }
+      if (strippedMaxPositionPct) {
+        skippedFields.push({ field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' })
+      }
+      const circuit = { ...current.circuit, ...pcircuit }
+      const L2_formula = { ...current.L2_formula, ...pL2 }
+      config = { ...current, circuit, L2_formula }
+      updatedFields = [
+        ...Object.keys(pcircuit).map((key) => `circuit.${key}`),
+        ...Object.keys(pL2).map((key) => `L2_formula.${key}`),
       ]
       break
     }

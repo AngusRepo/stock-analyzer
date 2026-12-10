@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import { L4_OPB_MARKET_PROXY_PATTERN } from './l4PolicySchema'
 import {
   COMPOSITE_OPTUNA_CONFIG_SOURCES,
+  DRAWDOWN_HALT_KEYS,
+  MAX_POSITION_PCT_KEYS,
   mergeCompositeOptunaCandidate,
+  mergeOptunaConfigSource,
 } from './optunaConfigMerge'
 import {
   DEFAULT_TRADING_CONFIG,
@@ -44,8 +47,6 @@ const sources: Record<string, any> = {
     max_residuals: 700,
   },
   risk_params: {
-    drawdown_halt: 0.14,
-    max_position_pct: 0.18,
     risk_pct: 0.012,
   },
   rrg: {
@@ -78,8 +79,10 @@ assert.equal(candidate.config.screener.minPrice, 25)
 assert.equal(candidate.config.screener.minAvgVolume, DEFAULT_TRADING_CONFIG.screener.minAvgVolume, 'retired share-volume gate must ignore stale Optuna output')
 assert.equal(candidate.config.screener.minDailyTurnover, DEFAULT_TRADING_CONFIG.screener.minDailyTurnover, 'execution-universe capacity floor must not be changed by alpha Optuna')
 assert.equal((candidate.config.L2_formula as any).conformal_coverage, 0.93)
-assert.equal(candidate.config.circuit.drawdownHalt, 0.14)
+assert.equal(candidate.config.circuit.drawdownHalt, DEFAULT_TRADING_CONFIG.circuit.drawdownHalt)
+assert.equal(candidate.config.circuit.maxPositionPct, DEFAULT_TRADING_CONFIG.circuit.maxPositionPct)
 assert.equal(candidate.config.position.riskPctPerTrade, 0.012)
+assert.ok(!candidate.updatedFields.some((field) => /drawdownHalt|maxPositionPct/i.test(field)))
 assert.equal(candidate.config.rrg.leadingBonus, 1.3)
 assert.equal((candidate.config.alphaFramework.allocation.weights.bull as any).technical, 0.42)
 assert(candidate.updatedFields.includes('barrier.upperMult'))
@@ -205,4 +208,78 @@ assert.throws(
   assert.equal(field.optuna, false)
   assert.equal(field.owner, 'trading:config')
   assert.equal(field.default, LIQUIDITY_POOL_MEDIAN_RATIO_DEFAULT)
+}
+
+// Wei 10/28 NEW-H1e / Card #132 (Q1=A): circuit.drawdownHalt and circuit.maxPositionPct are
+// risk-owner limits (config/kv/manifest.json: optuna=false), never overwritten by any Optuna
+// source (risk_params, l2_sensitivity, or composite research_sweep).
+{
+  assert.ok(DRAWDOWN_HALT_KEYS.has('drawdownHalt') && DRAWDOWN_HALT_KEYS.has('drawdown_halt'))
+  assert.ok(MAX_POSITION_PCT_KEYS.has('maxPositionPct') && MAX_POSITION_PCT_KEYS.has('max_position_pct'))
+
+  // 1) Hostile composite (research_sweep): poison EVERY composite source with drawdown_halt/drawdownHalt/max_position_pct/maxPositionPct
+  const current = structuredClone(DEFAULT_TRADING_CONFIG)
+  current.circuit.drawdownHalt = 0.15
+  current.circuit.maxPositionPct = 0.08
+  const hostileCircuit = {
+    drawdown_halt: 0.09,
+    drawdownHalt: 0.09,
+    max_position_pct: 0.18,
+    maxPositionPct: 0.18,
+    circuit: { drawdownHalt: 0.09, drawdown_halt: 0.09, maxPositionPct: 0.18, max_position_pct: 0.18 },
+  }
+  const poisonedSources = Object.fromEntries(
+    Object.entries(sources).map(([k, v]) => [k, { ...v, ...hostileCircuit }]),
+  )
+  poisonedSources.risk_params = { ...sources.risk_params, ...hostileCircuit, risk_pct: 0.014 }
+  const hostileComposite = mergeCompositeOptunaCandidate(
+    current,
+    poisonedSources,
+    mergeAlphaFrameworkConfig,
+  )
+  assert.equal(hostileComposite.config.circuit.drawdownHalt, 0.15)
+  assert.equal(hostileComposite.config.circuit.maxPositionPct, 0.08)
+  assert.equal(hostileComposite.config.position.riskPctPerTrade, 0.014)
+  assert.deepEqual(hostileComposite.skippedFields, [
+    { field: 'circuit.drawdownHalt', reason: 'trading_config_owns_drawdown_halt' },
+    { field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' },
+  ])
+  assert.ok(!hostileComposite.updatedFields.some((f) => /drawdown_?halt|max_?position_?pct/i.test(f)))
+
+  // 2) Hostile l2_sensitivity payload (both camelCase and snake_case)
+  const l2Merged = mergeOptunaConfigSource(
+    current,
+    'l2_sensitivity',
+    {
+      circuit: {
+        drawdownHalt: 0.09,
+        drawdown_halt: 0.11,
+        maxPositionPct: 0.22,
+        max_position_pct: 0.19,
+        drawdownScaleStart: 0.04,
+      },
+      L2_formula: { night_drop_severe_pct: -0.02 },
+    },
+    mergeAlphaFrameworkConfig,
+  )
+  assert.equal(l2Merged.config.circuit.drawdownHalt, 0.15)
+  assert.equal(l2Merged.config.circuit.maxPositionPct, 0.08)
+  assert.equal(l2Merged.config.circuit.drawdownScaleStart, 0.04)
+  assert.equal((l2Merged.config.L2_formula as any).night_drop_severe_pct, -0.02)
+  assert.deepEqual(l2Merged.skippedFields, [
+    { field: 'circuit.drawdownHalt', reason: 'trading_config_owns_drawdown_halt' },
+    { field: 'circuit.maxPositionPct', reason: 'trading_config_owns_max_position_pct' },
+  ])
+  assert.deepEqual(l2Merged.updatedFields, ['circuit.drawdownScaleStart', 'L2_formula.night_drop_severe_pct'])
+  assert.ok(!(COMPOSITE_OPTUNA_CONFIG_SOURCES as readonly string[]).includes('l2_sensitivity'))
+
+  // 3) Manifest locks optuna=false for both circuit.drawdownHalt and circuit.maxPositionPct
+  const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
+  const fields = manifest.keys['trading:config'].fields
+  assert.equal(fields['circuit.drawdownHalt'].optuna, false)
+  assert.equal(fields['circuit.drawdownHalt'].owner, 'trading:config')
+  assert.equal(fields['circuit.drawdownHalt'].default, DEFAULT_TRADING_CONFIG.circuit.drawdownHalt)
+  assert.equal(fields['circuit.maxPositionPct'].optuna, false)
+  assert.equal(fields['circuit.maxPositionPct'].owner, 'trading:config')
+  assert.equal(fields['circuit.maxPositionPct'].default, DEFAULT_TRADING_CONFIG.circuit.maxPositionPct)
 }

@@ -780,11 +780,25 @@ def run_conformal(req: OptunaReq = Body(default=OptunaReq())):
 
 @router.post("/risk_params")
 def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
-    """Optuna risk_params: drawdown / position pct / trail switches"""
+    """Optuna risk_params: trailing / replacement params under live owner drawdownHalt"""
     try:
         from optuna_risk_params import search_risk_params  # type: ignore
     except ImportError as e:
         raise HTTPException(500, f"optuna_risk_params import failed: {e}")
+
+    # Fail closed before loading daily PnL: drawdownHalt is owned by trading:config, never defaulted or searched.
+    from services.trading_config_loader import load_merged_trading_config_with_contract
+    cfg_result = load_merged_trading_config_with_contract()
+    circuit_cfg = (cfg_result.config or {}).get("circuit")
+    raw_halt = circuit_cfg.get("drawdownHalt") if isinstance(circuit_cfg, dict) else None
+    if (
+        isinstance(raw_halt, bool)
+        or not isinstance(raw_halt, (int, float))
+        or not math.isfinite(float(raw_halt))
+        or not (0 < float(raw_halt) < 1)
+    ):
+        raise HTTPException(409, "drawdown_halt_owner_unavailable")
+    drawdown_halt = float(raw_halt)
 
     # Phase 1.5: 改用 paper_daily_snapshots.pnl_pct 作為 daily returns
     policy = OptunaRoutePolicy.from_env()
@@ -796,8 +810,8 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
     if len(trade_returns) < policy.risk_min_daily_returns:
         raise HTTPException(400, f"Insufficient daily returns: {len(trade_returns)}")
 
-    logger.info(f"[Optuna/risk_params] {len(trade_returns)} daily returns")
-    result = search_risk_params(trade_returns)
+    logger.info(f"[Optuna/risk_params] {len(trade_returns)} daily returns (drawdown_halt={drawdown_halt})")
+    result = search_risk_params(trade_returns, drawdown_halt=drawdown_halt)
     best = result.get("best_params", {})
 
     push_response = None
@@ -807,8 +821,13 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
             meta={"n_returns": len(trade_returns), "policy": policy.to_dict()},
         )
 
-    return {"status": "completed", "source": "risk_params", "best_params": best,
-            "push": push_response}
+    return {
+        "status": "completed",
+        "source": "risk_params",
+        "best_params": best,
+        "drawdown_halt_source": "trading:config.circuit.drawdownHalt",
+        "push": push_response,
+    }
 
 
 @router.post("/s12_smcvwap_tw")
@@ -1615,7 +1634,7 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
     """
     try:
         from optuna_l2_sensitivity import (  # type: ignore
-            run_l2_sensitivity_search, DEFAULT_SEARCH_SPACE, RETIRED_PATHS, _l2_push_allowed, _l2_push_blockers,
+            run_l2_sensitivity_search, DEFAULT_SEARCH_SPACE, UNSEARCHED_PATHS, _l2_push_allowed, _l2_push_blockers,
         )
     except ImportError as e:
         raise HTTPException(500, f"optuna_l2_sensitivity import failed: {e}")
@@ -1632,9 +1651,9 @@ def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq()))
         logger.warning("[Optuna/l2_sensitivity] trading:config degraded: %s", cfg_result.contract.to_dict())
     kv_space = (baseline_config.get("optuna_l2") or {}).get("search_space")
     kv_dims = (kv_space or {}).get("dims") if isinstance(kv_space, dict) else None
-    # Retired paths no longer change any decision. A KV space left with none to search
+    # Retired and risk-owned paths are excluded from Optuna search. A KV space left with none to search
     # fails closed: silently searching the defaults would widen what the KV owner chose.
-    search_space = [dim for dim in kv_dims or [] if dim.get("path") not in RETIRED_PATHS]
+    search_space = [dim for dim in kv_dims or [] if dim.get("path") not in UNSEARCHED_PATHS]
     if kv_dims and not search_space:
         raise HTTPException(422, "l2_search_space_all_retired")
     used_source = "KV" if search_space else "DEFAULT_SEARCH_SPACE"

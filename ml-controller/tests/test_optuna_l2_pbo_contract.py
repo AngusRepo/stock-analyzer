@@ -102,7 +102,7 @@ def test_l2_push_allowed_requires_passed_pbo_and_walk_forward_evidence():
     assert _l2_push_allowed(
         push_kv=True,
         dry_run=False,
-        best_params_nested={"circuit": {"drawdownHalt": 0.12}},
+        best_params_nested={"circuit": {"drawdownScaleStart": 0.04}},
         pbo_audit={"go_live_verdict": "FAIL"},
         walk_forward_evidence={"passed": True},
     ) is False
@@ -110,14 +110,14 @@ def test_l2_push_allowed_requires_passed_pbo_and_walk_forward_evidence():
     assert _l2_push_allowed(
         push_kv=True,
         dry_run=False,
-        best_params_nested={"circuit": {"drawdownHalt": 0.12}},
+        best_params_nested={"circuit": {"drawdownScaleStart": 0.04}},
         pbo_audit={"go_live_verdict": "PASS"},
     ) is False
 
     assert _l2_push_allowed(
         push_kv=True,
         dry_run=False,
-        best_params_nested={"circuit": {"drawdownHalt": 0.12}},
+        best_params_nested={"circuit": {"drawdownScaleStart": 0.04}},
         pbo_audit={"go_live_verdict": "PASS"},
         walk_forward_evidence={"decision": "PASS"},
     ) is True
@@ -164,8 +164,10 @@ def test_retired_confidence_dims_never_reach_the_replay_or_the_push_payload(monk
     from types import SimpleNamespace
     from services import backtest_engine
     assert set(RETIRED_CONFIDENCE) <= l2.RETIRED_PATHS
+    assert {'circuit.drawdownHalt', 'circuit.maxPositionPct'} <= l2.RISK_OWNER_PATHS
     assert not set(RETIRED_CONFIDENCE) & {dim['path'] for dim in DEFAULT_SEARCH_SPACE}
-    assert len(DEFAULT_SEARCH_SPACE) == 11
+    assert not l2.RISK_OWNER_PATHS & {dim['path'] for dim in DEFAULT_SEARCH_SPACE}
+    assert len(DEFAULT_SEARCH_SPACE) == 10
     monkeypatch.delenv('CF_D1_RESEARCH_DB_ID', raising=False)
     monkeypatch.setattr(backtest_engine.BacktestDataset, 'load_for_research',
                         lambda **_: (object(), {'source': 'snapshot'}))
@@ -178,18 +180,24 @@ def test_retired_confidence_dims_never_reach_the_replay_or_the_push_payload(monk
     monkeypatch.setattr(backtest_engine, 'replay_period', replay)
     kv_space = [{'name': path.split('.')[1], 'path': path, 'type': 'uniform', 'low': lo, 'high': hi}
                 for path, (lo, hi) in RETIRED_CONFIDENCE.items()]
-    kv_space.append({'name': 'drawdownHalt', 'path': 'circuit.drawdownHalt', 'type': 'uniform',
-                     'low': .08, 'high': .25})
+    kv_space.extend([
+        {'name': 'drawdownHalt', 'path': 'circuit.drawdownHalt', 'type': 'uniform', 'low': .08, 'high': .25},
+        {'name': 'maxPositionPct', 'path': 'circuit.maxPositionPct', 'type': 'uniform', 'low': .04, 'high': .12},
+        {'name': 'drawdownScaleStart', 'path': 'circuit.drawdownScaleStart', 'type': 'uniform', 'low': .01, 'high': .08},
+    ])
     baseline = {'positionRiskDistribution': kv_position_risk,
                 'circuit': {'sellConfThreshold': .66, 'buyConfThreshold': .6, 'lowAccuracyThreshold': .45,
-                            'drawdownRaisedConf': .7, 'drawdownHalt': .15},
+                            'drawdownRaisedConf': .7, 'drawdownHalt': .15, 'maxPositionPct': .08,
+                            'drawdownScaleStart': .03},
                 'L2_formula': {path.split('.')[1]: 0.123 for path in RETIRED_CONFIDENCE
                                if path.startswith('L2_formula.')}}
     result = l2.run_l2_sensitivity_search(search_space=kv_space, start_date='2026-01-01', end_date='2026-03-31',
                                           baseline_config=baseline, n_trials=2)
-    assert set(result['best_params']) == {'drawdownHalt'}
-    assert result['best_params_nested'] == {'circuit': {'drawdownHalt': result['best_params']['drawdownHalt']}}
-    for params in seen:                                                     # baseline untouched
-        assert {k: v for k, v in params['circuit'].items() if k != 'drawdownHalt'} == \
-            {k: v for k, v in baseline['circuit'].items() if k != 'drawdownHalt'}
+    assert set(result['best_params']) == {'drawdownScaleStart'}
+    assert result['best_params_nested'] == {'circuit': {'drawdownScaleStart': result['best_params']['drawdownScaleStart']}}
+    for params in seen:                                                     # baseline untouched (including drawdownHalt & maxPositionPct)
+        assert params['circuit']['drawdownHalt'] == .15
+        assert params['circuit']['maxPositionPct'] == .08
+        assert {k: v for k, v in params['circuit'].items() if k != 'drawdownScaleStart'} == \
+            {k: v for k, v in baseline['circuit'].items() if k != 'drawdownScaleStart'}
         assert params['L2_formula'] == baseline['L2_formula']

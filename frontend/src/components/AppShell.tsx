@@ -8,7 +8,6 @@ import {
   ChevronRight,
   GitBranch,
   LayoutDashboard,
-  ListTodo,
   LogIn,
   LogOut,
   Menu,
@@ -33,7 +32,6 @@ const NAV_ITEMS: NavItem[] = [
   { label: 'OBS', icon: Activity, href: '/obs', adminOnly: true },
   { label: '流程與策略', icon: GitBranch, href: '/pipeline', adminOnly: true },
   { label: '模型池', icon: Boxes, href: '/model-pool', adminOnly: true },
-  { label: '待辦', icon: ListTodo, href: '/todo', adminOnly: true },
 ]
 
 function isActivePath(itemHref: string, currentPath: string) {

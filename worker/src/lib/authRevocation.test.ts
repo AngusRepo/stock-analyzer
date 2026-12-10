@@ -444,7 +444,6 @@ interface VerifyJwtOccurrence {
 const VERIFY_JWT_WHITELIST: Record<string, number> = {
   'lib/auth.ts': 2, // verifyJWT definition + verifyActiveJWT internal call
   'routes/auth.ts': 1, // logout revocation
-  'routes/todoBoardRoutes.ts': 1, // actorOf post-auth email lookup
 }
 
 function collectNonTestTsFiles(rootDir: string): string[] {
@@ -495,7 +494,7 @@ function findUnexpectedVerifyJwtCalls(occurrences: VerifyJwtOccurrence[]): strin
   return errors
 }
 
-test('static contract (D4): verifyJWT( appears ONLY in the 4 whitelisted locations across worker/src', () => {
+test('static contract (D4): verifyJWT( appears ONLY in the 3 whitelisted locations across worker/src', () => {
   const srcRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const occurrences = scanVerifyJwtOccurrences(srcRoot)
   const errors = findUnexpectedVerifyJwtCalls(occurrences)
@@ -503,8 +502,8 @@ test('static contract (D4): verifyJWT( appears ONLY in the 4 whitelisted locatio
   assert.deepEqual(errors, [], errors.join('\n'))
   assert.equal(
     occurrences.length,
-    4,
-    `expected exactly 4 verifyJWT( occurrences, got ${occurrences.length}: ${occurrences.map((o) => `${o.relPath}:${o.line}`).join(', ')}`,
+    3,
+    `expected exactly 3 verifyJWT( occurrences, got ${occurrences.length}: ${occurrences.map((o) => `${o.relPath}:${o.line}`).join(', ')}`,
   )
   assert.equal(
     occurrences.filter((o) => o.relPath === 'routes/paper.ts').length,
@@ -518,7 +517,6 @@ test('static contract (D4): detector reports filename and line number for any un
     { relPath: 'lib/auth.ts', line: 58, text: 'export async function verifyJWT(...)' },
     { relPath: 'lib/auth.ts', line: 84, text: 'const payload = await verifyJWT(token, env.JWT_SECRET)' },
     { relPath: 'routes/auth.ts', line: 288, text: 'const payload = await verifyJWT(token, c.env.JWT_SECRET)' },
-    { relPath: 'routes/todoBoardRoutes.ts', line: 140, text: 'const payload = await verifyJWT(token, c.env.JWT_SECRET)' },
     { relPath: 'routes/newLeakyRoute.ts', line: 42, text: 'const p = await verifyJWT(t, c.env.JWT_SECRET)' },
   ])
   assert.equal(errors.length, 1)

@@ -8,6 +8,7 @@ import { verifiedDataDomainControlPlaneDatabase } from '../lib/legacyDatabase'
 import type { Bindings, Variables } from '../types'
 
 export const adminReadRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+const STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS = 600
 
 adminReadRoutes.get('/api/admin/debate-ab/stats', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
@@ -745,12 +746,49 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const date = c.req.query('date') ?? twToday()
-  const { buildStrategyLearningSummary } = await import('../lib/strategyLearning')
+  const rawDate = c.req.query('date')
+  if (rawDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+    return c.json({ success: false, mode: 'read_only', error: 'invalid_date' }, 400)
+  }
+  const date = rawDate ?? twToday()
+  const learningDb = databaseForDataDomain(c.env, 'learning')
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  const [
+    { buildStrategyLearningSummary },
+    { loadRecordedStrategyDecisionEvidenceHealth },
+    {
+      readThroughWorkerCache,
+      workerReadCacheKey,
+      shouldBypassWorkerReadCache,
+      requestWaitUntil,
+      workerReadCacheHeaders,
+    },
+  ] = await Promise.all([
+    import('../lib/strategyLearning'),
+    import('../lib/strategyDecisionEvidenceRecordedHealth'),
+    import('../lib/workerReadCache'),
+  ])
+  const cached = await readThroughWorkerCache(
+    c.env.KV,
+    workerReadCacheKey('strategy:learning:v1', { date }),
+    () => buildStrategyLearningSummary(learningDb, date, {
+      loadDecisionEvidenceHealth: (db, d) => loadRecordedStrategyDecisionEvidenceHealth(db, opsDb, d),
+    }),
+    {
+      ttlSeconds: STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS,
+      bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
+      cacheable: (summary) => summary.decision_evidence_health?.latest_record_status === 'valid'
+        && summary.replacement_gate?.evidence_status !== 'unavailable',
+      waitUntil: requestWaitUntil(c),
+    },
+  )
+  for (const [key, value] of Object.entries(workerReadCacheHeaders(cached, STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS))) {
+    c.header(key, value)
+  }
   return c.json({
     success: true,
     mode: 'read_only',
-    ...(await buildStrategyLearningSummary(databaseForDataDomain(c.env, 'learning'), date)),
+    ...cached.value,
   })
 })
 

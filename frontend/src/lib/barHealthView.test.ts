@@ -27,7 +27,7 @@ test('inline marker text, every switch listed with its time, subscribed_at not i
     '報價年齡 最新 2.1 秒、最大 3.8 秒',
     '開盤區間分 K：完整',
     '分 K 錯誤：無',
-    '訂閱時間：尚未記錄（ENTRY-BARS-1203 上線後才有）',
+    '訂閱時間：未記錄',
   ])
 })
 
@@ -49,4 +49,9 @@ test('no payload or no symbols gives an empty map; time formatter', () => {
   assert.deepEqual(barHealthBySymbol({ ...response, symbols: [] }), {})
   assert.equal(twTime('2026-12-03T01:25:26.000Z', true), '09:25:26')
   assert.equal(twTime(null), '—')
+})
+
+test('subscribed_at with +08:00 timestamp formats to Taipei HH:MM:SS', () => {
+  const withSub = buildDataHealthView({ ...response.symbols[0], subscribed_at: '2026-12-07T08:55:00.730+08:00' })
+  assert.ok(withSub.lines.includes('訂閱時間：08:55:00'), withSub.lines.join('\n'))
 })

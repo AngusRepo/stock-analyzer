@@ -231,3 +231,54 @@ test('第二批錯誤／略過變體不會講成成功，認不得的格式回 u
   assert.doesNotMatch(kv, /比對完成/)
   assert.doesNotMatch(schedulerSummaryZh('sector-flow-pre-screener', 'sector_flow date=2026-11-20 status=brand_new rebuild_run_id=x')!, /狀態狀態/)
 })
+
+// ── 第三批（board#527）：程式模板推導句型（weekly-backtest + 5 個新 job） ──────────
+type CodeShapeJob = { id: string; summary: string; source: string; expect: string[] }
+const codeShapes = JSON.parse(
+  readFileSync(new URL('./fixtures/schedulerSummaryZh.code-shapes-20261209.json', import.meta.url), 'utf8'),
+) as { note: string; jobs: CodeShapeJob[] }
+
+test('board#527 程式模板句型 fixture：每個句型都有中文句、必含字詞齊全、5 個新 job 已註冊', () => {
+  assert.match(codeShapes.note, /由程式模板推導，非 prod 讀回/)
+  assert.ok(codeShapes.jobs.length >= 65, `句型數不足：${codeShapes.jobs.length}`)
+  const newJobs = [
+    'finlab-taxonomy-refresh',
+    'adapt',
+    'data-domain-shadow-backfill-next',
+    'finlab-revenue-monthly',
+    'finlab-fundamental-quarterly',
+  ]
+  for (const id of newJobs) {
+    assert.ok(SCHEDULER_SUMMARY_ZH_JOB_IDS.includes(id), `${id} 未註冊進 SCHEDULER_SUMMARY_ZH_JOB_IDS`)
+  }
+  for (const row of codeShapes.jobs) {
+    assert.ok(row.source && row.source.includes(':'), `${row.id}: fixture 缺 path:line 來源`)
+    const sentence = schedulerSummaryZh(row.id, row.summary)
+    assertHuman(`${row.id} (${row.source})`, sentence)
+    for (const part of row.expect) {
+      assert.ok(sentence!.includes(part), `${row.id} (${row.source}) 缺「${part}」：${sentence}`)
+    }
+  }
+  // 卡片無前綴寫法與帶 weekly_backtest 前綴產出完全相同句子
+  assert.equal(
+    schedulerSummaryZh('weekly-backtest', 'completed validation=blocked trades=55 blockers=pbo:verdict=FAIL'),
+    schedulerSummaryZh('weekly-backtest', 'weekly_backtest completed validation=blocked trades=55 blockers=pbo:verdict=FAIL'),
+  )
+  // finlab-taxonomy-refresh 的 macro_context=skipped 不得翻成「異常」
+  const taxOk = codeShapes.jobs.find((j) => j.id === 'finlab-taxonomy-refresh' && j.summary.includes('updated=12'))!
+  assert.doesNotMatch(schedulerSummaryZh(taxOk.id, taxOk.summary)!, /異常/)
+})
+
+test('board#527 未知 reason 不外洩代碼；schedulerLastErrorZh 遇 weekly-backtest blocker 不丟例外', () => {
+  const unknownReason = schedulerSummaryZh('finlab-fundamental-quarterly', 'failed some_new_reason cycle=2026Q4')
+  if (unknownReason !== undefined) {
+    assertHuman('finlab-fundamental-quarterly unknown reason', unknownReason)
+    assert.ok(!unknownReason.includes('some_new_reason'), `外洩未知代碼：${unknownReason}`)
+    assert.ok(unknownReason.includes('原因代碼見明細'), `缺原因代碼見明細：${unknownReason}`)
+  }
+  assert.doesNotThrow(() => schedulerLastErrorZh('weekly-backtest', 'pbo:verdict=FAIL'))
+  // lastError 帶 Error: 前綴時也能正確翻譯
+  assert.ok(
+    schedulerLastErrorZh('finlab-revenue-monthly', 'Error: FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab monthly revenue release is blocked')?.includes('未啟用'),
+  )
+})

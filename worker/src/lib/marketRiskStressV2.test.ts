@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   calibrateStoredRiskV2Score,
   computeStoredRiskV2,
@@ -8,7 +9,7 @@ import {
   validStoredRiskV2Policy,
 } from './marketRiskStressV2'
 import { DEFAULT_RISK_CONFIG, getRiskConfig } from './riskConfig'
-import { combineMarketRiskLevel, confirmRegimeFamily } from './marketRiskRuntime'
+import { REGIME_CONFIRMATION_LOOKBACK_SESSIONS, combineMarketRiskLevel, confirmRegimeFamily } from './marketRiskRuntime'
 import { fiveSlotSlotFloorRatio, inferFiveSlotTargetExposureFromContext } from './fiveSlotCapitalAllocator'
 import { checkP3MarketRisk } from './riskChecks/p3MarketRisk'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
@@ -160,3 +161,17 @@ void (async () => {
   assert.equal(DEFAULT_RISK_CONFIG.portfolio.storedRiskV2.groupCaps.trend, 15)
   console.log('marketRiskStressV2 tests passed')
 })().catch(error => { console.error(error); process.exit(1) })
+
+// Manifest contract (board#534): portfolio.regimeConfirmSessions is trading:risk_config-owned, hand-changed,
+// default & range match code, and rationale cites board#416 and board#423.
+{
+  const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
+  const field = manifest.keys['trading:risk_config'].fields['portfolio.regimeConfirmSessions']
+  assert.equal(field.owner, 'trading:risk_config')
+  assert.equal(field.optuna, false)
+  assert.equal(field.optional, true)
+  assert.equal(field.default, DEFAULT_RISK_CONFIG.portfolio.regimeConfirmSessions)
+  assert.equal(field.range, `[1, ${REGIME_CONFIRMATION_LOOKBACK_SESSIONS}]`)
+  assert.match(field.note, /board#416/)
+  assert.match(field.note, /board#423/)
+}

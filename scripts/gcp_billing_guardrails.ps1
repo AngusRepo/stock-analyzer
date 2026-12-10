@@ -36,7 +36,7 @@ $MaxBillingQueryBytes = 1073741824
 function Format-RedactedText {
   param([string]$Text)
   if ([string]::IsNullOrEmpty($Text)) { return '' }
-  $sanitized = [regex]::Replace($Text, 'ya29\.[0-9A-Za-z\-_]+', '<access-token>')
+  $sanitized = [regex]::Replace($Text, 'ya29\.[0-9A-Za-z._-]+', '<access-token>')
   $sanitized = [regex]::Replace($sanitized, $BillingAccountPattern, '<billing-account>')
   $sanitized = [regex]::Replace($sanitized, $BucketUriPattern, '<gcs-uri>')
   return $sanitized
@@ -102,41 +102,70 @@ function Invoke-ExternalTool {
 
   if ($Mode -eq 'DryRun') {
     return [pscustomobject]@{
-      ExitCode = 0
-      Output   = ''
+      ExitCode    = 0
+      Output      = ''
+      ErrorOutput = ''
     }
   }
 
   if ($Kind -eq 'gcloud') {
-    $raw = & gcloud @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $text = ($raw | ForEach-Object { [string]$_ }) -join "`n"
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+      $rawStdout = & gcloud @Arguments 2>$errFile
+      $exitCode = $LASTEXITCODE
+      $stdoutText = (@($rawStdout) | ForEach-Object { [string]$_ }) -join "`n"
+      $stderrRaw = if (Test-Path -LiteralPath $errFile) {
+        [System.IO.File]::ReadAllText($errFile)
+      } else { '' }
+      $stderrText = if ($null -eq $stderrRaw) { '' } else { [string]$stderrRaw }
+    } finally {
+      Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
     if ($exitCode -ne 0 -and -not $AllowFailure) {
-      throw "gcloud failed ($exitCode): $(Format-RedactedText $text)"
+      $errDetail = (@($stderrText.Trim(), $stdoutText.Trim()) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' | '
+      throw "gcloud failed ($exitCode): $(Format-RedactedText $errDetail)"
     }
     return [pscustomobject]@{
-      ExitCode = $exitCode
-      Output   = $(if ($SensitiveOutput) { $text.Trim() } else { $text })
+      ExitCode    = $exitCode
+      Output      = $(if ($SensitiveOutput) { $stdoutText.Trim() } else { $stdoutText })
+      ErrorOutput = $stderrText.Trim()
     }
   }
 
   if ($Kind -eq 'bq') {
-    $raw = & bq @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $text = ($raw | ForEach-Object { [string]$_ }) -join "`n"
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+      $rawStdout = & bq @Arguments 2>$errFile
+      $exitCode = $LASTEXITCODE
+      $stdoutText = (@($rawStdout) | ForEach-Object { [string]$_ }) -join "`n"
+      $stderrRaw = if (Test-Path -LiteralPath $errFile) {
+        [System.IO.File]::ReadAllText($errFile)
+      } else { '' }
+      $stderrText = if ($null -eq $stderrRaw) { '' } else { [string]$stderrRaw }
+    } finally {
+      Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
     if ($exitCode -ne 0 -and -not $AllowFailure) {
-      throw "bq failed ($exitCode): $(Format-RedactedText $text)"
+      $errDetail = (@($stderrText.Trim(), $stdoutText.Trim()) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' | '
+      throw "bq failed ($exitCode): $(Format-RedactedText $errDetail)"
     }
     return [pscustomobject]@{
-      ExitCode = $exitCode
-      Output   = $text
+      ExitCode    = $exitCode
+      Output      = $stdoutText
+      ErrorOutput = $stderrText.Trim()
     }
   }
 
-  $response = Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers
+  try {
+    $response = Invoke-RestMethod -Method $Method -Uri $Uri -Headers $Headers
+  } catch {
+    $redactedErr = Format-RedactedText ([string]$_.Exception.Message)
+    throw "REST $Method request failed: $redactedErr"
+  }
   return [pscustomobject]@{
-    ExitCode = 0
-    Output   = $response
+    ExitCode    = 0
+    Output      = $response
+    ErrorOutput = ''
   }
 }
 
@@ -250,6 +279,23 @@ function Invoke-BudgetAction {
       throw "Expected exactly 1 budget named $BudgetDisplayName after apply, found $($matched.Count)"
     }
     $created = $matched[0]
+    $specAmount = $created.amount.specifiedAmount
+    if ($null -eq $specAmount -or [string]$specAmount.currencyCode -ne $Currency -or [decimal]$specAmount.units -ne [decimal]$Amount) {
+      throw "Created budget specifiedAmount mismatch: expected $Amount $Currency"
+    }
+    $rules = @($created.thresholdRules)
+    if ($rules.Count -ne 3) {
+      throw "Expected exactly 3 thresholdRules on created budget, found $($rules.Count)"
+    }
+    foreach ($rule in $rules) {
+      if ([string]$rule.spendBasis -ne 'CURRENT_SPEND') {
+        throw "Unexpected spendBasis on created budget thresholdRule: $($rule.spendBasis)"
+      }
+    }
+    $sortedPercents = @($rules | ForEach-Object { [double]$_.thresholdPercent } | Sort-Object)
+    if (($sortedPercents -join ',') -ne '0.5,0.9,1') {
+      throw "Unexpected thresholdPercent values on created budget: $($sortedPercents -join ',')"
+    }
     $allowedNotificationKeys = @('disableDefaultIamRecipients', 'enableProjectLevelRecipients', 'schemaVersion')
     if ($null -ne $created.notificationsRule) {
       foreach ($prop in $created.notificationsRule.PSObject.Properties) {
@@ -268,11 +314,11 @@ function Invoke-BudgetAction {
   }
 }
 
-# Build keyword list for matching billing export service.description by API name.
+# Build keyword list for matching billing export service.description and sku.description by API name.
 function Get-ServiceCostKeywords {
   param([string]$ServiceName)
   switch -Regex ($ServiceName) {
-    '^ondemandscanning\.googleapis\.com$' { return @('on-demand scanning', 'ondemandscanning', 'container scanning') }
+    '^ondemandscanning\.googleapis\.com$' { return @('on-demand scanning', 'ondemandscanning', 'container scanning', 'artifact analysis', 'container analysis') }
     '^dataplex\.googleapis\.com$' { return @('dataplex') }
     '^dataform\.googleapis\.com$' { return @('dataform') }
     '^analyticshub\.googleapis\.com$' { return @('analytics hub', 'analyticshub') }
@@ -291,6 +337,12 @@ function Invoke-ApiEvidenceAction {
 
   if ($Mode -eq 'Evidence' -and $BillingExportTable -notmatch '^[A-Za-z0-9_.\-:]+$') {
     throw 'Invalid -BillingExportTable format'
+  }
+
+  # Validate explicit -Services allowlist before any external call.
+  $preValidatedServices = $null
+  if ($null -ne $Services -and $Services.Count -gt 0) {
+    $preValidatedServices = @(Resolve-AllowedServices -CandidateServices $Services)
   }
 
   # Discover enabled services (including exact stitch service name if enabled).
@@ -313,8 +365,8 @@ function Invoke-ApiEvidenceAction {
   }
 
   $targetServices = @()
-  if ($null -ne $Services -and $Services.Count -gt 0) {
-    $targetServices = @(Resolve-AllowedServices -CandidateServices $Services)
+  if ($null -ne $preValidatedServices) {
+    $targetServices = @($preValidatedServices)
   } else {
     $targetServices = @($AllowedExactServices)
     $discoveredStitch = @($enabledSet | Where-Object { $_ -match $AllowedStitchPattern } | Sort-Object)
@@ -337,6 +389,11 @@ function Invoke-ApiEvidenceAction {
   try {
     $tokenRes = Invoke-ExternalTool -Kind gcloud -Arguments @('auth', 'print-access-token') -SensitiveOutput
     $accessToken = [string]$tokenRes.Output
+    if ($Mode -ne 'DryRun') {
+      if ($accessToken -match "[\r\n]" -or $accessToken -notmatch '^ya29\.[0-9A-Za-z._-]+$') {
+        throw 'Invalid access token format returned by gcloud auth print-access-token'
+      }
+    }
     $authHeaders = @{ Authorization = "Bearer $accessToken" }
 
     foreach ($svc in $targetServices) {
@@ -364,8 +421,8 @@ function Invoke-ApiEvidenceAction {
     Remove-Variable -Name authHeaders -ErrorAction SilentlyContinue
   }
 
-  # Query 30-day billing export cost (dry_run first, then bounded maximum_bytes_billed execution).
-  $sql = "SELECT LOWER(service.description) AS service_desc, ROUND(SUM(cost), 6) AS cost_30d FROM ``$BillingExportTable`` WHERE usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY) AND (LOWER(service.description) LIKE '%scanning%' OR LOWER(service.description) LIKE '%dataplex%' OR LOWER(service.description) LIKE '%dataform%' OR LOWER(service.description) LIKE '%analytics hub%' OR LOWER(service.description) LIKE '%analyticshub%' OR LOWER(service.description) LIKE '%stitch%') GROUP BY 1"
+  # Query 30-day billing export cost across both service.description and sku.description (dry_run first, then bounded execution).
+  $sql = "SELECT LOWER(service.description) AS service_desc, LOWER(COALESCE(sku.description, '')) AS sku_desc, ROUND(SUM(cost), 6) AS cost_30d FROM ``$BillingExportTable`` WHERE usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY) AND (LOWER(service.description) LIKE '%scanning%' OR LOWER(service.description) LIKE '%artifact analysis%' OR LOWER(service.description) LIKE '%container analysis%' OR LOWER(service.description) LIKE '%dataplex%' OR LOWER(service.description) LIKE '%dataform%' OR LOWER(service.description) LIKE '%analytics hub%' OR LOWER(service.description) LIKE '%analyticshub%' OR LOWER(service.description) LIKE '%stitch%' OR LOWER(COALESCE(sku.description, '')) LIKE '%scanning%' OR LOWER(COALESCE(sku.description, '')) LIKE '%artifact analysis%' OR LOWER(COALESCE(sku.description, '')) LIKE '%container analysis%' OR LOWER(COALESCE(sku.description, '')) LIKE '%dataplex%' OR LOWER(COALESCE(sku.description, '')) LIKE '%dataform%' OR LOWER(COALESCE(sku.description, '')) LIKE '%analytics hub%' OR LOWER(COALESCE(sku.description, '')) LIKE '%analyticshub%' OR LOWER(COALESCE(sku.description, '')) LIKE '%stitch%') GROUP BY 1, 2"
 
   [void](Invoke-ExternalTool -Kind bq -Arguments @(
     'query', '--use_legacy_sql=false', '--dry_run', '--format=json', $sql
@@ -388,7 +445,7 @@ function Invoke-ApiEvidenceAction {
     if ($Mode -eq 'Evidence') {
       $keywords = Get-ServiceCostKeywords -ServiceName $svc
       foreach ($row in $costRows) {
-        $desc = [string]$row.service_desc
+        $desc = ("{0} {1}" -f [string]$row.service_desc, [string]$row.sku_desc)
         foreach ($kw in $keywords) {
           if ($desc.Contains($kw)) {
             $costVal += [decimal]$row.cost_30d
@@ -422,7 +479,8 @@ function Invoke-DisableApisAction {
       if ($disableRes.ExitCode -eq 0) {
         $results += [pscustomobject]@{ Service = $svc; Status = 'disabled'; Detail = '' }
       } else {
-        $sanitizedErr = Format-RedactedText ($disableRes.Output -replace "`r?`n", ' ')
+        $rawErr = (@($disableRes.ErrorOutput, $disableRes.Output) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' | '
+        $sanitizedErr = Format-RedactedText ($rawErr -replace "`r?`n", ' ')
         Write-Host "SKIPPED $svc (kept enabled): $sanitizedErr"
         $results += [pscustomobject]@{ Service = $svc; Status = 'kept_enabled'; Detail = $sanitizedErr }
       }

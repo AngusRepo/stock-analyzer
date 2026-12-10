@@ -111,3 +111,44 @@ def test_all_external_calls_route_through_single_dryrun_guarded_wrapper() -> Non
     assert "curl " not in script.lower()
     assert "Remove-Variable -Name accessToken" in script
     assert "$ErrorActionPreference = 'Stop'" in script
+
+
+def test_stderr_separated_and_token_validated_and_rest_errors_redacted() -> None:
+    script = _read_script()
+    wrapper, _ = _extract_wrapper_and_rest(script)
+
+    # F1(1): gcloud and bq must separate stderr via 2>$errFile and never merge stderr with 2>&1.
+    assert "2>&1" not in script
+    assert "& gcloud @Arguments 2>$errFile" in wrapper
+    assert "& bq @Arguments 2>$errFile" in wrapper
+
+    # F1(2): accessToken must be validated as single-line ya29.* with a fixed token-free error message.
+    assert r"""$accessToken -match "[\r\n]" -or $accessToken -notmatch '^ya29\.[0-9A-Za-z._-]+$'""" in script
+    assert "throw 'Invalid access token format returned by gcloud auth print-access-token'" in script
+
+    # F1(3): Invoke-RestMethod must be wrapped in try/catch redacting exception messages via Format-RedactedText.
+    assert re.search(
+        r"try\s*\{\s*\$response\s*=\s*Invoke-RestMethod.*?\}\s*catch\s*\{.*?Format-RedactedText.*?throw\b",
+        wrapper,
+        flags=re.S,
+    )
+
+
+def test_s1_s2_s3_guardrail_hardening_invariants() -> None:
+    script = _read_script()
+
+    # S1: billing export cost query inspects both service.description and sku.description.
+    assert "LOWER(service.description)" in script
+    assert "LOWER(COALESCE(sku.description, ''))" in script
+
+    # S2: Budget Apply readback asserts amount, 3 threshold rules, and CURRENT_SPEND.
+    assert "[decimal]$specAmount.units -ne [decimal]$Amount" in script
+    assert "$rules.Count -ne 3" in script
+    assert "[string]$rule.spendBasis -ne 'CURRENT_SPEND'" in script
+    assert "($sortedPercents -join ',') -ne '0.5,0.9,1'" in script
+
+    # S3: ApiEvidence validates explicit -Services allowlist before its first Invoke-ExternalTool call.
+    api_ev_match = re.search(r"function Invoke-ApiEvidenceAction\s*\{.*?\n\}", script, flags=re.S)
+    assert api_ev_match is not None
+    api_ev_body = api_ev_match.group(0)
+    assert api_ev_body.index("Resolve-AllowedServices") < api_ev_body.index("Invoke-ExternalTool")

@@ -4,7 +4,7 @@ import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope, advancePaperExecutionClock } from './paperExecutionScope'
 import { persistDailyReview, sealDailyReview } from './paperDailyPlan'
-import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
+import { readL4ExecutionPlan, restrictDailyExecutionPlan } from './paperDailyPlanRuntime'
 import { replacePendingBuyState } from './pendingBuyStore'
 import {
   isInfraUnavailableHaltReason,
@@ -696,5 +696,313 @@ test('admin route POST /api/internal/premarket/infra-halt-rebuild requires servi
     })
   } finally {
     f.close()
+  }
+})
+
+test('(N1-a / Probe A) concurrent daily-head restriction during recomputePlan fails CAS all-or-nothing without touching L4 head or activated', async () => {
+  const s = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  try {
+    await withPaperExecutionScope(s.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s.f.env,
+          { caller: 'wei-admin', reason: 'probe A concurrent daily head advance' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => {
+              await restrictDailyExecutionPlan(s.f.env, s.oldSigned.plan.plan_id, [
+                { symbol: '2330', maxWeight: 0, reason: 'concurrent_restriction' },
+              ])
+              return { status: 'computed', ...s.newSigned }
+            },
+            setupPendingBuys: makeReadySetupPending(s.newSigned.plan.plan_id),
+          },
+        ),
+        (err: unknown) => err instanceof PremarketRebuildError && err.status === 409 && err.code === 'premarket_rebuild_plan_swap_conflict',
+      )
+
+      const l4Head = s.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').get() as { plan_id: string }
+      const dHead = s.f.sqls.paper.prepare('SELECT plan_id, checksum FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { plan_id: string; checksum: string }
+      const oldAct = s.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s.oldSigned.plan.plan_id) as { activated: number }
+      const newRow = s.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s.newSigned.plan.plan_id) as { activated: number } | undefined
+      assert.equal(l4Head.plan_id, s.oldSigned.plan.plan_id, 'L4 head must remain on old plan when daily-head CAS fails')
+      assert.equal(dHead.plan_id, s.oldSigned.plan.plan_id, 'daily head must remain on old plan')
+      assert.equal(oldAct.activated, 1, 'old plan must stay activated=1')
+      assert.equal(newRow?.activated ?? 0, 0, 'new plan must never be activated on CAS conflict')
+
+      const execView = await readL4ExecutionPlan(s.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, s.oldSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.revision, 1, 'concurrent restriction rev1 on old plan remains readable')
+
+      const audit = s.f.sqls.ops.prepare('SELECT level, meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { level: string; meta: string }
+      const meta = JSON.parse(audit.meta)
+      assert.equal(audit.level, 'warn')
+      assert.equal(meta.status, 'rejected')
+      assert.equal(meta.error_code, 'premarket_rebuild_plan_swap_conflict')
+    })
+  } finally {
+    s.f.close()
+  }
+})
+
+test('(N1-b / Probe B) mid-batch trigger abort on paper_daily_plan_heads_v1 rolls back entire dual-head swap atomically', async () => {
+  const s = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  s.f.sqls.paper.exec("CREATE TRIGGER probe_abort BEFORE UPDATE ON paper_daily_plan_heads_v1 BEGIN SELECT RAISE(ABORT,'probe_daily_head_abort'); END")
+  try {
+    await withPaperExecutionScope(s.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s.f.env,
+          { caller: 'wei-admin', reason: 'probe B mid-batch abort' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...s.newSigned }),
+            setupPendingBuys: makeReadySetupPending(s.newSigned.plan.plan_id),
+          },
+        ),
+        /probe_daily_head_abort/,
+      )
+      s.f.sqls.paper.exec('DROP TRIGGER probe_abort')
+
+      const l4Head = s.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').get() as { plan_id: string }
+      const dHead = s.f.sqls.paper.prepare('SELECT plan_id, checksum FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { plan_id: string; checksum: string }
+      const oldAct = s.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s.oldSigned.plan.plan_id) as { activated: number }
+      const newRow = s.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s.newSigned.plan.plan_id) as { activated: number } | undefined
+      const revCount = s.f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_daily_plan_reviews_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { n: number }
+      assert.equal(l4Head.plan_id, s.oldSigned.plan.plan_id, 'L4 head must be rolled back with daily head in same batch')
+      assert.equal(dHead.plan_id, s.oldSigned.plan.plan_id)
+      assert.equal(dHead.checksum, s.oldReview.checksum)
+      assert.equal(oldAct.activated, 1)
+      assert.equal(newRow, undefined, 'aborted single batch must leave no inserted new plan row')
+      assert.equal(revCount.n, 1, 'aborted single batch must leave no inserted rev1 review row')
+
+      const execView = await readL4ExecutionPlan(s.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, s.oldSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.revision, 0)
+
+      const audit = s.f.sqls.ops.prepare('SELECT meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { meta: string }
+      assert.equal(JSON.parse(audit.meta).status, 'rejected')
+    })
+  } finally {
+    s.f.close()
+  }
+})
+
+test('(N2 / Probe C) rollback TOCTOU with concurrent rev2 on newPlan stays all-or-nothing no-op without splitting heads', async () => {
+  const s = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  const dbs = s.f.ports.databases
+  const origPrepare = dbs.paper.prepare
+  let armed = false
+  dbs.paper.prepare = (q: string, a?: any[]) => {
+    const st = origPrepare(q, a)
+    if (armed && q === 'SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?') {
+      return {
+        ...st,
+        bind: (...v: any[]) => {
+          const b = st.bind(...v)
+          return {
+            ...b,
+            first: async () => {
+              const r = await b.first()
+              armed = false
+              // Concurrent restriction advances daily head to rev2 on newPlan right after catch readback,
+              // before rollbackDualHeadAndPending runs.
+              await restrictDailyExecutionPlan(s.f.env, s.newSigned.plan.plan_id, [
+                { symbol: '2330', maxWeight: 0.05, reason: 'concurrent_cap_toctou' },
+              ])
+              return r
+            },
+          }
+        },
+      }
+    }
+    return st
+  }
+  try {
+    await withPaperExecutionScope(s.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s.f.env,
+          { caller: 'wei-admin', reason: 'probe C rollback TOCTOU' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...s.newSigned }),
+            setupPendingBuys: async () => {
+              armed = true
+              throw new Error('probe_pending_failure')
+            },
+          },
+        ),
+        /probe_pending_failure/,
+      )
+      dbs.paper.prepare = origPrepare
+
+      // Rollback daily-head CAS must match 0 rows and gate EVERY statement -> both heads stay on newPlan rev2.
+      const l4Head = s.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').get() as { plan_id: string }
+      const dHead = s.f.sqls.paper.prepare('SELECT plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { plan_id: string }
+      const newAct = s.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s.newSigned.plan.plan_id) as { activated: number }
+      assert.equal(l4Head.plan_id, s.newSigned.plan.plan_id, 'L4 head must NOT revert while daily head is on rev2')
+      assert.equal(dHead.plan_id, s.newSigned.plan.plan_id)
+      assert.equal(newAct.activated, 1, 'new plan must remain activated=1 so execution never breaks')
+
+      const execView = await readL4ExecutionPlan(s.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, s.newSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.revision, 2)
+
+      const audit = s.f.sqls.ops.prepare('SELECT meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { meta: string }
+      const meta = JSON.parse(audit.meta)
+      assert.equal(meta.status, 'rollback_skipped', 'audit must report rollback_skipped when rollback CAS was a no-op')
+      assert.equal(meta.observed_l4_plan_id, s.newSigned.plan.plan_id)
+      assert.equal(meta.observed_daily_plan_id, s.newSigned.plan.plan_id)
+    })
+  } finally {
+    dbs.paper.prepare = origPrepare
+    s.f.close()
+  }
+})
+
+test('(N3 / Probe C2 + Probe D + KV isolation) catch classifies actual DB heads accurately and KV failure never masks primary error or audit', async () => {
+  // Probe C2: concurrent rev2 during setupPendingBuys before catch read -> rollback skipped, audit='rollback_skipped'
+  const c2 = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  try {
+    await withPaperExecutionScope(c2.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          c2.f.env,
+          { caller: 'wei-admin', reason: 'probe C2' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...c2.newSigned }),
+            setupPendingBuys: async () => {
+              await restrictDailyExecutionPlan(c2.f.env, c2.newSigned.plan.plan_id, [
+                { symbol: '2330', maxWeight: 0.05, reason: 'concurrent_cap_c2' },
+              ])
+              throw new Error('probe_c2_pending_failure')
+            },
+          },
+        ),
+        /probe_c2_pending_failure/,
+      )
+      const execView = await readL4ExecutionPlan(c2.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, c2.newSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.revision, 2)
+      const audit = c2.f.sqls.ops.prepare('SELECT meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { meta: string }
+      const meta = JSON.parse(audit.meta)
+      assert.equal(meta.status, 'rollback_skipped')
+      assert.equal(meta.observed_l4_plan_id, c2.newSigned.plan.plan_id)
+      assert.equal(meta.observed_daily_plan_id, c2.newSigned.plan.plan_id)
+    })
+  } finally {
+    c2.f.close()
+  }
+
+  // Probe D: D1 readback fails after commitDualHeadSwap batch already committed -> audit='commit_ambiguous', NOT 'rejected'
+  const d = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  const dbs = d.f.ports.databases
+  const origPrepare = dbs.paper.prepare
+  dbs.paper.prepare = (q: string, a?: any[]) => {
+    const st = origPrepare(q, a)
+    if (q === 'SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1') {
+      return {
+        ...st,
+        first: async () => {
+          throw new Error('D1_ERROR: probe overloaded on readback')
+        },
+      }
+    }
+    return st
+  }
+  try {
+    await withPaperExecutionScope(d.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          d.f.env,
+          { caller: 'wei-admin', reason: 'probe D readback error' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...d.newSigned }),
+            setupPendingBuys: makeReadySetupPending(d.newSigned.plan.plan_id),
+          },
+        ),
+        /probe overloaded on readback/,
+      )
+      dbs.paper.prepare = origPrepare
+
+      // Both heads committed consistently on newPlan rev1; audit must be commit_ambiguous (not rejected).
+      const execView = await readL4ExecutionPlan(d.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, d.newSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.revision, 1)
+      const audit = d.f.sqls.ops.prepare('SELECT meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { meta: string }
+      const meta = JSON.parse(audit.meta)
+      assert.equal(meta.status, 'commit_ambiguous')
+      assert.equal(meta.new_plan_id, d.newSigned.plan.plan_id)
+    })
+  } finally {
+    dbs.paper.prepare = origPrepare
+    d.f.close()
+  }
+
+  // KV restore error during rollback must NOT mask primary failure or skip rolled_back audit.
+  const kvFail = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  const origKvPut = kvFail.f.env.KV.put
+  try {
+    await withPaperExecutionScope(kvFail.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          kvFail.f.env,
+          { caller: 'wei-admin', reason: 'kv restore failure isolation' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...kvFail.newSigned }),
+            setupPendingBuys: async () => {
+              kvFail.f.env.KV.put = async () => {
+                throw new Error('KV_ERROR: simulated kv put down')
+              }
+              throw new Error('primary_pending_failure')
+            },
+          },
+        ),
+        /primary_pending_failure/,
+        'KV restore failure must never mask the primary rebuild error',
+      )
+      const audit = kvFail.f.sqls.ops.prepare('SELECT meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { meta: string }
+      assert.equal(JSON.parse(audit.meta).status, 'rolled_back')
+    })
+  } finally {
+    kvFail.f.env.KV.put = origKvPut
+    kvFail.f.close()
   }
 })

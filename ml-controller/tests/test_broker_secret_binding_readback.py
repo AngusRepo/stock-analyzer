@@ -260,11 +260,26 @@ def test_cert_path_literal_value_is_never_leaked_and_writes_are_refused(tmp_path
     spec = importlib.util.spec_from_file_location("broker_readback", SCRIPT_PATH)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    for forbidden_cmd in (
-        ["run", "services", "update", "ml-controller"],
-        ["run", "services", "replace", "service.yaml"],
-        ["secrets", "remove-iam-policy-binding", "x"],
-    ):
-        with pytest.raises(ValueError, match="Refusing non-read-only"):
-            mod._run_gcloud_readonly(forbidden_cmd)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        for forbidden_cmd in (
+            ["run", "services", "update", "ml-controller"],
+            ["run", "services", "replace", "service.yaml"],
+            ["secrets", "remove-iam-policy-binding", "x"],
+        ):
+            with pytest.raises(ValueError, match="Refusing non-read-only"):
+                mod._run_gcloud_readonly(forbidden_cmd)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+
+def test_plan_rejects_all_flag() -> None:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--all", "--plan"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 2
+    assert "--plan cannot be combined with --all" in proc.stderr

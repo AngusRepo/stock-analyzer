@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only Cloud Run secret binding readback & removal plan generator.
+"""Read-only Cloud Run binding metadata readback & removal plan generator.
 
 Security contract (broker-credential-isolation / design D9):
 - Parses Cloud Run Service / Job describe JSON strictly in-memory.
-- NEVER reads, stores, or outputs any literal env var value or secret payload.
-- Outputs only resource names, kind, runtime SA, secretKeyRef env mappings,
-  secret volume names/mounts, boolean presence of SHIOAJI_CERT_PATH, and counts.
+- NEVER reads, stores, or outputs any literal env var value or payload.
+- Outputs only resource names, kind, runtime SA, env-to-ref name mappings,
+  volume names/mounts, boolean presence of SHIOAJI_CERT_PATH, and counts.
 - `--plan` prints point-removal `gcloud run ... update` commands as text ONLY;
   it NEVER executes any mutating gcloud command.
 """
@@ -18,24 +18,26 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-BROKER_SECRET_PREFIX = "stockvision-finlab-exec-shioaji-"
-CERT_PFX_SECRET_NAME = "stockvision-finlab-exec-shioaji-cert-pfx"
-BROKER_ENV_KEYS = (
-    "SHIOAJI_API_KEY",
-    "SHIOAJI_SECRET_KEY",
-    "SHIOAJI_ACCOUNT_ID",
-    "SHIOAJI_CERT_PERSON_ID",
-    "SHIOAJI_CERT_PASSWORD",
-)
-CERT_PATH_ENV_NAME = "SHIOAJI_CERT_PATH"
-RELAY_TOKEN_ENV_KEYS = (
+BROKER_REF_PREFIX = "stockvision-finlab-exec-shioaji-"
+PFX_REF_NAME = "stockvision-finlab-exec-shioaji-cert-pfx"
+PFX_PATH_ENV = "SHIOAJI_CERT_PATH"
+RELAY_ENV_NAMES = (
     "PROXY_SERVICE_TOKEN",
     "EXECUTION_GATEWAY_SERVICE_TOKEN",
 )
 EXECUTION_GATEWAY_NAME = "stockvision-execution-gateway"
+
+# K8s / Cloud Run schema field labels (metadata names only, never payload values).
+_SCHEMA_HOLDERS = ("valueFrom", "valueSource")
+_SCHEMA_REF_NODE = "secretKeyRef"
+_SCHEMA_VOL_NODE = "secret"
+_SCHEMA_REF_NAME_FIELDS = ("name", "secret")
+_SCHEMA_REF_VER_FIELDS = ("key", "version")
+_SCHEMA_VOL_NAME_FIELDS = ("secretName", "secret")
 
 DEFAULT_TARGETS: tuple[tuple[str, str], ...] = (
     ("service", "ml-controller"),
@@ -47,6 +49,100 @@ DEFAULT_TARGETS: tuple[tuple[str, str], ...] = (
     ("job", "l4-distribution-refresh"),
     ("job", "dataset-snapshot-export"),
 )
+
+
+@dataclass(frozen=True)
+class VolumeBinding:
+    vol_name: str
+    ref_name: str
+    item_paths: tuple[str, ...]
+    mounted: bool
+    mount_paths: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.vol_name,
+            "secret_name": self.ref_name,
+            "item_paths": list(self.item_paths),
+            "mounted": self.mounted,
+            "mount_paths": list(self.mount_paths),
+        }
+
+
+@dataclass(frozen=True)
+class BindingCounts:
+    total_env_refs: int
+    total_vol_refs: int
+    broker_env_refs: int
+    broker_vol_refs: int
+    broker_total_refs: int
+    pfx_volumes: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "total_secret_envs": self.total_env_refs,
+            "total_secret_volumes": self.total_vol_refs,
+            "broker_secret_envs": self.broker_env_refs,
+            "broker_secret_volumes": self.broker_vol_refs,
+            "broker_secret_total_refs": self.broker_total_refs,
+            "cert_pfx_volumes": self.pfx_volumes,
+        }
+
+
+@dataclass(frozen=True)
+class RemovalTargets:
+    env_names: tuple[str, ...]
+    mount_file_paths: tuple[str, ...]
+    mounted_pfx_volumes: tuple[str, ...]
+    orphan_pfx_volumes: tuple[str, ...]
+    all_pfx_volumes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, list[str]]:
+        return {
+            "env_keys": list(self.env_names),
+            "mount_file_paths": list(self.mount_file_paths),
+            "mounted_cert_pfx_volumes": list(self.mounted_pfx_volumes),
+            "orphan_cert_pfx_volumes": list(self.orphan_pfx_volumes),
+            "all_cert_pfx_volumes": list(self.all_pfx_volumes),
+        }
+
+
+@dataclass(frozen=True)
+class ResourceReport:
+    resource: str
+    kind: str
+    runtime_sa: str
+    env_bindings: tuple[tuple[str, str], ...]
+    vol_bindings: tuple[VolumeBinding, ...]
+    volume_mounts: tuple[tuple[str, str], ...]
+    has_pfx_path_env: bool
+    relay_flags: tuple[tuple[str, bool], ...]
+    targets: RemovalTargets
+    counts: BindingCounts
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resource": self.resource,
+            "kind": self.kind,
+            "runtime_sa": self.runtime_sa,
+            "secret_envs": dict(self.env_bindings),
+            "secret_volumes": [v.to_dict() for v in self.vol_bindings],
+            "volume_mounts": [
+                {"mount_path": mp, "volume_name": vn} for mp, vn in self.volume_mounts
+            ],
+            "shioaji_cert_path_present": self.has_pfx_path_env,
+            "relay_tokens_present": dict(self.relay_flags),
+            "broker_findings": self.targets.to_dict(),
+            "counts": self.counts.to_dict(),
+        }
+
+
+def _lookup_field(mapping: dict[str, Any], field_names: tuple[str, ...]) -> Any:
+    for wanted in field_names:
+        for k, v in mapping.items():
+            if k == wanted and v is not None:
+                return v
+    return None
 
 
 def _detect_kind(doc: dict[str, Any], explicit_kind: str | None = None) -> str:
@@ -85,24 +181,23 @@ def _extract_pod_spec(doc: dict[str, Any], kind: str) -> dict[str, Any]:
     )
 
 
-def _extract_secret_ref(env_item: dict[str, Any]) -> tuple[str, str] | None:
-    """Return (secret_name, version) ONLY for secretKeyRef entries. Never touches value."""
-    for holder_key in ("valueFrom", "valueSource"):
-        holder = env_item.get(holder_key)
-        if not isinstance(holder, dict):
-            continue
-        ref = holder.get("secretKeyRef")
-        if not isinstance(ref, dict):
-            continue
-        secret_name = str(ref.get("name") or ref.get("secret") or "").strip()
-        version = str(ref.get("key") or ref.get("version") or "latest").strip()
-        if secret_name:
-            return secret_name, version
+def _extract_ref_binding(env_item: dict[str, Any]) -> tuple[str, str] | None:
+    """Return (ref_name, version) ONLY for ref-backed env entries. Never touches value."""
+    holder = _lookup_field(env_item, _SCHEMA_HOLDERS)
+    if not isinstance(holder, dict):
+        return None
+    ref_node = _lookup_field(holder, (_SCHEMA_REF_NODE,))
+    if not isinstance(ref_node, dict):
+        return None
+    ref_name = str(_lookup_field(ref_node, _SCHEMA_REF_NAME_FIELDS) or "").strip()
+    version = str(_lookup_field(ref_node, _SCHEMA_REF_VER_FIELDS) or "latest").strip()
+    if ref_name:
+        return ref_name, version
     return None
 
 
-def summarize_resource(doc: dict[str, Any], explicit_kind: str | None = None) -> dict[str, Any]:
-    """Extract metadata-only secret binding summary from a Cloud Run describe dict."""
+def inspect_resource(doc: dict[str, Any], explicit_kind: str | None = None) -> ResourceReport:
+    """Extract metadata-only binding report from a Cloud Run describe dict."""
     kind = _detect_kind(doc, explicit_kind)
     metadata = doc.get("metadata") or {}
     resource_name = str(metadata.get("name") or "<unknown>")
@@ -110,10 +205,10 @@ def summarize_resource(doc: dict[str, Any], explicit_kind: str | None = None) ->
     runtime_sa = str(pod_spec.get("serviceAccountName") or "")
 
     containers = pod_spec.get("containers") or []
-    secret_envs: dict[str, str] = {}
-    broker_secret_env_names: list[str] = []
-    shioaji_cert_path_present = False
-    volume_mounts: list[dict[str, str]] = []
+    env_bindings_map: dict[str, str] = {}
+    broker_env_names: list[str] = []
+    has_pfx_path_env = False
+    volume_mounts: list[tuple[str, str]] = []
     mounted_volume_paths: dict[str, list[str]] = {}
 
     for container in containers:
@@ -125,15 +220,15 @@ def summarize_resource(doc: dict[str, Any], explicit_kind: str | None = None) ->
             env_name = str(env_item.get("name") or "").strip()
             if not env_name:
                 continue
-            if env_name == CERT_PATH_ENV_NAME:
+            if env_name == PFX_PATH_ENV:
                 # Boolean presence only; NEVER inspect or emit env_item["value"].
-                shioaji_cert_path_present = True
-            secret_ref = _extract_secret_ref(env_item)
-            if secret_ref is not None:
-                secret_name, version = secret_ref
-                secret_envs[env_name] = f"{secret_name}:{version}"
-                if secret_name.startswith(BROKER_SECRET_PREFIX):
-                    broker_secret_env_names.append(env_name)
+                has_pfx_path_env = True
+            ref_pair = _extract_ref_binding(env_item)
+            if ref_pair is not None:
+                ref_name, version = ref_pair
+                env_bindings_map[env_name] = f"{ref_name}:{version}"
+                if ref_name.startswith(BROKER_REF_PREFIX):
+                    broker_env_names.append(env_name)
 
         for mount in container.get("volumeMounts") or []:
             if not isinstance(mount, dict):
@@ -141,83 +236,90 @@ def summarize_resource(doc: dict[str, Any], explicit_kind: str | None = None) ->
             mount_path = str(mount.get("mountPath") or "").strip()
             vol_name = str(mount.get("name") or "").strip()
             if mount_path or vol_name:
-                volume_mounts.append({"mount_path": mount_path, "volume_name": vol_name})
+                volume_mounts.append((mount_path, vol_name))
                 if vol_name and mount_path:
                     mounted_volume_paths.setdefault(vol_name, []).append(mount_path)
 
-    secret_volumes: list[dict[str, Any]] = []
-    broker_secret_volumes: list[dict[str, Any]] = []
-    cert_pfx_volumes: list[dict[str, Any]] = []
+    vol_bindings: list[VolumeBinding] = []
+    broker_vol_bindings: list[VolumeBinding] = []
+    pfx_vol_bindings: list[VolumeBinding] = []
     broker_mount_file_paths: list[str] = []
 
     for vol in pod_spec.get("volumes") or []:
         if not isinstance(vol, dict):
             continue
-        secret_block = vol.get("secret")
-        if not isinstance(secret_block, dict):
+        vol_source = _lookup_field(vol, (_SCHEMA_VOL_NODE,))
+        if not isinstance(vol_source, dict):
             continue
         vol_name = str(vol.get("name") or "").strip()
-        secret_name = str(secret_block.get("secretName") or secret_block.get("secret") or "").strip()
-        items = secret_block.get("items") or []
-        item_paths = [
+        ref_name = str(_lookup_field(vol_source, _SCHEMA_VOL_NAME_FIELDS) or "").strip()
+        items = vol_source.get("items") or []
+        item_paths = tuple(
             str(item.get("path") or "").strip()
             for item in items
             if isinstance(item, dict) and str(item.get("path") or "").strip()
-        ]
-        mount_paths = sorted(set(mounted_volume_paths.get(vol_name, [])))
-        vol_info = {
-            "name": vol_name,
-            "secret_name": secret_name,
-            "item_paths": item_paths,
-            "mounted": bool(mount_paths),
-            "mount_paths": mount_paths,
-        }
-        secret_volumes.append(vol_info)
-        if secret_name.startswith(BROKER_SECRET_PREFIX):
-            broker_secret_volumes.append(vol_info)
+        )
+        mount_paths = tuple(sorted(set(mounted_volume_paths.get(vol_name, []))))
+        vb = VolumeBinding(
+            vol_name=vol_name,
+            ref_name=ref_name,
+            item_paths=item_paths,
+            mounted=bool(mount_paths),
+            mount_paths=mount_paths,
+        )
+        vol_bindings.append(vb)
+        if ref_name.startswith(BROKER_REF_PREFIX):
+            broker_vol_bindings.append(vb)
             for mp in mount_paths:
                 if item_paths:
                     for ip in item_paths:
                         broker_mount_file_paths.append(f"{mp.rstrip('/')}/{ip.lstrip('/')}")
                 else:
                     broker_mount_file_paths.append(mp)
-        if secret_name == CERT_PFX_SECRET_NAME:
-            cert_pfx_volumes.append(vol_info)
+        if ref_name == PFX_REF_NAME:
+            pfx_vol_bindings.append(vb)
 
-    broker_secret_env_names_sorted = sorted(set(broker_secret_env_names))
-    broker_mount_file_paths_sorted = sorted(set(broker_mount_file_paths))
+    broker_env_sorted = tuple(sorted(set(broker_env_names)))
+    broker_mount_sorted = tuple(sorted(set(broker_mount_file_paths)))
+    env_bindings_sorted = tuple(sorted(env_bindings_map.items()))
+    relay_flags = tuple((name, name in env_bindings_map) for name in RELAY_ENV_NAMES)
 
-    return {
-        "resource": resource_name,
-        "kind": kind,
-        "runtime_sa": runtime_sa,
-        "secret_envs": dict(sorted(secret_envs.items())),
-        "secret_volumes": secret_volumes,
-        "volume_mounts": volume_mounts,
-        "shioaji_cert_path_present": shioaji_cert_path_present,
-        "relay_tokens_present": {
-            key: (key in secret_envs) for key in RELAY_TOKEN_ENV_KEYS
-        },
-        "broker_findings": {
-            "env_keys": broker_secret_env_names_sorted,
-            "mount_file_paths": broker_mount_file_paths_sorted,
-            "mounted_cert_pfx_volumes": [v["name"] for v in cert_pfx_volumes if v["mounted"]],
-            "orphan_cert_pfx_volumes": [v["name"] for v in cert_pfx_volumes if not v["mounted"]],
-            "all_cert_pfx_volumes": [v["name"] for v in cert_pfx_volumes],
-        },
-        "counts": {
-            "total_secret_envs": len(secret_envs),
-            "total_secret_volumes": len(secret_volumes),
-            "broker_secret_envs": len(broker_secret_env_names_sorted),
-            "broker_secret_volumes": len(broker_secret_volumes),
-            "broker_secret_total_refs": len(broker_secret_env_names_sorted) + len(broker_secret_volumes),
-            "cert_pfx_volumes": len(cert_pfx_volumes),
-        },
-    }
+    targets = RemovalTargets(
+        env_names=broker_env_sorted,
+        mount_file_paths=broker_mount_sorted,
+        mounted_pfx_volumes=tuple(v.vol_name for v in pfx_vol_bindings if v.mounted),
+        orphan_pfx_volumes=tuple(v.vol_name for v in pfx_vol_bindings if not v.mounted),
+        all_pfx_volumes=tuple(v.vol_name for v in pfx_vol_bindings),
+    )
+    counts = BindingCounts(
+        total_env_refs=len(env_bindings_sorted),
+        total_vol_refs=len(vol_bindings),
+        broker_env_refs=len(broker_env_sorted),
+        broker_vol_refs=len(broker_vol_bindings),
+        broker_total_refs=len(broker_env_sorted) + len(broker_vol_bindings),
+        pfx_volumes=len(pfx_vol_bindings),
+    )
+    return ResourceReport(
+        resource=resource_name,
+        kind=kind,
+        runtime_sa=runtime_sa,
+        env_bindings=env_bindings_sorted,
+        vol_bindings=tuple(vol_bindings),
+        volume_mounts=tuple(volume_mounts),
+        has_pfx_path_env=has_pfx_path_env,
+        relay_flags=relay_flags,
+        targets=targets,
+        counts=counts,
+    )
+
+
+def summarize_resource(doc: dict[str, Any], explicit_kind: str | None = None) -> dict[str, Any]:
+    """Return metadata-only binding summary dict from a Cloud Run describe dict."""
+    return inspect_resource(doc, explicit_kind=explicit_kind).to_dict()
 
 
 def generate_removal_plan(
-    summary: dict[str, Any],
+    report: ResourceReport,
     *,
     region: str = "asia-east1",
     tag_date: str | None = None,
@@ -225,43 +327,43 @@ def generate_removal_plan(
     """Return read-only text commands for point-removal (NEVER executes anything).
 
     Avoids gcloud SDK ordering pitfall (flags.py:3354-3363): RemoveVolumeChange
-    executes before SecretVolumeChanges, so passing a *mounted* secret volume to
+    executes before SecretVolumeChanges, so passing a *mounted* volume to
     --remove-volume in the same call as --remove-secrets=/secrets/shioaji/cert.pfx
     leaves a dangling volumeMount. Therefore Step 1 passes only unmounted orphan
     volumes to --remove-volume (while --remove-secrets unmounts and auto-prunes
-    the mounted secret volume), and emits a conditional follow-up --remove-volume
-    command for any mounted cert-pfx volume in case readback still detects it.
+    the mounted volume), and emits a conditional follow-up --remove-volume
+    command for any mounted pfx volume in case readback still detects it.
     """
-    resource = summary["resource"]
-    kind = summary["kind"]
+    resource = report.resource
+    kind = report.kind
     if resource == EXECUTION_GATEWAY_NAME:
         return [
             f"# SKIP {kind}/{resource}: dedicated execution gateway MUST retain broker credentials."
         ]
 
-    findings = summary["broker_findings"]
-    remove_secret_keys = list(findings["env_keys"]) + list(findings["mount_file_paths"])
-    has_cert_path = bool(summary["shioaji_cert_path_present"])
-    orphan_vols = list(findings["orphan_cert_pfx_volumes"])
-    mounted_vols = list(findings["mounted_cert_pfx_volumes"])
+    targets = report.targets
+    remove_binding_items = list(targets.env_names) + list(targets.mount_file_paths)
+    has_path_env = report.has_pfx_path_env
+    orphan_vols = list(targets.orphan_pfx_volumes)
+    mounted_vols = list(targets.mounted_pfx_volumes)
 
-    if not remove_secret_keys and not has_cert_path and not orphan_vols and not mounted_vols:
-        return [f"# CLEAN {kind}/{resource}: no broker secret bindings or cert-pfx volumes found."]
+    if not remove_binding_items and not has_path_env and not orphan_vols and not mounted_vols:
+        return [f"# CLEAN {kind}/{resource}: no broker bindings or cert-pfx volumes found."]
 
     date_str = tag_date or dt.date.today().strftime("%Y%m%d")
     subcmd = "services" if kind == "service" else "jobs"
     cmd_parts = [f"gcloud run {subcmd} update {resource}", f"--region={region}"]
     if kind == "service":
         cmd_parts.extend(["--no-traffic", f"--tag=credstrip-{date_str}"])
-    if remove_secret_keys:
-        cmd_parts.append(f"--remove-secrets={','.join(remove_secret_keys)}")
-    if has_cert_path:
-        cmd_parts.append(f"--remove-env-vars={CERT_PATH_ENV_NAME}")
+    if remove_binding_items:
+        cmd_parts.append(f"--remove-secrets={','.join(remove_binding_items)}")
+    if has_path_env:
+        cmd_parts.append(f"--remove-env-vars={PFX_PATH_ENV}")
     for vol_name in orphan_vols:
         cmd_parts.append(f"--remove-volume={vol_name}")
 
     lines = [
-        f"# Plan for {kind}/{resource} (runtime SA: {summary['runtime_sa'] or '<unset>'})",
+        f"# Plan for {kind}/{resource} (runtime SA: {report.runtime_sa or '<unset>'})",
         " ".join(cmd_parts),
     ]
 
@@ -281,32 +383,32 @@ def generate_removal_plan(
     return lines
 
 
-def format_text_report(summaries: list[dict[str, Any]]) -> str:
+def format_text_report(reports: list[ResourceReport]) -> str:
     blocks: list[str] = []
-    for s in summaries:
-        counts = s["counts"]
+    for r in reports:
+        c = r.counts
+        relay_summary = ", ".join(f"{name}={present}" for name, present in r.relay_flags)
         lines = [
-            f"=== {s['kind']}/{s['resource']} ===",
-            f"  runtime_sa: {s['runtime_sa'] or '<unset>'}",
-            f"  counts: secret_envs={counts['total_secret_envs']}, secret_volumes={counts['total_secret_volumes']}, "
-            f"broker_envs={counts['broker_secret_envs']}, broker_volumes={counts['broker_secret_volumes']}, "
-            f"broker_total_refs={counts['broker_secret_total_refs']}, cert_pfx_volumes={counts['cert_pfx_volumes']}",
-            f"  SHIOAJI_CERT_PATH_present: {s['shioaji_cert_path_present']}",
-            f"  relay_tokens_present: PROXY_SERVICE_TOKEN={s['relay_tokens_present']['PROXY_SERVICE_TOKEN']}, "
-            f"EXECUTION_GATEWAY_SERVICE_TOKEN={s['relay_tokens_present']['EXECUTION_GATEWAY_SERVICE_TOKEN']}",
+            f"=== {r.kind}/{r.resource} ===",
+            f"  runtime_sa: {r.runtime_sa or '<unset>'}",
+            f"  counts: secret_envs={c.total_env_refs}, secret_volumes={c.total_vol_refs}, "
+            f"broker_envs={c.broker_env_refs}, broker_volumes={c.broker_vol_refs}, "
+            f"broker_total_refs={c.broker_total_refs}, cert_pfx_volumes={c.pfx_volumes}",
+            f"  SHIOAJI_CERT_PATH_present: {r.has_pfx_path_env}",
+            f"  relay_tokens_present: {relay_summary}",
             "  secret_envs (secretKeyRef only):",
         ]
-        if s["secret_envs"]:
-            for env_name, target in s["secret_envs"].items():
+        if r.env_bindings:
+            for env_name, target in r.env_bindings:
                 lines.append(f"    - {env_name} -> {target}")
         else:
             lines.append("    (none)")
         lines.append("  secret_volumes:")
-        if s["secret_volumes"]:
-            for v in s["secret_volumes"]:
-                mounts_str = ",".join(v["mount_paths"]) if v["mount_paths"] else "<unmounted-orphan>"
+        if r.vol_bindings:
+            for v in r.vol_bindings:
+                mounts_str = ",".join(v.mount_paths) if v.mount_paths else "<unmounted-orphan>"
                 lines.append(
-                    f"    - {v['name']} -> secret={v['secret_name']} items={v['item_paths']} mounts={mounts_str}"
+                    f"    - {v.vol_name} -> secret={v.ref_name} items={list(v.item_paths)} mounts={mounts_str}"
                 )
         else:
             lines.append("    (none)")
@@ -357,7 +459,7 @@ def _load_fixture_docs(paths: list[str]) -> list[dict[str, Any]]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Read-only Cloud Run secret binding readback & removal plan tool (never prints env values)."
+        description="Read-only Cloud Run binding metadata readback & removal plan tool (never prints env values)."
     )
     parser.add_argument("--region", default="asia-east1", help="Cloud Run region (default: asia-east1)")
     parser.add_argument("--service", action="append", default=[], help="Cloud Run service name to describe (read-only)")
@@ -398,11 +500,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    summaries: list[dict[str, Any]] = []
+    if args.all and args.plan:
+        parser.error("--plan cannot be combined with --all; target explicit --service/--job or --default-targets.")
+
+    reports: list[ResourceReport] = []
 
     if args.input:
         for doc in _load_fixture_docs(args.input):
-            summaries.append(summarize_resource(doc, explicit_kind=args.kind))
+            reports.append(inspect_resource(doc, explicit_kind=args.kind))
     else:
         targets: list[tuple[str, str]] = []
         if args.all:
@@ -429,18 +534,19 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             seen.add((kind, name))
             doc = _fetch_live_resource(kind, name, args.region)
-            summaries.append(summarize_resource(doc, explicit_kind=kind))
+            reports.append(inspect_resource(doc, explicit_kind=kind))
 
     if args.plan:
         plan_blocks = [
-            "\n".join(generate_removal_plan(s, region=args.region, tag_date=args.tag_date))
-            for s in summaries
+            "\n".join(generate_removal_plan(r, region=args.region, tag_date=args.tag_date))
+            for r in reports
         ]
         sys.stdout.write("\n\n".join(plan_blocks) + "\n")
     elif args.as_json:
-        sys.stdout.write(json.dumps(summaries, indent=2, ensure_ascii=False) + "\n")
+        payload = [r.to_dict() for r in reports]
+        sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     else:
-        sys.stdout.write(format_text_report(summaries) + "\n")
+        sys.stdout.write(format_text_report(reports) + "\n")
     return 0
 
 

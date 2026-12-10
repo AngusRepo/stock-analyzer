@@ -7,14 +7,20 @@ from services.l4_distribution import digest
 from services.l4_distribution_runtime import run
 
 
-def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, leases, weight_caps=None):
+def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, leases, weight_caps=None,
+           inherit_source_forbidden_buys=True, publish=True):
     from services.l4_replan_lease import replan_claim
+    if (not inherit_source_forbidden_buys or not publish) and reason != 'infra_halt_rebuild':
+        raise ValueError('l4_replan_infra_rebuild_reason_required')
     request={'source_plan_id':plan_id,'veto_symbols':sorted(set(veto_symbols)),
              'weight_caps':weight_caps or {},'reason':reason}
+    if not inherit_source_forbidden_buys:
+        request['inherit_source_forbidden_buys']=False
     request_id=digest(request)
-    existing=paper.query('SELECT * FROM l4_replan_requests_v1 WHERE request_id=?',[request_id])
-    if existing and existing[0].get('result_plan_id'):
-        return {'status':'replanned','plan_id':existing[0]['result_plan_id'],'request_id':request_id}
+    if publish:
+        existing=paper.query('SELECT * FROM l4_replan_requests_v1 WHERE request_id=?',[request_id])
+        if existing and existing[0].get('result_plan_id'):
+            return {'status':'replanned','plan_id':existing[0]['result_plan_id'],'request_id':request_id}
     # Claim before snapshot/account reads. A timed-out HTTP caller does not own
     # this lease and cannot release a computation still running on Cloud Run.
     with replan_claim(leases) as fence:
@@ -25,21 +31,28 @@ def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, pu
             return publisher(plan, snapshot)
         return _replan_owned(plan_id=plan_id,veto_symbols=veto_symbols,reason=reason,
             paper=paper,learning=learning,account_reader=account_reader,publisher=fenced_publish,
-            weight_caps=weight_caps)
+            weight_caps=weight_caps,inherit_source_forbidden_buys=inherit_source_forbidden_buys,
+            publish=publish,fence=fence)
 
 
-def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, weight_caps=None):
+def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, weight_caps=None,
+                  inherit_source_forbidden_buys=True, publish=True, fence=None):
+    if (not inherit_source_forbidden_buys or not publish) and reason != 'infra_halt_rebuild':
+        raise ValueError('l4_replan_infra_rebuild_reason_required')
     weight_caps=weight_caps or {}
     request={'source_plan_id':plan_id,'veto_symbols':sorted(set(veto_symbols)),'weight_caps':weight_caps,'reason':reason}
+    if not inherit_source_forbidden_buys:
+        request['inherit_source_forbidden_buys']=False
     request_id=digest(request)
-    existing=paper.query('SELECT * FROM l4_replan_requests_v1 WHERE request_id=?',[request_id])
-    if existing and existing[0].get('result_plan_id'):
-        return {'status':'replanned','plan_id':existing[0]['result_plan_id'],'request_id':request_id}
+    if publish:
+        existing=paper.query('SELECT * FROM l4_replan_requests_v1 WHERE request_id=?',[request_id])
+        if existing and existing[0].get('result_plan_id'):
+            return {'status':'replanned','plan_id':existing[0]['result_plan_id'],'request_id':request_id}
     rows=paper.query('SELECT * FROM l4_portfolio_plans_v1 WHERE plan_id=? AND account_id=1 AND activated=1',[plan_id])
     if len(rows)!=1:
         raise ValueError('l4_replan_source_missing')
     source=json.loads(rows[0]['payload_json'])
-    if (not veto_symbols and not weight_caps and reason!='account_risk_changed') or (set(veto_symbols)|set(weight_caps))-set(source['targets']):
+    if (not veto_symbols and not weight_caps and reason not in ('account_risk_changed','infra_halt_rebuild')) or (set(veto_symbols)|set(weight_caps))-set(source['targets']):
         raise ValueError('l4_replan_veto_outside_pool')
     head=paper.query('SELECT p.* FROM l4_portfolio_head_v1 h JOIN l4_portfolio_plans_v1 p ON h.plan_id=p.plan_id WHERE h.account_id=1',[])
     if len(head)!=1:
@@ -60,7 +73,11 @@ def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_rea
     observed=datetime.fromisoformat(account['observed_at'].replace('Z','+00:00'))
     if not started-timedelta(seconds=5)<=observed<=datetime.now(timezone.utc)+timedelta(seconds=5):
         raise ValueError('l4_replan_account_observation_stale')
-    account['forbidden_buys']=sorted(set(account.get('forbidden_buys',[]))|set(source.get('forbidden_buys',[]))|set(veto_symbols))
+    # Normal replan accumulates vetoes from the active plan; formal same-day infra-halt rebuild
+    # recomputes from current account constraints only so an old risk-check-unavailable full-market
+    # halt does not lock out every eligible symbol.
+    inherited_forbidden=set(source.get('forbidden_buys',[])) if inherit_source_forbidden_buys else set()
+    account['forbidden_buys']=sorted(set(account.get('forbidden_buys',[]))|inherited_forbidden|set(veto_symbols))
     if not account.get('risk_limits') or not account.get('fees'):
         raise ValueError('l4_replan_canonical_risk_context_missing')
     if account.get('active_plan_id')!=source['plan_id']:
@@ -72,13 +89,20 @@ def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_rea
         caps[symbol]=min(caps.get(symbol,1.),cap)
     account['name_caps']=caps
     policy['runtime']['account']=account
-    paper.batch_execute([('INSERT INTO l4_replan_requests_v1(request_id,source_plan_id,request_json) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING',
-                         [request_id,plan_id,json.dumps(request,sort_keys=True)])])
+    if publish:
+        paper.batch_execute([('INSERT INTO l4_replan_requests_v1(request_id,source_plan_id,request_json) VALUES(?,?,?) ON CONFLICT(request_id) DO NOTHING',
+                             [request_id,plan_id,json.dumps(request,sort_keys=True)])])
     output=run(inputs['recommendations'],policy,return_history=inputs['return_history'],
                reward_ledger=inputs['opb_reward_ledger'])
     plan=output[0]['_l4_portfolio_plan']
     if plan['policy_identity']!=source['policy_identity']:
         raise ValueError('l4_replan_policy_changed')
+    if not publish:
+        if fence is not None:
+            fence()
+        canonical=json.dumps({k:v for k,v in plan.items() if k!='plan_id'},sort_keys=True,separators=(',',':'),allow_nan=False)
+        return {'status':'computed','plan':plan,'canonical_payload':canonical,
+                'allocation_snapshot_id':rows[0]['allocation_snapshot_id'],'request_id':request_id}
     publisher(plan,rows[0]['allocation_snapshot_id'])
     paper.batch_execute([('UPDATE l4_replan_requests_v1 SET result_plan_id=? WHERE request_id=? AND result_plan_id IS NULL',
                           [plan['plan_id'],request_id])])

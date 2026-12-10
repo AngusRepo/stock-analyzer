@@ -1,0 +1,568 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { withPaperExecutionScope, advancePaperExecutionClock } from './paperExecutionScope'
+import { persistDailyReview, sealDailyReview } from './paperDailyPlan'
+import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
+import { replacePendingBuyState } from './pendingBuyStore'
+import {
+  isInfraUnavailableHaltReason,
+  PREMARKET_INFRA_REBUILD_AUDIT_CRON,
+  PremarketRebuildError,
+  rebuildPremarketAfterInfraHalt,
+} from './premarketInfraHaltRebuild'
+import { adminControlRoutes } from '../routes/adminControlRoutes'
+
+const TRADE_DATE = '2026-12-10'
+const SIGNAL_DATE = '2026-12-09'
+const SNAPSHOT_ID = 'e'.repeat(64)
+const CONTEXT_HASH = 'c'.repeat(64)
+const POLICY_ID = 'b'.repeat(64)
+const MODEL_SHA = 'd'.repeat(64)
+const atTw = (hhmmss: string) => Date.parse(`${TRADE_DATE}T${hhmmss}+08:00`)
+
+function stable(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']'
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    return '{' + Object.keys(obj).sort().map((k) => JSON.stringify(k) + ':' + stable(obj[k])).join(',') + '}'
+  }
+  return JSON.stringify(value)
+}
+
+async function signPlan(unsigned: Record<string, unknown>) {
+  const canonical_payload = stable(unsigned)
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical_payload))
+  const plan_id = Array.from(new Uint8Array(bytes)).map((b) => b.toString(16).padStart(2, '0')).join('')
+  return {
+    plan: { ...unsigned, plan_id },
+    canonical_payload,
+    allocation_snapshot_id: SNAPSHOT_ID,
+  }
+}
+
+async function buildOldAndNewPlans() {
+  const baseUnsigned = {
+    schema_version: 'l4-portfolio-plan-v1',
+    owner: 'l4_distribution',
+    account_id: 1,
+    signal_date: SIGNAL_DATE,
+    policy_identity: POLICY_ID,
+    model_checksum: MODEL_SHA,
+    nav_at_decision: 1_000_000,
+    account_anchor: {
+      order_watermark: 0,
+      cash: 1_000_000,
+      positions: [],
+      settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+    },
+    proof: {
+      within_tolerance: true,
+      absolute_objective_gap: 0,
+      tolerance: 1e-8,
+      evaluated_candidate_count: 2,
+      preselection: false,
+    },
+    opb: { enabled: true, status: 'active', arm_id: 'base' },
+  }
+
+  const oldSigned = await signPlan({
+    ...baseUnsigned,
+    parent_plan_id: null,
+    forbidden_buys: ['2330', '2454'],
+    weights: { '2330': 0, '2454': 0 },
+    targets: {
+      '2330': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2454': { weight: 0, current_weight: 0, locked: false, expected_return_gross: 0.025 },
+    },
+    constraints: { exposure_cap: 0, name_cap: 0.2, min_weight: 0.03, max_positions: 5 },
+  })
+
+  const newSigned = await signPlan({
+    ...baseUnsigned,
+    parent_plan_id: oldSigned.plan.plan_id,
+    forbidden_buys: [],
+    weights: { '2330': 0.1, '2454': 0.1 },
+    targets: {
+      '2330': { weight: 0.1, current_weight: 0, locked: false, expected_return_gross: 0.03 },
+      '2454': { weight: 0.1, current_weight: 0, locked: false, expected_return_gross: 0.025 },
+    },
+    constraints: { exposure_cap: 0.2, name_cap: 0.2, min_weight: 0.03, max_positions: 5 },
+  })
+
+  return { oldSigned, newSigned }
+}
+
+async function seedHaltedPremarket(options: {
+  haltReason: string
+  nowMs?: number
+  pendingStatus?: 'halted' | 'ready' | 'empty'
+}) {
+  const f = l4NativeFixture()
+  f.env.PAPER_DAILY_PLAN_OWNER = 'premarket_once_v1'
+  f.env.STOCKVISION_AUTH_TOKEN = 'test-service-token'
+  f.ports.nowMs = options.nowMs ?? atTw('08:20:00')
+  f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+
+  const { oldSigned, newSigned } = await buildOldAndNewPlans()
+  f.sqls.paper.prepare(`
+    INSERT INTO l4_portfolio_plans_v1(plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
+    VALUES(?, 1, ?, ?, 1, ?, ?)
+  `).run(oldSigned.plan.plan_id, SIGNAL_DATE, POLICY_ID, SNAPSHOT_ID, JSON.stringify(oldSigned.plan))
+  f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(oldSigned.plan.plan_id)
+
+  const oldReview = await sealDailyReview({
+    plan: oldSigned.plan as any,
+    tradeDate: TRADE_DATE,
+    contextHash: CONTEXT_HASH,
+    nowMs: atTw('07:33:30'),
+    restrictions: [
+      { symbol: '2330', maxWeight: 0, reason: 'premarket_halted' },
+      { symbol: '2454', maxWeight: 0, reason: 'premarket_halted' },
+    ],
+  })
+  await persistDailyReview(f.env.PAPER_DB, oldSigned.plan as any, oldReview, atTw('07:33:30'))
+
+  const oldRunId = await replacePendingBuyState(f.env, {
+    tradeDate: TRADE_DATE,
+    sourceRecoDate: null,
+    status: options.pendingStatus ?? 'halted',
+    debateStatus: 'completed',
+    errorMessage: options.haltReason,
+    pendingBuys: [],
+  })
+
+  return { f, oldSigned, newSigned, oldReview, oldRunId: Number(oldRunId) }
+}
+
+function makeReadySetupPending(newPlanId: string) {
+  return async (env: any) => {
+    await replacePendingBuyState(env, {
+      tradeDate: TRADE_DATE,
+      sourceRecoDate: SIGNAL_DATE,
+      status: 'ready',
+      debateStatus: 'pending',
+      pendingBuys: [
+        {
+          symbol: '2330',
+          name: 'TSMC',
+          signal: 'BUY',
+          confidence: 0.82,
+          ml_entry_price: 1000,
+          ml_stop_loss: 950,
+          ml_target1: 1100,
+          ml_target2: 1150,
+          reason: 'rebuilt_from_l4',
+          watch_points: [`l4_plan:${newPlanId}`],
+          debate_verdict: 'PENDING',
+          risk_pct: 0.1,
+          kelly_pct: 0.1,
+        },
+      ],
+    })
+  }
+}
+
+const healthyRisk = async () => ({
+  halt: false,
+  haltReasons: [],
+  maxPositionPct: 0.08,
+  buyConfThreshold: 0.6,
+  sellConfThreshold: 0.6,
+  triggeredLayers: [],
+  reason: '',
+  targetExposurePct: 0.2,
+  marketTargetExposurePct: 0.2,
+  accountExposureScale: 1,
+  exposureInputs: {},
+  exposureOwner: 'test',
+  newBuyNameScale: 1,
+  accountRiskAsOf: { snapshotsBefore: '', sellsBefore: '' },
+  deRiskExistingPositions: false,
+  marketRiskLevel: 'green' as const,
+  marketRiskScore: 10,
+  marketRiskDate: SIGNAL_DATE,
+  marketRiskStatus: 'ready' as const,
+  marketRiskReasons: [],
+  marketRiskBlockers: [],
+  marketRiskHmmLineage: null,
+})
+
+test('isInfraUnavailableHaltReason admits only infrastructure risk-check-unavailable halts', () => {
+  assert.equal(
+    isInfraUnavailableHaltReason('[P7] P7 risk check unavailable: D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.'),
+    true,
+  )
+  assert.equal(
+    isInfraUnavailableHaltReason('[P5] P5 risk check unavailable: timeout | [P7] P7 risk check unavailable: D1 overloaded'),
+    true,
+  )
+  assert.equal(
+    isInfraUnavailableHaltReason('[P3] P3: P3 risk check unavailable: canonical_market_risk_blocked'),
+    true,
+  )
+  assert.equal(
+    isInfraUnavailableHaltReason('[P3] P3: canonical market risk black: score>=80'),
+    false,
+    'P3 black-light must be rejected',
+  )
+  assert.equal(
+    isInfraUnavailableHaltReason('[P3] P3: canonical market risk black: score>=80 | [P7] P7 risk check unavailable: D1 overloaded'),
+    false,
+    'mixed P3 black-light + P7 infra halt must be rejected',
+  )
+  assert.equal(isInfraUnavailableHaltReason('[S1] 【S1】Kill switch active (manual emergency stop)'), false)
+  assert.equal(isInfraUnavailableHaltReason('[P1] 30日回撤 15.0% 超過 12% 上限'), false)
+  assert.equal(isInfraUnavailableHaltReason('[P7] R33 3 個不重疊批次中 3 批 Ê>成本選股的實現超額低於池平均 0'), false)
+  assert.equal(isInfraUnavailableHaltReason('[P8] 【P8】2026-12-10 vs 2026-12-09 當日虧損 -50000 NT$'), false)
+  assert.equal(isInfraUnavailableHaltReason('circuit_breaker'), false)
+  assert.equal(isInfraUnavailableHaltReason(''), false)
+  assert.equal(isInfraUnavailableHaltReason(null), false)
+})
+
+test('(1) halted(infra) before 08:45 rebuilds plan, supersedes old plan without deleting, regenerates pending buys, re-seals revision+1, and writes audit', async () => {
+  const { f, oldSigned, newSigned, oldReview, oldRunId } = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.',
+    nowMs: atTw('08:20:00'),
+  })
+  try {
+    await withPaperExecutionScope(f.ports, async () => {
+      const result = await rebuildPremarketAfterInfraHalt(
+        f.env,
+        { caller: 'wei-admin', reason: 'P7 D1 overload recovered at 08:20' },
+        {
+          checkRisk: healthyRisk as any,
+          recomputePlan: async () => ({
+            status: 'computed',
+            ...newSigned,
+            request_id: 'f'.repeat(64),
+          }),
+          setupPendingBuys: makeReadySetupPending(newSigned.plan.plan_id),
+        },
+      )
+
+      assert.equal(result.status, 'rebuilt')
+      assert.equal(result.old_plan_id, oldSigned.plan.plan_id)
+      assert.equal(result.new_plan_id, newSigned.plan.plan_id)
+      assert.equal(result.old_revision, 0)
+      assert.equal(result.new_revision, 1)
+      assert.equal(result.old_review_checksum, oldReview.checksum)
+      assert.notEqual(result.new_review_checksum, oldReview.checksum)
+      assert.equal(result.pending_status, 'ready')
+      assert.deepEqual(result.pending_symbols, ['2330'])
+
+      // Old plan retained (never deleted) with activated=0; new plan activated=1; head moved to new plan.
+      const oldRow = f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(oldSigned.plan.plan_id) as { activated: number } | undefined
+      const newRow = f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(newSigned.plan.plan_id) as { activated: number } | undefined
+      const headRow = f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1')
+        .get() as { plan_id: string }
+      assert.equal(oldRow?.activated, 0, 'old plan must remain stored with activated=0')
+      assert.equal(newRow?.activated, 1, 'new plan must be activated=1')
+      assert.equal(headRow.plan_id, newSigned.plan.plan_id)
+
+      // Daily seal advanced to revision+1 with previousHash pointing to old checksum; old review preserved.
+      const reviews = f.sqls.paper.prepare(
+        'SELECT checksum, plan_id, previous_hash, revision FROM paper_daily_plan_reviews_v1 WHERE account_id=1 AND trade_date=? ORDER BY revision',
+      ).all(TRADE_DATE) as Array<{ checksum: string; plan_id: string; previous_hash: string | null; revision: number }>
+      assert.equal(reviews.length, 2)
+      assert.equal(reviews[0].checksum, oldReview.checksum)
+      assert.equal(reviews[0].revision, 0)
+      assert.equal(reviews[1].checksum, result.new_review_checksum)
+      assert.equal(reviews[1].plan_id, newSigned.plan.plan_id)
+      assert.equal(reviews[1].previous_hash, oldReview.checksum)
+      assert.equal(reviews[1].revision, 1)
+
+      // Runtime execution reader validates the rebuilt plan & review cleanly.
+      const activeExec = await readL4ExecutionPlan(f.env, undefined, TRADE_DATE)
+      assert.equal(activeExec?.plan_id, newSigned.plan.plan_id)
+      assert.equal(activeExec?.execution_review?.revision, 1)
+      assert.equal(activeExec?.execution_review?.previousHash, oldReview.checksum)
+      assert.deepEqual(activeExec?.execution_review?.weights, { '2330': 0.1, '2454': 0.1 })
+
+      // Audit log persisted in ops.system_logs with caller, old/new plan_id, reason.
+      const auditRow = f.sqls.ops.prepare(
+        'SELECT level, cron_name, meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1',
+      ).get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { level: string; cron_name: string; meta: string } | undefined
+      assert.ok(auditRow, 'audit record must be written to ops.system_logs')
+      assert.equal(auditRow.level, 'info')
+      const meta = JSON.parse(auditRow.meta)
+      assert.equal(meta.caller, 'wei-admin')
+      assert.equal(meta.reason, 'P7 D1 overload recovered at 08:20')
+      assert.equal(meta.old_plan_id, oldSigned.plan.plan_id)
+      assert.equal(meta.new_plan_id, newSigned.plan.plan_id)
+      assert.equal(meta.old_pending_run_id, oldRunId)
+      assert.equal(meta.status, 'rebuilt')
+
+      // Re-invoking rebuild after recovery must be rejected (no longer halted).
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          f.env,
+          { caller: 'wei-admin', reason: 'duplicate call' },
+          { checkRisk: healthyRisk as any },
+        ),
+        (err: unknown) => err instanceof PremarketRebuildError && err.code === 'premarket_rebuild_not_halted',
+      )
+    })
+  } finally {
+    f.close()
+  }
+})
+
+test('(2) halted(P3 black-light) and genuine risk halts are rejected without calling controller or mutating state', async () => {
+  for (const genuineReason of [
+    '[P3] P3: canonical market risk black: stress>=80',
+    '[P3] P3: canonical market risk black: stress>=80 | [P7] P7 risk check unavailable: D1 overloaded',
+    '[S1] 【S1】Kill switch active (manual emergency stop)',
+    '[P7] R33 3 個不重疊批次中 3 批 Ê>成本選股的實現超額低於池平均 0',
+  ]) {
+    const { f, oldSigned, oldReview } = await seedHaltedPremarket({
+      haltReason: genuineReason,
+      nowMs: atTw('08:20:00'),
+    })
+    let controllerCalled = false
+    try {
+      await withPaperExecutionScope(f.ports, async () => {
+        await assert.rejects(
+          rebuildPremarketAfterInfraHalt(
+            f.env,
+            { caller: 'wei-admin', reason: 'should fail' },
+            {
+              checkRisk: healthyRisk as any,
+              recomputePlan: async () => {
+                controllerCalled = true
+                throw new Error('must not be called')
+              },
+            },
+          ),
+          (err: unknown) => err instanceof PremarketRebuildError && err.status === 409 && err.code === 'premarket_rebuild_not_infra_halt',
+        )
+        assert.equal(controllerCalled, false, 'controller must not be called for genuine risk halt')
+        const head = f.sqls.paper.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+          .get(TRADE_DATE) as { checksum: string; plan_id: string }
+        assert.equal(head.checksum, oldReview.checksum)
+        assert.equal(head.plan_id, oldSigned.plan.plan_id)
+      })
+    } finally {
+      f.close()
+    }
+  }
+})
+
+test('(3) past 08:45 premarketPublicationCutoff is rejected (both before start and if clock crosses 08:45 mid-recompute)', async () => {
+  // 3a. Called at exact 08:45:00 cutoff -> rejected immediately
+  const s1 = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:45:00'),
+  })
+  try {
+    await withPaperExecutionScope(s1.f.ports, async () => {
+      let called = false
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s1.f.env,
+          { caller: 'wei-admin', reason: 'late rebuild' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => {
+              called = true
+              return { status: 'computed', ...s1.newSigned }
+            },
+          },
+        ),
+        (err: unknown) => err instanceof PremarketRebuildError && err.status === 409 && err.code === 'premarket_rebuild_past_cutoff',
+      )
+      assert.equal(called, false)
+    })
+  } finally {
+    s1.f.close()
+  }
+
+  // 3b. Started at 08:44:40, controller took 25s -> crossed 08:45:05 before commit -> rejected, 0 DB writes
+  const s2 = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:44:40'),
+  })
+  try {
+    await withPaperExecutionScope(s2.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s2.f.env,
+          { caller: 'wei-admin', reason: 'crosses cutoff' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => {
+              advancePaperExecutionClock(atTw('08:45:05'))
+              return { status: 'computed', ...s2.newSigned }
+            },
+          },
+        ),
+        (err: unknown) => err instanceof PremarketRebuildError && err.status === 409 && err.code === 'premarket_rebuild_past_cutoff',
+      )
+      const head = s2.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').get() as { plan_id: string }
+      const dhead = s2.f.sqls.paper.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { checksum: string; plan_id: string }
+      assert.equal(head.plan_id, s2.oldSigned.plan.plan_id)
+      assert.equal(dhead.checksum, s2.oldReview.checksum)
+    })
+  } finally {
+    s2.f.close()
+  }
+})
+
+test('(4) mid-rebuild failure leaves old plan activated, head unchanged, old halted pending run intact, and daily seal unchanged', async () => {
+  // 4a. Failure during setupMorningPendingBuys (after L4 plan swap) -> full rollback
+  const s1 = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  const origKvBefore = await s1.f.env.KV.get(`paper:pending_buys:${TRADE_DATE}`)
+  try {
+    await withPaperExecutionScope(s1.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s1.f.env,
+          { caller: 'wei-admin', reason: 'test mid-rebuild pending failure' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...s1.newSigned }),
+            setupPendingBuys: async () => {
+              throw new Error('simulated_pending_buy_write_failure')
+            },
+          },
+        ),
+        /simulated_pending_buy_write_failure/,
+      )
+
+      // Old plan restored to activated=1 at head; new plan activated=0.
+      const oldPlanRow = s1.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s1.oldSigned.plan.plan_id) as { activated: number }
+      const newPlanRow = s1.f.sqls.paper.prepare('SELECT activated FROM l4_portfolio_plans_v1 WHERE plan_id=?')
+        .get(s1.newSigned.plan.plan_id) as { activated: number }
+      const headRow = s1.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1')
+        .get() as { plan_id: string }
+      assert.equal(oldPlanRow.activated, 1, 'old plan must be restored to activated=1')
+      assert.equal(newPlanRow.activated, 0, 'failed new plan must be deactivated')
+      assert.equal(headRow.plan_id, s1.oldSigned.plan.plan_id, 'l4 head must remain on old plan')
+
+      // Daily seal completely untouched at revision 0.
+      const dhead = s1.f.sqls.paper.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { checksum: string; plan_id: string }
+      const revCount = s1.f.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_daily_plan_reviews_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { n: number }
+      assert.equal(dhead.checksum, s1.oldReview.checksum)
+      assert.equal(dhead.plan_id, s1.oldSigned.plan.plan_id)
+      assert.equal(revCount.n, 1)
+
+      // Old halted pending run and KV preserved.
+      const activeRun = s1.f.sqls.paper.prepare("SELECT id, status FROM pending_buy_runs WHERE trade_date=? AND status!='superseded' ORDER BY id DESC LIMIT 1")
+        .get(TRADE_DATE) as { id: number; status: string }
+      assert.equal(activeRun.id, s1.oldRunId)
+      assert.equal(activeRun.status, 'halted')
+      assert.equal(await s1.f.env.KV.get(`paper:pending_buys:${TRADE_DATE}`), origKvBefore)
+
+      // Execution reader still resolves old plan + old review cleanly.
+      const execView = await readL4ExecutionPlan(s1.f.env, undefined, TRADE_DATE)
+      assert.equal(execView?.plan_id, s1.oldSigned.plan.plan_id)
+      assert.equal(execView?.execution_review?.checksum, s1.oldReview.checksum)
+
+      // Rollback audit entry recorded.
+      const audit = s1.f.sqls.ops.prepare('SELECT level, meta FROM system_logs WHERE cron_name=? ORDER BY id DESC LIMIT 1')
+        .get(PREMARKET_INFRA_REBUILD_AUDIT_CRON) as { level: string; meta: string }
+      assert.equal(audit.level, 'warn')
+      assert.equal(JSON.parse(audit.meta).status, 'rolled_back')
+    })
+  } finally {
+    s1.f.close()
+  }
+
+  // 4b. Failure during final daily-seal step (after setupPendingBuys already wrote a new run) -> full rollback
+  const s2 = await seedHaltedPremarket({
+    haltReason: '[P7] P7 risk check unavailable: D1_ERROR: overloaded',
+    nowMs: atTw('08:20:00'),
+  })
+  const origKvBefore2 = await s2.f.env.KV.get(`paper:pending_buys:${TRADE_DATE}`)
+  try {
+    await withPaperExecutionScope(s2.f.ports, async () => {
+      await assert.rejects(
+        rebuildPremarketAfterInfraHalt(
+          s2.f.env,
+          { caller: 'wei-admin', reason: 'test seal write failure' },
+          {
+            checkRisk: healthyRisk as any,
+            recomputePlan: async () => ({ status: 'computed', ...s2.newSigned }),
+            setupPendingBuys: makeReadySetupPending(s2.newSigned.plan.plan_id),
+            commitDailySeal: async () => {
+              throw new Error('simulated_d1_seal_commit_error')
+            },
+          },
+        ),
+        /simulated_d1_seal_commit_error/,
+      )
+
+      // Old plan, head, daily seal, pending run, and KV all rolled back cleanly.
+      const headRow = s2.f.sqls.paper.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').get() as { plan_id: string }
+      const dhead = s2.f.sqls.paper.prepare('SELECT checksum, plan_id FROM paper_daily_plan_heads_v1 WHERE account_id=1 AND trade_date=?')
+        .get(TRADE_DATE) as { checksum: string; plan_id: string }
+      const activeRun = s2.f.sqls.paper.prepare("SELECT id, status FROM pending_buy_runs WHERE trade_date=? AND status!='superseded' ORDER BY id DESC LIMIT 1")
+        .get(TRADE_DATE) as { id: number; status: string }
+      assert.equal(headRow.plan_id, s2.oldSigned.plan.plan_id)
+      assert.equal(dhead.checksum, s2.oldReview.checksum)
+      assert.equal(dhead.plan_id, s2.oldSigned.plan.plan_id)
+      assert.equal(activeRun.id, s2.oldRunId, 'old halted pending_buy_runs row must be restored as active')
+      assert.equal(activeRun.status, 'halted')
+      assert.equal(await s2.f.env.KV.get(`paper:pending_buys:${TRADE_DATE}`), origKvBefore2)
+    })
+  } finally {
+    s2.f.close()
+  }
+})
+
+test('admin route POST /api/internal/premarket/infra-halt-rebuild requires service token and validates inputs', async () => {
+  const { f } = await seedHaltedPremarket({
+    haltReason: '[P3] P3: canonical market risk black: stress>=80',
+    nowMs: atTw('08:20:00'),
+  })
+  try {
+    await withPaperExecutionScope(f.ports, async () => {
+      // Missing auth -> 401
+      const unauth = await adminControlRoutes.fetch(
+        new Request('https://worker.test/api/internal/premarket/infra-halt-rebuild', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ caller: 'wei', reason: 'test' }),
+        }),
+        f.env,
+      )
+      assert.equal(unauth.status, 401)
+
+      // Valid auth + missing reason -> 400
+      const badReq = await adminControlRoutes.fetch(
+        new Request('https://worker.test/api/internal/premarket/infra-halt-rebuild', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer test-service-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ caller: 'wei' }),
+        }),
+        f.env,
+      )
+      assert.equal(badReq.status, 400)
+      assert.equal((await badReq.json() as any).error, 'premarket_rebuild_reason_required')
+
+      // Valid auth + P3 black-light halt -> 409 premarket_rebuild_not_infra_halt
+      const p3Denied = await adminControlRoutes.fetch(
+        new Request('https://worker.test/api/internal/premarket/infra-halt-rebuild', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer test-service-token', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ caller: 'wei', reason: 'check p3 guard' }),
+        }),
+        f.env,
+      )
+      assert.equal(p3Denied.status, 409)
+      assert.equal((await p3Denied.json() as any).error, 'premarket_rebuild_not_infra_halt')
+    })
+  } finally {
+    f.close()
+  }
+})

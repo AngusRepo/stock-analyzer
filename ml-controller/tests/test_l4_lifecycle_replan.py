@@ -101,6 +101,54 @@ def test_veto_replan_failure_retry_and_completed_idempotency(monkeypatch):
     assert policy['runtime']['account']['active_plan_id'] is None
 
 
+def test_infra_halt_rebuild_drops_old_halted_forbidden_buys_and_keeps_account_forbidden_buys(monkeypatch):
+    recs,policy,history=fixture()
+    halted_policy=deepcopy(policy)
+    halted_policy['runtime']['account']['risk_limits']={
+        'exposure_cap':0.0,'name_cap':0.3,'max_positions':2,'min_trade_value':30000,'buys_halted':True,
+    }
+    halted_policy['runtime']['account']['fees']={'buy_cost':.001,'sell_cost':.004}
+    source=run(recs,halted_policy,return_history=history)[0]['_l4_portfolio_plan']
+    assert set(source['forbidden_buys'])=={'A','B','C'}
+    assert all(w==0 for w in source['weights'].values())
+
+    db=Paper(source)
+    inputs={'recommendations':recs,'alpha_policy':{'l4Distribution':policy},'return_history':history,'opb_reward_ledger':[]}
+    from services import paired_nav_journal
+    monkeypatch.setattr(paired_nav_journal,'read_snapshot',lambda *_:{'payload':{'content':{'inputs':inputs}}})
+
+    # Current account has recovered risk limits and only forbids currently held/account-scoped symbol 'A'.
+    account=deepcopy(policy['runtime']['account'])
+    account.update(
+        active_plan_id=source['plan_id'],
+        forbidden_buys=['A'],
+        risk_limits={'exposure_cap':.8,'name_cap':.3,'max_positions':2,'min_trade_value':30000,'buys_halted':False},
+        fees={'buy_cost':.001,'sell_cost':.004},
+    )
+    published=[]
+    with pytest.raises(ValueError,match='l4_replan_infra_rebuild_reason_required'):
+        replan(plan_id=source['plan_id'],veto_symbols=[],reason='account_risk_changed',
+               paper=db,learning=SimpleNamespace(query=None),account_reader=lambda _:deepcopy(account),
+               publisher=lambda p,s:published.append((p,s)),leases=LeaseDB(),
+               inherit_source_forbidden_buys=False,publish=False)
+
+    computed=replan(plan_id=source['plan_id'],veto_symbols=[],reason='infra_halt_rebuild',
+                    paper=db,learning=SimpleNamespace(query=None),account_reader=lambda _:deepcopy(account),
+                    publisher=lambda p,s:published.append((p,s)),leases=LeaseDB(),
+                    inherit_source_forbidden_buys=False,publish=False)
+    assert computed['status']=='computed'
+    assert published==[]
+    assert db.requests=={}
+    plan=computed['plan']
+    assert plan['parent_plan_id']==source['plan_id']
+    assert plan['plan_id']!=source['plan_id']
+    assert plan['forbidden_buys']==['A']
+    assert plan['weights']['A']==0
+    assert sum(plan['weights'].values())>0
+    assert computed['allocation_snapshot_id']=='e'*64
+    assert model.digest(json.loads(computed['canonical_payload']))==plan['plan_id']
+
+
 def test_old_intervention_cannot_report_a_fake_new_l4_contrast():
     from services.paired_nav_intervention import run_isolated_allocation
     with pytest.raises(ValueError,match='legacy_intervention_incompatible'):

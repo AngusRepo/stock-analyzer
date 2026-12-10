@@ -366,9 +366,23 @@ def cmd_rollout(args):
 
             def hook(path):
                 print(json.dumps({'receipt': receipts.publish_progress(head, attempt, path, 'rollout')}), flush=True)
-        return deployer.rollout(source=args.source, out=args.out / 'rollout', build_dir=args.out / 'build',
-                                admission_dir=args.out / 'admission', prior=rollout_prior(args), python=args.python,
-                                resume_staged=args.resume_staged, publish=hook)
+        result = deployer.rollout(source=args.source, out=args.out / 'rollout', build_dir=args.out / 'build',
+                                  admission_dir=args.out / 'admission', prior=rollout_prior(args), python=args.python,
+                                  resume_staged=args.resume_staged, publish=hook)
+        packet = json.loads((args.out / 'build/deployment-build-packet.json').read_bytes())
+        strategy = deployer.deploy_strategy_mining(
+            source=args.source,
+            out=args.out / 'rollout',
+            packet=packet,
+            python=args.python,
+            deadline=deployer.job_deadline(),
+            publish=hook,
+        )
+        result['strategy_mining'] = {
+            'status': strategy.get('status'),
+            'modal_version': strategy.get('modal_version'),
+        }
+        return result
     return action
 
 
@@ -554,6 +568,36 @@ def cmd_alert(args) -> int:
     return 1 if lines else 0
 
 
+def cmd_strategy_mining_status(args) -> int:
+    controller_path = args.out / 'rollout/controller-release.json'
+    if not controller_path.exists():
+        print('no rollout in this run', flush=True)
+        return 0
+    controller = json.loads(controller_path.read_bytes())
+    if controller.get('status') != 'verified':
+        print('controller rollout not verified; strategy-mining deploy not attempted', flush=True)
+        return 0
+    sha = controller.get('source_sha') or 'unknown'
+    strategy_path = args.out / 'rollout/strategy-mining-release.json'
+    if not strategy_path.exists():
+        status, error_type, version = 'missing', 'ReceiptMissing', None
+    else:
+        strategy = json.loads(strategy_path.read_bytes())
+        status = strategy.get('status') or 'unknown'
+        error_type = strategy.get('error_type') or 'none'
+        version = strategy.get('modal_version') or 'unknown'
+    if status == 'verified':
+        print(f'strategy-mining {version} at {sha} verified', flush=True)
+        return 0
+    message = f'strategy-mining Modal app not verified at {sha}: status={status} error_type={error_type}'
+    print(f'::error::{message}', flush=True)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as handle:
+            handle.write(f'## Strategy-mining Modal app readback failed\n\n- {message}\n')
+    return 1
+
+
 def cmd_window(args):
     import release_rollout as deployer
     deployer.wait_outside_scaler_windows(deadline=deployer.job_deadline())
@@ -623,6 +667,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--live', required=True)
     sub.add_parser('window')
     sub.add_parser('alert').add_argument('--out', type=Path, required=True)
+    sub.add_parser('strategy-mining-status').add_argument('--out', type=Path, required=True)
     for name in ('admission', 'build', 'rollout', 'verify', 'seed-receipts'):
         p = sub.add_parser(name)
         p.add_argument('--source', type=Path, default=ROOT, help='release checkout (default: this repo)')
@@ -684,6 +729,8 @@ def main(argv=None) -> None:
         return
     if args.stage == 'alert':
         raise SystemExit(cmd_alert(args))
+    if args.stage == 'strategy-mining-status':
+        raise SystemExit(cmd_strategy_mining_status(args))
     args.source, args.out = args.source.resolve(), args.out.resolve()
     if args.stage == 'admission' and args.new_grant and not all((args.new_native_bundle, args.release_id, args.authorization)):
         raise SystemExit('--new-grant needs --new-native-bundle, --release-id and --authorization')

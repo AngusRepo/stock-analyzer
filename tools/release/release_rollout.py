@@ -1033,3 +1033,165 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             post = dict(status='unknown', mismatches=[], read_errors=[dict(component='post-rollback-state',
                         error_type=type(exc).__name__, reason=str(exc)[:160])])
         raise close_failed_rollout(receipt, errors=errors, reverted=reverted, post=post, grant_staged=grant_staged) from None
+
+
+STRATEGY_MINING_APP = 'stockvision-strategy-mining'
+MODAL_APPS = {
+    'stockvision-ml': 'modal_app.py',
+    STRATEGY_MINING_APP: 'modal_strategy_mining_app.py',
+}
+STRATEGY_DEPLOY_TIMEOUT = timedelta(seconds=2400)
+STRATEGY_VERIFY_RESERVE = timedelta(minutes=15)
+STRATEGY_MIN_WINDOW = timedelta(minutes=5)
+
+
+def deploy_strategy_mining(
+    *,
+    source: Path,
+    out: Path,
+    packet: dict,
+    python: str,
+    deadline: datetime | None,
+    publish=None,
+    run=subprocess.run,
+    history=None,
+    provenance=None,
+    clock=lambda: datetime.now(timezone.utc),
+    sleep=time.sleep,
+) -> dict:
+    """Deploy the research-only strategy-mining Modal app after a verified controller rollout.
+
+    Never raises Exception: failures are recorded durably in rollout/strategy-mining-release.json
+    so the verified controller release is never rolled back and Verify still seals current.json.
+    """
+    out = Path(out)
+    source = Path(source)
+    receipt_path = out / 'strategy-mining-release.json'
+
+    def _now_iso() -> str:
+        try:
+            return clock().isoformat()
+        except Exception:
+            return now()
+
+    def _save_receipt(payload: dict) -> None:
+        out.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        if publish is not None:
+            try:
+                publish(receipt_path)
+            except Exception as exc:
+                print(f'::warning::receipt copy failed for strategy-mining-release.json: {type(exc).__name__}',
+                      flush=True)
+
+    receipt: dict = {
+        'app': STRATEGY_MINING_APP,
+        'source_sha': packet.get('source_sha') if isinstance(packet, dict) else None,
+        'status': 'failed',
+    }
+    try:
+        source_sha = packet['source_sha']
+        expected = dict(
+            schema_version='stockvision-modal-deployment-provenance-v1',
+            source_sha=source_sha,
+            tree_sha=packet['tree'],
+            source_branch=packet['branch'],
+            scheduler_manifest_sha256=packet['scheduler_sha256'],
+        )
+        timeout_s = STRATEGY_DEPLOY_TIMEOUT.total_seconds()
+        if deadline is not None:
+            available = (deadline - clock() - STRATEGY_VERIFY_RESERVE).total_seconds()
+            if available < STRATEGY_MIN_WINDOW.total_seconds():
+                receipt.update(
+                    status='skipped_insufficient_job_time',
+                    remaining_seconds=max(0, int(available)),
+                    completed_at=_now_iso(),
+                )
+                _save_receipt(receipt)
+                return receipt
+            timeout_s = min(timeout_s, available)
+
+        def default_history():
+            raw = subprocess.check_output(
+                [python, '-m', 'modal', 'app', 'history', STRATEGY_MINING_APP, '--json'],
+                text=True,
+                timeout=60,
+            )
+            return json.loads(raw)
+
+        def default_provenance():
+            import modal
+            return modal.Function.from_name(STRATEGY_MINING_APP, 'deployment_provenance').remote()
+
+        history_fn = history or default_history
+        provenance_fn = provenance or default_provenance
+
+        before_rows = history_fn()
+        previous_version = before_rows[0].get('Version') if before_rows else None
+        receipt.update(
+            status='deploying',
+            previous_version=previous_version,
+            started_at=_now_iso(),
+        )
+        _save_receipt(receipt)
+
+        updates = dict(zip(SOURCE_KEYS, (source_sha, packet['tree'], packet['branch'], packet['scheduler_sha256'])))
+        env = {**os.environ, **updates, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
+        for secret_key in ('FINLAB_API_KEY', 'FINLAB_REFRESH_TOKEN', 'FINLAB_SESSION_ID'):
+            env.pop(secret_key, None)
+
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / 'strategy-mining-deploy.log').open('w', encoding='utf-8') as log:
+            result = run(
+                [python, '-m', 'modal', 'deploy', '--tag', source_sha, '--strategy', 'rolling',
+                 MODAL_APPS[STRATEGY_MINING_APP]],
+                cwd=source / 'ml-service',
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=timeout_s,
+            )
+        if result.returncode:
+            raise RuntimeError('strategy_mining_deploy_failed')
+
+        after_rows = history_fn()
+        if not after_rows:
+            raise RuntimeError('strategy_mining_history_empty')
+        latest = after_rows[0]
+        modal_version = latest.get('Version')
+        if latest.get('Tag') != source_sha:
+            raise RuntimeError('strategy_mining_tag_mismatch')
+        if not modal_version or modal_version == previous_version:
+            raise RuntimeError('strategy_mining_version_unchanged')
+
+        actual = None
+        for attempt in range(8):
+            actual = provenance_fn()
+            if actual == expected:
+                break
+            if attempt < 7:
+                sleep(3)
+        else:
+            raise RuntimeError('strategy_mining_provenance_mismatch')
+
+        receipt.update(
+            status='verified',
+            modal_version=modal_version,
+            previous_version=previous_version,
+            provenance=actual,
+            completed_at=_now_iso(),
+        )
+        _save_receipt(receipt)
+        return receipt
+    except Exception as exc:
+        receipt.update(
+            status='failed',
+            error_type=type(exc).__name__,
+            error=str(exc)[:160],
+            failed_at=_now_iso(),
+        )
+        try:
+            _save_receipt(receipt)
+        except Exception:
+            pass
+        return receipt

@@ -192,12 +192,14 @@ def _write_component_to_gcs(bucket, prefix: str, name: str, df: pl.DataFrame, tm
     object_name = f"{prefix.rstrip('/')}/{name}.parquet"
     blob = bucket.blob(object_name)
     blob.upload_from_filename(str(local_path), content_type="application/octet-stream")
+    size_bytes = int(local_path.stat().st_size)
+    local_path.unlink()
     return {
         "name": name,
         "row_count": int(len(df)),
         "gcs_uri": f"gs://{bucket.name}/{object_name}",
         "columns": list(df.columns),
-        "bytes": int(local_path.stat().st_size),
+        "bytes": size_bytes,
         "content_checksum": f"sha256:{digest.hexdigest()}",
     }
 
@@ -560,6 +562,138 @@ def _query_shareholding(start_date: str, end_date: str, chunk_days: int) -> tupl
     )
 
 
+import logging
+
+from services import runtime_phase_metrics
+
+logger = logging.getLogger(__name__)
+
+_BACKTEST_COMPONENT_ORDER: tuple[str, ...] = (
+    "stocks",
+    "us_market_signals",
+    "prices",
+    "indicators",
+    "chips",
+    "broker_flows",
+    "market_risk",
+    "sentiment",
+    "monthly_revenue",
+    "canonical_fundamentals",
+    "margin_data",
+    "shareholding",
+    "corporate_history_records",
+    "corporate_source_records",
+    "market_breadth",
+    "market_regime_state",
+    "verified_predictions",
+    "signals",
+)
+
+
+def _task_attempt_suffix() -> str:
+    raw = os.environ.get("CLOUD_RUN_TASK_ATTEMPT", "").strip()
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return ""
+    attempt = int(raw)
+    return f"/attempt={attempt}" if attempt > 0 else ""
+
+
+def _resolve_compute_snapshot_target(req: DatasetSnapshotExportRequest) -> tuple[Any, str, str, str]:
+    bucket, bucket_name = _gcs_client_bucket()
+    run_id = req.producer_run_id or f"dataset-export-{req.business_date}-{int(time.time())}"
+    prefix = (
+        req.gcs_prefix
+        or f"datasets/{req.kind}/business_date={req.business_date}/run_id={run_id}"
+    ).strip("/")
+    suffix = _task_attempt_suffix()
+    if suffix:
+        prefix = f"{prefix.rstrip('/')}{suffix}"
+    return bucket, bucket_name, run_id, prefix
+
+
+class _ComponentStreamWriter:
+    """Stream dataset snapshot components to GCS one table at a time, registering manifest last."""
+
+    def __init__(self, req: DatasetSnapshotExportRequest) -> None:
+        self._req = req
+        self._bucket: Any = None
+        self._bucket_name: str = ""
+        self._run_id: str = ""
+        self._prefix: str = ""
+        self._tmp_ctx: Any = None
+        self._tmp_dir: Path | None = None
+        self._component_meta: dict[str, dict[str, Any]] = {}
+        self._finished = False
+
+    def __enter__(self) -> _ComponentStreamWriter:
+        self._bucket, self._bucket_name, self._run_id, self._prefix = _resolve_compute_snapshot_target(self._req)
+        self._tmp_ctx = _temporary_directory(prefix="stockvision-dataset-export-")
+        self._tmp_dir = Path(self._tmp_ctx.__enter__())
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            if exc_type is not None:
+                logger.warning(
+                    "[DatasetSnapshotExport] aborted prefix=%s uploaded=%d components=%s",
+                    self._prefix,
+                    len(self._component_meta),
+                    ",".join(self._component_meta.keys()),
+                )
+        finally:
+            if self._tmp_ctx is not None:
+                self._tmp_ctx.__exit__(exc_type, exc, tb)
+        return False
+
+    def write(self, name: str, df: pl.DataFrame) -> dict[str, Any]:
+        if name in self._component_meta:
+            raise ValueError(f"dataset_export_component_duplicate:{name}")
+        assert self._tmp_dir is not None
+        meta = _write_component_to_gcs(self._bucket, self._prefix, name, df, self._tmp_dir)
+        self._component_meta[name] = meta
+        logger.info(
+            "[DatasetSnapshotExport] component=%s rows=%d estimated_bytes=%d parquet_bytes=%d memory=%s",
+            name,
+            meta["row_count"],
+            int(df.estimated_size()),
+            meta["bytes"],
+            runtime_phase_metrics.memory_bytes(),
+        )
+        return meta
+
+    def finish(
+        self,
+        *,
+        schema_version: str,
+        d1_query_counts: dict[str, Any],
+        started: float,
+    ) -> dict[str, Any]:
+        allowed = set(_BACKTEST_COMPONENT_ORDER)
+        for name in self._component_meta:
+            if name not in allowed:
+                raise ValueError(f"dataset_export_component_unknown:{name}")
+        ordered_meta = {
+            name: self._component_meta[name]
+            for name in _BACKTEST_COMPONENT_ORDER
+            if name in self._component_meta
+        }
+        result = _register_compute_manifest(
+            req=self._req,
+            schema_version=schema_version,
+            component_meta=ordered_meta,
+            d1_query_counts=d1_query_counts,
+            gcs_uri=f"gs://{self._bucket_name}/{self._prefix}",
+            started=started,
+            run_id=self._run_id,
+        )
+        self._finished = True
+        return result
+
+
+def _open_compute_writer(req: DatasetSnapshotExportRequest) -> _ComponentStreamWriter:
+    return _ComponentStreamWriter(req)
+
+
 def _write_compute_snapshot(
     *,
     req: DatasetSnapshotExportRequest,
@@ -568,12 +702,7 @@ def _write_compute_snapshot(
     d1_query_counts: dict[str, Any],
     started: float,
 ) -> dict[str, Any]:
-    bucket, bucket_name = _gcs_client_bucket()
-    run_id = req.producer_run_id or f"dataset-export-{req.business_date}-{int(time.time())}"
-    prefix = (
-        req.gcs_prefix
-        or f"datasets/{req.kind}/business_date={req.business_date}/run_id={run_id}"
-    ).strip("/")
+    bucket, bucket_name, run_id, prefix = _resolve_compute_snapshot_target(req)
 
     component_meta: dict[str, dict[str, Any]] = {}
     with _temporary_directory(prefix="stockvision-dataset-export-") as tmp:
@@ -726,177 +855,216 @@ def export_backtest_dataset_snapshot(req: DatasetSnapshotExportRequest) -> dict[
         # must not prevent research. Exact opening holdings/receivables are checked
         # by account_history_snapshot on every replay session, before accounting.
         validate_history_coverage(history_frame, days=days, symbols=())
-    indicators, indicator_queries = _query_date_range(
-        """
-        SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal,
-               macd_hist, atr14, bb_upper, bb_mid, bb_lower,
-               plus_di14, minus_di14, adx14, parabolic_sar, cci20,
-               volume_weighted_rsi14, volume_momentum_divergence_13_27_10
-        FROM technical_indicators
-        WHERE date >= ? AND date <= ?
-        ORDER BY stock_id, date
-        """,
-        req.start_date,
-        req.end_date,
-        chunk_days,
-        query_client=MARKET_D1_CLIENT,
-        read_chunk_days=MARKET_READ_CHUNK_DAYS,
-        first_date_sql=_first_date_sql("technical_indicators", "date"),
-    )
-    chips, chip_queries = _query_date_range(
-        """
-        SELECT symbol, date, foreign_buy, foreign_sell, foreign_net,
-               trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell,
-               dealer_net, margin_balance, short_balance
-        FROM chip_data
-        WHERE date >= ? AND date <= ?
-        ORDER BY symbol, date
-        """,
-        req.start_date,
-        req.end_date,
-        chunk_days,
-        query_client=MARKET_D1_CLIENT,
-        read_chunk_days=MARKET_READ_CHUNK_DAYS,
-        first_date_sql=_first_date_sql("chip_data", "date"),
-    )
-    broker_flows, broker_queries = _query_date_range(
-        """
-        SELECT stock_id AS symbol, date, market_segment, net_shares,
-               estimated_amount, broker_count, concentration, as_of_date
-          FROM canonical_broker_flow_daily
-         WHERE date >= ? AND date <= ? AND date(as_of_date) <= date
-         ORDER BY stock_id, date
-        """, req.start_date, req.end_date, chunk_days,
-        query_client=MARKET_D1_CLIENT,
-        read_chunk_days=MARKET_READ_CHUNK_DAYS,
-        first_date_sql=_first_date_sql("canonical_broker_flow_daily", "date"),
-    )
-    if broker_flows.is_empty():
-        broker_flows = _empty_frame(["symbol", "date", "net_shares", "estimated_amount", "concentration", "as_of_date"])
-    market_risk = _query_market_risk(req.start_date, req.end_date)
-    sentiment, sentiment_queries = _query_sentiment_scores(req.start_date, req.end_date, chunk_days)
-    monthly_revenue = _query_monthly_revenue(req.start_date, req.end_date)
-    canonical_fundamentals = _query_canonical_fundamentals(req.end_date)
-    margin_data, margin_queries = _query_margin_data(req.start_date, req.end_date, chunk_days)
-    shareholding, shareholding_queries = _query_shareholding(req.start_date, req.end_date, chunk_days)
-
+        del tradable, symbol_set, calendar, days
     if stocks.is_empty():
         raise RuntimeError("dataset_export_no_stocks")
     if prices.is_empty():
         raise RuntimeError("dataset_export_no_prices")
-    if indicators.is_empty():
-        indicators = _empty_frame(["stock_id", "date"])
-    if chips.is_empty():
-        chips = _empty_frame(["symbol", "date"])
-    if market_risk.is_empty():
-        market_risk = _empty_frame(["date"])
-    if sentiment.is_empty():
-        sentiment = _empty_frame(["stock_id", "date", "score"])
-    if monthly_revenue.is_empty():
-        monthly_revenue = _empty_frame(["stock_id", "date", "revenue_yoy"])
-    if canonical_fundamentals.is_empty():
-        canonical_fundamentals = _empty_frame(["stock_id", "available_date", "eps", "roe", "pe", "pb", "dividend_yield"])
-    if margin_data.is_empty():
-        margin_data = _empty_frame(["stock_id", "date", "margin_balance", "short_ratio"])
-    if shareholding.is_empty():
-        shareholding = _empty_frame(["stock_id", "date", "retail_pct"])
 
-    us_rows=MARKET_D1_CLIENT.query("SELECT * FROM us_market_signals WHERE date BETWEEN ? AND ? ORDER BY date",[req.start_date,req.end_date])
-    us_market_signals=_frame(us_rows) if us_rows else _empty_frame(["date"])
+    with _open_compute_writer(req) as writer:
+        writer.write("stocks", stocks)
+        del stocks
+        writer.write("prices", prices)
+        del prices
+        if history_frame is not None:
+            writer.write("corporate_history_records", history_frame)
+            del history_frame
 
-    components: dict[str, pl.DataFrame] = {
-        "stocks": stocks,
-        "us_market_signals": us_market_signals,
-        "prices": prices,
-        "indicators": indicators,
-        "chips": chips,
-        "broker_flows": broker_flows,
-        "market_risk": market_risk,
-        "sentiment": sentiment,
-        "monthly_revenue": monthly_revenue,
-        "canonical_fundamentals": canonical_fundamentals,
-        "margin_data": margin_data,
-        "shareholding": shareholding,
-    }
-    if history_frame is not None:
-        components['corporate_history_records'] = history_frame
-    if req.include_signals:
-        from services.backtest_corporate_export import export_original_corporate_records
-        # Applied session index bounds object reads; never probe 504 historical
-        # days of absent hashed delivery keys on every nightly export.
-        paper = client_for_domain(D1DataDomain.PAPER)
-        indexed = paper.query('SELECT DISTINCT session_date FROM paper_corporate_sessions_v1 '
-            'WHERE account_id=1 AND session_date BETWEEN ? AND ? ORDER BY session_date', [req.start_date, req.end_date])
-        components['corporate_source_records'] = export_original_corporate_records(
-            [row['session_date'] for row in indexed])
-        # Small dated state tables and outcome known-at times belong to the same
-        # immutable research snapshot; replay must never re-read mutable live D1.
-        for name in ('market_breadth',):
-            rows = MARKET_D1_CLIENT.query(f'SELECT * FROM {name} WHERE date BETWEEN ? AND ? ORDER BY date',
-                [req.start_date, req.end_date])
-            components[name] = _frame(rows) if rows else _empty_frame(['date'])
-        from services.backtest_state import (
-            REGIME_OBSERVATION_COLUMNS, load_regime_observations, load_verified_predictions,
-        )
-        # Every HMM observation up to end_date, with its recorded time: replay
-        # finds when the HMM era began and the point-in-time state, never from live D1.
-        regime_rows = load_regime_observations(req.end_date, MARKET_D1_CLIENT)
-        components['market_regime_state'] = (_frame(regime_rows) if regime_rows
-                                              else _empty_frame(list(REGIME_OBSERVATION_COLUMNS)))
-        verified = load_verified_predictions(req.start_date, req.end_date)
-        components['verified_predictions'] = _frame(verified) if verified else _empty_frame(
-            ['generated_at', 'verified_at', 'direction_correct'])
-    signal_queries = 0
-    if req.include_signals:
-        # Days before the oldest hot prediction are not read from D1 (they come from the archive
-        # below, which still covers the whole request range).
-        signal_sql, signal_binds = _ensemble_signal_read(chunk_days)
-        signals, signal_queries = _query_date_range(
-            signal_sql,
+        indicators, indicator_queries = _query_date_range(
+            """
+            SELECT stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal,
+                   macd_hist, atr14, bb_upper, bb_mid, bb_lower,
+                   plus_di14, minus_di14, adx14, parabolic_sar, cci20,
+                   volume_weighted_rsi14, volume_momentum_divergence_13_27_10
+            FROM technical_indicators
+            WHERE date >= ? AND date <= ?
+            ORDER BY stock_id, date
+            """,
             req.start_date,
             req.end_date,
             chunk_days,
-            query_client=LEARNING_D1_CLIENT,
-            bind_shape=signal_binds,
-            first_date_sql=PREDICTIONS_FIRST_DATE_SQL,
-            query_workers=_snapshot_learning_query_workers(),
+            query_client=MARKET_D1_CLIENT,
+            read_chunk_days=MARKET_READ_CHUNK_DAYS,
+            first_date_sql=_first_date_sql("technical_indicators", "date"),
         )
-        from services.retention_history import archived_predictions
-        columns = ["stock_id", "generated_at", "prediction_date", "trade_signal",
-                   "direction_accuracy", "entry_price", "stop_loss", "target1", "target2", "forecast_data"]
-        hot_ids = signals.get_column("id").to_list() if "id" in signals.columns else []
-        cold = [{key: row.get(key) for key in ["id", *columns]} for row in archived_predictions(
-            req.start_date, req.end_date, model_name="ensemble", hot_ids=hot_ids)]
-        if cold:
-            frames = [frame for frame in (signals, _frame(cold)) if not frame.is_empty()]
-            signals = pl.concat(frames, how="diagonal_relaxed")
-        if signals.is_empty():
-            raise RuntimeError("dataset_export_no_ensemble_signals")
-        signals = signals.sort(["stock_id", "generated_at", "id"]).select(columns)
-        components["signals"] = signals
+        if indicators.is_empty():
+            indicators = _empty_frame(["stock_id", "date"])
+        writer.write("indicators", indicators)
+        del indicators
 
-    return _write_compute_snapshot(
-        req=req,
-        schema_version="backtest-dataset-parquet-v2",
-        components=components,
-        d1_query_counts={
-            "stocks": 1,
-            "prices": price_queries,
-            "indicators": indicator_queries,
-            "chips": chip_queries,
-            "broker_flows": broker_queries,
-            "market_risk": 1,
-            "sentiment": sentiment_queries,
-            "monthly_revenue": 1,
-            "us_market_signals": 1,
-            "canonical_fundamentals": 1,
-            "margin_data": margin_queries,
-            "shareholding": shareholding_queries,
-            "signals": signal_queries,
-            **({"market_regime_state": 1} if req.include_signals else {}),
-        },
-        started=started,
-    )
+        chips, chip_queries = _query_date_range(
+            """
+            SELECT symbol, date, foreign_buy, foreign_sell, foreign_net,
+                   trust_buy, trust_sell, trust_net, dealer_buy, dealer_sell,
+                   dealer_net, margin_balance, short_balance
+            FROM chip_data
+            WHERE date >= ? AND date <= ?
+            ORDER BY symbol, date
+            """,
+            req.start_date,
+            req.end_date,
+            chunk_days,
+            query_client=MARKET_D1_CLIENT,
+            read_chunk_days=MARKET_READ_CHUNK_DAYS,
+            first_date_sql=_first_date_sql("chip_data", "date"),
+        )
+        if chips.is_empty():
+            chips = _empty_frame(["symbol", "date"])
+        writer.write("chips", chips)
+        del chips
+
+        broker_flows, broker_queries = _query_date_range(
+            """
+            SELECT stock_id AS symbol, date, market_segment, net_shares,
+                   estimated_amount, broker_count, concentration, as_of_date
+              FROM canonical_broker_flow_daily
+             WHERE date >= ? AND date <= ? AND date(as_of_date) <= date
+             ORDER BY stock_id, date
+            """, req.start_date, req.end_date, chunk_days,
+            query_client=MARKET_D1_CLIENT,
+            read_chunk_days=MARKET_READ_CHUNK_DAYS,
+            first_date_sql=_first_date_sql("canonical_broker_flow_daily", "date"),
+        )
+        if broker_flows.is_empty():
+            broker_flows = _empty_frame(["symbol", "date", "net_shares", "estimated_amount", "concentration", "as_of_date"])
+        writer.write("broker_flows", broker_flows)
+        del broker_flows
+
+        market_risk = _query_market_risk(req.start_date, req.end_date)
+        if market_risk.is_empty():
+            market_risk = _empty_frame(["date"])
+        writer.write("market_risk", market_risk)
+        del market_risk
+
+        sentiment, sentiment_queries = _query_sentiment_scores(req.start_date, req.end_date, chunk_days)
+        if sentiment.is_empty():
+            sentiment = _empty_frame(["stock_id", "date", "score"])
+        writer.write("sentiment", sentiment)
+        del sentiment
+
+        monthly_revenue = _query_monthly_revenue(req.start_date, req.end_date)
+        if monthly_revenue.is_empty():
+            monthly_revenue = _empty_frame(["stock_id", "date", "revenue_yoy"])
+        writer.write("monthly_revenue", monthly_revenue)
+        del monthly_revenue
+
+        canonical_fundamentals = _query_canonical_fundamentals(req.end_date)
+        if canonical_fundamentals.is_empty():
+            canonical_fundamentals = _empty_frame(["stock_id", "available_date", "eps", "roe", "pe", "pb", "dividend_yield"])
+        writer.write("canonical_fundamentals", canonical_fundamentals)
+        del canonical_fundamentals
+
+        margin_data, margin_queries = _query_margin_data(req.start_date, req.end_date, chunk_days)
+        if margin_data.is_empty():
+            margin_data = _empty_frame(["stock_id", "date", "margin_balance", "short_ratio"])
+        writer.write("margin_data", margin_data)
+        del margin_data
+
+        shareholding, shareholding_queries = _query_shareholding(req.start_date, req.end_date, chunk_days)
+        if shareholding.is_empty():
+            shareholding = _empty_frame(["stock_id", "date", "retail_pct"])
+        writer.write("shareholding", shareholding)
+        del shareholding
+
+        us_rows=MARKET_D1_CLIENT.query("SELECT * FROM us_market_signals WHERE date BETWEEN ? AND ? ORDER BY date",[req.start_date,req.end_date])
+        us_market_signals=_frame(us_rows) if us_rows else _empty_frame(["date"])
+        del us_rows
+        writer.write("us_market_signals", us_market_signals)
+        del us_market_signals
+
+        if req.include_signals:
+            from services.backtest_corporate_export import export_original_corporate_records
+            # Applied session index bounds object reads; never probe 504 historical
+            # days of absent hashed delivery keys on every nightly export.
+            paper = client_for_domain(D1DataDomain.PAPER)
+            indexed = paper.query('SELECT DISTINCT session_date FROM paper_corporate_sessions_v1 '
+                'WHERE account_id=1 AND session_date BETWEEN ? AND ? ORDER BY session_date', [req.start_date, req.end_date])
+            corporate_source_records = export_original_corporate_records(
+                [row['session_date'] for row in indexed])
+            del indexed
+            writer.write('corporate_source_records', corporate_source_records)
+            del corporate_source_records
+            # Small dated state tables and outcome known-at times belong to the same
+            # immutable research snapshot; replay must never re-read mutable live D1.
+            for name in ('market_breadth',):
+                rows = MARKET_D1_CLIENT.query(f'SELECT * FROM {name} WHERE date BETWEEN ? AND ? ORDER BY date',
+                    [req.start_date, req.end_date])
+                frame = _frame(rows) if rows else _empty_frame(['date'])
+                del rows
+                writer.write(name, frame)
+                del frame
+            from services.backtest_state import (
+                REGIME_OBSERVATION_COLUMNS, load_regime_observations, load_verified_predictions,
+            )
+            # Every HMM observation up to end_date, with its recorded time: replay
+            # finds when the HMM era began and the point-in-time state, never from live D1.
+            regime_rows = load_regime_observations(req.end_date, MARKET_D1_CLIENT)
+            market_regime_state = (_frame(regime_rows) if regime_rows
+                                   else _empty_frame(list(REGIME_OBSERVATION_COLUMNS)))
+            del regime_rows
+            writer.write('market_regime_state', market_regime_state)
+            del market_regime_state
+            verified = load_verified_predictions(req.start_date, req.end_date)
+            verified_predictions = _frame(verified) if verified else _empty_frame(
+                ['generated_at', 'verified_at', 'direction_correct'])
+            del verified
+            writer.write('verified_predictions', verified_predictions)
+            del verified_predictions
+        signal_queries = 0
+        if req.include_signals:
+            # Days before the oldest hot prediction are not read from D1 (they come from the archive
+            # below, which still covers the whole request range).
+            signal_sql, signal_binds = _ensemble_signal_read(chunk_days)
+            signals, signal_queries = _query_date_range(
+                signal_sql,
+                req.start_date,
+                req.end_date,
+                chunk_days,
+                query_client=LEARNING_D1_CLIENT,
+                bind_shape=signal_binds,
+                first_date_sql=PREDICTIONS_FIRST_DATE_SQL,
+                query_workers=_snapshot_learning_query_workers(),
+            )
+            from services.retention_history import archived_predictions
+            columns = ["stock_id", "generated_at", "prediction_date", "trade_signal",
+                       "direction_accuracy", "entry_price", "stop_loss", "target1", "target2", "forecast_data"]
+            hot_ids = signals.get_column("id").to_list() if "id" in signals.columns else []
+            cold = [{key: row.get(key) for key in ["id", *columns]} for row in archived_predictions(
+                req.start_date, req.end_date, model_name="ensemble", hot_ids=hot_ids)]
+            del hot_ids
+            if cold:
+                frames = [frame for frame in (signals, _frame(cold)) if not frame.is_empty()]
+                del cold
+                signals = pl.concat(frames, how="diagonal_relaxed")
+                del frames
+            else:
+                del cold
+            if signals.is_empty():
+                raise RuntimeError("dataset_export_no_ensemble_signals")
+            signals = signals.sort(["stock_id", "generated_at", "id"]).select(columns)
+            writer.write("signals", signals)
+            del signals
+
+        return writer.finish(
+            schema_version="backtest-dataset-parquet-v2",
+            d1_query_counts={
+                "stocks": 1,
+                "prices": price_queries,
+                "indicators": indicator_queries,
+                "chips": chip_queries,
+                "broker_flows": broker_queries,
+                "market_risk": 1,
+                "sentiment": sentiment_queries,
+                "monthly_revenue": 1,
+                "us_market_signals": 1,
+                "canonical_fundamentals": 1,
+                "margin_data": margin_queries,
+                "shareholding": shareholding_queries,
+                "signals": signal_queries,
+                **({"market_regime_state": 1} if req.include_signals else {}),
+            },
+            started=started,
+        )
 
 
 def export_price_history_snapshot(req: DatasetSnapshotExportRequest) -> dict[str, Any]:

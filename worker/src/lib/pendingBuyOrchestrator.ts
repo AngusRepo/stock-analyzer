@@ -2,6 +2,7 @@ import { runWithMaintenanceLease, isMaintenanceLeaseBusy } from './maintenanceLe
 import { sameHmmLineage } from './hmmLifecycle'
 import { requestL4Replan } from './l4Replan'
 import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, planIdFromAllocation, readL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { prewarmOddLotOrderbooks } from './paperIntradayData'
 import {
@@ -348,35 +349,6 @@ function calcRiskPct(
   return risk
 }
 
-async function getPrevTradingDay(db: D1Database, kv?: KVNamespace): Promise<string> {
-  const today = getTwDate()
-  let latestAllowedDate: string | null = null
-
-  if (kv) {
-    const dt = new Date(`${today}T00:00:00Z`)
-    for (let i = 1; i <= 14; i += 1) {
-      const d = new Date(dt.getTime() - i * 86400000)
-      const dateStr = d.toISOString().slice(0, 10)
-      const dayOfWeek = d.getUTCDay()
-      if (dayOfWeek === 0 || dayOfWeek === 6) continue
-      const isHoliday = await kv.get(`holiday:${dateStr}`)
-      if (isHoliday) continue
-      latestAllowedDate = dateStr
-      break
-    }
-  }
-
-  const row = latestAllowedDate
-    ? await db.prepare(
-      'SELECT date FROM daily_recommendations WHERE date <= ? ORDER BY date DESC LIMIT 1',
-    ).bind(latestAllowedDate).first<{ date: string }>()
-    : await db.prepare(
-      'SELECT date FROM daily_recommendations WHERE date < ? ORDER BY date DESC LIMIT 1',
-    ).bind(today).first<{ date: string }>()
-
-  return row?.date ?? latestAllowedDate ?? getTwDate(-1)
-}
-
 async function loadMacroContext(env: Bindings, tradeDate: string): Promise<{
   usContextStr?: string
   newsContextStr?: string
@@ -641,7 +613,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   }
 
   try {
-    const prevDay = await withD1Retry('previous_trading_day', () => getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV))
+    const prevDay = await withD1Retry('previous_trading_day', () => getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, pendingDate))
     const sourceRecoDate = prevDay
     // Require complete formal outputs.
     const sourceStage = await withD1Retry('source_pipeline_execution', () =>
@@ -782,9 +754,9 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
           FROM predictions
          WHERE stock_id IN (${placeholders})
            AND model_name = 'ensemble'
-           AND prediction_date IN (?, ?)
+           AND prediction_date = ?
          ORDER BY stock_id, generated_at DESC, id DESC
-      `).bind(...stockIds, pendingDate, sourceRecoDate).all<{
+      `).bind(...stockIds, sourceRecoDate).all<{
         stock_id: number
         entry_price: number | null
         stop_loss: number | null
@@ -821,11 +793,10 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
          WHERE stock_id IN (${placeholders})
            AND model_name != 'ensemble'
            AND instr(model_name, '::') = 0
-           AND prediction_date IN (?, ?)
+           AND prediction_date = ?
          ORDER BY stock_id, model_name, generated_at DESC
       `).bind(
         ...stockIds,
-        pendingDate,
         sourceRecoDate,
       ).all<(PerModelPredictionRow & { stock_id: number | null })>().catch(() => ({ results: [] }))
       for (const row of perModelRows ?? []) {

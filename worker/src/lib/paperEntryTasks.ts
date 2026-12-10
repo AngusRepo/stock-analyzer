@@ -23,9 +23,11 @@ import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResu
 import {
   loadPendingBuySnapshot,
   markPendingBuyExecutionEvents,
+  orderPendingBuysForExecution,
   persistPendingBuyActiveState,
   recordPendingBuyAuditOnly,
   type PendingBuy,
+  type PendingBuyWeightOf,
 } from './pendingBuyStore'
 import type { PendingBuyExecutionEvent, PendingBuyTerminalExecutionStatus } from './pendingBuyExecutionState'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
@@ -1150,7 +1152,24 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       })
     }
   }
-  for (const pending of [...pendingBuys]) {
+  let weightOf: PendingBuyWeightOf | undefined
+  if (distributionEnabled) {
+    const planIds = new Set(
+      pendingBuys
+        .map((item) => planIdFromWatchPoints(item.watch_points))
+        .filter((id): id is string => Boolean(id)),
+    )
+    if (planIds.size === 1) {
+      const [onlyPlanId] = planIds
+      const executionPlan = await readL4PortfolioPlan(env, onlyPlanId).catch(() => null)
+      if (executionPlan && executionPlan.plan_id === onlyPlanId) {
+        weightOf = (item) => planIdFromWatchPoints(item.watch_points) === executionPlan.plan_id
+          ? (executionPlan.execution_review ? executionPlan.execution_review.weights[item.symbol] : executionPlan.targets[item.symbol]?.weight)
+          : null
+      }
+    }
+  }
+  for (const pending of orderPendingBuysForExecution(pendingBuys, weightOf)) {
     const price = priceMap.get(pending.symbol)
     if (!price) {
       // Swing signal evidence was already recorded independently of the executable book.

@@ -406,7 +406,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales / prepare-drawdown-halt only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 
@@ -689,6 +689,42 @@ def test_admission_binds_a_circuit_scales_first_packet_to_the_live_step(tmp_path
     release = Release(tmp_path, monkeypatch).at('P2')
     synthetic = {'schema_version': 'l4-policy-circuit-scales-packet-v1',
                  'activation': {'schema_version': CIRCUIT_SCALES_SCHEMA, 'previous_policy_checksum': digest({'policy': 'P2'})},
+                 'rollback_risk_config': deepcopy(release.current['risk_config']),
+                 'continued_from': {'step': 2, 'activation_checksum': digest(LIVE_ACTIVATIONS[1])}}
+    (tmp_path / 'policy-chain.json').write_text(json.dumps([synthetic]), encoding='utf-8')
+    receipt = release.run(policy_chain=tmp_path / 'policy-chain.json')
+    assert receipt['live_step'] == 2 and receipt['policy_keys'] == [NEW_KEY + '-p1']
+    assert release.manifests()[1]['policy_activations'] == [synthetic['activation']]
+
+
+def test_prepare_drawdown_halt_continues_a_new_chain_from_the_live_step(tmp_path, monkeypatch):
+    from services.l4_policy_activation import DRAWDOWN_HALT_MOVE_SCHEMA, chain_states
+    chain = old_chain()
+    for pkt in chain:
+        for cfg_key in ('next_config', 'next_merged_config', 'rollback_config'):
+            pkt[cfg_key].setdefault('circuit', {})['drawdownHalt'] = 0.15
+            pkt[cfg_key]['circuit']['drawdownScaleStart'] = 0.03
+    (tmp_path / 'r31-chain.json').write_text(json.dumps(chain), encoding='utf-8')
+    out = tmp_path / 'drawdown-halt'
+    activate(monkeypatch, tmp_path, 'prepare-drawdown-halt', '--out', str(out), '--continue-from',
+             str(tmp_path / 'r31-chain.json'), '--step', '2')
+    (packet,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['schema_version'] == 'l4-policy-drawdown-halt-packet-v1'
+    assert packet['activation']['schema_version'] == DRAWDOWN_HALT_MOVE_SCHEMA
+    assert packet['activation']['moved_value'] == 0.15
+    assert packet['write_order'] == ['trading:risk_config', 'trading:config']
+    assert packet['rollback_order'] == ['trading:config', 'trading:risk_config']
+    assert 'drawdownHalt' not in packet['next_config']['circuit']
+    assert 'drawdownHalt' not in packet['next_merged_config']['circuit']
+    assert packet['next_risk_config']['portfolio']['drawdownHalt'] == 0.15
+    assert chain_states([packet])[0] == chain_states(chain)[2]
+
+
+def test_admission_binds_a_drawdown_halt_first_packet_to_the_live_step(tmp_path, monkeypatch):
+    from services.l4_policy_activation import DRAWDOWN_HALT_MOVE_SCHEMA
+    release = Release(tmp_path, monkeypatch).at('P2')
+    synthetic = {'schema_version': 'l4-policy-drawdown-halt-packet-v1',
+                 'activation': {'schema_version': DRAWDOWN_HALT_MOVE_SCHEMA, 'previous_policy_checksum': digest({'policy': 'P2'})},
                  'rollback_risk_config': deepcopy(release.current['risk_config']),
                  'continued_from': {'step': 2, 'activation_checksum': digest(LIVE_ACTIVATIONS[1])}}
     (tmp_path / 'policy-chain.json').write_text(json.dumps([synthetic]), encoding='utf-8')

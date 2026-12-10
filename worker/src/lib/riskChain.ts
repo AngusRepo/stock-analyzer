@@ -136,7 +136,7 @@ export async function runPortfolioChecks(
   // Run the checks in parallel — none depend on each other's output.
   const [s1, p1, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
-    checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore),
+    checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore, riskCfg),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
     cfg.circuit.lossGuard && p5Sessions
       ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)

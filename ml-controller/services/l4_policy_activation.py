@@ -13,7 +13,10 @@ the v3 block of a v3 policy with another one (e.g. D1b arm_reference_exposure_ca
 risk_config unchanged), e.g. commissionDiscountFactor (Wei 12/2: L4 decides on the commission net
 of the month-end rebate). `l4-policy-circuit-scales-change-v1` removes the retired
 `trading:config.circuit.positionScales.lossStreak` once `circuit.lossGuard.scale` is the sole P5
-owner and both values match (policy and risk_config unchanged). One release stages a chain of them as P1..Pn
+owner and both values match (policy and risk_config unchanged).
+`l4-policy-drawdown-halt-owner-move-v1` moves `trading:config.circuit.drawdownHalt` into
+`trading:risk_config.portfolio.drawdownHalt` in one reviewed step (risk_config written first,
+then trading:config; policy unchanged). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
 step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
@@ -29,8 +32,9 @@ OPB_CHANGE_SCHEMA = 'l4-policy-opb-schema-change-v1'
 FEES_SCHEMA = 'l4-policy-fees-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
+DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, OPB_CHANGE_SCHEMA, FEES_SCHEMA, ALLOCATION_REMOVAL_SCHEMA,
-           CIRCUIT_SCALES_SCHEMA)
+           CIRCUIT_SCALES_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA)
 # trading:config.fees fields a fees link may add: decision inputs only. The charged rates
 # (commission, tax, dayTradeTax, minCommission) are never moved by a policy step.
 FEES_FIELDS = frozenset({'commissionDiscountFactor'})
@@ -389,9 +393,57 @@ def circuit_scales_change_document(trading_config, *, engineering_receipt_checks
     return activation, config
 
 
+def next_drawdown_halt_owner(trading_config, risk_config):
+    """Move circuit.drawdownHalt from trading:config to trading:risk_config.portfolio.drawdownHalt."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('drawdown_halt_source_policy')
+    circuit = trading_config.get('circuit')
+    if not isinstance(circuit, dict) or 'drawdownHalt' not in circuit:
+        raise _fail('drawdown_halt_source_invalid')
+    value = circuit['drawdownHalt']
+    if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or not (0 < value < 1):
+        raise _fail('drawdown_halt_source_invalid')
+    scale_start = circuit.get('drawdownScaleStart')
+    if scale_start is not None:
+        if isinstance(scale_start, bool) or type(scale_start) not in (int, float) or not math.isfinite(scale_start) or scale_start >= value:
+            raise _fail('drawdown_halt_source_invalid')
+    next_risk = apply_risk_fields(risk_config, {'portfolio.drawdownHalt': value})
+    next_trading = deepcopy(trading_config)
+    del next_trading['circuit']['drawdownHalt']
+    return next_trading, next_risk, value
+
+
+def drawdown_halt_move_document(trading_config, risk_config, *, engineering_receipt_checksum, source_reference):
+    """Owner-move link: add trading:risk_config.portfolio.drawdownHalt and remove trading:config.circuit.drawdownHalt."""
+    next_trading, next_risk, value = next_drawdown_halt_owner(trading_config, risk_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {
+        'schema_version': DRAWDOWN_HALT_MOVE_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'moved_value': value,
+        'risk_config_added_fields': {'portfolio.drawdownHalt': value},
+        'removed_circuit_paths': ['drawdownHalt'],
+        'previous_policy_checksum': digest(l4),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_circuit_checksum': digest(trading_config.get('circuit')),
+        'next_circuit_checksum': digest(next_trading['circuit']),
+        'previous_risk_config_checksum': digest(risk_config),
+        'next_risk_config_checksum': digest(next_risk),
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
+    return activation, next_trading, next_risk
+
+
 def declared_risk_fields(activation):
     """{'section.key': value} an activation sets in risk_config (the Worker effective view may change only there)."""
-    if activation.get('schema_version') == RISK_SCHEMA:
+    if activation.get('schema_version') in (RISK_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA):
         return dict(activation.get('risk_config_added_fields') or {})
     if activation.get('schema_version') == SCHEMA:
         return dict(activation.get('risk_config_filled_fields') or {})
@@ -490,6 +542,18 @@ def expected_configuration(state, activation):
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('circuit_scales_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
+    elif activation.get('schema_version') == DRAWDOWN_HALT_MOVE_SCHEMA:
+        config, next_risk, value = next_drawdown_halt_owner(trading, risk)
+        if (activation.get('moved_value') != value
+                or activation.get('risk_config_added_fields') != {'portfolio.drawdownHalt': value}
+                or activation.get('removed_circuit_paths') != ['drawdownHalt']
+                or activation.get('previous_circuit_checksum') != digest(trading.get('circuit'))
+                or activation.get('next_circuit_checksum') != digest(config['circuit'])
+                or activation.get('previous_risk_config_checksum') != digest(risk)
+                or activation.get('next_risk_config_checksum') != digest(next_risk)
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('drawdown_halt_owner_move')
+        l4 = trading['l4Distribution']
     else:
         raise _fail('schema')
     if (activation.get('next_policy_checksum') != digest(l4)

@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from copy import deepcopy
 from typing import Any
 
 RISK_CONFIG_KEY = 'trading:risk_config'
 CONTRACT_VERSION = 'position-risk-distribution-v1'
 CONTRACT_FIELD = 'positionRiskDistribution'
+RISK_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:risk_config.portfolio.drawdownHalt'
+TRADING_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:config.circuit.drawdownHalt'
 
 
 class PositionRiskConfigUnavailable(RuntimeError):
@@ -28,6 +31,52 @@ def _checksum(value: Any) -> str:
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
+def _is_valid_drawdown_fraction(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+        and 0.0 < float(value) < 1.0
+    )
+
+
+def resolve_drawdown_halt(circuit: Any, portfolio: Any) -> tuple[float, str]:
+    """Single controller resolver for P1 30d drawdown halt (matches Worker resolveDrawdownHalt)."""
+    c = circuit if isinstance(circuit, dict) else {}
+    p = portfolio if isinstance(portfolio, dict) else {}
+    r = p.get('drawdownHalt')
+    t = c.get('drawdownHalt')
+
+    if r is not None:
+        if not _is_valid_drawdown_fraction(r):
+            raise ValueError('drawdown_halt_owner_invalid:risk_config')
+        r_val = float(r)
+        if t is not None:
+            if not _is_valid_drawdown_fraction(t):
+                raise ValueError('drawdown_halt_owner_invalid:trading_config')
+            t_val = float(t)
+            if t_val != r_val:
+                raise ValueError(f'drawdown_halt_owner_conflict:risk={r_val},trading={t_val}')
+        value, source = r_val, RISK_CONFIG_DRAWDOWN_HALT_SOURCE
+    elif t is not None:
+        if not _is_valid_drawdown_fraction(t):
+            raise ValueError('drawdown_halt_owner_invalid:trading_config')
+        value, source = float(t), TRADING_CONFIG_DRAWDOWN_HALT_SOURCE
+    else:
+        raise ValueError('drawdown_halt_owner_missing')
+
+    scale_start = c.get('drawdownScaleStart')
+    if scale_start is not None:
+        if (
+            isinstance(scale_start, bool)
+            or not isinstance(scale_start, (int, float))
+            or not math.isfinite(float(scale_start))
+            or float(scale_start) >= value
+        ):
+            raise ValueError(f'drawdown_bounds_invalid:drawdownScaleStart={scale_start},halt={value}')
+    return value, source
+
+
 def formal_position_risk(risk_config: Any) -> dict[str, Any]:
     """The replay contract built from raw `trading:risk_config`; a missing or invalid field raises."""
     from services.backtest_engine import FormalPositionRiskParams
@@ -35,6 +84,8 @@ def formal_position_risk(risk_config: Any) -> dict[str, Any]:
     position = risk_config.get('position') if isinstance(risk_config, dict) else None
     if not isinstance(position, dict):
         raise PositionRiskConfigUnavailable('position_risk_config_unavailable:' + RISK_CONFIG_KEY)
+    portfolio = risk_config.get('portfolio') if isinstance(risk_config, dict) else None
+    drawdown_halt = portfolio.get('drawdownHalt') if isinstance(portfolio, dict) else None
     formal = {
         'contractVersion': CONTRACT_VERSION,
         'maxPerSector': position.get('maxPerSector'),
@@ -42,6 +93,7 @@ def formal_position_risk(risk_config: Any) -> dict[str, Any]:
         'correlationThreshold': position.get('correlationThreshold'),
         'correlationWindow': position.get('correlationWindow'),
         'minCorrelationOverlap': position.get('minCorrelationOverlap'),
+        'drawdownHalt': drawdown_halt,
         'sourceRiskConfigChecksum': _checksum(risk_config),
     }
     try:

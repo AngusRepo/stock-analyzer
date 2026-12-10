@@ -80,10 +80,19 @@ adminConfigWorkflowRoutes.post('/api/admin/config/restore', async (c) => {
   if (!latestTarget) return c.json({ error: 'restore target vanished mid-operation' }, 409)
   const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
   const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, latestTarget.config)
-  const result = await setTradingConfig(c.env.KV, nextConfig, {
-    source: 'restore',
-    push_id: body.snapshot_id,
-  })
+  let result: { snapshotId: string | null; skipped: boolean }
+  try {
+    result = await setTradingConfig(c.env.KV, nextConfig, {
+      source: 'restore',
+      push_id: body.snapshot_id,
+    })
+  } catch (error: any) {
+    const detail = error instanceof Error ? error.message : String(error)
+    if (detail.startsWith('trading_config_owner_guard:')) {
+      return c.json({ error: 'trading_config_owner_guard', detail }, 409)
+    }
+    throw error
+  }
   invalidateConfigCache()
 
   const auditKey = `audit:config-restore:${twToday()}`
@@ -149,14 +158,25 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
   }
 
   const dryRun = body.dry_run !== false
-  const { getSandboxEntry, getTradingConfig, invalidateConfigCache, setTradingConfig } = await import('../lib/tradingConfig')
+  const {
+    buildChampionTradingConfig,
+    getSandboxEntry,
+    getTradingConfig,
+    invalidateConfigCache,
+    setTradingConfig,
+    validateTradingConfig,
+  } = await import('../lib/tradingConfig')
+  const { preserveRiskOwnerFields } = await import('../lib/configPromotionOwners')
   const { diffConfig, summarizeDiff } = await import('../lib/configDiff')
 
   const sandbox = await getSandboxEntry(c.env.KV, body.sandbox_id)
   if (!sandbox) return c.json({ error: 'sandbox entry not found (expired or never existed)' }, 404)
 
+  const currentRaw = await c.env.KV.get('trading:config', 'json') as Record<string, any> | null
   const current = await getTradingConfig(c.env.KV)
-  const diff = diffConfig(current, sandbox.config)
+  const preview = preserveRiskOwnerFields(currentRaw, sandbox.config)
+  const previewValidationErrors = validateTradingConfig(buildChampionTradingConfig(preview.config))
+  const diff = diffConfig(current, preview.config)
 
   if (dryRun) {
     return c.json({
@@ -165,6 +185,8 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
       sandbox_id: body.sandbox_id,
       sandbox_source: sandbox.source,
       sandbox_pushed_at: sandbox.pushed_at,
+      preserved_owner_fields: preview.preserved,
+      validation_errors: previewValidationErrors,
       diff_summary: summarizeDiff(diff),
       diff,
       hint: 'Re-POST with dry_run=false + header X-Confirm-Prod: true to promote.',
@@ -214,12 +236,31 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
 
   const latestSandbox = await getSandboxEntry(c.env.KV, body.sandbox_id)
   if (!latestSandbox) return c.json({ error: 'sandbox entry vanished mid-operation' }, 409)
+  const latestCurrentRaw = await c.env.KV.get('trading:config', 'json') as Record<string, any> | null
+  const ownerPreserved = preserveRiskOwnerFields(latestCurrentRaw, latestSandbox.config)
   const { preserveStrategyGovernanceBlock } = await import('../lib/strategyGovernanceConfig')
-  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, latestSandbox.config)
-  const result = await setTradingConfig(c.env.KV, nextConfig, {
-    source: `promote:${latestSandbox.source}`,
-    push_id: body.sandbox_id,
-  })
+  const nextConfig = await preserveStrategyGovernanceBlock(c.env.KV, ownerPreserved.config)
+  const validationErrors = validateTradingConfig(buildChampionTradingConfig(nextConfig))
+  if (validationErrors.length > 0) {
+    return c.json({
+      error: 'promote_config_invalid',
+      errors: validationErrors,
+      preserved_owner_fields: ownerPreserved.preserved,
+    }, 409)
+  }
+  let result: { snapshotId: string | null; skipped: boolean }
+  try {
+    result = await setTradingConfig(c.env.KV, nextConfig, {
+      source: `promote:${latestSandbox.source}`,
+      push_id: body.sandbox_id,
+    })
+  } catch (error: any) {
+    const detail = error instanceof Error ? error.message : String(error)
+    if (detail.startsWith('trading_config_owner_guard:')) {
+      return c.json({ error: 'trading_config_owner_guard', detail }, 409)
+    }
+    throw error
+  }
   invalidateConfigCache()
 
   const auditKey = `audit:config-promote:${twToday()}`
@@ -232,6 +273,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
     candidate_id: evidenceValidation.candidate_id ?? body.candidate_id ?? null,
     promotion_packet_id: evidenceValidation.promotion_packet_id ?? body.promotion_packet_id ?? null,
     production_override_audit: overrideAudit,
+    preserved_owner_fields: ownerPreserved.preserved,
     diff_summary: summarizeDiff(diff),
     promoted_at: new Date().toISOString(),
   }), { expirationTtl: 90 * 86400 })
@@ -246,6 +288,7 @@ adminConfigWorkflowRoutes.post('/api/admin/config/promote', async (c) => {
     candidate_id: evidenceValidation.candidate_id ?? body.candidate_id ?? null,
     promotion_packet_id: evidenceValidation.promotion_packet_id ?? body.promotion_packet_id ?? null,
     production_override_audit: overrideAudit,
+    preserved_owner_fields: ownerPreserved.preserved,
     diff_summary: summarizeDiff(diff),
   })
 })

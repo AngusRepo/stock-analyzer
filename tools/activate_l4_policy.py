@@ -26,6 +26,10 @@
                   circuit.lossGuard.scale is the sole P5 owner (values must match). Only
                   trading:config is written; the Worker must accept 3-key positionScales first.
                   Starts / appends / continues like prepare-allocation
+  prepare-drawdown-halt   link that moves trading:config.circuit.drawdownHalt into
+                  trading:risk_config.portfolio.drawdownHalt (risk_config written first, then
+                  trading:config; rollback reverses). Policy unchanged. Starts / appends /
+                  continues like prepare-circuit-scales
   grant           local: derive P1..Pn from the release's S grant and validate every grant
   activate        dry-run unless --execute: move one adjacent step to --to (source|1..n);
                   forward follows the packet write order, backward its rollback order
@@ -246,13 +250,14 @@ def pinned_before_write(expected, current=None):
 
 
 LINK_COMMANDS = ('prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation',
-                 'prepare-circuit-scales')
+                 'prepare-circuit-scales', 'prepare-drawdown-halt')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('prepare', 'prepare-change', 'prepare-risk', 'prepare-opb', 'prepare-fees',
-                                            'prepare-allocation', 'prepare-circuit-scales', 'grant', 'activate'))
+                                            'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt',
+                                            'grant', 'activate'))
     parser.add_argument('--workspace-root', type=Path, required=True, help='holds audits/pipeline-nightly-20261013')
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--controller', type=Path, default=REPO / 'ml-controller')
@@ -350,7 +355,7 @@ def main():
             raise SystemExit('--step must name a packet of the --continue-from chain (1..n)')
         chain_states(previous_chain)
         chain, previous = [], previous_chain[args.step - 1]
-    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales') and not (out / 'policy-chain.json').exists():
+    elif args.command in ('prepare-risk', 'prepare-opb', 'prepare-fees', 'prepare-allocation', 'prepare-circuit-scales', 'prepare-drawdown-halt') and not (out / 'policy-chain.json').exists():
         chain, previous = [], None   # first link: starts at the live step (S)
     else:
         chain = load(out / 'policy-chain.json')
@@ -479,6 +484,31 @@ def main():
                 'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
+                          'next_policy_identity': packet['approved_policy_identity']}))
+        return
+    if args.command == 'prepare-drawdown-halt':
+        from services.l4_release_packet import prepare_policy_drawdown_halt_packet
+        if previous is None:
+            from services.worker_config_client import load_active_trading_config
+            raw, risk = read('trading:config'), read('trading:risk_config')
+            merged = load_active_trading_config()
+            packet = prepare_policy_drawdown_halt_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            if read('trading:config') != raw or read('trading:risk_config') != risk:
+                raise RuntimeError('configuration_changed_during_prepare')
+        else:
+            packet = prepare_policy_drawdown_halt_packet(raw_config=previous['next_config'],
+                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'],
+                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+        packet['controller_source_sha'] = release['source_sha']
+        if args.continue_from:
+            packet['continued_from'] = {'step': args.step, 'activation_checksum': digest(previous['activation']),
+                'policy_chain_sha256': hashlib.sha256(previous_raw).hexdigest()}
+        save(out, 'policy-chain.json', [*chain, packet])
+        print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
+                          'moved_value': packet['activation']['moved_value'],
+                          'risk_config_added_fields': packet['activation']['risk_config_added_fields'],
                           'removed_circuit_paths': packet['activation']['removed_circuit_paths'],
                           'next_policy_identity': packet['approved_policy_identity']}))
         return

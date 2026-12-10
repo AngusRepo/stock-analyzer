@@ -18,7 +18,12 @@ import {
   twseHaltSnapshot,
   twseHaltUrl,
 } from './officialRestrictionSources'
-import { loadTradingRestrictionBuckets, loadTradingRestrictionSet, refreshOfficialTradingRestrictions } from './tradingRestrictions'
+import {
+  OFFICIAL_KV_LIST_TTL_SECONDS,
+  loadTradingRestrictionBuckets,
+  loadTradingRestrictionSet,
+  refreshOfficialTradingRestrictions,
+} from './tradingRestrictions'
 import { readOfficialRestrictionReadiness } from './tradingRestrictionReadiness'
 import { alertOfficialRestrictionFailures, officialTradingRestrictionsRefreshComplete } from './updateOrchestrator'
 
@@ -180,15 +185,30 @@ function marketFixture(extraEnv: Record<string, unknown> = {}) {
     },
   }
   const kv = new Map<string, string>()
+  const kvTtls = new Map<string, number | undefined>()
+  const kvWrittenAt = new Map<string, number>()
+  let kvNowSeconds = 0
+  const advanceKvClock = (seconds: number) => { kvNowSeconds += seconds }
   const env = {
     ...extraEnv,
     DB: adapter,
     KV: {
-      async get(key: string, type?: string) { const v = kv.get(key); return v == null ? null : type === 'json' ? JSON.parse(v) : v },
-      async put(key: string, value: string) { kv.set(key, value) },
+      async get(key: string, type?: string) {
+        const v = kv.get(key)
+        if (v == null) return null
+        const ttl = kvTtls.get(key)
+        const writtenAt = kvWrittenAt.get(key) ?? 0
+        if (ttl != null && writtenAt + ttl < kvNowSeconds) return null
+        return type === 'json' ? JSON.parse(v) : v
+      },
+      async put(key: string, value: string, opts?: { expirationTtl?: number }) {
+        kv.set(key, value)
+        kvTtls.set(key, opts?.expirationTtl)
+        kvWrittenAt.set(key, kvNowSeconds)
+      },
     },
   } as any
-  return { db, env, kv, statements }
+  return { db, env, kv, kvTtls, advanceKvClock, statements }
 }
 
 const kvSymbols = (value: string | undefined) => (JSON.parse(value!) as Array<string | { symbol: string }>)
@@ -495,4 +515,64 @@ test('fresh paper-benchmark rows alone are a price-data gap: every halt stays tr
     WHERE source = 'official.twse_halt' AND active = 1 AND end_date IS NULL ORDER BY symbol`).all().map((row: any) => row.symbol)
   assert.deepEqual(open, ['033926', '040421', '044197', '044284'], 'nothing is closed as untraded during the gap')
   assert.ok(urls.some((url) => /TWTAWU\?response=json&startDate=20231203&endDate=20261203$/.test(url)), 'window capped at 1096 days')
+})
+
+test('official KV fallback list keys use 14-day TTL while status and checked_at keep short TTLs', async () => {
+  const { env, kvTtls } = marketFixture()
+  await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-03'))
+  for (const key of [
+    'market:punished_stocks',
+    'market:attention_stocks',
+    'market:tpex_punished_stocks',
+    'market:tpex_attention_stocks',
+  ]) {
+    assert.equal(kvTtls.get(key), OFFICIAL_KV_LIST_TTL_SECONDS, `${key} must use OFFICIAL_KV_LIST_TTL_SECONDS`)
+    assert.ok((kvTtls.get(key) ?? 0) >= 10 * 86400, `${key} TTL must be at least 10 days`)
+  }
+  assert.equal(kvTtls.get('market:trading_restrictions:refresh_status'), 86400)
+  assert.equal(kvTtls.get('market:trading_restrictions:checked_at'), 86400)
+  assert.equal(kvTtls.get('market:restricted_execution_checked_at'), 3600)
+})
+
+test('Friday KV list survives weekend to Monday 09:30 when D1 fails, filtering expired end_date entries', async () => {
+  const { env, advanceKvClock } = marketFixture()
+  await withOfficialFetch(() => null, () => refreshOfficialTradingRestrictions(env, '2026-12-04'))
+  // Friday 18:10 -> Monday 09:30 (~2d 15h = 226,800s)
+  advanceKvClock(2 * 86400 + 15 * 3600)
+  const failingD1Env = {
+    ...env,
+    DB: {
+      prepare() { throw new Error('d1 unavailable') },
+    },
+  } as any
+  const buckets = await loadTradingRestrictionBuckets(failingD1Env, '2026-12-07', { refreshOfficialIfStale: false })
+  // 3691 (TPEX 12/03-12/09) and 3653 (TWSE 12/03-12/09) remain blocked on Monday 12/07
+  assert.ok(buckets.hardBlockedSymbols.has('3691'), 'TPEX disposition 3691 covering 12/07 must remain hard-blocked via KV fallback')
+  assert.ok(buckets.hardBlockedSymbols.has('3653'), 'TWSE disposition 3653 covering 12/07 must remain hard-blocked via KV fallback')
+  // 5013 (TPEX 11/30-12/04, present in Friday KV) and 7827 (TWSE 11/27-12/03) ended before 12/07
+  assert.ok(!buckets.hardBlockedSymbols.has('5013'), 'TPEX disposition 5013 ended 12/04 must be filtered out on 12/07')
+  assert.ok(!buckets.hardBlockedSymbols.has('7827'), 'TWSE disposition 7827 ended 12/03 must not be blocked on 12/07')
+  assert.equal(buckets.evidenceStatus.completeness, 'DEGRADED_KV_FALLBACK')
+})
+
+test('official KV list survives a 10-day Lunar New Year closure when D1 fails', async () => {
+  const { env, advanceKvClock } = marketFixture()
+  const tpexRows = (json('tpex-disposal-20261203.json') as Array<Record<string, string>>).map((row) =>
+    row.SecuritiesCompanyCode === '3691' ? { ...row, DispositionPeriod: '1151203~1151218' } : row,
+  )
+  await withOfficialFetch(
+    (url) => url.includes('tpex_disposal_information') ? Response.json(tpexRows) : null,
+    () => refreshOfficialTradingRestrictions(env, '2026-12-04'),
+  )
+  advanceKvClock(10 * 86400)
+  const failingD1Env = {
+    ...env,
+    DB: {
+      prepare() { throw new Error('d1 unavailable') },
+    },
+  } as any
+  const buckets = await loadTradingRestrictionBuckets(failingD1Env, '2026-12-14', { refreshOfficialIfStale: false })
+  assert.ok(buckets.hardBlockedSymbols.has('3691'), 'disposition covering 12/14 must stay hard-blocked 10 days after last refresh')
+  assert.ok(!buckets.hardBlockedSymbols.has('3653'), 'disposition ended 12/09 must be filtered out on 12/14')
+  assert.equal(buckets.evidenceStatus.completeness, 'DEGRADED_KV_FALLBACK')
 })

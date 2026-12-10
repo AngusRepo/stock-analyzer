@@ -33,6 +33,7 @@ from services.ml_service_auth import MlServiceTokenMissing, ml_service_headers
 
 logger = logging.getLogger("regime")
 router = APIRouter()
+_REGIME_COMPUTE_LOCK = asyncio.Lock()
 MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 
 TW_TZ = timezone(timedelta(hours=8))
@@ -392,101 +393,103 @@ async def regime_compute(req: RegimeComputeRequest = RegimeComputeRequest()):
     request_id = uuid.uuid4().hex
     logger.info("[Regime] compute_start request_id=%s force_retrain=%s run_date=%s", request_id, req.force_retrain, req.run_date)
 
-    try:
-        market_env = _fetch_market_env_via_payload_builder(req.run_date)
-    except Exception as e:
-        logger.error("[Regime] load_market_env_failed request_id=%s detail=%s", request_id, e)
-        raise HTTPException(status_code=502, detail=f"load_market_env failed: {e}")
+    async with _REGIME_COMPUTE_LOCK:
+        try:
+            market_env = await asyncio.to_thread(_fetch_market_env_via_payload_builder, req.run_date)
+        except Exception as e:
+            logger.error("[Regime] load_market_env_failed request_id=%s detail=%s", request_id, e)
+            raise HTTPException(status_code=502, detail=f"load_market_env failed: {e}")
 
-    if req.live:
-        latest = await asyncio.to_thread(latest_hmm_input_date, datetime.now(TW_TZ).date().isoformat())
-        if market_env.get('requested_run_date') != latest:
-            raise HTTPException(409, 'HMM_LIVE_REQUIRES_LATEST_QUALIFIED_SESSION')
-        market_env['inference_as_of'] = datetime.now(TW_TZ).isoformat()
+        if req.live:
+            latest = await asyncio.to_thread(latest_hmm_input_date, datetime.now(TW_TZ).date().isoformat())
+            if market_env.get('requested_run_date') != latest:
+                raise HTTPException(409, 'HMM_LIVE_REQUIRES_LATEST_QUALIFIED_SESSION')
+            market_env['inference_as_of'] = datetime.now(TW_TZ).isoformat()
 
-    if not market_env.get("history"):
-        raise HTTPException(status_code=404, detail="market_env has empty history")
+        if not market_env.get("history"):
+            raise HTTPException(status_code=404, detail="market_env has empty history")
 
-    async with httpx.AsyncClient() as client:
-        info = await _request_regime_current(
-            client,
-            market_env=market_env,
-            force_retrain=req.force_retrain,
-            headers=headers,
-            request_id=request_id,
-        )
-        label_en  = info.get("regime_label_en", "sideways")
-        reg_idx   = int(info.get("regime_index", 2))
-        hmm_state = info.get("hmm_state", -1)
-        label_zh  = info.get("label_zh", "")
-        regime_surface = _extract_regime_surface(info)
-        surface_total = sum(regime_surface.values())
-        expected_labels = {"bull_market", "volatile", "sideways", "bear_market"}
-        if set(regime_surface) != expected_labels or not (0.999 <= surface_total <= 1.001):
-            raise HTTPException(
-                status_code=502,
-                detail=f"ml-service returned invalid regime_surface: keys={sorted(regime_surface)} total={surface_total}",
+        async with httpx.AsyncClient() as client:
+            info = await _request_regime_current(
+                client,
+                market_env=market_env,
+                force_retrain=req.force_retrain,
+                headers=headers,
+                request_id=request_id,
             )
-        feature_date = str(info.get("feature_date") or "")
-        proxy_date = str(market_env.get("market_proxy_latest_date") or "")
-        if proxy_date and feature_date != proxy_date:
-            raise HTTPException(
-                status_code=502,
-                detail=f"regime feature lineage mismatch: feature_date={feature_date} proxy_date={proxy_date}",
-            )
-    provenance = info.get("hmm_provenance") or {}
-    if provenance.get("input_contract") != CONTRACT_HASH or provenance.get("input_checksum") != market_env.get("hmm_input_checksum") or provenance.get("risk_quality_checksum") != market_env.get("risk_quality_checksum") or provenance.get("inference_as_of") != market_env.get("inference_as_of"):
-        raise HTTPException(status_code=502, detail="HMM_PROVENANCE_MISMATCH")
-    evidence_pack = build_regime_evidence_pack(market_env, raw_label=label_en)
-    evidence_pack["hmm_provenance"] = provenance
-    evidence_pack["hmm_semantic_mapping_version"] = info.get("semantic_mapping_version", "legacy_artifact_map_v1")
-    evidence_pack["hmm_state_semantic_map"] = info.get("state_semantic_map", {})
-    evidence_pack["hmm_raw_regime_index"] = reg_idx
-    effective_label = evidence_pack["effective_label"]
-    evidence_pack["hmm_raw_regime_surface"] = regime_surface
-    regime_surface = _apply_transition_guard_to_surface(regime_surface, label_en, effective_label)
-    effective_policy = (info.get("regime_policies") or {}).get(effective_label)
-    if effective_label != label_en and (
-        not isinstance(effective_policy, dict)
-        or "consensus_threshold" not in effective_policy
-        or not isinstance(effective_policy.get("weight_multipliers"), dict)
-    ):
-        raise HTTPException(status_code=502, detail="effective regime policy missing from HMM response")
-    consensus_threshold = (effective_policy or info).get("consensus_threshold", 0.60)
-    weight_multipliers = (effective_policy or info).get("weight_multipliers", {})
-    if effective_label != label_en:
-        reg_idx = {"bull_market": 0, "volatile": 1, "sideways": 2, "bear_market": 3}[effective_label]
-        label_zh = effective_policy.get("label", label_zh)
+            label_en  = info.get("regime_label_en", "sideways")
+            reg_idx   = int(info.get("regime_index", 2))
+            hmm_state = info.get("hmm_state", -1)
+            label_zh  = info.get("label_zh", "")
+            regime_surface = _extract_regime_surface(info)
+            surface_total = sum(regime_surface.values())
+            expected_labels = {"bull_market", "volatile", "sideways", "bear_market"}
+            if set(regime_surface) != expected_labels or not (0.999 <= surface_total <= 1.001):
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"ml-service returned invalid regime_surface: keys={sorted(regime_surface)} total={surface_total}",
+                )
+            feature_date = str(info.get("feature_date") or "")
+            proxy_date = str(market_env.get("market_proxy_latest_date") or "")
+            if proxy_date and feature_date != proxy_date:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"regime feature lineage mismatch: feature_date={feature_date} proxy_date={proxy_date}",
+                )
+        provenance = info.get("hmm_provenance") or {}
+        if provenance.get("input_contract") != CONTRACT_HASH or provenance.get("input_checksum") != market_env.get("hmm_input_checksum") or provenance.get("risk_quality_checksum") != market_env.get("risk_quality_checksum") or provenance.get("inference_as_of") != market_env.get("inference_as_of"):
+            raise HTTPException(status_code=502, detail="HMM_PROVENANCE_MISMATCH")
+        evidence_pack = build_regime_evidence_pack(market_env, raw_label=label_en)
+        evidence_pack["hmm_provenance"] = provenance
+        evidence_pack["hmm_semantic_mapping_version"] = info.get("semantic_mapping_version", "legacy_artifact_map_v1")
+        evidence_pack["hmm_state_semantic_map"] = info.get("state_semantic_map", {})
+        evidence_pack["hmm_raw_regime_index"] = reg_idx
+        effective_label = evidence_pack["effective_label"]
+        evidence_pack["hmm_raw_regime_surface"] = regime_surface
+        regime_surface = _apply_transition_guard_to_surface(regime_surface, label_en, effective_label)
+        effective_policy = (info.get("regime_policies") or {}).get(effective_label)
+        if effective_label != label_en and (
+            not isinstance(effective_policy, dict)
+            or "consensus_threshold" not in effective_policy
+            or not isinstance(effective_policy.get("weight_multipliers"), dict)
+        ):
+            raise HTTPException(status_code=502, detail="effective regime policy missing from HMM response")
+        consensus_threshold = (effective_policy or info).get("consensus_threshold", 0.60)
+        weight_multipliers = (effective_policy or info).get("weight_multipliers", {})
+        if effective_label != label_en:
+            reg_idx = {"bull_market": 0, "volatile": 1, "sideways": 2, "bear_market": 3}[effective_label]
+            label_zh = effective_policy.get("label", label_zh)
 
-    # Push to Worker KV — source='regime' → worker writes market_regime_state plus legacy mirrors
-    kv_push_ok = False
-    try:
-        result = push_optuna_result(
-            source="regime",
-            params={
-                "label":               effective_label,
-                "raw_label":           label_en,
-                "regime_index":        reg_idx,
-                "hmm_state":           hmm_state,
-                "label_zh":            label_zh,
-                "regime_surface":      regime_surface,
-                "consensus_threshold": consensus_threshold,
-                "weight_multipliers":  weight_multipliers,
-                "regime_evidence":     evidence_pack,
-                "transition_guard":    evidence_pack["transition_guard"],
-                "monitors":            evidence_pack["monitors"],
-            },
-            meta={
-                "computed_at": info.get("computed_at", datetime.now(TW_TZ).isoformat()),
-                "run_date": market_env.get("requested_run_date"),
-            },
-        )
-        kv_push_ok = bool(result.get("success", False))
-    except Exception as e:
-        logger.error(f"[Regime] KV push failed: {e}")
-        raise HTTPException(status_code=502, detail=f"market_regime_state push failed: {e}")
-    if not kv_push_ok:
-        raise HTTPException(status_code=502, detail="market_regime_state push returned success=false")
+        # Push to Worker KV — source='regime' → worker writes market_regime_state plus legacy mirrors
+        kv_push_ok = False
+        try:
+            result = await asyncio.to_thread(
+                push_optuna_result,
+                source="regime",
+                params={
+                    "label":               effective_label,
+                    "raw_label":           label_en,
+                    "regime_index":        reg_idx,
+                    "hmm_state":           hmm_state,
+                    "label_zh":            label_zh,
+                    "regime_surface":      regime_surface,
+                    "consensus_threshold": consensus_threshold,
+                    "weight_multipliers":  weight_multipliers,
+                    "regime_evidence":     evidence_pack,
+                    "transition_guard":    evidence_pack["transition_guard"],
+                    "monitors":            evidence_pack["monitors"],
+                },
+                meta={
+                    "computed_at": info.get("computed_at", datetime.now(TW_TZ).isoformat()),
+                    "run_date": market_env.get("requested_run_date"),
+                },
+            )
+            kv_push_ok = bool(result.get("success", False))
+        except Exception as e:
+            logger.error(f"[Regime] KV push failed: {e}")
+            raise HTTPException(status_code=502, detail=f"market_regime_state push failed: {e}")
+        if not kv_push_ok:
+            raise HTTPException(status_code=502, detail="market_regime_state push returned success=false")
     logger.info(f"[Regime] compute done: raw={label_en} effective={effective_label} (idx={reg_idx}) kv_push_ok={kv_push_ok}")
 
     return {

@@ -19,24 +19,29 @@ function memoryKv(): KVNamespace & { values: Map<string, string> } {
   } as unknown as KVNamespace & { values: Map<string, string> }
 }
 
-function capacityDb(sizeAfter?: number, error?: Error): D1Database {
+function capacityDb(sizeAfter?: number, error?: Error, onPrepare?: (query: string) => void): D1Database {
   return {
-    prepare: () => ({
-      all: async () => {
-        if (error) throw error
-        return { results: [{ storage_admission_probe: 1 }], meta: { size_after: sizeAfter } }
-      },
-    }),
+    prepare: (query: string) => {
+      onPrepare?.(query)
+      return {
+        all: async () => {
+          if (error) throw error
+          return { results: [{ storage_admission_probe: 1 }], meta: { size_after: sizeAfter } }
+        },
+      }
+    },
   } as unknown as D1Database
 }
 
-async function triggerManagedTask(input: { sizeAfter?: number; error?: Error }) {
+async function triggerManagedTask(input: { task?: string; sizeAfter?: number; error?: Error }) {
+  const task = input.task ?? 'weekly-backtest'
   let taskCalls = 0
+  let dbPrepareCalls = 0
   const routes = createAdminTriggerRoutes({
     buildTaskMap: () => ({
-      'weekly-backtest': async () => {
+      [task]: async () => {
         taskCalls += 1
-        return 'unexpected execution'
+        return task === 'weekly-backtest' ? 'unexpected execution' : 'exempt task ok'
       },
     }),
   })
@@ -55,17 +60,17 @@ async function triggerManagedTask(input: { sizeAfter?: number; error?: Error }) 
   const env = {
     LOCAL_AUTH_BYPASS: '1',
     ENVIRONMENT: 'test',
-    DB: capacityDb(input.sizeAfter, input.error),
+    DB: capacityDb(input.sizeAfter, input.error, () => { dbPrepareCalls += 1 }),
     KV: kv, OPS_DB: ops, MULTI_D1_ACTIVE_DOMAINS: 'ops',
   } as any
   const response = await routes.request(
-    'https://stockvision.invalid/api/admin/trigger/weekly-backtest?force=1&sync=1',
+    `https://stockvision.invalid/api/admin/trigger/${task}?force=1&sync=1`,
     { method: 'POST' },
     env,
   )
   const body = await response.json() as any
   sql.close()
-  return { response, body, taskCalls, kv }
+  return { response, body, taskCalls, dbPrepareCalls, kv }
 }
 
 test('admin trigger returns 507 and never calls task function at critical capacity', async () => {
@@ -88,4 +93,13 @@ test('admin trigger fails closed and never calls task function when capacity pro
   assert.equal(result.body.storage_admission.status, 'unknown')
   assert.equal(result.body.storage_admission.reason, 'legacy_d1_capacity_unknown')
   assert.equal(result.taskCalls, 0)
+})
+
+test('admin trigger runs exempt task without probing legacy DB', async () => {
+  const result = await triggerManagedTask({ task: 'kv-config-drift', sizeAfter: 9_000_000_000 })
+  assert.notEqual(result.response.status, 507)
+  assert.equal(result.response.status, 200)
+  assert.equal(result.body.success, true)
+  assert.equal(result.taskCalls, 1)
+  assert.equal(result.dbPrepareCalls, 0)
 })

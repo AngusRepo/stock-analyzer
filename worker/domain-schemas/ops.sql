@@ -90,6 +90,9 @@ CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_audit_json_pending
   WHERE LENGTH(COALESCE(evidence, '')) > 1024
     AND COALESCE(evidence, '') NOT LIKE '%"archived_to_r2":true%';
 
+CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_final_selection_date
+  ON screener_funnel_items(date) WHERE stage='final_selection';
+
 CREATE TABLE IF NOT EXISTS pit_residual_funnel_enrichment_runs_v1 (
   business_date TEXT NOT NULL,
   screener_run_id TEXT NOT NULL,
@@ -690,6 +693,8 @@ CREATE TABLE IF NOT EXISTS canonical_run_heads (
   promoted_at TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_canonical_run_heads_run_id ON canonical_run_heads(run_id);
 
 CREATE TABLE IF NOT EXISTS run_artifacts (
   artifact_id TEXT PRIMARY KEY,

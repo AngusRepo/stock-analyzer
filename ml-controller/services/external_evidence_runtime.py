@@ -1,20 +1,66 @@
 from __future__ import annotations
 
+import concurrent.futures
+import html
+import io
 import json
+import re
+import urllib.error
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import defaultdict
-from datetime import datetime, timezone
-from typing import Any, Callable
-from urllib.parse import urlencode
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Iterable
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from services.external_evidence_contract import build_external_evidence_packet
 
 
 SCHEMA_VERSION = "external-evidence-runtime-v1"
+GDELT_GKG_BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+GDELT_RAW_MAX_FILES = 96
+GDELT_MIN_SUCCESS_RATIO = 0.5
+GDELT_REASON_MAX_LEN = 200
+GDELT_TAIPEI_TZ = timezone(timedelta(hours=8))
 
 JsonFetcher = Callable[[str, dict[str, str] | None], Any]
 TextFetcher = Callable[[str, dict[str, str] | None], str]
+BytesFetcher = Callable[[str, dict[str, str] | None], bytes]
+
+_PAGE_TITLE_RE = re.compile(r"<PAGE_TITLE>(.*?)</PAGE_TITLE>", re.S | re.I)
+_TITLE_FINGERPRINT_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+_GDELT_HIGH_QUALITY_DOMAINS = frozenset({
+    "reuters.com", "bloomberg.com", "wsj.com", "ft.com", "cnbc.com", "apnews.com",
+    "nikkei.com", "asia.nikkei.com", "focustaiwan.tw", "taipeitimes.com", "cna.com.tw",
+    "money.udn.com", "udn.com", "ctee.com.tw", "anue.com", "cnyes.com", "scmp.com",
+    "marketwatch.com", "barrons.com", "finance.yahoo.com", "investing.com", "digitimes.com",
+})
+_GDELT_SEMI_RE = re.compile(
+    r"(?:\b(?:semiconductor|semiconductors|tsmc|nvidia|wafer|foundry|chipmaker|chipmakers|ai\s+chip|chips|asml|micron|broadcom|mediatek|foxconn|hon\s+hai|taiex)\b|台積電|半導體|晶片|晶圓|台股|加權指數)",
+    re.I,
+)
+_GDELT_MACRO_THEMES = frozenset({
+    "ECON_CENTRALBANK",
+    "ECON_INTEREST_RATE",
+    "ECON_CURRENCY_EXCHANGE_RATE",
+    "ECON_INFLATION",
+    "ECON_STOCKMARKET",
+    "ECON_TARIFFS",
+    "ECON_TRADE_DISPUTE",
+})
+_GDELT_GEO_THEMES = frozenset({
+    "MILITARY",
+    "ARMEDCONFLICT",
+    "SANCTIONS",
+    "EPU_POLICY_NATIONAL_SECURITY",
+    "MARITIME",
+})
+_GDELT_MACRO_TITLE_RE = re.compile(
+    r"(?:\b(?:fed|federal\s+reserve|interest\s+rate|rate\s+cut|rate\s+hike|u\.?s\.?\s*dollar|usd|treasury\s+yield|tariff|tariffs|inflation|cpi|taiwan\s+strait|south\s+china\s+sea|sanctions|export\s+controls|taiwan|china|stock\s+market|equities|nasdaq|s&p\s+500|sox|military)\b|聯準會|利率|美元|匯率|關稅|通膨|台海|南海|制裁|出口管制|台灣|臺灣|中國|地緣)",
+    re.I,
+)
+_GDELT_TW_TITLE_RE = re.compile(r"(?:\b(?:taiwan|taipei|taiex|tsmc|mediatek|foxconn)\b|台灣|臺灣|台北|台股|台積電)", re.I)
 
 
 def utc_now() -> str:
@@ -31,6 +77,355 @@ def default_text_fetcher(url: str, headers: dict[str, str] | None = None) -> str
     request = Request(url, headers=headers or {"User-Agent": "StockVision/4.1"})
     with urlopen(request, timeout=20) as response:  # noqa: S310 - backend-only allowlisted evidence fetcher
         return response.read().decode("utf-8", errors="replace")
+
+
+def default_bytes_fetcher(url: str, headers: dict[str, str] | None = None, *, timeout: int = 20) -> bytes:
+    request = Request(url, headers=headers or {"User-Agent": "StockVision/4.1 GDELTRawEvidence"})
+    with urlopen(request, timeout=timeout) as response:  # noqa: S310 - backend-only public GDELT archive fetcher
+        return response.read()
+
+
+def format_gdelt_failure_reason(
+    exc: BaseException,
+    *,
+    filename: str | None = None,
+    max_len: int = GDELT_REASON_MAX_LEN,
+) -> str:
+    """Format a compact failure diagnostic (exception type, HTTP status, filename) capped to max_len."""
+    parts = [type(exc).__name__]
+    if isinstance(exc, urllib.error.HTTPError):
+        parts.append(f"HTTP {exc.code}")
+    if filename:
+        parts.append(filename)
+    detail = " ".join(str(exc).split()).strip()
+    if detail:
+        parts.append(detail)
+    text = ": ".join(parts[:2]) + (f" ({parts[2]})" if len(parts) > 2 else "")
+    if len(parts) > 3:
+        text = f"{text}: {parts[3]}"
+    if len(text) > max_len:
+        return text[: max(0, max_len - 3)] + "..."
+    return text
+
+
+def gdelt_gkg_window_timestamps(
+    as_of_date: str,
+    *,
+    max_files: int = GDELT_RAW_MAX_FILES,
+    now_utc: datetime | None = None,
+) -> list[str]:
+    """Return 15-minute UTC GDELT 2.0 timestamps covering the 24h TW post-close window.
+
+    Window: [AS_OF_DATE - 1d 14:00 +08:00, AS_OF_DATE 14:00 +08:00), i.e. 06:00 UTC to 06:00 UTC
+    (at most 96 slices). If AS_OF_DATE 06:00 UTC is still in the future relative to now_utc, the
+    window ends at the latest completed 15-minute slice before now_utc.
+    """
+    day = datetime.fromisoformat(as_of_date[:10]).replace(tzinfo=GDELT_TAIPEI_TZ)
+    end_utc = (day + timedelta(hours=14)).astimezone(timezone.utc)
+    if now_utc is not None:
+        ref = now_utc.astimezone(timezone.utc)
+        floored = ref.replace(minute=(ref.minute // 15) * 15, second=0, microsecond=0) - timedelta(minutes=15)
+        if end_utc > floored:
+            end_utc = floored
+    limit = max(1, min(GDELT_RAW_MAX_FILES, int(max_files)))
+    start_utc = end_utc - timedelta(minutes=15 * limit)
+    return [(start_utc + timedelta(minutes=15 * i)).strftime("%Y%m%d%H%M%S") for i in range(limit)]
+
+
+def _canonicalize_gdelt_url(url: str) -> str:
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        if not parts.scheme or not parts.netloc:
+            return raw
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, ""))
+    except Exception:
+        return raw
+
+
+def _gdelt_published_iso(raw_ts: str, fallback_date: str) -> str:
+    digits = "".join(ch for ch in raw_ts if ch.isdigit())
+    if len(digits) >= 14:
+        return (
+            f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}"
+            f"T{digits[8:10]}:{digits[10:12]}:{digits[12:14]}Z"
+        )
+    if len(digits) >= 8:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}T00:00:00Z"
+    return fallback_date
+
+
+def _extract_gkg_page_title(extras: str) -> str:
+    match = _PAGE_TITLE_RE.search(extras)
+    if not match:
+        return ""
+    decoded = html.unescape(match.group(1))
+    return " ".join(decoded.split()).strip()
+
+
+def _title_fingerprint(title: str) -> str:
+    return _TITLE_FINGERPRINT_RE.sub("", title.lower())[:64]
+
+
+def parse_gdelt_gkg_stream(
+    stream: Iterable[bytes],
+    *,
+    fallback_date: str = "",
+    recommendations: list[dict[str, Any]] | None = None,
+    tags_by_symbol: dict[str, list[str]] | None = None,
+    max_symbols: int = 6,
+) -> list[dict[str, Any]]:
+    """Stream-parse a decompressed GDELT 2.0 GKG TSV byte stream into scored candidate dicts."""
+    symbol_matchers: list[tuple[str, str, list[str]]] = []
+    tags_map = tags_by_symbol or {}
+    for row in (recommendations or [])[: max(0, max_symbols)]:
+        symbol = str(row.get("symbol") or "").strip()
+        name = str(row.get("name") or "").strip()
+        if symbol and len(name) >= 2:
+            symbol_matchers.append((symbol, name.lower(), list(tags_map.get(symbol) or [])[:3]))
+
+    candidates: list[dict[str, Any]] = []
+    for bline in stream:
+        if not bline:
+            continue
+        cols = bline.decode("utf-8", "replace").rstrip("\r\n").split("\t")
+        if len(cols) < 27:
+            continue
+        doc_url = _canonicalize_gdelt_url(cols[4])
+        if not doc_url or not (doc_url.startswith("http://") or doc_url.startswith("https://")):
+            continue
+        title = _extract_gkg_page_title(cols[26])
+        if len(title) < 15 or len(title) > 260:
+            continue
+
+        domain = cols[3].strip().lower()
+        v2_themes = cols[8] or cols[7]
+        v2_locs = cols[10] or cols[9]
+        v2_orgs = (cols[14] or cols[13]).lower()
+        title_lower = title.lower()
+
+        has_tw = "#TW#" in v2_locs or bool(_GDELT_TW_TITLE_RE.search(title))
+        has_us = "#US#" in v2_locs
+        has_cn = "#CH#" in v2_locs
+        if not (has_tw or has_us or has_cn):
+            continue
+
+        matched_symbols: list[str] = []
+        matched_tags: list[str] = []
+        for symbol, name_lower, sym_tags in symbol_matchers:
+            if name_lower in title_lower or name_lower in v2_orgs:
+                matched_symbols.append(symbol)
+                matched_tags.extend(sym_tags)
+
+        semi_hit = bool(_GDELT_SEMI_RE.search(title)) or bool(_GDELT_SEMI_RE.search(v2_orgs))
+        theme_tokens = {token.split(",")[0] for token in v2_themes.split(";") if token}
+        macro_themes = sorted(theme_tokens & _GDELT_MACRO_THEMES)
+        geo_themes = sorted(theme_tokens & _GDELT_GEO_THEMES)
+        macro_hit = bool(macro_themes) and bool(_GDELT_MACRO_TITLE_RE.search(title))
+        geo_hit = bool(geo_themes) and (has_tw or (has_us and has_cn)) and bool(_GDELT_MACRO_TITLE_RE.search(title))
+        if not (matched_symbols or semi_hit or macro_hit or geo_hit):
+            continue
+
+        tone_first = cols[15].split(",")[0] if cols[15] else "0"
+        tone = round(_safe_float(tone_first, 0.0), 4)
+        high_quality = domain in _GDELT_HIGH_QUALITY_DOMAINS
+        relevance = (
+            (3 if matched_symbols else 0)
+            + (3 if has_tw else 0)
+            + (3 if semi_hit else 0)
+            + (2 if high_quality else 0)
+            + (2 if geo_hit else 0)
+            + (1 if macro_hit else 0)
+        )
+        themes = ["global_event_pressure", "market_risk_context"]
+        if semi_hit:
+            themes.append("semiconductor_supply_chain")
+        if macro_hit:
+            themes.append("usd_rates_macro")
+        if geo_hit:
+            themes.append("geopolitical_risk")
+        themes.extend(matched_tags)
+        regions = [code for code, hit in (("TW", has_tw), ("US", has_us), ("CN", has_cn)) if hit]
+        published_at = _gdelt_published_iso(cols[1], fallback_date)
+        candidates.append(
+            {
+                "relevance": relevance,
+                "gkg_record_id": cols[0],
+                "published_at": published_at,
+                "title": title,
+                "url": doc_url,
+                "domain": domain,
+                "sourcecountry": ",".join(regions) or "GLOBAL",
+                "language": "zh" if re.search(r"[\u4e00-\u9fff]", title) else "en",
+                "tone": tone,
+                "symbols": sorted(set(matched_symbols)),
+                "themes": list(dict.fromkeys(themes))[:6],
+                "gkg_themes": (macro_themes + geo_themes)[:5],
+                "source_quality_score": 0.72 if high_quality else (0.56 if has_tw or semi_hit else 0.48),
+                "entity_linking_confidence": 0.62 if matched_symbols else (0.52 if has_tw or semi_hit else 0.42),
+            }
+        )
+    return candidates
+
+
+def parse_gdelt_gkg_zip_bytes(
+    data: bytes,
+    *,
+    fallback_date: str = "",
+    recommendations: list[dict[str, Any]] | None = None,
+    tags_by_symbol: dict[str, list[str]] | None = None,
+    max_symbols: int = 6,
+) -> list[dict[str, Any]]:
+    """Decompress a GDELT 2.0 GKG zip payload in memory and stream-parse rows without disk I/O."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = archive.namelist()
+        if not names:
+            return []
+        with archive.open(names[0]) as stream:
+            return parse_gdelt_gkg_stream(
+                stream,
+                fallback_date=fallback_date,
+                recommendations=recommendations,
+                tags_by_symbol=tags_by_symbol,
+                max_symbols=max_symbols,
+            )
+
+
+def fetch_gdelt_raw_gkg_events(
+    *,
+    as_of_date: str,
+    recommendations: list[dict[str, Any]] | None = None,
+    tags_by_symbol: dict[str, list[str]] | None = None,
+    max_symbols: int = 6,
+    max_files: int = GDELT_RAW_MAX_FILES,
+    max_total_items: int = 48,
+    min_success_ratio: float = GDELT_MIN_SUCCESS_RATIO,
+    timeout_seconds: int = 20,
+    max_workers: int = 6,
+    base_url: str = GDELT_GKG_BASE_URL,
+    now_utc: datetime | None = None,
+    bytes_fetcher: BytesFetcher | None = None,
+) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    """Download and stream-filter 24h of GDELT 2.0 GKG raw files without persisting raw files to disk."""
+    timestamps = gdelt_gkg_window_timestamps(as_of_date, max_files=max_files, now_utc=now_utc)
+    attempted = len(timestamps)
+    if attempted == 0:
+        return [], "fetch_failed", {
+            "files_attempted": 0,
+            "files_ok": 0,
+            "files_failed": 0,
+            "reason": "ValueError: empty GDELT raw window",
+        }
+
+    fetcher = bytes_fetcher or (lambda url, headers: default_bytes_fetcher(url, headers, timeout=timeout_seconds))
+    headers = {"User-Agent": "StockVision/4.1 GDELTRawEvidence"}
+    clean_base = base_url.rstrip("/")
+
+    def fetch_one(ts: str) -> tuple[str, list[dict[str, Any]] | None, str | None]:
+        filename = f"{ts}.gkg.csv.zip"
+        url = f"{clean_base}/{filename}"
+        try:
+            payload = fetcher(url, headers)
+            rows = parse_gdelt_gkg_zip_bytes(
+                payload,
+                fallback_date=as_of_date,
+                recommendations=recommendations,
+                tags_by_symbol=tags_by_symbol,
+                max_symbols=max_symbols,
+            )
+            return filename, rows, None
+        except Exception as exc:
+            return filename, None, format_gdelt_failure_reason(exc, filename=filename)
+
+    ok_files = 0
+    failed_files = 0
+    first_reason = ""
+    candidates: list[dict[str, Any]] = []
+    worker_count = max(1, min(int(max_workers), attempted))
+    if worker_count == 1:
+        results = [fetch_one(ts) for ts in timestamps]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            results = list(pool.map(fetch_one, timestamps))
+
+    for _filename, rows, err in results:
+        if err is not None or rows is None:
+            failed_files += 1
+            if not first_reason and err:
+                first_reason = err
+        else:
+            ok_files += 1
+            candidates.extend(rows)
+
+    diagnostics = {
+        "files_attempted": attempted,
+        "files_ok": ok_files,
+        "files_failed": failed_files,
+        "window_start_ts": timestamps[0],
+        "window_end_ts": timestamps[-1],
+        "reason": first_reason[:GDELT_REASON_MAX_LEN],
+    }
+
+    if ok_files < attempted * min_success_ratio:
+        summary = f"only {ok_files}/{attempted} GKG files succeeded"
+        if first_reason:
+            reason = f"{summary}; {first_reason}"
+        else:
+            reason = summary
+        if len(reason) > GDELT_REASON_MAX_LEN:
+            reason = reason[: GDELT_REASON_MAX_LEN - 3] + "..."
+        diagnostics["reason"] = reason
+        return [], "fetch_failed", diagnostics
+
+    # Sort descending by relevance, then descending by published_at, then ascending by url for determinism.
+    candidates.sort(
+        key=lambda item: (
+            -int(item["relevance"]),
+            -int("".join(ch for ch in str(item["published_at"]) if ch.isdigit())[:14] or "0"),
+            str(item["url"]),
+        )
+    )
+
+    items: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    seen_titles: set[str] = set()
+    cap = max(1, int(max_total_items))
+    for cand in candidates:
+        url = str(cand["url"])
+        title_fp = _title_fingerprint(str(cand["title"]))
+        if url in seen_urls or (title_fp and title_fp in seen_titles):
+            continue
+        seen_urls.add(url)
+        if title_fp:
+            seen_titles.add(title_fp)
+        item = normalize_gdelt_article(
+            {
+                "id": cand["gkg_record_id"],
+                "title": cand["title"],
+                "url": url,
+                "published_at": cand["published_at"],
+                "language": cand["language"],
+                "sourcecountry": cand["sourcecountry"],
+                "domain": cand["domain"],
+                "tone": cand["tone"],
+                "gkg_themes": cand["gkg_themes"],
+                "relevance": cand["relevance"],
+            },
+            symbols=cand["symbols"],
+            themes=cand["themes"],
+            source_quality_score=float(cand["source_quality_score"]),
+            entity_linking_confidence=float(cand["entity_linking_confidence"]),
+        )
+        item["source_kind"] = "gdelt_gkg_article"
+        item["allowed_use"] = "formal_shadow"
+        item["decision_effect"] = "risk_context_only"
+        items.append(item)
+        if len(items) >= cap:
+            break
+
+    return items, ("ok" if items else "no_rows"), diagnostics
 
 
 def fetch_gdelt_doc_events(

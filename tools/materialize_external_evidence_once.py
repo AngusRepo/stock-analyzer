@@ -24,9 +24,14 @@ for candidate in (ROOT / "ml-controller", ROOT, Path("/app"), Path("/root")):
             sys.path.insert(0, candidate_text)
 
 from services.external_evidence_runtime import (  # noqa: E402
+    GDELT_GKG_BASE_URL,
+    GDELT_MIN_SUCCESS_RATIO,
+    GDELT_RAW_MAX_FILES,
+    GDELT_REASON_MAX_LEN,
     build_external_evidence_runtime_packet,
     external_evidence_item_d1_rows,
-    fetch_gdelt_doc_events,
+    fetch_gdelt_raw_gkg_events,
+    format_gdelt_failure_reason,
     normalize_gdelt_article,
     theme_signal_d1_rows,
 )
@@ -417,33 +422,7 @@ def build_official_items(tags_by_symbol: dict[str, list[str]]) -> list[dict[str,
     return items
 
 
-def gdelt_timestamp(day: str, *, end_of_day: bool = False) -> str:
-    try:
-        parsed = datetime.fromisoformat(day[:10])
-    except ValueError:
-        parsed = datetime.now(timezone.utc)
-    if end_of_day:
-        parsed = parsed.replace(hour=23, minute=59, second=59)
-    else:
-        parsed = parsed.replace(hour=0, minute=0, second=0)
-    return parsed.strftime("%Y%m%d%H%M%S")
-
-
-def gdelt_start_timestamp(day: str, lookback_days: int = 10) -> str:
-    try:
-        parsed = datetime.fromisoformat(day[:10])
-    except ValueError:
-        parsed = datetime.now(timezone.utc)
-    parsed = (parsed - timedelta(days=lookback_days)).replace(hour=0, minute=0, second=0)
-    return parsed.strftime("%Y%m%d%H%M%S")
-
-
-def _gdelt_backoff_failure(exc: BaseException) -> bool:
-    """HTTP 429 or a timeout: further queries this run would fail the same way."""
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code == 429
-    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    return isinstance(reason, TimeoutError)
+LAST_GDELT_DIAGNOSTICS: dict[str, Any] = {}
 
 
 def build_gdelt_items(
@@ -453,144 +432,80 @@ def build_gdelt_items(
     max_symbols: int = 6,
     max_total_items: int = 48,
 ) -> tuple[list[dict[str, Any]], str]:
+    global LAST_GDELT_DIAGNOSTICS
+    LAST_GDELT_DIAGNOSTICS = {}
     if os.environ.get("GDELT_FORMAL_SHADOW_ENABLED", "1").lower() in {"0", "false", "no"}:
         return [], "disabled"
 
     max_symbols = max(0, int(os.environ.get("GDELT_MAX_SYMBOLS", str(max_symbols))))
     max_total_items = max(1, int(os.environ.get("GDELT_MAX_TOTAL_ITEMS", str(max_total_items))))
-    timeout_seconds = max(2, int(os.environ.get("GDELT_FETCH_TIMEOUT_SECONDS", "12")))
+    max_files = max(1, min(GDELT_RAW_MAX_FILES, int(os.environ.get("GDELT_RAW_MAX_FILES", str(GDELT_RAW_MAX_FILES)))))
+    max_workers = max(1, min(12, int(os.environ.get("GDELT_RAW_MAX_WORKERS", "6"))))
+    timeout_seconds = max(2, int(os.environ.get("GDELT_FETCH_TIMEOUT_SECONDS", "20")))
     if max_symbols <= 0:
         return [], "disabled_max_symbols_0"
 
-    def bounded_fetcher(url: str, headers: dict[str, str] | None = None) -> Any:
+    def bounded_bytes_fetcher(url: str, headers: dict[str, str] | None = None) -> bytes:
         req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=timeout_seconds, context=SSL_CTX) as resp:
-            return json.loads(resp.read(1_000_000).decode("utf-8", "replace"))
+            return resp.read(25_000_000)
 
-    start = gdelt_start_timestamp(AS_OF_DATE)
-    end = gdelt_timestamp(AS_OF_DATE, end_of_day=True)
-    items: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    failures = 0
-    # GDELT answers a burst with HTTP 429 ("one request every 5 seconds"),
-    # often only after ~12-19 s; firing the remaining queries anyway cost
-    # ~9 x 12 s per run (2026-11: fetch_failed every day, run 125-132 s).
-    rate_limited = False
-    # GDELT DOC API allows one request every 5 s per client; pacing keeps the
-    # queries under it instead of tripping 429 on the second request.
-    interval_seconds = max(0.0, float(os.environ.get("GDELT_MIN_INTERVAL_SECONDS", "5")))
-    last_request_at: float | None = None
-
-    def append_articles(
-        *,
-        query: str,
-        symbols: list[str],
-        themes: list[str],
-        source_quality_score: float,
-        entity_linking_confidence: float,
-    ) -> None:
-        nonlocal failures, rate_limited, last_request_at
-        if last_request_at is not None:
-            wait = interval_seconds - (time.monotonic() - last_request_at)
-            if wait > 0:
-                time.sleep(wait)
-        last_request_at = time.monotonic()
-        try:
-            articles = fetch_gdelt_doc_events(
-                query=query,
-                start_datetime=start,
-                end_datetime=end,
-                max_records=3,
-                fetcher=bounded_fetcher,
-            )
-        except Exception as exc:
-            failures += 1
-            rate_limited = rate_limited or _gdelt_backoff_failure(exc)
-            return
-        for article in articles:
-            url = str(article.get("url") or article.get("source_url") or "").strip()
-            if not url or url in seen_urls:
-                continue
-            seen_urls.add(url)
-            item = normalize_gdelt_article(
-                {**article, "stockvision_query": query},
-                symbols=symbols,
-                themes=themes,
-                source_quality_score=source_quality_score,
-                entity_linking_confidence=entity_linking_confidence,
-            )
-            item["source_kind"] = "gdelt_doc_article"
-            item["allowed_use"] = "formal_shadow"
-            item["decision_effect"] = "risk_context_only"
-            items.append(item)
-
-    for row in recommendations[:max_symbols]:
-        if rate_limited:
-            break
-        symbol = str(row.get("symbol") or "").strip()
-        name = str(row.get("name") or "").strip()
-        if not symbol or not name:
-            continue
-        query = f'"{name}"'
-        themes = ["global_event_pressure", *tags_by_symbol.get(symbol, [])[:3]]
-        append_articles(
-            query=query,
-            symbols=[symbol],
-            themes=themes,
-            source_quality_score=0.52,
-            entity_linking_confidence=0.48,
+    try:
+        items, status, diagnostics = fetch_gdelt_raw_gkg_events(
+            as_of_date=AS_OF_DATE,
+            recommendations=recommendations,
+            tags_by_symbol=tags_by_symbol,
+            max_symbols=max_symbols,
+            max_files=max_files,
+            max_total_items=max_total_items,
+            min_success_ratio=GDELT_MIN_SUCCESS_RATIO,
+            timeout_seconds=timeout_seconds,
+            max_workers=max_workers,
+            bytes_fetcher=bounded_bytes_fetcher,
         )
-        if len(items) >= max_total_items:
-            return items, "ok"
+    except Exception as exc:
+        reason = format_gdelt_failure_reason(exc, max_len=GDELT_REASON_MAX_LEN)
+        LAST_GDELT_DIAGNOSTICS = {
+            "files_attempted": 0,
+            "files_ok": 0,
+            "files_failed": 0,
+            "reason": reason,
+        }
+        return [], "fetch_failed"
 
-    if items:
-        return items, "ok"
-
-    fallback_queries = [
-        '"Taiwan stock market" OR TAIEX',
-        '"Taiwan semiconductor" OR TSMC OR "AI chip"',
-        '"global market risk" OR "US dollar" OR VIX',
-    ]
-    for query in fallback_queries:
-        if rate_limited:
-            break
-        append_articles(
-            query=query,
-            symbols=[],
-            themes=["global_event_pressure", "market_risk_context"],
-            source_quality_score=0.46,
-            entity_linking_confidence=0.35,
-        )
-        if len(items) >= max_total_items:
-            return items[:max_total_items], "ok"
-    if items:
-        return items[:max_total_items], "ok"
-    return [], "fetch_failed" if failures else "no_rows"
+    LAST_GDELT_DIAGNOSTICS = diagnostics
+    return items, status
 
 
-def build_gdelt_context_status_item(status: str) -> dict[str, Any]:
-    """Keep GDELT formal-shadow visible even when the live fetch has no rows."""
+def build_gdelt_status_d1_row(status: str, reason: str = "") -> dict[str, Any]:
+    """Record GDELT fetch failure/status as a non-accepted (accepted=0) audit row, never an event."""
+    clipped_reason = str(reason or "").strip()[:GDELT_REASON_MAX_LEN]
+    payload = {
+        "source_id": "gdelt_events",
+        "source_kind": "global_event_graph_status",
+        "status": status,
+        "reason": clipped_reason,
+        "formal_shadow": True,
+        "decision_effect": "risk_context_only",
+        "generated_at": GENERATED_AT,
+        "diagnostics": dict(LAST_GDELT_DIAGNOSTICS),
+    }
     return {
         "source_id": "gdelt_events",
         "source_kind": "global_event_graph_status",
         "title": f"GDELT formal shadow status: {status}",
-        "url": "https://api.gdeltproject.org/api/v2/doc/doc",
         "published_at": AS_OF_DATE,
-        "symbols": [],
-        "themes": ["global_event_pressure"],
-        "language": "multi",
-        "region": "global",
-        "tone": 0,
-        "source_quality_score": 0.05,
-        "entity_linking_confidence": 0.05,
-        "spam_filter_status": "clean",
-        "domain_allowlist_match": True,
-        "raw": {
-            "status": status,
-            "formal_shadow": True,
-            "decision_effect": "risk_context_only",
-            "generated_at": GENERATED_AT,
-        },
+        "source_url": f"{GDELT_GKG_BASE_URL}/#status={status}&date={AS_OF_DATE}",
+        "symbols_json": "[]",
+        "themes_json": json.dumps(["global_event_pressure"], ensure_ascii=False),
+        "allowed_use": "shadow_global_event_context",
+        "decision_effect": "risk_context_only",
+        "source_quality_score": 0.0,
+        "entity_linking_confidence": 0.0,
+        "spam_filter_status": "fetch_failed" if status == "fetch_failed" else "status_only",
+        "accepted": 0,
+        "packet_checksum": GENERATED_AT,
+        "raw_json": json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str),
     }
 
 
@@ -798,14 +713,19 @@ def upsert_quality(
     latest: str | None,
     confidence: float | None,
     root_cause: str = "ok",
+    extra_metrics: dict[str, Any] | None = None,
 ) -> None:
     freshness_status = "present" if rows > 0 else "missing"
     missing_rate = 0 if rows > 0 else 1
     if source == "company_ir_rss" and root_cause == "disabled_pending_allowlist":
         freshness_status = "disabled_pending_allowlist"
-    if source == "gdelt_events" and root_cause != "ok" and rows > 0:
-        freshness_status = "degraded_context_only"
-        missing_rate = 0.5
+    if source == "gdelt_events" and root_cause != "ok":
+        if rows > 0:
+            freshness_status = "degraded_context_only"
+            missing_rate = 0.5
+        elif "fetch_failed" in root_cause:
+            freshness_status = "fetch_failed"
+            missing_rate = 1
     if rows > 0 and latest:
         parsed_date = str(latest)[:10]
         if re.match(r"^\d{4}-\d{2}-\d{2}$", parsed_date):
@@ -816,6 +736,13 @@ def upsert_quality(
                     freshness_status = "stale"
             except ValueError:
                 freshness_status = "invalid_date"
+    metrics_payload: dict[str, Any] = {
+        "rows": rows,
+        "root_cause": root_cause,
+        "generated_at": GENERATED_AT,
+    }
+    if extra_metrics:
+        metrics_payload.update(extra_metrics)
     d1(
         """
         INSERT INTO source_quality_metrics (
@@ -842,7 +769,7 @@ def upsert_quality(
             "ok",
             confidence,
             latest or GENERATED_AT,
-            json.dumps({"rows": rows, "root_cause": root_cause, "generated_at": GENERATED_AT}, ensure_ascii=False, sort_keys=True),
+            json.dumps(metrics_payload, ensure_ascii=False, sort_keys=True),
         ],
         domain="market",
     )
@@ -927,8 +854,7 @@ def main() -> dict[str, Any]:
 
     company_ir_items, company_ir_status = load_company_ir_allowlist(tags_by_symbol, target_symbols)
     gdelt_items, gdelt_status = build_gdelt_items(recommendations, tags_by_symbol)
-    if not gdelt_items and gdelt_status not in {"disabled", "disabled_max_symbols_0"}:
-        gdelt_items = [build_gdelt_context_status_item(gdelt_status)]
+    gdelt_reason = str(LAST_GDELT_DIAGNOSTICS.get("reason") or "")[:GDELT_REASON_MAX_LEN]
 
     packet = build_external_evidence_runtime_packet(
         gdelt_items=gdelt_items,
@@ -937,6 +863,8 @@ def main() -> dict[str, Any]:
         generated_at=GENERATED_AT,
     )
     evidence_rows = external_evidence_item_d1_rows(packet)
+    if not gdelt_items and gdelt_status not in {"disabled", "disabled_max_symbols_0"}:
+        evidence_rows.append(build_gdelt_status_d1_row(gdelt_status, gdelt_reason))
     external_theme_rows = theme_signal_d1_rows(packet["runtime"]["theme_signals"])
     taxonomy_theme_rows = build_finlab_taxonomy_theme_rows(
         finlab_tags_by_symbol,
@@ -980,7 +908,24 @@ def main() -> dict[str, Any]:
             root = f"formal_shadow_{gdelt_status}"
         elif by_source.get(source, 0) == 0:
             root = "no_accepted_rows"
-        upsert_quality(source, dataset, by_source.get(source, 0), latest_by_source.get(source), avg_confidence, root)
+        extra_metrics: dict[str, Any] | None = None
+        if source == "gdelt_events":
+            extra_metrics = {
+                "files_attempted": LAST_GDELT_DIAGNOSTICS.get("files_attempted"),
+                "files_ok": LAST_GDELT_DIAGNOSTICS.get("files_ok"),
+                "files_failed": LAST_GDELT_DIAGNOSTICS.get("files_failed"),
+            }
+            if gdelt_reason:
+                extra_metrics["reason"] = gdelt_reason
+        upsert_quality(
+            source,
+            dataset,
+            by_source.get(source, 0),
+            latest_by_source.get(source),
+            avg_confidence,
+            root,
+            extra_metrics=extra_metrics,
+        )
 
     expected_theme_rows = len(dedupe_rows(theme_rows, ("date", "concept", "source")))
     expected_feature_rows = len(dedupe_rows(feature_rows, ("date", "symbol", "concept")))
@@ -1028,6 +973,8 @@ def main() -> dict[str, Any]:
         "company_ir_status": company_ir_status,
         "gdelt_items_built": len(gdelt_items),
         "gdelt_status": gdelt_status,
+        "gdelt_reason": gdelt_reason or None,
+        "gdelt_diagnostics": dict(LAST_GDELT_DIAGNOSTICS),
         "packet_quality": packet.get("quality_summary"),
         "evidence_rows_written_or_existing": len(evidence_rows),
         "external_theme_rows_upserted": len(external_theme_rows),

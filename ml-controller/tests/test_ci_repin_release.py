@@ -1,0 +1,884 @@
+"""Unit tests for ci/repin_release.py (Phase 1 manual new-grant prepare/formal).
+
+Uses temporary git repositories and injected fakes exclusively — 0 cloud calls, 0 prod writes.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+for _entry in (str(ROOT / 'ci'), str(ROOT / 'tools'), str(ROOT / 'tools' / 'release')):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import release_admission as admission  # noqa: E402
+import repin_release  # noqa: E402
+
+TW = timezone(timedelta(hours=8))
+BEHAVIOR_REL, SOURCE_REL = admission.MANIFEST_PATHS
+RELEASE_ID = 'repin-20261210'
+AUTH_TEXT = 'go，train-20261210 re-pin＋push＋開 PR＋merge 部署 (Recommended)'
+REVIEW_PATH = 'output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md'
+OLD_OWNER = 'native-paper-v1:' + '1' * 64
+NEW_OWNER = 'native-paper-v1:' + '2' * 64
+PRIOR_KEY = admission.GRANT_PREFIX + 'repin-20261209'
+NEW_KEY = admission.GRANT_PREFIX + RELEASE_ID
+BUNDLE_BYTES = b'// fake native-paper bundle v1\nmodule.exports = {};\n'
+OBSERVED_AT_TW_1600 = '2026-12-10T08:00:00+00:00'
+
+
+def _sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ['git', '-C', str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+class RepinHarness:
+    """Self-contained temporary git repo + fake admission/esbuild harness."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        branch: str = 'release/train-20261210',
+        lockfile_esbuild: str = '0.27.3',
+        installed_esbuild: str = '0.27.3',
+        use_donor_symlink: bool = True,
+        bundle_bytes: bytes = BUNDLE_BYTES,
+        pre_classify_mode: str = 'new-grant',
+        post_classify_reasons: list[str] | None = None,
+        policy_keys: list[str] | None = None,
+        live_step: int = 0,
+        now_dt: datetime | None = None,
+    ) -> None:
+        monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
+        self.tmp_path = tmp_path
+        self.bundle_bytes = bundle_bytes
+        self.pre_classify_mode = pre_classify_mode
+        self.post_classify_reasons = (
+            post_classify_reasons
+            if post_classify_reasons is not None
+            else [
+                'release_manifest_repinned:native_execution_behavior_release.json',
+                'release_manifest_repinned:strategy_nav_source_release.json',
+                'native_identity_inputs_changed:ml-controller/services/m2.py',
+            ]
+        )
+        self.policy_keys = list(policy_keys or [])
+        self.live_step = live_step
+        self.now_dt = now_dt or datetime(2026, 12, 10, 17, 0, 0, tzinfo=TW)
+
+        self.origin = tmp_path / 'origin.git'
+        subprocess.run(['git', 'init', '--bare', '-q', str(self.origin)], check=True)
+
+        self.repo = tmp_path / 'repo'
+        self.repo.mkdir()
+        for cmd in (
+            ('init', '-q', '-b', 'main'),
+            ('config', 'user.email', 'test@example.com'),
+            ('config', 'user.name', 'Test'),
+            ('config', 'core.autocrlf', 'false'),
+            ('remote', 'add', 'origin', str(self.origin)),
+        ):
+            _git(self.repo, *cmd)
+
+        behavior = {
+            'schema_version': 'native-paper-behavior-release-v1',
+            'execution_owner_version': OLD_OWNER,
+            'scope': 'paper',
+            'source_equivalence': False,
+            'maturity_transfer': False,
+            'efficacy_status': 'unproven',
+            'authorization': 'previous authorization',
+            'review': REVIEW_PATH,
+            'runtime_admission': PRIOR_KEY,
+        }
+        source_manifest = {
+            'schema_version': 'strategy-nav-source-release-v1',
+            'scope': 'paper',
+            'execution_owner_version': OLD_OWNER,
+            'approved_sources': {'allocator_source_identity': {'a.py': '0' * 64}},
+            'review': REVIEW_PATH,
+        }
+        lockfile = {
+            'name': 'stockvision-worker',
+            'lockfileVersion': 3,
+            'packages': {
+                'node_modules/esbuild': {'version': lockfile_esbuild},
+            },
+        }
+        self._write_repo_file(BEHAVIOR_REL, json.dumps(behavior, indent=2) + '\n')
+        self._write_repo_file(SOURCE_REL, json.dumps(source_manifest, indent=2) + '\n')
+        self._write_repo_file('worker/package-lock.json', json.dumps(lockfile, indent=2) + '\n')
+        self._write_repo_file('ml-controller/services/m2.py', 'x = 1\n')
+        self._write_repo_file('ml-controller/services/extra.py', 'extra = 1\n')
+        _git(self.repo, 'add', '-A')
+        _git(self.repo, 'commit', '-qm', 'live baseline')
+        self.live_sha = _git(self.repo, 'rev-parse', 'HEAD')
+        _git(self.repo, 'push', '-q', 'origin', 'main')
+
+        if branch != 'main':
+            _git(self.repo, 'switch', '-q', '-c', branch)
+        self._write_repo_file('ml-controller/services/m2.py', 'x = 2\n')
+        _git(self.repo, 'commit', '-qam', 'change native input')
+
+        if use_donor_symlink:
+            self.donor_nm = tmp_path / 'donor_node_modules'
+            pkg = self.donor_nm / 'esbuild' / 'package.json'
+            pkg.parent.mkdir(parents=True, exist_ok=True)
+            pkg.write_text(json.dumps({'name': 'esbuild', 'version': installed_esbuild}) + '\n', encoding='utf-8')
+        else:
+            self.donor_nm = None
+            pkg = self.repo / 'worker' / 'node_modules' / 'esbuild' / 'package.json'
+            pkg.parent.mkdir(parents=True, exist_ok=True)
+            pkg.write_text(json.dumps({'name': 'esbuild', 'version': installed_esbuild}) + '\n', encoding='utf-8')
+
+        self.auth_file = tmp_path / 'AUTHORIZATION.txt'
+        self.auth_file.write_bytes(AUTH_TEXT.encode('utf-8'))
+
+        # Recording + fault injection knobs
+        self.admission_argvs: list[list[str]] = []
+        self.esbuild_argvs: list[list[str]] = []
+        self.policy_grant_calls: list[tuple[list[str], dict[str, str]]] = []
+        self.classify_calls: list[tuple[str, str]] = []
+        self.active_runs: list[dict[str, Any]] = []
+        self.remote_main_override: str | None = None
+
+        # Fault-injection hooks for fake admission
+        self.manifest_auth_override: str | None = None
+        self.grant_auth_override: str | None = None
+        self.touch_extra_file: bool = False
+        self.mutate_manifest_in_formal: bool = False
+        self.over_warn: bool = False
+        self.cloud_writes: int = 0
+        self.receipt_bundle_sha_override: str | None = None
+        self.policy_grants_to_write: list[dict[str, Any]] | None = None
+        self.skip_policy_grant_copy: bool = False
+
+    def _write_repo_file(self, rel: str, content: str) -> None:
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding='utf-8', newline='\n')
+
+    def fake_esbuild_exec(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        self.esbuild_argvs.append(list(argv))
+        outfile = next(a.split('=', 1)[1] for a in argv if a.startswith('--outfile='))
+        metafile = next(a.split('=', 1)[1] for a in argv if a.startswith('--metafile='))
+        Path(outfile).write_bytes(self.bundle_bytes)
+        Path(metafile).write_text(json.dumps({'inputs': {}, 'outputs': {}}) + '\n', encoding='utf-8')
+        return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+    def fake_classify(self, source: Path, live: str, rev: str) -> dict[str, Any]:
+        self.classify_calls.append((live, rev))
+        if len(self.classify_calls) == 1:
+            if self.pre_classify_mode == 'reuse':
+                return {'mode': 'reuse', 'reasons': []}
+            return {'mode': 'new-grant', 'reasons': ['native_identity_inputs_changed:ml-controller/services/m2.py']}
+        # Second call is post-repin classify on the synthetic commit object
+        return {'mode': 'new-grant', 'reasons': list(self.post_classify_reasons)}
+
+    def fake_run_admission(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        self.admission_argvs.append(list(argv))
+        args_map: dict[str, str] = {}
+        i = 0
+        while i < len(argv):
+            if argv[i].startswith('--') and i + 1 < len(argv) and not argv[i + 1].startswith('--'):
+                args_map[argv[i]] = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+        source = Path(args_map['--source'])
+        out = Path(args_map['--out'])
+        live = args_map['--expected-live-source']
+        bundle_path = Path(args_map['--new-native-bundle'])
+        rid = args_map['--release-id']
+        auth = args_map['--authorization']
+        review = args_map.get('--review', REVIEW_PATH)
+
+        adm_dir = out / 'admission'
+        adm_dir.mkdir(parents=True, exist_ok=False)
+        bundle_raw = bundle_path.read_bytes()
+        bundle_sha = _sha(bundle_raw)
+        (adm_dir / 'native-paper.cjs').write_bytes(bundle_raw)
+
+        behavior = {
+            'schema_version': 'native-paper-behavior-release-v1',
+            'execution_owner_version': NEW_OWNER,
+            'scope': 'paper',
+            'source_equivalence': False,
+            'maturity_transfer': False,
+            'efficacy_status': 'unproven',
+            'authorization': self.manifest_auth_override if self.manifest_auth_override is not None else auth,
+            'review': review + ('-drift' if self.mutate_manifest_in_formal else ''),
+            'runtime_admission': admission.GRANT_PREFIX + rid,
+        }
+        source_manifest = {
+            'schema_version': 'strategy-nav-source-release-v1',
+            'scope': 'paper',
+            'execution_owner_version': NEW_OWNER,
+            'production_baseline_source': live,
+            'approved_sources': {'allocator_source_identity': {'a.py': '9' * 64}},
+            'review': review,
+        }
+        (source / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+        (source / SOURCE_REL).write_text(json.dumps(source_manifest, indent=2, ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+        if self.touch_extra_file:
+            (source / 'ml-controller/services/extra.py').write_text('extra = 999\n', encoding='utf-8')
+
+        grant = {
+            'schema_version': 'active8-paper-runtime-approval-v1',
+            'scope': 'paper',
+            'approved': True,
+            'source_reference': self.grant_auth_override if self.grant_auth_override is not None else auth,
+            'secret_sentinel_never_stdout': 'DO_NOT_PRINT_GRANT_BODY',
+        }
+        (adm_dir / 'source-grant.json').write_text(json.dumps(grant, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        (adm_dir / 'baseline.json').write_text(
+            json.dumps({'observed_at': OBSERVED_AT_TW_1600, 'source_sha': live}, indent=2) + '\n',
+            encoding='utf-8',
+        )
+        receipt = {
+            'mode': 'new-grant',
+            'status': 'local_only_prepared_not_published',
+            'cloud_writes': self.cloud_writes,
+            'live_step': self.live_step,
+            'prior_key': PRIOR_KEY,
+            'new_key': admission.GRANT_PREFIX + rid,
+            'production_baseline_source': live,
+            'native_owner': NEW_OWNER,
+            'native_bundle_sha256': self.receipt_bundle_sha_override or bundle_sha,
+            'policy_keys': list(self.policy_keys),
+            'grant_size': {'bytes': 14_700_000, 'over_warn': self.over_warn},
+        }
+        (adm_dir / 'admission-receipt.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(receipt) + '\n', stderr='')
+
+    def fake_run_policy_grant(
+        self, argv: list[str], env: dict[str, str], cwd: Path
+    ) -> subprocess.CompletedProcess[str]:
+        self.policy_grant_calls.append((list(argv), dict(env)))
+        out_idx = argv.index('--out') + 1
+        chain_dir = Path(argv[out_idx])
+        if not self.skip_policy_grant_copy:
+            grants = (
+                self.policy_grants_to_write
+                if self.policy_grants_to_write is not None
+                else [{'key': k, 'approval_checksum': 'a' * 64} for k in self.policy_keys]
+            )
+            (chain_dir / 'policy-grants.json').write_text(json.dumps(grants, indent=2) + '\n', encoding='utf-8')
+        return subprocess.CompletedProcess(argv, 0, stdout='{"status":"grants_validated_locally"}\n', stderr='')
+
+    def deps(self) -> repin_release.Deps:
+        def remote_main(source: Path) -> str:
+            if self.remote_main_override is not None:
+                return self.remote_main_override
+            return repin_release.default_remote_main_sha(source)
+
+        return repin_release.Deps(
+            run_admission=self.fake_run_admission,
+            run_policy_grant=self.fake_run_policy_grant,
+            esbuild_exec=self.fake_esbuild_exec,
+            classify=self.fake_classify,
+            live_sha=lambda: self.live_sha,
+            controller_runs_active=lambda: list(self.active_runs),
+            remote_main_sha=remote_main,
+            now=lambda: self.now_dt,
+            python='/fake/python',
+            node_modules_donor=self.donor_nm,
+        )
+
+    def prepare_and_merge_to_main(self) -> Path:
+        """Run happy-path prepare --commit, merge into main, and push to local bare origin."""
+        prep_out = self.tmp_path / 'prep-out'
+        rc = repin_release.main(
+            [
+                'prepare',
+                '--source', str(self.repo),
+                '--out', str(prep_out),
+                '--release-id', RELEASE_ID,
+                '--authorization-file', str(self.auth_file),
+                '--review', REVIEW_PATH,
+                '--commit',
+            ],
+            deps=self.deps(),
+        )
+        assert rc == 0
+        branch = _git(self.repo, 'branch', '--show-current')
+        _git(self.repo, 'switch', '-q', 'main')
+        _git(self.repo, 'merge', '-q', '--no-edit', branch)
+        _git(self.repo, 'push', '-q', 'origin', 'main')
+        return prep_out
+
+
+def test_prepare_happy_path_commits_only_two_manifests_and_writes_artifacts(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, use_donor_symlink=True)
+    head_before = _git(h.repo, 'rev-parse', 'HEAD')
+    out_dir = tmp_path / 'out-prep'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+            '--commit',
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+
+    # Exactly 1 commit added, touching ONLY the two manifests, with required commit message
+    head_after = _git(h.repo, 'rev-parse', 'HEAD')
+    assert head_after != head_before
+    assert _git(h.repo, 'rev-list', '--count', f'{head_before}..{head_after}') == '1'
+    assert _git(h.repo, 'log', '-1', '--format=%s') == f'chore(release): re-pin native identity {RELEASE_ID}'
+    committed_files = set(_git(h.repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', head_after).splitlines())
+    assert committed_files == set(admission.MANIFEST_PATHS)
+    assert not (h.repo / 'worker' / 'node_modules').exists() and not (h.repo / 'worker' / 'node_modules').is_symlink()
+
+    # Summary + artifacts + hygiene
+    summary = json.loads((out_dir / 'repin-summary.json').read_text(encoding='utf-8'))
+    assert summary['passed'] is True
+    assert summary['cloud_writes'] == 0
+    assert len(summary['checks']) == 14
+    assert all(summary['checks'].values())
+    assert summary['authorization_sha256'] == _sha(AUTH_TEXT.encode('utf-8'))
+    assert AUTH_TEXT not in (out_dir / 'repin-summary.json').read_text(encoding='utf-8')
+    assert (out_dir / 'authorization.sha256').read_text(encoding='utf-8').strip() == _sha(AUTH_TEXT.encode('utf-8'))
+
+    pr_section = (out_dir / 'pr-section.md').read_text(encoding='utf-8')
+    assert f'```text\n{AUTH_TEXT}\n```' in pr_section
+    assert _sha(AUTH_TEXT.encode('utf-8')) in pr_section
+
+    # Hygiene: never leak source-grant body, raw authorization, or bucket name to stdout
+    assert 'DO_NOT_PRINT_GRANT_BODY' not in captured.out
+    assert AUTH_TEXT not in captured.out
+    assert 'gs://' not in captured.out
+
+    # Dockerfile:44 esbuild flags verified
+    assert len(h.esbuild_argvs) == 1
+    assert 'src/node-runner/nativePaperJobMain.ts' in h.esbuild_argvs[0]
+    assert '--bundle' in h.esbuild_argvs[0]
+    assert '--platform=node' in h.esbuild_argvs[0]
+    assert '--format=cjs' in h.esbuild_argvs[0]
+
+
+def test_formal_happy_path_reads_manifest_auth_and_stages_policy_grants(tmp_path, monkeypatch, capsys) -> None:
+    p1_key = NEW_KEY + '-p1'
+    h = RepinHarness(
+        tmp_path,
+        monkeypatch,
+        policy_keys=[p1_key],
+        now_dt=datetime(2026, 12, 10, 20, 0, 0, tzinfo=TW),
+    )
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+
+    chain_dir = tmp_path / 'chain'
+    chain_dir.mkdir()
+    chain_file = chain_dir / 'policy-chain.json'
+    chain_file.write_text('[{"activation": {}}]\n', encoding='utf-8')
+    formal_out = tmp_path / 'formal-out'
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(formal_out),
+            '--prepare-out', str(prep_out),
+            '--policy-chain', str(chain_file),
+            '--chain-dir', str(chain_dir),
+            '--workspace-root', str(tmp_path),
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+
+    # Auth passed to admission came verbatim from committed HEAD behavior manifest
+    assert len(h.admission_argvs) == 1
+    auth_idx = h.admission_argvs[0].index('--authorization') + 1
+    assert h.admission_argvs[0][auth_idx] == AUTH_TEXT
+
+    # Policy grant tool invoked with NATIVE_PAPER_RUNNER pointing to admission bundle, copied into admission dir
+    assert len(h.policy_grant_calls) == 1
+    grant_argv, grant_env = h.policy_grant_calls[0]
+    assert 'grant' in grant_argv
+    assert grant_env['NATIVE_PAPER_RUNNER'] == str((formal_out / 'admission' / 'native-paper.cjs').resolve())
+    staged_grants = json.loads((formal_out / 'admission' / 'policy-grants.json').read_text(encoding='utf-8'))
+    assert len(staged_grants) == 1
+
+    summary = json.loads((formal_out / 'formal-summary.json').read_text(encoding='utf-8'))
+    assert summary['passed'] is True
+    assert summary['checks']['manifest_diff_empty'] is True
+    assert summary['checks']['policy_grants'] is True
+    assert summary['checks']['submit_window'] is True
+    assert all(summary['checks'].values())
+    assert 'DO_NOT_PRINT_GRANT_BODY' not in captured.out
+
+
+def test_formal_cli_rejects_raw_authorization_flag(tmp_path) -> None:
+    parser = repin_release.build_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args([
+            'formal',
+            '--source', str(tmp_path),
+            '--out', str(tmp_path / 'out'),
+            '--prepare-out', str(tmp_path / 'prep'),
+            '--authorization', 'raw-string-forbidden',
+        ])
+    assert excinfo.value.code != 0
+
+
+def test_prepare_reuse_exits_0_no_out_no_admission(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, pre_classify_mode='reuse')
+    out_dir = tmp_path / 'out-reuse'
+    head_before = _git(h.repo, 'rev-parse', 'HEAD')
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+            '--commit',
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.out.strip() == 'no_repin_needed'
+    assert not out_dir.exists()
+    assert h.admission_argvs == []
+    assert h.esbuild_argvs == []
+    assert _git(h.repo, 'rev-parse', 'HEAD') == head_before
+
+
+@pytest.mark.parametrize('bad_bytes', [
+    (AUTH_TEXT + '\n').encode('utf-8'),
+    (AUTH_TEXT + '\r\n').encode('utf-8'),
+    (' ' + AUTH_TEXT).encode('utf-8'),
+    b'',
+])
+def test_prepare_rejects_non_verbatim_authorization(tmp_path, monkeypatch, capsys, bad_bytes) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h.auth_file.write_bytes(bad_bytes)
+    out_dir = tmp_path / 'out-bad-auth'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'authorization_not_verbatim'
+    assert h.admission_argvs == []
+    assert not out_dir.exists()
+
+
+def test_prepare_fails_auth_manifest_exact_and_does_not_commit(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h.manifest_auth_override = AUTH_TEXT[:-1] + '!'
+    head_before = _git(h.repo, 'rev-parse', 'HEAD')
+    out_dir = tmp_path / 'out-auth-diff'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+            '--commit',
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'auth_manifest_exact'
+    assert _git(h.repo, 'rev-parse', 'HEAD') == head_before
+    summary = json.loads((out_dir / 'repin-summary.json').read_text(encoding='utf-8'))
+    assert summary['checks']['auth_manifest_exact'] is False
+
+
+def test_prepare_fails_only_two_manifests_when_third_file_changed(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h.touch_extra_file = True
+    head_before = _git(h.repo, 'rev-parse', 'HEAD')
+    out_dir = tmp_path / 'out-third-file'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+            '--commit',
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'only_two_manifests'
+    assert _git(h.repo, 'rev-parse', 'HEAD') == head_before
+
+
+@pytest.mark.parametrize('bad_reason', [
+    'allocator_source_identity_differs_from_manifest:l4_opb_selection.py',
+    'l3_inference_source_identity_differs_from_manifest:paired_nav_recommendation_path.py',
+])
+def test_prepare_fails_postrepin_classify_when_source_identity_differs(tmp_path, monkeypatch, capsys, bad_reason) -> None:
+    h = RepinHarness(
+        tmp_path,
+        monkeypatch,
+        post_classify_reasons=[
+            'release_manifest_repinned:native_execution_behavior_release.json',
+            bad_reason,
+        ],
+    )
+    head_before = _git(h.repo, 'rev-parse', 'HEAD')
+    out_dir = tmp_path / 'out-postrepin'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+            '--commit',
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'postrepin_classify'
+    assert _git(h.repo, 'rev-parse', 'HEAD') == head_before
+    # Post-repin classify inspected a synthetic commit containing the updated manifest without moving HEAD
+    assert len(h.classify_calls) == 2
+    probe_ref = h.classify_calls[1][1]
+    assert probe_ref != head_before
+    probe_behavior = json.loads(_git(h.repo, 'show', f'{probe_ref}:{BEHAVIOR_REL}'))
+    assert probe_behavior['runtime_admission'] == NEW_KEY
+
+
+def test_prepare_fails_esbuild_version_differs_from_lockfile_and_cleans_symlink(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, lockfile_esbuild='0.27.3', installed_esbuild='0.25.0', use_donor_symlink=True)
+    out_dir = tmp_path / 'out-esbuild'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'esbuild_version_differs_from_lockfile'
+    assert h.admission_argvs == []
+    assert not (h.repo / 'worker' / 'node_modules').exists()
+    assert not (h.repo / 'worker' / 'node_modules').is_symlink()
+
+
+@pytest.mark.parametrize('status', ['queued', 'in_progress', 'waiting'])
+def test_preflight_fails_when_controller_deploy_in_progress(tmp_path, monkeypatch, capsys, status) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h.active_runs = [{'databaseId': 999, 'status': status, 'headSha': h.live_sha}]
+    out_dir = tmp_path / 'out-active-cd'
+
+    rc = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(out_dir),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert captured.err.splitlines()[0] == 'controller_deploy_in_progress'
+    assert h.admission_argvs == []
+
+
+def test_preflight_rejects_out_inside_source_existing_out_and_github_actions(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+
+    # 1. --out inside --source
+    rc_in = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(h.repo / 'nested-out'),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    assert rc_in != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'out_inside_source'
+
+    # 2. --out already exists
+    existing = tmp_path / 'existing-out'
+    existing.mkdir()
+    rc_ex = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(existing),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    assert rc_ex != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'out_already_exists'
+
+    # 3. GITHUB_ACTIONS=true rejected in both prepare and formal
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    rc_ci = repin_release.main(
+        [
+            'prepare',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'ci-out'),
+            '--release-id', RELEASE_ID,
+            '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH,
+        ],
+        deps=h.deps(),
+    )
+    assert rc_ci != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'repin_tool_is_manual_only_in_phase1'
+    assert h.admission_argvs == []
+
+
+def test_formal_fails_when_head_not_origin_main_or_not_main_branch(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+
+    # 1. origin/main moved ahead of HEAD
+    h.remote_main_override = 'f' * 40
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-stale'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'head_not_origin_main'
+    assert h.admission_argvs == []
+
+    # 2. Not on branch main
+    h.remote_main_override = None
+    _git(h.repo, 'switch', '-q', '-c', 'not-main')
+    rc_branch = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-branch'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc_branch != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'source_not_on_main_branch'
+    assert h.admission_argvs == []
+
+
+def test_formal_fails_bundle_sha_when_bundle_differs_from_prepare(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+    h.bundle_bytes = b'// drifted bundle bytes\n'
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-drift'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'bundle_sha'
+    assert h.admission_argvs == []
+
+
+def test_formal_fails_manifest_diff_empty_when_admission_changes_manifest(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    h.mutate_manifest_in_formal = True
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-diff'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'manifest_diff_empty'
+
+
+def test_formal_fails_policy_grants_when_missing_or_wrong_count(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, policy_keys=[NEW_KEY + '-p1'])
+    prep_out = h.prepare_and_merge_to_main()
+
+    # 1. Missing policy-grants.json
+    rc_missing = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-no-pg'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc_missing != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'policy_grants'
+
+    # 2. Wrong grant count (2 grants for 1 policy_key)
+    chain_dir = tmp_path / 'chain-wrong'
+    chain_dir.mkdir()
+    chain_file = chain_dir / 'policy-chain.json'
+    chain_file.write_text('[{"activation": {}}]\n', encoding='utf-8')
+    h.policy_grants_to_write = [{'k': 1}, {'k': 2}]
+
+    rc_wrong = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-wrong-pg'),
+            '--prepare-out', str(prep_out),
+            '--policy-chain', str(chain_file),
+            '--chain-dir', str(chain_dir),
+            '--workspace-root', str(tmp_path),
+        ],
+        deps=h.deps(),
+    )
+    assert rc_wrong != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'policy_grants'
+
+
+def test_formal_submit_window_tw_2139_pass_and_213930_fail(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+
+    # 21:39:00 Asia/Taipei on same TW day as baseline (16:00 TW) -> PASS
+    h.now_dt = datetime(2026, 12, 10, 21, 39, 0, tzinfo=TW)
+    rc_ok = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-2139'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc_ok == 0, capsys.readouterr().err
+    capsys.readouterr()
+
+    # 21:39:30 Asia/Taipei on same TW day -> FAIL submit_window
+    h.now_dt = datetime(2026, 12, 10, 21, 39, 30, tzinfo=TW)
+    rc_late = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-213930'),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc_late != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'submit_window'
+
+
+def test_admission_argv_includes_no_publish_and_never_publish(tmp_path, monkeypatch) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    formal_out = tmp_path / 'formal-argv'
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(formal_out),
+            '--prepare-out', str(prep_out),
+        ],
+        deps=h.deps(),
+    )
+    assert rc == 0
+    assert len(h.admission_argvs) == 2
+    for argv in h.admission_argvs:
+        assert '--new-grant' in argv
+        assert '--no-publish' in argv
+        assert '--publish' not in argv
+
+
+def test_formal_authorization_file_mismatch_fails_before_admission(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prep_out = h.prepare_and_merge_to_main()
+    h.admission_argvs.clear()
+    other_auth = tmp_path / 'OTHER_AUTH.txt'
+    other_auth.write_bytes((AUTH_TEXT + ' extra').encode('utf-8'))
+
+    rc = repin_release.main(
+        [
+            'formal',
+            '--source', str(h.repo),
+            '--out', str(tmp_path / 'formal-auth-mismatch'),
+            '--prepare-out', str(prep_out),
+            '--authorization-file', str(other_auth),
+        ],
+        deps=h.deps(),
+    )
+    assert rc != 0
+    assert capsys.readouterr().err.splitlines()[0] == 'auth_manifest_exact'
+    assert h.admission_argvs == []

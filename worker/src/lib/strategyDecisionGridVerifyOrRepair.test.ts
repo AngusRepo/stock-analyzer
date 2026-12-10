@@ -3,11 +3,14 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { test } from 'node:test'
 import {
+  STRATEGY_DECISION_GRID_REPAIR_PLAN_SQL,
   STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT,
   materializeStrategyDecisionLogChunk,
   projectCanonicalStrategyDecisionRows,
   repairHistoricalStrategyDecisionGrid,
   seedDefaultStrategySpecRegistry,
+  strategyDecisionGridRepairUpsertSelectSql,
+  strategyDecisionGridRepairUpsertSql,
   verifyOrRepairCanonicalStrategyDecisionGrid,
 } from './strategyLearning'
 import type { StrategySpec } from './strategySpec'
@@ -45,6 +48,7 @@ function createFixture(options: {
   strategies?: Array<{ id: string; version: string }>
   includeIndexes?: boolean
   onPrepare?: (sql: string) => void
+  onBind?: (sql: string, values: SQLInputValue[]) => void
 } = {}) {
   const date = options.date ?? '2026-12-01'
   const producerRunId = options.producerRunId ?? 'run-canonical-1'
@@ -99,6 +103,7 @@ function createFixture(options: {
       let args: SQLInputValue[] = []
       const stmt = {
         bind(...values: SQLInputValue[]) {
+          options.onBind?.(sql, values)
           args = values
           return stmt
         },
@@ -448,6 +453,8 @@ test('repairHistoricalStrategyDecisionGrid segments 120 symbols into 3 upsert st
 
     assert.equal(f.upsertCount(), 3)
     assert.equal(f.parityCount(), 1)
+    assert.equal(result.repairScope, 'full_grid')
+    assert.equal(result.repairedSymbols, 120)
     assert.equal(result.persistedRows, 240)
     assert.equal(result.decisionRowsBefore, 0)
     assert.equal(result.decisionRowsAfter, 240)
@@ -570,6 +577,226 @@ test('EXPLAIN QUERY PLAN on learning.sql schema has zero SCAN lines for symbol l
       )
       assert.ok(
         plan.every((row) => /^SEARCH\b/i.test(String(row.detail).trim())),
+        `${name} expected SEARCH plan: ${plan.map((row) => row.detail).join(' | ')}`,
+      )
+    }
+  } finally {
+    f.db.close()
+  }
+})
+
+test('verifyOrRepair with 1 missing row in 120-symbol grid repairs only the mismatched symbol and preserves unaffected rows pointers/timestamps', async () => {
+  const symbols = Array.from({ length: 120 }, (_, index) => ({
+    symbol: String(1100 + index),
+    name: `Stock ${1100 + index}`,
+  }))
+  const f = createFixture({ symbols })
+  try {
+    f.seedPaginatedDecisionLog()
+    const snapshotBefore = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+    assert.equal(snapshotBefore.length, 240)
+
+    const targetSymbol = symbols[60].symbol
+    f.db.prepare("DELETE FROM strategy_decision_log WHERE symbol=? AND strategy_id='s1'").run(targetSymbol)
+
+    const result = await verifyOrRepairCanonicalStrategyDecisionGrid(f.adapter, {
+      date: f.date,
+      canonicalProducerRunId: f.producerRunId,
+    })
+
+    assert.equal(result.repaired, true)
+    assert.ok(result.repair)
+    assert.equal(result.repair.repairScope, 'mismatched_symbols')
+    assert.equal(result.repair.repairedSymbols, 1)
+    assert.equal(f.upsertCount(), 1)
+    assert.equal(result.repair.persistedRows, 2)
+    assert.equal(result.parity.mismatchRows, 0)
+    assert.equal(f.parityCount(), 2)
+
+    const snapshotAfter = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+    assert.equal(snapshotAfter.length, 240)
+
+    const unaffectedBefore = snapshotBefore.filter((row) => row.symbol !== targetSymbol)
+    const unaffectedAfter = snapshotAfter.filter((row) => row.symbol !== targetSymbol)
+    assert.equal(unaffectedAfter.length, 238)
+    assert.deepEqual(unaffectedAfter, unaffectedBefore)
+    assert.ok(unaffectedAfter.every((row) => String(row.decision_id).startsWith('canonical-matrix-projection:')))
+    assert.ok(unaffectedAfter.every((row) => String(row.context_id).startsWith('strategy-context:')))
+    assert.ok(unaffectedAfter.every((row) => String(row.evidence_artifact_id).startsWith('artifact-')))
+
+    const repairedRows = snapshotAfter.filter((row) => row.symbol === targetSymbol)
+    assert.equal(repairedRows.length, 2)
+    assert.ok(repairedRows.every((row) => String(row.decision_id).startsWith('historical-matrix-projection:')))
+  } finally {
+    f.db.close()
+  }
+})
+
+test('verifyOrRepair with mismatches across distant segments repairs both symbols in 1 IN upsert and preserves other 236 rows', async () => {
+  const symbols = Array.from({ length: 120 }, (_, index) => ({
+    symbol: String(1100 + index),
+    name: `Stock ${1100 + index}`,
+  }))
+  const f = createFixture({ symbols })
+  try {
+    f.seedPaginatedDecisionLog()
+    const snapshotBefore = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+
+    const targets = new Set([symbols[0].symbol, symbols[100].symbol])
+    for (const symbol of targets) {
+      f.db.prepare("UPDATE strategy_decision_log SET match_score=0.99 WHERE symbol=? AND strategy_id='s1'").run(symbol)
+    }
+
+    const result = await verifyOrRepairCanonicalStrategyDecisionGrid(f.adapter, {
+      date: f.date,
+      canonicalProducerRunId: f.producerRunId,
+    })
+
+    assert.equal(result.repaired, true)
+    assert.ok(result.repair)
+    assert.equal(result.repair.repairScope, 'mismatched_symbols')
+    assert.equal(result.repair.repairedSymbols, 2)
+    assert.equal(f.upsertCount(), 1)
+    assert.equal(result.repair.persistedRows, 4)
+    assert.equal(result.parity.mismatchRows, 0)
+
+    const snapshotAfter = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+    const unaffectedBefore = snapshotBefore.filter((row) => !targets.has(String(row.symbol)))
+    const unaffectedAfter = snapshotAfter.filter((row) => !targets.has(String(row.symbol)))
+    assert.equal(unaffectedAfter.length, 236)
+    assert.deepEqual(unaffectedAfter, unaffectedBefore)
+  } finally {
+    f.db.close()
+  }
+})
+
+test('verifyOrRepair with 60 mismatched symbols batches into 2 IN upserts with <= 100 bind parameters per statement', async () => {
+  const symbols = Array.from({ length: 120 }, (_, index) => ({
+    symbol: String(1100 + index),
+    name: `Stock ${1100 + index}`,
+  }))
+  let maxBindParams = 0
+  const bindCounts: number[] = []
+  const f = createFixture({
+    symbols,
+    onBind(_sql, values) {
+      bindCounts.push(values.length)
+      if (values.length > maxBindParams) maxBindParams = values.length
+    },
+  })
+  try {
+    f.seedPaginatedDecisionLog()
+    const snapshotBefore = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+
+    const targets = new Set(symbols.slice(0, 60).map((item) => item.symbol))
+    for (const symbol of targets) {
+      f.db.prepare("UPDATE strategy_decision_log SET match_score=0.99 WHERE symbol=? AND strategy_id='s1'").run(symbol)
+    }
+
+    const result = await verifyOrRepairCanonicalStrategyDecisionGrid(f.adapter, {
+      date: f.date,
+      canonicalProducerRunId: f.producerRunId,
+    })
+
+    assert.equal(result.repaired, true)
+    assert.ok(result.repair)
+    assert.equal(result.repair.repairScope, 'mismatched_symbols')
+    assert.equal(result.repair.repairedSymbols, 60)
+    assert.equal(f.upsertCount(), 2)
+    assert.equal(result.repair.persistedRows, 120)
+    assert.equal(result.parity.mismatchRows, 0)
+    assert.ok(bindCounts.length > 0)
+    assert.ok(maxBindParams <= 100, `expected <= 100 bind params, got ${maxBindParams}`)
+    assert.equal(maxBindParams, 52)
+
+    const snapshotAfter = f.db.prepare(
+      'SELECT symbol, strategy_id, strategy_version, decision_id, context_id, evidence_artifact_id, created_at FROM strategy_decision_log ORDER BY symbol, strategy_id, strategy_version',
+    ).all() as Array<Record<string, unknown>>
+    const unaffectedBefore = snapshotBefore.filter((row) => !targets.has(String(row.symbol)))
+    const unaffectedAfter = snapshotAfter.filter((row) => !targets.has(String(row.symbol)))
+    assert.equal(unaffectedAfter.length, 120)
+    assert.deepEqual(unaffectedAfter, unaffectedBefore)
+  } finally {
+    f.db.close()
+  }
+})
+
+test('incomplete matrix rejects before any upsert write with matrix count suffix and zero DB changes', async () => {
+  const f = createFixture()
+  try {
+    f.seedPaginatedDecisionLog()
+    f.db.exec("DELETE FROM strategy_label_matrix_v4 WHERE symbol='2330' AND strategy_id='s1'")
+    const changesBefore = f.totalChanges()
+
+    await assert.rejects(
+      verifyOrRepairCanonicalStrategyDecisionGrid(f.adapter, {
+        date: f.date,
+        canonicalProducerRunId: f.producerRunId,
+      }),
+      { message: /^historical_strategy_decision_grid_incomplete:2026-12-01:matrix=3\/4$/ },
+    )
+
+    assert.equal(f.upsertCount(), 0)
+    assert.equal(f.totalChanges() - changesBefore, 0)
+  } finally {
+    f.db.close()
+  }
+})
+
+test('mismatched_symbols scope falls back to full_grid with warning when repair plan finds empty mismatch list', async () => {
+  const f = createFixture()
+  const warnings: unknown[][] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args)
+  }
+  try {
+    f.seedPaginatedDecisionLog()
+    const result = await repairHistoricalStrategyDecisionGrid(f.adapter, {
+      date: f.date,
+      canonicalProducerRunId: f.producerRunId,
+      scope: 'mismatched_symbols',
+    })
+    assert.equal(result.repairScope, 'full_grid')
+    assert.equal(result.repairedSymbols, 2)
+    assert.equal(f.upsertCount(), 1)
+    assert.equal(warnings.length, 1)
+    assert.match(String(warnings[0][0]), /mismatched scope empty; falling back to full grid/)
+  } finally {
+    console.warn = origWarn
+    f.db.close()
+  }
+})
+
+test('EXPLAIN QUERY PLAN on exported production repair plan SQL and IN upsert SELECT has zero SCAN lines', () => {
+  const f = createFixture({ includeIndexes: true })
+  try {
+    const queries: Record<string, string> = {
+      repair_plan: STRATEGY_DECISION_GRID_REPAIR_PLAN_SQL,
+      in_upsert_select: strategyDecisionGridRepairUpsertSelectSql({ kind: 'in', count: 3 }),
+      in_upsert_full: strategyDecisionGridRepairUpsertSql({ kind: 'in', count: 3 }),
+    }
+    for (const [name, sql] of Object.entries(queries)) {
+      const plan = f.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>
+      assert.ok(plan.length > 0, `${name} returned empty EXPLAIN plan`)
+      const scanLines = plan.filter((row) => /^SCAN\b/i.test(String(row.detail).trim()))
+      assert.equal(
+        scanLines.length,
+        0,
+        `${name} had SCAN lines: ${plan.map((row) => row.detail).join(' | ')}`,
+      )
+      assert.ok(
+        plan.some((row) => /^SEARCH\b/i.test(String(row.detail).trim())),
         `${name} expected SEARCH plan: ${plan.map((row) => row.detail).join(' | ')}`,
       )
     }

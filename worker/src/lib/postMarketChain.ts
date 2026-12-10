@@ -46,6 +46,8 @@ import { capturePostVerifyMetricEvidence, verifyPostVerifyMetricEvidence } from 
 import { enablePostVerifyAdaptiveEvidence, capturePostVerifyAdaptiveEvidence, verifyPostVerifyAdaptiveEvidence } from './postVerifyAdaptiveEvidence'
 import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from './postVerifyOwnerEvidence'
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
+import { getTradingConfig } from './tradingConfig'
+import { precomputeP7Cache } from './riskChecks/p7Streak'
 
 export type ChainContext = {
   runDate?: string
@@ -1000,6 +1002,19 @@ export async function runPostVerifyCallbackChain(
     critical: true,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))
+
+  // board#580 Part A: precompute P7 cohort evaluation right after evening verify finishes so the next
+  // premarket hits KV instead of running the heavy cohort SQL on the trading path. Best-effort: failure
+  // never fails the evening chain (premarket falls back to live compute with transient retries).
+  if (!dependencies.taskRunner && liveEffectsEligible) {
+    try {
+      const cfg = await getTradingConfig(env.KV)
+      const p7 = await precomputeP7Cache(databaseForDataDomain(env, 'learning'), cfg, env.KV)
+      console.log(`[post-verify] p7 cache precompute status=${p7.status} newest=${p7.newest ?? 'none'}`)
+    } catch (error) {
+      console.warn('[post-verify] p7 cache precompute failed (premarket will fall back to live compute):', error)
+    }
+  }
 
   await logChainSummary(env, ctx, 'post-verify-chain', startedAt, results)
   const criticalFailure = results.find((row) => row.critical !== false && row.status === 'error')

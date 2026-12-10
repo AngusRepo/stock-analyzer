@@ -179,7 +179,7 @@ test('SQL errors and out-of-range KV parameters fail closed', async () => {
   } finally { f.close() }
 })
 
-test('the evaluation is cached per (TW date, newest verification, pointer, policy); any of them changing recomputes', async () => {
+test('the evaluation is cached per (newest verification, pointer, policy) without today; staleness recomputes in memory', async () => {
   const f = fixture()
   try {
     weeks(f, [-.01, -.01, -.01, -.01, -.01])
@@ -187,6 +187,7 @@ test('the evaluation is cached per (TW date, newest verification, pointer, polic
     const first = await p7(f, DEFAULT_TRADING_CONFIG, db)
     assert.equal(reads.cohorts, 1)
     assert.ok(f.kvs.has(P7_CACHE_KEY))
+    assert.doesNotMatch(JSON.parse(f.kvs.get(P7_CACHE_KEY)!).key, /^2026-09-14\|/, 'cache key must not include today')
     const again = await p7(f, DEFAULT_TRADING_CONFIG, db)
     assert.deepEqual(again, first)
     assert.equal(reads.cohorts, 1, 'cache hit reads no cohort rows')
@@ -197,19 +198,19 @@ test('the evaluation is cached per (TW date, newest verification, pointer, polic
     // A policy change.
     await p7(f, buildChampionTradingConfig({ circuit: { layer7: { minNegativeCohorts: 5 } } } as any), db)
     assert.equal(reads.cohorts, 3)
-    // A new TW date.
+    // A new TW date with the same newest verification hits KV without recomputing cohorts (board#580 Part A).
     f.ports.nowMs += 86400000
-    await p7(f, DEFAULT_TRADING_CONFIG, db)
-    assert.equal(reads.cohorts, 4)
-    // A pointer change.
+    await p7(f, buildChampionTradingConfig({ circuit: { layer7: { minNegativeCohorts: 5 } } } as any), db)
+    assert.equal(reads.cohorts, 3, 'next trading day reuses cached cohorts when newest verification is unchanged')
+    // A pointer change invalidates cache.
     f.sqls.learning.prepare('UPDATE active8_ensemble_pointer_v1 SET artifact_id=?').run(P7_ARTIFACT_B)
     await p7(f, DEFAULT_TRADING_CONFIG, db)
-    assert.equal(reads.cohorts, 5)
+    assert.equal(reads.cohorts, 4)
     // Replay before the newest verification never reads or writes the cache.
     const cached = f.kvs.get(P7_CACHE_KEY)
     f.ports.nowMs = Date.parse('2026-09-08T10:00:00+08:00')
     const replay = await p7(f, DEFAULT_TRADING_CONFIG, db)
-    assert.equal(reads.cohorts, 6)
+    assert.equal(reads.cohorts, 5)
     assert.equal(f.kvs.get(P7_CACHE_KEY), cached)
     assert.ok(Math.abs(replay.maxPositionPct - .024) < 1e-12, 'the 09-12 verification is invisible on 09-08')
   } finally { f.close() }

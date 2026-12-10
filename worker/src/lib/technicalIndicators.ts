@@ -442,86 +442,97 @@ export function computeTechnicalIndicators(
   }
 }
 
+export const INDICATOR_RECENT_PRICES_AS_OF_SQL =
+  'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? AND date<=? ORDER BY date DESC LIMIT 70'
+
+export const INDICATOR_RECENT_PRICES_SQL =
+  'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 70'
+
+export async function prepareIndicatorUpsert(
+  db: D1Database,
+  stockId: number,
+  asOfDate?: string,
+): Promise<D1PreparedStatement | null> {
+  const recentPrices = asOfDate
+    ? await db.prepare(
+      INDICATOR_RECENT_PRICES_AS_OF_SQL,
+    ).bind(stockId, asOfDate).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
+    : await db.prepare(
+      INDICATOR_RECENT_PRICES_SQL,
+    ).bind(stockId).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
+
+  const rows = (recentPrices.results ?? []).filter((p) => Number(p.close) > 0)
+  const latestDate = rows[0]?.date
+  if (!latestDate) return null
+  const closes = rows.map((p) => Number(p.close)).reverse()
+  if (closes.length < 20) return null
+
+  const indicators = computeTechnicalIndicators(
+    closes,
+    rows.map((p) => Number(p.high ?? p.close)).reverse(),
+    rows.map((p) => Number(p.low ?? p.close)).reverse(),
+    rows.map((p) => Number(p.volume ?? 0)).reverse(),
+  )
+  return db.prepare(
+    `INSERT INTO technical_indicators
+       (stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal, macd_hist,
+        bb_upper, bb_mid, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar,
+        cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10,
+        squeeze_on, squeeze_release, squeeze_momentum, obv_temperature_60,
+        adaptive_rsi_midline_50, adaptive_rsi_upper_50, adaptive_rsi_lower_50,
+        adaptive_rsi_overbought, adaptive_rsi_oversold)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(stock_id, date) DO UPDATE SET
+       ma5=excluded.ma5, ma10=excluded.ma10, ma20=excluded.ma20, ma60=excluded.ma60,
+       rsi14=excluded.rsi14, macd=excluded.macd, macd_signal=excluded.macd_signal,
+       macd_hist=excluded.macd_hist, bb_upper=excluded.bb_upper, bb_mid=excluded.bb_mid,
+       bb_lower=excluded.bb_lower, atr14=excluded.atr14, plus_di14=excluded.plus_di14,
+       minus_di14=excluded.minus_di14, adx14=excluded.adx14,
+       parabolic_sar=excluded.parabolic_sar, cci20=excluded.cci20,
+       volume_weighted_rsi14=excluded.volume_weighted_rsi14,
+       volume_momentum_divergence_13_27_10=excluded.volume_momentum_divergence_13_27_10,
+       squeeze_on=excluded.squeeze_on, squeeze_release=excluded.squeeze_release,
+       squeeze_momentum=excluded.squeeze_momentum, obv_temperature_60=excluded.obv_temperature_60,
+       adaptive_rsi_midline_50=excluded.adaptive_rsi_midline_50,
+       adaptive_rsi_upper_50=excluded.adaptive_rsi_upper_50,
+       adaptive_rsi_lower_50=excluded.adaptive_rsi_lower_50,
+       adaptive_rsi_overbought=excluded.adaptive_rsi_overbought,
+       adaptive_rsi_oversold=excluded.adaptive_rsi_oversold`,
+  ).bind(
+    stockId,
+    latestDate,
+    indicators.ma5,
+    indicators.ma10,
+    indicators.ma20,
+    indicators.ma60,
+    indicators.rsi14,
+    indicators.macd,
+    indicators.macdSignal,
+    indicators.macdHist,
+    indicators.bbUpper,
+    indicators.bbMid,
+    indicators.bbLower,
+    indicators.atr14,
+    indicators.plusDi14,
+    indicators.minusDi14,
+    indicators.adx14,
+    indicators.parabolicSar,
+    indicators.cci20,
+    indicators.volumeWeightedRsi14,
+    indicators.volumeMomentumDivergence132710,
+    indicators.squeezeOn,
+    indicators.squeezeRelease,
+    indicators.squeezeMomentum,
+    indicators.obvTemperature60,
+    indicators.adaptiveRsiMidline50,
+    indicators.adaptiveRsiUpper50,
+    indicators.adaptiveRsiLower50,
+    indicators.adaptiveRsiOverbought,
+    indicators.adaptiveRsiOversold,
+  )
+}
+
 export async function computeAndStoreIndicators(db: D1Database, stockId: number, asOfDate?: string): Promise<void> {
-  try {
-    const recentPrices = asOfDate
-      ? await db.prepare(
-        'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? AND date<=? ORDER BY date DESC LIMIT 70',
-      ).bind(stockId, asOfDate).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
-      : await db.prepare(
-        'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 70',
-      ).bind(stockId).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
-
-    const rows = (recentPrices.results ?? []).filter((p) => Number(p.close) > 0)
-    const latestDate = rows[0]?.date
-    if (!latestDate) return
-    const closes = rows.map((p) => Number(p.close)).reverse()
-    if (closes.length < 20) return
-
-    const indicators = computeTechnicalIndicators(
-      closes,
-      rows.map((p) => Number(p.high ?? p.close)).reverse(),
-      rows.map((p) => Number(p.low ?? p.close)).reverse(),
-      rows.map((p) => Number(p.volume ?? 0)).reverse(),
-    )
-    await db.prepare(
-      `INSERT INTO technical_indicators
-         (stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal, macd_hist,
-          bb_upper, bb_mid, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar,
-          cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10,
-          squeeze_on, squeeze_release, squeeze_momentum, obv_temperature_60,
-          adaptive_rsi_midline_50, adaptive_rsi_upper_50, adaptive_rsi_lower_50,
-          adaptive_rsi_overbought, adaptive_rsi_oversold)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-       ON CONFLICT(stock_id, date) DO UPDATE SET
-         ma5=excluded.ma5, ma10=excluded.ma10, ma20=excluded.ma20, ma60=excluded.ma60,
-         rsi14=excluded.rsi14, macd=excluded.macd, macd_signal=excluded.macd_signal,
-         macd_hist=excluded.macd_hist, bb_upper=excluded.bb_upper, bb_mid=excluded.bb_mid,
-         bb_lower=excluded.bb_lower, atr14=excluded.atr14, plus_di14=excluded.plus_di14,
-         minus_di14=excluded.minus_di14, adx14=excluded.adx14,
-         parabolic_sar=excluded.parabolic_sar, cci20=excluded.cci20,
-         volume_weighted_rsi14=excluded.volume_weighted_rsi14,
-         volume_momentum_divergence_13_27_10=excluded.volume_momentum_divergence_13_27_10,
-         squeeze_on=excluded.squeeze_on, squeeze_release=excluded.squeeze_release,
-         squeeze_momentum=excluded.squeeze_momentum, obv_temperature_60=excluded.obv_temperature_60,
-         adaptive_rsi_midline_50=excluded.adaptive_rsi_midline_50,
-         adaptive_rsi_upper_50=excluded.adaptive_rsi_upper_50,
-         adaptive_rsi_lower_50=excluded.adaptive_rsi_lower_50,
-         adaptive_rsi_overbought=excluded.adaptive_rsi_overbought,
-         adaptive_rsi_oversold=excluded.adaptive_rsi_oversold`,
-    ).bind(
-      stockId,
-      latestDate,
-      indicators.ma5,
-      indicators.ma10,
-      indicators.ma20,
-      indicators.ma60,
-      indicators.rsi14,
-      indicators.macd,
-      indicators.macdSignal,
-      indicators.macdHist,
-      indicators.bbUpper,
-      indicators.bbMid,
-      indicators.bbLower,
-      indicators.atr14,
-      indicators.plusDi14,
-      indicators.minusDi14,
-      indicators.adx14,
-      indicators.parabolicSar,
-      indicators.cci20,
-      indicators.volumeWeightedRsi14,
-      indicators.volumeMomentumDivergence132710,
-      indicators.squeezeOn,
-      indicators.squeezeRelease,
-      indicators.squeezeMomentum,
-      indicators.obvTemperature60,
-      indicators.adaptiveRsiMidline50,
-      indicators.adaptiveRsiUpper50,
-      indicators.adaptiveRsiLower50,
-      indicators.adaptiveRsiOverbought,
-      indicators.adaptiveRsiOversold,
-    ).run()
-  } catch (error) {
-    console.error(`[Indicators] Failed for stock_id=${stockId}:`, error)
-  }
+  const stmt = await prepareIndicatorUpsert(db, stockId, asOfDate)
+  if (stmt) await stmt.run()
 }

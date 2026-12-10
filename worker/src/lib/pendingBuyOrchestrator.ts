@@ -33,7 +33,7 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTypes'
-import type { PortfolioRiskDatabases } from './riskChain'
+import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
 import { recordPendingBuyPaperAttribution } from './paperActiveAttributionWiring'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
@@ -542,6 +542,7 @@ export async function checkCircuitBreakers(
   db: D1Database | PortfolioRiskDatabases,
   cfg: TradingConfig,
   kv?: KVNamespace,
+  options?: PortfolioCheckOptions,
 ): Promise<CircuitBreakerState> {
   const circuit = cfg.circuit
   let buyConfBase = circuit.buyConfThreshold
@@ -578,7 +579,7 @@ export async function checkCircuitBreakers(
   }
   const deps: LegacyLayerDeps = { defaults, effectiveBuy, effectiveSell }
   const { runPortfolioChecks } = await import('./riskChain')
-  const agg = await runPortfolioChecks(db, cfg, kv, deps)
+  const agg = await runPortfolioChecks(db, cfg, kv, deps, options)
   return {
     ...agg,
     reason: agg.reason || undefined,
@@ -589,13 +590,14 @@ export async function checkCircuitBreakersForDomains(
   env: Pick<Bindings, 'DB'> & Partial<Bindings>,
   cfg: TradingConfig,
   kv?: KVNamespace,
+  options?: PortfolioCheckOptions,
 ): Promise<CircuitBreakerState> {
   return checkCircuitBreakers({
     paper: databaseForDataDomain(env, 'paper'),
     core: databaseForDataDomain(env, 'core'),
     market: databaseForDataDomain(env, 'market'),
     learning: databaseForDataDomain(env, 'learning'),
-  }, cfg, kv)
+  }, cfg, kv, options)
 }
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {

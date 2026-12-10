@@ -131,3 +131,90 @@ def test_live_training_capture_still_rejects_unresolved_in_window_history(monkey
     with pytest.raises(ValueError, match=r'financial_request_unresolved_cells:fundamental_features:每股稅後淨利:1:.*5266'):
         run(training_capture_start_date='2020-05-04')
     assert not (out / 'raw/fundamental_factor_diversity/eps.parquet').exists()
+
+
+def _wide(n_symbols, inf_cells):
+    symbols = [str(2000 + i) for i in range(n_symbols)]
+    frame = pd.DataFrame([[1.0] * n_symbols], index=['2026-Q1'], columns=symbols)
+    for c in range(inf_cells):
+        frame.iloc[0, c] = np.inf if c % 2 == 0 else -np.inf
+    disclosure = pd.DataFrame([[pd.Timestamp('2026-05-14')] * n_symbols], index=frame.index, columns=symbols)
+    deadline = pd.DataFrame([[pd.Timestamp('2026-05-15')] * n_symbols], index=frame.index, columns=symbols)
+    return frame, disclosure, deadline
+
+
+def test_producer_masks_sparse_vendor_inf_as_missing():
+    # 12/09: the first quarterly run failed on one vendor divide-by-zero inf.
+    tool = _load_tool_module()
+    frame, disclosure, deadline = _wide(200, 1)
+    aligned = tool.normalize_finlab_wide_field(frame, api_key_name='fundamental_features:營收成長率',
+        date_owners=(disclosure, deadline), sessions=pd.to_datetime(['2026-05-15', '2026-05-18']))
+    proof = aligned.attrs['financial_availability_proof']
+    assert proof['nonfinite_masked_cells'] == 1 and proof['nonfinite_valued_cells'] == 200
+    assert proof['nonfinite_masked_sample'] == [['2026-Q1', '2000']]
+    assert np.isnan(aligned['2000']).all() and np.isfinite(aligned.drop(columns='2000').to_numpy()).all()
+    assert not np.isinf(aligned.to_numpy(dtype=float)).any()
+
+
+def test_producer_reports_zero_masked_cells_on_clean_field():
+    tool = _load_tool_module()
+    frame, disclosure, deadline = _wide(10, 0)
+    aligned = tool.normalize_finlab_wide_field(frame, api_key_name='fundamental_features:ROE稅後',
+        date_owners=(disclosure, deadline), sessions=pd.to_datetime(['2026-05-15']))
+    assert aligned.attrs['financial_availability_proof']['nonfinite_masked_cells'] == 0
+
+
+@pytest.mark.parametrize('n_symbols,inf_cells', [(200, 3), (1, 1)])
+def test_producer_fails_when_nonfinite_share_exceeds_cap(n_symbols, inf_cells):
+    tool = _load_tool_module()
+    frame, disclosure, deadline = _wide(n_symbols, inf_cells)
+    with pytest.raises(ValueError, match='financial_publication_nonfinite_excess:fundamental_features:'):
+        tool.normalize_finlab_wide_field(frame, api_key_name='fundamental_features:營收成長率',
+            date_owners=(disclosure, deadline), sessions=pd.to_datetime(['2026-05-15']))
+
+
+def _quarters(rows):
+    # rows: list of (n_valued, n_inf, n_nan) per quarter
+    width = max(v + n for v, _, n in rows)
+    symbols = [str(3000 + i) for i in range(width)]
+    index = ['2025-Q%d' % (i + 1) for i in range(len(rows))]
+    frame = pd.DataFrame(np.nan, index=index, columns=symbols)
+    for r, (valued, inf_cells, _) in enumerate(rows):
+        frame.iloc[r, :valued] = 1.0
+        for c in range(inf_cells):
+            frame.iloc[r, c] = -np.inf if c % 2 else np.inf
+    disclosure = pd.DataFrame(pd.Timestamp('2025-12-01'), index=index, columns=symbols)
+    deadline = pd.DataFrame(pd.Timestamp('2025-12-02'), index=index, columns=symbols)
+    return frame, disclosure, deadline
+
+
+def _normalize(frame, disclosure, deadline):
+    tool = _load_tool_module()
+    return tool.normalize_finlab_wide_field(frame, api_key_name='fundamental_features:營收成長率',
+        date_owners=(disclosure, deadline), sessions=pd.to_datetime(['2025-12-02']))
+
+
+def test_cap_boundary_and_negative_inf_pass():
+    # 2/200 is exactly 1%: allowed; one +inf and one -inf are both masked.
+    proof = _normalize(*_quarters([(200, 2, 0)])).attrs['financial_availability_proof']
+    assert proof['nonfinite_masked_cells'] == 2 and proof['nonfinite_valued_cells'] == 200
+
+
+def test_nan_cells_do_not_count_as_valued():
+    # 100 valued + 50 NaN: 1 inf is 1% of 100 (pass); NaN must not inflate the denominator.
+    proof = _normalize(*_quarters([(100, 1, 50)])).attrs['financial_availability_proof']
+    assert proof['nonfinite_valued_cells'] == 100
+    with pytest.raises(ValueError, match='nonfinite_excess:fundamental_features:營收成長率:2/100'):
+        _normalize(*_quarters([(100, 2, 50)]))
+
+
+def test_broken_latest_quarter_is_not_diluted_by_history():
+    # 3 clean quarters of 1000 cells hide 30 infs in a 100-cell quarter at field level (30/3100 < 1%).
+    rows = [(1000, 0, 0), (1000, 0, 0), (1000, 0, 0), (100, 30, 0)]
+    with pytest.raises(ValueError, match='nonfinite_excess:fundamental_features:營收成長率:2025-Q4:30/100'):
+        _normalize(*_quarters(rows))
+
+
+def test_small_quarter_tolerates_one_inf():
+    proof = _normalize(*_quarters([(1000, 0, 0), (20, 1, 0)])).attrs['financial_availability_proof']
+    assert proof['nonfinite_masked_cells'] == 1 and proof['nonfinite_masked_sample'] == [['2025-Q2', '3000']]

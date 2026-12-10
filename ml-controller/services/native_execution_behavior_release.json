@@ -1,14 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:9527b9def54b12c1bc106902589c04473e2c17ac1e3d14757bcdeafa4edd01ad",
+  "execution_owner_version": "native-paper-v1:d2f409f48472fbe28c0039131076547a8ae8a45f96f2eb5edfd862e897d697c4",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 2026-12-08 AskUserQuestion: go，現在開始，照 runbook 一路做 (Recommended)",
+  "authorization": "go，train-20261210 re-pin＋push＋開 PR＋merge 部署 (Recommended)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261208",
-  "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:repin-20261208-p1"
-  ]
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261210"
 }

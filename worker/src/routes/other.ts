@@ -257,6 +257,7 @@ import { SCORE_V2_VERSION } from '../lib/scoreV2Taxonomy'
 import { getAdaptiveParamsForRegime } from '../lib/adaptiveConfig'
 import { fetchTaifexDayClose, fetchTaifexNightClose } from '../lib/twseApi'
 import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate } from '../lib/finlabSourceContract'
+import { readUsdTwdRate, resolveUsdTwd } from '../lib/usdTwdRate'
 
 // ════════════════════════════════════════════════════════════════════════════
 // MARKET routes
@@ -1164,7 +1165,7 @@ function buildFearGreedIndex(args: {
       '避險匯率',
       fxScore == null ? null : clamp100(fxScore),
       dxyReturnPct == null ? '待匯入' : `美元指數 ${signedPctText(dxyReturnPct)}`,
-      'us_market_signals.dxy_return / canonical_regime_context_daily.world_index',
+      `us_market_signals.dxy_return / ${regimeContext?.usdTwdSource ?? 'canonical_regime_context_daily.world_index'}`,
       '美元與美元兌台幣走強通常代表避險需求上升。',
     ),
     fearGreedFactor(
@@ -1269,8 +1270,16 @@ function buildHedgeSentimentFactors(args: {
       label: '美元兌台幣',
       value: usdTwd == null ? '待匯入' : usdTwd.toFixed(3),
       raw_value: usdTwd,
-      source: 'canonical_regime_context_daily.world_index',
-      detail: usdTwdChangePct == null ? '匯率避險因子。' : `日變動 ${signedPctText(usdTwdChangePct)}；台幣轉弱通常代表風險偏好下降。`,
+      source: regimeContext?.usdTwdSource ?? 'canonical_regime_context_daily.world_index',
+      detail: (() => {
+        const base = usdTwdChangePct == null
+          ? '匯率避險因子。'
+          : `日變動 ${signedPctText(usdTwdChangePct)}；台幣轉弱通常代表風險偏好下降。`
+        if (usdTwd == null) return base
+        const sourceLabel = regimeContext?.usdTwdSource === 'yahoo:TWD=X' ? 'Yahoo TWD=X' : null
+        const sourceDate = typeof regimeContext?.usdTwdSourceDate === 'string' ? regimeContext.usdTwdSourceDate : null
+        return sourceLabel && sourceDate ? `${base}（${sourceLabel}，${sourceDate}）` : base
+      })(),
     },
   ]
 }
@@ -2628,7 +2637,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     databaseForDataDomain(c.env, 'market'),
     row.date,
   ).catch(() => null)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk] = await Promise.all([
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2637,11 +2646,37 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     loadGdeltGlobalEventContext(databaseForDataDomain(c.env, 'market')),
     loadMarketRiskDetailBreakdown(databaseForDataDomain(c.env, 'market')),
     loadRuntimeMarketRisk(c.env),
+    readUsdTwdRate(c.env.KV).catch(() => null),
   ])
+  const fx = resolveUsdTwd(usdTwdRecord, regimeContext)
+  const effectiveRegimeContext = {
+    ...(regimeContext ?? {}),
+    usdTwd: fx.usdTwd,
+    usdTwdChangePct: fx.usdTwdChangePct,
+    usdTwdSource: fx.source,
+    usdTwdSourceDate: fx.sourceDate,
+  }
   const creditTrading = creditTradingBase
   const businessCycle = regimeContext?.businessCycle ?? businessCycleFromFactorPacket(factorPacket, row.date)
+  const fxContextFactor = fx.usdTwd != null && fx.source && fx.source !== 'canonical_regime_context_daily.world_index'
+    ? {
+      id: 'usd_twd',
+      label: '美元兌台幣',
+      value: fx.usdTwd.toFixed(3),
+      raw_value: fx.usdTwd,
+      status: 'info' as const,
+      source: fx.source,
+      source_date: fx.sourceDate,
+      detail: fx.usdTwdChangePct == null
+        ? `Yahoo TWD=X（${fx.sourceDate ?? 'n/a'}）`
+        : `日變動 ${signedPctText(fx.usdTwdChangePct)}（Yahoo TWD=X，${fx.sourceDate ?? 'n/a'}）`,
+    }
+    : null
+  const regimeContextFactors = Array.isArray(regimeContext?.factors)
+    ? regimeContext.factors.map((item: any) => (fxContextFactor && item?.id === 'usd_twd' ? fxContextFactor : item))
+    : (fxContextFactor ? [fxContextFactor] : [])
   const contextFactors = [
-    ...(regimeContext?.factors ?? []),
+    ...regimeContextFactors,
     ...(factorPacket?.factors ?? legacyContextFactors),
   ]
   const marketOutlook = buildMarketOptimisticOutlook({
@@ -2652,17 +2687,17 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
   const fearGreedIndex = buildFearGreedIndex({
     row,
     canonicalOverview,
-    regimeContext,
+    regimeContext: effectiveRegimeContext,
     usSignal: usMarketSignal,
   })
   const hedgeSentimentFactors = buildHedgeSentimentFactors({
     row,
-    regimeContext,
+    regimeContext: effectiveRegimeContext,
     usSignal: usMarketSignal,
   })
   const hedgeSentiment = buildHedgeSentiment({
     row,
-    regimeContext,
+    regimeContext: effectiveRegimeContext,
     usSignal: usMarketSignal,
     factors: hedgeSentimentFactors,
   })
@@ -2708,9 +2743,9 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     shortBalanceChangePct:  creditTrading?.shortBalanceChangePct ?? null,
     putCallRatio:           regimeContext?.putCallRatio ?? null,
     largeTraderNet:         regimeContext?.largeTraderNet ?? null,
-    usdTwd:                 regimeContext?.usdTwd ?? null,
-    usdTwdChangePct:        regimeContext?.usdTwdChangePct ?? null,
-    fxStatus:               regimeContext?.fxStatus ?? null,
+    usdTwd:                 fx.usdTwd,
+    usdTwdChangePct:        fx.usdTwdChangePct,
+    fxStatus:               fx.fxStatus,
     institutionalFlows,
     businessCycle,
     regimeContext,
@@ -2729,7 +2764,9 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
       factorPacket: factorPacket ? null : `market_regime_factor_packets missing for ${row.date}`,
       putCallRatio: regimeContext?.missing?.putCallRatio ? 'FinLab tw_option_put_call_ratio not materialized' : null,
       largeTraderNet: regimeContext?.missing?.largeTraderNet ? 'FinLab tw_taifex_futures_large_trader not materialized' : null,
-      usdTwd: regimeContext?.missing?.usdTwd ? 'FinLab world_index USD/TWD not materialized' : null,
+      usdTwd: fx.usdTwd == null
+        ? 'KV market:fx:usd_twd:latest missing (Yahoo TWD=X failed) and FinLab world_index USD/TWD not materialized'
+        : null,
     },
     regimeState: regimeState ? {
       label: regimeState.label,

@@ -14,13 +14,11 @@ def test_no_runtime_workload_uses_default_compute_identity() -> None:
         assert accounts[alias] != default_email
     for alias in contract["jobs"].values():
         assert accounts[alias] != default_email
-    assert len(contract["scheduler_oauth_callers"]) == 9
+    assert len(contract["scheduler_oauth_callers"]) == 5
     assert "ml-controller-min-1-evening" not in contract["scheduler_oauth_callers"]
     assert set(contract["scheduler_oauth_callers"].values()) == {
         "ml-controller-min-0",
         "ml-controller-min-1",
-        "ml-controller-monthly-min-0",
-        "ml-controller-monthly-min-1",
         "realtime-runtime-min-0",
         "realtime-runtime-min-1",
     }
@@ -97,3 +95,19 @@ def test_cutover_requires_explicit_apply_and_separate_role_removal() -> None:
     assert '"--to-latest"' in script
     assert "Assert-ServiceServingIdentity" in script
     assert "serving revision identity drift" in script
+
+
+def test_weekend_warm_schedules_and_monthly_scaler_jobs_retired() -> None:
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+    retired_schedules = {
+        "ml-controller-min-1-monthly-sat",
+        "ml-controller-min-0-monthly-sat",
+        "ml-controller-min-1-sunday-research",
+        "ml-controller-min-0-sunday-research",
+    }
+    retired_jobs = {
+        "ml-controller-monthly-min-0",
+        "ml-controller-monthly-min-1",
+    }
+    assert retired_schedules.isdisjoint(contract["scheduler_oauth_callers"])
+    assert retired_jobs.isdisjoint(contract["jobs"])

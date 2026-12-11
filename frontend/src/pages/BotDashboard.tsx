@@ -41,6 +41,7 @@ import { DataState } from '@/components/ui/data-state'
 import { StatusBadge, StatusIcon, StatusText } from '@/components/ui/status'
 import { priceToneClass, type StatusTone } from '@/lib/colorTokens'
 import { gateCalibrationView } from '@/lib/gateCalibrationView'
+import { GateIntradayChart } from '@/components/charts/GateIntradayChart'
 import { formatDate, formatDateShort, formatNumber, formatPrice, formatSignedPct, formatSignedTwd, formatTime } from '@/lib/format'
 import { humanEntryReason, humanExitReason, humanOrderReason } from '@/lib/orderReason'
 import { listRefreshState } from '@/lib/listRefreshState'
@@ -1307,6 +1308,7 @@ function GateCalibrationPanel() {
               <StatusIcon tone="warn" /> 口徑不一致：分項加總 ≠ {formatNumber(view.total)}，分項暫不顯示
             </div>
           )}
+          <GateIntradayChart data={data} />
           <div className="mt-2 space-y-1">
             {topRows.map((row, idx) => (
               <div key={`${row.status}-${row.reason}-${idx}`} className="grid grid-cols-[minmax(0,1fr)_64px_40px] items-center gap-2 text-xs">

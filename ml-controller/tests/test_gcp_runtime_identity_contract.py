@@ -26,10 +26,10 @@ def test_no_runtime_workload_uses_default_compute_identity() -> None:
     assert contract["project_roles"]["builder"] == ["roles/run.builder"]
 
     pipeline_secrets = set(contract["secret_access"]["pipeline"])
-    assert {
-        "stockvision-github-token",
-        "stockvision-ml-service-secret",
-    } <= pipeline_secrets
+    assert "stockvision-github-token" in pipeline_secrets
+    assert "stockvision-ml-service-secret" not in pipeline_secrets
+    assert "stockvision-gemini-api-key" not in pipeline_secrets
+    assert "stockvision-anthropic-api-key" not in pipeline_secrets
     # deploy_ml_controller.sh binds ML_SERVICE_SECRET from this secret on the controller service.
     assert "stockvision-ml-service-token" in contract["secret_access"]["controller"]
 
@@ -171,3 +171,10 @@ def test_broker_credentials_are_isolated_to_execution_gateway() -> None:
         assert "/secrets/shioaji/" not in rendered_map[key]
     assert "ML_SERVICE_SECRET=" in rendered_map["SVC"]
     assert "RETRAIN_CALLBACK_TOKEN=" in rendered_map["SVC"]
+
+
+def test_deploy_ml_controller_never_binds_retired_gemini_api_key() -> None:
+    script = (ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+
+    assert "GEMINI_API_KEY" not in script
+    assert "stockvision-gemini-api-key" not in script

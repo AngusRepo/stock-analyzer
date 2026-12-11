@@ -7,8 +7,10 @@ import json
 import logging
 import math
 import os
+import resource
 import signal
 import sys
+import tempfile
 import time
 from datetime import date, timedelta
 from datetime import datetime
@@ -36,6 +38,69 @@ class _ResearchD1ClientProxy:
 
 
 d1_client = _ResearchD1ClientProxy()
+
+
+CANARY_SUMMARY_SCHEMA_VERSION = "strategy-mining-canary-summary-v1"
+CANARY_DEFAULT_PYMOO_POPULATION = 16
+CANARY_DEFAULT_PYMOO_GENERATIONS = 2
+CANARY_DEFAULT_PYMOO_LABELER_POPULATION = 16
+CANARY_DEFAULT_PYMOO_LABELER_GENERATIONS = 1
+CANARY_DEFAULT_FINLAB_CONFIRM_TOP_N = 2
+
+
+class CanaryWriteBlockedError(RuntimeError):
+    """Raised whenever a D1, GCS, or callback write is attempted in canary mode."""
+
+
+def _is_canary_mode() -> bool:
+    return _env_bool("STRATEGY_MINING_CANARY", False)
+
+
+class _StrategyMiningD1Writer:
+    """Single centralized D1 write gateway; hard-blocks every mutation in canary mode."""
+
+    def execute(self, sql: str, params: list[Any] | None = None, *, timeout: float = 60.0) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:execute")
+        return d1_client.execute(sql, params, timeout=timeout)
+
+    def batch_execute(
+        self,
+        statements: list[tuple[str, list[Any]]],
+        *,
+        timeout: float = 60.0,
+        chunk_size: int = 50,
+    ) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:batch_execute")
+        return d1_client.batch_execute(statements, timeout=timeout, chunk_size=chunk_size)
+
+
+_d1_writer = _StrategyMiningD1Writer()
+_LAST_CANARY_SUMMARY: dict[str, Any] | None = None
+
+
+def get_last_canary_summary() -> dict[str, Any] | None:
+    return dict(_LAST_CANARY_SUMMARY) if isinstance(_LAST_CANARY_SUMMARY, dict) else None
+
+
+def _peak_memory_mb() -> float:
+    max_rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # macOS reports ru_maxrss in bytes; Linux (Modal container) reports KiB.
+    divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+    return round(max_rss / divisor, 2)
+
+
+def _max_string_param_chars(planned: dict[str, Any]) -> int:
+    largest = 0
+    for item in planned.values():
+        for _sql, params in (item or {}).get("statements") or []:
+            for value in params:
+                if isinstance(value, str) and len(value) > largest:
+                    largest = len(value)
+    return largest
+
+
 from services.finlab_auth import login_finlab_sdk
 from services.strategy_mining_evidence import build_strategy_mining_evidence
 
@@ -117,6 +182,8 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _callback_worker_scheduler(payload: dict[str, Any]) -> dict[str, Any]:
+    if _is_canary_mode():
+        raise CanaryWriteBlockedError("strategy_mining_canary_callback_blocked")
     worker_url = os.environ.get("STOCKVISION_WORKER_URL", "").strip().rstrip("/")
     worker_auth = os.environ.get("STRATEGY_MINING_CALLBACK_TOKEN", "").strip()
     if not worker_url:
@@ -562,6 +629,13 @@ def _build_args(alpha: Any, *, run_date: str, output_dir: Path) -> argparse.Name
     args = alpha._apply_monthly_mining_config(args)
     args = _apply_adaptive_mining_params(args)
 
+    if _is_canary_mode():
+        args.pymoo_population = CANARY_DEFAULT_PYMOO_POPULATION
+        args.pymoo_generations = CANARY_DEFAULT_PYMOO_GENERATIONS
+        args.pymoo_labeler_population = CANARY_DEFAULT_PYMOO_LABELER_POPULATION
+        args.pymoo_labeler_generations = CANARY_DEFAULT_PYMOO_LABELER_GENERATIONS
+        args.finlab_confirm_top_n = CANARY_DEFAULT_FINLAB_CONFIRM_TOP_N
+
     # Environment overrides are intentionally applied after monthly config and adaptive params.
     # The pre-override values are recorded so the next month's controller starts from them.
     args.pre_env_override_params = {
@@ -775,7 +849,7 @@ def _insert_run(run_id: str, run_date: str, cadence: str, args: argparse.Namespa
     promotion = _load_json(PROMOTION_CONTRACT)
     feature_pool = promotion.get("feature_pool_policy") or {}
     role_counts = feature_pool.get("selector_role_counts") or {}
-    d1_client.execute(
+    _d1_writer.execute(
         """
         INSERT OR REPLACE INTO strategy_mining_runs (
           run_id, run_date, cadence, algorithm, feature_registry_version,
@@ -807,7 +881,7 @@ def _mark_search_started(run_id: str, started: dict[str, Any]) -> dict[str, Any]
     nothing", so the search must not start.
     """
     marked = {**started, "search_started_at": _now_tw().isoformat()}
-    d1_client.execute(
+    _d1_writer.execute(
         "UPDATE strategy_mining_runs SET telemetry_json = ?, updated_at = CURRENT_TIMESTAMP WHERE run_id = ?",
         [_json_dumps(marked), run_id],
         timeout=60.0,
@@ -864,9 +938,9 @@ def _compact_completion_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _update_run(
-    run_id: str, *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
-) -> None:
+def _prepare_run_update_telemetry(
+    *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
+) -> dict[str, Any]:
     # `started` is what _insert_run / _mark_search_started wrote for this attempt. Its earlier-attempt
     # ledgers and search marker are carried in memory, so the status write needs no second read.
     started = started or {}
@@ -878,7 +952,14 @@ def _update_run(
             telemetry = {**telemetry, key: started[key]}
     if status == "completed":
         telemetry = _compact_completion_telemetry(telemetry)
-    d1_client.execute(
+    return telemetry
+
+
+def _update_run(
+    run_id: str, *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
+) -> None:
+    telemetry = _prepare_run_update_telemetry(status=status, telemetry=telemetry, started=started)
+    _d1_writer.execute(
         """
         UPDATE strategy_mining_runs
         SET status = ?, telemetry_json = ?, updated_at = CURRENT_TIMESTAMP
@@ -978,7 +1059,7 @@ def _persist_candidates(run_id: str, report: dict[str, Any], *, execute: bool = 
     _assert_d1_params("candidates", statements)
     if not execute:
         return {"statements": statements}
-    result = d1_client.batch_execute(statements, timeout=60.0, chunk_size=50)
+    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
     return {"selected": len(selected), "batch": result}
 
 
@@ -1078,7 +1159,7 @@ def _persist_backtests(run_id: str, report: dict[str, Any], *, execute: bool = T
             writes.append((_BACKTEST_UPDATE_SQL, [*params[2:], params[0], run_id]))
         else:
             writes.append((sql, params))
-    result = d1_client.batch_execute(writes, timeout=60.0, chunk_size=50)
+    result = _d1_writer.batch_execute(writes, timeout=60.0, chunk_size=50)
     return {"selected": len(writes), "inserted": len(writes) - len(persisted), "updated": len(persisted), "batch": result}
 
 
@@ -1124,7 +1205,7 @@ def _persist_candidate_similarity(run_id: str, report: dict[str, Any], *, execut
     _assert_d1_params("candidate_similarity", statements)
     if not execute:
         return {"statements": statements}
-    result = d1_client.batch_execute(statements, timeout=60.0, chunk_size=100)
+    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=100)
     return {"selected": len(statements), "batch": result}
 
 
@@ -1181,8 +1262,24 @@ def _persist_promotion_packets(run_id: str, report: dict[str, Any], *, execute: 
     _assert_d1_params("ledger", statements)
     if not execute:
         return {"statements": statements}
-    result = d1_client.batch_execute(statements, timeout=60.0, chunk_size=50)
+    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
     return {"selected": len(statements), "batch": result}
+
+
+def _upload_artifacts_to_gcs(bucket_name: str, prefix: str, local: dict[str, str]) -> dict[str, str]:
+    if _is_canary_mode():
+        raise CanaryWriteBlockedError("strategy_mining_canary_gcs_write_blocked:upload_artifacts")
+    from google.cloud import storage
+
+    bucket = storage.Client().bucket(bucket_name)
+    gcs: dict[str, str] = {}
+    for label, path_text in local.items():
+        path = Path(path_text)
+        blob_name = f"{prefix}/{path.name}"
+        content_type = "application/json" if path.suffix == ".json" else "text/csv"
+        bucket.blob(blob_name).upload_from_filename(str(path), content_type=content_type)
+        gcs[label] = f"gs://{bucket_name}/{blob_name}"
+    return gcs
 
 
 def _write_artifacts(run_id: str, output_dir: Path, report: dict[str, Any]) -> dict[str, Any]:
@@ -1212,26 +1309,20 @@ def _write_artifacts(run_id: str, output_dir: Path, report: dict[str, Any]) -> d
         "finlab_confirm_csv": str(confirm_path),
         "summary_json": str(summary_path),
     }
+    if _is_canary_mode():
+        return {"local": local, "gcs": {}, "gcs_status": "skipped_canary_local_temp"}
     bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
     if not bucket_name:
         return {"local": local, "gcs": {}, "gcs_status": "skipped_no_bucket"}
-    from google.cloud import storage
-
     run_date = str((report.get("config") or {}).get("end_date") or "unknown")
     prefix = f"strategy_mining/monthly/{run_date}/{run_id}"
-    bucket = storage.Client().bucket(bucket_name)
-    gcs: dict[str, str] = {}
-    for label, path_text in local.items():
-        path = Path(path_text)
-        blob_name = f"{prefix}/{path.name}"
-        content_type = "application/json" if path.suffix == ".json" else "text/csv"
-        bucket.blob(blob_name).upload_from_filename(str(path), content_type=content_type)
-        gcs[label] = f"gs://{bucket_name}/{blob_name}"
+    gcs = _upload_artifacts_to_gcs(bucket_name, prefix, local)
     return {"local": local, "gcs": gcs, "gcs_status": "uploaded"}
 
 
 def _persist_ledger(run_id: str, report: dict[str, Any]) -> dict[str, Any]:
-    if not _env_bool("STRATEGY_MINING_PERSIST", True):
+    canary = _is_canary_mode()
+    if not canary and not _env_bool("STRATEGY_MINING_PERSIST", True):
         return {"status": "skipped", "reason": "STRATEGY_MINING_PERSIST=false"}
     persisters = {
         "candidates": _persist_candidates,
@@ -1242,6 +1333,17 @@ def _persist_ledger(run_id: str, report: dict[str, Any]) -> dict[str, Any]:
     # Build and size-check every batch first: an oversized later batch must not leave the
     # earlier batches half-written.
     planned = {name: persist(run_id, report, execute=False) for name, persist in persisters.items()}
+    if canary:
+        return {
+            "status": "canary_dry_run",
+            "d1_param_size_check": "pass",
+            "planned_statement_counts": {
+                name: len((item or {}).get("statements") or [])
+                for name, item in planned.items()
+            },
+            "max_string_param_chars": _max_string_param_chars(planned),
+            "max_allowed_string_param_chars": D1_MAX_STRING_PARAM_CHARS,
+        }
     result = {name: persist(run_id, report) for name, persist in persisters.items()}
     result["superseded_by_retry"] = _supersede_stale_attempt_rows(run_id, planned)
     return result
@@ -1309,7 +1411,7 @@ def _supersede_stale_attempt_rows(run_id: str, planned: dict[str, Any]) -> dict[
             [SUPERSEDED_BY_RETRY, *chunk],
         ))
     if statements:
-        d1_client.batch_execute(statements, timeout=60.0, chunk_size=50)
+        _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
     return {"candidates": len(stale_candidates), "backtests": len(stale_backtests), "promotion_packets": len(stale_packets)}
 
 
@@ -1351,10 +1453,80 @@ def _gcs_credentials_preflight() -> dict[str, Any]:
     return {"status": "pass", "project": project, "credential_type": type(credentials).__name__}
 
 
+def _build_canary_summary(
+    *,
+    status: str,
+    run_id: str,
+    run_date: str,
+    cadence: str,
+    started: float,
+    stage_durations: dict[str, float],
+    checks: dict[str, str],
+    args: argparse.Namespace | None = None,
+    report: dict[str, Any] | None = None,
+    prior_runs: list[dict[str, Any]] | None = None,
+    artifacts: dict[str, Any] | None = None,
+    ledger: dict[str, Any] | None = None,
+    completion_telemetry_bytes: int | None = None,
+    error_type: str | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    rows = list((report or {}).get("rows") or []) if isinstance(report, dict) else []
+    confirm_rows = list((report or {}).get("finlab_confirm") or []) if isinstance(report, dict) else []
+    families = (report or {}).get("adaptive_strategy_families") if isinstance(report, dict) else {}
+    family_count = int((families or {}).get("family_count") or 0) if isinstance(families, dict) else 0
+    local_artifacts = (artifacts or {}).get("local") if isinstance(artifacts, dict) else {}
+    planned_counts = (ledger or {}).get("planned_statement_counts") if isinstance(ledger, dict) else {}
+    max_param_chars = int((ledger or {}).get("max_string_param_chars") or 0) if isinstance(ledger, dict) else 0
+    summary: dict[str, Any] = {
+        "schema_version": CANARY_SUMMARY_SCHEMA_VERSION,
+        "canary": True,
+        "status": status,
+        "run_id": run_id,
+        "run_date": run_date,
+        "cadence": cadence,
+        "backend": os.environ.get("STRATEGY_MINING_BACKEND", "job"),
+        "completed_at": _now_tw().isoformat(),
+        "runtime_seconds": round(time.time() - started, 3),
+        "stage_durations_seconds": dict(stage_durations),
+        "memory_peak_mb": _peak_memory_mb(),
+        "counts": {
+            "evaluated_rows": len(rows),
+            "ok_rows": sum(1 for row in rows if isinstance(row, dict) and row.get("status") == "ok"),
+            "finlab_confirm_rows": len(confirm_rows),
+            "family_count": family_count,
+            "prior_runs_read": len(prior_runs or []),
+            "local_artifact_files": len(local_artifacts or {}),
+            "planned_d1_statements": dict(planned_counts or {}),
+            "max_d1_string_param_chars": max_param_chars,
+            "completion_telemetry_bytes": completion_telemetry_bytes,
+        },
+        "checks": dict(checks),
+        "params": {
+            "pymoo_population": getattr(args, "pymoo_population", None) if args is not None else None,
+            "pymoo_generations": getattr(args, "pymoo_generations", None) if args is not None else None,
+            "pymoo_labeler_population": getattr(args, "pymoo_labeler_population", None) if args is not None else None,
+            "pymoo_labeler_generations": getattr(args, "pymoo_labeler_generations", None) if args is not None else None,
+            "finlab_confirm_top_n": getattr(args, "finlab_confirm_top_n", None) if args is not None else None,
+        },
+        "blocking_gates": list((report or {}).get("blocking_gates") or []) if isinstance(report, dict) else [],
+    }
+    if error_type is not None:
+        summary["error_type"] = error_type
+    if error is not None:
+        summary["error"] = error
+    return summary
+
+
 def _run_strategy_mining() -> int:
     from services.json_logging import configure_json_logging
 
+    global _LAST_CANARY_SUMMARY, _TERMINATED_BY_SIGNAL
+    _LAST_CANARY_SUMMARY = None
+    _TERMINATED_BY_SIGNAL = False
+
     configure_json_logging(os.environ.get("LOG_LEVEL", "INFO"))
+    canary = _is_canary_mode()
     started = time.time()
     run_date = _run_date()
     cadence = os.environ.get("STRATEGY_MINING_CADENCE", "monthly").strip() or "monthly"
@@ -1369,40 +1541,124 @@ def _run_strategy_mining() -> int:
         execution = "".join(
             ch for ch in os.environ.get("CLOUD_RUN_EXECUTION", "").strip() if ch.isalnum() or ch in "-_"
         )
+        prefix = "strategy-mining-canary" if canary else "strategy-mining"
         run_id = (
-            f"strategy-mining-{run_date}-{execution}"
+            f"{prefix}-{run_date}-{execution}"
             if execution
-            else f"strategy-mining-{run_date}-{_now_tw().strftime('%Y%m%d%H%M%S')}"
+            else f"{prefix}-{run_date}-{_now_tw().strftime('%Y%m%d%H%M%S')}"
         )
     os.environ["STRATEGY_MINING_RUN_ID"] = run_id
-    output_dir = Path(os.environ.get("STRATEGY_MINING_OUTPUT_DIR", "") or f"/tmp/strategy_mining/{run_id}")
 
-    LOGGER.info("strategy mining job starting run_id=%s run_date=%s", run_id, run_date)
-    _assert_runtime_files()
-    _login_finlab()
-    alpha = _load_alpha_miner()
-    args = _build_args(alpha, run_date=run_date, output_dir=output_dir)
-    started_row = _insert_run(run_id, run_date, cadence, args) or {}
+    stage_durations: dict[str, float] = {}
+    canary_checks: dict[str, str] = {
+        "runtime_files": "not_run",
+        "finlab_login": "not_run",
+        "alpha_miner_import": "not_run",
+        "search_and_backtest": "not_run",
+        "research_evidence": "not_run",
+        "local_temp_artifacts": "not_run",
+        "d1_param_size_check": "not_run",
+        "completion_telemetry": "not_run",
+        "d1_zero_write": "pass",
+        "gcs_zero_write": "pass",
+        "worker_callback_skipped": "pass",
+    }
+
+    canary_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    if canary:
+        canary_tmp_dir = tempfile.TemporaryDirectory(prefix="strategy_mining_canary_")
+        output_dir = Path(canary_tmp_dir.name)
+    else:
+        output_dir = Path(os.environ.get("STRATEGY_MINING_OUTPUT_DIR", "") or f"/tmp/strategy_mining/{run_id}")
+
+    LOGGER.info("strategy mining job starting run_id=%s run_date=%s canary=%s", run_id, run_date, canary)
+
+    args: argparse.Namespace | None = None
+    prior_runs: list[dict[str, Any]] = []
+    artifacts: dict[str, Any] | None = None
+    ledger: dict[str, Any] | None = None
+    report: dict[str, Any] | None = None
+    previous_sigterm: Any = None
+    current_stage = "runtime_files"
+
+    try:
+        t0 = time.monotonic()
+        _assert_runtime_files()
+        stage_durations["runtime_files"] = round(time.monotonic() - t0, 3)
+        canary_checks["runtime_files"] = "pass"
+
+        current_stage = "finlab_login"
+        t0 = time.monotonic()
+        _login_finlab()
+        stage_durations["finlab_login"] = round(time.monotonic() - t0, 3)
+        canary_checks["finlab_login"] = "pass"
+
+        current_stage = "alpha_miner_import"
+        t0 = time.monotonic()
+        alpha = _load_alpha_miner()
+        stage_durations["load_alpha_miner"] = round(time.monotonic() - t0, 3)
+        canary_checks["alpha_miner_import"] = "pass"
+
+        current_stage = "build_args"
+        t0 = time.monotonic()
+        args = _build_args(alpha, run_date=run_date, output_dir=output_dir)
+        stage_durations["build_args"] = round(time.monotonic() - t0, 3)
+
+        if canary:
+            started_row: dict[str, Any] = {
+                "started_at": _now_tw().isoformat(),
+                "attempt_protocol": ATTEMPT_PROTOCOL,
+                "canary": True,
+            }
+            _assert_d1_params("run_insert", [("", [_json_dumps(vars(args)), _json_dumps(started_row)])])
+        else:
+            started_row = _insert_run(run_id, run_date, cadence, args) or {}
+    except Exception as exc:
+        if canary_tmp_dir is not None:
+            canary_tmp_dir.cleanup()
+        if canary:
+            if current_stage in canary_checks:
+                canary_checks[current_stage] = "fail"
+            canary_summary = _build_canary_summary(
+                status="failed",
+                run_id=run_id,
+                run_date=run_date,
+                cadence=cadence,
+                started=started,
+                stage_durations=stage_durations,
+                checks=canary_checks,
+                args=args,
+                error_type=type(exc).__name__,
+                error=str(exc)[:2000],
+            )
+            _LAST_CANARY_SUMMARY = canary_summary
+            LOGGER.exception("strategy mining canary failed during setup run_id=%s", run_id)
+            print(json.dumps(canary_summary, ensure_ascii=False, default=_json_default))
+            return 1
+        raise
 
     previous_sigterm = _install_sigterm_handler()
-    report: dict[str, Any] | None = None
     try:
-        bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
-        if os.environ.get("STRATEGY_MINING_BACKEND") != "modal" and bucket_name:
-            # Fail in seconds, not after 20-30 minutes of compute at artifact upload time
-            # (DefaultCredentialsError / OAuthError unauthorized_client classes).
-            LOGGER.info("strategy mining GCS credential preflight: %s", _json_dumps(_gcs_credentials_preflight()))
-        if os.environ.get("STRATEGY_MINING_BACKEND") == "modal":
-            from app.gcs_preflight import verify_gcs_object_lifecycle
-            from google.cloud import storage
-
+        if not canary:
             bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
-            if not bucket_name:
-                raise RuntimeError("strategy_mining_gcs_bucket_missing")
-            preflight = verify_gcs_object_lifecycle(
-                storage.Client().bucket(bucket_name), workload="strategy-mining", run_id=run_id,
-            )
-            LOGGER.info("strategy mining GCS preflight: %s", _json_dumps(preflight))
+            if os.environ.get("STRATEGY_MINING_BACKEND") != "modal" and bucket_name:
+                # Fail in seconds, not after 20-30 minutes of compute at artifact upload time
+                # (DefaultCredentialsError / OAuthError unauthorized_client classes).
+                LOGGER.info("strategy mining GCS credential preflight: %s", _json_dumps(_gcs_credentials_preflight()))
+            if os.environ.get("STRATEGY_MINING_BACKEND") == "modal":
+                from app.gcs_preflight import verify_gcs_object_lifecycle
+                from google.cloud import storage
+
+                bucket_name = os.environ.get("GCS_BUCKET_NAME", "").strip()
+                if not bucket_name:
+                    raise RuntimeError("strategy_mining_gcs_bucket_missing")
+                preflight = verify_gcs_object_lifecycle(
+                    storage.Client().bucket(bucket_name), workload="strategy-mining", run_id=run_id,
+                )
+                LOGGER.info("strategy mining GCS preflight: %s", _json_dumps(preflight))
+
+        current_stage = "prior_ledger_read"
+        t0 = time.monotonic()
         ledger_blocking: list[str] = []
         try:
             prior_runs = _prior_multiple_testing_runs(current_run_id=run_id)
@@ -1410,6 +1666,7 @@ def _run_strategy_mining() -> int:
             LOGGER.warning("strategy mining prior multiple-testing ledger unavailable: %s", exc)
             prior_runs = []
             ledger_blocking.append("multiple_testing_prior_ledger_unavailable")
+        stage_durations["prior_ledger_read"] = round(time.monotonic() - t0, 3)
         if any(item.get("incomplete") for item in prior_runs) or started_row.get("previous_attempt_incomplete"):
             ledger_blocking.append("multiple_testing_prior_ledger_incomplete")
         own_earlier = [
@@ -1434,12 +1691,24 @@ def _run_strategy_mining() -> int:
         args.prior_multiple_testing_runs = [item for item in prior_runs if not item.get("incomplete")]
         # Known before the holdout is opened, so the miner withholds the holdout for this run.
         args.pre_holdout_blocking_gates = list(ledger_blocking)
-        started_row = _mark_search_started(run_id, started_row)
+        if canary:
+            started_row = {**started_row, "search_started_at": _now_tw().isoformat()}
+        else:
+            started_row = _mark_search_started(run_id, started_row)
+
+        current_stage = "search_and_backtest"
+        t0 = time.monotonic()
         report = alpha.run(args)
+        stage_durations["alpha_run"] = round(time.monotonic() - t0, 3)
+        canary_checks["search_and_backtest"] = "pass"
+
         multiple_testing = report.get("multiple_testing") or {}
         blocking_gates = list(dict.fromkeys([*(report.get("blocking_gates") or []), *ledger_blocking]))
         report["blocking_gates"] = blocking_gates
         protocol = report.get("research_protocol") or {}
+
+        current_stage = "research_evidence"
+        t0 = time.monotonic()
         report["strategy_research_evidence"] = build_strategy_mining_evidence(
             list(report.get("rows") or []),
             n_partitions=int(args.pbo_folds),
@@ -1449,6 +1718,9 @@ def _run_strategy_mining() -> int:
             blocking_gates=blocking_gates,
             holm_alpha=float((protocol.get("holdout_gate") or {}).get("holm_alpha") or 0.05),
         )
+        stage_durations["research_evidence"] = round(time.monotonic() - t0, 3)
+        canary_checks["research_evidence"] = "pass"
+
         report["job"] = {
             "run_id": run_id,
             "run_date": run_date,
@@ -1456,8 +1728,77 @@ def _run_strategy_mining() -> int:
             "trigger_source": os.environ.get("STRATEGY_MINING_TRIGGER_SOURCE", ""),
             "started_at": datetime.fromtimestamp(started, tz=ZoneInfo("Asia/Taipei")).isoformat(),
         }
+
+        current_stage = "local_temp_artifacts"
+        t0 = time.monotonic()
         artifacts = _write_artifacts(run_id, output_dir, report)
+        stage_durations["local_artifacts"] = round(time.monotonic() - t0, 3)
+        canary_checks["local_temp_artifacts"] = "pass"
+
+        current_stage = "d1_param_size_check"
+        t0 = time.monotonic()
         ledger = _persist_ledger(run_id, report)
+        stage_durations["d1_param_size_check"] = round(time.monotonic() - t0, 3)
+        canary_checks["d1_param_size_check"] = "pass"
+
+        if canary:
+            current_stage = "completion_telemetry"
+            t0 = time.monotonic()
+            placeholder_artifacts = {
+                **(artifacts or {}),
+                "gcs": {
+                    "json": f"canary-local://{run_id}.json",
+                    "rows_csv": f"canary-local://{run_id}_rows.csv",
+                    "finlab_confirm_csv": f"canary-local://{run_id}_finlab_confirm.csv",
+                    "summary_json": f"canary-local://{run_id}_summary.json",
+                },
+            }
+            canary_telemetry = {
+                "completed_at": _now_tw().isoformat(),
+                "runtime_seconds": round(time.time() - started, 3),
+                "artifact_paths": placeholder_artifacts,
+                "ledger": ledger,
+                "summary": report.get("summary"),
+                "adaptive_strategy_families": report.get("adaptive_strategy_families"),
+                "strategy_research_evidence": report.get("strategy_research_evidence"),
+                "multiple_testing_ledger": report.get("multiple_testing"),
+                "holdout_seal": report.get("holdout_seal"),
+                "walk_forward_windows": report.get("walk_forward_windows"),
+                "blocking_gates": report.get("blocking_gates"),
+                "factor_universe_summary": {
+                    key: value
+                    for key, value in (report.get("factor_universe") or {}).items()
+                    if key not in {"factor_ids", "factor_meta", "ab_mapping"}
+                },
+            }
+            compacted = _prepare_run_update_telemetry(
+                status="completed", telemetry=canary_telemetry, started=started_row
+            )
+            compacted_json = _json_dumps(compacted)
+            _assert_d1_params("run_update", [("", ["completed", compacted_json, run_id])])
+            stage_durations["completion_telemetry"] = round(time.monotonic() - t0, 3)
+            canary_checks["completion_telemetry"] = "pass"
+            canary_summary = _build_canary_summary(
+                status="passed",
+                run_id=run_id,
+                run_date=run_date,
+                cadence=cadence,
+                started=started,
+                stage_durations=stage_durations,
+                checks=canary_checks,
+                args=args,
+                report=report,
+                prior_runs=prior_runs,
+                artifacts=artifacts,
+                ledger=ledger,
+                completion_telemetry_bytes=len(compacted_json.encode("utf-8")),
+            )
+            _LAST_CANARY_SUMMARY = canary_summary
+            _restore_sigterm_handler(previous_sigterm)
+            previous_sigterm = None
+            print(json.dumps(canary_summary, ensure_ascii=False, default=_json_default))
+            return 0
+
         telemetry = {
             "completed_at": _now_tw().isoformat(),
             "runtime_seconds": round(time.time() - started, 3),
@@ -1482,14 +1823,43 @@ def _run_strategy_mining() -> int:
         print(json.dumps({"status": "completed", "run_id": run_id, **telemetry}, ensure_ascii=False, default=_json_default))
         return 0
     except (Exception, StrategyMiningTerminated) as exc:
+        _TERMINATED_BY_SIGNAL = isinstance(exc, StrategyMiningTerminated)
+        if canary:
+            if current_stage in canary_checks:
+                canary_checks[current_stage] = "fail"
+            if isinstance(exc, CanaryWriteBlockedError):
+                if "d1_write" in str(exc):
+                    canary_checks["d1_zero_write"] = "fail"
+                elif "gcs_write" in str(exc):
+                    canary_checks["gcs_zero_write"] = "fail"
+                elif "callback" in str(exc):
+                    canary_checks["worker_callback_skipped"] = "fail"
+            canary_summary = _build_canary_summary(
+                status="failed",
+                run_id=run_id,
+                run_date=run_date,
+                cadence=cadence,
+                started=started,
+                stage_durations=stage_durations,
+                checks=canary_checks,
+                args=args,
+                report=report,
+                prior_runs=prior_runs,
+                artifacts=artifacts,
+                ledger=ledger,
+                error_type=type(exc).__name__,
+                error=str(exc)[:2000],
+            )
+            _LAST_CANARY_SUMMARY = canary_summary
+            LOGGER.exception("strategy mining canary failed run_id=%s", run_id)
+            print(json.dumps(canary_summary, ensure_ascii=False, default=_json_default))
+            return 1
         telemetry = {
             "failed_at": _now_tw().isoformat(),
             "runtime_seconds": round(time.time() - started, 3),
             "error_type": type(exc).__name__,
             "error": str(exc)[:2000],
         }
-        global _TERMINATED_BY_SIGNAL
-        _TERMINATED_BY_SIGNAL = isinstance(exc, StrategyMiningTerminated)
         if isinstance(report, dict) and isinstance(report.get("multiple_testing"), dict):
             # The search (and possibly the holdout) already happened; later runs must count it.
             telemetry["multiple_testing_ledger"] = report["multiple_testing"]
@@ -1502,10 +1872,15 @@ def _run_strategy_mining() -> int:
         return 1
     finally:
         _restore_sigterm_handler(previous_sigterm)
+        if canary_tmp_dir is not None:
+            canary_tmp_dir.cleanup()
 
 
 def main() -> int:
+    global _LAST_CANARY_SUMMARY
     started = time.time()
+    canary = _is_canary_mode()
+    _LAST_CANARY_SUMMARY = None
     terminal_error: str | None = None
     try:
         exit_code = int(_run_strategy_mining())
@@ -1513,14 +1888,45 @@ def main() -> int:
         exit_code = 1
         terminal_error = f"{type(exc).__name__}:{exc}"
         LOGGER.exception("strategy mining failed before the run ledger was initialized")
-        print(_json_dumps({
-            "status": "error",
-            "run_id": os.environ.get("STRATEGY_MINING_RUN_ID") or None,
-            "error": terminal_error,
-        }))
+        if canary:
+            run_date = os.environ.get("STRATEGY_MINING_RUN_DATE", "").strip() or _now_tw().date().isoformat()
+            run_id = os.environ.get("STRATEGY_MINING_RUN_ID", "").strip() or f"strategy-mining-canary-untracked-{run_date}"
+            canary_summary = _build_canary_summary(
+                status="failed",
+                run_id=run_id,
+                run_date=run_date,
+                cadence=os.environ.get("STRATEGY_MINING_CADENCE", "monthly").strip() or "monthly",
+                started=started,
+                stage_durations={},
+                checks={
+                    "runtime_files": "not_run",
+                    "finlab_login": "not_run",
+                    "alpha_miner_import": "not_run",
+                    "search_and_backtest": "not_run",
+                    "research_evidence": "not_run",
+                    "local_temp_artifacts": "not_run",
+                    "d1_param_size_check": "not_run",
+                    "d1_zero_write": "pass",
+                    "gcs_zero_write": "pass",
+                    "worker_callback_skipped": "pass",
+                },
+                error_type=type(exc).__name__,
+                error=str(exc)[:2000],
+            )
+            _LAST_CANARY_SUMMARY = canary_summary
+            print(_json_dumps(canary_summary))
+        else:
+            print(_json_dumps({
+                "status": "error",
+                "run_id": os.environ.get("STRATEGY_MINING_RUN_ID") or None,
+                "error": terminal_error,
+            }))
 
     run_date = os.environ.get("STRATEGY_MINING_RUN_DATE", "").strip() or _now_tw().date().isoformat()
     run_id = os.environ.get("STRATEGY_MINING_RUN_ID", "").strip() or f"strategy-mining-untracked-{run_date}"
+    if canary:
+        LOGGER.info("strategy mining canary finished run_id=%s exit_code=%d; worker callback skipped", run_id, exit_code)
+        return exit_code
     scheduler_status = "success" if exit_code == 0 else "error"
     summary = (
         f"monthly Pymoo strategy mining {scheduler_status} "

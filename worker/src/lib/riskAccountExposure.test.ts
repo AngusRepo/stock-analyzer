@@ -224,3 +224,28 @@ test('P7 shrinks only the new-buy name cap; E and the de-risk target do not move
     holdings: [{ symbol: '2330', shares: Math.floor(E * 1e6 / 100), price: 100, weakness: 1 }] })
   assert.equal(plan.required, false)
 })
+
+// 12/10: the L4 account read ran P7's cohort SQL on the learning DB while the evening decision grid was being
+// written and timed out the pipeline; on 12/09 a P7 D1 error halted the whole plan (exposure_cap 0). The account
+// uses only halt and E, so it skips P7 entirely; the new-buy sizers keep P7 and its fail-closed halt.
+test('the L4 account read skips P7: a P7 failure halts new-buy sizing but not the plan', async () => {
+  const f = l4NativeFixture()
+  try {
+    seedRisk(f)
+    f.sqls.learning.exec('DROP TABLE active8_ensemble_pointer_v1') // any P7 query now throws
+    at(f, '08:00:00')
+    const sizing = await chain(f)
+    assert.equal(sizing.halt, true, 'new-buy sizers still fail closed on P7')
+    assert.ok(sizing.triggeredLayers.includes('P7'), JSON.stringify(sizing.triggeredLayers))
+    const account = (await withPaperExecutionScope(f.ports, () =>
+      runPortfolioChecks({ paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB },
+        f.cfg, f.env.KV, deps, { newBuyScale: false }))).result
+    assert.equal(account.halt, false)
+    assert.ok(!account.triggeredLayers.includes('P7'), JSON.stringify(account.triggeredLayers))
+    assert.equal(account.newBuyNameScale, undefined)
+    assert.equal(account.targetExposurePct, P.greenTargetExposure)
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal(ctx.risk_limits.buys_halted, false)
+    assert.equal(ctx.risk_limits.exposure_cap, P.greenTargetExposure)
+  } finally { f.close() }
+})

@@ -22,7 +22,9 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   if (![twToday(),await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
-  const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV)
+  // P7 is skipped here, not just ignored: this read uses only halt and E, yet P7 put its cohort SQL (≈15s, learning
+  // DB) on the pipeline's 45s account read (12/10 timeout) and its fail-closed halt zeroed the 12/09 plan.
+  const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV,{newBuyScale:false})
   // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
   // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
   // buys only (the entry sizer applies it).

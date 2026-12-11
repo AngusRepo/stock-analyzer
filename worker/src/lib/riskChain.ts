@@ -110,12 +110,19 @@ export interface PortfolioRiskDatabases {
   learning: D1Database
 }
 
+/** `newBuyScale: false` skips the new-buy-only layers (P7) for callers that never size a new buy, such as the
+ * L4 account read: it uses only halt and E, and P7's cohort SQL must not sit on that path. The result then
+ * carries no newBuyNameScale. */
+export interface PortfolioCheckOptions { newBuyScale?: boolean }
+
 export async function runPortfolioChecks(
   db: D1Database | PortfolioRiskDatabases,
   cfg: TradingConfig,
   kv: KVNamespace | undefined,
   deps: LegacyLayerDeps,
+  options: PortfolioCheckOptions = {},
 ): Promise<AggregatedPortfolioState> {
+  const newBuyScale = options.newBuyScale !== false
   // R3 expand: S1 killSwitch (Level 1) + P8 dailyPnl (Level 2) added alongside
   // P1-P7. KV `trading:risk_config` fetched once here for all R3 checkers.
   const riskCfg = await getRiskConfig(kv)
@@ -142,7 +149,7 @@ export async function runPortfolioChecks(
       ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)
       : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps)),
     checkP6Momentum(databases.market, deps, cfg.circuit),
-    checkP7Streak(databases.learning, cfg, deps, kv),
+    newBuyScale ? checkP7Streak(databases.learning, cfg, deps, kv) : null,
     checkP8DailyPnl(databases.paper, riskCfg, deps),
   ])
 
@@ -181,7 +188,7 @@ export async function runPortfolioChecks(
   }
 
   const exposure = mergeTotalExposure(marketRisk.targetExposureCap, entries, d.maxPositionPct)
-  const newBuyNameScale = mergeNewBuyNameScale(entries, d.maxPositionPct)
+  const newBuyNameScale = newBuyScale ? mergeNewBuyNameScale(entries, d.maxPositionPct) : undefined
 
   if (triggeredLayers.length > 0) {
     console.log(
@@ -206,7 +213,7 @@ export async function runPortfolioChecks(
     accountExposureScale: exposure.scale,
     exposureInputs: exposure.inputs,
     exposureOwner: EXPOSURE_OWNER,
-    newBuyNameScale,
+    ...(newBuyNameScale === undefined ? {} : { newBuyNameScale }),
     accountRiskAsOf,
     deRiskExistingPositions: marketRisk.deRiskExistingPositions,
     marketRiskLevel: marketRisk.level,

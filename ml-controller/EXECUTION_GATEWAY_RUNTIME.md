@@ -95,6 +95,10 @@ The certificate PFX must be mounted as a Secret Manager file and
 `SHIOAJI_CERT_PATH` must point to that mounted path. It must not be injected as
 the text value of an environment variable.
 
+The general `ml-controller` service and application Cloud Run Jobs must not bind
+any `finlab-exec-shioaji-*` secrets or `SHIOAJI_CERT_PATH`; broker credentials
+remain isolated exclusively to `stockvision-execution-gateway`.
+
 ## Live unlock flags
 
 The service must remain disabled unless all shadow gates pass. Enabling needs

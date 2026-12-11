@@ -6,7 +6,7 @@ import { readL4ExecutionPlan as readL4PortfolioPlan } from './paperDailyPlanRunt
 import { resolvePositionExit, preparePositionTakeProfit, recordPositionTakeProfitFill } from './positionExitArbiter'
 import { executePaperSellBatch } from './paperSellTransaction'
 import { isPaperContinuousSession } from './paperContinuousExecution'
-import { assertL4PlanCurrentPolicy, l4TargetExitShares } from './l4PortfolioPlan'
+import { assertL4PlanCurrentPolicy, l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperExecutionScope'
 import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -1409,29 +1409,13 @@ export async function pollIntradayStopLoss(
         entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
         positionShares: Number(pos.shares), decision })
     decision = positionTakeProfit.decision
-    let l4Decision: ExitDecision | null = null
-    // Protective full exits never wait on allocator reconciliation.
-    if (!riskDecision && decision.action !== 'full_sell' && applicableL4Plan && l4CurrentNav != null) {
-      const targetInput={ plan: applicableL4Plan, symbol: pos.symbol,
-        shares: Number(pos.shares), originalShares:Number(pos.original_shares), price: currentPrice, nav: l4CurrentNav,
-        minTradeValue: cfg.position.minPositionValue ?? 30_000 }
-      const requested=l4TargetExitShares({...targetInput,rotationSatisfied:true})
-      const gate=requested>0 && applicableL4Plan.sealed_execution?.exit_rules[pos.symbol]
-        ? await checkL4RotationGate(env,{plan:applicableL4Plan,symbol:pos.symbol,reduceShares:requested,
-            positions,prices:new Map([...quoteMap].map(([s,q])=>[s,q.last])),nav:l4CurrentNav,cfg,risk:effectivePortfolioRisk})
-          .catch(error=>{console.warn('[L4Rotation] readiness unavailable; defer soft rotation',error);return {satisfied:false,reason:'readiness_unavailable',validUntilMs:undefined}})
-        : {satisfied:true,reason:'legacy_unconditional',validUntilMs:undefined}
-      const reduceShares = l4TargetExitShares({...targetInput,rotationSatisfied:gate.satisfied})
-      if(requested>0 && applicableL4Plan.sealed_execution?.exit_rules[pos.symbol] && !gate.satisfied)
-        await recordPaperExecutionEvent(env,{tradeDate:intradayToday,symbol:pos.symbol,side:'sell',eventType:'paper_order',
-          status:'pending',reason:'l4_rotation_waiting_selected_leg',source:'l4_sealed_rotation_v1',
-          detail:{plan_id:applicableL4Plan.plan_id,rule:applicableL4Plan.sealed_execution.exit_rules[pos.symbol],
-            gate,weights_unchanged:true}}).catch(error=>console.warn('[L4Rotation] telemetry unavailable',error))
-      if (reduceShares > 0) l4Decision = { action: reduceShares === pos.shares ? 'full_sell' : 'partial_sell',
-        sellShares: reduceShares, exitIntentKind: 'model_exit',
-        authorizationExpiresAtMs:gate.validUntilMs,
-        reason: `[L4Target] plan=${applicableL4Plan.plan_id};target=${applicableL4Plan.execution_review?.weights[pos.symbol] ?? applicableL4Plan.weights[pos.symbol]}` }
-    }
+    const l4Decision = await evaluateL4ExitDecision(env, {
+      tradeDate: intradayToday, symbol: pos.symbol,
+      shares: Number(pos.shares), originalShares: Number(pos.original_shares),
+      currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
+      positions, prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+      cfg, risk: effectivePortfolioRisk,
+    })
     const exitResolution = resolvePositionExit({
       positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
     })
@@ -1799,5 +1783,72 @@ export async function pollIntradayStopLoss(
     positions: positions.length,
     quoted: quoteMap.size,
     missing_symbols: missingQuotePositions.map((pos: any) => String(pos.symbol)),
+  }
+}
+
+export async function evaluateL4ExitDecision(
+  env: Bindings,
+  args: {
+    tradeDate: string
+    symbol: string
+    shares: number
+    originalShares: number
+    currentPrice: number
+    l4CurrentNav: number | null
+    applicableL4Plan: L4PortfolioPlan | null
+    riskDecision: ExitDecision | null
+    positionDecision: ExitDecision
+    positions: Array<{ symbol: string; shares: number; entry_date?: string }>
+    prices: Map<string, number>
+    cfg: TradingConfig
+    risk: CircuitBreakerState
+    checkGate?: typeof checkL4RotationGate
+    recordEvent?: typeof recordPaperExecutionEvent
+  },
+): Promise<ExitDecision | null> {
+  // Protective full exits never wait on allocator reconciliation.
+  if (args.riskDecision || args.positionDecision.action === 'full_sell' || !args.applicableL4Plan || args.l4CurrentNav == null) {
+    return null
+  }
+  const { applicableL4Plan, l4CurrentNav } = args
+  const targetInput = {
+    plan: applicableL4Plan, symbol: args.symbol,
+    shares: args.shares, originalShares: args.originalShares, price: args.currentPrice, nav: l4CurrentNav,
+    minTradeValue: args.cfg.position.minPositionValue ?? 30_000,
+  }
+  const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
+  const exitRule = applicableL4Plan.sealed_execution?.exit_rules[args.symbol]
+  const runGate = args.checkGate ?? checkL4RotationGate
+  const gate = requested > 0 && exitRule
+    ? await runGate(env, {
+        plan: applicableL4Plan, symbol: args.symbol, reduceShares: requested,
+        positions: args.positions, prices: args.prices, nav: l4CurrentNav, cfg: args.cfg, risk: args.risk,
+      }).catch(error => {
+        console.warn('[L4Rotation] readiness unavailable; defer soft rotation', error)
+        return { satisfied: false, coverage: 0, reason: 'readiness_unavailable', validUntilMs: undefined }
+      })
+    : { satisfied: true, coverage: 1, reason: 'legacy_unconditional', validUntilMs: undefined }
+  const reduceShares = l4TargetExitShares({ ...targetInput, rotationSatisfied: gate.satisfied, rotationCoverage: gate.coverage })
+  const forcedShares = exitRule?.release === 'proportional_v1'
+    ? l4TargetExitShares({ ...targetInput, rotationSatisfied: false, rotationCoverage: 0 })
+    : 0
+  if (requested > 0 && exitRule && !gate.satisfied) {
+    const emitEvent = args.recordEvent ?? recordPaperExecutionEvent
+    await emitEvent(env, {
+      tradeDate: args.tradeDate, symbol: args.symbol, side: 'sell', eventType: 'paper_order',
+      status: 'pending', reason: 'l4_rotation_waiting_selected_leg', source: 'l4_sealed_rotation_v1',
+      detail: {
+        plan_id: applicableL4Plan.plan_id, rule: exitRule,
+        gate, coverage: gate.coverage, forced_shares: forcedShares, released_shares: reduceShares,
+        weights_unchanged: reduceShares === 0,
+      },
+    }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
+  }
+  if (reduceShares <= 0) return null
+  return {
+    action: reduceShares === args.shares ? 'full_sell' : 'partial_sell',
+    sellShares: reduceShares, exitIntentKind: 'model_exit',
+    authorizationExpiresAtMs: gate.validUntilMs,
+    reason: `[L4Target] plan=${applicableL4Plan.plan_id};target=${applicableL4Plan.execution_review?.weights[args.symbol] ?? applicableL4Plan.weights[args.symbol]}`,
   }
 }

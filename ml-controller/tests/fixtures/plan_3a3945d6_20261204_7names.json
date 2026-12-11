@@ -1,0 +1,355 @@
+{
+  "account_anchor": {
+    "cash": 790652.63,
+    "order_watermark": 129,
+    "positions": [
+      {
+        "shares": 559,
+        "symbol": "2412"
+      },
+      {
+        "shares": 2346,
+        "symbol": "2543"
+      },
+      {
+        "shares": 4457,
+        "symbol": "5880"
+      },
+      {
+        "shares": 1000,
+        "symbol": "9925"
+      }
+    ],
+    "settlement": {
+      "netUnsettledSettlement": -149515.2,
+      "unsettledBuyAmount": 209051.2,
+      "unsettledSellAmount": 59536
+    }
+  },
+  "buy_cost": 0.001425,
+  "constraints": {
+    "excluded_pairs": [],
+    "exposure_cap": 0.45,
+    "exposure_groups": {
+      "cluster:c008": {
+        "cap": 0.55,
+        "effective_cap": 0.55,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "4763",
+          "5880",
+          "8932"
+        ]
+      },
+      "cluster:c018": {
+        "cap": 0.55,
+        "effective_cap": 0.55,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "1795"
+        ]
+      },
+      "cluster:c046": {
+        "cap": 0.55,
+        "effective_cap": 0.55,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "2412"
+        ]
+      },
+      "cluster:c059": {
+        "cap": 0.55,
+        "effective_cap": 0.55,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "2543"
+        ]
+      },
+      "cluster:c203": {
+        "cap": 0.55,
+        "effective_cap": 0.55,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "9925"
+        ]
+      },
+      "sector:其他": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "9925"
+        ]
+      },
+      "sector:化學工業": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "4763"
+        ]
+      },
+      "sector:建材營造": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "2543"
+        ]
+      },
+      "sector:數位雲端": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "8932"
+        ]
+      },
+      "sector:生技醫療業": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "1795"
+        ]
+      },
+      "sector:通信網路業": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "2412"
+        ]
+      },
+      "sector:金融保險業": {
+        "cap": 0.5,
+        "effective_cap": 0.5,
+        "locked_inherited_weight": 0,
+        "symbols": [
+          "5880"
+        ]
+      }
+    },
+    "max_positions": 5,
+    "membership_groups": {
+      "sector:其他": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "9925"
+        ]
+      },
+      "sector:化學工業": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "4763"
+        ]
+      },
+      "sector:建材營造": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "2543"
+        ]
+      },
+      "sector:數位雲端": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "8932"
+        ]
+      },
+      "sector:生技醫療業": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "1795"
+        ]
+      },
+      "sector:通信網路業": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "2412"
+        ]
+      },
+      "sector:金融保險業": {
+        "effective_count": 2,
+        "inherited_count": 0,
+        "max_count": 2,
+        "symbols": [
+          "5880"
+        ]
+      }
+    },
+    "min_weight": 0.03166542130083071,
+    "name_cap": 0.11842105263157895,
+    "name_caps": {}
+  },
+  "current_weights": [
+    0,
+    0.09499520838844877,
+    0.06314401661598652,
+    0,
+    0.12349118489557716,
+    0,
+    0.04164002901059238
+  ],
+  "expected_gross": [
+    0.01290350941389205,
+    0.0036431398222123474,
+    -0.0011433502726682552,
+    0.01442220993936953,
+    0.00405059638473112,
+    0.017163279246042055,
+    0.01038468911770177
+  ],
+  "locked": [],
+  "nav_at_decision": 947405.6799999999,
+  "opb": {
+    "arm_id": "base",
+    "arm_inert": false,
+    "arm_statistics": {
+      "base": {
+        "definition_digest": "f262335af0da1ee76abe127bbc0747d1c02a11a7153eeeef514673fcadc183b0",
+        "effective_digest": "71d8429a7e3acfc6282371230eb10688ec7cb1fc6df500e50f976edca82584a7",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      },
+      "conservative_diversified": {
+        "definition_digest": "ad4908ea810fd12721260d4ced6374efc18f26e4e7f3d67bf8d4b78dbcf22dca",
+        "effective_digest": "f09ef252be8b01778367bb22c5ae973f7d3d2efc0ff06154874467ff0e31fe6d",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      },
+      "diversified_all_eligible": {
+        "definition_digest": "800cc8cb5c449bc343d3d38c746f8cd2895043ecde9e4e97fa19c06d2810a5d9",
+        "effective_digest": "a92941eb102050cee17614f3f6d33aa9800646f63583e64d7111ba7b22ed9bf2",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      },
+      "diversified_alpha": {
+        "definition_digest": "2aacb6753741091a6e5975c96207fdc9889a9442c001b43c24144cb6bf763613",
+        "effective_digest": "d414dc31e7532596941c7ffa95bdcbbd9bb285d37f51c44d56f0ef7e371a6a13",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      },
+      "high_score_conservative": {
+        "definition_digest": "8b41e18c782bed7e4e27aa52b498ca6207ea4b276013921bc9ec62db7851ae80",
+        "effective_digest": "a80eeaa98802cd12878693286c44249c7470b027ce55cccae13f2ea4f6feabfe",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      },
+      "liquidity_diversified": {
+        "definition_digest": "07d5cc4862879d00f193b85ae7a5095eab56b73d266b5fe8301211952c4e3061",
+        "effective_digest": "e488357ec59c0f5d99dfc297af391175011134b1952d98752a104399bc669963",
+        "effective_samples": 0,
+        "lower_bound": null,
+        "mean": null,
+        "samples": 0,
+        "standard_error": null
+      }
+    },
+    "candidate_feature_summary": {
+      "allocation_input_field": "expected_return",
+      "allocation_input_semantic": "five_session_relative_pool_decimal",
+      "allocator_edge_quality_avg": null,
+      "allocator_edge_quality_max": null,
+      "candidate_count": 655,
+      "conditional_admission_count": 0,
+      "learning_role": "candidate_features_recorded_for_opb_reward_attribution_not_direct_order_signal",
+      "positive_edge_count": 45,
+      "positive_utility_count": 45,
+      "s12_target_quality_state_counts": {
+        "unknown": 655
+      },
+      "schema_version": "opb-candidate-feature-summary-v1"
+    },
+    "context_identity": "ff4288342e7b1ea555c03515d7aa127dfc4eab975699f875cdae3f7ff2cf9ad8",
+    "cost_objective": "entry_round_trip_v1",
+    "definition_digest": "f262335af0da1ee76abe127bbc0747d1c02a11a7153eeeef514673fcadc183b0",
+    "effective_constraints": {
+      "alpha_strength": 1,
+      "buy_cost": 0.001425,
+      "cluster_edge_threshold": null,
+      "cluster_threshold_quantile": 0.9,
+      "covariance_horizon_sessions": 5,
+      "exposure_cap": 0.45,
+      "l2_penalty": 0,
+      "max_cluster_weight": 0.55,
+      "max_positions": 5,
+      "min_weight": 0.03166542130083071,
+      "name_cap": 0.11842105263157895,
+      "risk_aversion": 2,
+      "sector_concentration_cap": 0.5,
+      "sell_cost": 0.004425,
+      "turnover_penalty": 0
+    },
+    "effective_digest": "71d8429a7e3acfc6282371230eb10688ec7cb1fc6df500e50f976edca82584a7",
+    "effective_groups": [
+      "71d8429a7e3acfc6282371230eb10688ec7cb1fc6df500e50f976edca82584a7",
+      "a80eeaa98802cd12878693286c44249c7470b027ce55cccae13f2ea4f6feabfe",
+      "a92941eb102050cee17614f3f6d33aa9800646f63583e64d7111ba7b22ed9bf2",
+      "d414dc31e7532596941c7ffa95bdcbbd9bb285d37f51c44d56f0ef7e371a6a13",
+      "e488357ec59c0f5d99dfc297af391175011134b1952d98752a104399bc669963",
+      "f09ef252be8b01778367bb22c5ae973f7d3d2efc0ff06154874467ff0e31fe6d"
+    ],
+    "enabled": true,
+    "fabricated_prior_samples": 0,
+    "hac_lag": 4,
+    "half_life_observations": 20,
+    "reward_scope": "full_information_arm_replay_paired_with_base",
+    "schema_version": "l4-opb-relative-arms-v2",
+    "status": "cold_start_base",
+    "window_observations": 60
+  },
+  "sell_cost": 0.004425,
+  "signal_date": "2026-12-04",
+  "source_plan_id": "3a3945d6757012759a3911fe7995db83926994e12ca164572ff2e18efd9d7381",
+  "symbols": [
+    "1795",
+    "2412",
+    "2543",
+    "4763",
+    "5880",
+    "8932",
+    "9925"
+  ],
+  "target_weights": {
+    "1795": 0.0765226573378009,
+    "2412": 0.09499520838844877,
+    "2543": 0,
+    "4763": 0.11842105263157895,
+    "5880": 0,
+    "8932": 0.11842105263157895,
+    "9925": 0.04164002901059238
+  },
+  "utility_parameters": {
+    "alpha_strength": 1,
+    "l2_penalty": 0,
+    "risk_aversion": 2,
+    "turnover_penalty": 0
+  }
+}

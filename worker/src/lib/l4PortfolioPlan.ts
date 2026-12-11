@@ -15,7 +15,8 @@ export interface L4PortfolioPlan {
   hmm_lineage?: import('./hmmLifecycle').HmmLineage
   sealed_execution?: {schema_version:'l4-sealed-execution-v1';rotation_mode:'selected_ready_or_filled';expiry:'retain_until_next_seal';
     exit_rules:Record<string,{mode:'unconditional'|'selected_ready_or_filled'|'retain_until_next_seal';reason:string;expiry?:string;
-      credits?:Array<{symbol:string;credit_start:number;credit_end:number}>}>}
+      credits?:Array<{symbol:string;credit_start:number;credit_end:number}>;
+      release?:'proportional_v1';forced_weight?:number;forced_constraints?:string[]}>}
   /** Execution-only overlay. It is not part of the optimizer's sealed proof. */
   execution_review?: DailyPlanReview
   execution_scope?: 'paper' | 'private_research'
@@ -59,10 +60,21 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     const policy=plan.sealed_execution
     if(policy.schema_version!=='l4-sealed-execution-v1' || policy.rotation_mode!=='selected_ready_or_filled'
       || policy.expiry!=='retain_until_next_seal') throw new Error('l4_sealed_execution_policy_invalid')
+    const validForcedConstraints = new Set(['name_cap', 'exposure_group', 'exposure_cap', 'max_positions', 'membership_count'])
     const credits=new Map<string,Array<[number,number]>>()
     for(const [symbol,rule] of Object.entries(policy.exit_rules)) {
       const held=plan.targets[symbol]
       if(!held || held.locked || held.weight>=held.current_weight || !['unconditional','selected_ready_or_filled','retain_until_next_seal'].includes(rule.mode))
+        throw new Error('l4_exit_rule_invalid')
+      if(rule.release!==undefined && (rule.release!=='proportional_v1' || rule.mode==='unconditional'))
+        throw new Error('l4_exit_rule_invalid')
+      if(rule.reason==='constraint_excess' && rule.mode!=='unconditional')
+        throw new Error('l4_exit_rule_invalid')
+      if(rule.forced_weight!==undefined && (rule.mode==='unconditional' || !amount(rule.forced_weight)
+        || rule.forced_weight<=0 || rule.forced_weight>=held.current_weight-held.weight))
+        throw new Error('l4_exit_rule_invalid')
+      if(rule.forced_constraints!==undefined && (!Array.isArray(rule.forced_constraints) || !rule.forced_constraints.length
+        || rule.forced_constraints.some(c=>typeof c!=='string' || !validForcedConstraints.has(c))))
         throw new Error('l4_exit_rule_invalid')
       if(rule.mode==='selected_ready_or_filled' && (!rule.credits?.length || rule.expiry!=='retain_until_next_seal')) throw new Error('l4_rotation_credit_missing')
       for(const credit of rule.credits ?? []) {
@@ -275,16 +287,72 @@ export function planIdFromAllocation(raw: unknown): string | null {
 
 export function l4TargetExitShares(input: {
   plan: L4PortfolioPlan; symbol: string; shares: number; price: number; nav: number; minTradeValue: number; originalShares?:number;
-  rotationSatisfied?:boolean;
+  rotationSatisfied?:boolean; rotationCoverage?:number;
 }): number {
   const p = validateL4PortfolioPlan(input.plan)
   const target = p.execution_review ? reviewedTarget(p,p.execution_review,input.symbol) : p.targets[input.symbol]
   if (!target || target.locked) return 0
   const exitRule=p.sealed_execution?.exit_rules[input.symbol]
   const riskReduced=target.weight<p.targets[input.symbol].weight
-  if(exitRule && !riskReduced && exitRule.mode!=='unconditional' && !input.rotationSatisfied) return 0
   if (!Number.isSafeInteger(input.shares) || input.shares < 0 || !amount(input.price) || input.price <= 0
     || !amount(input.nav) || input.nav <= 0) throw new Error('l4_target_exit_units_invalid')
+  if (exitRule && !riskReduced && exitRule.mode !== 'unconditional' && exitRule.release === 'proportional_v1') {
+    const rawCov = input.rotationCoverage !== undefined ? input.rotationCoverage : (input.rotationSatisfied ? 1 : 0)
+    const clampedCov = Number.isFinite(rawCov) ? Math.max(0, Math.min(1, rawCov)) : 0
+    const effCov = exitRule.mode === 'selected_ready_or_filled' ? clampedCov : 0
+    if (effCov >= 1 - 1e-9 && target.weight === 0) return input.shares
+    const anchor = p.account_anchor?.positions.find(row => row.symbol === input.symbol)
+    let ref: number
+    let refWeight: number
+    let desiredFinal: number
+    if (p.execution_review) {
+      refWeight = anchor && anchor.shares > 0 ? target.current_weight : p.targets[input.symbol].weight
+      const refShares = anchor && anchor.shares > 0 ? anchor.shares : input.originalShares
+      if (target.weight >= refWeight || !Number.isSafeInteger(refShares) || (refShares ?? 0) <= 0 || refWeight <= 0) return 0
+      ref = refShares!
+      desiredFinal = target.weight === 0 ? 0 : Math.floor(ref * target.weight / refWeight)
+    } else {
+      refWeight = target.current_weight
+      if (target.weight >= refWeight || refWeight <= 0) return 0
+      ref = (anchor && anchor.shares > 0) ? anchor.shares
+        : (Number.isSafeInteger(input.originalShares) && (input.originalShares ?? 0) > 0 ? input.originalShares! : input.shares)
+      desiredFinal = target.weight === 0 ? 0 : Math.floor(input.nav * target.weight / input.price)
+    }
+    const maxPlanReduction = Math.max(0, input.shares - desiredFinal)
+    if (maxPlanReduction <= 0) return 0
+    const totalRef = Math.max(0, ref - desiredFinal)
+    const forcedRef = exitRule.forced_weight
+      ? Math.min(totalRef, Math.ceil(ref * exitRule.forced_weight / refWeight))
+      : 0
+    const allowedSold = forcedRef + Math.floor((totalRef - forcedRef) * effCov)
+    const desiredNow = ref - allowedSold
+    let reduction = Math.min(maxPlanReduction, Math.max(0, input.shares - desiredNow))
+    const minShares = input.minTradeValue > 0 ? Math.ceil(input.minTradeValue / input.price) : 0
+    const forcedPending = forcedRef > 0 && input.shares > ref - forcedRef
+    if (forcedPending) {
+      // Wei 12/11 S5: raise forced portion to minPositionValue (30k), never exceeding total planned reduction.
+      reduction = Math.max(reduction, Math.min(maxPlanReduction, minShares))
+      const remain = input.shares - reduction
+      if (remain > 0 && remain * input.price < input.minTradeValue && desiredFinal === 0) {
+        reduction = input.shares
+      }
+      return reduction
+    }
+    if (reduction <= 0) return 0
+    if (reduction < minShares && reduction < maxPlanReduction) return 0
+    const remain = input.shares - reduction
+    if (remain > 0 && remain * input.price < input.minTradeValue) {
+      if (desiredFinal === 0) {
+        if (effCov >= 1 - 1e-9) return input.shares
+        const shrunk = Math.max(0, input.shares - minShares)
+        return shrunk >= minShares && shrunk * input.price >= input.minTradeValue ? shrunk : 0
+      }
+      const shrunk = Math.max(0, input.shares - minShares)
+      return shrunk >= minShares && shrunk * input.price >= input.minTradeValue ? shrunk : 0
+    }
+    return reduction * input.price >= input.minTradeValue || remain === 0 ? reduction : 0
+  }
+  if(exitRule && !riskReduced && exitRule.mode!=='unconditional' && !input.rotationSatisfied) return 0
   if (target.weight === 0) return input.shares
   let desiredShares: number
   if (p.execution_review) {

@@ -486,3 +486,96 @@ def test_d1b_has_a_single_kv_owner_outside_optuna():
                       root / 'worker' / 'src' / 'lib' / 'optunaConfigMerge.ts']
     assert all(p.is_file() for p in optuna_sources)
     assert [p.name for p in optuna_sources if 'arm_reference_exposure' in p.read_text()] == []
+
+
+# --- Board #579 Stage 2: 5-arm roster [base, l2_0p04, ridge, risk_tilt, ra_3p5] ------------
+
+FIVE_ARM_ROSTER = [
+    {'id': 'base'},
+    {'id': 'l2_0p04', 'l2_penalty': .04},
+    {'id': 'ridge', 'l2_penalty': .02},
+    {'id': 'risk_tilt', 'risk_aversion': 8.},
+    {'id': 'ra_3p5', 'risk_aversion': 3.5},
+]
+
+
+def test_five_arm_roster_validates_and_preserves_context_and_kept_arm_digests(monkeypatch):
+    """Replacing alpha_tilt with l2_0p04 + ra_3p5 passes validate_arms, keeps context_identity
+    (same ledger context), and preserves base/ridge/risk_tilt arm digests."""
+    from services import paired_nav_collection
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'x': 'y'})
+    old_arms = [
+        {'id': 'base'},
+        {'id': 'alpha_tilt', 'risk_aversion': .5},
+        {'id': 'ridge', 'l2_penalty': .02},
+        {'id': 'risk_tilt', 'risk_aversion': 8.},
+    ]
+    old_policy = policy(arms=old_arms, arm_reference_exposure_cap=.45, critical_value_simulations=20000)
+    new_policy = policy(arms=FIVE_ARM_ROSTER, arm_reference_exposure_cap=.45, critical_value_simulations=20000)
+    resolved_old = {a['id']: a for a in arm_policies(old_policy, {**ENVELOPE, 'exposure_cap': .2, 'name_cap': .0625})}
+    resolved_new = {a['id']: a for a in arm_policies(new_policy, {**ENVELOPE, 'exposure_cap': .2, 'name_cap': .0625})}
+
+    assert [a[0] for a in validate_arms(new_policy)] == ['base', 'l2_0p04', 'ridge', 'risk_tilt', 'ra_3p5']
+    assert context_identity(new_policy, {'l3': 1}) == context_identity(old_policy, {'l3': 1})
+    for kept in ('base', 'ridge', 'risk_tilt'):
+        assert resolved_new[kept]['definition_digest'] == resolved_old[kept]['definition_digest']
+        assert resolved_new[kept]['effective_digest'] == resolved_old[kept]['effective_digest']
+    assert resolved_new['l2_0p04']['constraints']['l2_penalty'] == pytest.approx(.04 * .45 / .2, rel=1e-15)
+    assert resolved_new['ra_3p5']['constraints']['risk_aversion'] == pytest.approx(3.5 * .45 / .2, rel=1e-15)
+
+
+def test_new_arms_move_weights_on_name_cap_saturated_book_while_alpha_tilt_stays_inert():
+    """Board #579 task 2.3: on a name-cap-saturated low-E book (where base saturates name_cap),
+    both l2_0p04 and ra_3p5 produce Δw > 0 while alpha_tilt remains Δw = 0."""
+    from services.l4_portfolio import allocate
+
+    # Low-E envelope matching prod red-light structure (E=0.20, name_cap=0.0625, min_weight=0.0316).
+    envelope = {'exposure_cap': .20, 'name_cap': .0625, 'max_positions': 5, 'min_weight': .0316,
+                'buy_cost': .00035625, 'sell_cost': .00335625}
+    arms = [
+        {'id': 'base'},
+        {'id': 'alpha_tilt', 'risk_aversion': .5},
+        {'id': 'l2_0p04', 'l2_penalty': .04},
+        {'id': 'ra_3p5', 'risk_aversion': 3.5},
+    ]
+    resolved = {a['id']: a['constraints'] for a in arm_policies(policy(arms=arms, arm_reference_exposure_cap=.45), envelope)}
+
+    # 3 strong positive-E-hat stocks whose base optimal weights all saturate name_cap=0.0625 (sum=0.1875),
+    # mirroring 2026-11-24's corner structure; stock A has elevated 5-session variance (~11% 5d vol)
+    # so base & alpha_tilt saturate name_cap while ra_3p5 and l2_0p04 both break off the corner.
+    symbols = ['A', 'B', 'C']
+    expected_gross = [0.0085, 0.0110, 0.0125]
+    covariance = np.array([
+        [0.0120, 0.0010, 0.0010],
+        [0.0010, 0.0030, 0.0005],
+        [0.0010, 0.0005, 0.0025],
+    ])
+    current = [0., 0., 0.]
+
+    def solve_arm(arm_id: str) -> dict[str, float]:
+        c = resolved[arm_id]
+        res = allocate(
+            symbols=symbols, expected_gross=expected_gross, covariance=covariance,
+            current_weights=current, exposure_cap=c['exposure_cap'], name_cap=c['name_cap'],
+            min_weight=c['min_weight'], max_positions=c['max_positions'],
+            buy_cost=c['buy_cost'], sell_cost=c['sell_cost'],
+            risk_aversion=c['risk_aversion'], l2_penalty=c['l2_penalty'],
+            alpha_strength=c['alpha_strength'], turnover_penalty=c['turnover_penalty'],
+        )
+        return res['weights']
+
+    def max_dw(w1: dict[str, float], w2: dict[str, float]) -> float:
+        return max(abs(w1[s] - w2[s]) for s in symbols)
+
+    w_base = solve_arm('base')
+    w_alpha = solve_arm('alpha_tilt')
+    w_l2 = solve_arm('l2_0p04')
+    w_ra = solve_arm('ra_3p5')
+
+    # Base saturates name_cap on all 3 names; lowering risk_aversion (alpha_tilt) cannot move it.
+    assert all(w_base[s] == pytest.approx(envelope['name_cap'], abs=1e-8) for s in symbols)
+    assert max_dw(w_alpha, w_base) <= 1e-12
+    # Both new challengers break off the saturated corner (material Δw > 0) and differ from each other.
+    assert max_dw(w_l2, w_base) > 0.005
+    assert max_dw(w_ra, w_base) > 0.005
+    assert max_dw(w_l2, w_ra) > 0.005

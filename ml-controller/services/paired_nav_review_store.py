@@ -16,6 +16,7 @@ from services.paired_nav_effect_inference import NavEffectPolicy
 from services.paired_nav_family_review import NavReviewBudget, _review_evidence
 from services.paired_nav_evidence import read_verified_nav_evidence
 from services.paired_nav_journal import Query, Writer, digest, encode, _write, _timestamp
+from services.paired_nav_population import evidence_with_explicit_empty_session_status
 
 RECORDS = 'paired_nav_review_records_v1'
 PARTS = 'paired_nav_review_parts_v1'
@@ -198,16 +199,28 @@ def record_nav_family_reviews(*, business_date: str, query: Query, writer: Write
                 if reasons:
                     waiting.append({'family_id': family_id, 'reasons': reasons})
                     continue
-            reservation = _freeze(body={'schema': 'paired-nav-review-reservation-v1',
-                'record_kind': 'reservation', 'protocol_id': budget.protocol_id,
-                'family_id': family_id, 'review_id': review_id, 'as_of_date': evidence.business_date,
-                'protocol_checksum': protocol['header']['payload_checksum'],
-                'chain_checksum': evidence.coverage['chain_checksum'],
-                'population_checksum': inventory['population_checksum'], 'family': family,
-                **({'population_snapshot_ids': list(evidence.population_snapshot_ids)}
-                    if (old_body is None or 'population_snapshot_ids' in old_body) and evidence.population_snapshot_ids else {}),
-                'review_alpha': budget.allocation(review_id), 'promotion_allowed': False},
-                query=query, writer=writer, now=clock)
+            def _reservation_body(ev, inv, fam):
+                return {'schema': 'paired-nav-review-reservation-v1',
+                    'record_kind': 'reservation', 'protocol_id': budget.protocol_id,
+                    'family_id': family_id, 'review_id': review_id, 'as_of_date': ev.business_date,
+                    'protocol_checksum': protocol['header']['payload_checksum'],
+                    'chain_checksum': ev.coverage['chain_checksum'],
+                    'population_checksum': inv['population_checksum'], 'family': fam,
+                    **({'population_snapshot_ids': list(ev.population_snapshot_ids)}
+                        if (old_body is None or 'population_snapshot_ids' in old_body) and ev.population_snapshot_ids else {}),
+                    'review_alpha': budget.allocation(review_id), 'promotion_allowed': False}
+            reservation_body = _reservation_body(evidence, inventory, family)
+            if old and digest(reservation_body) != old['payload_checksum']:
+                alt_evidence = evidence_with_explicit_empty_session_status(evidence)
+                if alt_evidence is not None:
+                    alt_inventory = json.loads(alt_evidence.population_json)
+                    alt_matches = [f for f in alt_inventory['families'] if f['family_id'] == family_id]
+                    if len(alt_matches) == 1:
+                        alt_body = _reservation_body(alt_evidence, alt_inventory, alt_matches[0])
+                        if digest(alt_body) == old['payload_checksum']:
+                            evidence, inventory, family, reservation_body = (
+                                alt_evidence, alt_inventory, alt_matches[0], alt_body)
+            reservation = _freeze(body=reservation_body, query=query, writer=writer, now=clock)
             # No statistic is evaluated for this family before read-back of its
             # immutable reservation. Sibling failures must not spend its look.
             report = _review_evidence(evidence, effect_policy=effect_policy, budget=budget,

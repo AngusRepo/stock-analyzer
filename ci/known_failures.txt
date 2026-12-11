@@ -40,4 +40,3 @@ controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materia
 controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-True] # board#235 needs-production-change (follow-up board#555)
 controller: tests.test_nav_l3_daily_publication::test_waiting_l3_continues_original_next_day_capture_and_review[True] # board#235 needs-production-change (follow-up board#555)
 controller: tests.test_l4_qrf_research::test_moments_match_full_distribution_and_forest_mean # board#235 needs-production-change
-controller: tests.test_nav_allocator_source_equivalence::test_changed_selection_policy_preserves_old_ten_sessions_without_transferring_them # board#235 needs-production-change

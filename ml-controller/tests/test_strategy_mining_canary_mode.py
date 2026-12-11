@@ -404,6 +404,21 @@ def test_centralized_d1_gcs_and_callback_guards_raise_in_canary_mode(monkeypatch
     with pytest.raises(job.CanaryWriteBlockedError, match="d1_write_blocked:batch_execute"):
         job._supersede_stale_attempt_rows("canary-1", {"candidates": {"statements": []}})
 
+    # Direct proxy bypasses (fresh instance or unpatched module proxy) MUST also hard-block in canary mode (#639 S2).
+    client_for_domain_calls: list[object] = []
+    monkeypatch.setattr(job, "client_for_domain", lambda domain: client_for_domain_calls.append(domain))
+    fresh_proxy = job._ResearchD1ClientProxy()
+    with pytest.raises(job.CanaryWriteBlockedError, match="strategy_mining_canary_d1_write_blocked:proxy_execute"):
+        fresh_proxy.execute("INSERT INTO strategy_mining_runs(run_id) VALUES (?)", ["canary-bypass"])
+    with pytest.raises(job.CanaryWriteBlockedError, match="strategy_mining_canary_d1_write_blocked:proxy_batch_execute"):
+        fresh_proxy.batch_execute([("INSERT INTO strategy_mining_runs(run_id) VALUES (?)", ["canary-bypass"])])
+    with pytest.raises(
+        job.CanaryWriteBlockedError,
+        match="strategy_mining_canary_d1_write_blocked:proxy_atomic_batch_execute",
+    ):
+        fresh_proxy.atomic_batch_execute([("INSERT INTO strategy_mining_runs(run_id) VALUES (?)", ["canary-bypass"])])
+    assert client_for_domain_calls == []
+
     # Centralized GCS upload helper and Worker callback helper also hard-block in canary mode.
     sample_file = tmp_path / "dummy.json"
     sample_file.write_text("{}", encoding="utf-8")
@@ -419,31 +434,42 @@ def test_centralized_d1_gcs_and_callback_guards_raise_in_canary_mode(monkeypatch
 
 def test_source_contract_routes_all_d1_writes_through_centralized_writer():
     source = Path(job.__file__).read_text(encoding="utf-8")
+    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    # 1. Only _StrategyMiningD1Writer may call d1_client.execute / d1_client.batch_execute.
-    writer_block = source.split("class _StrategyMiningD1Writer:", 1)[1].split("_d1_writer =", 1)[0]
-    outside_writer = source.replace(writer_block, "")
-    assert "d1_client.execute(" not in outside_writer
-    assert "d1_client.batch_execute(" not in outside_writer
-    assert source.count("_d1_writer.execute(") == 3
-    assert source.count("_d1_writer.batch_execute(") == 5
+    # 1 & 2 (Board #639 S2): AST-level enforcement for centralized D1 writer, proxy isolation, and raw client bans.
+    counts = _assert_d1_writes_routed_through_centralized_writer(
+        source,
+        filename="ml-controller/strategy_mining_job_main.py",
+        allow_writer_and_proxy=True,
+    )
+    assert counts["writer_execute"] == 3
+    assert counts["writer_batch_execute"] == 5
+    assert counts["proxy_client_for_domain"] == 4
+    modal_counts = _assert_d1_writes_routed_through_centralized_writer(
+        modal_source,
+        filename="ml-service/modal_strategy_mining_app.py",
+        allow_writer_and_proxy=False,
+    )
+    assert modal_counts == {"writer_execute": 0, "writer_batch_execute": 0, "proxy_client_for_domain": 0}
 
-    # 2. client_for_domain( may appear ONLY inside _ResearchD1ClientProxy.
-    proxy_block = source.split("class _ResearchD1ClientProxy:", 1)[1].split("d1_client =", 1)[0]
-    outside_proxy = source.replace(proxy_block, "")
-    assert "client_for_domain(" not in outside_proxy
-    assert proxy_block.count("client_for_domain(") == 3
-
-    # 3. All httpx.* usage may appear ONLY inside top-level _callback_worker_scheduler
-    #    (enforced across both strategy_mining_job_main.py and modal_strategy_mining_app.py).
+    # 3. All httpx.* usage (and S1 banned network / dynamic-import bypasses) enforced across both files.
     assert _assert_httpx_only_in_callback(
         source, filename="ml-controller/strategy_mining_job_main.py", allowed_fn="_callback_worker_scheduler"
     ) == 1
-    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
     assert _assert_httpx_only_in_callback(
         modal_source, filename="ml-service/modal_strategy_mining_app.py", allowed_fn=None
     ) == 0
+    _assert_no_disallowed_network_or_dynamic_imports(
+        source,
+        filename="ml-controller/strategy_mining_job_main.py",
+        allowed_sys_modules_store_fn="_load_alpha_miner",
+    )
+    _assert_no_disallowed_network_or_dynamic_imports(
+        modal_source,
+        filename="ml-service/modal_strategy_mining_app.py",
+        allowed_import_module_literals=frozenset({"strategy_mining_job_main"}),
+    )
 
     # 4. storage.Client( may appear ONLY inside _upload_artifacts_to_gcs or the `if not canary:` preflight block.
     storage_client_lines: list[int] = []
@@ -881,17 +907,47 @@ def _assert_query_calls_are_select_only(
                         allowed_proxy_query_fn = member
                         break
 
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
     checked = 0
     proxy_passthroughs = 0
 
     def _visit(node: ast.AST, in_proxy_query: bool) -> None:
         nonlocal checked, proxy_passthroughs
         now_in_proxy = in_proxy_query or (allowed_proxy_query_fn is not None and node is allowed_proxy_query_fn)
+        if isinstance(node, ast.Attribute) and node.attr == "query" and not now_in_proxy:
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Call) and parent.func is node):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: uncalled '.query' attribute reference disallowed ({ast.unparse(node)})"
+                )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "query"
+        ):
+            raise AssertionError(f"{filename}:{node.lineno}: getattr(..., 'query') disallowed")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "query":
             if now_in_proxy:
                 proxy_passthroughs += 1
                 if proxy_passthroughs > 1:
                     raise AssertionError(f"{filename}:{node.lineno}: unexpected extra .query() in {allow_proxy_class}")
+                is_passthrough = (
+                    len(node.args) == 1
+                    and isinstance(node.args[0], ast.Starred)
+                    and len(node.keywords) == 1
+                    and node.keywords[0].arg is None
+                )
+                if not is_passthrough:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: {allow_proxy_class}.query must pass through (*args, **kwargs)"
+                    )
             else:
                 sql_arg: ast.expr | None = None
                 if node.args:
@@ -977,11 +1033,294 @@ def _assert_httpx_only_in_callback(
                     f"{filename}:{node.lineno}: httpx reference {node.id!r} outside {allowed_fn or '<none>'}"
                 )
             allowed_refs += 1
+        elif isinstance(node, ast.Attribute) and node.attr == "httpx":
+            if not now_in_allowed:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: attribute access '.httpx' outside {allowed_fn or '<none>'}"
+                )
+            allowed_refs += 1
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "httpx"
+            and not now_in_allowed
+        ):
+            raise AssertionError(
+                f"{filename}:{node.lineno}: getattr(..., 'httpx') outside {allowed_fn or '<none>'}"
+            )
         for child in ast.iter_child_nodes(node):
             _visit(child, now_in_allowed)
 
     _visit(tree, False)
     return allowed_refs
+
+
+_BANNED_NETWORK_MODULES = ("requests", "urllib", "urllib3", "http", "aiohttp", "socket")
+_D1_WRITE_ATTRS = frozenset({
+    "execute",
+    "batch_execute",
+    "atomic_batch_execute",
+    "_post",
+    "_post_raw",
+    "_raw_batch_execute",
+    "_worker_batch_execute",
+})
+_BANNED_REFLECTION_ATTRS = _D1_WRITE_ATTRS | frozenset({"query", "httpx", "modules", "import_module"})
+
+
+def _matches_module_prefix(name: str, prefixes: tuple[str, ...]) -> str | None:
+    for prefix in prefixes:
+        if name == prefix or name.startswith(prefix + "."):
+            return prefix
+    return None
+
+
+def _assert_no_disallowed_network_or_dynamic_imports(
+    source: str,
+    *,
+    filename: str,
+    allowed_import_module_literals: frozenset[str] = frozenset(),
+    allowed_sys_modules_store_fn: str | None = None,
+) -> None:
+    """Board #639 S1: ban alternate HTTP/socket libraries, AuthorizedSession, dynamic imports, and sys.modules reads."""
+    tree = ast.parse(source, filename=filename)
+    sys_aliases: set[str] = set()
+    import_module_aliases: set[str] = set()
+    importlib_aliases: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                hit = _matches_module_prefix(alias.name, _BANNED_NETWORK_MODULES)
+                if hit is not None:
+                    raise AssertionError(f"{filename}:{node.lineno}: disallowed network import {alias.name!r}")
+                if alias.name == "google.auth.transport.requests" or alias.name.startswith("google.auth.transport.requests."):
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: import {alias.name!r} disallowed "
+                        "(only 'from google.auth.transport.requests import Request' is permitted)"
+                    )
+                if alias.name == "sys":
+                    sys_aliases.add(alias.asname or "sys")
+                elif alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            hit = _matches_module_prefix(mod, _BANNED_NETWORK_MODULES)
+            if hit is not None:
+                raise AssertionError(f"{filename}:{node.lineno}: disallowed network import from {mod!r}")
+            if mod == "google.auth.transport":
+                for alias in node.names:
+                    if alias.name in {"requests", "*"}:
+                        raise AssertionError(
+                            f"{filename}:{node.lineno}: 'from google.auth.transport import {alias.name}' disallowed"
+                        )
+            elif mod == "google.auth.transport.requests":
+                for alias in node.names:
+                    if alias.name != "Request":
+                        raise AssertionError(
+                            f"{filename}:{node.lineno}: only Request may be imported from google.auth.transport.requests "
+                            f"(got {alias.name!r})"
+                        )
+            elif mod == "importlib":
+                for alias in node.names:
+                    if alias.name == "util":
+                        continue
+                    if alias.name in {"import_module", "*"}:
+                        if not allowed_import_module_literals:
+                            raise AssertionError(f"{filename}:{node.lineno}: 'from importlib import {alias.name}' disallowed")
+                        import_module_aliases.add(alias.asname or alias.name)
+            elif mod == "sys":
+                for alias in node.names:
+                    if alias.name in {"modules", "*"}:
+                        raise AssertionError(f"{filename}:{node.lineno}: 'from sys import {alias.name}' disallowed")
+
+    allowed_store_fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if allowed_sys_modules_store_fn is not None:
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name == allowed_sys_modules_store_fn:
+                allowed_store_fn_node = top
+                break
+
+    # Track parent nodes so we can distinguish the single permitted `sys.modules[spec.name] = module` store.
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    sys_modules_stores = 0
+
+    def _is_sys_modules_attr(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == "modules"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in (sys_aliases or {"sys"})
+        )
+
+    def _visit(node: ast.AST, in_allowed_store_fn: bool) -> None:
+        nonlocal sys_modules_stores
+        now_in_store_fn = in_allowed_store_fn or (allowed_store_fn_node is not None and node is allowed_store_fn_node)
+
+        if isinstance(node, ast.Name) and node.id == "AuthorizedSession":
+            raise AssertionError(f"{filename}:{node.lineno}: AuthorizedSession disallowed")
+        if isinstance(node, ast.Attribute) and node.attr == "AuthorizedSession":
+            raise AssertionError(f"{filename}:{node.lineno}: .AuthorizedSession disallowed")
+
+        if isinstance(node, ast.Call):
+            if (isinstance(node.func, ast.Name) and node.func.id == "__import__") or (
+                isinstance(node.func, ast.Attribute) and node.func.attr == "__import__"
+            ):
+                raise AssertionError(f"{filename}:{node.lineno}: __import__() disallowed")
+
+            is_import_module_call = (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+                or (isinstance(node.func, ast.Name) and node.func.id in import_module_aliases)
+            )
+            if is_import_module_call:
+                single_literal = (
+                    len(node.args) == 1
+                    and not node.keywords
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value in allowed_import_module_literals
+                )
+                if not single_literal:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: dynamic/disallowed import_module() call: {ast.unparse(node)}"
+                    )
+
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value in _BANNED_REFLECTION_ATTRS
+            ):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: getattr(..., {node.args[1].value!r}) reflection bypass disallowed"
+                )
+
+        if _is_sys_modules_attr(node):
+            parent = parents.get(node)
+            is_allowed_store = (
+                now_in_store_fn
+                and isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent.ctx, ast.Store)
+            )
+            if is_allowed_store:
+                sys_modules_stores += 1
+                if sys_modules_stores > 1:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: unexpected extra sys.modules[...] store in {allowed_sys_modules_store_fn}"
+                    )
+            else:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: sys.modules access disallowed outside single store in "
+                    f"{allowed_sys_modules_store_fn or '<none>'}"
+                )
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, now_in_store_fn)
+
+    _visit(tree, False)
+
+
+def _assert_d1_writes_routed_through_centralized_writer(
+    source: str,
+    *,
+    filename: str,
+    allow_writer_and_proxy: bool = False,
+) -> dict[str, int]:
+    """Board #639 S2: AST enforcement that every D1 write goes through _d1_writer and no raw D1 client is imported."""
+    tree = ast.parse(source, filename=filename)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "services.d1_client" or alias.name.startswith("services.d1_client."):
+                    raise AssertionError(f"{filename}:{node.lineno}: raw import {alias.name!r} disallowed")
+                if alias.name == "services.d1_domain_client":
+                    raise AssertionError(f"{filename}:{node.lineno}: module import services.d1_domain_client disallowed")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "services.d1_client" or mod.startswith("services.d1_client."):
+                raise AssertionError(f"{filename}:{node.lineno}: 'from {mod} import ...' disallowed")
+            if mod == "services":
+                for alias in node.names:
+                    if alias.name in {"d1_client", "d1_domain_client", "*"}:
+                        raise AssertionError(f"{filename}:{node.lineno}: 'from services import {alias.name}' disallowed")
+            elif mod == "services.d1_domain_client":
+                for alias in node.names:
+                    if not allow_writer_and_proxy or alias.name not in {"D1DataDomain", "client_for_domain"}:
+                        raise AssertionError(
+                            f"{filename}:{node.lineno}: disallowed import {alias.name!r} from services.d1_domain_client"
+                        )
+
+    writer_cls: ast.ClassDef | None = None
+    proxy_cls: ast.ClassDef | None = None
+    if allow_writer_and_proxy:
+        for top in tree.body:
+            if isinstance(top, ast.ClassDef) and top.name == "_StrategyMiningD1Writer":
+                writer_cls = top
+            elif isinstance(top, ast.ClassDef) and top.name == "_ResearchD1ClientProxy":
+                proxy_cls = top
+        if writer_cls is None or proxy_cls is None:
+            raise AssertionError(f"{filename}: expected _StrategyMiningD1Writer and _ResearchD1ClientProxy classes")
+
+    counts = {"writer_execute": 0, "writer_batch_execute": 0, "proxy_client_for_domain": 0}
+
+    def _visit(node: ast.AST, in_writer: bool, in_proxy: bool) -> None:
+        now_in_writer = in_writer or (writer_cls is not None and node is writer_cls)
+        now_in_proxy = in_proxy or (proxy_cls is not None and node is proxy_cls)
+
+        if isinstance(node, ast.Name) and node.id in {"client_proxy_for_domain", "shadow_client_for_domain"}:
+            raise AssertionError(f"{filename}:{node.lineno}: {node.id!r} disallowed")
+        if isinstance(node, ast.Attribute) and node.attr in {"client_proxy_for_domain", "shadow_client_for_domain"}:
+            raise AssertionError(f"{filename}:{node.lineno}: .{node.attr} disallowed")
+
+        if isinstance(node, ast.Name) and node.id == "client_for_domain":
+            if not now_in_proxy:
+                raise AssertionError(f"{filename}:{node.lineno}: client_for_domain outside _ResearchD1ClientProxy")
+            counts["proxy_client_for_domain"] += 1
+
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value in _D1_WRITE_ATTRS
+        ):
+            raise AssertionError(
+                f"{filename}:{node.lineno}: getattr(..., {node.args[1].value!r}) D1 write reflection disallowed"
+            )
+
+        if isinstance(node, ast.Attribute) and node.attr in _D1_WRITE_ATTRS:
+            if now_in_writer or now_in_proxy:
+                pass
+            elif isinstance(node.value, ast.Name) and node.value.id == "_d1_writer" and node.attr in {
+                "execute",
+                "batch_execute",
+            }:
+                if node.attr == "execute":
+                    counts["writer_execute"] += 1
+                else:
+                    counts["writer_batch_execute"] += 1
+            else:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: D1 write attribute '.{node.attr}' must go through _d1_writer "
+                    f"(got {ast.unparse(node)})"
+                )
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, now_in_writer, now_in_proxy)
+
+    _visit(tree, False, False)
+    return counts
 
 
 def test_source_contract_query_calls_are_select_only():
@@ -1048,3 +1387,126 @@ def test_source_contract_httpx_only_in_callback():
 
     with pytest.raises(AssertionError):
         _assert_httpx_only_in_callback("import httpx\n", filename="<modal-mutation>", allowed_fn=None)
+
+
+def test_source_contract_s1_network_and_dynamic_import_guards():
+    """Board #639 S1: AST guards block alternate HTTP libs, AuthorizedSession, dynamic imports, sys.modules reads, and .httpx."""
+    job_source = Path(job.__file__).read_text(encoding="utf-8")
+    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
+
+    # Legitimate production files pass (including google.auth.transport.requests.Request, importlib.util,
+    # sys.modules[spec.name] = module inside _load_alpha_miner, and importlib.import_module("strategy_mining_job_main") in modal).
+    _assert_no_disallowed_network_or_dynamic_imports(
+        job_source,
+        filename="ml-controller/strategy_mining_job_main.py",
+        allowed_sys_modules_store_fn="_load_alpha_miner",
+    )
+    _assert_no_disallowed_network_or_dynamic_imports(
+        modal_source,
+        filename="ml-service/modal_strategy_mining_app.py",
+        allowed_import_module_literals=frozenset({"strategy_mining_job_main"}),
+    )
+
+    # Positive controls: allowed idioms pass cleanly.
+    _assert_no_disallowed_network_or_dynamic_imports(
+        "import importlib.util\nimport sys\nfrom google.auth.transport.requests import Request\n"
+        "def _load_alpha_miner():\n    sys.modules['x'] = object()\n",
+        filename="<allowed>",
+        allowed_sys_modules_store_fn="_load_alpha_miner",
+    )
+
+    # S1 bypass mutations (H5-H10, H12, H16 + variants) MUST all fail.
+    s1_bad_job_snippets = [
+        "import requests\nrequests.put('https://x')\n",
+        "from requests import post\npost('https://x')\n",
+        "import urllib.request\nurllib.request.urlopen('https://x')\n",
+        "import urllib3\n",
+        "import http.client\n",
+        "import aiohttp\n",
+        "import socket\n",
+        "from google.auth.transport.requests import AuthorizedSession\nAuthorizedSession(None).put('https://x')\n",
+        "from google.auth.transport import requests\n",
+        "def f(creds): return AuthorizedSession(creds).post('https://x')\n",
+        "import importlib\nimportlib.import_module('httpx').put('https://x')\n",
+        "from importlib import import_module\nimport_module('httpx')\n",
+        "__import__('httpx').put('https://x')\n",
+        "builtins.__import__('httpx').put('https://x')\n",
+        "import sys\nsys.modules['httpx'].put('https://x')\n",
+        "import sys\nsys.modules.get('httpx').put('https://x')\n",
+        "from sys import modules\nmodules['httpx'].put('https://x')\n",
+        "import sys\ndef _load_alpha_miner(): return sys.modules['httpx']\n",
+        "import sys\ndef other(): sys.modules['x'] = 1\n",
+        "def f(mod): return getattr(mod, 'httpx')\n",
+    ]
+    for snippet in s1_bad_job_snippets:
+        with pytest.raises(AssertionError, match="."):
+            _assert_no_disallowed_network_or_dynamic_imports(
+                snippet,
+                filename="<s1-mutation>",
+                allowed_sys_modules_store_fn="_load_alpha_miner",
+            )
+
+    # Attribute-chain .httpx (H16: services.d1_client.httpx.put(...)) blocked by httpx guard.
+    with pytest.raises(AssertionError):
+        _assert_httpx_only_in_callback(
+            "def _callback_worker_scheduler(): pass\ndef other(services): return services.d1_client.httpx.put('https://x')\n",
+            filename="<h16-mutation>",
+            allowed_fn="_callback_worker_scheduler",
+        )
+    with pytest.raises(AssertionError):
+        _assert_httpx_only_in_callback(
+            "def other(mod): return getattr(mod, 'httpx').put('https://x')\n",
+            filename="<h16-getattr-mutation>",
+            allowed_fn=None,
+        )
+    # Modal-specific S1 checks: any other import_module target or dynamic var fails.
+    for modal_bad in [
+        "import requests\nrequests.put('https://x')\n",
+        "import importlib\nimportlib.import_module('httpx')\n",
+        "import importlib\ndef f(name): return importlib.import_module(name)\n",
+    ]:
+        with pytest.raises(AssertionError):
+            _assert_no_disallowed_network_or_dynamic_imports(
+                modal_bad,
+                filename="<modal-s1-mutation>",
+                allowed_import_module_literals=frozenset({"strategy_mining_job_main"}),
+            )
+
+
+def test_source_contract_s2_d1_writer_ast_guards():
+    """Board #639 S2: AST guards block proxy-direct, alias, raw d1_client._post, and client_proxy_for_domain bypasses."""
+    base_classes = (
+        "from services.d1_domain_client import D1DataDomain, client_for_domain\n"
+        "class _ResearchD1ClientProxy:\n"
+        "    def query(self, *a, **k): return client_for_domain(D1DataDomain.RESEARCH).query(*a, **k)\n"
+        "    def execute(self, *a, **k): return client_for_domain(D1DataDomain.RESEARCH).execute(*a, **k)\n"
+        "class _StrategyMiningD1Writer:\n"
+        "    def execute(self, s): return d1_client.execute(s)\n"
+        "d1_client = _ResearchD1ClientProxy()\n"
+        "_d1_writer = _StrategyMiningD1Writer()\n"
+    )
+    # S2 bypass mutations (Q12-Q15 + variants) MUST all fail.
+    s2_bad_snippets = [
+        base_classes + "def leak(): _ResearchD1ClientProxy().execute('INSERT INTO t VALUES (1)')\n",
+        base_classes + "def leak(): _ResearchD1ClientProxy().batch_execute([('INSERT INTO t VALUES (1)', [])])\n",
+        base_classes + "def leak():\n    w = d1_client\n    w.execute('INSERT INTO t VALUES (1)')\n",
+        base_classes + "def leak():\n    w = d1_client\n    w.batch_execute([('INSERT INTO t VALUES (1)', [])])\n",
+        base_classes + "def leak(): d1_client.atomic_batch_execute([('INSERT INTO t VALUES (1)', [])])\n",
+        base_classes + "from services import d1_client as raw\ndef leak(): raw._post({'sql': 'INSERT INTO t VALUES (1)'})\n",
+        base_classes + "import services.d1_client\ndef leak(): services.d1_client._post({'sql': 'INSERT INTO t VALUES (1)'})\n",
+        base_classes + "from services.d1_domain_client import client_proxy_for_domain\ndef leak(): client_proxy_for_domain(D1DataDomain.RESEARCH).execute('INSERT')\n",
+        base_classes + "def leak(): client_for_domain(D1DataDomain.RESEARCH).execute('INSERT')\n",
+        base_classes + "def leak(): getattr(d1_client, 'execute')('INSERT')\n",
+        base_classes + "def leak(): getattr(d1_client, 'query')('INSERT')\n",
+    ]
+    for snippet in s2_bad_snippets:
+        with pytest.raises(AssertionError):
+            _assert_d1_writes_routed_through_centralized_writer(
+                snippet,
+                filename="<s2-mutation>",
+                allow_writer_and_proxy=True,
+            )
+            _assert_no_disallowed_network_or_dynamic_imports(
+                snippet,
+                filename="<s2-mutation>",
+            )

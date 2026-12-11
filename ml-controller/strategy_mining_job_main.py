@@ -31,10 +31,19 @@ class _ResearchD1ClientProxy:
         return client_for_domain(D1DataDomain.RESEARCH).query(*args, **kwargs)
 
     def execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_execute")
         return client_for_domain(D1DataDomain.RESEARCH).execute(*args, **kwargs)
 
     def batch_execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_batch_execute")
         return client_for_domain(D1DataDomain.RESEARCH).batch_execute(*args, **kwargs)
+
+    def atomic_batch_execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_atomic_batch_execute")
+        return client_for_domain(D1DataDomain.RESEARCH).atomic_batch_execute(*args, **kwargs)
 
 
 d1_client = _ResearchD1ClientProxy()

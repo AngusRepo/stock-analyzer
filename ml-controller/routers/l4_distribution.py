@@ -12,6 +12,8 @@ class ReplanRequest(BaseModel):
     veto_symbols: list[str] = Field(default_factory=list,max_length=3000)
     weight_caps: dict[str,float] = Field(default_factory=dict,max_length=3000)
     reason: str = Field(min_length=1,max_length=200)
+    inherit_source_forbidden_buys: bool = True
+    publish: bool = True
 
 @router.post('/replan')
 def replan_portfolio(request: ReplanRequest):

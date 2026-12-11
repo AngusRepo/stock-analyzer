@@ -148,6 +148,28 @@ adminControlRoutes.post('/api/internal/l4-distribution/account', async (c) => {
   return c.json(await captureL4AccountContext(c.env, body.signal_date))
 })
 
+adminControlRoutes.post('/api/internal/premarket/infra-halt-rebuild', async (c) => {
+  const authError = requireServiceToken(c)
+  if (authError) return authError
+  const body = await c.req.json<{ caller?: string; triggered_by?: string; reason?: string; trade_date?: string }>().catch(() => null)
+  const caller = String(body?.caller ?? body?.triggered_by ?? c.req.header('X-Admin-Actor') ?? '').trim()
+  const reason = String(body?.reason ?? '').trim()
+  const { PremarketRebuildError, premarketRebuildErrorPayload, rebuildPremarketAfterInfraHalt } = await import('../lib/premarketInfraHaltRebuild')
+  try {
+    const result = await rebuildPremarketAfterInfraHalt(c.env, {
+      caller,
+      reason,
+      ...(body?.trade_date ? { tradeDate: String(body.trade_date) } : {}),
+    })
+    return c.json(result)
+  } catch (error) {
+    if (error instanceof PremarketRebuildError) {
+      return c.json(premarketRebuildErrorPayload(error), error.status as 400 | 409 | 500 | 503)
+    }
+    throw error
+  }
+})
+
 adminControlRoutes.post('/api/internal/paper-native/context', async (c) => {
   const authError = requireServiceToken(c)
   if (authError) return authError

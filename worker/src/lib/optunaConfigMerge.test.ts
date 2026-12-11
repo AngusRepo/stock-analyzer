@@ -273,12 +273,15 @@ assert.throws(
   assert.deepEqual(l2Merged.updatedFields, ['circuit.drawdownScaleStart', 'L2_formula.night_drop_severe_pct'])
   assert.ok(!(COMPOSITE_OPTUNA_CONFIG_SOURCES as readonly string[]).includes('l2_sensitivity'))
 
-  // 3) Manifest locks optuna=false for both circuit.drawdownHalt and circuit.maxPositionPct
+  // 3) Manifest locks optuna=false: drawdownHalt moved to trading:risk_config.portfolio.drawdownHalt (Phase 2 #589),
+  //    and maxPositionPct stays in trading:config.fields with optuna=false.
   const manifest = JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'))
   const fields = manifest.keys['trading:config'].fields
-  assert.equal(fields['circuit.drawdownHalt'].optuna, false)
-  assert.equal(fields['circuit.drawdownHalt'].owner, 'trading:config')
-  assert.equal(fields['circuit.drawdownHalt'].default, DEFAULT_TRADING_CONFIG.circuit.drawdownHalt)
+  const riskFields = manifest.keys['trading:risk_config'].fields
+  assert.equal(fields['circuit.drawdownHalt'], undefined)
+  assert.equal(riskFields['portfolio.drawdownHalt'].optuna, false)
+  assert.equal(riskFields['portfolio.drawdownHalt'].owner, 'trading:risk_config')
+  assert.equal(riskFields['portfolio.drawdownHalt'].no_default, true)
   assert.equal(fields['circuit.maxPositionPct'].optuna, false)
   assert.equal(fields['circuit.maxPositionPct'].owner, 'trading:config')
   assert.equal(fields['circuit.maxPositionPct'].default, DEFAULT_TRADING_CONFIG.circuit.maxPositionPct)

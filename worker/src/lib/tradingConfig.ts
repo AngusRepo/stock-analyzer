@@ -160,7 +160,7 @@ export interface TradingConfig {
     maxPositionPct: number       // 正常最大單一部位佔比（預設 0.08）
     buyConfThreshold: number     // 正常買入信心門檻（預設 0.60）
     sellConfThreshold: number    // 正常賣出信心門檻（預設 0.65）
-    drawdownHalt: number         // 30 日回撤暫停閾值（預設 0.15）
+    drawdownHalt?: number        // transition only; owner = trading:risk_config.portfolio.drawdownHalt (Wei 10/28 NEW-H1e)
     drawdownReducedPosPct: number // 回撤時縮減部位（預設 0.04）
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
     // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
@@ -496,7 +496,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
     maxPositionPct: 0.08,
     buyConfThreshold: 0.60,
     sellConfThreshold: 0.65,
-    drawdownHalt: 0.15,
     drawdownReducedPosPct: 0.04,
     drawdownRaisedConf: 0.70,
     lowAccuracyThreshold: 0.45,
@@ -1360,12 +1359,32 @@ export async function setTradingConfig(
   meta?: { source?: string; push_id?: string },
   beforeWrite?: () => Promise<void>,
 ): Promise<{ snapshotId: string | null; skipped: boolean }> {
+  // Read current raw trading:config and trading:risk_config once for owner-guard checks
+  // before writing any snapshot or mutating KV (Card #589 Phase 2).
+  const stored = await kv.get(KV_KEY, 'json') as Record<string, any> | null
+  const rawRisk = await kv.get('trading:risk_config', 'json') as Record<string, any> | null
+  const riskHalt = rawRisk?.portfolio?.drawdownHalt
+  const hasRiskHalt = riskHalt !== undefined && riskHalt !== null
+  const currentHasDrawdownHalt = stored?.circuit?.drawdownHalt !== undefined && stored?.circuit?.drawdownHalt !== null
+  const candidateHasDrawdownHalt = config?.circuit?.drawdownHalt !== undefined && config?.circuit?.drawdownHalt !== null
+  if (hasRiskHalt && !currentHasDrawdownHalt && candidateHasDrawdownHalt) {
+    throw new Error('trading_config_owner_guard:circuit.drawdownHalt_moved')
+  }
+  if (hasRiskHalt || candidateHasDrawdownHalt) {
+    const { resolveDrawdownHalt } = await import('./riskChecks/p1Mdd')
+    try {
+      resolveDrawdownHalt(config?.circuit, rawRisk?.portfolio)
+    } catch (error: any) {
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new Error(`trading_config_owner_guard:${msg.replace(/^p1_/, '')}`)
+    }
+  }
+
   // 先 snapshot（讀 prev + hash compare）— main write 後面永遠跑
   let snapshotId: string | null = null
   let skipped = false
   try {
     // Hash the value actually in KV; the cache can be stale or a merged view.
-    const stored = await kv.get(KV_KEY, 'json')
     const prevHash = stored ? await hashConfig(stored as TradingConfig) : null
     const newHash = await hashConfig(config)
     if (prevHash === newHash) {
@@ -1925,12 +1944,15 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('momentum.avgVolumeLookbackDays must be an integer between 1 and 120')
   if (!isFiniteNumber(config.momentum.intradayVolumeLotSize) || config.momentum.intradayVolumeLotSize <= 0 || config.momentum.intradayVolumeLotSize > 10_000)
     errors.push('momentum.intradayVolumeLotSize must be >0 and <=10000')
-  // Cross-field: drawdownScaleStart must be < drawdownHalt (otherwise MDD formula
-  // produces NaN/Infinity due to negative denominator)
+  // Cross-field: when transition circuit.drawdownHalt is present, validate (0, 1) and
+  // drawdownScaleStart < drawdownHalt (otherwise MDD formula produces NaN/Infinity).
   const cc = config.circuit
-  if (cc.drawdownScaleStart != null && cc.drawdownHalt != null) {
-    if (cc.drawdownScaleStart >= cc.drawdownHalt)
+  if (cc.drawdownHalt !== undefined && cc.drawdownHalt !== null) {
+    if (!isFiniteNumber(cc.drawdownHalt) || cc.drawdownHalt <= 0 || cc.drawdownHalt >= 1) {
+      errors.push(`circuit.drawdownHalt (${cc.drawdownHalt}) must be in (0, 1)`)
+    } else if (cc.drawdownScaleStart != null && cc.drawdownScaleStart >= cc.drawdownHalt) {
       errors.push(`drawdownScaleStart (${cc.drawdownScaleStart}) must be < drawdownHalt (${cc.drawdownHalt})`)
+    }
   }
   // mddMultFloor sanity (FinLab formula: 0 = full halt, 1 = no scaling)
   if (cc.mddMultFloor != null && (cc.mddMultFloor < 0.05 || cc.mddMultFloor > 0.95))

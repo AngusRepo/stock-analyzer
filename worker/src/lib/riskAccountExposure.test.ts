@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { runPortfolioChecks } from './riskChain'
+import { resolveDrawdownHalt } from './riskChecks/p1Mdd'
 import { captureL4AccountContext } from './l4AccountContext'
 import { buildPortfolioDeRiskPlan } from './portfolioDeRisk'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -79,7 +80,8 @@ test('B1: a deeper P1 drawdown never raises E, through the halt', async () => {
           VALUES(1,?,?,0,?,0,0)`).run(date, nav, nav)
       const r = await chain(f)
       exposures.push([drawdown, r.targetExposurePct as number])
-      if (drawdown > f.cfg.circuit.drawdownHalt) {
+      const halt = resolveDrawdownHalt(f.cfg.circuit, RISK_CONFIG_FIXTURE.portfolio).value
+      if (drawdown > halt) {
         assert.equal(r.halt, true)
         assert.equal(r.exposureInputs?.P1, f.cfg.circuit.mddMultFloor)
         assert.equal(r.targetExposurePct, P.greenTargetExposure * f.cfg.circuit.mddMultFloor)

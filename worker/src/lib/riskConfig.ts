@@ -37,6 +37,9 @@ export interface RiskConfig {
     dailyPnlLossLimit: number               // NT$ absolute, P8
     dailyPnlLossLimitPct: number            // fraction of account equity, P8
     intradayDrawdownHalt: number            // fraction, P9 (peak-to-trough intraday)
+    // 30-day rolling drawdown P1 halt threshold (distinct from P9 intradayDrawdownHalt);
+    // KV-owned with no program default, written by l4-policy-drawdown-halt-owner-move-v1 (Wei 10/28 NEW-H1e).
+    drawdownHalt?: number
     marketShockOrangePct: number            // fraction, one-day TWII shock overlay
     marketShockRedPct: number               // fraction, one-day TWII severe shock overlay
     marketShockBlackPct: number             // fraction, one-day TWII emergency halt

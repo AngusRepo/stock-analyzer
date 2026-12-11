@@ -89,8 +89,9 @@ def test_risk_params_objective_uses_injected_drawdown_halt():
 )
 def test_run_risk_params_fails_closed_when_owner_drawdown_halt_unavailable(monkeypatch, bad_config):
     from routers import optuna
-    from services import trading_config_loader
+    from services import kv_client, trading_config_loader
 
+    monkeypatch.setattr(kv_client, "get_json", lambda key, default=None, timeout=30.0, strict=False: None)
     monkeypatch.setattr(
         trading_config_loader,
         "load_merged_trading_config_with_contract",
@@ -109,15 +110,16 @@ def test_run_risk_params_fails_closed_when_owner_drawdown_halt_unavailable(monke
         optuna.run_risk_params(optuna.OptunaReq(push_kv=False, dry_run=True))
 
     assert exc.value.status_code == 409
-    assert exc.value.detail == "drawdown_halt_owner_unavailable"
+    assert str(exc.value.detail).startswith("drawdown_halt_owner_unavailable")
     assert pnl_called is False
 
 
 def test_run_risk_params_forwards_live_drawdown_halt_from_trading_config(monkeypatch):
     from routers import optuna
-    from services import trading_config_loader
+    from services import kv_client, trading_config_loader
     import optuna_risk_params  # type: ignore
 
+    monkeypatch.setattr(kv_client, "get_json", lambda key, default=None, timeout=30.0, strict=False: {"portfolio": {}})
     monkeypatch.setattr(
         trading_config_loader,
         "load_merged_trading_config_with_contract",

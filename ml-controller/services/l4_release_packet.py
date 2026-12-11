@@ -182,7 +182,7 @@ def prepare_policy_fees_packet(*,raw_config,merged_config,risk_config,fees_field
 
 POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4-policy-risk-packet-v1',
     'l4-policy-opb-packet-v1','l4-policy-fees-packet-v1','l4-policy-allocation-packet-v1',
-    'l4-policy-circuit-scales-packet-v1')
+    'l4-policy-circuit-scales-packet-v1','l4-policy-drawdown-halt-packet-v1')
 
 
 def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_reference):
@@ -295,5 +295,35 @@ def prepare_policy_circuit_scales_packet(*,raw_config,merged_config,risk_config,
         'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
         'approved_policy_identity':activation['next_policy_identity'],
         'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_drawdown_halt_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):
+    """A link that moves circuit.drawdownHalt from trading:config to trading:risk_config.portfolio.drawdownHalt.
+
+    Writes trading:risk_config first and trading:config second (rollback reverses the order) so any
+    intermediate state has equal values on both keys and remains valid under the transition resolver.
+    """
+    from services.l4_policy_activation import drawdown_halt_move_document
+    from services.paired_nav_journal import digest as approval_digest
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_drawdown_halt_raw_policy_not_merged_policy')
+    activation,next_merged,next_risk=drawdown_halt_move_document(merged_config,risk_config,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw=deepcopy(raw_config)
+    raw_circuit=next_raw.get('circuit')
+    if not isinstance(raw_circuit,dict) or 'drawdownHalt' not in raw_circuit:
+        raise ValueError('l4_policy_drawdown_halt_raw_missing')
+    if raw_circuit['drawdownHalt']!=activation['moved_value']:
+        raise ValueError('l4_policy_drawdown_halt_raw_mismatch')
+    del raw_circuit['drawdownHalt']
+    return {'schema_version':'l4-policy-drawdown-halt-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':next_risk,
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(next_risk),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:risk_config','trading:config'],'rollback_order':['trading:config','trading:risk_config'],
         'engineering_receipt':deepcopy(engineering_receipt),
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}

@@ -786,19 +786,22 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
     except ImportError as e:
         raise HTTPException(500, f"optuna_risk_params import failed: {e}")
 
-    # Fail closed before loading daily PnL: drawdownHalt is owned by trading:config, never defaulted or searched.
+    # Fail closed before loading daily PnL: drawdownHalt is owned by trading:risk_config.portfolio.drawdownHalt
+    # (transition fallback to trading:config.circuit.drawdownHalt), never defaulted or searched.
+    from services import kv_client
+    from services.position_risk_owner import RISK_CONFIG_KEY, resolve_drawdown_halt
     from services.trading_config_loader import load_merged_trading_config_with_contract
     cfg_result = load_merged_trading_config_with_contract()
+    try:
+        risk_cfg = kv_client.get_json(RISK_CONFIG_KEY, default=None, strict=True)
+    except Exception as e:
+        raise HTTPException(409, f"drawdown_halt_owner_unavailable:{e}")
     circuit_cfg = (cfg_result.config or {}).get("circuit")
-    raw_halt = circuit_cfg.get("drawdownHalt") if isinstance(circuit_cfg, dict) else None
-    if (
-        isinstance(raw_halt, bool)
-        or not isinstance(raw_halt, (int, float))
-        or not math.isfinite(float(raw_halt))
-        or not (0 < float(raw_halt) < 1)
-    ):
-        raise HTTPException(409, "drawdown_halt_owner_unavailable")
-    drawdown_halt = float(raw_halt)
+    portfolio_cfg = risk_cfg.get("portfolio") if isinstance(risk_cfg, dict) else None
+    try:
+        drawdown_halt, drawdown_halt_source = resolve_drawdown_halt(circuit_cfg, portfolio_cfg)
+    except ValueError as e:
+        raise HTTPException(409, f"drawdown_halt_owner_unavailable:{e}")
 
     # Phase 1.5: 改用 paper_daily_snapshots.pnl_pct 作為 daily returns
     policy = OptunaRoutePolicy.from_env()
@@ -810,7 +813,7 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
     if len(trade_returns) < policy.risk_min_daily_returns:
         raise HTTPException(400, f"Insufficient daily returns: {len(trade_returns)}")
 
-    logger.info(f"[Optuna/risk_params] {len(trade_returns)} daily returns (drawdown_halt={drawdown_halt})")
+    logger.info(f"[Optuna/risk_params] {len(trade_returns)} daily returns (drawdown_halt={drawdown_halt}, source={drawdown_halt_source})")
     result = search_risk_params(trade_returns, drawdown_halt=drawdown_halt)
     best = result.get("best_params", {})
 
@@ -825,7 +828,7 @@ def run_risk_params(req: OptunaReq = Body(default=OptunaReq())):
         "status": "completed",
         "source": "risk_params",
         "best_params": best,
-        "drawdown_halt_source": "trading:config.circuit.drawdownHalt",
+        "drawdown_halt_source": drawdown_halt_source,
         "push": push_response,
     }
 

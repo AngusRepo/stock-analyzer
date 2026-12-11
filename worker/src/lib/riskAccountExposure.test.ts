@@ -162,7 +162,13 @@ for (const [name, level, score, stops, p7, alignment, E] of B2_CASES) {
       assert.equal(r.halt, false)
       assert.ok(Math.abs((r.targetExposurePct as number) - E) < 1e-12, String(r.targetExposurePct))
       const single = RISK_CONFIG_FIXTURE.position.maxSingleNamePct
-      const expected = Math.min(single, single / P.greenTargetExposure * E)
+      const rawExpected = Math.min(single, single / P.greenTargetExposure * E)
+      // Wei 12/11 (board#602): when E*NAV >= minPositionValue and rawCap*NAV < minPositionValue (RED and P5: E=0.10),
+      // name_cap raises to min(minPositionValue/NAV, E, single) so the plan buys/keeps fewer names instead of 0.
+      const minTrade = f.cfg.position.minPositionValue
+      const expected = rawExpected * ctx.nav < minTrade && E * ctx.nav >= minTrade
+        ? Math.min(minTrade / ctx.nav, E, single)
+        : rawExpected
       assert.equal(ctx.risk_limits.buys_halted, false)
       assert.ok(Math.abs(ctx.risk_limits.name_cap - expected) < 1e-12, `${name}: name_cap ${ctx.risk_limits.name_cap} != ${expected}`)
       assert.ok(ctx.risk_limits.name_cap <= single)

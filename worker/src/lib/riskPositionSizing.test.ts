@@ -53,9 +53,14 @@ for (const bad of [0, Number.NaN, null, 'x'])
   near(cap(0.95, { newBuyScale: 1, ...floor }), 0.25, 'P7 not fired: unchanged')
   assert.equal(cap(0.20, { newBuyScale: 0.3, halt: true, ...floor }), 0, 'halt stays 0')
   assert.equal(cap(0, { newBuyScale: 0.3, ...floor }), 0, 'E 0 stays 0')
+  // Wei 12/11 (board#602): E .10 x NAV (~94.9k) >= 30k while raw cap (~25.0k) < 30k -> raise to 30k/NAV (fewer names),
+  // and P7 floors at the same 30k/NAV without mutual amplification; when E x NAV < 30k (E .02 -> ~19.0k), return 0.
   const thin = cap(0.10, { newBuyScale: 0.3, ...floor })
-  assert.ok(cap(0.10) * nav < min, 'E .10 without P7 is ~25.0k: E already puts it under the minimum')
-  near(thin, share * 0.10 * 0.3, 'E .10: no floor, the new buy stays under the minimum (allocator_budget_below_min)')
+  assert.ok(cap(0.10) * nav < min, 'E .10 raw share*E*NAV is ~25.0k, under the minimum')
+  assert.ok(thin * nav >= min && thin * nav < min + 1e-6, `E .10 x P7 floors at 30k/NAV: ${thin * nav}`)
+  assert.equal(cap(0.10, floor), thin, 'E .10 without/with P7 give the exact same 30k/NAV (no mutual amplification)')
+  assert.equal(cap(0.02, floor), 0, 'E .02 (~19.0k < 30k): cannot afford one name -> 0')
+  assert.equal(cap(0.02, { newBuyScale: 0.3, ...floor }), 0, 'E .02 + P7: stays 0')
   for (const bad of [{ minPositionValue: 0, nav }, { minPositionValue: min, nav: 0 }, { minPositionValue: Number.NaN, nav },
     { minPositionValue: min, nav: null }])
     near(cap(0.20, { newBuyScale: 0.3, newBuyMinValue: bad }), share * 0.20 * 0.3, `invalid floor inputs leave P7 as is: ${JSON.stringify(bad)}`)

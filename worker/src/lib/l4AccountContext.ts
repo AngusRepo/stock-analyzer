@@ -114,6 +114,7 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
         greenTargetExposure: risk.portfolio.greenTargetExposure,
         totalExposure: cb.targetExposurePct,
         halt: false,
+        newBuyMinValue: { minPositionValue: cfg.position.minPositionValue, nav },
       })
   const riskLimits = {
     exposure_cap: exposureCap,

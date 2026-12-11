@@ -821,6 +821,9 @@ async def _run() -> int:
             )
             status = str(result.get("status") or "").lower()
             continuation_max_attempts = continuation_limit(result)
+            if result.get('materialization_owner') == 'r33_monthly_candidate' and status == 'failed':
+                # Candidate-only: a failed R33 step is terminal with its own code, ahead of the FU2 guard.
+                raise RuntimeError(f"r33_monthly_candidate_failed:{result.get('reason') or 'no_reason'}")
             if status == "failed" or (result.get("dependency_retry_required")
                                       and status not in WORKER_CONTINUED_LIFECYCLE_STATUSES):
                 # FU2: "triggered" is only a retry when the Worker continues this lifecycle
@@ -847,10 +850,10 @@ async def _run() -> int:
             elif status == 'blocked':
                 # Missing morning-owned plan cannot be repaired by this job.
                 raise RuntimeError(f"oof_daily_blocked:{result.get('reason')}:awaiting=paper_plan_activation")
-            elif result.get('materialization_owner') == 'r33_monthly_candidate' and status in {'failed', 'materialized'}:
-                # Candidate-only: a failed OOF check is terminal; success needs the sealed bundle and fresh OOF.
+            elif result.get('materialization_owner') == 'r33_monthly_candidate' and status == 'materialized':
+                # Candidate-only: success needs the sealed bundle and fresh OOF.
                 bundle = result.get('r33_candidate_bundle') or {}
-                if status == 'failed' or bundle.get('status') != 'sealed' or not bundle.get('checksum'):
+                if bundle.get('status') != 'sealed' or not bundle.get('checksum'):
                     raise RuntimeError(f"r33_monthly_candidate_failed:{result.get('reason') or 'bundle_not_sealed'}")
                 freshness = _oof_freshness_evidence(result)
                 if freshness["status"] != "fresh":

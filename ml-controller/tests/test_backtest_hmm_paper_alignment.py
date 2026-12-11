@@ -480,7 +480,8 @@ def test_the_research_snapshot_freezes_every_hmm_observation(monkeypatch):
     asked = []
     monkeypatch.setattr(backtest_state, 'load_regime_observations',
                         lambda end, client=None: asked.append((end, client)) or rows)
-    monkeypatch.setattr(e, '_write_compute_snapshot', lambda **kw: kw)
+    from test_dataset_snapshot_streaming_export import CapturingComputeWriter
+    monkeypatch.setattr(e, '_open_compute_writer', CapturingComputeWriter)
     req = e.DatasetSnapshotExportRequest(business_date='2026-08-19', start_date='2026-08-14', end_date='2026-08-19',
                                          include_signals=True)
     result = e.export_backtest_dataset_snapshot(req)

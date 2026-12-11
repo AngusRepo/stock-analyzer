@@ -4154,9 +4154,10 @@ async function loadStrategyReplacementGateSummary(
 export async function buildStrategyLearningSummary(
   db: D1Database,
   date: string,
+  options: { loadDecisionEvidenceHealth?: (db: D1Database, date: string) => Promise<StrategyDecisionEvidenceHealth> } = {},
 ): Promise<StrategyLearningSummary> {
   const { specs, source } = await listStrategySpecsForLearning(db)
-  const decisionEvidenceHealth = await loadStrategyDecisionEvidenceHealth(db, date)
+  const decisionEvidenceHealth = await (options.loadDecisionEvidenceHealth ?? loadStrategyDecisionEvidenceHealth)(db, date)
   const latestUnavailableReasonDate = decisionEvidenceHealth.latest_valid_date
   const latestUnavailableReasonRows = latestUnavailableReasonDate
     ? (await db.prepare(`

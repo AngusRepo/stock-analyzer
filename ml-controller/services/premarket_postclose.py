@@ -91,6 +91,10 @@ def read_work(uri, *, client=None, now=None):
         raise ValueError('postclose_input_checksum_changed')
     return work
 
+def postclose_producer_run_id(run_id, redispatch):
+    if type(redispatch) is not int or redispatch<0:raise ValueError('postclose_redispatch_invalid')
+    return run_id+':postclose'+(f':r{redispatch}' if redispatch else '')
+
 def dispatch_one(uri, *, jobs_client, client=None, now=None):
     work=read_work(uri,client=client,now=now)
     source=os.environ.get('STOCKVISION_SOURCE_SHA','').strip()
@@ -100,33 +104,41 @@ def dispatch_one(uri, *, jobs_client, client=None, now=None):
     claim=b.blob(key.rsplit('/',1)[0]+'/dispatch.json')
     identity={'work_checksum':work['checksum'],'run_id':work['run_id'],'run_date':work['signal_date']}
     required={'PIPELINE_PREMARKET_POSTCLOSE_WORK_URI':uri}
+    redispatch=0;recovery_of=None
     try:
-        claim.upload_from_string(owner.json_bytes({**identity,'status':'dispatching'}),if_generation_match=0)
+        claim.upload_from_string(owner.json_bytes({**identity,'status':'dispatching','redispatch':0}),if_generation_match=0)
     except PreconditionFailed:
+        claim.reload();gen=claim.generation
         old=json.loads(claim.download_as_bytes())
         if any(old.get(k)!=v for k,v in identity.items()):raise ValueError('postclose_dispatch_identity_changed')
+        prior=0 if 'redispatch' not in old else old['redispatch']
+        if type(prior) is not int or prior<0:raise ValueError('postclose_redispatch_invalid')
         observed=jobs_client.pipeline_execution_status(run_date=work['signal_date'],run_id=work['run_id'],
             execution_name=old.get('execution_name',''),required_env=required)
         if (old.get('execution_name') and observed.get('execution_name')==old['execution_name']
                 and observed.get('state')=='failed'):
-            claim.reload()
+            redispatch=prior+1;recovery_of=old['execution_name']
             claim.upload_from_string(owner.json_bytes({**identity,'status':'dispatching',
-                'recovery_of':old['execution_name']}),if_generation_match=claim.generation)
+                'recovery_of':recovery_of,'redispatch':redispatch}),if_generation_match=gen)
         else:
             if not old.get('execution_name') and observed.get('execution_name'):
-                old={**identity,'status':'dispatched','execution_name':observed['execution_name']}
-                claim.reload();claim.upload_from_string(owner.json_bytes(old),if_generation_match=claim.generation)
+                old={**identity,'status':'dispatched','execution_name':observed['execution_name'],'redispatch':prior,
+                     **({'recovery_of':old['recovery_of']} if old.get('recovery_of') else {})}
+                claim.upload_from_string(owner.json_bytes(old),if_generation_match=gen)
             return {**old,'observed_state':observed.get('state','unknown'),
                     'status':old['status'] if old.get('execution_name') else 'reconciliation_required'}
+    producer_run_id=postclose_producer_run_id(work['run_id'],redispatch)
     env={**required,'PIPELINE_RUN_DATE':work['signal_date'],'PIPELINE_PARENT_RUN_ID':work['run_id'],
          'DATASET_SNAPSHOT_RUN_DATE':work['signal_date'],
          'DATASET_SNAPSHOT_PARENT_RUN_ID':work['run_id'],
-         'DATASET_SNAPSHOT_PRODUCER_RUN_ID':work['run_id']+':postclose',
+         'DATASET_SNAPSHOT_PRODUCER_RUN_ID':producer_run_id,
          'DATASET_SNAPSHOT_INPUT_ONLY':'0','PIPELINE_PREMARKET_POSTWRITE_INPUT_GCS_URI':'',
          'DATASET_SNAPSHOT_QUERY_WORKERS':str(EXPORT_QUERY_WORKERS),
          'DATASET_SNAPSHOT_EXPORT_QUIET_DEADLINE':export_quiet_deadline(work['trade_date'])}
     execution=jobs_client.run_job(env_overrides=env,reject_if_running=False,expected_source_sha=source)
-    result={**identity,'status':'dispatched','execution_name':execution.execution_name}
+    result={**identity,'status':'dispatched','execution_name':execution.execution_name,
+            'redispatch':redispatch,'producer_run_id':producer_run_id,
+            **({'recovery_of':recovery_of} if recovery_of else {})}
     claim.reload();claim.upload_from_string(owner.json_bytes(result),if_generation_match=claim.generation)
     return result
 

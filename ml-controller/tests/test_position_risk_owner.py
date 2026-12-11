@@ -379,7 +379,7 @@ def test_research_causal_configuration_carries_the_owner_cap(monkeypatch):
 
 
 def test_l2_route_logs_the_dims_it_searches_without_retired_ones(monkeypatch, caplog):
-    # A KV space that still lists retired confidence thresholds logs only the searched dims.
+    # A KV space that still lists retired confidence thresholds or risk-owner limits logs only the searched dims.
     import logging
     from routers import optuna
     space = {'dims': [{'name': 'sellConfThreshold', 'path': 'circuit.sellConfThreshold', 'type': 'uniform',
@@ -387,7 +387,11 @@ def test_l2_route_logs_the_dims_it_searches_without_retired_ones(monkeypatch, ca
                       {'name': 'buyConfThreshold', 'path': 'circuit.buyConfThreshold', 'type': 'uniform',
                        'low': .5, 'high': .75},
                       {'name': 'drawdownHalt', 'path': 'circuit.drawdownHalt', 'type': 'uniform',
-                       'low': .08, 'high': .25}]}
+                       'low': .08, 'high': .25},
+                      {'name': 'maxPositionPct', 'path': 'circuit.maxPositionPct', 'type': 'uniform',
+                       'low': .04, 'high': .12},
+                      {'name': 'drawdownScaleStart', 'path': 'circuit.drawdownScaleStart', 'type': 'uniform',
+                       'low': .01, 'high': .08}]}
     loaded(monkeypatch, {**POST_P1, 'optuna_l2': {'search_space': space}})
     kv(monkeypatch, RISK)
     from services import research_data_access
@@ -404,7 +408,11 @@ def test_l2_route_refuses_a_kv_space_with_only_retired_dims(monkeypatch):
     # Searching the defaults instead would widen what the KV owner chose.
     from routers import optuna
     space = {'dims': [{'name': 'buyConfThreshold', 'path': 'circuit.buyConfThreshold', 'type': 'uniform',
-                       'low': .5, 'high': .75}]}
+                       'low': .5, 'high': .75},
+                      {'name': 'drawdownHalt', 'path': 'circuit.drawdownHalt', 'type': 'uniform',
+                       'low': .08, 'high': .25},
+                      {'name': 'maxPositionPct', 'path': 'circuit.maxPositionPct', 'type': 'uniform',
+                       'low': .04, 'high': .12}]}
     loaded(monkeypatch, {**POST_P1, 'optuna_l2': {'search_space': space}})
     kv(monkeypatch, RISK)
     captured = {}

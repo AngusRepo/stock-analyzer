@@ -9,6 +9,24 @@
         "alphaFramework.allocation.opbArmPrior"
       ],
       "fields": {
+        "circuit.drawdownHalt": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(drawdownScaleStart, 1)",
+          "default": 0.15,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "P1 30-day rolling drawdown halt threshold (Wei 10/28 NEW-H1e, Card #132 Phase 1). Owned by human risk policy: removed from Optuna search spaces (optuna_l2_sensitivity, optuna_risk_params) and stripped by optunaConfigMerge on any Optuna push. Stays in trading:config.circuit for Phase 1 so the Paper grant config identity is unchanged; KV migration to trading:risk_config happens in Phase 2 (#589)."
+        },
+        "circuit.maxPositionPct": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "[0.01, 0.50]",
+          "default": 0.08,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "Single-position maximum portfolio weight limit (Wei 10/28 NEW-H1e, Card #132 Q1=A Phase 1). Owned by human risk policy: removed from Optuna search spaces (optuna_risk_params, optuna_l2_sensitivity RISK_OWNER_PATHS) and stripped by optunaConfigMerge on any Optuna push. Stays in trading:config.circuit for Phase 1 so the Paper grant config identity is unchanged; KV migration to trading:risk_config happens in Phase 2 (#589)."
+        },
         "circuit.lossGuard": {
           "owner": "trading:config",
           "type": "object",

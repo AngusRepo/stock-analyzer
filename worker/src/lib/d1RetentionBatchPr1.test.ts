@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
+import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
+import { buildAdminWorkerDomainTaskMap } from './adminTriggerWorkerDomainTasks'
 import {
   AUDIT_JSON_ARCHIVE_CONFIRM_PHRASE,
   AUDIT_JSON_CORE_DAILY_RECO_GATE_KEY,
@@ -1054,23 +1056,70 @@ test('F5: Wei W-14 "已封存" & C-1 pointer rendering across daily_recommendati
     const archivedIds = await loadArchivedPendingBuyItemIds(wrapSqlite(paper), [10, 11])
     assert.deepEqual([...archivedIds], [10])
 
-    // 3. W-14 O-1 funnel & P-2 pending_buy_runs / paper_execution_events drained cutoff detection.
+    // 3. W-14 O-1 funnel & P-2 pending_buy_runs / paper_execution_events drained cutoff detection
+    //    via REAL runRetentionHotWindowDrain executions (no hand-inserted ledger rows!).
+    const insSess = market.prepare('INSERT INTO market_trading_sessions(session_date, source, sample_size) VALUES (?, ?, 100)')
+    for (let i = 0; i < 120; i++) {
+      insSess.run(new Date(Date.parse('2026-06-01T00:00:00Z') + i * 86_400_000).toISOString().slice(0, 10), 'test')
+    }
     ops.exec(`
-      INSERT INTO data_retention_runs(run_id, policy_id, business_date, status, deleted_rows, archived_rows, scrubbed_rows) VALUES
-        ('dr-o1', 'ops_funnel_hot_v1', '2026-12-10', 'success', 50, 50, 0),
-        ('dr-p2', 'paper_process_hot_v1', '2026-12-10', 'success', 30, 30, 0);
-      INSERT INTO data_retention_run_items(run_id, dataset_id, status, deleted_rows, archived_rows, scrubbed_rows, evidence_json, completed_at) VALUES
-        ('dr-o1', 'hot-drain:ops_funnel_hot_v1:screener_funnel_items', 'success', 50, 50, 0, '{"cutoff_date":"2026-07-01"}', '2026-12-10 16:00:00'),
-        ('dr-p2', 'hot-drain:paper_process_hot_v1:paper_execution_events', 'success', 30, 30, 0, '{"cutoff_date":"2026-07-01"}', '2026-12-10 16:00:00');
+      INSERT INTO screener_funnel_runs(run_id, date, status) VALUES ('run-f5-old', '2026-02-01', 'success');
+      INSERT INTO screener_funnel_items(run_id, date, symbol, stage, decision, reason_code, evidence) VALUES
+        ('run-f5-old', '2026-02-01', '2330', 'universe', 'pass', 'ok', '{}'),
+        ('run-f5-old', '2026-02-01', '2330', 'final_selection', 'selected', 'ok', '{}');
+      UPDATE data_retention_dataset_gates SET status='active', action='archive_delete'
+       WHERE (policy_id='ops_funnel_hot_v1' AND dataset_id='screener_funnel_items')
+          OR (policy_id='paper_process_hot_v1' AND dataset_id IN ('pending_buy_runs', 'paper_execution_events'));
     `)
+    paper.exec(`
+      INSERT INTO pending_buy_runs(id, trade_date, status) VALUES (20, '2026-02-01', 'ready');
+      INSERT INTO paper_execution_events(account_id, trade_date, symbol, event_type, status, reason, detail_json)
+      VALUES (1, '2026-02-01', '2330', 'finlab_preview', 'warning', 'stale', '{}');
+    `)
+    const drainEnv = {
+      MULTI_D1_ACTIVE_DOMAINS: 'ops,paper,market',
+      MULTI_D1_STRICT: 'true',
+      OPS_DB: wrapSqlite(ops),
+      PAPER_DB: wrapSqlite(paper),
+      MARKET_DB: wrapSqlite(market),
+      ARTIFACTS: createMemoryR2(),
+    } as any
+    const o1Drain = await runRetentionHotWindowDrain(drainEnv, {
+      businessDate: '2026-10-01',
+      policyIds: [OPS_FUNNEL_DRAIN_POLICY_ID],
+      datasetIds: ['screener_funnel_items'],
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(o1Drain.status, 'success')
+    assert.equal(o1Drain.deleted_rows, 1)
+
+    const p2Drain = await runRetentionHotWindowDrain(drainEnv, {
+      businessDate: '2026-10-01',
+      policyIds: [PAPER_PROCESS_DRAIN_POLICY_ID],
+      datasetIds: ['pending_buy_runs', 'paper_execution_events'],
+      confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+    })
+    assert.equal(p2Drain.status, 'success')
+    assert.equal(p2Drain.deleted_rows, 2)
+
     const funnelOld = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'ops_funnel_hot_v1', 'screener_funnel_items', '2026-02-01')
     assert.equal(funnelOld.archived, true)
     assert.equal(funnelOld.status_label, '已封存')
+    assert.ok(funnelOld.archived_before_date && funnelOld.archived_before_date > '2026-02-01')
     const funnelHot = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'ops_funnel_hot_v1', 'screener_funnel_items', '2026-11-01')
     assert.equal(funnelHot.archived, false)
+
+    const runsOld = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'paper_process_hot_v1', 'pending_buy_runs', '2026-02-01')
+    assert.equal(runsOld.archived, true)
+    assert.equal(runsOld.status_label, '已封存')
+    const runsHot = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'paper_process_hot_v1', 'pending_buy_runs', '2026-11-01')
+    assert.equal(runsHot.archived, false)
+
     const alertOld = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'paper_process_hot_v1', 'paper_execution_events', '2026-02-01')
     assert.equal(alertOld.archived, true)
     assert.equal(alertOld.status_label, '已封存')
+    const alertHot = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'paper_process_hot_v1', 'paper_execution_events', '2026-11-01')
+    assert.equal(alertHot.archived, false)
 
     // 4. W-14 MK-6a sector_flow & sector_flow_stocks old-date floor detection.
     market.exec(`
@@ -1164,5 +1213,81 @@ test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped
     assert.equal(resSat.guard.reason, 'weekend_no_evening_chain')
   } finally {
     ops.close()
+  }
+})
+
+test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain defers with 0 deletes while evening-chain is running and drains once closed', async () => {
+  const ops = loadDomainDb('ops')
+  const market = loadDomainDb('market')
+  mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T15:40:00Z') }) // Tue 2026-12-22 23:40 TW
+  try {
+    const insSess = market.prepare('INSERT INTO market_trading_sessions(session_date, source, sample_size) VALUES (?, ?, 100)')
+    for (let i = 0; i < 120; i++) {
+      insSess.run(new Date(Date.parse('2026-08-25T00:00:00Z') + i * 86_400_000).toISOString().slice(0, 10), 'test')
+    }
+    market.exec(`
+      INSERT INTO sector_flow(date, sector, foreign_net, trust_net, total_net) VALUES
+        ('2026-02-01', 'semiconductor', 100, 50, 150),
+        ('2026-12-22', 'semiconductor', 200, 60, 260);
+    `)
+    ops.exec(`
+      UPDATE data_retention_dataset_gates SET status='active', action='archive_delete'
+        WHERE policy_id='market_short_hot_v1' AND dataset_id='sector_flow';
+      INSERT INTO scheduler_execution_tickets_v1
+        (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
+         ticket_kind, status, status_authority, payload_checksum, expires_at)
+      VALUES ('ec-route-1', 'dk-ec-route-1', 'ec-route-1', 'evening-chain', 'evening-chain', '2026-12-22', 'run-ec-route-1', 'a1',
+              'physical_root', 'running', 'scheduler_http', 'chk', '2027-12-31 00:00:00');
+    `)
+
+    const kvValues = new Map<string, string>()
+    const opsDb = wrapSqlite(ops)
+    const env = {
+      DB: opsDb,
+      OPS_DB: opsDb,
+      MARKET_DB: wrapSqlite(market),
+      MULTI_D1_ACTIVE_DOMAINS: 'ops,market',
+      MULTI_D1_STRICT: 'true',
+      LOCAL_AUTH_BYPASS: '1',
+      ENVIRONMENT: 'test',
+      CF_VERSION_METADATA: { id: 'version-f6-route' },
+      ARTIFACTS: createMemoryR2(),
+      KV: {
+        async get(key: string, type?: string) {
+          const v = kvValues.get(key)
+          return v == null ? null : type === 'json' ? JSON.parse(v) : v
+        },
+        async put(key: string, value: string) { kvValues.set(key, value) },
+        async delete(key: string) { kvValues.delete(key) },
+      },
+    } as any
+
+    const routes = createAdminTriggerRoutes({
+      buildTaskMap: (c, context) => buildAdminWorkerDomainTaskMap(c, {} as any, context),
+    })
+    const url = `https://stockvision.invalid/api/admin/trigger/retention-hot-window-drain?force=1&sync=1&policies=market_short_hot_v1&datasets=sector_flow&confirm_drain=${encodeURIComponent(RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)}`
+
+    // 1. Evening-chain running -> route MUST return deferred=true with 0 deletes on sector_flow.
+    const deferredRes = await routes.request(url, { method: 'POST' }, env)
+    assert.equal(deferredRes.status, 200, await deferredRes.clone().text())
+    const deferredBody = await deferredRes.json() as any
+    assert.match(String(deferredBody.result ?? deferredBody.summary ?? JSON.stringify(deferredBody)), /retention_hot_window_drain deferred=true policy=market_short_hot_v1 reason=evening_chain_not_closed:running chain_date=2026-12-22/)
+    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 2, '0 deletes while evening-chain is running')
+    const skippedReceipt = ops.prepare(
+      "SELECT status, last_error FROM data_retention_runs WHERE policy_id='market_short_hot_v1' AND status='skipped' ORDER BY created_at DESC LIMIT 1"
+    ).get() as any
+    assert.equal(skippedReceipt?.status, 'skipped')
+    assert.match(String(skippedReceipt?.last_error ?? ''), /evening_chain_not_closed:running/)
+
+    // 2. Once evening-chain closes (status='success'), the same route executes real drain (2 -> 1 rows).
+    ops.exec(`UPDATE scheduler_execution_tickets_v1 SET status='success', completed_at=CURRENT_TIMESTAMP WHERE ticket_id='ec-route-1'`)
+    const drainedRes = await routes.request(url, { method: 'POST' }, env)
+    assert.equal(drainedRes.status, 200, await drainedRes.clone().text())
+    const drainedBody = await drainedRes.json() as any
+    assert.doesNotMatch(String(drainedBody.result ?? drainedBody.summary ?? JSON.stringify(drainedBody)), /deferred=true/)
+    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 1, 'old sector_flow row drains after evening-chain closes')
+  } finally {
+    mock.timers.reset()
+    ops.close(); market.close()
   }
 })

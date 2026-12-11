@@ -516,10 +516,14 @@ async function main(argv: string[]): Promise<void> {
   if (!releasedDateFloor) {
     try {
       const floorRow = d1Read(
-        `SELECT MAX(json_extract(evidence_json, '$.cutoff_date')) AS floor_date
-           FROM data_retention_run_items
-          WHERE dataset_id = 'hot-drain:ops_funnel_hot_v1:screener_funnel_items'
-            AND deleted_rows > 0`,
+        `SELECT MAX(json_extract(i.evidence_json, '$.cutoff_date')) AS floor_date
+           FROM data_retention_runs r
+           JOIN data_retention_run_items i
+             ON i.run_id = r.run_id
+            AND i.dataset_id = 'hot-drain:screener_funnel_items'
+          WHERE r.policy_id = 'ops_funnel_hot_v1'
+            AND r.deleted_rows > 0
+            AND i.deleted_rows > 0`,
       ).results[0] as { floor_date?: string | null } | undefined
       const detected = String(floorRow?.floor_date ?? '').trim()
       if (/^\d{4}-\d{2}-\d{2}$/.test(detected)) releasedDateFloor = detected

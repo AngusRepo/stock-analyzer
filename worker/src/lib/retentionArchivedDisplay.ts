@@ -114,7 +114,7 @@ export async function loadDrainedDatasetCutoffDate(
   policyId: string,
   datasetId: string,
 ): Promise<string | null> {
-  const itemKey = `hot-drain:${policyId}:${datasetId}`
+  const itemKey = `hot-drain:${datasetId}`
   try {
     const stmt = opsDb.prepare(`
       SELECT MAX(json_extract(i.evidence_json, '$.cutoff_date')) AS cutoff_date

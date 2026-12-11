@@ -332,3 +332,42 @@ Invoke-RestMethod -Method Post -Uri "$ctrl/finlab/backfill/sequence-refresh" -He
 - **EPS（Q4，接受差異）**：訓練用最新 vintage、遮罩 cell 設 null 再 ffill 前一季；serving 用 append-only observation（當天看到什麼就存什麼）。影響只在 `l1_eps`（1,442 cell、101 檔），看 `pit_serving…eps_revision_mask_current_quarter_stocks`。
 - **legacy 模型刪除時點（Q3，Wei 10/29）**：legacy XGBoost、R17 四臂影子、挑戰者登錄，在 **R33 升格的同時刪除**；XGBoost 在升格當天改成 `retired`（active／degraded 的 feature 模型都算 coverage 必需，vote weight 0 也一樣，它失敗會讓整列失敗）。過渡期由 A 照常服務兩種 version。P2 本身不刪任何模型；刪除照「砍模型前必問 Wei」另外執行。
 - **既有問題（和 P2 無關，未修）**：L4 native observation（`l4_native_observation.prepare`）把 request 的 `timexer_feature_source`（TimeXer 在 contract 時是 `timexer-feature-source-set-v1`）傳給 `l4_risk_history._load_capture_risk_payloads`，後者要 raw、`status=="ready"` 的 capture，所以會 `l4_risk_single_capture_source_required`；base 上已經如此。建議改傳 `state['timexer_feature_source']`，由 L4 owner 決定。
+
+## 防退化收據（`l3_monthly_nonregression`，月訓 Cutover 前必跑）
+
+在執行 `tools/r33_cutover_switch.py` 的 cutover 流程之前，先產出並驗過本月 L3 防退化收據（不改動 `tools/r33_cutover_switch.py`；其 `prepare` 自動讀收據屬後續卡片 `#641`）。
+
+### 執行順序
+1. **封存讀回**：確認本月新 cohort 已封存 `r33/monthly_candidates/<new_cohort>/{bundle.json,oof_checks.json,roster_selection.json}`，並讀回目前 live serving 的 `model_order`（唯讀，來自上一期 serving cohort 的 `bundle.json` `calibration.model_order` 或 live pointer 快照 JSON）。
+2. **執行配對序列產生 CLI**（預設只讀 GCS、只寫本機 `--out`；只有經 Wei 核准的正式執行才加 `--upload` 進行 write-once `if_generation_match=0` 上傳至 `r33/auto_promotion/<new_cohort>/nonregression_series.json`）：
+   ```bash
+   export GCS_BUCKET_NAME="<bucket>"
+   python ml-controller/scripts/build_l3_nonregression_series.py \
+     --new-cohort "<new_cohort>" \
+     --prev-cohort "<prev_cohort>" \
+     --serving-model-order-source "prev-bundle" \
+     --policy docs/live/r4_gate_policy_v2.json \
+     --out /tmp/l3-nonregression-<new_cohort> \
+     [--upload]
+   ```
+   輸出三個檔案：
+   - `series.json`：只含 ADDENDUM §C 規定欄位（`kind`、`cohort_id`、`lifecycle_receipt_sha256`、`series`；不含 `metrics`）。
+   - `provenance.json`：兩期 cohort ID、兩份 `bundle.json` sha256、`oof_end`（本月 OOF 最後一個 `prediction_date`，須早於 `effective_paper_day`）、成本收據（取自本月 `oof_checks.json` `gate_cost`）、neutralizer 定義與輸入 sha256。
+   - `diagnostics.json`：每條 series 的 `n`、`mean`、`hac90_upper`、丟棄天數與原因、`would_block_cutover`、`blocking_series`、`crosscheck_arm_eval`。
+3. **組裝並驗證 D-12 收據**（`tools/live/d12_receipt.py build-l3`）：
+   ```bash
+   python tools/live/d12_receipt.py build-l3 \
+     --series-input /tmp/l3-nonregression-<new_cohort>/series.json \
+     --from-identity <from_identity.json> \
+     --to-identity <to_identity.json> \
+     --grant-key <grant_key> \
+     --main-sha <main_sha> \
+     --effective-paper-day <YYYY-MM-DD> \
+     --policy docs/live/r4_gate_policy_v2.json \
+     --out /tmp/l3-nonregression-<new_cohort>/d12_receipt_draft.json
+   ```
+   檢查 `provenance.json` 的 `oof_end` 嚴格早於 `effective_paper_day`，且沒有任一條 series 因天數不足或 schema 錯誤失敗。
+4. **送進 Wei go cutover AQ**：
+   - 把 `diagnostics.json` 摘要（含 `n`、`mean`、`hac90_upper`、`blocking_series`、`crosscheck_arm_eval`、`oof_end`）與 `d12_receipt.py build-l3` 的 `receipt_sha256` 一併貼進 cutover AQ。
+   - **阻斷規則**：若 `diagnostics.json` 的 `would_block_cutover` 為 `true`（任一條 `hac90_upper < min_upper_bound`）或 `verify_d12_receipt` 未通過（例如全部為新成員回 `receipt_invalid:kind_missing:recipe` 或交集天數不足回 `receipt_invalid:series`），**禁止切換**，直接將完整診斷交由 Wei 決定（不自行覆寫門檻、不跳過檢查）。
+

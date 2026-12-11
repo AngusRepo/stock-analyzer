@@ -67,6 +67,8 @@ import {
 export const STRATEGY_LEARNING_VERSION = 'strategy-learning-v5'
 export const STRATEGY_EVIDENCE_RECONSTRUCTION_LABELER_VERSION =
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION
+export const STRATEGY_REWARD_MAX_DRAWDOWN_SEMANTIC_V2 =
+  'date_clustered_equal_weight_h_tranche_compounded_residual_return_v2'
 
 export interface StrategySpecRegistryRow {
   strategy_id: string
@@ -2166,7 +2168,7 @@ export function buildStrategyRewardLedgerRows(
     const evidence = {
       version: STRATEGY_LEARNING_VERSION,
       reward_source: 'canonical_selection_labels_v4.residual_return_net',
-      max_drawdown_semantic: 'date_clustered_equal_weight_h_tranche_compounded_residual_return_v2',
+      max_drawdown_semantic: STRATEGY_REWARD_MAX_DRAWDOWN_SEMANTIC_V2,
       max_drawdown_tranche_count: trancheCount,
       max_drawdown_observation_dates: datePortfolioReturns.length,
       sample_symbols_preview: [...bucket.symbols].sort().slice(0, 20),
@@ -4281,8 +4283,9 @@ export async function buildStrategyLearningSummary(
                MAX(horizon_days) AS horizon_days
           FROM strategy_reward_ledger
          WHERE selection_contract_version = 'selection-reference-snapshot-v3'
+           AND json_extract(evidence_json, '$.max_drawdown_semantic') = ?
          GROUP BY strategy_id, strategy_version
-      `).all<{
+      `).bind(STRATEGY_REWARD_MAX_DRAWDOWN_SEMANTIC_V2).all<{
         strategy_id: string
         strategy_version: string
         max_drawdown_pct: number | null

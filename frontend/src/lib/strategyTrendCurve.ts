@@ -21,11 +21,15 @@ export function formatStrategyRewardMetric(
   return unit === 'r_multiple' ? `${sign}${numeric.toFixed(3)}R` : `${sign}${(numeric * 100).toFixed(digits)}%`
 }
 
+export const DEFAULT_STRATEGY_TREND_HORIZON_DAYS = 5
+
 /**
- * Exact H-tranche equal-weight overlapping portfolio equity curve (matches Worker maxDrawdownFromDateReturns):
- * - return_fraction: H = Math.max(1, Math.round(horizonDays)) (fallback 1 if missing/non-finite);
- *   day i compounds tranche (i % H) by Math.max(0, 1 + date_return), daily equity = mean(tranches).
- * - r_multiple: additive accumulation from origin 0 (trancheCount = 1).
+ * Exact H-tranche equal-weight overlapping portfolio equity curve (matches Worker maxDrawdownFromDateReturns
+ * & CANONICAL_SELECTION_HORIZON_DAYS = 5 fallback):
+ * - return_fraction: H = Math.round(horizonDays) when finite and >= 1, else DEFAULT_STRATEGY_TREND_HORIZON_DAYS (5);
+ *   non-finite date_return entries are skipped (not plotted, do not advance tranche index);
+ *   finite entry k compounds tranche (k % H) by Math.max(0, 1 + date_return), daily equity = mean(tranches).
+ * - r_multiple: additive accumulation from origin 0 (trancheCount = 1), skipping non-finite date_return entries.
  */
 export function buildStrategyTrendPoints(
   series: StrategyTrendInputPoint[],
@@ -35,21 +39,28 @@ export function buildStrategyTrendPoints(
   const additive = unit === 'r_multiple'
   const origin = additive ? 0 : 1
   const numericHorizon = horizonDays == null ? Number.NaN : Number(horizonDays)
-  const trancheCount = additive || !Number.isFinite(numericHorizon)
+  const trancheCount = additive
     ? 1
-    : Math.max(1, Math.round(numericHorizon))
+    : (!Number.isFinite(numericHorizon) || numericHorizon < 1
+      ? DEFAULT_STRATEGY_TREND_HORIZON_DAYS
+      : Math.round(numericHorizon))
   const points: StrategyTrendPoint[] = []
   if (additive) {
     let equity = origin
     for (const point of series) {
+      if (!Number.isFinite(point.date_return)) continue
       equity += point.date_return
       points.push({ date: point.date, equity })
     }
     return { origin, points, trancheCount }
   }
   const tranches = new Array<number>(trancheCount).fill(1)
+  let step = 0
   for (let i = 0; i < series.length; i += 1) {
-    tranches[i % trancheCount] *= Math.max(0, 1 + series[i].date_return)
+    const dateReturn = series[i].date_return
+    if (!Number.isFinite(dateReturn)) continue
+    tranches[step % trancheCount] *= Math.max(0, 1 + dateReturn)
+    step += 1
     const equity = tranches.reduce((sum, value) => sum + value, 0) / trancheCount
     points.push({ date: series[i].date, equity })
   }

@@ -57,6 +57,11 @@ export function isP7TransientError(error: unknown): boolean {
   return /D1 DB is overloaded|Too many resources|Requests queued for too long|SQLITE_BUSY|database is locked|storage operation exceeded timeout|Network connection lost|fetch failed|connection (?:reset|refused|closed|lost)|socket hang up|ECONNRESET|timed?\s*out|exceeded timeout|D1 request failed:\s*HTTP\s*(?:429|5\d\d)/i.test(message)
 }
 
+export function p7PolicySegment(key: string): string {
+  const parts = key.split('|')
+  return parts.length >= 3 ? parts.slice(2).join('|') : ''
+}
+
 export function p7CacheKey(newest: string | null, artifact: string, policy: P7CohortPolicy): string {
   return [newest ?? 'none', artifact, ...(Object.keys(policy) as Array<keyof P7CohortPolicy>).sort().map(k => `${k}=${policy[k]}`)].join('|')
 }
@@ -394,14 +399,19 @@ export async function checkP7Streak(
     if (policy && Number.isFinite(scale) && isP7TransientError(e) && kv) {
       const fallback = await readP7FallbackCache(kv)
       if (fallback) {
-        const errorCode = shortFallbackError(e)
-        console.warn(`[CircuitBreaker] Layer7 transient error; using fallback cache key=${fallback.key} error=${errorCode}`)
-        const evidenceNotes = [
-          ...fallback.evaluation.notes,
-          ...retryNotes,
-          `p7_fallback_cache key=${fallback.key} error=${errorCode}`,
-        ]
-        return buildP7EvaluationResult(fallback.evaluation, policy, scale, defaults, evidenceNotes)
+        const cachedPolicy = p7PolicySegment(fallback.key)
+        const currentPolicy = p7PolicySegment(p7CacheKey(null, '', policy))
+        if (cachedPolicy && cachedPolicy === currentPolicy) {
+          const errorCode = shortFallbackError(e)
+          console.warn(`[CircuitBreaker] Layer7 transient error; using fallback cache key=${fallback.key} error=${errorCode}`)
+          const evidenceNotes = [
+            ...fallback.evaluation.notes,
+            ...retryNotes,
+            `p7_fallback_cache key=${fallback.key} error=${errorCode}`,
+          ]
+          return buildP7EvaluationResult(fallback.evaluation, policy, scale, defaults, evidenceNotes)
+        }
+        console.warn(`[CircuitBreaker] Layer7 fallback cache policy mismatch; ignoring key=${fallback.key}`)
       }
     }
     console.error('[CircuitBreaker] Layer7 check failed; fail closed:', e)

@@ -14,11 +14,13 @@ import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
 import {
   checkP7Streak,
+  p7CacheKey,
+  p7PolicySegment,
   precomputeP7Cache,
   P7_CACHE_KEY,
   P7_TRANSIENT_BACKOFF_MS,
 } from './riskChecks/p7Streak'
-import { DEFAULT_TRADING_CONFIG, type TradingConfig } from './tradingConfig'
+import { DEFAULT_TRADING_CONFIG, resolveP7CohortPolicy, type TradingConfig } from './tradingConfig'
 
 const deps = {
   defaults: { halt: false, maxPositionPct: 0.08, buyConfThreshold: 0.6, sellConfThreshold: 0.65 },
@@ -493,5 +495,90 @@ test('1.2 risk_audit_log riskState persists [P7] p7_fallback_cache marker on bot
     } finally {
       f.close()
     }
+  }
+})
+
+test('Card #629 PR-2 (#596 N1): fallback cache requires matching policy segment, ignores changed policy (fail-closed), and still reuses across newest/artifact changes', async () => {
+  const f = fixture()
+  try {
+    const stored = await seedPrecomputedCache(f, [-0.01, -0.01, -0.01, -0.01, 0.02])
+    assert.equal(stored.evaluation.fired, true)
+    assert.ok(p7PolicySegment(stored.key).includes('cohorts=5'))
+
+    f.ports.nowMs = Date.parse('2026-09-14T07:33:00+08:00')
+    const noSleep = { sleep: async () => {} }
+    const overloadedMsg = 'D1_ERROR: D1 DB is overloaded'
+
+    // 1. Policy changed (cohorts 5 -> 4) -> MUST NOT reuse cache, must match no-cache fail-closed result.
+    const changedPolicyCfg: TradingConfig = {
+      ...DEFAULT_TRADING_CONFIG,
+      circuit: {
+        ...DEFAULT_TRADING_CONFIG.circuit,
+        layer7: { ...DEFAULT_TRADING_CONFIG.circuit.layer7, cohorts: 4 },
+      },
+    }
+    const warns: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(' ')) }
+    let mismatchRes
+    try {
+      mismatchRes = (
+        await withPaperExecutionScope(f.ports, () =>
+          checkP7Streak(failingDb(() => new Error(overloadedMsg)).db, changedPolicyCfg, deps, f.env.KV, noSleep),
+        )
+      ).result!
+    } finally {
+      console.warn = origWarn
+    }
+
+    // Compare directly against empty-cache fail-closed outcome with the same changed policy.
+    const savedRaw = f.kvs.get(P7_CACHE_KEY)!
+    f.kvs.delete(P7_CACHE_KEY)
+    const noCacheRes = (
+      await withPaperExecutionScope(f.ports, () =>
+        checkP7Streak(failingDb(() => new Error(overloadedMsg)).db, changedPolicyCfg, deps, f.env.KV, noSleep),
+      )
+    ).result!
+    assert.deepEqual(mismatchRes, noCacheRes, 'policy mismatch must yield identical fail-closed result to missing cache')
+    assert.equal(mismatchRes.halt, true)
+    assert.equal(mismatchRes.maxPositionPct, 0)
+    assert.ok(!(mismatchRes.evidenceNotes ?? []).some((n) => n.startsWith('p7_fallback_cache')))
+    assert.ok(warns.some((w) => w.includes('fallback cache policy mismatch')))
+
+    // 2. Same policy segment -> reuses fallback cache (existing behavior).
+    f.kvs.set(P7_CACHE_KEY, savedRaw)
+    const samePolicyRes = (
+      await withPaperExecutionScope(f.ports, () =>
+        checkP7Streak(failingDb(() => new Error(overloadedMsg)).db, DEFAULT_TRADING_CONFIG, deps, f.env.KV, noSleep),
+      )
+    ).result!
+    assert.equal(samePolicyRes.halt, false)
+    assert.ok(samePolicyRes.evidenceNotes?.some((n) => n.startsWith(`p7_fallback_cache key=${stored.key}`)))
+
+    // 3. Different newest + different artifact, SAME policy segment -> still reuses fallback cache.
+    const defaultPolicy = resolveP7CohortPolicy(DEFAULT_TRADING_CONFIG.circuit).policy!
+    const shiftedKey = p7CacheKey('2026-08-01 06:00:00', 'r33-roster:older-artifact-9999', defaultPolicy)
+    assert.notEqual(shiftedKey, stored.key)
+    assert.equal(p7PolicySegment(shiftedKey), p7PolicySegment(stored.key))
+    f.kvs.set(P7_CACHE_KEY, JSON.stringify({ key: shiftedKey, evaluation: stored.evaluation }))
+    const shiftedRes = (
+      await withPaperExecutionScope(f.ports, () =>
+        checkP7Streak(failingDb(() => new Error(overloadedMsg)).db, DEFAULT_TRADING_CONFIG, deps, f.env.KV, noSleep),
+      )
+    ).result!
+    assert.equal(shiftedRes.halt, false)
+    assert.ok(shiftedRes.evidenceNotes?.some((n) => n.startsWith(`p7_fallback_cache key=${shiftedKey}`)))
+
+    // 4. Key without policy segment (<3 '|'-delimited parts) -> rejected fail-closed.
+    f.kvs.set(P7_CACHE_KEY, JSON.stringify({ key: '2026-08-01|r33-roster:only2', evaluation: stored.evaluation }))
+    const shortKeyRes = (
+      await withPaperExecutionScope(f.ports, () =>
+        checkP7Streak(failingDb(() => new Error(overloadedMsg)).db, DEFAULT_TRADING_CONFIG, deps, f.env.KV, noSleep),
+      )
+    ).result!
+    assert.equal(shortKeyRes.halt, true)
+    assert.ok(!(shortKeyRes.evidenceNotes ?? []).some((n) => n.startsWith('p7_fallback_cache')))
+  } finally {
+    f.close()
   }
 })

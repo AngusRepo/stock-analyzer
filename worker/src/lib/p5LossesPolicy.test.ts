@@ -44,7 +44,7 @@ test('formal default excludes the observed L4 rotation loss without resetting th
     const before=f.sqls.paper.prepare('SELECT * FROM paper_orders').all()
     assert.equal(await checkP5Losses(f.env.PAPER_DB,deps),null)
     const {previewP5Recovery}=await import('./p5Recovery')
-    const preview=await previewP5Recovery(f.env.PAPER_DB,1)
+    const preview=await previewP5Recovery(f.env.PAPER_DB,1,f.cfg.circuit)
     assert.equal(preview.p5_triggered,false);assert.equal(preview.summary.losses,2)
     assert.equal(preview.policy,'paper-stopout-count-scale-v2')
     sell(f,-100)

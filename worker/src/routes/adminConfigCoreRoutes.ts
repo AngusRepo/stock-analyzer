@@ -751,12 +751,16 @@ adminConfigCoreRoutes.post('/api/admin/risk-config/p5-rearm', async (c) => {
     return c.json({ error: 'X-Confirm-P5-Rearm=true required', production_effect: false }, 400)
   }
   try {
-    const { previewP5Recovery, applyP5Recovery } = await import('../lib/p5Recovery')
+    const { previewP5Recovery, applyP5Recovery, p5WindowSessions } = await import('../lib/p5Recovery')
+    const { paperExecutionNow } = await import('../lib/paperExecutionScope')
     const db = databaseForDataDomain(c.env, 'paper')
     const { getTradingConfig } = await import('../lib/tradingConfig')
     const circuit = (await getTradingConfig(c.env.KV, { bypassCache: true })).circuit
-    if (dryRun) return c.json({ mode: 'dry_run', production_effect: false, ...await previewP5Recovery(db, accountId, circuit) })
-    const result = await applyP5Recovery(db, accountId, body)
+    const window = circuit.lossGuard
+      ? { sessions: await p5WindowSessions(databaseForDataDomain(c.env, 'core'), c.env.KV, circuit.lossGuard, paperExecutionNow()) }
+      : undefined
+    if (dryRun) return c.json({ mode: 'dry_run', production_effect: false, ...await previewP5Recovery(db, accountId, circuit, window) })
+    const result = await applyP5Recovery(db, accountId, body, circuit, window)
     return c.json({ mode: result.written ? 'persisted' : 'no_op', production_effect: result.written, ...result })
   } catch (error: any) {
     // A transport failure after INSERT may be ambiguous; retry the identical request_id/body.

@@ -43,9 +43,15 @@ const at = (f: Fixture, tw: string) => { f.ports.nowMs = Date.parse(`2026-09-14T
 const chain = async (f: Fixture) => (await withPaperExecutionScope(f.ports, () =>
   runPortfolioChecks({ paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB },
     f.cfg, f.env.KV, deps))).result
+let stopSeq = 0
 function losingStop(f: Fixture, createdAtUtc: string) {
+  stopSeq += 1
   f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
-    VALUES(1,'9999','sell',1,20,20,?,?)`).run(JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop' }), createdAtUtc)
+    VALUES(1,?,'sell',1,20,20,?,?)`).run(
+    String(9000 + stopSeq),
+    JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop', entry_date: '2026-08-20' }),
+    createdAtUtc,
+  )
 }
 
 test('M1: a P3 market restriction is already in the level target and does not scale E again', async () => {

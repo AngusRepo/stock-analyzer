@@ -97,6 +97,8 @@ def entry_state():
         # Policy v2 takes the circuit scales and leaves the single-name cap to risk_config.
         config['trading']['circuit']['positionScales'] = {'highVol': .5, 'severeHighVol': .5,
             'momentumZone': {'RED': .3, 'YELLOW': .7}, 'lossStreak': .5}
+        cutover = json.loads((ROOT / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+        config['trading']['circuit']['lossGuard'] = cutover['set']['trading:config.circuit.lossGuard']
         config['trading']['position'].pop('maxPctOfPortfolio', None)
         db.execute("UPDATE _native_private_kv SET value=? WHERE key='trading:config'", (json.dumps(config['trading']),))
         db.execute("""INSERT INTO active8_ensemble_artifacts_v1(artifact_id,cohort_id,training_run_id,knowledge_cutoff_date,

@@ -153,9 +153,9 @@ export interface TradingConfig {
     commissionDiscountFactor?: number
   }
   circuit: {
-    /** New policy requires explicit locally validated windows; no guessed defaults. */
+    /** Sole P5 scale/window owner (required in Paper scope); no guessed defaults. */
     lossGuard?: import('./riskChecks/p5Losses').P5LossGuardPolicy
-    /** Relative layer scales; never defaulted (see circuitPositionScales.ts). */
+    /** Relative P3/P4/P6 layer scales; never defaulted (see circuitPositionScales.ts). */
     positionScales?: import('./circuitPositionScales').CircuitPositionScales
     maxPositionPct: number       // 正常最大單一部位佔比（預設 0.08）
     buyConfThreshold: number     // 正常買入信心門檻（預設 0.60）
@@ -1816,8 +1816,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('fees.commissionDiscountFactor must be above 0 and at most 1')
   if(config.circuit.lossGuard) {
     try {evaluateBoundedLosses([],[],[],config.circuit.lossGuard)} catch {errors.push('circuit.lossGuard requires valid explicit session windows and loss categories')}
+  } else if (config.l4Distribution?.scope === 'paper') {
+    errors.push('circuit.lossGuard is required in the Paper scope (sole P5 owner)')
   }
-  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW}/lossStreak in (0,1]')}
+  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW} in (0,1]; lossStreak transition-only')}
   // The swing exit (stop and holding limit) reads these in every operating mode. validateTradingConfig has no
   // env, so it cannot see PAPER_INTRADAY_ENTRY_OWNER; Paper's deployed owner is the swing policy, so a config
   // without them is never runnable and is rejected at write and load time instead of at the first exit.

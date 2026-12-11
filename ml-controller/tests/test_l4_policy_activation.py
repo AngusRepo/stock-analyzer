@@ -17,8 +17,9 @@ def test_legacy_scales_match_worker_constants():
     zone = (WORKER / 'momentumZone.ts').read_text(encoding='utf-8')
     block = re.search(r'ZONE_MULTIPLIER: Record<MomentumZone, number> = \{([^}]*)\}', zone).group(1)
     assert {k: float(v) for k, v in re.findall(r'(RED|YELLOW): ([0-9.]+)', block)} == LEGACY_MOMENTUM_ZONE_SCALE
-    losses = (WORKER / 'riskChecks/p5Losses.ts').read_text(encoding='utf-8')
-    assert f'export const P5_LOSS_POSITION_SCALE = {LEGACY_LOSS_STREAK_SCALE}\n' in losses
+    # LEGACY_LOSS_STREAK_SCALE is a historical v1->v2 activation constant (Worker removed P5_LOSS_POSITION_SCALE
+    # once circuit.lossGuard.scale became the sole P5 owner in #242/#588 Phase 2).
+    assert LEGACY_LOSS_STREAK_SCALE == 0.5
 
 
 def test_scales_reproduce_absolute_caps_and_reject_invalid_caps():
@@ -916,3 +917,108 @@ def test_allocation_removal_drops_every_raw_alias_the_worker_merge_reads():
     with pytest.raises(ValueError, match='l4_policy_allocation_raw_nothing_to_remove'):
         prepare_policy_allocation_packet(raw_config=raw, merged_config=merged, risk_config=risk,
                                          engineering_receipt={'r': 1}, source_reference='t')
+
+
+def _circuit_scales_world():
+    import json
+    raw, merged, risk = _v2_world()
+    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    loss_guard = cutover['set']['trading:config.circuit.lossGuard']
+    scales = {'highVol': 0.5, 'severeHighVol': 0.5, 'momentumZone': {'RED': 0.3, 'YELLOW': 0.7}, 'lossStreak': loss_guard['scale']}
+    for config in (raw, merged):
+        config['circuit'] = {'lossGuard': dict(loss_guard), 'positionScales': dict(scales)}
+    return raw, merged, risk
+
+
+def test_circuit_scales_link_drops_only_loss_streak_and_validates_in_chain():
+    from copy import deepcopy
+    from services.l4_policy_activation import (CIRCUIT_SCALES_SCHEMA, declared_risk_fields,
+                                               expected_configuration, validate_activation_chain)
+    from services.l4_release_packet import prepare_policy_circuit_scales_packet, prepare_policy_change_packet
+    raw, merged, risk = _circuit_scales_world()
+    packet = prepare_policy_circuit_scales_packet(raw_config=raw, merged_config=merged, risk_config=risk,
+                                                  engineering_receipt={'r': 1}, source_reference='test')
+    activation = packet['activation']
+    assert packet['schema_version'] == 'l4-policy-circuit-scales-packet-v1'
+    assert activation['schema_version'] == CIRCUIT_SCALES_SCHEMA and declared_risk_fields(activation) == {}
+    assert activation['removed_circuit_paths'] == ['positionScales.lossStreak']
+    assert activation['next_policy_checksum'] == activation['previous_policy_checksum']
+    expected_scales = {'highVol': 0.5, 'severeHighVol': 0.5, 'momentumZone': {'RED': 0.3, 'YELLOW': 0.7}}
+    for config in (packet['next_config'], packet['next_merged_config']):
+        assert config['circuit']['positionScales'] == expected_scales
+        assert config['circuit']['lossGuard'] == raw['circuit']['lossGuard']
+        assert config['l4Distribution'] == raw['l4Distribution']
+    assert packet['write_order'] == packet['rollback_order'] == ['trading:config']
+    assert packet['rollback_config'] == raw and packet['next_risk_config'] == packet['rollback_risk_config'] == risk
+    assert step_writes([packet], {T: raw, R: risk}, 1) == (0, [(T, raw, packet['next_config'])])
+
+    # Runtime approval recomputes exactly this merged view, and rejects extra drops or mutated fields.
+    state = {'trading_config': merged, 'risk_config': risk}
+    assert expected_configuration(state, activation) == (packet['next_merged_config'], risk)
+    with pytest.raises(ValueError, match='circuit_scales_change'):
+        expected_configuration(state, {**activation, 'next_circuit_checksum': 'f' * 64})
+    before = {'trading_config': deepcopy(merged), 'risk_config': deepcopy(risk),
+              'native_execution_policy': {'variables': {'LIVE_EXECUTION_CLIENT_ENABLED': '0',
+                                                        'LIVE_EXECUTION_SUBMIT_GUARD_ENABLED': '0'}}}
+    after = {**deepcopy(before), 'trading_config': deepcopy(packet['next_merged_config'])}
+    validate_activation_chain(before, after, [activation])
+    assert after['trading_config'] == before['trading_config']
+
+    extra_drop = {**deepcopy(before), 'trading_config': deepcopy(packet['next_merged_config'])}
+    del extra_drop['trading_config']['circuit']['positionScales']['highVol']
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, extra_drop, [activation])
+
+    mutated_zone = {**deepcopy(before), 'trading_config': deepcopy(packet['next_merged_config'])}
+    mutated_zone['trading_config']['circuit']['positionScales']['momentumZone']['RED'] = 0.2
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, mutated_zone, [activation])
+
+    # A constraints change may follow; a second removal has nothing left to remove.
+    nxt = prepare_policy_change_packet(packet, changes={'risk_aversion': 3.}, engineering_receipt={'r': 2},
+                                       source_reference='test')
+    assert len(chain_states([packet, nxt])) == 3
+    with pytest.raises(ValueError, match='circuit_scales_nothing_to_remove'):
+        prepare_policy_circuit_scales_packet(raw_config=packet['next_config'],
+            merged_config=packet['next_merged_config'], risk_config=risk,
+            engineering_receipt={'r': 3}, source_reference='test')
+
+
+def test_circuit_scales_link_rejects_mismatched_or_missing_owners():
+    from copy import deepcopy
+    from services.l4_release_packet import prepare_policy_circuit_scales_packet
+    raw, merged, risk = _circuit_scales_world()
+
+    # (b) lossStreak != lossGuard.scale -> loss_streak_owner_disagrees
+    mismatched_raw, mismatched_merged = deepcopy(raw), deepcopy(merged)
+    mismatched_raw['circuit']['positionScales']['lossStreak'] = 0.4
+    mismatched_merged['circuit']['positionScales']['lossStreak'] = 0.4
+    with pytest.raises(ValueError, match='loss_streak_owner_disagrees'):
+        prepare_policy_circuit_scales_packet(raw_config=mismatched_raw, merged_config=mismatched_merged,
+            risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')
+
+    # (c) missing lossStreak -> circuit_scales_nothing_to_remove
+    absent_raw, absent_merged = deepcopy(raw), deepcopy(merged)
+    del absent_raw['circuit']['positionScales']['lossStreak']
+    del absent_merged['circuit']['positionScales']['lossStreak']
+    with pytest.raises(ValueError, match='circuit_scales_nothing_to_remove'):
+        prepare_policy_circuit_scales_packet(raw_config=absent_raw, merged_config=absent_merged,
+            risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')
+
+    # (d) missing lossGuard -> fail
+    no_guard_raw, no_guard_merged = deepcopy(raw), deepcopy(merged)
+    del no_guard_raw['circuit']['lossGuard']
+    del no_guard_merged['circuit']['lossGuard']
+    with pytest.raises(ValueError, match='circuit_scales_loss_guard_missing'):
+        prepare_policy_circuit_scales_packet(raw_config=no_guard_raw, merged_config=no_guard_merged,
+            risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')
+
+    # Raw policy must match merged policy, and raw must carry lossStreak.
+    with pytest.raises(ValueError, match='l4_policy_circuit_scales_raw_policy_not_merged_policy'):
+        prepare_policy_circuit_scales_packet(raw_config={**raw, 'l4Distribution': {**raw['l4Distribution'], 'scope': 'live'}},
+            merged_config=merged, risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')
+    raw_without = deepcopy(raw)
+    del raw_without['circuit']['positionScales']['lossStreak']
+    with pytest.raises(ValueError, match='l4_policy_circuit_scales_raw_nothing_to_remove'):
+        prepare_policy_circuit_scales_packet(raw_config=raw_without, merged_config=merged,
+            risk_config=risk, engineering_receipt={'r': 1}, source_reference='test')

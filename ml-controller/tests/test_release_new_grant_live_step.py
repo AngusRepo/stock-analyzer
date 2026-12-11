@@ -406,7 +406,7 @@ def test_continue_from_refuses_a_chain_whose_links_do_not_connect(tmp_path, monk
 
 
 def test_continue_from_is_refused_outside_prepare_change(tmp_path, monkeypatch):
-    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation only'):
+    with pytest.raises(SystemExit, match='with prepare-change / prepare-risk / prepare-opb / prepare-fees / prepare-allocation / prepare-circuit-scales only'):
         activate(monkeypatch, tmp_path, 'grant', '--out', str(tmp_path / 'w-rel'), '--continue-from',
                  str(tmp_path / 'chain.json'), '--step', '1')
 
@@ -661,3 +661,37 @@ def test_new_grant_blocks_a_dropped_variable_without_a_reviewed_retirement(tmp_p
         release.run()
     assert not release.out.exists() and NEW_KEY not in release.reads
     assert [(release.repo / 'ml-controller/services' / name).read_bytes() for name in admission.MANIFESTS] == before
+
+
+def test_prepare_circuit_scales_continues_a_new_chain_from_the_live_step(tmp_path, monkeypatch):
+    from services.l4_policy_activation import CIRCUIT_SCALES_SCHEMA, chain_states
+    cutover = json.loads((ROOT / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    loss_guard = cutover['set']['trading:config.circuit.lossGuard']
+    chain = old_chain()
+    for pkt in chain:
+        for cfg_key in ('next_config', 'next_merged_config', 'rollback_config'):
+            pkt[cfg_key].setdefault('circuit', {})['lossGuard'] = deepcopy(loss_guard)
+    (tmp_path / 'r31-chain.json').write_text(json.dumps(chain), encoding='utf-8')
+    out = tmp_path / 'circuit-scales'
+    activate(monkeypatch, tmp_path, 'prepare-circuit-scales', '--out', str(out), '--continue-from',
+             str(tmp_path / 'r31-chain.json'), '--step', '2')
+    (packet,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['schema_version'] == 'l4-policy-circuit-scales-packet-v1'
+    assert packet['activation']['schema_version'] == CIRCUIT_SCALES_SCHEMA
+    assert packet['activation']['removed_circuit_paths'] == ['positionScales.lossStreak']
+    assert 'lossStreak' not in packet['next_config']['circuit']['positionScales']
+    assert 'lossStreak' not in packet['next_merged_config']['circuit']['positionScales']
+    assert chain_states([packet])[0] == chain_states(chain)[2]
+
+
+def test_admission_binds_a_circuit_scales_first_packet_to_the_live_step(tmp_path, monkeypatch):
+    from services.l4_policy_activation import CIRCUIT_SCALES_SCHEMA
+    release = Release(tmp_path, monkeypatch).at('P2')
+    synthetic = {'schema_version': 'l4-policy-circuit-scales-packet-v1',
+                 'activation': {'schema_version': CIRCUIT_SCALES_SCHEMA, 'previous_policy_checksum': digest({'policy': 'P2'})},
+                 'rollback_risk_config': deepcopy(release.current['risk_config']),
+                 'continued_from': {'step': 2, 'activation_checksum': digest(LIVE_ACTIVATIONS[1])}}
+    (tmp_path / 'policy-chain.json').write_text(json.dumps([synthetic]), encoding='utf-8')
+    receipt = release.run(policy_chain=tmp_path / 'policy-chain.json')
+    assert receipt['live_step'] == 2 and receipt['policy_keys'] == [NEW_KEY + '-p1']
+    assert release.manifests()[1]['policy_activations'] == [synthetic['activation']]

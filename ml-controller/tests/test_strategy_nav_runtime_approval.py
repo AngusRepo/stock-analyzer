@@ -758,3 +758,26 @@ def test_opb_block_missing_market_proxy_but_same_identity_is_refused_at_document
         next_opb_policy(v2, {k: v for k, v in V3_OPB.items() if k != 'market_proxy'})
     other = next_opb_policy(v2, {**V3_OPB, 'market_proxy': '0056'})
     assert other['opb']['approved_policy_identity'] != full['opb']['approved_policy_identity']
+
+
+def test_circuit_scales_link_policy_chain_passes_runtime_approval(source_grant):
+    from services.active8_paper_admission import runtime_configuration_identity
+    from services.l4_policy_activation import circuit_scales_change_document
+    admission, source, manifest, s, _ = _opb_attack_world(source_grant)
+    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    loss_guard = cutover['set']['trading:config.circuit.lossGuard']
+    # Source grant S (and its prior grant) already carries both lossGuard and transition 4-key positionScales (prod S state).
+    source['prior_runtime_approval']['configuration']['trading_config']['circuit']['lossGuard'] = deepcopy(loss_guard)
+    seal(source['prior_runtime_approval'])
+    manifest['prior_approval_checksum'] = source['prior_runtime_approval']['approval_checksum']
+    manifest['prior_configuration_checksum'] = digest(runtime_configuration_identity(source['prior_runtime_approval']['configuration']))
+    source['configuration']['trading_config']['circuit']['lossGuard'] = deepcopy(loss_guard)
+    s_trading = source['configuration']['trading_config']
+    act, nxt = circuit_scales_change_document(s_trading, engineering_receipt_checksum='e' * 64,
+                                              source_reference='board#242/#588 phase 2')
+    (p1,) = _opb_restage(source, manifest, [{'activation': act, 'next_merged_config': nxt,
+                                             'next_risk_config': deepcopy(s['risk_config'])}])
+    assert validate_runtime_approval(source, admission, now=CLOCK) == source
+    assert validate_runtime_approval(p1, admission, now=CLOCK) == p1
+    assert 'lossStreak' not in p1['configuration']['trading_config']['circuit']['positionScales']
+    assert p1['configuration']['trading_config']['circuit']['lossGuard'] == loss_guard

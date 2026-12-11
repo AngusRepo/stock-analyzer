@@ -30,14 +30,14 @@ import type {
 } from './riskTypes'
 import { checkP1Mdd } from './riskChecks/p1Mdd'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
-import { checkP5Losses } from './riskChecks/p5Losses'
+import { checkP5Losses, p5WindowSessions } from './riskChecks/p5Losses'
+import { failClosedRiskCheck } from './riskChecks/failClosed'
 import { checkP6Momentum } from './riskChecks/p6Momentum'
 import { checkP7Streak } from './riskChecks/p7Streak'
 import { checkS1KillSwitch } from './riskChecks/s1KillSwitch'
 import { checkP8DailyPnl } from './riskChecks/p8DailyPnl'
 import { getRiskConfig } from './riskConfig'
 import { resolveCanonicalMarketRisk } from './marketRiskRuntime'
-import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionNow } from './paperExecutionScope'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 
@@ -126,23 +126,21 @@ export async function runPortfolioChecks(
     core: databases.core,
     market: databases.market,
   }, kv, riskCfg)
-  const sessions=[new Date(paperExecutionNow()+8*3600000).toISOString().slice(0,10)]
   // Wei 11/30 "帳戶層只在盤前定 E": in session the account layers read only what existed at today's open, so
   // every poll that day gets the pre-open scale; an intraday stop-out reaches E at the next pre-open run.
   const accountRiskAsOf = accountRiskCutoff(paperExecutionNow())
-  if(cfg.circuit.lossGuard) {
-    const count=cfg.circuit.lossGuard.lookbackSessions
-    if(!Number.isSafeInteger(count) || count<1 || count>60) throw new Error('p5_window_policy_invalid')
-    while(sessions.length<count) sessions.push(await getPrevTradingDay(databases.core,kv,sessions.at(-1)!))
-  }
+  const p5Sessions = cfg.circuit.lossGuard
+    ? await p5WindowSessions(databases.core, kv, cfg.circuit.lossGuard, paperExecutionNow())
+    : null
 
   // Run the checks in parallel — none depend on each other's output.
   const [s1, p1, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
     checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
-    checkP5Losses(databases.paper, deps,cfg.circuit.lossGuard ? {policy:cfg.circuit.lossGuard,sessions} : undefined,cfg.circuit,
-      accountRiskAsOf.sellsBefore),
+    cfg.circuit.lossGuard && p5Sessions
+      ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)
+      : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps)),
     checkP6Momentum(databases.market, deps, cfg.circuit),
     checkP7Streak(databases.learning, cfg, deps, kv),
     checkP8DailyPnl(databases.paper, riskCfg, deps),

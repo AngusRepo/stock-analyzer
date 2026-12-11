@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { withSwingExit } from './swingExitConfig.testSupport'
+import { withR33LossGuard } from './r33LossGuard.testSupport'
 import { buildDailyMarketRiskPacket, riskPacketChecksum } from './dailyMarketRiskPacket'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
@@ -14,7 +15,7 @@ const raw=JSON.parse(fs.readFileSync(new URL('risk-canonical-inputs.json',fixtur
 const policy=JSON.parse(fs.readFileSync(new URL('policy-source-readback.json',fixtures),'utf8'))
 // The 10/07 readback predates the KV swing exit fields (the ORL exit then kept -8%/20 in code);
 // the Worker now requires them in every mode.
-policy['trading:config']=withSwingExit(policy['trading:config'])
+policy['trading:config']=withR33LossGuard(withSwingExit(policy['trading:config']))
 // The 10-07 readback predates policy v2. NEW-H1f retires v1, so lift it to v2 with the same allocator values
 // (the v1 packet read them from alphaFramework.allocation and its code defaults) and the circuit scales v2 requires.
 {const tc=policy['trading:config'],old=tc.l4Distribution.constraints

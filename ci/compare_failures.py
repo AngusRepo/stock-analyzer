@@ -1,7 +1,7 @@
 """Gate: fail on failures the head has and the base does not, and on any head failure
 inside the P9 scope.
 
-usage: compare_failures.py <artifacts-dir> <scripts/p9_gate.ps1> [<main-cache-dir> <main-label>]
+usage: compare_failures.py [--today YYYY-MM-DD] <artifacts-dir> <scripts/p9_gate.ps1> [<main-cache-dir> <main-label>]
 
 Input: a directory of downloaded artifacts failures-<suite>-<side>/failures.txt.
 A missing head artifact means the suite did not run and fails the gate; a
@@ -13,31 +13,54 @@ script names. There a failure blocks even when the base has it too. The script s
 owner of the controller file list; a list that cannot be read blocks the gate. The service
 (ml-service) suite is outside P9: only its new failures block.
 
+Every entry in ci/known_failures.txt must carry `# board#<n> <reason>` and a valid
+`remove after YYYY-MM-DD` date. Any entry whose expiry date is strictly before today
+(Asia/Taipei, UTC+8) blocks the gate until removed or explicitly resolved.
+
 For a PR stacked on another PR's branch, main's cached lists (ci/base_cache.py layout,
 controller shards separate) add an informational "vs main" section: failures the head
 inherits from its stack base would be new once the stack is cut against main. It never
 changes the exit code.
 """
+import argparse
+from datetime import date, datetime, timedelta, timezone
 import os
 import re
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service')
-root = Path(sys.argv[1])
-p9_script = Path(sys.argv[2]) if len(sys.argv) > 2 else None
-p9_modules = set(re.findall(r'tests\\(test_\w+)\.py', p9_script.read_text(encoding='utf-8'))) \
-    if p9_script and p9_script.exists() else set()
-main_dir, main_label = (Path(sys.argv[3]), sys.argv[4]) if len(sys.argv) > 4 else (None, '')
-known_path = Path(os.environ['CI_KNOWN_FAILURES']) if os.environ.get('CI_KNOWN_FAILURES') else (Path(__file__).resolve().parent / 'known_failures.txt')
-KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+\S.*$')
+KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+(\S.*)$')
+REMOVE_AFTER_RE = re.compile(r'\bremove after(?:\s+([^\s;,)]+))?', re.IGNORECASE)
+ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+try:
+    TAIPEI_TZ = ZoneInfo('Asia/Taipei')
+except ZoneInfoNotFoundError:
+    TAIPEI_TZ = timezone(timedelta(hours=8))
+
+# Fails whenever native identity inputs change without a re-pin; still blocking (main must keep
+# building), but labelled so it reads as "re-pin needed" (the native-identity check says what).
+REPIN = {'controller: tests.test_native_storage_equivalence::test_exact_running_behavior_release_retains_separate_identity'}
+
+
+def parse_iso_date(raw):
+    if not raw or not ISO_DATE_RE.fullmatch(raw):
+        raise ValueError(f'expected YYYY-MM-DD, got {raw!r}')
+    return date.fromisoformat(raw)
+
+
+def today_taipei():
+    return datetime.now(TAIPEI_TZ).date()
 
 
 def read_known_failures(path):
-    """Parse ci/known_failures.txt; every non-blank, non-comment line must carry `# board#<n> <reason>`."""
+    """Parse ci/known_failures.txt; every non-blank, non-comment line must carry
+    `# board#<n> <reason>` with a valid `remove after YYYY-MM-DD` date."""
     if not path.is_file():
-        return set(), [f'file not found: `{path}`']
-    ids, errors = set(), []
+        return {}, [f'file not found: `{path}`']
+    entries, errors = {}, []
     for lineno, raw in enumerate(path.read_text(encoding='utf-8').splitlines(), start=1):
         stripped = raw.strip()
         if not stripped or stripped.startswith('#'):
@@ -46,11 +69,37 @@ def read_known_failures(path):
         if not match:
             errors.append(f'line {lineno}: `{stripped}`')
             continue
-        ids.add(match.group(1).strip())
-    return ids, errors
+        failure_id = match.group(1).strip()
+        reason = match.group(3)
+        date_matches = list(REMOVE_AFTER_RE.finditer(reason))
+        if not date_matches:
+            errors.append(f'line {lineno}: missing required `remove after YYYY-MM-DD`: `{stripped}`')
+            continue
+        if len(date_matches) > 1:
+            errors.append(f'line {lineno}: multiple `remove after` dates: `{stripped}`')
+            continue
+        raw_date = date_matches[0].group(1)
+        try:
+            expiry = parse_iso_date(raw_date)
+        except ValueError:
+            errors.append(f'line {lineno}: invalid `remove after` date `{raw_date or ""}`: `{stripped}`')
+            continue
+        if failure_id in entries:
+            errors.append(f'line {lineno}: duplicate entry `{failure_id}`')
+            continue
+        entries[failure_id] = expiry
+    return entries, errors
 
 
-def in_p9_scope(suite, failure):
+def find_expired_entries(known_entries, today):
+    """Return sorted (failure_id, expiry_date) pairs strictly expired as of `today`."""
+    return sorted(
+        ((failure_id, expiry) for failure_id, expiry in known_entries.items() if today > expiry),
+        key=lambda pair: (pair[1], pair[0]),
+    )
+
+
+def in_p9_scope(suite, failure, p9_modules):
     """Controller ids outside the P9 file list keep the head-vs-base rule, and so does every
     service (ml-service) test, which P9 does not run; an id without a test module (dependency
     install, missing report) is in scope."""
@@ -60,80 +109,29 @@ def in_p9_scope(suite, failure):
     return module is None or (suite == 'controller' and module.group(0) in p9_modules)
 
 
-def read(suite, side):
+def read(root, suite, side):
     path = root / f'failures-{suite}-{side}' / 'failures.txt'
     if not path.exists():
         return None
     return {line.strip() for line in path.read_text(encoding='utf-8').splitlines() if line.strip()}
 
 
-def read_rerun(suite, kind):
+def read_rerun(root, suite, kind):
     """Head-only failures that passed when rerun (flaky) or also failed on the base (stale),
     written by ci/rerun_new_failures.py."""
     path = root / f'{kind}-{suite}' / f'{kind}.txt'
     return {l.strip() for l in path.read_text(encoding='utf-8').splitlines() if l.strip()} if path.exists() else set()
 
 
-def read_flaky(suite):
-    return read_rerun(suite, 'flaky')
-
-
-# Fails whenever native identity inputs change without a re-pin; still blocking (main must keep
-# building), but labelled so it reads as "re-pin needed" (the native-identity check says what).
-REPIN = {'controller: tests.test_native_storage_equivalence::test_exact_running_behavior_release_retains_separate_identity'}
+def read_flaky(root, suite):
+    return read_rerun(root, suite, 'flaky')
 
 
 def item(n):
     return f'- `{n}`' + (' (re-pin needed: see the native-identity check)' if n in REPIN else '')
 
 
-known_failures, known_errors = read_known_failures(known_path)
-
-lines = ['| suite | head failures | pre-existing | **new** | **P9 scope** | **unlisted** | flaky | fixed |',
-         '|---|---|---|---|---|---|---|---|']
-blocked, details = (not p9_modules) or bool(known_errors), []
-if not p9_modules:
-    details.append(f'### P9 scope: no controller test files read from `{p9_script}`')
-if known_errors:
-    details.append(f'### allowlist: invalid format in `{known_path}` (blocking)\n'
-                   + '\n'.join(f'- {err}' for err in known_errors))
-for suite in SUITES:
-    head, base = read(suite, 'head'), read(suite, 'base')
-    if head is None:
-        blocked = True
-        lines.append(f'| {suite} | did not run | - | **blocked** | - | - | - | - |')
-        continue
-    base = base or set()
-    flaky = (head - base) & read_flaky(suite)
-    stale = (head - base - flaky) & read_rerun(suite, 'stale')
-    new, fixed = sorted(head - base - flaky - stale), sorted(base - head)
-    preexisting = (head & base) | stale
-    # Pre-existing failures (stale ones included) inside the P9 scope; new ones are already counted above.
-    p9 = sorted(f for f in preexisting if in_p9_scope(suite, f))
-    unlisted = sorted(preexisting - known_failures)
-    now_passing = sorted(k for k in known_failures if k.startswith(f'{suite}: ') and k not in head)
-    blocked |= bool(new) or bool(p9) or bool(unlisted)
-    lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(p9)}** | **{len(unlisted)}** | {len(flaky)} | {len(fixed)} |')
-    if new:
-        details.append(f'### {suite}: new failures\n' + '\n'.join(item(n) for n in new))
-    if p9:
-        details.append(f'### {suite}: failures in the P9 scope (also on base; blocking)\n' + '\n'.join(item(n) for n in p9))
-    if unlisted:
-        details.append(f'### {suite}: pre-existing failures not in ci/known_failures.txt (blocking)\n'
-                       + '\n'.join(item(u) for u in unlisted))
-    if stale:
-        details.append(f'### {suite}: pre-existing, missing from the cached base list (also fail on the base now; not blocking)\n'
-                       + '\n'.join(f'- `{s}`' for s in sorted(stale)))
-    if flaky:
-        details.append(f'### {suite}: flaky (failed on head, passed on rerun; not blocking)\n'
-                       + '\n'.join(f'- `{f}`' for f in sorted(flaky)))
-    if fixed:
-        details.append(f'### {suite}: fixed\n' + '\n'.join(f'- `{f}`' for f in fixed))
-    if now_passing:
-        details.append(f'### {suite}: known failures now passing (remove from ci/known_failures.txt)\n'
-                       + '\n'.join(f'- `{k}`' for k in now_passing))
-
-def read_main(suite):
+def read_main(main_dir, suite):
     """main's cached list for a suite; controller is the union of its shard lists."""
     paths = sorted(main_dir.glob('failures-controller-*.txt')) if suite == 'controller' else [main_dir / f'failures-{suite}.txt']
     if not paths or not all(p.exists() for p in paths):
@@ -141,19 +139,19 @@ def read_main(suite):
     return {l.strip() for p in paths for l in p.read_text(encoding='utf-8').splitlines() if l.strip()}
 
 
-def main_section():
+def main_section(root, main_dir, main_label):
     title = f'## vs main {main_label} (informational, not blocking)'
     if not main_dir.is_dir():
         return [title, '', 'No cached failure lists for main; nothing to compare.']
     rows = ['| suite | new vs main | of which inherited from the stack base |', '|---|---|---|']
     notes = []
     for suite in SUITES:
-        head, ref = read(suite, 'head'), read_main(suite)
+        head, ref = read(root, suite, 'head'), read_main(main_dir, suite)
         if head is None or ref is None:
             rows.append(f'| {suite} | - | - |')
             continue
-        new_vs_main = head - ref - read_flaky(suite) - read_rerun(suite, 'stale')
-        inherited = sorted(new_vs_main & (read(suite, 'base') or set()))
+        new_vs_main = head - ref - read_flaky(root, suite) - read_rerun(root, suite, 'stale')
+        inherited = sorted(new_vs_main & (read(root, suite, 'base') or set()))
         rows.append(f'| {suite} | {len(new_vs_main)} | {len(inherited)} |')
         if inherited:
             notes.append(f'### {suite}: inherited from the stack base, new against main\n'
@@ -161,19 +159,136 @@ def main_section():
     return [title, '', *rows, '', *notes]
 
 
-def safe_main_section():
+def safe_main_section(root, main_dir, main_label):
     """Informational only: whatever goes wrong here must not touch the gate's verdict or report."""
     try:
-        return main_section()
+        return main_section(root, main_dir, main_label)
     except Exception as error:
         return [f'## vs main {main_label} (informational, not blocking)', '', f'Not compared: {error!r}'[:300]]
 
 
-report = '\n'.join(['## CI gate: ' + ('❌ blocked' if blocked else '✅ no new failures, P9 scope clean'), '', *lines, '', *details,
-                    *(['', *safe_main_section()] if main_dir else [])])
-print(report)
-summary = os.environ.get('GITHUB_STEP_SUMMARY')
-if summary:
-    with open(summary, 'a', encoding='utf-8') as fh:
-        fh.write(report + '\n')
-sys.exit(1 if blocked else 0)
+def evaluate_gate(root, p9_script=None, main_dir=None, main_label='', known_path=None, today=None):
+    p9_modules = set(re.findall(r'tests\\(test_\w+)\.py', p9_script.read_text(encoding='utf-8'))) \
+        if p9_script and p9_script.exists() else set()
+    if known_path is None:
+        known_path = Path(os.environ['CI_KNOWN_FAILURES']) if os.environ.get('CI_KNOWN_FAILURES') \
+            else (Path(__file__).resolve().parent / 'known_failures.txt')
+    check_date = today if today is not None else today_taipei()
+
+    known_entries, known_errors = read_known_failures(known_path)
+    known_failures = set(known_entries)
+    expired = find_expired_entries(known_entries, check_date)
+
+    lines = ['| suite | head failures | pre-existing | **new** | **P9 scope** | **unlisted** | flaky | fixed |',
+             '|---|---|---|---|---|---|---|---|']
+    blocked, details = (not p9_modules) or bool(known_errors) or bool(expired), []
+    if not p9_modules:
+        details.append(f'### P9 scope: no controller test files read from `{p9_script}`')
+    if known_errors:
+        details.append(f'### allowlist: invalid format in `{known_path}` (blocking)\n'
+                       + '\n'.join(f'- {err}' for err in known_errors))
+
+    all_now_passing = set()
+    suite_details = []
+    for suite in SUITES:
+        head, base = read(root, suite, 'head'), read(root, suite, 'base')
+        if head is None:
+            blocked = True
+            lines.append(f'| {suite} | did not run | - | **blocked** | - | - | - | - |')
+            continue
+        base = base or set()
+        flaky = (head - base) & read_flaky(root, suite)
+        stale = (head - base - flaky) & read_rerun(root, suite, 'stale')
+        new, fixed = sorted(head - base - flaky - stale), sorted(base - head)
+        preexisting = (head & base) | stale
+        # Pre-existing failures (stale ones included) inside the P9 scope; new ones are already counted above.
+        p9 = sorted(f for f in preexisting if in_p9_scope(suite, f, p9_modules))
+        unlisted = sorted(preexisting - known_failures)
+        now_passing = sorted(k for k in known_failures if k.startswith(f'{suite}: ') and k not in head)
+        all_now_passing.update(now_passing)
+        blocked |= bool(new) or bool(p9) or bool(unlisted)
+        lines.append(f'| {suite} | {len(head)} | {len(head & base) + len(stale)} | **{len(new)}** | **{len(p9)}** | **{len(unlisted)}** | {len(flaky)} | {len(fixed)} |')
+        if new:
+            suite_details.append(f'### {suite}: new failures\n' + '\n'.join(item(n) for n in new))
+        if p9:
+            suite_details.append(f'### {suite}: failures in the P9 scope (also on base; blocking)\n' + '\n'.join(item(n) for n in p9))
+        if unlisted:
+            suite_details.append(f'### {suite}: pre-existing failures not in ci/known_failures.txt (blocking)\n'
+                                 + '\n'.join(item(u) for u in unlisted))
+        if stale:
+            suite_details.append(f'### {suite}: pre-existing, missing from the cached base list (also fail on the base now; not blocking)\n'
+                                 + '\n'.join(f'- `{s}`' for s in sorted(stale)))
+        if flaky:
+            suite_details.append(f'### {suite}: flaky (failed on head, passed on rerun; not blocking)\n'
+                                 + '\n'.join(f'- `{f}`' for f in sorted(flaky)))
+        if fixed:
+            suite_details.append(f'### {suite}: fixed\n' + '\n'.join(f'- `{f}`' for f in fixed))
+        if now_passing:
+            suite_details.append(f'### {suite}: known failures now passing (remove from ci/known_failures.txt)\n'
+                                 + '\n'.join(f'- `{k}`' for k in now_passing))
+
+    if expired:
+        expired_lines = []
+        for failure_id, expiry in expired:
+            suffix = ' (now passing — delete this line from ci/known_failures.txt)' if failure_id in all_now_passing else ''
+            expired_lines.append(f'- `{failure_id}` — expired after `{expiry.isoformat()}`{suffix}')
+        details.append(
+            f'### allowlist: expired entries in `{known_path}` as of {check_date.isoformat()} Asia/Taipei (blocking)\n'
+            + '\n'.join(expired_lines)
+        )
+    details.extend(suite_details)
+
+    report = '\n'.join([
+        '## CI gate: ' + ('❌ blocked' if blocked else '✅ no new failures, P9 scope clean'),
+        '',
+        *lines,
+        '',
+        *details,
+        *(['', *safe_main_section(root, main_dir, main_label)] if main_dir else []),
+    ])
+    return blocked, report
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Compare head vs base CI failure lists.')
+    parser.add_argument('artifacts_dir', type=Path)
+    parser.add_argument('p9_script', nargs='?', type=Path, default=None)
+    parser.add_argument('main_dir', nargs='?', type=Path, default=None)
+    parser.add_argument('main_label', nargs='?', default='')
+    parser.add_argument(
+        '--today',
+        default=None,
+        help='Override current Asia/Taipei date for allowlist expiry checks (YYYY-MM-DD).',
+    )
+    args = parser.parse_args(argv)
+    if args.main_dir is not None and not args.main_label:
+        # Match previous len(sys.argv) > 4 behavior: main comparison requires both dir and label.
+        args.main_dir = None
+    today = None
+    if args.today is not None:
+        try:
+            today = parse_iso_date(args.today)
+        except ValueError as err:
+            parser.error(f'invalid --today date: {err}')
+    return args, today
+
+
+def main(argv=None):
+    args, today = parse_args(argv)
+    blocked, report = evaluate_gate(
+        args.artifacts_dir,
+        p9_script=args.p9_script,
+        main_dir=args.main_dir,
+        main_label=args.main_label,
+        today=today,
+    )
+    print(report)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as fh:
+            fh.write(report + '\n')
+    return 1 if blocked else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

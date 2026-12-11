@@ -460,11 +460,20 @@ def test_source_contract_routes_all_d1_writes_through_centralized_writer():
     assert _assert_httpx_only_in_callback(
         modal_source, filename="ml-service/modal_strategy_mining_app.py", allowed_fn=None
     ) == 0
-    _assert_no_disallowed_network_or_dynamic_imports(
+    job_s1_counts = _assert_no_disallowed_network_or_dynamic_imports(
         source,
         filename="ml-controller/strategy_mining_job_main.py",
         allowed_sys_modules_store_fn="_load_alpha_miner",
+        allowed_request_fn="_gcs_credentials_preflight",
+        allowed_importlib_util_fn="_load_alpha_miner",
     )
+    assert job_s1_counts == {
+        "sys_modules_stores": 1,
+        "request_imports": 1,
+        "request_uses": 1,
+        "importlib_util_attrs": 2,
+        "exec_module_uses": 1,
+    }
     _assert_no_disallowed_network_or_dynamic_imports(
         modal_source,
         filename="ml-service/modal_strategy_mining_app.py",
@@ -1068,7 +1077,17 @@ _D1_WRITE_ATTRS = frozenset({
     "_raw_batch_execute",
     "_worker_batch_execute",
 })
-_BANNED_REFLECTION_ATTRS = _D1_WRITE_ATTRS | frozenset({"query", "httpx", "modules", "import_module"})
+_BANNED_REFLECTION_ATTRS = _D1_WRITE_ATTRS | frozenset({
+    "query",
+    "httpx",
+    "modules",
+    "import_module",
+    "find_spec",
+    "exec_module",
+    "spec_from_file_location",
+    "module_from_spec",
+    "Request",
+})
 
 
 def _matches_module_prefix(name: str, prefixes: tuple[str, ...]) -> str | None:
@@ -1084,12 +1103,46 @@ def _assert_no_disallowed_network_or_dynamic_imports(
     filename: str,
     allowed_import_module_literals: frozenset[str] = frozenset(),
     allowed_sys_modules_store_fn: str | None = None,
-) -> None:
-    """Board #639 S1: ban alternate HTTP/socket libraries, AuthorizedSession, dynamic imports, and sys.modules reads."""
+    allowed_request_fn: str | None = None,
+    allowed_importlib_util_fn: str | None = None,
+) -> dict[str, int]:
+    """Board #639 S1 + CR F1a–d: ban alternate HTTP/socket libraries, AuthorizedSession, dynamic imports,
+    sys.modules reads/aliases, unlocated Request/importlib.util uses, and import_module aliases."""
     tree = ast.parse(source, filename=filename)
     sys_aliases: set[str] = set()
     import_module_aliases: set[str] = set()
     importlib_aliases: set[str] = set()
+    importlib_util_aliases: set[str] = set()
+
+    def _find_top_fn(fn_name: str | None) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+        if fn_name is None:
+            return None
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name == fn_name:
+                return top
+        return None
+
+    allowed_store_fn_node = _find_top_fn(allowed_sys_modules_store_fn)
+    allowed_request_fn_node = _find_top_fn(allowed_request_fn)
+    allowed_importlib_util_fn_node = _find_top_fn(allowed_importlib_util_fn)
+
+    # Track parent nodes so we can enforce exact structural contexts for whitelisted idioms.
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+
+    def _is_inside(node: ast.AST, ancestor: ast.AST | None) -> bool:
+        if ancestor is None:
+            return False
+        cur: ast.AST | None = node
+        while cur is not None:
+            if cur is ancestor:
+                return True
+            cur = parents.get(cur)
+        return False
+
+    request_imports = 0
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1100,12 +1153,22 @@ def _assert_no_disallowed_network_or_dynamic_imports(
                 if alias.name == "google.auth.transport.requests" or alias.name.startswith("google.auth.transport.requests."):
                     raise AssertionError(
                         f"{filename}:{node.lineno}: import {alias.name!r} disallowed "
-                        "(only 'from google.auth.transport.requests import Request' is permitted)"
+                        "(only 'from google.auth.transport.requests import Request' inside "
+                        f"{allowed_request_fn or '<none>'} is permitted)"
                     )
                 if alias.name == "sys":
                     sys_aliases.add(alias.asname or "sys")
                 elif alias.name == "importlib":
                     importlib_aliases.add(alias.asname or "importlib")
+                elif alias.name == "importlib.util" or alias.name.startswith("importlib.util."):
+                    if allowed_importlib_util_fn is None:
+                        raise AssertionError(f"{filename}:{node.lineno}: import {alias.name!r} disallowed")
+                    if alias.name != "importlib.util":
+                        raise AssertionError(f"{filename}:{node.lineno}: import {alias.name!r} disallowed")
+                    if alias.asname:
+                        importlib_util_aliases.add(alias.asname)
+                    else:
+                        importlib_aliases.add("importlib")
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             hit = _matches_module_prefix(mod, _BANNED_NETWORK_MODULES)
@@ -1118,79 +1181,191 @@ def _assert_no_disallowed_network_or_dynamic_imports(
                             f"{filename}:{node.lineno}: 'from google.auth.transport import {alias.name}' disallowed"
                         )
             elif mod == "google.auth.transport.requests":
-                for alias in node.names:
-                    if alias.name != "Request":
-                        raise AssertionError(
-                            f"{filename}:{node.lineno}: only Request may be imported from google.auth.transport.requests "
-                            f"(got {alias.name!r})"
-                        )
+                # F1a: at most 1 unaliased `from google.auth.transport.requests import Request`,
+                # strictly inside allowed_request_fn.
+                if allowed_request_fn_node is None or not _is_inside(node, allowed_request_fn_node):
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: 'from google.auth.transport.requests import ...' "
+                        f"disallowed outside {allowed_request_fn or '<none>'}"
+                    )
+                if len(node.names) != 1 or node.names[0].name != "Request" or node.names[0].asname is not None:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: only unaliased 'from google.auth.transport.requests import Request' "
+                        f"is permitted (got {ast.unparse(node)})"
+                    )
+                request_imports += 1
+                if request_imports > 1:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: duplicate 'from google.auth.transport.requests import Request' disallowed"
+                    )
             elif mod == "importlib":
                 for alias in node.names:
                     if alias.name == "util":
-                        continue
-                    if alias.name in {"import_module", "*"}:
+                        if allowed_importlib_util_fn is None:
+                            raise AssertionError(f"{filename}:{node.lineno}: 'from importlib import util' disallowed")
+                        importlib_util_aliases.add(alias.asname or "util")
+                    elif alias.name in {"import_module", "*"}:
                         if not allowed_import_module_literals:
                             raise AssertionError(f"{filename}:{node.lineno}: 'from importlib import {alias.name}' disallowed")
                         import_module_aliases.add(alias.asname or alias.name)
+            elif mod == "importlib.util" or mod.startswith("importlib.util."):
+                raise AssertionError(f"{filename}:{node.lineno}: 'from {mod} import ...' disallowed")
             elif mod == "sys":
                 for alias in node.names:
                     if alias.name in {"modules", "*"}:
                         raise AssertionError(f"{filename}:{node.lineno}: 'from sys import {alias.name}' disallowed")
 
-    allowed_store_fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-    if allowed_sys_modules_store_fn is not None:
-        for top in tree.body:
-            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name == allowed_sys_modules_store_fn:
-                allowed_store_fn_node = top
-                break
+    counts = {
+        "sys_modules_stores": 0,
+        "request_imports": request_imports,
+        "request_uses": 0,
+        "importlib_util_attrs": 0,
+        "exec_module_uses": 0,
+    }
 
-    # Track parent nodes so we can distinguish the single permitted `sys.modules[spec.name] = module` store.
-    parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[child] = parent
-
-    sys_modules_stores = 0
-
-    def _is_sys_modules_attr(node: ast.AST) -> bool:
+    def _is_whitelisted_import_module_call(call_node: ast.AST) -> bool:
         return (
-            isinstance(node, ast.Attribute)
-            and node.attr == "modules"
-            and isinstance(node.value, ast.Name)
-            and node.value.id in (sys_aliases or {"sys"})
+            isinstance(call_node, ast.Call)
+            and len(call_node.args) == 1
+            and not call_node.keywords
+            and isinstance(call_node.args[0], ast.Constant)
+            and isinstance(call_node.args[0].value, str)
+            and call_node.args[0].value in allowed_import_module_literals
         )
 
-    def _visit(node: ast.AST, in_allowed_store_fn: bool) -> None:
-        nonlocal sys_modules_stores
+    def _is_importlib_util_base(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in importlib_util_aliases:
+            return True
+        if (
+            isinstance(expr, ast.Attribute)
+            and expr.attr == "util"
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in (importlib_aliases or {"importlib"})
+        ):
+            return True
+        return False
+
+    def _visit(
+        node: ast.AST,
+        in_allowed_store_fn: bool,
+        in_allowed_request_fn: bool,
+        in_allowed_util_fn: bool,
+    ) -> None:
         now_in_store_fn = in_allowed_store_fn or (allowed_store_fn_node is not None and node is allowed_store_fn_node)
+        now_in_request_fn = in_allowed_request_fn or (
+            allowed_request_fn_node is not None and node is allowed_request_fn_node
+        )
+        now_in_util_fn = in_allowed_util_fn or (
+            allowed_importlib_util_fn_node is not None and node is allowed_importlib_util_fn_node
+        )
 
         if isinstance(node, ast.Name) and node.id == "AuthorizedSession":
             raise AssertionError(f"{filename}:{node.lineno}: AuthorizedSession disallowed")
         if isinstance(node, ast.Attribute) and node.attr == "AuthorizedSession":
             raise AssertionError(f"{filename}:{node.lineno}: .AuthorizedSession disallowed")
 
+        # F1b: find_spec is unconditionally banned everywhere.
+        if (isinstance(node, ast.Name) and node.id == "find_spec") or (
+            isinstance(node, ast.Attribute) and node.attr == "find_spec"
+        ):
+            raise AssertionError(f"{filename}:{node.lineno}: find_spec disallowed")
+
+        # F1a: `Request` may ONLY appear inside allowed_request_fn as `credentials.refresh(Request())`.
+        if isinstance(node, ast.Attribute) and node.attr == "Request":
+            raise AssertionError(f"{filename}:{node.lineno}: .Request disallowed ({ast.unparse(node)})")
+        if isinstance(node, ast.Name) and node.id == "Request":
+            parent = parents.get(node)
+            grandparent = parents.get(parent) if parent is not None else None
+            is_allowed_refresh_arg = (
+                now_in_request_fn
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+                and not parent.args
+                and not parent.keywords
+                and isinstance(grandparent, ast.Call)
+                and isinstance(grandparent.func, ast.Attribute)
+                and grandparent.func.attr == "refresh"
+                and isinstance(grandparent.func.value, ast.Name)
+                and grandparent.func.value.id == "credentials"
+                and len(grandparent.args) == 1
+                and grandparent.args[0] is parent
+                and not grandparent.keywords
+            )
+            if not is_allowed_refresh_arg:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: Request may only appear as credentials.refresh(Request()) "
+                    f"inside {allowed_request_fn or '<none>'}"
+                )
+            counts["request_uses"] += 1
+            if counts["request_uses"] > 1:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: unexpected extra Request() use in {allowed_request_fn}"
+                )
+
+        # F1b: importlib.util.* and .exec_module restricted to allowed_importlib_util_fn with exact counts.
+        if isinstance(node, ast.Name) and node.id in importlib_util_aliases:
+            parent = parents.get(node)
+            if not (now_in_util_fn and isinstance(parent, ast.Attribute) and parent.value is node):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: importlib.util alias {node.id!r} disallowed outside "
+                    f"{allowed_importlib_util_fn or '<none>'}"
+                )
+        if isinstance(node, ast.Attribute) and _is_importlib_util_base(node):
+            parent = parents.get(node)
+            if not (
+                now_in_util_fn
+                and isinstance(parent, ast.Attribute)
+                and parent.value is node
+                and parent.attr in {"spec_from_file_location", "module_from_spec"}
+            ):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: importlib.util reference disallowed outside "
+                    f"spec_from_file_location/module_from_spec in {allowed_importlib_util_fn or '<none>'}"
+                )
+        if isinstance(node, ast.Attribute) and _is_importlib_util_base(node.value):
+            if not now_in_util_fn or node.attr not in {"spec_from_file_location", "module_from_spec"}:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: disallowed importlib.util.{node.attr} "
+                    f"(only spec_from_file_location/module_from_spec inside {allowed_importlib_util_fn or '<none>'})"
+                )
+            counts["importlib_util_attrs"] += 1
+            if counts["importlib_util_attrs"] > 2:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: unexpected extra importlib.util attribute in {allowed_importlib_util_fn}"
+                )
+        if (isinstance(node, ast.Attribute) and node.attr == "exec_module") or (
+            isinstance(node, ast.Name) and node.id == "exec_module"
+        ):
+            if not now_in_util_fn:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: exec_module disallowed outside {allowed_importlib_util_fn or '<none>'}"
+                )
+            counts["exec_module_uses"] += 1
+            if counts["exec_module_uses"] > 1:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: unexpected extra exec_module in {allowed_importlib_util_fn}"
+                )
+
+        # F1c: ANY `.import_module` attribute (or imported alias) MUST be the direct func of a whitelisted literal Call.
+        if isinstance(node, ast.Attribute) and node.attr == "import_module":
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Call) and parent.func is node and _is_whitelisted_import_module_call(parent)):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: uncalled or disallowed .import_module reference: "
+                    f"{ast.unparse(parent if isinstance(parent, ast.Call) and parent.func is node else node)}"
+                )
+        if isinstance(node, ast.Name) and node.id in import_module_aliases:
+            parent = parents.get(node)
+            if not (isinstance(parent, ast.Call) and parent.func is node and _is_whitelisted_import_module_call(parent)):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: uncalled or disallowed import_module alias {node.id!r}"
+                )
+
         if isinstance(node, ast.Call):
             if (isinstance(node.func, ast.Name) and node.func.id == "__import__") or (
                 isinstance(node.func, ast.Attribute) and node.func.attr == "__import__"
             ):
                 raise AssertionError(f"{filename}:{node.lineno}: __import__() disallowed")
-
-            is_import_module_call = (
-                (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
-                or (isinstance(node.func, ast.Name) and node.func.id in import_module_aliases)
-            )
-            if is_import_module_call:
-                single_literal = (
-                    len(node.args) == 1
-                    and not node.keywords
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
-                    and node.args[0].value in allowed_import_module_literals
-                )
-                if not single_literal:
-                    raise AssertionError(
-                        f"{filename}:{node.lineno}: dynamic/disallowed import_module() call: {ast.unparse(node)}"
-                    )
 
             if (
                 isinstance(node.func, ast.Name)
@@ -1203,30 +1378,35 @@ def _assert_no_disallowed_network_or_dynamic_imports(
                     f"{filename}:{node.lineno}: getattr(..., {node.args[1].value!r}) reflection bypass disallowed"
                 )
 
-        if _is_sys_modules_attr(node):
+        # F1d: ANY `.modules` attribute (regardless of base expression) must be the single allowed
+        # `sys.modules[...] = ...` store inside allowed_sys_modules_store_fn.
+        if isinstance(node, ast.Attribute) and node.attr == "modules":
             parent = parents.get(node)
             is_allowed_store = (
                 now_in_store_fn
+                and isinstance(node.value, ast.Name)
+                and node.value.id in (sys_aliases or {"sys"})
                 and isinstance(parent, ast.Subscript)
                 and parent.value is node
                 and isinstance(parent.ctx, ast.Store)
             )
             if is_allowed_store:
-                sys_modules_stores += 1
-                if sys_modules_stores > 1:
+                counts["sys_modules_stores"] += 1
+                if counts["sys_modules_stores"] > 1:
                     raise AssertionError(
                         f"{filename}:{node.lineno}: unexpected extra sys.modules[...] store in {allowed_sys_modules_store_fn}"
                     )
             else:
                 raise AssertionError(
-                    f"{filename}:{node.lineno}: sys.modules access disallowed outside single store in "
-                    f"{allowed_sys_modules_store_fn or '<none>'}"
+                    f"{filename}:{node.lineno}: .modules access disallowed outside single sys.modules[...] store in "
+                    f"{allowed_sys_modules_store_fn or '<none>'} (got {ast.unparse(node)})"
                 )
 
         for child in ast.iter_child_nodes(node):
-            _visit(child, now_in_store_fn)
+            _visit(child, now_in_store_fn, now_in_request_fn, now_in_util_fn)
 
-    _visit(tree, False)
+    _visit(tree, False, False, False)
+    return counts
 
 
 def _assert_d1_writes_routed_through_centralized_writer(
@@ -1390,32 +1570,64 @@ def test_source_contract_httpx_only_in_callback():
 
 
 def test_source_contract_s1_network_and_dynamic_import_guards():
-    """Board #639 S1: AST guards block alternate HTTP libs, AuthorizedSession, dynamic imports, sys.modules reads, and .httpx."""
+    """Board #639 S1 + CR F1a-d: AST guards block alternate HTTP libs, AuthorizedSession, dynamic imports,
+    sys.modules reads/aliases, unlocated Request/importlib.util uses, import_module aliases, and .httpx."""
     job_source = Path(job.__file__).read_text(encoding="utf-8")
     modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
 
-    # Legitimate production files pass (including google.auth.transport.requests.Request, importlib.util,
-    # sys.modules[spec.name] = module inside _load_alpha_miner, and importlib.import_module("strategy_mining_job_main") in modal).
-    _assert_no_disallowed_network_or_dynamic_imports(
+    # Legitimate production files pass with exact scoped whitelist counts.
+    job_counts = _assert_no_disallowed_network_or_dynamic_imports(
         job_source,
         filename="ml-controller/strategy_mining_job_main.py",
         allowed_sys_modules_store_fn="_load_alpha_miner",
+        allowed_request_fn="_gcs_credentials_preflight",
+        allowed_importlib_util_fn="_load_alpha_miner",
     )
-    _assert_no_disallowed_network_or_dynamic_imports(
+    assert job_counts == {
+        "sys_modules_stores": 1,
+        "request_imports": 1,
+        "request_uses": 1,
+        "importlib_util_attrs": 2,
+        "exec_module_uses": 1,
+    }
+    modal_counts = _assert_no_disallowed_network_or_dynamic_imports(
         modal_source,
         filename="ml-service/modal_strategy_mining_app.py",
         allowed_import_module_literals=frozenset({"strategy_mining_job_main"}),
     )
+    assert modal_counts == {
+        "sys_modules_stores": 0,
+        "request_imports": 0,
+        "request_uses": 0,
+        "importlib_util_attrs": 0,
+        "exec_module_uses": 0,
+    }
 
-    # Positive controls: allowed idioms pass cleanly.
-    _assert_no_disallowed_network_or_dynamic_imports(
-        "import importlib.util\nimport sys\nfrom google.auth.transport.requests import Request\n"
-        "def _load_alpha_miner():\n    sys.modules['x'] = object()\n",
+    # Positive controls: allowed scoped idioms pass cleanly.
+    pos_counts = _assert_no_disallowed_network_or_dynamic_imports(
+        "import importlib.util\nimport sys\n"
+        "def _gcs_credentials_preflight(credentials):\n"
+        "    from google.auth.transport.requests import Request\n"
+        "    credentials.refresh(Request())\n"
+        "def _load_alpha_miner(path):\n"
+        "    spec = importlib.util.spec_from_file_location('m', path)\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules[spec.name] = mod\n"
+        "    spec.loader.exec_module(mod)\n",
         filename="<allowed>",
         allowed_sys_modules_store_fn="_load_alpha_miner",
+        allowed_request_fn="_gcs_credentials_preflight",
+        allowed_importlib_util_fn="_load_alpha_miner",
     )
+    assert pos_counts == {
+        "sys_modules_stores": 1,
+        "request_imports": 1,
+        "request_uses": 1,
+        "importlib_util_attrs": 2,
+        "exec_module_uses": 1,
+    }
 
-    # S1 bypass mutations (H5-H10, H12, H16 + variants) MUST all fail.
+    # S1 + CR F1a-d bypass mutations MUST all fail.
     s1_bad_job_snippets = [
         "import requests\nrequests.put('https://x')\n",
         "from requests import post\npost('https://x')\n",
@@ -1437,6 +1649,23 @@ def test_source_contract_s1_network_and_dynamic_import_guards():
         "import sys\ndef _load_alpha_miner(): return sys.modules['httpx']\n",
         "import sys\ndef other(): sys.modules['x'] = 1\n",
         "def f(mod): return getattr(mod, 'httpx')\n",
+        # F1a (X01 / X14 / W3): Request outside credentials.refresh(Request()), second import, or aliased import.
+        "def _gcs_credentials_preflight():\n    from google.auth.transport.requests import Request\n    Request()(url='https://x', method='PUT')\n",
+        "def other():\n    from google.auth.transport.requests import Request\n    Request()(url='https://x', method='POST')\n",
+        "def _gcs_credentials_preflight(credentials):\n    from google.auth.transport.requests import Request\n    from google.auth.transport.requests import Request\n    credentials.refresh(Request())\n",
+        "def _gcs_credentials_preflight(credentials):\n    from google.auth.transport.requests import Request as R\n    credentials.refresh(R())\n",
+        # F1b (X02 / W2): importlib.util / exec_module outside _load_alpha_miner, extra uses, or find_spec anywhere.
+        "import importlib.util\ndef other(p):\n    s = importlib.util.spec_from_file_location('x', p)\n    m = importlib.util.module_from_spec(s)\n    s.loader.exec_module(m)\n",
+        "import importlib.util\ndef _load_alpha_miner():\n    return importlib.util.find_spec('httpx')\n",
+        "import importlib.util\ndef _load_alpha_miner(p):\n    s1 = importlib.util.spec_from_file_location('a', p)\n    s2 = importlib.util.spec_from_file_location('b', p)\n    m = importlib.util.module_from_spec(s1)\n    s1.loader.exec_module(m)\n",
+        "import importlib.util\ndef _load_alpha_miner(p):\n    s = importlib.util.spec_from_file_location('a', p)\n    m = importlib.util.module_from_spec(s)\n    s.loader.exec_module(m)\n    s.loader.exec_module(m)\n",
+        "import importlib.util as iu\ndef other(p): return iu.spec_from_file_location('x', p)\n",
+        "from importlib.util import spec_from_file_location\n",
+        # F1c (B01b): import_module alias reference without direct whitelisted call.
+        "import importlib\ndef other():\n    _im = importlib.import_module\n    return _im('httpx')\n",
+        # F1d (X03): sys.modules via assigned alias `m = sys; m.modules[...]`.
+        "import sys\ndef other():\n    m = sys\n    return m.modules['httpx']\n",
+        "import sys\ndef _load_alpha_miner():\n    m = sys\n    m.modules['x'] = object()\n",
     ]
     for snippet in s1_bad_job_snippets:
         with pytest.raises(AssertionError, match="."):
@@ -1444,6 +1673,8 @@ def test_source_contract_s1_network_and_dynamic_import_guards():
                 snippet,
                 filename="<s1-mutation>",
                 allowed_sys_modules_store_fn="_load_alpha_miner",
+                allowed_request_fn="_gcs_credentials_preflight",
+                allowed_importlib_util_fn="_load_alpha_miner",
             )
 
     # Attribute-chain .httpx (H16: services.d1_client.httpx.put(...)) blocked by httpx guard.
@@ -1459,11 +1690,16 @@ def test_source_contract_s1_network_and_dynamic_import_guards():
             filename="<h16-getattr-mutation>",
             allowed_fn=None,
         )
-    # Modal-specific S1 checks: any other import_module target or dynamic var fails.
+    # Modal-specific S1 + F1a/F1b/F1c/F1d checks: any other import_module target, alias, Request, or importlib.util (MD03) fails.
     for modal_bad in [
         "import requests\nrequests.put('https://x')\n",
         "import importlib\nimportlib.import_module('httpx')\n",
         "import importlib\ndef f(name): return importlib.import_module(name)\n",
+        "import importlib\n_im = importlib.import_module\n_im('httpx')\n",
+        "import importlib.util\nimportlib.util.find_spec('httpx')\n",
+        "from importlib import util\n",
+        "from google.auth.transport.requests import Request\nRequest()(url='https://x')\n",
+        "import sys\nm = sys\nm.modules['httpx']\n",
     ]:
         with pytest.raises(AssertionError):
             _assert_no_disallowed_network_or_dynamic_imports(
@@ -1510,3 +1746,61 @@ def test_source_contract_s2_d1_writer_ast_guards():
                 snippet,
                 filename="<s2-mutation>",
             )
+
+
+def test_runtime_proxy_query_guard_enforces_select_only_in_canary_and_preserves_non_canary(monkeypatch):
+    """Board #639 F2 (Wei 12/11 AQ): proxy.query blocks non-SELECT / WITH-INSERT / multi-statement SQL
+    in canary mode BEFORE calling client_for_domain, while leaving non-canary passthrough unchanged."""
+    gateway_calls: list[tuple[tuple, dict]] = []
+
+    class _FakeDomainClient:
+        def query(self, *args, **kwargs):
+            gateway_calls.append((args, kwargs))
+            return [{"ok": 1}]
+
+    def _fake_client_for_domain(_domain):
+        return _FakeDomainClient()
+
+    monkeypatch.setattr(job, "client_for_domain", _fake_client_for_domain)
+    proxy = job._ResearchD1ClientProxy()
+
+    # 1) Canary mode positive controls: legitimate SELECT queries pass through (including comments & quoted ';').
+    monkeypatch.setenv("STRATEGY_MINING_CANARY", "1")
+    for ok_sql in (
+        "SELECT run_id, updated_at FROM strategy_mining_runs WHERE run_id = ?",
+        "/* leading comment */ SELECT status FROM strategy_mining_runs WHERE note != 'delete;x';",
+        "-- line comment\nSELECT 1",
+    ):
+        gateway_calls.clear()
+        rows = proxy.query(ok_sql, ["r1"], timeout=15.0)
+        assert rows == [{"ok": 1}]
+        assert gateway_calls == [((ok_sql, ["r1"]), {"timeout": 15.0})]
+
+    # 2) Canary mode negative controls: every non-SELECT, WITH...INSERT, multi-statement, comment-masked write,
+    #    kwarg sql=, or non-string SQL MUST raise BEFORE calling client_for_domain.
+    bad_sqls: list[tuple[tuple, dict]] = [
+        (("INSERT INTO strategy_mining_runs (run_id) VALUES (?)", ["x"]), {}),
+        (("UPDATE strategy_mining_runs SET status = 'x' WHERE run_id = ?", ["x"]), {}),
+        (("DELETE FROM strategy_mining_runs WHERE run_id = ?", ["x"]), {}),
+        (("WITH cte AS (SELECT 1) INSERT INTO strategy_mining_runs (run_id) SELECT * FROM cte",), {}),
+        (("SELECT 1; DELETE FROM strategy_mining_runs",), {}),
+        (("SELECT 1; SELECT 2",), {}),
+        (("-- innocent comment\nDELETE FROM strategy_mining_runs",), {}),
+        (("/* block comment */ UPDATE strategy_mining_runs SET status = 'x'",), {}),
+        (("PRAGMA table_info(strategy_mining_runs)",), {}),
+        ((), {"sql": "DELETE FROM strategy_mining_runs"}),
+        ((None,), {}),
+        (("SELECT 'unclosed",), {}),
+    ]
+    for args, kwargs in bad_sqls:
+        gateway_calls.clear()
+        with pytest.raises(job.CanaryWriteBlockedError, match="proxy_query_non_select"):
+            proxy.query(*args, **kwargs)
+        assert gateway_calls == [], f"gateway called despite canary block for {args!r} {kwargs!r}"
+
+    # 3) Non-canary mode: passthrough is unchanged (exact args & kwargs forwarded without blocking).
+    monkeypatch.setenv("STRATEGY_MINING_CANARY", "0")
+    gateway_calls.clear()
+    rows = proxy.query("PRAGMA table_info(strategy_mining_runs)", ["p"], timeout=7.5)
+    assert rows == [{"ok": 1}]
+    assert gateway_calls == [(("PRAGMA table_info(strategy_mining_runs)", ["p"]), {"timeout": 7.5})]

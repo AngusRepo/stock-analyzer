@@ -37,6 +37,26 @@ MANUAL_FIELDS = ("slice_a_identity", "allocator_decisions", "live_tests", "slipp
 # G2 counters with no stored source or agreed definition yet (left out: G2 fails on them).
 UNDEFINED_HEALTH = ("ledger_cross_write",)
 SCOPE_ERROR_MARKERS = ("paper_execution_scope", "paper_execution_unscoped_database", "clock_regression")
+TICKET_ERROR_STATUSES = ("error", "blocked")
+LIVE_ACCOUNT_SCOPE_PREFIX = "live:sinopac:"
+LIVE_ACCOUNT_SCOPE_UPPER = "live:sinopac;"
+TICKET_SCOPE_VIOLATIONS_SQL_PREFIX = (
+    "SELECT COUNT(*) AS n FROM scheduler_execution_tickets_v1 "
+    "WHERE status IN ('error','blocked') AND business_date=? AND ("
+)
+ACCOUNT_OBSERVATION_FIRST_SCOPE_SQL = (
+    "SELECT MIN(account_scope) AS account_scope FROM live_account_observations_v1 "
+    "WHERE account_scope>=? AND account_scope<?"
+)
+ACCOUNT_OBSERVATION_NEXT_SCOPE_SQL = (
+    "SELECT MIN(account_scope) AS account_scope FROM live_account_observations_v1 "
+    "WHERE account_scope>? AND account_scope<?"
+)
+ACCOUNT_OBSERVATION_MAX_SCOPES = 64
+ACCOUNT_OBSERVATION_LATEST_SQL = (
+    "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
+    "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1"
+)
 
 
 def _day_minus(day: str, days: int) -> str:
@@ -195,8 +215,7 @@ class Collector:
         params = [day, *(f"%{m}%" for m in SCOPE_ERROR_MARKERS)]
         stages = self.q("ops", f"SELECT COUNT(*) AS n FROM pipeline_stage_runs WHERE business_date=? AND ({like})",
                         params)
-        tickets = self.q("ops", f"SELECT COUNT(*) AS n FROM scheduler_execution_tickets_v1 "
-                                f"WHERE business_date=? AND ({like})", params)
+        tickets = self.q("ops", f"{TICKET_SCOPE_VIOLATIONS_SQL_PREFIX}{like})", params)
         return int(stages[0]["n"]) + int(tickets[0]["n"])
 
     def evening_chain_incomplete(self, day: str) -> int:
@@ -275,18 +294,38 @@ class Collector:
     def account_observation(self) -> dict[str, Any] | None:
         from services.live_account_snapshot import LiveAccountObservations
 
-        rows = self.q("execution", "SELECT account_scope,request_id FROM live_account_observations_v1 "
-                                   "ORDER BY observed_at DESC LIMIT 1", [])
-        if not rows:
+        explicit_scope = self.manual.get("account_scope")
+        if explicit_scope is not None:
+            if not isinstance(explicit_scope, str) or not explicit_scope.startswith(LIVE_ACCOUNT_SCOPE_PREFIX):
+                self.gaps.append("live_account_scope_invalid")
+                return None
+            scopes = [explicit_scope]
+        else:
+            scopes = []
+            row = self.q("execution", ACCOUNT_OBSERVATION_FIRST_SCOPE_SQL,
+                         [LIVE_ACCOUNT_SCOPE_PREFIX, LIVE_ACCOUNT_SCOPE_UPPER])
+            scope = str(row[0]["account_scope"]) if row and row[0].get("account_scope") else None
+            while scope is not None and len(scopes) < ACCOUNT_OBSERVATION_MAX_SCOPES:
+                scopes.append(scope)
+                nxt = self.q("execution", ACCOUNT_OBSERVATION_NEXT_SCOPE_SQL, [scope, LIVE_ACCOUNT_SCOPE_UPPER])
+                scope = str(nxt[0]["account_scope"]) if nxt and nxt[0].get("account_scope") else None
+
+        candidates: list[Mapping[str, Any]] = []
+        for scope in scopes:
+            rows = self.q("execution", ACCOUNT_OBSERVATION_LATEST_SQL, [scope])
+            if rows:
+                candidates.append(rows[0])
+        if not candidates:
             self.gaps.append("live_account_observation_missing")
             return None
+        latest = max(candidates, key=lambda r: (str(r.get("observed_at") or ""), str(r.get("request_id") or "")))
 
         def refuse_write(*_: Any) -> Any:
             raise RuntimeError("collector_is_read_only")
 
         store = LiveAccountObservations(query=lambda sql, params, timeout=None: self.q("execution", sql, params),
                                         execute=refuse_write)
-        return store.get(rows[0]["account_scope"], rows[0]["request_id"])  # integrity re-checked
+        return store.get(latest["account_scope"], latest["request_id"])  # integrity re-checked
 
     # --- bundle -------------------------------------------------------------
 
@@ -345,11 +384,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--calendar-start", required=True)
     parser.add_argument("--manual", required=True, type=Path)
     parser.add_argument("--signal", type=Path)
+    parser.add_argument("--account-scope", default=None)
     parser.add_argument("--policy", default=gate.DEFAULT_POLICY, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     policy = gate.validate_policy(gate._strict_json(args.policy.read_text(encoding="utf-8")))
     manual = gate._strict_json(args.manual.read_text(encoding="utf-8"))
+    if args.account_scope is not None:
+        manual = {**manual, "account_scope": args.account_scope}
     signal = gate._strict_json(args.signal.read_text(encoding="utf-8")) if args.signal else None
     query, kv_get = _live_sources()
     collector = Collector(policy=policy, manual=manual, signal=signal, query=query, kv_get=kv_get,

@@ -64,3 +64,46 @@ export function formatStrategyTrendTooltip(
 ): string {
   return `${date} 累積 ${formatStrategyRewardMetric(equity - origin, unit)}`
 }
+
+export type StrategyTrendGeometry = {
+  width: number
+  height: number
+  padX: number
+  padY: number
+  originY: number
+  path: string
+  areaPath: string
+  dots: Array<{ x: number; y: number; r: number }>
+}
+
+export function buildStrategyTrendGeometry(
+  points: Array<{ date: string; equity: number }>,
+  origin: number,
+  opts?: { width?: number; height?: number; padX?: number; padY?: number },
+): StrategyTrendGeometry {
+  const width = opts?.width ?? 360
+  const height = opts?.height ?? 108
+  const padX = opts?.padX ?? 6
+  const padY = opts?.padY ?? 10
+  const values = [origin, ...points.map((point) => point.equity)]
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = max - min || 0.001
+  const xAt = (index: number) =>
+    points.length <= 1 ? width / 2 : padX + (index / (points.length - 1)) * (width - 2 * padX)
+  const yAt = (value: number) =>
+    height - padY - ((value - min) / span) * (height - 2 * padY)
+  const originY = yAt(origin)
+  const dots = points.map((point, index) => ({
+    x: xAt(index),
+    y: yAt(point.equity),
+    r: index === points.length - 1 ? 3 : 1.6,
+  }))
+  const path = dots
+    .map((dot, index) => `${index ? 'L' : 'M'}${dot.x.toFixed(1)},${dot.y.toFixed(1)}`)
+    .join(' ')
+  const areaPath = dots.length > 1
+    ? `${path} L${dots[dots.length - 1].x.toFixed(1)},${originY.toFixed(1)} L${dots[0].x.toFixed(1)},${originY.toFixed(1)} Z`
+    : ''
+  return { width, height, padX, padY, originY, path, areaPath, dots }
+}

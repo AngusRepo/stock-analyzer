@@ -330,14 +330,58 @@ function enrichPendingBuysWithScoreV2(
   }))
 }
 
+export type PendingBuyWeightOf = (item: PendingBuy) => number | null | undefined
+
+function compareDescendingFinite(a: unknown, b: unknown): number {
+  const aValid = typeof a === 'number' && Number.isFinite(a)
+  const bValid = typeof b === 'number' && Number.isFinite(b)
+  if (aValid && bValid) {
+    if (a > b) return -1
+    if (a < b) return 1
+    return 0
+  }
+  if (aValid) return -1
+  if (bValid) return 1
+  return 0
+}
+
+function toFiniteConfidence(value: unknown): number | null {
+  if (value === null || value === undefined || typeof value === 'boolean') return null
+  if (typeof value === 'string' && value.trim() === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+export function comparePendingBuysForExecution(
+  a: PendingBuy,
+  b: PendingBuy,
+  weightOf?: PendingBuyWeightOf,
+): number {
+  if (weightOf) {
+    const weightCmp = compareDescendingFinite(weightOf(a), weightOf(b))
+    if (weightCmp !== 0) return weightCmp
+  }
+  const scoreCmp = compareDescendingFinite(a.score_v2?.finalScore, b.score_v2?.finalScore)
+  if (scoreCmp !== 0) return scoreCmp
+  const confidenceCmp = compareDescendingFinite(
+    toFiniteConfidence(a.confidence),
+    toFiniteConfidence(b.confidence),
+  )
+  if (confidenceCmp !== 0) return confidenceCmp
+  if (a.symbol < b.symbol) return -1
+  if (a.symbol > b.symbol) return 1
+  return 0
+}
+
+export function orderPendingBuysForExecution(
+  items: PendingBuy[],
+  weightOf?: PendingBuyWeightOf,
+): PendingBuy[] {
+  return [...items].sort((a, b) => comparePendingBuysForExecution(a, b, weightOf))
+}
+
 function sortPendingBuysByScoreV2(pendingBuys: PendingBuy[]): PendingBuy[] {
-  return [...pendingBuys].sort((a, b) => {
-    const scoreDiff = (b.score_v2?.finalScore ?? Number.NEGATIVE_INFINITY) - (a.score_v2?.finalScore ?? Number.NEGATIVE_INFINITY)
-    if (scoreDiff !== 0) return scoreDiff
-    const confidenceDiff = Number(b.confidence ?? 0) - Number(a.confidence ?? 0)
-    if (confidenceDiff !== 0) return confidenceDiff
-    return a.symbol.localeCompare(b.symbol)
-  })
+  return orderPendingBuysForExecution(pendingBuys)
 }
 
 function rowsToCounts(rows: PendingBuyCountRow[] | undefined): Record<string, number> {

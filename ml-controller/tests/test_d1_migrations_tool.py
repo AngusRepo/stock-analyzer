@@ -4,8 +4,8 @@ import subprocess
 
 import pytest
 
-from tools.d1 import migrations as tool
-from tools.d1.migrations import OVERRIDES, DATABASES, WORKER, classify, parse
+from scripts.d1 import migrations as tool
+from scripts.d1.migrations import OVERRIDES, DATABASES, WORKER, classify, parse
 
 
 def write(tmp_path, name, sql):

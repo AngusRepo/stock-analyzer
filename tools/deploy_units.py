@@ -36,15 +36,16 @@ LIVE = {
 }
 MONITORING_DIR = 'worker/src/monitoring'
 UNITS = {
-    'worker': ('worker', 'tools/deploy_worker_with_provenance.mjs'),
-    'pages': ('frontend', 'tools/deploy_pages_with_provenance.mjs'),
-    'monitoring': (MONITORING_DIR, 'tools/deploy_monitoring_worker_with_provenance.mjs'),
+    'worker': ('worker', 'scripts/deploy_worker_with_provenance.mjs'),
+    'pages': ('frontend', 'scripts/deploy_pages_with_provenance.mjs'),
+    'monitoring': (MONITORING_DIR, 'scripts/deploy_monitoring_worker_with_provenance.mjs'),
 }
 # Worker build inputs outside src/; everything else under worker/ (migrations, scripts, notes) is not bundled.
 WORKER_CONFIG = {'worker/wrangler.toml', 'worker/package.json', 'worker/package-lock.json', 'worker/tsconfig.json'}
 MONITORING_CONFIG = {'worker/wrangler.monitoring.toml', 'worker/package.json', 'worker/package-lock.json', 'worker/tsconfig.json'}
-SHARED = {'infra/gcp-scheduler-jobs.json', 'tools/worker_deploy_preflight.mjs'}
-UNIT_SHARED = {'worker': SHARED, 'pages': SHARED, 'monitoring': set()}
+PREFLIGHT = 'scripts/worker_deploy_preflight.mjs'
+SHARED = {'infra/gcp-scheduler-jobs.json', PREFLIGHT}
+UNIT_SHARED = {'worker': SHARED, 'pages': SHARED, 'monitoring': {PREFLIGHT}}
 SOURCE = {'.ts', '.tsx', '.js', '.mjs'}
 SPECIFIER = re.compile(r"""(?:\bfrom|\bimport)\s*\(?\s*['"](\.{1,2}/[^'"]+)['"]""")
 TEST = re.compile(r'(^|/)(__tests__|tests?)/|\.(test|spec)[A-Za-z]*\.[a-z]+$')

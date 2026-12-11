@@ -39,7 +39,11 @@ def test_units_follow_relative_imports_out_of_their_directory(tmp_path):
     assert units('worker/wrangler.toml') == {'worker': True, 'pages': False, 'monitoring': False}
     assert units('worker/wrangler.monitoring.toml') == {'worker': False, 'pages': False, 'monitoring': True}
     assert units('worker/src/monitoring/judgment/j.ts') == {'worker': False, 'pages': False, 'monitoring': True}
-    assert units('tools/deploy_monitoring_worker_with_provenance.mjs') == {'worker': False, 'pages': False, 'monitoring': True}
+    assert units('scripts/deploy_worker_with_provenance.mjs') == {'worker': True, 'pages': False, 'monitoring': False}
+    assert units('scripts/deploy_pages_with_provenance.mjs') == {'worker': False, 'pages': True, 'monitoring': False}
+    assert units('scripts/deploy_monitoring_worker_with_provenance.mjs') == {'worker': False, 'pages': False, 'monitoring': True}
+    assert units('scripts/worker_deploy_preflight.mjs') == {'worker': True, 'pages': True, 'monitoring': True}
+    assert units('scripts/d1/migrations.py', 'scripts/d1/overrides.json') == {'worker': False, 'pages': False, 'monitoring': False}
     assert units('worker/package-lock.json') == {'worker': True, 'pages': False, 'monitoring': True}
     assert units('frontend/index.html') == {'worker': False, 'pages': True, 'monitoring': False}
     assert units('infra/gcp-scheduler-jobs.json') == {'worker': True, 'pages': True, 'monitoring': False}

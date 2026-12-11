@@ -614,7 +614,7 @@ def test_a_new_estimator_in_a_stored_cohort_goes_to_the_recalibration_check(prep
     prepare_world.blobs[f"{BUNDLE_PREFIX}/{cohort}/{serving.TABLE_NAME}"] = b'{"legacy": true}'
     live = {'artifact_id': 'r33-roster:' + cohort + ':live', 'payload_checksum': 'l' * 64}
 
-    probe = json.loads((ROOT / 'tools/d1/overrides.json').read_text())['probes']['learning'][tool.MIGRATION_0072]
+    probe = json.loads((ROOT / 'scripts/d1/overrides.json').read_text())['probes']['learning'][tool.MIGRATION_0072]
 
     class Learning:
         def query(self, sql, params):

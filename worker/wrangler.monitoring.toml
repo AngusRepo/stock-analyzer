@@ -1,5 +1,5 @@
 # stockvision-monitoring: read-only API for Grafana (P3, audits/grafana-obs-eval-20261124).
-# Deploy: node ../tools/deploy_monitoring_worker_with_provenance.mjs (CD unit `monitoring`).
+# Deploy: node ../scripts/deploy_monitoring_worker_with_provenance.mjs (CD unit `monitoring`).
 # Shares worker/node_modules and the main Worker's src/lib; everything it runs is under src/monitoring.
 name = "stockvision-monitoring"
 main = "src/monitoring/index.ts"

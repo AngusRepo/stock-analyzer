@@ -118,7 +118,7 @@ MIGRATION_0072 = '0072_active8_ensemble_same_cohort_recalibration.sql'
 def _require_same_cohort_rows():
     """A recalibration's r33-row step inserts a second object of the live cohort: refuse before any
     write unless learning 0072 is fully in place (the migration tool's own probe for that file)."""
-    probe = json.loads((REPO / 'tools/d1/overrides.json').read_text())['probes']['learning'][MIGRATION_0072]
+    probe = json.loads((REPO / 'scripts/d1/overrides.json').read_text())['probes']['learning'][MIGRATION_0072]
     rows = _learning().query(probe, [])
     if len(rows) != 1 or rows[0].get('ok') != 1:
         raise RuntimeError('recalibration_needs_learning_migration_0072')

@@ -55,6 +55,16 @@ def today_taipei():
     return datetime.now(TAIPEI_TZ).date()
 
 
+def resolve_today(explicit_today=None):
+    """Resolve the check date: explicit `--today` > `CI_TODAY` env var (tests only) > Asia/Taipei today."""
+    if explicit_today is not None:
+        return parse_iso_date(explicit_today) if isinstance(explicit_today, str) else explicit_today
+    env_today = os.environ.get('CI_TODAY', '').strip()
+    if env_today:
+        return parse_iso_date(env_today)
+    return today_taipei()
+
+
 def read_known_failures(path):
     """Parse ci/known_failures.txt; every non-blank, non-comment line must carry
     `# board#<n> <reason>` with a valid `remove after YYYY-MM-DD` date."""
@@ -173,7 +183,7 @@ def evaluate_gate(root, p9_script=None, main_dir=None, main_label='', known_path
     if known_path is None:
         known_path = Path(os.environ['CI_KNOWN_FAILURES']) if os.environ.get('CI_KNOWN_FAILURES') \
             else (Path(__file__).resolve().parent / 'known_failures.txt')
-    check_date = today if today is not None else today_taipei()
+    check_date = resolve_today(today)
 
     known_entries, known_errors = read_known_failures(known_path)
     known_failures = set(known_entries)
@@ -258,7 +268,7 @@ def parse_args(argv=None):
     parser.add_argument(
         '--today',
         default=None,
-        help='Override current Asia/Taipei date for allowlist expiry checks (YYYY-MM-DD).',
+        help='Override current Asia/Taipei date for allowlist expiry checks (YYYY-MM-DD; overrides CI_TODAY).',
     )
     args = parser.parse_args(argv)
     if args.main_dir is not None and not args.main_label:
@@ -270,6 +280,11 @@ def parse_args(argv=None):
             today = parse_iso_date(args.today)
         except ValueError as err:
             parser.error(f'invalid --today date: {err}')
+    elif os.environ.get('CI_TODAY', '').strip():
+        try:
+            today = parse_iso_date(os.environ['CI_TODAY'].strip())
+        except ValueError as err:
+            parser.error(f'invalid CI_TODAY date: {err}')
     return args, today
 
 

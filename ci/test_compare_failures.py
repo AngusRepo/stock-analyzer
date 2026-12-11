@@ -1,4 +1,12 @@
-"""Unit and CLI tests for ci/compare_failures.py allowlist expiry enforcement (board#628 PR-C)."""
+"""Local unit and CLI tests for ci/compare_failures.py allowlist expiry enforcement (board#628 PR-C).
+
+Division of coverage:
+- `ml-controller/tests/test_ci_compare_failures.py` runs in CI (`controller` shards) and tests the
+  end-to-end subprocess gate contract (P9 scope, W3 mandatory `remove after`, `CI_TODAY`, expiry).
+- This file tests direct Python helpers (`read_known_failures`, `find_expired_entries`, `evaluate_gate`),
+  parser edge cases, Asia/Taipei timezone boundary handling, stacked-PR `main` args, and the live repo
+  `ci/known_failures.txt` invariants.
+"""
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -53,8 +61,8 @@ def _run_cli(
     known_path: Path,
     *extra_args: str,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "CI_KNOWN_FAILURES": str(known_path)}
-    env.pop("GITHUB_STEP_SUMMARY", None)
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_STEP_SUMMARY", "CI_TODAY")}
+    env["CI_KNOWN_FAILURES"] = str(known_path)
     return subprocess.run(
         [sys.executable, str(CI_DIR / "compare_failures.py"), str(artifacts), str(p9_script), *extra_args],
         capture_output=True,
@@ -210,6 +218,7 @@ def test_repo_known_failures_file_valid_and_unexpired_through_1212() -> None:
 
 def test_default_clock_uses_asia_taipei_not_utc(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Ubuntu CI runners use UTC; 2026-12-12T17:00Z is already 2026-12-13 01:00 Asia/Taipei."""
+    monkeypatch.delenv("CI_TODAY", raising=False)
     class _FixedDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
@@ -230,3 +239,21 @@ def test_default_clock_uses_asia_taipei_not_utc(monkeypatch: pytest.MonkeyPatch,
     assert blocked is True
     assert "as of 2026-12-13 Asia/Taipei" in report
     assert fid in report
+
+
+def test_ci_today_env_var_fallback_and_precedence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fid = "controller: tests.test_legacy::test_env_today"
+    artifacts, p9, known = _make_fixture(
+        tmp_path,
+        controller_head=[fid],
+        controller_base=[fid],
+        known_lines=[f"{fid} # board#235 env-check; remove after 2026-12-12"],
+    )
+    monkeypatch.setenv("CI_TODAY", "2026-12-13")
+    blocked, report = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known)
+    assert blocked is True
+    assert "as of 2026-12-13 Asia/Taipei" in report
+
+    # Explicit `today` parameter overrides CI_TODAY.
+    blocked_override, _ = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known, today=date(2026, 12, 12))
+    assert blocked_override is False

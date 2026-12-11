@@ -938,9 +938,9 @@ def _compact_completion_telemetry(telemetry: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _update_run(
-    run_id: str, *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
-) -> None:
+def _prepare_run_update_telemetry(
+    *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
+) -> dict[str, Any]:
     # `started` is what _insert_run / _mark_search_started wrote for this attempt. Its earlier-attempt
     # ledgers and search marker are carried in memory, so the status write needs no second read.
     started = started or {}
@@ -952,6 +952,13 @@ def _update_run(
             telemetry = {**telemetry, key: started[key]}
     if status == "completed":
         telemetry = _compact_completion_telemetry(telemetry)
+    return telemetry
+
+
+def _update_run(
+    run_id: str, *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
+) -> None:
+    telemetry = _prepare_run_update_telemetry(status=status, telemetry=telemetry, started=started)
     _d1_writer.execute(
         """
         UPDATE strategy_mining_runs
@@ -1460,6 +1467,7 @@ def _build_canary_summary(
     prior_runs: list[dict[str, Any]] | None = None,
     artifacts: dict[str, Any] | None = None,
     ledger: dict[str, Any] | None = None,
+    completion_telemetry_bytes: int | None = None,
     error_type: str | None = None,
     error: str | None = None,
 ) -> dict[str, Any]:
@@ -1491,6 +1499,7 @@ def _build_canary_summary(
             "local_artifact_files": len(local_artifacts or {}),
             "planned_d1_statements": dict(planned_counts or {}),
             "max_d1_string_param_chars": max_param_chars,
+            "completion_telemetry_bytes": completion_telemetry_bytes,
         },
         "checks": dict(checks),
         "params": {
@@ -1549,6 +1558,7 @@ def _run_strategy_mining() -> int:
         "research_evidence": "not_run",
         "local_temp_artifacts": "not_run",
         "d1_param_size_check": "not_run",
+        "completion_telemetry": "not_run",
         "d1_zero_write": "pass",
         "gcs_zero_write": "pass",
         "worker_callback_skipped": "pass",
@@ -1732,6 +1742,42 @@ def _run_strategy_mining() -> int:
         canary_checks["d1_param_size_check"] = "pass"
 
         if canary:
+            current_stage = "completion_telemetry"
+            t0 = time.monotonic()
+            placeholder_artifacts = {
+                **(artifacts or {}),
+                "gcs": {
+                    "json": f"canary-local://{run_id}.json",
+                    "rows_csv": f"canary-local://{run_id}_rows.csv",
+                    "finlab_confirm_csv": f"canary-local://{run_id}_finlab_confirm.csv",
+                    "summary_json": f"canary-local://{run_id}_summary.json",
+                },
+            }
+            canary_telemetry = {
+                "completed_at": _now_tw().isoformat(),
+                "runtime_seconds": round(time.time() - started, 3),
+                "artifact_paths": placeholder_artifacts,
+                "ledger": ledger,
+                "summary": report.get("summary"),
+                "adaptive_strategy_families": report.get("adaptive_strategy_families"),
+                "strategy_research_evidence": report.get("strategy_research_evidence"),
+                "multiple_testing_ledger": report.get("multiple_testing"),
+                "holdout_seal": report.get("holdout_seal"),
+                "walk_forward_windows": report.get("walk_forward_windows"),
+                "blocking_gates": report.get("blocking_gates"),
+                "factor_universe_summary": {
+                    key: value
+                    for key, value in (report.get("factor_universe") or {}).items()
+                    if key not in {"factor_ids", "factor_meta", "ab_mapping"}
+                },
+            }
+            compacted = _prepare_run_update_telemetry(
+                status="completed", telemetry=canary_telemetry, started=started_row
+            )
+            compacted_json = _json_dumps(compacted)
+            _assert_d1_params("run_update", [("", ["completed", compacted_json, run_id])])
+            stage_durations["completion_telemetry"] = round(time.monotonic() - t0, 3)
+            canary_checks["completion_telemetry"] = "pass"
             canary_summary = _build_canary_summary(
                 status="passed",
                 run_id=run_id,
@@ -1745,6 +1791,7 @@ def _run_strategy_mining() -> int:
                 prior_runs=prior_runs,
                 artifacts=artifacts,
                 ledger=ledger,
+                completion_telemetry_bytes=len(compacted_json.encode("utf-8")),
             )
             _LAST_CANARY_SUMMARY = canary_summary
             _restore_sigterm_handler(previous_sigterm)

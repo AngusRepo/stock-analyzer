@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib
 import json
 import os
 import sys
 import types
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -415,13 +418,247 @@ def test_centralized_d1_gcs_and_callback_guards_raise_in_canary_mode(monkeypatch
 
 def test_source_contract_routes_all_d1_writes_through_centralized_writer():
     source = Path(job.__file__).read_text(encoding="utf-8")
-    # Only _StrategyMiningD1Writer may call d1_client.execute / d1_client.batch_execute.
+    tree = ast.parse(source)
+
+    # 1. Only _StrategyMiningD1Writer may call d1_client.execute / d1_client.batch_execute.
     writer_block = source.split("class _StrategyMiningD1Writer:", 1)[1].split("_d1_writer =", 1)[0]
     outside_writer = source.replace(writer_block, "")
     assert "d1_client.execute(" not in outside_writer
     assert "d1_client.batch_execute(" not in outside_writer
     assert source.count("_d1_writer.execute(") == 3
     assert source.count("_d1_writer.batch_execute(") == 5
+
+    # 2. client_for_domain( may appear ONLY inside _ResearchD1ClientProxy.
+    proxy_block = source.split("class _ResearchD1ClientProxy:", 1)[1].split("d1_client =", 1)[0]
+    outside_proxy = source.replace(proxy_block, "")
+    assert "client_for_domain(" not in outside_proxy
+    assert proxy_block.count("client_for_domain(") == 3
+
+    # 3. httpx.post( may appear ONLY inside _callback_worker_scheduler.
+    callback_block = source.split("def _callback_worker_scheduler(", 1)[1].split("\ndef ", 1)[0]
+    outside_callback = source.replace(callback_block, "")
+    assert "httpx.post(" not in outside_callback
+    assert callback_block.count("httpx.post(") == 1
+
+    # 4. storage.Client( may appear ONLY inside _upload_artifacts_to_gcs or the `if not canary:` preflight block.
+    storage_client_lines: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Client"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "storage"
+        ):
+            storage_client_lines.append(node.lineno)
+    assert len(storage_client_lines) == 2
+
+    upload_fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_upload_artifacts_to_gcs"
+    )
+    run_fn = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_strategy_mining"
+    )
+    canary_guard_ifs = [
+        n
+        for n in ast.walk(run_fn)
+        if isinstance(n, ast.If)
+        and isinstance(n.test, ast.UnaryOp)
+        and isinstance(n.test.op, ast.Not)
+        and isinstance(n.test.operand, ast.Name)
+        and n.test.operand.id == "canary"
+    ]
+    assert canary_guard_ifs, "expected `if not canary:` guard block in _run_strategy_mining"
+    for lineno in storage_client_lines:
+        in_upload = upload_fn.lineno <= lineno <= (upload_fn.end_lineno or upload_fn.lineno)
+        in_preflight_guard = any(
+            guard.lineno <= lineno <= (guard.end_lineno or guard.lineno) for guard in canary_guard_ifs
+        )
+        assert in_upload or in_preflight_guard, f"unguarded storage.Client() at line {lineno}"
+
+
+def test_canary_enforces_completion_telemetry_compaction_and_size_check_without_writes(monkeypatch):
+    modal_app = _install_modal_stubs(monkeypatch)
+
+    # Oversized completion telemetry (> 100 KB after compaction) must fail canary with zero writes.
+    def huge_blocking_gates_report():
+        rep = _sample_report()
+        rep["blocking_gates"] = ["gate_" + ("z" * 120_000)]
+        return rep
+
+    rec_big = _FakeRecorder(monkeypatch, report_factory=huge_blocking_gates_report, callback_status_code=409)
+    res_big = modal_app.strategy_mining_research({
+        "canary": True,
+        "persist": False,
+        "run_date": "2026-12-11",
+        "gcs_bucket_name": "test-bucket",
+    })
+    assert res_big["status"] == "error"
+    assert res_big["exit_code"] == 1
+    assert rec_big.total_d1_writes == 0
+    assert rec_big.total_gcs_writes == 0
+    assert rec_big.callbacks == []
+    assert res_big["canary_summary"]["checks"]["d1_param_size_check"] == "pass"
+    assert res_big["canary_summary"]["checks"]["completion_telemetry"] == "fail"
+    assert "strategy_mining_completion_summary_too_large" in res_big["canary_summary"]["error"]
+
+    # Normal-sized report passes completion_telemetry compaction and records compacted byte size.
+    rec_ok = _FakeRecorder(monkeypatch, callback_status_code=409)
+    res_ok = modal_app.strategy_mining_research({
+        "canary": True,
+        "persist": False,
+        "run_date": "2026-12-11",
+        "gcs_bucket_name": "test-bucket",
+    })
+    assert res_ok["status"] == "completed"
+    assert res_ok["exit_code"] == 0
+    assert rec_ok.total_d1_writes == 0
+    assert rec_ok.total_gcs_writes == 0
+    assert rec_ok.callbacks == []
+    assert res_ok["canary_summary"]["checks"]["completion_telemetry"] == "pass"
+    assert res_ok["canary_summary"]["counts"]["completion_telemetry_bytes"] > 0
+
+
+def test_normal_mode_frozen_clock_golden_parity(monkeypatch, tmp_path):
+    """SPEC 2.1 frozen-clock golden parity: locks exact normal-mode D1/GCS/callback payloads."""
+    modal_app = _install_modal_stubs(monkeypatch)
+    fixed_dt = datetime(2026, 12, 11, 10, 0, 0, tzinfo=ZoneInfo("Asia/Taipei"))
+    fixed_ts = fixed_dt.timestamp()
+
+    monkeypatch.setattr(job, "_now_tw", lambda: fixed_dt)
+    monkeypatch.setattr(job.time, "time", lambda: fixed_ts)
+    monkeypatch.setattr(job.time, "monotonic", lambda: 100.0)
+    for name in (
+        "STRATEGY_MINING_START_DATE",
+        "STRATEGY_MINING_END_DATE",
+        "STRATEGY_MINING_TRAIN_START",
+        "STRATEGY_MINING_TRAIN_END",
+        "STRATEGY_MINING_VALIDATION_START",
+        "STRATEGY_MINING_VALIDATION_END",
+        "STRATEGY_MINING_HOLDOUT_START",
+        "STRATEGY_MINING_HOLDOUT_END",
+        "STRATEGY_MINING_UNIVERSE",
+        "STRATEGY_MINING_TOP_K",
+        "STRATEGY_MINING_MAX_SYMBOLS",
+        "STRATEGY_MINING_RESAMPLE",
+        "STRATEGY_MINING_POSITION_LIMIT",
+        "STRATEGY_MINING_TRADE_AT_PRICE",
+        "STRATEGY_MINING_WINDOW_MODE",
+        "STRATEGY_MINING_SEED",
+        "STRATEGY_MINING_PYMOO_POPULATION",
+        "STRATEGY_MINING_PYMOO_GENERATIONS",
+        "STRATEGY_MINING_FINLAB_CONFIRM_TOP_N",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    rec = _FakeRecorder(monkeypatch, callback_status_code=200)
+    out_dir = tmp_path / "golden_normal"
+    run_id = "strategy-mining-2026-12-11-golden"
+    result = modal_app.strategy_mining_research({
+        "persist": True,
+        "run_date": "2026-12-11",
+        "run_id": run_id,
+        "gcs_bucket_name": "golden-bucket",
+        "output_dir": str(out_dir),
+    })
+
+    # Modal return shape matches origin/main verbatim.
+    assert result == {
+        "status": "completed",
+        "exit_code": 0,
+        "backend": "modal",
+        "run_id": run_id,
+    }
+
+    # Exact 3 D1 execute writes: W1 INSERT, W2 search_started_at UPDATE, W3 completed UPDATE.
+    assert len(rec.d1_executes) == 3
+    w1_sql, w1_params = rec.d1_executes[0]
+    assert "INSERT OR REPLACE INTO strategy_mining_runs" in w1_sql
+    assert w1_params[0:4] == [run_id, "2026-12-11", "monthly", "pymoo_nsga3_novelty"]
+    assert json.loads(w1_params[9]) == {
+        "started_at": "2026-12-11T10:00:00+08:00",
+        "attempt_protocol": job.ATTEMPT_PROTOCOL,
+    }
+
+    w2_sql, w2_params = rec.d1_executes[1]
+    assert w2_sql == "UPDATE strategy_mining_runs SET telemetry_json = ?, updated_at = CURRENT_TIMESTAMP WHERE run_id = ?"
+    assert w2_params == [
+        json.dumps(
+            {
+                "started_at": "2026-12-11T10:00:00+08:00",
+                "attempt_protocol": job.ATTEMPT_PROTOCOL,
+                "search_started_at": "2026-12-11T10:00:00+08:00",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        run_id,
+    ]
+
+    w3_sql, w3_params = rec.d1_executes[2]
+    assert "UPDATE strategy_mining_runs" in w3_sql
+    assert w3_params[0] == "completed"
+    assert w3_params[2] == run_id
+    w3_telemetry = json.loads(w3_params[1])
+    assert w3_telemetry["schema_version"] == "strategy-mining-completion-summary-v2"
+    assert w3_telemetry["completed_at"] == "2026-12-11T10:00:00+08:00"
+    assert w3_telemetry["runtime_seconds"] == 0.0
+    assert w3_telemetry["attempt_protocol"] == job.ATTEMPT_PROTOCOL
+    assert w3_telemetry["search_started_at"] == "2026-12-11T10:00:00+08:00"
+    assert w3_telemetry["full_report"] == f"gs://golden-bucket/strategy_mining/monthly/2026-12-11/{run_id}/{run_id}.json"
+    assert w3_telemetry["ledger"] == {
+        "candidates": {"selected": 2, "batch": {"success_count": 2}},
+        "backtests": {"selected": 1, "inserted": 1, "updated": 0, "batch": {"success_count": 1}},
+        "candidate_similarity": {"selected": 1, "batch": {"success_count": 1}},
+        "promotion_packets": {"selected": 1, "batch": {"success_count": 1}},
+        "superseded_by_retry": {"candidates": 0, "backtests": 0, "promotion_packets": 0, "batch": {}},
+    }
+
+    # Exact 4 ledger batches (5 total statements in deterministic order).
+    assert [len(batch) for batch in rec.d1_batches] == [2, 1, 1, 1]
+    assert [params[0] for _sql, params in rec.d1_batches[0]] == [
+        f"{run_id}__pymoo_nsga3_novelty_0001",
+        f"{run_id}__pymoo_nsga3_novelty_0002",
+    ]
+    assert rec.d1_batches[1][0][1][0:2] == [f"{run_id}__pymoo_nsga3_novelty_0001", run_id]
+    assert rec.d1_batches[2][0][1][0:3] == [
+        run_id,
+        f"{run_id}__pymoo_nsga3_novelty_0001",
+        f"{run_id}__pymoo_nsga3_novelty_0002",
+    ]
+    assert rec.d1_batches[3][0][1][0:5] == [
+        f"{run_id}__pymoo_nsga3_novelty_0001__challenger_packet",
+        f"{run_id}__pymoo_nsga3_novelty_0001",
+        run_id,
+        "challenger_candidate",
+        "auto_research_gate_passed_pending_review",
+    ]
+
+    # Exact GCS preflight + 4 artifact uploads.
+    assert rec.gcs_preflights == [{"bucket": "golden-bucket", "workload": "strategy-mining", "run_id": run_id}]
+    assert rec.gcs_uploads == [
+        ("golden-bucket", f"strategy_mining/monthly/2026-12-11/{run_id}/{run_id}.json", "application/json"),
+        ("golden-bucket", f"strategy_mining/monthly/2026-12-11/{run_id}/{run_id}_rows.csv", "text/csv"),
+        ("golden-bucket", f"strategy_mining/monthly/2026-12-11/{run_id}/{run_id}_finlab_confirm.csv", "text/csv"),
+        ("golden-bucket", f"strategy_mining/monthly/2026-12-11/{run_id}/{run_id}_summary.json", "application/json"),
+    ]
+
+    # Exact Worker callback payload.
+    assert rec.callbacks == [
+        {
+            "url": "https://worker.example.test/api/internal/strategy-mining/callback",
+            "timeout": 15.0,
+            "payload": {
+                "task": "monthly-strategy-mining",
+                "status": "success",
+                "summary": f"monthly Pymoo strategy mining success run_id={run_id} backend=modal",
+                "duration_ms": 0,
+                "run_id": run_id,
+                "run_date": "2026-12-11",
+                "metadata": {"cadence": "monthly", "backend": "modal"},
+            },
+        }
+    ]
 
 
 def test_canary_enforces_d1_param_size_check_without_writing(monkeypatch):
@@ -548,6 +785,7 @@ def test_canary_summary_schema_contract(monkeypatch, capsys):
         "research_evidence",
         "local_artifacts",
         "d1_param_size_check",
+        "completion_telemetry",
     }
     assert expected_stages == set(summary["stage_durations_seconds"].keys())
     for stage, duration in summary["stage_durations_seconds"].items():
@@ -568,6 +806,7 @@ def test_canary_summary_schema_contract(monkeypatch, capsys):
         "promotion_packets": 1,
     }
     assert isinstance(counts["max_d1_string_param_chars"], int) and counts["max_d1_string_param_chars"] > 0
+    assert isinstance(counts["completion_telemetry_bytes"], int) and counts["completion_telemetry_bytes"] > 0
 
     # Checks
     expected_checks = {
@@ -578,6 +817,7 @@ def test_canary_summary_schema_contract(monkeypatch, capsys):
         "research_evidence",
         "local_temp_artifacts",
         "d1_param_size_check",
+        "completion_telemetry",
         "d1_zero_write",
         "gcs_zero_write",
         "worker_callback_skipped",

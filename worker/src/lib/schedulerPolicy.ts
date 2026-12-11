@@ -14,6 +14,12 @@ export interface SchedulerTaskPolicy {
   kind: SchedulerPolicyKind
   holidayGated: boolean
   description: string
+  /** Optional TW post-midnight tail cutoff hour (exclusive, e.g. 2 = TW 00:00-01:59) when previous TW calendar day was a trading day. */
+  postMidnightTailUntilHour?: number
+}
+
+export function isPostMidnightTailReason(reason?: string | null): boolean {
+  return typeof reason === 'string' && /(?:^|;\s*)post_midnight_tail=\d{4}-\d{2}-\d{2}(?:$|;)/.test(reason)
 }
 
 export interface SchedulerRunDecision {
@@ -48,7 +54,12 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'strategy-learning-watchdog': { kind: 'maintenance', holidayGated: false, description: 'recover canonical post-verify strategy-learning queued or expired-running evidence runs across midnight' },
   'finlab-backfill-watchdog': { kind: 'trading_day', holidayGated: true, description: 'reclaim orphaned FinLab Modal pending dispatches' },
   'indicator-queue-watchdog': { kind: 'maintenance', holidayGated: false, description: 'recover the canonical evening indicator run across midnight with lineage fencing' },
-  'allocator-ev-lifecycle-watchdog': { kind: 'trading_day', holidayGated: true, description: 'recover incomplete allocator EV lineage, snapshot, verify, and replay stages' },
+  'allocator-ev-lifecycle-watchdog': {
+    kind: 'trading_day',
+    holidayGated: true,
+    postMidnightTailUntilHour: 2,
+    description: 'recover incomplete allocator EV lineage, snapshot, verify, and replay stages',
+  },
   'active8-oof-daily': { kind: 'maintenance', holidayGated: false, description: 'post-midnight continuation that materializes the prior session ready purged OOF cohort' },
   'dataset-snapshot-export': { kind: 'maintenance', holidayGated: false, description: 'detached immutable research snapshot callback and durable Active-8 evidence handoff' },
   update: { kind: 'trading_day', holidayGated: true, description: 'post-market TWSE/TPEX market data update' },
@@ -154,6 +165,49 @@ function twNowDate(): Date {
 
 function twDateString(date: Date): string {
   return date.toISOString().slice(0, 10)
+}
+
+function prevTwCalendarDay(nowTw: Date): { twDate: string; isWeekend: boolean } {
+  const prev = new Date(nowTw.getTime() - 86_400_000)
+  const dow = prev.getUTCDay()
+  return { twDate: twDateString(prev), isWeekend: dow === 0 || dow === 6 }
+}
+
+function expandCronFieldValues(expr: string, minValue: number, maxValue: number): number[] {
+  const parts = expr.split(',').map((part) => part.trim())
+  if (parts.length === 0) return []
+  const values = new Set<number>()
+  for (const part of parts) {
+    let start: number
+    let end: number
+    let step = 1
+    if (part === '*') {
+      start = minValue
+      end = maxValue
+    } else if (/^\*\/\d+$/.test(part)) {
+      start = minValue
+      end = maxValue
+      step = Number.parseInt(part.slice(2), 10)
+    } else if (/^\d+$/.test(part)) {
+      start = Number.parseInt(part, 10)
+      end = start
+    } else if (/^\d+-\d+$/.test(part)) {
+      const [s, e] = part.split('-')
+      start = Number.parseInt(s, 10)
+      end = Number.parseInt(e, 10)
+    } else if (/^\d+-\d+\/\d+$/.test(part)) {
+      const [rangePart, stepPart] = part.split('/')
+      const [s, e] = rangePart.split('-')
+      start = Number.parseInt(s, 10)
+      end = Number.parseInt(e, 10)
+      step = Number.parseInt(stepPart, 10)
+    } else {
+      return []
+    }
+    if (!Number.isFinite(step) || step <= 0 || start < minValue || end > maxValue || start > end) return []
+    for (let v = start; v <= end; v += step) values.add(v)
+  }
+  return [...values].sort((a, b) => a - b)
 }
 
 function parseDowValue(token: string): number | null {
@@ -660,6 +714,18 @@ export async function shouldRunScheduledTask(input: {
   const holiday = session ? !session.trading : policy.holidayGated ? await isTwHoliday(input.kv, twDate) : false
 
   if (policy.holidayGated && (isWeekend || holiday)) {
+    const tailUntilHour = policy.postMidnightTailUntilHour
+    if (tailUntilHour != null && nowTw.getUTCHours() < tailUntilHour) {
+      const prev = prevTwCalendarDay(nowTw)
+      if (!prev.isWeekend && !(await isTwHoliday(input.kv, prev.twDate))) {
+        return {
+          shouldRun: true,
+          reason: `run; policy=${policy.kind}; post_midnight_tail=${prev.twDate}`,
+          policy,
+          twDate,
+        }
+      }
+    }
     return {
       shouldRun: false,
       reason: `${isWeekend ? 'weekend' : 'holiday'}:${twDate}; policy=${policy.kind}`
@@ -728,24 +794,47 @@ export async function getNextRunApproxWithPolicy(input: {
   if (parts.length < 5) return 'N/A'
 
   const [min, hour, dom, month, dow] = parts
-  const targetHourUtc = Number.parseInt(hour, 10)
-  const targetMin = Number.parseInt(min, 10)
-  if (!Number.isFinite(targetHourUtc) || !Number.isFinite(targetMin)) return 'N/A'
+  const utcHours = expandCronFieldValues(hour, 0, 23)
+  const mins = expandCronFieldValues(min, 0, 59)
+  if (utcHours.length === 0 || mins.length === 0) return 'N/A'
 
-  const targetHourTw = (targetHourUtc + 8) % 24
+  const twHours = [...new Set(utcHours.map((h) => (h + 8) % 24))].sort((a, b) => a - b)
+  const policy = getSchedulerTaskPolicy(task)
+  const gateCache = new Map<string, boolean>()
 
   for (let offset = 0; offset < 32; offset += 1) {
-    const candidate = new Date(nowTw)
-    candidate.setUTCDate(candidate.getUTCDate() + offset)
-    candidate.setUTCHours(targetHourTw, targetMin, 0, 0)
-    if (candidate <= nowTw) continue
+    for (const targetHourTw of twHours) {
+      for (const targetMin of mins) {
+        const candidate = new Date(nowTw)
+        candidate.setUTCDate(candidate.getUTCDate() + offset)
+        candidate.setUTCHours(targetHourTw, targetMin, 0, 0)
+        if (candidate <= nowTw) continue
 
-    const candidateUtc = twWallToUtcDate(candidate)
-    if (!isCronDueOnUtcDate(dom, month, dow, candidateUtc)) continue
+        const candidateUtc = twWallToUtcDate(candidate)
+        if (!isCronDueOnUtcDate(dom, month, dow, candidateUtc)) continue
 
-    if (input.skipKvPolicy) return formatNextRun(candidate, targetHourTw, targetMin)
-    const gate = await shouldRunScheduledTask({ task, kv, nowTw: candidate })
-    if (gate.shouldRun) return formatNextRun(candidate, targetHourTw, targetMin)
+        if (input.skipKvPolicy) {
+          const dowTw = candidate.getUTCDay()
+          const isWeekend = dowTw === 0 || dowTw === 6
+          if (policy.holidayGated && isWeekend) {
+            const tailUntilHour = policy.postMidnightTailUntilHour
+            if (tailUntilHour == null || targetHourTw >= tailUntilHour || prevTwCalendarDay(candidate).isWeekend) {
+              continue
+            }
+          }
+          return formatNextRun(candidate, targetHourTw, targetMin)
+        }
+
+        const tailKey = `${twDateString(candidate)}:${policy.postMidnightTailUntilHour != null && targetHourTw < policy.postMidnightTailUntilHour ? 'tail' : 'std'}`
+        let allowed = gateCache.get(tailKey)
+        if (allowed === undefined) {
+          const gate = await shouldRunScheduledTask({ task, kv, nowTw: candidate })
+          allowed = gate.shouldRun
+          gateCache.set(tailKey, allowed)
+        }
+        if (allowed) return formatNextRun(candidate, targetHourTw, targetMin)
+      }
+    }
   }
 
   return 'N/A'

@@ -95,7 +95,7 @@ export async function loadRecordedStrategyDecisionEvidenceHealth(
     const matrixEvaluable = latest.summary_evaluable_rows == null ? 0 : Number(latest.summary_evaluable_rows)
     return {
       requested_date: requestedDate,
-      requested_date_status: requestedDateStatus,
+      requested_date_status: 'pending',
       latest_record_date: latest.signal_date,
       latest_valid_date: null,
       latest_record_status: 'invalid',
@@ -115,7 +115,7 @@ export async function loadRecordedStrategyDecisionEvidenceHealth(
     const values = lastError.match(PARITY_FAILURE_VALUES)
     return {
       requested_date: requestedDate,
-      requested_date_status: requestedDateStatus,
+      requested_date_status: 'pending',
       latest_record_date: latest.signal_date,
       latest_valid_date: null,
       latest_record_status: 'invalid',
@@ -130,11 +130,19 @@ export async function loadRecordedStrategyDecisionEvidenceHealth(
     }
   }
 
+  const priorSuccess = await opsDb.prepare(`
+    SELECT business_date
+      FROM strategy_learning_runs
+     WHERE status='success' AND business_date<=?
+     ORDER BY business_date DESC
+     LIMIT 1
+  `).bind(latest.signal_date).first<{ business_date: string | null }>()
+
   return {
     requested_date: requestedDate,
-    requested_date_status: requestedDateStatus,
+    requested_date_status: 'pending',
     latest_record_date: latest.signal_date,
-    latest_valid_date: null,
+    latest_valid_date: priorSuccess?.business_date ?? null,
     latest_record_status: 'missing',
     canonical_producer_run_id: latest.producer_run_id,
     expected_rows: expectedRows,

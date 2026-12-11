@@ -85,9 +85,13 @@ async function createRouteFixture() {
   ops.clearPrepared()
 
   const kvStore = new Map<string, string>()
+  const kvPuts: Array<{ key: string; expirationTtl?: number }> = []
   const kv = {
     get: async (key: string) => kvStore.get(key) ?? null,
-    put: async (key: string, value: string) => { kvStore.set(key, value) },
+    put: async (key: string, value: string, options?: { expirationTtl?: number }) => {
+      kvStore.set(key, value)
+      kvPuts.push({ key, expirationTtl: options?.expirationTtl })
+    },
     delete: async (key: string) => { kvStore.delete(key) },
   }
 
@@ -162,7 +166,7 @@ async function createRouteFixture() {
     ops.sql.close()
   }
 
-  return { learning, ops, kvStore, env, request, insertMatrixRun, insertOpsRun, close }
+  return { learning, ops, kvStore, kvPuts, env, request, insertMatrixRun, insertOpsRun, close }
 }
 
 test('finalized date returns valid recorded health with 0 parity SQL and hits memory/KV cache, ?fresh=1 bypasses', async () => {
@@ -397,6 +401,120 @@ test('default buildStrategyLearningSummary without options (policy refresh path)
     f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 2, summaryEvaluableRows: 1 })
     await buildStrategyLearningSummary(f.learning.db, '2026-12-09')
     assert.equal(f.learning.parityCount(), 1, 'default caller without injected loader must still run live parity SQL')
+  } finally {
+    f.close()
+  }
+})
+
+// ── ADDENDUM-20261211 (#549 r2 CR F1 + S1) ──────────────────────────────────
+
+test('ADDENDUM (a): matrix ready + ops not yet success populates latest_valid_date from prior success and sets requested_date_status=pending', async () => {
+  const f = await createRouteFixture()
+  try {
+    f.insertOpsRun({ businessDate: '2026-12-08', canonicalRunId: 'canon-1208', producerRunId: 'prod-1208', status: 'success', expectedDecisionRows: 260, persistedDecisionRows: 260 })
+    f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 260, summaryEvaluableRows: 180 })
+    // 2026-12-09 ops run does not exist yet (D+1 finalize hasn't run)
+    const res = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res.status, 200)
+    const body = await res.json() as any
+    const h = body.decision_evidence_health
+    assert.equal(h.latest_record_status, 'missing', 'unfinalized latest date must not show green/valid')
+    assert.equal(h.latest_record_date, '2026-12-09')
+    assert.equal(h.latest_valid_date, '2026-12-08', 'must fall back latest_valid_date to prior ops success date')
+    assert.equal(h.requested_date_status, 'pending', 'must show pending gray banner, not green/blank')
+    assert.equal(h.reason, 'strategy_learning_run_not_verified:none')
+    assert.equal(f.learning.parityCount(), 0)
+  } finally {
+    f.close()
+  }
+})
+
+test('ADDENDUM (b): ops has zero success rows -> latest_valid_date=null and NOT cached', async () => {
+  const f = await createRouteFixture()
+  try {
+    f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 260, summaryEvaluableRows: 180 })
+    f.insertOpsRun({ businessDate: '2026-12-08', canonicalRunId: 'canon-1208', producerRunId: 'prod-1208', status: 'running' })
+    const res = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res.status, 200)
+    const body = await res.json() as any
+    assert.equal(body.decision_evidence_health.latest_record_status, 'missing')
+    assert.equal(body.decision_evidence_health.latest_valid_date, null)
+    assert.equal(body.decision_evidence_health.requested_date_status, 'pending')
+    assert.equal(f.kvPuts.length, 0, 'missing with latest_valid_date=null must not be cached')
+    assert.equal(f.kvStore.size, 0)
+  } finally {
+    f.close()
+  }
+})
+
+test('ADDENDUM (c) [S1]: replacement gate read failure (evidence_status=unavailable) is NOT cached even when decision health is valid', async () => {
+  const f = await createRouteFixture()
+  try {
+    f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 260, summaryEvaluableRows: 180 })
+    f.insertOpsRun({ businessDate: '2026-12-09', producerRunId: 'prod-1209', status: 'success', expectedDecisionRows: 260, persistedDecisionRows: 260 })
+    // Cause loadStrategyReplacementGateSummary's try/catch to degrade to evidence_status='unavailable'
+    f.learning.sql.exec('DROP TABLE strategy_marginal_edge_runs_v4')
+
+    const res1 = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res1.status, 200)
+    const body1 = await res1.json() as any
+    assert.equal(body1.decision_evidence_health.latest_record_status, 'valid')
+    assert.equal(body1.replacement_gate.evidence_status, 'unavailable')
+    assert.equal(f.kvPuts.length, 0, 'degraded replacement_gate must not be written to KV cache')
+    assert.equal(f.kvStore.size, 0)
+
+    // Second request must re-query D1 (not served from memory cache either)
+    f.learning.clearPrepared()
+    const res2 = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res2.status, 200)
+    assert.equal(res2.headers.get('X-SV-Cache'), 'miss')
+    assert.ok(f.learning.prepared.length > 0)
+  } finally {
+    f.close()
+  }
+})
+
+test('ADDENDUM (d): scenario (a) writes KV cache with expected key & 600s TTL; invalid scenario does NOT write KV', async () => {
+  const f = await createRouteFixture()
+  try {
+    f.insertOpsRun({ businessDate: '2026-12-08', canonicalRunId: 'canon-1208', producerRunId: 'prod-1208', status: 'success', expectedDecisionRows: 260, persistedDecisionRows: 260 })
+    f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 260, summaryEvaluableRows: 180 })
+
+    // Scenario (a): missing + latest_valid_date=2026-12-08 -> cached with TTL 600s
+    const res1 = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res1.status, 200)
+    assert.equal(res1.headers.get('X-SV-Cache'), 'miss')
+    assert.equal(res1.headers.get('X-SV-Cache-TTL'), '600')
+    assert.equal(f.kvPuts.length, 1, 'scenario (a) must write to KV cache')
+    assert.equal(f.kvPuts[0].key, 'cache:read:v1:strategy:learning:v1?date=2026-12-09')
+    assert.equal(f.kvPuts[0].expirationTtl, 600)
+
+    // Second call hits memory cache with 0 D1 prepares
+    f.learning.clearPrepared()
+    f.ops.clearPrepared()
+    const res2 = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(res2.status, 200)
+    assert.equal(res2.headers.get('X-SV-Cache'), 'memory')
+    assert.equal(f.learning.prepared.length, 0)
+    assert.equal(f.ops.prepared.length, 0)
+
+    // Scenario invalid (even with prior 12/08 success row in ops): must NOT write KV
+    resetWorkerReadCacheMemory()
+    f.kvStore.clear()
+    f.kvPuts.length = 0
+    f.insertOpsRun({
+      businessDate: '2026-12-09',
+      producerRunId: 'prod-1209',
+      status: 'error',
+      lastError: 'strategy_decision_canonical_parity_failed:2026-12-09:rows=10/12/12:evaluable=5/6:mismatch=2',
+    })
+    const resInvalid = await f.request('/api/admin/strategy/learning?date=2026-12-09')
+    assert.equal(resInvalid.status, 200)
+    const bodyInvalid = await resInvalid.json() as any
+    assert.equal(bodyInvalid.decision_evidence_health.latest_record_status, 'invalid')
+    assert.equal(bodyInvalid.decision_evidence_health.requested_date_status, 'pending')
+    assert.equal(f.kvPuts.length, 0, 'invalid health must never write to KV cache')
+    assert.equal(f.kvStore.size, 0)
   } finally {
     f.close()
   }

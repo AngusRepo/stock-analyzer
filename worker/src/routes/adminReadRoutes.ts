@@ -777,8 +777,13 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
     {
       ttlSeconds: STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS,
       bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
-      cacheable: (summary) => summary.decision_evidence_health?.latest_record_status === 'valid'
-        && summary.replacement_gate?.evidence_status !== 'unavailable',
+      cacheable: (summary) => (
+        summary.decision_evidence_health?.latest_record_status === 'valid'
+        || (
+          summary.decision_evidence_health?.latest_record_status === 'missing'
+          && summary.decision_evidence_health?.latest_valid_date != null
+        )
+      ) && summary.replacement_gate?.evidence_status !== 'unavailable',
       waitUntil: requestWaitUntil(c),
     },
   )

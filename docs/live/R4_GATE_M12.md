@@ -1,12 +1,27 @@
-# M12 R4-gate 條件（審核版 v1-rc，11/18）
+# M12 R4-gate 條件（policy v2，2026-12-10／12-11；取代 v1）
 
-> 狀態：審核版。**Paper 第 1 天之前由 Wei 核准並凍結**（D-9）。K20 R33 cutover 延到 11/19（四）盤後，Paper 第 1 天＝11/20（五），所以核准期限是 11/20（五）開盤前。凍結做法：
+> **v2 更新（Wei 2026-12-10 AQ，board #594）**：
+> - **理由**：v1 將 `grant_key` 與三個決策身分欄位一起 hash，導致每一班 `new-grant` re-pin 都中斷 20 日計數，且 v1 要求窗口首日必須等於 `slice_a_identity`，使無收據改變後永遠無法重新累積滿 20 日。
+> - **Wei 12/10 AQ 決議**：
+>   1. **只有決策身分（`l3_identity`、`allocator_identity`、`execution_owner_version`）變了才要收據**；只換 `grant_key` 只記錄於 `grant_key_changes`，不中斷計數。
+>   2. **配置器重播門檻（`allocator_archive`）**：單檔權重差 `max_weight_linf <= 0.005`、名單變化 `0`、拒單不一致 `0`、重現誤差 `<= 1e-9`、至少比較 `3` 天、`name_support_weight = 1e-7`。
+>   3. **執行層身分（`native_execution_attest`，Phase 3 真重播前過渡方案）**：列出 `native_identity_changes` 並附 release SHA 的 Worker（0 new fail / 0 skipped）與 controller（0 new fail）全套測試結果，放進 Wei go 上車的同一題 AQ 確認。
+>   4. **月訓換 L3（`l3_monthly_nonregression`）**：月訓防退化檢查（組成 `composition` 與配方 `recipe` 各會員之扣成本淨超額 `net_excess`、殘差 IC `residual_ic` 的 HAC90 上界均 `>= 0.0`，`min_paired_days >= 20`）通過即接續計數。
+> - **v2 凍結做法**（由 M1-c 在 Wei 核准凍結時另行 commit，依 v1 凍結規範）：
+>   1. 確認 `docs/live/r4_gate_policy_v2.json` 的門檻、填入 `paper.count_floor`（v2 核准日，ISO 日期）與涵蓋窗口的 `calendar.official_closures`，將 `status` 改成 `frozen`。
+>   2. 用 `python -c 'import json,sys; sys.path.insert(0,"tools/live"); import r4_gate_check as g; print(g.sha256_of(json.load(open("docs/live/r4_gate_policy_v2.json"))))'` 算出 canonical sha。
+>   3. 將該 sha 寫入 `docs/live/r4_gate_policy_v2.approved_sha256` 並與 policy 同 commit 提交，同時記錄於 DECISIONS。
+> - **v1 歷史保留**：`docs/live/r4_gate_policy_v1.json` 與 `docs/live/r4_gate_policy_v1.approved_sha256` 保留為歷史紀錄不修改；`r4_gate_check.py` 僅接受 `r4-gate-policy-v2`。
+>
+> ---
+>
+> **v1 歷史狀態（審核版 v1-rc，11/18，已由 v2 取代）**：**Paper 第 1 天之前由 Wei 核准並凍結**（D-9）。K20 R33 cutover 延到 11/19（四）盤後，Paper 第 1 天＝11/20（五），所以核准期限是 11/20（五）開盤前。凍結做法：
 > 1. policy 的 `status` 改成 `frozen`；`calendar.official_closures` 填入 TWSE 公告、涵蓋 gate 期間的休市日。
 > 2. 用 `python -c 'import json,sys; sys.path.insert(0,"tools/live"); import r4_gate_check as g; print(g.sha256_of(json.load(open("docs/live/r4_gate_policy_v1.json"))))'` 算出 canonical sha。
 > 3. 把這個 sha 寫進 `docs/live/r4_gate_policy_v1.approved_sha256`，和 policy 放在同一個 commit；sha 同時記進 DECISIONS。這一步由 parent 在 Wei 核准凍結時做。
 >
 > 腳本一定要帶 `--expected-policy-sha256`（DECISIONS 裡的值），沒帶就不跑。核准檔只從 repo 讀，不能用命令列換成別的檔案。核准檔不存在、policy 還是草稿、命令列的 sha 和核准檔不同，或 policy 的 sha 和核准檔不同，一律 FAIL。Wei 審收據時，還要再把收據的 `policy_sha256` 和 DECISIONS 的值逐字比對一次。
-> 凍結之後不得回頭改。要改就開 v2，寫明理由，並從 v2 核准日重新計數。
+> 凍結之後不得回頭改。要改就開新版本，寫明理由，並從新版本核准日（`count_floor`）重新計數。
 
 ## 1. 用途
 - R4-gate 是 Live 啟用（plan §4.7）前的最後一道資料閘門。
@@ -21,7 +36,7 @@
 
 | Gate | 條件 | 失敗時 |
 |---|---|---|
-| G1 identity 連續 | 從 `as_of` 往回數交易日。交易日曆由腳本自己推導：`calendar_start` 到 `as_of` 的平日，扣掉兩種休市日。一是凍結在 policy 的 TWSE 公告休市日；二是 evidence 補的臨時休市（例如颱風），每一天都要有 `wei_confirmed=true` 和原因，否則 FAIL。收據會分開列出這兩種。這樣可以防止 collector 把缺 Paper 的日子改標成休市。每天都要有 Paper 紀錄，identity（`grant_key`、`execution_owner_version`、`l3_identity`、`allocator_identity`）相同。連續段的第一天必須等於 **K20 R33 cutover 之後的 identity**（11/19（四）盤後 G14 讀回後，由 parent 填進 manual 的 `slice_a_identity`；欄位名稱沿用，不改程式）。推論：cutover 會換 `l3_identity`／`allocator_identity`（R33 四模型 roster＋isotonic，以 11/20 第一天讀回為準），所以 cutover 之前的 Paper 日不計入。中途如果 identity 改變，必須有 Wei 確認過的 D-12 重播收據（from／to identity sha 加收據 sha），否則從改變那天重新計數。需要 ≥20 個交易日。 | FAIL，列出實際天數 |
+| G1 identity 連續（v2） | 從 `as_of` 往回數交易日，下限為 `max(slice_a_identity.first_paper_day, policy.paper.count_floor)`。`start_reason` 可能為 `slice_a_first_day`、`count_floor`、`unbridged_change` 或 `paper_day_gap`（缺少某個交易日的 Paper 紀錄而中斷）。交易日曆與兩種休市日規則沿用 v1（`calendar_start` 必須等於 `slice_a_identity.first_paper_day`，且該日決策身分須與 `slice_a_identity.identity` 相符）。每日 4 個 identity 欄位皆不得為空；**只換 `grant_key`（`record_only_identity_fields`）只記入 `grant_key_changes`，不中斷計數**。只有 `decision_identity_fields`（`l3_identity`、`allocator_identity`、`execution_owner_version`）改變時，才需要一張通過 9 步驗證的 `d12-replay-receipt-v1` 收據（綁定 `(from_sha, to_sha, effective_paper_day)`、重算本體 `receipt_sha256` 與各 replay kind 的 metrics、要求 `allocator_archive` 具備唯一遞增 `signal_date` 與至少 1 個重現日、符合 policy 門檻、AQ 題目含完整 `receipt_sha256`、AQ 回答須與該日 `release_timeline.authorization` 全文或去前綴／分號分段後的完整段完全相等、時間序 `generated_at <= answered_at < 生效日 09:00 TW`）：`allocator_identity` 需 `allocator_archive`、`execution_owner_version` 需 `native_execution_attest`、`l3_identity` 需 `l3_monthly_nonregression`（**人工規則，Wei 12/11 AQ Q1 定案**：換 L3 的那一班，不得同時改 allocator policy（KV constraints／OPB policy），由人工核對；R4 gate 只需要 `l3_monthly_nonregression` 收據就能接續計數，不要求 `allocator_archive`）。無收據、驗不過或超門檻時，從改變日重新計數並記入 `unbridged_change`（重新累積滿 20 日可再次 PASS，`start_reason="unbridged_change"`）。舊格式手填收據記入 `legacy_receipts_ignored`，不作 bridge。需要 ≥20 個交易日。 | FAIL，列出實際天數與 `unbridged_change` / `invalid_receipts` |
 | G2 工程健康 | G1 連續段內每一天，這 5 個計數都要是 0：08:45 後才出現的 pending buys、NAV 報價日期不符、`paper_execution_scope` 違規、evening chain 沒跑完、T3 帳本交叉寫入。欄位缺失也算 FAIL。 | FAIL，列出每一筆違規 |
 | G3 訊號方向 | 在 L2 池算日內去均值的 5 日超額；z 分段邊界用封存的校準 blocks（訊號強度條件化，不做 top-k 截斷）。只算 5 日報酬已實現的訊號日，需要 ≥ 20 − 5 = 15 天。訊號日是否已實現由腳本依交易日曆推導（之後到 `as_of` 至少有 horizon 個交易日），不採信 evidence 的旗標。每個尾端（z≥1.5、z≥2）：有名單的天數也要 ≥15。window 剛好 20 天時，等於這 15 天每天都要有該尾端的名單，只要缺一天就會 FAIL。**z≥2 尾端的嚴格度（Wei 11/18 選 B）**：z≥1.5 維持「有名單的天數 ≥ 15」；z≥2 改成「有名單的天數 ≥ 10」，同號與 CI 重疊條件不變。寫進 policy `signal.tail_min_days_with_names`；OOS 日均值的符號必須和 OOF 點估計相同；OOS 95% CI 和 OOF CI 有重疊；OOS 日均值和 HAC CI 減一次來回成本（2 × `commission` + `tax`）後的值照算照報，**只列報告，不當 gate**（Wei 10/29）；扣成本後的 gate 由 G4 在組合層級負責。CI 用 HAC Newey-West（Bartlett），lag ＝ horizon − 1 ＝ 4，這個值由 target 定義推出，不是調出來的。CI 跨 0 時要照實標示。全段 Spearman 照實報告。HMM 各狀態分開列，只做描述，不當 gate；regime 只用 ml-service HMM。 | FAIL |
 | G4 扣成本淨超額 | 主要指標：每日淨超額 ＝ 毛超額 − 單邊換手 × (2 × `commission` + `tax`)。費率取自 `trading:config.fees`，不另設常數；實際值以收據的 `cost_per_one_way_turnover` 為準。費率和換手都必須 ≥0。這個公式沒有計入 `minCommission`（NT$20）和當沖稅，小額或零股的成本會被低估。點估計 > 0 才算通過（0 是語意門檻），HAC CI 照實列出；lag 沿用 horizon − 1，因為部位約持有 horizon 天，日報酬會重疊。Paper 帳戶報酬（含成本、修正未交割）有資料就一併列點估計和 CI，只報告，不當 gate。 | FAIL |
@@ -29,7 +44,7 @@
 | G6 Live 測試 | 在 release SHA 上 T1–T7 全部 pass。T8 有 Wei 自己跑 Shioaji simulation 的收據 sha。T9 有 prod R17 切換再切回的收據，當時 gateway 送單開關 = 0、委託 = 0 筆。 | FAIL |
 | G7 設定 | `trading:live_config.mode` 仍是 `'paper'`；`pause` 欄位存在且 `enabled=false`（R_PLAN §3）；`capital_source='broker_nav_authoritative_marks'`（見 §3）；有一筆驗證過的實盤帳戶觀測（R18）；NEW-37 §5 的落差帶寬已另外算成產物，收據帶它的 sha（`slippage_band.artifact_sha256`）。 | FAIL |
 
-G1 的 20 日、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_v1.json`，凍結後收據會帶 `policy_sha256`。這些是閘門參數，不是交易決策常數。
+G1 的 20 日與 D-12 門檻、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_v2.json`，凍結後收據會帶 `policy_sha256`。這些是閘門參數，不是交易決策常數。
 
 ## 3. 已定案的設計（Wei 10/29）
 - **L0 seam 用 B（pull）**。
@@ -55,9 +70,10 @@ G1 的 20 日、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_
 | 欄位 | 來源 |
 |---|---|
 | `as_of`、`calendar_start`、`ad_hoc_closures` | `as_of` 必須是收據產生時（台灣時間）當天以前最新的交易日；臨時休市取自 holiday KV `holiday:YYYY-MM-DD`，而且每天都要有 Wei 確認 |
-| `slice_a_identity`、`paper_days[].identity` | Slice A release 收據；每日 native grant／execution owner／L3／allocator identity |
+| `slice_a_identity`、`paper_days[].identity` | v2 起點格式 `{first_paper_day, identity: {grant_key, execution_owner_version, l3_identity, allocator_identity}, evidence_ref}`（只填一次）；每日 4 欄 identity 由已核對的 `release_timeline` ＋前一交易日 activated L4 plan 組成 |
+| `release_timeline` | manual 提供每段 `{effective_from, grant_key, execution_owner_version, manifest_commit, authorization, source_ref}`；collector 用 `git show <manifest_commit>:ml-controller/services/native_execution_behavior_release.json` 逐列核對 `runtime_admission`、`execution_owner_version`、`authorization`，通過後寫入 evidence |
 | `paper_days[].health` | paper_execution_events、evening chain 稽核、NAV 報價檢查、T3 掃描 |
-| `d12_replay_receipts` | Wei 確認的 D-12 重播收據 |
+| `d12_replay_receipts` | 完整 `d12-replay-receipt-v1` 本體＋`receipt_sha256`＋`wei_confirmation`（`aq_question`、`aq_answer`、`answered_at`、`aq_ref`），由 `tools/live/d12_receipt.py` 離線組裝並驗證；沒有也要給空陣列（舊格式計入 `legacy_receipts_ignored` 不當 bridge） |
 | `signal.oos_days`、`signal.oof` | L2 池 5 日超額（日內去均值）、封存的 OOF 校準 blocks 與 CI |
 | `trading_config_fees` | KV `trading:config.fees` |
 | `net_excess_days` | Paper 每日毛超額、單邊換手（買賣成交額合計，≥0）、Paper 帳戶日報酬（選填，只報告） |
@@ -66,7 +82,6 @@ G1 的 20 日、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_
 | `live_config` | KV `trading:live_config` |
 | `account_observation` | `live_account_observations_v1` 最新一筆 |
 | `slippage_band` | 用 20 日 `paper_broker_reconciliation` expected_slippage 分布算出的帶寬產物 sha |
-| `d12_replay_receipts` | 沒有也要給空陣列 |
 
 ### 4.1 Collector（`tools/live/r4_gate_collect.py`）
 - 只讀：D1 走 `shadow_client_for_domain`（只允許 SELECT），KV 只用 strict GET；唯一的寫入是本機 evidence 檔。不連券商、不讀寫 GCS。
@@ -76,7 +91,7 @@ G1 的 20 日、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_
   - `paper_days[].health`：`pending_buys_after_0845`（非 superseded run 中台灣 08:45 後建立的 item）、`nav_quote_date_mismatch`（沒有 verified `dated_marks_complete` 估值、`pending_valuation`、持股沒有 mark、mark 的 `price_date` 不是當天、報價時間的台灣日期不是當天或無法解析；沒有時區的報價時間視為台灣時間，與 Worker 一致）、`paper_execution_scope_violation`（代理值：當天 stage／ticket 的 `last_error` 含 scope 相關字樣）、`evening_chain_incomplete`（當天最新的 evening-chain root ticket 不是 success）。
   - `net_excess_days`：單邊換手＝當天（台灣日期）Paper 成交額 ÷ 前一交易日 NAV；Paper 帳戶報酬＝NAV 相對前一交易日。
   - `trading_config_fees`（只取 KV `trading:config.fees`，缺就不給，不用 Worker 預設值）、`live_config`、最新一筆 `live_account_observations_v1`（重驗 sha，對不上就中止）。
-- 由 manual 檔提供（`--manual`，Wei／parent 填寫並附出處）：`slice_a_identity`、`release_timeline`（每段的 `effective_from`、`grant_key`、`execution_owner_version`、`source_ref`；目前沒有逐日紀錄，來源是 GCS release receipts）、`ad_hoc_closures_confirmed`、`d12_replay_receipts`（沒有就空陣列）、`allocator_decisions`、`live_tests`、`slippage_band`、`net_excess_benchmark`。
+- 由 manual 檔提供（`--manual`，Wei／parent 填寫並附出處）：`slice_a_identity`（`{first_paper_day, identity, evidence_ref}`）、`release_timeline`（每段的 `effective_from`、`grant_key`、`execution_owner_version`、`manifest_commit`、`authorization`、`source_ref`，collector 會以 `git show <manifest_commit>` 核對 `native_execution_behavior_release.json`，任一列不符或讀不到即列 `release_timeline_unverified:<date>` 並使整份 timeline 作廢）、`ad_hoc_closures_confirmed`、`d12_replay_receipts`（`d12-replay-receipt-v1` 陣列，沒有就空陣列；舊格式列 gap `d12_receipt_legacy_format:<i>`；**Wei 審核 R4 收據時須逐筆核對每張收據的 `aq_question`、`aq_answer` 與實盤 AQ 原文，且確認月訓換 L3 班次未夾帶 allocator policy 修改**）、`allocator_decisions`、`live_tests`、`slippage_band`、`net_excess_benchmark`。
 - `signal` 由另一份產物提供（`--signal`，要同時有 `oos_days` 和 `oof`）。
 - 沒有來源或還沒定義的欄位一律不填，並列在 `collector.gaps`，gate 因此 FAIL。目前固定會出現的 gap：
   - `health_undefined:ledger_cross_write`：T3 交叉寫入的掃描還沒有定義。
@@ -88,12 +103,21 @@ G1 的 20 日、G3 的 z 尾端和 horizon、CI 水準都寫在 `r4_gate_policy_
 推論：以 Paper 第 1 天 11/20（五）起算第 20 個交易日；holiday KV 在 11/20–12/17 沒有休市日（12/25 在窗外）。cutover 若再延，日期跟著順延。
 ```sh
 set -e
-# 只讀收集：D1 SELECT 與 KV GET；evidence 寫到本機。
-python tools/live/r4_gate_collect.py --calendar-start "2026-11-20"  # K20 cutover 後第 1 個 Paper 交易日；cutover 延期就改 \
+# 離線組裝與驗證 D-12 收據（僅在決策身分改變時需要；多 kind 可用 --append-to 疊加）
+python tools/live/d12_receipt.py build --day-pairs day_pairs.json \
+  --from-identity from.json --to-identity to.json \
+  --grant-key "<grant_key>" --main-sha "<40-hex>" --effective-paper-day "<YYYY-MM-DD>" \
+  --tool tools/d12_allocator_replay.py --tool-git-sha "<40-hex>" --out receipt_body.json
+python tools/live/d12_receipt.py confirm --receipt receipt_body.json \
+  --aq-question-file aq_question.txt --aq-answer "<Wei 回答原文>" \
+  --answered-at "<ISO+08:00>" --aq-ref "<session-or-output-ref>" \
+  --release-row release_row.json --out receipt_entry.json
+# 只讀收集：D1 SELECT 與 KV GET；--calendar-start 預設取 manual.slice_a_identity.first_paper_day。
+python tools/live/r4_gate_collect.py \
   --manual manual.json --signal signal.json --out evidence.json
-# 只讀：policy 與 evidence 都是本機檔案；收據寫到本機。
+# 只讀：policy v2 與 evidence 都是本機檔案；收據寫到本機。
 python tools/live/r4_gate_check.py --evidence evidence.json --out live_gate_receipt.json \
-  --expected-policy-sha256 "<DECISIONS 記錄的 policy sha>"
+  --expected-policy-sha256 "<DECISIONS 記錄的 v2 policy sha>"
 ```
 執行時間：as_of 當天 evening chain 跑完之後、台灣時間午夜之前。evening chain 沒跑完，G2 的 `evening_chain_incomplete` 會讓 gate FAIL；過了午夜到下一個交易日，as_of 就算過期。
 

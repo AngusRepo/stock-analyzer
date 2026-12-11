@@ -23,21 +23,37 @@ import { readL4EntryCappedCompletion,readL4EntryContinuation } from './l4EntryCo
 import { parseSellOrderNote as parsePaperOrderNote } from './paperOrderAccounting'
 
 export interface RotationCandidateEvidence {grossCredit:number;preparedGross:number;validUntilMs?:number}
+/** Fraction in [0, 1] of sealed rotation credits covered by confirmed fills plus unexpired prepared buys. */
+export function rotationCreditCoverage(
+  credits:Array<{symbol:string;credit_start:number;credit_end:number}>,
+  evidence:Record<string,RotationCandidateEvidence>,
+  nowMs:number,
+): number {
+  if(!credits.length) return 0
+  let total=0, covered=0
+  for(const c of credits) {
+    const span=c.credit_end-c.credit_start
+    if(!(span>0)) continue
+    total+=span
+    const e=evidence[c.symbol]
+    if(!e) continue
+    const avail=e.grossCredit+(e.validUntilMs!=null && nowMs<e.validUntilMs ? e.preparedGross : 0)
+    covered+=Math.max(0,Math.min(avail-c.credit_start,span))
+  }
+  return total>0 ? Math.max(0,Math.min(1,covered/total)) : 0
+}
 /** Credits are disjoint and sealed. One completed replacement is not an unlimited sell grant. */
 export function rotationCreditsSatisfied(credits:Array<{symbol:string;credit_start:number;credit_end:number}>,evidence:Record<string,RotationCandidateEvidence>,nowMs:number) {
-  return credits.length>0 && credits.every(c=>{
-    const e=evidence[c.symbol]
-    return e && e.grossCredit+(e.validUntilMs!=null && nowMs<e.validUntilMs ? e.preparedGross : 0)>=c.credit_end-1e-6
-  })
+  return credits.length>0 && rotationCreditCoverage(credits,evidence,nowMs)>=1-1e-9
 }
 
 /** Check only preselected legs. This does NOT optimize, create an order, or find a replacement. */
 export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPlan;symbol:string;reduceShares:number;
   positions:any[];prices:Map<string,number>;nav:number;cfg:TradingConfig;risk:CircuitBreakerState}):Promise<{
-    satisfied:boolean;reason:string;validUntilMs?:number;evidence?:Record<string,RotationCandidateEvidence>}> {
+    satisfied:boolean;coverage:number;reason:string;validUntilMs?:number;evidence?:Record<string,RotationCandidateEvidence>}> {
   const {plan,symbol,cfg,risk}=input,rule=plan.sealed_execution?.exit_rules[symbol]
-  if(!rule || rule.mode==='unconditional')return {satisfied:true,reason:'unconditional'}
-  if(rule.mode==='retain_until_next_seal' || !plan.execution_review)return {satisfied:false,reason:'retain_until_next_seal'}
+  if(!rule || rule.mode==='unconditional')return {satisfied:true,coverage:1,reason:'unconditional'}
+  if(rule.mode==='retain_until_next_seal' || !plan.execution_review)return {satisfied:false,coverage:0,reason:'retain_until_next_seal'}
   const db=paperDomainDatabase(env),date=plan.execution_review.tradeDate,evidence:Record<string,RotationCandidateEvidence>={}
   const targets=[...new Set(rule.credits!.map(c=>c.symbol))]
   for(const replacement of targets) {
@@ -55,10 +71,11 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(auth && retained===qty && (qty===auth.requestedShares || await readL4EntryCappedCompletion(env,date,replacement,auth.id,qty)))
       evidence[replacement].grossCredit+=Number(auth.maxPrice) // One legal-share rounding allowance, once per leg.
   }
-  if(rotationCreditsSatisfied(rule.credits!,evidence,paperExecutionNow()))return {satisfied:true,reason:'selected_fills_confirmed'}
-  if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1')return {satisfied:false,reason:'replacement_entry_not_allowed'}
+  const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
+  if(filledCoverage>=1-1e-9)return {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
+  if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1')return {satisfied:false,coverage:filledCoverage,reason:'replacement_entry_not_allowed',evidence}
   const riskCfg=await getRiskConfig(env.KV)
-  if(riskCfg.system.killSwitch)return {satisfied:false,reason:'kill_switch'}
+  if(riskCfg.system.killSwitch)return {satisfied:false,coverage:filledCoverage,reason:'kill_switch',evidence}
   const pending=(await loadPendingBuySnapshot(env,date,{allowFallbackRecent:false})).pendingBuys
   // L4-FILL-WINDOW-EXTEND: a held replacement's continuation keeps the deadline fixed at its first fill.
   const continuationDeadlines=new Map<string,number>()
@@ -160,6 +177,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
     }
   }
-  return {satisfied:rotationCreditsSatisfied(rule.credits!,evidence,paperExecutionNow()),
+  const coverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
+  return {satisfied:coverage>=1-1e-9,coverage,
     ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence}
 }

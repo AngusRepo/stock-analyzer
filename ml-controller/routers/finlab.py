@@ -24,6 +24,7 @@ router = APIRouter(prefix="/finlab", tags=["finlab"])
 DEFAULT_CONTROLLER_PUBLIC_URL = "https://ml-controller-530028717113.asia-east1.run.app"
 D1_PROXY_ALLOWED_READ = {"SELECT", "PRAGMA"}
 D1_PROXY_ALLOWED_DML = {"INSERT", "UPDATE", "DELETE", "REPLACE"}
+_D1_PROXY_LOCK = asyncio.Lock()
 
 
 class FinLabBackfillRunRequest(BaseModel):
@@ -430,22 +431,23 @@ async def finlab_backfill_d1_query(req: FinLabD1QueryRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    client = _d1_proxy_client(req.domain)
+    async with _D1_PROXY_LOCK:
+        client = _d1_proxy_client(req.domain)
 
-    if verb in D1_PROXY_ALLOWED_READ:
-        rows = client.query(req.sql, req.params, timeout=120.0)
-        item = {
-            "success": True,
-            "results": rows,
-            "meta": {"mode": "controller_d1_proxy", "operation": "query"},
-        }
-    else:
-        result = client.execute(req.sql, req.params, timeout=120.0)
-        item = {
-            "success": True,
-            "results": result.get("results", []),
-            "meta": {**(result.get("meta") or {}), "mode": "controller_d1_proxy", "operation": "execute"},
-        }
+        if verb in D1_PROXY_ALLOWED_READ:
+            rows = await asyncio.to_thread(client.query, req.sql, req.params, timeout=120.0)
+            item = {
+                "success": True,
+                "results": rows,
+                "meta": {"mode": "controller_d1_proxy", "operation": "query"},
+            }
+        else:
+            result = await asyncio.to_thread(client.execute, req.sql, req.params, timeout=120.0)
+            item = {
+                "success": True,
+                "results": result.get("results", []),
+                "meta": {**(result.get("meta") or {}), "mode": "controller_d1_proxy", "operation": "execute"},
+            }
     return {"success": True, "result": [item]}
 
 
@@ -462,8 +464,9 @@ async def finlab_backfill_d1_batch(req: FinLabD1BatchRequest) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    client = _d1_proxy_client(req.domain)
-    result = client.batch_execute(statements, timeout=120.0, chunk_size=req.chunk_size)
+    async with _D1_PROXY_LOCK:
+        client = _d1_proxy_client(req.domain)
+        result = await asyncio.to_thread(client.batch_execute, statements, timeout=120.0, chunk_size=req.chunk_size)
     return {"ok": True, **result}
 
 
@@ -514,7 +517,8 @@ async def run_finlab_l5_market_data_route(req: FinLabL5MarketDataRequest) -> dic
     This route may log in for live market data when explicitly allowed, but it
     never creates, previews, submits, updates, or cancels orders.
     """
-    payload = run_finlab_l5_market_data(
+    payload = await asyncio.to_thread(
+        run_finlab_l5_market_data,
         symbols=req.symbols,
         allow_broker_login=req.allow_broker_login,
     )

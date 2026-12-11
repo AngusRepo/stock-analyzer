@@ -38,11 +38,14 @@ class CorporateSourceRequest(BaseModel):
     historical_cash_dates: dict[str, list[str]] | None = Field(default=None, max_length=2000)
 
 
+def _materialize_corporate_source_sync(payload: dict):
+    return materialize_corporate_source(**payload, objects=production_objects())
+
+
 @router.post('/corporate-source')
 async def corporate_source(request: CorporateSourceRequest):
     try:
-        return await asyncio.to_thread(materialize_corporate_source,
-            **request.model_dump(), objects=production_objects())
+        return await asyncio.to_thread(_materialize_corporate_source_sync, request.model_dump())
     except ValueError as exc:
         # Source parsers use bounded reason codes, not raw credential responses.
         raise HTTPException(status_code=409, detail=str(exc)) from None

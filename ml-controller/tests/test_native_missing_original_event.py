@@ -27,9 +27,12 @@ class ExDividendQuotes(Quotes):
     def read(self, operation, request, frame):
         record = super().read(operation, request, frame)
         body = json.loads(record['response']['body'])
-        data = body['data']
-        for quote in ([data] if 'last' in data else data.values()):
-            quote.update(last=98, bid=98, ask=98, reference_price=98, low=98, high=98, open=98)
+        if 'chart' in body:
+            body['chart']['result'][0]['meta']['regularMarketPrice'] = 98
+        else:
+            data = body['data']
+            for quote in ([data] if 'last' in data else data.values()):
+                quote.update(last=98, bid=98, ask=98, reference_price=98, low=98, high=98, open=98)
         record['response']['body'] = json.dumps(body)
         return record
 

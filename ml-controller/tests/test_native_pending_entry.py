@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 from datetime import date, datetime, timedelta
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlsplit
 from types import SimpleNamespace
 import pytest
 
@@ -322,9 +322,9 @@ class EntrySources:
             bars = BENCHMARK_BARS if '/kbars/0050?' in url else self.bars or []
             body = {'data': [{**bar, 'ts': (datetime.fromisoformat(bar['ts']) + timedelta(minutes=1)).isoformat()}
                              for bar in completed_bars(bars, url, observed)]}
-        elif url.startswith('https://query1.finance.yahoo.com/v8/finance/chart/'):
-            return {'request': request, 'captured_at': observed,
-                    'response': {'body': '', 'status': 503, 'headers': {}}}
+        elif urlsplit(url).hostname == 'query1.finance.yahoo.com' and urlsplit(url).path.startswith('/v8/finance/chart/'):
+            yahoo_ts = int(datetime.fromisoformat(observed.replace('Z', '+00:00')).timestamp())
+            body = {'chart': {'result': [{'meta': {'regularMarketPrice': quote['last'], 'regularMarketTime': yahoo_ts}}]}}
         else:
             raise AssertionError('Unregistered native entry input: ' + url)
         return {'request': request, 'captured_at': observed,

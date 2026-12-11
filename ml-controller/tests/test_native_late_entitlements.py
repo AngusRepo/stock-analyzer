@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 import sqlite3
+from urllib.parse import urlsplit
 
 import pytest
 import polars as pl
@@ -54,6 +55,7 @@ class Quotes:
             'source_time': observed, 'confirmed_at': observed, 'quote_age_ms': 0,
             'source_age_ms': 0, 'low': 85, 'high': 89.1, 'open': 89.1,
             'total_volume': 100000, 'session_epoch': 1}
+        parsed = urlsplit(url)
         if url.startswith('https://broker.fixture/') and ('/orderbooks' in url or url.endswith(('/quotes', '/snapshots'))):
             if request['body'] and json.loads(request['body']).get('lot_type') == 'odd_lot':
                 quote['lot_type'] = 'odd_lot'
@@ -62,6 +64,9 @@ class Quotes:
             if 'odd_lot' in url:
                 quote['lot_type'] = 'odd_lot'
             body = {'data': quote}
+        elif parsed.hostname == 'query1.finance.yahoo.com' and parsed.path.startswith('/v8/finance/chart/'):
+            yahoo_ts = int(datetime.fromisoformat(observed.replace('Z', '+00:00')).timestamp())
+            body = {'chart': {'result': [{'meta': {'regularMarketPrice': 85, 'regularMarketTime': yahoo_ts}}]}}
         else:
             raise AssertionError('unregistered private quote: ' + url)
         return {'request': request, 'captured_at': observed,

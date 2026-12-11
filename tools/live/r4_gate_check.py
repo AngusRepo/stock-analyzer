@@ -38,6 +38,27 @@ _GIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 _L3_CHECKS = ("composition", "recipe")
 _L3_METRICS = ("net_excess", "residual_ic")
+_REQUIRED_THRESHOLD_KEYS: dict[str, set[str]] = {
+    "allocator_archive": {
+        "min_days_compared",
+        "max_reproduction_error",
+        "max_weight_linf",
+        "max_name_set_changes",
+        "max_plan_refusal_mismatches",
+        "name_support_weight",
+    },
+    "native_execution_attest": {
+        "max_new_worker_failures",
+        "max_worker_skipped",
+        "max_new_controller_failures",
+    },
+    "l3_monthly_nonregression": {
+        "min_paired_days",
+        "min_upper_bound",
+        "hac_level",
+    },
+}
+_AUTH_PREFIX_RE = re.compile(r"^Wei\s+(?:\d{4}-\d{2}-\d{2}\s+AskUserQuestion|\d{2}/\d{2}\s+AQ):\s*")
 
 
 class EvidenceError(ValueError):
@@ -202,6 +223,8 @@ def _validate_threshold_block(kind: str, cfg: dict) -> None:
     }
     if not cfg:
         raise EvidenceError(f"policy_thresholds_empty:{kind}")
+    if kind in _REQUIRED_THRESHOLD_KEYS and set(cfg.keys()) != _REQUIRED_THRESHOLD_KEYS[kind]:
+        raise EvidenceError(f"policy_threshold_keys_mismatch:{kind}")
     for key, val in cfg.items():
         if key in int_min1:
             if type(val) is not int or val < 1:
@@ -283,7 +306,12 @@ def validate_policy(policy: Any) -> dict:
 
 # ---- D-12 receipt metrics & verification -------------------------------------
 
-def d12_metrics(days: list[dict[str, Any]], support: float = 1e-7) -> dict[str, Any]:
+def d12_metrics(
+    days: list[dict[str, Any]],
+    support: float = 1e-7,
+    *,
+    from_allocator_id: str | None = None,
+) -> dict[str, Any]:
     """Recompute allocator_archive metrics from per-day replay records."""
     _ = _number(support, "name_support_weight", minimum=0.0)
     if not isinstance(days, list):
@@ -293,9 +321,13 @@ def d12_metrics(days: list[dict[str, Any]], support: float = 1e-7) -> dict[str, 
     linfs: list[float] = []
     name_changes = 0
     refusal_mismatches = 0
+    prev_day: str | None = None
     for row in days:
         row = _dict(row, "days[]")
-        _day(row.get("signal_date"), "days[].signal_date")
+        sig_day = _day(row.get("signal_date"), "days[].signal_date")
+        if prev_day is not None and sig_day <= prev_day:
+            raise EvidenceError("non_increasing_signal_date")
+        prev_day = sig_day
         status = row.get("status")
         if isinstance(status, str) and status.startswith("not_applicable:"):
             continue
@@ -306,6 +338,14 @@ def d12_metrics(days: list[dict[str, Any]], support: float = 1e-7) -> dict[str, 
         linf = _number(row.get("weight_linf"), "days[].weight_linf", minimum=0.0)
         linfs.append(linf)
         repro = row.get("reproduction_error")
+        if from_allocator_id is not None:
+            stored_pid = row.get("stored_policy_identity")
+            if stored_pid == from_allocator_id:
+                if repro is None:
+                    raise EvidenceError("reproduction_missing")
+            else:
+                if repro is not None:
+                    raise EvidenceError("reproduction_unexpected")
         if repro is not None:
             repro_errors.append(_number(repro, "days[].reproduction_error", minimum=0.0))
         added = row.get("names_added")
@@ -320,7 +360,7 @@ def d12_metrics(days: list[dict[str, Any]], support: float = 1e-7) -> dict[str, 
         compared.append(row)
     return {
         "days_compared": len(compared),
-        "max_reproduction_error": max(repro_errors) if repro_errors else 0.0,
+        "max_reproduction_error": max(repro_errors) if repro_errors else None,
         "max_weight_linf": max(linfs) if linfs else 0.0,
         "name_set_changes": name_changes,
         "plan_refusal_mismatches": refusal_mismatches,
@@ -395,12 +435,38 @@ def _required_replay_kinds(changed_fields: list[str], req_kind: dict[str, str]) 
     return list(dict.fromkeys(kinds))
 
 
-def _verify_allocator_replay(replay: dict[str, Any], thresh: dict[str, Any]) -> str | None:
+def _authorization_matches(aq_answer: str, auth: str) -> bool:
+    """Require aq_answer to equal full authorization or a complete segment after known AQ prefix."""
+    ans = aq_answer.strip()
+    raw = auth.strip()
+    if not ans or not raw:
+        return False
+    if ans == raw:
+        return True
+    stripped = _AUTH_PREFIX_RE.sub("", raw).strip()
+    if ans == stripped:
+        return True
+    segments = [seg.strip() for seg in stripped.split(";") if seg.strip()]
+    return ans in segments
+
+
+def _verify_allocator_replay(
+    replay: dict[str, Any],
+    thresh: dict[str, Any],
+    from_allocator_id: str,
+) -> str | None:
     try:
         support = _number(thresh["name_support_weight"], "name_support_weight", minimum=0.0)
-        computed = d12_metrics(replay.get("days"), support)
-    except EvidenceError:
+        computed = d12_metrics(replay.get("days"), support, from_allocator_id=from_allocator_id)
+    except EvidenceError as exc:
+        msg = str(exc)
+        if msg == "non_increasing_signal_date":
+            return "receipt_invalid:days"
+        if msg in ("reproduction_missing", "reproduction_unexpected"):
+            return "receipt_invalid:reproduction"
         return "receipt_invalid:metrics_mismatch"
+    if computed["max_reproduction_error"] is None:
+        return "receipt_invalid:reproduction"
     if not isinstance(replay.get("metrics"), dict) or not _exact_equal(replay["metrics"], computed):
         return "receipt_invalid:metrics_mismatch"
     if computed["days_compared"] < thresh["min_days_compared"]:
@@ -439,6 +505,9 @@ def _verify_attest_replay(replay: dict[str, Any], thresh: dict[str, Any], main_s
         not _is_git_sha(from_sha)
         or not _is_git_sha(to_sha)
         or not _is_git_sha(main_sha)
+        or from_sha == to_sha
+        or worker.get("base_sha") != from_sha
+        or controller.get("base_sha") != from_sha
         or to_sha != worker.get("sha")
         or to_sha != controller.get("sha")
         or to_sha != main_sha
@@ -459,7 +528,11 @@ def _verify_attest_replay(replay: dict[str, Any], thresh: dict[str, Any], main_s
     return None
 
 
-def _verify_l3_nonregression_replay(replay: dict[str, Any], thresh: dict[str, Any]) -> str | None:
+def _verify_l3_nonregression_replay(
+    replay: dict[str, Any],
+    thresh: dict[str, Any],
+    effective_day: str,
+) -> str | None:
     if not isinstance(replay.get("cohort_id"), str) or not replay["cohort_id"].strip():
         return "receipt_invalid:series"
     if not _is_sha(replay.get("lifecycle_receipt_sha256")):
@@ -507,6 +580,8 @@ def _verify_l3_nonregression_replay(replay: dict[str, Any], thresh: dict[str, An
             if prev_day is not None and day_str <= prev_day:
                 return "receipt_invalid:series"
             prev_day = day_str
+        if prev_day is None or prev_day >= effective_day:
+            return "receipt_invalid:series"
         if check == "composition":
             comp_metrics.add(metric)
         else:
@@ -624,11 +699,11 @@ def verify_d12_receipt(
     for kind, rep in by_kind.items():
         thresh = thresholds[kind]
         if kind == "allocator_archive":
-            err = _verify_allocator_replay(rep, thresh)
+            err = _verify_allocator_replay(rep, thresh, from_id["allocator_identity"])
         elif kind == "native_execution_attest":
             err = _verify_attest_replay(rep, thresh, release_obj["main_sha"])
         elif kind == "l3_monthly_nonregression":
-            err = _verify_l3_nonregression_replay(rep, thresh)
+            err = _verify_l3_nonregression_replay(rep, thresh, effective_day)
         else:
             err = f"receipt_invalid:kind_unsupported:{kind}"
         if err is not None:
@@ -669,7 +744,7 @@ def verify_d12_receipt(
     ):
         return None, "receipt_invalid:release_mismatch"
     auth = rel_row.get("authorization")
-    if not isinstance(auth, str) or aq_answer not in auth:
+    if not isinstance(auth, str) or not _authorization_matches(aq_answer, auth):
         return None, "receipt_invalid:confirmation:answer_not_in_release_authorization"
 
     return (from_sha, to_sha, effective_day), "ok"

@@ -98,7 +98,7 @@ def _build_allocator_replay(day_pairs: dict[str, Any], *, tool: str, tool_git_sh
             "names_removed": sorted(from_held - to_held),
         })
 
-    metrics = gate.d12_metrics(out_days, support)
+    metrics = gate.d12_metrics(out_days, support, from_allocator_id=from_allocator_id)
     return {
         "kind": "allocator_archive",
         "tool": tool,

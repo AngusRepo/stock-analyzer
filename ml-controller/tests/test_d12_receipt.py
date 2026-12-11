@@ -361,3 +361,29 @@ def test_append_to_combines_all_three_kinds_and_bridges_g1(tmp_path):
     assert res["overall"] == "PASS"
     assert res["gates"]["G1_identity"]["trading_days"] == 20
     assert len(res["gates"]["G1_identity"]["bridges_used"]) == 1
+
+
+def test_build_rejects_duplicate_signal_date(tmp_path):
+    change_day = DAYS[10]
+    from_dec = {"l3_identity": "l3-v1", "allocator_identity": "alloc-v1", "execution_owner_version": "owner-v1"}
+    to_dec = {"l3_identity": "l3-v1", "allocator_identity": "alloc-v2", "execution_owner_version": "owner-v1"}
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(POLICY))
+    dp = _day_pairs()
+    dp["days"][1]["signal_date"] = dp["days"][0]["signal_date"]
+    dp_path = tmp_path / "dup_pairs.json"
+    dp_path.write_text(json.dumps(dp))
+    from_p, to_p = tmp_path / "from.json", tmp_path / "to.json"
+    from_p.write_text(json.dumps(from_dec))
+    to_p.write_text(json.dumps(to_dec))
+    out_p = tmp_path / "out.json"
+    prev_day = (date.fromisoformat(change_day) - timedelta(days=1)).isoformat()
+    with pytest.raises(gate.EvidenceError, match="non_increasing_signal_date"):
+        d12.main([
+            "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
+            "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+            "--generated-at", f"{prev_day}T16:00:00+08:00",
+            "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
+            "--policy", str(policy_path), "--out", str(out_p),
+        ])
+    assert not out_p.exists()

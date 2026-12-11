@@ -661,3 +661,15 @@ def test_an_unreadable_valuation_receipt_counts(detail):
     day = WINDOW[2]
     _marks(world, day, detail)
     assert _mismatch(world, day) == 1
+
+
+@pytest.mark.parametrize("mismatch_field", ["execution_owner_version", "runtime_admission"])
+def test_release_timeline_owner_or_grant_mismatch_voids_entire_timeline(mismatch_field):
+    # Covers CR M1 X6 (manifest execution_owner_version) and X13 (manifest runtime_admission / grant_key).
+    bad_manifest = dict(DEFAULT_MANIFESTS[COMMIT_1])
+    bad_manifest[mismatch_field] = "tampered-value"
+    evidence, collector, _ = _collect(read_manifest=_fake_read_manifest({COMMIT_1: bad_manifest}))
+    assert evidence["paper_days"] == []
+    assert evidence["release_timeline"] == []
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert any("release_timeline_malformed" in g for g in collector.gaps)

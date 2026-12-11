@@ -1091,3 +1091,241 @@ def test_a_tail_floor_must_be_set_for_every_tail_within_the_realized_window(tail
         gate.validate_policy(policy)
     if reason != "missing":
         assert str(exc.value) == reason
+
+
+# ---- CR r2: B1, B2, M1 (X1-X19), m1, m2, m3, m4 -----------------------------
+
+
+def test_b1_duplicate_and_non_increasing_allocator_signal_dates_fail():
+    # Probe P2: repeating 1 compared day 3 times must NOT satisfy min_days_compared=3.
+    rep = _allocator_replay(days_n=1)
+    rep["days"] = [copy.deepcopy(rep["days"][0]) for _ in range(3)]
+    rep["metrics"] = {
+        "days_compared": 3, "max_reproduction_error": 0.0, "max_weight_linf": 0.002,
+        "name_set_changes": 0, "plan_refusal_mismatches": 0,
+    }
+    ev = _allocator_change_ev([rep])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:days"
+
+    # Out-of-order across compared + not_applicable rows also fails closed.
+    rep2 = _allocator_replay(days_n=3)
+    rep2["days"].append({"signal_date": rep2["days"][0]["signal_date"], "status": "not_applicable:l3_mismatch"})
+    ev2 = _allocator_change_ev([rep2])
+    g1_2 = _run(ev2)["gates"]["G1_identity"]
+    assert g1_2["status"] == "FAIL" and g1_2["unbridged_change"]["reason"] == "receipt_invalid:days"
+
+
+def test_b2_reproduction_error_bound_to_stored_policy_identity_and_nonempty():
+    # Probe P1b: stored_policy_identity == from_alloc ("a1") with null reproduction_error -> FAIL.
+    rep_null = _allocator_replay(days_n=3)
+    rep_null["days"][0]["reproduction_error"] = None
+    rep_null["metrics"]["max_reproduction_error"] = 0.0
+    g1_null = _run(_allocator_change_ev([rep_null]))["gates"]["G1_identity"]
+    assert g1_null["status"] == "FAIL" and g1_null["unbridged_change"]["reason"] == "receipt_invalid:reproduction"
+
+    # Probe P1: all compared days have stored_policy_identity != from_alloc -> 0 repro days -> FAIL.
+    rep_zero = _allocator_replay(days_n=3)
+    for d in rep_zero["days"]:
+        d["stored_policy_identity"] = "other-policy"
+        d["reproduction_error"] = None
+    assert gate.d12_metrics(rep_zero["days"], 1e-7, from_allocator_id="a1")["max_reproduction_error"] is None
+    rep_zero["metrics"]["max_reproduction_error"] = 0.0
+    g1_zero = _run(_allocator_change_ev([rep_zero]))["gates"]["G1_identity"]
+    assert g1_zero["status"] == "FAIL" and g1_zero["unbridged_change"]["reason"] == "receipt_invalid:reproduction"
+
+    # Probe P1c: stored_policy_identity != from_alloc with numeric reproduction_error -> FAIL.
+    rep_unexpected = _allocator_replay(days_n=3)
+    rep_unexpected["days"][1]["stored_policy_identity"] = "other-policy"
+    rep_unexpected["days"][1]["reproduction_error"] = 0.0
+    g1_unexp = _run(_allocator_change_ev([rep_unexpected]))["gates"]["G1_identity"]
+    assert g1_unexp["status"] == "FAIL" and g1_unexp["unbridged_change"]["reason"] == "receipt_invalid:reproduction"
+
+
+@pytest.mark.parametrize("kwargs, expected_reason", [
+    ({"days_n": 2}, "over_threshold:min_days_compared"),
+    ({"repro": 2e-9}, "over_threshold:max_reproduction_error"),
+    ({"max_linf": 0.006}, "over_threshold:max_weight_linf"),
+    ({"names_added": ["2330"]}, "over_threshold:name_set_changes"),
+    ({"refusal_mismatch": True}, "over_threshold:plan_refusal_mismatches"),
+])
+def test_m1_all_five_wei_q1_allocator_thresholds_enforced(kwargs, expected_reason):
+    ev = _allocator_change_ev([_allocator_replay(**kwargs)])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == expected_reason
+
+
+def test_m1_x3_attest_to_sha_must_equal_release_main_sha():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    other_sha = "7" * 40
+    # worker.sha == controller.sha == to_release_sha == other_sha, but receipt.release.main_sha == MAIN_SHA
+    rep = _attest_replay(main_sha=other_sha, worker_sha=other_sha)
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep], main_sha=MAIN_SHA)]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:attest_sha"
+
+
+@pytest.mark.parametrize("changes", [
+    ["worker/src/b.ts", "worker/src/a.ts"],
+    ["worker/src/a.ts", "worker/src/a.ts"],
+])
+def test_m1_x11_attest_changes_must_be_sorted_and_unique(changes):
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    rep = _attest_replay()
+    rep["native_identity_changes"] = changes
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:attest_changes"
+
+
+def test_m1_x4_l3_series_dates_must_be_strictly_increasing():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    rep = _l3_replay()
+    rep["series"][0]["days"][1]["date"] = rep["series"][0]["days"][0]["date"]
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:series"
+
+
+def test_m1_x1_and_x2_step9_release_row_grant_key_and_uniqueness():
+    # X1: release row grant_key mismatch
+    ev = _allocator_change_ev([_allocator_replay()])
+    ev["release_timeline"][-1]["grant_key"] = "g-wrong"
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:release_mismatch"
+
+    # X2: duplicate release_timeline rows for the same effective_from
+    ev2 = _allocator_change_ev([_allocator_replay()])
+    ev2["release_timeline"].append(copy.deepcopy(ev2["release_timeline"][-1]))
+    g1_2 = _run(ev2)["gates"]["G1_identity"]
+    assert g1_2["status"] == "FAIL" and g1_2["unbridged_change"]["reason"] == "receipt_invalid:release_mismatch"
+
+
+def test_m1_x8_and_x9_step3_identity_sha_and_step4_changed_fields():
+    ev = _allocator_change_ev([_allocator_replay()])
+    entry = ev["d12_replay_receipts"][0]
+
+    # X8: tamper from_identity_sha256 AND re-sign outer receipt_sha256 + aq_question
+    e8 = copy.deepcopy(entry)
+    e8["receipt"]["from_identity_sha256"] = "0" * 64
+    e8["receipt_sha256"] = gate.sha256_of(e8["receipt"])
+    e8["wei_confirmation"]["aq_question"] = f"Approve? receipt_sha256={e8['receipt_sha256']}"
+    ev8 = copy.deepcopy(ev)
+    ev8["d12_replay_receipts"] = [e8]
+    g1_8 = _run(ev8)["gates"]["G1_identity"]
+    assert g1_8["status"] == "FAIL" and g1_8["unbridged_change"]["reason"] == "receipt_invalid:identity_sha"
+
+    # X9: tamper changed_fields AND re-sign outer receipt_sha256 + aq_question
+    e9 = copy.deepcopy(entry)
+    e9["receipt"]["changed_fields"] = ["l3_identity"]
+    e9["receipt_sha256"] = gate.sha256_of(e9["receipt"])
+    e9["wei_confirmation"]["aq_question"] = f"Approve? receipt_sha256={e9['receipt_sha256']}"
+    ev9 = copy.deepcopy(ev)
+    ev9["d12_replay_receipts"] = [e9]
+    g1_9 = _run(ev9)["gates"]["G1_identity"]
+    assert g1_9["status"] == "FAIL" and g1_9["unbridged_change"]["reason"] == "receipt_invalid:changed_fields"
+
+
+def test_m1_x10_aq_ref_must_be_non_empty():
+    ev = _allocator_change_ev([_allocator_replay()])
+    ev["d12_replay_receipts"][0]["wei_confirmation"]["aq_ref"] = "   "
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:ref"
+
+
+def test_m1_x5_calendar_start_must_match_slice_a_first_paper_day():
+    ev = _evidence()
+    ev["calendar_start"] = DAYS[1]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL"
+    assert g1["error"] == "EvidenceError:slice_a_first_paper_day_mismatch"
+
+
+def test_m1_minor_aq_answer_rejects_short_substrings_and_accepts_7e552def_manifest():
+    # Probe P3: single-char "o" or partial substring "go" must FAIL.
+    for bad_ans in ("o", "go", "train"):
+        ev_bad = _allocator_change_ev([_allocator_replay()], auth="Wei 12/10 AQ: go on train")
+        ev_bad["d12_replay_receipts"][0]["wei_confirmation"]["aq_answer"] = bad_ans
+        g1_bad = _run(ev_bad)["gates"]["G1_identity"]
+        assert g1_bad["status"] == "FAIL"
+        assert g1_bad["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_in_release_authorization"
+
+    # Real 7e552def-style prefixed + semicolon-segmented manifest PASSES on full segment or exact full string.
+    real_auth = "Wei 2026-12-07 AskUserQuestion: go，今天上 OPB v3 (Recommended); commit abc123"
+    for good_ans in ("go，今天上 OPB v3 (Recommended)", real_auth):
+        ev_ok = _allocator_change_ev([_allocator_replay()], auth=real_auth)
+        ev_ok["d12_replay_receipts"][0]["wei_confirmation"]["aq_answer"] = good_ans
+        g1_ok = _run(ev_ok)["gates"]["G1_identity"]
+        assert g1_ok["status"] == "PASS" and g1_ok["trading_days"] == 20
+
+
+@pytest.mark.parametrize("kind, drop_key", [
+    ("allocator_archive", "max_weight_linf"),
+    ("native_execution_attest", "max_worker_skipped"),
+    ("l3_monthly_nonregression", "hac_level"),
+])
+def test_m2_frozen_policy_rejects_missing_or_extra_threshold_keys(kind, drop_key):
+    pol_missing = copy.deepcopy(POLICY)
+    del pol_missing["d12_replay"]["thresholds"][kind][drop_key]
+    with pytest.raises(gate.EvidenceError, match=f"policy_threshold_keys_mismatch:{kind}"):
+        gate.validate_policy(pol_missing)
+
+    pol_extra = copy.deepcopy(POLICY)
+    pol_extra["d12_replay"]["thresholds"][kind]["unexpected_key"] = 1
+    with pytest.raises(gate.EvidenceError, match=f"policy_threshold_keys_mismatch:{kind}"):
+        gate.validate_policy(pol_extra)
+
+
+@pytest.mark.parametrize("mutator", ["worker_base", "controller_base", "from_eq_to"])
+def test_m3_attest_binds_base_sha_and_rejects_from_eq_to(mutator):
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    rep = _attest_replay()
+    if mutator == "worker_base":
+        rep["suites"]["worker"]["base_sha"] = "8" * 40
+    elif mutator == "controller_base":
+        rep["suites"]["controller"]["base_sha"] = "8" * 40
+    else:
+        rep["from_release_sha"] = rep["to_release_sha"]
+        rep["suites"]["worker"]["base_sha"] = rep["to_release_sha"]
+        rep["suites"]["controller"]["base_sha"] = rep["to_release_sha"]
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:attest_sha"
+
+
+@pytest.mark.parametrize("offset_days", [0, 1])
+def test_m4_l3_series_last_day_must_precede_effective_paper_day(offset_days):
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    rep = _l3_replay()
+    bad_last = (date.fromisoformat(change_day) + timedelta(days=offset_days)).isoformat()
+    rep["series"][0]["days"][-1]["date"] = bad_last
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["unbridged_change"]["reason"] == "receipt_invalid:series"

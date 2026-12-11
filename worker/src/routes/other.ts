@@ -947,18 +947,34 @@ function parseJsonStringArray(value: unknown): string[] {
   }
 }
 
-async function loadGdeltGlobalEventContext(db: D1Database) {
+export const GDELT_GLOBAL_EVENT_CONTEXT_SQL = `
+  SELECT source_kind, title, source_url, published_at, themes_json, symbols_json,
+         allowed_use, decision_effect, source_quality_score, entity_linking_confidence
+    FROM external_evidence_items
+   WHERE source_id = 'gdelt_events'
+     AND +accepted = 1
+     AND source_kind <> 'global_event_graph_status'
+     AND published_at >= ?
+   ORDER BY published_at DESC
+   LIMIT 6
+`
+
+export const GDELT_GLOBAL_EVENT_QUALITY_STATUS_SQL = `
+  SELECT freshness_status, as_of_date, metrics_json
+    FROM source_quality_metrics
+   WHERE source = 'gdelt_events'
+     AND dataset = 'global_event_pressure'
+   ORDER BY as_of_date DESC
+   LIMIT 1
+`
+
+export async function loadGdeltGlobalEventContext(db: D1Database, nowMs = Date.now()) {
   try {
-    const { results } = await db.prepare(
-      `SELECT source_kind, title, source_url, published_at, themes_json, symbols_json,
-              allowed_use, decision_effect, source_quality_score, entity_linking_confidence
-         FROM external_evidence_items
-        WHERE source_id = 'gdelt_events'
-          AND accepted = 1
-          AND date(published_at) >= date('now', '-14 days')
-        ORDER BY published_at DESC
-        LIMIT 6`
-    ).all<any>()
+    const cutoffDate = new Date(nowMs - 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const [{ results }, qualityRow] = await Promise.all([
+      db.prepare(GDELT_GLOBAL_EVENT_CONTEXT_SQL).bind(cutoffDate).all<any>(),
+      db.prepare(GDELT_GLOBAL_EVENT_QUALITY_STATUS_SQL).first<any>().catch(() => null),
+    ])
     const rows = (results ?? []).map((row: any) => ({
       title: String(row.title ?? '').trim(),
       url: String(row.source_url ?? '').trim(),
@@ -972,13 +988,52 @@ async function loadGdeltGlobalEventContext(db: D1Database) {
       symbols: parseJsonStringArray(row.symbols_json).slice(0, 4),
     })).filter((row) => row.title)
 
+    let metrics: Record<string, any> = {}
+    if (typeof qualityRow?.metrics_json === 'string' && qualityRow.metrics_json.trim()) {
+      try {
+        const parsed = JSON.parse(qualityRow.metrics_json)
+        if (parsed && typeof parsed === 'object') metrics = parsed
+      } catch {
+        metrics = {}
+      }
+    }
+    const freshness = String(qualityRow?.freshness_status ?? '')
+    const rootCause = String(metrics.root_cause ?? '')
+    const qualityFetchFailed = freshness === 'fetch_failed' || /fetch_failed/i.test(rootCause)
+    const qualityAsOfDate = typeof qualityRow?.as_of_date === 'string' && qualityRow.as_of_date.trim()
+      ? qualityRow.as_of_date.trim().slice(0, 10)
+      : null
+    const failureReason = typeof metrics.reason === 'string' && metrics.reason.trim()
+      ? metrics.reason.trim().slice(0, 200)
+      : (rootCause || 'gdelt_fetch_failed')
+
     if (!rows.length) {
+      if (qualityFetchFailed) {
+        return {
+          source: 'gdelt_events',
+          provider: 'GDELT',
+          status: 'fetch_failed',
+          label: '讀取失敗',
+          date: qualityAsOfDate,
+          stale: false,
+          staleEventsDate: null,
+          eventCount: 0,
+          sourceQuality: null,
+          entityConfidence: null,
+          decisionEffect: 'risk_context_only',
+          allowedUse: 'shadow_global_event_context',
+          events: [],
+          missingReason: failureReason,
+        }
+      }
       return {
         source: 'gdelt_events',
         provider: 'GDELT',
         status: 'missing',
         label: '尚未匯入',
         date: null,
+        stale: false,
+        staleEventsDate: null,
         eventCount: 0,
         sourceQuality: null,
         entityConfidence: null,
@@ -992,6 +1047,25 @@ async function loadGdeltGlobalEventContext(db: D1Database) {
     const sourceQuality = averageNumbers(rows.map((row) => row.sourceQuality))
     const entityConfidence = averageNumbers(rows.map((row) => row.entityConfidence))
     const latest = rows[0]
+    const latestEventDate = latest?.publishedAt?.slice(0, 10) ?? null
+    if (qualityFetchFailed && (!latestEventDate || (qualityAsOfDate != null && qualityAsOfDate >= latestEventDate))) {
+      return {
+        source: 'gdelt_events',
+        provider: 'GDELT',
+        status: 'fetch_failed',
+        label: '讀取失敗',
+        date: qualityAsOfDate ?? latestEventDate,
+        stale: true,
+        staleEventsDate: latestEventDate,
+        eventCount: rows.length,
+        sourceQuality,
+        entityConfidence,
+        decisionEffect: 'risk_context_only',
+        allowedUse: 'shadow_global_event_context',
+        events: rows,
+        missingReason: failureReason,
+      }
+    }
     const label = sourceQuality == null
       ? '全球事件脈絡'
       : sourceQuality >= 0.65
@@ -1005,7 +1079,9 @@ async function loadGdeltGlobalEventContext(db: D1Database) {
       provider: 'GDELT',
       status: 'ok',
       label,
-      date: latest?.publishedAt?.slice(0, 10) ?? null,
+      date: latestEventDate,
+      stale: false,
+      staleEventsDate: null,
       eventCount: rows.length,
       sourceQuality,
       entityConfidence,

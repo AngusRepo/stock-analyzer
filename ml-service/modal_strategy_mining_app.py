@@ -25,12 +25,26 @@ SIMILARITY_PAIRS = (
 )
 REQUIREMENTS = SERVICE_DIR / "requirements.txt"
 
+_RELEASE_PROVENANCE_ENV = {
+    key: value
+    for key, value in {
+        "STOCKVISION_SOURCE_SHA": os.environ.get("STOCKVISION_SOURCE_SHA", "").strip(),
+        "STOCKVISION_SOURCE_TREE_SHA": os.environ.get("STOCKVISION_SOURCE_TREE_SHA", "").strip(),
+        "STOCKVISION_SOURCE_BRANCH": os.environ.get("STOCKVISION_SOURCE_BRANCH", "").strip(),
+        "STOCKVISION_SCHEDULER_MANIFEST_SHA256": os.environ.get(
+            "STOCKVISION_SCHEDULER_MANIFEST_SHA256", ""
+        ).strip(),
+    }.items()
+    if value
+}
+
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("gcc", "g++", "libgomp1", "ocl-icd-libopencl1")
     .pip_install("numpy==1.26.4", "Cython==0.29.37", "setuptools", "wheel")
     .pip_install("scikit-learn-extra==0.3.0", extra_options="--no-build-isolation")
     .pip_install_from_requirements(str(REQUIREMENTS))
+    .env(_RELEASE_PROVENANCE_ENV)
     .add_local_dir(str(TOOLS_DIR), remote_path="/root/tools")
     .add_local_dir(str(APP_DIR), remote_path="/root/app")
     .add_local_dir(str(CONTROLLER_SERVICES_DIR), remote_path="/root/services")
@@ -107,4 +121,30 @@ def strategy_mining_research(payload: dict) -> dict:
         "exit_code": exit_code,
         "backend": "modal",
         "run_id": env_updates["STRATEGY_MINING_RUN_ID"],
+    }
+
+
+@app.function(cpu=0.25, memory=256, timeout=30, scaledown_window=30, max_containers=1)
+def deployment_provenance() -> dict:
+    """Return non-secret deployment identity for release preflight readback."""
+    source_sha = str(os.environ.get("STOCKVISION_SOURCE_SHA") or "").strip().lower()
+    tree_sha = str(os.environ.get("STOCKVISION_SOURCE_TREE_SHA") or "").strip().lower()
+    branch = str(os.environ.get("STOCKVISION_SOURCE_BRANCH") or "").strip()
+    scheduler_sha = str(
+        os.environ.get("STOCKVISION_SCHEDULER_MANIFEST_SHA256") or ""
+    ).strip().lower()
+    if (
+        len(source_sha) != 40
+        or len(tree_sha) != 40
+        or len(scheduler_sha) != 64
+        or any(char not in "0123456789abcdef" for char in source_sha + tree_sha + scheduler_sha)
+        or not branch
+    ):
+        raise RuntimeError("modal_deployment_provenance_invalid")
+    return {
+        "schema_version": "stockvision-modal-deployment-provenance-v1",
+        "source_sha": source_sha,
+        "tree_sha": tree_sha,
+        "source_branch": branch,
+        "scheduler_manifest_sha256": scheduler_sha,
     }

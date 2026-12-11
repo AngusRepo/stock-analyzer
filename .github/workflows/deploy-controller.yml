@@ -235,6 +235,10 @@ jobs:
           # Verify passes without a rollout when main moved before it; only a verified rollout is live.
           if [ ! -f "$RUNNER_TEMP/release/rollout/controller-release.json" ]; then echo "no rollout in this run"; exit 0; fi
           python3 ci/board/mark_live.py --unit controller --sha "$GITHUB_SHA" || echo "::warning::board update failed; cards stay in Ready (SessionStart digest lists them)"
+      - name: Strategy-mining app readback
+        if: steps.tip.outputs.current == 'true' && env.MODE == 'deploy'
+        # research-only app: a failed deploy never rolls back the verified controller; this step makes the job red.
+        run: python3 tools/release/release.py strategy-mining-status --out "$RUNNER_TEMP/release"
       - name: Alert on an unreconciled rollout
         # A rollback that could not restore every component leaves the controller and jobs on
         # different SHAs (2026-11-13) and blocks later rollouts; nothing else reports it. Reads this

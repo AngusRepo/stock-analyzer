@@ -481,8 +481,36 @@ def test_build_submits_the_commit_only_as_a_substitution(tmp_path):
     assert args[:3] == ['builds', 'submit', str(tmp_path / 'context')]
     assert '--config=' + str(tmp_path / 'context' / dg.RECIPE) in args
     assert [a for a in args if a.startswith('--substitutions')] == ['--substitutions=_SOURCE_SHA=' + HEAD]
-    assert '--region=asia-east2' in args and '--async' in args and any(a.startswith('--gcs-source-staging-dir=') for a in args)
+    assert '--region=asia-east1' in args and '--async' in args and f'--gcs-source-staging-dir={dg.STAGING}' in args
     assert not any(a.startswith('--service-account') for a in args), 'the recipe names the builder'
+
+
+@pytest.mark.parametrize('started, expected_region', [
+    ({'id': 'gw-hk', 'name': 'projects/test-proj/locations/asia-east2/builds/gw-hk'}, 'asia-east2'),
+    ({'id': 'gw-tw', 'name': 'projects/test-proj/locations/asia-east1/builds/gw-tw'}, 'asia-east1'),
+    ({'id': 'gw-fb', 'name': 'unexpected-format'}, 'asia-east1'),
+    ({'id': 'gw-min'}, 'asia-east1'),
+])
+def test_build_describes_in_region_from_build_start_name_and_falls_back_to_build_region(tmp_path, monkeypatch, started, expected_region):
+    assert dg.BUILD_REGION == 'asia-east1'
+    out = tmp_path / started['id']
+    ctx = tmp_path / ('ctx-' + started['id'])
+    ctx.mkdir()
+    describe_calls = []
+
+    def fake_gc_json(*args, timeout=120):
+        if args[:2] == ('builds', 'submit'):
+            return started
+        if args[:2] == ('builds', 'describe'):
+            describe_calls.append(args)
+            return _build()
+        raise AssertionError(f'unexpected gcloud call: {args}')
+
+    monkeypatch.setattr(dg, 'git', lambda *a: HEAD)
+    monkeypatch.setattr(dg, 'build_context', lambda head, dest: (dest.mkdir(parents=True, exist_ok=True), ctx)[1])
+    monkeypatch.setattr(dg, 'gc_json', fake_gc_json)
+    assert dg.build(out) == {'image': IMAGE}
+    assert describe_calls == [('builds', 'describe', started['id'], '--region=' + expected_region)]
 
 
 def _build(**overrides):

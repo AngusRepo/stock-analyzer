@@ -51,7 +51,7 @@ for _entry in (ROOT / 'tools', ROOT / 'tools' / 'release'):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 import deploy_units  # noqa: E402  (gh, is_ancestor, SHA; the ci gate runs through its CLI)
-from release_build import BUILD_REGION, STAGING, copy_matches, dockerfile_copies, wait as wait_for_build  # noqa: E402
+from release_build import BUILD_REGION, STAGING, build_region, copy_matches, dockerfile_copies, wait as wait_for_build  # noqa: E402
 
 PROJECT, PROJECT_NUMBER, REGION = 'gen-lang-client-0602998820', '530028717113', 'asia-east1'
 SERVICE = 'stockvision-execution-gateway'
@@ -368,10 +368,12 @@ def build(out: Path) -> dict[str, str]:
     head = git('rev-parse', 'HEAD')
     context = build_context(head, out)
     started = gc_json(*submit_args(context, head), timeout=600)
-    (out / 'build-start.json').write_text(json.dumps({'id': started['id']}), encoding='utf-8')
+    start_record = {'id': started['id'], **({'name': started['name']} if 'name' in started else {})}
+    (out / 'build-start.json').write_text(json.dumps(start_record), encoding='utf-8')
     print(f'build {started["id"]} submitted', file=sys.stderr)
+    region = build_region(started)
     with contextlib.redirect_stdout(sys.stderr):  # its status lines must not reach $GITHUB_OUTPUT
-        result = wait_for_build(out, describe=lambda: gc_json('builds', 'describe', started['id'], '--region=' + BUILD_REGION))
+        result = wait_for_build(out, describe=lambda: gc_json('builds', 'describe', started['id'], '--region=' + region))
     return {'image': built_image(result, head)}
 
 

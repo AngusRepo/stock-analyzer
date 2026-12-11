@@ -45,6 +45,7 @@ from urllib.parse import quote
 
 from application_job_inventory import (application_jobs, read_live_inventory, verify_inventory, verify_ownership,
                                        verify_runtime)
+from release_build import build_region
 
 OUT: Path | None = None
 SOURCE_KEYS = ('STOCKVISION_SOURCE_SHA', 'STOCKVISION_SOURCE_TREE_SHA',
@@ -76,6 +77,12 @@ KV_READBACK_INTERVAL = timedelta(seconds=5)
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def describe_pinned_build(gc, build_start: Path) -> dict:
+    """Describe the submitted build in the region recorded in build-start.json's resource name."""
+    started = load(build_start)
+    return json.loads(gc('builds', 'describe', started['id'], '--region=' + build_region(started), '--format=json'))
 
 
 def sha(raw):
@@ -685,7 +692,7 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             expected_inventory['components'][resource] = current['components'][resource]
 
     ready = boundary('initial', wait=idle_wait)
-    build = json.loads(gc('builds', 'describe', load(build_start)['id'], '--region=asia-east2', '--format=json'))
+    build = describe_pinned_build(gc, build_start)
     if build.get('substitutions', {}).get('_SOURCE_CONTEXT_SHA256') != packet['context_sha256']:
         raise RuntimeError('pinned_build_context_mismatch')
     image = packet['image'].rsplit(':', 1)[0] + '@' + build['results']['images'][0]['digest']

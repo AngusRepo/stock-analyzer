@@ -218,3 +218,26 @@ test('P7 shrinks only the new-buy name cap; E and the de-risk target do not move
     holdings: [{ symbol: '2330', shares: Math.floor(E * 1e6 / 100), price: 100, weakness: 1 }] })
   assert.equal(plan.required, false)
 })
+
+// Wei 12/11: 12/10 the P7 check hit "D1 DB is overloaded", failed closed (halt), and the L4 account context sealed
+// exposure_cap 0 / name_cap 0, so the plan sold every holding. A fail-closed halt must only stop new buys: the plan
+// keeps E (red 0.20 here) and the E-share name_cap, and buys_halted forbids every increase.
+test('a fail-closed risk-data halt stops new buys but keeps E and the name cap (no liquidation)', async () => {
+  const f = l4NativeFixture()
+  try {
+    seedRisk(f, 'red', 70)
+    seedP7(f)
+    f.sqls.learning.exec('DROP TABLE predictions')
+    at(f, '08:00:00')
+    const r = await chain(f)
+    assert.equal(r.halt, true)
+    assert.ok(r.haltReasons.some((x) => x.startsWith('[P7] P7 risk check unavailable')), JSON.stringify(r.haltReasons))
+    assert.equal(r.targetExposurePct, P.redTargetExposure, 'a fail-closed halt states no scale and stays out of E')
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    const single = RISK_CONFIG_FIXTURE.position.maxSingleNamePct
+    assert.equal(ctx.risk_limits.buys_halted, true)
+    assert.equal(ctx.risk_limits.exposure_cap, P.redTargetExposure)
+    assert.ok(Math.abs(ctx.risk_limits.name_cap - Math.min(single, single / P.greenTargetExposure * P.redTargetExposure)) < 1e-12,
+      String(ctx.risk_limits.name_cap))
+  } finally { f.close() }
+})

@@ -1,4 +1,4 @@
--- Legacy snapshot plus objects synced from domain-migrations/research. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/research. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS input_snapshots (
   snapshot_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -489,7 +489,7 @@ CREATE TRIGGER IF NOT EXISTS research_retention_releases_v1_immutable_replace
 CREATE INDEX IF NOT EXISTS idx_research_retention_release_lookup
 ON research_retention_releases_v1(dataset_id,released_at,artifact_id);
 
--- Synced from domain-migrations/research; do not edit by hand.
+-- Synced from domain-migrations/research; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
 
 CREATE TABLE IF NOT EXISTS research_trial_sources_v1 (
  receipt_id TEXT PRIMARY KEY CHECK(length(receipt_id)=64),

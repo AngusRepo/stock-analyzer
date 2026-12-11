@@ -1,4 +1,4 @@
--- Legacy snapshot plus objects synced from domain-migrations/paper. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/paper. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS paper_accounts (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   name          TEXT NOT NULL DEFAULT 'AI 模擬帳戶',
@@ -480,7 +480,7 @@ CREATE TABLE IF NOT EXISTS paper_or_range_v1 (
  PRIMARY KEY(account_id,trade_date,symbol)
 );
 
--- Synced from domain-migrations/paper; do not edit by hand.
+-- Synced from domain-migrations/paper; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
 
 CREATE INDEX IF NOT EXISTS idx_paper_kelly_calibration_runs_date
   ON paper_kelly_calibration_runs_v1(knowledge_cutoff_date DESC, status, created_at DESC);

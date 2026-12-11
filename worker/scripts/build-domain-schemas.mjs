@@ -18,8 +18,48 @@ export const REPLAY_TOLERATED = {
   ]),
 }
 
-const FIX_HINT =
-  '新增 migration 後執行 `node scripts/build-domain-schemas.mjs`；不要手改 domain-schemas'
+const KNOWN_DRIFT_KEY_RE =
+  /^(core|market|learning|ops|execution|paper|research):(table|index|trigger|view):[A-Za-z0-9_]+$/
+
+export const SYNC_BLOCK_FIX_HINT =
+  '同步區塊差異（新增／ALTER／DROP）：新增或更新 migration 後執行 `node scripts/build-domain-schemas.mjs` 重寫同步區塊；不要手改同步區塊'
+
+export const LEGACY_SECTION_FIX_HINT =
+  'legacy 區差異（無法由產生器自動修補）：請二擇一：(1) 把這個物件搬進同步區塊，或 (2) 加進 worker/scripts/domain-schema-known-drift.json，並寫明 reason 和 followup'
+
+export const STALE_KNOWN_DRIFT_HINT =
+  '過期的 known-drift 條目：請從 worker/scripts/domain-schema-known-drift.json 移除不再有差異的項目'
+
+export function headerLineForDomain(domain) {
+  return `-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/${domain}. Sync-block objects: run \`node scripts/build-domain-schemas.mjs\` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.`
+}
+
+export function syncMarkerPrefixForDomain(domain) {
+  return `-- Synced from domain-migrations/${domain}`
+}
+
+export function syncMarkerLineForDomain(domain) {
+  return `-- Synced from domain-migrations/${domain}; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).`
+}
+
+export function splitSchemaSections(text, domain) {
+  const normalized = String(text).replace(/\r\n/g, '\n')
+  const prefix = syncMarkerPrefixForDomain(domain)
+  const lines = normalized.split('\n')
+  const markerIdx = lines.findIndex((line) => line.startsWith(prefix))
+  if (markerIdx === -1) {
+    return {
+      hasSyncMarker: false,
+      legacyText: normalized,
+      syncText: '',
+    }
+  }
+  return {
+    hasSyncMarker: true,
+    legacyText: lines.slice(0, markerIdx).join('\n').replace(/\n+$/, '') + '\n',
+    syncText: lines.slice(markerIdx + 1).join('\n'),
+  }
+}
 
 export function sqlStatements(input) {
   const output = []
@@ -217,18 +257,27 @@ export function diffDomain(root, domain) {
   }
   const replayDb = replayDomainMigrations(root, domain)
   const schemaDb = new DatabaseSync(':memory:')
+  const legacyDb = new DatabaseSync(':memory:')
   try {
     const schemaSql = fs.readFileSync(schemaPath, 'utf8')
+    const { legacyText } = splitSchemaSections(schemaSql, domain)
     try {
       schemaDb.exec(schemaSql)
     } catch (err) {
       throw new Error(`schema load failed (domain-schemas/${domain}.sql): ${err?.message ?? err}`)
     }
+    try {
+      legacyDb.exec(legacyText)
+    } catch (err) {
+      throw new Error(`legacy schema load failed (domain-schemas/${domain}.sql): ${err?.message ?? err}`)
+    }
 
     const replayObjects = readSchemaObjects(replayDb)
     const schemaObjects = readSchemaObjects(schemaDb)
+    const legacyObjects = readSchemaObjects(legacyDb)
     const replayMap = new Map(replayObjects.map((o) => [`${o.type}:${o.name}`, o]))
     const schemaMap = new Map(schemaObjects.map((o) => [`${o.type}:${o.name}`, o]))
+    const legacyKeys = new Set(legacyObjects.map((o) => `${o.type}:${o.name}`))
 
     const missing = []
     const extra = []
@@ -237,14 +286,19 @@ export function diffDomain(root, domain) {
     for (const obj of replayObjects) {
       const key = `${obj.type}:${obj.name}`
       if (!schemaMap.has(key)) {
-        missing.push({ domain, key, ...obj })
+        missing.push({ domain, key, section: 'sync', ...obj })
       }
     }
 
     for (const obj of schemaObjects) {
       const key = `${obj.type}:${obj.name}`
       if (!replayMap.has(key)) {
-        extra.push({ domain, key, ...obj })
+        extra.push({
+          domain,
+          key,
+          section: legacyKeys.has(key) ? 'legacy' : 'sync',
+          ...obj,
+        })
       }
     }
 
@@ -253,6 +307,7 @@ export function diffDomain(root, domain) {
       const schemaObj = schemaMap.get(key)
       if (!schemaObj) continue
       const driftId = `${domain}:${obj.type}:${obj.name}`
+      const section = legacyKeys.has(key) ? 'legacy' : 'sync'
       if (obj.type === 'table') {
         const replayCols = readTableColumns(replayDb, obj.name)
         const schemaCols = readTableColumns(schemaDb, schemaObj.name)
@@ -261,6 +316,7 @@ export function diffDomain(root, domain) {
             domain,
             key,
             driftId,
+            section,
             type: obj.type,
             name: obj.name,
             fingerprint: computeTableDriftFingerprint(replayCols, schemaCols),
@@ -274,6 +330,7 @@ export function diffDomain(root, domain) {
             domain,
             key,
             driftId,
+            section,
             type: obj.type,
             name: obj.name,
             fingerprint: {
@@ -286,10 +343,15 @@ export function diffDomain(root, domain) {
       }
     }
 
-    return { domain, missing, extra, drift }
+    const syncObjects = replayObjects
+      .filter((obj) => !legacyKeys.has(`${obj.type}:${obj.name}`))
+      .map((obj) => ({ domain, key: `${obj.type}:${obj.name}`, ...obj }))
+
+    return { domain, missing, extra, drift, syncObjects, legacyKeys }
   } finally {
     replayDb.close()
     schemaDb.close()
+    legacyDb.close()
   }
 }
 
@@ -300,7 +362,32 @@ export function loadKnownDrift(root) {
   }
   const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`known drift manifest must be a JSON object: ${filePath}`)
+    throw new Error(`[invalid-known-drift] known drift manifest must be a JSON object: ${filePath}`)
+  }
+  for (const [driftId, entry] of Object.entries(parsed)) {
+    if (!KNOWN_DRIFT_KEY_RE.test(driftId)) {
+      throw new Error(
+        `[invalid-known-drift] invalid key "${driftId}" (expected <domain>:<table|index|trigger|view>:<name>)`,
+      )
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`[invalid-known-drift] entry "${driftId}" must be a JSON object`)
+    }
+    if (typeof entry.reason !== 'string' || entry.reason.trim().length === 0) {
+      throw new Error(`[invalid-known-drift] entry "${driftId}" requires a non-empty string "reason"`)
+    }
+    if (typeof entry.followup !== 'string' || entry.followup.trim().length === 0) {
+      throw new Error(`[invalid-known-drift] entry "${driftId}" requires a non-empty string "followup"`)
+    }
+    const keyType = driftId.split(':')[1]
+    if (!entry.fingerprint || typeof entry.fingerprint !== 'object' || Array.isArray(entry.fingerprint)) {
+      throw new Error(`[invalid-known-drift] entry "${driftId}" requires an object "fingerprint"`)
+    }
+    if (entry.fingerprint.kind !== keyType) {
+      throw new Error(
+        `[invalid-known-drift] entry "${driftId}" fingerprint.kind="${String(entry.fingerprint.kind)}" does not match key type "${keyType}"`,
+      )
+    }
   }
   return parsed
 }
@@ -337,6 +424,7 @@ export function evaluateDomainParity(diff, knownDrift) {
     domain: diff.domain,
     missing: diff.missing,
     extra: diff.extra,
+    syncObjects: diff.syncObjects,
     unregisteredDrift,
     fingerprintMismatch,
     staleKnownDrift,
@@ -352,72 +440,92 @@ export function formatAppendedDdl(sql) {
   return withIfNotExists.endsWith(';') ? withIfNotExists : `${withIfNotExists};`
 }
 
-export function buildUpdatedSchemaContent(existingText, domain, missingObjects) {
-  if (missingObjects.length === 0) return existingText
+export function buildUpdatedSchemaContent(existingText, domain, syncObjects) {
+  const { hasSyncMarker, legacyText } = splitSchemaSections(existingText, domain)
+  if (syncObjects.length === 0 && !hasSyncMarker) {
+    return existingText
+  }
 
-  const newHeader = `-- Legacy snapshot plus objects synced from domain-migrations/${domain}. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs`
-  const syncMarker = `-- Synced from domain-migrations/${domain}; do not edit by hand.`
+  const newHeader = headerLineForDomain(domain)
+  const syncMarker = syncMarkerLineForDomain(domain)
 
-  const normalized = existingText.replace(/\r\n/g, '\n')
-  const firstNewline = normalized.indexOf('\n')
-  let body = normalized
+  const normalizedLegacy = legacyText.replace(/\r\n/g, '\n')
+  const firstNewline = normalizedLegacy.indexOf('\n')
+  let updatedLegacy = normalizedLegacy
   if (firstNewline >= 0) {
-    const firstLine = normalized.slice(0, firstNewline)
+    const firstLine = normalizedLegacy.slice(0, firstNewline)
     if (
       firstLine.startsWith('-- Generated from schema.sql plus production snapshot fallback') ||
-      firstLine.startsWith('-- Legacy snapshot plus objects synced from domain-migrations/')
+      firstLine.startsWith('-- Legacy snapshot')
     ) {
-      body = newHeader + normalized.slice(firstNewline)
+      updatedLegacy = newHeader + normalizedLegacy.slice(firstNewline)
     }
   } else if (
-    normalized.startsWith('-- Generated from schema.sql plus production snapshot fallback') ||
-    normalized.startsWith('-- Legacy snapshot plus objects synced from domain-migrations/')
+    normalizedLegacy.startsWith('-- Generated from schema.sql plus production snapshot fallback') ||
+    normalizedLegacy.startsWith('-- Legacy snapshot')
   ) {
-    body = newHeader
+    updatedLegacy = newHeader
   }
 
-  const ddlBlock = missingObjects.map((obj) => formatAppendedDdl(obj.sql)).join('\n\n')
-  const trimmedBody = body.replace(/\n+$/, '')
-  if (trimmedBody.includes(syncMarker)) {
-    return `${trimmedBody}\n\n${ddlBlock}\n`
+  const trimmedLegacy = updatedLegacy.replace(/\n+$/, '')
+  if (syncObjects.length === 0) {
+    return `${trimmedLegacy}\n`
   }
-  return `${trimmedBody}\n\n${syncMarker}\n\n${ddlBlock}\n`
+
+  const ddlBlock = syncObjects.map((obj) => formatAppendedDdl(obj.sql)).join('\n\n')
+  return `${trimmedLegacy}\n\n${syncMarker}\n\n${ddlBlock}\n`
 }
 
-function formatParityFailures(evaluations, includeMissing) {
+function formatParityFailures(evaluations, mode) {
   const lines = []
+  let hasSyncBlockIssue = false
+  let hasLegacyIssue = false
+  let hasStaleKnownDrift = false
+
   for (const ev of evaluations) {
-    if (includeMissing) {
+    if (mode === 'check') {
       for (const obj of ev.missing) {
+        hasSyncBlockIssue = true
         lines.push(
-          `[missing] domain=${ev.domain} type=${obj.type} name=${obj.name} (in migrations replay, missing in domain-schemas/${ev.domain}.sql)`,
+          `[missing] domain=${ev.domain} section=sync type=${obj.type} name=${obj.name} (in migrations replay, missing in domain-schemas/${ev.domain}.sql)`,
         )
       }
     }
     for (const obj of ev.extra) {
+      if (mode === 'write' && obj.section === 'sync') continue
+      if (obj.section === 'legacy') hasLegacyIssue = true
+      else hasSyncBlockIssue = true
       lines.push(
-        `[extra] domain=${ev.domain} type=${obj.type} name=${obj.name} (in domain-schemas/${ev.domain}.sql, not in migrations replay)`,
+        `[extra] domain=${ev.domain} section=${obj.section} type=${obj.type} name=${obj.name} (in domain-schemas/${ev.domain}.sql ${obj.section} section, not in migrations replay)`,
       )
     }
     for (const item of ev.unregisteredDrift) {
+      if (mode === 'write' && item.section === 'sync') continue
+      if (item.section === 'legacy') hasLegacyIssue = true
+      else hasSyncBlockIssue = true
       lines.push(
-        `[drift] domain=${ev.domain} type=${item.type} name=${item.name} id=${item.driftId} (unregistered drift not in domain-schema-known-drift.json)`,
+        `[drift] domain=${ev.domain} section=${item.section} type=${item.type} name=${item.name} id=${item.driftId} (unregistered drift in ${item.section} section)`,
       )
     }
     for (const item of ev.fingerprintMismatch) {
+      if (mode === 'write' && item.section === 'sync') continue
+      if (item.section === 'legacy') hasLegacyIssue = true
+      else hasSyncBlockIssue = true
       lines.push(
-        `[drift-fingerprint-mismatch] domain=${ev.domain} type=${item.type} name=${item.name} id=${item.driftId} (actual drift differs from domain-schema-known-drift.json fingerprint)`,
+        `[drift-fingerprint-mismatch] domain=${ev.domain} section=${item.section} type=${item.type} name=${item.name} id=${item.driftId} (actual drift in ${item.section} section differs from domain-schema-known-drift.json fingerprint)`,
       )
     }
     for (const item of ev.staleKnownDrift) {
+      hasStaleKnownDrift = true
       lines.push(
         `[stale-known-drift] domain=${ev.domain} id=${item.driftId} (drift no longer exists; remove this entry from worker/scripts/domain-schema-known-drift.json)`,
       )
     }
   }
-  if (lines.length > 0) {
-    lines.push(`Hint: ${FIX_HINT}`)
-  }
+
+  if (hasSyncBlockIssue) lines.push(`Hint: ${SYNC_BLOCK_FIX_HINT}`)
+  if (hasLegacyIssue) lines.push(`Hint: ${LEGACY_SECTION_FIX_HINT}`)
+  if (hasStaleKnownDrift) lines.push(`Hint: ${STALE_KNOWN_DRIFT_HINT}`)
   return lines
 }
 
@@ -454,23 +562,13 @@ function main(argv) {
   const targetDomains = opts.domain ? [opts.domain] : DOMAINS
   const knownDrift = loadKnownDrift(opts.root)
 
-  if (!opts.domain) {
-    for (const driftId of Object.keys(knownDrift)) {
-      const domain = driftId.split(':')[0]
-      if (!DOMAINS.includes(domain)) {
-        console.error(`[invalid-known-drift] unknown domain in entry: ${driftId}`)
-        process.exit(1)
-      }
-    }
-  }
-
   const evaluations = targetDomains.map((domain) => {
     const diff = diffDomain(opts.root, domain)
     return evaluateDomainParity(diff, knownDrift)
   })
 
   if (opts.check) {
-    const failures = formatParityFailures(evaluations, true)
+    const failures = formatParityFailures(evaluations, 'check')
     if (failures.length > 0) {
       for (const line of failures) console.error(line)
       process.exit(1)
@@ -481,27 +579,27 @@ function main(argv) {
     return
   }
 
-  const blocking = formatParityFailures(evaluations, false)
+  const blocking = formatParityFailures(evaluations, 'write')
   if (blocking.length > 0) {
     for (const line of blocking) console.error(line)
     process.exit(1)
   }
 
   for (const ev of evaluations) {
-    if (ev.missing.length === 0) {
-      console.log(`${ev.domain}: up-to-date (added=0)`)
-      continue
-    }
     const schemaPath = path.join(opts.root, 'domain-schemas', `${ev.domain}.sql`)
     const existing = fs.readFileSync(schemaPath, 'utf8')
-    const updated = buildUpdatedSchemaContent(existing, ev.domain, ev.missing)
+    const updated = buildUpdatedSchemaContent(existing, ev.domain, ev.syncObjects)
+    if (updated === existing) {
+      console.log(`${ev.domain}: up-to-date (synced=${ev.syncObjects.length})`)
+      continue
+    }
     fs.writeFileSync(schemaPath, updated, 'utf8')
     const counts = { table: 0, index: 0, trigger: 0, view: 0 }
-    for (const obj of ev.missing) {
+    for (const obj of ev.syncObjects) {
       counts[obj.type] = (counts[obj.type] ?? 0) + 1
     }
     console.log(
-      `${ev.domain}: synced added=${ev.missing.length} (table=${counts.table} index=${counts.index} trigger=${counts.trigger} view=${counts.view})`,
+      `${ev.domain}: synced total=${ev.syncObjects.length} (table=${counts.table} index=${counts.index} trigger=${counts.trigger} view=${counts.view})`,
     )
   }
 }
@@ -511,7 +609,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     main(process.argv.slice(2))
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err))
-    console.error(`Hint: ${FIX_HINT}`)
     process.exit(1)
   }
 }

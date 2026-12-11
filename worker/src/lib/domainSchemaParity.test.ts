@@ -403,3 +403,143 @@ test('behavioral parity (d): immutable paired NAV tables/triggers and ops debate
     assert.equal(fs.readFileSync(path.join(tmpRoot, `domain-schemas/${domain}.sql`), 'utf8'), before)
   }
 })
+
+test('parity self-test (F1a): write mode rewrites sync block on ALTER TABLE + DROP INDEX and turns --check green', (t) => {
+  const tmpRoot = copyDomainFixture('paper')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  fs.writeFileSync(
+    path.join(tmpRoot, 'domain-migrations/paper/9999_alter_drop_sync_probe.sql'),
+    [
+      'ALTER TABLE paper_p5_rearms_v1 ADD COLUMN r2_probe_col TEXT;',
+      'DROP INDEX idx_p5_rearms_account;',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+
+  const before = runParityCli(['--check', '--domain', 'paper', '--root', tmpRoot], tmpRoot)
+  const beforeOut = `${before.stdout}\n${before.stderr}`
+  assert.notEqual(before.status, 0, `expected --check to fail before write\n${beforeOut}`)
+  assert.match(beforeOut, /\[drift\].*section=sync.*paper_p5_rearms_v1/)
+  assert.match(beforeOut, /\[extra\].*section=sync.*idx_p5_rearms_account/)
+  assert.match(beforeOut, /node scripts\/build-domain-schemas\.mjs/)
+
+  const write1 = runParityCli(['--domain', 'paper', '--root', tmpRoot], tmpRoot)
+  assert.equal(write1.status, 0, `write mode should rewrite sync block\n${write1.stdout}\n${write1.stderr}`)
+
+  const after = runParityCli(['--check', '--domain', 'paper', '--root', tmpRoot], tmpRoot)
+  assert.equal(after.status, 0, `--check should pass after sync-block rewrite\n${after.stdout}\n${after.stderr}`)
+
+  const syncedPaper = fs.readFileSync(path.join(tmpRoot, 'domain-schemas/paper.sql'), 'utf8')
+  assert.match(syncedPaper, /r2_probe_col TEXT/)
+  assert.doesNotMatch(syncedPaper, /idx_p5_rearms_account/)
+
+  const write2 = runParityCli(['--domain', 'paper', '--root', tmpRoot], tmpRoot)
+  assert.equal(write2.status, 0, write2.stderr || write2.stdout)
+  assert.equal(fs.readFileSync(path.join(tmpRoot, 'domain-schemas/paper.sql'), 'utf8'), syncedPaper)
+})
+
+test('parity self-test (F1b): ALTER TABLE on legacy-section table fails write mode with both valid fixes and no generator misdirection', (t) => {
+  const tmpRoot = copyDomainFixture('paper')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const schemaPath = path.join(tmpRoot, 'domain-schemas/paper.sql')
+  const beforeSchema = fs.readFileSync(schemaPath, 'utf8')
+  fs.writeFileSync(
+    path.join(tmpRoot, 'domain-migrations/paper/9999_alter_legacy_probe.sql'),
+    'ALTER TABLE paper_orders ADD COLUMN legacy_probe_col TEXT;\n',
+    'utf8',
+  )
+
+  for (const args of [
+    ['--domain', 'paper', '--root', tmpRoot],
+    ['--check', '--domain', 'paper', '--root', tmpRoot],
+  ]) {
+    const res = runParityCli(args, tmpRoot)
+    const out = `${res.stdout}\n${res.stderr}`
+    assert.notEqual(res.status, 0, `expected failure for ${args.join(' ')}\n${out}`)
+    assert.match(out, /\[drift\].*section=legacy.*paper_orders/)
+    assert.match(out, /把這個物件搬進同步區塊/)
+    assert.match(out, /domain-schema-known-drift\.json/)
+    assert.match(out, /reason/)
+    assert.match(out, /followup/)
+    assert.doesNotMatch(out, /node scripts\/build-domain-schemas\.mjs/)
+    assert.doesNotMatch(out, /執行產生器/)
+  }
+
+  assert.equal(fs.readFileSync(schemaPath, 'utf8'), beforeSchema, 'write mode must not modify file on legacy drift')
+})
+
+test('parity self-test (F2a): loadKnownDrift validates key, reason, followup, and fingerprint.kind even under --domain <valid>', (t) => {
+  const tmpRoot = copyDomainFixture('core')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const driftPath = path.join(tmpRoot, 'scripts/domain-schema-known-drift.json')
+  const originalDrift = JSON.parse(fs.readFileSync(driftPath, 'utf8'))
+
+  const cases: Array<{ label: string; mutate: (draft: Record<string, any>) => void; expected: RegExp }> = [
+    {
+      label: 'invalid domain key',
+      mutate: (draft) => {
+        draft['markets:table:sector_flow'] = structuredClone(draft['market:table:sector_flow'])
+      },
+      expected: /\[invalid-known-drift\].*markets:table:sector_flow/,
+    },
+    {
+      label: 'missing reason',
+      mutate: (draft) => {
+        delete draft['market:table:sector_flow'].reason
+      },
+      expected: /\[invalid-known-drift\].*reason/,
+    },
+    {
+      label: 'missing followup',
+      mutate: (draft) => {
+        draft['market:table:sector_flow'].followup = '   '
+      },
+      expected: /\[invalid-known-drift\].*followup/,
+    },
+    {
+      label: 'fingerprint.kind mismatch',
+      mutate: (draft) => {
+        draft['market:table:sector_flow'].fingerprint.kind = 'index'
+      },
+      expected: /\[invalid-known-drift\].*fingerprint\.kind/,
+    },
+  ]
+
+  for (const tc of cases) {
+    const mutated = structuredClone(originalDrift)
+    tc.mutate(mutated)
+    fs.writeFileSync(driftPath, JSON.stringify(mutated, null, 2) + '\n', 'utf8')
+    const res = runParityCli(['--check', '--domain', 'core', '--root', tmpRoot], tmpRoot)
+    const out = `${res.stdout}\n${res.stderr}`
+    assert.notEqual(res.status, 0, `${tc.label}: expected --check --domain core to fail\n${out}`)
+    assert.match(out, tc.expected, `${tc.label}: unexpected output\n${out}`)
+  }
+})
+
+test('parity self-test (F2b): full --check without --domain passes across all 7 domains', () => {
+  const res = runParityCli(['--check'])
+  assert.equal(res.status, 0, `full --check failed\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`)
+  for (const domain of DOMAINS) {
+    assert.match(res.stdout, new RegExp(`^${domain}: ok`, 'm'))
+  }
+})
+
+test('behavioral parity (F4): legacy schema.sql and domain-schemas/learning.sql preserve 0047 atomic NAV DDL', () => {
+  const atomicSql = (text: string) =>
+    text
+      .replace(/\r\n/g, '\n')
+      .match(
+        /CREATE TABLE IF NOT EXISTS strategy_atomic_nav_adoptions_v1 \([\s\S]*?\n\);|CREATE TRIGGER IF NOT EXISTS strategy_atomic_nav_adoptions_[\s\S]*?END;/g,
+      )
+  const atomicMigration = fs.readFileSync(
+    path.join(WORKER_ROOT, 'domain-migrations/learning/0047_atomic_nav_adoption.sql'),
+    'utf8',
+  )
+  const expected = atomicSql(atomicMigration)
+  assert.ok(expected && expected.length === 4, 'expected 1 table + 3 triggers in 0047_atomic_nav_adoption.sql')
+  for (const relativePath of ['schema.sql', 'domain-schemas/learning.sql']) {
+    const actual = atomicSql(fs.readFileSync(path.join(WORKER_ROOT, relativePath), 'utf8'))
+    assert.deepEqual(actual, expected, `${relativePath}: atomic NAV DDL drifted from 0047_atomic_nav_adoption.sql`)
+  }
+})

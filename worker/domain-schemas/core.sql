@@ -1,4 +1,4 @@
--- Legacy snapshot plus objects synced from domain-migrations/core. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/core. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS users (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   google_id   TEXT NOT NULL UNIQUE,
@@ -217,7 +217,7 @@ CREATE TABLE IF NOT EXISTS market_risk_stress_v2 (
   updated_at TEXT NOT NULL
 );
 
--- Synced from domain-migrations/core; do not edit by hand.
+-- Synced from domain-migrations/core; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
 
 CREATE TRIGGER IF NOT EXISTS stocks_listing_capture_conflict
 BEFORE UPDATE OF listing_observed_at,listing_checksum ON stocks

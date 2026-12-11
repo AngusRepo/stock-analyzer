@@ -1,4 +1,4 @@
--- Legacy snapshot plus objects synced from domain-migrations/market. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/market. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS stock_prices (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   stock_id   INTEGER NOT NULL,
@@ -1013,7 +1013,7 @@ CREATE TABLE IF NOT EXISTS market_regime_state_revisions_v1 (
 CREATE INDEX IF NOT EXISTS idx_market_regime_state_revisions_v1_asof
  ON market_regime_state_revisions_v1(run_date,computed_at DESC,recorded_at DESC);
 
--- Synced from domain-migrations/market; do not edit by hand.
+-- Synced from domain-migrations/market; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
 
 CREATE TABLE IF NOT EXISTS sector_flow_pit_generations_v1 (
   generation_id TEXT PRIMARY KEY,

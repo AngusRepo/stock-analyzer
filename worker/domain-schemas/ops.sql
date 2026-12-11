@@ -1,4 +1,4 @@
--- Legacy snapshot plus objects synced from domain-migrations/ops. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/ops. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS system_logs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   level       TEXT NOT NULL DEFAULT 'info',
@@ -1065,7 +1065,7 @@ CREATE TABLE IF NOT EXISTS post_verify_task_receipts_v1 (
 CREATE INDEX IF NOT EXISTS idx_post_verify_task_receipts_state_date
   ON post_verify_task_receipts_v1(state,business_date);
 
--- Synced from domain-migrations/ops; do not edit by hand.
+-- Synced from domain-migrations/ops; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
 
 CREATE VIEW IF NOT EXISTS cost_daily AS
   SELECT date, source, provider, model,

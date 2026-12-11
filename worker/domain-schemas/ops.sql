@@ -1235,4 +1235,4 @@ CREATE TABLE IF NOT EXISTS ops_chain_stage_transitions_v1 (
 CREATE INDEX IF NOT EXISTS idx_scheduler_execution_tickets_business_date
   ON scheduler_execution_tickets_v1(business_date);
 
-CREATE TABLE IF NOT EXISTS parity_probe_v1 (id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ci_probe_parity_510_v1 (id INTEGER PRIMARY KEY);

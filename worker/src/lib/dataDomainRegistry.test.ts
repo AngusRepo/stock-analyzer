@@ -60,6 +60,8 @@ const domainMigrationTransientTables = new Set([
   // MK-3 lineage runs (market/0016): written only by the FinLab materializer (controller/Modal); no
   // Worker path routes it. Register in dataDomainRegistry.ts (market, full_scalar) at the next re-pin.
   'canonical_lineage_runs',
+  // Probe-only table for Card #510 Task 5.6 (DO NOT MERGE).
+  'ci_probe_parity_510_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

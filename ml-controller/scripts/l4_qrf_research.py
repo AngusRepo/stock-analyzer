@@ -6,9 +6,13 @@ from sklearn.ensemble import RandomForestRegressor
 class LeafQRF:
     """Bootstrap-weighted full empirical CDF, equally mixed across trees.
 
-    Every in-bag response is retained with multiplicity * sample weight.
-    The resulting mean equals sklearn's forest mean; conditional magnitudes
-    are ratios of mixture moments, NOT means of leaf conditional magnitudes.
+    In scikit-learn >= 1.9, RandomForestRegressor with bootstrap=True draws
+    in-bag samples with probability proportional to sample_weight and fits each
+    tree with the in-bag multiplicities (counts) as sample_weight; with
+    bootstrap=False each tree is fit directly with sample_weight. Every leaf's
+    reconstructed raw weight sum and mean are verified fail-closed against
+    tree_.weighted_n_node_samples and tree_.value. Conditional magnitudes are
+    ratios of mixture moments, NOT means of leaf conditional magnitudes.
     """
     def __init__(self, **kwargs):
         self.forest = RandomForestRegressor(**kwargs)
@@ -19,13 +23,23 @@ class LeafQRF:
             raise ValueError('invalid_qrf_training_data')
         self.forest.fit(x,y,sample_weight=w)
         self.y=y;self.order=np.argsort(y,kind='stable');self.leaves=[];self.moments=[]
+        bootstrap=bool(self.forest.bootstrap)
         for tree,sample in zip(self.forest.estimators_,self.forest.estimators_samples_):
             indices,counts=np.unique(sample,return_counts=True)
             leaf=tree.apply(x[indices]);groups={};table=np.zeros((tree.tree_.node_count,5))
             for node in np.unique(leaf):
-                mask=leaf==node;ix=indices[mask];mass=w[ix]*counts[mask];mass=mass/mass.sum();v=y[ix]
+                mask=leaf==node;ix=indices[mask]
+                mass_raw=counts[mask].astype(float) if bootstrap else w[ix]*counts[mask]
+                expected_n=float(tree.tree_.weighted_n_node_samples[node])
+                if not np.isfinite(expected_n) or expected_n<=0 or abs(float(mass_raw.sum())-expected_n)>1e-9*max(1.0,abs(expected_n)):
+                    raise ValueError('qrf_leaf_weight_mismatch')
+                mass=mass_raw/mass_raw.sum();v=y[ix]
+                leaf_mean=float(mass@v)
+                tree_mean=float(tree.tree_.value[node].ravel()[0])
+                if abs(leaf_mean-tree_mean)>1e-9*max(1.0,abs(tree_mean)):
+                    raise ValueError('qrf_leaf_weight_mismatch')
                 groups[int(node)]=(ix,mass)
-                table[node]=[mass@v,mass@(v<0),mass@np.maximum(v,0),mass@np.maximum(-v,0),mass@(v>.0018)]
+                table[node]=[leaf_mean,mass@(v<0),mass@np.maximum(v,0),mass@np.maximum(-v,0),mass@(v>.0018)]
             self.leaves.append(groups);self.moments.append(table)
         return self
 

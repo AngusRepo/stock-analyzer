@@ -1,6 +1,7 @@
 """Independent full-CDF checks before the offline QRF fit."""
 import sys
 from pathlib import Path
+from unittest import mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import numpy as np
 import pytest
@@ -19,8 +20,9 @@ def test_distribution_matches_independent_bootstrap_enumeration():
         expected=np.zeros(len(y))
         for tree,draw in zip(m.forest.estimators_,m.forest.estimators_samples_):
             leaf=tree.apply(q.reshape(1,-1))[0];chosen=[int(i) for i in draw if tree.apply(x[i:i+1])[0]==leaf]
-            denom=sum(w[i] for i in chosen)
-            for i in chosen:expected[i]+=w[i]/denom/len(m.leaves)
+            # sklearn >= 1.9 draws `draw` with probability proportional to sample_weight; leaf weights are multiplicities.
+            denom=len(chosen)
+            for i in chosen:expected[i]+=1.0/denom/len(m.leaves)
         np.testing.assert_allclose(actual,expected,atol=1e-14)
         assert abs(actual.sum()-1)<1e-12
 
@@ -61,3 +63,69 @@ def test_zero_mass_events(outcome):
 
 def test_invalid_data_rejected():
     with pytest.raises(ValueError):LeafQRF().fit([[0],[1]],[0,1],[1,0])
+
+
+def test_bootstrap_false_uses_sample_weights_and_matches_forest_mean():
+    x=np.arange(24,dtype=float).reshape(-1,1);y=np.array([-.12,-.06,0,.02,.10,.20]*4)
+    w=np.arange(1,25,dtype=float)
+    m=LeafQRF(n_estimators=5,max_depth=2,min_samples_leaf=3,bootstrap=False,random_state=4,n_jobs=1).fit(x,y,w)
+    pred=m.predict(x)
+    np.testing.assert_allclose([p['expected_return_gross'] for p in pred],m.forest.predict(x),atol=1e-12)
+
+
+def test_leaf_weight_sum_mismatch_raises_fail_closed():
+    x=np.arange(24,dtype=float).reshape(-1,1);y=np.array([-.12,-.06,0,.02,.10,.20]*4)
+    w=np.arange(1,25,dtype=float)
+    qrf=LeafQRF(n_estimators=3,max_depth=2,min_samples_leaf=3,random_state=4,n_jobs=1)
+    real_fit=qrf.forest.fit
+
+    class _TamperedTree:
+        def __init__(self, real_tree):
+            self._real = real_tree
+            self.random_state = real_tree.random_state
+            self.tree_ = mock.Mock(
+                node_count=real_tree.tree_.node_count,
+                weighted_n_node_samples=real_tree.tree_.weighted_n_node_samples + 1.0,
+                value=real_tree.tree_.value,
+            )
+
+        def apply(self, arr):
+            return self._real.apply(arr)
+
+    def _fit_then_tamper(*args, **kwargs):
+        res = real_fit(*args, **kwargs)
+        qrf.forest.estimators_ = [_TamperedTree(qrf.forest.estimators_[0]), *qrf.forest.estimators_[1:]]
+        return res
+
+    with mock.patch.object(qrf.forest, 'fit', side_effect=_fit_then_tamper):
+        with pytest.raises(ValueError, match='qrf_leaf_weight_mismatch'):
+            qrf.fit(x, y, w)
+
+
+def test_leaf_mean_mismatch_raises_fail_closed():
+    x=np.arange(24,dtype=float).reshape(-1,1);y=np.array([-.12,-.06,0,.02,.10,.20]*4)
+    w=np.arange(1,25,dtype=float)
+    qrf=LeafQRF(n_estimators=3,max_depth=2,min_samples_leaf=3,random_state=4,n_jobs=1)
+    real_fit=qrf.forest.fit
+
+    class _TamperedValueTree:
+        def __init__(self, real_tree):
+            self._real = real_tree
+            self.random_state = real_tree.random_state
+            self.tree_ = mock.Mock(
+                node_count=real_tree.tree_.node_count,
+                weighted_n_node_samples=real_tree.tree_.weighted_n_node_samples,
+                value=real_tree.tree_.value + 0.05,
+            )
+
+        def apply(self, arr):
+            return self._real.apply(arr)
+
+    def _fit_then_tamper(*args, **kwargs):
+        res = real_fit(*args, **kwargs)
+        qrf.forest.estimators_ = [_TamperedValueTree(qrf.forest.estimators_[0]), *qrf.forest.estimators_[1:]]
+        return res
+
+    with mock.patch.object(qrf.forest, 'fit', side_effect=_fit_then_tamper):
+        with pytest.raises(ValueError, match='qrf_leaf_weight_mismatch'):
+            qrf.fit(x, y, w)

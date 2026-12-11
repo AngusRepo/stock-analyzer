@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "899e4b5eb29092c10c1ca5aaeb9e3ee5756bc182",
+  "production_baseline_source": "4dc09f565f54462d5f9fe313f308fb132790d4fd",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "2c785167f1e9aa1f9589c285dab9e6e68f0f39ba9d4675ec50334d5e50ea436d",
-  "prior_configuration_checksum": "ff8b50ca77bc050e63b032802ba7cb89ec3fadabf9768a7e6d9911c65dffd53a",
+  "prior_approval_checksum": "f0b8c3cc9fd769de5fbecaa9d4b1091a2d2c2c1f654329c10c8c96634dec3051",
+  "prior_configuration_checksum": "27cf7daa11f6ae6c9df02bc842876e267de15374a38c5f58970c35889052b2f1",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "5884a4339561a254bf2714e88d2e34154460440ca4fcb9d5cd369c9b6a8549be",
@@ -101,6 +101,62 @@
       "alpha_model_roster.py": "ba91b5350e52dcd02c4693408a7466cd0f531e8a99a4cf3284fa9cf4b58c57c6"
     }
   },
-  "execution_owner_version": "native-paper-v1:d2f409f48472fbe28c0039131076547a8ae8a45f96f2eb5edfd862e897d697c4",
-  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
+  "execution_owner_version": "native-paper-v1:c9252df620c0565e2dde2892ec93ace43bdcfde70c412d4ddc8dbffab6639cab",
+  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
+  "policy_activations": [
+    {
+      "schema_version": "l4-policy-opb-schema-change-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "opb": {
+        "arm_reference_exposure_cap": 0.45,
+        "arms": [
+          {
+            "id": "base"
+          },
+          {
+            "id": "l2_0p04",
+            "l2_penalty": 0.04
+          },
+          {
+            "id": "ridge",
+            "l2_penalty": 0.02
+          },
+          {
+            "id": "risk_tilt",
+            "risk_aversion": 8.0
+          },
+          {
+            "id": "ra_3p5",
+            "risk_aversion": 3.5
+          }
+        ],
+        "critical_value_simulations": 20000,
+        "cutover_warm_start": {
+          "enabled": true,
+          "max_observations": 60
+        },
+        "enabled": true,
+        "family_error_rate": 0.1,
+        "hac_lag_sessions": 2,
+        "inert_counterfactual": {
+          "enabled": false,
+          "reference_exposure_cap": null,
+          "reference_name_cap": null
+        },
+        "market_proxy": "0050",
+        "min_exposure_ratio": 0.3,
+        "reward": "exposure_normalized_market_neutral_daily_v1",
+        "reward_half_life_observations": 20.0,
+        "reward_window_observations": 60,
+        "schema_version": "l4-opb-selection-arms-v3"
+      },
+      "previous_policy_checksum": "779a6d77b8bd6d3210e497e9e73f5870aaee809350e7081858bdd1280f95ccd0",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "engineering_receipt_checksum": "f412feee34654190a1c8947bae602a7846c06dfc42a84b0df9bf097be69610cb",
+      "source_reference": "Wei 12/11 AQ：「併進同一次 re-pin」"
+    }
+  ]
 }

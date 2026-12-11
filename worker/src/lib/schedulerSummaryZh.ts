@@ -213,6 +213,18 @@ function strategyLearningRecovery(text: string): string | undefined {
   const m = /^(?:(\w+) )?strategy-learning recovery\s*(.*)$/s.exec(t)
   if (!m) return undefined
   const status = (m[1] ?? '').toLowerCase()
+  const auditMatch = /^((?:(?:run_missing|run_error)=\S+\s+)+)then=\{(.*)\}$/s.exec(m[2])
+  if (status === 'error' && auditMatch) {
+    const auditParams = parse(auditMatch[1])
+    const missing = auditParams.map.get('run_missing')
+    const errored = auditParams.map.get('run_error')
+    const issues: string[] = []
+    if (missing) issues.push(`${missing.split(',').join('、')} 沒有策略學習執行紀錄`)
+    if (errored) issues.push(`${errored.split(',').join('、')} 策略學習已失敗`)
+    const inner = strategyLearningRecovery(auditMatch[2])
+    const detail = issues.join('；')
+    return inner ? `${detail}；${inner}` : detail
+  }
   const p = parse(m[2])
   const date = p.map.get('date') ?? '日期未知'
   const r = p.map.get('reason')
@@ -2114,18 +2126,22 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
   'indicator-queue-watchdog': (p) => {
     const raw = p.raw
     const rules: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+      [/^status=error indicator queue receipt missing past expected_by for (\S+?); expected_by=(\d{2}:\d{2}); evening_chain=(\S+)$/,
+        (m) => `${m[1]} 超過台灣時間 ${m[2]} 仍沒有技術指標佇列收據（晚間流程${statusZh(m[3])}）`],
       [/^skipped: indicator queue receipt missing for (\S+)$/, (m) => `${m[1]} 沒有技術指標佇列收據，略過`],
       [/^skipped: indicator queue and finalizer already complete for (\S+?);/, (m) => `${m[1]} 技術指標佇列與收尾皆已完成，略過`],
+      [/^status=error indicator queue watchdog exhausted \(already alerted\) for (\S+?);/,
+        (m) => `${m[1]} 技術指標補救次數已用完（已告警，持續紅燈）`],
       [/^skipped: indicator queue watchdog exhausted already reported for (\S+?);/, (m) => `${m[1]} 技術指標補救次數已用完並已告警，略過`],
       [/^skipped: indicator queue heartbeat fresh for (\S+?);/, (m) => `${m[1]} 技術指標佇列仍在回報進度，略過`],
       [/^skipped: indicator finalizer lease active for (\S+?);/, (m) => `${m[1]} 技術指標收尾正在執行，略過`],
       [/^skipped: indicator finalizer continuation deferred for (\S+?);/, (m) => `${m[1]} 技術指標收尾接續已延後，略過`],
       [/^skipped: indicator run handed off to screener_v2 for (\S+?);/, (m) => `${m[1]} 技術指標已交給選股接續，略過`],
       [/^skipped: indicator queue watchdog lease active for (\S+?);/, (m) => `${m[1]} 已有另一輪技術指標檢查在執行，略過`],
-      [/^indicator finalizer re-enqueued for (\S+?); run_id=\S+; recovery=(\d+)\/(\d+); done=(\d+)\/(\d+)$/,
-        (m) => `已重新排入 ${m[1]} 技術指標收尾（第 ${m[2]}/${m[3]} 次補救，分片完成 ${m[4]}/${m[5]}）`],
-      [/^indicator queue stale shards re-enqueued for (\S+?); run_id=\S+; recovery=(\d+)\/(\d+); done=(\d+)\/(\d+);/,
-        (m) => `已重新排入 ${m[1]} 停滯的技術指標分片（第 ${m[2]}/${m[3]} 次補救，分片完成 ${m[4]}/${m[5]}）`],
+      [/^(?:(status=error previous_recovery_incomplete|status=triggered) )?indicator finalizer re-enqueued for (\S+?); run_id=\S+; recovery=(\d+)\/(\d+); done=(\d+)\/(\d+)$/,
+        (m) => `${m[1] === 'status=error previous_recovery_incomplete' ? '前次補救未完成，已再次重新排入' : '已重新排入'} ${m[2]} 技術指標收尾（第 ${m[3]}/${m[4]} 次補救，分片完成 ${m[5]}/${m[6]}）`],
+      [/^(?:(status=error previous_recovery_incomplete|status=triggered) )?indicator queue stale shards re-enqueued for (\S+?); run_id=\S+; recovery=(\d+)\/(\d+); done=(\d+)\/(\d+);/,
+        (m) => `${m[1] === 'status=error previous_recovery_incomplete' ? '前次補救未完成，已再次重新排入' : '已重新排入'} ${m[2]} 停滯的技術指標分片（第 ${m[3]}/${m[4]} 次補救，分片完成 ${m[5]}/${m[6]}）`],
     ]
     for (const [re, fmt] of rules) {
       const m = re.exec(raw)

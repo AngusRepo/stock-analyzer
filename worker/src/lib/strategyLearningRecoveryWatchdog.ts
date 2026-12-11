@@ -3,6 +3,8 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { twToday } from './dateUtils'
 import { logSchedulerResult } from './schedulerRunLogger'
 import { isD1CapacityError } from './d1CapacityErrors'
+import { DAILY_READINESS_STAGE_CATALOG } from './opsChainStageCatalog'
+import { isTwHoliday } from './schedulerPolicy'
 
 // Trading days (strategyLearningRecoveryWindowStart): a weekend must not consume the lookback.
 export const RECOVERY_LOOKBACK_DAYS = 4
@@ -296,22 +298,141 @@ async function loadPostVerifyAuthority(
   `).bind(businessDate).first<{ status: string; canonical_run_id: string }>()
 }
 
+function eveningClosureExpectedByTw(): string {
+  const stage = DAILY_READINESS_STAGE_CATALOG.find((item) => item.stageId === 'evening-closure')
+  const tw = stage?.expectedBy?.tw
+  if (!tw || !/^\d{2}:\d{2}$/.test(tw)) {
+    throw new Error('evening_closure_expected_by_missing')
+  }
+  return tw
+}
+
+async function isTwTradingDay(kv: Bindings['KV'], dateStr: string): Promise<boolean> {
+  const dow = new Date(`${dateStr}T00:00:00Z`).getUTCDay()
+  if (dow === 0 || dow === 6) return false
+  return !(await isTwHoliday(kv, dateStr))
+}
+
+export type StrategyLearningDueDateAudit = {
+  dueDates: string[]
+  missing: string[]
+  errored: string[]
+}
+
+async function listWindowTradingDays(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  today: string,
+): Promise<string[]> {
+  const { getPrevTradingDay } = await import('./paperMarketData')
+  const core = databaseForDataDomain(env, 'core')
+  const days: string[] = []
+  let cursor = today
+  for (let day = 0; day < RECOVERY_LOOKBACK_DAYS; day += 1) {
+    cursor = await getPrevTradingDay(core, env.KV, cursor)
+    days.push(cursor)
+  }
+  return days
+}
+
+/** Audit due trading days in the lookback window (or single requestedDate) for missing/error runs. */
+export async function auditStrategyLearningDueDates(
+  env: Bindings,
+  opsDb: D1Database,
+  requestedDate?: string,
+  nowMs = Date.now(),
+): Promise<{ windowStart: string; audit: StrategyLearningDueDateAudit }> {
+  const twNowDate = new Date(nowMs + 8 * 3_600_000)
+  const today = twNowDate.toISOString().slice(0, 10)
+  const twHm = twNowDate.toISOString().slice(11, 16)
+  const expectedByTw = eveningClosureExpectedByTw()
+  const prevDays = await listWindowTradingDays(env, today)
+  const windowStart = prevDays[prevDays.length - 1]
+  const p1 = prevDays[0]
+  const p1Due = await isTwTradingDay(env.KV, today) && twHm >= expectedByTw
+
+  let dueDates: string[]
+  if (requestedDate) {
+    if (await isTwTradingDay(env.KV, requestedDate)) {
+      if (requestedDate < p1 || (requestedDate === p1 && p1Due)) {
+        dueDates = [requestedDate]
+      } else {
+        dueDates = []
+      }
+    } else {
+      dueDates = []
+    }
+  } else {
+    dueDates = p1Due ? prevDays : prevDays.slice(1)
+  }
+
+  if (dueDates.length === 0) {
+    return { windowStart, audit: { dueDates: [], missing: [], errored: [] } }
+  }
+
+  const minDate = dueDates[dueDates.length - 1]
+  const maxDate = dueDates[0]
+  const { results } = await opsDb.prepare(`
+    SELECT business_date, status
+      FROM strategy_learning_runs
+     WHERE business_date BETWEEN ? AND ?
+  `).bind(minDate, maxDate).all<{ business_date: string; status: string }>()
+
+  const statusByDate = new Map<string, string>()
+  for (const r of results ?? []) {
+    statusByDate.set(String(r.business_date), String(r.status))
+  }
+
+  const missing: string[] = []
+  const errored: string[] = []
+  for (const d of dueDates) {
+    const status = statusByDate.get(d)
+    if (!status) {
+      missing.push(d)
+    } else if (status === 'error') {
+      errored.push(d)
+    }
+  }
+  return { windowStart, audit: { dueDates, missing, errored } }
+}
+
 async function logWatchdog(
   env: Bindings,
   row: StrategyLearningRecoveryRow | null,
   status: 'success' | 'skipped' | 'running' | 'triggered' | 'error',
   summary: string,
+  fallbackDate?: string,
 ): Promise<void> {
   await logSchedulerResult(env.KV, 'strategy-learning-watchdog', {
     status,
     summary,
     duration_ms: 0,
     run_id: row?.canonical_run_id,
-    run_date: row?.business_date ?? twToday(),
+    run_date: row?.business_date ?? fallbackDate ?? twToday(),
     run_scope: Number(row?.production_authority_intent ?? 0) === 1 ? 'live_canonical' : 'historical_replay',
     error: status === 'error' ? summary : undefined,
     supersedePrevious: true,
   }, env)
+}
+
+async function finalizeWatchdogOutcome(
+  env: Bindings,
+  row: StrategyLearningRecoveryRow | null,
+  status: 'success' | 'skipped' | 'running' | 'triggered' | 'error',
+  summary: string,
+  audit: StrategyLearningDueDateAudit,
+  requestedDate?: string,
+): Promise<string> {
+  if (audit.missing.length > 0 || audit.errored.length > 0) {
+    const parts = ['error strategy-learning recovery']
+    if (audit.missing.length > 0) parts.push(`run_missing=${audit.missing.join(',')}`)
+    if (audit.errored.length > 0) parts.push(`run_error=${audit.errored.join(',')}`)
+    parts.push(`then={${summary}}`)
+    const auditedSummary = parts.join(' ')
+    await logWatchdog(env, row, 'error', auditedSummary, requestedDate)
+    return auditedSummary
+  }
+  await logWatchdog(env, row, status, summary, requestedDate)
+  return summary
 }
 
 type CandidateOutcome =
@@ -440,15 +561,14 @@ export async function runStrategyLearningRecoveryWatchdog(
     throw new Error(`invalid_strategy_learning_watchdog_date:${requestedDate}`)
   }
   const opsDb = databaseForDataDomain(env, 'ops')
-  const windowStart = await strategyLearningRecoveryWindowStart(env)
+  const { windowStart, audit } = await auditStrategyLearningDueDates(env, opsDb, requestedDate)
   const candidates = await loadRecoveryCandidates(opsDb, windowStart, requestedDate)
   const row = candidates[0] ?? null
   const decision = strategyLearningRecoveryDecision(row)
   if (!row) {
     const summary = `SKIPPED strategy-learning recovery ${decision.reason}`
-    // Nothing was recovered: a no-op is not a success.
-    await logWatchdog(env, null, 'skipped', summary)
-    return summary
+    // Nothing was recovered: a no-op is not a success (and due-date audit may still escalate to error).
+    return finalizeWatchdogOutcome(env, null, 'skipped', summary, audit, requestedDate)
   }
   if (!decision.resume) {
     if (decision.reason.startsWith('run_error:') || decision.reason === 'recoverable_progress_invalid') {
@@ -488,19 +608,16 @@ export async function runStrategyLearningRecoveryWatchdog(
         supersedePrevious: true,
       })
       const summary = `success strategy-learning recovery date=${row.business_date} reason=run_success root=${closure.status}`
-      await logWatchdog(env, row, 'success', summary)
-      return summary
+      return finalizeWatchdogOutcome(env, row, 'success', summary, audit, requestedDate)
     }
     const summary = `running strategy-learning recovery date=${row.business_date} reason=${decision.reason}`
-    await logWatchdog(env, row, 'running', summary)
-    return summary
+    return finalizeWatchdogOutcome(env, row, 'running', summary, audit, requestedDate)
   }
 
   const activeDate = await loadActiveLeaseDate(opsDb)
   if (activeDate) {
     const summary = `running strategy-learning recovery date=${row.business_date} reason=other_date_active:${activeDate}`
-    await logWatchdog(env, row, 'running', summary)
-    return summary
+    return finalizeWatchdogOutcome(env, row, 'running', summary, audit, requestedDate)
   }
 
   // Newest first; a gated date must not starve an older recoverable one. Success rows sort
@@ -533,7 +650,8 @@ export async function runStrategyLearningRecoveryWatchdog(
       blockedCandidates.push({ row: candidate, outcome })
       continue
     }
-    return dispatchRecovery(env, candidate, candidateDecision, outcome, options)
+    const dispatchSummary = await dispatchRecovery(env, candidate, candidateDecision, outcome, options)
+    return finalizeWatchdogOutcome(env, candidate, 'triggered', dispatchSummary, audit, requestedDate)
   }
 
   const primary = blockedCandidates.find(({ outcome }) => outcome.status === 'error') ?? blockedCandidates[0]
@@ -544,8 +662,7 @@ export async function runStrategyLearningRecoveryWatchdog(
       ? [`candidates=${blockedCandidates.map(({ row: candidate, outcome }) => `${candidate.business_date}:${outcome.token}`).join(',')}`]
       : []),
   ].join(' ')
-  await logWatchdog(env, primary.row, status, summary)
-  return summary
+  return finalizeWatchdogOutcome(env, primary.row, status, summary, audit, requestedDate)
 }
 
 async function dispatchRecovery(
@@ -587,6 +704,5 @@ async function dispatchRecovery(
     `production_authority_intent=${Number(row.production_authority_intent ?? 0) === 1}`,
     'authority=revalidate_at_finalizer',
   ].join(' ')
-  await logWatchdog(env, row, 'triggered', summary)
   return summary
 }

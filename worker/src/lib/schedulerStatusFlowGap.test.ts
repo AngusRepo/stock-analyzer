@@ -197,19 +197,28 @@ test('U15: a success receipt that describes a skipped no-op is a suspicious shor
   }).durationConcern, 'expected_short')
 })
 
-test('U3: the watchdog logs recoverable_run_missing as a skip, not a success', async () => {
+test('U3: the watchdog logs recoverable_run_missing as error on empty due window and skip (not success) when not due', async () => {
   const { runStrategyLearningRecoveryWatchdog } = await import('./strategyLearningRecoveryWatchdog')
   const { twToday } = await import('./dateUtils')
-  const values = new Map<string, any>()
+  const today = twToday()
+  const year = today.slice(0, 4)
+  const values = new Map<string, any>([
+    [`market:twse_holiday_schedule:v2:${year}`, { schemaVersion: 'twse-holiday-schedule-v2', dates: [`${year}-01-01`] }],
+  ])
   const db = { prepare: () => ({ bind: () => ({ first: async () => null, all: async () => ({ results: [] }) }) }) }
   const kv = {
     get: async (key: string) => values.get(key) ?? null,
     put: async (key: string, value: string) => { values.set(key, JSON.parse(value)) },
   }
-  const summary = await runStrategyLearningRecoveryWatchdog({ DB: db, OPS_DB: db, KV: kv } as any)
-  assert.match(summary, /^SKIPPED strategy-learning recovery recoverable_run_missing/)
-  const entry = values.get(`scheduler:run:strategy-learning-watchdog:${twToday()}`)
-  assert.equal(entry.status, 'skipped')
+  const emptyWindow = await runStrategyLearningRecoveryWatchdog({ DB: db, OPS_DB: db, KV: kv } as any)
+  assert.match(emptyWindow, /^error strategy-learning recovery run_missing=.* then=\{SKIPPED strategy-learning recovery recoverable_run_missing\}$/)
+  assert.equal(values.get(`scheduler:run:strategy-learning-watchdog:${today}`).status, 'error')
+
+  // An explicit non-due date (today) still logs skipped, never success.
+  values.delete(`scheduler:run:strategy-learning-watchdog:${today}`)
+  const notDue = await runStrategyLearningRecoveryWatchdog({ DB: db, OPS_DB: db, KV: kv } as any, today)
+  assert.match(notDue, /^SKIPPED strategy-learning recovery recoverable_run_missing/)
+  assert.equal(values.get(`scheduler:run:strategy-learning-watchdog:${today}`).status, 'skipped')
 })
 
 test('flow-gap: a parked dispatch-wait root does not hide a watchdog that should have run', async () => {

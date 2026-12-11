@@ -2,8 +2,9 @@ import { indicatorFinalizeLeaseActive } from './indicatorFinalizeLease'
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
 import { reconcileIndicatorShardsDone } from './indicatorShardLedger'
 import type { Bindings, UpdateQueueMsg } from '../types'
-import { twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { DAILY_READINESS_STAGE_CATALOG } from './opsChainStageCatalog'
+import { isTwHoliday } from './schedulerPolicy'
 import { logSchedulerResult, type SchedulerRunLogEntry } from './schedulerRunLogger'
 
 export const INDICATOR_QUEUE_SHARD_COUNT = 4
@@ -157,11 +158,30 @@ export async function recordIndicatorQueueBatchProgress(
   })
 }
 
+function indicatorQueueExpectedByTw(): string {
+  const stage = DAILY_READINESS_STAGE_CATALOG.find((item) => item.stageId === 'indicator-queue')
+  const tw = stage?.expectedBy?.tw
+  if (!tw || !/^\d{2}:\d{2}$/.test(tw)) {
+    throw new Error('indicator_queue_expected_by_missing')
+  }
+  return tw
+}
+
+function resolveIndicatorWatchdogDate(runDate: string | undefined, nowMs: number): string {
+  if (runDate && runDate.trim()) return runDate.trim()
+  const twNowDate = new Date(nowMs + 8 * 3_600_000)
+  if (twNowDate.getUTCHours() < 8) {
+    return new Date(nowMs - 16 * 3_600_000).toISOString().slice(0, 10)
+  }
+  return twNowDate.toISOString().slice(0, 10)
+}
+
 export async function runIndicatorQueueRecoveryWatchdog(
   env: Bindings,
   runDate?: string,
 ): Promise<string> {
-  const triggerTime = String(runDate || twToday()).trim()
+  const nowMs = Date.now()
+  const triggerTime = resolveIndicatorWatchdogDate(runDate, nowMs)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
     throw new Error(`indicator_queue_watchdog_invalid_date:${triggerTime}`)
   }
@@ -169,7 +189,29 @@ export async function runIndicatorQueueRecoveryWatchdog(
     `scheduler:run:indicator-queue:${triggerTime}`,
     'json',
   ) as SchedulerRunLogEntry | null
-  if (!entry) return `skipped: indicator queue receipt missing for ${triggerTime}`
+  if (!entry) {
+    const dow = new Date(`${triggerTime}T00:00:00Z`).getUTCDay()
+    const tradingDay = dow !== 0 && dow !== 6 && !(await isTwHoliday(env.KV, triggerTime))
+    const expectedBy = indicatorQueueExpectedByTw()
+    const expectedByMs = Date.parse(`${triggerTime}T${expectedBy}:00+08:00`)
+    if (tradingDay && Number.isFinite(expectedByMs) && nowMs >= expectedByMs) {
+      const eveningEntry = await env.KV.get(
+        `scheduler:run:evening-chain:${triggerTime}`,
+        'json',
+      ) as SchedulerRunLogEntry | null
+      const eveningStatus = String(eveningEntry?.status ?? '').trim() || 'missing'
+      const summary = `status=error indicator queue receipt missing past expected_by for ${triggerTime}; expected_by=${expectedBy}; evening_chain=${eveningStatus}`
+      await logSchedulerResult(env.KV, 'indicator-queue-watchdog', {
+        status: 'error', summary, duration_ms: 0, run_date: triggerTime, error: summary,
+      }, env)
+      return summary
+    }
+    const summary = `skipped: indicator queue receipt missing for ${triggerTime}`
+    await logSchedulerResult(env.KV, 'indicator-queue-watchdog', {
+      status: 'skipped', summary, duration_ms: 0, run_date: triggerTime,
+    })
+    return summary
+  }
 
   const runId = schedulerRunId(entry)
   if (!runId) throw new Error(`indicator_queue_watchdog_run_id_missing:${triggerTime}`)
@@ -182,7 +224,11 @@ export async function runIndicatorQueueRecoveryWatchdog(
   }
   const exhaustedKey = `${prefix}:watchdog-exhausted`
   if (await env.KV.get(exhaustedKey)) {
-    return `skipped: indicator queue watchdog exhausted already reported for ${triggerTime}; run_id=${runId}`
+    const summary = `status=error indicator queue watchdog exhausted (already alerted) for ${triggerTime}; run_id=${runId}`
+    await logSchedulerResult(env.KV, 'indicator-queue-watchdog', {
+      status: 'error', summary, duration_ms: 0, run_id: runId, run_date: triggerTime, error: summary,
+    }, env)
+    return summary
   }
   const timestampMs = Date.parse(String(entry.timestamp ?? ''))
   const ageMs = Number.isFinite(timestampMs) ? Date.now() - timestampMs : Number.POSITIVE_INFINITY
@@ -242,10 +288,14 @@ export async function runIndicatorQueueRecoveryWatchdog(
     await env.KV.put(recoveryKey, String(nextRecovery), {
       expirationTtl: INDICATOR_QUEUE_STATE_TTL_SECONDS,
     })
-    const summary = `indicator finalizer re-enqueued for ${triggerTime}; run_id=${runId}; recovery=${nextRecovery}/${INDICATOR_QUEUE_MAX_RECOVERIES}; done=${doneShards.size}/${shardCount}`
+    const repeated = recoveryCount >= 1
+    const watchdogStatus = repeated ? 'error' : 'triggered'
+    const prefixToken = repeated ? 'status=error previous_recovery_incomplete' : 'status=triggered'
+    const summary = `${prefixToken} indicator finalizer re-enqueued for ${triggerTime}; run_id=${runId}; recovery=${nextRecovery}/${INDICATOR_QUEUE_MAX_RECOVERIES}; done=${doneShards.size}/${shardCount}`
     await logSchedulerResult(env.KV, 'indicator-queue-watchdog', {
-      status: 'success', summary, duration_ms: 0, run_id: runId, run_date: triggerTime,
-    })
+      status: watchdogStatus, summary, duration_ms: 0, run_id: runId, run_date: triggerTime,
+      error: repeated ? summary : undefined,
+    }, repeated ? env : undefined)
     return summary
   }
 
@@ -263,11 +313,15 @@ export async function runIndicatorQueueRecoveryWatchdog(
     expirationTtl: INDICATOR_QUEUE_STATE_TTL_SECONDS,
   })
   const cursorSummary = cursors.map(({ shardIndex, cursor }) => `${shardIndex}:${cursor}`).join(',')
-  const summary = `indicator queue stale shards re-enqueued for ${triggerTime}; run_id=${runId}; recovery=${nextRecovery}/${INDICATOR_QUEUE_MAX_RECOVERIES}; done=${doneShards.size}/${shardCount}; cursors=${cursorSummary}`
+  const repeated = recoveryCount >= 1
+  const watchdogStatus = repeated ? 'error' : 'triggered'
+  const prefixToken = repeated ? 'status=error previous_recovery_incomplete' : 'status=triggered'
+  const summary = `${prefixToken} indicator queue stale shards re-enqueued for ${triggerTime}; run_id=${runId}; recovery=${nextRecovery}/${INDICATOR_QUEUE_MAX_RECOVERIES}; done=${doneShards.size}/${shardCount}; cursors=${cursorSummary}`
   await Promise.all([
     logSchedulerResult(env.KV, 'indicator-queue-watchdog', {
-      status: 'success', summary, duration_ms: 0, run_id: runId, run_date: triggerTime,
-    }),
+      status: watchdogStatus, summary, duration_ms: 0, run_id: runId, run_date: triggerTime,
+      error: repeated ? summary : undefined,
+    }, repeated ? env : undefined),
     logSchedulerResult(env.KV, 'indicator-queue', {
       status: 'running', summary, duration_ms: 0, run_id: runId, run_date: triggerTime,
     }),

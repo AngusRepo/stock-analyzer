@@ -197,9 +197,10 @@ export const OPS_FUNNEL_DRAIN_SPECS: Readonly<Record<string, DatasetDrainSpec>> 
   screener_funnel_items: {
     dataset: 'screener_funnel_items', dateColumn: 'date', hotRetentionDays: 90, hotWindowUnit: 'sessions',
     // O-1: never delete final_selection / scoring items; screener_funnel_runs is never deleted.
-    eligibilitySql: `screener_funnel_items.stage NOT IN ('final_selection','scoring')`,
+    // Matches partial index idx_screener_funnel_items_drain_eligible WHERE predicate verbatim.
+    eligibilitySql: `stage NOT IN ('final_selection','scoring')`,
     identityKeys: [['id']],
-    indexHint: 'idx_screener_funnel_items_date_id',
+    indexHint: 'idx_screener_funnel_items_drain_eligible',
   },
 }
 

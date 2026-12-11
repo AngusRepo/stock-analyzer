@@ -1089,3 +1089,8 @@ CREATE INDEX IF NOT EXISTS idx_scheduler_execution_tickets_business_date
 CREATE INDEX IF NOT EXISTS idx_retention_run_items_noop_completed
   ON data_retention_run_items(completed_at)
   WHERE deleted_rows=0 AND archived_rows=0 AND scrubbed_rows=0;
+
+-- Ops 0031 (O-1 F3): partial index excluding permanently retained final_selection/scoring rows.
+CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_drain_eligible
+  ON screener_funnel_items(date, id)
+  WHERE stage NOT IN ('final_selection','scoring');

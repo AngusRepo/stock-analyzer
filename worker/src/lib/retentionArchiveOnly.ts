@@ -63,6 +63,12 @@ export type RetentionArchiveSource = {
   indexHint?: string
   /** Hot drain only: raise the released-date floor with each committed delete. */
   releasedDateFloor?: boolean
+  /**
+   * F2 (Card #631 PR-1): skip this source during the ENABLED `retention-archive-only` job
+   * so deploy-night archive-only passes neither scan nor write R2/ops ledger for new PR-1 tables.
+   * Hot-window drain handles archive -> verify -> delete once the per-dataset gate is activated.
+   */
+  drainOnly?: boolean
 }
 
 export type R2PolicyConfig = {
@@ -179,10 +185,10 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       archiveOnlyTableSource('learning', 'canonical_selection_outcomes_v1', 'signal_date'),
       archiveOnlyTableSource('learning', 'price_horizon_labels_v1', 'price_date'),
       archiveOnlyTableSource('learning', 'price_horizon_labels_v2', 'price_date'),
-      archiveOnlyTableSource('learning', 'pit_factor_shadow_daily_v1', 'signal_date'),
-      archiveOnlyTableSource('learning', 'persona_opinions', 'date'),
-      archiveOnlyTableSource('learning', 'strategy_candidate_contexts', 'date'),
-      archiveOnlyTableSource('learning', 'meta_shadow_decisions', 'business_date'),
+      { ...archiveOnlyTableSource('learning', 'pit_factor_shadow_daily_v1', 'signal_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'persona_opinions', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'strategy_candidate_contexts', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'meta_shadow_decisions', 'business_date'), drainOnly: true },
     ],
   },
   legacy_hot_r2_v1: {
@@ -285,34 +291,34 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
     retentionClass: 'ten_year_cold_archive',
     sources: [
       // Child-first FK order: pending_buy_filter_audit -> pending_buy_items -> pending_buy_runs.
-      archiveOnlyTableSource('paper', 'pending_buy_filter_audit', 'trade_date'),
-      archiveOnlyTableSource('paper', 'pending_buy_items', 'created_at'),
-      archiveOnlyTableSource('paper', 'pending_buy_runs', 'trade_date'),
-      archiveOnlyTableSource('paper', 'paper_execution_events', 'trade_date'),
-      archiveOnlyTableSource('paper', 'paper_decision_attribution', 'trade_date'),
-      archiveOnlyTableSource('paper', 'exit_shadow_log', 'date'),
+      { ...archiveOnlyTableSource('paper', 'pending_buy_filter_audit', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'pending_buy_items', 'created_at'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'pending_buy_runs', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'paper_execution_events', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'paper_decision_attribution', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'exit_shadow_log', 'date'), drainOnly: true },
     ],
   },
   ops_funnel_hot_v1: {
     store: 'r2',
     retentionClass: 'ten_year_cold_archive',
     sources: [
-      archiveOnlyTableSource('ops', 'screener_funnel_items', 'date'),
+      { ...archiveOnlyTableSource('ops', 'screener_funnel_items', 'date'), drainOnly: true },
     ],
   },
   market_short_hot_v1: {
     store: 'r2',
     retentionClass: 'ten_year_cold_archive',
     sources: [
-      archiveOnlyTableSource('market', 'canonical_broker_rank_daily', 'date'),
-      archiveOnlyTableSource('market', 'stock_theme_features', 'date'),
-      archiveOnlyTableSource('market', 'theme_signals', 'date'),
-      archiveOnlyTableSource('market', 'sector_flow', 'date'),
-      archiveOnlyTableSource('market', 'sector_flow_stocks', 'date'),
-      archiveOnlyTableSource('market', 'canonical_regime_context_daily', 'date'),
-      archiveOnlyAliasedTableSource('market', 'canonical_regime_context_tw_business_indicators', 'canonical_regime_context_daily', 'date'),
-      archiveOnlyTableSource('market', 'canonical_institutional_amount_daily', 'date'),
-      archiveOnlyTableSource('market', 'canonical_futures_daily', 'date'),
+      { ...archiveOnlyTableSource('market', 'canonical_broker_rank_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'stock_theme_features', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'theme_signals', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'sector_flow', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'sector_flow_stocks', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_regime_context_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyAliasedTableSource('market', 'canonical_regime_context_tw_business_indicators', 'canonical_regime_context_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_institutional_amount_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_futures_daily', 'date'), drainOnly: true },
     ],
   },
 }
@@ -595,6 +601,7 @@ async function runR2Policy(
   await beginRetentionRun(opsDb, { runId, policyId, businessDate })
 
   for (const configured of config.sources) {
+    if (configured.drainOnly) continue
     const cursor = await loadRetentionCursor(opsDb, policyId, configured.datasetId)
     let sourceCutoff = cutoffDate
     let finalArchive = false

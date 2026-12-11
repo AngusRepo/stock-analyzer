@@ -17,10 +17,36 @@ import {
   loadReleasedDateFloor,
   raiseReleasedDateFloorStatement,
 } from './learningReleasedDateFloor'
-import { O4_NOOP_ITEMS_SELECT_SQL, O4_NOOP_RUNS_SELECT_SQL, O4_TICKET_TERMINAL_45D_SQL, runOpsNoopRetentionCleanup } from './localMaintenance'
+import {
+  O4_NOOP_ITEMS_SELECT_SQL,
+  O4_NOOP_RUNS_SELECT_SQL,
+  O4_TICKET_TERMINAL_45D_SQL,
+  runOpsNoopRetentionCleanup,
+  runOpsTicketTerminal45dCleanup,
+} from './localMaintenance'
 import { listMetaShadowDecisionEvidence } from './metaLearningResearchTrack'
 import { CAPACITY_HISTORY_DAYS, CAPACITY_HISTORY_SQL } from '../monitoring/capacity'
-import { retentionR2PolicyConfig, retentionSourceAtCutoff } from './retentionArchiveOnly'
+import {
+  RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS,
+  buildRetentionArchiveOnlyQuery,
+  retentionArchiveOnlyBinds,
+  retentionR2PolicyConfig,
+  retentionSourceAtCutoff,
+  runRetentionArchiveOnly,
+} from './retentionArchiveOnly'
+import {
+  ARCHIVED_STATUS_LABEL,
+  loadArchivedPendingBuyItemIds,
+  loadDrainedDatasetArchiveStatus,
+  loadMarketDatasetArchiveStatus,
+  sanitizeDailyRecommendationAuditFields,
+} from './retentionArchivedDisplay'
+import {
+  auditTargetsRequireEveningChainGuard,
+  drainRequestRequiresEveningChainGuard,
+  enforceEveningChainGuardForTask,
+  resolveEveningChainBusinessDate,
+} from './retentionEveningChainGuard'
 import { buildBoundedRetentionSelect, buildExactRetentionDelete, buildRetentionBacklogProbe } from './retentionExactRows'
 import { RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
 import {
@@ -808,4 +834,335 @@ test('M-1 steady state: 30 trading nights, exempt night does not reset streak (d
   // Alerts: pass -> fail transition and >10MB unexempted latest night spike.
   const alerts = detectSteadyStateAlerts([{ ...unexempt[0], latest_night_delta_bytes: 12_000_000 }], { PAPER_DB: true })
   assert.deepEqual(alerts.map((a) => a.kind), ['pass_to_fail', 'nightly_spike_gt_10mb'])
+})
+
+test('F2: ENABLED retention-archive-only skips drainOnly PR-1 sources (0 scans, 0 R2 writes) and all default archive-only SQL EXPLAIN 0 SCAN', async () => {
+  const ops = loadDomainDb('ops')
+  const learning = loadDomainDb('learning')
+  const market = loadDomainDb('market')
+  try {
+    // Seed old rows into all 4 new learning_lineage_v1 PR-1 drainOnly tables.
+    learning.exec(`
+      INSERT INTO meta_shadow_decisions(decision_id, policy_id, business_date, symbol, arm_id, counterfactual_reward)
+      VALUES ('md-1', 'pol-a', '2025-01-05', '2330', 'arm-1', 0.05);
+      INSERT INTO persona_opinions(date, symbol, trust_signal) VALUES ('2025-01-05', '2330', 'buy');
+      INSERT INTO pit_factor_shadow_daily_v1(signal_date, symbol, industry, taxonomy_snapshot_date, taxonomy_checksum,
+        residual_momentum_rank, research_base_score, research_shadow_score, factor_contract_version)
+      VALUES ('2025-01-05', '2330', 'semi', '2025-01-05', 'chk', 0.5, 1.0, 1.1, 'v1');
+      INSERT INTO strategy_candidate_contexts(context_id, date, symbol, context_hash, artifact_id, r2_key, checksum)
+      VALUES ('ctx-1', '2025-01-05', '2330', 'h1', 'a1', 'k/1', 'sha1');
+    `)
+
+    // Verify EXPLAIN QUERY PLAN for every non-drainOnly learning_lineage_v1 archive-only source (null & cursor): 0 SCAN!
+    const learningPolicy = retentionR2PolicyConfig('learning_lineage_v1')!
+    const drainOnlyIds = learningPolicy.sources.filter((s) => s.drainOnly).map((s) => s.datasetId).sort()
+    assert.deepEqual(drainOnlyIds, [
+      'meta_shadow_decisions',
+      'persona_opinions',
+      'pit_factor_shadow_daily_v1',
+      'strategy_candidate_contexts',
+    ])
+    for (const src of learningPolicy.sources) {
+      if (src.drainOnly || src.datasetId === 'dataset_snapshots') continue
+      const resolved = retentionSourceAtCutoff(src, '2026-01-01')
+      for (const cur of [null, { cursor_date: '2025-06-01', cursor_key: '10' }]) {
+        const sql = buildRetentionArchiveOnlyQuery(resolved, cur)
+        const binds = retentionArchiveOnlyBinds(resolved, '2026-01-01', cur, 50)
+        const plan = (learning.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(binds as any[])) as Array<{ detail: string }>).map((r) => r.detail)
+        for (const line of plan) {
+          assert.doesNotMatch(line, new RegExp(`^SCAN ${src.fromSql.split(' ')[0]}\\b`), `${src.datasetId}:\n${plan.join('\n')}`)
+        }
+      }
+    }
+
+    // Also ensure none of the 3 new PR-1 policies are in RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS.
+    for (const pid of ['paper_process_hot_v1', 'ops_funnel_hot_v1', 'market_short_hot_v1']) {
+      assert.ok(!RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS.includes(pid as any), `${pid} must not be default archive-only`)
+    }
+
+    // Running retention-archive-only on learning_lineage_v1 must touch 0 rows & 0 R2 puts for all 4 drainOnly tables.
+    ops.exec(`INSERT OR IGNORE INTO data_retention_policies
+      (policy_id, domain, dataset_pattern, hot_retention_days, cold_retention_days, archive_store, action, hard_reference_protected, version, status, approved_reason)
+      VALUES ('learning_lineage_v1','learning','*',120,3650,'r2','archive_only',1,1,'active','test')`)
+    let r2PutCount = 0
+    const r2 = createMemoryR2()
+    const origPut = r2.put
+    r2.put = async (...args: any[]) => { r2PutCount++; return origPut(...args) }
+    const res = await runRetentionArchiveOnly(
+      { MULTI_D1_ACTIVE_DOMAINS: 'ops,learning,market', MULTI_D1_STRICT: 'true', OPS_DB: wrapSqlite(ops), LEARNING_DB: wrapSqlite(learning), MARKET_DB: wrapSqlite(market), ARTIFACTS: r2 } as any,
+      { policyIds: ['learning_lineage_v1'], businessDate: '2026-12-11', limitPerDataset: 50 },
+    )
+    assert.equal(res.archived_rows, 0)
+    assert.equal(r2PutCount, 0)
+    const touched = (ops.prepare(`SELECT DISTINCT dataset_id FROM data_retention_run_items`).all() as Array<{ dataset_id: string }>).map((r) => r.dataset_id)
+    for (const id of drainOnlyIds) {
+      assert.ok(!touched.includes(id), `drainOnly source ${id} must not be touched by retention-archive-only`)
+    }
+  } finally {
+    ops.close(); learning.close(); market.close()
+  }
+})
+
+test('F3: O-1 partial index idx_screener_funnel_items_drain_eligible skips permanently retained final_selection/scoring rows', () => {
+  const ops = loadDomainDb('ops')
+  try {
+    ops.exec(`INSERT INTO screener_funnel_runs(run_id, date, status) VALUES ('run-perm', '2025-01-05', 'success')`)
+    const ins = ops.prepare(`
+      INSERT INTO screener_funnel_items(run_id, date, symbol, stage, decision, reason_code, evidence)
+      VALUES ('run-perm', '2025-01-05', ?, ?, 'selected', 'ok', '{}')
+    `)
+    ops.exec('BEGIN')
+    for (let i = 0; i < 2500; i++) {
+      ins.run(String(1000 + i), i % 2 === 0 ? 'final_selection' : 'scoring')
+    }
+    ops.exec('COMMIT')
+
+    const base = retentionR2PolicyConfig(OPS_FUNNEL_DRAIN_POLICY_ID)!.sources[0]
+    const activeGates = new Map([['screener_funnel_items', {
+      policy_id: OPS_FUNNEL_DRAIN_POLICY_ID, dataset_id: 'screener_funnel_items',
+      hot_retention_days: 90, hot_window_unit: 'sessions' as const, action: 'archive_delete' as const,
+      status: 'active' as const,
+    }]])
+    const resolved = resolvePolicyDrainSource(OPS_FUNNEL_DRAIN_POLICY_ID, base, activeGates)
+    assert.equal(resolved.blockedReason, null)
+    const cols = (ops.prepare('PRAGMA table_info(screener_funnel_items)').all() as Array<{ name: string }>).map((c) => c.name)
+    const selSql = buildBoundedRetentionSelect(resolved.source, cols)
+    const probeSql = buildRetentionBacklogProbe(resolved.source, false)
+
+    const selPlan = (ops.prepare(`EXPLAIN QUERY PLAN ${selSql}`).all('2026-06-01', 250, 1024 * 1024) as Array<{ detail: string }>).map((r) => r.detail)
+    const probePlan = (ops.prepare(`EXPLAIN QUERY PLAN ${probeSql}`).all('2026-06-01') as Array<{ detail: string }>).map((r) => r.detail)
+    assert.ok(selPlan.some((l) => l.includes('idx_screener_funnel_items_drain_eligible')), selPlan.join('\n'))
+    assert.ok(probePlan.some((l) => l.includes('idx_screener_funnel_items_drain_eligible')), probePlan.join('\n'))
+    // With 2,500 permanent rows and 0 eligible rows, partial index has 0 entries -> immediate empty result.
+    assert.equal(ops.prepare(probeSql).all('2026-06-01').length, 0)
+    // Add 3 eligible universe rows -> only those 3 appear in the partial index!
+    ins.run('9991', 'universe'); ins.run('9992', 'universe'); ins.run('9993', 'candidate_pool')
+    assert.equal(ops.prepare(probeSql).all('2026-06-01').length, 1)
+    assert.equal(ops.prepare(selSql).all('2026-06-01', 250, 1024 * 1024).length, 3)
+  } finally {
+    ops.close()
+  }
+})
+
+test('F4: O-4 bounded batch loops clear 1,200+ expired tickets and 600+ no-op items in a single run', async () => {
+  const ops = loadDomainDb('ops')
+  try {
+    const insTicket = ops.prepare(`
+      INSERT INTO scheduler_execution_tickets_v1
+        (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
+         ticket_kind, status, status_authority, payload_checksum, expires_at)
+      VALUES (?, ?, ?, 'job-x', 'task-x', ?, ?, 'a1', 'physical_root', ?, 'scheduler_http', 'chk', '2027-12-31 00:00:00')
+    `)
+    ops.exec('BEGIN')
+    for (let i = 0; i < 1200; i++) {
+      insTicket.run(`t-old-${i}`, `dk-old-${i}`, `t-old-${i}`, '2025-01-05', `r-${i}`, 'success')
+    }
+    // Preserve 5 running tickets (even if old) and 5 recent terminal tickets.
+    for (let i = 0; i < 5; i++) {
+      insTicket.run(`t-run-${i}`, `dk-run-${i}`, `t-run-${i}`, '2025-01-05', `rr-${i}`, 'running')
+      insTicket.run(`t-new-${i}`, `dk-new-${i}`, `t-new-${i}`, '2099-01-05', `rn-${i}`, 'success')
+    }
+    const insRun = ops.prepare(`
+      INSERT INTO data_retention_runs(run_id, policy_id, business_date, status, deleted_rows, archived_rows, scrubbed_rows)
+      VALUES (?, 'learning_lineage_v1', '2025-01-05', 'success', 0, 0, 0)
+    `)
+    const insItem = ops.prepare(`
+      INSERT INTO data_retention_run_items(run_id, dataset_id, status, deleted_rows, archived_rows, scrubbed_rows, evidence_json, completed_at)
+      VALUES (?, ?, 'skipped', 0, 0, 0, '{"reason":"no_eligible_rows"}', '2025-01-05 00:00:00')
+    `)
+    for (let r = 0; r < 200; r++) {
+      insRun.run(`nr-${r}`)
+      for (let j = 0; j < 3; j++) insItem.run(`nr-${r}`, `ds-${j}`)
+    }
+    insRun.run('keep-artifact-run')
+    ops.prepare(`
+      INSERT INTO data_retention_run_items(run_id, dataset_id, status, deleted_rows, archived_rows, scrubbed_rows, evidence_json, completed_at)
+      VALUES ('keep-artifact-run', 'ds-art', 'success', 0, 0, 0, '{"artifact_id":"art-1"}', '2025-01-05 00:00:00')
+    `).run()
+    ops.exec('COMMIT')
+
+    const d1 = wrapSqlite(ops)
+    const ticketRes = await runOpsTicketTerminal45dCleanup(d1)
+    assert.equal(ticketRes.deleted_tickets, 1200)
+    assert.equal(ticketRes.batches, 5) // 4 × 250 + 200
+    assert.equal((ops.prepare('SELECT COUNT(*) n FROM scheduler_execution_tickets_v1').get() as any).n, 10)
+
+    const noopRes = await runOpsNoopRetentionCleanup(d1, {
+      itemCutoffUtc: '2026-11-01 00:00:00',
+      runCutoffDate: '2026-11-01',
+    })
+    assert.equal(noopRes.deleted_items, 600)
+    assert.equal(noopRes.deleted_runs, 200)
+    assert.equal((ops.prepare('SELECT COUNT(*) n FROM data_retention_run_items').get() as any).n, 1)
+    assert.equal((ops.prepare('SELECT COUNT(*) n FROM data_retention_runs').get() as any).n, 1)
+  } finally {
+    ops.close()
+  }
+})
+
+test('F5: Wei W-14 "已封存" & C-1 pointer rendering across daily_recommendations, pending_buy, funnel, alert history, and sector_flow', async () => {
+  const ops = loadDomainDb('ops')
+  const paper = loadDomainDb('paper')
+  const market = loadDomainDb('market')
+  try {
+    // 1. C-1 daily_recommendations pointer sanitization (never leaks raw pointer JSON into reason/score_components/watch_points).
+    const pointer = JSON.stringify({
+      schema_version: 'audit-json-r2-pointer-v1',
+      archived_to_r2: true,
+      table: 'daily_recommendations',
+      key_column: 'date_stock_id',
+      key_value: '2025-01-05:1',
+      column: 'reason',
+      r2_key: 'audit-json/daily_recommendations/2025-01-05/x.json',
+      sha256: 'a'.repeat(64),
+    })
+    const sanitized = sanitizeDailyRecommendationAuditFields({
+      date: '2025-01-05',
+      stock_id: 1,
+      reason: pointer,
+      watch_points: pointer.replace('"reason"', '"watch_points"'),
+      score_components: pointer.replace('"reason"', '"score_components"'),
+      alpha_context: pointer.replace('"reason"', '"alpha_context"'),
+      alpha_allocation: pointer.replace('"reason"', '"alpha_allocation"'),
+      ml_vote_summary: pointer.replace('"reason"', '"ml_vote_summary"'),
+    })
+    assert.equal(sanitized.archived, true)
+    assert.equal(sanitized.status_label, ARCHIVED_STATUS_LABEL)
+    assert.equal(sanitized.sanitized.reason, '已封存')
+    assert.equal(sanitized.sanitized.watch_points, '[]')
+    assert.equal(sanitized.sanitized.score_components, null)
+    assert.equal(sanitized.sanitized.alpha_context, null)
+    assert.equal(sanitized.sanitized.alpha_allocation, null)
+    assert.equal(sanitized.sanitized.ml_vote_summary, null)
+    assert.equal(sanitized.archived_columns.length, 6)
+
+    // Unscrubbed row stays clean (archived=false).
+    const hot = sanitizeDailyRecommendationAuditFields({
+      date: '2026-12-10', stock_id: 1, reason: 'Strong chip flow', watch_points: '["breakout"]',
+      score_components: '{"version":"score_v2"}', alpha_context: '{}', alpha_allocation: '{}', ml_vote_summary: '{}',
+    })
+    assert.equal(hot.archived, false)
+    assert.equal(hot.status_label, null)
+
+    // 2. W-14 P-1 pointer detection by PK seek (without touching native pendingBuyStore.ts).
+    paper.exec(`
+      INSERT INTO pending_buy_runs(id, trade_date, status) VALUES (1, '2026-10-01', 'ready');
+      INSERT INTO pending_buy_items(id, run_id, symbol, name, watch_points_json, debate_turns_json) VALUES
+        (10, 1, '2330', 'TSMC', '{"archived_to_r2":true,"r2_key":"k1"}', '[]'),
+        (11, 1, '2317', 'HonHai', '["support"]', '[]');
+    `)
+    const archivedIds = await loadArchivedPendingBuyItemIds(wrapSqlite(paper), [10, 11])
+    assert.deepEqual([...archivedIds], [10])
+
+    // 3. W-14 O-1 funnel & P-2 pending_buy_runs / paper_execution_events drained cutoff detection.
+    ops.exec(`
+      INSERT INTO data_retention_runs(run_id, policy_id, business_date, status, deleted_rows, archived_rows, scrubbed_rows) VALUES
+        ('dr-o1', 'ops_funnel_hot_v1', '2026-12-10', 'success', 50, 50, 0),
+        ('dr-p2', 'paper_process_hot_v1', '2026-12-10', 'success', 30, 30, 0);
+      INSERT INTO data_retention_run_items(run_id, dataset_id, status, deleted_rows, archived_rows, scrubbed_rows, evidence_json, completed_at) VALUES
+        ('dr-o1', 'hot-drain:ops_funnel_hot_v1:screener_funnel_items', 'success', 50, 50, 0, '{"cutoff_date":"2026-07-01"}', '2026-12-10 16:00:00'),
+        ('dr-p2', 'hot-drain:paper_process_hot_v1:paper_execution_events', 'success', 30, 30, 0, '{"cutoff_date":"2026-07-01"}', '2026-12-10 16:00:00');
+    `)
+    const funnelOld = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'ops_funnel_hot_v1', 'screener_funnel_items', '2026-02-01')
+    assert.equal(funnelOld.archived, true)
+    assert.equal(funnelOld.status_label, '已封存')
+    const funnelHot = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'ops_funnel_hot_v1', 'screener_funnel_items', '2026-11-01')
+    assert.equal(funnelHot.archived, false)
+    const alertOld = await loadDrainedDatasetArchiveStatus(wrapSqlite(ops), 'paper_process_hot_v1', 'paper_execution_events', '2026-02-01')
+    assert.equal(alertOld.archived, true)
+    assert.equal(alertOld.status_label, '已封存')
+
+    // 4. W-14 MK-6a sector_flow & sector_flow_stocks old-date floor detection.
+    market.exec(`
+      INSERT INTO market_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) VALUES
+        ('released-floor:sector_flow:2026-07-15', 'sha256:abc', 'sector_flow:released_floor', 10),
+        ('released-floor:sector_flow_stocks:2026-07-15', 'sha256:def', 'sector_flow_stocks:released_floor', 10);
+    `)
+    const sfOld = await loadMarketDatasetArchiveStatus(wrapSqlite(market), 'sector_flow', '2026-03-01')
+    assert.equal(sfOld.archived, true)
+    assert.equal(sfOld.status_label, '已封存')
+    assert.equal(sfOld.archived_before_date, '2026-07-15')
+    const sfHot = await loadMarketDatasetArchiveStatus(wrapSqlite(market), 'sector_flow', '2026-09-01')
+    assert.equal(sfHot.archived, false)
+  } finally {
+    ops.close(); paper.close(); market.close()
+  }
+})
+
+test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped receipt when open and allows once closed', async () => {
+  const ops = loadDomainDb('ops')
+  try {
+    assert.equal(auditTargetsRequireEveningChainGuard(['daily_recommendations']), true)
+    assert.equal(auditTargetsRequireEveningChainGuard(['pending_buy_items']), true)
+    assert.equal(auditTargetsRequireEveningChainGuard(['strategy_decision_log']), false)
+    assert.equal(drainRequestRequiresEveningChainGuard(['paper_process_hot_v1'], undefined), true)
+    assert.equal(drainRequestRequiresEveningChainGuard(['market_short_hot_v1'], undefined), true)
+    assert.equal(drainRequestRequiresEveningChainGuard(['learning_lineage_v1'], ['price_horizon_labels_v2']), true)
+    assert.equal(drainRequestRequiresEveningChainGuard(['learning_lineage_v1'], ['predictions']), false)
+
+    // 00:10 TW on Wed 2026-12-23 belongs to Tue 2026-12-22 evening-chain!
+    const wed0010Tw = Date.parse('2026-12-22T16:10:00Z')
+    assert.equal(resolveEveningChainBusinessDate(wed0010Tw).chainDate, '2026-12-22')
+    assert.equal(resolveEveningChainBusinessDate(wed0010Tw).inOvernightWindow, true)
+
+    const env = { MULTI_D1_ACTIVE_DOMAINS: 'ops', MULTI_D1_STRICT: 'true', OPS_DB: wrapSqlite(ops) } as any
+
+    // 1. Missing evening-chain ticket at 23:40 TW on Tue 2026-12-22 -> DEFERRED (skipped receipt, not error).
+    const tue2340Tw = Date.parse('2026-12-22T15:40:00Z')
+    const resMissing = await enforceEveningChainGuardForTask(env, {
+      policyId: 'audit_json_r2_v1',
+      datasetId: 'audit-json:daily_recommendations',
+      businessDate: '2026-12-22',
+      nowMs: tue2340Tw,
+    })
+    assert.equal(resMissing.deferred, true)
+    assert.equal(resMissing.guard.reason, 'evening_chain_ticket_missing')
+    assert.ok(resMissing.runId)
+    const receipt1 = ops.prepare('SELECT status, last_error FROM data_retention_runs WHERE run_id=?').get(resMissing.runId) as any
+    assert.equal(receipt1.status, 'skipped')
+    assert.match(receipt1.last_error, /evening_chain_ticket_missing/)
+
+    // 2. Running evening-chain root ticket -> DEFERRED.
+    ops.exec(`
+      INSERT INTO scheduler_execution_tickets_v1
+        (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
+         ticket_kind, status, status_authority, payload_checksum, expires_at)
+      VALUES ('ec-1', 'dk-ec-1', 'ec-1', 'evening-chain', 'evening-chain', '2026-12-22', 'run-ec-1', 'a1',
+              'physical_root', 'running', 'scheduler_http', 'chk', '2027-12-31 00:00:00')
+    `)
+    const resRunning = await enforceEveningChainGuardForTask(env, {
+      policyId: 'market_short_hot_v1',
+      datasetId: 'hot-drain:market_short_hot_v1',
+      businessDate: '2026-12-23',
+      nowMs: wed0010Tw,
+    })
+    assert.equal(resRunning.deferred, true)
+    assert.equal(resRunning.guard.reason, 'evening_chain_not_closed:running')
+    assert.equal(resRunning.guard.eveningChainTicketId, 'ec-1')
+
+    // 3. Closed (status='success') -> ALLOWED!
+    ops.exec(`UPDATE scheduler_execution_tickets_v1 SET status='success', completed_at=CURRENT_TIMESTAMP WHERE ticket_id='ec-1'`)
+    const resClosed = await enforceEveningChainGuardForTask(env, {
+      policyId: 'market_short_hot_v1',
+      datasetId: 'hot-drain:market_short_hot_v1',
+      businessDate: '2026-12-23',
+      nowMs: wed0010Tw,
+    })
+    assert.equal(resClosed.deferred, false)
+    assert.equal(resClosed.guard.allowed, true)
+    assert.equal(resClosed.guard.reason, 'evening_chain_closed:success')
+
+    // 4. Weekend (Saturday 2026-12-26 23:40 TW) with no evening-chain -> ALLOWED!
+    const sat2340Tw = Date.parse('2026-12-26T15:40:00Z')
+    const resSat = await enforceEveningChainGuardForTask(env, {
+      policyId: 'paper_process_hot_v1',
+      datasetId: 'hot-drain:paper_process_hot_v1',
+      businessDate: '2026-12-26',
+      nowMs: sat2340Tw,
+    })
+    assert.equal(resSat.deferred, false)
+    assert.equal(resSat.guard.reason, 'weekend_no_evening_chain')
+  } finally {
+    ops.close()
+  }
 })

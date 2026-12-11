@@ -1,4 +1,10 @@
 import { buildDailyFunnelLayers, buildFinalSignalLayer, type StageReasonRow } from '../lib/dailyFunnelSummary'
+import {
+  ARCHIVED_STATUS_LABEL,
+  loadDrainedDatasetArchiveStatus,
+  loadMarketDatasetArchiveStatus,
+  sanitizeDailyRecommendationAuditFields,
+} from '../lib/retentionArchivedDisplay'
 import { Hono } from 'hono'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -3468,8 +3474,17 @@ export async function buildDailyPipelineSummaries(
     ? { run_id: latestAttempt.run_id, status: latestAttempt.status, created_at: latestAttempt.created_at }
     : null
   if (!latestRun?.run_id) {
+    const funnelArchive = await loadDrainedDatasetArchiveStatus(opsDb, 'ops_funnel_hot_v1', 'screener_funnel_items', date)
     return {
-      funnel_summary: null,
+      funnel_summary: funnelArchive.archived
+        ? {
+            schema_version: 'daily_pipeline_funnel_summary_v1',
+            date,
+            archived: true,
+            status_label: ARCHIVED_STATUS_LABEL,
+            archived_before_date: funnelArchive.archived_before_date,
+          }
+        : null,
       strategy_summary: null,
       latest_funnel_attempt: latestFunnelAttempt,
     }
@@ -3721,6 +3736,14 @@ export async function buildDailyPipelineSummaries(
     return clean.length ? roundMetric(clean.reduce((sum, value) => sum + value, 0) / clean.length) : null
   }
 
+  // Only query O-1 drain archive status when non-permanent funnel stages are absent (0 extra ops queries on hot dates).
+  const hasEphemeralStages = (stageRows ?? []).some(
+    (row: any) => row?.stage && row.stage !== 'final_selection' && row.stage !== 'scoring',
+  )
+  const funnelArchive = hasEphemeralStages
+    ? { archived: false, status_label: null, archived_before_date: null }
+    : await loadDrainedDatasetArchiveStatus(opsDb, 'ops_funnel_hot_v1', 'screener_funnel_items', date)
+
   return {
     funnel_summary: {
       schema_version: 'daily_pipeline_funnel_summary_v1',
@@ -3739,6 +3762,13 @@ export async function buildDailyPipelineSummaries(
       layers,
       stage_counts: stageRows ?? [],
       latest_attempt: latestFunnelAttempt,
+      ...(funnelArchive.archived
+        ? {
+            archived: true,
+            status_label: ARCHIVED_STATUS_LABEL,
+            archived_before_date: funnelArchive.archived_before_date,
+          }
+        : {}),
     },
     strategy_summary: {
       schema_version: 'daily_active_strategy_summary_v2',
@@ -4426,7 +4456,9 @@ recommendations.get('/daily', async (c) => {
 
   // 解析 watch_points JSON
   const tradingConfig = await getTradingConfig(c.env.KV)
-  const recs = (results ?? []).map((r: any) => {
+  const recs = (results ?? []).map((rawRow: any) => {
+    const audit = sanitizeDailyRecommendationAuditFields(rawRow)
+    const r = audit.archived ? { ...rawRow, ...audit.sanitized } : rawRow
     const forecastData = parsePredictionForecastData(r.prediction_forecast_data) ?? {}
     const persistedAlphaContext = parsePredictionForecastData(r.alpha_context)
     const persistedAlphaAllocation = parsePredictionForecastData(r.alpha_allocation)
@@ -4524,6 +4556,7 @@ recommendations.get('/daily', async (c) => {
       institutional_raw_today: institutionalRawToday,
       broker_top_flows_today: brokerTopFlowsToday,
       watch_points: watchPoints,
+      ...(audit.archived ? { archived: true, status_label: ARCHIVED_STATUS_LABEL } : {}),
     }
   })
   // Display-only confidence (percentile + roster agreement, calibrated win rate) and card order;
@@ -4661,8 +4694,28 @@ recommendations.get('/sector-flow', async (c) => {
     ORDER BY total_net DESC
   `).bind(...binds).all<any>()
 
-  // 若今天沒資料，取最近一筆
+  // 若今天沒資料，先檢查指定舊日期是否已超過 MK-6a 釋放門檻（W-14：顯示「已封存」）
   if (!results?.length) {
+    const explicitDate = c.req.query('date')
+    if (explicitDate) {
+      const archiveStatus = await loadMarketDatasetArchiveStatus(
+        databaseForDataDomain(c.env, 'market'),
+        'sector_flow',
+        explicitDate,
+      )
+      if (archiveStatus.archived) {
+        return c.json({
+          date,
+          requested_date: date,
+          archived: true,
+          status_label: ARCHIVED_STATUS_LABEL,
+          archived_before_date: archiveStatus.archived_before_date,
+          stale: false,
+          stale_date: null,
+          flows: [],
+        })
+      }
+    }
     const { results: latest } = await databaseForDataDomain(c.env, 'market').prepare(`
       SELECT *
       FROM sector_flow
@@ -4786,8 +4839,29 @@ recommendations.get('/sector-flow-stocks', async (c) => {
 
   const { results } = await databaseForDataDomain(c.env, 'market').prepare(sql).bind(...binds).all<any>()
 
-  // 若今天沒資料，fallback 最近一天
+  // 若今天沒資料，先檢查指定舊日期是否已超過 MK-6a 釋放門檻（W-14：顯示「已封存」）
   if (!results?.length) {
+    const explicitDate = c.req.query('date')
+    if (explicitDate) {
+      const archiveStatus = await loadMarketDatasetArchiveStatus(
+        databaseForDataDomain(c.env, 'market'),
+        'sector_flow_stocks',
+        explicitDate,
+      )
+      if (archiveStatus.archived) {
+        return c.json({
+          date,
+          requested_date: date,
+          archived: true,
+          status_label: ARCHIVED_STATUS_LABEL,
+          archived_before_date: archiveStatus.archived_before_date,
+          stale: false,
+          stale_date: null,
+          stocks: [],
+          stale_preview_count: 0,
+        })
+      }
+    }
     let fbSql = 'SELECT * FROM sector_flow_stocks WHERE date = (SELECT MAX(date) FROM sector_flow_stocks)'
     const fbBinds: any[] = []
     if (theme) { fbSql += ' AND theme = ?'; fbBinds.push(theme) }

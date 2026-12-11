@@ -195,43 +195,107 @@ export const O4_NOOP_RUNS_SELECT_SQL = `SELECT run_id
    AND NOT EXISTS (SELECT 1 FROM data_retention_run_items i WHERE i.run_id=data_retention_runs.run_id)
  LIMIT ?`
 
+export const O4_BATCH_LIMIT = 250
+export const O4_DEFAULT_MAX_BATCHES = 40
+export const O4_DEFAULT_BUDGET_MS = 15_000
+
+/**
+ * O-4 (F4): bounded batch loop for 45d terminal scheduler_execution_tickets_v1 cleanup.
+ * At 250 rows/batch × up to 40 batches (10,000 rows/run within budgetMs), clears weekly
+ * ticket inflow (~3,200+/week) cleanly without unbounded single-statement table locks.
+ */
+export async function runOpsTicketTerminal45dCleanup(
+  opsDb: D1Database,
+  options: { maxBatches?: number; budgetMs?: number } = {},
+): Promise<{ deleted_tickets: number; batches: number; budget_exhausted: boolean }> {
+  const maxBatches = Math.max(1, Math.min(Math.trunc(options.maxBatches ?? O4_DEFAULT_MAX_BATCHES), 200))
+  const budgetMs = Math.max(1_000, Math.min(Math.trunc(options.budgetMs ?? O4_DEFAULT_BUDGET_MS), 60_000))
+  const startedAt = Date.now()
+  let deletedTickets = 0
+  let batches = 0
+  let budgetExhausted = false
+  for (let i = 0; i < maxBatches; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    const result = await opsDb.prepare(O4_TICKET_TERMINAL_45D_SQL).run()
+    const changed = Number(result.meta?.changes ?? 0)
+    batches += 1
+    deletedTickets += changed
+    if (changed < O4_BATCH_LIMIT) break
+  }
+  return { deleted_tickets: deletedTickets, batches, budget_exhausted: budgetExhausted }
+}
+
 export async function runOpsNoopRetentionCleanup(
   opsDb: D1Database,
-  options: { itemCutoffUtc?: string; runCutoffDate?: string; limit?: number } = {},
-): Promise<{ deleted_items: number; deleted_runs: number }> {
-  const limit = Math.max(1, Math.min(Math.trunc(options.limit ?? 250), 250))
+  options: { itemCutoffUtc?: string; runCutoffDate?: string; limit?: number; maxBatches?: number; budgetMs?: number } = {},
+): Promise<{ deleted_items: number; deleted_runs: number; item_batches: number; run_batches: number; budget_exhausted: boolean }> {
+  const limit = Math.max(1, Math.min(Math.trunc(options.limit ?? O4_BATCH_LIMIT), O4_BATCH_LIMIT))
+  const maxBatches = Math.max(1, Math.min(Math.trunc(options.maxBatches ?? O4_DEFAULT_MAX_BATCHES), 200))
+  const budgetMs = Math.max(1_000, Math.min(Math.trunc(options.budgetMs ?? O4_DEFAULT_BUDGET_MS), 60_000))
+  const startedAt = Date.now()
   const now = Date.now()
   const itemCutoffUtc = options.itemCutoffUtc
     ?? new Date(now - 30 * 86_400_000).toISOString().replace('T', ' ').slice(0, 19)
   const runCutoffDate = options.runCutoffDate
     ?? new Date(now + 8 * 3600_000 - 30 * 86_400_000).toISOString().slice(0, 10)
 
-  const itemRows = (await opsDb.prepare(O4_NOOP_ITEMS_SELECT_SQL)
-    .bind(itemCutoffUtc, limit)
-    .all<{ run_id: string; dataset_id: string }>()).results ?? []
   let deletedItems = 0
-  if (itemRows.length) {
+  let itemBatches = 0
+  let budgetExhausted = false
+  for (let i = 0; i < maxBatches; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    const itemRows = (await opsDb.prepare(O4_NOOP_ITEMS_SELECT_SQL)
+      .bind(itemCutoffUtc, limit)
+      .all<{ run_id: string; dataset_id: string }>()).results ?? []
+    if (!itemRows.length) break
     const res = await opsDb.batch(
       itemRows.map((r) => opsDb.prepare('DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?').bind(r.run_id, r.dataset_id)),
     )
-    deletedItems = res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+    const changed = res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+    deletedItems += changed
+    itemBatches += 1
+    if (itemRows.length < limit) break
   }
 
   let deletedRuns = 0
+  let runBatches = 0
   const policies = [...new Set([...RETENTION_ARCHIVE_ONLY_POLICY_IDS, 'audit_json_r2_v1'])]
-  for (const policyId of policies) {
-    if (deletedRuns >= limit) break
-    const remaining = limit - deletedRuns
-    const runRows = (await opsDb.prepare(O4_NOOP_RUNS_SELECT_SQL)
-      .bind(policyId, runCutoffDate, remaining)
-      .all<{ run_id: string }>()).results ?? []
-    if (!runRows.length) continue
-    const res = await opsDb.batch(
-      runRows.map((r) => opsDb.prepare('DELETE FROM data_retention_runs WHERE run_id=?').bind(r.run_id)),
-    )
-    deletedRuns += res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+  for (let i = 0; i < maxBatches && !budgetExhausted; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    let batchDeleted = 0
+    for (const policyId of policies) {
+      if (batchDeleted >= limit) break
+      const remaining = limit - batchDeleted
+      const runRows = (await opsDb.prepare(O4_NOOP_RUNS_SELECT_SQL)
+        .bind(policyId, runCutoffDate, remaining)
+        .all<{ run_id: string }>()).results ?? []
+      if (!runRows.length) continue
+      const res = await opsDb.batch(
+        runRows.map((r) => opsDb.prepare('DELETE FROM data_retention_runs WHERE run_id=?').bind(r.run_id)),
+      )
+      batchDeleted += res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+    }
+    if (batchDeleted === 0) break
+    deletedRuns += batchDeleted
+    runBatches += 1
+    if (batchDeleted < limit) break
   }
-  return { deleted_items: deletedItems, deleted_runs: deletedRuns }
+  return {
+    deleted_items: deletedItems,
+    deleted_runs: deletedRuns,
+    item_batches: itemBatches,
+    run_batches: runBatches,
+    budget_exhausted: budgetExhausted,
+  }
 }
 
 export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunResult> {
@@ -263,7 +327,14 @@ export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunRes
   const opsDb = databaseForDataDomain(env, 'ops')
   const ticketGate45d = await isOpsMaintenanceGateActive(opsDb, 'scheduler_execution_tickets_v1', 45, 'days')
   if (ticketGate45d) {
-    await run('scheduler_execution_ticket_terminal_45d', opsDb, O4_TICKET_TERMINAL_45D_SQL)
+    try {
+      const cleaned = await runOpsTicketTerminal45dCleanup(opsDb)
+      tasks.push({ task: 'scheduler_execution_ticket_terminal_45d', ok: true, changed: cleaned.deleted_tickets })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      tasks.push({ task: 'scheduler_execution_ticket_terminal_45d', ok: false, changed: 0, error: message })
+      console.error('[CleanupV2] scheduler_execution_ticket_terminal_45d failed:', error)
+    }
   } else {
     await run(
       'scheduler_execution_ticket_terminal_400d',

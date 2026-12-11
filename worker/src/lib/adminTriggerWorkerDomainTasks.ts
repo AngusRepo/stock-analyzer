@@ -1069,6 +1069,22 @@ export function buildAdminWorkerDomainTaskMap(
       if (paperShadowProtected && auditTargets?.length === 0) {
         return 'audit_json_retention skipped=paper_execution_events reason=paper_shadow_parity_protected'
       }
+      // F6 (Card #631 PR-1): new P-1/W-4/C-1 audit-json jobs must wait until evening-chain is closed
+      // (avoids D1 overload and screener_core_replay sqlite_sequence contention).
+      if (!dryRun && c.req.query('ignore_evening_chain') !== '1') {
+        const { auditTargetsRequireEveningChainGuard, enforceEveningChainGuardForTask } = await import('./retentionEveningChainGuard')
+        if (auditTargetsRequireEveningChainGuard(auditTargets)) {
+          const runDate = requestedRunDate() || twToday()
+          const check = await enforceEveningChainGuardForTask(c.env, {
+            policyId: 'audit_json_r2_v1',
+            datasetId: `audit-json:${(auditTargets ?? []).join(',')}`,
+            businessDate: runDate,
+          })
+          if (check.deferred) {
+            return `audit_json_retention deferred=true reason=${check.guard.reason} chain_date=${check.guard.chainBusinessDate} receipt=${check.runId}`
+          }
+        }
+      }
       if (durableRequested) {
         const { enqueueMaintenanceBacklogDrain } = await import('./maintenanceBacklogDrain')
         const durableTargets = auditTargets?.length ? [...auditTargets] : [...AUDIT_JSON_DEFAULT_TARGET_IDS]
@@ -1804,13 +1820,31 @@ export function buildAdminWorkerDomainTaskMap(
       if (unknown.length) throw new Error(`retention_hot_drain_unknown_policy:${unknown.join(',')}`)
       const pilot = c.req.query('pilot')
       if (pilot != null && pilot !== 'one_day') throw new Error('retention_hot_drain_pilot_invalid')
+      const businessDate = requestedRunDate() || twToday()
+      const confirmDrain = c.req.query('confirm_drain')
+      // F6 (Card #631 PR-1): new PR-1 hot-window drain jobs wait until evening-chain is closed
+      // and write a deferred receipt (status='skipped', not failure) when evening-chain is still open.
+      if (confirmDrain && c.req.query('ignore_evening_chain') !== '1') {
+        const { drainRequestRequiresEveningChainGuard, enforceEveningChainGuardForTask } = await import('./retentionEveningChainGuard')
+        if (drainRequestRequiresEveningChainGuard(requestedPolicies, datasetIds)) {
+          const primaryPolicy = requestedPolicies[0] ?? 'learning_lineage_v1'
+          const check = await enforceEveningChainGuardForTask(c.env, {
+            policyId: primaryPolicy,
+            datasetId: `hot-drain:${(datasetIds ?? requestedPolicies).join(',')}`,
+            businessDate,
+          })
+          if (check.deferred) {
+            return `retention_hot_window_drain deferred=true policy=${primaryPolicy} reason=${check.guard.reason} chain_date=${check.guard.chainBusinessDate} receipt=${check.runId}`
+          }
+        }
+      }
       const settings = retentionHotDrainSettings(c.env)
       const result = await runRetentionHotWindowDrain(c.env, {
-        businessDate: requestedRunDate() || twToday(),
+        businessDate,
         policyIds: requestedPolicies.length ? requestedPolicies as any : undefined,
         limitPerDataset: parseBoundedPositiveInt(c.req.query('limit_per_dataset'),
           settings.limitPerDataset.default, settings.limitPerDataset.max),
-        confirmPhrase: c.req.query('confirm_drain'),
+        confirmPhrase: confirmDrain,
         maxRounds: parseBoundedPositiveInt(c.req.query('max_rounds'), settings.maxRounds.default, settings.maxRounds.max),
         budgetMs: parseBoundedPositiveInt(c.req.query('budget_ms'), settings.budgetMs.default, settings.budgetMs.max),
         pilotOneDay: pilot === 'one_day',

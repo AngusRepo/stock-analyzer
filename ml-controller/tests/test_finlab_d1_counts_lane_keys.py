@@ -222,3 +222,124 @@ def test_materialize_specs_queries_only_selected_lane_keys(monkeypatch, tmp_path
     assert diffs[0]["dataset_lane"] == "daily_price"
     assert diffs[0]["summary"]["stockvision_rows"] == 1234
     assert diffs[0]["summary"]["stockvision_observed"] is True
+
+
+def test_f1_regime_context_370d_backfill_clamps_to_released_floors_with_zero_trigger_abort(tmp_path):
+    """F1 (Card #631 PR-1): tw_business_indicators 370d lookback + non-BI rows must clamp
+    to market_retention_releases_v1 floors so market/0019 BEFORE INSERT triggers never ABORT."""
+    import sqlite3
+    import pytest
+    import polars as pl
+    from services.finlab_canonical_materializer import (
+        FinLabCanonicalOutputs,
+        build_d1_upsert_statements,
+        build_regime_context_rows,
+    )
+
+    tool = _load_tool()
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript((REPO_ROOT / "worker" / "domain-schemas" / "market.sql").read_text(encoding="utf-8"))
+
+    # Seed pre-existing hot rows + MK-6a released-date floors inside the 370d lookback window:
+    # tw_business_indicators floor = 2026-03-04 (250 sessions), non-BI floor = 2026-09-01 (90 sessions).
+    con.execute(
+        "INSERT INTO canonical_regime_context_daily(date, dataset, field, category, source, value, lineage_json, as_of_date) "
+        "VALUES ('2026-03-05','tw_business_indicators','business_signal_score','score','finlab.tw_business_indicators',31.0,'{}','2026-03-05'),"
+        "('2026-10-01','tw_option_put_call_ratio','put_call_ratio','all','finlab.tw_option_put_call_ratio',1.05,'{}','2026-10-01')"
+    )
+    con.execute(
+        "INSERT INTO market_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) VALUES "
+        "('released-floor:canonical_regime_context_tw_business_indicators:2026-03-04','sha256:aaa','canonical_regime_context_tw_business_indicators:released_floor',1),"
+        "('released-floor:canonical_regime_context_daily:2026-09-01','sha256:bbb','canonical_regime_context_daily:released_floor',1)"
+    )
+
+    # Create parquet capture spanning 370d lookback: 2026-02-20 (< BI floor) & 2026-03-05 / 2026-11-01 (>= BI floor),
+    # plus tw_option_put_call_ratio 2026-08-20 (< default floor) & 2026-10-01 / 2026-11-01 (>= default floor).
+    raw_dir = tmp_path / "raw" / "regime_context"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": ["2026-02-20", "2026-03-05", "2026-11-01"],
+        "score": [28.0, 32.0, 35.0],
+    }).write_parquet(raw_dir / "business_signal_score.parquet")
+    pl.DataFrame({
+        "date": ["2026-08-20", "2026-10-01", "2026-11-01"],
+        "all": [0.95, 1.12, 1.18],
+    }).write_parquet(raw_dir / "tw_option_put_call_ratio.parquet")
+
+    def _outputs_for(rows):
+        return FinLabCanonicalOutputs(
+            run_id="run-f1",
+            generated_at="2027-03-01T14:00:00Z",
+            artifact_root=str(tmp_path),
+            canonical_market_daily=[],
+            canonical_chip_daily=[],
+            canonical_institutional_amount_daily=[],
+            canonical_market_index_daily=[],
+            canonical_futures_daily=[],
+            canonical_market_summary_daily=[],
+            canonical_regime_context_daily=rows,
+            canonical_revenue_monthly=[],
+            canonical_fundamental_features=[],
+            canonical_broker_flow_daily=[],
+            canonical_broker_rank_daily=[],
+            finlab_taxonomy_tags=[],
+            data_source_inventory=[],
+            source_quality_metrics=[],
+            manifest={},
+        )
+
+    # 1. Counterexample: WITHOUT floor clamping, market/0019 BEFORE INSERT trigger aborts on 2026-02-20.
+    unclamped_rows = build_regime_context_rows(
+        tmp_path,
+        run_id="run-f1",
+        generated_at="2027-03-01T14:00:00Z",
+        start_date="2027-02-22",
+        end_date="2027-03-01",
+    )
+    assert any(r["dataset"] == "tw_business_indicators" and r["date"] == "2026-02-20" for r in unclamped_rows)
+    unclamped_stmts = [
+        stmt for stmt in build_d1_upsert_statements(_outputs_for(unclamped_rows))
+        if "canonical_regime_context_daily" in stmt[0]
+    ]
+    with pytest.raises(sqlite3.IntegrityError, match="retention_market_released_date"):
+        for sql, params in unclamped_stmts:
+            con.execute(sql, params)
+
+    # 2. Fixed path: read floors via load_regime_context_released_floors & clamp in build_regime_context_rows.
+    floors = tool.load_regime_context_released_floors(
+        query_fn=lambda sql, params=None: [dict(r) for r in con.execute(sql, list(params or [])).fetchall()],
+    )
+    assert floors == {
+        "canonical_regime_context_tw_business_indicators:released_floor": "2026-03-04",
+        "canonical_regime_context_daily:released_floor": "2026-09-01",
+    }
+    clamped_rows = build_regime_context_rows(
+        tmp_path,
+        run_id="run-f1",
+        generated_at="2027-03-01T14:00:00Z",
+        start_date="2027-02-22",
+        end_date="2027-03-01",
+        regime_context_floors=floors,
+    )
+    assert all(
+        (r["date"] >= "2026-03-04" if r["dataset"] == "tw_business_indicators" else r["date"] >= "2026-09-01")
+        for r in clamped_rows
+    )
+    clamped_stmts = [
+        stmt for stmt in build_d1_upsert_statements(_outputs_for(clamped_rows))
+        if "canonical_regime_context_daily" in stmt[0]
+    ]
+    assert clamped_stmts, "expected >= floor rows to emit upsert statements"
+    for sql, params in clamped_stmts:
+        con.execute(sql, params)
+
+    # Existing row 2026-03-05 updated in-place (31.0 -> 32.0) and new 2026-11-01 inserted, 0 ABORT!
+    bi_rows = {
+        r["date"]: r["value"]
+        for r in con.execute(
+            "SELECT date, value FROM canonical_regime_context_daily WHERE dataset='tw_business_indicators'"
+        ).fetchall()
+    }
+    assert bi_rows == {"2026-03-05": 32.0, "2026-11-01": 35.0}
+    con.close()

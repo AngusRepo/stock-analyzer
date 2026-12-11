@@ -157,16 +157,45 @@ def test_oldest_but_only_ready_canonical_run_per_suffix_group_is_kept_as_latest(
             '2026-06-01-r33-formal131-expanded1280-r33w252',
             signal_date_max='2026-06-01',
         )
+        # S2: a newer formal137-expanded1280-r33w252 must get its own 3-flag group,
+        # never evicting legacy '' or formal131 from 'latest'.
+        + canonical_run(
+            'canonical_adjusted_v6',
+            '2026-06-05-r33-formal137-expanded1280-r33w252',
+            signal_date_max='2026-06-05',
+        )
         # v4 without signal_date_max falls back to created_at tie-break
         + canonical_run('canonical_adjusted_v4', '20260601-v4a', signal_date_max=None, created_at='2026-06-01T00:00:00Z')
         + canonical_run('canonical_adjusted_v4', '20260602-v4b', signal_date_max=None, created_at='2026-06-02T00:00:00Z')
     )
+    assert gur.canonical_suffix_group('2026-06-01-nosuf') == ('', False, False)
+    assert gur.canonical_suffix_group('2026-06-02-a-expanded1280') == ('', True, False)
+    assert gur.canonical_suffix_group('2026-06-01-r33-formal131-expanded1280-r33w252') == ('formal131', True, True)
+    assert gur.canonical_suffix_group('2026-06-05-r33-formal137-expanded1280-r33w252') == ('formal137', True, True)
+    assert gur.canonical_suffix_group('2026-06-05-x-formal131') == ('formal131', False, False)
+
     report = gur.plan(blobs, {}, TODAY, 90)
-    assert report['kept_by_reason'] == {'latest': 4}
+    assert report['kept_by_reason'] == {'latest': 5}
     assert sorted(report['candidate_runs']) == [
         'canonical_adjusted_v4/20260601-v4a',
         'canonical_adjusted_v6/2026-06-02-a-expanded1280',
     ]
+
+
+def test_corrupt_canonical_or_sequence_manifest_json_fails_closed():
+    bad_canonical = canonical_run('canonical_adjusted_v6', '2026-06-01-corrupt')
+    for b in bad_canonical:
+        if b.name.endswith('/prep/manifest.json'):
+            b.text = '{not valid json'
+    with pytest.raises(json.JSONDecodeError):
+        gur.plan(bad_canonical, {}, TODAY, 90)
+
+    bad_seq = sequence_run('finlab-v4-daily-20260601-111')
+    for b in bad_seq:
+        if b.name.endswith('/prep/sequence_manifest.json'):
+            b.text = '{not valid json'
+    with pytest.raises(json.JSONDecodeError):
+        gur.plan(bad_seq, {}, TODAY, 90)
 
 
 def test_sequence_daily_keeps_latest_5_and_training_3y_5y_always_kept():
@@ -263,6 +292,24 @@ def test_repo_refs_finds_real_research_pins():
     assert 'sequence_long/runs/finlab-v4-daily-20260825-1787662855421' in refs
 
 
+def test_repo_refs_fails_closed_on_missing_dirs_empty_scan_or_missing_sentinels(tmp_path):
+    # Empty directory (e.g. Docker container /app where parents[2] is '/') must fail closed.
+    with pytest.raises(RuntimeError, match='repo_refs_missing_required_dir'):
+        gur.repo_refs(tmp_path)
+
+    (tmp_path / 'ml-controller').mkdir()
+    with pytest.raises(RuntimeError, match='repo_refs_missing_required_dir:ml-service'):
+        gur.repo_refs(tmp_path)
+
+    (tmp_path / 'ml-service').mkdir()
+    with pytest.raises(RuntimeError, match='repo_refs_zero_files_scanned'):
+        gur.repo_refs(tmp_path)
+
+    (tmp_path / 'ml-service' / 'dummy.py').write_text('x = 1\n', encoding='utf-8')
+    with pytest.raises(RuntimeError, match='repo_refs_missing_sentinel_pins'):
+        gur.repo_refs(tmp_path)
+
+
 def test_repo_refs_ignores_untracked_audit_files_in_git_repo(tmp_path):
     subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
     tracked_audit = tmp_path / 'audits' / 'tracked.json'
@@ -276,7 +323,7 @@ def test_repo_refs_ignores_untracked_audit_files_in_git_repo(tmp_path):
     )
     subprocess.run(['git', '-C', str(tmp_path), 'add', 'audits/tracked.json'], check=True)
 
-    refs = gur.repo_refs(repo_root=tmp_path, scan_dirs=('audits',))
+    refs = gur.repo_refs(repo_root=tmp_path, scan_dirs=('audits',), required_dirs=(), sentinel_pins=())
     assert refs == {'canonical_adjusted_v6/2026-08-01-tracked'}
 
     # Non-git fallback still scans files directly
@@ -285,7 +332,7 @@ def test_repo_refs_ignores_untracked_audit_files_in_git_repo(tmp_path):
     (non_git / 'audits' / 'a.json').write_text(
         '{"p": "universal/sequence_long/runs/finlab-v4-daily-20260803-1"}', encoding='utf-8'
     )
-    assert gur.repo_refs(repo_root=non_git, scan_dirs=('audits',)) == {
+    assert gur.repo_refs(repo_root=non_git, scan_dirs=('audits',), required_dirs=(), sentinel_pins=()) == {
         'sequence_long/runs/finlab-v4-daily-20260803-1'
     }
 
@@ -346,12 +393,27 @@ def test_active_prep_receipt_paths_uses_runs_named_and_requires_existing_shards(
 class FakeBucket:
     name = FAKE_BUCKET
 
-    def __init__(self, universal_blobs: list[Blob], extra_texts: dict[str, str]):
+    def __init__(
+        self,
+        universal_blobs: list[Blob],
+        extra_texts: dict[str, str],
+        *,
+        soft_delete_seconds: int | None = 604800,
+    ):
         self.universal_blobs = universal_blobs
         self.texts: dict[str, str] = {b.name: b.text for b in universal_blobs if b.text}
         self.texts.update(extra_texts)
         self.fail_downloads: set[str] = set()
         self.fail_list_prefixes: set[str] = set()
+        self.reloaded = 0
+        self.soft_delete_policy = (
+            types.SimpleNamespace(retention_duration_seconds=soft_delete_seconds)
+            if soft_delete_seconds is not None
+            else None
+        )
+
+    def reload(self):
+        self.reloaded += 1
 
     def list_blobs(self, prefix: str = ''):
         if prefix in self.fail_list_prefixes:
@@ -385,19 +447,32 @@ def fake_services(monkeypatch, bucket, query, repo_pins: set[str] | None = None)
     monkeypatch.setattr(gur, 'datetime', types.SimpleNamespace(now=lambda tz: datetime(2026, 12, 11, tzinfo=tz)))
 
 
-def prod_like_bucket(monkeypatch):
-    # Canonical runs: one old droppable, one recent latest, one referenced via forward ext
+def prod_like_bucket(monkeypatch, *, soft_delete_seconds: int | None = 604800):
+    # Canonical runs covering every reference source (with newer latest runs per family so
+    # latest never masks reference protection, killing mutations MB and MF):
     c_old = canonical_run(
         'canonical_adjusted_v6', '2026-06-01-drop', signal_date_max='2026-06-01',
         sequence_prefix='universal/sequence_long/runs/finlab-v4-daily-20260602-111',
     )
+    c_r33 = canonical_run('canonical_adjusted_v6', '2026-06-04-r33ref', signal_date_max='2026-06-04')
     c_new = canonical_run('canonical_adjusted_v6', '2026-12-04-keep', signal_date_max='2026-12-04')
-    c_ext = canonical_run('canonical_adjusted_v5', '2026-06-05-extref', signal_date_max='2026-06-05')
-    # Sequence runs: 5 recent daily + 1 referenced by canonical_manifest + 1 old droppable + 1 3y training
+    c_v5_gcs_cohort = canonical_run('canonical_adjusted_v5', '2026-06-03-gcscohort', signal_date_max='2026-06-03')
+    c_v5_ext = canonical_run('canonical_adjusted_v5', '2026-06-05-extref', signal_date_max='2026-06-05')
+    c_v5_latest = canonical_run('canonical_adjusted_v5', '2026-06-10-v5latest', signal_date_max='2026-06-10')
+    c_v4_d1_cohort = canonical_run(
+        'canonical_adjusted_v4', '20260602-d1cohort', signal_date_max=None, created_at='2026-06-02T00:00:00Z'
+    )
+    c_v4_latest = canonical_run(
+        'canonical_adjusted_v4', '20260610-v4latest', signal_date_max=None, created_at='2026-06-10T00:00:00Z'
+    )
+    # Sequence runs: 5 recent daily + canonical_manifest ref + model_metadata ref + research_ab ref
+    # + 1 old droppable + 1 3y training
     seq_blobs = []
     for d in range(1, 6):
         seq_blobs += sequence_run(f'finlab-v4-daily-2026120{d}-999{d}', date_max=f'2026-12-0{d}')
     seq_blobs += sequence_run('finlab-v4-daily-20260602-111', date_max='2026-06-02')
+    seq_blobs += sequence_run('finlab-v4-daily-20260603-222', date_max='2026-06-03')
+    seq_blobs += sequence_run('finlab-v4-daily-20260604-333', date_max='2026-06-04')
     seq_blobs += sequence_run('finlab-v4-daily-20260601-000', date_max='2026-06-01')
     seq_blobs += sequence_run('finlab-v4-3y-r33full-20260501', date_max='2026-05-01')
 
@@ -417,17 +492,35 @@ def prod_like_bucket(monkeypatch):
             text=json.dumps({'sequence_gcs_prefix': 'universal/sequence_long/runs/finlab-v4-daily-20261205-9995'}),
         ),
     ]
-    seq_blobs += sequence_run('finlab-v4-daily-20260603-222', date_max='2026-06-03')
-    all_u = c_old + c_new + c_ext + seq_blobs + extras_in_universal
+    all_u = (
+        c_old + c_r33 + c_new
+        + c_v5_gcs_cohort + c_v5_ext + c_v5_latest
+        + c_v4_d1_cohort + c_v4_latest
+        + seq_blobs + extras_in_universal
+    )
     extra_gcs = {
         'walk_forward/oof_forward_extensions/ext1/manifest.json': json.dumps(
             {'prep_prefix': 'universal/canonical_adjusted_v5/2026-06-05-extref'}
         ),
-        'walk_forward/oof_cohorts/coh1/manifest.json': json.dumps({'ok': True}),
-        'r33/monthly_candidates/c1/bundle.json': json.dumps({'ok': True}),
-        'research_ab/run1/summary.json': json.dumps({'ok': True}),
+        'walk_forward/oof_cohorts/coh1/manifest.json': json.dumps(
+            {'prep_gcs_prefix': 'universal/canonical_adjusted_v4/20260602-d1cohort'}
+        ),
+        'walk_forward/oof_cohorts/coh1/dispatch.json': json.dumps({'status': 'terminal_completed'}),
+        # GCS-only cohort (absent from D1!) — must still protect old v5 run (F1 / MB)
+        'walk_forward/oof_cohorts/coh_gcs_only/manifest.json': json.dumps(
+            {'prep_gcs_prefix': 'universal/canonical_adjusted_v5/2026-06-03-gcscohort'}
+        ),
+        # Deeper nested manifest/dispatch must be ignored by single-depth listing
+        'walk_forward/oof_cohorts/coh_gcs_only/nested/manifest.json': '{not-read-nested',
+        'walk_forward/oof_cohorts/coh_gcs_only/nested/dispatch.json': json.dumps({'status': 'spawned'}),
+        'r33/monthly_candidates/c1/bundle.json': json.dumps(
+            {'prep_gcs_prefix': 'universal/canonical_adjusted_v6/2026-06-04-r33ref'}
+        ),
+        'research_ab/run1/summary.json': json.dumps(
+            {'sequence_gcs_prefix': 'universal/sequence_long/runs/finlab-v4-daily-20260604-333'}
+        ),
     }
-    bucket = FakeBucket(all_u, extra_gcs)
+    bucket = FakeBucket(all_u, extra_gcs, soft_delete_seconds=soft_delete_seconds)
 
     def query(sql, params):
         if 'artifact_manifest_path IS NOT NULL' in sql:
@@ -436,6 +529,13 @@ def prod_like_bucket(monkeypatch):
 
     fake_services(monkeypatch, bucket, query, repo_pins=set())
     return bucket
+
+
+def write_approved_candidates(tmp_path: Path, capsys) -> tuple[Path, Path]:
+    snap_dir = tmp_path / 'dryrun'
+    assert gur.main(['--out-dir', str(snap_dir), '--workers', '1']) == 0
+    capsys.readouterr()
+    return snap_dir / 'candidates.json', tmp_path / 'exec_out'
 
 
 def test_main_dry_run_and_snapshots_omit_bucket_name(monkeypatch, capsys, tmp_path):
@@ -455,11 +555,18 @@ def test_main_dry_run_and_snapshots_omit_bucket_name(monkeypatch, capsys, tmp_pa
         'sequence_long/runs/finlab-v4-daily-20260601-000',
     ]
     assert report['candidate_objects'] == 4
-    assert report['kept_by_reason']['latest'] >= 2
+    assert report['kept_by_reason']['latest'] >= 3
     assert report['kept_by_reason']['training'] == 1
     assert report['kept_by_reason']['canonical_manifest'] == 1
     assert report['kept_by_reason']['forward_extension_manifest'] == 1
+    # F1 / MB / MF: GCS-only cohort + D1 cohort + r33 bundle + research_ab all keep their runs
+    assert report['kept_by_reason']['cohort_manifest'] == 2
+    assert report['kept_by_reason']['r33_monthly_candidates'] == 1
+    assert report['kept_by_reason']['research_ab'] == 1
     assert report['kept_by_reason']['model_metadata'] == 1
+    assert report['manifests_read']['cohort'] == 2
+    assert report['manifests_read']['cohort_d1'] == 1
+    assert report['manifests_read']['cohort_gcs'] == 2
     assert report['manifests_read']['model_metadata'] == 2
 
     # With --out-dir: writes candidates.json & protected_snapshot.json without bucket name
@@ -479,18 +586,134 @@ def test_main_dry_run_and_snapshots_omit_bucket_name(monkeypatch, capsys, tmp_pa
     assert len(cand_rows) + len(prot_rows) == len(bucket.universal_blobs)
 
 
-def test_main_execute_generation_mismatch_reports_failed_and_exits_1(monkeypatch, capsys):
+def test_main_execute_matches_expected_and_writes_receipt(monkeypatch, capsys, tmp_path):
     bucket = prod_like_bucket(monkeypatch)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
+
+    assert gur.main([
+        '--execute',
+        '--confirm', gur.CONFIRM_PHRASE,
+        '--expect-candidates', str(expect_path),
+        '--out-dir', str(exec_dir),
+        '--workers', '1',
+    ]) == 0
+    stdout = capsys.readouterr().out
+    assert FAKE_BUCKET not in stdout
+    report = json.loads(stdout)
+    assert bucket.reloaded == 1
+    assert report['executed'] == {'deleted_objects': 4, 'failed': []}
+    assert report['soft_delete_retention_seconds'] == 604800
+
+    receipt_path = exec_dir / 'execute_receipt.json'
+    receipt_text = receipt_path.read_text(encoding='utf-8')
+    assert FAKE_BUCKET not in receipt_text
+    receipt = json.loads(receipt_text)
+    assert set(receipt) == {
+        'started_at',
+        'finished_at',
+        'planned_count',
+        'deleted_objects',
+        'failed',
+        'expect_candidates_sha256',
+        'soft_delete_retention_seconds',
+    }
+    assert receipt['planned_count'] == 4
+    assert receipt['deleted_objects'] == 4
+    assert receipt['failed'] == []
+    assert receipt['soft_delete_retention_seconds'] == 604800
+    assert len(receipt['expect_candidates_sha256']) == 64
+
+
+def test_main_execute_generation_mismatch_reports_failed_and_exits_1(monkeypatch, capsys, tmp_path):
+    bucket = prod_like_bucket(monkeypatch)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
     target = next(
         b for b in bucket.universal_blobs
         if b.name == 'universal/canonical_adjusted_v6/2026-06-01-drop/prep/batch_0.npz'
     )
     target.delete = lambda **_k: (_ for _ in ()).throw(RuntimeError('precondition'))
 
-    assert gur.main(['--execute', '--confirm', gur.CONFIRM_PHRASE, '--workers', '1']) == 1
+    assert gur.main([
+        '--execute',
+        '--confirm', gur.CONFIRM_PHRASE,
+        '--expect-candidates', str(expect_path),
+        '--out-dir', str(exec_dir),
+        '--workers', '1',
+    ]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report['executed']['deleted_objects'] == 3
     assert report['executed']['failed'] == [{'name': target.name, 'error': 'RuntimeError'}]
+    receipt = json.loads((exec_dir / 'execute_receipt.json').read_text(encoding='utf-8'))
+    assert receipt['failed'] == [{'name': target.name, 'error': 'RuntimeError'}]
+
+
+def test_main_execute_aborts_when_expect_candidates_mismatches(monkeypatch, capsys, tmp_path):
+    bucket = prod_like_bucket(monkeypatch)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
+    for b in bucket.universal_blobs:
+        b.delete = lambda **_k: pytest.fail('deleted despite candidate list mismatch')
+
+    # Tamper generation in approved file -> mismatch -> 0 deletes
+    rows = json.loads(expect_path.read_text(encoding='utf-8'))
+    rows[0]['generation'] = 999
+    expect_path.write_text(json.dumps(rows), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='execute_candidates_mismatch'):
+        gur.main([
+            '--execute',
+            '--confirm', gur.CONFIRM_PHRASE,
+            '--expect-candidates', str(expect_path),
+            '--out-dir', str(exec_dir),
+            '--workers', '1',
+        ])
+    assert not (exec_dir / 'execute_receipt.json').exists()
+
+
+@pytest.mark.parametrize('retention', [0, 604799, None])
+def test_main_execute_aborts_when_soft_delete_retention_insufficient(monkeypatch, capsys, tmp_path, retention):
+    bucket = prod_like_bucket(monkeypatch, soft_delete_seconds=retention)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
+    for b in bucket.universal_blobs:
+        b.delete = lambda **_k: pytest.fail('deleted despite insufficient soft-delete retention')
+
+    with pytest.raises(RuntimeError, match='soft_delete_retention_insufficient'):
+        gur.main([
+            '--execute',
+            '--confirm', gur.CONFIRM_PHRASE,
+            '--expect-candidates', str(expect_path),
+            '--out-dir', str(exec_dir),
+            '--workers', '1',
+        ])
+    assert bucket.reloaded == 1
+
+
+@pytest.mark.parametrize('dispatch_state', ['spawned', 'corrupt_json', 'download_error'])
+def test_main_execute_refuses_during_monthly_training_freeze_or_unreadable_dispatch(
+    monkeypatch, capsys, tmp_path, dispatch_state
+):
+    bucket = prod_like_bucket(monkeypatch)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
+    for b in bucket.universal_blobs:
+        b.delete = lambda **_k: pytest.fail('deleted during monthly training freeze')
+
+    if dispatch_state == 'spawned':
+        bucket.texts['walk_forward/oof_cohorts/coh_monthly/dispatch.json'] = json.dumps({'status': 'spawned'})
+        exc_type, match = RuntimeError, 'monthly_training_freeze_active'
+    elif dispatch_state == 'corrupt_json':
+        bucket.texts['walk_forward/oof_cohorts/coh_monthly/dispatch.json'] = '{bad json'
+        exc_type, match = json.JSONDecodeError, None
+    else:
+        bucket.texts['walk_forward/oof_cohorts/coh_monthly/dispatch.json'] = '{}'
+        bucket.fail_downloads.add('walk_forward/oof_cohorts/coh_monthly/dispatch.json')
+        exc_type, match = RuntimeError, 'download failed'
+
+    with pytest.raises(exc_type, match=match):
+        gur.main([
+            '--execute',
+            '--confirm', gur.CONFIRM_PHRASE,
+            '--expect-candidates', str(expect_path),
+            '--out-dir', str(exec_dir),
+            '--workers', '1',
+        ])
 
 
 @pytest.mark.parametrize(
@@ -498,18 +721,21 @@ def test_main_execute_generation_mismatch_reports_failed_and_exits_1(monkeypatch
     [
         'd1',
         'canonical_manifest',
+        'canonical_manifest_corrupt_json',
         'prep_receipt',
         'forward_extension_manifest',
         'forward_extension_list',
         'cohort_manifest',
+        'cohort_gcs_only_manifest',
         'r33_monthly_candidates',
         'research_ab',
         'model_metadata',
         'sequence_manifest_latest',
     ],
 )
-def test_main_fail_closed_aborts_before_any_delete(monkeypatch, broken):
+def test_main_fail_closed_aborts_before_any_delete(monkeypatch, capsys, tmp_path, broken):
     bucket = prod_like_bucket(monkeypatch)
+    expect_path, exec_dir = write_approved_candidates(tmp_path, capsys)
     for b in bucket.universal_blobs:
         b.delete = lambda **_k: pytest.fail('deleted after a reference source failed')
 
@@ -517,6 +743,8 @@ def test_main_fail_closed_aborts_before_any_delete(monkeypatch, broken):
         fake_services(monkeypatch, bucket, lambda sql, params: (_ for _ in ()).throw(RuntimeError('d1 down')))
     elif broken == 'canonical_manifest':
         bucket.fail_downloads.add('universal/canonical_adjusted_v6/2026-06-01-drop/prep/manifest.json')
+    elif broken == 'canonical_manifest_corrupt_json':
+        bucket.texts['universal/canonical_adjusted_v6/2026-06-01-drop/prep/manifest.json'] = '{broken'
     elif broken == 'prep_receipt':
         bucket.fail_downloads.add('universal/oof_forward_prep_v2/2026-12-10-a/prep/immutable_receipt.json')
     elif broken == 'forward_extension_manifest':
@@ -524,7 +752,9 @@ def test_main_fail_closed_aborts_before_any_delete(monkeypatch, broken):
     elif broken == 'forward_extension_list':
         bucket.fail_list_prefixes.add('walk_forward/oof_forward_extensions/')
     elif broken == 'cohort_manifest':
-        del bucket.texts['walk_forward/oof_cohorts/coh1/manifest.json']
+        bucket.fail_downloads.add('walk_forward/oof_cohorts/coh1/manifest.json')
+    elif broken == 'cohort_gcs_only_manifest':
+        bucket.fail_downloads.add('walk_forward/oof_cohorts/coh_gcs_only/manifest.json')
     elif broken == 'r33_monthly_candidates':
         bucket.fail_downloads.add('r33/monthly_candidates/c1/bundle.json')
     elif broken == 'research_ab':
@@ -536,10 +766,24 @@ def test_main_fail_closed_aborts_before_any_delete(monkeypatch, broken):
         seq_m.download_as_text = lambda: (_ for _ in ()).throw(RuntimeError('seq manifest unreadable'))
 
     with pytest.raises(Exception):
-        gur.main(['--execute', '--confirm', gur.CONFIRM_PHRASE, '--workers', '1'])
+        gur.main([
+            '--execute',
+            '--confirm', gur.CONFIRM_PHRASE,
+            '--expect-candidates', str(expect_path),
+            '--out-dir', str(exec_dir),
+            '--workers', '1',
+        ])
 
 
-def test_main_requires_exact_confirm_phrase_before_touching_d1_or_gcs(monkeypatch):
+@pytest.mark.parametrize(
+    'argv',
+    [
+        ['--execute', '--confirm', 'wrong-phrase', '--expect-candidates', 'c.json', '--out-dir', 'out'],
+        ['--execute', '--confirm', gur.CONFIRM_PHRASE, '--out-dir', 'out'],
+        ['--execute', '--confirm', gur.CONFIRM_PHRASE, '--expect-candidates', 'c.json'],
+    ],
+)
+def test_main_execute_requires_confirm_expect_candidates_and_out_dir_before_d1_or_gcs(monkeypatch, argv):
     def unreachable(*_a, **_k):
         raise AssertionError('reached D1 or GCS')
 
@@ -547,5 +791,5 @@ def test_main_requires_exact_confirm_phrase_before_touching_d1_or_gcs(monkeypatc
         D1DataDomain=types.SimpleNamespace(LEARNING='learning'), DomainD1Client=unreachable))
     monkeypatch.setitem(sys.modules, 'services.walk_forward_retrain', types.SimpleNamespace(_get_bucket=unreachable))
     with pytest.raises(SystemExit) as exc:
-        gur.main(['--execute', '--confirm', 'wrong-phrase'])
+        gur.main(argv)
     assert exc.value.code == 2

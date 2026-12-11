@@ -1,6 +1,7 @@
 """Reference-aware retention for GCS universal/{canonical_adjusted_v4..6,sequence_long/runs}.
 
-Dry-run by default; --execute requires --confirm and a separate Wei go.
+Dry-run by default; --execute requires --confirm, --expect-candidates, --out-dir,
+and a separate Wei go.
 
 Only prep/batch_<n>.npz shards under the allow-listed family prefixes are eligible
 candidates:
@@ -16,25 +17,33 @@ and can never become a deletion candidate.
 A run is kept when ANY of the 6 rules holds:
   1. recent: run name date or newest object creation date (UTC+8) is within --keep-days
      (default 90, minimum 30),
-  2. latest: newest ready canonical run per (family, suffix_group) by (signal_date_max,
-     created_at), or one of the newest 5 ready daily sequence_long/runs runs by
-     (summary.date_max, created_at),
+  2. latest: newest ready canonical run per (family, 3-flag suffix tuple) by
+     (signal_date_max, created_at), or one of the newest 5 ready daily
+     sequence_long/runs runs by (summary.date_max, created_at),
   3. training: sequence_long/runs run matching -(?:3y|5y)-,
   4. referenced: named by repo non-test files, learning-db D1_PATH_COLUMNS, canonical
      manifests (sequence_gcs_prefix), kept oof_forward_prep_v2 receipts, forward
-     extension manifests, D1 cohort manifests, r33/monthly_candidates JSONs,
-     research_ab JSONs, or universal/<model>/metadata_*.json,
+     extension manifests, GCS + D1 cohort manifests, r33/monthly_candidates JSONs,
+     research_ab JSONs, or universal/<model>/metadata*.json,
   5. hold: any object in the run has temporary_hold or event_based_hold,
   6. undated: run name does not match a recognized date pattern.
 
-If any reference source or manifest cannot be read, the script fails closed and deletes
-nothing. Exit status is 1 when any planned delete failed.
+Before --execute deletes anything, it additionally enforces:
+  - exact {(name, generation)} match against --expect-candidates,
+  - bucket soft-delete retention >= 604800 seconds (reloaded live),
+  - monthly-training freeze guard: no walk_forward/oof_cohorts/*/dispatch.json has
+    status == "spawned",
+and writes bucket-name-free execute_receipt.json into --out-dir.
+
+If any reference source, manifest, or precondition cannot be verified, the script fails
+closed and deletes nothing. Exit status is 1 when any planned delete failed.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -56,8 +65,10 @@ from scripts.gcs_prep_retention import (  # noqa: E402
 
 CONFIRM_PHRASE = 'delete-unreferenced-universal-prep-batches'
 MIN_KEEP_DAYS = 30
+MIN_SOFT_DELETE_RETENTION_SECONDS = 604800
 SEQUENCE_DAILY_LATEST_KEEP = 5
 UNIVERSAL_PREFIX = 'universal/'
+COHORT_PREFIX = 'walk_forward/oof_cohorts/'
 CANONICAL_FAMILIES = (
     'canonical_adjusted_v4',
     'canonical_adjusted_v5',
@@ -79,10 +90,9 @@ MODEL_METADATA_RE = re.compile(
 )
 TRAINING_SEQUENCE_RE = re.compile(r'-(?:3y|5y)-')
 
-CANONICAL_SUFFIX_GROUPS = (
-    '-formal131-expanded1280-r33w252',
-    '-expanded1280',
-)
+CANONICAL_FORMAL_RE = re.compile(r'-(formal\d+)(?=-|$)')
+CANONICAL_EXPANDED_RE = re.compile(r'-expanded1280(?=-|$)')
+CANONICAL_R33W252_RE = re.compile(r'-r33w252(?=-|$)')
 CANONICAL_ISO_DATE_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:-|$)')
 CANONICAL_COMPACT_DATE_RE = re.compile(r'^(\d{4})(\d{2})(\d{2})(?:-|$)')
 SEQUENCE_NAMED_DATE_RE = re.compile(
@@ -92,6 +102,11 @@ SEQUENCE_NAMED_DATE_RE = re.compile(
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_SCAN_DIRS = ('ml-controller', 'ml-service', 'worker/src', 'tools', 'scripts', 'audits')
+REQUIRED_REPO_DIRS = ('ml-controller', 'ml-service')
+SENTINEL_REPO_PINS = frozenset({
+    'canonical_adjusted_v6/2026-08-25-e504e378f68c-a4b8161d065e-95e848048748',
+    'sequence_long/runs/finlab-v4-daily-20260825-1787662855421',
+})
 REPO_TEXT_SUFFIXES = frozenset({'.py', '.json', '.ts', '.tsx', '.js', '.mjs', '.cjs', '.yml', '.yaml', '.toml', '.sh', '.ps1', '.sql'})
 REPO_SKIP_PARTS = frozenset({'tests', '__pycache__', 'node_modules', '.git', '.venv'})
 
@@ -115,11 +130,14 @@ def parse_family_and_run(blob_name: str) -> tuple[str, str, str] | None:
     return None
 
 
-def canonical_suffix_group(run: str) -> str:
-    for suffix in CANONICAL_SUFFIX_GROUPS:
-        if run.endswith(suffix):
-            return suffix
-    return ''
+def canonical_suffix_group(run: str) -> tuple[str, bool, bool]:
+    """Group canonical runs by (formal*, expanded1280, r33w252) per active8_prep_lifecycle.py:534-543."""
+    formal_match = CANONICAL_FORMAL_RE.search(run)
+    return (
+        formal_match.group(1) if formal_match else '',
+        bool(CANONICAL_EXPANDED_RE.search(run)),
+        bool(CANONICAL_R33W252_RE.search(run)),
+    )
 
 
 def is_training_sequence_run(family: str, run: str) -> bool:
@@ -189,8 +207,17 @@ def _iter_repo_files(repo_root: Path, scan_dirs: Iterable[str]) -> list[Path]:
     return sorted(paths)
 
 
-def repo_refs(repo_root: Path = REPO_ROOT, scan_dirs: Iterable[str] = REPO_SCAN_DIRS) -> set[str]:
-    """Scan tracked non-test repo files for pinned canonical or sequence run paths."""
+def repo_refs(
+    repo_root: Path = REPO_ROOT,
+    scan_dirs: Iterable[str] = REPO_SCAN_DIRS,
+    *,
+    required_dirs: Iterable[str] = REQUIRED_REPO_DIRS,
+    sentinel_pins: Iterable[str] = SENTINEL_REPO_PINS,
+) -> set[str]:
+    """Scan tracked non-test repo files; fail-closed if repo layout or sentinel pins are missing."""
+    for req_dir in required_dirs:
+        if not (repo_root / req_dir).is_dir():
+            raise RuntimeError(f'repo_refs_missing_required_dir:{req_dir}')
     texts: list[str] = []
     for path in _iter_repo_files(repo_root, scan_dirs):
         if not path.is_file() or path.suffix.lower() not in REPO_TEXT_SUFFIXES:
@@ -199,7 +226,13 @@ def repo_refs(repo_root: Path = REPO_ROOT, scan_dirs: Iterable[str] = REPO_SCAN_
         if _is_test_path(rel):
             continue
         texts.append(path.read_text(encoding='utf-8', errors='replace'))
-    return target_runs_named(texts)
+    if not texts:
+        raise RuntimeError('repo_refs_zero_files_scanned')
+    found = target_runs_named(texts)
+    missing_sentinels = sorted(set(sentinel_pins) - found)
+    if missing_sentinels:
+        raise RuntimeError(f'repo_refs_missing_sentinel_pins:{",".join(missing_sentinels)}')
+    return found
 
 
 def d1_refs(query: Query) -> tuple[set[str], list[str]]:
@@ -298,6 +331,106 @@ def list_json_paths(bucket, prefix: str, *, suffix: str = '.json') -> list[str]:
     return sorted(str(b.name) for b in bucket.list_blobs(prefix=prefix) if str(b.name).endswith(suffix))
 
 
+def list_single_depth_paths(bucket, prefix: str, filename: str) -> list[str]:
+    """List strictly single-depth <prefix><id>/<filename> objects (never deeper nested files)."""
+    norm_prefix = prefix if prefix.endswith('/') else f'{prefix}/'
+    out: list[str] = []
+    for blob in bucket.list_blobs(prefix=norm_prefix):
+        name = str(blob.name)
+        if not name.startswith(norm_prefix):
+            continue
+        parts = name.removeprefix(norm_prefix).split('/')
+        if len(parts) == 2 and parts[0] and parts[1] == filename:
+            out.append(name)
+    return sorted(out)
+
+
+def check_soft_delete_precondition(bucket) -> int:
+    """Reload bucket metadata and require >=7d soft-delete retention before any delete."""
+    bucket.reload()
+    policy = getattr(bucket, 'soft_delete_policy', None)
+    retention = getattr(policy, 'retention_duration_seconds', None) if policy is not None else None
+    if isinstance(retention, bool) or not isinstance(retention, int) or retention < MIN_SOFT_DELETE_RETENTION_SECONDS:
+        raise RuntimeError(
+            f'soft_delete_retention_insufficient:got={retention},min={MIN_SOFT_DELETE_RETENTION_SECONDS}'
+        )
+    return retention
+
+
+def check_monthly_training_freeze(bucket, *, max_workers: int = 1) -> int:
+    """Refuse --execute if any walk_forward/oof_cohorts/<id>/dispatch.json has status=='spawned'."""
+    dispatch_paths = list_single_depth_paths(bucket, COHORT_PREFIX, 'dispatch.json')
+    texts = download_texts(bucket, dispatch_paths, max_workers=max_workers)
+    active: list[str] = []
+    for path, raw in zip(dispatch_paths, texts):
+        payload = json.loads(raw.lstrip('\ufeff'))
+        if not isinstance(payload, dict):
+            raise ValueError(f'cohort_dispatch_not_object:{path}')
+        if payload.get('status') == 'spawned':
+            active.append(path)
+    if active:
+        raise RuntimeError(f'monthly_training_freeze_active:{",".join(active)}')
+    return len(dispatch_paths)
+
+
+def load_expected_candidates(path: Path) -> tuple[set[tuple[str, int]], str]:
+    """Load and validate an approved candidates.json file; return ({(name, generation)}, sha256)."""
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    parsed = json.loads(raw.decode('utf-8'))
+    if not isinstance(parsed, list):
+        raise ValueError('expect_candidates_not_list')
+    expected: set[tuple[str, int]] = set()
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise ValueError('expect_candidates_item_not_object')
+        name = item.get('name')
+        generation = item.get('generation')
+        if not isinstance(name, str) or not name or isinstance(generation, bool) or not isinstance(generation, int):
+            raise ValueError('expect_candidates_item_invalid')
+        pair = (name, generation)
+        if pair in expected:
+            raise ValueError('expect_candidates_duplicate_entry')
+        expected.add(pair)
+    return expected, digest
+
+
+def verify_expected_candidates(candidate_blobs: Iterable[Any], expected: set[tuple[str, int]]) -> None:
+    """Require recomputed {(name, generation)} to exactly equal the approved candidate set."""
+    blobs_list = list(candidate_blobs)
+    actual = {(str(b.name), int(b.generation)) for b in blobs_list}
+    if len(actual) != len(blobs_list) or actual != expected:
+        raise RuntimeError(
+            f'execute_candidates_mismatch:missing={len(expected - actual)},unexpected={len(actual - expected)}'
+        )
+
+
+def write_execute_receipt(
+    out_dir: Path,
+    *,
+    started_at: str,
+    finished_at: str,
+    planned_count: int,
+    executed: dict[str, Any],
+    expect_candidates_sha256: str,
+    soft_delete_retention_seconds: int,
+) -> str:
+    """Write bucket-name-free execute_receipt.json into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    receipt = {
+        'started_at': started_at,
+        'finished_at': finished_at,
+        'planned_count': planned_count,
+        'deleted_objects': executed['deleted_objects'],
+        'failed': executed['failed'],
+        'expect_candidates_sha256': expect_candidates_sha256,
+        'soft_delete_retention_seconds': soft_delete_retention_seconds,
+    }
+    receipt_path = out_dir / 'execute_receipt.json'
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return str(receipt_path)
+
+
 def _compute_latest_runs(
     runs: dict[str, tuple[str, str, list[tuple[str, Any]]]],
     *,
@@ -305,7 +438,7 @@ def _compute_latest_runs(
     manifest_texts: dict[str, str] | None = None,
 ) -> set[str]:
     """Compute D2 rule 2 'latest' protected runs from manifest blobs (fail-closed on read error)."""
-    canonical_groups: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+    canonical_groups: dict[tuple[str, tuple[str, bool, bool]], list[tuple[str, str, str]]] = {}
     sequence_daily: list[tuple[str, str, str]] = []
     cache = manifest_texts or {}
     for run_key, (family, run_name, items) in sorted(runs.items()):
@@ -460,11 +593,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--keep-days', type=int, default=DEFAULT_KEEP_DAYS)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm', default='')
+    parser.add_argument('--expect-candidates', default=None)
     parser.add_argument('--out-dir', default=None)
     parser.add_argument('--workers', type=int, default=8)
     args = parser.parse_args(argv)
-    if args.execute and args.confirm != CONFIRM_PHRASE:
-        parser.error(f'--execute requires --confirm {CONFIRM_PHRASE}')
+    if args.execute:
+        if args.confirm != CONFIRM_PHRASE:
+            parser.error(f'--execute requires --confirm {CONFIRM_PHRASE}')
+        if not args.expect_candidates:
+            parser.error('--execute requires --expect-candidates <candidates.json>')
+        if not args.out_dir:
+            parser.error('--execute requires --out-dir <dir>')
 
     from services.d1_domain_client import D1DataDomain, DomainD1Client
     from services.walk_forward_retrain import _get_bucket
@@ -473,9 +612,14 @@ def main(argv: list[str] | None = None) -> int:
     if bucket is None:
         raise SystemExit('gcs_bucket_unavailable')
 
+    expected_candidates: set[tuple[str, int]] | None = None
+    expect_sha256: str | None = None
+    if args.execute:
+        expected_candidates, expect_sha256 = load_expected_candidates(Path(args.expect_candidates))
+
     # require_specific: never fall back to the legacy DB, which could answer with stale tables.
     learning = DomainD1Client(D1DataDomain.LEARNING, require_specific=True)
-    d1_runs, cohort_manifests = d1_refs(learning.query)
+    d1_runs, d1_cohort_manifests = d1_refs(learning.query)
 
     universal_blobs = list(bucket.list_blobs(prefix=UNIVERSAL_PREFIX))
     canonical_manifests = canonical_manifest_paths(universal_blobs)
@@ -483,6 +627,10 @@ def main(argv: list[str] | None = None) -> int:
     model_metas = model_metadata_paths(universal_blobs)
     forward_ext_manifests = list_json_paths(
         bucket, 'walk_forward/oof_forward_extensions/', suffix='/manifest.json'
+    )
+    gcs_cohort_manifests = list_single_depth_paths(bucket, COHORT_PREFIX, 'manifest.json')
+    cohort_manifests = sorted(
+        {_strip_bucket_uri(bucket, p) for p in d1_cohort_manifests} | set(gcs_cohort_manifests)
     )
     r33_candidates = list_json_paths(bucket, 'r33/monthly_candidates/', suffix='.json')
     research_ab_files = list_json_paths(bucket, 'research_ab/', suffix='.json')
@@ -513,14 +661,35 @@ def main(argv: list[str] | None = None) -> int:
         'prep_receipt': len(prep_receipts),
         'forward_extension': len(forward_ext_manifests),
         'cohort': len(cohort_manifests),
+        'cohort_d1': len(d1_cohort_manifests),
+        'cohort_gcs': len(gcs_cohort_manifests),
         'r33_monthly_candidates': len(r33_candidates),
         'research_ab': len(research_ab_files),
         'model_metadata': len(model_metas),
     }
-    if args.out_dir:
-        report['snapshots_written'] = write_snapshots(Path(args.out_dir), candidate_blobs, protected_blobs)
     if args.execute:
-        report['executed'] = execute(candidate_blobs)
+        assert expected_candidates is not None and expect_sha256 is not None
+        verify_expected_candidates(candidate_blobs, expected_candidates)
+        retention_seconds = check_soft_delete_precondition(bucket)
+        check_monthly_training_freeze(bucket, max_workers=workers)
+        out_dir = Path(args.out_dir)
+        report['snapshots_written'] = write_snapshots(out_dir, candidate_blobs, protected_blobs)
+        started_at = datetime.now(timezone.utc).isoformat()
+        executed = execute(candidate_blobs)
+        finished_at = datetime.now(timezone.utc).isoformat()
+        report['executed'] = executed
+        report['soft_delete_retention_seconds'] = retention_seconds
+        report['execute_receipt'] = write_execute_receipt(
+            out_dir,
+            started_at=started_at,
+            finished_at=finished_at,
+            planned_count=len(candidate_blobs),
+            executed=executed,
+            expect_candidates_sha256=expect_sha256,
+            soft_delete_retention_seconds=retention_seconds,
+        )
+    elif args.out_dir:
+        report['snapshots_written'] = write_snapshots(Path(args.out_dir), candidate_blobs, protected_blobs)
     print(json.dumps(report, sort_keys=True))
     return 1 if report.get('executed', {}).get('failed') else 0
 

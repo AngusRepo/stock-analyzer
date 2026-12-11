@@ -9,6 +9,7 @@ import { withPaperExecutionScope } from './paperExecutionScope'
 import { P7_ARTIFACT_A, P7_WEEKS, seedP7Cohort } from './p7R33Fixture.testSupport'
 import { writeAuditEntry } from './riskAudit'
 import { runPortfolioChecks } from './riskChain'
+import { withR33LossGuard } from './r33LossGuard.testSupport'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
 import {
@@ -456,7 +457,8 @@ test('1.2 risk_audit_log riskState persists [P7] p7_fallback_cache marker on bot
               market: f.env.MARKET_DB,
               learning: overloadedLearning,
             },
-            DEFAULT_TRADING_CONFIG,
+            // #538 requires circuit.lossGuard in paper scope (P5 fails closed without it); use the live R33 policy.
+            withR33LossGuard(DEFAULT_TRADING_CONFIG),
             f.env.KV,
             deps,
           )

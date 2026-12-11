@@ -3,12 +3,18 @@ import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
+import { parseFredHyOasCsv } from './creditSpreadFree'
 import { fetchAndStoreUSLeading, fetchHYSpreadKeyless, parseFredHyOasCsvForUSLeading } from './usLeading'
 
 const migration = readFileSync(new URL('../../domain-migrations/market/0014_us_market_signals_session_date.sql', import.meta.url), 'utf8')
 
+// Real 2026-12-09 FRED BAMLH0A0HYM2 CSV tail fixture (12/04=3.55, 12/07=3.63)
 const FRED_CSV_FIXTURE = [
   'observation_date,BAMLH0A0HYM2',
+  '2026-11-27,3.68',
+  '2026-11-30,3.60',
+  '2026-12-01,3.51',
+  '2026-12-02,3.48',
   '2026-12-03,3.48',
   '2026-12-04,3.55',
   '2026-12-05,.',
@@ -31,6 +37,20 @@ function makeBars(hour: string) {
   return ['2026-12-03', '2026-12-04', '2026-12-07'].map(d => `${d}T${hour}:00Z`)
 }
 
+function isFredCsvUrl(raw: string): boolean {
+  const u = new URL(raw)
+  return u.hostname === 'fred.stlouisfed.org' && u.pathname.endsWith('/fredgraph.csv')
+}
+
+function isFredApiUrl(raw: string): boolean {
+  return new URL(raw).hostname === 'api.stlouisfed.org'
+}
+
+function isYahooVixUrl(raw: string): boolean {
+  const u = new URL(raw)
+  return u.hostname === 'query1.finance.yahoo.com' && u.pathname.includes('%5EVIX')
+}
+
 test('PR-B (5.1 + 5.2): keyless CSV succeeds without FRED_API_KEY, sends no User-Agent, and does not call API when key is set', async () => {
   for (const apiKey of [undefined, 'test-fred-key']) {
     const f = l4NativeFixture()
@@ -44,14 +64,14 @@ test('PR-B (5.1 + 5.2): keyless CSV succeeds without FRED_API_KEY, sends no User
       f.ports.fetchFrozen = async (input: any, init?: RequestInit) => {
         const url = String(input)
         urls.push(url)
-        if (url.includes('fredgraph.csv')) {
+        if (isFredCsvUrl(url)) {
           fredInit = init
           return new Response(FRED_CSV_FIXTURE, { status: 200, headers: { 'content-type': 'text/csv' } })
         }
-        if (url.includes('api.stlouisfed.org')) {
+        if (isFredApiUrl(url)) {
           throw new Error('FRED API must NOT be called when keyless CSV succeeds')
         }
-        if (url.includes('%5EVIX')) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+        if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
         return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
       }
 
@@ -59,8 +79,12 @@ test('PR-B (5.1 + 5.2): keyless CSV succeeds without FRED_API_KEY, sends no User
       assert.equal(signal.hy_spread, 3.63)
       assert.equal(Math.round(signal.hy_spread_chg * 100) / 100, 0.08)
       assert.equal(signal.source_times.hy, '2026-12-07')
-      assert.ok(urls.some(u => u.includes('fredgraph.csv?id=BAMLH0A0HYM2&cosd=2026-11-07')))
-      assert.ok(!urls.some(u => u.includes('api.stlouisfed.org')), 'API must not be called when CSV succeeds')
+      const fredUrl = urls.find(isFredCsvUrl)
+      assert.ok(fredUrl, 'must fetch FRED keyless CSV')
+      const parsedFredUrl = new URL(fredUrl)
+      assert.equal(parsedFredUrl.searchParams.get('id'), 'BAMLH0A0HYM2')
+      assert.equal(parsedFredUrl.searchParams.get('cosd'), '2026-11-07')
+      assert.ok(!urls.some(isFredApiUrl), 'API must not be called when CSV succeeds')
       // Claude C1: no spoofed User-Agent on FRED CSV
       const hdrs = new Headers(fredInit?.headers)
       assert.equal(hdrs.get('user-agent'), null)
@@ -85,14 +109,14 @@ test('PR-B (5.2): keyless CSV failure falls back to FRED API when key is set and
     let apiCalls = 0
     f.ports.fetchFrozen = async (input: any) => {
       const url = String(input)
-      if (url.includes('fredgraph.csv')) {
+      if (isFredCsvUrl(url)) {
         return new Response('<!DOCTYPE html><html>blocked</html>', { status: 200, headers: { 'content-type': 'text/html' } })
       }
-      if (url.includes('api.stlouisfed.org')) {
+      if (isFredApiUrl(url)) {
         apiCalls += 1
         return Response.json(FRED_API_FIXTURE)
       }
-      if (url.includes('%5EVIX')) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+      if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
       return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
     }
 
@@ -115,8 +139,8 @@ test('PR-B (5.2): keyless CSV failure without FRED_API_KEY sets hy_spread=null w
     const env = f.env
     f.ports.fetchFrozen = async (input: any) => {
       const url = String(input)
-      if (url.includes('fredgraph.csv')) return new Response('forbidden', { status: 403 })
-      if (url.includes('%5EVIX')) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
+      if (isFredCsvUrl(url)) return new Response('forbidden', { status: 403 })
+      if (isYahooVixUrl(url)) return Response.json(chart(makeBars('08:00'), [18, 19, 21]))
       return Response.json(chart(makeBars('14:30'), [100, 101, 102]))
     }
 
@@ -129,17 +153,36 @@ test('PR-B (5.2): keyless CSV failure without FRED_API_KEY sets hy_spread=null w
   }
 })
 
-test('PR-B parser & isolation contracts: legacy DATE header, failure rejection, no creditSpreadFree import', async () => {
-  assert.deepEqual(
-    parseFredHyOasCsvForUSLeading('\uFEFFDATE,BAMLH0A0HYM2\r\n2026-12-04,3.55\r\n2026-12-05,.\r\n2026-12-07,3.63'),
-    { value: 3.63, prevValue: 3.55, observedAt: '2026-12-07' },
-  )
-  assert.equal(parseFredHyOasCsvForUSLeading('<!DOCTYPE html><html>challenge</html>'), null)
-  assert.equal(parseFredHyOasCsvForUSLeading('observation_date,OTHER\n2026-12-04,3.55\n2026-12-07,3.63'), null)
-  assert.equal(parseFredHyOasCsvForUSLeading('observation_date,BAMLH0A0HYM2\n2026-12-07,3.63'), null)
-  assert.equal(parseFredHyOasCsvForUSLeading('observation_date,BAMLH0A0HYM2\n2026-12-04,0.4\n2026-12-07,0.45'), null)
-  assert.equal(parseFredHyOasCsvForUSLeading('observation_date,BAMLH0A0HYM2\n2026-12-04,3.5\n2026-12-07,7.0'), null)
+test('PR-B F1 (SPEC D7): usLeading and creditSpreadFree CSV parsers produce identical outputs on all fixtures', () => {
+  const cases: Array<[string, string]> = [
+    ['real_1209_fred_csv_tail', FRED_CSV_FIXTURE],
+    ['legacy_DATE_with_bom_and_dots', '\uFEFFDATE,BAMLH0A0HYM2\r\n2026-12-04,3.55\r\n2026-12-05,.\r\n2026-12-07,3.63'],
+    ['html_challenge', '<!DOCTYPE html><html>challenge</html>'],
+    ['wrong_header', 'observation_date,OTHER\n2026-12-04,3.55\n2026-12-07,3.63'],
+    ['only_one_valid_row', 'observation_date,BAMLH0A0HYM2\n2026-12-04,.\n2026-12-07,3.63'],
+    ['value_below_min', 'observation_date,BAMLH0A0HYM2\n2026-12-04,0.40\n2026-12-07,0.45'],
+    ['value_above_max', 'observation_date,BAMLH0A0HYM2\n2026-12-04,24.5\n2026-12-07,26.0'],
+    ['abs_change_above_3', 'observation_date,BAMLH0A0HYM2\n2026-12-04,3.50\n2026-12-07,7.00'],
+    ['empty_body', ''],
+    ['invalid_calendar_date', 'observation_date,BAMLH0A0HYM2\n2026-02-30,3.55\n2026-12-07,3.63'],
+  ]
 
+  for (const [name, csv] of cases) {
+    const freeRes = parseFredHyOasCsv(csv)
+    const leadingRes = parseFredHyOasCsvForUSLeading(csv)
+    if ('value' in freeRes) {
+      assert.deepEqual(
+        leadingRes,
+        { value: freeRes.value, prevValue: freeRes.prev_value, observedAt: freeRes.observation_date },
+        `parser parity mismatch on valid case: ${name}`,
+      )
+    } else {
+      assert.equal(leadingRes, null, `parser parity mismatch on failure case: ${name}`)
+    }
+  }
+})
+
+test('PR-B parser & isolation contracts: text/html rejection and no creditSpreadFree import in usLeading.ts', async () => {
   // Verify fetchHYSpreadKeyless rejects text/html content-type even with CSV body
   const f = l4NativeFixture()
   try {

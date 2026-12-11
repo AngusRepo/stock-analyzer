@@ -24,6 +24,7 @@ import {
   type CreditProxyRecord,
 } from './creditSpreadFree'
 import {
+  buildEffectiveUsSignal,
   buildFearGreedIndex,
   buildHedgeSentiment,
   buildHedgeSentimentFactors,
@@ -309,11 +310,11 @@ test('3.3 resolveCreditStress covers every priority branch', () => {
   // 2. Both CSV and D1 on same date -> keyless CSV wins
   assert.equal(resolveCreditStress(VALID_OAS_RECORD, d1SameDay, VALID_PROXY_RECORD, today).source, 'fred:fredgraph_csv')
 
-  // 3. Both CSV and D1, D1 newer -> D1 wins
-  const d1Win = resolveCreditStress(VALID_OAS_RECORD, d1Newer, VALID_PROXY_RECORD, today)
-  assert.equal(d1Win.source, 'us_market_signals.hy_spread')
-  assert.equal(d1Win.hySpread, 3.70)
-  assert.equal(d1Win.sourceDate, '2026-12-09')
+  // 3. Claude SPEC 更正 (D3 S1): D1 `date` is Taipei pre-open date, not FRED observation date -> fresh CSV still wins!
+  const csvOverD1 = resolveCreditStress(VALID_OAS_RECORD, d1Newer, VALID_PROXY_RECORD, today)
+  assert.equal(csvOverD1.source, 'fred:fredgraph_csv')
+  assert.equal(csvOverD1.hySpread, 3.63)
+  assert.equal(csvOverD1.sourceDate, '2026-12-07')
 
   // 4. Both CSV and D1, CSV newer -> CSV wins
   assert.equal(resolveCreditStress(VALID_OAS_RECORD, d1Older, VALID_PROXY_RECORD, today).source, 'fred:fredgraph_csv')
@@ -440,18 +441,13 @@ test('3.4 + 3.5 + W2: FRED_API_KEY failure -> CSV -> proxy (display-only, zero s
     source: 'us_market_signals',
   }
 
-  function runBuilders(oas: CreditHyOasRecord | null, proxy: CreditProxyRecord | null) {
-    const credit = resolveCreditStress(oas, null, proxy, '2026-12-11')
-    const effectiveUsSignal = {
-      ...rawUsMarketSignal,
-      hySpread: credit.hySpread,
-      hySpreadChange: credit.hySpreadChange,
-      creditMode: credit.mode,
-      creditSource: credit.source,
-      creditSourceDate: credit.sourceDate,
-      creditProxy20dPct: credit.proxy20dPct,
-      creditProxy5dPct: credit.proxy5dPct,
-    }
+  function runBuilders(
+    oas: CreditHyOasRecord | null,
+    proxy: CreditProxyRecord | null,
+    d1: { date: string; hySpread: number; hySpreadChange: number | null; source: string } | null = null,
+  ) {
+    const credit = resolveCreditStress(oas, d1, proxy, '2026-12-11')
+    const effectiveUsSignal = buildEffectiveUsSignal(rawUsMarketSignal, credit)
     const fg = buildFearGreedIndex({ row, canonicalOverview: null, regimeContext, usSignal: effectiveUsSignal })
     const hf = buildHedgeSentimentFactors({ row, regimeContext, usSignal: effectiveUsSignal })
     const hs = buildHedgeSentiment({ row, regimeContext, usSignal: effectiveUsSignal, factors: hf })
@@ -466,11 +462,24 @@ test('3.4 + 3.5 + W2: FRED_API_KEY failure -> CSV -> proxy (display-only, zero s
   assert.equal(fgCreditCsv.source, 'fred:fredgraph_csv')
   assert.equal(fgCreditCsv.status, 'ok')
   assert.ok(typeof fgCreditCsv.score === 'number')
-  assert.ok(fgCreditCsv.detail.includes('2026-12-07'))
+  assert.ok(fgCreditCsv.detail.includes('FRED 免金鑰 CSV，2026-12-07'))
   assert.equal(hfHyCsv.value, '3.63%')
   assert.equal(hfHyCsv.raw_value, 3.63)
   assert.equal(hfHyCsv.source, 'fred:fredgraph_csv')
   assert.equal(rawUsMarketSignal.hySpread, null, 'raw D1 usMarketSignal must stay unmutated')
+
+  // Scenario 1b (Claude SPEC 更正 D3 S1): CSV missing, D1 fallback labels sourceDate as Taipei pre-open date
+  const withD1 = runBuilders(null, VALID_PROXY_RECORD, {
+    date: '2026-12-09',
+    hySpread: 3.63,
+    hySpreadChange: 0.08,
+    source: 'us_market_signals.hy_spread',
+  })
+  const fgCreditD1 = withD1.fg.factors.find((f) => f.id === 'credit_stress')!
+  const hfHyD1 = withD1.hf.find((f) => f.id === 'hy_spread')!
+  assert.equal(fgCreditD1.source, 'us_market_signals.hy_spread')
+  assert.ok(fgCreditD1.detail.includes('台北 2026-12-09 盤前'), `expected Taipei pre-open label, got: ${fgCreditD1.detail}`)
+  assert.ok(hfHyD1.detail.includes('台北 2026-12-09 盤前'), `expected Taipei pre-open label, got: ${hfHyD1.detail}`)
 
   // Scenario 2: CSV missing, KV has fresh proxy -> displays proxy text, MUST NOT enter scores (W2), raw_value === null
   const withProxy = runBuilders(null, VALID_PROXY_RECORD)

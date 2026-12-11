@@ -6,6 +6,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import sys
 import types
 from datetime import datetime
@@ -434,11 +435,15 @@ def test_source_contract_routes_all_d1_writes_through_centralized_writer():
     assert "client_for_domain(" not in outside_proxy
     assert proxy_block.count("client_for_domain(") == 3
 
-    # 3. httpx.post( may appear ONLY inside _callback_worker_scheduler.
-    callback_block = source.split("def _callback_worker_scheduler(", 1)[1].split("\ndef ", 1)[0]
-    outside_callback = source.replace(callback_block, "")
-    assert "httpx.post(" not in outside_callback
-    assert callback_block.count("httpx.post(") == 1
+    # 3. All httpx.* usage may appear ONLY inside top-level _callback_worker_scheduler
+    #    (enforced across both strategy_mining_job_main.py and modal_strategy_mining_app.py).
+    assert _assert_httpx_only_in_callback(
+        source, filename="ml-controller/strategy_mining_job_main.py", allowed_fn="_callback_worker_scheduler"
+    ) == 1
+    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
+    assert _assert_httpx_only_in_callback(
+        modal_source, filename="ml-service/modal_strategy_mining_app.py", allowed_fn=None
+    ) == 0
 
     # 4. storage.Client( may appear ONLY inside _upload_artifacts_to_gcs or the `if not canary:` preflight block.
     storage_client_lines: list[int] = []
@@ -829,3 +834,217 @@ def test_canary_summary_schema_contract(monkeypatch, capsys):
     assert summary["params"]["pymoo_population"] == job.CANARY_DEFAULT_PYMOO_POPULATION
     assert summary["params"]["pymoo_generations"] == job.CANARY_DEFAULT_PYMOO_GENERATIONS
     assert json.loads(json.dumps(summary)) == summary
+
+
+_SELECT_PREFIX_RE = re.compile(r"^SELECT\s+", re.IGNORECASE)
+_WRITE_SQL_KEYWORD_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|CREATE|PRAGMA|ATTACH|DETACH|VACUUM)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_static_sql_prefix(expr: ast.expr) -> str | None:
+    """Return the statically guaranteed leading SQL string literal, or None if dynamic."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        if expr.values and isinstance(expr.values[0], ast.Constant) and isinstance(expr.values[0].value, str):
+            return expr.values[0].value
+        return None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _extract_static_sql_prefix(expr.left)
+    return None
+
+
+def _iter_static_string_literals(expr: ast.expr) -> list[str]:
+    return [
+        node.value
+        for node in ast.walk(expr)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+
+
+def _assert_query_calls_are_select_only(
+    source: str,
+    *,
+    filename: str,
+    allow_proxy_class: str | None = None,
+) -> int:
+    """Assert every *.query(...) call in source executes a statically-proven SELECT-only SQL string."""
+    tree = ast.parse(source, filename=filename)
+    allowed_proxy_query_fn: ast.FunctionDef | None = None
+    if allow_proxy_class is not None:
+        for top in tree.body:
+            if isinstance(top, ast.ClassDef) and top.name == allow_proxy_class:
+                for member in top.body:
+                    if isinstance(member, ast.FunctionDef) and member.name == "query":
+                        allowed_proxy_query_fn = member
+                        break
+
+    checked = 0
+    proxy_passthroughs = 0
+
+    def _visit(node: ast.AST, in_proxy_query: bool) -> None:
+        nonlocal checked, proxy_passthroughs
+        now_in_proxy = in_proxy_query or (allowed_proxy_query_fn is not None and node is allowed_proxy_query_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "query":
+            if now_in_proxy:
+                proxy_passthroughs += 1
+                if proxy_passthroughs > 1:
+                    raise AssertionError(f"{filename}:{node.lineno}: unexpected extra .query() in {allow_proxy_class}")
+            else:
+                sql_arg: ast.expr | None = None
+                if node.args:
+                    if isinstance(node.args[0], ast.Starred):
+                        raise AssertionError(f"{filename}:{node.lineno}: starred *args disallowed in .query()")
+                    sql_arg = node.args[0]
+                else:
+                    for kw in node.keywords:
+                        if kw.arg == "sql":
+                            sql_arg = kw.value
+                            break
+                if sql_arg is None:
+                    raise AssertionError(f"{filename}:{node.lineno}: .query() missing static SQL argument")
+                prefix = _extract_static_sql_prefix(sql_arg)
+                if prefix is None:
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: .query() SQL must start with a static string literal "
+                        f"(got {ast.unparse(sql_arg)})"
+                    )
+                if not _SELECT_PREFIX_RE.match(prefix.lstrip()):
+                    raise AssertionError(
+                        f"{filename}:{node.lineno}: .query() SQL must start with SELECT (got {prefix.strip()[:40]!r})"
+                    )
+                for fragment in _iter_static_string_literals(sql_arg):
+                    if ";" in fragment:
+                        raise AssertionError(
+                            f"{filename}:{node.lineno}: semicolon disallowed in .query() SQL ({fragment!r})"
+                        )
+                    match = _WRITE_SQL_KEYWORD_RE.search(fragment)
+                    if match:
+                        raise AssertionError(
+                            f"{filename}:{node.lineno}: write SQL keyword {match.group(0)!r} disallowed in .query()"
+                        )
+                checked += 1
+        for child in ast.iter_child_nodes(node):
+            _visit(child, now_in_proxy)
+
+    _visit(tree, False)
+    return checked
+
+
+def _assert_httpx_only_in_callback(
+    source: str,
+    *,
+    filename: str,
+    allowed_fn: str | None = None,
+) -> int:
+    """Assert all httpx imports/references/calls appear only inside the top-level allowed_fn."""
+    tree = ast.parse(source, filename=filename)
+    httpx_aliases: set[str] = {"httpx"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "httpx" or alias.name.startswith("httpx."):
+                    if allowed_fn is None:
+                        raise AssertionError(f"{filename}:{node.lineno}: httpx import disallowed")
+                    httpx_aliases.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "httpx" or (node.module or "").startswith("httpx."):
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: 'from {node.module} import ...' disallowed "
+                    f"(use httpx.* exclusively inside {allowed_fn or '<none>'})"
+                )
+
+    allowed_fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    if allowed_fn is not None:
+        for top in tree.body:
+            if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name == allowed_fn:
+                allowed_fn_node = top
+                break
+        if allowed_fn_node is None:
+            raise AssertionError(f"{filename}: expected top-level function {allowed_fn}")
+
+    allowed_refs = 0
+
+    def _visit(node: ast.AST, in_allowed_fn: bool) -> None:
+        nonlocal allowed_refs
+        now_in_allowed = in_allowed_fn or (allowed_fn_node is not None and node is allowed_fn_node)
+        if isinstance(node, ast.Name) and node.id in httpx_aliases:
+            if not now_in_allowed:
+                raise AssertionError(
+                    f"{filename}:{node.lineno}: httpx reference {node.id!r} outside {allowed_fn or '<none>'}"
+                )
+            allowed_refs += 1
+        for child in ast.iter_child_nodes(node):
+            _visit(child, now_in_allowed)
+
+    _visit(tree, False)
+    return allowed_refs
+
+
+def test_source_contract_query_calls_are_select_only():
+    """Board #636 rule 1: every .query() across job_main and modal_app must be statically SELECT-only."""
+    job_source = Path(job.__file__).read_text(encoding="utf-8")
+    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
+
+    job_queries = _assert_query_calls_are_select_only(
+        job_source,
+        filename="ml-controller/strategy_mining_job_main.py",
+        allow_proxy_class="_ResearchD1ClientProxy",
+    )
+    assert job_queries >= 7
+    assert _assert_query_calls_are_select_only(
+        modal_source,
+        filename="ml-service/modal_strategy_mining_app.py",
+    ) == 0
+
+    # Guard self-checks: non-SELECT, dynamic SQL, stacked statements, and kwarg bypasses all fail.
+    bad_snippets = [
+        'd1_client.query("DELETE FROM strategy_mining_runs WHERE run_id = ?", [run_id])',
+        'd1_client.query("UPDATE strategy_mining_runs SET status = ? WHERE run_id = ?", ["x", run_id])',
+        'd1_client.query("INSERT INTO strategy_mining_runs (run_id) VALUES (?)", [run_id])',
+        'd1_client.query("PRAGMA table_info(strategy_mining_runs)")',
+        'd1_client.query(sql="DELETE FROM strategy_mining_runs")',
+        'd1_client.query(dynamic_sql, [run_id])',
+        'd1_client.query(f"{verb} * FROM strategy_mining_runs")',
+        'd1_client.query(prefix + " FROM strategy_mining_runs")',
+        'd1_client.query("SELECT 1; DELETE FROM strategy_mining_runs")',
+    ]
+    for snippet in bad_snippets:
+        with pytest.raises(AssertionError):
+            _assert_query_calls_are_select_only(snippet, filename="<mutation>")
+
+
+def test_source_contract_httpx_only_in_callback():
+    """Board #636 rule 2: all httpx.* calls/refs across job_main and modal_app only inside _callback_worker_scheduler."""
+    job_source = Path(job.__file__).read_text(encoding="utf-8")
+    modal_source = (REPO_ROOT / "ml-service" / "modal_strategy_mining_app.py").read_text(encoding="utf-8")
+
+    assert _assert_httpx_only_in_callback(
+        job_source,
+        filename="ml-controller/strategy_mining_job_main.py",
+        allowed_fn="_callback_worker_scheduler",
+    ) == 1
+    assert _assert_httpx_only_in_callback(
+        modal_source,
+        filename="ml-service/modal_strategy_mining_app.py",
+        allowed_fn=None,
+    ) == 0
+
+    # Guard self-checks: any httpx.* call, alias, from-import, or shadowed callback name fails.
+    bad_job_snippets = [
+        "import httpx\ndef _callback_worker_scheduler(): return httpx.post('https://x')\ndef other(): return httpx.get('https://x')\n",
+        "import httpx\ndef _callback_worker_scheduler(): return httpx.post('https://x')\ndef other(): return httpx.Client()\n",
+        "import httpx\ndef _callback_worker_scheduler(): return httpx.post('https://x')\ndef other(): return httpx.AsyncClient()\n",
+        "import httpx as h\ndef _callback_worker_scheduler(): return h.post('https://x')\ndef other(): return h.put('https://x')\n",
+        "from httpx import get\ndef _callback_worker_scheduler(): pass\ndef other(): return get('https://x')\n",
+        "import httpx\ndef _callback_worker_scheduler(): return httpx.post('https://x')\ndef other():\n    def _callback_worker_scheduler(): return httpx.post('https://x')\n",
+    ]
+    for snippet in bad_job_snippets:
+        with pytest.raises(AssertionError):
+            _assert_httpx_only_in_callback(snippet, filename="<mutation>", allowed_fn="_callback_worker_scheduler")
+
+    with pytest.raises(AssertionError):
+        _assert_httpx_only_in_callback("import httpx\n", filename="<modal-mutation>", allowed_fn=None)

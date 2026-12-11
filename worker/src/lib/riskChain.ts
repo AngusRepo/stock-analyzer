@@ -30,14 +30,14 @@ import type {
 } from './riskTypes'
 import { checkP1Mdd } from './riskChecks/p1Mdd'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
-import { checkP5Losses } from './riskChecks/p5Losses'
+import { checkP5Losses, p5WindowSessions } from './riskChecks/p5Losses'
+import { failClosedRiskCheck } from './riskChecks/failClosed'
 import { checkP6Momentum } from './riskChecks/p6Momentum'
 import { checkP7Streak } from './riskChecks/p7Streak'
 import { checkS1KillSwitch } from './riskChecks/s1KillSwitch'
 import { checkP8DailyPnl } from './riskChecks/p8DailyPnl'
 import { getRiskConfig } from './riskConfig'
 import { resolveCanonicalMarketRisk } from './marketRiskRuntime'
-import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionNow } from './paperExecutionScope'
 import { isTwIntradayTradingMinute } from './twMarketSession'
 
@@ -110,12 +110,19 @@ export interface PortfolioRiskDatabases {
   learning: D1Database
 }
 
+/** `newBuyScale: false` skips the new-buy-only layers (P7) for callers that never size a new buy, such as the
+ * L4 account read: it uses only halt and E, and P7's cohort SQL must not sit on that path. The result then
+ * carries no newBuyNameScale. */
+export interface PortfolioCheckOptions { newBuyScale?: boolean }
+
 export async function runPortfolioChecks(
   db: D1Database | PortfolioRiskDatabases,
   cfg: TradingConfig,
   kv: KVNamespace | undefined,
   deps: LegacyLayerDeps,
+  options: PortfolioCheckOptions = {},
 ): Promise<AggregatedPortfolioState> {
+  const newBuyScale = options.newBuyScale !== false
   // R3 expand: S1 killSwitch (Level 1) + P8 dailyPnl (Level 2) added alongside
   // P1-P7. KV `trading:risk_config` fetched once here for all R3 checkers.
   const riskCfg = await getRiskConfig(kv)
@@ -126,25 +133,23 @@ export async function runPortfolioChecks(
     core: databases.core,
     market: databases.market,
   }, kv, riskCfg)
-  const sessions=[new Date(paperExecutionNow()+8*3600000).toISOString().slice(0,10)]
   // Wei 11/30 "帳戶層只在盤前定 E": in session the account layers read only what existed at today's open, so
   // every poll that day gets the pre-open scale; an intraday stop-out reaches E at the next pre-open run.
   const accountRiskAsOf = accountRiskCutoff(paperExecutionNow())
-  if(cfg.circuit.lossGuard) {
-    const count=cfg.circuit.lossGuard.lookbackSessions
-    if(!Number.isSafeInteger(count) || count<1 || count>60) throw new Error('p5_window_policy_invalid')
-    while(sessions.length<count) sessions.push(await getPrevTradingDay(databases.core,kv,sessions.at(-1)!))
-  }
+  const p5Sessions = cfg.circuit.lossGuard
+    ? await p5WindowSessions(databases.core, kv, cfg.circuit.lossGuard, paperExecutionNow())
+    : null
 
   // Run the checks in parallel — none depend on each other's output.
   const [s1, p1, marketRestriction, p5, p6, p7, p8] = await Promise.all([
     checkS1KillSwitch(kv, deps),
-    checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore),
+    checkP1Mdd(databases.paper, cfg, deps, accountRiskAsOf.snapshotsBefore, riskCfg),
     checkCanonicalMarketRestriction(marketRisk, cfg, deps),
-    checkP5Losses(databases.paper, deps,cfg.circuit.lossGuard ? {policy:cfg.circuit.lossGuard,sessions} : undefined,cfg.circuit,
-      accountRiskAsOf.sellsBefore),
+    cfg.circuit.lossGuard && p5Sessions
+      ? checkP5Losses(databases.paper, deps, { policy: cfg.circuit.lossGuard, sessions: p5Sessions }, accountRiskAsOf.sellsBefore)
+      : Promise.resolve(failClosedRiskCheck('P5', new Error('p5_loss_guard_missing'), deps)),
     checkP6Momentum(databases.market, deps, cfg.circuit),
-    checkP7Streak(databases.learning, cfg, deps, kv),
+    newBuyScale ? checkP7Streak(databases.learning, cfg, deps, kv) : null,
     checkP8DailyPnl(databases.paper, riskCfg, deps),
   ])
 
@@ -183,7 +188,7 @@ export async function runPortfolioChecks(
   }
 
   const exposure = mergeTotalExposure(marketRisk.targetExposureCap, entries, d.maxPositionPct)
-  const newBuyNameScale = mergeNewBuyNameScale(entries, d.maxPositionPct)
+  const newBuyNameScale = newBuyScale ? mergeNewBuyNameScale(entries, d.maxPositionPct) : undefined
 
   if (triggeredLayers.length > 0) {
     console.log(
@@ -208,7 +213,7 @@ export async function runPortfolioChecks(
     accountExposureScale: exposure.scale,
     exposureInputs: exposure.inputs,
     exposureOwner: EXPOSURE_OWNER,
-    newBuyNameScale,
+    ...(newBuyNameScale === undefined ? {} : { newBuyNameScale }),
     accountRiskAsOf,
     deRiskExistingPositions: marketRisk.deRiskExistingPositions,
     marketRiskLevel: marketRisk.level,

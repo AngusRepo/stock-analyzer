@@ -138,9 +138,9 @@ async function nativeEntry(opts: Options = {}) {
   for (const d of dates) f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(2,?,?)').run(d, d === dates.at(-1) ? 100 : 98)
   f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(1,?,20,20.5,19.5,20,20,1000000)').run(S)
   if (opts.p5Stops) {
-    for (const t of ['02:00:00', '03:00:00', '04:00:00'])
-      f.sqls.paper.prepare("INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,'9999','sell',1,20,20,?,?)")
-        .run(JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop' }), `${S} ${t}`)
+    for (const [i, t] of (['02:00:00', '03:00:00', '04:00:00'] as const).entries())
+      f.sqls.paper.prepare("INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at) VALUES(1,?,'sell',1,20,20,?,?)")
+        .run(`999${i}`, JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop', entry_date: '2026-08-20' }), `${S} ${t}`)
     // An account with order history has its previous-session close (P8 fails closed without it).
     const cash = opts.cash ?? 1_000_000
     f.sqls.paper.prepare('INSERT INTO paper_daily_snapshots(account_id,date,cash,positions_value,total_value,pnl,pnl_pct) VALUES(1,?,?,0,?,0,0)').run(S, cash, cash)

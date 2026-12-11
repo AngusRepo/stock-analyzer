@@ -118,12 +118,13 @@ def image_path(tmp_path: Path) -> Path:
     return bindir
 
 
-def run_job(job_name: str, image_path: Path, tmp_path: Path, *, day: str = "06", py_location=None):
+def run_job(job_or_name: str | dict, image_path: Path, tmp_path: Path, *, day: str = "06", py_location=None):
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"ml-controller": 0, "shioaji-proxy": 0}))
     for log in ("gcloud.log", "py.log"):
         (tmp_path / log).write_text("")
-    script = render(MANIFEST["scaler_jobs"][job_name])
+    job = MANIFEST["scaler_jobs"][job_or_name] if isinstance(job_or_name, str) else job_or_name
+    script = render(job)
     env = {
         "PATH": str(image_path),
         "SCALER_SCRIPT_B64": base64.b64encode(script.encode()).decode(),
@@ -174,9 +175,14 @@ def test_every_scaler_job_runs_without_system_python3(job_name: str, image_path:
     assert all(row["status"] == "verified" and row["service_min"] == desired for row in verified)
 
 
-@pytest.mark.parametrize("job_name", ["ml-controller-monthly-min-1", "ml-controller-monthly-min-0"])
-def test_monthly_jobs_skip_outside_first_week(job_name: str, image_path: Path, tmp_path: Path) -> None:
-    proc, state, py_calls, gcloud_calls = run_job(job_name, image_path, tmp_path, day="12")
+@pytest.mark.parametrize("desired_min", [1, 0])
+def test_first_saturday_gate_skips_outside_first_week(desired_min: int, image_path: Path, tmp_path: Path) -> None:
+    synthetic_job = {
+        "services": ["ml-controller"],
+        "desired_min": desired_min,
+        "calendar_gate": "first_saturday_only",
+    }
+    proc, state, py_calls, gcloud_calls = run_job(synthetic_job, image_path, tmp_path, day="12")
     assert proc.returncode == 0, proc.stderr
     assert "not first Saturday in Asia/Taipei; no scaling mutation" in proc.stdout
     assert py_calls == []
@@ -184,7 +190,7 @@ def test_monthly_jobs_skip_outside_first_week(job_name: str, image_path: Path, t
 
 
 def test_missing_gcloud_interpreter_fails_before_any_mutation(image_path: Path, tmp_path: Path) -> None:
-    proc, state, py_calls, gcloud_calls = run_job("ml-controller-monthly-min-1", image_path, tmp_path, py_location="")
+    proc, state, py_calls, gcloud_calls = run_job("ml-controller-min-1", image_path, tmp_path, py_location="")
     assert proc.returncode == 1
     assert "gcloud interpreter unavailable" in proc.stderr
     assert gcloud_calls == ["info --format=value(basic.python_location)"]

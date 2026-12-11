@@ -6,6 +6,7 @@ Cloud Run Job; the Job runs to completion and callbacks Worker.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -23,6 +24,7 @@ router = APIRouter(prefix="/screener", tags=["screener"])
 
 SCREENER_JOB_NAME = os.environ.get("SCREENER_JOB_NAME", "screener-v2").strip() or "screener-v2"
 _screener_jobs_client = CloudRunJobsClient(job_name=SCREENER_JOB_NAME, require_source_alignment=True)
+_SCREENER_RUN_LOCK = asyncio.Lock()
 
 
 class ScreenerRunRequest(BaseModel):
@@ -48,7 +50,8 @@ async def trigger_screener_v2(
     }
 
     try:
-        execution = _screener_jobs_client.run_job(env_overrides=env_overrides)
+        async with _SCREENER_RUN_LOCK:
+            execution = await asyncio.to_thread(_screener_jobs_client.run_job, env_overrides=env_overrides)
     except JobAlreadyRunningError as e:
         raise HTTPException(
             status_code=409,

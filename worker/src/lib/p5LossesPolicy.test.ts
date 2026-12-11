@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
-import { checkP5Losses } from './riskChecks/p5Losses'
+import { checkP5Losses, p5WindowSessions } from './riskChecks/p5Losses'
 import { runPortfolioChecks } from './riskChain'
 import { riskNameCap } from './riskPositionSizing'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
@@ -10,14 +10,26 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import type { CircuitBreakerState } from './riskTypes'
+import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 
 const deps = {
   defaults: { halt: false, maxPositionPct: .08, buyConfThreshold: .6, sellConfThreshold: .65 },
   effectiveBuy: .6, effectiveSell: .65,
 }
+let sellSeq = 0
 function sell(f: ReturnType<typeof l4NativeFixture>, pnl: number) {
-  f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note)
-    VALUES(1,'2330','sell',1,20,20,?)`).run(JSON.stringify({realized_pnl:pnl,exit_category:'hard_stop'}))
+  sellSeq += 1
+  const symbol = String(2300 + sellSeq)
+  f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
+    VALUES(1,?,'sell',1,20,20,?,'2026-09-11 05:00:00')`).run(
+    symbol,
+    JSON.stringify({ realized_pnl: pnl, exit_category: 'hard_stop', entry_date: '2026-08-03' }),
+  )
+}
+async function p5Window(f: ReturnType<typeof l4NativeFixture>) {
+  const policy = structuredClone(R33_LOSS_GUARD)
+  const sessions = await p5WindowSessions(f.env.CORE_DB, f.env.KV, policy, f.ports.nowMs)
+  return { policy, sessions }
 }
 function seedRisk(f: ReturnType<typeof l4NativeFixture>) {
   f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
@@ -36,19 +48,20 @@ const chain = (f: ReturnType<typeof l4NativeFixture>) => withPaperExecutionScope
 test('formal default excludes the observed L4 rotation loss without resetting the ledger',async()=>{
   const f=l4NativeFixture()
   try {
+    const win=await p5Window(f)
     for(const [symbol,pnl,reason] of [['6994',-2884,'swing_hard_stop_8'],['3004',-93,'swing_daily_orl'],
       ['3374',-1852,'[L4Target] plan=sealed;target=0']] as const) {
-      f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note)
-        VALUES(1,?,'sell',1,20,20,?)`).run(symbol,JSON.stringify({realized_pnl:pnl,reason:'[intraday] '+reason}))
+      f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
+        VALUES(1,?,'sell',1,20,20,?,'2026-09-11 05:00:00')`).run(symbol,JSON.stringify({realized_pnl:pnl,reason:'[intraday] '+reason,entry_date:'2026-08-03'}))
     }
     const before=f.sqls.paper.prepare('SELECT * FROM paper_orders').all()
-    assert.equal(await checkP5Losses(f.env.PAPER_DB,deps),null)
+    assert.equal((await withPaperExecutionScope(f.ports,()=>checkP5Losses(f.env.PAPER_DB,deps,win,null))).result,null)
     const {previewP5Recovery}=await import('./p5Recovery')
-    const preview=await previewP5Recovery(f.env.PAPER_DB,1)
+    const preview=await previewP5Recovery(f.env.PAPER_DB,1,f.cfg.circuit,win)
     assert.equal(preview.p5_triggered,false);assert.equal(preview.summary.losses,2)
-    assert.equal(preview.policy,'paper-stopout-count-scale-v2')
+    assert.equal(preview.policy,'circuit.lossGuard')
     sell(f,-100)
-    assert.equal((await checkP5Losses(f.env.PAPER_DB,deps))?.maxPositionPct,.04)
+    assert.equal((await withPaperExecutionScope(f.ports,()=>checkP5Losses(f.env.PAPER_DB,deps,win,null))).result?.maxPositionPct,.04)
     assert.deepEqual(f.sqls.paper.prepare('SELECT * FROM paper_orders ORDER BY id LIMIT 3').all(),before)
     assert.equal(f.sqls.paper.prepare('SELECT COUNT(*) n FROM paper_p5_rearms_v1').get()?.n,0)
   } finally {f.close()}
@@ -57,14 +70,15 @@ test('formal default excludes the observed L4 rotation loss without resetting th
 test('two losses do not scale; three nonconsecutive losses in five sells scale without halting', async () => {
   const f = l4NativeFixture()
   try {
+    const win = await p5Window(f)
     sell(f,-1);sell(f,100);sell(f,-1);sell(f,100)
-    assert.equal(await checkP5Losses(f.env.PAPER_DB,deps),null)
+    assert.equal((await withPaperExecutionScope(f.ports,()=>checkP5Losses(f.env.PAPER_DB,deps,win,null))).result,null)
     sell(f,-1)
-    const decision=await checkP5Losses(f.env.PAPER_DB,deps)
+    const decision=(await withPaperExecutionScope(f.ports,()=>checkP5Losses(f.env.PAPER_DB,deps,win,null))).result
     assert.equal(decision?.halt,false)
     assert.equal(decision?.maxPositionPct,.04)
     assert.equal(decision?.buyConfThreshold,.6)
-    assert.match(decision?.reason ?? '',/部位上限.*50%/)
+    assert.match(decision?.reason ?? '',/scale=0\.5/)
   } finally {f.close()}
 })
 
@@ -129,8 +143,9 @@ for(const hardGate of ['P1','P8','P9','S1','missing_market_evidence'])test(`P5 s
 test('P5 never clears an existing hard halt in its input defaults',async()=>{
   const f=l4NativeFixture()
   try {
+    const win=await p5Window(f)
     for(let i=0;i<3;i++)sell(f,-1)
-    const decision=await checkP5Losses(f.env.PAPER_DB,{...deps,defaults:{...deps.defaults,halt:true,maxPositionPct:0}})
+    const decision=(await withPaperExecutionScope(f.ports,()=>checkP5Losses(f.env.PAPER_DB,{...deps,defaults:{...deps.defaults,halt:true,maxPositionPct:0}},win,null))).result
     assert.equal(decision?.halt,true)
     assert.equal(decision?.maxPositionPct,0)
   } finally {f.close()}
@@ -138,9 +153,7 @@ test('P5 never clears an existing hard halt in its input defaults',async()=>{
 
 // CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS: the window policy the 12/7 cutover writes (Wei 12/02), through the chain.
 test('the confirmed circuit.lossGuard scales on three losing stop-outs in its window and releases after it', async () => {
-  const {readFileSync}=await import('node:fs')
-  const lossGuard=JSON.parse(readFileSync(new URL('../../../tools/r33_cutover_config_changes_20261207.json',import.meta.url),'utf8'))
-    .set['trading:config.circuit.lossGuard']
+  const lossGuard=structuredClone(R33_LOSS_GUARD)
   const roundTrip=(f:ReturnType<typeof l4NativeFixture>,symbol:string,createdAt:string,pnl:number)=>
     f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
       VALUES(1,?,'sell',1,20,20,?,?)`).run(symbol,JSON.stringify({realized_pnl:pnl,exit_category:'hard_stop',entry_date:'2026-08-03'}),createdAt)

@@ -2,8 +2,8 @@
  * Each answers one question from rows that already exist; every read is an index seek (monitoringV6Endpoints.test.ts).
  * - /v1/policy/seal: was today's formal plan sealed before the premarket cutoff (paper_daily_plan_heads_v1 is written only
  *   then, persistDailyReview), and the 14-day history of sealed / missing trading days.
- * - /v1/opb/ledger: how far the OPB v2 reward ledger (l4_opb_arm_replay_v1, the arm replay selection learns from;
- *   l4_opb_selection.py) lags, in trading days, and how much of it the live context has.
+ * - /v1/opb/ledger: how far the OPB reward ledger lags in trading days, and how much of it the live context has
+ *   (dispatched by the latest activated plan's $.opb.schema_version: l4_opb_arm_replay_v1 for v2, l4_opb_arm_replay_v2 for v3).
  * - /v1/models/serving: per published model and trading day, whether the day's predictions were served, and which
  *   champion version served them (model_champion_history).
  * - /v1/serving-guard: the T+5 serving-forward guard of the Fusion artifact (expected_return_forward_guard_state):
@@ -12,6 +12,7 @@ import { publishedAlphaModelOrderProjected } from '../lib/alphaModelRoster'
 import { premarketPublicationCutoff } from '../lib/premarketPublicationWindow'
 import { addDays, TW_OFFSET_MS, twDate, type MonitoringEnv } from './env'
 import { PAPER_ACCOUNT_ID } from './paperNav'
+import { replayTableForSchema } from './opb'
 import { isTradingDay, previousTradingDay } from './tradingDay'
 
 /** Trading days in [from, to], oldest first (KV calendar, memoized per day). */
@@ -71,22 +72,42 @@ export async function policySealReport(env: MonitoringEnv, nowMs: number) {
 
 /* ---- /v1/opb/ledger ---- */
 
-/** Rowid tail of the replay ledger: one nightly run inserts at most 10 dates × 6 arms (BACKFILL_DATES_PER_RUN), newest
- * date first, so the last two runs' rows hold the newest known_date. known_date has no index of its own. */
+/** Rowid tail of the replay ledger:
+ * - v1: one nightly run inserts at most 10 dates × 6 arms (BACKFILL_DATES_PER_RUN), so 128 covers ~2 runs.
+ * - v2: one nightly run inserts up to 10 dates × 4–6 arms × 5 session offsets = 200–300 rows, so 512 covers ~2 runs.
+ * known_date has no global index; we also take max(tail, current_context) so historical warm-start rows cannot mask fresher live dates. */
 export const LEDGER_TAIL_ROWS = 128
+export const LEDGER_TAIL_ROWS_V2 = 512
 /** The daily closure that writes the replay (active8-oof-daily, 14:30 TW) is counted as run from 16:00 TW. */
 const CLOSURE_DONE_MINUTES = 16 * 60
 /** Lags are counted up to this many trading days (then served as this value with lag_capped). */
 export const LEDGER_LAG_CAP = 20
 const LEDGER_PLAN_DAYS = 10
-const LEDGER_PLANS_SQL = `SELECT signal_date, activated, created_at, json_extract(payload_json, '$.opb.context_identity') AS context_identity
+const LEDGER_PLANS_SQL = `SELECT signal_date, activated, created_at,
+  json_extract(payload_json, '$.opb.context_identity') AS context_identity,
+  json_extract(payload_json, '$.opb.schema_version') AS schema_version
   FROM l4_portfolio_plans_v1 WHERE account_id = ? AND signal_date >= ?`
-const LEDGER_TAIL_SQL = `SELECT MAX(known_date) AS last_known_date, MAX(signal_date) AS last_signal_date, COUNT(*) AS tail_rows
+export const LEDGER_TAIL_V1_SQL = `SELECT MAX(known_date) AS last_known_date, MAX(signal_date) AS last_signal_date, COUNT(*) AS tail_rows
   FROM l4_opb_arm_replay_v1 WHERE rowid > (SELECT MAX(rowid) FROM l4_opb_arm_replay_v1) - ?`
-/** A context's rows are counted up to this many (a reward window of observations × arms is far below it). */
+export const LEDGER_TAIL_V2_SQL = `SELECT MAX(known_date) AS last_known_date, MAX(signal_date) AS last_signal_date, COUNT(*) AS tail_rows
+  FROM l4_opb_arm_replay_v2 WHERE rowid > (SELECT MAX(rowid) FROM l4_opb_arm_replay_v2) - ?`
+/** A context's rows/days are counted up to this cap via PK prefix covering index (no temp B-tree):
+ * - v1: row cap 500 (observations × arms is far below it).
+ * - v2: distinct signal_date cap 120 (~6 months of trading days, twice the 60-observation window; at 20 rows/day = ~2,400 rows). */
 export const LEDGER_CONTEXT_ROW_CAP = 500
-const LEDGER_CONTEXT_COUNT_SQL = 'SELECT COUNT(*) AS rows_in_context FROM (SELECT 1 FROM l4_opb_arm_replay_v1 WHERE context_identity = ? LIMIT ?)'
-const LEDGER_CONTEXT_LAST_SQL = 'SELECT known_date FROM l4_opb_arm_replay_v1 WHERE context_identity = ? ORDER BY known_date DESC LIMIT 1'
+export const LEDGER_CONTEXT_DAY_CAP_V2 = 120
+export const LEDGER_CONTEXT_COUNT_V1_SQL = 'SELECT COUNT(*) AS rows_in_context FROM (SELECT 1 FROM l4_opb_arm_replay_v1 WHERE context_identity = ? LIMIT ?)'
+export const LEDGER_CONTEXT_DAYS_V2_SQL = 'SELECT signal_date, COUNT(*) AS rows_in_day FROM l4_opb_arm_replay_v2 WHERE context_identity = ? GROUP BY signal_date LIMIT ?'
+export const LEDGER_CONTEXT_LAST_V1_SQL = 'SELECT known_date FROM l4_opb_arm_replay_v1 WHERE context_identity = ? ORDER BY known_date DESC LIMIT 1'
+export const LEDGER_CONTEXT_LAST_V2_SQL = 'SELECT known_date FROM l4_opb_arm_replay_v2 WHERE context_identity = ? ORDER BY known_date DESC LIMIT 1'
+
+const maxIsoDate = (a: string | null | undefined, b: string | null | undefined): string | null => {
+  const va = typeof a === 'string' && a ? a : null
+  const vb = typeof b === 'string' && b ? b : null
+  if (!va) return vb
+  if (!vb) return va
+  return va >= vb ? va : vb
+}
 
 /** Trading days after `last` up to and including `expected` (0 when last >= expected), walking back at most `cap`. */
 async function tradingLag(env: MonitoringEnv, last: string | null, expected: string | null, cap = LEDGER_LAG_CAP) {
@@ -101,41 +122,90 @@ async function tradingLag(env: MonitoringEnv, last: string | null, expected: str
 
 export async function opbLedgerReport(env: MonitoringEnv, nowMs: number) {
   const today = twDate(nowMs)
-  const [plans, tail, todayTrading] = await Promise.all([
+  const [plans, todayTrading] = await Promise.all([
     env.PAPER_DB.prepare(LEDGER_PLANS_SQL).bind(PAPER_ACCOUNT_ID, addDays(today, -(LEDGER_PLAN_DAYS - 1)))
-      .all<{ signal_date: string; activated: number; created_at: string; context_identity: string | null }>(),
-    env.LEARNING_DB.prepare(LEDGER_TAIL_SQL).bind(LEDGER_TAIL_ROWS).first<{ last_known_date: string | null; last_signal_date: string | null; tail_rows: number }>(),
+      .all<{ signal_date: string; activated: number; created_at: string; context_identity: string | null; schema_version: string | null }>(),
     isTradingDay(env, today),
   ])
   const activated = (plans.results ?? []).filter((row) => row.activated === 1)
     .sort((a, b) => a.signal_date.localeCompare(b.signal_date) || a.created_at.localeCompare(b.created_at))
   const latest = activated.at(-1) ?? null
   const context = latest?.context_identity ?? null
-  const [counted, newest] = context ? await Promise.all([
-    env.LEARNING_DB.prepare(LEDGER_CONTEXT_COUNT_SQL).bind(context, LEDGER_CONTEXT_ROW_CAP).first<{ rows_in_context: number }>(),
-    env.LEARNING_DB.prepare(LEDGER_CONTEXT_LAST_SQL).bind(context).first<{ known_date: string }>(),
-  ]) : [null, null]
-  const current = counted ? { rows_in_context: counted.rows_in_context, last_known_date: newest?.known_date ?? null } : null
+  const replayTable = replayTableForSchema(latest?.schema_version)
+
+  const tailPromise = env.LEARNING_DB
+    .prepare(replayTable === 'v2' ? LEDGER_TAIL_V2_SQL : LEDGER_TAIL_V1_SQL)
+    .bind(replayTable === 'v2' ? LEDGER_TAIL_ROWS_V2 : LEDGER_TAIL_ROWS)
+    .first<{ last_known_date: string | null; last_signal_date: string | null; tail_rows: number }>()
+
+  const countPromise = !context
+    ? Promise.resolve<{ rows: number; signalDays: number | null; capped: boolean; lastSignalDate: string | null } | null>(null)
+    : replayTable === 'v2'
+      ? env.LEARNING_DB.prepare(LEDGER_CONTEXT_DAYS_V2_SQL).bind(context, LEDGER_CONTEXT_DAY_CAP_V2)
+          .all<{ signal_date: string; rows_in_day: number }>()
+          .then((res) => {
+            const dayRows = res.results ?? []
+            return {
+              rows: dayRows.reduce((sum, row) => sum + Number(row.rows_in_day ?? 0), 0),
+              signalDays: dayRows.length,
+              capped: dayRows.length >= LEDGER_CONTEXT_DAY_CAP_V2,
+              lastSignalDate: dayRows.at(-1)?.signal_date ?? null,
+            }
+          })
+      : env.LEARNING_DB.prepare(LEDGER_CONTEXT_COUNT_V1_SQL).bind(context, LEDGER_CONTEXT_ROW_CAP)
+          .first<{ rows_in_context: number }>()
+          .then((row) => {
+            const rows = Number(row?.rows_in_context ?? 0)
+            return {
+              rows,
+              signalDays: rows === 0 ? 0 : null,
+              capped: rows >= LEDGER_CONTEXT_ROW_CAP,
+              lastSignalDate: null,
+            }
+          })
+
+  const newestPromise = context
+    ? env.LEARNING_DB
+        .prepare(replayTable === 'v2' ? LEDGER_CONTEXT_LAST_V2_SQL : LEDGER_CONTEXT_LAST_V1_SQL)
+        .bind(context)
+        .first<{ known_date: string }>()
+    : Promise.resolve(null)
+
+  const [tail, counted, newest] = await Promise.all([tailPromise, countPromise, newestPromise])
+  const current = counted ? {
+    rows_in_context: counted.rows,
+    signal_days_in_context: counted.signalDays,
+    rows_capped: counted.capped,
+    last_known_date: newest?.known_date ?? null,
+    last_signal_date: counted.lastSignalDate,
+  } : null
+  const ledgerLastKnown = maxIsoDate(tail?.last_known_date, current?.last_known_date)
+  const ledgerLastSignal = maxIsoDate(tail?.last_signal_date, current?.last_signal_date)
   // The latest closure that has run, and the newest known_date it can replay (known_date < its business date).
   const lastClosure = todayTrading && twMinutes(nowMs) >= CLOSURE_DONE_MINUTES ? today : await previousTradingDay(env, today)
   const expectedKnown = lastClosure ? await previousTradingDay(env, lastClosure) : null
-  const ledger = await tradingLag(env, tail?.last_known_date ?? null, expectedKnown)
+  const ledger = await tradingLag(env, ledgerLastKnown, expectedKnown)
   const live = await tradingLag(env, current?.last_known_date ?? null, expectedKnown)
   const contextSince = context ? activated.find((row) => row.context_identity === context)?.signal_date ?? null : null
   return {
     today, expected_known_date: expectedKnown, last_closure_date: lastClosure,
     definitions: {
+      replay_table: 'v1 = l4_opb_arm_replay_v1 (OPB v2); v2 = l4_opb_arm_replay_v2 (OPB v3+), dispatched by latest activated plan $.opb.schema_version',
       lag_trading_days: 'trading days after the newest replay known_date up to expected_known_date (the trading day before the latest daily closure); 0 = current',
-      current_context: 'the OPB context of the newest activated plan; selection learns only from its rows',
+      current_context: 'the OPB context of the newest activated plan; current_context_rows and current_context_signal_days report ledger coverage across all row_kind/status (selection evidence depends on admission switches and status)',
     },
     summary: {
-      ledger_last_known_date: tail?.last_known_date ?? null, ledger_last_signal_date: tail?.last_signal_date ?? null,
+      replay_table: replayTable,
+      ledger_last_known_date: ledgerLastKnown, ledger_last_signal_date: ledgerLastSignal,
       lag_trading_days: ledger.lag, lag_capped: ledger.capped,
-      current_context_identity: context, current_context_since: contextSince, current_context_rows: current?.rows_in_context ?? 0, current_context_rows_capped: (current?.rows_in_context ?? 0) >= LEDGER_CONTEXT_ROW_CAP,
+      current_context_identity: context, current_context_since: contextSince,
+      current_context_rows: current?.rows_in_context ?? 0,
+      current_context_signal_days: current ? current.signal_days_in_context : 0,
+      current_context_rows_capped: current?.rows_capped ?? false,
       current_context_last_known_date: current?.last_known_date ?? null, current_context_lag_trading_days: live.lag, current_context_lag_capped: live.capped,
       latest_plan_signal_date: latest?.signal_date ?? null,
     },
-    rows: [{ ledger: 'all_contexts', last_known_date: tail?.last_known_date ?? null, lag_trading_days: ledger.lag },
+    rows: [{ ledger: 'all_contexts', last_known_date: ledgerLastKnown, lag_trading_days: ledger.lag },
       { ledger: 'current_context', last_known_date: current?.last_known_date ?? null, lag_trading_days: live.lag }],
   }
 }

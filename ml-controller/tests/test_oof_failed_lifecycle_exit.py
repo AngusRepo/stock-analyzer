@@ -37,10 +37,6 @@ def run_job(monkeypatch):
     ({'status': 'failed', 'dependency_retry_required': True, 'nav_retry_required': True,
       'reason': 'paired_nav_daily_closure_incomplete'}, 'paired_nav_daily_closure_incomplete'),
     ({'status': 'failed', 'reason': 'l4_r2_pair_parent_changed'}, 'l4_r2_pair_parent_changed'),
-    # Wei 11/29: an unavailable block precheck ends the monthly run in error, nothing sealed.
-    ({'status': 'failed', 'reason': 'r33_block_precheck_unavailable', 'materialization_owner': 'r33_monthly_candidate',
-      'full_fit_dispatch': {'status': 'not_dispatched', 'reason': 'r33_block_precheck_unavailable'}},
-     'r33_block_precheck_unavailable'),
 ])
 def test_failed_lifecycle_exits_nonzero_and_settles_error(run_job, result, reason):
     code, callback = run_job(result)
@@ -51,6 +47,22 @@ def test_failed_lifecycle_exits_nonzero_and_settles_error(run_job, result, reaso
     assert f'reason={reason}' in callback['summary']
     if result.get('dependency_retry_required'):
         assert callback['metadata']['dependency_retry_reason'] == reason
+
+
+def test_r33_block_precheck_unavailable_exits_nonzero_with_r33_code(run_job):
+    # Wei 11/29: an unavailable block precheck ends the monthly run in error, nothing sealed; rerun prechecks again.
+    reason = 'r33_block_precheck_unavailable'
+    code, callback = run_job({
+        'status': 'failed',
+        'reason': reason,
+        'materialization_owner': 'r33_monthly_candidate',
+        'full_fit_dispatch': {'status': 'not_dispatched', 'reason': reason},
+    })
+    assert code == 1
+    assert callback['status'] == 'error'
+    assert callback['error'] == f'RuntimeError: r33_monthly_candidate_failed:{reason}'
+    assert callback['metadata']['lifecycle_status'] == 'failed'
+    assert f'reason={reason}' in callback['summary']
 
 
 @pytest.mark.parametrize('status,message', [

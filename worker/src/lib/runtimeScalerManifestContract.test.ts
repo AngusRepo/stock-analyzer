@@ -10,10 +10,23 @@ assert(manifest.delete_schedule_ids.includes('ml-controller-min-1-evening'))
 assert.equal(manifest.evening_window_policy.enabled, false)
 assert(!Object.hasOwn(identities.scheduler_oauth_callers, 'ml-controller-min-1-evening'))
 
-const monthlyMin1 = manifest.schedules.find((row: any) => row.name === 'ml-controller-min-1-monthly-sat')
-const monthlyMin0 = manifest.schedules.find((row: any) => row.name === 'ml-controller-min-0-monthly-sat')
-assert.equal(monthlyMin1?.cron, 'first saturday of month 09:50')
-assert.equal(monthlyMin0?.cron, 'first saturday of month 16:30')
+const retiredWeekendIds = [
+  'ml-controller-min-1-monthly-sat',
+  'ml-controller-min-0-monthly-sat',
+  'ml-controller-min-1-sunday-research',
+  'ml-controller-min-0-sunday-research',
+]
+for (const scheduleId of retiredWeekendIds) {
+  assert(!manifest.schedules.some((row: any) => row.name === scheduleId))
+  assert(manifest.delete_schedule_ids.includes(scheduleId))
+  assert(!Object.hasOwn(identities.scheduler_oauth_callers, scheduleId))
+}
+assert(!Object.hasOwn(manifest.scaler_jobs, 'ml-controller-monthly-min-1'))
+assert(!Object.hasOwn(manifest.scaler_jobs, 'ml-controller-monthly-min-0'))
+assert(!Object.hasOwn(identities.jobs, 'ml-controller-monthly-min-1'))
+assert(!Object.hasOwn(identities.jobs, 'ml-controller-monthly-min-0'))
+assert.equal(manifest.weekend_window_policy.enabled, false)
+assert.deepEqual([...manifest.weekend_window_policy.retired_schedule_ids].sort(), [...retiredWeekendIds].sort())
 
 const tradingMin1 = manifest.schedules.find((row: any) => row.name === 'ml-controller-min-1-trading-open')
 const tradingMin0 = manifest.schedules.find((row: any) => row.name === 'ml-controller-min-0-trading-midday')

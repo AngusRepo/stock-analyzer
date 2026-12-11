@@ -13,7 +13,7 @@ const X = '2026-11-26'
 const TABLES: Record<string, { binding: string; tables: string[] }> = {
   paper: { binding: 'PAPER_DB', tables: ['paper_daily_plan_reviews_v1', 'paper_daily_plan_heads_v1'] },
   learning: { binding: 'LEARNING_DB', tables: ['active8_ensemble_artifacts_v1', 'active8_ensemble_pointer_v1', 'predictions', 'model_champion_history',
-    'l4_opb_arm_replay_v1', 'expected_return_forward_guard_state', 'expected_return_serving_forward_evaluations'] },
+    'l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'expected_return_forward_guard_state', 'expected_return_serving_forward_evaluations'] },
   ops: { binding: 'OPS_DB', tables: ['scheduler_execution_tickets_v1'] },
 }
 const R33 = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
@@ -163,11 +163,57 @@ test('/v1/policy/seal: no head before the 08:45 cutoff is waiting, after it miss
 test('/v1/opb/ledger: lag in trading days from the rowid tail, the live context without replay', async () => {
   const body = await endpoint('/v1/opb/ledger', 200, OPB_TTL_S)
   assert.equal(body.expected_known_date, '2026-11-25', 'the trading day before the closure of X (16:00 TW)')
+  assert.equal(body.summary.replay_table, 'v1')
   assert.equal(body.summary.ledger_last_known_date, '2026-11-20')
   assert.equal(body.summary.lag_trading_days, 3, '11/23, 11/24, 11/25')
   assert.deepEqual([body.summary.current_context_identity, body.summary.current_context_since, body.summary.current_context_rows,
-    body.summary.current_context_lag_trading_days], [hex('n'), '2026-11-24', 0, null])
+    body.summary.current_context_signal_days, body.summary.current_context_lag_trading_days], [hex('n'), '2026-11-24', 0, 0, null])
   assert.equal(body.rows.length, 2)
+})
+
+test('/v1/opb/ledger: OPB v3 plan dispatches to l4_opb_arm_replay_v2 with distinct signal days and zero lag', async () => {
+  const v3Ctx = hex('3')
+  const v3Arms = [
+    { id: 'base', digest: hex('a') },
+    { id: 'ridge', digest: hex('b') },
+    { id: 'risk_tilt', digest: hex('c') },
+    { id: 'alpha_tilt', digest: hex('d') },
+  ]
+  await insertRows(fx.raw.PAPER_DB, 'l4_portfolio_plans_v1', [{
+    plan_id: `p-v3-${X}`, account_id: 1, signal_date: X, policy_identity: 'p', activated: 1, allocation_snapshot_id: 's',
+    created_at: `${X} 00:10:00`,
+    payload_json: JSON.stringify({ opb: { schema_version: 'l4-opb-selection-arms-v3', context_identity: v3Ctx } }),
+  }])
+  const v2Rows: Record<string, unknown>[] = []
+  // 2 signal days × 4 arms × 5 session offsets = 40 rows; newest known_date = 2026-11-25 (= expected_known_date -> lag 0).
+  const day1Known = ['2026-11-19', '2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25']
+  const day2Known = ['2026-11-20', '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-25']
+  for (const [signalDate, knownDates] of [['2026-11-18', day1Known], ['2026-11-19', day2Known]] as const) {
+    for (const arm of v3Arms) {
+      for (let offset = 1; offset <= 5; offset += 1) {
+        v2Rows.push({
+          context_identity: v3Ctx, signal_date: signalDate, arm_digest: arm.digest, session_offset: offset, arm_id: arm.id,
+          schema_version: 'l4-opb-arm-replay-v2', reward_semantic: 'exposure_normalized_market_neutral_daily_v1',
+          row_kind: 'live_context', status: 'complete', known_date: knownDates[offset - 1],
+          arm_piece: 0.004, base_piece: 0.003, market_piece: 0.002, arm_exposure: 0.8, base_exposure: 0.8, delta: 0.001,
+          effective_digest: arm.digest, weights_json: '{}', current_json: '{}', score_source: 'serving',
+          snapshot_id: 's', plan_id: 'p', replay_plan_id: 'rp', consistency: 'ok', payload_checksum: hex('0'), materialized_at: X,
+        })
+      }
+    }
+  }
+  await insertRows(fx.raw.LEARNING_DB, 'l4_opb_arm_replay_v2', v2Rows)
+
+  const body = await endpoint('/v1/opb/ledger', 200, OPB_TTL_S)
+  assert.equal(body.summary.replay_table, 'v2')
+  assert.equal(body.summary.ledger_last_known_date, '2026-11-25')
+  assert.equal(body.summary.lag_trading_days, 0)
+  assert.equal(body.summary.current_context_identity, v3Ctx)
+  assert.equal(body.summary.current_context_rows, 40)
+  assert.equal(body.summary.current_context_signal_days, 2)
+  assert.equal(body.summary.current_context_rows_capped, false)
+  assert.equal(body.summary.current_context_last_known_date, '2026-11-25')
+  assert.equal(body.summary.current_context_lag_trading_days, 0)
 })
 
 test('/v1/models/serving: per model and trading day, a missing day, the 11/19 cutover, today pending', async () => {

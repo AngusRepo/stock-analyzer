@@ -467,6 +467,60 @@
       "summary": "FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab quarterly fundamentals release is blocked",
       "source": "worker/src/lib/finlabFundamentalQuarterly.ts:534",
       "expect": ["未啟用"]
+    },
+    {
+      "id": "strategy-learning-watchdog",
+      "summary": "error strategy-learning recovery run_missing=2026-12-09 then={success strategy-learning recovery date=2026-12-08 reason=run_success root=closed_success}",
+      "source": "worker/src/lib/strategyLearningRecoveryWatchdog.ts:427",
+      "expect": ["2026-12-09 沒有策略學習執行紀錄", "2026-12-08 策略學習已成功"]
+    },
+    {
+      "id": "strategy-learning-watchdog",
+      "summary": "error strategy-learning recovery run_missing=2026-12-09,2026-12-08 run_error=2026-12-07 then={SKIPPED strategy-learning recovery recoverable_run_missing}",
+      "source": "worker/src/lib/strategyLearningRecoveryWatchdog.ts:427-428",
+      "expect": ["2026-12-09、2026-12-08 沒有策略學習執行紀錄", "2026-12-07 策略學習已失敗", "略過"]
+    },
+    {
+      "id": "screener-v2-watchdog",
+      "summary": "status=error screener={success funnel=screener-v2-1795184867-2e31bb69 universe=839 continuation=already_success pipeline_recovery=pipeline_not_error} strategy_learning={error strategy-learning recovery run_missing=2026-12-09 then={success strategy-learning recovery date=2026-12-08 reason=run_success root=closed_success}}",
+      "source": "worker/src/lib/adminTriggerWorkerDomainTasks.ts:465",
+      "expect": ["正式選股已確認", "2026-12-09 沒有策略學習執行紀錄"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=error indicator queue receipt missing past expected_by for 2026-12-09; expected_by=23:00; evening_chain=missing",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:203",
+      "expect": ["2026-12-09", "23:00", "沒有技術指標佇列收據", "晚間流程無紀錄"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=error indicator queue watchdog exhausted (already alerted) for 2026-11-04; run_id=2026-11-04-test",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:227",
+      "expect": ["2026-11-04", "補救次數已用完", "持續紅燈"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=triggered indicator finalizer re-enqueued for 2026-11-04; run_id=2026-11-04-test; recovery=1/6; done=4/4",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:293-294",
+      "expect": ["已重新排入 2026-11-04 技術指標收尾", "第 1/6 次補救"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=error previous_recovery_incomplete indicator finalizer re-enqueued for 2026-11-04; run_id=2026-11-04-test; recovery=2/6; done=4/4",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:293-294",
+      "expect": ["前次補救未完成", "2026-11-04 技術指標收尾", "第 2/6 次補救"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=triggered indicator queue stale shards re-enqueued for 2026-11-04; run_id=2026-11-04-test; recovery=1/6; done=2/4; cursors=2:0,3:0",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:318-319",
+      "expect": ["已重新排入 2026-11-04 停滯的技術指標分片", "第 1/6 次補救"]
+    },
+    {
+      "id": "indicator-queue-watchdog",
+      "summary": "status=error previous_recovery_incomplete indicator queue stale shards re-enqueued for 2026-11-04; run_id=2026-11-04-test; recovery=4/6; done=2/4; cursors=2:0,3:0",
+      "source": "worker/src/lib/indicatorQueueRecovery.ts:318-319",
+      "expect": ["前次補救未完成", "2026-11-04 停滯的技術指標分片", "第 4/6 次補救"]
     }
   ]
 }

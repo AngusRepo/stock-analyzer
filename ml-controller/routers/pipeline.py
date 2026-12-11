@@ -39,6 +39,7 @@ WORKER_AUTH = os.environ.get("STOCKVISION_AUTH_TOKEN", "")
 # Shared module-level Jobs client — the underlying gRPC channel is reusable
 # across requests and lazy-initialised inside the class.
 _jobs_client = CloudRunJobsClient()
+_PIPELINE_RUN_LOCK = asyncio.Lock()
 
 
 class CallbackWorkerError(RuntimeError):
@@ -484,7 +485,8 @@ async def trigger_pipeline_v2(
             "reused_verified_predictions": True})
 
     try:
-        execution = _jobs_client.run_job(env_overrides=env_overrides)
+        async with _PIPELINE_RUN_LOCK:
+            execution = await asyncio.to_thread(_jobs_client.run_job, env_overrides=env_overrides)
     except JobAlreadyRunningError as e:
         raise HTTPException(
             status_code=409,

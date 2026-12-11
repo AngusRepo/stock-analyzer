@@ -94,7 +94,8 @@ def test_compute_snapshot_export_keeps_archived_signals(monkeypatch):
   assert kw['hot_ids']==[2] and a==('2025-01-01','2025-01-02')
   return iter([{'id':1,'stock_id':1,'generated_at':'2025-01-01','prediction_date':'2025-01-01','trade_signal':'BUY','direction_accuracy':0.7,'entry_price':100.,'forecast_data':'{"retained":true}'}])
  monkeypatch.setattr(retention_history,'archived_predictions',cold)
- monkeypatch.setattr(exporter,'_write_compute_snapshot',lambda **kw:kw)
+ from test_dataset_snapshot_streaming_export import CapturingComputeWriter
+ monkeypatch.setattr(exporter,'_open_compute_writer',CapturingComputeWriter)
  # b0fed84d9 added direct MARKET reads (us_market_signals, market_breadth); keep them local like the others.
  def market(sql,params,**kw):
   if 'market_regime_state' in sql:   # the frozen HMM history, up to the end date

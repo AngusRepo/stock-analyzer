@@ -6,6 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 const baseline = readFileSync('domain-migrations/learning/0001_learning_baseline.sql', 'utf8')
 const table = baseline.match(/CREATE TABLE IF NOT EXISTS strategy_spec_registry \([\s\S]*?\n\);/)?.[0]
 const migration = readFileSync('domain-migrations/learning/0078_retire_s12_v2_strategy.sql', 'utf8')
+const overrides = JSON.parse(readFileSync('../tools/d1/overrides.json', 'utf8')) as {
+  probes?: { learning?: Record<string, string> }
+}
 const V2 = 'stock_tech_s12_multitimeframe_smc_reclaim_v2'
 
 function registry(): DatabaseSync {
@@ -21,25 +24,34 @@ function registry(): DatabaseSync {
   return db
 }
 
-test('learning 0078 retires only the S12 v2 candidate, idempotently', () => {
+test('learning 0078 is a no-op that leaves all strategy_spec_registry rows unchanged across repeated runs', () => {
   const db = registry()
-  const before = db.prepare('SELECT * FROM strategy_spec_registry WHERE strategy_id<>? ORDER BY strategy_id').all(V2)
+  const before = db.prepare('SELECT * FROM strategy_spec_registry ORDER BY strategy_id').all()
   db.exec(migration)
-  const v2 = db.prepare('SELECT * FROM strategy_spec_registry WHERE strategy_id=?').get(V2) as Record<string, string>
-  assert.deepEqual([v2.status, v2.owner, v2.owner_type, v2.promotion_status], ['retired', 'retired', 'retired', 'retired'])
-  assert.equal(v2.variant_id, 's12_formal_intraday_snapshot', 'lineage fields stay intact')
-  assert.notEqual(v2.updated_at, '2026-07-28 00:00:00')
-  assert.deepEqual(db.prepare('SELECT * FROM strategy_spec_registry WHERE strategy_id<>? ORDER BY strategy_id').all(V2), before,
-    'no other strategy row changes')
-  const stamped = v2.updated_at
+  const afterFirst = db.prepare('SELECT * FROM strategy_spec_registry ORDER BY strategy_id').all()
+  assert.deepEqual(afterFirst, before, 'first execution must leave every row and updated_at intact')
   db.exec(migration)
-  const again = db.prepare('SELECT updated_at FROM strategy_spec_registry WHERE strategy_id=?').get(V2) as Record<string, string>
-  assert.equal(again.updated_at, stamped, 're-running the migration is a no-op')
-  assert.equal(Number((db.prepare("SELECT COUNT(*) AS n FROM strategy_spec_registry WHERE status <> 'retired'").get() as any).n), 1)
+  const afterSecond = db.prepare('SELECT * FROM strategy_spec_registry ORDER BY strategy_id').all()
+  assert.deepEqual(afterSecond, before, 'second execution must remain an identical no-op')
+  const v2 = db.prepare('SELECT status, promotion_status, updated_at FROM strategy_spec_registry WHERE strategy_id=?').get(V2) as Record<string, string>
+  assert.deepEqual([v2.status, v2.promotion_status, v2.updated_at], ['candidate', 'candidate', '2026-07-28 00:00:00'])
 })
 
-test('learning 0078 is DML only on strategy_spec_registry', () => {
+test('learning 0078 contains exactly one read-only SELECT statement and no write keywords', () => {
   const statements = migration.replace(/--.*$/gm, '').split(';').map((s) => s.trim()).filter(Boolean)
-  assert.equal(statements.length, 1)
-  assert.match(statements[0], /^UPDATE strategy_spec_registry\b/)
+  assert.equal(statements.length, 1, 'expected exactly one SQL statement')
+  assert.match(statements[0], /^SELECT\b/i, 'statement must start with SELECT')
+  assert.doesNotMatch(
+    statements[0],
+    /\b(UPDATE|INSERT|DELETE|ALTER|DROP|CREATE|REPLACE)\b/i,
+    'statement must not contain any write or DDL keywords',
+  )
+})
+
+test('tools/d1/overrides.json probes learning 0078 with SELECT 1 AS ok', () => {
+  assert.equal(
+    overrides.probes?.learning?.['0078_retire_s12_v2_strategy.sql'],
+    'SELECT 1 AS ok',
+    '0078 probe must be the always-true no-op SELECT 1 AS ok',
+  )
 })

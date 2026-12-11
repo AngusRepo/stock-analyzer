@@ -1,5 +1,21 @@
-import { type SellOrderRowForPnl } from './paperOrderAccounting'
-import { P5_LOSS_POLICY, p5LossStreakScale, summarizeP5Stopouts } from './riskChecks/p5Losses'
+import {
+  evaluateBoundedLosses,
+  loadP5Held,
+  loadP5WindowRows,
+  p5WindowSessions,
+  type P5LossGuardPolicy,
+} from './riskChecks/p5Losses'
+
+export { p5WindowSessions }
+
+export interface P5RecoveryCircuit {
+  positionScales?: unknown
+  lossGuard?: P5LossGuardPolicy
+}
+
+export interface P5RecoveryWindow {
+  sessions: string[]
+}
 
 export interface P5RecoveryRequest {
   request_id: string
@@ -15,7 +31,12 @@ export interface P5RecoveryRequest {
 
 const evidenceFields = ['request_id', 'incident_ref', 'repair_version', 'validation_ref', 'validation_sha256', 'approved_by'] as const
 
-export async function previewP5Recovery(db: D1Database, accountId: number, circuit?: { positionScales?: unknown }) {
+export async function previewP5Recovery(
+  db: D1Database,
+  accountId: number,
+  circuit: P5RecoveryCircuit,
+  window?: P5RecoveryWindow,
+) {
   const anchor = await db.prepare(`SELECT
     COALESCE((SELECT MAX(id) FROM paper_orders WHERE account_id=?),0) AS last_order_id,
     COALESCE((SELECT MAX(id) FROM paper_orders WHERE account_id=? AND side='sell'),0) AS cutoff_sell_id,
@@ -25,22 +46,37 @@ export async function previewP5Recovery(db: D1Database, accountId: number, circu
       last_order_id: number; cutoff_sell_id: number; previous_rearm_id: number; active_cutoff_sell_id: number
     }>()
   if (!anchor) throw new Error('p5_recovery_anchor_unavailable')
-  const rows = await db.prepare(`SELECT price, shares, commission, tax, note FROM paper_orders
-    WHERE account_id=? AND side='sell' AND id>? AND id<=? ORDER BY id DESC LIMIT 5`)
-    .bind(accountId, anchor.active_cutoff_sell_id, anchor.cutoff_sell_id).all<SellOrderRowForPnl>()
-  const summary = summarizeP5Stopouts(rows.results ?? [])
-  const p5Triggered = summary.total >= 3 && summary.losses >= 3
+  if (!circuit?.lossGuard) throw new Error('p5_recovery_loss_guard_missing')
+  if (!window?.sessions?.length) throw new Error('p5_recovery_window_sessions_required')
+  const rows = await loadP5WindowRows(db, accountId, window, { maxSellId: anchor.cutoff_sell_id })
+  const held = await loadP5Held(db, accountId)
+  const evidence = evaluateBoundedLosses(rows, held, window.sessions, circuit.lossGuard)
+  if (rows.length === 1000) throw new Error('p5_window_coverage_limit')
   return {
-    account_id: accountId, ...anchor, summary,
-    policy: P5_LOSS_POLICY,
+    account_id: accountId, ...anchor,
+    rule: 'loss_guard_window' as const,
+    summary: {
+      losses: evidence.losses,
+      total: evidence.total,
+      ageSessions: evidence.ageSessions,
+      channel: evidence.channel,
+      netPnl: evidence.netPnl,
+    },
+    policy: 'circuit.lossGuard',
     p5_halted: false,
-    p5_triggered: p5Triggered,
-    position_scale: p5Triggered ? p5LossStreakScale(circuit) : 1,
+    p5_triggered: evidence.triggered,
+    position_scale: evidence.triggered ? circuit.lossGuard.scale : 1,
   }
 }
 
 /** Operator attests reviewed repair evidence; this is not an automated NAV/model approval. */
-export async function applyP5Recovery(db: D1Database, accountId: number, request: P5RecoveryRequest) {
+export async function applyP5Recovery(
+  db: D1Database,
+  accountId: number,
+  request: P5RecoveryRequest,
+  circuit: P5RecoveryCircuit,
+  window?: P5RecoveryWindow,
+) {
   for (const field of evidenceFields) {
     if (typeof request[field] !== 'string' || !request[field].trim() || request[field].length > 1000) {
       throw new Error('p5_recovery_missing_or_invalid_evidence:' + field)
@@ -61,7 +97,7 @@ export async function applyP5Recovery(db: D1Database, accountId: number, request
     if (!columns.every((key, i) => existing[key] === values[i])) throw new Error('p5_recovery_request_id_conflict')
     return { written: false, receipt: existing }
   }
-  const preview = await previewP5Recovery(db, accountId)
+  const preview = await previewP5Recovery(db, accountId, circuit, window)
   // Optional operator acknowledgement can reset the sizing epoch, not a hard halt.
   if (!preview.p5_triggered) throw new Error('p5_recovery_not_triggered')
   if (preview.last_order_id !== request.last_order_id || preview.cutoff_sell_id !== request.cutoff_sell_id

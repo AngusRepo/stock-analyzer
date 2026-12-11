@@ -23,13 +23,14 @@ def test_external_evidence_materializer_uses_dynamic_recommendation_date() -> No
     assert '"2026-05-18"' not in source
 
 
-def test_external_evidence_materializer_has_gdelt_global_fallback() -> None:
+def test_external_evidence_materializer_uses_gdelt_raw_gkg_files() -> None:
     source = (ROOT / "tools" / "materialize_external_evidence_once.py").read_text(encoding="utf-8")
 
-    assert "fallback_queries" in source
-    assert '"Taiwan stock market" OR TAIEX' in source
-    assert '"global market risk" OR "US dollar" OR VIX' in source
-    assert "market_risk_context" in source
+    assert "fetch_gdelt_raw_gkg_events" in source
+    assert "build_gdelt_status_d1_row" in source
+    assert '"accepted": 0' in source
+    assert "fetch_gdelt_doc_events" not in source
+    assert "api.gdeltproject.org/api/v2/doc/doc" not in source
 
 
 def test_external_evidence_controller_route_is_daily_materializer_entrypoint() -> None:

@@ -182,6 +182,36 @@ def mutation_gate(at: datetime, *, observed_at: str, deadline: datetime | None, 
         raise RuntimeError('job_time_left_below_mutation_budget')
 
 
+def require_worker_not_behind(source: Path, worker_sha: str | None, release_sha: str) -> None:
+    """E9-d: the Worker goes first or with the release. The live Worker must run the release commit,
+    a descendant of it, or an ancestor whose Worker inputs (tools/deploy_units.py) equal the
+    release's; otherwise the controller and Modal would run ahead of the Worker they call."""
+    if isinstance(worker_sha, str) and re.fullmatch('[0-9a-f]{40}', worker_sha):
+        if worker_sha == release_sha:
+            return
+    else:
+        raise RuntimeError('worker_live_source_unknown')
+    if subprocess.run(['git', '-C', str(source), 'cat-file', '-e', worker_sha + '^{commit}'],
+                      capture_output=True, timeout=60).returncode != 0:
+        raise RuntimeError('worker_live_source_not_in_clone:' + worker_sha[:12])
+
+    def ancestor(old, new):
+        return subprocess.run(['git', '-C', str(source), 'merge-base', '--is-ancestor', old, new],
+                              capture_output=True, timeout=60).returncode == 0
+    if ancestor(release_sha, worker_sha):
+        return
+    if not ancestor(worker_sha, release_sha):
+        raise RuntimeError('worker_live_source_not_on_release_history:' + worker_sha[:12])
+    from deploy_units import UNITS, UNIT_SHARED, in_unit, outside_inputs, touched_units
+    changed = subprocess.check_output(['git', '-C', str(source), 'diff', '--name-only', worker_sha, release_sha],
+                                      timeout=60).decode('utf-8').splitlines()
+    if touched_units(changed, source)['worker']:
+        worker_inputs = UNIT_SHARED['worker'] | {UNITS['worker'][1]} | outside_inputs('worker', source)
+        matched = [path for path in changed if path in worker_inputs or in_unit('worker', path)][:5]
+        raise RuntimeError(f'worker_behind_release_deploy_worker_first:{worker_sha[:12]}..{release_sha[:12]}:'
+                           + ','.join(matched))
+
+
 def bootstrap_anchor_digest(reference: dict) -> str:
     return sha(json.dumps(reference, sort_keys=True, separators=(',', ':')).encode('utf-8'))
 
@@ -451,13 +481,26 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         raise RuntimeError('resume_requires_exact_pre_modal_failed_stage')
     if not resume_staged and (OUT / 'controller-release.json').exists():
         raise RuntimeError('release_attempt_exists_reconcile_before_rerun')
-    from runtime_context import GC, PROJECT, kv_available, load_environment, request, worker
+    from runtime_context import GC, HEALTH_RETRY_LIMIT, HealthReads, PROJECT, kv_available, load_environment, request, worker
     from release_guard import compare, inventory
     from release_idle import inspect as idle_inspect
     from verify_prebuilt_release import verify
     from verify_cloud_run_release import (paper_final_summary, read_paper_runtime, verify_health,
                                           verify_paper_runtime, verify_traffic)
     import modal
+
+    health_reads = HealthReads(HEALTH_RETRY_LIMIT)
+
+    def read_health(fetch, code, *, reads=None):
+        reader = health_reads if reads is None else reads
+        before_count = len(reader.records)
+        try:
+            return reader.require_200(fetch, code)
+        finally:
+            if len(reader.records) > before_count:
+                if reader is not health_reads:
+                    health_reads.records.extend(reader.records[before_count:])
+                save('health-reads.json', health_reads.records)
 
     def gc(*argv):
         return subprocess.check_output([GC, *argv, '--project=' + PROJECT], timeout=600)
@@ -545,10 +588,9 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         save('staged-resume-reconciliation.json', dict(status='PASS', original_spec_sha256=baseline_hash,
              exact_original_spec_reconstructed=True, reused_revision=failed_stage['revision'], image_rebuilt=False,
              models_invoked=0, chain_dispatched=False))
-    worker_before = worker('/api/health')
-    if worker_before['http_status'] != 200:
-        raise RuntimeError('worker_health_unavailable')
-    worker_provenance = worker_before['body']['provenance']
+    worker_before = read_health(lambda timeout: worker('/api/health', timeout=timeout), 'worker_health_unavailable')
+    worker_provenance = worker_before['provenance']
+    require_worker_not_behind(source, worker_provenance.get('sourceSha'), packet['source_sha'])
     if admission['new_key'] != packet['grant_key'] or admission.get('approval_checksum') != packet['grant_approval_checksum']:
         raise RuntimeError('admission_packet_mismatch')
     sys_path_entry = str(source / 'ml-controller')
@@ -653,8 +695,8 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                     live_paper_authority(result, serving['override'])
             else:
                 paper(serving['url'], label)
-        current_worker = worker('/api/health')
-        if current_worker['http_status'] != 200 or current_worker['body'].get('provenance') != worker_provenance:
+        current_worker = read_health(lambda timeout: worker('/api/health', timeout=timeout), 'worker_health_unavailable')
+        if not isinstance(current_worker, dict) or current_worker.get('provenance') != worker_provenance:
             raise RuntimeError('concurrent_worker_change')
 
     def boundary(label, idle=True, wait=timedelta(0)):
@@ -859,7 +901,8 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         verify_traffic(staged_snapshot, rollback['service_revision'])
         candidate = next(row['url'] for row in staged_snapshot['status']['traffic']
             if row.get('revisionName') == revision and row.get('tag') == tag)
-        verify_health(request(candidate + '/health')['body'], expected_health)
+        verify_health(read_health(lambda timeout: request(candidate + '/health', timeout=timeout),
+                                  'controller_health_unavailable:candidate'), expected_health)
         paper(candidate, 'candidate', 'candidate-paper.json')
         accept_own_change({'services/ml-controller'})
         boundary('before-modal')
@@ -920,7 +963,8 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
         assert_source_only(before, live_after, 'service', image, updates)
         verify_traffic(live_after, revision)
         staged_snapshot = live_after
-        verify_health(request(live_after['status']['url'] + '/health')['body'], expected_health)
+        verify_health(read_health(lambda timeout: request(live_after['status']['url'] + '/health', timeout=timeout),
+                                  'controller_health_unavailable:live'), expected_health)
         paper(live_after['status']['url'], 'live', 'live-paper.json')
         serving.update(url=live_after['status']['url'], override=None)
         accept_own_change({'services/ml-controller'})
@@ -1000,7 +1044,10 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
                 verify_traffic(restored, rollback['service_revision'])
                 serving_revision = 'ml-controller-' + suffix + '-rb'
                 restored = serve_restored_revision(gc, service, serving_revision)
-                verify_health(request(restored['status']['url'] + '/health')['body'],
+                from runtime_context import HEALTH_ROLLBACK_RETRY_LIMIT
+                verify_health(read_health(lambda timeout: request(restored['status']['url'] + '/health', timeout=timeout),
+                                          'controller_health_unavailable:restored',
+                                          reads=HealthReads(HEALTH_ROLLBACK_RETRY_LIMIT)),
                               {'sourceSha': rollback['service_source'].get('STOCKVISION_SOURCE_SHA')})
                 reverted.append('service-template')
             # Remove only this attempt's tag; preserve the previously observed
@@ -1033,3 +1080,165 @@ def rollout(*, source: Path, out: Path, build_dir: Path, admission_dir: Path, pr
             post = dict(status='unknown', mismatches=[], read_errors=[dict(component='post-rollback-state',
                         error_type=type(exc).__name__, reason=str(exc)[:160])])
         raise close_failed_rollout(receipt, errors=errors, reverted=reverted, post=post, grant_staged=grant_staged) from None
+
+
+STRATEGY_MINING_APP = 'stockvision-strategy-mining'
+MODAL_APPS = {
+    'stockvision-ml': 'modal_app.py',
+    STRATEGY_MINING_APP: 'modal_strategy_mining_app.py',
+}
+STRATEGY_DEPLOY_TIMEOUT = timedelta(seconds=2400)
+STRATEGY_VERIFY_RESERVE = timedelta(minutes=15)
+STRATEGY_MIN_WINDOW = timedelta(minutes=5)
+
+
+def deploy_strategy_mining(
+    *,
+    source: Path,
+    out: Path,
+    packet: dict,
+    python: str,
+    deadline: datetime | None,
+    publish=None,
+    run=subprocess.run,
+    history=None,
+    provenance=None,
+    clock=lambda: datetime.now(timezone.utc),
+    sleep=time.sleep,
+) -> dict:
+    """Deploy the research-only strategy-mining Modal app after a verified controller rollout.
+
+    Never raises Exception: failures are recorded durably in rollout/strategy-mining-release.json
+    so the verified controller release is never rolled back and Verify still seals current.json.
+    """
+    out = Path(out)
+    source = Path(source)
+    receipt_path = out / 'strategy-mining-release.json'
+
+    def _now_iso() -> str:
+        try:
+            return clock().isoformat()
+        except Exception:
+            return now()
+
+    def _save_receipt(payload: dict) -> None:
+        out.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        if publish is not None:
+            try:
+                publish(receipt_path)
+            except Exception as exc:
+                print(f'::warning::receipt copy failed for strategy-mining-release.json: {type(exc).__name__}',
+                      flush=True)
+
+    receipt: dict = {
+        'app': STRATEGY_MINING_APP,
+        'source_sha': packet.get('source_sha') if isinstance(packet, dict) else None,
+        'status': 'failed',
+    }
+    try:
+        source_sha = packet['source_sha']
+        expected = dict(
+            schema_version='stockvision-modal-deployment-provenance-v1',
+            source_sha=source_sha,
+            tree_sha=packet['tree'],
+            source_branch=packet['branch'],
+            scheduler_manifest_sha256=packet['scheduler_sha256'],
+        )
+        timeout_s = STRATEGY_DEPLOY_TIMEOUT.total_seconds()
+        if deadline is not None:
+            available = (deadline - clock() - STRATEGY_VERIFY_RESERVE).total_seconds()
+            if available < STRATEGY_MIN_WINDOW.total_seconds():
+                receipt.update(
+                    status='skipped_insufficient_job_time',
+                    remaining_seconds=max(0, int(available)),
+                    completed_at=_now_iso(),
+                )
+                _save_receipt(receipt)
+                return receipt
+            timeout_s = min(timeout_s, available)
+
+        def default_history():
+            raw = subprocess.check_output(
+                [python, '-m', 'modal', 'app', 'history', STRATEGY_MINING_APP, '--json'],
+                text=True,
+                timeout=60,
+            )
+            return json.loads(raw)
+
+        def default_provenance():
+            import modal
+            return modal.Function.from_name(STRATEGY_MINING_APP, 'deployment_provenance').remote()
+
+        history_fn = history or default_history
+        provenance_fn = provenance or default_provenance
+
+        before_rows = history_fn()
+        previous_version = before_rows[0].get('Version') if before_rows else None
+        receipt.update(
+            status='deploying',
+            previous_version=previous_version,
+            started_at=_now_iso(),
+        )
+        _save_receipt(receipt)
+
+        updates = dict(zip(SOURCE_KEYS, (source_sha, packet['tree'], packet['branch'], packet['scheduler_sha256'])))
+        env = {**os.environ, **updates, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
+        for secret_key in ('FINLAB_API_KEY', 'FINLAB_REFRESH_TOKEN', 'FINLAB_SESSION_ID'):
+            env.pop(secret_key, None)
+
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / 'strategy-mining-deploy.log').open('w', encoding='utf-8') as log:
+            result = run(
+                [python, '-m', 'modal', 'deploy', '--tag', source_sha, '--strategy', 'rolling',
+                 MODAL_APPS[STRATEGY_MINING_APP]],
+                cwd=source / 'ml-service',
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=timeout_s,
+            )
+        if result.returncode:
+            raise RuntimeError('strategy_mining_deploy_failed')
+
+        after_rows = history_fn()
+        if not after_rows:
+            raise RuntimeError('strategy_mining_history_empty')
+        latest = after_rows[0]
+        modal_version = latest.get('Version')
+        if latest.get('Tag') != source_sha:
+            raise RuntimeError('strategy_mining_tag_mismatch')
+        if not modal_version or modal_version == previous_version:
+            raise RuntimeError('strategy_mining_version_unchanged')
+
+        actual = None
+        for attempt in range(8):
+            actual = provenance_fn()
+            if actual == expected:
+                break
+            if attempt < 7:
+                sleep(3)
+        else:
+            raise RuntimeError('strategy_mining_provenance_mismatch')
+
+        receipt.update(
+            status='verified',
+            modal_version=modal_version,
+            previous_version=previous_version,
+            provenance=actual,
+            completed_at=_now_iso(),
+        )
+        _save_receipt(receipt)
+        return receipt
+    except Exception as exc:
+        receipt.update(
+            status='failed',
+            error_type=type(exc).__name__,
+            error=str(exc)[:160],
+            failed_at=_now_iso(),
+        )
+        try:
+            _save_receipt(receipt)
+        except Exception:
+            pass
+        return receipt

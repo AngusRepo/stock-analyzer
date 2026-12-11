@@ -609,7 +609,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         precheck = await challenger_block_precheck(manifest, through=through, bucket_name=str(getattr(bucket, "name", "") or ""))
         if precheck["status"] != "ok":
             # Not an answer about the prep (Wei 11/29): nothing is sealed or dispatched, the job ends in
-            # error (oof_lifecycle_failed:r33_block_precheck_unavailable), and the rerun prechecks again.
+            # error (r33_monthly_candidate_failed:r33_block_precheck_unavailable), and the rerun prechecks again.
             return {**base, "status": "failed", "reason": BLOCK_PRECHECK_UNAVAILABLE, "block_precheck": precheck,
                     "full_fit_dispatch": {"status": "not_dispatched", "reason": BLOCK_PRECHECK_UNAVAILABLE},
                     "training_dispatched": False}

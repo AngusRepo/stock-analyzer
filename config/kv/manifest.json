@@ -9,6 +9,15 @@
         "alphaFramework.allocation.opbArmPrior"
       ],
       "fields": {
+        "circuit.maxPositionPct": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "[0.01, 0.50]",
+          "default": 0.08,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "Single-position maximum portfolio weight limit (Wei 10/28 NEW-H1e, Card #132 Q1=A Phase 1). Owned by human risk policy: removed from Optuna search spaces (optuna_risk_params, optuna_l2_sensitivity RISK_OWNER_PATHS) and stripped by optunaConfigMerge on any Optuna push. Stays in trading:config.circuit for Phase 1 so the Paper grant config identity is unchanged; KV migration to trading:risk_config happens in Phase 2 (#589)."
+        },
         "circuit.lossGuard": {
           "owner": "trading:config",
           "type": "object",
@@ -16,7 +25,17 @@
           "optional": true,
           "default_owner": "none: absent keeps the legacy latest-five-sells P5 rule (worker/src/lib/riskChecks/p5Losses.ts)",
           "optuna": false,
-          "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Scale owner: with lossGuard set, the P5 scale is owned by lossGuard.scale; circuit.positionScales.lossStreak only serves the legacy branch (no lossGuard) and the p5Recovery preview, and is removed at the next re-pin."
+          "note": "P5 loss-count window (Worker riskChain.ts / riskChecks/p5Losses.ts evaluateBoundedLosses; validated by validateTradingConfig and, before the cutover writes KV, ml-controller r33_switch.validate_loss_guard). Written by the 12/7 R33 cutover (CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS, Wei 2026-12-02: lookbackSessions 20, releaseAfterSessions 10, channel stopouts, minimumClosedTrades 3, maximumClosedTrades 5, scale 0.5, minimumLossValue 0; tools/r33_cutover_config_changes_20261207.json), which also removes the retired alphaFramework.riskOverlay.liquidityLowVolume and extremeVolSkipConfidenceMin. Part of the Paper grant config identity: change it only through a grant re-pin. Not in any Optuna or GA search space. Sole P5 scale owner (required in Paper scope by validateTradingConfig; legacy P5 branch removed in #242/#588 Phase 2; circuit.positionScales.lossStreak ignored and removed via l4-policy-circuit-scales-change-v1)."
+        },
+        "circuit.positionScales": {
+          "owner": "trading:config",
+          "type": "object",
+          "range": "highVol (0, 1]; severeHighVol (0, 1]; momentumZone.{RED,YELLOW} (0, 1]",
+          "optional": true,
+          "default_owner": "none: never defaulted (worker/src/lib/circuitPositionScales.ts)",
+          "written_by": "tools/activate_l4_policy.py prepare-circuit-scales (l4-policy-circuit-scales-change-v1 removes retired lossStreak)",
+          "optuna": false,
+          "note": "Relative circuit position scales for P3 (highVol/severeHighVol), P4 (highVol/severeHighVol), and P6 (momentumZone.{RED,YELLOW}). Phase 2 (#242/#588) removes lossStreak from the interface and ignores it during transition until l4-policy-circuit-scales-change-v1 deletes it from KV; P5 scale is solely owned by circuit.lossGuard.scale. Part of the Paper grant config identity; not in any Optuna or GA search space."
         },
         "fees.commissionDiscountFactor": {
           "owner": "trading:config",
@@ -284,6 +303,16 @@
       "digest": "b1f9c64776dd812431ed935af7aae4a3070a8238fbfade134da2a8dd8d937dd0",
       "runtime_owned": [],
       "fields": {
+        "portfolio.drawdownHalt": {
+          "owner": "trading:risk_config",
+          "type": "number",
+          "range": "(trading:config.circuit.drawdownScaleStart, 1)",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/activate_l4_policy.py prepare-drawdown-halt (l4-policy-drawdown-halt-owner-move-v1)",
+          "note": "P1 30-day rolling drawdown halt threshold (distinct from P9 intradayDrawdownHalt; Wei 10/28 NEW-H1e, Card #589 Phase 2). Read by Worker worker/src/lib/riskChecks/p1Mdd.ts (resolveDrawdownHalt) and controller ml-controller/services/position_risk_owner.py (resolve_drawdown_halt -> backtest_engine.py & routers/optuna.py run_risk_params). KV-owned with no program default; transition fallback reads trading:config.circuit.drawdownHalt until KV activation completes. Not in any Optuna or GA search space."
+        },
         "portfolio.regimeConfirmSessions": {
           "owner": "trading:risk_config",
           "type": "integer",

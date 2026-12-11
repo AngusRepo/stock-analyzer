@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { runPortfolioChecks } from './riskChain'
+import { resolveDrawdownHalt } from './riskChecks/p1Mdd'
 import { captureL4AccountContext } from './l4AccountContext'
 import { buildPortfolioDeRiskPlan } from './portfolioDeRisk'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -43,9 +44,15 @@ const at = (f: Fixture, tw: string) => { f.ports.nowMs = Date.parse(`2026-09-14T
 const chain = async (f: Fixture) => (await withPaperExecutionScope(f.ports, () =>
   runPortfolioChecks({ paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB },
     f.cfg, f.env.KV, deps))).result
+let stopSeq = 0
 function losingStop(f: Fixture, createdAtUtc: string) {
+  stopSeq += 1
   f.sqls.paper.prepare(`INSERT INTO paper_orders(account_id,symbol,side,shares,price,total_cost,note,created_at)
-    VALUES(1,'9999','sell',1,20,20,?,?)`).run(JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop' }), createdAtUtc)
+    VALUES(1,?,'sell',1,20,20,?,?)`).run(
+    String(9000 + stopSeq),
+    JSON.stringify({ realized_pnl: -100, exit_category: 'hard_stop', entry_date: '2026-08-20' }),
+    createdAtUtc,
+  )
 }
 
 test('M1: a P3 market restriction is already in the level target and does not scale E again', async () => {
@@ -73,7 +80,8 @@ test('B1: a deeper P1 drawdown never raises E, through the halt', async () => {
           VALUES(1,?,?,0,?,0,0)`).run(date, nav, nav)
       const r = await chain(f)
       exposures.push([drawdown, r.targetExposurePct as number])
-      if (drawdown > f.cfg.circuit.drawdownHalt) {
+      const halt = resolveDrawdownHalt(f.cfg.circuit, RISK_CONFIG_FIXTURE.portfolio).value
+      if (drawdown > halt) {
         assert.equal(r.halt, true)
         assert.equal(r.exposureInputs?.P1, f.cfg.circuit.mddMultFloor)
         assert.equal(r.targetExposurePct, P.greenTargetExposure * f.cfg.circuit.mddMultFloor)
@@ -217,4 +225,53 @@ test('P7 shrinks only the new-buy name cap; E and the de-risk target do not move
   const plan = buildPortfolioDeRiskPlan({ totalPortfolio: 1e6, targetExposure: E, minTradeValue: 30_000,
     holdings: [{ symbol: '2330', shares: Math.floor(E * 1e6 / 100), price: 100, weakness: 1 }] })
   assert.equal(plan.required, false)
+})
+
+// 12/10: the L4 account read ran P7's cohort SQL on the learning DB while the evening decision grid was being
+// written and timed out the pipeline; on 12/09 a P7 D1 error halted the whole plan (exposure_cap 0). The account
+// uses only halt and E, so it skips P7 entirely; the new-buy sizers keep P7 and its fail-closed halt.
+test('the L4 account read skips P7: a P7 failure halts new-buy sizing but not the plan', async () => {
+  const f = l4NativeFixture()
+  try {
+    seedRisk(f)
+    f.sqls.learning.exec('DROP TABLE active8_ensemble_pointer_v1') // any P7 query now throws
+    at(f, '08:00:00')
+    const sizing = await chain(f)
+    assert.equal(sizing.halt, true, 'new-buy sizers still fail closed on P7')
+    assert.ok(sizing.triggeredLayers.includes('P7'), JSON.stringify(sizing.triggeredLayers))
+    const account = (await withPaperExecutionScope(f.ports, () =>
+      runPortfolioChecks({ paper: f.env.PAPER_DB, core: f.env.CORE_DB, market: f.env.MARKET_DB, learning: f.env.LEARNING_DB },
+        f.cfg, f.env.KV, deps, { newBuyScale: false }))).result
+    assert.equal(account.halt, false)
+    assert.ok(!account.triggeredLayers.includes('P7'), JSON.stringify(account.triggeredLayers))
+    assert.equal(account.newBuyNameScale, undefined)
+    assert.equal(account.targetExposurePct, P.greenTargetExposure)
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    assert.equal(ctx.risk_limits.buys_halted, false)
+    assert.equal(ctx.risk_limits.exposure_cap, P.greenTargetExposure)
+  } finally { f.close() }
+})
+
+// Wei 12/11: 12/10 the P7 check hit "D1 DB is overloaded", failed closed (halt), and the L4 account context sealed
+// exposure_cap 0 / name_cap 0, so the plan sold every holding. A fail-closed halt must only stop new buys: the plan
+// keeps E (red 0.20 here) and the E-share name_cap, and buys_halted forbids every increase.
+test('a fail-closed risk-data halt stops new buys but keeps E and the name cap (no liquidation)', async () => {
+  const f = l4NativeFixture()
+  try {
+    seedRisk(f, 'red', 70)
+    seedP7(f)
+    // The account read skips P7 (#541), so the halt comes from a layer it still runs: P6 fails closed here.
+    f.sqls.market.exec('DROP TABLE screener_momentum_snapshots')
+    at(f, '08:00:00')
+    const r = await chain(f)
+    assert.equal(r.halt, true)
+    assert.ok(r.haltReasons.some((x) => x.startsWith('[P6] P6 risk check unavailable')), JSON.stringify(r.haltReasons))
+    assert.equal(r.targetExposurePct, P.redTargetExposure, 'a fail-closed halt states no scale and stays out of E')
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
+    const single = RISK_CONFIG_FIXTURE.position.maxSingleNamePct
+    assert.equal(ctx.risk_limits.buys_halted, true)
+    assert.equal(ctx.risk_limits.exposure_cap, P.redTargetExposure)
+    assert.ok(Math.abs(ctx.risk_limits.name_cap - Math.min(single, single / P.greenTargetExposure * P.redTargetExposure)) < 1e-12,
+      String(ctx.risk_limits.name_cap))
+  } finally { f.close() }
 })

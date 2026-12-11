@@ -71,7 +71,7 @@ def test_main_before_recommendations_writes_evidence_but_reports_awaiting(monkey
         if "AS quality_rows" in text:
             return [{"quality_rows": 3}]
         if text.startswith("SELECT COUNT(*) AS n FROM theme_signals"):
-            return [{"n": 2}]  # official twse_disposition + GDELT status row, as on 11/26
+            return [{"n": 1}]  # official twse_disposition only (GDELT failure status is accepted=0, not a theme signal)
         writes.extend(re.findall(r"INSERT INTO (\w+)", text))
         return []
 

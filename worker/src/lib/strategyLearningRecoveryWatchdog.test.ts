@@ -141,6 +141,14 @@ function watchdogFixture() {
     }),
   }
   const values = new Map<string, string>()
+  const seedHolidaySchedule = (year: number) => {
+    values.set(
+      `market:twse_holiday_schedule:v2:${year}`,
+      JSON.stringify({ schemaVersion: 'twse-holiday-schedule-v2', dates: [`${year}-01-01`] }),
+    )
+  }
+  seedHolidaySchedule(2026)
+  seedHolidaySchedule(new Date(Date.now() + 8 * 3600_000).getUTCFullYear())
   const kv = {
     get: async (key: string, type?: unknown) => {
       const value = values.get(key) ?? null
@@ -163,13 +171,39 @@ function watchdogFixture() {
     const updatedAgoMinutes = Number(row.updated_ago_minutes ?? 1)
     delete row.updated_ago_minutes
     const columns = Object.keys(row)
-    sql.prepare(`INSERT INTO strategy_learning_runs (${columns.join(',')}, updated_at) VALUES (${columns.map(() => '?').join(',')}, datetime('now', ?))`)
+    sql.prepare(`INSERT OR REPLACE INTO strategy_learning_runs (${columns.join(',')}, updated_at) VALUES (${columns.map(() => '?').join(',')}, datetime('now', ?))`)
       .run(...(Object.values(row) as any[]), `-${updatedAgoMinutes} minutes`)
+    sql.prepare(`DELETE FROM pipeline_stage_runs WHERE business_date=? AND stage='post_verify_chain'`).run(businessDate)
     sql.prepare(`INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status) VALUES (?, 'post_verify_chain', ?, 'running')`).run(businessDate, `run-${businessDate}`)
+  }
+  const insertSuccess = (businessDate: string) => {
+    insertRun(businessDate, {
+      status: 'success',
+      policy_closure_status: 'materialized',
+      completed_at: `${businessDate} 07:30:00`,
+      policy_closure_completed_at: `${businessDate} 07:30:00`,
+      updated_ago_minutes: 60,
+    })
+    sql.prepare(`UPDATE pipeline_stage_runs SET status='success' WHERE business_date=? AND stage='post_verify_chain'`).run(businessDate)
+  }
+  const seedOtherDueSuccess = (todayOverride?: string) => {
+    const todayStr = todayOverride ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+    let cursor = new Date(`${todayStr}T00:00:00Z`)
+    let count = 0
+    while (count < 4) {
+      cursor = new Date(cursor.getTime() - 86_400_000)
+      const dow = cursor.getUTCDay()
+      if (dow === 0 || dow === 6) continue
+      const iso = cursor.toISOString().slice(0, 10)
+      if (values.has(`holiday:${iso}`)) continue
+      count += 1
+      const existing = sql.prepare(`SELECT 1 FROM strategy_learning_runs WHERE business_date=?`).get(iso)
+      if (!existing) insertSuccess(iso)
+    }
   }
   const countKey = (businessDate: string) => `strategy-learning:watchdog-deferred-dispatches:${businessDate}:run-${businessDate}`
   const logged = (businessDate: string) => JSON.parse(values.get(`scheduler:run:strategy-learning-watchdog:${businessDate}`) ?? 'null')
-  return { sql, env, values, sent, date, insertRun, countKey, logged }
+  return { sql, env, values, sent, date, insertRun, insertSuccess, seedOtherDueSuccess, seedHolidaySchedule, countKey, logged }
 }
 
 const STAGE_FAILED = 'strategy_learning_finalizer_stage_failed:before_promotion:D1 DB is overloaded'
@@ -178,6 +212,7 @@ test('a queued run without a deferred finalizer failure resumes immediately and 
   const f = watchdogFixture()
   const day = f.date(-1)
   f.insertRun(day, { updated_ago_minutes: 0 })
+  f.seedOtherDueSuccess()
   const summary = await runStrategyLearningRecoveryWatchdog(f.env)
   assert.match(summary, /^triggered strategy-learning recovery .*reason=queued_without_lease/)
   assert.equal(f.sent.length, 1)
@@ -189,19 +224,20 @@ test('deferred failures: first dispatch is immediate, the next waits 20 minutes 
   const f = watchdogFixture()
   const day = f.date(-1)
   f.insertRun(day, { last_error: STAGE_FAILED, updated_ago_minutes: 1 })
+  f.seedOtherDueSuccess()
   assert.match(await runStrategyLearningRecoveryWatchdog(f.env), /^triggered .*deferred_dispatch=1\/6/)
   assert.equal(f.values.get(f.countKey(day)), '1')
   assert.equal(f.sent.length, 1)
 
   f.values.delete(`strategy-learning:watchdog-dispatch:${day}:run-${day}`)
-  f.sql.prepare(`UPDATE strategy_learning_runs SET updated_at=datetime('now', '-10 minutes')`).run()
+  f.sql.prepare(`UPDATE strategy_learning_runs SET updated_at=datetime('now', '-10 minutes') WHERE business_date=?`).run(day)
   const waiting = await runStrategyLearningRecoveryWatchdog(f.env)
   assert.match(waiting, /^running strategy-learning recovery .*reason=deferred_backoff next_due=\d{4}-\d{2}-\d{2}T/)
   assert.equal(classifySchedulerSummary(waiting), 'running')
   assert.equal(f.sent.length, 1, 'backoff must not dispatch')
   assert.equal(f.values.get(f.countKey(day)), '1')
 
-  f.sql.prepare(`UPDATE strategy_learning_runs SET updated_at=datetime('now', '-21 minutes')`).run()
+  f.sql.prepare(`UPDATE strategy_learning_runs SET updated_at=datetime('now', '-21 minutes') WHERE business_date=?`).run(day)
   assert.match(await runStrategyLearningRecoveryWatchdog(f.env), /^triggered .*deferred_dispatch=2\/6/)
   assert.equal(f.sent.length, 2)
   assert.equal(f.values.get(f.countKey(day)), '2')
@@ -247,6 +283,7 @@ test('no date is dispatched while another date holds a live lease, even with the
   const newer = f.date(-1)
   f.insertRun(older, { last_error: STAGE_FAILED, updated_ago_minutes: 600 })
   f.insertRun(newer, { status: 'running', lease_owner: 'live', last_error: null })
+  f.seedOtherDueSuccess()
   f.sql.prepare(`UPDATE strategy_learning_runs SET lease_expires_at=datetime('now', '+10 minutes') WHERE business_date=?`).run(newer)
   for (const options of [{}, { overrideBackoff: true }]) {
     const summary = await runStrategyLearningRecoveryWatchdog(f.env, undefined, options)
@@ -297,10 +334,13 @@ test('an expired leftover lease on another date does not block dispatch', async 
   const newer = f.date(-1)
   f.insertRun(older, { updated_ago_minutes: 30 })
   f.insertRun(newer, { lease_owner: 'gone' })
+  f.seedOtherDueSuccess()
   f.sql.prepare(`UPDATE strategy_learning_runs SET lease_expires_at=datetime('now', '-1 minutes') WHERE business_date=?`).run(newer)
   assert.match(await runStrategyLearningRecoveryWatchdog(f.env), new RegExp(`^triggered strategy-learning recovery date=${older} `))
   f.sql.prepare(`UPDATE strategy_learning_runs SET lease_expires_at=datetime('now', '+5 minutes') WHERE business_date=?`).run(newer)
   f.values.clear()
+  f.seedHolidaySchedule(2026)
+  f.seedHolidaySchedule(new Date(Date.now() + 8 * 3600_000).getUTCFullYear())
   assert.equal(await runStrategyLearningRecoveryWatchdog(f.env), `running strategy-learning recovery date=${older} reason=other_date_active:${newer}`)
   assert.equal(f.sent.length, 1)
   f.sql.close()
@@ -317,6 +357,7 @@ test('a gated newest date does not starve an older recoverable date', async () =
     const newer = f.date(-1)
     f.insertRun(older, { updated_ago_minutes: 30 })
     f.insertRun(newer, fields)
+    f.seedOtherDueSuccess()
     f.values.set(f.countKey(newer), count)
     const summary = await runStrategyLearningRecoveryWatchdog(f.env)
     assert.match(summary, new RegExp(`^triggered strategy-learning recovery date=${older} reason=queued_without_lease`), label)
@@ -340,6 +381,7 @@ test('an exhausted older date is the red primary behind a newer backing-off date
   const newer = f.date(-1)
   f.insertRun(older, { last_error: STAGE_FAILED, updated_ago_minutes: 600 })
   f.insertRun(newer, { last_error: STAGE_FAILED, updated_ago_minutes: 1 })
+  f.seedOtherDueSuccess()
   f.values.set(f.countKey(older), '6')
   f.values.set(f.countKey(newer), '1')
   const summary = await runStrategyLearningRecoveryWatchdog(f.env)
@@ -360,6 +402,7 @@ test('an older denied or invalid date is recorded and the walk reaches the next 
     f.insertRun(oldest, { updated_ago_minutes: 30 })
     f.insertRun(middle, label === 'progress invalid' ? { persisted_decision_rows: 99_999 } : {})
     f.insertRun(newest, { last_error: STAGE_FAILED, updated_ago_minutes: 1 })
+    f.seedOtherDueSuccess()
     f.values.set(f.countKey(newest), '1')
     if (label === 'authority denied') {
       f.sql.prepare(`UPDATE pipeline_stage_runs SET status='error' WHERE business_date=?`).run(middle)
@@ -380,6 +423,7 @@ test('an older denied or invalid date is recorded and the walk reaches the next 
   const day = f.date(-1)
   f.insertRun(f.date(-2), { updated_ago_minutes: 30 })
   f.insertRun(day)
+  f.seedOtherDueSuccess()
   f.sql.prepare(`UPDATE pipeline_stage_runs SET status='error' WHERE business_date=?`).run(day)
   await assert.rejects(runStrategyLearningRecoveryWatchdog(f.env), new RegExp(`^Error: strategy-learning recovery authority denied date=${day} post_verify_status=error`))
   assert.equal(f.sent.length, 0)
@@ -474,29 +518,49 @@ test('the similarity precondition is one index seek on learning-db', () => {
 
 test('PV1105: a failed run whose post-verify still waits is propagated by the scheduled watchdog', async () => {
   const f = watchdogFixture()
-  const stuck = f.date(-2)
-  f.insertRun(stuck, { status: 'error', last_error: 'D1_ERROR: D1 DB is overloaded' })
-  f.sql.prepare(`UPDATE pipeline_stage_runs SET status='waiting' WHERE business_date=?`).run(stuck)
-  const newer = f.date(-1)
-  f.insertRun(newer, { updated_ago_minutes: 0 })
-  await assert.rejects(runStrategyLearningRecoveryWatchdog(f.env),
-    new RegExp(`^Error: strategy-learning recovery blocked date=${stuck} reason=run_error:D1_ERROR: D1 DB is overloaded`))
-  const stage = f.sql.prepare(`SELECT status, last_error FROM pipeline_stage_runs WHERE business_date=?`).get(stuck) as any
-  assert.deepEqual({ ...stage }, { status: 'error', last_error: 'D1_ERROR: D1 DB is overloaded' })
-  assert.equal(f.sent.length, 0)
-  // Closed: the next tick no longer selects it and the newer run is recovered.
-  assert.match(await runStrategyLearningRecoveryWatchdog(f.env), new RegExp(`^triggered strategy-learning recovery date=${newer} reason=queued_without_lease`))
-  assert.equal(f.sent.length, 1)
-  f.sql.close()
+  const oldNow = Date.now
+  Date.now = () => Date.parse('2026-12-10T14:00:00Z') // TW Thu 2026-12-10 22:00
+  try {
+    const stuck = '2026-12-08'
+    f.insertRun(stuck, { status: 'error', last_error: 'D1_ERROR: D1 DB is overloaded' })
+    f.sql.prepare(`UPDATE pipeline_stage_runs SET status='waiting' WHERE business_date=?`).run(stuck)
+    const newer = '2026-12-09'
+    f.insertRun(newer, { updated_ago_minutes: 0 })
+    f.seedOtherDueSuccess('2026-12-10')
+    await assert.rejects(runStrategyLearningRecoveryWatchdog(f.env),
+      new RegExp(`^Error: strategy-learning recovery blocked date=${stuck} reason=run_error:D1_ERROR: D1 DB is overloaded`))
+    const stage = f.sql.prepare(`SELECT status, last_error FROM pipeline_stage_runs WHERE business_date=?`).get(stuck) as any
+    assert.deepEqual({ ...stage }, { status: 'error', last_error: 'D1_ERROR: D1 DB is overloaded' })
+    assert.equal(f.sent.length, 0)
+    // Closed: the next tick no longer re-throws blockTerminalRun and still recovers the newer run,
+    // while keeping the in-window error date visible as run_error (Card #83 Q1).
+    const next = await runStrategyLearningRecoveryWatchdog(f.env)
+    assert.match(next, new RegExp(`^error strategy-learning recovery run_error=${stuck} then=\\{triggered strategy-learning recovery date=${newer} reason=queued_without_lease`))
+    assert.equal(classifySchedulerSummary(next), 'error')
+    assert.equal(f.sent.length, 1)
+  } finally {
+    Date.now = oldNow
+    f.sql.close()
+  }
 })
 
-test('PV1105: a failed run whose post-verify already failed is not reselected', async () => {
+test('PV1105: a failed run whose post-verify already failed is not reselected for throw, but stays red in window', async () => {
   const f = watchdogFixture()
-  const day = f.date(-1)
-  f.insertRun(day, { status: 'error', last_error: 'real_data_blocker' })
-  f.sql.prepare(`UPDATE pipeline_stage_runs SET status='error' WHERE business_date=?`).run(day)
-  assert.equal(await runStrategyLearningRecoveryWatchdog(f.env), 'SKIPPED strategy-learning recovery recoverable_run_missing')
-  f.sql.close()
+  const oldNow = Date.now
+  Date.now = () => Date.parse('2026-12-10T14:00:00Z') // TW Thu 2026-12-10 22:00
+  try {
+    const day = '2026-12-09'
+    f.insertRun(day, { status: 'error', last_error: 'real_data_blocker' })
+    f.sql.prepare(`UPDATE pipeline_stage_runs SET status='error' WHERE business_date=?`).run(day)
+    f.seedOtherDueSuccess('2026-12-10')
+    const summary = await runStrategyLearningRecoveryWatchdog(f.env)
+    assert.match(summary, new RegExp(`^error strategy-learning recovery run_error=${day} then=\\{success strategy-learning recovery date=2026-12-08 reason=run_success`))
+    assert.equal(classifySchedulerSummary(summary), 'error')
+    assert.equal(f.sent.length, 0)
+  } finally {
+    Date.now = oldNow
+    f.sql.close()
+  }
 })
 
 test('PV1105: a released materialize page waits for its delayed retry; the watchdog redispatches only an overdue one', async () => {
@@ -505,11 +569,12 @@ test('PV1105: a released materialize page waits for its delayed retry; the watch
   const releasedAt = (minutesAgo: number) => `strategy_learning_materialize_transient_retry:2/6:at=${Date.now() - minutesAgo * 60_000}:D1_ERROR: D1 DB is overloaded`
   // updated_at is fresh (a later delivery touched the row); the gate keys on the recorded release time.
   f.insertRun(day, { last_error: releasedAt(10), updated_ago_minutes: 0 })
+  f.seedOtherDueSuccess()
   const held = await runStrategyLearningRecoveryWatchdog(f.env)
   assert.match(held, new RegExp(`^running strategy-learning recovery date=${day} reason=materialize_transient_backoff next_due=\\S+ retry=2/6$`))
   assert.equal(f.sent.length, 0)
   // 20-minute delay plus 15 minutes of grace: the queued retry was lost.
-  f.sql.prepare(`UPDATE strategy_learning_runs SET last_error=?`).run(releasedAt(36))
+  f.sql.prepare(`UPDATE strategy_learning_runs SET last_error=? WHERE business_date=?`).run(releasedAt(36), day)
   assert.match(await runStrategyLearningRecoveryWatchdog(f.env), /^triggered strategy-learning recovery .*reason=queued_without_lease/)
   assert.equal(f.sent.length, 1)
   f.sql.close()
@@ -522,6 +587,8 @@ test('PV1105: after midnight the composite watchdog recovers the D-1 learning ru
   Date.now = () => Date.parse('2026-11-18T16:30:00Z')
   try {
     f.insertRun('2026-11-17', { status: 'running', lease_owner: 'dead', lease_expires_at: '2026-11-17 07:00:00' })
+    f.insertSuccess('2026-11-16')
+    f.insertSuccess('2026-11-13')
     assert.equal(await runStrategyLearningRecoveryWatchdog(f.env, '2026-11-18'), 'SKIPPED strategy-learning recovery recoverable_run_missing')
     f.sql.exec(`CREATE TABLE screener_funnel_runs(run_id TEXT, date TEXT, status TEXT, universe_count INTEGER);
       INSERT INTO screener_funnel_runs VALUES('funnel-18','2026-11-18','success',10)`)
@@ -544,11 +611,16 @@ test('PV1105: the lookback counts trading days, so a Monday reaches the previous
   Date.now = () => Date.parse('2026-11-22T16:30:00Z') // TW Monday 2026-11-23 00:30
   try {
     f.insertRun('2026-11-18')
+    f.insertSuccess('2026-11-19')
+    f.insertSuccess('2026-11-17')
     assert.match(await runStrategyLearningRecoveryWatchdog(f.env), /^triggered strategy-learning recovery date=2026-11-18 reason=queued_without_lease/)
     f.sql.prepare(`DELETE FROM strategy_learning_runs`).run()
     f.values.clear()
+    f.seedHolidaySchedule(2026)
     f.insertRun('2026-11-16')
-    assert.equal(await runStrategyLearningRecoveryWatchdog(f.env), 'SKIPPED strategy-learning recovery recoverable_run_missing')
+    const outside = await runStrategyLearningRecoveryWatchdog(f.env)
+    assert.match(outside, /^error strategy-learning recovery run_missing=2026-11-19,2026-11-18,2026-11-17 then=\{SKIPPED strategy-learning recovery recoverable_run_missing\}$/)
+    assert.equal(f.sent.length, 1, '2026-11-16 outside lookback must not be dispatched')
   } finally {
     Date.now = oldNow
     f.sql.close()
@@ -574,6 +646,7 @@ test('an expired running run outside the lookback with post-verify waiting is re
   const f = watchdogFixture()
   const old = f.date(-25)
   staleRunningOutsideWindow(f, old)
+  f.seedOtherDueSuccess()
   const summary = await runStrategyLearningRecoveryWatchdog(f.env)
   assert.match(summary, new RegExp(`^triggered strategy-learning recovery date=${old} reason=lease_expired attempts=3 outside_window_dispatch=1/6 cursor=9958 production_authority_intent=false`))
   assert.deepEqual(f.sent.map((message) => [message.type, message.triggerTime, message.cursorKey, message.runId]),
@@ -607,7 +680,7 @@ test('only running rows with an owned, waiting post-verify are recovered outside
     staleRunningOutsideWindow(f, old)
     setup(f, old)
     const summary = await runStrategyLearningRecoveryWatchdog(f.env)
-    assert.equal(summary, 'SKIPPED strategy-learning recovery recoverable_run_missing', label)
+    assert.match(summary, /then=\{SKIPPED strategy-learning recovery recoverable_run_missing\}$/, label)
     assert.equal(f.sent.length, 0, label)
     f.sql.close()
   }
@@ -619,6 +692,7 @@ test('the stale date waits behind in-window work, goes ahead of in-window succes
   const recent = f.date(-1)
   staleRunningOutsideWindow(f, old)
   f.insertRun(recent, { updated_ago_minutes: 30 })
+  f.seedOtherDueSuccess()
   assert.match(await runStrategyLearningRecoveryWatchdog(f.env), new RegExp(`^triggered strategy-learning recovery date=${recent} reason=queued_without_lease`))
   f.sql.prepare(`UPDATE strategy_learning_runs SET status='success', completed_at=CURRENT_TIMESTAMP, policy_closure_status='materialized',
     policy_closure_completed_at=CURRENT_TIMESTAMP WHERE business_date=?`).run(recent)
@@ -631,4 +705,133 @@ test('the stale date waits behind in-window work, goes ahead of in-window succes
   assert.equal(await runStrategyLearningRecoveryWatchdog(f.env), `running strategy-learning recovery date=${newer} reason=other_date_active:${old}`)
   assert.equal(f.sent.length, 2)
   f.sql.close()
+})
+
+// ── Card #83 due-date audit red-light tests (Design §1.1 (a)–(f)) ─────────────
+
+async function withFixedNow<T>(isoUtc: string, fn: () => Promise<T>): Promise<T> {
+  const prev = Date.now
+  Date.now = () => Date.parse(isoUtc)
+  try {
+    return await fn()
+  } finally {
+    Date.now = prev
+  }
+}
+
+test('Card #83 (a): missing newer due date (12/09) with older success (12/08) must report error run_missing', async () => {
+  await withFixedNow('2026-12-10T14:00:00Z', async () => { // TW Thu 2026-12-10 22:00
+    const f = watchdogFixture()
+    try {
+      f.insertSuccess('2026-12-08')
+      f.insertSuccess('2026-12-07')
+      f.insertSuccess('2026-12-04')
+      const summary = await runStrategyLearningRecoveryWatchdog(f.env)
+      assert.match(summary, /^error strategy-learning recovery run_missing=2026-12-09 then=\{success strategy-learning recovery date=2026-12-08 reason=run_success/)
+      assert.equal(classifySchedulerSummary(summary), 'error')
+      assert.equal(f.logged('2026-12-08')?.status, 'error')
+    } finally {
+      f.sql.close()
+    }
+  })
+})
+
+test('Card #83 (b): empty window reports error run_missing for all 4 due trading days, never skipped', async () => {
+  await withFixedNow('2026-12-10T14:00:00Z', async () => { // TW Thu 2026-12-10 22:00
+    const f = watchdogFixture()
+    try {
+      const summary = await runStrategyLearningRecoveryWatchdog(f.env)
+      assert.equal(
+        summary,
+        'error strategy-learning recovery run_missing=2026-12-09,2026-12-08,2026-12-07,2026-12-04 then={SKIPPED strategy-learning recovery recoverable_run_missing}',
+      )
+      assert.equal(classifySchedulerSummary(summary), 'error')
+      assert.equal(f.logged('2026-12-10')?.status, 'error')
+    } finally {
+      f.sql.close()
+    }
+  })
+})
+
+test('Card #83 (c): failed learning row whose post-verify already failed stays red on consecutive ticks (Q1)', async () => {
+  await withFixedNow('2026-12-10T14:00:00Z', async () => { // TW Thu 2026-12-10 22:00
+    const f = watchdogFixture()
+    try {
+      f.insertRun('2026-12-09', { status: 'error', last_error: 'real_data_blocker' })
+      f.sql.prepare(`UPDATE pipeline_stage_runs SET status='error' WHERE business_date='2026-12-09'`).run()
+      f.insertSuccess('2026-12-08')
+      f.insertSuccess('2026-12-07')
+      f.insertSuccess('2026-12-04')
+      const tick1 = await runStrategyLearningRecoveryWatchdog(f.env)
+      const tick2 = await runStrategyLearningRecoveryWatchdog(f.env)
+      for (const summary of [tick1, tick2]) {
+        assert.match(summary, /^error strategy-learning recovery run_error=2026-12-09 then=\{/)
+        assert.equal(classifySchedulerSummary(summary), 'error')
+      }
+      assert.equal(f.logged('2026-12-08')?.status, 'error')
+      assert.equal(f.sent.length, 0)
+    } finally {
+      f.sql.close()
+    }
+  })
+})
+
+test('Card #83 (d): before evening-closure expected_by (14:00 TW), p1 (12/09) is not due and does not turn red', async () => {
+  await withFixedNow('2026-12-10T06:00:00Z', async () => { // TW Thu 2026-12-10 14:00 (< 15:30)
+    const f = watchdogFixture()
+    try {
+      f.insertSuccess('2026-12-08')
+      f.insertSuccess('2026-12-07')
+      f.insertSuccess('2026-12-04')
+      const summary = await runStrategyLearningRecoveryWatchdog(f.env)
+      assert.match(summary, /^success strategy-learning recovery date=2026-12-08 reason=run_success/)
+      assert.equal(classifySchedulerSummary(summary), 'success')
+      assert.equal(f.logged('2026-12-08')?.status, 'success')
+    } finally {
+      f.sql.close()
+    }
+  })
+})
+
+test('Card #83 (e): missing older due date (12/08) does not block dispatching queued 12/09, and tick stays error', async () => {
+  await withFixedNow('2026-12-10T14:00:00Z', async () => { // TW Thu 2026-12-10 22:00
+    const f = watchdogFixture()
+    try {
+      f.insertRun('2026-12-09', { updated_ago_minutes: 0 })
+      f.insertSuccess('2026-12-07')
+      f.insertSuccess('2026-12-04')
+      const summary = await runStrategyLearningRecoveryWatchdog(f.env)
+      assert.match(summary, /^error strategy-learning recovery run_missing=2026-12-08 then=\{triggered strategy-learning recovery date=2026-12-09 reason=queued_without_lease/)
+      assert.equal(classifySchedulerSummary(summary), 'error')
+      assert.equal(f.logged('2026-12-09')?.status, 'error')
+      assert.equal(f.sent.length, 1)
+      assert.equal(f.sent[0].triggerTime, '2026-12-09')
+    } finally {
+      f.sql.close()
+    }
+  })
+})
+
+test('Card #83 (f): composite screener-v2-watchdog surfaces status=error when strategy-learning has run_missing', async () => {
+  await withFixedNow('2026-12-10T14:00:00Z', async () => { // TW Thu 2026-12-10 22:00
+    const f = watchdogFixture()
+    try {
+      f.insertSuccess('2026-12-08')
+      f.insertSuccess('2026-12-07')
+      f.insertSuccess('2026-12-04')
+      f.sql.exec(`CREATE TABLE screener_funnel_runs(run_id TEXT, date TEXT, status TEXT, universe_count INTEGER);
+        INSERT INTO screener_funnel_runs VALUES('funnel-10','2026-12-10','success',10)`)
+      const context: any = { businessDate: '2026-12-10' }
+      const taskMap = buildAdminWorkerDomainTaskMap(
+        { env: f.env, req: { query: () => undefined } },
+        { runScreenerV2: async () => 'unused' } as any,
+        context,
+      )
+      const composite = String(await taskMap['screener-v2-watchdog']())
+      assert.match(composite, /^status=error screener=\{.*\} strategy_learning=\{error strategy-learning recovery run_missing=2026-12-09 /)
+      assert.equal(classifySchedulerSummary(composite), 'error')
+    } finally {
+      f.sql.close()
+    }
+  })
 })

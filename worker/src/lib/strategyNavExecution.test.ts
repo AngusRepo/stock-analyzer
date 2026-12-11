@@ -4,12 +4,13 @@ import { strategyNavExecution } from './strategyNavExecution'
 import { SINGLE_B_FULL_MLP_MEDIAN } from './paperStrategyMode'
 import { buildChampionTradingConfig } from './tradingConfig'
 import { SWING_EXIT_KV, withSwingExit } from './swingExitConfig.testSupport'
+import { withR33LossGuard } from './r33LossGuard.testSupport'
 import { L4_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
 
 function configFixture() {
   // Policy v1 is retired and trading:config owns maxPositions (NEW-H1f): the fixture is a v2 Paper config.
-  const config = withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 } }))
-  config.circuit={...config.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+  const config = withR33LossGuard(withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 } })))
+  config.circuit={...config.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}} as any
   const checksum = 'a'.repeat(64)
   const receipt = { schema_version:'l4-paper-acceptance-v1', feature_schema:L4_FEATURE_SCHEMA,
     model_checksum:checksum, checks:Object.fromEntries(L4_ACCEPTANCE_CHECKS.map(k=>[k,true])),

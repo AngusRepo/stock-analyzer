@@ -381,10 +381,28 @@ def test_the_entry_simulation_has_no_confidence_gate_inputs(kv_position_risk, re
 
 
 def test_the_drawdown_halt_still_stops_every_entry(kv_position_risk):
-    circuit = {**GATE, 'drawdownHalt': .15, 'drawdownScaleStart': .15}     # no scale below the halt
+    circuit = {**GATE, 'drawdownHalt': .15, 'drawdownScaleStart': .03, 'mddMultFloor': 1.0}
     attempt, account = entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.151)
     assert attempt.status == 'skipped_circuit_halt' and not account.positions
     assert entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.15)[0].status == 'filled'
+
+
+def test_drawdown_halt_owner_contract_and_conflict_rules(kv_position_risk):
+    # (1) Contract carries drawdownHalt=0.12 while circuit omits it -> uses 0.12
+    contract_12 = {**kv_position_risk, 'drawdownHalt': .12}
+    circuit_no_halt = {**GATE, 'drawdownScaleStart': .03, 'mddMultFloor': 1.0}
+    attempt_halt, acct_halt = entry(contract_12, conf=.9, circuit=circuit_no_halt, drawdown=.121)
+    assert attempt_halt.status == 'skipped_circuit_halt' and not acct_halt.positions
+    assert entry(contract_12, conf=.9, circuit=circuit_no_halt, drawdown=.12)[0].status == 'filled'
+
+    # (2) Contract (0.12) and circuit (0.15) disagree -> fail closed
+    with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_conflict'):
+        entry(contract_12, conf=.9, circuit={**GATE, 'drawdownHalt': .15}, drawdown=.05)
+
+    # (3) Neither contract nor circuit has drawdownHalt -> fail closed (no 0.15 fallback)
+    contract_none = {**kv_position_risk, 'drawdownHalt': None}
+    with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_missing'):
+        entry(contract_none, conf=.9, circuit=dict(GATE), drawdown=.05)
 
 
 def test_the_drawdown_position_scale_still_shrinks_the_size(kv_position_risk):
@@ -417,17 +435,19 @@ CONFIDENCE_PATHS = {'circuit.buyConfThreshold', 'circuit.lowAccuracyThreshold', 
 
 
 def test_the_l2_search_never_tunes_the_retired_dimensions():
-    from optuna_scripts.optuna_l2_sensitivity import DEFAULT_SEARCH_SPACE, RETIRED_PATHS
+    from optuna_scripts.optuna_l2_sensitivity import DEFAULT_SEARCH_SPACE, RETIRED_PATHS, RISK_OWNER_PATHS, UNSEARCHED_PATHS
     retired = {f'L2_formula.sltp_add_{lv}_{sd}' for lv in ('orange', 'red', 'black') for sd in ('sl', 'tp')}
     retired |= {'L2_formula.medium_risk_scale', 'circuit.sellConfThreshold'} | CONFIDENCE_PATHS
     assert retired <= RETIRED_PATHS
+    assert {'circuit.drawdownHalt', 'circuit.maxPositionPct'} <= RISK_OWNER_PATHS
+    assert UNSEARCHED_PATHS == RETIRED_PATHS | RISK_OWNER_PATHS
     from optuna_scripts.optuna_l2_sensitivity import SELL_COUPLED_CONFIDENCE_PATHS
     assert SELL_COUPLED_CONFIDENCE_PATHS == CONFIDENCE_PATHS | {'circuit.sellConfThreshold'}   # restored together
-    assert not {dim['path'] for dim in DEFAULT_SEARCH_SPACE} & RETIRED_PATHS
+    assert not {dim['path'] for dim in DEFAULT_SEARCH_SPACE} & UNSEARCHED_PATHS
     assert {dim['path'] for dim in DEFAULT_SEARCH_SPACE if dim['path'].startswith('circuit.')} == {
-        'circuit.drawdownHalt', 'circuit.drawdownScaleStart', 'circuit.mddMultFloor',
-        'circuit.bullAlignmentThreshold'}   # Paper's P4 still triggers on bull alignment
-    assert len(DEFAULT_SEARCH_SPACE) == 11
+        'circuit.drawdownScaleStart', 'circuit.mddMultFloor',
+        'circuit.bullAlignmentThreshold'}   # drawdownHalt/maxPositionPct owned by risk config; P4 reads bull alignment
+    assert len(DEFAULT_SEARCH_SPACE) == 10
 
 
 # ── data sources ─────────────────────────────────────────────────────────────
@@ -478,7 +498,8 @@ def test_the_research_snapshot_freezes_every_hmm_observation(monkeypatch):
     asked = []
     monkeypatch.setattr(backtest_state, 'load_regime_observations',
                         lambda end, client=None: asked.append((end, client)) or rows)
-    monkeypatch.setattr(e, '_write_compute_snapshot', lambda **kw: kw)
+    from test_dataset_snapshot_streaming_export import CapturingComputeWriter
+    monkeypatch.setattr(e, '_open_compute_writer', CapturingComputeWriter)
     req = e.DatasetSnapshotExportRequest(business_date='2026-08-19', start_date='2026-08-14', end_date='2026-08-19',
                                          include_signals=True)
     result = e.export_backtest_dataset_snapshot(req)

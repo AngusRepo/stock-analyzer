@@ -8,9 +8,12 @@ NeuralTS / NeuCB family-routing policies. It is not a substitute for searching
 `bandit_loss_thresh_*` or `bandit_max_mult_*` constants; those are evaluated
 by the separate read-only LinUCB multiplier replay until this Optuna objective
 explicitly consumes that replay evidence.
-Remaining 11 Mode-B-consumable dims split into:
-  4 circuit (drawdown halt + position scale + bull alignment) + 4 night + 3 PF-search
+Remaining 10 Mode-B-consumable dims split into:
+  3 circuit (position scale + bull alignment) + 4 night + 3 PF-search
   (PF 90d_weight = 1 - 30d_weight constrained, so 3 search dims cover 4 consumers).
+  circuit.drawdownHalt and circuit.maxPositionPct are risk-owner limits (Wei 10/28 NEW-H1e,
+  Card #132 Q1=A): owned by trading:config (Phase 2 migrates to trading:risk_config),
+  excluded from Optuna search via RISK_OWNER_PATHS / UNSEARCHED_PATHS.
   The confidence dims are retired (Wei 10/30, replay aligned to Paper): Paper computes
   a buy confidence threshold but no buy reads it since 06-14 (the L4 sparse BUY
   decides), so the replay has no confidence entry gate. They also feed Paper's sell
@@ -63,7 +66,7 @@ if str(_CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(_CONTROLLER_DIR))
 
 
-# Default search space - 11 dims (SLTP-add and medium scale retired, Wei 10/30 B; sellConfThreshold and the confidence dims retired, Wei 10/30). Caller (endpoint) should prefer KV override.
+# Default search space - 10 dims (SLTP-add and medium scale retired, Wei 10/30 B; sellConfThreshold and the confidence dims retired, Wei 10/30; circuit.drawdownHalt and circuit.maxPositionPct owned by risk config, Wei 10/28 NEW-H1e / Card #132). Caller (endpoint) should prefer KV override.
 # Each entry: name, path (dot-notation into trading:config), type, low, high.
 # Ranges sourced from task_plan.md Item #28 with Bergstra (2012) log-uniform
 # for mult coefficients, uniform for threshold percentages / scores.
@@ -97,10 +100,17 @@ RETIRED_PATHS = frozenset({
     *(f"L2_formula.sltp_add_{level}_{side}" for level in ("orange", "red", "black") for side in ("sl", "tp")),
     "L2_formula.medium_risk_scale",
 })
+# Risk-owner circuit limits (Wei 10/28 NEW-H1e, Card #132 Q1=A): active in Paper/backtest,
+# owned by human risk policy (currently trading:config, migrating to trading:risk_config in Phase 2),
+# never searched by Optuna even if a KV-supplied space still lists them.
+RISK_OWNER_PATHS = frozenset({
+    "circuit.drawdownHalt",
+    "circuit.maxPositionPct",
+})
+UNSEARCHED_PATHS = RETIRED_PATHS | RISK_OWNER_PATHS
 
 DEFAULT_SEARCH_SPACE: list[dict[str, Any]] = [
-    # ── circuit.* (4 dims: drawdown halt + position scale + bull alignment) ─
-    {"name": "drawdownHalt",           "path": "circuit.drawdownHalt",           "type": "uniform",     "low": 0.08,  "high": 0.25},
+    # ── circuit.* (3 dims: position scale + bull alignment) ───────────────
     {"name": "drawdownScaleStart",     "path": "circuit.drawdownScaleStart",     "type": "uniform",     "low": 0.01,  "high": 0.08},
     {"name": "mddMultFloor",           "path": "circuit.mddMultFloor",           "type": "log_uniform", "low": 0.10,  "high": 0.50},
     {"name": "bullAlignmentThreshold", "path": "circuit.bullAlignmentThreshold", "type": "int",         "low": 10,    "high": 40},
@@ -351,8 +361,8 @@ def run_l2_sensitivity_search(
             pbo_min_partitions=policy.pbo_min_partitions,
         )
 
-    # A KV-supplied space may still carry a retired dimension; it no longer changes any decision.
-    space = [dim for dim in (search_space or DEFAULT_SEARCH_SPACE) if dim.get("path") not in RETIRED_PATHS]
+    # A KV-supplied space may still carry a retired or risk-owned dimension; filter both out.
+    space = [dim for dim in (search_space or DEFAULT_SEARCH_SPACE) if dim.get("path") not in UNSEARCHED_PATHS]
     if not space:
         raise ValueError("run_l2_sensitivity_search: empty search_space")
     from services.position_risk_owner import require_position_risk_contract

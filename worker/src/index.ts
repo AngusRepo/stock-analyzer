@@ -61,8 +61,10 @@ import { market, llm, watchlist, alerts, news, ml, notifications, system, recomm
 import { paper } from './routes/paper'
 import { runIntradayCheck } from './lib/paperEntryTasks'
 import { setupMorningPendingBuys } from './lib/pendingBuyOrchestrator'
+import { workerErrorResponse } from './lib/workerErrorResponse'
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+app.onError(workerErrorResponse)
 const adminTriggerRoutes = createAdminTriggerRoutes({
   buildTaskMap: (c: any, schedulerContext) => buildAdminTriggerTaskMap(c, {
     runMarketScreener: (runDate?: string) => runMarketScreener(c.env, runDate),

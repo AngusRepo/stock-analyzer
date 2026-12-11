@@ -14,13 +14,11 @@ def test_no_runtime_workload_uses_default_compute_identity() -> None:
         assert accounts[alias] != default_email
     for alias in contract["jobs"].values():
         assert accounts[alias] != default_email
-    assert len(contract["scheduler_oauth_callers"]) == 9
+    assert len(contract["scheduler_oauth_callers"]) == 5
     assert "ml-controller-min-1-evening" not in contract["scheduler_oauth_callers"]
     assert set(contract["scheduler_oauth_callers"].values()) == {
         "ml-controller-min-0",
         "ml-controller-min-1",
-        "ml-controller-monthly-min-0",
-        "ml-controller-monthly-min-1",
         "realtime-runtime-min-0",
         "realtime-runtime-min-1",
     }
@@ -97,3 +95,79 @@ def test_cutover_requires_explicit_apply_and_separate_role_removal() -> None:
     assert '"--to-latest"' in script
     assert "Assert-ServiceServingIdentity" in script
     assert "serving revision identity drift" in script
+
+
+def test_weekend_warm_schedules_and_monthly_scaler_jobs_retired() -> None:
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+    retired_schedules = {
+        "ml-controller-min-1-monthly-sat",
+        "ml-controller-min-0-monthly-sat",
+        "ml-controller-min-1-sunday-research",
+        "ml-controller-min-0-sunday-research",
+    }
+    retired_jobs = {
+        "ml-controller-monthly-min-0",
+        "ml-controller-monthly-min-1",
+    }
+    assert retired_schedules.isdisjoint(contract["scheduler_oauth_callers"])
+    assert retired_jobs.isdisjoint(contract["jobs"])
+
+
+def test_broker_credentials_are_isolated_to_execution_gateway() -> None:
+    import subprocess
+
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+    broker_secrets = {
+        "stockvision-finlab-exec-shioaji-api-key",
+        "stockvision-finlab-exec-shioaji-secret-key",
+        "stockvision-finlab-exec-shioaji-account-id",
+        "stockvision-finlab-exec-shioaji-cert-person-id",
+        "stockvision-finlab-exec-shioaji-cert-password",
+        "stockvision-finlab-exec-shioaji-cert-pfx",
+    }
+    relay_tokens = {
+        "stockvision-shioaji-proxy-service-token",
+        "stockvision-execution-gateway-service-token",
+    }
+
+    controller_secrets = set(contract["secret_access"]["controller"])
+    pipeline_secrets = set(contract["secret_access"]["pipeline"])
+    gateway_secrets = set(contract["secret_access"]["execution_gateway"])
+
+    assert controller_secrets.isdisjoint(broker_secrets)
+    assert pipeline_secrets.isdisjoint(broker_secrets)
+    assert broker_secrets <= gateway_secrets
+    assert relay_tokens <= controller_secrets
+    assert relay_tokens <= pipeline_secrets
+
+    script = (ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")
+    for forbidden in (
+        "finlab-exec-shioaji",
+        "SHIOAJI_CERT_PATH",
+        "SHIOAJI_SECRET_BINDINGS",
+        "/secrets/shioaji/",
+    ):
+        assert forbidden not in script
+
+    # Render variable definitions from deploy_ml_controller.sh without calling gcloud.
+    var_block_lines = []
+    for line in script.splitlines():
+        if line.startswith("gcloud_runtime_env_vars()"):
+            break
+        var_block_lines.append(line)
+    render_script = "\n".join(var_block_lines) + (
+        '\nprintf "RUN=%s\\nSVC=%s\\n" "$RUN_SECRET_BINDINGS" "$SERVICE_SECRET_BINDINGS"\n'
+    )
+    rendered = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", render_script],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    rendered_map = dict(line.split("=", 1) for line in rendered.strip().splitlines())
+    for key in ("RUN", "SVC"):
+        entries = [entry for entry in rendered_map[key].split(",") if entry]
+        assert not any(entry.startswith("SHIOAJI_") for entry in entries)
+        assert "/secrets/shioaji/" not in rendered_map[key]
+    assert "ML_SERVICE_SECRET=" in rendered_map["SVC"]
+    assert "RETRAIN_CALLBACK_TOKEN=" in rendered_map["SVC"]

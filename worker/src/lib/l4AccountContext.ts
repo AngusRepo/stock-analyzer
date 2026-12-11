@@ -22,13 +22,20 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   if (![twToday(),await getPrevTradingDay(databaseForDataDomain(env,'core'),env.KV)].includes(signalDate)) throw new Error('l4_account_signal_expired')
   const cfg=await getTradingConfig(env.KV)
   const risk=await getRiskConfig(env.KV)
-  const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV)
+  // P7 is skipped here, not just ignored: this read uses only halt and E, yet P7 put its cohort SQL (≈15s, learning
+  // DB) on the pipeline's 45s account read (12/10 timeout) and its fail-closed halt zeroed the 12/09 plan.
+  const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV,{newBuyScale:false})
   // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
   // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
   // buys only (the entry sizer applies it).
+  // Wei 12/11: a halt stops new buys (buys_halted) and never sells holdings by itself. E already carries every
+  // de-risk that should sell (black level target 0, the P1 drawdown haltExposureScale, P5/P6 scales), and a
+  // fail-closed halt (risk data unavailable, e.g. the 12/10 P7 D1 overload) states no scale, so missing data
+  // never turns into "sell everything" (riskChain.mergeTotalExposure). Only E itself unknown (market risk blocked
+  // with no de-risk level) keeps the old fail-closed exposure 0 under a halt (l4AccountContext.test.ts).
   const nameCap=riskNameCap({configuredSingleNameCap:risk.position.maxSingleNamePct,
-    greenTargetExposure:risk.portfolio.greenTargetExposure,totalExposure:cb.targetExposurePct,halt:cb.halt})
-  const riskLimits={exposure_cap:cb.halt ? 0 : cb.targetExposurePct,name_cap:nameCap,
+    greenTargetExposure:risk.portfolio.greenTargetExposure,totalExposure:cb.targetExposurePct,halt:false})
+  const riskLimits={exposure_cap:cb.targetExposurePct ?? (cb.halt ? 0 : cb.targetExposurePct),name_cap:nameCap,
     max_positions:cfg.position.maxPositions,min_trade_value:cfg.position.minPositionValue,
     buys_halted:cb.halt || risk.system.killSwitch,max_per_sector:risk.position.maxPerSector,
     correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow,

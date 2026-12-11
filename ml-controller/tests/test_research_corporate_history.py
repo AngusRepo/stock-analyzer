@@ -204,6 +204,8 @@ def test_history_export_keeps_full_price_universe_while_allowing_declared_source
     class PastCoverageCheck(Exception):pass
     def stop(*args,**kwargs):raise PastCoverageCheck()
     monkeypatch.setattr(exporter,'_query_date_range',stop)
+    from test_dataset_snapshot_streaming_export import CapturingComputeWriter
+    monkeypatch.setattr(exporter,'_open_compute_writer',CapturingComputeWriter)
     req=exporter.DatasetSnapshotExportRequest(business_date='2026-10-03',start_date='2026-06-16',
         end_date='2026-06-16',corporate_history_path=str(path),
         corporate_history_checksum=hashlib.sha256(path.read_bytes()).hexdigest())

@@ -5,7 +5,13 @@
   "timezone": "Asia/Taipei",
   "artifact_registry_repository": "cloud-run-source-deploy",
   "scaler_service_account": "cloud-run-scaler@gen-lang-client-0602998820.iam.gserviceaccount.com",
-  "delete_schedule_ids": ["ml-controller-min-1-evening"],
+  "delete_schedule_ids": [
+    "ml-controller-min-1-evening",
+    "ml-controller-min-1-monthly-sat",
+    "ml-controller-min-0-monthly-sat",
+    "ml-controller-min-1-sunday-research",
+    "ml-controller-min-0-sunday-research"
+  ],
   "service_policies": {
     "ml-controller": {
       "cpu": "4",
@@ -67,16 +73,6 @@
       "desired_min": 0,
       "calendar_gate": "none"
     },
-    "ml-controller-monthly-min-1": {
-      "services": ["ml-controller"],
-      "desired_min": 1,
-      "calendar_gate": "first_saturday_only"
-    },
-    "ml-controller-monthly-min-0": {
-      "services": ["ml-controller"],
-      "desired_min": 0,
-      "calendar_gate": "first_saturday_only"
-    },
     "realtime-runtime-min-1": {
       "services": ["shioaji-proxy"],
       "desired_min": 1,
@@ -93,17 +89,28 @@
     {"name": "realtime-runtime-min-0-trading-close", "job": "realtime-runtime-min-0", "cron": "31 13 * * 1-5"},
     {"name": "ml-controller-min-1-trading-open", "job": "ml-controller-min-1", "cron": "40 8 * * 1-5"},
     {"name": "ml-controller-min-0-trading-midday", "job": "ml-controller-min-0", "cron": "40 13 * * 1-5"},
-    {"name": "ml-controller-min-0-night", "job": "ml-controller-min-0", "cron": "0 0 * * 2-6"},
-    {"name": "ml-controller-min-1-monthly-sat", "job": "ml-controller-monthly-min-1", "cron": "first saturday of month 09:50"},
-    {"name": "ml-controller-min-0-monthly-sat", "job": "ml-controller-monthly-min-0", "cron": "first saturday of month 16:30"},
-    {"name": "ml-controller-min-1-sunday-research", "job": "ml-controller-min-1", "cron": "0 1 * * 0"},
-    {"name": "ml-controller-min-0-sunday-research", "job": "ml-controller-min-0", "cron": "0 7 * * 0"}
+    {"name": "ml-controller-min-0-night", "job": "ml-controller-min-0", "cron": "0 0 * * 2-6"}
   ],
   "evening_window_policy": {
     "enabled": false,
     "classification": "retired_low_value_warm_window",
     "reason": "callback correctness is durable queue owned and the weekday evening warm window is not a correctness dependency",
     "reassess_after_successful_native_chains": 10
+  },
+  "weekend_window_policy": {
+    "enabled": false,
+    "classification": "retired_low_value_warm_window",
+    "retired_schedule_ids": [
+      "ml-controller-min-1-monthly-sat",
+      "ml-controller-min-0-monthly-sat",
+      "ml-controller-min-1-sunday-research",
+      "ml-controller-min-0-sunday-research"
+    ],
+    "reason": "weekend callers are background schedules with attemptDeadline >= 300s, monthly-strategy-mining succeeded on 2026-11-07 and 2026-12-05 with ml-controller at min=0, and callback correctness is durable queue owned",
+    "rollback": {
+      "condition": "weekend_scheduler_ticket_error_matching_timeout_or_deadline",
+      "action": "git revert of this change, then scripts/sync_gcp_runtime_scalers.ps1 -Apply before the next weekend"
+    }
   },
   "trading_warm_window_policy": {
     "schema_version": "ml-controller-trading-warm-window-v2",

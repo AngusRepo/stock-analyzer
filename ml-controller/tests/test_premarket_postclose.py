@@ -186,3 +186,128 @@ def test_default_ops_reader_routing_failure_still_reaches_the_deadline(monkeypat
     clock=Clock(START)
     assert postclose.wait_for_export_window('2026-10-01',RUN,'2026-10-02T14:50:00+08:00',
         now=clock.now,sleep=clock.sleep)=='deadline'
+
+
+# --- Postclose re-dispatch snapshot run_id isolation (board#593) ---
+from google.api_core.exceptions import PreconditionFailed
+
+def _claim_blob(storage, uri):
+    key=uri.split(storage.name+'/',1)[1]
+    return storage.blob(key.rsplit('/',1)[0]+'/dispatch.json')
+
+def test_first_dispatch_keeps_legacy_producer_id_and_records_redispatch_zero(f,monkeypatch):
+    storage,state,uri=queued(f,monkeypatch);jobs=Jobs()
+    canonical=state['producer_run_id']
+    res=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    env=jobs.calls[0]['env_overrides']
+    claim=json.loads(_claim_blob(storage,uri).download_as_bytes())
+    assert env['DATASET_SNAPSHOT_PRODUCER_RUN_ID']==canonical+':postclose'
+    assert env['PIPELINE_PARENT_RUN_ID']==canonical
+    assert env['DATASET_SNAPSHOT_PARENT_RUN_ID']==canonical
+    assert res['run_id']==canonical and res['redispatch']==0
+    assert res['producer_run_id']==canonical+':postclose'
+    assert claim['redispatch']==0 and claim['producer_run_id']==canonical+':postclose'
+    assert 'recovery_of' not in claim
+
+def test_redispatch_increments_suffix_and_preserves_canonical_parent_and_claim(f,monkeypatch):
+    storage,state,uri=queued(f,monkeypatch);jobs=Jobs()
+    canonical=state['producer_run_id']
+    first=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    jobs.state='failed'
+    second=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    env1=jobs.calls[1]['env_overrides']
+    claim1=json.loads(_claim_blob(storage,uri).download_as_bytes())
+    assert env1['DATASET_SNAPSHOT_PRODUCER_RUN_ID']==canonical+':postclose:r1'
+    assert env1['PIPELINE_PARENT_RUN_ID']==canonical
+    assert env1['DATASET_SNAPSHOT_PARENT_RUN_ID']==canonical
+    assert second['run_id']==canonical and second['redispatch']==1
+    assert second['recovery_of']==first['execution_name']
+    assert second['producer_run_id']==canonical+':postclose:r1'
+    assert claim1['status']=='dispatched' and claim1['redispatch']==1
+    assert claim1['recovery_of']==first['execution_name']
+    assert claim1['producer_run_id']==canonical+':postclose:r1'
+    # Second failure -> :r2 proves dispatched result retained redispatch=1
+    third=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    env2=jobs.calls[2]['env_overrides']
+    claim2=json.loads(_claim_blob(storage,uri).download_as_bytes())
+    assert env2['DATASET_SNAPSHOT_PRODUCER_RUN_ID']==canonical+':postclose:r2'
+    assert env2['PIPELINE_PARENT_RUN_ID']==canonical
+    assert env2['DATASET_SNAPSHOT_PARENT_RUN_ID']==canonical
+    assert third['run_id']==canonical and third['redispatch']==2
+    assert third['recovery_of']==second['execution_name']
+    assert claim2['redispatch']==2 and claim2['recovery_of']==second['execution_name']
+    assert claim2['producer_run_id']==canonical+':postclose:r2'
+
+def test_legacy_claim_without_redispatch_field_recovers_as_r1(f,monkeypatch):
+    storage,state,uri=queued(f,monkeypatch);jobs=Jobs()
+    canonical=state['producer_run_id']
+    work=postclose.read_work(uri,client=storage,now=AFTER)
+    claim=_claim_blob(storage,uri)
+    legacy={'work_checksum':work['checksum'],'run_id':work['run_id'],'run_date':work['signal_date'],
+            'status':'dispatched','execution_name':'jobs/legacy-failed-1'}
+    claim.upload_from_string(owner.json_bytes(legacy),if_generation_match=0)
+    jobs.state='failed'
+    res=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    env=jobs.calls[0]['env_overrides']
+    assert env['DATASET_SNAPSHOT_PRODUCER_RUN_ID']==canonical+':postclose:r1'
+    assert res['redispatch']==1 and res['recovery_of']=='jobs/legacy-failed-1'
+
+@pytest.mark.parametrize('bad',[-1,'1',True,False,None])
+def test_invalid_claim_redispatch_fails_closed_without_running_job(f,monkeypatch,bad):
+    storage,_,uri=queued(f,monkeypatch);jobs=Jobs()
+    work=postclose.read_work(uri,client=storage,now=AFTER)
+    claim=_claim_blob(storage,uri)
+    corrupt={'work_checksum':work['checksum'],'run_id':work['run_id'],'run_date':work['signal_date'],
+             'status':'dispatched','execution_name':'jobs/bad-1','redispatch':bad}
+    claim.upload_from_string(owner.json_bytes(corrupt),if_generation_match=0)
+    jobs.state='failed'
+    with pytest.raises(ValueError,match='^postclose_redispatch_invalid$'):
+        postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    assert jobs.calls==[]
+
+@pytest.mark.parametrize('bad',[-1,'1',True,False,None])
+def test_postclose_producer_run_id_rejects_invalid_redispatch(bad):
+    with pytest.raises(ValueError,match='^postclose_redispatch_invalid$'):
+        postclose.postclose_producer_run_id('root',bad)
+
+def test_redispatch_cas_race_fails_without_launching_job(f,monkeypatch):
+    storage,_,uri=queued(f,monkeypatch);jobs=Jobs()
+    postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    assert len(jobs.calls)==1
+    jobs.state='failed'
+    claim=_claim_blob(storage,uri)
+    orig_download=claim.download_as_bytes
+    def racing_download():
+        data=orig_download()
+        # Simulate another dispatcher advancing claim generation between reload and CAS write
+        claim.upload_from_string(data,if_generation_match=claim.generation)
+        return data
+    monkeypatch.setattr(claim,'download_as_bytes',racing_download)
+    with pytest.raises(PreconditionFailed):
+        postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    assert len(jobs.calls)==1
+
+def test_reconciliation_preserves_redispatch_and_recovery_of(f,monkeypatch):
+    storage,state,uri=queued(f,monkeypatch);jobs=Jobs()
+    canonical=state['producer_run_id']
+    first=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    jobs.state='failed'
+    orig_run_job=jobs.run_job
+    def lost_reply(**kwargs):
+        orig_run_job(**kwargs)
+        raise TimeoutError('lost reply')
+    jobs.run_job=lost_reply
+    with pytest.raises(TimeoutError):
+        postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    # Next call observes execution_name from Cloud Run while claim is still 'dispatching' without execution_name
+    jobs.pipeline_execution_status=lambda **kw:{'state':'running','execution_name':'jobs/reconciled-r1'}
+    reconciled=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    saved=json.loads(_claim_blob(storage,uri).download_as_bytes())
+    assert reconciled['status']=='dispatched' and reconciled['execution_name']=='jobs/reconciled-r1'
+    assert saved['redispatch']==1 and saved['recovery_of']==first['execution_name']
+    # If that reconciled r1 later fails, next dispatch advances to r2 (not r1)
+    jobs.run_job=orig_run_job
+    jobs.pipeline_execution_status=lambda **kw:{'state':'failed','execution_name':kw['execution_name']}
+    next_run=postclose.dispatch_one(uri,client=storage,jobs_client=jobs,now=AFTER)
+    assert jobs.calls[-1]['env_overrides']['DATASET_SNAPSHOT_PRODUCER_RUN_ID']==canonical+':postclose:r2'
+    assert next_run['redispatch']==2 and next_run['recovery_of']=='jobs/reconciled-r1'

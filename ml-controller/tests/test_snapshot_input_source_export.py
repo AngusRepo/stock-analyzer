@@ -18,7 +18,8 @@ def test_input_only_actual_export_includes_us_source_without_outcome_reads(monke
         calls.append(params)
         return [{'date':'2026-10-07','sentiment':'neutral','vix_close':20.}]
     monkeypatch.setattr(e,'MARKET_D1_CLIENT',SimpleNamespace(query=query))
-    monkeypatch.setattr(e,'_write_compute_snapshot',lambda **kw:kw)
+    from test_dataset_snapshot_streaming_export import CapturingComputeWriter
+    monkeypatch.setattr(e,'_open_compute_writer',CapturingComputeWriter)
     req=e.DatasetSnapshotExportRequest(business_date='2026-10-07',start_date='2023-07-01',end_date='2026-10-07',include_signals=False)
     result=e.export_backtest_dataset_snapshot(req)
     assert result['components']['us_market_signals']['vix_close'].to_list()==[20.]

@@ -30,24 +30,26 @@ COPY schemas/expected-return-contracts-v1.json /app/schemas/expected-return-cont
 # ROSTER-PREP-60 owner: the screener (worker-dist) and controller services read the same file.
 COPY schemas/price-history-eligibility-v1.json /app/schemas/price-history-eligibility-v1.json
 COPY infra/gcp-scheduler-jobs.json /app/infra/gcp-scheduler-jobs.json
-COPY worker/package.json worker/package-lock.json /app/worker/
-RUN cd /app/worker && npm ci
 COPY worker/ /app/worker/
 RUN mkdir -p /app/data
 COPY data/finlab_source_contract.json /app/data/finlab_source_contract.json
 COPY ml-controller/services/paired_nav_review_policy.json /app/ml-controller/services/paired_nav_review_policy.json
 COPY ml-controller/services/paired_nav_transport_policy.json /app/ml-controller/services/paired_nav_transport_policy.json
 COPY ml-controller/services/opb_nav_serving_source.json /app/ml-controller/services/opb_nav_serving_source.json
-RUN cd /app/worker && npx tsc -p tsconfig.json --noEmit false --rootDir src --outDir /app/worker-dist/src --module commonjs --moduleResolution node --ignoreDeprecations 6.0
-# Seal the exact native execution dependency graph into one fingerprintable
-# artifact. It has only a private stdio host, never production REST bindings.
-RUN cd /app/worker && npx esbuild src/node-runner/nativePaperJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/native-paper.cjs
-RUN cd /app/worker && npx esbuild src/node-runner/atomicPopulationJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/atomic-population.cjs
-# Preserve the source-root depth used by runtime JSON imports and fail the
-# image build before deployment if either Cloud Run Node dependency graph is
-# incomplete. Requiring library modules is side-effect free; runner entrypoints
-# are intentionally not imported because they execute jobs at module load.
-RUN node -e "require('/app/worker-dist/src/lib/evidenceContracts.js'); require('/app/worker-dist/src/lib/finlabSourceContract.js'); require('/app/worker-dist/src/lib/schedulerExecutionTickets.js'); require('/app/worker-dist/src/lib/marketScreener.js'); require('/app/worker-dist/src/lib/s12ResearchStructureSnapshots.js'); require('/app/worker-dist/src/lib/pairedNavPromotionEvidence.js'); require('/app/worker-dist/src/lib/opbNavPublication.js')"
+# Install Worker deps, compile screener/runner JS, seal the exact native and atomic
+# execution dependency graphs into fingerprintable bundles (private stdio host only,
+# never production REST bindings), smoke-test the side-effect-free library graph, and
+# delete devDependencies and raw TypeScript sources in the same layer so node_modules
+# never enters the final image. Preserve the source-root depth used by runtime JSON
+# imports; runner entrypoints are intentionally not imported because they execute jobs
+# at module load.
+RUN cd /app/worker \
+    && npm ci \
+    && npx tsc -p tsconfig.json --noEmit false --rootDir src --outDir /app/worker-dist/src --module commonjs --moduleResolution node --ignoreDeprecations 6.0 \
+    && npx esbuild src/node-runner/nativePaperJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/native-paper.cjs \
+    && npx esbuild src/node-runner/atomicPopulationJobMain.ts --bundle --platform=node --format=cjs --outfile=/app/worker-dist/atomic-population.cjs \
+    && node -e "require('/app/worker-dist/src/lib/evidenceContracts.js'); require('/app/worker-dist/src/lib/finlabSourceContract.js'); require('/app/worker-dist/src/lib/schedulerExecutionTickets.js'); require('/app/worker-dist/src/lib/marketScreener.js'); require('/app/worker-dist/src/lib/s12ResearchStructureSnapshots.js'); require('/app/worker-dist/src/lib/pairedNavPromotionEvidence.js'); require('/app/worker-dist/src/lib/opbNavPublication.js')" \
+    && rm -rf /app/worker/node_modules /app/worker/src /root/.npm
 
 # Application source.
 COPY ml-controller/ /app/

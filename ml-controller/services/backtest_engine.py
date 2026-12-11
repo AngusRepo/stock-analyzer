@@ -3323,8 +3323,18 @@ def simulate_entries_for_date(
 
     # Layer 1 (Mode B only, circuit_cfg provided): rolling 30d drawdown >
     # drawdownHalt halts ALL entries today, as Paper's P1 does. Mode A skips it.
+    dd_halt_thresh: Optional[float] = None
     if ml_predictions is not None and circuit_cfg is not None:
-        dd_halt_thresh = float(circuit_cfg.get("drawdownHalt", 0.15))
+        from services.position_risk_owner import resolve_drawdown_halt
+        contract_dd_halt = (
+            position_risk_distribution_cfg.get("drawdownHalt")
+            if isinstance(position_risk_distribution_cfg, dict)
+            else None
+        )
+        try:
+            dd_halt_thresh, _ = resolve_drawdown_halt(circuit_cfg, {"drawdownHalt": contract_dd_halt})
+        except ValueError as exc:
+            raise PositionRiskContractMissing(f"backtest_drawdown_halt_owner_missing:{exc}") from exc
         if current_drawdown_30d is not None and current_drawdown_30d > dd_halt_thresh:
             halt_reason = (f"L1 halt: dd_30d {current_drawdown_30d:.1%} "
                            f"> drawdownHalt {dd_halt_thresh:.1%}")
@@ -3506,9 +3516,9 @@ def simulate_entries_for_date(
             # Paper.ts source 269-279: mdd_mult = max(floor, (halt-dd)/(halt-start)).
             # Applied only inside (dd_scale_start, dd_halt]; outside this range no
             # scaling (> dd_halt is caught by Layer 1 halt; ≤ dd_scale_start = 1.0).
-            if current_drawdown_30d is not None:
+            if current_drawdown_30d is not None and dd_halt_thresh is not None:
                 dd_scale_start = float(circuit_cfg.get("drawdownScaleStart", 0.03))
-                dd_halt = float(circuit_cfg.get("drawdownHalt", 0.15))
+                dd_halt = dd_halt_thresh
                 mdd_floor = float(circuit_cfg.get("mddMultFloor", 0.2))
                 if (current_drawdown_30d > dd_scale_start
                         and current_drawdown_30d <= dd_halt

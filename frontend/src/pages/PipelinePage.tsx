@@ -82,6 +82,7 @@ const OPB_STATUS_LABELS: Record<string, string> = {
   cold_start_base: '樣本不足，用基準',
   no_positive_paired_edge: '無正向優勢，用基準',
   tied_paired_edge: '優勢持平，用基準',
+  no_calibrated_edge: '尚無統計確認的優勢，用基準',
   learned_policy: '學習選出',
   forced_counterfactual: '反事實比對（強制）',
 }
@@ -92,6 +93,12 @@ const OPB_ARM_LABELS: Record<string, string> = {
   liquidity_diversified: '分散（重流動性）',
   conservative_diversified: '保守分散',
   high_score_conservative: '高分保守',
+  // v3 挑戰臂（l4-opb-selection-arms-v3；#579 換臂後加 l2_0p04、ra_3p5）
+  alpha_tilt: '偏重 alpha',
+  ridge: '收縮（L2 0.02）',
+  risk_tilt: '偏重風險控制',
+  l2_0p04: '收縮（L2 0.04）',
+  ra_3p5: '風險厭惡 3.5',
 }
 
 const FUNNEL_STATUS: Record<string, string> = { success: '成功', error: '失敗或重跑中', running: '執行中', failed: '失敗' }

@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import { captureWorkerDeployGuard, assertWorkerDeployGuardUnchanged } from './worker_deploy_preflight.mjs'
+import { captureWorkerDeployGuard, assertWorkerDeployGuardUnchanged, runD1Read, createD1RetryBudget } from './worker_deploy_preflight.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const workerDir = join(root, 'worker')
@@ -24,6 +24,7 @@ function run(command, args, options = {}) {
     shell: options.shell ?? false,
     stdio: options.capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
     env: environment,
+    timeout: options.timeoutMs,
   })
   if (result.error) throw result.error
   if (result.status !== 0) {
@@ -65,11 +66,12 @@ if (!existsSync(wranglerCli)) throw new Error('locked Worker Wrangler is missing
 const schedulerSha256 = createHash('sha256').update(readFileSync(manifestPath)).digest('hex')
 const guardOptions = { run, sourceSha, canonicalProductionBranch, productionBranch }
 const productionGuard = await captureWorkerDeployGuard(guardOptions)
+const d1RetryBudget = createD1RetryBudget()
 
 // Code admission depends on the domain-native ticket authority. Remote D1
 // migrations remain explicit, so deploy must fail closed until Ops 0011 has
 // already been applied and read back.
-run(process.execPath, [
+runD1Read(run, process.execPath, [
   wranglerCli,
   'd1',
   'execute',
@@ -77,7 +79,7 @@ run(process.execPath, [
   '--remote',
   '--command',
   'SELECT ticket_id FROM scheduler_execution_tickets_v1 LIMIT 0;',
-], { cwd: workerDir })
+], { cwd: workerDir }, { budget: d1RetryBudget })
 // Reviewed retention code requires explicit schema application before code admission.
 for (const [database, query] of [
   ['stockvision-core-db','SELECT date,schema_version,status,known_score,upper_score,json,checksum FROM market_risk_quality_v1 LIMIT 0;'],
@@ -87,14 +89,14 @@ for (const [database, query] of [
   ['stockvision-ops-db', 'SELECT artifact_id,owner_id,lease_until,next_attempt_at,status FROM artifact_deletion_claims_v1 LIMIT 0;'],
   ['stockvision-learning-db', 'SELECT artifact_id,source_checksum,projection_checksum FROM s12_replay_cold_batches_v1 LIMIT 0; SELECT id,row_checksum,producer_checksum FROM s12_replay_cold_identities_v1 LIMIT 0; SELECT signal_date,outcome_known_date,cost_bps FROM s12_replay_cold_rewards_v1 JOIN s12_replay_cold_batches_v1 USING(artifact_id) LIMIT 0;'],
 ]) {
-  run(process.execPath, [wranglerCli, 'd1', 'execute', database, '--remote', '--command', query], { cwd: workerDir })
+  runD1Read(run, process.execPath, [wranglerCli, 'd1', 'execute', database, '--remote', '--command', query], { cwd: workerDir }, { budget: d1RetryBudget })
 }
 // The bounded allocator reference owner must never scan all inactive history.
 // A namesake nonpartial index is not an equivalent migration.
-const allocatorIndexState = JSON.parse(run(process.execPath, [
+const allocatorIndexState = JSON.parse(runD1Read(run, process.execPath, [
   wranglerCli, 'd1', 'execute', 'stockvision-ops-db', '--remote', '--json', '--command',
   "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_allocator_forecast_active_refs_v1';",
-], { cwd: workerDir, capture: true }))
+], { cwd: workerDir, capture: true }, { budget: d1RetryBudget }))
 const allocatorIndexSql = String(allocatorIndexState?.[0]?.results?.[0]?.sql ?? '').replace(/\s/g, '').toLowerCase()
 if (!Array.isArray(allocatorIndexState) || allocatorIndexState.length !== 1
   || allocatorIndexState[0]?.success !== true || allocatorIndexState[0]?.results?.length !== 1
@@ -104,7 +106,7 @@ if (!Array.isArray(allocatorIndexState) || allocatorIndexState.length !== 1
 }
 // A frozen calibration attempt is tied to its source tag. Finish the attempt
 // and explicitly apply Learning 0058 before admitting a different build.
-const calibrationState = JSON.parse(run(process.execPath, [
+const calibrationState = JSON.parse(runD1Read(run, process.execPath, [
   wranglerCli, 'd1', 'execute', 'stockvision-learning-db', '--remote', '--json', '--command',
   'SELECT run_id,revision,commit_token,checkpoint_json FROM s12_calibration_work_v1 LIMIT 0; '
   + 'SELECT run_id,id,row_json,payload_bytes FROM s12_calibration_work_rows_v1 LIMIT 0; '
@@ -112,7 +114,7 @@ const calibrationState = JSON.parse(run(process.execPath, [
   + 'SELECT run_id,signal_key,kind,rows FROM s12_calibration_work_censor_v1 LIMIT 0; '
   + 'SELECT canonical_run_id,work_id FROM s12_calibration_work_current_v1 LIMIT 0; '
   + "SELECT COUNT(*) AS active FROM s12_calibration_work_v1 WHERE phase IN ('reading','ready');",
-], { cwd: workerDir, capture: true }))
+], { cwd: workerDir, capture: true }, { budget: d1RetryBudget }))
 if (!Array.isArray(calibrationState) || calibrationState.length !== 6
   || calibrationState.some(result => result.success !== true)
   || calibrationState.at(-1)?.results?.[0]?.active !== 0) {

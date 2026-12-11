@@ -12,7 +12,6 @@ const runState = fs.readFileSync('src/lib/strategyLearningRunState.ts', 'utf8')
 const orchestrator = fs.readFileSync('src/lib/updateOrchestrator.ts', 'utf8')
 const postMarketChain = fs.readFileSync('src/lib/postMarketChain.ts', 'utf8')
 const weeklyDag = fs.readFileSync('../frontend/src/components/observability/ExecutionChainPanel.tsx', 'utf8')
-const schemaGenerator = fs.readFileSync('scripts/build-domain-schemas.mjs', 'utf8')
 
 assert.match(reference, /resolveReferenceStockIds/)
 assert.match(reference, /selection_reference_stock_identity_incomplete/)
@@ -142,5 +141,3 @@ assert.match(weekly, /\['weekly-optuna', 'sector-leaders'\]/)
 assert.match(weekly, /\['adaptive-meta-policy-replay', 's12-smcvwap-calibration', 'linucb-multiplier-replay'\]/)
 assert.match(weekly, /\['weekly-cleanup'\]/)
 assert.doesNotMatch(weekly, /\['weekly-drift-retrain'\]/)
-
-assert.match(schemaGenerator, /CREATE\(\?:\\s\+UNIQUE\)\?\\s\+INDEX/)

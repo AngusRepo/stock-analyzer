@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot plus objects synced from domain-migrations/research. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
 CREATE TABLE IF NOT EXISTS input_snapshots (
   snapshot_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -488,3 +488,59 @@ CREATE TRIGGER IF NOT EXISTS research_retention_releases_v1_immutable_replace
 
 CREATE INDEX IF NOT EXISTS idx_research_retention_release_lookup
 ON research_retention_releases_v1(dataset_id,released_at,artifact_id);
+
+-- Synced from domain-migrations/research; do not edit by hand.
+
+CREATE TABLE IF NOT EXISTS research_trial_sources_v1 (
+ receipt_id TEXT PRIMARY KEY CHECK(length(receipt_id)=64),
+ run_key TEXT NOT NULL, logical_id TEXT NOT NULL,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS research_trial_sources_v1_run ON research_trial_sources_v1(run_key,logical_id);
+
+CREATE TRIGGER IF NOT EXISTS research_trial_sources_v1_no_update BEFORE UPDATE ON research_trial_sources_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_sources_v1_no_delete BEFORE DELETE ON research_trial_sources_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_sources_v1_no_replace BEFORE INSERT ON research_trial_sources_v1
+ WHEN EXISTS (SELECT 1 FROM research_trial_sources_v1 WHERE receipt_id=NEW.receipt_id)
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS research_trial_runs_v1 (
+ receipt_id TEXT PRIMARY KEY CHECK(length(receipt_id)=64),
+ run_key TEXT NOT NULL, logical_id TEXT NOT NULL,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS research_trial_runs_v1_run ON research_trial_runs_v1(run_key,logical_id);
+
+CREATE TRIGGER IF NOT EXISTS research_trial_runs_v1_no_update BEFORE UPDATE ON research_trial_runs_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_runs_v1_no_delete BEFORE DELETE ON research_trial_runs_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_runs_v1_no_replace BEFORE INSERT ON research_trial_runs_v1
+ WHEN EXISTS (SELECT 1 FROM research_trial_runs_v1 WHERE receipt_id=NEW.receipt_id)
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS research_trial_observations_v1 (
+ receipt_id TEXT PRIMARY KEY CHECK(length(receipt_id)=64),
+ run_key TEXT NOT NULL, logical_id TEXT NOT NULL,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS research_trial_observations_v1_run ON research_trial_observations_v1(run_key,logical_id);
+
+CREATE TRIGGER IF NOT EXISTS research_trial_observations_v1_no_update BEFORE UPDATE ON research_trial_observations_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_observations_v1_no_delete BEFORE DELETE ON research_trial_observations_v1
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS research_trial_observations_v1_no_replace BEFORE INSERT ON research_trial_observations_v1
+ WHEN EXISTS (SELECT 1 FROM research_trial_observations_v1 WHERE receipt_id=NEW.receipt_id)
+ BEGIN SELECT RAISE(ABORT,'research_ledger_immutable'); END;

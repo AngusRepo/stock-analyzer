@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot plus objects synced from domain-migrations/paper. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
 CREATE TABLE IF NOT EXISTS paper_accounts (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   name          TEXT NOT NULL DEFAULT 'AI 模擬帳戶',
@@ -478,4 +478,156 @@ CREATE TABLE IF NOT EXISTS paper_or_range_v1 (
  source TEXT NOT NULL, latched_ms INTEGER NOT NULL,
  revisions_json TEXT NOT NULL DEFAULT '[]', subscribed_at TEXT,
  PRIMARY KEY(account_id,trade_date,symbol)
+);
+
+-- Synced from domain-migrations/paper; do not edit by hand.
+
+CREATE INDEX IF NOT EXISTS idx_paper_kelly_calibration_runs_date
+  ON paper_kelly_calibration_runs_v1(knowledge_cutoff_date DESC, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_paper_kelly_calibration_artifacts_run
+  ON paper_kelly_calibration_artifacts_v1(run_id, trained_through_date DESC);
+
+CREATE TABLE IF NOT EXISTS paper_corporate_entitlements_v1 (
+  account_id INTEGER NOT NULL REFERENCES paper_accounts(id),
+  action_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('cash','stock','subscription')),
+  ex_date TEXT NOT NULL,
+  eligible_shares INTEGER NOT NULL CHECK(eligible_shares > 0),
+  cash_due REAL NOT NULL DEFAULT 0 CHECK(cash_due >= 0),
+  shares_due REAL NOT NULL DEFAULT 0 CHECK(shares_due >= 0),
+  whole_shares_due INTEGER NOT NULL DEFAULT 0 CHECK(whole_shares_due >= 0),
+  fractional_treatment TEXT CHECK(fractional_treatment IS NULL OR fractional_treatment='book_entry_fee'),
+  cash_rounding TEXT CHECK(cash_rounding IS NULL OR cash_rounding='floor_twd'),
+  share_cost_basis REAL NOT NULL DEFAULT 0 CHECK(share_cost_basis >= 0),
+  position_basis_json TEXT,
+  rights_json TEXT,
+  payable_date TEXT,
+  terms_json TEXT NOT NULL,
+  source_checksum TEXT NOT NULL,
+  recognized_at TEXT NOT NULL,
+  settled INTEGER NOT NULL DEFAULT 0 CHECK(settled IN (0,1)),
+  settled_at TEXT,
+  PRIMARY KEY(account_id,action_id),
+  CHECK((kind='cash' AND shares_due=0) OR (kind='stock' AND cash_due=0)
+    OR (kind='subscription' AND cash_due=0 AND shares_due=0 AND rights_json IS NOT NULL))
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_corporate_outstanding
+  ON paper_corporate_entitlements_v1(account_id,settled,payable_date);
+
+CREATE TABLE IF NOT EXISTS paper_corporate_sessions_v1 (
+  account_id INTEGER NOT NULL REFERENCES paper_accounts(id),
+  session_date TEXT NOT NULL,
+  source_checksum TEXT NOT NULL,
+  processed_at TEXT NOT NULL,
+  PRIMARY KEY(account_id,session_date)
+);
+
+CREATE TABLE IF NOT EXISTS l4_portfolio_plans_v1 (
+  plan_id TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL CHECK(account_id=1),
+  signal_date TEXT NOT NULL,
+  policy_identity TEXT NOT NULL,
+  activated INTEGER NOT NULL DEFAULT 0 CHECK(activated IN (0,1)),
+  allocation_snapshot_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_l4_portfolio_plans_date ON l4_portfolio_plans_v1(account_id,signal_date);
+
+CREATE TABLE IF NOT EXISTS l4_policy_account_rewards_v1 (
+  receipt_id TEXT PRIMARY KEY,
+  known_date TEXT NOT NULL,
+  policy_identity TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS l4_replan_requests_v1 (
+  request_id TEXT PRIMARY KEY,
+  source_plan_id TEXT NOT NULL,
+  result_plan_id TEXT,
+  request_json TEXT NOT NULL CHECK(json_valid(request_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS l4_portfolio_head_v1 (
+  account_id INTEGER PRIMARY KEY CHECK(account_id=1),
+  plan_id TEXT REFERENCES l4_portfolio_plans_v1(plan_id)
+);
+
+CREATE TABLE IF NOT EXISTS l4_replan_outbox_v1 (
+  request_id TEXT PRIMARY KEY,
+  source_plan_id TEXT NOT NULL REFERENCES l4_portfolio_plans_v1(plan_id),
+  request_json TEXT NOT NULL CHECK(json_valid(request_json)),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','expired')),
+  result_plan_id TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS paper_p5_rearms_v1 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id TEXT NOT NULL UNIQUE,
+  account_id INTEGER NOT NULL REFERENCES paper_accounts(id),
+  cutoff_sell_id INTEGER NOT NULL CHECK(cutoff_sell_id > 0),
+  last_order_id INTEGER NOT NULL CHECK(last_order_id >= cutoff_sell_id),
+  previous_rearm_id INTEGER NOT NULL CHECK(previous_rearm_id >= 0),
+  incident_ref TEXT NOT NULL,
+  repair_version TEXT NOT NULL,
+  validation_ref TEXT NOT NULL,
+  validation_sha256 TEXT NOT NULL,
+  approved_by TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(account_id, cutoff_sell_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_p5_rearms_account ON paper_p5_rearms_v1(account_id, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_paper_orders_account_side_id ON paper_orders(account_id, side, id DESC);
+
+CREATE TRIGGER IF NOT EXISTS p5_rearms_no_update BEFORE UPDATE ON paper_p5_rearms_v1
+BEGIN SELECT RAISE(ABORT, 'p5_rearm_audit_is_append_only'); END;
+
+CREATE TRIGGER IF NOT EXISTS p5_rearms_no_delete BEFORE DELETE ON paper_p5_rearms_v1
+BEGIN SELECT RAISE(ABORT, 'p5_rearm_audit_is_append_only'); END;
+
+CREATE TABLE IF NOT EXISTS paper_daily_plan_reviews_v1 (
+ account_id INTEGER NOT NULL, trade_date TEXT NOT NULL, checksum TEXT NOT NULL,
+ plan_id TEXT NOT NULL, previous_hash TEXT, revision INTEGER NOT NULL CHECK(revision>=0),
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(account_id,trade_date,checksum)
+);
+
+CREATE TABLE IF NOT EXISTS paper_daily_plan_heads_v1 (
+ account_id INTEGER NOT NULL, trade_date TEXT NOT NULL, checksum TEXT NOT NULL, plan_id TEXT NOT NULL,
+ PRIMARY KEY(account_id,trade_date),
+ FOREIGN KEY(account_id,trade_date,checksum) REFERENCES paper_daily_plan_reviews_v1(account_id,trade_date,checksum)
+);
+
+CREATE TABLE IF NOT EXISTS paper_rotation_outcomes_v1 (
+  account_id INTEGER NOT NULL,
+  order_id INTEGER NOT NULL REFERENCES paper_orders(id),
+  as_of_date TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('immature','missing_data','mature')),
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+  PRIMARY KEY(account_id,order_id,as_of_date)
+);
+
+CREATE TABLE IF NOT EXISTS paper_second_breakout_state_v2 (
+ account_id INTEGER NOT NULL, trade_date TEXT NOT NULL, symbol TEXT NOT NULL, policy TEXT NOT NULL,
+ first_signal_ms INTEGER NOT NULL, evaluated_ms INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('unknown','weak_waiting','passed')),
+ evidence_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(account_id,trade_date,symbol,policy)
+);
+
+CREATE TABLE IF NOT EXISTS paper_second_breakout_signals_v2 (
+ account_id INTEGER NOT NULL, trade_date TEXT NOT NULL, symbol TEXT NOT NULL, policy TEXT NOT NULL,
+ signal_ms INTEGER NOT NULL, evidence_json TEXT NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(account_id,trade_date,symbol,policy,signal_ms)
 );

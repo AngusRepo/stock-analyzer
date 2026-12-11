@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot plus objects synced from domain-migrations/market. Change schema only through a migration, then run: node scripts/build-domain-schemas.mjs
 CREATE TABLE IF NOT EXISTS stock_prices (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   stock_id   INTEGER NOT NULL,
@@ -1012,3 +1012,39 @@ CREATE TABLE IF NOT EXISTS market_regime_state_revisions_v1 (
 );
 CREATE INDEX IF NOT EXISTS idx_market_regime_state_revisions_v1_asof
  ON market_regime_state_revisions_v1(run_date,computed_at DESC,recorded_at DESC);
+
+-- Synced from domain-migrations/market; do not edit by hand.
+
+CREATE TABLE IF NOT EXISTS sector_flow_pit_generations_v1 (
+  generation_id TEXT PRIMARY KEY,
+  signal_date TEXT NOT NULL,
+  available_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+  payload_checksum TEXT NOT NULL CHECK(length(payload_checksum)=64),
+  row_count INTEGER NOT NULL CHECK(row_count>0),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_sector_flow_pit_generation_cutoff
+  ON sector_flow_pit_generations_v1(signal_date DESC, available_at DESC);
+
+CREATE TRIGGER IF NOT EXISTS sector_flow_pit_generation_no_update
+BEFORE UPDATE ON sector_flow_pit_generations_v1 BEGIN
+  SELECT RAISE(ABORT, 'sector_flow_pit_generation_immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS finlab_source_sessions_v1 (
+  session_date TEXT PRIMARY KEY,
+  source_run_id TEXT NOT NULL,
+  positive_close_count INTEGER NOT NULL CHECK(positive_close_count>=100),
+  source_checksum TEXT NOT NULL,
+  observed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_finlab_source_sessions_date
+  ON finlab_source_sessions_v1(session_date);
+
+CREATE TRIGGER IF NOT EXISTS finlab_source_session_no_update
+BEFORE UPDATE ON finlab_source_sessions_v1 BEGIN
+  SELECT RAISE(ABORT, 'finlab_source_session_immutable');
+END;

@@ -60,6 +60,11 @@ const domainMigrationTransientTables = new Set([
   // MK-3 lineage runs (market/0016): written only by the FinLab materializer (controller/Modal); no
   // Worker path routes it. Register in dataDomainRegistry.ts (market, full_scalar) at the next re-pin.
   'canonical_lineage_runs',
+  // Card #631 PR-1 (paper/0015, core/0010, learning/0081): accessed directly via databaseForDataDomain
+  // so dataDomainRegistry.ts (a native bundle input) stays reuse; register at the next re-pin.
+  'paper_retention_releases_v1',
+  'core_retention_releases_v1',
+  'meta_shadow_cold_stats_v1',
 ])
 const productionSqlFiles = [
   'schema.sql',

@@ -187,19 +187,37 @@ export function insertBatchSql(rows: readonly UniverseRow[]): string {
   ].join('\n')
 }
 
+/**
+ * Q-8 (Card #631 PR-1 O-1): skip rows dated strictly below a released-date floor so
+ * historical universe backfills cannot recreate rows already drained by ops_funnel_hot_v1.
+ */
+export function filterRowsAboveReleasedFloor(
+  rows: readonly UniverseRow[],
+  releasedDateFloor: string | null | undefined,
+): { kept: UniverseRow[]; skippedBelowFloor: number } {
+  if (!releasedDateFloor) return { kept: [...rows], skippedBelowFloor: 0 }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(releasedDateFloor)) {
+    throw new Error(`invalid_released_date_floor:${releasedDateFloor}`)
+  }
+  const kept = rows.filter((row) => row.date >= releasedDateFloor)
+  return { kept, skippedBelowFloor: rows.length - kept.length }
+}
+
 /** Split rows into INSERT statements bounded by row count and SQL byte size. */
 export function buildInsertBatches(
   rows: readonly UniverseRow[],
   maxRows = DEFAULT_BATCH_MAX_ROWS,
   maxBytes = DEFAULT_BATCH_MAX_BYTES,
+  releasedDateFloor?: string | null,
 ): { sql: string; rows: UniverseRow[] }[] {
+  const { kept } = filterRowsAboveReleasedFloor(rows, releasedDateFloor)
   const batches: { sql: string; rows: UniverseRow[] }[] = []
   let current: UniverseRow[] = []
   const flush = () => {
     if (current.length) batches.push({ sql: insertBatchSql(current), rows: current })
     current = []
   }
-  for (const row of rows) {
+  for (const row of kept) {
     const single = insertBatchSql([row])
     if (Buffer.byteLength(single, 'utf8') > maxBytes) throw new Error(`row_exceeds_statement_limit:${row.run_id}:${row.symbol}`)
     if (current.length >= maxRows || Buffer.byteLength(insertBatchSql([...current, row]), 'utf8') > maxBytes) flush()

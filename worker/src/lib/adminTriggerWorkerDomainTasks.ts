@@ -1322,7 +1322,16 @@ export function buildAdminWorkerDomainTaskMap(
       const { materializeStrategyEvidenceMetrics } = await import('./strategyEvidenceMetrics')
       const endDate = c.req.query('end_date') || requestedRunDate() || twToday()
       const outcomeAsOfDate = c.req.query('outcome_as_of_date') || twToday()
-      const startDate = c.req.query('start_date') || undefined
+      const requestedStartDate = c.req.query('start_date') || undefined
+      // Card #631 PR-1 (L-5): clamp manual start_date to price_horizon_labels_v2 released-date floor.
+      const { PRICE_HORIZON_V2_FLOOR_DATASET, loadReleasedDateFloor } = await import('./learningReleasedDateFloor')
+      const v2ReleasedFloor = await loadReleasedDateFloor(
+        databaseForDataDomain(c.env, 'learning'),
+        PRICE_HORIZON_V2_FLOOR_DATASET,
+      )
+      const startDate = requestedStartDate && v2ReleasedFloor && requestedStartDate < v2ReleasedFloor
+        ? v2ReleasedFloor
+        : requestedStartDate
       const maxSignalDates = parseBoundedPositiveInt(c.req.query('max_signal_dates'), 60, 260)
       const maxProcessDates = parseBoundedPositiveInt(c.req.query('max_process_dates'), 8, 40)
       const force = c.req.query('force') === '1'
@@ -1613,7 +1622,7 @@ export function buildAdminWorkerDomainTaskMap(
       } = await import('./storageCapacityTelemetry')
       const health = await runStorageHealthCheck(c.env)
       const opsDb = databaseForDataDomain(c.env, 'ops')
-      const [{ results }, currentRows, capacityHistory, backfillBaselines] = await Promise.all([
+      const [{ results }, currentRows, capacityHistory, backfillBaselines, sessionRows] = await Promise.all([
         opsDb.prepare(`
           SELECT retention_class, status, COUNT(*) AS artifacts,
                  COALESCE(SUM(byte_size), 0) AS bytes
@@ -1623,18 +1632,26 @@ export function buildAdminWorkerDomainTaskMap(
         `).all(),
         inspectStorageCapacityTelemetry(c.env),
         opsDb.prepare(`
-          SELECT domain, binding_name, used_bytes, observed_date
+          SELECT domain, binding_name, used_bytes, max_bytes, observed_date, observed_at
             FROM storage_capacity_daily
-           WHERE observed_date >= date(?, '-45 days')
+           WHERE observed_date >= date(?, '-70 days')
              AND date(observed_at, '+8 hours') = observed_date
            ORDER BY observed_date ASC, observed_at ASC
         `).bind(observedDate).all<{
           domain: string
           binding_name: string
           used_bytes: number
+          max_bytes: number
           observed_date: string
+          observed_at: string
         }>(),
         loadStorageCapacityBackfillBaselines(c.env),
+        databaseForDataDomain(c.env, 'market').prepare(`
+          SELECT session_date
+            FROM market_trading_sessions
+           WHERE session_date >= date(?, '-70 days')
+             AND session_date <= ?
+        `).bind(observedDate, observedDate).all<{ session_date: string }>().catch(() => ({ results: [] })),
       ])
       const baselineByDomain = new Map(
         backfillBaselines.results.map((row) => [row.domain, row.baseline_after] as const),
@@ -1668,11 +1685,59 @@ export function buildAdminWorkerDomainTaskMap(
           ...forecast,
         }
       })
+      // Card #631 PR-1 (M-1): 30-trading-night steady-state evaluation & operator alert channel.
+      const {
+        STEADY_STATE_PASS_STATUS_KV_KEY,
+        detectSteadyStateAlerts,
+        evaluateStorageSteadyState,
+      } = await import('./storageSteadyState')
+      const steadyStateHistory = [
+        ...(capacityHistory.results ?? []).map((point) => ({
+          binding_name: point.binding_name,
+          observed_date: point.observed_date,
+          observed_at: point.observed_at,
+          used_bytes: Number(point.used_bytes),
+          max_bytes: Number(point.max_bytes),
+        })),
+        ...currentRows.map((row) => ({
+          binding_name: row.binding_name,
+          observed_date: observedDate,
+          observed_at: `${observedDate}T06:55:00+08:00`,
+          used_bytes: Number(row.used_bytes),
+          max_bytes: Number(row.max_bytes),
+        })),
+      ]
+      const steadyState = evaluateStorageSteadyState({
+        history: steadyStateHistory,
+        sessions: (sessionRows.results ?? []).map((row) => String(row.session_date)),
+        observedDate,
+      })
+      let prevPass: Record<string, boolean> = {}
+      try {
+        const stored = await c.env.KV?.get(STEADY_STATE_PASS_STATUS_KV_KEY, 'json') as Record<string, boolean> | null
+        if (stored && typeof stored === 'object') prevPass = stored
+      } catch {
+        prevPass = {}
+      }
+      const {
+        capacityRunwayWarningPrefix,
+        reportStorageSteadyStateAlerts,
+        summarizeStorageCapacityRunway,
+      } = await import('./storageHealthSeverity')
+      const steadyAlerts = detectSteadyStateAlerts(steadyState, prevPass)
+      if (steadyAlerts.length) {
+        await reportStorageSteadyStateAlerts(c.env, 'storage-capacity-report', observedDate, steadyAlerts)
+      }
+      try {
+        const nextPass = Object.fromEntries(steadyState.map((r) => [r.binding_name, r.pass]))
+        await c.env.KV?.put(STEADY_STATE_PASS_STATUS_KV_KEY, JSON.stringify(nextPass), { expirationTtl: 14 * 86_400 })
+      } catch {
+        // Non-blocking observational cache for pass->fail transition detection.
+      }
       // M4: per-database days to 90%, labelled with the health check's own alert
       // decision (live domains under the alert days; frozen legacy never judged).
       // The runway rows leave the health echo so the summary carries them once;
       // the system-log warning stays with storage-health-check.
-      const { capacityRunwayWarningPrefix, summarizeStorageCapacityRunway } = await import('./storageHealthSeverity')
       const runway = summarizeStorageCapacityRunway(health)
       const {
         capacity_runway: _runwayRows,
@@ -1680,7 +1745,7 @@ export function buildAdminWorkerDomainTaskMap(
         capacity_runway_alert_domains: _runwayAlertDomains,
         ...healthEcho
       } = health
-      return `storage_capacity_report ${capacityRunwayWarningPrefix(runway)}observed_date=${observedDate} lineage_run_date=${lineageRunDate} runway=${JSON.stringify(runway)} health=${JSON.stringify(healthEcho)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
+      return `storage_capacity_report ${capacityRunwayWarningPrefix(runway)}observed_date=${observedDate} lineage_run_date=${lineageRunDate} runway=${JSON.stringify(runway)} steady_state=${JSON.stringify(steadyState)} health=${JSON.stringify(healthEcho)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
     },
     'learning-retention-readiness': async () => {
       const { inspectLearningTenYearRetentionReadiness } = await import('./learningTenYearRetentionReadiness')

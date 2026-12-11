@@ -139,6 +139,35 @@ def test_refresh_stockvision_diff_counts_queries_only_manifest_lane_keys(monkeyp
     assert manifest["summary"]["gap_fill_rows"] == 1
 
 
+def test_d1_counts_clamps_mk6a_key_to_released_date_floor(monkeypatch):
+    import sqlite3
+
+    tool = _load_tool()
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.executescript((REPO_ROOT / "worker" / "domain-schemas" / "market.sql").read_text(encoding="utf-8"))
+    con.execute(
+        "INSERT INTO canonical_regime_context_daily(date, dataset, field, category, source, value, lineage_json, as_of_date) "
+        "VALUES ('2026-01-05','tw_margin','bal','all','finlab',1.0,'{}','2026-01-05'),"
+        "('2026-09-01','tw_margin','bal','all','finlab',2.0,'{}','2026-09-01')"
+    )
+    con.execute(
+        "INSERT INTO market_retention_releases_v1(artifact_id, checksum, dataset_id, row_count) "
+        "VALUES ('released-floor:canonical_regime_context_daily:2026-08-15','sha256:abc','canonical_regime_context_daily:released_floor',1)"
+    )
+
+    monkeypatch.setattr(tool, "d1_unavailable", lambda _step: False)
+    monkeypatch.setattr(
+        tool,
+        "market_d1_query",
+        lambda sql, params=None: [dict(r) for r in con.execute(sql, list(params or [])).fetchall()],
+    )
+
+    counts = tool.d1_counts("2026-01-01", keys=["canonical_regime_context_daily"])
+    assert counts == {"canonical_regime_context_daily": 1}
+    con.close()
+
+
 def test_materialize_specs_queries_only_selected_lane_keys(monkeypatch, tmp_path):
     import types
     import pandas as pd

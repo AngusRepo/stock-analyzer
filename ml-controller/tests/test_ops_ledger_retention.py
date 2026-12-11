@@ -74,8 +74,9 @@ def _remaining(con):
 def test_cutoff_uses_retention_days_and_rejects_short_windows():
     now = datetime(2026, 10, 29, tzinfo=timezone.utc)
     assert olr.cutoff_for(now, 400) == '2025-09-24 00:00:00'
+    assert olr.cutoff_for(now, 30) == '2026-09-29 00:00:00'
     with pytest.raises(ValueError):
-        olr.cutoff_for(now, 30)
+        olr.cutoff_for(now, 29)
 
 
 def test_plan_is_read_only_and_counts_noop_rows(db):

@@ -1064,3 +1064,28 @@ CREATE TABLE IF NOT EXISTS post_verify_task_receipts_v1 (
 );
 CREATE INDEX IF NOT EXISTS idx_post_verify_task_receipts_state_date
   ON post_verify_task_receipts_v1(state,business_date);
+
+-- Ops 0025 + 0031: per-dataset hot-window drain gates with hot_window_unit (C-2/C-7).
+CREATE TABLE IF NOT EXISTS data_retention_dataset_gates (
+  policy_id TEXT NOT NULL,
+  dataset_id TEXT NOT NULL,
+  hot_retention_days INTEGER NOT NULL CHECK(hot_retention_days >= 30),
+  hot_window_unit TEXT NOT NULL DEFAULT 'days' CHECK(hot_window_unit IN ('days', 'sessions')),
+  action TEXT NOT NULL CHECK(action IN ('archive_only', 'archive_delete')),
+  status TEXT NOT NULL CHECK(status IN ('draft', 'active', 'retired')),
+  version INTEGER NOT NULL DEFAULT 1,
+  approved_reason TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(policy_id, dataset_id),
+  FOREIGN KEY(policy_id) REFERENCES data_retention_policies(policy_id)
+);
+
+-- Ops 0028: business_date-leading index on scheduler_execution_tickets_v1.
+CREATE INDEX IF NOT EXISTS idx_scheduler_execution_tickets_business_date
+  ON scheduler_execution_tickets_v1(business_date);
+
+-- Ops 0031 (O-4): partial index for bounded no-op data_retention_run_items cleanup (30d).
+CREATE INDEX IF NOT EXISTS idx_retention_run_items_noop_completed
+  ON data_retention_run_items(completed_at)
+  WHERE deleted_rows=0 AND archived_rows=0 AND scrubbed_rows=0;

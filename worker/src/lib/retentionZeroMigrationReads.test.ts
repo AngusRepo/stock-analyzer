@@ -345,8 +345,11 @@ test('A3: price_horizon_labels_v1 pagination matches substr order and all 7 adde
     // 3. Timestamp / non-indexed sources must retain substr(...)
     const tsSource = retentionR2PolicyConfig('legacy_hot_r2_v1')!.sources.find((s) => s.datasetId === 'null_date_predictions')!
     assert.ok(buildRetentionArchiveOnlyQuery(tsSource, null).includes('substr(substr(p.generated_at, 1, 10), 1, 10)'))
-    const nonIndexedSource = retentionR2PolicyConfig('learning_lineage_v1')!.sources.find((s) => s.datasetId === 'price_horizon_labels_v2')!
-    assert.ok(buildRetentionArchiveOnlyQuery(nonIndexedSource, null).includes('substr(price_horizon_labels_v2.price_date, 1, 10)'))
+    const nonIndexedSource = retentionR2PolicyConfig('learning_lineage_v1')!.sources.find((s) => s.datasetId === 'dataset_snapshots')!
+    assert.ok(buildRetentionArchiveOnlyQuery(nonIndexedSource, null).includes('substr(dataset_snapshots.business_date, 1, 10)'))
+    // PR-1 L-5 added idx_price_horizon_labels_v2_price_date, so v2 now uses raw indexed date comparison.
+    const indexedV2Source = retentionR2PolicyConfig('learning_lineage_v1')!.sources.find((s) => s.datasetId === 'price_horizon_labels_v2')!
+    assert.ok(!buildRetentionArchiveOnlyQuery(indexedV2Source, null).includes('substr(price_horizon_labels_v2.price_date, 1, 10)'))
   } finally {
     learningDb.close()
     marketDb.close()

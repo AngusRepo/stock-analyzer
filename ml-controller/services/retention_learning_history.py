@@ -30,6 +30,11 @@ DATASETS = {
     's12_structure_snapshots': ('trade_date', (('id',), ('trade_date', 'symbol', 'source'))),
     'strategy_decision_log': ('date', (('decision_id',), ('date', 'symbol', 'strategy_id', 'strategy_version'))),
     'strategy_label_matrix_v4': ('signal_date', (('signal_date', 'symbol', 'producer_run_id', 'strategy_id', 'strategy_version'),)),
+    'price_horizon_labels_v2': ('price_date', (('stock_id', 'price_date', 'horizon_days'),)),
+    'pit_factor_shadow_daily_v1': ('signal_date', (('signal_date', 'symbol'),)),
+    'persona_opinions': ('date', (('date', 'symbol'),)),
+    'strategy_candidate_contexts': ('date', (('context_id',), ('date', 'symbol', 'context_hash'))),
+    'meta_shadow_decisions': ('business_date', (('decision_id',),)),
 }
 
 

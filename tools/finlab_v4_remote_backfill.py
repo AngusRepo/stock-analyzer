@@ -2104,12 +2104,27 @@ def d1_counts(start: str, keys: Iterable[str] | None = None) -> dict[str, int] |
                                  "AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'"),
         "canonical_institutional_amount_daily": "SELECT COUNT(*) AS n FROM canonical_institutional_amount_daily WHERE date >= ?",
         "canonical_market_index_daily": "SELECT COUNT(*) AS n FROM canonical_market_index_daily WHERE date >= ?",
-        "canonical_futures_daily": "SELECT COUNT(*) AS n FROM canonical_futures_daily WHERE date >= ?",
+        # Q-9 (Card #631 PR-1 MK-6a): clamp missing-data count window to market_retention_releases_v1
+        # released-date floor in-SQL (single covering-index query) so dates drained by market_short_hot_v1
+        # are not miscounted as missing.
+        "canonical_futures_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_futures_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) "
+            "FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), ''))"
+        ),
         "canonical_market_summary_daily": "SELECT COUNT(*) AS n FROM canonical_market_summary_daily WHERE date >= ?",
-        "canonical_regime_context_daily": "SELECT COUNT(*) AS n FROM canonical_regime_context_daily WHERE date >= ?",
+        "canonical_regime_context_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_regime_context_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) "
+            "FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_regime_context_daily:released_floor'), ''))"
+        ),
         "canonical_revenue_monthly": "SELECT COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month >= ?",
         "canonical_broker_flow_daily": "SELECT COUNT(*) AS n FROM canonical_broker_flow_daily WHERE date >= ?",
-        "canonical_broker_rank_daily": "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily WHERE date >= ?",
+        "canonical_broker_rank_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) "
+            "FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), ''))"
+        ),
     }
     counts: dict[str, int] = {}
     for key, sql in queries.items():

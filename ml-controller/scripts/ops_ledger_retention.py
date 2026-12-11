@@ -40,7 +40,8 @@ Execute = Callable[[str, list[Any]], dict]
 
 
 def cutoff_for(now: datetime, retention_days: int) -> str:
-    if retention_days < 90:
+    # Card #631 PR-1 (O-4, C-6): aligned with Worker 30-day no-op retention cleanup.
+    if retention_days < 30:
         raise ValueError('ops_ledger_retention_days_too_small')
     return (now.astimezone(timezone.utc) - timedelta(days=retention_days)).strftime('%Y-%m-%d %H:%M:%S')
 

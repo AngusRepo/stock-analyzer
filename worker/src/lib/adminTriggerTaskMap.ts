@@ -7,6 +7,7 @@ export interface SchedulerCallbackContext {
   businessDate?: string
   schedulerTicketId?: string
   schedulerRunId?: string
+  policyReason?: string
 }
 
 export interface TriggerDeps {

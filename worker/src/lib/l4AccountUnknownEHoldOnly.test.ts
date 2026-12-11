@@ -22,6 +22,7 @@ const L3_IDENTITY = {
 }
 const ALLOCATOR_SCRIPT = fileURLToPath(new URL('../../../ml-controller/tests/l4_native_chain_allocator.py', import.meta.url))
 const P = RISK_CONFIG_FIXTURE.portfolio
+const NEEDS_PY = process.env.NAV_TEST_PYTHON ? false : 'NAV_TEST_PYTHON unset: needs an interpreter with ml-controller deps'
 
 function seedRisk(
   f: ReturnType<typeof l4NativeFixture>,
@@ -74,7 +75,7 @@ function runRealAllocator(f: ReturnType<typeof l4NativeFixture>, account: any) {
   return JSON.parse(line).envelope.plan
 }
 
-test('Card #600: market domain read failure (DROP market_breadth) with holdings -> hold-only context and real allocator keeps holding weight', async () => {
+test('Card #600: market domain read failure (DROP market_breadth) with holdings -> hold-only context and real allocator keeps holding weight', { skip: NEEDS_PY }, async () => {
   const f = l4NativeFixture()
   try {
     seedRisk(f, 'green', 10)
@@ -102,7 +103,7 @@ test('Card #600: market domain read failure (DROP market_breadth) with holdings 
   }
 })
 
-test('Card #600: market domain read failure with holding weight > maxSingleNamePct raises name_cap to maxHeldWeight', async () => {
+test('Card #600: market domain read failure with holding weight > maxSingleNamePct raises name_cap to maxHeldWeight', { skip: NEEDS_PY }, async () => {
   const f = l4NativeFixture()
   try {
     seedRisk(f, 'green', 10)
@@ -126,7 +127,7 @@ test('Card #600: market domain read failure with holding weight > maxSingleNameP
   }
 })
 
-test('Card #600: trading:risk_config KV get throw (FAIL_CLOSED_RISK_CONFIG) does not crush holdings name_cap to 0', async () => {
+test('Card #600: trading:risk_config KV get throw (FAIL_CLOSED_RISK_CONFIG) does not crush holdings name_cap to 0', { skip: NEEDS_PY }, async () => {
   const f = l4NativeFixture()
   try {
     seedRisk(f, 'green', 10)
@@ -176,7 +177,7 @@ test('Card #600: trading:risk_config KV get throw (FAIL_CLOSED_RISK_CONFIG) does
   }
 })
 
-test('Card #600: zero holdings under market read failure -> exposure_cap=0, name_cap=maxSingleNamePct, buys_halted=true, empty plan', async () => {
+test('Card #600: zero holdings under market read failure -> exposure_cap=0, name_cap=maxSingleNamePct, buys_halted=true, empty plan', { skip: NEEDS_PY }, async () => {
   const f = l4NativeFixture()
   try {
     seedRisk(f, 'green', 10)
@@ -197,7 +198,7 @@ test('Card #600: zero holdings under market read failure -> exposure_cap=0, name
   }
 })
 
-test('Card #600 controls: black light (E=0) still liquidates, P1 halt still scales down, #555 known-E fail-closed unchanged', async () => {
+test('Card #600 controls: black light (E=0) still liquidates, P1 halt still scales down, #555 known-E fail-closed unchanged', { skip: NEEDS_PY }, async () => {
   // 1) Black light (E=0) with holding -> exposure_cap=0, name_cap=0 -> real allocator liquidates
   {
     const f = l4NativeFixture()
@@ -284,7 +285,7 @@ test('Card #600 controls: black light (E=0) still liquidates, P1 halt still scal
   }
 })
 
-test('Card #600 r2 (Wei 12/11 AQ): unknown E + P1 drawdown halt/scale same day applies P1 scale reduce-only and keeps buys_halted=true', async () => {
+test('Card #600 r2 (Wei 12/11 AQ): unknown E + P1 drawdown halt/scale same day applies P1 scale reduce-only and keeps buys_halted=true', { skip: NEEDS_PY }, async () => {
   // 1) Unknown E (DROP market_breadth) + P1 drawdown HALT -> exposure_cap = heldExposure * mddMultFloor, real allocator reduces exposure
   {
     const f = l4NativeFixture()
@@ -386,7 +387,7 @@ test('Card #600 r2 (CR S1): trading:risk_config KV outage with known E caps expo
   }
 })
 
-test('Card #600 r3 (Wei 12/11 AQ F2): 12/10 prod small holdings under unknown E + P1 floor are never stricter than red+P1 and keep >=1 holding (>=30k)', async () => {
+test('Card #600 r3 (Wei 12/11 AQ F2): 12/10 prod small holdings under unknown E + P1 floor are never stricter than red+P1 and keep >=1 holding (>=30k)', { skip: NEEDS_PY }, async () => {
   // 1) 12/10 prod holdings: 2412 (35,280) + 9925 (39,700), NAV = 946,458 (heldExposure = 74,980 / 946,458 = 0.07922)
   //    Unknown E (DROP market_breadth) + P1 floor (mddMultFloor=0.20) -> redWithP1 = 0.20 * 0.20 = 0.04 (37,858 >= 30k)
   //    Without F2: exposure_cap = 0.07922 * 0.20 = 0.01584 (14,996 < 30k) -> liquidates BOTH holdings to 0!

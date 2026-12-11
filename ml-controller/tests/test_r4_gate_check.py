@@ -1,12 +1,14 @@
-"""M12: the R4-gate check fails closed on every missing or contrary input."""
+"""M12: the R4-gate check (policy v2) fails closed on every missing or contrary input."""
 
 from __future__ import annotations
 
 import copy
 import importlib.util
 import json
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import NormalDist
 
 import pytest
 
@@ -15,24 +17,53 @@ _spec = importlib.util.spec_from_file_location("r4_gate_check", ROOT / "tools/li
 gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
 
-REPO_POLICY = json.loads((ROOT / "docs/live/r4_gate_policy_v1.json").read_text())
-# The repo copy is frozen once Wei approves it; the draft cases keep testing a draft-status copy.
-DRAFT = {**REPO_POLICY, "status": "draft_pending_wei_approval_before_paper_day_1"}
+REPO_POLICY = json.loads((ROOT / "docs/live/r4_gate_policy_v2.json").read_text())
+REPO_POLICY_V1 = json.loads((ROOT / "docs/live/r4_gate_policy_v1.json").read_text())
 OFFICIAL = "2026-11-26"  # a TWSE-announced closure frozen in the policy
-POLICY = {**DRAFT, "status": "frozen", "calendar": {**DRAFT["calendar"], "official_closures": [OFFICIAL]}}
-POLICY_SHA = gate.sha256_of(POLICY)
 HOLIDAY = "2026-11-20"  # an ad hoc closure confirmed by Wei
 CLOSED = {HOLIDAY, OFFICIAL}
 START = "2026-11-09"
-IDENTITY = {"grant_key": "g1", "execution_owner_version": "v1", "l3_identity": "l3", "allocator_identity": "a1"}
-HEALTH = {field: 0 for field in POLICY["health"]["zero_count_fields"]}
 DAYS = gate.trading_days(START, "2026-12-08", CLOSED)
 AS_OF = DAYS[-1]
 NOW = datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)  # 21:00 Taiwan time on as_of
 
+# Test fixture policy (v2 frozen with count_floor=START; repo copy stays draft_pending_freeze).
+DRAFT = {**copy.deepcopy(REPO_POLICY), "status": "draft_pending_freeze"}
+POLICY = {
+    **copy.deepcopy(REPO_POLICY),
+    "status": "frozen",
+    "paper": {**REPO_POLICY["paper"], "count_floor": START},
+    "calendar": {**REPO_POLICY["calendar"], "official_closures": [OFFICIAL]},
+}
+POLICY_SHA = gate.sha256_of(POLICY)
+
+IDENTITY = {"grant_key": "g1", "execution_owner_version": "v1", "l3_identity": "l3", "allocator_identity": "a1"}
+DECISION_FIELDS = POLICY["paper"]["decision_identity_fields"]
+HEALTH = {field: 0 for field in POLICY["health"]["zero_count_fields"]}
+MAIN_SHA = "1" * 40
+FROM_SHA = "2" * 40
+COMMIT_1 = "a" * 40
+COMMIT_2 = "b" * 40
+
+
+def _decision(identity: dict) -> dict:
+    return {f: identity[f] for f in DECISION_FIELDS}
+
 
 def _wiggle(i, base, size=0.002):
     return base + (size if i % 2 else -size)
+
+
+def _release_row(effective_from: str, grant_key: str, owner: str, auth: str = "Wei AQ: go on train",
+                 commit: str = COMMIT_1) -> dict:
+    return {
+        "effective_from": effective_from,
+        "grant_key": grant_key,
+        "execution_owner_version": owner,
+        "manifest_commit": commit,
+        "authorization": auth,
+        "source_ref": f"git:{commit[:8]}",
+    }
 
 
 def _evidence():
@@ -41,7 +72,12 @@ def _evidence():
         "as_of": AS_OF,
         "calendar_start": START,
         "ad_hoc_closures": [{"date": HOLIDAY, "wei_confirmed": True, "reason": "typhoon closure"}],
-        "slice_a_identity": dict(IDENTITY),
+        "slice_a_identity": {
+            "first_paper_day": START,
+            "identity": dict(IDENTITY),
+            "evidence_ref": "receipt#slice-a",
+        },
+        "release_timeline": [_release_row(START, IDENTITY["grant_key"], IDENTITY["execution_owner_version"])],
         "d12_replay_receipts": [],
         "paper_days": [{"date": d, "identity": dict(IDENTITY), "health": dict(HEALTH)} for d in DAYS],
         "signal": {
@@ -69,6 +105,130 @@ def _evidence():
     }
 
 
+def _allocator_replay(max_linf: float = 0.0031, days_n: int = 3, repro: float = 0.0,
+                      names_added=None, refusal_mismatch: bool = False) -> dict:
+    days = []
+    for i in range(days_n):
+        d = (date(2026, 11, 16) + timedelta(days=i)).isoformat()
+        days.append({
+            "signal_date": d,
+            "status": "compared",
+            "stored_policy_identity": "a1",
+            "reproduction_error": repro,
+            "from_has_plan": True,
+            "to_has_plan": not (refusal_mismatch and i == 0),
+            "weight_linf": max_linf if i == 0 else 0.001,
+            "names_added": list(names_added) if (names_added and i == 0) else [],
+            "names_removed": [],
+        })
+    return {
+        "kind": "allocator_archive",
+        "tool": "tools/d12_allocator_replay.py",
+        "tool_git_sha": "3" * 40,
+        "day_pairs_sha256": "4" * 64,
+        "days": days,
+        "metrics": gate.d12_metrics(days, 1e-7),
+    }
+
+
+def _attest_replay(main_sha: str = MAIN_SHA, worker_sha: str | None = None,
+                   worker_skipped: int = 0, new_worker_failures=None, new_ctrl_failures=None) -> dict:
+    suites = {
+        "worker": {
+            "sha": worker_sha or main_sha,
+            "tests": 3356, "pass": 3356 - len(new_worker_failures or []),
+            "fail": len(new_worker_failures or []), "skipped": worker_skipped,
+            "base_sha": FROM_SHA, "new_failures": list(new_worker_failures or []),
+        },
+        "controller": {
+            "sha": main_sha,
+            "passed": 6823, "failed": len(new_ctrl_failures or []), "errors": 0, "skipped": 0,
+            "base_sha": FROM_SHA, "new_failures": list(new_ctrl_failures or []),
+        },
+    }
+    return {
+        "kind": "native_execution_attest",
+        "from_release_sha": FROM_SHA,
+        "to_release_sha": main_sha,
+        "native_identity_changes": ["worker/src/lib/riskChecks/p7Streak.ts"],
+        "suites": suites,
+        "metrics": gate.attest_metrics(suites),
+    }
+
+
+def _l3_series_days(n: int = 20, vals: list[float] | None = None) -> list[dict]:
+    start = date(2026, 10, 1)
+    out = []
+    for i in range(n):
+        d = (start + timedelta(days=i)).isoformat()
+        v = vals[i] if vals is not None else (0.002 + (0.0005 if i % 2 else -0.0002))
+        out.append({"date": d, "diff": v})
+    return out
+
+
+def _l3_replay(n: int = 20, comp_net_vals: list[float] | None = None,
+               members: tuple[str, ...] = ("lightgbm",), omit_recipe: bool = False) -> dict:
+    series = [
+        {"check": "composition", "member": None, "metric": "net_excess", "days": _l3_series_days(n, comp_net_vals)},
+        {"check": "composition", "member": None, "metric": "residual_ic", "days": _l3_series_days(n)},
+    ]
+    if not omit_recipe:
+        for m in members:
+            series.append({"check": "recipe", "member": m, "metric": "net_excess", "days": _l3_series_days(n)})
+            series.append({"check": "recipe", "member": m, "metric": "residual_ic", "days": _l3_series_days(n)})
+    return {
+        "kind": "l3_monthly_nonregression",
+        "cohort_id": "cohort-202612",
+        "lifecycle_receipt_sha256": "5" * 64,
+        "series": series,
+        "metrics": gate.l3_nonregression_metrics(series, level=0.90),
+    }
+
+
+def _make_receipt_entry(
+    from_id_full: dict,
+    to_id_full: dict,
+    effective_day: str,
+    replays: list[dict],
+    *,
+    main_sha: str = MAIN_SHA,
+    aq_answer: str = "go on train",
+    generated_at: str | None = None,
+    answered_at: str | None = None,
+    aq_question_fn=None,
+) -> dict:
+    from_dec = _decision(from_id_full)
+    to_dec = _decision(to_id_full)
+    changed = sorted(f for f in DECISION_FIELDS if from_dec[f] != to_dec[f])
+    prev_day = (date.fromisoformat(effective_day) - timedelta(days=1)).isoformat()
+    gen = generated_at or f"{prev_day}T16:00:00+08:00"
+    ans = answered_at or f"{prev_day}T16:30:00+08:00"
+    body = {
+        "schema_version": "d12-replay-receipt-v1",
+        "generated_at": gen,
+        "effective_paper_day": effective_day,
+        "release": {"grant_key": to_id_full["grant_key"], "main_sha": main_sha},
+        "from_identity": from_dec,
+        "to_identity": to_dec,
+        "from_identity_sha256": gate.sha256_of(from_dec),
+        "to_identity_sha256": gate.sha256_of(to_dec),
+        "changed_fields": changed,
+        "replays": replays,
+    }
+    sha = gate.sha256_of(body)
+    q_text = aq_question_fn(sha) if aq_question_fn else f"Approve release? receipt_sha256={sha}"
+    return {
+        "receipt": body,
+        "receipt_sha256": sha,
+        "wei_confirmation": {
+            "aq_question": q_text,
+            "aq_answer": aq_answer,
+            "answered_at": ans,
+            "aq_ref": "output/aq-20261210.md",
+        },
+    }
+
+
 def _run(evidence, policy=POLICY, now=NOW, expected=POLICY_SHA):
     return gate.evaluate(policy, evidence, now, expected)
 
@@ -80,6 +240,12 @@ def test_complete_evidence_passes_and_the_receipt_hash_covers_everything():
     body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
     assert receipt["receipt_sha256"] == gate.sha256_of(body)
     assert receipt["policy_sha256"] == POLICY_SHA
+    g1 = receipt["gates"]["G1_identity"]
+    assert g1["start_reason"] == "slice_a_first_day"
+    assert g1["slice_a_first_paper_day"] == START
+    assert g1["count_floor"] == START
+    assert g1["grant_key_changes"] == [] and g1["bridges_used"] == []
+    assert g1["unbridged_change"] is None and g1["invalid_receipts"] == [] and g1["legacy_receipts_ignored"] == 0
     g3 = receipt["gates"]["G3_signal"]["details"]
     assert g3["realized_signal_days"] == 20 - POLICY["signal"]["target_horizon_trading_days"]
     assert g3["tails"]["2.0"]["lag"] == POLICY["signal"]["target_horizon_trading_days"] - 1
@@ -112,8 +278,8 @@ def _mutate(path, value):
 
 @pytest.mark.parametrize("gate_name,path,value", [
     ("G1_identity", ("schema_version",), "x"),
-    ("G1_identity", ("slice_a_identity", "grant_key"), "other"),
-    ("G1_identity", ("slice_a_identity", "grant_key"), ""),
+    ("G1_identity", ("slice_a_identity", "identity", "l3_identity"), "other"),
+    ("G1_identity", ("paper_days", 0, "identity", "grant_key"), ""),
     ("G1_identity", ("paper_days", 19), KeyError),  # the latest trading day has no Paper record
     ("G1_identity", ("paper_days", 9), KeyError),  # a mid-window gap
     ("G1_identity", ("ad_hoc_closures",), [{"date": HOLIDAY, "wei_confirmed": True, "reason": "typhoon"},
@@ -174,6 +340,422 @@ def test_each_missing_or_contrary_input_fails_its_gate(gate_name, path, value):
     assert receipt["overall"] == "FAIL"
 
 
+# ---- Wei 12/10 three mandatory scenarios (tasks.md 6.2) ----------------------
+
+def test_a_grant_key_only_repin_never_breaks_the_count():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", IDENTITY["execution_owner_version"], commit=COMMIT_2))
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "PASS"
+    assert g1["trading_days"] == 20
+    assert g1["grant_key_changes"] == [{"date": change_day, "from": "g1", "to": "g2"}]
+    assert g1["bridges_used"] == []
+
+
+def test_a_decision_change_with_a_valid_receipt_keeps_the_count():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    entry = _make_receipt_entry(IDENTITY, new_id, change_day, [_allocator_replay()])
+    ev["d12_replay_receipts"] = [entry]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "PASS"
+    assert g1["trading_days"] == 20
+    assert len(g1["bridges_used"]) == 1
+    assert g1["bridges_used"][0]["receipt_sha256"] == entry["receipt_sha256"]
+    assert g1["bridges_used"][0]["date"] == change_day
+    assert g1["unbridged_change"] is None
+
+
+def test_a_decision_change_without_a_receipt_restarts_the_count():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", commit=COMMIT_2))
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL"
+    assert g1["trading_days"] == 10
+    assert g1["first_day"] == change_day
+    assert g1["start_reason"] == "unbridged_change"
+    assert g1["unbridged_change"]["reason"] == "no_receipt"
+    assert g1["unbridged_change"]["changed_fields"] == ["allocator_identity"]
+
+
+# ---- Policy v2 & D-12 receipt scenarios (tasks.md 6.3 + ADDENDUM §E) ---------
+
+def _allocator_change_ev(replays, *, entry_mut=None, eff_day_override=None, auth="Wei 12/10 AQ: go on train"):
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", auth, commit=COMMIT_2))
+    entry = _make_receipt_entry(IDENTITY, new_id, eff_day_override or change_day, replays)
+    if entry_mut is not None:
+        entry_mut(entry)
+    ev["d12_replay_receipts"] = [entry]
+    return ev
+
+
+def test_allocator_receipt_over_threshold_restarts_count():
+    ev = _allocator_change_ev([_allocator_replay(max_linf=0.008)])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "over_threshold:max_weight_linf"
+
+
+def test_tampered_receipt_sha_mismatch_restarts_count():
+    def tamper(entry):
+        entry["receipt"]["replays"][0]["tool"] = "tools/other.py"
+    ev = _allocator_change_ev([_allocator_replay()], entry_mut=tamper)
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:sha_mismatch"
+
+
+def test_allocator_self_reported_metrics_mismatch_fails():
+    rep = _allocator_replay(max_linf=0.008)
+    rep["metrics"]["max_weight_linf"] = 0.001  # forged lower metric
+    ev = _allocator_change_ev([rep])
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:metrics_mismatch"
+
+
+def test_effective_paper_day_mismatch_does_not_bridge():
+    wrong_day = DAYS[11]
+    ev = _allocator_change_ev([_allocator_replay()], eff_day_override=wrong_day)
+    ev["release_timeline"].append(_release_row(wrong_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "no_receipt"
+
+
+def test_l3_change_with_only_allocator_replay_fails_kind_missing():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_allocator_replay()])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:kind_missing:l3_monthly_nonregression"
+
+
+def test_execution_owner_change_without_attest_fails_kind_missing():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_allocator_replay()])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:kind_missing:native_execution_attest"
+
+
+def test_attest_sha_mismatch_fails():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_attest_replay(worker_sha="9" * 40)])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:attest_sha"
+
+
+@pytest.mark.parametrize("kwargs,expected_reason", [
+    ({"worker_skipped": 1}, "over_threshold:worker_skipped"),
+    ({"new_worker_failures": ["src/lib/p7Streak.test.ts"]}, "over_threshold:new_worker_failures"),
+    ({"new_ctrl_failures": ["tests/test_x.py::test_y"]}, "over_threshold:new_controller_failures"),
+])
+def test_attest_over_threshold_fails(kwargs, expected_reason):
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_attest_replay(**kwargs)])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == expected_reason
+
+
+def test_l3_series_too_short_fails():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_l3_replay(n=19)])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:series"
+
+
+def test_l3_hac90_upper_below_zero_fails_and_catches_95_level_mutation():
+    # Craft a 20-day series whose 90% HAC upper bound is < 0 while 95% HAC upper bound is > 0
+    # so changing level 0.90 -> 0.95 (M11) flips this test from FAIL to PASS.
+    vals = [-0.0018 + (0.004 if (i // 3) % 2 == 0 else -0.004) for i in range(20)]
+    assert gate.hac_upper(vals, 0.90) < 0.0
+    assert gate.hac_upper(vals, 0.95) > 0.0
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [_l3_replay(comp_net_vals=vals)])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "over_threshold:hac90_upper:composition:null:net_excess"
+
+
+def test_l3_self_reported_metrics_mismatch_fails():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    rep = _l3_replay()
+    rep["metrics"][0]["hac90_upper"] += 0.0001
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:metrics_mismatch"
+
+
+def test_hac_upper_matches_main_r33_oof_checks_reference_formula():
+    # Reference formula copied verbatim from origin/main:ml-controller/services/r33_oof_checks.py:50-57
+    def _ref_hac_upper(values, level=0.90):
+        a = [float(x) for x in values]
+        n = len(a)
+        mean = sum(a) / n
+        c = [x - mean for x in a]
+        lags = min(n - 1, int(4 * (n / 100) ** (2 / 9)))
+        lrv = sum(x * x for x in c) / n + sum(
+            2 * (1 - k / (lags + 1)) * (sum(c[i] * c[i - k] for i in range(k, n)) / n)
+            for k in range(1, lags + 1)
+        )
+        half = NormalDist().inv_cdf(level) * math.sqrt(max(lrv, 0.0) / n)
+        return mean + half
+
+    series_cases = [
+        [0.001 * ((i % 5) - 2) + 0.0003 * i for i in range(20)],
+        [(-1) ** i * 0.005 + 0.0002 * (i % 7) for i in range(60)],
+        [0.002 * math.sin(i * 0.4) - 0.0005 for i in range(120)],
+    ]
+    for vals in series_cases:
+        assert abs(gate.hac_upper(vals) - _ref_hac_upper(vals, 0.90)) <= 1e-12
+        assert abs(gate.hac_upper(vals, 0.90) - _ref_hac_upper(vals, 0.90)) <= 1e-12
+
+
+def test_l3_missing_recipe_or_composition_fails():
+    for drop_check, expected_missing in (("recipe", "recipe"), ("composition", "composition")):
+        ev = _evidence()
+        change_day = DAYS[10]
+        new_id = {**IDENTITY, "grant_key": "g2", "l3_identity": "l3-v2", "allocator_identity": "a2"}
+        for row in ev["paper_days"][10:]:
+            row["identity"] = dict(new_id)
+        ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+        rep = _l3_replay()
+        rep["series"] = [s for s in rep["series"] if s["check"] != drop_check]
+        rep["metrics"] = gate.l3_nonregression_metrics(rep["series"])
+        ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [rep])]
+        g1 = _run(ev)["gates"]["G1_identity"]
+        assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+        assert g1["unbridged_change"]["reason"] == f"receipt_invalid:kind_missing:{expected_missing}"
+
+
+def test_kind_unsupported_when_policy_omits_thresholds_block():
+    pol = copy.deepcopy(POLICY)
+    pol["d12_replay"]["required_kind"]["execution_owner_version"] = "native_execution_archive"
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "execution_owner_version": "v2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [_make_receipt_entry(IDENTITY, new_id, change_day, [{"kind": "native_execution_archive"}])]
+    g1 = _run(ev, policy=pol, expected=gate.sha256_of(pol))["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:kind_unsupported:native_execution_archive"
+
+
+def test_r4_gate_check_does_not_import_numpy():
+    import ast
+    src = Path(gate.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    imports = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imports.add(node.module.split(".")[0])
+    assert "numpy" not in imports
+
+
+def test_single_receipt_with_all_three_replay_kinds_bridges_simultaneous_change():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {
+        "grant_key": "g2",
+        "execution_owner_version": "v2",
+        "l3_identity": "l3-v2",
+        "allocator_identity": "a2",
+    }
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v2", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    entry = _make_receipt_entry(
+        IDENTITY, new_id, change_day,
+        [_allocator_replay(), _attest_replay(), _l3_replay()],
+    )
+    ev["d12_replay_receipts"] = [entry]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "PASS" and g1["trading_days"] == 20
+    assert len(g1["bridges_used"]) == 1
+    assert set(g1["bridges_used"][0]["metrics"]) == {
+        "allocator_archive", "native_execution_attest", "l3_monthly_nonregression",
+    }
+
+
+def test_confirmation_question_lacks_full_sha_fails():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    entry = _make_receipt_entry(
+        IDENTITY, new_id, change_day, [_allocator_replay()],
+        aq_question_fn=lambda sha: f"Approve release? short sha={sha[:12]}",
+    )
+    ev["d12_replay_receipts"] = [entry]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:question_lacks_sha"
+
+
+def test_confirmation_answer_not_in_release_authorization_fails():
+    ev = _allocator_change_ev([_allocator_replay()], auth="Wei 12/10 AQ: completely different text")
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_in_release_authorization"
+
+
+def test_confirmation_answered_at_order_enforced():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", "Wei 12/10 AQ: go on train", commit=COMMIT_2))
+    prev_day = (date.fromisoformat(change_day) - timedelta(days=1)).isoformat()
+    # Answered before generated_at
+    ev["d12_replay_receipts"] = [_make_receipt_entry(
+        IDENTITY, new_id, change_day, [_allocator_replay()],
+        generated_at=f"{prev_day}T16:30:00+08:00", answered_at=f"{prev_day}T16:00:00+08:00",
+    )]
+    assert _run(ev)["gates"]["G1_identity"]["unbridged_change"]["reason"] == "receipt_invalid:confirmation:order"
+    # Answered at/after 09:00 TW on effective_paper_day
+    ev["d12_replay_receipts"] = [_make_receipt_entry(
+        IDENTITY, new_id, change_day, [_allocator_replay()],
+        generated_at=f"{prev_day}T16:30:00+08:00", answered_at=f"{change_day}T09:00:00+08:00",
+    )]
+    assert _run(ev)["gates"]["G1_identity"]["unbridged_change"]["reason"] == "receipt_invalid:confirmation:order"
+
+
+def test_legacy_d12_receipt_format_is_ignored_and_never_bridges():
+    ev = _evidence()
+    change_day = DAYS[10]
+    new_id = {**IDENTITY, "grant_key": "g2", "allocator_identity": "a2"}
+    for row in ev["paper_days"][10:]:
+        row["identity"] = dict(new_id)
+    ev["release_timeline"].append(_release_row(change_day, "g2", "v1", commit=COMMIT_2))
+    ev["d12_replay_receipts"] = [{
+        "from_identity_sha256": gate.sha256_of(_decision(IDENTITY)),
+        "to_identity_sha256": gate.sha256_of(_decision(new_id)),
+        "wei_confirmed": True,
+        "receipt_sha256": "e" * 64,
+    }]
+    g1 = _run(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["legacy_receipts_ignored"] == 1
+    assert g1["unbridged_change"]["reason"] == "no_receipt"
+
+
+def test_count_floor_truncates_earlier_days():
+    pol = copy.deepcopy(POLICY)
+    pol["paper"]["count_floor"] = DAYS[5]
+    g1 = _run(_evidence(), policy=pol, expected=gate.sha256_of(pol))["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL"
+    assert g1["first_day"] == DAYS[5]
+    assert g1["trading_days"] == 15
+    assert g1["start_reason"] == "count_floor"
+
+
+def test_unbridged_change_restarts_and_passes_after_accumulating_20_new_days():
+    long_days = gate.trading_days("2026-11-04", "2026-12-08", CLOSED)
+    assert len(long_days) >= 23
+    ev = _evidence()
+    ev["calendar_start"] = long_days[0]
+    ev["slice_a_identity"]["first_paper_day"] = long_days[0]
+    new_id = {**IDENTITY, "allocator_identity": "a2"}
+    ev["paper_days"] = [
+        {"date": d, "identity": dict(IDENTITY if i < len(long_days) - 20 else new_id), "health": dict(HEALTH)}
+        for i, d in enumerate(long_days)
+    ]
+    ev["signal"]["oos_days"] = [
+        {"date": d, "tails": {"1.5": _wiggle(i, 0.008), "2.0": _wiggle(i, 0.010)}}
+        for i, d in enumerate(long_days)
+    ]
+    ev["net_excess_days"] = [
+        {"date": d, "gross_excess": _wiggle(i, 0.003), "one_way_turnover": 0.2}
+        for i, d in enumerate(long_days)
+    ]
+    pol = copy.deepcopy(POLICY)
+    pol["paper"]["count_floor"] = long_days[0]
+    receipt = _run(ev, policy=pol, expected=gate.sha256_of(pol))
+    g1 = receipt["gates"]["G1_identity"]
+    assert g1["status"] == "PASS" and g1["trading_days"] == 20
+    assert g1["start_reason"] == "unbridged_change"
+    assert g1["first_day"] == long_days[-20]
+
+
+def test_v1_policy_is_rejected_even_with_valid_sha():
+    receipt = _run(_evidence(), policy=REPO_POLICY_V1, expected=gate.sha256_of(REPO_POLICY_V1))
+    assert receipt["overall"] == "FAIL"
+    assert "policy_schema_invalid" in receipt["gates"]["policy"]["error"]
+
+
+def test_frozen_v2_policy_with_null_threshold_or_null_count_floor_fails():
+    pol_null_thresh = copy.deepcopy(POLICY)
+    pol_null_thresh["d12_replay"]["thresholds"]["allocator_archive"]["max_weight_linf"] = None
+    assert _run(_evidence(), policy=pol_null_thresh, expected=gate.sha256_of(pol_null_thresh))["gates"]["policy"]["status"] == "FAIL"
+    pol_null_floor = copy.deepcopy(POLICY)
+    pol_null_floor["paper"]["count_floor"] = None
+    assert _run(_evidence(), policy=pol_null_floor, expected=gate.sha256_of(pol_null_floor))["gates"]["policy"]["status"] == "FAIL"
+
+
 def test_release_sha_must_be_a_git_sha_even_when_every_test_names_it():
     ev = _evidence()
     ev["live_tests"]["release_sha"] = "x"
@@ -203,20 +785,6 @@ def test_unrealized_days_are_derived_from_the_calendar_not_the_evidence_flag():
         row["realized"] = True
         row["tails"] = {"1.5": -1.0, "2.0": -1.0}  # partial-horizon values must not enter the mean
     assert _run(ev)["gates"]["G3_signal"]["status"] == "PASS"
-
-
-def test_a_late_identity_change_restarts_the_count_unless_wei_confirmed_a_d12_replay():
-    ev = _evidence()
-    new = {**IDENTITY, "grant_key": "g2"}
-    for row in ev["paper_days"][10:]:
-        row["identity"] = dict(new)
-    assert _run(ev)["gates"]["G1_identity"]["trading_days"] == 10
-    ev["d12_replay_receipts"] = [{"from_identity_sha256": gate.sha256_of(IDENTITY),
-                                  "to_identity_sha256": gate.sha256_of(new),
-                                  "wei_confirmed": True, "receipt_sha256": "e" * 64}]
-    assert _run(ev)["gates"]["G1_identity"]["status"] == "PASS"
-    ev["d12_replay_receipts"][0]["wei_confirmed"] = False
-    assert _run(ev)["gates"]["G1_identity"]["status"] == "FAIL"
 
 
 def test_duplicate_dates_and_malformed_bundles_fail_without_raising():
@@ -316,6 +884,8 @@ def test_only_the_exact_frozen_status_passes_the_policy_gate(status):
 def test_an_ad_hoc_closure_outside_the_window_is_not_listed():
     ev = _evidence()
     ev["calendar_start"] = "2026-11-02"
+    ev["slice_a_identity"]["first_paper_day"] = "2026-11-02"
+    ev["paper_days"].insert(0, {"date": "2026-11-02", "identity": dict(IDENTITY), "health": dict(HEALTH)})
     ev["ad_hoc_closures"].append({"date": "2026-11-04", "wei_confirmed": True, "reason": "typhoon"})
     g1 = _run(ev)["gates"]["G1_identity"]
     assert g1["first_day"] == DAYS[0] and g1["ad_hoc_closures_in_window"] == [HOLIDAY]
@@ -339,11 +909,9 @@ def test_the_tail_cost_condition_is_reported_but_never_fails_g3():
 
 
 def test_receipt_time_binds_the_evidence_date():
-    # Run before as_of exists (Taiwan date 12/7) or after later trading days passed (12/10).
     assert _run(_evidence(), now=datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc))["overall"] == "FAIL"
     stale = _run(_evidence(), now=datetime(2026, 12, 10, 13, 0, tzinfo=timezone.utc))
     assert "as_of_not_latest_trading_day" in stale["gates"]["G1_identity"]["error"]
-    # Late evening on as_of (23:59 Taiwan) is still fresh; 07:00 the next trading day is not.
     assert _run(_evidence(), now=datetime(2026, 12, 8, 15, 59, tzinfo=timezone.utc))["overall"] == "PASS"
     assert _run(_evidence(), now=datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc))["overall"] == "FAIL"
 
@@ -351,7 +919,7 @@ def test_receipt_time_binds_the_evidence_date():
 def test_blank_identities_and_boolean_counts_are_not_evidence():
     ev = _evidence()
     blank = {k: "" for k in IDENTITY}
-    ev["slice_a_identity"] = dict(blank)
+    ev["slice_a_identity"]["identity"] = dict(blank)
     for row in ev["paper_days"]:
         row["identity"] = dict(blank)
     assert _run(ev)["gates"]["G1_identity"]["status"] == "FAIL"
@@ -365,7 +933,7 @@ def test_duplicate_json_keys_are_rejected_before_hashing():
 
 
 def test_the_approved_sha_ships_only_with_a_frozen_policy():
-    approved = ROOT / "docs/live/r4_gate_policy_v1.approved_sha256"
+    approved = ROOT / "docs/live/r4_gate_policy_v2.approved_sha256"
     if REPO_POLICY.get("status") == "frozen":
         assert approved.read_text().strip() == gate.sha256_of(REPO_POLICY)
     else:
@@ -380,7 +948,7 @@ def test_non_finite_values_copied_into_the_receipt_never_raise():
     assert receipt["overall"] == "FAIL" and receipt["as_of"] is None
     ev = _evidence()
     ev["signal"]["oof"]["2.0"]["extra"] = float("nan")
-    receipt = _run(ev)  # evidence hash fails, oof copy keeps only the validated numbers
+    receipt = _run(ev)
     assert receipt["overall"] == "FAIL" and "extra" not in json.dumps(receipt)
 
 
@@ -399,15 +967,17 @@ def test_a_mid_window_gap_breaks_the_streak_even_with_spare_days():
     days = gate.trading_days("2026-11-02", "2026-12-08", CLOSED)
     ev = _evidence()
     ev["calendar_start"] = days[0]
+    ev["slice_a_identity"]["first_paper_day"] = days[0]
     ev["paper_days"] = [{"date": d, "identity": dict(IDENTITY), "health": dict(HEALTH)} for d in days]
-    for key in ("oos_days", ):
-        ev["signal"][key] = [{"date": d, "tails": {"1.5": _wiggle(i, 0.008), "2.0": _wiggle(i, 0.010)}}
-                             for i, d in enumerate(days)]
+    ev["signal"]["oos_days"] = [{"date": d, "tails": {"1.5": _wiggle(i, 0.008), "2.0": _wiggle(i, 0.010)}}
+                                for i, d in enumerate(days)]
     ev["net_excess_days"] = [{"date": d, "gross_excess": _wiggle(i, 0.003), "one_way_turnover": 0.2}
                              for i, d in enumerate(days)]
-    assert _run(ev)["overall"] == "PASS"
-    del ev["paper_days"][len(days) - 12]  # inside the last 20 trading days
-    g1 = _run(ev)["gates"]["G1_identity"]
+    pol = copy.deepcopy(POLICY)
+    pol["paper"]["count_floor"] = days[0]
+    assert _run(ev, policy=pol, expected=gate.sha256_of(pol))["overall"] == "PASS"
+    del ev["paper_days"][len(days) - 12]
+    g1 = _run(ev, policy=pol, expected=gate.sha256_of(pol))["gates"]["G1_identity"]
     assert g1["status"] == "FAIL" and g1["trading_days"] == 11
 
 
@@ -437,13 +1007,14 @@ def test_the_receipt_lists_both_closure_kinds_for_wei_to_check():
 def test_an_official_closure_with_a_paper_record_missing_is_not_a_gap():
     policy = {**POLICY, "calendar": {**POLICY["calendar"], "official_closures": []}}
     receipt = gate.evaluate(policy, _evidence(), NOW, gate.sha256_of(policy))
-    assert receipt["gates"]["G1_identity"]["status"] == "FAIL"  # 11/26 is a weekday without Paper
+    assert receipt["gates"]["G1_identity"]["status"] == "FAIL"
 
 
 def _long_evidence(end):
     days = gate.trading_days("2026-11-02", end, CLOSED)
     ev = _evidence()
     ev["calendar_start"] = days[0]
+    ev["slice_a_identity"]["first_paper_day"] = days[0]
     ev["paper_days"] = [{"date": d, "identity": dict(IDENTITY), "health": dict(HEALTH)} for d in days]
     ev["signal"]["oos_days"] = [{"date": d, "tails": {"1.5": _wiggle(i, 0.008), "2.0": _wiggle(i, 0.010)}}
                                 for i, d in enumerate(days)]
@@ -454,11 +1025,15 @@ def _long_evidence(end):
 
 def test_a_weekend_as_of_is_refused_even_when_no_trading_day_followed():
     ev = _long_evidence("2026-12-04")
-    monday = datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc)  # before Monday's session
+    pol = copy.deepcopy(POLICY)
+    pol["paper"]["count_floor"] = ev["calendar_start"]
+    monday = datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc)
     ev["as_of"] = "2026-12-04"
-    assert _run(ev, now=datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc))["overall"] == "PASS"
+    assert _run(ev, policy=pol, expected=gate.sha256_of(pol),
+                now=datetime(2026, 12, 4, 13, 0, tzinfo=timezone.utc))["overall"] == "PASS"
     ev["as_of"] = "2026-12-05"
-    assert "as_of_not_latest_trading_day" in _run(ev, now=monday)["gates"]["G1_identity"]["error"]
+    assert "as_of_not_latest_trading_day" in _run(ev, policy=pol, expected=gate.sha256_of(pol),
+                                                  now=monday)["gates"]["G1_identity"]["error"]
 
 
 def test_a_non_finite_value_in_gate_details_still_yields_a_fail_receipt(monkeypatch):
@@ -470,7 +1045,6 @@ def test_a_non_finite_value_in_gate_details_still_yields_a_fail_receipt(monkeypa
 
 
 def _blank_tail(ev, tail, n):
-    """Remove names for `tail` on the first n realized signal days of the 20-day window."""
     realized = set(DAYS[-20:-POLICY["signal"]["target_horizon_trading_days"]][:n])
     for row in ev["signal"]["oos_days"]:
         if row["date"] in realized:

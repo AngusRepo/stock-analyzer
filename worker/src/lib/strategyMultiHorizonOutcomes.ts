@@ -5,6 +5,10 @@ import {
   STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
 } from './priceHorizonProjection'
 import { SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS } from './selectionReferenceEvidence'
+import {
+  outcomeHorizonTargetDbLabel,
+  writeOutcomeHorizonCountsSnapshot,
+} from './strategyEvidenceProfilesRead'
 
 export const STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION = 'canonical-strategy-selection-outcome-v1'
 export const STRATEGY_MULTI_HORIZON_ROUNDTRIP_COST_BPS = 18
@@ -379,6 +383,14 @@ export async function materializeStrategyMultiHorizonOutcomes(
     const writtenRows = await persistOutcomes(targetLearningDb, outcomes.filter((row) => !unchanged.has(row)), costBps)
     results.push({ horizonDays, matureRows: outcomes.length, pendingRows, unavailableRows,
       persistedRows: writtenRows + unchanged.size, writtenRows, retiredRows })
+  }
+  try {
+    await writeOutcomeHorizonCountsSnapshot(env.KV, targetLearningDb, {
+      asOfDate,
+      targetDb: outcomeHorizonTargetDbLabel(env),
+    })
+  } catch (error) {
+    console.warn('[strategy-multi-horizon-outcomes] horizon counts snapshot write failed', error)
   }
   const summary = results.map((row) => `${row.horizonDays}d=${row.persistedRows}/${row.matureRows},written=${row.writtenRows},pending=${row.pendingRows},unavailable=${row.unavailableRows},retired=${row.retiredRows}`).join(' ')
   return { asOfDate, referenceRows: references.length, horizons: results,

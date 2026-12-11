@@ -139,6 +139,69 @@ const fmt = (x: number | null) => x == null ? 'na' : Number(x).toFixed(6)
 const shortRetryReason = (error: unknown) =>
   (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ').trim().slice(0, 120)
 
+function shortFallbackError(error: unknown): string {
+  const name = (error as { name?: unknown } | null)?.name
+  const reason = shortRetryReason(error)
+  if ((name === 'TimeoutError' || name === 'AbortError') && !reason.startsWith(name)) {
+    return reason ? `${name}: ${reason}`.slice(0, 120) : name
+  }
+  return reason || (typeof name === 'string' && name ? name : 'unknown_transient_error')
+}
+
+interface P7CachedEntry {
+  key: string
+  evaluation: P7Evaluation
+}
+
+function isValidP7Evaluation(value: unknown): value is P7Evaluation {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const ev = value as Record<string, unknown>
+  if (typeof ev.fired !== 'boolean') return false
+  if (!Array.isArray(ev.notes) || !ev.notes.every((n) => typeof n === 'string')) return false
+  if (ev.negative !== undefined && (typeof ev.negative !== 'number' || !Number.isFinite(ev.negative) || ev.negative < 0)) return false
+  if (ev.excesses !== undefined && (!Array.isArray(ev.excesses) || !ev.excesses.every((x) => typeof x === 'number' && Number.isFinite(x)))) return false
+  return true
+}
+
+async function readP7FallbackCache(kv: KVNamespace): Promise<P7CachedEntry | null> {
+  try {
+    const raw = await kv.get(P7_CACHE_KEY, 'json') as unknown
+    if (raw == null) return null
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      console.warn('[CircuitBreaker] Layer7 fallback cache malformed; ignoring')
+      return null
+    }
+    const entry = raw as Record<string, unknown>
+    if (typeof entry.key !== 'string' || !entry.key.trim() || !isValidP7Evaluation(entry.evaluation)) {
+      console.warn('[CircuitBreaker] Layer7 fallback cache malformed; ignoring')
+      return null
+    }
+    return { key: entry.key, evaluation: entry.evaluation }
+  } catch (error) {
+    console.warn('[CircuitBreaker] Layer7 fallback cache read failed:', error)
+    return null
+  }
+}
+
+function buildP7EvaluationResult(
+  evaluation: P7Evaluation,
+  policy: P7CohortPolicy,
+  scale: number,
+  defaults: LegacyLayerDeps['defaults'],
+  evidenceNotes: string[],
+): LegacyLayerResult {
+  if (!evaluation.fired) return { ...defaults, evidenceNotes }
+  const adjusted = defaults.maxPositionPct * scale
+  console.warn(`[CircuitBreaker] Layer7 SCALE: R33 excess negative ${evaluation.negative}/${policy.cohorts} → new-buy name cap × ${scale}`)
+  return {
+    ...defaults,
+    maxPositionPct: adjusted,
+    evidenceNotes,
+    reason: `R33 ${policy.cohorts} 個不重疊批次中 ${evaluation.negative} 批 Ê>成本選股的實現超額低於池平均 ${policy.excessThreshold}`
+      + `（excess=${(evaluation.excesses ?? []).map(fmt).join(',')}；新買單檔上限 × ${scale}）`,
+  }
+}
+
 const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
 async function withP7TransientRetry<T>(
@@ -273,11 +336,15 @@ export async function checkP7Streak(
 ): Promise<LegacyLayerResult> {
   const { defaults } = deps
   const retryNotes: string[] = []
+  let policy: P7CohortPolicy | null = null
+  let scale = Number.NaN
   try {
-    const { policy, errors } = resolveP7CohortPolicy(cfg.circuit)
-    if (errors.length) throw new Error('p7_policy_invalid:' + errors.join(';'))
-    const scale = cfg.circuit.layer7ScaleRatio
-    if (!Number.isFinite(scale) || scale < 0 || scale > 1) throw new Error('p7_scale_invalid')
+    const resolved = resolveP7CohortPolicy(cfg.circuit)
+    if (resolved.errors.length) throw new Error('p7_policy_invalid:' + resolved.errors.join(';'))
+    const rawScale = cfg.circuit.layer7ScaleRatio
+    if (!Number.isFinite(rawScale) || rawScale < 0 || rawScale > 1) throw new Error('p7_scale_invalid')
+    policy = resolved.policy
+    scale = rawScale
 
     const nowMs = paperExecutionDate().getTime(), nowIso = new Date(nowMs).toISOString(), today = twDate(nowMs)
     const cutoffMs = premarketPublicationCutoff(today)
@@ -293,10 +360,10 @@ export async function checkP7Streak(
       const live = newest == null || utcMs(newest) <= nowMs
       if (live) {
         // Staleness depends on `today` (cheap KV holiday read only), never on cohort SQL.
-        const stale = await checkP7Staleness(newest, today, kv, policy)
+        const stale = await checkP7Staleness(newest, today, kv, policy!)
         if (stale) return { evaluation: stale } as const
         let evaluation: P7Evaluation | null = null
-        const key = p7CacheKey(newest, artifact, policy)
+        const key = p7CacheKey(newest, artifact, policy!)
         if (kv) {
           try {
             const cached = await kv.get(P7_CACHE_KEY, 'json') as { key?: string; evaluation?: P7Evaluation } | null
@@ -305,7 +372,7 @@ export async function checkP7Streak(
         }
         if (!evaluation) {
           const newestMs = utcMs(newest!)
-          evaluation = await computeP7Cohorts(db, policy, nowIso, today, newestMs)
+          evaluation = await computeP7Cohorts(db, policy!, nowIso, today, newestMs)
           if (kv && nowMs - newestMs >= P7_CACHE_SETTLE_MS) {
             try { await kv.put(P7_CACHE_KEY, JSON.stringify({ key, evaluation }), { expirationTtl: P7_CACHE_TTL_SECONDS }) }
             catch (error) { console.warn('[CircuitBreaker] Layer7 cache write failed:', error) }
@@ -314,26 +381,29 @@ export async function checkP7Streak(
         return { evaluation } as const
       }
       const lastVerified = (await db.prepare(P7_VERIFIED_AS_OF_SQL)
-        .bind(new Date(nowMs - policy.lookbackCalendarDays * 86400000).toISOString().slice(0, 10), nowIso).first<{ verified_at: string | null }>())?.verified_at ?? null
-      return { evaluation: await evaluateP7(db, kv, policy, nowIso, today, lastVerified) } as const
+        .bind(new Date(nowMs - policy!.lookbackCalendarDays * 86400000).toISOString().slice(0, 10), nowIso).first<{ verified_at: string | null }>())?.verified_at ?? null
+      return { evaluation: await evaluateP7(db, kv, policy!, nowIso, today, lastVerified) } as const
     }, { deadlineMs: cutoffMs, startNowMs: nowMs, sleep: options?.sleep, retryNotes })
 
     if ('notR33Artifact' in outcome) {
       return { ...defaults, evidenceNotes: [`p7_population_not_r33 artifact=${outcome.notR33Artifact || 'none'}`, ...retryNotes] }
     }
-    const evaluation = outcome.evaluation
-    const evidenceNotes = [...evaluation.notes, ...retryNotes]
-    if (!evaluation.fired) return { ...defaults, evidenceNotes }
-    const adjusted = defaults.maxPositionPct * scale
-    console.warn(`[CircuitBreaker] Layer7 SCALE: R33 excess negative ${evaluation.negative}/${policy.cohorts} → new-buy name cap × ${scale}`)
-    return {
-      ...defaults,
-      maxPositionPct: adjusted,
-      evidenceNotes,
-      reason: `R33 ${policy.cohorts} 個不重疊批次中 ${evaluation.negative} 批 Ê>成本選股的實現超額低於池平均 ${policy.excessThreshold}`
-        + `（excess=${(evaluation.excesses ?? []).map(fmt).join(',')}；新買單檔上限 × ${scale}）`,
-    }
+    const evidenceNotes = [...outcome.evaluation.notes, ...retryNotes]
+    return buildP7EvaluationResult(outcome.evaluation, policy, scale, defaults, evidenceNotes)
   } catch (e) {
+    if (policy && Number.isFinite(scale) && isP7TransientError(e) && kv) {
+      const fallback = await readP7FallbackCache(kv)
+      if (fallback) {
+        const errorCode = shortFallbackError(e)
+        console.warn(`[CircuitBreaker] Layer7 transient error; using fallback cache key=${fallback.key} error=${errorCode}`)
+        const evidenceNotes = [
+          ...fallback.evaluation.notes,
+          ...retryNotes,
+          `p7_fallback_cache key=${fallback.key} error=${errorCode}`,
+        ]
+        return buildP7EvaluationResult(fallback.evaluation, policy, scale, defaults, evidenceNotes)
+      }
+    }
     console.error('[CircuitBreaker] Layer7 check failed; fail closed:', e)
     const failed = failClosedRiskCheck('P7', e, deps)
     return retryNotes.length ? { ...failed, evidenceNotes: retryNotes } : failed

@@ -263,3 +263,80 @@ test('strategyLab reload appends fresh=1 on learning and evidence-profiles while
   )
   qc.clear()
 })
+
+test('F1: refetch/reload failure while prior data is retained emits non-silent staleBanner with oldest dataUpdatedAt', async () => {
+  // 1) Pure deriveStrategyLabState: data retained + error -> non-null banner using oldest updatedAt
+  const learningAt = Date.parse('2026-12-12T02:10:00.000Z') // 10:10 TW
+  const evidenceAt = Date.parse('2026-12-12T01:45:00.000Z') // 09:45 TW (older)
+  const bothFailedReload = deriveStrategyLabState({
+    learningData: sampleLearning,
+    learningError: new Error('503 overloaded'),
+    learningPending: false,
+    learningUpdatedAt: learningAt,
+    specsData: sampleSpecs,
+    specsError: null,
+    specsPending: false,
+    evidenceData: sampleEvidence,
+    evidenceError: new Error('503 overloaded'),
+    evidencePending: false,
+    evidenceUpdatedAt: evidenceAt,
+    toRegistryRow,
+    toLearningRow,
+  })
+  assert.equal(bothFailedReload.error, null)
+  assert.equal(bothFailedReload.notice, null)
+  assert.equal(bothFailedReload.rows.length, 1)
+  assert.equal(bothFailedReload.staleBanner, '最新讀取失敗；顯示 12/12 09:45 的資料')
+
+  // 2) Single-stream refetch failure (only learning fails) still shows banner
+  const singleFailedReload = deriveStrategyLabState({
+    learningData: sampleLearning,
+    learningError: new Error('503 overloaded'),
+    learningPending: false,
+    learningUpdatedAt: learningAt,
+    specsData: sampleSpecs,
+    specsError: null,
+    specsPending: false,
+    evidenceData: sampleEvidence,
+    evidenceError: null,
+    evidencePending: false,
+    evidenceUpdatedAt: evidenceAt,
+    toRegistryRow,
+    toLearningRow,
+  })
+  assert.equal(singleFailedReload.staleBanner, '最新讀取失敗；顯示 12/12 10:10 的資料')
+
+  // 3) Real React Query v5 QueryClient probe: initial fetch succeeds, fresh reload throws 503 -> retained data + error -> non-null banner
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: 0 } } })
+  await qc.fetchQuery({
+    queryKey: STRATEGY_LEARNING_QUERY_KEY,
+    queryFn: async () => sampleLearning,
+  })
+  await assert.rejects(
+    () => qc.fetchQuery({
+      queryKey: STRATEGY_LEARNING_QUERY_KEY,
+      queryFn: async () => { throw new Error('HTTP 503') },
+      staleTime: 0,
+    }),
+    /HTTP 503/,
+  )
+  const qState = qc.getQueryState<typeof sampleLearning>(STRATEGY_LEARNING_QUERY_KEY)
+  assert.ok(qState?.data != null, 'React Query v5 retains prior data on refetch error')
+  assert.equal(qState?.status, 'error')
+  const derivedFromQc = deriveStrategyLabState({
+    learningData: qState?.data,
+    learningError: qState?.status === 'error' ? qState.error : null,
+    learningPending: false,
+    learningUpdatedAt: qState?.dataUpdatedAt,
+    specsData: sampleSpecs,
+    specsError: null,
+    specsPending: false,
+    evidenceData: sampleEvidence,
+    evidenceError: null,
+    evidencePending: false,
+    toRegistryRow,
+    toLearningRow,
+  })
+  assert.match(derivedFromQc.staleBanner ?? '', /^最新讀取失敗；顯示 \d{2}\/\d{2} \d{2}:\d{2} 的資料$/)
+  qc.clear()
+})

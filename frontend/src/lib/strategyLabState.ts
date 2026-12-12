@@ -60,6 +60,15 @@ export function buildStrategyStaleBanner(
   return `資料是舊的（${formatStrategyStaleTime(oldest.as_of)} 的快照），最新讀取失敗`
 }
 
+export function buildStrategyRefreshFailedBanner(
+  timestamps: Array<number | undefined | null>,
+): string {
+  const valid = timestamps.filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > 0)
+  if (valid.length === 0) return '最新讀取失敗；目前顯示先前讀取的資料'
+  const oldestMs = Math.min(...valid)
+  return `最新讀取失敗；顯示 ${formatStrategyStaleTime(new Date(oldestMs).toISOString())} 的資料`
+}
+
 export type DerivedStrategyLabState<TRow> = {
   learning: StrategyLearningResponse | null
   profiles: StrategyEvidenceProfile[]
@@ -75,12 +84,15 @@ export function deriveStrategyLabState<TRow>(input: {
   learningData: StrategyLearningResponse | undefined
   learningError: unknown
   learningPending: boolean
+  learningUpdatedAt?: number
   specsData: StrategySpecsResponse | undefined
   specsError: unknown
   specsPending: boolean
+  specsUpdatedAt?: number
   evidenceData: StrategyEvidenceProfilesResponse | undefined
   evidenceError: unknown
   evidencePending: boolean
+  evidenceUpdatedAt?: number
   toRegistryRow: (spec: StrategySpecsResponse['specs'][number]) => TRow
   toLearningRow: (row: StrategyLearningResponse['specs'][number]) => TRow
 }): DerivedStrategyLabState<TRow> {
@@ -125,7 +137,13 @@ export function deriveStrategyLabState<TRow>(input: {
     }
   }
 
+  const failedRefreshTimestamps: Array<number | undefined> = []
+  if (ledger && input.learningError != null) failedRefreshTimestamps.push(input.learningUpdatedAt)
+  if (registry && input.specsError != null) failedRefreshTimestamps.push(input.specsUpdatedAt)
+  if (evidencePayload && input.evidenceError != null) failedRefreshTimestamps.push(input.evidenceUpdatedAt)
+
   const staleBanner = buildStrategyStaleBanner(ledger?.stale, evidencePayload?.stale)
+    ?? (failedRefreshTimestamps.length > 0 ? buildStrategyRefreshFailedBanner(failedRefreshTimestamps) : null)
 
   return {
     learning: ledger,

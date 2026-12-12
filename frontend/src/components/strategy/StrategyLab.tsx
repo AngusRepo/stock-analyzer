@@ -616,18 +616,21 @@ export function useStrategyLab() {
     learningData: learningQuery.data,
     learningError: learningQuery.isError ? learningQuery.error : null,
     learningPending: learningQuery.isPending,
+    learningUpdatedAt: learningQuery.dataUpdatedAt,
     specsData: specsQuery.data,
     specsError: specsQuery.isError ? specsQuery.error : null,
     specsPending: specsQuery.isPending,
+    specsUpdatedAt: specsQuery.dataUpdatedAt,
     evidenceData: evidenceQuery.data,
     evidenceError: evidenceQuery.isError ? evidenceQuery.error : null,
     evidencePending: evidenceQuery.isPending,
+    evidenceUpdatedAt: evidenceQuery.dataUpdatedAt,
     toRegistryRow: registryLearningRow,
     toLearningRow: (row) => row,
   }), [
-    learningQuery.data, learningQuery.isError, learningQuery.error, learningQuery.isPending,
-    specsQuery.data, specsQuery.isError, specsQuery.error, specsQuery.isPending,
-    evidenceQuery.data, evidenceQuery.isError, evidenceQuery.error, evidenceQuery.isPending,
+    learningQuery.data, learningQuery.isError, learningQuery.error, learningQuery.isPending, learningQuery.dataUpdatedAt,
+    specsQuery.data, specsQuery.isError, specsQuery.error, specsQuery.isPending, specsQuery.dataUpdatedAt,
+    evidenceQuery.data, evidenceQuery.isError, evidenceQuery.error, evidenceQuery.isPending, evidenceQuery.dataUpdatedAt,
   ])
 
   const { learning, profiles, strategyLanes, rows, loading, error, notice, staleBanner } = derived

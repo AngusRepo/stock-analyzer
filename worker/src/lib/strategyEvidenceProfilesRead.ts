@@ -14,6 +14,8 @@ export const STRATEGY_OUTCOME_HORIZON_COUNTS_TTL_SECONDS = 14 * 24 * 60 * 60
 export const STRATEGY_EVIDENCE_PROFILES_READ_CACHE_TTL_SECONDS = 600
 // Last-good stale fallback TTL (Wei W3-a / design D6).
 export const STRATEGY_READ_STALE_LAST_GOOD_TTL_SECONDS = 24 * 60 * 60
+// 15 s cap on nightly snapshot write so a slow D1 never threatens the 240 s materializer task timeout (S7).
+export const STRATEGY_OUTCOME_HORIZON_COUNTS_TIMEOUT_MS = 15_000
 export const STRATEGY_MULTI_HORIZON_DAYS = [3, 5, 10] as const
 
 export type OutcomeHorizonCountTargetDb = 'learning' | 'shadow_learning'
@@ -172,34 +174,49 @@ export async function writeOutcomeHorizonCountsSnapshot(
     targetDb: OutcomeHorizonCountTargetDb
     nowMs?: () => number
     ttlSeconds?: number
+    timeoutMs?: number
   },
 ): Promise<StrategyOutcomeHorizonCountsSnapshot> {
-  const counts: OutcomeHorizonCountItem[] = []
-  for (const horizonDays of STRATEGY_MULTI_HORIZON_DAYS) {
-    const res = await db.prepare(OUTCOME_HORIZON_COUNT_SQL)
-      .bind(horizonDays)
-      .all<{ outcome_rows: number }>()
-    const row = res?.results?.[0]
-    counts.push({
-      horizon_days: horizonDays,
-      outcome_rows: Math.max(0, Math.trunc(Number(row?.outcome_rows ?? 0))),
-    })
+  const timeoutMs = Math.max(1, Math.floor(meta.timeoutMs ?? STRATEGY_OUTCOME_HORIZON_COUNTS_TIMEOUT_MS))
+  const runWrite = async (): Promise<StrategyOutcomeHorizonCountsSnapshot> => {
+    const counts: OutcomeHorizonCountItem[] = []
+    for (const horizonDays of STRATEGY_MULTI_HORIZON_DAYS) {
+      const res = await db.prepare(OUTCOME_HORIZON_COUNT_SQL)
+        .bind(horizonDays)
+        .all<{ outcome_rows: number }>()
+      const row = res?.results?.[0]
+      counts.push({
+        horizon_days: horizonDays,
+        outcome_rows: Math.max(0, Math.trunc(Number(row?.outcome_rows ?? 0))),
+      })
+    }
+    const snapshot: StrategyOutcomeHorizonCountsSnapshot = {
+      schema_version: STRATEGY_OUTCOME_HORIZON_COUNTS_SCHEMA_VERSION,
+      counts,
+      as_of_date: meta.asOfDate,
+      computed_at: new Date((meta.nowMs ?? Date.now)()).toISOString(),
+      target_db: meta.targetDb,
+    }
+    if (kv) {
+      await kv.put(
+        STRATEGY_OUTCOME_HORIZON_COUNTS_KV_KEY,
+        JSON.stringify(snapshot),
+        { expirationTtl: meta.ttlSeconds ?? STRATEGY_OUTCOME_HORIZON_COUNTS_TTL_SECONDS },
+      )
+    }
+    return snapshot
   }
-  const snapshot: StrategyOutcomeHorizonCountsSnapshot = {
-    schema_version: STRATEGY_OUTCOME_HORIZON_COUNTS_SCHEMA_VERSION,
-    counts,
-    as_of_date: meta.asOfDate,
-    computed_at: new Date((meta.nowMs ?? Date.now)()).toISOString(),
-    target_db: meta.targetDb,
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      runWrite(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`horizon_counts_snapshot_timeout_${timeoutMs}ms`)), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
-  if (kv) {
-    await kv.put(
-      STRATEGY_OUTCOME_HORIZON_COUNTS_KV_KEY,
-      JSON.stringify(snapshot),
-      { expirationTtl: meta.ttlSeconds ?? STRATEGY_OUTCOME_HORIZON_COUNTS_TTL_SECONDS },
-    )
-  }
-  return snapshot
 }
 
 function parseValidHorizonCountsSnapshot(
@@ -290,14 +307,18 @@ export async function readOutcomeHorizonCoverage(
   }
 }
 
+function compareBinaryString(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
 function compareSnapshotRunOrder(left: SnapshotRunCandidate, right: SnapshotRunCandidate): number {
-  const dateDiff = left.outcome_as_of_date.localeCompare(right.outcome_as_of_date)
+  const dateDiff = compareBinaryString(left.outcome_as_of_date, right.outcome_as_of_date)
   if (dateDiff !== 0) return dateDiff
   const leftTime = left.created_at_norm ?? left.created_at ?? ''
   const rightTime = right.created_at_norm ?? right.created_at ?? ''
-  const timeDiff = leftTime.localeCompare(rightTime)
+  const timeDiff = compareBinaryString(leftTime, rightTime)
   if (timeDiff !== 0) return timeDiff
-  return left.snapshot_run_id.localeCompare(right.snapshot_run_id)
+  return compareBinaryString(left.snapshot_run_id, right.snapshot_run_id)
 }
 
 function sortMetricApiRows(rows: StrategyEvidenceMetricApiRow[]): StrategyEvidenceMetricApiRow[] {
@@ -376,12 +397,13 @@ export async function readThroughWorkerCacheWithStaleFallback<T>(
     nowMs?: () => number
     cacheable?: (value: T) => boolean
     waitUntil?: (promise: Promise<unknown>) => void
+    lastGoodKey?: string
     lastGoodTtlSeconds?: number
   },
 ): Promise<StaleFallbackReadResult<T>> {
   const now = options.nowMs ?? Date.now
   const lastGoodTtlSeconds = Math.max(60, Math.floor(options.lastGoodTtlSeconds ?? STRATEGY_READ_STALE_LAST_GOOD_TTL_SECONDS))
-  const lastGoodKey = workerReadCacheLastGoodKey(key)
+  const lastGoodKey = options.lastGoodKey ?? workerReadCacheLastGoodKey(key)
 
   try {
     const result = await readThroughWorkerCache(kv, key, fetcher, options)
@@ -401,8 +423,11 @@ export async function readThroughWorkerCacheWithStaleFallback<T>(
           // A failed last-good write must not fail the successful read.
         }
       })()
-      options.waitUntil?.(writePromise)
-      await writePromise
+      if (options.waitUntil) {
+        options.waitUntil(writePromise)
+      } else {
+        await writePromise
+      }
     }
     return { ...result, stale: null }
   } catch (error) {
@@ -427,6 +452,7 @@ export async function readThroughWorkerCacheWithStaleFallback<T>(
     if (!Number.isFinite(capturedMs)) throw error
     const ageSeconds = Math.max(0, Math.floor((now() - capturedMs) / 1000))
     if (ageSeconds >= lastGoodTtlSeconds) throw error
+    console.warn('[strategy-read] stale_fallback', key, String(error))
     return {
       value: envelope.value,
       capturedAt: envelope.captured_at,

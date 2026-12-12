@@ -12,6 +12,8 @@ import { STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION, type StrategyEvidenceMetri
 import { METRIC_ROWS_CTE_SQL, publishMetricSnapshot } from './strategyMetricSnapshots'
 import { materializeStrategyMultiHorizonOutcomes } from './strategyMultiHorizonOutcomes'
 import {
+  LATEST_METRIC_V1_ROWS_SQL,
+  LATEST_METRIC_V1_RUNS_ALL_SQL,
   LATEST_METRIC_V1_RUNS_SINCE_SQL,
   LATEST_METRIC_V2_ROWS_SQL,
   LATEST_METRIC_V2_RUN_SQL,
@@ -369,9 +371,48 @@ test('3.2 E2 equivalence: multi-date, same-day revisions, v1+v2 mix, empty run, 
   assert.equal(expectedV1.length, 1)
   assert.deepEqual(actualV1.rows, expectedV1)
   assert.equal(actualV1.rows[0].strategy_id, 's_v1_win')
+
+  // S5-F: v1 and v2 on the SAME outcome_as_of_date with different created_at -> newer created_at wins.
+  // Insert a v2 run on 2026-12-11 with EARLIER created_at (10:00:00 < v1 18:00:00) -> v1 must still win.
+  const v2OlderSameDay = await publishMetricSnapshot(learning.db, {
+    date: '2026-12-11',
+    definition: def,
+    mode: 'authority_bridge',
+    scope: 'daily:v2-older',
+    source: 'fixture',
+    profiles: 1,
+    observations: 30,
+    readyRows: 1,
+    rows: [makeMetricRow({ strategyId: 's_v2_old', metricName: 'avg_alpha', value: 0.11, date: '2026-12-11', definition: def })],
+  })
+  learning.sql.prepare('UPDATE strategy_evidence_metric_snapshot_runs_v2 SET created_at=? WHERE snapshot_run_id=?')
+    .run('2026-12-11 10:00:00', v2OlderSameDay.snapshot_run_id)
+  const sameDayV1Wins = await readLatestAuthorityBridgeMetricRows(learning.db, def)
+  const expectedSameDayV1 = await legacyMetricQuery(learning.db, def)
+  assert.deepEqual(sameDayV1Wins.rows, expectedSameDayV1)
+  assert.equal(sameDayV1Wins.rows[0].strategy_id, 's_v1_win')
+
+  // Now insert a v2 run on 2026-12-11 with NEWER created_at (20:00:00 > v1 18:00:00) -> v2 must win.
+  const v2NewerSameDay = await publishMetricSnapshot(learning.db, {
+    date: '2026-12-11',
+    definition: def,
+    mode: 'authority_bridge',
+    scope: 'daily:v2-newer',
+    source: 'fixture',
+    profiles: 1,
+    observations: 30,
+    readyRows: 1,
+    rows: [makeMetricRow({ strategyId: 's_v2_new', metricName: 'avg_alpha', value: 0.55, date: '2026-12-11', definition: def })],
+  })
+  learning.sql.prepare('UPDATE strategy_evidence_metric_snapshot_runs_v2 SET created_at=? WHERE snapshot_run_id=?')
+    .run('2026-12-11 20:00:00', v2NewerSameDay.snapshot_run_id)
+  const sameDayV2Wins = await readLatestAuthorityBridgeMetricRows(learning.db, def)
+  const expectedSameDayV2 = await legacyMetricQuery(learning.db, def)
+  assert.deepEqual(sameDayV2Wins.rows, expectedSameDayV2)
+  assert.equal(sameDayV2Wins.rows[0].strategy_id, 's_v2_new')
 })
 
-test('3.3 EXPLAIN QUERY PLAN: zero SCAN on canonical_selection_outcomes_v1, rows_v2, and range-bound runs_v1', () => {
+test('3.3 EXPLAIN QUERY PLAN: all 7 SQLs verified (0 SCAN on outcomes, rows_v2, range-bound runs_v1; v1 fallback plans documented)', () => {
   const sql = buildMigratedLearningSqlite()
   const planText = (query: string, params: unknown[]) =>
     (sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(params as any[])) as Array<{ detail: string }>)
@@ -386,6 +427,7 @@ test('3.3 EXPLAIN QUERY PLAN: zero SCAN on canonical_selection_outcomes_v1, rows
   assert.match(e1Probe, /SEARCH canonical_selection_outcomes_v1 USING COVERING INDEX idx_canonical_selection_outcomes_v1_known \(horizon_days=\?\)/)
   assert.doesNotMatch(e1Probe, /\bSCAN\b/)
 
+  // runs_v2 is a small metadata table (n=68 on 11/25 audit); rows_v2 uses PK SEARCH inside EXISTS.
   const e2v2Pick = planText(LATEST_METRIC_V2_RUN_SQL, [STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
   assert.match(e2v2Pick, /SEARCH m EXISTS USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_rows_v2_1 \(snapshot_run_id=\?\)/)
 
@@ -396,42 +438,81 @@ test('3.3 EXPLAIN QUERY PLAN: zero SCAN on canonical_selection_outcomes_v1, rows
   const e2v1Range = planText(LATEST_METRIC_V1_RUNS_SINCE_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
   assert.match(e2v1Range, /SEARCH s USING INDEX sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v1_2/)
   assert.doesNotMatch(e2v1Range, /\bSCAN\b/)
+
+  // F3(a) C2 accepted fallback plans: only executed when v2 has 0 winners (v1 frozen since 2026-08-19, n=4,030).
+  const e2v1RunsAll = planText(LATEST_METRIC_V1_RUNS_ALL_SQL, [STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+  assert.match(e2v1RunsAll, /SCAN s USING INDEX idx_strategy_evidence_metric_snapshot_runs_date/)
+
+  const e2v1Rows = planText(LATEST_METRIC_V1_ROWS_SQL, ['2026-12-11', STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION])
+  assert.match(e2v1Rows, /SCAN strategy_evidence_metrics_v1 USING INDEX idx_strategy_evidence_metrics_v1_strategy/)
 })
 
-test('3.4 stale helper unit: fresh=1 never returns stale; miss+throw returns last-good with stale meta; absent last-good rethrows', async () => {
+test('3.4 stale helper unit: fresh=1 never returns stale; logs stale_fallback warn; enforces 24h TTL & cross-day key; waitUntil non-blocking', async () => {
   resetWorkerReadCacheMemory()
   const { kv, store } = makeKv()
-  const key = workerReadCacheKey('strategy:unit-test:v1', { date: '2026-12-11' })
-  let now = Date.parse('2026-12-11T12:00:00.000Z')
+  const keyDay1 = workerReadCacheKey('strategy:unit-test:v1', { date: '2026-12-11' })
+  const fixedLastGoodKey = workerReadCacheLastGoodKey(workerReadCacheKey('strategy:unit-test:v1'))
+  let now = Date.parse('2026-12-11T15:50:00.000Z') // 23:50 TW
 
-  // Initial miss writes both main cache and :last-good
+  // Initial miss writes main cache and fixed :last-good via waitUntil (S1)
+  const pendingBg: Promise<unknown>[] = []
   const first = await readThroughWorkerCacheWithStaleFallback(
-    kv, key, async () => ({ ok: true, seq: 1 }),
-    { ttlSeconds: 600, nowMs: () => now, cacheable: () => true },
+    kv, keyDay1, async () => ({ ok: true, seq: 1 }),
+    {
+      ttlSeconds: 600,
+      nowMs: () => now,
+      cacheable: () => true,
+      lastGoodKey: fixedLastGoodKey,
+      waitUntil: (p) => pendingBg.push(p),
+    },
   )
   assert.equal(first.status, 'miss')
   assert.equal(first.stale, null)
-  assert.ok(store.has(key))
-  assert.ok(store.has(workerReadCacheLastGoodKey(key)))
+  assert.ok(pendingBg.length >= 1, 'waitUntil should receive last-good write promise')
+  await Promise.all(pendingBg)
+  assert.ok(store.has(keyDay1))
+  assert.ok(store.has(fixedLastGoodKey))
 
-  // Expire main cache (> 600 s) but keep within 24 h last-good
-  now += 700_000
+  // Cross-day rollover (2026-12-12 00:05 TW, +15 min < 24h) -> new date key misses, fixed last-good serves stale + logs warn (F2)
+  now += 15 * 60_000
   resetWorkerReadCacheMemory()
-  const staleRes = await readThroughWorkerCacheWithStaleFallback(
-    kv, key, async () => { throw new Error('D1_ERROR: overloaded') },
-    { ttlSeconds: 600, nowMs: () => now, cacheable: () => true },
+  const keyDay2 = workerReadCacheKey('strategy:unit-test:v1', { date: '2026-12-12' })
+  const warns: unknown[][] = []
+  const origWarn = console.warn
+  console.warn = (...args: unknown[]) => { warns.push(args) }
+  try {
+    const staleRes = await readThroughWorkerCacheWithStaleFallback(
+      kv, keyDay2, async () => { throw new Error('D1_ERROR: overloaded') },
+      { ttlSeconds: 600, nowMs: () => now, cacheable: () => true, lastGoodKey: fixedLastGoodKey },
+    )
+    assert.deepEqual(staleRes.value, { ok: true, seq: 1 })
+    assert.deepEqual(staleRes.stale, {
+      as_of: '2026-12-11T15:50:00.000Z',
+      reason: 'source_unavailable',
+    })
+  } finally {
+    console.warn = origWarn
+  }
+  assert.ok(
+    warns.some((args) => args[0] === '[strategy-read] stale_fallback' && args[1] === keyDay2 && String(args[2]).includes('overloaded')),
+    `expected [strategy-read] stale_fallback warn log, got: ${JSON.stringify(warns)}`,
   )
-  assert.deepEqual(staleRes.value, { ok: true, seq: 1 })
-  assert.deepEqual(staleRes.stale, {
-    as_of: '2026-12-11T12:00:00.000Z',
-    reason: 'source_unavailable',
-  })
 
   // fresh=1 (bypass=true) MUST NOT return stale
   await assert.rejects(
     () => readThroughWorkerCacheWithStaleFallback(
-      kv, key, async () => { throw new Error('D1_ERROR: overloaded') },
-      { ttlSeconds: 600, bypass: true, nowMs: () => now, cacheable: () => true },
+      kv, keyDay2, async () => { throw new Error('D1_ERROR: overloaded') },
+      { ttlSeconds: 600, bypass: true, nowMs: () => now, cacheable: () => true, lastGoodKey: fixedLastGoodKey },
+    ),
+    /overloaded/,
+  )
+
+  // S5-B: Expired last-good (>= 24h) MUST NOT return stale (rethrows)
+  const expiredNow = Date.parse('2026-12-11T15:50:00.000Z') + 24 * 3600_000 + 1_000
+  await assert.rejects(
+    () => readThroughWorkerCacheWithStaleFallback(
+      kv, keyDay2, async () => { throw new Error('D1_ERROR: overloaded') },
+      { ttlSeconds: 600, nowMs: () => expiredNow, cacheable: () => true, lastGoodKey: fixedLastGoodKey },
     ),
     /overloaded/,
   )
@@ -440,10 +521,53 @@ test('3.4 stale helper unit: fresh=1 never returns stale; miss+throw returns las
   store.clear()
   await assert.rejects(
     () => readThroughWorkerCacheWithStaleFallback(
-      kv, key, async () => { throw new Error('D1_ERROR: overloaded') },
-      { ttlSeconds: 600, nowMs: () => now, cacheable: () => true },
+      kv, keyDay2, async () => { throw new Error('D1_ERROR: overloaded') },
+      { ttlSeconds: 600, nowMs: () => now, cacheable: () => true, lastGoodKey: fixedLastGoodKey },
     ),
     /overloaded/,
+  )
+})
+
+test('S5-C + S7: incomplete horizon snapshot rejected (falls back to 3 probes) and snapshot write enforces timeout cap', async () => {
+  const learning = wrapSqliteD1(buildMigratedLearningSqlite())
+  seedOutcomeRows(learning.sql, [
+    { symbol: '2330', signalDate: '2026-12-09', horizon: 3 },
+    { symbol: '2330', signalDate: '2026-12-09', horizon: 5 },
+    { symbol: '2330', signalDate: '2026-12-09', horizon: 10 },
+  ])
+  const { kv, store } = makeKv()
+  // S5-C: snapshot missing horizon 10 must be rejected -> falls back to 3 LIMIT 1 probes
+  store.set(STRATEGY_OUTCOME_HORIZON_COUNTS_KV_KEY, JSON.stringify({
+    schema_version: STRATEGY_OUTCOME_HORIZON_COUNTS_SCHEMA_VERSION,
+    counts: [
+      { horizon_days: 3, outcome_rows: 1 },
+      { horizon_days: 5, outcome_rows: 1 },
+    ],
+    as_of_date: '2026-12-11',
+    computed_at: '2026-12-11T12:00:00.000Z',
+    target_db: 'shadow_learning',
+  }))
+  learning.clearPrepared()
+  const fallback = await readOutcomeHorizonCoverage(kv, learning.db, 'shadow_learning')
+  assert.equal(fallback.coverageSource, 'presence_probe')
+  assert.equal(fallback.coverage.length, 3)
+  assert.equal(learning.prepared.length, 3)
+
+  // S7: hung D1 COUNT query times out within timeoutMs instead of hanging materializer
+  const hungDb = {
+    prepare: () => ({
+      bind: () => ({
+        all: () => new Promise(() => {}),
+      }),
+    }),
+  } as unknown as D1Database
+  await assert.rejects(
+    () => writeOutcomeHorizonCountsSnapshot(kv, hungDb, {
+      asOfDate: '2026-12-11',
+      targetDb: 'shadow_learning',
+      timeoutMs: 25,
+    }),
+    /horizon_counts_snapshot_timeout_25ms/,
   )
 })
 
@@ -533,13 +657,15 @@ test('3.4 evidence-profiles + learning routes: cache hit 0 prepare, fresh=1 bypa
   assert.equal(puts.length, 0, 'degraded E2 failure must NOT write KV cache or last-good')
   learning.setThrowPredicate(null)
 
-  // Clean cacheable request -> writes cache + :last-good
+  // Clean cacheable request -> writes date-keyed main cache + fixed cross-day :last-good
   const missRes = await req('/api/admin/strategy/evidence-profiles')
   assert.equal(missRes.status, 200)
   assert.equal(missRes.headers.get('X-SV-Cache'), 'miss')
   const cacheKey = workerReadCacheKey('strategy:evidence-profiles:v1', { date: today })
+  const fixedEvidenceLastGoodKey = workerReadCacheLastGoodKey(workerReadCacheKey('strategy:evidence-profiles:v1'))
   assert.ok(store.has(cacheKey), 'cacheable response must write main KV cache')
-  assert.ok(store.has(workerReadCacheLastGoodKey(cacheKey)), 'cacheable response must write :last-good')
+  assert.ok(store.has(fixedEvidenceLastGoodKey), 'cacheable response must write fixed cross-day :last-good')
+  assert.equal(store.has(workerReadCacheLastGoodKey(cacheKey)), false, 'last-good key must not include date=')
 
   // Second request within 600s -> 0 D1 prepare calls, X-SV-Cache: memory
   learning.clearPrepared()
@@ -582,13 +708,13 @@ test('3.4 evidence-profiles + learning routes: cache hit 0 prepare, fresh=1 bypa
   assert.equal(freshFailBody.success, false)
 
   // Without :last-good -> 503 JSON via onError
-  store.delete(workerReadCacheLastGoodKey(cacheKey))
+  store.delete(fixedEvidenceLastGoodKey)
   const noLastGoodRes = await req('/api/admin/strategy/evidence-profiles')
   assert.equal(noLastGoodRes.status, 503)
 
-  // Learning route stale fallback verification (same helper, ?fresh=1 does not return stale)
-  const learningKey = workerReadCacheKey('strategy:learning:v1', { date: today })
-  store.set(workerReadCacheLastGoodKey(learningKey), JSON.stringify({
+  // Learning route stale fallback verification (fixed cross-day key, ?fresh=1 does not return stale)
+  const fixedLearningLastGoodKey = workerReadCacheLastGoodKey(workerReadCacheKey('strategy:learning:v1'))
+  store.set(fixedLearningLastGoodKey, JSON.stringify({
     value: { version: 'v1', date: today, spec_source: 'registry', specs: [], promotion_gate: [] },
     captured_at: new Date().toISOString(),
   }))

@@ -458,6 +458,7 @@ adminReadRoutes.get('/api/admin/strategy/evidence-profiles', async (c) => {
       readLatestAuthorityBridgeMetricRows,
       readOutcomeHorizonCoverage,
       readThroughWorkerCacheWithStaleFallback,
+      workerReadCacheLastGoodKey,
     },
   ] = await Promise.all([
     import('../lib/workerReadCache'),
@@ -748,6 +749,8 @@ adminReadRoutes.get('/api/admin/strategy/evidence-profiles', async (c) => {
       bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
       cacheable: (payload) => !degraded && payload.lanes.formal.production_effect === true,
       waitUntil: requestWaitUntil(c),
+      // Fixed cross-day key (SA 12/12 decision): 24h expiry enforced via stale.as_of.
+      lastGoodKey: workerReadCacheLastGoodKey(workerReadCacheKey('strategy:evidence-profiles:v1')),
     },
   )
   for (const [key, value] of Object.entries(workerReadCacheHeaders(cached, STRATEGY_EVIDENCE_PROFILES_READ_CACHE_TTL_SECONDS))) {
@@ -781,7 +784,7 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
       requestWaitUntil,
       workerReadCacheHeaders,
     },
-    { readThroughWorkerCacheWithStaleFallback },
+    { readThroughWorkerCacheWithStaleFallback, workerReadCacheLastGoodKey },
   ] = await Promise.all([
     import('../lib/strategyLearning'),
     import('../lib/strategyDecisionEvidenceRecordedHealth'),
@@ -805,6 +808,10 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
         )
       ) && summary.replacement_gate?.evidence_status !== 'unavailable',
       waitUntil: requestWaitUntil(c),
+      // Fixed cross-day key for default (today) reads; explicit historical ?date= stays isolated per date.
+      lastGoodKey: rawDate === undefined
+        ? workerReadCacheLastGoodKey(workerReadCacheKey('strategy:learning:v1'))
+        : undefined,
     },
   )
   for (const [key, value] of Object.entries(workerReadCacheHeaders(cached, STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS))) {

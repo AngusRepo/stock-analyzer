@@ -65,9 +65,19 @@ export async function reportStorageHealthSeverity(
   const health = classifyStorageHealth(result)
   if (health.severity === 'unhealthy') return null
   if (health.severity === 'healthy') return ''
+  const runwayNights = health.runway_alert_domains
+    .map((domain) => {
+      const row = (result.capacity_runway ?? []).find((item) => item.domain === domain) as
+        | { projected_trading_nights_to_critical_90pct?: number | null; projected_days_to_critical_90pct?: number | null }
+        | undefined
+      const nights = row?.projected_trading_nights_to_critical_90pct ?? row?.projected_days_to_critical_90pct
+      return nights != null ? `${domain}:${nights}` : null
+    })
+    .filter((item): item is string => Boolean(item))
   const parts = [
     health.drain_domains.length ? `capacity_drain=${health.drain_domains.join(',')}` : '',
     health.runway_alert_domains.length ? `capacity_runway_alert=${health.runway_alert_domains.join(',')}` : '',
+    runwayNights.length ? `capacity_runway_trading_nights=${runwayNights.join(',')}` : '',
   ].filter(Boolean)
   const message = `storage health warning ${parts.join(' ')}`
   console.warn(`[${task}] ${message}`)
@@ -88,11 +98,13 @@ export type StorageCapacityRunwayJudgement = {
   role: 'live' | 'frozen_rollback_source'
   judged: boolean
   days_to_90pct: number | null
+  trading_nights_to_90pct?: number | null
   alert: boolean
 }
 
 export type StorageCapacityRunwaySummary = {
   alert_days: number
+  runway_unit?: 'trading_nights' | 'days'
   alert_domains: string[]
   domains: StorageCapacityRunwayJudgement[]
 }
@@ -110,18 +122,25 @@ export function summarizeStorageCapacityRunway(
 ): StorageCapacityRunwaySummary {
   const alertDomains = new Set(health.capacity_runway_alert_domains ?? [])
   const legacyFrozen = health.legacy_capacity_role === 'frozen_rollback_source'
+  const hasTradingNights = (health.capacity_runway ?? []).some(
+    (row) => (row as { runway_unit?: unknown }).runway_unit === 'trading_nights',
+  )
   const domains = (health.capacity_runway ?? []).map((row): StorageCapacityRunwayJudgement => {
     const frozen = row.domain === 'legacy' && legacyFrozen
+    const tradingNights = (row as { projected_trading_nights_to_critical_90pct?: number | null })
+      .projected_trading_nights_to_critical_90pct
     return {
       domain: row.domain,
       role: frozen ? 'frozen_rollback_source' : 'live',
       judged: !frozen,
       days_to_90pct: row.projected_days_to_critical_90pct,
+      ...(tradingNights !== undefined ? { trading_nights_to_90pct: tradingNights } : {}),
       alert: !frozen && alertDomains.has(row.domain),
     }
   })
   return {
     alert_days: health.capacity_runway_alert_days,
+    ...(hasTradingNights ? { runway_unit: 'trading_nights' as const } : {}),
     alert_domains: domains.filter((row) => row.alert).map((row) => row.domain),
     domains,
   }

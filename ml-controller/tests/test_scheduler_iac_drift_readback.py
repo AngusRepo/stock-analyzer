@@ -125,6 +125,7 @@ def _run_cli(
     *,
     manifest_path: Path = REAL_MANIFEST_PATH,
     scaling_path: Path = REAL_SCALING_PATH,
+    expected_rc: int = 0,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
     live_file = tmp_path / "live_jobs.json"
     live_file.write_text(json.dumps(live_jobs), encoding="utf-8")
@@ -143,7 +144,9 @@ def _run_cli(
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"unexpected rc={proc.returncode} stderr={proc.stderr}"
+    assert proc.returncode == expected_rc, (
+        f"expected rc={expected_rc}, got rc={proc.returncode} stderr={proc.stderr}"
+    )
     payload = json.loads(proc.stdout)
     return proc, payload
 
@@ -153,11 +156,12 @@ def test_exact_match_against_repo_manifests_reports_zero_drift(tmp_path: Path) -
     scaling = json.loads(REAL_SCALING_PATH.read_text(encoding="utf-8"))
     live_jobs = _build_matching_live_jobs(manifest, scaling)
 
-    proc, report = _run_cli(tmp_path, live_jobs)
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=0)
 
     assert report["managed"] == len(manifest["jobs"])
     assert report["scaler"] == len(scaling["schedules"])
     assert report["live"] == len(manifest["jobs"]) + len(scaling["schedules"])
+    assert report["managed_host_count"] == 1
     assert report["orphans"] == []
     assert report["missing"] == []
     assert report["retired_still_live"] == []
@@ -186,7 +190,7 @@ def test_extra_live_job_reported_as_orphan(tmp_path: Path) -> None:
         }
     )
 
-    proc, report = _run_cli(tmp_path, live_jobs)
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
 
     assert report["orphans"] == ["rogue-orphan-job"]
     assert report["missing"] == []
@@ -204,7 +208,7 @@ def test_missing_manifest_job_reported_in_missing(tmp_path: Path) -> None:
     removed_id = str(manifest["jobs"][0]["id"])
     live_jobs = [job for job in live_jobs if not job["name"].endswith(f"/jobs/{removed_id}")]
 
-    _, report = _run_cli(tmp_path, live_jobs)
+    _, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
 
     assert report["missing"] == [removed_id]
     assert report["orphans"] == []
@@ -234,12 +238,43 @@ def test_retired_delete_job_id_still_live_reported(tmp_path: Path) -> None:
             }
         )
 
-    _, report = _run_cli(tmp_path, live_jobs)
+    _, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
 
     assert report["retired_still_live"] == sorted([retired_managed_id, retired_scaler_id])
     assert report["orphans"] == []
     assert report["missing"] == []
     assert report["parity_drift"] == {}
+
+
+def test_retired_legacy_id_still_live_classified_as_retired_not_orphan(tmp_path: Path) -> None:
+    manifest = json.loads(REAL_MANIFEST_PATH.read_text(encoding="utf-8"))
+    scaling = json.loads(REAL_SCALING_PATH.read_text(encoding="utf-8"))
+    live_jobs = _build_matching_live_jobs(manifest, scaling)
+    # model-ic-tracker is declared in jobs[].legacyIds (not deleteJobIds).
+    legacy_id = "model-ic-tracker"
+    live_jobs.append(
+        {
+            "name": f"projects/test-proj/locations/asia-east1/jobs/{legacy_id}",
+            "schedule": "30 11 * * 5",
+            "timeZone": "UTC",
+            "state": "PAUSED",
+            "httpTarget": {
+                "uri": f"https://{FAKE_HOST}/api/admin/trigger/model-ic-tracker",
+                "httpMethod": "POST",
+                "headers": {"Authorization": FAKE_AUTH_HEADER},
+            },
+        }
+    )
+
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
+
+    assert report["retired_still_live"] == [legacy_id]
+    assert report["orphans"] == []
+    assert report["missing"] == []
+    assert report["parity_drift"] == {}
+    combined = proc.stdout + proc.stderr
+    assert "FAKE-TOKEN" not in combined
+    assert FAKE_HOST not in combined
 
 
 @pytest.mark.parametrize(
@@ -298,7 +333,7 @@ def test_per_field_parity_drift_detected_without_leaking_secrets(
     elif mutation_name == "oidcToken":
         target["httpTarget"]["oidcToken"] = {"serviceAccountEmail": "unexpected@example.iam.gserviceaccount.com"}
 
-    proc, report = _run_cli(tmp_path, live_jobs)
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
 
     assert target_id in report["parity_drift"]
     assert expected_field in report["parity_drift"][target_id]
@@ -313,6 +348,27 @@ def test_per_field_parity_drift_detected_without_leaking_secrets(
     assert "c2VjcmV0LWJvZHk=" not in combined
 
 
+def test_multiple_managed_hosts_reported_as_drift_without_leaking_hosts(tmp_path: Path) -> None:
+    manifest = json.loads(REAL_MANIFEST_PATH.read_text(encoding="utf-8"))
+    scaling = json.loads(REAL_SCALING_PATH.read_text(encoding="utf-8"))
+    live_jobs = _build_matching_live_jobs(manifest, scaling)
+    second_host = "rogue-worker-host.example.invalid"
+    target = next(job for job in live_jobs if job["name"].endswith("/jobs/hmm-maintenance"))
+    target["httpTarget"]["uri"] = f"https://{second_host}/api/admin/trigger/hmm-maintenance?sync=1"
+
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
+
+    assert report["managed_host_count"] == 2
+    assert report["orphans"] == []
+    assert report["missing"] == []
+    assert report["retired_still_live"] == []
+    assert report["parity_drift"] == {}
+    combined = proc.stdout + proc.stderr
+    assert "FAKE-TOKEN" not in combined
+    assert FAKE_HOST not in combined
+    assert second_host not in combined
+
+
 def test_scaler_schedule_parity_drift_detected(tmp_path: Path) -> None:
     manifest = json.loads(REAL_MANIFEST_PATH.read_text(encoding="utf-8"))
     scaling = json.loads(REAL_SCALING_PATH.read_text(encoding="utf-8"))
@@ -321,7 +377,7 @@ def test_scaler_schedule_parity_drift_detected(tmp_path: Path) -> None:
     target = next(job for job in live_jobs if job["name"].endswith(f"/jobs/{scaler_id}"))
     target["schedule"] = "59 23 * * 1-5"
 
-    proc, report = _run_cli(tmp_path, live_jobs)
+    proc, report = _run_cli(tmp_path, live_jobs, expected_rc=1)
 
     assert report["parity_drift"] == {scaler_id: ["schedule"]}
     combined = proc.stdout + proc.stderr
@@ -355,14 +411,86 @@ def test_live_gcloud_mode_uses_list_only_in_memory_and_redacts_errors(monkeypatc
     captured = capsys.readouterr()
     assert rc == 0
     assert seen_cmds == [
-        ["gcloud", "scheduler", "jobs", "list", f"--location={scaling['region']}", "--format=json"]
+        [
+            "gcloud",
+            "scheduler",
+            "jobs",
+            "list",
+            f"--location={scaling['region']}",
+            "--format=json",
+            f"--project={scaling['project_id']}",
+        ]
     ]
     report = json.loads(captured.out)
+    assert report["managed_host_count"] == 1
     assert report["orphans"] == []
     assert report["missing"] == []
     assert report["parity_drift"] == {}
     assert "FAKE-TOKEN" not in (captured.out + captured.err)
     assert FAKE_HOST not in (captured.out + captured.err)
+
+    # Explicit --project overrides scaling manifest project_id.
+    seen_cmds.clear()
+    rc_override = mod.main(
+        [
+            "--manifest",
+            str(REAL_MANIFEST_PATH),
+            "--scaling",
+            str(REAL_SCALING_PATH),
+            "--live-gcloud",
+            "--project",
+            "custom-override-proj",
+        ]
+    )
+    captured_override = capsys.readouterr()
+    assert rc_override == 0
+    assert seen_cmds == [
+        [
+            "gcloud",
+            "scheduler",
+            "jobs",
+            "list",
+            f"--location={scaling['region']}",
+            "--format=json",
+            "--project=custom-override-proj",
+        ]
+    ]
+    assert "FAKE-TOKEN" not in (captured_override.out + captured_override.err)
+    assert FAKE_HOST not in (captured_override.out + captured_override.err)
+
+    # Drift in --live-gcloud returns exit code 1 while still printing JSON.
+    drifted_live = list(live_jobs) + [
+        {
+            "name": "projects/test-proj/locations/asia-east1/jobs/gcloud-orphan",
+            "schedule": "0 * * * *",
+            "timeZone": "UTC",
+            "state": "ENABLED",
+            "httpTarget": {
+                "uri": f"https://{FAKE_HOST}/api/admin/trigger/orphan",
+                "httpMethod": "POST",
+                "headers": {"Authorization": FAKE_AUTH_HEADER},
+            },
+        }
+    ]
+
+    def _drifted_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(drifted_live), stderr="")
+
+    monkeypatch.setattr(mod.subprocess, "run", _drifted_run)
+    rc_drift = mod.main(
+        [
+            "--manifest",
+            str(REAL_MANIFEST_PATH),
+            "--scaling",
+            str(REAL_SCALING_PATH),
+            "--live-gcloud",
+        ]
+    )
+    captured_drift = capsys.readouterr()
+    assert rc_drift == 1
+    assert json.loads(captured_drift.out)["orphans"] == ["gcloud-orphan"]
+    assert "FAKE-TOKEN" not in (captured_drift.out + captured_drift.err)
+    assert FAKE_HOST not in (captured_drift.out + captured_drift.err)
 
     # Error path must never echo raw gcloud stderr/stdout (which might carry tokens or hosts).
     def _failing_run(cmd, **kwargs):
@@ -384,7 +512,7 @@ def test_live_gcloud_mode_uses_list_only_in_memory_and_redacts_errors(monkeypatc
         ]
     )
     captured_err = capsys.readouterr()
-    assert rc_err != 0
+    assert rc_err == 2
     assert "FAKE-TOKEN" not in (captured_err.out + captured_err.err)
     assert FAKE_HOST not in (captured_err.out + captured_err.err)
 
@@ -494,7 +622,42 @@ def test_malformed_live_json_does_not_leak_token_or_host(tmp_path: Path) -> None
         text=True,
         check=False,
     )
-    assert proc.returncode != 0
+    assert proc.returncode == 2
     combined = proc.stdout + proc.stderr
+    assert "FAKE-TOKEN" not in combined
+    assert FAKE_HOST not in combined
+
+
+def test_unexpected_urlsplit_nfkc_error_redacts_host_and_exits_2(tmp_path: Path) -> None:
+    manifest = json.loads(REAL_MANIFEST_PATH.read_text(encoding="utf-8"))
+    scaling = json.loads(REAL_SCALING_PATH.read_text(encoding="utf-8"))
+    live_jobs = _build_matching_live_jobs(manifest, scaling)
+    # \u2100 (℀) NFKC-normalizes to "a/c", triggering urlsplit ValueError whose
+    # raw message contains the netloc host string.
+    nfkc_host = "secret-nfkc-host\u2100.example.invalid"
+    target = next(job for job in live_jobs if job["name"].endswith("/jobs/hmm-maintenance"))
+    target["httpTarget"]["uri"] = f"https://{nfkc_host}/api/admin/trigger/hmm-maintenance?sync=1"
+
+    live_file = tmp_path / "nfkc_live.json"
+    live_file.write_text(json.dumps(live_jobs), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--manifest",
+            str(REAL_MANIFEST_PATH),
+            "--scaling",
+            str(REAL_SCALING_PATH),
+            "--live-json",
+            str(live_file),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2
+    assert "ValueError" in proc.stderr
+    combined = proc.stdout + proc.stderr
+    assert "secret-nfkc-host" not in combined
     assert "FAKE-TOKEN" not in combined
     assert FAKE_HOST not in combined

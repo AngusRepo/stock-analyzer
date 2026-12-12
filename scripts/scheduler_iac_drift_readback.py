@@ -48,15 +48,19 @@ _FORBIDDEN_MANAGED_HTTP_FIELDS: tuple[str, ...] = ("body", "oauthToken", "oidcTo
 _FORBIDDEN_SCALER_HTTP_FIELDS: tuple[str, ...] = ("body", "oidcToken")
 
 
+class _ReadbackError(RuntimeError):
+    """Sanitized error raised by this tool using fixed safe error codes only."""
+
+
 def _read_json_file(path: Path, label: str) -> Any:
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise RuntimeError(f"failed_to_read_{label}") from exc
+        raise _ReadbackError(f"failed_to_read_{label}") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid_json_{label}") from exc
+        raise _ReadbackError(f"invalid_json_{label}") from exc
 
 
 def _normalize_retry_config(config: Any) -> dict[str, Any]:
@@ -170,29 +174,29 @@ def _parse_live_jobs_payload(raw_json: str) -> list[dict[str, Any]]:
     try:
         parsed = json.loads(raw_json)
     except json.JSONDecodeError as exc:
-        raise ValueError("invalid_live_json") from exc
+        raise _ReadbackError("invalid_live_json") from exc
 
     if isinstance(parsed, dict) and isinstance(parsed.get("jobs"), list):
         items = parsed["jobs"]
     elif isinstance(parsed, list):
         items = parsed
     else:
-        raise ValueError("invalid_live_jobs_shape")
+        raise _ReadbackError("invalid_live_jobs_shape")
 
     return [item for item in items if isinstance(item, dict)]
 
 
 def _load_live_jobs_from_gcloud(location: str, project: str | None = None) -> list[dict[str, Any]]:
     if not location or not re.fullmatch(r"[a-z0-9-]+", location):
-        raise ValueError("invalid_location")
+        raise _ReadbackError("invalid_location")
     cmd = ["gcloud", *GCLOUD_ALLOWED_SUBCOMMAND, f"--location={location}", "--format=json"]
     if project:
         if not re.fullmatch(r"[a-z0-9-]+", project):
-            raise ValueError("invalid_project")
+            raise _ReadbackError("invalid_project")
         cmd.append(f"--project={project}")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"gcloud_scheduler_jobs_list_failed:exit={proc.returncode}")
+        raise _ReadbackError(f"gcloud_scheduler_jobs_list_failed:exit={proc.returncode}")
     return _parse_live_jobs_payload(proc.stdout)
 
 
@@ -288,9 +292,16 @@ def compare_scheduler_inventory(
     scaler_desired = _build_scaler_desired(scaling)
 
     declared_active = set(managed_desired) | set(scaler_desired)
-    delete_job_ids = {str(x) for x in (manifest.get("deleteJobIds") or []) if str(x).strip()}
-    delete_schedule_ids = {str(x) for x in (scaling.get("delete_schedule_ids") or []) if str(x).strip()}
-    retired_ids = (delete_job_ids | delete_schedule_ids) - declared_active
+    delete_job_ids = {str(x).strip() for x in (manifest.get("deleteJobIds") or []) if str(x).strip()}
+    delete_schedule_ids = {str(x).strip() for x in (scaling.get("delete_schedule_ids") or []) if str(x).strip()}
+    legacy_job_ids = {
+        str(lid).strip()
+        for defn in (manifest.get("jobs") or [])
+        if isinstance(defn, dict)
+        for lid in (defn.get("legacyIds") or [])
+        if str(lid).strip()
+    }
+    retired_ids = (delete_job_ids | delete_schedule_ids | legacy_job_ids) - declared_active
 
     live_by_id: dict[str, dict[str, Any]] = {}
     for job in live_jobs:
@@ -304,12 +315,19 @@ def compare_scheduler_inventory(
     missing = sorted(jid for jid in declared_active if jid not in live_by_id)
 
     parity_drift: dict[str, list[str]] = {}
+    managed_hosts: set[str] = set()
     for job_id in sorted(managed_desired):
         if job_id not in live_by_id:
             continue
-        drifts = _diff_managed_job(live_by_id[job_id], managed_desired[job_id])
+        actual_job = live_by_id[job_id]
+        drifts = _diff_managed_job(actual_job, managed_desired[job_id])
         if drifts:
             parity_drift[job_id] = drifts
+        http_target = actual_job.get("httpTarget") if isinstance(actual_job.get("httpTarget"), dict) else {}
+        parsed_uri = urllib.parse.urlsplit(str(http_target.get("uri") or ""))
+        host = parsed_uri.netloc.strip().lower()
+        if host:
+            managed_hosts.add(host)
 
     for sched_id in sorted(scaler_desired):
         if sched_id not in live_by_id:
@@ -322,12 +340,23 @@ def compare_scheduler_inventory(
         "managed": len(managed_desired),
         "scaler": len(scaler_desired),
         "live": len(live_by_id),
+        "managed_host_count": len(managed_hosts),
         "orphans": orphans,
         "missing": missing,
         "retired_still_live": retired_still_live,
         "parity_drift": parity_drift,
         "header_values_checked": False,
     }
+
+
+def _has_drift(report: dict[str, Any]) -> bool:
+    return bool(
+        report.get("orphans")
+        or report.get("missing")
+        or report.get("retired_still_live")
+        or report.get("parity_drift")
+        or int(report.get("managed_host_count") or 0) > 1
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -365,7 +394,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--project",
         default=None,
-        help="Optional GCP project ID for --live-gcloud.",
+        help="GCP project ID for --live-gcloud (defaults to scaling manifest project_id).",
     )
     return parser
 
@@ -377,24 +406,30 @@ def main(argv: list[str] | None = None) -> int:
         manifest = _read_json_file(args.manifest, "manifest")
         scaling = _read_json_file(args.scaling, "scaling")
         if not isinstance(manifest, dict) or not isinstance(scaling, dict):
-            raise ValueError("invalid_manifest_shape")
+            raise _ReadbackError("invalid_manifest_shape")
         if args.live_json is not None:
             try:
                 raw_live = args.live_json.read_text(encoding="utf-8")
             except OSError as exc:
-                raise RuntimeError("failed_to_read_live_json") from exc
+                raise _ReadbackError("failed_to_read_live_json") from exc
             live_jobs = _parse_live_jobs_payload(raw_live)
         else:
             location = str(args.location or scaling.get("region") or "asia-east1")
-            live_jobs = _load_live_jobs_from_gcloud(location=location, project=args.project)
+            project = args.project if args.project is not None else (str(scaling.get("project_id") or "").strip() or None)
+            live_jobs = _load_live_jobs_from_gcloud(location=location, project=project)
         report = compare_scheduler_inventory(manifest, scaling, live_jobs)
-    except (OSError, ValueError, RuntimeError) as exc:
-        # Emit sanitized error code only; never leak tokens, hosts, or raw payloads.
-        sys.stderr.write(f"scheduler_iac_drift_readback error: {type(exc).__name__}: {exc}\n")
+    except _ReadbackError as exc:
+        # Emit fixed tool error code only; never leak tokens, hosts, or raw payloads.
+        sys.stderr.write(f"scheduler_iac_drift_readback error: {exc}\n")
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        # Unexpected non-tool exception (e.g. urlsplit NFKC ValueError):
+        # print only the exception type name so host/input strings can never leak.
+        sys.stderr.write(f"scheduler_iac_drift_readback error: {type(exc).__name__}\n")
         return 2
 
     sys.stdout.write(json.dumps(report, ensure_ascii=False, sort_keys=False) + "\n")
-    return 0
+    return 1 if _has_drift(report) else 0
 
 
 if __name__ == "__main__":

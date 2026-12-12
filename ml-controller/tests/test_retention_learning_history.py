@@ -32,6 +32,20 @@ ROWS = {
         'strategy_version': 'v', 'strategy_status': 'active', 'alpha_bucket': 'core', 'family_id': 'f', 'production_owner': 1,
         'strategy_hit': n % 2, 'weak_label': 0.1, 'affinity': 0.5, 'position_weight': 0.2, 'overlap': 0.0, 'labeler_version': 'l',
         'strategy_registry_checksum': 'c', 'reference_contract_version': 'r'},
+    'price_horizon_labels_v2': lambda n, d: {'stock_id': n, 'price_date': d, 'horizon_days': 5, 'entry_date': '2026-11-01',
+        'entry_raw_open': 100.0, 'entry_adjustment_factor': 1.0, 'exit_date': '2026-11-08', 'exit_raw_close': 105.0,
+        'exit_adjustment_factor': 1.0, 'outcome_known_date': '2026-11-08', 'source': 'finlab', 'projection_version': 'v2'},
+    'meta_shadow_decisions': lambda n, d: {'decision_id': f'md{n}', 'policy_id': 'pol-a', 'business_date': d, 'symbol': str(2300 + n),
+        'arm_id': 'arm-1', 'baseline_action': 'hold', 'shadow_action': 'buy', 'counterfactual_reward': 0.02 * n,
+        'context_json': '{}', 'evidence_json': '{}'},
+    'persona_opinions': lambda n, d: {'date': d, 'symbol': str(2300 + n), 'trust_signal': 'buy', 'trust_strength': 0.7,
+        'trust_reason': 'ok', 'trust_is_window_dress': 0, 'retail_signal': 'hold', 'retail_strength': 0.3, 'retail_reason': 'neutral'},
+    'pit_factor_shadow_daily_v1': lambda n, d: {'signal_date': d, 'symbol': str(2300 + n), 'industry': 'semi',
+        'taxonomy_snapshot_date': d, 'taxonomy_checksum': 'chk', 'residual_momentum_rank': 0.5, 'breadth_rank': 0.6,
+        'flow_diffusion_rank': 0.4, 'research_base_score': 1.0, 'research_shadow_score': 1.1, 'factor_contract_version': 'v1'},
+    'strategy_candidate_contexts': lambda n, d: {'context_id': f'ctx{n}', 'date': d, 'symbol': str(2300 + n), 'context_hash': f'h{n}',
+        'raw_signals_json': '{}', 'current_price': 100.0 + n, 'industry': 'semi', 'artifact_id': f'art{n}', 'r2_key': f'k/{n}',
+        'checksum': f'sha{n}'},
 }
 
 

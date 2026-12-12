@@ -1,4 +1,6 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { isOpsMaintenanceGateActive } from './retentionLearningDrainGates'
+import { RETENTION_ARCHIVE_ONLY_POLICY_IDS } from './retentionArchiveOnly'
 import { twToday } from './dateUtils'
 import type { Bindings } from '../types'
 import { MARKET_RISK_LATEST_CACHE_KEYS } from './marketRiskMaterialization'
@@ -166,6 +168,136 @@ export type MaintenanceRunResult = {
   tasks: MaintenanceTaskResult[]
 }
 
+/** O-4 (C-6/W-8): bounded terminal scheduler_execution_tickets_v1 cleanup by business_date (45 days, no cold archive). */
+export const O4_TICKET_TERMINAL_45D_SQL = `DELETE FROM scheduler_execution_tickets_v1
+ WHERE rowid IN (
+   SELECT rowid FROM scheduler_execution_tickets_v1
+    WHERE business_date < date('now', '+8 hours', '-45 days')
+      AND status IN ('success','error','skipped','blocked')
+    LIMIT 250
+ )`
+
+/** O-4 (C-6/W-8): candidate no-op data_retention_run_items older than 30 days using partial index. */
+export const O4_NOOP_ITEMS_SELECT_SQL = `SELECT run_id, dataset_id
+  FROM data_retention_run_items INDEXED BY idx_retention_run_items_noop_completed
+ WHERE deleted_rows=0 AND archived_rows=0 AND scrubbed_rows=0
+   AND completed_at < ?
+   AND CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.artifact_id') END IS NULL
+ ORDER BY completed_at
+ LIMIT ?`
+
+export const O4_NOOP_RUNS_SELECT_SQL = `SELECT run_id
+  FROM data_retention_runs
+ WHERE policy_id=?
+   AND business_date < ?
+   AND status<>'running'
+   AND deleted_rows=0 AND archived_rows=0 AND scrubbed_rows=0
+   AND NOT EXISTS (SELECT 1 FROM data_retention_run_items i WHERE i.run_id=data_retention_runs.run_id)
+ LIMIT ?`
+
+export const O4_BATCH_LIMIT = 250
+export const O4_DEFAULT_MAX_BATCHES = 40
+export const O4_DEFAULT_BUDGET_MS = 15_000
+
+/**
+ * O-4 (F4): bounded batch loop for 45d terminal scheduler_execution_tickets_v1 cleanup.
+ * At 250 rows/batch × up to 40 batches (10,000 rows/run within budgetMs), clears weekly
+ * ticket inflow (~3,200+/week) cleanly without unbounded single-statement table locks.
+ */
+export async function runOpsTicketTerminal45dCleanup(
+  opsDb: D1Database,
+  options: { maxBatches?: number; budgetMs?: number } = {},
+): Promise<{ deleted_tickets: number; batches: number; budget_exhausted: boolean }> {
+  const maxBatches = Math.max(1, Math.min(Math.trunc(options.maxBatches ?? O4_DEFAULT_MAX_BATCHES), 200))
+  const budgetMs = Math.max(1_000, Math.min(Math.trunc(options.budgetMs ?? O4_DEFAULT_BUDGET_MS), 60_000))
+  const startedAt = Date.now()
+  let deletedTickets = 0
+  let batches = 0
+  let budgetExhausted = false
+  for (let i = 0; i < maxBatches; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    const result = await opsDb.prepare(O4_TICKET_TERMINAL_45D_SQL).run()
+    const changed = Number(result.meta?.changes ?? 0)
+    batches += 1
+    deletedTickets += changed
+    if (changed < O4_BATCH_LIMIT) break
+  }
+  return { deleted_tickets: deletedTickets, batches, budget_exhausted: budgetExhausted }
+}
+
+export async function runOpsNoopRetentionCleanup(
+  opsDb: D1Database,
+  options: { itemCutoffUtc?: string; runCutoffDate?: string; limit?: number; maxBatches?: number; budgetMs?: number } = {},
+): Promise<{ deleted_items: number; deleted_runs: number; item_batches: number; run_batches: number; budget_exhausted: boolean }> {
+  const limit = Math.max(1, Math.min(Math.trunc(options.limit ?? O4_BATCH_LIMIT), O4_BATCH_LIMIT))
+  const maxBatches = Math.max(1, Math.min(Math.trunc(options.maxBatches ?? O4_DEFAULT_MAX_BATCHES), 200))
+  const budgetMs = Math.max(1_000, Math.min(Math.trunc(options.budgetMs ?? O4_DEFAULT_BUDGET_MS), 60_000))
+  const startedAt = Date.now()
+  const now = Date.now()
+  const itemCutoffUtc = options.itemCutoffUtc
+    ?? new Date(now - 30 * 86_400_000).toISOString().replace('T', ' ').slice(0, 19)
+  const runCutoffDate = options.runCutoffDate
+    ?? new Date(now + 8 * 3600_000 - 30 * 86_400_000).toISOString().slice(0, 10)
+
+  let deletedItems = 0
+  let itemBatches = 0
+  let budgetExhausted = false
+  for (let i = 0; i < maxBatches; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    const itemRows = (await opsDb.prepare(O4_NOOP_ITEMS_SELECT_SQL)
+      .bind(itemCutoffUtc, limit)
+      .all<{ run_id: string; dataset_id: string }>()).results ?? []
+    if (!itemRows.length) break
+    const res = await opsDb.batch(
+      itemRows.map((r) => opsDb.prepare('DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?').bind(r.run_id, r.dataset_id)),
+    )
+    const changed = res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+    deletedItems += changed
+    itemBatches += 1
+    if (itemRows.length < limit) break
+  }
+
+  let deletedRuns = 0
+  let runBatches = 0
+  const policies = [...new Set([...RETENTION_ARCHIVE_ONLY_POLICY_IDS, 'audit_json_r2_v1'])]
+  for (let i = 0; i < maxBatches && !budgetExhausted; i++) {
+    if (i > 0 && Date.now() - startedAt >= budgetMs) {
+      budgetExhausted = true
+      break
+    }
+    let batchDeleted = 0
+    for (const policyId of policies) {
+      if (batchDeleted >= limit) break
+      const remaining = limit - batchDeleted
+      const runRows = (await opsDb.prepare(O4_NOOP_RUNS_SELECT_SQL)
+        .bind(policyId, runCutoffDate, remaining)
+        .all<{ run_id: string }>()).results ?? []
+      if (!runRows.length) continue
+      const res = await opsDb.batch(
+        runRows.map((r) => opsDb.prepare('DELETE FROM data_retention_runs WHERE run_id=?').bind(r.run_id)),
+      )
+      batchDeleted += res.reduce((sum, item) => sum + Number(item.meta?.changes ?? 0), 0)
+    }
+    if (batchDeleted === 0) break
+    deletedRuns += batchDeleted
+    runBatches += 1
+    if (batchDeleted < limit) break
+  }
+  return {
+    deleted_items: deletedItems,
+    deleted_runs: deletedRuns,
+    item_batches: itemBatches,
+    run_batches: runBatches,
+    budget_exhausted: budgetExhausted,
+  }
+}
+
 export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunResult> {
   console.log('[CleanupV2] Starting ownership-safe weekly cleanup...')
   const tasks: MaintenanceTaskResult[] = []
@@ -192,13 +324,44 @@ export async function runWeeklyCleanup(env: Bindings): Promise<MaintenanceRunRes
     databaseForDataDomain(env, 'market'),
     "DELETE FROM intraday_minute_bars WHERE trade_date < date('now', '-90 days')",
   )
-  await run(
-    'scheduler_execution_ticket_terminal_400d',
-    databaseForDataDomain(env, 'ops'),
-    `DELETE FROM scheduler_execution_tickets_v1
-      WHERE expires_at < CURRENT_TIMESTAMP
-        AND status IN ('success','error','skipped','blocked')`,
-  )
+  const opsDb = databaseForDataDomain(env, 'ops')
+  const ticketGate45d = await isOpsMaintenanceGateActive(opsDb, 'scheduler_execution_tickets_v1', 45, 'days')
+  if (ticketGate45d) {
+    try {
+      const cleaned = await runOpsTicketTerminal45dCleanup(opsDb)
+      tasks.push({ task: 'scheduler_execution_ticket_terminal_45d', ok: true, changed: cleaned.deleted_tickets })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      tasks.push({ task: 'scheduler_execution_ticket_terminal_45d', ok: false, changed: 0, error: message })
+      console.error('[CleanupV2] scheduler_execution_ticket_terminal_45d failed:', error)
+    }
+  } else {
+    await run(
+      'scheduler_execution_ticket_terminal_400d',
+      opsDb,
+      `DELETE FROM scheduler_execution_tickets_v1
+        WHERE expires_at < CURRENT_TIMESTAMP
+          AND status IN ('success','error','skipped','blocked')`,
+    )
+  }
+
+  const noopGate30d = await isOpsMaintenanceGateActive(opsDb, 'data_retention_run_items_noop', 30, 'days')
+  if (noopGate30d) {
+    try {
+      const cleaned = await runOpsNoopRetentionCleanup(opsDb)
+      tasks.push({
+        task: 'data_retention_run_items_noop_30d',
+        ok: true,
+        changed: cleaned.deleted_items + cleaned.deleted_runs,
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      tasks.push({ task: 'data_retention_run_items_noop_30d', ok: false, changed: 0, error: message })
+      console.error('[CleanupV2] data_retention_run_items_noop_30d failed:', error)
+    }
+  } else {
+    tasks.push({ task: 'data_retention_run_items_noop_30d_blocked_draft', ok: true, changed: 0 })
+  }
 
   const result = { ok: tasks.every((task) => task.ok), tasks }
   console.log(`[CleanupV2] completed ok=${result.ok} tasks=${tasks.length}`)

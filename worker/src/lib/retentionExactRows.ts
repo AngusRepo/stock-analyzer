@@ -77,13 +77,14 @@ export function retentionCandidateScan(source: RetentionArchiveSource): { eligib
  */
 export function buildRetentionBacklogProbe(source: RetentionArchiveSource, afterCursor: boolean): string {
   const scan = retentionCandidateScan(source)
+  const indexClause = source.indexHint ? ` INDEXED BY ${identifier(source.indexHint)}` : ''
   if (source.candidateDayOrder?.length && afterCursor)
-    return `SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
+    return `SELECT 1 FROM ${source.fromSql}${indexClause} WHERE (${scan.eligibilitySql})
     AND ${source.dateExpression}<${scan.upperBound}
     AND ${source.keyExpression} NOT IN (SELECT value FROM json_each(?)) LIMIT 1`
   const after = afterCursor
     ? `AND (${source.dateExpression}>? OR (${source.dateExpression}=? AND ${source.keyExpression}>?))` : ''
-  return `SELECT 1 FROM ${source.fromSql} WHERE (${scan.eligibilitySql})
+  return `SELECT 1 FROM ${source.fromSql}${indexClause} WHERE (${scan.eligibilitySql})
     AND ${source.dateExpression}<${scan.upperBound} ${after} LIMIT 1`
 }
 
@@ -91,6 +92,7 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
   if (!source.deleteTable || source.deleteKeyColumn !== 'rowid' || !columns.length)
     throw new Error('retention_bounded_select_contract_invalid')
   const table = identifier(source.deleteTable)
+  const indexClause = source.indexHint ? ` INDEXED BY ${identifier(source.indexHint)}` : ''
   const scan = retentionCandidateScan(source)
   // D1 caps SQL functions at 32 arguments; wide prediction tables exceed that.
   // Sum JSON scalar lengths instead of constructing one 76-argument json_object.
@@ -110,13 +112,13 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
     const keys = order.map((column, i) => `${table}.${identifier(column)} AS __o${i}`).join(',')
     const keyOrder = order.map((_, i) => `__o${i}`).join(',')
     return `WITH day AS MATERIALIZED (
-    SELECT ${source.dateExpression} AS d FROM ${table}
+    SELECT ${source.dateExpression} AS d FROM ${table}${indexClause}
      WHERE (${scan.eligibilitySql}) AND ${source.dateExpression} < ?
      ORDER BY ${source.dateExpression} LIMIT 1
   ), candidates AS MATERIALIZED (
     SELECT rowid AS row_key, ${source.dateExpression} AS source_date, substr(${source.dateExpression},1,10) AS archive_date,
            ${keys}, (${fields}) + 256 AS row_bytes
-      FROM ${table} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}=(SELECT d FROM day)
+      FROM ${table}${indexClause} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression}=(SELECT d FROM day)
      ORDER BY ${keyOrder} LIMIT ?
   ), budgeted AS MATERIALIZED (
     SELECT *,SUM(row_bytes) OVER (ORDER BY ${keyOrder}) AS total_bytes FROM candidates
@@ -128,7 +130,7 @@ export function buildBoundedRetentionSelect(source: RetentionArchiveSource, colu
   return `WITH candidates AS MATERIALIZED (
     SELECT rowid AS row_key, ${source.dateExpression} AS source_date, substr(${source.dateExpression},1,10) AS archive_date,
            (${fields}) + 256 AS row_bytes
-      FROM ${table} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression} < ${scan.upperBound}
+      FROM ${table}${indexClause} WHERE (${scan.eligibilitySql}) AND ${source.dateExpression} < ${scan.upperBound}
      ORDER BY source_date,row_key LIMIT ?
   ), budgeted AS MATERIALIZED (
     SELECT *,SUM(row_bytes) OVER (ORDER BY source_date,row_key) AS total_bytes FROM candidates

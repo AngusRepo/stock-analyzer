@@ -135,3 +135,21 @@ export function summarizeStorageCapacityRunway(
 export function capacityRunwayWarningPrefix(summary: StorageCapacityRunwaySummary): string {
   return summary.alert_domains.length ? `warning capacity_runway_alert=${summary.alert_domains.join(',')} ` : ''
 }
+
+/**
+ * M-1 (Card #631 PR-1): emit deduped operator alert + ops system log when any live DB
+ * flips pass->fail on the 30-trading-night steady-state gate or spikes >10 MB in one night.
+ * Kept alongside reportStorageHealthSeverity as the single storage alert owner.
+ */
+export async function reportStorageSteadyStateAlerts(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  task: string,
+  observedDate: string,
+  alerts: ReadonlyArray<{ binding_name: string; kind: string; reason: string; delta_bytes?: number }>,
+): Promise<void> {
+  if (!alerts.length) return
+  const alertMsg = `steady_state_alert ${alerts.map((a) => `${a.binding_name}:${a.kind}:${a.reason}`).join(' ')}`
+  console.warn(`[${task}] ${alertMsg}`)
+  await writeSystemLog(databaseForDataDomain(env, 'ops'), 'warn', task, alertMsg, { steady_alerts: alerts })
+  await sendOperatorAlertOnce(env, `storage-steady-state-alert:${observedDate}`, task, alertMsg)
+}

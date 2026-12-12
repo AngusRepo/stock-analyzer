@@ -2104,12 +2104,30 @@ def d1_counts(start: str, keys: Iterable[str] | None = None) -> dict[str, int] |
                                  "AND market_segment = 'LISTED_OTC' AND source LIKE 'finlab.%'"),
         "canonical_institutional_amount_daily": "SELECT COUNT(*) AS n FROM canonical_institutional_amount_daily WHERE date >= ?",
         "canonical_market_index_daily": "SELECT COUNT(*) AS n FROM canonical_market_index_daily WHERE date >= ?",
-        "canonical_futures_daily": "SELECT COUNT(*) AS n FROM canonical_futures_daily WHERE date >= ?",
+        # Q-9 (Card #631 PR-1 MK-6a): clamp missing-data count window to market_retention_releases_v1
+        # released-date floor in-SQL (single covering-index query) so dates drained by market_short_hot_v1
+        # are not miscounted as missing.
+        "canonical_futures_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_futures_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) "
+            "FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_futures_daily:released_floor'), ''))"
+        ),
         "canonical_market_summary_daily": "SELECT COUNT(*) AS n FROM canonical_market_summary_daily WHERE date >= ?",
-        "canonical_regime_context_daily": "SELECT COUNT(*) AS n FROM canonical_regime_context_daily WHERE date >= ?",
+        "canonical_regime_context_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_regime_context_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT MIN(floor_date) FROM ("
+            "SELECT substr(MAX(artifact_id), -10) AS floor_date FROM market_retention_releases_v1 "
+            "WHERE dataset_id IN ('canonical_regime_context_daily:released_floor',"
+            "'canonical_regime_context_tw_business_indicators:released_floor') "
+            "GROUP BY dataset_id)), ''))"
+        ),
         "canonical_revenue_monthly": "SELECT COUNT(*) AS n FROM canonical_revenue_monthly WHERE revenue_month >= ?",
         "canonical_broker_flow_daily": "SELECT COUNT(*) AS n FROM canonical_broker_flow_daily WHERE date >= ?",
-        "canonical_broker_rank_daily": "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily WHERE date >= ?",
+        "canonical_broker_rank_daily": (
+            "SELECT COUNT(*) AS n FROM canonical_broker_rank_daily "
+            "WHERE date >= MAX(?, COALESCE((SELECT substr(MAX(artifact_id), -10) "
+            "FROM market_retention_releases_v1 WHERE dataset_id = 'canonical_broker_rank_daily:released_floor'), ''))"
+        ),
     }
     counts: dict[str, int] = {}
     for key, sql in queries.items():
@@ -4363,6 +4381,36 @@ def report_unverified_adjusted_rebase(run_id: str, end_date: str | None, rebase:
         return "failed"
 
 
+def load_regime_context_released_floors(query_fn: Any = None) -> dict[str, str]:
+    """F1 (Card #631 PR-1): read MK-6a released-date floors for canonical_regime_context_daily
+    (non-BI 90s + tw_business_indicators 250s) in one covering-index query so 370d lookbacks
+    never trigger market/0019 BEFORE INSERT ABORT on already-drained dates."""
+    if query_fn is None and d1_unavailable("load_regime_context_released_floors"):
+        return {}
+    run_query = query_fn or market_d1_query
+    try:
+        rows = run_query(
+            "SELECT dataset_id, substr(MAX(artifact_id), -10) AS floor_date "
+            "FROM market_retention_releases_v1 "
+            "WHERE dataset_id IN ('canonical_regime_context_daily:released_floor', "
+            "'canonical_regime_context_tw_business_indicators:released_floor') "
+            "GROUP BY dataset_id",
+            [],
+        )
+    except Exception as exc:
+        if "no such table" in str(exc).lower():
+            return {}
+        print(f"[finlab-backfill] regime_context released floors unread {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        return {}
+    floors: dict[str, str] = {}
+    for row in rows or []:
+        ds = str(row.get("dataset_id") or "").strip()
+        floor_date = str(row.get("floor_date") or "").strip()
+        if ds and len(floor_date) == 10:
+            floors[ds] = floor_date
+    return floors
+
+
 def materialize_canonical_to_d1(
     manifest: dict[str, Any],
     *,
@@ -4376,8 +4424,11 @@ def materialize_canonical_to_d1(
     rebase_query: Any = None,
 ) -> dict[str, Any]:
     from services.finlab_canonical_materializer import (
+        REGIME_CONTEXT_BI_FLOOR_DATASET,
+        REGIME_CONTEXT_DEFAULT_FLOOR_DATASET,
         build_d1_upsert_statements,
         build_market_domain_insert_statements,
+        filter_regime_context_rows_by_released_floors,
         materialize_finlab_canonical_outputs,
     )
 
@@ -4387,6 +4438,11 @@ def materialize_canonical_to_d1(
         if isinstance(dataset, dict)
     }
     include_emerging = bool(manifest_lanes & EMERGING_LANES)
+    regime_context_floors: dict[str, str] = {}
+    if ("canonical_regime_context_daily" in datasets or not datasets) and (not dry_run or rebase_query is not None):
+        regime_context_floors = load_regime_context_released_floors(
+            (lambda sql, params=None: rebase_query(sql, params or [], domain="market")) if rebase_query is not None else None,
+        )
     outputs = canonical_outputs or materialize_finlab_canonical_outputs(
         manifest["artifact_root"],
         run_id=manifest["run_id"],
@@ -4396,7 +4452,14 @@ def materialize_canonical_to_d1(
         limit_per_dataset=limit_per_dataset,
         datasets=datasets,
         include_emerging=include_emerging,
+        regime_context_floors=regime_context_floors or None,
     )
+    if canonical_outputs is not None and regime_context_floors and getattr(outputs, "canonical_regime_context_daily", None):
+        outputs.canonical_regime_context_daily = filter_regime_context_rows_by_released_floors(
+            outputs.canonical_regime_context_daily,
+            default_floor=regime_context_floors.get(REGIME_CONTEXT_DEFAULT_FLOOR_DATASET),
+            tw_business_indicators_floor=regime_context_floors.get(REGIME_CONTEXT_BI_FLOOR_DATASET),
+        )
     lineage_storage = canonical_lineage_storage(datasets, dry_run=dry_run)
     all_statements = build_d1_upsert_statements(outputs, lineage_refs=lineage_storage.startswith("ref"))
     statements, ops_statements, routed_market_statements = partition_finlab_canonical_statements(all_statements)

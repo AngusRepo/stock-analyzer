@@ -5,7 +5,16 @@ import { reconcileRetentionReleases } from './retentionReleaseReconciliation'
 import { retireRecentUnreleasedArchives, retireUnreleasedArchive } from './retentionOrphanArchives'
 import { releaseArchivedRows } from './retentionSourceRelease'
 import type { Bindings } from '../types'
-import { LEARNING_DRAIN_POLICY_ID, LEARNING_DRAIN_SPECS, learningDatasetHotDays, loadLearningDrainGates, resolveLearningDrainSource, type LearningDrainGate } from './retentionLearningDrainGates'
+import {
+  GATED_DRAIN_POLICY_IDS,
+  LEARNING_DRAIN_POLICY_ID,
+  POLICY_DRAIN_SPECS,
+  loadPolicyDrainGates,
+  policyDatasetHotWindow,
+  resolvePolicyDrainSource,
+  type LearningDrainGate,
+} from './retentionLearningDrainGates'
+import { resolveSessionCutoffDate } from './retentionSessionCutoff'
 import { writeEvidenceArtifact } from './artifactLifecycle'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
@@ -26,7 +35,7 @@ import {
 export const RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE =
   'DRAIN_VERIFIED_D1_HOT_WINDOWS_V1' as const
 
-export const RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS = [
+export const RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS = [
   'canonical_market_hot_v1',
   'execution_ledger_v1',
   'learning_lineage_v1',
@@ -34,6 +43,13 @@ export const RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS = [
   'price_horizon_ops_v1',
   'price_horizon_rejections_v1',
   'research_runs_v1',
+] as const satisfies readonly RetentionArchiveOnlyPolicyId[]
+
+export const RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS = [
+  ...RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS,
+  'paper_process_hot_v1',
+  'ops_funnel_hot_v1',
+  'market_short_hot_v1',
 ] as const satisfies readonly RetentionArchiveOnlyPolicyId[]
 
 export type RetentionHotWindowDrainPolicyId =
@@ -50,6 +66,11 @@ export const RETENTION_HOT_READER_FLOORS: Readonly<Record<string, { days: number
     'worker/src/lib/controllerResearchWorkflows.ts:runOpbArmPriorRefresh lookback_days',
     'worker/src/lib/priceHorizonProjection.ts:DEFAULT_LOOKBACK_DAYS',
     'ml-controller/services/s12_trade_ev_bootstrap.py:lookback_days',
+  ] },
+  price_horizon_labels_v2: { days: 120, bufferDays: 7, readers: [
+    'worker/src/lib/priceHorizonProjection.ts:DEFAULT_LOOKBACK_DAYS',
+    'worker/src/lib/strategyMultiHorizonOutcomes.ts:DEFAULT_OUTCOME_LOOKBACK_DAYS',
+    'worker/src/lib/postVerifyLabelEvidence.ts:windowStart',
   ] },
 }
 
@@ -73,7 +94,10 @@ export function retentionHotDrainCutoff(businessDate: string, hotRetentionDays: 
  * active cannot make an unpinned job (retention-hot-window-drain-predictions) start deleting it.
  */
 export function retentionHotDrainExplicitOnly(policyId: string, datasetId: string): boolean {
-  return policyId === LEARNING_DRAIN_POLICY_ID && LEARNING_DRAIN_SPECS[datasetId]?.releasedDateFloor === true
+  const spec = POLICY_DRAIN_SPECS[policyId]?.[datasetId]
+  if (!spec) return false
+  if (spec.releasedDateFloor === true) return true
+  return policyId !== LEARNING_DRAIN_POLICY_ID
 }
 
 /** Query keys the retention-hot-window-drain trigger accepts (route-level: sync, date, force, task). */
@@ -396,13 +420,14 @@ async function runPolicy(
   }
   const deferred: DeferredCheckpoint[] = []
 
-  // D1-M3: archive-only Learning sources drain only through an active OPS dataset gate.
-  // A failed gate read keeps every gated dataset blocked; predictions and the other policies still run.
+  // D1-M3 + Card #631 PR-1 (C-7): gated policies drain only through an active OPS dataset gate.
+  // A failed gate read keeps every gated dataset blocked; ungated sources still run.
+  const isGatedPolicy = (GATED_DRAIN_POLICY_IDS as readonly string[]).includes(policyId)
   let gates = new Map<string, LearningDrainGate>(), gateReadFailed = false
-  if (policyId === LEARNING_DRAIN_POLICY_ID) {
-    try { gates = await loadLearningDrainGates(opsDb) } catch (error) {
+  if (isGatedPolicy) {
+    try { gates = await loadPolicyDrainGates(opsDb, policyId) } catch (error) {
       gateReadFailed = true
-      console.error('retention_learning_gate_read_failed', error instanceof Error ? error.message.slice(0, 160) : 'unknown')
+      console.error('retention_policy_gate_read_failed', policyId, error instanceof Error ? error.message.slice(0, 160) : 'unknown')
     }
   }
   // A dataset filter (datasets=...) leaves the other sources of the policy untouched: no candidate
@@ -410,17 +435,16 @@ async function runPolicy(
   // existing job of the same policy start deleting (the predictions job pins datasets=predictions).
   const resolved = config.sources.filter(source => !datasetIds || datasetIds.has(source.datasetId)).map(source => {
     if (!datasetIds && retentionHotDrainExplicitOnly(policyId, source.datasetId))
-      return { source, hotRetentionDays: null, blockedReason: 'dataset_requires_explicit_filter' }
-    const item = resolveLearningDrainSource(source, gates)
+      return { source, hotRetentionDays: null, hotWindowUnit: 'days' as const, blockedReason: 'dataset_requires_explicit_filter' }
+    const item = resolvePolicyDrainSource(policyId, source, gates)
     return gateReadFailed && item.blockedReason === 'gate_missing' ? { ...item, blockedReason: 'gate_read_failed' } : item
   })
   const drainSources = resolved.filter(item => !item.blockedReason && item.source.deleteTable && item.source.deleteKeyColumn)
   for (const { source, blockedReason } of resolved.filter(item => !drainSources.includes(item))) {
     const message = `cold_reader_not_verified:${source.datasetId}${blockedReason ? `:${blockedReason}` : ''}`
     blockedDatasets.push(source.datasetId)
-    // Show the window this dataset would drain at (45 days for decision_log / label_matrix).
-    const blockedCutoff = policyId === LEARNING_DRAIN_POLICY_ID
-      ? dateOffset(businessDate, -learningDatasetHotDays(source.datasetId, Number(policy.hot_retention_days))) : cutoffDate
+    const blockedWin = policyDatasetHotWindow(policyId, source.datasetId, Number(policy.hot_retention_days))
+    const blockedCutoff = dateOffset(businessDate, -blockedWin.days)
     datasetCutoffs[source.datasetId] = blockedCutoff
     datasets.push({ dataset_id: source.datasetId, source_domain: source.sourceDomain,
       cutoff_date: blockedCutoff, candidates: 0, archived_rows: 0, deleted_rows: 0,
@@ -432,11 +456,25 @@ async function runPolicy(
       evidence: { delete_executor: false, candidate_count_known: false, dry_run: false, blocked: true, reason: message },
     } })
   }
-  for (const { source: configured, hotRetentionDays: datasetHotDays } of drainSources) {
-    // A gated dataset carries its own hot window (e.g. 45 days); others use the policy window.
-    // The reader floor (predictions: 120 + 7 days) still bounds either one.
+  const sessionCutoffCache = new Map<number, string>()
+  for (const { source: configured, hotRetentionDays: datasetHotDays, hotWindowUnit } of drainSources) {
+    // A gated dataset carries its own hot window & unit (days or sessions); others use the policy window.
+    // The reader floor (predictions / price_horizon_labels_v2: 120 + 7 days) still bounds calendar-day cutoffs.
     const hotDays = datasetHotDays ?? Number(policy.hot_retention_days)
-    const floorCutoff = retentionHotDrainCutoff(businessDate, hotDays, configured.datasetId)
+    const unit = hotWindowUnit ?? 'days'
+    let floorCutoff: string
+    if (unit === 'sessions') {
+      let cached = sessionCutoffCache.get(hotDays)
+      if (!cached) {
+        const marketDb = databaseForDataDomain(env, 'market')
+        const effectiveDate = businessDate <= taipeiToday() ? businessDate : taipeiToday()
+        cached = await resolveSessionCutoffDate(marketDb, effectiveDate, hotDays)
+        sessionCutoffCache.set(hotDays, cached)
+      }
+      floorCutoff = cached
+    } else {
+      floorCutoff = retentionHotDrainCutoff(businessDate, hotDays, configured.datasetId)
+    }
     datasetCutoffs[configured.datasetId] = floorCutoff
     const sourceDb = retentionSourceDatabase(env, configured.sourceDomain)
     // Set between the R2 archive write and a committed delete; a failure in between leaves an orphan.
@@ -724,7 +762,7 @@ export async function runRetentionHotWindowDrain(
   const limit = Math.max(1, Math.min(Math.floor(options.limitPerDataset ?? settings.limitPerDataset.default),
     settings.limitPerDataset.max))
   const dryRun = options.confirmPhrase !== RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE
-  const policyIds = [...new Set(options.policyIds ?? RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS)]
+  const policyIds = [...new Set(options.policyIds ?? RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS)]
   const allowed = new Set<string>(RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS)
   const unknown = policyIds.filter((policyId) => !allowed.has(policyId))
   if (unknown.length) throw new Error(`retention_hot_drain_policy_not_allowed:${unknown.join(',')}`)

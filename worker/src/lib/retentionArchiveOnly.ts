@@ -12,7 +12,7 @@ import {
   loadRetentionCursor,
 } from './retentionRunLedger'
 
-export const RETENTION_ARCHIVE_ONLY_POLICY_IDS = [
+export const RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS = [
   'canonical_market_hot_v1',
   'execution_ledger_v1',
   'learning_lineage_v1',
@@ -22,6 +22,13 @@ export const RETENTION_ARCHIVE_ONLY_POLICY_IDS = [
   'price_horizon_ops_v1',
   'price_horizon_rejections_v1',
   'research_runs_v1',
+] as const
+
+export const RETENTION_ARCHIVE_ONLY_POLICY_IDS = [
+  ...RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS,
+  'paper_process_hot_v1',
+  'ops_funnel_hot_v1',
+  'market_short_hot_v1',
 ] as const
 
 export type RetentionArchiveOnlyPolicyId = typeof RETENTION_ARCHIVE_ONLY_POLICY_IDS[number]
@@ -48,12 +55,20 @@ export type RetentionArchiveSource = {
   deleteTable?: string
   deleteKeyColumn?: string
   /**
-   * Hot drain only (set by a learning drain gate): two-stage candidate page, see
+   * Hot drain only (set by a drain gate): two-stage candidate page, see
    * buildBoundedRetentionSelect. Columns follow the date column in a UNIQUE index.
    */
   candidateDayOrder?: readonly string[]
+  /** Hot drain only: optional index pin (design.md §0.4: paper has no sqlite_stat1). */
+  indexHint?: string
   /** Hot drain only: raise the released-date floor with each committed delete. */
   releasedDateFloor?: boolean
+  /**
+   * F2 (Card #631 PR-1): skip this source during the ENABLED `retention-archive-only` job
+   * so deploy-night archive-only passes neither scan nor write R2/ops ledger for new PR-1 tables.
+   * Hot-window drain handles archive -> verify -> delete once the per-dataset gate is activated.
+   */
+  drainOnly?: boolean
 }
 
 export type R2PolicyConfig = {
@@ -102,6 +117,19 @@ function archiveOnlyTableSource(
     ...tableSource(sourceDomain, table, dateColumn, eligibilitySql),
     deleteTable: undefined,
     deleteKeyColumn: undefined,
+  }
+}
+
+function archiveOnlyAliasedTableSource(
+  sourceDomain: ArchiveSourceDomain,
+  datasetId: string,
+  table: string,
+  dateColumn: string,
+  eligibilitySql = '1=1',
+): RetentionArchiveSource {
+  return {
+    ...archiveOnlyTableSource(sourceDomain, table, dateColumn, eligibilitySql),
+    datasetId,
   }
 }
 function marketSource(table: string, key: string): RetentionArchiveSource {
@@ -157,6 +185,10 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       archiveOnlyTableSource('learning', 'canonical_selection_outcomes_v1', 'signal_date'),
       archiveOnlyTableSource('learning', 'price_horizon_labels_v1', 'price_date'),
       archiveOnlyTableSource('learning', 'price_horizon_labels_v2', 'price_date'),
+      { ...archiveOnlyTableSource('learning', 'pit_factor_shadow_daily_v1', 'signal_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'persona_opinions', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'strategy_candidate_contexts', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('learning', 'meta_shadow_decisions', 'business_date'), drainOnly: true },
     ],
   },
   legacy_hot_r2_v1: {
@@ -252,6 +284,43 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       tableSource('research', 'analysis_runs', 'created_at'),
     ],
   },
+  // Card #631 PR-1: all new policy sources stay archive-only here; hot-window drain overlays
+  // deleteTable only when the corresponding ops data_retention_dataset_gates row is active.
+  paper_process_hot_v1: {
+    store: 'r2',
+    retentionClass: 'ten_year_cold_archive',
+    sources: [
+      // Child-first FK order: pending_buy_filter_audit -> pending_buy_items -> pending_buy_runs.
+      { ...archiveOnlyTableSource('paper', 'pending_buy_filter_audit', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'pending_buy_items', 'created_at'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'pending_buy_runs', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'paper_execution_events', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'paper_decision_attribution', 'trade_date'), drainOnly: true },
+      { ...archiveOnlyTableSource('paper', 'exit_shadow_log', 'date'), drainOnly: true },
+    ],
+  },
+  ops_funnel_hot_v1: {
+    store: 'r2',
+    retentionClass: 'ten_year_cold_archive',
+    sources: [
+      { ...archiveOnlyTableSource('ops', 'screener_funnel_items', 'date'), drainOnly: true },
+    ],
+  },
+  market_short_hot_v1: {
+    store: 'r2',
+    retentionClass: 'ten_year_cold_archive',
+    sources: [
+      { ...archiveOnlyTableSource('market', 'canonical_broker_rank_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'stock_theme_features', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'theme_signals', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'sector_flow', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'sector_flow_stocks', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_regime_context_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyAliasedTableSource('market', 'canonical_regime_context_tw_business_indicators', 'canonical_regime_context_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_institutional_amount_daily', 'date'), drainOnly: true },
+      { ...archiveOnlyTableSource('market', 'canonical_futures_daily', 'date'), drainOnly: true },
+    ],
+  },
 }
 
 export function retentionArchiveOnlyPolicyConfig(policyId: RetentionArchiveOnlyPolicyId): PolicyConfig {
@@ -265,12 +334,21 @@ export function retentionR2PolicyConfig(policyId: RetentionArchiveOnlyPolicyId):
 
 
 export function retentionSourceAtCutoff(source: RetentionArchiveSource, cutoffDate: string): RetentionArchiveSource {
-  if (source.datasetId !== 'canonical_fundamental_features') return source
-  return {
-    ...source,
-    eligibilitySql: fundamentalAnchorEligibility(cutoffDate),
-    scanEligibilitySql: fundamentalAnchorScanEligibility(cutoffDate),
+  if (source.datasetId === 'canonical_fundamental_features') {
+    return {
+      ...source,
+      eligibilitySql: fundamentalAnchorEligibility(cutoffDate),
+      scanEligibilitySql: fundamentalAnchorScanEligibility(cutoffDate),
+    }
   }
+  if (source.sourceDomain === 'paper' && source.datasetId === 'pending_buy_items') {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cutoffDate)) throw new Error('retention_cutoff_invalid')
+    return {
+      ...source,
+      eligibilitySql: `EXISTS (SELECT 1 FROM pending_buy_runs r WHERE r.id = pending_buy_items.run_id AND r.trade_date < '${cutoffDate}')`,
+    }
+  }
+  return source
 }
 
 
@@ -341,12 +419,32 @@ export function buildRetentionArchiveOnlyQuery(
     strategy_decision_log: 'strategy_decision_log.date',
     strategy_label_matrix_v4: 'strategy_label_matrix_v4.signal_date',
     price_horizon_labels_v1: 'price_horizon_labels_v1.price_date',
+    price_horizon_labels_v2: 'price_horizon_labels_v2.price_date',
     price_horizon_label_rejections_v1: 'price_horizon_label_rejections_v1.price_date',
+    pit_factor_shadow_daily_v1: 'pit_factor_shadow_daily_v1.signal_date',
+    persona_opinions: 'persona_opinions.date',
+    strategy_candidate_contexts: 'strategy_candidate_contexts.date',
+    meta_shadow_decisions: 'meta_shadow_decisions.business_date',
     s12_replay_trade_outcomes: 's12_replay_trade_outcomes.trade_date',
     s12_structure_snapshots: 's12_structure_snapshots.trade_date',
     selection_reference_snapshots_v1: 'selection_reference_snapshots_v1.signal_date',
     canonical_selection_outcomes_v1: 'canonical_selection_outcomes_v1.signal_date',
     obsolete_screener_items: 'i.date',
+    pending_buy_filter_audit: 'pending_buy_filter_audit.trade_date',
+    pending_buy_runs: 'pending_buy_runs.trade_date',
+    paper_execution_events: 'paper_execution_events.trade_date',
+    paper_decision_attribution: 'paper_decision_attribution.trade_date',
+    exit_shadow_log: 'exit_shadow_log.date',
+    screener_funnel_items: 'screener_funnel_items.date',
+    canonical_broker_rank_daily: 'canonical_broker_rank_daily.date',
+    stock_theme_features: 'stock_theme_features.date',
+    theme_signals: 'theme_signals.date',
+    sector_flow: 'sector_flow.date',
+    sector_flow_stocks: 'sector_flow_stocks.date',
+    canonical_regime_context_daily: 'canonical_regime_context_daily.date',
+    canonical_regime_context_tw_business_indicators: 'canonical_regime_context_daily.date',
+    canonical_institutional_amount_daily: 'canonical_institutional_amount_daily.date',
+    canonical_futures_daily: 'canonical_futures_daily.date',
   }
   const archiveDate = indexedDates[source.datasetId] === source.dateExpression
     ? source.dateExpression : `substr(${source.dateExpression}, 1, 10)`
@@ -503,6 +601,7 @@ async function runR2Policy(
   await beginRetentionRun(opsDb, { runId, policyId, businessDate })
 
   for (const configured of config.sources) {
+    if (configured.drainOnly) continue
     const cursor = await loadRetentionCursor(opsDb, policyId, configured.datasetId)
     let sourceCutoff = cutoffDate
     let finalArchive = false
@@ -731,7 +830,7 @@ export async function runRetentionArchiveOnly(
 ) {
   const businessDate = normalizeBusinessDate(options.businessDate)
   const limit = Math.max(1, Math.min(Math.floor(options.limitPerDataset ?? 100), 250))
-  const policyIds = [...new Set(options.policyIds ?? RETENTION_ARCHIVE_ONLY_POLICY_IDS)]
+  const policyIds = [...new Set(options.policyIds ?? RETENTION_ARCHIVE_ONLY_DEFAULT_POLICY_IDS)]
   const opsDb = databaseForDataDomain(env, 'ops')
   const results: ArchivePolicyResult[] = []
   for (const policyId of policyIds) {

@@ -1192,7 +1192,8 @@ CREATE TABLE IF NOT EXISTS data_retention_dataset_gates (
   version INTEGER NOT NULL DEFAULT 1,
   approved_reason TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, hot_window_unit TEXT NOT NULL DEFAULT 'days'
+  CHECK(hot_window_unit IN ('days', 'sessions')),
   PRIMARY KEY(policy_id, dataset_id),
   FOREIGN KEY(policy_id) REFERENCES data_retention_policies(policy_id)
 );
@@ -1234,3 +1235,11 @@ CREATE TABLE IF NOT EXISTS ops_chain_stage_transitions_v1 (
 
 CREATE INDEX IF NOT EXISTS idx_scheduler_execution_tickets_business_date
   ON scheduler_execution_tickets_v1(business_date);
+
+CREATE INDEX IF NOT EXISTS idx_retention_run_items_noop_completed
+  ON data_retention_run_items(completed_at)
+  WHERE deleted_rows=0 AND archived_rows=0 AND scrubbed_rows=0;
+
+CREATE INDEX IF NOT EXISTS idx_screener_funnel_items_drain_eligible
+  ON screener_funnel_items(date, id)
+  WHERE stage NOT IN ('final_selection','scoring');

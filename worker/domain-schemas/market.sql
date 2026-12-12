@@ -1048,3 +1048,129 @@ CREATE TRIGGER IF NOT EXISTS finlab_source_session_no_update
 BEFORE UPDATE ON finlab_source_sessions_v1 BEGIN
   SELECT RAISE(ABORT, 'finlab_source_session_immutable');
 END;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_canonical_futures_date_key
+  ON canonical_futures_daily(date, symbol, contract_month, session, source);
+
+CREATE INDEX IF NOT EXISTS idx_market_release_dataset_v1
+  ON market_retention_releases_v1(dataset_id, artifact_id, released_at);
+
+CREATE TRIGGER IF NOT EXISTS market_release_floor_marker_v1
+  BEFORE INSERT ON market_retention_releases_v1
+  WHEN NEW.dataset_id LIKE '%:released_floor'
+   AND (NEW.artifact_id NOT GLOB ('released-floor:' || substr(NEW.dataset_id, 1, length(NEW.dataset_id) - 15) || ':[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+    OR EXISTS(SELECT 1 FROM market_retention_releases_v1
+      WHERE dataset_id=NEW.dataset_id AND artifact_id>=NEW.artifact_id))
+  BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_broker_rank_daily_released_date_insert_v1
+  BEFORE INSERT ON canonical_broker_rank_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_broker_rank_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_broker_rank_daily_released_date_update_v1
+  BEFORE UPDATE OF date ON canonical_broker_rank_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_broker_rank_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS stock_theme_features_released_date_insert_v1
+  BEFORE INSERT ON stock_theme_features
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='stock_theme_features:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS stock_theme_features_released_date_update_v1
+  BEFORE UPDATE OF date ON stock_theme_features
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='stock_theme_features:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS theme_signals_released_date_insert_v1
+  BEFORE INSERT ON theme_signals
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='theme_signals:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS theme_signals_released_date_update_v1
+  BEFORE UPDATE OF date ON theme_signals
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='theme_signals:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS sector_flow_released_date_insert_v1
+  BEFORE INSERT ON sector_flow
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='sector_flow:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS sector_flow_released_date_update_v1
+  BEFORE UPDATE OF date ON sector_flow
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='sector_flow:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS sector_flow_stocks_released_date_insert_v1
+  BEFORE INSERT ON sector_flow_stocks
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='sector_flow_stocks:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS sector_flow_stocks_released_date_update_v1
+  BEFORE UPDATE OF date ON sector_flow_stocks
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='sector_flow_stocks:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_regime_context_daily_released_date_insert_v1
+  BEFORE INSERT ON canonical_regime_context_daily
+  WHEN NEW.dataset <> 'tw_business_indicators'
+   AND NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_regime_context_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_regime_context_daily_released_date_update_v1
+  BEFORE UPDATE OF date ON canonical_regime_context_daily
+  WHEN NEW.dataset <> 'tw_business_indicators'
+   AND NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_regime_context_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_regime_context_biz_released_date_insert_v1
+  BEFORE INSERT ON canonical_regime_context_daily
+  WHEN NEW.dataset = 'tw_business_indicators'
+   AND NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_regime_context_tw_business_indicators:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_regime_context_biz_released_date_update_v1
+  BEFORE UPDATE OF date ON canonical_regime_context_daily
+  WHEN NEW.dataset = 'tw_business_indicators'
+   AND NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_regime_context_tw_business_indicators:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_institutional_amount_daily_released_date_insert_v1
+  BEFORE INSERT ON canonical_institutional_amount_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_institutional_amount_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_institutional_amount_daily_released_date_update_v1
+  BEFORE UPDATE OF date ON canonical_institutional_amount_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_institutional_amount_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_futures_daily_released_date_insert_v1
+  BEFORE INSERT ON canonical_futures_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_futures_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS canonical_futures_daily_released_date_update_v1
+  BEFORE UPDATE OF date ON canonical_futures_daily
+  WHEN NEW.date < (SELECT substr(MAX(artifact_id), -10) FROM market_retention_releases_v1
+    WHERE dataset_id='canonical_futures_daily:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_market_released_date'); END;

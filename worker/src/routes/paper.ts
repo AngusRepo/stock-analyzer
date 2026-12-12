@@ -38,6 +38,11 @@ import { buildSellOrderNote, estimateSellOrderRealizedPnl, parseSellOrderNote } 
 import { recordPaperExecutionEvent } from '../lib/paperExecutionEvents'
 import { runDailySnapshot, type RescoreSellParams } from '../lib/paperWorkerTasks'
 import { loadPendingBuyRunHistory, loadPendingBuySnapshot } from '../lib/pendingBuyStore'
+import {
+  ARCHIVED_STATUS_LABEL,
+  loadArchivedPendingBuyItemIds,
+  loadDrainedDatasetArchiveStatus,
+} from '../lib/retentionArchivedDisplay'
 import { loadPendingBuyExecutionPreviews } from '../lib/pendingBuyExecutionPreview'
 import { buildPendingBuyStateSummary } from '../lib/pendingBuyStateSummary'
 import { premarketPublicationDisplayMeta, projectExpiredRunHistory } from '../lib/premarketEventChain'
@@ -1149,6 +1154,24 @@ paper.get('/pending-buys', async (c) => {
     c.env,
   )
   const runHistory = await loadPendingBuyRunHistory(c.env, twToday, { limit: 5 })
+  const historyItemIds = [
+    ...pendingBuys.map((item) => Number((item as any).id ?? 0)),
+    ...runHistory.runs.flatMap((run) => (run.items ?? []).map((item) => Number((item as any).id ?? 0))),
+  ]
+  const [archivedItemIds, pendingRunsArchive] = await Promise.all([
+    loadArchivedPendingBuyItemIds(paperDomainDatabase(c.env), historyItemIds),
+    loadDrainedDatasetArchiveStatus(
+      databaseForDataDomain(c.env, 'ops'),
+      'paper_process_hot_v1',
+      'pending_buy_runs',
+      snapshot.requested_date,
+    ),
+  ])
+  const annotateArchivedItem = <T extends Record<string, any>>(item: T): T => (
+    archivedItemIds.has(Number(item?.id ?? 0))
+      ? { ...item, archived: true, status_label: ARCHIVED_STATUS_LABEL }
+      : item
+  )
   const executionPreviews = await loadPendingBuyExecutionPreviews(
     c.env, snapshot.date, snapshot.pendingBuys.map((item) => item.symbol),
   ).catch((error) => {
@@ -1166,13 +1189,16 @@ paper.get('/pending-buys', async (c) => {
   // closure reader as the premarket display (weekend, holiday:YYYY-MM-DD, recorded TWSE closure);
   // null when that lookup itself failed.
   const tradingDay = await recordedClosure(c.env.KV, twToday).then((closed) => !closed, () => null)
-  const pendingBuysForResponse = pendingBuys.map((item) => ({
+  const pendingBuysForResponse = pendingBuys.map((item) => annotateArchivedItem({
     ...displayContext.get(item.symbol),
     ...removeLegacyPendingBuyScoreFields(item),
     execution_preview: executionPreviews.get(item.symbol) ?? (['or15_vwap_v1','or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
       ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null } : null),
     market_price: pendingPrices.get(item.symbol) ?? null,
   }))
+  for (const run of runHistory.runs ?? []) {
+    run.items = (run.items ?? []).map(annotateArchivedItem)
+  }
   return c.json({
     requested_date: snapshot.requested_date,
     date: snapshot.date,
@@ -1181,13 +1207,20 @@ paper.get('/pending-buys', async (c) => {
     is_stale: snapshot.is_stale,
     resolved_from: snapshot.resolved_from,
     source: snapshot.source,
+    ...(pendingRunsArchive.archived
+      ? {
+          archived: pendingBuysForResponse.length === 0,
+          status_label: ARCHIVED_STATUS_LABEL,
+          archived_before_date: pendingRunsArchive.archived_before_date,
+        }
+      : {}),
     meta: displayMeta ?? null,
     execution_policy: executionPolicy,
     state,
     pendingBuys: pendingBuysForResponse,
     completedBuys: (runHistory.runs.find((run) => run.trade_date === snapshot.date && run.run_id === Number(snapshot.meta?.run_id))?.items ?? [])
       .filter((item) => ['filled','skipped','cancelled','expired','rejected'].includes(item.execution_status ?? ''))
-      .map(removeLegacyPendingBuyScoreFields),
+      .map((item) => annotateArchivedItem(removeLegacyPendingBuyScoreFields(item))),
     runHistory: projectExpiredRunHistory(stripLegacyPendingBuyRunHistory(runHistory), snapshot.meta?.run_id, displayMeta),
   })
 })

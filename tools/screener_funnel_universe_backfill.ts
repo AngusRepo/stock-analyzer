@@ -187,19 +187,37 @@ export function insertBatchSql(rows: readonly UniverseRow[]): string {
   ].join('\n')
 }
 
+/**
+ * Q-8 (Card #631 PR-1 O-1): skip rows dated strictly below a released-date floor so
+ * historical universe backfills cannot recreate rows already drained by ops_funnel_hot_v1.
+ */
+export function filterRowsAboveReleasedFloor(
+  rows: readonly UniverseRow[],
+  releasedDateFloor: string | null | undefined,
+): { kept: UniverseRow[]; skippedBelowFloor: number } {
+  if (!releasedDateFloor) return { kept: [...rows], skippedBelowFloor: 0 }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(releasedDateFloor)) {
+    throw new Error(`invalid_released_date_floor:${releasedDateFloor}`)
+  }
+  const kept = rows.filter((row) => row.date >= releasedDateFloor)
+  return { kept, skippedBelowFloor: rows.length - kept.length }
+}
+
 /** Split rows into INSERT statements bounded by row count and SQL byte size. */
 export function buildInsertBatches(
   rows: readonly UniverseRow[],
   maxRows = DEFAULT_BATCH_MAX_ROWS,
   maxBytes = DEFAULT_BATCH_MAX_BYTES,
+  releasedDateFloor?: string | null,
 ): { sql: string; rows: UniverseRow[] }[] {
+  const { kept } = filterRowsAboveReleasedFloor(rows, releasedDateFloor)
   const batches: { sql: string; rows: UniverseRow[] }[] = []
   let current: UniverseRow[] = []
   const flush = () => {
     if (current.length) batches.push({ sql: insertBatchSql(current), rows: current })
     current = []
   }
-  for (const row of rows) {
+  for (const row of kept) {
     const single = insertBatchSql([row])
     if (Buffer.byteLength(single, 'utf8') > maxBytes) throw new Error(`row_exceeds_statement_limit:${row.run_id}:${row.symbol}`)
     if (current.length >= maxRows || Buffer.byteLength(insertBatchSql([...current, row]), 'utf8') > maxBytes) flush()
@@ -449,14 +467,22 @@ function planRun(run: any, today: string): RunPlan {
   return { run_id: run.run_id, date: run.date, rows: plan.missing, record }
 }
 
-function executeRun(plan: RunPlan, outDir: string, pauseMs: number, totals: Record<string, number>): void {
-  const symbols = plan.rows.map((row) => row.symbol)
+function executeRun(
+  plan: RunPlan,
+  outDir: string,
+  pauseMs: number,
+  totals: Record<string, number>,
+  releasedDateFloor: string | null = null,
+): void {
+  const { kept } = filterRowsAboveReleasedFloor(plan.rows, releasedDateFloor)
+  if (!kept.length) return
+  const symbols = kept.map((row) => row.symbol)
   // Rollback first: these symbols had no universe row before, so deleting them restores the run exactly.
   for (let i = 0; i < symbols.length; i += 200) {
     appendFileSync(join(outDir, 'rollback_delete.sql'), `${rollbackDeleteSql(plan.run_id, symbols.slice(i, i + 200))}\n`)
   }
   let changes = 0
-  for (const batch of buildInsertBatches(plan.rows)) {
+  for (const batch of buildInsertBatches(kept, undefined, undefined, releasedDateFloor)) {
     const blocked = blockedWriteWindow(new Date())
     if (blocked) throw new Error(`write_window_blocked:${blocked}`)
     const result = wranglerD1(batch.sql)
@@ -485,6 +511,26 @@ async function main(argv: string[]): Promise<void> {
   if (execute !== Boolean(confirmPlan)) throw new Error('--execute and --confirm-plan <sha256:...> must be given together')
   const from = flagValue(argv, '--from') ?? '2026-09-01'
   const to = flagValue(argv, '--to') ?? '2026-11-30'
+  const explicitFloor = flagValue(argv, '--released-date-floor') ?? null
+  let releasedDateFloor: string | null = explicitFloor && /^\d{4}-\d{2}-\d{2}$/.test(explicitFloor) ? explicitFloor : null
+  if (!releasedDateFloor) {
+    try {
+      const floorRow = d1Read(
+        `SELECT MAX(json_extract(i.evidence_json, '$.cutoff_date')) AS floor_date
+           FROM data_retention_runs r
+           JOIN data_retention_run_items i
+             ON i.run_id = r.run_id
+            AND i.dataset_id = 'hot-drain:screener_funnel_items'
+          WHERE r.policy_id = 'ops_funnel_hot_v1'
+            AND r.deleted_rows > 0
+            AND i.deleted_rows > 0`,
+      ).results[0] as { floor_date?: string | null } | undefined
+      const detected = String(floorRow?.floor_date ?? '').trim()
+      if (/^\d{4}-\d{2}-\d{2}$/.test(detected)) releasedDateFloor = detected
+    } catch {
+      releasedDateFloor = null
+    }
+  }
   const pauseMs = Math.max(0, Number(flagValue(argv, '--batch-pause-ms') ?? 250))
   const outDir = resolve(flagValue(argv, '--out-dir') ?? join(REPO_ROOT, 'output', 'screener_funnel_universe_backfill'))
   mkdirSync(outDir, { recursive: true })
@@ -502,8 +548,12 @@ async function main(argv: string[]): Promise<void> {
   for (const run of runs) {
     try {
       const plan = planRun(run, today)
+      const filtered = filterRowsAboveReleasedFloor(plan.rows, releasedDateFloor)
+      plan.rows = filtered.kept
+      plan.record.skipped_below_released_floor = filtered.skippedBelowFloor
+      plan.record.released_date_floor = releasedDateFloor
       plans.push(plan)
-      console.error(`[universe-backfill] ${run.date} planned=${plan.rows.length} d1_before=${plan.record.d1_universe_before} artifact=${plan.record.artifact_universe}`)
+      console.error(`[universe-backfill] ${run.date} planned=${plan.rows.length} skipped_floor=${filtered.skippedBelowFloor} d1_before=${plan.record.d1_universe_before} artifact=${plan.record.artifact_universe}`)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       failures.push({ date: run.date, run_id: run.run_id, error: message })
@@ -544,7 +594,7 @@ async function main(argv: string[]): Promise<void> {
     if (checksum !== confirmPlan) throw new Error(`execute_refused_plan_checksum_changed:${checksum}`)
     for (const plan of plans) {
       if (!plan.rows.length) continue
-      executeRun(plan, outDir, pauseMs, totals)
+      executeRun(plan, outDir, pauseMs, totals, releasedDateFloor)
       console.error(`[universe-backfill] ${plan.date} inserted=${plan.record.executed_inserts}`)
     }
   }

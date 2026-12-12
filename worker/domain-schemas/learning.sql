@@ -3676,3 +3676,39 @@ CREATE TABLE IF NOT EXISTS r33_roster_selection_v1 (
 
 CREATE INDEX IF NOT EXISTS idx_r33_roster_selection_latest
   ON r33_roster_selection_v1(knowledge_cutoff_date DESC, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_price_horizon_labels_v2_price_date
+  ON price_horizon_labels_v2(price_date, stock_id, horizon_days);
+
+CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_price_horizon_v2
+  BEFORE INSERT ON learning_retention_releases_v1
+  WHEN NEW.dataset_id='price_horizon_labels_v2:released_floor'
+   AND (NEW.artifact_id NOT GLOB 'released-floor:price_horizon_labels_v2:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+    OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
+      WHERE dataset_id='price_horizon_labels_v2:released_floor' AND artifact_id>=NEW.artifact_id))
+  BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
+
+CREATE TRIGGER IF NOT EXISTS price_horizon_labels_v2_released_date_insert_v1
+  BEFORE INSERT ON price_horizon_labels_v2
+  WHEN NEW.price_date < (SELECT substr(MAX(artifact_id), -10) FROM learning_retention_releases_v1
+    WHERE dataset_id='price_horizon_labels_v2:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_price_horizon_labels_v2_released_date'); END;
+
+CREATE TRIGGER IF NOT EXISTS price_horizon_labels_v2_released_date_update_v1
+  BEFORE UPDATE OF price_date ON price_horizon_labels_v2
+  WHEN NEW.price_date < (SELECT substr(MAX(artifact_id), -10) FROM learning_retention_releases_v1
+    WHERE dataset_id='price_horizon_labels_v2:released_floor')
+  BEGIN SELECT RAISE(ABORT,'retention_price_horizon_labels_v2_released_date'); END;
+
+CREATE INDEX IF NOT EXISTS idx_meta_shadow_decisions_settled_date
+  ON meta_shadow_decisions(business_date, decision_id)
+  WHERE counterfactual_reward IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS meta_shadow_cold_stats_v1 (
+  policy_id TEXT PRIMARY KEY,
+  archived_samples INTEGER NOT NULL DEFAULT 0 CHECK(archived_samples >= 0),
+  reward_count INTEGER NOT NULL DEFAULT 0 CHECK(reward_count >= 0),
+  reward_sum REAL NOT NULL DEFAULT 0,
+  latest_decision_at TEXT,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

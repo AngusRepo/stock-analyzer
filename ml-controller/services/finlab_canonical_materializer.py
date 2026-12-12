@@ -1110,6 +1110,40 @@ def _context_rows_from_frame(
     return rows
 
 
+REGIME_CONTEXT_DEFAULT_FLOOR_DATASET = "canonical_regime_context_daily:released_floor"
+REGIME_CONTEXT_BI_FLOOR_DATASET = "canonical_regime_context_tw_business_indicators:released_floor"
+
+
+def filter_regime_context_rows_by_released_floors(
+    rows: list[dict[str, Any]],
+    *,
+    default_floor: str | None = None,
+    tw_business_indicators_floor: str | None = None,
+) -> list[dict[str, Any]]:
+    """F1 (Card #631 PR-1): clamp canonical_regime_context_daily rows to their MK-6a
+    released-date floors before D1 upsert so 370d tw_business_indicators lookbacks never
+    hit market/0019 BEFORE INSERT floor triggers (W-2 250-session floor preserved)."""
+    default_cutoff = str(default_floor or "").strip()
+    bi_cutoff = str(tw_business_indicators_floor or "").strip()
+    if len(default_cutoff) != 10:
+        default_cutoff = ""
+    if len(bi_cutoff) != 10:
+        bi_cutoff = ""
+    if not default_cutoff and not bi_cutoff:
+        return rows
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        row_date = str(row.get("date") or "").strip()
+        if row.get("dataset") == "tw_business_indicators":
+            if bi_cutoff and row_date < bi_cutoff:
+                continue
+        else:
+            if default_cutoff and row_date < default_cutoff:
+                continue
+        kept.append(row)
+    return kept
+
+
 def build_regime_context_rows(
     artifact_root: Path,
     *,
@@ -1118,6 +1152,7 @@ def build_regime_context_rows(
     start_date: str | None,
     end_date: str | None,
     limit: int | None = None,
+    regime_context_floors: dict[str, str | None] | None = None,
 ) -> list[dict[str, Any]]:
     specs = [
         ("regime_context", "tw_business_indicators", "business_signal_score", "finlab.tw_business_indicators", "business_signal_score", 370),
@@ -1167,6 +1202,18 @@ def build_regime_context_rows(
     for row in rows:
         deduped[(row["date"], row["dataset"], row["field"], row["category"], row["source"])] = row
     output = list(deduped.values())
+    if regime_context_floors:
+        output = filter_regime_context_rows_by_released_floors(
+            output,
+            default_floor=(
+                regime_context_floors.get(REGIME_CONTEXT_DEFAULT_FLOOR_DATASET)
+                or regime_context_floors.get("canonical_regime_context_daily")
+            ),
+            tw_business_indicators_floor=(
+                regime_context_floors.get(REGIME_CONTEXT_BI_FLOOR_DATASET)
+                or regime_context_floors.get("canonical_regime_context_tw_business_indicators")
+            ),
+        )
     return output[:limit] if limit and limit > 0 else output
 
 
@@ -2171,6 +2218,7 @@ def materialize_finlab_canonical_outputs(
     datasets: Iterable[str] | None = None,
     include_emerging: bool = True,
     symbols: Iterable[str] | None = None,
+    regime_context_floors: dict[str, str | None] | None = None,
 ) -> FinLabCanonicalOutputs:
     root = Path(artifact_root)
     timestamp = generated_at or utc_now()
@@ -2258,6 +2306,7 @@ def materialize_finlab_canonical_outputs(
         start_date=start_date,
         end_date=end_date,
         limit=limit_per_dataset,
+        regime_context_floors=regime_context_floors,
     ) if wants("canonical_regime_context_daily") else []
     listed_broker_flow = build_listed_broker_flow_rows(
         root,

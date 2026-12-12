@@ -375,22 +375,67 @@ export async function listMetaRewardLedgerRows(db: D1Database, limit = 200): Pro
 
 export async function listMetaShadowDecisionEvidence(db: D1Database, limit = 500): Promise<MetaShadowDecisionEvidence[]> {
   try {
-    const { results } = await db.prepare(`
+    const bounded = Math.max(1, Math.min(limit, 1000))
+    const { results: hotRows } = await db.prepare(`
       SELECT policy_id,
              COUNT(*) AS samples,
-             AVG(counterfactual_reward) AS counterfactual_reward_mean,
+             COUNT(counterfactual_reward) AS reward_count,
+             COALESCE(SUM(counterfactual_reward), 0) AS reward_sum,
              MAX(created_at) AS latest_decision_at
         FROM meta_shadow_decisions
        GROUP BY policy_id
-       ORDER BY latest_decision_at DESC
-       LIMIT ?
-    `).bind(Math.max(1, Math.min(limit, 1000))).all<Record<string, unknown>>()
-    return (results ?? []).map((row) => ({
-      policy_id: String(row.policy_id ?? ''),
-      samples: toFiniteNumber(row.samples),
-      counterfactual_reward_mean: row.counterfactual_reward_mean == null ? null : toFiniteNumber(row.counterfactual_reward_mean),
-      latest_decision_at: row.latest_decision_at == null ? null : String(row.latest_decision_at),
-    }))
+    `).all<Record<string, unknown>>()
+
+    // Card #631 PR-1 (LH): combine hot table with atomic cold stats rollup (learning 0081).
+    let coldRows: Record<string, unknown>[] = []
+    try {
+      const cold = await db.prepare(`
+        SELECT policy_id, archived_samples, reward_count, reward_sum, latest_decision_at
+          FROM meta_shadow_cold_stats_v1
+      `).all<Record<string, unknown>>()
+      coldRows = cold.results ?? []
+    } catch {
+      coldRows = []
+    }
+
+    const merged = new Map<string, { samples: number; rewardCount: number; rewardSum: number; latest: string | null }>()
+    const add = (policyId: string, samples: number, rewardCount: number, rewardSum: number, latest: string | null) => {
+      if (!policyId) return
+      const cur = merged.get(policyId) ?? { samples: 0, rewardCount: 0, rewardSum: 0, latest: null }
+      cur.samples += samples
+      cur.rewardCount += rewardCount
+      cur.rewardSum += rewardSum
+      if (latest && (!cur.latest || latest > cur.latest)) cur.latest = latest
+      merged.set(policyId, cur)
+    }
+    for (const row of hotRows ?? []) {
+      add(
+        String(row.policy_id ?? ''),
+        toFiniteNumber(row.samples),
+        toFiniteNumber(row.reward_count),
+        toFiniteNumber(row.reward_sum),
+        row.latest_decision_at == null ? null : String(row.latest_decision_at),
+      )
+    }
+    for (const row of coldRows) {
+      add(
+        String(row.policy_id ?? ''),
+        toFiniteNumber(row.archived_samples),
+        toFiniteNumber(row.reward_count),
+        toFiniteNumber(row.reward_sum),
+        row.latest_decision_at == null ? null : String(row.latest_decision_at),
+      )
+    }
+
+    return [...merged.entries()]
+      .map(([policy_id, agg]) => ({
+        policy_id,
+        samples: agg.samples,
+        counterfactual_reward_mean: agg.rewardCount > 0 ? agg.rewardSum / agg.rewardCount : null,
+        latest_decision_at: agg.latest,
+      }))
+      .sort((a, b) => String(b.latest_decision_at ?? '').localeCompare(String(a.latest_decision_at ?? '')) || a.policy_id.localeCompare(b.policy_id))
+      .slice(0, bounded)
   } catch {
     return []
   }

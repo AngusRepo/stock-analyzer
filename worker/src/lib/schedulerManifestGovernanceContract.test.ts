@@ -75,13 +75,13 @@ assert(d9Step4RetiredRoots.every(id => manifest.deleteJobIds.includes(id)), 'D9 
 assert(!manifest.jobs.some(job => d9Step4RetiredRoots.includes(job.id)), 'D9 step 4 retired roots must not be scheduled')
 assert(!manifest.jobs.some(job => ['data-domain-shadow-backfill-next', 'data-domain-shadow-backfill', 'legacy-hot-data-retirement'].includes(job.task)),
   'no scheduler root may still drive a D9 step 4 retired task')
-assert(schedulerManifestJobs().length - recoveryJobs.length === 60, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
+assert(schedulerManifestJobs().length - recoveryJobs.length === 70, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
 assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 53, 'logical inventory excludes retired strategy NAV and other retired jobs')
-assert(summary.physicalRoots === 61, 'summary physical root count mismatch')
+assert(summary.physicalRoots === 71, 'summary physical root count mismatch')
 assert(summary.uniqueLogicalTasks === 54 && summary.accountedLogicalTasks === 54, 'logical task accounting must be 54/54')
 assert(summary.reviewedDependencies === 37, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
 assert(summary.unmappedDependencies === 17 && summary.unmappedTasks.length === 17, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02)')
-assert(summary.pausedPhysicalRoots === 9, 'the weekly/monthly Active-8 OOF cohorts, the weekly/monthly Optuna sweeps, the taxonomy refresh (until Q01), the retired LinUCB multiplier replay, the predictions drain (paused 2026-12-02 until the predictions hot backfill) and the two L-3a decision_log drains (until gate + pilot) stay paused')
+assert(summary.pausedPhysicalRoots === 19, '9 prior paused roots + 10 Card #631 PR-1 paused retention roots stay paused until Wei go')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
@@ -89,12 +89,22 @@ assert(
   JSON.stringify(paused.map((job) => job.id).sort()) === JSON.stringify([
     'active8-oof-monthly',
     'active8-oof-weekly',
+    'audit-json-retention-core',
+    'audit-json-retention-paper-pending',
     'finlab-taxonomy-refresh',
     'linucb-multiplier-replay',
     'monthly-optuna',
     'retention-hot-window-drain-decision-log',
     'retention-hot-window-drain-decision-log-backlog',
+    'retention-hot-window-drain-learning-hot',
+    'retention-hot-window-drain-market-broker-rank',
+    'retention-hot-window-drain-market-short',
+    'retention-hot-window-drain-market-theme',
+    'retention-hot-window-drain-ops-funnel',
+    'retention-hot-window-drain-paper',
+    'retention-hot-window-drain-pit-shadow',
     'retention-hot-window-drain-predictions',
+    'retention-hot-window-drain-price-horizon-v2',
     'weekly-optuna',
   ]),
   'production PAUSED truth must be represented in manifest',

@@ -12,6 +12,7 @@ import {
   summarizeRetentionHotWindowDrain,
 } from './retentionHotWindowDrain'
 import { sha256Text } from './datasetSnapshots'
+import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import type { Bindings } from '../types'
 
 const BUSINESS_DATE = '2026-12-02'
@@ -26,6 +27,7 @@ function fixture(options: { tamperReadback?: boolean; hotDays?: number } = {}) {
   const sql = new DatabaseSync(':memory:')
   sql.exec(readFileSync('domain-schemas/learning.sql', 'utf8'))
   sql.exec(readFileSync('domain-schemas/ops.sql', 'utf8'))
+  seedOpsRetentionDefaults(sql)
   sql.prepare(`UPDATE data_retention_policies SET hot_retention_days=?, cold_retention_days=3650,
     archive_store='r2', action='archive_delete', hard_reference_protected=1, status='active'
     WHERE policy_id='learning_lineage_v1'`).run(options.hotDays ?? 120)

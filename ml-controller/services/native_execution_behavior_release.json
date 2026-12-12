@@ -1,14 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:c9252df620c0565e2dde2892ec93ace43bdcfde70c412d4ddc8dbffab6639cab",
+  "execution_owner_version": "native-paper-v1:71967d986886878b663632426b42dd7f096e7dfef4b0e9b45f306c9d5ef20da6",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "go，train-20261211 re-pin＋push＋開 PR＋merge 部署 (Recommended)",
+  "authorization": "go，train-20261212 re-pin＋push＋開 PR＋merge 部署 (Recommended)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261211",
-  "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:repin-20261211-p1"
-  ]
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:repin-20261212"
 }

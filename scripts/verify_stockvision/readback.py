@@ -2,9 +2,9 @@
 """Single read-only entry point for StockVision Mac prod readback verification (#630).
 
 Usage:
-  python3.12 scripts/verify_stockvision/readback.py --expect-main
-  python3.12 scripts/verify_stockvision/readback.py --expect-sha <40-hex> --checks source_sha,cd
-  python3.12 scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
+  /Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main
+  /Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-sha <40-hex> --checks source_sha,cd
+  /Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def run_readback(
     selected_checks: Sequence[str],
     check_date: date | None = None,
     now_tw: datetime | None = None,
-    is_trading_day: bool = True,
+    is_trading_day: bool | None = None,
     repo_root: Path = REPO_ROOT,
     endpoints: Mapping[str, str] = DEFAULT_ENDPOINTS,
     runner=subprocess.run,
@@ -88,17 +88,21 @@ def run_readback(
             expected_sha=expected_sha, repo_root=repo_root, runner=runner, env=env, cached=cached,
         ),
         "modal": lambda: check_modal(
-            expected_sha=expected_sha, repo_root=repo_root, modal_fn=modal_fn, env=env, cached=cached,
+            expected_sha=expected_sha, repo_root=repo_root, modal_fn=modal_fn,
+            runner=runner, env=env, cached=cached,
         ),
         "d1": lambda: check_d1(
-            repo_root=repo_root, now_tw=now_tw, is_trading_day=is_trading_day, runner=runner, env=env,
+            repo_root=repo_root, now_tw=now_tw, is_trading_day=is_trading_day,
+            runner=runner, env=env, cached=cached,
         ),
         "kv": lambda: check_kv(
             check_date=check_date, repo_root=repo_root, endpoints=endpoints,
-            runner=runner, http_get=http_get, env=env,
+            runner=runner, http_get=http_get, env=env, cached=cached,
         ),
         "scheduler": lambda: check_scheduler(repo_root=repo_root, runner=runner, env=env),
-        "cd": lambda: check_cd(expected_sha=expected_sha, repo_root=repo_root, runner=runner, env=env),
+        "cd": lambda: check_cd(
+            expected_sha=expected_sha, repo_root=repo_root, runner=runner, env=env, cached=cached,
+        ),
     }
     for key in selected_checks:
         if key not in dispatch:

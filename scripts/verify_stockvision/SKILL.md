@@ -23,16 +23,17 @@ description: StockVision Mac 版唯讀 prod 驗證工具（#630）：檢查 8 �
 - **需要 token／登入權限的讀取**（監控 Worker `/v1/...`、Modal `deployment_provenance`、D1／KV wrangler 讀回）：**僅由 M1-c 執行**，Claude 只閱讀已遮罩的結果。
 - **不包含 `verify_cloud_run_release.py paper` 模式**（Wei W2：該模式會讀取 secret 值）。
 
-## 執行方式（單一入口）
+## 執行方式（單一入口，使用內含 `modal` 的 FireCuda venv Python）
 ```bash
+# 建議於乾淨的 detached origin/main worktree 執行（絕不在髒根目錄 checkout 跑或 pull）
 # 對照最新 origin/main（以 git ls-remote 取得，不依賴本機 checkout）
-python3.12 scripts/verify_stockvision/readback.py --expect-main
+/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main
 
 # 指定 40-hex commit SHA 與子集合（例：無 token 純讀取）
-python3.12 scripts/verify_stockvision/readback.py --expect-sha <40-hex> --checks source_sha,controller,cd
+/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-sha <40-hex> --checks source_sha,controller,cd
 
 # 同時輸出遮罩後的 JSON（--out 僅允許 /Volumes/FireCuda/ 底下路徑）
-python3.12 scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
+/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
 ```
 
 ## 輸出格式與判讀（D4）

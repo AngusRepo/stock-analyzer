@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 
 import pytest
 
@@ -16,7 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_DIR = REPO_ROOT / "scripts" / "verify_stockvision"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
-MANIFEST_JSON = '{"jobs": []}\n'
+# F2: include a >=32-char token-like string so redacting stdout would corrupt the SHA-256.
+MANIFEST_JSON = '{"jobs": [{"name": "StockVisionEveningChainTriggerProdJob001"}]}\n'
 MANIFEST_SHA = hashlib.sha256(MANIFEST_JSON.encode("utf-8")).hexdigest()
 IMAGE_DIGEST = "asia-east1-docker.pkg.dev/proj/repo/img@sha256:" + "c" * 64
 
@@ -87,10 +89,12 @@ def test_3_2_fake_token_in_stdout_stderr_and_exception_never_leaks(tmp_path, cap
         now_tw=datetime(2026, 12, 11, 16, 20, tzinfo=checks.TW_TZ),
     )
     captured = capsys.readouterr()
-    assert rc == 1
+    # Read failures map to unavailable/PARTIAL (S3), and zero secrets may leak anywhere.
+    assert rc in (0, 1)
     assert "FAKE-TOKEN" not in captured.out
     assert "FAKE-TOKEN" not in captured.err
     assert "<redacted:len=" in captured.out
+    assert "unavailable" in captured.out
 
 
 # ── 3.3 argv never contains any env secret value ──────────────────────────────
@@ -120,7 +124,9 @@ def test_3_3_subprocess_argv_never_contains_env_secrets():
                 "jobs": [{"name": "cloudflare", "steps": [{"name": "Deploy Worker", "conclusion": "success"}]}],
             }))
         if "kv" in argv:
-            return _cp(argv, stdout='{"schema_version":"v1"}')
+            if checks.RUNTIME_GRANT_KEY in argv:
+                return _cp(argv, stdout='{"schema_version":"active8-paper-runtime-approval-v1"}')
+            return _cp(argv, rc=1, stderr="404: key not found")
         return _cp(argv, stdout="[]")
 
     def fake_http(url, headers=None, **kwargs):
@@ -281,9 +287,12 @@ def test_source_sha_mismatch_returns_fail_with_component_shas():
     }
 
     def fake_runner(argv, **kwargs):
-        cmd = " ".join(argv)
         if "git" in argv[0] and "show" in argv:
             return _cp(argv, stdout=MANIFEST_JSON)
+        if "git" in argv[0] and "merge-base" in argv:
+            return _cp(argv, rc=0)
+        if "git" in argv[0] and "diff" in argv:
+            return _cp(argv, stdout="worker/src/index.ts\n")
         if "services" in argv and "describe" in argv:
             return _cp(argv, stdout=json.dumps(service_doc))
         return _cp(argv, stdout="[]")
@@ -307,7 +316,278 @@ def test_source_sha_mismatch_returns_fail_with_component_shas():
     )
     assert res.status == "FAIL"
     assert f"worker={SHA_B[:8]}" in res.observed
+    assert "input_changed" in res.observed
     assert f"cloud_run={SHA_A[:8]}" in res.observed
+
+
+def test_f2_and_f9_source_sha_passes_on_exact_and_ancestor_with_zero_unit_input_changes():
+    service_doc = {
+        "spec": {"template": {"spec": {"containers": [{"image": IMAGE_DIGEST}]}}},
+        "status": {
+            "latestReadyRevisionName": "ml-controller-0001",
+            "traffic": [{"revisionName": "ml-controller-0001", "percent": 100}],
+        },
+    }
+    seen_cd_commits: list[tuple[str, str]] = []
+
+    def fake_runner(argv, **kwargs):
+        if "git" in argv[0] and "show" in argv:
+            return _cp(argv, stdout=MANIFEST_JSON)
+        if "git" in argv[0] and "merge-base" in argv:
+            return _cp(argv, rc=0)
+        if "git" in argv[0] and "diff" in argv:
+            # Only ml-controller changed between SHA_B..SHA_A -> worker & pages have 0 input changes!
+            return _cp(argv, stdout="ml-controller/main.py\n")
+        if "git" in argv[0] and "ls-remote" in argv:
+            return _cp(argv, stdout=f"{SHA_A}\trefs/heads/main\n")
+        if "services" in argv and "describe" in argv:
+            return _cp(argv, stdout=json.dumps(service_doc))
+        if "gh" in argv[0] and "list" in argv:
+            wf = argv[argv.index("--workflow") + 1]
+            sha = argv[argv.index("--commit") + 1]
+            seen_cd_commits.append((wf, sha))
+            run_id = 101 if wf == "deploy-cloudflare.yml" else 202
+            return _cp(argv, stdout=json.dumps([{"databaseId": run_id, "status": "completed", "conclusion": "success", "headSha": sha}]))
+        if "gh" in argv[0] and "view" in argv:
+            run_id = argv[argv.index("view") + 1]
+            if run_id == "101":
+                return _cp(argv, stdout=json.dumps({
+                    "url": "https://github.com/AngusRepo/stock-analyzer/actions/runs/101",
+                    "jobs": [{"name": "cloudflare", "status": "completed", "steps": [
+                        {"name": "Deploy Worker", "conclusion": "success"},
+                        {"name": "Verify Pages", "conclusion": "success"},
+                    ]}],
+                }))
+            return _cp(argv, stdout=json.dumps({
+                "url": "https://github.com/AngusRepo/stock-analyzer/actions/runs/202",
+                "jobs": [{"name": "controller", "status": "completed", "steps": [
+                    {"name": "Rollout (controller no-traffic -> paper admission -> Modal -> jobs -> traffic)", "conclusion": "success"},
+                    {"name": "Verify", "conclusion": "success"},
+                ]}],
+            }))
+        return _cp(argv, stdout="[]")
+
+    def fake_http(url, **kwargs):
+        if "/api/health" in url:
+            return 200, {"status": "ok", "provenance": {"sourceSha": SHA_B, "versionId": "ver-1"}}
+        if "production-provenance.json" in url:
+            return 200, {"sourceSha": SHA_B, "schedulerManifestSha256": MANIFEST_SHA}
+        if url.endswith("/health"):
+            return 200, {"status": "ok", "provenance": {"sourceSha": SHA_A, "schedulerManifestSha256": MANIFEST_SHA}}
+        return 200, {}
+
+    cached: dict = {}
+    res_sha = checks.check_source_sha(
+        expected_sha=SHA_A,
+        repo_root=REPO_ROOT,
+        runner=fake_runner,
+        http_get=fake_http,
+        modal_fn=lambda: {"source_sha": SHA_A},
+        env={"PATH": "/usr/bin:/bin"},
+        cached=cached,
+    )
+    assert res_sha.status == "PASS", res_sha.observed
+    assert "no_input_change" in res_sha.observed
+    assert "exact" in res_sha.observed
+
+    # F9: check_cd looks up the CD run that deployed each unit's live SHA!
+    res_cd = checks.check_cd(expected_sha=SHA_A, repo_root=REPO_ROOT, runner=fake_runner, cached=cached)
+    assert res_cd.status == "PASS", res_cd.observed
+    assert ("deploy-cloudflare.yml", SHA_B) in seen_cd_commits
+    assert ("deploy-controller.yml", SHA_A) in seen_cd_commits
+
+
+def test_f3_and_s4_s5_kv_reads_real_runtime_approval_key_fails_when_absent_and_skips_holidays():
+    seen_keys: list[str] = []
+
+    def kv_runner(argv, **kwargs):
+        key = argv[-1]
+        seen_keys.append(key)
+        if key == "holiday:2026-12-14":
+            return _cp(argv, stdout="national-holiday")
+        if key.startswith("holiday:"):
+            return _cp(argv, rc=1, stderr="404: key not found")
+        if key == checks.RUNTIME_GRANT_KEY:
+            return _cp(argv, rc=1, stderr="404: key not found")
+        return _cp(argv, stdout="")
+
+    # F3 + S4 + S5: Friday 2026-12-11 -> Mon 12-14 is holiday -> next trading day is Tue 12-15;
+    # even without MONITORING_READ_TOKEN, holiday + runtime grant are still checked, and absent grant -> FAIL!
+    res_absent = checks.check_kv(
+        check_date=date(2026, 12, 11),
+        repo_root=REPO_ROOT,
+        runner=kv_runner,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert checks.RUNTIME_GRANT_KEY in seen_keys
+    assert "paper:runtime_grant" not in seen_keys
+    assert "holiday:2026-12-15=none" in res_absent.observed
+    assert res_absent.status == "FAIL"
+    assert "grant=absent" in res_absent.observed
+
+    # Present grant + missing monitoring token -> unavailable (never leaks full grant value!)
+    def present_grant_runner(argv, **kwargs):
+        key = argv[-1]
+        if key == checks.RUNTIME_GRANT_KEY:
+            return _cp(argv, stdout='{"schema_version":"active8-paper-runtime-approval-v1","internal_secret_field":"DO_NOT_ECHO"}')
+        return _cp(argv, rc=1, stderr="404: key not found")
+
+    res_present_no_mon = checks.check_kv(
+        check_date=date(2026, 12, 11),
+        repo_root=REPO_ROOT,
+        runner=present_grant_runner,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert res_present_no_mon.status == "unavailable"
+    assert "grant=present(active8-paper-runtime-approval-v1)" in res_present_no_mon.observed
+    assert "DO_NOT_ECHO" not in res_present_no_mon.observed
+
+
+def test_f4_scheduler_fails_closed_on_non_json_or_missing_fields(tmp_path):
+    tool = tmp_path / "scripts" / "scheduler_iac_drift_readback.py"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("# stub\n", encoding="utf-8")
+
+    res_text = checks.check_scheduler(
+        repo_root=tmp_path,
+        runner=lambda argv, **kw: _cp(argv, stdout="orphans: 3 (text report)\n"),
+    )
+    assert res_text.status == "FAIL"
+    assert "invalid_json_output" in res_text.observed
+
+    res_missing = checks.check_scheduler(
+        repo_root=tmp_path,
+        runner=lambda argv, **kw: _cp(argv, stdout='{"orphans": []}'),
+    )
+    assert res_missing.status == "FAIL"
+    assert "missing_fields=" in res_missing.observed
+
+    res_ok = checks.check_scheduler(
+        repo_root=tmp_path,
+        runner=lambda argv, **kw: _cp(argv, stdout='{"orphans":[],"missing":[],"retired_still_live":[],"parity_drift":[]}'),
+    )
+    assert res_ok.status == "PASS"
+
+
+def test_f5_d1_executes_on_weekend_2200_and_conservatively_skips_when_holiday_read_fails():
+    spawned_weekend: list[list[str]] = []
+
+    def weekend_runner(argv, **kwargs):
+        spawned_weekend.append(list(argv))
+        sql = argv[argv.index("--command") + 1]
+        if sql.startswith("EXPLAIN QUERY PLAN"):
+            return _cp(argv, stdout=json.dumps([{"results": [{"detail": "SEARCH t USING INDEX idx"}]}]))
+        return _cp(argv, stdout=json.dumps([{"results": [{"ok": 1}]}]))
+
+    # 2026-12-12 is Saturday 22:00 TW -> MUST execute D1 (not skipped!)
+    res_sat = readback.run_readback(
+        expected_sha=SHA_A,
+        expected_label="explicit",
+        selected_checks=["d1"],
+        now_tw=datetime(2026, 12, 12, 22, 0, tzinfo=checks.TW_TZ),
+        repo_root=REPO_ROOT,
+        runner=weekend_runner,
+    )[0]
+    assert res_sat.status == "PASS"
+    assert len(spawned_weekend) == 6  # 3 EXPLAIN + 3 SELECT
+
+    # Weekday 22:00 with holiday KV read failure -> conservatively skip & note in observed
+    res_hol_err = readback.run_readback(
+        expected_sha=SHA_A,
+        expected_label="explicit",
+        selected_checks=["d1"],
+        now_tw=datetime(2026, 12, 11, 22, 0, tzinfo=checks.TW_TZ),
+        repo_root=REPO_ROOT,
+        runner=lambda argv, **kw: _cp(argv, rc=1, stderr="network error"),
+    )[0]
+    assert res_hol_err.status == "skipped"
+    assert "holiday_read_failed_assumed_trading_day" in res_hol_err.observed
+
+
+def test_f6_s6_s7_redact_gcloud_stderr_path_env_and_json_bearer():
+    gcloud_err = (
+        "ERROR: (gcloud.run.services.describe) User [alice.dev@example.com] or SA "
+        "[stockvision-cd-deployer@gen-lang-client-0602998820.iam.gserviceaccount.com] "
+        "does not have permission on projects/gen-lang-client-0602998820/locations/asia-east1 "
+        "and namespaces/prod-ns-001/services/ml-controller"
+    )
+    masked = hygiene.redact(gcloud_err)
+    for leaked in (
+        "alice.dev@example.com",
+        "stockvision-cd-deployer",
+        "gen-lang-client-0602998820",
+        "prod-ns-001",
+    ):
+        assert leaked not in masked
+    assert "<email>" in masked
+    assert "projects/<project>/locations/asia-east1" in masked
+    assert "namespaces/<namespace>/services/ml-controller" in masked
+
+    # S6: PATH must NOT be collected as a secret even though it starts with PAT
+    assert hygiene.collect_env_secrets({"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONPATH": "/app"}) == []
+    assert hygiene.collect_env_secrets({"BOARD_PAT": "board-pat-secret-value"}) == ["board-pat-secret-value"]
+
+    # S7: Bearer redaction inside JSON string must not consume closing double quote
+    json_line = '{"header": "Bearer mySuperSecretToken99", "ok": true}'
+    parsed = json.loads(hygiene.redact(json_line))
+    assert parsed["ok"] is True
+    assert "mySuperSecretToken99" not in parsed["header"]
+    assert "<redacted:len=" in parsed["header"]
+
+
+def test_f7_modal_import_error_returns_unavailable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "modal", None)
+    res = checks.check_modal(expected_sha=SHA_A, repo_root=REPO_ROOT)
+    assert res.status == "unavailable"
+    assert res.evidence == "—"
+
+
+def test_s1_load_d1_queries_rejects_write_and_multistatement_sql(tmp_path):
+    for bad_sql in (
+        "DELETE FROM stocks WHERE id = 1;",
+        "INSERT INTO stocks (symbol) VALUES ('2330');",
+        "SELECT 1; DROP TABLE stocks;",
+    ):
+        sql_file = tmp_path / "bad.sql"
+        sql_file.write_text(f"-- name: bad\n-- db: stockvision-ops-db\n{bad_sql}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="non-readonly"):
+            checks.load_d1_queries(sql_file)
+
+
+def test_s2_cd_handles_in_progress_run_and_verify_pages_main_moved():
+    def in_progress_runner(argv, **kwargs):
+        if "ls-remote" in argv:
+            return _cp(argv, stdout=f"{SHA_A}\trefs/heads/main\n")
+        if "list" in argv:
+            return _cp(argv, stdout=json.dumps([{"databaseId": 77, "status": "in_progress", "conclusion": "", "headSha": SHA_A}]))
+        return _cp(argv, stdout="")
+
+    res_prog = checks.check_cd(expected_sha=SHA_A, repo_root=REPO_ROOT, runner=in_progress_runner)
+    assert res_prog.status == "unavailable"
+    assert res_prog.evidence == "—"
+
+    def main_moved_runner(argv, **kwargs):
+        if "ls-remote" in argv:
+            return _cp(argv, stdout=f"{SHA_B}\trefs/heads/main\n")
+        if "list" in argv:
+            return _cp(argv, stdout=json.dumps([{"databaseId": 78, "status": "completed", "conclusion": "success", "headSha": SHA_A}]))
+        if "view" in argv:
+            return _cp(argv, stdout=json.dumps({
+                "url": "https://github.com/AngusRepo/stock-analyzer/actions/runs/78",
+                "jobs": [{
+                    "name": "cloudflare",
+                    "status": "completed",
+                    "steps": [
+                        {"name": "Deploy Pages", "conclusion": "success"},
+                        {"name": "Verify Pages", "conclusion": "success", "outputs": {"skipped": "main_moved"}},
+                    ],
+                }],
+            }))
+        return _cp(argv, stdout="")
+
+    res_moved = checks.check_cd(expected_sha=SHA_A, repo_root=REPO_ROOT, runner=main_moved_runner)
+    assert res_moved.status == "FAIL"
+    assert "main_moved" in res_moved.observed
 
 
 def test_scheduler_marks_unavailable_when_readback_tool_absent():
@@ -336,29 +616,28 @@ def test_cd_check_detects_noop_and_extracts_gh_run_url():
     assert res.meta and res.meta["cd_run_url"] == "https://github.com/AngusRepo/stock-analyzer/actions/runs/42"
 
 
-def test_modal_and_end_to_end_json_out_under_firecuda(capsys):
-    out_file = Path("/Volumes/FireCuda/CloudCode/.gemini-notes/card630/test_readback_out.json")
-    try:
-        rc = readback.main(
-            ["--expect-sha", SHA_A, "--checks", "modal,scheduler", "--out", str(out_file)],
-            repo_root=REPO_ROOT,
-            modal_fn=lambda: {
-                "schema_version": "stockvision-modal-deployment-provenance-v1",
-                "source_sha": SHA_A,
-                "tree_sha": SHA_A,
-                "source_branch": "main",
-                "scheduler_manifest_sha256": MANIFEST_SHA,
-            },
-            now_tw=datetime(2026, 12, 11, 16, 20, tzinfo=checks.TW_TZ),
-        )
-        assert rc == 0
-        captured = capsys.readouterr()
-        assert "結論：PARTIAL（7 unavailable）" in captured.out
-        data = json.loads(out_file.read_text(encoding="utf-8"))
-        assert data["verdict"] == "PARTIAL"
-        assert [r["status"] for r in data["rows"]] == ["PASS", "unavailable"]
-    finally:
-        out_file.unlink(missing_ok=True)
+def test_modal_and_end_to_end_json_out_under_firecuda(tmp_path, monkeypatch, capsys):
+    # F1: patch FIRECUDA_PREFIX to tmp_path so CI Linux runners never touch /Volumes
+    monkeypatch.setattr(hygiene, "FIRECUDA_PREFIX", str(tmp_path.resolve()) + "/")
+    out_file = tmp_path / "out.json"
+    rc = readback.main(
+        ["--expect-sha", SHA_A, "--checks", "modal,scheduler", "--out", str(out_file)],
+        repo_root=REPO_ROOT,
+        modal_fn=lambda: {
+            "schema_version": "stockvision-modal-deployment-provenance-v1",
+            "source_sha": SHA_A,
+            "tree_sha": SHA_A,
+            "source_branch": "main",
+            "scheduler_manifest_sha256": MANIFEST_SHA,
+        },
+        now_tw=datetime(2026, 12, 11, 16, 20, tzinfo=checks.TW_TZ),
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "結論：PARTIAL（7 unavailable）" in captured.out
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["verdict"] == "PARTIAL"
+    assert [r["status"] for r in data["rows"]] == ["PASS", "unavailable"]
 
 
 def test_skill_files_do_not_trigger_controller_or_cloudflare_cd():

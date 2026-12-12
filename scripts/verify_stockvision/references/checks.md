@@ -4,7 +4,7 @@
 
 | 工具 | Mac 實際路徑 | 備註 |
 |---|---|---|
-| Python 3.12 | `/opt/homebrew/bin/python3.12` | 單一入口執行器 |
+| Python（入口 venv） | `/Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python`（另備 `/Volumes/FireCuda/CloudCode/venv-gemini-svc312/bin/python`） | 內含 `modal`，供單一入口執行（Homebrew `python3.12` 不含 `modal`） |
 | `gcloud` | `/opt/homebrew/bin/gcloud` | 搭配 `CLOUDSDK_PYTHON=python3.12` |
 | `gh` | `/opt/homebrew/bin/gh` | 固定 `--repo AngusRepo/stock-analyzer` |
 | `pwsh` | `/opt/homebrew/bin/pwsh` | secret scan (`scripts/p12_secret_scan.ps1`) |
@@ -18,14 +18,14 @@
 
 | # | Key | 檢查項目 | 重用工具／端點 | 預期值 | 失敗代表什麼與處理方式 |
 |---:|---|---|---|---|---|
-| 1 | `source_sha` | 原始碼一致性 | `tools/verify_production_provenance.py` (`verify_production_provenance`) ＋ Worker `/api/health`、Pages `/production-provenance.json`、Controller `/health`、`gcloud run services describe`、Modal `deployment_provenance()`、Monitoring `/v1/cicd/status`、`git show <sha>:infra/gcp-scheduler-jobs.json` | 全部 40-hex SHA 等於預期 SHA，scheduler manifest 64-hex 一致 | 元件版本分裂或部分部署未完成；對照各元件短 SHA 決定補部署哪個單位 |
-| 2 | `controller` | Cloud Run controller | `tools/verify_cloud_run_release.py` (`verify_traffic`, `verify_health`) ＋ `gcloud run services describe ml-controller --region=asia-east1 --format=json` ＋ `/health` | 100% 流量指向 `latestReadyRevisionName`、`status == "ok"`、image 含 `@sha256:` | 流量停在舊 revision、分流殘留或健康檢查失敗；檢視 Cloud Run revision 與 log（**不用 `paper` 模式**） |
+| 1 | `source_sha` | 原始碼一致性（逐單位選擇性部署） | `tools/verify_production_provenance.py`（格式與 manifest 檢查）＋ `tools/deploy_units.py::touched_units` ＋ `tools/release/release.py::controller_inputs_changed` ＋ Worker `/api/health`、Pages `/production-provenance.json`、Controller `/health`、`gcloud run services describe`、Modal `deployment_provenance()`、Monitoring `/v1/cicd/status`、`git show <sha>:infra/gcp-scheduler-jobs.json` | 每個單位滿足 `live == expected` 或「`live` 為 `expected` 祖先且 `live..expected` 無該單位輸入異動」，scheduler manifest 64-hex 一致 | 該單位輸入已變動但尚未部署、或 manifest 不一致；對照各單位短 SHA 與理由補部署 |
+| 2 | `controller` | Cloud Run controller | `tools/verify_cloud_run_release.py` (`verify_traffic`, `verify_health`) ＋ `gcloud run services describe ml-controller --region=asia-east1 --format=json` ＋ `/health` | 100% 流量指向 `latestReadyRevisionName`、`status == "ok"`、image 含 `@sha256:`、SHA 符合 F9 逐單位規則 | 流量停在舊 revision、分流殘留或健康檢查失敗；檢視 Cloud Run revision 與 log（**不用 `paper` 模式**） |
 | 3 | `jobs` | Application jobs | `tools/application_job_inventory.py` (`read_live_inventory`, `verify_inventory`) | 所有納管 Cloud Run Jobs 的 image、source SHA、`REVIEWED_JOB_RUNTIME` 一致 | Job 尚未同步更新或 runtime 設定漂移；確認 controller rollout Step 3/4 |
-| 4 | `modal` | Modal provenance | `tools/verify_cloud_run_release.py` (`verify_modal_runtime`) ＋ `modal.Function.from_name('stockvision-ml', 'deployment_provenance').remote()` | `source_sha == expected_sha`（不呼叫任何推論或訓練模型） | Modal 尚未部署同版或 provenance env 缺失 |
-| 5 | `d1` | D1 唯讀查詢 | `references/d1-queries.sql`（3 條預審查詢）＋ `wrangler d1 execute <db> --remote --json` | 每條先 `EXPLAIN QUERY PLAN` 皆為 `SEARCH`（0 `SCAN`）；交易日 `>= 21:45 TW` 盤後鏈期間自動 `skipped(window)` | `FAIL(scan)` 表示索引失效或計畫退化（該查詢不會被執行），先檢查 D1 索引；非預期錯誤檢視 wrangler 回報 |
-| 6 | `kv` | KV 與 config drift | 監控 Worker `GET /v1/kv-drift`（**不讀** `trading:config`／`trading:risk_config` 值、**永不讀** `kv-config:digest-key`）＋ `holiday:<today>/<next>` ＋ `paper:runtime_grant` 僅取存在性與版本欄位 | `kv-drift=clean`（`latest.drift === false`） | `DRIFT` 代表 live KV 與 `config/kv/manifest.json` 不一致；缺少 `MONITORING_READ_TOKEN` 時標 `unavailable` 並只回報長度 |
-| 7 | `scheduler` | Scheduler IaC drift | `scripts/scheduler_iac_drift_readback.py --live-gcloud`（另卡交付） | `orphans`、`missing`、`retired_still_live`、`parity_drift` 全空 | 工具尚未上線時標 `unavailable`（總結為 `PARTIAL`）；上線後任一清單非空標 `FAIL` |
-| 8 | `cd` | CD run 實跑驗證 | `git ls-remote origin refs/heads/main` ＋ `gh run list/view --repo AngusRepo/stock-analyzer --json url,jobs` | 指定 SHA 的 `deploy-cloudflare.yml` `cloudflare` job 實際執行 Deploy／Verify 步驟且 `conclusion=success`（非 `main moved`／全 skip no-op） | `no-op` 代表 CD 綠燈但未實際部署；確認 `main` 位置並檢查最新 run URL |
+| 4 | `modal` | Modal provenance | `tools/verify_cloud_run_release.py` (`verify_modal_runtime`) ＋ `modal.Function.from_name('stockvision-ml', 'deployment_provenance').remote()` | `source_sha` 符合 F9 逐單位規則（不呼叫推論或訓練模型）；缺 `modal` 套件標 `unavailable` | Modal 尚未部署同版或 provenance env 缺失 |
+| 5 | `d1` | D1 唯讀查詢 | `references/d1-queries.sql`（3 條預審查詢，程式層限 `SELECT`/`WITH` 單語句）＋ `wrangler d1 execute <db> --remote --json` | 每條先 `EXPLAIN QUERY PLAN` 皆為 `SEARCH`（0 `SCAN`）；交易日（週一至五且無 `holiday:<date>`）`>= 21:45 TW` 盤後鏈期間自動 `skipped(window)`，週末照常執行 | `FAIL(scan)` 表示索引失效或計畫退化（該查詢不會被執行）；holiday 讀取失敗時保守跳過並註明 |
+| 6 | `kv` | KV 與 config drift | 監控 Worker `GET /v1/kv-drift`（**不讀** `trading:config`／`trading:risk_config` 值、**永不讀** `kv-config:digest-key`）＋ `holiday:<today>/<next_trading_day>` ＋ `ml:active8:paper_runtime_approval:v1` 僅取存在性與版本欄位 | `kv-drift=clean` 且 `ml:active8:paper_runtime_approval:v1` 存在 | `DRIFT` 代表 live KV 與 manifest 不一致；runtime pointer 缺失判 `FAIL`；缺 `MONITORING_READ_TOKEN` 仍讀 holiday 與 grant 並標 `unavailable` |
+| 7 | `scheduler` | Scheduler IaC drift | `scripts/scheduler_iac_drift_readback.py --live-gcloud`（另卡交付） | JSON 合法且 `orphans`、`missing`、`retired_still_live`、`parity_drift` 四欄齊全且全空 | 工具尚未上線標 `unavailable`；非 JSON、缺欄或任一清單非空一律 fail-closed 判 `FAIL` |
+| 8 | `cd` | CD run 實跑驗證 | `git ls-remote origin refs/heads/main` ＋ `gh run list/view --repo AngusRepo/stock-analyzer --json url,jobs` | 檢查每個單位對應其 `live SHA` 的最新 `status=completed` CD run，Deploy／Verify 成功且非 `no-op`／`Verify Pages skipped=main_moved` | `no-op`／`main_moved` 代表未實際部署；進行中 run 標 `unavailable` 不誤判 `FAIL` |
 
 ---
 

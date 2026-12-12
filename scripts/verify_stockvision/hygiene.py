@@ -28,22 +28,26 @@ SAFE_ENV_WHITELISTS: dict[str, tuple[str, ...]] = {
     "python": ("PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM", "PYTHONPATH"),
 }
 
-_SECRET_ENV_NAME_RE = re.compile(r"(TOKEN|SECRET|API_KEY|KEY|PASSWORD|PASSWD|AUTH|PAT|JWT|COOKIE|CREDENTIAL)", re.I)
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(TOKEN|SECRET|API_KEY|KEY|PASSWORD|PASSWD|AUTH|(?<![A-Z0-9])PAT(?![A-Z0-9])|JWT|COOKIE|CREDENTIAL)",
+    re.I,
+)
 _SAFE_NON_SECRET_ENV_NAMES = frozenset({
-    "TERM", "TERM_PROGRAM", "COLORTERM", "CLOUDSDK_PYTHON", "SSH_AUTH_SOCK",
+    "PATH", "PYTHONPATH", "TERM", "TERM_PROGRAM", "COLORTERM", "CLOUDSDK_PYTHON", "SSH_AUTH_SOCK",
     "PUBLIC_URL", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT",
 })
 
 _HEADER_LINE_RE = re.compile(
     r"(?im)^((?:Authorization|X-Service-Token|X-Controller-Token|Set-Cookie|Cf-Access-Client-Secret|Cf-Access-Jwt-Assertion)\s*:\s*)(.+)$"
 )
-_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(\S+)")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([^\s'\"`<>]+)")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|auth|sig|signature|password|jwt)=)([^&\s'\"`<>]+)"
 )
 _BARE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-/])([A-Za-z0-9_\-]{32,})(?![A-Za-z0-9_\-])")
 _HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SNAKE_IDENT_RE = re.compile(r"^[a-z]+(?:_[a-z0-9]+){2,}$")
+_KEBAB_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,}-v\d+$")
 
 _HOST_BUCKET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"https?://[a-z0-9.-]*stockvision-worker[a-z0-9.-]*\.workers\.dev", re.I), "<worker-host>"),
@@ -53,6 +57,9 @@ _HOST_BUCKET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"gs://[A-Za-z0-9._-]+"), "gs://<bucket>"),
     (re.compile(r"\bstockvision-models\b"), "<bucket>"),
     (re.compile(r"\b[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\b"), "<billing-account>"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<email>"),
+    (re.compile(r"\bprojects/[A-Za-z0-9_.:-]+"), "projects/<project>"),
+    (re.compile(r"\bnamespaces/[A-Za-z0-9_.:-]+"), "namespaces/<namespace>"),
 )
 
 
@@ -97,9 +104,9 @@ def safe_env(
 
 def _redact_header_line(match: re.Match[str]) -> str:
     prefix, raw_val = match.group(1), match.group(2).strip()
-    bearer = re.match(r"(?i)^(Bearer\s+)(\S+)(.*)$", raw_val)
+    bearer = re.match(r"(?i)^(Bearer\s+)([^\s'\"`<>]+)(.*)$", raw_val)
     if bearer:
-        return f"{prefix}{bearer.group(1)}{_tag(bearer.group(2))}"
+        return f"{prefix}{bearer.group(1)}{_tag(bearer.group(2))}{bearer.group(3)}"
     return f"{prefix}{_tag(raw_val)}"
 
 
@@ -108,6 +115,8 @@ def _redact_bare_token(match: re.Match[str]) -> str:
     if _HEX_SHA_RE.fullmatch(token):
         return token
     if _SNAKE_IDENT_RE.fullmatch(token):
+        return token
+    if _KEBAB_SCHEMA_RE.fullmatch(token):
         return token
     if token.startswith("redacted:len="):
         return token
@@ -137,11 +146,11 @@ def redact(
     result = _BEARER_RE.sub(lambda m: f"{m.group(1)}{_tag(m.group(2))}" if not m.group(2).startswith("<redacted:") else m.group(0), result)
     # 4. Sensitive URL query parameters
     result = _QUERY_SECRET_RE.sub(lambda m: f"{m.group(1)}{_tag(m.group(2))}" if not m.group(2).startswith("<redacted:") else m.group(0), result)
-    # 5. Bare opaque token-like strings (preserving 40/64-char hex SHAs & snake_case SQL identifiers)
-    result = _BARE_TOKEN_RE.sub(_redact_bare_token, result)
-    # 6. Hostnames, GCS buckets, and GCP billing account IDs
+    # 5. Hostnames, GCS buckets, GCP billing account IDs, emails, project/namespace paths
     for pattern, replacement in _HOST_BUCKET_RULES:
         result = pattern.sub(replacement, result)
+    # 6. Bare opaque token-like strings (preserving 40/64-char hex SHAs & snake_case SQL identifiers)
+    result = _BARE_TOKEN_RE.sub(_redact_bare_token, result)
     return result
 
 
@@ -188,6 +197,7 @@ def run_readonly(
     env: Mapping[str, str] | None = None,
     extra_env: Mapping[str, str] | None = None,
     extra_secrets: Iterable[str] = (),
+    redact_stdout: bool = True,
     runner=subprocess.run,
 ) -> tuple[int, str, str]:
     """Run a read-only subprocess with whitelisted env, argv secret check, and separate redacted streams."""
@@ -203,6 +213,6 @@ def run_readonly(
         encoding="utf-8",
         timeout=timeout,
     )
-    stdout = redact(proc.stdout or "", extra_secrets=extra_secrets, env=env)
+    stdout = redact(proc.stdout or "", extra_secrets=extra_secrets, env=env) if redact_stdout else (proc.stdout or "")
     stderr = redact(proc.stderr or "", extra_secrets=extra_secrets, env=env)
     return int(proc.returncode), stdout, stderr

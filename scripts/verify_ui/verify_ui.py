@@ -66,6 +66,19 @@ FORBIDDEN_ARGV_PHRASES: tuple[str, ...] = (
     "kv key put",
 )
 
+# Explicit local-only known API limits (page, api_path, status, reason, path_line).
+# Matched 5xx moves from api_5xx into known_limits and is listed verbatim in report.md.
+# External hosts, non-GET /api requests, exceptions, and any unlisted 5xx ALWAYS FAIL.
+KNOWN_LOCAL_LIMITS: tuple[tuple[str, str, int, str, str], ...] = (
+    (
+        "/",
+        "/api/recommendations/daily",
+        500,
+        "local KV lacks trading:config (E-7 GCS-only; runtime config defaults disabled)",
+        "worker/src/lib/tradingConfig.ts:1336",
+    ),
+)
+
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)(\S+)")
 _BARE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-/])([A-Za-z0-9_\-]{32,})(?![A-Za-z0-9_\-])")
 _HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -155,7 +168,7 @@ def assert_safe_argv(argv: Sequence[str]) -> None:
     lower_parts = [p.lower() for p in parts]
     joined = " ".join(lower_parts)
     for tok in FORBIDDEN_ARGV_TOKENS:
-        if tok in lower_parts:
+        if any(p == tok or (tok.startswith("--") and p.startswith(f"{tok}=")) for p in lower_parts):
             raise ValueError(f"forbidden_argv_token:{tok}")
     for phrase in FORBIDDEN_ARGV_PHRASES:
         if phrase in joined:
@@ -627,7 +640,28 @@ def evaluate_capture_page(
         req for req in requests
         if str(req.get("path") or "").startswith("/api") and str(req.get("method") or "GET").upper() != "GET"
     ]
-    api_5xx = [resp for resp in api_responses if int(resp.get("status") or 0) >= 500]
+    api_5xx: list[Mapping[str, Any]] = []
+    known_limits: list[dict[str, Any]] = []
+    for resp in api_responses:
+        status_code = int(resp.get("status") or 0)
+        if status_code < 500:
+            continue
+        raw_path = str(resp.get("path") or "")
+        base_path = raw_path.split("?", 1)[0]
+        matched = next(
+            (lim for lim in KNOWN_LOCAL_LIMITS if lim[0] == page and lim[1] == base_path and lim[2] == status_code),
+            None,
+        )
+        if matched is not None:
+            known_limits.append({
+                "page": matched[0],
+                "path": base_path,
+                "status": matched[2],
+                "reason": matched[3],
+                "path_line": matched[4],
+            })
+        else:
+            api_5xx.append(resp)
 
     reasons: list[str] = []
     if external_hosts:
@@ -661,9 +695,41 @@ def evaluate_capture_page(
         "non_get_api": len(non_get_api),
         "external_hosts": len(external_hosts),
         "api_5xx": len(api_5xx),
+        "known_limits": known_limits,
         "exceptions": len(exceptions),
         "screenshot": str(record.get("screenshot") or ""),
     }
+
+
+def render_capture_markdown(results: Sequence[Mapping[str, Any]], verdict: str) -> str:
+    """Render D12 markdown summary table plus explicit known_limits section."""
+    lines = [
+        "| 頁面 | viewport | auth 模式 | 結論 | 非 GET 數 | 外部 host 數 | 5xx 數 | exception 數 | 截圖路徑 |",
+        "|---|---|---|---|---:|---:|---:|---:|---|",
+    ]
+    limit_counts: dict[tuple[str, str, int, str, str], int] = {}
+    for r in results:
+        lines.append(
+            f"| {r['page']} | {r['viewport']} | {r['auth_mode']} | {r['status']} | "
+            f"{r['non_get_api']} | {r['external_hosts']} | {r['api_5xx']} | {r['exceptions']} | `{r['screenshot']}` |"
+        )
+        for item in (r.get("known_limits") or []):
+            key = (
+                str(item.get("page") or ""),
+                str(item.get("path") or ""),
+                int(item.get("status") or 0),
+                str(item.get("reason") or ""),
+                str(item.get("path_line") or ""),
+            )
+            limit_counts[key] = limit_counts.get(key, 0) + 1
+    if limit_counts:
+        lines.append("\n## Known Local Limits（已知本機限制）")
+        for (lim_page, lim_path, lim_status, lim_reason, lim_loc), count in limit_counts.items():
+            lines.append(
+                f"- `{lim_page}` `{lim_path}` HTTP {lim_status} ({count}x) — {lim_reason} (`{lim_loc}`)"
+            )
+    lines.append(f"\n總結論：{verdict}")
+    return redact("\n".join(lines) + "\n")
 
 
 def evaluate_suite_gate(
@@ -923,7 +989,7 @@ def cmd_capture(args: argparse.Namespace, repo: Path, state_dir: Path) -> int:
                 results.append({
                     "page": page, "viewport": vp, "auth_mode": auth_mode, "status": "FAIL",
                     "reasons": [f"capture_failed:{redact(proc.stderr or proc.stdout)[:200]}"],
-                    "non_get_api": 0, "external_hosts": 0, "api_5xx": 0, "exceptions": 1, "screenshot": str(shot_png),
+                    "non_get_api": 0, "external_hosts": 0, "api_5xx": 0, "known_limits": [], "exceptions": 1, "screenshot": str(shot_png),
                 })
                 continue
             rec = json.loads(meta_json.read_text(encoding="utf-8"))
@@ -944,17 +1010,7 @@ def cmd_capture(args: argparse.Namespace, repo: Path, state_dir: Path) -> int:
     else:
         verdict, code = "PASS", 0
 
-    lines = [
-        "| 頁面 | viewport | auth 模式 | 結論 | 非 GET 數 | 外部 host 數 | 5xx 數 | exception 數 | 截圖路徑 |",
-        "|---|---|---|---|---:|---:|---:|---:|---|",
-    ]
-    for r in results:
-        lines.append(
-            f"| {r['page']} | {r['viewport']} | {r['auth_mode']} | {r['status']} | "
-            f"{r['non_get_api']} | {r['external_hosts']} | {r['api_5xx']} | {r['exceptions']} | `{r['screenshot']}` |"
-        )
-    lines.append(f"\n總結論：{verdict}")
-    md = redact("\n".join(lines) + "\n")
+    md = render_capture_markdown(results, verdict)
     payload = {
         "command": "capture",
         "verdict": verdict,

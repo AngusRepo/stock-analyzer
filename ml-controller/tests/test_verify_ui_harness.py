@@ -124,6 +124,9 @@ def test_3_5_derived_wrangler_config_strips_ai_and_pins_local_vars(tmp_path):
 # ── 3.6 argv forbidden list & mandatory --local + --persist-to ────────────────
 def test_3_6_argv_guard_blocks_remote_and_verifies_local_persist_to(tmp_path):
     for bad in (
+        ["wrangler", "dev", "--remote"],
+        ["wrangler", "dev", "--remote=true"],
+        ["wrangler", "d1", "execute", "stockvision-core-db", "--local", "--persist-to", "/x", "--remote", "--command", "SELECT 1"],
         ["wrangler", "d1", "execute", "stockvision-core-db", "--remote", "--command", "SELECT 1"],
         ["wrangler", "secret", "list"],
         ["wrangler", "kv", "key", "put", "k", "v"],
@@ -309,6 +312,55 @@ def test_3_13_capture_rules_fail_on_external_non_get_5xx_exception_and_wrong_aut
 
     bot_unauth = {**base_home, "page": "/bot", "hasAppShell": False, "isUnauthorized": True}
     assert harness.evaluate_capture_page(bot_unauth, auth_mode="no-auth-bypass")["status"] == "PASS"
+
+
+def test_3_13_known_local_limits_move_listed_5xx_and_fail_unlisted_5xx():
+    base_home = {
+        "page": "/", "viewport": "1440x900", "screenshot": "/Volumes/FireCuda/s.png",
+        "requests": [{"method": "GET", "host": "127.0.0.1", "path": "/api/recommendations/daily"}],
+        "apiResponses": [
+            {"path": "/api/recommendations/daily", "status": 500},
+            {"path": "/api/recommendations/daily?date=2026-12-12", "status": 500},
+        ],
+        "exceptions": [], "hasAppShell": True, "isUnauthorized": False,
+    }
+    # Listed ('/', '/api/recommendations/daily', 500) moves to known_limits and allows PASS; report.md lists it verbatim.
+    res = harness.evaluate_capture_page(base_home, auth_mode="auth-bypass")
+    assert res["status"] == "PASS"
+    assert res["api_5xx"] == 0
+    assert len(res["known_limits"]) == 2
+    assert res["known_limits"][0]["path_line"] == "worker/src/lib/tradingConfig.ts:1336"
+    md = harness.render_capture_markdown([res], "PASS")
+    assert "/api/recommendations/daily" in md
+    assert "HTTP 500 (2x)" in md
+    assert "worker/src/lib/tradingConfig.ts:1336" in md
+
+    # Unlisted 5xx on same page MUST still FAIL.
+    unlisted_path = {
+        **base_home,
+        "apiResponses": [
+            {"path": "/api/recommendations/daily", "status": 500},
+            {"path": "/api/market/risk", "status": 500},
+        ],
+    }
+    res_unlisted = harness.evaluate_capture_page(unlisted_path, auth_mode="auth-bypass")
+    assert res_unlisted["status"] == "FAIL"
+    assert res_unlisted["api_5xx"] == 1
+    assert len(res_unlisted["known_limits"]) == 1
+
+    # Wrong page or wrong status code MUST NOT match KNOWN_LOCAL_LIMITS and MUST FAIL.
+    wrong_page = {**base_home, "page": "/obs"}
+    assert harness.evaluate_capture_page(wrong_page, auth_mode="auth-bypass")["status"] == "FAIL"
+    wrong_status = {**base_home, "apiResponses": [{"path": "/api/recommendations/daily", "status": 503}]}
+    assert harness.evaluate_capture_page(wrong_status, auth_mode="auth-bypass")["status"] == "FAIL"
+
+    # Known limit MUST NOT mask external host, non-GET /api, or uncaught exception.
+    with_ext = {**base_home, "requests": [{"method": "GET", "host": "evil.example.com", "path": "/x"}]}
+    assert harness.evaluate_capture_page(with_ext, auth_mode="auth-bypass")["status"] == "FAIL"
+    with_post = {**base_home, "requests": [{"method": "POST", "host": "127.0.0.1", "path": "/api/recommendations/daily"}]}
+    assert harness.evaluate_capture_page(with_post, auth_mode="auth-bypass")["status"] == "FAIL"
+    with_exc = {**base_home, "exceptions": ["ReferenceError: x"]}
+    assert harness.evaluate_capture_page(with_exc, auth_mode="auth-bypass")["status"] == "FAIL"
 
 
 # ── 3.15 static scan & P12 pattern safety ─────────────────────────────────────

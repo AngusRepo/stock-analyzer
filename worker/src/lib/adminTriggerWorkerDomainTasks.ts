@@ -1869,6 +1869,11 @@ export function buildAdminWorkerDomainTaskMap(
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
       })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
+      c.executionCtx.waitUntil((async () => {
+        const { refreshCreditSpreadFree } = await import('./creditSpreadFree')
+        const r = await refreshCreditSpreadFree(c.env)
+        if (r.oas !== 'ok' || r.proxy !== 'ok') console.warn('[credit-free] refresh:', r.reasons.join(','))
+      })().catch((e) => console.warn('[credit-free] refresh failed:', e)))
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')

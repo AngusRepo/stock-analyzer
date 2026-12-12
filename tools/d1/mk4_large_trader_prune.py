@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import date as Date, datetime, timedelta, timezone
+import fnmatch
 import hashlib
 import io
 import json
@@ -41,7 +42,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Iterable
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / 'worker'
@@ -529,6 +530,66 @@ def finlab_raw_rows_legacy(raw_path: Path, *, day: str) -> list[dict]:
     return list(out.values())
 
 
+# Materializer layout between 864f839f (2026-07-01 19:47) and 03fe7328 (2026-07-03 08:55):
+# category = "<contract> / <expiry>" (without option type); 買賣權 stays as a field; last raw row wins.
+PRE_OPTION_TYPE_CATEGORY_ORDER = ('symbol', 'stock_id', 'contract', 'category', 'name')
+PRE_OPTION_TYPE_CATEGORY_COLUMNS = frozenset({'symbol', 'stock_id', 'contract', 'category', 'name', '商品', '契約'})
+PRE_OPTION_TYPE_EXPIRY_COLUMNS = ('到期月份(週別)', 'expiry', 'contract_month', 'month', 'settlement_month')
+
+
+def finlab_raw_rows_pre_option_type(raw_path: Path, *, day: str) -> list[dict]:
+    controller = str(ROOT / 'ml-controller')
+    if controller not in sys.path:
+        sys.path.insert(0, controller)
+    from services.finlab_canonical_materializer import (
+        _clean_text, _coerce_number, _date_value, _first_row_value, _read_parquet, _rows,
+    )
+    skip = {c.lower() for c in LEGACY_DATE_COLUMNS | PRE_OPTION_TYPE_CATEGORY_COLUMNS | set(PRE_OPTION_TYPE_EXPIRY_COLUMNS)} | {'key_date'}
+    out: dict[tuple[str, str], dict] = {}
+    for raw in _rows(_read_parquet(raw_path)):
+        if _date_value(raw) != day:
+            continue
+        category = _clean_text(_first_row_value(raw, PRE_OPTION_TYPE_CATEGORY_ORDER)) or 'market'
+        expiry = _clean_text(_first_row_value(raw, PRE_OPTION_TYPE_EXPIRY_COLUMNS))
+        if expiry:
+            category = f'{category} / {expiry}'
+        for column, value in raw.items():
+            field = str(column).strip()
+            if field.lower() in skip:
+                continue
+            num = _coerce_number(value)
+            text = None if num is not None else _clean_text(value)
+            if num is None and text is None:
+                continue
+            out[(field, category)] = {'field': field, 'category': category, 'value': num, 'text_value': text}
+    return list(out.values())
+
+
+def parse_evidence_runs(specs: list[str] | None, scope_datasets: Iterable[str]) -> dict[str, str]:
+    """Parse `--evidence-run [<dataset-or-glob>=]<run_id>` specs into `{dataset: run_id}`."""
+    datasets = tuple(scope_datasets)
+    overrides: dict[str, str] = {}
+    for raw_spec in specs or ():
+        spec = str(raw_spec).strip()
+        if not spec:
+            raise Abort('bad_evidence_run:empty')
+        if '=' in spec:
+            pattern, run_id = spec.split('=', 1)
+            pattern, run_id = pattern.strip(), run_id.strip()
+        else:
+            pattern, run_id = '*', spec
+        if not pattern or not run_id or '/' in run_id or '..' in run_id or any(ch.isspace() for ch in run_id):
+            raise Abort(f'bad_evidence_run:{spec}')
+        matched = [ds for ds in datasets if fnmatch.fnmatchcase(ds, pattern)]
+        if not matched:
+            raise Abort(f'evidence_run_matched_no_dataset:{spec}')
+        for ds in matched:
+            if ds in overrides and overrides[ds] != run_id:
+                raise Abort(f'evidence_run_conflict:{ds}:{overrides[ds]}!={run_id}')
+            overrides[ds] = run_id
+    return overrides
+
+
 def same_value(a: dict, b: dict) -> bool:
     av, bv = a.get('value'), b.get('value')
     if (av is None) != (bv is None):
@@ -556,12 +617,17 @@ def compare_group(group: list[dict], raw: dict[tuple[str, str], dict]) -> dict:
 
 
 def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: str, storage: Storage | None,
-                     out_dir: Path) -> dict:
-    """Second evidence only: never blocks the export."""
+                     out_dir: Path, *, evidence_runs: dict[str, str] | None = None) -> dict:
+    """Second evidence only: never blocks the export (except explicit invalid --evidence-run misuse)."""
+    overrides = dict(evidence_runs or {})
     if storage is None:
+        if overrides:
+            raise Abort('evidence_run_requires_storage')
         return {'status': 'skipped', 'reason': 'no_storage'}
     result: dict[str, Any] = {'status': 'checked', 'runs': {}, 'matched': 0, 'value_mismatch': 0, 'missing_in_raw': 0,
                               'raw_out_of_scope_not_in_d1': 0, 'mismatch_examples': []}
+    overrides_used: list[dict[str, str]] = []
+    override_extra_oos = 0
     by_run: dict[tuple[str, str], list[dict]] = {}
     for r in rows:
         try:
@@ -574,21 +640,53 @@ def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: s
         key = f'{run}/{dataset}'
         entry: dict[str, Any] = {'object': storage.uri(obj), 'd1_rows': len(group)}
         result['runs'][key] = entry
+        override_run = overrides.get(dataset)
         try:
             data = storage.cat(obj) if run != 'None' else None
         except Abort as error:
+            if override_run:
+                raise Abort(f'evidence_run_lineage_check_failed:{dataset}:{run}:{str(error)[:200]}') from error
             data, entry['error'] = None, str(error)[:300]
+        if override_run and data is not None:
+            raise Abort(f'evidence_run_refused_lineage_raw_exists:{dataset}:{run}')
+        effective_run = run
+        used_override = False
+        if data is None and override_run:
+            used_override = True
+            effective_run = override_run
+            override_obj = FINLAB_RAW.format(run=override_run, dataset=dataset)
+            override_record = {
+                'dataset': dataset,
+                'lineage_run': run,
+                'evidence_run': override_run,
+                'reason': 'lineage_raw_missing',
+            }
+            overrides_used.append(override_record)
+            entry.update(
+                lineage_run=run,
+                lineage_object=storage.uri(obj),
+                lineage_status='raw_missing',
+                object=storage.uri(override_obj),
+                evidence_run_override=override_record,
+            )
+            try:
+                data = storage.cat(override_obj)
+            except Abort as error:
+                data, entry['error'] = None, str(error)[:300]
         if data is None:
             entry['status'] = 'raw_missing'
             result['missing_in_raw'] += len(group)
             continue
-        local = out_dir / 'finlab_raw' / run / f'{dataset}.parquet'
+        local = out_dir / 'finlab_raw' / effective_run / f'{dataset}.parquet'
         local.parent.mkdir(parents=True, exist_ok=True)
         local.write_bytes(data)
         entry.update(raw_bytes=len(data), raw_sha256=sha256_bytes(data))
         try:
-            builders = {'current': lambda: finlab_raw_rows(local, run=run, dataset=dataset, day=day),
-                        'legacy_pre_expiry': lambda: finlab_raw_rows_legacy(local, day=day)}
+            builders = {
+                'current': lambda: finlab_raw_rows(local, run=effective_run, dataset=dataset, day=day),
+                'pre_option_type': lambda: finlab_raw_rows_pre_option_type(local, day=day),
+                'legacy_pre_expiry': lambda: finlab_raw_rows_legacy(local, day=day),
+            }
             compared = {name: compare_group(group, {(x['field'], x['category']): x for x in build()})
                         for name, build in builders.items()}
         except Exception as error:  # noqa: BLE001 - evidence is best effort
@@ -605,6 +703,8 @@ def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: s
                 result['mismatch_examples'].append(example)
         d1_keys = {(r['field'], r['category']) for r in group}
         extra = sum(1 for k in raw if k not in d1_keys and not keep_py(scope, dataset, k[1]))
+        if used_override:
+            override_extra_oos += extra
         entry.update(status='compared', layout=layout, raw_rows_for_date=len(raw), matched=matched,
                      value_mismatch=mismatched, missing_in_raw=missing, raw_out_of_scope_not_in_d1=extra,
                      matched_by_layout={name: c['matched'] for name, c in compared.items()})
@@ -612,14 +712,22 @@ def finlab_raw_check(rows: list[dict], scope: dict[str, tuple[str, ...]], day: s
         result['value_mismatch'] += mismatched
         result['missing_in_raw'] += missing
         result['raw_out_of_scope_not_in_d1'] += extra
+    if overrides_used:
+        result['evidence_run_override'] = overrides_used
     total = len(rows)
-    result['status'] = 'all_matched' if total and result['matched'] == total else ('partial' if result['matched'] else 'unmatched')
+    all_ok = (bool(total) and result['matched'] == total and result['value_mismatch'] == 0
+              and result['missing_in_raw'] == 0 and override_extra_oos == 0)
+    result['status'] = 'all_matched' if all_ok else ('partial' if result['matched'] else 'unmatched')
     return result
 
 
 def export(d1: D1, scope: dict[str, tuple[str, ...]], day: str, out: Path, *, storage: Storage | None,
-           contract: Path = CONTRACT, page: int = EXPORT_PAGE, expect_keep: int | None = None) -> Path:
+           contract: Path = CONTRACT, page: int = EXPORT_PAGE, expect_keep: int | None = None,
+           evidence_runs: list[str] | dict[str, str] | None = None) -> Path:
     day = check_date(day)
+    overrides = parse_evidence_runs(evidence_runs, scope.keys()) if isinstance(evidence_runs, list) else dict(evidence_runs or {})
+    if overrides and storage is None:
+        raise Abort('evidence_run_requires_storage')
     before = preflight(d1, scope, day, expect_keep=expect_keep)
     if not before['delete_rows']:
         raise Abort(f'nothing_to_delete:{day}')
@@ -645,7 +753,7 @@ def export(d1: D1, scope: dict[str, tuple[str, ...]], day: str, out: Path, *, st
     if len(back) != len(rows) or pk_digest(back) != pk_digest(rows) or content_digest(back) != content_digest(rows):
         raise Abort('parquet_readback_mismatch')
     batches = plan_batches(rows)
-    second = finlab_raw_check(rows, scope, day, storage, day_dir)
+    second = finlab_raw_check(rows, scope, day, storage, day_dir, evidence_runs=overrides)
     manifest = {
         'schema_version': SCHEMA_VERSION,
         'created_at': now(),
@@ -675,6 +783,8 @@ def export(d1: D1, scope: dict[str, tuple[str, ...]], day: str, out: Path, *, st
         'queries': d1.log,
         'upload': None,
     }
+    if second.get('evidence_run_override'):
+        manifest['evidence_run_override'] = second['evidence_run_override']
     (day_dir / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding='utf-8')
     return day_dir / 'manifest.json'
 
@@ -988,6 +1098,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--out', required=True)
     p.add_argument('--expect-keep', type=int)
     p.add_argument('--skip-finlab-raw', action='store_true')
+    p.add_argument('--evidence-run', action='append', default=[],
+                   help='override FinLab raw run ONLY when lineage raw is raw_missing: [<dataset-or-glob>=]<run_id>')
     p = sub.add_parser('upload')
     p.add_argument('--manifest', required=True)
     p.add_argument('--dry-run', action='store_true')
@@ -1017,11 +1129,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == 'export':
             storage = None if args.skip_finlab_raw else make_storage(args, required=False)
             path = export(make_d1(args), scope, args.date, Path(args.out), storage=storage, contract=Path(args.contract),
-                          expect_keep=args.expect_keep)
+                          expect_keep=args.expect_keep, evidence_runs=args.evidence_run)
             m = json.loads(path.read_text(encoding='utf-8'))
             result = {'manifest': str(path), 'rows': m['rows'], 'rows_by_dataset': m['rows_by_dataset'],
                       'keep_by_dataset': m['keep_by_dataset'], 'parquet': m['parquet'], 'batches': len(m['batches']),
                       'confirm_phrase': m['confirm_phrase'], 'finlab_raw_evidence_status': m['finlab_raw_evidence']['status']}
+            if m.get('evidence_run_override'):
+                result['evidence_run_override'] = m['evidence_run_override']
         elif args.cmd == 'upload':
             result = upload(Path(args.manifest), make_storage(args, required=True), dry_run=args.dry_run)
         elif args.cmd == 'delete':

@@ -31,7 +31,7 @@ export function l4NativeFixture() {
   }
   const cfg=withR33LossGuard(withSwingExit(buildChampionTradingConfig({position:{maxPositions:5}})))
   const kvs=new Map([['trading:config',JSON.stringify(cfg)]])
-  const kv:any={get:async(k:string,type?:string)=>{const v=kvs.get(k) ?? null;return type==='json' && v!==null?JSON.parse(v):v},put:async(k:string,v:string)=>{kvs.set(k,v)},delete:async(k:string)=>{kvs.delete(k)}}
+  const kv:any={get:async(k:string,type?:string)=>{const v=kvs.get(k) ?? null;return type==='json' && v!==null?JSON.parse(v):v},put:async(k:string,v:string)=>{kvs.set(k,v)},delete:async(k:string)=>{kvs.delete(k)},list:async(opts?:{prefix?:string})=>({keys:[...kvs.keys()].filter(k=>!opts?.prefix||k.startsWith(opts.prefix)).map(name=>({name})),list_complete:true})}
   const env:any={DB:dbs.core,KV:kv,MULTI_D1_ACTIVE_DOMAINS:domains.join(','),MULTI_D1_STRICT:'true'}
   const artifacts=new Map<string,string>()
   env.ARTIFACTS={put:async(key:string,body:string)=>{artifacts.set(key,body)},get:async(key:string)=>artifacts.has(key)?{text:async()=>artifacts.get(key)}:null}

@@ -915,25 +915,34 @@ const FORMATTERS: Record<string, Formatter> = {
 
   'storage-capacity-report': (p) => {
     if (!/^storage_capacity_report /.test(p.raw)) return undefined
-    type Domain = { domain: string; role?: string; judged?: boolean; days_to_90pct?: number; alert?: boolean }
+    type Domain = { domain: string; role?: string; judged?: boolean; days_to_90pct?: number | null; trading_nights_to_90pct?: number | null; alert?: boolean }
     type Capacity = { domain: string; role?: string; utilization_pct?: number; status?: string }
-    type OldRunway = { domain: string; utilization_pct?: number; forecast_status?: string; projected_days_to_critical_90pct?: number }
+    type OldRunway = { domain: string; utilization_pct?: number; forecast_status?: string; projected_days_to_critical_90pct?: number; projected_trading_nights_to_critical_90pct?: number | null; runway_unit?: string }
     const health = json<{
       healthy?: boolean; capacity_runway?: OldRunway[]; capacity_runway_alert_days?: number; capacity_runway_alert_domains?: string[]
     }>(p.map.get('health'))
     const d1 = json<Capacity[]>(p.map.get('d1'))
     // 11/24 前的舊版報告沒有 runway=，容量跑道放在 health.capacity_runway；當時還沒有凍結舊庫的 role，全部列入判定
-    const runway = json<{ alert_days?: number; alert_domains?: string[]; domains?: Domain[] }>(p.map.get('runway'))
+    const runway = json<{ alert_days?: number; runway_unit?: string; alert_domains?: string[]; domains?: Domain[] }>(p.map.get('runway'))
       ?? (Array.isArray(health?.capacity_runway) ? {
         alert_days: health!.capacity_runway_alert_days,
+        runway_unit: health!.capacity_runway!.some((d) => d.runway_unit === 'trading_nights') ? 'trading_nights' : undefined,
         alert_domains: health!.capacity_runway_alert_domains,
         domains: health!.capacity_runway!
           .filter((d) => d.forecast_status === 'ready' && Number(d.utilization_pct) < 90)
-          .map((d) => ({ domain: d.domain, judged: true, days_to_90pct: d.projected_days_to_critical_90pct })),
+          .map((d) => ({
+            domain: d.domain,
+            judged: true,
+            days_to_90pct: d.projected_days_to_critical_90pct,
+            trading_nights_to_90pct: d.projected_trading_nights_to_critical_90pct,
+          })),
       } : undefined)
     if (!runway?.domains) return undefined
+    const tradingNights = runway.runway_unit === 'trading_nights'
+    const unit = tradingNights ? '個交易夜' : '天'
+    const remaining = (d: Domain) => tradingNights ? (d.trading_nights_to_90pct ?? d.days_to_90pct) : d.days_to_90pct
     const judged = runway.domains.filter((d) => d.judged)
-    const nearest = [...judged].sort((a, b) => Number(a.days_to_90pct) - Number(b.days_to_90pct)).slice(0, 2)
+    const nearest = [...judged].sort((a, b) => Number(remaining(a)) - Number(remaining(b))).slice(0, 2)
     const alerts = runway.alert_domains ?? []
     const frozen = (d1 ?? []).filter((d) => d.role === 'frozen_rollback_source')
     const warned = (d1 ?? []).filter((d) => d.role !== 'frozen_rollback_source' && ['warning', 'drain', 'critical'].includes(d.status ?? ''))
@@ -942,10 +951,10 @@ const FORMATTERS: Record<string, Formatter> = {
     return join(
       `儲存容量報告（${p.map.get('observed_date')}）`,
       alerts.length
-        ? `注意：${alerts.join('、')} 將在 ${runway.alert_days ?? 30} 天內達 90%`
-        : `${judged.length} 個使用中 D1 皆無 ${runway.alert_days ?? 30} 天內達 90% 的告警`,
+        ? `注意：${alerts.join('、')} 將在 ${runway.alert_days ?? 30} ${unit}內達 90%`
+        : `${judged.length} 個使用中 D1 皆無 ${runway.alert_days ?? 30} ${unit}內達 90% 的告警`,
       warned.length > 0 && `注意：${warned.map((d) => `${d.domain} ${pct(d)} ${level(d)}`).join('、')}`,
-      nearest.length > 0 && `最接近 90% 的是 ${nearest.map((d) => `${d.domain}（約 ${n(d.days_to_90pct)} 天）`).join('、')}`,
+      nearest.length > 0 && `最接近 90% 的是 ${nearest.map((d) => `${d.domain}（約 ${n(remaining(d))} ${unit}）`).join('、')}`,
       health && `儲存健康檢查${health.healthy ? '正常' : '異常'}`,
       frozen.length > 0 && `凍結的 ${frozen.map((d) => `${d.domain} 庫使用率 ${pct(d)}`).join('、')}（不列入判定）`,
     )
@@ -1414,7 +1423,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     const raw = p.raw
     if (/^awaiting_premarket l3_sealed=true cloud_compute_stopped=true(?: run_id=\S+)?$/.test(raw)) return SEALED_SENTENCE
     const replay = /\brun_scope=historical_replay\b/.test(raw) ? '，歷史重播' : ''
-    let m = /^evening-chain durable DAG complete date=(\S+) run_id=\S+ stages=(\d+) strategy_learning=success dataset_snapshot=success active8_oof_daily=success historical_excluded=(\S+)/.exec(raw)
+    let m = /^evening-chain durable DAG complete date=(\S+) run_id=\S+ stages=(\d+) strategy_learning=success dataset_snapshot=success active8_oof_daily=success historical_excluded=([^\s;]+)/.exec(raw)
     if (m) {
       const excluded = none(m[3]) ? [] : m[3].split(',')
       const marketDrain = /market_storage_drain=([0-9.]+)% market_runway_trading_nights_to_90pct=(\d+|unknown)/.exec(raw)

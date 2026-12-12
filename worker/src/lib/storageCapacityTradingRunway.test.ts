@@ -336,12 +336,68 @@ test('A-4 evening-chain MARKET drain summary note: silent below 75%, carries run
   assert.equal(drain76.note, '; market_storage_drain=76.00% market_runway_trading_nights_to_90pct=70')
   assert.equal(paged.length, 0)
 
-  // Zh summary for evening-chain DAG complete carries MARKET drain runway
+  // Zh summary for evening-chain DAG complete carries MARKET drain runway and MUST NOT misparse "none;" as excluded (PR #591 F1)
   const eveningZh = schedulerSummaryZh(
     'evening-chain',
     `evening-chain durable DAG complete date=2026-12-11 run_id=r1 stages=5 strategy_learning=success dataset_snapshot=success active8_oof_daily=success historical_excluded=none${drain76.note}`,
   )
   assert.match(String(eveningZh), /MARKET 容量 76\.00%（清理區間），距 90% 約 70 個交易夜/)
+  assert.doesNotMatch(String(eveningZh), /正式證據排除/, 'historical_excluded=none; must not produce a bogus exclusion clause')
+
+  const eveningZhWithExclusion = schedulerSummaryZh(
+    'evening-chain',
+    `evening-chain durable DAG complete date=2026-12-11 run_id=r1 stages=5 strategy_learning=success dataset_snapshot=success active8_oof_daily=success historical_excluded=2026-10-27${drain76.note}`,
+  )
+  assert.match(String(eveningZhWithExclusion), /正式證據排除 1 日（2026-10-27）/)
+  assert.doesNotMatch(String(eveningZhWithExclusion), /2026-10-27;/)
+  assert.match(String(eveningZhWithExclusion), /MARKET 容量 76\.00%（清理區間），距 90% 約 70 個交易夜/)
+
+  // PR #591 F2: storage-capacity-report Zh summary renders 個交易夜 when runway_unit === 'trading_nights' (both alert & no-alert) and keeps 天 for legacy
+  const tradingRunwayPayload = JSON.stringify({
+    alert_days: 30,
+    runway_unit: 'trading_nights',
+    alert_domains: ['learning'],
+    domains: [
+      { domain: 'learning', role: 'live', judged: true, days_to_90pct: 19, trading_nights_to_90pct: 19, alert: true },
+      { domain: 'market', role: 'live', judged: true, days_to_90pct: 63, trading_nights_to_90pct: 63, alert: false },
+    ],
+  })
+  const capReportAlertZh = schedulerSummaryZh(
+    'storage-capacity-report',
+    `storage_capacity_report observed_date=2026-12-12 runway=${tradingRunwayPayload}`,
+  )
+  assert.match(String(capReportAlertZh), /注意：learning 將在 30 個交易夜內達 90%/)
+  assert.match(String(capReportAlertZh), /最接近 90% 的是 learning（約 19 個交易夜）、market（約 63 個交易夜）/)
+  assert.doesNotMatch(String(capReportAlertZh), /30 天內|19 天|63 天/)
+
+  const tradingRunwayOkPayload = JSON.stringify({
+    alert_days: 30,
+    runway_unit: 'trading_nights',
+    alert_domains: [],
+    domains: [
+      { domain: 'market', role: 'live', judged: true, days_to_90pct: 63, trading_nights_to_90pct: 63, alert: false },
+    ],
+  })
+  const capReportOkZh = schedulerSummaryZh(
+    'storage-capacity-report',
+    `storage_capacity_report observed_date=2026-12-12 runway=${tradingRunwayOkPayload}`,
+  )
+  assert.match(String(capReportOkZh), /1 個使用中 D1 皆無 30 個交易夜內達 90% 的告警/)
+  assert.match(String(capReportOkZh), /market（約 63 個交易夜）/)
+
+  const legacyRunwayPayload = JSON.stringify({
+    alert_days: 30,
+    alert_domains: ['learning'],
+    domains: [
+      { domain: 'learning', role: 'live', judged: true, days_to_90pct: 19, alert: true },
+    ],
+  })
+  const capReportLegacyZh = schedulerSummaryZh(
+    'storage-capacity-report',
+    `storage_capacity_report observed_date=2026-12-12 runway=${legacyRunwayPayload}`,
+  )
+  assert.match(String(capReportLegacyZh), /將在 30 天內達 90%/)
+  assert.match(String(capReportLegacyZh), /learning（約 19 天）/)
 
   // MARKET 84.2% (+20 MB/night -> 29 trading nights < 30): note + 1x/day push to Wei
   const market842 = makeMockDb({ sizeAfter: 8_420_000_000 })

@@ -948,9 +948,8 @@ function isFailureSummary(value: string): boolean {
     normalized.includes('http')
 }
 
-function optunaTriggerSource(reason: string): 'regime_change' | 'risk_anomaly' | 'manual_research' | 'queue' {
+function optunaTriggerSource(reason: string): 'regime_change' | 'manual_research' | 'queue' {
   if (reason === 'regime_shift') return 'regime_change'
-  if (reason === 'sharpe_rolling' || reason === 'dd_spike') return 'risk_anomaly'
   if (reason === 'manual') return 'manual_research'
   return 'queue'
 }

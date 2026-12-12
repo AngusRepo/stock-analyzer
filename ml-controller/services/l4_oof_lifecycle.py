@@ -1,5 +1,6 @@
 """Retain native L3 OOF/full-fit cadence without old EV/Fusion materializers."""
 from .formal_feature_contract import PROFILES131, EXO131_PROFILE
+import asyncio
 import json
 from services.l4_distribution import digest
 
@@ -50,56 +51,57 @@ def persist_base_index(*,manifest,predictions,client,dry_run):
     return {'status':'ready',**receipt}
 
 
-async def materialize_native_base(*,manifest_path,cohort_id,as_of,cadence,dry_run,dispatch_full_fit,poll_only,bucket,client,calendar=None,model_family=None):
-    from services.active8_oof_cohort_materializer import load_verified_oof_manifest,load_oof_prediction_rows
-    from routers.walk_forward import dispatch_oof_full_fit_training,_materialize_nav_with_reviews
-    manifest,_=load_verified_oof_manifest(manifest_path,bucket=bucket,require_formal_lineage=True)
-    if manifest['cohort_id']!=cohort_id:raise ValueError('l4_native_base_manifest_mismatch')
+def _prepare_native_base_sync(*, manifest_path, cohort_id, cadence, dry_run, bucket, client):
+    from services.active8_oof_cohort_materializer import load_verified_oof_manifest, load_oof_prediction_rows
+    manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
+    if manifest['cohort_id'] != cohort_id:
+        raise ValueError('l4_native_base_manifest_mismatch')
     if cadence in ('weekly', 'monthly'):
         from services.training_source_preflight import require_oof_training_sources
         require_oof_training_sources(bucket, manifest)
     from services.l4_oof_index_receipt import reuse_index, seal_index
     index = None if dry_run else reuse_index(manifest, bucket, client)
     if index is None:
-        predictions=load_oof_prediction_rows(manifest,bucket=bucket)
-        index=persist_base_index(manifest=manifest,predictions=predictions,client=client,dry_run=dry_run)
+        predictions = load_oof_prediction_rows(manifest, bucket=bucket)
+        index = persist_base_index(manifest=manifest, predictions=predictions, client=client, dry_run=dry_run)
         del predictions
         if not dry_run:
             seal_index(manifest, index, bucket, client)
-    full_fit={'status':'not_requested','retry_required':False}
-    if dispatch_full_fit and not dry_run:
-        full_fit=await dispatch_oof_full_fit_training(manifest=manifest,knowledge_cutoff_date=as_of,
-            bucket=bucket,lifecycle_cadence=cadence,allow_new_dispatch=not poll_only)
+    return manifest, index
+
+
+def _finalize_native_base_sync(*, manifest, index, full_fit, cohort_id, as_of, cadence, dry_run, bucket, client, calendar, model_family):
+    from routers.walk_forward import _materialize_nav_with_reviews
     # Training closure attests saved candidates. Model qualification and the
     # paired L3/L4 release govern publication; daily NAV remains accounting.
     nav = ({'status': 'not_requested', 'owner': 'daily_nav',
             'reason': 'training_candidate_does_not_require_account_nav',
             'accounting_verified': False, 'promotion_allowed': False}
            if cadence in ('weekly', 'monthly') else
-           None if dry_run else _materialize_nav_with_reviews(business_date=as_of,learning_client=client))
-    refresh=None
-    if cadence in ('weekly','monthly') and not dry_run and not full_fit.get('retry_required'):
+           None if dry_run else _materialize_nav_with_reviews(business_date=as_of, learning_client=client))
+    refresh = None
+    if cadence in ('weekly', 'monthly') and not dry_run and not full_fit.get('retry_required'):
         from scripts.l4_distribution_refresh_job import execute
-        registry=full_fit.get('release_registry') or {}
-        target=(registry.get('ensemble_candidate') or {}).get('artifact_id')
+        registry = full_fit.get('release_registry') or {}
+        target = (registry.get('ensemble_candidate') or {}).get('artifact_id')
         if not target:
-            refresh={'status':'awaiting_l3_candidate','promoted':False,'reason':'full_fit_has_no_usable_ensemble_candidate'}
+            refresh = {'status': 'awaiting_l3_candidate', 'promoted': False, 'reason': 'full_fit_has_no_usable_ensemble_candidate'}
         else:
             from services.active8_release_model_profiles import TIMEXER_EXO_PROFILE_SCHEMA
             options = {'strategy_role': 'B'} if manifest.get('model_profile_schema_version') in (TIMEXER_EXO_PROFILE_SCHEMA, EXO131_PROFILE) else {}
-            family_binding={}
-            if options.get('strategy_role')=='B' and model_family is not None:
-                if model_family not in ('full_mlp_median','tabpack','tabpack_median16','tabpack_r2'):
+            family_binding = {}
+            if options.get('strategy_role') == 'B' and model_family is not None:
+                if model_family not in ('full_mlp_median', 'tabpack', 'tabpack_median16', 'tabpack_r2'):
                     raise ValueError('l4_oof_model_family_invalid')
-                options['model_family']=model_family
-                if model_family in ('full_mlp_median','tabpack_median16','tabpack_r2'):
-                    family_binding={'model_family':model_family}
+                options['model_family'] = model_family
+                if model_family in ('full_mlp_median', 'tabpack_median16', 'tabpack_r2'):
+                    family_binding = {'model_family': model_family}
             binding = None
             if cadence == 'monthly' and options.get('strategy_role') == 'B':
                 import os
                 binding = bucket.blob('l4_distribution/monthly_candidate_bindings/' + digest({
-                    'cohort_id':cohort_id, 'manifest_checksum':manifest['manifest_checksum'],
-                    'as_of':as_of, 'target_l3_artifact_id':target,**family_binding}) + '.json')
+                    'cohort_id': cohort_id, 'manifest_checksum': manifest['manifest_checksum'],
+                    'as_of': as_of, 'target_l3_artifact_id': target, **family_binding}) + '.json')
                 recovery_key = os.environ.get('OOF_COMPLETED_L4_RUN_KEY')
                 if binding.exists():
                     bound = json.loads(binding.download_as_bytes())
@@ -108,36 +110,68 @@ async def materialize_native_base(*,manifest_path,cohort_id,as_of,cadence,dry_ru
                     recovery_key = bound['run_key']
                 if recovery_key:
                     options['completed_run_key'] = recovery_key
-            refresh=execute(as_of=as_of,cadence=cadence,target_l3_artifact_id=target,**options)
+            refresh = execute(as_of=as_of, cadence=cadence, target_l3_artifact_id=target, **options)
             if binding is not None and refresh.get('status') == 'validated':
-                bound = {'run_key':refresh['run_key'], 'artifact_checksum':refresh['artifact_checksum']}
+                bound = {'run_key': refresh['run_key'], 'artifact_checksum': refresh['artifact_checksum']}
                 if not binding.exists():
-                    binding.upload_from_string(json.dumps(bound,sort_keys=True), content_type='application/json', if_generation_match=0)
+                    binding.upload_from_string(json.dumps(bound, sort_keys=True), content_type='application/json', if_generation_match=0)
                 if json.loads(binding.download_as_bytes()) != bound:
                     raise ValueError('monthly_candidate_binding_readback_failed')
     refresh_status = (refresh or {}).get('status')
     pending = bool(full_fit.get('retry_required')) or refresh_status in ('pending', 'awaiting_l3_candidate')
     failed = refresh_status == 'failed'
-    result={'status':'dry_run' if dry_run else 'failed' if failed else 'pending' if pending else 'materialized',
-        'dependency_retry_required':pending and not failed,'calendar':calendar or {},
-        'cadence':cadence,'knowledge_cutoff_date':as_of,'materialization_owner':'native_l3_new_l4',
-        'cohort_id':cohort_id,'persistence':index,'full_fit_dispatch':full_fit,
-        'full_fit_retry_required':bool(full_fit.get('retry_required')),'paired_nav_maturity':nav,
-        **({'reason':(refresh or {}).get('reason') or 'awaiting_l4_candidate'} if pending or failed else {}),
-        'l4_distribution_refresh':refresh,'promoted':False,'promotion_allowed':False,
-        'promotion_reason':'paired_l3_l4_paper_release_required',
-        'physical_prediction_coverage':{'date_count':index['prediction_dates'],'min_date':index['min_date'],
-            'max_date':index['max_date'],'base_max_date':index['max_date'],
-            'manifest_declared_end_date':manifest.get('end_date'),'declared_end_matches_physical':index['max_date']==manifest.get('end_date')}}
+    result = {'status': 'dry_run' if dry_run else 'failed' if failed else 'pending' if pending else 'materialized',
+        'dependency_retry_required': pending and not failed, 'calendar': calendar or {},
+        'cadence': cadence, 'knowledge_cutoff_date': as_of, 'materialization_owner': 'native_l3_new_l4',
+        'cohort_id': cohort_id, 'persistence': index, 'full_fit_dispatch': full_fit,
+        'full_fit_retry_required': bool(full_fit.get('retry_required')), 'paired_nav_maturity': nav,
+        **({'reason': (refresh or {}).get('reason') or 'awaiting_l4_candidate'} if pending or failed else {}),
+        'l4_distribution_refresh': refresh, 'promoted': False, 'promotion_allowed': False,
+        'promotion_reason': 'paired_l3_l4_paper_release_required',
+        'physical_prediction_coverage': {'date_count': index['prediction_dates'], 'min_date': index['min_date'],
+            'max_date': index['max_date'], 'base_max_date': index['max_date'],
+            'manifest_declared_end_date': manifest.get('end_date'), 'declared_end_matches_physical': index['max_date'] == manifest.get('end_date')}}
     if not dry_run and cadence == 'monthly' and result['status'] == 'materialized':
         from services.l4_monthly_closure import seal
         result['monthly_training_closure'] = seal(result, manifest, bucket, client)
     if not dry_run:
-        key='l4_distribution/native_base_receipts/'+digest(result)+'.json'
-        blob=bucket.blob(key)
-        if not blob.exists():blob.upload_from_string(json.dumps(result,sort_keys=True),content_type='application/json',if_generation_match=0)
-        result['receipt_path']=key
+        key = 'l4_distribution/native_base_receipts/' + digest(result) + '.json'
+        blob = bucket.blob(key)
+        if not blob.exists():
+            blob.upload_from_string(json.dumps(result, sort_keys=True), content_type='application/json', if_generation_match=0)
+        result['receipt_path'] = key
     return result
+
+
+async def materialize_native_base(*,manifest_path,cohort_id,as_of,cadence,dry_run,dispatch_full_fit,poll_only,bucket,client,calendar=None,model_family=None):
+    from routers.walk_forward import dispatch_oof_full_fit_training
+    manifest, index = await asyncio.to_thread(
+        _prepare_native_base_sync,
+        manifest_path=manifest_path,
+        cohort_id=cohort_id,
+        cadence=cadence,
+        dry_run=dry_run,
+        bucket=bucket,
+        client=client,
+    )
+    full_fit={'status':'not_requested','retry_required':False}
+    if dispatch_full_fit and not dry_run:
+        full_fit=await dispatch_oof_full_fit_training(manifest=manifest,knowledge_cutoff_date=as_of,
+            bucket=bucket,lifecycle_cadence=cadence,allow_new_dispatch=not poll_only)
+    return await asyncio.to_thread(
+        _finalize_native_base_sync,
+        manifest=manifest,
+        index=index,
+        full_fit=full_fit,
+        cohort_id=cohort_id,
+        as_of=as_of,
+        cadence=cadence,
+        dry_run=dry_run,
+        bucket=bucket,
+        client=client,
+        calendar=calendar,
+        model_family=model_family,
+    )
 
 
 class L4DailyPlanPending(ValueError):

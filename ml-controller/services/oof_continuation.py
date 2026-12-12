@@ -21,19 +21,28 @@ def continuation_limit(result):
     return FAILURE_MAX_ATTEMPTS
 
 
-async def probe_exact_cohort_wait(bucket, cohort_id):
-    """Never replace a running call or count a failed call as healthy waiting."""
+def _read_dispatch_call_id(bucket, cohort_id):
     import json
-    from services.modal_client import probe_modal_function_call
     blob = bucket.blob(f'walk_forward/oof_cohorts/{cohort_id}/dispatch.json')
     if not blob.exists():
-        return {}
+        return None
     dispatch = json.loads(blob.download_as_text())
-    call_id = dispatch.get('function_call_id')
+    return dispatch.get('function_call_id') or None
+
+
+def _cohort_manifest_exists(bucket, cohort_id) -> bool:
+    return bool(bucket.blob(f'walk_forward/oof_cohorts/{cohort_id}/manifest.json').exists())
+
+
+async def probe_exact_cohort_wait(bucket, cohort_id):
+    """Never replace a running call or count a failed call as healthy waiting."""
+    import asyncio
+    from services.modal_client import probe_modal_function_call
+    call_id = await asyncio.to_thread(_read_dispatch_call_id, bucket, cohort_id)
     if not call_id:
         return {}
     probe = await probe_modal_function_call(call_id)
-    if probe.get('status') == 'completed' and bucket.blob(f'walk_forward/oof_cohorts/{cohort_id}/manifest.json').exists():
+    if probe.get('status') == 'completed' and await asyncio.to_thread(_cohort_manifest_exists, bucket, cohort_id):
         return {'manifest_published': True}
     if probe.get('status') in ('failed', 'completed'):
         raise ValueError('oof_exact_cohort_terminal_without_ready_manifest:' + probe['status'])

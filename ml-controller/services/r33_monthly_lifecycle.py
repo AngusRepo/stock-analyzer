@@ -543,24 +543,18 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
     from services import r33_calibration_job, r33_oof_checks, r33_roster_selection
     from services.pit_certification import verify_bound_receipt
 
-    manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
-    # A cohort trained under an earlier training roster (the 2026-12 seven-family cohort) still resumes: its
-    # model_set is any cohort training model_set; a new cohort's walk-forward trains R33_MODELS.
-    if (manifest["cohort_id"] != cohort_id or tuple(manifest.get("model_set") or ()) not in R33_COHORT_MODEL_SETS
-            or int(manifest.get("test_window_days") or 0) != R33_OOF_TEST_SESSIONS):
-        raise ValueError("r33_manifest_contract_invalid")
-    require_oof_training_sources(bucket, manifest)
-
     loaded: dict[str, Any] = {}
+    state: dict[str, Any] = {}
 
     def predictions() -> list[dict]:
         if "predictions" not in loaded:
-            loaded["predictions"] = load_oof_prediction_rows(manifest, bucket=bucket)
+            loaded["predictions"] = load_oof_prediction_rows(state["manifest"], bucket=bucket)
         return loaded["predictions"]
 
     def inputs() -> dict:
         # Loaded at most once per job and only when a step still needs the OOF rows.
         if "oof" not in loaded:
+            manifest = state["manifest"]
             dates = sorted({row["prediction_date"] for row in predictions()})
             prices, price_receipt = load_raw_open_close(bucket, manifest["sequence_gcs_prefix"], start=dates[0])
             if ops_query is None:
@@ -578,212 +572,281 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                           price_receipt=price_receipt, attestations=attestations, oof=oof)
         return loaded
 
-    index = None if dry_run else reuse_index(manifest, bucket, client)
-    if index is None:
-        index = persist_base_index(manifest=manifest, predictions=predictions(),
-                                   client=client, dry_run=dry_run)
-        if not dry_run:
-            seal_index(manifest, index, bucket, client)
-    base.update(persistence=index, physical_prediction_coverage=_coverage(index, manifest))
-    if dry_run:
-        return {**base, "status": "dry_run"}
-    # Read before any sealed step, so a missing discount factor stops the run before the full-fit.
-    calibration_cost = calibration_round_trip_cost()
+    def _phase1_prepare_and_read_selection() -> dict | None:
+        manifest, _ = load_verified_oof_manifest(manifest_path, bucket=bucket, require_formal_lineage=True)
+        # A cohort trained under an earlier training roster (the 2026-12 seven-family cohort) still resumes: its
+        # model_set is any cohort training model_set; a new cohort's walk-forward trains R33_MODELS.
+        if (manifest["cohort_id"] != cohort_id or tuple(manifest.get("model_set") or ()) not in R33_COHORT_MODEL_SETS
+                or int(manifest.get("test_window_days") or 0) != R33_OOF_TEST_SESSIONS):
+            raise ValueError("r33_manifest_contract_invalid")
+        require_oof_training_sources(bucket, manifest)
+        state["manifest"] = manifest
 
-    prefix = f"{BUNDLE_PREFIX}/{cohort_id}"
-    selection_blob = bucket.blob(prefix + "/roster_selection.json")
-    if learning_client is None:
-        from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
-        learning_client = client_proxy_for_domain(D1DataDomain.LEARNING)
-    learning_query, learning_execute = learning_client.query, learning_client.execute
-    if selection_blob.exists():
-        selection, selection_checksum = _read(selection_blob)
-    else:
-        # The block precheck answers for the full-fit's last signal date; without it nothing can run,
-        # so the run stops before anything is sealed.
-        through = str((calendar or {}).get("mature_max_date") or "")[:10]
-        if len(through) != 10:
-            return {**base, "status": "failed", "reason": "r33_mature_max_date_missing",
-                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
-                    "training_dispatched": False}
-        precheck = await challenger_block_precheck(manifest, through=through, bucket_name=str(getattr(bucket, "name", "") or ""))
+        index = None if dry_run else reuse_index(manifest, bucket, client)
+        if index is None:
+            index = persist_base_index(manifest=manifest, predictions=predictions(),
+                                       client=client, dry_run=dry_run)
+            if not dry_run:
+                seal_index(manifest, index, bucket, client)
+        base.update(persistence=index, physical_prediction_coverage=_coverage(index, manifest))
+        if dry_run:
+            return {**base, "status": "dry_run"}
+        # Read before any sealed step, so a missing discount factor stops the run before the full-fit.
+        state["calibration_cost"] = calibration_round_trip_cost()
+
+        prefix = f"{BUNDLE_PREFIX}/{cohort_id}"
+        state["prefix"] = prefix
+        selection_blob = bucket.blob(prefix + "/roster_selection.json")
+        state["selection_blob"] = selection_blob
+        lc = learning_client
+        if lc is None:
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+            lc = client_proxy_for_domain(D1DataDomain.LEARNING)
+        state["learning_query"] = lc.query
+        state["learning_execute"] = lc.execute
+        if selection_blob.exists():
+            state["selection"], state["selection_checksum"] = _read(selection_blob)
+        else:
+            # The block precheck answers for the full-fit's last signal date; without it nothing can run,
+            # so the run stops before anything is sealed.
+            through = str((calendar or {}).get("mature_max_date") or "")[:10]
+            if len(through) != 10:
+                return {**base, "status": "failed", "reason": "r33_mature_max_date_missing",
+                        "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
+                        "training_dispatched": False}
+            state["need_precheck_through"] = through
+        return None
+
+    early = await asyncio.to_thread(_phase1_prepare_and_read_selection)
+    if early is not None:
+        return early
+
+    precheck: dict[str, Any] | None = None
+    if "need_precheck_through" in state:
+        precheck = await challenger_block_precheck(
+            state["manifest"],
+            through=state["need_precheck_through"],
+            bucket_name=str(getattr(bucket, "name", "") or ""),
+        )
         if precheck["status"] != "ok":
             # Not an answer about the prep (Wei 11/29): nothing is sealed or dispatched, the job ends in
             # error (r33_monthly_candidate_failed:r33_block_precheck_unavailable), and the rerun prechecks again.
             return {**base, "status": "failed", "reason": BLOCK_PRECHECK_UNAVAILABLE, "block_precheck": precheck,
                     "full_fit_dispatch": {"status": "not_dispatched", "reason": BLOCK_PRECHECK_UNAVAILABLE},
                     "training_dispatched": False}
-        gate_cost = gate_round_trip_cost()
-        data = inputs()
-        receipt = r33_roster_selection.select_roster(
-            oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
-            # The cohort's own families (its model_set) and the allow-listed challengers.
-            candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
-            seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
-            serving=r33_roster_selection.serving_snapshot(learning_query),
-            block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
-        receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
-                       manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
-                       inputs=r33_roster_selection.receipt_inputs(
-                           manifest=manifest, oof=data["oof"], attestations=data["attestations"],
-                           pool_receipt=data["pool_receipt"], gate_cost=gate_cost,
-                           challenger_rows_read=data["challenger_rows"][0], challenger_rows_dropped=data["challenger_rows"][1]))
-        from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS
-        gaps = r33_roster_selection.release_evidence_gaps(manifest=manifest, models=receipt["selected"],
-                                                          min_folds=OOF_PROMOTION_MIN_FOLDS)
-        if gaps:
-            # S cannot be full-fit without this evidence: nothing is sealed, so the cohort can be rebuilt.
-            return {**base, "status": "failed", "reason": "r33_release_evidence_missing", "release_evidence_gaps": gaps,
-                    # What would have been sealed (its sha256 equals the receipt checksum a seal would record).
-                    "unsealed_selection": {"selected": receipt["selected"], "receipt_sha256": hashlib.sha256(
-                        _canonical(receipt).encode("utf-8")).hexdigest(), "inputs": receipt["inputs"]},
-                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_release_evidence_missing"},
+
+    def _phase2_select_and_check_oof() -> dict | None:
+        manifest = state["manifest"]
+        prefix = state["prefix"]
+        selection_blob = state["selection_blob"]
+        learning_query = state["learning_query"]
+        learning_execute = state["learning_execute"]
+
+        if precheck is not None:
+            gate_cost = gate_round_trip_cost()
+            data = inputs()
+            receipt = r33_roster_selection.select_roster(
+                oof=data["oof"], pool_by_date=data["pool"], attestations=data["attestations"],
+                # The cohort's own families (its model_set) and the allow-listed challengers.
+                candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
+                seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
+                serving=r33_roster_selection.serving_snapshot(learning_query),
+                block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
+            receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
+                           manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
+                           inputs=r33_roster_selection.receipt_inputs(
+                               manifest=manifest, oof=data["oof"], attestations=data["attestations"],
+                               pool_receipt=data["pool_receipt"], gate_cost=gate_cost,
+                               challenger_rows_read=data["challenger_rows"][0], challenger_rows_dropped=data["challenger_rows"][1]))
+            from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS
+            gaps = r33_roster_selection.release_evidence_gaps(manifest=manifest, models=receipt["selected"],
+                                                              min_folds=OOF_PROMOTION_MIN_FOLDS)
+            if gaps:
+                # S cannot be full-fit without this evidence: nothing is sealed, so the cohort can be rebuilt.
+                return {**base, "status": "failed", "reason": "r33_release_evidence_missing", "release_evidence_gaps": gaps,
+                        # What would have been sealed (its sha256 equals the receipt checksum a seal would record).
+                        "unsealed_selection": {"selected": receipt["selected"], "receipt_sha256": hashlib.sha256(
+                            _canonical(receipt).encode("utf-8")).hexdigest(), "inputs": receipt["inputs"]},
+                        "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_release_evidence_missing"},
+                        "training_dispatched": False}
+            state["selection"], state["selection_checksum"] = _write_once(selection_blob, receipt)
+
+        selection = state["selection"]
+        selection_checksum = state["selection_checksum"]
+        if (selection.get("manifest_checksum") != manifest["manifest_checksum"]
+                # A receipt sealed before the stepwise (v1, the 2026-12 cohort) is read as sealed; new ones are v2.
+                or selection.get("schema_version") not in r33_roster_selection.SCHEMAS):
+            raise ValueError("r33_roster_selection_receipt_mismatch")
+        selection_summary = {"path": selection_blob.name, "checksum": selection_checksum, "status": selection["status"],
+                             "selected": selection["selected"], "reasons": selection["reasons"]}
+        selection_summary["evidence"] = publish_selection_evidence(
+            execute=learning_execute, query=learning_query, receipt=selection,
+            receipt_path=selection_blob.name, receipt_checksum=selection_checksum)
+        base.update(r33_roster_selection=selection_summary)
+        if selection["status"] != "selected":
+            # Fail-closed: no full-fit, no calibration, no cutover; serving stays on the published object.
+            return {**base, "status": "failed", "reason": "r33_roster_selection_fail_closed",
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_roster_selection_fail_closed"},
                     "training_dispatched": False}
-        selection, selection_checksum = _write_once(selection_blob, receipt)
-    if (selection.get("manifest_checksum") != manifest["manifest_checksum"]
-            # A receipt sealed before the stepwise (v1, the 2026-12 cohort) is read as sealed; new ones are v2.
-            or selection.get("schema_version") not in r33_roster_selection.SCHEMAS):
-        raise ValueError("r33_roster_selection_receipt_mismatch")
-    selection_summary = {"path": selection_blob.name, "checksum": selection_checksum, "status": selection["status"],
-                         "selected": selection["selected"], "reasons": selection["reasons"]}
-    selection_summary["evidence"] = publish_selection_evidence(
-        execute=learning_execute, query=learning_query, receipt=selection,
-        receipt_path=selection_blob.name, receipt_checksum=selection_checksum)
-    base.update(r33_roster_selection=selection_summary)
-    if selection["status"] != "selected":
-        # Fail-closed: no full-fit, no calibration, no cutover; serving stays on the published object.
-        return {**base, "status": "failed", "reason": "r33_roster_selection_fail_closed",
-                "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_roster_selection_fail_closed"},
-                "training_dispatched": False}
-    # The roster the checks, full-fit dispatch, registration and calibration below run on: the sealed S.
-    roster = tuple(selection["selected"])
+        # The roster the checks, full-fit dispatch, registration and calibration below run on: the sealed S.
+        roster = tuple(selection["selected"])
 
-    checks_blob = bucket.blob(prefix + "/oof_checks.json")
-    # The receipt must sit next to this capture and cover every prep the cohort trained on:
-    # the full-fit prep and each window's source prep (a recovered pre-contract window fails).
-    try:
-        pit = verify_bound_receipt(bucket, sequence_gcs_prefix=manifest["sequence_gcs_prefix"],
-                                   prep_gcs_prefixes=[manifest.get("prep_gcs_prefix"),
-                                                      *[w.get("source_prep_gcs_prefix") for w in manifest.get("windows") or []]])
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        # An unreadable stored receipt fails the gate; GCS transport errors still propagate (retry).
-        # The message names which input failed (contract file, capture root, sequence manifest).
-        pit = {"certified": False, "attached": None,
-               "reasons": [f"receipt_unreadable:{type(exc).__name__}:{str(exc)[:200]}"]}
-    if checks_blob.exists():
-        report, checks_checksum = _read(checks_blob)
-    else:
-        gate_cost = gate_round_trip_cost()
-        data = inputs()
-        receipts = roster_fold_receipts(data["attestations"], roster, [f"w{w['window_id']}" for w in manifest["windows"]])
-        report = {"schema_version": CHECKS_SCHEMA, "cohort_id": cohort_id,
-                  "manifest_checksum": manifest["manifest_checksum"], "knowledge_cutoff_date": as_of,
-                  "fold_receipts": receipts, "pool": data["pool_receipt"], "prices": data["price_receipt"],
-                  "gate_cost": gate_cost,
-                  "result": r33_oof_checks.run_checks(
-                      oof=data["oof"], models=roster, fold_receipts=receipts, pool_by_date=data["pool"], new_fold_from=None,
-                      round_trip_cost=gate_cost["round_trip_cost"],
-                      pit_certification=pit["attached"], pit_binding_reasons=pit.get("binding_reasons") or ())}
-        if roster != tuple(manifest["model_set"]):
-            # Recorded only for a subset roster, so a whole-candidate report keeps its bytes.
-            report["roster"] = list(roster)
-        report, checks_checksum = _write_once(checks_blob, report)
-    if report.get("manifest_checksum") != manifest["manifest_checksum"]:
-        raise ValueError("r33_oof_checks_manifest_mismatch")
-    # Write-once checks judged another roster's hard tail-guard set; they cannot admit this one.
-    if tuple(report.get("roster") or manifest["model_set"]) != roster:
-        raise ValueError("r33_oof_checks_roster_mismatch")
-    # A receipt sealed before the cost lines gated carries no C1 or C2; it must not admit full-fit.
-    if (report.get("result") or {}).get("schema_version") != r33_oof_checks.SCHEMA or "gate_cost" not in report:
-        raise ValueError("r33_oof_checks_schema_stale")
-    # The sealed OOF checks are write-once; their pit_vintage entry is the result at seal time.
-    # The PIT gate is re-verified on every run, so a receipt uploaded or regenerated later
-    # is judged freshly while leakage/inversion/tail-guard can never be re-rolled.
-    sealed = report["result"].get("checks") or {}
-    sealed_pass = all((sealed.get(k) or {}).get("passed") is True for k in SEALED_CHECKS)
-    # status is the gate this run applied (sealed non-PIT checks + this run's PIT verification);
-    # sealed_status is the file's own status, whose pit_vintage may predate the current receipt.
-    checks = {"path": checks_blob.name, "checksum": checks_checksum,
-              "status": "pass" if sealed_pass and pit["certified"] else "fail",
-              "sealed_status": report["result"].get("status"), "pit_certified": pit["certified"],
-              "pit_certification_sha256": pit.get("receipt_sha256")}
-    if not sealed_pass:
-        return {**base, "status": "failed", "reason": "r33_oof_checks_failed", "r33_oof_checks": checks,
-                "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_oof_checks_failed"},
-                "training_dispatched": False}
-    pit_certification = pit["attached"]
-    if not pit["certified"]:
-        return {**base, "status": "failed", "reason": "r33_pit_certification_unbound", "r33_oof_checks": checks,
-                "pit_certification": {k: pit.get(k) for k in ("certified", "reasons", "receipt_sha256")},
-                "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_pit_certification_unbound"},
-                "training_dispatched": False}
+        checks_blob = bucket.blob(prefix + "/oof_checks.json")
+        # The receipt must sit next to this capture and cover every prep the cohort trained on:
+        # the full-fit prep and each window's source prep (a recovered pre-contract window fails).
+        try:
+            pit = verify_bound_receipt(bucket, sequence_gcs_prefix=manifest["sequence_gcs_prefix"],
+                                       prep_gcs_prefixes=[manifest.get("prep_gcs_prefix"),
+                                                          *[w.get("source_prep_gcs_prefix") for w in manifest.get("windows") or []]])
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            # An unreadable stored receipt fails the gate; GCS transport errors still propagate (retry).
+            # The message names which input failed (contract file, capture root, sequence manifest).
+            pit = {"certified": False, "attached": None,
+                   "reasons": [f"receipt_unreadable:{type(exc).__name__}:{str(exc)[:200]}"]}
+        if checks_blob.exists():
+            report, checks_checksum = _read(checks_blob)
+        else:
+            gate_cost = gate_round_trip_cost()
+            data = inputs()
+            receipts = roster_fold_receipts(data["attestations"], roster, [f"w{w['window_id']}" for w in manifest["windows"]])
+            report = {"schema_version": CHECKS_SCHEMA, "cohort_id": cohort_id,
+                      "manifest_checksum": manifest["manifest_checksum"], "knowledge_cutoff_date": as_of,
+                      "fold_receipts": receipts, "pool": data["pool_receipt"], "prices": data["price_receipt"],
+                      "gate_cost": gate_cost,
+                      "result": r33_oof_checks.run_checks(
+                          oof=data["oof"], models=roster, fold_receipts=receipts, pool_by_date=data["pool"], new_fold_from=None,
+                          round_trip_cost=gate_cost["round_trip_cost"],
+                          pit_certification=pit["attached"], pit_binding_reasons=pit.get("binding_reasons") or ())}
+            if roster != tuple(manifest["model_set"]):
+                # Recorded only for a subset roster, so a whole-candidate report keeps its bytes.
+                report["roster"] = list(roster)
+            report, checks_checksum = _write_once(checks_blob, report)
+        if report.get("manifest_checksum") != manifest["manifest_checksum"]:
+            raise ValueError("r33_oof_checks_manifest_mismatch")
+        # Write-once checks judged another roster's hard tail-guard set; they cannot admit this one.
+        if tuple(report.get("roster") or manifest["model_set"]) != roster:
+            raise ValueError("r33_oof_checks_roster_mismatch")
+        # A receipt sealed before the cost lines gated carries no C1 or C2; it must not admit full-fit.
+        if (report.get("result") or {}).get("schema_version") != r33_oof_checks.SCHEMA or "gate_cost" not in report:
+            raise ValueError("r33_oof_checks_schema_stale")
+        # The sealed OOF checks are write-once; their pit_vintage entry is the result at seal time.
+        # The PIT gate is re-verified on every run, so a receipt uploaded or regenerated later
+        # is judged freshly while leakage/inversion/tail-guard can never be re-rolled.
+        sealed = report["result"].get("checks") or {}
+        sealed_pass = all((sealed.get(k) or {}).get("passed") is True for k in SEALED_CHECKS)
+        # status is the gate this run applied (sealed non-PIT checks + this run's PIT verification);
+        # sealed_status is the file's own status, whose pit_vintage may predate the current receipt.
+        checks = {"path": checks_blob.name, "checksum": checks_checksum,
+                  "status": "pass" if sealed_pass and pit["certified"] else "fail",
+                  "sealed_status": report["result"].get("status"), "pit_certified": pit["certified"],
+                  "pit_certification_sha256": pit.get("receipt_sha256")}
+        if not sealed_pass:
+            return {**base, "status": "failed", "reason": "r33_oof_checks_failed", "r33_oof_checks": checks,
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_oof_checks_failed"},
+                    "training_dispatched": False}
+        pit_certification = pit["attached"]
+        if not pit["certified"]:
+            return {**base, "status": "failed", "reason": "r33_pit_certification_unbound", "r33_oof_checks": checks,
+                    "pit_certification": {k: pit.get(k) for k in ("certified", "reasons", "receipt_sha256")},
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_pit_certification_unbound"},
+                    "training_dispatched": False}
 
-    # Wei: the full-fit learns through the latest mature signal, not the fold-aligned end.
-    # No fallback: a missing mature watermark must not silently train through end_date.
-    signal_date_max = str((calendar or {}).get("mature_max_date") or "")[:10]
-    sealed_through = str((selection.get("block_precheck_receipt") or {}).get("through") or "")[:10]
-    if len(signal_date_max) == 10 and len(sealed_through) == 10:
-        # The full-fit trains through the date the sealed block precheck verified, not a later
-        # watermark a rerun sees: a challenger block checked through X says nothing about (X, Y].
-        if signal_date_max < sealed_through:
-            return {**base, "status": "failed", "reason": "r33_mature_max_date_behind_selection",
-                    "r33_oof_checks": checks, "training_dispatched": False,
-                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_behind_selection"}}
-        signal_date_max = sealed_through
-    if len(signal_date_max) != 10:
-        return {**base, "status": "failed", "reason": "r33_mature_max_date_missing", "r33_oof_checks": checks,
-                "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
-                "training_dispatched": False}
+        # Wei: the full-fit learns through the latest mature signal, not the fold-aligned end.
+        # No fallback: a missing mature watermark must not silently train through end_date.
+        signal_date_max = str((calendar or {}).get("mature_max_date") or "")[:10]
+        sealed_through = str((selection.get("block_precheck_receipt") or {}).get("through") or "")[:10]
+        if len(signal_date_max) == 10 and len(sealed_through) == 10:
+            # The full-fit trains through the date the sealed block precheck verified, not a later
+            # watermark a rerun sees: a challenger block checked through X says nothing about (X, Y].
+            if signal_date_max < sealed_through:
+                return {**base, "status": "failed", "reason": "r33_mature_max_date_behind_selection",
+                        "r33_oof_checks": checks, "training_dispatched": False,
+                        "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_behind_selection"}}
+            signal_date_max = sealed_through
+        if len(signal_date_max) != 10:
+            return {**base, "status": "failed", "reason": "r33_mature_max_date_missing", "r33_oof_checks": checks,
+                    "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_mature_max_date_missing"},
+                    "training_dispatched": False}
+
+        state.update(
+            roster=roster,
+            pit=pit,
+            pit_certification=pit_certification,
+            checks=checks,
+            checks_checksum=checks_checksum,
+            signal_date_max=signal_date_max,
+            selection_stamp=r33_roster_selection.selection_stamp(
+                cohort_id=cohort_id, manifest_checksum=manifest["manifest_checksum"], receipt_checksum=selection_checksum),
+        )
+        return None
+
+    early = await asyncio.to_thread(_phase2_select_and_check_oof)
+    if early is not None:
+        return early
+
     full_fit = await dispatch_oof_full_fit_training(
-        manifest=manifest, knowledge_cutoff_date=as_of, bucket=bucket, lifecycle_cadence=cadence,
-        allow_new_dispatch=not poll_only, signal_date_max=signal_date_max, candidate_only=True,
-        pit_certification=pit_certification, release_models=roster,
-        selection_stamp=r33_roster_selection.selection_stamp(
-            cohort_id=cohort_id, manifest_checksum=manifest["manifest_checksum"], receipt_checksum=selection_checksum))
-    summary = {**full_fit, "signal_date_max": signal_date_max}  # continuation_limit reads modal_poll/dispatch.
-    if full_fit.get("retry_required"):
-        return {**base, "status": "pending", "dependency_retry_required": True, "r33_oof_checks": checks,
-                "reason": full_fit.get("reason") or "r33_full_fit_pending", "full_fit_dispatch": summary}
-    registry = full_fit.get("release_registry")
-    if full_fit.get("status") != "completed" or not candidate_registry_complete(registry, roster):
-        return {**base, "status": "failed", "reason": full_fit.get("reason") or "r33_full_fit_incomplete",
-                "r33_oof_checks": checks, "full_fit_dispatch": summary}
-    unbound = artifacts_missing_pit_binding(bucket, registry, receipt_sha256=pit["receipt_sha256"],
-                                            contract_version=pit_certification["receipt"].get("contract_version"))
-    if unbound:
-        return {**base, "status": "failed", "reason": "r33_full_fit_pit_metadata_missing", "r33_oof_checks": checks,
-                "full_fit_dispatch": {**summary, "pit_metadata_missing": unbound}}
+        manifest=state["manifest"], knowledge_cutoff_date=as_of, bucket=bucket, lifecycle_cadence=cadence,
+        allow_new_dispatch=not poll_only, signal_date_max=state["signal_date_max"], candidate_only=True,
+        pit_certification=state["pit_certification"], release_models=state["roster"],
+        selection_stamp=state["selection_stamp"])
 
-    bundle_blob = bucket.blob(prefix + "/bundle.json")
-    if bundle_blob.exists():
-        bundle, bundle_checksum = _read(bundle_blob)
-    else:
-        data = inputs()
-        # A15: the isotonic minimum block weight is a declared contract parameter. Its single
-        # owner is r33_calibration_job.MIN_BLOCK_DAYS (the OOF checks' crossfit reads the same).
-        min_block_days = float(r33_calibration_job.MIN_BLOCK_DAYS)
-        calibration = r33_calibration_job.fit_calibration(
-            oof=data["oof"], pool_by_date=data["pool"], round_trip_cost=calibration_cost["round_trip_cost"],
-            min_block_weight=min_block_days, models=roster,
-            inputs={"cohort_id": cohort_id, "manifest_checksum": manifest["manifest_checksum"],
-                    "oof_checks_checksum": checks_checksum, "pool": data["pool_receipt"],
-                    "prices": data["price_receipt"]})
-        bundle, bundle_checksum = _write_once(bundle_blob, {
-            "schema_version": BUNDLE_SCHEMA, "status": "sealed", "cohort_id": cohort_id,
-            "manifest_path": manifest_path, "manifest_checksum": manifest["manifest_checksum"],
-            "knowledge_cutoff_date": as_of, "full_fit_signal_date_max": signal_date_max,
-            "mature_max_date": signal_date_max,
-            "training_run_id": registry["training_run_id"], "promotion_decision": PROMOTION_DECISION,
-            "artifacts": registry["artifacts"], "calibration": calibration, "oof_checks": checks,
-            "calibration_contract": {"min_block_days": min_block_days,
-                                     "owner": "services.r33_calibration_job.MIN_BLOCK_DAYS",
-                                     "round_trip_cost": calibration_cost["round_trip_cost"],
-                                     "round_trip_cost_receipt": calibration_cost},
-            "serving_pointer_changed": False})
-    if (bundle.get("schema_version") != BUNDLE_SCHEMA or bundle.get("manifest_checksum") != manifest["manifest_checksum"]
-            or bundle.get("artifacts") != registry["artifacts"]
-            or bundle.get("full_fit_signal_date_max") != signal_date_max):
-        raise ValueError("r33_candidate_bundle_readback_mismatch")
-    return {**base, "status": "materialized", "r33_oof_checks": checks, "full_fit_dispatch": summary,
-            "r33_candidate_bundle": {"status": "sealed", "path": bundle_blob.name, "checksum": bundle_checksum,
-                                     "artifact_ids": [item["artifact_id"] for item in bundle["artifacts"].values()]}}
+    def _phase3_finalize_bundle() -> dict:
+        manifest = state["manifest"]
+        prefix = state["prefix"]
+        roster = state["roster"]
+        pit = state["pit"]
+        pit_certification = state["pit_certification"]
+        checks = state["checks"]
+        checks_checksum = state["checks_checksum"]
+        signal_date_max = state["signal_date_max"]
+        calibration_cost = state["calibration_cost"]
+
+        summary = {**full_fit, "signal_date_max": signal_date_max}  # continuation_limit reads modal_poll/dispatch.
+        if full_fit.get("retry_required"):
+            return {**base, "status": "pending", "dependency_retry_required": True, "r33_oof_checks": checks,
+                    "reason": full_fit.get("reason") or "r33_full_fit_pending", "full_fit_dispatch": summary}
+        registry = full_fit.get("release_registry")
+        if full_fit.get("status") != "completed" or not candidate_registry_complete(registry, roster):
+            return {**base, "status": "failed", "reason": full_fit.get("reason") or "r33_full_fit_incomplete",
+                    "r33_oof_checks": checks, "full_fit_dispatch": summary}
+        unbound = artifacts_missing_pit_binding(bucket, registry, receipt_sha256=pit["receipt_sha256"],
+                                                contract_version=pit_certification["receipt"].get("contract_version"))
+        if unbound:
+            return {**base, "status": "failed", "reason": "r33_full_fit_pit_metadata_missing", "r33_oof_checks": checks,
+                    "full_fit_dispatch": {**summary, "pit_metadata_missing": unbound}}
+
+        bundle_blob = bucket.blob(prefix + "/bundle.json")
+        if bundle_blob.exists():
+            bundle, bundle_checksum = _read(bundle_blob)
+        else:
+            data = inputs()
+            # A15: the isotonic minimum block weight is a declared contract parameter. Its single
+            # owner is r33_calibration_job.MIN_BLOCK_DAYS (the OOF checks' crossfit reads the same).
+            min_block_days = float(r33_calibration_job.MIN_BLOCK_DAYS)
+            calibration = r33_calibration_job.fit_calibration(
+                oof=data["oof"], pool_by_date=data["pool"], round_trip_cost=calibration_cost["round_trip_cost"],
+                min_block_weight=min_block_days, models=roster,
+                inputs={"cohort_id": cohort_id, "manifest_checksum": manifest["manifest_checksum"],
+                        "oof_checks_checksum": checks_checksum, "pool": data["pool_receipt"],
+                        "prices": data["price_receipt"]})
+            bundle, bundle_checksum = _write_once(bundle_blob, {
+                "schema_version": BUNDLE_SCHEMA, "status": "sealed", "cohort_id": cohort_id,
+                "manifest_path": manifest_path, "manifest_checksum": manifest["manifest_checksum"],
+                "knowledge_cutoff_date": as_of, "full_fit_signal_date_max": signal_date_max,
+                "mature_max_date": signal_date_max,
+                "training_run_id": registry["training_run_id"], "promotion_decision": PROMOTION_DECISION,
+                "artifacts": registry["artifacts"], "calibration": calibration, "oof_checks": checks,
+                "calibration_contract": {"min_block_days": min_block_days,
+                                         "owner": "services.r33_calibration_job.MIN_BLOCK_DAYS",
+                                         "round_trip_cost": calibration_cost["round_trip_cost"],
+                                         "round_trip_cost_receipt": calibration_cost},
+                "serving_pointer_changed": False})
+        if (bundle.get("schema_version") != BUNDLE_SCHEMA or bundle.get("manifest_checksum") != manifest["manifest_checksum"]
+                or bundle.get("artifacts") != registry["artifacts"]
+                or bundle.get("full_fit_signal_date_max") != signal_date_max):
+            raise ValueError("r33_candidate_bundle_readback_mismatch")
+        return {**base, "status": "materialized", "r33_oof_checks": checks, "full_fit_dispatch": summary,
+                "r33_candidate_bundle": {"status": "sealed", "path": bundle_blob.name, "checksum": bundle_checksum,
+                                         "artifact_ids": [item["artifact_id"] for item in bundle["artifacts"].values()]}}
+
+    return await asyncio.to_thread(_phase3_finalize_bundle)

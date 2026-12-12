@@ -12,7 +12,7 @@ deploy_when_build_passes.py (Cloud Build dd946430 PASS, 8m20s):
 Dropped (E-2 plan): the frozen offline acceptance envelope (test-wheels / node_modules copied from
 old audits) and its regression step. The same-SHA ci gate plus image.yml replace it; the build has
 two steps (docker build, probe).
-Submit uses --gcs-source-staging-dir (the deploy SA has no project-level storage.buckets.list),
+Submit uses --gcs-source-staging-dir in BUILD_REGION (the deploy SA has no project-level storage.buckets.list),
 --async, then `builds describe` polling (no log streaming: no logging.viewer).
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -31,8 +32,9 @@ import time
 from release_admission import MANIFEST_PATHS, MANIFESTS, git, native_pipeline_members, runtime_baseline, save, sha
 from runtime_context import GC, PROJECT, kv_available
 
-BUILD_REGION = 'asia-east2'
-STAGING = f'gs://{PROJECT}_cloudbuild/source'
+BUILD_REGION = 'asia-east1'
+STAGING = f'gs://{PROJECT}-cb-staging-ae1/source'
+_BUILD_NAME_REGION = re.compile(r'^projects/[^/]+/locations/([^/]+)/builds/[^/]+$')
 TIMEOUT = '2400s'
 WAIT_POLLS, WAIT_SECONDS = 180, 15  # 45 min: queueing plus a from-scratch apt/pip/npm/tsc build
 PIPELINE_ENTRY = ('graphs.daily_pipeline_v2',)
@@ -419,11 +421,20 @@ def submit(out: Path) -> dict:
     return {'status': build['status'], 'id': build['id'], 'source': config['substitutions']['_SOURCE_SHA']}
 
 
+def build_region(build: dict) -> str:
+    """Region from a Cloud Build resource name (projects/*/locations/<region>/builds/*), else BUILD_REGION."""
+    name = build.get('name') if isinstance(build, dict) else None
+    match = _BUILD_NAME_REGION.match(name) if isinstance(name, str) else None
+    return match.group(1) if match else BUILD_REGION
+
+
 def wait(out: Path, describe=None, sleep=time.sleep) -> dict:
     """Poll `builds describe` until SUCCESS; any other terminal status or the 45 min limit fails."""
     from runtime_context import gc
-    build_id = json.loads((out / 'build-start.json').read_bytes())['id']
-    describe = describe or (lambda: json.loads(gc('builds', 'describe', build_id, '--region=' + BUILD_REGION, '--format=json')))
+    started = json.loads((out / 'build-start.json').read_bytes())
+    build_id = started['id']
+    region = build_region(started)
+    describe = describe or (lambda: json.loads(gc('builds', 'describe', build_id, '--region=' + region, '--format=json')))
     previous = None
     for _ in range(WAIT_POLLS):
         value = describe()

@@ -4,9 +4,13 @@ name: ready-for-cr label
 # forgets the label leaves the PR invisible to `gh pr list --label needs-cr` (12/09: four
 # frontend PRs missed). A READY-FOR-CR comment by the repo owner on a PR now sets needs-cr
 # and clears cr-changes / cr-approved. No checkout, no secrets beyond GITHUB_TOKEN.
+# v2 (12/13): align with stockvision-board inbox.yml v3b —
+#   1) also handle `edited` ONLY when READY-FOR-CR is newly introduced at line 1 (zero noise
+#      on typo edits to already-marked comments);
+#   2) 3-attempt retry + live readback so transient GitHub API 504s never drop labels silently.
 on:
   issue_comment:
-    types: [created]
+    types: [created, edited]
 
 permissions:
   pull-requests: write
@@ -23,20 +27,35 @@ jobs:
       github.event.issue.state == 'open' &&
       github.event.comment.author_association == 'OWNER' &&
       (startsWith(github.event.comment.body, 'READY-FOR-CR') ||
-       startsWith(github.event.comment.body, '**READY-FOR-CR'))
+       startsWith(github.event.comment.body, '**READY-FOR-CR')) &&
+      (github.event.action == 'created' ||
+       !(startsWith(github.event.changes.body.from, 'READY-FOR-CR') ||
+         startsWith(github.event.changes.body.from, '**READY-FOR-CR')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Set needs-cr
+      - name: Set needs-cr (with retry + readback)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
+          apply() { # $1=label $2=add|rm
+            for i in 1 2 3; do
+              if [ "$2" = add ]; then gh pr edit "$PR" --repo "$REPO" --add-label "$1" >/dev/null 2>&1 || true
+              else gh pr edit "$PR" --repo "$REPO" --remove-label "$1" >/dev/null 2>&1 || true; fi
+              has=$(gh api "repos/$REPO/issues/$PR/labels" --jq "[.[].name]|index(\"$1\") != null" 2>/dev/null || echo unknown)
+              if [ "$2" = add ] && [ "$has" = true ]; then echo "PR #$PR: $1 added"; return 0; fi
+              if [ "$2" = rm ] && [ "$has" = false ]; then echo "PR #$PR: $1 absent"; return 0; fi
+              sleep $((i * 10))
+            done
+            echo "::error::failed to $2 label $1 on PR #$PR after 3 attempts"; return 1
+          }
+          rc=0
           # Drop any other CR label first so a PR carries exactly one.
           for label in cr-changes cr-approved; do
-            gh pr edit "$PR" --repo "$REPO" --remove-label "$label" >/dev/null 2>&1 || true
+            apply "$label" rm || rc=1
           done
-          gh pr edit "$PR" --repo "$REPO" --add-label needs-cr
-          echo "PR #$PR -> needs-cr"
+          apply needs-cr add || rc=1
+          exit $rc

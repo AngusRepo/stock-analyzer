@@ -1216,6 +1216,38 @@ function creditSourceLabel(source: string | null | undefined): string | null {
   return null
 }
 
+// Claude SPEC 更正 (12/11 D3 S1): D1 `date` is Taipei pre-open date, not FRED observation date.
+function creditSourceDateDisplay(source: string | null | undefined, sourceDate: string | null | undefined): string | null {
+  if (!sourceDate) return null
+  if (source === 'us_market_signals.hy_spread') return `台北 ${sourceDate} 盤前`
+  return sourceDate
+}
+
+export function buildEffectiveUsSignal(
+  usMarketSignal: Record<string, any> | null,
+  credit: {
+    mode: 'oas' | 'proxy' | null
+    hySpread: number | null
+    hySpreadChange: number | null
+    source: string | null
+    sourceDate: string | null
+    proxy20dPct: number | null
+    proxy5dPct: number | null
+  },
+) {
+  if (!usMarketSignal && !credit.mode) return null
+  return {
+    ...(usMarketSignal ?? {}),
+    hySpread: credit.hySpread,
+    hySpreadChange: credit.hySpreadChange,
+    creditMode: credit.mode,
+    creditSource: credit.source,
+    creditSourceDate: credit.sourceDate,
+    creditProxy20dPct: credit.proxy20dPct,
+    creditProxy5dPct: credit.proxy5dPct,
+  }
+}
+
 export function buildFearGreedIndex(args: {
   row: any
   canonicalOverview: any | null
@@ -1269,12 +1301,13 @@ export function buildFearGreedIndex(args: {
       : 'us_market_signals.hy_spread'
   const creditFactorDetail = (() => {
     const label = creditSourceLabel(creditFactorSource)
+    const dateLabel = creditSourceDateDisplay(creditFactorSource, creditSourceDate)
     if (hySpread != null) {
       const base = '信用利差擴大通常代表市場風險承受度下降。'
-      return label && creditSourceDate ? `${base}（${label}，${creditSourceDate}）` : base
+      return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
     }
     if (creditProxyText != null) {
-      const dateSuffix = creditSourceDate ? `，${creditSourceDate}` : ''
+      const dateSuffix = dateLabel ? `，${dateLabel}` : ''
       return `FRED 利差暫時讀不到，改用 ETF 代理僅供顯示，不計入貪婪指數（${label ?? 'Yahoo HYG/IEI'}${dateSuffix}）。`
     }
     return '信用利差擴大通常代表市場風險承受度下降。'
@@ -1376,12 +1409,13 @@ export function buildHedgeSentimentFactors(args: {
       : 'us_market_signals.hy_spread'
   const hySpreadDetail = (() => {
     const label = creditSourceLabel(hySpreadSource)
+    const dateLabel = creditSourceDateDisplay(hySpreadSource, creditSourceDate)
     if (hySpread != null) {
       const base = '信用利差擴大通常代表市場要求更高風險補償。'
-      return label && creditSourceDate ? `${base}（${label}，${creditSourceDate}）` : base
+      return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
     }
     if (creditProxyText != null) {
-      const dateSuffix = creditSourceDate ? `，${creditSourceDate}` : ''
+      const dateSuffix = dateLabel ? `，${dateLabel}` : ''
       return `FRED 利差暫時讀不到，改用 ETF 代理僅供顯示，不計入避險分數（${label ?? 'Yahoo HYG/IEI'}${dateSuffix}）。`
     }
     return '信用利差擴大通常代表市場要求更高風險補償。'
@@ -2847,16 +2881,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
       shiftIsoDate(todayTw, -CREDIT_D1_LOOKBACK_DAYS),
     )
   const credit = resolveCreditStress(creditHyOasRecord, d1HySignal, creditProxyRecord, todayTw)
-  const effectiveUsSignal = usMarketSignal || credit.mode ? {
-    ...(usMarketSignal ?? {}),
-    hySpread: credit.hySpread,
-    hySpreadChange: credit.hySpreadChange,
-    creditMode: credit.mode,
-    creditSource: credit.source,
-    creditSourceDate: credit.sourceDate,
-    creditProxy20dPct: credit.proxy20dPct,
-    creditProxy5dPct: credit.proxy5dPct,
-  } : null
+  const effectiveUsSignal = buildEffectiveUsSignal(usMarketSignal, credit)
   const fx = resolveUsdTwd(usdTwdRecord, regimeContext)
   const effectiveRegimeContext = {
     ...(regimeContext ?? {}),

@@ -61,7 +61,79 @@ async function fetchYahooMA5(symbol: string): Promise<number | null> {
   } catch { return null }
 }
 
-// ─── FRED API（HY OAS 信用利差）──────────────────────────────────────────────
+// ─── FRED（HY OAS 信用利差：免金鑰 CSV 為主，FRED API 備援）─────────────────
+
+const FRED_HY_SERIES = 'BAMLH0A0HYM2'
+const FRED_CSV_BASE_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv'
+const FRED_CSV_LOOKBACK_DAYS = 30
+const HY_OAS_MIN_VALUE = 0.5
+const HY_OAS_MAX_VALUE = 25
+const HY_OAS_MAX_ABS_CHANGE = 3
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function parseIsoUtcMs(isoDate: string): number | null {
+  if (!ISO_DATE_RE.test(isoDate)) return null
+  const [y, m, d] = isoDate.split('-').map(Number)
+  const ms = Date.UTC(y, m - 1, d)
+  const check = new Date(ms)
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) return null
+  return ms
+}
+
+export function parseFredHyOasCsvForUSLeading(rawBody: string): { value: number; prevValue: number; observedAt: string } | null {
+  const cleaned = rawBody.replace(/^\uFEFF/, '').trimStart()
+  if (!cleaned || cleaned.startsWith('<')) return null
+  const lines = cleaned.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0)
+  if (lines.length < 2) return null
+  const headerCols = lines[0].split(',').map(col => col.trim())
+  if (
+    headerCols.length < 2
+    || (headerCols[0] !== 'observation_date' && headerCols[0] !== 'DATE')
+    || headerCols[1] !== FRED_HY_SERIES
+  ) {
+    return null
+  }
+  const valid: Array<{ date: string; value: number }> = []
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(',')
+    if (parts.length < 2) continue
+    const date = parts[0].trim()
+    const rawVal = parts[1].trim()
+    if (!date || !rawVal || rawVal === '.') continue
+    if (parseIsoUtcMs(date) == null) continue
+    const num = Number(rawVal)
+    if (!Number.isFinite(num)) continue
+    valid.push({ date, value: num })
+  }
+  if (valid.length < 2) return null
+  const prev = valid[valid.length - 2]
+  const curr = valid[valid.length - 1]
+  if (
+    curr.value < HY_OAS_MIN_VALUE || curr.value > HY_OAS_MAX_VALUE
+    || prev.value < HY_OAS_MIN_VALUE || prev.value > HY_OAS_MAX_VALUE
+  ) {
+    return null
+  }
+  const change = Math.round((curr.value - prev.value) * 10_000) / 10_000
+  if (Math.abs(change) > HY_OAS_MAX_ABS_CHANGE) return null
+  return { value: curr.value, prevValue: prev.value, observedAt: curr.date }
+}
+
+export async function fetchHYSpreadKeyless(): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
+  try {
+    const cosd = new Date(paperExecutionNow() - FRED_CSV_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10)
+    // Claude C1: default paperExecutionFetch only, no spoofed User-Agent / Cookie / retry.
+    const res = await paperExecutionFetch(
+      `${FRED_CSV_BASE_URL}?id=${FRED_HY_SERIES}&cosd=${cosd}`,
+      { signal: AbortSignal.timeout(10000) },
+    )
+    if (!res.ok) return null
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (contentType.includes('text/html')) return null
+    const body = await res.text()
+    return parseFredHyOasCsvForUSLeading(body)
+  } catch { return null }
+}
 
 async function fetchHYSpread(apiKey: string): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
   try {
@@ -76,6 +148,12 @@ async function fetchHYSpread(apiKey: string): Promise<{ value: number; prevValue
     if (obs.length < 2) return null
     return { value: parseFloat(obs[0].value), prevValue: parseFloat(obs[1].value), observedAt: obs[0].date }
   } catch { return null }
+}
+
+async function fetchHYSpreadWithFallback(apiKey?: string): Promise<{ value: number; prevValue: number; observedAt: string } | null> {
+  const keyless = await fetchHYSpreadKeyless()
+  if (keyless) return keyless
+  return apiKey ? fetchHYSpread(apiKey) : null
 }
 
 // ─── Main: 蒐集 + 存儲 ──────────────────────────────────────────────────────
@@ -114,7 +192,7 @@ async function produceUSLeading(env: Bindings, assertOwner: () => Promise<void>)
     fetchYahooQuote('DX-Y.NYB'),   // DXY 美元指數
     fetchYahooQuote('%5EVIX'),     // VIX
     fetchYahooMA5('%5ESOX'),       // SOX 5日均線
-    env.FRED_API_KEY ? fetchHYSpread(env.FRED_API_KEY) : Promise.resolve(null),  // HY OAS
+    fetchHYSpreadWithFallback(env.FRED_API_KEY),  // HY OAS (keyless CSV primary, FRED API fallback)
   ])
 
   const soxReturn = sox ? (sox.close - sox.prevClose) / sox.prevClose : null

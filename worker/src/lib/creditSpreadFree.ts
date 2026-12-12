@@ -494,30 +494,8 @@ export function resolveCreditStress(
     ? d1Signal.source
     : 'd1_hy_spread'
 
-  if (csvFresh && d1Valid) {
-    // Same series: newer observation date wins; same date prefers keyless FRED CSV.
-    if (d1Date && d1Date > oasRecord.observation_date) {
-      return {
-        mode: 'oas',
-        hySpread: d1Spread,
-        hySpreadChange: d1Change,
-        proxy20dPct: null,
-        proxy5dPct: null,
-        source: d1Source,
-        sourceDate: d1Date,
-      }
-    }
-    return {
-      mode: 'oas',
-      hySpread: oasRecord.value,
-      hySpreadChange: oasRecord.change,
-      proxy20dPct: null,
-      proxy5dPct: null,
-      source: oasRecord.source,
-      sourceDate: oasRecord.observation_date,
-    }
-  }
-
+  // Claude SPEC 更正 (12/11 D3 S1): D1 `date` is Taipei pre-open date, not FRED observation date.
+  // When both are OAS, fresh keyless FRED CSV always takes priority over D1.
   if (csvFresh) {
     return {
       mode: 'oas',

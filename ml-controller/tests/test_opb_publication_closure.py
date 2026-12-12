@@ -19,7 +19,7 @@ def publication(monkeypatch):
         'expected_return_owner': 'l4_alpha_ev', 'trained_until': '2026-09-09',
         'generated_at': '2026-09-09T14:00:00+00:00',
         'validation': {'decision': 'PASS', 'failed_checks': []}, 'arm_priors': []}
-    db = sqlite3.connect(':memory:')
+    db = sqlite3.connect(':memory:', check_same_thread=False)
     db.row_factory = sqlite3.Row
     schema = (Path(__file__).parents[2] / 'worker/domain-schemas/learning.sql').read_text(encoding='utf-8')
     table = re.search(r'CREATE TABLE IF NOT EXISTS model_artifact_registry \([\s\S]*?\n\);', schema)

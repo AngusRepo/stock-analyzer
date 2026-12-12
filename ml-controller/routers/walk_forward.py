@@ -266,58 +266,64 @@ async def walk_forward_dry_run(req: WalkForwardRequest):
     from services.walk_forward_retrain import MODELS_ALL, walk_forward_model_coverage
     from services.backtest_engine import walk_forward_windows
 
-    trading_days, data_access, windows = _walk_forward_calendar_and_windows(req)
-    if not windows:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"No windows generated. trading_days={len(trading_days)}, "
-                f"need >= {req.train_window_days + req.test_window_days}"
-            ),
+    def _build_dry_run_sync():
+        trading_days, data_access, windows = _walk_forward_calendar_and_windows(req)
+        if not windows:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No windows generated. trading_days={len(trading_days)}, "
+                    f"need >= {req.train_window_days + req.test_window_days}"
+                ),
+            )
+        from services.active8_release_model_profiles import model_profiles
+        from services.alpha_model_roster import model_order
+        selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
+        models = req.models or list(selected_order)
+        if set(models)-set(selected_order):
+            raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
+        if set(req.challenger_models) & set(selected_order):
+            raise HTTPException(status_code=422,detail="walk_forward_challenger_in_release_roster")
+        coverage = walk_forward_model_coverage(models)
+        resume_plan = _load_resume_plan(
+            req.resume_manifest_path,
+            windows,
+            models=models,
+            prep_gcs_prefix=req.prep_gcs_prefix,
+            sequence_gcs_prefix=req.sequence_gcs_prefix,
         )
-    from services.active8_release_model_profiles import model_profiles
-    from services.alpha_model_roster import model_order
-    selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
-    models = req.models or list(selected_order)
-    if set(models)-set(selected_order):
-        raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
-    if set(req.challenger_models) & set(selected_order):
-        raise HTTPException(status_code=422,detail="walk_forward_challenger_in_release_roster")
-    coverage = walk_forward_model_coverage(models)
-    resume_plan = _load_resume_plan(
-        req.resume_manifest_path,
-        windows,
-        models=models,
-        prep_gcs_prefix=req.prep_gcs_prefix,
-        sequence_gcs_prefix=req.sequence_gcs_prefix,
-    )
-    planned_windows = len(resume_plan["new_window_ids"])
-    return {
-        "dry_run": True,
-        "windows_count": len(windows),
-        "planned_retrains": planned_windows * len(coverage["native_retrain_models"]),
-        "planned_new_windows": planned_windows,
-        "resume_plan": resume_plan,
-        "planned_model_evaluations": len(windows) * len(models),
-        "estimated_tree_wall_clock_hours": planned_windows * 15 / 60 / max(1, req.concurrent_windows),
-        "model_coverage": coverage,
-        "data_access": data_access,
-        "cohort_id": req.cohort_id or (
-            f"active8-oof-{req.start_date}-{req.end_date}-"
-            f"tr{req.train_window_days}-te{req.test_window_days}"
-        ),
-        "prep_gcs_prefix": req.prep_gcs_prefix,
-        "sequence_gcs_prefix": req.sequence_gcs_prefix,
-        "sequence_batch_count": req.sequence_batch_count,
-        "windows": [
-            {
-                "window_id": w.window_id,
-                "train_range": (w.train_start, w.train_end),
-                "test_range": (w.test_start, w.test_end),
-            }
-            for w in windows
-        ],
-    }
+        planned_windows = len(resume_plan["new_window_ids"])
+        return {
+            "dry_run": True,
+            "windows_count": len(windows),
+            "planned_retrains": planned_windows * len(coverage["native_retrain_models"]),
+            "planned_new_windows": planned_windows,
+            "resume_plan": resume_plan,
+            "planned_model_evaluations": len(windows) * len(models),
+            "estimated_tree_wall_clock_hours": planned_windows * 15 / 60 / max(1, req.concurrent_windows),
+            "model_coverage": coverage,
+            "data_access": data_access,
+            "cohort_id": req.cohort_id or (
+                f"active8-oof-{req.start_date}-{req.end_date}-"
+                f"tr{req.train_window_days}-te{req.test_window_days}"
+            ),
+            "prep_gcs_prefix": req.prep_gcs_prefix,
+            "sequence_gcs_prefix": req.sequence_gcs_prefix,
+            "sequence_batch_count": req.sequence_batch_count,
+            "windows": [
+                {
+                    "window_id": w.window_id,
+                    "train_range": (w.train_start, w.train_end),
+                    "test_range": (w.test_start, w.test_end),
+                }
+                for w in windows
+            ],
+        }
+
+    return await asyncio.to_thread(_build_dry_run_sync)
+
+
+_WALK_FORWARD_RUN_LOCK = asyncio.Lock()
 
 
 @router.post("/walk_forward/run")
@@ -339,67 +345,79 @@ async def walk_forward_run(req: WalkForwardRequest):
                 "Use /walk_forward/dry-run first."
             ),
         )
+    async with _WALK_FORWARD_RUN_LOCK:
+        return await _walk_forward_run_impl(req)
 
+
+async def _walk_forward_run_impl(req: WalkForwardRequest):
     from services.walk_forward_retrain import MODELS_ALL, walk_forward_model_coverage
     from services.backtest_engine import walk_forward_windows
     from services import modal_client
 
     from services.training_source_preflight import require_single_adjustment_capture, sealed_batch_counts
     from services.walk_forward_retrain import _get_bucket
-    try:
-        source_bucket = _get_bucket()
-        require_single_adjustment_capture(source_bucket, prep_gcs_prefix=req.prep_gcs_prefix,
-                                          sequence_gcs_prefix=req.sequence_gcs_prefix)
-        # The orchestrator rejects any count that differs from the sealed manifests.
-        batch_count, sequence_batch_count = sealed_batch_counts(
-            source_bucket, prep_gcs_prefix=req.prep_gcs_prefix, sequence_gcs_prefix=req.sequence_gcs_prefix)
-        for field, sealed in (("batch_count", batch_count), ("sequence_batch_count", sequence_batch_count)):
-            if field in req.model_fields_set and getattr(req, field) != sealed:
-                raise ValueError(f"walk_forward_{field}_mismatch:{getattr(req, field)}!={sealed}")
-        if req.resume_manifest_path:
-            from services.active8_oof_cohort_materializer import load_verified_oof_manifest
-            from services.training_source_preflight import require_oof_training_sources
-            parent_manifest, _ = load_verified_oof_manifest(
-                req.resume_manifest_path, bucket=source_bucket, require_formal_lineage=True)
-            require_oof_training_sources(source_bucket, parent_manifest)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    trading_days, data_access, windows = _walk_forward_calendar_and_windows(req)
-    if not windows:
-        raise HTTPException(
-            status_code=400,
-            detail=f"No windows generated. trading_days={len(trading_days)}, need >= {req.train_window_days + req.test_window_days}",
+    def _prepare_walk_forward_run_sync():
+        try:
+            source_bucket = _get_bucket()
+            require_single_adjustment_capture(source_bucket, prep_gcs_prefix=req.prep_gcs_prefix,
+                                              sequence_gcs_prefix=req.sequence_gcs_prefix)
+            # The orchestrator rejects any count that differs from the sealed manifests.
+            batch_count, sequence_batch_count = sealed_batch_counts(
+                source_bucket, prep_gcs_prefix=req.prep_gcs_prefix, sequence_gcs_prefix=req.sequence_gcs_prefix)
+            for field, sealed in (("batch_count", batch_count), ("sequence_batch_count", sequence_batch_count)):
+                if field in req.model_fields_set and getattr(req, field) != sealed:
+                    raise ValueError(f"walk_forward_{field}_mismatch:{getattr(req, field)}!={sealed}")
+            if req.resume_manifest_path:
+                from services.active8_oof_cohort_materializer import load_verified_oof_manifest
+                from services.training_source_preflight import require_oof_training_sources
+                parent_manifest, _ = load_verified_oof_manifest(
+                    req.resume_manifest_path, bucket=source_bucket, require_formal_lineage=True)
+                require_oof_training_sources(source_bucket, parent_manifest)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        trading_days, data_access, windows = _walk_forward_calendar_and_windows(req)
+        if not windows:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No windows generated. trading_days={len(trading_days)}, need >= {req.train_window_days + req.test_window_days}",
+            )
+
+        windows_payload = [
+            {
+                "window_id": w.window_id,
+                "train_start": w.train_start,
+                "train_end":   w.train_end,
+                "test_start":  w.test_start,
+                "test_end":    w.test_end,
+            }
+            for w in windows
+        ]
+        from services.active8_release_model_profiles import model_profiles
+        from services.alpha_model_roster import model_order
+        selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
+        models = req.models or list(selected_order)
+        if set(models)-set(selected_order):
+            raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
+        if set(req.challenger_models) & set(selected_order):
+            raise HTTPException(status_code=422,detail="walk_forward_challenger_in_release_roster")
+        cohort_id = req.cohort_id or (
+            f"active8-oof-{req.start_date}-{req.end_date}-"
+            f"tr{req.train_window_days}-te{req.test_window_days}"
         )
+        resume_plan = _load_resume_plan(
+            req.resume_manifest_path,
+            windows,
+            models=models,
+            prep_gcs_prefix=req.prep_gcs_prefix,
+            sequence_gcs_prefix=req.sequence_gcs_prefix,
+        )
+        coverage = walk_forward_model_coverage(models)
+        return batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, coverage
 
-    windows_payload = [
-        {
-            "window_id": w.window_id,
-            "train_start": w.train_start,
-            "train_end":   w.train_end,
-            "test_start":  w.test_start,
-            "test_end":    w.test_end,
-        }
-        for w in windows
-    ]
-    from services.active8_release_model_profiles import model_profiles
-    from services.alpha_model_roster import model_order
-    selected_order = model_order(model_profiles(schema_version=req.model_profile_schema_version),complete=True)
-    models = req.models or list(selected_order)
-    if set(models)-set(selected_order):
-        raise HTTPException(status_code=422,detail="walk_forward_roster_profile_mismatch")
-    if set(req.challenger_models) & set(selected_order):
-        raise HTTPException(status_code=422,detail="walk_forward_challenger_in_release_roster")
-    cohort_id = req.cohort_id or (
-        f"active8-oof-{req.start_date}-{req.end_date}-"
-        f"tr{req.train_window_days}-te{req.test_window_days}"
-    )
-    resume_plan = _load_resume_plan(
-        req.resume_manifest_path,
-        windows,
-        models=models,
-        prep_gcs_prefix=req.prep_gcs_prefix,
-        sequence_gcs_prefix=req.sequence_gcs_prefix,
+    batch_count, sequence_batch_count, data_access, windows, windows_payload, models, cohort_id, resume_plan, model_coverage = await asyncio.to_thread(
+        _prepare_walk_forward_run_sync
     )
 
     # KD-03: each window's record-only HMM gets the live contract env cut at its own train_end.
@@ -468,7 +486,7 @@ async def walk_forward_run(req: WalkForwardRequest):
         "fn_call_id": fn_call_id,
         "windows_planned": len(windows),
         "models": models,
-        "model_coverage": walk_forward_model_coverage(models),
+        "model_coverage": model_coverage,
         "data_access": data_access,
         "resume_plan": resume_plan,
         "hmm_windows": {wid: {k: v for k, v in item.items() if k != "env"} for wid, item in hmm_windows.items()},
@@ -1294,9 +1312,11 @@ async def dispatch_oof_full_fit_training(
         feature_pool_path = (
             f"walk_forward/oof_cohorts/{cohort_id}/full_fit/feature_pool.json"
         )
-        bucket.blob(feature_pool_path).upload_from_string(
-            json.dumps(feature_consensus, sort_keys=True),
-            content_type="application/json",
+        await asyncio.to_thread(
+            lambda: bucket.blob(feature_pool_path).upload_from_string(
+                json.dumps(feature_consensus, sort_keys=True),
+                content_type="application/json",
+            )
         )
         feature_pool_contract = {
             "path": feature_pool_path,
@@ -1309,28 +1329,34 @@ async def dispatch_oof_full_fit_training(
         f"walk_forward/oof_cohorts/{cohort_id}/full_fit/"
         f"{knowledge_cutoff_date}.json"
     )
-    receipt_blob = bucket.blob(receipt_path)
-    receipt: dict[str, Any] = {}
+    def _load_receipt_blob_sync():
+        nonlocal plan, receipt_path, knowledge_cutoff_date
+        rb = bucket.blob(receipt_path)
+        rc: dict[str, Any] = {}
+        if not rb.exists():
+            prior_path = find_prior_full_fit_receipt(
+                bucket=bucket, manifest=manifest, plan=plan, cutoff=knowledge_cutoff_date,
+                pit_certification_sha256=pit_sha,
+            )
+            if prior_path:
+                # Re-enter the normal owner/poll/validation path with its original
+                # cutoff. Do not relabel old evidence as newly matured evidence.
+                plan = {**plan, "requested_knowledge_cutoff_date": knowledge_cutoff_date,
+                        "reused_full_fit_inputs": True, "input_identity": input_identity}
+                receipt_path = prior_path
+                rb = bucket.blob(receipt_path)
+                knowledge_cutoff_date = prior_path.rsplit('/', 1)[-1].removesuffix('.json')
+        if rb.exists():
+            rc = json.loads(rb.download_as_text())
+        return rb, rc
+
     from services.active8_full_fit_reuse import find_prior_full_fit_receipt, full_fit_input_identity
 
     input_identity = full_fit_input_identity(manifest, plan)
     # A full fit reports the PIT flag of the receipt it was dispatched with (C28-02 §4.4).
     pit_sha = (pit_certification or {}).get("receipt_sha256") or None
-    if not receipt_blob.exists():
-        prior_path = find_prior_full_fit_receipt(
-            bucket=bucket, manifest=manifest, plan=plan, cutoff=knowledge_cutoff_date,
-            pit_certification_sha256=pit_sha,
-        )
-        if prior_path:
-            # Re-enter the normal owner/poll/validation path with its original
-            # cutoff. Do not relabel old evidence as newly matured evidence.
-            plan = {**plan, "requested_knowledge_cutoff_date": knowledge_cutoff_date,
-                    "reused_full_fit_inputs": True, "input_identity": input_identity}
-            receipt_path = prior_path
-            receipt_blob = bucket.blob(receipt_path)
-            knowledge_cutoff_date = prior_path.rsplit('/', 1)[-1].removesuffix('.json')
-    if receipt_blob.exists():
-        receipt = json.loads(receipt_blob.download_as_text())
+    receipt_blob, receipt = await asyncio.to_thread(_load_receipt_blob_sync)
+    if receipt:
         if (receipt.get("pit_certification_sha256") or None) != pit_sha:
             return {**plan, "status": "blocked", "reason": "full_fit_pit_certification_mismatch",
                     "receipt_path": receipt_path, "training_dispatched": False}
@@ -1384,7 +1410,11 @@ async def dispatch_oof_full_fit_training(
     if recoverable_retry_limit:
         terminal_path = str(receipt.get("terminal_payload_path") or "")
         terminal_checksum = str(receipt.get("terminal_payload_checksum") or "")
-        terminal_raw = bucket.blob(terminal_path).download_as_text() if terminal_path else ""
+        terminal_raw = (
+            await asyncio.to_thread(lambda: bucket.blob(terminal_path).download_as_text())
+            if terminal_path
+            else ""
+        )
         terminal_payload = json.loads(terminal_raw) if terminal_raw else {}
         recoverable_retry_limit = (
             bool(terminal_raw)
@@ -1408,13 +1438,15 @@ async def dispatch_oof_full_fit_training(
     )
     if terminal_validation_blocked:
         prior_run_id = str(receipt.get("run_id") or "")
-        rows = LEARNING_D1_CLIENT.query(
-            """
-            SELECT *
-            FROM model_artifact_registry
-            WHERE training_run_id = ?
-            """,
-            [prior_run_id],
+        rows = await asyncio.to_thread(
+            lambda: LEARNING_D1_CLIENT.query(
+                """
+                SELECT *
+                FROM model_artifact_registry
+                WHERE training_run_id = ?
+                """,
+                [prior_run_id],
+            )
         )
         source_rows = _select_oof_full_fit_source_rows(rows, plan["release_models"])
         if set(source_rows) != set(plan["release_models"]):
@@ -1461,7 +1493,8 @@ async def dispatch_oof_full_fit_training(
                     "source_manifest_checksum": str(manifest.get("manifest_checksum") or ""),
                 },
             }
-            receipt_blob.upload_from_string(
+            await asyncio.to_thread(
+                receipt_blob.upload_from_string,
                 json.dumps(receipt, sort_keys=True),
                 content_type="application/json",
             )
@@ -1500,7 +1533,8 @@ async def dispatch_oof_full_fit_training(
             "receipt_path": receipt_path,
         }
         if recoverable_retry_limit:
-            receipt_blob.upload_from_string(
+            await asyncio.to_thread(
+                receipt_blob.upload_from_string,
                 json.dumps(
                     {key: value for key, value in normalized.items() if key != "receipt_path"},
                     sort_keys=True,
@@ -1529,13 +1563,15 @@ async def dispatch_oof_full_fit_training(
                  "reason": "calibration_label_known_purge_upgrade",
                  "knowledge_cutoff_date": knowledge_cutoff_date},
             ]}
-        rows = LEARNING_D1_CLIENT.query(
-            """
-            SELECT *
-            FROM model_artifact_registry
-            WHERE training_run_id = ?
-            """,
-            [prior_run_id],
+        rows = await asyncio.to_thread(
+            lambda: LEARNING_D1_CLIENT.query(
+                """
+                SELECT *
+                FROM model_artifact_registry
+                WHERE training_run_id = ?
+                """,
+                [prior_run_id],
+            )
         )
         source_rows = _select_oof_full_fit_source_rows(rows, plan["release_models"])
         by_model = {
@@ -1569,7 +1605,8 @@ async def dispatch_oof_full_fit_training(
                     "offline_failed_models": offline_failed,
                     "retry_required": False,
                 }
-                receipt_blob.upload_from_string(
+                await asyncio.to_thread(
+                    receipt_blob.upload_from_string,
                     json.dumps(blocked, sort_keys=True),
                     content_type="application/json",
                 )
@@ -1588,16 +1625,21 @@ async def dispatch_oof_full_fit_training(
                 "offline_failed_models": offline_failed,
                 "retry_required": False,
             }
-            receipt_blob.upload_from_string(
+            await asyncio.to_thread(
+                receipt_blob.upload_from_string,
                 json.dumps(completed, sort_keys=True),
                 content_type="application/json",
             )
             return {**plan, **completed, "retry_required": False, "receipt_path": receipt_path}
 
-        webhook = OPS_D1_CLIENT.query(
-            "SELECT status, payload_summary FROM webhook_log WHERE idempotency_key = ? LIMIT 1",
-            [prior_run_id],
-        )
+        def _load_webhook_sync():
+            webhook = OPS_D1_CLIENT.query(
+                "SELECT status, payload_summary FROM webhook_log WHERE idempotency_key = ? LIMIT 1",
+                [prior_run_id],
+            )
+            return webhook
+
+        webhook = await asyncio.to_thread(_load_webhook_sync)
         webhook_row = webhook[0] if webhook else {}
         webhook_status = str(webhook_row.get("status") or "").lower()
         registry_repair: dict[str, Any] | None = None
@@ -1608,7 +1650,9 @@ async def dispatch_oof_full_fit_training(
 
         if terminal_payload_path:
             try:
-                terminal_payload_summary = bucket.blob(terminal_payload_path).download_as_text()
+                terminal_payload_summary = await asyncio.to_thread(
+                    lambda: bucket.blob(terminal_payload_path).download_as_text()
+                )
                 actual_checksum = hashlib.sha256(
                     terminal_payload_summary.encode("utf-8")
                 ).hexdigest()
@@ -1666,23 +1710,27 @@ async def dispatch_oof_full_fit_training(
                             f"walk_forward/oof_cohorts/{cohort_id}/full_fit/"
                             f"{knowledge_cutoff_date}.{prior_run_id}.terminal.json"
                         )
-                        terminal_blob = bucket.blob(terminal_payload_path)
-                        if terminal_blob.exists():
-                            existing = terminal_blob.download_as_text()
-                            if hashlib.sha256(existing.encode("utf-8")).hexdigest() != terminal_payload_checksum:
-                                raise RuntimeError("oof_full_fit_terminal_payload_immutable_conflict")
-                        else:
-                            terminal_blob.upload_from_string(
-                                terminal_payload_summary,
-                                content_type="application/json",
-                            )
+                        def _persist_terminal_blob_sync():
+                            terminal_blob = bucket.blob(terminal_payload_path)
+                            if terminal_blob.exists():
+                                existing = terminal_blob.download_as_text()
+                                if hashlib.sha256(existing.encode("utf-8")).hexdigest() != terminal_payload_checksum:
+                                    raise RuntimeError("oof_full_fit_terminal_payload_immutable_conflict")
+                            else:
+                                terminal_blob.upload_from_string(
+                                    terminal_payload_summary,
+                                    content_type="application/json",
+                                )
+
+                        await asyncio.to_thread(_persist_terminal_blob_sync)
                         receipt = {
                             **receipt,
                             "function_call_id": function_call_id,
                             "terminal_payload_path": terminal_payload_path,
                             "terminal_payload_checksum": terminal_payload_checksum,
                         }
-                        receipt_blob.upload_from_string(
+                        await asyncio.to_thread(
+                            receipt_blob.upload_from_string,
                             json.dumps(receipt, sort_keys=True),
                             content_type="application/json",
                         )
@@ -1703,34 +1751,37 @@ async def dispatch_oof_full_fit_training(
         ):
             from routers import retrain_trigger as retrain_trigger_router
 
-            try:
-                retrain_trigger_router.retrain_lock.release(
-                    str((receipt.get("dispatch") or {}).get("lock_key") or f"retrain:{knowledge_cutoff_date}"),
-                    expected_metadata={"run_id": prior_run_id},
-                )
-            except Exception as exc:  # noqa: BLE001 - lock TTL remains the final safety net.
-                logger.warning("OOF full-fit terminal lock release failed: %s", exc)
-            OPS_D1_CLIENT.execute(
+            def _record_terminal_poll_sync():
+                try:
+                    retrain_trigger_router.retrain_lock.release(
+                        str((receipt.get("dispatch") or {}).get("lock_key") or f"retrain:{knowledge_cutoff_date}"),
+                        expected_metadata={"run_id": prior_run_id},
+                    )
+                except Exception as exc:  # noqa: BLE001 - lock TTL remains the final safety net.
+                    logger.warning("OOF full-fit terminal lock release failed: %s", exc)
+                OPS_D1_CLIENT.execute(
                 """
                 UPDATE webhook_log
                 SET received_at = datetime('now'), source = ?, payload_summary = ?,
                     status = ?, downstream_notes = ?
                 WHERE idempotency_key = ?
                 """,
-                [
-                    "ml-controller-durable-modal-poll",
-                    json.dumps({
-                        "run_id": prior_run_id,
-                        "cohort_id": cohort_id,
-                        "terminal_payload_path": terminal_payload_path or None,
-                        "terminal_payload_checksum": terminal_payload_checksum or None,
-                        "modal_poll": modal_poll,
-                    }, sort_keys=True),
-                    webhook_status,
-                    "durable_modal_poll_terminal",
-                    prior_run_id,
-                ],
-            )
+                    [
+                        "ml-controller-durable-modal-poll",
+                        json.dumps({
+                            "run_id": prior_run_id,
+                            "cohort_id": cohort_id,
+                            "terminal_payload_path": terminal_payload_path or None,
+                            "terminal_payload_checksum": terminal_payload_checksum or None,
+                            "modal_poll": modal_poll,
+                        }, sort_keys=True),
+                        webhook_status,
+                        "durable_modal_poll_terminal",
+                        prior_run_id,
+                    ],
+                )
+
+            await asyncio.to_thread(_record_terminal_poll_sync)
         # Repair only the checksum-bound canonical OOF owner. Historical candidate
         # types never participate in source selection or registry ownership.
         if webhook_status == "completed" and (missing or training_failed):
@@ -1744,13 +1795,15 @@ async def dispatch_oof_full_fit_training(
                 expected_promotion_models=plan["promotion_eligible_models"],
             )
             if registry_repair["status"] == "repaired":
-                rows = LEARNING_D1_CLIENT.query(
-                    """
-                    SELECT *
-                    FROM model_artifact_registry
-                    WHERE training_run_id = ?
-                    """,
-                    [prior_run_id],
+                rows = await asyncio.to_thread(
+                    lambda: LEARNING_D1_CLIENT.query(
+                        """
+                        SELECT *
+                        FROM model_artifact_registry
+                        WHERE training_run_id = ?
+                        """,
+                        [prior_run_id],
+                    )
                 )
                 source_rows = _select_oof_full_fit_source_rows(rows, plan["release_models"])
                 by_model = {
@@ -1785,7 +1838,8 @@ async def dispatch_oof_full_fit_training(
                             "retry_required": False,
                             "registry_repair": registry_repair,
                         }
-                        receipt_blob.upload_from_string(
+                        await asyncio.to_thread(
+                            receipt_blob.upload_from_string,
                             json.dumps(blocked, sort_keys=True),
                             content_type="application/json",
                         )
@@ -1808,7 +1862,8 @@ async def dispatch_oof_full_fit_training(
                         "retry_required": False,
                         "registry_repair": registry_repair,
                     }
-                    receipt_blob.upload_from_string(
+                    await asyncio.to_thread(
+                        receipt_blob.upload_from_string,
                         json.dumps(completed, sort_keys=True),
                         content_type="application/json",
                     )
@@ -1842,7 +1897,8 @@ async def dispatch_oof_full_fit_training(
                 "retry_required": True,
                 "receipt_path": receipt_path,
             }
-            receipt_blob.upload_from_string(
+            await asyncio.to_thread(
+                receipt_blob.upload_from_string,
                 json.dumps(blocked, sort_keys=True),
                 content_type="application/json",
             )
@@ -1951,7 +2007,8 @@ async def dispatch_oof_full_fit_training(
         "dispatch": result,
         **({"pit_certification_sha256": pit_sha} if pit_sha else {}),
     }
-    receipt_blob.upload_from_string(
+    await asyncio.to_thread(
+        receipt_blob.upload_from_string,
         json.dumps(dispatched, sort_keys=True),
         content_type="application/json",
     )
@@ -2176,16 +2233,17 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             detail="forward shadow coverage may only be recorded by the daily durable OOF lifecycle",
         )
     from services.trading_config_loader import load_merged_trading_config_with_contract
-    native_config=load_merged_trading_config_with_contract().config
+    native_config = (await asyncio.to_thread(load_merged_trading_config_with_contract)).config
     if native_config.get('l4Distribution') is not None:
         from services.paper_strategy_mode import refresh_family, r33_native_refresh_skip
         if skipped := r33_native_refresh_skip(native_config, cohort_id=req.cohort_id, as_of=req.knowledge_cutoff_date):
             return skipped
         from services.l4_oof_lifecycle import materialize_native_base
         from services.walk_forward_retrain import _get_bucket
+        native_bucket = await asyncio.to_thread(_get_bucket)
         return await materialize_native_base(manifest_path=req.manifest_path or f'walk_forward/oof_cohorts/{req.cohort_id}/manifest.json',
             cohort_id=req.cohort_id,as_of=req.knowledge_cutoff_date,cadence=req.lifecycle_cadence,dry_run=req.dry_run,
-            dispatch_full_fit=req.dispatch_full_fit,poll_only=req.full_fit_poll_only,bucket=_get_bucket(),client=LEARNING_D1_CLIENT,model_family=refresh_family(native_config))
+            dispatch_full_fit=req.dispatch_full_fit,poll_only=req.full_fit_poll_only,bucket=native_bucket,client=LEARNING_D1_CLIENT,model_family=refresh_family(native_config))
     from services.walk_forward_retrain import _get_bucket
     from services.active8_oof_cohort_materializer import (
         build_oof_snapshot_rows,
@@ -2222,36 +2280,42 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
     from services import d1_client
 
     learning_client = client_for_domain(D1DataDomain.LEARNING)
-    bucket = _get_bucket()
+    bucket = await asyncio.to_thread(_get_bucket)
     if bucket is None:
         raise HTTPException(status_code=500, detail="GCS unavailable")
     path = req.manifest_path or f"walk_forward/oof_cohorts/{req.cohort_id}/manifest.json"
     try:
-        manifest, _raw = load_verified_oof_manifest(
-            path,
-            bucket=bucket,
-            require_formal_lineage=True,
-            expected_producer_source_sha=req.expected_producer_source_sha,
-        )
-        if manifest["cohort_id"] != req.cohort_id:
-            raise ValueError("requested_cohort_manifest_mismatch")
-        persisted = learning_client.query(
-            """
-            SELECT status, prediction_storage_mode
-              FROM active8_oof_cohorts
-             WHERE cohort_id = ?
-            """,
-            [req.cohort_id],
-        )
-        materialized_indexes = learning_client.query(
-            """
-            SELECT artifact_kind, source_manifest_checksum,
-                   eligibility_policy_version
-              FROM active8_oof_materialized_artifacts
-             WHERE cohort_id = ?
-               AND artifact_kind IN ('allocator_ev_snapshots', 'l4_predictions')
-            """,
-            [req.cohort_id],
+        def _load_manifest_and_index_state_sync():
+            mf, raw_mf = load_verified_oof_manifest(
+                path,
+                bucket=bucket,
+                require_formal_lineage=True,
+                expected_producer_source_sha=req.expected_producer_source_sha,
+            )
+            if mf["cohort_id"] != req.cohort_id:
+                raise ValueError("requested_cohort_manifest_mismatch")
+            persisted = learning_client.query(
+                """
+                SELECT status, prediction_storage_mode
+                  FROM active8_oof_cohorts
+                 WHERE cohort_id = ?
+                """,
+                [req.cohort_id],
+            )
+            materialized_indexes = learning_client.query(
+                """
+                SELECT artifact_kind, source_manifest_checksum,
+                       eligibility_policy_version
+                  FROM active8_oof_materialized_artifacts
+                 WHERE cohort_id = ?
+                   AND artifact_kind IN ('allocator_ev_snapshots', 'l4_predictions')
+                """,
+                [req.cohort_id],
+            )
+            return mf, raw_mf, persisted, materialized_indexes
+
+        manifest, _raw, persisted, materialized_indexes = await asyncio.to_thread(
+            _load_manifest_and_index_state_sync
         )
         reuse_indexed = _can_reuse_indexed_oof_base(
             persisted,
@@ -2647,21 +2711,24 @@ async def materialize_walk_forward_oof(req: OofMaterializeRequest):
             from services.ev_operational_parity import assess_ev_operational_parity
             from services.worker_config_client import worker_fetch
 
-            latest = CORE_D1_CLIENT.query(
-                """
-                SELECT MAX(date) prediction_date
-                FROM daily_recommendations
-                WHERE json_extract(score_components, '$.semanticVersion') = ?
-                """,
-                ["score-v2-active8-components-v3"],
-            )
-            latest_date = str((latest[0] if latest else {}).get("prediction_date") or "")
-            parity_rows = load_native_pit_component_rows([{"prediction_date": latest_date}]) if latest_date else []
-            parity = assess_ev_operational_parity(
-                l4_artifact=l4_artifact,
-                fusion_artifact=fusion_artifact,
-                native_rows=parity_rows,
-            )
+            def _assess_ev_parity_sync():
+                latest_rows = CORE_D1_CLIENT.query(
+                    """
+                    SELECT MAX(date) prediction_date
+                    FROM daily_recommendations
+                    WHERE json_extract(score_components, '$.semanticVersion') = ?
+                    """,
+                    ["score-v2-active8-components-v3"],
+                )
+                ld = str((latest_rows[0] if latest_rows else {}).get("prediction_date") or "")
+                p_rows = load_native_pit_component_rows([{"prediction_date": ld}]) if ld else []
+                return assess_ev_operational_parity(
+                    l4_artifact=l4_artifact,
+                    fusion_artifact=fusion_artifact,
+                    native_rows=p_rows,
+                )
+
+            parity = await asyncio.to_thread(_assess_ev_parity_sync)
             owner_parity = (
                 parity.get("owner_decisions")
                 if isinstance(parity.get("owner_decisions"), dict)
@@ -3804,10 +3871,13 @@ async def r33_readiness(req: R33ReadinessRequest):
     from services.r33_readiness import run_r33_readiness
     from services.walk_forward_retrain import _get_bucket
 
-    bucket = _get_bucket()
-    if bucket is None:
-        raise HTTPException(status_code=500, detail="GCS unavailable")
-    return await run_r33_readiness(end_date=req.end_date, bucket=bucket)
+    def _run_readiness_sync():
+        bucket = _get_bucket()
+        if bucket is None:
+            raise HTTPException(status_code=500, detail="GCS unavailable")
+        return asyncio.run(run_r33_readiness(end_date=req.end_date, bucket=bucket))
+
+    return await asyncio.to_thread(_run_readiness_sync)
 
 
 _OOF_LIFECYCLE_LOCK = asyncio.Lock()
@@ -3863,7 +3933,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     exact_producer_source_sha: str | None = None
     if req.continuation_only and req.expected_cohort_id:
         try:
-            exact_path, exact_manifest, exact_producer_source_sha = _exact_ready_oof_manifest(
+            exact_path, exact_manifest, exact_producer_source_sha = await asyncio.to_thread(
+                _exact_ready_oof_manifest,
                 bucket,
                 req.expected_cohort_id,
             )
@@ -3872,7 +3943,9 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 from services.oof_continuation import probe_exact_cohort_wait
                 compute = await probe_exact_cohort_wait(bucket, req.expected_cohort_id)
                 if compute.get('manifest_published'):
-                    exact_path, exact_manifest, exact_producer_source_sha = _exact_ready_oof_manifest(bucket, req.expected_cohort_id)
+                    exact_path, exact_manifest, exact_producer_source_sha = await asyncio.to_thread(
+                        _exact_ready_oof_manifest, bucket, req.expected_cohort_id
+                    )
                 else:
                     return {"status": "pending", "reason": str(exc), "cadence": cadence,
                             "cohort_id": req.expected_cohort_id, "training_dispatched": False,
@@ -3885,8 +3958,10 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         if single_b and req.model_profile_schema_version not in (TIMEXER_EXO_PROFILE_SCHEMA, EXO131_PROFILE, R33_PROFILE):
             raise HTTPException(409, 'single_b_oof_continuation_profile_mismatch')
     else:
-        parent = (_latest_ready_oof_manifest(bucket) if req.model_profile_schema_version == MODEL_PROFILE_SCHEMA_VERSION
-                  else _latest_ready_oof_manifest(bucket, model_profile_schema_version=req.model_profile_schema_version))
+        parent = await asyncio.to_thread(
+            lambda: (_latest_ready_oof_manifest(bucket) if req.model_profile_schema_version == MODEL_PROFILE_SCHEMA_VERSION
+                     else _latest_ready_oof_manifest(bucket, model_profile_schema_version=req.model_profile_schema_version))
+        )
     parent_manifest = parent[1] if parent is not None else {}
     if cadence != "monthly" and R33_PROFILE in (req.model_profile_schema_version,
                                                 parent_manifest.get("model_profile_schema_version")):
@@ -3905,25 +3980,34 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     # use the latest independently verified immutable prep.
     # Pin model lineage, not the daily maturity watermark, during release polling.
     pinned_prep = bool(exact_producer_source_sha and cadence != "daily")
-    prep_gcs_prefix = "" if pinned_prep else (_latest_canonical_prep_prefix(bucket, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version)) or "")
-    if not pinned_prep and req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
-        from services.training_policy import R33_PREP_SUFFIX
-        prep_gcs_prefix = _latest_canonical_prep_prefix(bucket, expanded_history=True, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
-                                                        required_suffix=R33_PREP_SUFFIX if req.model_profile_schema_version == R33_PROFILE else None) or ""
-    if not prep_gcs_prefix:
-        prep_gcs_prefix = str(parent_manifest.get("prep_gcs_prefix") or "").strip().rstrip("/")
-    if not prep_gcs_prefix or prep_gcs_prefix == "universal":
-        raise HTTPException(status_code=422, detail="OOF lifecycle immutable canonical prep unavailable")
-    try:
-        dates, calendar_evidence = _oof_lifecycle_calendar(
-            req.end_date,
-            bucket=bucket,
-            prep_gcs_prefix=prep_gcs_prefix,
-            expected_producer_source_sha=exact_producer_source_sha if pinned_prep else None,
-        expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _resolve_prep_and_calendar_sync():
+        prep_gcs_prefix = "" if pinned_prep else (_latest_canonical_prep_prefix(bucket, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version)) or "")
+        if not pinned_prep and req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION:
+            from services.training_policy import R33_PREP_SUFFIX
+            prep_gcs_prefix = _latest_canonical_prep_prefix(
+                bucket,
+                expanded_history=True,
+                expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
+                required_suffix=R33_PREP_SUFFIX if req.model_profile_schema_version == R33_PROFILE else None,
+            ) or ""
+        if not prep_gcs_prefix:
+            prep_gcs_prefix = str(parent_manifest.get("prep_gcs_prefix") or "").strip().rstrip("/")
+        if not prep_gcs_prefix or prep_gcs_prefix == "universal":
+            raise HTTPException(status_code=422, detail="OOF lifecycle immutable canonical prep unavailable")
+        try:
+            dates, calendar_evidence = _oof_lifecycle_calendar(
+                req.end_date,
+                bucket=bucket,
+                prep_gcs_prefix=prep_gcs_prefix,
+                expected_producer_source_sha=exact_producer_source_sha if pinned_prep else None,
+                expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return prep_gcs_prefix, dates, calendar_evidence
+
+    prep_gcs_prefix, dates, calendar_evidence = await asyncio.to_thread(_resolve_prep_and_calendar_sync)
     training_min_folds = (OOF_PROMOTION_MIN_FOLDS if req.continuation_only
         else _oof_training_min_folds(req.model_profile_schema_version))
     test_sessions = _oof_test_sessions(req.model_profile_schema_version)
@@ -3943,7 +4027,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     daily_forward_extension_plan: dict[str, Any] | None = None
     daily_batch_ready = bool(cadence == "daily" and req.dispatch_full_fit and parent is None and req.model_profile_schema_version != MODEL_PROFILE_SCHEMA_VERSION)
     if cadence == "daily" and req.dispatch_full_fit and parent and not req.continuation_only:
-        physical_dates, coverage = _oof_manifest_observed_core_dates(bucket, parent_manifest)
+        physical_dates, coverage = await asyncio.to_thread(_oof_manifest_observed_core_dates, bucket, parent_manifest)
         calendar_evidence["parent_physical_coverage"] = coverage
         daily_batch_ready = (len(parent_manifest.get("windows") or []) < training_min_folds
             or _daily_cohort_batch_ready(parent_manifest, dates, physical_dates))
@@ -3958,8 +4042,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             }
         parent_path, parent_daily_manifest = selected
         try:
-            parent_physical_dates, parent_physical_coverage = (
-                _oof_manifest_observed_core_dates(bucket, parent_daily_manifest)
+            parent_physical_dates, parent_physical_coverage = await asyncio.to_thread(
+                _oof_manifest_observed_core_dates, bucket, parent_daily_manifest
             )
             parent_end = parent_physical_dates[-1] if parent_physical_dates else ""
             new_mature_dates = [date for date in dates if date > parent_end]
@@ -4024,8 +4108,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             parent_windows = list(parent_manifest.get("windows") or [])
             parent_fold_count = len(parent_windows)
             try:
-                parent_physical_dates, parent_physical_coverage = (
-                    _oof_manifest_observed_core_dates(bucket, parent_manifest)
+                parent_physical_dates, parent_physical_coverage = await asyncio.to_thread(
+                    _oof_manifest_observed_core_dates, bucket, parent_manifest
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -4081,16 +4165,18 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                 f"tr{OOF_TRAIN_SESSIONS}-te{test_sessions}"
             )
             manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
-        manifest_blob = bucket.blob(manifest_path)
         dispatch_path = f"walk_forward/oof_cohorts/{cohort_id}/dispatch.json"
-        dispatch_blob = bucket.blob(dispatch_path)
-        if manifest_blob.exists():
-            manifest = json.loads(manifest_blob.download_as_text())
+        manifest_blob, dispatch_blob = await asyncio.to_thread(
+            lambda: (bucket.blob(manifest_path), bucket.blob(dispatch_path))
+        )
+        if await asyncio.to_thread(manifest_blob.exists):
+            manifest = json.loads(await asyncio.to_thread(manifest_blob.download_as_text))
             if manifest.get("status") == "ready":
-                if dispatch_blob.exists():
-                    dispatch = json.loads(dispatch_blob.download_as_text())
+                if await asyncio.to_thread(dispatch_blob.exists):
+                    dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
                     if dispatch.get("status") != "terminal_completed":
-                        dispatch_blob.upload_from_string(
+                        await asyncio.to_thread(
+                            dispatch_blob.upload_from_string,
                             json.dumps({
                                 **dispatch,
                                 "status": "terminal_completed",
@@ -4110,8 +4196,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     "manifest_status": manifest.get("status"),
                 }
         else:
-            if dispatch_blob.exists():
-                dispatch = json.loads(dispatch_blob.download_as_text())
+            if await asyncio.to_thread(dispatch_blob.exists):
+                dispatch = json.loads(await asyncio.to_thread(dispatch_blob.download_as_text))
                 # Provider liveness, not age, owns duplicate-training protection.
                 # The OOF function may run eight hours, plus time in its queue.
                 if dispatch.get("status") == "spawned":
@@ -4138,7 +4224,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                             "function_call_id": dispatch.get("function_call_id"),
                             "probe": call_state,
                         }
-                    dispatch_blob.upload_from_string(
+                    await asyncio.to_thread(
+                        dispatch_blob.upload_from_string,
                         json.dumps({
                             **dispatch,
                             "status": f"terminal_{call_state['status']}",
@@ -4178,7 +4265,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             if req.dry_run:
                 preview = await walk_forward_dry_run(plan)
                 return {"status": "dry_run", "cadence": cadence, "plan": preview}
-            dispatch_blob.upload_from_string(
+            await asyncio.to_thread(
+                dispatch_blob.upload_from_string,
                 json.dumps({
                     "schema_version": "active8-oof-dispatch-v1",
                     "status": "dispatching",
@@ -4191,7 +4279,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             try:
                 spawned = await walk_forward_run(plan)
             except Exception as exc:
-                dispatch_blob.upload_from_string(
+                await asyncio.to_thread(
+                    dispatch_blob.upload_from_string,
                     json.dumps({
                         "schema_version": "active8-oof-dispatch-v1",
                         "status": "failed",
@@ -4203,7 +4292,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
                     content_type="application/json",
                 )
                 raise
-            dispatch_blob.upload_from_string(
+            await asyncio.to_thread(
+                dispatch_blob.upload_from_string,
                 json.dumps({
                     "schema_version": "active8-oof-dispatch-v1",
                     "status": "spawned",
@@ -4220,7 +4310,7 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     # evidence beyond the formal cohort endpoint; never claim freshness from dates alone.
     if daily_batch_ready and selected is not None:
         ready_path, ready_manifest = selected
-        physical_dates, coverage = _oof_manifest_observed_core_dates(bucket, ready_manifest)
+        physical_dates, coverage = await asyncio.to_thread(_oof_manifest_observed_core_dates, bucket, ready_manifest)
         remaining = [day for day in dates if physical_dates and day > max(physical_dates)]
         if remaining:
             daily_forward_extension_plan = {
@@ -4264,9 +4354,9 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         knowledge_cutoff_date,
         cadence,
     )
-    lifecycle_blob = bucket.blob(lifecycle_path)
-    if lifecycle_blob.exists():
-        receipt = json.loads(lifecycle_blob.download_as_text())
+    lifecycle_blob = await asyncio.to_thread(bucket.blob, lifecycle_path)
+    if await asyncio.to_thread(lifecycle_blob.exists):
+        receipt = json.loads(await asyncio.to_thread(lifecycle_blob.download_as_text))
         if _oof_lifecycle_receipt_matches_active_policy(
             receipt,
             cadence=cadence,
@@ -4405,7 +4495,8 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         or candidate_forward_promotion_failed
     )
     if not req.dry_run and not dependency_retry_required:
-        lifecycle_blob.upload_from_string(
+        await asyncio.to_thread(
+            lifecycle_blob.upload_from_string,
             json.dumps({
                 "schema_version": OOF_LIFECYCLE_RECEIPT_SCHEMA_VERSION,
                 "materialization_policy_version": _active_oof_materialization_policy_version(),
@@ -4590,10 +4681,10 @@ def archive_walk_forward_oof_storage(req: OofStorageArchiveRequest):
         cutoff_date=req.cutoff_date, after_rowid=req.after_rowid, limit=req.limit)
 
 
-@router.post("/walk_forward/oof/retention/archive")
-async def archive_walk_forward_oof(req: OofRetentionArchiveRequest):
-    """Archive superseded OOF payloads before bounded hot-D1 deletion."""
+_OOF_RETENTION_ARCHIVE_LOCK = asyncio.Lock()
 
+
+def _archive_walk_forward_oof_sync(req: OofRetentionArchiveRequest) -> dict:
     from datetime import datetime, timezone
     from services.oof_hot_archive import (
         archive_superseded_oof_cohort,
@@ -4698,65 +4789,78 @@ async def archive_walk_forward_oof(req: OofRetentionArchiveRequest):
     }
 
 
+@router.post("/walk_forward/oof/retention/archive")
+async def archive_walk_forward_oof(req: OofRetentionArchiveRequest):
+    """Archive superseded OOF payloads before bounded hot-D1 deletion."""
+    async with _OOF_RETENTION_ARCHIVE_LOCK:
+        return await asyncio.to_thread(_archive_walk_forward_oof_sync, req)
+
+
 @router.post("/walk_forward/analyze")
 async def walk_forward_analyze(req: AnalyzeRequest):
     """Rebuild report for an already-persisted run (no retrain)."""
-    from services.walk_forward_retrain import (
-        WalkForwardRun,
-        WalkForwardWindowResult,
-        load_current_universal_ic,
-        build_report,
-        _get_bucket,
-    )
-    import json
-
-    bucket = _get_bucket()
-    if bucket is None:
-        raise HTTPException(status_code=500, detail="GCS unavailable")
-    cohort_id = f"active8-oof-{req.start_date}-{req.end_date}"
-    blob = bucket.blob(f"walk_forward/oof_cohorts/{cohort_id}/manifest.json")
-    if not blob.exists():
-        raise HTTPException(
-            status_code=404,
-            detail=f"No persisted OOF cohort manifest for {cohort_id}",
+    def _analyze_sync() -> str:
+        from services.walk_forward_retrain import (
+            WalkForwardRun,
+            WalkForwardWindowResult,
+            load_current_universal_ic,
+            build_report,
+            _get_bucket,
         )
+        import json
 
-    data = json.loads(blob.download_as_text())
-    run = WalkForwardRun(
-        start_date=data["start_date"],
-        end_date=data["end_date"],
-        train_window_days=data.get("train_window_days", 60),
-        test_window_days=data.get("test_window_days", 30),
-    )
-    for w in data.get("windows", []):
-        tr = w.get("train_range") or [None, None]
-        te = w.get("test_range") or [None, None]
-        run.windows.append(WalkForwardWindowResult(
-            window_id=w.get("window_id"),
-            train_range=(tr[0], tr[1]),
-            test_range=(te[0], te[1]),
-            model_metrics=w.get("model_metrics", {}),
-            error=w.get("error"),
-        ))
-    run.aggregate = data.get("aggregate", {})
+        bucket = _get_bucket()
+        if bucket is None:
+            raise HTTPException(status_code=500, detail="GCS unavailable")
+        cohort_id = f"active8-oof-{req.start_date}-{req.end_date}"
+        blob = bucket.blob(f"walk_forward/oof_cohorts/{cohort_id}/manifest.json")
+        if not blob.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"No persisted OOF cohort manifest for {cohort_id}",
+            )
 
-    report = build_report(run, current_universal_ic=load_current_universal_ic())
+        data = json.loads(blob.download_as_text())
+        run = WalkForwardRun(
+            start_date=data["start_date"],
+            end_date=data["end_date"],
+            train_window_days=data.get("train_window_days", 60),
+            test_window_days=data.get("test_window_days", 30),
+        )
+        for w in data.get("windows", []):
+            tr = w.get("train_range") or [None, None]
+            te = w.get("test_range") or [None, None]
+            run.windows.append(WalkForwardWindowResult(
+                window_id=w.get("window_id"),
+                train_range=(tr[0], tr[1]),
+                test_range=(te[0], te[1]),
+                model_metrics=w.get("model_metrics", {}),
+                error=w.get("error"),
+            ))
+        run.aggregate = data.get("aggregate", {})
+
+        return build_report(run, current_universal_ic=load_current_universal_ic())
+
+    report = await asyncio.to_thread(_analyze_sync)
     return Response(content=report, media_type="text/markdown")
 
 
 @router.get("/walk_forward/report/{start_date}/{end_date}")
 async def walk_forward_report(start_date: str, end_date: str):
     """Fetch the raw JSON for a persisted run."""
-    from services.walk_forward_retrain import _get_bucket
-    bucket = _get_bucket()
-    if bucket is None:
-        raise HTTPException(status_code=500, detail="GCS unavailable")
-    cohort_id = f"active8-oof-{start_date}-{end_date}"
-    blob = bucket.blob(f"walk_forward/oof_cohorts/{cohort_id}/manifest.json")
-    if not blob.exists():
-        raise HTTPException(status_code=404, detail="run not found")
-    import json
-    return json.loads(blob.download_as_text())
+    def _load_report_sync():
+        from services.walk_forward_retrain import _get_bucket
+        bucket = _get_bucket()
+        if bucket is None:
+            raise HTTPException(status_code=500, detail="GCS unavailable")
+        cohort_id = f"active8-oof-{start_date}-{end_date}"
+        blob = bucket.blob(f"walk_forward/oof_cohorts/{cohort_id}/manifest.json")
+        if not blob.exists():
+            raise HTTPException(status_code=404, detail="run not found")
+        import json
+        return json.loads(blob.download_as_text())
+
+    return await asyncio.to_thread(_load_report_sync)
 
 
 # Legacy non-publishing diagnostic utility. Daily NAV inventory is the adoption owner.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException
@@ -64,7 +65,8 @@ async def build_hdbscan_research_audit(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="invalid HDBSCAN min_cluster_size or min_samples") from exc
 
-    result = similarity_evidence.hdbscan_research_audit(
+    result = await asyncio.to_thread(
+        similarity_evidence.hdbscan_research_audit,
         feature_matrix,
         labels,
         min_cluster_size=min_cluster_size,

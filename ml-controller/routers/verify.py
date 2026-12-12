@@ -151,15 +151,19 @@ async def post_verify_dry_run(req: VerifyRunRequest = VerifyRunRequest()):
         req.limit,
         req.run_date,
     )
-    workset = verify_service.load_pending_prediction_workset(
-        lookback_days=req.lookback_days,
-        page_size=req.limit,
-        run_date=req.run_date,
-    )
-    pending = workset["rows"]
-    prepared = verify_service.prepare_verification_updates(pending)
-    updates = prepared.get("verify_updates") or []
-    summary = verify_service.summarize_verification_updates(len(pending), updates)
+    def _run_dry_run():
+        workset = verify_service.load_pending_prediction_workset(
+            lookback_days=req.lookback_days,
+            page_size=req.limit,
+            run_date=req.run_date,
+        )
+        pending = workset["rows"]
+        prepared = verify_service.prepare_verification_updates(pending)
+        updates = prepared.get("verify_updates") or []
+        summary = verify_service.summarize_verification_updates(len(pending), updates)
+        return workset, prepared, summary
+
+    workset, prepared, summary = await asyncio.to_thread(_run_dry_run)
     return {
         "status": "ok",
         "dry_run": True,

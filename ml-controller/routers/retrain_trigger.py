@@ -1293,129 +1293,120 @@ async def _dispatch_prebuilt_oof_full_fit(
     from google.cloud import storage
     from services.modal_client import retrain_orchestrator
 
-    bucket_name = os.environ.get("GCS_BUCKET_NAME") or os.environ.get("RETRAIN_LOCK_BUCKET")
-    if not bucket_name:
-        raise RuntimeError("prebuilt_canonical_prep_bucket_missing")
-    bucket = storage.Client().bucket(bucket_name)
-    verified = _verify_prebuilt_canonical_prep(
-        bucket=bucket,
-        prefix=str(req.prebuilt_prep_gcs_prefix or ""),
-        expected_manifest_checksum=str(req.prebuilt_prep_manifest_checksum or ""),
-        expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version or ""),
-        expected_producer_source_sha=str(req.prebuilt_prep_producer_source_sha or ""),
-        expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
-    )
-    from services.training_source_preflight import require_single_adjustment_capture
-    require_single_adjustment_capture(bucket, prep_gcs_prefix=verified["gcs_prefix"],
-                                      sequence_gcs_prefix=verified["sequence_gcs_prefix"])
-    pit_attached = None
-    if req.pit_certification is not None:
-        # Trainers record the flag from this receipt, so it is re-derived and bound to this
-        # capture and prep here; a receipt is never forwarded as given (C28-02 §4.4).
-        from services.pit_certification import verify_bound_receipt
-        bound = verify_bound_receipt(bucket, sequence_gcs_prefix=verified["sequence_gcs_prefix"],
-                                     prep_gcs_prefixes=[verified["gcs_prefix"]])
-        reasons = list(bound.get("reasons") or [])
-        if bound.get("receipt_sha256") != req.pit_certification.get("receipt_sha256"):
-            reasons.append("request_receipt_sha256_mismatch")
-        if not bound["certified"] or reasons:
-            raise ValueError(("pit_certification_not_verified:" + ",".join(reasons or ["not_certified"]))[:500])
-        pit_attached = bound["attached"]
-    elif verified.get("pit_contract_version") is not None:
-        # Without a receipt the artifact would not record the lags its features carry.
-        raise ValueError("pit_prep_requires_certification")
-    sequence_verified = _verify_prebuilt_sequence_prep(
-        bucket=bucket,
-        prefix=str(req.sequence_gcs_prefix or ""),
-        expected_manifest_checksum=str(req.prebuilt_sequence_manifest_checksum or ""),
-        expected_batch_checksums=req.prebuilt_sequence_batch_checksums,
-        expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version or ""),
-    )
-    if req.sequence_gcs_prefix and (
-        str(req.sequence_gcs_prefix).strip().rstrip("/") != verified["sequence_gcs_prefix"]
-    ):
-        raise ValueError("prebuilt_canonical_prep_sequence_prefix_mismatch")
-    if (
-        verified.get("schema_version") == ACTIVE8_ADJUSTED_PREP_SCHEMA_VERSION
-        and verified.get("sequence_manifest_checksum")
-        != sequence_verified.get("lineage_manifest_checksum")
-    ):
-        raise ValueError("prebuilt_canonical_prep_sequence_checksum_mismatch")
-    if len(str(req.prebuilt_prep_source_manifest_checksum or "")) != 64:
-        raise ValueError("prebuilt_canonical_prep_source_manifest_checksum_missing")
-    if not str(req.prebuilt_prep_source_cohort_id or "").strip():
-        raise ValueError("prebuilt_canonical_prep_source_cohort_missing")
-    feature_pool_verified: dict[str, object] = {}
-    if (
-        "tree" in {str(group).strip().lower() for group in req.train_model_groups}
-        or req.prebuilt_feature_pool_path
-    ):
-        feature_pool_verified = _verify_prebuilt_feature_pool(
+    def _prepare_prebuilt_payload_sync():
+        bucket_name = os.environ.get("GCS_BUCKET_NAME") or os.environ.get("RETRAIN_LOCK_BUCKET")
+        if not bucket_name:
+            raise RuntimeError("prebuilt_canonical_prep_bucket_missing")
+        bucket = storage.Client().bucket(bucket_name)
+        verified = _verify_prebuilt_canonical_prep(
             bucket=bucket,
-            path=str(req.prebuilt_feature_pool_path or ""),
-            expected_checksum=str(req.prebuilt_feature_pool_checksum or ""),
-            expected_cohort_id=str(req.prebuilt_prep_source_cohort_id),
-            expected_source_manifest_checksum=str(req.prebuilt_prep_source_manifest_checksum),
-            expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version),
-            model_profile_schema_version=req.model_profile_schema_version,
+            prefix=str(req.prebuilt_prep_gcs_prefix or ""),
+            expected_manifest_checksum=str(req.prebuilt_prep_manifest_checksum or ""),
+            expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version or ""),
+            expected_producer_source_sha=str(req.prebuilt_prep_producer_source_sha or ""),
+            expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
         )
+        from services.training_source_preflight import require_single_adjustment_capture
+        require_single_adjustment_capture(bucket, prep_gcs_prefix=verified["gcs_prefix"],
+                                          sequence_gcs_prefix=verified["sequence_gcs_prefix"])
+        pit_attached = None
+        if req.pit_certification is not None:
+            # Trainers record the flag from this receipt, so it is re-derived and bound to this
+            # capture and prep here; a receipt is never forwarded as given (C28-02 §4.4).
+            from services.pit_certification import verify_bound_receipt
+            bound = verify_bound_receipt(bucket, sequence_gcs_prefix=verified["sequence_gcs_prefix"],
+                                         prep_gcs_prefixes=[verified["gcs_prefix"]])
+            reasons = list(bound.get("reasons") or [])
+            if bound.get("receipt_sha256") != req.pit_certification.get("receipt_sha256"):
+                reasons.append("request_receipt_sha256_mismatch")
+            if not bound["certified"] or reasons:
+                raise ValueError(("pit_certification_not_verified:" + ",".join(reasons or ["not_certified"]))[:500])
+            pit_attached = bound["attached"]
+        elif verified.get("pit_contract_version") is not None:
+            # Without a receipt the artifact would not record the lags its features carry.
+            raise ValueError("pit_prep_requires_certification")
+        sequence_verified = _verify_prebuilt_sequence_prep(
+            bucket=bucket,
+            prefix=str(req.sequence_gcs_prefix or ""),
+            expected_manifest_checksum=str(req.prebuilt_sequence_manifest_checksum or ""),
+            expected_batch_checksums=req.prebuilt_sequence_batch_checksums,
+            expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version or ""),
+        )
+        if req.sequence_gcs_prefix and (
+            str(req.sequence_gcs_prefix).strip().rstrip("/") != verified["sequence_gcs_prefix"]
+        ):
+            raise ValueError("prebuilt_canonical_prep_sequence_prefix_mismatch")
+        if (
+            verified.get("schema_version") == ACTIVE8_ADJUSTED_PREP_SCHEMA_VERSION
+            and verified.get("sequence_manifest_checksum")
+            != sequence_verified.get("lineage_manifest_checksum")
+        ):
+            raise ValueError("prebuilt_canonical_prep_sequence_checksum_mismatch")
+        if len(str(req.prebuilt_prep_source_manifest_checksum or "")) != 64:
+            raise ValueError("prebuilt_canonical_prep_source_manifest_checksum_missing")
+        if not str(req.prebuilt_prep_source_cohort_id or "").strip():
+            raise ValueError("prebuilt_canonical_prep_source_cohort_missing")
+        feature_pool_verified: dict[str, object] = {}
+        if (
+            "tree" in {str(group).strip().lower() for group in req.train_model_groups}
+            or req.prebuilt_feature_pool_path
+        ):
+            feature_pool_verified = _verify_prebuilt_feature_pool(
+                bucket=bucket,
+                path=str(req.prebuilt_feature_pool_path or ""),
+                expected_checksum=str(req.prebuilt_feature_pool_checksum or ""),
+                expected_cohort_id=str(req.prebuilt_prep_source_cohort_id),
+                expected_source_manifest_checksum=str(req.prebuilt_prep_source_manifest_checksum),
+                expected_target_semantic_version=str(req.prebuilt_prep_target_semantic_version),
+                model_profile_schema_version=req.model_profile_schema_version,
+            )
 
-    training_policy = TrainingPolicy.from_env()
-    release_groups, release_targets = normalize_release_execution_scope(
-        req.train_model_groups,
-        req.artifact_lifecycle_targets,
-        model_profile_schema_version=req.model_profile_schema_version,
-        models=req.release_roster,
-    )
-    req.train_model_groups = release_groups
-    req.artifact_lifecycle_targets = release_targets
-    sequence_batch_count = int(sequence_verified["batch_count"])
-    if req.sequence_batch_count and int(req.sequence_batch_count) != sequence_batch_count:
-        raise ValueError("prebuilt_sequence_batch_count_mismatch")
-    sequence_contract: dict[str, object] = {
-        "sequence_gcs_prefix": sequence_verified["gcs_prefix"],
-        "sequence_batch_count": sequence_batch_count,
-    }
-    for key in ("sequence_seq_len", "dlinear_seq_len", "patchtst_seq_len", "itransformer_seq_len"):
-        value = getattr(req, key, None)
-        if value:
-            sequence_contract[key] = int(value)
+        training_policy = TrainingPolicy.from_env()
+        release_groups, release_targets = normalize_release_execution_scope(
+            req.train_model_groups,
+            req.artifact_lifecycle_targets,
+            model_profile_schema_version=req.model_profile_schema_version,
+            models=req.release_roster,
+        )
+        req.train_model_groups = release_groups
+        req.artifact_lifecycle_targets = release_targets
+        sequence_batch_count = int(sequence_verified["batch_count"])
+        if req.sequence_batch_count and int(req.sequence_batch_count) != sequence_batch_count:
+            raise ValueError("prebuilt_sequence_batch_count_mismatch")
+        sequence_contract: dict[str, object] = {
+            "sequence_gcs_prefix": sequence_verified["gcs_prefix"],
+            "sequence_batch_count": sequence_batch_count,
+        }
+        for key in ("sequence_seq_len", "dlinear_seq_len", "patchtst_seq_len", "itransformer_seq_len"):
+            value = getattr(req, key, None)
+            if value:
+                sequence_contract[key] = int(value)
 
-    followup_webhook_url = ""
-    payload = {
-        "batch_count": verified["batch_count"],
-        "candidate_type": req.candidate_type,
-        "drift_target_models": req.drift_target_models,
-        "drift_target_families": req.drift_target_families,
-        "train_model_groups": req.train_model_groups,
-        "artifact_lifecycle_targets": req.artifact_lifecycle_targets,
-        "artifact_lifecycle_contracts": req.artifact_lifecycle_contracts,
-        "artifact_lifecycle_only": req.artifact_lifecycle_only,
-        "register_challengers": req.register_challengers,
-        "promotion_eligible_models": req.promotion_eligible_models,
-        "oof_promotion_evidence": req.oof_promotion_evidence,
-        "oof_lifecycle_resume": req.oof_lifecycle_resume,
-        "generation_mode": "oof_full_fit_release",
-        "signal_date_max": req.signal_date_max,
-        "label_known_at_max": req.label_known_at_max,
-        **({"pit_certification": pit_attached} if pit_attached is not None else {}),
-        # Trainers record the version the prep was built under (ml-service pit_contract.vintage_scope).
-        **({"pit_contract_version": verified["pit_contract_version"]}
-           if verified.get("pit_contract_version") is not None else {}),
-        "cohort_id": str(req.prebuilt_prep_source_cohort_id),
-        "label_horizon_days": 5,
-        "training_policy": training_policy.to_dict(),
-        "dataset_snapshot": _build_prebuilt_oof_dataset_snapshot(
-            verified_prep=verified,
-            verified_feature_pool=feature_pool_verified,
-            verified_sequence=sequence_verified,
-            source_cohort_id=str(req.prebuilt_prep_source_cohort_id),
-            source_manifest_checksum=str(req.prebuilt_prep_source_manifest_checksum),
-            business_date=run_date,
-        ),
-        "release_training_contract": build_release_training_contract(
-            run_date=run_date,
-            dataset_snapshot=_build_prebuilt_oof_dataset_snapshot(
+        followup_webhook_url = ""
+        payload = {
+            "batch_count": verified["batch_count"],
+            "candidate_type": req.candidate_type,
+            "drift_target_models": req.drift_target_models,
+            "drift_target_families": req.drift_target_families,
+            "train_model_groups": req.train_model_groups,
+            "artifact_lifecycle_targets": req.artifact_lifecycle_targets,
+            "artifact_lifecycle_contracts": req.artifact_lifecycle_contracts,
+            "artifact_lifecycle_only": req.artifact_lifecycle_only,
+            "register_challengers": req.register_challengers,
+            "promotion_eligible_models": req.promotion_eligible_models,
+            "oof_promotion_evidence": req.oof_promotion_evidence,
+            "oof_lifecycle_resume": req.oof_lifecycle_resume,
+            "generation_mode": "oof_full_fit_release",
+            "signal_date_max": req.signal_date_max,
+            "label_known_at_max": req.label_known_at_max,
+            **({"pit_certification": pit_attached} if pit_attached is not None else {}),
+            # Trainers record the version the prep was built under (ml-service pit_contract.vintage_scope).
+            **({"pit_contract_version": verified["pit_contract_version"]}
+               if verified.get("pit_contract_version") is not None else {}),
+            "cohort_id": str(req.prebuilt_prep_source_cohort_id),
+            "label_horizon_days": 5,
+            "training_policy": training_policy.to_dict(),
+            "dataset_snapshot": _build_prebuilt_oof_dataset_snapshot(
                 verified_prep=verified,
                 verified_feature_pool=feature_pool_verified,
                 verified_sequence=sequence_verified,
@@ -1423,38 +1414,54 @@ async def _dispatch_prebuilt_oof_full_fit(
                 source_manifest_checksum=str(req.prebuilt_prep_source_manifest_checksum),
                 business_date=run_date,
             ),
-            producer_source_sha=_runtime_source_sha(),
-            model_profile_schema_version=req.model_profile_schema_version,
-            models=req.release_roster,
-        ),
-        "timesfm_l175_feature_release": {"requested": False},
-        "followup_webhook_url": followup_webhook_url,
-        "gcs_prefix": verified["gcs_prefix"],
-        "feature_pool_path": feature_pool_verified.get("path"),
-        "run_id": run_id,
-        "lock_key": lock_key,
-        "run_date": run_date,
-        **sequence_contract,
-    }
+            "release_training_contract": build_release_training_contract(
+                run_date=run_date,
+                dataset_snapshot=_build_prebuilt_oof_dataset_snapshot(
+                    verified_prep=verified,
+                    verified_feature_pool=feature_pool_verified,
+                    verified_sequence=sequence_verified,
+                    source_cohort_id=str(req.prebuilt_prep_source_cohort_id),
+                    source_manifest_checksum=str(req.prebuilt_prep_source_manifest_checksum),
+                    business_date=run_date,
+                ),
+                producer_source_sha=_runtime_source_sha(),
+                model_profile_schema_version=req.model_profile_schema_version,
+                models=req.release_roster,
+            ),
+            "timesfm_l175_feature_release": {"requested": False},
+            "followup_webhook_url": followup_webhook_url,
+            "gcs_prefix": verified["gcs_prefix"],
+            "feature_pool_path": feature_pool_verified.get("path"),
+            "run_id": run_id,
+            "lock_key": lock_key,
+            "run_date": run_date,
+            **sequence_contract,
+        }
+        return verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload
+
+    verified, feature_pool_verified, sequence_contract, followup_webhook_url, payload = await asyncio.to_thread(
+        _prepare_prebuilt_payload_sync
+    )
     orchestrator_result = await retrain_orchestrator(payload=payload, fire_and_forget=True)
     function_call_id = str(orchestrator_result.get("function_call_id") or "")
     if not function_call_id.startswith("fc-"):
         raise RuntimeError("prebuilt_oof_full_fit_function_call_id_missing")
-    _upsert_retrain_status(
-        run_id,
-        status="orchestrator_dispatched",
-        summary={
-            "lock_key": lock_key,
-            "run_date": run_date,
-            "prebuilt_oof_full_fit": True,
-            "verified_prep": verified,
-            "verified_feature_pool": feature_pool_verified,
-            "source_cohort_id": req.prebuilt_prep_source_cohort_id,
-            "source_manifest_checksum": req.prebuilt_prep_source_manifest_checksum,
-            "sequence_contract": sequence_contract,
-            "orchestrator_result": orchestrator_result,
-        },
-        downstream_notes="await_modal_followup",
+    await asyncio.to_thread(
+        _upsert_retrain_status,
+            run_id,
+            status="orchestrator_dispatched",
+            summary={
+                "lock_key": lock_key,
+                "run_date": run_date,
+                "prebuilt_oof_full_fit": True,
+                "verified_prep": verified,
+                "verified_feature_pool": feature_pool_verified,
+                "source_cohort_id": req.prebuilt_prep_source_cohort_id,
+                "source_manifest_checksum": req.prebuilt_prep_source_manifest_checksum,
+                "sequence_contract": sequence_contract,
+                "orchestrator_result": orchestrator_result,
+            },
+            downstream_notes="await_modal_followup",
     )
     return {
         "status": "dispatched",
@@ -1466,6 +1473,9 @@ async def _dispatch_prebuilt_oof_full_fit(
         "orchestrator_result": orchestrator_result,
         "followup_webhook_url": followup_webhook_url,
     }
+
+_UNIVERSAL_RETRAIN_LOCK = asyncio.Lock()
+
 
 @router.post("/universal/run")
 @router.post("/universal")
@@ -1481,6 +1491,14 @@ async def trigger_universal_retrain(
     3. Add stock_meta (sector_encoded, market_cap_bucket, avg_volume_bucket)
     4. Send pooled payload to Modal retrain_universal_model
     """
+    async with _UNIVERSAL_RETRAIN_LOCK:
+        return await _trigger_universal_retrain_impl(req, request)
+
+
+async def _trigger_universal_retrain_impl(
+    req: UniversalRetrainTriggerRequest,
+    request: Request = None,
+):
     t0 = time.time()
     tw_now = datetime.now(timezone.utc) + timedelta(hours=8)
     run_id = f"universal-{tw_now.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1520,40 +1538,46 @@ async def trigger_universal_retrain(
         return {"status":"rejected", "error":"training_requires_verified_canonical_prep"}
     prep_bucket = None
     if req.prep_only:
-        from google.cloud import storage as _prep_storage
+        def _check_prep_only_receipt_sync():
+            from google.cloud import storage as _prep_storage
 
-        prep_bucket = _prep_storage.Client().bucket(
-            os.environ.get("GCS_BUCKET_NAME", "stockvision-models")
-        )
-        try:
-            sealed = _verified_prep_only_receipt(prep_bucket, prep_output_gcs_prefix, run_date, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version))
-        except (ValueError, json.JSONDecodeError) as exc:
-            return {
-                "status": "rejected",
-                "error": _rejection(exc, run_id, "prep_only_sealed_receipt_unreadable", _PREP_RECEIPT_REJECTIONS),
-                "output_gcs_prefix": prep_output_gcs_prefix,
-                "run_id": run_id,
-            }
-        if sealed is not None:
-            if not sealed.get("global_capture"):
-                return {"status":"rejected", "error":"prep_only_global_capture_required"}
-            if not sealed.get("long_source_capture"):
-                return {"status":"rejected", "error":"prep_only_long_source_capture_required"}
-            if not sealed.get("auxiliary_capture"):
-                return {"status":"rejected", "error":"prep_only_auxiliary_capture_required"}
-            if not req.inference_only and sealed["auxiliary_capture"].get("schema_version") == "inference-auxiliary-composition-binding-v1":
-                return {"status":"rejected", "error":"inference_composition_cannot_train"}
-            if not sealed.get("market_cap_capture"):
-                return {"status":"rejected", "error":"prep_only_market_cap_capture_required"}
-            from services.training_source_preflight import _sealed_manifest
-            sequence = _sealed_manifest(prep_bucket, req.sequence_gcs_prefix, "sequence_manifest.json", compact=True)
-            if (sealed.get("price_capture") or {}).get("sequence_manifest_checksum") != sequence["manifest_checksum"]:
-                return {"status":"rejected", "error":"prep_only_price_capture_binding_mismatch"}
-            return {
-                **sealed,
-                "status": "idempotent_ready",
-                "receipt_path": f"{prep_output_gcs_prefix}/prep/immutable_receipt.json",
-            }
+            prep_bucket = _prep_storage.Client().bucket(
+                os.environ.get("GCS_BUCKET_NAME", "stockvision-models")
+            )
+            try:
+                sealed = _verified_prep_only_receipt(prep_bucket, prep_output_gcs_prefix, run_date, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version))
+            except (ValueError, json.JSONDecodeError) as exc:
+                return prep_bucket, {
+                    "status": "rejected",
+                    "error": _rejection(exc, run_id, "prep_only_sealed_receipt_unreadable", _PREP_RECEIPT_REJECTIONS),
+                    "output_gcs_prefix": prep_output_gcs_prefix,
+                    "run_id": run_id,
+                }
+            if sealed is not None:
+                if not sealed.get("global_capture"):
+                    return prep_bucket, {"status":"rejected", "error":"prep_only_global_capture_required"}
+                if not sealed.get("long_source_capture"):
+                    return prep_bucket, {"status":"rejected", "error":"prep_only_long_source_capture_required"}
+                if not sealed.get("auxiliary_capture"):
+                    return prep_bucket, {"status":"rejected", "error":"prep_only_auxiliary_capture_required"}
+                if not req.inference_only and sealed["auxiliary_capture"].get("schema_version") == "inference-auxiliary-composition-binding-v1":
+                    return prep_bucket, {"status":"rejected", "error":"inference_composition_cannot_train"}
+                if not sealed.get("market_cap_capture"):
+                    return prep_bucket, {"status":"rejected", "error":"prep_only_market_cap_capture_required"}
+                from services.training_source_preflight import _sealed_manifest
+                sequence = _sealed_manifest(prep_bucket, req.sequence_gcs_prefix, "sequence_manifest.json", compact=True)
+                if (sealed.get("price_capture") or {}).get("sequence_manifest_checksum") != sequence["manifest_checksum"]:
+                    return prep_bucket, {"status":"rejected", "error":"prep_only_price_capture_binding_mismatch"}
+                return prep_bucket, {
+                    **sealed,
+                    "status": "idempotent_ready",
+                    "receipt_path": f"{prep_output_gcs_prefix}/prep/immutable_receipt.json",
+                }
+            return prep_bucket, None
+
+        prep_bucket, _early_receipt_resp = await asyncio.to_thread(_check_prep_only_receipt_sync)
+        if _early_receipt_resp is not None:
+            return _early_receipt_resp
     if req.prep_only and req.inference_only:
         # Telemetry only: no sealed receipt, so this call builds the inference batches; that
         # time belongs to the feature-batch stage card. A resumed input-event run never reaches
@@ -1563,69 +1587,77 @@ async def trigger_universal_retrain(
         await begin('feature_preparation')
     # R33 training prep: per-field latest sealed auxiliary captures and a 252-session feature warmup.
     r33_prep = req.prep_only and not req.inference_only and req.model_profile_schema_version == R33_PROFILE
-    if req.prep_only:
-        from services.capture_inventory import inspect_capture_inventory
-        inventory_started = time.time()
-        try:
-            inventory = inspect_capture_inventory(prep_bucket,
-                sequence_gcs_prefix=req.sequence_gcs_prefix, run_date=run_date, inference_only=req.inference_only,
-                **({"per_field_auxiliary": True, "require_aligned_history": True} if r33_prep else {}))
-        except Exception as exc:
-            return {"status": "rejected", "error": _rejection(exc, run_id, "prep_source_inventory_unreadable"),
-                    "run_id": run_id}
-        if inventory["status"] != "inventory_ready":
-            return {"status": "rejected", "error": "prep_source_inventory_incomplete",
-                    "detail": json.dumps(inventory["issues"], sort_keys=True),
-                    "source_inventory": inventory, "run_id": run_id}
-        logger.info("[retrain/universal] prep pre-lock checks receipt_seconds=%.1f inventory_seconds=%.1f",
-                    inventory_started - t0, time.time() - inventory_started)
     lock_scope = hashlib.sha256(prep_output_gcs_prefix.encode("utf-8")).hexdigest()[:12]
     lock_key = f"prep-only:{run_date}:{lock_scope}" if req.prep_only else f"retrain:{run_date}"
     lock_ttl_seconds = _PREP_ONLY_LOCK_TTL_SECONDS if req.prep_only else _UNIVERSAL_LOCK_TTL_SECONDS
-    lock_result = retrain_lock.acquire(
-        lock_key,
-        ttl_seconds=lock_ttl_seconds,
-        metadata={
-            "run_id": run_id,
-            "run_date": run_date,
-            "limit": req.limit,
-            "candidate_type": req.candidate_type,
-            "promotion_eligible_models": req.promotion_eligible_models,
-            "tw_now": tw_now.isoformat(),
-        },
-    )
-    if not lock_result.acquired:
-        logger.info(
-            f"[retrain/universal] {lock_result.reason} ??skip duplicate trigger "
-            f"(backend={lock_result.backend})"
+
+    def _inspect_inventory_and_acquire_lock_sync():
+        if req.prep_only:
+            from services.capture_inventory import inspect_capture_inventory
+            inventory_started = time.time()
+            try:
+                inventory = inspect_capture_inventory(prep_bucket,
+                    sequence_gcs_prefix=req.sequence_gcs_prefix, run_date=run_date, inference_only=req.inference_only,
+                    **({"per_field_auxiliary": True, "require_aligned_history": True} if r33_prep else {}))
+            except Exception as exc:
+                return {"status": "rejected", "error": _rejection(exc, run_id, "prep_source_inventory_unreadable"),
+                        "run_id": run_id}
+            if inventory["status"] != "inventory_ready":
+                return {"status": "rejected", "error": "prep_source_inventory_incomplete",
+                        "detail": json.dumps(inventory["issues"], sort_keys=True),
+                        "source_inventory": inventory, "run_id": run_id}
+            logger.info("[retrain/universal] prep pre-lock checks receipt_seconds=%.1f inventory_seconds=%.1f",
+                        inventory_started - t0, time.time() - inventory_started)
+        lock_result = retrain_lock.acquire(
+            lock_key,
+            ttl_seconds=lock_ttl_seconds,
+            metadata={
+                "run_id": run_id,
+                "run_date": run_date,
+                "limit": req.limit,
+                "candidate_type": req.candidate_type,
+                "promotion_eligible_models": req.promotion_eligible_models,
+                "tw_now": tw_now.isoformat(),
+            },
         )
-        return {
-            "status": "skipped",
-            "reason": lock_result.reason,
-            "lock_key": lock_key,
-            "backend": lock_result.backend,
-            "existing_instance": lock_result.existing_instance,
-            "elapsed_since": lock_result.elapsed_since_acquire,
-        }
-    logger.info(
-        f"[retrain/universal] Lock acquired: {lock_key} (backend={lock_result.backend}, "
-        f"reason={lock_result.reason})"
-    )
+        if not lock_result.acquired:
+            logger.info(
+                f"[retrain/universal] {lock_result.reason} ??skip duplicate trigger "
+                f"(backend={lock_result.backend})"
+            )
+            return {
+                "status": "skipped",
+                "reason": lock_result.reason,
+                "lock_key": lock_key,
+                "backend": lock_result.backend,
+                "existing_instance": lock_result.existing_instance,
+                "elapsed_since": lock_result.elapsed_since_acquire,
+            }
+        logger.info(
+            f"[retrain/universal] Lock acquired: {lock_key} (backend={lock_result.backend}, "
+            f"reason={lock_result.reason})"
+        )
 
-    _upsert_retrain_status(
-        run_id,
-        status="started",
-        summary={
-            "lock_key": lock_key,
-            "run_date": run_date,
-            "limit": req.limit,
-            "lock_backend": lock_result.backend,
-            "lock_ttl_seconds": lock_ttl_seconds,
-        },
-        downstream_notes="lock_acquired",
-    )
+        _upsert_retrain_status(
+            run_id,
+            status="started",
+            summary={
+                "lock_key": lock_key,
+                "run_date": run_date,
+                "limit": req.limit,
+                "lock_backend": lock_result.backend,
+                "lock_ttl_seconds": lock_ttl_seconds,
+            },
+            downstream_notes="lock_acquired",
+        )
 
-    # ?? 1. All stocks (universal covers inactive too for training diversity) ??
+        # ?? 1. All stocks (universal covers inactive too for training diversity) ??
+        return None
+
+    _early_lock_resp = await asyncio.to_thread(_inspect_inventory_and_acquire_lock_sync)
+    if _early_lock_resp is not None:
+        return _early_lock_resp
+
     if req.prebuilt_prep_gcs_prefix:
         try:
             return await _dispatch_prebuilt_oof_full_fit(
@@ -1636,411 +1668,39 @@ async def trigger_universal_retrain(
                 lock_key=lock_key,
             )
         except Exception as exc:
-            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-            _upsert_retrain_status(
-                run_id,
-                status="prep_failed",
-                summary={
-                    "lock_key": lock_key,
-                    "run_date": run_date,
-                    "reason": "prebuilt_oof_full_fit_validation_or_dispatch_failed",
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "prebuilt_prep_gcs_prefix": req.prebuilt_prep_gcs_prefix,
-                    "source_cohort_id": req.prebuilt_prep_source_cohort_id,
-                },
-                downstream_notes="prebuilt_oof_full_fit_rejected_before_training",
-            )
+            def _release_prebuilt_failure_sync():
+                retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+                _upsert_retrain_status(
+                    run_id,
+                    status="prep_failed",
+                    summary={
+                        "lock_key": lock_key,
+                        "run_date": run_date,
+                        "reason": "prebuilt_oof_full_fit_validation_or_dispatch_failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "prebuilt_prep_gcs_prefix": req.prebuilt_prep_gcs_prefix,
+                        "source_cohort_id": req.prebuilt_prep_source_cohort_id,
+                    },
+                    downstream_notes="prebuilt_oof_full_fit_rejected_before_training",
+                )
+            await asyncio.to_thread(_release_prebuilt_failure_sync)
             return {
                 "status": "rejected",
                 "error": _rejection(exc, run_id, "prebuilt_oof_full_fit_validation_or_dispatch_failed"),
                 "run_id": run_id,
                 "lock_key": lock_key,
             }
-    try:
-        stock_rows = _training_stock_rows(req)
-    except Exception as exc:
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        _upsert_retrain_status(run_id, status="prep_failed",
-            summary={"run_date": run_date, "reason": "training_roster_validation_failed",
-                     "error_type": type(exc).__name__},
-            downstream_notes="aborted_before_data_load")
-        return {"status": "rejected", "error": "training_roster_validation_failed", "run_id": run_id}
-    if not stock_rows:
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        _upsert_retrain_status(
-            run_id,
-            status="prep_failed",
-            summary={
-                "lock_key": lock_key,
-                "run_date": run_date,
-                "reason": "no_stocks_found",
-                "limit": req.limit,
-            },
-            downstream_notes="aborted_before_data_load",
-        )
-        return {"error": "No stocks found", "total": 0}
-
-    stock_ids = [r["id"] for r in stock_rows]
-    symbols = [r["symbol"] for r in stock_rows]
-    id_to_sym = {r["id"]: r["symbol"] for r in stock_rows}
-    sym_to_id = {r["symbol"]: r["id"] for r in stock_rows}
-
-    logger.info(f"[retrain/universal] {len(stock_rows)} stocks, run_date={run_date}")
-
-    # ?? 2. Shared market env ????????????????????????????????????????????????
-    market_env_started = time.time()
-    market_env, _adaptive, barrier_params, _lifecycle, _tc = load_market_env(run_date)
-    logger.info("[retrain/universal] market env loaded seconds=%.1f", time.time() - market_env_started)
-
-    # 2a. B-lite regime-conditional training window.
-    # VIX + TWII bias proxy decides prices lookback via TrainingPolicy.
-    # Future HMM/KV regime source should only replace TrainingPolicy inputs.
-    training_policy = TrainingPolicy.from_env()
-    vix = getattr(market_env, "us_vix", 18) or 18
-    twii_bias = getattr(market_env, "twii_bias", 0) or 0
-    regime, prices_lookback = training_policy.resolve_history(vix=float(vix), twii_bias=float(twii_bias), model_profile_schema_version=req.model_profile_schema_version)
-    if r33_prep:
-        prices_lookback += R33_FEATURE_WARMUP_SESSIONS  # warmup rows are sliced off after features
-    logger.info(f"[retrain/universal] Regime={regime} (VIX={vix:.1f}, bias={twii_bias:.3f}) -> prices_lookback={prices_lookback}d")
-
-    # Native retrain is research/drift only. Formal releases enter through the immutable OOF full-fit dispatcher.
-    release_training_contract = None
-
-    # Prep writes the full canonical tabular matrix. Train-side policy owns
-    # model-specific filtering: active tree models use feature_pool.tree_active;
-    # retired tabular-neural paths are not scheduled.
-    active_features = None
-    logger.info("[retrain/universal] prep writes full canonical features; train-side feature policy filters active models")
-
-    # ?? 3. Bulk load per-stock data (chunked ??CF D1 REST API binding limit ~100) ??
-    D1_CHUNK = 80
-    prices_map: dict = {}
-    indicators_map: dict = {}
-    chips_map: dict = {}
-    sentiment_map: dict = {}
-    per_stock_ts_map: dict[int, dict[str, dict]] = {}
-    dataset_snapshot_info: dict | None = None
-    try:
-        snapshot_maps = _load_training_maps_from_snapshot(
-            stock_ids=stock_ids,
-            symbols=symbols,
-            prices_lookback=prices_lookback,
-            as_of_business_date=run_date,
-            verify_source=req.prep_only,
-            require_full_stock_roster=req.model_profile_schema_version in (*PROFILES131, "active8-release-model-profiles-v4-timexer-price", "active8-release-model-profiles-v4-timexer-exo137"),
-            capture_replaces_prices=req.prep_only,
-        )
-    except Exception as snapshot_err:  # noqa: BLE001 - D1 fallback keeps retrain available.
-        logger.warning("[retrain/universal] GCS snapshot load failed, falling back to D1: %s", snapshot_err)
-        snapshot_maps = None
-
-    snapshot_rejection = _exact_dataset_snapshot_rejection(
-        require_exact=req.require_exact_dataset_snapshot or req.prep_only,
-        run_date=run_date,
-        snapshot_maps=snapshot_maps,
-    )
-    if snapshot_rejection:
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        summary = {
-            "lock_key": lock_key,
-            "run_date": run_date,
-            **snapshot_rejection,
-        }
-        _upsert_retrain_status(
-            run_id,
-            status="prep_failed",
-            summary=summary,
-            downstream_notes="aborted_before_data_load",
-        )
-        return {
-            "status": "rejected",
-            "error": summary["reason"],
-            **summary,
-        }
-
-    if snapshot_maps:
-        prices_map, indicators_map, chips_map, sentiment_map, per_stock_ts_map, dataset_snapshot_info = snapshot_maps
-        # The tuple must not keep the snapshot maps alive after the captures replace them (OOM-1106).
-        snapshot_maps = None
-        logger.info(
-            "[retrain/universal] GCS snapshot bulk load done: "
-            f"snapshot={dataset_snapshot_info.get('snapshot_id')} "
-            f"business_date={dataset_snapshot_info.get('business_date')} "
-            f"prices={len(prices_map)} indicators={len(indicators_map)} chips={len(chips_map)} "
-            f"sentiment={len(sentiment_map)} per_stock_ts={len(per_stock_ts_map)}"
-        )
-
-    roster_sidecar = None
-    if r33_prep:
-        # C28-02 C4: issuers the snapshot window dropped re-enter from the sealed capture.
-        from services.training_stock_roster import capture_sidecar_rows
+    def _load_and_build_universal_batches_sync():
         try:
-            sidecar_rows, roster_sidecar = capture_sidecar_rows(
-                prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
-                run_date=run_date, query_fn=CORE_D1_CLIENT.query)
+            stock_rows = _training_stock_rows(req)
         except Exception as exc:
             retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
             _upsert_retrain_status(run_id, status="prep_failed",
-                summary={"reason": "roster_sidecar_rejected", "error": str(exc)},
-                downstream_notes="aborted_before_batch_prep")
-            return {"status": "rejected", "error": _rejection(exc, run_id, "roster_sidecar_rejected"), "run_id": run_id}
-        stock_rows = [*stock_rows, *sidecar_rows]
-        stock_ids = [r["id"] for r in stock_rows]
-        symbols = [r["symbol"] for r in stock_rows]
-        id_to_sym = {r["id"]: r["symbol"] for r in stock_rows}
-        sym_to_id = {r["symbol"]: r["id"] for r in stock_rows}
-
-    price_capture = None
-    institutional_capture = None
-    market_cap_capture = None
-    auxiliary_capture = None
-    long_source_capture = None
-    global_capture = None
-    verified_market_history = None
-    if req.prep_only:
-        from services.training_price_capture import load_training_price_capture, load_training_institutional_capture, load_training_market_cap_capture
-        try:
-            prices_map, indicators_map, price_capture = load_training_price_capture(
-                prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
-                prices_lookback=prices_lookback, run_date=run_date,
-                prior_prices=prices_map, prior_indicators=indicators_map, compact=True)
-            chips_map, institutional_capture = load_training_institutional_capture(
-                prep_bucket, price_capture=price_capture, run_date=run_date,
-                stock_rows=stock_rows, prices_map=prices_map, prior_chips=chips_map)
-            per_stock_ts_map, market_cap_capture = load_training_market_cap_capture(
-                prep_bucket, price_capture=price_capture, stock_rows=stock_rows,
-                prices_map=prices_map, prior_ts=per_stock_ts_map, in_place=True)
-            from services.training_auxiliary_capture import load_training_auxiliary_capture
-            from services.daily_inference_composition import load_composition
-            composition = load_composition(prep_bucket,price_capture=price_capture,run_date=run_date) if req.inference_only else None
-            if r33_prep:
-                from services.training_auxiliary_capture import select_field_captures
-                aux_options = {"field_captures": select_field_captures(prep_bucket, price_capture=price_capture, run_date=run_date)}
-            else:
-                aux_options = {}
-            per_stock_ts_map, chips_map, auxiliary_capture = load_training_auxiliary_capture(
-                prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
-                prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                in_place=True, **aux_options)
-            from services.training_long_sources import bind_long_sources
-            per_stock_ts_map, chips_map, long_source_capture = bind_long_sources(
-                prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
-                prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                in_place=True, **({"historical_broker": True} if r33_prep else {}))
-            from services.training_global_capture import read_market_history
-            verified_market_history, global_capture = read_market_history(prep_bucket,price_capture=price_capture,
-                us_component=dataset_snapshot_info["source_integrity"]["component_meta"]["us_market_signals"])
-        except Exception as exc:
-            retrain_lock.release(lock_key, expected_metadata={"run_id":run_id})
-            _upsert_retrain_status(run_id, status="prep_failed",
-                summary={"reason":"root_price_capture_rejected", "error":str(exc)},
-                downstream_notes="aborted_before_batch_prep")
-            return {"status":"rejected", "error":_rejection(exc, run_id, "root_price_capture_rejected"), "run_id":run_id}
-        dataset_snapshot_info = {**(dataset_snapshot_info or {}), "price_capture":price_capture, "institutional_capture":institutional_capture, "market_cap_capture":market_cap_capture, "auxiliary_capture":auxiliary_capture, "long_source_capture":long_source_capture, "global_capture":global_capture}
-
-    snapshot_components = set((dataset_snapshot_info or {}).get("components") or [])
-    for ci in range(0, len(stock_ids), D1_CHUNK):
-        chunk_ids = stock_ids[ci:ci + D1_CHUNK]
-        chunk_syms = [id_to_sym[sid] for sid in chunk_ids]
-        if not dataset_snapshot_info:
-            prices_map.update(_bulk_load_prices(chunk_ids, limit=prices_lookback, as_of_date=run_date))
-            indicators_map.update(_bulk_load_indicators(chunk_ids, limit=prices_lookback, as_of_date=run_date))
-            chips_map.update(_bulk_load_chips(chunk_syms, limit=prices_lookback, as_of_date=run_date, lookback_years=max(1, math.ceil(prices_lookback / 200))))
-        if "sentiment" not in snapshot_components:
-            sentiment_map.update(_bulk_load_sentiment(chunk_ids, limit=45, as_of_date=run_date))
-    source = "gcs_snapshot" if dataset_snapshot_info else "d1"
-    if dataset_snapshot_info and "sentiment" not in snapshot_components:
-        source += "+d1_sentiment"
-    logger.info(
-        f"[retrain/universal] Bulk load done: source={source} "
-        f"prices={len(prices_map)} indicators={len(indicators_map)} chips={len(chips_map)}"
-    )
-
-    # ?? 3b. Bulk load per-stock time-series for Wave 3 features ????????????
-    # revenue_yoy (monthly, per stock) + margin_data (daily, per stock)
-    # monthly_revenue: all stocks ? all months
-    rev_rows = []
-    if "monthly_revenue" not in snapshot_components:
-        rev_rows = MARKET_D1_CLIENT.query(
-            "SELECT stock_id, date, revenue_yoy, revenue_mom, revenue FROM monthly_revenue "
-            "ORDER BY stock_id, date ASC",
-            timeout=120.0,
-        )
-        for r in (rev_rows or []):
-            sid = r["stock_id"]
-            ym = r["date"]  # Usually revenue period "YYYY-MM"; full publication date is also accepted.
-            if sid not in per_stock_ts_map:
-                per_stock_ts_map[sid] = {}
-            date_key = monthly_revenue_available_date(ym)
-            if date_key not in per_stock_ts_map[sid]:
-                per_stock_ts_map[sid][date_key] = {}
-            for field in ("revenue_yoy", "revenue_mom", "revenue"):
-                if r.get(field) is not None:
-                    per_stock_ts_map[sid][date_key][field] = r[field]
-
-    # margin_data: all stocks ? all dates (margin_balance, short_ratio)
-    for ci in range(0, len(stock_ids), D1_CHUNK):
-        chunk_ids = stock_ids[ci:ci + D1_CHUNK]
-        placeholders = ",".join("?" * len(chunk_ids))
-        if "margin_data" not in snapshot_components:
-            margin_rows = MARKET_D1_CLIENT.query(
-                f"SELECT stock_id, date, margin_balance, short_ratio "
-                f"FROM margin_data WHERE stock_id IN ({placeholders}) "
-                f"ORDER BY stock_id, date ASC",
-                list(chunk_ids),
-                timeout=120.0,
-            )
-            for r in (margin_rows or []):
-                sid = r["stock_id"]
-                date_key = r["date"]
-                if sid not in per_stock_ts_map:
-                    per_stock_ts_map[sid] = {}
-                if date_key not in per_stock_ts_map[sid]:
-                    per_stock_ts_map[sid][date_key] = {}
-                if r.get("margin_balance") is not None:
-                    per_stock_ts_map[sid][date_key]["margin_balance"] = r["margin_balance"]
-                if r.get("short_ratio") is not None:
-                    per_stock_ts_map[sid][date_key]["short_ratio"] = r["short_ratio"]
-
-        # shareholding: retail_pct (same chunk)
-        if "shareholding" not in snapshot_components:
-            sh_rows = MARKET_D1_CLIENT.query(
-                f"SELECT stock_id, date, retail_pct, created_at "
-                f"FROM shareholding WHERE stock_id IN ({placeholders}) "
-                f"ORDER BY stock_id, date ASC",
-                list(chunk_ids),
-                timeout=120.0,
-            )
-            for r in (sh_rows or []):
-                sid = r["stock_id"]
-                date_key = shareholding_available_date(r)
-                if date_key is None:
-                    continue
-                if sid not in per_stock_ts_map:
-                    per_stock_ts_map[sid] = {}
-                if date_key not in per_stock_ts_map[sid]:
-                    per_stock_ts_map[sid][date_key] = {}
-                if r.get("retail_pct") is not None:
-                    per_stock_ts_map[sid][date_key]["retail_pct"] = r["retail_pct"]
-
-    logger.info(
-        f"[retrain/universal] Per-stock TS: {len(per_stock_ts_map)} stocks with history, "
-        f"{len(rev_rows or [])} revenue rows, margin+shareholding chunked"
-    )
-    from services.prep_compact_rows import CompactRowsMap, compact_mapping, materialize_prep_payload, rows_for_payload
-    if isinstance(prices_map, CompactRowsMap):
-        # OOM-1106 B: prices and indicators are already packed by the capture; pack the
-        # last two per-stock sources too. Each batch is expanded only when it is sent.
-        chips_map = compact_mapping(chips_map)
-        per_stock_ts_map = compact_mapping(per_stock_ts_map)
-        logger.info("[retrain/universal] packed prep rows bytes=%d",
-                    sum(m.nbytes for m in (prices_map, indicators_map, chips_map, per_stock_ts_map)))
-
-    # ?? 4. Sector encoding ??????????????????????????????????????????????????
-    timesfm_l175_feature_release_requested = _timesfm_l175_feature_release_requested(req)
-    if timesfm_l175_feature_release_requested:
-        # TimesFM changes the governed tabular universe. TabM and GNN must be
-        # trained in the same release run as the three tree models.
-        req.artifact_lifecycle_targets = list(dict.fromkeys([
-            *(req.artifact_lifecycle_targets or []),
-            "TabM",
-            "GNN",
-        ]))
-        req.artifact_lifecycle_contracts = {
-            **(req.artifact_lifecycle_contracts or {}),
-            "TabM": "formal137_plus_timesfm_l175_v1",
-            "GNN": "formal137_plus_timesfm_l175_v1",
-        }
-    timesfm_l175_history_by_stock_id: dict[int, dict[str, dict[str, float]]] = {}
-    timesfm_l175_history_summary: dict[str, int | str | bool] = {
-        "requested": timesfm_l175_feature_release_requested,
-        "candidate_type": req.candidate_type or "",
-    }
-    if timesfm_l175_feature_release_requested:
-        timesfm_l175_history_by_stock_id, loaded_summary = _load_timesfm_l175_history(
-            stock_ids=stock_ids,
-            run_date=run_date,
-        )
-        timesfm_l175_history_summary.update(loaded_summary)
-        logger.info(
-            "[retrain/universal] TimesFM L2 feature-release history loaded: "
-            f"stocks={loaded_summary.get('stocks_with_history')} rows={loaded_summary.get('rows_loaded')} "
-            f"window={loaded_summary.get('start_date')}..{loaded_summary.get('end_date')}"
-        )
-
-    sector_enc = _build_sector_encoding()
-    # Load per-symbol industry tag
-    tag_rows = MARKET_D1_CLIENT.query(
-        """
-        SELECT symbol, tag
-          FROM (
-            SELECT symbol, tag,
-                   ROW_NUMBER() OVER (
-                     PARTITION BY symbol ORDER BY date(as_of_date) DESC, tag ASC
-                   ) AS rn
-              FROM finlab_taxonomy_tags
-             WHERE tag_type='industry'
-               AND source='finlab.security_categories'
-               AND date(as_of_date)<=date(?)
-          )
-         WHERE rn=1
-        """,
-        [run_date],
-    )
-    sym_to_sector: dict[str, str] = {}
-    for r in tag_rows:
-        sym_to_sector[r["symbol"]] = r["tag"]
-
-    # ?? 5. Build pooled payloads ????????????????????????????????????????????
-    # ROSTER-PREP-60: the same minimum the prep and the screener read (schemas/, one owner).
-    from services.price_history_contract import MIN_PRICE_ROWS
-    per_stock_payloads = []
-    skipped = []
-    for row in stock_rows:
-        sid, sym = row["id"], row["symbol"]
-        px = prices_map.get(sid, [])
-        if len(px) < MIN_PRICE_ROWS:
-            skipped.append(f"{sym}(prices={len(px)}<{MIN_PRICE_ROWS})")
-            continue
-        sector_tag = sym_to_sector.get(sym, "")
-        # market_env: lightweight per-stock (no history, no per_stock_ts)
-        # shared data (history + per_stock_ts) passed at batch level to avoid 2500x deep copy
-        me_lite = {
-            "risk_score": market_env.risk_score,
-            "risk_level": market_env.risk_level,
-            "us_sox_return": market_env.us_sox_return,
-            "us_vix": market_env.us_vix,
-        }
-        timesfm_l175_history = timesfm_l175_history_by_stock_id.get(sid, {})
-        per_stock_payloads.append({
-            "stock_id": sid,
-            "symbol": sym,
-            "market": row.get("market", "TW"),
-            # R33 label venue is per date (C28-02 C3): rows before the current venue's
-            # listing date carry no ranked market.
-            **({"market_since": row["listed_date"]} if r33_prep and row.get("listed_date") else {}),
-            "prices": rows_for_payload(prices_map, sid) if isinstance(prices_map, CompactRowsMap) else px,
-            "_sector_px": px[-6:],  # the sector pass reads only the last six bars; removed there
-            "indicators": rows_for_payload(indicators_map, sid),
-            "chips": rows_for_payload(chips_map, sym),
-            "sentiment_scores": sentiment_map.get(sid, []),
-            "market_env": me_lite,
-            "stock_meta": {
-                "sector_encoded": sector_enc.get(sector_tag, 0),
-                "market_cap_bucket": _estimate_cap_bucket(px),
-                "avg_volume_bucket": _volume_bucket(px),
-                "timesfm_l175_l2_feature_input_active": bool(timesfm_l175_history),
-                "timesfm_l175_history": timesfm_l175_history,
-            },
-        })
-
-    if timesfm_l175_feature_release_requested:
-        coverage_gate = _timesfm_l175_release_coverage(
-            timesfm_l175_history_summary,
-            eligible_stocks=len(per_stock_payloads),
-        )
-        timesfm_l175_history_summary["coverage_gate"] = coverage_gate
-        if coverage_gate["status"] != "pass":
+                summary={"run_date": run_date, "reason": "training_roster_validation_failed",
+                         "error_type": type(exc).__name__},
+                downstream_notes="aborted_before_data_load")
+            return None, {"status": "rejected", "error": "training_roster_validation_failed", "run_id": run_id}
+        if not stock_rows:
             retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
             _upsert_retrain_status(
                 run_id,
@@ -2048,93 +1708,514 @@ async def trigger_universal_retrain(
                 summary={
                     "lock_key": lock_key,
                     "run_date": run_date,
-                    "reason": "timesfm_l175_release_coverage_failed",
+                    "reason": "no_stocks_found",
+                    "limit": req.limit,
+                },
+                downstream_notes="aborted_before_data_load",
+            )
+            return None, {"error": "No stocks found", "total": 0}
+
+        stock_ids = [r["id"] for r in stock_rows]
+        symbols = [r["symbol"] for r in stock_rows]
+        id_to_sym = {r["id"]: r["symbol"] for r in stock_rows}
+        sym_to_id = {r["symbol"]: r["id"] for r in stock_rows}
+
+        logger.info(f"[retrain/universal] {len(stock_rows)} stocks, run_date={run_date}")
+
+        # ?? 2. Shared market env ????????????????????????????????????????????????
+        market_env_started = time.time()
+        market_env, _adaptive, barrier_params, _lifecycle, _tc = load_market_env(run_date)
+        logger.info("[retrain/universal] market env loaded seconds=%.1f", time.time() - market_env_started)
+
+        # 2a. B-lite regime-conditional training window.
+        # VIX + TWII bias proxy decides prices lookback via TrainingPolicy.
+        # Future HMM/KV regime source should only replace TrainingPolicy inputs.
+        training_policy = TrainingPolicy.from_env()
+        vix = getattr(market_env, "us_vix", 18) or 18
+        twii_bias = getattr(market_env, "twii_bias", 0) or 0
+        regime, prices_lookback = training_policy.resolve_history(vix=float(vix), twii_bias=float(twii_bias), model_profile_schema_version=req.model_profile_schema_version)
+        if r33_prep:
+            prices_lookback += R33_FEATURE_WARMUP_SESSIONS  # warmup rows are sliced off after features
+        logger.info(f"[retrain/universal] Regime={regime} (VIX={vix:.1f}, bias={twii_bias:.3f}) -> prices_lookback={prices_lookback}d")
+
+        # Native retrain is research/drift only. Formal releases enter through the immutable OOF full-fit dispatcher.
+        release_training_contract = None
+
+        # Prep writes the full canonical tabular matrix. Train-side policy owns
+        # model-specific filtering: active tree models use feature_pool.tree_active;
+        # retired tabular-neural paths are not scheduled.
+        active_features = None
+        logger.info("[retrain/universal] prep writes full canonical features; train-side feature policy filters active models")
+
+        # ?? 3. Bulk load per-stock data (chunked ??CF D1 REST API binding limit ~100) ??
+        D1_CHUNK = 80
+        prices_map: dict = {}
+        indicators_map: dict = {}
+        chips_map: dict = {}
+        sentiment_map: dict = {}
+        per_stock_ts_map: dict[int, dict[str, dict]] = {}
+        dataset_snapshot_info: dict | None = None
+        try:
+            snapshot_maps = _load_training_maps_from_snapshot(
+                stock_ids=stock_ids,
+                symbols=symbols,
+                prices_lookback=prices_lookback,
+                as_of_business_date=run_date,
+                verify_source=req.prep_only,
+                require_full_stock_roster=req.model_profile_schema_version in (*PROFILES131, "active8-release-model-profiles-v4-timexer-price", "active8-release-model-profiles-v4-timexer-exo137"),
+                capture_replaces_prices=req.prep_only,
+            )
+        except Exception as snapshot_err:  # noqa: BLE001 - D1 fallback keeps retrain available.
+            logger.warning("[retrain/universal] GCS snapshot load failed, falling back to D1: %s", snapshot_err)
+            snapshot_maps = None
+
+        snapshot_rejection = _exact_dataset_snapshot_rejection(
+            require_exact=req.require_exact_dataset_snapshot or req.prep_only,
+            run_date=run_date,
+            snapshot_maps=snapshot_maps,
+        )
+        if snapshot_rejection:
+            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+            summary = {
+                "lock_key": lock_key,
+                "run_date": run_date,
+                **snapshot_rejection,
+            }
+            _upsert_retrain_status(
+                run_id,
+                status="prep_failed",
+                summary=summary,
+                downstream_notes="aborted_before_data_load",
+            )
+            return None, {
+                "status": "rejected",
+                "error": summary["reason"],
+                **summary,
+            }
+
+        if snapshot_maps:
+            prices_map, indicators_map, chips_map, sentiment_map, per_stock_ts_map, dataset_snapshot_info = snapshot_maps
+            # The tuple must not keep the snapshot maps alive after the captures replace them (OOM-1106).
+            snapshot_maps = None
+            logger.info(
+                "[retrain/universal] GCS snapshot bulk load done: "
+                f"snapshot={dataset_snapshot_info.get('snapshot_id')} "
+                f"business_date={dataset_snapshot_info.get('business_date')} "
+                f"prices={len(prices_map)} indicators={len(indicators_map)} chips={len(chips_map)} "
+                f"sentiment={len(sentiment_map)} per_stock_ts={len(per_stock_ts_map)}"
+            )
+
+        roster_sidecar = None
+        if r33_prep:
+            # C28-02 C4: issuers the snapshot window dropped re-enter from the sealed capture.
+            from services.training_stock_roster import capture_sidecar_rows
+            try:
+                sidecar_rows, roster_sidecar = capture_sidecar_rows(
+                    prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
+                    run_date=run_date, query_fn=CORE_D1_CLIENT.query)
+            except Exception as exc:
+                retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+                _upsert_retrain_status(run_id, status="prep_failed",
+                    summary={"reason": "roster_sidecar_rejected", "error": str(exc)},
+                    downstream_notes="aborted_before_batch_prep")
+                return None, {"status": "rejected", "error": _rejection(exc, run_id, "roster_sidecar_rejected"), "run_id": run_id}
+            stock_rows = [*stock_rows, *sidecar_rows]
+            stock_ids = [r["id"] for r in stock_rows]
+            symbols = [r["symbol"] for r in stock_rows]
+            id_to_sym = {r["id"]: r["symbol"] for r in stock_rows}
+            sym_to_id = {r["symbol"]: r["id"] for r in stock_rows}
+
+        price_capture = None
+        institutional_capture = None
+        market_cap_capture = None
+        auxiliary_capture = None
+        long_source_capture = None
+        global_capture = None
+        verified_market_history = None
+        if req.prep_only:
+            from services.training_price_capture import load_training_price_capture, load_training_institutional_capture, load_training_market_cap_capture
+            try:
+                prices_map, indicators_map, price_capture = load_training_price_capture(
+                    prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
+                    prices_lookback=prices_lookback, run_date=run_date,
+                    prior_prices=prices_map, prior_indicators=indicators_map, compact=True)
+                chips_map, institutional_capture = load_training_institutional_capture(
+                    prep_bucket, price_capture=price_capture, run_date=run_date,
+                    stock_rows=stock_rows, prices_map=prices_map, prior_chips=chips_map)
+                per_stock_ts_map, market_cap_capture = load_training_market_cap_capture(
+                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows,
+                    prices_map=prices_map, prior_ts=per_stock_ts_map, in_place=True)
+                from services.training_auxiliary_capture import load_training_auxiliary_capture
+                from services.daily_inference_composition import load_composition
+                composition = load_composition(prep_bucket,price_capture=price_capture,run_date=run_date) if req.inference_only else None
+                if r33_prep:
+                    from services.training_auxiliary_capture import select_field_captures
+                    aux_options = {"field_captures": select_field_captures(prep_bucket, price_capture=price_capture, run_date=run_date)}
+                else:
+                    aux_options = {}
+                per_stock_ts_map, chips_map, auxiliary_capture = load_training_auxiliary_capture(
+                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
+                    prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
+                    in_place=True, **aux_options)
+                from services.training_long_sources import bind_long_sources
+                per_stock_ts_map, chips_map, long_source_capture = bind_long_sources(
+                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
+                    prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
+                    in_place=True, **({"historical_broker": True} if r33_prep else {}))
+                from services.training_global_capture import read_market_history
+                verified_market_history, global_capture = read_market_history(prep_bucket,price_capture=price_capture,
+                    us_component=dataset_snapshot_info["source_integrity"]["component_meta"]["us_market_signals"])
+            except Exception as exc:
+                retrain_lock.release(lock_key, expected_metadata={"run_id":run_id})
+                _upsert_retrain_status(run_id, status="prep_failed",
+                    summary={"reason":"root_price_capture_rejected", "error":str(exc)},
+                    downstream_notes="aborted_before_batch_prep")
+                return None, {"status":"rejected", "error":_rejection(exc, run_id, "root_price_capture_rejected"), "run_id":run_id}
+            dataset_snapshot_info = {**(dataset_snapshot_info or {}), "price_capture":price_capture, "institutional_capture":institutional_capture, "market_cap_capture":market_cap_capture, "auxiliary_capture":auxiliary_capture, "long_source_capture":long_source_capture, "global_capture":global_capture}
+
+        snapshot_components = set((dataset_snapshot_info or {}).get("components") or [])
+        for ci in range(0, len(stock_ids), D1_CHUNK):
+            chunk_ids = stock_ids[ci:ci + D1_CHUNK]
+            chunk_syms = [id_to_sym[sid] for sid in chunk_ids]
+            if not dataset_snapshot_info:
+                prices_map.update(_bulk_load_prices(chunk_ids, limit=prices_lookback, as_of_date=run_date))
+                indicators_map.update(_bulk_load_indicators(chunk_ids, limit=prices_lookback, as_of_date=run_date))
+                chips_map.update(_bulk_load_chips(chunk_syms, limit=prices_lookback, as_of_date=run_date, lookback_years=max(1, math.ceil(prices_lookback / 200))))
+            if "sentiment" not in snapshot_components:
+                sentiment_map.update(_bulk_load_sentiment(chunk_ids, limit=45, as_of_date=run_date))
+        source = "gcs_snapshot" if dataset_snapshot_info else "d1"
+        if dataset_snapshot_info and "sentiment" not in snapshot_components:
+            source += "+d1_sentiment"
+        logger.info(
+            f"[retrain/universal] Bulk load done: source={source} "
+            f"prices={len(prices_map)} indicators={len(indicators_map)} chips={len(chips_map)}"
+        )
+
+        # ?? 3b. Bulk load per-stock time-series for Wave 3 features ????????????
+        # revenue_yoy (monthly, per stock) + margin_data (daily, per stock)
+        # monthly_revenue: all stocks ? all months
+        rev_rows = []
+        if "monthly_revenue" not in snapshot_components:
+            rev_rows = MARKET_D1_CLIENT.query(
+                "SELECT stock_id, date, revenue_yoy, revenue_mom, revenue FROM monthly_revenue "
+                "ORDER BY stock_id, date ASC",
+                timeout=120.0,
+            )
+            for r in (rev_rows or []):
+                sid = r["stock_id"]
+                ym = r["date"]  # Usually revenue period "YYYY-MM"; full publication date is also accepted.
+                if sid not in per_stock_ts_map:
+                    per_stock_ts_map[sid] = {}
+                date_key = monthly_revenue_available_date(ym)
+                if date_key not in per_stock_ts_map[sid]:
+                    per_stock_ts_map[sid][date_key] = {}
+                for field in ("revenue_yoy", "revenue_mom", "revenue"):
+                    if r.get(field) is not None:
+                        per_stock_ts_map[sid][date_key][field] = r[field]
+
+        # margin_data: all stocks ? all dates (margin_balance, short_ratio)
+        for ci in range(0, len(stock_ids), D1_CHUNK):
+            chunk_ids = stock_ids[ci:ci + D1_CHUNK]
+            placeholders = ",".join("?" * len(chunk_ids))
+            if "margin_data" not in snapshot_components:
+                margin_rows = MARKET_D1_CLIENT.query(
+                    f"SELECT stock_id, date, margin_balance, short_ratio "
+                    f"FROM margin_data WHERE stock_id IN ({placeholders}) "
+                    f"ORDER BY stock_id, date ASC",
+                    list(chunk_ids),
+                    timeout=120.0,
+                )
+                for r in (margin_rows or []):
+                    sid = r["stock_id"]
+                    date_key = r["date"]
+                    if sid not in per_stock_ts_map:
+                        per_stock_ts_map[sid] = {}
+                    if date_key not in per_stock_ts_map[sid]:
+                        per_stock_ts_map[sid][date_key] = {}
+                    if r.get("margin_balance") is not None:
+                        per_stock_ts_map[sid][date_key]["margin_balance"] = r["margin_balance"]
+                    if r.get("short_ratio") is not None:
+                        per_stock_ts_map[sid][date_key]["short_ratio"] = r["short_ratio"]
+
+            # shareholding: retail_pct (same chunk)
+            if "shareholding" not in snapshot_components:
+                sh_rows = MARKET_D1_CLIENT.query(
+                    f"SELECT stock_id, date, retail_pct, created_at "
+                    f"FROM shareholding WHERE stock_id IN ({placeholders}) "
+                    f"ORDER BY stock_id, date ASC",
+                    list(chunk_ids),
+                    timeout=120.0,
+                )
+                for r in (sh_rows or []):
+                    sid = r["stock_id"]
+                    date_key = shareholding_available_date(r)
+                    if date_key is None:
+                        continue
+                    if sid not in per_stock_ts_map:
+                        per_stock_ts_map[sid] = {}
+                    if date_key not in per_stock_ts_map[sid]:
+                        per_stock_ts_map[sid][date_key] = {}
+                    if r.get("retail_pct") is not None:
+                        per_stock_ts_map[sid][date_key]["retail_pct"] = r["retail_pct"]
+
+        logger.info(
+            f"[retrain/universal] Per-stock TS: {len(per_stock_ts_map)} stocks with history, "
+            f"{len(rev_rows or [])} revenue rows, margin+shareholding chunked"
+        )
+        from services.prep_compact_rows import CompactRowsMap, compact_mapping, materialize_prep_payload, rows_for_payload
+        if isinstance(prices_map, CompactRowsMap):
+            # OOM-1106 B: prices and indicators are already packed by the capture; pack the
+            # last two per-stock sources too. Each batch is expanded only when it is sent.
+            chips_map = compact_mapping(chips_map)
+            per_stock_ts_map = compact_mapping(per_stock_ts_map)
+            logger.info("[retrain/universal] packed prep rows bytes=%d",
+                        sum(m.nbytes for m in (prices_map, indicators_map, chips_map, per_stock_ts_map)))
+
+        # ?? 4. Sector encoding ??????????????????????????????????????????????????
+        timesfm_l175_feature_release_requested = _timesfm_l175_feature_release_requested(req)
+        if timesfm_l175_feature_release_requested:
+            # TimesFM changes the governed tabular universe. TabM and GNN must be
+            # trained in the same release run as the three tree models.
+            req.artifact_lifecycle_targets = list(dict.fromkeys([
+                *(req.artifact_lifecycle_targets or []),
+                "TabM",
+                "GNN",
+            ]))
+            req.artifact_lifecycle_contracts = {
+                **(req.artifact_lifecycle_contracts or {}),
+                "TabM": "formal137_plus_timesfm_l175_v1",
+                "GNN": "formal137_plus_timesfm_l175_v1",
+            }
+        timesfm_l175_history_by_stock_id: dict[int, dict[str, dict[str, float]]] = {}
+        timesfm_l175_history_summary: dict[str, int | str | bool] = {
+            "requested": timesfm_l175_feature_release_requested,
+            "candidate_type": req.candidate_type or "",
+        }
+        if timesfm_l175_feature_release_requested:
+            timesfm_l175_history_by_stock_id, loaded_summary = _load_timesfm_l175_history(
+                stock_ids=stock_ids,
+                run_date=run_date,
+            )
+            timesfm_l175_history_summary.update(loaded_summary)
+            logger.info(
+                "[retrain/universal] TimesFM L2 feature-release history loaded: "
+                f"stocks={loaded_summary.get('stocks_with_history')} rows={loaded_summary.get('rows_loaded')} "
+                f"window={loaded_summary.get('start_date')}..{loaded_summary.get('end_date')}"
+            )
+
+        sector_enc = _build_sector_encoding()
+        # Load per-symbol industry tag
+        tag_rows = MARKET_D1_CLIENT.query(
+            """
+            SELECT symbol, tag
+              FROM (
+                SELECT symbol, tag,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY symbol ORDER BY date(as_of_date) DESC, tag ASC
+                       ) AS rn
+                  FROM finlab_taxonomy_tags
+                 WHERE tag_type='industry'
+                   AND source='finlab.security_categories'
+                   AND date(as_of_date)<=date(?)
+              )
+             WHERE rn=1
+            """,
+            [run_date],
+        )
+        sym_to_sector: dict[str, str] = {}
+        for r in tag_rows:
+            sym_to_sector[r["symbol"]] = r["tag"]
+
+        # ?? 5. Build pooled payloads ????????????????????????????????????????????
+        # ROSTER-PREP-60: the same minimum the prep and the screener read (schemas/, one owner).
+        from services.price_history_contract import MIN_PRICE_ROWS
+        per_stock_payloads = []
+        skipped = []
+        for row in stock_rows:
+            sid, sym = row["id"], row["symbol"]
+            px = prices_map.get(sid, [])
+            if len(px) < MIN_PRICE_ROWS:
+                skipped.append(f"{sym}(prices={len(px)}<{MIN_PRICE_ROWS})")
+                continue
+            sector_tag = sym_to_sector.get(sym, "")
+            # market_env: lightweight per-stock (no history, no per_stock_ts)
+            # shared data (history + per_stock_ts) passed at batch level to avoid 2500x deep copy
+            me_lite = {
+                "risk_score": market_env.risk_score,
+                "risk_level": market_env.risk_level,
+                "us_sox_return": market_env.us_sox_return,
+                "us_vix": market_env.us_vix,
+            }
+            timesfm_l175_history = timesfm_l175_history_by_stock_id.get(sid, {})
+            per_stock_payloads.append({
+                "stock_id": sid,
+                "symbol": sym,
+                "market": row.get("market", "TW"),
+                # R33 label venue is per date (C28-02 C3): rows before the current venue's
+                # listing date carry no ranked market.
+                **({"market_since": row["listed_date"]} if r33_prep and row.get("listed_date") else {}),
+                "prices": rows_for_payload(prices_map, sid) if isinstance(prices_map, CompactRowsMap) else px,
+                "_sector_px": px[-6:],  # the sector pass reads only the last six bars; removed there
+                "indicators": rows_for_payload(indicators_map, sid),
+                "chips": rows_for_payload(chips_map, sym),
+                "sentiment_scores": sentiment_map.get(sid, []),
+                "market_env": me_lite,
+                "stock_meta": {
+                    "sector_encoded": sector_enc.get(sector_tag, 0),
+                    "market_cap_bucket": _estimate_cap_bucket(px),
+                    "avg_volume_bucket": _volume_bucket(px),
+                    "timesfm_l175_l2_feature_input_active": bool(timesfm_l175_history),
+                    "timesfm_l175_history": timesfm_l175_history,
+                },
+            })
+
+        if timesfm_l175_feature_release_requested:
+            coverage_gate = _timesfm_l175_release_coverage(
+                timesfm_l175_history_summary,
+                eligible_stocks=len(per_stock_payloads),
+            )
+            timesfm_l175_history_summary["coverage_gate"] = coverage_gate
+            if coverage_gate["status"] != "pass":
+                retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+                _upsert_retrain_status(
+                    run_id,
+                    status="prep_failed",
+                    summary={
+                        "lock_key": lock_key,
+                        "run_date": run_date,
+                        "reason": "timesfm_l175_release_coverage_failed",
+                        "timesfm_l175_feature_release": timesfm_l175_history_summary,
+                    },
+                    downstream_notes="aborted_before_batch_prep",
+                )
+                return None, {
+                    "status": "rejected",
+                    "error": "timesfm_l175_release_coverage_failed",
+                    "run_id": run_id,
+                    "lock_key": lock_key,
                     "timesfm_l175_feature_release": timesfm_l175_history_summary,
+                }
+
+        if len(per_stock_payloads) < 10:
+            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+            _upsert_retrain_status(
+                run_id,
+                status="prep_failed",
+                summary={
+                    "lock_key": lock_key,
+                    "run_date": run_date,
+                    "reason": "usable_stocks_below_threshold",
+                    "usable_stocks": len(per_stock_payloads),
+                    "stocks_skipped": len(skipped),
                 },
                 downstream_notes="aborted_before_batch_prep",
             )
-            return {
-                "status": "rejected",
-                "error": "timesfm_l175_release_coverage_failed",
-                "run_id": run_id,
-                "lock_key": lock_key,
-                "timesfm_l175_feature_release": timesfm_l175_history_summary,
-            }
+            return None, {"error": f"Usable stocks < 10 ({len(per_stock_payloads)})", "skipped": skipped}
 
-    if len(per_stock_payloads) < 10:
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        _upsert_retrain_status(
-            run_id,
-            status="prep_failed",
-            summary={
-                "lock_key": lock_key,
-                "run_date": run_date,
-                "reason": "usable_stocks_below_threshold",
-                "usable_stocks": len(per_stock_payloads),
-                "stocks_skipped": len(skipped),
-            },
-            downstream_notes="aborted_before_batch_prep",
+        # ?? 5b. Cross-sectional features: sector peer returns ????????????????????
+        # MI-LSTM ?嚗?蝞??Ｘ平撟喳??梢嚗釣??stock_meta
+        sector_returns: dict[str, list[tuple[float, float]]] = {}  # tag ??[(return_1d, return_5d), ...]
+        for p in per_stock_payloads:
+            px = p.pop("_sector_px")
+            if len(px) < 6:
+                continue
+            close_last = float(px[-1].get("close", 0))
+            close_1d = float(px[-2].get("close", 0)) if len(px) >= 2 else close_last
+            close_5d = float(px[-6].get("close", 0)) if len(px) >= 6 else close_last
+            r1d = (close_last - close_1d) / close_1d if close_1d > 0 else 0
+            r5d = (close_last - close_5d) / close_5d if close_5d > 0 else 0
+            sym = p["symbol"]
+            tag = sym_to_sector.get(sym, "")
+            if tag:
+                sector_returns.setdefault(tag, []).append((r1d, r5d))
+            # ?怠???梢靘?stock_vs_sector 閮?
+            p["_r5d"] = r5d
+
+        # 蝞?sector 撟喳?
+        sector_avg: dict[str, tuple[float, float]] = {}
+        for tag, returns in sector_returns.items():
+            avg_1d = sum(r[0] for r in returns) / len(returns)
+            avg_5d = sum(r[1] for r in returns) / len(returns)
+            sector_avg[tag] = (avg_1d, avg_5d)
+
+        # 瘜典 stock_meta
+        for p in per_stock_payloads:
+            tag = sym_to_sector.get(p["symbol"], "")
+            avg = sector_avg.get(tag, (0.0, 0.0))
+            p["stock_meta"]["sector_peer_return_1d"] = round(avg[0], 6)
+            p["stock_meta"]["sector_peer_return_5d"] = round(avg[1], 6)
+            p["stock_meta"]["stock_vs_sector"] = round(p.pop("_r5d", 0) - avg[1], 6)
+
+        logger.info(
+            f"[retrain/universal] {len(per_stock_payloads)} payloads built, "
+            f"{len(skipped)} skipped, {len(sector_avg)} sectors. Starting batch prep..."
         )
-        return {"error": f"Usable stocks < 10 ({len(per_stock_payloads)})", "skipped": skipped}
 
-    # ?? 5b. Cross-sectional features: sector peer returns ????????????????????
-    # MI-LSTM ?嚗?蝞??Ｘ平撟喳??梢嚗釣??stock_meta
-    sector_returns: dict[str, list[tuple[float, float]]] = {}  # tag ??[(return_1d, return_5d), ...]
-    for p in per_stock_payloads:
-        px = p.pop("_sector_px")
-        if len(px) < 6:
-            continue
-        close_last = float(px[-1].get("close", 0))
-        close_1d = float(px[-2].get("close", 0)) if len(px) >= 2 else close_last
-        close_5d = float(px[-6].get("close", 0)) if len(px) >= 6 else close_last
-        r1d = (close_last - close_1d) / close_1d if close_1d > 0 else 0
-        r5d = (close_last - close_5d) / close_5d if close_5d > 0 else 0
-        sym = p["symbol"]
-        tag = sym_to_sector.get(sym, "")
-        if tag:
-            sector_returns.setdefault(tag, []).append((r1d, r5d))
-        # ?怠???梢靘?stock_vs_sector 閮?
-        p["_r5d"] = r5d
+        # ?? 6. Batch prep ?????Modal prep_universal_batch ????????????????????
+        batches, prep_concurrency = _universal_prep_batches(per_stock_payloads, prices_lookback)
+        batch_count = len(batches)
+        # P0-3: guard log ??batch_count < 2 is unexpected for full-market retrain (should be 4-5)
+        if batch_count < 2:
+            logger.warning(
+                f"[retrain/universal] ?? batch_count={batch_count} unexpectedly low "
+                f"(payloads={len(per_stock_payloads)}, skipped={len(skipped)}, limit={req.limit}). "
+                f"Verify D1 prices availability."
+            )
 
-    # 蝞?sector 撟喳?
-    sector_avg: dict[str, tuple[float, float]] = {}
-    for tag, returns in sector_returns.items():
-        avg_1d = sum(r[0] for r in returns) / len(returns)
-        avg_5d = sum(r[1] for r in returns) / len(returns)
-        sector_avg[tag] = (avg_1d, avg_5d)
+        # Shared data: pass once per batch, not per stock (saves ~2.5GB memory)
+        shared_history = verified_market_history if verified_market_history is not None else asdict(market_env).get("history", {})
+        # per_stock_ts: convert int keys to str for JSON serialization
+        if isinstance(per_stock_ts_map, CompactRowsMap):
+            ps_ts_str = {str(k): per_stock_ts_map.packed(k) for k in per_stock_ts_map}
+        else:
+            ps_ts_str = {str(k): v for k, v in per_stock_ts_map.items()} if per_stock_ts_map else {}
 
-    # 瘜典 stock_meta
-    for p in per_stock_payloads:
-        tag = sym_to_sector.get(p["symbol"], "")
-        avg = sector_avg.get(tag, (0.0, 0.0))
-        p["stock_meta"]["sector_peer_return_1d"] = round(avg[0], 6)
-        p["stock_meta"]["sector_peer_return_5d"] = round(avg[1], 6)
-        p["stock_meta"]["stock_vs_sector"] = round(p.pop("_r5d", 0) - avg[1], 6)
+        source_bindings={"price_capture":price_capture,"institutional_capture":institutional_capture,
+            "market_cap_capture":market_cap_capture,"auxiliary_capture":auxiliary_capture,
+            "long_source_capture":long_source_capture,"global_capture":global_capture}
+        if r33_prep:
+            # The receipt names the availability lags its features were built under (C28-02 C2).
+            source_bindings["pit_contract_version"]=PIT_CONTRACT_VERSION
+            from services.pit_certification import contract_content_sha256, load_contract
+            source_bindings["pit_contract_sha256"]=contract_content_sha256(load_contract())
+            source_bindings["roster_sidecar"]=roster_sidecar
+        return {
+            'barrier_params': barrier_params,
+            'training_policy': training_policy,
+            'release_training_contract': release_training_contract,
+            'active_features': active_features,
+            'dataset_snapshot_info': dataset_snapshot_info,
+            'timesfm_l175_history_summary': timesfm_l175_history_summary,
+            'per_stock_payloads': per_stock_payloads,
+            'skipped': skipped,
+            'batches': batches,
+            'prep_concurrency': prep_concurrency,
+            'batch_count': batch_count,
+            'shared_history': shared_history,
+            'ps_ts_str': ps_ts_str,
+            'source_bindings': source_bindings,
+            'materialize_prep_payload': materialize_prep_payload,
+        }, None
 
-    logger.info(
-        f"[retrain/universal] {len(per_stock_payloads)} payloads built, "
-        f"{len(skipped)} skipped, {len(sector_avg)} sectors. Starting batch prep..."
-    )
-
-    # ?? 6. Batch prep ?????Modal prep_universal_batch ????????????????????
-    batches, prep_concurrency = _universal_prep_batches(per_stock_payloads, prices_lookback)
-    batch_count = len(batches)
-    # P0-3: guard log ??batch_count < 2 is unexpected for full-market retrain (should be 4-5)
-    if batch_count < 2:
-        logger.warning(
-            f"[retrain/universal] ?? batch_count={batch_count} unexpectedly low "
-            f"(payloads={len(per_stock_payloads)}, skipped={len(skipped)}, limit={req.limit}). "
-            f"Verify D1 prices availability."
-        )
+    _prep_state, _early_prep_resp = await asyncio.to_thread(_load_and_build_universal_batches_sync)
+    if _early_prep_resp is not None:
+        return _early_prep_resp
+    barrier_params = _prep_state['barrier_params']
+    training_policy = _prep_state['training_policy']
+    release_training_contract = _prep_state['release_training_contract']
+    active_features = _prep_state['active_features']
+    dataset_snapshot_info = _prep_state['dataset_snapshot_info']
+    timesfm_l175_history_summary = _prep_state['timesfm_l175_history_summary']
+    per_stock_payloads = _prep_state['per_stock_payloads']
+    skipped = _prep_state['skipped']
+    batches = _prep_state['batches']
+    prep_concurrency = _prep_state['prep_concurrency']
+    batch_count = _prep_state['batch_count']
+    shared_history = _prep_state['shared_history']
+    ps_ts_str = _prep_state['ps_ts_str']
+    source_bindings = _prep_state['source_bindings']
+    materialize_prep_payload = _prep_state['materialize_prep_payload']
     prep_results: list[dict] = []
-
-    # Shared data: pass once per batch, not per stock (saves ~2.5GB memory)
-    shared_history = verified_market_history if verified_market_history is not None else asdict(market_env).get("history", {})
-    # per_stock_ts: convert int keys to str for JSON serialization
-    if isinstance(per_stock_ts_map, CompactRowsMap):
-        ps_ts_str = {str(k): per_stock_ts_map.packed(k) for k in per_stock_ts_map}
-    else:
-        ps_ts_str = {str(k): v for k, v in per_stock_ts_map.items()} if per_stock_ts_map else {}
 
     prep_semaphore = asyncio.Semaphore(prep_concurrency)
 
@@ -2178,15 +2259,6 @@ async def trigger_universal_retrain(
             batch_index=idx,
         )
 
-    source_bindings={"price_capture":price_capture,"institutional_capture":institutional_capture,
-        "market_cap_capture":market_cap_capture,"auxiliary_capture":auxiliary_capture,
-        "long_source_capture":long_source_capture,"global_capture":global_capture}
-    if r33_prep:
-        # The receipt names the availability lags its features were built under (C28-02 C2).
-        source_bindings["pit_contract_version"]=PIT_CONTRACT_VERSION
-        from services.pit_certification import contract_content_sha256, load_contract
-        source_bindings["pit_contract_sha256"]=contract_content_sha256(load_contract())
-        source_bindings["roster_sidecar"]=roster_sidecar
     from services.pipeline_input_events import current_context, defer_prep
     if req.prep_only and current_context():
         event_payloads = []
@@ -2233,126 +2305,135 @@ async def trigger_universal_retrain(
         f"[retrain/universal] Prep done: {batch_count} batches, "
         f"concurrency={prep_concurrency}, {total_rows} total rows"
     )
-    _upsert_retrain_status(
-        run_id,
-        status="prep_complete",
-        summary={
-            "lock_key": lock_key,
-            "run_date": run_date,
-                "batch_count": batch_count,
-            "prep_concurrency": prep_concurrency,
-            "dataset_snapshot": dataset_snapshot_info,
-            "timesfm_l175_feature_release": timesfm_l175_history_summary,
-            "total_prep_rows": total_rows,
-            "stocks_sent": len(per_stock_payloads),
-            "stocks_skipped": len(skipped),
-        },
-        downstream_notes="await_orchestrator_dispatch",
-    )
-
-    if total_rows < 10000:
-        # Abort before orchestrator spawn ??release lock so next retry can run.
-        logger.warning(f"[retrain/universal] Aborting: total_rows={total_rows} < 10000; releasing lock")
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+    def _record_prep_complete_sync():
         _upsert_retrain_status(
             run_id,
-            status="prep_failed",
+            status="prep_complete",
             summary={
                 "lock_key": lock_key,
                 "run_date": run_date,
-                "batch_count": batch_count,
+                    "batch_count": batch_count,
                 "prep_concurrency": prep_concurrency,
                 "dataset_snapshot": dataset_snapshot_info,
                 "timesfm_l175_feature_release": timesfm_l175_history_summary,
                 "total_prep_rows": total_rows,
+                "stocks_sent": len(per_stock_payloads),
+                "stocks_skipped": len(skipped),
             },
-            downstream_notes="aborted_before_orchestrator",
+            downstream_notes="await_orchestrator_dispatch",
         )
-        return {
-            "error": f"Total prep rows {total_rows} < 10000, aborting train",
-            "prep_results": prep_results,
-            "run_id": run_id,
-            "lock_key": lock_key,
-        }
+
+        if total_rows < 10000:
+            # Abort before orchestrator spawn ??release lock so next retry can run.
+            logger.warning(f"[retrain/universal] Aborting: total_rows={total_rows} < 10000; releasing lock")
+            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+            _upsert_retrain_status(
+                run_id,
+                status="prep_failed",
+                summary={
+                    "lock_key": lock_key,
+                    "run_date": run_date,
+                    "batch_count": batch_count,
+                    "prep_concurrency": prep_concurrency,
+                    "dataset_snapshot": dataset_snapshot_info,
+                    "timesfm_l175_feature_release": timesfm_l175_history_summary,
+                    "total_prep_rows": total_rows,
+                },
+                downstream_notes="aborted_before_orchestrator",
+            )
+            return {
+                "error": f"Total prep rows {total_rows} < 10000, aborting train",
+                "prep_results": prep_results,
+                "run_id": run_id,
+                "lock_key": lock_key,
+            }
+        return None
+
+    _abort_resp = await asyncio.to_thread(_record_prep_complete_sync)
+    if _abort_resp is not None:
+        return _abort_resp
+
 
     # ?? 7. Flow B: Modal orchestrator (selection ??train ??SHAP) ??????????????
     # Cloud Run 閫貊銝甈?Modal retrain_orchestrator嚗??Ｗ??Modal ?批???
     if req.prep_only:
-        from google.cloud import storage as _prep_storage
+        def _seal_prep_only_sync():
+            from google.cloud import storage as _prep_storage
 
-        prep_bucket = _prep_storage.Client().bucket(
-            os.environ.get("GCS_BUCKET_NAME", "stockvision-models")
-        )
-        feature_names_path = f"{prep_output_gcs_prefix}/prep/feature_names.json"
-        expected_paths = [
-            f"{prep_output_gcs_prefix}/prep/batch_{idx}.npz"
-            for idx in range(batch_count)
-        ]
-        missing_paths = [
-            path for path in [feature_names_path, *expected_paths]
-            if not prep_bucket.blob(path).exists()
-        ]
-        if missing_paths:
-            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-            return {
-                "status": "rejected",
-                "error": "prep_only_output_inventory_incomplete",
-                "missing_paths": missing_paths,
-                "run_id": run_id,
+            prep_bucket = _prep_storage.Client().bucket(
+                os.environ.get("GCS_BUCKET_NAME", "stockvision-models")
+            )
+            feature_names_path = f"{prep_output_gcs_prefix}/prep/feature_names.json"
+            expected_paths = [
+                f"{prep_output_gcs_prefix}/prep/batch_{idx}.npz"
+                for idx in range(batch_count)
+            ]
+            missing_paths = [
+                path for path in [feature_names_path, *expected_paths]
+                if not prep_bucket.blob(path).exists()
+            ]
+            if missing_paths:
+                retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+                return {
+                    "status": "rejected",
+                    "error": "prep_only_output_inventory_incomplete",
+                    "missing_paths": missing_paths,
+                    "run_id": run_id,
+                }
+            from services.pit_certification import prep_batches_not_under_contract
+            unapplied = prep_batches_not_under_contract(prep_results, source_bindings)
+            if unapplied:
+                retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+                return {
+                    "status": "rejected",
+                    "error": "prep_pit_contract_not_applied",
+                    "batch_indexes": unapplied,
+                    "run_id": run_id,
+                }
+            prep_checksums = {
+                path: hashlib.sha256(prep_bucket.blob(path).download_as_bytes()).hexdigest()
+                for path in [feature_names_path, *expected_paths]
             }
-        from services.pit_certification import prep_batches_not_under_contract
-        unapplied = prep_batches_not_under_contract(prep_results, source_bindings)
-        if unapplied:
-            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-            return {
-                "status": "rejected",
-                "error": "prep_pit_contract_not_applied",
-                "batch_indexes": unapplied,
+            receipt = {
+                "schema_version": ACTIVE8_PREP_RECEIPT_SCHEMA_VERSION,
+                "status": "ready",
+                "created_at": datetime.now(timezone.utc).isoformat(),
                 "run_id": run_id,
+                "business_date": run_date,
+                "output_gcs_prefix": prep_output_gcs_prefix,
+                "batch_count": batch_count,
+                "batch_rows": [int(row.get("rows") or 0) for row in prep_results],
+                "output_rows": total_rows,
+                "output_checksums": prep_checksums,
+                **source_bindings,
+                "feature_names_path": feature_names_path,
+                "feature_semantic_version": semantic_for_profile(req.model_profile_schema_version),
+                "feature_imputation_semantic": ACTIVE8_FEATURE_IMPUTATION_SEMANTIC_VERSION,
+                "producer_source_sha": _runtime_source_sha(),
+                "training_dispatched": False,
             }
-        prep_checksums = {
-            path: hashlib.sha256(prep_bucket.blob(path).download_as_bytes()).hexdigest()
-            for path in [feature_names_path, *expected_paths]
-        }
-        receipt = {
-            "schema_version": ACTIVE8_PREP_RECEIPT_SCHEMA_VERSION,
-            "status": "ready",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "run_id": run_id,
-            "business_date": run_date,
-            "output_gcs_prefix": prep_output_gcs_prefix,
-            "batch_count": batch_count,
-            "batch_rows": [int(row.get("rows") or 0) for row in prep_results],
-            "output_rows": total_rows,
-            "output_checksums": prep_checksums,
-            **source_bindings,
-            "feature_names_path": feature_names_path,
-            "feature_semantic_version": semantic_for_profile(req.model_profile_schema_version),
-            "feature_imputation_semantic": ACTIVE8_FEATURE_IMPUTATION_SEMANTIC_VERSION,
-            "producer_source_sha": _runtime_source_sha(),
-            "training_dispatched": False,
-        }
-        unsigned = json.dumps(receipt, sort_keys=True).encode("utf-8")
-        receipt["receipt_checksum"] = hashlib.sha256(unsigned).hexdigest()
-        receipt_path = f"{prep_output_gcs_prefix}/prep/immutable_receipt.json"
-        prep_bucket.blob(receipt_path).upload_from_string(
-            json.dumps(receipt, sort_keys=True, indent=2),
-            content_type="application/json",
-        )
-        if pit_variants:
-            from services.pit_daily_sources import seal_variants
-            try:
-                seal_variants(prep_bucket, legacy_receipt=receipt, results=prep_results, specs=pit_variants)
-            except Exception:  # noqa: BLE001 - an unsealed variant only fails that version closed.
-                logger.exception("[retrain/universal] PIT variant seal failed; legacy prep unaffected")
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        _upsert_retrain_status(
-            run_id,
-            status="completed",
-            summary=receipt,
-            downstream_notes="prep_only_complete_no_training_dispatched",
-        )
-        return {**receipt, "receipt_path": receipt_path}
+            unsigned = json.dumps(receipt, sort_keys=True).encode("utf-8")
+            receipt["receipt_checksum"] = hashlib.sha256(unsigned).hexdigest()
+            receipt_path = f"{prep_output_gcs_prefix}/prep/immutable_receipt.json"
+            prep_bucket.blob(receipt_path).upload_from_string(
+                json.dumps(receipt, sort_keys=True, indent=2),
+                content_type="application/json",
+            )
+            if pit_variants:
+                from services.pit_daily_sources import seal_variants
+                try:
+                    seal_variants(prep_bucket, legacy_receipt=receipt, results=prep_results, specs=pit_variants)
+                except Exception:  # noqa: BLE001 - an unsealed variant only fails that version closed.
+                    logger.exception("[retrain/universal] PIT variant seal failed; legacy prep unaffected")
+            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+            _upsert_retrain_status(
+                run_id,
+                status="completed",
+                summary=receipt,
+                downstream_notes="prep_only_complete_no_training_dispatched",
+            )
+            return {**receipt, "receipt_path": receipt_path}
+        return await asyncio.to_thread(_seal_prep_only_sync)
     from services.modal_client import retrain_orchestrator
     followup_webhook_url = _build_followup_webhook_url(request)
     sequence_required = (
@@ -2364,7 +2445,7 @@ async def trigger_universal_retrain(
         sequence_gcs_prefix = long_history_sequence_prefix()
     sequence_batch_count = req.sequence_batch_count
     if sequence_gcs_prefix and not sequence_batch_count:
-        sequence_batch_count = _infer_sequence_batch_count(sequence_gcs_prefix, batch_count)
+        sequence_batch_count = await asyncio.to_thread(_infer_sequence_batch_count, sequence_gcs_prefix, batch_count)
     sequence_contract: dict[str, object] = {}
     if sequence_gcs_prefix:
         sequence_contract["sequence_gcs_prefix"] = sequence_gcs_prefix
@@ -2406,49 +2487,52 @@ async def trigger_universal_retrain(
             fire_and_forget=True,  # Cloud Run 銝? Modal 摰?嚗??3600s timeout
         )
     except Exception as orch_err:
-        # Orchestrator dispatch failed ??release lock so the next cron retry
-        # is not blocked by our aborted attempt (matches pre-GCS behavior).
-        logger.error(f"[retrain/universal] orchestrator dispatch failed: {orch_err}; releasing lock")
-        retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
-        _upsert_retrain_status(
-            run_id,
-            status="dispatch_failed",
-            summary={
-                "lock_key": lock_key,
-                "run_date": run_date,
-                "batch_count": batch_count,
-                "prep_concurrency": prep_concurrency,
-                "dataset_snapshot": dataset_snapshot_info,
-                "timesfm_l175_feature_release": timesfm_l175_history_summary,
-                "total_prep_rows": total_rows,
-                "error": str(orch_err),
-            },
-            downstream_notes="orchestrator_dispatch_error",
-        )
+        def _release_orch_failure_sync():
+            # Orchestrator dispatch failed ??release lock so the next cron retry
+            # is not blocked by our aborted attempt (matches pre-GCS behavior).
+            logger.error(f"[retrain/universal] orchestrator dispatch failed: {orch_err}; releasing lock")
+            retrain_lock.release(lock_key, expected_metadata={"run_id": run_id})
+            _upsert_retrain_status(
+                run_id,
+                status="dispatch_failed",
+                summary={
+                    "lock_key": lock_key,
+                    "run_date": run_date,
+                    "batch_count": batch_count,
+                    "prep_concurrency": prep_concurrency,
+                    "dataset_snapshot": dataset_snapshot_info,
+                    "timesfm_l175_feature_release": timesfm_l175_history_summary,
+                    "total_prep_rows": total_rows,
+                    "error": str(orch_err),
+                },
+                downstream_notes="orchestrator_dispatch_error",
+            )
+        await asyncio.to_thread(_release_orch_failure_sync)
         raise
 
     # ?? Lock stays held until the Modal followup releases it. The long TTL is
     # only a safety net if the callback is lost or the orchestrator crashes.
     logger.info(f"[retrain/universal] Lock held: {lock_key} (orchestrator dispatched)")
-    _upsert_retrain_status(
-        run_id,
-        status="orchestrator_dispatched",
-        summary={
-            "lock_key": lock_key,
-            "run_date": run_date,
-                "batch_count": batch_count,
-            "release_training_contract_checksum": (release_training_contract or {}).get("contract_checksum"),
-            "prep_concurrency": prep_concurrency,
-            "sequence_contract": sequence_contract or None,
-            "dataset_snapshot": dataset_snapshot_info,
-            "timesfm_l175_feature_release": timesfm_l175_history_summary,
-            "total_prep_rows": total_rows,
-            "followup_webhook_url": followup_webhook_url,
-            "stocks_sent": len(per_stock_payloads),
-            "stocks_skipped": len(skipped),
-            "orchestrator_result": orchestrator_result,
-        },
-        downstream_notes="await_modal_followup",
+    await asyncio.to_thread(
+        _upsert_retrain_status,
+            run_id,
+            status="orchestrator_dispatched",
+            summary={
+                "lock_key": lock_key,
+                "run_date": run_date,
+                    "batch_count": batch_count,
+                "release_training_contract_checksum": (release_training_contract or {}).get("contract_checksum"),
+                "prep_concurrency": prep_concurrency,
+                "sequence_contract": sequence_contract or None,
+                "dataset_snapshot": dataset_snapshot_info,
+                "timesfm_l175_feature_release": timesfm_l175_history_summary,
+                "total_prep_rows": total_rows,
+                "followup_webhook_url": followup_webhook_url,
+                "stocks_sent": len(per_stock_payloads),
+                "stocks_skipped": len(skipped),
+                "orchestrator_result": orchestrator_result,
+            },
+            downstream_notes="await_modal_followup",
     )
 
     elapsed = round(time.time() - t0, 2)

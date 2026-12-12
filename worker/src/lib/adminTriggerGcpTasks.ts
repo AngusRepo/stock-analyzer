@@ -79,7 +79,7 @@ export function buildAdminGcpTriggerTaskMap(
         return continueCompletedIndicatorFinalizer(c.env, requestedRunDate() || '', runId,
           Number(c.req.query('expected_recoveries')))
       }
-      return runIndicatorQueueRecoveryWatchdog(c.env, requestedRunDate())
+      return runIndicatorQueueRecoveryWatchdog(c.env, requestedRunDate(), schedulerContext)
     },
     'active8-oof-lifecycle': async () => {
       const rawCadence = c.req.query('cadence')

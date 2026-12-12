@@ -167,7 +167,7 @@ function indicatorQueueExpectedByTw(): string {
   return tw
 }
 
-function resolveIndicatorWatchdogDate(runDate: string | undefined, nowMs: number): string {
+export function resolveIndicatorWatchdogDate(runDate: string | undefined, nowMs = Date.now()): string {
   if (runDate && runDate.trim()) return runDate.trim()
   const twNowDate = new Date(nowMs + 8 * 3_600_000)
   if (twNowDate.getUTCHours() < 8) {
@@ -179,9 +179,11 @@ function resolveIndicatorWatchdogDate(runDate: string | undefined, nowMs: number
 export async function runIndicatorQueueRecoveryWatchdog(
   env: Bindings,
   runDate?: string,
+  schedulerContext?: { businessDate?: string },
 ): Promise<string> {
   const nowMs = Date.now()
   const triggerTime = resolveIndicatorWatchdogDate(runDate, nowMs)
+  if (schedulerContext) schedulerContext.businessDate = triggerTime
   if (!/^\d{4}-\d{2}-\d{2}$/.test(triggerTime)) {
     throw new Error(`indicator_queue_watchdog_invalid_date:${triggerTime}`)
   }

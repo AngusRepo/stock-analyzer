@@ -123,8 +123,10 @@ def test_3_3_subprocess_argv_never_contains_env_secrets():
                 "url": "https://github.com/AngusRepo/stock-analyzer/actions/runs/99",
                 "jobs": [{"name": "cloudflare", "steps": [{"name": "Deploy Worker", "conclusion": "success"}]}],
             }))
+        if "git" in argv[0] and "show" in argv:
+            return _cp(argv, stdout=json.dumps({"runtime_admission": f"{checks.RUNTIME_GRANT_PREFIX}repin-test-33"}))
         if "kv" in argv:
-            if checks.RUNTIME_GRANT_KEY in argv:
+            if f"{checks.RUNTIME_GRANT_PREFIX}repin-test-33" in argv:
                 return _cp(argv, stdout='{"schema_version":"active8-paper-runtime-approval-v1"}')
             return _cp(argv, rc=1, stderr="404: key not found")
         return _cp(argv, stdout="[]")
@@ -133,6 +135,8 @@ def test_3_3_subprocess_argv_never_contains_env_secrets():
         if "/v1/kv-drift" in url:
             assert headers and "Authorization" in headers
             return 200, {"latest": {"drift": False, "status": "success"}}
+        if url.endswith("/health"):
+            return 200, {"status": "ok", "provenance": {"sourceSha": SHA_A}}
         return 200, {}
 
     checks.check_kv(check_date=date(2026, 12, 11), repo_root=REPO_ROOT, runner=spy_runner, http_get=fake_http, env=env)
@@ -421,18 +425,23 @@ def test_n1_default_http_get_sets_non_default_user_agent(monkeypatch):
     assert "Python-urllib" not in ua
 
 
-def test_n2_missing_wrangler_marks_kv_and_d1_unavailable_without_crashing(capsys):
+def test_n2_missing_wrangler_marks_kv_and_d1_unavailable_without_crashing(tmp_path, monkeypatch, capsys):
     def missing_wrangler(argv, **kwargs):
         raise FileNotFoundError(2, "No such file or directory", "wrangler")
+
+    offline_http = lambda *a, **kw: (_ for _ in ()).throw(OSError("offline"))
 
     res_kv = checks.check_kv(
         check_date=date(2026, 12, 11),
         repo_root=REPO_ROOT,
         runner=missing_wrangler,
+        http_get=offline_http,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert res_kv.status == "unavailable"
     assert res_kv.evidence == "—"
+    # S-5: holiday unavailable note must NOT appear duplicated
+    assert res_kv.observed.count("holiday:2026-12-11=unavailable") == 1
 
     res_d1 = checks.check_d1(
         repo_root=REPO_ROOT,
@@ -447,6 +456,7 @@ def test_n2_missing_wrangler_marks_kv_and_d1_unavailable_without_crashing(capsys
         ["--expect-sha", SHA_A, "--checks", "d1,kv"],
         repo_root=REPO_ROOT,
         runner=missing_wrangler,
+        http_get=offline_http,
         env={"PATH": "/usr/bin:/bin"},
         now_tw=datetime(2026, 12, 11, 15, 0, tzinfo=checks.TW_TZ),
     )
@@ -454,6 +464,19 @@ def test_n2_missing_wrangler_marks_kv_and_d1_unavailable_without_crashing(capsys
     assert rc == 0
     assert "| # | 檢查 | 結果 | 觀察值 | 預期 | 證據 |" in out
     assert "結論：PARTIAL" in out
+
+    # S-1: lock resolve_wrangler_cmd fallback to ROOT_CHECKOUT_FALLBACK when detached worktree lacks node_modules
+    empty_wt = tmp_path / "empty_wt"
+    empty_wt.mkdir()
+    fake_root = tmp_path / "fake_root"
+    wrangler_js = fake_root / "worker" / "node_modules" / "wrangler" / "bin" / "wrangler.js"
+    wrangler_js.parent.mkdir(parents=True)
+    wrangler_js.write_text("// stub\n", encoding="utf-8")
+    monkeypatch.setattr(checks, "ROOT_CHECKOUT_FALLBACK", fake_root)
+    cmd = checks.resolve_wrangler_cmd(empty_wt)
+    assert cmd[-1] == str(wrangler_js)
+    monkeypatch.setattr(checks, "ROOT_CHECKOUT_FALLBACK", tmp_path / "nonexistent")
+    assert checks.resolve_wrangler_cmd(empty_wt) == ["wrangler"]
 
     # N2 parity path: git TimeoutExpired / FileNotFoundError during _evaluate_unit_sha_parity
     # in check_controller / check_modal must return unavailable / — (never FAIL | 已證實).
@@ -564,6 +587,20 @@ def test_n4_standalone_cd_reads_live_shas_and_non_ancestor_fails_source_sha():
     assert res_non_anc.status == "FAIL"
     assert "not_ancestor" in res_non_anc.observed
 
+    # S-2: standalone --checks cd when live SHAs cannot be read -> unavailable (never fall back to expected_sha)
+    res_cd_unavail = readback.run_readback(
+        expected_sha=SHA_A,
+        expected_label="explicit",
+        selected_checks=["cd"],
+        repo_root=REPO_ROOT,
+        runner=lambda argv, **kw: _cp(argv, stdout=f"{SHA_A}\trefs/heads/main\n") if "ls-remote" in argv else (_ for _ in ()).throw(AssertionError("must not query gh for expected_sha when live reads failed")),
+        http_get=lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")),
+        modal_fn=lambda: (_ for _ in ()).throw(checks.ModalUnavailableError("no modal")),
+        env={"PATH": "/usr/bin:/bin"},
+    )[0]
+    assert res_cd_unavail.status == "unavailable"
+    assert res_cd_unavail.evidence == "—"
+
 
 def test_n6_source_sha_without_monitoring_token_marks_monitoring_unavailable():
     service_doc = {
@@ -599,38 +636,56 @@ def test_n6_source_sha_without_monitoring_token_marks_monitoring_unavailable():
     assert "monitoring=<unavailable:no token>" in res.observed
 
 
-def test_f3_and_s4_s5_kv_reads_real_runtime_approval_key_fails_when_absent_and_skips_holidays():
-    seen_keys: list[str] = []
+def test_f3_n8_and_s4_s5_kv_reads_live_runtime_admission_key_fails_when_absent_and_skips_holidays():
+    live_release_id = "repin-20261212"
+    live_grant_key = f"{checks.RUNTIME_GRANT_PREFIX}{live_release_id}"
+    behavior_doc = json.dumps({"runtime_admission": live_grant_key})
+    seen_kv_keys: list[str] = []
 
-    def kv_runner(argv, **kwargs):
+    def ctrl_http(url, **kwargs):
+        if url.endswith("/health"):
+            return 200, {"status": "ok", "provenance": {"sourceSha": SHA_A}}
+        return 200, {}
+
+    def kv_absent_base_present_runner(argv, **kwargs):
+        if "git" in argv[0] and "show" in argv:
+            assert f"{SHA_A}:{checks.NATIVE_BEHAVIOR_RELEASE_PATH}" in argv
+            return _cp(argv, stdout=behavior_doc)
         key = argv[-1]
-        seen_keys.append(key)
+        seen_kv_keys.append(key)
         if key == "holiday:2026-12-14":
             return _cp(argv, stdout="national-holiday")
         if key.startswith("holiday:"):
             return _cp(argv, rc=1, stderr="404: key not found")
+        # N8 critical case: legacy base key IS present, but live suffixed key is 404 absent -> MUST STILL FAIL!
         if key == checks.RUNTIME_GRANT_KEY:
+            return _cp(argv, stdout='{"schema_version":"active8-paper-runtime-approval-v1"}')
+        if key == live_grant_key:
             return _cp(argv, rc=1, stderr="404: key not found")
         return _cp(argv, stdout="")
 
-    # F3 + S4 + S5: Friday 2026-12-11 -> Mon 12-14 is holiday -> next trading day is Tue 12-15;
-    # even without MONITORING_READ_TOKEN, holiday + runtime grant are still checked, and absent grant -> FAIL!
+    # F3 + N8 + S4 + S5: Friday 2026-12-11 -> Mon 12-14 is holiday -> next trading day is Tue 12-15;
+    # queries live suffixed key from runtime_admission; absent -> FAIL even though base key exists!
     res_absent = checks.check_kv(
         check_date=date(2026, 12, 11),
         repo_root=REPO_ROOT,
-        runner=kv_runner,
+        runner=kv_absent_base_present_runner,
+        http_get=ctrl_http,
         env={"PATH": "/usr/bin:/bin"},
     )
-    assert checks.RUNTIME_GRANT_KEY in seen_keys
-    assert "paper:runtime_grant" not in seen_keys
+    assert live_grant_key in seen_kv_keys
+    assert checks.RUNTIME_GRANT_KEY not in seen_kv_keys
+    assert "paper:runtime_grant" not in seen_kv_keys
     assert "holiday:2026-12-15=none" in res_absent.observed
     assert res_absent.status == "FAIL"
-    assert "grant=absent" in res_absent.observed
+    assert f"grant=absent({live_release_id})" in res_absent.observed
 
-    # Present grant + missing monitoring token -> unavailable (never leaks full grant value!)
+    # Present live grant + missing monitoring token -> unavailable (never leaks full grant value!)
     def present_grant_runner(argv, **kwargs):
+        if "git" in argv[0] and "show" in argv:
+            return _cp(argv, stdout=behavior_doc)
         key = argv[-1]
-        if key == checks.RUNTIME_GRANT_KEY:
+        if key == live_grant_key:
             return _cp(argv, stdout='{"schema_version":"active8-paper-runtime-approval-v1","internal_secret_field":"DO_NOT_ECHO"}')
         return _cp(argv, rc=1, stderr="404: key not found")
 
@@ -638,21 +693,36 @@ def test_f3_and_s4_s5_kv_reads_real_runtime_approval_key_fails_when_absent_and_s
         check_date=date(2026, 12, 11),
         repo_root=REPO_ROOT,
         runner=present_grant_runner,
+        http_get=ctrl_http,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert res_present_no_mon.status == "unavailable"
-    assert "grant=present(active8-paper-runtime-approval-v1)" in res_present_no_mon.observed
+    assert f"grant=present(active8-paper-runtime-approval-v1,release={live_release_id})" in res_present_no_mon.observed
     assert "DO_NOT_ECHO" not in res_present_no_mon.observed
+
+    # N8: live controller SHA unavailable -> grant marked unavailable (does NOT fall back to base key)
+    res_no_sha = checks.check_kv(
+        check_date=date(2026, 12, 11),
+        repo_root=REPO_ROOT,
+        runner=present_grant_runner,
+        http_get=lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")),
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert res_no_sha.status == "unavailable"
+    assert "live_controller_sha_unavailable" in res_no_sha.observed
 
     # S-b: grant 5xx/network error must be unavailable, NOT grant=absent FAIL
     res_5xx = checks.check_kv(
         check_date=date(2026, 12, 11),
         repo_root=REPO_ROOT,
         runner=lambda argv, **kw: (
-            _cp(argv, rc=1, stderr="503 Service Unavailable")
-            if argv[-1] == checks.RUNTIME_GRANT_KEY
+            _cp(argv, stdout=behavior_doc)
+            if ("git" in argv[0] and "show" in argv)
+            else _cp(argv, rc=1, stderr="503 Service Unavailable")
+            if argv[-1] == live_grant_key
             else _cp(argv, rc=1, stderr="404: key not found")
         ),
+        http_get=ctrl_http,
         env={"PATH": "/usr/bin:/bin"},
     )
     assert res_5xx.status == "unavailable"
@@ -664,6 +734,14 @@ def test_f4_and_n3_scheduler_fails_closed_and_supports_pr575_dict_format(tmp_pat
     tool = tmp_path / "scripts" / "scheduler_iac_drift_readback.py"
     tool.parent.mkdir(parents=True)
     tool.write_text("# stub\n", encoding="utf-8")
+
+    # S-4: exit 2 / missing gcloud credentials -> unavailable | —
+    res_auth = checks.check_scheduler(
+        repo_root=tmp_path,
+        runner=lambda argv, **kw: _cp(argv, rc=2, stderr="ERROR: gcloud auth credentials missing"),
+    )
+    assert res_auth.status == "unavailable"
+    assert res_auth.evidence == "—"
 
     res_text = checks.check_scheduler(
         repo_root=tmp_path,
@@ -853,10 +931,17 @@ def test_s2_sa_and_check8a_cd_handles_in_progress_step_failures_and_new_grant_ma
     assert res_moved.status == "FAIL"
     assert "main_moved" in res_moved.observed
 
-    # Check 8 SA Decision (a): controller new-grant manual rollout (plan refused identity change, controller skipped)
+    # Check 8 SA Decision (a) + N7: release_id comes from git show native_execution_behavior_release.json
+    # runtime_admission (NOT receipt attempt), and current.json uses real tools/release/release.py:476-480 fields!
     def new_grant_runner(argv, **kwargs):
         if "ls-remote" in argv:
             return _cp(argv, stdout=f"{SHA_A}\trefs/heads/main\n")
+        if "git" in argv[0] and "show" in argv:
+            assert f"{SHA_A}:{checks.NATIVE_BEHAVIOR_RELEASE_PATH}" in argv
+            return _cp(argv, stdout=json.dumps({
+                "schema_version": "native-paper-behavior-release-v1",
+                "runtime_admission": f"{checks.RUNTIME_GRANT_PREFIX}repin-20261212",
+            }))
         if "gh" in argv[0] and "list" in argv:
             return _cp(argv, stdout=json.dumps([{"databaseId": 88, "status": "completed", "conclusion": "failure", "headSha": SHA_A}]))
         if "gh" in argv[0] and "view" in argv:
@@ -868,7 +953,16 @@ def test_s2_sa_and_check8a_cd_handles_in_progress_step_failures_and_new_grant_ma
                 ],
             }))
         if "storage" in argv and "cat" in argv:
-            return _cp(argv, stdout=json.dumps({"attempt": "20261212-manual-01", "release_id": "2026-12-12-new-grant"}))
+            return _cp(argv, stdout=json.dumps({
+                "sha": SHA_A,
+                "attempt": "local-20261212T085941Z",
+                "status": "verified",
+                "verified_at": "2026-12-12T09:10:00Z",
+                "admission_mode": "new-grant",
+                "files": {},
+                "previous": {"sha": SHA_B, "current_sha256": "0" * 64},
+                "native_receipt_sha": SHA_A,
+            }))
         return _cp(argv, stdout="")
 
     res_ng = checks.check_cd(
@@ -882,7 +976,9 @@ def test_s2_sa_and_check8a_cd_handles_in_progress_step_failures_and_new_grant_ma
     assert "new-grant" in res_ng.observed
     assert "no-op" not in res_ng.observed
     assert f"live={SHA_A[:8]}" in res_ng.observed
-    assert "release_id=2026-12-12-new-grant" in res_ng.observed
+    assert "release_id=repin-20261212" in res_ng.observed
+    assert "attempt=local-20261212T085941Z" in res_ng.observed
+    assert "release_id=local-" not in res_ng.observed
 
 
 def test_scheduler_marks_unavailable_when_readback_tool_absent(tmp_path):

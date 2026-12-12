@@ -4,7 +4,11 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { Hono } from 'hono'
 import { adminReadRoutes } from '../routes/adminReadRoutes'
-import { buildStrategyLearningSummary, seedDefaultStrategySpecRegistry } from './strategyLearning'
+import {
+  STRATEGY_REWARD_MAX_DRAWDOWN_SEMANTIC_V2,
+  buildStrategyLearningSummary,
+  seedDefaultStrategySpecRegistry,
+} from './strategyLearning'
 import { resetWorkerReadCacheMemory } from './workerReadCache'
 import { workerErrorResponse } from './workerErrorResponse'
 
@@ -517,6 +521,47 @@ test('ADDENDUM (d): scenario (a) writes KV cache with expected key & 600s TTL; i
     assert.equal(bodyInvalid.decision_evidence_health.requested_date_status, 'pending')
     assert.equal(f.kvPuts.length, 0, 'invalid health must never write to KV cache')
     assert.equal(f.kvStore.size, 0)
+  } finally {
+    f.close()
+  }
+})
+
+test('Card #629 PR-1 (#549 nit 1): lifetime MDD filters strategy_reward_ledger to v2 max_drawdown_semantic only', async () => {
+  const f = await createRouteFixture()
+  try {
+    const spec = f.learning.sql.prepare(
+      'SELECT strategy_id, version, status, alpha_bucket FROM strategy_spec_registry ORDER BY strategy_id LIMIT 1',
+    ).get() as { strategy_id: string; version: string; status: string; alpha_bucket: string }
+    assert.ok(spec?.strategy_id)
+
+    f.learning.sql.prepare(`
+      INSERT INTO strategy_learning_head (
+        strategy_id, strategy_version, projection_version,
+        lifetime_decisions, lifetime_evaluable_decisions, lifetime_unavailable_decisions,
+        lifetime_matched, decision_dates, lifetime_reward_samples, lifetime_reward_hits,
+        lifetime_reward_sum, reward_dates, latest_decision_date, latest_reward_date
+      ) VALUES (?, ?, 'strategy-learning-head-v2', 10, 10, 0, 5, 5, 5, 3, 0.15, 5, '2026-12-09', '2026-12-09')
+    `).run(spec.strategy_id, spec.version)
+
+    // Seed BOTH an inflated legacy v1 row (-0.45) and a v2 row (-0.12) under the same contract version.
+    f.learning.sql.prepare(`
+      INSERT INTO strategy_reward_ledger (
+        reward_id, strategy_id, strategy_version, strategy_status, alpha_bucket,
+        horizon_days, samples, max_drawdown_pct, market_segment, regime,
+        selection_contract_version, evidence_json
+      ) VALUES
+        ('rew-v1', ?, ?, ?, ?, 5, 50, -0.45, 'all', 'bull', 'selection-reference-snapshot-v3', '{}'),
+        ('rew-v2', ?, ?, ?, ?, 5, 50, -0.12, 'all', 'all', 'selection-reference-snapshot-v3', ?)
+    `).run(
+      spec.strategy_id, spec.version, spec.status, spec.alpha_bucket,
+      spec.strategy_id, spec.version, spec.status, spec.alpha_bucket,
+      JSON.stringify({ max_drawdown_semantic: STRATEGY_REWARD_MAX_DRAWDOWN_SEMANTIC_V2 }),
+    )
+
+    const summary = await buildStrategyLearningSummary(f.learning.db, '2026-12-09')
+    const found = summary.specs.find((s) => s.id === spec.strategy_id && s.version === spec.version)
+    assert.ok(found, 'seeded strategy must appear in summary')
+    assert.equal(found.learning.max_drawdown_pct, -0.12, 'lifetime MDD must ignore legacy v1 row (-0.45) and return v2 (-0.12)')
   } finally {
     f.close()
   }

@@ -62,14 +62,46 @@ test('buildStrategyTrendPoints matches H=5 overlapping tranche drawdown and term
   assert.equal(formatStrategyTrendTooltip(points[4].date, points[4].equity, origin, 'return_fraction'), '2026-11-05 累積 +5.00%')
 })
 
-test('buildStrategyTrendPoints falls back to H=1 when horizonDays is missing or non-positive (never hardcoded 5)', () => {
+test('buildStrategyTrendPoints falls back to H=5 (matching Worker CANONICAL_SELECTION_HORIZON_DAYS) when horizonDays is missing or non-positive', () => {
   const series = makeSeries([0.1, -0.1])
-  for (const invalid of [undefined, null, Number.NaN, 0, -5]) {
+  const expected = handHTrancheNavs([0.1, -0.1], 5)
+  for (const invalid of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY, 0, -5]) {
     const { trancheCount, points } = buildStrategyTrendPoints(series, 'return_fraction', invalid)
-    assert.equal(trancheCount, 1)
-    assert.ok(Math.abs(points[0].equity - 1.1) < 1e-12)
-    assert.ok(Math.abs(points[1].equity - 0.99) < 1e-12)
+    assert.equal(trancheCount, 5)
+    assert.equal(points.length, 2)
+    assert.ok(Math.abs(points[0].equity - expected[0]) < 1e-12)
+    assert.ok(Math.abs(points[1].equity - expected[1]) < 1e-12)
   }
+})
+
+test('buildStrategyTrendPoints skips non-finite date_return entries without corrupting equity or advancing tranche slot', () => {
+  const mixed = [
+    { date: '2026-11-01', date_return: 0.05 },
+    { date: '2026-11-02', date_return: Number.NaN },
+    { date: '2026-11-03', date_return: Number.POSITIVE_INFINITY },
+    { date: '2026-11-04', date_return: -0.02 },
+    { date: '2026-11-05', date_return: Number.NEGATIVE_INFINITY },
+    { date: '2026-11-06', date_return: 0.04 },
+  ]
+  const clean = buildStrategyTrendPoints(
+    [
+      { date: '2026-11-01', date_return: 0.05 },
+      { date: '2026-11-04', date_return: -0.02 },
+      { date: '2026-11-06', date_return: 0.04 },
+    ],
+    'return_fraction',
+    2,
+  )
+  const res = buildStrategyTrendPoints(mixed, 'return_fraction', 2)
+  assert.deepEqual(res.points, clean.points)
+  assert.equal(res.trancheCount, 2)
+
+  const rMult = buildStrategyTrendPoints(mixed, 'r_multiple', 5)
+  assert.deepEqual(
+    rMult.points.map((p) => p.date),
+    ['2026-11-01', '2026-11-04', '2026-11-06'],
+  )
+  assert.ok(rMult.points.every((p) => Number.isFinite(p.equity)))
 })
 
 test('buildStrategyTrendPoints clamps extreme negative return at 0 per tranche', () => {

@@ -171,7 +171,17 @@ test('legacy payload tombstones are backfilled idempotently and writer rejects r
     await assert.rejects(writeEvidenceArtifact(f.env,input),/delete_in_progress/)
     assert.equal(f.puts.length,puts)
     assert.equal(f.sql.prepare('SELECT COUNT(*) n FROM artifact_deletion_claims_v1').get()?.n,1)
-    assert.ok(readFileSync('domain-schemas/ops.sql','utf8').includes(migration.trim()))
+    const opsDb=new DatabaseSync(':memory:')
+    try {
+      opsDb.exec(readFileSync('domain-schemas/ops.sql','utf8'))
+      const claimCols=opsDb.prepare("PRAGMA table_xinfo('artifact_deletion_claims_v1')").all()
+      assert.deepEqual(claimCols,f.sql.prepare("PRAGMA table_xinfo('artifact_deletion_claims_v1')").all())
+      const expectedObjects=[...migration.matchAll(/CREATE\s+(?:TABLE|INDEX|TRIGGER)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)/gi)].map((m)=>m[1])
+      assert.ok(expectedObjects.length>=9)
+      for(const name of expectedObjects) {
+        assert.ok(opsDb.prepare('SELECT 1 FROM sqlite_master WHERE name=?').get(name),`missing ${name} in ops.sql`)
+      }
+    }finally{opsDb.close()}
   }finally{f.sql.close()}
 })
 

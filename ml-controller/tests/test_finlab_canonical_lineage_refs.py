@@ -9,9 +9,11 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "ml-controller"))
 sys.path.insert(0, str(ROOT))
 
+from _domain_schema import replay_domain_until  # noqa: E402
 from services.finlab_canonical_materializer import (  # noqa: E402
     LINEAGE_REF_PLACEHOLDER,
     LINEAGE_REF_TABLES,
@@ -74,11 +76,7 @@ def _outputs(run_id: str = "run-1", value: float = 1.0) -> FinLabCanonicalOutput
 
 def _market_db() -> sqlite3.Connection:
     """Production order: the market schema as it was before 0016, then 0016."""
-    db = sqlite3.connect(":memory:")
-    schema = (ROOT / "worker/domain-schemas/market.sql").read_text()
-    pre_0016 = schema.replace("  lineage_id TEXT,\n", "").replace(" lineage_id TEXT,", "")
-    pre_0016 = pre_0016.split("-- MK-3 (0016)")[0] + pre_0016.split("-- MK-3 (0016)")[1].split(");\n", 1)[1]
-    db.executescript(pre_0016)
+    db = replay_domain_until("market", "0016_canonical_lineage_runs.sql", inclusive=False)
     db.executescript(MIGRATION.read_text())
     return db
 
@@ -219,8 +217,8 @@ def test_writer_uses_refs_only_after_migration_0016(monkeypatch, market_active, 
         db = _market_db()
         assert db.execute(probes[0]).fetchall() == [(None,) * 6]
         assert all(f"FROM {table} LIMIT 0" in probes[0] for table in (*LINEAGE_REF_TABLES, "canonical_lineage_runs"))
-        pre = sqlite3.connect(":memory:")
-        pre.executescript((ROOT / "worker/domain-schemas/market.sql").read_text().replace("lineage_id TEXT,", ""))
+        pre = replay_domain_until("market", "0016_canonical_lineage_runs.sql", inclusive=False)
+        pre.execute("CREATE TABLE canonical_lineage_runs (lineage_id TEXT PRIMARY KEY)")
         with pytest.raises(sqlite3.OperationalError, match="no such column"):
             pre.execute(probes[0])
 

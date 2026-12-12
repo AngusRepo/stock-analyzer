@@ -11,6 +11,7 @@ import {
 } from './strategyLearning'
 import { resetWorkerReadCacheMemory } from './workerReadCache'
 import { workerErrorResponse } from './workerErrorResponse'
+import { seedLearningNavAuthority } from './domainSchemaReplay.testSupport'
 
 const LEARNING_SCHEMA = readFileSync('domain-schemas/learning.sql', 'utf8')
 const OPS_SCHEMA = readFileSync('domain-schemas/ops.sql', 'utf8')
@@ -83,6 +84,7 @@ function sqliteD1(schema: string): RecordedDb {
 async function createRouteFixture() {
   resetWorkerReadCacheMemory()
   const learning = sqliteD1(LEARNING_SCHEMA)
+  seedLearningNavAuthority(learning.sql)
   const ops = sqliteD1(OPS_SCHEMA)
   await seedDefaultStrategySpecRegistry(learning.db, { nowIso: '2026-12-10T00:00:00.000Z' })
   learning.clearPrepared()

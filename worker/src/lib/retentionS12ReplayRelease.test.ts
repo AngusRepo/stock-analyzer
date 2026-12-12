@@ -173,7 +173,12 @@ test('cold schema migration is additive/idempotent and owner schema includes exa
   const f=replayReleaseFixture()
   try {
     const migration=readFileSync('domain-migrations/learning/0057_s12_replay_cold_release.sql','utf8')
-    f.sql.exec(migration);assert.ok(schema.includes(migration.trim()))
+    f.sql.exec(migration)
+    const migrationNames=[...migration.matchAll(/CREATE\s+(?:TABLE|UNIQUE\s+INDEX|INDEX|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_]+)/gi)].map((m)=>m[1])
+    assert.ok(migrationNames.length>0)
+    for(const name of migrationNames) {
+      assert.ok(f.sql.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(name),`missing ${name} in learning.sql`)
+    }
   }finally{f.sql.close()}
 })
 

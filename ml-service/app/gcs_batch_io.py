@@ -262,3 +262,95 @@ def download_verified_blob(bucket: Any, key: str, sha256_hex: str) -> bytes:
     if hashlib.sha256(raw).hexdigest() == sha256_hex:
         _write_disk_cache(identity, raw)
     return raw
+
+
+def prewarm_disk_cache_blob(
+    bucket: Any,
+    key: str,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[bool, int]:
+    """Stream one GCS object into the generation disk cache without retaining it in memory.
+
+    Uses `download_verified_blob` whenever a manifest sha256 is supplied so checksum-bound shards
+    (e.g. TimeXer canonical/feature/sequence inputs) are verified fail-closed before caching.
+    Returns `(exists, byte_length)`. Never stores bytes in `_BLOB_BYTES_CACHE`.
+    """
+    blob = bucket.blob(key)
+    if not blob.exists():
+        return False, 0
+    if expected_sha256:
+        raw = download_verified_blob(bucket, key, expected_sha256)
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise RuntimeError(f"gcs_blob_sha256_mismatch:{key}")
+        size = len(raw)
+        del raw
+        return True, size
+    if _cache_root() is None:
+        raw = blob.download_as_bytes()
+        size = len(raw)
+        del raw
+        return True, size
+    blob.reload()
+    _add_stat("metadata_checks")
+    generation = str(getattr(blob, "generation", "") or "")
+    if not generation:
+        raise RuntimeError(f"gcs_blob_generation_missing:{key}")
+    expected_size = int(getattr(blob, "size", 0) or 0)
+    identity = _blob_identity(bucket, key, generation)
+    raw = _read_disk_cache(identity, expected_size)
+    if raw is not None:
+        size = len(raw)
+        del raw
+        return True, size
+    _add_stat("misses")
+    raw = blob.download_as_bytes(if_generation_match=int(generation))
+    if len(raw) != expected_size:
+        raise RuntimeError(f"gcs_blob_size_mismatch:{key}:{len(raw)}:{expected_size}")
+    _add_stat("gcs_downloads")
+    _add_stat("gcs_download_bytes", len(raw))
+    _write_disk_cache(identity, raw)
+    size = len(raw)
+    del raw
+    return True, size
+
+
+def prewarm_disk_cache_blobs(
+    bucket: Any,
+    targets: list[tuple[str, str | None]],
+    *,
+    max_workers: int = 4,
+) -> dict[str, Any]:
+    """Prewarm a deduplicated list of `(key, expected_sha256 | None)` into disk cache only.
+
+    Drops each shard's bytes immediately after writing to disk so peak RAM stays bounded to at most
+    `max_workers` concurrent shards instead of holding the full training dataset in memory.
+    """
+    deduped: dict[str, str | None] = {}
+    for key, sha in targets:
+        normalized_sha = str(sha or "").strip().lower() or None
+        if key in deduped:
+            existing = deduped[key]
+            if existing and normalized_sha and existing != normalized_sha:
+                raise ValueError(f"prewarm_checksum_conflict:{key}")
+            if not existing and normalized_sha:
+                deduped[key] = normalized_sha
+        else:
+            deduped[key] = normalized_sha
+    ordered = list(deduped.items())
+    if not ordered:
+        return {"objects": 0, "bytes": 0, "missing_objects": []}
+    workers = max(1, min(int(max_workers or 4), len(ordered), 8))
+    results: dict[str, tuple[bool, int]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {
+            executor.submit(prewarm_disk_cache_blob, bucket, key, expected_sha256=sha): key
+            for key, sha in ordered
+        }
+        for future in as_completed(futures):
+            key = futures[future]
+            results[key] = future.result()
+    objects = sum(1 for exists, _ in results.values() if exists)
+    total_bytes = sum(size for exists, size in results.values() if exists)
+    missing = [key for key, _ in ordered if not results[key][0]]
+    return {"objects": objects, "bytes": total_bytes, "missing_objects": missing}

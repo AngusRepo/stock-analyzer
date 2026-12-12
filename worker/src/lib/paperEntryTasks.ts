@@ -384,9 +384,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })
     if(dailyPlanOwner(env) && !latest)return holdingPoll
     if (!dailyPlanOwner(env) && latest && latest.signal_date===signalDate) {
-      // Same cap as the plan's (l4AccountContext): share x E, without P7.
+      // Same cap as the plan's (l4AccountContext): share x E (with E-layer 30k cliff floor), without P7.
       const nameCap=riskNameCap({configuredSingleNameCap:configuredMaxSingleNamePct,greenTargetExposure:riskCfg.portfolio.greenTargetExposure,
-        totalExposure:baseCb.targetExposurePct,halt:baseCb.halt})
+        totalExposure:baseCb.targetExposurePct,halt:baseCb.halt,
+        newBuyMinValue:{minPositionValue:cfg.position.minPositionValue,nav:latest.nav_at_decision}})
       if (latest.constraints.exposure_cap>(baseCb.targetExposurePct ?? 0)+1e-8 || latest.constraints.name_cap>nameCap+1e-8) {
         await requestL4Replan(env,latest.plan_id,[],'account_risk_changed')
         return holdingPoll

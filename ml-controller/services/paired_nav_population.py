@@ -5,10 +5,12 @@ registry state, daily retries and lifecycle transitions cannot erase members.
 No statistical test, budget reservation, maturity transfer or promotion here.
 """
 from collections import defaultdict
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import json
 import re
 
-from services.paired_nav_journal import digest, read_snapshot, read_inventory_snapshot, read_context_projection, reuse_frozen_snapshot, _timestamp
+from services.paired_nav_journal import digest, encode, read_snapshot, read_inventory_snapshot, read_context_projection, reuse_frozen_snapshot, _timestamp
 from services.paired_nav_comparison import resolve_allocation_comparison, resolve_comparison
 
 
@@ -307,7 +309,8 @@ Use the immutable execution packet's close; do not invent another calendar.
                 'superseded' if superseded else 'open' if has_lifecycle else 'unknown',
             successor_pair_id=closure['successor_pair_id'] if closure else None,
             registered_session_dates=sorted(registered), unaccounted_session_dates=unaccounted,
-            unobserved_session_dates=unobserved, superseded_session_dates=superseded,
+            **({'unobserved_session_dates': unobserved} if unobserved else {}),
+            **({'superseded_session_dates': superseded} if superseded else {}),
             upcoming_session_dates=future, accounted_sessions=len(rows),
             exact_nav_sessions=sum(o.net_return_delta is not None for o in evidence.observations) if evidence else 0,
             evidence_checksum=evidence.checksum if evidence else None)
@@ -358,3 +361,59 @@ Use the immutable execution packet's close; do not invent another calendar.
     if _capture_snapshot_ids is not None:
         _capture_snapshot_ids(tuple(sorted(captured)))
     return {**body, 'population_checksum': digest(body)}
+
+
+def population_with_explicit_empty_session_status(population: dict) -> dict | None:
+    """Reconstruct the post-5b24a387 (2026-09-30) census shape with explicit empty
+    unobserved/superseded date lists for verifying reservations persisted before
+    empty-list omission was restored. Returns None when already explicit."""
+    pairs = population.get('pairs', ())
+    if not any('unobserved_session_dates' not in p or 'superseded_session_dates' not in p for p in pairs):
+        return None
+    alt_pairs = [
+        {**p,
+         'unobserved_session_dates': p.get('unobserved_session_dates', []),
+         'superseded_session_dates': p.get('superseded_session_dates', [])}
+        for p in pairs
+    ]
+    if 'source_population_checksum' in population:
+        # _introduced_families() transforms raw population -> introduced families;
+        # undo only its top-level/pair additions to recompute source_population_checksum.
+        raw_pairs = []
+        raw_families = defaultdict(list)
+        for p in alt_pairs:
+            raw_p = {k: v for k, v in p.items()
+                     if k not in ('inventory_family_id', 'hypothesis_introduction_date')}
+            raw_p['family_id'] = p['inventory_family_id']
+            raw_pairs.append(raw_p)
+            raw_families[raw_p['family_id']].append(raw_p)
+        raw_groups = [{'family_id': key, 'owner': members[0]['owner'],
+            'hypothesis_count': len({m['hypothesis_checksum'] for m in members}),
+            'hypothesis_checksums': sorted({m['hypothesis_checksum'] for m in members}),
+            'pair_ids': sorted(m['pair_id'] for m in members)}
+            for key, members in sorted(raw_families.items())]
+        raw_body = {k: v for k, v in population.items()
+                    if k not in ('population_checksum', 'source_population_checksum')}
+        raw_body.update(
+            scope='all_frozen_owner_contrasts_across_training_cohorts',
+            hypothesis_count=sum(g['hypothesis_count'] for g in raw_groups),
+            families=raw_groups,
+            pairs=raw_pairs,
+        )
+        alt = {k: v for k, v in population.items() if k != 'population_checksum'}
+        alt.update(pairs=alt_pairs, source_population_checksum=digest(raw_body))
+        return {**alt, 'population_checksum': digest(alt)}
+    alt = {k: v for k, v in population.items() if k != 'population_checksum'}
+    alt['pairs'] = alt_pairs
+    return {**alt, 'population_checksum': digest(alt)}
+
+
+def evidence_with_explicit_empty_session_status(evidence):
+    """Return a copy of VerifiedNavEvidence using explicit empty session-status
+    lists in population_json, or None if already in that shape."""
+    if evidence.population_json is None:
+        return None
+    alt = population_with_explicit_empty_session_status(json.loads(evidence.population_json))
+    if alt is None:
+        return None
+    return replace(evidence, population_json=encode(alt))

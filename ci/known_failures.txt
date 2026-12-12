@@ -26,4 +26,3 @@ controller: tests.test_nav_l3_daily_publication::test_coherent_replacement_ml_ba
 controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-False] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
 controller: tests.test_nav_l3_daily_publication::test_original_daily_job_materializes_reviews_projects_and_adopts[True-True-True] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
 controller: tests.test_nav_l3_daily_publication::test_waiting_l3_continues_original_next_day_capture_and_review[True] # board#235 needs-production-change (follow-up board#555); remove after 2026-12-15
-controller: tests.test_nav_allocator_source_equivalence::test_changed_selection_policy_preserves_old_ten_sessions_without_transferring_them # board#235 needs-production-change (follow-up board#628); remove after 2026-12-18

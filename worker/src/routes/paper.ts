@@ -1254,15 +1254,22 @@ paper.get('/drawdown-check', async (c) => {
     const { results: held } = await paperDomainDatabase(c.env).prepare(
       'SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(ACCOUNT_ID).all<{ symbol: string }>()
     const heldSymbols = new Set((held ?? []).map((row) => String(row.symbol)))
-    const result = await cachedPaperRead(c, 'paper:drawdown-check:v2', `${today}/${[...heldSymbols].sort().join(',')}`, 600,
-      () => loadDrawdownCheck({
-        paper: paperDomainDatabase(c.env),
-        research: databaseForDataDomain(c.env, 'research'),
-        core: databaseForDataDomain(c.env, 'core'),
-        learning: databaseForDataDomain(c.env, 'learning'),
-      }, { accountId: ACCOUNT_ID, today, heldSymbols, closed: closureMemo(c.env.KV), poolStore: poolMeanCacheStore(c) }),
-      // A failed sub-read (own trades, backtest / Monte Carlo row) is served once, not shared for 10 minutes.
-      (value) => !('status' in value.own_trades)
+    let tradingConfigFailed = false
+    const result = await cachedPaperRead(c, 'paper:drawdown-check:v3', `${today}/${[...heldSymbols].sort().join(',')}`, 600,
+      async () => {
+        const trading = await getTradingConfig(c.env.KV).catch(() => null)
+        tradingConfigFailed = trading == null
+        const sharpeThreshold = trading?.risk?.sharpe_rolling_threshold ?? null
+        return loadDrawdownCheck({
+          paper: paperDomainDatabase(c.env),
+          research: databaseForDataDomain(c.env, 'research'),
+          core: databaseForDataDomain(c.env, 'core'),
+          learning: databaseForDataDomain(c.env, 'learning'),
+        }, { accountId: ACCOUNT_ID, today, heldSymbols, closed: closureMemo(c.env.KV), poolStore: poolMeanCacheStore(c), sharpeThreshold })
+      },
+      // A failed sub-read (own trades, backtest / Monte Carlo row, or trading config KV) is served once, not shared for 10 minutes.
+      (value) => !tradingConfigFailed
+        && !('status' in value.own_trades)
         && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_query_failed$/.test(r.reason)))
     return c.json(result)
   } catch (error) {

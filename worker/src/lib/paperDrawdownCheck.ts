@@ -19,7 +19,7 @@
 import { ehatFromPlanRow, type EhatReading, type PlanTargetRow } from './positionEhat'
 
 export const DRAWDOWN_SNAPSHOTS_SQL = `
-  SELECT date, total_value FROM paper_daily_snapshots WHERE account_id = ? ORDER BY date ASC`
+  SELECT date, total_value, sharpe_30d FROM paper_daily_snapshots WHERE account_id = ? ORDER BY date ASC`
 
 export const BACKTEST_REFERENCE_SQL = `
   SELECT id, run_date, strategy, timerange, total_trades, max_drawdown
@@ -86,7 +86,17 @@ export const CALIBRATION_MIN_SAMPLE = 20
 const SAFE_SYMBOL = /^[0-9A-Za-z]{1,12}$/
 const PLAN_ID = /^[a-f0-9]{64}$/
 
-export interface SnapshotRow { date: string; total_value: number | string | null }
+export interface SnapshotRow { date: string; total_value: number | string | null; sharpe_30d?: number | string | null }
+
+export interface RollingSharpeDisplay {
+  as_of: string | null
+  sharpe_30d: number | null
+  /** Display threshold from KV trading:config.risk.sharpe_rolling_threshold (null when unavailable; never hardcoded). */
+  threshold: number | null
+  below_threshold: boolean | null
+  /** Display-only (Wei 2026-12-11 AQ, board#620): never halts or scales orders. */
+  display_only: true
+}
 
 export interface DrawdownPoint { date: string; nav: number; peak: number; drawdown: number }
 
@@ -134,6 +144,30 @@ export function drawdownFromSnapshots(rows: SnapshotRow[]): DrawdownSummary {
     max_drawdown_date: worstDate,
     at_max: !!last && last.drawdown <= worst,
     series,
+  }
+}
+
+/** Latest valid rolling 30d Sharpe for this account against the KV display threshold (display-only, board#620). */
+export function rollingSharpeFromSnapshots(
+  rows: SnapshotRow[],
+  threshold?: number | null,
+): RollingSharpeDisplay {
+  const validThreshold = threshold != null && Number.isFinite(Number(threshold)) ? Number(threshold) : null
+  const clean = rows
+    .map((row) => ({
+      date: String(row.date ?? '').slice(0, 10),
+      sharpe: row.sharpe_30d == null || row.sharpe_30d === '' ? Number.NaN : Number(row.sharpe_30d),
+    }))
+    .filter((row) => /^\d{4}-\d{2}-\d{2}$/.test(row.date) && Number.isFinite(row.sharpe))
+    .sort((a, b) => a.date.localeCompare(b.date))
+  const latest = clean[clean.length - 1]
+  const sharpe30d = latest ? round(latest.sharpe) : null
+  return {
+    as_of: latest?.date ?? null,
+    sharpe_30d: sharpe30d,
+    threshold: validThreshold,
+    below_threshold: sharpe30d != null && validThreshold != null ? sharpe30d < validThreshold : null,
+    display_only: true,
   }
 }
 
@@ -283,6 +317,7 @@ export interface OwnTradeCalibration {
 export interface DrawdownCheckResponse {
   status: 'success'
   drawdown: DrawdownSummary
+  rolling_sharpe: RollingSharpeDisplay
   references: { backtest_mdd: DrawdownReference; mc_p95: DrawdownReference }
   own_trades: OwnTradeCalibration | { status: 'unavailable'; reason: string }
 }
@@ -397,7 +432,8 @@ export async function loadOwnTradeCalibration(dbs: DrawdownCheckDatabases, input
 }
 
 export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { accountId: number; today: string;
-  heldSymbols: Set<string>; closed: (date: string) => Promise<boolean>; poolStore?: PoolMeanStore }): Promise<DrawdownCheckResponse> {
+  heldSymbols: Set<string>; closed: (date: string) => Promise<boolean>; poolStore?: PoolMeanStore;
+  sharpeThreshold?: number | null }): Promise<DrawdownCheckResponse> {
   const [snapshots, backtest, monteCarlo] = await Promise.all([
     dbs.paper.prepare(DRAWDOWN_SNAPSHOTS_SQL).bind(input.accountId).all<SnapshotRow>(),
     dbs.research.prepare(BACKTEST_REFERENCE_SQL).bind().first<BacktestReferenceRow>().catch(() => undefined),
@@ -410,9 +446,11 @@ export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { ac
     console.warn('[paper/drawdown-check] own trade calibration failed:', error)
     ownTrades = { status: 'unavailable', reason: 'own_trade_calibration_query_failed' }
   }
+  const snapshotRows = snapshots.results ?? []
   return {
     status: 'success',
-    drawdown: drawdownFromSnapshots(snapshots.results ?? []),
+    drawdown: drawdownFromSnapshots(snapshotRows),
+    rolling_sharpe: rollingSharpeFromSnapshots(snapshotRows, input.sharpeThreshold),
     references: {
       backtest_mdd: backtest === undefined ? { status: 'missing', key: 'backtest_mdd', reason: 'backtest_query_failed' } : backtestReference(backtest),
       mc_p95: monteCarlo === undefined ? { status: 'missing', key: 'mc_p95', reason: 'monte_carlo_query_failed' } : monteCarloReference(monteCarlo),

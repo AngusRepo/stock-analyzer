@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
-  backtestReference, drawdownFromSnapshots, fifthSessionAfter, groupEntries, labelGrossReturn, loadDrawdownCheck,
-  monteCarloReference, poolMean, type HorizonLabelRow, type PoolOutcome,
+  DRAWDOWN_SNAPSHOTS_SQL, backtestReference, drawdownFromSnapshots, fifthSessionAfter, groupEntries,
+  labelGrossReturn, loadDrawdownCheck, monteCarloReference, poolMean, rollingSharpeFromSnapshots,
+  type HorizonLabelRow, type PoolOutcome,
 } from './paperDrawdownCheck'
 
 // Prod read-only pull (12/03): NAV snapshots, latest backtest / Monte Carlo rows, buys 96-125 with plan ids,
@@ -197,4 +198,71 @@ test('Monte Carlo reference is the paper-sourced run even when a backtest run sh
   const result = await loadDrawdownCheck(databases({ backtestMcTie: true }), { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed })
   const mc = result.references.mc_p95
   assert.ok(mc.status === 'ok' && Math.abs(mc.value + 0.24226716925393452) < 1e-12 && mc.sample_unit === 'nav_sessions')
+})
+
+test('Card #620 (Wei B2): rolling_sharpe is display-only, scoped by account_id, uses KV threshold with no hardcoded 0.5, and seeks index', async () => {
+  // 1. Unit checks: below threshold, above threshold, missing threshold (never hardcoded 0.5), skips non-finite.
+  const rows = [
+    { date: '2026-12-01', total_value: 1000000, sharpe_30d: 0.72 },
+    { date: '2026-12-02', total_value: 990000, sharpe_30d: 0.35 },
+    { date: '2026-12-03', total_value: 995000, sharpe_30d: null },
+  ]
+  assert.deepEqual(rollingSharpeFromSnapshots(rows, 0.5), {
+    as_of: '2026-12-02', sharpe_30d: 0.35, threshold: 0.5, below_threshold: true, display_only: true,
+  })
+  assert.deepEqual(rollingSharpeFromSnapshots(rows, 0.3), {
+    as_of: '2026-12-02', sharpe_30d: 0.35, threshold: 0.3, below_threshold: false, display_only: true,
+  })
+  assert.deepEqual(rollingSharpeFromSnapshots(rows, null), {
+    as_of: '2026-12-02', sharpe_30d: 0.35, threshold: null, below_threshold: null, display_only: true,
+  })
+  assert.deepEqual(rollingSharpeFromSnapshots([], 0.5), {
+    as_of: null, sharpe_30d: null, threshold: 0.5, below_threshold: null, display_only: true,
+  })
+
+  // 2. Multi-account isolation & EXPLAIN QUERY PLAN: must filter by account_id and use index (0 SCAN).
+  const paper = new DatabaseSync(':memory:')
+  paper.exec(readFileSync('domain-schemas/paper.sql', 'utf8'))
+  paper.exec(readFileSync('domain-migrations/paper/0005_l4_distribution.sql', 'utf8'))
+  paper.exec('INSERT INTO paper_accounts(id) VALUES (1), (2)')
+  paper.prepare('INSERT INTO paper_daily_snapshots(account_id, date, cash, positions_value, total_value, pnl, pnl_pct, sharpe_30d) VALUES (1, ?, 0, 0, ?, 0, 0, ?)')
+    .run('2026-12-02', 950000, 0.42)
+  paper.prepare('INSERT INTO paper_daily_snapshots(account_id, date, cash, positions_value, total_value, pnl, pnl_pct, sharpe_30d) VALUES (2, ?, 0, 0, ?, 0, 0, ?)')
+    .run('2026-12-03', 1050000, 1.85)
+  const plan = (paper.prepare(`EXPLAIN QUERY PLAN ${DRAWDOWN_SNAPSHOTS_SQL}`).all(1) as Array<{ detail: string }>).map((r) => r.detail)
+  assert.ok(plan.some((d) => /SEARCH paper_daily_snapshots USING INDEX/.test(d)), JSON.stringify(plan))
+  assert.ok(!plan.some((d) => /\bSCAN\b/.test(d)), JSON.stringify(plan))
+
+  const dbs = { ...databases(), paper: sqliteD1(paper) }
+  const acc1 = await loadDrawdownCheck(dbs, { accountId: 1, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5 })
+  assert.deepEqual(acc1.rolling_sharpe, {
+    as_of: '2026-12-02', sharpe_30d: 0.42, threshold: 0.5, below_threshold: true, display_only: true,
+  })
+  const acc2 = await loadDrawdownCheck(dbs, { accountId: 2, today: '2026-12-03', heldSymbols: new Set(), closed: weekendsClosed, sharpeThreshold: 0.5 })
+  assert.deepEqual(acc2.rolling_sharpe, {
+    as_of: '2026-12-03', sharpe_30d: 1.85, threshold: 0.5, below_threshold: false, display_only: true,
+  })
+  paper.close()
+
+  // 3. Retirement & single-owner contract checks (riskTriggers.ts, optunaQueue.ts, controllerResearchWorkflows.ts, manifest.json).
+  const riskTriggersSrc = readFileSync('src/lib/riskTriggers.ts', 'utf8')
+  assert.ok(!riskTriggersSrc.includes('checkRollingSharpe'), 'T1.3 trigger must be removed from riskTriggers.ts')
+  assert.ok(!riskTriggersSrc.includes('checkDailyDrawdown'), 'T1.4 trigger must be removed from riskTriggers.ts')
+  assert.ok(!riskTriggersSrc.includes('DEFAULT_SHARPE_THRESHOLD'), 'hardcoded 0.5 must be removed from riskTriggers.ts')
+  assert.ok(!riskTriggersSrc.includes('DEFAULT_DD_SPIKE_THRESHOLD'), 'hardcoded 0.08 must be removed from riskTriggers.ts')
+  assert.ok(!riskTriggersSrc.includes('called from daily-report cron'), 'stale daily-report cron comment must be removed')
+  assert.ok(riskTriggersSrc.includes('export async function detectRegimeShift'), 'T1.2 detectRegimeShift must stay intact')
+
+  const optunaQueueSrc = readFileSync('src/lib/optunaQueue.ts', 'utf8')
+  assert.ok(!optunaQueueSrc.includes('sharpe_rolling'), 'sharpe_rolling reason must be removed from optunaQueue.ts')
+  assert.ok(!optunaQueueSrc.includes('dd_spike'), 'dd_spike reason must be removed from optunaQueue.ts')
+
+  const workflowsSrc = readFileSync('src/lib/controllerResearchWorkflows.ts', 'utf8')
+  assert.ok(!workflowsSrc.includes('sharpe_rolling') && !workflowsSrc.includes('dd_spike'), 'retired reasons must be removed from controllerResearchWorkflows.ts')
+
+  const manifest = JSON.parse(readFileSync('../config/kv/manifest.json', 'utf8'))
+  assert.equal(manifest.keys['trading:config'].fields['risk.sharpe_rolling_threshold']?.deprecated, true)
+  assert.equal(manifest.keys['trading:config'].fields['risk.dd_spike_threshold']?.deprecated, true)
+  assert.equal(manifest.keys['trading:risk_config'].fields['portfolio.dailyPnlLossLimit']?.default, -30000)
+  assert.equal(manifest.keys['trading:risk_config'].fields['portfolio.dailyPnlLossLimitPct']?.default, -0.03)
 })

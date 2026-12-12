@@ -91,6 +91,131 @@ void (async () => {
     custom.chips.bands[0].score = 99
     const customPacket = await buildMarketRegimeFactorPacket(db, row, regimeState, undefined, custom)
     assert.equal(chips(customPacket).score, 99); assert.equal(chips(customPacket).contribution, 14.9)
+
+    // Card #606: event_monitors score must use monitorsMissing (matching raw_value/value/status/missing_reason),
+    // not truthiness of monitorRisk (which mis-scored LPPLS=0 & Hawkes=0 as missingScore 45).
+    const eventTile = (p: any) => p.factors.find((factor: any) => factor.id === 'event_monitors')
+    const zeroEvents = await buildMarketRegimeFactorPacket(db, row, {
+      monitors: { lppls_weekly_bubble: { score: 0 }, hawkes_contagion: { score: 0 } },
+    })
+    assert.equal(eventTile(zeroEvents).score, 0)
+    assert.equal(eventTile(zeroEvents).contribution, 0)
+    assert.equal(eventTile(zeroEvents).raw_value, 0)
+    assert.equal(eventTile(zeroEvents).value, 'LPPLS 0 / Hawkes 0')
+    assert.equal(eventTile(zeroEvents).status, 'info')
+    assert.equal(eventTile(zeroEvents).missing_reason, undefined)
+    assert.equal(zeroEvents.missing_reasons.event_monitors, undefined)
+
+    const missingEvents = await buildMarketRegimeFactorPacket(db, row, { monitors: {} })
+    assert.equal(eventTile(missingEvents).score, 45)
+    assert.equal(eventTile(missingEvents).contribution, 2.3)
+    assert.equal(eventTile(missingEvents).raw_value, null)
+    assert.equal(eventTile(missingEvents).value, 'n/a')
+    assert.equal(eventTile(missingEvents).status, 'missing')
+    assert.equal(eventTile(missingEvents).missing_reason, 'event_monitors_missing')
+    assert.equal(missingEvents.missing_reasons.event_monitors, 'event_monitors_missing')
+
+    const oneMissingHawkes = await buildMarketRegimeFactorPacket(db, row, {
+      monitors: { lppls_weekly_bubble: null, hawkes_contagion: { score: 0.8 } },
+    })
+    assert.equal(eventTile(oneMissingHawkes).score, 80)
+    assert.equal(eventTile(oneMissingHawkes).contribution, 4)
+    assert.equal(eventTile(oneMissingHawkes).raw_value, 0.8)
+    assert.equal(eventTile(oneMissingHawkes).status, 'warn')
+    assert.equal(eventTile(oneMissingHawkes).missing_reason, undefined)
+    assert.equal(oneMissingHawkes.missing_reasons.event_monitors, undefined)
+
+    const oneMissingLppls = await buildMarketRegimeFactorPacket(db, row, {
+      monitors: { lppls_weekly_bubble: { score: 0.8 }, hawkes_contagion: null },
+    })
+    assert.equal(eventTile(oneMissingLppls).score, 80)
+    assert.equal(eventTile(oneMissingLppls).contribution, 4)
+    assert.equal(eventTile(oneMissingLppls).status, 'warn')
+    assert.equal(oneMissingLppls.missing_reasons.event_monitors, undefined)
+
+    const partialZeroEvent = await buildMarketRegimeFactorPacket(db, row, {
+      monitors: { lppls_weekly_bubble: { score: 0 }, hawkes_contagion: null },
+    })
+    assert.equal(eventTile(partialZeroEvent).score, 0)
+    assert.equal(eventTile(partialZeroEvent).contribution, 0)
+    assert.equal(eventTile(partialZeroEvent).status, 'info')
+    assert.equal(partialZeroEvent.missing_reasons.event_monitors, undefined)
+
+    // Card #604 (merged into #606): leverage tile marks status='missing' and missing_reason when
+    // marginChangePct is unavailable (e.g. single-day margin balance or prevMargin<=0), keeping score=45 & level unchanged.
+    const makeLeverageDb = (leverageRows: any[]): any => ({
+      prepare: (sql: string) => ({
+        bind: () => ({
+          all: async () => ({ results: sql.includes('margin_balance') ? leverageRows : [] }),
+          first: async () => null,
+          run: async () => ({}),
+        }),
+      }),
+    })
+    const leverageTile = (p: any) => p.factors.find((factor: any) => factor.id === 'leverage')
+
+    const noLeveragePacket = await buildMarketRegimeFactorPacket(makeLeverageDb([]), row, regimeState)
+    assert.equal(leverageTile(noLeveragePacket).score, 45)
+    assert.equal(leverageTile(noLeveragePacket).contribution, 6.8)
+    assert.equal(leverageTile(noLeveragePacket).status, 'missing')
+    assert.equal(leverageTile(noLeveragePacket).missing_reason, 'leverage_missing')
+    assert.equal(noLeveragePacket.missing_reasons.leverage, 'leverage_missing')
+
+    const singleDayLeveragePacket = await buildMarketRegimeFactorPacket(
+      makeLeverageDb([{ date: '2026-11-20', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3200, short_billion: 120 }]),
+      row,
+      regimeState,
+    )
+    assert.equal(leverageTile(singleDayLeveragePacket).raw_value, 3200)
+    assert.equal(leverageTile(singleDayLeveragePacket).value, '融資 3200.0億 / 融券 120.0億')
+    assert.equal(leverageTile(singleDayLeveragePacket).score, 45)
+    assert.equal(leverageTile(singleDayLeveragePacket).contribution, 6.8)
+    assert.equal(leverageTile(singleDayLeveragePacket).status, 'missing')
+    assert.equal(leverageTile(singleDayLeveragePacket).missing_reason, 'leverage_change_missing')
+    assert.equal(singleDayLeveragePacket.missing_reasons.leverage, 'leverage_change_missing')
+    assert.equal(singleDayLeveragePacket.score, noLeveragePacket.score)
+    assert.equal(singleDayLeveragePacket.level, noLeveragePacket.level)
+
+    const zeroPrevLeveragePacket = await buildMarketRegimeFactorPacket(
+      makeLeverageDb([
+        { date: '2026-11-13', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 0, short_billion: 100 },
+        { date: '2026-11-20', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3200, short_billion: 120 },
+      ]),
+      row,
+      regimeState,
+    )
+    assert.equal(leverageTile(zeroPrevLeveragePacket).score, 45)
+    assert.equal(leverageTile(zeroPrevLeveragePacket).status, 'missing')
+    assert.equal(leverageTile(zeroPrevLeveragePacket).missing_reason, 'leverage_change_missing')
+    assert.equal(zeroPrevLeveragePacket.score, noLeveragePacket.score)
+    assert.equal(zeroPrevLeveragePacket.level, noLeveragePacket.level)
+
+    const warnLeveragePacket = await buildMarketRegimeFactorPacket(
+      makeLeverageDb([
+        { date: '2026-11-13', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3000, short_billion: 100 },
+        { date: '2026-11-20', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3150, short_billion: 120 },
+      ]),
+      row,
+      regimeState,
+    )
+    assert.equal(leverageTile(warnLeveragePacket).score, 55)
+    assert.equal(leverageTile(warnLeveragePacket).status, 'warn')
+    assert.equal(leverageTile(warnLeveragePacket).missing_reason, undefined)
+    assert.equal(warnLeveragePacket.missing_reasons.leverage, undefined)
+
+    const infoLeveragePacket = await buildMarketRegimeFactorPacket(
+      makeLeverageDb([
+        { date: '2026-11-13', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3000, short_billion: 100 },
+        { date: '2026-11-20', priced_rows: 100, margin_rows: 100, short_rows: 100, margin_billion: 3030, short_billion: 110 },
+      ]),
+      row,
+      regimeState,
+    )
+    assert.equal(leverageTile(infoLeveragePacket).score, 40)
+    assert.equal(leverageTile(infoLeveragePacket).status, 'info')
+    assert.equal(leverageTile(infoLeveragePacket).missing_reason, undefined)
+    assert.equal(infoLeveragePacket.missing_reasons.leverage, undefined)
+
     console.log('marketRegimeFactorPacket offline tests passed')
   } finally {
     globalThis.fetch = realFetch

@@ -52,8 +52,9 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
   const stockRights = corporateRights.filter(row => row.shares_due > 0 || row.kind === 'subscription').map(row => row.symbol)
   const finalSymbols = [...new Set([...(finalPos ?? []).map((p: any) => p.symbol), ...stockRights])]
   const postCloseRefresh = await refreshOpenPositionPostClosePriceCache(env, { tradeDate: valuationSession, additionalSymbols: stockRights })
-  // Mark order: broker post-close quote, then the stock_prices exact session close, then the Yahoo
-  // fallback (a third-party quote, used only when the exact close is not written yet).
+  // Mark order: broker quote (populated only when refresh runs inside the broker quote window),
+  // then the stock_prices exact session close, then the Yahoo fallback (used post-close only when
+  // the exact close is not written yet).
   const markQuotes = new Map([...postCloseRefresh.prices].filter(([, snapshot]) => snapshot.source !== YAHOO_POST_CLOSE_SOURCE))
   const finalPriceMap = new Map<string, number>([...markQuotes].map(([symbol, snapshot]) => [symbol, snapshot.price]))
   const missingFinalSymbols = finalSymbols.filter((symbol: string) => !finalPriceMap.has(symbol))

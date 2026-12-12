@@ -47,8 +47,9 @@ test('HOLDING-ODDLOT-503-DIAG: an odd-lot 503 reports its proxy reason, lot type
       onMonitoringQuoteDiagnostic: (_symbol, diagnostic) => monitoring.push(diagnostic),
     }))).result
     assert.equal(quotes.size, 0, 'no quote is invented')
-    // The batch 503 and the single-symbol retry each carry the same reason.
-    assert.equal(orderbook.length, 2)
+    // Structured batch 503 with per-symbol errors skips single-symbol retry, reporting the reason once.
+    assert.equal(orderbook.length, 1)
+    assert.ok(!calls.some((call) => call.includes('/orderbook/2206')), 'structured 503 must not retry single /orderbook/2206')
     for (const diagnostic of orderbook) {
       const fields = orderbookDiagnosticFields(diagnostic)
       assert.equal(fields.status, 'stale_depth')
@@ -76,6 +77,7 @@ test('HOLDING-ODDLOT-503-DIAG: the holding event records the 503 reason; the pol
     const result = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))).result
     assert.deepEqual(result, { status: 'partial', positions: 1, quoted: 0, missing_symbols: ['2206'] })
     assert.ok(calls.some(call => call.startsWith('/orderbooks') && call.includes('"lot_type":"odd_lot"')))
+    assert.ok(!calls.some(call => call.includes('/orderbook/2206')), 'structured 503 must not retry single /orderbook/2206')
     const rows = f.sqls.paper.prepare("SELECT symbol,status,detail_json FROM paper_execution_events WHERE reason='holding_authoritative_market_data_unavailable'").all() as any[]
     assert.equal(rows.length, 1)
     assert.equal(rows[0].status, 'blocked')
@@ -85,6 +87,7 @@ test('HOLDING-ODDLOT-503-DIAG: the holding event records the 503 reason; the pol
     assert.equal(detail.proxy_reason, 'stale_depth')
     assert.equal(detail.proxy_confirmation_mode, 'stream_book_price_disagrees_with_tick')
     assert.equal(detail.monitoring_reason, 'monitoring_stale_tick')
+    // 1 batch orderbook 503 diagnostic + monitoring diagnostics (/snapshots, /quotes); no duplicate single-GET orderbook diagnostic.
     assert.ok(detail.quote_diagnostics.length >= 2 && detail.quote_diagnostics.length <= 8)
     assert.ok(detail.quote_diagnostics.every((d: string) => d.startsWith('2206:')))
   } finally { f.close() }

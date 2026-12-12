@@ -65,19 +65,25 @@ test('daily-plan owner never settles when the corporate source cannot be publish
 })
 test('market-health registers pending buys and holdings as board-lot watches before the open',async()=>{
  const prewarms:Array<{symbols:string[];env:any}>=[]
+ const oddPrewarms:Array<{symbols:string[];env:any;options:any}>=[]
  const env={PAPER_DAILY_PLAN_OWNER:'premarket_once_v1',SHIOAJI_PROXY_URL:'https://proxy.invalid',PROXY_SERVICE_TOKEN:'t'} as any
  const work=premarketWork(env,date,{
   marketHealth:async()=>'Shioaji:ok',
   loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'},{symbol:'2543'}]} as any),
   loadHeldSymbols:async()=>['2376','9958'],
   prewarmBoardLotOrderbooks:async(symbols,prewarmEnv)=>{prewarms.push({symbols,env:prewarmEnv});return {status:'ok',lotType:'board_lot',requested:symbols.length,accepted:symbols.length}},
+  prewarmOddLotOrderbooks:async(symbols,prewarmEnv,options)=>{oddPrewarms.push({symbols,env:prewarmEnv,options});return {status:'ok',lotType:'odd_lot',requested:symbols.length,accepted:symbols.length,ttlSeconds:3600}},
  })
  const result=await work('market-health',{context_hash:'frozen'} as PremarketPayload,guard)
  assert.equal(result.next,null)
  assert.deepEqual(prewarms.map(p=>p.symbols),[['9958','2543','2376']])
  assert.equal(prewarms[0].env.SHIOAJI_PROXY_URL,'https://proxy.invalid');assert.equal(prewarms[0].env.marketDataLotType,'board_lot')
+ assert.deepEqual(oddPrewarms.map(p=>p.symbols),[['9958','2543']])
+ assert.equal(oddPrewarms[0].env.marketDataLotType,'odd_lot')
+ assert.deepEqual(oddPrewarms[0].options,{timeoutMs:15_000,attempts:2})
  assert.equal(result.receipt.market_health,'Shioaji:ok')
  assert.equal(result.receipt.stream_prewarm,'ok board_lot requested=3 accepted=3')
+ assert.equal(result.receipt.odd_lot_stream_prewarm,'ok odd_lot requested=2 accepted=2 ttl=3600')
 })
 test('a failed board-lot prewarm never fails market-health',async()=>{
  const warnings:string[]=[],originalWarn=console.warn
@@ -89,6 +95,7 @@ test('a failed board-lot prewarm never fails market-health',async()=>{
     loadPendingBuySnapshot:async()=>{if(failure==='pending')throw new Error('kv_unavailable');return {meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any},
     loadHeldSymbols:async()=>[],
     prewarmBoardLotOrderbooks:async()=>{throw new Error('proxy_down')},
+    prewarmOddLotOrderbooks:async(symbols)=>({status:'ok',lotType:'odd_lot',requested:symbols.length,accepted:symbols.length,ttlSeconds:3600}),
    })
    const result=await work('market-health',{} as PremarketPayload,guard)
    assert.equal(result.next,null);assert.equal(result.receipt.market_health,'Shioaji:ok')
@@ -101,7 +108,8 @@ test('a failed board-lot prewarm never fails market-health',async()=>{
    const broken=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
     marketHealth:async()=>{order.push('health');return health()},
     loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any),loadHeldSymbols:async()=>[],
-    prewarmBoardLotOrderbooks:async(symbols)=>{order.push('prewarm:'+symbols.join());return {status:'failed',lotType:'board_lot',requested:1,accepted:null,attempts:2,detail:'http_503'}}})
+    prewarmBoardLotOrderbooks:async(symbols)=>{order.push('prewarm:'+symbols.join());return {status:'failed',lotType:'board_lot',requested:1,accepted:null,attempts:2,detail:'http_503'}},
+    prewarmOddLotOrderbooks:async()=>({status:'failed',lotType:'odd_lot',requested:1,accepted:null,attempts:2,detail:'http_503'})})
    await assert.rejects(broken('market-health',{} as PremarketPayload,guard),/Shioaji/)
    assert.deepEqual(order,['health','prewarm:9958'],'health wakes the proxy first; the prewarm still runs when it fails')
   }
@@ -113,8 +121,64 @@ test('market-health runs before the prewarm and a partial admission is visible',
   marketHealth:async()=>{order.push('health');return 'Shioaji:ok'},
   loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'},{symbol:'2543'}]} as any),loadHeldSymbols:async()=>[],
   prewarmBoardLotOrderbooks:async()=>{order.push('prewarm');return {status:'partial',lotType:'board_lot',requested:2,accepted:1,attempts:1}},
+  prewarmOddLotOrderbooks:async()=>({status:'ok',lotType:'odd_lot',requested:2,accepted:2,ttlSeconds:3600,attempts:1}),
  })
  const result=await work('market-health',{} as PremarketPayload,guard)
  assert.deepEqual(order,['health','prewarm'])
  assert.equal(result.receipt.stream_prewarm,'partial board_lot requested=2 accepted=1 attempts=1')
+})
+test('market-health registers odd-lot watches for pending buys only after board-lot prewarm and records ttl',async()=>{
+ const order:string[]=[]
+ const calls:Array<{lot:string;symbols:string[];options?:any}>=[]
+ const env={PAPER_DAILY_PLAN_OWNER:'premarket_once_v1',SHIOAJI_PROXY_URL:'https://proxy.invalid',PROXY_SERVICE_TOKEN:'t'} as any
+ const work=premarketWork(env,date,{
+  marketHealth:async()=>{order.push('health');return 'Shioaji:ok'},
+  loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'},{symbol:'2543'}]} as any),
+  loadHeldSymbols:async()=>['2376','9958'],
+  prewarmBoardLotOrderbooks:async(symbols,prewarmEnv)=>{
+   order.push('board_lot')
+   calls.push({lot:String(prewarmEnv.marketDataLotType),symbols})
+   return {status:'ok',lotType:'board_lot',requested:symbols.length,accepted:symbols.length,attempts:1}
+  },
+  prewarmOddLotOrderbooks:async(symbols,prewarmEnv,options)=>{
+   order.push('odd_lot')
+   calls.push({lot:String(prewarmEnv.marketDataLotType),symbols,options})
+   return {status:'ok',lotType:'odd_lot',requested:symbols.length,accepted:symbols.length,ttlSeconds:3600,attempts:1}
+  },
+ })
+ const result=await work('market-health',{} as PremarketPayload,guard)
+ assert.deepEqual(order,['health','board_lot','odd_lot'])
+ assert.deepEqual(calls[0],{lot:'board_lot',symbols:['9958','2543','2376']})
+ assert.deepEqual(calls[1],{lot:'odd_lot',symbols:['9958','2543'],options:{timeoutMs:15_000,attempts:2}})
+ assert.equal(result.receipt.stream_prewarm,'ok board_lot requested=3 accepted=3 attempts=1')
+ assert.equal(result.receipt.odd_lot_stream_prewarm,'ok odd_lot requested=2 accepted=2 ttl=3600 attempts=1')
+})
+test('a failed odd-lot prewarm (503 or throw) never fails market-health and records failed in receipt',async()=>{
+ const originalWarn=console.warn
+ console.warn=()=>{}
+ try {
+  const work503=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+   marketHealth:async()=>'Shioaji:ok',
+   loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any),
+   loadHeldSymbols:async()=>['2376'],
+   prewarmBoardLotOrderbooks:async(symbols)=>({status:'ok',lotType:'board_lot',requested:symbols.length,accepted:symbols.length}),
+   prewarmOddLotOrderbooks:async(symbols)=>({status:'failed',lotType:'odd_lot',requested:symbols.length,accepted:null,attempts:2,detail:'http_503'}),
+  })
+  const res503=await work503('market-health',{} as PremarketPayload,guard)
+  assert.equal(res503.next,null)
+  assert.equal(res503.receipt.market_health,'Shioaji:ok')
+  assert.match(String(res503.receipt.odd_lot_stream_prewarm),/^failed odd_lot requested=1 accepted=unknown ttl=unknown attempts=2 http_503$/)
+
+  const workThrow=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
+   marketHealth:async()=>'Shioaji:ok',
+   loadPendingBuySnapshot:async()=>({meta:{status:'ready'},pendingBuys:[{symbol:'9958'}]} as any),
+   loadHeldSymbols:async()=>['2376'],
+   prewarmBoardLotOrderbooks:async(symbols)=>({status:'ok',lotType:'board_lot',requested:symbols.length,accepted:symbols.length}),
+   prewarmOddLotOrderbooks:async()=>{throw new Error('odd_lot_proxy_timeout')},
+  })
+  const resThrow=await workThrow('market-health',{} as PremarketPayload,guard)
+  assert.equal(resThrow.next,null)
+  assert.equal(resThrow.receipt.market_health,'Shioaji:ok')
+  assert.equal(resThrow.receipt.odd_lot_stream_prewarm,'failed odd_lot_proxy_timeout')
+ } finally {console.warn=originalWarn}
 })

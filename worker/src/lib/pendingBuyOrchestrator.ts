@@ -5,6 +5,7 @@ import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, planIdFromAllocation, rea
 import { getPrevTradingDay } from './paperMarketData'
 import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { prewarmOddLotOrderbooks } from './paperIntradayData'
+import { brokerQuoteWindow } from './twMarketSession'
 import {
   runBuyDebateBatchViaController,
   type BatchDebateCandidate,
@@ -1126,11 +1127,13 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       market_risk_blockers: cb.marketRiskBlockers ?? [],
     })
     await persistPendingBuyFilterAudit(env, runId, pendingDate, sourceRecoDate, quadrantFilterLog)
-    await prewarmOddLotOrderbooks(pendingBuys.map((item) => item.symbol), {
-      SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
-      PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
-      marketDataLotType: 'odd_lot',
-    })
+    if (pendingBuys.length > 0 && (await brokerQuoteWindow(env.KV, pendingDate)).open) {
+      await prewarmOddLotOrderbooks(pendingBuys.map((item) => item.symbol), {
+        SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
+        PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
+        marketDataLotType: 'odd_lot',
+      })
+    }
 
     if (quadrantFilterLog.length > 0) {
       await env.KV.put(

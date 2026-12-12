@@ -480,11 +480,18 @@ async function fetchFreshOrderbookQuotes(
       let payload: any = null
       try { payload = JSON.parse(body) } catch { /* Keep the HTTP status if the body is not JSON. */ }
       const detail = payload?.detail ?? payload
-      const errors = detail?.errors && typeof detail.errors === 'object' ? Object.entries(detail.errors) : []
+      const hasStructuredErrors = detail?.errors != null && typeof detail.errors === 'object' && !Array.isArray(detail.errors)
+      const errors = hasStructuredErrors ? Object.entries(detail.errors) : []
       for (const [symbol, error] of errors) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
       const diagnostic = compactOrderbookDiagnostic('batch', detail, `http_${res.status}`, lotType)
       if (errors.length === 0) for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] batch orderbook unavailable: ${diagnostic}`)
+      if (res.status === 503 && errors.length > 0) {
+        const erroredSymbols = new Set(errors.map(([symbol]) => symbol))
+        const fallbackSymbols = symbols.filter((symbol) => !erroredSymbols.has(symbol))
+        if (fallbackSymbols.length === 0) return map
+        return fetchSingleOrderbookQuotes(fallbackSymbols, env)
+      }
     }
   } catch (e) {
     for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, `${symbol}:batch_fetch_failed;lot_type=${lotType}`)
@@ -511,7 +518,7 @@ export async function batchGetExecutionOrderbooks(
 
 export type OrderbookWatchlistReceipt = {
   status: 'ok' | 'partial' | 'skipped' | 'failed'; lotType: 'board_lot' | 'odd_lot'; requested: number; accepted: number | null
-  attempts?: number; detail?: string
+  attempts?: number; ttlSeconds?: number | null; detail?: string
 }
 /** Registers proxy stream watches; never throws, the receipt says what happened. */
 export async function prewarmOrderbookWatchlist(symbols: string[], env: ExecutionOrderbookEnv, lotType: 'board_lot' | 'odd_lot',
@@ -537,10 +544,16 @@ export async function prewarmOrderbookWatchlist(symbols: string[], env: Executio
         continue
       }
       // The proxy echoes the symbols it admitted (watch capacity can reject some).
-      let json: { count?: unknown } | null = null
-      try { json = await res.json() as { count?: unknown } } catch { json = null }
+      let json: { count?: unknown; watch_ttl_seconds?: unknown } | null = null
+      try { json = await res.json() as { count?: unknown; watch_ttl_seconds?: unknown } } catch { json = null }
       const accepted = json != null && Number.isFinite(Number(json.count)) ? Number(json.count) : null
-      return { ...base, status: accepted != null && accepted < uniqueSymbols.length ? 'partial' : 'ok', accepted, attempts: attempt }
+      const rawTtl = json?.watch_ttl_seconds
+      const ttlSeconds = typeof rawTtl === 'number' && Number.isFinite(rawTtl)
+        ? rawTtl
+        : typeof rawTtl === 'string' && rawTtl.trim() !== '' && Number.isFinite(Number(rawTtl))
+          ? Number(rawTtl)
+          : null
+      return { ...base, status: accepted != null && accepted < uniqueSymbols.length ? 'partial' : 'ok', accepted, attempts: attempt, ttlSeconds }
     } catch (error) {
       console.warn(`[Price] ${label} stream prewarm failed attempt=${attempt}/${attempts}: ${error}`)
       failure = { ...base, status: 'failed', attempts: attempt, detail: String(error).slice(0, 160) }
@@ -549,8 +562,12 @@ export async function prewarmOrderbookWatchlist(symbols: string[], env: Executio
   return failure
 }
 
-export async function prewarmOddLotOrderbooks(symbols: string[], env: ExecutionOrderbookEnv): Promise<void> {
-  await prewarmOrderbookWatchlist(symbols, env, 'odd_lot')
+export async function prewarmOddLotOrderbooks(
+  symbols: string[],
+  env: ExecutionOrderbookEnv,
+  options: { timeoutMs?: number; attempts?: number } = {},
+): Promise<OrderbookWatchlistReceipt> {
+  return prewarmOrderbookWatchlist(symbols, env, 'odd_lot', options)
 }
 
 /**

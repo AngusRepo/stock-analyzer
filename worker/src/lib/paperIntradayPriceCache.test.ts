@@ -1,3 +1,6 @@
+import test from 'node:test'
+import assertStrict from 'node:assert/strict'
+import { withPaperExecutionScope } from './paperExecutionScope'
 import {
   clearOpenPositionIntradayPriceCache,
   getFreshIntradayPriceMap,
@@ -5,6 +8,7 @@ import {
   getPostClosePriceMap,
   putIntradayPrice,
   putPostClosePrice,
+  refreshOpenPositionPostClosePriceCache,
 } from './paperIntradayPriceCache'
 
 function assert(condition: unknown, message: string): void {
@@ -14,6 +18,7 @@ function assert(condition: unknown, message: string): void {
 class FakeKV {
   deleted: string[] = []
   putCalls: Array<{ key: string; value: string; ttl?: number }> = []
+  getCalls: string[] = []
   store = new Map<string, string>()
 
   async delete(key: string): Promise<void> {
@@ -26,8 +31,11 @@ class FakeKV {
     this.store.set(key, value)
   }
 
-  async get(key: string): Promise<string | null> {
-    return this.store.get(key) ?? null
+  async get(key: string, type?: string): Promise<any> {
+    this.getCalls.push(key)
+    const raw = this.store.get(key) ?? null
+    if (raw == null) return null
+    return type === 'json' ? JSON.parse(raw) : raw
   }
 }
 
@@ -54,7 +62,7 @@ class FakeDB {
   }
 }
 
-(async () => {
+test('intraday and post-close price cache read/write/clear behaviors', async () => {
   const writeKv = new FakeKV()
   await putIntradayPrice(writeKv as unknown as KVNamespace, '4953', 134.5, 123)
   assert(writeKv.putCalls.length === 1, 'intraday price cache should write one key')
@@ -133,4 +141,126 @@ class FakeDB {
   assert(cleanupKv.deleted.includes('intraday:price:4953'), 'cache cleanup should delete 4953 intraday key')
   assert(cleanupKv.deleted.includes('intraday:price:2330'), 'cache cleanup should delete 2330 intraday key')
   assert(result === 'intraday_price_cache_cleared=2/2', 'cache cleanup summary should be auditable')
-})()
+})
+
+function makePositionsDb(symbols: string[]) {
+  return {
+    prepare(sql: string) {
+      assert(sql.includes('paper_positions'), 'refresh should read open paper positions')
+      return {
+        bind: () => ({
+          all: async () => ({ results: symbols.map((symbol) => ({ symbol })) }),
+        }),
+      }
+    },
+  }
+}
+
+test('refreshOpenPositionPostClosePriceCache skips proxy at 13:40/14:20/18:10/18:25 TW and falls back to Yahoo', async () => {
+  const tradeDate = '2026-12-10'
+  const yahooTime = Date.parse(`${tradeDate}T13:30:00+08:00`) / 1000
+  for (const clock of ['13:40:00', '14:20:00', '18:10:00', '18:25:00']) {
+    const kv = new FakeKV()
+    const db = makePositionsDb(['2330']) as unknown as D1Database
+    const env = {
+      DB: db,
+      KV: kv,
+      SHIOAJI_PROXY_URL: 'https://proxy.invalid',
+      PROXY_SERVICE_TOKEN: 'tok',
+    } as any
+    const fetchedUrls: string[] = []
+    const scoped = await withPaperExecutionScope(
+      {
+        environment: env,
+        accountId: 1,
+        databases: { paper: db },
+        nowMs: Date.parse(`${tradeDate}T${clock}+08:00`),
+        fetchFrozen: async (input) => {
+          const url = String(input)
+          fetchedUrls.push(url)
+          if (new URL(url).hostname === 'query1.finance.yahoo.com') {
+            return Response.json({ chart: { result: [{ meta: { regularMarketPrice: 980, regularMarketTime: yahooTime } }] } })
+          }
+          throw new Error(`unexpected proxy call at ${clock}: ${url}`)
+        },
+      },
+      () => refreshOpenPositionPostClosePriceCache(env, { tradeDate }),
+    )
+    const proxyCalls = fetchedUrls.filter((u) => new URL(u).hostname === 'proxy.invalid')
+    const yahooCalls = fetchedUrls.filter((u) => new URL(u).hostname === 'query1.finance.yahoo.com')
+    assertStrict.equal(proxyCalls.length, 0, `proxy must not be called at ${clock}`)
+    assertStrict.ok(yahooCalls.length > 0, `Yahoo must be called at ${clock}`)
+    assertStrict.equal(kv.getCalls.length, 0, `guard must not read KV at ${clock}`)
+    assertStrict.equal(scoped.result.prices.get('2330')?.source, 'post_close_yahoo')
+    assertStrict.match(scoped.result.summary, /\bbroker_quote=skipped:closed_phase$/)
+  }
+})
+
+test('refreshOpenPositionPostClosePriceCache uses proxy inside broker window (10:00) and skips on recorded holiday', async () => {
+  const tradeDate = '2026-12-10'
+  const yahooTime = Date.parse(`${tradeDate}T10:00:00+08:00`) / 1000
+  // Inside broker window on an open trading day -> proxy is called.
+  {
+    const kv = new FakeKV()
+    const db = makePositionsDb(['2330']) as unknown as D1Database
+    const env = {
+      DB: db,
+      KV: kv,
+      SHIOAJI_PROXY_URL: 'https://proxy.invalid',
+      PROXY_SERVICE_TOKEN: 'tok',
+    } as any
+    const fetchedUrls: string[] = []
+    const scoped = await withPaperExecutionScope(
+      {
+        environment: env,
+        accountId: 1,
+        databases: { paper: db },
+        nowMs: Date.parse(`${tradeDate}T10:00:00+08:00`),
+        fetchFrozen: async (input) => {
+          const url = String(input)
+          fetchedUrls.push(url)
+          if (url.endsWith('/snapshots')) {
+            return Response.json({ data: { '2330': { last: 995, ts: `${tradeDate} 10:00:00` } } })
+          }
+          return new Response('', { status: 404 })
+        },
+      },
+      () => refreshOpenPositionPostClosePriceCache(env, { tradeDate }),
+    )
+    assertStrict.ok(fetchedUrls.some((u) => new URL(u).hostname === 'proxy.invalid'), 'proxy must be called at 10:00')
+    assertStrict.equal(scoped.result.prices.get('2330')?.source, 'post_close_shioaji')
+    assertStrict.match(scoped.result.summary, /\bbroker_quote=used$/)
+  }
+  // 10:00 on a trading day with holiday:<date> in KV -> proxy fetch 0 times.
+  {
+    const kv = new FakeKV()
+    kv.store.set(`holiday:${tradeDate}`, JSON.stringify({ reason: 'typhoon' }))
+    const db = makePositionsDb(['2330']) as unknown as D1Database
+    const env = {
+      DB: db,
+      KV: kv,
+      SHIOAJI_PROXY_URL: 'https://proxy.invalid',
+      PROXY_SERVICE_TOKEN: 'tok',
+    } as any
+    const fetchedUrls: string[] = []
+    const scoped = await withPaperExecutionScope(
+      {
+        environment: env,
+        accountId: 1,
+        databases: { paper: db },
+        nowMs: Date.parse(`${tradeDate}T10:00:00+08:00`),
+        fetchFrozen: async (input) => {
+          const url = String(input)
+          fetchedUrls.push(url)
+          if (new URL(url).hostname === 'query1.finance.yahoo.com') {
+            return Response.json({ chart: { result: [{ meta: { regularMarketPrice: 980, regularMarketTime: yahooTime } }] } })
+          }
+          throw new Error(`unexpected proxy call on holiday: ${url}`)
+        },
+      },
+      () => refreshOpenPositionPostClosePriceCache(env, { tradeDate }),
+    )
+    assertStrict.equal(fetchedUrls.filter((u) => new URL(u).hostname === 'proxy.invalid').length, 0)
+    assertStrict.match(scoped.result.summary, /\bbroker_quote=skipped:closed_day$/)
+  }
+})

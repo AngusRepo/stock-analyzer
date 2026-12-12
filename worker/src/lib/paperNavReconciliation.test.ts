@@ -52,13 +52,14 @@ function fixture() {
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market) VALUES(1,'2330','fixture','TWSE'),(2,'0050','etf','TWSE')")
   const price = (date: string, id: number, value: number) => f.sqls.market.prepare(
     'INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(?,?,?,?,?,?,?,1000)').run(id, date, value, value, value, value, value)
-  const snapshot = (date: string) => {
-    f.ports.nowMs = Date.parse(`${date}T14:20:00+08:00`)
+  const snapshotAt = (date: string, clock: string) => {
+    f.ports.nowMs = Date.parse(`${date}T${clock}+08:00`)
     return withPaperExecutionScope(f.ports, () => runDailySnapshot(f.env, { date }))
   }
+  const snapshot = (date: string) => snapshotAt(date, '14:20:00')
   const events = (reason: string) => f.sqls.paper.prepare(
     "SELECT trade_date, status, detail_json FROM paper_execution_events WHERE event_type='snapshot_audit' AND reason=? ORDER BY id").all(reason) as any[]
-  return { ...f, price, snapshot, events }
+  return { ...f, price, snapshot, snapshotAt, events }
 }
 
 test('daily snapshot records reconciliation, pending valuation for missing held marks, and exact benchmarks', async () => {
@@ -220,7 +221,8 @@ test('O04 acceptance: a stale broker quote injected into the daily snapshot is r
     f.ports.fetchFrozen = async (input: any) => String(input).endsWith('/snapshots')
       ? Response.json({ data: { '2330': { close: 23, ts: quoteTime } } })
       : new Response('', { status: 503 })
-    await assert.rejects(f.snapshot('2026-09-17'), /^Error: paper_snapshot_mark_date_mismatch:2026-09-17:2330@2026-09-16$/)
+    // Broker quote window is open at 13:20 TW: stale broker quote is still refused fail-closed.
+    await assert.rejects(f.snapshotAt('2026-09-17', '13:20:00'), /^Error: paper_snapshot_mark_date_mismatch:2026-09-17:2330@2026-09-16$/)
     const pending = f.events('paper_snapshot_mark_date_mismatch')
     assert.equal(pending.length, 1)
     assert.equal(pending[0].status, 'pending_valuation')
@@ -230,10 +232,40 @@ test('O04 acceptance: a stale broker quote injected into the daily snapshot is r
     assert.equal(detail.rejected_quotes['2330'].price, 23)
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_daily_snapshots WHERE date='2026-09-17'").get()?.n, 0)
     // The same quote dated the session is a valid mark.
-    quoteTime = '2026-09-17 13:30:00'
-    const run = await f.snapshot('2026-09-17')
+    quoteTime = '2026-09-17 13:20:00'
+    const run = await f.snapshotAt('2026-09-17', '13:20:00')
     assert.equal(run.result.valuation.marks['2330'], 23)
     assert.equal(run.result.valuation.mark_evidence['2330'].price_date, '2026-09-17')
+  } finally { f.close() }
+})
+
+test('O04 acceptance: at 14:20 post-close a stale Yahoo quote is refused fail-closed without calling proxy', async () => {
+  const f = fixture()
+  try {
+    f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date) VALUES(1,'2330','fixture',1000,20,20,'2026-09-15')")
+    f.price('2026-09-16', 1, 21) // older close only; no 09-17 close
+    f.price('2026-09-17', 2, 150)
+    f.sqls.core.exec("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('2026-09-17',30000,10,'green')")
+    ;(f.env as any).SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+    let proxyFetches = 0
+    const staleYahooTime = Date.parse('2026-09-16T13:30:00+08:00') / 1000
+    f.ports.fetchFrozen = async (input: any) => {
+      const host = new URL(String(input?.url ?? input)).hostname
+      if (host === 'proxy.invalid') { proxyFetches += 1; return Response.json({ data: {} }) }
+      if (host === 'query1.finance.yahoo.com') {
+        return Response.json({ chart: { result: [{ meta: { regularMarketPrice: 23, regularMarketTime: staleYahooTime } }] } })
+      }
+      return new Response('', { status: 503 })
+    }
+    await assert.rejects(f.snapshot('2026-09-17'), /^Error: paper_snapshot_mark_date_mismatch:2026-09-17:2330@2026-09-16$/)
+    assert.equal(proxyFetches, 0, '14:20 post-close snapshot must not wake shioaji-proxy')
+    const pending = f.events('paper_snapshot_mark_date_mismatch')
+    assert.equal(pending.length, 1)
+    assert.equal(pending[0].status, 'pending_valuation')
+    const detail = JSON.parse(f.artifacts.get(JSON.parse(pending[0].detail_json).evidence_pointer.r2_key) ?? '{}').payload.detail
+    assert.deepEqual(detail.mark_issues, [{ symbol: '2330', issue: 'stale', price_date: '2026-09-16', source: 'yahoo' }])
+    assert.equal(detail.rejected_quotes['2330'].price, 23)
+    assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_daily_snapshots WHERE date='2026-09-17'").get()?.n, 0)
   } finally { f.close() }
 })
 
@@ -268,24 +300,85 @@ test('a cold proxy at the settle: the exact session close wins over the dated Ya
     f.price('2026-09-17', 2, 150)
     f.sqls.core.exec("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('2026-09-17',30000,10,'green')")
     ;(f.env as any).SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+    let proxyFetches = 0
     const yahooTime = Date.parse('2026-09-17T13:30:00+08:00') / 1000
-    // Cold proxy: both endpoints answer with no data, so the refresh falls back to Yahoo (dated the session).
-    f.ports.fetchFrozen = async (input: any) => new URL(String(input?.url ?? input)).hostname === 'query1.finance.yahoo.com'
-      ? Response.json({ chart: { result: [{ meta: { regularMarketPrice: 22.5, regularMarketTime: yahooTime } }] } })
-      : Response.json({ data: {} })
+    // Post-close guard skips proxy completely and falls back to Yahoo (dated the session).
+    f.ports.fetchFrozen = async (input: any) => {
+      const host = new URL(String(input?.url ?? input)).hostname
+      if (host === 'proxy.invalid') proxyFetches += 1
+      return host === 'query1.finance.yahoo.com'
+        ? Response.json({ chart: { result: [{ meta: { regularMarketPrice: 22.5, regularMarketTime: yahooTime } }] } })
+        : Response.json({ data: {} })
+    }
     // No exact close yet: the dated Yahoo quote is the mark, and its evidence says so.
     let run = await f.snapshot('2026-09-17')
+    assert.equal(proxyFetches, 0, 'post-close settle must not fetch proxy.invalid')
     assert.equal(run.result.valuation.marks['2330'], 22.5)
     assert.equal(run.result.valuation.mark_evidence['2330'].source, 'post_close_yahoo')
     assert.equal(run.result.valuation.mark_evidence['2330'].price_date, '2026-09-17')
     // Once the exact close is written it supplies the mark, and the evidence names it, not Yahoo.
     f.price('2026-09-17', 1, 21)
     run = await f.snapshot('2026-09-17')
+    assert.equal(proxyFetches, 0, 'post-close settle with exact close must not fetch proxy.invalid')
     assert.equal(run.result.valuation.marks['2330'], 21)
     assert.deepEqual(run.result.valuation.mark_evidence['2330'], {
       price: 21, price_date: '2026-09-17', source: 'stock_prices.exact_session_close', quote_time: null, observed_at: null,
     })
   } finally { f.close() }
+})
+
+test('mark order lock: 14:20 and 18:25 prefer exact close over Yahoo with 0 proxy fetches; 13:20 keeps broker priority', async () => {
+  const session = '2026-09-17'
+  const yahooTime = Date.parse(`${session}T13:30:00+08:00`) / 1000
+  for (const clock of ['14:20:00', '18:25:00']) {
+    const f = fixture()
+    try {
+      f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date) VALUES(1,'2330','fixture',1000,20,20,'2026-09-15')")
+      f.price(session, 2, 150)
+      f.sqls.core.exec(`INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('${session}',30000,10,'green')`)
+      ;(f.env as any).SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+      let proxyFetches = 0
+      f.ports.fetchFrozen = async (input: any) => {
+        const host = new URL(String(input?.url ?? input)).hostname
+        if (host === 'proxy.invalid') { proxyFetches += 1; return Response.json({ data: { '2330': { close: 24, ts: `${session} 13:30:00` } } }) }
+        if (host === 'query1.finance.yahoo.com') {
+          return Response.json({ chart: { result: [{ meta: { regularMarketPrice: 22.5, regularMarketTime: yahooTime } }] } })
+        }
+        return new Response('', { status: 404 })
+      }
+      // Without exact close -> Yahoo supplies session-dated mark, 0 proxy fetches.
+      let run = await f.snapshotAt(session, clock)
+      assert.equal(proxyFetches, 0, `${clock}: proxy fetch count must be 0`)
+      assert.equal(run.result.valuation.marks['2330'], 22.5, `${clock}: Yahoo fills gap`)
+      assert.equal(run.result.valuation.mark_evidence['2330'].source, 'post_close_yahoo')
+      assert.equal(run.result.valuation.mark_evidence['2330'].price_date, session)
+      // With both exact close and Yahoo -> exact close wins, 0 proxy fetches.
+      f.price(session, 1, 21)
+      run = await f.snapshotAt(session, clock)
+      assert.equal(proxyFetches, 0, `${clock}: proxy fetch count must remain 0`)
+      assert.equal(run.result.valuation.marks['2330'], 21, `${clock}: exact close must beat Yahoo`)
+      assert.equal(run.result.valuation.mark_evidence['2330'].source, 'stock_prices.exact_session_close')
+      assert.equal(run.result.valuation.mark_evidence['2330'].price_date, session)
+    } finally { f.close() }
+  }
+  // Inside broker quote window (13:20): broker quote still wins over exact close (3-tier order unchanged).
+  {
+    const f = fixture()
+    try {
+      f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date) VALUES(1,'2330','fixture',1000,20,20,'2026-09-15')")
+      f.price(session, 1, 21)
+      f.price(session, 2, 150)
+      f.sqls.core.exec(`INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES('${session}',30000,10,'green')`)
+      ;(f.env as any).SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+      f.ports.fetchFrozen = async (input: any) => String(input).endsWith('/snapshots')
+        ? Response.json({ data: { '2330': { close: 23, ts: `${session} 13:20:00` } } })
+        : new Response('', { status: 404 })
+      const run = await f.snapshotAt(session, '13:20:00')
+      assert.equal(run.result.valuation.marks['2330'], 23, '13:20: broker quote still outranks stock_prices exact close')
+      assert.equal(run.result.valuation.mark_evidence['2330'].source, 'post_close_shioaji')
+      assert.equal(run.result.valuation.mark_evidence['2330'].price_date, session)
+    } finally { f.close() }
+  }
 })
 
 test('TWII is the valuation session close and a later run without it keeps the stored value', async () => {

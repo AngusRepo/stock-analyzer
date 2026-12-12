@@ -11,15 +11,102 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 # One JSON object per line (Cloud Logging jsonPayload, with root_ticket_id when set).
 from services.json_logging import configure_json_logging  # noqa: E402
+from services.runtime_phase_metrics import memory_bytes  # noqa: E402
 
 configure_json_logging(logging.INFO)
 logger = logging.getLogger("screener_job")
+
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_MEMORY_LIMIT_MAX_SENTINEL = 1 << 60
+_last_node_metrics: dict[str, int | float | None] = {}
+
+
+def _children_peak_bytes() -> int | None:
+    try:
+        import resource
+
+        multiplier = 1 if sys.platform == "darwin" else 1024
+        return int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * multiplier
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _read_cgroup_text(relative_path: str) -> str | None:
+    try:
+        return (_CGROUP_ROOT / relative_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _format_memory_limit(limit_bytes: int) -> str:
+    gib = 1024 ** 3
+    mib = 1024 ** 2
+    if limit_bytes % gib == 0:
+        return f"{limit_bytes // gib}Gi"
+    if limit_bytes % mib == 0:
+        return f"{limit_bytes // mib}Mi"
+    return str(limit_bytes)
+
+
+def _read_memory_limit() -> str | None:
+    for rel in ("memory.max", "memory/memory.limit_in_bytes", "memory.limit_in_bytes"):
+        raw = _read_cgroup_text(rel)
+        if not raw or raw == "max":
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        if 0 < value < _MEMORY_LIMIT_MAX_SENTINEL:
+            return _format_memory_limit(value)
+    return None
+
+
+def _format_cpu_limit(cpus: float) -> str:
+    if float(cpus).is_integer():
+        return str(int(cpus))
+    return f"{cpus:g}"
+
+
+def _read_cpu_limit(container_memory_status: str) -> str | None:
+    cpu_max = _read_cgroup_text("cpu.max")
+    if cpu_max:
+        parts = cpu_max.split()
+        if len(parts) >= 2 and parts[0] != "max":
+            try:
+                quota = int(parts[0])
+                period = int(parts[1])
+                if quota > 0 and period > 0:
+                    return _format_cpu_limit(quota / period)
+            except ValueError:
+                pass
+    for quota_rel, period_rel in (
+        ("cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us"),
+        ("cpu.cfs_quota_us", "cpu.cfs_period_us"),
+    ):
+        quota_raw = _read_cgroup_text(quota_rel)
+        period_raw = _read_cgroup_text(period_rel)
+        if quota_raw and period_raw:
+            try:
+                quota = int(quota_raw)
+                period = int(period_raw)
+                if quota > 0 and period > 0:
+                    return _format_cpu_limit(quota / period)
+            except ValueError:
+                pass
+    if container_memory_status == "available":
+        count = os.cpu_count()
+        if count:
+            return str(count)
+    return None
 
 
 def _tail(value: str, limit: int = 4000) -> str:
@@ -79,14 +166,19 @@ def _run_node_screener(run_date: str, run_id: str) -> dict:
         "--json",
     ]
     logger.info("[ScreenerJob] Starting node runner: %s", " ".join(cmd))
-    completed = subprocess.run(
-        cmd,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    node_started_at = time.monotonic()
+    try:
+        completed = subprocess.run(
+            cmd,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    finally:
+        _last_node_metrics["children_peak_bytes"] = _children_peak_bytes()
+        _last_node_metrics["node_wall_seconds"] = round(max(0.0, time.monotonic() - node_started_at), 3)
     if completed.stdout:
         logger.info("[ScreenerJob] node stdout tail:\n%s", _tail(completed.stdout, 2000))
     if completed.stderr:
@@ -165,9 +257,51 @@ async def _run() -> int:
     return 0 if status == "success" else 1
 
 
+def _collect_job_resource(started_at: float) -> dict[str, Any]:
+    try:
+        mem = memory_bytes()
+    except Exception:  # noqa: BLE001
+        mem = {}
+    container_peak_bytes = mem.get("container_peak_bytes")
+    container_memory_status = (
+        "available"
+        if mem.get("container_memory_status") == "available" and container_peak_bytes is not None
+        else "unavailable"
+    )
+    children_peak_bytes = (
+        _last_node_metrics["children_peak_bytes"]
+        if "children_peak_bytes" in _last_node_metrics
+        else _children_peak_bytes()
+    )
+    return {
+        "job": os.environ.get("CLOUD_RUN_JOB", "").strip() or "screener-v2",
+        "mode": None,
+        "callback_task": os.environ.get("SCREENER_CALLBACK_TASK", "screener").strip() or "screener",
+        "execution": os.environ.get("CLOUD_RUN_EXECUTION", "").strip() or None,
+        "container_peak_bytes": container_peak_bytes,
+        "process_peak_bytes": mem.get("process_peak_bytes"),
+        "children_peak_bytes": children_peak_bytes,
+        "wall_seconds": round(max(0.0, time.monotonic() - started_at), 3),
+        "node_wall_seconds": _last_node_metrics.get("node_wall_seconds"),
+        "cpu_limit": _read_cpu_limit(container_memory_status),
+        "memory_limit": _read_memory_limit(),
+        "container_memory_status": container_memory_status,
+    }
+
+
+def _log_job_resource(started_at: float) -> None:
+    record = _collect_job_resource(started_at)
+    logger.info("[JobResource] %s", json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+
+
 def main() -> None:
-    exit_code = asyncio.run(_run())
-    raise SystemExit(exit_code)
+    started_at = time.monotonic()
+    _last_node_metrics.clear()
+    try:
+        exit_code = asyncio.run(_run())
+        raise SystemExit(exit_code)
+    finally:
+        _log_job_resource(started_at)
 
 
 if __name__ == "__main__":

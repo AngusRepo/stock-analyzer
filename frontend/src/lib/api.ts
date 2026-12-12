@@ -2085,6 +2085,34 @@ export type PortfolioRiskResponse = {
   missing_settings: Array<{ metric: PortfolioRiskMetric['key']; band: 'limit' | 'warn'; note: string }>
 }
 
+export type PaperGateIntradayCounts = {
+  filled: number
+  deferred: number
+  blocked: number
+  skipped: number
+  total: number
+}
+
+export type PaperGateIntradayBucket = PaperGateIntradayCounts & {
+  start: string
+  end: string
+}
+
+export type PaperGateIntraday = {
+  schema_version: 'paper-gate-intraday-v1'
+  timezone: string
+  bucket_minutes: number
+  session_start: string
+  session_end: string
+  time_basis: string
+  buckets: PaperGateIntradayBucket[]
+  outside_session: {
+    before: PaperGateIntradayCounts
+    after: PaperGateIntradayCounts
+    unknown: PaperGateIntradayCounts
+  }
+}
+
 export type PaperGateCalibrationResponse = {
   status: 'success'
   days: number
@@ -2099,6 +2127,7 @@ export type PaperGateCalibrationResponse = {
   /** Subset of skipped_events. */
   cancelled_events: number
   rows: PaperGateCalibrationRow[]
+  intraday?: PaperGateIntraday
 }
 
 export type ModelPoolWorkbenchSnapshotMeta = {

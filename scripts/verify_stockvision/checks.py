@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from scripts.verify_stockvision.hygiene import (
+    ReadUnavailableError,
     collect_env_secrets,
     redact,
     redact_obj,
@@ -24,10 +25,12 @@ from scripts.verify_stockvision.hygiene import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ROOT_CHECKOUT_FALLBACK = Path("/Volumes/FireCuda/CloudCode/stockvision-cloudflare-v12")
 D1_QUERIES_PATH = Path(__file__).resolve().parent / "references" / "d1-queries.sql"
 GITHUB_REPO = "AngusRepo/stock-analyzer"
 RUNTIME_GRANT_KEY = "ml:active8:paper_runtime_approval:v1"
 REQUIRED_SCHEDULER_FIELDS = ("orphans", "missing", "retired_still_live", "parity_drift")
+VERIFY_USER_AGENT = "stockvision-verify-readback"
 TW_TZ = ZoneInfo("Asia/Taipei")
 TW_WEEKDAYS = ("一", "二", "三", "四", "五", "六", "日")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -39,10 +42,6 @@ _D1_WRITE_KEYWORD_RE = re.compile(
 )
 _FAILED_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required"})
 _IN_PROGRESS_STATUSES = frozenset({"in_progress", "queued", "waiting", "pending", "requested"})
-
-
-class ReadUnavailableError(RuntimeError):
-    """Raised when a read-only probe cannot reach or authenticate with its target."""
 
 
 class ModalUnavailableError(ReadUnavailableError):
@@ -101,7 +100,12 @@ def default_http_get(
 ) -> tuple[int, dict[str, Any]]:
     req = Request(
         url,
-        headers={"Accept": "application/json", "Cache-Control": "no-cache", **(dict(headers) if headers else {})},
+        headers={
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "User-Agent": VERIFY_USER_AGENT,
+            **(dict(headers) if headers else {}),
+        },
         method="GET",
     )
     with urlopen(req, timeout=timeout) as resp:
@@ -129,13 +133,17 @@ def _monitoring_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 def resolve_wrangler_cmd(repo_root: Path) -> list[str]:
-    wrangler_js = repo_root / "worker" / "node_modules" / "wrangler" / "bin" / "wrangler.js"
     node = shutil.which("node") or "node"
-    if wrangler_js.is_file():
-        return [node, str(wrangler_js)]
-    wrangler_bin = repo_root / "worker" / "node_modules" / ".bin" / "wrangler"
-    if wrangler_bin.exists():
-        return [str(wrangler_bin)]
+    candidates = [repo_root]
+    if ROOT_CHECKOUT_FALLBACK != repo_root:
+        candidates.append(ROOT_CHECKOUT_FALLBACK)
+    for base in candidates:
+        wrangler_js = base / "worker" / "node_modules" / "wrangler" / "bin" / "wrangler.js"
+        if wrangler_js.is_file():
+            return [node, str(wrangler_js)]
+        wrangler_bin = base / "worker" / "node_modules" / ".bin" / "wrangler"
+        if wrangler_bin.exists():
+            return [str(wrangler_bin)]
     return ["wrangler"]
 
 
@@ -441,7 +449,13 @@ def check_source_sha(
 
     mon_headers = _monitoring_headers(env)
     mon_sha = ""
-    if mon_headers.get("Authorization"):
+    if not mon_headers.get("Authorization"):
+        # N6: do not silently omit monitoring when token is unset; mark unavailable explicitly.
+        observed_shas["monitoring"] = ""
+        unavailable_units.add("monitoring")
+        unit_reasons["monitoring"] = "unavailable:no token"
+        unavailable_notes.append("monitoring:no token")
+    else:
         try:
             _, cicd_body = http_get(endpoints["monitoring_base"].rstrip("/") + "/v1/cicd/status", headers=mon_headers)
             cache["cicd_status"] = cicd_body
@@ -449,11 +463,11 @@ def check_source_sha(
                 if row.get("unit") == "monitoring":
                     mon_sha = str(row.get("live_sha") or "").strip().lower()
                     break
+            observed_shas["monitoring"] = mon_sha
         except Exception as exc:
+            observed_shas["monitoring"] = ""
             unavailable_units.add("monitoring")
             unavailable_notes.append(f"monitoring:{redact(str(exc), env=env)}")
-    if mon_sha:
-        observed_shas["monitoring"] = mon_sha
 
     snapshot = {
         "cloud_run": {
@@ -489,14 +503,20 @@ def check_source_sha(
     exp = expected_sha.strip().lower()
     for comp, sha in observed_shas.items():
         if comp in unavailable_units:
-            unit_reasons[comp] = "unavailable"
+            unit_reasons.setdefault(comp, "unavailable")
             continue
         if not sha:
             unit_reasons[comp] = "missing"
             continue
-        ok, reason = _evaluate_unit_sha_parity(
-            comp, sha, exp, repo_root=repo_root, runner=runner, env=env, cached=cache,
-        )
+        try:
+            ok, reason = _evaluate_unit_sha_parity(
+                comp, sha, exp, repo_root=repo_root, runner=runner, env=env, cached=cache,
+            )
+        except ReadUnavailableError as exc:
+            unavailable_units.add(comp)
+            unit_reasons[comp] = "unavailable"
+            unavailable_notes.append(f"{comp}:{redact(str(exc), env=env)}")
+            continue
         unit_reasons[comp] = reason
         if not ok:
             errors.append(f"{comp}={_short(sha)}:{reason}")
@@ -609,6 +629,16 @@ def check_controller(
             expected=f"100% ready + ok ({_short(exp)})",
             evidence="已證實",
         )
+    except ReadUnavailableError as exc:
+        return CheckResult(
+            index=2,
+            key="controller",
+            label="controller",
+            status="unavailable",
+            observed=redact(f"unavailable={exc}", env=env),
+            expected=f"100% ready + ok ({_short(exp)})",
+            evidence="—",
+        )
     except Exception as exc:
         return CheckResult(
             index=2,
@@ -685,6 +715,16 @@ def check_application_jobs(
             expected="inventory ok",
             evidence="已證實",
         )
+    except ReadUnavailableError as exc:
+        return CheckResult(
+            index=3,
+            key="jobs",
+            label="application jobs",
+            status="unavailable",
+            observed=redact(f"unavailable={exc}", env=env),
+            expected="inventory ok",
+            evidence="—",
+        )
     except Exception as exc:
         return CheckResult(
             index=3,
@@ -743,6 +783,16 @@ def check_modal(
             expected=_short(exp),
             evidence="已證實",
         )
+    except ReadUnavailableError as exc:
+        return CheckResult(
+            index=4,
+            key="modal",
+            label="Modal provenance",
+            status="unavailable",
+            observed=redact(f"unavailable={exc}", env=env),
+            expected=_short(exp),
+            evidence="—",
+        )
     except Exception as exc:
         return CheckResult(
             index=4,
@@ -777,26 +827,30 @@ def _read_holiday_kv(
     env: Mapping[str, str] | None = None,
     cached: dict[str, Any] | None = None,
 ) -> str:
-    """Return 'set' | 'none' | 'error' for holiday:<YYYY-MM-DD> KV key (cached per date)."""
+    """Return 'set' | 'none' | 'unavailable' for holiday:<YYYY-MM-DD> KV key (cached per date, N2)."""
     iso = day.isoformat()
     cache = cached if cached is not None else {}
     holidays: dict[str, str] = cache.setdefault("holidays", {})
     if iso in holidays:
         return holidays[iso]
     wrangler_cmd = resolve_wrangler_cmd(repo_root)
-    rc, out, err = run_readonly(
-        [*wrangler_cmd, "kv", "key", "get", "--binding=KV", "--remote", f"holiday:{iso}"],
-        tool_kind="wrangler",
-        cwd=repo_root / "worker",
-        timeout=30,
-        env=env,
-        runner=runner,
-    )
+    try:
+        rc, out, err = run_readonly(
+            [*wrangler_cmd, "kv", "key", "get", "--binding=KV", "--remote", f"holiday:{iso}"],
+            tool_kind="wrangler",
+            cwd=repo_root / "worker",
+            timeout=30,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError:
+        holidays[iso] = "unavailable"
+        return "unavailable"
     if rc == 0:
         state = "set" if out.strip() else "none"
     else:
         combined = f"{err} {out}".lower()
-        state = "none" if ("404" in combined or "not found" in combined or "could not find" in combined) else "error"
+        state = "none" if ("404" in combined or "not found" in combined or "could not find" in combined) else "unavailable"
     holidays[iso] = state
     return state
 
@@ -997,44 +1051,59 @@ def check_kv(
         except Exception as exc:
             unavailable_notes.append(f"kv-drift:{redact(str(exc), env=env)}")
 
-    # 6b. Always read holiday keys (S4/S5) & paper runtime approval pointer metadata (F3; never dump full value)
+    # 6b. Always read holiday keys (S4/S5) & paper runtime approval pointer metadata (F3/N2/S-b; never dump full value)
     today_hol = _read_holiday_kv(today, repo_root=repo_root, runner=runner, env=env, cached=cache)
     notes.append(f"holiday:{today.isoformat()}={today_hol}")
+    if today_hol == "unavailable":
+        unavailable_notes.append(f"holiday:{today.isoformat()}=unavailable")
     nxt = _next_trading_day(
         today,
         is_holiday_fn=lambda d: _read_holiday_kv(d, repo_root=repo_root, runner=runner, env=env, cached=cache) == "set",
     )
     nxt_hol = _read_holiday_kv(nxt, repo_root=repo_root, runner=runner, env=env, cached=cache)
     notes.append(f"holiday:{nxt.isoformat()}={nxt_hol}")
+    if nxt_hol == "unavailable":
+        unavailable_notes.append(f"holiday:{nxt.isoformat()}=unavailable")
 
     wrangler_cmd = resolve_wrangler_cmd(repo_root)
-    rc_g, out_g, err_g = run_readonly(
-        [*wrangler_cmd, "kv", "key", "get", "--binding=KV", "--remote", RUNTIME_GRANT_KEY],
-        tool_kind="wrangler",
-        cwd=repo_root / "worker",
-        timeout=30,
-        env=env,
-        runner=runner,
-    )
-    if rc_g == 0 and out_g.strip():
-        try:
-            parsed_grant = json.loads(out_g)
-            ver = (
-                parsed_grant.get("schema_version")
-                or parsed_grant.get("version")
-                or parsed_grant.get("release")
-                or "present"
-            )
-            notes.append(f"grant=present({ver})")
-        except Exception:
-            notes.append(f"grant=present(len={len(out_g.strip())})")
+    try:
+        rc_g, out_g, err_g = run_readonly(
+            [*wrangler_cmd, "kv", "key", "get", "--binding=KV", "--remote", RUNTIME_GRANT_KEY],
+            tool_kind="wrangler",
+            cwd=repo_root / "worker",
+            timeout=30,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError as exc:
+        unavailable_notes.append(f"grant=unavailable({redact(str(exc), env=env)})")
     else:
-        combined_g = f"{err_g} {out_g}".lower()
-        if rc_g != 0 and ("auth" in combined_g or "login" in combined_g or "unauthorized" in combined_g):
-            unavailable_notes.append("grant=unavailable")
+        if rc_g == 0 and out_g.strip():
+            try:
+                parsed_grant = json.loads(out_g)
+                ver = (
+                    parsed_grant.get("schema_version")
+                    or parsed_grant.get("version")
+                    or parsed_grant.get("release")
+                    or "present"
+                )
+                rel_id = parsed_grant.get("release_id") or parsed_grant.get("release") or ""
+                if rel_id:
+                    cache["grant_release_id"] = str(rel_id)
+                notes.append(f"grant=present({ver})")
+            except Exception:
+                notes.append(f"grant=present(len={len(out_g.strip())})")
         else:
-            notes.append("grant=absent")
-            errors.append(f"grant=absent({RUNTIME_GRANT_KEY})")
+            combined_g = f"{err_g} {out_g}".lower()
+            is_not_found = (rc_g == 0 and not out_g.strip()) or (
+                "404" in combined_g or "not found" in combined_g or "could not find" in combined_g
+            )
+            if is_not_found:
+                notes.append("grant=absent")
+                errors.append(f"grant=absent({RUNTIME_GRANT_KEY})")
+            else:
+                # S-b: 5xx / network / auth error -> unavailable, not absent FAIL
+                unavailable_notes.append(f"grant=unavailable(rc={rc_g})")
 
     evidence_ok = "已證實（監控 Worker）" if monitoring_confirmed else "已證實"
     if errors:
@@ -1086,14 +1155,25 @@ def check_scheduler(
             expected="—",
             evidence="—",
         )
-    rc, out, err = run_readonly(
-        [sys.executable, str(tool_path), "--live-gcloud"],
-        tool_kind="gcloud",
-        cwd=repo_root,
-        timeout=120,
-        env=env,
-        runner=runner,
-    )
+    try:
+        rc, out, err = run_readonly(
+            [sys.executable, str(tool_path), "--live-gcloud"],
+            tool_kind="gcloud",
+            cwd=repo_root,
+            timeout=120,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError as exc:
+        return CheckResult(
+            index=7,
+            key="scheduler",
+            label="scheduler",
+            status="unavailable",
+            observed=redact(f"unavailable={exc}", env=env),
+            expected="0 drift/orphans/missing/retired",
+            evidence="—",
+        )
     if rc != 0:
         return CheckResult(
             index=7,
@@ -1126,7 +1206,11 @@ def check_scheduler(
             expected="0 drift/orphans/missing/retired",
             evidence="已證實",
         )
-    missing_fields = [f for f in REQUIRED_SCHEDULER_FIELDS if f not in data or not isinstance(data.get(f), list)]
+    # N3: #575 outputs parity_drift as a dict (job_id -> drifts); accept list or dict and check len() == 0.
+    missing_fields = [
+        f for f in REQUIRED_SCHEDULER_FIELDS
+        if f not in data or not isinstance(data.get(f), (list, dict))
+    ]
     if missing_fields:
         return CheckResult(
             index=7,
@@ -1137,7 +1221,7 @@ def check_scheduler(
             expected="0 drift/orphans/missing/retired",
             evidence="已證實",
         )
-    bad = {field: len(data[field]) for field in REQUIRED_SCHEDULER_FIELDS if data[field]}
+    bad = {field: len(data[field]) for field in REQUIRED_SCHEDULER_FIELDS if len(data[field]) > 0}
     if bad:
         return CheckResult(
             index=7,
@@ -1160,21 +1244,114 @@ def check_scheduler(
 
 
 def _pages_verify_skipped_main_moved(cf_job: Mapping[str, Any], verify_pages_step: Mapping[str, Any] | None) -> bool:
-    """Detect Verify Pages skipped=main_moved (S2)."""
+    """Detect Verify Pages skipped / main_moved using real gh job fields (S2/S-a)."""
     if verify_pages_step is None:
         return False
-    if verify_pages_step.get("conclusion") == "skipped":
-        return True
-    if str(verify_pages_step.get("skipped") or "") == "main_moved":
-        return True
-    outputs = verify_pages_step.get("outputs")
-    if isinstance(outputs, Mapping) and str(outputs.get("skipped") or "") == "main_moved":
+    if str(verify_pages_step.get("conclusion") or "").lower() == "skipped":
         return True
     for ann in cf_job.get("annotations") or []:
         msg = str(ann.get("message") or ann if isinstance(ann, Mapping) else ann).lower()
         if "main moved" in msg and "pages" in msg:
             return True
     return False
+
+
+def _read_rollout_receipt_release_id(
+    target_sha: str,
+    *,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> str:
+    """Best-effort read-only lookup of the manual rollout receipt's release_id for check 8 (a)."""
+    if cached and cached.get("grant_release_id"):
+        return str(cached["grant_release_id"])
+    gcloud = shutil.which("gcloud") or "gcloud"
+    try:
+        rc, out, _ = run_readonly(
+            [gcloud, "storage", "cat", f"gs://stockvision-models/release-receipts/{target_sha}/current.json"],
+            tool_kind="gcloud",
+            timeout=20,
+            env=env,
+            runner=runner,
+        )
+        if rc == 0 and out.strip():
+            doc = json.loads(out)
+            rel_id = doc.get("release_id") or doc.get("attempt") or ""
+            if rel_id:
+                return str(rel_id)
+    except Exception:
+        pass
+    return "<unavailable>"
+
+
+def _collect_unit_live_shas(
+    *,
+    endpoints: Mapping[str, str],
+    http_get,
+    modal_fn: Callable[[], dict[str, Any]] | None = None,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Read live SHAs directly when check_cd runs standalone without check_source_sha (N4)."""
+    cache = cached if cached is not None else {}
+    live_shas: dict[str, str] = {}
+    try:
+        worker_health = cache.get("worker_health")
+        if worker_health is None:
+            _, worker_health = http_get(endpoints["worker_health"])
+            cache["worker_health"] = worker_health
+        sha = str(((worker_health or {}).get("provenance") or {}).get("sourceSha") or "").strip().lower()
+        if SHA40_RE.fullmatch(sha):
+            live_shas["worker"] = sha
+    except Exception:
+        pass
+    try:
+        pages_prov = cache.get("pages_prov")
+        if pages_prov is None:
+            _, pages_prov = http_get(endpoints["pages_provenance"])
+            cache["pages_prov"] = pages_prov
+        sha = str((pages_prov or {}).get("sourceSha") or "").strip().lower()
+        if SHA40_RE.fullmatch(sha):
+            live_shas["pages"] = sha
+    except Exception:
+        pass
+    try:
+        ctrl_health = cache.get("controller_health")
+        if ctrl_health is None:
+            _, ctrl_health = http_get(endpoints["controller_base"].rstrip("/") + "/health")
+            cache["controller_health"] = ctrl_health
+        sha = str(((ctrl_health or {}).get("provenance") or {}).get("sourceSha") or "").strip().lower()
+        if SHA40_RE.fullmatch(sha):
+            live_shas["cloud_run"] = sha
+    except Exception:
+        pass
+    try:
+        modal_prov = cache.get("modal_prov") or _read_modal_provenance(modal_fn=modal_fn)
+        cache["modal_prov"] = modal_prov
+        sha = str((modal_prov or {}).get("source_sha") or "").strip().lower()
+        if SHA40_RE.fullmatch(sha):
+            live_shas["modal"] = sha
+    except Exception:
+        pass
+    mon_headers = _monitoring_headers(env)
+    if mon_headers.get("Authorization"):
+        try:
+            cicd_body = cache.get("cicd_status")
+            if cicd_body is None:
+                _, cicd_body = http_get(endpoints["monitoring_base"].rstrip("/") + "/v1/cicd/status", headers=mon_headers)
+                cache["cicd_status"] = cicd_body
+            for row in (cicd_body or {}).get("units") or []:
+                if row.get("unit") == "monitoring":
+                    sha = str(row.get("live_sha") or "").strip().lower()
+                    if SHA40_RE.fullmatch(sha):
+                        live_shas["monitoring"] = sha
+                    break
+        except Exception:
+            pass
+    if live_shas:
+        cache["unit_live_shas"] = dict(live_shas)
+    return live_shas
 
 
 def _inspect_workflow_for_sha(
@@ -1185,26 +1362,37 @@ def _inspect_workflow_for_sha(
     units: Sequence[str],
     runner=subprocess.run,
     env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
 ) -> tuple[str, str, str]:
-    """Return (status, summary, run_url) for a single workflow + live SHA (F9 + S2)."""
-    rc_list, out_list, err_list = run_readonly(
-        [
-            gh, "run", "list",
-            "--repo", GITHUB_REPO,
-            "--workflow", workflow,
-            "--commit", target_sha,
-            "--limit", "5",
-            "--json", "databaseId,status,conclusion,headSha",
-        ],
-        tool_kind="gh",
-        timeout=30,
-        env=env,
-        runner=runner,
-    )
+    """Return (status, summary, run_url) for a single workflow + live SHA (F9 + S2 + S-a + check 8a)."""
+    try:
+        rc_list, out_list, err_list = run_readonly(
+            [
+                gh, "run", "list",
+                "--repo", GITHUB_REPO,
+                "--workflow", workflow,
+                "--commit", target_sha,
+                "--limit", "5",
+                "--json", "databaseId,status,conclusion,headSha",
+            ],
+            tool_kind="gh",
+            timeout=30,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError as exc:
+        return "unavailable", f"gh run list unavailable: {exc}", ""
     if rc_list != 0:
         return "unavailable", f"gh run list failed ({rc_list}): {err_list or out_list}", ""
     runs = json.loads(out_list or "[]")
     if not runs:
+        if workflow == "deploy-controller.yml":
+            rel_id = _read_rollout_receipt_release_id(target_sha, runner=runner, env=env, cached=cached)
+            return (
+                "FAIL",
+                f"沒有 CD 部署紀錄（live 由手動 new-grant rollout 部署；live={_short(target_sha)} release_id={rel_id}）",
+                "",
+            )
         return "FAIL", f"no {workflow} run for {_short(target_sha)}", ""
 
     completed_runs = [r for r in runs if str(r.get("status") or "").lower() == "completed"]
@@ -1213,13 +1401,16 @@ def _inspect_workflow_for_sha(
         return "unavailable", f"{workflow}@{_short(target_sha)} status={active_status}", ""
 
     run_id = str(completed_runs[0]["databaseId"])
-    rc_view, out_view, err_view = run_readonly(
-        [gh, "run", "view", run_id, "--repo", GITHUB_REPO, "--json", "url,jobs"],
-        tool_kind="gh",
-        timeout=30,
-        env=env,
-        runner=runner,
-    )
+    try:
+        rc_view, out_view, err_view = run_readonly(
+            [gh, "run", "view", run_id, "--repo", GITHUB_REPO, "--json", "url,jobs"],
+            tool_kind="gh",
+            timeout=30,
+            env=env,
+            runner=runner,
+        )
+    except ReadUnavailableError as exc:
+        return "unavailable", f"gh run view unavailable: {exc}", ""
     if rc_view != 0:
         return "unavailable", f"gh run view failed ({rc_view}): {err_view or out_view}", ""
 
@@ -1228,65 +1419,88 @@ def _inspect_workflow_for_sha(
     jobs = view.get("jobs") or []
     expected_job = "cloudflare" if workflow == "deploy-cloudflare.yml" else "controller"
     target_job = next((j for j in jobs if j.get("name") == expected_job), None)
-    if target_job is None:
-        return "FAIL", f"no {expected_job} job executed (possible no-op, sha={_short(target_sha)})", run_url
-    job_status = str(target_job.get("status") or "").lower()
-    if job_status and job_status in _IN_PROGRESS_STATUSES:
-        return "unavailable", f"{expected_job} job {job_status}@{_short(target_sha)}", run_url
 
-    raw_steps = list(target_job.get("steps") or [])
-    if workflow == "deploy-cloudflare.yml":
-        verify_pages_step = next((s for s in raw_steps if s.get("name") == "Verify Pages"), None)
-        pages_main_moved = _pages_verify_skipped_main_moved(target_job, verify_pages_step)
-        relevant = [
-            s for s in raw_steps
-            if str(s.get("name") or "").startswith(("Deploy ", "Verify "))
-        ]
-        failed_steps = [
+    if workflow == "deploy-controller.yml":
+        plan_job = next((j for j in jobs if j.get("name") == "plan"), None)
+        plan_steps = list((plan_job or {}).get("steps") or [])
+        refused_new_grant = any(
+            str(s.get("name") or "") == "Refuse identity-changing releases"
+            and str(s.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS
+            for s in plan_steps
+        )
+        ctl_skipped = target_job is None or str(target_job.get("conclusion") or "").lower() == "skipped"
+        if refused_new_grant or ctl_skipped:
+            rel_id = _read_rollout_receipt_release_id(target_sha, runner=runner, env=env, cached=cached)
+            return (
+                "FAIL",
+                f"沒有 CD 部署紀錄（live 由手動 new-grant rollout 部署；live={_short(target_sha)} release_id={rel_id}）",
+                run_url,
+            )
+        job_status = str(target_job.get("status") or "").lower()
+        if job_status and job_status in _IN_PROGRESS_STATUSES:
+            return "unavailable", f"controller job {job_status}@{_short(target_sha)}", run_url
+        raw_steps = list(target_job.get("steps") or [])
+        all_failed = [
             str(s.get("name"))
-            for s in relevant
+            for s in raw_steps
             if str(s.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS
         ]
-        if failed_steps:
-            return "FAIL", f"failed={','.join(failed_steps)}", run_url
-
-        executed_ok: list[str] = []
-        for s in relevant:
-            name = str(s.get("name") or "")
-            conc = str(s.get("conclusion") or "").lower()
-            if conc != "success":
-                continue
-            # S2: Deploy Pages exits 0 on main moved; only count Pages when Verify Pages succeeded and wasn't main_moved.
-            if name == "Deploy Pages":
-                if verify_pages_step is not None and str(verify_pages_step.get("conclusion") or "").lower() == "success" and not pages_main_moved:
-                    executed_ok.append(name)
-                continue
-            if name == "Verify Pages" and pages_main_moved:
-                continue
-            executed_ok.append(name)
-
-        if "pages" in units and pages_main_moved and set(units) == {"pages"}:
-            return "FAIL", f"Verify Pages skipped=main_moved (sha={_short(target_sha)})", run_url
+        if all_failed:
+            return "FAIL", f"controller failed={','.join(all_failed)}", run_url
+        relevant = [s for s in raw_steps if str(s.get("name") or "").startswith(("Rollout", "Verify"))]
+        executed_ok = [str(s.get("name")) for s in relevant if str(s.get("conclusion") or "").lower() == "success"]
         if not executed_ok:
-            reason = "Verify Pages skipped=main_moved" if pages_main_moved else "all Deploy/Verify skipped"
-            return "FAIL", f"no-op ({reason}; sha={_short(target_sha)})", run_url
+            rel_id = _read_rollout_receipt_release_id(target_sha, runner=runner, env=env, cached=cached)
+            return (
+                "FAIL",
+                f"沒有 CD 部署紀錄（live 由手動 new-grant rollout 部署；live={_short(target_sha)} release_id={rel_id}）",
+                run_url,
+            )
         return "PASS", f"{','.join(units)}@{_short(target_sha)}({len(executed_ok)} steps ok)", run_url
 
-    # deploy-controller.yml
-    relevant = [
-        s for s in raw_steps
-        if str(s.get("name") or "").startswith(("Rollout", "Verify"))
-    ]
-    failed_steps = [
+    # deploy-cloudflare.yml
+    if target_job is None:
+        return "FAIL", f"no cloudflare job executed (possible no-op, sha={_short(target_sha)})", run_url
+    job_status = str(target_job.get("status") or "").lower()
+    if job_status and job_status in _IN_PROGRESS_STATUSES:
+        return "unavailable", f"cloudflare job {job_status}@{_short(target_sha)}", run_url
+
+    raw_steps = list(target_job.get("steps") or [])
+    # S-a: report ANY failed step in the job first (e.g. Require applied D1 migrations) before main_moved/no-op logic.
+    all_failed_steps = [
         str(s.get("name"))
-        for s in relevant
+        for s in raw_steps
         if str(s.get("conclusion") or "").lower() in _FAILED_CONCLUSIONS
     ]
-    if failed_steps:
-        return "FAIL", f"controller failed={','.join(failed_steps)}", run_url
-    executed_ok = [str(s.get("name")) for s in relevant if str(s.get("conclusion") or "").lower() == "success"]
+    if all_failed_steps:
+        return "FAIL", f"failed={','.join(all_failed_steps)}", run_url
+
+    verify_pages_step = next((s for s in raw_steps if s.get("name") == "Verify Pages"), None)
+    pages_main_moved = _pages_verify_skipped_main_moved(target_job, verify_pages_step)
+    relevant = [
+        s for s in raw_steps
+        if str(s.get("name") or "").startswith(("Deploy ", "Verify "))
+    ]
+    executed_ok: list[str] = []
+    for s in relevant:
+        name = str(s.get("name") or "")
+        conc = str(s.get("conclusion") or "").lower()
+        if conc != "success":
+            continue
+        # S2: Deploy Pages exits 0 on main moved; only count Pages when Verify Pages succeeded and wasn't skipped/main_moved.
+        if name == "Deploy Pages":
+            if verify_pages_step is not None and str(verify_pages_step.get("conclusion") or "").lower() == "success" and not pages_main_moved:
+                executed_ok.append(name)
+            continue
+        if name == "Verify Pages" and pages_main_moved:
+            continue
+        executed_ok.append(name)
+
+    if "pages" in units and pages_main_moved and set(units) == {"pages"}:
+        return "FAIL", f"Verify Pages skipped=main_moved (sha={_short(target_sha)})", run_url
     if not executed_ok:
-        return "FAIL", f"controller no-op (sha={_short(target_sha)})", run_url
+        reason = "Verify Pages skipped=main_moved" if pages_main_moved else "all Deploy/Verify skipped"
+        return "FAIL", f"no-op ({reason}; sha={_short(target_sha)})", run_url
     return "PASS", f"{','.join(units)}@{_short(target_sha)}({len(executed_ok)} steps ok)", run_url
 
 
@@ -1294,11 +1508,14 @@ def check_cd(
     *,
     expected_sha: str,
     repo_root: Path = REPO_ROOT,
+    endpoints: Mapping[str, str] = DEFAULT_ENDPOINTS,
     runner=subprocess.run,
+    http_get=None,
+    modal_fn: Callable[[], dict[str, Any]] | None = None,
     env: Mapping[str, str] | None = None,
     cached: dict[str, Any] | None = None,
 ) -> CheckResult:
-    """Check #8: Verify main tip via git ls-remote and inspect the CD run that deployed each unit's live SHA (F9 + S2)."""
+    """Check #8: Verify main tip via git ls-remote and inspect the CD run that deployed each unit's live SHA (F9 + N4 + S2)."""
     gh = shutil.which("gh") or "gh"
     try:
         main_sha = resolve_origin_main_sha(repo_root, runner=runner, env=env)
@@ -1314,7 +1531,12 @@ def check_cd(
         )
 
     cache = cached if cached is not None else {}
-    live_shas: dict[str, str] = cache.get("unit_live_shas") or {}
+    live_shas: dict[str, str] = dict(cache.get("unit_live_shas") or {})
+    if not live_shas and http_get is not None:
+        # N4: standalone --checks cd (or cd before source_sha) reads live SHAs directly.
+        live_shas = _collect_unit_live_shas(
+            endpoints=endpoints, http_get=http_get, modal_fn=modal_fn, env=env, cached=cache,
+        )
 
     targets: list[tuple[str, str, list[str]]] = []
     if live_shas:
@@ -1340,7 +1562,7 @@ def check_cd(
     urls: list[str] = []
     for wf, sha, units in targets:
         st, summary, url = _inspect_workflow_for_sha(
-            gh=gh, workflow=wf, target_sha=sha, units=units, runner=runner, env=env,
+            gh=gh, workflow=wf, target_sha=sha, units=units, runner=runner, env=env, cached=cache,
         )
         statuses.append(st)
         summaries.append(summary)

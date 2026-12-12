@@ -101,7 +101,8 @@ def run_readback(
         ),
         "scheduler": lambda: check_scheduler(repo_root=repo_root, runner=runner, env=env),
         "cd": lambda: check_cd(
-            expected_sha=expected_sha, repo_root=repo_root, runner=runner, env=env, cached=cached,
+            expected_sha=expected_sha, repo_root=repo_root, endpoints=endpoints,
+            runner=runner, http_get=http_get, modal_fn=modal_fn, env=env, cached=cached,
         ),
     }
     for key in selected_checks:
@@ -125,6 +126,8 @@ def main(
         args = parse_args(argv)
         out_path = assert_firecuda_out(args.out) if args.out is not None else None
         selected = [c.strip() for c in args.checks.split(",") if c.strip()]
+        if selected == ["all"]:
+            selected = list(ALL_CHECKS)
         invalid = [c for c in selected if c not in ALL_CHECKS]
         if invalid:
             raise ValueError(f"unknown checks: {','.join(invalid)}")

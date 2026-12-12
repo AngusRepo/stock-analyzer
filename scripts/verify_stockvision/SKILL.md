@@ -35,6 +35,7 @@ description: StockVision Mac 版唯讀 prod 驗證工具（#630）：檢查 8 �
 # 同時輸出遮罩後的 JSON（--out 僅允許 /Volumes/FireCuda/ 底下路徑）
 /Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
 ```
+- 註（S-d）：`--date YYYY-MM-DD` 僅控制 KV 假日查詢日期（`holiday:<date>` 與下個交易日）；D1 盤後鏈靜默時段（`>= 21:45 TW`）永遠以當下 Asia/Taipei 實時時間判定，避免誤於盤後鏈期間查詢 prod D1。
 
 ## 輸出格式與判讀（D4）
 - 固定 6 欄表：`# | 檢查 | 結果 | 觀察值 | 預期 | 證據`。

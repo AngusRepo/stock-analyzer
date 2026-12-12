@@ -4,10 +4,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 from typing import Iterable, Mapping, Sequence
 
 FIRECUDA_PREFIX = "/Volumes/FireCuda/"
+
+
+class ReadUnavailableError(RuntimeError):
+    """Raised when a read-only CLI or probe is missing, timed out, or unreachable."""
 
 # Minimal subprocess env whitelists: start empty, copy ONLY keys needed for each CLI.
 SAFE_ENV_WHITELISTS: dict[str, tuple[str, ...]] = {
@@ -59,8 +65,24 @@ _HOST_BUCKET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}\b"), "<billing-account>"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<email>"),
     (re.compile(r"\bprojects/[A-Za-z0-9_.:-]+"), "projects/<project>"),
+    (re.compile(r"(?i)\b(projects?(?:\s+instance)?\s*)\[[^\]]+\]"), r"\1[<project>]"),
     (re.compile(r"\bnamespaces/[A-Za-z0-9_.:-]+"), "namespaces/<namespace>"),
 )
+
+_PROJECT_ENV_NAMES = ("GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT")
+
+
+def collect_env_projects(env: Mapping[str, str] | None = None) -> list[str]:
+    """Return non-empty GCP project IDs from env to mask as <project> (N5)."""
+    source = os.environ if env is None else env
+    values: set[str] = set()
+    for name in _PROJECT_ENV_NAMES:
+        val = source.get(name)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if len(stripped) >= 4:
+                values.add(stripped)
+    return sorted(values, key=len, reverse=True)
 
 
 def _tag(value: str) -> str:
@@ -146,9 +168,12 @@ def redact(
     result = _BEARER_RE.sub(lambda m: f"{m.group(1)}{_tag(m.group(2))}" if not m.group(2).startswith("<redacted:") else m.group(0), result)
     # 4. Sensitive URL query parameters
     result = _QUERY_SECRET_RE.sub(lambda m: f"{m.group(1)}{_tag(m.group(2))}" if not m.group(2).startswith("<redacted:") else m.group(0), result)
-    # 5. Hostnames, GCS buckets, GCP billing account IDs, emails, project/namespace paths
+    # 5. Hostnames, GCS buckets, GCP billing account IDs, emails, project/namespace paths, and env project IDs (N5)
     for pattern, replacement in _HOST_BUCKET_RULES:
         result = pattern.sub(replacement, result)
+    for proj in collect_env_projects(env):
+        if proj in result:
+            result = result.replace(proj, "<project>")
     # 6. Bare opaque token-like strings (preserving 40/64-char hex SHAs & snake_case SQL identifiers)
     result = _BARE_TOKEN_RE.sub(_redact_bare_token, result)
     return result
@@ -204,15 +229,27 @@ def run_readonly(
     whitelist = SAFE_ENV_WHITELISTS[tool_kind]
     assert_no_secret_in_argv(argv, env=env, extra_secrets=extra_secrets)
     child_env = safe_env(whitelist, env=env, extra=extra_env)
-    proc = runner(
-        list(argv),
-        cwd=str(cwd) if cwd is not None else None,
-        env=child_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=timeout,
-    )
+    if tool_kind == "gcloud":
+        cur_py = child_env.get("CLOUDSDK_PYTHON", "")
+        if not cur_py or (Path(cur_py).is_absolute() and not Path(cur_py).exists()):
+            py = shutil.which("python3.12") or sys.executable
+            if py:
+                child_env["CLOUDSDK_PYTHON"] = py
+    try:
+        proc = runner(
+            list(argv),
+            cwd=str(cwd) if cwd is not None else None,
+            env=child_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        cmd_name = str(argv[0]) if argv else tool_kind
+        raise ReadUnavailableError(
+            redact(f"{cmd_name} unavailable: {exc}", extra_secrets=extra_secrets, env=env)
+        ) from exc
     stdout = redact(proc.stdout or "", extra_secrets=extra_secrets, env=env) if redact_stdout else (proc.stdout or "")
     stderr = redact(proc.stderr or "", extra_secrets=extra_secrets, env=env)
     return int(proc.returncode), stdout, stderr

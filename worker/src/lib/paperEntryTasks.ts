@@ -12,7 +12,7 @@ import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4TargetExecutionDeci
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, resolveSltpForRegime } from './tradingConfig'
+import { executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, resolveSltpForRegime } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
 import { executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -529,10 +529,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // PAPER-EXEC-FILL-GAP E1/E3: one entry deadline and one set of quote ages from trading:config, read once per tick.
   const entryDeadlineMs = l4EntryDeadlineMs(today, cfg)
   const quoteMaxAgeMs = executionQuoteMaxAgeMs(cfg)
+  const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
   if (paperSwingOwner) {
     // L4-FILL-WINDOW-EXTEND: the assessor asks for the deadline only once a signal's recovery window has passed.
     const assess = createSwingEntryAssessor(env,today,cfg.position.strongBreakoutMaxEntryChasePct,
-      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal},async (pending,plan) => {
+      {entryDeadlineMs,quoteMaxAgeMs:quoteMaxAgeMs.signal,secondWaitingDeadlineFill},async (pending,plan) => {
       if (!plan.execution_review || planIdFromWatchPoints(pending.watch_points) !== plan.plan_id) return null
       const continuation = await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum)
       return continuation && continuation.remainingShares > 0 ? continuation.continuationUntilMs : null
@@ -550,6 +551,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         status:a.action,reason:a.reason,detail:{owner:SWING_POLICY_VERSION,signal:a,
           bar_source:receipt.barSource,bar_error:receipt.barError,
           ...(receipt.barDiagnostics?{bar_diagnostics:receipt.barDiagnostics}:{}),
+          deadline_fill:receipt.deadlineFill ?? {eligible:false,reason:secondWaitingDeadlineFill?'not_evaluated':'deadline_fill_disabled'},
           s12_role:'not_in_entry_path',paper_only:true},
         pendingRunId,source:SWING_POLICY_VERSION,
       })
@@ -1601,7 +1603,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       recordExecutionNote(pending.symbol, 'or15_price_plan', 'or15_unified_execution_plan', JSON.stringify(or15PricePlan))
     }
     const swingAssessment = swingSidecars.get(pending.symbol)
-    const swingAuthorization = paperSwingOwner ? swingExecutionAuthorization(swingAssessment) : null
+    const swingAuthorization = paperSwingOwner ? swingExecutionAuthorization(swingAssessment, entryDeadlineMs) : null
     const swingMaxBuyPrice = swingAuthorization?.maxBuyPrice ?? null
     const or15QuoteAboveStructure = paperSwingOwner ? swingAssessment?.action === 'pass' : or15Assessment?.action === 'pass' &&
       or15Assessment.orHigh != null && or15Assessment.vwap != null &&
@@ -1838,7 +1840,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     const fillPriceOverride = fill.fillPrice
 
-    if (!cfg.l4Distribution && await hasFilledBuyToday(env, pending.symbol, today)) {
+    if ((!cfg.l4Distribution || swingAuthorization?.triggerKind === 'deadline_second_waiting') && await hasFilledBuyToday(env, pending.symbol, today)) {
       console.log(`[Intraday] ${pending.symbol}: already filled today, removing stale pending buy`)
       recordExecutionEvent(pending.symbol, 'filled', 'already_filled_today')
       stateChanged = true

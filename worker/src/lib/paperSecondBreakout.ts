@@ -1,7 +1,8 @@
 import { assessAtrOnce, type AtrOnceEvidence } from './paperAtrOnce'
-import { assessSwingEntry, type SwingEntryInput, type SwingEntryDecision } from './paperSwingPolicy'
+import { assessSwingEntry, SWING_POLICY_VERSION, type SwingEntryInput, type SwingEntryDecision } from './paperSwingPolicy'
 
 export const SECOND_BREAKOUT_POLICY = 'atr5-sma-second-breakout-s-v2' as const
+export const SECOND_WAITING_DEADLINE_POLICY = 'second-waiting-deadline-fill-v1' as const
 export const SECOND_BREAKOUT_EFFECTIVE_DATE = '2026-10-15'
 const MIN = 60_000
 export const secondMomentumPasses = (delta:number, atr5:number) => delta > 1.5*atr5 + 1e-10
@@ -16,6 +17,7 @@ export type SecondBreakoutEvidence = Omit<AtrOnceEvidence, 'policy'|'status'> & 
   firstDelta?: number; firstThreshold?: number; priorHigh?: number; triggerMs?: number;
   triggerKind?: 'first'|'second'; signals: SecondBreakoutSignal[];
   authorization?: SwingEntryDecision;
+  deadlineAuthorization?: SwingEntryDecision;
 }
 export function secondBreakoutEnabled(date: string) { return date >= SECOND_BREAKOUT_EFFECTIVE_DATE }
 /**
@@ -120,4 +122,118 @@ export function recoverSecondBreakout(evidence:SecondBreakoutEvidence,input:{now
     !conditions.quote?'swing_fresh_execution_quote_missing':!conditions.buy_limit?'swing_buy_at_limit':!conditions.chase?'swing_chase_limit':'swing_saved_signal_recovery'
   return {...saved,atrOnce:evidence,conditions,quotePrice:input.price,quoteObservedAtMs:input.observedAtMs,assessedAtMs:input.nowMs,
     action:reason==='swing_saved_signal_recovery'?'pass':'defer',reason}
+}
+
+/** #603 Phase 1-B (#644): one-minute deadline window [entryDeadlineMs, min(entryDeadlineMs+60s, 13:21)). */
+export function secondWaitingDeadlineWindow(date: string, entryDeadlineMs: number | null): { signalMs: number; submitUntilMs: number } | null {
+  const open = Date.parse(date + 'T09:00:00+08:00')
+  const cutoff = Date.parse(date + 'T13:21:00+08:00')
+  if (entryDeadlineMs == null || !Number.isFinite(entryDeadlineMs) || !Number.isFinite(open) || !Number.isFinite(cutoff)) return null
+  if (entryDeadlineMs <= open || entryDeadlineMs >= cutoff) return null
+  const submitUntilMs = Math.min(entryDeadlineMs + MIN, cutoff)
+  return submitUntilMs > entryDeadlineMs ? { signalMs: entryDeadlineMs, submitUntilMs } : null
+}
+
+/**
+ * #603 Phase 1-B (#644): authorize a one-shot deadline limit fill ONLY for `weak_waiting` candidates
+ * that already passed OR15+VWAP+RS (`Number.isFinite(firstSignalMs)`). `no_first_signal` (`waiting`) is never eligible.
+ */
+export function authorizeSecondWaitingDeadline(input: SwingEntryInput, evidence: SecondBreakoutEvidence): SwingEntryDecision {
+  const defer = (reason: string, conditions: Record<string, boolean | null> = {}, detail: Partial<SwingEntryDecision> = {}): SwingEntryDecision => ({
+    action: 'defer', reason, policy: SWING_POLICY_VERSION, atrOnce: evidence, conditions, assessedAtMs: input.nowMs, ...detail,
+  })
+  if (evidence.policy !== SECOND_BREAKOUT_POLICY || evidence.status !== 'weak_waiting' || !Number.isFinite(evidence.firstSignalMs)) {
+    return defer(evidence.status === 'waiting' ? 'deadline_not_second_waiting' : 'deadline_ineligible_status', { second_waiting_deadline: false })
+  }
+  const win = secondWaitingDeadlineWindow(input.tradeDate, input.entryDeadlineMs)
+  if (!win || !Number.isFinite(input.nowMs) || input.nowMs < win.signalMs || input.nowMs >= win.submitUntilMs) {
+    return defer(win && Number.isFinite(input.nowMs) && input.nowMs < win.signalMs ? 'deadline_window_not_open' : 'deadline_window_closed',
+      { window: false, second_waiting_deadline: false })
+  }
+  if (!input.planReady || !input.candidateAllowed) return defer('swing_plan_not_authorized', { plan: false, window: true })
+  if (input.boughtToday || input.alreadyHeld) return defer('swing_existing_position_or_daily_fill', { plan: true, position: false, window: true })
+
+  const open = Date.parse(input.tradeDate + 'T09:00:00+08:00')
+  const orBars = input.bars.map(b => ({ ...b, startMs: b.startMs - (input.label === 'end' ? MIN : 0) }))
+    .filter(b => b.startMs >= open && b.startMs < open + 15 * MIN)
+  const orHigh = input.orRange?.high ?? (orBars.length > 0 ? Math.max(...orBars.map(b => b.high)) : NaN)
+  const orLow = input.orRange?.low ?? (orBars.length > 0 ? Math.min(...orBars.map(b => b.low)) : NaN)
+  if (![orHigh, orLow, input.maxBuyPrice, input.limitUp].every(v => Number.isFinite(v) && v > 0)) {
+    return defer('swing_price_contract_missing', { plan: true, position: true, window: true })
+  }
+  const detail: Partial<SwingEntryDecision> = {
+    signalMs: win.signalMs, orHigh, orLow, maxBuyPrice: input.maxBuyPrice, limitUp: input.limitUp,
+    quotePrice: input.quote.price, quoteObservedAtMs: input.quote.observedAtMs,
+  }
+  if (orHigh >= input.limitUp) return defer('swing_opening_range_at_limit', { plan: true, position: true, window: true, opening_limit: false }, detail)
+
+  const quoteOk = Number.isFinite(input.quote.price) && input.quote.price > 0
+    && Number.isFinite(input.quote.observedAtMs)
+    && input.quote.observedAtMs <= input.nowMs
+    && input.nowMs - input.quote.observedAtMs <= input.quoteMaxAgeMs
+  const buyLimitOk = Number.isFinite(input.quote.price) && input.quote.price > 0 ? input.quote.price < input.limitUp : null
+  const chaseOk = Number.isFinite(input.quote.price) && input.quote.price > 0 ? input.quote.price <= input.maxBuyPrice : null
+  const conditions: Record<string, boolean | null> = {
+    plan: true, position: true, window: true, opening_limit: true,
+    quote: quoteOk, buy_limit: buyLimitOk, chase: chaseOk, atr_once: false, second_waiting_deadline: true,
+  }
+  if (!quoteOk) return defer('swing_fresh_execution_quote_missing', conditions, detail)
+  if (!buyLimitOk) return defer('swing_buy_at_limit', conditions, detail)
+  if (!chaseOk) return defer('swing_chase_limit', conditions, detail)
+  return {
+    action: 'pass',
+    reason: 'swing_second_waiting_deadline_fill',
+    policy: SWING_POLICY_VERSION,
+    recoveryPolicy: SECOND_WAITING_DEADLINE_POLICY,
+    signalKey: `${input.tradeDate}:deadline`,
+    signalMs: win.signalMs,
+    submitUntilMs: win.submitUntilMs,
+    orHigh,
+    orLow,
+    maxBuyPrice: input.maxBuyPrice,
+    limitUp: input.limitUp,
+    quotePrice: input.quote.price,
+    quoteObservedAtMs: input.quote.observedAtMs,
+    assessedAtMs: input.nowMs,
+    atrOnce: evidence,
+    conditions,
+  }
+}
+
+/** Re-check plan, time window, quote freshness, limit-up and maxBuyPrice on a latched deadline authorization. */
+export function recoverSecondWaitingDeadline(
+  evidence: SecondBreakoutEvidence,
+  input: { nowMs: number; price: number; observedAtMs: number; planReady: boolean; candidateAllowed: boolean; quoteMaxAgeMs: number },
+): SwingEntryDecision | null {
+  const saved = evidence.deadlineAuthorization
+  if (!saved || evidence.policy !== SECOND_BREAKOUT_POLICY || evidence.status !== 'weak_waiting'
+    || !Number.isFinite(evidence.firstSignalMs) || saved.recoveryPolicy !== SECOND_WAITING_DEADLINE_POLICY) return null
+  const conditions: Record<string, boolean | null> = {
+    ...saved.conditions,
+    plan: input.planReady && input.candidateAllowed,
+    position: null,
+    window: Number.isFinite(input.nowMs) && input.nowMs >= saved.signalMs! && input.nowMs < saved.submitUntilMs!,
+    quote: Number.isFinite(input.price) && input.price > 0 && Number.isFinite(input.observedAtMs)
+      && input.observedAtMs <= input.nowMs && input.nowMs - input.observedAtMs <= input.quoteMaxAgeMs,
+    buy_limit: Number.isFinite(input.price) && input.price > 0 ? input.price < saved.limitUp! : null,
+    chase: Number.isFinite(input.price) && input.price > 0 ? input.price <= saved.maxBuyPrice! : null,
+    atr_once: false,
+    second_waiting_deadline: true,
+  }
+  const reason = !conditions.plan ? 'swing_plan_not_authorized'
+    : !conditions.window ? 'swing_recovery_expired'
+    : !conditions.quote ? 'swing_fresh_execution_quote_missing'
+    : !conditions.buy_limit ? 'swing_buy_at_limit'
+    : !conditions.chase ? 'swing_chase_limit'
+    : 'swing_second_waiting_deadline_fill'
+  return {
+    ...saved,
+    atrOnce: evidence,
+    conditions,
+    quotePrice: input.price,
+    quoteObservedAtMs: input.observedAtMs,
+    assessedAtMs: input.nowMs,
+    action: reason === 'swing_second_waiting_deadline_fill' ? 'pass' : 'defer',
+    reason,
+  }
 }

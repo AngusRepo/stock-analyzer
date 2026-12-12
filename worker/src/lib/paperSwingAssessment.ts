@@ -5,8 +5,8 @@ import { assessSwingEntry, SWING_POLICY_VERSION, SWING_LAST_ENTRY_MINUTE_FROM_OP
 import { loadSwingMinuteBars, loadOr15ResearchSessionBars, loadAtrTickWarmupBars, type SwingBarDiagnostics } from './s12RuntimeBars'
 import { assessAtrOnce, applyAtrOnce, previousAtrTR } from './paperAtrOnce'
 import { readAtrOnce, latchAtrOnce } from './paperAtrOnceState'
-import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, secondBreakoutEnabled, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
-import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
+import { assessSecondBreakout, authorizeSecondBreakout, authorizeSecondWaitingDeadline, recoverSecondBreakout, recoverSecondWaitingDeadline, recoveryDeadline, secondBreakoutEnabled, secondWaitingDeadlineWindow, SECOND_BREAKOUT_POLICY, type SecondBreakoutEvidence } from './paperSecondBreakout'
+import { readSecondBreakout, latchSecondBreakout, authorizeLatchedSecondBreakout, latchDeadlineAuthorization, secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { openingRangeObservation, readOrRange, latchOrRange, type OrRangeLatch, type OrRangeChange } from './paperOrRangeState'
 import { paperExecutionNow, paperAccountId } from './paperExecutionScope'
 import { intradayQuoteObservedAtMs } from './executionBookTiming'
@@ -21,14 +21,16 @@ import { resolveTwEquityPriceBand } from './twEquityMarketContract'
 
 export interface SwingAssessmentReceipt { assessment: SwingEntryDecision; barSource: string; barError: string | null
   /** KBAR-DIAG-1208: set only on rounds that read the symbol's minute bars. */
-  barDiagnostics?: SwingBarDiagnostics | null }
+  barDiagnostics?: SwingBarDiagnostics | null
+  /** #603 Phase 1-B (#644): deadline fill eligibility and reason for intraday_technical_decision audit. */
+  deadlineFill?: { eligible: boolean; reason: string } }
 type L4ExecutionPlan = NonNullable<Awaited<ReturnType<typeof readL4PortfolioPlan>>>
 
 /** Signal evidence is independent of account valuation and executable-book availability. */
 // PAPER-EXEC-FILL-GAP: execution.entryDeadlineMs = l4EntryDeadlineMs(cfg) (E1), execution.quoteMaxAgeMs =
 // executionQuoteMaxAgeMs(cfg).signal (E3); both read once from trading:config by the caller.
 export function createSwingEntryAssessor(env: Bindings, today: string, maxChasePct: number,
-  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number },
+  execution: { entryDeadlineMs: number; quoteMaxAgeMs: number; secondWaitingDeadlineFill?: boolean },
   continuationUntil?: (pending: PendingBuy, plan: L4ExecutionPlan) => Promise<number | null>) {
   let swingBenchmark: Promise<{bars: Awaited<ReturnType<typeof loadSwingMinuteBars>>; closes: Awaited<ReturnType<typeof loadMarketPriceHistoryBySymbols>>}> | undefined
   return async (pending: PendingBuy, price: number, currentOhlc?: IntradayOHLC | null): Promise<SwingAssessmentReceipt> => {
@@ -38,6 +40,10 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
         const useSecond=secondBreakoutEnabled(today)
         const db=paperDomainDatabase(env), account=paperAccountId()
         const savedSecond=useSecond?await readSecondBreakout(db,account,today,pending.symbol):null
+        const nowMs=paperExecutionNow()
+        const deadlineFillEnabled=execution.secondWaitingDeadlineFill===true
+        const deadlineWindow=secondWaitingDeadlineWindow(today,execution.entryDeadlineMs)
+        const inDeadlineMinute=Boolean(deadlineFillEnabled && deadlineWindow && nowMs>=deadlineWindow.signalMs && nowMs<deadlineWindow.submitUntilMs)
         // R14: a passed signal latched without authorization may still be authorized, once, before its deadline
         // (E1: the entry deadline); within the original 30 minutes it bypasses the bar-minute gate (lateBypass below).
         const lateAuthorization=secondBreakoutLateAuthorizationOpen(savedSecond,today,paperExecutionNow(),execution.entryDeadlineMs)
@@ -53,18 +59,35 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             planReady:Boolean(plan?.execution_review),candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
             continuationUntilMs,quoteMaxAgeMs:execution.quoteMaxAgeMs})
             ?? {action:'defer' as const,reason:'swing_recovery_not_observed_live',policy:SWING_POLICY_VERSION,atrOnce:savedSecond}
-          return {assessment,barSource:'saved_signal',barError:null}
+          return {assessment,barSource:'saved_signal',barError:null,deadlineFill:{eligible:false,reason:'already_passed'}}
+        }
+        // #603 Phase 1-B (#644): once a deadline authorization is latched on weak_waiting, subsequent rounds inside
+        // its window (and the shared rotation-gate assessor) read the latch directly without re-latching.
+        if(execution.secondWaitingDeadlineFill!==false && savedSecond?.status==='weak_waiting' && savedSecond.deadlineAuthorization
+          && nowMs>=savedSecond.deadlineAuthorization.signalMs! && nowMs<savedSecond.deadlineAuthorization.submitUntilMs!) {
+          const observedAtMs=intradayQuoteObservedAtMs(currentOhlc,nowMs)
+          const plan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+          const pendingPlanId=planIdFromWatchPoints(pending.watch_points)
+          const planWantsSymbol=Boolean(pendingPlanId) && (!plan?.execution_review
+            || (pendingPlanId===plan.plan_id && Number(plan.execution_review.weights?.[pending.symbol] ?? 0)>0))
+          const recovered=recoverSecondWaitingDeadline(savedSecond,{nowMs,price,observedAtMs,
+            planReady:Boolean(plan?.execution_review),candidateAllowed:planWantsSymbol,quoteMaxAgeMs:execution.quoteMaxAgeMs})
+          if(recovered) return {assessment:recovered,barSource:'saved_signal',barError:null,
+            deadlineFill:{eligible:recovered.action==='pass',reason:recovered.reason}}
         }
         const sinceOpen=paperExecutionNow()-Date.parse(today+'T09:00:00+08:00')
         // PAPER-EXEC-FILL-GAP E1: the bar-minute bypass covers the original 30-minute recovery only; a late authorization
         // after that (up to the entry deadline) waits for the bar minute, so each latched symbol re-reads bars once per 5 minutes.
         const lateBypass=lateAuthorization && paperExecutionNow()<recoveryDeadline(today,savedSecond!.triggerMs!,null)
         if(!lateBypass && (sinceOpen<20*60000 || sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000 || sinceOpen%(5*60000)>=60000)) {
-          const reason=sinceOpen<20*60000?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
-          let assessment:SwingEntryDecision={action:'defer',reason,policy:SWING_POLICY_VERSION,conditions:{window:false}}
-          const atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
-          if(atr) assessment=applyAtrOnce(assessment,atr)
-          return {assessment,barSource:'unavailable',barError:null}
+          if(!inDeadlineMinute || savedSecond?.status!=='weak_waiting' || !Number.isFinite(savedSecond.firstSignalMs)) {
+            const reason=sinceOpen<20*60000?'swing_entry_window_not_open':sinceOpen>=(SWING_LAST_ENTRY_MINUTE_FROM_OPEN+1)*60000?'swing_entry_window_closed':'swing_waiting_next_bar'
+            let assessment:SwingEntryDecision={action:'defer',reason,policy:SWING_POLICY_VERSION,conditions:{window:false}}
+            const atr=useSecond?savedSecond:await readAtrOnce(db,account,today,pending.symbol)
+            if(atr) assessment=applyAtrOnce(assessment,atr)
+            return {assessment,barSource:'unavailable',barError:null,
+              deadlineFill:{eligible:false,reason:deadlineFillEnabled?reason:'deadline_fill_disabled'}}
+          }
         }
         swingBenchmark ??= Promise.all([loadSwingMinuteBars(env,'0050',today),
           loadMarketPriceHistoryBySymbols(env,['0050'],{beforeDate:today,rowsPerSymbol:60,requireQuerySuccess:true})])
@@ -96,14 +119,16 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           && b.startMs<Date.parse(today+'T09:15:00+08:00')).map(b=>b.high))
         const reference=Number(currentOhlc?.referencePrice ?? (await loadPreviousMarketCloseBySymbols(env,[pending.symbol],today)).get(pending.symbol)?.close)
         const maxBuyPrice=normalizeTwLimitPrice(orHigh*(1+maxChasePct),'buy')
+        const activePlan=dailyPlanOwner(env)?await readL4PortfolioPlan(env):null
+        const pendingPlanId=planIdFromWatchPoints(pending.watch_points)
         const swingInput={tradeDate:today,nowMs:paperExecutionNow(),label:'start' as const,bars:minute.bars,
           benchmarkBars:benchmark.bars.bars,previousClose:reference,
           benchmarkPreviousClose:Number(benchmark.closes.find(r=>r.date===previousSession)?.close),
           benchmarkPriorCloses:benchmark.closes.map(r=>({date:r.date,close:Number(r.close)})),previousSession,
           quote:{price,observedAtMs:intradayQuoteObservedAtMs(currentOhlc,paperExecutionNow())},
           limitUp:resolveTwEquityPriceBand(reference).limitUp ?? NaN,maxBuyPrice,
-          boughtToday:false,alreadyHeld:false,planReady:dailyPlanOwner(env)&&Boolean((await readL4PortfolioPlan(env))?.execution_review),
-          candidateAllowed:Boolean(planIdFromWatchPoints(pending.watch_points)),
+          boughtToday:false,alreadyHeld:false,planReady:Boolean(activePlan?.execution_review),
+          candidateAllowed:Boolean(pendingPlanId),
           orRange:orLatch?{high:orLatch.orHigh,low:orLatch.orLow}:undefined,
           quoteMaxAgeMs:execution.quoteMaxAgeMs,entryDeadlineMs:execution.entryDeadlineMs}
         let assessment=assessSwingEntry(swingInput)
@@ -151,6 +176,47 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
           assessment=recoverSecondBreakout(atr as SecondBreakoutEvidence,{nowMs:swingInput.nowMs,price,observedAtMs:swingInput.quote.observedAtMs,planReady:swingInput.planReady,candidateAllowed:swingInput.candidateAllowed,quoteMaxAgeMs:execution.quoteMaxAgeMs})
             ?? {...assessment,action:'defer',reason:'swing_recovery_not_observed_live'}
         }
+        let deadlineFill: { eligible: boolean; reason: string }
+        if (!deadlineFillEnabled) {
+          deadlineFill = { eligible: false, reason: 'deadline_fill_disabled' }
+        } else if (!inDeadlineMinute) {
+          deadlineFill = { eligible: false, reason: deadlineWindow && nowMs < deadlineWindow.signalMs ? 'before_deadline_window' : 'outside_deadline_window' }
+        } else if (atr?.policy !== SECOND_BREAKOUT_POLICY) {
+          deadlineFill = { eligible: false, reason: 'second_breakout_disabled' }
+        } else if (atr.status === 'passed') {
+          deadlineFill = { eligible: false, reason: 'already_passed' }
+        } else if (atr.status !== 'weak_waiting' || !Number.isFinite(atr.firstSignalMs)) {
+          deadlineFill = { eligible: false, reason: 'not_second_waiting' }
+        } else {
+          const planWantsSymbol = Boolean(pendingPlanId) && (!activePlan?.execution_review
+            || (pendingPlanId === activePlan.plan_id && Number(activePlan.execution_review.weights?.[pending.symbol] ?? 0) > 0))
+          const deadlineEvidence = atr as SecondBreakoutEvidence
+          if (deadlineEvidence.deadlineAuthorization) {
+            const recovered = recoverSecondWaitingDeadline(deadlineEvidence, {
+              nowMs: swingInput.nowMs, price, observedAtMs: swingInput.quote.observedAtMs,
+              planReady: swingInput.planReady, candidateAllowed: planWantsSymbol, quoteMaxAgeMs: execution.quoteMaxAgeMs,
+            })
+            if (recovered) {
+              assessment = recovered
+              deadlineFill = { eligible: recovered.action === 'pass', reason: recovered.reason }
+            } else {
+              deadlineFill = { eligible: false, reason: 'deadline_authorization_invalid' }
+            }
+          } else {
+            const candidateAuth = authorizeSecondWaitingDeadline({ ...swingInput, candidateAllowed: planWantsSymbol }, deadlineEvidence)
+            if (candidateAuth.action === 'pass') {
+              atr = await latchDeadlineAuthorization(db, account, today, pending.symbol, candidateAuth)
+              assessment = recoverSecondWaitingDeadline(atr as SecondBreakoutEvidence, {
+                nowMs: swingInput.nowMs, price, observedAtMs: swingInput.quote.observedAtMs,
+                planReady: swingInput.planReady, candidateAllowed: planWantsSymbol, quoteMaxAgeMs: execution.quoteMaxAgeMs,
+              }) ?? { ...assessment, action: 'defer', reason: 'swing_deadline_authorization_unavailable' }
+              deadlineFill = { eligible: assessment.action === 'pass', reason: assessment.reason }
+            } else {
+              assessment = candidateAuth
+              deadlineFill = { eligible: false, reason: candidateAuth.reason }
+            }
+          }
+        }
         // Latch evidence travels with the decision into paper_execution_events.
         assessment={...assessment,orRangeChange:orChange,orRangeComputed:computedRange,
           ...('skip' in observed?{orRangeSkip:observed.skip}:{}),
@@ -158,10 +224,11 @@ export function createSwingEntryAssessor(env: Bindings, today: string, maxChaseP
             orRangeRevisions:orLatch.revisions.length,orRangeSubscribedAt:orLatch.subscribedAt}:{})}
         // This sidecar receives placeholders for position state; the allocator/intent gate owns that check.
         if (assessment.conditions) assessment.conditions.position = null
-        return {assessment,barSource:minute.source,barError,barDiagnostics:barDiagnostics.current}
+        return {assessment,barSource:minute.source,barError,barDiagnostics:barDiagnostics.current,deadlineFill}
     } catch (error) {
       return {assessment:{action:'defer',reason:'or15_market_data_unavailable',policy:SWING_POLICY_VERSION},
-        barSource:'unavailable',barError:String(error),barDiagnostics:barDiagnostics.current}
+        barSource:'unavailable',barError:String(error),barDiagnostics:barDiagnostics.current,
+        deadlineFill:{eligible:false,reason:'or15_market_data_unavailable'}}
     }
   }
 }

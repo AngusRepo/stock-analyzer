@@ -1,4 +1,4 @@
-import { paperExecutionDate } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 /**
  * postExit.ts - Post-exit discipline and candidate re-rank
  *
@@ -14,16 +14,14 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  DEFAULT_COOLDOWN_DAYS,
+  resolveCooldownDays,
+  type CooldownDaysConfig,
+  type PostExitCooldownCategory,
+} from './tradingConfig'
 
-export type ExitReasonCategory =
-  | 'HardStop'
-  | 'InitStop'
-  | 'TrailStop'
-  | 'ML_SELL'
-  | 'TP1'
-  | 'TP2'
-  | 'TimeStop'
-  | 'Unknown'
+export type ExitReasonCategory = PostExitCooldownCategory
 
 export interface PostExitContext {
   env: Bindings
@@ -43,19 +41,11 @@ export interface PostExitOutcome {
   reason?: string
 }
 
-export const COOLDOWN_DAYS: Record<ExitReasonCategory, number> = {
-  HardStop: 5,
-  InitStop: 3,
-  TrailStop: 1,
-  ML_SELL: 2,
-  TP1: 0,
-  TP2: 0,
-  TimeStop: 1,
-  Unknown: 1,
-}
+export const COOLDOWN_DAYS: Readonly<Record<ExitReasonCategory, number>> = DEFAULT_COOLDOWN_DAYS
 
 const TRADING_DAY_SECONDS = Math.round(1.5 * 86400)
-const cooldownKey = (symbol: string) => `paper:cooldown:${symbol}`
+const COOLDOWN_PREFIX = 'paper:cooldown:'
+const cooldownKey = (symbol: string) => `${COOLDOWN_PREFIX}${symbol}`
 const stopDayFreezeKey = (today: string) => `paper:stop_day_freeze:${today}`
 
 export function classifyExitReason(raw: string): ExitReasonCategory {
@@ -64,6 +54,8 @@ export function classifyExitReason(raw: string): ExitReasonCategory {
   if (/InitStop|ATR 初始停損|initial\s*stop/i.test(s)) return 'InitStop'
   if (/TrailStop|Trailing Stop|移動停損|trailing/i.test(s)) return 'TrailStop'
   if (/ML[_\s-]*SELL|ML 賣出/i.test(s)) return 'ML_SELL'
+  if (/\[L4Target\]|l4[\s_-]*rotation|l4[\s_-]*rebalance|\brebalance\b/i.test(s)) return 'ModelRebalance'
+  if (/swing[_\s-]*ehat[_\s-]*decay|\behat[_\s-]*decay\b/i.test(s)) return 'EhatDecay'
   if (/TP1|部分停利|partial/i.test(s)) return 'TP1'
   if (/TP2|全部停利|target2/i.test(s)) return 'TP2'
   if (/TimeStop|時間停損|max[_\s-]*hold/i.test(s)) return 'TimeStop'
@@ -74,8 +66,12 @@ export async function setCooldown(
   kv: KVNamespace,
   symbol: string,
   category: ExitReasonCategory,
+  cooldownDaysOverride?: CooldownDaysConfig,
 ): Promise<number> {
-  const days = COOLDOWN_DAYS[category] ?? 1
+  const table = resolveCooldownDays(
+    cooldownDaysOverride !== undefined ? { position: { cooldownDays: cooldownDaysOverride } as any } : undefined,
+  )
+  const days = table[category] ?? 1
   if (days <= 0) return 0
   const ttl = days * TRADING_DAY_SECONDS
   const payload = {
@@ -90,6 +86,32 @@ export async function setCooldown(
     console.warn(`[PostExit] setCooldown(${symbol}) failed:`, error)
   }
   return days
+}
+
+/** #601: list all symbols currently on active post-exit cooldown in KV (used by captureL4AccountContext -> forbidden_buys). */
+export async function listActiveCooldownSymbols(kv: KVNamespace): Promise<string[]> {
+  if (typeof (kv as any)?.list !== 'function') return []
+  const nowMs = paperExecutionNow()
+  const symbols = new Set<string>()
+  let cursor: string | undefined
+  try {
+    for (let page = 0; page < 50; page++) {
+      const listed: any = await kv.list({ prefix: COOLDOWN_PREFIX, ...(cursor ? { cursor } : {}) })
+      for (const key of listed?.keys ?? []) {
+        if (typeof key?.expiration === 'number' && Number.isFinite(key.expiration) && key.expiration * 1000 <= nowMs) continue
+        const name = String(key?.name ?? '')
+        if (!name.startsWith(COOLDOWN_PREFIX)) continue
+        const sym = name.slice(COOLDOWN_PREFIX.length).trim()
+        if (sym) symbols.add(sym)
+      }
+      if (!listed || listed.list_complete || !listed.cursor) break
+      cursor = listed.cursor
+    }
+  } catch (error) {
+    console.warn('[PostExit] listActiveCooldownSymbols failed:', error)
+    return []
+  }
+  return [...symbols].sort()
 }
 
 export async function filterOutCooldowns(
@@ -149,6 +171,7 @@ export async function onPostExit(
   opts: {
     enableRerank?: boolean
     maxPositions: number
+    cooldownDays?: CooldownDaysConfig
   },
 ): Promise<PostExitOutcome> {
   const category = classifyExitReason(ctx.exitReason)
@@ -161,7 +184,7 @@ export async function onPostExit(
     rerank_queued: false,
   }
 
-  outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category)
+  outcome.cooldown_days = await setCooldown(ctx.env.KV, ctx.soldSymbol, category, opts.cooldownDays)
 
   if (category === 'HardStop' || category === 'InitStop') {
     await markStopDayFreeze(ctx.env.KV, ctx.today, ctx.soldSymbol, category)

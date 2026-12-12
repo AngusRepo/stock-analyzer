@@ -12,10 +12,10 @@ gate with median ADTV: 421 -> 632 names that day) and passed explicitly.
 
 Only rows still NULL from --since on are written, so producer-written rows are never touched and a
 rerun is idempotent. Prod write: dry-run by default (writes plan.json and backfill.sql to --out);
---execute needs Wei's go, runs through wrangler like tools/d1/migrations.py, and reads the rows back.
+--execute needs Wei's go, runs through wrangler like scripts/d1/migrations.py, and reads the rows back.
 
 Rollout order:
-  1. apply market migration 0015       python tools/d1/migrations.py apply --db market --execute
+  1. apply market migration 0015       python scripts/d1/migrations.py apply --db market --execute
   2. run this backfill                 (dry-run, then --execute --since YYYY-MM-DD)
   3. deploy the Worker whose momentumZone.ts reads pool_definition (new-grant)
      Steps 2 and 3 may swap; until 2 runs, the new Worker keeps the zone GREEN.
@@ -34,8 +34,8 @@ import re
 import statistics
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from migrations import execute_file, query, sql_text  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.d1.migrations import execute_file, query, sql_text  # noqa: E402
 
 DB = 'market'
 # Must equal MOMENTUM_POOL_DEFINITION in worker/src/lib/momentumZone.ts (pinned by a test).

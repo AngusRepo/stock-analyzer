@@ -35,7 +35,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.d1 import migrations as d1  # noqa: E402  (shared wrangler runner)
+from scripts.d1 import migrations as d1  # noqa: E402  (shared wrangler runner)
 
 CONTROL_PLANE_TABLES = (
     'domain_projection_outbox',

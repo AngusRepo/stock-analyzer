@@ -41,7 +41,7 @@ def test_plan_counts_rows_and_the_first_scored_date():
 
 
 class FakeMarket:
-    """Applies the real market migrations to sqlite and answers tools/d1/migrations.query/execute_file."""
+    """Applies the real market migrations to sqlite and answers scripts/d1/migrations.query/execute_file."""
 
     def __init__(self, migrated: bool):
         self.db = sqlite3.connect(':memory:')

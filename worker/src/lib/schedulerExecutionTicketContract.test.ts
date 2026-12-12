@@ -10,7 +10,7 @@ const registry = fs.readFileSync('src/lib/dataDomainRegistry.ts', 'utf8')
 const schema = fs.readFileSync('domain-schemas/ops.sql', 'utf8')
 const migration = fs.readFileSync('domain-migrations/ops/0011_scheduler_execution_tickets.sql', 'utf8')
 const cleanup = fs.readFileSync('src/lib/localMaintenance.ts', 'utf8')
-const deploy = fs.readFileSync('../tools/deploy_worker_with_provenance.mjs', 'utf8')
+const deploy = fs.readFileSync('../scripts/deploy_worker_with_provenance.mjs', 'utf8')
 const manifest = JSON.parse(fs.readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')) as {
   jobs: Array<{ id: string; task: string; attemptDeadline?: string; retryConfig?: { retryCount?: number; maxRetryDuration?: string } }>
 }

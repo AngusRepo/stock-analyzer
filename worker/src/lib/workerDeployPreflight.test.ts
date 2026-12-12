@@ -8,7 +8,7 @@ import {
   captureWorkerDeployGuard, assertWorkerDeployGuardUnchanged, capturePagesDeployGuard, assertPagesDeployGuardUnchanged,
   PRODUCTION_WORKER_HEALTH_URL, PRODUCTION_PAGES_PROVENANCE_URL,
   D1_PREFLIGHT_RETRY, d1ErrorCodes, isTransientD1Failure, createD1RetryBudget, runD1Read,
-} from '../../../tools/worker_deploy_preflight.mjs'
+} from '../../../scripts/worker_deploy_preflight.mjs'
 
 const candidate = 'a'.repeat(40)
 const liveSource = 'b'.repeat(40)
@@ -17,10 +17,11 @@ const nextLive = 'd'.repeat(40)
 const versionId = '11111111-2222-4333-8444-555555555555'
 
 test('Worker deployment input gate includes the executable preflight helper', () => {
-  const wrapper = readFileSync(new URL('../../../tools/deploy_worker_with_provenance.mjs', import.meta.url), 'utf8')
+  const wrapper = readFileSync(new URL('../../../scripts/deploy_worker_with_provenance.mjs', import.meta.url), 'utf8')
   const statusCall = wrapper.match(/const dirty = run\('git', \[([^\]]+)\], \{ capture: true \}\)/)?.[1]
   assert.ok(statusCall, 'deployment input git status gate exists')
-  assert.match(statusCall, /'tools\/worker_deploy_preflight\.mjs'/)
+  assert.match(statusCall, /'scripts\/deploy_worker_with_provenance\.mjs'/)
+  assert.match(statusCall, /'scripts\/worker_deploy_preflight\.mjs'/)
 })
 
 function fixture(productionBranch = 'main') {
@@ -177,9 +178,10 @@ function pagesFixture() {
 }
 
 test('Pages deployment reads the guard before the build and re-checks it right before wrangler pages deploy', () => {
-  const wrapper = readFileSync(new URL('../../../tools/deploy_pages_with_provenance.mjs', import.meta.url), 'utf8')
+  const wrapper = readFileSync(new URL('../../../scripts/deploy_pages_with_provenance.mjs', import.meta.url), 'utf8')
   const statusCall = wrapper.match(/const dirty = run\('git', \[([^\]]+)\], \{ capture: true \}\)/)?.[1]
-  assert.match(statusCall ?? '', /'tools\/worker_deploy_preflight\.mjs'/)
+  assert.match(statusCall ?? '', /'scripts\/deploy_pages_with_provenance\.mjs'/)
+  assert.match(statusCall ?? '', /'scripts\/worker_deploy_preflight\.mjs'/)
   const capture = wrapper.indexOf('await capturePagesDeployGuard(guardOptions)')
   const build = wrapper.indexOf("run(npm, ['run', 'build']")
   const recheck = wrapper.indexOf('await assertPagesDeployGuardUnchanged(productionGuard, guardOptions)')
@@ -458,11 +460,46 @@ test('D1 preflight retry integrates with real child-process fake wrangler (7403 
 })
 
 test('Worker deploy script routes all 4 D1 preflight probes through runD1Read with shared budget and leaves wrangler deploy unretried', () => {
-  const wrapper = readFileSync(new URL('../../../tools/deploy_worker_with_provenance.mjs', import.meta.url), 'utf8')
+  const wrapper = readFileSync(new URL('../../../scripts/deploy_worker_with_provenance.mjs', import.meta.url), 'utf8')
   assert.equal((wrapper.match(/runD1Read\(run, process\.execPath/g) ?? []).length, 4)
   assert.equal((wrapper.match(/\brun\(process\.execPath/g) ?? []).length, 1)
   assert.match(wrapper, /\brun\(process\.execPath, \[\s*wranglerCli, 'deploy', '--strict'/)
   assert.match(wrapper, /timeout:\s*options\.timeoutMs/)
   assert.equal((wrapper.match(/createD1RetryBudget\(\)/g) ?? []).length, 1)
   assert.equal((wrapper.match(/\{\s*budget:\s*d1RetryBudget\s*\}/g) ?? []).length, 4)
+})
+
+test('Monitoring Worker deploy script routes its D1 schema probe through runD1Read with shared budget and leaves wrangler deploy unretried', () => {
+  const wrapper = readFileSync(new URL('../../../scripts/deploy_monitoring_worker_with_provenance.mjs', import.meta.url), 'utf8')
+  const statusCall = wrapper.match(/const dirty = run\('git', \[([^\]]+)\], \{ capture: true \}\)/s)?.[1]
+  assert.ok(statusCall, 'monitoring Worker input git status gate exists')
+  assert.match(statusCall, /'scripts\/deploy_monitoring_worker_with_provenance\.mjs'/)
+  assert.match(statusCall, /'scripts\/worker_deploy_preflight\.mjs'/)
+  assert.equal((wrapper.match(/runD1Read\(run, process\.execPath/g) ?? []).length, 1)
+  assert.equal((wrapper.match(/createD1RetryBudget\(\)/g) ?? []).length, 1)
+  assert.equal((wrapper.match(/\{\s*budget:\s*d1RetryBudget\s*\}/g) ?? []).length, 1)
+  assert.match(wrapper, /timeout:\s*options\.timeoutMs/)
+  assert.match(wrapper, /wrangler\(\['deploy', '--config', config, '--strict'/)
+  assert.doesNotMatch(wrapper, /wrangler\(\['d1', 'execute'/)
+
+  // Verify the exact monitoring probe SQL is accepted by runD1Read and retries transient 7403.
+  const monitoringProbeArgs = [
+    'wrangler.js', 'd1', 'execute', 'stockvision-ops-db', '--remote', '--command',
+    'SELECT business_date,chain_id,stage_id,status,expected_by,heartbeat_at FROM ops_chain_stage_state_v1 LIMIT 0; '
+    + 'SELECT business_date,chain_id,stage_id,transition_at,to_status FROM ops_chain_stage_transitions_v1 LIMIT 0;',
+  ]
+  let calls = 0
+  const sleeps: number[] = []
+  const out = runD1Read(() => {
+    calls += 1
+    if (calls === 1) throw new Error('node exited 1: transient [code: 7403]')
+    return '[{"results":[],"success":true}]'
+  }, 'node', monitoringProbeArgs, { capture: true }, {
+    budget: createD1RetryBudget(),
+    sleep: (ms: number) => { sleeps.push(ms) },
+    log: () => {},
+  })
+  assert.equal(out, '[{"results":[],"success":true}]')
+  assert.equal(calls, 2)
+  assert.deepEqual(sleeps, [5_000])
 })

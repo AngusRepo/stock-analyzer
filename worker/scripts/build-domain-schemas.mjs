@@ -455,12 +455,87 @@ export function extractTableChecks(tableSql) {
   return [...checks].sort()
 }
 
+export function extractTableOptions(tableSql) {
+  if (!tableSql) return { autoincrement: false, without_rowid: false, strict: false }
+  let cleaned = ''
+  let i = 0
+  let inLineComment = false
+  let inBlockComment = false
+  let quote = null
+  const s = String(tableSql)
+  while (i < s.length) {
+    const ch = s[i]
+    const next = s[i + 1]
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false
+        cleaned += '\n'
+      }
+      i++
+      continue
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false
+        cleaned += ' '
+        i += 2
+        continue
+      }
+      i++
+      continue
+    }
+    if (quote) {
+      if (ch === quote) {
+        if (next === quote) {
+          i += 2
+          continue
+        }
+        quote = null
+        cleaned += ' '
+      }
+      i++
+      continue
+    }
+    if (ch === '-' && next === '-') {
+      inLineComment = true
+      cleaned += ' '
+      i += 2
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true
+      cleaned += ' '
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
+      quote = ch === '[' ? ']' : ch
+      cleaned += ' '
+      i++
+      continue
+    }
+    cleaned += ch
+    i++
+  }
+
+  const lastCloseParen = cleaned.lastIndexOf(')')
+  const trailing = lastCloseParen >= 0 ? cleaned.slice(lastCloseParen + 1) : ''
+  const insideParens = lastCloseParen >= 0 ? cleaned.slice(0, lastCloseParen + 1) : cleaned
+
+  return {
+    autoincrement: /\bAUTOINCREMENT\b/i.test(insideParens),
+    without_rowid: /\bWITHOUT\s+ROWID\b/i.test(trailing),
+    strict: /\bSTRICT\b/i.test(trailing),
+  }
+}
+
 export function readTableFingerprint(db, tableName, tableSql) {
   return {
     columns: readTableColumns(db, tableName),
     uniques: readTableUniques(db, tableName),
     foreign_keys: readTableForeignKeys(db, tableName),
     checks: extractTableChecks(tableSql),
+    table_options: extractTableOptions(tableSql),
   }
 }
 
@@ -487,6 +562,7 @@ export function computeTableDriftFingerprint(leftFp, rightFp, leftLabel = 'repla
   const uniquesChanged = !isDeepStrictEqual(leftFp.uniques, rightFp.uniques)
   const fksChanged = !isDeepStrictEqual(leftFp.foreign_keys, rightFp.foreign_keys)
   const checksChanged = !isDeepStrictEqual(leftFp.checks, rightFp.checks)
+  const tableOptionsChanged = !isDeepStrictEqual(leftFp.table_options, rightFp.table_options)
 
   return {
     kind: 'table',
@@ -499,6 +575,9 @@ export function computeTableDriftFingerprint(leftFp, rightFp, leftLabel = 'repla
       ? { [leftLabel]: leftFp.foreign_keys, [rightLabel]: rightFp.foreign_keys }
       : null,
     check_diff: checksChanged ? { [leftLabel]: leftFp.checks, [rightLabel]: rightFp.checks } : null,
+    table_options_diff: tableOptionsChanged
+      ? { [leftLabel]: leftFp.table_options, [rightLabel]: rightFp.table_options }
+      : null,
   }
 }
 
@@ -515,6 +594,7 @@ export function summarizeTableDiffCategories(fp) {
   if (fp.unique_diff) categories.push('unique_or_pk')
   if (fp.foreign_key_diff) categories.push('foreign_key')
   if (fp.check_diff) categories.push('check')
+  if (fp.table_options_diff) categories.push('table_options')
   return categories
 }
 

@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   buildThreeWayReport,
+  extractTableOptions,
   loadLearningControlRevisionTriggers,
   normalizeSql,
   replayDomainMigrations,
@@ -522,4 +523,90 @@ test('behavioral parity (F4): legacy schema.sql preserves 0047 atomic NAV DDL an
     const b = replayDb.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").get(trg) as { sql: string }
     assert.equal(normalizeSql(a.sql), normalizeSql(b.sql))
   }
+})
+
+test('Card #622 S1 mutation M1: stripping AUTOINCREMENT from paper.sql table fails --check with table_options', (t) => {
+  const tmpRoot = copyDomainFixture('paper')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const schemaPath = path.join(tmpRoot, 'domain-schemas/paper.sql')
+  const original = fs.readFileSync(schemaPath, 'utf8')
+  const mutated = original.replace(
+    /(CREATE TABLE IF NOT EXISTS paper_accounts \([\s\S]*?INTEGER PRIMARY KEY)\s+AUTOINCREMENT/,
+    '$1',
+  )
+  assert.notEqual(mutated, original, 'expected paper_accounts AUTOINCREMENT in paper.sql')
+  fs.writeFileSync(schemaPath, mutated, 'utf8')
+
+  const res = runParityCli(['--check', '--domain', 'paper', '--root', tmpRoot], tmpRoot)
+  const out = `${res.stdout}\n${res.stderr}`
+  assert.notEqual(res.status, 0, `expected --check to fail on AUTOINCREMENT removal\n${out}`)
+  assert.match(out, /\[drift\]/)
+  assert.match(out, /paper_accounts/)
+  assert.match(out, /categories=.*table_options/)
+})
+
+test('Card #622 S1 mutation M2: stripping WITHOUT ROWID from ops.sql table fails --check with table_options', (t) => {
+  const tmpRoot = copyDomainFixture('ops')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  const schemaPath = path.join(tmpRoot, 'domain-schemas/ops.sql')
+  const original = fs.readFileSync(schemaPath, 'utf8')
+  const mutated = original.replace(
+    /(CREATE TABLE IF NOT EXISTS ops_chain_stage_state_v1 \([\s\S]*?\))\s+WITHOUT\s+ROWID;/i,
+    '$1;',
+  )
+  assert.notEqual(mutated, original, 'expected ops_chain_stage_state_v1 WITHOUT ROWID in ops.sql')
+  fs.writeFileSync(schemaPath, mutated, 'utf8')
+
+  const res = runParityCli(['--check', '--domain', 'ops', '--root', tmpRoot], tmpRoot)
+  const out = `${res.stdout}\n${res.stderr}`
+  assert.notEqual(res.status, 0, `expected --check to fail on WITHOUT ROWID removal\n${out}`)
+  assert.match(out, /\[drift\]/)
+  assert.match(out, /ops_chain_stage_state_v1/)
+  assert.match(out, /categories=.*table_options/)
+})
+
+test('Card #622 S1 mutation M3: stripping STRICT from a STRICT table fails --check with table_options', (t) => {
+  const tmpRoot = copyDomainFixture('ops')
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+  fs.writeFileSync(
+    path.join(tmpRoot, 'domain-migrations/ops/9999_strict_probe.sql'),
+    'CREATE TABLE IF NOT EXISTS parity_strict_probe_v1 (id INTEGER PRIMARY KEY, label TEXT NOT NULL) STRICT;\n',
+    'utf8',
+  )
+  const sync = runParityCli(['--domain', 'ops', '--root', tmpRoot], tmpRoot)
+  assert.equal(sync.status, 0, sync.stderr || sync.stdout)
+
+  const schemaPath = path.join(tmpRoot, 'domain-schemas/ops.sql')
+  const synced = fs.readFileSync(schemaPath, 'utf8')
+  const mutated = synced.replace(
+    /(CREATE TABLE IF NOT EXISTS parity_strict_probe_v1 \([\s\S]*?\))\s+STRICT;/i,
+    '$1;',
+  )
+  assert.notEqual(mutated, synced, 'expected STRICT option in generated ops.sql')
+  fs.writeFileSync(schemaPath, mutated, 'utf8')
+
+  const res = runParityCli(['--check', '--domain', 'ops', '--root', tmpRoot], tmpRoot)
+  const out = `${res.stdout}\n${res.stderr}`
+  assert.notEqual(res.status, 0, `expected --check to fail on STRICT removal\n${out}`)
+  assert.match(out, /\[drift\]/)
+  assert.match(out, /parity_strict_probe_v1/)
+  assert.match(out, /categories=.*table_options/)
+})
+
+test('Card #622 S1: extractTableOptions ignores comments, string literals, and column names', () => {
+  assert.deepEqual(
+    extractTableOptions(`
+      CREATE TABLE foo (
+        -- AUTOINCREMENT WITHOUT ROWID STRICT
+        id INTEGER PRIMARY KEY,
+        strict TEXT DEFAULT 'WITHOUT ROWID AUTOINCREMENT',
+        /* STRICT */ note TEXT
+      );
+    `),
+    { autoincrement: false, without_rowid: false, strict: false },
+  )
+  assert.deepEqual(
+    extractTableOptions('CREATE TABLE bar (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT) STRICT, WITHOUT ROWID;'),
+    { autoincrement: true, without_rowid: true, strict: true },
+  )
 })

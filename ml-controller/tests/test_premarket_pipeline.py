@@ -292,6 +292,53 @@ def test_pre_seal_non_transient_failure_stays_ambiguous(f,error):
     with pytest.raises(type(error)):run()
     assert json.loads(claim.raw)['status']=='ambiguous'
 
+def test_premarket_resume_redispatch_limit_and_count_persisted(f):
+    s,state,c=f;r=m.seal_l3(state,client=s);j=Jobs()
+    root=m.prefix(r['run_date'],r['run_id'])
+    first=m.dispatch(r,c,jobs_client=j,client=s)
+    assert len(j.calls)==1 and first['redispatch_count']==0
+    j.state='failed'
+    for expected_count in (1,2,3):
+        out=m.dispatch(r,c,jobs_client=j,client=s)
+        assert out['status']=='dispatched'
+        assert out['redispatch_count']==expected_count
+        assert len(j.calls)==expected_count+1
+        stored=json.loads(s.blob(root+'/dispatch.json').download_as_bytes())
+        assert stored['status']=='dispatched'
+        assert stored['redispatch_count']==expected_count
+    with pytest.raises(ValueError,match='^premarket_redispatch_limit_exhausted:3$'):
+        m.dispatch(r,c,jobs_client=j,client=s)
+    assert len(j.calls)==4
+    decision=m.resume_redispatch_decision(r,c,client=s)
+    assert decision=={'redispatchable':False,'reason':'redispatch_limit_exhausted','count':3}
+
+def test_resume_redispatch_decision_matches_dispatch_and_cutoff(f):
+    s,state,c=f;r=m.seal_l3(state,client=s);j=Jobs()
+    root=m.prefix(r['run_date'],r['run_id'])
+    assert m.resume_redispatch_decision(r,c,client=s)=={'redispatchable':False,'reason':'dispatch_claim_missing','count':0}
+    m.dispatch(r,c,jobs_client=j,client=s)
+    assert m.resume_redispatch_decision(r,c,client=s)=={'redispatchable':True,'reason':'pre_phase','count':0}
+    claim=s.blob(root+'/phases/node_compute_personas.claim.json')
+    claim.upload_from_string(m.json_bytes({'input_checksum':c['checksum'],'phase':'node_compute_personas','status':'failed'}))
+    assert m.resume_redispatch_decision(r,c,client=s)=={'redispatchable':True,'reason':'phase_failed:node_compute_personas','count':0}
+    past_cutoff=datetime(2026,10,2,0,45,tzinfo=timezone.utc)
+    cutoff_dec=m.resume_redispatch_decision(r,c,client=s,now=past_cutoff)
+    assert cutoff_dec['redispatchable'] is False and cutoff_dec['reason']=='cutoff_or_context:premarket_allocation_cutoff'
+    claim.raw=m.json_bytes({'input_checksum':c['checksum'],'phase':'node_compute_personas','status':'ambiguous'})
+    ambig_dec=m.resume_redispatch_decision(r,c,client=s)
+    j.state='failed'
+    ambig_disp=m.dispatch(r,c,jobs_client=j,client=s)
+    assert ambig_dec=={'redispatchable':False,'reason':'premarket_phase_outcome_requires_reconciliation:node_compute_personas','count':0}
+    assert ambig_disp['status']=='reconciliation_required' and ambig_disp['reason']==ambig_dec['reason']
+    for name in m.SERVING_PHASES:
+        s.blob(root+'/phases/'+name+'.json.gz').raw=b'sealed'
+    done_dec=m.resume_redispatch_decision(r,c,client=s)
+    done_disp=m.dispatch(r,c,jobs_client=j,client=s)
+    assert done_dec=={'redispatchable':False,'reason':'premarket_completed_phases_require_terminal_reconciliation','count':0}
+    assert done_disp['status']=='reconciliation_required' and done_disp['reason']==done_dec['reason']
+    s.blob(root+'/nonretryable-inputs.json').raw=b'{}'
+    assert m.resume_redispatch_decision(r,c,client=s)=={'redispatchable':False,'reason':'nonretryable_inputs','count':0}
+
 def test_transient_d1_classifier_matches_only_exhausted_client_errors():
     from services.d1_client import is_transient_d1_error
     for message in (TRANSIENT_D1,'D1 request failed: HTTP 503: unavailable','D1 raw request failed: network error: reset',

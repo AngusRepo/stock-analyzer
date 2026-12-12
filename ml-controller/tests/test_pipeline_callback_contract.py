@@ -132,3 +132,150 @@ def test_pipeline_callback_http_failure_raises(monkeypatch):
 
     with pytest.raises(pipeline.CallbackWorkerError, match="HTTP 500"):
         asyncio.run(pipeline._callback_worker({"task": "pipeline", "status": "success"}, client=FakeClient()))
+
+
+def _run_job_main_with_stubs(monkeypatch, *, env: dict[str, str], runner_fn, decision_fn=None, morning_body=None):
+    import json as _json
+    import pipeline_job_main
+    from services import allocator_contract_guard, pipeline_progress, premarket_pipeline
+    import graphs.daily_pipeline_v2 as daily_pipeline_v2
+
+    payloads: list[dict] = []
+
+    async def fake_callback_worker(payload, client=None):
+        payloads.append(payload)
+
+    async def fake_report(*args, **kwargs):
+        return None
+
+    class FakeBlob:
+        def __init__(self, raw: bytes):
+            self._raw = raw
+
+        def download_as_bytes(self) -> bytes:
+            return self._raw
+
+    class FakeBucket:
+        name = "local-fixture"
+
+        def blob(self, _path: str):
+            return FakeBlob(_json.dumps(morning_body).encode("utf-8"))
+
+    for key in (
+        "PIPELINE_RUN_DATE",
+        "PIPELINE_PARENT_RUN_ID",
+        "PIPELINE_PREMARKET_RESUME_MODE",
+        "PIPELINE_PREMARKET_INPUT_GCS_URI",
+        "PIPELINE_PREMARKET_COMPLETED_ONLY",
+        "PIPELINE_MODAL_CONTINUATION_MODE",
+        "PIPELINE_SNAPSHOT_RECOVERY_MODE",
+        "PIPELINE_INPUT_CONTINUATION_MODE",
+        "PIPELINE_SAVED_L2_RESUME_MODE",
+        "PIPELINE_SAVED_PRE_L2_RESUME_MODE",
+        "PIPELINE_MODAL_PREDICTION_CALLBACK_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    monkeypatch.setattr(pipeline_job_main, "_callback_worker", fake_callback_worker)
+    monkeypatch.setattr(pipeline, "_callback_worker", fake_callback_worker)
+    monkeypatch.setattr(allocator_contract_guard, "assert_allocator_contract_run_date", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline_progress, "report", fake_report)
+    monkeypatch.setattr(daily_pipeline_v2, "run_pipeline_v2_from_premarket", runner_fn)
+    monkeypatch.setattr(daily_pipeline_v2, "run_pipeline_v2", runner_fn)
+    if morning_body is not None:
+        monkeypatch.setattr(premarket_pipeline, "bucket", lambda client=None: FakeBucket())
+    if decision_fn is not None:
+        monkeypatch.setattr(premarket_pipeline, "resume_redispatch_decision", decision_fn)
+
+    exit_code = asyncio.run(pipeline_job_main._run())
+    return exit_code, payloads
+
+
+def test_premarket_resume_failure_callback_carries_redispatchable_and_reason(monkeypatch):
+    async def fail_premarket(_uri):
+        raise RuntimeError("transient_d1_overloaded")
+
+    exit_code, payloads = _run_job_main_with_stubs(
+        monkeypatch,
+        env={
+            "PIPELINE_RUN_DATE": "2026-11-06",
+            "PIPELINE_PARENT_RUN_ID": "pipeline-dispatch:2026-11-06:run1",
+            "PIPELINE_PREMARKET_RESUME_MODE": "1",
+            "PIPELINE_PREMARKET_INPUT_GCS_URI": "gs://local-fixture/p/morning-input.json",
+        },
+        runner_fn=fail_premarket,
+        morning_body={"receipt": {"run_date": "2026-11-06"}, "context": {"trade_date": "2026-11-09"}},
+        decision_fn=lambda r, c: {"redispatchable": True, "reason": "phase_failed:node_recommend", "count": 1},
+    )
+    assert exit_code == 1
+    overall = [p for p in payloads if p["task"] == "pipeline"][0]
+    assert overall["status"] == "error"
+    assert overall["premarket_redispatchable"] is True
+    assert overall["premarket_redispatch_reason"] == "phase_failed:node_recommend"
+    # Deferred failure must not emit premature error callbacks for ml-predict/recommendation.
+    assert [p["task"] for p in payloads] == ["pipeline"]
+
+
+def test_premarket_resume_failure_callback_fails_closed_when_decision_raises(monkeypatch, caplog):
+    async def fail_premarket(_uri):
+        raise RuntimeError("hmm_failed")
+
+    def boom(_r, _c):
+        raise RuntimeError("gcs_read_failed")
+
+    with caplog.at_level("WARNING"):
+        exit_code, payloads = _run_job_main_with_stubs(
+            monkeypatch,
+            env={
+                "PIPELINE_RUN_DATE": "2026-11-06",
+                "PIPELINE_PARENT_RUN_ID": "pipeline-dispatch:2026-11-06:run1",
+                "PIPELINE_PREMARKET_RESUME_MODE": "1",
+                "PIPELINE_PREMARKET_INPUT_GCS_URI": "gs://local-fixture/p/morning-input.json",
+            },
+            runner_fn=fail_premarket,
+            morning_body={"receipt": {"run_date": "2026-11-06"}, "context": {"trade_date": "2026-11-09"}},
+            decision_fn=boom,
+        )
+    assert exit_code == 1
+    overall = [p for p in payloads if p["task"] == "pipeline"][0]
+    assert overall["status"] == "error"
+    assert overall["premarket_redispatchable"] is False
+    assert "gcs_read_failed" in overall["premarket_redispatch_reason"]
+    assert any("fail-closed" in rec.message for rec in caplog.records)
+
+
+def test_non_premarket_or_success_callbacks_omit_redispatchable_keys(monkeypatch):
+    # 1. Non-premarket failure
+    async def fail_evening(**_kw):
+        raise RuntimeError("evening_failed")
+
+    _, non_pm_payloads = _run_job_main_with_stubs(
+        monkeypatch,
+        env={"PIPELINE_RUN_DATE": "2026-11-06", "PIPELINE_PARENT_RUN_ID": "pipeline-dispatch:2026-11-06:run1"},
+        runner_fn=fail_evening,
+    )
+    non_pm_overall = [p for p in non_pm_payloads if p["task"] == "pipeline"][0]
+    assert "premarket_redispatchable" not in non_pm_overall
+    assert "premarket_redispatch_reason" not in non_pm_overall
+
+    # 2. Premarket success
+    async def ok_premarket(_uri):
+        return {"status": "completed", "metrics": {}, "serving_publication_checksum": "a" * 64}
+
+    exit_code, pm_ok_payloads = _run_job_main_with_stubs(
+        monkeypatch,
+        env={
+            "PIPELINE_RUN_DATE": "2026-11-06",
+            "PIPELINE_PARENT_RUN_ID": "pipeline-dispatch:2026-11-06:run1",
+            "PIPELINE_PREMARKET_RESUME_MODE": "1",
+            "PIPELINE_PREMARKET_INPUT_GCS_URI": "gs://local-fixture/p/morning-input.json",
+        },
+        runner_fn=ok_premarket,
+    )
+    assert exit_code == 0
+    pm_ok_overall = [p for p in pm_ok_payloads if p["task"] == "pipeline"][0]
+    assert pm_ok_overall["status"] == "success"
+    assert "premarket_redispatchable" not in pm_ok_overall
+    assert "premarket_redispatch_reason" not in pm_ok_overall

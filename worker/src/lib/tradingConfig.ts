@@ -249,6 +249,8 @@ export interface TradingConfig {
     // 缺值時讀取端用 L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT（13:20）。
     // PAPER-EXEC-FILL-GAP E1：同一個截止時間也是 swing 訊號首筆授權的期限（l4EntryDeadlineMs），一個 owner。
     l4EntryContinuationDeadline?: string
+    // #603 Phase 1-B (#644)：13:20 second_waiting 限價補買開關（boolean，single owner）。不放進 DEFAULT_TRADING_CONFIG；缺值或 false 等於關閉。
+    l4SecondWaitingDeadlineFill?: boolean
     // PAPER-EXEC-FILL-GAP E3：執行報價時效唯一 owner（ms）。book＝Shioaji 執行盤口、l5Board／l5OddLot＝L5 品質閘門、
     // signal＝swing 訊號與 recovery 的報價。同 l4EntryContinuationDeadline 不放進 DEFAULT；缺值用 EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT。
     executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs
@@ -1801,6 +1803,14 @@ export function l4EntryDeadlineMs(tradeDate: string, config: Pick<TradingConfig,
   return ms
 }
 
+/** #603 Phase 1-B (#644): single reader of position.l4SecondWaitingDeadlineFill. Unset = false; non-boolean fails closed. */
+export function l4SecondWaitingDeadlineFillEnabled(config: Pick<TradingConfig, 'position'>): boolean {
+  const value = config.position.l4SecondWaitingDeadlineFill
+  if (value === undefined) return false
+  if (typeof value !== 'boolean') throw new Error('l4_second_waiting_deadline_fill_invalid')
+  return value
+}
+
 export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
 /** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
 export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
@@ -1926,6 +1936,9 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   if (config.position.l4EntryContinuationDeadline !== undefined
       && l4EntryContinuationDeadlineMs('2026-01-05', config.position.l4EntryContinuationDeadline) == null)
     errors.push('position.l4EntryContinuationDeadline must be HH:MM Taiwan time, after 09:00 and no later than 13:21')
+  if (config.position.l4SecondWaitingDeadlineFill !== undefined
+      && typeof config.position.l4SecondWaitingDeadlineFill !== 'boolean')
+    errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined && !validExecutionQuoteMaxAgeMs(config.position.executionQuoteMaxAgeMs))
     errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
   if (config.barrier.upperMult < 0.5 || config.barrier.upperMult > 10)

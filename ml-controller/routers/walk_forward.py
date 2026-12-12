@@ -3830,7 +3830,11 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             status_code=400,
             detail="OOF lifecycle scheduler ticket identity must be complete",
         )
-    from services.active8_release_model_profiles import model_profiles, MODEL_PROFILE_SCHEMA_VERSION
+    from services.active8_release_model_profiles import (
+        MODEL_PROFILE_SCHEMA_VERSION,
+        TIMEXER_EXO_PROFILE_SCHEMA,
+        model_profiles,
+    )
     model_profiles(schema_version=req.model_profile_schema_version)  # Validate before dispatch.
     allow_pre_dispatch = not req.dry_run and os.environ.get("OOF_MATERIALIZE_JOB_EXECUTION", "").strip() != "1"
     if allow_pre_dispatch:

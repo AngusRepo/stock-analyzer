@@ -396,3 +396,71 @@ def test_r33_monthly_lifecycle_offloads_sync_io(monkeypatch):
     result, max_gap = asyncio.run(_run())
     assert result["status"] == "dry_run"
     assert max_gap < MAX_ALLOWED_TICK_GAP, f"event loop blocked for {max_gap:.3f}s"
+
+
+# ---------------------------------------------------------------------------
+# 5. CR F1 regression guard: single_b exact continuation profile validation
+# ---------------------------------------------------------------------------
+
+def test_oof_lifecycle_single_b_exact_continuation_profile_validation(monkeypatch):
+    """F1 regression guard: moving pre-dispatch into _resolve_and_dispatch_oof_lifecycle_sync
+    must keep TIMEXER_EXO_PROFILE_SCHEMA in scope for run_walk_forward_oof_lifecycle's
+    single_b exact-continuation profile check (both legal and illegal profiles)."""
+    from fastapi import HTTPException
+    from services.active8_release_model_profiles import MODEL_PROFILE_SCHEMA_VERSION, TIMEXER_EXO_PROFILE_SCHEMA
+    from services.formal_feature_contract import R33_PROFILE
+    from services.paper_strategy_mode import R33_MODE
+
+    monkeypatch.setenv("OOF_MATERIALIZE_JOB_EXECUTION", "1")
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: SimpleNamespace(config={"l4Distribution": {"operating_mode": R33_MODE}}),
+    )
+    monkeypatch.setattr(walk_forward_retrain, "_get_bucket", lambda: object())
+
+    # (a) Legal profile (R33_PROFILE) proceeds past the single_b tuple check without NameError/409
+    monkeypatch.setattr(
+        walk_forward,
+        "_exact_ready_oof_manifest",
+        lambda bucket, cid: (
+            f"walk_forward/oof_cohorts/{cid}/manifest.json",
+            {"cohort_id": cid, "model_profile_schema_version": R33_PROFILE},
+            "sha-legal",
+        ),
+    )
+    legal_req = walk_forward.OofLifecycleRequest(
+        cadence="daily",
+        end_date="2026-12-11",
+        dry_run=False,
+        continuation_only=True,
+        expected_cohort_id="cohort-r33-legal",
+        model_profile_schema_version=TIMEXER_EXO_PROFILE_SCHEMA,
+    )
+    legal_res = asyncio.run(walk_forward.run_walk_forward_oof_lifecycle(legal_req))
+    assert legal_res["status"] == "skipped"
+    assert legal_res["reason"] == "r33_cohort_monthly_owner_only"
+    assert legal_res["cohort_id"] == "cohort-r33-legal"
+
+    # (b) Illegal legacy profile under single_b fails closed with 409 single_b_oof_continuation_profile_mismatch
+    monkeypatch.setattr(
+        walk_forward,
+        "_exact_ready_oof_manifest",
+        lambda bucket, cid: (
+            f"walk_forward/oof_cohorts/{cid}/manifest.json",
+            {"cohort_id": cid, "model_profile_schema_version": MODEL_PROFILE_SCHEMA_VERSION},
+            "sha-illegal",
+        ),
+    )
+    illegal_req = walk_forward.OofLifecycleRequest(
+        cadence="daily",
+        end_date="2026-12-11",
+        dry_run=False,
+        continuation_only=True,
+        expected_cohort_id="cohort-legacy-illegal",
+        model_profile_schema_version=TIMEXER_EXO_PROFILE_SCHEMA,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(walk_forward.run_walk_forward_oof_lifecycle(illegal_req))
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == "single_b_oof_continuation_profile_mismatch"

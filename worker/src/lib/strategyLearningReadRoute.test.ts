@@ -480,14 +480,16 @@ test('ADDENDUM (d): scenario (a) writes KV cache with expected key & 600s TTL; i
     f.insertOpsRun({ businessDate: '2026-12-08', canonicalRunId: 'canon-1208', producerRunId: 'prod-1208', status: 'success', expectedDecisionRows: 260, persistedDecisionRows: 260 })
     f.insertMatrixRun({ signalDate: '2026-12-09', producerRunId: 'prod-1209', expectedCellCount: 260, summaryEvaluableRows: 180 })
 
-    // Scenario (a): missing + latest_valid_date=2026-12-08 -> cached with TTL 600s
+    // Scenario (a): missing + latest_valid_date=2026-12-08 -> cached with TTL 600s + :last-good 86400s (Card #614 D6/W3-a)
     const res1 = await f.request('/api/admin/strategy/learning?date=2026-12-09')
     assert.equal(res1.status, 200)
     assert.equal(res1.headers.get('X-SV-Cache'), 'miss')
     assert.equal(res1.headers.get('X-SV-Cache-TTL'), '600')
-    assert.equal(f.kvPuts.length, 1, 'scenario (a) must write to KV cache')
+    assert.equal(f.kvPuts.length, 2, 'scenario (a) must write main KV cache (600s) and :last-good (86400s)')
     assert.equal(f.kvPuts[0].key, 'cache:read:v1:strategy:learning:v1?date=2026-12-09')
     assert.equal(f.kvPuts[0].expirationTtl, 600)
+    assert.equal(f.kvPuts[1].key, 'cache:read:v1:strategy:learning:v1?date=2026-12-09:last-good')
+    assert.equal(f.kvPuts[1].expirationTtl, 86400)
 
     // Second call hits memory cache with 0 D1 prepares
     f.learning.clearPrepared()

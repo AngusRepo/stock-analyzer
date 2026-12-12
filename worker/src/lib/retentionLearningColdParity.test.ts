@@ -114,7 +114,7 @@ test('learning_lineage_v1 gates: migration 0025 is draft-only and every gated da
     const config = retentionR2PolicyConfig('learning_lineage_v1')!
     const gates = new Map((rows as any[]).map(r => [r.dataset_id, r]))
     const blocked = config.sources.map(s => resolveLearningDrainSource(s, gates)).filter(r => r.blockedReason)
-    assert.equal(blocked.length, 10)
+    assert.equal(blocked.length, 14)
     // Active gate with the wrong window, or the M2 code block (label_matrix), never enables a drain.
     const active = (dataset: string, days: number) => new Map([[dataset, { dataset_id: dataset, hot_retention_days: days, action: 'archive_delete', status: 'active' }]])
     const source = (dataset: string) => config.sources.find(s => s.datasetId === dataset)!

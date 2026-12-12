@@ -3,6 +3,7 @@
  * useStrategyLab() 管策略資料（唯讀）；Kpis／Alerts／Actions／Board 由 PipelinePage 組版。
  */
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DataState } from '@/components/ui/data-state'
@@ -11,7 +12,16 @@ import { StrategyBubbleChart } from '@/components/strategy/StrategyBubbleChart'
 import { STATUS_CHIP, type StatusTone } from '@/lib/colorTokens'
 import { formatDate } from '@/lib/format'
 import { NO_HIT_COLOR, type StrategyHits } from '@/lib/strategyHits'
-import { buildStrategyTrendPoints, formatStrategyRewardMetric, formatStrategyTrendTooltip } from '@/lib/strategyTrendCurve'
+import { buildStrategyTrendGeometry, buildStrategyTrendPoints, formatStrategyRewardMetric, formatStrategyTrendTooltip } from '@/lib/strategyTrendCurve'
+import {
+  deriveStrategyLabState,
+  STRATEGY_EVIDENCE_PROFILES_QUERY_KEY,
+  STRATEGY_LAB_QUERY_RETRY,
+  STRATEGY_LAB_QUERY_STALE_MS,
+  STRATEGY_LAB_QUERY_TIMEOUT_MS,
+  STRATEGY_LEARNING_QUERY_KEY,
+  STRATEGY_SPECS_QUERY_KEY,
+} from '@/lib/strategyLabState'
 import { strategyLabApi, type StrategyAdaptivePolicyState, type StrategyEvidenceProfile, type StrategyEvidenceProfilesResponse, type StrategyFormalOwnerDecision, type StrategyLearningResponse, type StrategyPromotionGate, type StrategySpec } from '@/lib/api'
 
 type LearningRow = StrategyLearningResponse['specs'][number]
@@ -221,15 +231,7 @@ function StrategyTrendChart({
   if (!series.length) return <p className="text-xs text-muted-foreground">這段期間沒有成熟報酬日，畫不出曲線。</p>
   const additive = unit === 'r_multiple'
   const { origin, points, trancheCount } = buildStrategyTrendPoints(series, unit, horizonDays)
-  const values = [origin, ...points.map((point) => point.equity)]
-  const min = Math.min(...values)
-  const max = Math.max(...values)
-  const span = max - min || 0.001
-  const width = 360
-  const height = 96
-  const x = (index: number) => (points.length === 1 ? width / 2 : (index / (points.length - 1)) * width)
-  const y = (value: number) => height - 4 - ((value - min) / span) * (height - 8)
-  const path = points.map((point, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(point.equity).toFixed(1)}`).join(' ')
+  const g = buildStrategyTrendGeometry(points, origin)
   const last = points[points.length - 1]
   const total = last.equity - origin
   const stroke = total > 0 ? 'var(--up)' : total < 0 ? 'var(--down)' : '#94a3b8'
@@ -239,10 +241,11 @@ function StrategyTrendChart({
         <span>近 {windowSessions ?? '—'} 交易日 · {points.length} 個成熟報酬日{!additive && trancheCount > 1 ? ` · ${trancheCount} 批等權重疊` : ''}</span>
         <span>累積 <span className={`font-mono ${signedClass(total)}`}>{rewardMetric(total, unit)}</span></span>
       </figcaption>
-      <svg viewBox={`0 0 ${width} ${height}`} className="h-24 w-full" role="img" aria-label={`${additive ? 'R 倍數' : 'Alpha '}累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
-        <line x1={0} x2={width} y1={y(origin)} y2={y(origin)} stroke="#475569" strokeDasharray="3 3" strokeWidth={1} />
-        <path d={path} fill="none" stroke={stroke} strokeWidth={1.6} />
-        {points.map((point, index) => <circle key={point.date} cx={x(index)} cy={y(point.equity)} r={1.6} fill={stroke}><title>{formatStrategyTrendTooltip(point.date, point.equity, origin, unit)}</title></circle>)}
+      <svg viewBox={`0 0 ${g.width} ${g.height}`} className="h-[6.75rem] w-full" role="img" aria-label={`${additive ? 'R 倍數' : 'Alpha '}累積曲線，${formatDate(points[0].date)} 至 ${formatDate(last.date)}，累積 ${rewardMetric(total, unit)}`}>
+        <line x1={g.padX} x2={g.width - g.padX} y1={g.originY} y2={g.originY} stroke="#475569" strokeDasharray="3 3" strokeWidth={1} />
+        {g.areaPath && <path d={g.areaPath} fill={stroke} fillOpacity={0.14} />}
+        <path d={g.path} fill="none" stroke={stroke} strokeWidth={1.8} strokeLinejoin="round" />
+        {points.map((point, index) => <circle key={point.date} cx={g.dots[index].x} cy={g.dots[index].y} r={g.dots[index].r} fill={stroke}><title>{formatStrategyTrendTooltip(point.date, point.equity, origin, unit)}</title></circle>)}
       </svg>
       <div className="flex justify-between font-mono text-xs text-slate-500"><span>{formatDate(points[0].date)}</span><span>{formatDate(last.date)}</span></div>
     </figure>
@@ -578,64 +581,79 @@ function StrategyDetailPanel({
  * 頁面 mount 就載入，不等流程 API；讀取失敗只影響策略區塊。
  */
 export function useStrategyLab() {
-  const [learning, setLearning] = useState<StrategyLearningResponse | null>(null)
-  const [profiles, setProfiles] = useState<StrategyEvidenceProfile[]>([])
-  const [strategyLanes, setStrategyLanes] = useState<StrategyEvidenceProfilesResponse['lanes'] | null>(null)
-  const [rows, setRows] = useState<LearningRow[]>([])
-  const [loading, setLoading] = useState(true)
+  const queryClient = useQueryClient()
   const [refreshing, setRefreshing] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
   const [selectedStrategyKey, setSelectedStrategyKey] = useState<string | null>(null)
   const pickStrategy = (key: string) => { setSelectedStrategyKey(key) }
 
-  const load = useCallback(async () => {
-    try {
-      setError(null)
-      setNotice(null)
-      const [ledgerResult, registryResult, profilesResult] = await Promise.allSettled([
-        strategyLabApi.learning(),
-        strategyLabApi.specs(),
-        strategyLabApi.evidenceProfiles(),
-      ])
-      const ledger = ledgerResult.status === 'fulfilled' ? ledgerResult.value : null
-      const registry = registryResult.status === 'fulfilled' ? registryResult.value : null
-      const evidencePayload = profilesResult.status === 'fulfilled' ? profilesResult.value : null
-      const evidenceProfiles = evidencePayload?.profiles ?? []
-      if (!ledger && !registry) {
-        const ledgerError = ledgerResult.status === 'rejected' ? String(ledgerResult.reason) : 'unknown ledger error'
-        const registryError = registryResult.status === 'rejected' ? String(registryResult.reason) : 'unknown registry error'
-        throw new Error(`Strategy APIs unavailable. ledger=${ledgerError}; registry=${registryError}`)
-      }
+  const learningQuery = useQuery({
+    queryKey: STRATEGY_LEARNING_QUERY_KEY,
+    queryFn: ({ signal }) => strategyLabApi.learning(undefined, { signal, timeoutMs: STRATEGY_LAB_QUERY_TIMEOUT_MS }),
+    retry: STRATEGY_LAB_QUERY_RETRY,
+    staleTime: STRATEGY_LAB_QUERY_STALE_MS,
+  })
+  const specsQuery = useQuery({
+    queryKey: STRATEGY_SPECS_QUERY_KEY,
+    queryFn: ({ signal }) => strategyLabApi.specs({ signal, timeoutMs: STRATEGY_LAB_QUERY_TIMEOUT_MS }),
+    retry: STRATEGY_LAB_QUERY_RETRY,
+    staleTime: STRATEGY_LAB_QUERY_STALE_MS,
+  })
+  const evidenceQuery = useQuery({
+    queryKey: STRATEGY_EVIDENCE_PROFILES_QUERY_KEY,
+    queryFn: ({ signal }) => strategyLabApi.evidenceProfiles({ signal, timeoutMs: STRATEGY_LAB_QUERY_TIMEOUT_MS }),
+    retry: STRATEGY_LAB_QUERY_RETRY,
+    staleTime: STRATEGY_LAB_QUERY_STALE_MS,
+  })
 
-      setLearning(ledger)
-      setProfiles(evidenceProfiles)
-      setStrategyLanes(evidencePayload?.lanes ?? null)
-      if (registry) {
-        const ledgerById = new Map((ledger?.specs ?? []).map((row) => [`${row.id}:${row.version}`, row]))
-        setRows(registry.specs.map((spec) => ledgerById.get(`${spec.id}:${spec.version}`) ?? registryLearningRow(spec)))
-      } else {
-        setRows(ledger?.specs ?? [])
-      }
+  const derived = useMemo(() => deriveStrategyLabState<LearningRow>({
+    learningData: learningQuery.data,
+    learningError: learningQuery.isError ? learningQuery.error : null,
+    learningPending: learningQuery.isPending,
+    learningUpdatedAt: learningQuery.dataUpdatedAt,
+    specsData: specsQuery.data,
+    specsError: specsQuery.isError ? specsQuery.error : null,
+    specsPending: specsQuery.isPending,
+    specsUpdatedAt: specsQuery.dataUpdatedAt,
+    evidenceData: evidenceQuery.data,
+    evidenceError: evidenceQuery.isError ? evidenceQuery.error : null,
+    evidencePending: evidenceQuery.isPending,
+    evidenceUpdatedAt: evidenceQuery.dataUpdatedAt,
+    toRegistryRow: registryLearningRow,
+    toLearningRow: (row) => row,
+  }), [
+    learningQuery.data, learningQuery.isError, learningQuery.error, learningQuery.isPending, learningQuery.dataUpdatedAt,
+    specsQuery.data, specsQuery.isError, specsQuery.error, specsQuery.isPending, specsQuery.dataUpdatedAt,
+    evidenceQuery.data, evidenceQuery.isError, evidenceQuery.error, evidenceQuery.isPending, evidenceQuery.dataUpdatedAt,
+  ])
 
-      if (!ledger) setNotice('策略數據 API 暫時未讀取成功；保留策略清單，健康狀態與累積數據待讀取恢復，不能據此判定資料遺失。')
-      else if (!registry) setNotice('策略清單暫時讀不到；先顯示最新的報酬帳本快照。')
-      else if ((ledger.specs ?? []).length === 0) setNotice('策略數據回應未包含策略項目；目前顯示策略清單，待取得數據後再判定健康狀態。')
-      else if (profilesResult.status === 'rejected') setNotice('策略證據設定檔暫時讀不到；多週期證據先不顯示。')
-    } catch (cause) {
-      setLearning(null)
-      setProfiles([])
-      setStrategyLanes(null)
-      setRows([])
-      setError(cause instanceof Error ? cause.message : 'Strategy APIs unavailable')
-    } finally {
-      setLoading(false)
+  const { learning, profiles, strategyLanes, rows, loading, error, notice, staleBanner } = derived
+
+  const reload = useCallback(() => {
+    setRefreshing(true)
+    void Promise.allSettled([
+      queryClient.fetchQuery({
+        queryKey: STRATEGY_LEARNING_QUERY_KEY,
+        queryFn: ({ signal }) => strategyLabApi.learning(undefined, {
+          signal,
+          timeoutMs: STRATEGY_LAB_QUERY_TIMEOUT_MS,
+          fresh: true,
+        }),
+        staleTime: 0,
+      }),
+      specsQuery.refetch(),
+      queryClient.fetchQuery({
+        queryKey: STRATEGY_EVIDENCE_PROFILES_QUERY_KEY,
+        queryFn: ({ signal }) => strategyLabApi.evidenceProfiles({
+          signal,
+          timeoutMs: STRATEGY_LAB_QUERY_TIMEOUT_MS,
+          fresh: true,
+        }),
+        staleTime: 0,
+      }),
+    ]).finally(() => {
       setRefreshing(false)
-    }
-  }, [])
-
-  useEffect(() => { void load() }, [load])
-  const reload = () => { setRefreshing(true); void load() }
+    })
+  }, [queryClient, specsQuery])
 
   const visibleRows = useMemo(() => rows.filter((row) => row.status !== 'retired'), [rows])
   const gateById = useMemo(() => new Map((learning?.promotion_gate ?? []).map((gate) => [`${gate.strategy_id}:${gate.strategy_version}`, gate])), [learning])
@@ -728,7 +746,7 @@ export function useStrategyLab() {
     : '正式 production 權限或封存 lineage 未取得；權重一律不顯示。'
 
   return {
-    loading, refreshing, error, notice, reload,
+    loading, refreshing, error, notice, staleBanner, reload,
     learning, visibleRows, groups, orderedRows, selected, selectedStrategyKey, pickStrategy, profileById,
     formalPolicy, formalPolicyRefreshRequired, formalPolicyReasonLineageAvailable, formalLifecycleRecommendations,
     formalQuarantinedStrategyIds, formalBasePolicyAsOfDate,
@@ -773,9 +791,14 @@ export function StrategyLabKpis({ lab, Kpi }: { lab: StrategyLab; Kpi: (props: K
 
 /** 警示列：決策批次無效／pending、需修復策略、policy 待封存、集中、錯誤／提示。 */
 export function StrategyLabAlerts({ lab }: { lab: StrategyLab }) {
-  const { health, repairItems, formalPolicyRefreshRequired, formalBasePolicyAsOfDate, concentratedGateShare, concentratedStrategy, activeItems, orderedRows, error, notice, reload } = lab
+  const { health, repairItems, formalPolicyRefreshRequired, formalBasePolicyAsOfDate, concentratedGateShare, concentratedStrategy, activeItems, orderedRows, error, notice, staleBanner, reload } = lab
   const alerts = (
     <>
+      {staleBanner ? (
+        <div className="flex items-center gap-2 rounded-lg border border-warn/35 bg-warn/[0.08] px-3 py-1.5 text-[0.8125rem] text-slate-100" role="status">
+          <StatusIcon tone="warn" size={11} /><span>{staleBanner}</span>
+        </div>
+      ) : null}
       {health?.latest_record_status === 'invalid' ? (
         <div className="flex items-center gap-2 rounded-lg border border-fail/35 bg-fail/[0.06] px-3 py-1.5 text-[0.8125rem] text-slate-100" role="alert">
           <StatusIcon tone="fail" size={11} /><span><b>決策證據批次無效</b>：{formatDate(health.latest_record_date, '最新日期')} 決策紀錄與 canonical matrix 對不上（列數 {health.decision_rows}/{health.matrix_rows}、可評估 {health.decision_evaluable_rows}/{health.matrix_evaluable_rows}、不一致 {health.mismatch_rows}）；不歸因為各策略 PIT 缺欄。請通知 M1-c 補跑決策紀錄。</span>

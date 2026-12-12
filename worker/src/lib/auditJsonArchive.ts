@@ -25,9 +25,13 @@ export const AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES = 1024
 export const AUDIT_JSON_REF_V2_TARGET_ID = 'strategy_decision_log_ref_v2'
 export const AUDIT_JSON_REF_V2_SCHEMA = 'strategy-decision-json-ref-v2'
 export const AUDIT_JSON_REF_V2_GATE_KEY = 'retention:audit-json:strategy-decision-ref-v2:v1'
+export const AUDIT_JSON_PAPER_PENDING_ITEMS_GATE_KEY = 'retention:audit-json:paper-pending-buy-items:v1'
+export const AUDIT_JSON_PAPER_FILTER_AUDIT_GATE_KEY = 'retention:audit-json:paper-pending-buy-filter-audit:v1'
+export const AUDIT_JSON_CORE_DAILY_RECO_GATE_KEY = 'retention:audit-json:core-daily-recommendations:v1'
 // V5 rebuild/repair rewrites most decision rows within 4 days; older rewrites
 // only undo the compaction and are compacted again on a later night.
 export const STRATEGY_DECISION_REF_V2_HOT_DAYS = 7
+export const CORE_DAILY_RECOMMENDATIONS_HOT_DAYS = 372
 // 1000 rows / 20 rows per CAS statement. Statement-local MAX(rowid) numbering
 // is collision-free only while one atomic D1 batch carries the whole attempt.
 const REF_V2_MAX_STATEMENTS_PER_ATTEMPT = 50
@@ -38,25 +42,38 @@ export type AuditJsonArchiveTargetId =
   | 'screener_funnel_items'
   | 'canonical_screener_funnel_items'
   | typeof AUDIT_JSON_REF_V2_TARGET_ID
+  | 'pending_buy_items'
+  | 'pending_buy_filter_audit'
+  | 'daily_recommendations'
 
 type AuditJsonArchiveTable =
   | 'paper_execution_events'
   | 'strategy_decision_log'
   | 'screener_funnel_items'
+  | 'pending_buy_items'
+  | 'pending_buy_filter_audit'
+  | 'daily_recommendations'
 
 type AuditJsonTargetConfig = {
   id: AuditJsonArchiveTargetId
   table: AuditJsonArchiveTable
   dateColumn: string
   keyColumn: string
+  /** Optional composite pointer identity columns when row id changes on rewrite (C-1: date,stock_id). */
+  pointerKeyColumns?: readonly string[]
   selectedColumns: string[]
   blobColumns: string[]
-  /** Compact in place to ref-v2 and move the row to the table tail so SQLite frees pages. */
-  mode?: 'ref_v2_move'
+  /**
+   * ref_v2_move: compact decision_log to ref-v2 and move rowid to tail.
+   * rewrite_move_seq: scrub to R2 pointer, advance sqlite_sequence, and move AUTOINCREMENT id to tail (C-1).
+   */
+  mode?: 'ref_v2_move' | 'rewrite_move_seq'
   hotDays?: number
-  /** Excluded from default target lists; runs only when named and the KV gate is open. */
+  /** Excluded from default target lists; runs only when named and its own KV gate is open. */
   optIn?: boolean
-  /** Threshold baked into the partial index of the not-yet-archived rows (learning 0069). */
+  /** Dedicated KV gate key for opt-in targets (P-1/C-1 never share ref-v2's gate). */
+  gateKey?: string
+  /** Threshold baked into the partial index of the not-yet-archived rows. */
   pendingIndexMinBlobBytes?: number
 }
 
@@ -255,6 +272,94 @@ const AUDIT_JSON_TARGETS: AuditJsonTargetConfig[] = [
     mode: 'ref_v2_move',
     hotDays: STRATEGY_DECISION_REF_V2_HOT_DAYS,
     optIn: true,
+    gateKey: AUDIT_JSON_REF_V2_GATE_KEY,
+  },
+  // Card #631 PR-1 P-1: paper pending_buy_items JSON columns (30d, independent KV gate).
+  {
+    id: 'pending_buy_items',
+    table: 'pending_buy_items',
+    dateColumn: 'created_at',
+    keyColumn: 'id',
+    selectedColumns: [
+      'id',
+      'run_id',
+      'symbol',
+      'name',
+      'signal',
+      'debate_verdict',
+      'debate_status',
+      'execution_status',
+      'watch_points_json',
+      'debate_turns_json',
+      'created_at',
+      'updated_at',
+    ],
+    blobColumns: ['watch_points_json', 'debate_turns_json'],
+    optIn: true,
+    gateKey: AUDIT_JSON_PAPER_PENDING_ITEMS_GATE_KEY,
+    pendingIndexMinBlobBytes: AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
+  },
+  // Card #631 PR-1 P-1 (Wei W-4): paper pending_buy_filter_audit details_json (30d, independent KV gate).
+  {
+    id: 'pending_buy_filter_audit',
+    table: 'pending_buy_filter_audit',
+    dateColumn: 'created_at',
+    keyColumn: 'id',
+    selectedColumns: [
+      'id',
+      'run_id',
+      'trade_date',
+      'source_reco_date',
+      'symbol',
+      'stage',
+      'action',
+      'reason_code',
+      'details_json',
+      'created_at',
+    ],
+    blobColumns: ['details_json'],
+    optIn: true,
+    gateKey: AUDIT_JSON_PAPER_FILTER_AUDIT_GATE_KEY,
+    pendingIndexMinBlobBytes: AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
+  },
+  // Card #631 PR-1 C-1 (Wei W-6/W-7): core daily_recommendations rewrite-move scrub (372d, all 6 JSON/text cols).
+  {
+    id: 'daily_recommendations',
+    table: 'daily_recommendations',
+    dateColumn: 'date',
+    keyColumn: 'id',
+    pointerKeyColumns: ['date', 'stock_id'],
+    selectedColumns: [
+      'id',
+      'date',
+      'stock_id',
+      'symbol',
+      'name',
+      'rank',
+      'score',
+      'signal',
+      'confidence',
+      'reason',
+      'watch_points',
+      'alpha_context',
+      'alpha_allocation',
+      'ml_vote_summary',
+      'score_components',
+      'created_at',
+    ],
+    blobColumns: [
+      'alpha_context',
+      'alpha_allocation',
+      'ml_vote_summary',
+      'score_components',
+      'watch_points',
+      'reason',
+    ],
+    mode: 'rewrite_move_seq',
+    hotDays: CORE_DAILY_RECOMMENDATIONS_HOT_DAYS,
+    optIn: true,
+    gateKey: AUDIT_JSON_CORE_DAILY_RECO_GATE_KEY,
+    pendingIndexMinBlobBytes: AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
   },
 ]
 
@@ -272,14 +377,21 @@ export function isOptInAuditJsonTarget(value: string): boolean {
   return TARGET_BY_ID.get(value as AuditJsonArchiveTargetId)?.optIn === true
 }
 
-export async function readAuditJsonRefV2Gate(kv?: Pick<KVNamespace, 'get'> | null): Promise<AuditJsonRefV2GateMode | null> {
+export async function readAuditJsonTargetGate(
+  kv: Pick<KVNamespace, 'get'> | null | undefined,
+  gateKey: string,
+): Promise<AuditJsonRefV2GateMode | null> {
   if (!kv) return null
   try {
-    const gate = await kv.get(AUDIT_JSON_REF_V2_GATE_KEY, 'json') as { mode?: unknown } | null
+    const gate = await kv.get(gateKey, 'json') as { mode?: unknown } | null
     return gate?.mode === 'manual' || gate?.mode === 'scheduled' ? gate.mode : null
   } catch {
     return null
   }
+}
+
+export async function readAuditJsonRefV2Gate(kv?: Pick<KVNamespace, 'get'> | null): Promise<AuditJsonRefV2GateMode | null> {
+  return readAuditJsonTargetGate(kv, AUDIT_JSON_REF_V2_GATE_KEY)
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -408,6 +520,10 @@ function retentionEligibilityWhere(target: AuditJsonTargetConfig): string {
               LIMIT 1
            ), ''))`
   }
+  if (target.id === 'pending_buy_items') {
+    // Design §1.1: skip debate_status='pending' rows that may still be updated by orchestrator.
+    return `COALESCE(pending_buy_items.debate_status, '') <> 'pending'`
+  }
   if (target.id !== 'screener_funnel_items') return '1=1'
   return `NOT EXISTS (
            SELECT 1
@@ -439,6 +555,16 @@ function byteLength(value: unknown): number {
 
 function rowBlobBytes(row: Record<string, unknown>, target: AuditJsonTargetConfig): number {
   return target.blobColumns.reduce((sum, column) => sum + byteLength(row[column]), 0)
+}
+
+function pointerKey(row: Record<string, unknown>, target: AuditJsonTargetConfig): { keyColumn: string; keyValue: string | number } {
+  if (target.pointerKeyColumns?.length) {
+    return {
+      keyColumn: target.pointerKeyColumns.join(','),
+      keyValue: target.pointerKeyColumns.map((column) => String(row[column] ?? '')).join(':'),
+    }
+  }
+  return { keyColumn: target.keyColumn, keyValue: rowKey(row, target) }
 }
 
 type AuditJsonPointerInput = {
@@ -637,19 +763,20 @@ export function auditJsonRowsPerUpdateStatement(blobColumnCount: number): number
 export function buildAuditJsonCompareAndSwap(
   target: AuditJsonTargetConfig, rows: Record<string, unknown>[],
   pointerFor: (row: Record<string, unknown>, blobColumn: string) => unknown,
-  options: { moveRowid?: boolean } = {},
+  options: { moveRowid?: boolean; moveAutoincrementSeqOffset?: number } = {},
 ) {
   const keyMatch = `json_extract(b.value,'$.original.${target.keyColumn}') IS ${target.table}.${target.keyColumn}`
   const same = target.selectedColumns.map(column =>
     `json_extract(b.value,'$.original.${column}') IS ${target.table}.${column}`).join(' AND ')
   // Shrinking a row in place frees no SQLite page. A new rowid re-inserts the
-  // row at the table tail so emptied leaf pages are released. The uncorrelated
-  // MAX is evaluated once per statement, so ord 0..n-1 yields unique rowids
-  // and a writer insert between statements is already counted in the next MAX.
+  // row at the table tail so emptied leaf pages are released.
   const moveRowid = options.moveRowid === true
-  const rowidAssignment = moveRowid
-    ? `rowid=(SELECT MAX(rowid) FROM ${target.table})+1+(SELECT json_extract(b.value,'$.ord') FROM backed_up b WHERE ${keyMatch}),`
-    : ''
+  const seqMove = options.moveAutoincrementSeqOffset != null
+  const rowidAssignment = seqMove
+    ? `${target.keyColumn}=(SELECT seq FROM sqlite_sequence WHERE name='${target.table}')-${options.moveAutoincrementSeqOffset}+1+(SELECT json_extract(b.value,'$.ord') FROM backed_up b WHERE ${keyMatch}),`
+    : moveRowid
+      ? `rowid=(SELECT MAX(rowid) FROM ${target.table})+1+(SELECT json_extract(b.value,'$.ord') FROM backed_up b WHERE ${keyMatch}),`
+      : ''
   const assignments = rowidAssignment + target.blobColumns.map(column =>
     `${column}=(SELECT json_extract(b.value,'$.pointers.${column}') FROM backed_up b WHERE ${keyMatch})`).join(',')
   // SQLite permits NULL in a non-integer PRIMARY KEY unless NOT NULL is explicit.
@@ -667,7 +794,7 @@ export function buildAuditJsonCompareAndSwap(
     rowsJson: JSON.stringify(rows.map((row, ord) => ({
       original: Object.fromEntries(target.selectedColumns.map(column => [column, row[column] ?? null])),
       pointers: Object.fromEntries(target.blobColumns.map(column => [column, pointerFor(row, column)])),
-      ...(moveRowid ? { ord } : {}),
+      ...(moveRowid || seqMove ? { ord } : {}),
     }))),
   }
 }
@@ -677,6 +804,35 @@ async function scrubArchivedRows(
   cutoffDate: string, pointerFor: (row: Record<string, unknown>, blobColumn: string) => unknown,
 ): Promise<number> {
   if (!rows.length) return 0
+  if (target.mode === 'rewrite_move_seq') {
+    // C-1 (design.md §1.3): advance sqlite_sequence by rows.length first, then move each row
+    // to (seq - rows.length + 1 + ord) with CAS scrub in one atomic D1 batch, then verify seq === MAX(id).
+    const perStatement = 20
+    const statements: D1PreparedStatement[] = [
+      db.prepare(`UPDATE sqlite_sequence
+         SET seq = MAX(seq, COALESCE((SELECT MAX(${target.keyColumn}) FROM ${target.table}), 0)) + ?
+       WHERE name = ?`).bind(rows.length, target.table),
+    ]
+    for (let i = 0; i < rows.length; i += perStatement) {
+      const slice = rows.slice(i, i + perStatement)
+      const exact = buildAuditJsonCompareAndSwap(target, slice, pointerFor, {
+        moveAutoincrementSeqOffset: rows.length - i,
+      })
+      statements.push(db.prepare(exact.sql).bind(exact.rowsJson, cutoffDate))
+    }
+    if (statements.length > REF_V2_MAX_STATEMENTS_PER_ATTEMPT + 1) {
+      throw new Error('rewrite_move_seq_batch_not_atomic')
+    }
+    const results = await db.batch(statements)
+    const changed = results.slice(1).reduce((sum, result) => sum + Number(result.meta?.changes ?? 0), 0)
+    if (changed !== rows.length) throw new Error('audit_json_source_changed_before_scrub')
+    const check = await db.prepare(`SELECT (SELECT seq FROM sqlite_sequence WHERE name=?) AS seq,
+      (SELECT MAX(${target.keyColumn}) FROM ${target.table}) AS max_id`).bind(target.table).first<{ seq: number | null; max_id: number | null }>()
+    if (check?.seq == null || check?.max_id == null || Number(check.seq) !== Number(check.max_id)) {
+      throw new Error(`audit_json_sequence_mismatch:seq=${check?.seq}:max_id=${check?.max_id}`)
+    }
+    return changed
+  }
   const moveRowid = target.mode === 'ref_v2_move'
   const statements: D1PreparedStatement[] = []
   const perStatement = auditJsonRowsPerUpdateStatement(target.blobColumns.length)
@@ -867,16 +1023,22 @@ export async function runAuditJsonArchiveRetention(
     total_archived_blob_bytes: 0,
   }
 
-  // The KV gate is the kill switch for opt-in targets: read on every attempt,
-  // and a closed gate writes nothing (no R2, manifest, ledger or source row).
+  // Per-target KV gate is the kill switch for opt-in targets: each opt-in target has its
+  // own independent KV gate key (P-1/C-1 never share ref-v2's gate). Closed gate writes nothing.
   const requestedTargets = selectedTargets(options.targets)
-  const refV2Gate = requestedTargets.some((target) => target.optIn) ? await readAuditJsonRefV2Gate(env.KV) : null
-  const runnableTargets = requestedTargets.filter((target) => !target.optIn || refV2Gate)
-  for (const target of requestedTargets.filter((target) => target.optIn && !refV2Gate)) {
+  const gateModeByTarget = new Map<AuditJsonArchiveTargetId, AuditJsonRefV2GateMode | null>()
+  for (const target of requestedTargets) {
+    if (!target.optIn) continue
+    const key = target.gateKey ?? AUDIT_JSON_REF_V2_GATE_KEY
+    gateModeByTarget.set(target.id, await readAuditJsonTargetGate(env.KV, key))
+  }
+  const runnableTargets = requestedTargets.filter((target) => !target.optIn || gateModeByTarget.get(target.id))
+  for (const target of requestedTargets.filter((target) => target.optIn && !gateModeByTarget.get(target.id))) {
     result.tables.push({
       target: target.id, table: target.table, candidate_rows: 0, archived_rows: 0, scrubbed_rows: 0,
       archived_blob_bytes: 0, r2_key: null, snapshot_id: null, checksum: null, status: 'skipped',
-      cursor_date: null, cursor_key: null, backlog_remaining: false, skipped_reason: 'ref_v2_gate_off',
+      cursor_date: null, cursor_key: null, backlog_remaining: false,
+      skipped_reason: target.id === AUDIT_JSON_REF_V2_TARGET_ID ? 'ref_v2_gate_off' : 'target_gate_off',
     })
   }
   if (!runnableTargets.length) return result
@@ -894,10 +1056,10 @@ export async function runAuditJsonArchiveRetention(
 
   for (const target of runnableTargets) {
     const refV2 = target.mode === 'ref_v2_move'
-    // ref-v2 ignores retention_days/min_blob_bytes: it compacts every row older
-    // than its hot window, independent of the scheduler's 30-day audit window.
-    const cutoffDate = refV2
-      ? isoDateOffset(businessDate, -(target.hotDays ?? STRATEGY_DECISION_REF_V2_HOT_DAYS))
+    const rewriteSeq = target.mode === 'rewrite_move_seq'
+    // ref-v2 and rewrite_move_seq (C-1 372d) use their dedicated hotDays window.
+    const cutoffDate = (refV2 || rewriteSeq) && target.hotDays != null
+      ? isoDateOffset(businessDate, -target.hotDays)
       : runCutoffDate
     const targetDb = databaseForTable(env, target.table)
     const cursor = dryRun
@@ -991,10 +1153,11 @@ export async function runAuditJsonArchiveRetention(
       const compacted = new Map<Record<string, unknown>, Record<string, unknown>>()
       let reclaimedBlobBytes = 0
       for (const row of rows) {
+        const pk = pointerKey(row, target)
         const pointers = refV2
           ? compactRefV2Row(row, target.blobColumns, refV2ArchiveDigest(checksum))
           : Object.fromEntries(target.blobColumns.map(blobColumn => [blobColumn, compactBlob(target, row[blobColumn], {
-            table: target.table, keyColumn: target.keyColumn, keyValue: rowKey(row, target),
+            table: target.table, keyColumn: pk.keyColumn, keyValue: pk.keyValue,
             blobColumn, snapshotId, r2Key, checksum, archivedAt,
             originalByteLength: byteLength(row[blobColumn]),
           })]))

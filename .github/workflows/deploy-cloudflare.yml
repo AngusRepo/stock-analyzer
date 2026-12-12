@@ -143,7 +143,7 @@ jobs:
           CHOICE: ${{ github.event_name == 'workflow_dispatch' && inputs.units || 'changed' }}
         run: |
           set -e
-          live="$(node tools/deploy_monitoring_worker_with_provenance.mjs --live)"
+          live="$(node scripts/deploy_monitoring_worker_with_provenance.mjs --live)"
           python3 tools/deploy_units.py monitoring --choice "$CHOICE" --live "$live" | tee -a "$GITHUB_OUTPUT"
       # Order: D1 → Worker → monitoring Worker → Pages (CD_DESIGN.md). Each deploy script re-checks HEAD, a clean tree and its guards.
       # D1 runs for every monitoring deploy: both conditions read the same decision output.
@@ -154,7 +154,7 @@ jobs:
         run: |
           set -e
           # No CD unit applies migrations yet (E-6): new Worker code must not go out ahead of its schema.
-          python3 tools/d1/migrations.py status > "$RUNNER_TEMP/d1.jsonl"
+          python3 scripts/d1/migrations.py status > "$RUNNER_TEMP/d1.jsonl"
           python3 - "$RUNNER_TEMP/d1.jsonl" <<'EOF'
           import json, sys
           bad = [(db['db'], r['name'], r['status']) for db in map(json.loads, open(sys.argv[1]))
@@ -173,7 +173,7 @@ jobs:
           # resets version-scoped state such as the allocator forecast writer activation).
           live="$(curl --max-time 20 -fsS -H 'Cache-Control: no-cache' https://stockvision-worker.angus-solo-dev.workers.dev/api/health | jq -r '.provenance.sourceSha // ""' || true)"
           if [ "$live" = "$GITHUB_SHA" ]; then echo "worker already live at $live"; exit 0; fi
-          node tools/deploy_worker_with_provenance.mjs
+          node scripts/deploy_worker_with_provenance.mjs
       - name: Verify Worker
         id: verify-worker
         if: steps.tip.outputs.current == 'true' && env.WORKER == 'true'
@@ -197,7 +197,7 @@ jobs:
           set -e
           # The plan gated from the Worker/Pages live versions; gate the monitoring range too (unknown: HEAD only).
           python3 tools/deploy_units.py gate --base "$BASE"
-          node tools/deploy_monitoring_worker_with_provenance.mjs
+          node scripts/deploy_monitoring_worker_with_provenance.mjs
       - name: Deploy Pages
         if: steps.tip.outputs.current == 'true' && env.PAGES == 'true'
         env:
@@ -210,7 +210,7 @@ jobs:
           [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA" ] || { echo "::notice::main moved; skipping Pages"; exit 0; }
           live="$(curl --max-time 20 -fsS -H 'Cache-Control: no-cache' "https://stockvision-frontend.pages.dev/production-provenance.json?t=${GITHUB_RUN_ID}-pre" | jq -r '.sourceSha // ""' || true)"
           if [ "$live" = "$GITHUB_SHA" ]; then echo "pages already live at $live"; exit 0; fi
-          node tools/deploy_pages_with_provenance.mjs
+          node scripts/deploy_pages_with_provenance.mjs
       - name: Verify Pages
         id: verify-pages
         if: steps.tip.outputs.current == 'true' && env.PAGES == 'true'
@@ -287,7 +287,7 @@ jobs:
           fi
           # Monitoring: the decision found nothing to deploy (HEAD is equivalent), or the deployed version reports HEAD.
           if [ "$MONITORING" = true ] && [ "$DECISION" = success ]; then
-            m=""; [ "$DEPLOYED" = true ] && m="$(node tools/deploy_monitoring_worker_with_provenance.mjs --live 2>/dev/null || true)"
+            m=""; [ "$DEPLOYED" = true ] && m="$(node scripts/deploy_monitoring_worker_with_provenance.mjs --live 2>/dev/null || true)"
             echo "monitoring: deployed=${DEPLOYED:-<empty>} live=${m:-<empty>} (expected ${GITHUB_SHA})"
             if [ "$DEPLOYED" = false ] || [ "$m" = "$GITHUB_SHA" ]; then units+=(--unit monitoring); fi
           fi
@@ -312,6 +312,6 @@ jobs:
             false) echo "monitoring Worker needs nothing for $GITHUB_SHA"; exit 0 ;;
             *) echo "::error::no monitoring decision for $GITHUB_SHA"; exit 1 ;;
           esac
-          live="$(node tools/deploy_monitoring_worker_with_provenance.mjs --live)"
+          live="$(node scripts/deploy_monitoring_worker_with_provenance.mjs --live)"
           [ "$live" = "$GITHUB_SHA" ] && { echo "monitoring live at $live"; exit 0; }
           echo "monitoring deployment reports ${live:-nothing}, expected $GITHUB_SHA"; exit 1

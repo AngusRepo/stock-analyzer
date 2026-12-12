@@ -51,9 +51,15 @@ test('sections run KPI(流程｜策略) → alerts → ① → ② → ③', () 
 })
 
 test('both data sources load independently', () => {
-  // 策略資料在 hook mount 時就讀（Promise.allSettled），不掛在流程 query 的 enabled／loading 後面。
+  // 策略資料在 hook mount 時由三個獨立 useQuery 立即讀取，不掛在流程 query 的 enabled／loading 後面。
   assert(page.includes('const lab = useStrategyLab()'))
-  assert(lab.includes('useEffect(() => { void load() }, [load])') && lab.includes('Promise.allSettled'))
+  assert(
+    lab.includes('useQuery({')
+    && lab.includes('queryKey: STRATEGY_LEARNING_QUERY_KEY')
+    && lab.includes('queryKey: STRATEGY_SPECS_QUERY_KEY')
+    && lab.includes('queryKey: STRATEGY_EVIDENCE_PROFILES_QUERY_KEY')
+    && !/queryKey:\s*STRATEGY_(?:LEARNING|SPECS|EVIDENCE_PROFILES)_QUERY_KEY[\s\S]{0,200}enabled\s*:/.test(lab),
+  )
   assert(!/useStrategyLab\([^)]+\)/.test(page), 'the hook takes no pipeline state')
   // 流程讀取失敗只讓今日命中變未知，策略表照常；策略讀取中只影響 ③ 與策略 KPI。
   assert(page.includes('error: recIsError') && lab.includes("hits.kind === 'error'") && lab.includes('今日命中未知（不是 0）'))

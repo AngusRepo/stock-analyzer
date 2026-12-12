@@ -213,3 +213,135 @@ def test_changed_selection_policy_preserves_old_ten_sessions_without_transferrin
         after = db.query(f'SELECT * FROM {table} ORDER BY 1', [])
         assert all(row in after for row in rows)
         assert len(after) == len(rows) + (1 if table == 'paired_nav_daily_journal_v1' else 0)
+
+
+def test_empty_optional_session_status_fields_do_not_alter_historical_population_checksum(old_db):
+    from services.paired_nav_daily_review import _introduced_families
+    from services.paired_nav_evidence import read_verified_nav_evidence
+    from services.paired_nav_review_store import read_review_record
+
+    db = old_db
+    stored = db.query("SELECT record_id, as_of_date, created_at FROM paired_nav_review_records_v1 WHERE record_kind='reservation'", [])
+    assert len(stored) == 1
+    reservation = read_review_record(query=db.query, record_id=stored[0]['record_id'])['body']
+    evidence = read_verified_nav_evidence(
+        business_date=stored[0]['as_of_date'],
+        query=db.query,
+        now=datetime.fromisoformat('2026-09-22T14:00:00+00:00'),
+        _population_snapshot_ids=reservation.get('population_snapshot_ids'),
+        _population_observed_at=datetime.fromisoformat(stored[0]['created_at']),
+    )
+    raw_pop = json.loads(evidence.population_json)
+    for pair in raw_pop['pairs']:
+        assert 'unobserved_session_dates' not in pair
+        assert 'superseded_session_dates' not in pair
+    introduced = json.loads(_introduced_families(evidence).population_json)
+    assert introduced['population_checksum'] == reservation['population_checksum']
+    # Historical certificate fixture hash remains completely untouched.
+    base = Path(source.__file__).parent
+    cert = json.loads((base / 'allocator_source_equivalence.json').read_text())
+    assert cert['evidence_fixture_sha256'] == FIXTURE_SHA
+
+
+def test_post_0930_explicit_empty_reservation_reverified_by_daily_review_and_candidate_decision(old_db, monkeypatch):
+    """Post-5b24a387 (2026-09-30) reservations hashed explicit empty unobserved/superseded
+    lists; HEAD must re-verify them in both run_daily_nav_reviews and read_nav_candidate_decision,
+    keep canonical omitted-empty shape on new writes, and still fail closed on tampered digests."""
+    from dataclasses import replace
+    from services import paired_nav_population as pop
+    from services.paired_nav_candidate_decision import read_nav_candidate_decision
+    from services.paired_nav_daily_review import _introduced_families, run_daily_nav_reviews
+    from services.paired_nav_evidence import read_verified_nav_evidence
+    from services.paired_nav_journal import digest, encode
+    from services.paired_nav_review_store import read_review_record
+
+    db = old_db
+    stored_orig = db.query(
+        "SELECT record_id, as_of_date, created_at FROM paired_nav_review_records_v1 WHERE record_kind='reservation'", []
+    )
+    assert len(stored_orig) == 1
+    day = stored_orig[0]['as_of_date']
+    clock = datetime.fromisoformat('2026-09-22T14:00:00+00:00')
+
+    # Verify _introduced_families(alt_raw) == population_with_explicit_empty_session_status(_introduced_families(raw))
+    head_evidence = read_verified_nav_evidence(business_date=day, query=db.query, now=clock)
+    raw_head = json.loads(head_evidence.population_json)
+    raw_alt = pop.population_with_explicit_empty_session_status(raw_head)
+    assert raw_alt is not None and raw_alt['population_checksum'] != raw_head['population_checksum']
+    intro_from_alt_raw = json.loads(_introduced_families(replace(head_evidence, population_json=encode(raw_alt))).population_json)
+    intro_from_helper = pop.population_with_explicit_empty_session_status(json.loads(_introduced_families(head_evidence).population_json))
+    assert intro_from_helper == intro_from_alt_raw
+
+    # Wipe pre-09/30 reservation & review rows and simulate a post-5b24a387 write (explicit empty lists).
+    def _wipe_reviews():
+        triggers = db.query("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name LIKE 'paired_nav_review%'", [])
+        for t in triggers:
+            db.conn.execute(f"DROP TRIGGER {t['name']}")
+        ids = [r['record_id'] for r in db.query("SELECT record_id FROM paired_nav_review_records_v1 WHERE record_kind IN ('reservation','review')", [])]
+        for rid in ids:
+            db.conn.execute('DELETE FROM paired_nav_review_parts_v1 WHERE record_id=?', [rid])
+            db.conn.execute('DELETE FROM paired_nav_review_records_v1 WHERE record_id=?', [rid])
+        for t in triggers:
+            db.conn.execute(t['sql'])
+        db.conn.commit()
+        return triggers
+
+    _wipe_reviews()
+    head_read_pop = pop.read_candidate_population
+
+    def post_0930_read_pop(*args, **kwargs):
+        canonical = head_read_pop(*args, **kwargs)
+        alt = pop.population_with_explicit_empty_session_status(canonical)
+        return alt if alt is not None else canonical
+
+    monkeypatch.setattr(pop, 'read_candidate_population', post_0930_read_pop)
+    first = run_daily_nav_reviews(business_date=day, query=db.query, writer=db.writer, now=clock)
+    assert not first['failures'], first
+    res_rows = db.query("SELECT record_id, payload_checksum FROM paired_nav_review_records_v1 WHERE record_kind='reservation'", [])
+    assert len(res_rows) == 1
+    res_rec = read_review_record(query=db.query, record_id=res_rows[0]['record_id'])
+    assert res_rec['body']['population_checksum'] == intro_from_alt_raw['population_checksum']
+
+    # Switch back to HEAD (canonical omitted-empty shape) and verify BOTH daily review AND candidate decision.
+    monkeypatch.setattr(pop, 'read_candidate_population', head_read_pop)
+    second = run_daily_nav_reviews(business_date=day, query=db.query, writer=db.writer, now=clock)
+    assert not second['failures'], second
+    assert second['status'] == 'daily_nav_reviews_current'
+    assert second['runs'][0]['result']['reviews'][0]['status'] == 'existing_review_verified'
+
+    pair = raw_head['pairs'][0]
+    decision = read_nav_candidate_decision(
+        owner=pair['owner'],
+        candidate_checksum=pair['candidate_checksum'],
+        candidate_artifact_id=pair['candidate_artifact_ids'][0],
+        business_date=day,
+        query=db.query,
+        now=clock,
+    )
+    assert decision['review_id'] == 'sessions_10'
+    assert decision['reservation_checksum'] == res_rows[0]['payload_checksum']
+
+    # Fail-closed guard: a tampered reservation population_checksum matching NEITHER shape must still fail closed.
+    triggers = db.query("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name LIKE 'paired_nav_review%'", [])
+    for t in triggers:
+        db.conn.execute(f"DROP TRIGGER {t['name']}")
+    tampered_body = {**res_rec['body'], 'population_checksum': '0' * 64}
+    tampered_raw = encode(tampered_body)
+    tampered_checksum = digest(tampered_body)
+    db.conn.execute('UPDATE paired_nav_review_parts_v1 SET payload_text=? WHERE record_id=? AND part_no=0', [tampered_raw, res_rows[0]['record_id']])
+    db.conn.execute('UPDATE paired_nav_review_records_v1 SET payload_checksum=? WHERE record_id=?', [tampered_checksum, res_rows[0]['record_id']])
+    for t in triggers:
+        db.conn.execute(t['sql'])
+    db.conn.commit()
+
+    tampered_run = run_daily_nav_reviews(business_date=day, query=db.query, writer=db.writer, now=clock)
+    assert tampered_run['failures'] and tampered_run['failures'][0]['reason'] == 'nav_review_immutable_input_conflict'
+    with pytest.raises(ValueError, match='nav_decision_reservation_source_mismatch'):
+        read_nav_candidate_decision(
+            owner=pair['owner'],
+            candidate_checksum=pair['candidate_checksum'],
+            candidate_artifact_id=pair['candidate_artifact_ids'][0],
+            business_date=day,
+            query=db.query,
+            now=clock,
+        )

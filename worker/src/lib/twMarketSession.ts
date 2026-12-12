@@ -1,4 +1,34 @@
-import { paperExecutionDate } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
+import { resolveTwEquitySessionPhase } from './twEquityMarketContract'
+import { recordedClosure } from './twRecordedClosure'
+
+export type BrokerQuoteWindowReason = 'open' | 'past_session' | 'closed_phase' | 'closed_day'
+
+export type BrokerQuoteWindowResult = {
+  open: boolean
+  reason: BrokerQuoteWindowReason
+}
+
+function twDateFromMs(ms: number): string {
+  return new Date(ms + 8 * 60 * 60_000).toISOString().slice(0, 10)
+}
+
+export async function brokerQuoteWindow(
+  kv: Pick<KVNamespace, 'get'>,
+  tradeDate: string,
+  nowMs = paperExecutionNow(),
+): Promise<BrokerQuoteWindowResult> {
+  if (tradeDate !== twDateFromMs(nowMs)) {
+    return { open: false, reason: 'past_session' }
+  }
+  if (resolveTwEquitySessionPhase(new Date(nowMs)) === 'closed') {
+    return { open: false, reason: 'closed_phase' }
+  }
+  if (await recordedClosure(kv as KVNamespace, tradeDate)) {
+    return { open: false, reason: 'closed_day' }
+  }
+  return { open: true, reason: 'open' }
+}
 
 export function getTwClockParts(now = paperExecutionDate()): { hour: number; minute: number } {
   return {

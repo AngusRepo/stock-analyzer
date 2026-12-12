@@ -13,11 +13,11 @@ per-symbol observation times were never stored.
 
 Only rows whose us_session_date IS NULL are written, so producer-written rows are never touched and
 a rerun is idempotent. Prod write: dry-run by default (writes the plan and SQL to --out); --execute
-needs Wei's go and runs through wrangler like tools/d1/migrations.py.
+needs Wei's go and runs through wrangler like scripts/d1/migrations.py.
 
 Rollout order (controller CD has no migration gate; payload_builder selects us_session_date, so a
 controller release before 0014 fails every load_market_env with `no such column`):
-  1. apply market migration 0014       python tools/d1/migrations.py apply --db market --execute
+  1. apply market migration 0014       python scripts/d1/migrations.py apply --db market --execute
   2. run this backfill                 (dry-run, then --execute)
   3. merge PR-A and approve controller CD (payload_builder as-of join)
   4. after PR-B (usLeading.ts writes the columns, 12/7 re-pin) is live, run this backfill again for
@@ -36,9 +36,9 @@ import sys
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'ml-controller'))
-from migrations import execute_file, query, sql_text  # noqa: E402
+from scripts.d1.migrations import execute_file, query, sql_text  # noqa: E402
 # The sealed training capture owns the staleness bound; payload_builder imports the same constant.
 from services.training_us_capture import US_QUOTE_MAX_STALE_DAYS as MAX_STALE_DAYS  # noqa: E402
 

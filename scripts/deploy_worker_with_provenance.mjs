@@ -58,7 +58,7 @@ if (productionBranch === canonicalProductionBranch) {
   run('git', ['merge-base', '--is-ancestor', canonicalRemoteRef, sourceSha])
 }
 
-const dirty = run('git', ['status', '--porcelain', '--untracked-files=all', '--', 'worker', 'infra/gcp-scheduler-jobs.json', 'tools/deploy_worker_with_provenance.mjs', 'tools/worker_deploy_preflight.mjs'], { capture: true })
+const dirty = run('git', ['status', '--porcelain', '--untracked-files=all', '--', 'worker', 'infra/gcp-scheduler-jobs.json', 'scripts/deploy_worker_with_provenance.mjs', 'scripts/worker_deploy_preflight.mjs'], { capture: true })
 if (dirty) throw new Error(`Worker deployment inputs are dirty:\n${dirty}`)
 if (!existsSync(manifestPath)) throw new Error(`missing scheduler manifest: ${manifestPath}`)
 if (!existsSync(wranglerCli)) throw new Error('locked Worker Wrangler is missing; run npm ci in worker')

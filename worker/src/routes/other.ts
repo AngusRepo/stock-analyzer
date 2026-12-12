@@ -1,4 +1,10 @@
 import { buildDailyFunnelLayers, buildFinalSignalLayer, type StageReasonRow } from '../lib/dailyFunnelSummary'
+import {
+  ARCHIVED_STATUS_LABEL,
+  loadDrainedDatasetArchiveStatus,
+  loadMarketDatasetArchiveStatus,
+  sanitizeDailyRecommendationAuditFields,
+} from '../lib/retentionArchivedDisplay'
 import { Hono } from 'hono'
 
 import { d1SafeInChunks } from '../lib/d1BindChunks'
@@ -258,6 +264,16 @@ import { getAdaptiveParamsForRegime } from '../lib/adaptiveConfig'
 import { fetchTaifexDayClose, fetchTaifexNightClose } from '../lib/twseApi'
 import { finLabRegimeContextD1CategoryScope, finLabRegimeContextScopePredicate } from '../lib/finlabSourceContract'
 import { readUsdTwdRate, resolveUsdTwd } from '../lib/usdTwdRate'
+import {
+  CREDIT_D1_LOOKBACK_DAYS,
+  CREDIT_HY_OAS_SOURCE_FRED_CSV,
+  CREDIT_PROXY_SOURCE_YAHOO,
+  formatCreditProxyText,
+  readCreditHyOas,
+  readCreditProxy,
+  resolveCreditStress,
+  shiftIsoDate,
+} from '../lib/creditSpreadFree'
 
 // ════════════════════════════════════════════════════════════════════════════
 // MARKET routes
@@ -936,6 +952,30 @@ async function loadLatestUsMarketSignal(db: D1Database) {
   }
 }
 
+export async function loadRecentUsHySpread(db: D1Database, cutoffDate: string) {
+  try {
+    const row = await db.prepare(
+      `SELECT date, hy_spread, hy_spread_chg
+       FROM us_market_signals
+       WHERE date >= ? AND hy_spread IS NOT NULL
+       ORDER BY date DESC
+       LIMIT 1`
+    ).bind(cutoffDate).first<any>()
+    if (!row?.date) return null
+    const hySpread = numberOrNull(row.hy_spread)
+    if (hySpread == null) return null
+    return {
+      date: String(row.date).slice(0, 10),
+      hySpread,
+      hySpreadChange: numberOrNull(row.hy_spread_chg),
+      source: 'us_market_signals.hy_spread',
+    }
+  } catch (e) {
+    console.warn('[market/risk] us_market_signals recent hy_spread lookup failed', e)
+    return null
+  }
+}
+
 function parseJsonStringArray(value: unknown): string[] {
   if (Array.isArray(value)) return value.map(String).filter(Boolean)
   if (typeof value !== 'string' || !value.trim()) return []
@@ -1156,19 +1196,59 @@ function fearGreedFactor(
   value: string,
   source: string,
   detail: string,
+  statusOverride?: 'ok' | 'info' | 'missing',
 ) {
   return {
     id,
     label,
     score,
     value,
-    status: score == null ? 'missing' : 'ok',
+    status: statusOverride ?? (score == null ? 'missing' : 'ok'),
     source,
     detail,
   }
 }
 
-function buildFearGreedIndex(args: {
+function creditSourceLabel(source: string | null | undefined): string | null {
+  if (source === CREDIT_HY_OAS_SOURCE_FRED_CSV) return 'FRED 免金鑰 CSV'
+  if (source === 'us_market_signals.hy_spread') return 'D1 us_market_signals'
+  if (source === CREDIT_PROXY_SOURCE_YAHOO) return 'Yahoo HYG/IEI'
+  return null
+}
+
+// Claude SPEC 更正 (12/11 D3 S1): D1 `date` is Taipei pre-open date, not FRED observation date.
+function creditSourceDateDisplay(source: string | null | undefined, sourceDate: string | null | undefined): string | null {
+  if (!sourceDate) return null
+  if (source === 'us_market_signals.hy_spread') return `台北 ${sourceDate} 盤前`
+  return sourceDate
+}
+
+export function buildEffectiveUsSignal(
+  usMarketSignal: Record<string, any> | null,
+  credit: {
+    mode: 'oas' | 'proxy' | null
+    hySpread: number | null
+    hySpreadChange: number | null
+    source: string | null
+    sourceDate: string | null
+    proxy20dPct: number | null
+    proxy5dPct: number | null
+  },
+) {
+  if (!usMarketSignal && !credit.mode) return null
+  return {
+    ...(usMarketSignal ?? {}),
+    hySpread: credit.hySpread,
+    hySpreadChange: credit.hySpreadChange,
+    creditMode: credit.mode,
+    creditSource: credit.source,
+    creditSourceDate: credit.sourceDate,
+    creditProxy20dPct: credit.proxy20dPct,
+    creditProxy5dPct: credit.proxy5dPct,
+  }
+}
+
+export function buildFearGreedIndex(args: {
   row: any
   canonicalOverview: any | null
   regimeContext: any | null
@@ -1181,6 +1261,12 @@ function buildFearGreedIndex(args: {
   const twVol20 = numberOrNull(row?.twii_vol20)
   const hySpread = numberOrNull(usSignal?.hySpread)
   const hySpreadChange = numberOrNull(usSignal?.hySpreadChange)
+  const creditMode = usSignal?.creditMode === 'oas' || usSignal?.creditMode === 'proxy' ? usSignal.creditMode : null
+  const creditSource = typeof usSignal?.creditSource === 'string' ? usSignal.creditSource : null
+  const creditSourceDate = typeof usSignal?.creditSourceDate === 'string' ? usSignal.creditSourceDate : null
+  const creditProxyText = creditMode === 'proxy'
+    ? formatCreditProxyText(numberOrNull(usSignal?.creditProxy20dPct), numberOrNull(usSignal?.creditProxy5dPct))
+    : null
   const dxyReturnPct = usSignal?.dxyReturn == null ? null : numberOrNull(usSignal.dxyReturn)! * 100
   const usdTwdChangePct = numberOrNull(regimeContext?.usdTwdChangePct)
   const gspcReturnPct = usSignal?.gspcReturn == null ? null : numberOrNull(usSignal.gspcReturn)! * 100
@@ -1190,10 +1276,13 @@ function buildFearGreedIndex(args: {
     scoreFromFearGreedRange(usVix, 35, 12),
     scoreFromFearGreedRange(twVol20, 55, 12),
   ])
-  const creditScore = averageNumbers([
-    scoreFromFearGreedRange(hySpread, 5.5, 2.5),
-    scoreFromFearGreedRange(hySpreadChange, 0.35, -0.2),
-  ])
+  // Wei W2: HYG/IEI proxy is display-only and MUST NOT enter Fear & Greed numerical score.
+  const creditScore = hySpread == null
+    ? null
+    : averageNumbers([
+      scoreFromFearGreedRange(hySpread, 5.5, 2.5),
+      scoreFromFearGreedRange(hySpreadChange, 0.35, -0.2),
+    ])
   const fxScore = averageNumbers([
     scoreFromFearGreedRange(dxyReturnPct, 1.2, -1.2),
     scoreFromFearGreedRange(usdTwdChangePct, 1.0, -0.8),
@@ -1202,6 +1291,32 @@ function buildFearGreedIndex(args: {
     scoreFromFearGreedRange(gspcReturnPct, -2, 2),
     scoreFromFearGreedRange(soxReturnPct, -4, 4),
   ])
+  const creditFactorValue = hySpread != null
+    ? `高收益債利差 ${hySpread.toFixed(2)}%`
+    : (creditProxyText ?? '待匯入')
+  const creditFactorSource = hySpread != null
+    ? (creditSource ?? 'us_market_signals.hy_spread')
+    : creditProxyText != null
+      ? (creditSource ?? CREDIT_PROXY_SOURCE_YAHOO)
+      : 'us_market_signals.hy_spread'
+  const creditFactorDetail = (() => {
+    const label = creditSourceLabel(creditFactorSource)
+    const dateLabel = creditSourceDateDisplay(creditFactorSource, creditSourceDate)
+    if (hySpread != null) {
+      const base = '信用利差擴大通常代表市場風險承受度下降。'
+      return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
+    }
+    if (creditProxyText != null) {
+      const dateSuffix = dateLabel ? `，${dateLabel}` : ''
+      return `FRED 利差暫時讀不到，改用 ETF 代理僅供顯示，不計入貪婪指數（${label ?? 'Yahoo HYG/IEI'}${dateSuffix}）。`
+    }
+    return '信用利差擴大通常代表市場風險承受度下降。'
+  })()
+  const creditFactorStatus = hySpread != null
+    ? 'ok'
+    : creditProxyText != null
+      ? 'info'
+      : 'missing'
 
   const factors = [
     fearGreedFactor(
@@ -1232,9 +1347,10 @@ function buildFearGreedIndex(args: {
       'credit_stress',
       '信用風險',
       creditScore == null ? null : clamp100(creditScore),
-      hySpread == null ? '待匯入' : `高收益債利差 ${hySpread.toFixed(2)}%`,
-      'us_market_signals.hy_spread',
-      '信用利差擴大通常代表市場風險承受度下降。',
+      creditFactorValue,
+      creditFactorSource,
+      creditFactorDetail,
+      creditFactorStatus,
     ),
     fearGreedFactor(
       'safe_haven_fx',
@@ -1268,7 +1384,7 @@ function buildFearGreedIndex(args: {
   }
 }
 
-function buildHedgeSentimentFactors(args: {
+export function buildHedgeSentimentFactors(args: {
   row: any
   regimeContext: any | null
   usSignal: any | null
@@ -1280,6 +1396,30 @@ function buildHedgeSentimentFactors(args: {
   const twVol20 = numberOrNull(row?.twii_vol20)
   const usVix = numberOrNull(row?.vix) ?? numberOrNull(usSignal?.vixClose)
   const hySpread = numberOrNull(usSignal?.hySpread)
+  const creditMode = usSignal?.creditMode === 'oas' || usSignal?.creditMode === 'proxy' ? usSignal.creditMode : null
+  const creditSource = typeof usSignal?.creditSource === 'string' ? usSignal.creditSource : null
+  const creditSourceDate = typeof usSignal?.creditSourceDate === 'string' ? usSignal.creditSourceDate : null
+  const creditProxyText = creditMode === 'proxy'
+    ? formatCreditProxyText(numberOrNull(usSignal?.creditProxy20dPct), numberOrNull(usSignal?.creditProxy5dPct))
+    : null
+  const hySpreadSource = hySpread != null
+    ? (creditSource ?? 'us_market_signals.hy_spread')
+    : creditProxyText != null
+      ? (creditSource ?? CREDIT_PROXY_SOURCE_YAHOO)
+      : 'us_market_signals.hy_spread'
+  const hySpreadDetail = (() => {
+    const label = creditSourceLabel(hySpreadSource)
+    const dateLabel = creditSourceDateDisplay(hySpreadSource, creditSourceDate)
+    if (hySpread != null) {
+      const base = '信用利差擴大通常代表市場要求更高風險補償。'
+      return label && dateLabel ? `${base}（${label}，${dateLabel}）` : base
+    }
+    if (creditProxyText != null) {
+      const dateSuffix = dateLabel ? `，${dateLabel}` : ''
+      return `FRED 利差暫時讀不到，改用 ETF 代理僅供顯示，不計入避險分數（${label ?? 'Yahoo HYG/IEI'}${dateSuffix}）。`
+    }
+    return '信用利差擴大通常代表市場要求更高風險補償。'
+  })()
   const dxyReturnPct = usSignal?.dxyReturn == null ? null : numberOrNull(usSignal.dxyReturn)! * 100
   const usdTwd = numberOrNull(regimeContext?.usdTwd)
   const usdTwdChangePct = numberOrNull(regimeContext?.usdTwdChangePct)
@@ -1328,10 +1468,10 @@ function buildHedgeSentimentFactors(args: {
     {
       id: 'hy_spread',
       label: '高收益債利差',
-      value: hySpread == null ? '待匯入' : `${hySpread.toFixed(2)}%`,
+      value: hySpread != null ? `${hySpread.toFixed(2)}%` : (creditProxyText ?? '待匯入'),
       raw_value: hySpread,
-      source: 'us_market_signals.hy_spread',
-      detail: '信用利差擴大通常代表市場要求更高風險補償。',
+      source: hySpreadSource,
+      detail: hySpreadDetail,
     },
     {
       id: 'dxy_return',
@@ -1368,7 +1508,7 @@ function hedgeSentimentLabel(score: number | null): string {
   return '低避險'
 }
 
-function buildHedgeSentiment(args: {
+export function buildHedgeSentiment(args: {
   row: any
   regimeContext: any | null
   usSignal: any | null
@@ -1380,6 +1520,7 @@ function buildHedgeSentiment(args: {
   const pcr = numberOrNull(regimeContext?.putCallRatio)
   const twVol20 = numberOrNull(row?.twii_vol20)
   const usVix = numberOrNull(row?.vix) ?? numberOrNull(usSignal?.vixClose)
+  // Wei W2: in proxy mode hySpread and hySpreadChange are null, so proxy never enters hedgeSentiment score.
   const hySpread = numberOrNull(usSignal?.hySpread)
   const hySpreadChange = numberOrNull(usSignal?.hySpreadChange)
   const dxyReturnPct = usSignal?.dxyReturn == null ? null : numberOrNull(usSignal.dxyReturn)! * 100
@@ -2713,7 +2854,7 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     databaseForDataDomain(c.env, 'market'),
     row.date,
   ).catch(() => null)
-  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord] = await Promise.all([
+  const [canonicalOverview, creditTradingBase, institutionalFlows, regimeContext, usMarketSignal, globalEventContext, marketRiskDetail, runtimeRisk, usdTwdRecord, creditHyOasRecord, creditProxyRecord] = await Promise.all([
     loadCanonicalMarketOverview(databaseForDataDomain(c.env, 'market')),
     loadCanonicalCreditTrading(databaseForDataDomain(c.env, 'market')),
     loadCanonicalInstitutionalFlows(databaseForDataDomain(c.env, 'market')),
@@ -2723,7 +2864,24 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     loadMarketRiskDetailBreakdown(databaseForDataDomain(c.env, 'market')),
     loadRuntimeMarketRisk(c.env),
     readUsdTwdRate(c.env.KV).catch(() => null),
+    readCreditHyOas(c.env.KV).catch(() => null),
+    readCreditProxy(c.env.KV).catch(() => null),
   ])
+  const todayTw = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  // Claude C2: if latest us_market_signals row has null hy_spread, look back up to 10 days for recent non-null hy_spread.
+  const d1HySignal = usMarketSignal?.hySpread != null
+    ? {
+      date: usMarketSignal.date,
+      hySpread: usMarketSignal.hySpread,
+      hySpreadChange: usMarketSignal.hySpreadChange,
+      source: 'us_market_signals.hy_spread',
+    }
+    : await loadRecentUsHySpread(
+      databaseForDataDomain(c.env, 'market'),
+      shiftIsoDate(todayTw, -CREDIT_D1_LOOKBACK_DAYS),
+    )
+  const credit = resolveCreditStress(creditHyOasRecord, d1HySignal, creditProxyRecord, todayTw)
+  const effectiveUsSignal = buildEffectiveUsSignal(usMarketSignal, credit)
   const fx = resolveUsdTwd(usdTwdRecord, regimeContext)
   const effectiveRegimeContext = {
     ...(regimeContext ?? {}),
@@ -2764,17 +2922,17 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
     row,
     canonicalOverview,
     regimeContext: effectiveRegimeContext,
-    usSignal: usMarketSignal,
+    usSignal: effectiveUsSignal,
   })
   const hedgeSentimentFactors = buildHedgeSentimentFactors({
     row,
     regimeContext: effectiveRegimeContext,
-    usSignal: usMarketSignal,
+    usSignal: effectiveUsSignal,
   })
   const hedgeSentiment = buildHedgeSentiment({
     row,
     regimeContext: effectiveRegimeContext,
-    usSignal: usMarketSignal,
+    usSignal: effectiveUsSignal,
     factors: hedgeSentimentFactors,
   })
   const rawSummary = String(row.risk_summary ?? '').trim()
@@ -3468,8 +3626,17 @@ export async function buildDailyPipelineSummaries(
     ? { run_id: latestAttempt.run_id, status: latestAttempt.status, created_at: latestAttempt.created_at }
     : null
   if (!latestRun?.run_id) {
+    const funnelArchive = await loadDrainedDatasetArchiveStatus(opsDb, 'ops_funnel_hot_v1', 'screener_funnel_items', date)
     return {
-      funnel_summary: null,
+      funnel_summary: funnelArchive.archived
+        ? {
+            schema_version: 'daily_pipeline_funnel_summary_v1',
+            date,
+            archived: true,
+            status_label: ARCHIVED_STATUS_LABEL,
+            archived_before_date: funnelArchive.archived_before_date,
+          }
+        : null,
       strategy_summary: null,
       latest_funnel_attempt: latestFunnelAttempt,
     }
@@ -3721,6 +3888,14 @@ export async function buildDailyPipelineSummaries(
     return clean.length ? roundMetric(clean.reduce((sum, value) => sum + value, 0) / clean.length) : null
   }
 
+  // Only query O-1 drain archive status when non-permanent funnel stages are absent (0 extra ops queries on hot dates).
+  const hasEphemeralStages = (stageRows ?? []).some(
+    (row: any) => row?.stage && row.stage !== 'final_selection' && row.stage !== 'scoring',
+  )
+  const funnelArchive = hasEphemeralStages
+    ? { archived: false, status_label: null, archived_before_date: null }
+    : await loadDrainedDatasetArchiveStatus(opsDb, 'ops_funnel_hot_v1', 'screener_funnel_items', date)
+
   return {
     funnel_summary: {
       schema_version: 'daily_pipeline_funnel_summary_v1',
@@ -3739,6 +3914,13 @@ export async function buildDailyPipelineSummaries(
       layers,
       stage_counts: stageRows ?? [],
       latest_attempt: latestFunnelAttempt,
+      ...(funnelArchive.archived
+        ? {
+            archived: true,
+            status_label: ARCHIVED_STATUS_LABEL,
+            archived_before_date: funnelArchive.archived_before_date,
+          }
+        : {}),
     },
     strategy_summary: {
       schema_version: 'daily_active_strategy_summary_v2',
@@ -4426,7 +4608,9 @@ recommendations.get('/daily', async (c) => {
 
   // 解析 watch_points JSON
   const tradingConfig = await getTradingConfig(c.env.KV)
-  const recs = (results ?? []).map((r: any) => {
+  const recs = (results ?? []).map((rawRow: any) => {
+    const audit = sanitizeDailyRecommendationAuditFields(rawRow)
+    const r = audit.archived ? { ...rawRow, ...audit.sanitized } : rawRow
     const forecastData = parsePredictionForecastData(r.prediction_forecast_data) ?? {}
     const persistedAlphaContext = parsePredictionForecastData(r.alpha_context)
     const persistedAlphaAllocation = parsePredictionForecastData(r.alpha_allocation)
@@ -4524,6 +4708,7 @@ recommendations.get('/daily', async (c) => {
       institutional_raw_today: institutionalRawToday,
       broker_top_flows_today: brokerTopFlowsToday,
       watch_points: watchPoints,
+      ...(audit.archived ? { archived: true, status_label: ARCHIVED_STATUS_LABEL } : {}),
     }
   })
   // Display-only confidence (percentile + roster agreement, calibrated win rate) and card order;
@@ -4661,8 +4846,28 @@ recommendations.get('/sector-flow', async (c) => {
     ORDER BY total_net DESC
   `).bind(...binds).all<any>()
 
-  // 若今天沒資料，取最近一筆
+  // 若今天沒資料，先檢查指定舊日期是否已超過 MK-6a 釋放門檻（W-14：顯示「已封存」）
   if (!results?.length) {
+    const explicitDate = c.req.query('date')
+    if (explicitDate) {
+      const archiveStatus = await loadMarketDatasetArchiveStatus(
+        databaseForDataDomain(c.env, 'market'),
+        'sector_flow',
+        explicitDate,
+      )
+      if (archiveStatus.archived) {
+        return c.json({
+          date,
+          requested_date: date,
+          archived: true,
+          status_label: ARCHIVED_STATUS_LABEL,
+          archived_before_date: archiveStatus.archived_before_date,
+          stale: false,
+          stale_date: null,
+          flows: [],
+        })
+      }
+    }
     const { results: latest } = await databaseForDataDomain(c.env, 'market').prepare(`
       SELECT *
       FROM sector_flow
@@ -4786,8 +4991,29 @@ recommendations.get('/sector-flow-stocks', async (c) => {
 
   const { results } = await databaseForDataDomain(c.env, 'market').prepare(sql).bind(...binds).all<any>()
 
-  // 若今天沒資料，fallback 最近一天
+  // 若今天沒資料，先檢查指定舊日期是否已超過 MK-6a 釋放門檻（W-14：顯示「已封存」）
   if (!results?.length) {
+    const explicitDate = c.req.query('date')
+    if (explicitDate) {
+      const archiveStatus = await loadMarketDatasetArchiveStatus(
+        databaseForDataDomain(c.env, 'market'),
+        'sector_flow_stocks',
+        explicitDate,
+      )
+      if (archiveStatus.archived) {
+        return c.json({
+          date,
+          requested_date: date,
+          archived: true,
+          status_label: ARCHIVED_STATUS_LABEL,
+          archived_before_date: archiveStatus.archived_before_date,
+          stale: false,
+          stale_date: null,
+          stocks: [],
+          stale_preview_count: 0,
+        })
+      }
+    }
     let fbSql = 'SELECT * FROM sector_flow_stocks WHERE date = (SELECT MAX(date) FROM sector_flow_stocks)'
     const fbBinds: any[] = []
     if (theme) { fbSql += ' AND theme = ?'; fbBinds.push(theme) }

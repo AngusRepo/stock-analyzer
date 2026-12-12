@@ -469,11 +469,15 @@ export async function buildMarketRegimeFactorPacket(
         : 'n/a',
       score: leverage.marginChangePct != null ? factorPacketBandScore(P.leverage, leverage.marginChangePct) : M,
       weight: W.leverage,
-      status: leverage.marginBillion == null ? 'missing' : leverage.marginChangePct != null && factorPacketBandWarn(P.leverage, leverage.marginChangePct) ? 'warn' : 'info',
+      status: leverage.marginChangePct == null ? 'missing' : factorPacketBandWarn(P.leverage, leverage.marginChangePct) ? 'warn' : 'info',
       source: 'canonical_chip_daily.margin_short_amount',
       source_date: leverage.sourceDate ?? date,
       detail: leverage.detail,
-      missing_reason: leverage.marginBillion == null ? 'leverage_missing' : undefined,
+      missing_reason: leverage.marginBillion == null
+        ? 'leverage_missing'
+        : leverage.marginChangePct == null
+          ? 'leverage_change_missing'
+          : undefined,
     }),
     factor({
       id: 'volatility',
@@ -522,7 +526,7 @@ export async function buildMarketRegimeFactorPacket(
       label: '全球事件',
       raw_value: monitorsMissing ? null : monitorRisk,
       value: monitorsMissing ? 'n/a' : `LPPLS ${lppls ?? 'n/a'} / Hawkes ${hawkes ?? 'n/a'}`,
-      score: monitorRisk ? clamp(monitorRisk * 100, 0, 100) : M,
+      score: monitorsMissing ? M : clamp(monitorRisk * 100, 0, 100),
       weight: W.event_monitors,
       status: monitorsMissing ? 'missing' : monitorRisk >= P.eventMonitorWarn ? 'warn' : 'info',
       source: 'market_regime_state.monitors',

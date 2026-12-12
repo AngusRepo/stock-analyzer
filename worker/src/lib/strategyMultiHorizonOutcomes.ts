@@ -1,10 +1,18 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
+  PRICE_HORIZON_V2_FLOOR_DATASET,
+  loadReleasedDateFloorState,
+} from './learningReleasedDateFloor'
+import {
   STRATEGY_EVIDENCE_HORIZON_DAYS,
   STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
 } from './priceHorizonProjection'
 import { SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS } from './selectionReferenceEvidence'
+import {
+  outcomeHorizonTargetDbLabel,
+  writeOutcomeHorizonCountsSnapshot,
+} from './strategyEvidenceProfilesRead'
 
 export const STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION = 'canonical-strategy-selection-outcome-v1'
 export const STRATEGY_MULTI_HORIZON_ROUNDTRIP_COST_BPS = 18
@@ -310,20 +318,35 @@ export async function retireRejectedOutcomes(
 ): Promise<number> {
   // Missing/pending inputs are not terminal. Retire only an exact canonical
   // identity whose price projector explicitly rejected an already-known exit.
-  // Six exact identity predicates use 84 binds (D1 limit 100). Grouping
-  // preserves the rejection/known-date/no-valid-label guards for every row.
-  const statements = chunks(references, 6).map(group => {
-    const predicate = `(signal_date=? AND symbol=? AND producer_run_id=? AND horizon_days=? AND label_schema_version=?
+  // L-5 (Card #631 PR-1, Q-11): once price_horizon_labels_v2 has been drained below a
+  // released-date floor, NOT EXISTS(price_horizon_labels_v2) is no longer proof that no
+  // label existed. Skip dates below the floor AND enforce PRICE_HORIZON_V2_DATE_HOT_SQL
+  // inside the DELETE statement so a concurrent L-5 drain cannot race.
+  // Six exact identity predicates use 84 binds (14 per row, under D1 limit 100).
+  const floorState = await loadReleasedDateFloorState(db, PRICE_HORIZON_V2_FLOOR_DATASET)
+  const hotReferences = floorState.floor
+    ? references.filter((row) => row.signal_date >= floorState.floor!)
+    : references
+  if (!hotReferences.length) return 0
+  // Compare column `signal_date` directly against the released-date floor (0 extra binds).
+  const floorPredicate = floorState.receiptsTable
+    ? `\n       AND COALESCE((SELECT substr(MAX(artifact_id), -10) FROM learning_retention_releases_v1 WHERE dataset_id='${PRICE_HORIZON_V2_FLOOR_DATASET}:released_floor'), '') <= signal_date`
+    : ''
+  const statements = chunks(hotReferences, 6).map(group => {
+    const predicate = `(signal_date=? AND symbol=? AND producer_run_id=? AND horizon_days=? AND label_schema_version=?${floorPredicate}
        AND EXISTS (SELECT 1 FROM price_horizon_label_rejections_v2 r
          WHERE r.stock_id=? AND r.price_date=? AND r.horizon_days=? AND r.projection_version=?
            AND r.exit_date IS NOT NULL AND r.exit_date<=?)
        AND NOT EXISTS (SELECT 1 FROM price_horizon_labels_v2 p
          WHERE p.stock_id=? AND p.price_date=? AND p.horizon_days=? AND p.projection_version=?))`
     return db.prepare(`DELETE FROM canonical_selection_outcomes_v1 WHERE ${group.map(() => predicate).join(' OR ')}`)
-      .bind(...group.flatMap(row => [row.signal_date, row.symbol, row.producer_run_id, horizonDays,
-        STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION, row.stock_id, row.signal_date, horizonDays,
+      .bind(...group.flatMap(row => [
+        row.signal_date, row.symbol, row.producer_run_id, horizonDays,
+        STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION,
+        row.stock_id, row.signal_date, horizonDays,
         STRATEGY_MULTI_HORIZON_PROJECTION_VERSION, asOfDate, row.stock_id, row.signal_date, horizonDays,
-        STRATEGY_MULTI_HORIZON_PROJECTION_VERSION]))
+        STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
+      ]))
   })
   let retired = 0
   for (const group of chunks(statements, OUTCOME_RETIRE_BATCH_STATEMENTS)) {
@@ -379,6 +402,14 @@ export async function materializeStrategyMultiHorizonOutcomes(
     const writtenRows = await persistOutcomes(targetLearningDb, outcomes.filter((row) => !unchanged.has(row)), costBps)
     results.push({ horizonDays, matureRows: outcomes.length, pendingRows, unavailableRows,
       persistedRows: writtenRows + unchanged.size, writtenRows, retiredRows })
+  }
+  try {
+    await writeOutcomeHorizonCountsSnapshot(env.KV, targetLearningDb, {
+      asOfDate,
+      targetDb: outcomeHorizonTargetDbLabel(env),
+    })
+  } catch (error) {
+    console.warn('[strategy-multi-horizon-outcomes] horizon counts snapshot write failed', error)
   }
   const summary = results.map((row) => `${row.horizonDays}d=${row.persistedRows}/${row.matureRows},written=${row.writtenRows},pending=${row.pendingRows},unavailable=${row.unavailableRows},retired=${row.retiredRows}`).join(' ')
   return { asOfDate, referenceRows: references.length, horizons: results,

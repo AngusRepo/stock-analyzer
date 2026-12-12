@@ -38,8 +38,8 @@ def test_production_provenance_rejects_split_source_and_scheduler() -> None:
 
 
 def test_cloudflare_deploy_messages_are_single_cli_arguments_on_windows() -> None:
-    worker_wrapper = (ROOT / "tools" / "deploy_worker_with_provenance.mjs").read_text(encoding="utf-8")
-    pages_wrapper = (ROOT / "tools" / "deploy_pages_with_provenance.mjs").read_text(encoding="utf-8")
+    worker_wrapper = (ROOT / "scripts" / "deploy_worker_with_provenance.mjs").read_text(encoding="utf-8")
+    pages_wrapper = (ROOT / "scripts" / "deploy_pages_with_provenance.mjs").read_text(encoding="utf-8")
 
     assert " scheduler=${schedulerSha256}" not in worker_wrapper
     assert ",scheduler=${schedulerSha256}" in worker_wrapper

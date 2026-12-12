@@ -13,8 +13,8 @@ This tool checks every unrecorded file against the live schema instead:
 record/apply print the plan and stop unless --execute is given. apply refuses while any earlier
 unrecorded file is partial or unverifiable. Run from anywhere; wrangler runs in worker/.
 
-  python tools/d1/migrations.py status [--db learning]
-  python tools/d1/migrations.py apply --db learning [--execute]
+  python scripts/d1/migrations.py status [--db learning]
+  python scripts/d1/migrations.py apply --db learning [--execute]
 """
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parents[2]
 OVERRIDES = Path(__file__).with_name('overrides.json')
@@ -86,16 +88,161 @@ def migrations(db: str) -> list[Migration]:
     return [parse(p) for p in sorted((WORKER / DATABASES[db][1]).glob('*.sql'))]
 
 
-def wrangler(db: str, *args: str) -> str:
+D1_READ_RETRY = MappingProxyType({
+    'attempts': 4,
+    'delays_s': (5, 10, 20),
+    'budget_s': 60,
+})
+_D1_CODE_PATTERNS = (
+    re.compile(r'\[code:\s*(\d+)\]'),
+    re.compile(r'"code"\s*:\s*(\d+)'),
+)
+_D1_RETRY_BUDGET: dict[str, float] = {'remaining_s': float(D1_READ_RETRY['budget_s'])}
+
+
+def create_d1_retry_budget(policy: MappingProxyType = D1_READ_RETRY) -> dict[str, float]:
+    return {'remaining_s': float(policy['budget_s'])}
+
+
+def reset_d1_retry_budget(policy: MappingProxyType = D1_READ_RETRY) -> dict[str, float]:
+    _D1_RETRY_BUDGET['remaining_s'] = float(policy['budget_s'])
+    return _D1_RETRY_BUDGET
+
+
+def _d1_error_codes(stdout: str, stderr: str) -> list[int]:
+    combined = f'{stdout or ""}\n{stderr or ""}'
+    codes: list[int] = []
+    for pattern in _D1_CODE_PATTERNS:
+        codes.extend(int(m.group(1)) for m in pattern.finditer(combined))
+    return codes
+
+
+def _is_only_7403(stdout: str, stderr: str) -> bool:
+    codes = _d1_error_codes(stdout, stderr)
+    return bool(codes) and all(code == 7403 for code in codes)
+
+
+def _split_sql_statements(sql: str) -> list[str] | None:
+    """Strip SQL comments and split on top-level ';' while respecting quoted literals/identifiers.
+    Returns None on unterminated quotes or block comments (fail-closed)."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ''
+        if ch == '-' and nxt == '-':
+            i += 2
+            while i < n and sql[i] != '\n':
+                i += 1
+            buf.append(' ')
+        elif ch == '/' and nxt == '*':
+            end = sql.find('*/', i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+            buf.append(' ')
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            closed = False
+            while i < n:
+                buf.append(sql[i])
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        buf.append(sql[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+        elif ch == ';':
+            stmt = ''.join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = ''.join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _is_read_only_select(sql: str) -> bool:
+    if not isinstance(sql, str):
+        return False
+    statements = _split_sql_statements(sql)
+    if not statements:
+        return False
+    return all(re.match(r'^SELECT\b', stmt, re.I) is not None for stmt in statements)
+
+
+def _is_retryable_command(args: tuple[str, ...]) -> bool:
+    if any(a == '--file' or a.startswith('--file=') for a in args):
+        return False
+    sqls: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == '--command':
+            if i + 1 >= len(args):
+                return False
+            sqls.append(args[i + 1])
+            i += 2
+        elif args[i].startswith('--command='):
+            sqls.append(args[i].split('=', 1)[1])
+            i += 1
+        else:
+            i += 1
+    return len(sqls) == 1 and _is_read_only_select(sqls[0])
+
+
+def _wrangler_detail(stdout: str, stderr: str) -> str:
+    err_tail = (stderr or '').strip()[-600:]
+    out_tail = (stdout or '').strip()[-600:]
+    if err_tail and out_tail:
+        return f'{err_tail} | stdout={out_tail}'
+    return err_tail or out_tail
+
+
+def wrangler(db: str, *args: str, sleep=None, budget: dict[str, float] | None = None) -> str:
     npx = shutil.which('npx')
     if not npx:
         raise RuntimeError('npx_not_found')
-    # --json also keeps wrangler from prompting before a --file import.
-    out = subprocess.run([npx, 'wrangler@4', 'd1', 'execute', DATABASES[db][0], '--remote', '--json', *args],
-                         cwd=WORKER, capture_output=True, text=True, encoding='utf-8', timeout=600)
-    if out.returncode:
-        raise RuntimeError(f'wrangler_failed:{db}:{out.stderr.strip()[-600:]}')
-    return out.stdout
+    retryable = _is_retryable_command(args)
+    attempts = D1_READ_RETRY['attempts'] if retryable else 1
+    delays_s = D1_READ_RETRY['delays_s']
+    active_budget = _D1_RETRY_BUDGET if budget is None else budget
+    sleep_fn = time.sleep if sleep is None else sleep
+    cmd = [npx, 'wrangler@4', 'd1', 'execute', DATABASES[db][0], '--remote', '--json', *args]
+    for attempt in range(1, attempts + 1):
+        # --json also keeps wrangler from prompting before a --file import.
+        out = subprocess.run(cmd, cwd=WORKER, capture_output=True, text=True, encoding='utf-8', timeout=600)
+        if out.returncode == 0:
+            return out.stdout
+        detail = _wrangler_detail(out.stdout, out.stderr)
+        if not retryable or not _is_only_7403(out.stdout, out.stderr):
+            raise RuntimeError(f'wrangler_failed:{db}:{detail}')
+        if attempt >= attempts:
+            raise RuntimeError(
+                f'wrangler_failed:{db}:still failed with 7403 after {attempts} attempts '
+                f'(7403 also indicates a token without D1 permission or wrong account — check token scope): {detail}'
+            )
+        delay = delays_s[min(attempt - 1, len(delays_s) - 1)]
+        if delay > active_budget['remaining_s']:
+            raise RuntimeError(
+                f"D1 read retry budget ({D1_READ_RETRY['budget_s']} s) exhausted: wrangler_failed:{db}:{detail}"
+            )
+        active_budget['remaining_s'] -= delay
+        print(f'wrangler_retry:{db}:transient 7403 (attempt {attempt}/{attempts}); retrying in {delay}s', file=sys.stderr)
+        sleep_fn(delay)
+    raise AssertionError('unreachable')
 
 
 def query(db: str, sql: str) -> list[dict]:
@@ -213,7 +360,7 @@ def apply(db: str, execute: bool) -> None:
                              '(run status: applied_unrecorded means record, pending means retry)') from error
         # The SQL ran: from here on every failure must say the file is executed but not confirmed recorded.
         unrecorded = (f'apply_executed_not_recorded:{db}:{name}: the file ran but its d1_migrations row is not confirmed; '
-                      f'run `python tools/d1/migrations.py status --db {db}`, then `record --db {db} --execute` '
+                      f'run `python scripts/d1/migrations.py status --db {db}`, then `record --db {db} --execute` '
                       'once it reports applied_unrecorded')
         try:
             after = classify([by_name[name]], set(), live_schema(db)[1], probe(db, [name]))[0]

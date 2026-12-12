@@ -9,6 +9,7 @@ import {
 
 export { AUTH_TOKEN_EVENT, clearToken, getToken, setToken } from './apiClient'
 export { authApi } from './authApi'
+import { buildStrategyReadPath } from './strategyLabState'
 export const stocksApi = {
   list:        () => get<any[]>('/stocks'),
   get:         (id: number) => get<any>(`/stocks/${id}`),
@@ -876,6 +877,15 @@ export type StrategyEvidenceProfile = {
   }
 }
 
+export type StrategyReadStaleMeta = {
+  as_of: string
+  reason: 'source_unavailable'
+}
+
+export type StrategyLabReadOptions = ApiRequestOptions & {
+  fresh?: boolean
+}
+
 export type StrategyEvidenceLane = {
   lane_id: string
   label: string
@@ -892,7 +902,7 @@ export type StrategyEvidenceLane = {
   required_mature_dates?: number
   remaining_mature_dates?: number
   gate_results?: Record<string, unknown>
-  horizon_coverage?: Array<{ horizon_days: number; outcome_rows: number }>
+  horizon_coverage?: Array<{ horizon_days: number; outcome_rows: number | null }>
   ready_primary_profiles?: number
   metric_materialized_profiles?: number
   metric_ready_profiles?: number
@@ -952,7 +962,10 @@ export type StrategyEvidenceProfilesResponse = {
   profile_count: number
   complete: boolean
   multi_horizon_authority: 'shadow_only' | 'formal_owner_input_ready' | 'formal_owner'
-  multi_horizon_coverage: Array<{ horizon_days: number; outcome_rows: number }>
+  multi_horizon_coverage: Array<{ horizon_days: number; outcome_rows: number | null }>
+  coverage_source?: 'materialized_counts' | 'presence_probe'
+  coverage_as_of?: string | null
+  stale?: StrategyReadStaleMeta
   lanes: {
     formal: StrategyEvidenceLane
     threshold_route_shadow: StrategyEvidenceLane
@@ -966,6 +979,7 @@ export type StrategyLearningResponse = {
   mode: 'read_only'
   version: string
   date: string
+  stale?: StrategyReadStaleMeta
   spec_source: 'registry' | 'default_fallback'
   specs: Array<Omit<StrategySpec, 'validation'> & {
     validation?: StrategySpec['validation']
@@ -1504,10 +1518,10 @@ export type ResearchGateResponse = {
 }
 
 export const strategyLabApi = {
-  specs: () => get<StrategySpecsResponse>('/admin/strategy/specs'),
-  evidenceProfiles: () => get<StrategyEvidenceProfilesResponse>('/admin/strategy/evidence-profiles'),
+  specs: (options?: ApiRequestOptions) => get<StrategySpecsResponse>(buildStrategyReadPath('/admin/strategy/specs'), options),
+  evidenceProfiles: (options?: StrategyLabReadOptions) => { const { fresh, ...reqOpts } = options ?? {}; return get<StrategyEvidenceProfilesResponse>(buildStrategyReadPath('/admin/strategy/evidence-profiles', { fresh }), reqOpts) },
   dryRun: (date?: string) => post<StrategyDryRunResponse>(`/admin/strategy/dry-run${date ? `?date=${date}` : ''}`),
-  learning: (date?: string) => get<StrategyLearningResponse>(`/admin/strategy/learning${date ? `?date=${date}` : ''}`),
+  learning: (date?: string, options?: StrategyLabReadOptions) => { const { fresh, ...reqOpts } = options ?? {}; return get<StrategyLearningResponse>(buildStrategyReadPath('/admin/strategy/learning', { date, fresh }), reqOpts) },
   experiments: () => get<ResearchExperimentsResponse>('/admin/research/experiments'),
   modelUpgradeStatus: () => get<ModelUpgradeResearchStatusResponse>('/admin/research/model-upgrade/status'),
   seedModelUpgradeRegistry: (body?: { dry_run?: boolean; confirm?: boolean }) => req<any>(
@@ -2085,6 +2099,34 @@ export type PortfolioRiskResponse = {
   missing_settings: Array<{ metric: PortfolioRiskMetric['key']; band: 'limit' | 'warn'; note: string }>
 }
 
+export type PaperGateIntradayCounts = {
+  filled: number
+  deferred: number
+  blocked: number
+  skipped: number
+  total: number
+}
+
+export type PaperGateIntradayBucket = PaperGateIntradayCounts & {
+  start: string
+  end: string
+}
+
+export type PaperGateIntraday = {
+  schema_version: 'paper-gate-intraday-v1'
+  timezone: string
+  bucket_minutes: number
+  session_start: string
+  session_end: string
+  time_basis: string
+  buckets: PaperGateIntradayBucket[]
+  outside_session: {
+    before: PaperGateIntradayCounts
+    after: PaperGateIntradayCounts
+    unknown: PaperGateIntradayCounts
+  }
+}
+
 export type PaperGateCalibrationResponse = {
   status: 'success'
   days: number
@@ -2099,6 +2141,7 @@ export type PaperGateCalibrationResponse = {
   /** Subset of skipped_events. */
   cancelled_events: number
   rows: PaperGateCalibrationRow[]
+  intraday?: PaperGateIntraday
 }
 
 export type ModelPoolWorkbenchSnapshotMeta = {

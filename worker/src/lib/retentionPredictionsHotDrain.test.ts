@@ -230,14 +230,26 @@ test('after the backlog a confirmed pass writes one compact heartbeat a day, the
   // Blocked sources keep their cursors (backlog visible to readiness and the storage closure).
   const blocked = f.sql.prepare(`SELECT COUNT(*) n FROM data_retention_cursors WHERE policy_id='learning_lineage_v1'
     AND dataset_id LIKE 'hot-drain:%' AND dataset_id <> 'hot-drain:predictions' AND status='running' AND backlog_remaining=1`).get() as any
-  assert.equal(blocked.n, 10)
+  assert.equal(blocked.n, 14)
 })
 
 test('the predictions drain job is pinned to predictions; the all-policy preflight stays read-only', () => {
   const scheduler = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
   const drains = scheduler.jobs.filter((job: { task: string }) => job.task === 'retention-hot-window-drain')
-  assert.deepEqual(drains.map((job: { id: string }) => job.id), ['retention-hot-window-drain', 'retention-hot-window-drain-predictions',
-    'retention-hot-window-drain-decision-log', 'retention-hot-window-drain-decision-log-backlog'])
+  assert.deepEqual(drains.map((job: { id: string }) => job.id), [
+    'retention-hot-window-drain',
+    'retention-hot-window-drain-predictions',
+    'retention-hot-window-drain-decision-log',
+    'retention-hot-window-drain-decision-log-backlog',
+    'retention-hot-window-drain-paper',
+    'retention-hot-window-drain-ops-funnel',
+    'retention-hot-window-drain-market-broker-rank',
+    'retention-hot-window-drain-market-theme',
+    'retention-hot-window-drain-market-short',
+    'retention-hot-window-drain-price-horizon-v2',
+    'retention-hot-window-drain-pit-shadow',
+    'retention-hot-window-drain-learning-hot',
+  ])
   assert.equal(new URLSearchParams(drains[0].query).get('confirm_drain'), null)
   const job = drains[1]
   const query = new URLSearchParams(job.query)

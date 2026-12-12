@@ -229,6 +229,21 @@ export async function expirePremarketWaitingExecution(
   return Boolean(closed?.results?.[0])
 }
 
+/** A premarket resume failure the controller will relaunch keeps the parked run non-terminal. */
+export async function deferPremarketResumeFailure(
+  db: D1Database,
+  input: { businessDate: string; runId: string },
+): Promise<boolean> {
+  const row = await db.prepare(`
+    UPDATE pipeline_stage_runs
+       SET updated_at=CURRENT_TIMESTAMP
+     WHERE business_date=? AND stage='pipeline_execution'
+       AND canonical_run_id=? AND status='waiting' AND last_error='awaiting_premarket'
+    RETURNING business_date
+  `).bind(input.businessDate, input.runId).first<{ business_date: string }>()
+  return Boolean(row)
+}
+
 export async function acceptPipelineExecutionCallback(
   db: D1Database,
   input: {

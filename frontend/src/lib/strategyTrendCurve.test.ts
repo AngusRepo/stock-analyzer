@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { buildStrategyTrendPoints, formatStrategyRewardMetric, formatStrategyTrendTooltip } from './strategyTrendCurve'
+import { buildStrategyTrendGeometry, buildStrategyTrendPoints, formatStrategyRewardMetric, formatStrategyTrendTooltip } from './strategyTrendCurve'
 
 function makeSeries(returns: number[]) {
   return returns.map((date_return, index) => ({
@@ -62,14 +62,46 @@ test('buildStrategyTrendPoints matches H=5 overlapping tranche drawdown and term
   assert.equal(formatStrategyTrendTooltip(points[4].date, points[4].equity, origin, 'return_fraction'), '2026-11-05 累積 +5.00%')
 })
 
-test('buildStrategyTrendPoints falls back to H=1 when horizonDays is missing or non-positive (never hardcoded 5)', () => {
+test('buildStrategyTrendPoints falls back to H=5 (matching Worker CANONICAL_SELECTION_HORIZON_DAYS) when horizonDays is missing or non-positive', () => {
   const series = makeSeries([0.1, -0.1])
-  for (const invalid of [undefined, null, Number.NaN, 0, -5]) {
+  const expected = handHTrancheNavs([0.1, -0.1], 5)
+  for (const invalid of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY, 0, -5]) {
     const { trancheCount, points } = buildStrategyTrendPoints(series, 'return_fraction', invalid)
-    assert.equal(trancheCount, 1)
-    assert.ok(Math.abs(points[0].equity - 1.1) < 1e-12)
-    assert.ok(Math.abs(points[1].equity - 0.99) < 1e-12)
+    assert.equal(trancheCount, 5)
+    assert.equal(points.length, 2)
+    assert.ok(Math.abs(points[0].equity - expected[0]) < 1e-12)
+    assert.ok(Math.abs(points[1].equity - expected[1]) < 1e-12)
   }
+})
+
+test('buildStrategyTrendPoints skips non-finite date_return entries without corrupting equity or advancing tranche slot', () => {
+  const mixed = [
+    { date: '2026-11-01', date_return: 0.05 },
+    { date: '2026-11-02', date_return: Number.NaN },
+    { date: '2026-11-03', date_return: Number.POSITIVE_INFINITY },
+    { date: '2026-11-04', date_return: -0.02 },
+    { date: '2026-11-05', date_return: Number.NEGATIVE_INFINITY },
+    { date: '2026-11-06', date_return: 0.04 },
+  ]
+  const clean = buildStrategyTrendPoints(
+    [
+      { date: '2026-11-01', date_return: 0.05 },
+      { date: '2026-11-04', date_return: -0.02 },
+      { date: '2026-11-06', date_return: 0.04 },
+    ],
+    'return_fraction',
+    2,
+  )
+  const res = buildStrategyTrendPoints(mixed, 'return_fraction', 2)
+  assert.deepEqual(res.points, clean.points)
+  assert.equal(res.trancheCount, 2)
+
+  const rMult = buildStrategyTrendPoints(mixed, 'r_multiple', 5)
+  assert.deepEqual(
+    rMult.points.map((p) => p.date),
+    ['2026-11-01', '2026-11-04', '2026-11-06'],
+  )
+  assert.ok(rMult.points.every((p) => Number.isFinite(p.equity)))
 })
 
 test('buildStrategyTrendPoints clamps extreme negative return at 0 per tranche', () => {
@@ -122,4 +154,89 @@ test('StrategyLab wires horizon_days, tooltip formatting, and accurate residual-
   ]) {
     assert.ok(footer.includes(existing), `footer must retain existing legend: ${existing}`)
   }
+})
+
+test('buildStrategyTrendGeometry keeps all dots and origin within [padX, width-padX] x [padY, height-padY]', () => {
+  const { origin, points } = buildStrategyTrendPoints(makeSeries([0.02, -0.05, 0.03, 0.04, -0.01]), 'return_fraction', 5)
+  const g = buildStrategyTrendGeometry(points, origin)
+
+  assert.equal(g.width, 360)
+  assert.equal(g.height, 108)
+  assert.equal(g.padX, 6)
+  assert.equal(g.padY, 10)
+  assert.equal(g.dots.length, points.length)
+  assert.ok(g.originY >= g.padY - 1e-9 && g.originY <= g.height - g.padY + 1e-9)
+  assert.ok(Math.abs(g.dots[0].x - g.padX) < 1e-9)
+  assert.ok(Math.abs(g.dots[g.dots.length - 1].x - (g.width - g.padX)) < 1e-9)
+  for (const dot of g.dots) {
+    assert.ok(dot.x >= g.padX - 1e-9 && dot.x <= g.width - g.padX + 1e-9, `x=${dot.x} out of padding bounds`)
+    assert.ok(dot.y >= g.padY - 1e-9 && dot.y <= g.height - g.padY + 1e-9, `y=${dot.y} out of padding bounds`)
+  }
+})
+
+test('buildStrategyTrendGeometry closes areaPath to originY with Z when points.length > 1', () => {
+  const { origin, points } = buildStrategyTrendPoints(makeSeries([0.03, -0.02, 0.05]), 'return_fraction', 5)
+  const g = buildStrategyTrendGeometry(points, origin)
+  const lastX = g.dots[g.dots.length - 1].x.toFixed(1)
+  const firstX = g.dots[0].x.toFixed(1)
+  const originY = g.originY.toFixed(1)
+
+  assert.ok(g.areaPath.endsWith('Z'), `areaPath must close with Z: ${g.areaPath}`)
+  assert.ok(
+    g.areaPath.endsWith(`L${lastX},${originY} L${firstX},${originY} Z`),
+    `areaPath last two segments must land on originY (${originY}): ${g.areaPath}`,
+  )
+})
+
+test('buildStrategyTrendGeometry omits areaPath and centers single dot horizontally', () => {
+  const { origin, points } = buildStrategyTrendPoints(makeSeries([0.02]), 'return_fraction', 5)
+  const g = buildStrategyTrendGeometry(points, origin)
+
+  assert.equal(g.areaPath, '')
+  assert.equal(g.dots.length, 1)
+  assert.equal(g.dots[0].x, g.width / 2)
+  assert.equal(g.dots[0].r, 3)
+})
+
+test('buildStrategyTrendGeometry emphasizes only the final dot with r=3 and earlier dots with r=1.6', () => {
+  const { origin, points } = buildStrategyTrendPoints(makeSeries([0.01, 0.02, -0.01, 0.03]), 'return_fraction', 5)
+  const g = buildStrategyTrendGeometry(points, origin)
+
+  for (let i = 0; i < g.dots.length - 1; i += 1) {
+    assert.equal(g.dots[i].r, 1.6, `dot ${i} must have r=1.6`)
+  }
+  assert.equal(g.dots[g.dots.length - 1].r, 3, 'final dot must have r=3')
+})
+
+test('buildStrategyTrendGeometry handles flat all-equal values without NaN', () => {
+  const points = [
+    { date: '2026-11-01', equity: 1 },
+    { date: '2026-11-02', equity: 1 },
+    { date: '2026-11-03', equity: 1 },
+  ]
+  const g = buildStrategyTrendGeometry(points, 1)
+
+  assert.ok(Number.isFinite(g.originY))
+  assert.ok(!g.path.includes('NaN'), `path must not contain NaN: ${g.path}`)
+  assert.ok(!g.areaPath.includes('NaN'), `areaPath must not contain NaN: ${g.areaPath}`)
+  for (const dot of g.dots) {
+    assert.ok(Number.isFinite(dot.x) && Number.isFinite(dot.y))
+    assert.equal(dot.y, g.originY, 'flat curve must lie on horizontal originY line')
+  }
+})
+
+test('StrategyTrendChart source contract locks buildStrategyTrendGeometry, translucent area, and prototype stroke', () => {
+  const labPath = path.resolve(process.cwd(), 'src/components/strategy/StrategyLab.tsx')
+  const source = fs.readFileSync(labPath, 'utf8')
+  const start = source.indexOf('function StrategyTrendChart(')
+  const end = source.indexOf('function registryLearningRow(')
+  assert.ok(start >= 0 && end > start, 'StrategyTrendChart block must exist')
+  const chartBlock = source.slice(start, end)
+
+  assert.ok(chartBlock.includes('buildStrategyTrendGeometry(points, origin)'), 'StrategyTrendChart must delegate geometry to buildStrategyTrendGeometry(points, origin)')
+  assert.ok(chartBlock.includes('g.areaPath'), 'StrategyTrendChart must render g.areaPath')
+  assert.ok(chartBlock.includes('<path d={g.areaPath}'), 'StrategyTrendChart must include area <path>')
+  assert.ok(chartBlock.includes('fillOpacity={0.14}'), 'StrategyTrendChart area must use fillOpacity={0.14}')
+  assert.ok(chartBlock.includes('h-[6.75rem]'), 'StrategyTrendChart must use h-[6.75rem] height')
+  assert.ok(chartBlock.includes('strokeWidth={1.8}') && chartBlock.includes('strokeLinejoin="round"'), 'StrategyTrendChart must use 1.8 round stroke')
 })

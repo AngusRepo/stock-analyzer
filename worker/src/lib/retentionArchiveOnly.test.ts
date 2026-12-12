@@ -8,8 +8,8 @@ import {
   retentionArchiveOnlyPolicyConfig,
 } from './retentionArchiveOnly'
 
-assert.equal(RETENTION_ARCHIVE_ONLY_POLICY_IDS.length, 9)
-assert.equal(new Set(RETENTION_ARCHIVE_ONLY_POLICY_IDS).size, 9)
+assert.equal(RETENTION_ARCHIVE_ONLY_POLICY_IDS.length, 12)
+assert.equal(new Set(RETENTION_ARCHIVE_ONLY_POLICY_IDS).size, 12)
 
 const learning = retentionArchiveOnlyPolicyConfig('learning_lineage_v1')
 assert.equal(learning.store, 'r2')

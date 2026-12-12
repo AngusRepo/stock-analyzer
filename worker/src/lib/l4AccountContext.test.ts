@@ -9,7 +9,9 @@ test('real account capture uses canonical cash, settlement, risk caps and reject
   const f=fixture()
   try {
     const first=await withPaperExecutionScope(f.ports,()=>captureL4AccountContext(f.env,'2026-09-11'))
-    assert.equal(first.result.risk_limits.buys_halted,true) // Missing risk evidence never grants buy authority.
+    // Wei 12/11 (board#600 AQ「只減不加、續抱」): missing risk evidence halts new buys and holds existing positions;
+    // with zero holdings, exposure_cap is 0 (heldValue/nav = 0).
+    assert.equal(first.result.risk_limits.buys_halted,true)
     assert.equal(first.result.risk_limits.exposure_cap,0)
     assert.equal(first.result.nav,1000000)
     assert.equal(first.result.available_cash,1000000)
@@ -26,6 +28,10 @@ test('real account capture uses canonical cash, settlement, risk caps and reject
     assert.equal(next.result.available_cash,990000)
     assert.equal(next.result.nav,1001000)
     assert.equal(next.result.holdings[0].market_value,11000)
+    // Wei 12/11 (board#600): with a holding and missing risk evidence, hold-only seals current exposure/weight instead of 0.
+    assert.equal(next.result.risk_limits.buys_halted,true)
+    assert.ok(Math.abs((next.result.risk_limits.exposure_cap as number)-11000/1001000)<1e-12)
+    assert.ok(Math.abs(next.result.risk_limits.name_cap-11000/1001000)<1e-12)
     assert.equal(next.result.complete,true)
     assert.equal(next.result.account_anchor.settlement.unsettledBuyAmount,10000)
     f.sqls.paper.exec("INSERT INTO paper_order_intents(intent_key,account_id,trade_date,symbol,side,source,status) VALUES('x',1,'2026-09-14','A','buy','test','running')")

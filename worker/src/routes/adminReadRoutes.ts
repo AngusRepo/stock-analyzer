@@ -1,4 +1,3 @@
-import { METRIC_ROWS_CTE_SQL } from '../lib/strategyMetricSnapshots'
 import { Hono } from 'hono'
 import { twToday } from '../lib/dateUtils'
 import { requireAdminOrServiceToken } from '../lib/auth'
@@ -447,298 +446,321 @@ adminReadRoutes.get('/api/admin/strategy/evidence-profiles', async (c) => {
   if (authError) return authError
 
   const [
-    { listStrategySpecsForLearning },
     {
-      CURRENT_CANONICAL_OUTCOME_HORIZON_DAYS,
-      listStrategyEvidenceProfiles,
-      STRATEGY_EVIDENCE_PROFILE_VERSION,
+      workerReadCacheKey,
+      shouldBypassWorkerReadCache,
+      requestWaitUntil,
+      workerReadCacheHeaders,
     },
-    { shadowDatabaseForDataDomain },
-    { STRATEGY_ROUTE_MIN_TOTAL_DATES, STRATEGY_ROUTE_CHALLENGER_VERSION },
-    { STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION },
-    { loadStrategyProductionPolicyBefore },
+    {
+      STRATEGY_EVIDENCE_PROFILES_READ_CACHE_TTL_SECONDS,
+      outcomeHorizonTargetDbLabel,
+      readLatestAuthorityBridgeMetricRows,
+      readOutcomeHorizonCoverage,
+      readThroughWorkerCacheWithStaleFallback,
+      workerReadCacheLastGoodKey,
+    },
   ] = await Promise.all([
-    import('../lib/strategyLearning'),
-    import('../lib/strategyEvidenceProfile'),
-    import('../lib/dataDomainRegistry'),
-    import('../lib/strategyRouteCalibration'),
-    import('../lib/strategyEvidenceMetrics'),
-    import('../lib/strategyProductionPolicyStore'),
+    import('../lib/workerReadCache'),
+    import('../lib/strategyEvidenceProfilesRead'),
   ])
-  const learningDb = databaseForDataDomain(c.env, 'learning')
-  const { specs, source } = await listStrategySpecsForLearning(learningDb)
-  const runtimeSpecs = specs.filter((spec) => spec.status !== 'retired')
-  const shadowLearningDb = shadowDatabaseForDataDomain(c.env, 'learning') ?? learningDb
-  const horizonRows = await shadowLearningDb.prepare(`
-    SELECT horizon_days, COUNT(*) AS outcome_rows
-      FROM canonical_selection_outcomes_v1
-     GROUP BY horizon_days
-     ORDER BY horizon_days
-  `).all<{ horizon_days: number; outcome_rows: number }>().catch(() => ({ results: [] }))
-  type StrategyEvidenceMetricApiRow = {
-    strategy_id: string
-    strategy_version: string
-    primary_horizon_days: number
-    metric_name: string
-    metric_value: number | null
-    metric_status: 'ready' | 'insufficient_samples' | 'dependency_pending' | 'not_available'
-    sample_count: number
-    mature_dates: number
-    outcome_as_of_date: string
-    definition_version: string
-    evidence_json: string
-  }
-  const metricArtifactResult = await shadowLearningDb.prepare(`
-    ${METRIC_ROWS_CTE_SQL}, revisions AS (
-      SELECT *,DENSE_RANK() OVER (ORDER BY outcome_as_of_date DESC,datetime(snapshot_created_at) DESC,snapshot_run_id DESC) snapshot_rank
-      FROM metric_snapshot_rows WHERE definition_version=? AND source_mode='authority_bridge'
-    ) SELECT strategy_id,strategy_version,primary_horizon_days,metric_name,metric_value,metric_status,
-      sample_count,mature_dates,outcome_as_of_date,definition_version,evidence_json
-      FROM revisions WHERE snapshot_rank=1 ORDER BY strategy_id,strategy_version,metric_name
-  `).bind(STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION).all<StrategyEvidenceMetricApiRow>().catch(() => ({results: []}))
-  const multiHorizonCoverage = (horizonRows.results ?? [])
-    .map((row) => ({ horizon_days: Number(row.horizon_days), outcome_rows: Number(row.outcome_rows) }))
-    .filter((row) => [3, 5, 10].includes(row.horizon_days) && row.outcome_rows > 0)
-  const availableOutcomeHorizonDays = [...new Set([
-    CURRENT_CANONICAL_OUTCOME_HORIZON_DAYS,
-    ...multiHorizonCoverage.map((row) => row.horizon_days),
-  ])].sort((left, right) => left - right)
-  const profiles = listStrategyEvidenceProfiles(runtimeSpecs, { availableOutcomeHorizonDays })
-  const [routeCalibration, loadedProductionPolicy] = await Promise.all([
-    learningDb.prepare(`
-      SELECT run_id, as_of_date, status, date_count, gate_json, created_at,
-             candidate_route_version
-        FROM strategy_route_calibration_runs_v1
-       WHERE candidate_route_version=?
-       ORDER BY as_of_date DESC, created_at DESC, run_id DESC
-       LIMIT 1
-    `).bind(STRATEGY_ROUTE_CHALLENGER_VERSION).first<{
-      run_id: string
-      as_of_date: string
-      status: string
-      date_count: number
-      candidate_route_version: string
-      gate_json: string
-      created_at: string
-    }>(),
-    loadStrategyProductionPolicyBefore(
-      learningDb,
-      twToday(),
-      runtimeSpecs.map((spec) => spec.id),
-    ).catch(() => null),
-  ])
-  const productionPolicyState = loadedProductionPolicy?.state
-  const formalPolicy = productionPolicyState?.base_weight_source === 'adaptive_strategy_policy_v2'
-    ? await learningDb.prepare(`
-      SELECT policy_id, version, status, knowledge_cutoff_date,
-             lifecycle_recommendations_json, evidence_json, created_at
-        FROM strategy_adaptive_policy_history_v2
-       WHERE status='active'
-         AND knowledge_cutoff_date=?
-       ORDER BY CASE WHEN created_at=? THEN 0 ELSE 1 END, created_at DESC
-       LIMIT 1
-    `).bind(
-      productionPolicyState.knowledge_cutoff_date,
-      productionPolicyState.base_weight_run_id ?? '',
-    ).first<{
-      policy_id: string
-      version: string
-      status: string
-      knowledge_cutoff_date: string
-      lifecycle_recommendations_json: string
-      evidence_json: string
-      created_at: string
-    }>()
-    : null
-  const parseObject = (value: string | null | undefined): Record<string, unknown> => {
-    try {
-      const parsed = JSON.parse(String(value ?? '{}'))
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : {}
-    } catch {
-      return {}
-    }
-  }
-  const metricArtifacts = metricArtifactResult.results ?? []
-  const metricByProfile = new Map<string, StrategyEvidenceMetricApiRow[]>()
-  for (const row of metricArtifacts) {
-    const key = `${row.strategy_id}|${row.strategy_version}`
-    metricByProfile.set(key, [...(metricByProfile.get(key) ?? []), row])
-  }
-  const profilesWithMetrics = profiles.map((profile) => {
-    const rows = (metricByProfile.get(`${profile.strategy_id}|${profile.strategy_version}`) ?? [])
-      .filter((row) => Number(row.primary_horizon_days) === profile.primary_horizon_days)
-    const byMetric = new Map(rows.map((row) => [row.metric_name, row]))
-    const metricEvidence = profile.required_metrics.map((metric) => {
-      const row = byMetric.get(metric)
-      return row ? {
-        metric, value: row.metric_value, status: row.metric_status,
-        sample_count: Number(row.sample_count), mature_dates: Number(row.mature_dates),
-        outcome_as_of_date: row.outcome_as_of_date, definition_version: row.definition_version,
-        evidence: parseObject(row.evidence_json),
-      } : {
-        metric, value: null, status: 'not_materialized' as const, sample_count: 0, mature_dates: 0,
-        outcome_as_of_date: null, definition_version: null, evidence: {},
-      }
-    })
-    return {
-      ...profile,
-      metric_evidence: metricEvidence,
-      metric_completion: {
-        materialized: metricEvidence.filter((row) => row.value != null).length,
-        ready: metricEvidence.filter((row) => row.status === 'ready').length,
-        total: metricEvidence.length,
-      },
-    }
-  })
-  const { loadStrategyEvidenceOwnerSnapshotBefore } = await import('../lib/strategyEvidenceOwnerFusion')
-  const evidenceOwnerSnapshot = await loadStrategyEvidenceOwnerSnapshotBefore(
-    shadowLearningDb, runtimeSpecs, twToday(),
-  )
-  const activeProfiles = profiles.filter((profile) => profile.strategy_status === 'active')
-  const metricReadyProfiles = profilesWithMetrics.filter((profile) => (
-    profile.metric_completion.ready === profile.metric_completion.total
-  )).length
-  const metricMaterializedProfiles = profilesWithMetrics.filter((profile) => (
-    profile.metric_completion.materialized === profile.metric_completion.total
-  )).length
-  const metricAsOfDate = metricArtifacts.map((row) => row.outcome_as_of_date).sort().at(-1) ?? null
-  const productionEvidence = productionPolicyState?.evidence
-  const productionEvidenceRecord = productionEvidence
-    ? productionEvidence as unknown as Record<string, unknown>
-    : {}
-  const formalPolicyLineage = productionPolicyState && loadedProductionPolicy ? {
-    policy_id: productionPolicyState.policy_id,
-    version: productionPolicyState.version,
-    status: productionPolicyState.status,
-    knowledge_cutoff_date: productionPolicyState.knowledge_cutoff_date,
-    strategy_weights: productionPolicyState.strategy_weights,
-    positive_weight_count: productionPolicyState.evidence.positive_weight_count,
-    quarantined_strategy_ids: productionPolicyState.quarantined_strategy_ids,
-    candidate_ready_strategy_ids: productionPolicyState.candidate_ready_strategy_ids,
-    base_weight_source: productionPolicyState.base_weight_source,
-    base_weight_run_id: productionPolicyState.base_weight_run_id,
-    base_policy_version: formalPolicy?.version ?? null,
-    base_policy_as_of_date: formalPolicy?.knowledge_cutoff_date ?? null,
-    base_policy_run_id: formalPolicy?.created_at ?? null,
-    base_lifecycle_recommendations: formalPolicy
-      ? parseObject(formalPolicy.lifecycle_recommendations_json)
-      : null,
-    owner_strategy_decisions: (() => {
-      const owner = productionEvidenceRecord.evidence_owner
-      if (!owner || typeof owner !== 'object' || Array.isArray(owner)) return null
-      const decisions = (owner as Record<string, unknown>).strategy_decisions
-      return decisions && typeof decisions === 'object' && !Array.isArray(decisions)
-        ? decisions as Record<string, unknown>
-        : null
-    })(),
-    evidence: productionPolicyState.evidence,
-    checksum: loadedProductionPolicy.checksum,
-    created_at: loadedProductionPolicy.created_at,
-  } : null
-  const storedEvidenceOwner = productionEvidenceRecord.evidence_owner
-    && typeof productionEvidenceRecord.evidence_owner === 'object'
-    ? productionEvidenceRecord.evidence_owner as Record<string, unknown>
-    : {}
-  const storedOwnerVersion = String(storedEvidenceOwner.version ?? '')
-  const storedOwnerChecksum = String(storedEvidenceOwner.checksum ?? '')
-  const storedOwnerLineageValid = productionEvidenceRecord.production_effect === true
-    && storedOwnerVersion === 'strategy-evidence-owner-fusion-v3'
-    && storedOwnerChecksum.length === 64
-    && String(productionPolicyState?.base_weight_run_id ?? '').includes(`${storedOwnerVersion}:${storedOwnerChecksum}`)
-  const routeDates = Number(routeCalibration?.date_count ?? 0)
-  const completeHorizonCoverage = [3, 5, 10].every((horizon) => (
-    multiHorizonCoverage.some((row) => row.horizon_days === horizon && row.outcome_rows > 0)
-  ))
-  const primaryProfilesReady = profiles.filter((profile) => (
-    profile.outcome_contract_status !== 'multi_horizon_pending'
-  )).length
-  const requiredMultiHorizonMetrics = [...new Set(activeProfiles.flatMap((profile) => profile.required_metrics))].sort()
-  const materializedMultiHorizonMetrics = [...new Set(metricArtifacts
-    .filter((row) => row.metric_value != null && Number.isFinite(Number(row.metric_value)))
-    .map((row) => row.metric_name))].sort()
-  const missingMultiHorizonMetrics = requiredMultiHorizonMetrics.filter((metric) => !materializedMultiHorizonMetrics.includes(metric))
-  const servingProductionPolicyAvailable = loadedProductionPolicy != null
-  const formalOwnerIntegrated = storedOwnerLineageValid
 
-  return c.json({
-    success: true, mode: 'read_only', source,
-    schema_version: STRATEGY_EVIDENCE_PROFILE_VERSION,
-    runtime_strategy_count: runtimeSpecs.length,
-    profile_count: profiles.length,
-    complete: profiles.length === runtimeSpecs.length,
-    multi_horizon_authority: formalOwnerIntegrated ? 'formal_owner' : evidenceOwnerSnapshot.integration_ready ? 'formal_owner_input_ready' : 'shadow_only',
-    multi_horizon_coverage: multiHorizonCoverage,
-    lanes: {
-      formal: {
-        lane_id: 'formal_adaptive_policy',
-        label: '正式策略政策',
-        version: 'strategy-production-contribution-firewall-v3',
-        status: servingProductionPolicyAvailable ? 'active' : 'unavailable',
-        as_of_date: productionPolicyState?.knowledge_cutoff_date ?? null,
+  const today = twToday()
+  let degraded = false
+  const cached = await readThroughWorkerCacheWithStaleFallback(
+    c.env.KV,
+    workerReadCacheKey('strategy:evidence-profiles:v1', { date: today }),
+    async () => {
+      const [
+        { listStrategySpecsForLearning },
+        {
+          CURRENT_CANONICAL_OUTCOME_HORIZON_DAYS,
+          listStrategyEvidenceProfiles,
+          STRATEGY_EVIDENCE_PROFILE_VERSION,
+        },
+        { shadowDatabaseForDataDomain },
+        { STRATEGY_ROUTE_MIN_TOTAL_DATES, STRATEGY_ROUTE_CHALLENGER_VERSION },
+        { STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION },
+        { loadStrategyProductionPolicyBefore },
+      ] = await Promise.all([
+        import('../lib/strategyLearning'),
+        import('../lib/strategyEvidenceProfile'),
+        import('../lib/dataDomainRegistry'),
+        import('../lib/strategyRouteCalibration'),
+        import('../lib/strategyEvidenceMetrics'),
+        import('../lib/strategyProductionPolicyStore'),
+      ])
+      const learningDb = databaseForDataDomain(c.env, 'learning')
+      const { specs, source } = await listStrategySpecsForLearning(learningDb)
+      const runtimeSpecs = specs.filter((spec) => spec.status !== 'retired')
+      const shadowLearningDb = shadowDatabaseForDataDomain(c.env, 'learning') ?? learningDb
+      const targetDbLabel = outcomeHorizonTargetDbLabel(c.env)
+      const [horizonCoverageResult, metricArtifactResult] = await Promise.all([
+        readOutcomeHorizonCoverage(c.env.KV, shadowLearningDb, targetDbLabel),
+        readLatestAuthorityBridgeMetricRows(shadowLearningDb, STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION),
+      ])
+      degraded = horizonCoverageResult.degraded || metricArtifactResult.degraded
+      const multiHorizonCoverage = horizonCoverageResult.coverage
+      const availableOutcomeHorizonDays = [...new Set([
+        CURRENT_CANONICAL_OUTCOME_HORIZON_DAYS,
+        ...multiHorizonCoverage.map((row) => row.horizon_days),
+      ])].sort((left, right) => left - right)
+      const profiles = listStrategyEvidenceProfiles(runtimeSpecs, { availableOutcomeHorizonDays })
+      const [routeCalibration, loadedProductionPolicy] = await Promise.all([
+        learningDb.prepare(`
+          SELECT run_id, as_of_date, status, date_count, gate_json, created_at,
+                 candidate_route_version
+            FROM strategy_route_calibration_runs_v1
+           WHERE candidate_route_version=?
+           ORDER BY as_of_date DESC, created_at DESC, run_id DESC
+           LIMIT 1
+        `).bind(STRATEGY_ROUTE_CHALLENGER_VERSION).first<{
+          run_id: string
+          as_of_date: string
+          status: string
+          date_count: number
+          candidate_route_version: string
+          gate_json: string
+          created_at: string
+        }>(),
+        loadStrategyProductionPolicyBefore(
+          learningDb,
+          twToday(),
+          runtimeSpecs.map((spec) => spec.id),
+        ).catch(() => null),
+      ])
+      const productionPolicyState = loadedProductionPolicy?.state
+      const formalPolicy = productionPolicyState?.base_weight_source === 'adaptive_strategy_policy_v2'
+        ? await learningDb.prepare(`
+          SELECT policy_id, version, status, knowledge_cutoff_date,
+                 lifecycle_recommendations_json, evidence_json, created_at
+            FROM strategy_adaptive_policy_history_v2
+           WHERE status='active'
+             AND knowledge_cutoff_date=?
+           ORDER BY CASE WHEN created_at=? THEN 0 ELSE 1 END, created_at DESC
+           LIMIT 1
+        `).bind(
+          productionPolicyState.knowledge_cutoff_date,
+          productionPolicyState.base_weight_run_id ?? '',
+        ).first<{
+          policy_id: string
+          version: string
+          status: string
+          knowledge_cutoff_date: string
+          lifecycle_recommendations_json: string
+          evidence_json: string
+          created_at: string
+        }>()
+        : null
+      const parseObject = (value: string | null | undefined): Record<string, unknown> => {
+        try {
+          const parsed = JSON.parse(String(value ?? '{}'))
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? parsed as Record<string, unknown>
+            : {}
+        } catch {
+          return {}
+        }
+      }
+      const metricArtifacts = metricArtifactResult.rows
+      const metricByProfile = new Map<string, typeof metricArtifacts>()
+      for (const row of metricArtifacts) {
+        const key = `${row.strategy_id}|${row.strategy_version}`
+        metricByProfile.set(key, [...(metricByProfile.get(key) ?? []), row])
+      }
+      const profilesWithMetrics = profiles.map((profile) => {
+        const rows = (metricByProfile.get(`${profile.strategy_id}|${profile.strategy_version}`) ?? [])
+          .filter((row) => Number(row.primary_horizon_days) === profile.primary_horizon_days)
+        const byMetric = new Map(rows.map((row) => [row.metric_name, row]))
+        const metricEvidence = profile.required_metrics.map((metric) => {
+          const row = byMetric.get(metric)
+          return row ? {
+            metric, value: row.metric_value, status: row.metric_status,
+            sample_count: Number(row.sample_count), mature_dates: Number(row.mature_dates),
+            outcome_as_of_date: row.outcome_as_of_date, definition_version: row.definition_version,
+            evidence: parseObject(row.evidence_json),
+          } : {
+            metric, value: null, status: 'not_materialized' as const, sample_count: 0, mature_dates: 0,
+            outcome_as_of_date: null, definition_version: null, evidence: {},
+          }
+        })
+        return {
+          ...profile,
+          metric_evidence: metricEvidence,
+          metric_completion: {
+            materialized: metricEvidence.filter((row) => row.value != null).length,
+            ready: metricEvidence.filter((row) => row.status === 'ready').length,
+            total: metricEvidence.length,
+          },
+        }
+      })
+      const { loadStrategyEvidenceOwnerSnapshotBefore } = await import('../lib/strategyEvidenceOwnerFusion')
+      const evidenceOwnerSnapshot = await loadStrategyEvidenceOwnerSnapshotBefore(
+        shadowLearningDb, runtimeSpecs, twToday(),
+      )
+      const activeProfiles = profiles.filter((profile) => profile.strategy_status === 'active')
+      const metricReadyProfiles = profilesWithMetrics.filter((profile) => (
+        profile.metric_completion.ready === profile.metric_completion.total
+      )).length
+      const metricMaterializedProfiles = profilesWithMetrics.filter((profile) => (
+        profile.metric_completion.materialized === profile.metric_completion.total
+      )).length
+      const metricAsOfDate = metricArtifacts.map((row) => row.outcome_as_of_date).sort().at(-1) ?? null
+      const productionEvidence = productionPolicyState?.evidence
+      const productionEvidenceRecord = productionEvidence
+        ? productionEvidence as unknown as Record<string, unknown>
+        : {}
+      const formalPolicyLineage = productionPolicyState && loadedProductionPolicy ? {
+        policy_id: productionPolicyState.policy_id,
+        version: productionPolicyState.version,
+        status: productionPolicyState.status,
+        knowledge_cutoff_date: productionPolicyState.knowledge_cutoff_date,
+        strategy_weights: productionPolicyState.strategy_weights,
+        positive_weight_count: productionPolicyState.evidence.positive_weight_count,
+        quarantined_strategy_ids: productionPolicyState.quarantined_strategy_ids,
+        candidate_ready_strategy_ids: productionPolicyState.candidate_ready_strategy_ids,
+        base_weight_source: productionPolicyState.base_weight_source,
+        base_weight_run_id: productionPolicyState.base_weight_run_id,
         base_policy_version: formalPolicy?.version ?? null,
         base_policy_as_of_date: formalPolicy?.knowledge_cutoff_date ?? null,
-        production_effect: servingProductionPolicyAvailable,
-        authority: 'pending_buy_and_strategy_weights',
-        formal_policy_lineage: formalPolicyLineage,
-      },
-      threshold_route_shadow: {
-        lane_id: 'strategy_threshold_route_shadow',
-        label: 'Shadow A：各策略門檻與路由',
-        version: routeCalibration?.candidate_route_version ?? STRATEGY_ROUTE_CHALLENGER_VERSION,
-        status: routeCalibration?.status ?? 'not_materialized',
-        as_of_date: routeCalibration?.as_of_date ?? null,
-        mature_dates: routeDates,
-        required_mature_dates: STRATEGY_ROUTE_MIN_TOTAL_DATES,
-        remaining_mature_dates: Math.max(0, STRATEGY_ROUTE_MIN_TOTAL_DATES - routeDates),
-        gate_results: parseObject(routeCalibration?.gate_json),
-        production_effect: false,
-        authority: 'comparison_only',
-      },
-      multi_horizon_formal: {
-        lane_id: 'strategy_multi_horizon_formal_evidence',
-        label: 'Multi-horizon formal evidence：策略專屬 3／5／10 日證據',
-        version: STRATEGY_EVIDENCE_PROFILE_VERSION,
-        status: formalOwnerIntegrated
-          ? 'owner_integrated'
-          : evidenceOwnerSnapshot.integration_ready
-            ? 'owner_integration_ready'
-            : completeHorizonCoverage ? 'outcomes_ready_metrics_materializing' : 'materializing',
-        as_of_date: metricAsOfDate,
-        horizon_coverage: multiHorizonCoverage,
-        ready_primary_profiles: primaryProfilesReady,
-        total_profiles: profiles.length,
-        outcome_data_ready: completeHorizonCoverage && primaryProfilesReady === profiles.length,
-        production_integration_ready: formalOwnerIntegrated,
-        latest_input_integration_ready: completeHorizonCoverage
-          && evidenceOwnerSnapshot.integration_ready,
-        production_owner: formalOwnerIntegrated
-          ? 'strategy-production-contribution-firewall-v3'
-          : 'none_pending_strategy-production-contribution-firewall-v3',
-        materialized_metrics: materializedMultiHorizonMetrics,
-        missing_required_metrics: missingMultiHorizonMetrics,
-        metric_materialized_profiles: metricMaterializedProfiles,
-        metric_ready_profiles: metricReadyProfiles,
-        evidence_owner_snapshot: evidenceOwnerSnapshot,
-        active_policy_evidence_owner: storedEvidenceOwner,
-        formal_policy_lineage: formalPolicyLineage,
-        integration_effect: formalOwnerIntegrated ? 'status_aware_owner_input_active' : 'status_aware_owner_input_ready',
-        production_effect: formalOwnerIntegrated,
-        authority: formalOwnerIntegrated ? 'formal_owner' : 'formal_owner_input_pending_policy_closure',
-      },
+        base_policy_run_id: formalPolicy?.created_at ?? null,
+        base_lifecycle_recommendations: formalPolicy
+          ? parseObject(formalPolicy.lifecycle_recommendations_json)
+          : null,
+        owner_strategy_decisions: (() => {
+          const owner = productionEvidenceRecord.evidence_owner
+          if (!owner || typeof owner !== 'object' || Array.isArray(owner)) return null
+          const decisions = (owner as Record<string, unknown>).strategy_decisions
+          return decisions && typeof decisions === 'object' && !Array.isArray(decisions)
+            ? decisions as Record<string, unknown>
+            : null
+        })(),
+        evidence: productionPolicyState.evidence,
+        checksum: loadedProductionPolicy.checksum,
+        created_at: loadedProductionPolicy.created_at,
+      } : null
+      const storedEvidenceOwner = productionEvidenceRecord.evidence_owner
+        && typeof productionEvidenceRecord.evidence_owner === 'object'
+        ? productionEvidenceRecord.evidence_owner as Record<string, unknown>
+        : {}
+      const storedOwnerVersion = String(storedEvidenceOwner.version ?? '')
+      const storedOwnerChecksum = String(storedEvidenceOwner.checksum ?? '')
+      const storedOwnerLineageValid = productionEvidenceRecord.production_effect === true
+        && storedOwnerVersion === 'strategy-evidence-owner-fusion-v3'
+        && storedOwnerChecksum.length === 64
+        && String(productionPolicyState?.base_weight_run_id ?? '').includes(`${storedOwnerVersion}:${storedOwnerChecksum}`)
+      const routeDates = Number(routeCalibration?.date_count ?? 0)
+      const completeHorizonCoverage = [3, 5, 10].every((horizon) => (
+        multiHorizonCoverage.some((row) => row.horizon_days === horizon && (row.outcome_rows == null || row.outcome_rows > 0))
+      ))
+      const primaryProfilesReady = profiles.filter((profile) => (
+        profile.outcome_contract_status !== 'multi_horizon_pending'
+      )).length
+      const requiredMultiHorizonMetrics = [...new Set(activeProfiles.flatMap((profile) => profile.required_metrics))].sort()
+      const materializedMultiHorizonMetrics = [...new Set(metricArtifacts
+        .filter((row) => row.metric_value != null && Number.isFinite(Number(row.metric_value)))
+        .map((row) => row.metric_name))].sort()
+      const missingMultiHorizonMetrics = requiredMultiHorizonMetrics.filter((metric) => !materializedMultiHorizonMetrics.includes(metric))
+      const servingProductionPolicyAvailable = loadedProductionPolicy != null
+      const formalOwnerIntegrated = storedOwnerLineageValid
+
+      return {
+        success: true, mode: 'read_only', source,
+        schema_version: STRATEGY_EVIDENCE_PROFILE_VERSION,
+        runtime_strategy_count: runtimeSpecs.length,
+        profile_count: profiles.length,
+        complete: profiles.length === runtimeSpecs.length,
+        multi_horizon_authority: formalOwnerIntegrated ? 'formal_owner' : evidenceOwnerSnapshot.integration_ready ? 'formal_owner_input_ready' : 'shadow_only',
+        multi_horizon_coverage: multiHorizonCoverage,
+        coverage_source: horizonCoverageResult.coverageSource,
+        coverage_as_of: horizonCoverageResult.coverageAsOf,
+        lanes: {
+          formal: {
+            lane_id: 'formal_adaptive_policy',
+            label: '正式策略政策',
+            version: 'strategy-production-contribution-firewall-v3',
+            status: servingProductionPolicyAvailable ? 'active' : 'unavailable',
+            as_of_date: productionPolicyState?.knowledge_cutoff_date ?? null,
+            base_policy_version: formalPolicy?.version ?? null,
+            base_policy_as_of_date: formalPolicy?.knowledge_cutoff_date ?? null,
+            production_effect: servingProductionPolicyAvailable,
+            authority: 'pending_buy_and_strategy_weights',
+            formal_policy_lineage: formalPolicyLineage,
+          },
+          threshold_route_shadow: {
+            lane_id: 'strategy_threshold_route_shadow',
+            label: 'Shadow A：各策略門檻與路由',
+            version: routeCalibration?.candidate_route_version ?? STRATEGY_ROUTE_CHALLENGER_VERSION,
+            status: routeCalibration?.status ?? 'not_materialized',
+            as_of_date: routeCalibration?.as_of_date ?? null,
+            mature_dates: routeDates,
+            required_mature_dates: STRATEGY_ROUTE_MIN_TOTAL_DATES,
+            remaining_mature_dates: Math.max(0, STRATEGY_ROUTE_MIN_TOTAL_DATES - routeDates),
+            gate_results: parseObject(routeCalibration?.gate_json),
+            production_effect: false,
+            authority: 'comparison_only',
+          },
+          multi_horizon_formal: {
+            lane_id: 'strategy_multi_horizon_formal_evidence',
+            label: 'Multi-horizon formal evidence：策略專屬 3／5／10 日證據',
+            version: STRATEGY_EVIDENCE_PROFILE_VERSION,
+            status: formalOwnerIntegrated
+              ? 'owner_integrated'
+              : evidenceOwnerSnapshot.integration_ready
+                ? 'owner_integration_ready'
+                : completeHorizonCoverage ? 'outcomes_ready_metrics_materializing' : 'materializing',
+            as_of_date: metricAsOfDate,
+            horizon_coverage: multiHorizonCoverage,
+            ready_primary_profiles: primaryProfilesReady,
+            total_profiles: profiles.length,
+            outcome_data_ready: completeHorizonCoverage && primaryProfilesReady === profiles.length,
+            production_integration_ready: formalOwnerIntegrated,
+            latest_input_integration_ready: completeHorizonCoverage
+              && evidenceOwnerSnapshot.integration_ready,
+            production_owner: formalOwnerIntegrated
+              ? 'strategy-production-contribution-firewall-v3'
+              : 'none_pending_strategy-production-contribution-firewall-v3',
+            materialized_metrics: materializedMultiHorizonMetrics,
+            missing_required_metrics: missingMultiHorizonMetrics,
+            metric_materialized_profiles: metricMaterializedProfiles,
+            metric_ready_profiles: metricReadyProfiles,
+            evidence_owner_snapshot: evidenceOwnerSnapshot,
+            active_policy_evidence_owner: storedEvidenceOwner,
+            formal_policy_lineage: formalPolicyLineage,
+            integration_effect: formalOwnerIntegrated ? 'status_aware_owner_input_active' : 'status_aware_owner_input_ready',
+            production_effect: formalOwnerIntegrated,
+            authority: formalOwnerIntegrated ? 'formal_owner' : 'formal_owner_input_pending_policy_closure',
+          },
+        },
+        profiles: profilesWithMetrics.map((profile) => ({
+          ...profile,
+          production_authority: profile.strategy_status !== 'active'
+            ? 'comparison_only'
+            : formalOwnerIntegrated
+              ? 'formal_owner_input_active'
+              : evidenceOwnerSnapshot.integration_ready
+                ? 'formal_owner_input_ready'
+                : 'comparison_only',
+        })),
+      }
     },
-    profiles: profilesWithMetrics.map((profile) => ({
-      ...profile,
-      production_authority: profile.strategy_status !== 'active'
-        ? 'comparison_only'
-        : formalOwnerIntegrated
-          ? 'formal_owner_input_active'
-          : evidenceOwnerSnapshot.integration_ready
-            ? 'formal_owner_input_ready'
-            : 'comparison_only',
-    })),
-  })
+    {
+      ttlSeconds: STRATEGY_EVIDENCE_PROFILES_READ_CACHE_TTL_SECONDS,
+      bypass: shouldBypassWorkerReadCache(c.req.query('fresh')),
+      cacheable: (payload) => !degraded && payload.lanes.formal.production_effect === true,
+      waitUntil: requestWaitUntil(c),
+      // Fixed cross-day key (SA 12/12 decision): 24h expiry enforced via stale.as_of.
+      lastGoodKey: workerReadCacheLastGoodKey(workerReadCacheKey('strategy:evidence-profiles:v1')),
+    },
+  )
+  for (const [key, value] of Object.entries(workerReadCacheHeaders(cached, STRATEGY_EVIDENCE_PROFILES_READ_CACHE_TTL_SECONDS))) {
+    c.header(key, value)
+  }
+  if (cached.stale) {
+    c.header('X-SV-Stale', '1')
+    return c.json({ ...cached.value, stale: cached.stale })
+  }
+  return c.json(cached.value)
 })
 
 
@@ -757,18 +779,19 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
     { buildStrategyLearningSummary },
     { loadRecordedStrategyDecisionEvidenceHealth },
     {
-      readThroughWorkerCache,
       workerReadCacheKey,
       shouldBypassWorkerReadCache,
       requestWaitUntil,
       workerReadCacheHeaders,
     },
+    { readThroughWorkerCacheWithStaleFallback, workerReadCacheLastGoodKey },
   ] = await Promise.all([
     import('../lib/strategyLearning'),
     import('../lib/strategyDecisionEvidenceRecordedHealth'),
     import('../lib/workerReadCache'),
+    import('../lib/strategyEvidenceProfilesRead'),
   ])
-  const cached = await readThroughWorkerCache(
+  const cached = await readThroughWorkerCacheWithStaleFallback(
     c.env.KV,
     workerReadCacheKey('strategy:learning:v1', { date }),
     () => buildStrategyLearningSummary(learningDb, date, {
@@ -785,10 +808,23 @@ adminReadRoutes.get('/api/admin/strategy/learning', async (c) => {
         )
       ) && summary.replacement_gate?.evidence_status !== 'unavailable',
       waitUntil: requestWaitUntil(c),
+      // Fixed cross-day key for default (today) reads; explicit historical ?date= stays isolated per date.
+      lastGoodKey: rawDate === undefined
+        ? workerReadCacheLastGoodKey(workerReadCacheKey('strategy:learning:v1'))
+        : undefined,
     },
   )
   for (const [key, value] of Object.entries(workerReadCacheHeaders(cached, STRATEGY_LEARNING_READ_CACHE_TTL_SECONDS))) {
     c.header(key, value)
+  }
+  if (cached.stale) {
+    c.header('X-SV-Stale', '1')
+    return c.json({
+      success: true,
+      mode: 'read_only',
+      ...cached.value,
+      stale: cached.stale,
+    })
   }
   return c.json({
     success: true,

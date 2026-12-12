@@ -58,6 +58,42 @@ def _oof_checks_report(schema=None, gates=('crossfit_above_cost', 'net_of_cost')
             'gate_cost': {'round_trip_cost': 0.00585}}
 
 
+def _nonregression(cohort_id='c1', bundle_sha256='d' * 64, recipe=('LightGBM',), diffs=None, n_days=20):
+    """Valid synthetic #619 nonregression_series.json payload (raw_bytes, sha256)."""
+    from datetime import date, timedelta
+    import hashlib
+    import json
+    base = date(2026, 10, 1)
+    days = []
+    cur = base
+    while len(days) < n_days:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    def _vals(key):
+        if diffs is None:
+            return [0.001 + (0.0001 if i % 2 == 0 else -0.00005) for i in range(n_days)]
+        if isinstance(diffs, dict):
+            return list(diffs.get(key, [0.001] * n_days))
+        return list(diffs)
+
+    series = []
+    for metric in ('net_excess', 'residual_ic'):
+        vals = _vals(('composition', None, metric))
+        series.append({'check': 'composition', 'member': None, 'metric': metric,
+                       'days': [{'date': d, 'diff': v} for d, v in zip(days, vals)]})
+    for member in recipe:
+        for metric in ('net_excess', 'residual_ic'):
+            vals = _vals(('recipe', member, metric))
+            series.append({'check': 'recipe', 'member': member, 'metric': metric,
+                           'days': [{'date': d, 'diff': v} for d, v in zip(days, vals)]})
+    doc = {'kind': r33_switch.NONREGRESSION_KIND, 'cohort_id': cohort_id,
+           'lifecycle_receipt_sha256': bundle_sha256, 'series': series}
+    raw = json.dumps(doc, sort_keys=True).encode('utf-8')
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 def _inputs():
     from services.active8_paper_admission import RUNTIME_SCHEMA
     merged = _merged()
@@ -75,6 +111,7 @@ def _inputs():
              'scope': 'paper', 'approved': True, 'maturity_transfer': False, 'efficacy_status': 'unproven',
              'source_reference': 'SYNTHETIC', 'approved_at': '2026-10-31T00:00:00Z'}
     prior['approval_checksum'] = digest(prior)
+    nr_raw, nr_sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64)
     return dict(raw_config=raw, merged_config=merged, prior=prior, old_admission=old_admission,
                 pointer={**{k: OLD[k] for k in r33_switch.IDENTITY_KEYS}, 'promoted_at': 'x'}, current_plan_id='p' * 64,
                 bundle=_bundle(), bundle_path='r33/monthly_candidates/c1/bundle.json', bundle_sha256='d' * 64,
@@ -86,7 +123,8 @@ def _inputs():
                               'source_reference': 'SYNTHETIC TEST ONLY'},
                 source_reference='SYNTHETIC TEST ONLY', approved_at='2026-11-08T14:00:00Z', runtime_key=RUNTIME_KEY,
                 runtime_before=deepcopy(prior), archive_uri='gs://stockvision-models/r33/monthly_candidates/c1/bundle.json',
-                serving_sanity=_sanity(_calibration(), merged['fees']), oof_checks_report=_oof_checks_report(), now=NOW)
+                serving_sanity=_sanity(_calibration(), merged['fees']), oof_checks_report=_oof_checks_report(), now=NOW,
+                nonregression_receipt=nr_raw, nonregression_sha256=nr_sha)
 
 
 def test_prepare_builds_a_cutover_that_serving_accepts():
@@ -213,6 +251,21 @@ def _reapprove(packet, edit):
     packet['writes']['grant']['after'] = approval
 
 
+def _tamper_nonregression_text(packet):
+    import json
+    doc = json.loads(packet['nonregression']['receipt_text'])
+    doc['series'][0]['days'][0]['diff'] = 9.999
+    packet['nonregression']['receipt_text'] = json.dumps(doc, sort_keys=True)
+
+
+def _reseal_blocking_nonregression(packet):
+    raw, sha = _nonregression(cohort_id='c1', bundle_sha256='d' * 64, diffs=[-0.05] * 20)
+    rec = r33_switch.check_nonregression_receipt(
+        raw, expected_sha256=sha, cohort_id='c1', bundle_sha256='d' * 64,
+        roster=packet['ensemble']['model_order'])
+    packet['nonregression'] = rec
+
+
 RESEALED_EDITS = {
     'admission_before': (lambda p: p['writes']['admission'].update(before={'other': True}),
                          'packet_writes_not_the_validated_values'),
@@ -233,6 +286,11 @@ RESEALED_EDITS = {
     'oof_checks_other': (lambda p: p['oof_checks'].update(checksum='0' * 64), 'packet_oof_checks_not_the_sealed_v3_receipt'),
     'oof_checks_gate': (lambda p: p['oof_checks'].update(gates=['crossfit_above_cost']),
                         'packet_oof_checks_not_the_sealed_v3_receipt'),
+    'nonregression_dropped': (lambda p: p.pop('nonregression'), 'packet_nonregression_invalid'),
+    'nonregression_text_edited': (_tamper_nonregression_text, 'nonregression_sha256_mismatch'),
+    'nonregression_blocking_resealed': (_reseal_blocking_nonregression, 'packet_nonregression_invalid'),
+    'nonregression_record_edited': (lambda p: p['nonregression']['metrics'][0].update(hac90_upper=0.999),
+                                    'packet_nonregression_invalid'),
 }
 
 
@@ -330,7 +388,8 @@ def _recalibration_inputs():
                   old_admission=deepcopy(first['admission']), runtime_before=deepcopy(grant),
                   pointer={**{k: live[k] for k in r33_switch.IDENTITY_KEYS}, 'promoted_at': 'x'},
                   serving_table=_hinge_calibration(), live_ensemble=deepcopy(live),
-                  serving_sanity=_sanity(_hinge_calibration(), grant['configuration']['trading_config']['fees']))
+                  serving_sanity=_sanity(_hinge_calibration(), grant['configuration']['trading_config']['fees']),
+                  nonregression_receipt=None, nonregression_sha256=None)
     new = _hinge_calibration()
     approval = {'schema_version': r33_switch.RECALIBRATION_SCHEMA, 'approved': True, 'scope': 'paper_r33_recalibration',
                 'cohort_id': 'c1', 'from_serving_table_checksum': live['serving_calibration']['payload_checksum'],
@@ -601,3 +660,277 @@ def test_config_changes_state_is_applied_only_when_every_operation_is_live():
     changes['set'][r33_switch.LOSS_GUARD_PATH]['scale'] = 0
     with pytest.raises(RuntimeError, match='r33_switch:loss_guard_invalid'):
         r33_switch.config_changes_state(applied, changes)
+
+
+# --- Card #641: nonregression guard on cohort-changing cutovers (T1-T9 + policy consistency + #619 compat) ---
+
+def _edit_nr_doc(edit):
+    import hashlib
+    import json
+    raw, _ = _nonregression()
+    doc = json.loads(raw)
+    edit(doc)
+    out = json.dumps(doc, sort_keys=True).encode('utf-8')
+    return out, hashlib.sha256(out).hexdigest()
+
+
+def test_t1_prepare_records_valid_nonregression_and_validate_packet_passes():
+    packet = r33_switch.prepare(**_inputs())
+    nr = packet['nonregression']
+    assert nr['schema_version'] == r33_switch.NONREGRESSION_SCHEMA
+    assert nr['kind'] == r33_switch.NONREGRESSION_KIND
+    assert nr['path'] == 'r33/auto_promotion/c1/nonregression_series.json'
+    assert nr['would_block_cutover'] is False and nr['blocking'] == []
+    assert len(nr['metrics']) == 4
+    assert nr['recipe_members'] == ['LightGBM']
+    assert nr['members_without_recipe'] == ['ExtraTrees', 'TabM', 'GNN']
+    # Never placed inside admission / approval / approved_r33_cutover.
+    assert 'nonregression' not in packet['approval']['approved_r33_cutover']
+    assert 'nonregression' not in packet['admission']
+    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+
+
+@pytest.mark.parametrize('case,reason', [
+    ('missing', 'nonregression_receipt_required'),
+    ('sha_arg_missing', 'nonregression_sha256_required'),
+    ('sha_arg_malformed', 'nonregression_sha256_required'),
+    ('sha_mismatch', 'nonregression_sha256_mismatch'),
+    ('not_json', 'nonregression_receipt_not_json'),
+    ('nan', 'nonregression_receipt_not_json'),
+    ('stale_cohort', 'nonregression_receipt_stale:cohort_id'),
+    ('stale_bundle', 'nonregression_receipt_stale:lifecycle_receipt_sha256'),
+    ('kind_wrong', 'nonregression_receipt_schema:kind'),
+    ('drop_kind', 'nonregression_receipt_schema:missing:kind'),
+    ('drop_cohort_id', 'nonregression_receipt_schema:missing:cohort_id'),
+    ('drop_lifecycle_receipt_sha256', 'nonregression_receipt_schema:missing:lifecycle_receipt_sha256'),
+    ('drop_series', 'nonregression_receipt_schema:missing:series'),
+    ('extra_key', 'nonregression_receipt_schema:extra:extra'),
+    ('series_drop_days', 'nonregression_receipt_schema:series'),
+    ('series_drop_metric', 'nonregression_receipt_schema:series'),
+    ('day_drop_diff', 'nonregression_receipt_schema:series.days.day'),
+    ('composition_member_not_null', 'nonregression_receipt_schema:series.member'),
+    ('unknown_metric', 'nonregression_receipt_schema:series.metric'),
+    ('dates_not_increasing', 'nonregression_series_invalid:composition:-:net_excess'),
+    ('date_duplicate', 'nonregression_series_invalid:composition:-:net_excess'),
+    ('date_not_iso', 'nonregression_series_invalid:composition:-:net_excess'),
+    ('diff_bool', 'nonregression_series_invalid:composition:-:net_excess'),
+    ('diff_string', 'nonregression_series_invalid:composition:-:net_excess'),
+    ('too_few_days_1', 'nonregression_insufficient_days:composition:-:net_excess'),
+    ('too_few_days_19', 'nonregression_insufficient_days:composition:-:net_excess'),
+    ('composition_missing_one', 'nonregression_kind_missing:composition'),
+    ('recipe_one_metric', 'nonregression_kind_missing:recipe:LightGBM'),
+    ('recipe_member_not_in_roster', 'nonregression_recipe_member_not_in_roster:PatchTST'),
+    ('series_duplicate', 'nonregression_series_duplicate'),
+])
+def test_prepare_refuses_a_bad_nonregression_receipt(case, reason):
+    import hashlib
+    inputs = _inputs()
+    if case == 'missing':
+        inputs['nonregression_receipt'] = None
+    elif case == 'sha_arg_missing':
+        inputs['nonregression_sha256'] = None
+    elif case == 'sha_arg_malformed':
+        inputs['nonregression_sha256'] = 'NOT_HEX'
+    elif case == 'sha_mismatch':
+        inputs['nonregression_sha256'] = '0' * 64
+    elif case == 'not_json':
+        raw = b'{bad json'
+        inputs.update(nonregression_receipt=raw, nonregression_sha256=hashlib.sha256(raw).hexdigest())
+    elif case == 'nan':
+        raw = inputs['nonregression_receipt'].replace(b'0.0011', b'NaN', 1)
+        assert b'NaN' in raw
+        inputs.update(nonregression_receipt=raw, nonregression_sha256=hashlib.sha256(raw).hexdigest())
+    elif case == 'too_few_days_1':
+        raw, sha = _nonregression(n_days=1)
+        inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    elif case == 'too_few_days_19':
+        raw, sha = _nonregression(n_days=19)
+        inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    else:
+        edits = {
+            'stale_cohort': lambda d: d.update(cohort_id='c0'),
+            'stale_bundle': lambda d: d.update(lifecycle_receipt_sha256='0' * 64),
+            'kind_wrong': lambda d: d.update(kind='allocator_archive'),
+            'drop_kind': lambda d: d.pop('kind'),
+            'drop_cohort_id': lambda d: d.pop('cohort_id'),
+            'drop_lifecycle_receipt_sha256': lambda d: d.pop('lifecycle_receipt_sha256'),
+            'drop_series': lambda d: d.pop('series'),
+            'extra_key': lambda d: d.update(extra=1),
+            'series_drop_days': lambda d: d['series'][0].pop('days'),
+            'series_drop_metric': lambda d: d['series'][0].pop('metric'),
+            'day_drop_diff': lambda d: d['series'][0]['days'][0].pop('diff'),
+            'composition_member_not_null': lambda d: d['series'][0].update(member='LightGBM'),
+            'unknown_metric': lambda d: d['series'][0].update(metric='sharpe'),
+            'dates_not_increasing': lambda d: d['series'][0]['days'][0].update(
+                date=d['series'][0]['days'][2]['date']),
+            'date_duplicate': lambda d: d['series'][0]['days'][1].update(
+                date=d['series'][0]['days'][0]['date']),
+            'date_not_iso': lambda d: d['series'][0]['days'][0].update(date='2026/10/01'),
+            'diff_bool': lambda d: d['series'][0]['days'][0].update(diff=True),
+            'diff_string': lambda d: d['series'][0]['days'][0].update(diff='0.001'),
+            'composition_missing_one': lambda d: d['series'].pop(1),
+            'recipe_one_metric': lambda d: d['series'].pop(3),
+            'recipe_member_not_in_roster': lambda d: [s.update(member='PatchTST') for s in d['series'] if s['check'] == 'recipe'],
+            'series_duplicate': lambda d: d['series'].append(deepcopy(d['series'][0])),
+        }
+        raw, sha = _edit_nr_doc(edits[case])
+        inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    with pytest.raises(RuntimeError, match='r33_switch:' + reason):
+        r33_switch.prepare(**inputs)
+
+
+@pytest.mark.parametrize('bad_key,expected_label', [
+    (('composition', None, 'net_excess'), 'composition:-:net_excess'),
+    (('composition', None, 'residual_ic'), 'composition:-:residual_ic'),
+    (('recipe', 'LightGBM', 'net_excess'), 'recipe:LightGBM:net_excess'),
+])
+def test_t3_any_negative_hac90_upper_blocks_cutover(bad_key, expected_label):
+    inputs = _inputs()
+    raw, sha = _nonregression(diffs={bad_key: [-0.02] * 20})
+    inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_would_block_cutover:' + expected_label):
+        r33_switch.prepare(**inputs)
+
+
+def test_t4_all_zero_diffs_have_upper_zero_and_do_not_block():
+    inputs = _inputs()
+    raw, sha = _nonregression(diffs=[0.0] * 20)
+    inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    packet = r33_switch.prepare(**inputs)
+    assert packet['nonregression']['would_block_cutover'] is False
+    assert all(m['hac90_upper'] == 0.0 for m in packet['nonregression']['metrics'])
+
+
+def test_t5_hac_level_is_090_and_only_upper_bound_gates():
+    from services.r33_oof_checks import _hac_bounds
+    # Fixture A: HAC90 upper < 0, HAC95 upper >= 0 -> MUST block (kills M3 level=0.95).
+    base = [(-0.004 if i % 2 == 0 else -0.0005) for i in range(20)]
+    u90 = _hac_bounds(base, level=0.90)[1]
+    u95 = _hac_bounds(base, level=0.95)[1]
+    # Shift mean cleanly into (-half_95, -half_90) so u90 < 0 <= u95.
+    mean0 = sum(base) / len(base)
+    half90 = u90 - mean0
+    half95 = u95 - mean0
+    shift_a = -(half90 + half95) / 2.0 - mean0
+    fixture_a = [v + shift_a for v in base]
+    assert _hac_bounds(fixture_a, level=0.90)[1] < 0.0 <= _hac_bounds(fixture_a, level=0.95)[1]
+
+    inputs_a = _inputs()
+    raw_a, sha_a = _nonregression(diffs={('composition', None, 'net_excess'): fixture_a})
+    inputs_a.update(nonregression_receipt=raw_a, nonregression_sha256=sha_a)
+    with pytest.raises(RuntimeError, match='nonregression_would_block_cutover:composition:-:net_excess'):
+        r33_switch.prepare(**inputs_a)
+
+    # Fixture B: mean < 0, HAC90 upper >= 0 -> MUST NOT block (kills M4 mean/lower check).
+    shift_b = -(half90 / 2.0) - mean0
+    fixture_b = [v + shift_b for v in base]
+    assert sum(fixture_b) / len(fixture_b) < 0.0 <= _hac_bounds(fixture_b, level=0.90)[1]
+
+    inputs_b = _inputs()
+    raw_b, sha_b = _nonregression(diffs={('composition', None, 'net_excess'): fixture_b})
+    inputs_b.update(nonregression_receipt=raw_b, nonregression_sha256=sha_b)
+    packet_b = r33_switch.prepare(**inputs_b)
+    assert packet_b['nonregression']['would_block_cutover'] is False
+
+
+def test_t6_zero_recipe_series_passes_and_lists_all_members_without_recipe():
+    inputs = _inputs()
+    raw, sha = _nonregression(recipe=())
+    inputs.update(nonregression_receipt=raw, nonregression_sha256=sha)
+    packet = r33_switch.prepare(**inputs)
+    nr = packet['nonregression']
+    assert nr['would_block_cutover'] is False
+    assert nr['recipe_members'] == []
+    assert nr['members_without_recipe'] == list(packet['ensemble']['model_order'])
+    assert len(nr['metrics']) == 2
+
+
+def test_t7_same_cohort_recalibration_has_no_nonregression_and_refuses_receipt_or_sha():
+    inputs, approval = _recalibration_inputs()
+    packet = r33_switch.prepare(**inputs, recalibration_approval=approval)
+    assert packet['nonregression'] is None
+    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+
+    # T8 same-cohort resealed with a nonregression record must fail validate_packet.
+    tampered = deepcopy(packet)
+    tampered['nonregression'] = {'schema_version': r33_switch.NONREGRESSION_SCHEMA}
+    r33_switch.seal(tampered)
+    with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
+        r33_switch.validate_packet(tampered, now=NOW)
+
+    raw, sha = _nonregression()
+    for extra in ({'nonregression_receipt': raw}, {'nonregression_sha256': sha},
+                  {'nonregression_receipt': raw, 'nonregression_sha256': sha}):
+        bad = {**inputs, **extra}
+        with pytest.raises(RuntimeError, match='r33_switch:nonregression_receipt_without_a_new_cohort'):
+            r33_switch.prepare(**bad, recalibration_approval=approval)
+
+
+def test_t9_rollback_skips_nonregression_check_for_old_packets_while_forward_refuses():
+    packet = r33_switch.prepare(**_inputs())
+    old_packet = deepcopy(packet)
+    old_packet.pop('nonregression')
+    r33_switch.seal(old_packet)
+    with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
+        r33_switch.validate_packet(deepcopy(old_packet), now=NOW, rollback=False)
+    r33_switch.validate_packet(deepcopy(old_packet), now=NOW, rollback=True)
+
+
+def test_nonregression_thresholds_match_r4_gate_policy_v2():
+    """Wei 12/11 AQ Q1: lock NONREGRESSION_MIN_DAYS / HAC_LEVEL / MIN_UPPER against r4_gate_policy_v2.json."""
+    import json
+    import subprocess
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[2]
+    local_policy = repo / 'docs' / 'live' / 'r4_gate_policy_v2.json'
+    if local_policy.is_file():
+        raw_policy = local_policy.read_text(encoding='utf-8')
+    else:
+        try:
+            raw_policy = subprocess.check_output(
+                ['git', 'show', 'origin/gemini/r4-gate-decision-identity-v2:docs/live/r4_gate_policy_v2.json'],
+                cwd=str(repo), stderr=subprocess.DEVNULL, text=True)
+        except Exception:
+            pytest.skip('r4_gate_policy_v2.json not present locally or via origin/gemini/r4-gate-decision-identity-v2')
+    cfg = json.loads(raw_policy)['d12_replay']['thresholds']['l3_monthly_nonregression']
+    assert r33_switch.NONREGRESSION_MIN_DAYS == int(cfg['min_paired_days'])
+    assert r33_switch.NONREGRESSION_HAC_LEVEL == float(cfg['hac_level'])
+    assert r33_switch.NONREGRESSION_MIN_UPPER == float(cfg['min_upper_bound'])
+
+
+def test_format_compatibility_with_card619_d1_series_payload():
+    """tasks.md 2.4: exact #619 design D1 series.json output passes check_nonregression_receipt."""
+    import hashlib
+    import json
+    from datetime import date, timedelta
+    days = []
+    cur = date(2026, 11, 2)
+    while len(days) < 22:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+    bundle_sha = '7' * 64
+    card619_series = {
+        'kind': 'l3_monthly_nonregression',
+        'cohort_id': 'r33-202701',
+        'lifecycle_receipt_sha256': bundle_sha,
+        'series': [
+            {'check': 'composition', 'member': None, 'metric': 'net_excess',
+             'days': [{'date': d, 'diff': 0.0012} for d in days]},
+            {'check': 'composition', 'member': None, 'metric': 'residual_ic',
+             'days': [{'date': d, 'diff': 0.0035} for d in days]},
+            {'check': 'recipe', 'member': 'LightGBM', 'metric': 'net_excess',
+             'days': [{'date': d, 'diff': 0.0004} for d in days]},
+            {'check': 'recipe', 'member': 'LightGBM', 'metric': 'residual_ic',
+             'days': [{'date': d, 'diff': 0.0008} for d in days]},
+        ],
+    }
+    raw = (json.dumps(card619_series, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + '\n').encode('utf-8')
+    sha = hashlib.sha256(raw).hexdigest()
+    rec = r33_switch.check_nonregression_receipt(
+        raw, expected_sha256=sha, cohort_id='r33-202701', bundle_sha256=bundle_sha,
+        roster=('LightGBM', 'ExtraTrees', 'TabM', 'GNN'))
+    assert rec['would_block_cutover'] is False
+    assert rec['recipe_members'] == ['LightGBM']
+    assert rec['members_without_recipe'] == ['ExtraTrees', 'TabM', 'GNN']
+    assert len(rec['metrics']) == 4

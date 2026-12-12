@@ -8,6 +8,10 @@ import { buildDashboardV4ChartPacket } from '../lib/dashboardV4Contract'
 import { readMarketRegimeState } from '../lib/marketRegimeState'
 import { readV41DataRuntimeStatus } from '../lib/v41DataRuntime'
 import { databaseForDataDomain, databaseForTable } from '../lib/dataDomainRegistry'
+import {
+  ARCHIVED_STATUS_LABEL,
+  loadDrainedDatasetArchiveStatus,
+} from '../lib/retentionArchivedDisplay'
 import { paperDomainDatabase } from '../lib/paperDomainDatabase'
 import { readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
 
@@ -108,7 +112,7 @@ dashboardReadRoutes.get('/api/dashboard/v4/stocks/:id/chart', async (c) => {
   const signalLimit = parseDashboardPosInt(c.req.query('signals'), 80, 300)
   const flowLimit = parseDashboardPosInt(c.req.query('flow'), 90, 300)
 
-  const [prices, signals, regimeState, dataQuality, previewEvents, finlabDiff, sectorFlow] = await Promise.all([
+  const [prices, signals, regimeState, dataQuality, previewEvents, finlabDiff, sectorFlow, finlabAlertArchive] = await Promise.all([
     databaseForDataDomain(c.env, 'market').prepare(
       'SELECT date, open, high, low, close, volume FROM stock_prices WHERE stock_id=? AND date>=? ORDER BY date',
     ).bind(id, since).all<any>().then((r) => r.results ?? []),
@@ -138,9 +142,15 @@ dashboardReadRoutes.get('/api/dashboard/v4/stocks/:id/chart', async (c) => {
           LIMIT ?
         `).bind(stock.sector, flowLimit).all<any>().then((r) => r.results ?? [])
       : Promise.resolve([]),
+    loadDrainedDatasetArchiveStatus(
+      databaseForDataDomain(c.env, 'ops'),
+      'paper_process_hot_v1',
+      'paper_execution_events',
+      since,
+    ).catch(() => ({ archived: false, status_label: null, archived_before_date: null })),
   ])
 
-  return c.json(buildDashboardV4ChartPacket({
+  const packet = buildDashboardV4ChartPacket({
     stock,
     priceRows: prices,
     modelSignals: signals,
@@ -149,7 +159,17 @@ dashboardReadRoutes.get('/api/dashboard/v4/stocks/:id/chart', async (c) => {
     dataQuality: dataQuality as any,
     finlabDiffRows: finlabDiff as any[],
     previewEvents,
-  }))
+  })
+  return c.json({
+    ...packet,
+    ...(finlabAlertArchive.archived || (previewEvents.length === 0 && finlabAlertArchive.archived_before_date)
+      ? {
+          finlab_alert_history_archived: true,
+          finlab_alert_history_status_label: ARCHIVED_STATUS_LABEL,
+          finlab_alert_history_archived_before_date: finlabAlertArchive.archived_before_date,
+        }
+      : {}),
+  })
 })
 
 dashboardReadRoutes.get('/api/dashboard/v4/data-runtime/status', async (c) => {

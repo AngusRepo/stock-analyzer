@@ -2,6 +2,10 @@ import { Hono } from 'hono'
 import { readDailyRecommendationPredictions, readStockLatestPredictions } from '../lib/retentionPredictionsReader'
 import { mergeArchivedMarketHistory } from '../lib/retentionMarketReader'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
+import {
+  ARCHIVED_STATUS_LABEL,
+  sanitizeDailyRecommendationAuditFields,
+} from '../lib/retentionArchivedDisplay'
 import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { loadPrimaryFinLabIndustries } from '../lib/finlabTaxonomy'
 
@@ -622,6 +626,8 @@ stocks.get('/:id/ai-summary', async (c) => {
 
   let recommendation = recRow
   if (recRow) {
+    const audit = sanitizeDailyRecommendationAuditFields(recRow)
+    const cleanRecRow = audit.archived ? { ...recRow, ...audit.sanitized } : recRow
     // Same hot queries as before; a recommendation date older than the predictions hot window
     // reads its R2 archive (no archive read for a hot date). A failed archive read is reported as
     // predictions_status='unavailable' instead of an empty, normal-looking vote summary.
@@ -642,10 +648,10 @@ stocks.get('/:id/ai-summary', async (c) => {
     } })
     const perModelRows = perModel.results
     const forecastData = parsePredictionForecastData(ensembleRow?.forecast_data) ?? {}
-    const mlVoteSummary = resolveMlVoteSummary(recRow.ml_vote_summary, buildMlVoteSummary(forecastData, perModelRows))
+    const mlVoteSummary = resolveMlVoteSummary(cleanRecRow.ml_vote_summary, buildMlVoteSummary(forecastData, perModelRows))
     const watchPoints = (() => {
       try {
-        return JSON.parse(recRow.watch_points ?? '[]')
+        return JSON.parse(cleanRecRow.watch_points ?? '[]')
       } catch {
         return []
       }
@@ -657,7 +663,7 @@ stocks.get('/:id/ai-summary', async (c) => {
       mlWatchPoint,
     )
     recommendation = {
-      ...recRow,
+      ...cleanRecRow,
       prediction_forecast_data: ensembleRow?.forecast_data ?? null,
       alpha_context: forecastData.alpha_context ?? null,
       alpha_allocation: forecastData.alpha_allocation ?? null,
@@ -665,6 +671,7 @@ stocks.get('/:id/ai-summary', async (c) => {
       watch_points: enrichedWatchPoints,
       predictions_status: predictionsStatus,
       ...(predictionsError ? { predictions_error: predictionsError } : {}),
+      ...(audit.archived ? { archived: true, status_label: ARCHIVED_STATUS_LABEL } : {}),
     }
   }
 

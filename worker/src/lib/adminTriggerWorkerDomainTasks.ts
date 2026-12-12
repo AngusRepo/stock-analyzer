@@ -1069,6 +1069,22 @@ export function buildAdminWorkerDomainTaskMap(
       if (paperShadowProtected && auditTargets?.length === 0) {
         return 'audit_json_retention skipped=paper_execution_events reason=paper_shadow_parity_protected'
       }
+      // F6 (Card #631 PR-1): new P-1/W-4/C-1 audit-json jobs must wait until evening-chain is closed
+      // (avoids D1 overload and screener_core_replay sqlite_sequence contention).
+      if (!dryRun && c.req.query('ignore_evening_chain') !== '1') {
+        const { auditTargetsRequireEveningChainGuard, enforceEveningChainGuardForTask } = await import('./retentionEveningChainGuard')
+        if (auditTargetsRequireEveningChainGuard(auditTargets)) {
+          const runDate = requestedRunDate() || twToday()
+          const check = await enforceEveningChainGuardForTask(c.env, {
+            policyId: 'audit_json_r2_v1',
+            datasetId: `audit-json:${(auditTargets ?? []).join(',')}`,
+            businessDate: runDate,
+          })
+          if (check.deferred) {
+            return `audit_json_retention deferred=true reason=${check.guard.reason} chain_date=${check.guard.chainBusinessDate} receipt=${check.runId}`
+          }
+        }
+      }
       if (durableRequested) {
         const { enqueueMaintenanceBacklogDrain } = await import('./maintenanceBacklogDrain')
         const durableTargets = auditTargets?.length ? [...auditTargets] : [...AUDIT_JSON_DEFAULT_TARGET_IDS]
@@ -1322,7 +1338,16 @@ export function buildAdminWorkerDomainTaskMap(
       const { materializeStrategyEvidenceMetrics } = await import('./strategyEvidenceMetrics')
       const endDate = c.req.query('end_date') || requestedRunDate() || twToday()
       const outcomeAsOfDate = c.req.query('outcome_as_of_date') || twToday()
-      const startDate = c.req.query('start_date') || undefined
+      const requestedStartDate = c.req.query('start_date') || undefined
+      // Card #631 PR-1 (L-5): clamp manual start_date to price_horizon_labels_v2 released-date floor.
+      const { PRICE_HORIZON_V2_FLOOR_DATASET, loadReleasedDateFloor } = await import('./learningReleasedDateFloor')
+      const v2ReleasedFloor = await loadReleasedDateFloor(
+        databaseForDataDomain(c.env, 'learning'),
+        PRICE_HORIZON_V2_FLOOR_DATASET,
+      )
+      const startDate = requestedStartDate && v2ReleasedFloor && requestedStartDate < v2ReleasedFloor
+        ? v2ReleasedFloor
+        : requestedStartDate
       const maxSignalDates = parseBoundedPositiveInt(c.req.query('max_signal_dates'), 60, 260)
       const maxProcessDates = parseBoundedPositiveInt(c.req.query('max_process_dates'), 8, 40)
       const force = c.req.query('force') === '1'
@@ -1613,7 +1638,7 @@ export function buildAdminWorkerDomainTaskMap(
       } = await import('./storageCapacityTelemetry')
       const health = await runStorageHealthCheck(c.env)
       const opsDb = databaseForDataDomain(c.env, 'ops')
-      const [{ results }, currentRows, capacityHistory, backfillBaselines] = await Promise.all([
+      const [{ results }, currentRows, capacityHistory, backfillBaselines, sessionRows] = await Promise.all([
         opsDb.prepare(`
           SELECT retention_class, status, COUNT(*) AS artifacts,
                  COALESCE(SUM(byte_size), 0) AS bytes
@@ -1623,18 +1648,26 @@ export function buildAdminWorkerDomainTaskMap(
         `).all(),
         inspectStorageCapacityTelemetry(c.env),
         opsDb.prepare(`
-          SELECT domain, binding_name, used_bytes, observed_date
+          SELECT domain, binding_name, used_bytes, max_bytes, observed_date, observed_at
             FROM storage_capacity_daily
-           WHERE observed_date >= date(?, '-45 days')
+           WHERE observed_date >= date(?, '-70 days')
              AND date(observed_at, '+8 hours') = observed_date
            ORDER BY observed_date ASC, observed_at ASC
         `).bind(observedDate).all<{
           domain: string
           binding_name: string
           used_bytes: number
+          max_bytes: number
           observed_date: string
+          observed_at: string
         }>(),
         loadStorageCapacityBackfillBaselines(c.env),
+        databaseForDataDomain(c.env, 'market').prepare(`
+          SELECT session_date
+            FROM market_trading_sessions
+           WHERE session_date >= date(?, '-70 days')
+             AND session_date <= ?
+        `).bind(observedDate, observedDate).all<{ session_date: string }>().catch(() => ({ results: [] })),
       ])
       const baselineByDomain = new Map(
         backfillBaselines.results.map((row) => [row.domain, row.baseline_after] as const),
@@ -1668,11 +1701,59 @@ export function buildAdminWorkerDomainTaskMap(
           ...forecast,
         }
       })
+      // Card #631 PR-1 (M-1): 30-trading-night steady-state evaluation & operator alert channel.
+      const {
+        STEADY_STATE_PASS_STATUS_KV_KEY,
+        detectSteadyStateAlerts,
+        evaluateStorageSteadyState,
+      } = await import('./storageSteadyState')
+      const steadyStateHistory = [
+        ...(capacityHistory.results ?? []).map((point) => ({
+          binding_name: point.binding_name,
+          observed_date: point.observed_date,
+          observed_at: point.observed_at,
+          used_bytes: Number(point.used_bytes),
+          max_bytes: Number(point.max_bytes),
+        })),
+        ...currentRows.map((row) => ({
+          binding_name: row.binding_name,
+          observed_date: observedDate,
+          observed_at: `${observedDate}T06:55:00+08:00`,
+          used_bytes: Number(row.used_bytes),
+          max_bytes: Number(row.max_bytes),
+        })),
+      ]
+      const steadyState = evaluateStorageSteadyState({
+        history: steadyStateHistory,
+        sessions: (sessionRows.results ?? []).map((row) => String(row.session_date)),
+        observedDate,
+      })
+      let prevPass: Record<string, boolean> = {}
+      try {
+        const stored = await c.env.KV?.get(STEADY_STATE_PASS_STATUS_KV_KEY, 'json') as Record<string, boolean> | null
+        if (stored && typeof stored === 'object') prevPass = stored
+      } catch {
+        prevPass = {}
+      }
+      const {
+        capacityRunwayWarningPrefix,
+        reportStorageSteadyStateAlerts,
+        summarizeStorageCapacityRunway,
+      } = await import('./storageHealthSeverity')
+      const steadyAlerts = detectSteadyStateAlerts(steadyState, prevPass)
+      if (steadyAlerts.length) {
+        await reportStorageSteadyStateAlerts(c.env, 'storage-capacity-report', observedDate, steadyAlerts)
+      }
+      try {
+        const nextPass = Object.fromEntries(steadyState.map((r) => [r.binding_name, r.pass]))
+        await c.env.KV?.put(STEADY_STATE_PASS_STATUS_KV_KEY, JSON.stringify(nextPass), { expirationTtl: 14 * 86_400 })
+      } catch {
+        // Non-blocking observational cache for pass->fail transition detection.
+      }
       // M4: per-database days to 90%, labelled with the health check's own alert
       // decision (live domains under the alert days; frozen legacy never judged).
       // The runway rows leave the health echo so the summary carries them once;
       // the system-log warning stays with storage-health-check.
-      const { capacityRunwayWarningPrefix, summarizeStorageCapacityRunway } = await import('./storageHealthSeverity')
       const runway = summarizeStorageCapacityRunway(health)
       const {
         capacity_runway: _runwayRows,
@@ -1680,7 +1761,7 @@ export function buildAdminWorkerDomainTaskMap(
         capacity_runway_alert_domains: _runwayAlertDomains,
         ...healthEcho
       } = health
-      return `storage_capacity_report ${capacityRunwayWarningPrefix(runway)}observed_date=${observedDate} lineage_run_date=${lineageRunDate} runway=${JSON.stringify(runway)} health=${JSON.stringify(healthEcho)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
+      return `storage_capacity_report ${capacityRunwayWarningPrefix(runway)}observed_date=${observedDate} lineage_run_date=${lineageRunDate} runway=${JSON.stringify(runway)} steady_state=${JSON.stringify(steadyState)} health=${JSON.stringify(healthEcho)} d1=${JSON.stringify(capacities)} classes=${JSON.stringify(results ?? [])}`
     },
     'learning-retention-readiness': async () => {
       const { inspectLearningTenYearRetentionReadiness } = await import('./learningTenYearRetentionReadiness')
@@ -1739,13 +1820,31 @@ export function buildAdminWorkerDomainTaskMap(
       if (unknown.length) throw new Error(`retention_hot_drain_unknown_policy:${unknown.join(',')}`)
       const pilot = c.req.query('pilot')
       if (pilot != null && pilot !== 'one_day') throw new Error('retention_hot_drain_pilot_invalid')
+      const businessDate = requestedRunDate() || twToday()
+      const confirmDrain = c.req.query('confirm_drain')
+      // F6 (Card #631 PR-1): new PR-1 hot-window drain jobs wait until evening-chain is closed
+      // and write a deferred receipt (status='skipped', not failure) when evening-chain is still open.
+      if (confirmDrain && c.req.query('ignore_evening_chain') !== '1') {
+        const { drainRequestRequiresEveningChainGuard, enforceEveningChainGuardForTask } = await import('./retentionEveningChainGuard')
+        if (drainRequestRequiresEveningChainGuard(requestedPolicies, datasetIds)) {
+          const primaryPolicy = requestedPolicies[0] ?? 'learning_lineage_v1'
+          const check = await enforceEveningChainGuardForTask(c.env, {
+            policyId: primaryPolicy,
+            datasetId: `hot-drain:${(datasetIds ?? requestedPolicies).join(',')}`,
+            businessDate,
+          })
+          if (check.deferred) {
+            return `retention_hot_window_drain deferred=true policy=${primaryPolicy} reason=${check.guard.reason} chain_date=${check.guard.chainBusinessDate} receipt=${check.runId}`
+          }
+        }
+      }
       const settings = retentionHotDrainSettings(c.env)
       const result = await runRetentionHotWindowDrain(c.env, {
-        businessDate: requestedRunDate() || twToday(),
+        businessDate,
         policyIds: requestedPolicies.length ? requestedPolicies as any : undefined,
         limitPerDataset: parseBoundedPositiveInt(c.req.query('limit_per_dataset'),
           settings.limitPerDataset.default, settings.limitPerDataset.max),
-        confirmPhrase: c.req.query('confirm_drain'),
+        confirmPhrase: confirmDrain,
         maxRounds: parseBoundedPositiveInt(c.req.query('max_rounds'), settings.maxRounds.default, settings.maxRounds.max),
         budgetMs: parseBoundedPositiveInt(c.req.query('budget_ms'), settings.budgetMs.default, settings.budgetMs.max),
         pilotOneDay: pilot === 'one_day',
@@ -1770,6 +1869,11 @@ export function buildAdminWorkerDomainTaskMap(
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
       })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
+      c.executionCtx.waitUntil((async () => {
+        const { refreshCreditSpreadFree } = await import('./creditSpreadFree')
+        const r = await refreshCreditSpreadFree(c.env)
+        if (r.oas !== 'ok' || r.proxy !== 'ok') console.warn('[credit-free] refresh:', r.reasons.join(','))
+      })().catch((e) => console.warn('[credit-free] refresh failed:', e)))
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')

@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 const baseline = readFileSync('domain-migrations/learning/0001_learning_baseline.sql', 'utf8')
 const table = baseline.match(/CREATE TABLE IF NOT EXISTS strategy_spec_registry \([\s\S]*?\n\);/)?.[0]
 const migration = readFileSync('domain-migrations/learning/0078_retire_s12_v2_strategy.sql', 'utf8')
-const overrides = JSON.parse(readFileSync('../tools/d1/overrides.json', 'utf8')) as {
+const overrides = JSON.parse(readFileSync('../scripts/d1/overrides.json', 'utf8')) as {
   probes?: { learning?: Record<string, string> }
 }
 const V2 = 'stock_tech_s12_multitimeframe_smc_reclaim_v2'
@@ -48,7 +48,7 @@ test('learning 0078 contains exactly one read-only SELECT statement and no write
   )
 })
 
-test('tools/d1/overrides.json probes learning 0078 with SELECT 1 AS ok', () => {
+test('scripts/d1/overrides.json probes learning 0078 with SELECT 1 AS ok', () => {
   assert.equal(
     overrides.probes?.learning?.['0078_retire_s12_v2_strategy.sql'],
     'SELECT 1 AS ok',

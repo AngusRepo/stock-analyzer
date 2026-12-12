@@ -13,6 +13,7 @@ after ~15 min, leaving predictions unwritten.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -373,6 +374,32 @@ async def _run() -> int:
         overall_payload["run_date"] = run_date
     if error:
         overall_payload["error"] = error
+    if premarket_mode and status not in {"success", "triggered"}:
+        redispatchable = False
+        redispatch_reason = "decision_error"
+        try:
+            uri = os.environ.get("PIPELINE_PREMARKET_INPUT_GCS_URI", "").strip()
+            if not uri:
+                raise ValueError("premarket_input_uri_missing")
+            from services import premarket_pipeline
+            b = premarket_pipeline.bucket()
+            root = f"gs://{b.name}/"
+            if not uri.startswith(root):
+                raise ValueError("premarket_input_bucket_mismatch")
+            body = json.loads(b.blob(uri[len(root):]).download_as_bytes())
+            decision = premarket_pipeline.resume_redispatch_decision(body["receipt"], body["context"])
+            redispatchable = bool(decision.get("redispatchable"))
+            redispatch_reason = str(decision.get("reason") or "")[:120]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[JobEntry] premarket redispatch decision failed (fail-closed): %s", exc)
+            redispatchable = False
+            redispatch_reason = f"{type(exc).__name__}: {exc}"[:120]
+        overall_payload["premarket_redispatchable"] = redispatchable
+        overall_payload["premarket_redispatch_reason"] = redispatch_reason
+        if redispatchable:
+            # Controller will redispatch this run before cutoff; do not emit terminal error
+            # callbacks for ml-predict/recommendation while the parent run remains waiting.
+            emit_subtasks = False
 
     await _callback_worker(overall_payload)
     if emit_subtasks:

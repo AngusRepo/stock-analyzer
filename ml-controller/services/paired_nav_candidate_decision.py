@@ -12,6 +12,7 @@ from services import paired_nav_review_store as store
 from services.paired_nav_evidence import read_verified_nav_evidence
 from services.paired_nav_family_review import _review_evidence
 from services.paired_nav_journal import digest, encode, read_snapshot, _timestamp
+from services.paired_nav_population import evidence_with_explicit_empty_session_status
 
 
 class NavCandidateDecisionReadScope:
@@ -121,17 +122,30 @@ def read_nav_candidate_decision(*, owner, candidate_checksum, candidate_artifact
     original_families = [f for f in original_population['families'] if f['family_id'] == family_id]
     if len(original_families) != 1:
         raise ValueError('nav_decision_review_family_missing')
-    expected_reservation = {'schema': 'paired-nav-review-reservation-v1', 'record_kind': 'reservation',
-        'protocol_id': budget.protocol_id, 'family_id': family_id, 'review_id': review_id,
-        'as_of_date': original.business_date, 'protocol_checksum': protocol['header']['payload_checksum'],
-        'chain_checksum': original.coverage['chain_checksum'],
-        'population_checksum': original_population['population_checksum'],
-        **({'population_snapshot_ids': list(original.population_snapshot_ids)}
-            if 'population_snapshot_ids' in reservation['body'] else {}),
-        'family': original_families[0],
-        'review_alpha': budget.allocation(review_id), 'promotion_allowed': False}
+    def _expected_reservation(ev, pop, fam):
+        return {'schema': 'paired-nav-review-reservation-v1', 'record_kind': 'reservation',
+            'protocol_id': budget.protocol_id, 'family_id': family_id, 'review_id': review_id,
+            'as_of_date': ev.business_date, 'protocol_checksum': protocol['header']['payload_checksum'],
+            'chain_checksum': ev.coverage['chain_checksum'],
+            'population_checksum': pop['population_checksum'],
+            **({'population_snapshot_ids': list(ev.population_snapshot_ids)}
+                if 'population_snapshot_ids' in reservation['body'] else {}),
+            'family': fam,
+            'review_alpha': budget.allocation(review_id), 'promotion_allowed': False}
+    expected_reservation = _expected_reservation(original, original_population, original_families[0])
     if digest(expected_reservation) != reservation['header']['payload_checksum']:
-        raise ValueError('nav_decision_reservation_source_mismatch')
+        alt_original = evidence_with_explicit_empty_session_status(original)
+        alt_matched = False
+        if alt_original is not None:
+            alt_pop = json.loads(alt_original.population_json)
+            alt_families = [f for f in alt_pop['families'] if f['family_id'] == family_id]
+            if len(alt_families) == 1:
+                alt_expected = _expected_reservation(alt_original, alt_pop, alt_families[0])
+                if digest(alt_expected) == reservation['header']['payload_checksum']:
+                    original = alt_original
+                    alt_matched = True
+        if not alt_matched:
+            raise ValueError('nav_decision_reservation_source_mismatch')
     reports = _scope.reports if _scope is not None else {}
     report_key = (review_key, review['header']['payload_checksum'], reservation['header']['payload_checksum'],
         protocol['header']['payload_checksum'], original.coverage['chain_checksum'])

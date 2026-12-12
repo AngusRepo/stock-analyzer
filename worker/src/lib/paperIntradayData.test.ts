@@ -1,3 +1,5 @@
+import test from 'node:test'
+import assertStrict from 'node:assert/strict'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, normalizeShioajiSnapshot, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks } from './paperIntradayData'
 import { executionBookTimingAges } from './executionBookTiming'
 
@@ -119,12 +121,14 @@ async function runAsyncTests(): Promise<void> {
     const calls: Array<{ url: string; body: any }> = []
     globalThis.fetch = (async (input: any, init?: RequestInit) => {
       calls.push({ url: String(input), body: JSON.parse(String(init?.body)) })
-      return { ok: true } as Response
+      return { ok: true, json: async () => ({ status: 'ok', count: 1, watch_ttl_seconds: 3600 }) } as Response
     }) as any
     try {
-      await prewarmOddLotOrderbooks(['3004', '3004'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' })
+      const receipt = await prewarmOddLotOrderbooks(['3004', '3004'], { SHIOAJI_PROXY_URL: 'https://shioaji.local' }, { timeoutMs: 15_000, attempts: 2 })
       assert(calls.length === 1 && calls[0].url.endsWith('/orderbook/watchlist'), 'odd-lot prewarm must use the streaming subscription endpoint')
       assert(calls[0].body.lot_type === 'odd_lot' && calls[0].body.symbols.length === 1, 'prewarm must subscribe the odd-lot book once per symbol')
+      assert(receipt.status === 'ok' && receipt.lotType === 'odd_lot' && receipt.requested === 1 && receipt.accepted === 1 && receipt.ttlSeconds === 3600,
+        'odd-lot prewarm must return receipt with watch_ttl_seconds')
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -383,7 +387,106 @@ async function runAsyncTests(): Promise<void> {
   }
 }
 
-void runAsyncTests().catch((error) => {
-  console.error(error)
-  process.exit(1)
+test('paperIntradayData async snapshot, orderbook and prewarm tests', async () => {
+  await runAsyncTests()
+})
+
+test('structured batch 503 deduplicates per-symbol fallback while preserving fallback on partial/unstructured/other failures', async () => {
+  const originalFetch = globalThis.fetch
+  const originalWarn = console.warn
+  console.warn = () => {}
+  const makeSingleBook = (symbol: string) => ({
+    status: 'ok', symbol, lot_type: 'odd_lot', price: 100,
+    bid_prices: [99.5], ask_prices: [100], bid_volumes: [5], ask_volumes: [5],
+    source_time: '2026-12-10T10:00:00+08:00', confirmed_at: '2026-12-10T10:00:00+08:00',
+    quote_age_ms: 0, source_age_ms: 100,
+  })
+  const cases: Array<{
+    name: string
+    symbols: string[]
+    batchHandler: () => Promise<Response>
+    expectedSingleGets: string[]
+    expectedDiagCount?: number
+  }> = [
+    {
+      name: 'structured 503 covering all symbols -> 0 single GETs',
+      symbols: ['2206'],
+      batchHandler: async () => Response.json({
+        detail: { status: 'empty', errors: { '2206': { status: 'stale_depth', lot_type: 'odd_lot' } } },
+      }, { status: 503 }),
+      expectedSingleGets: [],
+      expectedDiagCount: 1,
+    },
+    {
+      name: 'structured 503 covering 1 of 2 symbols -> 1 single GET for uncovered symbol only',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => Response.json({
+        detail: { status: 'empty', errors: { '2206': { status: 'stale_depth', lot_type: 'odd_lot' } } },
+      }, { status: 503 }),
+      expectedSingleGets: ['2330'],
+      expectedDiagCount: 1,
+    },
+    {
+      name: '503 with non-JSON body -> N single GETs',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => new Response('Service Unavailable', { status: 503 }),
+      expectedSingleGets: ['2206', '2330'],
+    },
+    {
+      name: '503 with detail but no errors -> N single GETs',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => Response.json({ detail: { status: 'empty' } }, { status: 503 }),
+      expectedSingleGets: ['2206', '2330'],
+    },
+    {
+      name: '502 -> N single GETs even if body has detail.errors',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => Response.json({
+        detail: { status: 'bad_gateway', errors: { '2206': { status: 'error' }, '2330': { status: 'error' } } },
+      }, { status: 502 }),
+      expectedSingleGets: ['2206', '2330'],
+    },
+    {
+      name: 'batch fetch throw (transport error) -> N single GETs',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => { throw new Error('ECONNRESET') },
+      expectedSingleGets: ['2206', '2330'],
+    },
+    {
+      name: '404 (legacy proxy) -> N single GETs',
+      symbols: ['2206', '2330'],
+      batchHandler: async () => new Response('Not Found', { status: 404 }),
+      expectedSingleGets: ['2206', '2330'],
+    },
+  ]
+
+  try {
+    for (const tc of cases) {
+      const singleGets: string[] = []
+      const diagnostics: string[] = []
+      globalThis.fetch = (async (input: any) => {
+        const url = String(input)
+        if (url.endsWith('/orderbooks')) return tc.batchHandler()
+        const match = /\/orderbook\/([^?]+)/.exec(url)
+        if (match) {
+          singleGets.push(match[1])
+          return Response.json({ data: makeSingleBook(match[1]) })
+        }
+        throw new Error(`unexpected url: ${url}`)
+      }) as any
+      const books = await batchGetExecutionOrderbooks(tc.symbols, {
+        SHIOAJI_PROXY_URL: 'https://shioaji.local',
+        marketDataLotType: 'odd_lot',
+        onOrderbookDiagnostic: (_symbol, diagnostic) => diagnostics.push(diagnostic),
+      })
+      assertStrict.deepEqual([...singleGets].sort(), [...tc.expectedSingleGets].sort(), tc.name)
+      assertStrict.equal(books.size, tc.expectedSingleGets.length, `${tc.name}: returned books count`)
+      if (tc.expectedDiagCount !== undefined) {
+        assertStrict.equal(diagnostics.length, tc.expectedDiagCount, `${tc.name}: diagnostic count`)
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    console.warn = originalWarn
+  }
 })

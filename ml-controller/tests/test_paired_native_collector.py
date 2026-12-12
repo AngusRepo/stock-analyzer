@@ -3,6 +3,7 @@ import json
 import gzip
 import shutil
 import sqlite3
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -176,7 +177,14 @@ def test_full_nonempty_two_arm_frame_collection_restart_replay_and_nightly_close
         def read(self, operation, request, frame):
             if operation == 'source_kv':
                 return {'request': request, 'captured_at': frame['observed_at'], 'response': pair_kv(request['key'])}
-            assert operation == 'frozen_fetch' and request['url'].startswith('https://broker.fixture/')
+            assert operation == 'frozen_fetch'
+            parsed = urlsplit(request['url'])
+            if parsed.hostname == 'query1.finance.yahoo.com' and parsed.path.startswith('/v8/finance/chart/'):
+                yahoo_ts = int(datetime.fromisoformat(frame['observed_at'].replace('Z', '+00:00')).timestamp())
+                body = {'chart': {'result': [{'meta': {'regularMarketPrice': 98, 'regularMarketTime': yahoo_ts}}]}}
+                return {'request': request, 'captured_at': frame['observed_at'],
+                    'response': {'status': 200, 'headers': {}, 'body': json.dumps(body)}}
+            assert request['url'].startswith('https://broker.fixture/')
             quote = {'status': 'ok', 'last': 98, 'bid': 98, 'ask': 98.1,
                 'bid_volume': 1000, 'ask_volume': 1000, 'reference_price': 100,
                 'source_time': frame['observed_at'], 'confirmed_at': frame['observed_at'],

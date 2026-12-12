@@ -24,6 +24,15 @@ tools/r33_cutover_config_changes_*.json not wholly live yet (pending or partiall
 declined (--no-config-changes); a malformed one refuses prepare. Before the kv-config write the live Worker
 must serve the deployed controller source's Worker unit (deploy_units provenance); otherwise nothing is
 written. The kv-config dry-run shows the same check (worker_check) and exits non-zero when it would block.
+
+Non-regression guard (#641 / Wei 12/05 & 12/11 AQ): whenever a cutover changes cohorts, prepare reads
+the fixed write-once receipt at r33/auto_promotion/<bundle cohort>/nonregression_series.json before
+rebuilding the serving table, verifies --nonregression-sha256 plus cohort and bundle bindings, requires
+n >= 20 paired days per series, and recomputes every series's HAC90 upper bound. Any upper bound < 0
+writes --out/nonregression.json, prints the summary, and exits non-zero with zero cloud writes and no
+packet.json (no override/bypass flag). Same-cohort recalibration refuses --nonregression-sha256.
+activate re-verifies the stored receipt text on every forward step; rollback skips this check for old
+packets.
 """
 from __future__ import annotations
 
@@ -118,7 +127,7 @@ MIGRATION_0072 = '0072_active8_ensemble_same_cohort_recalibration.sql'
 def _require_same_cohort_rows():
     """A recalibration's r33-row step inserts a second object of the live cohort: refuse before any
     write unless learning 0072 is fully in place (the migration tool's own probe for that file)."""
-    probe = json.loads((REPO / 'tools/d1/overrides.json').read_text())['probes']['learning'][MIGRATION_0072]
+    probe = json.loads((REPO / 'scripts/d1/overrides.json').read_text())['probes']['learning'][MIGRATION_0072]
     rows = _learning().query(probe, [])
     if len(rows) != 1 or rows[0].get('ok') != 1:
         raise RuntimeError('recalibration_needs_learning_migration_0072')
@@ -315,9 +324,46 @@ def prepare(args):
         raise RuntimeError('pointer_or_plan_head_cardinality')
     bucket = _bucket()
     bundle_raw = bucket.blob(args.bundle_path).download_as_bytes()
+    bundle_sha256 = hashlib.sha256(bundle_raw).hexdigest()
     bundle = json.loads(bundle_raw)
     oof_checks_report = r33_switch.check_oof_checks_report(
         bucket.blob(bundle['oof_checks']['path']).download_as_bytes(), bundle)
+    nonregression_sha256 = getattr(args, 'nonregression_sha256', None)
+    nonregression_raw = None
+    if pointers[0]['cohort_id'] != bundle['cohort_id']:
+        if not (isinstance(nonregression_sha256, str) and len(nonregression_sha256) == 64
+                and all(ch in '0123456789abcdef' for ch in nonregression_sha256)):
+            raise RuntimeError('r33_switch:nonregression_sha256_required')
+        nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
+        nr_blob = bucket.blob(nr_path)
+        try:
+            if hasattr(nr_blob, 'exists') and not nr_blob.exists():
+                raise RuntimeError('r33_switch:nonregression_receipt_missing:' + nr_path)
+            nonregression_raw = nr_blob.download_as_bytes()
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError('r33_switch:nonregression_receipt_missing:' + nr_path) from exc
+        nr_record = r33_switch.check_nonregression_receipt(
+            nonregression_raw,
+            expected_sha256=nonregression_sha256,
+            cohort_id=bundle['cohort_id'],
+            bundle_sha256=bundle_sha256,
+            roster=sorted(bundle['artifacts']),
+        )
+        _save(out / 'nonregression.json', nr_record, exclusive=True)
+        print(json.dumps({
+            'nonregression_path': nr_record['path'],
+            'nonregression_sha256': nr_record['sha256'],
+            'would_block_cutover': nr_record['would_block_cutover'],
+            'blocking': nr_record['blocking'],
+            'members_without_recipe': nr_record['members_without_recipe'],
+            'metrics': nr_record['metrics'],
+        }, ensure_ascii=False))
+        if nr_record['would_block_cutover']:
+            raise SystemExit('r33_switch:nonregression_would_block_cutover:' + ','.join(nr_record['blocking']))
+    elif nonregression_sha256 is not None:
+        raise RuntimeError('r33_switch:nonregression_receipt_without_a_new_cohort')
     # The bundle's artifacts are full-fit deployment models, attested in deployment_fit.
     labels, invalid = {}, {}
     for name, item in sorted(bundle['artifacts'].items()):
@@ -355,7 +401,7 @@ def prepare(args):
     packet = r33_switch.prepare(
         raw_config=raw, merged_config=merged, prior=prior, old_admission=old_admission, pointer=pointers[0],
         current_plan_id=heads[0]['plan_id'], bundle=bundle, bundle_path=args.bundle_path,
-        bundle_sha256=hashlib.sha256(bundle_raw).hexdigest(), serving_table=serving_table,
+        bundle_sha256=bundle_sha256, serving_table=serving_table,
         training_label_known_max=max(labels.values()), source_evidence=json.loads(args.source_evidence.read_text()),
         exit_rules={'swingHardStopPct': args.swing_hard_stop_pct, 'swingMaxHoldSessions': args.swing_max_hold_sessions},
         business_date=args.business_date, effective_signal_date=args.effective_signal_date,
@@ -363,7 +409,8 @@ def prepare(args):
         approved_at=_now(), runtime_key=runtime_key, runtime_before=_kv_read(runtime_key),
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
-        config_changes=config_changes)
+        config_changes=config_changes, nonregression_receipt=nonregression_raw,
+        nonregression_sha256=nonregression_sha256)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']
@@ -461,7 +508,7 @@ def activate(args, *, undo):
     out = args.out.resolve()
     packet = json.loads((out / 'packet.json').read_text())
     from services.paired_nav_journal import digest
-    r33_switch.validate_packet(packet, now=datetime.now(timezone.utc))
+    r33_switch.validate_packet(packet, now=datetime.now(timezone.utc), rollback=undo)
     # Forward steps need the controller the packet was prepared against. A rollback only
     # restores the recorded `before` values, so it stays available across a new release.
     if not undo:
@@ -584,6 +631,8 @@ def main():
     parser.add_argument('--wei-approval', type=Path, help='{approved, scope, approved_at, source_reference}')
     parser.add_argument('--recalibration-approval', type=Path,
                         help='prepare, same cohort only: Wei approval of the estimator swap (r33-recalibration-approval-v1)')
+    parser.add_argument('--nonregression-sha256',
+                        help='64 hex；換 cohort 時必填，值來自 Wei go cutover 那題 AQ')
     parser.add_argument('--config-changes', type=Path,
                         help='prepare: a reviewed r33-cutover-config-changes-v1 file (e.g. tools/r33_cutover_config_changes_20261207.json)')
     parser.add_argument('--no-config-changes', action='store_true',

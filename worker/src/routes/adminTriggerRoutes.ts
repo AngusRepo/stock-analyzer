@@ -281,12 +281,20 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const {
       classifySchedulerSummary, logSchedulerResult, redactSchedulerRunText, schedulerRunLogSummary,
     } = await import('../lib/schedulerRunLogger')
+    const indicatorWatchdogFallbackDate = task === 'indicator-queue-watchdog' && !requestedRunDate
+      ? (await import('../lib/indicatorQueueRecovery')).resolveIndicatorWatchdogDate(undefined)
+      : requestedRunDate
+    const receiptRunDate = () => (
+      task === 'indicator-queue-watchdog'
+        ? (schedulerContext.businessDate ?? indicatorWatchdogFallbackDate)
+        : requestedRunDate
+    )
     if (!c.req.query('force')) {
       const decision = await shouldRunScheduledTask({ task, kv: c.env.KV, checkAdHocClosure: true, alertEnv: c.env })
       if (!decision.shouldRun) {
         const summary = `skipped by scheduler policy: ${decision.reason}`
         await updateTicket('skipped', 'scheduler_http', summary)
-        await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: requestedRunDate })
+        await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
         return c.json({
           success: true,
           skipped: true,
@@ -315,7 +323,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           status: 'skipped',
           summary,
           duration_ms: 0,
-          run_date: requestedRunDate,
+          run_date: receiptRunDate(),
         }, c.env as any)
         return c.json({
           success: true,
@@ -330,7 +338,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         status: 'error',
         summary,
         duration_ms: 0,
-        run_date: requestedRunDate,
+        run_date: receiptRunDate(),
         strict: true,
       }, c.env as any)
       return c.json({
@@ -428,14 +436,14 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         summary: `started (background) run_id=${runId}`,
         duration_ms: 0,
         run_id: runId,
-        run_date: requestedRunDate,
+        run_date: receiptRunDate(),
         strict: true,
       })
       await putRunLog(c.env.KV, task, runId, {
         status: 'running',
         summary: 'started (background)',
         duration_ms: 0,
-        run_date: requestedRunDate,
+        run_date: receiptRunDate(),
       })
       // HTTP waitUntil is capped after response; these 100s+ tasks require the 15-minute Queue consumer owner.
       if (durableQueue) {
@@ -499,13 +507,13 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
             summary: logSummary,
             duration_ms: Date.now() - t0,
             run_id: finLabRunLogId(task, summary) ?? runId,
-            run_date: requestedRunDate,
+            run_date: receiptRunDate(),
           })
           if (!maintenanceOwned) await putRunLog(c.env.KV, task, runId, {
             status,
             summary: logSummary,
             duration_ms: Date.now() - t0,
-            run_date: requestedRunDate,
+            run_date: receiptRunDate(),
           })
         } catch (e: any) {
           await updateTicket('error', 'scheduler_http',
@@ -519,7 +527,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
               duration_ms: Date.now() - t0,
               run_id: runId,
               error: String(e),
-              run_date: requestedRunDate,
+              run_date: receiptRunDate(),
             },
             c.env as any,
           )
@@ -528,7 +536,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
             summary: redactSchedulerRunText(e?.message ?? 'Unknown error', c.env),
             duration_ms: Date.now() - t0,
             error: redactSchedulerRunText(String(e), c.env),
-            run_date: requestedRunDate,
+            run_date: receiptRunDate(),
           })
         }
       })())
@@ -557,7 +565,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         summary: logSummary,
         duration_ms: Date.now() - t0,
         run_id: finLabRunLogId(task, summary) ?? syncRunId,
-        run_date: requestedRunDate,
+        run_date: receiptRunDate(),
         strict: task === 'data-domain-shadow-backfill-next',
       })
       return c.json({
@@ -584,7 +592,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
           duration_ms: Date.now() - t0,
           run_id: syncRunId,
           error: String(e),
-          run_date: requestedRunDate,
+          run_date: receiptRunDate(),
         },
         c.env as any,
       ).catch((logError) => console.error(`[admin-trigger] ${task} run log write failed:`, logError))

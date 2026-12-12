@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import resource
 import signal
 import sys
@@ -24,17 +25,57 @@ import pandas as pd
 from services.d1_domain_client import D1DataDomain, client_for_domain
 
 
+_CANARY_SQL_LEX_RE = re.compile(
+    r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|/\*.*?\*/|--[^\r\n]*",
+    re.DOTALL,
+)
+_CANARY_SQL_SELECT_RE = re.compile(r"^SELECT\b", re.IGNORECASE)
+_CANARY_SQL_WRITE_KEYWORD_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ATTACH|DETACH|VACUUM|REINDEX|PRAGMA)\b",
+    re.IGNORECASE,
+)
+
+
+def _assert_canary_select_only_sql(sql: Any) -> None:
+    """Fail-closed runtime guard for D1 proxy.query() in canary mode (board#639 F2)."""
+    if not isinstance(sql, str):
+        raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_query_non_select:non_string")
+    stripped = _CANARY_SQL_LEX_RE.sub(" ", sql).strip()
+    if "/*" in stripped or "'" in stripped or '"' in stripped:
+        raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_query_non_select:unterminated_token")
+    if stripped.endswith(";"):
+        stripped = stripped[:-1].rstrip()
+    if not stripped or ";" in stripped:
+        raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_query_non_select:multi_or_empty")
+    if not _CANARY_SQL_SELECT_RE.match(stripped):
+        raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_query_non_select")
+    if _CANARY_SQL_WRITE_KEYWORD_RE.search(stripped):
+        raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_query_non_select:write_keyword")
+
+
 class _ResearchD1ClientProxy:
     """Mutable compatibility seam that resolves the Research route per call."""
 
     def query(self, *args: Any, **kwargs: Any) -> list[dict]:
+        if _is_canary_mode():
+            sql = args[0] if args else kwargs.get("sql")
+            _assert_canary_select_only_sql(sql)
         return client_for_domain(D1DataDomain.RESEARCH).query(*args, **kwargs)
 
     def execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_execute")
         return client_for_domain(D1DataDomain.RESEARCH).execute(*args, **kwargs)
 
     def batch_execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_batch_execute")
         return client_for_domain(D1DataDomain.RESEARCH).batch_execute(*args, **kwargs)
+
+    def atomic_batch_execute(self, *args: Any, **kwargs: Any) -> dict:
+        if _is_canary_mode():
+            raise CanaryWriteBlockedError("strategy_mining_canary_d1_write_blocked:proxy_atomic_batch_execute")
+        return client_for_domain(D1DataDomain.RESEARCH).atomic_batch_execute(*args, **kwargs)
 
 
 d1_client = _ResearchD1ClientProxy()

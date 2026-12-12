@@ -429,6 +429,32 @@ function funnelEvidencePointer(row: ArchivedFunnelEvidenceRow) {
   return { id, key, checksum, target }
 }
 
+/**
+ * Q-5 (Card #631 PR-1 C-1): validate a daily_recommendations R2 pointer keyed by composite
+ * (date, stock_id) because C-1 rewrite-move changes daily_recommendations.id.
+ */
+export function parseDailyRecommendationAuditPointer(
+  raw: unknown,
+  row: { date: string; stock_id: number; blob_column: string },
+): { id: string; key: string; checksum: string; archived: true; status_label: '已封存' } | null {
+  if (!isAuditPointerEvidence(raw)) return null
+  const pointer = JSON.parse(raw as string) as Record<string, unknown>
+  const id = String(pointer.snapshot_id ?? '')
+  const key = String(pointer.r2_key ?? '')
+  const checksum = String(pointer.checksum ?? '').toLowerCase()
+  const expectedKey = `${row.date}:${row.stock_id}`
+  if (
+    !id || id.length > 1024 || !key || key.length > 2048 || !/^sha256:[a-f0-9]{64}$/.test(checksum)
+    || pointer.table !== 'daily_recommendations'
+    || pointer.key_column !== 'date,stock_id'
+    || String(pointer.key_value ?? '') !== expectedKey
+    || pointer.blob_column !== row.blob_column
+  ) {
+    fail(`pointer_invalid:daily_recommendations:${expectedKey}:${row.blob_column}`, 400)
+  }
+  return { id, key, checksum, archived: true, status_label: '已封存' }
+}
+
 /** Pointer rows grouped by archive chunk (row indexes per chunk); rows without a pointer are skipped. */
 function groupArchivePointers(rows: ArchivedFunnelEvidenceRow[]): Map<string, ArchiveGroup> {
   const archives = new Map<string, ArchiveGroup>()

@@ -97,6 +97,12 @@ def test_modal_input_parse_fails_closed(text, error):
     ('frontend/src/main.tsx', False),
     ('output/other/report.csv', False),
     ('.github/workflows/deploy-controller.yml', False),
+    ('scripts/deploy_worker_with_provenance.mjs', False),
+    ('scripts/deploy_pages_with_provenance.mjs', False),
+    ('scripts/deploy_monitoring_worker_with_provenance.mjs', False),
+    ('scripts/worker_deploy_preflight.mjs', False),
+    ('scripts/d1/migrations.py', False),
+    ('scripts/d1/overrides.json', False),
 ])
 def test_controller_unit_follows_the_dockerfile_and_modal_inputs(path, deploys):
     assert release.controller_inputs_changed([path], DOCKERFILE, MODAL) is deploys

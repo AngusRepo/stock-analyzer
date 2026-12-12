@@ -132,8 +132,22 @@ for (const removed of ['原 Shadow A', '原 Shadow B', 'STRATEGY_GLOSSARY', 'Can
 }
 assert(!page.includes('StrategyLifecycleSwimlane') && !page.includes('MetaLearningDecisionDesk') && !page.includes('ModelUpgradeLaunchpad') && !page.includes('Pre-trade Spec + Dry-run'), 'Unrelated experiment controls stay out of the page')
 
-// 資料載入：三個 read model 各自容錯，id:version 對齊。
-assert(page.includes('Promise.allSettled') && page.includes('strategyLabApi.learning()') && page.includes('strategyLabApi.specs()') && page.includes('strategyLabApi.evidenceProfiles()'), 'Strategy Lab must load all three read models without one failure erasing the others')
+// 資料載入：三個獨立 react-query 各自容錯、retry: 1、timeout 15s、reload 帶 fresh=1，id:version 對齊。
+const labState = fs.readFileSync(path.join(root, 'src', 'lib', 'strategyLabState.ts'), 'utf8')
+assert(
+  page.includes('useQuery(')
+  && page.includes('STRATEGY_LEARNING_QUERY_KEY')
+  && page.includes('STRATEGY_SPECS_QUERY_KEY')
+  && page.includes('STRATEGY_EVIDENCE_PROFILES_QUERY_KEY')
+  && page.includes('strategyLabApi.learning(')
+  && page.includes('strategyLabApi.specs(')
+  && page.includes('strategyLabApi.evidenceProfiles(')
+  && page.includes('fresh: true')
+  && labState.includes('STRATEGY_LAB_QUERY_RETRY = 1')
+  && labState.includes('STRATEGY_LAB_QUERY_TIMEOUT_MS = 15_000')
+  && labState.includes('資料是舊的'),
+  'Strategy Lab must load all three read models via independent useQuery hooks with retry=1, 15s timeout, fresh=1 reload, and stale banner',
+)
 assert(page.includes('registryLearningRow'), 'Registry rows stay visible when the reward-ledger endpoint is unavailable')
 assert(page.includes('gate.strategy_id') && page.includes('profile.strategy_id') && page.includes('strategy_version'), 'All joins must preserve exact id:version identity')
 

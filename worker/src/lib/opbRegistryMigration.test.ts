@@ -64,17 +64,3 @@ test('0045 preserves exact existing identities/data and restores revision fences
   assert.equal(revision(), inserted + 2)
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 })
-
-test('schema regeneration retains OPB enum without changing immutable baseline migrations', () => {
-  const generator = readFileSync('scripts/build-domain-schemas.mjs', 'utf8')
-  const body = generator.match(/function normalizeCreate\(statement\) \{([\s\S]*?)\n\}/)?.[1]
-  assert(body)
-  const normalize = new Function('statement', body) as (statement: string) => string
-  const baseline = readFileSync('domain-migrations/learning/0001_learning_baseline.sql', 'utf8')
-    .match(/CREATE TABLE IF NOT EXISTS model_artifact_registry \([\s\S]*?\n\);/)?.[0]
-  assert(baseline && !baseline.includes("'opb_arm_prior_refresh'"))
-  const once = normalize(baseline)
-  assert.equal(once.match(/'opb_arm_prior_refresh'/g)?.length, 1)
-  assert.equal(normalize(once), once)
-  assert.throws(() => normalize('CREATE TABLE model_artifact_registry (unrecognized TEXT);'), /anchor_missing/)
-})

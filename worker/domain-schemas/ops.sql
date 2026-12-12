@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/ops. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS system_logs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   level       TEXT NOT NULL DEFAULT 'info',
@@ -1064,3 +1064,173 @@ CREATE TABLE IF NOT EXISTS post_verify_task_receipts_v1 (
 );
 CREATE INDEX IF NOT EXISTS idx_post_verify_task_receipts_state_date
   ON post_verify_task_receipts_v1(state,business_date);
+
+-- Synced from domain-migrations/ops; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
+
+CREATE VIEW IF NOT EXISTS cost_daily AS
+  SELECT date, source, provider, model,
+         COUNT(*) AS calls,
+         SUM(COALESCE(tokens_in, 0)) AS tokens_in_total,
+         SUM(COALESCE(tokens_out, 0)) AS tokens_out_total,
+         SUM(COALESCE(compute_sec, 0)) AS compute_sec_total,
+         ROUND(SUM(est_usd), 4) AS est_usd_total
+    FROM cost_events
+   GROUP BY date, source, provider, model;
+
+CREATE TABLE IF NOT EXISTS price_horizon_projection_status_v2 (
+  signal_date TEXT NOT NULL,
+  horizon_days INTEGER NOT NULL CHECK(horizon_days IN (3,5,10)),
+  entry_date TEXT NOT NULL,
+  exit_date TEXT NOT NULL,
+  candidate_count INTEGER NOT NULL,
+  materialized_count INTEGER NOT NULL,
+  rejected_count INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('success','incomplete','empty')),
+  source TEXT NOT NULL,
+  projection_version TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(signal_date, horizon_days),
+  CHECK(candidate_count >= 0),
+  CHECK(materialized_count >= 0),
+  CHECK(rejected_count >= 0),
+  CHECK(materialized_count + rejected_count = candidate_count)
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_horizon_projection_status_v2_updated
+  ON price_horizon_projection_status_v2(horizon_days, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS finlab_materialization_receipts_v1 (
+  receipt_id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  dataset TEXT NOT NULL,
+  data_date TEXT NOT NULL,
+  generated_at TEXT NOT NULL,
+  row_count INTEGER NOT NULL CHECK(row_count>=0),
+  payload_checksum TEXT NOT NULL,
+  filters_json TEXT NOT NULL CHECK(json_valid(filters_json)),
+  status TEXT NOT NULL CHECK(status='write_acknowledged'),
+  persisted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_finlab_materialization_receipts_run
+  ON finlab_materialization_receipts_v1(run_id,dataset,data_date,generated_at);
+
+CREATE TRIGGER IF NOT EXISTS finlab_materialization_receipt_no_update
+BEFORE UPDATE ON finlab_materialization_receipts_v1 BEGIN
+  SELECT RAISE(ABORT, 'finlab_materialization_receipt_immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS workers_ai_debate_days_v2 (
+ account_id TEXT NOT NULL, utc_day TEXT NOT NULL,
+ observed_neurons REAL NOT NULL CHECK(observed_neurons>=0),
+ baseline_neurons REAL NOT NULL CHECK(baseline_neurons>=0),
+ imported_completed INTEGER NOT NULL DEFAULT 0 CHECK(imported_completed>=0),
+ legacy_hold INTEGER NOT NULL DEFAULT 0 CHECK(legacy_hold>=0),
+ reconciliation_receipt TEXT, updated_at TEXT NOT NULL,
+ PRIMARY KEY(account_id,utc_day)
+);
+
+CREATE TABLE IF NOT EXISTS workers_ai_debate_calls_v2 (
+ request_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, utc_day TEXT NOT NULL,
+ bound_neurons INTEGER NOT NULL CHECK(bound_neurons>0),
+ measured_neurons INTEGER CHECK(measured_neurons>0),
+ created_at TEXT NOT NULL, completed_at TEXT,
+ FOREIGN KEY(account_id,utc_day) REFERENCES workers_ai_debate_days_v2(account_id,utc_day)
+);
+
+CREATE INDEX IF NOT EXISTS workers_ai_debate_calls_day_v2
+ ON workers_ai_debate_calls_v2(account_id,utc_day);
+
+CREATE VIEW IF NOT EXISTS workers_ai_debate_balances_v2 AS
+ SELECT d.*, COALESCE(SUM(c.measured_neurons),0)+d.imported_completed AS completed_neurons,
+ COALESCE(SUM(CASE WHEN c.measured_neurons IS NULL THEN c.bound_neurons ELSE 0 END),0)+d.legacy_hold AS reserved_neurons,
+ MAX(d.observed_neurons,d.baseline_neurons+d.imported_completed+COALESCE(SUM(c.measured_neurons),0))
+ +d.legacy_hold+COALESCE(SUM(CASE WHEN c.measured_neurons IS NULL THEN c.bound_neurons ELSE 0 END),0) AS conservative_neurons
+ FROM workers_ai_debate_days_v2 d LEFT JOIN workers_ai_debate_calls_v2 c
+ ON c.account_id=d.account_id AND c.utc_day=d.utc_day GROUP BY d.account_id,d.utc_day;
+
+CREATE TABLE IF NOT EXISTS todo_cards (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  lane TEXT NOT NULL CHECK(lane IN ('todo','doing','ready','live')),
+  position REAL NOT NULL DEFAULT 0,
+  section TEXT,
+  owner TEXT,
+  deadline TEXT,
+  release_date TEXT,
+  prs_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(prs_json) AND json_type(prs_json)='array'),
+  content TEXT,
+  depends_on TEXT,
+  source TEXT,
+  archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_by TEXT,
+  CHECK(lane <> 'ready' OR (release_date IS NOT NULL AND trim(release_date) <> '' AND json_array_length(prs_json) > 0))
+);
+
+CREATE TABLE IF NOT EXISTS todo_card_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  card_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  from_lane TEXT,
+  to_lane TEXT,
+  actor TEXT,
+  detail_json TEXT,
+  at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_todo_card_events_card_at
+  ON todo_card_events(card_id,at);
+
+CREATE TABLE IF NOT EXISTS data_retention_dataset_gates (
+  policy_id TEXT NOT NULL,
+  dataset_id TEXT NOT NULL,
+  hot_retention_days INTEGER NOT NULL CHECK(hot_retention_days >= 30),
+  action TEXT NOT NULL CHECK(action IN ('archive_only', 'archive_delete')),
+  status TEXT NOT NULL CHECK(status IN ('draft', 'active', 'retired')),
+  version INTEGER NOT NULL DEFAULT 1,
+  approved_reason TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(policy_id, dataset_id),
+  FOREIGN KEY(policy_id) REFERENCES data_retention_policies(policy_id)
+);
+
+CREATE TABLE IF NOT EXISTS ops_chain_stage_state_v1 (
+  business_date TEXT NOT NULL,
+  chain_id TEXT NOT NULL,
+  stage_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','running','success','error','skipped','blocked')),
+  optional INTEGER NOT NULL DEFAULT 0,
+  expected_by TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  root_ticket_id TEXT,
+  ticket_id TEXT,
+  run_id TEXT,
+  execution_name TEXT,
+  summary TEXT,
+  error TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  heartbeat_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (business_date, chain_id, stage_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS ops_chain_stage_transitions_v1 (
+  business_date TEXT NOT NULL,
+  chain_id TEXT NOT NULL,
+  stage_id TEXT NOT NULL,
+  transition_at TEXT NOT NULL,
+  to_status TEXT NOT NULL,
+  from_status TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  ticket_id TEXT,
+  run_id TEXT,
+  summary TEXT,
+  PRIMARY KEY (business_date, chain_id, stage_id, transition_at, to_status)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_scheduler_execution_tickets_business_date
+  ON scheduler_execution_tickets_v1(business_date);

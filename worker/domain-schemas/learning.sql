@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/learning. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS predictions (
   id                 INTEGER PRIMARY KEY AUTOINCREMENT,
   stock_id           INTEGER NOT NULL,
@@ -2906,3 +2906,773 @@ CREATE TRIGGER IF NOT EXISTS strategy_decision_log_released_date_update_v1
  WHEN NEW.date < (SELECT substr(MAX(artifact_id),38) FROM learning_retention_releases_v1
    WHERE dataset_id='strategy_decision_log:released_floor')
  BEGIN SELECT RAISE(ABORT,'retention_decision_log_released_date'); END;
+
+-- Synced from domain-migrations/learning; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
+
+CREATE TABLE IF NOT EXISTS strategy_production_policy_history_v1 (
+  policy_id TEXT NOT NULL,
+  knowledge_cutoff_date TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('active')),
+  strategy_weights_json TEXT NOT NULL,
+  quarantined_strategy_ids_json TEXT NOT NULL DEFAULT '[]',
+  candidate_ready_strategy_ids_json TEXT NOT NULL DEFAULT '[]',
+  base_weight_source TEXT NOT NULL,
+  base_weight_run_id TEXT,
+  evidence_json TEXT NOT NULL,
+  canonical_payload TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  PRIMARY KEY(policy_id, knowledge_cutoff_date, checksum)
+);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_production_policy_history_v1_cutoff
+  ON strategy_production_policy_history_v1(policy_id, status, knowledge_cutoff_date DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS adaptive_meta_policy_decisions (
+  decision_id TEXT PRIMARY KEY,
+  run_date TEXT NOT NULL,
+  candidate_policy_id TEXT,
+  method TEXT,
+  decision TEXT NOT NULL CHECK(decision IN (
+    'reject','observe','promote_canary','promote_active','retain_canary','retain_active','rollback'
+  )),
+  reason TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('inactive','observing','canary','active','rolled_back')),
+  consecutive_passes INTEGER NOT NULL DEFAULT 0,
+  previous_policy_id TEXT,
+  serving_policy_id TEXT,
+  apply_status TEXT NOT NULL CHECK(apply_status IN ('pending_apply','applied','failed')),
+  apply_error TEXT,
+  failed_checks_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(failed_checks_json)),
+  evidence_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(evidence_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_adaptive_meta_policy_decisions_run
+  ON adaptive_meta_policy_decisions(run_date DESC, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_adaptive_meta_policy_decisions_status
+  ON adaptive_meta_policy_decisions(apply_status, phase, run_date DESC);
+
+CREATE TABLE IF NOT EXISTS active8_oof_freshness_sla (
+  decision_key TEXT PRIMARY KEY,
+  task TEXT NOT NULL,
+  run_id TEXT,
+  attempt_id TEXT,
+  run_date TEXT,
+  cadence TEXT,
+  status TEXT NOT NULL CHECK(status IN ('fresh', 'failed', 'missing')),
+  reason TEXT NOT NULL,
+  expected_max_date TEXT,
+  effective_max_date TEXT,
+  cohort_id TEXT,
+  prep_manifest_checksum TEXT,
+  callback_status TEXT NOT NULL,
+  observed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_active8_oof_freshness_sla_status_date
+  ON active8_oof_freshness_sla(status, run_date, observed_at);
+
+CREATE INDEX IF NOT EXISTS idx_active8_oof_freshness_sla_task_date
+  ON active8_oof_freshness_sla(task, run_date, observed_at);
+
+CREATE TABLE IF NOT EXISTS strategy_adaptive_policy_history_v2 (
+  policy_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('shadow','candidate','active','retired')),
+  knowledge_cutoff_date TEXT NOT NULL,
+  strategy_weights_json TEXT NOT NULL DEFAULT '{}',
+  threshold_deltas_json TEXT NOT NULL DEFAULT '{}',
+  lifecycle_recommendations_json TEXT NOT NULL DEFAULT '{}',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  state_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (policy_id, knowledge_cutoff_date, state_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_adaptive_policy_history_v2_pit
+  ON strategy_adaptive_policy_history_v2(policy_id, status, knowledge_cutoff_date DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS active8_oof_forward_extension_coverage (
+  cohort_id TEXT NOT NULL,
+  extension_manifest_checksum TEXT NOT NULL,
+  artifact_kind TEXT NOT NULL CHECK(
+    artifact_kind IN ('allocator_ev_snapshots', 'l4_predictions')
+  ),
+  base_manifest_checksum TEXT NOT NULL,
+  extension_manifest_path TEXT NOT NULL,
+  knowledge_cutoff_date TEXT NOT NULL,
+  min_date TEXT NOT NULL,
+  max_date TEXT NOT NULL,
+  date_count INTEGER NOT NULL CHECK(date_count >= 0),
+  row_count INTEGER NOT NULL CHECK(row_count >= 0),
+  date_checksum TEXT NOT NULL,
+  coverage_status TEXT NOT NULL CHECK(coverage_status IN ('verified', 'partial')),
+  promotion_eligible INTEGER NOT NULL DEFAULT 0 CHECK(promotion_eligible = 0),
+  training_dispatched INTEGER NOT NULL DEFAULT 0 CHECK(training_dispatched = 0),
+  policy_version TEXT NOT NULL,
+  verified_at TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, expected_date_count INTEGER NOT NULL DEFAULT 0 CHECK(expected_date_count >= 0), not_evaluable_date_count INTEGER NOT NULL DEFAULT 0 CHECK(not_evaluable_date_count >= 0), date_eligibility_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(cohort_id, extension_manifest_checksum, artifact_kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_active8_oof_forward_coverage_freshness
+  ON active8_oof_forward_extension_coverage(artifact_kind, coverage_status, max_date DESC, knowledge_cutoff_date);
+
+CREATE TABLE IF NOT EXISTS expected_return_shadow_evaluation_packets (
+  evaluation_id TEXT NOT NULL PRIMARY KEY,
+  identity_schema_version TEXT NOT NULL CHECK(identity_schema_version IN (
+    'expected-return-shadow-evaluation-identity-legacy-v1',
+    'expected-return-shadow-evaluation-identity-v2'
+  )),
+  subject_artifact_checksum TEXT
+    CHECK(subject_artifact_checksum IS NULL OR length(subject_artifact_checksum) = 64),
+  evaluator_contract_checksum TEXT
+    CHECK(evaluator_contract_checksum IS NULL OR length(evaluator_contract_checksum) = 64),
+  business_date TEXT NOT NULL,
+  cohort_id TEXT NOT NULL,
+  base_manifest_checksum TEXT NOT NULL CHECK(length(base_manifest_checksum) = 64),
+  extension_manifest_checksum TEXT NOT NULL CHECK(length(extension_manifest_checksum) = 64),
+  model_name TEXT NOT NULL CHECK(model_name IN ('l4_alpha_ev','allocator_ev_fusion')),
+  model_version TEXT NOT NULL,
+  oof_min_date TEXT NOT NULL,
+  oof_max_date TEXT NOT NULL,
+  oof_date_count INTEGER NOT NULL CHECK(oof_date_count > 0),
+  oof_row_count INTEGER NOT NULL CHECK(oof_row_count > 0),
+  quality_decision TEXT NOT NULL,
+  policy_decision TEXT NOT NULL CHECK(policy_decision = 'shadow_only'),
+  validation_packet_json TEXT NOT NULL CHECK(json_valid(validation_packet_json)),
+  artifact_path TEXT NOT NULL,
+  artifact_checksum TEXT NOT NULL CHECK(length(artifact_checksum) = 64),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_expected_return_shadow_eval_owner_date
+  ON expected_return_shadow_evaluation_packets(
+    model_name, business_date DESC, oof_max_date DESC, updated_at DESC
+  );
+
+CREATE INDEX IF NOT EXISTS idx_expected_return_shadow_eval_cohort
+  ON expected_return_shadow_evaluation_packets(
+    cohort_id, extension_manifest_checksum, model_name
+  );
+
+CREATE INDEX IF NOT EXISTS idx_expected_return_shadow_eval_identity_v2
+  ON expected_return_shadow_evaluation_packets(
+    model_name, subject_artifact_checksum, evaluator_contract_checksum, artifact_checksum
+  );
+
+CREATE TABLE IF NOT EXISTS price_horizon_labels_v2 (
+  stock_id INTEGER NOT NULL,
+  price_date TEXT NOT NULL,
+  horizon_days INTEGER NOT NULL CHECK(horizon_days IN (3,5,10)),
+  entry_date TEXT NOT NULL,
+  entry_raw_open REAL NOT NULL,
+  entry_adjustment_factor REAL NOT NULL,
+  exit_date TEXT NOT NULL,
+  exit_raw_close REAL NOT NULL,
+  exit_adjustment_factor REAL NOT NULL,
+  outcome_known_date TEXT NOT NULL,
+  source TEXT NOT NULL,
+  projection_version TEXT NOT NULL,
+  materialized_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(stock_id, price_date, horizon_days),
+  CHECK(entry_date > price_date),
+  CHECK(exit_date >= entry_date),
+  CHECK(outcome_known_date = exit_date),
+  CHECK(entry_raw_open > 0), CHECK(exit_raw_close > 0),
+  CHECK(entry_adjustment_factor > 0), CHECK(exit_adjustment_factor > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_horizon_labels_v2_known
+  ON price_horizon_labels_v2(horizon_days, outcome_known_date, price_date);
+
+CREATE TABLE IF NOT EXISTS price_horizon_label_rejections_v2 (
+  stock_id INTEGER NOT NULL,
+  price_date TEXT NOT NULL,
+  horizon_days INTEGER NOT NULL CHECK(horizon_days IN (3,5,10)),
+  entry_date TEXT NOT NULL,
+  exit_date TEXT NOT NULL,
+  rejection_reason TEXT NOT NULL,
+  source TEXT NOT NULL,
+  projection_version TEXT NOT NULL,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(stock_id, price_date, horizon_days)
+);
+
+CREATE INDEX IF NOT EXISTS idx_price_horizon_rejections_v2_date
+  ON price_horizon_label_rejections_v2(horizon_days, price_date, rejection_reason);
+
+CREATE TABLE IF NOT EXISTS canonical_selection_outcomes_v1 (
+  signal_date TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  producer_run_id TEXT NOT NULL,
+  horizon_days INTEGER NOT NULL CHECK(horizon_days IN (3,5,10)),
+  label_schema_version TEXT NOT NULL DEFAULT 'canonical-strategy-selection-outcome-v1',
+  market_segment TEXT,
+  sector TEXT,
+  entry_date TEXT NOT NULL,
+  exit_date TEXT NOT NULL,
+  outcome_known_date TEXT NOT NULL,
+  gross_return REAL NOT NULL,
+  transaction_cost_bps REAL NOT NULL,
+  absolute_return_net REAL NOT NULL,
+  benchmark_return_net REAL NOT NULL,
+  benchmark_scope TEXT NOT NULL CHECK(benchmark_scope IN ('sector','market_segment','market')),
+  residual_return_net REAL NOT NULL,
+  cross_section_rank REAL NOT NULL,
+  adjustment_source TEXT NOT NULL,
+  reference_contract_version TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(signal_date, symbol, producer_run_id, horizon_days, label_schema_version),
+  CHECK(entry_date > signal_date),
+  CHECK(exit_date >= entry_date),
+  CHECK(outcome_known_date = exit_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_selection_outcomes_v1_known
+  ON canonical_selection_outcomes_v1(horizon_days, outcome_known_date, signal_date);
+
+CREATE INDEX IF NOT EXISTS idx_canonical_selection_outcomes_v1_strategy_join
+  ON canonical_selection_outcomes_v1(signal_date, symbol, producer_run_id, horizon_days);
+
+CREATE TABLE IF NOT EXISTS strategy_evidence_metrics_v1 (
+  strategy_id TEXT NOT NULL,
+  strategy_version TEXT NOT NULL,
+  strategy_status TEXT NOT NULL,
+  alpha_bucket TEXT NOT NULL,
+  primary_horizon_days INTEGER NOT NULL CHECK(primary_horizon_days IN (3,5,10)),
+  metric_name TEXT NOT NULL,
+  metric_value REAL,
+  metric_status TEXT NOT NULL CHECK(metric_status IN (
+    'ready','insufficient_samples','dependency_pending','not_available'
+  )),
+  sample_count INTEGER NOT NULL DEFAULT 0 CHECK(sample_count >= 0),
+  mature_dates INTEGER NOT NULL DEFAULT 0 CHECK(mature_dates >= 0),
+  date_start TEXT,
+  date_end TEXT,
+  outcome_as_of_date TEXT NOT NULL,
+  definition_version TEXT NOT NULL,
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(strategy_id, strategy_version, primary_horizon_days, metric_name, outcome_as_of_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_evidence_metrics_v1_status
+  ON strategy_evidence_metrics_v1(metric_status, metric_name, outcome_as_of_date DESC);
+
+CREATE INDEX IF NOT EXISTS idx_strategy_evidence_metrics_v1_strategy
+  ON strategy_evidence_metrics_v1(strategy_id, strategy_version, outcome_as_of_date DESC);
+
+CREATE VIEW IF NOT EXISTS evidence_session_eligibility_v1 AS
+SELECT
+  prediction_date AS session_date,
+  evidence_scope,
+  cohort_id AS lineage_id,
+  eligibility_status,
+  reason_code,
+  evidence_schema_version AS contract_version,
+  assessed_knowledge_cutoff AS knowledge_cutoff,
+  1 AS sample_count,
+  'active8_oof_date_eligibility' AS source_table
+FROM active8_oof_date_eligibility
+UNION ALL
+SELECT
+  signal_date AS session_date,
+  'strategy_route_l1_5' AS evidence_scope,
+  producer_run_id AS lineage_id,
+  CASE status WHEN 'eligible' THEN 'legal' WHEN 'unavailable' THEN 'illegal' ELSE 'pending' END,
+  CASE
+    WHEN status='eligible' THEN 'route_contract_complete'
+    WHEN status='pending_maturity' THEN 'route_outcome_pending_maturity'
+    ELSE COALESCE(json_extract(blocker_json, '$[0]'), 'route_contract_unavailable')
+  END,
+  'strategy-route-backfill-eligibility-v1' AS contract_version,
+  audited_as_of_date AS knowledge_cutoff,
+  mature_label_rows AS sample_count,
+  'strategy_route_backfill_eligibility_v1' AS source_table
+FROM strategy_route_backfill_eligibility_v1
+UNION ALL
+SELECT
+  signal_date AS session_date,
+  'strategy_multi_horizon_' || horizon_days AS evidence_scope,
+  producer_run_id AS lineage_id,
+  'legal' AS eligibility_status,
+  'canonical_outcome_known' AS reason_code,
+  label_schema_version AS contract_version,
+  MAX(outcome_known_date) AS knowledge_cutoff,
+  COUNT(*) AS sample_count,
+  'canonical_selection_outcomes_v1' AS source_table
+FROM canonical_selection_outcomes_v1
+GROUP BY signal_date, producer_run_id, horizon_days, label_schema_version;
+
+CREATE VIEW IF NOT EXISTS strategy_evidence_observations_v1 AS
+SELECT
+  m.rowid AS matrix_row_id,
+  m.signal_date,
+  m.symbol,
+  m.producer_run_id,
+  m.strategy_id,
+  m.strategy_version,
+  m.strategy_status,
+  m.alpha_bucket,
+  m.affinity AS legacy_binary_affinity,
+  m.affinity_version AS legacy_affinity_version,
+  CASE
+    WHEN m.challenger_affinity_version='strategy-threshold-margin-affinity-v2'
+     AND m.affinity_evidence_count>0
+    THEN m.challenger_affinity
+    ELSE NULL
+  END AS evidence_affinity,
+  CASE
+    WHEN m.challenger_affinity_version='strategy-threshold-margin-affinity-v2'
+     AND m.affinity_evidence_count>0
+    THEN m.challenger_affinity_version
+    ELSE NULL
+  END AS evidence_affinity_version,
+  m.affinity_evidence_count,
+  m.position_weight,
+  m.overlap,
+  o.horizon_days,
+  o.outcome_known_date,
+  o.entry_date,
+  o.exit_date,
+  o.absolute_return_net,
+  o.benchmark_return_net,
+  o.residual_return_net,
+  o.cross_section_rank,
+  (
+    SELECT a.alpha_context
+    FROM allocator_ev_feature_snapshots a
+    WHERE a.snapshot_date=m.signal_date AND a.symbol=m.symbol
+    ORDER BY a.generated_at DESC
+    LIMIT 1
+  ) AS alpha_context
+FROM strategy_label_matrix_v4 m
+JOIN canonical_selection_outcomes_v1 o
+  ON o.signal_date=m.signal_date
+ AND o.symbol=m.symbol
+ AND o.producer_run_id=m.producer_run_id
+WHERE m.strategy_hit=1 AND m.evaluable=1;
+
+CREATE TABLE IF NOT EXISTS expected_return_candidate_forward_evaluations (
+  evaluation_id TEXT PRIMARY KEY,
+  candidate_artifact_id TEXT NOT NULL,
+  candidate_artifact_checksum TEXT NOT NULL CHECK(length(candidate_artifact_checksum)=64),
+  model_name TEXT NOT NULL CHECK(model_name IN ('l4_alpha_ev','allocator_ev_fusion')),
+  model_version TEXT NOT NULL,
+  model_fingerprint TEXT NOT NULL CHECK(length(model_fingerprint)=64),
+  cohort_id TEXT NOT NULL,
+  source_run_date TEXT NOT NULL,
+  extension_manifest_checksum TEXT NOT NULL CHECK(length(extension_manifest_checksum)=64),
+  prediction_date TEXT NOT NULL CHECK(prediction_date > source_run_date),
+  label_known_date TEXT NOT NULL CHECK(label_known_date > prediction_date),
+  sample_count INTEGER NOT NULL CHECK(sample_count >= 0),
+  prediction_corr REAL,
+  baseline_corr REAL,
+  corr_delta REAL,
+  spread REAL,
+  baseline_spread REAL,
+  spread_delta REAL,
+  top_return REAL,
+  quality_decision TEXT NOT NULL CHECK(quality_decision IN ('PASS','DEGRADED','INSUFFICIENT')),
+  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(candidate_artifact_id, model_fingerprint, prediction_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_expected_return_candidate_forward_identity_date
+  ON expected_return_candidate_forward_evaluations(
+    candidate_artifact_id, model_fingerprint, prediction_date DESC
+  );
+
+CREATE TABLE IF NOT EXISTS expected_return_candidate_preoutcome_evaluations (
+  evaluation_id TEXT PRIMARY KEY,
+  candidate_artifact_id TEXT NOT NULL,
+  candidate_artifact_checksum TEXT NOT NULL CHECK(length(candidate_artifact_checksum)=64),
+  model_name TEXT NOT NULL CHECK(model_name IN ('l4_alpha_ev','allocator_ev_fusion')),
+  model_version TEXT NOT NULL,
+  model_fingerprint TEXT NOT NULL CHECK(length(model_fingerprint)=64),
+  cohort_id TEXT NOT NULL,
+  source_run_date TEXT NOT NULL,
+  artifact_trained_until TEXT NOT NULL,
+  selection_semantic_floor_date TEXT NOT NULL,
+  extension_manifest_checksum TEXT NOT NULL CHECK(length(extension_manifest_checksum)=64),
+  prediction_date TEXT NOT NULL CHECK(
+    prediction_date > artifact_trained_until
+    AND prediction_date >= selection_semantic_floor_date
+  ),
+  label_known_date TEXT NOT NULL CHECK(
+    label_known_date > prediction_date
+    AND label_known_date > source_run_date
+  ),
+  sample_count INTEGER NOT NULL CHECK(sample_count >= 0),
+  prediction_corr REAL,
+  baseline_corr REAL,
+  corr_delta REAL,
+  spread REAL,
+  baseline_spread REAL,
+  spread_delta REAL,
+  top_return REAL,
+  quality_decision TEXT NOT NULL CHECK(quality_decision IN ('PASS','DEGRADED','INSUFFICIENT')),
+  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(candidate_artifact_id, model_fingerprint, prediction_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_expected_return_candidate_preoutcome_identity_date
+  ON expected_return_candidate_preoutcome_evaluations(
+    candidate_artifact_id, model_fingerprint, prediction_date DESC
+  );
+
+CREATE TABLE IF NOT EXISTS ipo_shadow_candidates_v1 (
+  candidate_id TEXT PRIMARY KEY, registered_at TEXT NOT NULL,
+  model_json TEXT NOT NULL CHECK(json_valid(model_json)), model_checksum TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ipo_shadow_predictions_v1 (
+  candidate_id TEXT NOT NULL, signal_date TEXT NOT NULL, stock_id INTEGER NOT NULL,
+  symbol TEXT NOT NULL, frozen_at TEXT NOT NULL, input_json TEXT NOT NULL CHECK(json_valid(input_json)),
+  input_checksum TEXT NOT NULL, ipo_ev REAL NOT NULL, l4_ev REAL, l4_artifact TEXT,
+  PRIMARY KEY(candidate_id,signal_date,stock_id)
+);
+
+CREATE TABLE IF NOT EXISTS ipo_shadow_batches_v1 (
+  candidate_id TEXT NOT NULL, signal_date TEXT NOT NULL, source_run_id TEXT NOT NULL,
+  frozen_at TEXT NOT NULL, row_count INTEGER NOT NULL CHECK(row_count>0), input_checksum TEXT NOT NULL,
+  PRIMARY KEY(candidate_id,signal_date)
+);
+
+CREATE TABLE IF NOT EXISTS ipo_shadow_daily_evaluations_v1 (
+  evaluation_id TEXT PRIMARY KEY, candidate_id TEXT NOT NULL, signal_date TEXT NOT NULL,
+  business_date TEXT NOT NULL, evaluator_version TEXT NOT NULL, labels_checksum TEXT NOT NULL,
+  metrics_json TEXT NOT NULL CHECK(json_valid(metrics_json)), evaluated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ipo_shadow_evaluations_date
+  ON ipo_shadow_daily_evaluations_v1(candidate_id,signal_date,evaluated_at DESC);
+
+CREATE TRIGGER IF NOT EXISTS ipo_candidate_immutable BEFORE UPDATE ON ipo_shadow_candidates_v1
+BEGIN SELECT RAISE(ABORT,'ipo_candidate_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS ipo_prediction_immutable BEFORE UPDATE ON ipo_shadow_predictions_v1
+BEGIN SELECT RAISE(ABORT,'ipo_prediction_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS ipo_batch_immutable BEFORE UPDATE ON ipo_shadow_batches_v1
+BEGIN SELECT RAISE(ABORT,'ipo_batch_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS ipo_evaluation_immutable BEFORE UPDATE ON ipo_shadow_daily_evaluations_v1
+BEGIN SELECT RAISE(ABORT,'ipo_evaluation_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS paired_nav_nominations_v1 (
+  pair_id TEXT PRIMARY KEY, hypothesis_checksum TEXT NOT NULL UNIQUE,
+  family_id TEXT NOT NULL, family_ordinal INTEGER NOT NULL CHECK(family_ordinal > 0),
+  signal_date TEXT NOT NULL, allocation_snapshot_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), payload_checksum TEXT NOT NULL,
+  UNIQUE(family_id,family_ordinal)
+);
+
+CREATE TABLE IF NOT EXISTS paired_nav_assessment_reservations_v1 (
+  pair_id TEXT NOT NULL, session_date TEXT NOT NULL,
+  look_ordinal INTEGER NOT NULL CHECK(look_ordinal > 0),
+  journal_checksum TEXT NOT NULL,
+  payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), payload_checksum TEXT NOT NULL,
+  PRIMARY KEY(pair_id,session_date), UNIQUE(pair_id,look_ordinal)
+);
+
+CREATE TRIGGER IF NOT EXISTS nav_nomination_no_update_v1 BEFORE UPDATE ON paired_nav_nominations_v1
+BEGIN SELECT RAISE(ABORT,'nav_nomination_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_nomination_no_delete_v1 BEFORE DELETE ON paired_nav_nominations_v1
+BEGIN SELECT RAISE(ABORT,'nav_nomination_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_nomination_no_replace_v1 BEFORE INSERT ON paired_nav_nominations_v1
+WHEN EXISTS (SELECT 1 FROM paired_nav_nominations_v1 n WHERE n.pair_id=NEW.pair_id
+  OR n.hypothesis_checksum=NEW.hypothesis_checksum
+  OR (n.family_id=NEW.family_id AND n.family_ordinal=NEW.family_ordinal))
+BEGIN
+  SELECT RAISE(IGNORE) WHERE EXISTS (SELECT 1 FROM paired_nav_nominations_v1 n
+    WHERE n.pair_id=NEW.pair_id AND n.hypothesis_checksum=NEW.hypothesis_checksum
+      AND n.family_id=NEW.family_id AND n.family_ordinal=NEW.family_ordinal
+      AND n.signal_date=NEW.signal_date AND n.allocation_snapshot_id=NEW.allocation_snapshot_id
+      AND n.payload_json=NEW.payload_json AND n.payload_checksum=NEW.payload_checksum)
+    ;
+  SELECT RAISE(ABORT,'nav_nomination_immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS nav_assessment_no_update_v1 BEFORE UPDATE ON paired_nav_assessment_reservations_v1
+BEGIN SELECT RAISE(ABORT,'nav_assessment_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_assessment_no_delete_v1 BEFORE DELETE ON paired_nav_assessment_reservations_v1
+BEGIN SELECT RAISE(ABORT,'nav_assessment_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_assessment_no_replace_v1 BEFORE INSERT ON paired_nav_assessment_reservations_v1
+WHEN EXISTS (SELECT 1 FROM paired_nav_assessment_reservations_v1 a WHERE a.pair_id=NEW.pair_id
+  AND (a.session_date=NEW.session_date OR a.look_ordinal=NEW.look_ordinal))
+BEGIN
+  SELECT RAISE(IGNORE) WHERE EXISTS (SELECT 1 FROM paired_nav_assessment_reservations_v1 a
+    WHERE a.pair_id=NEW.pair_id AND a.session_date=NEW.session_date AND a.look_ordinal=NEW.look_ordinal
+      AND a.journal_checksum=NEW.journal_checksum AND a.payload_json=NEW.payload_json
+      AND a.payload_checksum=NEW.payload_checksum)
+    ;
+  SELECT RAISE(ABORT,'nav_assessment_immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS paired_nav_review_records_v1 (
+  record_id TEXT PRIMARY KEY,
+  record_kind TEXT NOT NULL CHECK(record_kind IN ('protocol','reservation','review')),
+  protocol_id TEXT NOT NULL, family_id TEXT NOT NULL, review_id TEXT NOT NULL,
+  as_of_date TEXT NOT NULL, payload_checksum TEXT NOT NULL,
+  part_count INTEGER NOT NULL CHECK(part_count > 0), created_at TEXT NOT NULL,
+  CHECK((record_kind='protocol' AND family_id='' AND review_id='')
+     OR (record_kind IN ('reservation','review') AND family_id<>'' AND review_id<>'')),
+  UNIQUE(protocol_id,family_id,review_id,record_kind)
+);
+
+CREATE TABLE IF NOT EXISTS paired_nav_review_parts_v1 (
+  record_id TEXT NOT NULL, part_no INTEGER NOT NULL CHECK(part_no >= 0),
+  payload_text TEXT NOT NULL, PRIMARY KEY(record_id,part_no)
+);
+
+CREATE TRIGGER IF NOT EXISTS nav_review_record_no_update_v1 BEFORE UPDATE ON paired_nav_review_records_v1
+BEGIN SELECT RAISE(ABORT,'nav_review_record_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_review_record_no_delete_v1 BEFORE DELETE ON paired_nav_review_records_v1
+BEGIN SELECT RAISE(ABORT,'nav_review_record_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_review_record_no_replace_v1 BEFORE INSERT ON paired_nav_review_records_v1
+WHEN EXISTS(SELECT 1 FROM paired_nav_review_records_v1 r WHERE r.record_id=NEW.record_id
+ OR (r.protocol_id=NEW.protocol_id AND r.family_id=NEW.family_id AND r.review_id=NEW.review_id AND r.record_kind=NEW.record_kind))
+BEGIN
+ SELECT RAISE(IGNORE) WHERE EXISTS(SELECT 1 FROM paired_nav_review_records_v1 r
+  WHERE r.record_id=NEW.record_id AND r.record_kind=NEW.record_kind
+  AND r.protocol_id=NEW.protocol_id AND r.family_id=NEW.family_id AND r.review_id=NEW.review_id
+  AND r.as_of_date=NEW.as_of_date AND r.payload_checksum=NEW.payload_checksum AND r.part_count=NEW.part_count)
+ ;
+ SELECT RAISE(ABORT,'nav_review_record_immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS nav_review_part_no_update_v1 BEFORE UPDATE ON paired_nav_review_parts_v1
+BEGIN SELECT RAISE(ABORT,'nav_review_part_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_review_part_no_delete_v1 BEFORE DELETE ON paired_nav_review_parts_v1
+BEGIN SELECT RAISE(ABORT,'nav_review_part_immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS nav_review_part_no_replace_v1 BEFORE INSERT ON paired_nav_review_parts_v1
+WHEN EXISTS(SELECT 1 FROM paired_nav_review_parts_v1 p WHERE p.record_id=NEW.record_id AND p.part_no=NEW.part_no)
+BEGIN
+ SELECT RAISE(IGNORE) WHERE EXISTS(SELECT 1 FROM paired_nav_review_parts_v1 p
+  WHERE p.record_id=NEW.record_id AND p.part_no=NEW.part_no AND p.payload_text=NEW.payload_text)
+ ;
+ SELECT RAISE(ABORT,'nav_review_part_immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS rfs_sparse_comparisons_v1 (
+  plan_id TEXT PRIMARY KEY,
+  schema_version TEXT NOT NULL CHECK(schema_version='rfs-b-sparse-comparison-v1'),
+  signal_date TEXT NOT NULL,
+  policy_identity TEXT NOT NULL,
+  allocation_snapshot_id TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  last_outcome_check_at TEXT,
+  status TEXT NOT NULL CHECK(status IN ('collecting','blocked')),
+  packet_checksum TEXT NOT NULL CHECK(length(packet_checksum)=64),
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rfs_sparse_observed ON rfs_sparse_comparisons_v1(observed_at);
+
+CREATE TABLE IF NOT EXISTS rfs_sparse_outcomes_v1 (
+  plan_id TEXT NOT NULL REFERENCES rfs_sparse_comparisons_v1(plan_id),
+  horizon INTEGER NOT NULL CHECK(horizon IN (5,20)),
+  entry_date TEXT NOT NULL,
+  exit_date TEXT NOT NULL,
+  delta REAL NOT NULL,
+  incumbent_net REAL NOT NULL,
+  challenger_net REAL NOT NULL,
+  known_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  PRIMARY KEY(plan_id,horizon)
+);
+
+CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_v1 (
+  context_identity TEXT NOT NULL CHECK(length(context_identity)=64),
+  signal_date TEXT NOT NULL,
+  arm_digest TEXT NOT NULL CHECK(length(arm_digest)=64),
+  arm_id TEXT NOT NULL,
+  schema_version TEXT NOT NULL CHECK(schema_version='l4-opb-arm-replay-v1'),
+  known_date TEXT NOT NULL CHECK(known_date>signal_date),
+  arm_return REAL NOT NULL,
+  base_return REAL NOT NULL,
+  delta REAL NOT NULL,
+  effective_digest TEXT NOT NULL CHECK(length(effective_digest)=64),
+  arm_inert INTEGER NOT NULL CHECK(arm_inert IN (0,1)),
+  status TEXT NOT NULL CHECK(status IN ('complete','arm_inert')),
+  snapshot_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  replay_plan_id TEXT NOT NULL,
+  consistency TEXT NOT NULL,
+  payload_checksum TEXT NOT NULL CHECK(length(payload_checksum)=64),
+  materialized_at TEXT NOT NULL,
+  PRIMARY KEY(context_identity, signal_date, arm_digest)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_known
+  ON l4_opb_arm_replay_v1(context_identity, known_date);
+
+CREATE TRIGGER IF NOT EXISTS l4_opb_arm_replay_no_update_v1
+BEFORE UPDATE ON l4_opb_arm_replay_v1
+BEGIN SELECT RAISE(ABORT,'l4_opb_arm_replay_immutable'); END;
+
+CREATE INDEX IF NOT EXISTS idx_dataset_snapshots_m3_drainable
+  ON dataset_snapshots(business_date)
+  WHERE status IN ('ready','failed','expired') AND (
+  (+access_tier='report' AND primary_store='r2'
+    AND kind LIKE '%!_run!_report' ESCAPE '!')
+  OR (+access_tier='serving' AND primary_store='d1'
+    AND kind LIKE '%!_hot!_window' ESCAPE '!'));
+
+CREATE INDEX IF NOT EXISTS idx_s12_structure_snapshots_m3_drainable
+  ON s12_structure_snapshots(trade_date, source)
+  WHERE source NOT IN ('s12_intraday_structure','s12_holding_defense','s12_intraday_structure_v1');
+
+CREATE TRIGGER IF NOT EXISTS trg_active8_ensemble_artifacts_revision_insert
+AFTER INSERT ON active8_ensemble_artifacts_v1 BEGIN
+  UPDATE data_domain_control_revisions SET revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE table_name='active8_ensemble_artifacts_v1';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_active8_ensemble_artifacts_revision_update
+AFTER UPDATE ON active8_ensemble_artifacts_v1 BEGIN
+  UPDATE data_domain_control_revisions SET revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE table_name='active8_ensemble_artifacts_v1';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_active8_ensemble_pointer_revision
+AFTER INSERT ON active8_ensemble_pointer_v1 BEGIN
+  UPDATE data_domain_control_revisions SET revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE table_name='active8_ensemble_pointer_v1';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_active8_ensemble_pointer_revision_update
+AFTER UPDATE ON active8_ensemble_pointer_v1 BEGIN
+  UPDATE data_domain_control_revisions SET revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE table_name='active8_ensemble_pointer_v1';
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_active8_ensemble_pointer_revision_delete
+AFTER DELETE ON active8_ensemble_pointer_v1 BEGIN
+  UPDATE data_domain_control_revisions SET revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE table_name='active8_ensemble_pointer_v1';
+END;
+
+CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_v2 (
+  context_identity TEXT NOT NULL CHECK(length(context_identity)=64),
+  signal_date TEXT NOT NULL,
+  arm_digest TEXT NOT NULL CHECK(length(arm_digest)=64),
+  session_offset INTEGER NOT NULL CHECK(session_offset BETWEEN 1 AND 5),
+  arm_id TEXT NOT NULL,
+  schema_version TEXT NOT NULL CHECK(schema_version='l4-opb-arm-replay-v2'),
+  reward_semantic TEXT NOT NULL CHECK(reward_semantic='exposure_normalized_market_neutral_daily_v1'),
+  row_kind TEXT NOT NULL CHECK(row_kind IN ('live_context','counterfactual_inert','cutover_warm_start')),
+  status TEXT NOT NULL CHECK(status IN ('complete','no_exposure','inert','solve_failed')),
+  known_date TEXT NOT NULL CHECK(known_date>signal_date),
+  arm_piece REAL NOT NULL,
+  base_piece REAL NOT NULL,
+  market_piece REAL NOT NULL,
+  arm_exposure REAL NOT NULL CHECK(arm_exposure>=0),
+  base_exposure REAL NOT NULL CHECK(base_exposure>=0),
+  delta REAL NOT NULL,
+  effective_digest TEXT NOT NULL CHECK(length(effective_digest)=64),
+  weights_json TEXT NOT NULL,
+  current_json TEXT NOT NULL,
+  score_source TEXT NOT NULL CHECK(score_source IN ('serving','fold_oof')),
+  snapshot_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  replay_plan_id TEXT NOT NULL,
+  consistency TEXT NOT NULL,
+  payload_checksum TEXT NOT NULL CHECK(length(payload_checksum)=64),
+  materialized_at TEXT NOT NULL,
+  PRIMARY KEY(context_identity, signal_date, arm_digest, session_offset)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_v2_known
+  ON l4_opb_arm_replay_v2(context_identity, known_date);
+
+CREATE TRIGGER IF NOT EXISTS l4_opb_arm_replay_v2_no_update
+BEFORE UPDATE ON l4_opb_arm_replay_v2
+BEGIN SELECT RAISE(ABORT,'l4_opb_arm_replay_v2_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_verdicts_v1 (
+  context_identity TEXT NOT NULL CHECK(length(context_identity)=64),
+  signal_date TEXT NOT NULL,
+  schema_version TEXT NOT NULL CHECK(schema_version='l4-opb-arm-replay-verdict-v1'),
+  status TEXT NOT NULL CHECK(status IN ('no_formal_plan','not_applicable','rejected')),
+  reason TEXT NOT NULL,
+  snapshot_id TEXT,
+  plan_id TEXT,
+  detail_json TEXT NOT NULL,
+  payload_checksum TEXT NOT NULL CHECK(length(payload_checksum)=64),
+  materialized_at TEXT NOT NULL,
+  PRIMARY KEY(context_identity, signal_date)
+);
+
+CREATE TRIGGER IF NOT EXISTS l4_opb_arm_replay_verdicts_v1_no_update
+BEFORE UPDATE ON l4_opb_arm_replay_verdicts_v1
+BEGIN SELECT RAISE(ABORT,'l4_opb_arm_replay_verdicts_v1_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_runs_v1 (
+  business_date TEXT NOT NULL,
+  execution_id TEXT NOT NULL,
+  schema_version TEXT NOT NULL CHECK(schema_version='l4-opb-arm-replay-run-v1'),
+  status TEXT NOT NULL CHECK(status IN ('ok','failed','skipped')),
+  complete INTEGER NOT NULL CHECK(complete IN (0,1)),
+  
+  progress INTEGER NOT NULL CHECK(progress>=0),
+  failed_dates_json TEXT NOT NULL,
+  deferred_dates_json TEXT NOT NULL,
+  rejected_dates_json TEXT NOT NULL,
+  missing_price_dates_json TEXT NOT NULL,
+  finished_at TEXT NOT NULL, warm_start_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(business_date, execution_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_runs_v1_finished
+  ON l4_opb_arm_replay_runs_v1(business_date, finished_at);
+
+CREATE TRIGGER IF NOT EXISTS l4_opb_arm_replay_runs_v1_no_update
+BEFORE UPDATE ON l4_opb_arm_replay_runs_v1
+BEGIN SELECT RAISE(ABORT,'l4_opb_arm_replay_runs_v1_immutable'); END;
+
+CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_retry_v1 (
+  context_identity TEXT NOT NULL,
+  signal_date TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK(reason IN ('missing_price','failed')),
+  detail_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL CHECK(attempts>=1),
+  last_attempt_at TEXT NOT NULL,
+  PRIMARY KEY(context_identity, signal_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_retry_v1_attempt
+  ON l4_opb_arm_replay_retry_v1(last_attempt_at);
+
+CREATE TABLE IF NOT EXISTS r33_roster_selection_v1 (
+  cohort_id TEXT PRIMARY KEY CHECK(length(trim(cohort_id)) > 0),
+  manifest_checksum TEXT NOT NULL CHECK(length(manifest_checksum) = 64),
+  knowledge_cutoff_date TEXT NOT NULL CHECK(length(knowledge_cutoff_date) = 10),
+  schema_version TEXT NOT NULL CHECK(schema_version = 'r33-roster-selection-evidence-v1'),
+  status TEXT NOT NULL CHECK(status IN ('selected','fail_closed')),
+  selected_json TEXT NOT NULL CHECK(json_valid(selected_json) AND json_type(selected_json) = 'array'),
+  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+  receipt_path TEXT NOT NULL CHECK(length(trim(receipt_path)) > 0),
+  receipt_checksum TEXT NOT NULL CHECK(length(receipt_checksum) = 64),
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CHECK((status = 'selected') = (json_array_length(selected_json) > 0))
+);
+
+CREATE INDEX IF NOT EXISTS idx_r33_roster_selection_latest
+  ON r33_roster_selection_v1(knowledge_cutoff_date DESC, created_at DESC);

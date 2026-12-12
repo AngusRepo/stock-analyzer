@@ -1,4 +1,4 @@
--- Generated from schema.sql plus production snapshot fallback; do not edit by hand.
+-- Legacy snapshot (above sync marker) plus objects synced from domain-migrations/core. Sync-block objects: run `node scripts/build-domain-schemas.mjs` after migrations; legacy-section drift: move object into sync block or add to domain-schema-known-drift.json with reason and followup.
 CREATE TABLE IF NOT EXISTS users (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   google_id   TEXT NOT NULL UNIQUE,
@@ -216,3 +216,14 @@ CREATE TABLE IF NOT EXISTS market_risk_stress_v2 (
   checksum TEXT NOT NULL CHECK(length(checksum)=64),
   updated_at TEXT NOT NULL
 );
+
+-- Synced from domain-migrations/core; rewritten by scripts/build-domain-schemas.mjs (do not edit by hand).
+
+CREATE TRIGGER IF NOT EXISTS stocks_listing_capture_conflict
+BEFORE UPDATE OF listing_observed_at,listing_checksum ON stocks
+WHEN OLD.listing_observed_at IS NOT NULL
+ AND NEW.listing_observed_at=OLD.listing_observed_at
+ AND NEW.listing_checksum IS NOT OLD.listing_checksum
+BEGIN
+  SELECT RAISE(ABORT,'stocks_listing_capture_conflict');
+END;

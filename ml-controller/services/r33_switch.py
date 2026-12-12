@@ -22,6 +22,20 @@ CONFIG_CHANGES_SCHEMA = 'r33-cutover-config-changes-v1'
 LOSS_GUARD_PATH = 'trading:config.circuit.lossGuard'
 LOSS_GUARD_FIELDS = ('lookbackSessions', 'releaseAfterSessions', 'channel', 'minimumLossValue',
                      'minimumClosedTrades', 'maximumClosedTrades', 'scale')
+NONREGRESSION_KIND = 'l3_monthly_nonregression'
+NONREGRESSION_PREFIX = 'r33/auto_promotion'
+NONREGRESSION_NAME = 'nonregression_series.json'
+NONREGRESSION_SCHEMA = 'r33-cutover-nonregression-v1'
+# Wei 12/05 rule: any series with HAC90 upper bound < 0 blocks cutover (no override).
+NONREGRESSION_HAC_LEVEL = 0.90
+NONREGRESSION_MIN_UPPER = 0.0
+# Wei 12/11 AQ Q1 (#641): n >= 20 paired days required per series, matching ADDENDUM §C /
+# docs/live/r4_gate_policy_v2.json d12_replay.thresholds.l3_monthly_nonregression.min_paired_days.
+NONREGRESSION_MIN_DAYS = 20
+_NONREGRESSION_TOP_KEYS = frozenset({'kind', 'cohort_id', 'lifecycle_receipt_sha256', 'series'})
+_NONREGRESSION_SERIES_KEYS = frozenset({'check', 'member', 'metric', 'days'})
+_NONREGRESSION_DAY_KEYS = frozenset({'date', 'diff'})
+_NONREGRESSION_METRICS = ('net_excess', 'residual_ic')
 
 
 def _fail(reason):
@@ -112,6 +126,174 @@ def check_packet_oof_checks(recorded, *, evidence, ensemble) -> None:
             or recorded.get('checksum') != checksum
             or ensemble['source_bundle']['oof_checks_checksum'] != checksum):
         raise _fail('packet_oof_checks_not_the_sealed_v3_receipt')
+
+
+def nonregression_path(cohort_id: str) -> str:
+    """Fixed GCS object path of a cohort's sealed #619 nonregression series (never caller-chosen)."""
+    if not isinstance(cohort_id, str) or not cohort_id.strip():
+        raise _fail('nonregression_cohort_id_invalid')
+    return f'{NONREGRESSION_PREFIX}/{cohort_id}/{NONREGRESSION_NAME}'
+
+
+def _is_hex_sha256(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f'non_finite_json_constant:{token}')
+
+
+def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | None, cohort_id: str,
+                                bundle_sha256: str, roster) -> dict:
+    """Pure fail-closed verifier of #619 nonregression_series.json; recomputes HAC90 upper bounds."""
+    from datetime import date
+    import hashlib
+    import json
+    from services.r33_oof_checks import _hac_bounds
+
+    if raw is None or not isinstance(raw, (bytes, bytearray)):
+        raise _fail('nonregression_receipt_required')
+    raw_bytes = bytes(raw)
+    if not _is_hex_sha256(expected_sha256):
+        raise _fail('nonregression_sha256_required')
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_sha != expected_sha256:
+        raise _fail('nonregression_sha256_mismatch')
+    try:
+        text = raw_bytes.decode('utf-8')
+        doc = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _fail('nonregression_receipt_not_json') from exc
+    if not isinstance(doc, dict):
+        raise _fail('nonregression_receipt_schema:root')
+    if set(doc) != _NONREGRESSION_TOP_KEYS:
+        missing = sorted(_NONREGRESSION_TOP_KEYS - set(doc))
+        extra = sorted(set(doc) - _NONREGRESSION_TOP_KEYS)
+        detail = 'missing:' + ','.join(missing) if missing else 'extra:' + ','.join(extra)
+        raise _fail('nonregression_receipt_schema:' + detail)
+    if doc['kind'] != NONREGRESSION_KIND:
+        raise _fail('nonregression_receipt_schema:kind')
+    if doc['cohort_id'] != cohort_id:
+        raise _fail('nonregression_receipt_stale:cohort_id')
+    if doc['lifecycle_receipt_sha256'] != bundle_sha256:
+        raise _fail('nonregression_receipt_stale:lifecycle_receipt_sha256')
+    series = doc['series']
+    if not isinstance(series, list):
+        raise _fail('nonregression_receipt_schema:series')
+
+    roster_list = list(roster)
+    roster_set = set(roster_list)
+    seen: set[tuple[str, str | None, str]] = set()
+    comp_metrics: set[str] = set()
+    recipe_by_member: dict[str, set[str]] = {}
+    metrics: list[dict] = []
+    blocking: list[str] = []
+
+    for item in series:
+        if not isinstance(item, dict) or set(item) != _NONREGRESSION_SERIES_KEYS:
+            raise _fail('nonregression_receipt_schema:series')
+        check, member, metric, days = item['check'], item['member'], item['metric'], item['days']
+        if check not in ('composition', 'recipe'):
+            raise _fail('nonregression_receipt_schema:series.check')
+        if metric not in _NONREGRESSION_METRICS:
+            raise _fail('nonregression_receipt_schema:series.metric')
+        if check == 'composition':
+            if member is not None:
+                raise _fail('nonregression_receipt_schema:series.member')
+        else:
+            if not isinstance(member, str) or not member.strip():
+                raise _fail('nonregression_receipt_schema:series.member')
+            if member not in roster_set:
+                raise _fail('nonregression_recipe_member_not_in_roster:' + member)
+        key = (check, member, metric)
+        if key in seen:
+            raise _fail('nonregression_series_duplicate')
+        seen.add(key)
+        if not isinstance(days, list):
+            raise _fail('nonregression_receipt_schema:series.days')
+
+        label = f"{check}:{member if member is not None else '-'}:{metric}"
+        vals: list[float] = []
+        prev_day: str | None = None
+        for row in days:
+            if not isinstance(row, dict) or set(row) != _NONREGRESSION_DAY_KEYS:
+                raise _fail('nonregression_receipt_schema:series.days.day')
+            day_str, diff_val = row['date'], row['diff']
+            if not isinstance(day_str, str) or len(day_str) != 10:
+                raise _fail('nonregression_series_invalid:' + label)
+            try:
+                if date.fromisoformat(day_str).isoformat() != day_str:
+                    raise _fail('nonregression_series_invalid:' + label)
+            except ValueError as exc:
+                raise _fail('nonregression_series_invalid:' + label) from exc
+            if prev_day is not None and day_str <= prev_day:
+                raise _fail('nonregression_series_invalid:' + label)
+            prev_day = day_str
+            if type(diff_val) not in (int, float) or not math.isfinite(diff_val):
+                raise _fail('nonregression_series_invalid:' + label)
+            vals.append(float(diff_val))
+
+        if len(vals) < NONREGRESSION_MIN_DAYS:
+            raise _fail(f'nonregression_insufficient_days:{label}:n={len(vals)}<{NONREGRESSION_MIN_DAYS}')
+
+        mean_val = float(sum(vals) / len(vals))
+        upper_val = float(_hac_bounds(vals, level=NONREGRESSION_HAC_LEVEL)[1])
+        metrics.append({'check': check, 'member': member, 'metric': metric,
+                        'n': len(vals), 'mean': mean_val, 'hac90_upper': upper_val})
+        if upper_val < NONREGRESSION_MIN_UPPER:
+            blocking.append(label)
+        if check == 'composition':
+            comp_metrics.add(metric)
+        else:
+            recipe_by_member.setdefault(member, set()).add(metric)
+
+    if comp_metrics != set(_NONREGRESSION_METRICS):
+        raise _fail('nonregression_kind_missing:composition')
+    for member, ms in sorted(recipe_by_member.items()):
+        if ms != set(_NONREGRESSION_METRICS):
+            raise _fail('nonregression_kind_missing:recipe:' + member)
+
+    recipe_members = [m for m in roster_list if m in recipe_by_member]
+    members_without_recipe = [m for m in roster_list if m not in recipe_by_member]
+    return {
+        'schema_version': NONREGRESSION_SCHEMA,
+        'kind': NONREGRESSION_KIND,
+        'path': nonregression_path(cohort_id),
+        'sha256': actual_sha,
+        'cohort_id': cohort_id,
+        'lifecycle_receipt_sha256': bundle_sha256,
+        'hac_level': NONREGRESSION_HAC_LEVEL,
+        'min_upper_bound': NONREGRESSION_MIN_UPPER,
+        'min_paired_days': NONREGRESSION_MIN_DAYS,
+        'metrics': metrics,
+        'recipe_members': recipe_members,
+        'members_without_recipe': members_without_recipe,
+        'would_block_cutover': bool(blocking),
+        'blocking': blocking,
+        'receipt_text': text,
+    }
+
+
+def check_packet_nonregression(packet) -> None:
+    """validate_packet: forward activation re-verifies the stored nonregression receipt text."""
+    record = packet.get('nonregression')
+    baseline, ensemble = packet['baseline_pointer'], packet['ensemble']
+    if baseline['cohort_id'] == ensemble['cohort_id']:
+        if record is not None:
+            raise _fail('packet_nonregression_invalid')
+        return
+    if not isinstance(record, dict) or not isinstance(record.get('receipt_text'), str):
+        raise _fail('packet_nonregression_invalid')
+    bundle_sha = packet['approval']['approved_r33_cutover']['candidate_bundle']['sha256']
+    recomputed = check_nonregression_receipt(
+        record['receipt_text'].encode('utf-8'),
+        expected_sha256=record.get('sha256'),
+        cohort_id=ensemble['cohort_id'],
+        bundle_sha256=bundle_sha,
+        roster=ensemble['model_order'],
+    )
+    if recomputed != record or recomputed['would_block_cutover'] is not False:
+        raise _fail('packet_nonregression_invalid')
 
 
 def check_serving_sanity(sanity, *, serving_table, trading_config):
@@ -365,7 +547,7 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
             bundle_sha256, serving_table, training_label_known_max, source_evidence, exit_rules, business_date,
             effective_signal_date, wei_approval, source_reference, approved_at, runtime_key, runtime_before,
             archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None,
-            config_changes=None):
+            config_changes=None, nonregression_receipt=None, nonregression_sha256=None):
     """Every value the five steps write, validated with the same owners serving uses.
 
     serving_sanity is r33_crossfit_serving.serving_curve_sanity of this serving table at the
@@ -394,6 +576,21 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
     recalibrated = recalibration(pointer=pointer, ensemble=ensemble, prior=prior, merged_config=merged_config,
                                  exit_rules=exit_rules, now=now, live_ensemble=live_ensemble,
                                  approval=recalibration_approval)
+    new_cohort = pointer.get('cohort_id') != ensemble['cohort_id']
+    if new_cohort:
+        nonregression = check_nonregression_receipt(
+            nonregression_receipt,
+            expected_sha256=nonregression_sha256,
+            cohort_id=ensemble['cohort_id'],
+            bundle_sha256=bundle_sha256,
+            roster=ensemble['model_order'],
+        )
+        if nonregression['would_block_cutover']:
+            raise _fail('nonregression_would_block_cutover:' + ','.join(nonregression['blocking']))
+    else:
+        if nonregression_receipt is not None or nonregression_sha256 is not None:
+            raise _fail('nonregression_receipt_without_a_new_cohort')
+        nonregression = None
     oof_checks = oof_checks_receipt(oof_checks_report, checksum=bundle['oof_checks']['checksum'])
     check_serving_sanity(serving_sanity, serving_table=serving_table, trading_config=merged_config)
     identity = l3_identity(ensemble)
@@ -490,6 +687,7 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
               'serving_sanity': deepcopy(serving_sanity),
               'oof_checks': oof_checks,
               'recalibration': recalibrated,
+              'nonregression': nonregression,
               'config_changes': deepcopy(config_changes),
               'e7_followup': 'trading:config is manifest-managed (E-7): upload the new raw value to GCS and '
                              'update the manifest digest by PR after the kv-config step; the drift alert is expected.',
@@ -505,7 +703,7 @@ def seal(packet):
     return packet
 
 
-def validate_packet(packet, *, now):
+def validate_packet(packet, *, now, rollback=False):
     """At every activation: the seal, and the same owners prepare ran, on the values about to be written.
 
     The seal is an unkeyed digest, so it only catches accidents; re-validating means an edited
@@ -536,6 +734,8 @@ def validate_packet(packet, *, now):
                          trading_config=approval['configuration']['trading_config'])
     check_packet_oof_checks(packet.get('oof_checks'), evidence=evidence, ensemble=ensemble)
     check_packet_recalibration(packet, now=now)
+    if not rollback:
+        check_packet_nonregression(packet)
     before, after = writes['kv-config']['before'], writes['kv-config']['after']
     granted = approval['configuration']['trading_config']
     changed = changed_paths(before, after)

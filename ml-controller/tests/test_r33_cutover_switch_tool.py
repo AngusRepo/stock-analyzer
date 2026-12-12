@@ -117,7 +117,7 @@ ORL_ARGS = (-.08, 20)
 
 def _validate_at(validate):
     from test_r33_switch import NOW
-    return lambda packet, now: validate(packet, now=NOW)
+    return lambda packet, now, rollback=False: validate(packet, now=NOW, rollback=rollback)
 
 
 def test_steps_run_one_at_a_time_and_only_in_order(world):
@@ -397,15 +397,21 @@ def _full_fit_metadata(model, known='2026-10-30', **fit):
 @pytest.fixture
 def prepare_world(world, monkeypatch, tmp_path):
     """prepare's reads up to the serving table: the label attestation runs on full-fit metadata."""
-    from test_r33_switch import _bundle
+    import hashlib
+    from test_r33_switch import _bundle, _nonregression
     from services import d1_domain_client
     bundle = _bundle()
-    blobs = {'bundle.json': json.dumps(bundle).encode(), bundle['oof_checks']['path']: b'{}'}
+    bundle_bytes = json.dumps(bundle).encode()
+    bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+    nr_raw, nr_sha = _nonregression(cohort_id=bundle['cohort_id'], bundle_sha256=bundle_sha)
+    nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
+    blobs = {'bundle.json': bundle_bytes, bundle['oof_checks']['path']: b'{}', nr_path: nr_raw}
     for model, item in bundle['artifacts'].items():
         blobs[item['metadata_path']] = json.dumps(_full_fit_metadata(model)).encode()
 
     class Blob:
         def __init__(self, name): self.name = name
+        def exists(self): return self.name in blobs
         def download_as_bytes(self): return blobs[self.name]
         def download_as_text(self): return blobs[self.name].decode()
     monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=Blob, name='b'))
@@ -415,8 +421,9 @@ def prepare_world(world, monkeypatch, tmp_path):
     # These tests are about the bundle; the config-changes guard has its own tests below.
     (tmp_path / 'no-config-changes').mkdir()
     monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path / 'no-config-changes')
-    args = Namespace(out=tmp_path / 'prepare', bundle_path='bundle.json', serving_table=tmp_path / 'no-table.json')
-    return types.SimpleNamespace(bundle=bundle, blobs=blobs, args=args)
+    args = Namespace(out=tmp_path / 'prepare', bundle_path='bundle.json', serving_table=tmp_path / 'no-table.json',
+                     nonregression_sha256=nr_sha)
+    return types.SimpleNamespace(bundle=bundle, bundle_sha=bundle_sha, blobs=blobs, args=args, world=world)
 
 
 @pytest.mark.parametrize('trainer', ['2026-10-30', '2026-10-29'])    # equal to / below the scope ceiling
@@ -631,7 +638,7 @@ def test_a_new_estimator_in_a_stored_cohort_goes_to_the_recalibration_check(prep
     for name, value in dict(recalibration_approval=approval, source_evidence=tmp_path / 'evidence.json',
                             wei_approval=tmp_path / 'wei.json', swing_hard_stop_pct=-0.1, swing_max_hold_sessions=10,
                             business_date='2026-11-24', effective_signal_date='2026-11-24',
-                            source_reference='SYNTHETIC').items():
+                            source_reference='SYNTHETIC', nonregression_sha256=None).items():
         setattr(prepare_world.args, name, value)
     captured = {}
 
@@ -819,3 +826,80 @@ def test_kv_readback_fails_once_the_window_passes():
         now[0] += seconds
     assert not tool._kv_readback_eventually('k', ['new'], read=lambda key: ['old'], clock=lambda: now[0], sleep=sleep)
     assert now[0] == 90
+
+
+# --- Card #641: tool-level nonregression guard (T10-T15) ---
+
+def test_t10_prepare_refuses_when_nonregression_blob_is_missing(prepare_world):
+    nr_path = r33_switch.nonregression_path(prepare_world.bundle['cohort_id'])
+    del prepare_world.blobs[nr_path]
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_receipt_missing:' + nr_path):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()
+    assert prepare_world.world.writes == []
+
+
+def test_t11_prepare_refuses_missing_nonregression_sha_before_rebuild_and_check(prepare_world, monkeypatch):
+    from services import r33_crossfit_serving
+    monkeypatch.setattr(r33_crossfit_serving, 'rebuild_and_check',
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('rebuild_and_check should not run')))
+    prepare_world.args.nonregression_sha256 = None
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_sha256_required'):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()
+
+
+def test_t12_prepare_blocks_and_saves_nonregression_json_before_rebuild(prepare_world, monkeypatch, capsys):
+    from services import r33_crossfit_serving
+    from test_r33_switch import _nonregression
+    monkeypatch.setattr(r33_crossfit_serving, 'rebuild_and_check',
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError('rebuild_and_check should not run')))
+    bad_raw, bad_sha = _nonregression(cohort_id='c1', bundle_sha256=prepare_world.bundle_sha,
+                                      diffs={('composition', None, 'net_excess'): [-0.02] * 20})
+    nr_path = r33_switch.nonregression_path('c1')
+    prepare_world.blobs[nr_path] = bad_raw
+    prepare_world.args.nonregression_sha256 = bad_sha
+    with pytest.raises(SystemExit, match='r33_switch:nonregression_would_block_cutover:composition:-:net_excess'):
+        tool.prepare(prepare_world.args)
+    saved = json.loads((prepare_world.args.out / 'nonregression.json').read_text())
+    assert saved['would_block_cutover'] is True
+    assert saved['blocking'] == ['composition:-:net_excess']
+    assert not (prepare_world.args.out / 'packet.json').exists()
+    assert prepare_world.world.writes == []
+    stdout_summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert stdout_summary['would_block_cutover'] is True and stdout_summary['blocking'] == ['composition:-:net_excess']
+
+
+def test_t13_prepare_with_valid_nonregression_writes_file_and_reaches_serving_table(prepare_world):
+    # Bundle artifacts roster matches ensemble serving_table model_order set (design D7).
+    assert set(sorted(prepare_world.bundle['artifacts'])) == set(_inputs()['serving_table']['model_order'])
+    with pytest.raises(FileNotFoundError, match='no-table.json'):
+        tool.prepare(prepare_world.args)
+    saved = json.loads((prepare_world.args.out / 'nonregression.json').read_text())
+    assert saved['would_block_cutover'] is False
+    assert saved['path'] == 'r33/auto_promotion/c1/nonregression_series.json'
+
+
+def test_t14_prepare_derives_receipt_path_from_bundle_cohort_not_pointer_cohort(prepare_world):
+    from test_r33_switch import _nonregression
+    # Place a valid-looking decoy at pointer cohort ('old'); remove real bundle cohort ('c1') blob.
+    decoy_raw, decoy_sha = _nonregression(cohort_id='old', bundle_sha256=prepare_world.bundle_sha)
+    prepare_world.blobs[r33_switch.nonregression_path('old')] = decoy_raw
+    del prepare_world.blobs[r33_switch.nonregression_path('c1')]
+    prepare_world.args.nonregression_sha256 = decoy_sha
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_receipt_missing:r33/auto_promotion/c1/nonregression_series.json'):
+        tool.prepare(prepare_world.args)
+
+
+def test_t15_rollback_dry_run_accepts_old_packet_without_nonregression(world):
+    world.run('activate', 'kv-config', execute=True)
+    # Rewrite packet.json as a pre-#641 packet (no 'nonregression' key) and reseal.
+    packet = json.loads((world.out / 'packet.json').read_text())
+    packet.pop('nonregression')
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+    # Forward activate refuses it, while rollback dry-run succeeds.
+    with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
+        world.run('activate', 'admission')
+    world.run('rollback', 'kv-config', swing=ORL_ARGS)
+    assert (world.out / 'rollback-kv-config-dry-run.json').exists()

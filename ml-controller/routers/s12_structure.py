@@ -1,6 +1,7 @@
 """Cloud Run Job trigger for research-only S12 historical structure replay."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ S12_STRUCTURE_JOB_NAME = os.environ.get(
     "S12_STRUCTURE_JOB_NAME", "s12-structure-batch",
 ).strip() or "s12-structure-batch"
 _jobs = CloudRunJobsClient(job_name=S12_STRUCTURE_JOB_NAME, require_source_alignment=True)
+_S12_STRUCTURE_BATCH_LOCK = asyncio.Lock()
 
 
 class S12StructureRunRequest(BaseModel):
@@ -56,21 +58,22 @@ async def trigger_s12_structure_batch(req: S12StructureRunRequest):
     }
     if symbols:
         env_overrides["S12_STRUCTURE_SYMBOLS_JSON"] = json.dumps(symbols, separators=(",", ":"))
-    try:
-        execution = _jobs.run_job(env_overrides=env_overrides)
-    except JobAlreadyRunningError as exc:
-        raise HTTPException(status_code=409, detail={
-            "message": f"{S12_STRUCTURE_JOB_NAME} already has an active execution",
-            "execution_id": exc.execution.execution_id,
-            "run_id": run_id,
-            "date": run_date,
-        }) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Failed to trigger S12 structure batch")
-        raise HTTPException(
-            status_code=502,
-            detail=f"Cloud Run Jobs trigger failed: {type(exc).__name__}: {exc}",
-        ) from exc
+    async with _S12_STRUCTURE_BATCH_LOCK:
+        try:
+            execution = await asyncio.to_thread(_jobs.run_job, env_overrides=env_overrides)
+        except JobAlreadyRunningError as exc:
+            raise HTTPException(status_code=409, detail={
+                "message": f"{S12_STRUCTURE_JOB_NAME} already has an active execution",
+                "execution_id": exc.execution.execution_id,
+                "run_id": run_id,
+                "date": run_date,
+            }) from exc
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to trigger S12 structure batch")
+            raise HTTPException(
+                status_code=502,
+                detail=f"Cloud Run Jobs trigger failed: {type(exc).__name__}: {exc}",
+            ) from exc
     return {
         "status": "triggered",
         "run_id": run_id,

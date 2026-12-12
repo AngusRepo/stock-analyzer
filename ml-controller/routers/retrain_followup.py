@@ -11,6 +11,7 @@ controller can:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -43,6 +44,7 @@ from services.modal_client import _modal_resource_spec
 logger = logging.getLogger("retrain_followup")
 OPS_D1_CLIENT = client_proxy_for_domain(D1DataDomain.OPS)
 router = APIRouter()
+_RETRAIN_FOLLOWUP_LOCK = asyncio.Lock()
 WORKER_URL = os.environ.get("STOCKVISION_WORKER_URL", "").strip()
 WORKER_AUTH = os.environ.get("STOCKVISION_AUTH_TOKEN", "").strip()
 
@@ -62,19 +64,23 @@ async def _resume_oof_full_fit_lifecycle(context: dict[str, Any]) -> dict[str, A
     from routers.walk_forward import OofLifecycleRequest, run_walk_forward_oof_lifecycle
     from services.walk_forward_retrain import _get_bucket
 
-    bucket = _get_bucket()
-    manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
-    manifest = json.loads(bucket.blob(manifest_path).download_as_text())
-    unsigned = {key: value for key, value in manifest.items() if key != "manifest_checksum"}
-    actual_checksum = hashlib.sha256(
-        json.dumps(unsigned, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    if (
-        str(manifest.get("cohort_id") or "") != cohort_id
-        or str(manifest.get("manifest_checksum") or "") != expected_checksum
-        or actual_checksum != expected_checksum
-    ):
-        raise ValueError("oof_lifecycle_resume_manifest_identity_mismatch")
+    def _load_verified_manifest_sync() -> dict[str, Any]:
+        bucket = _get_bucket()
+        manifest_path = f"walk_forward/oof_cohorts/{cohort_id}/manifest.json"
+        loaded = json.loads(bucket.blob(manifest_path).download_as_text())
+        unsigned = {key: value for key, value in loaded.items() if key != "manifest_checksum"}
+        actual_checksum = hashlib.sha256(
+            json.dumps(unsigned, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        if (
+            str(loaded.get("cohort_id") or "") != cohort_id
+            or str(loaded.get("manifest_checksum") or "") != expected_checksum
+            or actual_checksum != expected_checksum
+        ):
+            raise ValueError("oof_lifecycle_resume_manifest_identity_mismatch")
+        return loaded
+
+    manifest = await asyncio.to_thread(_load_verified_manifest_sync)
 
     from services.active8_release_model_profiles import MODEL_PROFILE_SCHEMA_VERSION
 
@@ -296,109 +302,127 @@ async def retrain_followup(payload: RetrainFollowupPayload, request: Request) ->
     if not idem_key:
         raise HTTPException(status_code=400, detail="run_id or trained_at is required")
 
-    lock_release = {
-        "attempted": False,
-        "released": False,
-        "error": None,
-    }
+    async with _RETRAIN_FOLLOWUP_LOCK:
+        return await _retrain_followup_impl(payload, received_at=received_at, idem_key=idem_key)
 
-    downstream_notes = "no_lock_key"
-    if payload.lock_key:
-        lock_release["attempted"] = True
-        try:
-            retrain_lock.release(
-                payload.lock_key,
-                expected_metadata={"run_id": payload.run_id} if payload.run_id else None,
-            )
-            lock_release["released"] = True
-            downstream_notes = "lock_released"
-        except Exception as e:
-            lock_release["error"] = str(e)
-            downstream_notes = "lock_release_failed"
-            logger.error(f"[RetrainFollowup] lock release failed: key={payload.lock_key} error={e}")
 
-    summary = json.dumps(
-        {
-            "run_id": payload.run_id,
-            "trained_at": payload.trained_at,
-            "lock_key": payload.lock_key,
-            "run_date": payload.run_date,
-            "candidate_type": payload.candidate_type,
-            "batch_count": payload.batch_count,
-            "gcs_prefix": payload.gcs_prefix,
-            "candidate_version": payload.candidate_version,
-            "challenger_registrations": payload.challenger_registrations,
-            "promotion_eligible_models": payload.promotion_eligible_models,
-            "oof_promotion_evidence": payload.oof_promotion_evidence,
-            "oof_lifecycle_resume": payload.oof_lifecycle_resume,
-            "window_id": payload.window_id,
-            "total_samples": payload.total_samples,
-            "train_samples": payload.train_samples,
-            "feature_count": payload.feature_count,
-            "elapsed_s": payload.elapsed_s,
-            "circuit_breaker": payload.circuit_breaker,
-            "ic_summary": payload.ic_summary,
-            "modal_telemetry": payload.modal_telemetry,
-            "status": payload.status,
-            "error": payload.error,
-            "stages": payload.stages,
-        },
-        ensure_ascii=False,
-    )
-
-    sql = """
-        INSERT INTO webhook_log
-          (idempotency_key, received_at, source, action, payload_summary, status, downstream_notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(idempotency_key) DO UPDATE SET
-          received_at = excluded.received_at,
-          source = excluded.source,
-          action = excluded.action,
-          payload_summary = excluded.payload_summary,
-          status = excluded.status,
-          downstream_notes = excluded.downstream_notes
-    """
-
-    try:
-        res = OPS_D1_CLIENT.execute(
-            sql,
-            [
-                idem_key,
-                received_at,
-                "ml-service",
-                "retrain_followup",
-                summary,
-                payload.status,
-                downstream_notes,
-            ],
-        )
-    except Exception as e:
-        logger.error(f"[RetrainFollowup] D1 execute failed: {e}")
-        raise HTTPException(status_code=502, detail=f"D1 write failed: {e}")
-
-    changes = 0
-    try:
-        meta = res.get("meta", {}) if isinstance(res, dict) else {}
-        changes = int(meta.get("changes", 0))
-    except Exception:
-        changes = 0
-
-    write_status = "upserted" if changes > 0 else "unchanged"
-    telemetry_status = await _record_modal_telemetry(payload.modal_telemetry)
-    artifact_registry = {"attempted": 0, "written": 0, "errors": []}
-    artifact_records: list[dict[str, Any]] = []
-    try:
-        # TimesFM L2 generation is retired; Modal may still emit its stage until B#3b.
-        artifact_records = [row for row in build_artifact_records_from_retrain_followup(payload)
-            if row.get('model_name') != 'TimesFM'
-            and row.get('candidate_type') != 'timesfm_l175_l2_feature_release']
-        artifact_registry = upsert_artifact_records(artifact_records)
-    except Exception as exc:  # noqa: BLE001 - followup persistence remains authoritative.
-        artifact_registry = {
-            "attempted": 0,
-            "written": 0,
-            "errors": [str(exc)],
+async def _retrain_followup_impl(
+    payload: RetrainFollowupPayload,
+    *,
+    received_at: str,
+    idem_key: str,
+) -> dict[str, Any]:
+    def _release_lock_and_persist_followup_sync():
+        lock_release = {
+            "attempted": False,
+            "released": False,
+            "error": None,
         }
+
+        downstream_notes = "no_lock_key"
+        if payload.lock_key:
+            lock_release["attempted"] = True
+            try:
+                retrain_lock.release(
+                    payload.lock_key,
+                    expected_metadata={"run_id": payload.run_id} if payload.run_id else None,
+                )
+                lock_release["released"] = True
+                downstream_notes = "lock_released"
+            except Exception as e:
+                lock_release["error"] = str(e)
+                downstream_notes = "lock_release_failed"
+                logger.error(f"[RetrainFollowup] lock release failed: key={payload.lock_key} error={e}")
+
+        summary = json.dumps(
+            {
+                "run_id": payload.run_id,
+                "trained_at": payload.trained_at,
+                "lock_key": payload.lock_key,
+                "run_date": payload.run_date,
+                "candidate_type": payload.candidate_type,
+                "batch_count": payload.batch_count,
+                "gcs_prefix": payload.gcs_prefix,
+                "candidate_version": payload.candidate_version,
+                "challenger_registrations": payload.challenger_registrations,
+                "promotion_eligible_models": payload.promotion_eligible_models,
+                "oof_promotion_evidence": payload.oof_promotion_evidence,
+                "oof_lifecycle_resume": payload.oof_lifecycle_resume,
+                "window_id": payload.window_id,
+                "total_samples": payload.total_samples,
+                "train_samples": payload.train_samples,
+                "feature_count": payload.feature_count,
+                "elapsed_s": payload.elapsed_s,
+                "circuit_breaker": payload.circuit_breaker,
+                "ic_summary": payload.ic_summary,
+                "modal_telemetry": payload.modal_telemetry,
+                "status": payload.status,
+                "error": payload.error,
+                "stages": payload.stages,
+            },
+            ensure_ascii=False,
+        )
+
+        sql = """
+            INSERT INTO webhook_log
+              (idempotency_key, received_at, source, action, payload_summary, status, downstream_notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(idempotency_key) DO UPDATE SET
+              received_at = excluded.received_at,
+              source = excluded.source,
+              action = excluded.action,
+              payload_summary = excluded.payload_summary,
+              status = excluded.status,
+              downstream_notes = excluded.downstream_notes
+        """
+
+        try:
+            res = OPS_D1_CLIENT.execute(
+                sql,
+                [
+                    idem_key,
+                    received_at,
+                    "ml-service",
+                    "retrain_followup",
+                    summary,
+                    payload.status,
+                    downstream_notes,
+                ],
+            )
+        except Exception as e:
+            logger.error(f"[RetrainFollowup] D1 execute failed: {e}")
+            raise HTTPException(status_code=502, detail=f"D1 write failed: {e}")
+
+        changes = 0
+        try:
+            meta = res.get("meta", {}) if isinstance(res, dict) else {}
+            changes = int(meta.get("changes", 0))
+        except Exception:
+            changes = 0
+
+        write_status = "upserted" if changes > 0 else "unchanged"
+        return lock_release, write_status
+
+    lock_release, write_status = await asyncio.to_thread(_release_lock_and_persist_followup_sync)
+    telemetry_status = await _record_modal_telemetry(payload.modal_telemetry)
+
+    def _upsert_artifacts_sync():
+        artifact_registry = {"attempted": 0, "written": 0, "errors": []}
+        try:
+            # TimesFM L2 generation is retired; Modal may still emit its stage until B#3b.
+            artifact_records = [row for row in build_artifact_records_from_retrain_followup(payload)
+                if row.get('model_name') != 'TimesFM'
+                and row.get('candidate_type') != 'timesfm_l175_l2_feature_release']
+            artifact_registry = upsert_artifact_records(artifact_records)
+        except Exception as exc:  # noqa: BLE001 - followup persistence remains authoritative.
+            artifact_registry = {
+                "attempted": 0,
+                "written": 0,
+                "errors": [str(exc)],
+            }
+        return artifact_registry
+
+    artifact_registry = await asyncio.to_thread(_upsert_artifacts_sync)
     oof_lifecycle_resume: dict[str, Any] | None = None
     if payload.status == "completed" and not payload.error and payload.oof_lifecycle_resume:
         try:
@@ -528,19 +552,10 @@ def _reconcile_release_completion_payload(
     }
 
 
-@router.post("/retrain/followup/release-rebuild")
-async def retrain_followup_release_rebuild(req: RetrainFollowupReleaseRebuildRequest, request: Request) -> dict[str, Any]:
-    """Rebuild the canonical Active-8 registry from one immutable followup payload.
-
-    This intentionally does not update webhook_log.received_at, release retrain
-    locks, or callback scheduler state. It is for deterministic registry reconstruction
-    after the registry table is introduced.
-    """
-    _check_token(request)
-    run_id = str(req.run_id or "").strip()
-    if not run_id:
-        raise HTTPException(status_code=400, detail="run_id is required")
-
+def _retrain_followup_release_rebuild_sync(
+    req: RetrainFollowupReleaseRebuildRequest,
+    run_id: str,
+) -> dict[str, Any]:
     rows = OPS_D1_CLIENT.query(
         """
         SELECT idempotency_key, payload_summary
@@ -734,3 +749,19 @@ async def retrain_followup_release_rebuild(req: RetrainFollowupReleaseRebuildReq
             for row in artifact_records
         ],
     }
+
+
+@router.post("/retrain/followup/release-rebuild")
+async def retrain_followup_release_rebuild(req: RetrainFollowupReleaseRebuildRequest, request: Request) -> dict[str, Any]:
+    """Rebuild the canonical Active-8 registry from one immutable followup payload.
+
+    This intentionally does not update webhook_log.received_at, release retrain
+    locks, or callback scheduler state. It is for deterministic registry reconstruction
+    after the registry table is introduced.
+    """
+    _check_token(request)
+    run_id = str(req.run_id or "").strip()
+    if not run_id:
+        raise HTTPException(status_code=400, detail="run_id is required")
+    async with _RETRAIN_FOLLOWUP_LOCK:
+        return await asyncio.to_thread(_retrain_followup_release_rebuild_sync, req, run_id)

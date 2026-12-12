@@ -193,7 +193,7 @@ async def compute_sector_flow(req: SectorFlowRequest):
     logger.info(f"Data: {len(twse_chips)} TWSE + {len(tpex_chips)} TPEX chips, "
                 f"{len(all_prices)} prices, {len(sector_of)} sectors")
 
-    sectors, matched = aggregate_sector_flow(all_chips, all_prices, sector_of)
+    sectors, matched = await asyncio.to_thread(aggregate_sector_flow, all_chips, all_prices, sector_of)
 
     logger.info(f"Result: {matched} matched stocks → {len(sectors)} sectors")
 

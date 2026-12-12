@@ -531,7 +531,7 @@ async def _modal_batch_predict(payloads: list[dict]) -> list[dict]:
 async def _modal_batch_predict_v2(payloads: list[dict]) -> list[dict]:
     function_name = "predict_batch_v2"
     ab_key = _batch_ab_key(payloads)
-    contract = batch_predict_contract(ab_key=ab_key)
+    contract = await asyncio.to_thread(batch_predict_contract, ab_key=ab_key)
     chunk_size = contract["chunk_size"]
     chunks = _chunk_payloads(payloads, chunk_size)
     batch_responses: list[dict] = []

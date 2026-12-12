@@ -1417,10 +1417,14 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     let m = /^evening-chain durable DAG complete date=(\S+) run_id=\S+ stages=(\d+) strategy_learning=success dataset_snapshot=success active8_oof_daily=success historical_excluded=(\S+)/.exec(raw)
     if (m) {
       const excluded = none(m[3]) ? [] : m[3].split(',')
+      const marketDrain = /market_storage_drain=([0-9.]+)% market_runway_trading_nights_to_90pct=(\d+|unknown)/.exec(raw)
       return join(
         `晚間流程完成（${m[1]}${replay}）`,
         `${m[2]} 個必要階段與策略學習、研究快照、Active-8 每日證據皆成功`,
         excluded.length > 0 && `正式證據排除 ${excluded.length} 日（${excluded.join('、')}）`,
+        marketDrain && (marketDrain[2] === 'unknown'
+          ? `注意：MARKET 容量 ${marketDrain[1]}%（清理區間），距 90% 交易夜跑道待累積`
+          : `注意：MARKET 容量 ${marketDrain[1]}%（清理區間），距 90% 約 ${marketDrain[2]} 個交易夜`),
       )
     }
     m = /^evening-chain durable DAG failed date=(\S+) run_id=\S+ root_closure_deadline_exceeded:(\S+)/.exec(raw)
@@ -1683,7 +1687,11 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
         ? `受檢的 ${schema.length} 個資料庫 schema 皆就緒`
         : `受檢的 ${schema.length} 個資料庫中 ${schema.filter((s) => !s.ready).length} 個 schema 未就緒`),
       drain.length > 0 && `注意：${drain.join('、')} 已進入清理區間（75–90%）`,
-      runway.length > 0 && `注意：${runway.join('、')} 將在 ${r.capacity_runway_alert_days ?? 30} 天內達 90%`,
+      runway.length > 0 && (
+        Array.isArray(r.capacity_runway) && r.capacity_runway.some((row: any) => row?.runway_unit === 'trading_nights')
+          ? `注意：${runway.join('、')} 將在 ${r.capacity_runway_alert_days ?? 30} 個交易夜內達 90%`
+          : `注意：${runway.join('、')} 將在 ${r.capacity_runway_alert_days ?? 30} 天內達 90%`
+      ),
       warned.length > 0 && `使用率：${warned.map((d) => `${d.domain} ${Number(d.utilization_pct).toFixed(1)}%`).join('、')}`,
       frozen && domains.some((d) => d.domain === 'legacy') && '舊庫為凍結的回滾來源，不列入判定',
     )

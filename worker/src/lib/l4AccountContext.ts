@@ -3,7 +3,7 @@ import { twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
 import { decisionFees, getTradingConfig } from './tradingConfig'
-import { getRiskConfig } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { riskNameCap } from './riskPositionSizing'
 import { isTwIntradayTradingMinute } from './twMarketSession'
@@ -25,23 +25,6 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
   // P7 is skipped here, not just ignored: this read uses only halt and E, yet P7 put its cohort SQL (≈15s, learning
   // DB) on the pipeline's 45s account read (12/10 timeout) and its fail-closed halt zeroed the 12/09 plan.
   const cb=await checkCircuitBreakersForDomains(env,cfg,env.KV,{newBuyScale:false})
-  // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
-  // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
-  // buys only (the entry sizer applies it).
-  // Wei 12/11: a halt stops new buys (buys_halted) and never sells holdings by itself. E already carries every
-  // de-risk that should sell (black level target 0, the P1 drawdown haltExposureScale, P5/P6 scales), and a
-  // fail-closed halt (risk data unavailable, e.g. the 12/10 P7 D1 overload) states no scale, so missing data
-  // never turns into "sell everything" (riskChain.mergeTotalExposure). Only E itself unknown (market risk blocked
-  // with no de-risk level) keeps the old fail-closed exposure 0 under a halt (l4AccountContext.test.ts).
-  const nameCap=riskNameCap({configuredSingleNameCap:risk.position.maxSingleNamePct,
-    greenTargetExposure:risk.portfolio.greenTargetExposure,totalExposure:cb.targetExposurePct,halt:false})
-  const riskLimits={exposure_cap:cb.targetExposurePct ?? (cb.halt ? 0 : cb.targetExposurePct),name_cap:nameCap,
-    max_positions:cfg.position.maxPositions,min_trade_value:cfg.position.minPositionValue,
-    buys_halted:cb.halt || risk.system.killSwitch,max_per_sector:risk.position.maxPerSector,
-    correlation_threshold:risk.position.correlationThreshold,correlation_window:risk.position.correlationWindow,
-    min_correlation_overlap:risk.position.minCorrelationOverlap}
-  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
-    throw new Error('l4_account_risk_limits_incomplete')
   const db = paperDomainDatabase(env)
   const initialHead = await db.prepare('SELECT plan_id FROM l4_portfolio_head_v1 WHERE account_id=1').first<{plan_id:string|null}>()
   const startOrder=await db.prepare('SELECT COALESCE(MAX(id),0) AS id FROM paper_orders WHERE account_id=1').first<{id:number}>()
@@ -98,11 +81,57 @@ export async function captureL4AccountContext(env: Bindings, signalDate: string)
     const {results}=await databaseForDataDomain(env,'core').prepare(`SELECT symbol,sector FROM stocks WHERE symbol IN (${positions.map(()=>'?').join(',')})`).bind(...positions.map(row=>row.symbol)).all<{symbol:string;sector:string|null}>()
     for (const row of results) if (row.sector) sectors.set(row.symbol,row.sector)
   }
+  const holdings = positions.map(row => ({ symbol: row.symbol, sector:sectors.get(row.symbol) ?? null, shares: row.shares,
+    price: marks.get(row.symbol)!, market_value: row.shares * marks.get(row.symbol)! }))
+  const heldExposure = nav > 0 ? Math.min(1, Math.max(0, heldValue / nav)) : 0
+  const maxHeldWeight = nav > 0 ? Math.min(1, Math.max(0, ...holdings.map((h) => h.market_value / nav))) : 0
+  // E (merge A) is riskChain's targetExposurePct. Wei 12/06: 單檔上限＝maxSingleNamePct/greenTargetExposure × E，E 是
+  // 唯一降風險 owner. P7 (newBuyNameScale) stays out: the plan caps holdings with name_cap too, and P7 shrinks new
+  // buys only (the entry sizer applies it).
+  // Wei 12/11 (#555): a halt stops new buys (buys_halted) and never sells holdings by itself; known E already carries
+  // every de-risk that should sell (black target 0, P1 drawdown haltExposureScale, P5/P6 scales).
+  // Wei 12/11 (#600 AQ 「只減不加、續抱」+ r2 「P1 照做減碼」+ r3 F2 「不比紅燈嚴」): when E is unknown under a halt
+  // (e.g. market domain D1 read failure), or when trading:risk_config is unavailable (FAIL_CLOSED_RISK_CONFIG sets
+  // maxSingleNamePct=0) on a non-black day, hold existing positions instead of sealing 0 and liquidating: when E is
+  // unknown, apply P1 drawdown scale reduce-only and never stricter than red+P1:
+  // min(heldExposure, max(heldExposure, redTargetExposure) * p1Scale); when E is known, bound by min(heldExposure, E)
+  // so black E=0 still liquidates and orange/red still de-risks; name_cap is max(maxHeldWeight, maxSingleNamePct),
+  // and buys_halted stays true.
+  const unknownEHalt = cb.targetExposurePct == null && cb.halt
+  const riskConfigOutageHoldOnly = riskConfigUnavailable(risk) && cb.targetExposurePct !== 0
+  const holdOnly = unknownEHalt || riskConfigOutageHoldOnly
+  const p1Scale = typeof cb.exposureInputs?.P1 === 'number' && Number.isFinite(cb.exposureInputs.P1)
+    ? Math.min(1, Math.max(0, cb.exposureInputs.P1))
+    : 1
+  const unknownEExposure = Math.min(heldExposure, Math.max(heldExposure, risk.portfolio.redTargetExposure) * p1Scale)
+  const exposureCap = holdOnly
+    ? (cb.targetExposurePct == null ? unknownEExposure : Math.min(heldExposure, cb.targetExposurePct))
+    : cb.targetExposurePct
+  const nameCap = holdOnly
+    ? Math.max(maxHeldWeight, risk.position.maxSingleNamePct)
+    : riskNameCap({
+        configuredSingleNameCap: risk.position.maxSingleNamePct,
+        greenTargetExposure: risk.portfolio.greenTargetExposure,
+        totalExposure: cb.targetExposurePct,
+        halt: false,
+      })
+  const riskLimits = {
+    exposure_cap: exposureCap,
+    name_cap: nameCap,
+    max_positions: cfg.position.maxPositions,
+    min_trade_value: cfg.position.minPositionValue,
+    buys_halted: cb.halt || risk.system.killSwitch || holdOnly,
+    max_per_sector: risk.position.maxPerSector,
+    correlation_threshold: risk.position.correlationThreshold,
+    correlation_window: risk.position.correlationWindow,
+    min_correlation_overlap: risk.position.minCorrelationOverlap,
+  }
+  if (![riskLimits.exposure_cap,riskLimits.name_cap,riskLimits.max_positions,riskLimits.min_trade_value,riskLimits.min_correlation_overlap].every(v=>typeof v==='number' && Number.isFinite(v)))
+    throw new Error('l4_account_risk_limits_incomplete')
   return { execution_policy:env.PAPER_INTRADAY_ENTRY_OWNER ?? 'legacy',schema_version: 'l4-account-context-v1', account_id: 1, signal_date: signalDate,
     active_plan_id: finalHead?.plan_id ?? null, observed_at: paperExecutionDate().toISOString(), nav, available_cash: cash,
     complete: unchanged && currentPrices && corporate.complete && Number(pending?.n ?? 0) === 0 && Number(exitPending?.n ?? 0) === 0,
-    holdings: positions.map(row => ({ symbol: row.symbol, sector:sectors.get(row.symbol) ?? null, shares: row.shares,
-      price: marks.get(row.symbol)!, market_value: row.shares * marks.get(row.symbol)! })),
+    holdings,
     locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},

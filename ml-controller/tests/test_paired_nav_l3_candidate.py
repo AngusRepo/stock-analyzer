@@ -315,7 +315,20 @@ def test_actual_daily_node_freezes_matching_model_and_collects_l3_plan(prepared,
     db.conn.close()
     db.conn = threaded
     db.conn.row_factory = sqlite3.Row
+    from pathlib import Path
+    from services import paired_nav_cold as cold
+    from test_paired_nav_cold import Objects
+    repo_root = Path(__file__).resolve().parents[2]
+    db.conn.executescript(
+        (repo_root / 'worker/domain-migrations/learning/0048_paired_nav_cold_storage.sql').read_text(encoding='utf-8')
+    )
+    db.conn.executescript(
+        (repo_root / 'worker/domain-migrations/paper/0016_premarket_serving_authority.sql').read_text(encoding='utf-8')
+    )
+    cold_objects = Objects()
+    monkeypatch.setattr(cold, 'production_store', lambda: cold_objects)
     monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', SimpleNamespace(query=db.query, batch_execute=db.writer))
+    monkeypatch.setattr(graph, 'PAPER_D1_CLIENT', SimpleNamespace(query=db.query, batch_execute=db.writer))
     monkeypatch.setattr(graph, '_resolve_runtime_regime_contract', lambda *a, **k:
         _hmm_contract(a[0]['run_date'], **{'alpha_regime': 'bull', 'regime_surface': {'bull': 1.0}}))
     monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda:

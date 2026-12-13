@@ -1,7 +1,9 @@
 """Observe original NAV inference in existing predictions, never grant adoption.
 
 Receipt checksums detect incomplete/mixed writes; the original internal pipeline
-and Learning D1 are the trust boundary, not caller-supplied JSON authorization.
+and the store the Worker reads (Paper serving authority `premarket_serving_predictions_v1`)
+are the serving trust boundary, not caller-supplied JSON authorization. Learning D1
+`predictions` is an evidence projection re-verified on write/drain.
 This is execution observation only, with no NAV maturity or trading authority.
 """
 from datetime import date, datetime, timezone
@@ -113,6 +115,33 @@ def verify_execution_rows(rows, receipt):
         'publication_receipt_checksum': receipt['publication_receipt_checksum'],
         'artifact_checksum': receipt['artifact_checksum'], 'symbol_count': len(rows),
         'persisted_at': max(stamps).isoformat(), 'nav_maturity_credit': 0}
+
+
+def read_serving_execution(*, query, receipt):
+    """Read back Paper serving predictions (`premarket_serving_predictions_v1`) and verify execution receipt.
+
+    Queries concrete `execution_checksum` column with DB `CURRENT_TIMESTAMP AS observed_at`
+    (PostgreSQL-compatible; zero `json_extract`). Fail-closed on any count, checksum, or clock mismatch.
+    """
+    rows, cursor = [], 0
+    while True:
+        page = query(
+            "SELECT stock_id, model_name, prediction_date, generated_at, forecast_data, "
+            "CURRENT_TIMESTAMP AS observed_at "
+            "FROM premarket_serving_predictions_v1 "
+            "WHERE prediction_date=? AND execution_checksum=? AND model_name='ensemble' "
+            "AND stock_id>? ORDER BY stock_id LIMIT 80",
+            [receipt['run_date'], receipt['execution_checksum'], cursor],
+        )
+        if not page:
+            break
+        stock_ids = [int(row['stock_id']) for row in page]
+        if stock_ids != sorted(set(stock_ids)) or stock_ids[0] <= cursor:
+            raise ValueError('active8_nav_execution_read_cursor_invalid')
+        cursor = stock_ids[-1]
+        rows.extend(page)
+    verified = verify_execution_rows(rows, receipt)
+    return {**verified, 'observation_scope': 'paper_serving_authority'}
 
 
 def read_execution(*, query, receipt):

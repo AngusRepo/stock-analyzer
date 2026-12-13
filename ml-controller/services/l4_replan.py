@@ -66,8 +66,8 @@ def _replan_owned(*, plan_id, veto_symbols, reason, paper, learning, account_rea
         raise ValueError('l4_replan_source_expired')
     rows=head
     source=latest
-    from services.paired_nav_journal import read_snapshot
-    saved=read_snapshot(learning.query,rows[0]['allocation_snapshot_id'])
+    from services.paired_nav_journal import read_allocation_context_from_paper
+    saved=read_allocation_context_from_paper(paper.query,rows[0]['allocation_snapshot_id'])
     inputs=deepcopy(saved['payload']['content']['inputs'])
     policy=inputs['alpha_policy']['l4Distribution']
     if policy['artifact']['model_checksum']!=source['model_checksum']:

@@ -151,7 +151,44 @@ def _sleep_before_retry(attempt: int) -> None:
     time.sleep(delay)
 
 
+# Cloudflare D1 storage-limit substrings (A0-6 / Card #200):
+# - Official Cloudflare debug-d1 strings [verified]
+# - SQLite engine fallback substrings [inferred]
+# Hard rule: NEVER classify capacity exhaustion by generic code == 7500 alone.
+D1_CAPACITY_EXHAUSTED_OFFICIAL_SUBSTRINGS: tuple[str, ...] = (
+    "exceeded maximum db size",
+    "maximum account storage limit",
+)
+D1_CAPACITY_EXHAUSTED_SQLITE_INFERRED_SUBSTRINGS: tuple[str, ...] = (
+    "sqlite_full",
+    "database or disk is full",
+)
+D1_CAPACITY_EXHAUSTED_SUBSTRINGS: tuple[str, ...] = (
+    *D1_CAPACITY_EXHAUSTED_OFFICIAL_SUBSTRINGS,
+    *D1_CAPACITY_EXHAUSTED_SQLITE_INFERRED_SUBSTRINGS,
+)
+
+
+def is_d1_capacity_exhausted_text(text: str | None) -> bool:
+    lowered = (text or "").lower()
+    return any(sub in lowered for sub in D1_CAPACITY_EXHAUSTED_SUBSTRINGS)
+
+
+def is_d1_capacity_exhausted_error(error: BaseException | None) -> bool:
+    """True only when an explicit D1/SQLite capacity substring appears in the error chain."""
+    seen: set[int] = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        if is_d1_capacity_exhausted_text(str(current)):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _is_retryable_d1_response(status_code: int, text: str) -> bool:
+    if is_d1_capacity_exhausted_text(text):
+        return False
     if status_code == 401:
         try:
             payload = json.loads(text or "{}")
@@ -212,7 +249,12 @@ _TRANSIENT_D1_ERROR = re.compile(
 
 
 def is_transient_d1_error(error: BaseException | None) -> bool:
-    """True only for this client's exhausted transient errors, directly or as an explicit cause."""
+    """True only for this client's exhausted transient errors, directly or as an explicit cause.
+
+    Permanent D1 storage capacity exhaustion is never classified as transient.
+    """
+    if is_d1_capacity_exhausted_error(error):
+        return False
     seen = set()
     while error is not None and id(error) not in seen:
         if isinstance(error, RuntimeError) and _TRANSIENT_D1_ERROR.match(str(error)):

@@ -8,9 +8,19 @@ from services.paired_nav_journal import digest, read_snapshot, _timestamp
 ARMS = ('baseline', 'candidate')
 
 
-def read_native_carry(*, pair_id, signal_date, query, objects, now=None, holdings_only=False):
+def read_native_carry(*, pair_id, signal_date, query, objects, now=None, holdings_only=False,
+                      journal_overlay=None):
     rows = query('SELECT session_date,snapshot_id,payload_json,payload_checksum FROM paired_nav_daily_journal_v1 '
                  'WHERE pair_id=? ORDER BY session_date DESC LIMIT 1', [pair_id])
+    if journal_overlay:
+        overlay_for_pair = [
+            item for (p_id, _s_date), item in journal_overlay.items()
+            if p_id == pair_id
+        ]
+        if overlay_for_pair:
+            latest_overlay = max(overlay_for_pair, key=lambda item: item['session_date'])
+            if not rows or latest_overlay['session_date'] >= rows[0]['session_date']:
+                rows = [latest_overlay]
     if not rows:
         if query("SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_kind='execution_pair' AND source_run_id=?", [pair_id]):
             raise ValueError('paired_native_previous_session_not_materialized')

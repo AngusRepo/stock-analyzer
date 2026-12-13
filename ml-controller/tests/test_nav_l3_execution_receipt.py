@@ -108,8 +108,22 @@ def test_terminal_cannot_claim_nav_execution_from_counts_only(persisted):
 
 def test_original_write_node_projects_verified_receipt(persisted, monkeypatch):
     # This unit tests receipt persistence; the canonical-window gate has its own tests.
+    from types import SimpleNamespace
     monkeypatch.setattr(graph, "_assert_pipeline_canonical_window", lambda _state: None)
-    _, predictions, receipt, _, _, manifest, _ = persisted
+    db, predictions, receipt, query, _, manifest, _ = persisted
+    db.conn.executescript(
+        (Path(__file__).parents[2] / 'worker/domain-migrations/paper/0016_premarket_serving_authority.sql').read_text(encoding='utf-8')
+    )
+    def paper_clock(sql):
+        return sql.replace("CURRENT_TIMESTAMP", "'2026-09-22 12:00:00'")
+    def paper_query(sql, params=None, timeout=None):
+        return db.query(paper_clock(sql), params)
+    def paper_batch(statements):
+        for sql, params in statements:
+            db.conn.execute(paper_clock(sql), params)
+        db.conn.commit()
+        return {'success_count': len(statements), 'error_count': 0}
+    monkeypatch.setattr(graph, 'PAPER_D1_CLIENT', SimpleNamespace(query=paper_query, batch_execute=paper_batch))
     seeds = [{'symbol': s, 'id': i+1} for i, s in enumerate(predictions)]
     state = {'run_date': '2026-09-22', 'predictions': predictions, 'nav_inference_receipt': receipt,
         'active_stocks': seeds, 'screener_recs': seeds, 'final_recommendations': seeds,
@@ -120,6 +134,7 @@ def test_original_write_node_projects_verified_receipt(persisted, monkeypatch):
                         ('write_layer3_formal_gate_audit',2), ('update_recommendations_in_d1',2),
                         ('delete_filtered_recommendations',0), ('re_rank_recommendations',0)):
         monkeypatch.setattr(graph, name, lambda *a, _count=count, **k: _count)
+    monkeypatch.setattr(writer, 'prune_predictions_outside_universe', lambda *a, **k: 0)
     result = asyncio.run(graph.node_write_d1(state))
     assert result['metrics']['active8_nav_execution']['readback_verified'] is True
     assert result['metrics']['active8_nav_execution']['execution_checksum'] == receipt['execution_checksum']

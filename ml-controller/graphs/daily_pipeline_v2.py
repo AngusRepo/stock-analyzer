@@ -93,6 +93,7 @@ from services.recommendation_service import (
     load_online_portfolio_bandit_reward_ledger,
     load_fundamental_quality_by_symbol,
     write_predictions_to_d1,
+    write_serving_predictions_to_paper,
     write_layer3_formal_gate_audit,
     prune_predictions_outside_universe,
     update_recommendations_in_d1,
@@ -645,6 +646,7 @@ class PipelineStateV2(TypedDict, total=False):
     l1_no_new_entries: dict                   # board#519 A: explicit empty-L1 no-entry evidence; the run ends here
     paired_nav_l3_selection_context: dict    # independently frozen model inventory, never a revised L1.5 time
     paired_nav_l3_dispatch: dict             # frozen own-model request selection, retained through graph/callback
+    opb_pre_plan_replay: dict                # W3: pre-plan OPB refresh status & failed/rejected dates
     premarket_baseline: dict
     premarket_context: dict
     premarket_information: dict
@@ -2603,6 +2605,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
                 source_run_id=str(state.get("producer_run_id") or f"daily:{state['run_date']}"),
                 snapshot_kind="allocation_context", query=LEARNING_D1_CLIENT.query,
                 writer=LEARNING_D1_CLIENT.batch_execute,
+                paper_query=PAPER_D1_CLIENT.query,
+                paper_writer=PAPER_D1_CLIENT.batch_execute,
                 content={"status": "not_applicable_no_formal_ml_ensemble",
                          "serving_preflight": expected_return_serving_preflight,
                          "trading_config": trading_cfg,
@@ -2761,6 +2765,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     ev2_cfg = trading_cfg.get("ensemble_v2", {}) or {}
     distribution_policy = trading_cfg.get('l4Distribution')
     l4_phase_started = time.perf_counter()
+    opb_pre_plan_replay: dict[str, Any] | None = None
+    recommend_advisories: list[str] = []
     if distribution_policy is not None:
         from services.l4_distribution_context import prepare_runtime_policy
         from services.l4_opb_arm_replay import refresh_before_plan
@@ -2769,9 +2775,11 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         # owns those), and its own deadline stops it starting days, so nothing is left
         # running in a thread after the plan moves on.
         opb_refresh = await asyncio.to_thread(refresh_before_plan, trading_cfg, state['run_date'])
+        opb_pre_plan_replay = dict(opb_refresh) if isinstance(opb_refresh, dict) else {"status": str(opb_refresh)}
         if opb_refresh['status'] not in ('ok', 'skipped'):
             logger.warning("[Pipeline V2] L4 OPB pre-plan replay %s; plan uses booked evidence only: %s",
                            opb_refresh['status'], opb_refresh.get('failed_dates') or opb_refresh.get('reason'))
+            recommend_advisories.append(f"opb_pre_plan_replay:{opb_refresh['status']}")
         if opb_refresh.get('rejected_dates'):
             logger.warning("[Pipeline V2] L4 OPB replay rejected (input digest mismatch, terminal): %s",
                            opb_refresh['rejected_dates'])
@@ -2840,8 +2848,15 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         atomic_recommendation_result=atomic_recommendation,
         query=LEARNING_D1_CLIENT.query,
         writer=LEARNING_D1_CLIENT.batch_execute,
+        paper_query=PAPER_D1_CLIENT.query,
+        paper_writer=PAPER_D1_CLIENT.batch_execute,
         run_allocation=apply_sparse_tangent_allocation,
     )
+    if (isinstance(paired_nav_collection, dict)
+            and (paired_nav_collection.get('learning_projection') or {}).get('status') == 'deferred_to_outbox'):
+        recommend_advisories.append(
+            f"learning_outbox:allocation_context_projection_deferred:{paired_nav_collection.get('snapshot_id', '')[:12]}"
+        )
     logger.info('[Pipeline V2] recommend_allocation_and_seal seconds=%.3f',
         time.perf_counter() - allocation_phase_started)
     if distribution_policy is not None:
@@ -2964,6 +2979,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "pipeline_allocator_history_context": allocator_history,
         "l4_pending_plan": l4_pending_plan,
         "dated_formal_publication": publication_recovery,
+        **({"opb_pre_plan_replay": opb_pre_plan_replay} if opb_pre_plan_replay is not None else {}),
+        **({"errors": recommend_advisories} if recommend_advisories else {}),
     }
 
 
@@ -3103,6 +3120,8 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
             'seed_count': len(prediction_seed_symbols), 'successful_count': len(successful_prediction_symbols)},
             sort_keys=True))
     nav_observations = []
+    learning_write_statuses: list[dict[str, Any]] = []
+    write_d1_advisories: list[str] = []
     from services.active8_nav_execution import pending_execution_receipt
     expected_nav_execution = pending_execution_receipt(state['predictions'])
     nav_context = ((state.get('pipeline_modal_serving_context') or {}).get('serving_manifest') or {}).get('active8_nav_inference')
@@ -3111,16 +3130,48 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
     if expected_nav_execution is not None:
         if expected_nav_execution != state.get('nav_inference_receipt'):
             raise ValueError('active8_nav_execution_state_mismatch')
-    stale_predictions_deleted = prune_predictions_outside_universe(list(stock_id_map.values()), run_date)
+    producer_run_id = str(state.get("producer_run_id") or f"daily:{run_date}")
     probability_table = _load_r33_probability_table(state)
+    serving_results: list[dict[str, Any]] = []
+    # Wei AQ-1 Option A': write_predictions_to_d1 writes authoritative serving ensemble rows to
+    # Paper D1 FIRST (fail-closed, readback + active8_nav_execution timing gate), then persists
+    # Learning D1 evidence projection (prune + insert together; defer to GCS outbox on failure).
+    predictions_written = write_predictions_to_d1(
+        state['predictions'],
+        stock_id_map,
+        run_date,
+        probability_table=probability_table,
+        paper_query=PAPER_D1_CLIENT.query,
+        paper_writer=PAPER_D1_CLIENT.batch_execute,
+        execution_sink=nav_observations.append if expected_nav_execution is not None else None,
+        serving_result_sink=serving_results.append,
+        allow_outbox_defer=True,
+        producer_run_id=producer_run_id,
+        prune_stock_ids=list(stock_id_map.values()),
+        write_status_sink=learning_write_statuses.append,
+    )
     if expected_nav_execution is not None:
-        predictions_written = write_predictions_to_d1(state['predictions'], stock_id_map, run_date,
-            execution_sink=nav_observations.append, probability_table=probability_table)
-        if len(nav_observations) != 1 or nav_observations[0].get('readback_verified') is not True:
+        if (
+            len(nav_observations) != 1
+            or nav_observations[0].get('readback_verified') is not True
+            or nav_observations[0].get('observation_scope') != 'paper_serving_authority'
+        ):
             raise ValueError('active8_nav_execution_readback_missing')
-    else:
-        predictions_written = write_predictions_to_d1(state['predictions'], stock_id_map, run_date,
-                                                      probability_table=probability_table)
+    serving_predictions_result = serving_results[0] if serving_results else None
+    predictions_write_status = learning_write_statuses[0] if learning_write_statuses else {
+        "status": "written",
+        "predictions_persistence": "learning",
+        "learning_execution_readback": "not_applicable",
+        "learning_nav_observation": None,
+        "stale_predictions_deleted": 0,
+    }
+    stale_predictions_deleted = int(predictions_write_status.get("stale_predictions_deleted") or 0)
+    predictions_persistence = str(predictions_write_status.get("predictions_persistence") or "learning")
+    if predictions_persistence == "outbox":
+        err_info = predictions_write_status.get("error") or {}
+        write_d1_advisories.append(
+            f"learning_outbox:predictions_deferred:{err_info.get('error_type', 'unknown')}"
+        )
     layer3_audit_rows = write_layer3_formal_gate_audit(
         predictions=state["predictions"],
         recommendations=state.get("final_recommendations") or [],
@@ -3248,7 +3299,24 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
 
     metrics = {
         "predictions_written": predictions_written,
+        **(
+            {
+                "serving_predictions_count": serving_predictions_result["count"],
+                "serving_predictions_checksum": serving_predictions_result["checksum"],
+                "predictions_persistence": predictions_persistence,
+            }
+            if serving_predictions_result is not None
+            else {}
+        ),
+        "predictions_write": predictions_write_status,
         **({'active8_nav_execution': nav_observations[0]} if nav_observations else {}),
+        **(
+            {'active8_nav_execution_learning': predictions_write_status.get('learning_nav_observation')
+             or {'status': 'deferred', 'learning_execution_readback': predictions_write_status.get('learning_execution_readback')}}
+            if expected_nav_execution is not None
+            else {}
+        ),
+        **({'opb_pre_plan_replay': state['opb_pre_plan_replay']} if state.get('opb_pre_plan_replay') is not None else {}),
         "active8_action_authority": action_authority,
         "active8_observation_only": observation_only,
         "layer3_formal_gate_audit_rows": layer3_audit_rows,
@@ -3300,7 +3368,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         metrics['rfs_sparse_comparison'] = await asyncio.to_thread(
             observe_safely, state['l4_pending_plan'], state['paired_nav_collection']['snapshot_id'])
     logger.info(f"[Pipeline V2] write_d1 done: {metrics}")
-    return {"metrics": metrics}
+    return {"metrics": metrics, **({"errors": write_d1_advisories} if write_d1_advisories else {})}
 
 
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
@@ -5319,7 +5387,12 @@ def _merge_pipeline_state_update(state: PipelineStateV2, update: dict | None) ->
         state["errors"] = list(state.get("errors") or []) + list(errors)
 
 
-PIPELINE_ADVISORY_ERROR_PREFIXES = ("llm_reasons:", "persona_opinions:")
+PIPELINE_ADVISORY_ERROR_PREFIXES = (
+    "llm_reasons:",
+    "persona_opinions:",
+    "opb_pre_plan_replay:",
+    "learning_outbox:",
+)
 
 
 def classify_pipeline_terminal_errors(errors: Any) -> dict[str, list[str]]:
@@ -5601,6 +5674,28 @@ def _spawn_pipeline_prediction_bundle_from_artifact(modal_payload: dict[str, Any
 # Public runner
 # ??????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????????
 
+async def _best_effort_drain_learning_outbox(state: PipelineStateV2) -> None:
+    """Evening-chain drain hook: replay any pending Learning outbox entries without blocking serving."""
+    if not os.environ.get("GCS_BUCKET_NAME", "").strip():
+        return
+    try:
+        from services.learning_write_outbox import drain_pending
+
+        summary = await asyncio.to_thread(
+            drain_pending,
+            learning_query=LEARNING_D1_CLIENT.query,
+            learning_writer=LEARNING_D1_CLIENT.batch_execute,
+        )
+        state.setdefault("metrics", {})["learning_outbox_drain"] = summary
+        if summary.get("advisories"):
+            state.setdefault("errors", []).extend(summary["advisories"])
+        if summary.get("drained_count") or summary.get("failed_count"):
+            logger.info("[Pipeline V2] Evening learning outbox drain: %s", summary)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[Pipeline V2] Evening learning outbox drain failed (non-blocking): %s", exc)
+        state.setdefault("errors", []).append(f"learning_outbox:evening_drain_error:{type(exc).__name__}")
+
+
 async def run_pipeline_v2(run_date: str = "", producer_run_id: str = "") -> dict:
     """
     Execute the full pipeline V2.
@@ -5628,6 +5723,7 @@ async def run_pipeline_v2(run_date: str = "", producer_run_id: str = "") -> dict
 
     graph = get_graph()
     try:
+        await _best_effort_drain_learning_outbox(initial_state)
         # No checkpointer ??no config needed
         from services.premarket_pipeline import enabled as premarket_enabled, seal_l3, l3_handoff_result
         if premarket_enabled():
@@ -5765,6 +5861,7 @@ async def run_pipeline_v2_until_modal_prediction_spawn(run_date: str = "", produ
     }
     t0 = asyncio.get_event_loop().time()
     try:
+        await _best_effort_drain_learning_outbox(state)
         from services.pipeline_runtime_preflight import verify_pipeline_runtime
         state['metrics']['runtime_preflight'] = await verify_pipeline_runtime()
         await _run_pipeline_nodes(state, [node_load_inputs])

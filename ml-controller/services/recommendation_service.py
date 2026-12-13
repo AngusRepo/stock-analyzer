@@ -93,6 +93,7 @@ OPS_D1_CLIENT = client_for_domain(D1DataDomain.OPS)
 PREDICTIONS_D1_CLIENT = client_for_domain(D1DataDomain.LEARNING)
 LEARNING_LABELS_D1_CLIENT = client_for_domain(D1DataDomain.LEARNING)
 MARKET_D1_CLIENT = client_for_domain(D1DataDomain.MARKET)
+PAPER_D1_CLIENT = client_for_domain(D1DataDomain.PAPER)
 
 D1_IN_CLAUSE_CHUNK_SIZE = 80
 FORMAL_ML_CONTINUITY_ADMISSION_CONTRACT_VERSION = "formal-ml-buy-continuity-admission-v2"
@@ -4586,26 +4587,322 @@ def apply_sparse_tangent_allocation(
 # D1 writers
 # ?????????????????????????????????????????????????????????????????????????????
 
+def _build_ensemble_serving_row(symbol: str, stock_id: int, data: dict) -> tuple[dict[str, Any] | None, str, str, str | None, str, int]:
+    """Build sanitized ensemble payload and price levels shared by Paper serving and Learning projection."""
+    feature_version = _require_prediction_feature_version(str(symbol), data)
+    sanitized_count = 0
+    authority = data.get("active8_action_authority")
+    observation_only = (
+        isinstance(authority, dict)
+        and authority.get("schema_version") == "active8-action-authority-v1"
+        and authority.get("mode") == "evidence_only_no_action"
+        and authority.get("buy_authorized") is False
+        and authority.get("production_effect") is False
+    )
+    ev2 = data.get("ensemble_v2")
+    if observation_only:
+        if ev2 is not None:
+            raise ValueError(f"active8_evidence_only_ensemble_must_be_absent:{symbol}")
+        ev2 = {}
+        ev2_signal = "NO_SIGNAL"
+        ev2_signal_source = "active8_evidence_only_no_promoted_ensemble"
+    else:
+        if not isinstance(ev2, dict) or not ev2.get("signal"):
+            raise ValueError(f"active8_ensemble_evidence_required:{symbol}")
+        ev2_signal = str(ev2["signal"])
+        ev2_signal_source = ev2.get("signal_source") or "active8_ensemble_artifact"
+    raw_signal = ev2_signal
+    if raw_signal == "NO_SIGNAL":
+        trade_signal = None
+    elif _is_formal_buy_signal(raw_signal):
+        trade_signal = "buy"
+    elif "SELL" in raw_signal:
+        trade_signal = "sell"
+    else:
+        trade_signal = "hold"
+
+    forecast_payload, replaced = _sanitize_non_finite({
+        "signal": raw_signal,
+        "base_evidence_signal": data.get("signal"),
+        "ensemble_v2": ev2,
+        "nav_inference_execution": data.get('nav_inference_execution'),
+        "signal_source": ev2_signal_source,
+        "alpha_context": data.get("alpha_context"),
+        "alpha_allocation": data.get("alpha_allocation"),
+        "l4_alpha_ev": data.get("l4_alpha_ev") or data.get("alpha_ev") or data.get("alpha_ev_prediction"),
+        "core_ml_evidence": data.get("core_ml_evidence") or data.get("core_ml_gate"),
+        "core_ml_gate": data.get("core_ml_gate") or data.get("core_ml_evidence"),
+        "core_family_vote": data.get("core_family_vote"),
+        "gnn": data.get("gnn"),
+        "timesfm": data.get("timesfm"),
+        "timesfm_sidecar": _timesfm_sidecar_payload(data),
+        "state_space_overlays": _state_space_overlay_payload(data),
+        "formal_layer3_blockers": data.get("formal_layer3_blockers"),
+        "formal_layer3_contract": data.get("formal_layer3_contract"),
+        "model_score_lineage": _ensemble_row_score_lineage(data.get("model_score_lineage")),
+        "pipeline_recovery_lineage": data.get("pipeline_recovery_lineage"),
+        "feature_schema": data.get("feature_schema"),
+        "feature_count": data.get("feature_count"),
+        "feature_version": data.get("feature_version"),
+        "models": data.get("models"),
+        "forecasts": data.get("forecasts"),
+        "arf_features": data.get("arf_features"),
+        "dispersion_diagnostics": data.get("dispersion_diagnostics"),
+        "stock_meta": _enrich_stock_meta_with_segment_policy(data.get("stock_meta")),
+    })
+    sanitized_count += replaced
+    forecast_data = json.dumps(forecast_payload, ensure_ascii=False)
+    entry_price, replaced = _sanitize_non_finite(data.get("entry_price"))
+    sanitized_count += replaced
+    stop_loss, replaced = _sanitize_non_finite(data.get("stop_loss"))
+    sanitized_count += replaced
+    target1, replaced = _sanitize_non_finite(data.get("target1"))
+    sanitized_count += replaced
+    target2, replaced = _sanitize_non_finite(data.get("target2"))
+    sanitized_count += replaced
+
+    ensemble_row = None if observation_only else {
+        "stock_id": int(stock_id),
+        "entry_price": entry_price,
+        "stop_loss": stop_loss,
+        "target1": target1,
+        "target2": target2,
+        "forecast_data": forecast_data,
+        "ev2": ev2,
+    }
+    return ensemble_row, feature_version, raw_signal, trade_signal, forecast_data, sanitized_count
+
+
+def serving_predictions_checksum(rows: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 aligned bit-for-bit with Worker premarketPublicationReceipt.ts."""
+    from services.premarket_pipeline import worker_digest
+
+    canonical = [
+        {
+            "stock_id": int(row["stock_id"]),
+            "entry_price": row.get("entry_price"),
+            "stop_loss": row.get("stop_loss"),
+            "target1": row.get("target1"),
+            "target2": row.get("target2"),
+            "forecast_data": str(row["forecast_data"]),
+        }
+        for row in sorted(rows, key=lambda item: int(item["stock_id"]))
+    ]
+    return worker_digest(canonical)
+
+
+def write_serving_predictions_to_paper(
+    *,
+    predictions: dict[str, dict],
+    stock_id_map: dict[str, int],
+    run_date: str,
+    producer_run_id: str,
+    paper_query: Callable[[str, list[Any]], list[dict]] | None = None,
+    paper_writer: Callable[[list[tuple[str, list[Any]]]], dict] | None = None,
+    execution_sink: Callable[[dict], None] | None = None,
+) -> dict[str, Any]:
+    """Write authoritative ensemble rows to Paper `premarket_serving_predictions_v1` and verify readback.
+
+    Fail-closed (Wei AQ-1 Option A'): any Paper write, readback, checksum, or
+    `active8_nav_execution` timing/checksum failure raises before plan publication.
+    """
+    from services.active8_nav_execution import pending_execution_receipt, read_serving_execution
+
+    if not run_date or not producer_run_id:
+        raise ValueError("premarket_serving_predictions_identity_missing")
+    nav_execution = pending_execution_receipt(predictions)
+    if nav_execution is not None and nav_execution["run_date"] != run_date:
+        raise ValueError("active8_nav_execution_write_date_mismatch")
+
+    p_query = paper_query or PAPER_D1_CLIENT.query
+    p_writer = paper_writer or PAPER_D1_CLIENT.batch_execute
+
+    expected_rows: list[dict[str, Any]] = []
+    for symbol, data in predictions.items():
+        if data.get("error"):
+            continue
+        stock_id = stock_id_map.get(symbol)
+        if not stock_id:
+            continue
+        ensemble_row, *_ = _build_ensemble_serving_row(symbol, int(stock_id), data)
+        if ensemble_row is not None:
+            expected_rows.append(ensemble_row)
+
+    if not expected_rows:
+        return {
+            "count": 0,
+            "checksum": serving_predictions_checksum([]),
+            "generated_at_by_stock": {},
+            "nav_observation": None,
+        }
+
+    expected_rows.sort(key=lambda item: int(item["stock_id"]))
+    expected_checksum = serving_predictions_checksum(expected_rows)
+    execution_checksum = nav_execution["execution_checksum"] if nav_execution is not None else None
+    safe_ids = sorted({int(r["stock_id"]) for r in expected_rows})
+
+    existing_paper = p_query(
+        "SELECT stock_id FROM premarket_serving_predictions_v1 WHERE prediction_date=?",
+        [run_date],
+    )
+    stale_ids = sorted({
+        int(r["stock_id"])
+        for r in (existing_paper or [])
+        if r.get("stock_id") is not None and int(r["stock_id"]) not in safe_ids
+    })
+
+    statements: list[tuple[str, list[Any]]] = []
+    for chunk in _chunked(stale_ids):
+        placeholders = ",".join("?" for _ in chunk)
+        statements.append((
+            f"DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date=? AND stock_id IN ({placeholders})",
+            [run_date, *chunk],
+        ))
+    upsert_sql = (
+        "INSERT INTO premarket_serving_predictions_v1("
+        "prediction_date,stock_id,producer_run_id,model_name,"
+        "entry_price,stop_loss,target1,target2,forecast_data,execution_checksum"
+        ") VALUES(?,?,?,'ensemble',?,?,?,?,?,?) "
+        "ON CONFLICT(prediction_date,stock_id) DO UPDATE SET "
+        "producer_run_id=excluded.producer_run_id,"
+        "model_name=excluded.model_name,"
+        "entry_price=excluded.entry_price,"
+        "stop_loss=excluded.stop_loss,"
+        "target1=excluded.target1,"
+        "target2=excluded.target2,"
+        "forecast_data=excluded.forecast_data,"
+        "execution_checksum=excluded.execution_checksum,"
+        "generated_at=CURRENT_TIMESTAMP"
+    )
+    for row in expected_rows:
+        statements.append((
+            upsert_sql,
+            [
+                run_date,
+                int(row["stock_id"]),
+                producer_run_id,
+                row["entry_price"],
+                row["stop_loss"],
+                row["target1"],
+                row["target2"],
+                row["forecast_data"],
+                execution_checksum,
+            ],
+        ))
+
+    ack = p_writer(statements)
+    if (
+        not isinstance(ack, dict)
+        or type(ack.get("success_count")) is not int
+        or type(ack.get("error_count")) is not int
+        or ack["success_count"] != len(statements)
+        or ack["error_count"] != 0
+        or ack.get("partial_failure")
+    ):
+        raise RuntimeError("premarket_serving_predictions_paper_write_incomplete")
+
+    readback = p_query(
+        "SELECT stock_id, model_name, entry_price, stop_loss, target1, target2, "
+        "forecast_data, execution_checksum, generated_at "
+        "FROM premarket_serving_predictions_v1 "
+        "WHERE prediction_date=? AND producer_run_id=? ORDER BY stock_id",
+        [run_date, producer_run_id],
+    )
+    if (
+        len(readback) != len(expected_rows)
+        or any(r.get("model_name") != "ensemble" for r in readback)
+        or serving_predictions_checksum(readback) != expected_checksum
+    ):
+        raise RuntimeError("premarket_serving_predictions_paper_readback_mismatch")
+
+    generated_at_by_stock = {
+        int(row["stock_id"]): str(row["generated_at"])
+        for row in readback
+    }
+    if any(not ts.strip() for ts in generated_at_by_stock.values()):
+        raise RuntimeError("premarket_serving_predictions_generated_at_missing")
+
+    nav_observation = None
+    if nav_execution is not None:
+        nav_observation = read_serving_execution(query=p_query, receipt=nav_execution)
+        if nav_observation.get("readback_verified") is not True:
+            raise ValueError("active8_nav_execution_paper_readback_failed")
+        if execution_sink is not None:
+            execution_sink(nav_observation)
+
+    logger.info(
+        "[recommendation_service] Wrote & verified %d serving ensemble rows in Paper D1 checksum=%s",
+        len(readback),
+        expected_checksum[:12],
+    )
+    return {
+        "count": len(readback),
+        "checksum": expected_checksum,
+        "generated_at_by_stock": generated_at_by_stock,
+        "nav_observation": nav_observation,
+    }
+
+
 def write_predictions_to_d1(
     predictions: dict[str, dict],
     stock_id_map: dict[str, int],
     run_date: str | None = None,
     *, execution_sink: Callable[[dict], None] | None = None,
     probability_table: dict | None = None,
+    generated_at_by_stock: dict[int, str] | None = None,
+    allow_outbox_defer: bool = False,
+    producer_run_id: str | None = None,
+    prune_stock_ids: list[int] | None = None,
+    outbox_client=None,
+    write_status_sink: Callable[[dict[str, Any]], None] | None = None,
+    paper_query: Callable[[str, list], list[dict[str, Any]]] | None = None,
+    paper_writer: Callable[[list[tuple[str, list[Any]]]], Any] | None = None,
+    serving_result_sink: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """
     Write predictions table.
     predictions: {symbol: ml_result}
     stock_id_map: {symbol: stock_id} from active stocks
 
-    Returns count written.
+    When paper_query and paper_writer are supplied (Wei AQ-1 Option A'), writes and
+    verifies Paper D1 premarket_serving_predictions_v1 FIRST (fail-closed), then
+    persists Learning D1 evidence projection (deferring to GCS outbox on failure when
+    allow_outbox_defer=True).
     """
     from services.active8_nav_execution import pending_execution_receipt, read_execution
+    from services.learning_write_outbox import (
+        INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL,
+        classify_learning_write_error,
+        enqueue_predictions,
+    )
     from services.r33_probability_table import probability_for_view
     nav_execution = pending_execution_receipt(predictions)
     if nav_execution is not None and nav_execution['run_date'] != run_date:
         raise ValueError('active8_nav_execution_write_date_mismatch')
+    paper_authority_written = False
+    if paper_query is not None or paper_writer is not None:
+        if paper_query is None or paper_writer is None:
+            raise ValueError('paper_serving_predictions_client_incomplete')
+        if not run_date or not producer_run_id:
+            raise ValueError('paper_serving_predictions_identity_missing')
+        serving_result = write_serving_predictions_to_paper(
+            predictions=predictions,
+            stock_id_map=stock_id_map,
+            run_date=run_date,
+            producer_run_id=producer_run_id,
+            paper_query=paper_query,
+            paper_writer=paper_writer,
+            execution_sink=execution_sink,
+        )
+        paper_authority_written = True
+        if serving_result_sink is not None:
+            serving_result_sink(serving_result)
+        generated_at_by_stock = serving_result["generated_at_by_stock"]
+    use_explicit_ts = generated_at_by_stock is not None or allow_outbox_defer
+    fallback_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     statements: list[tuple[str, list[Any]]] = []
+    outbox_rows: list[dict[str, Any]] = []
+    delete_stock_ids: list[int] = []
     inserted_rows = 0
     for symbol, data in predictions.items():
         if data.get("error"):
@@ -4613,9 +4910,8 @@ def write_predictions_to_d1(
         stock_id = stock_id_map.get(symbol)
         if not stock_id:
             continue
-        feature_version = _require_prediction_feature_version(str(symbol), data)
-        sanitized_count = 0
-        skipped_model_rows: list[str] = []
+        stock_id = int(stock_id)
+        delete_stock_ids.append(stock_id)
         authority = data.get("active8_action_authority")
         observation_only = (
             isinstance(authority, dict)
@@ -4624,73 +4920,20 @@ def write_predictions_to_d1(
             and authority.get("buy_authorized") is False
             and authority.get("production_effect") is False
         )
-        ev2 = data.get("ensemble_v2")
-        if observation_only:
-            if ev2 is not None:
-                raise ValueError(f"active8_evidence_only_ensemble_must_be_absent:{symbol}")
-            ev2 = {}
-            ev2_signal = "NO_SIGNAL"
-            ev2_signal_source = "active8_evidence_only_no_promoted_ensemble"
-        else:
-            if not isinstance(ev2, dict) or not ev2.get("signal"):
-                raise ValueError(f"active8_ensemble_evidence_required:{symbol}")
-            ev2_signal = str(ev2["signal"])
-            ev2_signal_source = ev2.get("signal_source") or "active8_ensemble_artifact"
-        raw_signal = ev2_signal
-        if raw_signal == "NO_SIGNAL":
-            trade_signal = None
-        elif _is_formal_buy_signal(raw_signal):
-            trade_signal = "buy"
-        elif "SELL" in raw_signal:
-            trade_signal = "sell"
-        else:
-            trade_signal = "hold"
-
-        forecast_payload, replaced = _sanitize_non_finite({
-            "signal": raw_signal,
-            "base_evidence_signal": data.get("signal"),
-            "ensemble_v2": ev2,
-            "nav_inference_execution": data.get('nav_inference_execution'),
-            "signal_source": ev2_signal_source,
-            "alpha_context": data.get("alpha_context"),
-            "alpha_allocation": data.get("alpha_allocation"),
-            "l4_alpha_ev": data.get("l4_alpha_ev") or data.get("alpha_ev") or data.get("alpha_ev_prediction"),
-            "core_ml_evidence": data.get("core_ml_evidence") or data.get("core_ml_gate"),
-            "core_ml_gate": data.get("core_ml_gate") or data.get("core_ml_evidence"),
-            "core_family_vote": data.get("core_family_vote"),
-            "gnn": data.get("gnn"),
-            "timesfm": data.get("timesfm"),
-            "timesfm_sidecar": _timesfm_sidecar_payload(data),
-            "state_space_overlays": _state_space_overlay_payload(data),
-            "formal_layer3_blockers": data.get("formal_layer3_blockers"),
-            "formal_layer3_contract": data.get("formal_layer3_contract"),
-            "model_score_lineage": _ensemble_row_score_lineage(data.get("model_score_lineage")),
-            "pipeline_recovery_lineage": data.get("pipeline_recovery_lineage"),
-            "feature_schema": data.get("feature_schema"),
-            "feature_count": data.get("feature_count"),
-            "feature_version": data.get("feature_version"),
-            "models": data.get("models"),
-            "forecasts": data.get("forecasts"),
-            "arf_features": data.get("arf_features"),
-            "dispersion_diagnostics": data.get("dispersion_diagnostics"),
-            "stock_meta": _enrich_stock_meta_with_segment_policy(data.get("stock_meta")),
-        })
-        sanitized_count += replaced
-        forecast_data = json.dumps(forecast_payload, ensure_ascii=False)
-        # data["confidence"] is the base-evidence placeholder (ml-service
-        # predict_stock_v2 / R33 serving inputs always send 0.0); the Active-8
-        # ensemble owns confidence in ensemble_v2. A placeholder is not a measured
-        # direction accuracy, so it is never stored (NEW-1030-16). The ensemble row stores
-        # the R33 cohort's P(excess > round trip | score) when its probability table is
-        # bound (r33_probability_table, NEW-1030-16-FU), otherwise NULL.
-        entry_price, replaced = _sanitize_non_finite(data.get("entry_price"))
-        sanitized_count += replaced
-        stop_loss, replaced = _sanitize_non_finite(data.get("stop_loss"))
-        sanitized_count += replaced
-        target1, replaced = _sanitize_non_finite(data.get("target1"))
-        sanitized_count += replaced
-        target2, replaced = _sanitize_non_finite(data.get("target2"))
-        sanitized_count += replaced
+        ensemble_row, feature_version, raw_signal, trade_signal, forecast_data, sanitized_count = (
+            _build_ensemble_serving_row(symbol, stock_id, data)
+        )
+        skipped_model_rows: list[str] = []
+        ev2 = ensemble_row["ev2"] if ensemble_row is not None else {}
+        entry_price = ensemble_row["entry_price"] if ensemble_row is not None else _sanitize_non_finite(data.get("entry_price"))[0]
+        stop_loss = ensemble_row["stop_loss"] if ensemble_row is not None else _sanitize_non_finite(data.get("stop_loss"))[0]
+        target1 = ensemble_row["target1"] if ensemble_row is not None else _sanitize_non_finite(data.get("target1"))[0]
+        target2 = ensemble_row["target2"] if ensemble_row is not None else _sanitize_non_finite(data.get("target2"))[0]
+        row_generated_at = (
+            (generated_at_by_stock or {}).get(stock_id) or fallback_ts
+            if use_explicit_ts
+            else None
+        )
 
         delete_date_sql, delete_date_params = _prediction_delete_date_expr(run_date)
         # H2: delete stale before insert
@@ -4705,23 +4948,62 @@ def write_predictions_to_d1(
             [stock_id, *delete_date_params],
         ))
         if not observation_only:
-            statements.append((
-                INSERT_PREDICTIONS_SQL,
-                [
-                    stock_id,
-                    run_date,
-                    14,
-                    probability_for_view(probability_table, ev2),   # direction_accuracy
-                    forecast_data,
-                    entry_price,
-                    stop_loss,
-                    target1,
-                    target2,
-                    trade_signal,
-                    feature_version,
-                    raw_signal,
-                ],
-            ))
+            dir_acc = probability_for_view(probability_table, ev2)
+            if use_explicit_ts:
+                statements.append((
+                    INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL,
+                    [
+                        stock_id,
+                        "ensemble",
+                        row_generated_at,
+                        run_date,
+                        14,
+                        dir_acc,
+                        forecast_data,
+                        entry_price,
+                        stop_loss,
+                        target1,
+                        target2,
+                        trade_signal,
+                        feature_version,
+                        raw_signal,
+                    ],
+                ))
+            else:
+                statements.append((
+                    INSERT_PREDICTIONS_SQL,
+                    [
+                        stock_id,
+                        run_date,
+                        14,
+                        dir_acc,   # direction_accuracy
+                        forecast_data,
+                        entry_price,
+                        stop_loss,
+                        target1,
+                        target2,
+                        trade_signal,
+                        feature_version,
+                        raw_signal,
+                    ],
+                ))
+            if allow_outbox_defer:
+                outbox_rows.append({
+                    "stock_id": stock_id,
+                    "model_name": "ensemble",
+                    "generated_at": row_generated_at,
+                    "prediction_date": run_date,
+                    "horizon": 14,
+                    "direction_accuracy": dir_acc,
+                    "forecast_data": forecast_data,
+                    "entry_price": entry_price,
+                    "stop_loss": stop_loss,
+                    "target1": target1,
+                    "target2": target2,
+                    "trade_signal": trade_signal,
+                    "feature_version": feature_version,
+                    "signal_raw": raw_signal,
+                })
             inserted_rows += 1
 
         # 2026-04-19 ML_POOL Stage 2: per-model rows for weekly IC tracking.
@@ -4818,25 +5100,61 @@ def write_predictions_to_d1(
                 per_model_payload,
                 ensure_ascii=False,
             )
-            # Use INSERT with explicit model_name override (INSERT_PREDICTIONS_SQL
-            # hardcodes 'ensemble'; build a parallel SQL for per-model name).
-            statements.append((
-                _build_per_model_insert_sql(),
-                [
-                    stock_id, model_name,
-                    run_date,
-                    14,                     # horizon
-                    safe_model_score,       # direction_accuracy = rank_score
-                    per_model_forecast,
-                    entry_price,
-                    stop_loss,
-                    target1,
-                    target2,
-                    trade_signal,
-                    feature_version,
-                    raw_signal,
-                ],
-            ))
+            if use_explicit_ts:
+                statements.append((
+                    INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL,
+                    [
+                        stock_id, model_name, row_generated_at,
+                        run_date,
+                        14,
+                        safe_model_score,
+                        per_model_forecast,
+                        entry_price,
+                        stop_loss,
+                        target1,
+                        target2,
+                        trade_signal,
+                        feature_version,
+                        raw_signal,
+                    ],
+                ))
+            else:
+                # Use INSERT with explicit model_name override (INSERT_PREDICTIONS_SQL
+                # hardcodes 'ensemble'; build a parallel SQL for per-model name).
+                statements.append((
+                    _build_per_model_insert_sql(),
+                    [
+                        stock_id, model_name,
+                        run_date,
+                        14,                     # horizon
+                        safe_model_score,       # direction_accuracy = rank_score
+                        per_model_forecast,
+                        entry_price,
+                        stop_loss,
+                        target1,
+                        target2,
+                        trade_signal,
+                        feature_version,
+                        raw_signal,
+                    ],
+                ))
+            if allow_outbox_defer:
+                outbox_rows.append({
+                    "stock_id": stock_id,
+                    "model_name": model_name,
+                    "generated_at": row_generated_at,
+                    "prediction_date": run_date,
+                    "horizon": 14,
+                    "direction_accuracy": safe_model_score,
+                    "forecast_data": per_model_forecast,
+                    "entry_price": entry_price,
+                    "stop_loss": stop_loss,
+                    "target1": target1,
+                    "target2": target2,
+                    "trade_signal": trade_signal,
+                    "feature_version": feature_version,
+                    "signal_raw": raw_signal,
+                })
             inserted_rows += 1
         if sanitized_count or skipped_model_rows:
             logger.warning(
@@ -4848,6 +5166,62 @@ def write_predictions_to_d1(
 
     if not statements:
         return 0
+    if allow_outbox_defer:
+        if not run_date or not producer_run_id:
+            raise ValueError("learning_outbox_predictions_identity_missing")
+        try:
+            stale_deleted = (
+                prune_predictions_outside_universe(prune_stock_ids, run_date)
+                if prune_stock_ids is not None
+                else 0
+            )
+            _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
+            learning_observation = None
+            if nav_execution is not None:
+                learning_observation = read_execution(query=_predictions_query, receipt=nav_execution)
+                if execution_sink is not None and not paper_authority_written:
+                    execution_sink(learning_observation)
+            if write_status_sink is not None:
+                write_status_sink({
+                    "status": "written",
+                    "predictions_persistence": "learning",
+                    "learning_execution_readback": "verified" if nav_execution is not None else "not_applicable",
+                    "learning_nav_observation": learning_observation,
+                    "rows_written": inserted_rows,
+                    "stale_predictions_deleted": stale_deleted,
+                })
+            logger.info(f"[recommendation_service] Wrote {inserted_rows} prediction rows to Learning D1 (incl. per-model)")
+            return inserted_rows
+        except Exception as learning_exc:  # noqa: BLE001
+            outbox_receipt = enqueue_predictions(
+                prediction_date=run_date,
+                producer_run_id=producer_run_id,
+                prune_stock_ids=prune_stock_ids if prune_stock_ids is not None else delete_stock_ids,
+                delete_stock_ids=delete_stock_ids,
+                rows=outbox_rows,
+                nav_execution_receipt=nav_execution,
+                error=learning_exc,
+                client=outbox_client,
+            )
+            if write_status_sink is not None:
+                write_status_sink({
+                    "status": "deferred_to_outbox",
+                    "predictions_persistence": "outbox",
+                    "learning_execution_readback": "deferred" if nav_execution is not None else "not_applicable",
+                    "learning_nav_observation": None,
+                    "outbox": outbox_receipt,
+                    "error": classify_learning_write_error(learning_exc),
+                    "rows_deferred": inserted_rows,
+                    "stale_predictions_deleted": 0,
+                })
+            logger.warning(
+                "[recommendation_service] Learning D1 predictions write failed; deferred %d rows to GCS outbox=%s error=%s",
+                inserted_rows,
+                outbox_receipt["gcs_uri"],
+                learning_exc,
+            )
+            return inserted_rows
+
     _predictions_batch_execute(_compact_prediction_statements(statements, run_date))
     if nav_execution is not None:
         observation = read_execution(query=_predictions_query, receipt=nav_execution)
@@ -5301,9 +5675,13 @@ def _per_model_signal_payload(pred: dict, model_name: str) -> dict[str, Any]:
 
 def _compact_prediction_statements(statements: list[tuple[str, list[Any]]], run_date: str | None) -> list[tuple[str, list[Any]]]:
     """M2: shared per-run values move to one R2 contract; readers hydrate byte-exact rows."""
+    from services.learning_write_outbox import INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL
     from services.predictions_run_contract import apply_run_contract
     return apply_run_contract(statements, run_date, insert_columns={
-        INSERT_PREDICTIONS_SQL: 4, _build_per_model_insert_sql(): 5})
+        INSERT_PREDICTIONS_SQL: 4,
+        _build_per_model_insert_sql(): 5,
+        INSERT_PREDICTION_EXPLICIT_TIMESTAMP_SQL: 6,
+    })
 
 
 def _build_per_model_insert_sql() -> str:

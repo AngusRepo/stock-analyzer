@@ -37,7 +37,9 @@ function fixture(head:string=P1123) {
   const add=(p:ReturnType<typeof plan>,activated=1,snapshot=id('c'))=>{
     sql.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json) VALUES(?,?,?,?,?,?,?)')
       .run(p.plan_id,1,p.signal_date,p.policy_identity,activated,snapshot,JSON.stringify(p))
-    sql.prepare('INSERT OR IGNORE INTO paired_nav_frozen_manifests_v1 VALUES(?)').run(snapshot)
+    sql.prepare(`INSERT INTO allocation_context_manifests_v1(snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,cold_locator,payload_bytes,part_count,prospective,frozen_at)
+      VALUES(?,?,?,'allocation_context',?,?,128,1,1,'2026-11-24T00:00:00Z') ON CONFLICT(snapshot_id) DO NOTHING`)
+      .run(snapshot,p.signal_date,`run:${p.signal_date}`,id('f'),`paired-nav-cold/v1/${id('f')}.json.gz`)
   }
   add(plan(P1119,'2026-11-19',null));add(plan(P1120,'2026-11-20',P1119));add(plan(P1123,'2026-11-23',P1120));add(plan(P1124,'2026-11-24',P1123))
   sql.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(head)

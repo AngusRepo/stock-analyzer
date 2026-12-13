@@ -170,83 +170,29 @@ def get_gcs_batch_cache_stats() -> dict[str, int]:
     return dict(_BLOB_CACHE_STATS)
 
 
-def download_existing_blobs(
-    bucket: Any,
-    keys: list[str],
-    *,
-    max_workers: int = 4,
-    use_cache: bool = True,
-) -> list[tuple[str, bytes | None]]:
-    """Download GCS objects concurrently and return `(key, bytes | None)`.
-
-    `None` means the object is missing. Other errors are raised because training
-    should fail loudly instead of silently using partial data.
-    """
-    if not keys:
-        return []
-
-    unique_keys = list(dict.fromkeys(keys))
-    workers = max(1, min(int(max_workers or 4), len(unique_keys) or 1, 8))
-
-    def load_one(key: str) -> tuple[str, bytes | None]:
-        blob = bucket.blob(key)
-        if not blob.exists():
-            return key, None
-        blob.reload()
-        _add_stat("metadata_checks")
-        generation = str(getattr(blob, "generation", "") or "")
-        if not generation:
-            raise RuntimeError(f"gcs_blob_generation_missing:{key}")
-        expected_size = int(getattr(blob, "size", 0) or 0)
-        identity = _blob_identity(bucket, key, generation)
-        cache_key = json.dumps(identity, sort_keys=True, separators=(",", ":"))
-        if use_cache and cache_key in _BLOB_BYTES_CACHE:
-            raw = _BLOB_BYTES_CACHE[cache_key]
-            if len(raw) == expected_size:
-                _add_stat("hits")
-                _add_stat("memory_hits")
-                return key, raw
-        if use_cache:
-            raw = _read_disk_cache(identity, expected_size)
-            if raw is not None:
-                _BLOB_BYTES_CACHE[cache_key] = raw
-                return key, raw
-        _add_stat("misses")
-        raw = blob.download_as_bytes(if_generation_match=int(generation))
-        if len(raw) != expected_size:
-            raise RuntimeError(f"gcs_blob_size_mismatch:{key}:{len(raw)}:{expected_size}")
-        _add_stat("gcs_downloads")
-        _add_stat("gcs_download_bytes", len(raw))
-        if use_cache:
-            _BLOB_BYTES_CACHE[cache_key] = raw
-            _write_disk_cache(identity, raw)
-        return key, raw
-
-    loaded: dict[str, bytes | None] = {}
-    if unique_keys:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(load_one, key): key for key in unique_keys}
-            for future in as_completed(futures):
-                key, data = future.result()
-                loaded[key] = data
-    return [(key, loaded.get(key)) for key in keys]
-
-
 def _load_one_existing_blob(
     bucket: Any,
     key: str,
     *,
     use_disk_cache: bool = True,
     memory_cache: bool = False,
+    expected_generation: str | None = None,
+    recorded_generations: dict[str, str] | None = None,
 ) -> tuple[str, bytes | None]:
     blob = bucket.blob(key)
     if not blob.exists():
+        if expected_generation is not None:
+            raise RuntimeError(f"prep_batch_generation_changed:{key}:{expected_generation}->missing")
         return key, None
     blob.reload()
     _add_stat("metadata_checks")
     generation = str(getattr(blob, "generation", "") or "")
     if not generation:
         raise RuntimeError(f"gcs_blob_generation_missing:{key}")
+    if expected_generation is not None and generation != str(expected_generation):
+        raise RuntimeError(f"prep_batch_generation_changed:{key}:{expected_generation}->{generation}")
+    if recorded_generations is not None:
+        recorded_generations[key] = generation
     expected_size = int(getattr(blob, "size", 0) or 0)
     identity = _blob_identity(bucket, key, generation)
     cache_key = json.dumps(identity, sort_keys=True, separators=(",", ":"))
@@ -275,43 +221,97 @@ def _load_one_existing_blob(
     return key, raw
 
 
+def download_existing_blobs(
+    bucket: Any,
+    keys: list[str],
+    *,
+    max_workers: int = 4,
+    use_cache: bool = True,
+) -> list[tuple[str, bytes | None]]:
+    """Download GCS objects concurrently and return `(key, bytes | None)`.
+
+    `None` means the object is missing. Other errors are raised because training
+    should fail loudly instead of silently using partial data.
+    """
+    if not keys:
+        return []
+
+    unique_keys = list(dict.fromkeys(keys))
+    workers = max(1, min(int(max_workers or 4), len(unique_keys) or 1, 8))
+
+    loaded: dict[str, bytes | None] = {}
+    if unique_keys:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(
+                    _load_one_existing_blob,
+                    bucket,
+                    key,
+                    use_disk_cache=use_cache,
+                    memory_cache=use_cache,
+                ): key
+                for key in unique_keys
+            }
+            for future in as_completed(futures):
+                key, data = future.result()
+                loaded[key] = data
+    return [(key, loaded.get(key)) for key in keys]
+
+
 def iter_existing_blobs(
     bucket: Any,
     keys: list[str],
     *,
     lookahead: int = 2,
     memory_cache: bool = False,
+    expected_generations: dict[str, str] | None = None,
+    recorded_generations: dict[str, str] | None = None,
 ) -> Iterator[tuple[str, bytes | None]]:
     """Yield `(key, bytes | None)` in `keys` order with bounded lookahead and disk-only caching.
 
     Uses the generation-bound disk cache (`STOCKVISION_GCS_BATCH_CACHE_DIR`) when configured,
     and avoids writing `_BLOB_BYTES_CACHE` when `memory_cache=False` (default) so callers do not
-    retain raw compressed `.npz` bytes across training stages.
+    retain raw compressed `.npz` bytes across training stages. When `expected_generations` is
+    supplied, raises `RuntimeError("prep_batch_generation_changed:...")` if any object's live GCS
+    generation differs from its recorded first-pass generation.
     """
     if not keys:
         return
     window = max(1, min(int(lookahead or 2), len(keys), 8))
     if window == 1:
         for key in keys:
-            yield _load_one_existing_blob(bucket, key, use_disk_cache=True, memory_cache=memory_cache)
+            exp_gen = expected_generations.get(key) if expected_generations else None
+            yield _load_one_existing_blob(
+                bucket,
+                key,
+                use_disk_cache=True,
+                memory_cache=memory_cache,
+                expected_generation=exp_gen,
+                recorded_generations=recorded_generations,
+            )
         return
     with ThreadPoolExecutor(max_workers=window) as executor:
         pending: deque = deque()
         key_iter = iter(keys)
+
+        def _submit(next_key: str):
+            exp_gen = expected_generations.get(next_key) if expected_generations else None
+            return executor.submit(
+                _load_one_existing_blob,
+                bucket,
+                next_key,
+                use_disk_cache=True,
+                memory_cache=memory_cache,
+                expected_generation=exp_gen,
+                recorded_generations=recorded_generations,
+            )
+
         for _ in range(window):
             try:
                 next_key = next(key_iter)
             except StopIteration:
                 break
-            pending.append(
-                executor.submit(
-                    _load_one_existing_blob,
-                    bucket,
-                    next_key,
-                    use_disk_cache=True,
-                    memory_cache=memory_cache,
-                )
-            )
+            pending.append(_submit(next_key))
         while pending:
             future = pending.popleft()
             result = future.result()
@@ -320,15 +320,7 @@ def iter_existing_blobs(
             except StopIteration:
                 next_key = None
             if next_key is not None:
-                pending.append(
-                    executor.submit(
-                        _load_one_existing_blob,
-                        bucket,
-                        next_key,
-                        use_disk_cache=True,
-                        memory_cache=memory_cache,
-                    )
-                )
+                pending.append(_submit(next_key))
             yield result
 
 

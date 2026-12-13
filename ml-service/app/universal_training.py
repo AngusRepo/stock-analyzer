@@ -1023,14 +1023,28 @@ def prep_universal_batch_with_variants(req: UniversalPrepRequest, *, deadline: f
     return {**result, "pit_variants": variants}
 
 
-def _iter_prep_blobs(bucket, keys: list[str], *, lookahead: int = 2):
+def _iter_prep_blobs(
+    bucket,
+    keys: list[str],
+    *,
+    lookahead: int = 2,
+    expected_generations: dict[str, str] | None = None,
+    recorded_generations: dict[str, str] | None = None,
+):
     """Stream prep `.npz` blobs without writing `_BLOB_BYTES_CACHE` (A1).
 
     Falls back to module-level `download_existing_blobs` only when monkeypatched in tests.
     """
     if download_existing_blobs is not _default_download_existing_blobs:
         return download_existing_blobs(bucket, keys, max_workers=4)
-    return iter_existing_blobs(bucket, keys, lookahead=lookahead, memory_cache=False)
+    return iter_existing_blobs(
+        bucket,
+        keys,
+        lookahead=lookahead,
+        memory_cache=False,
+        expected_generations=expected_generations,
+        recorded_generations=recorded_generations,
+    )
 
 
 def _resolve_tree_feature_dtype(models_filter: list[str] | None, raw_dtype: np.dtype) -> np.dtype:
@@ -1048,6 +1062,63 @@ def _columnwise_nanmedian(arr: np.ndarray) -> np.ndarray:
     )
 
 
+def _stream_float64_columnwise_nanmedian(
+    bucket,
+    batch_keys: list[str],
+    *,
+    scope_mask: np.ndarray,
+    scope_all_true: bool,
+    keep_idx: list[int] | None,
+    total_rows: int,
+    n_selected_features: int,
+    expected_generations: dict[str, str] | None = None,
+    target_chunk_bytes: int = 1_200_000_000,
+) -> tuple[np.ndarray, int]:
+    """Compute exact float64 column-wise nanmedians via bounded-memory column chunks.
+
+    Preserves bit-exact float64 `feature_medians` even when ExtraTrees trains on float32 (A6),
+    without holding a full float64 matrix alongside float32 `X` or writing to container `/tmp`.
+    """
+    bytes_per_col = max(1, total_rows * 8)
+    chunk_cols = max(1, min(n_selected_features, target_chunk_bytes // bytes_per_col))
+    medians = np.empty(n_selected_features, dtype=float)
+    passes = 0
+    for col_start in range(0, n_selected_features, chunk_cols):
+        col_end = min(n_selected_features, col_start + chunk_cols)
+        width = col_end - col_start
+        src_cols = keep_idx[col_start:col_end] if keep_idx is not None else slice(col_start, col_end)
+        buf = np.empty((total_rows, width), dtype=np.float64)
+        raw_off = 0
+        out_off = 0
+        for key, raw in _iter_prep_blobs(
+            bucket,
+            batch_keys,
+            lookahead=1,
+            expected_generations=expected_generations,
+        ):
+            if raw is None:
+                raise ValueError(f"prep_batch_missing:{key}")
+            with np.load(io.BytesIO(raw), allow_pickle=True) as data:
+                bx = np.asarray(data["X"])
+            del raw
+            n_raw = len(bx)
+            if not scope_all_true:
+                bx = bx[scope_mask[raw_off : raw_off + n_raw]]
+            raw_off += n_raw
+            if len(bx):
+                buf[out_off : out_off + len(bx)] = bx[:, src_cols]
+                out_off += len(bx)
+            del bx
+        if out_off != total_rows:
+            raise ValueError(f"prep_stream_median_mismatch:{out_off}/{total_rows}")
+        chunk_medians = _columnwise_nanmedian(buf)
+        medians[col_start:col_end] = chunk_medians
+        del buf, chunk_medians
+        gc.collect()
+        passes += 1
+    return medians, passes
+
+
 def _stream_split_features(
     bucket,
     batch_keys: list[str],
@@ -1059,6 +1130,7 @@ def _stream_split_features(
     keep_idx: list[int] | None,
     n_selected_features: int,
     x_dtype: np.dtype,
+    expected_generations: dict[str, str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stream `X_train` and `X_test` directly from cached `.npz` batches without materializing full `X` (A3/A7)."""
     n_train = int(train_mask.sum())
@@ -1069,7 +1141,12 @@ def _stream_split_features(
     adm_off = 0
     tr_off = 0
     te_off = 0
-    for key, raw in _iter_prep_blobs(bucket, batch_keys, lookahead=1):
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=1,
+        expected_generations=expected_generations,
+    ):
         if raw is None:
             raise ValueError(f"prep_batch_missing:{key}")
         with np.load(io.BytesIO(raw), allow_pickle=True) as data:
@@ -1115,12 +1192,18 @@ def _stream_full_features(
     total_rows: int,
     n_selected_features: int,
     x_dtype: np.dtype,
+    expected_generations: dict[str, str] | None = None,
 ) -> np.ndarray:
     """Stream full admitted `X` directly into a single pre-allocated array (A3/A4/A7)."""
     X = np.empty((total_rows, n_selected_features), dtype=x_dtype)
     raw_off = 0
     out_off = 0
-    for key, raw in _iter_prep_blobs(bucket, batch_keys, lookahead=1):
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=1,
+        expected_generations=expected_generations,
+    ):
         if raw is None:
             raise ValueError(f"prep_batch_missing:{key}")
         with np.load(io.BytesIO(raw), allow_pickle=True) as data:
@@ -1178,14 +1261,20 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     all_X, all_y, all_target_returns, all_dates, all_missingness_rates = [], [], [], [], []
     all_symbols, all_markets, all_label_known_dates = [], [], []
     cache_before = get_gcs_batch_cache_stats()
-    gcs_io = {"prep_objects": 0, "prep_bytes": 0, "download_elapsed_s": 0.0}
+    gcs_io = {"prep_objects": 0, "prep_bytes": 0, "download_elapsed_s": 0.0, "stream_passes": 1}
     gcs_t0 = time.time()
     batch_keys = [f"{gcs_prefix}/prep/batch_{i}.npz" for i in range(req.batch_count)]
+    batch_generations: dict[str, str] = {}
     batches_loaded = 0
     archive_row_count = 0
     n_raw_features = 0
     raw_x_dtype: np.dtype | None = None
-    for key, raw in _iter_prep_blobs(bucket, batch_keys, lookahead=2):
+    for key, raw in _iter_prep_blobs(
+        bucket,
+        batch_keys,
+        lookahead=2,
+        recorded_generations=batch_generations,
+    ):
         if raw is None:
             raise ValueError(f"prep_batch_missing:{key}")
         gcs_io["prep_objects"] += 1
@@ -1198,12 +1287,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             if raw_x_dtype is None:
                 raw_x_dtype = bx.dtype
             if not stream_two_pass:
-                target_dtype = (
-                    _resolve_tree_feature_dtype(req.models_filter, bx.dtype)
-                    if research_arm is None and variant_challenger is None and market_conditioner is None
-                    else bx.dtype
-                )
-                all_X.append(bx.astype(target_dtype, copy=False) if bx.dtype != target_dtype else bx)
+                all_X.append(bx)
             del bx
             all_y.append(data["y"])
             if "target_returns" in data.files:
@@ -1498,7 +1582,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 keep_idx=keep_idx,
                 n_selected_features=n_selected_features,
                 x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
             )
+            gcs_io["stream_passes"] += 1
             del train_mask, test_mask
         else:
             X_train = X[train_idx]
@@ -1558,7 +1644,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 keep_idx=keep_idx,
                 n_selected_features=n_selected_features,
                 x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
             )
+            gcs_io["stream_passes"] += 1
             del train_mask, test_mask
         else:
             X_train, y_train, dates_train, X_test, y_test, dates_test = purged_train_test_split(
@@ -1761,7 +1849,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                     total_rows=total_rows,
                     n_selected_features=n_selected_features,
                     x_dtype=resolved_x_dtype,
+                    expected_generations=batch_generations,
                 )
+                gcs_io["stream_passes"] += 1
 
             # Nested diagnostics must not see the outer test or later prep rows.
             cpcv_X, cpcv_y, cpcv_dates = (
@@ -2048,18 +2138,27 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 total_rows=total_rows,
                 n_selected_features=n_selected_features,
                 x_dtype=resolved_x_dtype,
+                expected_generations=batch_generations,
             )
+            gcs_io["stream_passes"] += 1
 
-    try:
-        median_source = X if full_fit else X_train
-        medians_arr = _columnwise_nanmedian(median_source)
-        feature_medians = {
-            feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
-            for i in range(len(feature_names))
-        }
-    except Exception as med_err:
-        print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
-        feature_medians = {}
+    need_streamed_f64_medians = (
+        full_fit
+        and stream_two_pass
+        and resolved_x_dtype != (raw_x_dtype or np.dtype(np.float64))
+    )
+    feature_medians: dict[str, float] = {}
+    if not need_streamed_f64_medians:
+        try:
+            median_source = X if full_fit else X_train
+            medians_arr = _columnwise_nanmedian(median_source)
+            feature_medians = {
+                feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
+                for i in range(len(feature_names))
+            }
+        except Exception as med_err:
+            print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
+            feature_medians = {}
     prep_missingness_by_feature = {
         feature_names[i]: round(float(prep_missingness_rates[i]), 6)
         for i in range(min(len(feature_names), len(prep_missingness_rates)))
@@ -2075,6 +2174,34 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         deployment_fit["performed"] = True
         X = None
         gc.collect()
+    if need_streamed_f64_medians:
+        # Compute bit-exact float64 feature_medians AFTER releasing float32 X so peak RAM stays flat.
+        try:
+            medians_arr, med_passes = _stream_float64_columnwise_nanmedian(
+                bucket,
+                batch_keys,
+                scope_mask=scope_mask,
+                scope_all_true=scope_all_true,
+                keep_idx=keep_idx,
+                total_rows=total_rows,
+                n_selected_features=n_selected_features,
+                expected_generations=batch_generations,
+            )
+            gcs_io["stream_passes"] += med_passes
+            feature_medians = {
+                feature_names[i]: float(medians_arr[i]) if not np.isnan(medians_arr[i]) else 0.0
+                for i in range(len(feature_names))
+            }
+        except Exception as med_err:
+            if isinstance(med_err, RuntimeError) and "prep_batch_generation_changed" in str(med_err):
+                raise
+            print(f"[TrainUniversal] feature_medians compute failed: {med_err}")
+            feature_medians = {}
+    gcs_io["cache"] = diff_gcs_batch_cache_stats(cache_before, get_gcs_batch_cache_stats())
+    print(
+        f"[TrainUniversal] Prep I/O summary: stream_passes={gcs_io['stream_passes']} "
+        f"gcs_downloads={gcs_io['cache'].get('gcs_downloads', 0)}"
+    )
     fitted_rows = total_rows if deployment_fit else validation_train_rows
     manifest = build_training_run_manifest(
         run_id=training_run_id,

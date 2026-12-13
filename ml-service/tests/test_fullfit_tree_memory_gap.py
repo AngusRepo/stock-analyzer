@@ -208,7 +208,13 @@ def _reference_legacy_fit(
     if full_fit:
         final_model = _make()
         final_model.fit(X, y)
-    return oos_pred, final_model, len(X), len(X_train), len(X_test)
+    median_src = X if full_fit else X_train
+    ref_medians_arr = np.nanmedian(median_src, axis=0)
+    ref_medians = {
+        f"f_{i:03d}": float(ref_medians_arr[i]) if not np.isnan(ref_medians_arr[i]) else 0.0
+        for i in range(median_src.shape[1])
+    }
+    return oos_pred, final_model, len(X), len(X_train), len(X_test), ref_medians
 
 
 @pytest.mark.parametrize("scenario", ["fullfit_extratrees", "fullfit_lightgbm", "fold_both"])
@@ -225,17 +231,18 @@ def test_a1_a7_memory_cache_and_bit_exact_parity(monkeypatch, tmp_path, scenario
     # Pre-compute reference models before clearing arrays
     ref_models = {}
     ref_oos = {}
+    ref_medians = {}
     if scenario == "fullfit_extratrees":
-        ref_oos["ExtraTrees"], ref_models["ExtraTrees"], ref_rows, ref_tr, ref_te = _reference_legacy_fit(
-            arrays, model_name="ExtraTrees", full_fit=True
+        ref_oos["ExtraTrees"], ref_models["ExtraTrees"], ref_rows, ref_tr, ref_te, ref_medians["ExtraTrees"] = (
+            _reference_legacy_fit(arrays, model_name="ExtraTrees", full_fit=True)
         )
     elif scenario == "fullfit_lightgbm":
-        ref_oos["LightGBM"], ref_models["LightGBM"], ref_rows, ref_tr, ref_te = _reference_legacy_fit(
-            arrays, model_name="LightGBM", full_fit=True
+        ref_oos["LightGBM"], ref_models["LightGBM"], ref_rows, ref_tr, ref_te, ref_medians["LightGBM"] = (
+            _reference_legacy_fit(arrays, model_name="LightGBM", full_fit=True)
         )
     else:
         for m in ("ExtraTrees", "LightGBM"):
-            ref_oos[m], ref_models[m], ref_rows, ref_tr, ref_te = _reference_legacy_fit(
+            ref_oos[m], ref_models[m], ref_rows, ref_tr, ref_te, ref_medians[m] = _reference_legacy_fit(
                 arrays, model_name=m, full_fit=False, walk_forward=True
             )
     del arrays
@@ -345,6 +352,12 @@ def test_a1_a7_memory_cache_and_bit_exact_parity(monkeypatch, tmp_path, scenario
                 assert np.array_equal(t_act.tree_.feature, t_ref.tree_.feature), f"tree {idx} feature mismatch"
         else:
             assert actual_m.booster_.model_to_string() == ref_m.booster_.model_to_string()
+        # Metadata feature_medians must be bit-exact identical to float64 reference (必修 1)
+        meta_path = res["artifact_registrations"][m_name]["metadata_path"]
+        meta_doc = json.loads(bucket.objects[meta_path].decode("utf-8"))
+        assert meta_doc["feature_medians"] == ref_medians[m_name], (
+            f"{scenario} {m_name} feature_medians drifted from float64 reference"
+        )
 
     manifest = json.loads(bucket.objects[res["training_manifest_path"]].decode("utf-8"))
     assert manifest["dataset"]["rows"] == ref_rows
@@ -353,15 +366,17 @@ def test_a1_a7_memory_cache_and_bit_exact_parity(monkeypatch, tmp_path, scenario
     assert manifest["dataset"]["train_rows"] == (ref_rows if scenario.startswith("fullfit_") else ref_tr)
 
 
-def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path):
-    """When scope_mask excludes ~20% of rows, two-pass streaming still matches legacy bit-for-bit."""
-    pytest.importorskip("lightgbm")
+@pytest.mark.parametrize("model_name", ["ExtraTrees", "LightGBM"])
+def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path, model_name):
+    """When scope_mask excludes ~20% of rows, two-pass streaming still matches legacy bit-for-bit (incl. medians)."""
+    if model_name == "LightGBM":
+        pytest.importorskip("lightgbm")
     bucket, _, arrays, _ = _make_synthetic_23_batches(n_batches=5, rows_per_batch=400, n_features=20, seed=7)
     sig_max = "2026-03-20"
     known_max = "2026-03-25"
-    ref_oos, ref_m, ref_rows, ref_tr, ref_te = _reference_legacy_fit(
+    ref_oos, ref_m, ref_rows, ref_tr, ref_te, ref_medians = _reference_legacy_fit(
         arrays,
-        model_name="LightGBM",
+        model_name=model_name,
         full_fit=True,
         scope_signal_max=sig_max,
         scope_known_max=known_max,
@@ -375,7 +390,7 @@ def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path)
 
     req = UniversalTrainRequest(
         batch_count=5,
-        models_filter=["LightGBM"],
+        models_filter=[model_name],
         skip_feature_pool=True,
         skip_weekly_backup=True,
         disable_stale_prep_guard=True,
@@ -384,20 +399,102 @@ def test_a4_non_trivial_scope_mask_streaming_is_bit_exact(monkeypatch, tmp_path)
         run_date=known_max,
         signal_date_max=sig_max,
         label_known_at_max=known_max,
-        output_model_version="test-scope-195",
+        output_model_version=f"test-scope-195-{model_name.lower()}",
     )
     res = ut.train_universal_from_gcs(req)
     assert gcs_batch_io._BLOB_BYTES_CACHE == {}
     oos_npz = np.load(io.BytesIO(bucket.objects[res["oos_artifact"]["path"]]), allow_pickle=True)
     oos_names = [str(n) for n in oos_npz["model_names"].tolist()]
-    actual_pred = oos_npz["pred_matrix"][oos_names.index("LightGBM")]
-    assert np.array_equal(actual_pred, np.clip(np.asarray(ref_oos, dtype=float).reshape(-1), 0.0, 1.0))
-    actual_m = joblib.load(io.BytesIO(bucket.objects[res["artifact_registrations"]["LightGBM"]["gcs_path"]]))
-    assert actual_m.booster_.model_to_string() == ref_m.booster_.model_to_string()
+    actual_pred = oos_npz["pred_matrix"][oos_names.index(model_name)]
+    expected_clipped = np.clip(np.asarray(ref_oos, dtype=float).reshape(-1), 0.0, 1.0)
+    if model_name == "ExtraTrees":
+        assert float(np.max(np.abs(actual_pred - expected_clipped))) <= 1e-14
+        actual_m = joblib.load(io.BytesIO(bucket.objects[res["artifact_registrations"][model_name]["gcs_path"]]))
+        assert len(actual_m.estimators_) == len(ref_m.estimators_)
+        for t_act, t_ref in zip(actual_m.estimators_, ref_m.estimators_):
+            assert np.array_equal(t_act.tree_.threshold, t_ref.tree_.threshold)
+            assert np.array_equal(t_act.tree_.value, t_ref.tree_.value)
+            assert np.array_equal(t_act.tree_.feature, t_ref.tree_.feature)
+    else:
+        assert np.array_equal(actual_pred, expected_clipped)
+        actual_m = joblib.load(io.BytesIO(bucket.objects[res["artifact_registrations"][model_name]["gcs_path"]]))
+        assert actual_m.booster_.model_to_string() == ref_m.booster_.model_to_string()
+
+    meta_doc = json.loads(bucket.objects[res["artifact_registrations"][model_name]["metadata_path"]].decode("utf-8"))
+    assert meta_doc["feature_medians"] == ref_medians
+
     manifest = json.loads(bucket.objects[res["training_manifest_path"]].decode("utf-8"))
     assert manifest["dataset"]["rows"] == ref_rows
     assert manifest["dataset"]["validation_train_rows"] == ref_tr
     assert manifest["dataset"]["test_rows"] == ref_te
+
+
+def test_streamed_f64_medians_multi_chunk_exact(monkeypatch, tmp_path):
+    """Multi-chunk float64 median streaming produces bit-exact results identical to single-matrix nanmedian."""
+    bucket, batch_keys, arrays, _ = _make_synthetic_23_batches(n_batches=5, rows_per_batch=200, n_features=20, seed=11)
+    monkeypatch.setenv("STOCKVISION_GCS_BATCH_CACHE_DIR", str(tmp_path / "disk_cache"))
+    gcs_batch_io.clear_gcs_batch_cache()
+    gens: dict[str, str] = {}
+    for _ in ut._iter_prep_blobs(bucket, batch_keys, lookahead=2, recorded_generations=gens):
+        pass
+    # Force 4 chunks (5 cols each: 1000 rows * 8B * 5 = 40,000B)
+    medians, passes = ut._stream_float64_columnwise_nanmedian(
+        bucket,
+        batch_keys,
+        scope_mask=np.ones(len(arrays["X"]), dtype=bool),
+        scope_all_true=True,
+        keep_idx=None,
+        total_rows=len(arrays["X"]),
+        n_selected_features=20,
+        expected_generations=gens,
+        target_chunk_bytes=40_000,
+    )
+    assert passes == 4
+    expected = np.nanmedian(arrays["X"], axis=0)
+    assert np.array_equal(medians, expected)
+
+
+@pytest.mark.parametrize("bump_on_reload_call", [2, 3])
+def test_streaming_fails_closed_on_gcs_generation_change(monkeypatch, tmp_path, bump_on_reload_call):
+    """CR 必修 3: mutating a prep batch's GCS generation between streaming passes fails closed."""
+    bucket, _, _, _ = _make_synthetic_23_batches(n_batches=3, rows_per_batch=500, n_features=10, seed=19)
+    target_key = "universal/prep/batch_1.npz"
+    reload_counts = {target_key: 0}
+    orig_blob = bucket.blob
+
+    def _mutating_blob(key: str):
+        b = orig_blob(key)
+        if key == target_key:
+            orig_reload = b.reload
+
+            def _reload(**kw):
+                orig_reload(**kw)
+                reload_counts[target_key] += 1
+                if reload_counts[target_key] >= bump_on_reload_call:
+                    b.generation = 1765000000009999
+
+            b.reload = _reload
+        return b
+
+    bucket.blob = _mutating_blob  # type: ignore[method-assign]
+    monkeypatch.setenv("STOCKVISION_GCS_BATCH_CACHE_DIR", str(tmp_path / "disk_cache"))
+    monkeypatch.setattr(ut, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(ut, "collect_prep_lineage", lambda *a, **k: {"prep_batch_count": 3})
+    gcs_batch_io.clear_gcs_batch_cache()
+
+    req = UniversalTrainRequest(
+        batch_count=3,
+        models_filter=["ExtraTrees"],
+        skip_feature_pool=True,
+        skip_weekly_backup=True,
+        disable_stale_prep_guard=True,
+        enable_model_cpcv=False,
+        generation_mode="local_full_fit",
+        run_date="2026-04-20",
+        output_model_version="test-gen-drift-195",
+    )
+    with pytest.raises(RuntimeError, match=r"prep_batch_generation_changed:universal/prep/batch_1\.npz"):
+        ut.train_universal_from_gcs(req)
 
 
 def test_part_d_tabm_fullfit_caps_holdout_fit_while_refitting_all_rows(monkeypatch):

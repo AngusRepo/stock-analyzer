@@ -142,10 +142,22 @@ def dispatch_one(uri, *, jobs_client, client=None, now=None):
     claim.reload();claim.upload_from_string(owner.json_bytes(result),if_generation_match=claim.generation)
     return result
 
-def dispatch_day(trade_date, *, jobs_client, client=None, now=None):
+def dispatch_day(trade_date, *, jobs_client, client=None, now=None, learning_query=None, learning_writer=None):
     if date.fromisoformat(trade_date).isoformat()!=trade_date:raise ValueError('postclose_date_invalid')
     if _now(now)<datetime.fromisoformat(trade_date+'T13:30:00+08:00'):
         raise ValueError('postclose_before_market_close')
+    # Card #200 A2-6: drain any deferred Learning outbox entries before launching postclose research.
+    drain_summary = None
+    try:
+        from services.learning_write_outbox import drain_pending
+        drain_summary = drain_pending(
+            client=client,
+            learning_query=learning_query,
+            learning_writer=learning_writer,
+            now=_now(now),
+        )
+    except Exception as exc:  # noqa: BLE001
+        drain_summary = {'status': 'error', 'error': f'{type(exc).__name__}:{exc}', 'drained_count': 0, 'failed_count': 0}
     b=owner.bucket(client);results=[]
     for blob in b.list_blobs(prefix=ROOT+trade_date+'/'):
         if not blob.name.endswith('/work.json'):continue
@@ -156,7 +168,8 @@ def dispatch_day(trade_date, *, jobs_client, client=None, now=None):
         results.append({'work_gcs_uri':uri,**result})
     return {'trade_date':trade_date,'status':'error' if any(r['status']=='error' for r in results) else
             'reconciliation_required' if any(r['status']=='reconciliation_required' for r in results) else
-            'dispatched' if results else 'no_published_work','results':results}
+            'dispatched' if results else 'no_published_work','results':results,
+            'learning_outbox_drain':drain_summary}
 
 
 def export_quiet_deadline(trade_date):

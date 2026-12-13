@@ -227,7 +227,7 @@ def publication_configuration(configuration, *, signal_date):
 
 
 def capture_strategy_context(*, selection, recommendation_context, signal_date, query, writer,
-                             formal_risk_context=None, capture_source=None, lookback):
+                             formal_risk_context=None, capture_source=None, lookback, outbox_client=None):
     """Freeze canonical risk for today's pool PLUS each private account's holdings."""
     from services.l4_distribution_context import worker_request
     from services.paired_nav_native_holdings import capture_native_holdings
@@ -243,7 +243,7 @@ def capture_strategy_context(*, selection, recommendation_context, signal_date, 
         raise ValueError('paired_nav_strategy_account_incomplete')
     checksums=[c['artifact']['payload_checksum'] for c in selection['candidates'] if c.get('strategy_bundle')]
     holdings=capture_native_holdings(signal_date=signal_date,definition_checksums=checksums,
-        query=query,writer=writer,owner='ensemble')
+        query=query,writer=writer,owner='ensemble',outbox_client=outbox_client)
     if any(d['status']!='ready' for d in holdings['definitions'].values()):
         raise ValueError('paired_nav_strategy_native_holdings_unavailable')
     symbols={p['symbol'] for p in account['holdings']}

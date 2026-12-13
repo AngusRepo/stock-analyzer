@@ -28,6 +28,7 @@ const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions'> = 
   'src/lib/adaptiveMetaPolicyReplayRunner.ts': 'pinned_only',
   'src/lib/allocatorEvDailyLifecycle.ts': 'pinned_only', // IS NOT NULL only
   'src/lib/allocatorEvFeatureArchive.ts': 'not_predictions', // allocator_ev_feature_snapshots.forecast_data
+  'src/lib/premarketPublicationReceipt.ts': 'not_predictions', // premarket_serving_predictions_v1.forecast_data (Paper serving authority, uncompacted)
   'src/types.ts': 'not_predictions',
 }
 const read = (path: string) => readFileSync(path, 'utf8')

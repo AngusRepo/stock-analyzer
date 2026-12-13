@@ -39,7 +39,8 @@ def _prediction_symbols(source, definition, arm):
 
 
 def capture_native_holdings(*, signal_date, definition_checksums, query, writer,
-                            paper_query=None, objects=None, account_id=1, now=None, owner="atomic_strategy"):
+                            paper_query=None, objects=None, account_id=1, now=None, owner="atomic_strategy",
+                            outbox_client=None):
     """Observe potential new-pair symbols; existing pairs retain their own state.
 
     The observation is a required-symbol superset, not a replacement account
@@ -87,13 +88,16 @@ def capture_native_holdings(*, signal_date, definition_checksums, query, writer,
                 packet = entry['execution']['payload']['content']
                 if packet['account_id'] != account_id:
                     raise ValueError('paired_native_holdings_account_mismatch')
+                journal_overlay = {}
                 materialize_staged_receipts(business_date=signal_date, pair_id=packet['pair_id'],
-                    query=query, writer=writer, now=clock)
+                    query=query, writer=writer, now=clock,
+                    overlay_out=journal_overlay, outbox_client=outbox_client)
                 if objects is None:
                     from services.paper_corporate_source import production_objects
                     objects = production_objects()
                 carry = read_native_carry(pair_id=packet['pair_id'], signal_date=signal_date,
-                    query=query, objects=objects, now=clock, holdings_only=True)
+                    query=query, objects=objects, now=clock, holdings_only=True,
+                    journal_overlay=journal_overlay)
                 if carry is None or carry['reference']['execution_snapshot_id'] != entry['execution']['manifest']['snapshot_id']:
                     raise ValueError('paired_native_holdings_registration_changed')
                 for arm in ARMS:

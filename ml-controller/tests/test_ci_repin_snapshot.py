@@ -321,6 +321,23 @@ def test_r10_and_r11_drift_reread_ignores_only_observed_at_on_d1_post(tmp_path: 
         snap_mod.verify_no_drift(snapshot, deps_drift)
     assert excinfo.value.code == 'live_drift_during_repin'
 
+    # S3: error detail must NOT expose raw KV account/namespace ID
+    kv_url = 'https://api.cloudflare.com/client/v4/accounts/SECRET_ACCT_999/storage/kv/namespaces/SECRET_NS_888/values/k'
+    kv_snap = {
+        'worker_host': WORKER_HOST,
+        'controller_host': CONTROLLER_HOST,
+        'http': {f'http:GET:{kv_url}': {'status': 200, 'headers': {}, 'body_b64': _b64(b'old')}},
+        'gcloud': {},
+    }
+    deps_kv_drift = snap_mod.SnapshotDeps(
+        http_fetch=lambda _m, _u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(b'new')},
+    )
+    with pytest.raises(snap_mod.SnapshotError) as exc_kv:
+        snap_mod.verify_no_drift(kv_snap, deps_kv_drift)
+    assert exc_kv.value.code == 'live_drift_during_repin'
+    assert 'SECRET_ACCT_999' not in str(exc_kv.value)
+    assert 'SECRET_NS_888' not in str(exc_kv.value)
+
 
 def test_r12_record_rejects_nonzero_account_mutations_in_context(tmp_path: Path) -> None:
     repo = _make_min_git_repo(tmp_path)
@@ -510,15 +527,23 @@ def _valid_updated_manifests(live_sha: str) -> tuple[dict[str, Any], dict[str, A
 
 def test_miss_whitelist_refuses_disallowed_targets_and_enforces_max_5_rounds(tmp_path: Path) -> None:
     snap_dict = json.loads(_write_snapshot(tmp_path).read_text(encoding='utf-8'))
-    # Disallowed misses
+    # Disallowed misses (incl. CR S2: arbitrary worker path, KV .. traversal, dangerous gcloud flags)
     assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': 'https://evil.example.com/x'}, snap_dict) is False
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': f'https://{WORKER_HOST}/api/admin/arbitrary'}, snap_dict) is False
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': f'https://{CONTROLLER_HOST}/internal/dump'}, snap_dict) is False
     assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': 'https://api.cloudflare.com/client/v4/accounts/other/storage/kv/namespaces/ns-test-1/values/k'}, snap_dict) is False
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': 'https://api.cloudflare.com/client/v4/accounts/acct-test-1/storage/kv/namespaces/ns-test-1/values/../../other'}, snap_dict) is False
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': 'https://api.cloudflare.com/client/v4/accounts/acct-test-1/storage/kv/namespaces/ns-test-1/values/%2e%2e/other'}, snap_dict) is False
     assert snap_mod.is_miss_allowed({'kind': 'gcloud', 'argv': ['storage', 'cp', 'a', 'b']}, snap_dict) is False
-    # Allowed misses
+    assert snap_mod.is_miss_allowed({'kind': 'gcloud', 'argv': ['run', 'jobs', 'list', '--flags-file=/etc/passwd']}, snap_dict) is False
+    assert snap_mod.is_miss_allowed({'kind': 'gcloud', 'argv': ['run', 'jobs', 'list', '--impersonate-service-account=evil@p.iam']}, snap_dict) is False
+    # Allowed misses (CR S2 strict paths + safe flags)
     assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': 'https://api.cloudflare.com/client/v4/accounts/acct-test-1/storage/kv/namespaces/ns-test-1/values/trading%3Aconfig'}, snap_dict) is True
-    assert snap_mod.is_miss_allowed({'kind': 'gcloud', 'argv': ['run', 'jobs', 'list', '--region=asia-east1']}, snap_dict) is True
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': f'https://{WORKER_HOST}/api/admin/config?fresh=1'}, snap_dict) is True
+    assert snap_mod.is_miss_allowed({'kind': 'http', 'method': 'GET', 'url': f'https://{CONTROLLER_HOST}/health'}, snap_dict) is True
+    assert snap_mod.is_miss_allowed({'kind': 'gcloud', 'argv': ['run', 'jobs', 'list', '--region=asia-east1', '--format=json']}, snap_dict) is True
 
-    # Orchestrator: disallowed miss -> replay_miss_not_allowed
+    # Orchestrator: disallowed miss -> replay_miss_not_allowed (and sentinel NOT leaked in error detail)
     repo = _make_min_git_repo(tmp_path)
     live_sha = _git(repo, 'rev-parse', 'HEAD')
     auth_dir = tmp_path / 'auth'
@@ -539,16 +564,18 @@ def test_miss_whitelist_refuses_disallowed_targets_and_enforces_max_5_rounds(tmp
         )
 
     def bad_miss_sandbox(_cmd, env, _cwd):
-        Path(env['REPIN_MISS_OUT']).write_text(json.dumps({'kind': 'http', 'method': 'GET', 'url': 'https://evil.example.com/steal'}), encoding='utf-8')
+        Path(env['REPIN_MISS_OUT']).write_text(json.dumps({'kind': 'http', 'method': 'GET', 'url': 'https://evil.example.com/EXFIL_MISS_SENTINEL'}), encoding='utf-8')
         return subprocess.CompletedProcess([], 75, stdout='', stderr='miss')
 
     with pytest.raises(snap_mod.SnapshotError) as exc1:
         snap_mod.run_orchestrator(
             pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
             release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / 'run-bad-miss',
+            expect_bundle_sha256='a' * 64,
             use_linux_isolation=False, deps=make_deps(bad_miss_sandbox),
         )
     assert exc1.value.code == 'replay_miss_not_allowed:http'
+    assert 'EXFIL_MISS_SENTINEL' not in str(exc1.value)
 
     # 6th allowed miss -> replay_miss_limit
     counter = {'n': 0}
@@ -556,7 +583,7 @@ def test_miss_whitelist_refuses_disallowed_targets_and_enforces_max_5_rounds(tmp
     def loop_miss_sandbox(_cmd, env, _cwd):
         counter['n'] += 1
         Path(env['REPIN_MISS_OUT']).write_text(
-            json.dumps({'kind': 'http', 'method': 'GET', 'url': f'https://{WORKER_HOST}/api/read/{counter["n"]}'}),
+            json.dumps({'kind': 'http', 'method': 'GET', 'url': f'https://{WORKER_HOST}/api/admin/config?round={counter["n"]}'}),
             encoding='utf-8',
         )
         return subprocess.CompletedProcess([], 75, stdout='', stderr='miss')
@@ -565,6 +592,7 @@ def test_miss_whitelist_refuses_disallowed_targets_and_enforces_max_5_rounds(tmp
         snap_mod.run_orchestrator(
             pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
             release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / 'run-limit',
+            expect_bundle_sha256='a' * 64,
             use_linux_isolation=False, deps=make_deps(loop_miss_sandbox),
         )
     assert exc2.value.code == 'replay_miss_limit'
@@ -648,23 +676,27 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
         # Simulate user does not exist yet on `id -u repin-sandbox` so `useradd` runs too
         if argv == ['id', '-u', snap_mod.SANDBOX_USER]:
             return subprocess.CompletedProcess(argv, 1, stdout='', stderr='no such user')
+        # Simulate pgrep returning rc=1 (zero lingering processes)
+        if argv == ['pgrep', '-u', snap_mod.SANDBOX_USER]:
+            return subprocess.CompletedProcess(argv, 1, stdout='', stderr='')
         return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
 
     behavior, source_manifest = _valid_updated_manifests(live_sha)
-    sandbox_out_paths: list[Path] = []
+    captured_cmds: list[list[str]] = []
+    manifest_inodes_before_commit: dict[str, int] = {}
 
     def fake_sandbox(cmd: list[str], env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
-        # Extract --out argument passed to repin_release.py prepare
+        captured_cmds.append(list(cmd))
         out_idx = cmd.index('--out') + 1
         round_out = Path(cmd[out_idx])
-        sandbox_out_paths.append(round_out)
-        # round_out must NOT pre-exist so repin_release.py run_preflight passes out_already_exists
         assert not round_out.exists()
         assert round_out.parent.is_dir()
         assert Path(env['REPIN_MISS_OUT']).parent.is_dir()
         round_out.mkdir(parents=True)
         (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
         (repo / SOURCE_REL).write_text(json.dumps(source_manifest, indent=2) + '\n', encoding='utf-8')
+        for rel in admission.MANIFEST_PATHS:
+            manifest_inodes_before_commit[rel] = (repo / rel).stat().st_ino
         (round_out / 'repin-summary.json').write_text(
             json.dumps({
                 'release_id': RELEASE_ID,
@@ -700,10 +732,22 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
         release_id=RELEASE_ID,
         review=REVIEW_REL,
         out_dir=out_dir,
+        expect_bundle_sha256='a' * 64,
         use_linux_isolation=True,
         deps=deps,
     )
     assert res['status'] == 'ok'
+    # F3: verify namespace flags (--net --pid --fork --kill-child --mount-proc --mount) + tmpfs /run + setpriv
+    assert len(captured_cmds) == 1
+    for flag in ('--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--mount'):
+        assert flag in captured_cmds[0]
+    assert any('tmpfs /run' in tok and 'setpriv' in tok for tok in captured_cmds[0])
+    # F3: verify pkill + pgrep cleanup ran after sandbox
+    assert ['sudo', 'pkill', '-KILL', '-u', snap_mod.SANDBOX_USER] in perm_calls
+    assert ['pgrep', '-u', snap_mod.SANDBOX_USER] in perm_calls
+    # F3 TOCTOU: verify fresh inodes were written before git add/commit
+    for rel in admission.MANIFEST_PATHS:
+        assert (repo / rel).stat().st_ino != manifest_inodes_before_commit[rel]
     assert ['sudo', 'useradd', '-M', '-r', snap_mod.SANDBOX_USER] in perm_calls
     assert ['sudo', 'chgrp', snap_mod.SANDBOX_USER, str((out_dir / 'snapshot.json').resolve())] in perm_calls
     assert (out_dir / 'snapshot.json').stat().st_mode & 0o777 == 0o640
@@ -714,6 +758,161 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
     assert chown_to_sandbox in perm_calls
     assert chown_restore in perm_calls
     assert perm_calls.index(chown_to_sandbox) < perm_calls.index(chown_restore)
+
+
+def test_f2_exfil_summary_trailer_injection_and_stderr_blocked(tmp_path: Path) -> None:
+    repo = _make_min_git_repo(tmp_path)
+    live_sha = _git(repo, 'rev-parse', 'HEAD')
+    head_before = live_sha
+    auth_dir = tmp_path / 'auth'
+    auth_dir.mkdir()
+    (auth_dir / 'authorization.txt').write_bytes(AUTH_TEXT.encode('utf-8'))
+    (auth_dir / 'approval.json').write_text(json.dumps({'run_id': '303', 'run_attempt': '1'}), encoding='utf-8')
+    svc_json = _make_service_json(live_sha)
+    ok_ctx = _make_context_body()
+    behavior, source_manifest = _valid_updated_manifests(live_sha)
+    sentinel = 'SECRET_PROD_TRADING_CONFIG_MARKER_XYZ'
+
+    def run_with_summary_override(summary_override: dict[str, Any], out_name: str):
+        def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            round_out = Path(cmd[cmd.index('--out') + 1])
+            round_out.mkdir(parents=True)
+            (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
+            (repo / SOURCE_REL).write_text(json.dumps(source_manifest, indent=2) + '\n', encoding='utf-8')
+            base_summary = {
+                'release_id': RELEASE_ID,
+                'live': live_sha,
+                'live_step': 0,
+                'prior_key': admission.GRANT_PREFIX + 'repin-20261212',
+                'new_key': admission.GRANT_PREFIX + RELEASE_ID,
+                'policy_keys': [],
+                'bundle_sha256': 'a' * 64,
+                'grant_bytes': 1234,
+                'authorization_sha256': hashlib.sha256(AUTH_TEXT.encode('utf-8')).hexdigest(),
+                'cloud_writes': 0,
+                'checks': {'mode': True},
+            }
+            base_summary.update(summary_override)
+            (round_out / 'repin-summary.json').write_text(json.dumps(base_summary), encoding='utf-8')
+            return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+
+        deps = snap_mod.SnapshotDeps(
+            http_fetch=lambda m, u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(ok_ctx if m == 'POST' else b'{}')},
+            gcloud_exec=lambda argv: {'returncode': 0, 'stdout_b64': _b64(svc_json if argv[:3] == ['run', 'services', 'describe'] else b'{"spec":{}}')},
+            controller_runs_active=lambda: [],
+            fetch_prior_native=lambda _s, d: d,
+            run_sandbox=fake_sb,
+        )
+        return snap_mod.run_orchestrator(
+            pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
+            release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / out_name,
+            expect_bundle_sha256='a' * 64, use_linux_isolation=False, deps=deps,
+        )
+
+    # 1. Malicious string in prior_key, policy_keys, grant_bytes, check ID -> summary_field_not_allowed:*
+    for field_name, bad_val in (
+        ('prior_key', sentinel),
+        ('policy_keys', [sentinel]),
+        ('grant_bytes', sentinel),
+        ('checks', {sentinel: True}),
+    ):
+        with pytest.raises(snap_mod.SnapshotError) as exc:
+            run_with_summary_override({field_name: bad_val}, f'out-bad-{field_name}')
+        assert exc.value.code == f'summary_field_not_allowed:{field_name}'
+        assert sentinel not in str(exc.value)
+        assert not (tmp_path / f'out-bad-{field_name}' / 'summary.md').exists()
+        assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # 2. Newline trailer injection in bundle_sha256 -> rejected before commit
+    with pytest.raises(snap_mod.SnapshotError) as exc_tr:
+        run_with_summary_override({'bundle_sha256': 'a' * 64 + '\nInjected-Trailer: evil'}, 'out-bad-trailer')
+    assert exc_tr.value.code == 'summary_field_not_allowed:bundle_sha256'
+    assert 'Injected-Trailer' not in str(exc_tr.value)
+    assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # 3. A exit 76 / 1 with sentinel in stderr -> sentinel NEVER appears in SnapshotError
+    def exfil_stderr_sb(rc_code: int):
+        def _fn(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, rc_code, stdout='', stderr=f'leak={sentinel}')
+        return _fn
+
+    for rc_code, want_code in ((76, 'replay_write_refused'), (1, 'sandbox_prepare_failed')):
+        deps = snap_mod.SnapshotDeps(
+            http_fetch=lambda m, u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(ok_ctx if m == 'POST' else b'{}')},
+            gcloud_exec=lambda argv: {'returncode': 0, 'stdout_b64': _b64(svc_json if argv[:3] == ['run', 'services', 'describe'] else b'{"spec":{}}')},
+            controller_runs_active=lambda: [],
+            fetch_prior_native=lambda _s, d: d,
+            run_sandbox=exfil_stderr_sb(rc_code),
+        )
+        with pytest.raises(snap_mod.SnapshotError) as exc_err:
+            snap_mod.run_orchestrator(
+                pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
+                release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / f'out-err-{rc_code}',
+                expect_bundle_sha256='a' * 64, use_linux_isolation=False, deps=deps,
+            )
+        assert exc_err.value.code == want_code
+        assert sentinel not in str(exc_err.value)
+
+
+def test_f3_leftover_sandbox_process_fails_closed(tmp_path: Path) -> None:
+    def fake_perm(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ['pgrep', '-u', snap_mod.SANDBOX_USER]:
+            return subprocess.CompletedProcess(argv, 0, stdout='99999\n', stderr='')
+        return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+
+    deps = snap_mod.SnapshotDeps(run_perm_cmd=fake_perm)
+    with pytest.raises(snap_mod.SnapshotError) as exc:
+        snap_mod._kill_and_verify_no_sandbox_procs(deps)
+    assert exc.value.code == 'sandbox_process_leftover'
+
+
+def test_f4_expanded_selftest_probes_and_fail_closed(tmp_path: Path) -> None:
+    captured_probe: list[str] = []
+
+    def ok_probe(argv: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        captured_probe.append(' '.join(argv))
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps({
+                'ip_connect_blocked': True,
+                'udp_dns_blocked': True,
+                'resolved_ipc_blocked': True,
+                'non_httpx_clients_blocked': True,
+                'creds_unreadable': True,
+                'proc_environ_unreadable': True,
+                'env_whitelist_only': True,
+            }) + '\n',
+            stderr='',
+        )
+
+    res = snap_mod.run_selftest(main_dir=ROOT, use_linux_isolation=False, run_cmd=ok_probe)
+    assert all(res.values())
+    probe_text = captured_probe[0]
+    assert '1.1.1.1' in probe_text
+    assert '127.0.0.53' in probe_text
+    assert '/run/systemd/resolve/io.systemd.Resolve' in probe_text
+    assert '/run/dbus/system_bus_socket' in probe_text
+    assert 'urllib.request' in probe_text
+
+    # Any single failed probe raises sandbox_not_isolated:<item>
+    def fail_resolved(argv: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps({
+                'ip_connect_blocked': True,
+                'udp_dns_blocked': True,
+                'resolved_ipc_blocked': False,
+                'non_httpx_clients_blocked': True,
+                'creds_unreadable': True,
+                'proc_environ_unreadable': True,
+                'env_whitelist_only': True,
+            }) + '\n',
+            stderr='',
+        )
+
+    with pytest.raises(snap_mod.SnapshotError) as exc:
+        snap_mod.run_selftest(main_dir=ROOT, use_linux_isolation=False, run_cmd=fail_resolved)
+    assert exc.value.code == 'sandbox_not_isolated:resolved_ipc_blocked'
 
 
 def test_sandbox_env_strips_all_blacklisted_keys_and_summary_has_no_leaks(tmp_path: Path) -> None:

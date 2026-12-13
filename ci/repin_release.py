@@ -895,21 +895,33 @@ def run_formal(
     return summary
 
 
-_PR_HEADER_KEY_RE = re.compile(r'^(Board|Release-Id|Review|Policy-Chain-Sha256):[ \t]*(.*)$', re.IGNORECASE)
+_PR_HEADER_KEY_RE = re.compile(r'^(Release-Id|Review|Policy-Chain-Sha256):[ \t]*(.*)$', re.IGNORECASE)
 _RELEASE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{5,90}$')
 _HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 _REPIN_TRAILER_RE = re.compile(r'^Repin-Approval-Run:[ \t]+([0-9]+(?:/[0-9]+)?)$')
 
 
+def _board_header_patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    board_dir = str((ROOT / 'ci' / 'board').resolve())
+    if board_dir not in sys.path:
+        sys.path.insert(0, board_dir)
+    import mark_live
+    return mark_live.BOARD_HEADER_LINE, mark_live.STANDALONE_BOARD_REF_LINE
+
+
 def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
     """Parse Release-Id / Review / optional Policy-Chain-Sha256 from PR opening header block.
 
-    Compatible with `ci/board/mark_live.py:146-172` (`Board:` header lines can appear before or
-    interleaved in the opening header block, stopping at the first blank line after headers start
-    or the first non-header line).
+    Directly imports `BOARD_HEADER_LINE` and `STANDALONE_BOARD_REF_LINE` from `ci/board/mark_live.py`
+    so every header form accepted by `mark_live` (`Board:`, `Board：`, `Board issue:`, standalone
+    `stockvision-board#N`) is skipped cleanly, and requires any Board line to precede
+    `Release-Id`/`Review`/`Policy-Chain-Sha256` (else `pr_fields_missing:board_header_order`) so
+    `mark_live._header_board_refs` never stops before reaching the Board header.
     """
+    board_header_re, standalone_board_re = _board_header_patterns()
     fields: dict[str, str] = {}
     started = False
+    seen_repin_field = False
     for raw in (body or '').splitlines():
         line = raw.strip()
         if not line:
@@ -917,13 +929,17 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
                 break
             continue
         started = True
+        if board_header_re.match(line) or standalone_board_re.match(line):
+            if seen_repin_field:
+                raise RepinError('pr_fields_missing:board_header_order')
+            continue
         match = _PR_HEADER_KEY_RE.match(line)
         if not match:
             break
+        seen_repin_field = True
         key = match.group(1).lower()
         val = match.group(2).strip()
-        if key != 'board':
-            fields[key] = val
+        fields[key] = val
 
     release_id = fields.get('release-id', '')
     if not release_id or not _RELEASE_ID_RE.fullmatch(release_id):

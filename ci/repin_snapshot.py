@@ -1,36 +1,46 @@
 """B orchestrator for sandboxed CI re-pin snapshot record / replay / selftest (Card #192 PR-1).
 
 Runs ONLY from `main/` with read-only credentials; NEVER imports PR code.
-PR code executes exclusively inside sandbox A (`repin-sandbox` uid, `unshare --net`, clean env
-allowlist, `ci/repin_replay/sitecustomize.py` + `ci/repin_replay/bin/gcloud`).
+PR code executes exclusively inside sandbox A (`repin-sandbox` uid, `unshare --net --pid
+--fork --kill-child --mount-proc --mount` with tmpfs over `/run`, clean env allowlist,
+`ci/repin_replay/sitecustomize.py` + `ci/repin_replay/bin/gcloud`).
 
-SA Decisions D1–D4 (2026-12-13):
+SA Decisions D1–D4 (2026-12-13) & CR r1 Hardening (F1–F7, S1–S6):
 - D1: Imports `READ_ONLY_POSTS` & `match_read_only_post_rule` from `ci/repin_replay/rules.py`
   so B's miss whitelist shares the single constant with `sitecustomize.py`.
 - D3: Checks `account_mutations == 0` & `schema_version == 'native-paper-source-context-v1'`
   when recording Worker context (else `replay_context_contract_invalid`); drift re-read masks
   ONLY `observed_at` on the D1 POST while comparing every other byte verbatim.
-- D4: Never records `gcloud secrets versions access` in the snapshot; passes a fresh per-run
-  random non-empty placeholder to sandbox A via `REPIN_SECRET_PLACEHOLDER`.
+- D4 / S1: Never records `gcloud secrets versions access` in the snapshot; passes a fresh
+  per-run random non-empty dummy placeholder to sandbox A via `REPIN_PLACEHOLDER_VALUE`.
+- F2: Strictly validates every summary field against B's trusted values and fixed check IDs,
+  requires `--expect-bundle-sha256` (HEX64), computes `expected_policy_keys` in B, and never
+  prints A's raw stderr/miss payload to public stdout/stderr.
+- F3: Runs A in PID+mount+net namespaces (`--kill-child`, tmpfs `/run`), kills & asserts zero
+  lingering `repin-sandbox` processes (`sandbox_process_leftover`), and eliminates manifest
+  TOCTOU via read-once in-memory validation -> `git checkout` -> atomic fresh-inode write.
+- F4: Expanded selftest verifies IP-literal TCP, UDP DNS (`127.0.0.53:53`), systemd-resolved &
+  D-Bus IPC, non-httpx clients (`urllib`/`requests`/raw `socket`/`python -I`), 0600 cred file,
+  `/proc` environ isolation, and env allowlist.
 """
 from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
-import secrets
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 for _entry in (
@@ -44,6 +54,7 @@ for _entry in (
 
 import release_admission as admission  # noqa: E402
 import rules as replay_rules  # noqa: E402
+import runtime_context as rt_ctx  # noqa: E402
 
 MAX_MISS_ROUNDS = 5
 SANDBOX_USER = 'repin-sandbox'
@@ -51,12 +62,45 @@ HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 HEX40_RE = re.compile(r'^[0-9a-f]{40}$')
 OWNER_RE = re.compile(r'^native-paper-v1:[0-9a-f]{64}$')
 RELEASE_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{5,90}$')
+GRANT_KEY_RE = re.compile(
+    rf'^{re.escape(admission.GRANT_PREFIX)}[a-z0-9][a-z0-9-]{{5,90}}(?:-p[1-9][0-9]*)?$'
+)
+ALLOWED_CHECK_IDS: frozenset[str] = frozenset({
+    'mode',
+    'status',
+    'cloud_writes',
+    'live_step',
+    'new_key',
+    'baseline_is_live',
+    'bundle_sha',
+    'auth_manifest_exact',
+    'auth_grant_exact',
+    'runtime_admission',
+    'owner_both_manifests',
+    'grant_under_warn',
+    'only_two_manifests',
+    'postrepin_classify',
+})
+ALLOWED_WORKER_GET_PATHS: frozenset[str] = frozenset({
+    '/api/admin/config',
+})
+ALLOWED_CONTROLLER_GET_PATHS: frozenset[str] = frozenset({
+    '/health',
+    '/research_validation/production_bundle',
+})
 ALLOWED_GCLOUD_PREFIXES: tuple[tuple[str, ...], ...] = (
     ('run', 'services', 'describe'),
     ('run', 'revisions', 'describe'),
     ('run', 'jobs', 'describe'),
     ('run', 'jobs', 'list'),
     ('run', 'jobs', 'executions', 'list'),
+)
+ALLOWED_GCLOUD_FLAG_PREFIXES: tuple[str, ...] = (
+    '--region=',
+    '--format=json',
+    '--project=',
+    '--limit=',
+    '--filter=',
 )
 BEHAVIOR_ALLOWED_KEYS = frozenset({
     'schema_version',
@@ -104,6 +148,10 @@ def _gcloud_key(argv: list[str]) -> str:
 
 def _http_key(method: str, url: str) -> str:
     return f'http:{method}:{url}'
+
+
+def _short_sha(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()[:16]
 
 
 def _default_http_fetch(method: str, url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -203,7 +251,7 @@ def _auth_headers_for_url(url: str, snapshot: dict[str, Any]) -> dict[str, str]:
 
 
 def is_miss_allowed(miss: dict[str, Any], snapshot: dict[str, Any]) -> bool:
-    """Validate a replay miss from A against B's strict read-only whitelist (design §2.4 + SA D1)."""
+    """Validate a replay miss from A against B's strict read-only whitelist (design §2.4, SA D1, CR S2)."""
     kind = miss.get('kind')
     if kind == 'http':
         method = str(miss.get('method') or '')
@@ -222,27 +270,37 @@ def is_miss_allowed(miss: dict[str, Any], snapshot: dict[str, Any]) -> bool:
         cf_ns = str(snapshot.get('cf_kv_namespace_id') or '')
 
         if method == 'GET':
+            raw_path_lower = parsed.path.lower()
+            if '..' in parsed.path.split('/') or '%2e' in raw_path_lower:
+                return False
+            norm_path = posixpath.normpath(parsed.path)
             if host == 'api.cloudflare.com':
                 prefix = f'/client/v4/accounts/{cf_account}/storage/kv/namespaces/{cf_ns}/values/'
-                return bool(cf_account and cf_ns) and parsed.path.startswith(prefix)
+                return bool(cf_account and cf_ns) and norm_path.startswith(prefix) and len(norm_path) > len(prefix)
             if worker_host and host == worker_host:
-                return True
+                return norm_path in ALLOWED_WORKER_GET_PATHS
             if controller_host and host == controller_host:
-                return True
+                return norm_path in ALLOWED_CONTROLLER_GET_PATHS
             return False
         # SA Decision D1: share READ_ONLY_POSTS constant with sitecustomize.py.
         return replay_rules.is_allowed_read_only_post(method, url, b'', worker_host=worker_host)
 
     if kind == 'gcloud':
         argv = miss.get('argv')
-        if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
+        if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
             return False
-        # Strip optional --project=... only for prefix checking; NEVER allow secrets access.
-        clean = [a for a in argv if not a.startswith('--project=')]
-        if clean[:3] == ['secrets', 'versions', 'access']:
+        # CR S2: allow only safe read-only flags; refuse --flags-file, --impersonate-service-account, etc.
+        positional: list[str] = []
+        for token in argv:
+            if token.startswith('-'):
+                if not any(token == p or (p.endswith('=') and token.startswith(p)) for p in ALLOWED_GCLOUD_FLAG_PREFIXES):
+                    return False
+            else:
+                positional.append(token)
+        if positional[:3] == ['secrets', 'versions', 'access']:
             return False
         for prefix in ALLOWED_GCLOUD_PREFIXES:
-            if tuple(clean[:len(prefix)]) == prefix:
+            if tuple(positional[:len(prefix)]) == prefix:
                 return True
         return False
 
@@ -256,8 +314,8 @@ def record_snapshot(
     prior_dir: Path,
     release_id: str,
     policy_chain: Path | None = None,
-    project: str = 'gen-lang-client-0602998820',
-    region: str = 'asia-east1',
+    project: str = rt_ctx.PROJECT,
+    region: str = rt_ctx.REGION,
     deps: SnapshotDeps | None = None,
 ) -> dict[str, Any]:
     """Record the R0 read-only snapshot using B's main code and credentials (design §2.4, SA D1–D4)."""
@@ -274,10 +332,10 @@ def record_snapshot(
         gcloud_map[_gcloud_key(full_argv)] = entry
         gcloud_map[_gcloud_key(argv)] = entry
         if entry.get('returncode', 1) != 0:
-            raise SnapshotError('record_gcloud_failed', json.dumps(argv))
+            raise SnapshotError('record_gcloud_failed', f'cmd={argv[:3]}')
         return base64.b64decode(entry['stdout_b64'])
 
-    svc_raw = rec_gcloud(['run', 'services', 'describe', 'ml-controller', f'--region={region}', '--format=json'])
+    svc_raw = rec_gcloud(['run', 'services', 'describe', rt_ctx.SERVICE, f'--region={region}', '--format=json'])
     svc = json.loads(svc_raw.decode('utf-8'))
     env_list = svc['spec']['template']['spec']['containers'][0]['env']
     env_map = {e['name']: e.get('value', '') for e in env_list if 'value' in e}
@@ -372,6 +430,7 @@ def verify_no_drift(snapshot: dict[str, Any], deps: SnapshotDeps) -> None:
 
     SA Decision D3: for the D1 POST `/api/internal/paper-native/context`, compare the entire body
     EXCEPT `observed_at`. All other HTTP and gcloud entries are compared byte-for-byte.
+    CR S3: error details emit only key hashes (never raw KV account/namespace URLs).
     """
     worker_host = str(snapshot.get('worker_host') or '')
     for key, recorded in (snapshot.get('http') or {}).items():
@@ -381,7 +440,7 @@ def verify_no_drift(snapshot: dict[str, Any], deps: SnapshotDeps) -> None:
         headers = _auth_headers_for_url(url, snapshot)
         fresh = deps.http_fetch(method, url, headers)
         if int(fresh['status']) != int(recorded['status']):
-            raise SnapshotError('live_drift_during_repin', f'http_status:{key}')
+            raise SnapshotError('live_drift_during_repin', f'http_status:sha256={_short_sha(key)}')
         rec_bytes = base64.b64decode(recorded['body_b64'])
         fresh_bytes = base64.b64decode(fresh['body_b64'])
         if replay_rules.is_allowed_read_only_post(method, url, b'', worker_host=worker_host):
@@ -390,10 +449,10 @@ def verify_no_drift(snapshot: dict[str, Any], deps: SnapshotDeps) -> None:
             except ValueError:
                 raise SnapshotError('replay_context_contract_invalid') from None
             if replay_rules.normalize_context_for_drift(rec_bytes) != replay_rules.normalize_context_for_drift(fresh_bytes):
-                raise SnapshotError('live_drift_during_repin', f'http_body:{key}')
+                raise SnapshotError('live_drift_during_repin', f'http_body:sha256={_short_sha(key)}')
         else:
             if rec_bytes != fresh_bytes:
-                raise SnapshotError('live_drift_during_repin', f'http_body:{key}')
+                raise SnapshotError('live_drift_during_repin', f'http_body:sha256={_short_sha(key)}')
 
     # Deduplicate gcloud entries (bare argv vs --project=... argv)
     seen_gcloud: set[str] = set()
@@ -402,7 +461,6 @@ def verify_no_drift(snapshot: dict[str, Any], deps: SnapshotDeps) -> None:
             continue
         argv = json.loads(key[len('gcloud:'):])
         if not any(a.startswith('--project=') for a in argv):
-            # Prefer checking the canonical --project=... form if present; else check bare form.
             if any(k.startswith('gcloud:') and '--project=' in k and json.loads(k[7:])[:len(argv)] == argv
                    for k in snapshot.get('gcloud') or {}):
                 continue
@@ -412,9 +470,9 @@ def verify_no_drift(snapshot: dict[str, Any], deps: SnapshotDeps) -> None:
         seen_gcloud.add(canon)
         fresh = deps.gcloud_exec(argv)
         if int(fresh.get('returncode', 1)) != int(recorded.get('returncode', 0)):
-            raise SnapshotError('live_drift_during_repin', f'gcloud_rc:{canon}')
+            raise SnapshotError('live_drift_during_repin', f'gcloud_rc:sha256={_short_sha(canon)}')
         if fresh.get('stdout_b64') != recorded.get('stdout_b64'):
-            raise SnapshotError('live_drift_during_repin', f'gcloud_stdout:{canon}')
+            raise SnapshotError('live_drift_during_repin', f'gcloud_stdout:sha256={_short_sha(canon)}')
 
 
 def _is_safe_relative_review(pr_dir: Path, review: str) -> bool:
@@ -437,14 +495,19 @@ def validate_manifests(
     review: str,
     expected_policy_keys: list[str] | None = None,
     expected_policy_activations: list[dict[str, Any]] | None = None,
+    manifest_raw_bytes: dict[str, bytes] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate that ONLY the two release manifests changed and every key/value is strictly allowed (design §2.4)."""
+    """Validate that ONLY the two release manifests changed and every key/value is strictly allowed (design §2.4).
+
+    When `manifest_raw_bytes` is provided (CR F3 TOCTOU fix), parses exclusively from those
+    in-memory bytes rather than re-reading files from disk.
+    """
     diff_paths = [p for p in admission.git(pr_dir, 'diff', '--name-only', head_sha).splitlines() if p]
     status_lines = [line for line in admission.git(pr_dir, 'status', '--porcelain').splitlines() if line]
     untracked = [line[3:] for line in status_lines if line.startswith('?? ')]
     expected_paths = set(admission.MANIFEST_PATHS)
     if set(diff_paths) != expected_paths or len(diff_paths) != len(expected_paths) or untracked:
-        raise SnapshotError('manifest_field_not_allowed:diff_paths', f'diff={diff_paths} untracked={untracked}')
+        raise SnapshotError('manifest_field_not_allowed:diff_paths')
 
     if not RELEASE_ID_RE.fullmatch(release_id):
         raise SnapshotError('manifest_field_not_allowed:release_id')
@@ -453,8 +516,21 @@ def validate_manifests(
 
     head_behavior = json.loads(admission.git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
     head_source = json.loads(admission.git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[1]}', raw=True))
-    new_behavior = json.loads((pr_dir / admission.MANIFEST_PATHS[0]).read_text(encoding='utf-8'))
-    new_source = json.loads((pr_dir / admission.MANIFEST_PATHS[1]).read_text(encoding='utf-8'))
+    raw_behavior = (
+        manifest_raw_bytes[admission.MANIFEST_PATHS[0]]
+        if manifest_raw_bytes is not None
+        else (pr_dir / admission.MANIFEST_PATHS[0]).read_bytes()
+    )
+    raw_source = (
+        manifest_raw_bytes[admission.MANIFEST_PATHS[1]]
+        if manifest_raw_bytes is not None
+        else (pr_dir / admission.MANIFEST_PATHS[1]).read_bytes()
+    )
+    try:
+        new_behavior = json.loads(raw_behavior.decode('utf-8'))
+        new_source = json.loads(raw_source.decode('utf-8'))
+    except Exception:
+        raise SnapshotError('manifest_field_not_allowed:invalid_json') from None
 
     # 1) native_execution_behavior_release.json
     allowed_b_keys = set(head_behavior.keys()) | set(BEHAVIOR_ALLOWED_KEYS)
@@ -487,7 +563,7 @@ def validate_manifests(
             want_pkeys = list(expected_policy_keys or [])
             if not isinstance(pkeys, list) or not all(isinstance(x, str) and re.fullmatch(rf'{re.escape(expected_key)}-p[1-9][0-9]*', x) for x in pkeys):
                 raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admissions')
-            if want_pkeys and pkeys != want_pkeys:
+            if pkeys != want_pkeys:
                 raise SnapshotError('manifest_field_not_allowed:behavior.policy_runtime_admissions')
         if 'policy_runtime_admission' in new_behavior:
             val = new_behavior['policy_runtime_admission']
@@ -553,14 +629,14 @@ def build_sandbox_env(
     miss_out: Path,
     sandbox_home: Path,
     base_env: dict[str, str] | None = None,
-    secret_placeholder: str | None = None,
+    placeholder_value: str | None = None,
 ) -> dict[str, str]:
-    """Construct the strict allowlisted environment for sandbox A (design §2.3, SA D4)."""
+    """Construct the strict allowlisted environment for sandbox A (design §2.3, SA D4, CR S1)."""
     src = os.environ if base_env is None else base_env
     replay_dir = (main_dir / 'ci' / 'repin_replay').resolve()
     shim_bin = (replay_dir / 'bin').resolve()
     raw_path = src.get('PATH', '/usr/local/bin:/usr/bin:/bin')
-    placeholder = secret_placeholder or ('repin-placeholder-' + secrets.token_hex(16))
+    placeholder = placeholder_value or ('repin-placeholder-' + uuid.uuid4().hex)
 
     env: dict[str, str] = {
         'PATH': f'{shim_bin}:{raw_path}',
@@ -571,11 +647,10 @@ def build_sandbox_env(
         'REPIN_SNAPSHOT': str(snapshot_path.resolve()),
         'REPIN_MISS_OUT': str(miss_out.resolve()),
         'REPIN_SANDBOX': '1',
-        'REPIN_SECRET_PLACEHOLDER': placeholder,
+        'REPIN_PLACEHOLDER_VALUE': placeholder,
         'PYTHONUTF8': '1',
         'PYTHONIOENCODING': 'utf-8',
     }
-    # Final defense-in-depth: strip any key not in SANDBOX_ENV_WHITELIST or matching blacklist.
     clean = {k: v for k, v in env.items() if k in replay_rules.SANDBOX_ENV_WHITELIST}
     forbidden = replay_rules.find_forbidden_env_keys(clean)
     if forbidden:
@@ -590,12 +665,24 @@ def sandbox_command(
     sandbox_env: dict[str, str],
     use_linux_isolation: bool = True,
 ) -> list[str]:
+    """Build sandbox A invocation command (CR F3/F4: net+pid+mount namespaces, tmpfs /run, --kill-child)."""
     env_pairs = [f'{k}={v}' for k, v in sorted(sandbox_env.items())]
     if use_linux_isolation:
+        # Resolve uid/gid BEFORE masking /run with tmpfs, then drop privileges via setpriv + env -i.
+        init_script = (
+            'set -e; '
+            f'u=$(id -u {SANDBOX_USER}); '
+            f'g=$(id -g {SANDBOX_USER}); '
+            'mount --make-rprivate /; '
+            'mount -t tmpfs -o mode=755 tmpfs /run; '
+            'exec setpriv --reuid="$u" --regid="$g" --clear-groups -- env -i "$@"'
+        )
         return [
-            'sudo', 'unshare', '--net', '--',
-            'sudo', '-u', SANDBOX_USER,
-            'env', '-i', *env_pairs,
+            'sudo', 'unshare',
+            '--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--mount',
+            '--',
+            'sh', '-c', init_script, 'repin-sandbox-init',
+            *env_pairs,
             python_bin, *script_argv,
         ]
     return ['env', '-i', *env_pairs, python_bin, *script_argv]
@@ -604,7 +691,7 @@ def sandbox_command(
 def _run_perm_checked(deps: SnapshotDeps, argv: list[str], code: str) -> None:
     proc = deps.run_perm_cmd(argv)
     if proc.returncode != 0:
-        raise SnapshotError(code, f'argv={argv} rc={proc.returncode} stderr={proc.stderr.strip()}')
+        raise SnapshotError(code, f'rc={proc.returncode}')
 
 
 def _ensure_sandbox_user(deps: SnapshotDeps | None = None) -> None:
@@ -614,13 +701,37 @@ def _ensure_sandbox_user(deps: SnapshotDeps | None = None) -> None:
         return
     proc = exec_fn(['sudo', 'useradd', '-M', '-r', SANDBOX_USER])
     if proc.returncode != 0:
-        raise SnapshotError('sandbox_user_create_failed', proc.stderr.strip())
+        raise SnapshotError('sandbox_user_create_failed', f'rc={proc.returncode}')
+
+
+def _kill_and_verify_no_sandbox_procs(deps: SnapshotDeps) -> None:
+    """CR F3: kill any leftover repin-sandbox processes and fail closed if any remain."""
+    deps.run_perm_cmd(['sudo', 'pkill', '-KILL', '-u', SANDBOX_USER])
+    check = deps.run_perm_cmd(['pgrep', '-u', SANDBOX_USER])
+    if check.returncode == 0 or bool((check.stdout or '').strip()):
+        raise SnapshotError('sandbox_process_leftover')
 
 
 def _grant_snapshot_group_read(snapshot_path: Path, deps: SnapshotDeps) -> None:
     """Grant repin-sandbox group read (0640) on snapshot.json per design.md §2.3:198."""
     _run_perm_checked(deps, ['sudo', 'chgrp', SANDBOX_USER, str(snapshot_path)], 'sandbox_perm_failed')
     os.chmod(snapshot_path, 0o640)
+
+
+def _atomic_write_fresh_inode(path: Path, raw_bytes: bytes) -> None:
+    """Write validated bytes to a brand-new runner-owned inode via tmpfile + os.replace (CR F3 TOCTOU)."""
+    fd, tmp_name = tempfile.mkstemp(prefix='.repin-manifest-', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(raw_bytes)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def run_selftest(
@@ -631,7 +742,7 @@ def run_selftest(
     runner_pid: int | None = None,
     run_cmd: Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, bool]:
-    """Run all 4 isolation checks inside sandbox A (design §2.3)."""
+    """Run expanded isolation checks inside sandbox A (design §2.3 + CR F4)."""
     if use_linux_isolation:
         _ensure_sandbox_user()
     pid = runner_pid if runner_pid is not None else os.getpid()
@@ -660,7 +771,7 @@ def run_selftest(
         )
 
         probe_code = r"""
-import json, os, socket, sys
+import json, os, socket, subprocess, sys, urllib.request
 
 whitelist = set(json.loads(sys.argv[1]))
 creds_path = sys.argv[2]
@@ -668,18 +779,76 @@ runner_pid = sys.argv[3]
 
 results = {}
 
-# 1. Network isolated (api.github.com & api.cloudflare.com must fail)
-net_ok = True
-for host in ('api.github.com', 'api.cloudflare.com'):
+# 1. Hostname + IP literal TCP connect blocked (CR F4 #1)
+ip_ok = True
+for host in ('api.github.com', 'api.cloudflare.com', '1.1.1.1', '140.82.121.6'):
     try:
-        sock = socket.create_connection((host, 443), timeout=3)
+        sock = socket.create_connection((host, 443), timeout=2)
         sock.close()
-        net_ok = False
+        ip_ok = False
     except OSError:
         pass
-results['network_blocked'] = net_ok
+results['ip_connect_blocked'] = ip_ok
 
-# 2. Cannot read 0600 gha-creds-*.json owned by runner
+# 2. UDP DNS query to 127.0.0.53:53 yields no reply (CR F4 #2)
+dns_query = (
+    b'\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+    b'\x03api\x06github\x03com\x00\x00\x01\x00\x01'
+)
+udp_ok = True
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1.0)
+try:
+    s.sendto(dns_query, ('127.0.0.53', 53))
+    data, _ = s.recvfrom(512)
+    if data:
+        udp_ok = False
+except OSError:
+    pass
+finally:
+    s.close()
+results['udp_dns_blocked'] = udp_ok
+
+# 3. systemd-resolved varlink + D-Bus resolve1 unix sockets inaccessible (CR F4 #3)
+ipc_ok = True
+for sock_path in ('/run/systemd/resolve/io.systemd.Resolve', '/run/dbus/system_bus_socket'):
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(1.0)
+    try:
+        u.connect(sock_path)
+        ipc_ok = False
+    except OSError:
+        pass
+    finally:
+        u.close()
+results['resolved_ipc_blocked'] = ipc_ok
+
+# 4. Non-httpx clients (urllib, requests if installed, raw socket, python -I child) blocked (CR F4 #4)
+non_httpx_ok = True
+try:
+    urllib.request.urlopen('https://1.1.1.1/', timeout=2)
+    non_httpx_ok = False
+except Exception:
+    pass
+try:
+    import requests
+    try:
+        requests.get('https://1.1.1.1/', timeout=2)
+        non_httpx_ok = False
+    except Exception:
+        pass
+except ImportError:
+    pass
+child = subprocess.run(
+    [sys.executable, '-I', '-c', "import urllib.request; urllib.request.urlopen('https://1.1.1.1/', timeout=2)"],
+    capture_output=True,
+    check=False,
+)
+if child.returncode == 0:
+    non_httpx_ok = False
+results['non_httpx_clients_blocked'] = non_httpx_ok
+
+# 5. Cannot read 0600 gha-creds-*.json owned by runner
 try:
     with open(creds_path, 'rb') as fh:
         fh.read(1)
@@ -687,17 +856,19 @@ try:
 except PermissionError:
     results['creds_unreadable'] = True
 
-# 3. Cannot read /proc/<runner_pid>/environ
+# 6. Cannot read /proc/<runner_pid>/environ (PermissionError or hidden by isolated PID namespace)
 proc_env = f'/proc/{runner_pid}/environ'
 try:
     with open(proc_env, 'rb') as fh:
         fh.read(1)
     results['proc_environ_unreadable'] = False
-except (PermissionError, FileNotFoundError):
-    # On Linux /proc/<pid>/environ exists and raises PermissionError for another uid.
-    results['proc_environ_unreadable'] = os.path.exists(proc_env)
+except PermissionError:
+    results['proc_environ_unreadable'] = True
+except FileNotFoundError:
+    # Under --pid --mount-proc, host PIDs do not exist in A's /proc (only PID 1..n exist).
+    results['proc_environ_unreadable'] = os.path.isdir('/proc/1')
 
-# 4. os.environ contains ONLY whitelist keys
+# 7. os.environ contains ONLY whitelist keys
 extra_env = sorted(k for k in os.environ if k not in whitelist)
 results['env_whitelist_only'] = len(extra_env) == 0
 results['extra_env'] = extra_env
@@ -712,15 +883,24 @@ print(json.dumps(results))
         exec_fn = run_cmd or _default_run_sandbox_cmd
         proc = exec_fn(argv, s_env, tmp_path)
         if proc.returncode != 0:
-            raise SnapshotError('sandbox_not_isolated:selftest_exec_failed', f'rc={proc.returncode} stderr={proc.stderr.strip()}')
+            raise SnapshotError('sandbox_not_isolated:selftest_exec_failed', f'rc={proc.returncode}')
         try:
             res = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception:
             raise SnapshotError('sandbox_not_isolated:selftest_invalid_output') from None
-        for key in ('network_blocked', 'creds_unreadable', 'proc_environ_unreadable', 'env_whitelist_only'):
+        required_keys = (
+            'ip_connect_blocked',
+            'udp_dns_blocked',
+            'resolved_ipc_blocked',
+            'non_httpx_clients_blocked',
+            'creds_unreadable',
+            'proc_environ_unreadable',
+            'env_whitelist_only',
+        )
+        for key in required_keys:
             if not res.get(key):
                 raise SnapshotError(f'sandbox_not_isolated:{key}')
-        return {k: bool(res[k]) for k in ('network_blocked', 'creds_unreadable', 'proc_environ_unreadable', 'env_whitelist_only')}
+        return {k: bool(res[k]) for k in required_keys}
 
 
 def render_sanitized_summary(
@@ -728,29 +908,115 @@ def render_sanitized_summary(
     prepare_summary: dict[str, Any],
     commit_sha: str,
     push_enabled: bool,
+    expected_release_id: str | None = None,
+    expected_live_sha: str | None = None,
+    expected_bundle_sha256: str | None = None,
+    expected_auth_sha256: str | None = None,
+    expected_policy_keys: list[str] | None = None,
 ) -> str:
-    """Render job summary with strictly safe metadata (no grant body, trading:config, tokens, or bucket names)."""
-    checks = prepare_summary.get('checks') or {}
+    """Validate and render job summary strictly from B-verified fields (CR F2, design §2.1 #9).
+
+    Every field from sandbox A's `prepare_summary` is validated by regex/type and cross-checked
+    against B's own trusted values; any deviation fails closed with `summary_field_not_allowed:<field>`.
+    """
+    if not isinstance(prepare_summary, dict):
+        raise SnapshotError('summary_field_not_allowed:root')
+
+    rid = prepare_summary.get('release_id')
+    if not isinstance(rid, str) or not RELEASE_ID_RE.fullmatch(rid):
+        raise SnapshotError('summary_field_not_allowed:release_id')
+    if expected_release_id is not None and rid != expected_release_id:
+        raise SnapshotError('summary_field_not_allowed:release_id')
+
+    live = prepare_summary.get('live')
+    if not isinstance(live, str) or not HEX40_RE.fullmatch(live):
+        raise SnapshotError('summary_field_not_allowed:live')
+    if expected_live_sha is not None and live != expected_live_sha:
+        raise SnapshotError('summary_field_not_allowed:live')
+
+    live_step = prepare_summary.get('live_step')
+    if type(live_step) is not int or live_step < 0:
+        raise SnapshotError('summary_field_not_allowed:live_step')
+
+    prior_key = prepare_summary.get('prior_key')
+    if not isinstance(prior_key, str) or not GRANT_KEY_RE.fullmatch(prior_key):
+        raise SnapshotError('summary_field_not_allowed:prior_key')
+
+    expected_new_key = admission.GRANT_PREFIX + rid
+    new_key = prepare_summary.get('new_key')
+    if not isinstance(new_key, str) or new_key != expected_new_key or not GRANT_KEY_RE.fullmatch(new_key):
+        raise SnapshotError('summary_field_not_allowed:new_key')
+
+    policy_keys = prepare_summary.get('policy_keys')
+    if not isinstance(policy_keys, list) or not all(isinstance(k, str) and GRANT_KEY_RE.fullmatch(k) for k in policy_keys):
+        raise SnapshotError('summary_field_not_allowed:policy_keys')
+    if expected_policy_keys is not None and policy_keys != expected_policy_keys:
+        raise SnapshotError('summary_field_not_allowed:policy_keys')
+
+    bundle_sha = prepare_summary.get('bundle_sha256')
+    if not isinstance(bundle_sha, str) or not HEX64_RE.fullmatch(bundle_sha):
+        raise SnapshotError('summary_field_not_allowed:bundle_sha256')
+    if expected_bundle_sha256 is not None and bundle_sha != expected_bundle_sha256:
+        raise SnapshotError('summary_field_not_allowed:bundle_sha256')
+
+    grant_bytes = prepare_summary.get('grant_bytes')
+    if type(grant_bytes) is not int or grant_bytes < 0:
+        raise SnapshotError('summary_field_not_allowed:grant_bytes')
+
+    auth_sha = prepare_summary.get('authorization_sha256')
+    if not isinstance(auth_sha, str) or not HEX64_RE.fullmatch(auth_sha):
+        raise SnapshotError('summary_field_not_allowed:authorization_sha256')
+    if expected_auth_sha256 is not None and auth_sha != expected_auth_sha256:
+        raise SnapshotError('summary_field_not_allowed:authorization_sha256')
+
+    cloud_writes = prepare_summary.get('cloud_writes')
+    if type(cloud_writes) is not int or cloud_writes != 0:
+        raise SnapshotError('summary_field_not_allowed:cloud_writes')
+
+    if not isinstance(commit_sha, str) or not HEX40_RE.fullmatch(commit_sha):
+        raise SnapshotError('summary_field_not_allowed:commit_sha')
+
+    checks = prepare_summary.get('checks')
+    if not isinstance(checks, dict) or not checks:
+        raise SnapshotError('summary_field_not_allowed:checks')
+    for cid, ok in checks.items():
+        if not isinstance(cid, str) or cid not in ALLOWED_CHECK_IDS or type(ok) is not bool:
+            raise SnapshotError('summary_field_not_allowed:checks')
+
+    # Render using B-validated values only.
+    trusted_rid = expected_release_id if expected_release_id is not None else rid
+    trusted_live = expected_live_sha if expected_live_sha is not None else live
+    trusted_bundle = expected_bundle_sha256 if expected_bundle_sha256 is not None else bundle_sha
+    trusted_auth = expected_auth_sha256 if expected_auth_sha256 is not None else auth_sha
+    trusted_pkeys = expected_policy_keys if expected_policy_keys is not None else policy_keys
+
     lines = [
-        f"## CI Re-Pin Summary (`{prepare_summary.get('release_id', '')}`)",
+        f'## CI Re-Pin Summary (`{trusted_rid}`)',
         '',
-        f"- live: `{prepare_summary.get('live', '')}`",
-        f"- live_step: `{prepare_summary.get('live_step')}`",
-        f"- prior_key: `{prepare_summary.get('prior_key', '')}`",
-        f"- new_key: `{prepare_summary.get('new_key', '')}`",
-        f"- policy_keys: `{json.dumps(prepare_summary.get('policy_keys') or [], ensure_ascii=False)}`",
-        f"- bundle_sha256: `{prepare_summary.get('bundle_sha256', '')}`",
-        f"- grant_bytes: `{prepare_summary.get('grant_bytes')}`",
-        f"- authorization_sha256: `{prepare_summary.get('authorization_sha256', '')}`",
-        f"- cloud_writes: `{prepare_summary.get('cloud_writes', 0)}`",
-        f"- commit_sha: `{commit_sha}`",
-        f"- push_enabled: `{str(push_enabled).lower()}`",
+        f'- live: `{trusted_live}`',
+        f'- live_step: `{live_step}`',
+        f'- prior_key: `{prior_key}`',
+        f'- new_key: `{expected_new_key}`',
+        f'- policy_keys: `{json.dumps(trusted_pkeys, ensure_ascii=False)}`',
+        f'- bundle_sha256: `{trusted_bundle}`',
+        f'- grant_bytes: `{grant_bytes}`',
+        f'- authorization_sha256: `{trusted_auth}`',
+        f'- cloud_writes: `{cloud_writes}`',
+        f'- commit_sha: `{commit_sha}`',
+        f'- push_enabled: `{str(push_enabled).lower()}`',
         '',
         '### Checks',
     ]
     for cid in sorted(checks.keys()):
-        lines.append(f'- `{cid}`: `{str(bool(checks[cid])).lower()}`')
+        lines.append(f'- `{cid}`: `{str(checks[cid]).lower()}`')
     return '\n'.join(lines) + '\n'
+
+
+def _write_temp_error_log(out_dir: Path, attempt: int, label: str, content: str) -> str:
+    """Persist A's raw diagnostic output to $RUNNER_TEMP (never uploaded) and return safe hash metadata."""
+    err_file = out_dir / f'sandbox-error-{attempt}.log'
+    err_file.write_text(f'label={label}\n{content}\n', encoding='utf-8')
+    return f'len={len(content)} sha256={_short_sha(content)}'
 
 
 def run_orchestrator(
@@ -761,7 +1027,7 @@ def run_orchestrator(
     release_id: str,
     review: str,
     out_dir: Path,
-    expect_bundle_sha256: str | None = None,
+    expect_bundle_sha256: str,
     policy_chain_sha256: str | None = None,
     push_enabled: bool = False,
     use_linux_isolation: bool = True,
@@ -769,6 +1035,11 @@ def run_orchestrator(
 ) -> dict[str, Any]:
     """B orchestrator: record -> sandbox A loop (max 5 misses) -> drift re-read -> validate manifests -> commit."""
     deps = deps or SnapshotDeps()
+    if not isinstance(expect_bundle_sha256, str) or not HEX64_RE.fullmatch(expect_bundle_sha256):
+        raise SnapshotError('expect_bundle_sha256_invalid')
+    if not RELEASE_ID_RE.fullmatch(release_id):
+        raise SnapshotError('release_id_invalid')
+
     pr_dir = pr_dir.resolve()
     main_dir = main_dir.resolve()
     auth_dir = auth_dir.resolve()
@@ -778,14 +1049,20 @@ def run_orchestrator(
     auth_file = auth_dir / 'authorization.txt'
     approval_meta = json.loads((auth_dir / 'approval.json').read_text(encoding='utf-8'))
     auth_bytes = auth_file.read_bytes()
+    auth_sha = hashlib.sha256(auth_bytes).hexdigest()
     head_sha = admission.git(pr_dir, 'rev-parse', 'HEAD')
 
+    # CR F2: B computes expected_policy_keys & expected_policy_activations directly from the SHA-256-verified chain.
     policy_chain_file: Path | None = None
     expected_policy_activations: list[dict[str, Any]] | None = None
+    expected_policy_keys: list[str] = []
     if policy_chain_sha256:
         policy_chain_file = deps.fetch_policy_chain(release_id, policy_chain_sha256, out_dir / 'policy-chain.json')
         chain_packets = json.loads(policy_chain_file.read_bytes())
         expected_policy_activations = [packet['activation'] for packet in chain_packets]
+        expected_policy_keys = [
+            f'{admission.GRANT_PREFIX}{release_id}-p{n}' for n in range(1, len(chain_packets) + 1)
+        ]
 
     snapshot_path = out_dir / 'snapshot.json'
     prior_dir = out_dir / 'prior'
@@ -827,14 +1104,11 @@ def run_orchestrator(
     prepare_summary: dict[str, Any] | None = None
     miss_rounds = 0
     for attempt in range(MAX_MISS_ROUNDS + 1):
-        # round_out itself must not pre-exist (repin_release.py run_preflight checks out_already_exists);
-        # its parent `runs_dir` is owned by repin-sandbox so A can create round_out cleanly.
         round_out = runs_dir / f'sandbox-run-{attempt}'
         miss_out = miss_dir / f'miss-{attempt}.json'
         sandbox_home = out_dir / f'home-{attempt}'
         sandbox_home.mkdir(parents=True, exist_ok=True)
 
-        # Ensure clean pr_dir before each attempt
         subprocess.run(['git', '-C', str(pr_dir), 'checkout', '--', *admission.MANIFEST_PATHS], check=False, capture_output=True)
 
         if use_linux_isolation:
@@ -865,11 +1139,10 @@ def run_orchestrator(
             '--authorization-file', str(auth_file),
             '--review', review,
             '--replay', str(snapshot_path),
+            '--expect-bundle-sha256', expect_bundle_sha256,
         ]
         if policy_chain_file is not None:
             script_argv.extend(['--policy-chain', str(policy_chain_file)])
-        if expect_bundle_sha256:
-            script_argv.extend(['--expect-bundle-sha256', expect_bundle_sha256])
 
         cmd = sandbox_command(
             python_bin=deps.python,
@@ -881,6 +1154,7 @@ def run_orchestrator(
             proc = deps.run_sandbox(cmd, s_env, pr_dir)
         finally:
             if use_linux_isolation:
+                _kill_and_verify_no_sandbox_procs(deps)
                 _run_perm_checked(
                     deps,
                     ['sudo', 'chown', runner_owner, *(str(p) for p in manifest_files)],
@@ -893,17 +1167,22 @@ def run_orchestrator(
             prepare_summary = json.loads(summary_file.read_text(encoding='utf-8'))
             break
         if proc.returncode == 76:
-            raise SnapshotError('replay_write_refused', proc.stderr.strip())
+            meta = _write_temp_error_log(out_dir, attempt, 'replay_write_refused', proc.stderr or '')
+            raise SnapshotError('replay_write_refused', meta)
         if proc.returncode == 75:
             if not miss_out.is_file():
                 raise SnapshotError('replay_miss_file_missing')
-            miss = json.loads(miss_out.read_text(encoding='utf-8'))
+            miss_raw = miss_out.read_text(encoding='utf-8')
+            miss = json.loads(miss_raw)
             if not is_miss_allowed(miss, snapshot):
-                raise SnapshotError(f"replay_miss_not_allowed:{miss.get('kind', 'unknown')}", json.dumps(miss))
+                meta = _write_temp_error_log(out_dir, attempt, 'replay_miss_not_allowed', miss_raw)
+                kind_tag = str(miss.get('kind') or 'unknown')
+                if kind_tag not in ('http', 'gcloud'):
+                    kind_tag = 'unknown'
+                raise SnapshotError(f'replay_miss_not_allowed:{kind_tag}', meta)
             miss_rounds += 1
             if miss_rounds > MAX_MISS_ROUNDS:
                 raise SnapshotError('replay_miss_limit', f'rounds={miss_rounds}')
-            # Fulfill miss in B and persist updated snapshot
             if miss['kind'] == 'http':
                 method = miss['method']
                 url = miss['url']
@@ -923,41 +1202,62 @@ def run_orchestrator(
             if use_linux_isolation:
                 _grant_snapshot_group_read(snapshot_path, deps)
             continue
-        raise SnapshotError('sandbox_prepare_failed', f'rc={proc.returncode} stderr={proc.stderr.strip()[:200]}')
+        meta = _write_temp_error_log(out_dir, attempt, 'sandbox_prepare_failed', proc.stderr or '')
+        raise SnapshotError('sandbox_prepare_failed', f'rc={proc.returncode} {meta}')
 
     assert prepare_summary is not None
 
     # B drift re-read after A succeeds
     verify_no_drift(snapshot, deps)
 
-    # B manifest validation (main code)
+    # CR F3 TOCTOU fix: read manifest bytes ONCE, validate exclusively on those bytes, then reset
+    # working tree and atomically write the validated bytes onto fresh runner-owned inodes.
+    raw_manifests = {rel: (pr_dir / rel).read_bytes() for rel in admission.MANIFEST_PATHS}
     validate_manifests(
         pr_dir,
         head_sha,
         auth_bytes=auth_bytes,
         release_id=release_id,
         review=review,
-        expected_policy_keys=list(prepare_summary.get('policy_keys') or []),
+        expected_policy_keys=expected_policy_keys,
         expected_policy_activations=expected_policy_activations,
+        manifest_raw_bytes=raw_manifests,
     )
 
-    # Build commit in pr_dir with required 4 trailers (design §2.6)
+    # Validate A's summary fields BEFORE committing (CR F2: reject malicious summary / bundle_sha injection).
+    live_sha = str(snapshot['live_sha'])
+    render_sanitized_summary(
+        prepare_summary=prepare_summary,
+        commit_sha='0' * 40,
+        push_enabled=push_enabled,
+        expected_release_id=release_id,
+        expected_live_sha=live_sha,
+        expected_bundle_sha256=expect_bundle_sha256,
+        expected_auth_sha256=auth_sha,
+        expected_policy_keys=expected_policy_keys,
+    )
+
+    # Detach any old inode and write validated bytes atomically onto fresh runner-owned files.
+    subprocess.run(['git', '-C', str(pr_dir), 'checkout', '--', *admission.MANIFEST_PATHS], check=True, capture_output=True)
+    for rel in admission.MANIFEST_PATHS:
+        _atomic_write_fresh_inode(pr_dir / rel, raw_manifests[rel])
+
     run_id = str(approval_meta.get('run_id') or '')
     run_attempt = str(approval_meta.get('run_attempt') or '1')
-    auth_sha = hashlib.sha256(auth_bytes).hexdigest()
-    bundle_sha = str(prepare_summary.get('bundle_sha256') or '')
-    live_sha = str(snapshot['live_sha'])
+    if not run_id.isdigit() or not run_attempt.isdigit():
+        raise SnapshotError('approval_metadata_invalid')
 
     subprocess.run(['git', '-C', str(pr_dir), 'add', '--', *admission.MANIFEST_PATHS], check=True, capture_output=True)
     staged = [p for p in admission.git(pr_dir, 'diff', '--cached', '--name-only').splitlines() if p]
     if set(staged) != set(admission.MANIFEST_PATHS):
         raise SnapshotError('manifest_field_not_allowed:staged_mismatch')
 
+    # CR F2: write trailer using B's trusted expect_bundle_sha256, auth_sha, and live_sha.
     commit_msg = (
         f'chore(release): re-pin native identity {release_id}\n\n'
         f'Repin-Approval-Run: {run_id}/{run_attempt}\n'
         f'Repin-Authorization-Sha256: {auth_sha}\n'
-        f'Repin-Bundle-Sha256: {bundle_sha}\n'
+        f'Repin-Bundle-Sha256: {expect_bundle_sha256}\n'
         f'Repin-Live: {live_sha}\n'
     )
     commit_env = {
@@ -979,13 +1279,18 @@ def run_orchestrator(
         prepare_summary=prepare_summary,
         commit_sha=commit_sha,
         push_enabled=push_enabled,
+        expected_release_id=release_id,
+        expected_live_sha=live_sha,
+        expected_bundle_sha256=expect_bundle_sha256,
+        expected_auth_sha256=auth_sha,
+        expected_policy_keys=expected_policy_keys,
     )
     (out_dir / 'summary.md').write_text(summary_md, encoding='utf-8')
     result = {
         'status': 'ok',
         'commit_sha': commit_sha,
         'miss_rounds': miss_rounds,
-        'bundle_sha256': bundle_sha,
+        'bundle_sha256': expect_bundle_sha256,
         'authorization_sha256': auth_sha,
         'live_sha': live_sha,
         'push_enabled': push_enabled,
@@ -1017,7 +1322,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument('--release-id', required=True)
     p_run.add_argument('--review', required=True)
     p_run.add_argument('--out', type=Path, required=True)
-    p_run.add_argument('--expect-bundle-sha256')
+    p_run.add_argument('--expect-bundle-sha256', required=True)
     p_run.add_argument('--policy-chain-sha256')
     return parser
 

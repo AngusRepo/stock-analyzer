@@ -3,7 +3,7 @@ name: repin
 # Automated new-grant re-pin and PR native bundle builder (board#192 PR-1, merges #80).
 # Triggered via workflow_run on main so OIDC claims always bind to refs/heads/main and the
 # privileged process B executes only merged main code. PR code runs exclusively inside sandbox A
-# (separate uid repin-sandbox, unshare --net, clean env allowlist, replay shims).
+# (separate uid repin-sandbox, unshare --net --pid --mount, tmpfs /run, clean env allowlist, replay shims).
 # Inert until repository variable CD_REPIN_ENABLED is 'true'.
 on:
   workflow_run:
@@ -11,7 +11,7 @@ on:
     types: [requested]
 
 concurrency:
-  group: repin-${{ github.event.workflow_run.head_branch }}
+  group: repin-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 permissions: {}
@@ -63,15 +63,11 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.11'
-          cache: pip
-          cache-dependency-path: |
-            main/ml-controller/requirements.txt
-            main/ml-controller/constraints.txt
 
       - name: Install controller requirements
         run: |
           set -e
-          # This job has no OIDC token; install controller packages to run identity classify.
+          # This job has no OIDC token and no default-branch pip cache; install controller packages for classify.
           python -m pip install -r main/ml-controller/requirements.txt -c main/ml-controller/constraints.txt
 
       - name: Classify PR and parse release fields
@@ -211,16 +207,41 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install PR worker deps without scripts
+      - name: Install PR worker deps inside unprivileged sandbox uid (no tokens)
         run: |
           set -e
-          # Provide esbuild for sandbox A without running package lifecycle scripts.
-          (cd pr/worker && npm ci --ignore-scripts --no-audit --no-fund)
+          # F1: refuse any PR .npmrc, run npm ci under repin-sandbox with clean env -i (no OIDC/GH/GCP tokens),
+          # then kill all repin-sandbox processes and verify zero leftovers before GCP auth.
+          if [ -e pr/.npmrc ] || [ -L pr/.npmrc ] || [ -e pr/worker/.npmrc ] || [ -L pr/worker/.npmrc ]; then
+            echo "pr_npmrc_forbidden" >&2
+            exit 1
+          fi
+          id -u repin-sandbox >/dev/null 2>&1 || sudo useradd -M -r repin-sandbox
+          npm_home="$RUNNER_TEMP/npm-sandbox-home"
+          mkdir -p "$npm_home" pr/worker/node_modules
+          chmod 755 "$RUNNER_TEMP" pr pr/worker "$npm_home"
+          runner_owner="$(id -u):$(id -g)"
+          sudo chown repin-sandbox:repin-sandbox "$npm_home" pr/worker pr/worker/node_modules
+          cleanup_npm_sandbox() {
+            sudo pkill -KILL -u repin-sandbox >/dev/null 2>&1 || true
+            sudo chown -R "$runner_owner" pr/worker/node_modules || true
+            sudo chown "$runner_owner" pr/worker || true
+          }
+          trap cleanup_npm_sandbox EXIT
+          npm_bin="$(command -v npm)"
+          node_dir="$(dirname "$(command -v node)")"
+          (cd pr/worker && sudo -u repin-sandbox env -i PATH="${node_dir}:/usr/local/bin:/usr/bin:/bin" HOME="$npm_home" "$npm_bin" ci --ignore-scripts --no-audit --no-fund --userconfig=/dev/null)
+          cleanup_npm_sandbox
+          trap - EXIT
+          if pgrep -u repin-sandbox >/dev/null 2>&1; then
+            echo "sandbox_process_leftover" >&2
+            exit 1
+          fi
 
       - name: Sandbox isolation selftest
         run: |
           set -e
-          # Verify network block, 0600 cred isolation, /proc environ isolation, and env allowlist.
+          # Verify network/IP/UDP/resolved IPC block, 0600 cred isolation, /proc environ isolation, and env allowlist.
           "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py selftest --main main
 
       - name: Authenticate read-only GCP service account
@@ -228,6 +249,31 @@ jobs:
         with:
           workload_identity_provider: ${{ vars.REPIN_WIF_PROVIDER }}
           service_account: ${{ vars.REPIN_SA }}
+
+      - name: Verify real gha-creds files are unreadable by sandbox user
+        run: |
+          set -e
+          # F4(5): prove the real credential file(s) written by google-github-actions/auth cannot be read by repin-sandbox.
+          found=0
+          candidates=()
+          if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
+            candidates+=("$GOOGLE_APPLICATION_CREDENTIALS")
+          fi
+          for f in gha-creds-*.json main/gha-creds-*.json; do
+            [ -e "$f" ] && candidates+=("$f")
+          done
+          for f in "${candidates[@]}"; do
+            [ -e "$f" ] || continue
+            found=1
+            if sudo -u repin-sandbox test -r "$f"; then
+              echo "sandbox_not_isolated:real_gha_creds_readable" >&2
+              exit 1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "sandbox_not_isolated:real_gha_creds_missing" >&2
+            exit 1
+          fi
 
       - name: Setup gcloud
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -295,10 +341,14 @@ jobs:
           HEAD_BRANCH: ${{ needs.detect.outputs.head_branch }}
         run: |
           set -e
-          # Fast-forward push only; fail with pr_head_moved_rerun if PR branch advanced.
+          # F3: pass PAT via GIT_CONFIG env (http.extraheader), never in URL/argv; fast-forward push only.
+          basic_auth="$(printf 'x-access-token:%s' "$PUSH_PAT" | base64 -w0)"
           git -C pr config user.name "stockvision-repin-bot"
           git -C pr config user.email "stockvision-repin-bot@users.noreply.github.com"
-          if ! git -C pr push "https://x-access-token:${PUSH_PAT}@github.com/${GITHUB_REPOSITORY}.git" "${COMMIT_SHA}:refs/heads/${HEAD_BRANCH}"; then
+          if ! GIT_CONFIG_COUNT=1 \
+               GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
+               git -C pr push "https://github.com/${GITHUB_REPOSITORY}.git" "${COMMIT_SHA}:refs/heads/${HEAD_BRANCH}"; then
             echo "pr_head_moved_rerun" >&2
             exit 1
           fi

@@ -89,8 +89,41 @@ def test_repin_workflow_trigger_permissions_and_isolation_contract() -> None:
     ):
         assert f'vars.{var_name}' in raw
 
-    # Step ordering: sm_push MUST run BEFORE removing gha-creds-*.json, which MUST precede git push
+    # S5: concurrency group includes head_repository.full_name to avoid fork branch collision
+    conc_group = str((wf.get('concurrency') or {}).get('group') or '')
+    assert 'head_repository.full_name' in conc_group
+
+    # F5: detect job executes PR code so it MUST NOT write to default-branch pip cache
+    for step in detect['steps']:
+        if str(step.get('uses') or '').startswith('actions/setup-python@'):
+            assert 'cache' not in (step.get('with') or {}), 'detect setup-python must not use pip cache'
+
+    # F1: any npm step in repin job under pr/ MUST run as repin-sandbox with env -i, refuse .npmrc, and clean procs before auth
+    auth_idx = next(i for i, s in enumerate(repin['steps']) if str(s.get('uses') or '').startswith('google-github-actions/auth@'))
+    for idx, step in enumerate(repin['steps']):
+        run_txt = step.get('run', '')
+        if 'npm' in run_txt and 'pr/' in run_txt:
+            assert idx < auth_idx, 'PR npm ci must run before GCP auth'
+            assert 'sudo -u repin-sandbox env -i' in run_txt
+            assert '.npmrc' in run_txt
+            assert 'pgrep -u repin-sandbox' in run_txt
+
+    # F3: push step MUST NOT embed PAT in URL/argv; must pass via GIT_CONFIG extraheader env
+    assert '${PUSH_PAT}@' not in repin_runs
+    assert 'GIT_CONFIG_COUNT=1' in repin_runs
+    assert 'http.https://github.com/.extraheader' in repin_runs
+
+    # F4(5): real gha-creds-*.json unreadable check MUST run after auth and before repin_run
     step_ids_and_names = [(s.get('id'), s.get('name', '')) for s in repin['steps']]
+    real_creds_idx = next(i for i, (_, name) in enumerate(step_ids_and_names) if 'real gha-creds' in name.lower())
+    repin_run_idx = next(i for i, (sid, _) in enumerate(step_ids_and_names) if sid == 'repin_run')
+    assert auth_idx < real_creds_idx < repin_run_idx
+    real_creds_run = repin['steps'][real_creds_idx]['run']
+    assert 'sudo -u repin-sandbox test -r' in real_creds_run
+    assert 'GOOGLE_APPLICATION_CREDENTIALS' in real_creds_run
+    assert 'real_gha_creds_missing' in real_creds_run
+
+    # Step ordering: sm_push MUST run BEFORE removing gha-creds-*.json, which MUST precede git push
     sm_push_idx = next(i for i, (sid, _) in enumerate(step_ids_and_names) if sid == 'sm_push')
     cleanup_idx = next(i for i, (_, name) in enumerate(step_ids_and_names) if 'Remove workspace auth credential files' in name)
     push_idx = next(i for i, (_, name) in enumerate(step_ids_and_names) if 'Push re-pin commit' in name)

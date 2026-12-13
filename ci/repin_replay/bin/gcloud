@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Replay shim for `gcloud` placed first on PATH inside sandbox A (Card #192 PR-1).
 
-SA Decision D4:
+SA Decision D4 + CR S1 (CodeQL):
 - `gcloud secrets versions access ...` NEVER reads from the snapshot; returns a per-run
-  non-empty random placeholder string (via REPIN_SECRET_PLACEHOLDER or secrets.token_hex).
+  non-empty dummy placeholder string supplied by B via `REPIN_PLACEHOLDER_VALUE` (or a
+  fresh UUID4 tag if unset) — never a real credential.
 - All other commands look up `gcloud:<argv_json>` in REPIN_SNAPSHOT; on miss, writes
   REPIN_MISS_OUT and exits 75.
 """
@@ -13,8 +14,8 @@ import base64
 import json
 import os
 from pathlib import Path
-import secrets
 import sys
+import uuid
 
 
 def _write_miss_and_exit(argv: list[str]) -> None:
@@ -23,18 +24,18 @@ def _write_miss_and_exit(argv: list[str]) -> None:
         p = Path(miss_out)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({'kind': 'gcloud', 'argv': argv}, ensure_ascii=False) + '\n', encoding='utf-8')
-    sys.stderr.write(f'replay_miss:gcloud:{json.dumps(argv)}\n')
+    sys.stderr.write('replay_miss:gcloud\n')
     sys.exit(75)
 
 
 def main() -> int:
     argv = sys.argv[1:]
-    # SA Decision D4: placeholder for secret access — never recorded in snapshot.
+    # SA Decision D4: non-credential dummy placeholder for secret access — never recorded in snapshot.
     if len(argv) >= 3 and argv[0] == 'secrets' and argv[1] == 'versions' and argv[2] == 'access':
-        placeholder = os.environ.get('REPIN_SECRET_PLACEHOLDER', '').strip()
-        if not placeholder:
-            placeholder = 'repin-placeholder-' + secrets.token_hex(16)
-        sys.stdout.write(placeholder + '\n')
+        dummy = os.environ.get('REPIN_PLACEHOLDER_VALUE', '').strip()
+        if not dummy:
+            dummy = 'repin-placeholder-' + uuid.uuid4().hex
+        sys.stdout.write(dummy + '\n')
         return 0
 
     snap_path = os.environ.get('REPIN_SNAPSHOT', '').strip()

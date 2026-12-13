@@ -1192,6 +1192,55 @@ def test_detect_rejects_missing_or_invalid_pr_fields(tmp_path, monkeypatch, caps
     assert capsys.readouterr().err.splitlines()[0] == expected_code
 
 
+@pytest.mark.parametrize(
+    'board_line',
+    [
+        'Board: stockvision-board#192',
+        'Board：stockvision-board#192',
+        'Board issue: stockvision-board#192',
+        'stockvision-board#192',
+    ],
+)
+def test_detect_accepts_all_mark_live_board_headers_before_release_fields(
+    tmp_path, monkeypatch, capsys, board_line: str
+) -> None:
+    board_dir = str((ROOT / 'ci' / 'board').resolve())
+    if board_dir not in sys.path:
+        sys.path.insert(0, board_dir)
+    import mark_live
+
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+
+    body = f'{board_line}\nRelease-Id: repin-20261216\nReview: {REVIEW_PATH}\n\n## Summary\n'
+    assert mark_live._header_board_refs(body) == {192}
+    deps = h.deps()
+    deps.pr_body = lambda _n: body
+    rc = repin_release.main(['detect', '--source', str(h.repo), '--pr', '704', '--head', head_sha], deps=deps)
+    assert rc == 0, capsys.readouterr().err
+    out = json.loads(capsys.readouterr().out)
+    assert out['mode'] == 'new-grant'
+    assert out['release_id'] == 'repin-20261216'
+
+
+def test_detect_rejects_board_header_after_release_fields(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+
+    bad_order = f'Release-Id: repin-20261216\nReview: {REVIEW_PATH}\nBoard: stockvision-board#192\n'
+    deps = h.deps()
+    deps.pr_body = lambda _n: bad_order
+    rc = repin_release.main(['detect', '--source', str(h.repo), '--pr', '705', '--head', head_sha], deps=deps)
+    assert rc == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'pr_fields_missing:board_header_order'
+
+
 def test_prepare_replay_uses_snapshot_without_gh_or_health_and_checks_sandbox_and_bundle_sha(
     tmp_path, monkeypatch, capsys
 ) -> None:

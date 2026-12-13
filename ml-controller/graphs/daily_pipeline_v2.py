@@ -802,9 +802,8 @@ async def node_load_market_env(state: PipelineStateV2) -> dict:
     """
     logger.info("[Pipeline V2] node_load_market_env")
     run_date = state["run_date"]
-    market_env, _adaptive, barrier, lifecycle, trading_cfg = await _load_market_env_with_backoff(run_date)
+    market_env, adaptive, barrier, lifecycle, trading_cfg = await _load_market_env_with_backoff(run_date)
     hmm_contract = _resolve_runtime_regime_contract(state, scope='pipeline_preflight')
-    adaptive = load_effective_adaptive_params(run_date=run_date)
     adaptive_provenance = adaptive.get("provenance") if isinstance(adaptive, dict) else {}
     logger.info(
         "[Pipeline V2] adaptive params loaded: source=%s computed_at=%s provenance_computed_at=%s",
@@ -5654,6 +5653,38 @@ async def run_pipeline_v2(run_date: str = "", producer_run_id: str = "") -> dict
         }
 
 
+def _seal_l2_inputs_sync(state: PipelineStateV2) -> tuple[str, str]:
+    """Encode L2 state once, upload partial_state, and seal checkpoint from the same in-memory bytes (HC-07 P1-1/P1-3)."""
+    from google.cloud import storage
+    from services.pipeline_input_events import seal_checkpoint
+    from services.runtime_phase_metrics import measured_phase
+
+    run_date = state["run_date"]
+    producer_run_id = state.get("producer_run_id") or f"pipeline-v2:{run_date}"
+    bucket_name, blob_name = _pipeline_async_bucket_and_blob(run_date=run_date, producer_run_id=producer_run_id)
+    with measured_phase("seal_l2_inputs.encode"):
+        persisted_state = {key: value for key, value in state.items() if key != "l3_payloads"}
+        payloads = persisted_state.get("payloads") if isinstance(persisted_state.get("payloads"), list) else []
+        persisted_state["pipeline_payload_identity"] = build_pipeline_payload_identity(payloads)
+        payload = {
+            "schema_version": STATE_SCHEMA_V2,
+            "run_date": run_date,
+            "producer_run_id": producer_run_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "state": persisted_state,
+        }
+        raw = encode_pipeline_state_envelope(payload)
+    with measured_phase("seal_l2_inputs.upload"):
+        storage.Client().bucket(bucket_name).blob(blob_name).upload_from_string(
+            raw,
+            content_type="application/gzip",
+        )
+        original_uri = f"gs://{bucket_name}/{blob_name}"
+    with measured_phase("seal_l2_inputs.seal"):
+        checkpoint_uri = seal_checkpoint(state, raw)
+    return original_uri, checkpoint_uri
+
+
 async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
     from services.pipeline_input_events import InputDeferred
     from services.pipeline_progress import phase
@@ -5662,13 +5693,9 @@ async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
     assert_canonical_window_open(run_date)
     try:
         # Seal observable L2 inputs before a detached dependency can complete.
-        from services.pipeline_input_events import input_context, seal_checkpoint
+        from services.pipeline_input_events import input_context
         async with phase('seal_l2_inputs'):
-            original_uri = _write_pipeline_async_state_artifact(state)
-            from google.cloud import storage
-            bucket_name, key = original_uri[5:].split("/", 1)
-            raw = storage.Client().bucket(bucket_name).blob(key).download_as_bytes()
-            checkpoint_uri = seal_checkpoint(state, raw)
+            original_uri, checkpoint_uri = await asyncio.to_thread(_seal_l2_inputs_sync, state)
         async with phase('prepare_prediction_request', deferred_exception=InputDeferred):
             with input_context(state, checkpoint_uri):
                 modal_payload = await _build_pipeline_modal_prediction_payload(state, state_gcs_uri="")

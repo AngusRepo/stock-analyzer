@@ -225,9 +225,11 @@ export async function runModelIcRollingRefresh(env: Bindings, runDate?: string, 
  * serving model at all.
  */
 export const ROLLING_IC_MATURING_CAUSES: readonly string[] = ['date_coverage_low', 'awaiting_labels_for_serving_version']
+/** Early upper-bound buffer (sessions) when borrowing a same-contract peer lag for a brand-new model with 0 labels (HC-05 P1-4). */
+export const ROLLING_IC_PEER_LAG_EARLY_BUFFER_SESSIONS = 2
 /** Per serving model in a maturing cause: trading sessions since the serving version's first prediction date
- * (`elapsed`) against min_dates + the measured label lag (`limit`). */
-export type RollingIcMaturity = Record<string, { elapsed: number; limit: number }>
+ * (`elapsed`) against min_dates + the measured label lag (`limit`), or peer_lag + 2 while awaiting first labels. */
+export type RollingIcMaturity = Record<string, { elapsed: number; limit: number; source?: 'self' | 'cohort_peer' }>
 type RollingIcState = { serving: [string, any][]; computed: [string, any][]; notServing: number
   state: 'ok' | 'maturing' | 'degraded'; causes: Map<string, string> }
 
@@ -248,7 +250,10 @@ async function twSessionsBetween(kv: KVNamespace, start: string, end: string, me
 /**
  * Bounds each maturing wait with D1 facts the controller returns (serving_version_coverage): the serving
  * version's first prediction date and the model's newest label lag sample (prediction_date -> known_date).
- * A model missing either fact, or an unreadable calendar, is left out and reads as `<cause>_unbounded`.
+ * When a brand-new model name has no own label_lag_sample yet, borrows cohort_label_lag_sample from a
+ * same-contract serving peer with a tighter early upper bound (`peer_lag + 2` sessions) until its first
+ * label arrives. Missing both facts (or an old controller response without cohort_label_lag_sample) leaves
+ * the model out so it reads as `<cause>_unbounded`.
  */
 export async function rollingIcMaturity(kv: KVNamespace | undefined, icData: any, runDate?: string): Promise<RollingIcMaturity> {
   const out: RollingIcMaturity = {}
@@ -258,14 +263,22 @@ export async function rollingIcMaturity(kv: KVNamespace | undefined, icData: any
   const isDate = (v: unknown): v is string => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
   for (const [name, value] of Object.entries(icData?.per_model_ic || {}) as [string, any][]) {
     if (value?.status === 'computed' || value?.status === 'not_serving' || !ROLLING_IC_MATURING_CAUSES.includes(value?.root_cause)) continue
-    const coverage = value?.serving_version_coverage, sample = coverage?.label_lag_sample
+    const coverage = value?.serving_version_coverage
+    const ownSample = coverage?.label_lag_sample
+    const peerSample = coverage?.cohort_label_lag_sample
+    const hasOwnSample = isDate(ownSample?.prediction_date) && isDate(ownSample?.known_date)
+    const hasPeerSample = !hasOwnSample && isDate(peerSample?.prediction_date) && isDate(peerSample?.known_date)
+    const sample = hasOwnSample ? ownSample : hasPeerSample ? peerSample : null
     const minDates = value?.evaluation_contract?.min_dates ?? icData?.min_dates
-    if (!isDate(coverage?.first_prediction_date) || !isDate(sample?.prediction_date) || !isDate(sample?.known_date)
-        || !Number.isSafeInteger(minDates)) continue
+    if (!isDate(coverage?.first_prediction_date) || !sample || !Number.isSafeInteger(minDates)) continue
     try {
       const elapsed = await twSessionsBetween(kv, coverage.first_prediction_date, end, memo)
       const lag = await twSessionsBetween(kv, sample.prediction_date, sample.known_date, memo)
-      out[name] = { elapsed, limit: minDates + lag }
+      const labelledDates = Number.isSafeInteger(coverage?.labelled_dates) ? coverage.labelled_dates : 0
+      const limit = hasPeerSample && labelledDates === 0
+        ? lag + ROLLING_IC_PEER_LAG_EARLY_BUFFER_SESSIONS
+        : minDates + lag
+      out[name] = { elapsed, limit, ...(hasPeerSample ? { source: 'cohort_peer' as const } : {}) }
     } catch {
       // unbounded: the summary and alert report it as degraded
     }

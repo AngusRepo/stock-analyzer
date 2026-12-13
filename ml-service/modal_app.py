@@ -330,8 +330,8 @@ def _prewarm_training_input_cache(
         from google.cloud import storage
         from app.gcs_batch_io import (
             diff_gcs_batch_cache_stats,
-            download_existing_blobs,
             get_gcs_batch_cache_stats,
+            prewarm_disk_cache_blobs,
             prune_gcs_batch_disk_cache,
         )
 
@@ -345,8 +345,8 @@ def _prewarm_training_input_cache(
             for index in range(count)
         ]
         before = get_gcs_batch_cache_stats()
-        loaded = download_existing_blobs(bucket, keys, max_workers=4)
-        missing = [key for key, raw in loaded if raw is None]
+        prewarmed = prewarm_disk_cache_blobs(bucket, [(key, None) for key in keys], max_workers=4)
+        missing = list(prewarmed["missing_objects"])
         retention = prune_gcs_batch_disk_cache() if prune_volume else None
         training_input_cache_volume.commit()
         cache_stats = diff_gcs_batch_cache_stats(before, get_gcs_batch_cache_stats())
@@ -358,8 +358,8 @@ def _prewarm_training_input_cache(
             "cache_role": "performance_only",
             "production_effect": False,
             "inputs": [{"gcs_prefix": prefix, "batch_count": count} for prefix, count in inputs],
-            "objects": sum(1 for _, raw in loaded if raw is not None),
-            "bytes": sum(len(raw) for _, raw in loaded if raw is not None),
+            "objects": int(prewarmed["objects"]),
+            "bytes": int(prewarmed["bytes"]),
             "missing_objects": missing,
             "cache_stats": cache_stats,
             "retention": retention,

@@ -5,7 +5,7 @@ address; results and lineage are read back from trusted immutable objects.
 """
 from __future__ import annotations
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 import logging
+import multiprocessing as mp
 import os
 import re
 import threading
@@ -26,6 +27,9 @@ _CONTEXT = ContextVar('pipeline_input_context', default=None)
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode('utf8')
+
+
+_DEFAULT_ENCODED = encoded
 
 
 def digest(raw):
@@ -207,45 +211,128 @@ async def defer_snapshot(*, business_date, required_history):
     raise InputDeferred(path, 'snapshot')
 
 
+def _defer_prep_process_workers(batch_count: int) -> int:
+    if batch_count <= 1 or encoded is not _DEFAULT_ENCODED:
+        return 0
+    raw = os.environ.get('STOCKVISION_DEFER_PREP_PROCESS_WORKERS', '').strip()
+    if raw == '0':
+        return 0
+    try:
+        cap = int(raw) if raw else 6
+    except ValueError:
+        cap = 6
+    return max(0, min(cap, os.cpu_count() or 4, batch_count))
+
+
 def defer_prep(*, payloads, receipt_template, lock_key, lock_run_id, pit_variants=None):
     """Persist CPU work before spawning; never invoke a model training method."""
     store = bucket()
     log = logging.getLogger(__name__)
     started = time.monotonic()
 
-    from services.prep_compact_rows import materialize_prep_payload
-    encode_lock = threading.Lock()
+    from services.prep_compact_rows import (
+        encode_and_gzip_ipc_prep_payload,
+        materialize_prep_payload,
+        pack_ipc_prep_payload,
+    )
+    from services.runtime_phase_metrics import measured_phase
 
-    def persist(payload):
-        # OOM-1106: json.dumps holds the GIL, so encoding one batch at a time costs no
-        # throughput, and only one batch's rows are expanded to Python objects at once.
-        with encode_lock:
-            raw = encoded(materialize_prep_payload(payload))
-        raw = gzip.compress(raw, mtime=0)
-        path = PREFIX + 'batches/' + digest(raw) + '.json.gz'
+    def _upload_batch(raw: bytes, sha: str):
+        t_up = time.monotonic()
+        path = PREFIX + 'batches/' + sha + '.json.gz'
         blob = store.blob(path)
         try:
             blob.upload_from_string(raw, content_type='application/gzip', if_generation_match=0)
         except PreconditionFailed:
-            if digest(blob.download_as_bytes()) != digest(raw):
+            if digest(blob.download_as_bytes()) != sha:
                 raise ValueError('pipeline_input_batch_conflict')
-        return {'path': path, 'sha256': digest(raw)}, len(raw)
+        return {'path': path, 'sha256': sha}, len(raw), time.monotonic() - t_up
 
-    # Compression and uploads release the GIL; map keeps refs in batch order.
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(payloads)))) as pool:
-        persisted = list(pool.map(persist, payloads))
+    encode_lock = threading.Lock()
+    encode_cpu_s = 0.0
+    gzip_cpu_s = 0.0
+    upload_cpu_s = 0.0
+
+    def _persist_in_thread(payload):
+        # Fallback path: json.dumps holds the GIL, so encoding one batch at a time costs no
+        # throughput and only one batch's rows are expanded to Python objects at once.
+        with measured_phase('defer_prep.encode'):
+            t0 = time.monotonic()
+            with encode_lock:
+                raw = encoded(materialize_prep_payload(payload))
+            enc_s = time.monotonic() - t0
+        with measured_phase('defer_prep.gzip'):
+            t1 = time.monotonic()
+            raw = gzip.compress(raw, mtime=0)
+            gz_s = time.monotonic() - t1
+        sha = digest(raw)
+        with measured_phase('defer_prep.upload'):
+            ref, size, up_s = _upload_batch(raw, sha)
+        return ref, size, enc_s, gz_s, up_s
+
+    persisted: list[tuple[dict, int]] = []
+    proc_workers = _defer_prep_process_workers(len(payloads))
+    with measured_phase('defer_prep.persist_batches'):
+        used_process_pool = False
+        if proc_workers > 1:
+            try:
+                ipc_payloads = [pack_ipc_prep_payload(p) for p in payloads]
+                ctx = mp.get_context('spawn')
+                ordered: list[tuple[dict, int] | None] = [None] * len(payloads)
+                upload_futures = {}
+                with measured_phase('defer_prep.encode_gzip'):
+                    with (
+                        ProcessPoolExecutor(max_workers=proc_workers, mp_context=ctx) as proc_pool,
+                        ThreadPoolExecutor(max_workers=max(1, min(4, len(payloads)))) as upload_pool,
+                    ):
+                        proc_futures = {
+                            proc_pool.submit(encode_and_gzip_ipc_prep_payload, ipc_p): idx
+                            for idx, ipc_p in enumerate(ipc_payloads)
+                        }
+                        for fut in as_completed(proc_futures):
+                            idx = proc_futures[fut]
+                            gz_bytes, sha, timings = fut.result()
+                            encode_cpu_s += timings['encode_s']
+                            gzip_cpu_s += timings['gzip_s']
+                            upload_futures[upload_pool.submit(_upload_batch, gz_bytes, sha)] = idx
+                            del gz_bytes
+                        with measured_phase('defer_prep.upload'):
+                            for ufut in as_completed(upload_futures):
+                                idx = upload_futures[ufut]
+                                ref, size, up_s = ufut.result()
+                                upload_cpu_s += up_s
+                                ordered[idx] = (ref, size)
+                persisted = [item for item in ordered if item is not None]
+                used_process_pool = True
+            except (OSError, PermissionError):
+                log.warning('[InputEvents] defer_prep ProcessPool unavailable; falling back to ThreadPool')
+        if not used_process_pool:
+            # Compression and uploads release the GIL; map keeps refs in batch order.
+            with ThreadPoolExecutor(max_workers=max(1, min(8, len(payloads)))) as pool:
+                rows = list(pool.map(_persist_in_thread, payloads))
+            persisted = [(ref, size) for ref, size, _, _, _ in rows]
+            encode_cpu_s = sum(enc_s for _, _, enc_s, _, _ in rows)
+            gzip_cpu_s = sum(gz_s for _, _, _, gz_s, _ in rows)
+            upload_cpu_s = sum(up_s for _, _, _, _, up_s in rows)
+
     refs = [ref for ref, _ in persisted]
-    log.info('[InputEvents] prep batches persisted count=%d bytes=%d seconds=%.1f',
-             len(refs), sum(size for _, size in persisted), time.monotonic() - started)
+    log.info(
+        '[InputEvents] prep batches persisted count=%d bytes=%d seconds=%.1f '
+        'encode_cpu_s=%.1f gzip_cpu_s=%.1f upload_s=%.1f mode=%s',
+        len(refs), sum(size for _, size in persisted), time.monotonic() - started,
+        encode_cpu_s, gzip_cpu_s, upload_cpu_s,
+        f'process_pool({proc_workers})' if used_process_pool else 'thread_pool',
+    )
     spec = {'batches': refs, 'receipt_template': receipt_template, 'lock_key': lock_key, 'lock_run_id': lock_run_id}
     if pit_variants:
         spec['pit_variants'] = pit_variants  # absent otherwise, so legacy stage digests are unchanged
     store, path, stage = register('prep', spec)
     launched = time.monotonic()
-    try:
-        _launch_missing_prep(store, path, stage)
-    except Exception:
-        log.exception('Prep dispatch uncertain; retained for reconciliation')
+    with measured_phase('defer_prep.dispatch'):
+        try:
+            _launch_missing_prep(store, path, stage)
+        except Exception:
+            log.exception('Prep dispatch uncertain; retained for reconciliation')
     log.info('[InputEvents] prep dispatch seconds=%.1f total_seconds=%.1f',
              time.monotonic() - launched, time.monotonic() - started)
     raise InputDeferred(path, 'prep')

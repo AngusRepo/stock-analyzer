@@ -6,6 +6,8 @@ ordering and explicit missing-object handling.
 """
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -228,6 +230,106 @@ def download_existing_blobs(
                 key, data = future.result()
                 loaded[key] = data
     return [(key, loaded.get(key)) for key in keys]
+
+
+def _load_one_existing_blob(
+    bucket: Any,
+    key: str,
+    *,
+    use_disk_cache: bool = True,
+    memory_cache: bool = False,
+) -> tuple[str, bytes | None]:
+    blob = bucket.blob(key)
+    if not blob.exists():
+        return key, None
+    blob.reload()
+    _add_stat("metadata_checks")
+    generation = str(getattr(blob, "generation", "") or "")
+    if not generation:
+        raise RuntimeError(f"gcs_blob_generation_missing:{key}")
+    expected_size = int(getattr(blob, "size", 0) or 0)
+    identity = _blob_identity(bucket, key, generation)
+    cache_key = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    if memory_cache and cache_key in _BLOB_BYTES_CACHE:
+        raw = _BLOB_BYTES_CACHE[cache_key]
+        if len(raw) == expected_size:
+            _add_stat("hits")
+            _add_stat("memory_hits")
+            return key, raw
+    if use_disk_cache:
+        raw = _read_disk_cache(identity, expected_size)
+        if raw is not None:
+            if memory_cache:
+                _BLOB_BYTES_CACHE[cache_key] = raw
+            return key, raw
+    _add_stat("misses")
+    raw = blob.download_as_bytes(if_generation_match=int(generation))
+    if len(raw) != expected_size:
+        raise RuntimeError(f"gcs_blob_size_mismatch:{key}:{len(raw)}:{expected_size}")
+    _add_stat("gcs_downloads")
+    _add_stat("gcs_download_bytes", len(raw))
+    if memory_cache:
+        _BLOB_BYTES_CACHE[cache_key] = raw
+    if use_disk_cache:
+        _write_disk_cache(identity, raw)
+    return key, raw
+
+
+def iter_existing_blobs(
+    bucket: Any,
+    keys: list[str],
+    *,
+    lookahead: int = 2,
+    memory_cache: bool = False,
+) -> Iterator[tuple[str, bytes | None]]:
+    """Yield `(key, bytes | None)` in `keys` order with bounded lookahead and disk-only caching.
+
+    Uses the generation-bound disk cache (`STOCKVISION_GCS_BATCH_CACHE_DIR`) when configured,
+    and avoids writing `_BLOB_BYTES_CACHE` when `memory_cache=False` (default) so callers do not
+    retain raw compressed `.npz` bytes across training stages.
+    """
+    if not keys:
+        return
+    window = max(1, min(int(lookahead or 2), len(keys), 8))
+    if window == 1:
+        for key in keys:
+            yield _load_one_existing_blob(bucket, key, use_disk_cache=True, memory_cache=memory_cache)
+        return
+    with ThreadPoolExecutor(max_workers=window) as executor:
+        pending: deque = deque()
+        key_iter = iter(keys)
+        for _ in range(window):
+            try:
+                next_key = next(key_iter)
+            except StopIteration:
+                break
+            pending.append(
+                executor.submit(
+                    _load_one_existing_blob,
+                    bucket,
+                    next_key,
+                    use_disk_cache=True,
+                    memory_cache=memory_cache,
+                )
+            )
+        while pending:
+            future = pending.popleft()
+            result = future.result()
+            try:
+                next_key = next(key_iter)
+            except StopIteration:
+                next_key = None
+            if next_key is not None:
+                pending.append(
+                    executor.submit(
+                        _load_one_existing_blob,
+                        bucket,
+                        next_key,
+                        use_disk_cache=True,
+                        memory_cache=memory_cache,
+                    )
+                )
+            yield result
 
 
 def download_verified_blob(bucket: Any, key: str, sha256_hex: str) -> bytes:

@@ -31,7 +31,7 @@ def test_orchestrator_commits_cache_before_training_fanout() -> None:
     assert orchestrator.index('result["stages"]["training_input_cache"]') < orchestrator.index("sequence_records =")
     assert orchestrator.index('result["stages"]["training_input_cache"]') < orchestrator.index('handles: dict[str, object] = {}')
     prewarm = source.split("def _prewarm_training_input_cache", 1)[1].split("def _prepare_training_input_cache_for_payload", 1)[0]
-    assert prewarm.index("download_existing_blobs") < prewarm.index("training_input_cache_volume.commit()")
+    assert prewarm.index("prewarm_disk_cache_blobs") < prewarm.index("training_input_cache_volume.commit()")
 
 
 def test_all_repeated_tabular_downloaders_mount_shared_cache() -> None:

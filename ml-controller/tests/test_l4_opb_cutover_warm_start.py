@@ -406,3 +406,271 @@ def test_warm_start_tool_runs_on_a_packet_sealed_by_r33_switch():
     from services import r33_switch
     source = inspect.getsource(r33_switch)
     assert "'after': next_raw}" in source and 'next_raw = next_raw_config(' in source
+
+
+# ---- board#540: pre-R33 legacy day membership_match warm start (T1-T9) ----
+
+LEGACY_L3_IDENTITY = {
+    'schema_version': 'paired-nav-formal-ml-baseline-v1',
+    'artifact_id': 'active8-ensemble:active8-oof-r128-core16:3c17e21baaec53d9',
+    'cohort_id': 'active8-oof-r128-core16',
+    'payload_checksum': '3c17e21baaec53d9' + '0' * 48,
+    'base_artifact_set_checksum': '2e69aa0ff6ee93c5' + '0' * 48,
+}
+
+
+def _r33_l3_identity():
+    ens = _ensemble()
+    return {
+        'schema_version': 'paired-nav-formal-ml-baseline-v1',
+        'artifact_id': ens['artifact_id'],
+        'cohort_id': ens['cohort_id'],
+        'payload_checksum': ens['payload_checksum'],
+        'base_artifact_set_checksum': ens['base_artifact_set_checksum'],
+    }
+
+
+def _ops_query_from_runs(runs_by_day):
+    """Fake ops_query serving screener_funnel_items JOIN screener_funnel_runs rows."""
+    def query(sql, params):
+        start, end = params[0], params[1]
+        rows = []
+        for d, run_list in runs_by_day.items():
+            if start <= d <= end:
+                for run_id, created_at, symbols in run_list:
+                    for sym in symbols:
+                        rows.append({
+                            'date': d, 'run_id': run_id, 'symbol': sym,
+                            'decision': 'selected', 'created_at': created_at,
+                        })
+        rows.sort(key=lambda r: (r['date'], r['created_at'], r['symbol']))
+        return rows
+    return query
+
+
+def _legacy_runtime(day=DAY, holdings=()):
+    return {
+        'signal_date': day,
+        'l3_identity': dict(LEGACY_L3_IDENTITY),
+        'account': {'holdings': [{'symbol': s} for s in holdings]},
+        'predictions': {},
+    }
+
+
+def test_t1_pre_r33_legacy_day_passes_membership_match_and_records_pool_proof():
+    """T1: pre-R33 day without r33_rank_pool and U == M passes with pool_proof='membership_match'."""
+    symbols, raws = _book()
+    ops = _ops_query_from_runs({DAY: [('run-legacy-1', '2026-11-09T08:05:00Z', symbols)]})
+    override = warm.frozen_override(
+        day=DAY, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+        curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+        load_pool=lambda run_id: (_ for _ in ()).throw(AssertionError('R33 load_pool must not run on legacy day')),
+        load_latest=lambda: warm.load_latest_pool(ops, DAY),
+    )
+    recs = [{'symbol': s} for s in symbols]
+    out, out_recs = override(_legacy_runtime(), recs)
+    assert override.pool_proof == 'membership_match'
+    assert 'pool_proof' not in out and 'pool_proof' not in out['r33_rank_pool']
+    assert all('pool_proof' not in r for r in out_recs)
+    assert out['r33_rank_pool']['screener_run_id'] == 'run-legacy-1'
+    assert out['r33_rank_pool']['signal_date'] == DAY
+    validate_rank_pool(out['r33_rank_pool'], out['predictions'])
+
+
+def test_t2_pre_r33_legacy_day_rejects_extra_or_missing_symbol():
+    """T2: pre-R33 day with U != M (extra non-held symbol OR missing symbol) raises l2_pool_mismatch."""
+    symbols, raws = _book()
+    ops = _ops_query_from_runs({DAY: [('run-legacy-1', '2026-11-09T08:05:00Z', symbols)]})
+
+    def make():
+        return warm.frozen_override(
+            day=DAY, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+            curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+            load_latest=lambda: warm.load_latest_pool(ops, DAY),
+        )
+
+    # Extra non-held symbol in recommendations -> rejected (kills Mutation 2: universe >= members).
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        make()(_legacy_runtime(), [{'symbol': s} for s in symbols] + [{'symbol': '9998'}])
+    # Missing member from recommendations -> rejected.
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        make()(_legacy_runtime(), [{'symbol': s} for s in symbols[:-1]])
+
+
+def test_t3a_t3b_pre_r33_holding_outside_pool_strict_equality_and_projection():
+    """T3a/T3b (SA 12/13 Q-C): U == M passes and projects holding X outside pool; U == M | {X} fails."""
+    symbols, raws = _book()
+    held_outside = '9999'
+    raws_with_x = {**raws, held_outside: {m: 0.25 for m in MODELS}}
+    ops = _ops_query_from_runs({DAY: [('run-legacy-1', '2026-11-09T08:05:00Z', symbols)]})
+
+    def make():
+        return warm.frozen_override(
+            day=DAY, scores=raws_with_x, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+            curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+            load_latest=lambda: warm.load_latest_pool(ops, DAY),
+        )
+
+    # T3a: X not in M, X not in U, U == M -> PASS, X projected into warm_rank_pool & predictions.
+    ov = make()
+    out, _ = ov(_legacy_runtime(holdings=[held_outside]), [{'symbol': s} for s in symbols])
+    assert ov.pool_proof == 'membership_match'
+    row_x = next(r for r in out['r33_rank_pool']['rows'] if r['symbol'] == held_outside)
+    assert row_x['role'] == 'holding_outside_pool' and row_x['held'] is True
+    assert out['predictions'][held_outside][EVIDENCE_KEY]['role'] == 'holding_outside_pool'
+    assert out['predictions'][held_outside][EVIDENCE_KEY]['held'] is True
+    validate_rank_pool(out['r33_rank_pool'], out['predictions'])
+
+    # T3b: X not in M, but X appears in U -> l2_pool_mismatch (strict U == M).
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        make()(_legacy_runtime(holdings=[held_outside]),
+               [{'symbol': s} for s in symbols] + [{'symbol': held_outside}])
+
+
+def test_t4_r33_day_missing_r33_rank_pool_still_fails_closed():
+    """T4 (kills Mutation 1): R33 l3_identity without r33_rank_pool MUST NOT enter legacy branch."""
+    symbols, raws = _book()
+    ops = _ops_query_from_runs({DAY: [('run-r33-1', '2026-11-09T08:05:00Z', symbols)]})
+    r33_runtime = {
+        'signal_date': DAY,
+        'l3_identity': _r33_l3_identity(),
+        'account': {'holdings': []},
+        'predictions': {},
+    }
+    override = warm.frozen_override(
+        day=DAY, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+        curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+        load_pool=lambda run_id: _pool(symbols, run=run_id),
+        load_latest=lambda: warm.load_latest_pool(ops, DAY),
+    )
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        override(r33_runtime, [{'symbol': s} for s in symbols])
+
+
+def test_t5_r33_day_run_id_and_sha_mismatch_unchanged_and_recorded_run_proof():
+    """T5: R33 recorded_run path enforces run_id and pool_membership_sha256 unchanged."""
+    symbols, raws = _book()
+    r33_rt = {
+        'signal_date': DAY,
+        'l3_identity': _r33_l3_identity(),
+        'r33_rank_pool': {'screener_run_id': 'run-1', 'pool_membership_sha256': 'p' * 64},
+        'account': {'holdings': []},
+        'predictions': {},
+    }
+    ok_override = _override(symbols, raws, run='run-1', sha='p' * 64)
+    ok_override(deepcopy(r33_rt), [{'symbol': symbols[0]}])
+    assert ok_override.pool_proof == 'recorded_run'
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        _override(symbols, raws, run='run-other', sha='p' * 64)(deepcopy(r33_rt), [{'symbol': symbols[0]}])
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        _override(symbols, raws, run='run-1', sha='q' * 64)(deepcopy(r33_rt), [{'symbol': symbols[0]}])
+
+
+def test_t6_multi_run_day_uses_latest_run_only_and_empty_fails_closed():
+    """T6 (kills Mutation 3): multi-run day picks latest (created_at, run_id), rejects older run match."""
+    symbols, raws = _book()
+    older_members = symbols[:-1]
+    latest_members = symbols
+    ops = _ops_query_from_runs({
+        DAY: [
+            ('run-early', '2026-11-09T07:30:00Z', older_members),
+            ('run-late', '2026-11-09T08:15:00Z', latest_members),
+        ],
+    })
+    members, receipt = warm.load_latest_pool(ops, DAY)
+    assert members == sorted(latest_members)
+    assert receipt['screener_run_id'] == 'run-late' and receipt['signal_date'] == DAY
+
+    def make():
+        return warm.frozen_override(
+            day=DAY, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+            curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+            load_latest=lambda: warm.load_latest_pool(ops, DAY),
+        )
+
+    ov = make()
+    out, _ = ov(_legacy_runtime(), [{'symbol': s} for s in latest_members])
+    assert ov.pool_proof == 'membership_match' and out['r33_rank_pool']['screener_run_id'] == 'run-late'
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        make()(_legacy_runtime(), [{'symbol': s} for s in older_members])
+    with pytest.raises(ValueError, match='r33_rank_pool_empty'):
+        warm.load_latest_pool(_ops_query_from_runs({}), DAY)
+
+
+def test_t7_pre_r33_day_with_fold_leakage_fails_at_fold_trained_before(monkeypatch):
+    """T7 (kills Mutation 4): leakage guard runs before frozen_override/replay_day_v3 on legacy day."""
+    table = _table()
+    calendar = sorted(table['calendar_index'], key=table['calendar_index'].get)
+    day = calendar[30]
+    cutover_biz = calendar[36]
+    # Train end within horizon of `day` -> violates fold_trained_before.
+    windows = {'w_leak': {'train_end': calendar[30 - table['horizon']], 'test_start': day, 'test_end': day}}
+    oof_rows = [{'prediction_date': day, 'symbol': '2330', 'model_name': m, 'raw_score': 0.5, 'fold_id': 'w_leak'}
+                for m in MODELS]
+    ensemble = _ensemble()
+    live = {'artifact': {'l3_identity': dict(IDENTITY), 'model_checksum': 'm' * 64}}
+
+    def market_q(sql, params):
+        # 5 sessions closing strictly before cutover_biz so hold_status returns None.
+        return [{'date': calendar[31 + i]} for i in range(5)]
+
+    clients = {
+        'market': type('M', (), {'query': staticmethod(market_q)})(),
+        'paper': object(),
+        'learning': object(),
+    }
+    from services import l4_opb_arm_replay as arm_replay
+    monkeypatch.setattr(arm_replay, 'replay_day_v3',
+                        lambda **kw: (_ for _ in ()).throw(AssertionError('replay_day_v3 must not run on leaky fold')))
+    with pytest.raises(ValueError, match='fold_labels_not_before_day'):
+        warm.replay_warm_day(
+            live=live, day=day, cutover_business_date=cutover_biz, oof_rows=oof_rows, windows=windows,
+            table=table, ensemble=ensemble, clients=clients,
+            load_latest=lambda: (_ for _ in ()).throw(AssertionError('load_latest must not run before leakage guard')),
+        )
+
+
+def test_t8_real_20261020_trimmed_fixture_passes_membership_match():
+    """T8: 20-symbol fixture derived from real 2026-10-20 plan + pool_s9.json passes end-to-end."""
+    from pathlib import Path
+    fixture = json.loads((Path(__file__).resolve().parent / 'fixtures' / 'opb_warm_pre_r33_20261020.json').read_text())
+    day = fixture['signal_date']
+    symbols = fixture['symbols']
+    rng = np.random.default_rng(1020)
+    raws = {s: {m: float(rng.normal()) for m in MODELS} for s in symbols}
+    ops = _ops_query_from_runs({day: [(fixture['screener_run_id'], fixture['created_at'], symbols)]})
+
+    def market_1020(sql, params):
+        days = [f'2026-09-{d:02d}' for d in range(10, 29)] + [day]
+        return [{'stock_id': s, 'date': d, 'volume': 1e6} for s in params[:-2] for d in days]
+
+    override = warm.frozen_override(
+        day=day, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+        curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=market_1020,
+        load_latest=lambda: warm.load_latest_pool(ops, day),
+    )
+    runtime = {
+        'signal_date': day,
+        'l3_identity': dict(fixture['l3_identity']),
+        'account': {'holdings': [{'symbol': s} for s in fixture['holdings']]},
+        'predictions': {},
+    }
+    out, _ = override(runtime, [{'symbol': s} for s in symbols])
+    assert override.pool_proof == 'membership_match'
+    assert not warm._is_r33_identity(fixture['l3_identity'])
+    assert out['r33_rank_pool']['screener_run_id'] == fixture['screener_run_id']
+    assert out['r33_rank_pool']['coverage']['pool_rows'] == 20
+    validate_rank_pool(out['r33_rank_pool'], out['predictions'])
+
+
+def test_t9_pre_r33_legacy_day_rejects_signal_date_mismatch():
+    """T9 (kills Mutation 7): legacy branch still enforces runtime['signal_date'] == day."""
+    symbols, raws = _book()
+    ops = _ops_query_from_runs({DAY: [('run-legacy-1', '2026-11-09T08:05:00Z', symbols)]})
+    override = warm.frozen_override(
+        day=DAY, scores=raws, ensemble=_ensemble(), l3_identity={**IDENTITY, 'cohort_id': 'c1'},
+        curve=_curve(), ehat_receipt={'estimator': warm.EHAT_SOURCE}, market_query=_market(),
+        load_latest=lambda: warm.load_latest_pool(ops, DAY),
+    )
+    with pytest.raises(ValueError, match='l2_pool_mismatch'):
+        override(_legacy_runtime(day='2026-11-10'), [{'symbol': s} for s in symbols])

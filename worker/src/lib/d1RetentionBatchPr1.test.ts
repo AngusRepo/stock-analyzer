@@ -50,6 +50,7 @@ import {
   resolveEveningChainBusinessDate,
 } from './retentionEveningChainGuard'
 import { buildBoundedRetentionSelect, buildExactRetentionDelete, buildRetentionBacklogProbe } from './retentionExactRows'
+import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import { RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
 import {
   GATED_DRAIN_POLICY_IDS,
@@ -171,12 +172,10 @@ function loadDomainDb(domain: 'ops' | 'paper' | 'core' | 'market' | 'learning'):
   db.exec('PRAGMA foreign_keys = ON;')
   db.exec(readFileSync(`domain-schemas/${domain}.sql`, 'utf8'))
   if (domain === 'ops') {
-    // Apply ops 0001 baseline policies + ops 0031 PR-1 draft gates (skip ALTER TABLE since ops.sql already has hot_window_unit).
+    // Apply ops 0001/0007 baseline policies + ops 0031 PR-1 draft gates (skip ALTER TABLE since ops.sql already has hot_window_unit).
+    seedOpsRetentionDefaults(db)
     const m31 = readFileSync('domain-migrations/ops/0031_d1_retention_batch_pr1.sql', 'utf8')
       .replace(/ALTER TABLE[\s\S]*?;/m, '')
-    // Seed learning_lineage_v1 parent policy so FK on data_retention_dataset_gates passes.
-    db.exec(`INSERT OR IGNORE INTO data_retention_policies VALUES
-      ('learning_lineage_v1','learning','*',120,3650,'r2','archive_delete',1,1,'active','seed',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);`)
     db.exec(m31)
   }
   return db

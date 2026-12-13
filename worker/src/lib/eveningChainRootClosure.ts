@@ -1,3 +1,4 @@
+import type { Bindings } from '../types'
 import {
   loadLatestSchedulerRootTicket,
   updateSchedulerExecutionTicket,
@@ -381,9 +382,18 @@ export async function closeEveningChainRootAndLog(
   // An already-failed (or skipped) root was reported when it closed; re-sending it as error could replace a
   // same-run success receipt. An already-successful root may re-send its success (receipt recovery).
   if (closure.status === 'closed_success' || (closure.status === 'closed_error' && !closure.already_terminal)) {
+    let loggedSummary = closure.summary
+    if (closure.status === 'closed_success' && input.alertEnv && 'DB' in input.alertEnv) {
+      const { formatEveningMarketDrainRunwayNote } = await import('./storageCapacityTradingRunway')
+      const marketDrainNote = await formatEveningMarketDrainRunwayNote(
+        input.alertEnv as Pick<Bindings, 'DB'> & Partial<Bindings>,
+        closure.business_date,
+      )
+      if (marketDrainNote) loggedSummary = `${loggedSummary}${marketDrainNote}`
+    }
     await logSchedulerResult(kv, 'evening-chain', {
       status: closure.status === 'closed_success' ? 'success' : 'error',
-      summary: closure.summary,
+      summary: loggedSummary,
       error: closure.blockers.length ? closure.blockers.join(',') : undefined,
       duration_ms: 0,
       run_id: closure.canonical_run_id ?? input.canonicalRunId,
@@ -393,6 +403,9 @@ export async function closeEveningChainRootAndLog(
       strict: input.strict ?? true,
       supersedePrevious: input.supersedePrevious,
     }, input.alertEnv)
+    if (loggedSummary !== closure.summary) {
+      return { ...closure, summary: loggedSummary }
+    }
   }
   return closure
 }

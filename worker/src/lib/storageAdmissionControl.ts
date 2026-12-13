@@ -9,7 +9,7 @@ const CRITICAL_UTILIZATION_PCT = 90
 // Below 90% (75-90% drain band) storage admission monitors only and does not
 // block producers; these tasks stop at the approved 90% critical gate
 // (docs/releases/2026-10-04-weekend-research-recovery.md, commit afe348f0).
-const DRAIN_BLOCKED_TASKS = new Set([
+const HIGH_WRITE_PRODUCER_TASKS = new Set([
   'weekly-optuna',
   'weekly-backtest',
   'monte-carlo',
@@ -34,7 +34,7 @@ const DRAIN_BLOCKED_TASKS = new Set([
 ])
 
 const CRITICAL_BLOCKED_TASKS = new Set([
-  ...DRAIN_BLOCKED_TASKS,
+  ...HIGH_WRITE_PRODUCER_TASKS,
   'strategy-learning',
   'strategy-learning-finalize',
   'external-evidence',

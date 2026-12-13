@@ -296,6 +296,24 @@
           "default_owner": "worker/src/lib/tradingConfig.ts:EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT",
           "optuna": false,
           "note": "PAPER-EXEC-FILL-GAP E3: the one owner of execution-time quote freshness (book, L5 board, L5 odd-lot, swing signal; replaces env EXECUTION_BOOK_MAX_AGE_MS, the odd-lot quote age env and the swing 90 s literal). Absent from the merged config until set (Paper grant identity); absent reads the default, which equals the pre-E3 values, so leaving it unset changes no decision. All four fields or none; an invalid value fails closed. Not in any Optuna search space. Pre-trade stale_quote DEFER and L4 account valuation stay on position.maxQuoteAgeMs."
+        },
+        "risk.sharpe_rolling_threshold": {
+          "owner": "trading:config",
+          "type": "number",
+          "default": 0.5,
+          "deprecated": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "Wei 2026-12-11 AQ (board#620 / #227): retired as T1.3 Optuna trigger (checkRollingSharpe removed from riskTriggers.ts) and repurposed solely as a display-only reference threshold in GET /api/paper/drawdown-check (paperDrawdownCheck.ts; never halts or scales orders). Kept in KV and DEFAULT_TRADING_CONFIG (marked Deprecated for trigger ownership) to preserve live Paper grant config identity until the next planned re-pin. Distinct from R4 gate's Sharpe > 0.5 live-readiness precondition."
+        },
+        "risk.dd_spike_threshold": {
+          "owner": "trading:config",
+          "type": "number",
+          "default": 0.08,
+          "deprecated": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
+          "optuna": false,
+          "note": "Deprecated (Wei 2026-12-11 AQ, board#620 / #227): T1.4 checkDailyDrawdown removed from riskTriggers.ts; single-day loss control is owned exclusively by P8 (trading:risk_config.portfolio.dailyPnlLossLimit and portfolio.dailyPnlLossLimitPct in riskChecks/p8DailyPnl.ts). Kept in KV and DEFAULT_TRADING_CONFIG so the config identity matches the live Paper grant; remove on the next planned re-pin."
         }
       }
     },
@@ -322,6 +340,22 @@
           "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.regimeConfirmSessions",
           "optuna": false,
           "note": "Wei 2026-11-24 (board#416 RISK-BLACK-VTURN with R33-NEW-36/H1, AskUserQuestion): the HMM family maps to a risk level only after it repeats on 2 consecutive sessions (marketRiskRuntime.ts confirmRegimeFamily over the prior REGIME_CONFIRMATION_LOOKBACK_SESSIONS = 10 sessions; a session without a verified HMM family neither confirms nor resets the run; a value outside [1, 10] adds the blocker regime_confirmation_policy_invalid). Why 2: without confirmation the HMM family changed 26 times in 64 sessions (41%). In the 11/24 replay (0050 proxy, 2026-03-23..11-20, n=161) adding only the 2-session confirmation was the single change whose bootstrap 90% CI excluded zero (+0.71%, CI [+0.09%, +1.47%]; +11.26% / MDD -10.26% vs current +10.48% / -10.46%); with the calibrated de-duplication it replayed +10.89% / MDD -10.02% (PR #256 commit 4054f434 records +10.80% / -10.02%). The confirmation alone also cut level changes from 57 to 51; under a 5-day block bootstrap the calibrated version's return is indistinguishable from current (+0.44pp, CI [-4.61, +6.12]). Wei 2026-12-03 (board#423 REGIME-STRATEGY, R2-1): keep 2 here and 1 for trading:config regimePolicy.l1VetoConfirmSessions, two concepts with separate owners. Not in any Optuna or GA search space (no ml-controller / ml-service reference); changed by hand only."
+        },
+        "portfolio.dailyPnlLossLimit": {
+          "owner": "trading:risk_config",
+          "type": "number",
+          "default": -30000,
+          "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.dailyPnlLossLimit",
+          "optuna": false,
+          "note": "P8 single-day absolute loss halt threshold (TWD, negative). Single owner of single-day loss control together with portfolio.dailyPnlLossLimitPct in worker/src/lib/riskChecks/p8DailyPnl.ts (supersedes retired T1.4 checkDailyDrawdown per Wei 2026-12-11 AQ, board#620 / #227). Threshold unchanged; not in any Optuna search space."
+        },
+        "portfolio.dailyPnlLossLimitPct": {
+          "owner": "trading:risk_config",
+          "type": "number",
+          "default": -0.03,
+          "default_owner": "worker/src/lib/riskConfig.ts:DEFAULT_RISK_CONFIG.portfolio.dailyPnlLossLimitPct",
+          "optuna": false,
+          "note": "P8 single-day percentage loss halt threshold (-3% vs prior day NAV). Single owner of single-day loss control together with portfolio.dailyPnlLossLimit in worker/src/lib/riskChecks/p8DailyPnl.ts (supersedes retired T1.4 checkDailyDrawdown per Wei 2026-12-11 AQ, board#620 / #227). Threshold unchanged; not in any Optuna search space."
         }
       }
     }

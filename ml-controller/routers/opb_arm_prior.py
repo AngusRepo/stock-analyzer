@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from services.opb_counterfactual_prior import (
 )
 
 router = APIRouter(prefix="/opb_arm_prior", tags=["opb_arm_prior"])
+_OPB_ARM_PRIOR_LOCK = asyncio.Lock()
 
 
 class OpbArmPriorRefreshReq(BaseModel):
@@ -131,8 +133,7 @@ def _seal_prior_before_publication(candidate: dict[str, Any], *, preview: bool =
     return _verified_sealed_prior(row, candidate), row
 
 
-@router.post("/refresh")
-async def refresh_opb_arm_prior(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
+def _refresh_opb_arm_prior_sync(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
     # Event recovery reuses the first compatible frozen registration, not a
     # refreshed retrospective data query. All other registered candidates remain
     # in the original daily comparison inventory and family denominator.
@@ -199,3 +200,9 @@ async def refresh_opb_arm_prior(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
         'config_projection_verified': False,
         "production_mutation_allowed": False,
     }
+
+
+@router.post("/refresh")
+async def refresh_opb_arm_prior(req: OpbArmPriorRefreshReq) -> dict[str, Any]:
+    async with _OPB_ARM_PRIOR_LOCK:
+        return await asyncio.to_thread(_refresh_opb_arm_prior_sync, req)

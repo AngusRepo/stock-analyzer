@@ -41,8 +41,6 @@ function legacyLoad(db: DatabaseSync, cutoff: string, stockIds: number[]): Map<n
 function openDb(): DatabaseSync {
   const db = new DatabaseSync(':memory:')
   db.exec(schema.match(/CREATE TABLE IF NOT EXISTS stock_prices \([\s\S]*?\n\);/)![0])
-  db.exec(read('../../domain-migrations/market/0004_legacy_schema_alignment.sql')
-    .match(/ALTER TABLE stock_prices ADD COLUMN avg_price REAL;/)![0])
   for (const index of schema.matchAll(/CREATE INDEX IF NOT EXISTS \w+\s+ON stock_prices\([^;]*\);/g)) db.exec(index[0])
   return db
 }

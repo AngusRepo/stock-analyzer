@@ -7,6 +7,7 @@ import { active8OofContinuationDelay } from './active8OofContinuationPolicy'
 import { active8DailyClosureFenceKey } from './active8DailyClosureFence'
 import { runActive8OofLifecycle } from './controllerResearchWorkflows'
 import { admitSchedulerExecutionTicket, schedulerDeliveryIdentity, updateSchedulerExecutionTicket } from './schedulerExecutionTickets'
+import { domainSchemaStatements } from './domainSchemaReplay.testSupport'
 
 // Executes the real scheduler-callback handler for Active-8 job callbacks (replaces the source-text
 // contract). Only the fixture schema and the queue/controller boundaries are stand-ins.
@@ -21,10 +22,12 @@ async function fixture(run: (f: any) => Promise<void>) {
     const learning = await mf.getD1Database('LEARNING')
     const paper = await mf.getD1Database('PAPER')
     const kv = await mf.getKVNamespace('KV')
-    await paper.prepare(`CREATE TABLE paper_order_intents(intent_key TEXT PRIMARY KEY,account_id INTEGER,trade_date TEXT,
-      symbol TEXT,side TEXT,source TEXT,status TEXT,created_at TEXT,updated_at TEXT,order_id INTEGER,error_message TEXT)`).run()
+    for (const stmt of domainSchemaStatements('paper')) {
+      await paper.prepare(stmt).run()
+    }
+    await paper.prepare('INSERT OR IGNORE INTO l4_portfolio_head_v1(account_id,plan_id) VALUES(1,NULL)').run()
     for (const [db, file] of [[ops, 'domain-migrations/ops/0011_scheduler_execution_tickets.sql'],
-      [learning, 'migrations/0102_active8_oof_freshness_sla.sql'], [paper, 'domain-migrations/paper/0005_l4_distribution.sql']] as const) {
+      [learning, 'migrations/0102_active8_oof_freshness_sla.sql']] as const) {
       for (const sql of fs.readFileSync(file, 'utf8').replace(/^--.*$/gm, '').split(';').map(s => s.trim()).filter(Boolean)) {
         await db.prepare(sql).run()
       }

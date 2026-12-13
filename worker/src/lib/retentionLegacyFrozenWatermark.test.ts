@@ -8,6 +8,7 @@ import {
   retentionR2PolicyConfig,
   runRetentionArchiveOnly,
 } from './retentionArchiveOnly'
+import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 
 // Legacy schema slice with the production indexes these sources seek through.
 const LEGACY_DDL = `
@@ -164,6 +165,7 @@ test('a frozen legacy source parks its cursor at the cutoff and later runs read 
   try {
     legacy.exec(LEGACY_DDL)
     ops.exec(OPS_DDL)
+    seedOpsRetentionDefaults(ops)
     // 2026-05-01 holds an obsolete run; 2026-05-02 has only its latest run.
     seedScreener(legacy, '2026-05-01', [
       { id: 'obsolete', status: 'success', created: '2026-05-01 09:00', items: 3 },
@@ -209,6 +211,7 @@ for (const [label, notCutOver] of [
       legacy.exec(LEGACY_DDL)
       legacy.exec(notCutOver)
       ops.exec(OPS_DDL)
+    seedOpsRetentionDefaults(ops)
       seedScreener(legacy, '2026-05-01', [
         { id: 'obsolete', status: 'success', created: '2026-05-01 09:00', items: 3 },
         { id: 'latest', status: 'success', created: '2026-05-01 10:00', items: 4 },
@@ -228,6 +231,7 @@ test('the final archive resumes from the watermark, closes every legacy dataset,
   try {
     legacy.exec(LEGACY_DDL)
     ops.exec(OPS_DDL)
+    seedOpsRetentionDefaults(ops)
     seedScreener(legacy, '2026-05-01', [
       { id: 'obsolete', status: 'success', created: '2026-05-01 09:00', items: 3 },
       { id: 'latest', status: 'success', created: '2026-05-01 10:00', items: 4 },

@@ -67,12 +67,6 @@ function fixture(hooks: SqliteD1Hooks = {}) {
   sql.exec(readFileSync('domain-schemas/core.sql', 'utf8'))
   sql.exec(readFileSync('domain-schemas/market.sql', 'utf8'))
   sql.exec(readFileSync('domain-schemas/ops.sql', 'utf8'))
-  // HC-D4 schema drift: domain-schemas/market.sql omits these 4 columns present in prod via
-  // domain-migrations/market/0004_legacy_schema_alignment.sql:5-8.
-  sql.exec('ALTER TABLE financials ADD COLUMN operating_income REAL;')
-  sql.exec('ALTER TABLE financials ADD COLUMN net_income REAL;')
-  sql.exec('ALTER TABLE financials ADD COLUMN total_assets REAL;')
-  sql.exec('ALTER TABLE financials ADD COLUMN total_liabilities REAL;')
   return { sql, env: { DB: sqliteD1(sql, hooks) } as any }
 }
 

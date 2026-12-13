@@ -29,6 +29,7 @@ import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStor
 import { latchAtrOnce } from './paperAtrOnceState'
 import { ATR_ONCE_POLICY } from './paperAtrOnce'
 import { checkL4RotationGate } from './l4RotationGate'
+import { readDomainSchema } from './domainSchemaReplay.testSupport'
 
 for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_remainder_expired','l4_lot_remainder_g14','l4_lot_remainder_daily_cap','l4_lot_remainder_daily_cap_l5_veto','l4_lot_remainder_fee_cap','l4_lot_remainder_odd_book_down','l4_lot_remainder_g14_cut','rotation_readiness','rotation_sector_reservation','hold_owner_consistency','hold_owner_repair','owner_price_622','owner_price_626','owner_limit_changed','p5_small_trial','daily_orl','hard_stop','20_sessions','closing_auction','atr_veto','missing_book','unchanged_stream_book','atr_sparse_warmup','atr_sparse_missing','clock_domain','clock_domain_stale','clock_domain_dead_heartbeat','odd_lot_fee','holding_503_recovery','all_books_missing','controller_static_book','wide_live_book','submit_expired']) test(
   scenario==='missing_book'?'native swing missing broker book updates baseline without entry'
@@ -38,7 +39,7 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
   const ownerPriceCase=scenario.startsWith('owner_')
   f.env.PAPER_DAILY_PLAN_OWNER='premarket_once_v1'
   f.env.PAPER_INTRADAY_ENTRY_OWNER=SWING_POLICY_VERSION
-  f.sqls.paper.exec(fs.readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql',import.meta.url),'utf8'))
+  f.sqls.paper.exec(readDomainSchema('paper'))
   f.ports.allocateL4Private=async()=>{throw new Error('fixture_plan_already_supplied')}
   f.env.SHIOAJI_PROXY_URL='https://fixture.invalid'
   if(scenario.startsWith('atr_sparse')) {

@@ -7,15 +7,16 @@ import { createHash } from 'node:crypto'
 import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, validateL4PortfolioPlan, storeL4PortfolioPlan, readL4PortfolioPlan, l4TargetExecutionDecision, l4TargetExitShares, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { acquirePaperBuyIntent, completePaperBuyIntent } from './paperOrderIntent'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
+import { readDomainSchema, seedPaperL4PortfolioHead } from './domainSchemaReplay.testSupport'
 
 async function main() {
   const sql=new DatabaseSync(':memory:')
   sql.exec(`CREATE TABLE maintenance_task_leases(lease_group TEXT PRIMARY KEY,task_name TEXT NOT NULL,owner_id TEXT NOT NULL,
     lease_expires_at TEXT NOT NULL,acquired_at TEXT DEFAULT CURRENT_TIMESTAMP,heartbeat_at TEXT DEFAULT CURRENT_TIMESTAMP)`)
 
-  sql.exec(`CREATE TABLE paper_order_intents(intent_key TEXT PRIMARY KEY,account_id INTEGER,trade_date TEXT,symbol TEXT,side TEXT,source TEXT,status TEXT,created_at TEXT,updated_at TEXT,order_id INTEGER,error_message TEXT)`)
-  sql.exec(readFileSync(new URL('../../domain-migrations/paper/0005_l4_distribution.sql',import.meta.url),'utf8'))
-  sql.exec(`CREATE TABLE paper_exit_intents(account_id INTEGER,state TEXT); CREATE TABLE paper_orders(id INTEGER PRIMARY KEY,account_id INTEGER,source TEXT,created_at TEXT); CREATE TABLE paper_accounts(id INTEGER PRIMARY KEY,cash REAL);INSERT INTO paper_accounts VALUES(1,1000000); CREATE TABLE paper_positions(account_id INTEGER,symbol TEXT,shares INTEGER); CREATE TABLE paper_settlements(account_id INTEGER,settled INTEGER,side TEXT,amount REAL);`)
+  sql.exec(readDomainSchema('paper'))
+  seedPaperL4PortfolioHead(sql)
+  sql.exec("INSERT INTO paper_accounts(id,cash,initial_cash) VALUES(1,1000000,1000000);")
   function statement(query:string,args:any[]=[]):any {
     return {bind:(...values:any[])=>statement(query,values),
       first:async()=>sql.prepare(query).get(...args) ?? null,
@@ -100,7 +101,7 @@ async function main() {
   assert.equal(l4TargetExitShares(sell),1234)
   assert.equal(l4TargetExitShares({...sell,symbol:'A',shares:4000}),1000)
   assert.equal(l4TargetExitShares({...sell,symbol:'A',shares:3100}),0)
-  sql.exec("INSERT INTO paper_positions VALUES(1,'A',1000)")
+  sql.exec("INSERT INTO paper_positions(account_id,symbol,shares,avg_cost) VALUES(1,'A',1000,100)")
   assert.equal((await acquirePaperBuyIntent(env,'2026-09-14','A',{planId:first.plan.plan_id,currentShares:1000})).acquired,false)
   assert.equal((await acquirePaperBuyIntent(env,'2026-09-14','A',{planId:second.plan.plan_id,currentShares:999})).acquired,false)
   const one=await acquirePaperBuyIntent(env,'2026-09-14','A',{planId:second.plan.plan_id,currentShares:1000})

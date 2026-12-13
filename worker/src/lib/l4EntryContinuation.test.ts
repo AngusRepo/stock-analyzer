@@ -10,11 +10,12 @@ import { acquirePaperBuyIntent } from './paperOrderIntent'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { resolvePositionExit } from './positionExitArbiter'
 import { entrySizingLot, g14ParticipationCapShares, l4EntryTargetShares, lockedEntryShares } from './paperEntryTasks'
+import { readDomainSchema } from './domainSchemaReplay.testSupport'
 
 const id='a'.repeat(64),day='2026-10-14'
 async function fixture() {
   const f=l4NativeFixture();f.ports.nowMs=Date.parse(`${day}T11:20:20+08:00`)
-  f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql',import.meta.url),'utf8'))
+  f.sqls.paper.exec(readDomainSchema('paper'))
   const plan:L4PortfolioPlan={schema_version:'l4-portfolio-plan-v1',owner:'l4_distribution',account_id:1,
     signal_date:'2026-10-13',plan_id:id,parent_plan_id:null,policy_identity:'b'.repeat(64),model_checksum:'c'.repeat(64),
     nav_at_decision:961382.63,account_anchor:{order_watermark:0,cash:1e6,positions:[],settlement:{unsettledBuyAmount:0,unsettledSellAmount:0}},

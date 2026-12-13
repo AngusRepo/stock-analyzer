@@ -353,7 +353,7 @@ class _ActivateWorld:
         def spy(chain, start, target):
             self.expectations.append((start, target))
             return expectation(chain, start, target)
-        monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
+        monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
         monkeypatch.setattr(self.tool, 'risk_view_expectation', spy)
         monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'activate', '--workspace-root', str(tmp_path),
                                           '--out', str(self.out), '--controller', str(self.controller),

@@ -25,7 +25,7 @@ def admission(tmp_path, *, mode='new-grant', bundle=b'bundle', recorded=None):
 
 
 def test_admission_bundle_becomes_the_native_runner_when_unset_or_matching(tmp_path, monkeypatch):
-    monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
+    monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
     adm = admission(tmp_path)
     expected = str((tmp_path / 'native-paper.cjs').resolve())
     bundle = activate.use_admission_bundle(adm)
@@ -45,14 +45,14 @@ def test_caller_native_paper_runner_differs_from_admission_is_refused(tmp_path, 
 
 
 def test_bundle_must_match_the_admission_receipt(tmp_path, monkeypatch):
-    monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
+    monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
     with pytest.raises(RuntimeError, match='admission_native_bundle_checksum_mismatch'):
         activate.use_admission_bundle(admission(tmp_path, recorded='0' * 64))
-    assert 'NATIVE_PAPER_RUNNER' not in activate.os.environ
+    assert activate.os.environ.get('NATIVE_PAPER_RUNNER') == ''
 
 
 def test_reuse_admission_has_no_bundle_to_run(tmp_path, monkeypatch):
-    monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
+    monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
     with pytest.raises(SystemExit, match='new-grant admission'):
         activate.use_admission_bundle(admission(tmp_path, mode='reuse', recorded=''))
 
@@ -185,7 +185,7 @@ def test_wrong_admission_stops_before_load_environment(tmp_path, monkeypatch):
         new_key='ml:active8:paper_runtime_approval:v1:r31',
         admitted_key='ml:active8:paper_runtime_approval:v1:wrel',
     )
-    monkeypatch.delenv('NATIVE_PAPER_RUNNER', raising=False)
+    monkeypatch.setenv('NATIVE_PAPER_RUNNER', '')
     fake_rc = types.ModuleType('runtime_context')
 
     def boom():

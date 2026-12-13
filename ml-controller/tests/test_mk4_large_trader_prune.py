@@ -490,3 +490,192 @@ def test_cli_preflight_and_draft_delete(sim, capsys):
     assert mk4.main(['--sqlite', str(sim['db']), '--local-gcs-dir', str(sim['gcs']), 'delete', '--manifest', manifest,
                      '--confirm', 'x']) == 2
     assert mk4.main(['--sqlite', str(sim['db']), 'verify', '--date', DAY, '--manifest', manifest]) == 3
+
+
+# ---------------------------------------------------------------- Card #645: pre_option_type layout + --evidence-run
+
+# Excerpt from real 2026-06-25 option raw (run finlab-v4-3y-20260701-1782951243148):
+# same (symbol, 到期月份(週別)) key has distinct 買權 and 賣權 values (last-wins = 賣權 for 中鋼, 買權 for 臺指).
+JUNE25_OPTION_RAW_EXCERPT = [
+    {
+        'symbol': '中鋼', 'date': '2026-06-25', '買賣權': '買權', '到期月份(週別)': '所有契約',
+        'key_date': '2026-06-25 10:20:25.538430',
+        '買方前五大交易人部位數': 331.0, '買方前五大交易人占比(%)': 94.8,
+        '買方前十大交易人部位數': 349.0, '買方前十大交易人占比(%)': 100.0,
+        '賣方前五大特定法人部位數': 0.0, '賣方前五大特定法人占比(%)': 0.0,
+        '全市場未沖銷部位數': 349.0, 'stock_id': '中鋼',
+    },
+    {
+        'symbol': '中鋼', 'date': '2026-06-25', '買賣權': '賣權', '到期月份(週別)': '所有契約',
+        'key_date': '2026-06-25 10:20:25.538430',
+        '買方前五大交易人部位數': 185.0, '買方前五大交易人占比(%)': 98.9,
+        '買方前十大交易人部位數': 187.0, '買方前十大交易人占比(%)': 100.0,
+        '賣方前五大特定法人部位數': 150.0, '賣方前五大特定法人占比(%)': 80.2,
+        '全市場未沖銷部位數': 187.0, 'stock_id': '中鋼',
+    },
+    {
+        'symbol': '臺指', 'date': '2026-06-25', '買賣權': '賣權', '到期月份(週別)': '所有契約',
+        'key_date': '2026-06-25 10:20:25.538430',
+        '買方前五大交易人部位數': 27856.0, '買方前五大交易人占比(%)': 30.9,
+        '買方前十大交易人部位數': 38264.0, '買方前十大交易人占比(%)': 42.4,
+        '賣方前五大特定法人部位數': 3208.0, '賣方前五大特定法人占比(%)': 3.6,
+        '全市場未沖銷部位數': 90100.0, 'stock_id': '臺指',
+    },
+    {
+        'symbol': '臺指', 'date': '2026-06-25', '買賣權': '買權', '到期月份(週別)': '所有契約',
+        'key_date': '2026-06-25 10:20:25.538430',
+        '買方前五大交易人部位數': 27453.0, '買方前五大交易人占比(%)': 34.9,
+        '買方前十大交易人部位數': 31894.0, '買方前十大交易人占比(%)': 40.5,
+        '賣方前五大特定法人部位數': 1078.0, '賣方前五大特定法人占比(%)': 1.4,
+        '全市場未沖銷部位數': 78600.0, 'stock_id': '臺指',
+    },
+]
+
+
+def _build_pre_option_d1_rows(raw_rows: list[dict], *, run: str, first_wins: bool = False) -> list[dict]:
+    skip = {'symbol', 'date', '到期月份(週別)', 'key_date', 'stock_id'}
+    kept: dict[tuple[str, str], dict] = {}
+    for raw in raw_rows:
+        cat = f"{raw['symbol']} / {raw['到期月份(週別)']}"
+        for col, val in raw.items():
+            if col in skip:
+                continue
+            key = (col, cat)
+            if first_wins and key in kept:
+                continue
+            num = float(val) if isinstance(val, (int, float)) else None
+            txt = None if num is not None else str(val)
+            kept[key] = {'dataset': 'tw_taifex_option_large_trader', 'field': col, 'category': cat,
+                         'value': num, 'text_value': txt}
+    scope = mk4.load_scope()
+    return [{**r, 'rowid': i + 1, 'lineage_json': json.dumps({'run_id': run})}
+            for i, r in enumerate(kept.values()) if not mk4.keep_py(scope, r['dataset'], r['category'])]
+
+
+def test_pre_option_type_layout_all_matched_and_first_wins_rejected(tmp_path):
+    """Tasks 1.3(a) & 1.3(b): pre_option_type matches last-wins 100%, excludes key_date, keeps 買賣權 as field,
+    and rejects first-wins D1 rows; futures tie-break stays current."""
+    day = '2026-06-25'
+    run = 'finlab-v4-3y-20260701-1782951243148'
+    gcs = tmp_path / 'gcs'
+    raw_dir = gcs / mk4.FINLAB_RAW.format(run=run, dataset='x').rsplit('/', 1)[0]
+    raw_dir.mkdir(parents=True)
+    pl.DataFrame(JUNE25_OPTION_RAW_EXCERPT).write_parquet(raw_dir / 'tw_taifex_option_large_trader.parquet')
+    scope = mk4.load_scope()
+
+    # 1.3(a): last-wins D1 rows -> all_matched with pre_option_type layout; keep-scope 臺指 is not counted as extra_oos
+    last_rows = _build_pre_option_d1_rows(JUNE25_OPTION_RAW_EXCERPT, run=run, first_wins=False)
+    assert any(r['field'] == '買賣權' and r['text_value'] == '賣權' for r in last_rows)
+    assert not any(r['field'] == 'key_date' for r in last_rows)
+    ev = mk4.finlab_raw_check(last_rows, scope, day, mk4.LocalStorage(gcs), tmp_path / 'out_last')
+    assert ev['status'] == 'all_matched'
+    assert ev['matched'] == len(last_rows)
+    assert ev['value_mismatch'] == 0 and ev['missing_in_raw'] == 0 and ev['raw_out_of_scope_not_in_d1'] == 0
+    entry = ev['runs'][f'{run}/tw_taifex_option_large_trader']
+    assert entry['layout'] == 'pre_option_type'
+    assert entry['matched_by_layout']['current'] == 0
+    assert entry['matched_by_layout']['legacy_pre_expiry'] == 0
+
+    # 1.3(b): first-wins D1 rows (買權 values instead of 賣權) MUST fail value check (not all_matched)
+    first_rows = _build_pre_option_d1_rows(JUNE25_OPTION_RAW_EXCERPT, run=run, first_wins=True)
+    assert any(r['field'] == '買賣權' and r['text_value'] == '買權' for r in first_rows)
+    ev_first = mk4.finlab_raw_check(first_rows, scope, day, mk4.LocalStorage(gcs), tmp_path / 'out_first')
+    assert ev_first['status'] != 'all_matched'
+    assert ev_first['value_mismatch'] > 0
+    assert ev_first['runs'][f'{run}/tw_taifex_option_large_trader']['layout'] == 'pre_option_type'
+
+
+def test_evidence_run_override_refused_when_lineage_raw_exists(sim):
+    """Tasks 1.3(c): --evidence-run MUST abort if lineage run's raw already exists in storage."""
+    other_run = 'finlab-v4-daily-20261124-9999999999999'
+    with pytest.raises(Abort, match='evidence_run_refused_lineage_raw_exists'):
+        mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, sim['out'],
+                   storage=mk4.LocalStorage(sim['gcs']),
+                   evidence_runs=[f'tw_taifex_*={other_run}'])
+    assert mk4.main(['--sqlite', str(sim['db']), '--local-gcs-dir', str(sim['gcs']), 'export',
+                     '--date', DAY, '--out', str(sim['out'] / 'cli'),
+                     '--evidence-run', f'tw_taifex_*={other_run}']) == 2
+
+    class _FailingCatStorage(mk4.LocalStorage):
+        def cat(self, obj: str) -> bytes | None:
+            raise Abort('gcs_cat_failed:simulated_503')
+
+    with pytest.raises(Abort, match='evidence_run_lineage_check_failed'):
+        mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, sim['out'] / 'cat_fail',
+                   storage=_FailingCatStorage(sim['gcs']),
+                   evidence_runs=[f'tw_taifex_*={other_run}'])
+
+
+def test_evidence_run_override_records_manifest_and_fails_on_single_mismatch_or_extra_oos(sim, tmp_path):
+    """Tasks 1.3(d): --evidence-run succeeds when lineage raw is raw_missing (recording evidence_run_override &
+    preserving original lineage run), and is NOT all_matched if even 1 row mismatches OR an extra out-of-scope
+    key exists in the override raw."""
+    override_run = 'finlab-v4-daily-20261124-override'
+    gcs = sim['gcs']
+    # Move original lineage raw to the override run path so lineage raw is raw_missing (like 2026-08-20).
+    for ds in ('tw_taifex_futures_large_trader', 'tw_taifex_option_large_trader'):
+        src = gcs / mk4.FINLAB_RAW.format(run=RUN, dataset=ds)
+        dst = gcs / mk4.FINLAB_RAW.format(run=override_run, dataset=ds)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+        src.unlink()
+
+    # Without --evidence-run: must NOT auto-discover override_run -> stays unmatched / raw_missing
+    m_auto = json.loads(mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, tmp_path / 'no_override',
+                                   storage=mk4.LocalStorage(gcs)).read_text(encoding='utf-8'))
+    assert m_auto['finlab_raw_evidence']['status'] == 'unmatched'
+    assert 'evidence_run_override' not in m_auto
+
+    # With --evidence-run tw_taifex_*=<override_run>: all_matched + manifest records override & keeps lineage run
+    m_path = mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, tmp_path / 'with_override',
+                        storage=mk4.LocalStorage(gcs),
+                        evidence_runs=[f'tw_taifex_*={override_run}'])
+    m = json.loads(m_path.read_text(encoding='utf-8'))
+    assert m['finlab_raw_evidence']['status'] == 'all_matched'
+    assert m['finlab_raw_evidence']['matched'] == m['rows']
+    assert m['finlab_raw_evidence']['raw_out_of_scope_not_in_d1'] == 0
+    assert {r['layout'] for r in m['finlab_raw_evidence']['runs'].values()} == {'current'}
+    fut_entry = m['finlab_raw_evidence']['runs'][f'{RUN}/tw_taifex_futures_large_trader']
+    assert fut_entry['matched_by_layout']['current'] == fut_entry['matched_by_layout']['pre_option_type']
+    assert set(m['finlab_raw_evidence']['runs'].keys()) == {
+        f'{RUN}/tw_taifex_futures_large_trader',
+        f'{RUN}/tw_taifex_option_large_trader',
+    }
+    assert m['evidence_run_override'] == [
+        {'dataset': 'tw_taifex_futures_large_trader', 'lineage_run': RUN, 'evidence_run': override_run, 'reason': 'lineage_raw_missing'},
+        {'dataset': 'tw_taifex_option_large_trader', 'lineage_run': RUN, 'evidence_run': override_run, 'reason': 'lineage_raw_missing'},
+    ]
+
+    # Extra out-of-scope key in override raw -> NOT all_matched (design D2: extra keys only allowed in keep scope)
+    fut_path = gcs / mk4.FINLAB_RAW.format(run=override_run, dataset='tw_taifex_futures_large_trader')
+    orig_fut_bytes = fut_path.read_bytes()
+    extra_row = pl.DataFrame([{
+        'date': DAY, 'symbol': '額外契約XYZ', '到期月份(週別)': '所有契約',
+        **{f: 99.0 for f in FIELDS},
+    }])
+    pl.concat([pl.read_parquet(fut_path), extra_row]).write_parquet(fut_path)
+    m_extra = json.loads(mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, tmp_path / 'extra_oos',
+                                    storage=mk4.LocalStorage(gcs),
+                                    evidence_runs=[f'tw_taifex_*={override_run}']).read_text(encoding='utf-8'))
+    assert m_extra['finlab_raw_evidence']['raw_out_of_scope_not_in_d1'] == len(FIELDS)
+    assert m_extra['finlab_raw_evidence']['status'] != 'all_matched'
+    fut_path.write_bytes(orig_fut_bytes)
+
+    # Corrupt 1 D1 row -> override run MUST NOT be all_matched
+    conn = sqlite3.connect(sim['db'])
+    conn.execute("UPDATE canonical_regime_context_daily SET value = -999 WHERE date = ? AND category = '股票期貨000 / 所有契約' AND field = ?",
+                 (DAY, FIELDS[0]))
+    conn.commit()
+    conn.close()
+    m_bad = json.loads(mk4.export(mk4.SqliteD1(sim['db']), sim['scope'], DAY, tmp_path / 'one_mismatch',
+                                  storage=mk4.LocalStorage(gcs),
+                                  evidence_runs=[f'tw_taifex_*={override_run}']).read_text(encoding='utf-8'))
+    assert m_bad['finlab_raw_evidence']['status'] == 'partial'
+    assert m_bad['finlab_raw_evidence']['value_mismatch'] == 1
+
+    # Invalid/unmatched --evidence-run pattern aborts fail-closed
+    with pytest.raises(Abort, match='evidence_run_matched_no_dataset'):
+        mk4.parse_evidence_runs(['no_such_dataset=run1'], sim['scope'].keys())
+    with pytest.raises(Abort, match='bad_evidence_run'):
+        mk4.parse_evidence_runs(['tw_taifex_*=../escape'], sim['scope'].keys())
+

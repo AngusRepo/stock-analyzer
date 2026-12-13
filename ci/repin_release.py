@@ -784,12 +784,10 @@ def run_formal(
             '--workspace-root', str(resolved_workspace),
             '--out', str(resolved_chain_dir),
             '--controller', str(source / 'ml-controller'),
+            '--admission-dir', str((out / 'admission').resolve()),
             '--source-grant', str(out / 'admission' / 'source-grant.json'),
         ]
-        grant_env = {
-            **os.environ,
-            'NATIVE_PAPER_RUNNER': str((out / 'admission' / 'native-paper.cjs').resolve()),
-        }
+        grant_env = dict(os.environ)
         grant_proc = deps.run_policy_grant(grant_argv, grant_env, source)
         _write_subprocess_log(out / 'logs' / 'policy-grant.log', grant_proc)
         dst_grants = out / 'admission' / 'policy-grants.json'

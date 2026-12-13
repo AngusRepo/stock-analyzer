@@ -168,8 +168,13 @@ stocks.get('/', async (c) => {
 })
 
 // ─── GET /api/stocks/search?q=xxx ────────────────────────────────────────────
+// D1 rejects a LIKE pattern over 50 bytes (#651): '%' + q + '%' must stay within it, so q gets 48 bytes.
+export const STOCK_SEARCH_MAX_QUERY_BYTES = 48
 stocks.get('/search', async (c) => {
-  const q     = c.req.query('q') ?? ''
+  const q     = (c.req.query('q') ?? '').trim()
+  if (new TextEncoder().encode(q).length > STOCK_SEARCH_MAX_QUERY_BYTES) {
+    return c.json({ error: `搜尋字串最多 ${STOCK_SEARCH_MAX_QUERY_BYTES} bytes（約 16 個中文字）` }, 400)
+  }
   const limit = parsePosInt(c.req.query('limit'), 20)
   const { results } = await databaseForDataDomain(c.env, 'core').prepare(
     `SELECT * FROM stocks WHERE (symbol LIKE ? OR name LIKE ?) ORDER BY in_current_watchlist DESC, symbol LIMIT ?`

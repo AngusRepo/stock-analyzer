@@ -313,20 +313,23 @@ def test_tampered_or_invalid_hinge_fails_closed():
 
 def test_legacy_step_table_still_serves_and_rebuilds_with_its_own_estimator():
     oof = _oof()
-    source = _source(oof)
-    step = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL, estimator=serving.ESTIMATOR)
-    again = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL, estimator=serving.estimator_of(step))
+    legacy_source = fit_calibration(models=MODELS, oof=oof, pool_by_date=POOL, round_trip_cost=0.0018,
+                                    min_block_weight=MIN_BLOCK_DAYS, tie_rule="sequential_v0",
+                                    inputs={"cohort_id": "c1", "manifest_checksum": "m" * 64})
+    step = serving.build_serving_table(source=legacy_source, oof=oof, pool_by_date=POOL, estimator=serving.ESTIMATOR)
+    again = serving.build_serving_table(source=legacy_source, oof=oof, pool_by_date=POOL,
+                                        estimator=serving.estimator_of(step))
     assert serving.table_bytes(step) == serving.table_bytes(again)
     assert serving.serving_range(step) == (min(b["mean_excess"] for b in step["blocks"]),
                                            max(b["mean_excess"] for b in step["blocks"]))
-    # Byte for byte what c9d333ff (before the hinge) built from the same inputs.
+    # Byte for byte what c9d333ff (before the hinge and pava_tie_rule) built from the same inputs.
     import hashlib
     assert hashlib.sha256(serving.table_bytes(step)).hexdigest() == \
         "69015b6b5d72d0700ea84fe61590664ef50190ed5678919ca1778668031acd75"
-    hinge = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL)
+    hinge = serving.build_serving_table(source=legacy_source, oof=oof, pool_by_date=POOL)
     assert serving.table_bytes(hinge) != serving.table_bytes(step)
     with pytest.raises(ValueError, match="r33_serving_estimator_unknown"):
-        serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL, estimator=None)
+        serving.build_serving_table(source=legacy_source, oof=oof, pool_by_date=POOL, estimator=None)
 
 
 def test_sanity_reads_the_hinge_curve():
@@ -370,3 +373,95 @@ def test_each_estimator_has_its_own_table_path_and_display_quantiles():
     assert abs(share_below_median - 0.5) < 0.05
     step = serving.build_serving_table(source=source, oof=oof, pool_by_date=POOL, estimator=serving.ESTIMATOR)
     assert serving.score_position(step, [0.0]) is None
+
+
+def _load_pava_fixture_gen():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures" / "generate_r33_pava_sequential_v0_fixture.py"
+    spec = importlib.util.spec_from_file_location("r33_pava_seq_v0_fixture_gen", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_t4_golden_sequential_v0_payload_reproduces_bit_for_bit():
+    """T4: golden legacy payload generated on origin/main d1276398 reproduces bit-for-bit."""
+    gen = _load_pava_fixture_gen()
+
+    fixture = json.loads(gen.FIXTURE_PATH.read_text(encoding="utf-8"))
+    validate_payload(fixture)
+    assert "pava_tie_rule" not in fixture["inputs"]
+    assert serving.tie_rule_of(fixture) == "sequential_v0"
+
+    oof = gen.build_tie_bug_oof()
+    refit_v0 = fit_calibration(
+        oof=oof, pool_by_date=gen.POOL, round_trip_cost=gen.ROUND_TRIP_COST,
+        min_block_weight=MIN_BLOCK_DAYS, models=gen.MODELS, inputs=dict(gen.INPUTS),
+        tie_rule="sequential_v0",
+    )
+    assert refit_v0["payload_checksum"] == fixture["payload_checksum"]
+    assert refit_v0["blocks"] == fixture["blocks"]
+
+    # Confirm the fixture genuinely triggers the tie bug (aggregate_v1 differs).
+    new_v1 = fit_calibration(
+        oof=oof, pool_by_date=gen.POOL, round_trip_cost=gen.ROUND_TRIP_COST,
+        min_block_weight=MIN_BLOCK_DAYS, models=gen.MODELS, inputs=dict(gen.INPUTS),
+    )
+    assert new_v1["inputs"]["pava_tie_rule"] == "aggregate_v1"
+    assert len(fixture["blocks"]) == 2 and len(new_v1["blocks"]) == 3
+    assert new_v1["payload_checksum"] != fixture["payload_checksum"]
+
+    # build_serving_table reproduces the legacy fixture without raising (both hinge & step).
+    hinge = serving.build_serving_table(source=fixture, oof=oof, pool_by_date=gen.POOL)
+    assert serving.validate_serving(hinge, source_checksum=fixture["payload_checksum"]) is hinge
+    step = serving.build_serving_table(source=fixture, oof=oof, pool_by_date=gen.POOL, estimator=serving.ESTIMATOR)
+    assert serving.validate_serving(step, source_checksum=fixture["payload_checksum"]) is step
+
+
+def test_t5_new_payload_records_aggregate_v1_and_rejects_rule_downgrade():
+    """T5: new seal writes inputs.pava_tie_rule='aggregate_v1', rebuilds, and refuses rule downgrade."""
+    gen = _load_pava_fixture_gen()
+
+    oof = gen.build_tie_bug_oof()
+    source = fit_calibration(
+        oof=oof, pool_by_date=gen.POOL, round_trip_cost=gen.ROUND_TRIP_COST,
+        min_block_weight=MIN_BLOCK_DAYS, models=gen.MODELS, inputs=dict(gen.INPUTS),
+    )
+    assert source["inputs"]["pava_tie_rule"] == "aggregate_v1"
+    assert serving.tie_rule_of(source) == "aggregate_v1"
+
+    table = serving.build_serving_table(source=source, oof=oof, pool_by_date=gen.POOL)
+    assert serving.validate_serving(table, source_checksum=source["payload_checksum"]) is table
+    assert table["inputs"]["pava_tie_rule"] == "aggregate_v1"
+
+    # Mutating pava_tie_rule without re-signing fails checksum validation.
+    tampered = json.loads(json.dumps(source))
+    tampered["inputs"]["pava_tie_rule"] = "sequential_v0"
+    with pytest.raises(ValueError, match="r33_calibration_payload_checksum_invalid"):
+        serving.build_serving_table(source=tampered, oof=oof, pool_by_date=gen.POOL)
+
+    # Even re-signing with downgraded pava_tie_rule fails source reproduction.
+    forged = build_payload(
+        blocks=source["blocks"], variant=source["variant"], horizon_sessions=source["horizon_sessions"],
+        model_order=source["model_order"],
+        inputs=dict(source["inputs"], pava_tie_rule="sequential_v0"),
+        diagnostics=source["diagnostics"],
+    )
+    with pytest.raises(ValueError, match="r33_crossfit_source_not_reproduced"):
+        serving.build_serving_table(source=forged, oof=oof, pool_by_date=gen.POOL)
+
+
+def test_t6_tie_rule_of_and_calibration_job_reject_unknown_rule():
+    """T6: unknown pava_tie_rule fails closed in tie_rule_of, fit_calibration, crossfit_expected_excess."""
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        serving.tie_rule_of({"inputs": {"pava_tie_rule": "x"}})
+    oof = _oof()
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        fit_calibration(models=MODELS, oof=oof, pool_by_date=POOL, round_trip_cost=0.0018,
+                        inputs={"cohort_id": "c1"}, tie_rule="x")
+    pooled = pool_score_table(oof, POOL, models=MODELS)
+    with pytest.raises(ValueError, match="r33_calibration_pava_tie_rule_unknown"):
+        crossfit_expected_excess(pooled, tie_rule="x")

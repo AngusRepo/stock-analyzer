@@ -1,0 +1,47 @@
+{
+  "blocks": [
+    {
+      "mean_excess": -0.009166666666666667,
+      "n": 160,
+      "score_hi": 0.0,
+      "score_lo": -1.224744871391589,
+      "weight": 13.333333333333359
+    },
+    {
+      "mean_excess": 0.01833333333333338,
+      "n": 80,
+      "score_hi": 1.224744871391589,
+      "score_lo": 1.224744871391589,
+      "weight": 6.66666666666666
+    }
+  ],
+  "diagnostics": {
+    "crossfit_above_cost": {
+      "days_with_picks": 20,
+      "picks_per_day": 4.0,
+      "realized_excess_mean": 0.018333333333333333
+    },
+    "days": 20,
+    "entry_limit_up_rows_excluded": 0,
+    "rows": 240,
+    "uninformative_model_days": {}
+  },
+  "horizon_sessions": 5,
+  "inputs": {
+    "cohort_id": "tie-bug-golden-v0",
+    "manifest_checksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "min_block_weight": 1.0,
+    "round_trip_cost": 0.0018
+  },
+  "model_order": [
+    "LightGBM",
+    "ExtraTrees",
+    "TabM",
+    "GNN"
+  ],
+  "payload_checksum": "008e602012b1288f94823d2f3c724d4a372463325bf399e7392c4365cf8d1f2d",
+  "schema_version": "r33-roster-isotonic-excess-v2",
+  "target": "daily_pool_centered_excess_return",
+  "variant": "mean_z",
+  "weighting": "each_day_equal"
+}

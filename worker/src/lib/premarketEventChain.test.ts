@@ -4,7 +4,6 @@ import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import fs from 'node:fs'
 import { ensurePremarketEventChain, premarketCauseText, premarketPublicationDisplayMeta, processPremarketEvent, projectExpiredRunHistory, type PremarketWork } from './premarketEventChain'
 import { buildPendingBuyStateSummary } from './pendingBuyStateSummary'
-import { formatPendingBuyBriefing } from './pendingBuyBriefingSummary'
 import type { UpdateQueueMsg } from '../types'
 const date='2026-09-14'
 function fixture() {
@@ -534,10 +533,12 @@ test('publication display reads cached closure state only: no TWSE fetch, no KV 
   assert.equal(meta.status,'error');assert.deepEqual(calls,[])
  }finally{globalThis.fetch=realFetch;kv.put=realPut;kv.delete=realDelete;f.close()}
 })
-test('daily briefing keeps the failure reason visible when the failed run still lists items',()=>{
+test('pending buy state summary keeps the failure reason visible when the failed run still lists items',()=>{
  const state=buildPendingBuyStateSummary([{symbol:'2330'} as any],{status:'error',error_message:'premarket_publication_expired:publish:0:queued'} as any)
- const text=formatPendingBuyBriefing([{symbol:'2330',name:'TSMC',ml_entry_price:1,ml_stop_loss:0.9} as any],state)
- assert.match(text,/^\*\*流程失敗\*\*.*\n狀態異常：premarket_publication_expired:publish:0:queued（以下候選不會執行）\n- \*\*2330 TSMC\*\*/)
+ assert.equal(state.state,'error')
+ assert.equal(state.label,'流程失敗')
+ assert.equal(state.error_message,'premarket_publication_expired:publish:0:queued')
+ assert.equal(state.active_count,1)
 })
 for(const scenario of ['finalized','legacy_owner','error_run','check_unavailable'])test(`publication display leaves executable or non-applicable runs unchanged: ${scenario}`,async()=>{
  const f=fixture()

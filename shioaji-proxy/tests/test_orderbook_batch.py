@@ -359,13 +359,13 @@ def test_live_stream_keeps_unchanged_book_without_resubscribe(monkeypatch):
     assert book["confirmed_at"] != old
     assert book["stream_heartbeat_age_ms"] is not None
 
-    proxy.last_ticks["3004"] = {"price": 100.5, "timestamp": now.isoformat(),
-                                "updated_at": now.isoformat(), "session_epoch": 7}
+    proxy.last_trade_ticks["3004"] = {"price": 100.5, "timestamp": now.isoformat(),
+                                      "updated_at": now.isoformat(), "session_epoch": 7}
     status_code, refreshed = proxy._orderbook_payload("3004", refresh=False)
     assert status_code == 200
     assert refreshed["price"] == 100.5
     assert refreshed["price_source"] == "streaming_tick"
-    proxy.last_ticks["3004"]["price"] = 101.0
+    proxy.last_trade_ticks["3004"]["price"] = 101.0
     status_code, stale = proxy._orderbook_payload("3004", refresh=False)
     assert status_code == 503
     assert stale["confirmation_mode"] == "stream_book_price_disagrees_with_tick"
@@ -711,7 +711,7 @@ def test_execution_snapshot_reads_fresh_tick_cache_without_sdk_call(monkeypatch)
     now = datetime.now(proxy.TW_TZ).isoformat()
     proxy.connected = True
     proxy._process_poisoned = False
-    proxy.last_ticks["2330"] = {
+    proxy.last_trade_ticks["2330"] = {
         "symbol": "2330",
         "price": 100.5,
         "volume": 10,
@@ -788,7 +788,7 @@ def test_market_risk_reads_streaming_proxy_tick_without_sdk(monkeypatch):
     now = datetime.now(proxy.TW_TZ).isoformat()
     proxy.connected = True
     proxy._process_poisoned = False
-    proxy.last_ticks["0050"] = {
+    proxy.last_trade_ticks["0050"] = {
         "symbol": "0050",
         "price": 200.0,
         "change_rate": -2.1,
@@ -850,7 +850,7 @@ def test_display_quotes_uses_90_second_source_time_without_sdk_or_subscription(m
         monkeypatch.setattr(proxy, name, forbidden)
     for symbol, age, epoch in [("2330",20,4),("0050",91,4),("6217",-1,4),("6994",1,3)]:
         ts = (now-timedelta(seconds=age)).isoformat()
-        proxy.last_ticks[symbol] = {"price":100, "price_chg":1, "timestamp":ts, "updated_at":ts, "session_epoch":epoch}
+        proxy.last_trade_ticks[symbol] = {"price":100, "price_chg":1, "timestamp":ts, "updated_at":ts, "session_epoch":epoch}
     result = proxy.display_quotes(proxy.BatchRequest(symbols=["2330","0050","6217","6994"]))
     assert set(result["data"]) == {"2330"}
     assert result["data"]["2330"]["price_chg"] == 1
@@ -868,7 +868,7 @@ def test_display_quotes_normalizes_naive_broker_time_for_utc_consumers(monkeypat
     proxy.connected = True
     proxy._process_poisoned = False
     proxy._session_epoch = 4
-    proxy.last_ticks["6994"] = {
+    proxy.last_trade_ticks["6994"] = {
         "price": 31.95, "price_chg": -0.1, "change_rate": -0.31,
         "timestamp": "2026-10-05T13:05:25.813537", "session_epoch": 4,
     }

@@ -74,9 +74,11 @@ subscribed: set[str] = set()
 # When each board-lot Tick subscription last succeeded (TW ISO time). Streaming minute bars
 # only cover ticks after this moment, so a value after 09:00:00 means the opening auction was missed.
 tick_subscribed_at: dict[str, str] = {}
+TW_TZ = timezone(timedelta(hours=8))
 # KBAR-NOTRADE-1208: broker session epoch and generation of each board-lot Tick subscription.
 # The generation changes on every new Tick subscribe, reconnect (epoch) and process restart (instance id).
 PROCESS_INSTANCE_ID = uuid.uuid4().hex[:12]
+PROCESS_STARTED_AT = datetime.now(TW_TZ).isoformat(timespec="milliseconds")
 tick_subscription_epoch: dict[str, int] = {}
 tick_subscription_generation: dict[str, str] = {}
 _tick_subscribe_seq = 0
@@ -128,7 +130,6 @@ _quote_session_event: str | None = None
 _price_buffer: dict[str, deque] = defaultdict(lambda: deque(maxlen=30))
 _stop_breach_dispatch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stop-breach-dispatch")
 
-TW_TZ = timezone(timedelta(hours=8))
 TW_SESSION_OPEN_MINUTE = 9 * 60
 TW_SESSION_CLOSE_MINUTE = 13 * 60 + 30
 
@@ -287,7 +288,7 @@ def orderbook_effective_confirmation(
     heartbeat_age_ms = quote_stream_heartbeat_age_ms()
     if heartbeat_age_ms is None or heartbeat_age_ms > 10_000:
         return None, "stream_heartbeat_stale"
-    tick = last_ticks.get(symbol) or {}
+    tick = last_trade_ticks.get(symbol) or {}
     tick_time = parse_quote_time(tick.get("updated_at"))
     if (tick.get("session_epoch") == _session_epoch and tick_time is not None
             and tick_time > direct and 0 <= (now - tick_time).total_seconds() * 1000 <= 10_000):
@@ -387,8 +388,12 @@ def _tick_event_datetime(value) -> datetime:
 
 
 def record_stock_tick(symbol: str, tick: dict) -> None:
-    """Caller holds _state_lock. last_ticks keeps every tick (quotes, heartbeat, liveness, stop latch as before);
-    minute bars and the volume accounting take real trades only."""
+    """Caller holds _state_lock.
+    last_ticks keeps every callback for stream liveness only (quote_stream_heartbeat_age_ms,
+    _last_symbol_callback, /health cached_ticks).
+    last_trade_ticks keeps real (non-simtrade) trade ticks only and feeds every price reader
+    (get_snapshot /quote /quotes /snapshots, _orderbook_payload, orderbook_effective_confirmation,
+    /trend, /market-risk, /display-quotes, minute bars, and volume accounting)."""
     last_ticks[symbol] = tick
     if tick.get("simtrade"):
         simtrade_ticks_excluded[symbol] = simtrade_ticks_excluded.get(symbol, 0) + 1
@@ -610,6 +615,10 @@ class BarStorePreconditionFailed(Exception):
     """Another writer (a newer instance) changed the object since this process last wrote or read it."""
 
 
+class _BarStoreRetryConflict(Exception):
+    """Retry after a 412 precondition check hit another 412 race; re-queue symbol as dirty."""
+
+
 _bar_store_client = None  # tests inject a fake with write(name, text) / read(name)
 _bar_store_lock = threading.Lock()
 _bar_store_dirty: set[str] = set()
@@ -617,9 +626,11 @@ _bar_store_wakeup = threading.Event()
 _bar_store_thread: threading.Thread | None = None
 bar_store_stats: dict[str, object] = {"writes": 0, "write_failures": 0, "last_write_error": None,
                                       "restores": 0, "read_failures": 0, "last_read_error": None,
-                                      "superseded_skips": 0}
-# Object generation this process last wrote or read, per object name (for the SIGTERM precondition).
+                                      "superseded_skips": 0, "precondition_retries": 0}
+# Object generation this process last wrote or read, per object name (for GCS ifGenerationMatch).
 _bar_store_generations: dict[str, int] = {}
+# Object names proven to be owned by a newer instance during normal runtime; skipped without network I/O.
+_bar_store_superseded: set[str] = set()
 
 
 def bar_store_client():
@@ -684,6 +695,7 @@ def bar_store_payload(symbol: str) -> dict | None:
         # Exchange cumulative volume through the last completed bar (the in-progress minute excluded).
         "total_volume_through": total_through,
         "process_instance": PROCESS_INSTANCE_ID,
+        "process_started_at": PROCESS_STARTED_AT,
         "session_epoch": epoch,
         "subscription_generation": generation,
         "subscribed_at": subscribed_at,
@@ -703,18 +715,62 @@ def _bar_store_record_failure(kind: str, label: str, exc: Exception) -> None:
     print(f"[BarStore] {kind} failed: {label} {type(exc).__name__}: {str(exc)[:120]}", flush=True)
 
 
+def _bar_store_owner_decision(text: str | None) -> str:
+    """Classify the current bar-store object owner on 412:
+    'absent' (retry with gen 0), 'self' (same instance), 'older' (safe to take over),
+    or 'newer' (newer instance, missing process_started_at, or unparseable -> skip)."""
+    if not text:
+        return "absent"
+    try:
+        existing = json.loads(text)
+    except Exception:
+        return "newer"
+    if not isinstance(existing, dict):
+        return "newer"
+    owner_instance = str(existing.get("process_instance") or "").strip()
+    if owner_instance and owner_instance == PROCESS_INSTANCE_ID:
+        return "self"
+    owner_started_at = parse_quote_time(existing.get("process_started_at"))
+    self_started_at = parse_quote_time(PROCESS_STARTED_AT)
+    if owner_started_at is None or self_started_at is None:
+        return "newer"
+    if owner_started_at < self_started_at:
+        return "older"
+    if owner_started_at == self_started_at and owner_instance and owner_instance < PROCESS_INSTANCE_ID:
+        return "older"
+    return "newer"
+
+
 def _bar_store_write(name: str, payload: dict, timeout: float | None = None, guarded: bool = False) -> None:
-    """guarded (SIGTERM flush): write only if nobody changed the object since this process last wrote/read it
-    (ifGenerationMatch; 0 = only if absent), so an old instance never overwrites a newer instance's object."""
+    """Write payload with GCS ifGenerationMatch precondition (0 = only if absent).
+    On 412, read back under the same timeout: retry once if absent, owned by self, or owned by an
+    older instance; otherwise treat as superseded by a newer instance."""
     client = bar_store_client()
     text = json.dumps(payload, separators=(",", ":"))
     with _bar_store_lock:
-        precondition = _bar_store_generations.get(name, 0) if guarded else None
+        precondition = _bar_store_generations.get(name, 0)
     previous = getattr(client, "timeout", None)
     if timeout is not None and previous is not None:
         client.timeout = max(0.2, min(previous, timeout))
     try:
-        generation = client.write(name, text, if_generation_match=precondition)
+        try:
+            generation = client.write(name, text, if_generation_match=precondition)
+        except BarStorePreconditionFailed:
+            existing_text, existing_gen = client.read(name)
+            decision = _bar_store_owner_decision(existing_text)
+            if decision == "newer":
+                if not guarded:
+                    with _bar_store_lock:
+                        _bar_store_superseded.add(name)
+                raise
+            retry_precondition = 0 if decision == "absent" else (existing_gen if existing_gen is not None else 0)
+            if existing_gen is not None:
+                with _bar_store_lock:
+                    _bar_store_generations[name] = existing_gen
+            try:
+                generation = client.write(name, text, if_generation_match=retry_precondition)
+            except BarStorePreconditionFailed as retry_exc:
+                raise _BarStoreRetryConflict(name) from retry_exc
     finally:
         if timeout is not None and previous is not None:
             client.timeout = previous
@@ -733,35 +789,58 @@ def watch_list_payload() -> dict | None:
         }
     if not watch["board_lot"] and not watch["odd_lot"]:
         return None
-    return {"schema": BAR_STORE_SCHEMA, "trade_date": get_tw_now().date().isoformat(),
-            "written_at": get_tw_now().isoformat(timespec="milliseconds"), "watch": watch}
+    return {
+        "schema": BAR_STORE_SCHEMA,
+        "trade_date": get_tw_now().date().isoformat(),
+        "written_at": get_tw_now().isoformat(timespec="milliseconds"),
+        "process_instance": PROCESS_INSTANCE_ID,
+        "process_started_at": PROCESS_STARTED_AT,
+        "watch": watch,
+    }
 
 
 def persist_symbol_bars(symbol: str, timeout: float | None = None, guarded: bool = False) -> bool:
     client = bar_store_client()
     if client is None:
         return False
+    key = BAR_STORE_SYMBOLS_KEY if symbol == BAR_STORE_SYMBOLS_KEY else symbol
+    name = bar_store_object_name(get_tw_now().date().isoformat(), key)
+    with _bar_store_lock:
+        if name in _bar_store_superseded:
+            return False
     try:
         if symbol == BAR_STORE_SYMBOLS_KEY:
             payload = watch_list_payload()
             if payload is None:
                 return False
-            _bar_store_write(bar_store_object_name(payload["trade_date"], BAR_STORE_SYMBOLS_KEY), payload, timeout, guarded)
+            name = bar_store_object_name(payload["trade_date"], BAR_STORE_SYMBOLS_KEY)
         else:
             payload = bar_store_payload(symbol)
             if payload is None:
                 return False
-            _bar_store_write(bar_store_object_name(payload["trade_date"], symbol), payload, timeout, guarded)
+            name = bar_store_object_name(payload["trade_date"], symbol)
+        with _bar_store_lock:
+            if name in _bar_store_superseded:
+                return False
+        _bar_store_write(name, payload, timeout, guarded)
         with _bar_store_lock:
             bar_store_stats["writes"] = int(bar_store_stats["writes"]) + 1
         return True
     except BarStorePreconditionFailed:
         with _bar_store_lock:
             bar_store_stats["superseded_skips"] = int(bar_store_stats["superseded_skips"]) + 1
-        print(f"[BarStore] skip: {symbol} was written by a newer instance", flush=True)
+        print(f"[BarStore] skip: {name} owned by a newer instance", flush=True)
+        return False
+    except _BarStoreRetryConflict:
+        with _bar_store_lock:
+            bar_store_stats["precondition_retries"] = int(bar_store_stats["precondition_retries"]) + 1
+            _bar_store_dirty.add(symbol)
+        print(f"[BarStore] retry conflict: {name}, re-queued {symbol}", flush=True)
         return False
     except Exception as exc:  # never let persistence break streaming
         _bar_store_record_failure("write", symbol, exc)
+        with _bar_store_lock:
+            _bar_store_dirty.add(symbol)
         return False
 
 
@@ -1723,6 +1802,8 @@ def _dispatch_stop_breach(payload: dict) -> None:
 
 
 def _latch_stop_breach(symbol: str, tick: dict) -> dict | None:
+    if tick.get("simtrade"):
+        return None
     watch = _active_stop_watch(symbol)
     if not watch:
         return None
@@ -1832,11 +1913,12 @@ def init_shioaji():
                     return
                 normalized_tick = normalize_stock_tick(tick, callback_epoch)
                 record_stock_tick(symbol, normalized_tick)
-                # F4: Append to rolling buffer (deduped to ~1 entry per minute)
-                buf = _price_buffer[symbol]
-                now_ts = time.time()
-                if not buf or now_ts - buf[-1][0] >= 30:  # at most 1 entry per 30 sec
-                    buf.append((now_ts, normalized_tick["price"]))
+                # F4: Append to rolling buffer (deduped to ~1 entry per minute); real trades only
+                if not normalized_tick.get("simtrade"):
+                    buf = _price_buffer[symbol]
+                    now_ts = time.time()
+                    if not buf or now_ts - buf[-1][0] >= 30:  # at most 1 entry per 30 sec
+                        buf.append((now_ts, normalized_tick["price"]))
                 _latch_stop_breach(symbol, normalized_tick)
 
         @api.on_bidask_stk_v1()
@@ -2235,7 +2317,7 @@ def get_snapshot(symbol: str) -> dict | None:
     if not connected or _process_poisoned:
         return None
     with _state_lock:
-        tick = dict(last_ticks.get(symbol) or {})
+        tick = dict(last_trade_ticks.get(symbol) or {})
     if not tick_is_fresh(tick):
         return None
     price = tick.get("price")
@@ -2399,6 +2481,20 @@ def health():
     }
 
 
+def _quote_miss_diagnostics(symbol: str) -> dict:
+    with _state_lock:
+        tick = dict(last_trade_ticks.get(symbol) or {}) or None
+        raw_tick = last_ticks.get(symbol)
+    simtrade_only = bool(raw_tick and (tick is None or raw_tick.get("simtrade")))
+    return {
+        "status": "stale_tick" if tick else "no_tick",
+        "quote_age_ms": tick_age_ms(tick),
+        "max_quote_age_ms": tick_max_age_ms(),
+        "session_epoch": _session_epoch,
+        "simtrade_only": simtrade_only,
+    }
+
+
 @app.get("/quote/{symbol}")
 def quote(symbol: str, authorization: str | None = Header(default=None)):
     """單支 execution 報價；只讀 streaming tick cache。"""
@@ -2410,13 +2506,10 @@ def quote(symbol: str, authorization: str | None = Header(default=None)):
 
     watch_orderbook_symbols([symbol])
     recover_orderbook_symbol_async(symbol, "quote_cache_miss")
-    tick = last_ticks.get(symbol)
+    diag = _quote_miss_diagnostics(symbol)
     raise HTTPException(503, {
-        "status": "stale_tick" if tick else "no_tick",
+        **diag,
         "symbol": symbol,
-        "quote_age_ms": tick_age_ms(tick),
-        "max_quote_age_ms": tick_max_age_ms(),
-        "session_epoch": _session_epoch,
         "process_poisoned": _process_poisoned,
     })
 
@@ -2460,13 +2553,7 @@ def batch_quotes(req: BatchRequest, authorization: str | None = Header(default=N
         else:
             watch_orderbook_symbols([symbol])
             recover_orderbook_symbol_async(symbol, "batch_quote_cache_miss")
-            tick = last_ticks.get(symbol)
-            errors[symbol] = {
-                "status": "stale_tick" if tick else "no_tick",
-                "quote_age_ms": tick_age_ms(tick),
-                "max_quote_age_ms": tick_max_age_ms(),
-                "session_epoch": _session_epoch,
-            }
+            errors[symbol] = _quote_miss_diagnostics(symbol)
 
     return {
         "status": "ok" if not errors else "partial" if results else "empty",
@@ -2491,7 +2578,7 @@ def display_quotes(req: BatchRequest, authorization: str | None = Header(default
     with _state_lock:
         if connected and not _process_poisoned:
             for symbol in symbols:
-                tick = last_ticks.get(symbol) or {}
+                tick = last_trade_ticks.get(symbol) or {}
                 source_time = parse_quote_time(tick.get("timestamp"))
                 if (source_time is None or tick.get("session_epoch") != _session_epoch
                         or not 0 <= (now - source_time).total_seconds() <= 90):
@@ -2514,7 +2601,10 @@ def batch_snapshots(req: BatchRequest, authorization: str | None = Header(defaul
 
 @app.post("/execution/stop-watches")
 def register_stop_watches(req: StopWatchRequest, authorization: str | None = Header(default=None)):
-    """Register position stops evaluated synchronously inside the Tick callback."""
+    """Register position stops evaluated synchronously inside the Tick callback.
+
+    2026-12-13 盤點：repo 內沒有註冊者，Worker 不呼叫；依 board#545 Q2 採 A 保留並加上試撮過濾。
+    """
     verify_token(authorization)
     now = time.time()
     ttl_seconds = max(30, min(int(req.ttl_seconds), 900))
@@ -2640,8 +2730,8 @@ def trend(symbol: str, minutes: int = 5, authorization: str | None = Header(defa
 
     if len(recent) >= 2:
         slope_5min = (recent[-1][1] - recent[0][1]) / recent[0][1]  # 5 min return
-    elif symbol in last_ticks:
-        # 沒有 rolling buffer 但有 tick → 用 snapshot fallback
+    elif symbol in last_trade_ticks:
+        # 沒有 rolling buffer 但有真成交 tick → 用 snapshot fallback
         snap = get_snapshot(symbol)
         slope_5min = snap["change_rate"] / 100 if snap and snap.get("change_rate") is not None else 0
     else:
@@ -2673,7 +2763,7 @@ def market_risk(authorization: str | None = Header(default=None)):
 
     symbol = market_risk_proxy_symbol()
     with _state_lock:
-        tick = dict(last_ticks.get(symbol) or {})
+        tick = dict(last_trade_ticks.get(symbol) or {})
     if not connected or _process_poisoned or not tick_is_fresh(tick):
         watch_orderbook_symbols([symbol], ttl_seconds=86_400)
         recover_orderbook_symbol_async(symbol, "market_risk_cache_miss")
@@ -2850,7 +2940,7 @@ def _orderbook_payload(
         bid_concentration = (bid_volumes[0] / total_bid_vol) if total_bid_vol > 0 and bid_volumes else 0
         source_time = orderbook_source_time(depth)
         confirmation_time, confirmation_mode = orderbook_effective_confirmation(depth, symbol, lot_type)
-        tick = last_ticks.get(symbol) or {}
+        tick = last_trade_ticks.get(symbol) or {}
         tick_source = parse_quote_time(tick.get("timestamp"))
         tick_age = tick_age_ms(tick) if tick.get("session_epoch") == _session_epoch else None
         tick_price = tick.get("price") if (tick_age is not None and tick_age <= 10_000

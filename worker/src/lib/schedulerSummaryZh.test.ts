@@ -282,3 +282,44 @@ test('board#527 未知 reason 不外洩代碼；schedulerLastErrorZh 遇 weekly-
     schedulerLastErrorZh('finlab-revenue-monthly', 'Error: FINLAB_BACKFILL_MODAL_TRIGGER_ENABLED not enabled; FinLab monthly revenue release is blocked')?.includes('未啟用'),
   )
 })
+
+test('board#95 ml-predict 舊句型（無尾巴）與新 seed_dropped 尾巴均能正確翻譯且不殘留代碼', () => {
+  const base = 'run_id=pipeline-v2-test symbols=40/40 rows=320 models=8 incomplete_active_model_symbols=0 symbol_closure=True active_model_closure=True'
+  // 舊句型（沒有尾巴）仍翻得出來
+  const legacyFull = schedulerSummaryZh('ml-predict', base)
+  assertHuman('ml-predict legacy full', legacyFull)
+  assert.equal(legacyFull, 'L3 預測完成：40/40 檔，320 筆預測，8 個模型')
+
+  const legacyZero = schedulerSummaryZh('ml-predict', 'run_id=pipeline-v2-test predictions=0')
+  assertHuman('ml-predict legacy zero', legacyZero)
+  assert.equal(legacyZero, 'L3 預測寫入 0 筆（未回報個股覆蓋）')
+
+  // 新句型：=0 不額外警示、=2 顯示缺股票編號警示、各非 balanced 狀態有中文詞且不外洩代碼
+  assert.equal(schedulerSummaryZh('ml-predict', `${base} seed_dropped_no_stock_id=0`), legacyFull)
+
+  const dropped = schedulerSummaryZh('ml-predict', `${base} seed_dropped_no_stock_id=2`)
+  assertHuman('ml-predict dropped=2', dropped)
+  assert.ok(dropped!.includes('注意：2 檔因缺股票編號未進 seed'), dropped)
+
+  for (const [status, expectedZh] of [
+    ['unavailable', 'seed 稽核：無法取得'],
+    ['audit_failed', 'seed 稽核：稽核失敗'],
+    ['unbalanced', 'seed 稽核：筆數不平衡'],
+    ['brand_new_code', 'seed 稽核：狀態代碼見明細'],
+  ] as const) {
+    const zh = schedulerSummaryZh('ml-predict', `${base} seed_dropped_no_stock_id=0 seed_drop_audit=${status}`)
+    assertHuman(`ml-predict ${status}`, zh)
+    assert.ok(zh!.includes(expectedZh), `${status}: ${zh}`)
+    assert.ok(!zh!.includes(status), `${status} 外洩原代碼：${zh}`)
+  }
+
+  // 無預測分支帶新尾巴也能翻出來
+  const zeroWithTail = schedulerSummaryZh('ml-predict', 'run_id=pipeline-v2-test predictions=0 seed_dropped_no_stock_id=0')
+  assertHuman('ml-predict zero tail=0', zeroWithTail)
+  assert.equal(zeroWithTail, legacyZero)
+
+  const zeroWithDrop = schedulerSummaryZh('ml-predict', 'run_id=pipeline-v2-test predictions=0 seed_dropped_no_stock_id=3 seed_drop_audit=unbalanced')
+  assertHuman('ml-predict zero tail=3 unbalanced', zeroWithDrop)
+  assert.ok(zeroWithDrop!.includes('注意：3 檔因缺股票編號未進 seed'), zeroWithDrop)
+  assert.ok(zeroWithDrop!.includes('seed 稽核：筆數不平衡'), zeroWithDrop)
+})

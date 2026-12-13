@@ -754,8 +754,10 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             run_date=run_date,
             captured_context=seed_context,
         )
-    from services.screener_seed_drop_audit import SCHEMA as SEED_DROP_AUDIT_SCHEMA, audit_seed_drops
+    seed_drop_audit_schema = "screener_seed_drop_audit_v1"
     try:
+        from services.screener_seed_drop_audit import SCHEMA as SEED_DROP_AUDIT_SCHEMA, audit_seed_drops
+        seed_drop_audit_schema = SEED_DROP_AUDIT_SCHEMA
         if (
             isinstance(seed_context, dict)
             and seed_context.get("status") == "captured"
@@ -769,25 +771,29 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             )
         else:
             seed_drop_audit = {
-                "schema_version": SEED_DROP_AUDIT_SCHEMA,
+                "schema_version": seed_drop_audit_schema,
                 "status": "unavailable",
                 "reason": "screener_seed_context_not_captured",
             }
     except Exception as exc:  # noqa: BLE001 - observation only; never fail seed loading
         seed_drop_audit = {
-            "schema_version": SEED_DROP_AUDIT_SCHEMA,
+            "schema_version": seed_drop_audit_schema,
             "status": "audit_failed",
             "error": type(exc).__name__,
         }
-    if (
-        int(seed_drop_audit.get("dropped_no_stock_id_count") or 0) > 0
-        or seed_drop_audit.get("status") != "balanced"
-    ):
+    drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+    if drop_count > 0:
         logger.warning(
             "[Pipeline V2] screener seed dropped symbols without stock_id: count=%d symbols=%s status=%s",
-            int(seed_drop_audit.get("dropped_no_stock_id_count") or 0),
+            drop_count,
             seed_drop_audit.get("dropped_no_stock_id_symbols") or [],
             seed_drop_audit.get("status"),
+        )
+    elif seed_drop_audit.get("status") != "balanced":
+        logger.warning(
+            "[Pipeline V2] screener seed drop audit degraded: status=%s detail=%s",
+            seed_drop_audit.get("status"),
+            seed_drop_audit.get("reason") or seed_drop_audit.get("error") or "unbalanced",
         )
     if not screener_recs:
         missing = (

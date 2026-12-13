@@ -117,6 +117,16 @@ def test_audit_seed_drops_flags_unbalanced_when_kept_stock_missing_or_extra_merg
     )
     assert res_extra["status"] == "unbalanced"
 
+    # Row-count conserved (3 rows) but symbol composition swapped (2330 x1 + 2317 x2 instead of 2330 x2 + 2317 x1) -> unbalanced.
+    swapped_merged = [r for r in merged_rows if r["symbol"] == "2330"][:1] + [
+        r for r in merged_rows if r["symbol"] == "2317"
+    ] * 2
+    assert len(swapped_merged) == len(merged_rows)
+    res_swapped = audit_svc.audit_seed_drops(
+        ops_seed_rows=ops_seed_rows, daily_rows=daily_rows, stock_rows=stock_rows, merged_rows=swapped_merged,
+    )
+    assert res_swapped["status"] == "unbalanced"
+
 
 def test_node_load_inputs_capture_and_replay_produce_identical_audit_and_log_warning(monkeypatch, caplog):
     """Design §5.2: first capture and async replay paths yield identical audit + warning on drops."""
@@ -189,7 +199,8 @@ def test_node_load_inputs_capture_failure_and_audit_exception_never_alter_screen
         "status": "unavailable",
         "reason": "screener_seed_context_not_captured",
     }
-    assert any("status=unavailable" in rec.message for rec in caplog.records)
+    assert any("screener seed drop audit degraded: status=unavailable" in rec.message for rec in caplog.records)
+    assert not any("dropped symbols without stock_id" in rec.message for rec in caplog.records)
 
     # 2) audit_seed_drops raises -> status=audit_failed, screener_recs unchanged.
     packet = merge_svc.capture_screener_seed_context(
@@ -220,7 +231,8 @@ def test_node_load_inputs_capture_failure_and_audit_exception_never_alter_screen
         "status": "audit_failed",
         "error": "KeyError",
     }
-    assert any("status=audit_failed" in rec.message for rec in caplog.records)
+    assert any("screener seed drop audit degraded: status=audit_failed" in rec.message for rec in caplog.records)
+    assert not any("dropped symbols without stock_id" in rec.message for rec in caplog.records)
 
 
 def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_status(monkeypatch):
@@ -296,6 +308,32 @@ def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_statu
     assert "seed_dropped_no_stock_id=1" in ml_unbal["summary"]
     assert "seed_drop_audit=unbalanced" in ml_unbal["summary"]
 
+    # Case 3: no-prediction branch (prediction_symbols=0) also appends seed_dropped_no_stock_id + status suffix.
+    payloads.clear()
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-test",
+            {
+                "metrics": {
+                    **base_metrics,
+                    "predictions_written": 0,
+                    "prediction_symbols": 0,
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "unavailable",
+                        "dropped_no_stock_id_count": 0,
+                    },
+                }
+            },
+            "error",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+    ml_zero = [p for p in payloads if p["task"] == "ml-predict"][0]
+    assert ml_zero["summary"] == "run_id=pipeline-v2-test predictions=0 seed_dropped_no_stock_id=0 seed_drop_audit=unavailable"
+
 
 def test_all_dropped_logs_before_error_and_l1_no_new_entries_propagates_audit(monkeypatch, caplog):
     """Design §3.2 & §4: all-dropped logs audit before screener_recs_missing; l1_no_new_entries preserves audit."""
@@ -349,3 +387,45 @@ def test_all_dropped_logs_before_error_and_l1_no_new_entries_propagates_audit(mo
         elapsed=1.2,
     )
     assert terminal["metrics"]["screener_seed_drop_audit"] == out["screener_seed_drop_audit"]
+
+
+def test_node_write_d1_propagates_screener_seed_drop_audit_in_metrics(monkeypatch):
+    """CR 必修 2: node_write_d1 must wire state['screener_seed_drop_audit'] into returned metrics."""
+    seeds = [{"symbol": "2330", "id": 1}, {"symbol": "2317", "id": 2}]
+    predictions = {
+        s["symbol"]: {
+            "rank_scores": {"LightGBM": 0.3},
+            "core_family_evidence": {"formal_model_contract_passed": True},
+        }
+        for s in seeds
+    }
+    expected_audit = {
+        "schema_version": audit_svc.SCHEMA,
+        "status": "balanced",
+        "seed_rows": 3,
+        "merged_rows": 2,
+        "dropped_no_stock_id_count": 1,
+        "dropped_no_stock_id_symbols": ["7777"],
+    }
+    state = {
+        "run_date": RUN_DATE,
+        "active_stocks": deepcopy(seeds),
+        "screener_recs": seeds,
+        "predictions": predictions,
+        "final_recommendations": deepcopy(seeds),
+        "active8_action_authority": {},
+        "screener_seed_drop_audit": deepcopy(expected_audit),
+    }
+    for name, value in (
+        ("prune_predictions_outside_universe", 0),
+        ("write_predictions_to_d1", 2),
+        ("write_layer3_formal_gate_audit", 2),
+        ("update_recommendations_in_d1", 2),
+        ("delete_filtered_recommendations", 0),
+        ("re_rank_recommendations", 0),
+    ):
+        monkeypatch.setattr(pipeline_v2, name, lambda *a, _v=value, **kw: _v)
+    monkeypatch.setattr(pipeline_v2, "assert_canonical_window_open", lambda *a, **kw: None)
+
+    result = asyncio.run(pipeline_v2.node_write_d1(state))
+    assert result["metrics"]["screener_seed_drop_audit"] == expected_audit

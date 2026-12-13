@@ -38,7 +38,11 @@ from .sequence_training import (
     build_sequence_window_dataset,
     canonical_session_calendar,
 )
-from .sequence_semantic_contract import RANK_IC_SEMANTIC_VERSION
+from .sequence_semantic_contract import (
+    RANK_IC_SEMANTIC_VERSION,
+    SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1,
+    resolve_sequence_window_semantic,
+)
 from .model_validation import build_model_cpcv_evidence
 from .oof_lineage import date_market_rank_ic_evidence
 from .artifact_contract import ArtifactValidationError, verify_artifact_bytes
@@ -373,21 +377,68 @@ def _canonical_sequence_calendar(records: list[dict[str, Any]]) -> list[str]:
     return canonical_session_calendar(records)
 
 
-def _aligned_close_values(record: dict[str, Any], dates: list[str]) -> tuple[list[float], float]:
-    source_dates = [str(value) for value in (record.get("dates") or [])]
-    source_close = _coerce_close(record)
-    if len(source_dates) != len(source_close) or not dates:
+def _align_close_to_dates(
+    dates: list[str],
+    closes: list[float],
+    target_dates: list[str],
+) -> tuple[list[float], float]:
+    if len(dates) != len(closes) or not target_dates or not dates:
         return [], 0.0
     values: list[float] = []
     observed = 0
-    exact = dict(zip(source_dates, source_close))
-    for date in dates:
-        idx = bisect_right(source_dates, date) - 1
+    exact = dict(zip(dates, closes))
+    for date in target_dates:
+        idx = bisect_right(dates, date) - 1
         if idx < 0:
             return [], 0.0
-        values.append(float(source_close[idx]))
+        values.append(float(closes[idx]))
         observed += int(date in exact)
-    return values, observed / len(dates)
+    return values, observed / len(target_dates)
+
+
+def _aligned_close_values(record: dict[str, Any], dates: list[str]) -> tuple[list[float], float]:
+    source_dates = [str(value)[:10] for value in (record.get("dates") or [])]
+    source_close = _coerce_close(record)
+    return _align_close_to_dates(source_dates, source_close, [str(value)[:10] for value in dates])
+
+
+def calendar_aligned_window(
+    dates: list[str],
+    closes: list[float],
+    calendar: list[str],
+    signal_date: str,
+    seq_len: int,
+    *,
+    min_observed_ratio: float = OOF_MIN_PANEL_OBSERVED_RATIO,
+    require_signal_date_bar: bool = True,
+) -> tuple[list[float], float, str | None]:
+    """Build a causally forward-filled window on the last seq_len calendar dates <= signal_date."""
+    seq_len = int(seq_len)
+    if seq_len <= 0:
+        return [], 0.0, "sequence_window_invalid_seq_len"
+    sig = str(signal_date or "").strip()[:10]
+    if not sig:
+        return [], 0.0, "sequence_signal_date_missing"
+    cal_dates = [str(value)[:10] for value in (calendar or []) if value]
+    eligible_dates = [day for day in cal_dates if day <= sig]
+    if len(eligible_dates) < seq_len:
+        return [], 0.0, "sequence_calendar_insufficient"
+    target_dates = eligible_dates[-seq_len:]
+    source_dates = [str(value)[:10] for value in (dates or [])]
+    if len(source_dates) != len(closes) or not source_dates:
+        return [], 0.0, "sequence_dates_prices_mismatch"
+    if any(source_dates[i] < source_dates[i - 1] for i in range(1, len(source_dates))):
+        return [], 0.0, "sequence_dates_unsorted"
+    if require_signal_date_bar:
+        end = bisect_right(source_dates, sig)
+        if end == 0 or source_dates[end - 1] != sig:
+            return [], 0.0, "signal_date_bar_missing"
+    values, observed_ratio = _align_close_to_dates(source_dates, closes, target_dates)
+    if not values:
+        return [], 0.0, "sequence_history_before_window_missing"
+    if observed_ratio < float(min_observed_ratio):
+        return [], observed_ratio, "sequence_window_observed_below_min"
+    return values, observed_ratio, None
 
 
 def _build_fixed_oof_panel(
@@ -419,8 +470,18 @@ def _build_fixed_oof_panel(
         raise ValueError("oof_sequence_train_calendar_insufficient")
     candidates: list[tuple[float, str, dict[str, Any], list[float]]] = []
     for record in records:
-        values, observed_ratio = _aligned_close_values(record, train_dates)
-        if not values or observed_ratio < OOF_MIN_PANEL_OBSERVED_RATIO:
+        source_dates = [str(value)[:10] for value in (record.get("dates") or [])]
+        source_close = _coerce_close(record)
+        values, observed_ratio, reason = calendar_aligned_window(
+            source_dates,
+            source_close,
+            train_dates,
+            train_dates[-1],
+            len(train_dates),
+            min_observed_ratio=OOF_MIN_PANEL_OBSERVED_RATIO,
+            require_signal_date_bar=False,
+        )
+        if reason is not None or not values:
             continue
         symbol = str(record.get("symbol") or "").strip()
         if not symbol:
@@ -467,28 +528,30 @@ def _dense_oof_eval_panel(
     signal_idx = calendar.index(signal_date)
     if signal_idx < seq_len - 1:
         return [], []
-    context_dates = calendar[signal_idx - seq_len + 1:signal_idx + 1]
     entry_date = calendar[signal_idx + 1] if signal_idx + 1 < len(calendar) else None
     outcome_date = calendar[signal_idx + pred_len] if signal_idx + pred_len < len(calendar) else None
     context_rows: list[dict[str, Any]] = []
     labels: list[dict[str, Any]] = []
     for record in records:
         symbol = str(record.get("symbol") or "").strip()
-        # Serving consumes the last seq_len dated observations, not synthetic
-        # calendar forward-fills. Use that same input and eligibility here.
-        source_dates = [str(value) for value in (record.get("dates") or [])]
+        if not symbol:
+            continue
+        source_dates = [str(value)[:10] for value in (record.get("dates") or [])]
         source_close = _coerce_close(record)
-        end = bisect_right(source_dates, signal_date)
-        if len(source_dates) != len(source_close) or end < seq_len:
+        values, _observed_ratio, reason = calendar_aligned_window(
+            source_dates,
+            source_close,
+            calendar,
+            signal_date,
+            seq_len,
+            min_observed_ratio=OOF_MIN_PANEL_OBSERVED_RATIO,
+            require_signal_date_bar=True,
+        )
+        if reason is not None:
             continue
-        if source_dates[end - 1] != signal_date:
-            continue
-        values = source_close[end - seq_len:end]
         for idx, value in enumerate(values):
             context_rows.append({"unique_id": symbol, "ds": idx, "y": float(value)})
-        source_dates = [str(value) for value in (record.get("dates") or [])]
         source_open = _coerce_open(record)
-        source_close = _coerce_close(record)
         if len(source_dates) != len(source_open) or len(source_dates) != len(source_close):
             continue
         date_index = {date: idx for idx, date in enumerate(source_dates)}
@@ -845,6 +908,7 @@ def _train_dense_purged_oof(
             "version": version,
             "model_name": model_name,
             "generation_mode": "purged_oof",
+            "sequence_window_semantic": SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1,
             "panel_report": panel_report,
             "validation_design": model_cpcv["validation_design"],
             "model_cpcv": model_cpcv,
@@ -894,6 +958,64 @@ def _series_list_to_df_rows(series_list: list[dict[str, Any]], *, seq_len: int) 
             "symbol": symbol,
             "last_close": float(window[-1]),
             "n_used": int(seq_len),
+        })
+    return rows, eval_rows
+
+
+def _series_list_to_calendar_df_rows(
+    series_list: list[dict[str, Any]],
+    *,
+    seq_len: int,
+    signal_date: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    sig = str(signal_date or "").strip()[:10]
+    if not sig:
+        return [], [
+            {
+                "unique_id": str(item.get("symbol") or f"series_{idx}"),
+                "error": "sequence_signal_date_missing",
+            }
+            for idx, item in enumerate(series_list or [])
+        ]
+    calendar = canonical_session_calendar(series_list or [])
+    if not calendar or calendar[-1] != sig:
+        return [], [
+            {
+                "unique_id": str(item.get("symbol") or f"series_{idx}"),
+                "error": "sequence_calendar_signal_date_missing",
+            }
+            for idx, item in enumerate(series_list or [])
+        ]
+    rows: list[dict[str, Any]] = []
+    eval_rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(series_list or []):
+        symbol = str(item.get("symbol") or f"series_{idx}")
+        dates = [str(value)[:10] for value in (item.get("dates") or [])]
+        close = _coerce_close(item)
+        window, observed_ratio, reason = calendar_aligned_window(
+            dates,
+            close,
+            calendar,
+            sig,
+            seq_len,
+            min_observed_ratio=OOF_MIN_PANEL_OBSERVED_RATIO,
+            require_signal_date_bar=True,
+        )
+        if reason is not None:
+            eval_rows.append({
+                "unique_id": symbol,
+                "error": reason,
+                "observed_ratio": round(float(observed_ratio), 6),
+            })
+            continue
+        for ds_idx, y_value in enumerate(window):
+            rows.append({"unique_id": symbol, "ds": int(ds_idx), "y": float(y_value)})
+        eval_rows.append({
+            "unique_id": symbol,
+            "symbol": symbol,
+            "last_close": float(window[-1]),
+            "n_used": int(seq_len),
+            "observed_ratio": round(float(observed_ratio), 6),
         })
     return rows, eval_rows
 
@@ -1296,6 +1418,7 @@ def neuralforecast_batch_predict(
     horizon_used: int = DEFAULT_PRED_LEN,
     version: str = "v1",
     artifact_identity: dict[str, Any] | None = None,
+    signal_date: str | None = None,
 ) -> list[dict[str, Any]]:
     nf, metadata = load_neuralforecast_artifact(
         model_name, version, artifact_identity=artifact_identity
@@ -1312,11 +1435,27 @@ def neuralforecast_batch_predict(
 
     import pandas as pd
 
+    window_semantic = resolve_sequence_window_semantic(metadata)
     seq_len = int((metadata or {}).get("seq_len") or DEFAULT_SEQ_LEN)
     pred_len = int((metadata or {}).get("pred_len") or DEFAULT_PRED_LEN)
-    rows, eval_rows = _series_list_to_df_rows(series_list, seq_len=seq_len)
+    if window_semantic == SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1:
+        rows, eval_rows = _series_list_to_calendar_df_rows(
+            series_list,
+            seq_len=seq_len,
+            signal_date=signal_date,
+        )
+    else:
+        rows, eval_rows = _series_list_to_df_rows(series_list, seq_len=seq_len)
     out_by_uid: dict[str, dict[str, Any]] = {
-        str(row["unique_id"]): {"symbol": row.get("unique_id", "?"), "error": row["error"]}
+        str(row["unique_id"]): {
+            "symbol": row.get("unique_id", "?"),
+            "error": row["error"],
+            **(
+                {"available": False, "reason": row["error"]}
+                if window_semantic is not None
+                else {}
+            ),
+        }
         for row in eval_rows
         if row.get("error")
     }
@@ -1706,6 +1845,7 @@ def _train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_na
         "metrics": metrics,
         "model_cpcv": model_cpcv,
         "rank_ic_semantic_version": RANK_IC_SEMANTIC_VERSION,
+        "sequence_window_semantic": SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1,
         "validation_design": model_cpcv["validation_design"],
         "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
         "deployment_fit": {

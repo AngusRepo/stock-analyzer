@@ -249,13 +249,20 @@ def _series_lookup(sequence_prefix: str, batch_count: int) -> dict[str, dict[str
     return output
 
 
-def _prices_until(series: dict[str, Any] | None, date: str) -> list[float]:
+def _dated_prices_until(series: dict[str, Any] | None, date: str) -> tuple[list[str], list[float]]:
     if not series:
-        return []
-    return [
-        close for row_date, close in zip(series["dates"], series["close"])
-        if row_date <= date
-    ]
+        return [], []
+    dates: list[str] = []
+    prices: list[float] = []
+    for row_date, close in zip(series["dates"], series["close"]):
+        if row_date <= date:
+            dates.append(str(row_date)[:10])
+            prices.append(float(close))
+    return dates, prices
+
+
+def _prices_until(series: dict[str, Any] | None, date: str) -> list[float]:
+    return _dated_prices_until(series, date)[1]
 
 
 def build_frozen_forward_extension(payload: dict[str, Any]) -> dict[str, Any]:
@@ -454,10 +461,19 @@ def build_frozen_forward_extension(payload: dict[str, Any]) -> dict[str, Any]:
             scores = np.full(len(rows["dates"]), np.nan)
             for day in sorted(set(rows["dates"].astype(str))):
                 indices = np.flatnonzero(rows["dates"].astype(str) == day)
-                series_list = [{"symbol": str(rows["symbols"][i]),
-                    "prices": _prices_until(sequence.get(str(rows["symbols"][i])), day)} for i in indices]
-                predictions = neuralforecast_batch_predict(model_name=model_name, series_list=series_list,
-                    horizon_used=5, version=version, artifact_identity=identity)
+                series_list = []
+                for i in indices:
+                    symbol = str(rows["symbols"][i])
+                    dates_u, prices_u = _dated_prices_until(sequence.get(symbol), day)
+                    series_list.append({"symbol": symbol, "dates": dates_u, "prices": prices_u})
+                predictions = neuralforecast_batch_predict(
+                    model_name=model_name,
+                    series_list=series_list,
+                    horizon_used=5,
+                    version=version,
+                    artifact_identity=identity,
+                    signal_date=day,
+                )
                 values = {str(row.get("symbol")): row.get("forecast_pct") for row in predictions}
                 for i in indices:
                     value = values.get(str(rows["symbols"][i]))

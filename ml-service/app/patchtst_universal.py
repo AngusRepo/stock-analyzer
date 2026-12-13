@@ -126,6 +126,7 @@ def patchtst_batch_predict(
     version: str = "v1",
     *,
     artifact_identity: dict[str, Any] | None = None,
+    signal_date: str | None = None,
 ) -> list[dict]:
     return neuralforecast_batch_predict(
         model_name=MODEL_NAME,
@@ -133,6 +134,7 @@ def patchtst_batch_predict(
         horizon_used=horizon_used,
         version=version,
         artifact_identity=artifact_identity,
+        signal_date=signal_date,
     )
 
 

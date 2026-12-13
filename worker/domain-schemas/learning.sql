@@ -3705,14 +3705,6 @@ CREATE TABLE IF NOT EXISTS r33_roster_selection_v1 (
 CREATE INDEX IF NOT EXISTS idx_r33_roster_selection_latest
   ON r33_roster_selection_v1(knowledge_cutoff_date DESC, created_at DESC);
 
-CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_v1
- BEFORE INSERT ON learning_retention_releases_v1
- WHEN NEW.dataset_id='strategy_decision_log:released_floor'
-  AND (NEW.artifact_id NOT GLOB 'released-floor:strategy_decision_log:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-   OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
-     WHERE dataset_id='strategy_decision_log:released_floor' AND artifact_id>=NEW.artifact_id))
- BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
-
 CREATE TRIGGER IF NOT EXISTS strategy_decision_log_released_date_insert_v1
  BEFORE INSERT ON strategy_decision_log
  WHEN NEW.date < (SELECT substr(MAX(artifact_id),38) FROM learning_retention_releases_v1
@@ -3727,14 +3719,6 @@ CREATE TRIGGER IF NOT EXISTS strategy_decision_log_released_date_update_v1
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_price_horizon_labels_v2_price_date
   ON price_horizon_labels_v2(price_date, stock_id, horizon_days);
-
-CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_price_horizon_v2
-  BEFORE INSERT ON learning_retention_releases_v1
-  WHEN NEW.dataset_id='price_horizon_labels_v2:released_floor'
-   AND (NEW.artifact_id NOT GLOB 'released-floor:price_horizon_labels_v2:[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
-    OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
-      WHERE dataset_id='price_horizon_labels_v2:released_floor' AND artifact_id>=NEW.artifact_id))
-  BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
 
 CREATE TRIGGER IF NOT EXISTS price_horizon_labels_v2_released_date_insert_v1
   BEFORE INSERT ON price_horizon_labels_v2
@@ -3760,6 +3744,26 @@ CREATE TABLE IF NOT EXISTS meta_shadow_cold_stats_v1 (
   latest_decision_at TEXT,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_v1
+ BEFORE INSERT ON learning_retention_releases_v1
+ WHEN NEW.dataset_id='strategy_decision_log:released_floor'
+  AND (NOT (length(NEW.artifact_id)=47
+      AND substr(NEW.artifact_id,1,37)='released-floor:strategy_decision_log:'
+      AND substr(NEW.artifact_id,38) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+   OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
+     WHERE dataset_id='strategy_decision_log:released_floor' AND artifact_id>=NEW.artifact_id))
+ BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
+
+CREATE TRIGGER IF NOT EXISTS learning_release_floor_marker_price_horizon_v2
+  BEFORE INSERT ON learning_retention_releases_v1
+  WHEN NEW.dataset_id='price_horizon_labels_v2:released_floor'
+   AND (NOT (length(NEW.artifact_id)=49
+       AND substr(NEW.artifact_id,1,39)='released-floor:price_horizon_labels_v2:'
+       AND substr(NEW.artifact_id,40) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+    OR EXISTS(SELECT 1 FROM learning_retention_releases_v1
+      WHERE dataset_id='price_horizon_labels_v2:released_floor' AND artifact_id>=NEW.artifact_id))
+  BEGIN SELECT RAISE(ABORT,'retention_date_floor_monotonic'); END;
 
 CREATE TRIGGER IF NOT EXISTS trg_model_artifact_registry_revision_insert
       AFTER INSERT ON "model_artifact_registry"

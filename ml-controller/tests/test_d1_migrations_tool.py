@@ -227,3 +227,57 @@ def test_signal_raw_migration_is_recorded_on_prod_and_runs_on_a_repo_built_learn
     assert classify([m], set(), prod)[0]['status'] == 'applied_unrecorded'
     assert classify([m], set(), repo)[0] == {'name': m.name, 'status': 'pending', 'checked': 1,
                                              'missing': ['column:predictions.signal_raw']}
+
+
+# Card #651: learning 0082 / market 0020 DROP and recreate floor-marker triggers under the same names. Prod
+# already has the old (79/81-byte and run-time GLOB) triggers, so the object check alone would classify both
+# files applied_unrecorded: `apply` would skip them and `record` would mark them done with the old trigger
+# still live. Their overrides.json probes read the trigger SQL instead. This drives status and apply end to
+# end against a real SQLite database holding the pre-fix schema, with D1's 50-byte LIKE/GLOB limit when the
+# interpreter supports setlimit (Python >= 3.11, as in CI).
+import sqlite3
+
+
+def _pre_fix_d1(monkeypatch, db: str, upto: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(':memory:', isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    files = sorted((WORKER / DATABASES[db][1]).glob('*.sql'))
+    before = [p for p in files if p.name < upto]
+    for path in before:
+        conn.executescript(path.read_text(encoding='utf-8'))
+    conn.execute('CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TEXT)')
+    conn.executemany('INSERT INTO d1_migrations (name) VALUES (?)', [(p.name,) for p in before])
+    if hasattr(conn, 'setlimit'):
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50)
+    monkeypatch.setattr(tool, 'query', lambda _db, sql: [dict(r) for r in conn.execute(sql).fetchall()])
+    monkeypatch.setattr(tool, 'execute_file', lambda _db, path: conn.executescript(path.read_text(encoding='utf-8')))
+    return conn
+
+
+@pytest.mark.parametrize('db,name,triggers', [
+    ('learning', '0082_release_floor_marker_short_glob.sql',
+     ['learning_release_floor_marker_v1', 'learning_release_floor_marker_price_horizon_v2']),
+    ('market', '0020_release_floor_marker_short_glob.sql', ['market_release_floor_marker_v1']),
+])
+def test_floor_marker_trigger_rebuild_is_pending_on_prod_until_applied(monkeypatch, capsys, db, name, triggers):
+    conn = _pre_fix_d1(monkeypatch, db, name)
+    old = {r['name']: r['sql'] for r in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)" % ','.join('?' * len(triggers)), triggers)}
+    assert sorted(old) == sorted(triggers) and all('NOT GLOB' in sql for sql in old.values())
+    m = parse(WORKER / DATABASES[db][1] / name)
+    objects = tool.live_schema(db)[1]
+    # Without the probe the old same-name triggers satisfy the object check: the misclassification.
+    assert classify([m], set(), objects)[0]['status'] == 'applied_unrecorded'
+    rows = {r['name']: r for r in tool.status(db)}
+    assert rows[name] == {'name': name, 'checked': 'probe', 'status': 'pending'}
+
+    tool.apply(db, execute=True)
+    assert f'apply {db} {name}' in capsys.readouterr().out
+    new = {r['name']: r['sql'] for r in conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN (%s)" % ','.join('?' * len(triggers)), triggers)}
+    assert sorted(new) == sorted(triggers) and not any('NOT GLOB' in sql for sql in new.values())
+    assert conn.execute('SELECT COUNT(*) FROM d1_migrations WHERE name = ?', (name,)).fetchone()[0] == 1
+    assert {r['name']: r for r in tool.status(db)}[name]['status'] == 'recorded'
+    # Unrecorded again (e.g. after an import whose record step failed): the probe now confirms the new SQL.
+    conn.execute('DELETE FROM d1_migrations WHERE name = ?', (name,))
+    assert {r['name']: r for r in tool.status(db)}[name] == {'name': name, 'checked': 'probe', 'status': 'applied_unrecorded'}

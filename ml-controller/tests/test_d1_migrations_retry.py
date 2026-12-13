@@ -385,13 +385,13 @@ def test_q1_status_wrangler_call_counts_across_all_8_databases(monkeypatch):
     assert recorded_counts == {db: 3 for db in sorted(tool.DATABASES)}
     assert sum(recorded_counts.values()) == 24
 
-    # Worst-case unrecorded state: 3 per DB + 1 per override probe (learning: +3, ops: +2 -> 29 calls total).
+    # Worst-case unrecorded state: 3 per DB + 1 per override probe (learning: +4, market: +1, ops: +2 -> 31 calls total).
     unrecorded_counts = count_calls(all_recorded=False)
     assert unrecorded_counts == {
-        'core': 3, 'execution': 3, 'learning': 6, 'legacy': 3,
-        'market': 3, 'ops': 5, 'paper': 3, 'research': 3,
+        'core': 3, 'execution': 3, 'learning': 7, 'legacy': 3,
+        'market': 4, 'ops': 5, 'paper': 3, 'research': 3,
     }
-    assert sum(unrecorded_counts.values()) == 29
+    assert sum(unrecorded_counts.values()) == 31
 
 
 @pytest.mark.parametrize('sql,expected', [

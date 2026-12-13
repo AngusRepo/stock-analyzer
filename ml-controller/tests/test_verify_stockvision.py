@@ -1056,3 +1056,83 @@ def test_skill_files_do_not_trigger_controller_or_cloudflare_cd():
     for path in skill_paths:
         assert release.controller_inputs_changed([path], dockerfile, modal, isolated) is False, path
         assert du.touched_units([path], REPO_ROOT) == {"worker": False, "pages": False, "monitoring": False}, path
+
+
+def test_card_659_kebab_scheduler_and_revision_names_preserved_while_secrets_redacted():
+    # Positive exemptions: legitimate public >=32-char lowercase kebab-case GCP scheduler job names
+    # (including every >=32-char name declared in repo manifests) and Cloud Run revision names.
+    sched = json.loads((REPO_ROOT / "infra" / "gcp-scheduler-jobs.json").read_text(encoding="utf-8"))
+    scale = json.loads((REPO_ROOT / "infra" / "gcp-runtime-scaling.json").read_text(encoding="utf-8"))
+    manifest_long_names = sorted({
+        name
+        for name in (
+            [j["id"] for j in sched["jobs"]]
+            + list(sched.get("deleteJobIds", []))
+            + [s["name"] for s in scale["schedules"]]
+            + list(scale.get("delete_schedule_ids", []))
+        )
+        if len(name) >= 32
+    })
+    assert len(manifest_long_names) >= 20
+
+    public_names = [
+        *manifest_long_names,
+        "realtime-runtime-min-1-trading-open",
+        "retention-hot-window-drain-decision-log-backlog",
+        "daily-postclose-pipeline-trigger-main",
+        "stockvision-ml-controller-00123-abc",
+        "stockvision-ml-controller-00123-7q2",
+        "stockvision-ml-controller-20261213-094412",
+        "shioaji-research-20261213-094412",
+    ]
+    for name in public_names:
+        assert len(name) >= 32, name
+        out = hygiene.redact(f"job={name} ok")
+        assert name in out, f"public name falsely redacted: {name!r} -> {out!r}"
+        assert "<redacted:" not in out, f"unexpected redaction for {name!r}: {out!r}"
+
+    # Negative security cases: real secrets, 32-hex, base64, mixed-case, UUIDs, JWTs,
+    # API keys, secret-word kebab strings, project IDs/numbers, emails, and buckets MUST stay redacted.
+    secret_tokens = [
+        "a1b2c3d4e5f60718293a4b5c6d7e8f90",  # 32-char lowercase hex
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd",  # 40-char mixed-case opaque token
+        "dGhpcy1pcy1hLXJlYWwtYmFzZTY0LXNlY3JldC10b2tlbg",  # base64url token
+        "550e8400-e29b-41d4-a716-446655440000",  # UUID
+        "a1b2c3d4-e5f6-4789-abcd-ef0123456789",  # letter-leading UUID
+        "sk-ant-" + "api03-abcdefghijklmnopqrstuvwx",  # Anthropic-style API key fixture
+        "sk-proj-" + "abcdefghijklmnopqrstuvwxyz123456",  # OpenAI-style API key fixture
+        "as-" + "0123456789abcdefghijklmno-pqrstuv",  # Modal-style secret fixture
+        "ghp_" + "abcdefghijklmnopqrstuvwxyz0123456789",  # GitHub token fixture
+        "my-custom-secret-value-for-testing-prod",  # secret-word kebab
+        "prod-auth-token-for-internal-service-call",  # auth/token-word kebab
+        "aa-bb-12345678-12345678-12345678",  # low-alpha numeric spoof
+    ]
+    for tok in secret_tokens:
+        out = hygiene.redact(f"val={tok}")
+        assert tok not in out, f"secret leaked: {tok!r} -> {out!r}"
+        assert "<redacted:len=" in out, f"missing redaction tag for {tok!r}: {out!r}"
+
+    jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwMTIzNDU2Nzg5MCJ9."
+        "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    )
+    jwt_out = hygiene.redact(f"jwt={jwt}")
+    for part in jwt.split("."):
+        assert part not in jwt_out
+    assert "<redacted:len=" in jwt_out
+
+    infra_raw = (
+        "projects/fake-proj-659/locations/asia-east1 "
+        "project [123456789012] "
+        "ops.bot@example.com "
+        "gs://private-test-bucket/model.bin "
+        "env-proj-659"
+    )
+    infra_out = hygiene.redact(infra_raw, env={"GOOGLE_CLOUD_PROJECT": "env-proj-659"})
+    for leaked in ("fake-proj-659", "123456789012", "ops.bot@example.com", "private-test-bucket", "env-proj-659"):
+        assert leaked not in infra_out, f"leaked {leaked!r} in {infra_out!r}"
+    assert "projects/<project>/locations/asia-east1" in infra_out
+    assert "project [<project>]" in infra_out
+    assert "<email>" in infra_out
+    assert "gs://<bucket>/model.bin" in infra_out

@@ -93,8 +93,8 @@ const fakeD1 = new FakeD1()
 const db = fakeD1 as unknown as D1Database
 
 assert.equal(optunaTriggerSourceForReason('regime_shift'), 'regime_change')
-assert.equal(optunaTriggerSourceForReason('sharpe_rolling'), 'risk_anomaly')
 assert.equal(optunaTriggerSourceForReason('manual'), 'manual_research')
+assert.equal(optunaTriggerSourceForReason('unknown_legacy_reason' as any), 'queue')
 
 async function main() {
   const first = await enqueueOptunaRequest(kv, {

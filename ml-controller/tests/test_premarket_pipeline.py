@@ -631,11 +631,11 @@ def test_context_checksum_matches_worker_json_stringify(monkeypatch):
         '123456789012345680000,10000000000000000,0,3,-0.000025,0.1]')
     monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER',m.OWNER)
     context={'trade_date':'2026-10-12','cutoff':'2026-10-12T00:40:18.152Z',
-        'us':{'dxy_return':9.664932290878164e-06,'sector':'半導體','\U0001F600':1,'�':2}}
+        'us':{'dxy_return':9.664932290878164e-06,'sector':'半導體','\U0001F600':1,'￿':2}}
     assert m._js_canonical(context)==('{"cutoff":"2026-10-12T00:40:18.152Z","trade_date":"2026-10-12",'
-        '"us":{"dxy_return":0.000009664932290878164,"sector":"半導體","\U0001F600":1,"�":2}}')
+        '"us":{"dxy_return":0.000009664932290878164,"sector":"半導體","\U0001F600":1,"￿":2}}')
     assert m.digest(context)!=m.worker_digest(context)
-    context['checksum']='85b5d8abe77f7ee44b4cb618c07227215c9b7c345b6060014b256708c6b83558'
+    context['checksum']='a681af3e1c8c184d87caef55cd021a3032a28860258d9a4b83df803cc72921dc'
     m.validate_context({'run_date':'2026-10-08'},context,now=datetime(2026,10,12,0,44,tzinfo=timezone.utc))
 
 

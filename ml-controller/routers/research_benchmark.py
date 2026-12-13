@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -39,7 +40,8 @@ async def research_model_benchmark_dry_run(req: ResearchModelBenchmarkRequest):
         raise HTTPException(status_code=400, detail="research benchmark dry-run cannot mutate or persist production state")
     if req.dry_run is False:
         raise HTTPException(status_code=400, detail="use a reviewed benchmark executor for non-dry-run model training")
-    return build_model_family_benchmark_report(
+    return await asyncio.to_thread(
+        build_model_family_benchmark_report,
         candidate_id=req.candidate_id,
         experiment_id=req.experiment_id,
         start_date=req.start_date,
@@ -73,7 +75,8 @@ async def research_model_benchmark_run(req: ResearchModelBenchmarkRequest):
         "executor_result": req.executor_result,
         "production_mutation_allowed": False,
     })
-    return build_model_family_benchmark_report(
+    return await asyncio.to_thread(
+        build_model_family_benchmark_report,
         candidate_id=req.candidate_id,
         experiment_id=req.experiment_id,
         start_date=req.start_date,

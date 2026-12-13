@@ -20,6 +20,7 @@ Threshold / window are resolved by services.config_pool_policy from
 trading:config configPool / alphaFramework.configPool with audited defaults.
 """
 from __future__ import annotations
+import asyncio
 import json
 import logging
 import math
@@ -103,6 +104,11 @@ class ParameterCandidateValidationChainRequest(BaseModel):
     persist: bool = True
 
 
+_CONFIG_POOL_ALPHA_CHALLENGER_LOCK = asyncio.Lock()
+_CONFIG_POOL_VALIDATION_CHAIN_LOCK = asyncio.Lock()
+_CONFIG_POOL_WEEKLY_EVAL_LOCK = asyncio.Lock()
+
+
 @router.get("/alpha_quality")
 async def alpha_quality_report(
     limit: int | None = Query(default=None, ge=100, le=5000),
@@ -118,19 +124,24 @@ async def alpha_quality_report(
         min_bucket_samples=min_bucket_samples,
     )
     resolved_limit = resolved["limit"]
-    rows = load_alpha_outcome_rows(limit=resolved_limit)
-    return {
-        "source": "alpha_quality",
-        "limit": resolved_limit,
-        "policy_source": "trading:config.alphaFramework.quality",
-        "query_overrides": resolved["query_overrides"],
-        **evaluate_alpha_quality(
+
+    def _load_and_evaluate():
+        rows = load_alpha_outcome_rows(limit=resolved_limit)
+        return evaluate_alpha_quality(
             rows,
             min_samples=resolved["min_samples"],
             min_bucket_samples=resolved["min_bucket_samples"],
             return_pct_per_r=resolved["return_pct_per_r"],
             direction_correct_fallback_r=resolved["direction_correct_fallback_r"],
-        ),
+        )
+
+    evaluated = await anyio.to_thread.run_sync(_load_and_evaluate)
+    return {
+        "source": "alpha_quality",
+        "limit": resolved_limit,
+        "policy_source": "trading:config.alphaFramework.quality",
+        "query_overrides": resolved["query_overrides"],
+        **evaluated,
     }
 
 
@@ -139,7 +150,11 @@ async def market_structure_validation_report(
     limit: int = Query(default=1000, ge=100, le=5000),
     min_samples: int = Query(default=30, ge=1, le=1000),
 ):
-    rows = load_market_structure_rows(limit=limit)
+    def _load_and_validate():
+        rows = load_market_structure_rows(limit=limit)
+        return validate_market_structure(rows, min_samples=min_samples)
+
+    validated = await anyio.to_thread.run_sync(_load_and_validate)
     return {
         "source": "market_structure_validation",
         "limit": limit,
@@ -148,7 +163,7 @@ async def market_structure_validation_report(
             "purpose": "validate market-structure overlay before using it as a gate",
             "not_intrinsic_value": True,
         },
-        **validate_market_structure(rows, min_samples=min_samples),
+        **validated,
     }
 
 
@@ -159,6 +174,11 @@ async def alpha_challenger_gate(req: AlphaChallengerRequest = Body(default=...))
     This is intentionally not a production promotion endpoint. It only moves a
     verified sandbox candidate into the shadow/challenger slot.
     """
+    async with _CONFIG_POOL_ALPHA_CHALLENGER_LOCK:
+        return await _alpha_challenger_gate_impl(req)
+
+
+async def _alpha_challenger_gate_impl(req: AlphaChallengerRequest):
     sandbox = await fetch_worker_admin(f"/api/admin/config/sandbox/{req.sandbox_id}", method="GET")
     if sandbox.get("source") != "alpha_framework":
         return {
@@ -197,7 +217,7 @@ async def alpha_challenger_gate(req: AlphaChallengerRequest = Body(default=...))
     # supplied and locally generated packets must bind this candidate and pass
     # the same raw-evidence evaluator. Keep extra producer failures as failures.
     evidence = evidence if isinstance(evidence, dict) else {}
-    gate = evaluate_alpha_policy_evidence_gate(sandbox, evidence)
+    gate = await anyio.to_thread.run_sync(lambda: evaluate_alpha_policy_evidence_gate(sandbox, evidence))
     producer_gate = evidence.get('gate')
     if req.generate_evidence and isinstance(producer_gate, dict) and producer_gate.get('decision') != 'PASS':
         failures = producer_gate.get('failed_gates') or ['alpha_evidence_producer_not_pass']
@@ -536,9 +556,16 @@ async def parameter_candidates_validation_chain(
     paired partition walk-forward, and Hansen SPA data-snooping guard. Proxy
     PBO remains proxy_pbo_blocked and cannot create a promotion_packet_id.
     """
+    async with _CONFIG_POOL_VALIDATION_CHAIN_LOCK:
+        return await _parameter_candidates_validation_chain_impl(req)
+
+
+async def _parameter_candidates_validation_chain_impl(
+    req: ParameterCandidateValidationChainRequest,
+) -> dict:
     validation_run_id = req.run_id or f"parameter-validation-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     await fetch_worker_admin("/api/admin/config/parameter-candidates?limit=1", method="GET")
-    rows = _load_parameter_candidate_rows(req.candidate_ids, req.limit)
+    rows = await anyio.to_thread.run_sync(lambda: _load_parameter_candidate_rows(req.candidate_ids, req.limit))
     if not rows:
         return {
             "status": "NO_CANDIDATE",
@@ -551,8 +578,10 @@ async def parameter_candidates_validation_chain(
 
     from services.research_data_access import resolve_research_end_date
 
-    end_date = resolve_research_end_date(
-        kind="backtest_dataset", as_of_date=req.run_date or _twdate(), explicit_end_date=req.end_date,
+    end_date = await anyio.to_thread.run_sync(
+        lambda: resolve_research_end_date(
+            kind="backtest_dataset", as_of_date=req.run_date or _twdate(), explicit_end_date=req.end_date,
+        )
     )
     start_date = req.start_date or (datetime.fromisoformat(end_date) - timedelta(days=req.lookback_days)).strftime("%Y-%m-%d")
     if start_date > end_date:
@@ -737,6 +766,12 @@ async def weekly_eval(
     if req.apply and not req.confirm:
         raise HTTPException(status_code=400, detail="weekly_eval apply=true requires confirm=true")
 
+    async with _CONFIG_POOL_WEEKLY_EVAL_LOCK:
+        return await _weekly_eval_impl(req)
+
+
+async def _weekly_eval_impl(req: WeeklyEvalRequest):
+
     from services.backtest_engine import BacktestDataset, replay_period
 
     # ── 1. Fetch both configs via worker ────────────────────────────────────
@@ -772,22 +807,30 @@ async def weekly_eval(
     )
 
     # ── 3. Run paired replays (load dataset once, both configs) ────────────
-    dataset, data_access = BacktestDataset.load_for_research(
-        lane="config_pool.weekly_eval",
-        start_date=start_date,
-        end_date=end_date,
-    )
+    def _run_paired_replays_sync():
+        ds, access = BacktestDataset.load_for_research(
+            lane="config_pool.weekly_eval",
+            start_date=start_date,
+            end_date=end_date,
+        )
+        # Both arms replay under the one KV-owned position-risk contract (K16a).
+        from services.position_risk_owner import load_formal_position_risk, with_formal_position_risk
+        position_risk = load_formal_position_risk()
+        champ_m = replay_period(
+            dataset=ds, start_date=start_date, end_date=end_date,
+            params=with_formal_position_risk(champion_config, formal=position_risk), mode="A", initial_capital=1_000_000,
+        )
+        chall_m = replay_period(
+            dataset=ds, start_date=start_date, end_date=end_date,
+            params=with_formal_position_risk(challenger_config, formal=position_risk), mode="A", initial_capital=1_000_000,
+        )
+        p_nav = policy.evaluate(champ_m, chall_m, [
+            day for day in ds.trading_days if start_date <= day <= end_date
+        ])
+        return ds, access, champ_m, chall_m, p_nav
 
-    # Both arms replay under the one KV-owned position-risk contract (K16a).
-    from services.position_risk_owner import load_formal_position_risk, with_formal_position_risk
-    position_risk = load_formal_position_risk()
-    champion_metrics = replay_period(
-        dataset=dataset, start_date=start_date, end_date=end_date,
-        params=with_formal_position_risk(champion_config, formal=position_risk), mode="A", initial_capital=1_000_000,
-    )
-    challenger_metrics = replay_period(
-        dataset=dataset, start_date=start_date, end_date=end_date,
-        params=with_formal_position_risk(challenger_config, formal=position_risk), mode="A", initial_capital=1_000_000,
+    dataset, data_access, champion_metrics, challenger_metrics, paired_nav = await anyio.to_thread.run_sync(
+        _run_paired_replays_sync
     )
 
     champion_perf = _perf_summary(champion_metrics)
@@ -810,9 +853,6 @@ async def weekly_eval(
         consecutive_wins = 0
         consecutive_losses = 0
 
-    paired_nav = policy.evaluate(champion_metrics, challenger_metrics, [
-        day for day in dataset.trading_days if start_date <= day <= end_date
-    ])
     if paired_nav.get('status') == 'invalid':
         raise HTTPException(status_code=422, detail={
             'error': 'config_pool_paired_nav_not_evaluable', 'evidence': paired_nav,

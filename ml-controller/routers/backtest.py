@@ -78,11 +78,25 @@ async def weekly_backtest_source_preflight(
     return await asyncio.to_thread(preflight_weekly_backtest_source, run_date or taiwan_today())
 
 
+_BACKTEST_BUNDLE_LOCK = asyncio.Lock()
+_BACKTEST_RUN_LOCK = asyncio.Lock()
+_BACKTEST_MONTE_CARLO_LOCK = asyncio.Lock()
+_BACKTEST_REPLAY_LOCK = asyncio.Lock()
+_BACKTEST_PBO_LOCK = asyncio.Lock()
+
+
 @router.post("/research-bundle/run")
 async def trigger_weekly_backtest_research_bundle(
     req: WeeklyBacktestResearchBundleRequest = Body(...),
 ):
     """Hand the long-running weekly evidence bundle to a Cloud Run Job."""
+    async with _BACKTEST_BUNDLE_LOCK:
+        return await _trigger_weekly_backtest_research_bundle_impl(req)
+
+
+async def _trigger_weekly_backtest_research_bundle_impl(
+    req: WeeklyBacktestResearchBundleRequest,
+):
     run_date = req.run_date or taiwan_today()
     if not req.run_id.startswith(f"weekly-backtest-{run_date}-"):
         raise HTTPException(
@@ -123,9 +137,11 @@ async def trigger_weekly_backtest_research_bundle(
     }
     from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
     try:
-        execution = CloudRunJobsClient(job_name=BACKTEST_RESEARCH_JOB_NAME, require_source_alignment=True).run_job(
-            env_overrides=env_overrides,
-            reject_if_running=True,
+        execution = await asyncio.to_thread(
+            lambda: CloudRunJobsClient(job_name=BACKTEST_RESEARCH_JOB_NAME, require_source_alignment=True).run_job(
+                env_overrides=env_overrides,
+                reject_if_running=True,
+            )
         )
     except JobAlreadyRunningError as exc:
         raise HTTPException(
@@ -391,7 +407,8 @@ async def trigger_backtest(
     """
     logger.info("[Backtest] Triggered via API")
     try:
-        return run_canonical_weekly_backtest(run_date=run_date)
+        async with _BACKTEST_RUN_LOCK:
+            return await asyncio.to_thread(run_canonical_weekly_backtest, run_date=run_date)
     except Exception as e:
         logger.exception("[Backtest] Pipeline failed")
         return {"status": "error", "error": str(e)}
@@ -420,15 +437,20 @@ async def trigger_monte_carlo(
     """
     logger.info(f"[MonteCarlo] Triggered: source={source}, n={n}, method={method}, block_size={block_size}")
     try:
-        return await run_monte_carlo_mdd(
-            n_simulations=n,
-            source=source,
-            method=method,
-            block_size=block_size,
-            expected_run_date=expected_run_date,
-            persist=persist,
-            evidence_scope=evidence_scope,
-        )
+        async with _BACKTEST_MONTE_CARLO_LOCK:
+            return await asyncio.to_thread(
+                lambda: asyncio.run(
+                    run_monte_carlo_mdd(
+                        n_simulations=n,
+                        source=source,
+                        method=method,
+                        block_size=block_size,
+                        expected_run_date=expected_run_date,
+                        persist=persist,
+                        evidence_scope=evidence_scope,
+                    )
+                )
+            )
     except Exception as e:
         logger.exception("[MonteCarlo] Pipeline failed")
         return {"status": "error", "error": str(e)}
@@ -600,36 +622,7 @@ def post_alpha_evidence(req: AlphaEvidenceRequest = Body(...)):
         return {"status": "error", "error": str(e)}
 
 
-@router.post("/replay")
-async def trigger_replay(req: ReplayRequest = Body(...)):
-    """
-    Sprint 6a Mode A parameterized backtest replay.
-
-    ⚠️ Mode A Sharpe is unreliable as absolute production prediction.
-    Check response.realism_warnings + sanity_flags before acting.
-    See memory/project_backtest_engine_design_rationale.md section 3.
-
-    Typical smoke test body:
-      {
-        "start_date": "2024-01-01",
-        "end_date": "2024-03-31",
-        "params": {},
-        "symbols": ["2330", "2317", "2454", "2308", "2303"],
-        "verbose": true
-      }
-
-    Full-universe Optuna objective usage (do not call via HTTP per trial —
-    preload dataset once and call replay_period directly to avoid D1 re-fetch):
-      {
-        "start_date": "2023-01-01",
-        "end_date": "2024-12-31",
-        "params": {...optuna trial params...}
-      }
-    """
-    logger.info(
-        f"[Replay] {req.start_date}~{req.end_date} mode={req.mode} "
-        f"symbols={len(req.symbols) if req.symbols else 'full'}"
-    )
+def _trigger_replay_sync(req: ReplayRequest) -> dict:
     try:
         if req.persist_results and req.end_date < taiwan_today():
             return {
@@ -777,6 +770,40 @@ async def trigger_replay(req: ReplayRequest = Body(...)):
         return {"status": "error", "error": str(e)}
 
 
+@router.post("/replay")
+async def trigger_replay(req: ReplayRequest = Body(...)):
+    """
+    Sprint 6a Mode A parameterized backtest replay.
+
+    ⚠️ Mode A Sharpe is unreliable as absolute production prediction.
+    Check response.realism_warnings + sanity_flags before acting.
+    See memory/project_backtest_engine_design_rationale.md section 3.
+
+    Typical smoke test body:
+      {
+        "start_date": "2024-01-01",
+        "end_date": "2024-03-31",
+        "params": {},
+        "symbols": ["2330", "2317", "2454", "2308", "2303"],
+        "verbose": true
+      }
+
+    Full-universe Optuna objective usage (do not call via HTTP per trial —
+    preload dataset once and call replay_period directly to avoid D1 re-fetch):
+      {
+        "start_date": "2023-01-01",
+        "end_date": "2024-12-31",
+        "params": {...optuna trial params...}
+      }
+    """
+    logger.info(
+        f"[Replay] {req.start_date}~{req.end_date} mode={req.mode} "
+        f"symbols={len(req.symbols) if req.symbols else 'full'}"
+    )
+    async with _BACKTEST_REPLAY_LOCK:
+        return await asyncio.to_thread(_trigger_replay_sync, req)
+
+
 class DiagnoseRequest(BaseModel):
     """B1 regression diagnostic: funnel counters per stage of
     replay_screener_for_date. Loads BacktestDataset for a short window
@@ -831,7 +858,7 @@ async def trigger_diagnose(req: DiagnoseRequest = Body(...)):
         f"symbols={len(req.symbols) if req.symbols else 'full'}"
     )
 
-    try:
+    def _run_diagnose_sync():
         from services.trading_config_loader import load_merged_trading_config_with_contract
         params = req.params
         if not params:
@@ -856,6 +883,9 @@ async def trigger_diagnose(req: DiagnoseRequest = Body(...)):
             max_dropped_samples=req.max_dropped_samples,
         )
         return {"status": "ok", "data_access": data_access, **result}
+
+    try:
+        return await asyncio.to_thread(_run_diagnose_sync)
     except Exception as e:
         logger.exception("[Diagnose] Failed")
         return {"status": "error", "error": str(e)}
@@ -879,13 +909,18 @@ async def trigger_pbo(
     """
     logger.info(f"[PBO] Triggered: source={source}, partitions={partitions}")
     try:
-        return await run_pbo_analysis(
-            n_partitions=partitions,
-            source=source,
-            expected_run_date=expected_run_date,
-            persist=persist,
-            evidence_scope=evidence_scope,
-        )
+        async with _BACKTEST_PBO_LOCK:
+            return await asyncio.to_thread(
+                lambda: asyncio.run(
+                    run_pbo_analysis(
+                        n_partitions=partitions,
+                        source=source,
+                        expected_run_date=expected_run_date,
+                        persist=persist,
+                        evidence_scope=evidence_scope,
+                    )
+                )
+            )
     except Exception as e:
         logger.exception("[PBO] Pipeline failed")
         return {"status": "error", "error": str(e)}
@@ -906,7 +941,10 @@ async def get_promotion_gate(
     """
     logger.info(f"[PromotionGate] Evaluating latest gate: source={source}")
     try:
-        return {"status": "ok", **evaluate_latest_promotion_gate(source=source, pbo_source=pbo_source)}
+        evaluated = await asyncio.to_thread(
+            evaluate_latest_promotion_gate, source=source, pbo_source=pbo_source
+        )
+        return {"status": "ok", **evaluated}
     except Exception as e:
         logger.exception("[PromotionGate] Evaluation failed")
         return {"status": "error", "error": str(e)}
@@ -923,9 +961,8 @@ async def post_alpha_promotion_gate(req: AlphaPromotionGateRequest = Body(...)):
     """
     logger.info("[AlphaPromotionGate] Evaluating alpha framework candidate")
     try:
-        return {
-            "status": "ok",
-            **(
+        evaluated = await asyncio.to_thread(
+            lambda: (
                 evaluate_alpha_policy_evidence_gate(req.candidate, req.evidence)
                 if req.evidence
                 else evaluate_latest_alpha_policy_gate(
@@ -933,8 +970,9 @@ async def post_alpha_promotion_gate(req: AlphaPromotionGateRequest = Body(...)):
                     source=req.source,
                     pbo_source=req.pbo_source,
                 )
-            ),
-        }
+            )
+        )
+        return {"status": "ok", **evaluated}
     except Exception as e:
         logger.exception("[AlphaPromotionGate] Evaluation failed")
         return {"status": "error", "error": str(e)}

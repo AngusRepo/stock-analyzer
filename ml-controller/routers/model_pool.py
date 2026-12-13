@@ -521,6 +521,45 @@ class PutStateSpaceHyperparamsRequest(BaseModel):
     confirm: bool = False
 
 
+_STATE_SPACE_HYPERPARAMS_LOCK = asyncio.Lock()
+
+
+def _put_state_space_hyperparams_sync(req: PutStateSpaceHyperparamsRequest) -> dict:
+    import json as _json
+    from datetime import datetime, timezone
+    from google.cloud import storage
+    bucket = storage.Client().bucket(_bucket_name())
+    folder = "kalman" if req.model_name == "KalmanFilter" else "markov_switching"
+    path = f"per_stock_state_space/{folder}/hyperparams_{req.version}.json"
+    payload = dict(req.hyperparams)
+    payload["_meta"] = {
+        "model": req.model_name,
+        "version": req.version,
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "schema_version": "1.0",
+    }
+    bucket.blob(path).upload_from_string(
+        _json.dumps(payload, indent=2, ensure_ascii=False),
+        content_type="application/json",
+    )
+    logger.info(f"[Stage 6] put_hyperparams saved {path}")
+    return {"status": "ok", "path": path, "hyperparams": payload}
+
+
+def _get_state_space_hyperparams_sync(model_name: str, version: str) -> dict:
+    import json as _json
+    from google.cloud import storage
+    bucket = storage.Client().bucket(_bucket_name())
+    folder = "kalman" if model_name == "KalmanFilter" else "markov_switching"
+    blob = bucket.blob(f"per_stock_state_space/{folder}/hyperparams_{version}.json")
+    if not blob.exists():
+        return {"status": "default", "model": model_name, "version": version,
+                "hyperparams": _DEFAULT_STATE_SPACE[model_name],
+                "note": "no GCS file; serving in-code defaults"}
+    return {"status": "loaded", "model": model_name, "version": version,
+            "hyperparams": _json.loads(blob.download_as_text().lstrip("\ufeff"))}
+
+
 @router.post("/state_space/put_hyperparams")
 async def put_state_space_hyperparams(req: PutStateSpaceHyperparamsRequest):
     """Stage 6.1: persist shared hyperparams for a state-space model.
@@ -544,25 +583,8 @@ async def put_state_space_hyperparams(req: PutStateSpaceHyperparamsRequest):
     if missing:
         raise HTTPException(status_code=400, detail=f"Missing keys for {req.model_name}: {sorted(missing)}")
 
-    import json as _json
-    from datetime import datetime, timezone
-    from google.cloud import storage
-    bucket = storage.Client().bucket(_bucket_name())
-    folder = "kalman" if req.model_name == "KalmanFilter" else "markov_switching"
-    path = f"per_stock_state_space/{folder}/hyperparams_{req.version}.json"
-    payload = dict(req.hyperparams)
-    payload["_meta"] = {
-        "model": req.model_name,
-        "version": req.version,
-        "saved_at": datetime.now(timezone.utc).isoformat(),
-        "schema_version": "1.0",
-    }
-    bucket.blob(path).upload_from_string(
-        _json.dumps(payload, indent=2, ensure_ascii=False),
-        content_type="application/json",
-    )
-    logger.info(f"[Stage 6] put_hyperparams saved {path}")
-    return {"status": "ok", "path": path, "hyperparams": payload}
+    async with _STATE_SPACE_HYPERPARAMS_LOCK:
+        return await asyncio.to_thread(_put_state_space_hyperparams_sync, req)
 
 
 @router.get("/state_space/hyperparams/{model_name}")
@@ -570,17 +592,7 @@ async def get_state_space_hyperparams(model_name: str, version: str = "v1"):
     """Read state-space hyperparams for the exact requested version."""
     if model_name not in _DEFAULT_STATE_SPACE:
         raise HTTPException(status_code=400, detail=f"{model_name} is not a state-space model")
-    import json as _json
-    from google.cloud import storage
-    bucket = storage.Client().bucket(_bucket_name())
-    folder = "kalman" if model_name == "KalmanFilter" else "markov_switching"
-    blob = bucket.blob(f"per_stock_state_space/{folder}/hyperparams_{version}.json")
-    if not blob.exists():
-        return {"status": "default", "model": model_name, "version": version,
-                "hyperparams": _DEFAULT_STATE_SPACE[model_name],
-                "note": "no GCS file; serving in-code defaults"}
-    return {"status": "loaded", "model": model_name, "version": version,
-            "hyperparams": _json.loads(blob.download_as_text().lstrip("\ufeff"))}
+    return await asyncio.to_thread(_get_state_space_hyperparams_sync, model_name, version)
 
 
 @router.get("/status")
@@ -670,46 +682,51 @@ def _artifact_registry_promotion_queue_snapshot(model_name: str | None = None, l
 async def artifact_registry_promotion_queue(model_name: str | None = None, limit: int = 200):
     return await _read_in_threadpool(lambda: _artifact_registry_promotion_queue_snapshot(model_name=model_name, limit=limit))
 
+def _run_artifact_registry_promotion_controller_sync(req: PromotionControllerRequest) -> dict:
+    rows = list_artifact_registry(limit=500)
+    pointers = list_champion_pointers()
+    result = run_promotion_controller(
+        artifact_id=req.artifact_id,
+        registry_rows=rows,
+        d1_pointers=pointers,
+        confirm=req.confirm,
+        approved=req.approved,
+        approved_by=req.approved_by,
+        reason=req.reason,
+        manual_override=req.manual_override,
+    )
+    if req.confirm and (
+        result.get("can_promote") is True
+        or result.get("status") == "already_promoted"
+    ):
+        pointer = next(
+            (
+                row for row in list_champion_pointers()
+                if str(row.get("model_name") or "") == str(result.get("model_name") or "")
+            ),
+            None,
+        )
+        if (
+            not pointer
+            or str(pointer.get("champion_artifact_id") or "") != req.artifact_id
+            or str(pointer.get("champion_version") or "") != str(result.get("candidate_version") or "")
+        ):
+            raise RuntimeError("d1_champion_pointer_readback_mismatch")
+    return {
+        **result,
+        "serving_reader": "model_champion_pointers/model_artifact_registry",
+        "serving_model_pool_updated": False,
+    }
+
+
 @router.post("/artifact_registry/promotion_controller")
 async def artifact_registry_promotion_controller(req: PromotionControllerRequest):
     """Compare against and optionally update the exact D1 champion pointer."""
     if not req.artifact_id:
         raise HTTPException(status_code=400, detail="artifact_id is required")
     try:
-        rows = list_artifact_registry(limit=500)
-        pointers = list_champion_pointers()
-        result = run_promotion_controller(
-            artifact_id=req.artifact_id,
-            registry_rows=rows,
-            d1_pointers=pointers,
-            confirm=req.confirm,
-            approved=req.approved,
-            approved_by=req.approved_by,
-            reason=req.reason,
-            manual_override=req.manual_override,
-        )
-        if req.confirm and (
-            result.get("can_promote") is True
-            or result.get("status") == "already_promoted"
-        ):
-            pointer = next(
-                (
-                    row for row in list_champion_pointers()
-                    if str(row.get("model_name") or "") == str(result.get("model_name") or "")
-                ),
-                None,
-            )
-            if (
-                not pointer
-                or str(pointer.get("champion_artifact_id") or "") != req.artifact_id
-                or str(pointer.get("champion_version") or "") != str(result.get("candidate_version") or "")
-            ):
-                raise RuntimeError("d1_champion_pointer_readback_mismatch")
-        return {
-            **result,
-            "serving_reader": "model_champion_pointers/model_artifact_registry",
-            "serving_model_pool_updated": False,
-        }
+        async with _PROMOTION_CONTROLLER_LOCK:
+            return await asyncio.to_thread(_run_artifact_registry_promotion_controller_sync, req)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"artifact_registry promotion controller failed: {e}")
 
@@ -825,6 +842,80 @@ async def artifact_registry_auto_promote(req: AutoPromotionRequest = AutoPromoti
         logger.exception("artifact auto promotion failed")
         raise HTTPException(status_code=500, detail=f"artifact_registry auto promotion failed: {e}")
 
+def _run_active8_bundle_promotion_controller_sync(
+    req: Active8BundlePromotionControllerRequest,
+) -> dict:
+    evaluation_date = req.evaluation_business_date
+    recovery_only = False
+    if req.confirm and (not req.ensemble_artifact_id or not req.ensemble_payload_checksum):
+        return {'status': 'blocked', 'can_promote': False,
+                'decision': 'active8_ensemble_exact_identity_required', 'readback_verified': False}
+    if req.confirm:
+        committed = LEARNING_D1_CLIENT.query('''
+            SELECT p.*, e.training_run_id, e.state, e.production_effect
+            FROM active8_ensemble_pointer_v1 p
+            JOIN active8_ensemble_artifacts_v1 e ON e.artifact_id=p.artifact_id
+            WHERE p.singleton_id=1 AND p.artifact_id=? AND p.payload_checksum=?
+              AND e.payload_checksum=p.payload_checksum AND e.training_run_id=?
+              AND e.state='production' AND e.production_effect=1
+            ''', [req.ensemble_artifact_id, req.ensemble_payload_checksum, req.training_run_id])
+        if len(committed) > 1:
+            raise ValueError('active8_committed_pointer_cardinality')
+        recovery_only = len(committed) == 1
+        evidence = json.loads(committed[0].get('promotion_evidence_json') or '{}') if committed else {}
+        if recovery_only and 'nav_validation' in evidence:
+            evaluation_date = evidence['evaluation_business_date']
+            if not evaluation_date or evaluation_date != evidence['nav_validation']['as_of_date']:
+                raise ValueError('active8_recovery_original_nav_date_invalid')
+        # The original publisher must still prove receipt/history recovery.
+        # A pointer change after this read must NEVER turn recovery into a
+        # fresh publication using the original historical NAV date.
+    # A named cohort must not disappear behind an unrelated latest-N page.
+    rows = LEARNING_D1_CLIENT.query(
+        "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
+        [req.training_run_id])
+    result = run_active8_ensemble_bundle_promotion_controller(
+        training_run_id=req.training_run_id,
+        registry_rows=rows,
+        d1_pointers=list_champion_pointers(),
+        ensemble_artifact_id=req.ensemble_artifact_id,
+        ensemble_payload_checksum=req.ensemble_payload_checksum,
+        evaluation_business_date=evaluation_date,
+        recovery_only=recovery_only,
+        model_validation_publication=not recovery_only,
+        confirm=req.confirm,
+        reason=req.reason,
+    )
+    artifacts = [dict(row) for row in result.pop("artifacts", [])]
+    if req.confirm and result.get("can_promote") is True:
+        readback = {
+            str(pointer.get("model_name") or ""): pointer
+            for pointer in list_champion_pointers()
+            if pointer.get("model_name")
+        }
+        mismatches = [
+            str(row.get("model_name") or "")
+            for row in artifacts
+            if str((readback.get(str(row.get("model_name") or "")) or {}).get("champion_artifact_id") or "")
+            != str(row.get("artifact_id") or "")
+        ]
+        ensemble_pointer = LEARNING_D1_CLIENT.query(
+            "SELECT artifact_id FROM active8_ensemble_pointer_v1 WHERE singleton_id=1"
+        )
+        if (
+            mismatches
+            or len(ensemble_pointer) != 1
+            or str(ensemble_pointer[0].get("artifact_id") or "")
+            != str(result.get("ensemble_artifact_id") or "")
+        ):
+            raise RuntimeError("active8_bundle_d1_pointer_readback_mismatch:" + ",".join(mismatches))
+    return {
+        **result,
+        "serving_reader": "model_champion_pointers+active8_ensemble_pointer_v1",
+        "readback_verified": bool(req.confirm and result.get("can_promote") is True),
+    }
+
+
 @router.post("/artifact_registry/active8_bundle_promotion_controller")
 async def artifact_registry_active8_bundle_promotion_controller(
     req: Active8BundlePromotionControllerRequest,
@@ -832,77 +923,50 @@ async def artifact_registry_active8_bundle_promotion_controller(
     if not req.training_run_id.strip():
         raise HTTPException(status_code=400, detail="training_run_id is required")
     try:
-        evaluation_date = req.evaluation_business_date
-        recovery_only = False
-        if req.confirm and (not req.ensemble_artifact_id or not req.ensemble_payload_checksum):
-            return {'status': 'blocked', 'can_promote': False,
-                    'decision': 'active8_ensemble_exact_identity_required', 'readback_verified': False}
-        if req.confirm:
-            committed = LEARNING_D1_CLIENT.query('''
-                SELECT p.*, e.training_run_id, e.state, e.production_effect
-                FROM active8_ensemble_pointer_v1 p
-                JOIN active8_ensemble_artifacts_v1 e ON e.artifact_id=p.artifact_id
-                WHERE p.singleton_id=1 AND p.artifact_id=? AND p.payload_checksum=?
-                  AND e.payload_checksum=p.payload_checksum AND e.training_run_id=?
-                  AND e.state='production' AND e.production_effect=1
-                ''', [req.ensemble_artifact_id, req.ensemble_payload_checksum, req.training_run_id])
-            if len(committed) > 1:
-                raise ValueError('active8_committed_pointer_cardinality')
-            recovery_only = len(committed) == 1
-            evidence = json.loads(committed[0].get('promotion_evidence_json') or '{}') if committed else {}
-            if recovery_only and 'nav_validation' in evidence:
-                evaluation_date = evidence['evaluation_business_date']
-                if not evaluation_date or evaluation_date != evidence['nav_validation']['as_of_date']:
-                    raise ValueError('active8_recovery_original_nav_date_invalid')
-            # The original publisher must still prove receipt/history recovery.
-            # A pointer change after this read must NEVER turn recovery into a
-            # fresh publication using the original historical NAV date.
-        # A named cohort must not disappear behind an unrelated latest-N page.
-        rows = LEARNING_D1_CLIENT.query(
-            "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
-            [req.training_run_id])
-        result = run_active8_ensemble_bundle_promotion_controller(
-            training_run_id=req.training_run_id,
-            registry_rows=rows,
-            d1_pointers=list_champion_pointers(),
-            ensemble_artifact_id=req.ensemble_artifact_id,
-            ensemble_payload_checksum=req.ensemble_payload_checksum,
-            evaluation_business_date=evaluation_date,
-            recovery_only=recovery_only,
-            model_validation_publication=not recovery_only,
-            confirm=req.confirm,
-            reason=req.reason,
-        )
-        artifacts = [dict(row) for row in result.pop("artifacts", [])]
-        if req.confirm and result.get("can_promote") is True:
-            readback = {
-                str(pointer.get("model_name") or ""): pointer
-                for pointer in list_champion_pointers()
-                if pointer.get("model_name")
-            }
-            mismatches = [
-                str(row.get("model_name") or "")
-                for row in artifacts
-                if str((readback.get(str(row.get("model_name") or "")) or {}).get("champion_artifact_id") or "")
-                != str(row.get("artifact_id") or "")
-            ]
-            ensemble_pointer = LEARNING_D1_CLIENT.query(
-                "SELECT artifact_id FROM active8_ensemble_pointer_v1 WHERE singleton_id=1"
-            )
-            if (
-                mismatches
-                or len(ensemble_pointer) != 1
-                or str(ensemble_pointer[0].get("artifact_id") or "")
-                != str(result.get("ensemble_artifact_id") or "")
-            ):
-                raise RuntimeError("active8_bundle_d1_pointer_readback_mismatch:" + ",".join(mismatches))
-        return {
-            **result,
-            "serving_reader": "model_champion_pointers+active8_ensemble_pointer_v1",
-            "readback_verified": bool(req.confirm and result.get("can_promote") is True),
-        }
+        async with _PROMOTION_CONTROLLER_LOCK:
+            return await asyncio.to_thread(_run_active8_bundle_promotion_controller_sync, req)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Active8 bundle promotion controller failed: {e}")
+
+
+def _run_feature_release_promotion_controller_sync(
+    req: FeatureReleasePromotionControllerRequest,
+) -> dict:
+    rows = list_artifact_registry(limit=500)
+    result = run_feature_release_promotion_controller(
+        training_run_id=req.training_run_id,
+        registry_rows=rows,
+        d1_pointers=list_champion_pointers(),
+        confirm=req.confirm,
+        approved=req.approved,
+        approved_by=req.approved_by,
+        reason=req.reason,
+    )
+    artifacts = [dict(row) for row in result.pop("artifacts", [])]
+    if req.confirm and result.get("can_promote") is True:
+        readback = {
+            str(pointer.get("model_name") or ""): pointer
+            for pointer in list_champion_pointers()
+            if pointer.get("model_name")
+        }
+        errors = [
+            str(artifact.get("model_name") or "")
+            for artifact in artifacts
+            if (
+                str((readback.get(str(artifact.get("model_name") or "")) or {}).get("champion_artifact_id") or "")
+                != str(artifact.get("artifact_id") or "")
+                or str((readback.get(str(artifact.get("model_name") or "")) or {}).get("champion_version") or "")
+                != str(artifact.get("version") or "")
+            )
+        ]
+        if errors:
+            raise RuntimeError("feature_release_d1_pointer_readback_mismatch:" + ",".join(errors))
+    return {
+        **result,
+        "serving_reader": "model_champion_pointers/model_artifact_registry",
+        "readback_verified": bool(req.confirm and result.get("can_promote") is True),
+    }
+
 
 @router.post("/artifact_registry/feature_release_promotion_controller")
 async def artifact_registry_feature_release_promotion_controller(
@@ -912,40 +976,8 @@ async def artifact_registry_feature_release_promotion_controller(
     if not req.training_run_id.strip():
         raise HTTPException(status_code=400, detail="training_run_id is required")
     try:
-        rows = list_artifact_registry(limit=500)
-        result = run_feature_release_promotion_controller(
-            training_run_id=req.training_run_id,
-            registry_rows=rows,
-            d1_pointers=list_champion_pointers(),
-            confirm=req.confirm,
-            approved=req.approved,
-            approved_by=req.approved_by,
-            reason=req.reason,
-        )
-        artifacts = [dict(row) for row in result.pop("artifacts", [])]
-        if req.confirm and result.get("can_promote") is True:
-            readback = {
-                str(pointer.get("model_name") or ""): pointer
-                for pointer in list_champion_pointers()
-                if pointer.get("model_name")
-            }
-            errors = [
-                str(artifact.get("model_name") or "")
-                for artifact in artifacts
-                if (
-                    str((readback.get(str(artifact.get("model_name") or "")) or {}).get("champion_artifact_id") or "")
-                    != str(artifact.get("artifact_id") or "")
-                    or str((readback.get(str(artifact.get("model_name") or "")) or {}).get("champion_version") or "")
-                    != str(artifact.get("version") or "")
-                )
-            ]
-            if errors:
-                raise RuntimeError("feature_release_d1_pointer_readback_mismatch:" + ",".join(errors))
-        return {
-            **result,
-            "serving_reader": "model_champion_pointers/model_artifact_registry",
-            "readback_verified": bool(req.confirm and result.get("can_promote") is True),
-        }
+        async with _PROMOTION_CONTROLLER_LOCK:
+            return await asyncio.to_thread(_run_feature_release_promotion_controller_sync, req)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"feature release promotion controller failed: {e}")
 

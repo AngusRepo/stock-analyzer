@@ -25,6 +25,8 @@ DEFAULT_CONTROLLER_PUBLIC_URL = "https://ml-controller-530028717113.asia-east1.r
 D1_PROXY_ALLOWED_READ = {"SELECT", "PRAGMA"}
 D1_PROXY_ALLOWED_DML = {"INSERT", "UPDATE", "DELETE", "REPLACE"}
 _D1_PROXY_LOCK = asyncio.Lock()
+_FINLAB_EXECUTION_SMOKE_LOCK = asyncio.Lock()
+_FINLAB_LIVE_SUBMIT_LOCK = asyncio.Lock()
 
 
 class FinLabBackfillRunRequest(BaseModel):
@@ -504,10 +506,12 @@ async def run_finlab_execution_smoke_route(req: FinLabExecutionSmokeRequest) -> 
     This route never submits live orders. Broker login is blocked unless the
     caller explicitly sets allow_broker_login=true.
     """
-    return run_finlab_execution_smoke(
-        allow_broker_login=req.allow_broker_login,
-        preview_noop=req.preview_noop,
-    )
+    async with _FINLAB_EXECUTION_SMOKE_LOCK:
+        return await asyncio.to_thread(
+            run_finlab_execution_smoke,
+            allow_broker_login=req.allow_broker_login,
+            preview_noop=req.preview_noop,
+        )
 
 
 @router.post("/execution/l5-market-data")
@@ -535,7 +539,8 @@ async def run_finlab_execution_preview_route(req: FinLabExecutionPreviewRequest)
     This route never submits live orders. Without an enabled broker preview
     factory it fails closed with a visible reason.
     """
-    return run_finlab_execution_preview(
+    return await asyncio.to_thread(
+        run_finlab_execution_preview,
         intent=req.intent,
         allow_broker_login=req.allow_broker_login,
     )
@@ -552,12 +557,14 @@ async def run_finlab_live_submit_route(
     production-shaped, but it stays blocked unless FINLAB_LIVE_SUBMIT_ENABLED
     and request allow_live_submit are both explicit.
     """
-    return run_finlab_live_submit(
-        packet=req.packet or None,
-        intent=req.intent,
-        signature=x_execution_signature,
-        allow_live_submit=req.allow_live_submit,
-    )
+    async with _FINLAB_LIVE_SUBMIT_LOCK:
+        return await asyncio.to_thread(
+            run_finlab_live_submit,
+            packet=req.packet or None,
+            intent=req.intent,
+            signature=x_execution_signature,
+            allow_live_submit=req.allow_live_submit,
+        )
 
 
 @router.post("/execution/shadow-relay")

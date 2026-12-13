@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from typing import Any, Literal
 
@@ -117,11 +118,15 @@ async def train_neural_shadow(req: NeuralShadowTrainRequest):
     if np.any(arms < 0) or np.any(arms >= arm_count):
         raise HTTPException(status_code=400, detail="arms contain out-of-range index")
 
-    xz, _, _ = _standardize(x)
-    phi = _neural_features(xz, req.policy_id, req.arm_names)
-    models = _fit_arm_models(phi, arms, rewards, arm_count)
-    scores, means = _score_actions(req.policy_id, phi, models)
-    chosen = np.argmax(scores, axis=1)
+    def _train_and_score():
+        xz, _, _ = _standardize(x)
+        phi = _neural_features(xz, req.policy_id, req.arm_names)
+        models = _fit_arm_models(phi, arms, rewards, arm_count)
+        scores, means = _score_actions(req.policy_id, phi, models)
+        chosen = np.argmax(scores, axis=1)
+        return phi, models, means, chosen
+
+    phi, models, means, chosen = await asyncio.to_thread(_train_and_score)
 
     decisions = []
     max_decisions = min(len(chosen), 1000)

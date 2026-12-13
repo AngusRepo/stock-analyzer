@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -136,9 +137,17 @@ def _strategy_mining_job_client() -> CloudRunJobsClient:
     return CloudRunJobsClient(job_name=job_name, require_source_alignment=True)
 
 
+_STRATEGY_MINING_RUN_LOCK = asyncio.Lock()
+
+
 @router.post("/monthly_pymoo/run")
 async def run_monthly_pymoo_strategy_mining(req: MonthlyPymooRunReq):
-    packet = _preflight_packet(req)
+    async with _STRATEGY_MINING_RUN_LOCK:
+        return await _run_monthly_pymoo_strategy_mining_impl(req)
+
+
+async def _run_monthly_pymoo_strategy_mining_impl(req: MonthlyPymooRunReq):
+    packet = await asyncio.to_thread(_preflight_packet, req)
     if packet["status"] != "preflight_ready":
         return packet
 
@@ -206,13 +215,15 @@ async def run_monthly_pymoo_strategy_mining(req: MonthlyPymooRunReq):
             }
 
     try:
-        execution = _strategy_mining_job_client().run_job({
-            "STRATEGY_MINING_RUN_DATE": req.run_date or "",
-            "STRATEGY_MINING_RUN_ID": req.run_id or "",
-            "STRATEGY_MINING_CADENCE": req.cadence,
-            "STRATEGY_MINING_PERSIST": "1" if req.persist else "0",
-            "STRATEGY_MINING_TRIGGER_SOURCE": req.trigger_source,
-        })
+        execution = await asyncio.to_thread(
+            lambda: _strategy_mining_job_client().run_job({
+                "STRATEGY_MINING_RUN_DATE": req.run_date or "",
+                "STRATEGY_MINING_RUN_ID": req.run_id or "",
+                "STRATEGY_MINING_CADENCE": req.cadence,
+                "STRATEGY_MINING_PERSIST": "1" if req.persist else "0",
+                "STRATEGY_MINING_TRIGGER_SOURCE": req.trigger_source,
+            })
+        )
     except JobAlreadyRunningError as exc:
         return {
             **packet,

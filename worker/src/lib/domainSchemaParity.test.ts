@@ -598,7 +598,11 @@ test('Card #622 S1: extractTableOptions ignores comments, string literals, and c
     extractTableOptions(`
       CREATE TABLE foo (
         -- AUTOINCREMENT WITHOUT ROWID STRICT
-        id INTEGER PRIMARY KEY,
+        id INTEGER PRIMARY KEY /* AUTOINCREMENT */,
+        [autoincrement] INT,
+        \`AUTOINCREMENT\` INT,
+        "autoincrement" INT,
+        a INT CHECK (a > 0),
         strict TEXT DEFAULT 'WITHOUT ROWID AUTOINCREMENT',
         /* STRICT */ note TEXT
       );
@@ -608,5 +612,15 @@ test('Card #622 S1: extractTableOptions ignores comments, string literals, and c
   assert.deepEqual(
     extractTableOptions('CREATE TABLE bar (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT) STRICT, WITHOUT ROWID;'),
     { autoincrement: true, without_rowid: true, strict: true },
+  )
+  // Kills MU14 (multiline/tab whitespace between WITHOUT and ROWID) & MU15 (lowercase strict)
+  assert.deepEqual(
+    extractTableOptions('CREATE TABLE baz (id INT PRIMARY KEY) \n  without\n\t rowid, strict;'),
+    { autoincrement: false, without_rowid: true, strict: true },
+  )
+  // Kills MU13 (lastIndexOf vs indexOf when an earlier ')' precedes a `strict` column name)
+  assert.deepEqual(
+    extractTableOptions('CREATE TABLE qux (a INT CHECK (a > 0), strict TEXT);'),
+    { autoincrement: false, without_rowid: false, strict: false },
   )
 })

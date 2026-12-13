@@ -246,17 +246,78 @@ test('cross-D1 observations resolve the same latest snapshot projection as the f
 test('base-table date returns equal the VIEW date returns', async () => {
   const { db, heads } = seed()
   try {
+    // Distinguish non-canonical stale-* outcomes from canonical run-* outcomes so
+    // any failure to isolate (signal_date, producer_run_id) mutates both AVG and COUNT.
+    db.prepare(`UPDATE canonical_selection_outcomes_v1 SET residual_return_net = residual_return_net + 0.5 WHERE producer_run_id LIKE 'stale-%'`).run()
     const profiles = [
+      { strategy_id: 'alpha', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 3 },
       { strategy_id: 'alpha', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 5 },
       { strategy_id: 'beta', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 10 },
       { strategy_id: 'beta', strategy_version: 'v1', strategy_status: 'shadow', primary_horizon_days: 3 },
+      { strategy_id: 'alpha', strategy_version: 'v1', strategy_status: 'retired', primary_horizon_days: 5 },
     ]
+    // (1) Same day two producer runs (run-n vs stale-n, distinct residual),
+    // (2) Canonical map missing a date (day(7) omitted from heads),
+    // (3) outcome_known_date === cutoff boundary (day(34) with h=5 has known=day(40)=AS_OF),
+    // (4) Same symbol with multiple horizons (3, 5, 10),
+    // (5) Non-active profiles (shadow, retired) excluded.
     for (const cutoff of [AS_OF, day(25)]) {
       const actual = await loadDateReturns(d1(db), profiles as never, cutoff, heads)
-      const expected = [...legacyDateReturns(db, 'alpha', 5, cutoff, heads), ...legacyDateReturns(db, 'beta', 10, cutoff, heads)]
+      const expected = [
+        ...legacyDateReturns(db, 'alpha', 3, cutoff, heads),
+        ...legacyDateReturns(db, 'alpha', 5, cutoff, heads),
+        ...legacyDateReturns(db, 'beta', 10, cutoff, heads),
+      ]
       assert.ok(expected.length > 20)
       assert.deepEqual(actual, expected)
+      assert.ok(!actual.some((row) => row.signal_date === day(7)), 'missing canonical date must be excluded')
+      if (cutoff === AS_OF) {
+        // Verify exact boundary row exists in seed() for h=5 (day(33) known=day(39) included, day(34) known=day(40)=AS_OF excluded) so M5 (<=) is strictly covered.
+        const boundaryCheck = await loadDateReturns(
+          d1(db),
+          [{ strategy_id: 'alpha', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 5 }] as never,
+          AS_OF,
+          heads,
+        )
+        assert.ok(boundaryCheck.some((row) => row.signal_date === day(33)), 'day(33) h=5 known=day(39) < AS_OF must be included')
+        assert.ok(!boundaryCheck.some((row) => row.signal_date === day(34)), 'day(34) h=5 known===AS_OF must be excluded')
+      }
     }
+    // (6) Empty results: cutoff before any known outcome, empty canonical map, and non-matching active profile.
+    assert.deepEqual(await loadDateReturns(d1(db), profiles as never, day(0), heads), [])
+    assert.deepEqual(await loadDateReturns(d1(db), profiles as never, AS_OF, {}), [])
+    assert.deepEqual(await loadDateReturns(
+      d1(db),
+      [{ strategy_id: 'nonexistent', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 5 }] as never,
+      AS_OF,
+      heads,
+    ), [])
+  } finally { db.close() }
+})
+
+test('loadDateReturns SQL omits json_each and has zero SCAN steps (including virtual tables)', async () => {
+  const { db, heads } = seed()
+  try {
+    const log: Recorded[] = []
+    await loadDateReturns(
+      d1(db, log),
+      [{ strategy_id: 'alpha', strategy_version: 'v1', strategy_status: 'active', primary_horizon_days: 5 }] as never,
+      AS_OF,
+      heads,
+    )
+    assert.equal(log.length, 1)
+    const { sql, params } = log[0]
+    assert.doesNotMatch(sql, /\bjson_each\b/i, 'loadDateReturns must not use json_each')
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as never[])) as Array<{ detail: string }>)
+      .map((row) => row.detail)
+    const text = plan.join('\n')
+    assert.ok(plan.length > 0)
+    for (const detail of plan) {
+      assert.doesNotMatch(detail, /^SCAN\b/i, `unexpected SCAN in loadDateReturns plan:\n${text}`)
+    }
+    assert.match(text, /SEARCH m USING INDEX idx_strategy_label_matrix_v4_profile_evidence/, text)
+    assert.match(text, /SEARCH o USING INDEX idx_canonical_selection_outcomes_v1_strategy_join/, text)
+    assert.ok(plan.findIndex((detail) => detail.startsWith('SEARCH m')) < plan.findIndex((detail) => detail.startsWith('SEARCH o')), text)
   } finally { db.close() }
 })
 

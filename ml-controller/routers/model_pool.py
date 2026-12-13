@@ -1,6 +1,7 @@
 """Canonical model artifact registry, D1 champion pointers, IC, and research overlays."""
 
 from __future__ import annotations
+import asyncio
 import logging
 import json
 import os
@@ -48,6 +49,7 @@ LEARNING_D1_CLIENT = client_for_domain(D1DataDomain.LEARNING)
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/model_pool", tags=["model_pool"])
+_PROMOTION_CONTROLLER_LOCK = asyncio.Lock()
 
 
 def _bucket_name() -> str:
@@ -711,109 +713,114 @@ async def artifact_registry_promotion_controller(req: PromotionControllerRequest
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"artifact_registry promotion controller failed: {e}")
 
+def _run_artifact_registry_auto_promote_sync(req: AutoPromotionRequest) -> dict:
+    rows = list_artifact_registry(limit=1000)
+    pointers = list_champion_pointers()
+    champion_versions = {
+        str(pointer.get("model_name") or ""): str(pointer.get("champion_version") or "")
+        for pointer in pointers
+        if pointer.get("model_name") and pointer.get("champion_version")
+    }
+    queue = build_promotion_queue(rows, champion_versions=champion_versions, model_validation_publication=True)
+    all_eligible = [
+        row for row in queue.get("queue") or []
+        if row.get("promotion_decision") == "auto_promote_candidate"
+        and row.get("approval_required") is not True
+    ]
+    eligible = all_eligible[:max(1, min(int(req.max_candidates), 64))]
+    by_id = {str(row.get("artifact_id")): dict(row) for row in rows}
+    results: list[dict] = []
+    promoted_artifacts: list[dict] = []
+
+    # Model validation owns ML publication. Ambiguous cohorts require an
+    # exact bundle request; do not choose a winner using today's NAV.
+    run_ids = sorted({str(item.get("training_run_id") or "") for item in all_eligible
+                      if item.get("candidate_type") == "oof_full_fit_release"})
+    if len(run_ids) == 1 and run_ids[0]:
+        bundle_rows = LEARNING_D1_CLIENT.query(
+            "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
+            [run_ids[0]])
+        bundle_result = run_active8_ensemble_bundle_promotion_controller(
+            training_run_id=run_ids[0], registry_rows=bundle_rows, d1_pointers=pointers,
+            model_validation_publication=True, confirm=True, reason=req.reason)
+        artifacts = bundle_result.pop('artifacts', [])
+        results.append(bundle_result)
+        if bundle_result.get('readback_verified') is True:
+            promoted_artifacts.extend(artifacts)
+    elif run_ids:
+        results.append({'status': 'blocked', 'can_promote': False,
+            'decision': 'active8_exact_training_run_required', 'training_run_ids': run_ids})
+    seen_models: set[str] = set()
+    for item in eligible:
+        if str(item.get("candidate_type") or "") in {"timesfm_l175_l2_feature_release", "oof_full_fit_release"}:
+            continue
+        model_name = str(item.get("model_name") or "")
+        if not model_name or model_name in seen_models:
+            continue
+        seen_models.add(model_name)
+        artifact_id = str(item.get("artifact_id") or "")
+        result = run_promotion_controller(
+            artifact_id=artifact_id,
+            registry_rows=rows,
+            d1_pointers=pointers,
+            confirm=True,
+            approved=False,
+            approved_by="artifact_auto_promotion",
+            reason=req.reason,
+        )
+        results.append(result)
+        if result.get("can_promote") is True:
+            promoted_artifacts.append(by_id[artifact_id])
+
+    readback_by_model = {
+        str(pointer.get("model_name") or ""): pointer
+        for pointer in list_champion_pointers()
+        if pointer.get("model_name")
+    }
+    readback_errors: list[str] = []
+    for artifact in promoted_artifacts:
+        model_name = str(artifact.get("model_name") or "")
+        pointer = readback_by_model.get(model_name) or {}
+        if str(pointer.get("champion_version") or "") != str(artifact.get("version") or ""):
+            readback_errors.append(f"version_mismatch:{model_name}")
+        if str(pointer.get("champion_artifact_id") or "") != str(artifact.get("artifact_id") or ""):
+            readback_errors.append(f"artifact_id_mismatch:{model_name}")
+    if readback_errors:
+        raise RuntimeError("d1_champion_pointer_readback_failed:" + ",".join(readback_errors))
+
+    for artifact in promoted_artifacts:
+        discord_alert.alert_lifecycle(
+            "promote",
+            str(artifact.get("model_name") or "unknown"),
+            from_status="candidate",
+            to_status="active",
+            reason=req.reason,
+            metrics={
+                "artifact_id": artifact.get("artifact_id"),
+                "version": artifact.get("version"),
+                "offline_gate": artifact.get("offline_gate_decision"),
+                "live_gate": artifact.get("live_gate_status"),
+                "promotion_basis": "canonical_oof_evidence_and_exact_d1_pointer_comparison",
+            },
+        )
+    return {
+        "status": "ok",
+        "eligible": len(eligible),
+        "promoted": len(promoted_artifacts),
+        "results": results,
+        "serving_reader": "model_champion_pointers/model_artifact_registry",
+        "readback_verified": not readback_errors,
+    }
+
+
 @router.post("/artifact_registry/auto_promote")
 async def artifact_registry_auto_promote(req: AutoPromotionRequest = AutoPromotionRequest()):
     """Promote evidence-complete candidates through atomic D1 pointer updates."""
     if not req.confirm:
         raise HTTPException(status_code=400, detail="auto_promote requires confirm=true; use promotion_queue for dry-run")
     try:
-        rows = list_artifact_registry(limit=1000)
-        pointers = list_champion_pointers()
-        champion_versions = {
-            str(pointer.get("model_name") or ""): str(pointer.get("champion_version") or "")
-            for pointer in pointers
-            if pointer.get("model_name") and pointer.get("champion_version")
-        }
-        queue = build_promotion_queue(rows, champion_versions=champion_versions, model_validation_publication=True)
-        all_eligible = [
-            row for row in queue.get("queue") or []
-            if row.get("promotion_decision") == "auto_promote_candidate"
-            and row.get("approval_required") is not True
-        ]
-        eligible = all_eligible[:max(1, min(int(req.max_candidates), 64))]
-        by_id = {str(row.get("artifact_id")): dict(row) for row in rows}
-        results: list[dict] = []
-        promoted_artifacts: list[dict] = []
-
-        # Model validation owns ML publication. Ambiguous cohorts require an
-        # exact bundle request; do not choose a winner using today's NAV.
-        run_ids = sorted({str(item.get("training_run_id") or "") for item in all_eligible
-                          if item.get("candidate_type") == "oof_full_fit_release"})
-        if len(run_ids) == 1 and run_ids[0]:
-            bundle_rows = LEARNING_D1_CLIENT.query(
-                "SELECT * FROM model_artifact_registry WHERE training_run_id=? AND candidate_type='oof_full_fit_release'",
-                [run_ids[0]])
-            bundle_result = run_active8_ensemble_bundle_promotion_controller(
-                training_run_id=run_ids[0], registry_rows=bundle_rows, d1_pointers=pointers,
-                model_validation_publication=True, confirm=True, reason=req.reason)
-            artifacts = bundle_result.pop('artifacts', [])
-            results.append(bundle_result)
-            if bundle_result.get('readback_verified') is True:
-                promoted_artifacts.extend(artifacts)
-        elif run_ids:
-            results.append({'status': 'blocked', 'can_promote': False,
-                'decision': 'active8_exact_training_run_required', 'training_run_ids': run_ids})
-        seen_models: set[str] = set()
-        for item in eligible:
-            if str(item.get("candidate_type") or "") in {"timesfm_l175_l2_feature_release", "oof_full_fit_release"}:
-                continue
-            model_name = str(item.get("model_name") or "")
-            if not model_name or model_name in seen_models:
-                continue
-            seen_models.add(model_name)
-            artifact_id = str(item.get("artifact_id") or "")
-            result = run_promotion_controller(
-                artifact_id=artifact_id,
-                registry_rows=rows,
-                d1_pointers=pointers,
-                confirm=True,
-                approved=False,
-                approved_by="artifact_auto_promotion",
-                reason=req.reason,
-            )
-            results.append(result)
-            if result.get("can_promote") is True:
-                promoted_artifacts.append(by_id[artifact_id])
-
-        readback_by_model = {
-            str(pointer.get("model_name") or ""): pointer
-            for pointer in list_champion_pointers()
-            if pointer.get("model_name")
-        }
-        readback_errors: list[str] = []
-        for artifact in promoted_artifacts:
-            model_name = str(artifact.get("model_name") or "")
-            pointer = readback_by_model.get(model_name) or {}
-            if str(pointer.get("champion_version") or "") != str(artifact.get("version") or ""):
-                readback_errors.append(f"version_mismatch:{model_name}")
-            if str(pointer.get("champion_artifact_id") or "") != str(artifact.get("artifact_id") or ""):
-                readback_errors.append(f"artifact_id_mismatch:{model_name}")
-        if readback_errors:
-            raise RuntimeError("d1_champion_pointer_readback_failed:" + ",".join(readback_errors))
-
-        for artifact in promoted_artifacts:
-            discord_alert.alert_lifecycle(
-                "promote",
-                str(artifact.get("model_name") or "unknown"),
-                from_status="candidate",
-                to_status="active",
-                reason=req.reason,
-                metrics={
-                    "artifact_id": artifact.get("artifact_id"),
-                    "version": artifact.get("version"),
-                    "offline_gate": artifact.get("offline_gate_decision"),
-                    "live_gate": artifact.get("live_gate_status"),
-                    "promotion_basis": "canonical_oof_evidence_and_exact_d1_pointer_comparison",
-                },
-            )
-        return {
-            "status": "ok",
-            "eligible": len(eligible),
-            "promoted": len(promoted_artifacts),
-            "results": results,
-            "serving_reader": "model_champion_pointers/model_artifact_registry",
-            "readback_verified": not readback_errors,
-        }
+        async with _PROMOTION_CONTROLLER_LOCK:
+            return await asyncio.to_thread(_run_artifact_registry_auto_promote_sync, req)
     except Exception as e:
         logger.exception("artifact auto promotion failed")
         raise HTTPException(status_code=500, detail=f"artifact_registry auto promotion failed: {e}")

@@ -3810,15 +3810,16 @@ async def r33_readiness(req: R33ReadinessRequest):
     return await run_r33_readiness(end_date=req.end_date, bucket=bucket)
 
 
+_OOF_LIFECYCLE_LOCK = asyncio.Lock()
+
+
 @router.post("/walk_forward/oof/lifecycle")
 async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
     """Idempotent cadence owner for OOF generation, materialization and promotion."""
 
     import json
     from datetime import datetime, timezone
-    from services.walk_forward_retrain import _get_bucket
 
-    from services.trading_config_loader import load_merged_trading_config_with_contract
     cadence = str(req.cadence or "daily").strip().lower()
     if cadence not in {"daily", "weekly", "monthly"}:
         raise HTTPException(status_code=400, detail="OOF lifecycle cadence must be daily, weekly, or monthly")
@@ -3829,92 +3830,34 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
             status_code=400,
             detail="OOF lifecycle scheduler ticket identity must be complete",
         )
-    from services.active8_release_model_profiles import model_profiles, MODEL_PROFILE_SCHEMA_VERSION
+    from services.active8_release_model_profiles import (
+        MODEL_PROFILE_SCHEMA_VERSION,
+        TIMEXER_EXO_PROFILE_SCHEMA,
+        model_profiles,
+    )
     model_profiles(schema_version=req.model_profile_schema_version)  # Validate before dispatch.
-    config = load_merged_trading_config_with_contract().config
-    new_distribution = config.get('l4Distribution') is not None
-    from services.paper_strategy_mode import is_single_b
-    single_b = is_single_b(config.get('l4Distribution'))
-    from services.active8_release_model_profiles import TIMEXER_EXO_PROFILE_SCHEMA
-    if single_b and 'model_profile_schema_version' not in req.model_fields_set:
-        req.model_profile_schema_version = TIMEXER_EXO_PROFILE_SCHEMA
-    if single_b and req.model_profile_schema_version not in (TIMEXER_EXO_PROFILE_SCHEMA, EXO131_PROFILE, R33_PROFILE):
-        raise HTTPException(409, 'single_b_oof_requires_exogenous_profile')
-    # Daily data maturity is independent of Paper plan activation. The durable
-    # job owns both results; a pre-dispatch account check cannot skip data work.
-    bucket = _get_bucket()
-    if not req.dry_run and os.environ.get("OOF_MATERIALIZE_JOB_EXECUTION", "").strip() != "1":
-        try:
-            completed = _pre_dispatch_completed_oof_lifecycle(
+    allow_pre_dispatch = not req.dry_run and os.environ.get("OOF_MATERIALIZE_JOB_EXECUTION", "").strip() != "1"
+    if allow_pre_dispatch:
+        async with _OOF_LIFECYCLE_LOCK:
+            config, new_distribution, single_b, bucket, dispatched = await asyncio.to_thread(
+                _resolve_and_dispatch_oof_lifecycle_sync,
                 req,
                 cadence=cadence,
-                bucket=bucket,
+                scheduler_ticket_id=scheduler_ticket_id,
+                scheduler_run_id=scheduler_run_id,
+                allow_pre_dispatch=True,
             )
-        except Exception:  # noqa: BLE001 - durable job owns full error reporting.
-            completed = None
-        if completed is not None and not new_distribution and req.model_profile_schema_version == MODEL_PROFILE_SCHEMA_VERSION:
-            return completed
-        from datetime import datetime, timedelta, timezone
-        from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
-
-        run_date = req.end_date or datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-        callback_task = f"active8-oof-{cadence}"
-        run_id = f"{callback_task}:{run_date}:resolve-after-prep"
-        env_overrides = {
-            "OOF_MATERIALIZE_CADENCE": cadence,
-            "OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA": req.model_profile_schema_version,
-            "OOF_MATERIALIZE_END_DATE": run_date,
-            "OOF_MATERIALIZE_PROMOTE": "1" if req.promote else "0",
-            "OOF_MATERIALIZE_DISPATCH_FULL_FIT": "1" if req.dispatch_full_fit else "0",
-            "OOF_MATERIALIZE_RUN_ID": run_id,
-            "OOF_MATERIALIZE_CALLBACK_TASK": callback_task,
-            "OOF_MATERIALIZE_CONTINUATION_ATTEMPT": str(req.continuation_attempt),
-            "OOF_MATERIALIZE_CONTINUATION_ONLY": "1" if req.continuation_only else "0",
-        }
-        if req.expected_cohort_id:
-            env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
-        if scheduler_ticket_id:
-            env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
-            env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id
-        job_name = os.environ.get("OOF_MATERIALIZE_JOB_NAME", "active8-oof-materialize").strip()
-        try:
-            job_client = CloudRunJobsClient(job_name=job_name)
-            if cadence == 'daily':
-                from services.active8_daily_dispatch_guard import dispatch_daily_guarded, DailyDispatchBlocked
-                try:
-                    execution = dispatch_daily_guarded(
-                        job_client, bucket, env_overrides=env_overrides,
-                        expected_source_sha=os.environ.get('STOCKVISION_SOURCE_SHA', '') if single_b else None,
-                    )
-                except DailyDispatchBlocked as exc:
-                    return {"status": "blocked", "job_dispatched": False,
-                            "reason": f"active8_daily_dispatch_guard:{exc}",
-                            "cadence": cadence, "run_date": run_date}
-            else:
-                execution = job_client.run_job(env_overrides=env_overrides)
-        except JobAlreadyRunningError as exc:
-            return {
-                "status": "pending",
-                "reason": "materialization_job_active",
-                "cadence": cadence,
-                "run_date": run_date,
-                "execution_id": exc.execution.execution_id,
-                "execution_name": exc.execution.execution_name,
-            }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"OOF materialization job dispatch failed: {type(exc).__name__}: {exc}",
-            ) from exc
-        return {
-            "status": "spawned",
-            "reason": "durable_prep_first_oof_job_dispatched",
-            "cadence": cadence,
-            "run_date": run_date,
-            "execution_id": execution.execution_id,
-            "execution_name": execution.execution_name,
-            "run_id": run_id,
-        }
+    else:
+        config, new_distribution, single_b, bucket, dispatched = await asyncio.to_thread(
+            _resolve_and_dispatch_oof_lifecycle_sync,
+            req,
+            cadence=cadence,
+            scheduler_ticket_id=scheduler_ticket_id,
+            scheduler_run_id=scheduler_run_id,
+            allow_pre_dispatch=False,
+        )
+    if dispatched is not None:
+        return dispatched
     if bucket is None:
         raise HTTPException(status_code=500, detail="GCS unavailable")
     exact_producer_source_sha: str | None = None
@@ -4521,6 +4464,108 @@ async def run_walk_forward_oof_lifecycle(req: OofLifecycleRequest):
         "dependency_retry_required": dependency_retry_required,
         **result,
     }
+
+
+def _resolve_and_dispatch_oof_lifecycle_sync(
+    req: OofLifecycleRequest,
+    *,
+    cadence: str,
+    scheduler_ticket_id: str,
+    scheduler_run_id: str,
+    allow_pre_dispatch: bool,
+) -> tuple[dict[str, Any], bool, bool, Any, dict[str, Any] | None]:
+    """Run synchronous config/GCS/Cloud Run dispatch work for OOF lifecycle off the event loop."""
+    from datetime import datetime, timedelta, timezone
+    from services.active8_release_model_profiles import MODEL_PROFILE_SCHEMA_VERSION, TIMEXER_EXO_PROFILE_SCHEMA
+    from services.paper_strategy_mode import is_single_b
+    from services.trading_config_loader import load_merged_trading_config_with_contract
+    from services.walk_forward_retrain import _get_bucket
+
+    config = load_merged_trading_config_with_contract().config
+    new_distribution = config.get('l4Distribution') is not None
+    single_b = is_single_b(config.get('l4Distribution'))
+    if single_b and 'model_profile_schema_version' not in req.model_fields_set:
+        req.model_profile_schema_version = TIMEXER_EXO_PROFILE_SCHEMA
+    if single_b and req.model_profile_schema_version not in (TIMEXER_EXO_PROFILE_SCHEMA, EXO131_PROFILE, R33_PROFILE):
+        raise HTTPException(409, 'single_b_oof_requires_exogenous_profile')
+    # Daily data maturity is independent of Paper plan activation. The durable
+    # job owns both results; a pre-dispatch account check cannot skip data work.
+    bucket = _get_bucket()
+    if allow_pre_dispatch:
+        try:
+            completed = _pre_dispatch_completed_oof_lifecycle(
+                req,
+                cadence=cadence,
+                bucket=bucket,
+            )
+        except Exception:  # noqa: BLE001 - durable job owns full error reporting.
+            completed = None
+        if completed is not None and not new_distribution and req.model_profile_schema_version == MODEL_PROFILE_SCHEMA_VERSION:
+            return config, new_distribution, single_b, bucket, completed
+        from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
+
+        run_date = req.end_date or datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        callback_task = f"active8-oof-{cadence}"
+        run_id = f"{callback_task}:{run_date}:resolve-after-prep"
+        env_overrides = {
+            "OOF_MATERIALIZE_CADENCE": cadence,
+            "OOF_MATERIALIZE_MODEL_PROFILE_SCHEMA": req.model_profile_schema_version,
+            "OOF_MATERIALIZE_END_DATE": run_date,
+            "OOF_MATERIALIZE_PROMOTE": "1" if req.promote else "0",
+            "OOF_MATERIALIZE_DISPATCH_FULL_FIT": "1" if req.dispatch_full_fit else "0",
+            "OOF_MATERIALIZE_RUN_ID": run_id,
+            "OOF_MATERIALIZE_CALLBACK_TASK": callback_task,
+            "OOF_MATERIALIZE_CONTINUATION_ATTEMPT": str(req.continuation_attempt),
+            "OOF_MATERIALIZE_CONTINUATION_ONLY": "1" if req.continuation_only else "0",
+        }
+        if req.expected_cohort_id:
+            env_overrides["OOF_MATERIALIZE_EXPECTED_COHORT_ID"] = req.expected_cohort_id
+        if scheduler_ticket_id:
+            env_overrides["OOF_MATERIALIZE_SCHEDULER_TICKET_ID"] = scheduler_ticket_id
+            env_overrides["OOF_MATERIALIZE_SCHEDULER_RUN_ID"] = scheduler_run_id
+        job_name = os.environ.get("OOF_MATERIALIZE_JOB_NAME", "active8-oof-materialize").strip()
+        try:
+            job_client = CloudRunJobsClient(job_name=job_name)
+            if cadence == 'daily':
+                from services.active8_daily_dispatch_guard import dispatch_daily_guarded, DailyDispatchBlocked
+                try:
+                    execution = dispatch_daily_guarded(
+                        job_client, bucket, env_overrides=env_overrides,
+                        expected_source_sha=os.environ.get('STOCKVISION_SOURCE_SHA', '') if single_b else None,
+                    )
+                except DailyDispatchBlocked as exc:
+                    return config, new_distribution, single_b, bucket, {
+                        "status": "blocked", "job_dispatched": False,
+                        "reason": f"active8_daily_dispatch_guard:{exc}",
+                        "cadence": cadence, "run_date": run_date,
+                    }
+            else:
+                execution = job_client.run_job(env_overrides=env_overrides)
+        except JobAlreadyRunningError as exc:
+            return config, new_distribution, single_b, bucket, {
+                "status": "pending",
+                "reason": "materialization_job_active",
+                "cadence": cadence,
+                "run_date": run_date,
+                "execution_id": exc.execution.execution_id,
+                "execution_name": exc.execution.execution_name,
+            }
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"OOF materialization job dispatch failed: {type(exc).__name__}: {exc}",
+            ) from exc
+        return config, new_distribution, single_b, bucket, {
+            "status": "spawned",
+            "reason": "durable_prep_first_oof_job_dispatched",
+            "cadence": cadence,
+            "run_date": run_date,
+            "execution_id": execution.execution_id,
+            "execution_name": execution.execution_name,
+            "run_id": run_id,
+        }
+    return config, new_distribution, single_b, bucket, None
+
 
 @router.post('/walk_forward/oof/retention/storage-archive')
 def archive_walk_forward_oof_storage(req: OofStorageArchiveRequest):

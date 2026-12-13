@@ -3,20 +3,36 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import {
-  betaOf, computePortfolioRisk, l4SectorKey, loadPortfolioMarketData, loadPortfolioSectors, metricStatus, priceRowsNeeded, riskLimitsFrom,
-  type PriceRow, type RiskMetric,
+  betaOf,
+  computePortfolioRisk,
+  drawdownCheckCacheKeyPath,
+  l4SectorKey,
+  LATEST_NAV_SNAPSHOT_SQL,
+  loadLatestNavSnapshot,
+  loadPortfolioMarketData,
+  loadPortfolioSectors,
+  metricStatus,
+  navSnapshotKeyPart,
+  portfolioRiskCacheKeyPath,
+  priceRowsNeeded,
+  riskLimitsFrom,
+  type PriceRow,
+  type RiskMetric,
 } from './paperPortfolioRisk'
+import { DRAWDOWN_SNAPSHOTS_SQL, drawdownFromSnapshots, type SnapshotRow } from './paperDrawdownCheck'
 
 // Prod read-only pull (12/03): held 2543 / 9925 / 9958, their last 61 canonical_market_daily (finlab.price) rows and
 // 0050's, core stocks.sector, settled cash / unsettled net and the KV fields riskLimitsFrom reads (runtime level red).
 const fx = JSON.parse(readFileSync('test-fixtures/paper-portfolio-risk-20261203.json', 'utf8'))
 const PRICES: PriceRow[] = fx.prices.map((row: unknown[]) => Object.fromEntries(fx.price_columns.map((c: string, i: number) => [c, row[i]])) as PriceRow)
 const LIMITS = riskLimitsFrom({ risk: fx.risk_config, trading: fx.trading_config, runtime: fx.runtime })
+const FX_POSITIONS_VALUE = 2346 * 24.75 + 1000 * 39.5 + 1000 * 53.7
+const FX_SNAPSHOT_NAV = fx.cash + FX_POSITIONS_VALUE + fx.net_unsettled
 const INPUT = {
   positions: fx.positions,
   prices: PRICES,
   sectors: new Map<string, string | null>(fx.sectors),
-  nav: { settled_cash: fx.cash, net_unsettled: fx.net_unsettled, corporate_lower: 0, complete: true },
+  nav: { snapshot: { date: '2026-12-03', total_value: FX_SNAPSHOT_NAV } },
   limits: LIMITS,
 }
 const metric = (metrics: RiskMetric[], key: RiskMetric['key']) => metrics.find((m) => m.key === key)!
@@ -161,4 +177,114 @@ test('market SQL: per-symbol latest rows on or before the date, finlab.price onl
   const coreD1 = { prepare: (q: string) => { let args: unknown[] = []; const s = { bind: (...v: unknown[]) => { args = v; return s }, all: async () => ({ results: core.prepare(q).all(...(args as any[])) }) }; return s } }
   const sectors = await loadPortfolioSectors(coreD1 as any, ['2543', '9925', '9958', '6666'])
   assert.deepEqual([...sectors].sort(), [...fx.sectors].sort())
+})
+
+test('T2: NAV comes solely from paper snapshot total_value and scales exposure accordingly', () => {
+  const r900 = computePortfolioRisk({ ...INPUT, nav: { snapshot: { date: '2026-12-02', total_value: 900_000.42 } } })
+  const r1000 = computePortfolioRisk({ ...INPUT, nav: { snapshot: { date: '2026-12-02', total_value: 1_000_000.68 } } })
+  assert.equal(r900.nav, 900_000)
+  assert.equal(r900.nav_source.total_value, 900_000.42)
+  assert.equal(metric(r900.metrics, 'exposure').value, Math.round(FX_POSITIONS_VALUE / 900_000.42 * 1e4) / 1e4)
+  assert.equal(r1000.nav, 1_000_001)
+  assert.equal(r1000.nav_source.total_value, 1_000_000.68)
+  assert.equal(metric(r1000.metrics, 'exposure').value, Math.round(FX_POSITIONS_VALUE / 1_000_000.68 * 1e4) / 1e4)
+  assert.notEqual(r900.nav, r1000.nav)
+  assert.notEqual(metric(r900.metrics, 'exposure').value, metric(r1000.metrics, 'exposure').value)
+})
+
+test('T3 & T6: loadLatestNavSnapshot matches drawdownFromSnapshots last row, filters account_id, and uses index SEARCH', async () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(readFileSync('domain-schemas/paper.sql', 'utf8'))
+  db.exec(`INSERT INTO paper_accounts(id) VALUES (1), (2)`)
+  const insert = db.prepare(
+    `INSERT INTO paper_daily_snapshots(account_id, date, cash, positions_value, total_value, pnl, pnl_pct) VALUES (?, ?, ?, ?, ?, 0, 0)`,
+  )
+  insert.run(1, '2026-12-02', 700_000, 240_000, 940_000.12)
+  insert.run(1, '2026-12-03', 705_000, 241_000, 946_000.34)
+  insert.run(1, '2026-12-04', 707_405.68, 240_000, 947_405.68)
+  // Account 2 has a newer date and larger NAV; must NOT leak into account 1.
+  insert.run(2, '2026-12-05', 1_500_000, 500_000, 2_000_000.99)
+
+  const paperD1 = {
+    prepare: (q: string) => {
+      let args: unknown[] = []
+      const s = {
+        bind: (...v: unknown[]) => { args = v; return s },
+        all: async () => ({ results: db.prepare(q).all(...(args as any[])) }),
+      }
+      return s
+    },
+  }
+  const latest = await loadLatestNavSnapshot(paperD1 as any, 1)
+  const allAcct1 = db.prepare(DRAWDOWN_SNAPSHOTS_SQL).all(1) as unknown as SnapshotRow[]
+  const dd = drawdownFromSnapshots(allAcct1)
+  assert.ok(latest)
+  assert.equal(latest.total_value, dd.current_nav)
+  assert.equal(latest.total_value, 947_405.68)
+  assert.equal(latest.date, dd.as_of)
+  assert.equal(latest.date, '2026-12-04')
+  assert.equal(await loadLatestNavSnapshot(paperD1 as any, 999), null)
+
+  // T6: EXPLAIN QUERY PLAN must SEARCH on index, never SCAN paper_daily_snapshots.
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${LATEST_NAV_SNAPSHOT_SQL}`).all(1) as Array<{ detail: string }>
+  const details = plan.map((r) => String(r.detail))
+  assert.ok(details.some((d) => /\bSEARCH\b/i.test(d)), `expected SEARCH in EXPLAIN: ${details.join(' | ')}`)
+  assert.ok(details.every((d) => !/\bSCAN\s+paper_daily_snapshots\b/i.test(d)), `unexpected SCAN in EXPLAIN: ${details.join(' | ')}`)
+})
+
+test('T4: nav_source.basis covers same_session, snapshot_newer, snapshot_stale (no fallback!), and unknown', () => {
+  // INPUT as_of is 2026-12-02
+  const same = computePortfolioRisk({ ...INPUT, nav: { snapshot: { date: '2026-12-02', total_value: 947_405.68 } } })
+  assert.deepEqual(same.nav_source, { kind: 'paper_daily_snapshot', date: '2026-12-02', total_value: 947_405.68, basis: 'same_session' })
+
+  const newer = computePortfolioRisk({ ...INPUT, nav: { snapshot: { date: '2026-12-03', total_value: 947_405.68 } } })
+  assert.equal(newer.nav_source.basis, 'snapshot_newer')
+
+  // Stale snapshot (12/01 < 12/02): MUST still use snapshot total_value and NOT fall back to computed NAV!
+  const stale = computePortfolioRisk({ ...INPUT, nav: { snapshot: { date: '2026-12-01', total_value: 888_888.88 } } })
+  assert.equal(stale.nav_source.basis, 'snapshot_stale')
+  assert.equal(stale.nav_source.total_value, 888_888.88)
+  assert.equal(stale.nav, 888_889)
+
+  const noSnap = computePortfolioRisk({ ...INPUT, nav: { snapshot: null } })
+  assert.equal(noSnap.nav_source.basis, 'unknown')
+
+  const noAsOf = computePortfolioRisk({ ...INPUT, prices: [], nav: { snapshot: { date: '2026-12-02', total_value: 900_000 } } })
+  assert.equal(noAsOf.as_of, null)
+  assert.equal(noAsOf.nav_source.basis, 'unknown')
+})
+
+test('T5: missing snapshot reports nav_snapshot_missing while beta, correlation, and liquidity still compute', () => {
+  const r = computePortfolioRisk({ ...INPUT, nav: { snapshot: null } })
+  assert.equal(r.nav, null)
+  assert.deepEqual(r.nav_source, { kind: 'paper_daily_snapshot', date: null, total_value: null, basis: 'unknown' })
+  assert.equal(metric(r.metrics, 'exposure').value, null)
+  assert.equal(metric(r.metrics, 'exposure').reason, 'nav_snapshot_missing')
+  assert.equal(metric(r.metrics, 'sector').value, null)
+  assert.equal(metric(r.metrics, 'sector').reason, 'nav_snapshot_missing')
+  assert.ok(metric(r.metrics, 'beta').value != null)
+  assert.ok(metric(r.metrics, 'correlation').value != null)
+  assert.ok(metric(r.metrics, 'liquidity').value != null)
+
+  // price_missing:* priority remains ahead of nav_snapshot_missing.
+  const bothMissing = computePortfolioRisk({ ...INPUT, prices: PRICES.filter((p) => p.symbol !== '9958'), nav: { snapshot: null } })
+  assert.equal(metric(bothMissing.metrics, 'exposure').reason, 'price_missing:9958')
+})
+
+test('T7: shared cache key includes snapshot date and total_value so 18:25 same-day rewrites bust both routes', () => {
+  const s1420 = { date: '2026-12-04', total_value: 944_429.0 }
+  const s1825 = { date: '2026-12-04', total_value: 947_405.68 }
+  assert.equal(navSnapshotKeyPart(null), 'none:none')
+  assert.notEqual(navSnapshotKeyPart(s1420), navSnapshotKeyPart(s1825))
+
+  const pos = [{ symbol: '2543', shares: 2346 }, { symbol: '9925', shares: 1000 }]
+  const pr1 = portfolioRiskCacheKeyPath('2026-12-04', s1420, pos)
+  const pr2 = portfolioRiskCacheKeyPath('2026-12-04', s1825, pos)
+  assert.notEqual(pr1, pr2)
+  assert.match(pr2, /2026-12-04:947405\.68/)
+
+  const dd1 = drawdownCheckCacheKeyPath('2026-12-04', s1420, ['9925', '2543'])
+  const dd2 = drawdownCheckCacheKeyPath('2026-12-04', s1825, ['2543', '9925'])
+  assert.notEqual(dd1, dd2)
+  assert.match(dd2, /2026-12-04:947405\.68\/2543,9925$/)
 })

@@ -40,6 +40,42 @@ export const PORTFOLIO_PRICE_SQL = `
 export const PORTFOLIO_SECTOR_SQL = `
   SELECT symbol, sector FROM stocks WHERE symbol IN (SELECT value FROM json_each(?)) ORDER BY symbol`
 
+/** Latest paper NAV snapshot for an account: the row /drawdown-check plots last (binds: account_id). */
+export const LATEST_NAV_SNAPSHOT_SQL = `
+  SELECT date, total_value FROM paper_daily_snapshots WHERE account_id = ? ORDER BY date DESC LIMIT 1`
+
+export interface NavSnapshot { date: string; total_value: number }
+
+export type NavSourceBasis = 'same_session' | 'snapshot_newer' | 'snapshot_stale' | 'unknown'
+
+export interface PortfolioRiskNavSource {
+  kind: 'paper_daily_snapshot'
+  date: string | null
+  total_value: number | null
+  basis: NavSourceBasis
+}
+
+/** Shared cache-key segment for /portfolio-risk and /drawdown-check so both invalidate together on snapshot writes. */
+export function navSnapshotKeyPart(snap: NavSnapshot | null): string {
+  return `${snap?.date ?? 'none'}:${snap?.total_value ?? 'none'}`
+}
+
+export function portfolioRiskCacheKeyPath(
+  today: string,
+  snap: NavSnapshot | null,
+  positions: ReadonlyArray<{ symbol: string; shares: number }>,
+): string {
+  return `${today}/${navSnapshotKeyPart(snap)}/${positions.map((p) => `${p.symbol}:${p.shares}`).join(',')}`
+}
+
+export function drawdownCheckCacheKeyPath(
+  today: string,
+  snap: NavSnapshot | null,
+  heldSymbols: Iterable<string>,
+): string {
+  return `${today}/${navSnapshotKeyPart(snap)}/${[...heldSymbols].sort().join(',')}`
+}
+
 /** L4 category key, as ml-controller portfolio_allocation.apply_categorical_exposure_cap normalizes it:
  * trimmed, upper-cased; '', UNKNOWN, UNCLASSIFIED, NONE, NULL are uncategorized and never capped.
  * Any other label (「其他」 included) is one category. */
@@ -88,7 +124,7 @@ export interface PortfolioRiskInput {
   prices: PriceRow[]
   /** core stocks.sector by symbol; a symbol absent from the map has no stocks row. */
   sectors: Map<string, string | null>
-  nav: { settled_cash: number; net_unsettled: number; corporate_lower: number; complete: boolean }
+  nav: { snapshot: NavSnapshot | null }
   limits: RiskLimits
   /** Average volume uses sessions before this date, like G14 (marketVolumeContext beforeDate). */
   advBefore?: string
@@ -100,6 +136,7 @@ export interface PortfolioRiskResult {
   as_of: string | null
   positions_value: number | null
   nav: number | null
+  nav_source: PortfolioRiskNavSource
   metrics: RiskMetric[]
   holdings: Array<{ symbol: string; shares: number; close: number | null; weight_nav: number | null; sector: string | null;
     beta: number | null; beta_overlap: number; adv: number | null; adv_ratio: number | null; days_to_liquidate: number | null }>
@@ -157,9 +194,25 @@ export function computePortfolioRisk(input: PortfolioRiskInput): PortfolioRiskRe
   const closeOf = (symbol: string) => finitePositive(series.get(symbol)?.at(-1)?.close)
   const unpriced = held.filter((p) => closeOf(p.symbol) == null).map((p) => p.symbol)
   const positionsValue = unpriced.length ? null : held.reduce((s, p) => s + p.shares * closeOf(p.symbol)!, 0)
-  const navValue = positionsValue == null || !input.nav.complete ? null
-    : input.nav.settled_cash + positionsValue + input.nav.net_unsettled + input.nav.corporate_lower
-  const nav = navValue != null && navValue > 0 ? navValue : null
+  const rawSnap = input.nav.snapshot
+  const snapDate = rawSnap && /^\d{4}-\d{2}-\d{2}$/.test(String(rawSnap.date ?? '').slice(0, 10))
+    ? String(rawSnap.date).slice(0, 10) : null
+  const snapTotal = rawSnap ? finitePositive(rawSnap.total_value) : null
+  const validSnap = snapDate && snapTotal != null ? { date: snapDate, total_value: snapTotal } : null
+  const nav = validSnap?.total_value ?? null
+  const navBasis: NavSourceBasis = !validSnap || !asOf
+    ? 'unknown'
+    : validSnap.date === asOf
+      ? 'same_session'
+      : validSnap.date > asOf
+        ? 'snapshot_newer'
+        : 'snapshot_stale'
+  const nav_source: PortfolioRiskNavSource = {
+    kind: 'paper_daily_snapshot',
+    date: validSnap?.date ?? null,
+    total_value: validSnap?.total_value ?? null,
+    basis: navBasis,
+  }
   const mv = (p: { symbol: string; shares: number }) => { const c = closeOf(p.symbol); return c == null ? null : p.shares * c }
 
   const benchmarkReturns = adjustedReturns(series.get(BETA_BENCHMARK_SYMBOL) ?? [])
@@ -189,9 +242,9 @@ export function computePortfolioRisk(input: PortfolioRiskInput): PortfolioRiskRe
   const push = (key: RiskMetric['key'], value: number | null, limit: RiskLimit | null, reason: string | null, detail: Record<string, unknown>) =>
     metrics.push({ key, value, limit, warn: null, status: metricStatus(value, limit, null), reason: value == null ? reason : null, detail })
 
-  // 1. Exposure: holdings at the last close over NAV.
+  // 1. Exposure: holdings at the last close over latest paper snapshot NAV.
   push('exposure', positionsValue != null && nav ? r4(positionsValue / nav) : null, limits.exposure,
-    unpriced.length ? 'price_missing:' + unpriced.join(',') : !input.nav.complete ? 'nav_incomplete' : 'nav_unavailable',
+    unpriced.length ? 'price_missing:' + unpriced.join(',') : 'nav_snapshot_missing',
     { positions_value: positionsValue != null ? Math.round(positionsValue) : null, nav: nav != null ? Math.round(nav) : null,
       limit_unavailable_reason: limits.exposure ? null : limits.exposure_unavailable_reason ?? 'runtime_exposure_cap_unavailable' })
 
@@ -214,7 +267,7 @@ export function computePortfolioRisk(input: PortfolioRiskInput): PortfolioRiskRe
     gateCounts.set(key, [...(gateCounts.get(key) ?? []), h.symbol])
   }
   push('sector', top && nav ? r4(top.value / nav) : null, limits.sector_share,
-    !held.length ? 'no_positions' : !nav ? 'nav_unavailable' : 'sector_missing',
+    !held.length ? 'no_positions' : !nav ? 'nav_snapshot_missing' : 'sector_missing',
     { sector: top?.label ?? null, symbols: top?.symbols ?? [], uncategorized,
       no_stocks_row: holdings.filter((h) => !input.sectors.has(h.symbol)).map((h) => h.symbol),
       max_per_sector: limits.max_per_sector,
@@ -269,8 +322,8 @@ export function computePortfolioRisk(input: PortfolioRiskInput): PortfolioRiskRe
     ...(limits.participation ? [] : [{ metric: 'liquidity' as const, band: 'limit' as const, note: 'risk_config.order.maxVolumeParticipation missing' }]),
     ...(['exposure', 'sector', 'beta', 'correlation', 'liquidity'] as const).map((metric) => ({ metric, band: 'warn' as const, note: 'no KV setting defines a watch band' })),
   ]
-  return { as_of: asOf, positions_value: positionsValue != null ? Math.round(positionsValue) : null, nav: nav != null ? Math.round(nav) : null,
-    metrics, holdings, missing_settings: missing }
+  return { as_of: asOf, positions_value: positionsValue != null ? Math.round(positionsValue) : null,
+    nav: nav != null ? Math.round(nav) : null, nav_source, metrics, holdings, missing_settings: missing }
 }
 
 const validFraction = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1 ? value : null
@@ -323,4 +376,15 @@ export async function loadPortfolioSectors(core: D1Like, symbols: string[]): Pro
   if (!symbols.length) return new Map()
   const rows = await core.prepare(PORTFOLIO_SECTOR_SQL).bind(JSON.stringify(symbols)).all<{ symbol: string; sector: string | null }>()
   return new Map((rows.results ?? []).map((r) => [String(r.symbol), r.sector ?? null]))
+}
+
+/** Latest valid paper_daily_snapshots row for an account (same date/positive-finite filter as drawdownFromSnapshots). */
+export async function loadLatestNavSnapshot(paper: D1Like, accountId: number): Promise<NavSnapshot | null> {
+  const res = await paper.prepare(LATEST_NAV_SNAPSHOT_SQL).bind(accountId).all<{ date: unknown; total_value: unknown }>()
+  const row = (res.results ?? [])[0]
+  if (!row) return null
+  const date = String(row.date ?? '').slice(0, 10)
+  const totalValue = Number(row.total_value)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(totalValue) || totalValue <= 0) return null
+  return { date, total_value: totalValue }
 }

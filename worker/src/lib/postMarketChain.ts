@@ -786,13 +786,50 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
 export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear',
   'paper-active-postmarket', 'meta-learning-shadow']
 
+export const ADAPT_RETRY_DELAY_MS = 30_000
+
+export function isRetryableAdaptiveError(error: unknown): boolean {
+  if (!error) return false
+  const name = error instanceof Error ? error.name : ''
+  const message = error instanceof Error ? error.message : String(error)
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  if (/\bHTTP 5\d\d\b/i.test(message)) return true
+  if (/\b(?:timed?\s*out|timeout|aborted|network|fetch failed|ECONNRESET|ETIMEDOUT)\b/i.test(message)) return true
+  return false
+}
+
+/** B8-3 Option A (Wei 12/13): retry adaptive update once after 30s on controller 5xx/timeout within task budget. */
+export async function runAdaptiveUpdateWithRetry(
+  env: Bindings,
+  options: {
+    deadlineAt?: number
+    retryDelayMs?: number
+    runner?: typeof runAdaptiveUpdate
+    sleep?: (ms: number) => Promise<void>
+  } = {},
+): Promise<string> {
+  const runner = options.runner ?? runAdaptiveUpdate
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? ADAPT_RETRY_DELAY_MS)
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  try {
+    return await runner(env, { refreshLedger: false })
+  } catch (error) {
+    if (!isRetryableAdaptiveError(error)) throw error
+    const remainingMs = options.deadlineAt != null ? options.deadlineAt - Date.now() : Number.POSITIVE_INFINITY
+    if (remainingMs <= retryDelayMs) throw error
+    if (retryDelayMs > 0) await sleep(retryDelayMs)
+    return await runner(env, { refreshLedger: false })
+  }
+}
+
 export async function runPostVerifyCallbackChain(
   env: Bindings,
   ctx: ChainContext,
   dependencies: {
     productionAuthority?: typeof resolveEveningChainRunAuthority
-    taskRunner?: (task: string, scoped: Bindings) => Promise<PostVerifyTaskResult>
+    taskRunner?: (task: string, scoped: Bindings) => Promise<PostVerifyTaskResult | undefined>
     taskTimeoutMs?: number
+    adaptRetryDelayMs?: number
     yieldAfterHeavyTask?: boolean
     hop?: number
   } = {},
@@ -824,7 +861,7 @@ export async function runPostVerifyCallbackChain(
     assertStageLease: ctx.assertStageLease, hop,
   })
   const runTask = async (task: string, fn: (scoped: Bindings, budget: { deadlineAt: number }) => Promise<unknown>,
-    options: { critical?: boolean; timeoutMs?: number } = {}) => {
+    options: { critical?: boolean; timeoutMs?: number; independentEffect?: boolean } = {}) => {
     const taskStarted = Date.now()
     const taskTimeoutMs = dependencies.taskTimeoutMs ?? options.timeoutMs ?? 180_000
     let producerRan = false
@@ -832,7 +869,10 @@ export async function runPostVerifyCallbackChain(
       producerRan = true
       // The checkpoint observer starts its timer as the producer starts; callees size their fetches to fit inside it.
       const budget = { deadlineAt: Date.now() + taskTimeoutMs }
-      if (dependencies.taskRunner) return { ...await dependencies.taskRunner(task, scoped), critical: options.critical !== false }
+      if (dependencies.taskRunner) {
+        const mocked = await dependencies.taskRunner(task, scoped)
+        if (mocked !== undefined) return { ...mocked, critical: options.critical !== false }
+      }
       // Capture the original producer terminal return before observability or
       // a later lease check. A timeout is not cancellation; a late original
       // return must remain available to the next canonical attempt.
@@ -858,7 +898,7 @@ export async function runPostVerifyCallbackChain(
     }, { timeoutMs: taskTimeoutMs,
       critical:options.critical,
       retrySafe: POST_VERIFY_RETRY_SAFE_TASKS.includes(task),
-      independentEffect: POST_CLOSE_LIVE_EFFECT_TASKS.includes(task),
+      independentEffect: options.independentEffect ?? POST_CLOSE_LIVE_EFFECT_TASKS.includes(task),
       verifyResult:dependencies.taskRunner?undefined:async result=>{
         // Projection receipts are re-read from their status/run pointer rows first; outcomes always take the full capture
         // (a later hop skips both for a receipt settled within POST_VERIFY_FRESH_RECEIPT_SECONDS).
@@ -972,15 +1012,24 @@ export async function runPostVerifyCallbackChain(
   }))
 
   // Same order in every scope; each task runs only under its own authority.
-  const liveTask = async (task: string, fn: (scoped: Bindings) => Promise<unknown>,
-    options: { critical?: boolean; timeoutMs?: number } = {}) =>
+  const liveTask = async (task: string, fn: (scoped: Bindings, budget: { deadlineAt: number }) => Promise<unknown>,
+    options: { critical?: boolean; timeoutMs?: number; independentEffect?: boolean } = {}) =>
     (POST_CLOSE_LIVE_EFFECT_TASKS.includes(task) ? liveEffectsEligible : productionEligible)
       ? runTask(task, fn, options)
       : logSkippedHistoricalTask(env, ctx, task)
   results.push(await liveTask('paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache(env), { critical: false }))
   // LinUCB retired (Wei 12/1, option C): no ledger refresh; the skip receipt settles the stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired'))
-  results.push(await liveTask('adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })))
+  // B8-3 Option A (Wei 12/13): /risk-assess is pure compute and no later post-verify task reads ml:adaptive_params,
+  // so a 5xx/timeout after 1 retry settles as a bounded non-critical ERROR instead of UNCERTAIN blocking downstream tasks.
+  results.push(await liveTask(
+    'adapt',
+    (env, budget) => runAdaptiveUpdateWithRetry(env, {
+      deadlineAt: budget.deadlineAt,
+      retryDelayMs: dependencies.adaptRetryDelayMs,
+    }),
+    { critical: false, independentEffect: true },
+  ))
   // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): no report write or channel send; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired'))
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))

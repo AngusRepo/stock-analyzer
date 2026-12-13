@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
@@ -459,7 +460,7 @@ print(json.dumps(res['weights']))
         }),
         env: {
           ...process.env,
-          PYTHONPATH: [mlControllerDir, process.env.PYTHONPATH].filter(Boolean).join(':'),
+          PYTHONPATH: [mlControllerDir, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
         },
         encoding: 'utf8',
         maxBuffer: 8 * 1024 * 1024,

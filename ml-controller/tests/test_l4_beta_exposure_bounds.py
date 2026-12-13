@@ -683,3 +683,227 @@ def test_load_beta_reference_payload_and_canonical_integration(monkeypatch):
     )
     assert ctx['schema_version'] == 'allocator-return-history-context-v4'
     assert replay_allocator_return_history(ctx, payloads=payloads, signal_date='2026-10-20', beta_reference_symbol='0050') == ctx['return_history']
+
+
+# =============================================================================
+# T10: Sealed execution weighted feasibility (MA lock) + RHS presence invariant
+# =============================================================================
+
+def test_sealed_execution_weighted_beta_floor_hold_feasibility_and_rhs_presence():
+    dt = '2026-10-20'
+    _, payloads, ref = _synthetic_payloads(signal_date=dt, seed=17)
+    pkt = build_dated_risk([*payloads, ref], signal_date=dt, lookback=80)
+
+    # 1. Unlocked low-beta holding (A, beta ~ 0.20 < floor 0.60) violates beta floor -> hold_current.feasible is False
+    recs_lo, pol_lo = _v2_v3_policy(
+        signal_date=dt,
+        extra_constraints={'beta_window_sessions': 60, 'beta_exposure_floor': 0.6},
+        holdings=[{'symbol': 'A', 'shares': 100, 'market_value': 100_000.0}],
+        with_sealed=True,
+    )
+    plan_lo = run(deepcopy(recs_lo), deepcopy(pol_lo), return_history=pkt)[0]['_l4_portfolio_plan']
+    ev_lo = plan_lo['constraints']['exposure_groups']['beta:floor']
+    assert ev_lo['lower'] == 0.6
+    assert ev_lo['effective_lower_rhs'] is not None
+    assert ev_lo['effective_lower_rhs'] == 0.0
+    assert plan_lo['sealed_execution']['decision_comparisons']['hold_current']['feasible'] is False
+    if 'A' in plan_lo['sealed_execution']['exit_rules']:
+        assert plan_lo['sealed_execution']['exit_rules']['A']['mode'] == 'unconditional'
+
+    # 2. Unlocked high-beta holding (D, beta ~ 1.40 >= floor 0.60) satisfies beta floor -> hold_current.feasible is True
+    recs_hi, pol_hi = _v2_v3_policy(
+        signal_date=dt,
+        extra_constraints={'beta_window_sessions': 60, 'beta_exposure_floor': 0.6},
+        holdings=[{'symbol': 'D', 'shares': 100, 'market_value': 100_000.0}],
+        with_sealed=True,
+    )
+    plan_hi = run(deepcopy(recs_hi), deepcopy(pol_hi), return_history=pkt)[0]['_l4_portfolio_plan']
+    ev_hi = plan_hi['constraints']['exposure_groups']['beta:floor']
+    assert ev_hi['effective_lower_rhs'] is not None
+    assert ev_hi['effective_lower_rhs'] == 0.0
+    assert plan_hi['sealed_execution']['decision_comparisons']['hold_current']['feasible'] is True
+
+    # 3. Direct allocate + seal_execution_evidence invariant: whenever lower/upper is set,
+    #    effective_lower_rhs / effective_upper_rhs is always non-None, and upper violations flip hold_current.feasible False
+    cfg = {
+        'schema_version': 'l4-sealed-execution-v1',
+        'rotation_mode': 'selected_ready_or_filled',
+        'expiry': 'retain_until_next_seal',
+    }
+    cov = np.diag([0.01, 0.01])
+    for lb, ub in [(0.6, None), (None, 0.5), (0.4, 0.8)]:
+        res = allocate(
+            symbols=['A', 'B'],
+            expected_gross=[0.04, 0.03],
+            covariance=cov,
+            current_weights=[0.10, 0.0],
+            exposure_cap=0.5, name_cap=0.3, min_weight=0.05, max_positions=2,
+            buy_cost=0.001, sell_cost=0.004,
+            exposure_groups={'beta:bound': {'loadings': {'A': 0.9, 'B': 0.2}, 'lower': lb, 'upper': ub, 'basis': 'invested_weight'}},
+        )
+        grp = res['constraints']['exposure_groups']['beta:bound']
+        assert (grp['effective_lower_rhs'] is not None) == (lb is not None)
+        assert (grp['effective_upper_rhs'] is not None) == (ub is not None)
+        res['_buy_cost'] = 0.001
+        res['_sell_cost'] = 0.004
+        sealed_violate = seal_execution_evidence(cfg, ['A', 'B'], [0.10, 0.0], [0.04, 0.03], cov, res, 1_000_000.0, np.zeros(2))
+        if ub is not None:
+            # Current holding A has loading 0.9 > ub (0.5 or 0.8) -> infeasible
+            assert sealed_violate['decision_comparisons']['hold_current']['feasible'] is False
+        else:
+            # Current holding A has loading 0.9 >= lb (0.6) -> feasible
+            assert sealed_violate['decision_comparisons']['hold_current']['feasible'] is True
+
+
+# =============================================================================
+# T11: node_recommend KV-off gate (MC lock) — no 0050 load & v3 when off, v4 when arm carries floor
+# =============================================================================
+
+def test_node_recommend_kv_off_gate_and_arm_only_beta_v4(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    import graphs.daily_pipeline_v2 as graph
+    from hmm_test_support import certified_contract as _hmm_contract
+    from services import (
+        l4_distribution_context,
+        l4_opb_arm_replay,
+        l4_risk_history,
+        paired_nav_collection,
+        paired_nav_execution_environment,
+        paired_nav_recommendation_path,
+        recommendation_source_context,
+        trading_config_loader,
+    )
+
+    dt = '2026-10-20'
+    _, payloads, ref = _synthetic_payloads(signal_date=dt, seed=23)
+
+    def _run_node_recommend(extra_constraints: dict | None, extra_arms: list[dict] | None):
+        recs, policy = _v2_v3_policy(
+            signal_date=dt,
+            extra_constraints=extra_constraints,
+            extra_arms=extra_arms,
+        )
+        beta_ref_calls: list[tuple[str, str, int]] = []
+        canonical_beta_refs: list[dict | None] = []
+        captured: dict[str, object] = {}
+
+        manifest = {
+            'schema_version': graph.PIPELINE_MODAL_SERVING_MANIFEST_SCHEMA,
+            'active8_ensemble': deepcopy(IDENTITY),
+            'active8_action_authority': {
+                **deepcopy(IDENTITY),
+                'schema_version': graph.ACTIVE8_ACTION_AUTHORITY_SCHEMA,
+                'mode': graph.ACTIVE8_ACTION_MODE_PRODUCTION,
+                'buy_authorized': True,
+                'production_effect': True,
+            },
+        }
+        state = {
+            'run_date': dt,
+            'producer_run_id': 'test-node-recommend-beta-gate',
+            'decision_universe_frozen_at': f'{dt}T10:00:00Z',
+            'screener_recs': deepcopy(recs),
+            'predictions': deepcopy(policy['runtime']['predictions']),
+            'payloads': deepcopy(payloads),
+            'pipeline_modal_serving_context': {
+                'schema_version': 'pipeline-modal-serving-context-v1',
+                'serving_manifest': manifest,
+                'serving_manifest_digest': graph._pipeline_modal_canonical_digest(manifest),
+            },
+        }
+        trading_cfg = {
+            'ranking': {'enabled': True},
+            'fees': {'commission': 0.001425, 'tax': 0.003},
+            'l4Distribution': {k: v for k, v in policy.items() if k != 'runtime'},
+        }
+
+        monkeypatch.setattr(graph, 'kv_client', SimpleNamespace(get_json=lambda key, **kw: 1.0 if key == 'ml:persona_score_weight' else {}))
+        monkeypatch.setattr(graph, '_resolve_runtime_regime_contract', lambda *a, **kw:
+            _hmm_contract(dt, alpha_regime='bull', regime_surface={'bull': 1.0}))
+        monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract', lambda:
+            SimpleNamespace(config=deepcopy(trading_cfg), contract=SimpleNamespace(degraded=False, malformed=False)))
+        monkeypatch.setattr(recommendation_source_context, 'capture_recommendation_sources', lambda **kw: {
+            'formal': {
+                'pit_sector_alpha_by_symbol': {},
+                'sector_load_error': None,
+                'fundamental_quality_by_symbol': {},
+            },
+        })
+        monkeypatch.setattr(paired_nav_recommendation_path, 'run_and_capture_recommendation_path', lambda **kw: (
+            {
+                'recommendations': deepcopy(recs),
+                'sell_count': 0,
+                'filter_stage_diagnostics': {},
+                'layer2_symbols': [],
+                'layer2_count': 0,
+                'core_family_target_size': len(recs),
+            },
+            {'status': 'recommendation_context_captured'},
+        ))
+        monkeypatch.setattr(l4_opb_arm_replay, 'refresh_before_plan', lambda *a, **kw: {'status': 'skipped'})
+        monkeypatch.setattr(l4_distribution_context, 'prepare_runtime_policy', lambda **kw: {
+            **deepcopy(policy),
+            '_account_rewards': [],
+        })
+        monkeypatch.setattr(l4_risk_history, 'load_held_risk_payloads', lambda **kw: [])
+
+        def _fake_load_beta_ref(*, symbol, signal_date, lookback):
+            beta_ref_calls.append((symbol, signal_date, lookback))
+            return deepcopy(ref)
+
+        def _fake_load_canonical(*, payloads, held_payloads, signal_date, lookback, capture_source=None, beta_reference_payload=None):
+            canonical_beta_refs.append(beta_reference_payload)
+            sources = [*payloads, *held_payloads]
+            if beta_reference_payload is not None:
+                sources.append(beta_reference_payload)
+            return [
+                {**deepcopy(p), 'source': 'market.canonical_market_daily.adj_close', 'as_of_date': signal_date,
+                 'role': 'canonical_risk_only', 'legacy_price_fallback': False}
+                for p in sources
+            ]
+
+        monkeypatch.setattr(l4_risk_history, 'load_beta_reference_payload', _fake_load_beta_ref)
+        monkeypatch.setattr(l4_risk_history, 'load_canonical_risk_payloads', _fake_load_canonical)
+        monkeypatch.setattr(paired_nav_execution_environment, 'capture_pipeline_execution_environment', lambda **kw: {})
+        monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', SimpleNamespace(query=lambda *a, **kw: [], batch_execute=lambda *a, **kw: None))
+        monkeypatch.setattr(graph, 'MARKET_D1_CLIENT', SimpleNamespace(query=lambda *a, **kw: []))
+        monkeypatch.setattr(graph, 'CORE_D1_CLIENT', SimpleNamespace(query=lambda *a, **kw: []))
+
+        def _fake_run_and_capture(**kw):
+            captured['allocator_history_context'] = kw['allocator_history_context']
+            out_recs = deepcopy(kw['recommendations'])
+            for row in out_recs:
+                row['alpha_allocation'] = {'expected_return_owner': 'l4_distribution'}
+            out_recs[0]['_l4_portfolio_plan'] = {'plan_id': 'e' * 64}
+            return out_recs, {'status': 'allocation_context_frozen', 'snapshot_id': 'f' * 64}
+
+        monkeypatch.setattr(paired_nav_collection, 'run_and_capture_allocation', _fake_run_and_capture)
+
+        asyncio.run(graph.node_recommend(state))
+        return beta_ref_calls, canonical_beta_refs, captured['allocator_history_context']
+
+    # Case 1: KV omits beta keys -> must NOT load 0050; context stays v3 without beta_reference_payload
+    calls_off, canon_off, hist_off = _run_node_recommend(None, None)
+    assert calls_off == []
+    assert canon_off == [None]
+    assert hist_off['schema_version'] == 'allocator-return-history-context-v3'
+    assert 'beta_reference_payload' not in hist_off
+
+    # Case 2: Base sets beta_window_sessions only (no beta_exposure_floor anywhere) -> still v3, no 0050 load
+    calls_win, canon_win, hist_win = _run_node_recommend({'beta_window_sessions': 60}, None)
+    assert calls_win == []
+    assert canon_win == [None]
+    assert hist_win['schema_version'] == 'allocator-return-history-context-v3'
+    assert 'beta_reference_payload' not in hist_win
+
+    # Case 3: Only OPB v3 arm carries beta_exposure_floor -> loads 0050, upgrades to v4 with beta_reference_payload
+    calls_arm, canon_arm, hist_arm = _run_node_recommend(
+        {'beta_window_sessions': 60},
+        [{'id': 'beta60', 'beta_exposure_floor': 0.6}],
+    )
+    assert calls_arm == [('0050', dt, 80)]
+    assert len(canon_arm) == 1 and canon_arm[0] is not None and canon_arm[0]['symbol'] == '0050'
+    assert hist_arm['schema_version'] == 'allocator-return-history-context-v4'
+    assert hist_arm['beta_reference_payload']['symbol'] == '0050'
+    assert replay_allocator_return_history(hist_arm, payloads=payloads, signal_date=dt, beta_reference_symbol='0050') == hist_arm['return_history']

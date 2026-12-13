@@ -169,6 +169,23 @@ export async function guardL4PlanPayloadBeforeWrite(
   return warnIfL4PlanPayloadExceedsThreshold(env, plan, payloadBytes, writer)
 }
 
+export type L4SymbolExposureGroup = { symbols: string[]; cap: number; effective_cap: number; locked_inherited_weight: number }
+export type L4WeightedExposureGroup = {
+  loadings: Record<string, number>
+  lower: number | null
+  upper: number | null
+  basis: 'invested_weight'
+  effective_lower_rhs: number | null
+  effective_upper_rhs: number | null
+  locked_contribution?: { weight: number; loading_sum: number; lower: number | null; upper: number | null }
+  realized_loading?: number | null
+}
+export type L4ExposureGroup = L4SymbolExposureGroup | L4WeightedExposureGroup
+
+export function isSymbolExposureGroup(group: L4ExposureGroup): group is L4SymbolExposureGroup {
+  return Array.isArray((group as L4SymbolExposureGroup).symbols)
+}
+
 export interface L4PortfolioPlan {
   hmm_lineage?: import('./hmmLifecycle').HmmLineage
   sealed_execution?: {schema_version:'l4-sealed-execution-v1';rotation_mode:'selected_ready_or_filled';expiry:'retain_until_next_seal';
@@ -191,7 +208,7 @@ export interface L4PortfolioPlan {
   nav_at_decision: number
   weights: Record<string, number>
   targets: Record<string, { weight: number; current_weight: number; locked: boolean; expected_return_gross: number | null }>
-  constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,{symbols:string[];cap:number;effective_cap:number;locked_inherited_weight:number}>;
+  constraints: { exposure_cap: number; name_cap: number; min_weight: number; max_positions: number | null; name_caps?: Record<string,number>; exposure_groups?: Record<string,L4ExposureGroup>;
     membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }
   opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean }
@@ -266,17 +283,67 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     if (target.weight > WEIGHT_SUPPORT) count++
   }
   for (const [id,group] of Object.entries(c.exposure_groups ?? {})) {
-    if (!id || !Array.isArray(group.symbols) || !group.symbols.length
-      || new Set(group.symbols).size!==group.symbols.length
-      || group.symbols.some(symbol=>!Object.hasOwn(plan.targets,symbol))
-      || !amount(group.cap) || group.cap<0 || group.cap>1
-      || !amount(group.effective_cap) || !amount(group.locked_inherited_weight))
+    if (!id || !group || typeof group !== 'object' || Array.isArray(group))
       throw new Error('l4_plan_exposure_group_invalid')
-    const locked=group.symbols.reduce((total,symbol)=>total+(plan.targets[symbol].locked?plan.targets[symbol].current_weight:0),0)
-    const exposure=group.symbols.reduce((total,symbol)=>total+plan.weights[symbol],0)
-    if (Math.abs(group.locked_inherited_weight-locked)>1e-8
-      || Math.abs(group.effective_cap-Math.max(group.cap,locked))>1e-8
-      || exposure>group.effective_cap+1e-8) throw new Error('l4_plan_group_limit_exceeded')
+    const rawGroup = group as Record<string, unknown>
+    const hasOld = 'symbols' in rawGroup || 'cap' in rawGroup
+    const hasNew = 'loadings' in rawGroup || 'lower' in rawGroup || 'upper' in rawGroup || 'basis' in rawGroup
+    if (hasOld && hasNew) throw new Error('l4_plan_exposure_group_invalid')
+    if (hasNew) {
+      const loadings = rawGroup.loadings
+      if (rawGroup.basis !== 'invested_weight' || !loadings || typeof loadings !== 'object' || Array.isArray(loadings))
+        throw new Error('l4_plan_exposure_group_invalid')
+      const loadingEntries = Object.entries(loadings as Record<string, unknown>)
+      if (!loadingEntries.length || loadingEntries.some(([symbol, value]) => !Object.hasOwn(plan.targets, symbol) || !amount(value)))
+        throw new Error('l4_plan_exposure_group_invalid')
+      const hasLower = rawGroup.lower !== null && rawGroup.lower !== undefined
+      const hasUpper = rawGroup.upper !== null && rawGroup.upper !== undefined
+      if ((!hasLower && !hasUpper)
+        || (hasLower && !amount(rawGroup.lower))
+        || (hasUpper && !amount(rawGroup.upper))
+        || (hasLower && hasUpper && (rawGroup.lower as number) > (rawGroup.upper as number)))
+        throw new Error('l4_plan_exposure_group_invalid')
+      if ((hasLower && !amount(rawGroup.effective_lower_rhs))
+        || (!hasLower && rawGroup.effective_lower_rhs !== null && rawGroup.effective_lower_rhs !== undefined)
+        || (hasUpper && !amount(rawGroup.effective_upper_rhs))
+        || (!hasUpper && rawGroup.effective_upper_rhs !== null && rawGroup.effective_upper_rhs !== undefined))
+        throw new Error('l4_plan_exposure_group_invalid')
+      if (hasLower) {
+        const lb = rawGroup.lower as number
+        const rLower = rawGroup.effective_lower_rhs as number
+        const cLower = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - lb) * (plan.targets[symbol].locked ? plan.targets[symbol].current_weight : 0), 0)
+        const expectedRLower = Math.min(0, cLower)
+        const lhsLower = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - lb) * plan.weights[symbol], 0)
+        if (Math.abs(rLower - expectedRLower) > 1e-8 || lhsLower < rLower - 1e-8)
+          throw new Error('l4_plan_group_limit_exceeded')
+      }
+      if (hasUpper) {
+        const ub = rawGroup.upper as number
+        const rUpper = rawGroup.effective_upper_rhs as number
+        const cUpper = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - ub) * (plan.targets[symbol].locked ? plan.targets[symbol].current_weight : 0), 0)
+        const expectedRUpper = Math.max(0, cUpper)
+        const lhsUpper = loadingEntries.reduce((total, [symbol, value]) =>
+          total + ((value as number) - ub) * plan.weights[symbol], 0)
+        if (Math.abs(rUpper - expectedRUpper) > 1e-8 || lhsUpper > rUpper + 1e-8)
+          throw new Error('l4_plan_group_limit_exceeded')
+      }
+      continue
+    }
+    const symGroup = group as L4SymbolExposureGroup
+    if (!Array.isArray(symGroup.symbols) || !symGroup.symbols.length
+      || new Set(symGroup.symbols).size!==symGroup.symbols.length
+      || symGroup.symbols.some(symbol=>!Object.hasOwn(plan.targets,symbol))
+      || !amount(symGroup.cap) || symGroup.cap<0 || symGroup.cap>1
+      || !amount(symGroup.effective_cap) || !amount(symGroup.locked_inherited_weight))
+      throw new Error('l4_plan_exposure_group_invalid')
+    const locked=symGroup.symbols.reduce((total,symbol)=>total+(plan.targets[symbol].locked?plan.targets[symbol].current_weight:0),0)
+    const exposure=symGroup.symbols.reduce((total,symbol)=>total+plan.weights[symbol],0)
+    if (Math.abs(symGroup.locked_inherited_weight-locked)>1e-8
+      || Math.abs(symGroup.effective_cap-Math.max(symGroup.cap,locked))>1e-8
+      || exposure>symGroup.effective_cap+1e-8) throw new Error('l4_plan_group_limit_exceeded')
   }
   for(const group of Object.values(c.membership_groups ?? {})) {
     if(!Array.isArray(group.symbols) || !group.symbols.length || new Set(group.symbols).size!==group.symbols.length
@@ -509,7 +576,8 @@ export function l4TargetExecutionDecision(input: {
   })
   const exposure = Math.min(p.constraints.exposure_cap, input.riskExposureCap)
   const free = Math.max(0, input.cash - (input.reservedCash ?? 0))
-  const groupRemaining = Object.values(p.constraints.exposure_groups ?? {}).filter(group=>group.symbols.includes(input.symbol))
+  const groupRemaining = Object.values(p.constraints.exposure_groups ?? {})
+    .filter((group): group is L4SymbolExposureGroup => isSymbolExposureGroup(group) && group.symbols.includes(input.symbol))
     .map(group=>group.effective_cap*input.nav-input.holdings.filter(h=>group.symbols.includes(h.symbol)).reduce((sum,h)=>sum+value(h),0))
   const continuation=input.continuation
   if(continuation) {

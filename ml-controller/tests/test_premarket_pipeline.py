@@ -622,21 +622,6 @@ def test_long_closure_session_floor_lifts_only_the_night_age_limit(monkeypatch):
             'taifex_night':{**night,'date':opened}}},'2026-10-27')==96*3600
 
 
-def test_authorized_after_close_recovery_retains_actual_capture(monkeypatch):
-    monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER',m.OWNER)
-    receipt={'run_date':'2026-10-08'}
-    context={'trade_date':'2026-10-12','cutoff':'2026-10-12T08:40:18.152Z'}
-    context['checksum']=m.digest(context)
-    original=json.dumps(context,sort_keys=True)
-    m.validate_context(receipt,context,now=datetime(2026,10,12,15,59,59,tzinfo=timezone.utc))
-    assert json.dumps(context,sort_keys=True)==original
-    with pytest.raises(ValueError,match='allocation_cutoff'):
-        m.validate_context(receipt,context,now=datetime(2026,10,12,16,0,tzinfo=timezone.utc))
-    context['checksum']='0'*64
-    with pytest.raises(ValueError,match='checksum'):
-        m.validate_context(receipt,context,now=datetime(2026,10,12,11,0,tzinfo=timezone.utc))
-
-
 def test_context_checksum_matches_worker_json_stringify(monkeypatch):
     # 2026-11-16: DXY moved 9.66e-06 over the weekend; Python wrote 9.664...e-06
     # where JSON.stringify writes 0.000009664..., and allocate failed three times.
@@ -645,59 +630,67 @@ def test_context_checksum_matches_worker_json_stringify(monkeypatch):
     assert m._js_canonical(nums)==('[0.000009664932290878164,1e-7,1.5e-7,0.000001,1e+21,'
         '123456789012345680000,10000000000000000,0,3,-0.000025,0.1]')
     monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER',m.OWNER)
-    context={'trade_date':'2026-10-12','cutoff':'2026-10-12T08:40:18.152Z',
-        'us':{'dxy_return':9.664932290878164e-06,'sector':'半導體','\U0001F600':1,'￿':2}}
-    assert m._js_canonical(context)==('{"cutoff":"2026-10-12T08:40:18.152Z","trade_date":"2026-10-12",'
-        '"us":{"dxy_return":0.000009664932290878164,"sector":"半導體","\U0001F600":1,"￿":2}}')
+    context={'trade_date':'2026-10-12','cutoff':'2026-10-12T00:40:18.152Z',
+        'us':{'dxy_return':9.664932290878164e-06,'sector':'半導體','\U0001F600':1,'�':2}}
+    assert m._js_canonical(context)==('{"cutoff":"2026-10-12T00:40:18.152Z","trade_date":"2026-10-12",'
+        '"us":{"dxy_return":0.000009664932290878164,"sector":"半導體","\U0001F600":1,"�":2}}')
     assert m.digest(context)!=m.worker_digest(context)
-    context['checksum']='6550053b52cac05593b1316507b3ac8e717a6328224d5d82f86abf406f0df200'
-    m.validate_context({'run_date':'2026-10-08'},context,now=datetime(2026,10,12,11,0,tzinfo=timezone.utc))
+    context['checksum']='85b5d8abe77f7ee44b4cb618c07227215c9b7c345b6060014b256708c6b83558'
+    m.validate_context({'run_date':'2026-10-08'},context,now=datetime(2026,10,12,0,44,tzinfo=timezone.utc))
 
 
-@pytest.mark.parametrize('signal,trade,cutoff,owner,error',[
-    ('2026-10-09','2026-10-12','2026-10-12T08:40:18Z',m.OWNER,'allocation_cutoff'),
-    ('2026-10-08','2026-10-13','2026-10-13T08:40:18Z',m.OWNER,'allocation_cutoff'),
-    ('2026-10-08','2026-10-12','2026-10-12T05:29:59Z',m.OWNER,'context_stale'),
-    ('2026-10-08','2026-10-12','2026-10-11T08:40:18Z',m.OWNER,'context_stale'),
-    ('2026-10-08','2026-10-12','2026-10-12T12:00:00Z',m.OWNER,'context_stale'),
-    ('2026-10-08','2026-10-12','2026-10-12T08:40:18Z','other','allocation_cutoff'),
-])
-def test_after_close_recovery_cannot_expand_scope(monkeypatch,signal,trade,cutoff,owner,error):
-    monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER',owner)
-    context={'trade_date':trade,'cutoff':cutoff};context['checksum']=m.digest(context)
-    now=datetime.fromisoformat(trade+'T11:00:00+00:00')
-    with pytest.raises(ValueError,match=error):m.validate_context({'run_date':signal},context,now=now)
+@pytest.mark.parametrize('signal,trade', [('2026-10-15', '2026-10-16'), ('2026-10-16', '2026-10-19')])
+def test_former_recovery_dates_follow_normal_cutoff_age_and_calendar_rules(monkeypatch, signal, trade):
+    monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER', m.OWNER)
+    receipt = {'run_date': signal}
+    # 08:44 TW passes with a fresh context
+    context = {'trade_date': trade, 'cutoff': f'{trade}T06:45:00+08:00'}
+    context['checksum'] = m.worker_digest(context)
+    m.validate_context(receipt, context, now=datetime.fromisoformat(f'{trade}T08:44:00+08:00'))
+    # 08:45 TW fails with premarket_allocation_cutoff (no dated recovery bypass)
+    with pytest.raises(ValueError, match='premarket_allocation_cutoff'):
+        m.validate_context(receipt, context, now=datetime.fromisoformat(f'{trade}T08:45:00+08:00'))
+    # Context older than 120 minutes fails with premarket_context_stale
+    stale_ctx = {'trade_date': trade, 'cutoff': f'{trade}T06:43:00+08:00'}
+    stale_ctx['checksum'] = m.worker_digest(stale_ctx)
+    with pytest.raises(ValueError, match='premarket_context_stale'):
+        m.validate_context(receipt, stale_ctx, now=datetime.fromisoformat(f'{trade}T08:44:00+08:00'))
+    # Non-previous-trading-day signal date fails with premarket_signal_date_invalid
+    with pytest.raises(ValueError, match='premarket_signal_date_invalid'):
+        m.validate_context({'run_date': '2026-10-14'}, context, now=datetime.fromisoformat(f'{trade}T08:44:00+08:00'))
+    # Non-trading day fails with premarket_non_trading_day
+    weekend = {'trade_date': '2026-10-17', 'cutoff': '2026-10-17T08:00:00+08:00'}
+    weekend['checksum'] = m.worker_digest(weekend)
+    with pytest.raises(ValueError, match='premarket_non_trading_day'):
+        m.validate_context({'run_date': '2026-10-16'}, weekend, now=datetime.fromisoformat('2026-10-17T08:30:00+08:00'))
 
 
-@pytest.mark.parametrize('signal,trade,time,owner,allowed',[
-    ('2026-10-12','2026-10-13','00:45:00',m.OWNER,True),
-    ('2026-10-12','2026-10-13','00:59:59',m.OWNER,True),
-    ('2026-10-12','2026-10-13','01:00:00',m.OWNER,True),
-    ('2026-10-12','2026-10-13','15:59:59',m.OWNER,True),
-    ('2026-10-08','2026-10-13','00:45:00',m.OWNER,False),
-    ('2026-10-12','2026-10-13','00:45:00','other',False),
-    ('2026-10-13','2026-10-14','00:45:00',m.OWNER,False),
-])
-def test_oct13_recovery_is_date_owner_and_freshness_bound(monkeypatch,signal,trade,time,owner,allowed):
-    monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER',owner)
-    context={'trade_date':trade,'cutoff':trade+'T'+time+'Z'}
-    context['checksum']=m.digest(context)
-    original=json.dumps(context,sort_keys=True)
-    now=datetime.fromisoformat(trade+'T'+time+'+00:00')
-    if allowed:
-        m.validate_context({'run_date':signal},context,now=now)
-        assert json.dumps(context,sort_keys=True)==original
-        context['checksum']='0'*64
-        with pytest.raises(ValueError,match='checksum'):
-            m.validate_context({'run_date':signal},context,now=now)
-        from datetime import timedelta
-        context['cutoff']=(now-timedelta(minutes=106)).isoformat()
-        context['checksum']=m.digest({k:v for k,v in context.items() if k!='checksum'})
-        with pytest.raises(ValueError,match='context_stale'):
-            m.validate_context({'run_date':signal},context,now=now)
-    else:
-        with pytest.raises(ValueError,match='allocation_cutoff'):
-            m.validate_context({'run_date':signal},context,now=now)
+def test_completed_only_rechecks_all_phases_and_never_reruns_nodes(f, monkeypatch):
+    from services.pipeline_async_state_transport import encode_pipeline_state_envelope, STATE_SCHEMA_V2
+    s, state, c = f
+    state['premarket_context'] = c
+    state['pipeline_payload_identity'] = m.build_pipeline_payload_identity(state['payloads'])
+    r = m.seal_l3(state, client=s)
+    p = m.prefix(state['run_date'], state['producer_run_id'])
+    m.immutable(s.blob(p + '/morning-input.json'), m.json_bytes({'receipt': r, 'context': c}))
+    for name in m.SERVING_PHASES:
+        m.immutable(s.blob(p + '/phases/' + name + '.json.gz'),
+                    encode_pipeline_state_envelope({'schema_version': STATE_SCHEMA_V2, 'state': state}))
+    monkeypatch.setenv('PIPELINE_PREMARKET_COMPLETED_ONLY', '1')
+    calls = []
+    nodes = []
+    for name in m.SERVING_PHASES:
+        async def node(st):
+            calls.append('node')
+            raise AssertionError('must not rerun')
+        node.__name__ = name
+        nodes.append(node)
+    uri = 'gs://' + s.name + '/' + p + '/morning-input.json'
+    restored = asyncio.run(m.resume(uri, nodes=nodes, merge=lambda st, up: st.update(up), client=s))
+    assert restored['predictions'] == state['predictions'] and calls == []
+    s.blob(p + '/phases/node_write_d1.json.gz').raw = None
+    with pytest.raises(ValueError, match='incomplete'):
+        asyncio.run(m.resume(uri, nodes=nodes, merge=lambda st, up: st.update(up), client=s))
 
 def test_completed_failed_pipeline_is_parked_without_relaunch_or_large_reads(f,monkeypatch):
     s,state,c=f;r=m.seal_l3(state,client=s);j=Jobs()

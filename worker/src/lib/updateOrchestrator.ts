@@ -3248,7 +3248,9 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
       return summary
     }
     const continuation = await continueAfterFinLabBackfill(env, twDate, force, `evening-ready-${twDate}`)
-    return `triggered evening-chain: ${fallbackReadiness.ok ? 'source readiness already ready' : 'FinLab canonical ready'} for ${twDate}; ${continuation}`
+    const { formatEveningMarketDrainRunwayNote } = await import('./storageCapacityTradingRunway')
+    const marketDrainNote = await formatEveningMarketDrainRunwayNote(env, twDate)
+    return `triggered evening-chain: ${fallbackReadiness.ok ? 'source readiness already ready' : 'FinLab canonical ready'} for ${twDate}; ${continuation}${marketDrainNote}`
   }
   const finlabLog = await readSchedulerRunLog(env, 'finlab-v4-backfill', twDate)
   if (!force && isFinLabQuotaLimitLog(finlabLog)) {
@@ -3318,11 +3320,13 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
     if (fullCapture) await env.KV.delete(finLabFullCaptureKey(twDate))
     throw new Error(`FinLab primary backfill did not start: ${finlabSummary}`)
   }
+  const { formatEveningMarketDrainRunwayNote } = await import('./storageCapacityTradingRunway')
+  const marketDrainNote = await formatEveningMarketDrainRunwayNote(env, twDate)
   if (finlabStatus === 'success') {
     const continuation = await continueAfterFinLabBackfill(env, twDate, force)
-    return `triggered evening-chain: ${continuation}`
+    return `triggered evening-chain: ${continuation}${marketDrainNote}`
   }
-  const summary = `FinLab canonical refresh triggered for ${twDate}; waiting for finlab-v4-backfill callback before TWSE/TPEX supplemental refresh + indicator queue`
+  const summary = `FinLab canonical refresh triggered for ${twDate}; waiting for finlab-v4-backfill callback before TWSE/TPEX supplemental refresh + indicator queue${marketDrainNote}`
   await logSchedulerResult(env.KV, 'update', {
     status: 'triggered',
     summary,
@@ -3335,7 +3339,7 @@ async function runDailyUpdateWork(env: Bindings, force = false, runDate?: string
     duration_ms: 0,
     run_date: twDate,
   })
-  return `triggered evening-chain: ${finlabSummary}; awaiting FinLab canonical callback`
+  return `triggered evening-chain: ${finlabSummary}; awaiting FinLab canonical callback${marketDrainNote}`
 }
 
 // The controller spawn is not idempotent and a timeout cannot tell whether it ran.

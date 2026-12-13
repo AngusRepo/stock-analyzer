@@ -79,7 +79,6 @@
       "stockvision-github-token",
       "stockvision-stockvision-auth-token",
       "stockvision-ml-controller-secret",
-      "stockvision-ml-service-secret",
       "stockvision-modal-token-id",
       "stockvision-modal-token-secret",
       "stockvision-shioaji-proxy-service-token",

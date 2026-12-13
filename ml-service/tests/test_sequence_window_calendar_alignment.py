@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from bisect import bisect_right
 from datetime import date, timedelta
 from pathlib import Path
@@ -212,20 +213,81 @@ def _origin_main_series_list_to_df_rows(
     return rows, eval_rows
 
 
+def _origin_main_neuralforecast_batch_predict(
+    nf,
+    metadata: dict,
+    *,
+    model_name: str,
+    series_list: list[dict],
+    horizon_used: int,
+    version: str,
+) -> list[dict]:
+    """Exact copy of origin/main neuralforecast_batch_predict return payload as golden reference."""
+    cfg = rt._require_model(model_name)
+    seq_len = int((metadata or {}).get("seq_len") or rt.DEFAULT_SEQ_LEN)
+    pred_len = int((metadata or {}).get("pred_len") or rt.DEFAULT_PRED_LEN)
+    rows, eval_rows = _origin_main_series_list_to_df_rows(series_list, seq_len=seq_len)
+    out_by_uid: dict[str, dict] = {
+        str(row["unique_id"]): {"symbol": row.get("unique_id", "?"), "error": row["error"]}
+        for row in eval_rows
+        if row.get("error")
+    }
+    valid_eval = [row for row in eval_rows if not row.get("error")]
+    if rows and valid_eval:
+        h_idx = min(max(int(horizon_used), 1), pred_len)
+        pred_by_id, pred_col = rt._predict_horizon_by_id_with_column(
+            nf, pd.DataFrame(rows), horizon_idx=h_idx, model_name=model_name
+        )
+        for row in valid_eval:
+            uid = str(row["unique_id"])
+            last_close = float(row["last_close"])
+            forecast_price = float(pred_by_id[uid])
+            forecast_pct = (forecast_price - last_close) / max(last_close, 1e-9)
+            out_by_uid[uid] = {
+                "symbol": row.get("symbol", uid),
+                "model": model_name,
+                "forecast_pct": round(float(forecast_pct), 4),
+                "forecast_price": round(float(forecast_price), 4),
+                "direction": "up" if forecast_pct > 0 else "down",
+                "confidence": round(min(0.85, max(0.35, 0.5 + min(0.35, abs(forecast_pct) * 8))), 3),
+                "n_used": int(row.get("n_used") or seq_len),
+                "model_version": version,
+                "artifact_schema": cfg["artifact_schema"],
+                "horizon_used": h_idx,
+                "prediction_col_used": pred_col,
+            }
+    return [
+        out_by_uid.get(str(item.get("symbol") or f"series_{idx}"), {"symbol": item.get("symbol", "?"), "error": "prediction missing"})
+        for idx, item in enumerate(series_list or [])
+    ]
+
+
 @pytest.mark.parametrize("model_name", ["PatchTST", "iTransformer"])
 def test_2_legacy_artifact_serving_output_bit_identical_to_golden(monkeypatch, model_name):
     seq_len, pred_len = 512, 5
     calendar, records = _three_stock_dataset(n_days=600, seq_len=seq_len)
     signal_date = calendar[-1]
+    # Include a short-history stock (< seq_len) so legacy error row schema is pinned verbatim (kills X2).
+    short_series = {
+        "symbol": "SHORT",
+        "dates": calendar[-100:],
+        "prices": [50.0 + 0.1 * i for i in range(100)],
+    }
     serving_series = [
         {"symbol": r["symbol"], "dates": r["dates"], "prices": r["close"]}
         for r in records
-    ]
+    ] + [short_series]
+    legacy_meta = {"seq_len": seq_len, "pred_len": pred_len}
 
-    golden_rows, golden_eval = _origin_main_series_list_to_df_rows(serving_series, seq_len=seq_len)
+    golden_rows, _golden_eval = _origin_main_series_list_to_df_rows(serving_series, seq_len=seq_len)
     golden_nf = _CapturingNF(model_name)
-    golden_pred_by_id, golden_col = rt._predict_horizon_by_id_with_column(
-        golden_nf, pd.DataFrame(golden_rows), horizon_idx=pred_len, model_name=model_name
+    golden_preds = _origin_main_neuralforecast_batch_predict(
+        golden_nf,
+        legacy_meta,
+        model_name=model_name,
+        series_list=serving_series,
+        horizon_used=pred_len,
+        version="vDec",
     )
 
     fake_nf = _CapturingNF(model_name)
@@ -233,7 +295,7 @@ def test_2_legacy_artifact_serving_output_bit_identical_to_golden(monkeypatch, m
     monkeypatch.setattr(
         rt,
         "load_neuralforecast_artifact",
-        lambda *_a, **_k: (fake_nf, {"seq_len": seq_len, "pred_len": pred_len}),
+        lambda *_a, **_k: (fake_nf, dict(legacy_meta)),
     )
     # Works BOTH with signal_date omitted AND with signal_date provided!
     preds_no_date = rt.neuralforecast_batch_predict(
@@ -246,22 +308,17 @@ def test_2_legacy_artifact_serving_output_bit_identical_to_golden(monkeypatch, m
         version="vDec",
         signal_date=signal_date,
     )
-    assert preds_no_date == preds_with_date
     assert len(fake_nf.captured_dfs) == 2
     pd.testing.assert_frame_equal(fake_nf.captured_dfs[0], pd.DataFrame(golden_rows))
     pd.testing.assert_frame_equal(fake_nf.captured_dfs[1], pd.DataFrame(golden_rows))
 
-    # All 3 stocks (including C) are scored identically to golden on legacy artifacts.
-    assert [row["symbol"] for row in preds_with_date] == ["A", "B", "C"]
-    for row, g_eval in zip(preds_with_date, golden_eval):
-        assert "error" not in row
-        uid = g_eval["unique_id"]
-        last_close = float(g_eval["last_close"])
-        expected_price = float(golden_pred_by_id[uid])
-        expected_pct = (expected_price - last_close) / max(last_close, 1e-9)
-        assert row["forecast_price"] == round(expected_price, 4)
-        assert row["forecast_pct"] == round(expected_pct, 4)
-        assert row["prediction_col_used"] == golden_col
+    # Full list + dict equality (including exact error-row keys, no extra available/reason on legacy).
+    assert preds_no_date == golden_preds
+    assert preds_with_date == golden_preds
+    assert [row["symbol"] for row in preds_with_date] == ["A", "B", "C", "SHORT"]
+    short_row = preds_with_date[-1]
+    assert set(short_row.keys()) == {"symbol", "error"}
+    assert short_row["error"] == f"insufficient data (100 < {seq_len})"
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +442,42 @@ def test_3_build_fixed_oof_panel_matches_origin_main_row_for_row(mode):
         assert actual_rows == expected_rows
         assert actual_sel == expected_sel
         assert actual_rep == expected_rep
+
+
+def test_3b_oof_eval_panel_rejects_missing_signal_date_even_when_observed_above_min():
+    """Standalone guard for OOF eval require_signal_date_bar=True (kills X3)."""
+    calendar = _business_calendar(30)
+    seq_len, pred_len = 20, 2
+    sig_idx = 22
+    signal_date = calendar[sig_idx]
+    rec_ok = {
+        "symbol": "A",
+        "market_type": "LISTED",
+        "dates": calendar,
+        "close": [100.0 + i for i in range(30)],
+        "open": [99.5 + i for i in range(30)],
+    }
+    # Missing ONLY signal_date itself: 19/20 = 0.95 >= OOF_MIN_PANEL_OBSERVED_RATIO (0.95),
+    # and both entry_date (idx 23) and outcome_date (idx 24) ARE present.
+    keep = [i for i in range(30) if i != sig_idx]
+    rec_missing_sig = {
+        "symbol": "MISSING_SIG",
+        "market_type": "LISTED",
+        "dates": [calendar[i] for i in keep],
+        "close": [200.0 + i for i in keep],
+        "open": [199.5 + i for i in keep],
+    }
+    context_rows, labels = rt._dense_oof_eval_panel(
+        [rec_ok, rec_missing_sig],
+        calendar=calendar,
+        signal_date=signal_date,
+        seq_len=seq_len,
+        pred_len=pred_len,
+    )
+    assert {row["unique_id"] for row in context_rows} == {"A"}
+    assert {row["unique_id"] for row in labels} == {"A"}
+    assert "MISSING_SIG" not in {row["unique_id"] for row in context_rows}
+    assert "MISSING_SIG" not in {row["unique_id"] for row in labels}
 
 
 # ---------------------------------------------------------------------------
@@ -607,9 +700,53 @@ def test_wrappers_and_modal_app_forward_signal_date(monkeypatch):
     itransformer_universal.itransformer_batch_predict([], signal_date="2026-12-04")
     assert [c["signal_date"] for c in seen] == ["2026-12-04", "2026-12-04"]
 
-    modal_src = (Path(__file__).resolve().parents[1] / "modal_app.py").read_text(encoding="utf-8")
-    assert 'signal_date=payload.get("run_date")' in modal_src
-    assert 'signal_date=payload.get("signal_date") or payload.get("run_date")' in modal_src
+    # AST-level audit of EVERY patchtst_batch_predict / itransformer_batch_predict call in modal_app.py (kills X6).
+    modal_path = Path(__file__).resolve().parents[1] / "modal_app.py"
+    tree = ast.parse(modal_path.read_text(encoding="utf-8"), filename=str(modal_path))
+    target_callees = {"patchtst_batch_predict", "itransformer_batch_predict"}
+
+    calls_found: list[tuple[str, str, bool]] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self._scope: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._scope.append(node.name)
+            self.generic_visit(node)
+            self._scope.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._scope.append(node.name)
+            self.generic_visit(node)
+            self._scope.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            )
+            if callee in target_callees:
+                kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+                has_sig = "signal_date" in kw_map and not (
+                    isinstance(kw_map["signal_date"], ast.Constant) and kw_map["signal_date"].value is None
+                )
+                calls_found.append((".".join(self._scope), callee, has_sig))
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    expected_scopes = [
+        ("_compute_pipeline_prediction_bundle._patchtst", "patchtst_batch_predict"),
+        ("_compute_pipeline_prediction_bundle._itransformer", "itransformer_batch_predict"),
+        ("_compute_pipeline_prediction_bundle._active8_sequence_shadows", "patchtst_batch_predict"),
+        ("_compute_pipeline_prediction_bundle._active8_sequence_shadows", "itransformer_batch_predict"),
+        ("patchtst_universal_predict", "patchtst_batch_predict"),
+        ("itransformer_universal_predict", "itransformer_batch_predict"),
+    ]
+    assert [(scope, callee) for scope, callee, _ in calls_found] == expected_scopes
+    missing = [(scope, callee) for scope, callee, has_sig in calls_found if not has_sig]
+    assert missing == [], f"modal_app.py calls missing signal_date: {missing}"
 
 
 def test_sequence_semantic_contract_mirror_and_resolver():
@@ -629,7 +766,8 @@ def test_sequence_semantic_contract_mirror_and_resolver():
         resolve_sequence_window_semantic({"sequence_window_semantic": "unknown"})
 
 
-def test_newly_trained_artifact_metadata_writes_calendar_ffill_v1(monkeypatch):
+@pytest.mark.parametrize("history_mode", ["full_pit_history", "minimum_single_window"])
+def test_newly_trained_artifact_metadata_matches_training_window_semantic(monkeypatch, history_mode):
     dates = _business_calendar(60)
     records = [
         {
@@ -664,7 +802,7 @@ def test_newly_trained_artifact_metadata_writes_calendar_ffill_v1(monkeypatch):
     result = rt.train_neuralforecast_sequence_artifact(
         {
             "generation_mode": "local_full_fit",
-            "oof_training_history_mode": "full_pit_history",
+            "oof_training_history_mode": history_mode,
             "run_date": dates[-1],
             "as_of_date": dates[-1],
             "seq_len": 8,
@@ -675,4 +813,7 @@ def test_newly_trained_artifact_metadata_writes_calendar_ffill_v1(monkeypatch):
         },
         model_name="PatchTST",
     )
-    assert result["metadata"]["sequence_window_semantic"] == SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1
+    if history_mode == "full_pit_history":
+        assert result["metadata"]["sequence_window_semantic"] == SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1
+    else:
+        assert "sequence_window_semantic" not in result["metadata"]

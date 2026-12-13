@@ -1845,7 +1845,7 @@ def _train_neuralforecast_sequence_artifact(payload: dict[str, Any], *, model_na
         "metrics": metrics,
         "model_cpcv": model_cpcv,
         "rank_ic_semantic_version": RANK_IC_SEMANTIC_VERSION,
-        "sequence_window_semantic": SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1,
+        **({"sequence_window_semantic": SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1} if full_history else {}),
         "validation_design": model_cpcv["validation_design"],
         "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
         "deployment_fit": {

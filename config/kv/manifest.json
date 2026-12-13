@@ -79,6 +79,24 @@
           "optuna": false,
           "note": "D1b (Wei 2026-12-08): E_ref, the risk exposure cap at which every OPB v3 challenger's effective risk_aversion / l2_penalty (its own override or the value inherited from base) applies as written. ml-controller l4_opb_selection.arm_policies scales both by E_ref/E at the plan's exposure cap E > 0 (the v3 objective per unit of exposure is mu'x - (ra*E) x'Sigma x and name_cap scales with E, so a fixed value is another rule under every risk light); base stays raw; E <= 0 keeps the inert path. Value 0.45 (orange: arms unchanged). Part of the approved OPB policy identity and the OPB ledger context identity, so it is written with a policy activation (tools/activate_l4_policy.py), never alone. Not in any Optuna search space; changed by hand only."
         },
+        "l4Distribution.constraints.beta_window_sessions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[20, return_history_lookback_sessions]",
+          "optional": true,
+          "default_owner": "none: absent disables beta estimation (current behavior unchanged)",
+          "optuna": false,
+          "note": "board#215 (Wei 2026-12-13): rolling CAPM beta window in trading sessions against l4Distribution.opb.market_proxy (0050) on the sealed dated risk packet. Required whenever base or any OPB v3 arm sets beta_exposure_floor; not overridable per arm so arms share one beta definition. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
+        },
+        "l4Distribution.constraints.beta_exposure_floor": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(0, 2]",
+          "optional": true,
+          "default_owner": "none: absent disables the beta exposure lower bound (current behavior unchanged)",
+          "optuna": false,
+          "note": "board#215 (Wei 2026-12-13): invested-weight normalized portfolio beta lower bound (sum(w_i * beta_i) >= floor * sum(w_i)) enforced as a hard MILP constraint in l4_portfolio.allocate (weighted exposure_groups). Also overridable per OPB v3 arm (V3_ARM_KEYS) while sharing base beta_window_sessions. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
+        },
         "alphaFramework.riskOverlay.extremeVolThreshold": {
           "owner": "trading:config",
           "type": "number",

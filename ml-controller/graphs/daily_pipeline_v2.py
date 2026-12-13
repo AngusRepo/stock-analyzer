@@ -2910,20 +2910,32 @@ async def node_recommend(state: PipelineStateV2) -> dict:
 
     held_risk_payloads = None
     canonical_risk_payloads = None
-    from services.l4_opb_selection import allocator_return_history_lookback
+    beta_reference_payload = None
+    from services.l4_opb_selection import allocator_return_history_lookback, market_proxy, policy_uses_beta_floor
     risk_lookback = allocator_return_history_lookback(distribution_policy)
+    needs_beta_ref = distribution_policy is not None and policy_uses_beta_floor(distribution_policy)
     if distribution_policy is not None and not state.get('pipeline_allocator_history_context'):
-        from services.l4_risk_history import load_canonical_risk_payloads
+        from services.l4_risk_history import load_beta_reference_payload, load_canonical_risk_payloads
         held_risk_payloads = await asyncio.to_thread(_load_held_risk_payloads_or_placeholders,
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
             payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
-        canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads,
-            payloads=state['payloads'],held_payloads=held_risk_payloads,signal_date=state['run_date'],lookback=risk_lookback,
-            capture_source=state.get('timexer_feature_source'))
+        if needs_beta_ref:
+            beta_reference_payload = await asyncio.to_thread(load_beta_reference_payload,
+                symbol=market_proxy(distribution_policy), signal_date=state['run_date'], lookback=risk_lookback)
+        canonical_kwargs = dict(
+            payloads=state['payloads'], held_payloads=held_risk_payloads,
+            signal_date=state['run_date'], lookback=risk_lookback,
+            capture_source=state.get('timexer_feature_source'),
+        )
+        if beta_reference_payload is not None:
+            canonical_kwargs['beta_reference_payload'] = beta_reference_payload
+        canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads, **canonical_kwargs)
     allocator_history = capture_allocator_return_history(payloads=state['payloads'], signal_date=state['run_date'],
-        saved=state.get('pipeline_allocator_history_context'), held_payloads=held_risk_payloads,canonical_risk_payloads=canonical_risk_payloads,
-        lookback=risk_lookback)
-    if distribution_policy is not None and (allocator_history['schema_version'] != 'allocator-return-history-context-v3'
+        saved=state.get('pipeline_allocator_history_context'), held_payloads=held_risk_payloads,
+        canonical_risk_payloads=canonical_risk_payloads, lookback=risk_lookback,
+        beta_reference_payload=beta_reference_payload)
+    expected_history_schema = 'allocator-return-history-context-v4' if needs_beta_ref else 'allocator-return-history-context-v3'
+    if distribution_policy is not None and (allocator_history['schema_version'] != expected_history_schema
             or 'canonical_risk_payloads' not in allocator_history):
         raise ValueError('l4_risk_dated_history_required')
     return_history = allocator_history['return_history']

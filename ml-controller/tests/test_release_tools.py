@@ -1575,3 +1575,232 @@ def test_worker_order_is_checked_before_any_mutation():
     assert worker_read < order_check < first_boundary < gate
     call_line = src[order_check:].splitlines()[0]
     assert "packet['source_sha']" in call_line
+
+
+# --- Card #222 PR-1: dependency_release_check matrix & prepare() integration ---
+
+def _dep_manifest(live_req: bytes, live_con: bytes, commit_req: bytes, commit_con: bytes, **overrides) -> bytes:
+    payload = {
+        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
+        'authorization': 'wei-go-20261213-controller-deps-222',
+        'base': {
+            'requirements_sha256': admission.sha(live_req),
+            'constraints_sha256': admission.sha(live_con),
+        },
+        'target': {
+            'requirements_sha256': admission.sha(commit_req),
+            'constraints_sha256': admission.sha(commit_con),
+        },
+        'changes': build.compute_constraints_changes(live_con, commit_con),
+        'advisories': ['GHSA-82w8-qh3p-5jfq'],
+    }
+    payload.update(overrides)
+    return json.dumps(payload, indent=2).encode('utf-8')
+
+
+def test_committed_initial_dependency_release_manifest_is_inert():
+    manifest_path = ROOT / build.DEPENDENCY_MANIFEST_PATH
+    data = json.loads(manifest_path.read_text(encoding='utf-8'))
+    assert data == {
+        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
+        'authorization': None,
+        'base': {'requirements_sha256': None, 'constraints_sha256': None},
+        'target': {'requirements_sha256': None, 'constraints_sha256': None},
+        'changes': {},
+        'advisories': [],
+    }
+
+
+def test_dependency_release_check_matrix():
+    live_req = b'fastapi==0.121.0\nuvicorn[standard]==0.32.1\nMako==1.3.11  # note\nscipy>=1.10.0\n'
+    live_con = b'# live\nfastapi==0.121.0\nMako==1.3.11\nscipy==1.15.0\nuvicorn==0.32.1\n'
+    commit_req = b'fastapi==0.137.2\nuvicorn[standard]==0.32.1\nMako==1.4.2  # note\nscipy>=1.10.0\n'
+    commit_con = b'# head\nfastapi==0.137.2\nMako==1.4.2\nscipy==1.15.0\ntyping_inspection==0.4.5\nuvicorn==0.32.1\n'
+    digest = 'sha256:' + '9' * 64
+    today = '2026-12-13'
+    valid_manifest = _dep_manifest(live_req, live_con, commit_req, commit_con)
+
+    # Case 1: unchanged, no manifest -> None
+    assert build.dependency_release_check(live_req, live_con, live_req, live_con, None, digest, today) is None
+
+    # Case 2: unchanged, with manifest (even inert or stale) -> None
+    assert build.dependency_release_check(live_req, live_con, live_req, live_con, valid_manifest, digest, today) is None
+
+    # Valid authorized manifest passes and returns receipt summary (with PEP 503 normalized keys)
+    res = build.dependency_release_check(live_req, live_con, commit_req, commit_con, valid_manifest, digest, today)
+    assert res == {
+        'authorization': 'wei-go-20261213-controller-deps-222',
+        'manifest_sha256': admission.sha(valid_manifest),
+        'changes': {
+            'fastapi': ['0.121.0', '0.137.2'],
+            'mako': ['1.3.11', '1.4.2'],
+            'typing-inspection': [None, '0.4.5'],
+        },
+    }
+
+    # Case 3: changed, no manifest -> legacy error code
+    with pytest.raises(RuntimeError, match='dependency_release_not_authorized_by_source_release'):
+        build.dependency_release_check(live_req, live_con, commit_req, commit_con, None, digest, today)
+
+    # Case 4: authorization is null -> legacy error code
+    null_auth = _dep_manifest(live_req, live_con, commit_req, commit_con, authorization=None)
+    with pytest.raises(RuntimeError, match='dependency_release_not_authorized_by_source_release'):
+        build.dependency_release_check(live_req, live_con, commit_req, commit_con, null_auth, digest, today)
+
+    # Case 5: authorization format invalid (and invalid JSON / schema_version)
+    for bad_manifest in (
+        _dep_manifest(live_req, live_con, commit_req, commit_con, authorization='Wei go'),
+        _dep_manifest(live_req, live_con, commit_req, commit_con, authorization='wei-go-20261213-UPPER'),
+        _dep_manifest(live_req, live_con, commit_req, commit_con, authorization='wei-go-20269999-bad-date'),
+        _dep_manifest(live_req, live_con, commit_req, commit_con, schema_version='wrong-v0'),
+        b'{not json',
+    ):
+        with pytest.raises(RuntimeError, match='dependency_release_authorization_invalid'):
+            build.dependency_release_check(live_req, live_con, commit_req, commit_con, bad_manifest, digest, today)
+
+    # Case 6: authorization date in the future (> today_tw)
+    future_auth = _dep_manifest(live_req, live_con, commit_req, commit_con, authorization='wei-go-20261214-future-deps')
+    with pytest.raises(RuntimeError, match='dependency_release_authorization_invalid'):
+        build.dependency_release_check(live_req, live_con, commit_req, commit_con, future_auth, digest, today)
+
+    # Case 7: base sha256 does not match live (prevents replay of old manifest)
+    bad_base_req = _dep_manifest(b'other==1.0\n', live_con, commit_req, commit_con)
+    bad_base_con = _dep_manifest(live_req, b'other==1.0\n', commit_req, commit_con)
+    for bad_base in (bad_base_req, bad_base_con):
+        with pytest.raises(RuntimeError, match='dependency_release_base_is_not_live'):
+            build.dependency_release_check(live_req, live_con, commit_req, commit_con, bad_base, digest, today)
+
+    # Case 8: target sha256 does not match commit (including target mistakenly set to live)
+    bad_target_req = _dep_manifest(live_req, live_con, b'other==2.0\n', commit_con)
+    bad_target_con = _dep_manifest(live_req, live_con, commit_req, b'other==2.0\n')
+    bad_target_live = _dep_manifest(live_req, live_con, live_req, live_con,
+                                    changes=build.compute_constraints_changes(live_con, commit_con))
+    for bad_target in (bad_target_req, bad_target_con, bad_target_live):
+        with pytest.raises(RuntimeError, match='dependency_release_target_mismatch'):
+            build.dependency_release_check(live_req, live_con, commit_req, commit_con, bad_target, digest, today)
+
+    # Case 9: changes mismatch (a: extra entry, b: missing entry, c: wrong version)
+    good_changes = build.compute_constraints_changes(live_con, commit_con)
+    extra_changes = {**good_changes, 'extra-pkg': ['1.0', '2.0']}
+    missing_changes = {k: v for k, v in good_changes.items() if k != 'mako'}
+    wrong_ver_changes = {**good_changes, 'fastapi': ['0.121.0', '0.137.1']}
+    for bad_changes in (extra_changes, missing_changes, wrong_ver_changes):
+        m = _dep_manifest(live_req, live_con, commit_req, commit_con, changes=bad_changes)
+        with pytest.raises(RuntimeError, match='dependency_release_changes_mismatch'):
+            build.dependency_release_check(live_req, live_con, commit_req, commit_con, m, digest, today)
+
+    # Case 10: requirements == pin disagrees with commit constraints
+    mismatched_req = b'fastapi==0.137.0\nuvicorn[standard]==0.32.1\nMako==1.4.2\nscipy>=1.10.0\n'
+    m_disagree = _dep_manifest(live_req, live_con, mismatched_req, commit_con)
+    with pytest.raises(RuntimeError, match='dependency_release_requirements_constraints_disagree'):
+        build.dependency_release_check(live_req, live_con, mismatched_req, commit_con, m_disagree, digest, today)
+
+    # live_con is None (E-3 first full build): follows legacy image-digest check, unaffected by manifest
+    con_with_digest = f'# from {digest}\nfastapi==0.121.0\n'.encode('utf-8')
+    con_without_digest = b'# no digest\nfastapi==0.121.0\n'
+    assert build.dependency_release_check(live_req, None, live_req, con_with_digest, None, digest, today) is None
+    with pytest.raises(RuntimeError, match='dependency_constraints_not_read_from_live_image'):
+        build.dependency_release_check(live_req, None, live_req, con_without_digest, valid_manifest, digest, today)
+    with pytest.raises(RuntimeError, match='dependency_release_not_authorized_by_source_release'):
+        build.dependency_release_check(live_req, None, commit_req, con_with_digest, valid_manifest, digest, today)
+
+
+def test_prepare_dependency_release_integration(tmp_path, monkeypatch):
+    remote = tmp_path / 'origin.git'
+    git(tmp_path, 'init', '-q', '--bare', str(remote))
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.email', 't@t')
+    git(repo, 'config', 'user.name', 't')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    git(repo, 'remote', 'add', 'origin', str(remote))
+
+    live_req = 'fastapi==0.121.0\nMako==1.3.11\n'
+    live_con = 'fastapi==0.121.0\nMako==1.3.11\n'
+    native_manifest = {'execution_owner_version': 'native-paper-v1:' + 'f' * 64,
+                       'runtime_admission': admission.GRANT_PREFIX + 'r-g-20261024'}
+    nav_manifest = {'approved_sources': {'allocator_source_identity': {}, 'l3_inference_source_identity': {}}}
+    tsconfig = {'include': ['src/**/*.ts', 'src/**/*.d.ts'], 'exclude': ['src/**/*.test.ts', 'src/**/*.testSupport.ts']}
+
+    write(repo, 'Dockerfile', 'FROM python:3.11-slim\nCOPY ml-controller/ /app/\nCOPY worker/ /worker/\n')
+    write(repo, '.dockerignore', '.git\n')
+    write(repo, 'ml-controller/requirements.txt', live_req)
+    write(repo, 'ml-controller/constraints.txt', live_con)
+    write(repo, 'ml-controller/services/native_paper_sandbox.py', NATIVE_HOST_SOURCE)
+    write(repo, 'ml-controller/services/native_execution_behavior_release.json', json.dumps(native_manifest))
+    write(repo, 'ml-controller/services/strategy_nav_source_release.json', json.dumps(nav_manifest))
+    write(repo, 'worker/tsconfig.json', json.dumps(tsconfig))
+    write(repo, 'worker/src/index.ts', 'export const ok = 1\n')
+    write(repo, 'infra/gcp-scheduler-jobs.json', '{"jobs": []}\n')
+    write(repo, build.DEPENDENCY_MANIFEST_PATH, json.dumps({
+        'schema_version': build.DEPENDENCY_MANIFEST_SCHEMA,
+        'authorization': None,
+        'base': {'requirements_sha256': None, 'constraints_sha256': None},
+        'target': {'requirements_sha256': None, 'constraints_sha256': None},
+        'changes': {},
+        'advisories': [],
+    }))
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'live')
+    live_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+
+    image_ref = 'asia-east1-docker.pkg.dev/p/r/img@sha256:' + '1' * 64
+    baseline = {'source_sha': live_sha, 'image': image_ref, 'service_spec_sha256': 's' * 64, 'jobs': {'j': 'v'}}
+
+    def make_admission(ad_dir: Path, head_sha: str):
+        ad_dir.mkdir(parents=True, exist_ok=True)
+        (ad_dir / 'baseline.json').write_text(json.dumps(baseline), encoding='utf-8')
+        manifest_shas = {
+            name: admission.sha(git(repo, 'show', f'{head_sha}:ml-controller/services/{name}').encode('utf-8'))
+            for name in admission.MANIFESTS
+        }
+        (ad_dir / 'admission-receipt.json').write_text(json.dumps({
+            'mode': 'reuse',
+            'preparation_source_sha': head_sha,
+            'manifest_sha256': manifest_shas,
+            'native_owner': native_manifest['execution_owner_version'],
+            'native_bundle_sha256': None,
+            'new_key': native_manifest['runtime_admission'],
+        }), encoding='utf-8')
+
+    monkeypatch.setattr(build, 'runtime_baseline', lambda src, exp, live_authority_override=None: baseline)
+    monkeypatch.setattr(build, 'upload_coverage', lambda out, req: {'status': 'PASS', 'files': len(req), 'missing': []})
+
+    # 1) Dependency changed with inert (authorization=null) manifest -> fails closed
+    head_req = 'fastapi==0.137.2\nMako==1.4.2\n'
+    head_con = 'fastapi==0.137.2\nMako==1.4.2\ntyping_inspection==0.4.5\n'
+    write(repo, 'ml-controller/requirements.txt', head_req)
+    write(repo, 'ml-controller/constraints.txt', head_con)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'unauth deps')
+    unauth_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_unauth', unauth_sha)
+    with pytest.raises(RuntimeError, match='dependency_release_not_authorized_by_source_release'):
+        build.prepare(repo, tmp_path / 'adm_unauth', tmp_path / 'out_unauth', live_sha)
+
+    # 2) Add valid digest-bound Wei-authorized manifest -> prepare() succeeds & records dependency_release in packet + receipt
+    auth_str = f"wei-go-{datetime.now(build.TW).strftime('%Y%m%d')}-controller-deps-222"
+    manifest_bytes = _dep_manifest(
+        live_req.encode(), live_con.encode(), head_req.encode(), head_con.encode(), authorization=auth_str,
+    )
+    (repo / build.DEPENDENCY_MANIFEST_PATH).write_bytes(manifest_bytes)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'auth deps')
+    auth_sha = git(repo, 'rev-parse', 'HEAD')
+    git(repo, 'push', '-q', 'origin', 'main')
+    make_admission(tmp_path / 'adm_auth', auth_sha)
+    out_auth = tmp_path / 'out_auth'
+    receipt = build.prepare(repo, tmp_path / 'adm_auth', out_auth, live_sha)
+    packet = json.loads((out_auth / 'deployment-build-packet.json').read_bytes())
+
+    expected_dep = {
+        'authorization': auth_str,
+        'manifest_sha256': admission.sha(manifest_bytes),
+        'changes': {'fastapi': ['0.121.0', '0.137.2'], 'mako': ['1.3.11', '1.4.2'], 'typing-inspection': [None, '0.4.5']},
+    }
+    assert receipt['dependency_release'] == expected_dep
+    assert packet['dependency_release'] == expected_dep
+

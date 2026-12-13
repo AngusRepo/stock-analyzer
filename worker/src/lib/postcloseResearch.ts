@@ -22,6 +22,8 @@ export async function verifyServingOnlyCallback(env: Bindings, day: string, runI
   try {return `${tradeDate}T${postcloseDispatchTwTime()}:00+08:00`} catch {return undefined}
 }
 
+export const POSTCLOSE_DISPATCH_TIMEOUT_MS = 240_000
+
 type Dispatch = {status: string; run_id?: string; run_date?: string; reason?: string; observed_state?: string}
 /** 14:20 scheduler task: dispatch sealed morning research, then queue the existing post-pipeline owner. */
 export async function runPostcloseResearch(env: Bindings, tradeDate: string) {
@@ -29,7 +31,7 @@ export async function runPostcloseResearch(env: Bindings, tradeDate: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate) || paperExecutionNow()<Date.parse(tradeDate+'T13:30:00+08:00'))
     throw new Error('postclose_research_before_close')
   const result=await controllerJson<{trade_date: string; status: string; results: Dispatch[]}>(env,'/pipeline/v2/premarket-postclose',
-    {method:'POST',headers:opsCorrelationHeaders(),jsonBody:{trade_date:tradeDate}})
+    {method:'POST',headers:opsCorrelationHeaders(),jsonBody:{trade_date:tradeDate},timeoutMs:POSTCLOSE_DISPATCH_TIMEOUT_MS})
   if (result.trade_date!==tradeDate || !Array.isArray(result.results)) throw new Error('postclose_dispatch_receipt_invalid')
   const errors: string[]=[]
   for (const item of result.results) {

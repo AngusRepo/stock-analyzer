@@ -12,7 +12,13 @@ import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDeci
 import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
-import { DAILY_REPORT_RETIRED_DESIGN_DISABLED, LINUCB_RETIRED_DESIGN_DISABLED, OBSIDIAN_RETIRED_DESIGN_DISABLED, R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
+import {
+  DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+  LINUCB_RETIRED_DESIGN_DISABLED,
+  META_LEARNING_RETIRED_DESIGN_DISABLED,
+  OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  R33_MONTHLY_PROMOTION_DESIGN_DISABLED,
+} from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
 import { runAllocatorEvFeatureSnapshotBackfill } from './controllerResearchWorkflows'
 import {
@@ -201,6 +207,7 @@ const RETIRED_DESIGN_DISABLED_TOKEN = {
   linucb_retired: LINUCB_RETIRED_DESIGN_DISABLED,
   obsidian_retired: OBSIDIAN_RETIRED_DESIGN_DISABLED,
   daily_report_retired: DAILY_REPORT_RETIRED_DESIGN_DISABLED,
+  meta_learning_retired: META_LEARNING_RETIRED_DESIGN_DISABLED,
 } as const
 
 async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: string,
@@ -784,7 +791,7 @@ export const POST_VERIFY_MAX_HOPS = POST_VERIFY_HEAVY_TASKS.length * 2
  * ga-shadow-daily (its active challenger fails every day on the 9/10 corporate gap). No later task reads their
  * effects, so an unknown remote outcome never leaves an UNCERTAIN receipt blocking strategy-learning. */
 export const POST_CLOSE_LIVE_EFFECT_TASKS: readonly string[] = ['paper-intraday-cache-clear',
-  'paper-active-postmarket', 'meta-learning-shadow']
+  'paper-active-postmarket']
 
 export async function runPostVerifyCallbackChain(
   env: Bindings,
@@ -986,10 +993,8 @@ export async function runPostVerifyCallbackChain(
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))
   // Obsidian sync retired (Wei 12/2, FG-11g): no controller call; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired'))
-  results.push(await liveTask('meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask(env, ctx, productionEligible), {
-    critical: false,
-    timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
-  }))
+  // Meta-learning shadow retired (Wei 12/13, board#656): stop daily enqueue, retain code & history; skip receipt settles the optional stage in every scope.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'meta-learning-shadow', 'meta_learning_retired'))
   results.push(await liveTask('ga-shadow-daily', env => enqueueGaOptimizerShadowClosureTask(env, ctx, productionEligible), {
     critical: false,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,

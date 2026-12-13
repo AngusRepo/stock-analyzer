@@ -38,9 +38,8 @@ const postVerifyQueueBlock = updateOrchestrator.slice(
   updateOrchestrator.indexOf("if (msg.type === 'post_verify_chain')"),
   updateOrchestrator.indexOf("if (msg.type === 'allocator_ev_lifecycle_recovery')"),
 )
-const metaShadowBlock = postMarketChain.slice(
-  postMarketChain.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask"),
-  postMarketChain.indexOf("'strategy-learning', env => enqueueStrategyLearningClosureTask"),
+const postVerifyBody = postMarketChain.slice(
+  postMarketChain.indexOf('export async function runPostVerifyCallbackChain'),
 )
 const metaShadowClosureBlock = postMarketChain.slice(
   postMarketChain.indexOf('async function runMetaLearningShadowClosure'),
@@ -253,13 +252,14 @@ assert(
 assert(
   postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')") > 0 &&
     postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired')") <
-    postMarketChain.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask"),
-  'Obsidian sync is retired (12/2): its skip receipt keeps the old slot before neural meta-learning shadow evidence',
+    postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'meta-learning-shadow', 'meta_learning_retired')"),
+  'Obsidian sync is retired (12/2): its skip receipt keeps the old slot before retired meta-learning-shadow',
 )
 assert(
-  postMarketChain.indexOf("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask") <
-    postMarketChain.indexOf("'strategy-learning', env => enqueueStrategyLearningClosureTask"),
-  'Meta-learning evidence must be durably enqueued before strategy-learning closure',
+  postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'meta-learning-shadow', 'meta_learning_retired')") <
+    postMarketChain.indexOf("'strategy-learning', env => enqueueStrategyLearningClosureTask") &&
+    !postVerifyBody.includes('enqueueMetaLearningShadowClosureTask'),
+  'Meta-learning shadow is retired (12/13, board#656): post-verify records a skip receipt in its old slot and never enqueues shadow training',
 )
 assert(
   !postMarketChain.includes("logSkippedHistoricalTask(env, ctx, 'strategy-learning')"),
@@ -296,18 +296,9 @@ assert(
   'Obsidian sync is retired (12/2, FG-11g): the chain records a skip receipt after paper-active postmarket and never calls the controller',
 )
 assert(
-  postMarketChain.includes("{ critical: false }"),
-  'Neural meta-learning shadow evidence must be non-critical for the production post-verify closure',
-)
-assert(
-  metaShadowBlock.includes("'meta-learning-shadow', env => enqueueMetaLearningShadowClosureTask") &&
-    metaShadowBlock.includes('timeoutMs: TASK_EXECUTION_TIMEOUT_MS'),
-  'Neural meta-learning shadow enqueue must be timeout-bounded so it cannot leave post-verify/evening-chain triggered',
-)
-assert(
   postMarketChain.includes("type: 'meta_learning_shadow_closure'") &&
     updateOrchestrator.includes("if (msg.type === 'meta_learning_shadow_closure')"),
-  'Neural meta-learning shadow must run as a durable queue continuation with final scheduler status',
+  'Neural meta-learning shadow code and queue handler remain retained for manual/reversible triggers (Wei 12/13 AQ)',
 )
 assert(
   postMarketChain.includes("'ga-shadow-daily', env => enqueueGaOptimizerShadowClosureTask") &&

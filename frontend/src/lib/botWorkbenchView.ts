@@ -16,7 +16,7 @@ export interface CapitalWaterlineView {
  * 帳戶資金水位條：依持倉市值、可用現金與未交割在途計算比例（以真實 NAV 為分母）。
  * - 未交割為正（應收）：分母 = 持倉市值 + 可用現金 + 未交割應收。
  * - 未交割為負（待付，已包含於帳戶現金並於 NAV 扣除）：現金改列「淨可用現金 = max(0, cash + unsettled)」，
- *   分母 = 持倉市值 + 淨可用現金（等於真實 NAV，與組合風險「總曝險」口徑一致），待付款單獨標註扣抵（pct = 0，不重複加進分母）。
+ *   分母 = 持倉市值 + 淨可用現金（等於即時 NAV；組合風險面板則改以最新 paper 日快照 NAV 為分母），待付款單獨標註扣抵（pct = 0，不重複加進分母）。
  */
 export function computeCapitalWaterline(input: {
   positionValue: number

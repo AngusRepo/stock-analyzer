@@ -40,9 +40,9 @@ export const PORTFOLIO_PRICE_SQL = `
 export const PORTFOLIO_SECTOR_SQL = `
   SELECT symbol, sector FROM stocks WHERE symbol IN (SELECT value FROM json_each(?)) ORDER BY symbol`
 
-/** Latest paper NAV snapshot for an account: the row /drawdown-check plots last (binds: account_id). */
+/** Latest positive paper NAV snapshot for an account: aligned with drawdownFromSnapshots (binds: account_id). */
 export const LATEST_NAV_SNAPSHOT_SQL = `
-  SELECT date, total_value FROM paper_daily_snapshots WHERE account_id = ? ORDER BY date DESC LIMIT 1`
+  SELECT date, total_value FROM paper_daily_snapshots WHERE account_id = ? AND total_value > 0 ORDER BY date DESC LIMIT 1`
 
 export interface NavSnapshot { date: string; total_value: number }
 

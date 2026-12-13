@@ -63,7 +63,7 @@ import { runIntradayCheck } from './lib/paperEntryTasks'
 import { setupMorningPendingBuys } from './lib/pendingBuyOrchestrator'
 import { workerErrorResponse } from './lib/workerErrorResponse'
 
-const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
+export const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 app.onError(workerErrorResponse)
 const adminTriggerRoutes = createAdminTriggerRoutes({
   buildTaskMap: (c: any, schedulerContext) => buildAdminTriggerTaskMap(c, {

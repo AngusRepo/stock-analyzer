@@ -1,12 +1,6 @@
 import { Hono } from 'hono'
-import { readDailyRecommendationPredictions, readStockLatestPredictions } from '../lib/retentionPredictionsReader'
 import { mergeArchivedMarketHistory } from '../lib/retentionMarketReader'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
-import {
-  ARCHIVED_STATUS_LABEL,
-  sanitizeDailyRecommendationAuditFields,
-} from '../lib/retentionArchivedDisplay'
-import { hydratePredictionRows } from '../lib/predictionsRunContract'
 import { loadPrimaryFinLabIndustries } from '../lib/finlabTaxonomy'
 
 // ── 安全的 ID 解析（parseInt NaN 防護）─────────────────────────────────────
@@ -143,29 +137,11 @@ function buildBrokerTopFlowsCard(
 }
 
 import type { Bindings, Variables } from '../types'
-import { authMiddleware, adminMiddleware } from '../lib/auth'
-import { withCache, TTL } from '../lib/cache'
+import { authMiddleware, adminMiddleware, requireAdminOrServiceToken } from '../lib/auth'
 import { rateLimitMiddleware } from '../lib/rateLimit'
-import {
-  appendUniqueWatchPoint,
-  buildMarketStructureWatchPoint,
-  buildMlVoteSummary,
-  buildMlVoteWatchPoint,
-  parsePredictionForecastData,
-  resolveMlVoteSummary,
-} from '../lib/recommendationContext'
-import { computeAndStoreIndicators } from '../lib/technicalIndicators'
-import { loadLatestStockFinancialSnapshot, loadStockFinancialRows, loadStockMonthlyRevenueRows } from '../lib/fundamentalData'
+import { loadStockFinancialRows } from '../lib/fundamentalData'
 
 const stocks = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-
-// ─── GET /api/stocks  →  list all active stocks ───────────────────────────────
-stocks.get('/', async (c) => {
-  const { results } = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT * FROM stocks WHERE in_current_watchlist=1 ORDER BY symbol'
-  ).all()
-  return c.json(results)
-})
 
 // ─── GET /api/stocks/search?q=xxx ────────────────────────────────────────────
 // D1 rejects a LIKE pattern over 50 bytes (#651): '%' + q + '%' must stay within it, so q gets 48 bytes.
@@ -183,10 +159,12 @@ stocks.get('/search', async (c) => {
 })
 
 // ─── GET /api/stocks/daily-bars?symbols=2330,2317&days=45&limit=20 ───────────
-// 交易室盤前 20 日 K 線：一次帶多檔，symbol 走 stocks 唯一索引、價格走 idx_prices_stock_date，
+// 交易室盤前 20 日 K 線（BotDashboard admin 頁專用）：一次帶多檔，symbol 走 stocks 唯一索引、價格走 idx_prices_stock_date，
 // 取代逐檔 search（LIKE 全表掃）＋prices。只讀近期熱資料，不合併封存。
 const DAILY_BARS_MAX_SYMBOLS = 30
 stocks.get('/daily-bars', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
   const symbols = [...new Set(String(c.req.query('symbols') ?? '').split(',').map((s) => s.trim().toUpperCase()).filter((s) => /^[0-9A-Z]{1,10}$/.test(s)))]
   if (!symbols.length) return c.json({ error: '請提供 symbols' }, 400)
   if (symbols.length > DAILY_BARS_MAX_SYMBOLS) return c.json({ error: `symbols 最多 ${DAILY_BARS_MAX_SYMBOLS} 檔` }, 400)
@@ -209,28 +187,6 @@ stocks.get('/daily-bars', async (c) => {
     for (const s of symbols) bars[s] = bars[s].slice(-limit)
   }
   return c.json({ since, bars })
-})
-
-// ─── GET /api/stocks/:id ──────────────────────────────────────────────────────
-stocks.get('/:id', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const row = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(id).first<any>()
-  if (!row) return c.json({ error: '股票不存在' }, 404)
-
-  // 附帶各資料表最新日期（讓前端顯示更新狀態）
-  const [latestPrice, latestChip, latestPred] = await Promise.all([
-    databaseForDataDomain(c.env, 'market').prepare('SELECT date FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 1').bind(id).first<any>(),
-    databaseForDataDomain(c.env, 'market').prepare('SELECT date FROM chip_data    WHERE symbol=? ORDER BY date DESC LIMIT 1').bind(row.symbol).first<any>(),
-    databaseForDataDomain(c.env, 'learning').prepare('SELECT generated_at FROM predictions WHERE stock_id=? ORDER BY generated_at DESC LIMIT 1').bind(id).first<any>(),
-  ])
-
-  return c.json({
-    ...row,
-    latestPriceDate:      latestPrice?.date ?? null,
-    latestChipDate:       latestChip?.date ?? null,
-    latestPredictionDate: latestPred?.generated_at ?? null,
-  })
 })
 
 // ─── POST /api/stocks  →  add stock (admin only) ─────────────────────────────
@@ -275,10 +231,11 @@ stocks.delete('/:id', authMiddleware, adminMiddleware, async (c) => {
 })
 
 // ─── GET /api/stocks/:id/prices?days=365 ─────────────────────────────────────
+export const STOCK_PRICES_MAX_DAYS = 1500
 stocks.get('/:id/prices', async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 365)
+  const days = Math.min(parsePosInt(c.req.query('days'), 365), STOCK_PRICES_MAX_DAYS)
   const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
 
   const { results } = await databaseForDataDomain(c.env, 'market').prepare(
@@ -287,40 +244,11 @@ stocks.get('/:id/prices', async (c) => {
   return c.json(await mergeArchivedMarketHistory(c.env, 'stock_prices', id, since, results ?? []))
 })
 
-// ─── GET /api/stocks/:id/indicators?days=365 ─────────────────────────────────
-stocks.get('/:id/indicators', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 365)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  let { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    'SELECT * FROM technical_indicators WHERE stock_id=? AND date>=? ORDER BY date'
-  ).bind(id, since).all<Record<string, unknown>>()
-
-  results = await mergeArchivedMarketHistory(c.env, 'technical_indicators', id, since, results ?? [])
-
-  // On-demand: 若無指標資料，自動計算（支援興櫃等非 active 股票）
-  if (!results?.length) {
-    try {
-      await computeAndStoreIndicators(databaseForDataDomain(c.env, 'market'), id)
-      const retry = await databaseForDataDomain(c.env, 'market').prepare(
-        'SELECT * FROM technical_indicators WHERE stock_id=? AND date>=? ORDER BY date'
-      ).bind(id, since).all<Record<string, unknown>>()
-      results = retry.results
-    } catch (e) {
-      console.warn(`[Indicators] On-demand compute failed for stock_id=${id}:`, e)
-    }
-  }
-
-  return c.json(results ?? [])
-})
-
 // ─── GET /api/stocks/:id/financials?limit=12 ─────────────────────────────────
-stocks.get('/:id/financials', async (c) => {
+stocks.get('/:id/financials', authMiddleware, async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
-  const limit = parsePosInt(c.req.query('limit'), 12)
+  const limit = Math.min(parsePosInt(c.req.query('limit'), 12), 60)
   const asOfDate = parseIsoDate(c.req.query('asOf'))
 
   const rows = await loadStockFinancialRows(c.env, id, { limit, asOf: asOfDate })
@@ -328,7 +256,7 @@ stocks.get('/:id/financials', async (c) => {
   return c.json(rows)
 })
 
-stocks.get('/:id/card-chip-context', async (c) => {
+stocks.get('/:id/card-chip-context', authMiddleware, async (c) => {
   const id = parseId(c.req.param('id'))
   if (!id) return c.json({ error: '無效 ID' }, 400)
   const asOfDate = parseIsoDate(c.req.query('asOf'))
@@ -389,99 +317,6 @@ stocks.get('/:id/card-chip-context', async (c) => {
     institutional_raw_today: buildInstitutionalRawCard(chipRow),
     broker_top_flows_today: buildBrokerTopFlowsCard(brokerRow, brokerDate, rankRows),
   })
-})
-
-// ─── GET /api/stocks/:id/monthly-revenue?months=12 ──────────────────────────
-stocks.get('/:id/monthly-revenue', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const months = parsePosInt(c.req.query('months'), 12)
-  return c.json(await loadStockMonthlyRevenueRows(c.env, id, { months }))
-})
-
-// ─── GET /api/stocks/:id/chips?days=60 ───────────────────────────────────────
-stocks.get('/:id/chips', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT symbol FROM stocks WHERE id=?').bind(id).first<any>()
-  if (!stock) return c.json({ error: '股票不存在' }, 404)
-  const days = parsePosInt(c.req.query('days'), 60)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    'SELECT * FROM chip_data WHERE symbol=? AND date>=? ORDER BY date'
-  ).bind(stock.symbol, since).all<Record<string, unknown>>()
-  return c.json(await mergeArchivedMarketHistory(c.env, 'chip_data', stock.symbol, since, results ?? []))
-})
-
-// ─── GET /api/stocks/:id/news?days=30 ────────────────────────────────────────
-stocks.get('/:id/news', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 30)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    'SELECT * FROM news WHERE stock_id=? AND published_at>=? ORDER BY published_at DESC LIMIT 50'
-  ).bind(id, since).all<Record<string, unknown>>()
-  return c.json(results)
-})
-
-// ─── GET /api/stocks/:id/predictions ─────────────────────────────────────────
-stocks.get('/:id/predictions', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  return c.json(await hydratePredictionRows(c.env, await readStockLatestPredictions(c.env, id, 10), 'forecast_data'))
-})
-
-// ─── GET /api/stocks/:id/factors ─────────────────────────────────────────────
-stocks.get('/:id/factors', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const row = await databaseForDataDomain(c.env, 'market').prepare(
-    'SELECT * FROM factor_scores WHERE stock_id=? ORDER BY date DESC LIMIT 1'
-  ).bind(id).first()
-  if (!row) {
-    const priceCount = await databaseForDataDomain(c.env, 'market').prepare(
-      'SELECT COUNT(*) as cnt FROM stock_prices WHERE stock_id=?'
-    ).bind(id).first<{ cnt: number }>()
-    return c.json({ empty: true, reason: (priceCount?.cnt ?? 0) < 60
-      ? '歷史價格資料不足 60 筆，無法計算多因子分析'
-      : '此股票尚未納入排程計算，資料待下次排程更新' })
-  }
-  return c.json(row)
-})
-
-// ─── GET /api/stocks/:id/risk?period=1y ──────────────────────────────────────
-stocks.get('/:id/risk', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const period = c.req.query('period') ?? '1y'
-  const row    = await databaseForDataDomain(c.env, 'core').prepare(
-    'SELECT * FROM risk_metrics WHERE stock_id=? AND period=? ORDER BY calculated_at DESC LIMIT 1'
-  ).bind(id, period).first()
-  if (!row) {
-    const priceCount = await databaseForDataDomain(c.env, 'market').prepare(
-      'SELECT COUNT(*) as cnt FROM stock_prices WHERE stock_id=?'
-    ).bind(id).first<{ cnt: number }>()
-    return c.json({ empty: true, reason: (priceCount?.cnt ?? 0) < 60
-      ? '歷史價格資料不足 60 筆，無法計算風險指標'
-      : '此股票尚未納入排程計算，資料待下次排程更新' })
-  }
-  return c.json(row)
-})
-
-// ─── GET /api/stocks/:id/valuations ──────────────────────────────────────────
-stocks.get('/:id/valuations', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(id).first<any>()
-  if (!stock) return c.json({ error: '股票不存在' }, 404)
-
-  const history = await loadStockFinancialRows(c.env, id, { limit: 8 })
-  const current = history[0] ?? null
-
-  return c.json({ stock, current, history })
 })
 
 // ─── POST /api/stocks/:id/refresh (admin only) ────────────────────────────────
@@ -567,130 +402,5 @@ async function fetchAndStoreYahoo(db: D1Database, stock: any): Promise<number> {
     throw e
   }
 }
-
-// ─── GET /api/stocks/:id/margin?days=60 ─────────────────────────────────────
-stocks.get('/:id/margin', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 60)
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    'SELECT date, margin_buy, margin_sell, margin_balance, short_buy, short_sell, short_balance, margin_usage_pct, short_ratio FROM margin_data WHERE stock_id=? ORDER BY date DESC LIMIT ?'
-  ).bind(id, days).all<Record<string, unknown>>()
-  const since = results.length >= days ? String(results.at(-1)?.date) : '0000-01-01'
-  const merged = await mergeArchivedMarketHistory(c.env, 'margin_data', id, since, results ?? [])
-  const fields = ['date', 'margin_buy', 'margin_sell', 'margin_balance', 'short_buy', 'short_sell', 'short_balance', 'margin_usage_pct', 'short_ratio']
-  return c.json(merged.reverse().slice(0, days).map(row => Object.fromEntries(fields.map(key => [key, row[key]]))))
-})
-
-// ─── GET /api/stocks/:id/ai-summary ─ 個股 AI 摘要（推薦+tags+籌碼+profile）──
-stocks.get('/:id/ai-summary', async (c) => {
-  const id = parseId(c.req.param('id'))
-  if (!id) return c.json({ error: '無效 ID' }, 400)
-  const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT symbol, name, sector, market FROM stocks WHERE id=?').bind(id).first<any>()
-  if (!stock) return c.json({ error: '股票不存在' }, 404)
-
-  // 平行查詢
-  const [recRow, tagsRows, chipRows, profileRow, finRow] = await Promise.all([
-    // 最新推薦
-    databaseForDataDomain(c.env, 'core').prepare(
-      'SELECT * FROM daily_recommendations WHERE symbol=? ORDER BY date DESC LIMIT 1'
-    ).bind(stock.symbol).first<any>().catch(() => null),
-    // FinLab 正式 taxonomy + StockVision concept overlay
-    databaseForDataDomain(c.env, 'market').prepare(`
-      SELECT tag, weight
-      FROM (
-        SELECT tag, weight,
-               CASE tag_type WHEN 'industry_theme' THEN 0 WHEN 'subindustry' THEN 1 ELSE 2 END AS priority
-          FROM finlab_taxonomy_tags
-         WHERE symbol=?
-           AND ((tag_type='industry' AND source='finlab.security_categories')
-             OR (tag_type IN ('industry_theme','subindustry') AND source='finlab.security_industry_themes'))
-      )
-      ORDER BY priority, weight DESC, tag
-    `).bind(stock.symbol).all<any>().then(r => r.results ?? []).catch(() => []),
-    // 近 5 日法人
-    databaseForDataDomain(c.env, 'market').prepare(`
-      SELECT SUM(foreign_net) as foreign_net,
-             SUM(trust_net) as trust_net,
-             SUM(dealer_net) as dealer_net
-      FROM (
-        SELECT foreign_buy - foreign_sell as foreign_net,
-               trust_buy - trust_sell as trust_net,
-               dealer_buy - dealer_sell as dealer_net
-        FROM chip_data WHERE symbol=? ORDER BY date DESC LIMIT 5
-      )
-    `).bind(stock.symbol).first<any>().catch(() => null),
-    // 公司概況
-    databaseForDataDomain(c.env, 'market').prepare(
-      'SELECT business_desc, key_customers, key_suppliers FROM stock_profiles WHERE symbol=?'
-    ).bind(stock.symbol).first<any>().catch(() => null),
-    // 最新財報
-    loadLatestStockFinancialSnapshot(c.env, id).catch(() => null),
-  ])
-
-  let recommendation = recRow
-  if (recRow) {
-    const audit = sanitizeDailyRecommendationAuditFields(recRow)
-    const cleanRecRow = audit.archived ? { ...recRow, ...audit.sanitized } : recRow
-    // Same hot queries as before; a recommendation date older than the predictions hot window
-    // reads its R2 archive (no archive read for a hot date). A failed archive read is reported as
-    // predictions_status='unavailable' instead of an empty, normal-looking vote summary.
-    let predictionsStatus: 'ok' | 'unavailable' = 'ok'
-    let predictionsError: string | null = null
-    const { ensembleRows, perModelRows: perModel } = await readDailyRecommendationPredictions(
-      c.env, databaseForDataDomain(c.env, 'learning'), recRow.date, [id],
-    ).catch((error: unknown) => {
-      predictionsStatus = 'unavailable'
-      predictionsError = error instanceof Error ? error.message : String(error)
-      return { ensembleRows: { results: [] as any[] }, perModelRows: { results: [] as any[] } }
-    })
-    const ensembleRow = ensembleRows.results[0] ?? null
-    // A compact row whose run contract cannot be read is unavailable, not an empty alpha context.
-    if (ensembleRow) await hydratePredictionRows(c.env, [ensembleRow], 'forecast_data', { onError: (message) => {
-      predictionsStatus = 'unavailable'
-      predictionsError = message
-    } })
-    const perModelRows = perModel.results
-    const forecastData = parsePredictionForecastData(ensembleRow?.forecast_data) ?? {}
-    const mlVoteSummary = resolveMlVoteSummary(cleanRecRow.ml_vote_summary, buildMlVoteSummary(forecastData, perModelRows))
-    const watchPoints = (() => {
-      try {
-        return JSON.parse(cleanRecRow.watch_points ?? '[]')
-      } catch {
-        return []
-      }
-    })()
-    const marketWatchPoint = buildMarketStructureWatchPoint(forecastData.alpha_context)
-    const mlWatchPoint = buildMlVoteWatchPoint(mlVoteSummary)
-    const enrichedWatchPoints = appendUniqueWatchPoint(
-      appendUniqueWatchPoint(Array.isArray(watchPoints) ? watchPoints : [], marketWatchPoint),
-      mlWatchPoint,
-    )
-    recommendation = {
-      ...cleanRecRow,
-      prediction_forecast_data: ensembleRow?.forecast_data ?? null,
-      alpha_context: forecastData.alpha_context ?? null,
-      alpha_allocation: forecastData.alpha_allocation ?? null,
-      ml_vote_summary: mlVoteSummary,
-      watch_points: enrichedWatchPoints,
-      predictions_status: predictionsStatus,
-      ...(predictionsError ? { predictions_error: predictionsError } : {}),
-      ...(audit.archived ? { archived: true, status_label: ARCHIVED_STATUS_LABEL } : {}),
-    }
-  }
-
-  return c.json({
-    symbol: stock.symbol,
-    name: stock.name,
-    sector: stock.sector,
-    market: stock.market,
-    recommendation,
-    tags: tagsRows,
-    chip5d: chipRows,
-    profile: profileRow,
-    financials: finRow,
-  })
-})
 
 export { stocks }

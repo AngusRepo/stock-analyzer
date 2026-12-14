@@ -448,7 +448,115 @@ def test_report_cli_gcs_uses_single_stream_gcloud_storage_cat(monkeypatch, tmp_p
         ["gcloud", "storage", "cat", "gs://test-bucket/run-x/prep/cleaning_report_batch_2.json"],
         ["gcloud", "storage", "cat", "gs://test-bucket/run-x/prep/cleaning_report_batch_10.json"],
     ]
-    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    report_text = (tmp_path / "report.json").read_text(encoding="utf-8")
+    md_text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "test-bucket" not in report_text
+    assert "test-bucket" not in md_text
+    report = json.loads(report_text)
+    assert report["prefix"] == "gs://<bucket>/run-x"
     assert report["batch_count"] == 2
     assert report["fields"]["foreign_net"]["rows"] == 8
     assert report["fields"]["foreign_net"]["observed"] == 2
+
+
+def test_prep_universal_batch_survives_chip_coverage_struct_error_byte_identical(monkeypatch):
+    """F1: malformed struct value in a chip column raises in coverage but MUST NOT fail prep."""
+    days = _trading_days(90)
+    warmup = 10
+    # broker_count as dict (struct) succeeds in build_feature_matrix but raises InvalidOperationError
+    # inside chip_source_coverage; prep must catch it, record errors=1, and produce byte-identical npz.
+    bad_chips = [
+        {"date": days[0], "foreign_net": 100.0, "broker_count": {"unexpected": 1}},
+        {"date": days[20], "foreign_net": 150.0, "broker_count": {"unexpected": 2}},
+    ]
+    good_chips = [{"date": days[i], "foreign_net": float(i), "margin_balance": 1000.0 + i} for i in range(0, len(days), 2)]
+
+    # Confirm the raw fixture genuinely raises InvalidOperationError in chip_source_coverage.
+    with pytest.raises(Exception) as exc_info:
+        chip_source_coverage(days[warmup:], bad_chips, {}, market="TW", pit_lags={})
+    assert type(exc_info.value).__name__ == "InvalidOperationError"
+
+    payloads = [
+        {"stock_id": 1, "symbol": "2330", "market": "TW", "prices": _prices(days, 100.0), "chips": bad_chips},
+        {"stock_id": 2, "symbol": "2317", "market": "TW", "prices": _prices(days, 80.0), "chips": good_chips},
+    ]
+
+    def _run(disable_coverage: bool) -> MemoryBucket:
+        bucket = MemoryBucket()
+        monkeypatch.setattr(universal_training, "_get_bucket", lambda: bucket)
+        if disable_coverage:
+            monkeypatch.setattr(universal_training, "chip_source_coverage", lambda *args, **kwargs: {})
+        req = universal_training.UniversalPrepRequest(
+            payloads=json.loads(json.dumps(payloads)),
+            gcs_prefix="chip-cov-err",
+            batch_index=0,
+            feature_warmup_rows=warmup,
+        )
+        universal_training.prep_universal_batch(req)
+        return bucket
+
+    bucket_real = _run(disable_coverage=False)
+    bucket_noop = _run(disable_coverage=True)
+
+    npz_key = "chip-cov-err/prep/batch_0.npz"
+    fn_key = "chip-cov-err/prep/feature_names.json"
+    rep_key = "chip-cov-err/prep/cleaning_report_batch_0.json"
+
+    assert bucket_real.files[npz_key] == bucket_noop.files[npz_key]
+    assert bucket_real.files[fn_key] == bucket_noop.files[fn_key]
+
+    report_real = json.loads(bucket_real.files[rep_key])
+    report_noop = json.loads(bucket_noop.files[rep_key])
+    cov = report_real.pop("chip_source_coverage")
+    report_noop.pop("chip_source_coverage")
+    assert report_real == report_noop
+
+    assert cov["errors"] == 1
+    assert cov["error_types"] == {"InvalidOperationError": 1}
+    # Stock 2's coverage is still preserved.
+    assert cov["fields"]["foreign_net"]["rows"] == len(days) - warmup
+
+
+def test_report_redacts_bucket_name_and_aggregates_coverage_errors(monkeypatch, tmp_path):
+    """S4 + F1: bucket name is never leaked into report.json or report.md; coverage errors aggregate."""
+    tool = _load_report_tool()
+    days = _trading_days(5)
+    cov_ok = chip_source_coverage(days, [{"date": days[0], "foreign_net": 1.0}], {}, market="TW", pit_lags={})
+    merged_with_err = merge_chip_source_coverage(
+        [cov_ok, {"error": "InvalidOperationError"}, {"error": "ValueError"}]
+    )
+    assert merged_with_err["errors"] == 2
+    assert merged_with_err["error_types"] == {"InvalidOperationError": 1, "ValueError": 1}
+
+    secret_bucket = "private-prod-models-bucket-999"
+    batch0 = json.dumps({"chip_source_coverage": merged_with_err})
+    batch1 = json.dumps({"quality_status": "source_checks_passed"})  # missing chip_source_coverage
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["gcloud", "storage", "ls"]:
+            stdout = (
+                f"gs://{secret_bucket}/monthly-202701/prep/cleaning_report_batch_0.json\n"
+                f"gs://{secret_bucket}/monthly-202701/prep/cleaning_report_batch_1.json\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd[:3] == ["gcloud", "storage", "cat"]:
+            body = batch0 if cmd[3].endswith("_0.json") else batch1
+            return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(tool.subprocess, "run", fake_run)
+    rc = tool.main(["--prefix", f"gs://{secret_bucket}/monthly-202701", "--out-dir", str(tmp_path)])
+    assert rc == 0
+
+    report_raw = (tmp_path / "report.json").read_text(encoding="utf-8")
+    md_raw = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert secret_bucket not in report_raw
+    assert secret_bucket not in md_raw
+
+    report = json.loads(report_raw)
+    assert report["prefix"] == "gs://<bucket>/monthly-202701"
+    assert report["batches_missing_coverage"] == ["gs://<bucket>/monthly-202701/prep/cleaning_report_batch_1.json"]
+    assert report["errors"] == 2
+    assert report["error_types"] == {"InvalidOperationError": 1, "ValueError": 1}
+    assert "Coverage computation errors (non-fatal)" in md_raw
+    assert "InvalidOperationError=1" in md_raw

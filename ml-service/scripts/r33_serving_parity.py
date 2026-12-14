@@ -536,7 +536,7 @@ def main() -> int:
         "ml-service/modal_app.py:1996-1998 adds pit_feature_sources to the TimeXer GPU input only when the request "
         "carries timexer_pit_feature_sources, which the controller sends only with a ready PIT TimeXer source "
         "(daily_pipeline_v2._pit_feature_source_sets); otherwise the GPU stage input is unchanged.")
-    variants = ("ml-service/app/universal_training.py:1005-1006 returns prep_universal_batch(req) when req.pit_variants "
+    variants = ("ml-service/app/universal_training.py:1008-1009 returns prep_universal_batch(req) when req.pit_variants "
                 "is empty (default [], probe prep_pit_variants_none); deadline is read only for variants "
                 "(modal_app.py:2464-2484). The controller sends pit_variants only when a served TimeXer artifact "
                 "records a PIT version (ml-controller/services/pit_daily_sources.required_versions).")

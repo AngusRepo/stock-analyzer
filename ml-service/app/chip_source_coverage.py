@@ -286,10 +286,27 @@ def merge_chip_source_coverage(
     fields = _empty_fields(pit_lags)
     by_date_acc: dict[str, dict[str, list[int]]] = {col: {} for col in BY_DATE_FIELDS}
     no_chip_market_rows = 0
+    errors = 0
+    error_types: dict[str, int] = {}
 
     for item in items:
         if not isinstance(item, Mapping) or not item:
             continue
+        err_name = item.get("error")
+        if isinstance(err_name, str) and err_name.strip():
+            key = err_name.strip()
+            errors += 1
+            error_types[key] = error_types.get(key, 0) + 1
+            continue
+        item_errors = int(item.get("errors") or 0)
+        if item_errors > 0:
+            errors += item_errors
+        item_error_types = item.get("error_types")
+        if isinstance(item_error_types, Mapping):
+            for etype, ecnt in item_error_types.items():
+                if isinstance(etype, str) and etype.strip() and int(ecnt or 0) > 0:
+                    key = etype.strip()
+                    error_types[key] = error_types.get(key, 0) + int(ecnt)
         no_chip_market_rows += int(item.get("no_chip_market_rows") or 0)
         item_fields = item.get("fields")
         if isinstance(item_fields, Mapping):
@@ -336,4 +353,6 @@ def merge_chip_source_coverage(
             for col in BY_DATE_FIELDS
         },
         "no_chip_market_rows": no_chip_market_rows,
+        "errors": errors,
+        "error_types": {k: error_types[k] for k in sorted(error_types)},
     }

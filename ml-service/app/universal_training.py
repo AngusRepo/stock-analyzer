@@ -813,15 +813,15 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
             if req.feature_warmup_rows:
                 # ret252/52w windows are undefined (safe-div zero) before this many rows.
                 df = df.slice(req.feature_warmup_rows)
-            chip_coverage_items.append(
-                chip_source_coverage(
-                    df["_date"].to_list(),
-                    chips_input,
-                    me.get("per_stock_ts") or {},
-                    market=market_upper,
-                    pit_lags=pit_lags,
+            try:
+                chip_coverage_items.append(
+                    chip_source_coverage(
+                        df["_date"].to_list(), chips_input, me.get("per_stock_ts") or {},
+                        market=market_upper, pit_lags=pit_lags,
+                    )
                 )
-            )
+            except Exception as exc:
+                chip_coverage_items.append({"error": type(exc).__name__})
             all_dfs.append(df)
             seq_record = build_sequence_record(
                 symbol=str(payload.get("symbol") or payload.get("stock_id") or ""),

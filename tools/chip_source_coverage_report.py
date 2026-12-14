@@ -161,6 +161,11 @@ def _worst_dates(series: Mapping[str, Sequence[int]], limit: int) -> list[dict[s
     return [{k: v for k, v in row.items() if k != "_missing_rows"} for row in rows[: max(0, limit)]]
 
 
+def redact_gcs_bucket(label: str) -> str:
+    """Redact bucket name from `gs://<bucket>/...` paths for safe public reporting."""
+    return re.sub(r"^gs://[^/]+", "gs://<bucket>", label.strip())
+
+
 def aggregate_cleaning_reports(
     batch_reports: Iterable[tuple[str, Mapping[str, Any]]],
     *,
@@ -180,6 +185,8 @@ def aggregate_cleaning_reports(
     }
     by_date_acc: dict[str, dict[str, list[int]]] = {col: {} for col in BY_DATE_FIELDS}
     no_chip_market_rows = 0
+    errors = 0
+    error_types: dict[str, int] = {}
     batch_count = 0
     batches_with_coverage = 0
     batches_missing_coverage: list[str] = []
@@ -187,18 +194,26 @@ def aggregate_cleaning_reports(
 
     for label, report in batch_reports:
         batch_count += 1
+        safe_label = redact_gcs_bucket(str(label))
         if not isinstance(report, Mapping):
-            batches_missing_coverage.append(label)
+            batches_missing_coverage.append(safe_label)
             continue
         pit_ver = report.get("pit_contract_version")
         if isinstance(pit_ver, str) and pit_ver.strip():
             pit_versions.add(pit_ver.strip())
         cov = report.get("chip_source_coverage")
         if not isinstance(cov, Mapping) or not cov:
-            batches_missing_coverage.append(label)
+            batches_missing_coverage.append(safe_label)
             continue
         batches_with_coverage += 1
         no_chip_market_rows += int(cov.get("no_chip_market_rows") or 0)
+        errors += int(cov.get("errors") or 0)
+        src_err_types = cov.get("error_types")
+        if isinstance(src_err_types, Mapping):
+            for etype, ecnt in src_err_types.items():
+                if isinstance(etype, str) and etype.strip() and int(ecnt or 0) > 0:
+                    key = etype.strip()
+                    error_types[key] = error_types.get(key, 0) + int(ecnt)
 
         src_fields = cov.get("fields")
         if isinstance(src_fields, Mapping):
@@ -266,12 +281,14 @@ def aggregate_cleaning_reports(
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "source_schema_version": SOURCE_SCHEMA_VERSION,
-        "prefix": source_label,
+        "prefix": redact_gcs_bucket(source_label),
         "batch_count": batch_count,
         "batches_with_coverage": batches_with_coverage,
         "batches_missing_coverage": batches_missing_coverage,
         "pit_contract_versions": sorted(pit_versions),
         "no_chip_market_rows": no_chip_market_rows,
+        "errors": errors,
+        "error_types": {k: error_types[k] for k in sorted(error_types)},
         "fields": fields_summary,
         "worst_dates": {
             col: _worst_dates(by_date_acc[col], worst_n)
@@ -299,6 +316,12 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     missing_batches = report.get("batches_missing_coverage") or []
     if missing_batches:
         lines.append(f"- **Batches missing `chip_source_coverage`**: `{len(missing_batches)}`")
+    cov_errors = int(report.get("errors") or 0)
+    if cov_errors > 0:
+        err_types = report.get("error_types") or {}
+        err_detail = ", ".join(f"{k}={v}" for k, v in sorted(err_types.items()))
+        suffix = f" ({err_detail})" if err_detail else ""
+        lines.append(f"- **Coverage computation errors (non-fatal)**: `{cov_errors}`{suffix}")
 
     lagged = [
         col

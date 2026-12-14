@@ -28,10 +28,67 @@ assert.doesNotMatch(rewardConsumer, /\bSTRATEGY_FORMAL_LABELER_VERSION\b/)
 assert.doesNotMatch(rewardConsumer, /\bSTRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION\b/)
 
 const strategySpec = fs.readFileSync('src/lib/strategySpec.ts', 'utf8')
-assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v3-regime-veto-counterfactual-v1'/)
+assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_VERSION = 'strategy-labeler-v4-neutral-sentiment-v1'/)
+assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_PRIOR_VERSION = 'strategy-labeler-v3-regime-veto-counterfactual-v1'/)
 assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_LEGACY_VERSION = 'strategy-labeler-v2-revenue-pit-fuse-v1'/)
 assert.match(strategySpec, /STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION =[\s\S]*'strategy-decision-log-pit-reconstruction-v7-revenue-pit-fuse-v1'/)
-assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_VERSIONS = \[[\s\S]*STRATEGY_FORMAL_LABELER_VERSION,[\s\S]*STRATEGY_FORMAL_LABELER_LEGACY_VERSION,[\s\S]*STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION/)
+assert.match(strategySpec, /STRATEGY_FORMAL_LABELER_VERSIONS = \[[\s\S]*STRATEGY_FORMAL_LABELER_VERSION,[\s\S]*STRATEGY_FORMAL_LABELER_PRIOR_VERSION,[\s\S]*STRATEGY_FORMAL_LABELER_LEGACY_VERSION,[\s\S]*STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION/)
+
+// Board #232 PR-A: every non-producer consumer referencing STRATEGY_FORMAL_LABELER_VERSION
+// must also accept STRATEGY_FORMAL_LABELER_PRIOR_VERSION (v3) or STRATEGY_FORMAL_LABELER_VERSIONS
+// so pre-deploy v3 matrices inside the mature window remain accepted without triggering mass rebuilds.
+const historicalScreener = fs.readFileSync('src/lib/historicalScreenerArtifactEvidence.ts', 'utf8')
+for (const [name, source] of Object.entries({
+  ...sources,
+  learning,
+  selectionReferenceEvidence,
+  historicalScreener,
+})) {
+  if (/\bSTRATEGY_FORMAL_LABELER_VERSION\b/.test(source)) {
+    assert(
+      /\bSTRATEGY_FORMAL_LABELER_PRIOR_VERSION\b/.test(source) || /\bSTRATEGY_FORMAL_LABELER_VERSIONS\b/.test(source),
+      `${name} references STRATEGY_FORMAL_LABELER_VERSION and must also accept PRIOR or VERSIONS`,
+    )
+  }
+}
+
+// Also scan every production source file under src/lib and src/routes (excluding strategySpec definition
+// and multiStrategyPleRouter producer alias) so no VERSION-only consumer can slip through.
+for (const dir of ['src/lib', 'src/routes']) {
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !f.endsWith('.testSupport.ts'))) {
+    if (file === 'strategySpec.ts' || file === 'multiStrategyPleRouter.ts') continue
+    const content = fs.readFileSync(`${dir}/${file}`, 'utf8')
+    if (/\bSTRATEGY_FORMAL_LABELER_VERSION\b/.test(content)) {
+      assert(
+        /\bSTRATEGY_FORMAL_LABELER_PRIOR_VERSION\b/.test(content) || /\bSTRATEGY_FORMAL_LABELER_VERSIONS\b/.test(content),
+        `${dir}/${file} references STRATEGY_FORMAL_LABELER_VERSION without PRIOR or VERSIONS`,
+      )
+    }
+  }
+}
+
+// V5 selector SQL in strategyLearning.ts must explicitly include PRIOR alongside VERSION, LEGACY, RECONSTRUCTION.
+assert.match(
+  learning,
+  /mr\.labeler_version IN \(\s*'\$\{STRATEGY_FORMAL_LABELER_VERSION\}',\s*'\$\{STRATEGY_FORMAL_LABELER_PRIOR_VERSION\}',\s*'\$\{STRATEGY_FORMAL_LABELER_LEGACY_VERSION\}',\s*'\$\{STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION\}'\s*\)/,
+  'strategyLearning.ts V5 selector SQL must include STRATEGY_FORMAL_LABELER_PRIOR_VERSION',
+)
+// Every SQL query in eveningChainEvidenceClosure.ts & matureSelectionEvidenceRecovery.ts binding VERSION must also bind PRIOR.
+assert.equal(
+  (sources.closure.match(/STRATEGY_FORMAL_LABELER_VERSION,\s*\n\s*STRATEGY_FORMAL_LABELER_PRIOR_VERSION,\s*\n\s*STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION/g) ?? []).length,
+  4,
+  'eveningChainEvidenceClosure.ts must bind PRIOR alongside VERSION in all 4 SQL queries',
+)
+assert.match(
+  sources.recovery,
+  /mr\.reference_contract_version=\? AND mr\.labeler_version IN \(\?, \?, \?\)/,
+  'matureSelectionEvidenceRecovery.ts must expand current-contract labeler IN clause to 3 placeholders',
+)
+assert.match(
+  sources.recovery,
+  /STRATEGY_FORMAL_LABELER_VERSION,\s*\n\s*STRATEGY_FORMAL_LABELER_PRIOR_VERSION,\s*\n\s*STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION/,
+  'matureSelectionEvidenceRecovery.ts must bind PRIOR alongside VERSION',
+)
 
 for (const [name, source] of Object.entries(sources)) {
   if (name === 'eligibility' || name === 'adminRoute') {

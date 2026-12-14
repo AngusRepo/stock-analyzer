@@ -26,7 +26,7 @@ import { DEFAULT_STRATEGY_SPECS } from './strategySpec'
 // alpha_context per row.
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const COMPAT = buildStrategyFormalMatureCompatibilitySql('mr')
-const [V4_REF, V4_LAB, PIT_LAB, V3_REF, V3_LAB] = COMPAT.binds
+const [V4_REF, V4_LAB, _PRIOR_LAB, PIT_LAB, V3_REF, V3_LAB] = COMPAT.binds
 const day = (n: number) => new Date(Date.UTC(2026, 6, 1 + n)).toISOString().slice(0, 10)
 const AS_OF = day(40)
 const SYMBOLS = 120

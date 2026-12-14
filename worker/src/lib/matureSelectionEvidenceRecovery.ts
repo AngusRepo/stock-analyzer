@@ -17,6 +17,7 @@ import {
 } from './selectionReferenceEvidence'
 import {
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
 } from './strategySpec'
@@ -244,7 +245,7 @@ async function loadCoverageRows(
             ON t.signal_date=mr.signal_date
            AND t.producer_run_id=mr.producer_run_id
          WHERE mr.status='ready' AND (
-           (mr.reference_contract_version=? AND mr.labeler_version IN (?, ?))
+           (mr.reference_contract_version=? AND mr.labeler_version IN (?, ?, ?))
            OR
            (mr.reference_contract_version=? AND mr.labeler_version IN (?, ?))
          )
@@ -334,6 +335,7 @@ async function loadCoverageRows(
       ...binds,
       SELECTION_REFERENCE_CONTRACT_VERSION,
       STRATEGY_FORMAL_LABELER_VERSION,
+      STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
       STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
       SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
       STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
@@ -384,6 +386,7 @@ const VERIFIED_HEADS_CONTRACT = [
   COVERAGE_LOGIC_VERSION,
   SELECTION_REFERENCE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
   SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION,
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,

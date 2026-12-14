@@ -28,7 +28,7 @@ class FakeD1 {
         if (normalized.includes('FROM canonical_run_heads')) return { results: this.heads }
         if (normalized.includes('WITH target_heads(signal_date, producer_run_id)')) {
           const pairs: Array<[string, string]> = []
-          const heads = (args.length - 10) / 2 // ten contract binds follow the head pairs
+          const heads = (args.length - 11) / 2 // eleven contract binds follow the head pairs
           for (let index = 0; index < heads; index += 1) pairs.push([String(args[index * 2]), String(args[index * 2 + 1])])
           this.scanned.push(pairs.map(([date]) => date))
           if (this.failOnCall && this.scanned.length === this.failOnCall) throw new Error('boom')

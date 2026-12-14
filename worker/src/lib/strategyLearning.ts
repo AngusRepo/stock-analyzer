@@ -6,6 +6,7 @@ import { buildStrategyReadinessWeights, strategyWeightEvidenceReady,
 import {
   DEFAULT_STRATEGY_SPECS,
   STRATEGY_FORMAL_LABELER_LEGACY_VERSION,
+  STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   STRATEGY_FORMAL_LABELER_VERSION,
   STRATEGY_FORMAL_LABELER_VERSIONS,
   STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION,
@@ -4656,6 +4657,7 @@ export async function listHistoricalStrategyEvidenceV5Dates(
        WHEN NOT (
            mr.labeler_version IN (
              '${STRATEGY_FORMAL_LABELER_VERSION}',
+             '${STRATEGY_FORMAL_LABELER_PRIOR_VERSION}',
              '${STRATEGY_FORMAL_LABELER_LEGACY_VERSION}',
              '${STRATEGY_FORMAL_RECONSTRUCTION_LABELER_VERSION}'
            )

@@ -1231,7 +1231,7 @@ async function runAllocatorEvLifecycleDate(
     && (postPipelineStage?.status !== 'running' || stageLeaseLive)
     && Number.isFinite(stageAgeMs)
     && stageAgeMs >= 0
-    && stageAgeMs < POST_PIPELINE_WAITING_STALE_GRACE_MS
+    && stageAgeMs < 15 * 60_000
   const postVerifyReached = lifecycle && ['replay_pending_maturity', 'replay_enqueued', 'replay_complete'].includes(lifecycle.state)
   const postPipelineReached = lifecycle
     && [

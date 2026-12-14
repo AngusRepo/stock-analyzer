@@ -114,4 +114,36 @@ void (async () => {
   assert(response.status === 200, `historical boundary route failed: ${response.status}`)
   const body = await response.json() as any
   assert(marketReads === 1 && body.boundary.nextSessionDate === '2026-07-15', 'route must consume the formal Market calendar')
+
+  // Former dated paper recovery (2026-10-15 -> 2026-10-16 after open) must no longer bypass the boundary.
+  const checksum = 'a'.repeat(64)
+  const legacyAdmission = {
+    approved: true, scope: 'paper', business_date: '2026-10-08',
+    configuration: {
+      native_execution_policy: {
+        variables: {
+          PAPER_DAILY_PLAN_OWNER: 'premarket_once_v1',
+          LIVE_EXECUTION_CLIENT_ENABLED: '0',
+          LIVE_EXECUTION_SUBMIT_GUARD_ENABLED: '0',
+        },
+      },
+      trading_config: { l4Distribution: { artifact: { model_checksum: checksum } } },
+    },
+  }
+  const legacyTrading = { l4Distribution: { scope: 'paper', artifact: { model_checksum: checksum } } }
+  const oct16Db = {
+    prepare: () => ({ bind: () => ({ first: async () => ({ next_session_date: '2026-10-16' }) }) }),
+  } as unknown as D1Database
+  const oct16Kv = {
+    get: async (key: string) => key === 'ml:active8:paper_admission:v1' ? legacyAdmission
+      : key === 'trading:config' ? legacyTrading : null,
+  } as unknown as KVNamespace
+  const oct16Decision = await historicalLearningLineageDecision(
+    oct16Db, oct16Kv, 'pipeline', '2026-10-15', Date.parse('2026-10-16T12:00:00+08:00'),
+  )
+  assert(!oct16Decision.allowed, '2026-10-16 post-open historical write must remain closed')
+  assert(
+    oct16Decision.reason === 'next_executable_session_opened_use_snapshot_only_repair',
+    `expected standard post-open rejection, got ${oct16Decision.reason}`,
+  )
 })().catch(error => { console.error(error); process.exitCode = 1 })

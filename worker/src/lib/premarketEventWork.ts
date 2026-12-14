@@ -6,8 +6,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { fetchAndStoreUSLeading, isReadyUSSignal } from './usLeading'
 import { readCurrentNewsReport, runDailyNewsAnalysis } from './newsAnalyst'
 import { getPrevTradingDay } from './paperMarketData'
-import { recoverPaperMorningSetup, materializePaperPendingDecision } from './paperMorningRecovery'
-import { afterClosePaperRecovery } from './afterClosePaperRecovery'
+import { recoverPaperMorningSetup } from './paperMorningRecovery'
 import { loadPendingBuySnapshot, replacePendingBuyState } from './pendingBuyStore'
 import { readPremarketNoEntryDay } from './l1NoNewEntriesDay'
 import { reconcilePendingBuyDebates, setupMorningPendingBuys } from './pendingBuyOrchestrator'
@@ -44,7 +43,7 @@ const defaultDependencies = {
   readPremarketNoEntryDay,recordNoEntryPendingRun,
   singlePlanContext,dispatchSinglePlan,finalizeSinglePlan,ensurePaperCorporateSource,
   contextIdentity, fetchAndStoreUSLeading, runDailyNewsAnalysis, getPrevTradingDay,
-  recoverPaperMorningSetup, materializePaperPendingDecision, afterClosePaperRecovery, loadPendingBuySnapshot, reconcilePendingBuyDebates,
+  recoverPaperMorningSetup, loadPendingBuySnapshot, reconcilePendingBuyDebates,
   setupMorningPendingBuys, flushL4Replans, readL4PortfolioPlan, getTradingConfig, loadHeldSymbols, prewarmBoardLotOrderbooks, prewarmOddLotOrderbooks,
   warmup: async (env: Bindings): Promise<unknown> => {
     const result = await (await import('./cronOrchestrator')).runPreMarketWarmup(env,'setup')
@@ -141,11 +140,6 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       const warmup = await deps.warmup(env)
       await guard()
       if(dailyPlanOwner(env)) {
-        if (deps.afterClosePaperRecovery(env,date,input)) {
-          return {next:'allocate',followups:['market-health'],receipt:{...input,warmup,
-            accounting_status:date==='2026-10-12'?'deferred_after_close':'deferred_missing_preopen_source',
-            execution_status:date==='2026-10-12'?'outside_trading_window':'requires_accounting_reconciliation'}}
-        }
         await deps.ensurePaperCorporateSource(env,date); await deps.settle(env)
         return {next:'allocate',followups:['market-health'],receipt:{...input,warmup}}
       }
@@ -161,11 +155,7 @@ export function premarketWork(env: Bindings, date: string, overrides: Partial<ty
       }
       const planId=await deps.dispatchSinglePlan(env,input)
       await guard()
-      if (deps.afterClosePaperRecovery(env,date,input)) {
-        await deps.materializePaperPendingDecision(env,date)
-      } else {
-        await deps.recoverPaperMorningSetup(env,date,deps.settle)
-      }
+      await deps.recoverPaperMorningSetup(env,date,deps.settle)
       return {next:'publish:0',receipt:{...input,plan_id:planId}}
     }
     const round = Number(stage.split(':')[1])

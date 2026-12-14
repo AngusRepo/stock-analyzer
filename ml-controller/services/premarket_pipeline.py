@@ -189,44 +189,13 @@ def load_state(receipt, *, client=None, postwrite_only=False):
 def validate_context(receipt, context, *, now=None, read_holiday=None):
     now=now or datetime.now(timezone.utc)
     tw=now.astimezone(timezone(timedelta(hours=8)))
-    # Wei's one-day realtime-paper recovery keeps the actual capture time.
-    paper_recovery = (enabled() and receipt.get('run_date') == '2026-10-08'
-        and context.get('trade_date') == tw.date().isoformat() == '2026-10-12')
-    # Oct 13 paper recovery remains valid for this date; preopen is the target.
-    opening_recovery = (enabled() and receipt.get('run_date') == '2026-10-12'
-        and context.get('trade_date') == tw.date().isoformat() == '2026-10-13')
-    # Dated Paper recoveries preserve the actual context clock. Oct 16 also
-    # permits a fresh same-day context after 08:45, as explicitly authorized.
-    late_recovery = (enabled() and (receipt.get('run_date'), context.get('trade_date')) in {
-        ('2026-10-13', '2026-10-14'), ('2026-10-15', '2026-10-16')}
-        and context.get('trade_date') == tw.date().isoformat())
-    # Wei authorized this exact frozen Paper run beyond 08:45 on Oct 19.
-    # Preserve its real context clock; do not grant prospective NAV credit.
-    if (enabled() and receipt.get('run_date') == '2026-10-16'
-            and receipt.get('run_id') == 'pipeline-dispatch:2026-10-16:5c19f0c8-ef02-4969-bd23-a00b8a36ee1d'
-            and receipt.get('checksum') == 'b615a618a7c12d5a91680600f686c177dd699d9f54b07590ca3b48df9863cb70'
-            and context.get('checksum') == '3f3e593d6ccfef26deae8b32ab346f7f2b2da8f87c3b9a78dfd0c7145c93fc34'
-            and context.get('trade_date') == tw.date().isoformat() == '2026-10-19'):
-        late_recovery = True
-    if context.get('trade_date')!=tw.date().isoformat() or ((tw.hour,tw.minute)>=(8,45) and not (paper_recovery or opening_recovery or late_recovery)):
+    if context.get('trade_date')!=tw.date().isoformat() or (tw.hour,tw.minute)>=(8,45):
         raise ValueError('premarket_allocation_cutoff')
     if receipt['run_date']>=context['trade_date']:raise ValueError('premarket_signal_date_invalid')
     cutoff=datetime.fromisoformat(context['cutoff'].replace('Z','+00:00'))
     if cutoff.tzinfo is None or cutoff>now:raise ValueError('premarket_context_stale')
-    captured_tw=cutoff.astimezone(timezone(timedelta(hours=8)))
-    late_recovery = (late_recovery and captured_tw.date()==tw.date()
-        and ((6,45)<=(captured_tw.hour,captured_tw.minute)<(8,45)
-             or (tw.date().isoformat()=='2026-10-16' and now-cutoff<=timedelta(minutes=120))))
-    if tw.date().isoformat() in {'2026-10-14','2026-10-16'} and (tw.hour,tw.minute)>=(8,45) and not late_recovery:
-        raise ValueError('premarket_allocation_cutoff')
-    # The explicitly authorized Oct 12 after-close paper backfill retains its
-    # original capture for this day. It cannot open another day's allocation,
-    # alter source freshness at capture, or grant an execution window.
-    after_close_recovery=(paper_recovery and captured_tw.date()==tw.date()
-        and (captured_tw.hour,captured_tw.minute)>=(13,30) and (tw.hour,tw.minute)>=(13,30))
     # Context can freeze at 06:45; the independent 08:45 cutoff remains strict.
-    max_age_minutes = 105 if (paper_recovery or opening_recovery) else 120
-    if now-cutoff>timedelta(minutes=max_age_minutes) and not (after_close_recovery or late_recovery):raise ValueError('premarket_context_stale')
+    if now-cutoff>timedelta(minutes=120):raise ValueError('premarket_context_stale')
     if context['checksum']!=worker_digest({k:v for k,v in context.items() if k!='checksum'}):raise ValueError('premarket_context_checksum')
     # Same calendar owner as the Worker chain (weekend + holiday:YYYY-MM-DD KV).
     # A closed day or a non-adjacent seal would write immutable claims that the
@@ -366,52 +335,6 @@ def record_nonretryable_inputs(state, result, *, client=None):
            'context_checksum':context['checksum'],'reason':'frozen_atomic_inputs_failed'}
     b=bucket(client)
     immutable(b.blob(prefix(receipt['run_date'],receipt['run_id'])+'/nonretryable-inputs.json'),json_bytes(value))
-
-def save_historical_exclusion(state, receipt, *, client=None):
-    from services.historical_atomic_exclusion import valid
-    collection={**state['paired_nav_collection'],'status':'historical_not_prospective','historical_exclusion':receipt}
-    if not valid(collection):raise ValueError('paired_nav_invalid_historical_exclusion')
-    immutable(bucket(client).blob(prefix(state['run_date'],state['producer_run_id'])+'/historical-atomic-exclusion.json'),json_bytes(receipt))
-
-def dispatch_terminal_reconciliation(receipt,context,*,jobs_client,client=None):
-    """One explicit receipt-only continuation; normal failure fence stays held."""
-    now=datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=8)))
-    if not enabled() or (receipt['run_date'],context.get('trade_date'),now.date().isoformat())!=('2026-10-15','2026-10-16','2026-10-16'):
-        raise ValueError('premarket_terminal_reconciliation_scope_invalid')
-    b=bucket(client);p=prefix(receipt['run_date'],receipt['run_id'])
-    if receipt!=read_seal(receipt['run_date'],receipt['run_id'],client=client):raise ValueError('premarket_seal_mismatch')
-    raw=json_bytes({'receipt':receipt,'context':context})
-    if b.blob(p+'/morning-input.json').download_as_bytes()!=raw:raise ValueError('premarket_terminal_reconciliation_input_changed')
-    for name in SERVING_PHASES:
-        if not b.blob(p+'/phases/'+name+'.json.gz').exists():raise ValueError('premarket_terminal_reconciliation_incomplete')
-    fence=json.loads(b.blob(p+'/nonretryable-inputs.json').download_as_bytes())
-    from services.historical_atomic_exclusion import ERRORS
-    if (fence.get('run_id')!=receipt['run_id'] or fence.get('l3_checksum')!=receipt['checksum']
-        or fence.get('context_checksum')!=context['checksum'] or set(fence.get('original_error','').split('; '))!=ERRORS
-        or fence.get('reason')!='frozen_historical_atomic_comparison_not_retryable'):
-        raise ValueError('premarket_terminal_reconciliation_fence_invalid')
-    # Check the original context at its capture clock; no phase may execute.
-    validate_context(receipt,context,now=datetime.fromisoformat(context['cutoff'].replace('Z','+00:00'))+timedelta(seconds=1))
-    claim=b.blob(p+'/terminal-reconciliation.json')
-    identity={'input_checksum':hashlib.sha256(raw).hexdigest(),'run_id':receipt['run_id'],'run_date':receipt['run_date']}
-    required={'PIPELINE_PREMARKET_COMPLETED_ONLY':'1','PIPELINE_PREMARKET_INPUT_GCS_URI':f'gs://{b.name}/{p}/morning-input.json'}
-    try:claim.upload_from_string(json_bytes({**identity,'status':'dispatching'}),if_generation_match=0)
-    except PreconditionFailed:
-        old=json.loads(claim.download_as_bytes())
-        if any(old.get(k)!=v for k,v in identity.items()):raise ValueError('premarket_terminal_reconciliation_identity_changed')
-        observed=jobs_client.pipeline_execution_status(run_date=receipt['run_date'],run_id=receipt['run_id'],
-            execution_name=old.get('execution_name',''),required_env=required)
-        if old.get('execution_name'):return {**old,'observed_state':observed.get('state')}
-        if not observed.get('execution_name'):return {**old,'status':'reconciliation_required','reason':'premarket_dispatch_outcome_unknown'}
-        result={**identity,'status':'dispatched','execution_name':observed['execution_name']}
-        claim.reload();claim.upload_from_string(json_bytes(result),if_generation_match=claim.generation);return result
-    execution=jobs_client.run_job(env_overrides={**required,'PIPELINE_PREMARKET_RESUME_MODE':'1',
-        'PIPELINE_MODAL_CONTINUATION_MODE':'0','PIPELINE_SNAPSHOT_RECOVERY_MODE':'0',
-        'PIPELINE_INPUT_CONTINUATION_MODE':'0','PIPELINE_SAVED_L2_RESUME_MODE':'0',
-        'PIPELINE_RUN_DATE':receipt['run_date'],'PIPELINE_PARENT_RUN_ID':receipt['run_id']},
-        reject_if_running=True,expected_source_sha=os.environ.get('STOCKVISION_SOURCE_SHA'))
-    result={**identity,'status':'dispatched','execution_name':execution.execution_name}
-    claim.reload();claim.upload_from_string(json_bytes(result),if_generation_match=claim.generation);return result
 
 from services.paired_nav_read_cache import verified_reads_async
 

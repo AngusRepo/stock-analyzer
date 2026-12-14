@@ -58,34 +58,26 @@ def test_historical_pipeline_rejects_after_open_and_unverified_boundary(monkeypa
         assert_canonical_window_open("2026-09-22", now=now)
 
 
-@pytest.mark.parametrize('change', [None, 'scope', 'session', 'reason', 'allowed', 'owner', 'day', 'signal'])
-@pytest.mark.parametrize('signal,trade', [('2026-10-12','2026-10-13'),('2026-10-13','2026-10-14'),('2026-10-15','2026-10-16')])
-def test_dated_paper_recovery_requires_exact_worker_boundary(monkeypatch, change, signal, trade):
+@pytest.mark.parametrize('signal,trade', [
+    ('2026-10-08', '2026-10-12'),
+    ('2026-10-12', '2026-10-13'),
+    ('2026-10-13', '2026-10-14'),
+    ('2026-10-15', '2026-10-16'),
+])
+def test_legacy_authorized_paper_recovery_reasons_are_rejected(monkeypatch, signal, trade):
     monkeypatch.setenv('STOCKVISION_WORKER_URL', 'https://worker.example')
     monkeypatch.setenv('STOCKVISION_AUTH_TOKEN', 'test-token')
     monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER', 'premarket_once_v1')
-    day = signal
-    now = datetime.fromisoformat(trade+'T23:59:00+08:00')
-    boundary = dict(signalDate=day, allowed=True, scope='paper', nextSessionDate=trade,
-                    reason='authorized_paper_recovery_'+trade.replace('-',''))
-    if change == 'scope': boundary['scope'] = 'live'
-    if change == 'session': boundary['nextSessionDate'] = (now+timedelta(days=1)).date().isoformat()
-    if change == 'reason': boundary['reason'] = 'authorized_paper_recovery_20261012'
-    if change == 'allowed': boundary['allowed'] = False
-    if change == 'owner': monkeypatch.setenv('PIPELINE_DAILY_PLAN_OWNER', 'other')
-    if change == 'day': now += timedelta(days=1)
-    if change == 'signal': day = boundary['signalDate'] = '2026-10-09'
+    now = datetime.fromisoformat(trade + 'T23:59:00+08:00')
+    reason = 'authorized_paper_recovery_' + trade.replace('-', '')
+    boundary = dict(signalDate=signal, allowed=True, scope='paper', nextSessionDate=trade, reason=reason)
     class WorkerResponse:
         status_code = 200
         def json(self):
             return dict(schema_version='historical-learning-lineage-boundary-v1',
                         calendar_owner='worker.schedulerPolicy.nextTwTradingDate', boundary=boundary)
-    invoke = lambda: assert_canonical_window_open(day, now=now, http_get=lambda *a, **k: WorkerResponse())
-    if change:
-        with pytest.raises(RuntimeError, match='pipeline_canonical_window_closed'):
-            invoke()
-    else:
-        invoke()
+    with pytest.raises(RuntimeError, match=f'pipeline_canonical_window_closed:{reason}'):
+        assert_canonical_window_open(signal, now=now, http_get=lambda *a, **k: WorkerResponse())
 
 
 @pytest.mark.parametrize("node_name", [

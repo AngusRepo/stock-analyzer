@@ -118,8 +118,7 @@ export async function resolveEveningChainRunAuthority(
     nowMs,
   )
   const crossMidnightCarryover = queuedTaipeiDate !== input.businessDate
-    && (boundary.reason === 'pre_next_session_open_historical_write_window'
-      || (boundary.reason === 'authorized_paper_recovery_20261012' && boundary.scope === 'paper'))
+    && boundary.reason === 'pre_next_session_open_historical_write_window'
   const allowed = boundary.allowed
     && (queuedTaipeiDate === input.businessDate || crossMidnightCarryover)
   const liveEffects = allowed
@@ -130,7 +129,7 @@ export async function resolveEveningChainRunAuthority(
   return {
     allowed,
     runScope: allowed ? 'live_canonical' : 'historical_replay',
-    reason: boundary.scope === 'paper' ? boundary.reason : allowed && crossMidnightCarryover
+    reason: allowed && crossMidnightCarryover
       ? 'canonical_stage_cross_midnight_before_next_session_open'
       : boundary.reason,
     queuedAt,

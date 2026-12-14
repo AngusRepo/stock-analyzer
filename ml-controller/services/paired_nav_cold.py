@@ -285,6 +285,51 @@ def _row(query, snapshot_id):
     return rows[0] if len(rows) == 1 else None
 
 
+def load_from_locator(*, object_key, checksum, byte_count, snapshot_id, snapshot_kind='allocation_context',
+                      store=None, materialize=True, prefixes=None, source_tag='paper_authority'):
+    """Load and SHA-256 verify a cold payload directly from GCS using an authoritative locator.
+
+    Never touches Learning D1 (`paired_nav_cold_objects_v1`).
+    """
+    store = store or production_store()
+    if store is None:
+        raise RuntimeError('paired_nav_cold_store_unavailable')
+    started = time.monotonic()
+    from services.paired_nav_read_cache import cached_verified_read, cached_verified_file
+    locator_meta = {
+        'source_tag': source_tag,
+        'snapshot_id': snapshot_id,
+        'snapshot_kind': snapshot_kind,
+        'object_key': object_key,
+        'payload_checksum': checksum,
+        'payload_bytes': int(byte_count),
+    }
+    source_key = (source_tag, json.dumps(locator_meta, sort_keys=True))
+    key = (*source_key, materialize, tuple(sorted(prefixes)) if prefixes is not None else None)
+    def read():
+        parsed = []
+        @contextmanager
+        def acquire():
+            if not materialize:
+                with verified_file(store, object_key, checksum, int(byte_count)) as path:
+                    yield path
+                return
+            with _downloaded_file(store, object_key) as path:
+                parsed.append(parse_file(path, prefixes=prefixes,
+                    checksum=checksum, byte_count=int(byte_count)))
+                yield path
+        with cached_verified_file(source_key, acquire) as path:
+            if not materialize:
+                return True
+            return parsed[0] if parsed else parse_file(path, prefixes=prefixes)
+    cacheable = (prefixes is not None or int(byte_count) <= 16 * 1024 * 1024
+                 or (snapshot_kind != 'allocation_context' and int(byte_count) <= 128 * 1024 * 1024))
+    result = cached_verified_read(key, read) if cacheable else read()
+    logging.getLogger(__name__).info('[NavColdRead] source=%s snapshot=%s bytes=%s projection=%s seconds=%.2f',
+        source_tag, snapshot_id, byte_count, 'inventory' if prefixes else 'full', time.monotonic() - started)
+    return result
+
+
 def load(query, manifest, store=None, *, materialize=True, prefixes=None):
     if not available(query):
         return None
@@ -329,44 +374,97 @@ def load(query, manifest, store=None, *, materialize=True, prefixes=None):
     return result
 
 
-def seal(*, query, writer, snapshot_id, payload, store, stamp, packed_payload=None):
-    from services.paired_nav_journal import _write, encode
-    if not available(query):
-        raise RuntimeError('paired_nav_cold_migration_0048_missing')
+def upload_and_prepare_cold(*, snapshot_id, payload, store, stamp, packed_payload=None):
+    """Upload gzipped payload to GCS with hold + readback verification; prepare Learning view/receipt records.
+
+    Separated from Learning D1 writes (Card #200 N1) so authoritative Paper manifests
+    can commit and Learning cold projection writes can defer to GCS outbox on D1 failure.
+    """
+    from services.paired_nav_journal import encode
     view = view_for(payload)
     raw_view = encode(view) if view is not None else ''
     if len(raw_view.encode('utf-8')) > VIEW_LIMIT:
         raise RuntimeError('paired_nav_cold_view_too_large')
-    def publish(bundle):
+    def publish_gcs(bundle):
         path, checksum, size, part_count = bundle
-        old = _row(query, snapshot_id)
-        if old and old['payload_checksum'] != checksum:
-            raise RuntimeError('paired_nav_cold_immutable_conflict')
         started = time.monotonic()
         key = store.put(path, checksum)
-        logging.getLogger(__name__).info("[NavColdSeal] phase=upload_and_hold seconds=%.3f",time.monotonic()-started)
+        logging.getLogger(__name__).info("[NavColdSeal] phase=upload_and_hold seconds=%.3f", time.monotonic() - started)
         with verified_file(store, key, checksum, size):
             pass
-        started = time.monotonic()
         chunks = [raw_view[i:i + 20000] for i in range(0, len(raw_view), 20000)]
         view_checksum = hashlib.sha256(raw_view.encode('utf-8')).hexdigest()
-        for start in range(0, len(chunks), 10):
-            _write(writer, [('INSERT OR IGNORE INTO paired_nav_cold_views_v1(snapshot_id,part_no,payload_text) VALUES(?,?,?)',
-                [snapshot_id, i, chunks[i]]) for i in range(start, min(start + 10, len(chunks)))])
-        rows = query('SELECT part_no,payload_text FROM paired_nav_cold_views_v1 WHERE snapshot_id=? ORDER BY part_no', [snapshot_id])
-        if [r['part_no'] for r in rows] != list(range(len(chunks))) or ''.join(r['payload_text'] for r in rows) != raw_view:
-            raise RuntimeError('paired_nav_cold_view_readback_failed')
-        columns = ('snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,'
-            'view_kind,view_checksum,view_part_count,verified_at,retain_until')
-        values = [snapshot_id, checksum, key, size, part_count,
-            'opb_context_v1' if payload['snapshot_kind'] == 'allocation_context' else 'allocation_proof_v1' if payload['snapshot_kind'] == 'allocation_pair' else 'full' if view is not None else 'none',
-            view_checksum, len(chunks), stamp.isoformat(), (stamp + timedelta(days=COLD_DAYS)).isoformat()]
-        _write(writer, [(f'INSERT OR IGNORE INTO {TABLE}({columns}) VALUES({",".join("?" for _ in values)})', values)])
-        row = _row(query, snapshot_id)
-        if not row or any(row[k] != v for k, v in zip(columns.split(',')[:8], values[:8])):
-            raise RuntimeError('paired_nav_cold_receipt_readback_failed')
-        logging.getLogger(__name__).info("[NavColdSeal] phase=d1_view_receipt seconds=%.3f",time.monotonic()-started)
-        return row
+        view_kind = (
+            'opb_context_v1' if payload['snapshot_kind'] == 'allocation_context'
+            else 'allocation_proof_v1' if payload['snapshot_kind'] == 'allocation_pair'
+            else 'full' if view is not None
+            else 'none'
+        )
+        cold_receipt = {
+            'snapshot_id': snapshot_id,
+            'payload_checksum': checksum,
+            'object_key': key,
+            'payload_bytes': size,
+            'original_part_count': part_count,
+            'view_kind': view_kind,
+            'view_checksum': view_checksum,
+            'view_part_count': len(chunks),
+            'verified_at': stamp.isoformat(),
+            'retain_until': (stamp + timedelta(days=COLD_DAYS)).isoformat(),
+        }
+        return cold_receipt, chunks
+    if packed_payload is not None:
+        return publish_gcs(packed_payload)
+    with packed(_canonical(payload)) as bundle:
+        return publish_gcs(bundle)
+
+
+def write_cold_projection(*, query, writer, cold_receipt, view_chunks):
+    """Write Learning `paired_nav_cold_views_v1` and `paired_nav_cold_objects_v1` projection rows + readback."""
+    from services.paired_nav_journal import _write
+    if not available(query):
+        raise RuntimeError('paired_nav_cold_migration_0048_missing')
+    snapshot_id = cold_receipt['snapshot_id']
+    old = _row(query, snapshot_id)
+    if old and old['payload_checksum'] != cold_receipt['payload_checksum']:
+        raise RuntimeError('paired_nav_cold_immutable_conflict')
+    started = time.monotonic()
+    raw_view = ''.join(view_chunks)
+    for start in range(0, len(view_chunks), 10):
+        _write(writer, [(
+            'INSERT INTO paired_nav_cold_views_v1(snapshot_id,part_no,payload_text) '
+            'VALUES(?,?,?) ON CONFLICT(snapshot_id,part_no) DO NOTHING',
+            [snapshot_id, i, view_chunks[i]],
+        ) for i in range(start, min(start + 10, len(view_chunks)))])
+    rows = query('SELECT part_no,payload_text FROM paired_nav_cold_views_v1 WHERE snapshot_id=? ORDER BY part_no', [snapshot_id])
+    if [r['part_no'] for r in rows] != list(range(len(view_chunks))) or ''.join(r['payload_text'] for r in rows) != raw_view:
+        raise RuntimeError('paired_nav_cold_view_readback_failed')
+    columns = ('snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,'
+        'view_kind,view_checksum,view_part_count,verified_at,retain_until')
+    values = [cold_receipt[k] for k in columns.split(',')]
+    _write(writer, [(
+        f'INSERT INTO {TABLE}({columns}) VALUES({",".join("?" for _ in values)}) '
+        'ON CONFLICT(snapshot_id) DO NOTHING',
+        values,
+    )])
+    row = _row(query, snapshot_id)
+    if not row or any(row[k] != v for k, v in zip(columns.split(',')[:8], values[:8])):
+        raise RuntimeError('paired_nav_cold_receipt_readback_failed')
+    logging.getLogger(__name__).info("[NavColdSeal] phase=d1_view_receipt seconds=%.3f", time.monotonic() - started)
+    return row
+
+
+def seal(*, query, writer, snapshot_id, payload, store, stamp, packed_payload=None):
+    if not available(query):
+        raise RuntimeError('paired_nav_cold_migration_0048_missing')
+    def publish(bundle):
+        old = _row(query, snapshot_id)
+        if old and old['payload_checksum'] != bundle[1]:
+            raise RuntimeError('paired_nav_cold_immutable_conflict')
+        cold_receipt, chunks = upload_and_prepare_cold(
+            snapshot_id=snapshot_id, payload=payload, store=store, stamp=stamp, packed_payload=bundle)
+        return write_cold_projection(
+            query=query, writer=writer, cold_receipt=cold_receipt, view_chunks=chunks)
     if packed_payload is not None:
         return publish(packed_payload)
     with packed(_canonical(payload)) as bundle:

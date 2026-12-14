@@ -415,9 +415,18 @@ def dispatch_terminal_reconciliation(receipt,context,*,jobs_client,client=None):
 
 from services.paired_nav_read_cache import verified_reads_async
 
+def _resolve_publication_paper_query(client, paper_query):
+    if paper_query is not None:
+        return paper_query
+    if client is None:
+        from services.d1_domain_client import D1DataDomain, client_for_domain
+        return client_for_domain(D1DataDomain.PAPER).query
+    return None
+
+
 @verified_reads_async
 @artifact_reads
-async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, serving_only=False, postclose_only=False):
+async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, serving_only=False, postclose_only=False, paper_query=None):
     b=bucket(client);root='gs://'+b.name+'/'
     if not input_uri.startswith(root):raise ValueError('premarket_input_bucket_mismatch')
     body=json.loads(b.blob(input_uri[len(root):]).download_as_bytes());receipt,context=body['receipt'],body['context']
@@ -529,7 +538,7 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
         state['premarket_execution_scope']='postclose'
     if completed and nodes[completed-1].__name__ == 'node_write_d1' and not postclose_only:
         from services.premarket_publication import record
-        record(state,client=client)
+        record(state,client=client,paper_query=_resolve_publication_paper_query(client,paper_query))
     for node in nodes[completed:]:
         if not (postwrite_only or postclose_only):validate_context(receipt,context,read_holiday=read_holiday)
         key=p+'/phases/'+node.__name__+'.json.gz'; blob=b.blob(key)
@@ -574,7 +583,7 @@ async def resume(input_uri, *, nodes, merge, client=None, postwrite_only=False, 
                     immutable(blob,raw,'application/gzip')
                 if node.__name__ == 'node_write_d1':
                     from services.premarket_publication import record
-                    record(state,client=client)
+                    record(state,client=client,paper_query=_resolve_publication_paper_query(client,paper_query))
         except Exception as exc:
             claim.reload()
             claim.upload_from_string(json_bytes({**identity,'status':failed_phase_status(node.__name__,progress,exc)}),

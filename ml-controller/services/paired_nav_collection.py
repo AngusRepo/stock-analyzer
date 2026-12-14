@@ -193,12 +193,29 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
                                risk_capture_source=None,
                                risk_config_reader=None,
                                execution_environment_reader=None,
-                               run_allocation=None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                               run_allocation=None,
+                               paper_query: Query | None = None,
+                               paper_writer: Writer | None = None,
+                               store=None,
+                               outbox_client=None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     from services.recommendation_service import apply_sparse_tangent_allocation
+    from services.paired_nav_journal import read_allocation_context_from_paper
     from services.opb_nav_control import (
         needs_nav_control, capture_nav_control, restore_captured_nav_control, control_scope,
         verify_control_inputs, control_execution,
     )
+
+    def _lookup_existing_allocation_context(identity_id: str):
+        if paper_query is not None and paper_writer is not None:
+            found = paper_query(
+                'SELECT snapshot_id FROM allocation_context_manifests_v1 WHERE snapshot_id=?',
+                [identity_id],
+            )
+            if not found:
+                return found, None
+            return found, read_allocation_context_from_paper(paper_query, identity_id, store=store)['payload']['content']
+        found = query('SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?', [identity_id])
+        return found, (read_snapshot(query, identity_id)['payload']['content'] if found else None)
 
     failure = None
     control_grant, control_parent = None, None
@@ -216,8 +233,7 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
                 raise ValueError('paired_nav_allocator_history_input_mismatch')
         if trading_config.get('l4Distribution') is None and needs_nav_control(trading_config):
             identity = digest(['allocation_context', signal_date, source_run_id])
-            existing = query('SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?', [identity])
-            previous = read_snapshot(query, identity)['payload']['content'] if existing else None
+            existing, previous = _lookup_existing_allocation_context(identity)
             control_parent = identity, existing, previous
             if previous is None:
                 control_context, control_grant = capture_nav_control(query=query,
@@ -270,8 +286,7 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
             extra['opb_control_execution'] = control_result
         if control_parent is None:
             identity = digest(['allocation_context', signal_date, source_run_id])
-            existing = query('SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?', [identity])
-            previous = read_snapshot(query, identity)['payload']['content'] if existing else None
+            existing, previous = _lookup_existing_allocation_context(identity)
         else:
             identity, existing, previous = control_parent
         if previous is None:
@@ -343,9 +358,14 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
                 extra.update(capture_strategy_context(selection=selection,recommendation_context=recommendation_context,
                     signal_date=signal_date,query=query,writer=writer,
                     formal_risk_context=allocator_history_context, capture_source=risk_capture_source,
-                    lookback=allocator_return_history_lookback(trading_config.get('l4Distribution'))))
+                    lookback=allocator_return_history_lookback(trading_config.get('l4Distribution')),
+                    outbox_client=outbox_client))
+        learning_defer_events: list[dict[str, Any]] = []
         receipt = freeze_snapshot(signal_date=signal_date, source_run_id=source_run_id,
-            snapshot_kind='allocation_context', query=query, writer=writer, content={
+            snapshot_kind='allocation_context', query=query, writer=writer,
+            paper_query=paper_query, paper_writer=paper_writer, store=store,
+            outbox_client=outbox_client, learning_defer_sink=learning_defer_events.append,
+            content={
                 **extra,
                 'allocator_source_identity': allocator_source_identity(), 'inputs': inputs,
                 'trading_config': trading_config, 'risk_config': risk_config,
@@ -365,6 +385,7 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
             'opb_control_execution': control_result}
     return output, {'status': 'allocation_context_frozen', 'snapshot_id': receipt['snapshot_id'],
                     **({'opb_control_execution': control_result} if control_result is not None else {}),
+                    **({'learning_projection': learning_defer_events[0]} if learning_defer_events else {}),
                     'prospective': bool(receipt['prospective']), 'nav_maturity_credit': 0,
                     'execution_evidence_status': 'awaiting_paired_execution_owner'}
 

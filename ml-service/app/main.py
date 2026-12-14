@@ -676,7 +676,9 @@ async def regime_train_window(req: WalkForwardHMMTrainRequest, request: Request)
             "train_start": min(req.market_env["history"]),
             "semantic_mapping_version": "emission_direction_vol_v2",
         },
+        digest_source_ref=f"regime_train_window:w{req.window_id}",
     )
+    identity = getattr(detector, "saved_artifact_identity", None) or {}
     return {
         "window_id": req.window_id,
         "gcs_prefix": req.gcs_prefix.rstrip("/"),
@@ -684,6 +686,10 @@ async def regime_train_window(req: WalkForwardHMMTrainRequest, request: Request)
         "regime_map": {str(k): v for k, v in detector.regime_map.items()},
         "history_days": len(feat_mat),
         "saved": saved,
+        "artifact_path": identity.get("artifact_path"),
+        "artifact_generation": identity.get("generation"),
+        "artifact_sha256": identity.get("sha256"),
+        "digest_registration": identity.get("digest_registration"),
     }
 
 

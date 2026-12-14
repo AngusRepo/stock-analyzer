@@ -1327,3 +1327,137 @@ adminWriteRoutes.post('/api/admin/entry-model-v2/replay', async (c) => {
       : 'Entry Model V2 replay report persisted; promotion gate remains evidence-only until explicit production approval.',
   })
 })
+
+const ARTIFACT_DIGEST_PATH_RE = /^walk_forward\/w\d+\/hmm_detector\.joblib$/
+const ARTIFACT_DIGEST_GENERATION_RE = /^[0-9]+$/
+const ARTIFACT_DIGEST_SHA256_RE = /^[0-9a-f]{64}$/
+const ARTIFACT_DIGEST_ALLOWED_KINDS = new Set(['walk_forward_hmm'])
+const ARTIFACT_DIGEST_ALLOWED_REGISTERED_BY = new Set(['modal', 'controller', 'm1c'])
+
+adminWriteRoutes.get('/api/admin/artifact-digests', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  const artifactPath = String(c.req.query('path') ?? '').trim()
+  const generation = String(c.req.query('generation') ?? '').trim()
+  if (!ARTIFACT_DIGEST_PATH_RE.test(artifactPath) || !ARTIFACT_DIGEST_GENERATION_RE.test(generation)) {
+    return c.json({ error: 'invalid_artifact_digest_query' }, 400)
+  }
+
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  const row = await opsDb.prepare(
+    `SELECT sha256, artifact_kind, source_ref, registered_by, created_at
+     FROM artifact_expected_digests_v1
+     WHERE artifact_path = ? AND generation = ?`,
+  ).bind(artifactPath, generation).first<{
+    sha256: string
+    artifact_kind: string
+    source_ref: string
+    registered_by: string
+    created_at: string
+  }>()
+
+  if (!row) {
+    return c.json({ error: 'artifact_digest_not_found' }, 404)
+  }
+  return c.json({
+    sha256: row.sha256,
+    artifact_kind: row.artifact_kind,
+    source_ref: row.source_ref,
+    registered_by: row.registered_by,
+    created_at: row.created_at,
+  }, 200)
+})
+
+adminWriteRoutes.post('/api/admin/artifact-digests', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  let rawBody: unknown
+  try {
+    rawBody = await c.req.json()
+  } catch {
+    return c.json({ error: 'invalid_json_body' }, 400)
+  }
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return c.json({ error: 'invalid_request_body' }, 400)
+  }
+  const body = rawBody as Record<string, unknown>
+
+  const artifactPath = typeof body.artifact_path === 'string' ? body.artifact_path.trim() : ''
+  const generation = typeof body.generation === 'string' ? body.generation.trim() : ''
+  const sha256 = typeof body.sha256 === 'string' ? body.sha256.trim() : ''
+  const artifactKind = typeof body.artifact_kind === 'string' ? body.artifact_kind.trim() : ''
+  const sourceRef = typeof body.source_ref === 'string' ? body.source_ref.trim() : ''
+  const registeredBy = typeof body.registered_by === 'string' ? body.registered_by.trim() : ''
+
+  if (!ARTIFACT_DIGEST_PATH_RE.test(artifactPath)) {
+    return c.json({ error: 'invalid_artifact_path' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_GENERATION_RE.test(generation)) {
+    return c.json({ error: 'invalid_generation' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_SHA256_RE.test(sha256)) {
+    return c.json({ error: 'invalid_sha256' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_ALLOWED_KINDS.has(artifactKind)) {
+    return c.json({ error: 'invalid_artifact_kind' }, 400)
+  }
+  if (!sourceRef || sourceRef.length > 256) {
+    return c.json({ error: 'invalid_source_ref' }, 400)
+  }
+  if (!ARTIFACT_DIGEST_ALLOWED_REGISTERED_BY.has(registeredBy)) {
+    return c.json({ error: 'invalid_registered_by' }, 400)
+  }
+
+  const opsDb = databaseForDataDomain(c.env, 'ops')
+  const inserted = await opsDb.prepare(
+    `INSERT OR IGNORE INTO artifact_expected_digests_v1
+       (artifact_path, generation, sha256, artifact_kind, source_ref, registered_by)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).bind(artifactPath, generation, sha256, artifactKind, sourceRef, registeredBy).run()
+
+  if (Number(inserted.meta?.changes ?? 0) > 0) {
+    return c.json({
+      status: 'created',
+      artifact_path: artifactPath,
+      generation,
+      sha256,
+      artifact_kind: artifactKind,
+      source_ref: sourceRef,
+      registered_by: registeredBy,
+    }, 201)
+  }
+
+  const existing = await opsDb.prepare(
+    `SELECT sha256, artifact_kind, source_ref, registered_by, created_at
+     FROM artifact_expected_digests_v1
+     WHERE artifact_path = ? AND generation = ?`,
+  ).bind(artifactPath, generation).first<{
+    sha256: string
+    artifact_kind: string
+    source_ref: string
+    registered_by: string
+    created_at: string
+  }>()
+
+  if (!existing) {
+    return c.json({ error: 'artifact_digest_persist_failed' }, 500)
+  }
+  if (existing.sha256 === sha256) {
+    return c.json({
+      status: 'exists',
+      artifact_path: artifactPath,
+      generation,
+      sha256: existing.sha256,
+      artifact_kind: existing.artifact_kind,
+      source_ref: existing.source_ref,
+      registered_by: existing.registered_by,
+    }, 200)
+  }
+  return c.json({
+    error: 'artifact_digest_conflict',
+    artifact_path: artifactPath,
+    generation,
+  }, 409)
+})

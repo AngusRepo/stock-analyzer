@@ -170,12 +170,39 @@ async function loadExecutionBlockedSymbols(env: Bindings, tradeDate: string): Pr
   return policy?.hardBlockedSymbols ?? new Set<string>()
 }
 
-interface IntradayTechnicalBaseline {
+export interface IntradayTechnicalBaseline {
   obvTemperature60: number | null
   adaptiveRsiUpper50: number | null
 }
 
-async function batchGetIntradayTechnicalBaselines(
+// D1 caps bound parameters at 100 per query; 90 stock IDs + 1 beforeDate = 91 <= 100.
+export const INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE = 90
+
+export function buildIntradayTechnicalBaselineSql(chunkSize: number): string {
+  if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    throw new RangeError(`invalid_intraday_technical_baseline_chunk_size:${chunkSize}`)
+  }
+  const valueRows = Array.from({ length: chunkSize }, () => '(?)').join(',')
+  return `
+      WITH s(id) AS (VALUES ${valueRows})
+      SELECT ti.stock_id,
+             ti.obv_temperature_60 AS obvTemperature60,
+             ti.adaptive_rsi_upper_50 AS adaptiveRsiUpper50
+        FROM s
+        JOIN technical_indicators ti
+          ON ti.stock_id = s.id
+         AND ti.date = (
+           SELECT t2.date
+             FROM technical_indicators t2
+            WHERE t2.stock_id = s.id
+              AND t2.date < ?
+            ORDER BY t2.date DESC
+            LIMIT 1
+         )
+    `
+}
+
+export async function batchGetIntradayTechnicalBaselines(
   env: Bindings,
   symbols: string[],
   beforeDate: string,
@@ -184,18 +211,12 @@ async function batchGetIntradayTechnicalBaselines(
   const byId = new Map([...identities.values()].map((row) => [Number(row.id), row.symbol]))
   const out = new Map<string, IntradayTechnicalBaseline>()
   const ids = [...byId.keys()]
-  for (let offset = 0; offset < ids.length; offset += 400) {
-    const chunk = ids.slice(offset, offset + 400)
-    const placeholders = chunk.map(() => '?').join(',')
-    const { results } = await databaseForDataDomain(env, 'market').prepare(`
-      SELECT ti.stock_id,
-             ti.obv_temperature_60 AS obvTemperature60,
-             ti.adaptive_rsi_upper_50 AS adaptiveRsiUpper50
-        FROM technical_indicators ti
-       WHERE ti.stock_id IN (${placeholders})
-         AND ti.date < ?
-       ORDER BY ti.stock_id, ti.date DESC
-    `).bind(...chunk, beforeDate).all<any>()
+  for (let offset = 0; offset < ids.length; offset += INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE)
+    const { results } = await databaseForDataDomain(env, 'market')
+      .prepare(buildIntradayTechnicalBaselineSql(chunk.length))
+      .bind(...chunk, beforeDate)
+      .all<any>()
     for (const row of results ?? []) {
       const symbol = byId.get(Number(row.stock_id))
       if (!symbol || out.has(symbol)) continue

@@ -315,7 +315,7 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       ['daily_recommendations', 'skipped', 'target_gate_off'],
     ])
 
-    // 5. All 10 new scheduler jobs in infra/gcp-scheduler-jobs.json are PAUSED.
+    // 5. The 10 PR-1 scheduler jobs stay PAUSED except the two resumed on 2026-12-13.
     const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
     const pr1Jobs = [
       'audit-json-retention-paper-pending', 'audit-json-retention-core',
@@ -324,10 +324,13 @@ test('1.C.5 & design §8: all PR-1 gates default to draft/PAUSED and block every
       'retention-hot-window-drain-market-short', 'retention-hot-window-drain-price-horizon-v2',
       'retention-hot-window-drain-pit-shadow', 'retention-hot-window-drain-learning-hot',
     ]
+    // Resumed in production on 2026-12-13 (Card #631); the manifest drops their PAUSED pin so a full Sync keeps them running.
+    const resumedJobs = new Set(['retention-hot-window-drain-market-broker-rank', 'retention-hot-window-drain-market-theme'])
     for (const id of pr1Jobs) {
       const job = manifest.jobs.find((j: any) => j.id === id)
       assert.ok(job, `missing scheduler job ${id}`)
-      assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
+      if (resumedJobs.has(id)) assert.equal(job.desiredState, undefined, `${id} is resumed and must not be pinned PAUSED`)
+      else assert.equal(job.desiredState, 'PAUSED', `${id} must be PAUSED on deploy`)
     }
   } finally {
     ops.close(); paper.close(); market.close(); core.close(); learning.close()

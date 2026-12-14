@@ -459,14 +459,14 @@ test('D1 preflight retry integrates with real child-process fake wrangler (7403 
   }
 })
 
-test('Worker deploy script routes all 4 D1 preflight probes through runD1Read with shared budget and leaves wrangler deploy unretried', () => {
+test('Worker deploy script routes all 3 D1 preflight probes through runD1Read with shared budget and leaves wrangler deploy unretried', () => {
   const wrapper = readFileSync(new URL('../../../scripts/deploy_worker_with_provenance.mjs', import.meta.url), 'utf8')
-  assert.equal((wrapper.match(/runD1Read\(run, process\.execPath/g) ?? []).length, 4)
+  assert.equal((wrapper.match(/runD1Read\(run, process\.execPath/g) ?? []).length, 3)
   assert.equal((wrapper.match(/\brun\(process\.execPath/g) ?? []).length, 1)
   assert.match(wrapper, /\brun\(process\.execPath, \[\s*wranglerCli, 'deploy', '--strict'/)
   assert.match(wrapper, /timeout:\s*options\.timeoutMs/)
   assert.equal((wrapper.match(/createD1RetryBudget\(\)/g) ?? []).length, 1)
-  assert.equal((wrapper.match(/\{\s*budget:\s*d1RetryBudget\s*\}/g) ?? []).length, 4)
+  assert.equal((wrapper.match(/\{\s*budget:\s*d1RetryBudget\s*\}/g) ?? []).length, 3)
 })
 
 test('Monitoring Worker deploy script routes its D1 schema probe through runD1Read with shared budget and leaves wrangler deploy unretried', () => {

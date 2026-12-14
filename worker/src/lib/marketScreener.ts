@@ -4141,6 +4141,8 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     const { loadPromotedStrategyRouteCalibration } = await import('./strategyRouteCalibration')
     const [strategyPortfolioMetrics, strategySimilarityEvidence, runtimeTeacherEvidence, previousL15SlateLoad, promotedRouteCalibrationLoad] = await Promise.all([
       loadStrategyPortfolioMetricOverrides(databaseForDataDomain(env, 'learning'), {
+        // Intentional (board#658 / Wei 12/13 AQ Q3): L1.5 portfolio metric overrides follow the
+        // actual HMM regime (currentRegime) rather than the hysteresis-smoothed vetoRegime.
         regime: currentRegime,
         marketSegment: 'all',
         asOfDate: endDate,

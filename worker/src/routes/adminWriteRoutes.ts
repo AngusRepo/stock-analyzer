@@ -1327,3 +1327,160 @@ adminWriteRoutes.post('/api/admin/entry-model-v2/replay', async (c) => {
       : 'Entry Model V2 replay report persisted; promotion gate remains evidence-only until explicit production approval.',
   })
 })
+
+adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
+
+  type Body = {
+    signal_dates?: unknown
+    signal_date?: unknown
+    dry_run?: boolean
+    mode?: 'relabel' | 'restore'
+    restore_payload?: import('../lib/strategyNeutralRelabel').NeutralRelabelRestorePayload
+    restore_r2_key?: string
+  }
+  const body = await c.req.json<Body>().catch(() => ({} as Body))
+  const mode = body.mode ?? 'relabel'
+  if (mode !== 'relabel' && mode !== 'restore') {
+    return c.json({ success: false, error: `invalid mode: ${String(mode)}; expected 'relabel' or 'restore'` }, 400)
+  }
+
+  const rawDates = Array.isArray(body.signal_dates)
+    ? body.signal_dates
+    : typeof body.signal_date === 'string' && body.signal_date.trim()
+      ? [body.signal_date]
+      : []
+  const signalDates = [...new Set(rawDates.map((item) => String(item ?? '').trim()).filter(Boolean))]
+  if (!signalDates.length) {
+    return c.json({ success: false, error: 'signal_dates must be a non-empty array of YYYY-MM-DD dates (max 5)' }, 400)
+  }
+  if (signalDates.length > 5) {
+    return c.json({
+      success: false,
+      error: `signal_dates exceeds max 5 per request (received ${signalDates.length})`,
+    }, 400)
+  }
+  if (signalDates.some((date) => !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
+    return c.json({ success: false, error: 'every entry in signal_dates must match YYYY-MM-DD' }, 400)
+  }
+  if (mode === 'restore' && signalDates.length !== 1) {
+    return c.json({ success: false, error: 'restore mode accepts exactly 1 signal_date per request' }, 400)
+  }
+
+  const dryRun = body.dry_run !== false
+  if (!dryRun && c.req.header('X-Confirm-Strategy-Learning') !== 'true') {
+    return c.json({
+      error: 'Strategy neutral-sentiment relabel/restore requires header X-Confirm-Strategy-Learning: true',
+      hint: 'Run dry_run first. Non-dry-run mutates learning strategy_label_matrix_v4, selection_reference_snapshots_v1 labeler, and 0193 strategy_decision_log.',
+    }, 400)
+  }
+
+  const {
+    runStrategyNeutralRelabelForDate,
+    runStrategyNeutralRestoreForDate,
+  } = await import('../lib/strategyNeutralRelabel')
+
+  if (mode === 'restore') {
+    const signalDate = signalDates[0]
+    if (dryRun) {
+      const report = await runStrategyNeutralRestoreForDate(c.env, {
+        signalDate,
+        dryRun: true,
+        restorePayload: body.restore_payload,
+        restoreR2Key: body.restore_r2_key,
+      })
+      return c.json({
+        success: report.ok,
+        mode: 'dry_run',
+        operation: 'restore',
+        signal_dates: signalDates,
+        day: report,
+        note: 'Preview only; no strategy evidence was mutated.',
+      }, report.ok ? 200 : 400)
+    }
+    const runId = `strategy-neutral-restore-${signalDate}-${Date.now().toString(36)}`
+    if (!body.restore_payload && typeof body.restore_r2_key === 'string' && body.restore_r2_key.trim()) {
+      await c.env.UPDATE_QUEUE.sendBatch([{
+        body: {
+          type: 'strategy_neutral_relabel' as const,
+          cursor: 0,
+          triggerTime: signalDate,
+          runId: `${runId}:${signalDate}`,
+          neutralRelabelMode: 'restore' as const,
+          neutralRelabelRestoreR2Key: body.restore_r2_key.trim(),
+        },
+      }])
+      return c.json({
+        success: true,
+        mode: 'queued',
+        operation: 'restore',
+        run_id: runId,
+        queued_dates: signalDates,
+        note: 'Restore job queued on durable owner (1 message = 1 day).',
+      }, 202)
+    }
+    const report = await runStrategyNeutralRestoreForDate(c.env, {
+      signalDate,
+      dryRun: false,
+      runId,
+      restorePayload: body.restore_payload,
+      restoreR2Key: body.restore_r2_key,
+    })
+    return c.json({
+      success: report.ok,
+      mode: 'restored',
+      operation: 'restore',
+      run_id: runId,
+      day: report,
+    }, report.ok ? 200 : 400)
+  }
+
+  if (dryRun) {
+    const days = []
+    for (const signalDate of signalDates) {
+      days.push(await runStrategyNeutralRelabelForDate(c.env, { signalDate, dryRun: true }))
+    }
+    const totals = {
+      days: days.length,
+      ok_days: days.filter((day) => day.ok).length,
+      aborted_days: days.filter((day) => day.aborted).length,
+      chunk_count: days.reduce((sum, day) => sum + day.chunk_count, 0),
+      r2_read_bytes: days.reduce((sum, day) => sum + day.r2_read_bytes, 0),
+      recomputed_cells: days.reduce((sum, day) => sum + day.recomputed_cells, 0),
+      s0193_newly_evaluable: days.reduce((sum, day) => sum + day.s0193_newly_evaluable, 0),
+      s0193_new_hits: days.reduce((sum, day) => sum + day.s0193_new_hits, 0),
+      other_strategy_diffs: days.reduce((sum, day) => sum + day.other_strategy_diffs, 0),
+      selected_symbols_changed: days.reduce((sum, day) => sum + day.selection_delta.selected_symbols_changed, 0),
+      estimated_write_rows: days.reduce((sum, day) => sum + day.estimated_write_rows.total, 0),
+    }
+    return c.json({
+      success: days.every((day) => day.ok),
+      mode: 'dry_run',
+      operation: 'relabel',
+      signal_dates: signalDates,
+      totals,
+      days,
+      note: 'Preview only; no strategy evidence or evening-chain status was mutated.',
+    })
+  }
+
+  const runId = `strategy-neutral-relabel-${signalDates[0]}-${Date.now().toString(36)}`
+  await c.env.UPDATE_QUEUE.sendBatch(signalDates.map((signalDate) => ({
+    body: {
+      type: 'strategy_neutral_relabel' as const,
+      cursor: 0,
+      triggerTime: signalDate,
+      runId: `${runId}:${signalDate}`,
+      neutralRelabelMode: 'relabel' as const,
+    },
+  })))
+  return c.json({
+    success: true,
+    mode: 'queued',
+    operation: 'relabel',
+    run_id: runId,
+    queued_dates: signalDates,
+    note: 'Each signal_date was queued on the durable owner (1 message = 1 day); max 7 relabeled dates per night to stay within V5 drain budget.',
+  }, 202)
+})

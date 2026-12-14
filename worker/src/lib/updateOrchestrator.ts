@@ -4199,6 +4199,34 @@ export async function processUpdateBatch(
     return
   }
 
+  if (msg.type === 'strategy_neutral_relabel') {
+    const signalDate = String(msg.triggerTime ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(signalDate)) {
+      throw new Error(`strategy_neutral_relabel_date_invalid:${signalDate}`)
+    }
+    const mode = msg.neutralRelabelMode === 'restore' ? 'restore' : 'relabel'
+    const {
+      runStrategyNeutralRelabelForDate,
+      runStrategyNeutralRestoreForDate,
+    } = await import('./strategyNeutralRelabel')
+    const report = mode === 'restore'
+      ? await runStrategyNeutralRestoreForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+          restoreR2Key: msg.neutralRelabelRestoreR2Key,
+        })
+      : await runStrategyNeutralRelabelForDate(env, {
+          signalDate,
+          dryRun: false,
+          runId: msg.runId,
+        })
+    if (!report.ok || report.aborted) {
+      throw new Error(`strategy_neutral_relabel_failed:${mode}:${signalDate}:${report.abort_reason ?? 'unknown'}`)
+    }
+    return
+  }
+
   if (msg.type === 'maintenance_backlog_drain') {
     const { processMaintenanceBacklogDrain } = await import('./maintenanceBacklogDrain')
     await processMaintenanceBacklogDrain(env, msg)

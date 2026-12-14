@@ -41,9 +41,6 @@ river>=0.21.0
 # P3#31: SHAP feature attribution for tree models
 # Python 3.11 / NumPy 1.26 compatible; XGBoost uses its native pred_contribs path.
 shap==0.49.1
-# P3#29: RL Shadow Framework
-gymnasium>=0.29.0
-stable-baselines3>=2.3.0
 # P3#28: GNN / GraphSAGE production artifact runtime.
 torch-geometric==2.8.0.post1
 # Maintained-library sequence production adapters.

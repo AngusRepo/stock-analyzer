@@ -1,0 +1,14 @@
+{
+  "schema_version": "controller-dependency-release-v1",
+  "authorization": null,
+  "base": {
+    "requirements_sha256": null,
+    "constraints_sha256": null
+  },
+  "target": {
+    "requirements_sha256": null,
+    "constraints_sha256": null
+  },
+  "changes": {},
+  "advisories": []
+}

@@ -17,11 +17,12 @@ Submit uses --gcs-source-staging-dir (the deploy SA has no project-level storage
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -102,6 +103,119 @@ print(json.dumps({'status':'FULL_BUILD_EXACT_SOURCE_WORKER_DIST_STRICT_WIRE_V3_N
 # Exact tsconfig shape the expected worker-dist set is derived from; any change needs review.
 WORKER_TSCONFIG_SCOPE = dict(include=['src/**/*.ts', 'src/**/*.d.ts'],
                              exclude=['src/**/*.test.ts', 'src/**/*.testSupport.ts'])
+DEPENDENCY_MANIFEST_PATH = 'tools/release/controller_dependency_release.json'
+DEPENDENCY_MANIFEST_SCHEMA = 'controller-dependency-release-v1'
+DEPENDENCY_AUTH_RE = re.compile(r'^wei-go-(\d{8})-[a-z0-9][a-z0-9-]{2,40}$')
+TW = timezone(timedelta(hours=8))
+
+
+def _pep503_name(name: str) -> str:
+    return re.sub(r'[-_.]+', '-', name.strip()).lower()
+
+
+def parse_pinned_packages(raw: bytes, *, strict: bool = True) -> dict[str, str]:
+    """Parse `name[extras]==version` lines (comments/blank lines ignored) with PEP 503 names."""
+    pins: dict[str, str] = {}
+    for line in raw.decode('utf-8').splitlines():
+        stripped = line.split('#', 1)[0].strip()
+        if not stripped:
+            continue
+        spec = stripped.split(';', 1)[0].strip()
+        if '==' not in spec:
+            if strict:
+                raise RuntimeError('dependency_release_changes_mismatch')
+            continue
+        left, version = spec.split('==', 1)
+        pkg = _pep503_name(left.split('[', 1)[0])
+        ver = version.strip()
+        if not pkg or not ver or (pkg in pins and pins[pkg] != ver):
+            raise RuntimeError(
+                'dependency_release_changes_mismatch' if strict else 'dependency_release_requirements_constraints_disagree'
+            )
+        pins[pkg] = ver
+    return pins
+
+
+def compute_constraints_changes(live_con: bytes, commit_con: bytes) -> dict[str, list[str | None]]:
+    """Diff two constraints.txt blobs into `{pep503_name: [from_ver, to_ver]}`."""
+    old = parse_pinned_packages(live_con, strict=True)
+    new = parse_pinned_packages(commit_con, strict=True)
+    return {
+        name: [old.get(name), new.get(name)]
+        for name in sorted(old.keys() | new.keys())
+        if old.get(name) != new.get(name)
+    }
+
+
+def dependency_release_check(
+    live_req: bytes,
+    live_con: bytes | None,
+    commit_req: bytes,
+    commit_con: bytes,
+    manifest_raw: bytes | None,
+    live_image_digest: str,
+    today_tw: str,
+) -> dict | None:
+    """None when the release carries no dependency change (behaviour unchanged).
+    Otherwise the verified manifest summary for the packet; any mismatch raises."""
+    # Rule 1: first full build after E-3 (live commit had no constraints.txt yet).
+    if live_con is None:
+        if live_req != commit_req:
+            raise RuntimeError('dependency_release_not_authorized_by_source_release')
+        if not live_image_digest or live_image_digest.encode() not in commit_con:
+            raise RuntimeError('dependency_constraints_not_read_from_live_image')
+        return None
+    # Rule 2: no dependency change -> unchanged behaviour regardless of manifest presence.
+    if live_req == commit_req and live_con == commit_con:
+        return None
+    # Rule 3: dependency change -> require valid, live-bound, target-bound, diff-bound manifest.
+    if manifest_raw is None:
+        raise RuntimeError('dependency_release_not_authorized_by_source_release')
+    try:
+        manifest = json.loads(manifest_raw)
+    except (ValueError, UnicodeDecodeError):
+        raise RuntimeError('dependency_release_authorization_invalid') from None
+    if not isinstance(manifest, dict):
+        raise RuntimeError('dependency_release_authorization_invalid')
+    auth = manifest.get('authorization')
+    if auth is None:
+        raise RuntimeError('dependency_release_not_authorized_by_source_release')
+    if manifest.get('schema_version') != DEPENDENCY_MANIFEST_SCHEMA or not isinstance(auth, str):
+        raise RuntimeError('dependency_release_authorization_invalid')
+    match = DEPENDENCY_AUTH_RE.fullmatch(auth)
+    if not match:
+        raise RuntimeError('dependency_release_authorization_invalid')
+    try:
+        auth_day = datetime.strptime(match.group(1), '%Y%m%d').date()
+        today_day = date.fromisoformat(today_tw)
+    except ValueError:
+        raise RuntimeError('dependency_release_authorization_invalid') from None
+    if auth_day > today_day:
+        raise RuntimeError('dependency_release_authorization_invalid')
+    base = manifest.get('base')
+    if (not isinstance(base, dict)
+            or base.get('requirements_sha256') != sha(live_req)
+            or base.get('constraints_sha256') != sha(live_con)):
+        raise RuntimeError('dependency_release_base_is_not_live')
+    target = manifest.get('target')
+    if (not isinstance(target, dict)
+            or target.get('requirements_sha256') != sha(commit_req)
+            or target.get('constraints_sha256') != sha(commit_con)):
+        raise RuntimeError('dependency_release_target_mismatch')
+    expected_changes = compute_constraints_changes(live_con, commit_con)
+    declared_changes = manifest.get('changes')
+    if not isinstance(declared_changes, dict) or declared_changes != expected_changes:
+        raise RuntimeError('dependency_release_changes_mismatch')
+    req_pins = parse_pinned_packages(commit_req, strict=False)
+    con_pins = parse_pinned_packages(commit_con, strict=True)
+    for pkg, ver in req_pins.items():
+        if con_pins.get(pkg) != ver:
+            raise RuntimeError('dependency_release_requirements_constraints_disagree')
+    return {
+        'authorization': auth,
+        'manifest_sha256': sha(manifest_raw),
+        'changes': expected_changes,
+    }
 
 
 def production(path: str) -> bool:
@@ -244,17 +358,20 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
     deleted = git(source, 'diff', '--no-renames', '--name-only', '--diff-filter=D', live, commit, '--', 'ml-controller/').splitlines()
     if any(production(name) for name in deleted):
         raise RuntimeError('controller_source_deletion_requires_separate_review')
-    # A requirements change needs its own review; constraints.txt must be unchanged since the live
-    # source, or, on the first full build after E-3 (#70), be the one read from the live image.
-    if git(source, 'show', f'{live}:ml-controller/requirements.txt', raw=True) != git(source, 'show', f'{commit}:ml-controller/requirements.txt', raw=True):
-        raise RuntimeError('dependency_release_not_authorized_by_source_release')
-    constraints = git(source, 'show', f'{commit}:ml-controller/constraints.txt', raw=True)
+    # A requirements/constraints change requires a digest-bound, Wei-authorized manifest;
+    # unchanged dependencies pass with None (same behaviour as before).
+    live_req = git(source, 'show', f'{live}:ml-controller/requirements.txt', raw=True)
+    commit_req = git(source, 'show', f'{commit}:ml-controller/requirements.txt', raw=True)
+    commit_con = git(source, 'show', f'{commit}:ml-controller/constraints.txt', raw=True)
     live_has_constraints = 'ml-controller/constraints.txt' in git(source, 'ls-tree', '-r', '--name-only', live, 'ml-controller/').splitlines()
-    if live_has_constraints:
-        if git(source, 'show', f'{live}:ml-controller/constraints.txt', raw=True) != constraints:
-            raise RuntimeError('dependency_constraints_changed_requires_separate_review')
-    elif baseline['image'].split('@', 1)[1].encode() not in constraints:
-        raise RuntimeError('dependency_constraints_not_read_from_live_image')
+    live_con = git(source, 'show', f'{live}:ml-controller/constraints.txt', raw=True) if live_has_constraints else None
+    commit_has_manifest = DEPENDENCY_MANIFEST_PATH in git(source, 'ls-tree', '-r', '--name-only', commit, 'tools/release/').splitlines()
+    manifest_raw = git(source, 'show', f'{commit}:{DEPENDENCY_MANIFEST_PATH}', raw=True) if commit_has_manifest else None
+    live_image_digest = baseline['image'].split('@', 1)[1] if '@' in baseline['image'] else ''
+    today_tw = datetime.now(TW).date().isoformat()
+    dep_release = dependency_release_check(
+        live_req, live_con, commit_req, commit_con, manifest_raw, live_image_digest, today_tw,
+    )
 
     dockerfile = git(source, 'show', f'{commit}:Dockerfile', raw=True)
     dockerignore = git(source, 'show', f'{commit}:.dockerignore', raw=True)
@@ -358,6 +475,7 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
         scheduler_sha256=sha(git(source, 'show', f'{commit}:infra/gcp-scheduler-jobs.json', raw=True)),
         native_owner=approved['native_owner'], native_bundle_sha256=approved['native_bundle_sha256'],
         grant_key=approved['new_key'], grant_approval_checksum=approved.get('approval_checksum'),
+        dependency_release=dep_release,
         import_modules=len(imports), created_at=datetime.now(timezone.utc).isoformat(), preparation_only=True, cloud_writes=0)
     save(out / 'deployment-build-packet.json', packet)
     save(out / 'deploy-baseline.json', baseline)
@@ -370,7 +488,7 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
             'context_files': len(files), 'context_bytes': sum(len(raw) for raw in blobs.values()),
             'runtime_files_checked_by_linux_probe': len(all_runtime), 'worker_dist_src_js': len(worker_js),
             'import_modules': len(imports), 'changed_controller_files_not_probed': changed_not_probed,
-            'native_owner': approved['native_owner'], 'cloud_writes': 0}
+            'native_owner': approved['native_owner'], 'dependency_release': dep_release, 'cloud_writes': 0}
 
 
 def upload_coverage(out: Path, required: set[str]) -> dict:

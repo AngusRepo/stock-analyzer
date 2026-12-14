@@ -379,7 +379,9 @@ async function resolveManualExecutablePrice(
   return { price: quote.last, source: 'shioaji' }
 }
 
-async function enrichPendingBuyContext(
+export const PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE = 45
+
+export async function enrichPendingBuyContext(
   coreDb: D1Database,
   learningDb: D1Database,
   marketDb: D1Database,
@@ -451,38 +453,47 @@ async function enrichPendingBuyContext(
     }
   }
 
-  const stockIds = [...new Set((results ?? []).map((row: any) => Number(row.stock_id)).filter((id: number) => Number.isFinite(id)))]
-  const perModelByStock = new Map<number, any[]>()
-  if (stockIds.length > 0) {
-    const stockPlaceholders = stockIds.map(() => '?').join(',')
+  // Bind per-model rows to each stock's own (recommendation_date, stock_id) via
+  // idx_pred_date_stock_model_generated so display matches pendingBuyOrchestrator's
+  // exact-date contract and never pulls stale earlier-date or retired-model rows.
+  const perModelKeyMap = new Map<string, { stockId: number; date: string }>()
+  for (const key of ensembleKeys) {
+    perModelKeyMap.set(`${key.stockId}|${key.date}`, key)
+  }
+  const perModelKeys = [...perModelKeyMap.values()]
+  const perModelByKey = new Map<string, any[]>()
+  for (let offset = 0; offset < perModelKeys.length; offset += PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE) {
+    const chunk = perModelKeys.slice(offset, offset + PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE)
+    const perModelPlaceholders = chunk.map(() => '(?, ?)').join(',')
     const { results: perModelRows } = await learningDb.prepare(`
-      WITH ranked AS (
-        SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data,
-               ROW_NUMBER() OVER (
-                 PARTITION BY stock_id, model_name
-                 ORDER BY
-                   generated_at DESC,
-                   id DESC
-               ) AS rn
-          FROM predictions
-         WHERE stock_id IN (${stockPlaceholders})
-           AND model_name != 'ensemble'
-           AND model_name NOT LIKE '%::challenger'
-           AND prediction_date <= ?
-      )
-      SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
+      WITH keys(prediction_date, stock_id) AS (VALUES ${perModelPlaceholders}),
+           ranked AS (
+             SELECT p.stock_id, p.prediction_date, p.model_name, p.signal_raw, p.direction_accuracy, p.forecast_data,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY p.prediction_date, p.stock_id, p.model_name
+                      ORDER BY
+                        p.generated_at DESC,
+                        p.id DESC
+                    ) AS rn
+               FROM predictions p
+               JOIN keys
+                 ON p.prediction_date = keys.prediction_date
+                AND p.stock_id = keys.stock_id
+              WHERE p.model_name != 'ensemble'
+                AND p.model_name NOT LIKE '%::challenger'
+           )
+      SELECT stock_id, prediction_date, model_name, signal_raw, direction_accuracy, forecast_data
         FROM ranked
        WHERE rn = 1
        ORDER BY stock_id, model_name
     `).bind(
-      ...stockIds,
-      sourceRecoDate,
+      ...chunk.flatMap((key) => [key.date, key.stockId]),
     ).all<any>().catch(() => ({ results: [] as any[] }))
     for (const row of perModelRows ?? []) {
-      const stockId = Number(row.stock_id)
-      const list = perModelByStock.get(stockId) ?? []
+      const mapKey = `${Number(row.stock_id)}|${String(row.prediction_date ?? '')}`
+      const list = perModelByKey.get(mapKey) ?? []
       list.push(row)
-      perModelByStock.set(stockId, list)
+      perModelByKey.set(mapKey, list)
     }
   }
 
@@ -511,7 +522,7 @@ async function enrichPendingBuyContext(
     }
     const mlVoteSummary = resolveMlVoteSummary(
       row.ml_vote_summary,
-      buildMlVoteSummary(forecastData, perModelByStock.get(Number(row.stock_id)) ?? []),
+      buildMlVoteSummary(forecastData, perModelByKey.get(`${Number(row.stock_id)}|${String(row.recommendation_date ?? '')}`) ?? []),
     )
     contextBySymbol.set(row.symbol, {
       score_v2: scoreV2,

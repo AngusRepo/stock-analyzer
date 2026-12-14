@@ -35,7 +35,11 @@ import {
 } from './historicalLearningLineageGuard'
 import { checkAlerts } from './localMaintenance'
 import { crawlAndStoreNews } from './news'
-import { prepareIndicatorUpsert } from './technicalIndicators'
+import {
+  buildIndicatorPriceReadStatement,
+  type IndicatorPriceRow,
+  prepareIndicatorUpsert,
+} from './technicalIndicators'
 import { fetchAndStoreStockData } from '../routes/stocks'
 import { assertMarketDataReady, loadMarketDataReadinessStats } from './marketDataReadiness'
 import { runRegimeCompute } from './controllerDailyWorkflows'
@@ -5628,18 +5632,58 @@ export async function processUpdateBatch(
   const thinWatchlistStockIds = await loadThinWatchlistStockIds(marketDb, currentBatch)
   const watchlistNewsStocks: UpdateStockRow[] = []
   const failedStockIds: number[] = []
+  const failedStockIdSet = new Set<number>()
   const preparedUpserts: Array<{ stockId: number; stmt: D1PreparedStatement } | null> =
     new Array(currentBatch.length).fill(null)
 
-  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock, index) => {
-    try {
-      if (thinWatchlistStockIds.has(Number(stock.id))) {
+  if (thinWatchlistStockIds.size > 0) {
+    const thinStocks = currentBatch.filter((stock) => thinWatchlistStockIds.has(Number(stock.id)))
+    await runBounded(thinStocks, INDICATOR_BATCH_CONCURRENCY, async (stock) => {
+      try {
         await fetchAndStoreStockData(marketDb, env.KV, stock, env.FINMIND_TOKEN)
+      } catch (e) {
+        const stockId = Number(stock.id)
+        failedStockIds.push(stockId)
+        failedStockIdSet.add(stockId)
+        console.error(`[Queue] Failed ${stock.symbol}:`, e)
       }
+    })
+  }
 
-      const stmt = await prepareIndicatorUpsert(marketDb, stock.id)
+  // Batch per-stock AS_OF price reads in one D1 round-trip (same <=70 rows/stock as single reads,
+  // avoiding IN+window scan blowup while locking asOfDate=triggerTime for historical backfills).
+  const prefetchedPricesByStockId = new Map<number, IndicatorPriceRow[]>()
+  const priceReadTargets = currentBatch.filter((stock) => !failedStockIdSet.has(Number(stock.id)))
+  if (priceReadTargets.length > 0) {
+    try {
+      const readResults = await marketDb.batch<IndicatorPriceRow>(
+        priceReadTargets.map((stock) => buildIndicatorPriceReadStatement(marketDb, Number(stock.id), triggerTime)),
+      )
+      if (Array.isArray(readResults) && readResults.length === priceReadTargets.length) {
+        for (let i = 0; i < priceReadTargets.length; i++) {
+          const res = readResults[i]
+          if (res?.success === true && Array.isArray(res.results)) {
+            prefetchedPricesByStockId.set(Number(priceReadTargets[i].id), res.results)
+          }
+        }
+      }
+    } catch {
+      // Fall back to per-stock reads inside runBounded so a single-stock read error stays isolated.
+    }
+  }
+
+  await runBounded(currentBatch, INDICATOR_BATCH_CONCURRENCY, async (stock, index) => {
+    const stockId = Number(stock.id)
+    if (failedStockIdSet.has(stockId)) return
+    try {
+      const stmt = await prepareIndicatorUpsert(
+        marketDb,
+        stock.id,
+        triggerTime,
+        prefetchedPricesByStockId.get(stockId),
+      )
       if (stmt) {
-        preparedUpserts[index] = { stockId: Number(stock.id), stmt }
+        preparedUpserts[index] = { stockId, stmt }
       }
       if (Number(stock.in_current_watchlist ?? 0) === 1) {
         watchlistNewsStocks.push({
@@ -5651,7 +5695,8 @@ export async function processUpdateBatch(
         })
       }
     } catch (e) {
-      failedStockIds.push(Number(stock.id))
+      failedStockIds.push(stockId)
+      failedStockIdSet.add(stockId)
       console.error(`[Queue] Failed ${stock.symbol}:`, e)
     }
   })

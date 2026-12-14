@@ -149,6 +149,13 @@ function createFixture(options: { includeWatchlist?: boolean } = {}) {
         }
         const results = stmts.map((stmt) => {
           if (/^\s*SELECT\b/i.test(stmt.query)) {
+            if (
+              faults.failPriceReadForStockId != null
+              && stmt.query.includes('FROM stock_prices')
+              && Number(stmt.args[0]) === faults.failPriceReadForStockId
+            ) {
+              throw new Error(`D1_ERROR: simulated price read failure for stock_id=${stmt.args[0]}`)
+            }
             return { success: true, results: sql.prepare(stmt.query).all(...stmt.args), meta: {} }
           }
           const info = sql.prepare(stmt.query).run(...stmt.args)
@@ -447,4 +454,72 @@ test('(h) computeAndStoreIndicators and prepareIndicatorUpsert rethrow D1 errors
   await computeAndStoreIndicators(f.db, 102)
   const writeRuns = f.singleQueries.filter((q) => q.op === 'run' && q.query.includes('technical_indicators'))
   assert.equal(writeRuns.length, 0, 'computeAndStoreIndicators must perform 0 writes when prices < 20')
+})
+
+test('(i) Card #658 Item 3: processUpdateBatch batches AS_OF price reads with triggerTime so later prices do not shift indicator date or blow up rows_read', async () => {
+  const f = createFixture({ includeWatchlist: false })
+  // Append prices ON triggerTime (2026-12-09) and AFTER triggerTime (2026-12-10, 2026-12-11)
+  // to simulate a historical backfill / watchdog rerun after newer prices have already landed.
+  const insertPrice = f.sql.prepare(
+    'INSERT INTO stock_prices(stock_id, date, open, high, low, close, adj_close, volume) VALUES (?,?,?,?,?,?,?,?)',
+  )
+  for (const stockId of [101, 103, 104, 105, 106]) {
+    insertPrice.run(stockId, '2026-12-09', 500, 505, 498, 502, 502, 20_000)
+    insertPrice.run(stockId, '2026-12-10', 600, 610, 595, 605, 605, 25_000)
+    insertPrice.run(stockId, '2026-12-11', 700, 715, 690, 710, 710, 30_000)
+  }
+
+  f.singleQueries.length = 0
+  f.batches.length = 0
+  await processUpdateBatch(f.message, f.env, {} as any)
+
+  // 1. Written technical_indicators.date must equal msg.triggerTime ('2026-12-09'), never latest stock_prices date ('2026-12-11')
+  const written = f.sql.prepare('SELECT stock_id, date, ma5, rsi14 FROM technical_indicators ORDER BY stock_id').all() as Array<{
+    stock_id: number
+    date: string
+    ma5: number
+    rsi14: number
+  }>
+  assert.equal(written.length, 5)
+  for (const row of written) {
+    assert.equal(row.date, DATE, `stock ${row.stock_id} must write triggerTime=${DATE}, got ${row.date}`)
+  }
+
+  // 2. Column-for-column parity with per-stock computeAndStoreIndicators(..., DATE)
+  const ref = createFixture({ includeWatchlist: false })
+  const refInsert = ref.sql.prepare(
+    'INSERT INTO stock_prices(stock_id, date, open, high, low, close, adj_close, volume) VALUES (?,?,?,?,?,?,?,?)',
+  )
+  for (const stockId of [101, 103, 104, 105, 106]) {
+    refInsert.run(stockId, '2026-12-09', 500, 505, 498, 502, 502, 20_000)
+    refInsert.run(stockId, '2026-12-10', 600, 610, 595, 605, 605, 25_000)
+    refInsert.run(stockId, '2026-12-11', 700, 715, 690, 710, 710, 30_000)
+    await computeAndStoreIndicators(ref.db, stockId, DATE)
+  }
+  assert.deepEqual(
+    stripAutoColumns(f.sql.prepare('SELECT * FROM technical_indicators ORDER BY stock_id, date').all() as Record<string, unknown>[]),
+    stripAutoColumns(ref.sql.prepare('SELECT * FROM technical_indicators ORDER BY stock_id, date').all() as Record<string, unknown>[]),
+  )
+
+  // 3. Price reads executed in exactly 1 batch() round-trip with 0 single-query reads on stock_prices,
+  //    every statement bound to [stockId, DATE], and total rows read <= 70 * stockCount (baseline cap).
+  const priceReadBatches = f.batches.filter((b) =>
+    b.queries.some((q) => q.includes('FROM stock_prices') && q.includes('date<=?')),
+  )
+  assert.equal(priceReadBatches.length, 1, 'all stock price reads in a batch must run in 1 marketDb.batch() call')
+  assert.equal(priceReadBatches[0].queries.length, 6, '1 AS_OF statement per stock in currentBatch')
+  for (const args of priceReadBatches[0].args) {
+    assert.equal(args.length, 2, 'each AS_OF query binds [stockId, asOfDate]')
+    assert.equal(args[1], DATE, 'asOfDate must equal msg.triggerTime')
+  }
+  const singlePriceReads = f.singleQueries.filter((q) => q.query.includes('FROM stock_prices'))
+  assert.equal(singlePriceReads.length, 0, 'happy-path batch must issue 0 single-statement stock_prices reads')
+
+  let totalRowsRead = 0
+  for (let i = 0; i < priceReadBatches[0].queries.length; i++) {
+    const rows = f.sql.prepare(priceReadBatches[0].queries[i]).all(...priceReadBatches[0].args[i])
+    assert.ok(rows.length <= 70, `per-stock read must stay <= 70 rows (got ${rows.length})`)
+    totalRowsRead += rows.length
+  }
+  assert.ok(totalRowsRead <= 6 * 70, `batch total rows read (${totalRowsRead}) must not exceed per-stock baseline (${6 * 70})`)
 })

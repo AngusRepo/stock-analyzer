@@ -220,7 +220,7 @@ import type { Bindings, Variables } from '../types'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { optionalLegacyDatabase } from '../lib/legacyDatabase'
 import { PIT_FACTOR_MAX_SYMBOLS, loadPitFactorFlowMap } from '../lib/pitFactorFlowMap'
-import { authMiddleware, adminMiddleware, requireValidToken } from '../lib/auth'
+import { authMiddleware, adminMiddleware, requireAdminOrServiceToken } from '../lib/auth'
 import { publicMarketRisk } from '../lib/marketRiskPublic'
 import { readStaleWhileRevalidate, readThroughWorkerCache, requestWaitUntil, shouldBypassWorkerReadCache, workerReadCacheHeaders, workerReadCacheKey } from '../lib/workerReadCache'
 import { hydratePredictionRows, manualPredictionForecastData } from '../lib/predictionsRunContract'
@@ -2353,7 +2353,7 @@ export const llm = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
 // Explicitly retired: no external provider, cache read, or DB fan-out.
 for (const path of ['/technical-analysis', '/trading-advice', '/analyst-summary', '/ask']) {
-  llm.post(path, authMiddleware, (c) => c.json({
+  llm.post(path, authMiddleware, adminMiddleware, (c) => c.json({
     error: '付費 AI 分析功能已停用。', code: 'paid_llm_retired',
   }, 410))
 }
@@ -2362,7 +2362,7 @@ for (const path of ['/technical-analysis', '/trading-advice', '/analyst-summary'
 // WATCHLIST routes
 // ════════════════════════════════════════════════════════════════════════════
 export const watchlist = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-watchlist.use('*', authMiddleware)
+watchlist.use('*', authMiddleware, adminMiddleware)
 
 // GET /api/watchlist — 回傳用戶追蹤清單（含股票基本資訊 + 最新報價）
 watchlist.get('/', async (c) => {
@@ -2475,7 +2475,7 @@ watchlist.delete('/:stockId', async (c) => {
 // ALERTS routes
 // ════════════════════════════════════════════════════════════════════════════
 export const alerts = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-alerts.use('*', authMiddleware)
+alerts.use('*', authMiddleware, adminMiddleware)
 
 alerts.get('/', async (c) => {
   const { results } = await databaseForDataDomain(c.env, 'core').prepare(
@@ -2510,75 +2510,17 @@ alerts.delete('/:id', async (c) => {
 // ════════════════════════════════════════════════════════════════════════════
 // NEWS routes
 // ════════════════════════════════════════════════════════════════════════════
-import { crawlAndStoreNews, extractKeywords } from '../lib/news'
+import { crawlAndStoreNews } from '../lib/news'
 export const news = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
-// GET /api/news/:stockId/crawl  →  手動觸發爬蟲
-news.post('/:stockId/crawl', authMiddleware, async (c) => {
+// POST /api/news/:stockId/crawl  →  手動觸發爬蟲（admin only）
+news.post('/:stockId/crawl', authMiddleware, adminMiddleware, async (c) => {
   const stockId = parseId(c.req.param('stockId'))
   if (!stockId) return c.json({ error: '無效 ID' }, 400)
   const stock = await databaseForDataDomain(c.env, 'core').prepare('SELECT * FROM stocks WHERE id=?').bind(stockId).first<any>()
   if (!stock) return c.json({ error: '股票不存在' }, 404)
   const result = await crawlAndStoreNews(databaseForDataDomain(c.env, 'market'), stock)
   return c.json({ success: true, count: result.count })
-})
-
-// GET /api/news/:stockId/sentiment  →  情感統計摘要
-news.get('/:stockId/sentiment', async (c) => {
-  const stockId = parseId(c.req.param('stockId'))
-  if (!stockId) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 30)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    `SELECT sentiment, COUNT(*) as count FROM news
-     WHERE stock_id=? AND published_at>=? GROUP BY sentiment`
-  ).bind(stockId, since).all<any>()
-
-  const summary = { positive: 0, neutral: 0, negative: 0, total: 0 }
-  for (const r of results) {
-    summary[r.sentiment as keyof typeof summary] = r.count
-    summary.total += r.count
-  }
-  return c.json(summary)
-})
-
-// GET /api/news/:stockId/trend  →  30日情感趨勢（每日統計）
-news.get('/:stockId/trend', async (c) => {
-  const stockId = parseId(c.req.param('stockId'))
-  if (!stockId) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 30)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    `SELECT date(published_at) as date, sentiment, COUNT(*) as count
-     FROM news WHERE stock_id=? AND published_at>=?
-     GROUP BY date(published_at), sentiment ORDER BY date`
-  ).bind(stockId, since).all<any>()
-
-  // pivot: { date, positive, neutral, negative }
-  const byDate = new Map<string, { positive: number; neutral: number; negative: number }>()
-  for (const r of results) {
-    if (!byDate.has(r.date)) byDate.set(r.date, { positive: 0, neutral: 0, negative: 0 })
-    byDate.get(r.date)![r.sentiment as 'positive'|'neutral'|'negative'] = r.count
-  }
-  const trend = Array.from(byDate.entries()).map(([date, v]) => ({ date, ...v }))
-  return c.json(trend)
-})
-
-// GET /api/news/:stockId/keywords  →  關鍵字詞頻統計
-news.get('/:stockId/keywords', async (c) => {
-  const stockId = parseId(c.req.param('stockId'))
-  if (!stockId) return c.json({ error: '無效 ID' }, 400)
-  const days = parsePosInt(c.req.query('days'), 30)
-  const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
-
-  const { results } = await databaseForDataDomain(c.env, 'market').prepare(
-    `SELECT title, summary FROM news WHERE stock_id=? AND published_at>=?`
-  ).bind(stockId, since).all<any>()
-
-  const keywords = extractKeywords(results)
-  return c.json(keywords)
 })
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -2594,7 +2536,7 @@ export function observedClosePriceRows<T extends { close?: unknown }>(rows: T[])
   })
 }
 
-ml.use('/*', authMiddleware)
+ml.use('/*', authMiddleware, adminMiddleware)
 
 // POST /api/ml/predict/:stockId
 ml.post('/predict/:stockId', async (c) => {
@@ -3024,8 +2966,10 @@ async function loadMarketRiskPacket(c: { env: Bindings }): Promise<Record<string
   return data
 }
 
-// GET /api/market/risk/history?days=30 — 歷史風險趨勢
+// GET /api/market/risk/history?days=30 — 歷史風險趨勢（admin / service only）
 market.get('/risk/history', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
   const days = Math.min(parsePosInt(c.req.query('days'), 30), 90)
   const since = new Date(Date.now() - days * 86400000).toISOString().split('T')[0]
   const { results: riskRows } = await databaseForDataDomain(c.env, 'core').prepare(
@@ -3056,15 +3000,19 @@ market.get('/risk/history', async (c) => {
   return c.json(results)
 })
 
-// GET /api/market/ex-dividend — 除權除息預告（KV 快取，Wave2 每日更新）
+// GET /api/market/ex-dividend — 除權除息預告（admin / service only）
 market.get('/ex-dividend', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
   const raw = await c.env.KV.get('market:ex_dividend_forecast')
   if (!raw) return c.json([])
   return c.json(JSON.parse(raw))
 })
 
-// GET /api/market/attention-stocks — 注意股清單（KV 快取，Wave2 每日更新）
+// GET /api/market/attention-stocks — 注意股清單（admin / service only）
 market.get('/attention-stocks', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
   const raw = await c.env.KV.get('market:attention_stocks')
   if (!raw) return c.json([])
   return c.json(JSON.parse(raw))
@@ -3078,7 +3026,7 @@ export const chat = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 // POST /api/chat/sessions/:id/messages       新增訊息（user + assistant）
 // DELETE /api/chat/sessions/:id              刪除對話
 
-chat.use('/*', authMiddleware)
+chat.use('/*', authMiddleware, adminMiddleware)
 
 chat.get('/sessions', async (c) => {
   // Fix: userId 從 JWT 取，不信任 query param
@@ -3274,7 +3222,7 @@ ml.get('/accuracy/global', async (c) => {
 // Notification routes  GET /api/notifications
 // ════════════════════════════════════════════════════════════════════════════
 export const notifications = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-notifications.use('/*', authMiddleware)
+notifications.use('/*', authMiddleware, adminMiddleware)
 
 // GET /api/notifications — 未讀通知列表
 notifications.get('/', async (c) => {
@@ -3314,7 +3262,7 @@ export const system = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 // it, as an admin), so unauthenticated callers get 401 instead of DB row counts. The packet is
 // shared across admins and cached for 2 minutes; /obs polls it every minute.
 system.get('/status', async (c) => {
-  const authError = await requireValidToken(c)
+  const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
   const ttlSeconds = 120
   const cached = await readThroughWorkerCache(c.env.KV, workerReadCacheKey('system:status:v1'), () => buildSystemStatusPacket(c.env), {
@@ -4294,6 +4242,9 @@ export function resolveDailyRecommendationView(requestedView: string | undefined
 // 不帶 date → 先查今天，沒資料則查上一個交易日（D1 最新有推薦的日期）
 recommendations.get('/daily', async (c) => {
   const view = resolveDailyRecommendationView(c.req.query('view'))
+  if (view !== 'card' && c.get('userRole') !== 'admin') {
+    return c.json({ error: '需要管理員權限' }, 403)
+  }
   let date = c.req.query('date')
   const requestedDate = date
   let resolvedFrom: 'requested' | 'today' | 'fallback_prev' = date ? 'requested' : 'today'
@@ -4799,7 +4750,7 @@ recommendations.get('/daily', async (c) => {
 
 // GET /api/recommendations/history?days=7
 // 近 N 天的推薦歷史（用於追蹤推薦準確率）
-recommendations.get('/history', async (c) => {
+recommendations.get('/history', adminMiddleware, async (c) => {
   const days = Math.min(parsePosInt(c.req.query('days'), 7), 30)
   const { results } = await databaseForDataDomain(c.env, 'core').prepare(`
     SELECT r.stock_id, r.date, r.symbol, r.name, r.sector, r.rank, r.score,
@@ -4832,7 +4783,7 @@ recommendations.get('/history', async (c) => {
 
 // GET /api/recommendations/sector-flow?date=YYYY-MM-DD&type=industry|theme
 // 族群資金流向（可指定日期，預設今日；可指定分類，預設全部）
-recommendations.get('/sector-flow', async (c) => {
+recommendations.get('/sector-flow', adminMiddleware, async (c) => {
   const date = c.req.query('date') ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10) // TW date
   const type = c.req.query('type') // 'industry' | 'theme' | undefined(all)
 
@@ -4956,7 +4907,7 @@ recommendations.get('/factor-flow-map', async (c) => {
 
 // GET /api/recommendations/sector-trend?sector=半導體&days=14&type=industry|theme
 // 單一族群的資金流向趨勢
-recommendations.get('/sector-trend', async (c) => {
+recommendations.get('/sector-trend', adminMiddleware, async (c) => {
   const sector = c.req.query('sector')
   const days   = Math.min(parsePosInt(c.req.query('days'), 14), 60)
   const type   = c.req.query('type')
@@ -4977,7 +4928,7 @@ recommendations.get('/sector-trend', async (c) => {
 
 // GET /api/recommendations/sector-flow-stocks?date=&theme=&classification=top|dark_horse
 // 主題內個股法人買賣超明細
-recommendations.get('/sector-flow-stocks', async (c) => {
+recommendations.get('/sector-flow-stocks', adminMiddleware, async (c) => {
   const date  = c.req.query('date') ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
   const theme = c.req.query('theme')
   const cls   = c.req.query('classification')

@@ -3,7 +3,15 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Hono } from 'hono'
+import { signJWT } from './auth'
 import { stocks } from '../routes/stocks'
+
+const ADMIN_HEADERS = { Authorization: 'Bearer test-daily-bars-service' }
+const AUTH_ENV = {
+  STOCKVISION_AUTH_TOKEN: 'test-daily-bars-service',
+  JWT_SECRET: 'test-daily-bars-jwt-secret',
+  KV: { async get() { return null } },
+}
 
 // 交易室盤前 K 線一次查多檔：查詢次數固定 2 次、兩段都走索引，不回到逐檔 LIKE 全表掃。
 function sqliteD1(sql: DatabaseSync, seen: string[]): D1Database {
@@ -41,7 +49,7 @@ test('daily-bars returns the last bars per symbol with two indexed queries', asy
   price.run(2, isoDaysAgo(90), 1, 1, 1, 1) // 視窗外不回傳
   const seen: string[] = []
   const app = new Hono().route('/stocks', stocks as any)
-  const res = await app.request('/stocks/daily-bars?symbols=2330,2317,9999,2330&limit=20', {}, { DB: sqliteD1(db, seen) } as any)
+  const res = await app.request('/stocks/daily-bars?symbols=2330,2317,9999,2330&limit=20', { headers: ADMIN_HEADERS }, { ...AUTH_ENV, DB: sqliteD1(db, seen) } as any)
   assert.equal(res.status, 200)
   const body = await res.json() as { bars: Record<string, Array<{ date: string; open: number; close: number }>> }
   assert.deepEqual(Object.keys(body.bars).sort(), ['2317', '2330', '9999'])
@@ -62,10 +70,21 @@ test('daily-bars returns the last bars per symbol with two indexed queries', asy
 test('daily-bars rejects empty and oversized symbol lists before touching D1', async () => {
   const seen: string[] = []
   const app = new Hono().route('/stocks', stocks as any)
-  const env = { DB: sqliteD1(openDb(), seen) } as any
-  assert.equal((await app.request('/stocks/daily-bars?symbols=', {}, env)).status, 400)
-  assert.equal((await app.request('/stocks/daily-bars?symbols=%27%3B--', {}, env)).status, 400)
+  const env = { ...AUTH_ENV, DB: sqliteD1(openDb(), seen) } as any
+  assert.equal((await app.request('/stocks/daily-bars?symbols=', { headers: ADMIN_HEADERS }, env)).status, 400)
+  assert.equal((await app.request('/stocks/daily-bars?symbols=%27%3B--', { headers: ADMIN_HEADERS }, env)).status, 400)
   const many = Array.from({ length: 31 }, (_, i) => String(1000 + i)).join(',')
-  assert.equal((await app.request(`/stocks/daily-bars?symbols=${many}`, {}, env)).status, 400)
+  assert.equal((await app.request(`/stocks/daily-bars?symbols=${many}`, { headers: ADMIN_HEADERS }, env)).status, 400)
+  assert.equal(seen.length, 0)
+})
+
+test('daily-bars enforces admin/service RBAC before touching D1 (401 anonymous, 403 role=user)', async () => {
+  const seen: string[] = []
+  const app = new Hono().route('/stocks', stocks as any)
+  const env = { ...AUTH_ENV, DB: sqliteD1(openDb(), seen) } as any
+  assert.equal((await app.request('/stocks/daily-bars?symbols=2330', {}, env)).status, 401)
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const userJwt = await signJWT({ sub: '2', email: 'u@example.com', role: 'user', exp }, AUTH_ENV.JWT_SECRET)
+  assert.equal((await app.request('/stocks/daily-bars?symbols=2330', { headers: { Authorization: `Bearer ${userJwt}` } }, env)).status, 403)
   assert.equal(seen.length, 0)
 })

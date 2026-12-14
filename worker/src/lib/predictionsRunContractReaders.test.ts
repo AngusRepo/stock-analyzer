@@ -17,7 +17,6 @@ const pinned = (path: string) => [...PINNED].some((p) => path === p || path.star
 const READERS: Record<string, 'hydrates' | 'pinned_only' | 'not_predictions'> = {
   'src/routes/other.ts': 'hydrates', // /recommendations/daily; GET /ml/predict reads pinned keys only (below)
   'src/routes/paper.ts': 'hydrates', // /pending-buys card context
-  'src/routes/stocks.ts': 'hydrates', // /:id/predictions, /:id/ai-summary
   'src/lib/pendingBuyOrchestrator.ts': 'pinned_only', // ensemble_v2.{avg_rank,signal,semantic_version,target_semantic_version}, alpha_context, models
   'src/lib/observabilityEvents.ts': 'pinned_only', // ensemble_v2.{signal_policy,ml_threshold_policy,validation,artifact_*}
   'src/lib/runtimeTeacherEvidence.ts': 'pinned_only', // rank_score

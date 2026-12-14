@@ -250,8 +250,7 @@ test('UI reads (dashboard model signals, stock latest predictions) match before 
     }
   }
   const stocksRoute = readFileSync('src/routes/stocks.ts', 'utf8')
-  assert.match(stocksRoute, /readDailyRecommendationPredictions\(\s*c\.env, databaseForDataDomain\(c\.env, 'learning'\), recRow\.date, \[id\]/)
-  assert.match(stocksRoute, /predictions_status: predictionsStatus/)
+  assert.doesNotMatch(stocksRoute, /ai-summary/, 'retired unauthenticated /ai-summary route must not return to stocks.ts')
 })
 
 test('price-horizon candidate dates and stock ids keep archived ensemble predictions', async () => {

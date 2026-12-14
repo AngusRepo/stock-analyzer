@@ -191,7 +191,7 @@ test('pipeline maturity API preserves canonical lineage and explicit evidence fi
   assert.match(source, /Fusion v14 residual-adjustment candidate uses purged OOF evidence/)
   const routeStart = routes.indexOf("/api/dashboard/v4/pipeline/maturity")
   assert(routeStart >= 0)
-  assert(routes.slice(routeStart, routeStart + 360).includes('requireValidToken'))
+  assert(routes.slice(routeStart, routeStart + 360).includes('requireAdminOrServiceToken'))
   // 2026-11-26: one shared Worker copy (5 min, ?fresh=1 rebuilds); browsers still never keep it and
   // a packet built during a failed sub-read is not shared.
   const routeBody = routes.slice(routeStart, routes.indexOf('dashboardReadRoutes.get(', routeStart + 1))

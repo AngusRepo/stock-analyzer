@@ -1,10 +1,24 @@
 """Bind daily root inputs before either formal or private-slate features are built."""
-import hashlib,json
+import hashlib,json,logging,math
 from datetime import datetime,timezone
 from services.paired_nav_journal import digest
 from services.payload_builder import _read_frozen_payload_sources
 from services.training_price_capture import (load_training_price_capture,
     load_training_institutional_capture,load_training_market_cap_capture)
+
+logger = logging.getLogger(__name__)
+
+
+def _is_adj_open_null(row) -> bool:
+    if not isinstance(row, dict):
+        return False
+    value = row.get("adj_open")
+    if value is None or isinstance(value, bool):
+        return True
+    try:
+        return not math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return True
 
 
 def _daily_stock_owners(stocks, decision_date):
@@ -117,15 +131,31 @@ def sequences_from_daily_capture(payloads, *, packet, decision_date, target_poin
     stocks=[{"id":p["stock_id"],"symbol":p["symbol"]} for p in payloads]
     raw=_read_frozen_payload_sources(packet,stocks,decision_date,copy_data=False)
     out=[]
+    adj_open_null_count=0
+    adj_open_null_symbols=[]
     for p in payloads:
         prices=raw["prices_by_id"][p["stock_id"]]
         if prices!=p.get("prices"):raise ValueError("daily_capture_sequence_payload_changed")
         rows=prices[-target_points:]
+        symbol_nulls=sum(1 for r in rows if _is_adj_open_null(r))
+        if symbol_nulls:
+            adj_open_null_count+=symbol_nulls
+            adj_open_null_symbols.append(p["symbol"])
         out.append({"symbol":p["symbol"],"dates":[r["date"] for r in rows],"prices":[r["adj_close"] for r in rows],
             "price_basis":"finlab_adjusted_close","sequence_source":"finlab_single_capture",
             "history_points_available":len(prices),"status":"ready" if rows else "unavailable",
             "reason":None if rows else "payload_market_dates_missing"})
+    if adj_open_null_count>0:
+        logger.warning(
+            "[daily_capture_sources] serving sequence adj_open null detected: "
+            "decision_date=%s capture_id=%s adj_open_null_count=%d affected_symbols=%d sample=%s",
+            decision_date,binding["price_capture"]["capture_id"],
+            adj_open_null_count,len(adj_open_null_symbols),
+            ",".join(str(s) for s in adj_open_null_symbols[:10]),
+        )
     return out,{"schema_version":"state-space-single-capture-v1","source":"finlab_single_capture",
         "decision_date":decision_date,"target_points":target_points,"input_series":len(payloads),"output_series":len(out),
         "capture_id":binding["price_capture"]["capture_id"],"feature_source_digest":binding["feature_source_digest"],
-        "source_packet_checksum":packet["source_checksum"],"knowledge_scope":"observed_at_capture_not_historical_asof"}
+        "source_packet_checksum":packet["source_checksum"],"knowledge_scope":"observed_at_capture_not_historical_asof",
+        "adj_open_null_count":adj_open_null_count,"adj_open_null_symbol_count":len(adj_open_null_symbols),
+        "adj_open_null_symbols_sample":adj_open_null_symbols[:10]}

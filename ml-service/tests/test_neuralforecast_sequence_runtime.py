@@ -357,16 +357,37 @@ def test_oof_short_history_bounds_signal_dates_without_shortening_context():
         assert 18 + offset + 9 <= 39
 
 
-def test_oof_inference_uses_actual_serving_observations_not_forward_fill():
-    calendar = [f"d{i:03d}" for i in range(12)]
-    record = {"symbol": "S", "dates": [calendar[i] for i in [0, 1, 3, 5, 6, 7, 8, 9, 10, 11]],
-              "close": [100. + i for i in [0, 1, 3, 5, 6, 7, 8, 9, 10, 11]],
-              "open": [100. + i for i in [0, 1, 3, 5, 6, 7, 8, 9, 10, 11]]}
-    rows, labels = _dense_oof_eval_panel([record], calendar=calendar,
-                                      signal_date=calendar[5], seq_len=4, pred_len=2)
-    assert [r["y"] for r in rows] == [100., 101., 103., 105.]
-    assert labels[0]["outcome_date"] == calendar[7]
-    assert _dense_oof_eval_panel([record], calendar=calendar,
-        signal_date=calendar[3], seq_len=4, pred_len=2) == ([], [])
-    assert _dense_oof_eval_panel([record], calendar=calendar,
-        signal_date=calendar[4], seq_len=4, pred_len=2) == ([], [])
+def test_oof_inference_uses_calendar_aligned_forward_fill_and_enforces_observed_min():
+    calendar = [f"d{i:03d}" for i in range(30)]
+    # 1 missing bar inside a 20-day window -> 19/20 = 0.95 (eligible, causally ffilled).
+    keep_b = [i for i in range(30) if i != 10]
+    record_b = {
+        "symbol": "B",
+        "dates": [calendar[i] for i in keep_b],
+        "close": [100. + i for i in keep_b],
+        "open": [100. + i for i in keep_b],
+    }
+    # 2 missing bars inside a 20-day window -> 18/20 = 0.90 < 0.95 (excluded).
+    keep_c = [i for i in range(30) if i not in (10, 12)]
+    record_c = {
+        "symbol": "C",
+        "dates": [calendar[i] for i in keep_c],
+        "close": [200. + i for i in keep_c],
+        "open": [200. + i for i in keep_c],
+    }
+    rows, labels = _dense_oof_eval_panel(
+        [record_b, record_c],
+        calendar=calendar,
+        signal_date=calendar[22],
+        seq_len=20,
+        pred_len=2,
+    )
+    assert [r["unique_id"] for r in labels] == ["B"]
+    assert labels[0]["outcome_date"] == calendar[24]
+    y_vals = [r["y"] for r in rows]
+    expected = [100. + (9 if i == 10 else i) for i in range(3, 23)]
+    assert y_vals == expected
+    # Missing signal_date bar itself -> excluded.
+    assert _dense_oof_eval_panel(
+        [record_b], calendar=calendar, signal_date=calendar[10], seq_len=5, pred_len=2
+    ) == ([], [])

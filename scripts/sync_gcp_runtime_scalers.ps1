@@ -164,15 +164,21 @@ foreach ($schedule in $manifest.schedules) {
   $scheduleName = [string]$schedule.name
   $verb = if ($existingSchedules -contains $scheduleName) { "update" } else { "create" }
   $uri = "https://$region-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/$project/jobs/$($schedule.job):run"
-  Invoke-Gcloud @(
+  $scheduleArgs = @(
     "scheduler", "jobs", $verb, "http", $scheduleName,
     "--project=$project", "--location=$region",
     "--schedule=$([string]$schedule.cron)", "--time-zone=$timezone",
     "--uri=$uri", "--http-method=POST",
     "--oauth-service-account-email=$serviceAccount",
-    "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform",
-    "--quiet"
+    "--oauth-token-scope=https://www.googleapis.com/auth/cloud-platform"
   )
+  $hasBody = [bool]($schedule.PSObject.Properties["body"] -and -not [string]::IsNullOrEmpty([string]$schedule.body))
+  if ($verb -eq "update" -and -not $hasBody) {
+    # Clear legacy httpTarget.body (e.g. "e30=" / "{}") so scaler schedules stay body-free per IaC drift readback.
+    $scheduleArgs += "--clear-message-body"
+  }
+  $scheduleArgs += "--quiet"
+  Invoke-Gcloud $scheduleArgs
 }
 
 foreach ($scheduleName in $existingSchedules) {

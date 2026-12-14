@@ -5,7 +5,12 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Hono } from 'hono'
+import { signJWT } from './auth'
 import { STOCK_SEARCH_MAX_QUERY_BYTES, stocks } from '../routes/stocks'
+
+const SEARCH_SERVICE_TOKEN = 'test-stocks-search-service'
+const SEARCH_JWT_SECRET = 'test-stocks-search-jwt-secret'
+const SEARCH_HEADERS = { Authorization: `Bearer ${SEARCH_SERVICE_TOKEN}` }
 
 // node:sqlite has no 50-byte limit; the fake D1 enforces it on every bound LIKE pattern, as D1 does.
 function d1With50ByteLike(sql: DatabaseSync, seen: string[]): D1Database {
@@ -34,7 +39,13 @@ async function search(q: string) {
   db.prepare("INSERT INTO stocks(id, symbol, name) VALUES (1, '2330', '台積電'), (2, '2317', '鴻海')").run()
   const seen: string[] = []
   const app = new Hono().route('/stocks', stocks as any)
-  const res = await app.request(`/stocks/search?q=${encodeURIComponent(q)}`, {}, { DB: d1With50ByteLike(db, seen) } as any)
+  const env = {
+    DB: d1With50ByteLike(db, seen),
+    STOCKVISION_AUTH_TOKEN: SEARCH_SERVICE_TOKEN,
+    JWT_SECRET: SEARCH_JWT_SECRET,
+    KV: { async get() { return null } },
+  } as any
+  const res = await app.request(`/stocks/search?q=${encodeURIComponent(q)}`, { headers: SEARCH_HEADERS }, env)
   db.close()
   return { status: res.status, body: await res.json() as any, queries: seen.length }
 }
@@ -67,4 +78,25 @@ test('stock search: q is trimmed first; empty q keeps listing stocks; a normal q
   assert.equal(blank.body.length, 2)
   const hit = await search(' 台積 ')
   assert.deepEqual(hit.body.map((r: any) => r.symbol), ['2330'])
+})
+
+test('stock search requires admin JWT or service token before touching D1 (401 anonymous, 403 role=user)', async () => {
+  const db = new DatabaseSync(':memory:')
+  db.exec(readFileSync('domain-schemas/core.sql', 'utf8'))
+  const seen: string[] = []
+  const app = new Hono().route('/stocks', stocks as any)
+  const env = {
+    DB: d1With50ByteLike(db, seen),
+    STOCKVISION_AUTH_TOKEN: SEARCH_SERVICE_TOKEN,
+    JWT_SECRET: SEARCH_JWT_SECRET,
+    KV: { async get() { return null } },
+  } as any
+  assert.equal((await app.request('/stocks/search?q=2330', {}, env)).status, 401)
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const userJwt = await signJWT({ sub: '2', email: 'u@example.com', role: 'user', exp }, SEARCH_JWT_SECRET)
+  assert.equal((await app.request('/stocks/search?q=2330', { headers: { Authorization: `Bearer ${userJwt}` } }, env)).status, 403)
+  assert.equal(seen.length, 0)
+  const adminJwt = await signJWT({ sub: '1', email: 'admin@example.com', role: 'admin', exp }, SEARCH_JWT_SECRET)
+  assert.equal((await app.request('/stocks/search?q=2330', { headers: { Authorization: `Bearer ${adminJwt}` } }, env)).status, 200)
+  db.close()
 })

@@ -676,6 +676,7 @@ class PipelineStateV2(TypedDict, total=False):
     pipeline_hmm_contract: dict  # Frozen HMM version and certified input for this decision.
     paired_nav_atomic_allocation: dict      # Original sparse/OPB outputs; no native/ledger authority
     pipeline_screener_seed_context: dict    # Actual OPS/Core inputs and original merge, no historical PIT credit
+    screener_seed_drop_audit: dict          # Audit of seed rows dropped during OPS/Core merge (non-blocking telemetry)
     persona_computation: dict               # Explicit missing/failed source diagnostics
     persona_opinions_write: dict            # Formal persona_opinions D1 write status (advisory)
     pipeline_timesfm_context: dict          # Frozen release policy/version/sequence requirement shared by all slates
@@ -704,7 +705,6 @@ class PipelineStateV2(TypedDict, total=False):
     expected_return_owner_coverage: dict     # valid owner or explicit abstention for every screener seed
     pit_sector_alpha_coverage: dict          # prior completed PIT sector expert coverage
     l4_pending_plan: dict
-    dated_formal_publication: dict          # exact dated deferral; never NAV evidence
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
 
@@ -753,6 +753,47 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             run_date=run_date,
             captured_context=seed_context,
         )
+    seed_drop_audit_schema = "screener_seed_drop_audit_v1"
+    try:
+        from services.screener_seed_drop_audit import SCHEMA as SEED_DROP_AUDIT_SCHEMA, audit_seed_drops
+        seed_drop_audit_schema = SEED_DROP_AUDIT_SCHEMA
+        if (
+            isinstance(seed_context, dict)
+            and seed_context.get("status") == "captured"
+            and isinstance(seed_context.get("inputs"), dict)
+        ):
+            seed_drop_audit = audit_seed_drops(
+                ops_seed_rows=seed_context["inputs"].get("ops_seed_rows") or [],
+                daily_rows=seed_context["inputs"].get("daily_rows") or [],
+                stock_rows=seed_context["inputs"].get("stock_rows") or [],
+                merged_rows=screener_recs,
+            )
+        else:
+            seed_drop_audit = {
+                "schema_version": seed_drop_audit_schema,
+                "status": "unavailable",
+                "reason": "screener_seed_context_not_captured",
+            }
+    except Exception as exc:  # noqa: BLE001 - observation only; never fail seed loading
+        seed_drop_audit = {
+            "schema_version": seed_drop_audit_schema,
+            "status": "audit_failed",
+            "error": type(exc).__name__,
+        }
+    drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+    if drop_count > 0:
+        logger.warning(
+            "[Pipeline V2] screener seed dropped symbols without stock_id: count=%d symbols=%s status=%s",
+            drop_count,
+            seed_drop_audit.get("dropped_no_stock_id_symbols") or [],
+            seed_drop_audit.get("status"),
+        )
+    elif seed_drop_audit.get("status") != "balanced":
+        logger.warning(
+            "[Pipeline V2] screener seed drop audit degraded: status=%s detail=%s",
+            seed_drop_audit.get("status"),
+            seed_drop_audit.get("reason") or seed_drop_audit.get("error") or "unbalanced",
+        )
     if not screener_recs:
         missing = (
             "screener_recs_missing: daily pipeline requires latest screener "
@@ -775,6 +816,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
             "active_stocks": [],
             "screener_recs": [],
             "pipeline_screener_seed_context": seed_context,
+            "screener_seed_drop_audit": seed_drop_audit,
             "screener_run_id": evidence["screener_run_id"],
             "l1_no_new_entries": evidence,
         }
@@ -789,6 +831,7 @@ async def node_load_inputs(state: PipelineStateV2) -> dict:
         "active_stocks": active_stocks,
         "screener_recs": screener_recs,
         "pipeline_screener_seed_context": seed_context,
+        "screener_seed_drop_audit": seed_drop_audit,
         "screener_run_id": str(screener_recs[0].get("screener_run_id") or ""),
         "decision_universe_frozen_at": _screener_universe_cutoff_utc(
             screener_recs[0].get("decision_universe_frozen_at")
@@ -2626,13 +2669,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     from services.recommendation_source_context import capture_recommendation_sources
     from services.paired_nav_collection import shadow_failure
     atomic_prepared, atomic_recommendation, candidate_recs = None, None, {}
-    from services.dated_formal_publication import publication_deferral
-    publication_recovery = publication_deferral(state, trading_cfg)
-    if publication_recovery is not None:
-        if publication_recovery['paper_strategy'] != single_b:
-            raise ValueError('dated_publication_validated_model_changed')
-        logger.warning('[Pipeline V2] dated formal publication: comparison deferred; nav_credit=0')
-    if publication_recovery is None and state.get('paired_nav_atomic_inputs') and state['paired_nav_atomic_inputs'].get('status') != 'awaiting_paired_l3_l4_release':
+    if state.get('paired_nav_atomic_inputs') and state['paired_nav_atomic_inputs'].get('status') != 'awaiting_paired_l3_l4_release':
         try:
             from services.paired_nav_atomic_recommendation import prepare_atomic_recommendations
             atomic_prepared = prepare_atomic_recommendations(state)
@@ -2963,27 +3000,12 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "paired_nav_atomic_recommendation": atomic_recommendation,
         "pipeline_allocator_history_context": allocator_history,
         "l4_pending_plan": l4_pending_plan,
-        "dated_formal_publication": publication_recovery,
     }
 
 
 async def node_paired_nav_setup(state: PipelineStateV2) -> dict:
     """After formal D1 writes, before terminal closure; never an advisory error."""
     _assert_pipeline_canonical_window(state)
-    if state.get('dated_formal_publication') is not None:
-        from services.dated_formal_publication import publication_deferral
-        from services.paper_strategy_mode import disabled_receipt
-        from services.paired_nav_journal import digest
-        config = state.get('trading_config') or {}
-        recovery = publication_deferral(state, config)
-        if recovery is None or recovery != state['dated_formal_publication']:
-            raise ValueError('dated_publication_deferral_changed')
-        snapshot_id = _require_frozen_allocation_context(state.get('paired_nav_collection'))
-        receipt = disabled_receipt(recovery['paper_strategy'],
-            signal_date=state['run_date'], snapshot_id=snapshot_id)
-        receipt.update(reason='dated_formal_publication_comparison_deferred', publication_recovery=recovery)
-        receipt['receipt_checksum'] = digest({k: v for k, v in receipt.items() if k != 'receipt_checksum'})
-        return {'paired_nav_collection': receipt}
     from services.paired_nav_pipeline import complete_pipeline_shadow
     collection = await asyncio.to_thread(complete_pipeline_shadow,
         state.get('paired_nav_collection'), query=LEARNING_D1_CLIENT.query,
@@ -3285,6 +3307,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         "alpha_skip_count": alpha_skip_count,
         "extreme_vol_admission": extreme_vol_admission,
         "liquidity_gate": liquidity_gate,
+        "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
     }
     if dispersion:
         metrics["prediction_dispersion"] = {
@@ -5407,6 +5430,7 @@ def _l1_no_new_entries_result(state: PipelineStateV2, *, run_date: str, elapsed:
             "recommendation_seed_rows": 0,
             "l4_plan_publication": {"status": "not_applicable", "reason": "l1_no_new_entries"},
             "dataset_snapshot_export": {"status": "not_applicable", "reason": "l1_no_new_entries"},
+            "screener_seed_drop_audit": state.get("screener_seed_drop_audit"),
         },
         "errors": errors,
         "advisory_errors": classified["advisory"],
@@ -5467,13 +5491,6 @@ def _assert_pipeline_canonical_window(state: PipelineStateV2) -> None:
             raise ValueError('postclose_original_publication_unverified')
         if datetime.now(timezone.utc) < datetime.fromisoformat(receipt['trade_date']+'T13:30:00+08:00'):
             raise ValueError('postclose_before_market_close')
-        return
-    dated = state.get('dated_formal_publication')
-    if dated is not None:
-        from services.dated_formal_publication import publication_deferral
-        verified = publication_deferral(state, state.get('trading_config') or {})
-        if verified is None or dated != verified:
-            raise ValueError('dated_publication_write_scope_changed')
         return
     recovery = state.get("snapshot_recovery_lineage")
     if isinstance(recovery, dict) and (

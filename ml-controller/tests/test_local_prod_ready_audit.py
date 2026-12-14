@@ -377,7 +377,7 @@ def test_local_prod_ready_audit_marks_done_when_local_gates_are_closed(tmp_path)
     _write(
         tmp_path / "worker/package.json",
         json.dumps({
-            "dependencies": {"hono": "4.12.25"},
+            "dependencies": {"hono": "4.13.16"},
             "devDependencies": {
                 "wrangler": "4.100.0",
                 "typescript": "6.0.3",

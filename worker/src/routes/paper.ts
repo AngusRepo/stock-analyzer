@@ -74,7 +74,16 @@ import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } fr
 import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
 import { loadBarHealth } from '../lib/paperBarHealth'
 import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
-import { computePortfolioRisk, loadPortfolioMarketData, loadPortfolioSectors, priceRowsNeeded, riskLimitsFrom } from '../lib/paperPortfolioRisk'
+import {
+  computePortfolioRisk,
+  drawdownCheckCacheKeyPath,
+  loadLatestNavSnapshot,
+  loadPortfolioMarketData,
+  loadPortfolioSectors,
+  portfolioRiskCacheKeyPath,
+  priceRowsNeeded,
+  riskLimitsFrom,
+} from '../lib/paperPortfolioRisk'
 import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
 import { twDaysAgo, twToday } from '../lib/dateUtils'
@@ -379,7 +388,9 @@ async function resolveManualExecutablePrice(
   return { price: quote.last, source: 'shioaji' }
 }
 
-async function enrichPendingBuyContext(
+export const PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE = 45
+
+export async function enrichPendingBuyContext(
   coreDb: D1Database,
   learningDb: D1Database,
   marketDb: D1Database,
@@ -451,38 +462,47 @@ async function enrichPendingBuyContext(
     }
   }
 
-  const stockIds = [...new Set((results ?? []).map((row: any) => Number(row.stock_id)).filter((id: number) => Number.isFinite(id)))]
-  const perModelByStock = new Map<number, any[]>()
-  if (stockIds.length > 0) {
-    const stockPlaceholders = stockIds.map(() => '?').join(',')
+  // Bind per-model rows to each stock's own (recommendation_date, stock_id) via
+  // idx_pred_date_stock_model_generated so display matches pendingBuyOrchestrator's
+  // exact-date contract and never pulls stale earlier-date or retired-model rows.
+  const perModelKeyMap = new Map<string, { stockId: number; date: string }>()
+  for (const key of ensembleKeys) {
+    perModelKeyMap.set(`${key.stockId}|${key.date}`, key)
+  }
+  const perModelKeys = [...perModelKeyMap.values()]
+  const perModelByKey = new Map<string, any[]>()
+  for (let offset = 0; offset < perModelKeys.length; offset += PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE) {
+    const chunk = perModelKeys.slice(offset, offset + PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE)
+    const perModelPlaceholders = chunk.map(() => '(?, ?)').join(',')
     const { results: perModelRows } = await learningDb.prepare(`
-      WITH ranked AS (
-        SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data,
-               ROW_NUMBER() OVER (
-                 PARTITION BY stock_id, model_name
-                 ORDER BY
-                   generated_at DESC,
-                   id DESC
-               ) AS rn
-          FROM predictions
-         WHERE stock_id IN (${stockPlaceholders})
-           AND model_name != 'ensemble'
-           AND model_name NOT LIKE '%::challenger'
-           AND prediction_date <= ?
-      )
-      SELECT stock_id, model_name, signal_raw, direction_accuracy, forecast_data
+      WITH keys(prediction_date, stock_id) AS (VALUES ${perModelPlaceholders}),
+           ranked AS (
+             SELECT p.stock_id, p.prediction_date, p.model_name, p.signal_raw, p.direction_accuracy, p.forecast_data,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY p.prediction_date, p.stock_id, p.model_name
+                      ORDER BY
+                        p.generated_at DESC,
+                        p.id DESC
+                    ) AS rn
+               FROM predictions p
+               JOIN keys
+                 ON p.prediction_date = keys.prediction_date
+                AND p.stock_id = keys.stock_id
+              WHERE p.model_name != 'ensemble'
+                AND p.model_name NOT LIKE '%::challenger'
+           )
+      SELECT stock_id, prediction_date, model_name, signal_raw, direction_accuracy, forecast_data
         FROM ranked
        WHERE rn = 1
        ORDER BY stock_id, model_name
     `).bind(
-      ...stockIds,
-      sourceRecoDate,
+      ...chunk.flatMap((key) => [key.date, key.stockId]),
     ).all<any>().catch(() => ({ results: [] as any[] }))
     for (const row of perModelRows ?? []) {
-      const stockId = Number(row.stock_id)
-      const list = perModelByStock.get(stockId) ?? []
+      const mapKey = `${Number(row.stock_id)}|${String(row.prediction_date ?? '')}`
+      const list = perModelByKey.get(mapKey) ?? []
       list.push(row)
-      perModelByStock.set(stockId, list)
+      perModelByKey.set(mapKey, list)
     }
   }
 
@@ -511,7 +531,7 @@ async function enrichPendingBuyContext(
     }
     const mlVoteSummary = resolveMlVoteSummary(
       row.ml_vote_summary,
-      buildMlVoteSummary(forecastData, perModelByStock.get(Number(row.stock_id)) ?? []),
+      buildMlVoteSummary(forecastData, perModelByKey.get(`${Number(row.stock_id)}|${String(row.recommendation_date ?? '')}`) ?? []),
     )
     contextBySymbol.set(row.symbol, {
       score_v2: scoreV2,
@@ -1284,17 +1304,20 @@ paper.get('/drawdown-check', async (c) => {
   c.header('Cache-Control', 'no-store')
   const today = twToday()
   try {
-    const { results: held } = await paperDomainDatabase(c.env).prepare(
-      'SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(ACCOUNT_ID).all<{ symbol: string }>()
+    const db = paperDomainDatabase(c.env)
+    const [snap, { results: held }] = await Promise.all([
+      loadLatestNavSnapshot(db, ACCOUNT_ID),
+      db.prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(ACCOUNT_ID).all<{ symbol: string }>(),
+    ])
     const heldSymbols = new Set((held ?? []).map((row) => String(row.symbol)))
     let tradingConfigFailed = false
-    const result = await cachedPaperRead(c, 'paper:drawdown-check:v3', `${today}/${[...heldSymbols].sort().join(',')}`, 600,
+    const result = await cachedPaperRead(c, 'paper:drawdown-check:v3', drawdownCheckCacheKeyPath(today, snap, heldSymbols), 600,
       async () => {
         const trading = await getTradingConfig(c.env.KV).catch(() => null)
         tradingConfigFailed = trading == null
         const sharpeThreshold = trading?.risk?.sharpe_rolling_threshold ?? null
         return loadDrawdownCheck({
-          paper: paperDomainDatabase(c.env),
+          paper: db,
           research: databaseForDataDomain(c.env, 'research'),
           core: databaseForDataDomain(c.env, 'core'),
           learning: databaseForDataDomain(c.env, 'learning'),
@@ -1313,23 +1336,22 @@ paper.get('/drawdown-check', async (c) => {
 
 // GET /api/paper/portfolio-risk — exposure, largest stocks.sector share (L4 sector-cap grouping), weighted β vs 0050, highest pairwise ρ and
 // the largest holding / average volume, each with the KV limit the runtime enforces when there is one
-// (paperPortfolioRisk.ts). Cached 5 minutes per (date, cash, holdings), so a fill shows on the next read.
+// (paperPortfolioRisk.ts). NAV comes from the latest paper_daily_snapshots row (shared with /drawdown-check).
 paper.get('/portfolio-risk', async (c) => {
   c.header('Cache-Control', 'no-store')
   const today = twToday()
   try {
     const db = paperDomainDatabase(c.env)
-    const [acc, positionRows] = await Promise.all([
-      db.prepare('SELECT cash FROM paper_accounts WHERE id=?').bind(ACCOUNT_ID).first<{ cash: number }>(),
+    const [snap, positionRows] = await Promise.all([
+      loadLatestNavSnapshot(db, ACCOUNT_ID),
       db.prepare('SELECT symbol, shares FROM paper_positions WHERE account_id=? AND shares>0 ORDER BY symbol')
         .bind(ACCOUNT_ID).all<{ symbol: string; shares: number }>(),
     ])
-    if (!acc) return c.json({ error: '找不到 paper account' }, 404)
     const positions = (positionRows.results ?? []).map((row) => ({ symbol: String(row.symbol), shares: Number(row.shares) }))
-    const keyPath = `${today}/${Math.round(Number(acc.cash))}/${positions.map((p) => `${p.symbol}:${p.shares}`).join(',')}`
+    const keyPath = portfolioRiskCacheKeyPath(today, snap, positions)
     // A read whose market-risk runtime or trading config failed shows limits as unreadable: served once, not shared.
     let degraded = false
-    const result = await cachedPaperRead(c, 'paper:portfolio-risk:v3', keyPath, 300, async () => {
+    const result = await cachedPaperRead(c, 'paper:portfolio-risk:v4', keyPath, 300, async () => {
       const [risk, trading] = await Promise.all([getRiskConfig(c.env.KV), getTradingConfig(c.env.KV).catch(() => null)])
       // The level and exposure cap Paper buys use (same resolver as /market/risk/runtime).
       const runtime = await resolveCanonicalMarketRisk({
@@ -1342,19 +1364,12 @@ paper.get('/portfolio-risk', async (c) => {
         loadPortfolioMarketData(databaseForDataDomain(c.env, 'market'), symbols, today, priceRowsNeeded(limits)),
         loadPortfolioSectors(databaseForDataDomain(c.env, 'core'), symbols),
       ])
-      const closes = new Map<string, number>()
-      for (const row of market.prices) if (Number(row.close) > 0) closes.set(row.symbol, Number(row.close))
-      const [settlement, corporate] = await Promise.all([
-        getUnsettledSettlementSummary(db, ACCOUNT_ID),
-        corporateAccountRiskBounds(c.env, ACCOUNT_ID, closes),
-      ])
       return {
         status: 'success' as const,
         market_risk_level: runtime?.level ?? null,
         ...computePortfolioRisk({
           positions, prices: market.prices, sectors,
-          nav: { settled_cash: Number(acc.cash), net_unsettled: settlement.netUnsettledSettlement,
-            corporate_lower: corporate.lower, complete: corporate.complete },
+          nav: { snapshot: snap },
           limits, advBefore: today,
         }),
       }

@@ -173,12 +173,21 @@ async def _emit_subtask_callbacks(
     filtered_n = int(metrics.get("sell_marked_non_buy", 0) or 0)
     seed_rows_n = int(metrics.get("recommendation_seed_rows", 0) or 0)
     recommendation_closed = seed_rows_n > 0 and recos_n + filtered_n == seed_rows_n
+    seed_drop_audit = metrics.get("screener_seed_drop_audit")
+    seed_drop_suffix = ""
+    if isinstance(seed_drop_audit, dict):
+        drop_status = str(seed_drop_audit.get("status") or "")
+        drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+        seed_drop_suffix = f" seed_dropped_no_stock_id={drop_count}"
+        if drop_status and drop_status != "balanced":
+            seed_drop_suffix += f" seed_drop_audit={drop_status}"
     prediction_summary = (
         f"run_id={run_id} symbols={prediction_symbols}/{prediction_seed_symbols} rows={predictions_n} "
         f"models={prediction_models} incomplete_active_model_symbols={incomplete_active_models} "
         f"symbol_closure={prediction_symbol_closure} active_model_closure={incomplete_active_models == 0}"
+        f"{seed_drop_suffix}"
         if prediction_symbols > 0
-        else f"run_id={run_id} predictions={predictions_n}"
+        else f"run_id={run_id} predictions={predictions_n}{seed_drop_suffix}"
     )
 
     subtasks = [
@@ -573,11 +582,3 @@ async def oof_input_dependency_callback(request: Request):
         return await asyncio.to_thread(dispatch_ready, str(payload.get('stage_path') or ''))
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-@router.post('/v2/premarket-terminal-reconcile')
-async def premarket_terminal_reconcile(request:Request):
-    _check_service_token(request)
-    from services.premarket_pipeline import dispatch_terminal_reconciliation
-    body=await request.json()
-    try:return await asyncio.to_thread(dispatch_terminal_reconciliation,body['receipt'],body['context'],jobs_client=_jobs_client)
-    except ValueError as exc:raise HTTPException(409,str(exc)) from exc

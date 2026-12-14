@@ -1104,3 +1104,273 @@ def test_formal_rejects_mismatched_chain_dir_policy_chain_sha256(tmp_path, monke
     assert rc != 0
     assert capsys.readouterr().err.splitlines()[0] == 'policy_chain_sha256_mismatch'
     assert h.policy_grant_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Card #192 PR-1 tests: detect, prepare --replay / --expect-bundle-sha256, finalize
+# ---------------------------------------------------------------------------
+
+def test_detect_three_modes_and_board_header_compatibility(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+
+    # 1. mode=reuse
+    h.pre_classify_mode = 'reuse'
+    gh_out_reuse = tmp_path / 'gh-out-reuse.txt'
+    rc1 = repin_release.main(
+        ['detect', '--source', str(h.repo), '--pr', '700', '--head', head_sha, '--github-output', str(gh_out_reuse)],
+        deps=h.deps(),
+    )
+    assert rc1 == 0
+    assert json.loads(capsys.readouterr().out)['mode'] == 'reuse'
+    assert 'mode=reuse\n' in gh_out_reuse.read_text(encoding='utf-8')
+
+    # 2. mode=new-grant with Board: header + Release-Id / Review / Policy-Chain-Sha256
+    h.pre_classify_mode = 'new-grant'
+    h.classify_calls.clear()
+    pr_body = (
+        'Board: stockvision-board#192\n'
+        'Release-Id: repin-20261216\n'
+        f'Review: {REVIEW_PATH}\n'
+        f'Policy-Chain-Sha256: {"a" * 64}\n\n'
+        '## Summary\nBody prose mentioning Release-Id: ignored\n'
+    )
+    deps = h.deps()
+    deps.pr_body = lambda _n: pr_body
+    gh_out_ng = tmp_path / 'gh-out-ng.txt'
+    rc2 = repin_release.main(
+        ['detect', '--source', str(h.repo), '--pr', '701', '--head', head_sha, '--head-branch', 'release/train-20261216', '--github-output', str(gh_out_ng)],
+        deps=deps,
+    )
+    assert rc2 == 0
+    ng_payload = json.loads(capsys.readouterr().out)
+    assert ng_payload['mode'] == 'new-grant'
+    assert ng_payload['release_id'] == 'repin-20261216'
+    assert ng_payload['review'] == REVIEW_PATH
+    assert ng_payload['policy_chain_sha256'] == 'a' * 64
+
+    # 3. mode=already-repinned when HEAD carries Repin-Approval-Run trailer and classify reasons are post-repin only
+    h._write_repo_file('ml-controller/services/m2.py', 'x = 3\n')
+    _git(h.repo, 'commit', '-qam', 'chore(release): re-pin\n\nRepin-Approval-Run: 12345/1\n')
+    repinned_head = _git(h.repo, 'rev-parse', 'HEAD')
+    deps3 = h.deps()
+    deps3.classify = lambda _s, _l, _r: {
+        'mode': 'new-grant',
+        'reasons': ['release_manifest_repinned:native_execution_behavior_release.json'],
+    }
+    rc3 = repin_release.main(
+        ['detect', '--source', str(h.repo), '--pr', '702', '--head', repinned_head],
+        deps=deps3,
+    )
+    assert rc3 == 0
+    assert json.loads(capsys.readouterr().out)['mode'] == 'already-repinned'
+
+
+@pytest.mark.parametrize(
+    ('bad_body', 'expected_code'),
+    [
+        ('Release-Id: repin-20261216\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:board'),
+        ('Board: stockvision-board#192\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:release_id'),
+        ('Board: stockvision-board#192\nRelease-Id: BAD_UPPER\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:release_id'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: /abs/path.md\n', 'pr_fields_missing:review'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: nonexistent/file.md\n', 'pr_fields_missing:review'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: ' + REVIEW_PATH + '\nPolicy-Chain-Sha256: nothex\n', 'pr_fields_missing:policy_chain_sha256'),
+    ],
+)
+def test_detect_rejects_missing_or_invalid_pr_fields(tmp_path, monkeypatch, capsys, bad_body, expected_code) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+    deps = h.deps()
+    deps.pr_body = lambda _n: bad_body
+    rc = repin_release.main(['detect', '--source', str(h.repo), '--pr', '703', '--head', head_sha], deps=deps)
+    assert rc == 1
+    assert capsys.readouterr().err.splitlines()[0] == expected_code
+
+
+@pytest.mark.parametrize(
+    'board_line',
+    [
+        'Board: stockvision-board#192',
+        'Board：stockvision-board#192',
+        'Board issue: stockvision-board#192',
+        'stockvision-board#192',
+    ],
+)
+def test_detect_accepts_all_mark_live_board_headers_before_release_fields(
+    tmp_path, monkeypatch, capsys, board_line: str
+) -> None:
+    board_dir = str((ROOT / 'ci' / 'board').resolve())
+    if board_dir not in sys.path:
+        sys.path.insert(0, board_dir)
+    import mark_live
+
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+
+    body = f'{board_line}\nRelease-Id: repin-20261216\nReview: {REVIEW_PATH}\n\n## Summary\n'
+    assert mark_live._header_board_refs(body) == {192}
+    deps = h.deps()
+    deps.pr_body = lambda _n: body
+    rc = repin_release.main(['detect', '--source', str(h.repo), '--pr', '704', '--head', head_sha], deps=deps)
+    assert rc == 0, capsys.readouterr().err
+    out = json.loads(capsys.readouterr().out)
+    assert out['mode'] == 'new-grant'
+    assert out['release_id'] == 'repin-20261216'
+
+
+def test_detect_rejects_board_header_after_release_fields(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    h._write_repo_file(REVIEW_PATH, '# review\n')
+    _git(h.repo, 'add', REVIEW_PATH)
+    _git(h.repo, 'commit', '-qm', 'add review doc')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+
+    bad_order = f'Release-Id: repin-20261216\nReview: {REVIEW_PATH}\nBoard: stockvision-board#192\n'
+    deps = h.deps()
+    deps.pr_body = lambda _n: bad_order
+    rc = repin_release.main(['detect', '--source', str(h.repo), '--pr', '705', '--head', head_sha], deps=deps)
+    assert rc == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'pr_fields_missing:board_header_order'
+
+
+def test_prepare_replay_uses_snapshot_without_gh_or_health_and_checks_sandbox_and_bundle_sha(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    h = RepinHarness(tmp_path, monkeypatch)
+    prior_dir = tmp_path / 'prior'
+    prior_dir.mkdir()
+    snap_path = tmp_path / 'snapshot.json'
+    snap_path.write_text(
+        json.dumps({
+            'live_sha': h.live_sha,
+            'controller_runs_active': [],
+            'prior_dir': str(prior_dir),
+        }),
+        encoding='utf-8',
+    )
+
+    # Scrub any host/CI env keys matching the sandbox blacklist so the clean-sandbox cases are deterministic
+    import os
+    from repin_replay import rules as replay_rules
+    for k in replay_rules.find_forbidden_env_keys(os.environ):
+        monkeypatch.delenv(k, raising=False)
+
+    # Without REPIN_SANDBOX=1 -> repin_replay_outside_sandbox
+    monkeypatch.delenv('REPIN_SANDBOX', raising=False)
+    deps_no_net = h.deps()
+    deps_no_net.controller_runs_active = lambda: pytest.fail('must not call gh in replay mode')
+    deps_no_net.live_sha = lambda: pytest.fail('must not call /health in replay mode')
+    rc_out = repin_release.main(
+        [
+            'prepare', '--source', str(h.repo), '--out', str(tmp_path / 'out-nosandbox'),
+            '--release-id', RELEASE_ID, '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH, '--replay', str(snap_path),
+        ],
+        deps=deps_no_net,
+    )
+    assert rc_out == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'repin_replay_outside_sandbox'
+
+    # With REPIN_SANDBOX=1 and forbidden env var -> repin_replay_outside_sandbox
+    monkeypatch.setenv('REPIN_SANDBOX', '1')
+    monkeypatch.setenv('ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'leaked')
+    rc_bad_env = repin_release.main(
+        [
+            'prepare', '--source', str(h.repo), '--out', str(tmp_path / 'out-badenv'),
+            '--release-id', RELEASE_ID, '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH, '--replay', str(snap_path),
+        ],
+        deps=deps_no_net,
+    )
+    assert rc_bad_env == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'repin_replay_outside_sandbox'
+    monkeypatch.delenv('ACTIONS_ID_TOKEN_REQUEST_TOKEN', raising=False)
+
+    # Mismatched --expect-bundle-sha256 -> bundle_sha_ci_mismatch
+    rc_bad_sha = repin_release.main(
+        [
+            'prepare', '--source', str(h.repo), '--out', str(tmp_path / 'out-badsha'),
+            '--release-id', RELEASE_ID, '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH, '--replay', str(snap_path),
+            '--expect-bundle-sha256', '0' * 64,
+        ],
+        deps=deps_no_net,
+    )
+    assert rc_bad_sha == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'bundle_sha_ci_mismatch'
+
+    # Happy path replay: succeeds with 0 gh/health calls and passes --prior-dir from snapshot
+    h.classify_calls.clear()
+    h.admission_argvs.clear()
+    rc_ok = repin_release.main(
+        [
+            'prepare', '--source', str(h.repo), '--out', str(tmp_path / 'out-replay-ok'),
+            '--release-id', RELEASE_ID, '--authorization-file', str(h.auth_file),
+            '--review', REVIEW_PATH, '--replay', str(snap_path),
+            '--expect-bundle-sha256', _sha(BUNDLE_BYTES),
+        ],
+        deps=deps_no_net,
+    )
+    assert rc_ok == 0, capsys.readouterr().err
+    assert '--prior-dir' in h.admission_argvs[0]
+    assert str(prior_dir) in h.admission_argvs[0]
+
+
+def test_finalize_preconditions_and_exit_codes(tmp_path, monkeypatch, capsys) -> None:
+    h = RepinHarness(tmp_path, monkeypatch, branch='main')
+    head_sha = _git(h.repo, 'rev-parse', 'HEAD')
+    rel_out = tmp_path / 'rel-out'
+    (rel_out / 'rollout').mkdir(parents=True)
+    (rel_out / 'verify').mkdir(parents=True)
+
+    # 1. Not verified -> exit 1
+    (rel_out / 'rollout' / 'controller-release.json').write_text(
+        json.dumps({'status': 'rolled_out', 'source_sha': head_sha}), encoding='utf-8',
+    )
+    (rel_out / 'verify' / 'verify.json').write_text('{"ok": true}\n', encoding='utf-8')
+    deps = h.deps()
+    deps.live_sha = lambda: head_sha
+    rc1 = repin_release.main(['finalize', '--source', str(h.repo), '--release-out', str(rel_out)], deps=deps)
+    assert rc1 == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'release_not_verified'
+
+    # 2. Live != source_sha -> exit 1
+    (rel_out / 'rollout' / 'controller-release.json').write_text(
+        json.dumps({'status': 'verified', 'source_sha': head_sha}), encoding='utf-8',
+    )
+    deps.live_sha = lambda: 'f' * 40
+    rc2 = repin_release.main(['finalize', '--source', str(h.repo), '--release-out', str(rel_out)], deps=deps)
+    assert rc2 == 1
+    assert capsys.readouterr().err.splitlines()[0] == 'live_sha_mismatch'
+
+    # 3. mark_live fails -> exit 3 with board_update_failed + no-rollback notice
+    deps.live_sha = lambda: head_sha
+    deps.run_mark_live = lambda argv, _cwd: subprocess.CompletedProcess(argv, 1, stdout='', stderr='graphql fail')
+    rc3 = repin_release.main(['finalize', '--source', str(h.repo), '--release-out', str(rel_out)], deps=deps)
+    err3 = capsys.readouterr().err
+    assert rc3 == 3
+    assert err3.splitlines()[0] == 'board_update_failed'
+    assert '不需回滾' in err3
+
+    # 4. Success -> exit 0 and invokes mark_live.py --unit controller --sha <head_sha>
+    captured_argv: list[list[str]] = []
+
+    def ok_mark_live(argv: list[str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        captured_argv.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='ok\n', stderr='')
+
+    deps.run_mark_live = ok_mark_live
+    rc4 = repin_release.main(['finalize', '--source', str(h.repo), '--release-out', str(rel_out)], deps=deps)
+    assert rc4 == 0, capsys.readouterr().err
+    assert len(captured_argv) == 1
+    assert captured_argv[0][1].endswith('ci/board/mark_live.py')
+    assert captured_argv[0][2:] == ['--unit', 'controller', '--sha', head_sha]

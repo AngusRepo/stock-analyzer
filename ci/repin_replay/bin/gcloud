@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Replay shim for `gcloud` placed first on PATH inside sandbox A (Card #192 PR-1).
+
+SA Decision D4 + CR S1 (CodeQL):
+- `gcloud secrets versions access ...` NEVER reads from the snapshot; returns a per-run
+  non-empty dummy placeholder string supplied by B via `REPIN_PLACEHOLDER_VALUE` (or a
+  fresh UUID4 tag if unset) — never a real credential.
+- All other commands look up `gcloud:<argv_json>` in REPIN_SNAPSHOT; on miss, writes
+  REPIN_MISS_OUT and exits 75.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+
+def _write_miss_and_exit(argv: list[str]) -> None:
+    miss_out = os.environ.get('REPIN_MISS_OUT', '').strip()
+    if miss_out:
+        p = Path(miss_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({'kind': 'gcloud', 'argv': argv}, ensure_ascii=False) + '\n', encoding='utf-8')
+    sys.stderr.write('replay_miss:gcloud\n')
+    sys.exit(75)
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    # SA Decision D4: non-credential dummy placeholder for secret access — never recorded in snapshot.
+    if len(argv) >= 3 and argv[0] == 'secrets' and argv[1] == 'versions' and argv[2] == 'access':
+        dummy = os.environ.get('REPIN_PLACEHOLDER_VALUE', '').strip()
+        if not dummy:
+            dummy = 'repin-placeholder-' + uuid.uuid4().hex
+        sys.stdout.write(dummy + '\n')
+        return 0
+
+    snap_path = os.environ.get('REPIN_SNAPSHOT', '').strip()
+    if not snap_path:
+        sys.stderr.write('repin_snapshot_env_missing\n')
+        return 75
+    snapshot = json.loads(Path(snap_path).read_text(encoding='utf-8'))
+    gcloud_map = snapshot.get('gcloud') if isinstance(snapshot.get('gcloud'), dict) else {}
+
+    # Try exact argv first; also strip trailing --project=... if recorded without project flag.
+    candidates = [argv]
+    stripped = [a for a in argv if not a.startswith('--project=')]
+    if stripped != argv:
+        candidates.append(stripped)
+
+    for cand in candidates:
+        key = 'gcloud:' + json.dumps(cand, separators=(',', ':'))
+        entry = gcloud_map.get(key)
+        if entry is None:
+            alt_key = 'gcloud:' + json.dumps(cand)
+            entry = gcloud_map.get(alt_key)
+        if entry is not None:
+            stdout_bytes = base64.b64decode(entry.get('stdout_b64', ''))
+            sys.stdout.buffer.write(stdout_bytes)
+            sys.stdout.buffer.flush()
+            return int(entry.get('returncode', 0))
+
+    _write_miss_and_exit(argv)
+    return 75
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -13,7 +13,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / 'ci' / 'compare_failures.py'
 P9_SCRIPT = REPO / 'scripts' / 'p9_gate.ps1'
-SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service')
+SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji')
 P9_TEST = 'controller: tests.test_verify_pipeline_graph::test_fixture'
 OTHER_TEST = 'controller: tests.test_tabpack_core16::test_fixture'
 FIXTURE_TODAY = '2026-12-11'
@@ -120,6 +120,28 @@ def test_service_failures_block_unless_allowlisted_preexisting(tmp_path):
             assert 'pre-existing failures not in ci/known_failures.txt' in result.stdout and test in result.stdout
         if name == 'new':
             assert '### service: new failures' in result.stdout and test in result.stdout
+
+
+def test_shioaji_failures_block_unless_allowlisted_preexisting(tmp_path):
+    test = 'shioaji: shioaji-proxy/tests.test_proxy::test_fixture'
+    cases = (
+        ('preexisting-allowlisted', {'shioaji': [test]}, {'shioaji': [test]},
+         [f'{test} # board#653 allowlisted; remove after {FIXTURE_EXPIRY}'], 0),
+        ('preexisting-unlisted', {'shioaji': [test]}, {'shioaji': [test]}, [], 1),
+        ('new', {'shioaji': [test]}, {},
+         [f'{test} # board#653 allowlisted; remove after {FIXTURE_EXPIRY}'], 1),
+        ('install', {'shioaji': ['shioaji: dependency install']}, {'shioaji': ['shioaji: dependency install']},
+         [f'shioaji: dependency install # board#653 infra; remove after {FIXTURE_EXPIRY}'], 1),
+    )
+    for name, head, base, known, code in cases:
+        root = tmp_path / name
+        root.mkdir()
+        result = gate(root, head=head, base=base, known_failures=known, today=FIXTURE_TODAY)
+        assert result.returncode == code, (name, result.stdout)
+        if name == 'preexisting-unlisted':
+            assert 'pre-existing failures not in ci/known_failures.txt' in result.stdout and test in result.stdout
+        if name == 'new':
+            assert '### shioaji: new failures' in result.stdout and test in result.stdout
 
 
 def test_new_failure_in_allowlist_still_blocks(tmp_path):

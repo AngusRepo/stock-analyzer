@@ -56,7 +56,7 @@ test('explicit empty outcome is preserved for an unchanged plan',async()=>{
 test('daily-plan owner never settles when the corporate source cannot be published',async()=>{
  let settled=0
  const work=premarketWork({PAPER_DAILY_PLAN_OWNER:'premarket_once_v1'} as any,date,{
-  warmup:async()=>'ok', afterClosePaperRecovery:()=>false,
+  warmup:async()=>'ok',
   ensurePaperCorporateSource:async()=>{throw new Error('fixture_source_outage')},
   settle:async()=>{settled++},
  })

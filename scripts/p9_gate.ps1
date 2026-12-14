@@ -35,9 +35,24 @@ Write-Host '[P9 gate] worker contract tests'
 $WorkerTestSources = @(Get-ChildItem -Path (Join-Path (Get-Location) 'src\lib') -Filter '*.test.ts' |
   Sort-Object Name |
   ForEach-Object { "src/lib/$($_.Name)" })
-# The monitoring Worker (wrangler.monitoring.toml) shares this package: same list as ci/run_suite.sh.
+# Routes, node-runner, monitoring Worker, and repo tools tests share this package: same list as ci/run_suite.sh.
+foreach ($subDir in @('src\routes', 'src\node-runner')) {
+  $fullSub = Join-Path (Get-Location) $subDir
+  if (Test-Path -LiteralPath $fullSub) {
+    $relPrefix = $subDir.Replace('\', '/')
+    $WorkerTestSources += @(Get-ChildItem -Path $fullSub -Filter '*.test.ts' |
+      Sort-Object Name |
+      ForEach-Object { "$relPrefix/$($_.Name)" })
+  }
+}
 $WorkerTestSources += @(Get-ChildItem -Path (Join-Path (Get-Location) 'src\monitoring') -Filter '*.test.ts' -Recurse |
   ForEach-Object { $_.FullName.Substring((Get-Location).Path.Length + 1).Replace('\', '/') } | Sort-Object)
+$ToolsDir = Join-Path $Root 'tools'
+if (Test-Path -LiteralPath $ToolsDir) {
+  $WorkerTestSources += @(Get-ChildItem -Path $ToolsDir -Filter '*.test.ts' |
+    Sort-Object Name |
+    ForEach-Object { "../tools/$($_.Name)" })
+}
 # Same runner and concurrency as the Linux ci worker suite (ci/run_suite.sh): one process per test
 # file, a file passes when its process exits 0. Batched so the file list stays under the Windows
 # command-line limit.

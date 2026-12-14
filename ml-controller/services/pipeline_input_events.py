@@ -214,38 +214,57 @@ def defer_prep(*, payloads, receipt_template, lock_key, lock_run_id, pit_variant
     started = time.monotonic()
 
     from services.prep_compact_rows import materialize_prep_payload
+    from services.runtime_phase_metrics import measured_phase
     encode_lock = threading.Lock()
 
     def persist(payload):
         # OOM-1106: json.dumps holds the GIL, so encoding one batch at a time costs no
         # throughput, and only one batch's rows are expanded to Python objects at once.
-        with encode_lock:
-            raw = encoded(materialize_prep_payload(payload))
-        raw = gzip.compress(raw, mtime=0)
-        path = PREFIX + 'batches/' + digest(raw) + '.json.gz'
-        blob = store.blob(path)
-        try:
-            blob.upload_from_string(raw, content_type='application/gzip', if_generation_match=0)
-        except PreconditionFailed:
-            if digest(blob.download_as_bytes()) != digest(raw):
-                raise ValueError('pipeline_input_batch_conflict')
-        return {'path': path, 'sha256': digest(raw)}, len(raw)
+        with measured_phase('defer_prep.encode'):
+            t0 = time.monotonic()
+            with encode_lock:
+                raw = encoded(materialize_prep_payload(payload))
+            enc_s = time.monotonic() - t0
+        with measured_phase('defer_prep.gzip'):
+            t1 = time.monotonic()
+            raw = gzip.compress(raw, mtime=0)
+            gz_s = time.monotonic() - t1
+        sha = digest(raw)
+        path = PREFIX + 'batches/' + sha + '.json.gz'
+        with measured_phase('defer_prep.upload'):
+            t2 = time.monotonic()
+            blob = store.blob(path)
+            try:
+                blob.upload_from_string(raw, content_type='application/gzip', if_generation_match=0)
+            except PreconditionFailed:
+                if digest(blob.download_as_bytes()) != sha:
+                    raise ValueError('pipeline_input_batch_conflict')
+            up_s = time.monotonic() - t2
+        return {'path': path, 'sha256': sha}, len(raw), enc_s, gz_s, up_s
 
     # Compression and uploads release the GIL; map keeps refs in batch order.
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(payloads)))) as pool:
-        persisted = list(pool.map(persist, payloads))
-    refs = [ref for ref, _ in persisted]
-    log.info('[InputEvents] prep batches persisted count=%d bytes=%d seconds=%.1f',
-             len(refs), sum(size for _, size in persisted), time.monotonic() - started)
+    with measured_phase('defer_prep.persist_batches'):
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(payloads)))) as pool:
+            rows = list(pool.map(persist, payloads))
+    refs = [ref for ref, _, _, _, _ in rows]
+    log.info(
+        '[InputEvents] prep batches persisted count=%d bytes=%d seconds=%.1f '
+        'encode_cpu_s=%.1f gzip_cpu_s=%.1f upload_s=%.1f',
+        len(refs), sum(size for _, size, _, _, _ in rows), time.monotonic() - started,
+        sum(enc_s for _, _, enc_s, _, _ in rows),
+        sum(gz_s for _, _, _, gz_s, _ in rows),
+        sum(up_s for _, _, _, _, up_s in rows),
+    )
     spec = {'batches': refs, 'receipt_template': receipt_template, 'lock_key': lock_key, 'lock_run_id': lock_run_id}
     if pit_variants:
         spec['pit_variants'] = pit_variants  # absent otherwise, so legacy stage digests are unchanged
     store, path, stage = register('prep', spec)
     launched = time.monotonic()
-    try:
-        _launch_missing_prep(store, path, stage)
-    except Exception:
-        log.exception('Prep dispatch uncertain; retained for reconciliation')
+    with measured_phase('defer_prep.dispatch'):
+        try:
+            _launch_missing_prep(store, path, stage)
+        except Exception:
+            log.exception('Prep dispatch uncertain; retained for reconciliation')
     log.info('[InputEvents] prep dispatch seconds=%.1f total_seconds=%.1f',
              time.monotonic() - launched, time.monotonic() - started)
     raise InputDeferred(path, 'prep')

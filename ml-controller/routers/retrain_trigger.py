@@ -1834,37 +1834,44 @@ async def _trigger_universal_retrain_impl(
         verified_market_history = None
         if req.prep_only:
             from services.training_price_capture import load_training_price_capture, load_training_institutional_capture, load_training_market_cap_capture
+            from services.runtime_phase_metrics import measured_phase
             try:
-                prices_map, indicators_map, price_capture = load_training_price_capture(
-                    prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
-                    prices_lookback=prices_lookback, run_date=run_date,
-                    prior_prices=prices_map, prior_indicators=indicators_map, compact=True)
-                chips_map, institutional_capture = load_training_institutional_capture(
-                    prep_bucket, price_capture=price_capture, run_date=run_date,
-                    stock_rows=stock_rows, prices_map=prices_map, prior_chips=chips_map)
-                per_stock_ts_map, market_cap_capture = load_training_market_cap_capture(
-                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows,
-                    prices_map=prices_map, prior_ts=per_stock_ts_map, in_place=True)
+                with measured_phase("prep_capture.price"):
+                    prices_map, indicators_map, price_capture = load_training_price_capture(
+                        prep_bucket, sequence_gcs_prefix=req.sequence_gcs_prefix, stock_rows=stock_rows,
+                        prices_lookback=prices_lookback, run_date=run_date,
+                        prior_prices=prices_map, prior_indicators=indicators_map, compact=True)
+                with measured_phase("prep_capture.institutional"):
+                    chips_map, institutional_capture = load_training_institutional_capture(
+                        prep_bucket, price_capture=price_capture, run_date=run_date,
+                        stock_rows=stock_rows, prices_map=prices_map, prior_chips=chips_map)
+                with measured_phase("prep_capture.market_cap"):
+                    per_stock_ts_map, market_cap_capture = load_training_market_cap_capture(
+                        prep_bucket, price_capture=price_capture, stock_rows=stock_rows,
+                        prices_map=prices_map, prior_ts=per_stock_ts_map, in_place=True)
                 from services.training_auxiliary_capture import load_training_auxiliary_capture
                 from services.daily_inference_composition import load_composition
-                composition = load_composition(prep_bucket,price_capture=price_capture,run_date=run_date) if req.inference_only else None
-                if r33_prep:
-                    from services.training_auxiliary_capture import select_field_captures
-                    aux_options = {"field_captures": select_field_captures(prep_bucket, price_capture=price_capture, run_date=run_date)}
-                else:
-                    aux_options = {}
-                per_stock_ts_map, chips_map, auxiliary_capture = load_training_auxiliary_capture(
-                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
-                    prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                    in_place=True, **aux_options)
+                with measured_phase("prep_capture.auxiliary"):
+                    composition = load_composition(prep_bucket,price_capture=price_capture,run_date=run_date) if req.inference_only else None
+                    if r33_prep:
+                        from services.training_auxiliary_capture import select_field_captures
+                        aux_options = {"field_captures": select_field_captures(prep_bucket, price_capture=price_capture, run_date=run_date)}
+                    else:
+                        aux_options = {}
+                    per_stock_ts_map, chips_map, auxiliary_capture = load_training_auxiliary_capture(
+                        prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
+                        prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
+                        in_place=True, **aux_options)
                 from services.training_long_sources import bind_long_sources
-                per_stock_ts_map, chips_map, long_source_capture = bind_long_sources(
-                    prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
-                    prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
-                    in_place=True, **({"historical_broker": True} if r33_prep else {}))
+                with measured_phase("prep_capture.long_sources"):
+                    per_stock_ts_map, chips_map, long_source_capture = bind_long_sources(
+                        prep_bucket, price_capture=price_capture, stock_rows=stock_rows, prices_map=prices_map,
+                        prior_ts=per_stock_ts_map, prior_chips=chips_map, run_date=run_date,inference_composition=composition,
+                        in_place=True, **({"historical_broker": True} if r33_prep else {}))
                 from services.training_global_capture import read_market_history
-                verified_market_history, global_capture = read_market_history(prep_bucket,price_capture=price_capture,
-                    us_component=dataset_snapshot_info["source_integrity"]["component_meta"]["us_market_signals"])
+                with measured_phase("prep_capture.global"):
+                    verified_market_history, global_capture = read_market_history(prep_bucket,price_capture=price_capture,
+                        us_component=dataset_snapshot_info["source_integrity"]["component_meta"]["us_market_signals"])
             except Exception as exc:
                 retrain_lock.release(lock_key, expected_metadata={"run_id":run_id})
                 _upsert_retrain_status(run_id, status="prep_failed",

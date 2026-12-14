@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { replayDomainMigrations } from '../../scripts/build-domain-schemas.mjs'
 import {
   LEARNING_RELEASED_FLOOR_DATASETS,
@@ -13,7 +14,7 @@ import {
   releasedFloorMarkerPrefix,
 } from './learningReleasedDateFloor'
 
-const WORKER_ROOT = new URL('../../', import.meta.url).pathname
+const WORKER_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 const DATE_GLOB = '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
 const LEARNING_0082 = fs.readFileSync(new URL('../../domain-migrations/learning/0082_release_floor_marker_short_glob.sql', import.meta.url), 'utf8')
 

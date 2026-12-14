@@ -397,7 +397,7 @@ const screenerSeedDomainOwner = fs.readFileSync('../ml-controller/services/scree
 
 {
   assert(!stocksRoute.includes('function computeTechnicalIndicators'), 'stocks route must not own indicator formula implementation')
-  assert(stocksRoute.includes("../lib/technicalIndicators"), 'stocks route should call technical indicator domain service')
+  assert(!stocksRoute.includes('../lib/technicalIndicators'), 'stocks route must not import technical indicator writer for GET requests (Card #654 HC-02)')
 }
 {
   assert(

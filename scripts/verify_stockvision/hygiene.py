@@ -54,6 +54,17 @@ _BARE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\-/])([A-Za-z0-9_\-]{32,})(?![A-Za-
 _HEX_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SNAKE_IDENT_RE = re.compile(r"^[a-z]+(?:_[a-z0-9]+){2,}$")
 _KEBAB_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+){2,}-v\d+$")
+_KEBAB_WORD_SEG_RE = re.compile(r"^[a-z]{2,16}$")
+_KEBAB_LABEL_SEG_RE = re.compile(r"^[a-z]{1,12}\d{1,2}$")
+_KEBAB_NUM_SEG_RE = re.compile(r"^\d{1,8}$")
+_CLOUDRUN_REV_SEQ_RE = re.compile(r"^\d{5}$")
+_CLOUDRUN_REV_SUFFIX_RE = re.compile(r"^[a-z0-9]{3}$")
+_KEBAB_SECRET_PREFIXES = frozenset({
+    "sk", "pk", "rk", "ak", "as", "ghp", "gho", "ghu", "ghs", "ghr", "glpat", "cfut", "xoxb", "xoxp", "xoxa",
+})
+_KEBAB_SECRET_SEGMENTS = frozenset({
+    "secret", "token", "password", "passwd", "apikey", "bearer", "jwt", "credential", "key", "auth",
+})
 
 _HOST_BUCKET_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"https?://[a-z0-9.-]*stockvision-worker[a-z0-9.-]*\.workers\.dev", re.I), "<worker-host>"),
@@ -132,6 +143,45 @@ def _redact_header_line(match: re.Match[str]) -> str:
     return f"{prefix}{_tag(raw_val)}"
 
 
+def _is_safe_kebab_resource_name(token: str) -> bool:
+    """Allow public lowercase kebab-case GCP scheduler job and Cloud Run revision names.
+
+    Rejects uppercase, underscores, UUIDs, mixed-hex/high-entropy segments, secret-like
+    prefixes/words, and long numeric IDs so real secrets remain strictly redacted.
+    """
+    if "-" not in token or "_" in token or token != token.lower():
+        return False
+    segments = token.split("-")
+    if len(segments) < 4 or any(not seg for seg in segments):
+        return False
+    if segments[0] in _KEBAB_SECRET_PREFIXES:
+        return False
+    if any(seg in _KEBAB_SECRET_SEGMENTS for seg in segments):
+        return False
+    if not (_KEBAB_WORD_SEG_RE.fullmatch(segments[0]) or _KEBAB_LABEL_SEG_RE.fullmatch(segments[0])):
+        return False
+    alpha_count = 0
+    alpha_chars = 0
+    last_idx = len(segments) - 1
+    for i, seg in enumerate(segments):
+        if _KEBAB_WORD_SEG_RE.fullmatch(seg):
+            alpha_count += 1
+            alpha_chars += len(seg)
+        elif _KEBAB_LABEL_SEG_RE.fullmatch(seg):
+            continue
+        elif _KEBAB_NUM_SEG_RE.fullmatch(seg):
+            continue
+        elif (
+            i == last_idx
+            and _CLOUDRUN_REV_SEQ_RE.fullmatch(segments[i - 1])
+            and _CLOUDRUN_REV_SUFFIX_RE.fullmatch(seg)
+        ):
+            continue
+        else:
+            return False
+    return alpha_count >= 2 and alpha_chars >= 10
+
+
 def _redact_bare_token(match: re.Match[str]) -> str:
     token = match.group(1)
     if _HEX_SHA_RE.fullmatch(token):
@@ -139,6 +189,8 @@ def _redact_bare_token(match: re.Match[str]) -> str:
     if _SNAKE_IDENT_RE.fullmatch(token):
         return token
     if _KEBAB_SCHEMA_RE.fullmatch(token):
+        return token
+    if _is_safe_kebab_resource_name(token):
         return token
     if token.startswith("redacted:len="):
         return token

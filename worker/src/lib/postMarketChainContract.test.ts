@@ -247,7 +247,7 @@ assert(
     postMarketChain.indexOf("'paper-intraday-cache-clear', env => clearOpenPositionIntradayPriceCache") <
     postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired')") &&
     postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'linucb-reward-ledger', 'linucb_retired')") <
-    postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate(env, { refreshLedger: false })"),
+    postMarketChain.indexOf("'adapt',\n    (env, budget) => runAdaptiveUpdateWithRetry("),
   'LinUCB is retired (12/1): the chain records a skip receipt in its old slot and never refreshes the ledger',
 )
 assert(
@@ -283,7 +283,7 @@ assert(
   'post-verify chain must include paper-active postmarket promotion closure',
 )
 assert(
-  postMarketChain.indexOf("'adapt', env => runAdaptiveUpdate") <
+  postMarketChain.indexOf("'adapt',\n    (env, budget) => runAdaptiveUpdateWithRetry(") <
     postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired')") &&
     postMarketChain.indexOf("logSkippedHistoricalTask(env, ctx, 'daily-report', 'daily_report_retired')") <
     postMarketChain.indexOf("'paper-active-postmarket', env => runPaperActivePostmarketPromotion"),

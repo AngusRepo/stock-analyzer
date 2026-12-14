@@ -1,7 +1,5 @@
 """Truthful historical exclusion; never a prospective NAV success or credit."""
-from copy import deepcopy
-from datetime import datetime,timezone,timedelta
-import os
+from datetime import datetime
 from services.paired_nav_journal import digest
 
 ERRORS=frozenset((
@@ -31,32 +29,3 @@ def valid(collection):
             and receipt['cold_receipt']['payload_checksum']==manifest['payload_checksum']
             and receipt['cold_receipt']['snapshot_id']==manifest['snapshot_id'])
     except (KeyError,TypeError,ValueError,RecursionError):return False
-
-def reconcile(state,*,query,now=None):
-    """Only the exact authorized Paper day and immutable historical manifest."""
-    from services.paired_nav_pipeline import pipeline_shadow_errors
-    collection=state.get('paired_nav_collection')
-    if isinstance(collection,dict) and collection.get('historical_exclusion'):
-        if not valid(collection):raise ValueError('paired_nav_invalid_historical_exclusion')
-        return collection
-    if set(pipeline_shadow_errors(collection))!=ERRORS:return collection
-    now=now or datetime.now(timezone.utc);tw=now.astimezone(timezone(timedelta(hours=8)))
-    context=state.get('premarket_context') or {}
-    if (os.environ.get('PIPELINE_DAILY_PLAN_OWNER')!='premarket_once_v1' or state.get('run_date')!='2026-10-15'
-            or context.get('trade_date')!='2026-10-16' or tw.date().isoformat()!='2026-10-16'):
-        return collection
-    if ((state.get('trading_config') or {}).get('l4Distribution') or {}).get('scope')!='paper':return collection
-    manifests=query('SELECT * FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?',[collection['snapshot_id']])
-    cold=query('SELECT * FROM paired_nav_cold_objects_v1 WHERE snapshot_id=?',[collection['snapshot_id']])
-    if len(manifests)!=1 or len(cold)!=1:raise ValueError('paired_nav_historical_manifest_missing')
-    manifest=manifests[0]
-    if (manifest['source_run_id']!=state.get('producer_run_id') or manifest['signal_date']!=state['run_date']
-            or datetime.fromisoformat(manifest['frozen_at'].replace('Z','+00:00'))>now):
-        raise ValueError('paired_nav_historical_manifest_identity_changed')
-    body=dict(schema_version='historical-atomic-exclusion-v1',excluded_domain='atomic_native_comparison',
-        signal_date=state['run_date'],trade_date=context['trade_date'],canonical_run_id=state['producer_run_id'],
-        manifest=deepcopy(manifest),cold_receipt=deepcopy(cold[0]),original_collection=deepcopy(collection),
-        nav_maturity_credit=0,promotion_allowed=False,prospective_credit=False,can_write_order=False)
-    result={**collection,'status':'historical_not_prospective','historical_exclusion':{**body,'receipt_checksum':digest(body)}}
-    if not valid(result):raise ValueError('paired_nav_invalid_historical_exclusion')
-    return result

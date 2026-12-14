@@ -330,8 +330,8 @@ def _prewarm_training_input_cache(
         from google.cloud import storage
         from app.gcs_batch_io import (
             diff_gcs_batch_cache_stats,
-            download_existing_blobs,
             get_gcs_batch_cache_stats,
+            prewarm_disk_cache_blobs,
             prune_gcs_batch_disk_cache,
         )
 
@@ -345,8 +345,8 @@ def _prewarm_training_input_cache(
             for index in range(count)
         ]
         before = get_gcs_batch_cache_stats()
-        loaded = download_existing_blobs(bucket, keys, max_workers=4)
-        missing = [key for key, raw in loaded if raw is None]
+        prewarmed = prewarm_disk_cache_blobs(bucket, [(key, None) for key in keys], max_workers=4)
+        missing = list(prewarmed["missing_objects"])
         retention = prune_gcs_batch_disk_cache() if prune_volume else None
         training_input_cache_volume.commit()
         cache_stats = diff_gcs_batch_cache_stats(before, get_gcs_batch_cache_stats())
@@ -358,8 +358,8 @@ def _prewarm_training_input_cache(
             "cache_role": "performance_only",
             "production_effect": False,
             "inputs": [{"gcs_prefix": prefix, "batch_count": count} for prefix, count in inputs],
-            "objects": sum(1 for _, raw in loaded if raw is not None),
-            "bytes": sum(len(raw) for _, raw in loaded if raw is not None),
+            "objects": int(prewarmed["objects"]),
+            "bytes": int(prewarmed["bytes"]),
             "missing_objects": missing,
             "cache_stats": cache_stats,
             "retention": retention,
@@ -2490,6 +2490,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             horizon_used=5,
             version=active_versions.get("PatchTST", "v1"),
             artifact_identity=_artifact_identity("PatchTST"),
+            signal_date=payload.get("run_date"),
         )
         return {"results": results, "n_input": len(series), "n_success": sum(1 for r in results if not r.get("error"))}
 
@@ -2502,6 +2503,7 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             horizon_used=5,
             version=active_versions.get("iTransformer", "v1"),
             artifact_identity=_artifact_identity("iTransformer"),
+            signal_date=payload.get("run_date"),
         )
         return {"results": results, "n_input": len(series), "n_success": sum(1 for r in results if not r.get("error"))}
 
@@ -2526,8 +2528,8 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             predictors={
                 "DLinear": dlinear_batch_predict,
                 "TimeXer": lambda **kwargs: _timexer_predict(shadow=True, **kwargs),
-                "PatchTST": patchtst_batch_predict,
-                "iTransformer": itransformer_batch_predict,
+                "PatchTST": lambda **kwargs: patchtst_batch_predict(signal_date=payload.get("run_date"), **kwargs),
+                "iTransformer": lambda **kwargs: itransformer_batch_predict(signal_date=payload.get("run_date"), **kwargs),
             },
         )
 
@@ -5154,6 +5156,7 @@ def patchtst_universal_predict(payload: dict) -> dict:
             series_list=payload.get("series_list") or [],
             horizon_used=payload.get("horizon_used", 5),
             version=payload.get("version", "v1"),
+            signal_date=payload.get("signal_date") or payload.get("run_date"),
         )
         return {"results": results, "n_input": len(payload.get("series_list") or []),
                 "n_success": sum(1 for r in results if not r.get("error"))}
@@ -5179,6 +5182,7 @@ def itransformer_universal_predict(payload: dict) -> dict:
             series_list=payload.get("series_list") or [],
             horizon_used=payload.get("horizon_used", 5),
             version=payload.get("version", "v1"),
+            signal_date=payload.get("signal_date") or payload.get("run_date"),
         )
         return {"results": results, "n_input": len(payload.get("series_list") or []),
                 "n_success": sum(1 for r in results if not r.get("error"))}

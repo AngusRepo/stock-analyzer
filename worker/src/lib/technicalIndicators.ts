@@ -442,26 +442,36 @@ export function computeTechnicalIndicators(
   }
 }
 
+export type IndicatorPriceRow = {
+  date: string
+  close: number
+  high: number | null
+  low: number | null
+  volume?: number | null
+}
+
 export const INDICATOR_RECENT_PRICES_AS_OF_SQL =
   'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? AND date<=? ORDER BY date DESC LIMIT 70'
 
 export const INDICATOR_RECENT_PRICES_SQL =
   'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 70'
 
-export async function prepareIndicatorUpsert(
+export function buildIndicatorPriceReadStatement(
   db: D1Database,
   stockId: number,
   asOfDate?: string,
-): Promise<D1PreparedStatement | null> {
-  const recentPrices = asOfDate
-    ? await db.prepare(
-      INDICATOR_RECENT_PRICES_AS_OF_SQL,
-    ).bind(stockId, asOfDate).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
-    : await db.prepare(
-      INDICATOR_RECENT_PRICES_SQL,
-    ).bind(stockId).all<{ date: string; close: number; high: number | null; low: number | null; volume?: number | null }>()
+): D1PreparedStatement {
+  return asOfDate
+    ? db.prepare(INDICATOR_RECENT_PRICES_AS_OF_SQL).bind(stockId, asOfDate)
+    : db.prepare(INDICATOR_RECENT_PRICES_SQL).bind(stockId)
+}
 
-  const rows = (recentPrices.results ?? []).filter((p) => Number(p.close) > 0)
+export function prepareIndicatorUpsertFromPrices(
+  db: D1Database,
+  stockId: number,
+  priceRows: IndicatorPriceRow[],
+): D1PreparedStatement | null {
+  const rows = priceRows.filter((p) => Number(p.close) > 0)
   const latestDate = rows[0]?.date
   if (!latestDate) return null
   const closes = rows.map((p) => Number(p.close)).reverse()
@@ -530,6 +540,18 @@ export async function prepareIndicatorUpsert(
     indicators.adaptiveRsiOverbought,
     indicators.adaptiveRsiOversold,
   )
+}
+
+export async function prepareIndicatorUpsert(
+  db: D1Database,
+  stockId: number,
+  asOfDate?: string,
+  prefetchedRows?: IndicatorPriceRow[],
+): Promise<D1PreparedStatement | null> {
+  const rows = prefetchedRows
+    ?? (await buildIndicatorPriceReadStatement(db, stockId, asOfDate).all<IndicatorPriceRow>()).results
+    ?? []
+  return prepareIndicatorUpsertFromPrices(db, stockId, rows)
 }
 
 export async function computeAndStoreIndicators(db: D1Database, stockId: number, asOfDate?: string): Promise<void> {

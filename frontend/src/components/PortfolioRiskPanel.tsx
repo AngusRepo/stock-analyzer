@@ -2,8 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { paperApi, type PortfolioRiskResponse } from '@/lib/api'
 import { DataState } from '@/components/ui/data-state'
 import { StatusIcon, StatusText } from '@/components/ui/status'
-import { formatDateShort, formatNumber } from '@/lib/format'
-import { bulletView, missingSettingsText, type BandKind, type BulletView } from '@/lib/portfolioRiskView'
+import { bulletView, missingSettingsText, navHeaderText, type BandKind, type BulletView } from '@/lib/portfolioRiskView'
 
 // 底色只用灰階深淺：上限內最淡、超過上限較深；沒有上限設定就整條同一色、不畫刻度。
 // 不用 bg-muted*：AppShell 的 .sv-stockintelli-page 會把 [class*="bg-muted"] 蓋成卡片底色。
@@ -15,8 +14,6 @@ const BAND_CLASS: Record<BandKind, string> = {
 }
 // 數值條：留意以上才用暖色，其餘中性灰。
 const VALUE_COLOR = (v: BulletView) => v.statusTone === 'fail' ? 'var(--fail)' : v.statusTone === 'warn' ? 'var(--warn)' : 'var(--muted-foreground)'
-
-const LEVEL_LABEL: Record<string, string> = { green: '綠燈', yellow: '黃燈', orange: '橘燈', red: '紅燈', black: '黑燈' }
 
 /** 組合風險：曝險、最大產業、加權 β、最高 ρ、最大持股占均量，五條 bullet。上限只讀現有 KV。 */
 export function PortfolioRiskPanel() {
@@ -33,11 +30,17 @@ export function PortfolioRiskPanel() {
 function RiskBody({ risk }: { risk: PortfolioRiskResponse }) {
   const views = risk.metrics.map((m) => bulletView(m, risk))
   const missing = missingSettingsText(risk)
-  const level = risk.market_risk_level ? LEVEL_LABEL[risk.market_risk_level] ?? risk.market_risk_level : null
+  const header = navHeaderText(risk)
   return (
     <div className="px-4 py-2.5">
-      <p className="sv-num mb-2 text-xs text-muted-foreground">
-        {formatDateShort(risk.as_of)} 收盤價 · NAV ${formatNumber(risk.nav, 0)}{level ? ` · 市場風險 ${level}` : ''}
+      <p className="sv-num mb-2 flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+        <span>{header.text}</span>
+        {header.warm && header.staleLabel && (
+          <StatusText tone="warn" className="text-xs" title={header.staleNote ?? undefined}>
+            {header.staleLabel}
+          </StatusText>
+        )}
+        {header.levelText && <span>{header.levelText}</span>}
       </p>
       <div className="grid grid-cols-1 gap-x-6 gap-y-3 md:grid-cols-2">
         {views.map((v) => <BulletRow key={v.key} view={v} />)}

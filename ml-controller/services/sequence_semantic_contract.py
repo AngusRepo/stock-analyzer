@@ -13,8 +13,27 @@ from typing import Any
 
 RANK_IC_SEMANTIC_VERSION = "same-date-average-rank-tie-neutral-spearman-v2"
 TARGET_SEMANTIC_VERSION = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
+SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1 = "calendar_ffill_v1"
+SUPPORTED_SEQUENCE_WINDOW_SEMANTICS = frozenset({SEQUENCE_WINDOW_SEMANTIC_CALENDAR_FFILL_V1})
 REVIEWED_TIMEXER_PRODUCERS = frozenset({"4bcc8d1f7742b73265ba0e7021f5bfc4c022fc24"})
 REVIEWED_NF_PRODUCERS = frozenset({"200ed626624970b1eaf880279e7ad262c2be6fde"})
+
+
+def resolve_sequence_window_semantic(metadata: dict[str, Any] | None) -> str | None:
+    """Return None for legacy artifacts (missing tag), v1 tag, or raise on unknown values."""
+    if not isinstance(metadata, dict) or "sequence_window_semantic" not in metadata:
+        return None
+    raw = metadata.get("sequence_window_semantic")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"unsupported_sequence_window_semantic:{raw!r}")
+    value = raw.strip()
+    if not value:
+        raise ValueError("unsupported_sequence_window_semantic:<empty>")
+    if value not in SUPPORTED_SEQUENCE_WINDOW_SEMANTICS:
+        raise ValueError(f"unsupported_sequence_window_semantic:{value}")
+    return value
 
 
 def sequence_rank_ic_semantic(metadata: dict[str, Any], model_name: str) -> str | None:

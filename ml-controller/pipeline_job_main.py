@@ -322,6 +322,9 @@ async def _run() -> int:
             )
             if result.get("entry_decision") == "no_new_entries":
                 summary += f" entry_decision=no_new_entries l1_empty_reason={result.get('l1_empty_reason')}"
+            beta_ref = result.get("l4_beta_reference")
+            if isinstance(beta_ref, dict) and beta_ref.get("status") and beta_ref.get("status") != "ok":
+                summary += f" beta_ref={beta_ref['status']}"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -370,6 +373,14 @@ async def _run() -> int:
         # board#519 A: the Worker re-reads the funnel before treating the session as no-entry.
         overall_payload["entry_decision"] = "no_new_entries"
         overall_payload["l1_empty_reason"] = result.get("l1_empty_reason")
+    if (
+        status == "success"
+        and isinstance(result, dict)
+        and isinstance(result.get("l4_beta_reference"), dict)
+        and result["l4_beta_reference"].get("status")
+        and result["l4_beta_reference"].get("status") != "ok"
+    ):
+        overall_payload["l4_beta_reference"] = result["l4_beta_reference"]
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

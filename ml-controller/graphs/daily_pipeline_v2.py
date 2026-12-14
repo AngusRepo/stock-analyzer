@@ -119,6 +119,94 @@ CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
 LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 PAPER_D1_CLIENT = client_proxy_for_domain(D1DataDomain.PAPER)
 
+# Narrow data-read exception classes raised by CORE/MARKET D1 queries in
+# load_beta_reference_payload (d1_client._post/_post_raw raise RuntimeError for
+# HTTP 5xx/429/network/unsuccessful/env failures, httpx.HTTPError for direct
+# transport failures, TimeoutError/ConnectionError/OSError for socket errors,
+# and json.JSONDecodeError for truncated JSON responses). Programmer errors
+# (TypeError, KeyError, AttributeError, ValueError, etc.) are intentionally NOT
+# caught so bugs fail fast.
+try:
+    import httpx as _httpx
+    _BETA_REF_READ_ERRORS: tuple[type[BaseException], ...] = (
+        RuntimeError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        json.JSONDecodeError,
+        _httpx.HTTPError,
+    )
+except ModuleNotFoundError:  # pragma: no cover - pure domain test env without httpx
+    _BETA_REF_READ_ERRORS = (
+        RuntimeError,
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        json.JSONDecodeError,
+    )
+
+
+def _beta_floor_arm_ids(policy: dict[str, Any]) -> list[str]:
+    constraints = policy.get('constraints') or {}
+    arms = ((policy.get('opb') or {}).get('arms') or ()) if isinstance(policy.get('opb'), dict) else ()
+    if isinstance(constraints, dict) and constraints.get('beta_exposure_floor') is not None:
+        return ['base', *[str(arm['id']) for arm in arms if isinstance(arm, dict) and arm.get('id')]]
+    return [
+        str(arm['id'])
+        for arm in arms
+        if isinstance(arm, dict) and arm.get('beta_exposure_floor') is not None and arm.get('id')
+    ]
+
+
+def _evaluate_l4_beta_reference(
+    return_history: dict[str, Any],
+    *,
+    distribution_policy: dict[str, Any],
+    beta_reference_payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Pure evaluation of sealed beta reference availability (zero extra I/O)."""
+    from services.l4_dated_risk import estimate_beta
+    from services.l4_opb_selection import market_proxy
+
+    symbol = market_proxy(distribution_policy)
+    beta_window = int((distribution_policy.get('constraints') or {})['beta_window_sessions'])
+    beta_arm_ids = _beta_floor_arm_ids(distribution_policy)
+    raw_load_error = (beta_reference_payload or {}).get('load_error')
+    load_error = str(raw_load_error) if isinstance(raw_load_error, str) and raw_load_error else None
+
+    returns_map = return_history.get('returns') if isinstance(return_history, dict) else None
+    if isinstance(returns_map, dict) and symbol in returns_map:
+        beta_check = estimate_beta(
+            return_history,
+            [symbol],
+            reference_symbol=symbol,
+            window=beta_window,
+        )
+        reference_available = bool(beta_check.get('reference_available'))
+        if reference_available:
+            observations = int((beta_check.get('observations') or {}).get(symbol, 0))
+        else:
+            tail = (returns_map.get(symbol) or [])[-beta_window:]
+            observations = sum(1 for v in tail if v is not None)
+    else:
+        reference_available = False
+        observations = 0
+
+    if not reference_available:
+        status = 'reference_unavailable'
+    elif load_error is not None:
+        status = 'd1_load_failed'
+    else:
+        status = 'ok'
+
+    return {
+        'status': status,
+        'symbol': symbol,
+        'load_error': load_error,
+        'observations': observations,
+        'beta_arm_ids': beta_arm_ids,
+    }
+
 
 DEFAULT_TIMESFM_SEQUENCE_CONTRACT_POINTS = daily_sequence_target_points()
 from services.alpha_model_roster import (
@@ -704,6 +792,7 @@ class PipelineStateV2(TypedDict, total=False):
     expected_return_owner_coverage: dict     # valid owner or explicit abstention for every screener seed
     pit_sector_alpha_coverage: dict          # prior completed PIT sector expert coverage
     l4_pending_plan: dict
+    l4_beta_reference: dict                  # board#667: beta proxy status when policy uses beta_exposure_floor
     dated_formal_publication: dict          # exact dated deferral; never NAV evidence
     paired_nav_collection: dict             # sealed allocation context; separate from EV/NAV maturity
     llm_reasons: dict                       # symbol ??{reason, watchPoints}
@@ -2799,8 +2888,25 @@ async def node_recommend(state: PipelineStateV2) -> dict:
             holdings=alpha_policy['l4Distribution']['runtime']['account']['holdings'],
             payloads=state['payloads'], signal_date=state['run_date'], lookback=risk_lookback)
         if needs_beta_ref:
-            beta_reference_payload = await asyncio.to_thread(load_beta_reference_payload,
-                symbol=market_proxy(distribution_policy), signal_date=state['run_date'], lookback=risk_lookback)
+            beta_symbol = market_proxy(distribution_policy)
+            try:
+                beta_reference_payload = await asyncio.to_thread(load_beta_reference_payload,
+                    symbol=beta_symbol, signal_date=state['run_date'], lookback=risk_lookback)
+            except _BETA_REF_READ_ERRORS as exc:
+                load_error = type(exc).__name__
+                logger.warning(
+                    '[Pipeline V2] l4_beta_reference_d1_load_failed symbol=%s error=%s',
+                    beta_symbol, load_error,
+                )
+                beta_reference_payload = {
+                    'symbol': beta_symbol,
+                    'stock_id': None,
+                    'prices': [],
+                    'source': 'market.stock_prices.adj_close',
+                    'as_of_date': state['run_date'],
+                    'role': 'beta_reference_not_l3_candidate',
+                    'load_error': load_error,
+                }
         canonical_risk_payloads = await asyncio.to_thread(load_canonical_risk_payloads,
             payloads=state['payloads'],held_payloads=held_risk_payloads,signal_date=state['run_date'],lookback=risk_lookback,
             capture_source=state.get('timexer_feature_source'),beta_reference_payload=beta_reference_payload)
@@ -2813,6 +2919,13 @@ async def node_recommend(state: PipelineStateV2) -> dict:
             or 'canonical_risk_payloads' not in allocator_history):
         raise ValueError('l4_risk_dated_history_required')
     return_history = allocator_history['return_history']
+    l4_beta_reference: dict[str, Any] | None = None
+    if needs_beta_ref:
+        l4_beta_reference = _evaluate_l4_beta_reference(
+            return_history,
+            distribution_policy=distribution_policy,
+            beta_reference_payload=allocator_history.get('beta_reference_payload'),
+        )
     logger.info('[Pipeline V2] recommend_l4_context seconds=%.3f', time.perf_counter() - l4_phase_started)
 
     if distribution_policy is not None:
@@ -2957,7 +3070,7 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         sell_count,
         owner_coverage,
     )
-    return {
+    node_output = {
         "final_recommendations": final,
         "pipeline_hmm_contract": regime_contract,
         "layer2_recommendation_symbols": layer2_symbols,
@@ -2974,6 +3087,9 @@ async def node_recommend(state: PipelineStateV2) -> dict:
         "l4_pending_plan": l4_pending_plan,
         "dated_formal_publication": publication_recovery,
     }
+    if l4_beta_reference is not None:
+        node_output["l4_beta_reference"] = l4_beta_reference
+    return node_output
 
 
 async def node_paired_nav_setup(state: PipelineStateV2) -> dict:
@@ -5460,6 +5576,8 @@ def _pipeline_terminal_result(state: PipelineStateV2, *, run_date: str, elapsed:
         "terminal_invariant_errors": invariant_errors,
         "paired_nav_collection": state.get('paired_nav_collection'),
     }
+    if state.get("l4_beta_reference") is not None:
+        result["l4_beta_reference"] = state["l4_beta_reference"]
     if critical_errors:
         result["error"] = "; ".join(critical_errors[:3])
     return result
@@ -5973,6 +6091,8 @@ async def run_pipeline_v2_from_premarket(input_uri: str) -> dict:
         'errors':list(state.get('errors') or []),'critical_errors':critical,
         'advisory_errors':classified['advisory'],'terminal_invariant_errors':invariants,
         'serving_publication_checksum':publication['checksum'],'postclose_research':research}
+    if state.get('l4_beta_reference') is not None:
+        result['l4_beta_reference']=state['l4_beta_reference']
     if critical:result['error']='; '.join(critical[:3])
     return result
 

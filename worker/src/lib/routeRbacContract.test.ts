@@ -21,7 +21,6 @@ const ANONYMOUS_ROUTES = new Set<string>([
   'GET /api/market/indices',
   'GET /api/market/news',
   'GET /api/market/risk',
-  'GET /api/stocks/search',
   'GET /api/stocks/:id/prices',
 ])
 
@@ -40,6 +39,7 @@ const EXPLICIT_ADMIN_OR_SERVICE_ROUTES = new Set<string>([
   'POST /api/auth/admin/users/:userId/status',
   'POST /api/auth/admin/users/:userId/role',
   // Stocks admin
+  'GET /api/stocks/search',
   'GET /api/stocks/daily-bars',
   'POST /api/stocks',
   'DELETE /api/stocks/:id',
@@ -263,17 +263,46 @@ async function issueTokens(secret: string) {
   return { userJwt, adminJwt }
 }
 
-test('P2 manifest: every route on Hono app.routes is explicitly classified and zero retired routes remain', () => {
-  const registered = new Set<string>()
-  const unclassified: string[] = []
+function registeredRoutes(): Array<{ method: string; path: string; key: string }> {
+  const seen = new Set<string>()
+  const routes: Array<{ method: string; path: string; key: string }> = []
   for (const route of app.routes) {
     if (route.method === 'ALL') continue
     const key = `${route.method} ${route.path}`
-    if (registered.has(key)) continue
-    registered.add(key)
-    if (classifyRoute(route.method, route.path) === null) unclassified.push(key)
+    if (seen.has(key)) continue
+    seen.add(key)
+    routes.push({ method: route.method, path: route.path, key })
   }
+  return routes
+}
+
+function materializeRoutePath(path: string): string {
+  return path
+    .replace(/:[^/]+/g, '1')
+    .replace(/\*/g, 'x')
+}
+
+async function withStubbedFetch<T>(fn: () => Promise<T>): Promise<T> {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(JSON.stringify({ stubbed: true }), {
+    status: 503,
+    headers: { 'Content-Type': 'application/json' },
+  })) as typeof fetch
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+test('P2 manifest: every route on Hono app.routes is explicitly classified and zero retired routes remain', () => {
+  const routes = registeredRoutes()
+  const registered = new Set(routes.map((r) => r.key))
+  const unclassified = routes
+    .filter((r) => classifyRoute(r.method, r.path) === null)
+    .map((r) => r.key)
   assert.deepEqual(unclassified, [], `Unclassified routes on app.routes: ${unclassified.join(', ')}`)
+  assert.equal(ANONYMOUS_ROUTES.size, 9, 'anonymous whitelist must contain exactly 9 explicit routes (+ /api/health/* prefix)')
 
   // Every explicit manifest entry must correspond to a live registered route (no stale allowlist drift).
   for (const set of [ANONYMOUS_ROUTES, USER_ROUTES, EXPLICIT_ADMIN_OR_SERVICE_ROUTES]) {
@@ -283,164 +312,121 @@ test('P2 manifest: every route on Hono app.routes is explicitly classified and z
   }
 })
 
-test('P2 retired routes: all 15 zero-caller dead routes return 404', async () => {
+test('P2 retired routes: all 15 zero-caller dead routes return 404 across anonymous, user, admin, and service', async () => {
   const { env } = makeStubEnv()
-  for (const [method, path] of RETIRED_ROUTES) {
-    const res = await app.request(path, { method }, env)
-    assert.equal(res.status, 404, `Retired route ${method} ${path} must return 404, got ${res.status}`)
+  const { userJwt, adminJwt } = await issueTokens(env.JWT_SECRET)
+  const identities: Array<[string, Record<string, string>]> = [
+    ['anonymous', {}],
+    ['user', { Authorization: `Bearer ${userJwt}` }],
+    ['admin', { Authorization: `Bearer ${adminJwt}` }],
+    ['service', { Authorization: `Bearer ${env.STOCKVISION_AUTH_TOKEN}` }],
+  ]
+  for (const [label, headers] of identities) {
+    for (const [method, path] of RETIRED_ROUTES) {
+      const res = await app.request(path, { method, headers }, env)
+      assert.equal(res.status, 404, `Retired route ${method} ${path} (${label}) must return 404, got ${res.status}`)
+    }
   }
 })
 
-test('P2 anonymous: /api/health and anonymous whitelist pass; all non-anonymous routes return 401', async () => {
+test('P2 anonymous exhaustive: /api/health and anonymous whitelist pass; EVERY non-anonymous route on app.routes returns 401', async () => {
   const { env } = makeStubEnv()
-  assert.equal((await app.request('/api/health', {}, env)).status, 200)
-  assert.equal((await app.request('/api/stocks/search?q=2330', {}, env)).status, 200)
-  assert.equal((await app.request('/api/stocks/1/prices?days=30', {}, env)).status, 200)
+  await withStubbedFetch(async () => {
+    assert.equal((await app.request('/api/health', {}, env)).status, 200)
+    assert.equal((await app.request('/api/stocks/1/prices?days=30', {}, env)).status, 200)
 
-  const protectedSamples: Array<[string, string]> = [
-    ['GET', '/api/auth/me'],
-    ['GET', '/api/stocks/1/financials'],
-    ['GET', '/api/stocks/1/card-chip-context'],
-    ['GET', '/api/stocks/daily-bars?symbols=2330'],
-    ['POST', '/api/stocks'],
-    ['DELETE', '/api/stocks/1'],
-    ['POST', '/api/stocks/1/refresh'],
-    ['GET', '/api/market/risk/runtime'],
-    ['GET', '/api/market/risk/history'],
-    ['GET', '/api/market/ex-dividend'],
-    ['GET', '/api/market/attention-stocks'],
-    ['POST', '/api/llm/ask'],
-    ['GET', '/api/watchlist'],
-    ['GET', '/api/alerts'],
-    ['POST', '/api/news/1/crawl'],
-    ['POST', '/api/ml/predict/1'],
-    ['GET', '/api/ml/predict/1'],
-    ['GET', '/api/ml/system-logs'],
-    ['GET', '/api/ml/accuracy/global'],
-    ['GET', '/api/notifications'],
-    ['GET', '/api/system/status'],
-    ['GET', '/api/recommendations/daily'],
-    ['GET', '/api/recommendations/factor-flow-map'],
-    ['GET', '/api/recommendations/history'],
-    ['GET', '/api/recommendations/sector-flow'],
-    ['GET', '/api/recommendations/sector-trend'],
-    ['GET', '/api/recommendations/sector-flow-stocks'],
-    ['GET', '/api/chat/sessions'],
-    ['POST', '/api/chat/sessions'],
-    ['GET', '/api/cron/schedule'],
-    ['GET', '/api/scheduler/status'],
-    ['GET', '/api/datasets/snapshots'],
-    ['GET', '/api/dashboard/v4/nav/comparisons'],
-    ['GET', '/api/dashboard/v4/stocks/1/chart'],
-    ['GET', '/api/dashboard/v4/data-runtime/status'],
-    ['GET', '/api/dashboard/v4/expected-return/status'],
-    ['GET', '/api/dashboard/v4/pipeline/maturity'],
-    ['GET', '/api/dashboard/v4/pipeline/ev-calibration'],
-    ['GET', '/api/backtest/latest'],
-    ['GET', '/api/backtest/monte-carlo'],
-    ['GET', '/api/backtest/pbo'],
-    ['GET', '/api/observability/decisions'],
-    ['GET', '/api/observability/model-health'],
-    ['GET', '/api/model-pool/status'],
-    ['GET', '/api/model-pool/workbench'],
-    ['GET', '/api/model-pool/lineage'],
-    ['GET', '/api/model-pool/overview'],
-    ['GET', '/api/model-pool/artifact_registry'],
-    ['GET', '/api/model-pool/artifact_registry/selection'],
-    ['GET', '/api/model-pool/artifact_registry/promotion_queue'],
-    ['GET', '/api/model-pool/artifact_registry/champion_pointers'],
-    ['POST', '/api/model-pool/artifact_registry/promotion_controller'],
-    ['GET', '/api/paper/account'],
-    ['GET', '/api/admin/data-quality/status'],
-    ['POST', '/api/admin/trigger/daily-snapshot'],
-    ['POST', '/api/internal/evidence-artifacts/predictions-run-contract/gate'],
-  ]
-  for (const [method, path] of protectedSamples) {
-    const res = await app.request(path, { method }, env)
-    assert.equal(res.status, 401, `Anonymous ${method} ${path} must return 401, got ${res.status}`)
-  }
+    const routes = registeredRoutes()
+    const failures: string[] = []
+    let checked = 0
+    for (const route of routes) {
+      if (classifyRoute(route.method, route.path) === 'anonymous') continue
+      checked += 1
+      const target = materializeRoutePath(route.path)
+      const init: RequestInit = route.method === 'GET' || route.method === 'HEAD'
+        ? { method: route.method }
+        : { method: route.method, headers: { 'Content-Type': 'application/json' }, body: '{}' }
+      const res = await app.request(target, init, env)
+      if (res.status !== 401) {
+        failures.push(`${route.key} (${target}) -> ${res.status}`)
+      }
+    }
+    assert.ok(checked >= 230, `expected exhaustive non-anonymous sweep (>=230 routes), got ${checked}`)
+    assert.deepEqual(failures, [], `Non-anonymous routes leaked to anonymous caller:\n${failures.join('\n')}`)
+  })
 })
 
-test('P2 role=user JWT: passes only home whitelist (daily view=card), returns 403 on view=pipeline and all admin routes', async () => {
+test('P2 role=user exhaustive: passes home whitelist (daily view=card), returns 403 on view=pipeline/full, and rejects EVERY admin/service route on app.routes', async () => {
   const { env } = makeStubEnv()
-  const { userJwt } = await issueTokens(env.JWT_SECRET)
-  const headers = { Authorization: `Bearer ${userJwt}` }
-
-  // User whitelist passes auth (not 401/403).
-  assert.equal((await app.request('/api/auth/me', { headers }, env)).status, 200)
-  assert.equal((await app.request('/api/stocks/1/card-chip-context', { headers }, env)).status, 200)
-  const finRes = await app.request('/api/stocks/1/financials', { headers }, env)
-  assert.ok(finRes.status !== 401 && finRes.status !== 403, `financials must allow user JWT, got ${finRes.status}`)
-  const dailyDefault = await app.request('/api/recommendations/daily?date=2026-12-12', { headers }, env)
-  assert.equal(dailyDefault.status, 200, 'daily default view=card must return 200 for role=user')
-  const dailyCard = await app.request('/api/recommendations/daily?date=2026-12-12&view=card', { headers }, env)
-  assert.equal(dailyCard.status, 200, 'daily view=card must return 200 for role=user')
-  const factorFlow = await app.request('/api/recommendations/factor-flow-map?date=2026-12-12', { headers }, env)
-  assert.ok(factorFlow.status !== 401 && factorFlow.status !== 403, `factor-flow-map must allow user JWT, got ${factorFlow.status}`)
-
-  // Non-card views on /api/recommendations/daily MUST return 403 for role=user.
-  assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=pipeline', { headers }, env)).status, 403)
-  assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=full', { headers }, env)).status, 403)
-
-  // Every admin-only route MUST return 403 for role=user.
-  const adminOnlyForUser: Array<[string, string]> = [
-    ['POST', '/api/model-pool/artifact_registry/promotion_controller'],
-    ['GET', '/api/model-pool/status'],
-    ['GET', '/api/model-pool/workbench'],
-    ['GET', '/api/model-pool/lineage'],
-    ['GET', '/api/model-pool/overview'],
-    ['GET', '/api/model-pool/artifact_registry'],
-    ['GET', '/api/model-pool/artifact_registry/selection'],
-    ['GET', '/api/model-pool/artifact_registry/promotion_queue'],
-    ['GET', '/api/model-pool/artifact_registry/champion_pointers'],
-    ['GET', '/api/dashboard/v4/nav/comparisons'],
-    ['GET', '/api/dashboard/v4/strategy-ab/recommendations'],
-    ['GET', '/api/dashboard/v4/stocks/1/chart'],
-    ['GET', '/api/dashboard/v4/data-runtime/status'],
-    ['GET', '/api/dashboard/v4/expected-return/status'],
-    ['GET', '/api/dashboard/v4/pipeline/maturity'],
-    ['GET', '/api/dashboard/v4/pipeline/ev-calibration'],
-    ['GET', '/api/backtest/latest'],
-    ['GET', '/api/backtest/monte-carlo'],
-    ['GET', '/api/backtest/pbo'],
-    ['GET', '/api/observability/decisions'],
-    ['GET', '/api/observability/model-health'],
-    ['GET', '/api/cron/schedule'],
-    ['GET', '/api/stocks/daily-bars?symbols=2330'],
-    ['POST', '/api/stocks'],
-    ['DELETE', '/api/stocks/1'],
-    ['POST', '/api/stocks/1/refresh'],
-    ['GET', '/api/market/risk/runtime'],
-    ['GET', '/api/market/risk/history'],
-    ['GET', '/api/market/ex-dividend'],
-    ['GET', '/api/market/attention-stocks'],
-    ['POST', '/api/news/1/crawl'],
-    ['POST', '/api/ml/predict/1'],
-    ['GET', '/api/ml/predict/1'],
-    ['GET', '/api/ml/system-logs'],
-    ['GET', '/api/ml/trade-performance/global'],
-    ['GET', '/api/ml/accuracy/global'],
-    ['GET', '/api/chat/sessions'],
-    ['POST', '/api/chat/sessions'],
-    ['GET', '/api/watchlist'],
-    ['GET', '/api/alerts'],
-    ['GET', '/api/notifications'],
-    ['GET', '/api/notifications/count'],
-    ['POST', '/api/llm/ask'],
-    ['GET', '/api/system/status'],
-    ['GET', '/api/recommendations/history'],
-    ['GET', '/api/recommendations/sector-flow'],
-    ['GET', '/api/recommendations/sector-trend'],
-    ['GET', '/api/recommendations/sector-flow-stocks'],
-    ['GET', '/api/scheduler/status'],
-    ['GET', '/api/datasets/snapshots'],
-    ['GET', '/api/admin/data-quality/status'],
-    ['GET', '/api/paper/account'],
-  ]
-  for (const [method, path] of adminOnlyForUser) {
-    const res = await app.request(path, { method, headers }, env)
-    assert.equal(res.status, 403, `role=user ${method} ${path} must return 403, got ${res.status}`)
+  const exp = Math.floor(Date.now() / 1000) + 3600
+  const freshUserHeaders = async (contentTypeJson = false): Promise<Record<string, string>> => {
+    // Re-sign a fresh JWT (unique jti) per request so POST /api/auth/logout never blacklists subsequent checks.
+    const token = await signJWT({ sub: '2', email: 'user@example.com', name: 'Normal User', role: 'user', exp }, env.JWT_SECRET)
+    return contentTypeJson
+      ? { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+      : { Authorization: `Bearer ${token}` }
   }
+
+  await withStubbedFetch(async () => {
+    // 1) User whitelist passes auth (not 401/403).
+    assert.equal((await app.request('/api/auth/me', { headers: await freshUserHeaders() }, env)).status, 200)
+    assert.equal((await app.request('/api/stocks/1/card-chip-context', { headers: await freshUserHeaders() }, env)).status, 200)
+    const finRes = await app.request('/api/stocks/1/financials', { headers: await freshUserHeaders() }, env)
+    assert.ok(finRes.status !== 401 && finRes.status !== 403, `financials must allow user JWT, got ${finRes.status}`)
+    const dailyDefault = await app.request('/api/recommendations/daily?date=2026-12-12', { headers: await freshUserHeaders() }, env)
+    assert.equal(dailyDefault.status, 200, 'daily default view=card must return 200 for role=user')
+    const dailyCard = await app.request('/api/recommendations/daily?date=2026-12-12&view=card', { headers: await freshUserHeaders() }, env)
+    assert.equal(dailyCard.status, 200, 'daily view=card must return 200 for role=user')
+    const factorFlow = await app.request('/api/recommendations/factor-flow-map?date=2026-12-12', { headers: await freshUserHeaders() }, env)
+    assert.ok(factorFlow.status !== 401 && factorFlow.status !== 403, `factor-flow-map must allow user JWT, got ${factorFlow.status}`)
+
+    // 2) Non-card views on /api/recommendations/daily MUST return 403 for role=user.
+    assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=pipeline', { headers: await freshUserHeaders() }, env)).status, 403)
+    assert.equal((await app.request('/api/recommendations/daily?date=2026-12-12&view=full', { headers: await freshUserHeaders() }, env)).status, 403)
+
+    // 3) Exhaustive sweep over EVERY admin/service route on app.routes (fresh JWT per request).
+    const routes = registeredRoutes()
+    const failures: string[] = []
+    let checked = 0
+    for (const route of routes) {
+      if (classifyRoute(route.method, route.path) !== 'admin_or_service') continue
+      checked += 1
+      const target = materializeRoutePath(route.path)
+      const hasBody = route.method !== 'GET' && route.method !== 'HEAD'
+      const res = await app.request(target, {
+        method: route.method,
+        headers: await freshUserHeaders(hasBody),
+        ...(hasBody ? { body: '{}' } : {}),
+      }, env)
+      if (res.status !== 401 && res.status !== 403) {
+        failures.push(`${route.key} (${target}) -> ${res.status}`)
+      }
+    }
+    assert.ok(checked >= 225, `expected exhaustive admin/service sweep (>=225 routes), got ${checked}`)
+    assert.deepEqual(failures, [], `Admin/service routes leaked to role=user:\n${failures.join('\n')}`)
+
+    // 4) Explicit 403 pin on critical role-gated routes (confirming role rejection, not accidental 401).
+    const explicit403: Array<[string, string]> = [
+      ['POST', '/api/model-pool/artifact_registry/promotion_controller'],
+      ['GET', '/api/dashboard/v4/nav/comparisons/1'],
+      ['GET', '/api/stocks/search?q=2330'],
+      ['GET', '/api/stocks/daily-bars?symbols=2330'],
+      ['GET', '/api/cron/schedule'],
+      ['POST', '/api/news/1/crawl'],
+      ['POST', '/api/ml/predict/1'],
+      ['GET', '/api/chat/sessions'],
+      ['GET', '/api/system/status'],
+      ['GET', '/api/admin/debate-ab/stats'],
+    ]
+    for (const [method, path] of explicit403) {
+      const hasBody = method !== 'GET'
+      const res = await app.request(path, {
+        method,
+        headers: await freshUserHeaders(hasBody),
+        ...(hasBody ? { body: '{}' } : {}),
+      }, env)
+      assert.equal(res.status, 403, `role=user ${method} ${path} must return 403, got ${res.status}`)
+    }
+  })
 })
 
 test('P2 admin JWT (Wei) passes RBAC and retains userId context on watchlist/chat/alerts/notifications', async () => {
@@ -449,6 +435,7 @@ test('P2 admin JWT (Wei) passes RBAC and retains userId context on watchlist/cha
   const headers = { Authorization: `Bearer ${adminJwt}` }
 
   assert.equal((await app.request('/api/cron/schedule', { headers }, env)).status, 200)
+  assert.equal((await app.request('/api/stocks/search?q=2330', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/stocks/daily-bars?symbols=2330', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/market/ex-dividend', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/market/attention-stocks', { headers }, env)).status, 200)
@@ -481,11 +468,12 @@ test('P2 admin JWT (Wei) passes RBAC and retains userId context on watchlist/cha
   assert.equal(notifQuery?.binds[0], 1, 'notifications handler must receive authenticated userId=1')
 })
 
-test('P2 service token keeps working across dashboardReadRoutes, scheduleReadRoutes, stocks/daily-bars, system/status, adminReadRoutes, and internal routes', async () => {
+test('P2 service token keeps working across dashboardReadRoutes, scheduleReadRoutes, stocks/search, stocks/daily-bars, system/status, adminReadRoutes, and internal routes', async () => {
   const { env } = makeStubEnv()
   const headers = { Authorization: `Bearer ${env.STOCKVISION_AUTH_TOKEN}` }
 
   assert.equal((await app.request('/api/cron/schedule', { headers }, env)).status, 200)
+  assert.equal((await app.request('/api/stocks/search?q=2330', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/stocks/daily-bars?symbols=2330', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/market/ex-dividend', { headers }, env)).status, 200)
   assert.equal((await app.request('/api/backtest/latest', { headers }, env)).status, 200)

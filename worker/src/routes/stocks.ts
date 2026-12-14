@@ -143,10 +143,12 @@ import { loadStockFinancialRows } from '../lib/fundamentalData'
 
 const stocks = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
-// ─── GET /api/stocks/search?q=xxx ────────────────────────────────────────────
+// ─── GET /api/stocks/search?q=xxx (admin / service only; StockQuickDrawer is admin-only) ─
 // D1 rejects a LIKE pattern over 50 bytes (#651): '%' + q + '%' must stay within it, so q gets 48 bytes.
 export const STOCK_SEARCH_MAX_QUERY_BYTES = 48
 stocks.get('/search', async (c) => {
+  const authError = await requireAdminOrServiceToken(c)
+  if (authError) return authError
   const q     = (c.req.query('q') ?? '').trim()
   if (new TextEncoder().encode(q).length > STOCK_SEARCH_MAX_QUERY_BYTES) {
     return c.json({ error: `搜尋字串最多 ${STOCK_SEARCH_MAX_QUERY_BYTES} bytes（約 16 個中文字）` }, 400)

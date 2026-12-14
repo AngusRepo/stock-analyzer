@@ -78,7 +78,7 @@ REQUIRED_CONTROLLER_RUNTIME_PINS = (
 )
 
 REQUIRED_WORKER_RUNTIME_PINS = {
-    "dependencies.hono": "4.12.25",
+    "dependencies.hono": "4.13.16",
     "devDependencies.wrangler": "4.100.0",
     "devDependencies.typescript": "6.0.3",
 }

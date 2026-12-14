@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import type { PortfolioRiskMetric, PortfolioRiskResponse } from './api'
-import { bulletView, missingSettingsText, riskReasonText, scaleMax } from './portfolioRiskView'
+import { bulletView, missingSettingsText, navHeaderText, riskReasonText, scaleMax } from './portfolioRiskView'
 
 // 12/03 prod 唯讀：持股 2543／9925／9958、12/02 收盤價、trading:risk_config／trading:config 現值、市場風險紅燈。
 const risk: PortfolioRiskResponse = {
   status: 'success', market_risk_level: 'red', as_of: '2026-12-02', positions_value: 151264, nav: 941916,
+  nav_source: { kind: 'paper_daily_snapshot', date: '2026-12-02', total_value: 941916.42, basis: 'same_session' },
   metrics: [
     { key: 'exposure', value: 0.1606, limit: { value: 0.2, owner: 'trading:risk_config.portfolio.redTargetExposure', context: 'market_risk_red' }, warn: null, status: 'safe', reason: null, detail: { positions_value: 151264, nav: 941916 } },
     { key: 'sector', value: 0.0616, limit: { value: 0.5, owner: 'trading:config.l4Distribution.constraints.sector_concentration_cap' }, warn: null, status: 'safe', reason: null,
@@ -84,8 +85,52 @@ test('sector: blank sector and missing stocks row follow L4 / entry-gate handlin
   assert.equal(inactive.limitPos, null)
 })
 
-test('missing settings line and reasons in plain words', () => {
+test('missing settings line and reasons in plain words (T8)', () => {
   assert.equal(missingSettingsText(risk), 'KV 未設：β 上限；曝險、產業佔比、β、ρ、均量比 的留意區間')
   assert.equal(riskReasonText('price_missing:9958,2543'), '缺 9958、2543 的收盤價')
+  assert.equal(riskReasonText('nav_snapshot_missing'), '還沒有 paper NAV 快照')
+  assert.notEqual(riskReasonText('nav_snapshot_missing'), 'nav_snapshot_missing')
   assert.equal(bulletView({ ...m('correlation'), value: null, status: 'unavailable', reason: 'fewer_than_two_positions' }, risk).detail, '算不出：持股不到 2 檔，沒有兩兩相關')
+})
+
+test('T9: navHeaderText flags snapshot_stale as warm with 快照落後 and stays calm on other bases', () => {
+  const same = navHeaderText(risk)
+  assert.equal(same.text, '12-02 收盤價 · NAV $941,916（12-02 快照）')
+  assert.equal(same.warm, false)
+  assert.equal(same.staleLabel, null)
+  assert.equal(same.staleNote, null)
+  assert.ok(!same.text.includes('快照落後'))
+  assert.equal(same.levelText, ' · 市場風險 紅燈')
+
+  const newer = navHeaderText({
+    ...risk,
+    nav_source: { kind: 'paper_daily_snapshot', date: '2026-12-03', total_value: 947405.68, basis: 'snapshot_newer' },
+  })
+  assert.equal(newer.text, '12-02 收盤價 · NAV $941,916（12-03 快照）')
+  assert.equal(newer.warm, false)
+  assert.equal(newer.staleLabel, null)
+  assert.equal(newer.staleNote, null)
+
+  const stale = navHeaderText({
+    ...risk,
+    as_of: '2026-12-05',
+    nav: 947406,
+    nav_source: { kind: 'paper_daily_snapshot', date: '2026-12-04', total_value: 947405.68, basis: 'snapshot_stale' },
+  })
+  assert.equal(stale.text, '12-05 收盤價 · NAV $947,406（12-04 快照）')
+  assert.equal(stale.warm, true)
+  assert.equal(stale.staleLabel, '快照落後')
+  assert.ok(stale.staleNote?.includes('快照落後'))
+  assert.ok(stale.staleNote?.includes('12-04'))
+  assert.ok(stale.staleNote?.includes('12-05'))
+
+  const unknown = navHeaderText({
+    ...risk,
+    nav: null,
+    nav_source: { kind: 'paper_daily_snapshot', date: null, total_value: null, basis: 'unknown' },
+  })
+  assert.equal(unknown.warm, false)
+  assert.equal(unknown.staleLabel, null)
+  assert.equal(unknown.staleNote, null)
+  assert.ok(!unknown.text.includes('快照落後'))
 })

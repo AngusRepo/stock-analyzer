@@ -99,7 +99,8 @@ FINLAB_API_KEY_SECRET="${FINLAB_API_KEY_SECRET:-finlab-api-key:latest}"
 FINLAB_REFRESH_TOKEN_SECRET="${FINLAB_REFRESH_TOKEN_SECRET:-finlab-refresh-token:latest}"
 FINLAB_SESSION_ID_SECRET="${FINLAB_SESSION_ID_SECRET:-finlab-session-id:latest}"
 PROXY_SERVICE_TOKEN_SECRET="${PROXY_SERVICE_TOKEN_SECRET:-stockvision-shioaji-proxy-service-token:latest}"
-EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET="${EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET:-stockvision-execution-gateway-service-token:latest}"
+# Pinned to :3 to match stockvision-execution-gateway; update both together on token rotation to avoid 401 drift.
+EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET="${EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET:-stockvision-execution-gateway-service-token:3}"
 FINLAB_SECRET_BINDINGS="FINLAB_API_KEY=${FINLAB_API_KEY_SECRET},FINLAB_REFRESH_TOKEN=${FINLAB_REFRESH_TOKEN_SECRET},FINLAB_SESSION_ID=${FINLAB_SESSION_ID_SECRET}"
 BASE_SECRET_BINDINGS="${FINLAB_SECRET_BINDINGS},CF_API_TOKEN=${CF_API_TOKEN_SECRET},STOCKVISION_AUTH_TOKEN=${STOCKVISION_AUTH_TOKEN_SECRET},ML_CONTROLLER_SECRET=${ML_CONTROLLER_SECRET_SECRET},MODAL_TOKEN_ID=${MODAL_TOKEN_ID_SECRET},MODAL_TOKEN_SECRET=${MODAL_TOKEN_SECRET_SECRET}"
 STRATEGY_MINING_SECRET_BINDINGS="${FINLAB_SECRET_BINDINGS},STRATEGY_MINING_CALLBACK_TOKEN=${STRATEGY_MINING_CALLBACK_TOKEN_SECRET}"
@@ -1164,7 +1165,7 @@ run_preflight() {
   require_nonempty "MODAL_TOKEN_ID_SECRET" "Secret Manager reference for Modal token id, e.g. stockvision-modal-token-id:latest"
   require_nonempty "MODAL_TOKEN_SECRET_SECRET" "Secret Manager reference for Modal token secret, e.g. stockvision-modal-token-secret:latest"
   require_nonempty "PROXY_SERVICE_TOKEN_SECRET" "Secret Manager reference for shioaji-proxy relay token, e.g. stockvision-shioaji-proxy-service-token:latest"
-  require_nonempty "EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET" "Secret Manager reference for execution-gateway relay token, e.g. stockvision-execution-gateway-service-token:latest"
+  require_nonempty "EXECUTION_GATEWAY_SERVICE_TOKEN_SECRET" "Secret Manager reference for execution-gateway relay token, e.g. stockvision-execution-gateway-service-token:3"
 
   for var_name in "${REQUIRED_ENV_VARS[@]}"; do
     print_preflight_value "$var_name"

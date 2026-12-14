@@ -13,6 +13,27 @@ MODULE_PATH = Path(__file__).resolve().parents[1] / "main.py"
 _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
 
 
+def _iter_api_routes(routes):
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield route
+        else:
+            orig_router = getattr(route, "original_router", None)
+            if orig_router is not None:
+                yield from _iter_api_routes(orig_router.routes)
+            elif hasattr(route, "routes"):
+                yield from _iter_api_routes(route.routes)
+
+
+def _dependant_calls(dependant) -> set:
+    calls = set()
+    for dep in getattr(dependant, "dependencies", ()) or ():
+        if dep.call is not None:
+            calls.add(dep.call)
+        calls.update(_dependant_calls(dep))
+    return calls
+
+
 def _load_proxy(monkeypatch: pytest.MonkeyPatch, name: str, **env_overrides: str | None):
     for key in ("ENVIRONMENT", "K_SERVICE", "K_REVISION", "CLOUD_RUN_JOB", "PROXY_SERVICE_TOKEN"):
         monkeypatch.delenv(key, raising=False)
@@ -165,14 +186,41 @@ def test_structural_router_auth_guard_covers_every_route_except_health(
     )
 
     api_routes = [
-        route for route in proxy.app.routes
-        if isinstance(route, APIRoute) and route.path not in _DOCS_PATHS
+        route for route in _iter_api_routes(proxy.app.routes)
+        if route.path not in _DOCS_PATHS
     ]
+    direct_unprotected = [
+        route.path
+        for route in proxy.app.routes
+        if isinstance(route, APIRoute)
+        and route.path not in _DOCS_PATHS
+        and proxy.require_service_token not in _dependant_calls(route.dependant)
+    ]
+    assert direct_unprotected == ["/health"]
+
     protected_routes = [route for route in api_routes if route.path != "/health"]
+    expected_protected_paths = {
+        "/quote/{symbol}",
+        "/quotes",
+        "/display-quotes",
+        "/snapshots",
+        "/execution/stop-watches",
+        "/execution/stop-breaches",
+        "/snapshot/{symbol}",
+        "/kbars/{symbol}",
+        "/trend/{symbol}",
+        "/market-risk",
+        "/orderbook/{symbol}",
+        "/orderbooks",
+        "/orderbook/watchlist",
+        "/twse-chips",
+        "/tpex-chips",
+    }
     assert len(protected_routes) == 15
+    assert {route.path for route in protected_routes} == expected_protected_paths
 
     for route in protected_routes:
-        dep_calls = {dep.call for dep in route.dependant.dependencies}
+        dep_calls = _dependant_calls(route.dependant)
         assert proxy.require_service_token in dep_calls, (
             f"route {route.path} missing router-level require_service_token dependency"
         )

@@ -16,7 +16,7 @@ import gzip
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from google.api_core.exceptions import NotFound, PreconditionFailed
@@ -390,6 +390,46 @@ def _parse_blob_meta(blob_name: str) -> tuple[str, str, str] | None:
     return signal_date, kind, filename
 
 
+_DATE_SCOPED_LIST_MAX_DAYS = 90
+
+
+def _list_outbox_blobs(
+    b,
+    *,
+    kind: str | None = None,
+    min_date: str | None = None,
+    max_date: str | None = None,
+) -> list[Any]:
+    """List GCS outbox blobs using date-scoped prefixes whenever bounded.
+
+    When both `min_date` and `max_date` are provided and span <= 90 days,
+    lists `f"{OUTBOX_PREFIX}{d}/{kind}/"` (or `f"{OUTBOX_PREFIX}{d}/"`) per day
+    so historical drained markers never cause unbounded O(history) bucket scans.
+    """
+    if min_date is not None and max_date is not None:
+        start_d = date.fromisoformat(min_date)
+        end_d = date.fromisoformat(max_date)
+        if end_d < start_d:
+            return []
+        span_days = (end_d - start_d).days
+        if span_days <= _DATE_SCOPED_LIST_MAX_DAYS:
+            blobs: list[Any] = []
+            seen: set[str] = set()
+            for offset in range(span_days + 1):
+                day_str = (start_d + timedelta(days=offset)).isoformat()
+                day_prefix = (
+                    f"{OUTBOX_PREFIX}{day_str}/{kind}/"
+                    if kind is not None
+                    else f"{OUTBOX_PREFIX}{day_str}/"
+                )
+                for blob in b.list_blobs(prefix=day_prefix):
+                    if blob.name not in seen:
+                        seen.add(blob.name)
+                        blobs.append(blob)
+            return blobs
+    return list(b.list_blobs(prefix=OUTBOX_PREFIX))
+
+
 def list_pending(
     *,
     client=None,
@@ -399,7 +439,7 @@ def list_pending(
 ) -> list[dict[str, Any]]:
     """List undrained outbox entries, ordered by (signal_date, kind_order, blob_name)."""
     b = owner.bucket(client)
-    blobs = list(b.list_blobs(prefix=OUTBOX_PREFIX))
+    blobs = _list_outbox_blobs(b, kind=kind, min_date=min_date, max_date=max_date)
     drained_keys = {blob.name for blob in blobs if blob.name.endswith(".drained.json")}
     pending: list[dict[str, Any]] = []
     for blob in blobs:
@@ -615,7 +655,37 @@ def _replay_daily_journal(payload: dict[str, Any], *, query: Callable, writer: C
     return {"pair_id": pair_id, "session_date": session_date, "payload_checksum": payload_checksum}
 
 
-def _replay_predictions(payload: dict[str, Any], *, query: Callable, writer: Callable) -> dict[str, Any]:
+def _resolve_paper_predictions_authority(
+    paper_query: Callable,
+    prediction_date: str,
+) -> tuple[str, dict[int, str]]:
+    """Return authoritative `(producer_run_id, {stock_id: generated_at})` from Paper D1."""
+    rows = paper_query(
+        "SELECT stock_id, producer_run_id, generated_at "
+        "FROM premarket_serving_predictions_v1 "
+        "WHERE prediction_date = ? AND model_name = 'ensemble' "
+        "ORDER BY stock_id",
+        [prediction_date],
+    )
+    if not rows:
+        raise RuntimeError(f"learning_outbox_paper_authority_missing:{prediction_date}")
+    run_ids = {str(r["producer_run_id"]) for r in rows if r.get("producer_run_id")}
+    if len(run_ids) != 1:
+        raise RuntimeError(f"learning_outbox_paper_authority_ambiguous:{prediction_date}")
+    auth_run_id = next(iter(run_ids))
+    ts_by_stock = {int(r["stock_id"]): str(r["generated_at"]) for r in rows}
+    return auth_run_id, ts_by_stock
+
+
+def _replay_predictions(
+    payload: dict[str, Any],
+    *,
+    query: Callable,
+    writer: Callable,
+    paper_query: Callable,
+    paper_authority_cache: dict[str, tuple[str, dict[int, str]]] | None = None,
+    entry_run_id: str | None = None,
+) -> dict[str, Any]:
     prediction_date = payload["prediction_date"]
     prune_stock_ids = [int(x) for x in (payload.get("prune_stock_ids") or []) if x]
     delete_stock_ids = [int(x) for x in (payload.get("delete_stock_ids") or []) if x]
@@ -625,6 +695,64 @@ def _replay_predictions(payload: dict[str, Any], *, query: Callable, writer: Cal
 
     if len(rows) != expected_row_count or predictions_rows_checksum(rows) != expected_checksum:
         raise RuntimeError("learning_outbox_drain_predictions_payload_corrupt")
+
+    # Card #200 CR F3: deterministic same-day dedup against Paper serving authority.
+    # Only the entry matching Paper's authoritative (producer_run_id, ensemble generated_at map)
+    # may write Learning D1; any stale/superseded run or retry is marked drained without
+    # touching Learning D1 regardless of GCS blob replay order.
+    cache = paper_authority_cache if paper_authority_cache is not None else {}
+    if prediction_date not in cache:
+        cache[prediction_date] = _resolve_paper_predictions_authority(paper_query, prediction_date)
+    auth_run_id, auth_ts_by_stock = cache[prediction_date]
+
+    producer_run_id = str(payload.get("producer_run_id") or entry_run_id or "")
+    entry_ensemble_ts = {
+        int(r["stock_id"]): str(r["generated_at"])
+        for r in rows
+        if str(r.get("model_name")) == "ensemble"
+    }
+    if producer_run_id != auth_run_id or entry_ensemble_ts != auth_ts_by_stock:
+        return {
+            "status": "superseded",
+            "prediction_date": prediction_date,
+            "entry_producer_run_id": producer_run_id,
+            "authoritative_producer_run_id": auth_run_id,
+            "row_count": 0,
+            "rows_checksum": expected_checksum,
+            "learning_execution_verified": False,
+        }
+
+    # If Learning already holds the exact authoritative row set (e.g. a subsequent attempt
+    # wrote directly to Learning, or a previous drain crashed before writing .drained.json),
+    # skip redundant DELETE+INSERT and mark drained idempotently.
+    from services.predictions_run_contract import hydrate_rows
+
+    existing_learning_raw = query(
+        f"SELECT {COL_STOCK_ID}, {COL_MODEL_NAME}, {COL_GENERATED_AT}, {COL_PREDICTION_DATE}, "
+        f"{COL_HORIZON}, {COL_DIRECTION_ACCURACY}, {COL_FORECAST_DATA}, {COL_ENTRY_PRICE}, "
+        f"{COL_STOP_LOSS}, {COL_TARGET1}, {COL_TARGET2}, {COL_TRADE_SIGNAL}, "
+        f"{COL_FEATURE_VERSION}, {COL_SIGNAL_RAW} "
+        f"FROM predictions WHERE {COL_PREDICTION_DATE} = ? ORDER BY {COL_STOCK_ID}, {COL_MODEL_NAME}",
+        [prediction_date],
+    )
+    existing_learning = hydrate_rows(existing_learning_raw)
+    if len(existing_learning) == expected_row_count and predictions_rows_checksum(existing_learning) == expected_checksum:
+        learning_execution = None
+        receipt = payload.get("nav_execution_receipt")
+        if receipt is not None:
+            from services.active8_nav_execution import read_execution
+
+            learning_execution = read_execution(query=query, receipt=receipt)
+            if learning_execution.get("readback_verified") is not True:
+                raise RuntimeError("learning_outbox_drain_nav_execution_readback_failed")
+        return {
+            "status": "already_present",
+            "prediction_date": prediction_date,
+            "producer_run_id": producer_run_id,
+            "row_count": len(existing_learning),
+            "rows_checksum": expected_checksum,
+            "learning_execution_verified": learning_execution is not None,
+        }
 
     statements: list[tuple[str, list[Any]]] = []
     # 1. Prune rows outside current universe for prediction_date.
@@ -713,7 +841,9 @@ def _replay_predictions(payload: dict[str, Any], *, query: Callable, writer: Cal
             raise RuntimeError("learning_outbox_drain_nav_execution_readback_failed")
 
     return {
+        "status": "replayed",
         "prediction_date": prediction_date,
+        "producer_run_id": producer_run_id,
         "row_count": len(readback),
         "rows_checksum": expected_checksum,
         "learning_execution_verified": learning_execution is not None,
@@ -725,12 +855,16 @@ def drain_pending(
     client=None,
     learning_query: Callable | None = None,
     learning_writer: Callable | None = None,
+    paper_query: Callable | None = None,
     kind: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Idempotently drain pending Learning outbox entries with readback verification.
 
     Entries that fail replay or readback remain pending and emit an advisory entry.
+    For `predictions` entries, Paper `premarket_serving_predictions_v1` is consulted
+    as the authoritative producer run / timestamp source so same-day retries are
+    deterministically deduplicated regardless of replay order.
     """
     b = owner.bucket(client)
     pending = list_pending(client=client, kind=kind)
@@ -752,9 +886,15 @@ def drain_pending(
         learning_query = learning_query or learning_client.query
         learning_writer = learning_writer or learning_client.batch_execute
 
+    if paper_query is None and any(item["kind"] == KIND_PREDICTIONS for item in pending):
+        from services.d1_domain_client import D1DataDomain, client_for_domain
+
+        paper_query = client_for_domain(D1DataDomain.PAPER).query
+
     drained: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     advisories: list[str] = []
+    paper_authority_cache: dict[str, tuple[str, dict[int, str]]] = {}
 
     for item in pending:
         blob_key = item["blob_key"]
@@ -771,8 +911,14 @@ def drain_pending(
                     payload, query=learning_query, writer=learning_writer
                 )
             elif entry_kind == KIND_PREDICTIONS:
+                assert paper_query is not None
                 detail = _replay_predictions(
-                    payload, query=learning_query, writer=learning_writer
+                    payload,
+                    query=learning_query,
+                    writer=learning_writer,
+                    paper_query=paper_query,
+                    paper_authority_cache=paper_authority_cache,
+                    entry_run_id=envelope.get("run_id"),
                 )
             else:
                 raise RuntimeError(f"learning_outbox_unknown_kind:{entry_kind}")

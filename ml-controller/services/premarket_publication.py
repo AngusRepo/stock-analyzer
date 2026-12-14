@@ -55,6 +55,9 @@ def record(state, *, client=None, paper_query=None):
                 or not isinstance(serving_checksum, str) or len(serving_checksum) != 64
                 or any(c not in '0123456789abcdef' for c in serving_checksum)):
             raise ValueError('premarket_publication_serving_predictions_invalid')
+        if paper_query is None and client is None:
+            from services.d1_domain_client import D1DataDomain, client_for_domain
+            paper_query = client_for_domain(D1DataDomain.PAPER).query
         if paper_query is not None:
             manifest_rows = paper_query(
                 'SELECT snapshot_id,signal_date,source_run_id,snapshot_kind '

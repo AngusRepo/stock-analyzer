@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from numbers import Integral, Real
 from typing import Any, Callable, Optional
 
@@ -4752,6 +4752,49 @@ def serving_predictions_checksum(rows: list[dict[str, Any]]) -> str:
     return worker_digest(canonical)
 
 
+DEFAULT_SERVING_PREDICTIONS_RETENTION_DAYS = 14
+
+
+def compute_serving_predictions_cutoff_date(
+    run_date: str,
+    retention_days: int = DEFAULT_SERVING_PREDICTIONS_RETENTION_DAYS,
+) -> str:
+    """Compute exclusive YYYY-MM-DD cutoff (`prediction_date < cutoff_date`) for retention pruning."""
+    if type(retention_days) is not int or retention_days < 1:
+        raise ValueError("premarket_serving_predictions_retention_invalid")
+    return (date.fromisoformat(run_date) - timedelta(days=retention_days)).isoformat()
+
+
+def prune_premarket_serving_predictions(
+    *,
+    cutoff_date: str,
+    paper_writer: Callable[[list[tuple[str, list[Any]]]], dict] | None = None,
+) -> dict[str, Any]:
+    """Delete expired Paper `premarket_serving_predictions_v1` rows older than `cutoff_date`.
+
+    Uses the table's `PRIMARY KEY (prediction_date, stock_id)` left-prefix index
+    for an indexed range delete (PG-compatible, zero table scan).
+    """
+    if date.fromisoformat(cutoff_date).isoformat() != cutoff_date:
+        raise ValueError("premarket_serving_predictions_cutoff_invalid")
+    p_writer = paper_writer or PAPER_D1_CLIENT.batch_execute
+    statements = [(
+        "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+        [cutoff_date],
+    )]
+    ack = p_writer(statements)
+    if (
+        not isinstance(ack, dict)
+        or type(ack.get("success_count")) is not int
+        or type(ack.get("error_count")) is not int
+        or ack["success_count"] != 1
+        or ack["error_count"] != 0
+        or ack.get("partial_failure")
+    ):
+        raise RuntimeError("premarket_serving_predictions_prune_incomplete")
+    return {"cutoff_date": cutoff_date, "status": "pruned"}
+
+
 def write_serving_predictions_to_paper(
     *,
     predictions: dict[str, dict],
@@ -4761,6 +4804,7 @@ def write_serving_predictions_to_paper(
     paper_query: Callable[[str, list[Any]], list[dict]] | None = None,
     paper_writer: Callable[[list[tuple[str, list[Any]]]], dict] | None = None,
     execution_sink: Callable[[dict], None] | None = None,
+    retention_days: int | None = DEFAULT_SERVING_PREDICTIONS_RETENTION_DAYS,
 ) -> dict[str, Any]:
     """Write authoritative ensemble rows to Paper `premarket_serving_predictions_v1` and verify readback.
 
@@ -4851,6 +4895,14 @@ def write_serving_predictions_to_paper(
             ],
         ))
 
+    retention_cutoff_date: str | None = None
+    if retention_days is not None:
+        retention_cutoff_date = compute_serving_predictions_cutoff_date(run_date, retention_days)
+        statements.append((
+            "DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+            [retention_cutoff_date],
+        ))
+
     ack = p_writer(statements)
     if (
         not isinstance(ack, dict)
@@ -4901,6 +4953,7 @@ def write_serving_predictions_to_paper(
         "checksum": expected_checksum,
         "generated_at_by_stock": generated_at_by_stock,
         "nav_observation": nav_observation,
+        "retention_cutoff_date": retention_cutoff_date,
     }
 
 

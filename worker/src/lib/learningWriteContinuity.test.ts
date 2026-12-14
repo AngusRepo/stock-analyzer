@@ -423,6 +423,97 @@ test('T-W4a: l4DistributionClosure passes with Paper manifest even when LEARNING
   }
 })
 
+test('F1: pre-cutover plan is not ready before backfill, becomes ready after allocation_context_manifests_v1 backfill with LEARNING_DB broken', async () => {
+  const paperSql = new DatabaseSync(':memory:')
+  paperSql.exec(readDomainSchema('paper'))
+  seedPaperL4PortfolioHead(paperSql)
+  const coreSql = new DatabaseSync(':memory:')
+  coreSql.exec('CREATE TABLE daily_recommendations(date TEXT,symbol TEXT,alpha_allocation TEXT,has_buy_signal INTEGER,eligible_for_pending_buy INTEGER);')
+
+  try {
+    const preCutoverDate = '2026-12-18'
+    const planId = hex64('2')
+    const model = hex64('b')
+    const snapshot = hex64('9')
+    const l3 = { artifact_id: 'l3-A', cohort_id: 'cohort-A', payload_checksum: hex64('d'), base_artifact_set_checksum: hex64('e') }
+    const plan: any = {
+      schema_version: 'l4-portfolio-plan-v1',
+      owner: 'l4_distribution',
+      parent_plan_id: null,
+      plan_id: planId,
+      signal_date: preCutoverDate,
+      account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+      policy_identity: hex64('a'),
+      model_checksum: model,
+      account_id: 1,
+      nav_at_decision: 1e6,
+      l3_identity: l3,
+      weights: { A: 0.3 },
+      targets: { A: { weight: 0.3, current_weight: 0, locked: false, expected_return_gross: 0.02 } },
+      constraints: { exposure_cap: 0.8, name_cap: 0.3, min_weight: 0.03, max_positions: 2 },
+      proof: { within_tolerance: true, absolute_objective_gap: 1e-10, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+      prediction_coverage: { available: 1, candidate_count: 1, unavailable: {} },
+      opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    }
+    paperSql.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,activated,allocation_snapshot_id,payload_json) VALUES(?,1,?,?,1,?,?)')
+      .run(planId, preCutoverDate, hex64('a'), snapshot, JSON.stringify(plan))
+    paperSql.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(planId)
+    coreSql.prepare('INSERT INTO daily_recommendations VALUES(?,?,?,0,0)')
+      .run(preCutoverDate, 'A', JSON.stringify({ expected_return_owner: 'l4_distribution', plan_id: planId }))
+
+    const receipt = {
+      schema_version: 'l4-paper-acceptance-v1',
+      feature_schema: L4_FEATURE_SCHEMA,
+      checks: Object.fromEntries([...L4_ACCEPTANCE_CHECKS, 'native_l3_baseline_preserved', 'incremental_comparison_contract'].map((k) => [k, true])),
+      model_checksum: model,
+      acceptance_mode: 'paper_experiment',
+      efficacy_status: 'unproven',
+      experiment_authorization: { approved: true, scope: 'paper', model_checksum: model, source_reference: 'synthetic-test-only' },
+    }
+    const config = {
+      l4Distribution: {
+        scope: 'paper',
+        artifact: {
+          schema_version: 'l4-distribution-v1',
+          feature_schema: L4_FEATURE_SCHEMA,
+          model_checksum: model,
+          l3_identity: l3,
+          release: {
+            scope: 'paper', decision: 'PASS', model_checksum: model, acceptance_mode: 'paper_experiment',
+            efficacy_status: 'unproven', validation_receipt: receipt, validation_receipt_checksum: hex64('f'),
+          },
+        },
+      },
+    }
+    const env: any = {
+      DB: makeSqliteDb(coreSql),
+      CORE_DB: makeSqliteDb(coreSql),
+      PAPER_DB: makeSqliteDb(paperSql),
+      LEARNING_DB: brokenLearningDb(),
+      KV: { get: async (k: string) => (k === 'trading:config' ? config : null), put: async () => {} },
+      MULTI_D1_ACTIVE_DOMAINS: 'core,paper,learning',
+      MULTI_D1_STRICT: 'true',
+    }
+
+    // Before step A5-1.5 backfill: Paper manifest table has no pre-cutover row -> NOT ready.
+    const beforeBackfill = await inspectL4DistributionClosure(env, preCutoverDate)
+    assert.equal(beforeBackfill.ready, false)
+
+    // After step A5-1.5 backfill inserts the Learning row into Paper allocation_context_manifests_v1:
+    paperSql.prepare(
+      `INSERT INTO allocation_context_manifests_v1(snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,cold_locator,payload_bytes,part_count,prospective,frozen_at)
+       VALUES(?,?,?,'allocation_context',?,?,256,1,1,'2026-12-18T00:15:00+00:00') ON CONFLICT(snapshot_id) DO NOTHING`,
+    ).run(snapshot, preCutoverDate, 'run-1218', hex64('8'), `paired-nav-cold/v1/${hex64('8')}.json.gz`)
+
+    const afterBackfill = await inspectL4DistributionClosure(env, preCutoverDate)
+    assert.equal(afterBackfill.ready, true)
+    assert.equal(afterBackfill.snapshotRunId, snapshot)
+  } finally {
+    paperSql.close()
+    coreSql.close()
+  }
+})
+
 test('T-W4b: adminControlRoutes handles verify-v2 status=waiting as non-terminal without triggering post-verify or error', async () => {
   const { adminControlRoutes } = await import('../routes/adminControlRoutes')
   const opsSql = new DatabaseSync(':memory:')

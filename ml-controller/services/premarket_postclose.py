@@ -142,11 +142,20 @@ def dispatch_one(uri, *, jobs_client, client=None, now=None):
     claim.reload();claim.upload_from_string(owner.json_bytes(result),if_generation_match=claim.generation)
     return result
 
-def dispatch_day(trade_date, *, jobs_client, client=None, now=None, learning_query=None, learning_writer=None):
+def dispatch_day(
+    trade_date,
+    *,
+    jobs_client,
+    client=None,
+    now=None,
+    learning_query=None,
+    learning_writer=None,
+    paper_query=None,
+):
     if date.fromisoformat(trade_date).isoformat()!=trade_date:raise ValueError('postclose_date_invalid')
     if _now(now)<datetime.fromisoformat(trade_date+'T13:30:00+08:00'):
         raise ValueError('postclose_before_market_close')
-    # Card #200 A2-6: drain any deferred Learning outbox entries before launching postclose research.
+    # Card #200 A2-6 + CR F3: drain any deferred Learning outbox entries before launching postclose research.
     drain_summary = None
     try:
         from services.learning_write_outbox import drain_pending
@@ -154,6 +163,7 @@ def dispatch_day(trade_date, *, jobs_client, client=None, now=None, learning_que
             client=client,
             learning_query=learning_query,
             learning_writer=learning_writer,
+            paper_query=paper_query,
             now=_now(now),
         )
     except Exception as exc:  # noqa: BLE001

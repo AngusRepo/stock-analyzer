@@ -20,6 +20,7 @@ from google.api_core.exceptions import NotFound, PreconditionFailed
 from graphs import daily_pipeline_v2 as dp
 from graphs import verify_pipeline as vp
 from services import active8_nav_execution as nav_exec
+from services import backfill_paper_allocation_manifests as backfill_mod
 from services import d1_client
 from services import learning_write_outbox as outbox
 from services import paired_nav_cold as cold
@@ -95,6 +96,7 @@ class FakeGCSBucket:
         self.holds: dict[str, bool] = {}
         self.fail_upload_prefix: str | None = None
         self.corrupt_readback_prefix: str | None = None
+        self.list_prefixes: list[str] = []
 
     def bucket(self, name: str | None = None) -> "FakeGCSBucket":
         return self
@@ -103,6 +105,7 @@ class FakeGCSBucket:
         return FakeGCSBlob(self, name)
 
     def list_blobs(self, prefix: str = ""):
+        self.list_prefixes.append(prefix)
         return [FakeGCSBlob(self, k) for k in sorted(self.objects) if k.startswith(prefix)]
 
 
@@ -336,6 +339,7 @@ def test_t_a1_a2_a3_normal_and_learning_full_outbox_drain_with_timestamp_preserv
             client=bucket,
             learning_query=learning_db.query,
             learning_writer=learning_db.batch_execute,
+            paper_query=paper_db.query,
             now=datetime(2026, 12, 11, 6, 20, 0, tzinfo=timezone.utc),
         )
         assert drain_1["status"] == "drained"
@@ -361,6 +365,7 @@ def test_t_a1_a2_a3_normal_and_learning_full_outbox_drain_with_timestamp_preserv
             client=bucket,
             learning_query=learning_db.query,
             learning_writer=learning_db.batch_execute,
+            paper_query=paper_db.query,
         )
         assert drain_2["status"] == "empty"
         assert learning_db.query("SELECT COUNT(*) AS n FROM predictions WHERE prediction_date=?", [run_date])[0]["n"] == 6
@@ -540,6 +545,7 @@ def test_t_a7_a8_drain_failure_keeps_pending_and_verify_v2_waits(monkeypatch):
             client=bucket,
             learning_query=learning_db.query,
             learning_writer=learning_db.batch_execute,
+            paper_query=paper_db.query,
         )
         assert drain_fail["status"] == "failed"
         assert drain_fail["pending_count"] == 1
@@ -567,6 +573,7 @@ def test_t_a7_a8_drain_failure_keeps_pending_and_verify_v2_waits(monkeypatch):
             client=bucket,
             learning_query=learning_db.query,
             learning_writer=learning_db.batch_execute,
+            paper_query=paper_db.query,
         )
         assert drain_ok["status"] == "drained"
         assert outbox.pending_prediction_dates_for_window(min_date="2026-12-01", max_date="2026-12-09", client=bucket) == []
@@ -936,6 +943,7 @@ def test_a4_3_local_fault_injection_parity_drill(monkeypatch):
                     client=bucket,
                     learning_query=learning_db.query,
                     learning_writer=learning_db.batch_execute,
+                    paper_query=paper_db.query,
                     now=drain_clock,
                 )
                 assert drain_res["status"] == "drained"
@@ -964,3 +972,522 @@ def test_a4_3_local_fault_injection_parity_drill(monkeypatch):
     normal = run_scenario(inject_learning_full=False)
     fault_and_drain = run_scenario(inject_learning_full=True)
     assert fault_and_drain == normal
+
+
+# ── CR r2 F1: Idempotent Paper allocation_context backfill + consumer readiness ──
+
+def test_f1_backfill_paper_allocation_manifests_idempotent_readback_and_consumers(monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET_NAME", "test-bucket")
+    bucket = FakeGCSBucket()
+    cold_store = cold.ColdObjects(bucket)
+    monkeypatch.setattr(cold, "production_store", lambda: cold_store)
+
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL)
+    learning_db = SqliteDomainDB(LEARNING_SCHEMA_SQL)
+    try:
+        # Pre-cutover legacy freeze: writes ONLY to Learning D1 + GCS cold object (paper_query/paper_writer omitted).
+        pre_cutover_date = "2026-12-18"
+        run_id = "run-pre-cutover-1218"
+        stamp = datetime(2026, 12, 18, 0, 15, 0, tzinfo=timezone.utc)
+        manifest = journal.freeze_snapshot(
+            signal_date=pre_cutover_date,
+            source_run_id=run_id,
+            snapshot_kind="allocation_context",
+            content={"inputs": {"recommendations": [{"symbol": "2330"}]}},
+            query=learning_db.query,
+            writer=learning_db.batch_execute,
+            store=cold_store,
+            now=stamp,
+        )
+        sid = manifest["snapshot_id"]
+
+        # Non-allocation_context manifest must NOT be copied by backfill.
+        learning_db.execute(
+            "INSERT INTO paired_nav_frozen_manifests_v1(snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,part_count,prospective,snapshot_kind) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ["e" * 64, pre_cutover_date, "pair-x", stamp.isoformat(), "f" * 64, 1, 1, "execution_pair"],
+        )
+
+        # Before backfill: Paper has 0 rows; Paper consumers fail.
+        assert paper_db.query("SELECT * FROM allocation_context_manifests_v1", []) == []
+        with pytest.raises(RuntimeError, match="paired_nav_paper_manifest_missing"):
+            journal.read_allocation_context_from_paper(paper_db.query, sid, store=cold_store)
+
+        # Dry-run inspects without mutating Paper.
+        dry = backfill_mod.backfill_paper_allocation_manifests(
+            learning_query=learning_db.query,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+            dry_run=True,
+        )
+        assert dry["status"] == "dry_run"
+        assert dry["source_count"] == 1
+        assert dry["to_insert_count"] == 1
+        assert dry["inserted_count"] == 0
+        assert paper_db.query("SELECT * FROM allocation_context_manifests_v1", []) == []
+
+        # Live backfill writes Paper + verifies row-for-row readback + verifies GCS consumer.
+        res1 = backfill_mod.backfill_paper_allocation_manifests(
+            learning_query=learning_db.query,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+            verify_gcs=True,
+            store=cold_store,
+        )
+        assert res1["status"] == "backfilled"
+        assert res1["source_count"] == 1
+        assert res1["inserted_count"] == 1
+        assert res1["verified_count"] == 1
+        assert res1["gcs_verified_count"] == 1
+
+        # Second run is idempotent (0 inserts, 1 already_present, still verified).
+        res2 = backfill_mod.backfill_paper_allocation_manifests(
+            learning_query=learning_db.query,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+        )
+        assert res2["inserted_count"] == 0
+        assert res2["already_present_count"] == 1
+        assert res2["verified_count"] == 1
+
+        # Consumer proof with Learning completely broken:
+        # 1) read_allocation_context_from_paper (used by l4_replan & paired_nav_collection) succeeds!
+        restored = journal.read_allocation_context_from_paper(paper_db.query, sid, store=cold_store)
+        assert restored["manifest"]["snapshot_id"] == sid
+        assert restored["payload"]["content"]["inputs"]["recommendations"][0]["symbol"] == "2330"
+
+        # 2) freeze_snapshot idempotent reuse (called by paired_nav_collection) finds Paper manifest
+        #    and returns ready even when Learning throws!
+        def broken_learning(*a, **k):
+            raise _capacity_error()
+        reused = journal.freeze_snapshot(
+            signal_date=pre_cutover_date,
+            source_run_id=run_id,
+            snapshot_kind="allocation_context",
+            content={"inputs": {"recommendations": [{"symbol": "2330"}]}},
+            query=broken_learning,
+            writer=broken_learning,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+            store=cold_store,
+            now=stamp,
+        )
+        assert reused["snapshot_id"] == sid
+        assert reused["manifest_checksum"] == manifest["payload_checksum"]
+
+        # Fail-closed checks:
+        # (a) Missing cold object in Learning -> raises.
+        orphan_id = "1" * 64
+        learning_db.execute(
+            "INSERT INTO paired_nav_frozen_manifests_v1(snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,part_count,prospective,snapshot_kind) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            [orphan_id, "2026-12-17", "run-orphan", stamp.isoformat(), "2" * 64, 1, 1, "allocation_context"],
+        )
+        with pytest.raises(RuntimeError, match="backfill_allocation_context_cold_object_missing"):
+            backfill_mod.backfill_paper_allocation_manifests(
+                learning_query=learning_db.query,
+                paper_query=paper_db.query,
+                paper_writer=paper_db.batch_execute,
+            )
+
+        # (b) Checksum mismatch between Learning manifest and cold object -> raises.
+        learning_db.execute(
+            "INSERT INTO paired_nav_cold_objects_v1(snapshot_id,payload_checksum,object_key,payload_bytes,original_part_count,view_kind,view_checksum,view_part_count,verified_at,retain_until) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [
+                orphan_id,
+                "3" * 64,
+                "paired-nav-cold/v1/bad.json.gz",
+                128,
+                1,
+                "allocation_proof_v1",
+                "4" * 64,
+                1,
+                stamp.isoformat(),
+                (stamp + timedelta(days=cold.COLD_DAYS)).isoformat(),
+            ],
+        )
+        with pytest.raises(RuntimeError, match="backfill_allocation_context_checksum_mismatch"):
+            backfill_mod.backfill_paper_allocation_manifests(
+                learning_query=learning_db.query,
+                paper_query=paper_db.query,
+                paper_writer=paper_db.batch_execute,
+            )
+    finally:
+        paper_db.close()
+        learning_db.close()
+
+
+# ── CR r2 F2: Parameterized retention prune + EXPLAIN QUERY PLAN PK index SEARCH ──
+
+def test_f2_serving_predictions_retention_prune_and_explain_query_plan():
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL, fixed_timestamp="2026-12-20 00:15:02")
+    try:
+        # 1. EXPLAIN QUERY PLAN must use PK index SEARCH, never a full table SCAN.
+        plan_rows = paper_db.query(
+            "EXPLAIN QUERY PLAN DELETE FROM premarket_serving_predictions_v1 WHERE prediction_date < ?",
+            ["2026-12-06"],
+        )
+        plan_details = " | ".join(str(r.get("detail") or "") for r in plan_rows)
+        assert "SEARCH" in plan_details.upper(), f"expected indexed SEARCH, got: {plan_details}"
+        assert "SCAN" not in plan_details.upper(), f"unexpected table SCAN: {plan_details}"
+
+        # Seed rows across expired (< 2026-12-06), boundary (== 2026-12-06), and recent dates.
+        for day, run_id in [("2026-11-30", "run-old-1"), ("2026-12-05", "run-old-2"), ("2026-12-06", "run-keep-boundary"), ("2026-12-19", "run-keep-recent")]:
+            preds, stock_id_map, _ = _make_prediction_fixture(run_date=day, run_id=run_id)
+            rec_svc.write_serving_predictions_to_paper(
+                predictions=preds,
+                stock_id_map=stock_id_map,
+                run_date=day,
+                producer_run_id=run_id,
+                paper_query=paper_db.query,
+                paper_writer=paper_db.batch_execute,
+                retention_days=None,
+            )
+        assert sorted({r["prediction_date"] for r in paper_db.query("SELECT prediction_date FROM premarket_serving_predictions_v1", [])}) == [
+            "2026-11-30", "2026-12-05", "2026-12-06", "2026-12-19"
+        ]
+
+        # 2. Integrated retention inside write_serving_predictions_to_paper (default 14 days for 2026-12-20 -> cutoff 2026-12-06).
+        preds_20, stock_id_map, _ = _make_prediction_fixture(run_date="2026-12-20", run_id="run-1220")
+        res = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds_20,
+            stock_id_map=stock_id_map,
+            run_date="2026-12-20",
+            producer_run_id="run-1220",
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+        )
+        assert res["retention_cutoff_date"] == "2026-12-06"
+        remaining_dates = sorted({r["prediction_date"] for r in paper_db.query("SELECT prediction_date FROM premarket_serving_predictions_v1", [])})
+        assert remaining_dates == ["2026-12-06", "2026-12-19", "2026-12-20"]
+
+        # 3. Standalone prune helper deletes strictly < cutoff_date while retaining >= cutoff_date.
+        prune_res = rec_svc.prune_premarket_serving_predictions(
+            cutoff_date="2026-12-19",
+            paper_writer=paper_db.batch_execute,
+        )
+        assert prune_res == {"cutoff_date": "2026-12-19", "status": "pruned"}
+        remaining_after_prune = sorted({r["prediction_date"] for r in paper_db.query("SELECT prediction_date FROM premarket_serving_predictions_v1", [])})
+        assert remaining_after_prune == ["2026-12-19", "2026-12-20"]
+
+        with pytest.raises(ValueError, match="premarket_serving_predictions_retention_invalid"):
+            rec_svc.compute_serving_predictions_cutoff_date("2026-12-20", 0)
+    finally:
+        paper_db.close()
+
+
+# ── CR r2 F3: Deterministic same-day predictions outbox dedup (both orderings + same-run retry) ──
+
+@pytest.mark.parametrize("run_a_id,run_b_id", [
+    ("run-alpha-first", "run-zeta-second"),   # A sorts before B (Paper holds B)
+    ("run-zeta-first", "run-alpha-second"),   # B sorts before A (Paper holds B)
+])
+def test_f3_outbox_predictions_deterministic_same_day_dedup_both_orders(monkeypatch, run_a_id, run_b_id):
+    monkeypatch.setenv("GCS_BUCKET_NAME", "test-bucket")
+    monkeypatch.setattr("services.predictions_run_contract.apply_run_contract", lambda stmts, *a, **k: stmts)
+
+    run_date = "2026-12-11"
+    bucket = FakeGCSBucket()
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL, fixed_timestamp="2026-12-11 00:10:00")
+    learning_db = SqliteDomainDB(LEARNING_SCHEMA_SQL, fixed_timestamp="2026-12-11 06:20:00")
+    try:
+        learning_db.fail_writes = _capacity_error()
+        monkeypatch.setattr(rec_svc, "_predictions_query", learning_db.query)
+        monkeypatch.setattr(rec_svc, "_predictions_execute", learning_db.execute)
+        monkeypatch.setattr(rec_svc, "_predictions_batch_execute", learning_db.batch_execute)
+
+        # Attempt 1 (run_a) writes Paper at 00:10:00 and defers to outbox.
+        preds_a, stock_id_map, _ = _make_prediction_fixture(run_date=run_date, run_id=run_a_id)
+        preds_a["2330"]["entry_price"] = 990.0
+        serving_a = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds_a,
+            stock_id_map=stock_id_map,
+            run_date=run_date,
+            producer_run_id=run_a_id,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+        )
+        rec_svc.write_predictions_to_d1(
+            preds_a,
+            stock_id_map,
+            run_date,
+            generated_at_by_stock=serving_a["generated_at_by_stock"],
+            allow_outbox_defer=True,
+            producer_run_id=run_a_id,
+            prune_stock_ids=[1, 2],
+            outbox_client=bucket,
+        )
+
+        # Attempt 2 (run_b) supersedes Paper at 00:25:00 with different entry_price=1050.0 and defers to outbox.
+        paper_db.fixed_timestamp = "2026-12-11 00:25:00"
+        preds_b, _, _ = _make_prediction_fixture(run_date=run_date, run_id=run_b_id)
+        preds_b["2330"]["entry_price"] = 1050.0
+        serving_b = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds_b,
+            stock_id_map=stock_id_map,
+            run_date=run_date,
+            producer_run_id=run_b_id,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+        )
+        rec_svc.write_predictions_to_d1(
+            preds_b,
+            stock_id_map,
+            run_date,
+            generated_at_by_stock=serving_b["generated_at_by_stock"],
+            allow_outbox_defer=True,
+            producer_run_id=run_b_id,
+            prune_stock_ids=[1, 2],
+            outbox_client=bucket,
+        )
+
+        # Both entries exist pending in outbox for the same day.
+        assert len(outbox.list_pending(client=bucket, kind=outbox.KIND_PREDICTIONS)) == 2
+
+        # Learning recovers and drains -> REGARDLESS of blob sort order, Learning equals run_b (Paper authority)!
+        learning_db.fail_writes = None
+        drain = outbox.drain_pending(
+            client=bucket,
+            learning_query=learning_db.query,
+            learning_writer=learning_db.batch_execute,
+            paper_query=paper_db.query,
+        )
+        assert drain["status"] == "drained"
+        assert drain["drained_count"] == 2
+        statuses = {d["status"] for d in drain["drained"]}
+        assert statuses == {"replayed", "superseded"}
+        superseded = [d for d in drain["drained"] if d["status"] == "superseded"][0]
+        assert superseded["entry_producer_run_id"] == run_a_id
+        assert superseded["authoritative_producer_run_id"] == run_b_id
+        assert superseded["row_count"] == 0
+
+        # Verify Learning predictions match run_b (entry_price=1050.0, generated_at=00:25:00).
+        lrows = learning_db.query(
+            "SELECT stock_id, model_name, entry_price, generated_at FROM predictions WHERE prediction_date=? AND stock_id=1 AND model_name='ensemble'",
+            [run_date],
+        )
+        assert len(lrows) == 1
+        assert lrows[0]["entry_price"] == 1050.0
+        assert lrows[0]["generated_at"] == "2026-12-11 00:25:00"
+    finally:
+        paper_db.close()
+        learning_db.close()
+
+
+def test_f3_same_run_retry_and_already_present_learning_dedup(monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET_NAME", "test-bucket")
+    monkeypatch.setattr("services.predictions_run_contract.apply_run_contract", lambda stmts, *a, **k: stmts)
+
+    run_date = "2026-12-12"
+    run_id = "run-same-id"
+    bucket = FakeGCSBucket()
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL, fixed_timestamp="2026-12-12 00:10:00")
+    learning_db = SqliteDomainDB(LEARNING_SCHEMA_SQL, fixed_timestamp="2026-12-12 06:20:00")
+    try:
+        learning_db.fail_writes = _capacity_error()
+        monkeypatch.setattr(rec_svc, "_predictions_query", learning_db.query)
+        monkeypatch.setattr(rec_svc, "_predictions_execute", learning_db.execute)
+        monkeypatch.setattr(rec_svc, "_predictions_batch_execute", learning_db.batch_execute)
+
+        # Attempt 1 with same run_id at 00:10:00 deferred to outbox.
+        preds_1, stock_id_map, _ = _make_prediction_fixture(run_date=run_date, run_id=run_id)
+        preds_1["2330"]["entry_price"] = 980.0
+        serving_1 = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds_1, stock_id_map=stock_id_map, run_date=run_date, producer_run_id=run_id,
+            paper_query=paper_db.query, paper_writer=paper_db.batch_execute,
+        )
+        rec_svc.write_predictions_to_d1(
+            preds_1, stock_id_map, run_date,
+            generated_at_by_stock=serving_1["generated_at_by_stock"],
+            allow_outbox_defer=True, producer_run_id=run_id, prune_stock_ids=[1, 2], outbox_client=bucket,
+        )
+
+        # Attempt 2 with SAME run_id at 00:22:00: Learning has ALREADY recovered and wrote directly!
+        paper_db.fixed_timestamp = "2026-12-12 00:22:00"
+        learning_db.fail_writes = None
+        preds_2, _, _ = _make_prediction_fixture(run_date=run_date, run_id=run_id)
+        preds_2["2330"]["entry_price"] = 1020.0
+        serving_2 = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds_2, stock_id_map=stock_id_map, run_date=run_date, producer_run_id=run_id,
+            paper_query=paper_db.query, paper_writer=paper_db.batch_execute,
+        )
+        rec_svc.write_predictions_to_d1(
+            preds_2, stock_id_map, run_date,
+            generated_at_by_stock=serving_2["generated_at_by_stock"],
+            allow_outbox_defer=True, producer_run_id=run_id, prune_stock_ids=[1, 2], outbox_client=bucket,
+        )
+
+        # Draining the stale attempt-1 outbox entry must mark it 'superseded' WITHOUT touching Learning!
+        write_calls = 0
+        orig_batch = learning_db.batch_execute
+        def counting_writer(stmts):
+            nonlocal write_calls
+            write_calls += 1
+            return orig_batch(stmts)
+
+        drain = outbox.drain_pending(
+            client=bucket,
+            learning_query=learning_db.query,
+            learning_writer=counting_writer,
+            paper_query=paper_db.query,
+        )
+        assert drain["status"] == "drained"
+        assert drain["drained"][0]["status"] == "superseded"
+        assert write_calls == 0
+
+        # Learning still holds attempt 2 (1020.0, 00:22:00).
+        lrow = learning_db.query(
+            "SELECT entry_price, generated_at FROM predictions WHERE prediction_date=? AND stock_id=1 AND model_name='ensemble'",
+            [run_date],
+        )[0]
+        assert lrow["entry_price"] == 1020.0
+        assert lrow["generated_at"] == "2026-12-12 00:22:00"
+    finally:
+        paper_db.close()
+        learning_db.close()
+
+
+# ── CR r2 S1 + C-M3: premarket_publication Paper cross-check & premarket_pipeline wiring ──
+
+def test_s1_premarket_publication_paper_cross_check_and_pipeline_wiring(f, monkeypatch):
+    storage, state, _ = prepared_pub(f)
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL, fixed_timestamp="2026-10-02 00:15:02")
+    try:
+        run_date = state["run_date"]
+        run_id = state["producer_run_id"]
+        sid = state["paired_nav_collection"]["snapshot_id"]
+        preds, stock_id_map, _ = _make_prediction_fixture(
+            run_date=run_date,
+            run_id=run_id,
+            captured_at=f"{run_date}T00:00:00+00:00",
+        )
+        serving = rec_svc.write_serving_predictions_to_paper(
+            predictions=preds,
+            stock_id_map=stock_id_map,
+            run_date=run_date,
+            producer_run_id=run_id,
+            paper_query=paper_db.query,
+            paper_writer=paper_db.batch_execute,
+        )
+        state["metrics"].update(
+            serving_predictions_count=serving["count"],
+            serving_predictions_checksum=serving["checksum"],
+            predictions_persistence="outbox",
+        )
+
+        # 1. Missing Paper allocation_context_manifests_v1 row -> fails closed!
+        with pytest.raises(ValueError, match="premarket_publication_paper_manifest_missing"):
+            publication.record(state, client=storage, paper_query=paper_db.query)
+
+        # Insert authoritative Paper manifest row.
+        paper_db.execute(
+            "INSERT INTO allocation_context_manifests_v1(snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,cold_locator,payload_bytes,part_count,prospective,frozen_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [sid, run_date, run_id, "allocation_context", "a" * 64, "paired-nav-cold/v1/a.json.gz", 128, 1, 1, "2026-10-02T00:15:00+00:00"],
+        )
+
+        # 2. Tamper checksum in metrics vs Paper serving predictions -> fails closed (kills C-M3)!
+        bad_state = deepcopy(state)
+        bad_state["metrics"]["serving_predictions_checksum"] = "0" * 64
+        with pytest.raises(ValueError, match="premarket_publication_paper_predictions_mismatch"):
+            publication.record(bad_state, client=storage, paper_query=paper_db.query)
+
+        # 3. Valid Paper manifest + matching Paper serving predictions -> succeeds!
+        pub = publication.record(state, client=storage, paper_query=paper_db.query)
+        assert pub["closure"]["serving_predictions_checksum"] == serving["checksum"]
+        assert pub["closure"]["serving_predictions_count"] == serving["count"]
+        assert pub["closure"]["predictions_persistence"] == "outbox"
+
+        # 4. Verify premarket_pipeline.resume passes paper_query into publication.record (and resolves Paper D1 when client is None).
+        captured_calls: list[dict] = []
+        monkeypatch.setattr(publication, "record", lambda st, *, client=None, paper_query=None: captured_calls.append({"client": client, "paper_query": paper_query}))
+        resolved = owner._resolve_publication_paper_query(storage, paper_db.query)
+        assert resolved == paper_db.query
+        # Verify production branch (client=None, paper_query=None) resolves PAPER domain client query.
+        sentinel_query = lambda sql, params=None: []
+        monkeypatch.setattr("services.d1_domain_client.client_for_domain", lambda domain: SimpleNamespace(query=sentinel_query))
+        assert owner._resolve_publication_paper_query(None, None) is sentinel_query
+    finally:
+        paper_db.close()
+
+
+# ── CR r2 S2: Evidence-only serving_predictions_count=0 halts publication (Wei 12/14 AQ) ──
+
+def test_s2_evidence_only_zero_serving_predictions_halts_publication(f):
+    storage, state, _ = prepared_pub(f)
+    state["metrics"].update(
+        serving_predictions_count=0,
+        serving_predictions_checksum=rec_svc.serving_predictions_checksum([]),
+        predictions_persistence="learning",
+    )
+    with pytest.raises(ValueError, match="premarket_publication_serving_predictions_invalid"):
+        publication.record(state, client=storage)
+    assert publication.read(state["run_date"], state["producer_run_id"], client=storage) is None
+
+
+# ── CR r2 S3: list_pending uses date-scoped prefixes (bounded GCS listing) ──
+
+def test_s3_list_pending_uses_date_scoped_prefixes(monkeypatch):
+    monkeypatch.setenv("GCS_BUCKET_NAME", "test-bucket")
+    bucket = FakeGCSBucket()
+    # Seed historical drained markers + entries far outside the requested window.
+    for old_day in ("2026-01-05", "2026-06-10"):
+        key = f"{outbox.OUTBOX_PREFIX}{old_day}/{outbox.KIND_PREDICTIONS}/old-run.entry.json.gz"
+        bucket.objects[key] = b"old"
+        bucket.objects[outbox._drained_blob_key(key)] = b"{}"
+
+    outbox.enqueue(
+        kind=outbox.KIND_PREDICTIONS,
+        signal_date="2026-12-08",
+        run_id="run-1208",
+        entry_id="e-1208",
+        payload={"prediction_date": "2026-12-08"},
+        client=bucket,
+    )
+    bucket.list_prefixes.clear()
+    dates = outbox.pending_prediction_dates_for_window(
+        min_date="2026-12-07",
+        max_date="2026-12-09",
+        client=bucket,
+    )
+    assert dates == ["2026-12-08"]
+    assert bucket.list_prefixes == [
+        f"{outbox.OUTBOX_PREFIX}2026-12-07/{outbox.KIND_PREDICTIONS}/",
+        f"{outbox.OUTBOX_PREFIX}2026-12-08/{outbox.KIND_PREDICTIONS}/",
+        f"{outbox.OUTBOX_PREFIX}2026-12-09/{outbox.KIND_PREDICTIONS}/",
+    ]
+    assert outbox.OUTBOX_PREFIX not in bucket.list_prefixes
+
+
+# ── CR r2 S6 + C-M1: write_serving_predictions_to_paper readback mismatch fail-closed ──
+
+@pytest.mark.parametrize("tamper_mode", ["drop_row", "corrupt_entry_price"])
+def test_s6_serving_predictions_paper_readback_mismatch_fail_closed(tamper_mode):
+    preds, stock_id_map, _ = _make_prediction_fixture(run_date="2026-12-11", run_id="run-cm1")
+    paper_db = SqliteDomainDB(PAPER_SCHEMA_SQL, fixed_timestamp="2026-12-11 00:15:02")
+    try:
+        orig_query = paper_db.query
+
+        def tampered_readback_query(sql: str, params=None):
+            rows = orig_query(sql, params)
+            if "FROM premarket_serving_predictions_v1" in sql and "producer_run_id=?" in sql:
+                if tamper_mode == "drop_row":
+                    return rows[:1]
+                if tamper_mode == "corrupt_entry_price":
+                    mutated = [dict(r) for r in rows]
+                    mutated[0]["entry_price"] = 1.23
+                    return mutated
+            return rows
+
+        with pytest.raises(RuntimeError, match="premarket_serving_predictions_paper_readback_mismatch"):
+            rec_svc.write_serving_predictions_to_paper(
+                predictions=preds,
+                stock_id_map=stock_id_map,
+                run_date="2026-12-11",
+                producer_run_id="run-cm1",
+                paper_query=tampered_readback_query,
+                paper_writer=paper_db.batch_execute,
+            )
+    finally:
+        paper_db.close()

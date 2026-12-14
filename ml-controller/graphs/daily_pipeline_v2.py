@@ -5679,12 +5679,14 @@ async def _best_effort_drain_learning_outbox(state: PipelineStateV2) -> None:
     if not os.environ.get("GCS_BUCKET_NAME", "").strip():
         return
     try:
+        from services.d1_domain_client import D1DataDomain, client_for_domain
         from services.learning_write_outbox import drain_pending
 
         summary = await asyncio.to_thread(
             drain_pending,
             learning_query=LEARNING_D1_CLIENT.query,
             learning_writer=LEARNING_D1_CLIENT.batch_execute,
+            paper_query=client_for_domain(D1DataDomain.PAPER).query,
         )
         state.setdefault("metrics", {})["learning_outbox_drain"] = summary
         if summary.get("advisories"):

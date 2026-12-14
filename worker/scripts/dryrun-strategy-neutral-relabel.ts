@@ -9,7 +9,8 @@
  * Usage:
  *   npx tsx scripts/dryrun-strategy-neutral-relabel.ts --dates 2026-11-16,2026-12-03
  *   npx tsx scripts/dryrun-strategy-neutral-relabel.ts --all-neutral-since 2026-10-30 \
- *     --out /tmp/relabel_dryrun.json --md-out /tmp/relabel_dryrun.md
+ *     --out .claude-scratch/m1c/relabel-0193/relabel_dryrun.json \
+ *     --md-out .claude-scratch/m1c/relabel-0193/relabel_dryrun.md
  *
  * Env vars (required for live run):
  *   CF_ACCOUNT_ID (or CLOUDFLARE_ACCOUNT_ID)
@@ -29,6 +30,7 @@ import {
   NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
   NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
   STRATEGY_0193_ID,
+  isLearningWriteFreezeWindowTw,
   runStrategyNeutralRelabelForDate,
   type NeutralRelabelDayReport,
 } from '../src/lib/strategyNeutralRelabel'
@@ -327,12 +329,14 @@ export function createReadOnlyKVNamespace(
   } as unknown as KVNamespace
 }
 
-export function createReadOnlyQueue(): Queue<any> {
+export function createReadOnlyQueue(stats?: ReadOnlyAuditStats): Queue<any> {
   return {
     async send(): Promise<void> {
+      if (stats) stats.queueBlockedWrites += 1
       throw new Error('readonly_queue_write_forbidden:send')
     },
     async sendBatch(): Promise<void> {
+      if (stats) stats.queueBlockedWrites += 1
       throw new Error('readonly_queue_write_forbidden:sendBatch')
     },
   }
@@ -486,10 +490,11 @@ export function parseWranglerReadOnlyConfig(tomlText: string): WranglerReadOnlyC
 /**
  * Indexed SQL to auto-discover neutral-sentiment signal dates on or after `sinceDate`.
  * Uses `strategy_label_matrix_runs_v4` + `idx_strategy_label_matrix_v4_evaluable`
- * with `instr(...) > 0` (zero `LIKE`/`GLOB`, zero full-table scan).
+ * with `instr(...) > 0` (zero `LIKE`/`GLOB`, zero full-table scan) and binds
+ * `m.producer_run_id = r.producer_run_id` (CR S15) so non-matching runs do not trigger discovery.
  */
 export const DISCOVER_NEUTRAL_SIGNAL_DATES_SQL = `
-  SELECT r.signal_date
+  SELECT r.signal_date, r.producer_run_id
   FROM strategy_label_matrix_runs_v4 r
   WHERE r.signal_date >= ?
     AND r.status = 'ready'
@@ -497,17 +502,20 @@ export const DISCOVER_NEUTRAL_SIGNAL_DATES_SQL = `
       SELECT 1
       FROM strategy_label_matrix_v4 m
       WHERE m.signal_date = r.signal_date
+        AND m.producer_run_id = r.producer_run_id
         AND m.strategy_id = ?
         AND m.evaluable = 0
         AND instr(COALESCE(m.unavailable_reason, ''), ?) > 0
     )
-  GROUP BY r.signal_date
-  ORDER BY r.signal_date ASC
+  ORDER BY r.signal_date ASC, r.producer_run_id ASC
 `
+
+export const LEARNING_FREEZE_WINDOW_ABORT_REASON = 'learning_write_freeze_window_tw_0100_0700'
 
 export async function discoverNeutralSignalDatesSince(
   learningDb: D1Database,
   sinceDate: string = NEUTRAL_RELABEL_MIN_SIGNAL_DATE,
+  opsDb?: D1Database | null,
 ): Promise<string[]> {
   const normalizedSince = String(sinceDate ?? '').trim()
   if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedSince)) {
@@ -519,16 +527,45 @@ export async function discoverNeutralSignalDatesSince(
   const { results } = await learningDb
     .prepare(DISCOVER_NEUTRAL_SIGNAL_DATES_SQL)
     .bind(effectiveSince, STRATEGY_0193_ID, NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
-    .all<{ signal_date?: string }>()
-  return (results ?? [])
-    .map((row) => String(row.signal_date ?? '').trim())
-    .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date))
+    .all<{ signal_date?: string; producer_run_id?: string }>()
+  const runsByDate = new Map<string, Set<string>>()
+  for (const row of results ?? []) {
+    const date = String(row.signal_date ?? '').trim()
+    const runId = String(row.producer_run_id ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+    let set = runsByDate.get(date)
+    if (!set) {
+      set = new Set<string>()
+      runsByDate.set(date, set)
+    }
+    if (runId) set.add(runId)
+  }
+  const candidateDates = [...runsByDate.keys()].sort()
+  if (!opsDb) {
+    return candidateDates
+  }
+  // CR S15: restrict auto-discovered dates to those whose canonical producer_run_id has neutral 0193 rows.
+  const canonicalDates: string[] = []
+  for (const date of candidateDates) {
+    const head = await opsDb.prepare(`
+      SELECT run_id
+        FROM canonical_run_heads
+       WHERE logical_run_key = ?
+       LIMIT 1
+    `).bind(`screener:${date}:TW:production:market_screener`).first<{ run_id?: string | null }>()
+    const canonicalRunId = String(head?.run_id ?? '').trim()
+    if (canonicalRunId && runsByDate.get(date)?.has(canonicalRunId)) {
+      canonicalDates.push(date)
+    }
+  }
+  return canonicalDates
 }
 
 export interface LocalNeutralRelabelDryRunTotals {
   days: number
   ok_days: number
   aborted_days: number
+  skipped_days: number
   chunk_count: number
   r2_read_bytes: number
   recomputed_cells: number
@@ -543,9 +580,12 @@ export interface LocalNeutralRelabelDryRunTotals {
 export interface LocalNeutralRelabelDryRunSummary {
   mode: 'local_readonly_dry_run'
   ok: boolean
+  freeze_window_aborted: boolean
+  abort_reason: string | null
   r2_transport: 'cf-api' | 'worker' | 'injected'
   discovery_since: string | null
   signal_dates: string[]
+  skipped_dates: string[]
   totals: LocalNeutralRelabelDryRunTotals
   read_only_audit: {
     d1_select_queries: number
@@ -575,6 +615,10 @@ export async function runLocalNeutralRelabelDryRun(
     allNeutralSince?: string | null
     r2Transport?: 'cf-api' | 'worker' | 'injected'
     onDayComplete?: (day: NeutralRelabelDayReport, index: number, total: number) => void
+    /** Test-only clock injection (not exposed via CLI flags or env vars). */
+    nowMs?: () => number
+    /** Test-only runner injection for verifying read-only wrapper wiring (CR S13). */
+    relabelRunner?: typeof runStrategyNeutralRelabelForDate
   },
 ): Promise<LocalNeutralRelabelDryRunSummary> {
   const stats = createReadOnlyAuditStats()
@@ -583,6 +627,7 @@ export async function runLocalNeutralRelabelDryRun(
   const readOnlyMarketDb = createReadOnlyD1Database(env.MARKET_DB, stats)
   const readOnlyArtifacts = createReadOnlyR2Bucket(env.ARTIFACTS, stats)
   const readOnlyKv = createReadOnlyKVNamespace(env.KV ?? null, stats)
+  const readOnlyQueue = createReadOnlyQueue(stats)
 
   const readOnlyEnv = {
     LEARNING_DB: readOnlyLearningDb,
@@ -590,22 +635,83 @@ export async function runLocalNeutralRelabelDryRun(
     MARKET_DB: readOnlyMarketDb,
     ARTIFACTS: readOnlyArtifacts,
     KV: readOnlyKv,
-    UPDATE_QUEUE: createReadOnlyQueue(),
+    UPDATE_QUEUE: readOnlyQueue,
     MULTI_D1_ACTIVE_DOMAINS: env.MULTI_D1_ACTIVE_DOMAINS ?? 'learning,ops,core,market,execution,paper,research',
     MULTI_D1_STRICT: env.MULTI_D1_STRICT ?? 'true',
   } as unknown as Pick<Bindings, 'DB' | 'LEARNING_DB' | 'OPS_DB' | 'MARKET_DB' | 'ARTIFACTS' | 'KV'>
 
-  const explicitDates = [...new Set((options.signalDates ?? []).map((d) => String(d).trim()).filter(Boolean))]
+  const explicitDates = [...new Set((options.signalDates ?? []).map((d) => String(d).trim()).filter(Boolean))].sort()
   const discoverySince = options.allNeutralSince ? String(options.allNeutralSince).trim() : null
+  const clockNow = options.nowMs ?? (() => Date.now())
+  const runner = options.relabelRunner ?? runStrategyNeutralRelabelForDate
+
+  const buildSummary = (
+    signalDates: string[],
+    days: NeutralRelabelDayReport[],
+    skippedDates: string[],
+    freezeWindowAborted: boolean,
+  ): LocalNeutralRelabelDryRunSummary => {
+    const totals: LocalNeutralRelabelDryRunTotals = {
+      days: days.length,
+      ok_days: days.filter((d) => d.ok && !d.aborted).length,
+      aborted_days: days.filter((d) => d.aborted || !d.ok).length,
+      skipped_days: skippedDates.length,
+      chunk_count: days.reduce((sum, d) => sum + d.chunk_count, 0),
+      r2_read_bytes: days.reduce((sum, d) => sum + d.r2_read_bytes, 0),
+      recomputed_cells: days.reduce((sum, d) => sum + d.recomputed_cells, 0),
+      s0193_newly_evaluable: days.reduce((sum, d) => sum + d.s0193_newly_evaluable, 0),
+      s0193_new_hits: days.reduce((sum, d) => sum + d.s0193_new_hits, 0),
+      s0193_hit_changed_symbols: days.reduce((sum, d) => sum + d.s0193_hit_changed_symbols, 0),
+      other_strategy_diffs: days.reduce((sum, d) => sum + d.other_strategy_diffs, 0),
+      selected_symbols_changed: days.reduce((sum, d) => sum + d.selection_delta.selected_symbols_changed, 0),
+      estimated_write_rows: days.reduce((sum, d) => sum + d.estimated_write_rows.total, 0),
+    }
+    return {
+      mode: 'local_readonly_dry_run',
+      ok: !freezeWindowAborted && skippedDates.length === 0 && days.length > 0 && totals.aborted_days === 0,
+      freeze_window_aborted: freezeWindowAborted,
+      abort_reason: freezeWindowAborted ? LEARNING_FREEZE_WINDOW_ABORT_REASON : null,
+      r2_transport: options.r2Transport ?? 'injected',
+      discovery_since: discoverySince,
+      signal_dates: signalDates,
+      skipped_dates: skippedDates,
+      totals,
+      read_only_audit: {
+        d1_select_queries: stats.d1SelectQueries,
+        d1_blocked_writes: stats.d1BlockedWrites,
+        r2_get_calls: stats.r2GetCalls,
+        r2_head_calls: stats.r2HeadCalls,
+        r2_blocked_writes: stats.r2BlockedWrites,
+        kv_get_calls: stats.kvGetCalls,
+        kv_blocked_writes: stats.kvBlockedWrites,
+        queue_blocked_writes: stats.queueBlockedWrites,
+      },
+      days,
+    }
+  }
+
+  // CR r2 F1: Refuse to read learning-db during TW 01:00–07:00 freeze window (zero skip flag/env).
+  if (isLearningWriteFreezeWindowTw(new Date(clockNow())).frozen) {
+    return buildSummary(explicitDates, [], explicitDates, true)
+  }
+
   const discoveredDates = discoverySince
-    ? await discoverNeutralSignalDatesSince(readOnlyLearningDb, discoverySince)
+    ? await discoverNeutralSignalDatesSince(readOnlyLearningDb, discoverySince, readOnlyOpsDb)
     : []
   const signalDates = [...new Set([...explicitDates, ...discoveredDates])].sort()
 
   const days: NeutralRelabelDayReport[] = []
+  const skippedDates: string[] = []
+  let freezeWindowAborted = false
   for (let i = 0; i < signalDates.length; i += 1) {
+    // CR r2 F1: Re-check TW 01:00–07:00 before every day so long runs stop before entering the freeze window.
+    if (isLearningWriteFreezeWindowTw(new Date(clockNow())).frozen) {
+      freezeWindowAborted = true
+      skippedDates.push(...signalDates.slice(i))
+      break
+    }
     const signalDate = signalDates[i]
-    const report = await runStrategyNeutralRelabelForDate(readOnlyEnv, {
+    const report = await runner(readOnlyEnv, {
       signalDate,
       dryRun: true,
     })
@@ -613,47 +719,20 @@ export async function runLocalNeutralRelabelDryRun(
     options.onDayComplete?.(report, i, signalDates.length)
   }
 
-  const totals: LocalNeutralRelabelDryRunTotals = {
-    days: days.length,
-    ok_days: days.filter((d) => d.ok && !d.aborted).length,
-    aborted_days: days.filter((d) => d.aborted || !d.ok).length,
-    chunk_count: days.reduce((sum, d) => sum + d.chunk_count, 0),
-    r2_read_bytes: days.reduce((sum, d) => sum + d.r2_read_bytes, 0),
-    recomputed_cells: days.reduce((sum, d) => sum + d.recomputed_cells, 0),
-    s0193_newly_evaluable: days.reduce((sum, d) => sum + d.s0193_newly_evaluable, 0),
-    s0193_new_hits: days.reduce((sum, d) => sum + d.s0193_new_hits, 0),
-    s0193_hit_changed_symbols: days.reduce((sum, d) => sum + d.s0193_hit_changed_symbols, 0),
-    other_strategy_diffs: days.reduce((sum, d) => sum + d.other_strategy_diffs, 0),
-    selected_symbols_changed: days.reduce((sum, d) => sum + d.selection_delta.selected_symbols_changed, 0),
-    estimated_write_rows: days.reduce((sum, d) => sum + d.estimated_write_rows.total, 0),
-  }
-
-  return {
-    mode: 'local_readonly_dry_run',
-    ok: days.length > 0 && totals.aborted_days === 0,
-    r2_transport: options.r2Transport ?? 'injected',
-    discovery_since: discoverySince,
-    signal_dates: signalDates,
-    totals,
-    read_only_audit: {
-      d1_select_queries: stats.d1SelectQueries,
-      d1_blocked_writes: stats.d1BlockedWrites,
-      r2_get_calls: stats.r2GetCalls,
-      r2_head_calls: stats.r2HeadCalls,
-      r2_blocked_writes: stats.r2BlockedWrites,
-      kv_get_calls: stats.kvGetCalls,
-      kv_blocked_writes: stats.kvBlockedWrites,
-      queue_blocked_writes: stats.queueBlockedWrites,
-    },
-    days,
-  }
+  return buildSummary(signalDates, days, skippedDates, freezeWindowAborted)
 }
 
 export function formatDryRunMarkdown(summary: LocalNeutralRelabelDryRunSummary): string {
+  const skippedSuffix = summary.totals.skipped_days > 0
+    ? `, ${summary.totals.skipped_days} skipped (freeze window)`
+    : ''
   const lines: string[] = [
     '# Strategy 0193 Neutral-Sentiment Relabel — Local Read-Only Dry-Run',
     '',
-    `- **Overall**: \`${summary.ok ? 'PASS' : 'ABORTED'}\` (${summary.totals.ok_days}/${summary.totals.days} days ok, ${summary.totals.aborted_days} aborted)`,
+    `- **Overall**: \`${summary.ok ? 'PASS' : 'ABORTED'}\` (${summary.totals.ok_days}/${summary.totals.days} days ok, ${summary.totals.aborted_days} aborted${skippedSuffix})`,
+    ...(summary.freeze_window_aborted
+      ? [`- **Freeze Window Guard**: stopped at TW 01:00–07:00 (\`${summary.abort_reason ?? LEARNING_FREEZE_WINDOW_ABORT_REASON}\`); remaining dates not executed`]
+      : []),
     `- **R2 Transport**: \`${summary.r2_transport}\``,
     `- **Read-Only Guard Audit**: D1 SELECTs=\`${summary.read_only_audit.d1_select_queries}\`, blocked D1 writes=\`${summary.read_only_audit.d1_blocked_writes}\`, R2 GETs=\`${summary.read_only_audit.r2_get_calls}\`, blocked R2 writes=\`${summary.read_only_audit.r2_blocked_writes}\`, KV GETs=\`${summary.read_only_audit.kv_get_calls}\`, blocked KV writes=\`${summary.read_only_audit.kv_blocked_writes}\``,
     `- **Totals**: 0193 newly evaluable=\`${summary.totals.s0193_newly_evaluable}\`, 0193 new hits=\`${summary.totals.s0193_new_hits}\`, other strategy diffs=\`${summary.totals.other_strategy_diffs}\`, selected symbols changed=\`${summary.totals.selected_symbols_changed}\`, est. write rows=\`${summary.totals.estimated_write_rows}\`, R2 read=\`${(summary.totals.r2_read_bytes / 1024).toFixed(1)} KiB\``,
@@ -668,6 +747,11 @@ export function formatDryRunMarkdown(summary: LocalNeutralRelabelDryRunSummary):
     const abortReason = day.abort_reason ? `\`${day.abort_reason.replace(/\|/g, '/')}\`` : '-'
     lines.push(
       `| ${day.signal_date} | ${status} | ${source} | ${day.s0193_newly_evaluable} | ${day.s0193_new_hits} | ${day.other_strategy_diffs} | ${day.selection_delta.selected_symbols_changed} | ${day.chunk_count} | ${r2Kb} | ${day.estimated_write_rows.total} | ${abortReason} |`,
+    )
+  }
+  for (const skippedDate of summary.skipped_dates) {
+    lines.push(
+      `| ${skippedDate} | SKIPPED_FREEZE_WINDOW | - | 0 | 0 | 0 | 0 | 0 | 0.0 | 0 | \`${LEARNING_FREEZE_WINDOW_ABORT_REASON}\` |`,
     )
   }
   return `${lines.join('\n')}\n`

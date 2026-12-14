@@ -35,7 +35,7 @@ import {
   listStrategySpecsForLearning,
   materializeStrategyDecisionDailyStats,
   refreshStrategyLearningHeads,
-  registryRowToStrategySpec,
+  validateAndMapStrategySpecRegistryRows,
 } from './strategyLearning'
 import {
   loadLegacyStrategyProductionWeightsBefore,
@@ -561,6 +561,24 @@ export function evaluateNeutralRelabelInvariants(
             `s0193_unexpected_formal_veto_reason:${orig.symbol}:reason=${vetoReason}`,
           )
         }
+        // CR S12: lock flipped cell state (unavailable_reason must clear; no-setup cells stay 0).
+        if (clean(next.unavailable_reason)) {
+          pushViolation(
+            `s0193_evaluable_unavailable_reason_non_null:${orig.symbol}:reason=${clean(next.unavailable_reason)}`,
+          )
+        }
+        if (next.pre_regime_setup_hit === 0) {
+          if (!sameNumber(next.counterfactual_affinity, 0)) {
+            pushViolation(
+              `s0193_no_setup_counterfactual_affinity_non_zero:${orig.symbol}:${next.counterfactual_affinity}`,
+            )
+          }
+          if (!sameNumber(next.match_strength, 0)) {
+            pushViolation(
+              `s0193_no_setup_match_strength_non_zero:${orig.symbol}:${next.match_strength}`,
+            )
+          }
+        }
         s0193NewlyEvaluable += 1
       } else if (orig.evaluable === 1 && next.evaluable === 1 && orig.strategy_hit !== next.strategy_hit) {
         pushViolation(`s0193_already_evaluable_hit_changed:${orig.symbol}:${orig.strategy_hit}->${next.strategy_hit}`)
@@ -981,10 +999,11 @@ function decisionMatchScoreFromMatrix(cell: StrategyLabelMatrixRowV4): number | 
 }
 
 /**
- * Pure-SELECT reader for `strategy_spec_registry` used in `dryRun: true` (CR S9),
- * avoiding `ensureStrategyLearningTables()` DDL inside `listStrategySpecsForLearning()`.
+ * Pure-SELECT reader for `strategy_spec_registry` used in `dryRun: true` (CR S9 + S11),
+ * avoiding `ensureStrategyLearningTables()` DDL while sharing the exact same fail-closed
+ * registry validation checks as `listStrategySpecsForLearning()`.
  */
-async function loadStrategySpecsReadOnly(
+export async function loadStrategySpecsReadOnly(
   learningDb: D1Database,
 ): Promise<StrategySpec[]> {
   const { results } = await learningDb.prepare(`
@@ -1001,8 +1020,8 @@ async function loadStrategySpecsReadOnly(
         WHEN 'research' THEN 3
         ELSE 4
       END, strategy_id ASC
-  `).all<Parameters<typeof registryRowToStrategySpec>[0]>()
-  return (results ?? []).map(registryRowToStrategySpec)
+  `).all<Parameters<typeof validateAndMapStrategySpecRegistryRows>[0][number]>()
+  return validateAndMapStrategySpecRegistryRows(results ?? [], { includeRetired: true }).specs
 }
 
 async function markRebuildV5PendingAndRefreshStats(

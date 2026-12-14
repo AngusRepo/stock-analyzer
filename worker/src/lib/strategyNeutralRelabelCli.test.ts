@@ -33,6 +33,7 @@ import {
   DISCOVER_NEUTRAL_SIGNAL_DATES_SQL,
   discoverNeutralSignalDatesSince,
   formatDryRunMarkdown,
+  LEARNING_FREEZE_WINDOW_ABORT_REASON,
   parseCliArgs,
   parseWranglerReadOnlyConfig,
   runLocalNeutralRelabelDryRun,
@@ -603,8 +604,11 @@ test('E2E local read-only dry-run executes 0 non-SELECT SQL on BOTH cold Tier 1 
   const tier1Summary = await runLocalNeutralRelabelDryRun(tier1.env, {
     allNeutralSince: '2026-10-30',
     r2Transport: 'injected',
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'), // TW 12:00 (outside 01:00-07:00 freeze)
   })
   assert.equal(tier1Summary.ok, true, JSON.stringify(tier1Summary))
+  assert.equal(tier1Summary.freeze_window_aborted, false)
+  assert.deepEqual(tier1Summary.skipped_dates, [])
   assert.deepEqual(tier1Summary.signal_dates, ['2026-11-18'])
   assert.equal(tier1Summary.days[0].raw_signal_source, 'atomic_strategy_source')
   assert.equal(tier1Summary.totals.s0193_newly_evaluable, 5)
@@ -626,6 +630,7 @@ test('E2E local read-only dry-run executes 0 non-SELECT SQL on BOTH cold Tier 1 
   const tier2Summary = await runLocalNeutralRelabelDryRun(tier2.env, {
     signalDates: ['2026-11-16'],
     r2Transport: 'injected',
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'), // TW 12:00 (outside 01:00-07:00 freeze)
   })
   assert.equal(tier2Summary.ok, true, JSON.stringify(tier2Summary))
   assert.equal(tier2Summary.days[0].raw_signal_source, 'screener_funnel_chunks')
@@ -663,4 +668,158 @@ test('CLI arg parsing and wrangler.toml read-only config parsing work cleanly', 
   assert.ok(wranglerCfg.d1Databases.MARKET_DB)
   assert.ok(wranglerCfg.kvNamespaces.KV)
   assert.ok(wranglerCfg.r2Buckets.ARTIFACTS)
+})
+
+test('CR r2 F1: local dry-run CLI aborts with 0 D1 queries during TW 01:00-07:00 and halts mid-loop if window is entered', async () => {
+  const f = await seedCliDryRunFixture({ signalDate: '2026-11-18', includeAtomicSource: true })
+
+  // 1. Start at TW 02:00 (2026-12-14T18:00:00Z) -> 0 D1 queries, ok=false, freeze_window_aborted=true
+  const blockedStart = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-11-18', '2026-11-19'],
+    allNeutralSince: '2026-10-30',
+    nowMs: () => Date.parse('2026-12-14T18:00:00Z'), // TW 02:00
+  })
+  assert.equal(blockedStart.ok, false)
+  assert.equal(blockedStart.freeze_window_aborted, true)
+  assert.equal(blockedStart.abort_reason, LEARNING_FREEZE_WINDOW_ABORT_REASON)
+  assert.equal(blockedStart.read_only_audit.d1_select_queries, 0)
+  assert.equal(blockedStart.days.length, 0)
+  assert.deepEqual(blockedStart.skipped_dates, ['2026-11-18', '2026-11-19'])
+  assert.equal(blockedStart.totals.skipped_days, 2)
+
+  // 2. Clock crosses into TW 01:00 before day 2 -> day 1 completes, day 2 skipped, ok=false
+  const ticks = [
+    Date.parse('2026-12-14T16:58:00Z'), // before discovery: TW 00:58 (ok)
+    Date.parse('2026-12-14T16:59:00Z'), // before day 1: TW 00:59 (ok)
+    Date.parse('2026-12-14T17:00:00Z'), // before day 2: TW 01:00 (FREEZE!)
+  ]
+  let tickIdx = 0
+  const midLoopStop = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-11-18', '2026-11-19'],
+    nowMs: () => ticks[Math.min(tickIdx++, ticks.length - 1)],
+  })
+  assert.equal(midLoopStop.ok, false)
+  assert.equal(midLoopStop.freeze_window_aborted, true)
+  assert.equal(midLoopStop.abort_reason, LEARNING_FREEZE_WINDOW_ABORT_REASON)
+  assert.equal(midLoopStop.days.length, 1)
+  assert.equal(midLoopStop.days[0].signal_date, '2026-11-18')
+  assert.equal(midLoopStop.days[0].ok, true)
+  assert.deepEqual(midLoopStop.skipped_dates, ['2026-11-19'])
+  assert.equal(midLoopStop.totals.skipped_days, 1)
+
+  const md = formatDryRunMarkdown(midLoopStop)
+  assert.match(md, /Freeze Window Guard/)
+  assert.match(md, /\| 2026-11-19 \| SKIPPED_FREEZE_WINDOW \|/)
+})
+
+test('CR r2 S13: runLocalNeutralRelabelDryRun wraps EVERY binding (kills C3 bypass mutation)', async () => {
+  const f = await seedCliDryRunFixture({ signalDate: '2026-11-18', includeAtomicSource: true })
+  const writeErrors: string[] = []
+
+  const summary = await runLocalNeutralRelabelDryRun(f.env, {
+    signalDates: ['2026-11-18'],
+    nowMs: () => Date.parse('2026-12-14T04:00:00Z'), // TW 12:00
+    // Stub ignores dryRun=true and attempts a write on EVERY binding in env!
+    relabelRunner: async (env: any, opts) => {
+      const attempt = async (label: string, fn: () => unknown) => {
+        try {
+          await fn()
+          throw new Error(`UNWRAPPED_BINDING:${label}`)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg.startsWith('UNWRAPPED_BINDING:')) throw err
+          writeErrors.push(`${label}:${msg}`)
+        }
+      }
+      await attempt('LEARNING_DB', () => env.LEARNING_DB.prepare('DELETE FROM strategy_label_matrix_v4').run())
+      await attempt('OPS_DB', () => env.OPS_DB.prepare('DELETE FROM canonical_run_heads').run())
+      await attempt('MARKET_DB', () => env.MARKET_DB.prepare('INSERT INTO x VALUES (1)').run())
+      await attempt('ARTIFACTS', () => env.ARTIFACTS.put('evil', 'data'))
+      await attempt('KV', () => env.KV.put('evil', 'data'))
+      await attempt('UPDATE_QUEUE', () => env.UPDATE_QUEUE.send({ evil: true }))
+      return {
+        ok: true,
+        aborted: false,
+        abort_reason: null,
+        signal_date: opts.signalDate,
+        dry_run: true,
+        producer_run_id: 'stub',
+        raw_signal_source: 'atomic_strategy_source',
+        chunk_count: 0,
+        r2_read_bytes: 0,
+        recomputed_cells: 0,
+        s0193_newly_evaluable: 0,
+        s0193_new_hits: 0,
+        s0193_hit_changed_symbols: 0,
+        other_strategy_diffs: 0,
+        selection_delta: {
+          before_selected_count: 0,
+          after_selected_count: 0,
+          selected_symbols_changed: 0,
+          added_symbols: [],
+          removed_symbols: [],
+        },
+        estimated_write_rows: { matrix: 0, references: 0, decisions: 0, total: 0 },
+        invariant_violations: [],
+        backup_r2_key: null,
+        applied: false,
+        rebuild_v5_marked_pending: false,
+        daily_stats_rows: 0,
+        learning_head_rows: 0,
+      } as any
+    },
+  })
+
+  assert.equal(summary.ok, true)
+  assert.equal(writeErrors.length, 6)
+  assert.match(writeErrors[0], /^LEARNING_DB:readonly_d1_write_forbidden/)
+  assert.match(writeErrors[1], /^OPS_DB:readonly_d1_write_forbidden/)
+  assert.match(writeErrors[2], /^MARKET_DB:readonly_d1_write_forbidden/)
+  assert.match(writeErrors[3], /^ARTIFACTS:readonly_r2_write_forbidden/)
+  assert.match(writeErrors[4], /^KV:readonly_kv_write_forbidden/)
+  assert.match(writeErrors[5], /^UPDATE_QUEUE:readonly_queue_write_forbidden/)
+  assert.equal(summary.read_only_audit.d1_blocked_writes, 3)
+  assert.equal(summary.read_only_audit.r2_blocked_writes, 1)
+  assert.equal(summary.read_only_audit.kv_blocked_writes, 1)
+  assert.equal(summary.read_only_audit.queue_blocked_writes, 1)
+})
+
+test('CR r2 S15: discoverNeutralSignalDatesSince excludes dates where only a non-canonical run has neutral 0193 rows', async () => {
+  const f = await seedCliDryRunFixture({ signalDate: '2026-11-18', includeAtomicSource: true })
+  // Seed a second date 2026-11-20 whose canonical run has NO neutral 0193 rows,
+  // while an older non-canonical ready run on 2026-11-20 DOES have a neutral 0193 row.
+  await f.env.OPS_DB.prepare(`
+    INSERT INTO canonical_run_heads (logical_run_key, run_id, promoted_at, updated_at)
+    VALUES (?, ?, '2026-11-20T08:05:00Z', '2026-11-20T08:05:00Z')
+  `).bind('screener:2026-11-20:TW:production:market_screener', 'run-2026-11-20-canonical').run()
+  f.learningSql.prepare(`
+    INSERT INTO strategy_label_matrix_runs_v4 (
+      producer_run_id, signal_date, status, reference_candidate_count, strategy_count,
+      expected_cell_count, persisted_cell_count, strategy_registry_checksum,
+      labeler_version, reference_contract_version
+    ) VALUES (?, '2026-11-20', 'ready', 1, 1, 1, 1, 'chk', ?, 'v4')
+  `).run('run-2026-11-20-stale', STRATEGY_FORMAL_LABELER_PRIOR_VERSION)
+  f.learningSql.prepare(`
+    INSERT INTO strategy_label_matrix_v4 (
+      signal_date, symbol, producer_run_id, strategy_id, strategy_version, strategy_status,
+      alpha_bucket, family_id, production_owner, strategy_hit, pre_regime_setup_hit, regime_eligible,
+      formal_veto_reason, counterfactual_affinity, counterfactual_production_effect,
+      weak_label, affinity, affinity_version, match_strength, threshold_margin, affinity_evidence_count,
+      position_weight, challenger_affinity, challenger_affinity_version, challenger_position_weight,
+      overlap, evaluable, evaluability_status, unavailable_reason, labeler_version,
+      strategy_registry_checksum, reference_contract_version
+    ) VALUES (
+      '2026-11-20', '2330', 'run-2026-11-20-stale', ?, 'v1', 'active',
+      'trend', 'trend_family', 1, 0, 0, 1,
+      NULL, 0, 0,
+      0, 0, 'v1', 0, 0, 0,
+      0, 0, 'v1', 0,
+      0, 0, 'MISSING_SOURCE', ?, ?, 'chk', 'v4'
+    )
+  `).run(STRATEGY_0193_ID, NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON, STRATEGY_FORMAL_LABELER_PRIOR_VERSION)
+
+  const roLearning = createReadOnlyD1Database(f.env.LEARNING_DB)
+  const roOps = createReadOnlyD1Database(f.env.OPS_DB)
+  const discovered = await discoverNeutralSignalDatesSince(roLearning, '2026-10-30', roOps)
+  assert.deepEqual(discovered, ['2026-11-18'])
 })

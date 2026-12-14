@@ -29,6 +29,7 @@ import {
   evaluateNeutralRelabelInvariants,
   isDeterministicNeutralRelabelAbort,
   isLearningWriteFreezeWindowTw,
+  loadStrategySpecsReadOnly,
   NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
   runStrategyNeutralRelabelForDate,
   runStrategyNeutralRestoreForDate,
@@ -1238,11 +1239,11 @@ test('all 3 strict invariants reject violations and abort day with 0 writes', as
   // Invariant 3: affinity / position_weight changes on symbol where 0193 hit did NOT change
   const inv3 = evaluateNeutralRelabelInvariants(
     [
-      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 0, evaluability_status: 'MISSING_SOURCE', unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON, pre_regime_setup_hit: 0, strategy_hit: 0, affinity: 0, position_weight: 0 }),
+      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 0, evaluability_status: 'MISSING_SOURCE', unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON, pre_regime_setup_hit: 0, strategy_hit: 0, counterfactual_affinity: 0, match_strength: 0, affinity: 0, position_weight: 0 }),
       baseCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', strategy_hit: 1, position_weight: 1.0 }),
     ],
     [
-      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, pre_regime_setup_hit: 0, strategy_hit: 0, affinity: 0, position_weight: 0, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
+      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, pre_regime_setup_hit: 0, strategy_hit: 0, counterfactual_affinity: 0, match_strength: 0, affinity: 0, position_weight: 0, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
       baseCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', strategy_hit: 1, position_weight: 0.75, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
     ],
   )
@@ -1761,4 +1762,161 @@ test('S5: POST /api/admin/strategy/neutral-sentiment-relabel blocks non-dry-run 
   }, unfrozenEnv)
   assert.equal(unfrozenRes.status, 202)
   assert.equal(f.sentQueueBatches.length, 1)
+})
+
+test('CR r2 F2 + S12: F1 relaxation boundary negative cases (kills M1, M7, M3) and flipped-cell state lock', () => {
+  const mkCell = (overrides: Partial<StrategyLabelMatrixRowV4> = {}): StrategyLabelMatrixRowV4 => ({
+    signal_date: '2026-11-16',
+    symbol: '2330',
+    producer_run_id: 'prod-run-1',
+    strategy_id: STRATEGY_0193_ID,
+    strategy_version: 'v1',
+    strategy_status: 'active',
+    alpha_bucket: 'trend',
+    family_id: 'trend_family',
+    production_owner: 1,
+    strategy_hit: 0,
+    pre_regime_setup_hit: 0,
+    regime_eligible: 1,
+    formal_veto_reason: null,
+    counterfactual_affinity: 0,
+    counterfactual_production_effect: 0,
+    weak_label: 0,
+    affinity: 0,
+    affinity_version: 'strategy-raw-quality-affinity-v1',
+    match_strength: 0.2,
+    threshold_margin: 0.1,
+    affinity_evidence_count: 3,
+    position_weight: 0,
+    challenger_affinity: 0,
+    challenger_affinity_version: STRATEGY_AFFINITY_CHALLENGER_VERSION,
+    challenger_position_weight: 0,
+    overlap: 0,
+    evaluable: 1,
+    evaluability_status: 'EVALUABLE',
+    unavailable_reason: null,
+    labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    strategy_registry_checksum: 'chk',
+    ...overrides,
+  })
+
+  // F2(a) — kills M1: already-evaluable 0193 cell (evaluable 1->1, hit 0->0) MUST stay strict on match_strength
+  const alreadyEvalMatchChange = evaluateNeutralRelabelInvariants(
+    [mkCell({})],
+    [mkCell({ match_strength: 0.9, labeler_version: STRATEGY_FORMAL_LABELER_VERSION })],
+  )
+  assert.equal(alreadyEvalMatchChange.ok, false, JSON.stringify(alreadyEvalMatchChange.violations))
+  assert.ok(alreadyEvalMatchChange.violations.some((v) => v.includes('match_strength')))
+
+  // F2(b) — kills M1: non-neutral unevaluable 0193 cell (evaluable 0->0) MUST stay strict on unavailable_reason
+  const nonNeutralReasonChange = evaluateNeutralRelabelInvariants(
+    [mkCell({ evaluable: 0, evaluability_status: 'MISSING_SOURCE', unavailable_reason: 'other_reason' })],
+    [mkCell({
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: 'changed_reason',
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(nonNeutralReasonChange.ok, false, JSON.stringify(nonNeutralReasonChange.violations))
+  assert.ok(nonNeutralReasonChange.violations.some((v) => v.includes('unavailable_reason')))
+
+  // F2(c) — kills M7: non-0193 strategy regime_eligible change MUST abort
+  const otherStrategyRegimeChange = evaluateNeutralRelabelInvariants(
+    [mkCell({ strategy_id: 'strat_trend_alpha', regime_eligible: 1 })],
+    [mkCell({ strategy_id: 'strat_trend_alpha', regime_eligible: 0, labeler_version: STRATEGY_FORMAL_LABELER_VERSION })],
+  )
+  assert.equal(otherStrategyRegimeChange.ok, false, JSON.stringify(otherStrategyRegimeChange.violations))
+  assert.ok(otherStrategyRegimeChange.violations.some((v) => v.includes('strat_trend_alpha:regime_eligible')))
+
+  // F2(d) — kills M3: neutral flip with hit 0->1 MUST keep regime_eligible unchanged
+  const neutralHitFlipRegimeTamper = evaluateNeutralRelabelInvariants(
+    [mkCell({
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      regime_eligible: 0,
+      match_strength: 0,
+      threshold_margin: 0,
+      affinity_evidence_count: 0,
+    })],
+    [mkCell({
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: null,
+      regime_eligible: 1,
+      pre_regime_setup_hit: 1,
+      strategy_hit: 1,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(neutralHitFlipRegimeTamper.ok, false, JSON.stringify(neutralHitFlipRegimeTamper.violations))
+  assert.ok(neutralHitFlipRegimeTamper.violations.some((v) => v.startsWith('s0193_regime_eligible_changed:')))
+
+  // S12(a): neutral-flipped evaluable=1 cell MUST have null unavailable_reason
+  const nonNullReasonOnEval = evaluateNeutralRelabelInvariants(
+    [mkCell({
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      regime_eligible: 1,
+      match_strength: 0,
+      threshold_margin: 0,
+      affinity_evidence_count: 0,
+    })],
+    [mkCell({
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: 'stale_reason',
+      regime_eligible: 1,
+      pre_regime_setup_hit: 0,
+      strategy_hit: 0,
+      counterfactual_affinity: 0,
+      match_strength: 0,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(nonNullReasonOnEval.ok, false)
+  assert.ok(nonNullReasonOnEval.violations.some((v) => v.startsWith('s0193_evaluable_unavailable_reason_non_null:')))
+
+  // S12(b): neutral-flipped cell with pre_regime_setup_hit=0 MUST have counterfactual_affinity=0 and match_strength=0
+  const noSetupNonZeroMetrics = evaluateNeutralRelabelInvariants(
+    [mkCell({
+      evaluable: 0,
+      evaluability_status: 'MISSING_SOURCE',
+      unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+      regime_eligible: 0,
+      match_strength: 0,
+      threshold_margin: 0,
+      affinity_evidence_count: 0,
+    })],
+    [mkCell({
+      evaluable: 1,
+      evaluability_status: 'EVALUABLE',
+      unavailable_reason: null,
+      regime_eligible: 0,
+      pre_regime_setup_hit: 0,
+      strategy_hit: 0,
+      counterfactual_affinity: 12.5,
+      match_strength: 0.4,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(noSetupNonZeroMetrics.ok, false)
+  assert.ok(noSetupNonZeroMetrics.violations.some((v) => v.startsWith('s0193_no_setup_counterfactual_affinity_non_zero:')))
+  assert.ok(noSetupNonZeroMetrics.violations.some((v) => v.startsWith('s0193_no_setup_match_strength_non_zero:')))
+})
+
+test('CR r2 S11: loadStrategySpecsReadOnly enforces the same fail-closed registry checks as listStrategySpecsForLearning', async () => {
+  const f = await seedNeutralRelabelFixture()
+  // Valid registry loads cleanly via pure SELECT
+  const specs = await loadStrategySpecsReadOnly(f.env.LEARNING_DB)
+  assert.ok(specs.length > 0)
+
+  // Empty registry MUST throw strategy_spec_registry_empty_seed_required (parity with apply path)
+  f.learningSql.exec('DELETE FROM strategy_spec_registry')
+  await assert.rejects(
+    () => loadStrategySpecsReadOnly(f.env.LEARNING_DB),
+    /strategy_spec_registry_empty_seed_required/,
+  )
 })

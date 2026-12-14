@@ -27,6 +27,8 @@ import {
 import { refreshStrategyMarginalEdgeV4 } from './strategyMarginalEdgeV4'
 import {
   evaluateNeutralRelabelInvariants,
+  isDeterministicNeutralRelabelAbort,
+  isLearningWriteFreezeWindowTw,
   NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
   runStrategyNeutralRelabelForDate,
   runStrategyNeutralRestoreForDate,
@@ -131,7 +133,7 @@ function createKvMock(initial: Record<string, string> = {}) {
   }
 }
 
-function testSpecs(): StrategySpec[] {
+function testSpecs(options: { s0193SupportedRegimes?: string[] } = {}): StrategySpec[] {
   const base = DEFAULT_STRATEGY_SPECS[0]
   return [
     {
@@ -142,7 +144,7 @@ function testSpecs(): StrategySpec[] {
       ownerType: 'strategy',
       variantId: 'nsga3_novelty_0193',
       promotionStatus: 'production',
-      supportedRegimes: ['bull', 'sideways', 'volatile', 'bear'],
+      supportedRegimes: (options.s0193SupportedRegimes ?? ['bull', 'sideways', 'volatile', 'bear']) as StrategySpec['supportedRegimes'],
       thresholds: {
         minPrice: 10,
         minVolumeExpansion20: 0.5,
@@ -340,8 +342,12 @@ async function seedNeutralRelabelFixture(options: {
   dropRawSignalSymbol?: string
   releasedFloor?: string
   signalDate?: string
+  regime?: 'bull' | 'sideways' | 'volatile' | 'bear'
+  s0193SupportedRegimes?: string[]
+  testNowMs?: number
 } = {}) {
   const signalDate = options.signalDate ?? SIGNAL_DATE
+  const regime = options.regime ?? 'bull'
   const producerRunId = `screener-${signalDate}-neutral-test`
   const learningSql = new DatabaseSync(':memory:')
   const opsSql = new DatabaseSync(':memory:')
@@ -355,10 +361,10 @@ async function seedNeutralRelabelFixture(options: {
   const coreDb = createD1FromSqlite(coreSql)
   const r2 = createR2Mock()
   const kv = createKvMock({
-    'market:regime:latest': JSON.stringify({ regime: 'bull', date: signalDate }),
+    'market:regime:latest': JSON.stringify({ regime, date: signalDate }),
   })
 
-  const specs = testSpecs()
+  const specs = testSpecs({ s0193SupportedRegimes: options.s0193SupportedRegimes })
   const universe = testUniverse()
   const registryChecksum = await sha256Text(JSON.stringify(strategyRegistryFingerprintPayload(specs)))
 
@@ -460,7 +466,7 @@ async function seedNeutralRelabelFixture(options: {
     ? {
         targetSize: universe.length,
         coarseMlQueueSize: universe.length,
-        regime: 'bull' as const,
+        regime,
         evidenceMode: 'historical_replay' as const,
         strategyWeights,
         productionStrategyWeights: strategyWeights,
@@ -468,7 +474,7 @@ async function seedNeutralRelabelFixture(options: {
     : {
         targetSize: 20,
         coarseMlQueueSize: 20,
-        regime: 'bull' as const,
+        regime,
         evidenceMode: 'historical_replay' as const,
         strategyWeights,
         productionStrategyWeights: productionWeights,
@@ -746,7 +752,7 @@ async function seedNeutralRelabelFixture(options: {
       payload_header: {
         metadata: {
           strategyCandidatePool: {
-            strategy_portfolio_metrics: { regime: 'bull' },
+            strategy_portfolio_metrics: { regime },
           },
         },
         ...(atomicChunkedRef ? { atomic_strategy_source: atomicChunkedRef } : {}),
@@ -790,6 +796,8 @@ async function seedNeutralRelabelFixture(options: {
     ARTIFACTS: r2.binding,
     KV: kv,
     STOCKVISION_AUTH_TOKEN: 'test-service-token',
+    // Pin to TW 10:00 (outside TW 01:00-07:00 learning write-freeze window) by default
+    __TEST_NOW_MS: options.testNowMs ?? Date.parse('2026-11-18T02:00:00Z'),
     UPDATE_QUEUE: {
       async sendBatch(batch: unknown[]) {
         sentQueueBatches.push(batch)
@@ -1048,6 +1056,16 @@ test('apply relabel atomically updates matrix/refs/0193 decision log, triggers a
     matrix_rows: preMatrix,
     decision_log_rows: pre0193Decs,
   }
+  // S1: Capture full learning DB state before restore dry-run and prove ZERO writes!
+  const snapLearningState = () => ({
+    runs: f.learningSql.prepare('SELECT * FROM strategy_label_matrix_runs_v4 ORDER BY signal_date, producer_run_id').all(),
+    matrix: f.learningSql.prepare('SELECT * FROM strategy_label_matrix_v4 ORDER BY signal_date, symbol, strategy_id, strategy_version').all(),
+    refs: f.learningSql.prepare('SELECT * FROM selection_reference_snapshots_v1 ORDER BY signal_date, symbol').all(),
+    decs: f.learningSql.prepare('SELECT * FROM strategy_decision_log ORDER BY date, symbol, strategy_id').all(),
+    v5: f.learningSql.prepare('SELECT * FROM strategy_evidence_rebuild_runs_v5 ORDER BY signal_date').all(),
+  })
+  const beforeRestoreDryRunState = snapLearningState()
+
   const restoreDryRun = await runStrategyNeutralRestoreForDate(f.env, {
     signalDate: f.signalDate,
     dryRun: true,
@@ -1059,6 +1077,7 @@ test('apply relabel atomically updates matrix/refs/0193 decision log, triggers a
   assert.equal(restoreDryRun.s0193_evaluable_to_revert, 4)
   assert.equal(restoreDryRun.s0193_hits_to_revert, 3)
   assert.equal(restoreDryRun.decision_log_rows_to_restore, 5)
+  assert.deepEqual(snapLearningState(), beforeRestoreDryRunState, 'restore dry-run MUST perform zero DB writes')
 
   // Save JSONL backup bundle into R2 and restore from R2 key!
   const jsonlBundle = [
@@ -1219,11 +1238,11 @@ test('all 3 strict invariants reject violations and abort day with 0 writes', as
   // Invariant 3: affinity / position_weight changes on symbol where 0193 hit did NOT change
   const inv3 = evaluateNeutralRelabelInvariants(
     [
-      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 0, evaluability_status: 'MISSING_SOURCE', unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON, strategy_hit: 0, affinity: 0, position_weight: 0 }),
+      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 0, evaluability_status: 'MISSING_SOURCE', unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON, pre_regime_setup_hit: 0, strategy_hit: 0, affinity: 0, position_weight: 0 }),
       baseCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', strategy_hit: 1, position_weight: 1.0 }),
     ],
     [
-      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, strategy_hit: 0, affinity: 0, position_weight: 0, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
+      baseCell({ symbol: '2454', strategy_id: STRATEGY_0193_ID, evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, pre_regime_setup_hit: 0, strategy_hit: 0, affinity: 0, position_weight: 0, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
       baseCell({ symbol: '2454', strategy_id: 'strat_trend_alpha', strategy_hit: 1, position_weight: 0.75, labeler_version: STRATEGY_FORMAL_LABELER_VERSION }),
     ],
   )
@@ -1414,4 +1433,332 @@ test('processUpdateBatch executes strategy_neutral_relabel queue messages for re
     (f.learningSql.prepare('SELECT labeler_version FROM strategy_label_matrix_runs_v4 WHERE producer_run_id=?').get(f.producerRunId) as any).labeler_version,
     STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
   )
+})
+
+test('F1: regime-ineligible neutral day (0193 regime_eligible=0) passes invariants cleanly while rejecting regime/veto tampering', async () => {
+  // Models prod 11/16, 11/19, 11/25 where 0193 does not support the active regime:
+  // pre_regime_setup_hit flips 0->1, formal_veto_reason becomes unsupported_regime:sideways,
+  // counterfactual_affinity rises > 0, yet strategy_hit stays 0 and selection stays unchanged.
+  const f = await seedNeutralRelabelFixture({
+    signalDate: '2026-11-16',
+    regime: 'sideways',
+    s0193SupportedRegimes: ['bull'],
+  })
+
+  const dryReport = await runStrategyNeutralRelabelForDate(f.env, {
+    signalDate: f.signalDate,
+    dryRun: true,
+  })
+  assert.equal(dryReport.ok, true, JSON.stringify(dryReport))
+  assert.equal(dryReport.aborted, false)
+  assert.equal(dryReport.s0193_newly_evaluable, 4)
+  assert.equal(dryReport.s0193_new_hits, 0)
+  assert.equal(dryReport.s0193_hit_changed_symbols, 0)
+  assert.equal(dryReport.other_strategy_diffs, 0)
+  assert.equal(dryReport.selection_delta.selected_symbols_changed, 0)
+  assert.deepEqual(dryReport.invariant_violations, [])
+
+  // Apply on regime-ineligible day persists formal_veto_reason & counterfactual_affinity with strategy_hit=0
+  const applyReport = await runStrategyNeutralRelabelForDate(f.env, {
+    signalDate: f.signalDate,
+    dryRun: false,
+    runId: 'relabel-regime-veto-001',
+  })
+  assert.equal(applyReport.ok, true, JSON.stringify(applyReport))
+  const row2330 = f.learningSql.prepare(`
+    SELECT evaluable, regime_eligible, pre_regime_setup_hit, strategy_hit, formal_veto_reason, counterfactual_affinity
+      FROM strategy_label_matrix_v4
+     WHERE signal_date=? AND producer_run_id=? AND symbol='2330' AND strategy_id=?
+  `).get(f.signalDate, f.producerRunId, STRATEGY_0193_ID) as any
+  assert.equal(row2330.evaluable, 1)
+  assert.equal(row2330.regime_eligible, 0)
+  assert.equal(row2330.pre_regime_setup_hit, 1)
+  assert.equal(row2330.strategy_hit, 0)
+  assert.equal(row2330.formal_veto_reason, 'unsupported_regime:sideways')
+  assert.ok(Number(row2330.counterfactual_affinity) > 0)
+
+  // Negative invariant assertions on 0193 regime-ineligible cell
+  const base0193 = (overrides: Partial<StrategyLabelMatrixRowV4>): StrategyLabelMatrixRowV4 => ({
+    signal_date: '2026-11-16',
+    symbol: '2330',
+    producer_run_id: f.producerRunId,
+    strategy_id: STRATEGY_0193_ID,
+    strategy_version: 'v1',
+    strategy_status: 'active',
+    alpha_bucket: 'trend',
+    family_id: 'trend_family',
+    production_owner: 1,
+    strategy_hit: 0,
+    pre_regime_setup_hit: 0,
+    regime_eligible: 0,
+    formal_veto_reason: null,
+    counterfactual_affinity: 0,
+    counterfactual_production_effect: 0,
+    weak_label: 0,
+    affinity: 0,
+    affinity_version: 'strategy-raw-quality-affinity-v1',
+    match_strength: 0,
+    threshold_margin: 0,
+    affinity_evidence_count: 0,
+    position_weight: 0,
+    challenger_affinity: 0,
+    challenger_affinity_version: STRATEGY_AFFINITY_CHALLENGER_VERSION,
+    challenger_position_weight: 0,
+    overlap: 0,
+    evaluable: 0,
+    evaluability_status: 'MISSING_SOURCE',
+    unavailable_reason: NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON,
+    labeler_version: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    strategy_registry_checksum: 'chk',
+    ...overrides,
+  })
+
+  // 1. regime_eligible flips 0 -> 1 -> MUST abort!
+  const regimeFlip = evaluateNeutralRelabelInvariants(
+    [base0193({ regime_eligible: 0 })],
+    [base0193({
+      evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null,
+      regime_eligible: 1, pre_regime_setup_hit: 0, strategy_hit: 0, formal_veto_reason: null,
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(regimeFlip.ok, false)
+  assert.match(regimeFlip.violations[0], /^s0193_regime_eligible_changed:/)
+
+  // 2. strategy_hit becomes 1 when regime_eligible=0 -> MUST abort!
+  const hitOnIneligible = evaluateNeutralRelabelInvariants(
+    [base0193({ regime_eligible: 0 })],
+    [base0193({
+      evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null,
+      regime_eligible: 0, pre_regime_setup_hit: 1, strategy_hit: 1, formal_veto_reason: 'unsupported_regime:sideways',
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(hitOnIneligible.ok, false)
+  assert.ok(hitOnIneligible.violations.some((v) => v.startsWith('s0193_strategy_hit_regime_inconsistent:')))
+
+  // 3. formal_veto_reason missing/wrong when pre_regime_setup_hit=1 & regime_eligible=0 -> MUST abort!
+  const badVeto = evaluateNeutralRelabelInvariants(
+    [base0193({ regime_eligible: 0 })],
+    [base0193({
+      evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null,
+      regime_eligible: 0, pre_regime_setup_hit: 1, strategy_hit: 0, formal_veto_reason: 'other_reason',
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(badVeto.ok, false)
+  assert.match(badVeto.violations[0], /^s0193_formal_veto_reason_invalid:/)
+
+  // 4. formal_veto_reason unexpected when pre_regime_setup_hit=0 -> MUST abort!
+  const unexpectedVeto = evaluateNeutralRelabelInvariants(
+    [base0193({ regime_eligible: 0 })],
+    [base0193({
+      evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null,
+      regime_eligible: 0, pre_regime_setup_hit: 0, strategy_hit: 0, formal_veto_reason: 'unsupported_regime:sideways',
+      labeler_version: STRATEGY_FORMAL_LABELER_VERSION,
+    })],
+  )
+  assert.equal(unexpectedVeto.ok, false)
+  assert.match(unexpectedVeto.violations[0], /^s0193_unexpected_formal_veto_reason:/)
+
+  // 5. Non-0193 strategy changing pre_regime_setup_hit / formal_veto_reason STILL aborts!
+  const non0193VetoChange = evaluateNeutralRelabelInvariants(
+    [base0193({ strategy_id: 'strat_trend_alpha', evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, pre_regime_setup_hit: 0, regime_eligible: 0, formal_veto_reason: null })],
+    [base0193({ strategy_id: 'strat_trend_alpha', evaluable: 1, evaluability_status: 'EVALUABLE', unavailable_reason: null, pre_regime_setup_hit: 1, regime_eligible: 0, formal_veto_reason: 'unsupported_regime:sideways', labeler_version: STRATEGY_FORMAL_LABELER_VERSION })],
+  )
+  assert.equal(non0193VetoChange.ok, false)
+  assert.ok(non0193VetoChange.violations.some((v) => v.includes('strat_trend_alpha:pre_regime_setup_hit')))
+})
+
+test('S2: updateOrchestrator logs and acks deterministic aborts while throwing transient errors for retry', async () => {
+  assert.equal(isDeterministicNeutralRelabelAbort('neutral_relabel_invariant_violation:foo'), true)
+  assert.equal(isDeterministicNeutralRelabelAbort('neutral_relabel_date_below_released_floor:2026-10-21'), true)
+  assert.equal(isDeterministicNeutralRelabelAbort('neutral_relabel_r2_source_read_failed:r2_cf_api_get_http_503'), false)
+  assert.equal(isDeterministicNeutralRelabelAbort('neutral_relabel_r2_source_read_failed:HTTP 429 overloaded'), false)
+  assert.equal(isDeterministicNeutralRelabelAbort(null), false)
+
+  const f = await seedNeutralRelabelFixture()
+
+  // Deterministic abort (below released floor): must resolve (ack) without throwing into 8 retries + DLQ
+  const logged: string[] = []
+  const origError = console.error
+  console.error = (...args: unknown[]) => { logged.push(args.map(String).join(' ')) }
+  try {
+    await processUpdateBatch({
+      type: 'strategy_neutral_relabel',
+      cursor: 0,
+      triggerTime: '2026-10-21',
+      runId: 'queue-deterministic-abort',
+      neutralRelabelMode: 'relabel',
+    }, f.env, {} as any)
+  } finally {
+    console.error = origError
+  }
+  assert.ok(logged.some((line) => line.includes('strategy_neutral_relabel_deterministic_abort') && line.includes('2026-10-21')))
+
+  // Transient error (R2 503): must throw so UPDATE_QUEUE retries!
+  const transientEnv = {
+    ...f.env,
+    ARTIFACTS: {
+      async get() {
+        throw new Error('HTTP 503 overloaded')
+      },
+    },
+  }
+  await assert.rejects(
+    () => processUpdateBatch({
+      type: 'strategy_neutral_relabel',
+      cursor: 0,
+      triggerTime: f.signalDate,
+      runId: 'queue-transient-error',
+      neutralRelabelMode: 'relabel',
+    }, transientEnv, {} as any),
+    /strategy_neutral_relabel_failed:relabel:2026-11-18:neutral_relabel_r2_source_read_failed:2026-11-18:HTTP 503 overloaded/,
+  )
+})
+
+test('S3: idempotent apply retry preserves from_labeler=v3 and original run_id instead of stamping v4', async () => {
+  const f = await seedNeutralRelabelFixture()
+  const pre2330 = f.learningSql.prepare(
+    `SELECT evaluable, evaluability_status, unavailable_reason, matched, match_score, reason_code, evidence_json
+       FROM strategy_decision_log WHERE date=? AND symbol='2330' AND strategy_id=?`,
+  ).get(f.signalDate, STRATEGY_0193_ID) as any
+
+  // First apply succeeds
+  const firstApply = await runStrategyNeutralRelabelForDate(f.env, {
+    signalDate: f.signalDate,
+    dryRun: false,
+    runId: 'attempt-1',
+  })
+  assert.equal(firstApply.ok, true)
+
+  // Simulate partial failure after matrix became v4: revert 2330's decision log back to pre-relabel v3 state
+  f.learningSql.prepare(`
+    UPDATE strategy_decision_log
+       SET evaluable=?, evaluability_status=?, unavailable_reason=?, matched=?, match_score=?, reason_code=?, evidence_json=?
+     WHERE date=? AND symbol='2330' AND strategy_id=?
+  `).run(
+    pre2330.evaluable, pre2330.evaluability_status, pre2330.unavailable_reason,
+    pre2330.matched, pre2330.match_score, pre2330.reason_code, pre2330.evidence_json,
+    f.signalDate, STRATEGY_0193_ID,
+  )
+
+  // Retry apply with matrix already at v4
+  const retryApply = await runStrategyNeutralRelabelForDate(f.env, {
+    signalDate: f.signalDate,
+    dryRun: false,
+    runId: 'attempt-2',
+  })
+  assert.equal(retryApply.ok, true, JSON.stringify(retryApply))
+  assert.equal(retryApply.from_labeler_version, STRATEGY_FORMAL_LABELER_VERSION)
+
+  // Already-stamped symbol (2317) preserves original from_labeler=v3 AND original run_id=attempt-1
+  const dec2317 = JSON.parse((f.learningSql.prepare(
+    `SELECT evidence_json FROM strategy_decision_log WHERE date=? AND symbol='2317' AND strategy_id=?`,
+  ).get(f.signalDate, STRATEGY_0193_ID) as any).evidence_json)
+  assert.deepEqual(dec2317.neutral_relabel, {
+    from_labeler: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    to_labeler: STRATEGY_FORMAL_LABELER_VERSION,
+    run_id: 'attempt-1',
+  })
+
+  // Newly repaired symbol (2330) gets from_labeler=v3 (NEVER v4!) and run_id=attempt-2
+  const dec2330 = JSON.parse((f.learningSql.prepare(
+    `SELECT evidence_json FROM strategy_decision_log WHERE date=? AND symbol='2330' AND strategy_id=?`,
+  ).get(f.signalDate, STRATEGY_0193_ID) as any).evidence_json)
+  assert.deepEqual(dec2330.neutral_relabel, {
+    from_labeler: STRATEGY_FORMAL_LABELER_PRIOR_VERSION,
+    to_labeler: STRATEGY_FORMAL_LABELER_VERSION,
+    run_id: 'attempt-2',
+  })
+})
+
+test('S4: rebuild_v5 UPDATE error propagates instead of being swallowed so queue retries', async () => {
+  const f = await seedNeutralRelabelFixture()
+  const basePrepare = f.learningDb.prepare.bind(f.learningDb)
+  const failingLearningDb = {
+    ...f.learningDb,
+    prepare(sql: string) {
+      if (sql.includes('UPDATE strategy_evidence_rebuild_runs_v5')) {
+        const failStmt = {
+          bind() { return failStmt },
+          async run() { throw new Error('D1_TRANSIENT_V5_UPDATE_FAILED') },
+          async all() { throw new Error('D1_TRANSIENT_V5_UPDATE_FAILED') },
+          async first() { throw new Error('D1_TRANSIENT_V5_UPDATE_FAILED') },
+        }
+        return failStmt as any
+      }
+      return basePrepare(sql)
+    },
+  } as unknown as D1Database
+
+  await assert.rejects(
+    () => runStrategyNeutralRelabelForDate({ ...f.env, LEARNING_DB: failingLearningDb }, {
+      signalDate: f.signalDate,
+      dryRun: false,
+      runId: 'relabel-v5-fail',
+    }),
+    /D1_TRANSIENT_V5_UPDATE_FAILED/,
+  )
+})
+
+test('S5: POST /api/admin/strategy/neutral-sentiment-relabel blocks non-dry-run during TW 01:00-07:00 freeze window (409)', async () => {
+  // Boundary checks on helper
+  assert.equal(isLearningWriteFreezeWindowTw(new Date('2026-11-18T16:59:00Z')).frozen, false) // TW 00:59
+  assert.equal(isLearningWriteFreezeWindowTw(new Date('2026-11-18T17:00:00Z')).frozen, true)  // TW 01:00
+  assert.equal(isLearningWriteFreezeWindowTw(new Date('2026-11-18T22:59:00Z')).frozen, true)  // TW 06:59
+  assert.equal(isLearningWriteFreezeWindowTw(new Date('2026-11-18T23:00:00Z')).frozen, false) // TW 07:00
+
+  const f = await seedNeutralRelabelFixture({
+    testNowMs: Date.parse('2026-11-18T19:30:00Z'), // TW 03:30 (inside freeze window)
+  })
+  const authHeaders = {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer test-service-token',
+    'X-Confirm-Strategy-Learning': 'true',
+  }
+
+  // dry_run: true STILL allowed during TW 01:00-07:00
+  const dryRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: [f.signalDate], dry_run: true }),
+  }, f.env)
+  assert.equal(dryRes.status, 200)
+
+  // dry_run: false relabel blocked with 409 and 0 queue sends
+  const frozenRelabel = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: [f.signalDate], dry_run: false }),
+  }, f.env)
+  assert.equal(frozenRelabel.status, 409)
+  const frozenBody = await frozenRelabel.json() as any
+  assert.equal(frozenBody.error, 'learning_write_freeze_window')
+  assert.equal(frozenBody.tw_time, '03:30')
+  assert.equal(f.sentQueueBatches.length, 0)
+
+  // dry_run: false restore also blocked with 409
+  const frozenRestore = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      mode: 'restore',
+      signal_date: f.signalDate,
+      dry_run: false,
+      restore_r2_key: `backups/relabel-0193/${f.signalDate}.jsonl`,
+    }),
+  }, f.env)
+  assert.equal(frozenRestore.status, 409)
+  assert.equal(f.sentQueueBatches.length, 0)
+
+  // At TW 07:00 (23:00Z), dry_run: false is allowed again (202)
+  const unfrozenEnv = { ...f.env, __TEST_NOW_MS: Date.parse('2026-11-18T23:00:00Z') }
+  const unfrozenRes = await adminWriteRoutes.request('/api/admin/strategy/neutral-sentiment-relabel', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ signal_dates: [f.signalDate], dry_run: false }),
+  }, unfrozenEnv)
+  assert.equal(unfrozenRes.status, 202)
+  assert.equal(f.sentQueueBatches.length, 1)
 })

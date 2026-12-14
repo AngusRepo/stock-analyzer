@@ -1377,9 +1377,25 @@ adminWriteRoutes.post('/api/admin/strategy/neutral-sentiment-relabel', async (c)
   }
 
   const {
+    isLearningWriteFreezeWindowTw,
     runStrategyNeutralRelabelForDate,
     runStrategyNeutralRestoreForDate,
   } = await import('../lib/strategyNeutralRelabel')
+
+  if (!dryRun) {
+    const testNowMs = Number((c.env as unknown as Record<string, unknown>).__TEST_NOW_MS)
+    const now = Number.isFinite(testNowMs) ? new Date(testNowMs) : new Date()
+    const freeze = isLearningWriteFreezeWindowTw(now)
+    if (freeze.frozen) {
+      return c.json({
+        success: false,
+        error: 'learning_write_freeze_window',
+        tw_time: freeze.twTime,
+        window: 'TW 01:00-07:00',
+        hint: 'Non-dry-run neutral-sentiment relabel/restore is blocked during TW 01:00-07:00 to avoid colliding with scheduled learning batch writes (v5 rebuild / retention drain).',
+      }, 409)
+    }
+  }
 
   if (mode === 'restore') {
     const signalDate = signalDates[0]

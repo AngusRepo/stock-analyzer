@@ -35,6 +35,7 @@ import {
   listStrategySpecsForLearning,
   materializeStrategyDecisionDailyStats,
   refreshStrategyLearningHeads,
+  registryRowToStrategySpec,
 } from './strategyLearning'
 import {
   loadLegacyStrategyProductionWeightsBefore,
@@ -55,6 +56,76 @@ export const NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON =
 export const NEUTRAL_RELABEL_MIN_SIGNAL_DATE = '2026-10-30' as const
 export const NEUTRAL_RELABEL_MAX_DATES_PER_REQUEST = 5
 export const NEUTRAL_RELABEL_MAX_NIGHTLY_DATES = 7
+
+/**
+ * TW 01:00–07:00 learning D1 write-freeze window (SPEC §5.3 #3 / CR S5).
+ * Evaluated in UTC+8 (Asia/Taipei has no DST).
+ */
+export function isLearningWriteFreezeWindowTw(now: Date = new Date()): {
+  frozen: boolean
+  twHour: number
+  twMinute: number
+  twTime: string
+} {
+  const tw = new Date(now.getTime() + 8 * 3_600_000)
+  const twHour = tw.getUTCHours()
+  const twMinute = tw.getUTCMinutes()
+  const twTime = `${String(twHour).padStart(2, '0')}:${String(twMinute).padStart(2, '0')}`
+  return {
+    frozen: twHour >= 1 && twHour < 7,
+    twHour,
+    twMinute,
+    twTime,
+  }
+}
+
+/**
+ * Classify whether a relabel/restore abort reason is deterministic (data/contract/invariant/floor)
+ * and should be logged and acked instead of retried 8x into DLQ (CR S2).
+ * Transient transport/rate-limit/5xx failures return false so UPDATE_QUEUE retries them.
+ */
+export function isDeterministicNeutralRelabelAbort(abortReason: string | null | undefined): boolean {
+  const reason = clean(abortReason)
+  if (!reason) return false
+  if (/http_5\d\d|HTTP 5\d\d|HTTP 429|\b429\b|\b7429\b|overloaded|timeout|timed out|ETIMEDOUT|ECONN|network|fetch failed/i.test(reason)) {
+    return false
+  }
+  const deterministicPrefixes = [
+    'neutral_relabel_invalid_signal_date:',
+    'neutral_relabel_date_below_released_floor:',
+    'neutral_relabel_canonical_run_missing:',
+    'neutral_relabel_matrix_run_not_ready:',
+    'neutral_relabel_unsupported_source_labeler:',
+    'neutral_relabel_matrix_coverage_mismatch:',
+    'neutral_relabel_screener_funnel_artifact_missing:',
+    'neutral_relabel_missing_raw_signals:',
+    'neutral_relabel_strategy_specs_incomplete:',
+    'neutral_relabel_production_weights_missing:',
+    'neutral_relabel_regime_missing:',
+    'neutral_relabel_invariant_violation:',
+    'neutral_restore_invalid_signal_date:',
+    'neutral_restore_date_below_released_floor:',
+    'neutral_restore_r2_backup_missing:',
+    'neutral_restore_r2_backup_invalid:',
+    'neutral_restore_payload_required:',
+    'neutral_restore_canonical_run_missing:',
+    'neutral_restore_current_run_not_ready:',
+    'neutral_restore_header_identity_mismatch:',
+    'neutral_restore_target_labeler_unsupported:',
+    'neutral_restore_matrix_count_mismatch:',
+    'neutral_restore_matrix_row_invalid:',
+    'neutral_restore_decision_row_invalid:',
+    'neutral_restore_decision_count_mismatch:',
+  ]
+  if (deterministicPrefixes.some((prefix) => reason.startsWith(prefix))) return true
+  if (
+    (reason.startsWith('neutral_relabel_r2_source_read_failed:') || reason.startsWith('neutral_relabel_funnel_read_failed:'))
+    && /checksum_mismatch|missing|invalid|mismatch/.test(reason)
+  ) {
+    return true
+  }
+  return false
+}
 
 const D1_MATRIX_PAGE_SIZE = 4000
 const D1_DECISION_UPDATE_BATCH_SIZE = 50
@@ -465,6 +536,31 @@ export function evaluateNeutralRelabelInvariants(
         if (!prevReason.includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)) {
           pushViolation(`s0193_non_neutral_evaluable_flip:${orig.symbol}:prev_reason=${prevReason || 'none'}`)
         }
+        // CR F1: regime-eligibility & formal-veto invariants on every 0193 neutral-flipped cell.
+        if (orig.regime_eligible !== next.regime_eligible) {
+          pushViolation(
+            `s0193_regime_eligible_changed:${orig.symbol}:${orig.regime_eligible}->${next.regime_eligible}`,
+          )
+        }
+        const expectedHit = next.pre_regime_setup_hit === 1 && next.regime_eligible === 1 ? 1 : 0
+        if (next.strategy_hit !== expectedHit) {
+          pushViolation(
+            `s0193_strategy_hit_regime_inconsistent:${orig.symbol}:hit=${next.strategy_hit}:pre=${next.pre_regime_setup_hit}:regime=${next.regime_eligible}`,
+          )
+        }
+        const expectVeto = next.pre_regime_setup_hit === 1 && next.regime_eligible === 0
+        const vetoReason = clean(next.formal_veto_reason) || null
+        if (expectVeto) {
+          if (!vetoReason || !vetoReason.startsWith('unsupported_regime:')) {
+            pushViolation(
+              `s0193_formal_veto_reason_invalid:${orig.symbol}:reason=${vetoReason ?? 'null'}`,
+            )
+          }
+        } else if (vetoReason !== null) {
+          pushViolation(
+            `s0193_unexpected_formal_veto_reason:${orig.symbol}:reason=${vetoReason}`,
+          )
+        }
         s0193NewlyEvaluable += 1
       } else if (orig.evaluable === 1 && next.evaluable === 1 && orig.strategy_hit !== next.strategy_hit) {
         pushViolation(`s0193_already_evaluable_hit_changed:${orig.symbol}:${orig.strategy_hit}->${next.strategy_hit}`)
@@ -505,6 +601,7 @@ export function evaluateNeutralRelabelInvariants(
 
     const isS0193NeutralNoHitFlip = orig.strategy_id === STRATEGY_0193_ID
       && orig.evaluable === 0
+      && clean(orig.unavailable_reason).includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
       && next.evaluable === 1
       && orig.strategy_hit === 0
       && next.strategy_hit === 0
@@ -527,21 +624,22 @@ export function evaluateNeutralRelabelInvariants(
       ['alpha_bucket', orig.alpha_bucket === next.alpha_bucket],
       ['family_id', orig.family_id === next.family_id],
       ['production_owner', orig.production_owner === next.production_owner],
-      ['pre_regime_setup_hit', orig.pre_regime_setup_hit === next.pre_regime_setup_hit],
       ['regime_eligible', orig.regime_eligible === next.regime_eligible],
-      ['formal_veto_reason', sameNullableText(orig.formal_veto_reason, next.formal_veto_reason)],
-      ['counterfactual_affinity', sameNumber(orig.counterfactual_affinity, next.counterfactual_affinity)],
       ['weak_label', sameNumber(orig.weak_label, next.weak_label)],
       ['affinity', sameNumber(orig.affinity, next.affinity)],
-      ['match_strength', sameNumber(orig.match_strength, next.match_strength)],
-      ['threshold_margin', sameNumber(orig.threshold_margin, next.threshold_margin)],
-      ['affinity_evidence_count', sameNumber(orig.affinity_evidence_count, next.affinity_evidence_count)],
       ['position_weight', sameNumber(orig.position_weight, next.position_weight)],
       ['challenger_affinity', sameNumber(orig.challenger_affinity, next.challenger_affinity)],
       ['challenger_position_weight', sameNumber(orig.challenger_position_weight, next.challenger_position_weight)],
     ]
     if (!isS0193NeutralNoHitFlip) {
+      // Non-0193 strategies and non-neutral-flipped 0193 cells remain 100% strict on all fields.
       strictFields.push(
+        ['pre_regime_setup_hit', orig.pre_regime_setup_hit === next.pre_regime_setup_hit],
+        ['formal_veto_reason', sameNullableText(orig.formal_veto_reason, next.formal_veto_reason)],
+        ['counterfactual_affinity', sameNumber(orig.counterfactual_affinity, next.counterfactual_affinity)],
+        ['match_strength', sameNumber(orig.match_strength, next.match_strength)],
+        ['threshold_margin', sameNumber(orig.threshold_margin, next.threshold_margin)],
+        ['affinity_evidence_count', sameNumber(orig.affinity_evidence_count, next.affinity_evidence_count)],
         ['evaluable', orig.evaluable === next.evaluable],
         ['evaluability_status', orig.evaluability_status === next.evaluability_status],
       )
@@ -882,6 +980,31 @@ function decisionMatchScoreFromMatrix(cell: StrategyLabelMatrixRowV4): number | 
   return null
 }
 
+/**
+ * Pure-SELECT reader for `strategy_spec_registry` used in `dryRun: true` (CR S9),
+ * avoiding `ensureStrategyLearningTables()` DDL inside `listStrategySpecsForLearning()`.
+ */
+async function loadStrategySpecsReadOnly(
+  learningDb: D1Database,
+): Promise<StrategySpec[]> {
+  const { results } = await learningDb.prepare(`
+    SELECT strategy_id, version, name, status, owner, alpha_bucket,
+           family_id, variant_id, owner_type, promotion_status,
+           supported_regimes_json, thesis, thresholds_json, candidate_policy_json,
+           risk_notes_json, source_refs_json, created_by, created_at, updated_at
+      FROM strategy_spec_registry
+     WHERE status IN ('research','shadow','candidate','active','retired')
+     ORDER BY CASE status
+        WHEN 'active' THEN 0
+        WHEN 'candidate' THEN 1
+        WHEN 'shadow' THEN 2
+        WHEN 'research' THEN 3
+        ELSE 4
+      END, strategy_id ASC
+  `).all<Parameters<typeof registryRowToStrategySpec>[0]>()
+  return (results ?? []).map(registryRowToStrategySpec)
+}
+
 async function markRebuildV5PendingAndRefreshStats(
   learningDb: D1Database,
   signalDate: string,
@@ -891,13 +1014,14 @@ async function markRebuildV5PendingAndRefreshStats(
   dailyStatsRows: number
   learningHeadRows: number
 }> {
+  // CR S4: do NOT swallow D1 errors here; let transient failures throw so queue retries.
   const pendingRes = await learningDb.prepare(`
     UPDATE strategy_evidence_rebuild_runs_v5
        SET status = 'pending',
            blocker_reason = NULL,
            updated_at = CURRENT_TIMESTAMP
      WHERE signal_date = ?
-  `).bind(signalDate).run().catch(() => ({ meta: { changes: 0 } }))
+  `).bind(signalDate).run()
   const rebuildV5MarkedPending = Number(pendingRes?.meta?.changes ?? 0) > 0
   const dailyStatsRows = await materializeStrategyDecisionDailyStats(learningDb, signalDate, {
     canonicalProducerRunId: producerRunId,
@@ -1173,10 +1297,13 @@ export async function runStrategyNeutralRelabelForDate(
         row.strategy_status as StrategySpecStatus,
       )
     }
-    const { specs: registrySpecs } = await listStrategySpecsForLearning(learningDb, {
-      asOfDate: signalDate,
-      includeRetired: true,
-    })
+    // CR S9: in dryRun mode use pure SELECT reads (zero CREATE TABLE/INDEX IF NOT EXISTS).
+    const registrySpecs = dryRun
+      ? await loadStrategySpecsReadOnly(learningDb)
+      : (await listStrategySpecsForLearning(learningDb, {
+          asOfDate: signalDate,
+          includeRetired: true,
+        })).specs
     recomputeSpecs = registrySpecs
       .filter((spec) => matrixStrategyStatusByKey.has(`${spec.id}|${spec.version}`))
       .map((spec) => ({
@@ -1200,8 +1327,10 @@ export async function runStrategyNeutralRelabelForDate(
     }
     const strategyIds = [...new Set(recomputeSpecs.map((spec) => spec.id))].sort()
     const productionPolicy = await loadStrategyProductionPolicyForHistoricalReconstructionBefore(
-      learningDb, signalDate, strategyIds,
-    ) ?? await loadLegacyStrategyProductionWeightsBefore(learningDb, signalDate, strategyIds)
+      learningDb, signalDate, strategyIds, { skipEnsure: dryRun },
+    ) ?? await loadLegacyStrategyProductionWeightsBefore(
+      learningDb, signalDate, strategyIds, { skipEnsure: dryRun },
+    )
     const implicitWeights = productionPolicy == null
       ? resolveLegacyImplicitUnitWeightsBeforeFirewall(signalDate, strategyIds)
       : null
@@ -1362,13 +1491,12 @@ export async function runStrategyNeutralRelabelForDate(
   })
 
   // Update 0193 strategy_decision_log cells with json_patch audit stamp.
-  const patchPayload = JSON.stringify({
-    neutral_relabel: {
-      from_labeler: fromLabeler,
-      to_labeler: STRATEGY_FORMAL_LABELER_VERSION,
-      run_id: runId,
-    },
-  })
+  // CR S3: on idempotent retry (matrix already v4), preserve existing neutral_relabel
+  // from_labeler/run_id on already-updated rows and never stamp from_labeler=v4 on remaining rows.
+  const preserveExistingStamp = replaced.idempotentNoop || fromLabeler === STRATEGY_FORMAL_LABELER_VERSION ? 1 : 0
+  const auditFromLabeler = fromLabeler === STRATEGY_FORMAL_LABELER_VERSION
+    ? STRATEGY_FORMAL_LABELER_PRIOR_VERSION
+    : fromLabeler
   const decisionStatements = s0193Cells.map((cell) => learningDb.prepare(`
     UPDATE strategy_decision_log
        SET evaluable = ?,
@@ -1380,7 +1508,24 @@ export async function runStrategyNeutralRelabelForDate(
            reason_code = ?,
            evidence_json = json_patch(
              CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END,
-             ?
+             json_object(
+               'neutral_relabel',
+               json_object(
+                 'from_labeler', COALESCE(
+                   CASE WHEN ? = 1
+                     THEN NULLIF(json_extract(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, '$.neutral_relabel.from_labeler'), '')
+                     ELSE NULL END,
+                   ?
+                 ),
+                 'to_labeler', ?,
+                 'run_id', COALESCE(
+                   CASE WHEN ? = 1
+                     THEN NULLIF(json_extract(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, '$.neutral_relabel.run_id'), '')
+                     ELSE NULL END,
+                   ?
+                 )
+               )
+             )
            )
      WHERE date = ? AND symbol = ? AND strategy_id = ? AND strategy_version = ?
   `).bind(
@@ -1390,7 +1535,11 @@ export async function runStrategyNeutralRelabelForDate(
     cell.evaluable === 1 && cell.strategy_hit === 1 ? 1 : 0,
     decisionMatchScoreFromMatrix(cell),
     decisionReasonCodeFromMatrix(cell),
-    patchPayload,
+    preserveExistingStamp,
+    auditFromLabeler,
+    STRATEGY_FORMAL_LABELER_VERSION,
+    preserveExistingStamp,
+    runId,
     signalDate,
     cell.symbol,
     cell.strategy_id,

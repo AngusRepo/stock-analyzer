@@ -4206,6 +4206,7 @@ export async function processUpdateBatch(
     }
     const mode = msg.neutralRelabelMode === 'restore' ? 'restore' : 'relabel'
     const {
+      isDeterministicNeutralRelabelAbort,
       runStrategyNeutralRelabelForDate,
       runStrategyNeutralRestoreForDate,
     } = await import('./strategyNeutralRelabel')
@@ -4222,6 +4223,17 @@ export async function processUpdateBatch(
           runId: msg.runId,
         })
     if (!report.ok || report.aborted) {
+      if (isDeterministicNeutralRelabelAbort(report.abort_reason)) {
+        console.error(JSON.stringify({
+          event: 'strategy_neutral_relabel_deterministic_abort',
+          mode,
+          signal_date: signalDate,
+          run_id: msg.runId ?? null,
+          abort_reason: report.abort_reason,
+          aborted: report.aborted,
+        }))
+        return
+      }
       throw new Error(`strategy_neutral_relabel_failed:${mode}:${signalDate}:${report.abort_reason ?? 'unknown'}`)
     }
     return

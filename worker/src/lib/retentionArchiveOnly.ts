@@ -280,7 +280,10 @@ const POLICY_CONFIGS: Record<RetentionArchiveOnlyPolicyId, PolicyConfig> = {
       tableSource('research', 'monte_carlo_results', 'run_date'),
       tableSource('research', 'pbo_results', 'run_date'),
       tableSource('research', 'pbo_attempt_receipts', 'run_date'),
-      tableSource('research', 'strategy_mining_runs', 'run_date'),
+      // 4 child FK tables (strategy_mining_candidates, strategy_similarity_matrix,
+      // strategy_backtest_results, strategy_promotion_ledger) reference strategy_mining_runs;
+      // keep archive-only until child-first deletion lands in #581 (HC-15).
+      archiveOnlyTableSource('research', 'strategy_mining_runs', 'run_date'),
       tableSource('research', 'analysis_runs', 'created_at'),
     ],
   },

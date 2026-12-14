@@ -317,19 +317,25 @@ async function executeStatementBatches(
   }
 }
 
-async function loadProjectionStatuses(
+export const PRICE_HORIZON_STATUS_DATE_CHUNK_SIZE = 40
+
+export async function loadProjectionStatuses(
   db: D1Database,
   horizons: PriceHorizonRow[],
 ): Promise<PriceHorizonProjectionStatusRow[]> {
   if (!horizons.length) return []
   const dates = [...new Set(horizons.map((row) => row.signal_date))]
-  const placeholders = dates.map(() => '?').join(',')
-  const { results } = await db.prepare(`
-    SELECT signal_date, entry_date, exit_date, status, projection_version, updated_at
-      FROM price_horizon_projection_status
-     WHERE signal_date IN (${placeholders})
-  `).bind(...dates).all<PriceHorizonProjectionStatusRow>()
-  return results ?? []
+  const rows: PriceHorizonProjectionStatusRow[] = []
+  for (const dateChunk of chunks(dates, PRICE_HORIZON_STATUS_DATE_CHUNK_SIZE)) {
+    const placeholders = dateChunk.map(() => '?').join(',')
+    const { results } = await db.prepare(`
+      SELECT signal_date, entry_date, exit_date, status, projection_version, updated_at
+        FROM price_horizon_projection_status
+       WHERE signal_date IN (${placeholders})
+    `).bind(...dateChunk).all<PriceHorizonProjectionStatusRow>()
+    rows.push(...(results ?? []))
+  }
+  return rows
 }
 
 async function loadPriceRows(

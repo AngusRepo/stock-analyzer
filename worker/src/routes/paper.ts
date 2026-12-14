@@ -259,34 +259,38 @@ async function loadPendingBuyCardChipContext(
   const brokerTopFlowsBySymbol = new Map<string, Record<string, any>>()
   if (!symbols.length) return { institutionalRawBySymbol, brokerTopFlowsBySymbol }
 
-  const placeholders = symbols.map(() => '?').join(',')
-  try {
-    const { results: chipRows } = await db.prepare(`
-      WITH latest_chip AS (
-        SELECT symbol, MAX(date) AS date
-          FROM chip_data
-         WHERE date <= ?
-           AND symbol IN (${placeholders})
-         GROUP BY symbol
-      )
-      SELECT c.symbol, c.date,
-             c.foreign_buy, c.foreign_sell, c.foreign_net,
-             c.trust_buy, c.trust_sell, c.trust_net,
-             c.dealer_buy, c.dealer_sell, c.dealer_net
-        FROM chip_data c
-        JOIN latest_chip l
-          ON l.symbol = c.symbol
-         AND l.date = c.date
-    `).bind(cardDataAsOfDate, ...symbols).all<any>()
-    for (const row of chipRows ?? []) {
-      const payload = buildInstitutionalRawToday(row)
-      if (payload) institutionalRawBySymbol.set(String(row.symbol ?? '').trim(), payload)
+  for (let offset = 0; offset < symbols.length; offset += PENDING_BUY_KEY_CHUNK_SIZE) {
+    const symbolChunk = symbols.slice(offset, offset + PENDING_BUY_KEY_CHUNK_SIZE)
+    const placeholders = symbolChunk.map(() => '?').join(',')
+    try {
+      const { results: chipRows } = await db.prepare(`
+        WITH latest_chip AS (
+          SELECT symbol, MAX(date) AS date
+            FROM chip_data
+           WHERE date <= ?
+             AND symbol IN (${placeholders})
+           GROUP BY symbol
+        )
+        SELECT c.symbol, c.date,
+               c.foreign_buy, c.foreign_sell, c.foreign_net,
+               c.trust_buy, c.trust_sell, c.trust_net,
+               c.dealer_buy, c.dealer_sell, c.dealer_net
+          FROM chip_data c
+          JOIN latest_chip l
+            ON l.symbol = c.symbol
+           AND l.date = c.date
+      `).bind(cardDataAsOfDate, ...symbolChunk).all<any>()
+      for (const row of chipRows ?? []) {
+        const payload = buildInstitutionalRawToday(row)
+        if (payload) institutionalRawBySymbol.set(String(row.symbol ?? '').trim(), payload)
+      }
+    } catch (e) {
+      console.warn('[paper/pending-buys] institutional raw card data unavailable:', e)
     }
-  } catch (e) {
-    console.warn('[paper/pending-buys] institutional raw card data unavailable:', e)
   }
 
   const brokerRankRowsBySymbol = new Map<string, any[]>()
+  let hasBrokerRankTable = false
   try {
     const rankTable = await db.prepare(`
       SELECT name FROM sqlite_master
@@ -294,61 +298,74 @@ async function loadPendingBuyCardChipContext(
          AND name = 'canonical_broker_rank_daily'
        LIMIT 1
     `).first<{ name: string }>()
-    if (rankTable?.name) {
-      const { results: rankRows } = await db.prepare(`
-        WITH latest_rank AS (
+    hasBrokerRankTable = Boolean(rankTable?.name)
+  } catch (e) {
+    console.warn('[paper/pending-buys] broker rank card data unavailable:', e)
+  }
+  if (hasBrokerRankTable) {
+    for (let offset = 0; offset < symbols.length; offset += PENDING_BUY_KEY_CHUNK_SIZE) {
+      const symbolChunk = symbols.slice(offset, offset + PENDING_BUY_KEY_CHUNK_SIZE)
+      const placeholders = symbolChunk.map(() => '?').join(',')
+      try {
+        const { results: rankRows } = await db.prepare(`
+          WITH latest_rank AS (
+            SELECT stock_id, MAX(date) AS date
+              FROM canonical_broker_rank_daily
+             WHERE date <= ?
+               AND stock_id IN (${placeholders})
+             GROUP BY stock_id
+          )
+          SELECT r.stock_id, r.date, r.market_segment, r.rank_side, r.rank_no,
+                 r.broker_code, r.broker_name, r.buy_lots, r.sell_lots, r.net_lots, r.source
+            FROM canonical_broker_rank_daily r
+            JOIN latest_rank l
+              ON l.stock_id = r.stock_id
+             AND l.date = r.date
+           WHERE r.rank_side IN ('buy', 'sell')
+           ORDER BY r.stock_id ASC, r.rank_side ASC, r.rank_no ASC
+        `).bind(cardDataAsOfDate, ...symbolChunk).all<any>()
+        for (const row of rankRows ?? []) {
+          const symbol = String(row.stock_id ?? '').trim()
+          const rows = brokerRankRowsBySymbol.get(symbol) ?? []
+          rows.push(row)
+          brokerRankRowsBySymbol.set(symbol, rows)
+        }
+      } catch (e) {
+        console.warn('[paper/pending-buys] broker rank card data unavailable:', e)
+      }
+    }
+  }
+
+  for (let offset = 0; offset < symbols.length; offset += PENDING_BUY_KEY_CHUNK_SIZE) {
+    const symbolChunk = symbols.slice(offset, offset + PENDING_BUY_KEY_CHUNK_SIZE)
+    const placeholders = symbolChunk.map(() => '?').join(',')
+    try {
+      const { results: brokerRows } = await db.prepare(`
+        WITH latest_broker_flow AS (
           SELECT stock_id, MAX(date) AS date
-            FROM canonical_broker_rank_daily
+            FROM canonical_broker_flow_daily
            WHERE date <= ?
              AND stock_id IN (${placeholders})
            GROUP BY stock_id
         )
-        SELECT r.stock_id, r.date, r.market_segment, r.rank_side, r.rank_no,
-               r.broker_code, r.broker_name, r.buy_lots, r.sell_lots, r.net_lots, r.source
-          FROM canonical_broker_rank_daily r
-          JOIN latest_rank l
-            ON l.stock_id = r.stock_id
-           AND l.date = r.date
-         WHERE r.rank_side IN ('buy', 'sell')
-         ORDER BY r.stock_id ASC, r.rank_side ASC, r.rank_no ASC
-      `).bind(cardDataAsOfDate, ...symbols).all<any>()
-      for (const row of rankRows ?? []) {
+        SELECT f.stock_id, f.date, f.market_segment, f.buy_shares, f.sell_shares, f.net_shares,
+               f.dominant_net_shares, f.gross_imbalance_shares, f.estimated_amount,
+               f.broker_count, f.concentration, f.source
+          FROM canonical_broker_flow_daily f
+          JOIN latest_broker_flow l
+            ON l.stock_id = f.stock_id
+           AND l.date = f.date
+      `).bind(cardDataAsOfDate, ...symbolChunk).all<any>()
+      for (const row of brokerRows ?? []) {
         const symbol = String(row.stock_id ?? '').trim()
-        const rows = brokerRankRowsBySymbol.get(symbol) ?? []
-        rows.push(row)
-        brokerRankRowsBySymbol.set(symbol, rows)
+        brokerTopFlowsBySymbol.set(
+          symbol,
+          buildBrokerTopFlowsToday(row, String(row.date ?? cardDataAsOfDate), brokerRankRowsBySymbol.get(symbol) ?? []),
+        )
       }
+    } catch (e) {
+      console.warn('[paper/pending-buys] broker flow card data unavailable:', e)
     }
-  } catch (e) {
-    console.warn('[paper/pending-buys] broker rank card data unavailable:', e)
-  }
-
-  try {
-    const { results: brokerRows } = await db.prepare(`
-      WITH latest_broker_flow AS (
-        SELECT stock_id, MAX(date) AS date
-          FROM canonical_broker_flow_daily
-         WHERE date <= ?
-           AND stock_id IN (${placeholders})
-         GROUP BY stock_id
-      )
-      SELECT f.stock_id, f.date, f.market_segment, f.buy_shares, f.sell_shares, f.net_shares,
-             f.dominant_net_shares, f.gross_imbalance_shares, f.estimated_amount,
-             f.broker_count, f.concentration, f.source
-        FROM canonical_broker_flow_daily f
-        JOIN latest_broker_flow l
-          ON l.stock_id = f.stock_id
-         AND l.date = f.date
-    `).bind(cardDataAsOfDate, ...symbols).all<any>()
-    for (const row of brokerRows ?? []) {
-      const symbol = String(row.stock_id ?? '').trim()
-      brokerTopFlowsBySymbol.set(
-        symbol,
-        buildBrokerTopFlowsToday(row, String(row.date ?? cardDataAsOfDate), brokerRankRowsBySymbol.get(symbol) ?? []),
-      )
-    }
-  } catch (e) {
-    console.warn('[paper/pending-buys] broker flow card data unavailable:', e)
   }
 
   for (const symbol of symbols) {
@@ -388,7 +405,8 @@ async function resolveManualExecutablePrice(
   return { price: quote.last, source: 'shioaji' }
 }
 
-export const PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE = 45
+export const PENDING_BUY_KEY_CHUNK_SIZE = 40
+export const PENDING_BUY_PER_MODEL_KEY_CHUNK_SIZE = PENDING_BUY_KEY_CHUNK_SIZE
 
 export async function enrichPendingBuyContext(
   coreDb: D1Database,
@@ -409,55 +427,63 @@ export async function enrichPendingBuyContext(
     cardDataAsOfDate,
   )
 
-  const placeholders = symbols.map(() => '?').join(',')
-  const { results } = await coreDb.prepare(`
-    WITH ranked AS (
-      SELECT dr.symbol,
-             dr.date AS recommendation_date,
-             dr.score_components,
-             dr.ml_vote_summary,
-             dr.alpha_context,
-             dr.alpha_allocation,
-             dr.market_segment,
-             dr.recommendation_lane,
-             s.id AS stock_id,
-             ROW_NUMBER() OVER (
-               PARTITION BY dr.symbol
-               ORDER BY dr.date DESC, dr.rank ASC
-             ) AS rn
-        FROM daily_recommendations dr
-        LEFT JOIN stocks s ON s.symbol = dr.symbol
-       WHERE dr.date <= ?
-         AND dr.symbol IN (${placeholders})
-      )
-    SELECT *
-      FROM ranked
-     WHERE rn = 1
-  `).bind(sourceRecoDate, ...symbols).all<any>().catch(() => ({ results: [] as any[] }))
+  const results: any[] = []
+  for (let offset = 0; offset < symbols.length; offset += PENDING_BUY_KEY_CHUNK_SIZE) {
+    const symbolChunk = symbols.slice(offset, offset + PENDING_BUY_KEY_CHUNK_SIZE)
+    const placeholders = symbolChunk.map(() => '?').join(',')
+    const { results: chunkRows } = await coreDb.prepare(`
+      WITH ranked AS (
+        SELECT dr.symbol,
+               dr.date AS recommendation_date,
+               dr.score_components,
+               dr.ml_vote_summary,
+               dr.alpha_context,
+               dr.alpha_allocation,
+               dr.market_segment,
+               dr.recommendation_lane,
+               s.id AS stock_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY dr.symbol
+                 ORDER BY dr.date DESC, dr.rank ASC
+               ) AS rn
+          FROM daily_recommendations dr
+          LEFT JOIN stocks s ON s.symbol = dr.symbol
+         WHERE dr.date <= ?
+           AND dr.symbol IN (${placeholders})
+        )
+      SELECT *
+        FROM ranked
+       WHERE rn = 1
+    `).bind(sourceRecoDate, ...symbolChunk).all<any>().catch(() => ({ results: [] as any[] }))
+    results.push(...(chunkRows ?? []))
+  }
 
   // predictions lives in learning-db; a same-SQL join with core tables fails after the domain split.
-  const ensembleKeys = (results ?? [])
+  const ensembleKeys = results
     .map((row: any) => ({ stockId: Number(row.stock_id), date: String(row.recommendation_date ?? '') }))
     .filter((key) => Number.isFinite(key.stockId) && key.date)
   if (ensembleKeys.length > 0) {
-    const keyPlaceholders = ensembleKeys.map(() => '(?, ?)').join(',')
-    const { results: ensembleRows } = await learningDb.prepare(`
-      WITH keys(prediction_date, stock_id) AS (VALUES ${keyPlaceholders})
-      SELECT keys.stock_id, keys.prediction_date,
-             (SELECT p.forecast_data
-                FROM predictions p
-               WHERE p.prediction_date = keys.prediction_date
-                 AND p.stock_id = keys.stock_id
-                 AND p.model_name = 'ensemble'
-               ORDER BY p.generated_at DESC, p.id DESC
-               LIMIT 1) AS forecast_data
-        FROM keys
-    `).bind(...ensembleKeys.flatMap((key) => [key.date, key.stockId])).all<any>().catch(() => ({ results: [] as any[] }))
-    // M2: compact rows are hydrated before the card reads them (main moved this read to learning-db).
-    await hydratePredictionRows(env, ensembleRows ?? [], 'forecast_data')
     const forecastByKey = new Map<string, unknown>()
-    for (const row of ensembleRows ?? []) forecastByKey.set(`${Number(row.stock_id)}|${row.prediction_date}`, row.forecast_data)
-    for (const row of results ?? []) {
+    for (let offset = 0; offset < ensembleKeys.length; offset += PENDING_BUY_KEY_CHUNK_SIZE) {
+      const keyChunk = ensembleKeys.slice(offset, offset + PENDING_BUY_KEY_CHUNK_SIZE)
+      const keyPlaceholders = keyChunk.map(() => '(?, ?)').join(',')
+      const { results: ensembleRows } = await learningDb.prepare(`
+        WITH keys(prediction_date, stock_id) AS (VALUES ${keyPlaceholders})
+        SELECT keys.stock_id, keys.prediction_date,
+               (SELECT p.forecast_data
+                  FROM predictions p
+                 WHERE p.prediction_date = keys.prediction_date
+                   AND p.stock_id = keys.stock_id
+                   AND p.model_name = 'ensemble'
+                 ORDER BY p.generated_at DESC, p.id DESC
+                 LIMIT 1) AS forecast_data
+          FROM keys
+      `).bind(...keyChunk.flatMap((key) => [key.date, key.stockId])).all<any>().catch(() => ({ results: [] as any[] }))
+      // M2: compact rows are hydrated before the card reads them (main moved this read to learning-db).
+      await hydratePredictionRows(env, ensembleRows ?? [], 'forecast_data')
+      for (const row of ensembleRows ?? []) forecastByKey.set(`${Number(row.stock_id)}|${row.prediction_date}`, row.forecast_data)
+    }
+    for (const row of results) {
       row.prediction_forecast_data = forecastByKey.get(`${Number(row.stock_id)}|${row.recommendation_date}`) ?? null
     }
   }

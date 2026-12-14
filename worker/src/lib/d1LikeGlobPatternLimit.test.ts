@@ -120,6 +120,8 @@ function recreatedLater(domainDir: string, file: string, object: { type: string;
   }) ?? null
 }
 
+const relPosix = (root: string, file: string) => path.relative(root, file).replace(/\\/g, '/')
+
 export function collectLikeGlobViolations(root = WORKER_ROOT): { violations: Violation[]; superseded: string[]; scanned: number } {
   const violations: Violation[] = []
   const superseded: string[] = []
@@ -129,7 +131,7 @@ export function collectLikeGlobViolations(root = WORKER_ROOT): { violations: Vio
     for (const file of walk(dir, (f) => f.endsWith('.sql'))) {
       scanned++
       const text = fs.readFileSync(file, 'utf8')
-      for (const v of scanLikeGlobPatterns(text, path.relative(root, file), { sql: true })) {
+      for (const v of scanLikeGlobPatterns(text, relPosix(root, file), { sql: true })) {
         const object = enclosingCreate(stripSqlComments(text), v.index)
         const by = object && recreatedLater(dir, file, object)
         if (by) superseded.push(`${v.file}:${v.line} ${object!.type} ${object!.name} -> recreated by ${domain}/${by}`)
@@ -139,11 +141,11 @@ export function collectLikeGlobViolations(root = WORKER_ROOT): { violations: Vio
   }
   for (const file of walk(path.join(root, 'domain-schemas'), (f) => f.endsWith('.sql'))) {
     scanned++
-    violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), path.relative(root, file), { sql: true }))
+    violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), relPosix(root, file), { sql: true }))
   }
   for (const file of walk(path.join(root, 'src'), (f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))) {
     scanned++
-    violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), path.relative(root, file), { sql: false }))
+    violations.push(...scanLikeGlobPatterns(fs.readFileSync(file, 'utf8'), relPosix(root, file), { sql: false }))
   }
   // D1 migration probes (scripts/d1/migrations.py) run on the same D1 databases.
   const overridesPath = path.join(root, '../scripts/d1/overrides.json')

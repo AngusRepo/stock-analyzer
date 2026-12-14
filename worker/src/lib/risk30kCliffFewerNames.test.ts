@@ -4,6 +4,7 @@
 // names of >= minPositionValue each; when E * NAV < minPositionValue, return 0.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
@@ -20,7 +21,7 @@ const MIN_V = 30_000
 const SHARE = 0.25 / 0.95
 const ML_CONTROLLER_PY_ENV = {
   ...process.env,
-  PYTHONPATH: [fileURLToPath(new URL('../../../ml-controller', import.meta.url)), process.env.PYTHONPATH].filter(Boolean).join(':'),
+  PYTHONPATH: [fileURLToPath(new URL('../../../ml-controller', import.meta.url)), process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
 }
 const P5_LOSING_STOPS: ReadonlyArray<readonly [string, string]> = [
   ['9901', '2026-09-10 03:00:00'],

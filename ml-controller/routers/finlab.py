@@ -497,6 +497,8 @@ def _parse_d1_proxy_from_clause(
                         found_reads.update(_scan_d1_proxy_read_clauses(inner, visible_ctes))
                     j = close + 1
                     continue
+                if _tok_is_kw(t, "IN") and (j + 1 >= len(tokens) or not _tok_is_punct(tokens[j + 1], "(")):
+                    raise ValueError("IN <table> is not allowed; use IN (SELECT ... FROM <table>)")
                 if (
                     _tok_is_punct(t, ",")
                     or _tok_is_kw(t, "JOIN", *_SQL_JOIN_MODIFIERS)
@@ -553,6 +555,8 @@ def _scan_d1_proxy_read_clauses(
             continue
         if _tok_is_kw(tok, "JOIN"):
             raise ValueError("unexpected JOIN outside FROM clause")
+        if _tok_is_kw(tok, "IN") and (i + 1 >= len(tokens) or not _tok_is_punct(tokens[i + 1], "(")):
+            raise ValueError("IN <table> is not allowed; use IN (SELECT ... FROM <table>)")
         i += 1
     return read_tables
 

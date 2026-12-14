@@ -407,7 +407,21 @@ def test_omitted_domain_defaults_to_legacy_and_fails_closed(monkeypatch) -> None
     ("market", "SELECT * FROM canonical_market_daily a JOIN paper_orders b ON a.stock_id = b.symbol"),
     ("market", "SELECT * FROM canonical_market_daily a LEFT OUTER JOIN users b ON 1=1"),
     ("market", "SELECT * FROM canonical_market_daily a JOIN canonical_chip_daily b ON EXISTS (SELECT 1 FROM paper_orders)"),
+    ("core", "SELECT * FROM stocks a JOIN stocks b ON (1 = (SELECT count(*) FROM users))"),
+    ("core", "SELECT * FROM stocks a JOIN stocks b ON 'a@b' IN users"),
     ("market", "INSERT INTO canonical_fundamental_features (stock_id) SELECT value FROM json_each((SELECT payload FROM paper_orders LIMIT 1))"),
+    # Bare SQLite `expr [NOT] IN <table>` / `IN table_func(...)` smuggling (F1)
+    ("core", "SELECT id FROM stocks WHERE 'a@b' IN users"),
+    ("core", "SELECT id FROM stocks WHERE 'a@b' NOT IN users"),
+    ("core", "SELECT id FROM stocks WHERE 'a@b' IN main.users"),
+    ("core", 'SELECT id FROM stocks WHERE \'a@b\' IN "users"'),
+    ("core", "SELECT id FROM stocks WHERE 'a@b' IN [users]"),
+    ("core", "SELECT id FROM stocks WHERE 'a@b' IN/**/users"),
+    ("core", "SELECT id FROM stocks WHERE 'a@b' IN pragma_table_info('users')"),
+    ("core", "DELETE FROM stocks WHERE 'x' IN users"),
+    ("core", "SELECT name IN users FROM stocks"),
+    ("ops", "SELECT * FROM source_key_report WHERE 'x' IN webhook_log"),
+    ("core", "WITH cte AS (SELECT id FROM stocks WHERE 'a@b' IN users) SELECT * FROM cte"),
     # Comma-join and parenthesized-join smuggling
     ("core", "SELECT * FROM stocks, paper_orders"),
     ("core", "SELECT * FROM stocks s, users u WHERE s.id = u.id"),
@@ -466,6 +480,8 @@ def test_legitimate_cte_pragma_and_string_literal_pass(monkeypatch) -> None:
         ("core", "SELECT id FROM stocks WHERE name = 'FROM paper_orders; DROP TABLE users'"),
         ("core", "PRAGMA table_info(stocks)"),
         ("core", "SELECT /* check trigger */ sql FROM sqlite_master WHERE type='trigger'"),
+        ("core", "SELECT id FROM stocks WHERE symbol IN (?, ?) AND symbol NOT IN ('0000')"),
+        ("core", "SELECT id FROM stocks WHERE symbol IN (SELECT symbol FROM stocks LIMIT 5)"),
         ("market", "SELECT COUNT(*) AS n FROM canonical_market_daily WHERE date >= ?"),
     ]
     for domain, sql in valid_queries:
@@ -480,6 +496,17 @@ def test_batch_endpoint_rejects_reads_pragma_and_mixed_bad_statement(monkeypatch
     for sql in ("SELECT id FROM stocks", "PRAGMA table_info(stocks)"):
         resp = client.post("/finlab/backfill/d1/batch", json={"statements": [{"sql": sql}], "domain": "core"})
         assert resp.status_code == 400
+
+    # Batch must also reject bare SQLite `IN <table>` inside DML (F1)
+    resp = client.post(
+        "/finlab/backfill/d1/batch",
+        json={
+            "domain": "core",
+            "statements": [{"sql": "DELETE FROM stocks WHERE 'x' IN users", "params": []}],
+        },
+    )
+    assert resp.status_code == 400
+    assert calls == []
 
     # One bad statement in a multi-statement batch must reject the entire batch before touching D1
     resp = client.post(

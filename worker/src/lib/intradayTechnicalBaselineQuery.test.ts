@@ -8,6 +8,7 @@ import {
   INTRADAY_TECHNICAL_BASELINE_CHUNK_SIZE,
   type IntradayTechnicalBaseline,
 } from './paperEntryTasks'
+import { buildIntradayTechnicalSnapshot } from './intradayTechnicalSnapshot'
 
 const marketSchema = readFileSync('domain-schemas/market.sql', 'utf8')
 const coreSchema = readFileSync('domain-schemas/core.sql', 'utf8')
@@ -47,8 +48,8 @@ function makeD1Adapter(
   return { prepare } as unknown as D1Database
 }
 
-// Matches worker/src/lib/paperEntryTasks.ts:155 finiteNumber() verbatim.
-function finiteNumber(value: unknown): number | null {
+function nullableFiniteNumber(value: unknown): number | null {
+  if (value == null) return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
 }
@@ -147,8 +148,8 @@ test('Card #658 PR-A: Query F matches legacy SQL semantics exactly, including 30
       const symbol = byId.get(Number(row.stock_id))
       if (!symbol || legacyOut.has(symbol)) continue
       legacyOut.set(symbol, {
-        obvTemperature60: finiteNumber(row.obvTemperature60),
-        adaptiveRsiUpper50: finiteNumber(row.adaptiveRsiUpper50),
+        obvTemperature60: nullableFiniteNumber(row.obvTemperature60),
+        adaptiveRsiUpper50: nullableFiniteNumber(row.adaptiveRsiUpper50),
       })
     }
 
@@ -167,8 +168,8 @@ test('Card #658 PR-A: Query F matches legacy SQL semantics exactly, including 30
     assert.deepEqual(actualOut, legacyOut)
     // Explicit 30-day-old TI assertion (would be dropped by a 14-day cutoff)
     assert.deepEqual(actualOut.get('2317'), { obvTemperature60: 58.25, adaptiveRsiUpper50: 73.75 })
-    // Latest row on 2026-12-10 is picked (adaptiveRsiUpper50=68.5, not older 69.0; matches paperEntryTasks finiteNumber(null)===0)
-    assert.deepEqual(actualOut.get('2454'), { obvTemperature60: 0, adaptiveRsiUpper50: 68.5 })
+    // Latest row on 2026-12-10 is picked (adaptiveRsiUpper50=68.5, not older 69.0; NULL obv_temperature_60 stays null)
+    assert.deepEqual(actualOut.get('2454'), { obvTemperature60: null, adaptiveRsiUpper50: 68.5 })
     assert.equal(actualOut.has('2308'), false)
     assert.equal(actualOut.has('2881'), false)
 
@@ -216,6 +217,67 @@ test('Card #658 PR-A: chunks >90 stock IDs into <=90 ID batches so bound params 
     }
     assert.deepEqual(actual.get('3001'), { obvTemperature60: 51, adaptiveRsiUpper50: 71 })
     assert.deepEqual(actual.get('3195'), { obvTemperature60: 65, adaptiveRsiUpper50: 70 })
+  } finally {
+    db.close()
+  }
+})
+
+test('Card #670: NULL TI baseline columns map to null (fallback 50/70 in buildIntradayTechnicalSnapshot) while explicit 0 is preserved', async () => {
+  const db = createTechnicalIndicatorsDb()
+  try {
+    const insertStock = db.prepare('INSERT INTO stocks(id, symbol, name, market) VALUES (?,?,?,?)')
+    const insertTi = db.prepare(
+      'INSERT INTO technical_indicators(stock_id, date, obv_temperature_60, adaptive_rsi_upper_50) VALUES (?,?,?,?)',
+    )
+    insertStock.run(201, '2357', 'ASUS', 'TWSE')
+    insertStock.run(202, '2382', 'Quanta', 'TWSE')
+    insertStock.run(203, '2412', 'CHT', 'TWSE')
+
+    // 201: both NULL -> must return null/null so snapshot falls back to 50/70
+    insertTi.run(201, '2026-12-10', null, null)
+    // 202: explicit real 0 -> must preserve 0/0 (NOT converted to null)
+    insertTi.run(202, '2026-12-10', 0, 0)
+    // 203: mixed NULL and finite value
+    insertTi.run(203, '2026-12-10', null, 72)
+
+    const marketQueries: Array<{ query: string; args: any[]; rowCount: number }> = []
+    const coreQueries: Array<{ query: string; args: any[]; rowCount: number }> = []
+    const env = {
+      DB: makeD1Adapter(db, coreQueries),
+      MARKET_DB: makeD1Adapter(db, marketQueries),
+      MULTI_D1_ACTIVE_DOMAINS: 'market',
+      MULTI_D1_STRICT: 'true',
+    } as any
+
+    const baselines = await batchGetIntradayTechnicalBaselines(env, ['2357', '2382', '2412'], '2026-12-11')
+    assert.deepEqual(baselines.get('2357'), { obvTemperature60: null, adaptiveRsiUpper50: null })
+    assert.deepEqual(baselines.get('2382'), { obvTemperature60: 0, adaptiveRsiUpper50: 0 })
+    assert.deepEqual(baselines.get('2412'), { obvTemperature60: null, adaptiveRsiUpper50: 72 })
+
+    const bar = { startMs: Date.parse('2026-12-11T09:05:00+08:00'), open: 100, high: 102, low: 100, close: 102, volume: 100 }
+    const nullSnap = buildIntradayTechnicalSnapshot({
+      symbol: '2357',
+      previousClose: 100,
+      previousAtr14: 2,
+      rollingBars: [bar],
+      previousObvTemperature60: baselines.get('2357')!.obvTemperature60,
+      previousAdaptiveRsiUpper50: baselines.get('2357')!.adaptiveRsiUpper50,
+    })
+    assert.equal(nullSnap.obvTemperature60, 53)
+    assert.equal(nullSnap.obvTemperatureDelta, null)
+    assert.equal(nullSnap.adaptiveRsiState, 'constructive')
+
+    const zeroSnap = buildIntradayTechnicalSnapshot({
+      symbol: '2382',
+      previousClose: 100,
+      previousAtr14: 2,
+      rollingBars: [bar],
+      previousObvTemperature60: baselines.get('2382')!.obvTemperature60,
+      previousAdaptiveRsiUpper50: baselines.get('2382')!.adaptiveRsiUpper50,
+    })
+    assert.equal(zeroSnap.obvTemperature60, 3)
+    assert.equal(zeroSnap.obvTemperatureDelta, 3)
+    assert.equal(zeroSnap.adaptiveRsiState, 'overbought')
   } finally {
     db.close()
   }

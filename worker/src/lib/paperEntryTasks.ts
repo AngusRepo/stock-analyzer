@@ -221,8 +221,8 @@ export async function batchGetIntradayTechnicalBaselines(
       const symbol = byId.get(Number(row.stock_id))
       if (!symbol || out.has(symbol)) continue
       out.set(symbol, {
-        obvTemperature60: finiteNumber(row.obvTemperature60),
-        adaptiveRsiUpper50: finiteNumber(row.adaptiveRsiUpper50),
+        obvTemperature60: row.obvTemperature60 == null ? null : finiteNumber(row.obvTemperature60),
+        adaptiveRsiUpper50: row.adaptiveRsiUpper50 == null ? null : finiteNumber(row.adaptiveRsiUpper50),
       })
     }
   }

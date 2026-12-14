@@ -1,0 +1,2093 @@
+{
+  "schema_version": "cloudsql-s0-3-trigger-error-contract-v1",
+  "git_rev": "c655b4b6",
+  "summary": {
+    "domains": [
+      "learning",
+      "market",
+      "paper",
+      "ops",
+      "core",
+      "execution",
+      "research"
+    ],
+    "total_triggers": 167,
+    "total_trigger_tables": 67,
+    "distinct_error_messages": 48,
+    "domain_message_pairs": 55,
+    "messages_with_code_match_sites": 12,
+    "global_sqlite_constraint_match_sites": 1
+  },
+  "d1_surface_formats": {
+    "worker": {
+      "template": "D1_ERROR: {message}: SQLITE_CONSTRAINT",
+      "status": "【已證實】",
+      "repro": "wrangler d1 execute --local v4.100.0 -> `<message>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`"
+    },
+    "controller": {
+      "template": "D1 request unsuccessful: [{{\"code\":7500,\"message\":\"{message}: SQLITE_CONSTRAINT\"}}]",
+      "status": "【已證實-fixture / 待證實-遠端trigger前綴】",
+      "repro": "ml-controller/services/d1_client.py:271 & ml-controller/tests/test_premarket_pipeline.py:286"
+    }
+  },
+  "global_constraint_match_sites": [
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "line": 452,
+      "surface": "worker",
+      "match_kind": "regex",
+      "pattern": "SQLITE_CONSTRAINT|constraint failed",
+      "flags": "i",
+      "snippet": "[/SQLITE_CONSTRAINT|constraint failed/i, 'd1_constraint'],"
+    }
+  ],
+  "contracts": [
+    {
+      "domain": "core",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "core_retention_releases_v1",
+          "trigger_name": "core_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "core_retention_releases_v1",
+          "trigger_name": "core_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "core_retention_releases_v1",
+          "trigger_name": "core_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "core",
+      "message": "stocks_listing_capture_conflict",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "stocks",
+          "trigger_name": "stocks_listing_capture_conflict",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "listing_observed_at",
+            "listing_checksum"
+          ],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "tools/finlab_v4_remote_backfill.py",
+          "line": 4488,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "stocks_listing_capture_conflict",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "triggers = d1_query(\"SELECT sql FROM sqlite_master WHERE type='trigger' AND name='stocks_listing_capture_conflict'\", domain='core')"
+        },
+        {
+          "file": "tools/finlab_v4_remote_backfill.py",
+          "line": 4494,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "stocks_listing_capture_conflict",
+          "flags": "",
+          "purpose": "schema_trigger_audit",
+          "snippet": "\"raise(abort,'stocks_listing_capture_conflict')\","
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: stocks_listing_capture_conflict: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"stocks_listing_capture_conflict: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "execution",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "execution_retention_releases_v1",
+          "trigger_name": "execution_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "execution_retention_releases_v1",
+          "trigger_name": "execution_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "execution_retention_releases_v1",
+          "trigger_name": "execution_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "ipo_batch_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "ipo_shadow_batches_v1",
+          "trigger_name": "ipo_batch_immutable",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: ipo_batch_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"ipo_batch_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "ipo_candidate_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "ipo_shadow_candidates_v1",
+          "trigger_name": "ipo_candidate_immutable",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: ipo_candidate_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"ipo_candidate_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "ipo_evaluation_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "ipo_shadow_daily_evaluations_v1",
+          "trigger_name": "ipo_evaluation_immutable",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: ipo_evaluation_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"ipo_evaluation_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "ipo_prediction_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "ipo_shadow_predictions_v1",
+          "trigger_name": "ipo_prediction_immutable",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: ipo_prediction_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"ipo_prediction_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "l4_opb_arm_replay_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "l4_opb_arm_replay_v1",
+          "trigger_name": "l4_opb_arm_replay_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: l4_opb_arm_replay_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"l4_opb_arm_replay_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "l4_opb_arm_replay_runs_v1_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "l4_opb_arm_replay_runs_v1",
+          "trigger_name": "l4_opb_arm_replay_runs_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: l4_opb_arm_replay_runs_v1_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"l4_opb_arm_replay_runs_v1_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "l4_opb_arm_replay_v2_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "l4_opb_arm_replay_v2",
+          "trigger_name": "l4_opb_arm_replay_v2_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: l4_opb_arm_replay_v2_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"l4_opb_arm_replay_v2_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "l4_opb_arm_replay_verdicts_v1_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "l4_opb_arm_replay_verdicts_v1",
+          "trigger_name": "l4_opb_arm_replay_verdicts_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: l4_opb_arm_replay_verdicts_v1_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"l4_opb_arm_replay_verdicts_v1_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "nav_assessment_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_assessment_reservations_v1",
+          "trigger_name": "nav_assessment_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_assessment_reservations_v1",
+          "trigger_name": "nav_assessment_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_assessment_reservations_v1",
+          "trigger_name": "nav_assessment_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_sequential_state.py",
+          "line": 54,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "nav_assessment_immutable",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "(tables[1], 'nav_assessment', 'nav_assessment_immutable')):"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: nav_assessment_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"nav_assessment_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "nav_nomination_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_nominations_v1",
+          "trigger_name": "nav_nomination_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_nominations_v1",
+          "trigger_name": "nav_nomination_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_nominations_v1",
+          "trigger_name": "nav_nomination_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_sequential_state.py",
+          "line": 53,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "nav_nomination_immutable",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "for table, stem, reason in ((tables[0], 'nav_nomination', 'nav_nomination_immutable'),"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: nav_nomination_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"nav_nomination_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "nav_review_part_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_review_parts_v1",
+          "trigger_name": "nav_review_part_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_review_parts_v1",
+          "trigger_name": "nav_review_part_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_review_parts_v1",
+          "trigger_name": "nav_review_part_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 43,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "nav_review_part_immutable",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "stem, reason = ('nav_review_record', 'nav_review_record_immutable') if table == RECORDS else ('nav_review_part', 'nav_review_part_immutable')"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: nav_review_part_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"nav_review_part_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "nav_review_record_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_review_records_v1",
+          "trigger_name": "nav_review_record_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_review_records_v1",
+          "trigger_name": "nav_review_record_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_review_records_v1",
+          "trigger_name": "nav_review_record_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 43,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "nav_review_record_immutable",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "stem, reason = ('nav_review_record', 'nav_review_record_immutable') if table == RECORDS else ('nav_review_part', 'nav_review_part_immutable')"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: nav_review_record_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"nav_review_record_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_native_immutable_prestart",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_native_prestart_successions_v1",
+          "trigger_name": "paired_native_prestart_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_native_prestart_successions_v1",
+          "trigger_name": "paired_native_prestart_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_native_prestart_successions_v1",
+          "trigger_name": "paired_native_prestart_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_native_prestart.py",
+          "line": 32,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "paired_native_immutable_prestart",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "or 'paired_native_immutable_prestart' not in sql):"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: paired_native_immutable_prestart: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_native_immutable_prestart: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_hot_copy_retired",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_frozen_parts_v1",
+          "trigger_name": "paired_nav_parts_retired_no_insert",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_hot_copy_retired: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_hot_copy_retired: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_hot_release_proof_missing",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_hot_releases_v1",
+          "trigger_name": "paired_nav_hot_release_proof",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_hot_release_proof_missing: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_hot_release_proof_missing: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_cold",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_cold_objects_v1",
+          "trigger_name": "paired_nav_cold_objects_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_cold_objects_v1",
+          "trigger_name": "paired_nav_cold_objects_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_cold_objects_v1",
+          "trigger_name": "paired_nav_cold_objects_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_cold_views_v1",
+          "trigger_name": "paired_nav_cold_views_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_cold_views_v1",
+          "trigger_name": "paired_nav_cold_views_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_cold_views_v1",
+          "trigger_name": "paired_nav_cold_views_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_hot_releases_v1",
+          "trigger_name": "paired_nav_hot_releases_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_hot_releases_v1",
+          "trigger_name": "paired_nav_hot_releases_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_hot_releases_v1",
+          "trigger_name": "paired_nav_hot_releases_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_cold: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_cold: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_journal",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_daily_journal_v1",
+          "trigger_name": "paired_nav_journal_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_daily_journal_v1",
+          "trigger_name": "paired_nav_journal_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_daily_journal_v1",
+          "trigger_name": "paired_nav_journal_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_schema.py",
+          "line": 36,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "paired_nav_immutable_journal",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "('paired_nav_journal', names[2], 'paired_nav_immutable_journal'),"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_journal: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_journal: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_lifecycle",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_lifecycle_closures_v1",
+          "trigger_name": "paired_nav_lifecycle_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_lifecycle_closures_v1",
+          "trigger_name": "paired_nav_lifecycle_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_lifecycle_closures_v1",
+          "trigger_name": "paired_nav_lifecycle_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_lifecycle.py",
+          "line": 24,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "paired_nav_immutable_lifecycle",
+          "flags": "",
+          "purpose": "schema_trigger_audit",
+          "snippet": "or not re.search(r\"RAISE\\s*\\(\\s*ABORT\\s*,\\s*'paired_nav_immutable_lifecycle'\\s*\\)\", sql, re.I)"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_lifecycle: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_lifecycle: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_manifest",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_frozen_manifests_v1",
+          "trigger_name": "paired_nav_manifest_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_frozen_manifests_v1",
+          "trigger_name": "paired_nav_manifest_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_frozen_manifests_v1",
+          "trigger_name": "paired_nav_manifest_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_schema.py",
+          "line": 35,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "paired_nav_immutable_manifest",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "('paired_nav_manifest', names[1], 'paired_nav_immutable_manifest'),"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_manifest: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_manifest: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_orphan_archive",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_orphan_archives_v1",
+          "trigger_name": "paired_nav_orphan_archive_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_orphan_archives_v1",
+          "trigger_name": "paired_nav_orphan_archive_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_orphan_archives_v1",
+          "trigger_name": "paired_nav_orphan_archive_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_orphan_archive: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_orphan_archive: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_part",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_frozen_parts_v1",
+          "trigger_name": "paired_nav_parts_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_frozen_parts_v1",
+          "trigger_name": "paired_nav_parts_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_frozen_parts_v1",
+          "trigger_name": "paired_nav_parts_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/paired_nav_schema.py",
+          "line": 34,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "paired_nav_immutable_part",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "snippet": "('paired_nav_parts', names[0], 'paired_nav_immutable_part'),"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_part: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_part: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_immutable_unobserved",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_unobserved_pairs_v1",
+          "trigger_name": "paired_nav_unobserved_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paired_nav_unobserved_pairs_v1",
+          "trigger_name": "paired_nav_unobserved_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paired_nav_unobserved_pairs_v1",
+          "trigger_name": "paired_nav_unobserved_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_immutable_unobserved: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_immutable_unobserved: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_orphan_cannot_become_snapshot",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_frozen_manifests_v1",
+          "trigger_name": "paired_nav_orphan_retired_no_manifest",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_orphan_cannot_become_snapshot: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_orphan_cannot_become_snapshot: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_orphan_retired",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_frozen_parts_v1",
+          "trigger_name": "paired_nav_orphan_retired_no_part",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_orphan_retired: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_orphan_retired: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "paired_nav_orphan_source_changed",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paired_nav_orphan_archives_v1",
+          "trigger_name": "paired_nav_orphan_archive_guard",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: paired_nav_orphan_source_changed: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"paired_nav_orphan_source_changed: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_date_floor_monotonic",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "learning_retention_releases_v1",
+          "trigger_name": "learning_release_floor_marker_price_horizon_v2",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "learning_retention_releases_v1",
+          "trigger_name": "learning_release_floor_marker_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_date_floor_monotonic: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_date_floor_monotonic: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_decision_log_released_date",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "strategy_decision_log",
+          "trigger_name": "strategy_decision_log_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "strategy_decision_log",
+          "trigger_name": "strategy_decision_log_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_decision_log_released_date: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_decision_log_released_date: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_price_horizon_labels_v2_released_date",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "price_horizon_labels_v2",
+          "trigger_name": "price_horizon_labels_v2_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "price_horizon_labels_v2",
+          "trigger_name": "price_horizon_labels_v2_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "price_date"
+          ],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_price_horizon_labels_v2_released_date: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_price_horizon_labels_v2_released_date: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "learning_retention_releases_v1",
+          "trigger_name": "learning_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "learning_retention_releases_v1",
+          "trigger_name": "learning_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "learning_retention_releases_v1",
+          "trigger_name": "learning_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_s12_replay_archived_key",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_replay_trade_outcomes",
+          "trigger_name": "s12_replay_cold_key_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "s12_replay_trade_outcomes",
+          "trigger_name": "s12_replay_cold_key_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_s12_replay_archived_key: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_s12_replay_archived_key: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "retention_s12_replay_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_replay_cold_batches_v1",
+          "trigger_name": "s12_replay_cold_batches_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_replay_cold_batches_v1",
+          "trigger_name": "s12_replay_cold_batches_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "s12_replay_cold_batches_v1",
+          "trigger_name": "s12_replay_cold_batches_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_replay_cold_identities_v1",
+          "trigger_name": "s12_replay_cold_identities_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_replay_cold_identities_v1",
+          "trigger_name": "s12_replay_cold_identities_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "s12_replay_cold_identities_v1",
+          "trigger_name": "s12_replay_cold_identities_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_replay_cold_rewards_v1",
+          "trigger_name": "s12_replay_cold_rewards_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_replay_cold_rewards_v1",
+          "trigger_name": "s12_replay_cold_rewards_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "s12_replay_cold_rewards_v1",
+          "trigger_name": "s12_replay_cold_rewards_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_s12_replay_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_s12_replay_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "s12_calibration_frozen_identity",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_calibration_work_v1",
+          "trigger_name": "s12_calibration_work_identity_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "s12_calibration_work_v1",
+          "trigger_name": "s12_calibration_work_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_identity: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"s12_calibration_frozen_identity: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "s12_calibration_frozen_lifecycle",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_calibration_work_lifecycle_v1",
+          "trigger_name": "s12_calibration_work_lifecycle_immutable_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_calibration_work_lifecycle_v1",
+          "trigger_name": "s12_calibration_work_lifecycle_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_lifecycle: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"s12_calibration_frozen_lifecycle: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "s12_calibration_frozen_row",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_calibration_work_rows_v1",
+          "trigger_name": "s12_calibration_work_rows_immutable_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "s12_calibration_work_rows_v1",
+          "trigger_name": "s12_calibration_work_rows_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_row: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"s12_calibration_frozen_row: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "s12_calibration_work_receipt_required",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "s12_calibration_work_v1",
+          "trigger_name": "s12_calibration_work_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: s12_calibration_work_receipt_required: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"s12_calibration_work_receipt_required: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "strategy_atomic_nav_immutable_receipt",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "strategy_atomic_nav_adoptions_v1",
+          "trigger_name": "strategy_atomic_nav_adoptions_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "strategy_atomic_nav_adoptions_v1",
+          "trigger_name": "strategy_atomic_nav_adoptions_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "strategy_atomic_nav_adoptions_v1",
+          "trigger_name": "strategy_atomic_nav_adoptions_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: strategy_atomic_nav_immutable_receipt: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"strategy_atomic_nav_immutable_receipt: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "strategy_marginal_edge_nav_only_publication",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "strategy_marginal_edge_head_v4",
+          "trigger_name": "strategy_marginal_edge_nav_only_head_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "strategy_marginal_edge_head_v4",
+          "trigger_name": "strategy_marginal_edge_nav_only_head_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: strategy_marginal_edge_nav_only_publication: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"strategy_marginal_edge_nav_only_publication: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "strategy_replacement_authority_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "strategy_replacement_authority_v1",
+          "trigger_name": "strategy_replacement_authority_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "strategy_replacement_authority_v1",
+          "trigger_name": "strategy_replacement_authority_no_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: strategy_replacement_authority_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"strategy_replacement_authority_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "learning",
+      "message": "strategy_route_nav_only_publication",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "strategy_route_calibration_head_v1",
+          "trigger_name": "strategy_route_nav_only_head_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "strategy_route_calibration_head_v1",
+          "trigger_name": "strategy_route_nav_only_head_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: strategy_route_nav_only_publication: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"strategy_route_nav_only_publication: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "market",
+      "message": "finlab_source_session_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "finlab_source_sessions_v1",
+          "trigger_name": "finlab_source_session_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: finlab_source_session_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"finlab_source_session_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "market",
+      "message": "retention_date_floor_monotonic",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "market_retention_releases_v1",
+          "trigger_name": "market_release_floor_marker_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_date_floor_monotonic: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_date_floor_monotonic: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "market",
+      "message": "retention_market_released_date",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "canonical_broker_rank_daily",
+          "trigger_name": "canonical_broker_rank_daily_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "canonical_broker_rank_daily",
+          "trigger_name": "canonical_broker_rank_daily_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "canonical_futures_daily",
+          "trigger_name": "canonical_futures_daily_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "canonical_futures_daily",
+          "trigger_name": "canonical_futures_daily_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "canonical_institutional_amount_daily",
+          "trigger_name": "canonical_institutional_amount_daily_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "canonical_institutional_amount_daily",
+          "trigger_name": "canonical_institutional_amount_daily_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "canonical_regime_context_daily",
+          "trigger_name": "canonical_regime_context_biz_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "canonical_regime_context_daily",
+          "trigger_name": "canonical_regime_context_biz_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "canonical_regime_context_daily",
+          "trigger_name": "canonical_regime_context_daily_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "canonical_regime_context_daily",
+          "trigger_name": "canonical_regime_context_daily_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "sector_flow",
+          "trigger_name": "sector_flow_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "sector_flow",
+          "trigger_name": "sector_flow_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "sector_flow_stocks",
+          "trigger_name": "sector_flow_stocks_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "sector_flow_stocks",
+          "trigger_name": "sector_flow_stocks_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "stock_theme_features",
+          "trigger_name": "stock_theme_features_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "stock_theme_features",
+          "trigger_name": "stock_theme_features_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        },
+        {
+          "table": "theme_signals",
+          "trigger_name": "theme_signals_released_date_insert_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "theme_signals",
+          "trigger_name": "theme_signals_released_date_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [
+            "date"
+          ],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_market_released_date: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_market_released_date: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "market",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "market_retention_releases_v1",
+          "trigger_name": "market_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "market_retention_releases_v1",
+          "trigger_name": "market_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "market_retention_releases_v1",
+          "trigger_name": "market_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "market",
+      "message": "sector_flow_pit_generation_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "sector_flow_pit_generations_v1",
+          "trigger_name": "sector_flow_pit_generation_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: sector_flow_pit_generation_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"sector_flow_pit_generation_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "ops",
+      "message": "artifact_delete_claim_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "artifact_deletion_claims_v1",
+          "trigger_name": "artifact_delete_claim_no_delete_v1",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "artifact_deletion_claims_v1",
+          "trigger_name": "artifact_delete_claim_no_replace_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "artifact_deletion_claims_v1",
+          "trigger_name": "artifact_delete_identity_frozen_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: artifact_delete_claim_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"artifact_delete_claim_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "ops",
+      "message": "artifact_delete_in_progress_or_done",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "artifact_hard_references",
+          "trigger_name": "artifact_delete_new_reference_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "artifact_hard_references",
+          "trigger_name": "artifact_delete_reactivate_reference_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "run_artifacts",
+          "trigger_name": "artifact_delete_no_republish_v1",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "run_artifacts",
+          "trigger_name": "artifact_delete_protected_update_v1",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": true
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "worker/src/lib/artifactLifecycle.ts",
+          "line": 178,
+          "surface": "worker",
+          "match_kind": "substring",
+          "pattern": "artifact_delete_in_progress_or_done",
+          "flags": "",
+          "purpose": "application_throw_same_code",
+          "snippet": "if (deletion) throw new Error('artifact_delete_in_progress_or_done')"
+        },
+        {
+          "file": "worker/src/lib/marketScreener.ts",
+          "line": 456,
+          "surface": "worker",
+          "match_kind": "regex",
+          "pattern": "artifact_r2_binding_missing|artifact_delete_in_progress_or_done",
+          "flags": "",
+          "purpose": "runtime_error_catch",
+          "snippet": "[/artifact_r2_binding_missing|artifact_delete_in_progress_or_done/, 'evidence_artifact_unavailable'],"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: artifact_delete_in_progress_or_done: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"artifact_delete_in_progress_or_done: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "ops",
+      "message": "finlab_materialization_receipt_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "finlab_materialization_receipts_v1",
+          "trigger_name": "finlab_materialization_receipt_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: finlab_materialization_receipt_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"finlab_materialization_receipt_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "ops",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "ops_retention_releases_v1",
+          "trigger_name": "ops_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "ops_retention_releases_v1",
+          "trigger_name": "ops_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "ops_retention_releases_v1",
+          "trigger_name": "ops_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "paper",
+      "message": "p5_rearm_audit_is_append_only",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paper_p5_rearms_v1",
+          "trigger_name": "p5_rearms_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paper_p5_rearms_v1",
+          "trigger_name": "p5_rearms_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: p5_rearm_audit_is_append_only: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"p5_rearm_audit_is_append_only: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "paper",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "paper_retention_releases_v1",
+          "trigger_name": "paper_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "paper_retention_releases_v1",
+          "trigger_name": "paper_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "paper_retention_releases_v1",
+          "trigger_name": "paper_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "research",
+      "message": "research_ledger_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "research_trial_observations_v1",
+          "trigger_name": "research_trial_observations_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_trial_observations_v1",
+          "trigger_name": "research_trial_observations_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "research_trial_observations_v1",
+          "trigger_name": "research_trial_observations_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_trial_runs_v1",
+          "trigger_name": "research_trial_runs_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_trial_runs_v1",
+          "trigger_name": "research_trial_runs_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "research_trial_runs_v1",
+          "trigger_name": "research_trial_runs_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_trial_sources_v1",
+          "trigger_name": "research_trial_sources_v1_no_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_trial_sources_v1",
+          "trigger_name": "research_trial_sources_v1_no_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "research_trial_sources_v1",
+          "trigger_name": "research_trial_sources_v1_no_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [
+        {
+          "file": "ml-controller/services/research_trial_ledger.py",
+          "line": 41,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "research_ledger_immutable",
+          "flags": "",
+          "purpose": "schema_trigger_audit",
+          "snippet": "if not re.search(r'BEFORE\\s+'+operation+r'\\s+ON\\s+'+table,sql,re.I) or 'research_ledger_immutable' not in sql:"
+        },
+        {
+          "file": "ml-controller/services/research_trial_ledger.py",
+          "line": 42,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "research_ledger_immutable",
+          "flags": "",
+          "purpose": "schema_trigger_audit",
+          "snippet": "raise RuntimeError('research_ledger_immutable_schema_missing')"
+        }
+      ],
+      "d1_worker_actual_format": "D1_ERROR: research_ledger_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"research_ledger_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    },
+    {
+      "domain": "research",
+      "message": "retention_release_immutable",
+      "pg_sqlstate": "P0001",
+      "source_triggers": [
+        {
+          "table": "research_retention_releases_v1",
+          "trigger_name": "research_retention_releases_v1_immutable_delete",
+          "timing": "BEFORE",
+          "event": "DELETE",
+          "update_of": [],
+          "has_when": false
+        },
+        {
+          "table": "research_retention_releases_v1",
+          "trigger_name": "research_retention_releases_v1_immutable_replace",
+          "timing": "BEFORE",
+          "event": "INSERT",
+          "update_of": [],
+          "has_when": true
+        },
+        {
+          "table": "research_retention_releases_v1",
+          "trigger_name": "research_retention_releases_v1_immutable_update",
+          "timing": "BEFORE",
+          "event": "UPDATE",
+          "update_of": [],
+          "has_when": false
+        }
+      ],
+      "code_match_sites": [],
+      "d1_worker_actual_format": "D1_ERROR: retention_release_immutable: SQLITE_CONSTRAINT",
+      "d1_worker_format_evidence": "【已證實】wrangler d1 execute --local (v4.100.0): `<msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`",
+      "d1_rest_controller_format": "D1 request unsuccessful: [{\"code\":7500,\"message\":\"retention_release_immutable: SQLITE_CONSTRAINT\"}]",
+      "d1_rest_controller_format_evidence": "【已證實-fixture / 待證實-遠端trigger前綴】ml-controller/services/d1_client.py:271 + ml-controller/tests/test_premarket_pipeline.py:286 confirm `D1 request unsuccessful: [{\"code\":7500,\"message\":\"SQLITE_CONSTRAINT\"}]`; remote D1 REST trigger message prefix tagged 【待證實】 until live remote D1 REST probe."
+    }
+  ]
+}

@@ -1254,6 +1254,17 @@ async function handleSchedulerCallback(c: any) {
           businessDate: callbackRunDate, runId: callbackRunId, l1EmptyReason: body.l1_empty_reason,
         })
       }
+      if (body.status === 'success' && body.l4_beta_reference != null) {
+        try {
+          const { sendL4BetaReferenceAlertIfNeeded } = await import('../lib/l4BetaReferenceAlert')
+          await sendL4BetaReferenceAlertIfNeeded(c.env, callbackRunDate, body.l4_beta_reference)
+        } catch (error) {
+          console.warn(
+            '[adminControlRoutes] l4_beta_reference alert failed (non-fatal):',
+            error instanceof Error ? error.name : typeof error,
+          )
+        }
+      }
     } else {
       const stageName = body.task === 'verify-v2' ? 'verify_v2' : 'post_pipeline_chain'
       const stage = await databaseForDataDomain(c.env, 'ops').prepare(`

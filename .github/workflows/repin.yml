@@ -55,9 +55,17 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -e
-          # Fetch the PR commit into a separate worktree (pr/) read only as data.
+          # Fetch the PR commit into a separate worktree (pr/) read only as data, refusing any symlink or pre-existing node_modules (CR r2 N1).
           git -C main fetch --no-tags origin "$HEAD_SHA"
           git -C main worktree add --detach ../pr "$HEAD_SHA"
+          if [ -n "$(git -C pr ls-files -s | awk '$1=="120000"')" ]; then
+            echo "pr_symlink_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
+            exit 1
+          fi
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -177,11 +185,17 @@ jobs:
 
       - name: Fetch PR head and verify unchanged
         env:
-          HEAD_SHA: ${{ needs.detect.outputs.head_sha }}
-          HEAD_BRANCH: ${{ needs.detect.outputs.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -e
-          # Ensure the PR branch has not advanced since detect ran.
+          # S1: bind head_sha/head_branch directly from workflow_run event (not detect outputs), refuse default_branch,
+          # verify branch unchanged, and refuse any tracked symlink or pre-existing node_modules (CR r2 N1).
+          if [ -z "$HEAD_BRANCH" ] || [ "$HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            echo "pr_head_branch_is_default_branch" >&2
+            exit 1
+          fi
           remote_head="$(git -C main ls-remote origin "refs/heads/${HEAD_BRANCH}" | cut -f1)"
           if [ "$remote_head" != "$HEAD_SHA" ]; then
             echo "pr_head_moved_rerun" >&2
@@ -189,6 +203,14 @@ jobs:
           fi
           git -C main fetch --no-tags origin "$HEAD_SHA"
           git -C main worktree add --detach ../pr "$HEAD_SHA"
+          if [ -n "$(git -C pr ls-files -s | awk '$1=="120000"')" ]; then
+            echo "pr_symlink_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
+            exit 1
+          fi
 
       - name: Setup Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -210,10 +232,14 @@ jobs:
       - name: Install PR worker deps inside unprivileged sandbox uid (no tokens)
         run: |
           set -e
-          # F1: refuse any PR .npmrc, run npm ci under repin-sandbox with clean env -i (no OIDC/GH/GCP tokens),
-          # then kill all repin-sandbox processes and verify zero leftovers before GCP auth.
+          # F1 + N1: refuse any PR .npmrc or pre-existing node_modules, use chown -h/-hR only, run npm ci under
+          # repin-sandbox with clean env -i (no OIDC/GH/GCP tokens), then kill all repin-sandbox processes before auth.
           if [ -e pr/.npmrc ] || [ -L pr/.npmrc ] || [ -e pr/worker/.npmrc ] || [ -L pr/worker/.npmrc ]; then
             echo "pr_npmrc_forbidden" >&2
+            exit 1
+          fi
+          if [ -e pr/worker/node_modules ] || [ -L pr/worker/node_modules ]; then
+            echo "pr_node_modules_forbidden" >&2
             exit 1
           fi
           id -u repin-sandbox >/dev/null 2>&1 || sudo useradd -M -r repin-sandbox
@@ -221,11 +247,11 @@ jobs:
           mkdir -p "$npm_home" pr/worker/node_modules
           chmod 755 "$RUNNER_TEMP" pr pr/worker "$npm_home"
           runner_owner="$(id -u):$(id -g)"
-          sudo chown repin-sandbox:repin-sandbox "$npm_home" pr/worker pr/worker/node_modules
+          sudo chown -h repin-sandbox:repin-sandbox "$npm_home" pr/worker pr/worker/node_modules
           cleanup_npm_sandbox() {
             sudo pkill -KILL -u repin-sandbox >/dev/null 2>&1 || true
-            sudo chown -R "$runner_owner" pr/worker/node_modules || true
-            sudo chown "$runner_owner" pr/worker || true
+            sudo chown -hR "$runner_owner" pr/worker/node_modules || true
+            sudo chown -h "$runner_owner" pr/worker || true
           }
           trap cleanup_npm_sandbox EXIT
           npm_bin="$(command -v npm)"
@@ -241,8 +267,9 @@ jobs:
       - name: Sandbox isolation selftest
         run: |
           set -e
-          # Verify network/IP/UDP/resolved IPC block, 0600 cred isolation, /proc environ isolation, and env allowlist.
-          "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py selftest --main main
+          # Verify network/IP/UDP/resolved IPC block, 0600 cred isolation, /proc environ isolation,
+          # env allowlist, and read-only host path write-probe (main/.git/hooks, main/ci, venv).
+          "$RUNNER_TEMP/venv/bin/python" main/ci/repin_snapshot.py selftest --main main --venv "$RUNNER_TEMP/venv"
 
       - name: Authenticate read-only GCP service account
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
@@ -338,17 +365,24 @@ jobs:
         env:
           PUSH_PAT: ${{ steps.sm_push.outputs.push_pat }}
           COMMIT_SHA: ${{ steps.repin_run.outputs.commit_sha }}
-          HEAD_BRANCH: ${{ needs.detect.outputs.head_branch }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -e
-          # F3: pass PAT via GIT_CONFIG env (http.extraheader), never in URL/argv; fast-forward push only.
+          # F3 + N1 + S1: disable hooks, strip env secrets, refuse default_branch, pass PAT via GIT_CONFIG extraheader, fast-forward only.
+          if [ -z "$HEAD_BRANCH" ] || [ "$HEAD_BRANCH" = "$DEFAULT_BRANCH" ]; then
+            echo "pr_head_branch_is_default_branch" >&2
+            exit 1
+          fi
           basic_auth="$(printf 'x-access-token:%s' "$PUSH_PAT" | base64 -w0)"
-          git -C pr config user.name "stockvision-repin-bot"
-          git -C pr config user.email "stockvision-repin-bot@users.noreply.github.com"
-          if ! GIT_CONFIG_COUNT=1 \
+          git_bin="$(command -v git)"
+          env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" "$git_bin" -c core.hooksPath=/dev/null -C pr config user.name "stockvision-repin-bot"
+          env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" "$git_bin" -c core.hooksPath=/dev/null -C pr config user.email "stockvision-repin-bot@users.noreply.github.com"
+          if ! env -i PATH="/usr/local/bin:/usr/bin:/bin" HOME="$HOME" \
+               GIT_CONFIG_COUNT=1 \
                GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}" \
-               git -C pr push "https://github.com/${GITHUB_REPOSITORY}.git" "${COMMIT_SHA}:refs/heads/${HEAD_BRANCH}"; then
+               "$git_bin" -c core.hooksPath=/dev/null -C pr push "https://github.com/${GITHUB_REPOSITORY}.git" "${COMMIT_SHA}:refs/heads/${HEAD_BRANCH}"; then
             echo "pr_head_moved_rerun" >&2
             exit 1
           fi

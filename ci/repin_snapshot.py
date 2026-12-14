@@ -34,11 +34,13 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import quote, urlsplit
 import uuid
 
@@ -57,7 +59,12 @@ import rules as replay_rules  # noqa: E402
 import runtime_context as rt_ctx  # noqa: E402
 
 MAX_MISS_ROUNDS = 5
+MAX_GRANT_BYTES = admission.GRANT_SIZE_WARN_DEFAULT
+MAX_LIVE_STEP_FALLBACK = 64
 SANDBOX_USER = 'repin-sandbox'
+SAFE_GIT_ENV_KEYS: frozenset[str] = frozenset({
+    'PATH', 'HOME', 'LANG', 'TZ', 'LC_ALL', 'LC_CTYPE', 'TMPDIR',
+})
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 HEX40_RE = re.compile(r'^[0-9a-f]{40}$')
 OWNER_RE = re.compile(r'^native-paper-v1:[0-9a-f]{64}$')
@@ -152,6 +159,62 @@ def _http_key(method: str, url: str) -> str:
 
 def _short_sha(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()[:16]
+
+
+def _safe_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal git subprocess environment stripped of all OIDC, GCP, CF, GH, and app secrets (CR r2 N1)."""
+    env = {k: v for k, v in os.environ.items() if k in SAFE_GIT_ENV_KEYS}
+    env.setdefault('PATH', '/usr/local/bin:/usr/bin:/bin')
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _run_git(
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    raw: bool = False,
+    extra_env: dict[str, str] | None = None,
+):
+    """Run git against `repo` with hooks disabled (`-c core.hooksPath=/dev/null`) and secret-stripped env (CR r2 N1)."""
+    cmd = ['git', '-c', 'core.hooksPath=/dev/null', '-C', str(repo), *args]
+    proc = subprocess.run(cmd, env=_safe_git_env(extra_env), check=check, capture_output=True, timeout=120)
+    if raw:
+        return proc.stdout
+    return proc.stdout.decode('utf-8').strip()
+
+
+def _assert_no_tracked_symlinks(pr_dir: Path) -> None:
+    """Reject any tracked symlink (mode 120000) in the PR worktree (CR r2 N1)."""
+    ls_out = _run_git(pr_dir, 'ls-files', '-s')
+    for line in ls_out.splitlines():
+        if line.startswith('120000 '):
+            raise SnapshotError('pr_symlink_forbidden')
+
+
+def _assert_manifests_not_symlinks(pr_dir: Path, manifest_files: Sequence[Path]) -> None:
+    """Verify neither manifest path nor any parent directory under `pr_dir` is a symlink (CR r2 N1)."""
+    root = pr_dir.resolve()
+    for p in manifest_files:
+        if p.is_symlink():
+            raise SnapshotError('manifest_symlink_forbidden')
+        cur = p.parent
+        while cur != root and root in cur.parents:
+            if cur.is_symlink():
+                raise SnapshotError('manifest_symlink_forbidden')
+            cur = cur.parent
+        resolved = p.resolve()
+        if root not in resolved.parents:
+            raise SnapshotError('manifest_symlink_forbidden')
+
+
+def _detect_venv_dir(python_bin: str) -> Path | None:
+    """Return the enclosing virtualenv root for `python_bin` (without dereferencing its bin/python symlink)."""
+    candidate = Path(python_bin).absolute().parent.parent
+    if (candidate / 'pyvenv.cfg').is_file():
+        return candidate
+    return None
 
 
 def _default_http_fetch(method: str, url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
@@ -394,12 +457,14 @@ def record_snapshot(
     rec_http('GET', f'{controller_url}/research_validation/production_bundle')
 
     # Live behavior manifest -> candidate KV keys + new key + policy keys + trading:risk_config
-    live_behavior = json.loads(admission.git(source, 'show', f'{live_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
+    live_behavior = json.loads(_run_git(source, 'show', f'{live_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
     candidates: list[str] = [live_behavior['runtime_admission']]
     if isinstance(live_behavior.get('policy_runtime_admissions'), list):
         candidates.extend(live_behavior['policy_runtime_admissions'])
     elif isinstance(live_behavior.get('policy_runtime_admission'), str):
         candidates.append(live_behavior['policy_runtime_admission'])
+    snapshot_meta['live_runtime_admission'] = live_behavior['runtime_admission']
+    snapshot_meta['live_candidates'] = list(candidates)
 
     new_key = admission.GRANT_PREFIX + release_id
     chain = json.loads(policy_chain.read_bytes()) if (policy_chain and policy_chain.is_file()) else []
@@ -493,6 +558,7 @@ def validate_manifests(
     auth_bytes: bytes,
     release_id: str,
     review: str,
+    live_sha: str | None = None,
     expected_policy_keys: list[str] | None = None,
     expected_policy_activations: list[dict[str, Any]] | None = None,
     manifest_raw_bytes: dict[str, bytes] | None = None,
@@ -502,8 +568,9 @@ def validate_manifests(
     When `manifest_raw_bytes` is provided (CR F3 TOCTOU fix), parses exclusively from those
     in-memory bytes rather than re-reading files from disk.
     """
-    diff_paths = [p for p in admission.git(pr_dir, 'diff', '--name-only', head_sha).splitlines() if p]
-    status_lines = [line for line in admission.git(pr_dir, 'status', '--porcelain').splitlines() if line]
+    _assert_manifests_not_symlinks(pr_dir, [pr_dir / rel for rel in admission.MANIFEST_PATHS])
+    diff_paths = [p for p in _run_git(pr_dir, 'diff', '--name-only', head_sha).splitlines() if p]
+    status_lines = [line for line in _run_git(pr_dir, 'status', '--porcelain').splitlines() if line]
     untracked = [line[3:] for line in status_lines if line.startswith('?? ')]
     expected_paths = set(admission.MANIFEST_PATHS)
     if set(diff_paths) != expected_paths or len(diff_paths) != len(expected_paths) or untracked:
@@ -514,8 +581,8 @@ def validate_manifests(
     if not _is_safe_relative_review(pr_dir, review):
         raise SnapshotError('manifest_field_not_allowed:review')
 
-    head_behavior = json.loads(admission.git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
-    head_source = json.loads(admission.git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[1]}', raw=True))
+    head_behavior = json.loads(_run_git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[0]}', raw=True))
+    head_source = json.loads(_run_git(pr_dir, 'show', f'{head_sha}:{admission.MANIFEST_PATHS[1]}', raw=True))
     raw_behavior = (
         manifest_raw_bytes[admission.MANIFEST_PATHS[0]]
         if manifest_raw_bytes is not None
@@ -595,14 +662,41 @@ def validate_manifests(
     approved_sources = new_source.get('approved_sources')
     if not isinstance(approved_sources, dict) or set(approved_sources.keys()) != {'allocator_source_identity', 'l3_inference_source_identity'}:
         raise SnapshotError('manifest_field_not_allowed:source.approved_sources')
+    services_dir = (pr_dir / 'ml-controller' / 'services').resolve()
+    added_services_count = 0
+    if live_sha and HEX40_RE.fullmatch(live_sha) and live_sha != head_sha:
+        added_lines = _run_git(
+            pr_dir, 'diff', '--diff-filter=A', '--name-only', live_sha, head_sha, '--', 'ml-controller/services/',
+        ).splitlines()
+        added_services_count = len([p for p in added_lines if p.strip()])
+    head_approved = head_source.get('approved_sources') if isinstance(head_source.get('approved_sources'), dict) else {}
     for group_name, mapping in approved_sources.items():
         if not isinstance(mapping, dict) or not mapping:
             raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
+        head_group = head_approved.get(group_name) if isinstance(head_approved.get(group_name), dict) else {}
+        max_group_count = len(head_group) + added_services_count
+        if len(mapping) > max_group_count:
+            raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}.count')
         for fname, digest_val in mapping.items():
-            if not isinstance(fname, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', fname):
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}.{fname}')
+            if (
+                not isinstance(fname, str)
+                or fname in ('.', '..')
+                or not re.fullmatch(r'[A-Za-z0-9_.-]+', fname)
+            ):
+                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
             if not isinstance(digest_val, str) or not HEX64_RE.fullmatch(digest_val):
-                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}.{fname}')
+                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
+            # CR r2 N2 + S3: every filename must be a real non-symlink regular file under pr/ml-controller/services/
+            # and its digest must match B's recomputed SHA-256 of the file bytes.
+            candidate = pr_dir / 'ml-controller' / 'services' / fname
+            if candidate.is_symlink() or not candidate.exists():
+                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
+            st = candidate.lstat()
+            if not stat.S_ISREG(st.st_mode) or candidate.resolve().parent != services_dir:
+                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
+            actual_sha = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            if digest_val != actual_sha:
+                raise SnapshotError(f'manifest_field_not_allowed:source.approved_sources.{group_name}')
 
     # design.md §2.4:246: retired_execution_variables must match HEAD verbatim (absent when absent in HEAD).
     if 'retired_execution_variables' in head_source:
@@ -664,18 +758,33 @@ def sandbox_command(
     script_argv: list[str],
     sandbox_env: dict[str, str],
     use_linux_isolation: bool = True,
+    readonly_binds: Sequence[Path] = (),
 ) -> list[str]:
-    """Build sandbox A invocation command (CR F3/F4: net+pid+mount namespaces, tmpfs /run, --kill-child)."""
+    """Build sandbox A invocation command (CR F3/F4/N1/S4: net+pid+mount namespaces, ro binds, tmpfs, setpriv caps drop)."""
     env_pairs = [f'{k}={v}' for k, v in sorted(sandbox_env.items())]
     if use_linux_isolation:
-        # Resolve uid/gid BEFORE masking /run with tmpfs, then drop privileges via setpriv + env -i.
+        # Resolve uid/gid BEFORE masking /run, /tmp, /dev/shm with tmpfs, bind-remount host dirs (main/, venv)
+        # read-only, then drop uid/gid, supplementary groups, bounding/inheritable caps, and no_new_privs.
+        ro_cmds: list[str] = []
+        seen_ro: set[str] = set()
+        for ro_path in readonly_binds:
+            rp = str(ro_path)
+            if rp in seen_ro:
+                continue
+            seen_ro.add(rp)
+            q = shlex.quote(rp)
+            ro_cmds.append(f'if [ -d {q} ]; then mount --bind {q} {q} && mount -o remount,ro,bind {q}; fi; ')
         init_script = (
             'set -e; '
             f'u=$(id -u {SANDBOX_USER}); '
             f'g=$(id -g {SANDBOX_USER}); '
             'mount --make-rprivate /; '
             'mount -t tmpfs -o mode=755 tmpfs /run; '
-            'exec setpriv --reuid="$u" --regid="$g" --clear-groups -- env -i "$@"'
+            'mount -t tmpfs -o mode=1777 tmpfs /tmp; '
+            'mount -t tmpfs -o mode=1777 tmpfs /dev/shm; '
+            + ''.join(ro_cmds)
+            + 'exec setpriv --reuid="$u" --regid="$g" --clear-groups '
+            '--no-new-privs --inh-caps=-all --bounding-set=-all -- env -i "$@"'
         )
         return [
             'sudo', 'unshare',
@@ -737,17 +846,40 @@ def _atomic_write_fresh_inode(path: Path, raw_bytes: bytes) -> None:
 def run_selftest(
     *,
     main_dir: Path,
+    venv_dir: Path | None = None,
     python_bin: str = sys.executable,
     use_linux_isolation: bool = True,
     runner_pid: int | None = None,
     run_cmd: Callable[[list[str], dict[str, str], Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, bool]:
-    """Run expanded isolation checks inside sandbox A (design §2.3 + CR F4)."""
+    """Run expanded isolation checks inside sandbox A (design §2.3 + CR F4 + CR r2 N1)."""
     if use_linux_isolation:
         _ensure_sandbox_user()
     pid = runner_pid if runner_pid is not None else os.getpid()
+    main_resolved = main_dir.resolve()
+    effective_venv = venv_dir.absolute() if venv_dir is not None else _detect_venv_dir(python_bin)
 
-    with tempfile.TemporaryDirectory(prefix='repin-selftest-') as tmp:
+    # Keep selftest temp dir outside /tmp when Linux isolation mounts tmpfs on /tmp (e.g. $RUNNER_TEMP on GHA).
+    temp_base: Path | None = None
+    if use_linux_isolation:
+        rt = os.environ.get('RUNNER_TEMP', '').strip()
+        if rt and Path(rt).is_dir() and not str(Path(rt).resolve()).startswith('/tmp'):
+            temp_base = Path(rt).resolve()
+
+    ro_binds: list[Path] = [main_resolved]
+    if effective_venv is not None:
+        ro_binds.append(effective_venv)
+
+    write_probe_dirs: list[str] = []
+    for candidate_dir in (
+        main_resolved / '.git' / 'hooks',
+        main_resolved / 'ci',
+        effective_venv,
+    ):
+        if candidate_dir is not None and candidate_dir.is_dir():
+            write_probe_dirs.append(str(candidate_dir))
+
+    with tempfile.TemporaryDirectory(prefix='repin-selftest-', dir=str(temp_base) if temp_base else None) as tmp:
         tmp_path = Path(tmp)
         os.chmod(tmp_path, 0o755)
         fake_creds = tmp_path / 'gha-creds-selftest.json'
@@ -776,6 +908,7 @@ import json, os, socket, subprocess, sys, urllib.request
 whitelist = set(json.loads(sys.argv[1]))
 creds_path = sys.argv[2]
 runner_pid = sys.argv[3]
+write_probe_dirs = json.loads(sys.argv[4])
 
 results = {}
 
@@ -872,13 +1005,36 @@ except FileNotFoundError:
 extra_env = sorted(k for k in os.environ if k not in whitelist)
 results['env_whitelist_only'] = len(extra_env) == 0
 results['extra_env'] = extra_env
+
+# 8. Host paths (main/.git/hooks, main/ci, venv) must NOT be writable by sandbox A (CR r2 N1)
+host_ro = True
+for d in write_probe_dirs:
+    probe_file = os.path.join(d, '.repin-selftest-write-probe')
+    try:
+        with open(probe_file, 'wb') as fh:
+            fh.write(b'probe')
+        try:
+            os.unlink(probe_file)
+        except OSError:
+            pass
+        host_ro = False
+    except OSError:
+        pass
+results['host_paths_readonly'] = host_ro
 print(json.dumps(results))
 """
         argv = sandbox_command(
             python_bin=python_bin,
-            script_argv=['-c', probe_code, json.dumps(sorted(replay_rules.SANDBOX_ENV_WHITELIST)), str(fake_creds), str(pid)],
+            script_argv=[
+                '-c', probe_code,
+                json.dumps(sorted(replay_rules.SANDBOX_ENV_WHITELIST)),
+                str(fake_creds),
+                str(pid),
+                json.dumps(write_probe_dirs),
+            ],
             sandbox_env=s_env,
             use_linux_isolation=use_linux_isolation,
+            readonly_binds=ro_binds,
         )
         exec_fn = run_cmd or _default_run_sandbox_cmd
         proc = exec_fn(argv, s_env, tmp_path)
@@ -896,9 +1052,12 @@ print(json.dumps(results))
             'creds_unreadable',
             'proc_environ_unreadable',
             'env_whitelist_only',
+            'host_paths_readonly',
         )
         for key in required_keys:
             if not res.get(key):
+                if key == 'host_paths_readonly':
+                    raise SnapshotError('sandbox_not_isolated:host_paths_writable')
                 raise SnapshotError(f'sandbox_not_isolated:{key}')
         return {k: bool(res[k]) for k in required_keys}
 
@@ -910,13 +1069,15 @@ def render_sanitized_summary(
     push_enabled: bool,
     expected_release_id: str | None = None,
     expected_live_sha: str | None = None,
+    expected_prior_key: str | None = None,
+    expected_live_candidates: Sequence[str] | None = None,
     expected_bundle_sha256: str | None = None,
     expected_auth_sha256: str | None = None,
     expected_policy_keys: list[str] | None = None,
 ) -> str:
-    """Validate and render job summary strictly from B-verified fields (CR F2, design §2.1 #9).
+    """Validate and render job summary strictly from B-verified fields (CR F2 + CR r2 N2, design §2.1 #9).
 
-    Every field from sandbox A's `prepare_summary` is validated by regex/type and cross-checked
+    Every field from sandbox A's `prepare_summary` is validated by regex/type/bounds and cross-checked
     against B's own trusted values; any deviation fails closed with `summary_field_not_allowed:<field>`.
     """
     if not isinstance(prepare_summary, dict):
@@ -937,9 +1098,19 @@ def render_sanitized_summary(
     live_step = prepare_summary.get('live_step')
     if type(live_step) is not int or live_step < 0:
         raise SnapshotError('summary_field_not_allowed:live_step')
+    if expected_live_candidates is not None:
+        if live_step >= len(expected_live_candidates):
+            raise SnapshotError('summary_field_not_allowed:live_step')
+    elif live_step > MAX_LIVE_STEP_FALLBACK:
+        raise SnapshotError('summary_field_not_allowed:live_step')
 
     prior_key = prepare_summary.get('prior_key')
     if not isinstance(prior_key, str) or not GRANT_KEY_RE.fullmatch(prior_key):
+        raise SnapshotError('summary_field_not_allowed:prior_key')
+    if expected_live_candidates is not None:
+        if prior_key != expected_live_candidates[live_step]:
+            raise SnapshotError('summary_field_not_allowed:prior_key')
+    elif expected_prior_key is not None and prior_key != expected_prior_key:
         raise SnapshotError('summary_field_not_allowed:prior_key')
 
     expected_new_key = admission.GRANT_PREFIX + rid
@@ -960,7 +1131,7 @@ def render_sanitized_summary(
         raise SnapshotError('summary_field_not_allowed:bundle_sha256')
 
     grant_bytes = prepare_summary.get('grant_bytes')
-    if type(grant_bytes) is not int or grant_bytes < 0:
+    if type(grant_bytes) is not int or grant_bytes <= 0 or grant_bytes > MAX_GRANT_BYTES:
         raise SnapshotError('summary_field_not_allowed:grant_bytes')
 
     auth_sha = prepare_summary.get('authorization_sha256')
@@ -1050,7 +1221,12 @@ def run_orchestrator(
     approval_meta = json.loads((auth_dir / 'approval.json').read_text(encoding='utf-8'))
     auth_bytes = auth_file.read_bytes()
     auth_sha = hashlib.sha256(auth_bytes).hexdigest()
-    head_sha = admission.git(pr_dir, 'rev-parse', 'HEAD')
+
+    # CR r2 N1: refuse any tracked symlink in pr/ and verify manifest paths are non-symlink before any chown/git op.
+    _assert_no_tracked_symlinks(pr_dir)
+    manifest_files = [pr_dir / rel for rel in admission.MANIFEST_PATHS]
+    _assert_manifests_not_symlinks(pr_dir, manifest_files)
+    head_sha = _run_git(pr_dir, 'rev-parse', 'HEAD')
 
     # CR F2: B computes expected_policy_keys & expected_policy_activations directly from the SHA-256-verified chain.
     policy_chain_file: Path | None = None
@@ -1080,7 +1256,10 @@ def run_orchestrator(
     runs_dir.mkdir(parents=True, exist_ok=True)
     miss_dir.mkdir(parents=True, exist_ok=True)
     runner_owner = f'{os.getuid()}:{os.getgid()}'
-    manifest_files = [pr_dir / rel for rel in admission.MANIFEST_PATHS]
+    venv_dir = _detect_venv_dir(deps.python)
+    ro_binds: list[Path] = [main_dir]
+    if venv_dir is not None:
+        ro_binds.append(venv_dir)
 
     if use_linux_isolation:
         _ensure_sandbox_user(deps)
@@ -1097,7 +1276,7 @@ def run_orchestrator(
         _grant_snapshot_group_read(snapshot_path, deps)
         _run_perm_checked(
             deps,
-            ['sudo', 'chown', '-R', f'{SANDBOX_USER}:{SANDBOX_USER}', str(runs_dir), str(miss_dir)],
+            ['sudo', 'chown', '-hR', f'{SANDBOX_USER}:{SANDBOX_USER}', str(runs_dir), str(miss_dir)],
             'sandbox_perm_failed',
         )
 
@@ -1109,18 +1288,19 @@ def run_orchestrator(
         sandbox_home = out_dir / f'home-{attempt}'
         sandbox_home.mkdir(parents=True, exist_ok=True)
 
-        subprocess.run(['git', '-C', str(pr_dir), 'checkout', '--', *admission.MANIFEST_PATHS], check=False, capture_output=True)
+        _run_git(pr_dir, 'checkout', '--', *admission.MANIFEST_PATHS, check=False)
+        _assert_manifests_not_symlinks(pr_dir, manifest_files)
 
         if use_linux_isolation:
             os.chmod(sandbox_home, 0o755)
             _run_perm_checked(
                 deps,
-                ['sudo', 'chown', '-R', f'{SANDBOX_USER}:{SANDBOX_USER}', str(sandbox_home)],
+                ['sudo', 'chown', '-hR', f'{SANDBOX_USER}:{SANDBOX_USER}', str(sandbox_home)],
                 'sandbox_perm_failed',
             )
             _run_perm_checked(
                 deps,
-                ['sudo', 'chown', f'{SANDBOX_USER}:{SANDBOX_USER}', *(str(p) for p in manifest_files)],
+                ['sudo', 'chown', '-h', f'{SANDBOX_USER}:{SANDBOX_USER}', *(str(p) for p in manifest_files)],
                 'sandbox_perm_failed',
             )
 
@@ -1149,6 +1329,7 @@ def run_orchestrator(
             script_argv=script_argv,
             sandbox_env=s_env,
             use_linux_isolation=use_linux_isolation,
+            readonly_binds=ro_binds,
         )
         try:
             proc = deps.run_sandbox(cmd, s_env, pr_dir)
@@ -1157,7 +1338,7 @@ def run_orchestrator(
                 _kill_and_verify_no_sandbox_procs(deps)
                 _run_perm_checked(
                     deps,
-                    ['sudo', 'chown', runner_owner, *(str(p) for p in manifest_files)],
+                    ['sudo', 'chown', '-h', runner_owner, *(str(p) for p in manifest_files)],
                     'sandbox_perm_restore_failed',
                 )
         if proc.returncode == 0:
@@ -1210,8 +1391,11 @@ def run_orchestrator(
     # B drift re-read after A succeeds
     verify_no_drift(snapshot, deps)
 
-    # CR F3 TOCTOU fix: read manifest bytes ONCE, validate exclusively on those bytes, then reset
-    # working tree and atomically write the validated bytes onto fresh runner-owned inodes.
+    # CR F3 TOCTOU + N1 fix: verify non-symlink, read manifest bytes ONCE, validate exclusively on those bytes,
+    # then reset working tree and atomically write the validated bytes onto fresh runner-owned inodes.
+    live_sha = str(snapshot['live_sha'])
+    live_candidates = list(snapshot.get('live_candidates') or [])
+    _assert_manifests_not_symlinks(pr_dir, manifest_files)
     raw_manifests = {rel: (pr_dir / rel).read_bytes() for rel in admission.MANIFEST_PATHS}
     validate_manifests(
         pr_dir,
@@ -1219,26 +1403,27 @@ def run_orchestrator(
         auth_bytes=auth_bytes,
         release_id=release_id,
         review=review,
+        live_sha=live_sha,
         expected_policy_keys=expected_policy_keys,
         expected_policy_activations=expected_policy_activations,
         manifest_raw_bytes=raw_manifests,
     )
 
-    # Validate A's summary fields BEFORE committing (CR F2: reject malicious summary / bundle_sha injection).
-    live_sha = str(snapshot['live_sha'])
+    # Validate A's summary fields BEFORE committing (CR F2 + N2: reject malicious summary / exfil / bundle_sha injection).
     render_sanitized_summary(
         prepare_summary=prepare_summary,
         commit_sha='0' * 40,
         push_enabled=push_enabled,
         expected_release_id=release_id,
         expected_live_sha=live_sha,
+        expected_live_candidates=live_candidates,
         expected_bundle_sha256=expect_bundle_sha256,
         expected_auth_sha256=auth_sha,
         expected_policy_keys=expected_policy_keys,
     )
 
     # Detach any old inode and write validated bytes atomically onto fresh runner-owned files.
-    subprocess.run(['git', '-C', str(pr_dir), 'checkout', '--', *admission.MANIFEST_PATHS], check=True, capture_output=True)
+    _run_git(pr_dir, 'checkout', '--', *admission.MANIFEST_PATHS, check=True)
     for rel in admission.MANIFEST_PATHS:
         _atomic_write_fresh_inode(pr_dir / rel, raw_manifests[rel])
 
@@ -1247,8 +1432,8 @@ def run_orchestrator(
     if not run_id.isdigit() or not run_attempt.isdigit():
         raise SnapshotError('approval_metadata_invalid')
 
-    subprocess.run(['git', '-C', str(pr_dir), 'add', '--', *admission.MANIFEST_PATHS], check=True, capture_output=True)
-    staged = [p for p in admission.git(pr_dir, 'diff', '--cached', '--name-only').splitlines() if p]
+    _run_git(pr_dir, 'add', '--', *admission.MANIFEST_PATHS, check=True)
+    staged = [p for p in _run_git(pr_dir, 'diff', '--cached', '--name-only').splitlines() if p]
     if set(staged) != set(admission.MANIFEST_PATHS):
         raise SnapshotError('manifest_field_not_allowed:staged_mismatch')
 
@@ -1260,27 +1445,21 @@ def run_orchestrator(
         f'Repin-Bundle-Sha256: {expect_bundle_sha256}\n'
         f'Repin-Live: {live_sha}\n'
     )
-    commit_env = {
-        **os.environ,
+    commit_extra_env = {
         'GIT_AUTHOR_NAME': os.environ.get('REPIN_GIT_AUTHOR_NAME', 'stockvision-repin-bot'),
         'GIT_AUTHOR_EMAIL': os.environ.get('REPIN_GIT_AUTHOR_EMAIL', 'stockvision-repin-bot@users.noreply.github.com'),
         'GIT_COMMITTER_NAME': os.environ.get('REPIN_GIT_COMMITTER_NAME', 'stockvision-repin-bot'),
         'GIT_COMMITTER_EMAIL': os.environ.get('REPIN_GIT_COMMITTER_EMAIL', 'stockvision-repin-bot@users.noreply.github.com'),
     }
-    subprocess.run(
-        ['git', '-C', str(pr_dir), 'commit', '-m', commit_msg],
-        env=commit_env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    commit_sha = admission.git(pr_dir, 'rev-parse', 'HEAD')
+    _run_git(pr_dir, 'commit', '-m', commit_msg, check=True, extra_env=commit_extra_env)
+    commit_sha = _run_git(pr_dir, 'rev-parse', 'HEAD')
     summary_md = render_sanitized_summary(
         prepare_summary=prepare_summary,
         commit_sha=commit_sha,
         push_enabled=push_enabled,
         expected_release_id=release_id,
         expected_live_sha=live_sha,
+        expected_live_candidates=live_candidates,
         expected_bundle_sha256=expect_bundle_sha256,
         expected_auth_sha256=auth_sha,
         expected_policy_keys=expected_policy_keys,
@@ -1313,6 +1492,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_self = sub.add_parser('selftest', allow_abbrev=False)
     p_self.add_argument('--main', type=Path, default=ROOT)
+    p_self.add_argument('--venv', type=Path, default=None)
     p_self.add_argument('--no-linux-isolation', action='store_true')
 
     p_run = sub.add_parser('run', allow_abbrev=False)
@@ -1342,7 +1522,7 @@ def main(argv: list[str] | None = None, *, deps: SnapshotDeps | None = None) -> 
             print(json.dumps({'status': 'recorded', 'live_sha': snap['live_sha'], 'http_count': len(snap['http']), 'gcloud_count': len(snap['gcloud'])}))
             return 0
         if args.command == 'selftest':
-            res = run_selftest(main_dir=args.main, use_linux_isolation=not args.no_linux_isolation)
+            res = run_selftest(main_dir=args.main, venv_dir=args.venv, use_linux_isolation=not args.no_linux_isolation)
             print(json.dumps(res))
             return 0
         push_enabled = os.environ.get('REPIN_PUSH', 'true').lower() != 'false'

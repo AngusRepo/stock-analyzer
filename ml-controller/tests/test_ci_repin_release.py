@@ -1172,11 +1172,12 @@ def test_detect_three_modes_and_board_header_compatibility(tmp_path, monkeypatch
 @pytest.mark.parametrize(
     ('bad_body', 'expected_code'),
     [
+        ('Release-Id: repin-20261216\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:board'),
         ('Board: stockvision-board#192\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:release_id'),
-        ('Release-Id: BAD_UPPER\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:release_id'),
-        ('Release-Id: repin-20261216\nReview: /abs/path.md\n', 'pr_fields_missing:review'),
-        ('Release-Id: repin-20261216\nReview: nonexistent/file.md\n', 'pr_fields_missing:review'),
-        ('Release-Id: repin-20261216\nReview: ' + REVIEW_PATH + '\nPolicy-Chain-Sha256: nothex\n', 'pr_fields_missing:policy_chain_sha256'),
+        ('Board: stockvision-board#192\nRelease-Id: BAD_UPPER\nReview: ' + REVIEW_PATH + '\n', 'pr_fields_missing:release_id'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: /abs/path.md\n', 'pr_fields_missing:review'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: nonexistent/file.md\n', 'pr_fields_missing:review'),
+        ('Board: stockvision-board#192\nRelease-Id: repin-20261216\nReview: ' + REVIEW_PATH + '\nPolicy-Chain-Sha256: nothex\n', 'pr_fields_missing:policy_chain_sha256'),
     ],
 )
 def test_detect_rejects_missing_or_invalid_pr_fields(tmp_path, monkeypatch, capsys, bad_body, expected_code) -> None:

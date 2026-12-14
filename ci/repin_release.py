@@ -922,6 +922,7 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
     fields: dict[str, str] = {}
     started = False
     seen_repin_field = False
+    seen_board_header = False
     for raw in (body or '').splitlines():
         line = raw.strip()
         if not line:
@@ -932,6 +933,7 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
         if board_header_re.match(line) or standalone_board_re.match(line):
             if seen_repin_field:
                 raise RepinError('pr_fields_missing:board_header_order')
+            seen_board_header = True
             continue
         match = _PR_HEADER_KEY_RE.match(line)
         if not match:
@@ -940,6 +942,9 @@ def parse_pr_fields(body: str | None, source: Path) -> dict[str, str]:
         key = match.group(1).lower()
         val = match.group(2).strip()
         fields[key] = val
+
+    if not seen_board_header:
+        raise RepinError('pr_fields_missing:board')
 
     release_id = fields.get('release-id', '')
     if not release_id or not _RELEASE_ID_RE.fullmatch(release_id):

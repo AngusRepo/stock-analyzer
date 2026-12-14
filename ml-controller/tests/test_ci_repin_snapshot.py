@@ -442,7 +442,7 @@ def _make_service_json(live_sha: str) -> bytes:
 
 def _make_min_git_repo(tmp_path: Path) -> Path:
     repo = tmp_path / 'pr-repo'
-    repo.mkdir()
+    repo.mkdir(parents=True, exist_ok=True)
     for cmd in (
         ('init', '-q', '-b', 'feat/repin'),
         ('config', 'user.email', 'test@example.com'),
@@ -455,6 +455,13 @@ def _make_min_git_repo(tmp_path: Path) -> Path:
         p = repo / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding='utf-8', newline='\n')
+
+    a_content = '# allocator fixture\n'
+    b_content = '# l3 inference fixture\n'
+    a_sha = hashlib.sha256(a_content.encode('utf-8')).hexdigest()
+    b_sha = hashlib.sha256(b_content.encode('utf-8')).hexdigest()
+    write('ml-controller/services/a.py', a_content)
+    write('ml-controller/services/b.py', b_content)
 
     behavior = {
         'schema_version': 'native-paper-behavior-release-v1',
@@ -478,8 +485,8 @@ def _make_min_git_repo(tmp_path: Path) -> Path:
         'prior_approval_checksum': '3' * 64,
         'prior_configuration_checksum': '4' * 64,
         'approved_sources': {
-            'allocator_source_identity': {'a.py': '5' * 64},
-            'l3_inference_source_identity': {'b.py': '6' * 64},
+            'allocator_source_identity': {'a.py': a_sha},
+            'l3_inference_source_identity': {'b.py': b_sha},
         },
         'execution_owner_version': 'native-paper-v1:' + '1' * 64,
         'review': REVIEW_REL,
@@ -493,6 +500,8 @@ def _make_min_git_repo(tmp_path: Path) -> Path:
 
 
 def _valid_updated_manifests(live_sha: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    a_sha = hashlib.sha256(b'# allocator fixture\n').hexdigest()
+    b_sha = hashlib.sha256(b'# l3 inference fixture\n').hexdigest()
     owner = 'native-paper-v1:' + '9' * 64
     behavior = {
         'schema_version': 'native-paper-behavior-release-v1',
@@ -516,8 +525,8 @@ def _valid_updated_manifests(live_sha: str) -> tuple[dict[str, Any], dict[str, A
         'prior_approval_checksum': 'b' * 64,
         'prior_configuration_checksum': 'c' * 64,
         'approved_sources': {
-            'allocator_source_identity': {'a.py': 'd' * 64},
-            'l3_inference_source_identity': {'b.py': 'e' * 64},
+            'allocator_source_identity': {'a.py': a_sha},
+            'l3_inference_source_identity': {'b.py': b_sha},
         },
         'execution_owner_version': owner,
         'review': REVIEW_REL,
@@ -737,11 +746,18 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
         deps=deps,
     )
     assert res['status'] == 'ok'
-    # F3: verify namespace flags (--net --pid --fork --kill-child --mount-proc --mount) + tmpfs /run + setpriv
+    # F3 + N1 + S4: verify namespace flags, tmpfs /run /tmp /dev/shm, ro bind-remount of main/, and setpriv cap drop
     assert len(captured_cmds) == 1
     for flag in ('--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--mount'):
         assert flag in captured_cmds[0]
-    assert any('tmpfs /run' in tok and 'setpriv' in tok for tok in captured_cmds[0])
+    init_sh = next(tok for tok in captured_cmds[0] if 'setpriv' in tok)
+    assert 'tmpfs /run' in init_sh
+    assert 'tmpfs /tmp' in init_sh
+    assert 'tmpfs /dev/shm' in init_sh
+    assert 'mount -o remount,ro,bind' in init_sh
+    assert '--no-new-privs' in init_sh
+    assert '--inh-caps=-all' in init_sh
+    assert '--bounding-set=-all' in init_sh
     # F3: verify pkill + pgrep cleanup ran after sandbox
     assert ['sudo', 'pkill', '-KILL', '-u', snap_mod.SANDBOX_USER] in perm_calls
     assert ['pgrep', '-u', snap_mod.SANDBOX_USER] in perm_calls
@@ -751,13 +767,17 @@ def test_run_orchestrator_linux_isolation_prepares_and_restores_sandbox_permissi
     assert ['sudo', 'useradd', '-M', '-r', snap_mod.SANDBOX_USER] in perm_calls
     assert ['sudo', 'chgrp', snap_mod.SANDBOX_USER, str((out_dir / 'snapshot.json').resolve())] in perm_calls
     assert (out_dir / 'snapshot.json').stat().st_mode & 0o777 == 0o640
-    assert any(c[:4] == ['sudo', 'chown', '-R', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}'] and str((out_dir / 'sandbox-runs').resolve()) in c for c in perm_calls)
+    assert any(c[:4] == ['sudo', 'chown', '-hR', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}'] and str((out_dir / 'sandbox-runs').resolve()) in c for c in perm_calls)
     manifest_strs = [str((repo / rel).resolve()) for rel in admission.MANIFEST_PATHS]
-    chown_to_sandbox = ['sudo', 'chown', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}', *manifest_strs]
-    chown_restore = ['sudo', 'chown', f'{os.getuid()}:{os.getgid()}', *manifest_strs]
+    chown_to_sandbox = ['sudo', 'chown', '-h', f'{snap_mod.SANDBOX_USER}:{snap_mod.SANDBOX_USER}', *manifest_strs]
+    chown_restore = ['sudo', 'chown', '-h', f'{os.getuid()}:{os.getgid()}', *manifest_strs]
     assert chown_to_sandbox in perm_calls
     assert chown_restore in perm_calls
     assert perm_calls.index(chown_to_sandbox) < perm_calls.index(chown_restore)
+    # N1 layer 2: ZERO chown calls without -h / -hR
+    for call in perm_calls:
+        if call[:2] == ['sudo', 'chown']:
+            assert call[2] in ('-h', '-hR'), f'unsafe chown without -h: {call}'
 
 
 def test_f2_exfil_summary_trailer_injection_and_stderr_blocked(tmp_path: Path) -> None:
@@ -881,6 +901,7 @@ def test_f4_expanded_selftest_probes_and_fail_closed(tmp_path: Path) -> None:
                 'creds_unreadable': True,
                 'proc_environ_unreadable': True,
                 'env_whitelist_only': True,
+                'host_paths_readonly': True,
             }) + '\n',
             stderr='',
         )
@@ -893,6 +914,7 @@ def test_f4_expanded_selftest_probes_and_fail_closed(tmp_path: Path) -> None:
     assert '/run/systemd/resolve/io.systemd.Resolve' in probe_text
     assert '/run/dbus/system_bus_socket' in probe_text
     assert 'urllib.request' in probe_text
+    assert '.repin-selftest-write-probe' in probe_text
 
     # Any single failed probe raises sandbox_not_isolated:<item>
     def fail_resolved(argv: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -906,6 +928,7 @@ def test_f4_expanded_selftest_probes_and_fail_closed(tmp_path: Path) -> None:
                 'creds_unreadable': True,
                 'proc_environ_unreadable': True,
                 'env_whitelist_only': True,
+                'host_paths_readonly': True,
             }) + '\n',
             stderr='',
         )
@@ -913,6 +936,234 @@ def test_f4_expanded_selftest_probes_and_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(snap_mod.SnapshotError) as exc:
         snap_mod.run_selftest(main_dir=ROOT, use_linux_isolation=False, run_cmd=fail_resolved)
     assert exc.value.code == 'sandbox_not_isolated:resolved_ipc_blocked'
+
+    # N1 layer 5: writable host path raises sandbox_not_isolated:host_paths_writable
+    def fail_host_ro(argv: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps({
+                'ip_connect_blocked': True,
+                'udp_dns_blocked': True,
+                'resolved_ipc_blocked': True,
+                'non_httpx_clients_blocked': True,
+                'creds_unreadable': True,
+                'proc_environ_unreadable': True,
+                'env_whitelist_only': True,
+                'host_paths_readonly': False,
+            }) + '\n',
+            stderr='',
+        )
+
+    with pytest.raises(snap_mod.SnapshotError) as exc_ro:
+        snap_mod.run_selftest(main_dir=ROOT, use_linux_isolation=False, run_cmd=fail_host_ro)
+    assert exc_ro.value.code == 'sandbox_not_isolated:host_paths_writable'
+
+
+def test_n1_symlinks_rejected_and_git_hooks_disabled_with_stripped_env(tmp_path: Path, monkeypatch) -> None:
+    # 1. Tracked symlink in PR worktree -> pr_symlink_forbidden before any sandbox/chown
+    repo = _make_min_git_repo(tmp_path / 'sym-tracked')
+    live_sha = _git(repo, 'rev-parse', 'HEAD')
+    (repo / 'worker').mkdir(exist_ok=True)
+    os.symlink('../../main/.git/hooks', repo / 'worker' / 'node_modules')
+    _git(repo, 'add', 'worker/node_modules')
+    _git(repo, 'commit', '-qm', 'add malicious node_modules symlink')
+
+    auth_dir = tmp_path / 'auth-n1'
+    auth_dir.mkdir()
+    (auth_dir / 'authorization.txt').write_bytes(AUTH_TEXT.encode('utf-8'))
+    (auth_dir / 'approval.json').write_text(json.dumps({'run_id': '401', 'run_attempt': '1'}), encoding='utf-8')
+    deps = snap_mod.SnapshotDeps(
+        http_fetch=lambda m, u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(_make_context_body() if m == 'POST' else b'{}')},
+        gcloud_exec=lambda argv: {'returncode': 0, 'stdout_b64': _b64(_make_service_json(live_sha) if argv[:3] == ['run', 'services', 'describe'] else b'{"spec":{}}')},
+        controller_runs_active=lambda: [],
+        fetch_prior_native=lambda _s, d: d,
+        run_sandbox=lambda cmd, _e, _c: pytest.fail('sandbox must not execute when PR contains tracked symlink'),
+    )
+    with pytest.raises(snap_mod.SnapshotError) as exc_sym:
+        snap_mod.run_orchestrator(
+            pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
+            release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / 'out-sym',
+            expect_bundle_sha256='a' * 64, use_linux_isolation=False, deps=deps,
+        )
+    assert exc_sym.value.code == 'pr_symlink_forbidden'
+
+    # 2. Manifest replaced with a symlink (both external AND intra-repo targets) -> manifest_symlink_forbidden
+    repo2 = _make_min_git_repo(tmp_path / 'sym-manifest')
+    live_sha2 = _git(repo2, 'rev-parse', 'HEAD')
+    (repo2 / BEHAVIOR_REL).unlink()
+    os.symlink(str(repo2 / REVIEW_REL), repo2 / BEHAVIOR_REL)
+    perm_called = []
+    deps2 = snap_mod.SnapshotDeps(
+        http_fetch=lambda m, u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(_make_context_body() if m == 'POST' else b'{}')},
+        gcloud_exec=lambda argv: {'returncode': 0, 'stdout_b64': _b64(_make_service_json(live_sha2) if argv[:3] == ['run', 'services', 'describe'] else b'{"spec":{}}')},
+        controller_runs_active=lambda: [],
+        fetch_prior_native=lambda _s, d: d,
+        run_sandbox=lambda cmd, _e, _c: pytest.fail('sandbox must not execute when manifest is symlink'),
+        run_perm_cmd=lambda argv: (perm_called.append(argv), subprocess.CompletedProcess(argv, 0, '', ''))[1],
+    )
+    with pytest.raises(snap_mod.SnapshotError) as exc_msym:
+        snap_mod.run_orchestrator(
+            pr_dir=repo2, main_dir=ROOT, auth_dir=auth_dir,
+            release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / 'out-msym',
+            expect_bundle_sha256='a' * 64, use_linux_isolation=True, deps=deps2,
+        )
+    assert exc_msym.value.code == 'manifest_symlink_forbidden'
+    assert not any('chown' in c for c in perm_called)
+
+    # 3. N1 layer 4: B's _run_git disables hooks (-c core.hooksPath=/dev/null) and strips secrets from env
+    repo3 = _make_min_git_repo(tmp_path / 'hook-disabled')
+    hook_marker = tmp_path / 'hook-ran.txt'
+    hooks_dir = repo3 / '.git' / 'hooks'
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    hook_file = hooks_dir / 'post-checkout'
+    hook_file.write_text(
+        f'#!/bin/sh\nenv > {hook_marker}\n',
+        encoding='utf-8',
+    )
+    os.chmod(hook_file, 0o755)
+    monkeypatch.setenv('STOCKVISION_AUTH_TOKEN', 'secret-token-must-not-reach-git')
+    monkeypatch.setenv('CF_API_TOKEN', 'secret-cf-must-not-reach-git')
+    monkeypatch.setenv('ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'secret-oidc-must-not-reach-git')
+    snap_mod._run_git(repo3, 'checkout', '--', *admission.MANIFEST_PATHS, check=True)
+    assert not hook_marker.exists(), 'post-checkout hook must NEVER execute under _run_git'
+    git_env = snap_mod._safe_git_env()
+    for secret_k in ('STOCKVISION_AUTH_TOKEN', 'CF_API_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'GH_TOKEN', 'ML_CONTROLLER_SECRET'):
+        assert secret_k not in git_env
+
+
+def test_n2_r2_exfil_vectors_blocked_grant_bytes_prior_key_live_step_and_approved_sources(tmp_path: Path) -> None:
+    """Explicitly cover all CR r2 N2 + S3 exfil vectors (probe_exfil/test_exfil_r2.py)."""
+    repo = _make_min_git_repo(tmp_path)
+    live_sha = _git(repo, 'rev-parse', 'HEAD')
+    head_before = live_sha
+    auth_dir = tmp_path / 'auth'
+    auth_dir.mkdir()
+    (auth_dir / 'authorization.txt').write_bytes(AUTH_TEXT.encode('utf-8'))
+    (auth_dir / 'approval.json').write_text(json.dumps({'run_id': '505', 'run_attempt': '1'}), encoding='utf-8')
+    svc_json = _make_service_json(live_sha)
+    ok_ctx = _make_context_body()
+    behavior, source_manifest = _valid_updated_manifests(live_sha)
+
+    def run_case(
+        *,
+        out_name: str,
+        summary_override: dict[str, Any] | None = None,
+        source_override: dict[str, Any] | None = None,
+    ):
+        def fake_sb(cmd: list[str], _env: dict[str, str], _cwd: Path) -> subprocess.CompletedProcess[str]:
+            round_out = Path(cmd[cmd.index('--out') + 1])
+            round_out.mkdir(parents=True)
+            src_m = json.loads(json.dumps(source_manifest))
+            if source_override:
+                src_m.update(source_override)
+            (repo / BEHAVIOR_REL).write_text(json.dumps(behavior, indent=2) + '\n', encoding='utf-8')
+            (repo / SOURCE_REL).write_text(json.dumps(src_m, indent=2) + '\n', encoding='utf-8')
+            base_summary = {
+                'release_id': RELEASE_ID,
+                'live': live_sha,
+                'live_step': 0,
+                'prior_key': admission.GRANT_PREFIX + 'repin-20261212',
+                'new_key': admission.GRANT_PREFIX + RELEASE_ID,
+                'policy_keys': [],
+                'bundle_sha256': 'a' * 64,
+                'grant_bytes': 1234,
+                'authorization_sha256': hashlib.sha256(AUTH_TEXT.encode('utf-8')).hexdigest(),
+                'cloud_writes': 0,
+                'checks': {'mode': True},
+            }
+            if summary_override:
+                base_summary.update(summary_override)
+            (round_out / 'repin-summary.json').write_text(json.dumps(base_summary), encoding='utf-8')
+            return subprocess.CompletedProcess(cmd, 0, stdout='ok', stderr='')
+
+        deps = snap_mod.SnapshotDeps(
+            http_fetch=lambda m, u, _h: {'status': 200, 'headers': {}, 'body_b64': _b64(ok_ctx if m == 'POST' else b'{}')},
+            gcloud_exec=lambda argv: {'returncode': 0, 'stdout_b64': _b64(svc_json if argv[:3] == ['run', 'services', 'describe'] else b'{"spec":{}}')},
+            controller_runs_active=lambda: [],
+            fetch_prior_native=lambda _s, d: d,
+            run_sandbox=fake_sb,
+        )
+        return snap_mod.run_orchestrator(
+            pr_dir=repo, main_dir=ROOT, auth_dir=auth_dir,
+            release_id=RELEASE_ID, review=REVIEW_REL, out_dir=tmp_path / out_name,
+            expect_bundle_sha256='a' * 64, use_linux_isolation=False, deps=deps,
+        )
+
+    # Probe 1a: grant_bytes integer-encoded secret exfil (from probe_exfil/test_exfil_r2.py)
+    exfil_int = int.from_bytes(b'maxPositions=7;riskCap=0.30', 'big')
+    for bad_bytes, tag in (
+        (exfil_int, 'exfil-int'),
+        (0, 'zero'),
+        (snap_mod.MAX_GRANT_BYTES + 1, 'over-max'),
+    ):
+        with pytest.raises(snap_mod.SnapshotError) as exc:
+            run_case(out_name=f'out-gb-{tag}', summary_override={'grant_bytes': bad_bytes})
+        assert exc.value.code == 'summary_field_not_allowed:grant_bytes'
+        assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 1b: prior_key carrying exfiltrated slug matching GRANT_KEY_RE but != live runtime_admission
+    with pytest.raises(snap_mod.SnapshotError) as exc_pk:
+        run_case(
+            out_name='out-pk-exfil',
+            summary_override={'prior_key': admission.GRANT_PREFIX + 'leak-maxpositions-7-riskcap-0-30'},
+        )
+    assert exc_pk.value.code == 'summary_field_not_allowed:prior_key'
+    assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 1c: live_step out of live chain bounds (987654321 and 1 when live has no policy chain)
+    for bad_step in (987654321, 1):
+        with pytest.raises(snap_mod.SnapshotError) as exc_ls:
+            run_case(out_name=f'out-ls-{bad_step}', summary_override={'live_step': bad_step})
+        assert exc_ls.value.code == 'summary_field_not_allowed:live_step'
+        assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 2a: approved_sources fake filename exfil (maxPositions-7.riskCap-0.30.py)
+    fake_sources = json.loads(json.dumps(source_manifest['approved_sources']))
+    fake_sources['allocator_source_identity']['maxPositions-7.riskCap-0.30.py'] = 'f' * 64
+    with pytest.raises(snap_mod.SnapshotError) as exc_as:
+        run_case(out_name='out-as-fake-name', source_override={'approved_sources': fake_sources})
+    assert exc_as.value.code.startswith('manifest_field_not_allowed:source.approved_sources.allocator_source_identity')
+    assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 2b: approved_sources count exceeding HEAD + PR added files (even with real file b.py)
+    extra_real = json.loads(json.dumps(source_manifest['approved_sources']))
+    extra_real['allocator_source_identity']['b.py'] = hashlib.sha256(b'# l3 inference fixture\n').hexdigest()
+    with pytest.raises(snap_mod.SnapshotError) as exc_cnt:
+        run_case(out_name='out-as-count', source_override={'approved_sources': extra_real})
+    assert exc_cnt.value.code == 'manifest_field_not_allowed:source.approved_sources.allocator_source_identity.count'
+    assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 2c (S3): real filename a.py with forged SHA-256 digest (32-byte digest exfil) -> rejected
+    forged_sha = json.loads(json.dumps(source_manifest['approved_sources']))
+    forged_sha['allocator_source_identity']['a.py'] = '0' * 64
+    with pytest.raises(snap_mod.SnapshotError) as exc_sha:
+        run_case(out_name='out-as-forged-sha', source_override={'approved_sources': forged_sha})
+    assert exc_sha.value.code == 'manifest_field_not_allowed:source.approved_sources.allocator_source_identity'
+    assert _git(repo, 'rev-parse', 'HEAD') == head_before
+
+    # Probe 2d (N2): symlink file in ml-controller/services/ referenced by approved_sources -> rejected
+    repo_sym = _make_min_git_repo(tmp_path / 'approved-sym')
+    sym_target = tmp_path / 'outside-service.py'
+    sym_target.write_text('# outside\n', encoding='utf-8')
+    sym_path = repo_sym / 'ml-controller' / 'services' / 'a.py'
+    sym_path.unlink()
+    os.symlink(str(sym_target), sym_path)
+    _git(repo_sym, 'add', 'ml-controller/services/a.py')
+    _git(repo_sym, 'commit', '-qm', 'replace service file with symlink')
+    head_sym = _git(repo_sym, 'rev-parse', 'HEAD')
+    beh_sym, src_sym = _valid_updated_manifests(head_sym)
+    src_sym['approved_sources']['allocator_source_identity']['a.py'] = hashlib.sha256(b'# outside\n').hexdigest()
+    (repo_sym / BEHAVIOR_REL).write_text(json.dumps(beh_sym, indent=2) + '\n', encoding='utf-8')
+    (repo_sym / SOURCE_REL).write_text(json.dumps(src_sym, indent=2) + '\n', encoding='utf-8')
+    with pytest.raises(snap_mod.SnapshotError) as exc_sym_src:
+        snap_mod.validate_manifests(
+            repo_sym, head_sym,
+            auth_bytes=AUTH_TEXT.encode('utf-8'),
+            release_id=RELEASE_ID,
+            review=REVIEW_REL,
+            live_sha=head_sym,
+        )
+    assert exc_sym_src.value.code == 'manifest_field_not_allowed:source.approved_sources.allocator_source_identity'
 
 
 def test_sandbox_env_strips_all_blacklisted_keys_and_summary_has_no_leaks(tmp_path: Path) -> None:

@@ -124,20 +124,23 @@ def test_p1_2_node_load_market_env_probes_adaptive_kv_once_and_matches_direct_lo
         },
         "confidence_delta": 0.02,
     }
-    regime_payload = {"regime": "neutral", "source": "hmm", "updated_at": "2026-12-10T01:00:00Z"}
+    regime_payload = {
+        "schema_version": "market-regime-state-v1",
+        "label": "bull_market",
+        "source": "hmm",
+        "updated_at": "2026-12-10T01:00:00Z",
+    }
 
     def fake_get_json(key, default=None):
         kv_calls.append(key)
         if key == "ml:adaptive_params":
             return dict(base_adaptive_payload)
-        if key in {"market_regime_state", "market:regime", "market:regime_state", "ml:regime_state"}:
+        if key == "market_regime_state":
             return dict(regime_payload)
         return default
 
     def fake_get(key, *a, **k):
         kv_calls.append(key)
-        if key in {"market:regime", "ml:regime"}:
-            return "neutral"
         return None
 
     monkeypatch.setattr(pb.kv_client, "get_json", fake_get_json)
@@ -154,25 +157,26 @@ def test_p1_2_node_load_market_env_probes_adaptive_kv_once_and_matches_direct_lo
             contract=types.SimpleNamespace(degraded=False, to_dict=lambda: {}),
         ),
     )
-    monkeypatch.setattr(graph, "_resolve_runtime_regime_contract", lambda *a, **k: {"regime": "neutral"})
+    monkeypatch.setattr(graph, "_resolve_runtime_regime_contract", lambda *a, **k: {"regime": "bull"})
     monkeypatch.setattr("services.premarket_pipeline.enabled", lambda: False)
 
     state = {"run_date": "2026-12-10", "active_stocks": []}
     out = asyncio.run(graph.node_load_market_env(state))
 
     adaptive_key_calls = [k for k in kv_calls if k.startswith("ml:adaptive_params")]
-    # Single probe round (8 dated 404s + 1 base key = 9 <= 10), never 18
-    assert kv_calls.count("ml:adaptive_params") == 1, f"ml:adaptive_params fetched more than once: {kv_calls}"
-    assert len(adaptive_key_calls) <= 10, f"Duplicate adaptive KV probe detected: {len(adaptive_key_calls)} calls ({adaptive_key_calls})"
+    # P1-2 + Card #662: single base-key adaptive read (0 dated 404s) + 1 regime read = 2 KV GETs (down from 10 / 20).
+    assert adaptive_key_calls == ["ml:adaptive_params"], f"Unexpected adaptive KV probes: {adaptive_key_calls}"
     node_adaptive_and_regime = [k for k in kv_calls if k.startswith("ml:adaptive_params") or "regime" in k]
+    assert node_adaptive_and_regime == ["ml:adaptive_params", "market_regime_state"]
 
-    # Field-for-field parity + exact single-round KV count parity with direct load_effective_adaptive_params(run_date=...)
+    # Field-for-field parity + exact KV count parity (2 GETs) with direct load_effective_adaptive_params(run_date=...)
     kv_calls.clear()
     direct = pb.load_effective_adaptive_params(run_date="2026-12-10")
     direct_adaptive_and_regime = [k for k in kv_calls if k.startswith("ml:adaptive_params") or "regime" in k]
+    assert direct_adaptive_and_regime == ["ml:adaptive_params", "market_regime_state"]
     assert node_adaptive_and_regime == direct_adaptive_and_regime
     assert out["adaptive_params"] == direct
-    assert out["adaptive_params"].get("runtime_source_key") == direct.get("runtime_source_key")
+    assert out["adaptive_params"].get("runtime_source_key") == "ml:adaptive_params"
     assert out["adaptive_params"].get("provenance") == direct.get("provenance")
 
 

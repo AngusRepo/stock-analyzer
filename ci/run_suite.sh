@@ -21,8 +21,9 @@ case "$suite" in
     npx tsc --noEmit -p tsconfig.json > "$RUNNER_TEMP/tsc.txt" 2>&1 || tsc_ids "worker tsc" < "$RUNNER_TEMP/tsc.txt"
     npx tsc --noEmit -p tsconfig.tests.json > "$RUNNER_TEMP/tsc-tests.txt" 2>&1 || tsc_ids "worker tsc tests" < "$RUNNER_TEMP/tsc-tests.txt"
     # Repo tools tests (../tools/*.test.ts) run here too: they import Worker code and need its tsx.
-    # The monitoring Worker (wrangler.monitoring.toml) shares this package; its tests run here as well.
-    mapfile -t files < <({ ls src/lib/*.test.ts; ls src/monitoring/*.test.ts src/monitoring/judgment/*.test.ts; ls ../tools/*.test.ts 2>/dev/null || true; } | sort)
+    # The monitoring Worker (wrangler.monitoring.toml), route contract tests (src/routes/*.test.ts),
+    # and node-runner tests (src/node-runner/*.test.ts) share this package and run here as well.
+    mapfile -t files < <({ ls src/lib/*.test.ts; ls src/routes/*.test.ts 2>/dev/null || true; ls src/node-runner/*.test.ts 2>/dev/null || true; ls src/monitoring/*.test.ts src/monitoring/judgment/*.test.ts; ls ../tools/*.test.ts 2>/dev/null || true; } | sort)
     node --import tsx --test --test-concurrency=4 "$node_test_timeout" \
       --test-reporter=dot --test-reporter-destination=stdout \
       --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
@@ -103,6 +104,26 @@ case "$suite" in
     PYTHONPATH="$PWD:$(cd .. && pwd):$(cd ../ml-controller && pwd)" python -m pytest "${files[@]}" -q -p no:cacheprovider \
       --timeout=300 --durations=20 --continue-on-collection-errors --junitxml="$RUNNER_TEMP/junit.xml" || true
     python "$tools/junit_failures.py" "$RUNNER_TEMP/junit.xml" service >> "$out" || fail "service: pytest produced no report"
+    ;;
+  shioaji)
+    # shioaji-proxy (shioaji==1.7.7) and shioaji-research (shioaji==1.8.0) pin different SDK versions;
+    # run each service in its own isolated venv so neither shadows the other.
+    for svc in shioaji-proxy shioaji-research; do
+      venv="$RUNNER_TEMP/venv-$svc"
+      junit="$RUNNER_TEMP/junit-$svc.xml"
+      rm -rf "$venv" "$junit"
+      python -m venv "$venv" || { fail "shioaji: dependency install"; continue; }
+      "$venv/bin/python" -m pip install -q -r "$svc/requirements.txt" pytest==9.0.3 pytest-timeout==2.4.0 \
+        || { fail "shioaji: dependency install"; continue; }
+      (cd "$svc" && PYTHONPATH="$PWD" "$venv/bin/python" -m pytest tests -q -p no:cacheprovider \
+        --timeout=120 --continue-on-collection-errors --junitxml="$junit") || true
+      if [ -f "$junit" ]; then
+        ids="$(python "$tools/junit_failures.py" "$junit" shioaji)" || { fail "shioaji: $svc pytest produced no report"; continue; }
+        [ -n "$ids" ] && printf '%s\n' "$ids" | sed "s|^shioaji: |shioaji: $svc/|" >> "$out" || true
+      else
+        fail "shioaji: $svc pytest produced no report"
+      fi
+    done
     ;;
   hygiene)
     pwsh -NoProfile -File scripts/p12_secret_scan.ps1 -Root "$PWD" || fail "hygiene: P12 secret scan"

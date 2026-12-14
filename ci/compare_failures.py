@@ -11,7 +11,8 @@ P9 scope = what scripts/p9_gate.ps1 runs on Windows: the worker, frontend and hy
 suites, the worker tests that drive controller Python, and the controller test files the
 script names. There a failure blocks even when the base has it too. The script stays the
 owner of the controller file list; a list that cannot be read blocks the gate. The service
-(ml-service) suite is outside P9: only its new failures block.
+(ml-service) and shioaji (shioaji-proxy/research) suites are outside P9: only their new
+or unlisted pre-existing failures block.
 
 Every entry in ci/known_failures.txt must carry `# board#<n> <reason>` and a valid
 `remove after YYYY-MM-DD` date. Any entry whose expiry date is strictly before today
@@ -30,7 +31,7 @@ import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service')
+SUITES = ('worker', 'controller', 'frontend', 'hygiene', 'service', 'shioaji')
 KNOWN_LINE_RE = re.compile(r'^(.+?)\s+#\s+board#(\d+)\s+(\S.*)$')
 REMOVE_AFTER_RE = re.compile(r'\bremove after(?:\s+([^\s;,)]+))?', re.IGNORECASE)
 ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
@@ -110,10 +111,10 @@ def find_expired_entries(known_entries, today):
 
 
 def in_p9_scope(suite, failure, p9_modules):
-    """Controller ids outside the P9 file list keep the head-vs-base rule, and so does every
-    service (ml-service) test, which P9 does not run; an id without a test module (dependency
-    install, missing report) is in scope."""
-    if suite not in ('controller', 'service') or not failure.startswith(f'{suite}: '):
+    """Controller ids outside the P9 file list keep the head-vs-base rule, and so do service
+    (ml-service) and shioaji (shioaji-proxy/research) tests, which P9 does not run; an id without
+    a test module (dependency install, missing report) is in scope."""
+    if suite not in ('controller', 'service', 'shioaji') or not failure.startswith(f'{suite}: '):
         return True
     module = re.search(r'\btest_\w+', failure)
     return module is None or (suite == 'controller' and module.group(0) in p9_modules)
